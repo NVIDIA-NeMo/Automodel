@@ -504,8 +504,8 @@ def test_hybridep_first_dispatch_presizes_buffer_to_max_tokens_per_rank(
 def test_hybridep_dispatch_backward_returns_one_gradient_per_forward_input(monkeypatch, max_tokens_per_rank):
     """Backward through ``HybridEPDispatch`` must work when every forward argument is passed.
 
-    ``hybrid_ep_dispatch`` always forwards all 16 arguments (``max_tokens_per_rank`` included), so
-    autograd expects 16 gradients from ``backward``; a shorter tuple fails every backward, whether
+    ``hybrid_ep_dispatch`` always forwards all 17 arguments (``max_tokens_per_rank`` included), so
+    autograd expects 17 gradients from ``backward``; a shorter tuple fails every backward, whether
     or not the option is set.
     """
 
@@ -522,7 +522,7 @@ def test_hybridep_dispatch_backward_returns_one_gradient_per_forward_input(monke
     routing_map = torch.tensor([[True, False], [False, True]])
     probs = torch.randn(2, 2, requires_grad=True)
 
-    # Same positional call as the ``hybrid_ep_dispatch`` wrapper: all 16 forward inputs.
+    # Same positional call as the ``hybrid_ep_dispatch`` wrapper: all 17 forward inputs.
     dispatched_hidden, dispatched_probs, _, _, _ = fused_a2a.HybridEPDispatch.apply(
         hidden,
         routing_map,
@@ -540,6 +540,7 @@ def test_hybridep_dispatch_backward_returns_one_gradient_per_forward_input(monke
         None,
         None,
         max_tokens_per_rank,
+        16,
     )
     (dispatched_hidden.sum() + dispatched_probs.sum()).backward()
 

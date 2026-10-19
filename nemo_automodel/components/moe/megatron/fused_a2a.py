@@ -766,6 +766,7 @@ class HybridEPDispatch(torch.autograd.Function):
         num_blocks_permute: int | None = None,
         num_blocks_unpermute: int | None = None,
         max_tokens_per_rank: int | None = None,
+        num_of_tokens_per_rank: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor, object]:
         """Dispatch hidden states using compact indices or a dense routing map.
 
@@ -792,6 +793,8 @@ class HybridEPDispatch(torch.autograd.Function):
             max_tokens_per_rank: Optional per-rank token capacity for the process-global buffer
                 allocated on the first dispatch (``max(tokens, max_tokens_per_rank)``); later
                 dispatches up to that size then never reallocate the buffer.
+            num_of_tokens_per_rank: Group-uniform slot extent, at least every rank's real input rows.
+                Upstream aligns and pads routing metadata; activations retain their real shape.
 
         Returns:
             Dispatched hidden states with shape [dispatched_tokens, hidden], grouped by local
@@ -803,6 +806,7 @@ class HybridEPDispatch(torch.autograd.Function):
         if first_call:
             t_first = time.perf_counter()
             seq_len, hidden_dim = x.shape[-2:]
+            seq_len = max(16, num_of_tokens_per_rank or seq_len)
             if max_tokens_per_rank is not None:
                 # Size the buffer for the largest micro-batch up front: HybridEP's runtime
                 # reallocation for a larger batch re-creates the inter-node queue pairs.
@@ -865,6 +869,7 @@ class HybridEPDispatch(torch.autograd.Function):
             pad_multiple=pad_multiple,
             num_permuted_tokens=num_permuted_tokens,
             non_blocking=non_blocking,
+            num_of_tokens_per_rank=num_of_tokens_per_rank,
             fuse_permute_dispatch=fuse_permute,
         )
 
@@ -926,12 +931,13 @@ class HybridEPDispatch(torch.autograd.Function):
             # The backward combine is the last HybridEP kernel variant compiled in a training step.
             _jit_stored = True
             store_hybrid_ep_jit_cache()
-        # One entry per forward input (16, ``max_tokens_per_rank`` included): autograd rejects a
+        # One entry per forward input (17, including the allocation hint and slot extent): autograd rejects a
         # shorter tuple whenever the wrapper passes every argument.
         return (
             combined_hidden,
             None,
             combined_probs,
+            None,
             None,
             None,
             None,
@@ -1048,6 +1054,7 @@ if HAVE_HYBRIDEP:
         num_blocks_permute: int | None = None,
         num_blocks_unpermute: int | None = None,
         max_tokens_per_rank: int | None = None,
+        num_of_tokens_per_rank: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor, object]:
         """Dispatch tokens through HybridEP while retaining dense probability layout.
 
@@ -1070,6 +1077,8 @@ if HAVE_HYBRIDEP:
             max_tokens_per_rank: Optional per-rank token capacity for the process-global buffer
                 allocated on the first dispatch (``max(tokens, max_tokens_per_rank)``); later
                 dispatches up to that size then never reallocate the buffer.
+            num_of_tokens_per_rank: Group-uniform slot extent, at least every rank's real input rows.
+                Upstream aligns and pads routing metadata; activations retain their real shape.
 
         Returns:
             Dispatched hidden states with shape [dispatched_tokens, hidden], grouped by local
@@ -1094,6 +1103,7 @@ if HAVE_HYBRIDEP:
             num_blocks_permute,
             num_blocks_unpermute,
             max_tokens_per_rank,
+            num_of_tokens_per_rank,
         )
 
     def hybrid_ep_combine(
