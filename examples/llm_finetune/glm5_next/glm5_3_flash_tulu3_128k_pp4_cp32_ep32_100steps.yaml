@@ -55,7 +55,6 @@ model:
     enable_hf_state_dict_adapter: true
     enable_fsdp_optimizations: true
     compile_router_weight: true
-    dispatcher_equal_token_counts: false
     dispatcher_capacity_factor: null
     indexer: cudnn
   _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_pretrained

@@ -162,13 +162,11 @@ def _resolve_benchmark_switch(cfg: ConfigNode) -> bool:
 
 
 # Performance-only MoE switches. Each one sets the ``BackendConfig`` field of the same name. ``BackendConfig``
-# enforces their requirements: ``benchmark_static_routing`` needs the balanced gate without noise, and
-# ``dispatcher_equal_token_counts`` needs the HybridEP dispatcher.
+# enforces their requirements: ``benchmark_static_routing`` needs the balanced gate without noise.
 _PERF_BACKEND_KEYS = (
     "fake_balanced_gate",
     "fake_gate_noise",
     "benchmark_static_routing",
-    "dispatcher_equal_token_counts",
 )
 # Not overrides: ``schedule`` and ``time`` place the Core Models job, ``warmup_steps`` is the number of leading
 # steps that the reported averages (Core Models' and the recipe's own summary) leave out, and ``json_output_path``
@@ -192,7 +190,7 @@ def _apply_benchmark_overrides(cfg: ConfigNode, *, explicit_keys: set[str]) -> N
     unknown = set(perf.to_yaml_dict()) - {*_PERF_MEASUREMENT_KEYS, "validation", *_PERF_BACKEND_KEYS}
     if unknown:
         raise ValueError(f"ci.perf_testing contains unsupported settings: {sorted(unknown)}")
-    for key in ("fake_balanced_gate", "benchmark_static_routing", "dispatcher_equal_token_counts", "validation"):
+    for key in ("fake_balanced_gate", "benchmark_static_routing", "validation"):
         if key in perf and not isinstance(perf.get(key), bool):
             raise ValueError(f"ci.perf_testing.{key} must be a boolean")
     # bool is a subclass of int, so it is rejected explicitly in both numeric checks.

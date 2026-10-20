@@ -424,7 +424,7 @@ def _align_up(count: int, multiple: int) -> int:
     return -(-count // multiple) * multiple
 
 
-# Benchmark A/B switch for the static-routing pad-size pin (default on); see _HybridEPManager.dispatch.
+# Benchmark A/B switch for the static-routing slot extent (default on); see _HybridEPManager.dispatch.
 _STATIC_ROUTING_PAD_PIN = os.environ.get("NEMO_STATIC_ROUTING_PAD_PIN", "1") != "0"
 
 
@@ -539,7 +539,6 @@ class _HybridEPManager(_DispatchManager):
         moe_hybridep_max_tokens_per_rank: int | None = None,
         benchmark_static_routing: bool = False,
         moe_hybridep_capacity_factor: float | None = None,
-        moe_hybridep_equal_token_counts: bool = False,
         moe_hybridep_recompute_cache: str = "none",
     ) -> None:
         self.group = group
@@ -567,21 +566,18 @@ class _HybridEPManager(_DispatchManager):
             )
         self.hybridep_capacity_factor = moe_hybridep_capacity_factor
         self._hybridep_capacity: int | None = None
-        # Equal row counts across the EP group: the pad size is the aligned local count, no collective.
-        self.equal_token_counts = moe_hybridep_equal_token_counts
         # BackendConfig.dispatcher_recompute_cache: serve the combine output of the checkpoint forward in the
         # recompute ("combine" / "moe_tail"); the block's MoERecomputeCache holds it.
         self.moe_hybridep_recompute_cache = moe_hybridep_recompute_cache
         # Benchmark-only (TokenDispatcherConfig.moe_benchmark_static_routing):
         # persist num_permuted_tokens across dispatches, see dispatch()/reset.
         self.benchmark_static_routing = benchmark_static_routing
-        # Benchmark-only companion pin: the EP-group padded token count (see dispatch()). Under static
-        # routing every dispatch pads to the same size, so the per-dispatch MAX all-reduce + host sync
-        # that computes it runs once. NEMO_STATIC_ROUTING_PAD_PIN=0 keeps the per-dispatch path (A/B).
+        # The fixed-shape static-routing benchmark can reuse its negotiated slot extent across
+        # dispatches, so the MAX all-reduce and host sync run once. NEMO_STATIC_ROUTING_PAD_PIN=0 keeps the per-dispatch path (A/B).
         self._static_target_tokens: int | None = None
 
         # Initialize per-dispatch state; setup_metadata and dispatch fill it,
-        # and combine releases the remaining state after removing any token padding.
+        # and combine releases the remaining state.
         self._release_dispatch_state()
         self.pad_multiple = None
 
@@ -680,8 +676,6 @@ class _HybridEPManager(_DispatchManager):
         if target_tokens is not None:
             if num_tokens > target_tokens:
                 raise ValueError(f"HybridEP dispatch has {num_tokens} rows, exceeding proven capacity {target_tokens}")
-        elif self.equal_token_counts:
-            target_tokens = num_tokens
         elif pin and self._static_target_tokens is not None and self._static_target_tokens >= num_tokens:
             target_tokens = self._static_target_tokens
         else:
@@ -1053,10 +1047,6 @@ class TokenDispatcherConfig:
     calibration dispatch, size every later dispatch to the calibrated permuted row count times this
     factor and run it non-blocking. None keeps the blocking path."""
 
-    moe_hybridep_equal_token_counts: bool = False
-    """HybridEP (mirrors BackendConfig.dispatcher_equal_token_counts): every EP rank dispatches the
-    same row count, so the per-dispatch pad-size all-reduce and its host sync are skipped."""
-
     moe_deepep_num_sms: int = 20
     """Number of SMs to use for DeepEP backend."""
 
@@ -1222,7 +1212,6 @@ class MoEFlexTokenDispatcher:
                         moe_hybridep_max_tokens_per_rank=self.config.moe_hybridep_max_tokens_per_rank,
                         benchmark_static_routing=self.config.moe_benchmark_static_routing,
                         moe_hybridep_capacity_factor=self.config.moe_hybridep_capacity_factor,
-                        moe_hybridep_equal_token_counts=self.config.moe_hybridep_equal_token_counts,
                         moe_hybridep_recompute_cache=self.config.moe_hybridep_recompute_cache,
                     )
                 self._comm_manager = MoEFlexTokenDispatcher.shared_hybridep_manager
@@ -1234,7 +1223,6 @@ class MoEFlexTokenDispatcher:
                     self._comm_manager.moe_hybridep_num_blocks_unpermute,
                     self._comm_manager.moe_hybridep_max_tokens_per_rank,
                     self._comm_manager.hybridep_capacity_factor,
-                    self._comm_manager.equal_token_counts,
                     self._comm_manager.moe_hybridep_recompute_cache,
                 ) != (
                     self.config.moe_hybridep_compact_routing,
@@ -1244,7 +1232,6 @@ class MoEFlexTokenDispatcher:
                     self.config.moe_hybridep_num_blocks_unpermute,
                     self.config.moe_hybridep_max_tokens_per_rank,
                     self.config.moe_hybridep_capacity_factor,
-                    self.config.moe_hybridep_equal_token_counts,
                     self.config.moe_hybridep_recompute_cache,
                 ):
                     raise ValueError(
@@ -1267,7 +1254,6 @@ class MoEFlexTokenDispatcher:
                     moe_hybridep_max_tokens_per_rank=self.config.moe_hybridep_max_tokens_per_rank,
                     benchmark_static_routing=self.config.moe_benchmark_static_routing,
                     moe_hybridep_capacity_factor=self.config.moe_hybridep_capacity_factor,
-                    moe_hybridep_equal_token_counts=self.config.moe_hybridep_equal_token_counts,
                     moe_hybridep_recompute_cache=self.config.moe_hybridep_recompute_cache,
                 )
             self.hybridep_metadata_processor = _HybridEPMetadataProcessor(

@@ -5,7 +5,7 @@ The standalone synthetic recipes are retained while they migrate to the
 Make runtime tuning changes in the canonical training recipe. Performance settings
 allow scheduling, walltime, a `warmup_steps` measurement window, the balanced-gate
 settings `fake_balanced_gate`, `fake_gate_noise` and `benchmark_static_routing`,
-HybridEP's `dispatcher_equal_token_counts`, and `validation`; they do not permit
+and `validation`; they do not permit
 another copy of the model, data, batches, parallelism or optimizer.
 Balanced-gate results must be labeled: they remove routing imbalance and are not
 measurements of learned routing.
@@ -19,7 +19,7 @@ automodel examples/llm_pretrain/qwen/qwen3_moe_30b_te_deepep.yaml \
 
 The flag (or the `benchmark: true` switch described below) applies
 `ci.perf_testing.fake_balanced_gate`, `fake_gate_noise`,
-`benchmark_static_routing` and `dispatcher_equal_token_counts` when specified,
+and `benchmark_static_routing` when specified,
 disables checkpoint saving, and defaults to 50 steps with no epoch limit. Validation is
 disabled unless `ci.perf_testing.validation: true` retains the recipe's cadence.
 `ci.perf_testing.warmup_steps` does not change the run: Core Models and the run's own
@@ -101,10 +101,7 @@ Synthetic-only `benchmark_static_routing` stays disabled in normal runs because 
 cannot represent real routing. The two Kimi, the Step-5 and the Qwen3-30B BF16 GB200
 counterparts enable it for performance runs with
 `ci.perf_testing.benchmark_static_routing: true`, as their legacy benchmarks do. It
-requires the balanced gate and fixed-shape batches. The Qwen3-30B BF16 GB200 counterpart
-also sets `ci.perf_testing.dispatcher_equal_token_counts: true`, as its legacy benchmark
-sets `dispatcher_equal_token_counts`: HybridEP skips its per-dispatch all-reduce in
-performance runs only. The seven Qwen3-MoE GB200 counterparts use FA4 attention, unlike
+requires the balanced gate and fixed-shape batches. The seven Qwen3-MoE GB200 counterparts use FA4 attention, unlike
 their TE or compiled SDPA legacy benchmarks.
 The Kimi K3 1K counterpart uses FA4 attention like its legacy benchmark, whose header
 figures predate that change and were measured with eager attention. The GPT-OSS 120B
@@ -217,10 +214,7 @@ packed rows take the document-causal FA4 path. The packed Qwen30B MXFP8 recipe k
 RoPE fusion disabled because its THD path has a documented NaN-gradient issue. Static
 routing stays disabled in these finetuning recipes, including the Kimi, Step-5 and
 Qwen3-30B BF16 GB200 ones: it is only valid when every microbatch has the same shape,
-and these supervised recipes have not been checked for that. For the same reason the
-Qwen3-30B BF16 GB200 and DeepSeek V4 finetuning recipes leave out their benchmarks'
-`dispatcher_equal_token_counts`: HybridEP hangs when expert-parallel ranks dispatch
-different token counts. DeepSeek V4's `dispatcher_async_dispatch` only affects DeepEP
+and these supervised recipes have not been checked for that. DeepSeek V4's `dispatcher_async_dispatch` only affects DeepEP
 and UCCL-EP, so it does nothing under its HybridEP dispatcher. None of these exceptions
 is hidden in performance overrides. No current legacy benchmark enables a positive
 `packed_sequence_size`; fixed-length synthetic data alone does not request THD packing.

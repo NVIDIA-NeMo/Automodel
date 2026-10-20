@@ -57,7 +57,6 @@ model:
     compile_router_weight: true
     compile_hc: true
     compile_norm: true
-    dispatcher_equal_token_counts: true  # packed CP synchronizes physical lengths across EP ranks
     fake_balanced_gate: false
     enable_hf_state_dict_adapter: true
     enable_fsdp_optimizations: true

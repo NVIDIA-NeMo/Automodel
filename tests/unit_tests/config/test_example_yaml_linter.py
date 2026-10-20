@@ -295,9 +295,6 @@ def test_linter_requires_perf_testing_schedule():
         ("    fake_balanced_gate: {}\n", "`fake_balanced_gate` must be a boolean"),
         ("    benchmark_static_routing: 1\n", "`benchmark_static_routing` must be a boolean"),
         ("    benchmark_static_routing: null\n", "`benchmark_static_routing` must be a boolean"),
-        ("    dispatcher_equal_token_counts: 1\n", "`dispatcher_equal_token_counts` must be a boolean"),
-        ("    dispatcher_equal_token_counts: 'true'\n", "`dispatcher_equal_token_counts` must be a boolean"),
-        ("    dispatcher_equal_token_counts: null\n", "`dispatcher_equal_token_counts` must be a boolean"),
         ("    warmup_steps: -1\n", "`warmup_steps` must be an integer from 0 to 49"),
         ("    warmup_steps: 50\n", "`warmup_steps` must be an integer from 0 to 49"),
         ("    warmup_steps: 2.5\n", "`warmup_steps` must be an integer from 0 to 49"),
@@ -336,12 +333,6 @@ def test_linter_rejects_static_routing_without_the_balanced_gate(gate: str):
     assert len(errors) == 1
     assert "requires `fake_balanced_gate: true`" in errors[0].message
     assert errors[0].line == (6 if gate else 5)
-
-
-@pytest.mark.parametrize("value", ["true", "false"])
-def test_linter_accepts_equal_token_counts(value: str):
-    """The setting does not depend on the gate: fixed-shape batches give every EP rank the same count."""
-    assert _perf_errors(f"    dispatcher_equal_token_counts: {value}\n") == []
 
 
 def test_linter_accepts_warmup_steps_and_gate_noise():

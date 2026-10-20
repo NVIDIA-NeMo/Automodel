@@ -450,11 +450,14 @@ def test_hybridep_checkpoint_replay_reuses_the_forward_capacity_extent():
     assert buffer.replayed_num_permuted_tokens == 24
 
 
-@pytest.mark.parametrize("max_tokens_per_rank,expected_seq_len", [(None, 2), (3072, 3072), (1, 2)])
+@pytest.mark.parametrize(
+    "max_tokens_per_rank,slot_extent,expected_seq_len",
+    [(None, None, 16), (3072, 128, 3072), (1, 128, 128), (1, None, 16)],
+)
 def test_hybridep_first_dispatch_presizes_buffer_to_max_tokens_per_rank(
-    monkeypatch, max_tokens_per_rank, expected_seq_len
+    monkeypatch, max_tokens_per_rank, slot_extent, expected_seq_len
 ):
-    """The first dispatch must allocate the buffer for max(tokens, max_tokens_per_rank), never smaller than the batch."""
+    """The first allocation covers the minimum slot, group extent, and configured capacity hint."""
 
     class FakeHybridEPBuffer:
         def dispatch_with_permute(self, **kwargs):
@@ -477,7 +480,7 @@ def test_hybridep_first_dispatch_presizes_buffer_to_max_tokens_per_rank(
     probs = torch.randn(2, 2)
 
     # Call the autograd Function directly (as the legacy-order test does): the ``hybrid_ep_dispatch``
-    # wrapper only exists when HybridEP is importable. Positional order ends with the new argument.
+    # wrapper only exists when HybridEP is importable.
     fused_a2a.HybridEPDispatch.apply(
         hidden,
         routing_map,
@@ -495,6 +498,7 @@ def test_hybridep_first_dispatch_presizes_buffer_to_max_tokens_per_rank(
         None,
         None,
         max_tokens_per_rank,
+        slot_extent,
     )
 
     assert recorded == {"seq_len": expected_seq_len, "hidden_dim": 4}
