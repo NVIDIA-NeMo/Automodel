@@ -137,17 +137,26 @@ class NcclEpConfig:
             NCCL-EP. The transport rounds it up to a multiple of 64; inputs may be
             shorter.
         recv_capacity_factor: Size every receive buffer for the rounded
-            ``max_tokens_per_rank`` times top-k times this factor routed rows, instead of
-            the rows each dispatch needs. Dispatch then skips its per-layer host
-            synchronization, and rows past the routed count are left unused. A rank that
-            receives more rows than the capacity aborts with a device-side trap rather
-            than dropping tokens, so choose a factor that covers the expected routing
-            skew. Requires the ``torch_mm`` experts backend without expert bias. ``None``
-            (default) sizes receive buffers per dispatch.
+            ``max_tokens_per_rank`` times top-k times this factor routed rows, plus the
+            alignment padding of each local expert, instead of the rows each dispatch
+            needs. Dispatch then skips its per-layer host synchronization, and rows past
+            the routed count are left unused. A rank that receives more rows than the
+            capacity aborts with a device-side trap rather than dropping tokens, so choose
+            a factor that covers the expected routing skew. Requires the ``torch_mm``
+            experts backend, or ``te`` with ``te_grouped_tensor``, without expert bias.
+            ``None`` (default) sizes receive buffers per dispatch.
+        zero_copy: Let dispatch write tokens straight into the experts' input and combine
+            read the experts' output from symmetric-memory windows, skipping NCCL-EP's
+            staging copies. The experts write their down projection and their input
+            gradient into two symmetric buffers of the receive capacity that all layers
+            share. Requires ``recv_capacity_factor`` and the ``te`` experts backend with
+            ``te_grouped_tensor``, without expert bias, router weighting after the down
+            projection, or a model hook between the experts and combine.
     """
 
     max_tokens_per_rank: int | None = None
     recv_capacity_factor: float | None = None
+    zero_copy: bool = False
 
     def __post_init__(self) -> None:
         """Validate settings that do not depend on a CUDA device or EP group."""
@@ -159,4 +168,8 @@ class NcclEpConfig:
             raise ValueError(
                 "nccl_ep.recv_capacity_factor must be a finite number >= 1.0 (a smaller receive buffer "
                 f"overflows under balanced routing), got {self.recv_capacity_factor!r}"
+            )
+        if self.zero_copy and self.recv_capacity_factor is None:
+            raise ValueError(
+                "nccl_ep.zero_copy requires nccl_ep.recv_capacity_factor: symmetric-memory windows have a fixed size"
             )

@@ -631,8 +631,9 @@ class BackendConfig:
             scaled grouped GEMM (training-only; GB200/sm_100+ with torchao installed,
             else falls back to torch._grouped_mm at runtime).
         te_grouped_tensor: Prefer TE 2.19 native grouped-tensor GEMMs for ``experts="te"``.
-            Requires ``dispatcher="deepep"``, ``"hybridep"``, or ``"uccl_ep"``.
-            Device and precision support follows TE's ``GroupedLinear`` contract.
+            Requires ``dispatcher="deepep"``, ``"hybridep"``, ``"uccl_ep"``, or
+            ``"nccl_ep"``; with NCCL-EP the GEMMs read the per-expert row counts on the
+            device. Device and precision support follows TE's ``GroupedLinear`` contract.
             Parameters and checkpoints retain their existing layouts.
         dispatcher: MoE token dispatcher. "torch" uses DTensor all-gather/reduce-scatter,
             "deepep" uses DeepEP, "hybridep" uses HybridEP, "uccl_ep" uses UCCL-EP,
@@ -900,14 +901,19 @@ class BackendConfig:
         if self.dispatcher == "nccl_ep":
             if self.nccl_ep.max_tokens_per_rank is None:
                 raise ValueError("dispatcher='nccl_ep' requires nccl_ep.max_tokens_per_rank")
-            if self.nccl_ep.recv_capacity_factor is not None and self.experts not in (
-                "torch_mm",
-                "gmm",
-                "torch_mm_mxfp8",
+            te_grouped = self.experts == "te" and self.te_grouped_tensor
+            if self.nccl_ep.recv_capacity_factor is not None and not (
+                te_grouped or self.experts in ("torch_mm", "gmm", "torch_mm_mxfp8")
             ):
                 raise ValueError(
-                    "nccl_ep.recv_capacity_factor requires experts='torch_mm': the grouped GEMMs must bound the "
-                    f"routed rows with device-side offsets; got experts={self.experts!r}"
+                    "nccl_ep.recv_capacity_factor requires experts='torch_mm', or experts='te' with "
+                    "te_grouped_tensor=True: the grouped GEMMs must bound the routed rows with device-side "
+                    f"offsets; got experts={self.experts!r}"
+                )
+            if self.nccl_ep.zero_copy and not te_grouped:
+                raise ValueError(
+                    "nccl_ep.zero_copy requires experts='te' with te_grouped_tensor=True: only those grouped "
+                    f"GEMMs write into the shared symmetric buffers; got experts={self.experts!r}"
                 )
             if self.dispatcher_async_dispatch:
                 raise ValueError("dispatcher_async_dispatch is not supported by NCCL-EP")
@@ -943,9 +949,9 @@ class BackendConfig:
         if self.te_grouped_tensor:
             if self.experts != "te":
                 raise ValueError("te_grouped_tensor=True requires experts='te'.")
-            if self.dispatcher not in ("deepep", "hybridep", "uccl_ep"):
+            if self.dispatcher not in ("deepep", "hybridep", "uccl_ep", "nccl_ep"):
                 raise ValueError(
-                    "te_grouped_tensor=True requires dispatcher='deepep', 'hybridep', or 'uccl_ep'; "
+                    "te_grouped_tensor=True requires dispatcher='deepep', 'hybridep', 'uccl_ep', or 'nccl_ep'; "
                     f"got dispatcher='{self.dispatcher}'."
                 )
 
@@ -1312,10 +1318,12 @@ def _make_lazy_te_patcher():
                 is_first_microbatch = get_is_first_microbatch()
             return _original_linear_forward(self, x, is_first_microbatch=is_first_microbatch, **kwargs)
 
-        def _patched_grouped_linear_forward(self, inp, m_splits, is_first_microbatch=None):
+        def _patched_grouped_linear_forward(self, inp, m_splits, is_first_microbatch=None, **kwargs):
             if is_first_microbatch is None:
                 is_first_microbatch = get_is_first_microbatch()
-            return _original_grouped_linear_forward(self, inp, m_splits, is_first_microbatch=is_first_microbatch)
+            return _original_grouped_linear_forward(
+                self, inp, m_splits, is_first_microbatch=is_first_microbatch, **kwargs
+            )
 
         TERMSNorm.forward = _patched_rmsnorm_forward
         TELinear.forward = _patched_linear_forward

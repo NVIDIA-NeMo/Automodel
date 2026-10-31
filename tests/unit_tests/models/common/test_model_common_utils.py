@@ -13,10 +13,11 @@
 # limitations under the License.
 
 import copy
+import sys
 import types
 from collections import OrderedDict
 from contextlib import contextmanager, nullcontext
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -27,6 +28,7 @@ from nemo_automodel.components.models.common.utils import (
     BackendConfig,
     TEFp8Config,
     TENvfp4Config,
+    _make_lazy_te_patcher,
     generation_config_from_model_config,
     get_is_first_microbatch,
     get_is_optim_step,
@@ -192,6 +194,39 @@ def _fake_te_nvfp4_recipe(available: bool = True):
     }
     with patch("nemo_automodel.components.models.common.utils.HAVE_TE", True), patch.dict("sys.modules", modules):
         yield
+
+
+def test_te_patch_forwards_grouped_linear_buffers(monkeypatch):
+    """The microbatch-flag patch keeps GroupedLinear's output and input-gradient buffer arguments."""
+    calls = []
+
+    class GroupedLinear:
+        def forward(self, inp, m_splits, is_first_microbatch=None, out=None, dgrad_out=None):
+            calls.append((is_first_microbatch, out, dgrad_out))
+            return inp
+
+    class Unpatched:
+        def forward(self, x):
+            return x
+
+    modules = {
+        "transformer_engine.pytorch.module.grouped_linear": ModuleType("grouped_linear"),
+        "transformer_engine.pytorch.module.linear": ModuleType("linear"),
+        "transformer_engine.pytorch.module.rmsnorm": ModuleType("rmsnorm"),
+    }
+    modules["transformer_engine.pytorch.module.grouped_linear"].GroupedLinear = GroupedLinear
+    modules["transformer_engine.pytorch.module.linear"].Linear = type("Linear", (Unpatched,), {})
+    modules["transformer_engine.pytorch.module.rmsnorm"].RMSNorm = type("RMSNorm", (Unpatched,), {})
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr(GroupedLinear, "forward", GroupedLinear.forward)
+    _make_lazy_te_patcher()()
+    set_is_first_microbatch(True)
+    try:
+        GroupedLinear().forward(torch.zeros(1), [1], out="out", dgrad_out="dgrad")
+    finally:
+        set_is_first_microbatch(None)
+    assert calls == [(True, "out", "dgrad")]
 
 
 class TestTEFp8Config:
