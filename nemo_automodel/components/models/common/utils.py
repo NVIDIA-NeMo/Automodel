@@ -900,6 +900,15 @@ class BackendConfig:
         if self.dispatcher == "nccl_ep":
             if self.nccl_ep.max_tokens_per_rank is None:
                 raise ValueError("dispatcher='nccl_ep' requires nccl_ep.max_tokens_per_rank")
+            if self.nccl_ep.recv_capacity_factor is not None and self.experts not in (
+                "torch_mm",
+                "gmm",
+                "torch_mm_mxfp8",
+            ):
+                raise ValueError(
+                    "nccl_ep.recv_capacity_factor requires experts='torch_mm': the grouped GEMMs must bound the "
+                    f"routed rows with device-side offsets; got experts={self.experts!r}"
+                )
             if self.dispatcher_async_dispatch:
                 raise ValueError("dispatcher_async_dispatch is not supported by NCCL-EP")
 
