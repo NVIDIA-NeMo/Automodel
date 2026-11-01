@@ -142,16 +142,16 @@ class NcclEpConfig:
             needs. Dispatch then skips its per-layer host synchronization, and rows past
             the routed count are left unused. A rank that receives more rows than the
             capacity aborts with a device-side trap rather than dropping tokens, so choose
-            a factor that covers the expected routing skew. Requires the ``torch_mm``
-            experts backend, or ``te`` with ``te_grouped_tensor``, without expert bias.
+            a factor that covers the expected routing skew. Requires the ``torch_mm`` or
+            ``te`` experts backend, without expert bias.
             ``None`` (default) sizes receive buffers per dispatch.
         zero_copy: Let dispatch write tokens straight into the experts' input and combine
             read the experts' output from symmetric-memory windows, skipping NCCL-EP's
             staging copies. The experts write their down projection and their input
             gradient into two symmetric buffers of the receive capacity that all layers
-            share. Requires ``recv_capacity_factor`` and the ``te`` experts backend with
-            ``te_grouped_tensor``, without expert bias, router weighting after the down
-            projection, or a model hook between the experts and combine.
+            share. Requires ``recv_capacity_factor`` and the ``te`` experts backend, without
+            expert bias, router weighting after the down projection, or a model hook between
+            the experts and combine.
     """
 
     max_tokens_per_rank: int | None = None
