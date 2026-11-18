@@ -2322,6 +2322,10 @@ fi
         # Use default of 1 only when the exported state dict itself has no mapped tensor keys.
         default_index = max(fqn_to_file_index_mapping.values()) if fqn_to_file_index_mapping else 1
 
+        # OSFT factors (``*.osft_*``) stay in the resumable checkpoint only; the HF export carries each OSFT
+        # layer's merged dense ``weight`` instead.
+        excluded_keys.update(k for k in state_dict if ".osft_" in k)
+
         # add any additional keys that are not in the base checkpoint
         additional_keys = dict.fromkeys([*(pre_shard_hf_state_dict_keys or ()), *state_dict])
         for fqn in additional_keys:

@@ -40,6 +40,7 @@ from nemo_automodel._transformers.v4_patches.kv_sharing import (
 )
 from nemo_automodel._transformers.v4_patches.rotary import fix_rotary_embeddings, should_fix_rotary_embeddings
 from nemo_automodel.components._peft.lora import apply_lora_to_linear_modules
+from nemo_automodel.components._peft.osft import OSFT_PARAM_PREFIX, apply_osft, initialize_osft
 from nemo_automodel.components.checkpoint.checkpointing import (
     Checkpointer,
     CheckpointingConfig,
@@ -181,6 +182,22 @@ def _validate_nvfp4_checkpoint(pretrained_model_name_or_path: str, cache_dir: st
             pretrained_model_name_or_path, cache_dir=cache_dir, allow_patterns=["hf_quant_config.json", "config.json"]
         )
     validate_nvfp4_checkpoint_config(checkpoint_dir)
+
+
+def _validate_osft_support(peft_config, quantization_config, fp8_config, qat_quantizer, mesh, autopipeline) -> None:
+    """Reject configurations OSFT does not support yet, instead of training them incorrectly."""
+    unsupported = {
+        "peft": peft_config is not None,
+        "quantization": quantization_config is not None,
+        "fp8": fp8_config is not None,
+        "qat": qat_quantizer is not None,
+        "tensor parallelism": mesh.tp_size > 1,
+        "pipeline parallelism": autopipeline is not None,
+        "expert parallelism": mesh.ep_size > 1,
+    }
+    enabled = [name for name, on in unsupported.items() if on]
+    if enabled:
+        raise NotImplementedError(f"OSFT does not support {', '.join(enabled)} yet")
 
 
 def _apply_peft_and_lower_precision(
@@ -616,6 +633,7 @@ def apply_model_infrastructure(
     weights_already_loaded=False,
     inject_te_attention: bool = False,
     load_metadata_with_gloo: bool = False,
+    osft_config=None,
     **_kwargs,
 ):
     """Apply sharding, PEFT, quantization, and checkpoint loading to a model.
@@ -655,6 +673,8 @@ def apply_model_infrastructure(
             into all ``self_attn`` modules of HF models (has no effect on custom
             models that already use TE via BackendConfig). Default: False.
         load_metadata_with_gloo: Use a CPU group for base-weight load planning. Default: False.
+        osft_config: OSFTConfig enabling Orthogonal Subspace Fine-Tuning. Targets are replaced on the
+            meta model before sharding and decomposed after the base checkpoint loads. Default: None
         **_kwargs: Additional keyword arguments (ignored, allows passing extra kwargs)
 
     Returns:
@@ -716,6 +736,9 @@ def apply_model_infrastructure(
         model = _apply_peft_and_lower_precision(
             model, mesh.tp_size, autopipeline, peft_config, quantization_config, fp8_config, qat_quantizer
         )
+        if osft_config is not None:
+            _validate_osft_support(peft_config, quantization_config, fp8_config, qat_quantizer, mesh, autopipeline)
+            apply_osft(model, osft_config)
     validate_nvfp4_resident_experts(
         model,
         device_mesh=mesh.device_mesh,
@@ -803,6 +826,10 @@ def apply_model_infrastructure(
         ]
 
     # Rebind trainability after model surgery and before DDP/FSDP capture.
+    if osft_config is not None:
+        # HF exports carry the merged dense ``weight`` of each OSFT layer, never its factors.
+        pre_shard_hf_state_dict_keys = [k for k in pre_shard_hf_state_dict_keys if OSFT_PARAM_PREFIX not in k]
+
     if isinstance(strategy_config, FSDP2Config) and peft_config is not None and quantization_config is None:
         prepare_frozen_parameters_for_sharding(
             model,
@@ -914,6 +941,9 @@ def apply_model_infrastructure(
         model,
         checkpoint_loaded=bool(checkpoint_already_loaded or weights_already_loaded or should_load_checkpoint),
     )
+
+    if osft_config is not None:
+        initialize_osft(list(model.parts) if hasattr(model, "parts") else [getattr(model, "module", model)])
 
     # Checkpoint loading can perform another round of parameter replacement, so
     # re-resolve once more on the final model parts before optimizer construction.
