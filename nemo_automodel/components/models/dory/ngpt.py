@@ -1,0 +1,119 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Post-optimizer-step nGPT weight normalization (keeps canonical weights on the unit sphere).
+
+As in nGPT training, after every optimizer step each canonical weight is
+divided by ``sqrt(sum(w^2, axis)) + eps``, computed on the fp32 optimizer master copy when one exists, and
+the model (bf16) parameter is refreshed from it. Works with FSDP2-sharded (``Shard(0)``) DTensor parameters:
+row norms (``axis=1``) are shard-local, column norms (``axis=0``) all-reduce their sum of squares.
+"""
+
+from __future__ import annotations
+
+from typing import Iterable
+
+import torch
+import torch.distributed as dist
+from torch.distributed.tensor import DTensor, Shard
+
+__all__ = ["normalize_ngpt_weights"]
+
+
+@torch.no_grad()
+def normalize_ngpt_weights(specs: Iterable[tuple[str, torch.Tensor, int]], optimizer=None, eps: float = 1e-6) -> None:
+    """Project trainable canonical weights back onto the unit sphere.
+
+    Args:
+        specs: ``(name, parameter, axis)`` triples (see ``DoryForCausalLM.ngpt_weight_specs``).
+        optimizer: The optimizer that owns the parameters. Supported: any optimizer whose state holds no
+            separate master copy (the parameters are the master), and Transformer Engine ``FusedAdam`` with
+            ``master_weights=True``, either with full fp32 masters or with ``store_param_remainders=True``
+            (fp32 master = bf16 parameter + int16 remainder; reconstructed, normalized and split back exactly
+            as TE's kernel does).
+        eps: Added to the norm.
+    """
+    for _, param, axis in specs:
+        if not param.requires_grad:
+            continue
+        local_param = param._local_tensor if isinstance(param, DTensor) else param
+        master, remainder = _get_master(optimizer, param)
+        if remainder is not None:
+            fp32 = _combine_bf16_remainder(local_param, remainder)
+            _normalize_(fp32, axis, param, eps)
+            _split_into_bf16_remainder(fp32, local_param, remainder)
+        elif master is not None:
+            _normalize_(master, axis, param, eps)
+            local_param.copy_(master.to(local_param.dtype))
+        else:
+            _normalize_(local_param, axis, param, eps)
+
+
+def _normalize_(local: torch.Tensor, axis: int, param: torch.Tensor, eps: float) -> None:
+    sq = local.float().square().sum(dim=axis, keepdim=True)
+    for group in _reduction_groups(param, axis):
+        dist.all_reduce(sq, group=group)
+    local.copy_((local.float() / (sq.sqrt() + eps)).to(local.dtype))
+
+
+def _reduction_groups(param: torch.Tensor, axis: int) -> list:
+    """Process groups across which ``axis`` is sharded (the sum of squares must be reduced over them)."""
+    if not isinstance(param, DTensor):
+        return []
+    return [
+        param.device_mesh.get_group(mesh_dim)
+        for mesh_dim, placement in enumerate(param.placements)
+        if isinstance(placement, Shard) and placement.dim == axis
+    ]
+
+
+def _iter_optimizers(optimizer):
+    if optimizer is None:
+        return []
+    inner = getattr(optimizer, "optimizer", optimizer)  # Lightning wraps optimizers
+    return list(getattr(inner, "chained_optimizers", [inner]))
+
+
+def _get_master(optimizer, param) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Return ``(fp32_master, None)``, ``(None, int16_remainder)`` or ``(None, None)`` (local shards)."""
+    for opt in _iter_optimizers(optimizer):
+        state = getattr(opt, "state", {}).get(param)
+        if not state or not getattr(opt, "master_weights", False) or "master_param" not in state:
+            continue
+        master = state["master_param"]
+        master = master._local_tensor if isinstance(master, DTensor) else master
+        if master.dtype == torch.int16:
+            return None, master
+        return master, None
+    return None, None
+
+
+# Transformer Engine ``store_param_remainders``: a bf16 parameter holds the top 16 bits of its fp32 master
+# (rounded to nearest: +1 when the dropped low half is >= 0x8000, i.e. negative as int16) and the optimizer
+# state holds the low 16 bits as int16. These helpers mirror TE's multi_tensor_adam_param_remainder kernel.
+
+
+def _combine_bf16_remainder(param: torch.Tensor, remainder: torch.Tensor) -> torch.Tensor:
+    hi = param.view(torch.int16).to(torch.int32)
+    rem = remainder.to(torch.int32)
+    hi = hi - (rem < 0).to(torch.int32)  # undo the round-up applied when the master was split
+    return ((hi << 16) | (rem & 0xFFFF)).view(torch.float32)
+
+
+def _split_into_bf16_remainder(fp32: torch.Tensor, param: torch.Tensor, remainder: torch.Tensor) -> None:
+    bits = fp32.view(torch.int32)
+    lo = ((bits & 0xFFFF) ^ 0x8000) - 0x8000  # low half as a signed int16 value
+    hi = (bits >> 16) + (lo < 0).to(torch.int32)  # round to nearest
+    remainder.copy_(lo.to(torch.int16))
+    param.view(torch.int16).copy_(hi.to(torch.int16))

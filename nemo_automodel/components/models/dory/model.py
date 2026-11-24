@@ -1,0 +1,992 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Dory latent-recurrent nGPT language model with fused kernels and looped-training support.
+
+Dory (e.g. ``nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16``) is a normalized-GPT (nGPT) decoder whose
+72 physical blocks each hold a single mixer (attention or SwiGLU MLP) with a SLERP residual update.
+Blocks ``[0, n_input)`` run once, ``[n_input, n_input + n_recurrent)`` run ``n_recurrent_loops`` times
+with shared weights, and the remaining blocks run once on the final recurrent state.
+
+The forward pass reproduces the reference training implementation's numerics: activations stay in the
+model dtype, every L2 normalization / SLERP / SUV scaling is computed in fp32 from model-dtype inputs
+(Triton kernels, forward and backward), and the scale products the reference evaluates on (bf16)
+parameters (``sqk``, ``s_gate``, ``logit_scale``) are evaluated in the parameter dtype. Sliding-window
+attention sees ``sliding_window + 1`` keys (window ``(sliding_window, 0)``). Projections that share an
+input run as one GEMM over the concatenated weights. Packed (THD) sequences and FP8 use Transformer
+Engine (``backend.attn="te"``, ``backend.te_fp8``).
+
+Parameter names match the Hugging Face checkpoint, so it loads without a state-dict adapter.
+
+Training-only options are constructor arguments (``NeMoAutoModelForCausalLM.from_pretrained`` forwards them):
+``loop_schedule`` (per-step loop count, :class:`LoopSchedule`), ``truncation_depth`` (backpropagate through the
+last loops only), ``checkpoint_group_size`` / ``checkpoint_free_layers`` (grouped activation checkpointing) and
+``fsdp_root_layers`` (blocks kept in the root FSDP unit, see ``parallelization.py``). A trainer drives them through
+two methods: ``on_train_step_start(step, dp_group)`` draws the step's loop count and
+``on_optimizer_step(optimizer)`` projects the nGPT weights back onto the unit sphere.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+from dataclasses import dataclass
+from typing import Any
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+from transformers.cache_utils import Cache, DynamicCache, DynamicLayer
+from transformers.generation import GenerationMixin
+from transformers.modeling_outputs import CausalLMOutputWithPast
+from transformers.modeling_utils import PreTrainedModel
+
+from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module
+from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
+from nemo_automodel.components.models.common.lm_head import LMHead
+from nemo_automodel.components.models.common.tie_word_embeddings import (
+    TieSupport,
+    reject_unsupported_tie_word_embeddings,
+)
+from nemo_automodel.components.models.dory import ngpt_kernels
+from nemo_automodel.components.models.dory.config import DoryConfig
+from nemo_automodel.components.models.dory.ngpt import normalize_ngpt_weights
+from nemo_automodel.components.models.dory.parallelization import PARALLELIZER
+
+__all__ = [
+    "DoryForCausalLM",
+    "LoopSchedule",
+    "justnorm",
+    "slerp_with_alpha",
+    "ngpt_weight_specs",
+]
+
+NGPT_EPS = 1e-6
+
+
+def parse_layer_ids(spec: str | int | list | tuple) -> list[int]:
+    """Parse layer ids given as ``"16-55"``, ``"0,2,4-7"``, an int or a list of ints / such strings."""
+    if isinstance(spec, int):
+        return [spec]
+    if isinstance(spec, str):
+        spec = [part for part in spec.replace(" ", "").split(",") if part]
+    ids = set()
+    for part in spec:
+        if isinstance(part, str) and "-" in part:
+            lo, hi = part.split("-")
+            ids.update(range(int(lo), int(hi) + 1))
+        else:
+            ids.add(int(part))
+    return sorted(ids)
+
+
+@dataclass(frozen=True)
+class LoopSchedule:
+    """Per-step recurrent loop count for mixed-depth training of a looped LM.
+
+    Every step draws one loop count ``k`` uniformly from ``1..max_loops``, identical on all ranks, and a rotating
+    contiguous group of ``n_one`` data-parallel ranks runs a single loop instead.
+
+    ``sampler="hash"`` draws from the MD5 hash of the step (independent of ``seed`` and of the PyTorch version),
+    keeps at least one single-loop rank when ``one_loop_rank_fraction > 0`` and starts the group at
+    ``step % dp_size``. ``sampler="torch"`` seeds a ``torch.Generator`` with ``seed + step`` and starts the group at
+    ``step * n_one % dp_size``.
+    """
+
+    max_loops: int = 4
+    one_loop_rank_fraction: float = 0.0
+    sampler: str = "torch"
+    seed: int = 1234
+
+    def __post_init__(self):
+        if self.max_loops < 1:
+            raise ValueError(f"loop_schedule.max_loops must be >= 1, got {self.max_loops}")
+        if not 0.0 <= self.one_loop_rank_fraction <= 1.0:
+            raise ValueError(
+                f"loop_schedule.one_loop_rank_fraction must be in [0, 1], got {self.one_loop_rank_fraction}"
+            )
+        if self.sampler not in ("torch", "hash"):
+            raise ValueError(f"loop_schedule.sampler must be torch or hash, got {self.sampler}")
+
+    @classmethod
+    def from_config(cls, spec: dict) -> LoopSchedule:
+        """Build a schedule from a dict with the field names as keys; unknown keys raise."""
+        unknown = set(spec) - {"max_loops", "one_loop_rank_fraction", "sampler", "seed"}
+        if unknown:
+            raise ValueError(f"Unknown loop_schedule keys: {sorted(unknown)}")
+        return cls(
+            max_loops=int(spec.get("max_loops", 4)),
+            one_loop_rank_fraction=float(spec.get("one_loop_rank_fraction", 0.0)),
+            sampler=str(spec.get("sampler", "torch")),
+            seed=int(spec.get("seed", 1234)),
+        )
+
+    def num_one_loop_ranks(self, dp_size: int) -> int:
+        """Number of data-parallel ranks that run a single loop at every step."""
+        n_one = round(self.one_loop_rank_fraction * dp_size)
+        if self.sampler == "hash" and self.one_loop_rank_fraction > 0 and dp_size > 1:
+            n_one = max(1, n_one)
+        return n_one
+
+    def __call__(self, step: int, dp_rank: int = 0, dp_size: int = 1) -> int:
+        """Loop count of ``dp_rank`` at training step ``step``."""
+        hashed = self.sampler == "hash"
+        if hashed:
+            val = int(hashlib.md5(str(step).encode()).hexdigest()[:8], 16) / 0x100000000
+            k, cumulative = self.max_loops, 0.0
+            for loops in range(1, self.max_loops + 1):
+                cumulative += 1.0 / self.max_loops
+                if val < cumulative:
+                    k = loops
+                    break
+        else:
+            g = torch.Generator().manual_seed(self.seed + step)
+            k = int(torch.randint(1, self.max_loops + 1, (1,), generator=g))
+        n_one = self.num_one_loop_ranks(dp_size)
+        if n_one and dp_size > 1:
+            start = (step if hashed else step * n_one) % dp_size
+            if (dp_rank - start) % dp_size < n_one:
+                k = 1
+        return k
+
+
+# ---------------------------------------------------------------------------------------------------
+# nGPT primitives (fp32 math, input-dtype outputs; matches the reference Triton kernels)
+# ---------------------------------------------------------------------------------------------------
+
+
+def justnorm(x: torch.Tensor) -> torch.Tensor:
+    """L2-normalize the last dimension in fp32 and cast back to the input dtype."""
+    return ngpt_kernels.l2norm(x, NGPT_EPS)
+
+
+def slerp_with_alpha(a: torch.Tensor, b: torch.Tensor, alpha: torch.Tensor, alpha_scale: float) -> torch.Tensor:
+    """nGPT residual update ``norm(norm(a) + |alpha * scale| * (norm(b) - norm(a)))``."""
+    return ngpt_kernels.slerp_l2norm(a, b, alpha, alpha_scale, NGPT_EPS)
+
+
+def _apply_output_gate_eager(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    return (x * torch.sigmoid(gate.float())).to(x.dtype)
+
+
+_apply_output_gate_compiled = torch.compile(_apply_output_gate_eager)
+
+
+def _apply_output_gate(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    # The reference fuses this with torch.compile; Inductor's sigmoid differs from eager in
+    # the last bit on rare elements, so compile it the same way on GPU.
+    if x.is_cuda:
+        return _apply_output_gate_compiled(x, gate)
+    return _apply_output_gate_eager(x, gate)
+
+
+@torch.compiler.disable
+def _te_linears(x: torch.Tensor, *linears: nn.Module) -> tuple[torch.Tensor, ...]:
+    """Transformer Engine (FP8) projections of ``x``; opaque to torch.compile (TE modules are not traceable)."""
+    return tuple(linear(x) for linear in linears)
+
+
+def _project(linear: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    """``linear(x)``; Transformer Engine linears run outside torch.compile (their forward is not traceable and
+    guards on per-module attributes, which would recompile every block)."""
+    if isinstance(linear, nn.Linear):
+        return linear(x)
+    return _te_linears(x, linear)[0]
+
+
+def _fp8_enabled() -> bool:
+    """Whether a Transformer Engine FP8 autocast is active (Automodel ``backend.te_fp8``)."""
+    try:
+        from transformer_engine.pytorch.quantization import FP8GlobalStateManager
+    except ImportError:
+        return False
+    return FP8GlobalStateManager.is_fp8_enabled()
+
+
+def _fp8_recipe():
+    """The active Transformer Engine FP8 recipe, or ``None``."""
+    if not _fp8_enabled():
+        return None
+    from transformer_engine.pytorch.quantization import FP8GlobalStateManager
+
+    return FP8GlobalStateManager.get_fp8_recipe()
+
+
+def _make_linear(backend: BackendConfig | None, in_features: int, out_features: int) -> nn.Module:
+    if backend is not None and backend.linear != "torch":
+        return initialize_linear_module(
+            backend.linear, in_features, out_features, bias=False, dtype=torch.get_default_dtype()
+        )
+    return nn.Linear(in_features, out_features, bias=False)
+
+
+def _rotate_half(x: torch.Tensor) -> torch.Tensor:
+    x1, x2 = x.chunk(2, dim=-1)
+    return torch.cat((-x2, x1), dim=-1)
+
+
+def _apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    """Non-interleaved RoPE in fp32 (TE fused-RoPE numerics). ``cos``/``sin`` broadcast over heads."""
+    xf = x.float()
+    return (xf * cos + _rotate_half(xf) * sin).to(x.dtype)
+
+
+# ---------------------------------------------------------------------------------------------------
+# Modules
+# ---------------------------------------------------------------------------------------------------
+
+
+class DoryAttention(nn.Module):
+    """GQA attention with RoPE, nGPT q/k normalization, sigmoid output gate and fnGPT output norm."""
+
+    def __init__(self, config: DoryConfig, layer_idx: int, backend=None):
+        super().__init__()
+        self.layer_idx = layer_idx
+        self.layer_type = config.layer_types[layer_idx]
+        self.num_heads = config.num_attention_heads
+        self.num_kv_heads = config.num_key_value_heads
+        self.head_dim = config.head_dim
+        self.q_size = self.num_heads * self.head_dim
+        self.kv_size = self.num_kv_heads * self.head_dim
+        h = config.hidden_size
+        self.q_proj = _make_linear(backend, h, self.q_size)
+        self.k_proj = _make_linear(backend, h, self.kv_size)
+        self.v_proj = _make_linear(backend, h, self.kv_size)
+        self.g_proj = _make_linear(backend, h, self.q_size)
+        self.o_proj = _make_linear(backend, self.q_size, h)
+        std = config.initializer_range
+        self.sqk = nn.Parameter(torch.full((self.q_size,), std))
+        self.s_gate = nn.Parameter(torch.full((self.q_size,), std))
+        self.sqk_factor = self.head_dim**0.5 / std
+        g0 = config.attention_output_gate_logit_scale_init
+        if g0 is None:
+            g0 = config.hidden_size**0.5
+        self.s_gate_factor = g0**0.5 / std
+        self.softmax_scale = 1.0 / math.sqrt(self.head_dim)
+        # As in the reference implementation, window_size=(sliding_window, 0): sliding_window + 1 visible keys.
+        self.window = config.sliding_window if self.layer_type == "sliding_attention" else None
+        self.attn_impl = getattr(backend, "attn", "sdpa") if backend is not None else "sdpa"
+        self.te_attn = None
+        if self.attn_impl == "te":
+            from transformer_engine.pytorch.attention import DotProductAttention
+
+            self.te_attn = DotProductAttention(
+                num_attention_heads=self.num_heads,
+                kv_channels=self.head_dim,
+                num_gqa_groups=self.num_kv_heads,
+                attn_mask_type="causal",
+                softmax_scale=self.softmax_scale,
+                attention_dropout=0.0,
+            )
+
+    # Opaque to torch.compile: Inductor's own half-rotation kernels measured ~4x slower than TE's on H100.
+    @torch.compiler.disable
+    def _te_rope(self, q, k, inv_freq, is_thd, kwargs, token_freqs=None):
+        from transformer_engine.pytorch.attention.rope import apply_rotary_pos_emb
+
+        if is_thd and token_freqs is not None:
+            # Packed THD: TE's THD kernel launches a (max_seqlen x num_sequences) grid, so its cost grows with the
+            # number of documents times the longest one (25% of an H100 step at 131k tokens / ~100s of documents).
+            # Same kernel, linear grid: treat the packed tokens as one "sbhd" sequence with a per-token angle row
+            # (position-in-document * inv_freq, the very values the THD path reads) -> bit-identical output.
+            freqs = token_freqs.reshape(token_freqs.shape[0], 1, 1, -1)
+            q = apply_rotary_pos_emb(q.unsqueeze(1), freqs, tensor_format="sbhd", fused=True).squeeze(1)
+            k = apply_rotary_pos_emb(k.unsqueeze(1), freqs, tensor_format="sbhd", fused=True).squeeze(1)
+            return q, k
+        if is_thd:
+            cu_seqlens = kwargs.get("cu_seqlens_padded")
+            if cu_seqlens is None:
+                cu_seqlens = kwargs["cu_seqlens"]
+            # max_seqlen (= max padded length, an int resolved once per forward) avoids a host sync per layer;
+            # extra table rows are never read, so the rotation is unchanged.
+            max_len = kwargs.get("max_seqlen")
+            if max_len is None:
+                max_len = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
+        else:
+            cu_seqlens, max_len = None, q.shape[1]
+        freqs = torch.arange(max_len, device=q.device, dtype=torch.float32)[:, None] * inv_freq.float()
+        freqs = torch.cat((freqs, freqs), dim=-1)[:, None, None, :]
+        fmt = "thd" if is_thd else "bshd"
+        q = apply_rotary_pos_emb(q, freqs, tensor_format=fmt, fused=True, cu_seqlens=cu_seqlens)
+        k = apply_rotary_pos_emb(k, freqs, tensor_format=fmt, fused=True, cu_seqlens=cu_seqlens)
+        return q, k
+
+    @torch.compiler.disable
+    def _core_attention_te(self, q, k, v, is_thd, kwargs):
+        # window_size=(sliding_window, 0) for SWA layers, (-1, 0) otherwise.
+        window_size = (-1, 0) if self.window is None else (self.window, 0)
+        if is_thd:
+            cu_seqlens = kwargs["cu_seqlens"]
+            cu_padded = kwargs.get("cu_seqlens_padded")
+            max_seqlen = kwargs.get("max_seqlen")
+            if max_seqlen is None:
+                max_seqlen = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
+            out = self.te_attn(
+                q,
+                k,
+                v,
+                qkv_format="thd",
+                attn_mask_type="padding_causal",
+                cu_seqlens_q=cu_seqlens,
+                cu_seqlens_kv=cu_seqlens,
+                cu_seqlens_q_padded=cu_padded,
+                cu_seqlens_kv_padded=cu_padded,
+                max_seqlen_q=max_seqlen,
+                max_seqlen_kv=max_seqlen,
+                window_size=window_size,
+            )
+        else:
+            out = self.te_attn(q, k, v, qkv_format="bshd", attn_mask_type="causal", window_size=window_size)
+        return out.reshape(*q.shape[:-2], -1)
+
+    def _core_attention_sdpa(self, q, k, v, attention_mask, q_positions, k_positions):
+        # q: [B, S, H, D], k/v: [B, L, Hk, D]; explicit boolean mask handles padding, causality, windows.
+        allowed = k_positions[:, None, :] <= q_positions[:, :, None]
+        if self.window is not None:
+            allowed = allowed & (k_positions[:, None, :] >= q_positions[:, :, None] - self.window)
+        if attention_mask is not None:
+            allowed = allowed & attention_mask[:, None, :].bool()
+        groups = self.num_heads // self.num_kv_heads
+        out = F.scaled_dot_product_attention(
+            q.transpose(1, 2),
+            k.repeat_interleave(groups, dim=2).transpose(1, 2),
+            v.repeat_interleave(groups, dim=2).transpose(1, 2),
+            attn_mask=allowed[:, None],
+            scale=self.softmax_scale,
+        )
+        return out.transpose(1, 2)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        attention_mask: torch.Tensor | None = None,
+        past_key_values: Cache | None = None,
+        cache_layer_idx: int | None = None,
+        positions: torch.Tensor | None = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        is_thd = kwargs.get("qkv_format") == "thd"
+        lead = hidden_states.shape[:-1]
+        # One GEMM over [q; gate; k; v], the reference's fused QKV projection shape (bit-identical results;
+        # separate GEMMs make cuBLAS pick different kernels). Parameters keep the HF checkpoint layout.
+        if _fp8_enabled():
+            # FP8 (TE autocast): one TE linear per projection (FP8 GEMMs); not bit-exact with the reference.
+            q, gate, k, v = _te_linears(hidden_states, self.q_proj, self.g_proj, self.k_proj, self.v_proj)
+        else:
+            qgkv = F.linear(
+                hidden_states,
+                torch.cat([self.q_proj.weight, self.g_proj.weight, self.k_proj.weight, self.v_proj.weight]),
+            )
+            q, gate, k, v = qgkv.split([self.q_size, self.q_size, self.kv_size, self.kv_size], dim=-1)
+        q = q.reshape(*lead, self.num_heads, self.head_dim)
+        k = k.reshape(*lead, self.num_kv_heads, self.head_dim)
+        v = v.reshape(*lead, self.num_kv_heads, self.head_dim)
+
+        use_te = self.te_attn is not None and past_key_values is None and (is_thd or attention_mask is None)
+        if use_te:
+            # TE fused RoPE, as in the reference implementation (positions restart per packed sequence).
+            q, k = self._te_rope(q, k, position_embeddings[2], is_thd, kwargs, position_embeddings[3])
+        else:
+            cos, sin = position_embeddings[:2]
+            q = _apply_rope(q, cos, sin)
+            k = _apply_rope(k, cos, sin)
+        # nGPT q/k normalization after RoPE: q -> (sqk * f)^2 * norm(q), k -> norm(k).
+        q = ngpt_kernels.scaled_l2norm(q, (self.sqk * self.sqk_factor).view(self.num_heads, self.head_dim), NGPT_EPS)
+        k = justnorm(k)
+
+        if past_key_values is not None:
+            k, v = past_key_values.update(k.transpose(1, 2), v.transpose(1, 2), cache_layer_idx)
+            k, v = k.transpose(1, 2), v.transpose(1, 2)
+
+        # TE handles packed THD and unpadded BSHD; left-padded BSHD (TE assumes right padding) and
+        # KV-cached decoding use SDPA with an explicit mask.
+        if use_te:
+            out = self._core_attention_te(q, k, v, is_thd, kwargs)
+        else:
+            if is_thd:
+                raise ValueError("Packed THD attention requires backend.attn='te'.")
+            q_pos = positions
+            k_pos = (
+                positions
+                if past_key_values is None
+                else torch.arange(k.shape[1], device=k.device)[None].expand(k.shape[0], -1)
+            )
+            if past_key_values is not None:
+                q_pos = torch.arange(k.shape[1] - q.shape[1], k.shape[1], device=q.device)[None].expand(q.shape[0], -1)
+            out = self._core_attention_sdpa(q, k, v, attention_mask, q_pos, k_pos)
+        out = out.reshape(*lead, self.q_size)
+
+        # Output gate (the reference evaluates the logit scaling in the parameter/activation dtype).
+        # On GPU one fused kernel (bit-identical to the unfused ops, incl. the compiled gate) applies the scaled
+        # gate and the nGPT norm.
+        s_gate = (self.s_gate * self.s_gate_factor).square().to(gate.dtype)
+        out = ngpt_kernels.gated_l2norm(out, gate, s_gate, NGPT_EPS)
+        return _project(self.o_proj, out)
+
+
+class DoryMLP(nn.Module):
+    """SwiGLU MLP with nGPT ``suv`` scaling and fnGPT normalization of the activation."""
+
+    def __init__(self, config: DoryConfig, backend=None):
+        super().__init__()
+        h, f = config.hidden_size, config.intermediate_size
+        self.gate_proj = _make_linear(backend, h, f)
+        self.up_proj = _make_linear(backend, h, f)
+        self.down_proj = _make_linear(backend, f, h)
+        self.suv_gate = nn.Parameter(torch.ones(f))
+        self.suv_up = nn.Parameter(torch.ones(f))
+        self.suv_factor = h**0.5
+
+    def forward(self, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
+        sg, su = self.suv_gate.float() * self.suv_factor, self.suv_up.float() * self.suv_factor
+        if _fp8_enabled():
+            # FP8 (TE autocast): the projections run as TE linears; not bit-exact with the reference by construction.
+            gate, up = _te_linears(hidden_states, self.gate_proj, self.up_proj)
+            m = ngpt_kernels.scaled_swiglu_split(gate, up, sg, su)
+        else:
+            # One GEMM over [gate; up] (the reference's fused projection shape), as in DoryAttention.
+            gu = F.linear(hidden_states, torch.cat([self.gate_proj.weight, self.up_proj.weight]))
+            # nGPT suv scaling + SiLU gating in one fused kernel, bit-identical to the eager fp32/bf16 expression.
+            m = ngpt_kernels.scaled_swiglu(gu, sg, su)
+        return _project(self.down_proj, justnorm(m))
+
+
+class DoryBlock(nn.Module):
+    """One physical block: a single mixer followed by the nGPT SLERP residual update."""
+
+    def __init__(self, config: DoryConfig, layer_idx: int, backend=None):
+        super().__init__()
+        self.layer_idx = layer_idx
+        self.is_attention = config.layer_types[layer_idx] != "mlp"
+        self.alpha_scale = config.ngpt_alpha_init / config.initializer_range
+        std = config.initializer_range
+        if self.is_attention:
+            self.mixer = DoryAttention(config, layer_idx, backend)
+            self.attn_alpha = nn.Parameter(torch.full((config.hidden_size,), std))
+        else:
+            self.mixer = DoryMLP(config, backend)
+            self.mlp_alpha = nn.Parameter(torch.full((config.hidden_size,), std))
+
+    def forward(self, hidden_states: torch.Tensor, position_embeddings=None, fp8_recipe=None, **kwargs) -> torch.Tensor:
+        if fp8_recipe is not None and not _fp8_enabled():
+            # Activation-checkpoint recomputation: replay with the forward's FP8 recipe so the replay matches.
+            from transformer_engine.pytorch.quantization import autocast
+
+            with autocast(enabled=True, recipe=fp8_recipe):
+                return self._forward_impl(hidden_states, position_embeddings=position_embeddings, **kwargs)
+        return self._forward_impl(hidden_states, position_embeddings=position_embeddings, **kwargs)
+
+    def _forward_impl(self, hidden_states: torch.Tensor, position_embeddings=None, **kwargs) -> torch.Tensor:
+        if self.is_attention:
+            out = self.mixer(hidden_states, position_embeddings=position_embeddings, **kwargs)
+            return slerp_with_alpha(hidden_states, out, self.attn_alpha, self.alpha_scale)
+        out = self.mixer(hidden_states)
+        return slerp_with_alpha(hidden_states, out, self.mlp_alpha, self.alpha_scale)
+
+
+class DoryRotaryEmbedding(nn.Module):
+    """Per-layer-type RoPE tables (fp32). Frequencies are computed on the activations' device, as in the reference."""
+
+    def __init__(self, config: DoryConfig):
+        super().__init__()
+        self.head_dim = config.head_dim
+        self.thetas = {
+            kind: float(params["rope_theta"])
+            for kind, params in config.rope_parameters.items()
+            if kind in set(config.layer_types)
+        }
+
+    def compute_inv_freq(self, theta: float, device) -> torch.Tensor:
+        return 1.0 / (theta ** (torch.arange(0, self.head_dim, 2, dtype=torch.float32, device=device) / self.head_dim))
+
+    @torch.no_grad()
+    def forward(self, positions: torch.Tensor) -> dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+        out = {}
+        for kind, theta in self.thetas.items():
+            inv_freq = self.compute_inv_freq(theta, positions.device)
+            freqs = positions.float()[..., None] * inv_freq
+            emb = torch.cat((freqs, freqs), dim=-1).unsqueeze(-2)  # broadcast over heads
+            # (cos, sin) for the SDPA path, inv_freq and the per-token angle table ``emb`` for the TE kernels.
+            out[kind] = (emb.cos(), emb.sin(), inv_freq, emb)
+        return out
+
+
+class DoryBackbone(nn.Module):
+    """Embeddings and the input / recurrent / output blocks (see :class:`DoryForCausalLM` for the options)."""
+
+    def __init__(
+        self,
+        config: DoryConfig,
+        backend: BackendConfig | None = None,
+        *,
+        truncation_depth: int | None = None,
+        checkpoint_group_size: int = 0,
+        checkpoint_free_layers: int = 0,
+    ):
+        super().__init__()
+        self.config = config
+        self.truncation_depth = truncation_depth
+        self.checkpoint_group_size = checkpoint_group_size
+        self.checkpoint_free_layers = checkpoint_free_layers
+        self.embeddings = nn.Embedding(config.vocab_size, config.hidden_size)
+        self.layers = nn.ModuleList([DoryBlock(config, i, backend) for i in range(config.num_hidden_layers)])
+        self.rotary_emb = DoryRotaryEmbedding(config)
+
+    def _run_segment(self, layers, h, rope, cache_offset: int, all_hidden, **kw):
+        """Run consecutive blocks of one segment (input / one recurrent loop / output).
+
+        With ``checkpoint_group_size = k > 0`` (training), every ``k`` consecutive blocks are one activation
+        checkpoint, so only 1/k of the block inputs stay resident; numerics are unchanged. Blocks with
+        ``layer_idx >= num_hidden_layers - checkpoint_free_layers`` are never checkpointed.
+        """
+        k = self.checkpoint_group_size
+        if k <= 0 or not (self.training and torch.is_grad_enabled()):
+            for layer in layers:
+                h = self._run(layer, h, rope, cache_offset, **kw)
+                if all_hidden is not None:
+                    all_hidden.append(h)
+            return h
+        from torch.utils.checkpoint import checkpoint
+
+        def run_group(x, group):
+            for layer in group:
+                x = self._run(layer, x, rope, cache_offset, **kw)
+            return x
+
+        first_free = len(self.layers) - self.checkpoint_free_layers
+        for start in range(0, len(layers), k):
+            group = layers[start : start + k]
+            if all(layer.layer_idx >= first_free for layer in group):
+                h = run_group(h, group)
+            else:
+                h = checkpoint(run_group, h, group, use_reentrant=False)
+            if all_hidden is not None:
+                # Grouped training mode records the group outputs only (they are the checkpoint inputs, so no extra
+                # memory); the last entry is still the final hidden state (all fused-CE training needs).
+                all_hidden.append(h)
+        return h
+
+    def _run(self, layer: DoryBlock, h, rope, cache_offset: int, **kw):
+        kind = layer.mixer.layer_type if layer.is_attention else None
+        return layer(
+            h,
+            position_embeddings=rope[kind] if kind is not None else None,
+            cache_layer_idx=layer.layer_idx + cache_offset,
+            **kw,
+        )
+
+    def forward(
+        self,
+        inputs_embeds: torch.Tensor,
+        positions: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        past_key_values: Cache | None = None,
+        num_loops: int | None = None,
+        output_hidden_states: bool = False,
+        **kwargs,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...] | None]:
+        c = self.config
+        n_in, n_rec = c.n_input_layers, c.n_recurrent_layers
+        num_loops = c.n_recurrent_loops if num_loops is None else num_loops
+        rope = self.rotary_emb(positions)
+        kw = dict(attention_mask=attention_mask, past_key_values=past_key_values, positions=positions, **kwargs)
+        # Blocks re-enter this FP8 recipe when activation checkpointing replays them in backward (outside autocast).
+        kw["fp8_recipe"] = _fp8_recipe()
+        all_hidden = [] if output_hidden_states else None
+
+        h = self._run_segment(list(self.layers[:n_in]), inputs_embeds, rope, 0, all_hidden, **kw)
+
+        # Latent recurrence: input_copy initial state, residual input transform, replace output
+        # transform, with nGPT boundary normalization.
+        input_h = h
+        state = input_h
+        truncation = self.truncation_depth if self.training else None
+        grad_start = 0 if truncation is None or truncation >= num_loops else num_loops - truncation
+        for loop_idx in range(num_loops):
+            with torch.set_grad_enabled(torch.is_grad_enabled() and loop_idx >= grad_start):
+                h = justnorm(state + input_h)
+                # Independent per-loop KV cache slots: loop i of layer j uses slot i * num_layers + j.
+                recurrent = list(self.layers[n_in : n_in + n_rec])
+                # Truncated (no-grad) loops record no hidden states: training asks for them only for the final one,
+                # and keeping every block output of an un-checkpointed loop would cost one activation per block.
+                loop_hidden = all_hidden if loop_idx >= grad_start else None
+                h = self._run_segment(recurrent, h, rope, loop_idx * c.num_hidden_layers, loop_hidden, **kw)
+                state = justnorm(h)
+
+        h = self._run_segment(list(self.layers[n_in + n_rec :]), state, rope, 0, all_hidden, **kw)
+        return h, (tuple(all_hidden) if all_hidden is not None else None)
+
+
+class DoryLMHead(nn.Linear):
+    """Output projection with nGPT per-vocab logit scale ``logit_scale / initializer_range``.
+
+    With ``logits_dtype`` set, the GEMM accumulates in FP32 (:meth:`LMHead.linear`), the scale is applied in FP32
+    and the logits are returned in ``logits_dtype``. ``None`` keeps the reference numerics: the GEMM and the scaling
+    run in the weight's dtype.
+    """
+
+    def __init__(
+        self, hidden_size: int, vocab_size: int, initializer_range: float, logits_dtype: torch.dtype | None = None
+    ):
+        super().__init__(hidden_size, vocab_size, bias=False)
+        self.logit_scale = nn.Parameter(torch.full((vocab_size,), initializer_range))
+        self.logit_scale_factor = 1.0 / initializer_range
+        self.logits_dtype = logits_dtype
+
+    def effective_scale(self) -> torch.Tensor:
+        # (sz * (1 / std)) evaluated in the parameter dtype, as in the reference.
+        return self.logit_scale * self.logit_scale_factor
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Return the scaled logits of ``hidden_states``."""
+        if self.logits_dtype is not None:
+            logits = LMHead.linear(hidden_states, self.weight, logits_dtype=torch.float32)
+            return (self.effective_scale().float() * logits).to(self.logits_dtype)
+        logits = super().forward(hidden_states)
+        return (self.effective_scale() * logits).to(logits.dtype)
+
+    def logits_weight(self) -> torch.Tensor:
+        """Weight ``W`` with the logit scale folded in (``logits == hidden @ W.T``), for fused linear CE."""
+        return self.weight * self.effective_scale().unsqueeze(-1).to(self.weight.dtype)
+
+
+class DoryCache(DynamicCache):
+    """Growable full-length KV cache: one slot per (recurrent loop, layer) pair, created on first use."""
+
+    def __init__(self):
+        super().__init__()
+
+    def update(self, key_states, value_states, layer_idx, *args, **kwargs):
+        while len(self.layers) <= layer_idx:
+            self.layers.append(DynamicLayer())
+        return super().update(key_states, value_states, layer_idx, *args, **kwargs)
+
+    def get_seq_length(self, layer_idx: int = 0) -> int:
+        if len(self.layers) <= layer_idx:
+            return 0
+        return self.layers[layer_idx].get_seq_length()
+
+
+class DoryPreTrainedModel(PreTrainedModel):
+    config_class = DoryConfig
+    base_model_prefix = "backbone"
+    supports_gradient_checkpointing = True
+    _no_split_modules = ["DoryBlock"]
+    _skip_keys_device_placement = ["past_key_values"]
+    _supports_sdpa = True
+
+    @torch.no_grad()
+    def _init_weights(self, module: nn.Module) -> None:
+        # nGPT init: random rows projected onto the unit sphere along the hidden dimension (see
+        # ngpt_weight_specs); learned scales start at initializer_range (effective value 1 after their
+        # fixed factors). ``transformers.initialization`` skips parameters loaded from a checkpoint.
+        from transformers import initialization as init
+
+        std = self.config.initializer_range
+        for weight, axis in _module_ngpt_specs(module):
+            init.normal_(weight, 0.0, std)
+            init.copy_(weight, _normalize_along(weight, axis))
+        if isinstance(module, DoryLMHead):
+            init.constant_(module.logit_scale, std)
+        elif isinstance(module, DoryAttention):
+            init.constant_(module.sqk, std)
+            init.constant_(module.s_gate, std)
+        elif isinstance(module, DoryMLP):
+            init.ones_(module.suv_gate)
+            init.ones_(module.suv_up)
+        elif isinstance(module, DoryBlock):
+            init.constant_(module.attn_alpha if module.is_attention else module.mlp_alpha, std)
+
+
+@dataclass
+class DoryCausalLMOutput(CausalLMOutputWithPast):
+    pass
+
+
+class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin):
+    """Dory causal LM (BSHD with optional KV cache, or packed THD with TE attention).
+
+    Args:
+        config: The model configuration.
+        backend: Kernel selection; ``attn="te"`` is required for packed THD input. ``None`` uses SDPA and
+            ``torch.nn.Linear``.
+        loop_schedule: Training only. Per-step loop count (keys of :class:`LoopSchedule`), drawn by
+            :meth:`on_train_step_start`. ``None`` always runs ``config.n_recurrent_loops`` loops.
+        truncation_depth: Training only. Backpropagate through the last ``truncation_depth`` recurrent loops;
+            earlier loops run without gradients. ``None`` backpropagates through all loops.
+        checkpoint_group_size: Training only. Every ``checkpoint_group_size`` consecutive blocks of a segment form one
+            activation checkpoint (``0`` disables it). Replaces the trainer's per-block activation checkpointing.
+        checkpoint_free_layers: Training only. The last ``checkpoint_free_layers`` blocks are never checkpointed.
+        fsdp_root_layers: Blocks (``"16-55"``, ``"0,2,4-7"`` or a list of ids) that stay in the root FSDP unit instead
+            of their own units. Required for the recurrent block when ``loop_schedule`` gives data-parallel ranks
+            different loop counts.
+        logits_dtype: Dtype of the logits (see :class:`DoryLMHead`). ``None`` keeps the reference numerics.
+    """
+
+    tie_word_embeddings_support: TieSupport = TieSupport.UNTIED_ONLY
+    _keep_in_fp32_modules = ["rotary_emb"]
+    # Transformer Engine modules carry an ``_extra_state`` buffer that HF checkpoints do not store.
+    _keys_to_ignore_on_load_missing = [r"\._extra_state$"]
+
+    @dataclass(frozen=True)
+    class ModelCapabilities:
+        """Declared parallelism capabilities for this model class."""
+
+        supports_tp: bool = False
+        supports_cp: bool = False
+        supports_pp: bool = False
+        supports_ep: bool = False
+        # Packed sequences need backend.attn="te".
+        supports_thd: bool = True
+
+    def __init__(
+        self,
+        config: DoryConfig,
+        backend: BackendConfig | None = None,
+        *,
+        loop_schedule: dict | None = None,
+        truncation_depth: int | None = None,
+        checkpoint_group_size: int = 0,
+        checkpoint_free_layers: int = 0,
+        fsdp_root_layers: str | int | list | None = None,
+        logits_dtype: torch.dtype | None = None,
+    ):
+        reject_unsupported_tie_word_embeddings(type(self), config)
+        super().__init__(config)
+        if truncation_depth is not None and truncation_depth < 1:
+            raise ValueError(f"truncation_depth must be >= 1 or None, got {truncation_depth}")
+        if checkpoint_group_size < 0 or checkpoint_free_layers < 0:
+            raise ValueError("checkpoint_group_size and checkpoint_free_layers must be >= 0")
+        self.backend = backend
+        self.loop_schedule = LoopSchedule.from_config(loop_schedule) if loop_schedule is not None else None
+        self.fsdp_root_layers = parse_layer_ids(fsdp_root_layers) if fsdp_root_layers is not None else []
+        self.backbone = DoryBackbone(
+            config,
+            backend,
+            truncation_depth=truncation_depth,
+            checkpoint_group_size=checkpoint_group_size,
+            checkpoint_free_layers=checkpoint_free_layers,
+        )
+        self.lm_head = DoryLMHead(config.hidden_size, config.vocab_size, config.initializer_range, logits_dtype)
+        self._train_num_loops: int | None = None  # set by ``on_train_step_start``
+        self.post_init()
+
+    def get_input_embeddings(self) -> nn.Module:
+        """Return the token embedding."""
+        return self.backbone.embeddings
+
+    def set_input_embeddings(self, value: nn.Module) -> None:
+        """Replace the token embedding."""
+        self.backbone.embeddings = value
+
+    def get_output_embeddings(self) -> nn.Module:
+        """Return the LM head."""
+        return self.lm_head
+
+    def ngpt_weight_specs(self) -> list[tuple[str, torch.Tensor, int]]:
+        """Weights to re-normalize after each optimizer step (see :func:`ngpt.normalize_ngpt_weights`)."""
+        return ngpt_weight_specs(self)
+
+    def on_train_step_start(
+        self, step: int, dp_group: torch.distributed.ProcessGroup | None = None
+    ) -> dict[str, float] | None:
+        """Training hook, called once per step before the forward: draw this rank's loop count.
+
+        With ``loop_schedule`` set, training-mode forwards without an explicit ``num_loops`` run the drawn number of
+        recurrent loops. Returns ``{"num_loops": k}`` for logging, or ``None`` without a schedule.
+        """
+        if self.loop_schedule is None:
+            self._train_num_loops = None
+            return None
+        dp_size = dp_group.size() if dp_group is not None else 1
+        dp_rank = dp_group.rank() if dp_group is not None else 0
+        if dp_size > 1:
+            self._check_recurrent_block_is_root_owned()
+        if self.backbone.checkpoint_group_size and any(
+            hasattr(m, "_checkpoint_wrapped_module") for m in self.backbone.modules()
+        ):
+            raise ValueError(
+                "checkpoint_group_size replaces per-block activation checkpointing: disable the trainer's "
+                "activation checkpointing"
+            )
+        self._train_num_loops = self.loop_schedule(step, dp_rank, dp_size)
+        return {"num_loops": float(self._train_num_loops)}
+
+    def on_optimizer_step(self, optimizer: torch.optim.Optimizer | None = None) -> None:
+        """Training hook, called after every optimizer step: project the nGPT weights back onto the unit sphere."""
+        normalize_ngpt_weights(self.ngpt_weight_specs(), optimizer)
+
+    def _check_recurrent_block_is_root_owned(self) -> None:
+        c = self.config
+        owned = set(self.fsdp_root_layers)
+        missing = [i for i in range(c.n_input_layers, c.n_input_layers + c.n_recurrent_layers) if i not in owned]
+        if missing:
+            raise ValueError(
+                "loop_schedule with data parallelism needs the recurrent block owned by the root FSDP unit: set "
+                f"fsdp_root_layers to cover {c.n_input_layers}-{c.n_input_layers + c.n_recurrent_layers - 1} "
+                f"(missing {missing})"
+            )
+
+    def _supports_default_dynamic_cache(self) -> bool:
+        # HF's DynamicCache has one slot per physical layer; the recurrent block needs one per loop.
+        return False
+
+    def prepare_inputs_for_generation(
+        self,
+        input_ids: torch.LongTensor,
+        past_key_values: Cache | None = None,
+        attention_mask: torch.Tensor | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        use_cache: bool = True,
+        **kwargs,
+    ):
+        # Explicit ``inputs_embeds``: ``generate`` only accepts embeddings (e.g. multimodal inputs spliced in)
+        # when this signature names the argument.
+        if past_key_values is None and use_cache:
+            past_key_values = DoryCache()
+        return super().prepare_inputs_for_generation(
+            input_ids,
+            past_key_values=past_key_values,
+            attention_mask=attention_mask,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            **kwargs,
+        )
+
+    def forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        past_key_values: Cache | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        labels: torch.LongTensor | None = None,
+        use_cache: bool | None = None,
+        output_hidden_states: bool | None = None,
+        return_dict: bool | None = None,
+        compute_logits: bool = True,
+        num_loops: int | None = None,
+        **kwargs: Any,
+    ) -> CausalLMOutputWithPast:
+        is_thd = kwargs.get("qkv_format") == "thd"
+        if num_loops is None and self.training:
+            num_loops = self._train_num_loops
+        for key in ("cache_position", "logits_to_keep", "padding_mask", "output_attentions"):
+            kwargs.pop(key, None)
+        if inputs_embeds is None:
+            inputs_embeds = self.backbone.embeddings(input_ids)
+        if is_thd:
+            use_cache = False
+            if inputs_embeds.ndim == 3:
+                inputs_embeds = inputs_embeds.squeeze(0)
+            if position_ids is None:
+                raise ValueError("Packed THD input requires position_ids.")
+            positions = position_ids.reshape(-1)
+            for key in ("cu_seqlens", "cu_seqlens_padded"):
+                if isinstance(kwargs.get(key), torch.Tensor):
+                    value = kwargs[key].reshape(-1)
+                    kwargs[key] = value[value != -1000].contiguous()
+            if isinstance(kwargs.get("max_seqlen"), torch.Tensor):
+                kwargs["max_seqlen"] = int(kwargs["max_seqlen"].item())
+            attention_mask = None
+        else:
+            if use_cache and past_key_values is None:
+                past_key_values = DoryCache()
+            past_len = past_key_values.get_seq_length() if past_key_values is not None else 0
+            if position_ids is not None:
+                positions = position_ids
+            elif attention_mask is not None:
+                # Left padding: count valid tokens so RoPE positions start at 0 for each row.
+                positions = (attention_mask.long().cumsum(-1) - 1).clamp(min=0)
+                positions = positions[:, -inputs_embeds.shape[1] :]
+            else:
+                positions = torch.arange(past_len, past_len + inputs_embeds.shape[1], device=inputs_embeds.device)
+                positions = positions[None].expand(inputs_embeds.shape[0], -1)
+            if attention_mask is not None and past_key_values is None and attention_mask.all():
+                attention_mask = None  # no padding: plain causal kernels
+            if past_key_values is None and not use_cache:
+                past_key_values = None
+
+        hidden, all_hidden = self.backbone(
+            inputs_embeds,
+            positions,
+            attention_mask=attention_mask,
+            past_key_values=past_key_values if use_cache else None,
+            num_loops=num_loops,
+            output_hidden_states=bool(output_hidden_states),
+            **kwargs,
+        )
+        if output_hidden_states:
+            all_hidden = all_hidden + (hidden,)
+        logits = self.lm_head(hidden) if compute_logits else None
+        if logits is not None and is_thd:
+            logits = logits.unsqueeze(0)
+        loss = None
+        if labels is not None and logits is not None:
+            loss = F.cross_entropy(
+                logits[..., :-1, :].float().reshape(-1, logits.shape[-1]),
+                labels[..., 1:].reshape(-1),
+                ignore_index=-100,
+            )
+        if logits is None:
+            # Fused-CE training path: a plain dict keeps ``out["logits"]`` accessible (HF ModelOutput drops None).
+            return {"loss": loss, "logits": None, "hidden_states": all_hidden, "past_key_values": None}
+        return DoryCausalLMOutput(
+            loss=loss,
+            logits=logits,
+            past_key_values=past_key_values if use_cache else None,
+            hidden_states=all_hidden,
+        )
+
+
+# ---------------------------------------------------------------------------------------------------
+# nGPT weight normalization (training): the unit-sphere projection applied after every optimizer step.
+# ---------------------------------------------------------------------------------------------------
+
+
+def _normalize_along(weight: torch.Tensor, axis: int) -> torch.Tensor:
+    w = weight.float()
+    return (w / (w.square().sum(dim=axis, keepdim=True).sqrt() + NGPT_EPS)).to(weight.dtype)
+
+
+def _module_ngpt_specs(module: nn.Module) -> list[tuple[torch.Tensor, int]]:
+    # (weight, axis): axis=1 normalizes each row over the hidden input dim; axis=0 normalizes each
+    # column over the hidden output dim.
+    if isinstance(module, DoryAttention):
+        return [(m.weight, 1) for m in (module.q_proj, module.k_proj, module.v_proj, module.g_proj)] + [
+            (module.o_proj.weight, 0)
+        ]
+    if isinstance(module, DoryMLP):
+        return [(module.gate_proj.weight, 1), (module.up_proj.weight, 1), (module.down_proj.weight, 0)]
+    if isinstance(module, nn.Embedding):
+        return [(module.weight, 1)]
+    if isinstance(module, DoryLMHead):
+        return [(module.weight, 1)]
+    return []
+
+
+def ngpt_weight_specs(model: nn.Module) -> list[tuple[str, torch.Tensor, int]]:
+    """Return ``(name, parameter, axis)`` for every Dory weight kept on the unit sphere."""
+    by_id = {id(p): n for n, p in model.named_parameters()}
+    specs = []
+    for module in model.modules():
+        for weight, axis in _module_ngpt_specs(module):
+            if id(weight) in by_id:
+                specs.append((by_id[id(weight)], weight, axis))
+    return specs
+
+
+DoryForCausalLM.parallelizer = PARALLELIZER
+ModelClass = DoryForCausalLM
