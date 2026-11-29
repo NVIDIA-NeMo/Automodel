@@ -1316,6 +1316,22 @@ class TestInplaceLoadViews:
         assert "model.layers.0.mlp.experts.down_projs" not in out
         assert mixin._inplace_loaded_native_keys == set()
 
+    def test_inplace_loaded_keys_are_validated_with_the_expert_ids_of_their_own_layer(self):
+        # This rank holds the last expert of each layer: expert 1 of layer 0, expert 2 of layer 1.
+        mixin = _per_layer_mixin()
+        hf_state_dict = {}
+        for layer, expert_id, width in ((0, 1, 2), (1, 2, 4)):
+            mixin._last_expert_ids = [expert_id]
+            for projection in ("gate_and_up_projs", "down_projs"):
+                mixin._register_inplace_loaded_key(f"model.layers.{layer}.mlp.experts.{projection}", None)
+            prefix = f"model.layers.{layer}.mlp.experts.{expert_id}"
+            hf_state_dict[f"{prefix}.up_proj.weight"] = torch.randn(width, 3)
+            hf_state_dict[f"{prefix}.down_proj.weight"] = torch.randn(3, width)
+
+        # Validation must not look for expert 2 in layer 0, which has two experts.
+        assert mixin._from_hf_w_merged_experts(hf_state_dict) == {}
+        assert mixin._inplace_loaded_native_keys == set()
+
     def test_save_conversion_does_not_poison_later_from_hf(self):
         mixin = MockMoEStateDictMixin(n_experts=2, inter_dim=3)
         grouped_gate_up = torch.arange(2 * 4 * 6, dtype=torch.float32).reshape(2, 4, 6)

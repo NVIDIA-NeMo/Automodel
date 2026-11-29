@@ -1718,3 +1718,21 @@ def test_model_without_global_or_per_layer_moe_shape_raises():
 
     with pytest.raises(AttributeError, match="n_routed_experts"):
         NemotronV3Model(config, backend=_torch_backend())
+
+
+def test_model_reads_per_layer_moe_shape_from_block_config_objects():
+    from types import SimpleNamespace
+
+    from nemo_automodel.components.models.nemotron_v3.model import NemotronV3Model
+
+    # The released config class turns each block_configs entry into an object with attributes.
+    config = _per_layer_moe_config()
+    config.block_configs = [SimpleNamespace(**block) for block in config.block_configs]
+    model = NemotronV3Model(config, backend=_torch_backend())
+
+    assert sorted(model.moe_config.layer_configs) == [0, 2]
+    for layer_idx, n_experts, top_k, width in ((0, 4, 2, 64), (2, 6, 3, 96)):
+        assert model.layers[str(layer_idx)].mixer.gate.topk == top_k
+        experts = model.layers[str(layer_idx)].mixer.experts
+        assert experts.gate_and_up_projs.shape == (n_experts, 256, width)
+        assert experts.down_projs.shape == (n_experts, width, 256)
