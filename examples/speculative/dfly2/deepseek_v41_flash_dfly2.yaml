@@ -21,10 +21,7 @@
 #
 # This is a production-scale configuration. Adapt the node count, EP size,
 # accumulation, data paths, and checkpoint path to the cluster. EP size must
-# divide the target's 384 routed experts, and the number of ranks must split the
-# draft's 128 routed experts the way its checkpoint expects: of the rank counts
-# from 12 to 128 that divide 384, only 16, 32, 64 and 128 do (setup refuses the
-# others rather than hang at the first checkpoint).
+# divide the target's 384 routed experts.
 #
 # Launch the same command on every node and vary --node-rank:
 #   torchrun --nnodes=16 --node-rank=0 --nproc_per_node=4 \

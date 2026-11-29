@@ -1212,7 +1212,7 @@ class TrainDSparkRecipe(SpecDecodeRecipeBase):
         """Build the draft owned by the target's model package."""
         return target_config.build_dspark_draft(margs)
 
-    def _build_trainer_module(self, recipe_cfg, confidence_head_alpha: float) -> torch.nn.Module:
+    def _build_trainer_module(self, recipe_cfg: ConfigNode, confidence_head_alpha: float) -> torch.nn.Module:
         """Build the training wrapper that runs the draft and computes its objective."""
         return DSparkTrainerModule(
             self.draft_model,

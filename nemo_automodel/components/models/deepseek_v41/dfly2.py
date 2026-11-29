@@ -913,6 +913,4 @@ class DeepseekV41DFly2Model(nn.Module):
         )
 
 
-# Attention submodules a draft layer copies from its paired target layer.
-
 __all__ = ["DeepseekV41DFly2Config", "DeepseekV41DFly2Model", "default_dfly2_backend"]

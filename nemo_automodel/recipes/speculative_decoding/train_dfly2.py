@@ -36,6 +36,7 @@ from pathlib import Path
 import torch
 
 from nemo_automodel.components.config._arg_parser import parse_args_and_load_config
+from nemo_automodel.components.config.loader import ConfigNode
 from nemo_automodel.components.speculative.dfly2 import DFly2TargetModel, DFly2TrainerModule, ModelOwnedDFly2Provider
 from nemo_automodel.components.speculative.dspark.core import DSparkStepMetrics
 from nemo_automodel.components.speculative.dspark.registry import ModelOwnedDSparkProvider
@@ -87,44 +88,13 @@ def check_dfly2_checkpoint_settings(
         raise ValueError(f"draft_weights_path={path!r} was trained with other DFly2 settings: {mismatched}.")
 
 
-def check_fsdp_expert_split(num_experts: int, world_size: int) -> None:
-    """Refuse an FSDP2 world size under which the draft's routed experts cannot be checkpointed.
-
-    FSDP2 shards the grouped expert tensors along the expert dimension like ``torch.chunk``
-    (``ceil(experts / ranks)`` per rank, the last ranks short), while the checkpoint export
-    expects the balanced split (the remainder spread over the first ranks). Where the two
-    differ, the first save raises on some ranks and the others wait in a collective.
-
-    Args:
-        num_experts: Routed experts per draft layer.
-        world_size: Ranks the draft is sharded over.
-
-    Raises:
-        ValueError: The two splits differ for ``world_size``.
-    """
-
-    def splits_agree(ranks: int) -> bool:
-        chunked = [len(part) for part in torch.arange(num_experts).chunk(ranks)]
-        chunked += [0] * (ranks - len(chunked))
-        balanced = [num_experts // ranks + (rank < num_experts % ranks) for rank in range(ranks)]
-        return chunked == balanced
-
-    if world_size > 1 and not splits_agree(world_size):
-        usable = [ranks for ranks in range(2, 2 * num_experts + 1) if splits_agree(ranks)]
-        raise ValueError(
-            f"An FSDP2 world size of {world_size} cannot checkpoint the draft's {num_experts} routed experts per "
-            f"layer: FSDP2 splits them like torch.chunk and the checkpoint export expects an even split. "
-            f"Use one of {usable}."
-        )
-
-
 class TrainDFly2Recipe(TrainDSparkRecipe):
     """Recipe for DFly2 draft-model training on a colocated sparse-attention target."""
 
     # The released draft has no confidence head, so a run that does not ask for one can warm-start from it.
     default_confidence_head_alpha = 0.0
 
-    def setup(self):
+    def setup(self) -> None:
         """Reject the DSpark options DFly2 does not support, then build everything via the DSpark recipe."""
         recipe_cfg = self.cfg.recipe_args
         unsupported = {
@@ -171,18 +141,11 @@ class TrainDFly2Recipe(TrainDSparkRecipe):
                 mask_token_id=int(margs.mask_token_id),
             )
         draft_model = target_config.build_dfly2_draft(options)
-        dist_cfg = self.cfg.get("distributed", None)
-        strategy = str(dist_cfg.get("strategy", "fsdp2")).lower() if dist_cfg is not None else "fsdp2"
-        checkpoint_cfg = self.cfg.get("checkpoint", None)
-        saves = checkpoint_cfg is None or bool(checkpoint_cfg.get("enabled", True))
-        if strategy == "fsdp2" and saves:
-            # Fail here rather than hang at the first checkpoint.
-            check_fsdp_expert_split(draft_model.moe_config.n_routed_experts, self.dist_env.world_size)
         # Collective over the sharded target: every rank builds the draft and gathers the same tensors.
         draft_model.initialize_from_target(self.target_model)
         return draft_model
 
-    def _build_trainer_module(self, recipe_cfg, confidence_head_alpha: float) -> torch.nn.Module:
+    def _build_trainer_module(self, recipe_cfg: ConfigNode, confidence_head_alpha: float) -> torch.nn.Module:
         """Build the DFly2 trainer wrapper (D-PACE-weighted LK plus confidence)."""
         return DFly2TrainerModule(
             self.draft_model,
@@ -199,7 +162,7 @@ class TrainDFly2Recipe(TrainDSparkRecipe):
             heads.append(draft_model.confidence_head)
         return [*draft_model.layers, *heads]
 
-    def _forward_batch(self, batch) -> DSparkStepMetrics:
+    def _forward_batch(self, batch: dict[str, torch.Tensor]) -> DSparkStepMetrics:
         """Run the frozen target once and train the draft on its paired layers' keys."""
         batch = {k: v.to(self.device, non_blocking=True) for k, v in batch.items()}
         target_batch = self.target_wrapper.generate_batch(
@@ -215,7 +178,7 @@ class TrainDFly2Recipe(TrainDSparkRecipe):
         )
 
 
-def main(config_path: str | None = None):
+def main(config_path: str | None = None) -> None:
     """Entrypoint for ``TrainDFly2Recipe``."""
     cfg = parse_args_and_load_config(config_path)
     trainer = TrainDFly2Recipe(cfg)

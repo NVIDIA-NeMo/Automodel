@@ -92,13 +92,6 @@ warm-starting from the released draft, lower it (for example to `5.0e-6`), or th
 first steps move the converged draft away from its optimum.
 
 <Note>
-The number of ranks must split the draft's 128 routed experts the way its checkpoint
-expects: FSDP2 shards them like `torch.chunk`, the export expects an even split. Of the
-rank counts from 12 to 128 that divide the target's 384 experts, only 16, 32, 64, and
-128 qualify; setup refuses the others rather than hang at the first checkpoint.
-</Note>
-
-<Note>
 The DFly2 path trains against a colocated text target on unpacked rows. Sequence
 packing, image inputs, the precomputed and remote target backends, and TP, PP,
 and CP are not supported.
