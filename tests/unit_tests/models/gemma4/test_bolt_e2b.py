@@ -221,7 +221,7 @@ def test_e2b_image_text_forward_backward(config: Gemma4Config) -> None:
 
 def test_e2b_missing_live_tensor_is_rejected(tmp_path: Path, config: Gemma4Config) -> None:
     """Legacy extra tensors must not make missing active model weights acceptable."""
-    reference = HFGemma4(config).float()
+    reference = HFGemma4(copy.deepcopy(config)).float()
     source = tmp_path / "source"
     _legacy_checkpoint(source, reference)
     shard = source / "model-00001-of-00001.safetensors"
