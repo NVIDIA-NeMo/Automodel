@@ -161,6 +161,8 @@ class TestQwen3NextStateDictAdapter:
         moe_config.n_routed_experts = overrides.get("n_routed_experts", 8)
         moe_config.moe_inter_dim = overrides.get("moe_inter_dim", 512)
         moe_config.expert_bias = overrides.get("expert_bias", False)
+        # Like a real MoEConfig without layer_configs, every layer uses this config.
+        moe_config.for_layer.return_value = moe_config
         for key, value in overrides.items():
             setattr(moe_config, key, value)
         return moe_config
