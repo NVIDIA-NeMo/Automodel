@@ -223,6 +223,8 @@ def test_confidence_head_reads_detached_draft_states() -> None:
     draft = _draft(enable_confidence_head=True, confidence_head_stop_gradient=True)
     draft.initialize_embeddings_and_head(embed_tokens=torch.nn.Embedding(64, 16), lm_head=torch.nn.Linear(16, 64))
     sequence = 10
+    normalized = []
+    draft.final_norm.register_forward_hook(lambda module, args, output: normalized.append(output))
     outputs = draft(
         torch.randint(0, 60, (1, sequence)),
         torch.ones(1, sequence),
@@ -231,6 +233,9 @@ def test_confidence_head_reads_detached_draft_states() -> None:
         torch.randn(1, sequence, 16),
     )
     assert outputs.confidence_pred.shape == (1, 4, 2) and outputs.confidence_pred.dtype == torch.float32
+    # The head reads the final-normalized states.
+    expected = draft.confidence_head(normalized[0].view(1, 4, 3, 16)[:, :, 1:])
+    torch.testing.assert_close(outputs.confidence_pred, expected, rtol=0, atol=0)
     outputs.confidence_pred.sum().backward()
     assert draft.confidence_head.confidence_proj.weight.grad is not None
     assert all(parameter.grad is None for parameter in draft.layers.parameters())
@@ -415,6 +420,11 @@ def _fsdp_training_worker(rank: int, rendezvous: str, reference_path: str, compu
             flat = torch.cat([grad.flatten() for grad in grads.values()])
             expected = torch.cat([reference[name].flatten() for name in grads])
             assert (flat - expected).norm() <= 0.05 * expected.norm()
+            # Per tensor too, except the last layer's FFN mix, whose reference gradient is near zero.
+            last_mix = f"draft_model.layers.{len(_PAIRED_LAYERS) - 1}.ffn_hc."
+            for name, grad in grads.items():
+                if not name.startswith(last_mix):
+                    assert (grad - reference[name]).norm() <= 0.1 * reference[name].norm() + 1e-6, name
     finally:
         dist.destroy_process_group()
 
@@ -666,6 +676,16 @@ def test_attentive_correction_starts_from_the_last_layer_closed() -> None:
     draft = _draft()
     source = draft.layers[-1].attn
     correction = draft.hidden_correction.attention
+    with torch.no_grad():
+        # Fresh norms and sinks match on both sides; give the source its own values.
+        for module in (source.q_norm, source.wq_b, source.kv_norm, source.wo_a, source.sinks_param):
+            for parameter in module.parameters():
+                parameter.normal_(std=0.5)
+        draft.initialize_attentive_correction()
+    for name in ("q_norm", "wq_b", "kv_norm", "wo_a"):
+        theirs = getattr(source, name).state_dict()
+        for key, value in getattr(correction, name).state_dict().items():
+            torch.testing.assert_close(value, theirs[key], rtol=0, atol=0, msg=f"{name}.{key}")
     # The hidden columns of the query and key inputs take the layer's projections; the
     # previous-embedding columns start at zero, and so does the output.
     torch.testing.assert_close(correction.q_in.weight[:, :16], source.wq_a.weight, rtol=0, atol=0)
@@ -684,6 +704,19 @@ def test_recipe_starts_each_draft_layer_from_its_paired_target_layer() -> None:
     from nemo_automodel.recipes.speculative_decoding.train_dspark import _DraftArgs
 
     target = _target()
+    with torch.no_grad():
+        # Fresh norms and sinks match on both sides; give the source its own values.
+        for layer_id in _PAIRED_LAYERS:
+            paired = target.model.layers[str(layer_id)]
+            for module in (
+                paired.attn.sinks_param,
+                paired.attn.q_norm,
+                paired.attn.kv_norm,
+                paired.attn_norm,
+                paired.ffn_norm,
+            ):
+                for parameter in module.parameters():
+                    parameter.normal_(std=0.5)
     recipe = TrainDFly2Recipe.__new__(TrainDFly2Recipe)
     recipe.cfg = ConfigNode({"recipe_args": {"draft_attn_backend": "eager", "confidence_head_stop_gradient": False}})
     recipe.dist_env = SimpleNamespace(world_size=1)
