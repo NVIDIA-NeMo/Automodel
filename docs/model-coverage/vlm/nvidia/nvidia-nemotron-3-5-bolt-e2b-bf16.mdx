@@ -128,7 +128,6 @@ training-source archive SHA-256 was `a0c1c671d8116e1dffd162532a2ff6fbf7fb4349041
 
 Solid lines show a 15-step trailing mean; faint lines retain all 250 observed losses per run.
 The dotted line marks the first epoch boundary. The table below reports the raw final-step loss.
-[Download all training-loss points](./bolt-e2b-e4b-training-loss.csv).
 
 ### Validation Token Accuracy
 
@@ -155,7 +154,6 @@ it does not assess the correctness of a freely generated answer or clinical deci
 At epoch 2, E4B leads by 1.71 percentage points for SFT and 1.72 percentage points for LoRA.
 The curves show two observed validation points per run. These subset experiments describe these
 configurations and do not establish broader model quality or minimum GPU-memory requirements.
-[Download validation counts and accuracy](./bolt-e2b-e4b-validation-accuracy.csv).
 
 As a loading check, recomputed SFT loss reproduces the original logs within `2.3e-7` after reconstructing
 the original distributed sampler's four repeated examples. Original SFT validation saw 504 samples;
