@@ -45,7 +45,7 @@ uv run automodel examples/vlm_finetune/nemotron_3_5_bolt/nemotron_3_5_bolt_e4b_p
 | Batch | `local_batch_size=1`, `global_batch_size=8` | `local_batch_size=1`, `global_batch_size=8` |
 | Attention | Eager | SDPA |
 | Adapter | None | LoRA `dim=16`, `alpha=32` on the language model linear layers |
-| Optimizer | AdamW, `lr=1e-5` | AdamW, `lr=2e-4`, cosine decay |
+| Optimizer | TE FusedAdam with FP32 master weights, `lr=1e-5` | AdamW, `lr=2e-4`, cosine decay |
 | Frozen modules | Vision and audio towers | Vision and audio towers, plus the base weights |
 
 Both recipes set `dataset.chat_template` and `validation_dataset.chat_template` to the chat template shipped
