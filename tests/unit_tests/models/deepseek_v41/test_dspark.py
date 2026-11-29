@@ -22,6 +22,7 @@ from safetensors.torch import save_file
 
 from nemo_automodel.components.checkpoint.checkpointing import Checkpointer, CheckpointingConfig
 from nemo_automodel.components.models.common import BackendConfig
+from nemo_automodel.components.models.common.utils import cast_model_to_dtype
 from nemo_automodel.components.models.deepseek_v41.config import DeepseekV41DSparkConfig, DeepseekV41TextConfig
 from nemo_automodel.components.models.deepseek_v41.dspark import DeepseekV41DSparkBackbone, DeepseekV41DSparkModel
 from nemo_automodel.components.models.deepseek_v41.quantization import quantize_cache
@@ -242,6 +243,28 @@ def test_warm_start_reads_the_draft_embedded_in_a_released_checkpoint(tmp_path: 
     assert (state["mtp.2.confidence_head.proj.weight"] == 3).all()
     torch.testing.assert_close(state["embed_tokens.weight"], embed_before, rtol=0, atol=0)
     torch.testing.assert_close(state["lm_head.weight"], lm_head_before, rtol=0, atol=0)
+
+
+def test_warm_start_keeps_fp32_router_biases(tmp_path: Path) -> None:
+    """The recipe casts the draft to BF16 before it loads weights; the router bias must stay FP32."""
+    backend = BackendConfig(attn="eager", linear="torch", rms_norm="torch_fp32", experts="torch", dispatcher="torch")
+    source = DeepseekV41DSparkModel(_config(), backend, num_anchors=1, enable_confidence_head=True)
+    # Router biases that BF16 cannot hold, stored in FP32 as the release stores them.
+    router_bias = torch.arange(4) / 7 + 0.1
+    assert not torch.equal(router_bias.to(torch.bfloat16).float(), router_bias)
+    released = source.state_dict_adapter.to_hf(source.state_dict())
+    released["mtp.0.ffn.gate.bias"] = router_bias.clone()
+    save_file({key: value.contiguous() for key, value in released.items()}, tmp_path / "model.safetensors")
+
+    draft = DeepseekV41DSparkModel(_config(), backend, num_anchors=1, enable_confidence_head=True)
+    cast_model_to_dtype(draft, torch.bfloat16)
+    load_dspark_draft_weights(
+        draft, str(tmp_path), keep_target_embeddings=True, target_layer_ids=[0, 1], mask_token_id=31
+    )
+
+    torch.testing.assert_close(draft.mtp[0].ffn.gate.e_score_correction_bias, router_bias, rtol=0, atol=0)
+    exported = draft.state_dict_adapter.to_hf(draft.state_dict())
+    torch.testing.assert_close(exported["mtp.0.ffn.gate.bias"], router_bias, rtol=0, atol=0)
 
 
 def test_quantized_checkpoint_load_and_training_resume(tmp_path: Path) -> None:

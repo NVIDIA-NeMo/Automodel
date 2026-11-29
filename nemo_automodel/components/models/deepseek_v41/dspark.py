@@ -574,6 +574,7 @@ class DeepseekV41DSparkModel(DeepseekV41DSparkBackbone):
         "attn_hc",
         "ffn_hc",
         "attn.sinks_param",
+        "e_score_correction_bias",
         "bias_vl",
         "confidence_head",
     ]
