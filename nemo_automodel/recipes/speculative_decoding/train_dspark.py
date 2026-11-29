@@ -38,6 +38,7 @@ from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
 from nemo_automodel._transformers import NeMoAutoModelForCausalLM, NeMoAutoModelForImageTextToText
 from nemo_automodel._transformers.auto_tokenizer import NeMoAutoTokenizer
 from nemo_automodel.components.config._arg_parser import parse_args_and_load_config
+from nemo_automodel.components.config.loader import ConfigNode
 from nemo_automodel.components.datasets.llm.dspark_cache import (
     DTYPE_MAP,
     build_cached_dspark_dataloader,
@@ -1192,7 +1193,7 @@ class TrainDSparkRecipe(SpecDecodeRecipeBase):
             self.trackio_logger = trackio_cfg.build(run_config=self.cfg.to_yaml_dict(use_orig_values=True))
             logger.info("Trackio experiment tracking enabled")
 
-    def _resolve_confidence_head_alpha(self, recipe_cfg) -> float:
+    def _resolve_confidence_head_alpha(self, recipe_cfg: ConfigNode) -> float:
         """Return ``recipe_args.confidence_head_alpha``, or this recipe's default when it is not set."""
         return float(recipe_cfg.get("confidence_head_alpha", self.default_confidence_head_alpha))
 

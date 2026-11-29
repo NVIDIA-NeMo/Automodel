@@ -536,6 +536,7 @@ class DeepseekV41DFly2Model(nn.Module):
         "attn_hc",
         "ffn_hc",
         "attn.sinks_param",
+        "e_score_correction_bias",
         "bias_vl",
         "attention.attn_sink",
         "attention.block_sink",
@@ -703,10 +704,22 @@ class DeepseekV41DFly2Model(nn.Module):
         target_layers = target.model.layers
         for layer, layer_id in zip(self.layers, self.dfly2_config.target_layer_ids):
             source = target_layers[str(layer_id)]
-            pairs = [(layer.attn_norm, source.attn_norm), (layer.ffn_norm, source.ffn_norm)]
-            pairs += [(getattr(layer.attn, name), getattr(source.attn, name)) for name in _ATTENTION_INIT_MODULES]
-            pairs += [(layer.attn_hc, source.attn_hc), (layer.ffn_hc, source.ffn_hc)]
-            pairs.append((layer.ffn.shared_experts, source.ffn.shared_experts))
+            attn, source_attn = layer.attn, source.attn
+            pairs = [
+                (layer.attn_norm, source.attn_norm),
+                (layer.ffn_norm, source.ffn_norm),
+                (attn.wq_a, source_attn.wq_a),
+                (attn.q_norm, source_attn.q_norm),
+                (attn.wq_b, source_attn.wq_b),
+                (attn.wkv, source_attn.wkv),
+                (attn.kv_norm, source_attn.kv_norm),
+                (attn.wo_a, source_attn.wo_a),
+                (attn.wo_b, source_attn.wo_b),
+                (attn.sinks_param, source_attn.sinks_param),
+                (layer.attn_hc, source.attn_hc),
+                (layer.ffn_hc, source.ffn_hc),
+                (layer.ffn.shared_experts, source.ffn.shared_experts),
+            ]
             for draft_module, target_module in pairs:
                 for name, parameter in draft_module.named_parameters():
                     value = target_module.get_parameter(name)
@@ -901,6 +914,5 @@ class DeepseekV41DFly2Model(nn.Module):
 
 
 # Attention submodules a draft layer copies from its paired target layer.
-_ATTENTION_INIT_MODULES = ("wq_a", "q_norm", "wq_b", "wkv", "kv_norm", "wo_a", "wo_b", "sinks_param")
 
 __all__ = ["DeepseekV41DFly2Config", "DeepseekV41DFly2Model", "default_dfly2_backend"]

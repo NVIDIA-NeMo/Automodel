@@ -97,6 +97,34 @@ def _compute_distances(
     return torch.cat(tvs).reshape(output_shape), torch.cat(kls).reshape(output_shape)
 
 
+@torch.no_grad()
+def _token_cross_entropy(
+    draft_logits: torch.Tensor, target_ids: torch.Tensor, chunk_size: int = _PROBABILITY_CHUNK_TOKENS
+) -> torch.Tensor:
+    """Compute the draft's FP32 cross entropy on the corpus tokens, chunked and without autograd.
+
+    It only sets the detached D-PACE weights and the logged ``ce``, so no full-vocabulary
+    log-softmax is kept for the backward pass.
+
+    Args:
+        draft_logits: Tensor of shape [..., vocab].
+        target_ids: Integer tensor of shape [...].
+        chunk_size: Slots per chunk.
+
+    Returns:
+        Tensor of shape [...].
+    """
+    flat_logits = draft_logits.reshape(-1, draft_logits.shape[-1])
+    flat_targets = target_ids.reshape(-1)
+    losses = [
+        F.cross_entropy(
+            flat_logits[start : start + chunk_size].float(), flat_targets[start : start + chunk_size], reduction="none"
+        )
+        for start in range(0, flat_logits.shape[0], chunk_size)
+    ]
+    return torch.cat(losses).view_as(target_ids)
+
+
 def compute_dfly2_loss(
     *,
     outputs: DSparkForwardOutput,
@@ -132,10 +160,8 @@ def compute_dfly2_loss(
     eval_mask = outputs.eval_mask
     mask = eval_mask.to(torch.float32)
 
-    token_ce = F.cross_entropy(
-        draft_logits.flatten(0, -2).float(), outputs.target_ids.reshape(-1), reduction="none"
-    ).view_as(mask)
-    weights = dpace_position_weights(token_ce.detach(), mask, eval_mask, dpace_alpha=dpace_alpha) * mask
+    token_ce = _token_cross_entropy(draft_logits, outputs.target_ids)
+    weights = dpace_position_weights(token_ce, mask, eval_mask, dpace_alpha=dpace_alpha) * mask
     tv, kl = _compute_distances(draft_logits, target_logits)
     mixing = torch.exp(-float(lk_eta) * (1.0 - tv).detach())
     lk = mixing * kl + (1.0 - mixing) * tv

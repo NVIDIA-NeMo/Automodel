@@ -173,7 +173,9 @@ class TrainDFly2Recipe(TrainDSparkRecipe):
         draft_model = target_config.build_dfly2_draft(options)
         dist_cfg = self.cfg.get("distributed", None)
         strategy = str(dist_cfg.get("strategy", "fsdp2")).lower() if dist_cfg is not None else "fsdp2"
-        if strategy == "fsdp2":
+        checkpoint_cfg = self.cfg.get("checkpoint", None)
+        saves = checkpoint_cfg is None or bool(checkpoint_cfg.get("enabled", True))
+        if strategy == "fsdp2" and saves:
             # Fail here rather than hang at the first checkpoint.
             check_fsdp_expert_split(draft_model.moe_config.n_routed_experts, self.dist_env.world_size)
         # Collective over the sharded target: every rank builds the draft and gathers the same tensors.

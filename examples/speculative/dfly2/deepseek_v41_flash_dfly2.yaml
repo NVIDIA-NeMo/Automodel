@@ -103,7 +103,7 @@ recipe_args:
   dpace_alpha: 0.5
   lk_eta: 3.0
   # The released draft has no confidence head; a positive weight adds one, trained
-  # on detached backbone states (confidence_head_stop_gradient).
+  # on the detached final-normalized draft states (confidence_head_stop_gradient).
   confidence_head_alpha: 0.0
 
   # --- frozen DeepSeek V4.1 target backend ---
