@@ -44,7 +44,8 @@ rng:
 model:
   _target_: nemo_automodel.NeMoAutoModelForImageTextToText.from_pretrained
   pretrained_model_name_or_path: google/gemma-4-E4B-it
-  torch_dtype: torch.bfloat16
+  # FP32 master weights and AdamW state; FSDP2's default mp_policy keeps forward/backward in BF16.
+  dtype: float32
   use_liger_kernel: true
   use_sdpa_patching: false
   # Use TransformerEngine DotProductAttention (FlashAttention-3).

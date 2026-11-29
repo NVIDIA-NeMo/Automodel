@@ -37,7 +37,8 @@ rng:
 model:
   _target_: nemo_automodel.NeMoAutoModelForImageTextToText.from_pretrained
   pretrained_model_name_or_path: google/gemma-4-E2B-it
-  torch_dtype: torch.bfloat16
+  # FP32 master weights and AdamW state; FSDP2's default mp_policy keeps forward/backward in BF16.
+  dtype: float32
   use_liger_kernel: true
   use_sdpa_patching: false
   attn_implementation: eager
@@ -61,6 +62,8 @@ distributed:
   cp_size: 1
 
   sequence_parallel: false
+  # Needed with FP32 weights on 2 x 80 GB GPUs: without it the run hits CUDA OOM partway through the first epoch.
+  activation_checkpointing: true
 
 loss_fn:
   _target_: nemo_automodel.components.loss.masked_ce.MaskedCrossEntropy
