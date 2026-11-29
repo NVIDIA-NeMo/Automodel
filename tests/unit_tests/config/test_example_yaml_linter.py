@@ -269,6 +269,8 @@ def test_linter_requires_perf_testing_schedule():
         ("    fake_balanced_gate: null\n", "`fake_balanced_gate` must be a boolean"),
         ("    fake_balanced_gate: []\n", "`fake_balanced_gate` must be a boolean"),
         ("    fake_balanced_gate: {}\n", "`fake_balanced_gate` must be a boolean"),
+        ("    benchmark_static_routing: 1\n", "`benchmark_static_routing` must be a boolean"),
+        ("    benchmark_static_routing: null\n", "`benchmark_static_routing` must be a boolean"),
         ("    parallelism: {}\n", "unknown key `parallelism`"),
         ("    nightly: true\n", "unknown key `nightly`"),
         ("    2: true\n", "key `2` must be a string"),
@@ -279,6 +281,23 @@ def test_linter_rejects_invalid_perf_testing(block: str, expected: str):
 
     assert len(errors) == 1
     assert expected in errors[0].message
+
+
+def test_linter_accepts_static_routing_with_the_balanced_gate():
+    assert _perf_errors("    fake_balanced_gate: true\n    benchmark_static_routing: true\n") == []
+
+
+def test_linter_accepts_disabled_static_routing_without_the_balanced_gate():
+    assert _perf_errors("    benchmark_static_routing: false\n") == []
+
+
+@pytest.mark.parametrize("gate", ["", "    fake_balanced_gate: false\n"])
+def test_linter_rejects_static_routing_without_the_balanced_gate(gate: str):
+    errors = _perf_errors(gate + "    benchmark_static_routing: true\n")
+
+    assert len(errors) == 1
+    assert "requires `fake_balanced_gate: true`" in errors[0].message
+    assert errors[0].line == (6 if gate else 5)
 
 
 def test_linter_rejects_non_mapping_perf_testing():

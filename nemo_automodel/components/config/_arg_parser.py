@@ -126,6 +126,11 @@ def parse_args_and_load_config(default_cfg_path: str | None = None, argv: list[s
     return cfg
 
 
+# Performance-only routing switches. Each one sets the ``BackendConfig`` field of the same name.
+# ``benchmark_static_routing`` additionally requires the balanced gate, which ``BackendConfig`` enforces.
+_PERF_BACKEND_KEYS = ("fake_balanced_gate", "benchmark_static_routing")
+
+
 def _apply_benchmark_overrides(cfg: ConfigNode, *, explicit_keys: set[str]) -> None:
     """Apply performance measurement defaults without replacing canonical workload settings.
 
@@ -139,10 +144,10 @@ def _apply_benchmark_overrides(cfg: ConfigNode, *, explicit_keys: set[str]) -> N
     perf = cfg.get("ci.perf_testing")
     if not isinstance(perf, ConfigNode):
         raise ValueError("--benchmark requires a ci.perf_testing mapping in the canonical training YAML")
-    unknown = set(perf.to_yaml_dict()) - {"schedule", "time", "fake_balanced_gate", "validation"}
+    unknown = set(perf.to_yaml_dict()) - {"schedule", "time", "validation", *_PERF_BACKEND_KEYS}
     if unknown:
         raise ValueError(f"ci.perf_testing contains unsupported settings: {sorted(unknown)}")
-    for key in ("fake_balanced_gate", "validation"):
+    for key in (*_PERF_BACKEND_KEYS, "validation"):
         if key in perf and not isinstance(perf.get(key), bool):
             raise ValueError(f"ci.perf_testing.{key} must be a boolean")
 
@@ -154,8 +159,9 @@ def _apply_benchmark_overrides(cfg: ConfigNode, *, explicit_keys: set[str]) -> N
     if not perf.get("validation", False):
         defaults["step_scheduler.val_every_steps"] = None
         defaults["step_scheduler.validate_on_checkpoint"] = False
-    if "fake_balanced_gate" in perf:
-        defaults["model.backend.fake_balanced_gate"] = perf.fake_balanced_gate
+    for key in _PERF_BACKEND_KEYS:
+        if key in perf:
+            defaults[f"model.backend.{key}"] = perf.get(key)
     for key, value in defaults.items():
         if not any(key == explicit or key.startswith(explicit + ".") for explicit in explicit_keys):
             cfg.set_by_dotted(key, value)

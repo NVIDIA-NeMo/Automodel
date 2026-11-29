@@ -209,7 +209,8 @@ def _lint_ci_nemo_ci_schedule(
     return []
 
 
-PERF_TESTING_KEYS = ("schedule", "time", "fake_balanced_gate", "validation")
+PERF_TESTING_KEYS = ("schedule", "time", "fake_balanced_gate", "benchmark_static_routing", "validation")
+PERF_TESTING_BOOLEAN_KEYS = ("fake_balanced_gate", "benchmark_static_routing", "validation")
 PERF_TESTING_SCHEDULES = ("nightly", "weekly", "disabled")
 CI_TIME_FORMAT = "%H:%M:%S"  # Same format that tests/ci_tests/utils/generate_ci_tests.py parses for `ci.time`.
 
@@ -223,7 +224,10 @@ def _lint_ci_perf_testing(
 
     - ``schedule``: required, one of ``PERF_TESTING_SCHEDULES``. ``disabled`` keeps the settings but pauses the runs.
     - ``time``: ``HH:MM:SS`` wall time of the run, parsed like ``ci.time``.
-    - ``fake_balanced_gate``: optional boolean; the only performance-specific model override.
+    - ``fake_balanced_gate``: optional boolean; sets ``model.backend.fake_balanced_gate``.
+    - ``benchmark_static_routing``: optional boolean; sets ``model.backend.benchmark_static_routing``.
+      ``true`` requires ``fake_balanced_gate: true``. It caches the first microbatch's routing metadata,
+      so only fixed-shape synthetic recipes may enable it.
     - ``validation``: optional boolean, default false; true preserves the recipe's validation cadence.
 
     ``ci.deprecated: true`` applies to the section as well: a deprecated recipe runs no tests.
@@ -284,9 +288,15 @@ def _lint_perf_testing_values(
         error(f"`schedule` must be one of {', '.join(PERF_TESTING_SCHEDULES)}.", section_lines.get("schedule"))
     if "time" in section and not _is_ci_time(section["time"]):
         error('`time` must be a "HH:MM:SS" string, the same format as `ci.time`.', section_lines.get("time"))
-    for key in ("fake_balanced_gate", "validation"):
+    for key in PERF_TESTING_BOOLEAN_KEYS:
         if key in section and not isinstance(section[key], bool):
             error(f"`{key}` must be a boolean.", section_lines.get(key))
+    if section.get("benchmark_static_routing") is True and section.get("fake_balanced_gate") is not True:
+        error(
+            "`benchmark_static_routing: true` requires `fake_balanced_gate: true`; "
+            "the cached routing metadata is only valid under the balanced gate.",
+            section_lines.get("benchmark_static_routing"),
+        )
     return errors
 
 

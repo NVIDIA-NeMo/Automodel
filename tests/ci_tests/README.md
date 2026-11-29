@@ -111,6 +111,7 @@ ci:
     schedule: weekly              # Required. nightly, weekly, or disabled (keeps the settings, pauses the runs)
     time: "00:40:00"              # Optional. Wall time of the performance run (HH:MM:SS, same format as ci.time)
     fake_balanced_gate: false     # Optional boolean. Omit to use the recipe's own MoE routing setting
+    benchmark_static_routing: false # Optional boolean. true needs fake_balanced_gate: true and fixed-shape batches
     validation: false            # Optional boolean. Default false; true uses the recipe's validation cadence
 ```
 
@@ -119,9 +120,14 @@ sequence packing, batch sizes, model/backend settings, precision, optimizer, and
 settings in the recipe itself when changing the workload users should run. Generic `config_overrides` are
 not supported in `ci.perf_testing`.
 
-The only optional model change is `fake_balanced_gate`, which maps to `model.backend.fake_balanced_gate`.
-Omitting it preserves the recipe's setting. Results with a fake gate must be identified as balanced-routing
-measurements, not presented as the throughput of real routing. Performance runs skip validation by default:
+The optional model changes are `fake_balanced_gate` and `benchmark_static_routing`, which map to the
+`model.backend` fields of the same names. Omitting either preserves the recipe's setting. Results with a fake
+gate must be identified as balanced-routing measurements, not presented as the throughput of real routing.
+`benchmark_static_routing: true` requires `fake_balanced_gate: true`. It caches the first microbatch's routing
+metadata to skip per-microbatch host syncs, so set it only on recipes whose batches all have the same shape,
+such as the synthetic `llm_pretrain` counterparts of the legacy benchmarks.
+
+Performance runs skip validation by default:
 omitting `validation` or setting it to `false` disables both periodic and checkpoint-triggered validation.
 Set `validation: true` to use the recipe's `step_scheduler.val_every_steps` and
 `step_scheduler.validate_on_checkpoint` settings. This option applies only to performance CI;

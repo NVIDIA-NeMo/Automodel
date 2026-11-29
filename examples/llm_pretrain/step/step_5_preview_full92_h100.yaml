@@ -120,3 +120,4 @@ ci:
   perf_testing:
     schedule: weekly
     fake_balanced_gate: true
+    benchmark_static_routing: true

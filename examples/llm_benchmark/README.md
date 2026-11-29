@@ -3,8 +3,9 @@
 The standalone synthetic recipes are retained while they migrate to the
 [`ci.perf_testing` system in PR #4637](https://github.com/NVIDIA-NeMo/Automodel/pull/4637).
 Make runtime tuning changes in the canonical training recipe. Performance settings
-allow scheduling, walltime, and optional booleans `fake_balanced_gate` and `validation`; they do
-not permit another copy of the model, data, batches, parallelism or optimizer.
+allow scheduling, walltime, and optional booleans `fake_balanced_gate`,
+`benchmark_static_routing` and `validation`; they do not permit another copy of the
+model, data, batches, parallelism or optimizer.
 Balanced-gate results must be labeled: they remove routing imbalance and are not
 measurements of learned routing.
 
@@ -15,8 +16,9 @@ automodel examples/llm_pretrain/qwen/qwen3_moe_30b_te_deepep.yaml \
   --benchmark --nproc-per-node 8
 ```
 
-The flag applies `ci.perf_testing.fake_balanced_gate` when specified, disables
-checkpoint saving, and defaults to 50 steps with no epoch limit. Validation is
+The flag applies `ci.perf_testing.fake_balanced_gate` and
+`ci.perf_testing.benchmark_static_routing` when specified, disables checkpoint saving,
+and defaults to 50 steps with no epoch limit. Validation is
 disabled unless `ci.perf_testing.validation: true` retains the recipe's cadence.
 Explicit CLI settings take precedence; for example, add
 `--step_scheduler.max_steps 100` for a longer run. Model, dataset, batch,
@@ -49,11 +51,12 @@ learning quality or convergence on real text.
 The canonical configs contain the benchmark's model initialization, precision,
 kernels, loss, optimizer, parallelism and global/local batches. Their normal route
 uses real gates; only `ci.perf_testing.fake_balanced_gate` enables balanced gates.
-Kimi and Step-5 keep synthetic-only `benchmark_static_routing` disabled in both
-normal and performance runs because it cannot represent real routing. This is a
-recorded difference from the two Kimi and one Step-5 legacy synthetic runs. The
-seven Qwen3-MoE GB200 counterparts use FA4 attention, unlike their TE or compiled
-SDPA legacy benchmarks.
+Synthetic-only `benchmark_static_routing` stays disabled in normal runs because it
+cannot represent real routing. The two Kimi, the Step-5 and the Qwen3-30B BF16 GB200
+counterparts enable it for performance runs with
+`ci.perf_testing.benchmark_static_routing: true`, as their legacy benchmarks do. It
+requires the balanced gate and fixed-shape batches. The seven Qwen3-MoE GB200
+counterparts use FA4 attention, unlike their TE or compiled SDPA legacy benchmarks.
 
 The legacy `qwen/qwen3_moe_30b_te_fp8.yaml` and `moonlight/moonlight_16b_te_fp8.yaml`
 put activation checkpointing and resharding in a top-level `parallelizer` section,
@@ -157,10 +160,12 @@ benchmarks; their effect on finetuning convergence has not been validated.
 
 The packed Qwen30B GB200 recipes use FA4 attention, unlike their TE or compiled SDPA
 legacy benchmarks. The packed Qwen30B MXFP8 recipe keeps RoPE fusion disabled because
-its THD path has a documented NaN-gradient issue. Kimi and Step-5 static routing stay
-disabled. None of these exceptions is hidden in performance overrides. No current
-legacy benchmark enables a positive `packed_sequence_size`; fixed-length synthetic
-data alone does not request THD packing.
+its THD path has a documented NaN-gradient issue. Static routing stays disabled in
+these finetuning recipes, including the Kimi, Step-5 and Qwen3-30B BF16 GB200 ones: it
+is only valid when every microbatch has the same shape, and these supervised recipes
+have not been checked for that. None of these exceptions is hidden in performance
+overrides. No current legacy benchmark enables a positive `packed_sequence_size`;
+fixed-length synthetic data alone does not request THD packing.
 
 GLM-4.7 Flash finetuning explicitly sets `gate_precision: float32`. The benchmark
 and pretraining configs omit this setting, and `Glm4MoeLiteForCausalLM` resolves it

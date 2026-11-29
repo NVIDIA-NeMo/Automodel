@@ -60,6 +60,7 @@ def test_benchmark_defaults_preserve_canonical_workload(canonical_yaml: Path) ->
     assert cfg.step_scheduler.val_every_steps is None
     assert cfg.step_scheduler.validate_on_checkpoint is False
     assert cfg.model.backend.fake_balanced_gate is False
+    assert "benchmark_static_routing" not in cfg.model.backend
     assert cfg.step_scheduler.global_batch_size == 256
     assert cfg.step_scheduler.local_batch_size == 4
     assert cfg.model.backend.attn == "sdpa"
@@ -87,6 +88,21 @@ def test_benchmark_metadata_controls_validation_and_gate(
     assert cfg.checkpoint.enabled is False
 
 
+@pytest.mark.parametrize("static_routing", [True, False])
+def test_benchmark_metadata_controls_static_routing(canonical_yaml: Path, static_routing: bool) -> None:
+    """Static routing reaches the backend only through the benchmark flag, next to the balanced gate."""
+    data = yaml.safe_load(canonical_yaml.read_text())
+    data["model"]["backend"]["benchmark_static_routing"] = not static_routing
+    data["ci"]["perf_testing"].update(fake_balanced_gate=True, benchmark_static_routing=static_routing)
+    canonical_yaml.write_text(yaml.safe_dump(data))
+    cfg = parse_args_and_load_config(str(canonical_yaml), argv=["--benchmark"])
+    assert cfg.model.backend.benchmark_static_routing is static_routing
+    assert cfg.model.backend.fake_balanced_gate is True
+    normal = parse_args_and_load_config(str(canonical_yaml), argv=[])
+    assert normal.model.backend.benchmark_static_routing is (not static_routing)
+    assert normal.model.backend.fake_balanced_gate is False
+
+
 @pytest.mark.parametrize("flag_first", [True, False])
 def test_explicit_cli_settings_win_over_benchmark_defaults(canonical_yaml: Path, flag_first: bool) -> None:
     """Explicit budgets and metadata overrides work regardless of flag order."""
@@ -103,6 +119,10 @@ def test_explicit_cli_settings_win_over_benchmark_defaults(canonical_yaml: Path,
         "true",
         "--model.backend.fake_balanced_gate",
         "false",
+        "--ci.perf_testing.benchmark_static_routing",
+        "true",
+        "--model.backend.benchmark_static_routing",
+        "false",
     ]
     argv = ["--benchmark", *overrides] if flag_first else [*overrides, "--benchmark"]
     cfg = parse_args_and_load_config(str(canonical_yaml), argv=argv)
@@ -111,6 +131,7 @@ def test_explicit_cli_settings_win_over_benchmark_defaults(canonical_yaml: Path,
     assert cfg.checkpoint.enabled is True
     assert cfg.step_scheduler.val_every_steps == 10
     assert cfg.model.backend.fake_balanced_gate is False
+    assert cfg.model.backend.benchmark_static_routing is False
 
 
 def test_normal_launch_retains_training_settings(canonical_yaml: Path) -> None:
@@ -127,6 +148,7 @@ def test_normal_launch_retains_training_settings(canonical_yaml: Path) -> None:
         ({"validation": 1}, "validation must be a boolean"),
         ({"fake_balanced_gate": None}, "fake_balanced_gate must be a boolean"),
         ({"fake_balanced_gate": "invalid"}, "fake_balanced_gate must be a boolean"),
+        ({"benchmark_static_routing": 1}, "benchmark_static_routing must be a boolean"),
         ({"overrides": {"dataset": "synthetic"}}, "unsupported settings"),
     ],
 )
