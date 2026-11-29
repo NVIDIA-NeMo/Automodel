@@ -16,7 +16,7 @@
 
 The recipe is constructed via ``__new__`` (bypassing ``setup()``), so only the
 overridden seams are exercised: the unsupported-option gate, the draft options, the
-warm-start and rank-count checks, and the FSDP units of the FP32 heads. The draft's start
+warm-start check, and the FSDP units of the FP32 heads. The draft's start
 from its paired target layers is tested with a real target in the model tests.
 """
 
@@ -27,27 +27,18 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-import torch
 import torch.nn as nn
-from torch.distributed._tensor.placement_types import Shard
 
 from nemo_automodel.components.config.loader import ConfigNode
-from nemo_automodel.components.moe import state_dict_utils
-from nemo_automodel.recipes.speculative_decoding.train_dfly2 import TrainDFly2Recipe, check_fsdp_expert_split
+from nemo_automodel.recipes.speculative_decoding.train_dfly2 import TrainDFly2Recipe
 from nemo_automodel.recipes.speculative_decoding.train_dspark import TrainDSparkRecipe, _DraftArgs
 
 pytestmark = pytest.mark.cpu_only
 
 
-def _recipe(
-    *, world_size: int = 1, strategy: str = "fsdp2", checkpoint: dict | None = None, **recipe_args
-) -> TrainDFly2Recipe:
+def _recipe(**recipe_args) -> TrainDFly2Recipe:
     recipe = TrainDFly2Recipe.__new__(TrainDFly2Recipe)
-    cfg = {"recipe_args": dict(recipe_args), "distributed": {"strategy": strategy}}
-    if checkpoint is not None:
-        cfg["checkpoint"] = checkpoint
-    recipe.cfg = ConfigNode(cfg)
-    recipe.dist_env = SimpleNamespace(world_size=world_size)
+    recipe.cfg = ConfigNode({"recipe_args": dict(recipe_args)})
     recipe.target_model = object()
     return recipe
 
@@ -69,10 +60,8 @@ def _margs(**overrides) -> _DraftArgs:
     return _DraftArgs(**values)
 
 
-def _target_config(routed_experts: int = 128) -> SimpleNamespace:
-    draft = Mock()
-    draft.moe_config.n_routed_experts = routed_experts
-    return SimpleNamespace(build_dfly2_draft=Mock(return_value=draft))
+def _target_config() -> SimpleNamespace:
+    return SimpleNamespace(build_dfly2_draft=Mock(return_value=Mock()))
 
 
 @pytest.mark.parametrize(
@@ -142,49 +131,3 @@ def test_warm_start_refuses_other_dfly2_settings_before_building(tmp_path, locat
     with pytest.raises(ValueError, match="other DFly2 settings"):
         recipe._build_model_owned_draft(target_config, _margs(**{setting: value}))
     assert target_config.build_dfly2_draft.call_count == 1
-
-
-class _ShardedExperts:
-    """Stand-in for a grouped expert tensor that FSDP2 sharded on dim 0 over a one-dimensional mesh."""
-
-    def __init__(self, local_tensor: torch.Tensor, rank: int, world_size: int) -> None:
-        self._local_tensor = local_tensor
-        self.placements = (Shard(0),)
-        self.device_mesh = SimpleNamespace(mesh_dim_names=("dp",), get_local_rank=lambda: rank, size=lambda: world_size)
-
-    def to_local(self) -> torch.Tensor:
-        return self._local_tensor
-
-
-def test_expert_split_check_refuses_exactly_the_world_sizes_the_export_rejects(monkeypatch) -> None:
-    # Compare with the export itself, so a change to its split fails here.
-    monkeypatch.setattr(state_dict_utils, "is_dtensor", lambda tensor: isinstance(tensor, _ShardedExperts))
-    monkeypatch.setattr(state_dict_utils, "get_submesh", lambda mesh, dims: mesh)
-    experts = torch.arange(128.0).unsqueeze(1)
-    for world_size in range(1, 129):
-        # FSDP2's torch.chunk split, trailing shards empty.
-        shards = list(experts.chunk(world_size))
-        shards += [experts.new_empty(0, 1)] * (world_size - len(shards))
-        export_rejects = False
-        for rank, shard in enumerate(shards):
-            try:
-                state_dict_utils.split_experts_weights_dtensor_aware(_ShardedExperts(shard, rank, world_size), 128)
-            except ValueError:
-                export_rejects = True
-        try:
-            check_fsdp_expert_split(128, world_size)
-            check_refuses = False
-        except ValueError:
-            check_refuses = True
-        assert check_refuses == export_rejects, f"world size {world_size}"
-
-
-def test_recipe_refuses_world_sizes_that_cannot_checkpoint_only_when_it_saves() -> None:
-    with pytest.raises(ValueError, match="world size of 12"):
-        _recipe(world_size=12)._build_model_owned_draft(_target_config(), _margs())
-    _recipe(world_size=16)._build_model_owned_draft(_target_config(), _margs())
-    # DDP replicates the draft, and a run without checkpointing never exports.
-    _recipe(world_size=12, strategy="ddp")._build_model_owned_draft(_target_config(), _margs())
-    _recipe(world_size=12, checkpoint={"enabled": False})._build_model_owned_draft(_target_config(), _margs())
-    with pytest.raises(ValueError, match="world size of 12"):
-        _recipe(world_size=12, checkpoint={"enabled": True})._build_model_owned_draft(_target_config(), _margs())

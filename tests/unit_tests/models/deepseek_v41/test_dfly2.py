@@ -21,6 +21,7 @@ import torch
 from safetensors.torch import save_file
 
 from nemo_automodel.components.models.common import BackendConfig
+from nemo_automodel.components.models.common.utils import cast_model_to_dtype
 from nemo_automodel.components.models.deepseek_v41.config import (
     DeepseekV41Config,
     DeepseekV41TextConfig,
@@ -280,6 +281,12 @@ def test_warm_start_reads_the_released_layout(tmp_path: Path) -> None:
     with torch.no_grad():
         source.mtp_fusion.gate.fill_(0.5)
         source.hidden_correction.attention.block_sink.weight.fill_(-1.0)
+        # A router bias that BF16 cannot hold.
+        source.layers[0].ffn.gate.e_score_correction_bias.copy_(torch.arange(4) / 7 + 0.1)
+    router_bias = source.layers[0].ffn.gate.e_score_correction_bias.clone()
+    assert not torch.equal(router_bias.to(torch.bfloat16).float(), router_bias)
+    # Both drafts go through the recipe's BF16 cast.
+    cast_model_to_dtype(source, torch.bfloat16)
     released = source.state_dict_adapter.to_hf(source.state_dict())
     # The release ships neither the shared embedding nor the head.
     released = {
@@ -290,10 +297,14 @@ def test_warm_start_reads_the_released_layout(tmp_path: Path) -> None:
     save_file(released, str(tmp_path / "model.safetensors"))
 
     draft = _draft()
+    cast_model_to_dtype(draft, torch.bfloat16)
     draft.initialize_embeddings_and_head(embed_tokens=torch.nn.Embedding(64, 16), lm_head=torch.nn.Linear(16, 64))
     load_dspark_draft_weights(
         draft, str(tmp_path), keep_target_embeddings=True, target_layer_ids=list(_PAIRED_LAYERS), mask_token_id=63
     )
+    torch.testing.assert_close(draft.layers[0].ffn.gate.e_score_correction_bias, router_bias, rtol=0, atol=0)
+    exported = draft.state_dict_adapter.to_hf(draft.state_dict())
+    torch.testing.assert_close(exported["model.layers.0.ffn.gate.bias"], router_bias, rtol=0, atol=0)
     torch.testing.assert_close(draft.mtp_fusion.gate, source.mtp_fusion.gate)
     torch.testing.assert_close(
         draft.hidden_correction.attention.block_sink.weight, source.hidden_correction.attention.block_sink.weight
@@ -424,7 +435,7 @@ def _fsdp_training_worker(rank: int, rendezvous: str, reference_path: str, compu
             last_mix = f"draft_model.layers.{len(_PAIRED_LAYERS) - 1}.ffn_hc."
             for name, grad in grads.items():
                 if not name.startswith(last_mix):
-                    assert (grad - reference[name]).norm() <= 0.1 * reference[name].norm() + 1e-6, name
+                    assert (grad - reference[name]).norm() <= 0.1 * reference[name].norm() + 1e-8, name
     finally:
         dist.destroy_process_group()
 
@@ -705,7 +716,7 @@ def test_recipe_starts_each_draft_layer_from_its_paired_target_layer() -> None:
 
     target = _target()
     with torch.no_grad():
-        # Fresh norms and sinks match on both sides; give the source its own values.
+        # Fresh norms, sinks and mHC mixes match on both sides; give the source its own values.
         for layer_id in _PAIRED_LAYERS:
             paired = target.model.layers[str(layer_id)]
             for module in (
@@ -714,6 +725,8 @@ def test_recipe_starts_each_draft_layer_from_its_paired_target_layer() -> None:
                 paired.attn.kv_norm,
                 paired.attn_norm,
                 paired.ffn_norm,
+                paired.attn_hc,
+                paired.ffn_hc,
             ):
                 for parameter in module.parameters():
                     parameter.normal_(std=0.5)

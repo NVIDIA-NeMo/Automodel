@@ -102,9 +102,10 @@ def _reference_loss(draft_logits, target_logits, target_ids, mask, alpha, eta):
 
 def test_objective_matches_the_written_out_formula() -> None:
     torch.manual_seed(0)
-    draft_logits = torch.randn(2, 3, 4, 11, requires_grad=True)
-    target_logits = torch.randn(2, 3, 4, 11)
-    mask = torch.ones(2, 3, 4, dtype=torch.bool)
+    # 136 slots: the chunked terms run one full chunk and a partial one.
+    draft_logits = torch.randn(2, 17, 4, 11, requires_grad=True)
+    target_logits = torch.randn(2, 17, 4, 11)
+    mask = torch.ones(2, 17, 4, dtype=torch.bool)
     mask[0, 1, 2:] = False
     mask[1, 2] = False
     outputs = _outputs(draft_logits, target_logits, mask)
