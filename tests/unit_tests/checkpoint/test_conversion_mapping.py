@@ -14,7 +14,15 @@
 
 """Tests for ``nemo_automodel.components.checkpoint.conversion_mapping``."""
 
+from pathlib import Path
+
+import pytest
+import torch
+from transformers import NemotronHConfig, NemotronHForCausalLM
+
 from nemo_automodel.components.checkpoint._backports.hf_storage import _get_key_renaming_mapping
+from nemo_automodel.components.checkpoint.checkpointing import Checkpointer
+from nemo_automodel.components.checkpoint.config import CheckpointingConfig
 from nemo_automodel.components.checkpoint.conversion_mapping import get_combined_key_mapping
 
 
@@ -49,3 +57,63 @@ def test_gemma3_strips_legacy_vision_model_prefix():
         _get_key_renaming_mapping("multi_modal_projector.mm_input_projection_weight", mapping)
         == "model.multi_modal_projector.mm_input_projection_weight"
     )
+
+
+@pytest.mark.cpu_only
+def test_nemotron_h_base_checkpoint_loads_routed_experts(tmp_path: Path):
+    """HF NemotronH routed experts are restored from a published checkpoint (#4357).
+
+    Published NemotronH checkpoints store one tensor per routed expert
+    (``backbone.layers.N.mixer.experts.{i}.up_proj.weight``), while the transformers
+    model holds one grouped parameter per layer (``model.layers.N.mixer.experts.up_proj``).
+    Without tensor merging those keys match no parameter, so the routed experts are not
+    restored: the DCP base load fails on the missing grouped keys, and a non-strict
+    full-state load leaves them at their initial values.
+    """
+    # One attention layer and one MoE layer: no Mamba layer, so this runs on CPU in well under a second.
+    config = NemotronHConfig(
+        vocab_size=32,
+        hidden_size=16,
+        layers_block_type=["attention", "moe"],
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=8,
+        n_shared_experts=1,
+        moe_shared_expert_intermediate_size=8,
+        n_group=1,
+        topk_group=1,
+        max_position_embeddings=32,
+        tie_word_embeddings=False,
+        use_cache=False,
+    )
+    torch.manual_seed(0)
+    reference = NemotronHForCausalLM(config).eval()
+    source = tmp_path / "source"
+    reference.save_pretrained(source)
+
+    model = NemotronHForCausalLM(config).eval()
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.zero_()
+    checkpointer = Checkpointer(
+        CheckpointingConfig(
+            enabled=True,
+            checkpoint_dir=str(tmp_path / "checkpoints"),
+            model_cache_dir=str(tmp_path),
+            model_repo_id="source",
+            model_save_format="safetensors",
+            save_consolidated=False,
+        ),
+        dp_rank=0,
+        tp_rank=0,
+        pp_rank=0,
+        moe_mesh=None,
+    )
+    checkpointer.load_base_model(model, torch.device("cpu"), str(tmp_path), str(source))
+
+    loaded = model.state_dict()
+    for key, expected in reference.state_dict().items():
+        torch.testing.assert_close(loaded[key], expected, rtol=0, atol=0, msg=lambda msg, key=key: f"{key}: {msg}")

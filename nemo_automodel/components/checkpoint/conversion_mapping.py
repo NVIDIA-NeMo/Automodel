@@ -82,6 +82,7 @@ MODELS_REQUIRING_TENSOR_MERGING = {
     "qwen3_vl_moe",
     "hunyuan_v1_moe",
     "flex_olmo",
+    "nemotron_h",
 }
 
 
