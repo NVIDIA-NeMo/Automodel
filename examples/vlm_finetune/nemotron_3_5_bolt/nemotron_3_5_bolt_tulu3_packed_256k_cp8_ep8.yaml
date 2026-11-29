@@ -33,8 +33,10 @@
 #
 # Set PYTORCH_ALLOC_CONF=expandable_segments:True in the launch environment.
 #
-# Run (4 nodes):
-#   automodel examples/vlm_finetune/nemotron_3_5_bolt/nemotron_3_5_bolt_tulu3_packed_256k_cp8_ep8.yaml --nproc-per-node 8 --nnodes 4
+# Run on each of four 8-GPU nodes; set NODE_RANK to 0..3 and MASTER_ADDR to node 0:
+#   torchrun --nnodes=4 --nproc-per-node=8 --node-rank=$NODE_RANK \
+#     --master-addr=$MASTER_ADDR --master-port=29500 -m nemo_automodel.cli.app \
+#     examples/vlm_finetune/nemotron_3_5_bolt/nemotron_3_5_bolt_tulu3_packed_256k_cp8_ep8.yaml
 
 recipe: FinetuneRecipeForVLM
 
