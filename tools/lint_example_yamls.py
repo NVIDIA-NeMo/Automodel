@@ -106,6 +106,7 @@ def lint_yaml_text(text: str, path: Path, automodel_dir: Path) -> list[LintError
     key_lines = _top_level_key_lines(document)
     errors = _lint_top_level_keys(path, key_lines)
     errors.extend(_lint_wandb_disabled(path, data, key_lines))
+    errors.extend(_lint_benchmark_switch(path, data, key_lines))
     if _relative_path(path, automodel_dir) not in EXCLUDED_RECIPE_FILES:
         errors.extend(_lint_ci_cluster_tag(path, data, key_lines))
         errors.extend(_lint_ci_perf_testing(path, data, document, key_lines))
@@ -209,8 +210,26 @@ def _lint_ci_nemo_ci_schedule(
     return []
 
 
-PERF_TESTING_KEYS = ("schedule", "time", "fake_balanced_gate", "validation")
+PERF_TESTING_KEYS = (
+    "schedule",
+    "time",
+    "warmup_steps",
+    "fake_balanced_gate",
+    "fake_gate_noise",
+    "benchmark_static_routing",
+    "dispatcher_equal_token_counts",
+    "validation",
+)
+PERF_TESTING_BOOLEAN_KEYS = (
+    "fake_balanced_gate",
+    "benchmark_static_routing",
+    "dispatcher_equal_token_counts",
+    "validation",
+)
 PERF_TESTING_SCHEDULES = ("nightly", "weekly", "disabled")
+# Steps of every performance run: `--benchmark` sets `step_scheduler.max_steps` to this, and
+# tests/unit_tests/config/test_cli_benchmark.py keeps the two in step.
+PERF_TESTING_STEPS = 50
 CI_TIME_FORMAT = "%H:%M:%S"  # Same format that tests/ci_tests/utils/generate_ci_tests.py parses for `ci.time`.
 
 
@@ -223,8 +242,21 @@ def _lint_ci_perf_testing(
 
     - ``schedule``: required, one of ``PERF_TESTING_SCHEDULES``. ``disabled`` keeps the settings but pauses the runs.
     - ``time``: ``HH:MM:SS`` wall time of the run, parsed like ``ci.time``.
-    - ``fake_balanced_gate``: optional boolean; the only performance-specific model override.
+    - ``warmup_steps``: optional integer from 0 to ``PERF_TESTING_STEPS - 1``. It does not change the run;
+      Core Models leaves that many leading steps out of the averages it reports.
+    - ``fake_balanced_gate``: optional boolean; sets ``model.backend.fake_balanced_gate``.
+    - ``fake_gate_noise``: optional number from 0 to 1; sets ``model.backend.fake_gate_noise``. It requires
+      ``fake_balanced_gate: true``, the only gate it shapes.
+    - ``benchmark_static_routing``: optional boolean; sets ``model.backend.benchmark_static_routing``.
+      ``true`` requires ``fake_balanced_gate: true`` and a ``fake_gate_noise`` of 0. It caches the first
+      microbatch's routing metadata, so only fixed-shape synthetic recipes may enable it.
+    - ``dispatcher_equal_token_counts``: optional boolean; sets ``model.backend.dispatcher_equal_token_counts``.
+      ``true`` requires ``model.backend.dispatcher: hybridep``, which ``BackendConfig`` enforces. It tells HybridEP
+      that every EP rank dispatches the same number of tokens, so only fixed-shape recipes may enable it.
     - ``validation``: optional boolean, default false; true preserves the recipe's validation cadence.
+
+    ``--benchmark`` also reads ``json_output_path``, where one run writes its summary. That is a per-launch output,
+    so example recipes must not set it.
 
     ``ci.deprecated: true`` applies to the section as well: a deprecated recipe runs no tests.
 
@@ -262,6 +294,12 @@ def _lint_ci_perf_testing(
     for key in section:
         if not isinstance(key, str):
             error(f"key `{key}` must be a string.", section_lines.get(str(key)))
+        elif key == "json_output_path":
+            error(
+                "`json_output_path` is where one benchmark run writes its summary; pass "
+                "--ci.perf_testing.json_output_path on the command line instead of setting it in an example recipe.",
+                section_lines.get(key),
+            )
         elif key not in PERF_TESTING_KEYS:
             error(f"unknown key `{key}`; allowed keys are {', '.join(PERF_TESTING_KEYS)}.", section_lines.get(key))
 
@@ -284,10 +322,46 @@ def _lint_perf_testing_values(
         error(f"`schedule` must be one of {', '.join(PERF_TESTING_SCHEDULES)}.", section_lines.get("schedule"))
     if "time" in section and not _is_ci_time(section["time"]):
         error('`time` must be a "HH:MM:SS" string, the same format as `ci.time`.', section_lines.get("time"))
-    for key in ("fake_balanced_gate", "validation"):
+    for key in PERF_TESTING_BOOLEAN_KEYS:
         if key in section and not isinstance(section[key], bool):
             error(f"`{key}` must be a boolean.", section_lines.get(key))
+    if "warmup_steps" in section and not _is_count_below(section["warmup_steps"], PERF_TESTING_STEPS):
+        error(
+            f"`warmup_steps` must be an integer from 0 to {PERF_TESTING_STEPS - 1}; "
+            f"every performance run takes {PERF_TESTING_STEPS} steps.",
+            section_lines.get("warmup_steps"),
+        )
+    if section.get("benchmark_static_routing") is True and section.get("fake_balanced_gate") is not True:
+        error(
+            "`benchmark_static_routing: true` requires `fake_balanced_gate: true`; "
+            "the cached routing metadata is only valid under the balanced gate.",
+            section_lines.get("benchmark_static_routing"),
+        )
+    if "fake_gate_noise" in section:
+        errors.extend(_lint_fake_gate_noise(path, section, section_lines.get("fake_gate_noise") or default_line))
     return errors
+
+
+def _is_count_below(value: object, limit: int) -> bool:
+    """Whether ``value`` is an integer in ``[0, limit)``; YAML booleans are not counts."""
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value < limit
+
+
+def _lint_fake_gate_noise(path: Path, section: dict[str, object], line: int) -> list[LintError]:
+    """Validate ``ci.perf_testing.fake_gate_noise`` against the routing switches it depends on."""
+    noise = section["fake_gate_noise"]
+    if isinstance(noise, bool) or not isinstance(noise, (int, float)) or not 0 <= noise <= 1:
+        message = "`fake_gate_noise` must be a number from 0 to 1."
+    elif section.get("fake_balanced_gate") is not True:
+        message = "`fake_gate_noise` requires `fake_balanced_gate: true`; it only shapes the balanced gate."
+    elif noise > 0 and section.get("benchmark_static_routing") is True:
+        message = (
+            "`benchmark_static_routing: true` requires `fake_gate_noise: 0`; "
+            "a noisy gate routes every microbatch differently, so the cached routing metadata would go stale."
+        )
+    else:
+        return []
+    return [LintError(path, line, f"`ci.perf_testing`: {message}")]
 
 
 def _is_ci_time(value: object) -> bool:
@@ -341,6 +415,33 @@ def _lint_duplicate_keys(path: Path, node: yaml.Node | None, name: str) -> list[
                 )
             seen.setdefault(key_node.value, line)
     return errors
+
+
+def _lint_benchmark_switch(path: Path, data: dict, key_lines: list[tuple[str, int]]) -> list[LintError]:
+    """Keep the ``benchmark`` switch out of example recipes.
+
+    ``benchmark: true`` makes every launch of a recipe a short performance run without checkpoints, including the
+    CI tests of the example, so examples leave it to ``--benchmark`` or to a developer's own copy of the YAML. A
+    mapping under ``benchmark`` is the section of the deprecated benchmarking recipes and is allowed.
+
+    Args:
+        path: Path of the YAML file being linted.
+        data: The parsed YAML mapping.
+        key_lines: ``(key, line)`` pairs for the document's top-level keys.
+
+    Returns:
+        A lint error if a top-level ``benchmark`` key holds anything but a mapping.
+    """
+    if "benchmark" not in data or isinstance(data["benchmark"], dict):
+        return []
+    return [
+        LintError(
+            path,
+            dict(key_lines).get("benchmark", 1),
+            "Example recipes must not set the top-level `benchmark` switch: it would make every launch, CI tests "
+            "included, a short performance run without checkpoints. Pass --benchmark on the command line instead.",
+        )
+    ]
 
 
 def _lint_wandb_disabled(path: Path, data: dict, key_lines: list[tuple[str, int]]) -> list[LintError]:

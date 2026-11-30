@@ -132,4 +132,5 @@ ci:
   time: "00:45:00"
   perf_testing:
     schedule: nightly
+    warmup_steps: 5
   nproc_per_node: 4
