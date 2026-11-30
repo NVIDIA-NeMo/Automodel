@@ -86,10 +86,12 @@ def parse_cli_argv(default_cfg_path: str | None = None, argv: list[str] | None =
 
 def parse_args_and_load_config(default_cfg_path: str | None = None, argv: list[str] | None = None) -> ConfigNode:
     """
-    Load YAML and apply CLI overrides, including opt-in ``--benchmark`` controls.
+    Load YAML and apply CLI overrides, including the opt-in benchmark switch.
 
-    Benchmark defaults come from ``ci.perf_testing`` and the Core Models measurement
-    budget. Explicit dotted CLI overrides take precedence over those defaults.
+    ``benchmark: true`` in the YAML runs the recipe as its performance benchmark. ``--benchmark`` is the same key
+    on the command line, so ``--benchmark``, ``--benchmark true`` and ``--benchmark false`` override the YAML.
+    Benchmark defaults come from ``ci.perf_testing`` and the Core Models measurement budget. Explicit dotted CLI
+    overrides take precedence over those defaults.
 
     Args:
         default_cfg_path: Default YAML configuration path.
@@ -97,25 +99,33 @@ def parse_args_and_load_config(default_cfg_path: str | None = None, argv: list[s
 
     Returns:
         Loaded configuration with benchmark defaults and explicit overrides applied.
-        argv (list[str], optional): Argument list to parse. Defaults to ``sys.argv[1:]``.
+
+    Raises:
+        ValueError: If the benchmark switch is not a boolean, ``--benchmark`` targets a legacy benchmarking
+            recipe, or ``ci.perf_testing`` is invalid for a benchmark run.
     """
     cfg_path, overrides = parse_cli_argv(default_cfg_path, argv=argv)
     print(f"cfg-path: {cfg_path}")
     # load the base YAML
     cfg = load_yaml_config(cfg_path)
 
-    benchmark = "benchmark=True" in overrides
+    # A mapping under `benchmark` is the section of the deprecated benchmarking recipes, not the switch.
+    legacy_benchmark_section = isinstance(cfg.get("benchmark"), ConfigNode)
     explicit_keys: set[str] = set()
     # Apply explicit overrides before reading performance metadata, so callers may
     # opt into validation or change the fake-gate choice on the command line too.
     for kv in overrides:
-        if kv == "benchmark=True":
-            continue
         dotted, val_str = kv.split("=", 1)
+        if dotted == "benchmark" and legacy_benchmark_section:
+            raise ValueError(
+                "--benchmark runs a training recipe as its performance benchmark, but this YAML's `benchmark` "
+                "section belongs to a deprecated benchmarking recipe; launch its canonical training recipe "
+                "(examples/llm_benchmark/README.md) instead"
+            )
         cfg.set_by_dotted(dotted, translate_value(val_str))
         explicit_keys.add(dotted)
 
-    if benchmark:
+    if _resolve_benchmark_switch(cfg):
         _apply_benchmark_overrides(cfg, explicit_keys=explicit_keys)
 
     # Resolve the optional `wandb.enable` / `trackio.enable` toggles after overrides, so that
@@ -124,6 +134,46 @@ def parse_args_and_load_config(default_cfg_path: str | None = None, argv: list[s
     _resolve_logger_enable(cfg, "trackio")
 
     return cfg
+
+
+def _resolve_benchmark_switch(cfg: ConfigNode) -> bool:
+    """Return whether the top-level ``benchmark`` switch is on, and remove it from ``cfg`` when it is off.
+
+    An on switch stays in ``cfg`` as ``benchmark: true``: the training recipe reads it to summarize the run.
+
+    Args:
+        cfg: Loaded configuration after the command-line overrides, updated in place.
+
+    Returns:
+        Whether to run the recipe as its performance benchmark. A missing switch is off, and a mapping under
+        ``benchmark`` (the section of the deprecated benchmarking recipes) stays in place and is not a switch.
+
+    Raises:
+        ValueError: If ``benchmark`` is neither a boolean nor a mapping.
+    """
+    switch = cfg.get("benchmark", False)
+    if isinstance(switch, ConfigNode):
+        return False
+    if not isinstance(switch, bool):
+        raise ValueError(f"benchmark must be true or false, got {switch!r}")
+    if not switch:
+        cfg.__dict__.pop("benchmark", None)
+    return switch
+
+
+# Performance-only MoE switches. Each one sets the ``BackendConfig`` field of the same name. ``BackendConfig``
+# enforces their requirements: ``benchmark_static_routing`` needs the balanced gate without noise, and
+# ``dispatcher_equal_token_counts`` needs the HybridEP dispatcher.
+_PERF_BACKEND_KEYS = (
+    "fake_balanced_gate",
+    "fake_gate_noise",
+    "benchmark_static_routing",
+    "dispatcher_equal_token_counts",
+)
+# Not overrides: ``schedule`` and ``time`` place the Core Models job, ``warmup_steps`` is the number of leading
+# steps that the reported averages (Core Models' and the recipe's own summary) leave out, and ``json_output_path``
+# is where a benchmark run writes its summary.
+_PERF_MEASUREMENT_KEYS = ("schedule", "time", "warmup_steps", "json_output_path")
 
 
 def _apply_benchmark_overrides(cfg: ConfigNode, *, explicit_keys: set[str]) -> None:
@@ -139,14 +189,24 @@ def _apply_benchmark_overrides(cfg: ConfigNode, *, explicit_keys: set[str]) -> N
     perf = cfg.get("ci.perf_testing")
     if not isinstance(perf, ConfigNode):
         raise ValueError("--benchmark requires a ci.perf_testing mapping in the canonical training YAML")
-    unknown = set(perf.to_yaml_dict()) - {"schedule", "time", "fake_balanced_gate", "validation"}
+    unknown = set(perf.to_yaml_dict()) - {*_PERF_MEASUREMENT_KEYS, "validation", *_PERF_BACKEND_KEYS}
     if unknown:
         raise ValueError(f"ci.perf_testing contains unsupported settings: {sorted(unknown)}")
-    for key in ("fake_balanced_gate", "validation"):
+    for key in ("fake_balanced_gate", "benchmark_static_routing", "dispatcher_equal_token_counts", "validation"):
         if key in perf and not isinstance(perf.get(key), bool):
             raise ValueError(f"ci.perf_testing.{key} must be a boolean")
+    # bool is a subclass of int, so it is rejected explicitly in both numeric checks.
+    noise = perf.get("fake_gate_noise", 0.0)
+    if isinstance(noise, bool) or not isinstance(noise, (int, float)) or not 0.0 <= noise <= 1.0:
+        raise ValueError(f"ci.perf_testing.fake_gate_noise must be a number from 0 to 1, got {noise!r}")
+    warmup_steps = perf.get("warmup_steps", 0)
+    if isinstance(warmup_steps, bool) or not isinstance(warmup_steps, int) or warmup_steps < 0:
+        raise ValueError(f"ci.perf_testing.warmup_steps must be a non-negative integer, got {warmup_steps!r}")
+    json_output_path = perf.get("json_output_path")
+    if "json_output_path" in perf and (not isinstance(json_output_path, str) or not json_output_path):
+        raise ValueError(f"ci.perf_testing.json_output_path must be a file path, got {json_output_path!r}")
 
-    defaults: dict[str, bool | int | None] = {
+    defaults: dict[str, bool | int | float | None] = {
         "checkpoint.enabled": False,
         "step_scheduler.max_steps": 50,
         "step_scheduler.num_epochs": None,
@@ -154,8 +214,9 @@ def _apply_benchmark_overrides(cfg: ConfigNode, *, explicit_keys: set[str]) -> N
     if not perf.get("validation", False):
         defaults["step_scheduler.val_every_steps"] = None
         defaults["step_scheduler.validate_on_checkpoint"] = False
-    if "fake_balanced_gate" in perf:
-        defaults["model.backend.fake_balanced_gate"] = perf.fake_balanced_gate
+    for key in _PERF_BACKEND_KEYS:
+        if key in perf:
+            defaults[f"model.backend.{key}"] = perf.get(key)
     for key, value in defaults.items():
         if not any(key == explicit or key.startswith(explicit + ".") for explicit in explicit_keys):
             cfg.set_by_dotted(key, value)
