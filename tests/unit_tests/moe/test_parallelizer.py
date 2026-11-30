@@ -15,9 +15,13 @@
 import sys
 import types
 from contextlib import nullcontext
+from dataclasses import replace
 from unittest.mock import MagicMock, patch
 
 import pytest
+
+from nemo_automodel.components.moe.config import MoEConfig
+from tests.utils.moe_config import make_moe_config
 
 # torch.utils.checkpoint.create_selective_checkpoint_contexts returns
 # ``(forward_ctx, recompute_ctx)``, and apply_ac's context wrappers unpack it,
@@ -1657,7 +1661,7 @@ def test_parallelize_model_calls_subsystems_and_validates(monkeypatch):
     # model.model.moe_config.n_routed_experts must be divisible by ep size (2)
     class Inner:
         def __init__(self):
-            self.moe_config = type("MC", (), {"n_routed_experts": 4})()
+            self.moe_config = make_moe_config(n_routed_experts=4, dim=8, moe_inter_dim=16)
 
     class Outer:
         def __init__(self):
@@ -1706,7 +1710,7 @@ def test_parallelize_model_passes_frozen_multimodal_sharding_to_apply_fsdp(monke
     monkeypatch.setattr(P, "apply_fsdp", apply_fsdp_mock)
 
     world_mesh = FakeWorldMesh({"dp": 2, ("dp",): 2}, mesh_dim_names=["dp"])
-    model = type("Outer", (), {"moe_config": type("MC", (), {"n_routed_experts": 4})()})()
+    model = type("Outer", (), {"moe_config": make_moe_config(n_routed_experts=4, dim=8, moe_inter_dim=16)})()
 
     P.parallelize_model(
         model=model,
@@ -1732,7 +1736,7 @@ def test_parallelize_model_accepts_top_level_moe_config(monkeypatch):
 
     world_mesh = FakeWorldMesh({"dp": 1, ("dp",): 1}, mesh_dim_names=["dp"])
     moe_mesh = FakeMoeMesh({"ep": 2})
-    model = type("Outer", (), {"moe_config": type("MC", (), {"n_routed_experts": 4})()})()
+    model = type("Outer", (), {"moe_config": make_moe_config(n_routed_experts=4, dim=8, moe_inter_dim=16)})()
 
     P.parallelize_model(
         model=model,
@@ -1757,7 +1761,7 @@ def test_parallelize_model_rejects_missing_safe_tp_plan_and_invalid_ep_divisibil
 
     class Inner:
         def __init__(self):
-            self.moe_config = type("MC", (), {"n_routed_experts": 3})()  # not divisible by 2
+            self.moe_config = make_moe_config(n_routed_experts=3, dim=8, moe_inter_dim=16)  # not divisible by 2
 
     class Outer:
         def __init__(self):
@@ -1925,7 +1929,7 @@ def test_parallelize_model_applies_tp_before_cp_ep_ac_and_fsdp(monkeypatch):
         "Outer",
         (),
         {
-            "moe_config": type("MC", (), {"n_routed_experts": 4})(),
+            "moe_config": make_moe_config(n_routed_experts=4, dim=8, moe_inter_dim=16),
             "supports": types.SimpleNamespace(
                 mtp_enabled=False,
                 supports_mtp_cp=False,
@@ -2114,7 +2118,7 @@ def test_parallelize_model_passes_lm_head_precision_to_apply_fsdp(monkeypatch):
 
     class Inner:
         def __init__(self):
-            self.moe_config = type("MC", (), {"n_routed_experts": 4})()
+            self.moe_config = make_moe_config(n_routed_experts=4, dim=8, moe_inter_dim=16)
 
     class Outer:
         def __init__(self):
@@ -2200,7 +2204,7 @@ def test_parallelize_model_with_lm_head_precision_string_input(monkeypatch):
 
     class Inner:
         def __init__(self):
-            self.moe_config = type("MC", (), {"n_routed_experts": 4})()
+            self.moe_config = make_moe_config(n_routed_experts=4, dim=8, moe_inter_dim=16)
 
     class Outer:
         def __init__(self):
@@ -2341,7 +2345,7 @@ def test_parallelize_model_passes_wrap_outer_model_to_apply_fsdp(monkeypatch):
 
     class Inner:
         def __init__(self):
-            self.moe_config = type("MC", (), {"n_routed_experts": 4})()
+            self.moe_config = make_moe_config(n_routed_experts=4, dim=8, moe_inter_dim=16)
 
     class Outer:
         def __init__(self):
@@ -2376,7 +2380,7 @@ def test_parallelize_model_wrap_outer_model_defaults_to_true(monkeypatch):
 
     class Inner:
         def __init__(self):
-            self.moe_config = type("MC", (), {"n_routed_experts": 4})()
+            self.moe_config = make_moe_config(n_routed_experts=4, dim=8, moe_inter_dim=16)
 
     class Outer:
         def __init__(self):
@@ -2759,7 +2763,7 @@ def test_parallelize_model_passes_ignore_router_for_ac_to_apply_ac(monkeypatch):
 
     class Inner:
         def __init__(self):
-            self.moe_config = type("MC", (), {"n_routed_experts": 4})()
+            self.moe_config = make_moe_config(n_routed_experts=4, dim=8, moe_inter_dim=16)
 
     class Outer:
         def __init__(self):
@@ -2796,7 +2800,7 @@ def test_parallelize_model_ignore_router_for_ac_defaults_to_true(monkeypatch):
 
     class Inner:
         def __init__(self):
-            self.moe_config = type("MC", (), {"n_routed_experts": 4})()
+            self.moe_config = make_moe_config(n_routed_experts=4, dim=8, moe_inter_dim=16)
 
     class Outer:
         def __init__(self):
@@ -2832,7 +2836,7 @@ def test_parallelize_model_passes_selective_to_apply_ac(monkeypatch):
 
     class Inner:
         def __init__(self):
-            self.moe_config = type("MC", (), {"n_routed_experts": 4})()
+            self.moe_config = make_moe_config(n_routed_experts=4, dim=8, moe_inter_dim=16)
 
     class Outer:
         def __init__(self):
@@ -3140,12 +3144,9 @@ def test_apply_ac_derives_num_experts_from_moe_config(monkeypatch):
     class Config:
         hidden_size = 256
 
-    class MoeConfig:
-        n_routed_experts = 32
-
     class Inner:
         def __init__(self):
-            self.moe_config = MoeConfig()
+            self.moe_config = make_moe_config(n_routed_experts=32, dim=256, moe_inter_dim=16)
             self.layers = LayerContainer([DummyBlock()])
 
     class Outer:
@@ -3189,12 +3190,9 @@ def test_apply_ac_prefers_moe_config_over_config_attrs(monkeypatch):
         hidden_size = 256
         num_experts = 64  # Should be ignored in favor of moe_config
 
-    class MoeConfig:
-        n_routed_experts = 32
-
     class Inner:
         def __init__(self):
-            self.moe_config = MoeConfig()
+            self.moe_config = make_moe_config(n_routed_experts=32, dim=256, moe_inter_dim=16)
             self.layers = LayerContainer([DummyBlock()])
 
     class Outer:
@@ -3302,7 +3300,7 @@ def test_parallelize_model_passes_mp_policy_to_apply_fsdp(monkeypatch):
 
     class Inner:
         def __init__(self):
-            self.moe_config = type("MC", (), {"n_routed_experts": 4})()
+            self.moe_config = make_moe_config(n_routed_experts=4, dim=8, moe_inter_dim=16)
 
     class Outer:
         def __init__(self):
@@ -3336,7 +3334,7 @@ def test_parallelize_model_mp_policy_defaults_to_none(monkeypatch):
 
     class Inner:
         def __init__(self):
-            self.moe_config = type("MC", (), {"n_routed_experts": 4})()
+            self.moe_config = make_moe_config(n_routed_experts=4, dim=8, moe_inter_dim=16)
 
     class Outer:
         def __init__(self):
@@ -3814,3 +3812,69 @@ def test_apply_ac_leaves_the_moe_recompute_cache_out_when_no_expert_asks_for_it(
     P.apply_ac(HybridEPModel([DummyBlock()]), ignore_router=False, hidden_size=7168, num_experts=384)
 
     cache_wrapper.assert_not_called()
+
+
+def test_router_save_policy_matches_every_per_layer_expert_count(monkeypatch):
+    """A tuple of expert counts saves the router projection of each differently sized layer."""
+    P = _import_parallelizer_with_stubs(monkeypatch)
+    torch_stub = sys.modules["torch"]
+    hidden_size = 17
+    policy = P.router_save_checkpoint_policy(hidden_size, (31, 47))
+
+    def _mm(num_experts):
+        rhs = type("Mat", (), {"shape": (hidden_size, num_experts)})()
+        return policy(None, torch_stub.ops.aten.mm.default, object(), rhs)
+
+    assert _mm(31) == P.CheckpointPolicy.MUST_SAVE
+    assert _mm(47) == P.CheckpointPolicy.MUST_SAVE
+    assert _mm(39) == P.CheckpointPolicy.PREFER_RECOMPUTE
+
+
+def _per_layer_moe_config(*expert_counts: int) -> MoEConfig:
+    """Config whose MoE layer ``i`` has ``expert_counts[i]`` routed experts."""
+    base = make_moe_config(n_routed_experts=expert_counts[0], dim=8, moe_inter_dim=16)
+    base.layer_configs = {layer: replace(base, n_routed_experts=count) for layer, count in enumerate(expert_counts)}
+    return base
+
+
+def test_apply_ac_reads_per_layer_expert_counts_from_moe_config(monkeypatch):
+    P = _import_parallelizer_with_stubs(monkeypatch)
+    captured = {}
+
+    def fake_policy(hidden_size, num_experts):
+        captured["num_experts"] = num_experts
+        return lambda *args, **kwargs: None
+
+    monkeypatch.setattr(P, "router_save_checkpoint_policy", fake_policy)
+    monkeypatch.setattr(P, "create_selective_checkpoint_contexts", lambda policy: SELECTIVE_CTX)
+    monkeypatch.setattr(P, "ptd_checkpoint_wrapper", MagicMock(side_effect=lambda block, **kwargs: block))
+
+    model = DummyModel([DummyBlock()])
+    model.moe_config = _per_layer_moe_config(31, 47)
+    P.apply_ac(model, ignore_router=True, hidden_size=17)
+    assert captured["num_experts"] == (31, 47)
+
+    model.moe_config = make_moe_config(n_routed_experts=31, dim=8, moe_inter_dim=16)
+    P.apply_ac(model, ignore_router=True, hidden_size=17)
+    assert captured["num_experts"] == 31
+
+
+def test_parallelize_model_checks_ep_divisibility_for_every_layer_count(monkeypatch):
+    """The first layer's count divides the EP degree; a later layer's count does not."""
+    P = _import_parallelizer_with_stubs(monkeypatch)
+    moe_config = _per_layer_moe_config(4, 6, 7)
+    model = type("Outer", (), {"moe_config": moe_config})()
+    world_mesh = FakeWorldMesh({("dp",): 1, "tp": 1, "cp": 1}, mesh_dim_names=["dp", "tp", "cp"])
+
+    with pytest.raises(AssertionError, match="n_routed_experts 7 must be divisible"):
+        P.parallelize_model(
+            model=model,
+            world_mesh=world_mesh,
+            moe_mesh=FakeMoeMesh({"ep": 2}),
+            dp_axis_names=("dp",),
+            cp_axis_name=None,
+            tp_axis_name=None,
+            ep_axis_name="ep",
+            ep_shard_axis_names=None,
+            activation_checkpointing=False,
+        )

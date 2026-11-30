@@ -609,7 +609,7 @@ class BackendConfig:
             For GLM DSA, "tilelang" and
             "cudnn" select their respective packed sparse-attention kernels.
             For Qwen3.8-Flash-Next, "flex" selects FlexAttention sparse GQA on
-            CUDA BF16, "fa4" selects FlashAttention 4 sparse GQA (SM90 BF16), and "cudnn"
+            CUDA BF16, "fa4" selects FlashAttention 4 sparse GQA (SM90 or SM100-family BF16), and "cudnn"
             selects cuDNN Frontend indexed QSA on SM100/SM103 with compression ratio four
             and CP=1, preserving the existing indexer. CPU execution retains the PyTorch
             numerical oracle. For Kimi K3, "fa4" runs MLA through FlashAttention 4 (varlen,
@@ -715,12 +715,13 @@ class BackendConfig:
             mixing chain is compiled as well. Compiled numerics are allclose to eager but
             not bitwise-identical.
         compile_norm: torch.compile the fp32 RMSNorm chain of models that opt in
-            (currently Kimi K3 and DeepSeek V4.1), fusing cast/pow/mean/rsqrt/mul into one kernel.
+            (currently Kimi K3, DeepSeek V4.1 and GLM-5.3-Flash decoder/final norms),
+            fusing cast/pow/mean/rsqrt/mul into one kernel.
             Same lazy once-per-process pattern as ``compile_situ``; numerics are
             allclose to eager but not bitwise-identical.
         compile_hc: torch.compile the mHC (hyper-connection) cores of models that opt in
-            (currently DeepSeek V4 / V4.1): coefficient projection, stream collapse and stream expand,
-            one fused kernel each, static shapes (a new sequence length compiles them again; past
+            (currently DeepSeek V4 / V4.1 and GLM-5.3-Flash): coefficient projection, stream collapse and stream
+            expand, fusing their elementwise chains with static shapes (a new sequence length compiles them again; past
             dynamo's recompile limit a core runs eager). Same lazy once-per-process pattern as
             ``compile_situ``; numerics are allclose to eager but not bitwise-identical.
         shared_expert_overlap: run the shared experts of MoE models (the shared ``MoE`` class, e.g. DeepSeek V4 / V4.1, and Kimi K3)
@@ -731,6 +732,12 @@ class BackendConfig:
             so each pass is one fused kernel instead of the eager per-chunk cast/multiply/
             cast/slice-assign loop. Same lazy once-per-process pattern as ``compile_situ``;
             numerics are allclose to eager but not bitwise-identical.
+        cp_query_layout: Which global query positions each context-parallel rank owns for models
+            whose attention gathers K/V inside the model (GLM-5.x DSA). ``"contiguous"`` (default):
+            rank r keeps tokens ``[r * T/cp, (r + 1) * T/cp)``. ``"head_tail"``: the sequence is cut
+            into ``2 * cp`` chunks and rank r keeps chunks r and ``2 * cp - 1 - r``. This balances
+            causal indexer work for a single unpadded document. With packed documents or padding,
+            the split depends on the document boundaries. The padded length must be divisible by ``2 * cp``.
         benchmark_static_routing: Benchmark-only. Requires ``fake_balanced_gate=True``
             with ``fake_gate_noise=0.0``, where routing metadata (tokens per expert,
             permuted token counts) is identical for every microbatch. Skips the
@@ -809,12 +816,12 @@ class BackendConfig:
     # Kimi K3): fused whole-tensor weighted-SiTU forward/backward, the dense SituAndMul core
     # and the attn-res chain. Numerics are allclose to eager, not bitwise-identical. Default False.
     compile_situ: bool = False
-    # When True, torch.compile the fp32 RMSNorm chain of opted-in models (currently Kimi K3 and
-    # DeepSeek V4.1), same lazy once-per-process pattern as compile_situ. Numerics are allclose to eager,
-    # not bitwise-identical. Default False.
+    # When True, torch.compile the fp32 RMSNorm chain of opted-in models (currently Kimi K3,
+    # DeepSeek V4.1 and GLM-5.3-Flash decoder/final norms), same lazy once-per-process pattern as compile_situ.
+    # Numerics are allclose to eager, not bitwise-identical. Default False.
     compile_norm: bool = False
     # When True, torch.compile the mHC projection / collapse / expand cores of opted-in models
-    # (currently DeepSeek V4 / V4.1), static shapes, same lazy once-per-process pattern as compile_situ.
+    # (currently DeepSeek V4 / V4.1 and GLM-5.3-Flash), static shapes, same lazy once-per-process pattern as compile_situ.
     # Numerics are allclose to eager, not bitwise-identical. Default False.
     compile_hc: bool = False
     # When True, torch.compile DeepSeek V4.1's cache quantize/dequantize core (fp8 SWA KV, mxfp4 index
@@ -829,6 +836,9 @@ class BackendConfig:
     # all MoE expert modules), same lazy once-per-process pattern as compile_situ. Numerics
     # are allclose to eager, not bitwise-identical. Default False.
     compile_router_weight: bool = False
+    # Model-owned CP (GLM-5.x DSA): "contiguous" query shard per rank, or "head_tail" (rank r keeps
+    # chunks r and 2cp-1-r of 2cp) to balance the indexer's causal work. Default "contiguous".
+    cp_query_layout: Literal["contiguous", "head_tail"] = "contiguous"
     # Benchmark-only: cache per-microbatch routing metadata (tokens per expert, permuted
     # token counts) after the first microbatch to remove recurring device-to-host syncs.
     # Valid ONLY with fake_balanced_gate=True and fake_gate_noise=0.0 (enforced in
@@ -848,6 +858,10 @@ class BackendConfig:
 
         if self.sparse_attn not in ("generic", "msa"):
             raise ValueError(f"Unsupported sparse_attn={self.sparse_attn!r}; expected 'generic' or 'msa'.")
+        if self.cp_query_layout not in ("contiguous", "head_tail"):
+            raise ValueError(
+                f"Unsupported cp_query_layout={self.cp_query_layout!r}; expected 'contiguous' or 'head_tail'."
+            )
 
         # QuACK consumes position-gathered cosine/sine tables. TE's fused RoPE path
         # instead assumes contiguous [0, seq_len) positions, so combining the two
