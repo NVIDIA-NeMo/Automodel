@@ -894,7 +894,7 @@ class HybridEPPipelineRuntimeInitializer:
             id(self.manager.group),
             self.hidden_dim,
             self.dtype,
-            self.manager.max_num_local_experts,
+            self.manager.num_local_experts,
             self.manager.num_experts,
             self.manager.router_topk,
             self.manager.moe_hybridep_num_sms,

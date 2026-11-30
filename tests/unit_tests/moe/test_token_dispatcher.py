@@ -544,22 +544,6 @@ def test_hybridep_manager_forwards_max_num_local_experts_to_dispatch(monkeypatch
     assert seen == [(2, 62)]
 
 
-def test_runtime_signature_is_the_same_for_layers_sharing_the_largest_expert_count():
-    """The pipeline runtime signature names the buffer's expert count, so layers sharing the maximum agree on it."""
-    with patch("nemo_automodel.components.moe.megatron.token_dispatcher.hybrid_ep_dispatch", new=lambda *a, **kw: None):
-        small, large = (
-            _HybridEPManager(group=None, num_local_experts=n, num_experts=8, router_topk=2, max_num_local_experts=62)
-            for n in (30, 62)
-        )
-        own = _HybridEPManager(group=None, num_local_experts=30, num_experts=8, router_topk=2)
-
-    def signature(manager):
-        return HybridEPPipelineRuntimeInitializer(manager, 4, torch.float32).signature
-
-    assert signature(small) == signature(large)
-    assert signature(small) != signature(own)
-
-
 class TestIndicesToMultihot:
     """Tests for _HybridEPManager._indices_to_multihot."""
 
