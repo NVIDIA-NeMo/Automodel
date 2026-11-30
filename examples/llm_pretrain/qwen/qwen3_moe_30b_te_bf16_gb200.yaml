@@ -46,8 +46,6 @@ model:
     rope_fusion: true
     experts: te
     dispatcher: hybridep
-    # Fixed-shape mock batches give every EP rank the same token count, so HybridEP skips its pad-size all-reduce.
-    dispatcher_equal_token_counts: true
     fake_balanced_gate: false
     enable_hf_state_dict_adapter: true
     enable_fsdp_optimizations: true
@@ -91,4 +89,6 @@ ci:
     schedule: nightly
     fake_balanced_gate: true
     benchmark_static_routing: true
+    # Fixed-shape mock batches give every EP rank the same token count, so HybridEP skips its pad-size all-reduce.
+    dispatcher_equal_token_counts: true
     warmup_steps: 10

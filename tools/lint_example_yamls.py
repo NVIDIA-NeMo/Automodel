@@ -217,9 +217,15 @@ PERF_TESTING_KEYS = (
     "fake_balanced_gate",
     "fake_gate_noise",
     "benchmark_static_routing",
+    "dispatcher_equal_token_counts",
     "validation",
 )
-PERF_TESTING_BOOLEAN_KEYS = ("fake_balanced_gate", "benchmark_static_routing", "validation")
+PERF_TESTING_BOOLEAN_KEYS = (
+    "fake_balanced_gate",
+    "benchmark_static_routing",
+    "dispatcher_equal_token_counts",
+    "validation",
+)
 PERF_TESTING_SCHEDULES = ("nightly", "weekly", "disabled")
 # Steps of every performance run: `--benchmark` sets `step_scheduler.max_steps` to this, and
 # tests/unit_tests/config/test_cli_benchmark.py keeps the two in step.
@@ -244,6 +250,9 @@ def _lint_ci_perf_testing(
     - ``benchmark_static_routing``: optional boolean; sets ``model.backend.benchmark_static_routing``.
       ``true`` requires ``fake_balanced_gate: true`` and a ``fake_gate_noise`` of 0. It caches the first
       microbatch's routing metadata, so only fixed-shape synthetic recipes may enable it.
+    - ``dispatcher_equal_token_counts``: optional boolean; sets ``model.backend.dispatcher_equal_token_counts``.
+      ``true`` requires ``model.backend.dispatcher: hybridep``, which ``BackendConfig`` enforces. It tells HybridEP
+      that every EP rank dispatches the same number of tokens, so only fixed-shape recipes may enable it.
     - ``validation``: optional boolean, default false; true preserves the recipe's validation cadence.
 
     ``--benchmark`` also reads ``json_output_path``, where one run writes its summary. That is a per-launch output,

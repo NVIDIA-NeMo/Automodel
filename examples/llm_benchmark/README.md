@@ -4,9 +4,9 @@ The standalone synthetic recipes are retained while they migrate to the
 [`ci.perf_testing` system in PR #4637](https://github.com/NVIDIA-NeMo/Automodel/pull/4637).
 Make runtime tuning changes in the canonical training recipe. Performance settings
 allow scheduling, walltime, a `warmup_steps` measurement window, the balanced-gate
-settings `fake_balanced_gate`, `fake_gate_noise` and `benchmark_static_routing`, and
-`validation`; they do not permit another copy of the model, data, batches, parallelism
-or optimizer.
+settings `fake_balanced_gate`, `fake_gate_noise` and `benchmark_static_routing`,
+HybridEP's `dispatcher_equal_token_counts`, and `validation`; they do not permit
+another copy of the model, data, batches, parallelism or optimizer.
 Balanced-gate results must be labeled: they remove routing imbalance and are not
 measurements of learned routing.
 
@@ -18,9 +18,9 @@ automodel examples/llm_pretrain/qwen/qwen3_moe_30b_te_deepep.yaml \
 ```
 
 The flag (or the `benchmark: true` switch described below) applies
-`ci.perf_testing.fake_balanced_gate`, `fake_gate_noise` and
-`benchmark_static_routing` when specified, disables checkpoint saving,
-and defaults to 50 steps with no epoch limit. Validation is
+`ci.perf_testing.fake_balanced_gate`, `fake_gate_noise`,
+`benchmark_static_routing` and `dispatcher_equal_token_counts` when specified,
+disables checkpoint saving, and defaults to 50 steps with no epoch limit. Validation is
 disabled unless `ci.perf_testing.validation: true` retains the recipe's cadence.
 `ci.perf_testing.warmup_steps` does not change the run: Core Models and the run's own
 summary (below) leave that many leading steps out of their averages, as the legacy
@@ -101,8 +101,11 @@ Synthetic-only `benchmark_static_routing` stays disabled in normal runs because 
 cannot represent real routing. The two Kimi, the Step-5 and the Qwen3-30B BF16 GB200
 counterparts enable it for performance runs with
 `ci.perf_testing.benchmark_static_routing: true`, as their legacy benchmarks do. It
-requires the balanced gate and fixed-shape batches. The seven Qwen3-MoE GB200
-counterparts use FA4 attention, unlike their TE or compiled SDPA legacy benchmarks.
+requires the balanced gate and fixed-shape batches. The Qwen3-30B BF16 GB200 counterpart
+also sets `ci.perf_testing.dispatcher_equal_token_counts: true`, as its legacy benchmark
+sets `dispatcher_equal_token_counts`: HybridEP skips its per-dispatch all-reduce in
+performance runs only. The seven Qwen3-MoE GB200 counterparts use FA4 attention, unlike
+their TE or compiled SDPA legacy benchmarks.
 The Kimi K3 1K counterpart uses FA4 attention like its legacy benchmark, whose header
 figures predate that change and were measured with eager attention. The GPT-OSS 120B
 MXFP8 GB200 counterparts use Adam `foreach: true` (#4681); the legacy benchmark keeps

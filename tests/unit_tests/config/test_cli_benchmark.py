@@ -63,6 +63,7 @@ def test_benchmark_defaults_preserve_canonical_workload(canonical_yaml: Path) ->
     assert cfg.model.backend.fake_balanced_gate is False
     assert "benchmark_static_routing" not in cfg.model.backend
     assert "fake_gate_noise" not in cfg.model.backend
+    assert "dispatcher_equal_token_counts" not in cfg.model.backend
     assert cfg.step_scheduler.global_batch_size == 256
     assert cfg.step_scheduler.local_batch_size == 4
     assert cfg.model.backend.attn == "sdpa"
@@ -104,6 +105,19 @@ def test_benchmark_metadata_controls_static_routing(canonical_yaml: Path, static
     normal = parse_args_and_load_config(str(canonical_yaml), argv=[])
     assert normal.model.backend.benchmark_static_routing is (not static_routing)
     assert normal.model.backend.fake_balanced_gate is False
+
+
+@pytest.mark.parametrize("equal_counts", [True, False])
+def test_benchmark_metadata_controls_equal_token_counts(canonical_yaml: Path, equal_counts: bool) -> None:
+    """HybridEP's equal-token-count setting reaches the backend only through the benchmark flag."""
+    data = yaml.safe_load(canonical_yaml.read_text())
+    data["model"]["backend"]["dispatcher_equal_token_counts"] = not equal_counts
+    data["ci"]["perf_testing"]["dispatcher_equal_token_counts"] = equal_counts
+    canonical_yaml.write_text(yaml.safe_dump(data))
+    cfg = parse_args_and_load_config(str(canonical_yaml), argv=["--benchmark"])
+    assert cfg.model.backend.dispatcher_equal_token_counts is equal_counts
+    normal = parse_args_and_load_config(str(canonical_yaml), argv=[])
+    assert normal.model.backend.dispatcher_equal_token_counts is (not equal_counts)
 
 
 @pytest.mark.parametrize("noise", [0, 0.3, 1.0])
@@ -174,6 +188,10 @@ def test_explicit_cli_settings_win_over_benchmark_defaults(canonical_yaml: Path,
         "0.5",
         "--model.backend.fake_gate_noise",
         "0.25",
+        "--ci.perf_testing.dispatcher_equal_token_counts",
+        "true",
+        "--model.backend.dispatcher_equal_token_counts",
+        "false",
     ]
     argv = ["--benchmark", *overrides] if flag_first else [*overrides, "--benchmark"]
     cfg = parse_args_and_load_config(str(canonical_yaml), argv=argv)
@@ -184,6 +202,7 @@ def test_explicit_cli_settings_win_over_benchmark_defaults(canonical_yaml: Path,
     assert cfg.model.backend.fake_balanced_gate is False
     assert cfg.model.backend.benchmark_static_routing is False
     assert cfg.model.backend.fake_gate_noise == 0.25
+    assert cfg.model.backend.dispatcher_equal_token_counts is False
 
 
 @pytest.mark.parametrize(
@@ -258,6 +277,8 @@ def test_normal_launch_retains_training_settings(canonical_yaml: Path) -> None:
         ({"fake_balanced_gate": None}, "fake_balanced_gate must be a boolean"),
         ({"fake_balanced_gate": "invalid"}, "fake_balanced_gate must be a boolean"),
         ({"benchmark_static_routing": 1}, "benchmark_static_routing must be a boolean"),
+        ({"dispatcher_equal_token_counts": "yes"}, "dispatcher_equal_token_counts must be a boolean"),
+        ({"dispatcher_equal_token_counts": None}, "dispatcher_equal_token_counts must be a boolean"),
         ({"fake_gate_noise": 1.5}, "fake_gate_noise must be a number from 0 to 1"),
         ({"fake_gate_noise": -0.1}, "fake_gate_noise must be a number from 0 to 1"),
         ({"fake_gate_noise": True}, "fake_gate_noise must be a number from 0 to 1"),
