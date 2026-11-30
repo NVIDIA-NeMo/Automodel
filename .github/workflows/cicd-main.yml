@@ -297,14 +297,24 @@ jobs:
               exit 1
             fi
             pr_number=${BASH_REMATCH[1]}
-            pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr_number" \
-              --jq '[.state, .head.sha, .base.sha, .merge_commit_sha] | @tsv')
-            read -r state head base sha <<< "$pr"
-            if [[ "$state" != open || "$head" != "$GITHUB_SHA" || ! "$sha" =~ ^[0-9a-f]{40}$ || ! "$base" =~ ^[0-9a-f]{40}$ ]]; then
+            # shellcheck disable=SC2016
+            pr=$(gh api graphql -f owner="${GITHUB_REPOSITORY%/*}" -f repo="${GITHUB_REPOSITORY#*/}" -F number="$pr_number" \
+              -f query='query($owner: String!, $repo: String!, $number: Int!) {
+                repository(owner: $owner, name: $repo) {
+                  pullRequest(number: $number) {
+                    state
+                    headRefOid
+                    baseRef { target { oid } }
+                    potentialMergeCommit { oid parents(first: 3) { nodes { oid } } }
+                  }
+                }
+              }' --jq '.data.repository.pullRequest | [.state, .headRefOid, .baseRef.target.oid, .potentialMergeCommit.oid,
+                ((.potentialMergeCommit.parents.nodes // []) | map(.oid) | join(" "))] | @tsv')
+            IFS=$'\t' read -r state head base sha parents <<< "$pr"
+            if [[ "$state" != OPEN || "$head" != "$GITHUB_SHA" || ! "$sha" =~ ^[0-9a-f]{40}$ || ! "$base" =~ ^[0-9a-f]{40}$ ]]; then
               echo "::error::The PR mirror is stale or the current test merge is unavailable."
               exit 1
             fi
-            parents=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$sha" --jq '[.parents[].sha] | join(" ")')
             if [[ "$parents" != "$base $GITHUB_SHA" ]]; then
               echo "::error::Test merge parents do not match the current base and vetted PR head."
               exit 1
