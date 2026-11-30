@@ -29,7 +29,18 @@ from nemo_automodel.recipes._typed_config import RecipeConfig
 from nemo_automodel.shared.import_utils import safe_import_te
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-RECIPE = REPO_ROOT / "examples" / "vlm_finetune" / "gemma4" / "gemma4_2b.yaml"
+RECIPES = [
+    "examples/vlm_finetune/gemma4/gemma4_2b.yaml",
+    "examples/vlm_finetune/gemma4/gemma4_4b.yaml",
+    "examples/vlm_finetune/gemma4/gemma4_4b_te.yaml",
+    "examples/vlm_finetune/gemma4/gemma4_4b_mock.yaml",
+    "examples/vlm_finetune/gemma4/gemma4_31b.yaml",
+    "examples/vlm_finetune/gemma4/gemma4_31b_te.yaml",
+    "examples/vlm_finetune/gemma4/gemma4_31b_tp4_pp4.yaml",
+    "examples/vlm_finetune/gemma4_joint_drafter/gemma4_4b_joint_drafter_medpix.yaml",
+    "examples/vlm_finetune/gemma4_joint_drafter/gemma4_4b_joint_drafter_tulu_magicoder_mix.yaml",
+    "examples/vlm_finetune/nemotron_3_5_bolt/nemotron_3_5_bolt_e4b.yaml",
+]
 START = 0.125
 STEPS = 50
 
@@ -43,6 +54,13 @@ class _OneWeight(torch.nn.Module):
 
 
 def _step_with_unit_gradients(optimizer: torch.optim.Optimizer, weight: torch.nn.Parameter) -> None:
+    """Take ``STEPS`` optimizer steps with a gradient of one on every element.
+
+    Args:
+        optimizer: Optimizer that holds ``weight`` in its parameter groups.
+        weight: Parameter of shape [elements]. Its ``grad`` is replaced by ones of the same shape, dtype and
+            device before each step, and the optimizer updates it in place.
+    """
     for _ in range(STEPS):
         weight.grad = torch.ones_like(weight)
         optimizer.step()
@@ -76,9 +94,14 @@ def _require_cuda_and_transformer_engine() -> None:
         pytest.skip("requires the Transformer Engine PyTorch extension")
 
 
-def test_recipe_optimizer_accumulates_updates_below_bf16_spacing() -> None:
-    """The recipe's optimizer block moves a BF16 weight exactly as FP32 AdamW rounded to BF16 does."""
-    config = RecipeConfig(load_yaml_config(RECIPE))
+@pytest.mark.parametrize("recipe", RECIPES)
+def test_recipe_optimizer_accumulates_updates_below_bf16_spacing(recipe: str) -> None:
+    """The recipe's optimizer block moves a BF16 weight to the value FP32 AdamW reaches after rounding to BF16.
+
+    With unit gradients this shows that updates below the BF16 spacing add up; it does not tell AdamW apart from
+    other update rules that move the weight by a similar total.
+    """
+    config = RecipeConfig(load_yaml_config(REPO_ROOT / recipe))
     model = _OneWeight()
     (optimizer,) = config.optimizer.build(model)
     group = optimizer.param_groups[0]
