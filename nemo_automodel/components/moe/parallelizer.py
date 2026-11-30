@@ -19,7 +19,7 @@ import logging
 import weakref
 from collections.abc import Callable
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
@@ -64,6 +64,7 @@ from nemo_automodel.shared.utils import dtype_from_str
 
 if TYPE_CHECKING:
     from nemo_automodel.components.distributed.parallelizer import ModelParallelizer
+    from nemo_automodel.components.moe.config import MoEConfig
 
 logger = logging.getLogger(__name__)
 _CP_STREAM = None
@@ -238,7 +239,7 @@ def _with_model_checkpoint_context(
     return hook(context_fn)
 
 
-def _get_model_moe_config(model: nn.Module):
+def _get_model_moe_config(model: nn.Module) -> "MoEConfig":
     """Return the model-level MoE config exposed by custom MoE architectures."""
     candidates = []
     inner = getattr(model, "model", None)
@@ -592,16 +593,6 @@ def _uses_hybridep_dispatch(model: nn.Module) -> bool:
     )
 
 
-def _routed_expert_counts(moe_config: Any) -> list[int]:
-    """Return the distinct routed-expert counts of a model's MoE layers.
-
-    Models may carry a config object other than ``MoEConfig``; one without
-    ``routed_expert_counts`` has a single count for every layer.
-    """
-    counts = getattr(moe_config, "routed_expert_counts", None)
-    return list(counts) if counts else [moe_config.n_routed_experts]
-
-
 def router_save_checkpoint_policy(
     hidden_size: int, num_experts: int | tuple[int, ...]
 ) -> Callable[..., CheckpointPolicy]:
@@ -873,7 +864,7 @@ def apply_ac(
             # recomputed in full below.
             logger.info("Model has no routed experts; activation checkpointing recomputes whole blocks")
         elif hasattr(_inner, "moe_config") and hasattr(_inner.moe_config, "n_routed_experts"):
-            expert_counts = _routed_expert_counts(_inner.moe_config)
+            expert_counts = _inner.moe_config.routed_expert_counts
             num_experts = tuple(expert_counts) if len(expert_counts) > 1 else _inner.moe_config.n_routed_experts
         else:
             cfg = getattr(model, "config", None)
@@ -1415,7 +1406,7 @@ def parallelize_model(
     if ep_enabled:
         moe_config = _get_model_moe_config(model)
         # Every distinct per-layer expert count must split evenly across EP ranks.
-        for n_routed_experts in _routed_expert_counts(moe_config):
+        for n_routed_experts in moe_config.routed_expert_counts:
             assert n_routed_experts % moe_mesh[ep_axis_name].size() == 0, (
                 f"n_routed_experts {n_routed_experts} must be divisible by expert_parallel_degree {moe_mesh[ep_axis_name].size()}"
             )

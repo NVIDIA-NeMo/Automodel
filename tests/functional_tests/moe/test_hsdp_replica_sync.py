@@ -32,6 +32,7 @@ from nemo_automodel.components.distributed.config import FSDP2Config
 from nemo_automodel.components.distributed.mesh import MeshContext, ParallelismSizes
 from nemo_automodel.components.moe.layers import MoE
 from nemo_automodel.components.moe.parallelizer import parallelize_model
+from tests.utils.moe_config import make_moe_config
 
 _WORLD_SIZE = 4
 _HIDDEN_SIZE = 8
@@ -68,7 +69,7 @@ class _TinyBackbone(nn.Module):
     def __init__(self) -> None:
         super().__init__()
         self.layers = nn.ModuleList([_TinyBlock()])
-        self.moe_config = type("MoeConfig", (), {"n_routed_experts": 4})()
+        self.moe_config = make_moe_config(n_routed_experts=4, dim=_HIDDEN_SIZE, moe_inter_dim=_HIDDEN_SIZE)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         for layer in self.layers:
