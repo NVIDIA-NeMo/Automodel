@@ -69,7 +69,9 @@ def fake_te(monkeypatch):
     padding_calls = []
 
     class GroupedLinear(torch.nn.Module):
-        def __init__(self, *, num_gemms, in_features, out_features, bias, params_dtype, device, use_grouped_tensor):
+        def __init__(
+            self, *, first_expert, num_gemms, in_features, out_features, bias, params_dtype, device, use_grouped_tensor
+        ):
             super().__init__()
             assert use_grouped_tensor
             self.num_gemms = num_gemms
@@ -126,7 +128,7 @@ def fake_te(monkeypatch):
     state = Mock()
     state.is_fp8_enabled.return_value = False
     te = ModuleType("transformer_engine.pytorch")
-    te.GroupedLinear, te.Fp8Padding, te.Fp8Unpadding = GroupedLinear, Padding, Padding
+    te.Fp8Padding, te.Fp8Unpadding = Padding, Padding
     quantization = ModuleType("transformer_engine.pytorch.quantization")
     quantization.FP8GlobalStateManager = state
     quantization.get_align_size_for_quantization = lambda recipe: 16
@@ -135,6 +137,7 @@ def fake_te(monkeypatch):
     monkeypatch.setitem(sys.modules, "transformer_engine.pytorch", te)
     monkeypatch.setitem(sys.modules, "transformer_engine.pytorch.quantization", quantization)
     monkeypatch.setitem(sys.modules, "transformer_engine.pytorch.module.grouped_linear", grouped_linear)
+    monkeypatch.setattr("nemo_automodel.components.moe.experts._ExpertGroupedLinear", GroupedLinear)
     monkeypatch.setattr("nemo_automodel.components.moe.experts.is_te_min_version", lambda version: True)
     monkeypatch.setattr("nemo_automodel.components.models.common.utils._patch_te_modules", lambda: None)
     monkeypatch.setattr("nemo_automodel.components.moe.experts.MoEFlexTokenDispatcher", CapacityDispatcher)
