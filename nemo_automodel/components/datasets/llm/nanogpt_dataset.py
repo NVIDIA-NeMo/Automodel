@@ -68,9 +68,9 @@ import torch
 from torch.utils.data import IterableDataset, get_worker_info
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
-from nemo_automodel.components.datasets.mockable import MockableDatasetConfig, MockTokens
+from nemo_automodel.components.datasets.mockable import MockableDataset, MockableDatasetConfig, MockTokens
 
-__all__ = ["MockNanogptDataset", "NanogptDataset", "load_bin_shard"]
+__all__ = ["NanogptDataset", "load_bin_shard"]
 
 # Support both legacy fineweb.py format and new nanogpt_data_processor.py format
 MAGIC = 2788_95051  # New format magic number
@@ -267,7 +267,7 @@ def _get_worker_id_and_total_workers(worker: get_worker_info) -> tuple[int, int]
 class NanogptDatasetConfig(MockableDatasetConfig):
     """Construction-time configuration for :class:`NanogptDataset`.
 
-    With ``mock: true`` the dataset is a :class:`MockNanogptDataset`, which reads no shard files.
+    With ``mock: true`` the dataset serves mock token ids and reads no shard files.
     """
 
     # Only mock data uses the tokenizer, for its vocabulary.
@@ -284,24 +284,23 @@ class NanogptDatasetConfig(MockableDatasetConfig):
     align_to_bos: bool = False
     """Ensure every returned slice starts at a ``bos_token`` boundary."""
 
-    def build(self, *, tokenizer: PreTrainedTokenizerBase | None = None) -> NanogptDataset | MockNanogptDataset:
-        """Build a :class:`NanogptDataset` from this config, or its mock when ``mock`` is set.
+    def build(self, *, tokenizer: PreTrainedTokenizerBase | None = None) -> "NanogptDataset":
+        """Build a :class:`NanogptDataset` from this :class:`NanogptDatasetConfig`.
 
         Args:
             tokenizer: Runtime tokenizer of the recipe; only mock data uses it, for its vocabulary.
         """
-        if self.mock:
-            return MockNanogptDataset(self.mock_tokens(tokenizer, self.seq_len + 1))
         return NanogptDataset(
             file_pattern=self.file_pattern,
             seq_len=self.seq_len,
             bos_token=self.bos_token,
             shuffle_files=self.shuffle_files,
             align_to_bos=self.align_to_bos,
+            mock_tokens=self.mock_tokens(tokenizer, self.seq_len + 1),
         )
 
 
-class NanogptDataset(IterableDataset):
+class NanogptDataset(MockableDataset, IterableDataset):
     """
     Dataset class for NanoGPT Dataset.
 
@@ -332,6 +331,8 @@ class NanogptDataset(IterableDataset):
             Requires ``bos_token`` to be provided.
         bos_token : int, optional, default None.
             Token ID marking beginning-of-document.
+        mock_tokens : MockTokens, optional, default None.
+            Token ids to serve instead of the shards' tokens: no shard is read.
     """
 
     def __init__(
@@ -342,13 +343,14 @@ class NanogptDataset(IterableDataset):
         bos_token: int | None = None,
         shuffle_files: bool = False,
         align_to_bos: bool = False,
+        mock_tokens: MockTokens | None = None,
     ) -> None:
-        super().__init__()
+        super().__init__(mock_tokens)
         if isinstance(file_pattern, (str, Path)):
             self.files: List[str] = sorted(glob.glob(str(file_pattern)))
         else:
             self.files = list(map(str, file_pattern))
-        if not self.files:
+        if not self.files and self.mock_tokens is None:
             raise FileNotFoundError(f"No files matched pattern {file_pattern}")
         self.seq_len = int(seq_len)
         self.shuffle_files = shuffle_files
@@ -496,29 +498,25 @@ class NanogptDataset(IterableDataset):
         Yields:
             Dictionary containing 'input_ids' and 'labels' for training
         """
+        tokens = self.mock_tokens
+        if tokens is not None:
+            # Ranks and dataloader workers take turns along the walk, as each reads its own shards.
+            worker_id, num_workers = _get_worker_id_and_total_workers(get_worker_info())
+            for index in itertools.count(worker_id, num_workers):
+                yield self.sample_from_tokens(tokens.sample(index))
+            return
         worker_files, rng, split_single_file, file_start_pos, file_end_pos = self._setup_worker_context(
             self.files, self.shuffle_files
         )
 
         yield from self._get_file_iterator(worker_files, rng, split_single_file, file_start_pos, file_end_pos)
 
+    def sample_from_tokens(self, ids: np.ndarray) -> dict[str, list[int]]:
+        """Make the sample of ``seq_len + 1`` token ids: the labels are the inputs shifted by one."""
+        return dict(input_ids=ids[:-1].tolist(), labels=ids[1:].tolist())
+
     def __len__(self) -> int:  # type: ignore[override]
         raise NotImplementedError("__len__ is not implemented for NanogptDataset.")
 
     def __getitem__(self, index: int):
         raise NotImplementedError("__getitem__ is not implemented for NanogptDataset.")
-
-
-class MockNanogptDataset(IterableDataset):
-    """Endless :class:`NanogptDataset` samples whose token ids walk the vocabulary instead of reading shards."""
-
-    def __init__(self, tokens: MockTokens) -> None:
-        super().__init__()
-        self.tokens = tokens
-
-    def __iter__(self) -> Iterator[dict]:
-        # Ranks and dataloader workers take turns along the walk, as each reads its own shards.
-        worker_id, num_workers = _get_worker_id_and_total_workers(get_worker_info())
-        for index in itertools.count(worker_id, num_workers):
-            ids = self.tokens.sample(index)
-            yield dict(input_ids=ids[:-1].tolist(), labels=ids[1:].tolist())

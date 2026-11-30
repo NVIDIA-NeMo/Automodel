@@ -12,15 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Dataset configs whose dataset can serve mock token ids in place of its data."""
+"""Datasets, and their configs, that can serve mock token ids in place of their data."""
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterable
 from dataclasses import dataclass
 
 import numpy as np
+from torch.utils.data import Dataset
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
+
+logger = logging.getLogger(__name__)
 
 
 class MockTokens:
@@ -56,14 +60,39 @@ class MockTokens:
         return self._walk[start : start + self.length]
 
 
+class MockableDataset(Dataset):
+    """Base of datasets that can serve mock token ids instead of reading their data.
+
+    Building a subclass with ``mock_tokens`` asks for a mock. A subclass that can serve one overrides
+    :meth:`sample_from_tokens`: it then keeps the tokens as :attr:`mock_tokens`, reads no data while they are set,
+    and makes sample ``i`` from ``mock_tokens.sample(i)``. A subclass that does not override it loads its data even
+    when a mock is asked for, and warns that it does.
+    """
+
+    mock_tokens: MockTokens | None = None
+    """Token ids served instead of the data; None while the dataset serves its data."""
+
+    def __init__(self, mock_tokens: MockTokens | None = None) -> None:
+        """Keep ``mock_tokens`` if this dataset can serve them; otherwise warn that it loads its data instead."""
+        super().__init__()
+        if mock_tokens is not None and type(self).sample_from_tokens is MockableDataset.sample_from_tokens:
+            logger.warning("%s cannot serve mock data, so it loads its data", type(self).__name__)
+            mock_tokens = None
+        self.mock_tokens = mock_tokens
+
+    def sample_from_tokens(self, ids: np.ndarray) -> object:
+        """Return the sample made of the token ids ``ids``; a dataset that can serve mock data overrides this."""
+        raise NotImplementedError(f"{type(self).__name__} cannot make samples from token ids")
+
+
 @dataclass(kw_only=True)
 class MockableDatasetConfig:
     """Base of dataset configs whose dataset can serve mock token ids instead of reading its data.
 
-    Subclassing it gives a dataset the ``mock`` switch. With ``mock: true`` the dataset keeps what its config
+    Subclassing it gives a dataset config the ``mock`` switch. With ``mock: true`` the dataset keeps what its config
     describes (sequence length, sample fields and dtypes, number of samples, ...) but takes its token ids from
     :class:`MockTokens` instead of its files, so a recipe runs without its data and without preprocessing, for
-    example to benchmark it. Each subclass's ``build`` returns its mock dataset when ``mock`` is set.
+    example to benchmark it. Each subclass's ``build`` hands :meth:`mock_tokens` to its :class:`MockableDataset`.
     """
 
     mock: bool = False
@@ -71,11 +100,11 @@ class MockableDatasetConfig:
     mock_vocab_size: int | None = None
     """Mock token ids are below this; defaults to the tokenizer's vocabulary size."""
 
-    def mock_tokens(self, tokenizer: PreTrainedTokenizerBase | None, length: int) -> MockTokens:
-        """Return the token ids of the mock samples: a walk over the vocabulary without its special tokens.
+    def mock_tokens(self, tokenizer: PreTrainedTokenizerBase | None, length: int) -> MockTokens | None:
+        """Return the token ids of the mock samples when ``mock`` is set, and None otherwise.
 
-        Leaving out the special tokens keeps padding and document boundaries out of the mock samples, so every
-        position is trained on.
+        They walk the vocabulary without its special tokens, which keeps padding and document boundaries out of the
+        mock samples, so every position is trained on.
 
         Args:
             tokenizer: Runtime tokenizer of the recipe, or None when the recipe has none.
@@ -84,6 +113,8 @@ class MockableDatasetConfig:
         Raises:
             ValueError: If neither ``mock_vocab_size`` nor ``tokenizer`` gives the vocabulary size.
         """
+        if not self.mock:
+            return None
         if tokenizer is None:
             if self.mock_vocab_size is None:
                 raise ValueError(

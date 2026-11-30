@@ -26,7 +26,7 @@ import numpy as np
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
 from nemo_automodel.components.datasets.llm.megatron.builder import BlendedDataset, BlendedMegatronDatasetBuilder
-from nemo_automodel.components.datasets.llm.megatron.gpt_dataset import GPTDataset, GPTDatasetConfig
+from nemo_automodel.components.datasets.llm.megatron.gpt_dataset import GPTDataset, GPTDatasetConfig, Split
 from nemo_automodel.components.datasets.llm.megatron.indexed_dataset import ObjectStorageConfig, _is_object_storage_path
 from nemo_automodel.components.datasets.llm.megatron.megatron_utils import compile_helper, get_blend_from_list
 from nemo_automodel.components.datasets.loader import DatasetBuildSchedule
@@ -46,7 +46,7 @@ _MOCK_SAMPLE_COUNTS = {
 class MegatronPretrainingConfig(MockableDatasetConfig):
     """Construction-time configuration for :class:`MegatronPretraining` (tokenizer is a build arg).
 
-    With ``mock: true`` the requested split is a :class:`MockGPTDataset`, which reads no files.
+    With ``mock: true`` the requested split is a :class:`GPTDataset` of mock token ids, which reads no files.
     """
 
     # The Megatron ``BlendedMegatronDatasetBuilder`` synchronizes index-cache construction across *all* ranks
@@ -105,10 +105,11 @@ class MegatronPretrainingConfig(MockableDatasetConfig):
             training_schedule: Local/global batch sizes and train/validation cadence from the recipe.
 
         Returns:
-            Requested Megatron dataset split; a :class:`MockGPTDataset` when ``mock`` is set.
+            Requested Megatron dataset split, of mock token ids when ``mock`` is set.
         """
-        if self.mock:
-            return self._build_mock(tokenizer, training_schedule)
+        mock_tokens = self.mock_tokens(tokenizer, self.seq_length + 1)
+        if mock_tokens is not None:
+            return self._build_mock(mock_tokens, tokenizer, training_schedule)
         mp = MegatronPretraining(
             paths=self.paths,
             seq_length=self.seq_length,
@@ -137,8 +138,11 @@ class MegatronPretrainingConfig(MockableDatasetConfig):
         return mp.get_dataset(split=self.splits_to_build)
 
     def _build_mock(
-        self, tokenizer: PreTrainedTokenizerBase | None, training_schedule: DatasetBuildSchedule
-    ) -> MockGPTDataset:
+        self,
+        mock_tokens: MockTokens,
+        tokenizer: PreTrainedTokenizerBase | None,
+        training_schedule: DatasetBuildSchedule,
+    ) -> GPTDataset:
         """Build the requested split from mock tokens, with as many samples as the run draws from it."""
         split = self.splits_to_build
         if not isinstance(split, str) or split not in _MOCK_SAMPLE_COUNTS:
@@ -162,34 +166,15 @@ class MegatronPretrainingConfig(MockableDatasetConfig):
             eod_mask_loss=False,
             create_attention_mask=self.create_attention_mask,
         )
-        return MockGPTDataset(config, self.mock_tokens(tokenizer, self.seq_length + 1), num_samples)
-
-
-class MockGPTDataset(GPTDataset):
-    """A :class:`GPTDataset` whose token ids walk the vocabulary instead of coming from documents.
-
-    :meth:`GPTDataset.__getitem__` makes its samples, so they have the real fields, dtypes and masks. It reads
-    no files and builds no index.
-    """
-
-    def __init__(self, config: GPTDatasetConfig, tokens: MockTokens, num_samples: int) -> None:
-        """Set only the state that :meth:`GPTDataset.__getitem__` reads."""
-        self.config = config
-        self.tokens = tokens
-        self._num_samples = num_samples
-        # The config resets no positions or masks, so they are computed once.
-        self.masks_and_position_ids_are_cacheable = True
-        self.masks_and_position_ids_are_cached = False
-        # Mock tokens hold no special ids, so no position is padding; distinct ids keep that check one comparison.
-        self._pad_token_id = -1
-        self._eos_token_id = None
-
-    def __len__(self) -> int:
-        return self._num_samples
-
-    def _query_document_sample_shuffle_indices(self, idx: int) -> tuple[np.ndarray, np.ndarray]:
-        # A writable copy, as __getitem__ edits the tokens in place; there are no documents.
-        return self.tokens.sample(idx).copy(), np.empty(0, dtype=np.int64)
+        return GPTDataset(
+            indexed_dataset=None,
+            dataset_path=None,
+            indexed_indices=np.empty(0, dtype=np.int32),
+            num_samples=num_samples,
+            index_split=Split.valid if split == "validation" else Split[split],
+            config=config,
+            mock_tokens=mock_tokens,
+        )
 
 
 class MegatronPretraining:

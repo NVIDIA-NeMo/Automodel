@@ -30,6 +30,7 @@ from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
 from nemo_automodel.components.datasets.llm.formatting_utils import _get_right_trailing_pad_mask
 from nemo_automodel.components.datasets.llm.megatron.indexed_dataset import IndexedDataset, ObjectStorageConfig
+from nemo_automodel.components.datasets.mockable import MockableDataset, MockTokens
 
 # taken and modified from https://github.com/NVIDIA/Megatron-LM/blob/5e798111e60f45e82c336ef7b89d8d793c93208f/megatron/core/datasets/gpt_dataset.py
 logger = logging.getLogger(__name__)
@@ -243,11 +244,12 @@ def convert_split_vector_to_split_matrix(
     return matrix
 
 
-class GPTDataset(torch.utils.data.Dataset):
+class GPTDataset(MockableDataset):
     """The base GPT dataset
 
     Args:
-        indexed_dataset (IndexedDataset): The IndexedDataset around which to build the GPTDataset
+        indexed_dataset (Optional[IndexedDataset]): The IndexedDataset around which to build the GPTDataset,
+            or None for mock data
 
         dataset_path (Optional[str]): The real path on disk to the dataset, for bookkeeping
 
@@ -259,18 +261,26 @@ class GPTDataset(torch.utils.data.Dataset):
         index_split (Split): The indexed_indices Split
 
         config (GPTDatasetConfig): The config
+
+        mock_tokens (Optional[MockTokens]): Token ids to serve instead of documents: no file is read
+            and no index is built, and num_samples is the length.
     """
+
+    dataset: IndexedDataset
 
     def __init__(
         self,
-        indexed_dataset: IndexedDataset,
+        indexed_dataset: IndexedDataset | None,
         dataset_path: str | None,
         indexed_indices: numpy.ndarray,
         num_samples: int | None,
         index_split: Split,
         config: GPTDatasetConfig,
+        mock_tokens: MockTokens | None = None,
     ) -> None:
-        self.dataset = indexed_dataset
+        super().__init__(mock_tokens)
+        if indexed_dataset is not None:
+            self.dataset = indexed_dataset
         self.dataset_path = dataset_path
         self.indices = indexed_indices
         self.num_samples = num_samples
@@ -323,8 +333,12 @@ class GPTDataset(torch.utils.data.Dataset):
                 self._pad_token_id,
                 self._eos_token_id,
             )
+        if self.mock_tokens is not None:
+            # Mock tokens hold no special ids, so no position is padding; distinct ids keep that check one comparison.
+            self._pad_token_id, self._eos_token_id = -1, None
 
-        (self.document_index, self.sample_index, self.shuffle_index) = self._build_document_sample_shuffle_indices()
+        if self.mock_tokens is None:
+            (self.document_index, self.sample_index, self.shuffle_index) = self._build_document_sample_shuffle_indices()
 
     @staticmethod
     def _key_config_attributes() -> List[str]:
@@ -379,6 +393,9 @@ class GPTDataset(torch.utils.data.Dataset):
         Returns:
             int: The effective length of the dataset, capped by num_samples when provided
         """
+        if self.mock_tokens is not None and self.num_samples is not None:
+            # Mock tokens never run out.
+            return self.num_samples
         total = self.sample_index.shape[0] - 1
         if self.num_samples is None:
             return total
@@ -393,13 +410,30 @@ class GPTDataset(torch.utils.data.Dataset):
         Returns:
             dict[str, torch.Tensor]: The sample information wrapped in a dictionary
         """
-        if idx is None:
-            # Batch padding sequence so the index does not matter
-            text, _ = self._query_document_sample_shuffle_indices(0)
+        # Batch padding sequence so the index does not matter
+        index = 0 if idx is None else idx
+        if self.mock_tokens is not None:
+            # A writable copy, as sample_from_tokens edits the tokens in place.
+            ids = self.mock_tokens.sample(index).copy()
         else:
-            text, _ = self._query_document_sample_shuffle_indices(idx)
+            ids, _ = self._query_document_sample_shuffle_indices(index)
+        sample = self.sample_from_tokens(ids)
+        if idx is None:
+            # Batch padding sequence so we mask the loss
+            sample["loss_mask"] = torch.zeros_like(sample["loss_mask"])
+        return sample
 
-        text = torch.from_numpy(text).long()
+    def sample_from_tokens(self, ids: numpy.ndarray) -> dict[str, torch.Tensor]:
+        """Make the sample of the token ids of one sample
+
+        Args:
+            ids (numpy.ndarray): The token ids, one more than the sequence length when
+                add_extra_token_to_sequence
+
+        Returns:
+            dict[str, torch.Tensor]: The sample information wrapped in a dictionary
+        """
+        text = torch.from_numpy(ids).long()
         if self.config.add_extra_token_to_sequence:
             tokens = text[:-1].contiguous()
             labels = text[1:].contiguous()
@@ -434,10 +468,6 @@ class GPTDataset(torch.utils.data.Dataset):
         loss_mask[labels_pad_mask] = 0.0
         tokens[tokens_pad_mask] = 0
         labels[labels_pad_mask] = 0
-
-        # Batch padding sequence so we mask the loss
-        if idx is None:
-            loss_mask = torch.zeros_like(loss_mask)
 
         if self.config.create_attention_mask:
             return {
