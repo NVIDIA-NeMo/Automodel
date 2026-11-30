@@ -574,6 +574,7 @@ class DeepseekV41DSparkModel(DeepseekV41DSparkBackbone):
         "attn_hc",
         "ffn_hc",
         "attn.sinks_param",
+        "e_score_correction_bias",
         "bias_vl",
         "confidence_head",
     ]
@@ -590,11 +591,13 @@ class DeepseekV41DSparkModel(DeepseekV41DSparkBackbone):
         enable_confidence_head: bool,
         confidence_head_stop_gradient: bool = False,
     ) -> None:
+        # Like BackendConfig's own default, the experts use grouped GEMMs on CUDA. The per-expert loop
+        # syncs with the host once per expert and runs two small GEMMs per expert; keep it without CUDA.
         backend = backend or BackendConfig(
             attn="sdpa",
             linear="torch",
             rms_norm="torch_fp32",
-            experts="torch",
+            experts="torch_mm" if torch.cuda.is_available() else "torch",
             dispatcher="torch",
         )
         super().__init__(config, backend)
@@ -620,6 +623,10 @@ class DeepseekV41DSparkModel(DeepseekV41DSparkBackbone):
         )
 
         self.state_dict_adapter = DeepseekV41DSparkStateDictAdapter(config, self.moe_config, backend, dtype=dtype)
+        # The draft is saved under released names, with the routed experts of each
+        # layer split across ranks. The consolidated export indexes every saved
+        # tensor, so it needs the released names of all experts on every rank.
+        self._pre_shard_hf_state_dict_keys = self.state_dict_adapter.get_hf_state_dict_keys(self.state_dict())
         self.initialize_weights(self.embed_tokens.weight.device)
 
     @property

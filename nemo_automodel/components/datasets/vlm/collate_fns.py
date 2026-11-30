@@ -13,6 +13,8 @@
 # limitations under the License.
 import logging
 import random
+from collections.abc import Callable
+from functools import partial
 from typing import Any, Dict, List, Sequence, Tuple
 from unittest.mock import MagicMock
 
@@ -82,27 +84,41 @@ from nemo_automodel.components.datasets.vlm.utils import default_stop_tokens
 # BaseVideoProcessor.fetch_videos = _fetch_videos_decord
 
 
-def make_robust_collate(dataset, collate_fn, max_retries=10):
+def _collate_with_retries(
+    examples: list[Any],
+    *,
+    dataset: torch.utils.data.Dataset,
+    collate_fn: Callable[[list[Any]], Any],
+    max_retries: int,
+) -> Any:
+    """Call *collate_fn*, re-sampling the entire batch from *dataset* when it raises."""
+    last_error = None
+    for attempt in range(max_retries):
+        try:
+            return collate_fn(examples)
+        except Exception as e:
+            last_error = e
+            logger.warning(f"Collate failed (attempt {attempt + 1}/{max_retries}): {e}. Re-sampling batch.")
+            examples = [dataset[random.randint(0, len(dataset) - 1)] for _ in range(len(examples))]
+    raise RuntimeError(f"Collate failed after {max_retries} retries. Last error: {last_error}")
+
+
+def make_robust_collate(
+    dataset: torch.utils.data.Dataset,
+    collate_fn: Callable[[list[Any]], Any],
+    max_retries: int = 10,
+) -> Callable[[list[Any]], Any]:
     """Wrap *collate_fn* so that on failure the entire batch is re-sampled.
+
+    The wrapper is a ``functools.partial`` of a module-level function rather than a
+    closure, so it can be pickled into ``spawn`` and ``forkserver`` DataLoader workers.
 
     Args:
         dataset: The dataset to re-sample from on failure.
         collate_fn: The collate function to wrap.
         max_retries: Maximum number of retry attempts.
     """
-
-    def wrapper(examples):
-        last_error = None
-        for attempt in range(max_retries):
-            try:
-                return collate_fn(examples)
-            except Exception as e:
-                last_error = e
-                logger.warning(f"Collate failed (attempt {attempt + 1}/{max_retries}): {e}. Re-sampling batch.")
-                examples = [dataset[random.randint(0, len(dataset) - 1)] for _ in range(len(examples))]
-        raise RuntimeError(f"Collate failed after {max_retries} retries. Last error: {last_error}")
-
-    return wrapper
+    return partial(_collate_with_retries, dataset=dataset, collate_fn=collate_fn, max_retries=max_retries)
 
 
 def _find_pattern_indices(template, pattern, search_start_index=0, allow_first_token_mismatch=False):
@@ -2308,9 +2324,15 @@ def gemma4_inject_thinking_prefix(
     Gemma4 31B / 26B-A4B MoE instruction-tuned models always emit a thinking-
     channel prefix before the actual response.  When this prefix is absent from
     training sequences the model predicts ``<|channel>`` but the label says
-    answer text, inflating initial loss to ~9.  Injecting the prefix (masked
-    as -100 in labels) lets the model see its expected pattern and brings
-    initial loss down to ~3.
+    answer text, inflating initial loss to ~9.  Injecting the prefix lets the
+    model see its expected pattern and brings initial loss down to ~3.
+
+    The injected tokens are supervised when labels are built from the turn
+    markers: ``build_labels_from_template`` labels everything after
+    ``<|turn>model\\n``, so the four prefix tokens of every model turn count
+    toward the loss.  With a generation-keyword template they are not
+    supervised, because their ``assistant_masks`` entries are 0.  The generation
+    prompt at evaluation already ends with the prefix.
 
     Safe no-op for non-Gemma4 tokenizers.
     """
@@ -2375,10 +2397,9 @@ def gemma4_prefix_collate_fn(
     """Collate function for Gemma4 models with thinking-channel prefix.
 
     Wraps ``default_collate_fn`` and injects ``<|channel>thought\\n<channel|>``
-    after every ``<|turn>model\\n`` marker before labels are built.  The injected
-    tokens are automatically masked to -100 by ``build_labels_from_template``
-    (which only unmasks tokens inside assistant turns), so the model sees its
-    expected thinking prefix without being penalised for it.
+    after every ``<|turn>model\\n`` marker before labels are built.  The model
+    then sees its expected thinking prefix.  The injected tokens are supervised
+    like the answer that follows them; see :func:`gemma4_inject_thinking_prefix`.
     """
 
     def _inject(batch, proc):
