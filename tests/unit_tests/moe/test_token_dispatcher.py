@@ -30,6 +30,7 @@ from nemo_automodel.components.moe.megatron.token_dispatcher import (
     _HybridEPManager,
     _HybridEPMetadataProcessor,
 )
+from tests.utils.cuda_syncs import cuda_host_syncs
 
 
 @pytest.fixture
@@ -211,20 +212,24 @@ class TestHybridEPRuntimeInitialization:
         assert initialize_calls[0]["num_tokens"] == 1024
         assert fused_a2a._hybrid_ep_initialized_capacity == 1024
 
-    def test_runtime_capacity_skips_group_max_with_equal_token_counts(self, hybrid_ep_manager, monkeypatch):
+    @pytest.mark.parametrize(
+        "device",
+        ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU"))],
+    )
+    def test_runtime_capacity_skips_group_max_with_equal_token_counts(self, hybrid_ep_manager, monkeypatch, device):
         """Equal EP row counts make the local capacity the group maximum, so prepare() runs no collective.
 
-        prepare() runs before every pipeline step; the all-reduce and its host read cost a stream sync per step.
+        prepare() runs before every pipeline step, and the group maximum cost an upload and a ``.item()``: two
+        stream syncs per step. On CUDA, torch.profiler counts the synchronizing runtime calls, which must be none.
         """
         initializer = HybridEPPipelineRuntimeInitializer(hybrid_ep_manager, 16, torch.bfloat16)
         monkeypatch.setattr(hybrid_ep_manager, "equal_token_counts", True)
         monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
         monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 2)
-
-        def no_all_reduce(tensor, op=None, group=None):
-            raise AssertionError("equal token counts need no EP-group capacity all-reduce")
-
-        monkeypatch.setattr(torch.distributed, "all_reduce", no_all_reduce)
+        reduce_calls = []
+        monkeypatch.setattr(
+            torch.distributed, "all_reduce", lambda tensor, op=None, group=None: reduce_calls.append(op)
+        )
         initialize_calls = []
         monkeypatch.setattr(
             hybrid_ep_manager,
@@ -233,10 +238,16 @@ class TestHybridEPRuntimeInitialization:
         )
         fused_a2a.reset_hybrid_ep_buffer()
 
-        initializer.prepare(num_tokens=513, device=torch.device("cpu"))
-        initializer.prepare(num_tokens=513, device=torch.device("cpu"))
-        initializer.prepare(num_tokens=1100, device=torch.device("cpu"))
+        def prepare_three_steps() -> None:
+            for num_tokens in (513, 513, 1100):
+                initializer.prepare(num_tokens=num_tokens, device=torch.device(device))
 
+        if device == "cuda":
+            assert cuda_host_syncs(prepare_three_steps) == []
+        else:
+            prepare_three_steps()
+
+        assert reduce_calls == []
         # The local capacity (513 -> 576, 1100 -> 1152); the runtime is rebuilt only when it grows.
         assert initialize_calls == [576, 1152]
         assert fused_a2a._hybrid_ep_initialized_capacity == 1152

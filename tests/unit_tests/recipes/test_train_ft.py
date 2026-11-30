@@ -62,6 +62,7 @@ from nemo_automodel.recipes.llm.train_ft import (
     build_model,
     compute_trust_remote_code_from_model,
 )
+from tests.utils.cuda_syncs import cuda_host_syncs
 
 _FP32_BF16_REDUCE = MixedPrecisionPolicy(param_dtype=torch.float32, reduce_dtype=torch.bfloat16)
 _FP32_BF16_OUTPUT = MixedPrecisionPolicy(param_dtype=torch.float32, output_dtype=torch.bfloat16)
@@ -4905,8 +4906,8 @@ def test_non_last_pp_stage_buffers_zero_loss_without_stream_sync(device: str) ->
     """A PP rank without the last stage buffers a zero loss made on the device after the schedule step.
 
     A zero built from a host scalar (``torch.tensor(0.0, device=...)``) is copied from pageable memory, which
-    synchronizes the stream: the host then waits for the whole backward of the step. On CUDA,
-    ``set_sync_debug_mode("error")`` turns such a synchronization into an error.
+    synchronizes the stream: the host then waits for the whole backward of the step. On CUDA, torch.profiler
+    counts the synchronizing runtime calls of the step, which must be none.
     """
     stepped = []
     recipe = object.__new__(TrainFinetuneRecipeForNextTokenPrediction)
@@ -4931,14 +4932,13 @@ def test_non_last_pp_stage_buffers_zero_loss_without_stream_sync(device: str) ->
     batch = {"input_ids": torch.ones(2, 4, dtype=torch.long), "labels": torch.ones(2, 4, dtype=torch.long)}
     loss_buffer: list[torch.Tensor] = []
 
-    if device == "cuda":
-        torch.cuda.synchronize()
-        torch.cuda.set_sync_debug_mode("error")
-    try:
+    def step() -> None:
         recipe._forward_backward_step(0, batch, loss_buffer=loss_buffer, num_label_tokens=8, num_batches=1)
-    finally:
-        if device == "cuda":
-            torch.cuda.set_sync_debug_mode("default")
+
+    if device == "cuda":
+        assert cuda_host_syncs(step) == []
+    else:
+        step()
 
     assert stepped == [device]
     (loss,) = loss_buffer

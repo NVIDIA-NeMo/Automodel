@@ -22,6 +22,7 @@ import torch
 from torch import nn
 
 from nemo_automodel.recipes.llm import kd as llm_kd
+from tests.utils.cuda_syncs import cuda_host_syncs
 
 
 @pytest.mark.parametrize(
@@ -32,8 +33,8 @@ def test_non_last_pp_stage_buffers_zero_loss_without_stream_sync(device: str) ->
     """The zero loss of a rank without the last stage is made on the device after the student schedule.
 
     A zero built from a host scalar (``torch.tensor(0.0, device=...)``) is copied from pageable memory, which
-    synchronizes the stream: the host then waits for the whole backward of the step. On CUDA,
-    ``set_sync_debug_mode("error")`` turns such a synchronization into an error.
+    synchronizes the stream: the host then waits for the whole backward of the step. On CUDA, torch.profiler
+    counts the synchronizing runtime calls of the step, which must be none.
     """
     calls = []
 
@@ -64,14 +65,13 @@ def test_non_last_pp_stage_buffers_zero_loss_without_stream_sync(device: str) ->
     batch = {"input_ids": torch.ones(2, 5, dtype=torch.long), "labels": torch.ones(2, 5, dtype=torch.long)}
     loss_buffer: list[torch.Tensor] = []
 
-    if device == "cuda":
-        torch.cuda.synchronize()
-        torch.cuda.set_sync_debug_mode("error")
-    try:
+    def step() -> None:
         recipe._forward_backward_step_pp(0, batch, loss_buffer=loss_buffer, num_label_tokens=10, num_batches=1)
-    finally:
-        if device == "cuda":
-            torch.cuda.set_sync_debug_mode("default")
+
+    if device == "cuda":
+        assert cuda_host_syncs(step) == []
+    else:
+        step()
 
     assert calls == ["teacher", "student"]
     (loss,) = loss_buffer
