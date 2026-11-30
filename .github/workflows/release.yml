@@ -80,7 +80,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_cicd_preflight.yml@f47f58bcf571d7dee8678e0fc5f6eec7800dadd4
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_cicd_preflight.yml@cddd364c6a6254682f252f53fc8f7e15769bdfe0
 
   release-workflow-tests:
     runs-on: ubuntu-latest
@@ -164,7 +164,7 @@ jobs:
       && needs.release-workflow-tests.result == 'success'
     permissions:
       contents: read
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_release_bump.yml@f47f58bcf571d7dee8678e0fc5f6eec7800dadd4
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_release_bump.yml@cddd364c6a6254682f252f53fc8f7e15769bdfe0
     with:
       release-ref: ${{ inputs.release-ref || github.sha }}
       python-package: nemo_automodel
@@ -185,7 +185,7 @@ jobs:
       !cancelled() && !failure() && needs.bump.result == 'success'
     permissions:
       contents: read
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_build_test_wheel.yml@f47f58bcf571d7dee8678e0fc5f6eec7800dadd4
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_build_test_wheel.yml@cddd364c6a6254682f252f53fc8f7e15769bdfe0
     with:
       python-package: nemo_automodel
       packaging: uv
@@ -226,7 +226,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_release_finalize.yml@f47f58bcf571d7dee8678e0fc5f6eec7800dadd4
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_release_finalize.yml@cddd364c6a6254682f252f53fc8f7e15769bdfe0
     with:
       release-ref: ${{ inputs.release-ref || github.sha }}
       library-name: NeMo-Automodel
