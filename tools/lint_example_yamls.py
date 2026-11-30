@@ -246,6 +246,9 @@ def _lint_ci_perf_testing(
       microbatch's routing metadata, so only fixed-shape synthetic recipes may enable it.
     - ``validation``: optional boolean, default false; true preserves the recipe's validation cadence.
 
+    ``--benchmark`` also reads ``json_output_path``, where one run writes its summary. That is a per-launch output,
+    so example recipes must not set it.
+
     ``ci.deprecated: true`` applies to the section as well: a deprecated recipe runs no tests.
 
     Args:
@@ -282,6 +285,12 @@ def _lint_ci_perf_testing(
     for key in section:
         if not isinstance(key, str):
             error(f"key `{key}` must be a string.", section_lines.get(str(key)))
+        elif key == "json_output_path":
+            error(
+                "`json_output_path` is where one benchmark run writes its summary; pass "
+                "--ci.perf_testing.json_output_path on the command line instead of setting it in an example recipe.",
+                section_lines.get(key),
+            )
         elif key not in PERF_TESTING_KEYS:
             error(f"unknown key `{key}`; allowed keys are {', '.join(PERF_TESTING_KEYS)}.", section_lines.get(key))
 

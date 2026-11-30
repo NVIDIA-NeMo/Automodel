@@ -131,9 +131,11 @@ to seed the routing. `benchmark_static_routing: true` requires `fake_balanced_ga
 caches the first microbatch's routing metadata to skip per-microbatch host syncs, so set it only on recipes whose
 batches all have the same shape, such as the synthetic `llm_pretrain` counterparts of the legacy benchmarks.
 
-`warmup_steps` does not change the run. It tells Core Models how many of the 50 steps to leave out of the averages
-it reports, as `benchmark.warmup_steps` did for the legacy benchmarking recipe. The counterparts of the legacy
-benchmarks in `examples/llm_benchmark/README.md` carry their benchmark's value.
+`warmup_steps` does not change the run. It tells Core Models and the summary that a `--benchmark` run logs at its
+end how many of the 50 steps to leave out of their averages, as `benchmark.warmup_steps` did for the legacy
+benchmarking recipe. The counterparts of the legacy benchmarks in `examples/llm_benchmark/README.md` carry their
+benchmark's value. A `--benchmark` run also accepts `--ci.perf_testing.json_output_path <file>`, where it writes
+that summary as JSON. Example recipes must not set it.
 
 Performance runs skip validation by default:
 omitting `validation` or setting it to `false` disables both periodic and checkpoint-triggered validation.

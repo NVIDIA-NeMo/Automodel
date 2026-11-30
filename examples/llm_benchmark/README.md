@@ -22,10 +22,10 @@ The flag (or the `benchmark: true` switch described below) applies
 `benchmark_static_routing` when specified, disables checkpoint saving,
 and defaults to 50 steps with no epoch limit. Validation is
 disabled unless `ci.perf_testing.validation: true` retains the recipe's cadence.
-`ci.perf_testing.warmup_steps` does not change the run: Core Models leaves that many
-leading steps out of the averages it reports, as the legacy recipe's
-`benchmark.warmup_steps` did. Every counterpart below carries its legacy benchmark's
-value. No legacy benchmark sets a nonzero `fake_gate_noise`, so no counterpart sets it.
+`ci.perf_testing.warmup_steps` does not change the run: Core Models and the run's own
+summary (below) leave that many leading steps out of their averages, as the legacy
+recipe's `benchmark.warmup_steps` did. Every counterpart below carries its legacy
+benchmark's value. No legacy benchmark sets a nonzero `fake_gate_noise`, so no counterpart sets it.
 Explicit CLI settings take precedence; for example, add
 `--step_scheduler.max_steps 100` for a longer run. Model, dataset, batch,
 parallelism and optimizer settings continue to come from the canonical YAML.
@@ -49,6 +49,34 @@ error. The example recipes never set the switch, which the YAML linter enforces:
 it would turn every launch of the recipe, CI tests included, into a short
 performance run without checkpoints. A mapping under `benchmark` remains the
 section of the deprecated benchmarking recipes, which reject `--benchmark`.
+
+### How the performance number is computed
+
+Core Models and a benchmark run of `TrainFinetuneRecipeForNextTokenPrediction`
+compute the same numbers over the same window. They leave out the first
+`ci.perf_testing.warmup_steps` optimizer steps (0 when unset) and divide the tokens
+of the other steps by their time. A step's time is its `num_tokens_per_step` over its
+`tps`, both from its step line. MFU is weighted by step time. The legacy benchmarking
+recipe averaged its timed iterations the same way. Core Models computes this from the
+step lines after the run, because JET would otherwise report only the last step. The
+run logs the same numbers itself when it ends:
+
+```text
+benchmark summary: 40 steps after 10 warmup steps | avg step time 1.234 s | tps 66382.00(8297.75/gpu) | mfu 41.500000
+```
+
+With `--ci.perf_testing.json_output_path <file>`, the run also writes the summary as
+JSON. The file has the legacy summary's field names (`total_steps`, `warmup_steps`,
+`training_steps`, `warmup_time_seconds`, `training_time_seconds`,
+`avg_iter_time_seconds`, `avg_mfu_percent`, `world_size`, `global_batch_size`,
+`local_batch_size`), plus `first_training_step`, `tokens_per_second` and
+`tokens_per_second_per_gpu`. It is a per-launch output, so the example recipes do not
+set it; the linter enforces this.
+
+Core Models and the summary read the step line
+`step … | epoch … | loss … | grad_norm … | lr … | mem … GiB | tps …(…/gpu) | num_label_tokens … | num_tokens_per_step … | mfu …`
+of `train_ft.py`. A change to that line must update automodel-ci's patterns as well;
+its drift check reports the change first.
 
 Performance CI skips validation by default. Set `ci.perf_testing.validation: true`
 to retain the canonical recipe's periodic and checkpoint-triggered validation

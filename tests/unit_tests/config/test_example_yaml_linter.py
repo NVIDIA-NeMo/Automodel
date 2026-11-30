@@ -305,6 +305,7 @@ def test_linter_requires_perf_testing_schedule():
         ("    fake_gate_noise: true\n", "`fake_gate_noise` must be a number from 0 to 1"),
         ("    fake_gate_noise: '0.3'\n", "`fake_gate_noise` must be a number from 0 to 1"),
         ("    fake_gate_noise: null\n", "`fake_gate_noise` must be a number from 0 to 1"),
+        ("    json_output_path: out/summary.json\n", "`json_output_path` is where one benchmark run writes"),
         ("    parallelism: {}\n", "unknown key `parallelism`"),
         ("    nightly: true\n", "unknown key `nightly`"),
         ("    2: true\n", "key `2` must be a string"),

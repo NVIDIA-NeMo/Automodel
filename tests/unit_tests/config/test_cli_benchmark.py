@@ -69,7 +69,8 @@ def test_benchmark_defaults_preserve_canonical_workload(canonical_yaml: Path) ->
     assert cfg.dataset.dataset_name == "real-text"
     assert cfg.optimizer.lr == 0.0001
     assert cfg.distributed.ep_size == 8
-    assert "benchmark" not in cfg
+    # The switch stays on for the recipe, which summarizes the run.
+    assert cfg.benchmark is True
     assert canonical_yaml.read_text() == original
 
 
@@ -131,6 +132,18 @@ def test_benchmark_warmup_steps_leave_the_run_unchanged(canonical_yaml: Path) ->
     assert with_warmup == without
 
 
+def test_benchmark_json_output_path_leaves_the_run_unchanged(canonical_yaml: Path, tmp_path: Path) -> None:
+    """The summary path only says where the recipe writes its summary; the run is the same."""
+    without = parse_args_and_load_config(str(canonical_yaml), argv=["--benchmark"]).to_yaml_dict()
+    path = str(tmp_path / "out" / "summary.json")
+    cfg = parse_args_and_load_config(
+        str(canonical_yaml), argv=["--benchmark", "--ci.perf_testing.json_output_path", path]
+    )
+    with_path = cfg.to_yaml_dict()
+    assert with_path["ci"]["perf_testing"].pop("json_output_path") == path
+    assert with_path == without
+
+
 def test_linter_step_budget_matches_benchmark_default(canonical_yaml: Path) -> None:
     """The linter bounds warmup_steps by the number of steps that --benchmark runs."""
     cfg = parse_args_and_load_config(str(canonical_yaml), argv=["--benchmark"])
@@ -189,7 +202,7 @@ def test_benchmark_flag_overrides_the_switch(canonical_yaml: Path, argv: list[st
     cfg = parse_args_and_load_config(str(canonical_yaml), argv=argv)
     assert cfg.step_scheduler.max_steps == (50 if benchmark else 1000)
     assert cfg.checkpoint.enabled is not benchmark
-    assert "benchmark" not in cfg
+    assert cfg.get("benchmark") is (True if benchmark else None)
 
 
 @pytest.mark.parametrize("argv, benchmark", [([], True), (["--benchmark", "false"], False)])
@@ -201,7 +214,7 @@ def test_yaml_benchmark_switch(canonical_yaml: Path, argv: list[str], benchmark:
     cfg = parse_args_and_load_config(str(canonical_yaml), argv=argv)
     assert cfg.step_scheduler.max_steps == (50 if benchmark else 1000)
     assert cfg.checkpoint.enabled is not benchmark
-    assert "benchmark" not in cfg
+    assert cfg.get("benchmark") is (True if benchmark else None)
 
 
 @pytest.mark.parametrize("argv", [["--benchmark", "1"], ["--benchmark", "fast"], ["--benchmark=null"]])
@@ -254,6 +267,9 @@ def test_normal_launch_retains_training_settings(canonical_yaml: Path) -> None:
         ({"warmup_steps": 2.5}, "warmup_steps must be a non-negative integer"),
         ({"warmup_steps": True}, "warmup_steps must be a non-negative integer"),
         ({"warmup_steps": None}, "warmup_steps must be a non-negative integer"),
+        ({"json_output_path": 1}, "json_output_path must be a file path"),
+        ({"json_output_path": ""}, "json_output_path must be a file path"),
+        ({"json_output_path": True}, "json_output_path must be a file path"),
         ({"overrides": {"dataset": "synthetic"}}, "unsupported settings"),
     ],
 )

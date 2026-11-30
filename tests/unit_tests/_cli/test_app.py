@@ -251,7 +251,8 @@ def test_main_passes_benchmark_values_to_workers(
     config, _, _, _, extra = launch.call_args.args
     assert extra == flag
     assert config.get("step_scheduler.max_steps") == (50 if benchmark else None)
-    assert "benchmark" not in config
+    # An on switch stays in the config for the recipe to summarize the run; an off one is removed.
+    assert config.get("benchmark") is (True if benchmark else None)
 
 
 # ---------------------------------------------------------------------------

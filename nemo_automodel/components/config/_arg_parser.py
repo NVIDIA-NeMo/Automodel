@@ -125,7 +125,7 @@ def parse_args_and_load_config(default_cfg_path: str | None = None, argv: list[s
         cfg.set_by_dotted(dotted, translate_value(val_str))
         explicit_keys.add(dotted)
 
-    if _pop_benchmark_switch(cfg):
+    if _resolve_benchmark_switch(cfg):
         _apply_benchmark_overrides(cfg, explicit_keys=explicit_keys)
 
     # Resolve the optional `wandb.enable` / `trackio.enable` toggles after overrides, so that
@@ -136,8 +136,10 @@ def parse_args_and_load_config(default_cfg_path: str | None = None, argv: list[s
     return cfg
 
 
-def _pop_benchmark_switch(cfg: ConfigNode) -> bool:
-    """Remove the top-level ``benchmark`` switch from ``cfg`` and return whether it is on.
+def _resolve_benchmark_switch(cfg: ConfigNode) -> bool:
+    """Return whether the top-level ``benchmark`` switch is on, and remove it from ``cfg`` when it is off.
+
+    An on switch stays in ``cfg`` as ``benchmark: true``: the training recipe reads it to summarize the run.
 
     Args:
         cfg: Loaded configuration after the command-line overrides, updated in place.
@@ -154,7 +156,8 @@ def _pop_benchmark_switch(cfg: ConfigNode) -> bool:
         return False
     if not isinstance(switch, bool):
         raise ValueError(f"benchmark must be true or false, got {switch!r}")
-    cfg.__dict__.pop("benchmark", None)
+    if not switch:
+        cfg.__dict__.pop("benchmark", None)
     return switch
 
 
@@ -162,9 +165,10 @@ def _pop_benchmark_switch(cfg: ConfigNode) -> bool:
 # ``benchmark_static_routing`` additionally requires the balanced gate without noise, which ``BackendConfig``
 # enforces.
 _PERF_BACKEND_KEYS = ("fake_balanced_gate", "fake_gate_noise", "benchmark_static_routing")
-# Read by Core Models, not by the run: ``schedule`` and ``time`` place the job, and ``warmup_steps`` is the
-# number of leading steps that its reported averages leave out.
-_PERF_MEASUREMENT_KEYS = ("schedule", "time", "warmup_steps")
+# Not overrides: ``schedule`` and ``time`` place the Core Models job, ``warmup_steps`` is the number of leading
+# steps that the reported averages (Core Models' and the recipe's own summary) leave out, and ``json_output_path``
+# is where a benchmark run writes its summary.
+_PERF_MEASUREMENT_KEYS = ("schedule", "time", "warmup_steps", "json_output_path")
 
 
 def _apply_benchmark_overrides(cfg: ConfigNode, *, explicit_keys: set[str]) -> None:
@@ -193,6 +197,9 @@ def _apply_benchmark_overrides(cfg: ConfigNode, *, explicit_keys: set[str]) -> N
     warmup_steps = perf.get("warmup_steps", 0)
     if isinstance(warmup_steps, bool) or not isinstance(warmup_steps, int) or warmup_steps < 0:
         raise ValueError(f"ci.perf_testing.warmup_steps must be a non-negative integer, got {warmup_steps!r}")
+    json_output_path = perf.get("json_output_path")
+    if "json_output_path" in perf and (not isinstance(json_output_path, str) or not json_output_path):
+        raise ValueError(f"ci.perf_testing.json_output_path must be a file path, got {json_output_path!r}")
 
     defaults: dict[str, bool | int | float | None] = {
         "checkpoint.enabled": False,
