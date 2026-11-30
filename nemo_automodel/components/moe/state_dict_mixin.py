@@ -21,6 +21,7 @@ from typing import Any, Optional
 import torch
 from torch.distributed.device_mesh import DeviceMesh
 
+from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.state_dict_utils import (
     create_dtensor_from_local,
     get_expert_range_for_rank_from_mesh,
@@ -69,9 +70,10 @@ class MoESplitExpertsStateDictMixin:
     """
 
     # These attributes must be set by subclasses in their __init__ method:
-    # - self.moe_config: MoE configuration object with expert settings
+    # - self.moe_config: MoE configuration, or None for a model without MoE layers
     # - self.config: Model configuration object
     # - self.backend: Backend configuration object
+    moe_config: MoEConfig | None
 
     @property
     def supports_low_memory_dcp_load(self) -> bool:
@@ -111,15 +113,6 @@ class MoESplitExpertsStateDictMixin:
         from nemo_automodel.components.moe.experts import is_gated_activation
 
         return is_gated_activation(self.moe_config.expert_activation)
-
-    def _moe_config_for_layer(self, layer_num: int | str) -> Any:
-        """Return the MoE config for one backbone layer (the shared config when layers are uniform).
-
-        Adapters may carry a config object other than ``MoEConfig``; one without ``for_layer`` has a
-        single shape for every layer.
-        """
-        for_layer = getattr(self.moe_config, "for_layer", None)
-        return for_layer(layer_num) if for_layer is not None else self.moe_config
 
     def _register_inplace_loaded_key(self, fqn: str, prefix_override: str | None) -> None:
         """Mark ``fqn`` as loaded via in-place views so ``_from_hf_w_merged_experts`` skips its rebuild.
@@ -475,7 +468,7 @@ class MoESplitExpertsStateDictMixin:
           - ``experts.base_layer.lora_B.weight`` (H, r*E)  -> (E, H, r)    = lora_gate_and_up_A
         """
         hf_expert_segment = re.escape(self._v5_peft_hf_expert_path_segment())
-        if getattr(self.moe_config, "layer_configs", None):
+        if self.moe_config.layer_configs:
             # The ParamWrapper layout packs every expert of a layer into one tensor whose shape is
             # resolved from a single global expert count; per-layer shapes are not supported yet.
             segment = self._v5_peft_hf_expert_path_segment()
@@ -722,7 +715,7 @@ class MoESplitExpertsStateDictMixin:
             if group_id in processed:
                 continue
             processed.add(group_id)
-            n_experts = self._moe_config_for_layer(layer).n_routed_experts
+            n_experts = self.moe_config.for_layer(layer).n_routed_experts
 
             if len(experts) != n_experts:
                 for eid, t in experts.items():
@@ -841,7 +834,7 @@ class MoESplitExpertsStateDictMixin:
 
         # Expert counts are looked up per layer (identical for uniform models).
         def layer_n_experts(layer_num: int | str) -> int:
-            return self._moe_config_for_layer(layer_num).n_routed_experts
+            return self.moe_config.for_layer(layer_num).n_routed_experts
 
         def expected_experts_on_rank(layer_num: int | str) -> int:
             n = layer_n_experts(layer_num)
@@ -1093,7 +1086,7 @@ class MoESplitExpertsStateDictMixin:
         # Per-layer expert count and width, resolved from the layer index in the name.
         layer_match = re.search(r"layers\.(\d+)", fqn)
         layer_config = (
-            self._moe_config_for_layer(layer_match.group(1))
+            self.moe_config.for_layer(layer_match.group(1))
             if layer_match is not None and prefix_override is None and f".{self._expert_path_segment}." in fqn
             else self.moe_config
         )

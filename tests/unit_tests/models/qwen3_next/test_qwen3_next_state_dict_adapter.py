@@ -19,6 +19,7 @@ import torch
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.qwen3_next.state_dict_adapter import Qwen3NextStateDictAdapter
 from nemo_automodel.components.moe.config import MoEConfig
+from tests.utils.moe_config import make_moe_config
 
 
 class TestApplyKeyMapping:
@@ -156,16 +157,8 @@ class TestQwen3NextStateDictAdapter:
             setattr(config, key, value)
         return config
 
-    def create_mock_moe_config(self, **overrides):
-        moe_config = Mock(spec=MoEConfig)
-        moe_config.n_routed_experts = overrides.get("n_routed_experts", 8)
-        moe_config.moe_inter_dim = overrides.get("moe_inter_dim", 512)
-        moe_config.expert_bias = overrides.get("expert_bias", False)
-        # Like a real MoEConfig without layer_configs, every layer uses this config.
-        moe_config.for_layer.return_value = moe_config
-        for key, value in overrides.items():
-            setattr(moe_config, key, value)
-        return moe_config
+    def create_mock_moe_config(self) -> MoEConfig:
+        return make_moe_config(n_routed_experts=8, dim=64, moe_inter_dim=512)
 
     def create_mock_backend_config(self, **overrides):
         backend = Mock(spec=BackendConfig)

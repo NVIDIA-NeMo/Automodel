@@ -23,6 +23,7 @@ from torch.distributed.device_mesh import DeviceMesh
 skip_if_no_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for GPU operations")
 
 from nemo_automodel.components.moe.state_dict_mixin import MoESplitExpertsStateDictMixin, get_world_size_safe
+from tests.utils.moe_config import make_moe_config
 
 # Over the default 5s budget on purpose: this module spawns worker processes; every child re-imports torch from scratch.
 # Shrink the work or the process count before raising this further.
@@ -43,14 +44,6 @@ def test_get_world_size_safe_uses_preinit_environment():
         patch.dict("os.environ", {"WORLD_SIZE": "8"}),
     ):
         assert get_world_size_safe() == 8
-
-
-class MockMoEConfig:
-    def __init__(self, n_routed_experts=8, moe_inter_dim=512, expert_activation="swiglu", expert_bias=False):
-        self.n_routed_experts = n_routed_experts
-        self.moe_inter_dim = moe_inter_dim
-        self.expert_activation = expert_activation
-        self.expert_bias = expert_bias
 
 
 class MockConfig:
@@ -75,7 +68,10 @@ class MockMoEStateDictMixin(MoESplitExpertsStateDictMixin):
         uses_model_prefix=True,
         expert_activation="swiglu",
     ):
-        self.moe_config = MockMoEConfig(n_experts, inter_dim, expert_activation)
+        # Most tests use a hidden size of 1024; the mixin reads ``dim`` only to tell ParamWrapper layouts apart.
+        self.moe_config = make_moe_config(
+            n_routed_experts=n_experts, dim=1024, moe_inter_dim=inter_dim, expert_activation=expert_activation
+        )
         self.config = MockConfig()
         self.backend = MockBackend()
         self.dtype = dtype
