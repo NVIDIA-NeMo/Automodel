@@ -40,6 +40,7 @@ def test_limit_legacy_secrets_to_existing_integrations() -> None:
         assert not re.search(r"\b(?:BOT_KEY|BOT_ID)\b", str(workflow), re.IGNORECASE), file.name
         for name, job in workflow["jobs"].items():
             assert job.get("secrets") != "inherit", (file.name, name)
+            assert "nemo-ci" not in str(job.get("environment", "")), (file.name, name)
             for secret in re.findall(r"\bsecrets\.(\w+)", str(job)):
                 if secret in permitted:
                     assert (file.name, name) in permitted[secret], (file.name, name, secret)

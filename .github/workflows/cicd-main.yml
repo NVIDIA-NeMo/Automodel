@@ -347,7 +347,6 @@ jobs:
       && !cancelled()
       && needs.cicd-compute-build-matrix.result == 'success'
     runs-on: ${{ startsWith(matrix.runner, 'ephe-v2-') && format('{0}-a{1}', matrix.runner, github.run_attempt) || matrix.runner }}
-    environment: ${{ contains(matrix.registry, 'azure') && 'nemo-ci' || '' }}
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
