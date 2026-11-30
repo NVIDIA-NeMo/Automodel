@@ -2507,6 +2507,47 @@ def test_te_construction_ep_rebuild_and_routing_gradients(moe_config, fake_nativ
     assert fake_native_te.supported.call_count == int(native)
 
 
+@pytest.mark.parametrize("static_routing", [False, True])
+def test_te_grouped_tensor_keeps_the_device_split_sizes_under_static_routing(
+    moe_config, fake_native_te, static_routing
+):
+    """Static routing hands the grouped GEMMs of every micro-batch the device tensor of the first one."""
+    from nemo_automodel.components.moe.experts import GroupedExpertsTE
+
+    backend = BackendConfig(
+        experts="te",
+        dispatcher="deepep",
+        te_grouped_tensor=True,
+        fake_balanced_gate=True,
+        benchmark_static_routing=static_routing,
+    )
+    experts = GroupedExpertsTE(moe_config, backend=backend)
+    mesh = Mock()
+    mesh.size.return_value = 2
+    mesh.get_local_rank.return_value = 0
+    mesh.mesh_dim_names = ("ep",)
+    experts.init_token_dispatcher(mesh)
+    experts.expert_activation = lambda values, probabilities: values.chunk(2, -1)[0] * probabilities
+    seen: list[torch.Tensor] = []
+    for layer in (experts.gate_up_linear, experts.down_linear):
+        layer.register_forward_pre_hook(lambda module, inputs: seen.append(inputs[1]))
+
+    for _ in range(2):
+        # The fake dispatcher expects an input that carries gradients.
+        x = torch.randn(3, moe_config.dim, dtype=moe_config.dtype, requires_grad=True)
+        experts(
+            x, torch.ones(3, dtype=torch.bool), torch.rand(3, 1, dtype=x.dtype), torch.zeros(3, 1, dtype=torch.long)
+        )
+
+    # Two projections per micro-batch; the fake dispatcher sends the three tokens to the first local expert.
+    counts = [3] + [0] * (moe_config.n_routed_experts // 2 - 1)
+    assert [splits.tolist() for splits in seen] == [counts] * 4
+    assert all(splits.dtype == torch.int64 for splits in seen)
+    assert seen[1] is seen[0] and seen[3] is seen[2]
+    # Only static routing reuses the tensor of the first micro-batch in the second.
+    assert (seen[2] is seen[0]) == static_routing
+
+
 @pytest.mark.parametrize("with_post", [False, True])
 @pytest.mark.parametrize("train_router", [False, True])
 def test_te_router_weight_after_down_scales_post_expert_output(moe_config, fake_native_te, with_post, train_router):

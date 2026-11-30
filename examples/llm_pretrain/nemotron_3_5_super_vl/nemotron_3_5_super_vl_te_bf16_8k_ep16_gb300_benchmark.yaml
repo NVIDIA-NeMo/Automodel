@@ -18,12 +18,16 @@
 # The vision tower and projector are frozen and never run on text batches.
 # NVFP4 counterpart: nemotron_3_5_super_vl_te_nvfp4_8k_ep16_gb300_benchmark.yaml.
 #
-# This file measures training speed. Three of its settings exist only for that; none belongs in a run whose
+# This file measures training speed. Four of its settings exist only for that; none belongs in a run whose
 # model is meant to be kept:
 #   - Mock data (dataset): random token ids in rows of fixed length. Nothing can be learned from them.
-#   - Balanced gate: `--benchmark` applies ci.perf_testing.fake_balanced_gate as
-#     model.backend.fake_balanced_gate: true, so every expert receives the same number of tokens. Run this
-#     file with `--benchmark`. Without it the gate is learned, which this file was not run with.
+#   - Balanced gate (model.backend.fake_balanced_gate: true): every expert receives the same number of tokens.
+#     The file sets it itself, because static routing requires it; `--benchmark` sets the same value through
+#     ci.perf_testing.fake_balanced_gate. Run this file with `--benchmark`.
+#   - Static routing (model.backend.benchmark_static_routing: true): with the balanced gate every expert gets
+#     the same number of tokens in every micro-batch, so the experts keep the counts of the first micro-batch,
+#     on the host and on the device, instead of reading them from the GPU and copying them back in every MoE
+#     layer.
 #   - Equal token counts (model.backend.dispatcher_equal_token_counts: true): HybridEP skips the all-reduce that
 #     sizes its buffers. Valid only while every rank dispatches the same number of rows in every micro-batch,
 #     which fixed-length mock rows guarantee. With variable-length or packed data the dispatch hangs.
@@ -114,8 +118,9 @@ model:
     # Not together with te_grouped_tensor, see the header.
     shared_expert_overlap: false
     mamba_norm_backward_grid_scale: 8
-    # `--benchmark` sets this to true through ci.perf_testing.fake_balanced_gate.
-    fake_balanced_gate: false
+    # Benchmark only: the balanced gate and the cached tokens per expert that it allows, see the header.
+    fake_balanced_gate: true
+    benchmark_static_routing: true
     enable_hf_state_dict_adapter: true
 
 distributed:
