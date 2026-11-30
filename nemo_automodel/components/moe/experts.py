@@ -1589,7 +1589,7 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
         self.token_dispatcher = None
         self.expert_activation = get_expert_activation_for_deepep(config)
 
-    def init_token_dispatcher(self, ep_mesh: DeviceMesh, max_num_local_experts: int | None = None):
+    def init_token_dispatcher(self, ep_mesh: DeviceMesh, max_num_local_experts: int | None = None) -> None:
         self.ep_size = ep_mesh.size()
         self.ep_rank = ep_mesh.get_local_rank()
         ep_group = ep_mesh.get_group()
@@ -2357,7 +2357,7 @@ class GroupedExpertsTE(nn.Module):
 
     def init_token_dispatcher(
         self, ep_mesh: DeviceMesh, moe_mesh: DeviceMesh | None = None, max_num_local_experts: int | None = None
-    ):
+    ) -> None:
         """
         Initialize the token dispatcher for expert parallelism.
 
