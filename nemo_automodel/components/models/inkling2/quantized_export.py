@@ -25,10 +25,14 @@ and the released ``config.json``, ``hf_quant_config.json`` and other files, such
         --out /path/to/Inkling-2-Mini-finetuned
 
 A tensor whose trained value equals its released value decoded to the trained dtype keeps its released bytes.
-For experts this is the only way to stay byte-identical: the released FP32 ``amax`` cannot be recovered from
-BF16 values. Changed experts are encoded with ``quantize_nvfp4_experts`` or ``quantize_mxfp8_experts``, and
-other changed tensors are cast to their released dtype. ``model.visual.*`` tensors that a text-only export
-lacks are copied from the release. The result is for serving; resume training from the floating checkpoint.
+Each changed expert is written in whichever encoding decodes closest to its trained values (squared error):
+its released bytes, or its trained values encoded with ``quantize_mxfp8_experts``, or with
+``quantize_nvfp4_experts`` under its released ``amax`` or under its own largest magnitude. Training starts
+from the decoded release, so a weight that moved less than half a quantization step rounds back to its released
+code. An expert whose every update is that small keeps its released bytes, and its update is not in the export;
+the summary counts these experts apart. Other changed tensors are cast to their released dtype.
+``model.visual.*`` tensors that a text-only export lacks are copied from the release. The result is for
+serving; resume training from the floating checkpoint.
 """
 
 import argparse
@@ -60,18 +64,21 @@ _DECODE_ELEMENTS = 1 << 26
 
 @dataclass(frozen=True)
 class ExportSummary:
-    """What ``export_quantized`` wrote.
+    """What ``export_quantized`` wrote. Experts are counted per projection; the three counts add up to all of them.
 
     Attributes:
-        kept_experts: Experts, counted per projection, whose released bytes were kept.
-        encoded_experts: Experts, counted per projection, encoded from their trained values.
+        unchanged_experts: Experts whose trained values equal their decoded released bytes; the bytes are kept.
+        rounded_to_release_experts: Experts that training changed but whose released bytes still decode closest
+            to the trained values, so the bytes are kept and the update is not in the export.
+        requantized_experts: Experts written with codes or scales that differ from the release.
         kept_tensors: Floating tensors whose released bytes were kept.
         converted_tensors: Floating tensors written from their trained values in the released dtype.
         released_only_tensors: ``model.visual.*`` tensors absent from the trained export, copied from the release.
     """
 
-    kept_experts: int
-    encoded_experts: int
+    unchanged_experts: int
+    rounded_to_release_experts: int
+    requantized_experts: int
     kept_tensors: int
     converted_tensors: int
     released_only_tensors: int
@@ -105,10 +112,26 @@ def _weight_map(folder: Path) -> dict[str, str]:
     return json.loads(index.read_text())["weight_map"]
 
 
+def _decode(adapter: Inkling2StateDictAdapter, stored: dict[str, torch.Tensor]) -> torch.Tensor:
+    """Decode the storage of one expert projection in the released layout as checkpoint loading does.
+
+    Args:
+        adapter: The released checkpoint's state dict adapter.
+        stored: A released expert weight (``model.llm.layers.N.mlp.experts.{w13,w2}_weight``) with its
+            ``_scale`` and, for NVFP4, ``_amax`` and ``_outer_scale_denominator`` tensors, in the released
+            dtypes, for a run of experts.
+
+    Returns:
+        FP32 tensor of shape [experts, output, input], the released axis order.
+    """
+    (decoded,) = adapter.from_hf(stored).values()
+    return decoded.transpose(-1, -2).float()
+
+
 def _export_experts(
     adapter: Inkling2StateDictAdapter, released: dict[str, torch.Tensor], name: str, trained: torch.Tensor
-) -> tuple[dict[str, torch.Tensor], int]:
-    """Encode one grouped expert projection, keeping the released bytes of unchanged experts.
+) -> tuple[dict[str, torch.Tensor], int, int]:
+    """Write one grouped expert projection, each changed expert in the encoding closest to its trained values.
 
     Args:
         adapter: Decodes released experts exactly as checkpoint loading does.
@@ -120,8 +143,8 @@ def _export_experts(
             ``w13`` interleaved).
 
     Returns:
-        Newly allocated tensors with the released names, dtypes and shapes, and the number of encoded experts.
-        The inputs are not modified.
+        Newly allocated tensors with the released names, dtypes and shapes; the number of changed experts
+        that kept their released bytes; and the number written with new bytes. The inputs are not modified.
     """
     weight = released[name]
     nvfp4 = weight.dtype == torch.uint8
@@ -130,33 +153,54 @@ def _export_experts(
         raise ValueError(
             f"{name}: expected a floating tensor of shape {list(shape)}, got {trained.dtype} {list(trained.shape)}"
         )
+    denominator_key = name + "_outer_scale_denominator"
     output = {key: value.clone() for key, value in released.items()}
     step = max(1, _DECODE_ELEMENTS // (shape[1] * shape[2]))
-    encoded = 0
+    rounded = requantized = 0
     for start in range(0, shape[0], step):
         stop = min(shape[0], start + step)
-        chunk = {
-            key: value if key.endswith("_outer_scale_denominator") else value[start:stop]
-            for key, value in released.items()
-        }
-        (decoded,) = adapter.from_hf(chunk).values()
-        decoded = decoded.transpose(-1, -2).to(trained.dtype)
-        changed = (_bytes(decoded) != _bytes(trained[start:stop])).any(dim=1)
+        chunk = {key: value if key == denominator_key else value[start:stop] for key, value in released.items()}
+        changed = (_bytes(_decode(adapter, chunk).to(trained.dtype)) != _bytes(trained[start:stop])).any(dim=1)
         if not changed.any():
             continue
-        encoded += int(changed.sum())
-        values = trained[start:stop][changed]
-        # Float8 storage is written through uint8 views, which every supported PyTorch can index.
+        index = changed.nonzero().squeeze(1)
+        values = trained[start:stop][index]
+        # Candidates in order of preference: the released bytes, then the trained values encoded.
+        candidates = [{key: value if key == denominator_key else value[index] for key, value in chunk.items()}]
         if nvfp4:
-            codes, scales, amax = quantize_nvfp4_experts(values, released[name + "_outer_scale_denominator"])
-            output[name][start:stop][changed] = codes
-            output[name + "_scale"].view(torch.uint8)[start:stop][changed] = scales.view(torch.uint8)
-            output[name + "_amax"][start:stop][changed] = amax
+            denominator = released[denominator_key]
+            # A new amax rescales every weight of the expert; one recomputed from BF16 values differs from the
+            # released FP32 amax even where training left the largest weight alone.
+            for amax in (candidates[0][name + "_amax"], None):
+                codes, scales, new_amax = quantize_nvfp4_experts(values, denominator, amax)
+                candidates.append(
+                    {name: codes, name + "_scale": scales, name + "_amax": new_amax, denominator_key: denominator}
+                )
         else:
-            values, scales = quantize_mxfp8_experts(values)
-            output[name].view(torch.uint8)[start:stop][changed] = values.view(torch.uint8)
-            output[name + "_scale"][start:stop][changed] = scales
-    return output, encoded
+            encoded, scales = quantize_mxfp8_experts(values)
+            candidates.append({name: encoded, name + "_scale": scales})
+        target = values.float()
+        errors = torch.stack(
+            [
+                (_decode(adapter, candidate) - target).square().sum(dim=(1, 2), dtype=torch.float64)
+                for candidate in candidates
+            ]
+        )
+        # argmin takes the first minimum, so the released bytes win ties.
+        best = errors.argmin(dim=0)
+        rows = torch.arange(len(index))
+        new_bytes = torch.zeros(len(index), dtype=torch.bool)
+        for key in candidates[0]:
+            if key == denominator_key:
+                continue
+            stacked = torch.stack([_bytes(candidate[key]) for candidate in candidates])
+            chosen = stacked[best, rows]
+            # Float8 and FP32 storage is written through uint8 views, which every supported PyTorch can index.
+            _bytes(output[key][start:stop])[index] = chosen
+            new_bytes |= (chosen != stacked[0]).any(dim=1)
+        rounded += int((~new_bytes).sum())
+        requantized += int(new_bytes.sum())
+    return output, rounded, requantized
 
 
 def export_quantized(*, released: str | Path, trained: str | Path, out: str | Path) -> ExportSummary:
@@ -171,7 +215,7 @@ def export_quantized(*, released: str | Path, trained: str | Path, out: str | Pa
             once complete, so a failed export leaves no ``out``.
 
     Returns:
-        Counts of kept and re-encoded tensors.
+        Counts of kept, rounded-back and requantized experts and of kept and converted tensors.
     """
     released, trained, out = Path(released), Path(trained), Path(out)
     if out.exists():
@@ -199,7 +243,8 @@ def export_quantized(*, released: str | Path, trained: str | Path, out: str | Pa
             raise ValueError(f"{key} is stored apart from its expert weight")
     adapter = Inkling2StateDictAdapter(Inkling2TextConfig.from_pretrained(released))
     shards = sorted(set(released_map.values()))
-    kept_experts = encoded_experts = kept_tensors = converted_tensors = released_only = 0
+    unchanged_experts = rounded_experts = requantized_experts = 0
+    kept_tensors = converted_tensors = released_only = 0
     partial.mkdir(parents=True)
     try:
         with ExitStack() as stack:
@@ -220,10 +265,11 @@ def export_quantized(*, released: str | Path, trained: str | Path, out: str | Pa
                         if _EXPERT.fullmatch(key) and value.dtype in (torch.uint8, torch.float8_e4m3fn):
                             names = [key, *(key + suffix for suffix in _NVFP4_METADATA if key + suffix in released_map)]
                             projection = {key: value, **{name: source.get_tensor(name) for name in names[1:]}}
-                            written, encoded = _export_experts(adapter, projection, key, update)
+                            written, rounded, requantized = _export_experts(adapter, projection, key, update)
                             tensors.update(written)
-                            encoded_experts += encoded
-                            kept_experts += value.shape[0] - encoded
+                            rounded_experts += rounded
+                            requantized_experts += requantized
+                            unchanged_experts += value.shape[0] - rounded - requantized
                         elif update.dtype not in _FLOATING or update.shape != value.shape:
                             raise ValueError(
                                 f"{key}: expected a floating tensor of shape {list(value.shape)}, "
@@ -251,9 +297,17 @@ def export_quantized(*, released: str | Path, trained: str | Path, out: str | Pa
     except BaseException:
         shutil.rmtree(partial, ignore_errors=True)
         raise
+    if rounded_experts:
+        logger.warning(
+            "%d of %d experts that training changed kept their released bytes: their updates are smaller than "
+            "the quantization step and are not in the export",
+            rounded_experts,
+            rounded_experts + requantized_experts,
+        )
     return ExportSummary(
-        kept_experts=kept_experts,
-        encoded_experts=encoded_experts,
+        unchanged_experts=unchanged_experts,
+        rounded_to_release_experts=rounded_experts,
+        requantized_experts=requantized_experts,
         kept_tensors=kept_tensors,
         converted_tensors=converted_tensors,
         released_only_tensors=released_only,

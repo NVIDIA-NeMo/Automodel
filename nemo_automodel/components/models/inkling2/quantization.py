@@ -21,10 +21,10 @@
 below are the nearest inverses that ``hf_quant_config.json`` names (``nvfp4_nearest`` with
 ``amax_denominator`` scales, ``mxfp8_nearest`` with ``ue8m0`` scales):
 
-* NVFP4: ``amax`` is the expert's largest magnitude, the block scale is ``e4m3(bmax / 6 * (denominator /
-  amax))`` saturated at 448, and each code is the nearest E2M1 value of ``w / (block_scale * amax /
-  denominator)``, ties to even, saturated at 6. A negative value that rounds to zero keeps its sign
-  (code 8), as in the release.
+* NVFP4: ``amax`` is the expert's largest magnitude unless the caller passes one, the block scale is
+  ``e4m3(bmax / 6 * (denominator / amax))`` saturated at 448, and each code is the nearest E2M1 value of
+  ``w / (block_scale * amax / denominator)``, ties to even, saturated at 6. A negative value that rounds to
+  zero keeps its sign (code 8), as in the release.
 * MXFP8: the scale is the smallest power of two ``2**s`` for which ``bmax / 2**s`` still rounds to a finite
   E4M3 value, that is ``bmax / 2**s <= 464``, and each value is the nearest E4M3 value of ``w / 2**s``, ties
   to even, keeping the sign of zero.
@@ -126,7 +126,9 @@ def _nearest_e2m1(scaled: torch.Tensor) -> torch.Tensor:
 
 
 @torch.no_grad()
-def quantize_nvfp4_experts(weight: torch.Tensor, denominator: torch.Tensor) -> Nvfp4Experts:
+def quantize_nvfp4_experts(
+    weight: torch.Tensor, denominator: torch.Tensor, amax: torch.Tensor | None = None
+) -> Nvfp4Experts:
     """Encode grouped expert weights as released NVFP4 storage.
 
     Args:
@@ -135,10 +137,13 @@ def quantize_nvfp4_experts(weight: torch.Tensor, denominator: torch.Tensor) -> N
             function does not reorder rows.
         denominator: FP32 tensor of shape [1], the tensor's released ``outer_scale_denominator``; finite
             and positive.
+        amax: Optional FP32 tensor of shape [experts], finite and nonnegative, the outer ``amax`` of each
+            expert, such as the released one. ``None`` uses each expert's largest magnitude. Magnitudes
+            above a given ``amax`` saturate at block scale 448 and code 6.
 
     Returns:
         Newly allocated codes, block scales and amax on ``weight``'s device; nothing aliases the inputs.
-        An all-zero expert gets amax 0, zero block scales and zero codes.
+        An all-zero expert gets amax 0, zero block scales and zero codes unless ``amax`` is given.
     """
     _checked_experts(weight, _NVFP4_BLOCK)
     if denominator.shape != (1,) or denominator.dtype != torch.float32:
@@ -146,15 +151,21 @@ def quantize_nvfp4_experts(weight: torch.Tensor, denominator: torch.Tensor) -> N
     if not torch.isfinite(denominator).all() or not (denominator > 0).all():
         raise ValueError("The NVFP4 outer-scale denominator must be finite and positive")
     experts, rows, width = weight.shape
+    if amax is not None:
+        if amax.shape != (experts,) or amax.dtype != torch.float32:
+            raise ValueError("A given NVFP4 amax must be an FP32 tensor of shape [experts]")
+        if not torch.isfinite(amax).all() or (amax < 0).any():
+            raise ValueError("A given NVFP4 amax must be finite and nonnegative")
+        given_amax = amax.to(weight.device)
     codes = torch.empty((experts, rows, width // 2), dtype=torch.uint8, device=weight.device)
     scales = torch.empty((experts, rows, width // _NVFP4_BLOCK), dtype=torch.float8_e4m3fn, device=weight.device)
-    amax = torch.empty(experts, dtype=torch.float32, device=weight.device)
+    out_amax = torch.empty(experts, dtype=torch.float32, device=weight.device)
     denominator = denominator.to(weight.device)
     step = _experts_per_chunk(weight)
     for start in range(0, experts, step):
         stop = min(experts, start + step)
         blocks = weight[start:stop].float().reshape(stop - start, rows, width // _NVFP4_BLOCK, _NVFP4_BLOCK)
-        expert_amax = blocks.abs().amax(dim=(1, 2, 3))
+        expert_amax = blocks.abs().amax(dim=(1, 2, 3)) if amax is None else given_amax[start:stop]
         nonzero = expert_amax > 0
         encode = torch.where(nonzero, denominator / expert_amax, torch.zeros_like(expert_amax))
         block_amax = blocks.abs().amax(dim=-1)
@@ -166,8 +177,8 @@ def quantize_nvfp4_experts(weight: torch.Tensor, denominator: torch.Tensor) -> N
         block_codes = _nearest_e2m1(scaled).reshape(stop - start, rows, width)
         codes[start:stop] = block_codes[..., 0::2] | (block_codes[..., 1::2] << 4)
         scales[start:stop] = block_scale
-        amax[start:stop] = expert_amax
-    return Nvfp4Experts(codes, scales, amax)
+        out_amax[start:stop] = expert_amax
+    return Nvfp4Experts(codes, scales, out_amax)
 
 
 @torch.no_grad()

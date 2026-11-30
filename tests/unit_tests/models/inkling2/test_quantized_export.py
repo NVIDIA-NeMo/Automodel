@@ -73,12 +73,15 @@ def nearest_e2m1(value: float) -> int:
     return index | 8 if math.copysign(1.0, value) < 0 else index
 
 
-def reference_nvfp4(weight: torch.Tensor, denominator: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def reference_nvfp4(
+    weight: torch.Tensor, denominator: float, given_amax: torch.Tensor | None = None
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Scalar NVFP4 encoding with FP32 rounding after every operation.
 
     Args:
         weight: Tensor of shape [experts, output, input], input a multiple of 16.
         denominator: The tensor's outer-scale denominator.
+        given_amax: Optional FP32 amax [experts] to encode with instead of each expert's largest magnitude.
 
     Returns:
         uint8 codes [experts, output, input/2] (even column in the low nibble), float8_e4m3fn block scales
@@ -90,7 +93,7 @@ def reference_nvfp4(weight: torch.Tensor, denominator: float) -> tuple[torch.Ten
     scales = torch.zeros(experts, rows, width // 16)
     amax = torch.zeros(experts)
     for e in range(experts):
-        expert_amax = max(abs(v) for row in values[e] for v in row)
+        expert_amax = max(abs(v) for row in values[e] for v in row) if given_amax is None else float(given_amax[e])
         amax[e] = expert_amax
         encode = f32(denominator / expert_amax) if expert_amax else 0.0
         outer = f32(expert_amax / denominator)
@@ -164,6 +167,15 @@ def test_nvfp4_encoder_matches_the_scalar_reference(dtype: torch.dtype) -> None:
         assert torch.equal(codes, ref_codes)
         assert torch.equal(scales.view(torch.uint8), ref_scales.view(torch.uint8))
         assert torch.equal(amax, ref_amax)
+    # A given amax replaces the largest magnitude; below it, magnitudes saturate at block scale 448 and code 6.
+    given = torch.tensor([0.004, 0.5, 3.0, 2.0])
+    clipped = quantize_nvfp4_experts(weight, torch.tensor([2688.0]), given)
+    ref_codes, ref_scales, _ = reference_nvfp4(weight, 2688.0, given)
+    assert torch.equal(clipped.codes, ref_codes)
+    assert torch.equal(clipped.scales.view(torch.uint8), ref_scales.view(torch.uint8))
+    assert torch.equal(clipped.amax, given) and clipped.amax.data_ptr() != given.data_ptr()
+    nibbles = torch.cat((clipped.codes[3] & 7, clipped.codes[3] >> 4 & 7))
+    assert (clipped.scales[3].float() == 448).any() and (nibbles == 7).any()
     # Expert 3 block 0 holds every E2M1 midpoint at decode scale 1: ties go to the even code.
     codes, _, _ = quantize_nvfp4_experts(weight.float(), torch.tensor([2688.0]))
     nibbles = torch.stack((codes[3, 0, :8] & 15, codes[3, 0, :8] >> 4), -1).flatten().tolist()
@@ -194,6 +206,11 @@ def test_decoding_the_encoding_stays_within_half_a_step_and_fixes_grid_values() 
     assert torch.all((decoded - weight).abs() <= block_decode)
     again = quantize_nvfp4_experts(decoded, denominator)
     assert torch.equal(again.codes, codes) and torch.equal(again.scales.view(torch.uint8), scales.view(torch.uint8))
+    # Under the amax the bytes were written with, the decoded values reproduce every byte, BF16-rounded too.
+    for values in (decoded, decoded.bfloat16()):
+        again = quantize_nvfp4_experts(values, denominator, amax)
+        assert torch.equal(again.codes, codes) and torch.equal(again.amax, amax)
+        assert torch.equal(again.scales.view(torch.uint8), scales.view(torch.uint8))
     values, exponents = quantize_mxfp8_experts(weight)
     decoded = decode_oracle(values, exponents)
     # Relative E4M3 rounding is at most 2**-4; below 2**-6 of the scale the absolute step is 2**-9.
@@ -203,10 +220,14 @@ def test_decoding_the_encoding_stays_within_half_a_step_and_fixes_grid_values() 
     torch.testing.assert_close(decode_oracle(*quantize_mxfp8_experts(decoded)), decoded, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("case", ["nan", "inf", "width", "integer", "denominator", "denominator_shape"])
+@pytest.mark.parametrize(
+    "case",
+    ["nan", "inf", "width", "integer", "denominator", "denominator_shape", "amax_shape", "amax_dtype", "amax_value"],
+)
 def test_encoders_reject_inputs_the_layout_cannot_hold(case: str) -> None:
     weight = torch.randn(2, 4, 64)
     denominator = torch.tensor([2688.0])
+    amax = None
     if case == "nan":
         weight[1, 2, 3] = float("nan")
     elif case == "inf":
@@ -217,10 +238,16 @@ def test_encoders_reject_inputs_the_layout_cannot_hold(case: str) -> None:
         weight = torch.ones(2, 4, 64, dtype=torch.int32)
     elif case == "denominator":
         denominator = torch.tensor([0.0])
-    else:
+    elif case == "denominator_shape":
         denominator = torch.tensor(2688.0)
+    elif case == "amax_shape":
+        amax = torch.ones(3)
+    elif case == "amax_dtype":
+        amax = torch.ones(2, dtype=torch.bfloat16)
+    else:
+        amax = torch.tensor([1.0, -1.0])
     with pytest.raises(ValueError):
-        quantize_nvfp4_experts(weight, denominator)
+        quantize_nvfp4_experts(weight, denominator, amax)
     if case in ("nan", "inf", "width", "integer"):
         with pytest.raises(ValueError):
             quantize_mxfp8_experts(weight)
@@ -276,6 +303,61 @@ def assert_same_bytes(actual: torch.Tensor, expected: torch.Tensor, key: str) ->
     assert torch.equal(actual.reshape(-1).view(torch.uint8), expected.reshape(-1).view(torch.uint8)), key
 
 
+def raw(tensor: torch.Tensor) -> torch.Tensor:
+    """Bytes of a tensor, flattened."""
+    return tensor.reshape(-1).view(torch.uint8)
+
+
+def decode_stored(stored: dict[str, torch.Tensor], key: str, denominator: torch.Tensor | None) -> torch.Tensor:
+    """FP32 values [experts, output, input] of released-layout expert storage, decoded by the scalar oracle."""
+    return decode_oracle(stored[key], stored[key + "_scale"], stored.get(key + "_amax"), denominator)
+
+
+def expected_projection(
+    checkpoint: dict[str, torch.Tensor], key: str, trained: torch.Tensor
+) -> tuple[dict[str, torch.Tensor], int, int]:
+    """Scalar expectation for one expert projection of the export.
+
+    An expert whose trained values equal its decoded released bytes keeps them. A changed expert takes the
+    first candidate with the least squared error to its trained values: its released bytes; for NVFP4 the
+    scalar encoding under its released amax, then under its own largest magnitude; for MXFP8 the scalar encoding.
+
+    Returns:
+        The projection's tensors with released names, the number of changed experts that keep their released
+        bytes, and the number written with new bytes.
+    """
+    nvfp4 = checkpoint[key].dtype == torch.uint8
+    names = [key, key + "_scale", *([key + "_amax"] if nvfp4 else [])]
+    denominator = checkpoint.get(key + "_outer_scale_denominator")
+    written = {name: checkpoint[name].clone() for name in names}
+    rounded = requantized = 0
+    for e in range(trained.shape[0]):
+        target = trained[e : e + 1]
+        release = {name: checkpoint[name][e : e + 1] for name in names}
+        if torch.equal(raw(decode_stored(release, key, denominator).to(target.dtype)), raw(target)):
+            continue
+        candidates = [release]
+        if nvfp4:
+            for amax in (release[key + "_amax"], None):
+                codes, scales, new_amax = reference_nvfp4(target, float(denominator[0]), amax)
+                candidates.append({key: codes, key + "_scale": scales, key + "_amax": new_amax})
+        else:
+            values, exponents = reference_mxfp8(target)
+            candidates.append({key: values, key + "_scale": exponents})
+        errors = [
+            float((decode_stored(c, key, denominator) - target.float()).square().sum(dtype=torch.float64))
+            for c in candidates
+        ]
+        chosen = candidates[errors.index(min(errors))]
+        new = any(not torch.equal(raw(chosen[name]), raw(release[name])) for name in names)
+        rounded, requantized = rounded + (not new), requantized + new
+        for name in names:
+            # Float8 storage is assigned through uint8 views; amax is one FP32 value per expert.
+            row = chosen[name] if name.endswith("_amax") else chosen[name].view(torch.uint8)
+            (written[name] if name.endswith("_amax") else written[name].view(torch.uint8))[e : e + 1] = row
+    return written, rounded, requantized
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_unchanged_training_save_exports_the_released_bytes(tmp_path: Path, dtype: torch.dtype) -> None:
     """Released checkpoint -> shared loader -> consolidated save -> export reproduces every released byte."""
@@ -305,7 +387,7 @@ def test_unchanged_training_save_exports_the_released_bytes(tmp_path: Path, dtyp
     assert set(saved) < set(checkpoint)
     out = tmp_path / "exported"
     summary = export_quantized(released=released, trained=floating, out=out)
-    assert (summary.kept_experts, summary.encoded_experts) == (16, 0)
+    assert (summary.unchanged_experts, summary.rounded_to_release_experts, summary.requantized_experts) == (16, 0, 0)
     assert summary.converted_tensors == 0 and summary.released_only_tensors == 0
     exported = released_tensors(out)
     assert set(exported) == set(checkpoint)
@@ -319,35 +401,87 @@ def test_unchanged_training_save_exports_the_released_bytes(tmp_path: Path, dtyp
     assert sorted(p.name for p in tmp_path.iterdir()) == ["exported", "released", "saved"]
 
 
-def test_changed_experts_are_encoded_and_the_others_keep_their_bytes(tmp_path: Path) -> None:
+def test_changed_experts_take_the_closest_encoding_and_the_others_keep_their_bytes(tmp_path: Path) -> None:
     model, checkpoint, _ = mixed_fixture()
     released = write_released(tmp_path / "released", checkpoint)
     trained = floating_export(model, checkpoint)
     torch.manual_seed(3)
     trained[W13][2] += 0.01 * torch.randn_like(trained[W13][2])
     trained[W2_MXFP8][3] *= 1.5
-    trained["model.llm.norm.weight"] = trained["model.llm.norm.weight"] + 1
+    # A changed tensor saved in another floating dtype than the release's is written in the released dtype.
+    norm = "model.llm.norm.weight"
+    assert checkpoint[norm].dtype == torch.float32
+    trained[norm] = (trained[norm] + 1).bfloat16()
     out = tmp_path / "exported"
     summary = export_quantized(released=released, trained=write_trained(tmp_path / "trained", trained), out=out)
-    assert (summary.kept_experts, summary.encoded_experts) == (14, 2)
+    assert (summary.unchanged_experts, summary.rounded_to_release_experts, summary.requantized_experts) == (14, 0, 2)
     assert (summary.kept_tensors, summary.converted_tensors) == (len(trained) - 5, 1)
+    expected = {norm: trained[norm].float()}
+    for key in (W13, W2_MXFP8):
+        written, rounded, requantized = expected_projection(checkpoint, key, trained[key])
+        assert (rounded, requantized) == (0, 1), key
+        expected.update(written)
     exported = released_tensors(out)
-    changed = {W13: 2, W13 + "_scale": 2, W13 + "_amax": 2, W2_MXFP8: 3, W2_MXFP8 + "_scale": 3}
     for key, value in checkpoint.items():
-        if key == "model.llm.norm.weight":
-            assert_same_bytes(exported[key], trained[key], key)
-        elif key in changed:
-            for expert in set(range(value.shape[0])) - {changed[key]}:
-                assert_same_bytes(exported[key][expert], value[expert], key)
-        else:
-            assert_same_bytes(exported[key], value, key)
-    codes, scales, amax = reference_nvfp4(trained[W13][2:3], 1536.0)
-    assert torch.equal(exported[W13][2:3], codes)
-    assert torch.equal(exported[W13 + "_scale"][2:3].view(torch.uint8), scales.view(torch.uint8))
-    assert torch.equal(exported[W13 + "_amax"][2:3], amax)
-    values, exponents = reference_mxfp8(trained[W2_MXFP8][3:4])
-    assert torch.equal(exported[W2_MXFP8][3:4].view(torch.uint8), values.view(torch.uint8))
-    assert torch.equal(exported[W2_MXFP8 + "_scale"][3:4], exponents)
+        assert_same_bytes(exported[key], expected.get(key, value), key)
+
+
+def test_updates_below_half_a_step_keep_the_released_bytes_and_are_reported(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A release written by the encoders, trained in BF16: each changed expert takes its closest encoding."""
+    model, checkpoint, _ = mixed_fixture()
+    torch.manual_seed(11)
+    denominator = checkpoint[W13 + "_outer_scale_denominator"]
+    experts, rows, half = checkpoint[W13].shape
+    source = torch.randn(experts, rows, 2 * half) * torch.tensor([0.02, 0.03, 0.05, 0.04])[:, None, None]
+    codes, scales, amax = quantize_nvfp4_experts(source, denominator)
+    values, exponents = quantize_mxfp8_experts(0.05 * torch.randn(checkpoint[W2_MXFP8].shape))
+    checkpoint.update({W13: codes, W13 + "_scale": scales, W13 + "_amax": amax, W2_MXFP8: values})
+    checkpoint[W2_MXFP8 + "_scale"] = exponents
+    released = write_released(tmp_path / "released", checkpoint)
+    trained = floating_export(model, checkpoint)
+    w13, w2 = trained[W13].clone(), trained[W2_MXFP8].clone()
+    step = (scales.float() * (amax / denominator)[:, None, None]).repeat_interleave(16, dim=-1)
+    # Expert 0: every weight moves by at most 0.02 of its decode scale, less than a tenth of the smallest
+    # half step (0.25 of the decode scale, between codes 0 and 0.5).
+    w13[0] += 0.02 * step[0] * (2 * torch.rand_like(w13[0]) - 1)
+    # Expert 1: updates that move codes, on weights below half its largest one, so its largest magnitude
+    # changes only by BF16 rounding.
+    small = w13[1].abs() < 0.5 * w13[1].abs().max()
+    w13[1] = torch.where(small, w13[1] + 0.4 * step[1] * torch.randn_like(w13[1]), w13[1])
+    # Expert 2: scaled past its released amax.
+    w13[2] *= 1.5
+    # MXFP8 expert 0: 1% updates below its block maxima, smaller than half an E4M3 step.
+    block_max = w2[0].abs().reshape(*w2.shape[1:-1], -1, 32).amax(-1).repeat_interleave(32, dim=-1)
+    w2[0] = torch.where(w2[0].abs() < block_max, w2[0] * (1 + 0.01 * torch.randn_like(w2[0]).clamp(-1, 1)), w2[0])
+    trained[W13], trained[W2_MXFP8] = w13.bfloat16(), w2.bfloat16()
+    caplog.set_level("WARNING", logger=quantized_export.__name__)
+    out = tmp_path / "exported"
+    summary = export_quantized(released=released, trained=write_trained(tmp_path / "trained", trained), out=out)
+    assert (summary.unchanged_experts, summary.rounded_to_release_experts, summary.requantized_experts) == (12, 2, 2)
+    assert "2 of 4 experts that training changed kept their released bytes" in caplog.text
+    exported = released_tensors(out)
+    for key, rounded_requantized in ((W13, (1, 2)), (W2_MXFP8, (1, 0))):
+        written, *counts = expected_projection(checkpoint, key, trained[key])
+        assert tuple(counts) == rounded_requantized, key
+        for name, value in written.items():
+            assert_same_bytes(exported[name], value, name)
+    # Expert 0 and the MXFP8 expert keep every released byte, amax included.
+    for name in (W13, W13 + "_scale", W13 + "_amax"):
+        assert_same_bytes(exported[name][0], checkpoint[name][0], name)
+    for name in (W2_MXFP8, W2_MXFP8 + "_scale"):
+        assert_same_bytes(exported[name][0], checkpoint[name][0], name)
+    # Expert 1 gets new codes under its released amax; expert 2 needs an amax of its own.
+    assert not torch.equal(exported[W13][1], checkpoint[W13][1])
+    assert exported[W13 + "_amax"][1] == amax[1] and trained[W13][1].float().abs().max() != amax[1]
+    assert exported[W13 + "_amax"][2] == trained[W13][2].float().abs().max()
+    # No expert is further from its trained values than its released bytes are.
+    released_values = decode_stored(checkpoint, W13, denominator)
+    exported_values = decode_stored(exported, W13, denominator)
+    target = trained[W13].float()
+    for e in range(3):
+        assert (exported_values[e] - target[e]).square().sum() <= (released_values[e] - target[e]).square().sum()
 
 
 def by_layer(key: str) -> str:
@@ -365,7 +499,7 @@ def test_sharded_export_in_small_chunks_matches_the_single_shard_export(
     trained[W13][2] += 0.01 * torch.randn_like(trained[W13][2])
     trained[W2_MXFP8][3] *= 1.5
     single = tmp_path / "single"
-    export_quantized(
+    single_summary = export_quantized(
         released=write_released(tmp_path / "released", checkpoint),
         trained=write_trained(tmp_path / "trained", trained),
         out=single,
@@ -379,7 +513,7 @@ def test_sharded_export_in_small_chunks_matches_the_single_shard_export(
     write_sharded(sharded_trained, trained, lambda key: f"part-{len(key) % 3}.safetensors")
     out = tmp_path / "sharded"
     summary = export_quantized(released=sharded_release, trained=sharded_trained, out=out)
-    assert (summary.kept_experts, summary.encoded_experts) == (14, 2)
+    assert summary == single_summary and single_summary.unchanged_experts == 14
     expected = released_tensors(single)
     for shard in ("model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"):
         with safe_open(str(out / shard), framework="pt") as handle:
@@ -428,15 +562,10 @@ def test_fully_trained_export_reloads_through_the_released_loader(tmp_path: Path
     for key in experts:
         layer = int(key.split(".")[3])
         native = f"layers.{layer}.mlp.experts." + ("gate_and_up_projs" if "w13" in key else "down_projs")
-        if layer == 0:
-            denominator = float(checkpoint[key + "_outer_scale_denominator"][0])
-            codes, scales, amax = reference_nvfp4(trained[key], denominator)
-            assert torch.equal(exported[key], codes) and torch.equal(exported[key + "_amax"], amax), key
-            expected[native] = decode_oracle(codes, scales, amax, torch.tensor([denominator]))
-        else:
-            values, exponents = reference_mxfp8(trained[key])
-            assert torch.equal(exported[key].view(torch.uint8), values.view(torch.uint8)), key
-            expected[native] = decode_oracle(values, exponents)
+        written, _, _ = expected_projection(checkpoint, key, trained[key])
+        for name, value in written.items():
+            assert_same_bytes(exported[name], value, name)
+        expected[native] = decode_stored(written, key, checkpoint.get(key + "_outer_scale_denominator"))
     # The export loads like the release: the sidecar selects the packed path and the decoded values match.
     config = Inkling2Config.from_dict(json.loads((out / "config.json").read_text()), name_or_path=str(out))
     reloaded = Inkling2ForCausalLM.from_config(config)
