@@ -602,12 +602,18 @@ def test_hf_source_load_kwargs_passes_grouped_experts_implementation():
 
 
 @pytest.mark.parametrize(
-    ("trust_remote_code", "has_device_map", "expected_no_meta_calls"),
-    [(True, True, 0), (False, False, 0), (True, False, 1)],
+    ("trust_remote_code", "has_device_map", "auto_map", "expected_no_meta_calls"),
+    [
+        (True, True, {"AutoModelForCausalLM": "m.M"}, 0),
+        (False, False, {"AutoModelForCausalLM": "m.M"}, 0),
+        (True, False, {"AutoModelForCausalLM": "m.M"}, 1),
+        (True, False, None, 0),
+    ],
 )
 def test_hf_model_load_context_keeps_meta_for_device_map(
     trust_remote_code,
     has_device_map,
+    auto_map,
     expected_no_meta_calls,
 ):
     with patch("nemo_automodel._transformers.model_init.no_hf_meta_device") as no_hf_meta_device:
@@ -615,6 +621,7 @@ def test_hf_model_load_context_keeps_meta_for_device_map(
         with _hf_model_load_context(
             trust_remote_code=trust_remote_code,
             has_device_map=has_device_map,
+            hf_config=SimpleNamespace(auto_map=auto_map),
         ):
             pass
 
