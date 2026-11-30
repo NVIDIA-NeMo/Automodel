@@ -255,6 +255,7 @@ jobs:
       )
       && !cancelled()
     runs-on: ${{ matrix.runner }}
+    environment: ${{ contains(matrix.registry, 'azure') && 'nemo-ci' || '' }}
     steps:
       - name: Get PR info
         id: get-pr-info
