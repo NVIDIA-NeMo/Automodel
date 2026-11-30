@@ -22,15 +22,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar, Dict, List, Union
 
-import numpy as np
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
 from nemo_automodel.components.datasets.llm.megatron.builder import BlendedDataset, BlendedMegatronDatasetBuilder
-from nemo_automodel.components.datasets.llm.megatron.gpt_dataset import GPTDataset, GPTDatasetConfig, Split
+from nemo_automodel.components.datasets.llm.megatron.gpt_dataset import GPTDataset, GPTDatasetConfig
 from nemo_automodel.components.datasets.llm.megatron.indexed_dataset import ObjectStorageConfig, _is_object_storage_path
 from nemo_automodel.components.datasets.llm.megatron.megatron_utils import compile_helper, get_blend_from_list
 from nemo_automodel.components.datasets.loader import DatasetBuildSchedule
-from nemo_automodel.components.datasets.mockable import MockableDatasetConfig, MockTokens
+from nemo_automodel.components.datasets.mockable import MockableDatasetConfig
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +45,7 @@ _MOCK_SAMPLE_COUNTS = {
 class MegatronPretrainingConfig(MockableDatasetConfig):
     """Construction-time configuration for :class:`MegatronPretraining` (tokenizer is a build arg).
 
-    With ``mock: true`` the requested split is a :class:`GPTDataset` of mock token ids, which reads no files.
+    With ``mock: true`` the requested split is a mock :class:`GPTDataset`, which reads no files.
     """
 
     # The Megatron ``BlendedMegatronDatasetBuilder`` synchronizes index-cache construction across *all* ranks
@@ -107,9 +106,9 @@ class MegatronPretrainingConfig(MockableDatasetConfig):
         Returns:
             Requested Megatron dataset split, of mock token ids when ``mock`` is set.
         """
-        mock_tokens = self.mock_tokens(tokenizer, self.seq_length + 1)
-        if mock_tokens is not None:
-            return self._build_mock(mock_tokens, tokenizer, training_schedule)
+        if self.mock:
+            mock = self.mock_tokens(tokenizer, self.seq_length + 1, self._mock_num_samples(training_schedule))
+            return GPTDataset(mock=mock)
         mp = MegatronPretraining(
             paths=self.paths,
             seq_length=self.seq_length,
@@ -137,13 +136,8 @@ class MegatronPretrainingConfig(MockableDatasetConfig):
         mp.build()
         return mp.get_dataset(split=self.splits_to_build)
 
-    def _build_mock(
-        self,
-        mock_tokens: MockTokens,
-        tokenizer: PreTrainedTokenizerBase | None,
-        training_schedule: DatasetBuildSchedule,
-    ) -> GPTDataset:
-        """Build the requested split from mock tokens, with as many samples as the run draws from it."""
+    def _mock_num_samples(self, training_schedule: DatasetBuildSchedule) -> int:
+        """Return the number of samples of the requested mock split: as many as the run draws from it."""
         split = self.splits_to_build
         if not isinstance(split, str) or split not in _MOCK_SAMPLE_COUNTS:
             raise ValueError(
@@ -156,25 +150,7 @@ class MegatronPretrainingConfig(MockableDatasetConfig):
         num_samples = {"train": train_samples, "validation": self.num_val_samples, "test": self.num_test_samples}[split]
         if num_samples is None:
             raise ValueError(f"mock {split} data has no files to make one pass over: set {_MOCK_SAMPLE_COUNTS[split]}")
-        # The sample settings of MegatronPretraining.gpt_dataset_config.
-        config = GPTDatasetConfig(
-            random_seed=self.seed,
-            sequence_length=self.seq_length,
-            tokenizer=tokenizer,
-            reset_position_ids=False,
-            reset_attention_mask=False,
-            eod_mask_loss=False,
-            create_attention_mask=self.create_attention_mask,
-        )
-        return GPTDataset(
-            indexed_dataset=None,
-            dataset_path=None,
-            indexed_indices=np.empty(0, dtype=np.int32),
-            num_samples=num_samples,
-            index_split=Split.valid if split == "validation" else Split[split],
-            config=config,
-            mock_tokens=mock_tokens,
-        )
+        return num_samples
 
 
 class MegatronPretraining:

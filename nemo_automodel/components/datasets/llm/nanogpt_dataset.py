@@ -296,13 +296,15 @@ class NanogptDatasetConfig(MockableDatasetConfig):
             bos_token=self.bos_token,
             shuffle_files=self.shuffle_files,
             align_to_bos=self.align_to_bos,
-            mock_tokens=self.mock_tokens(tokenizer, self.seq_len + 1),
+            mock=self.mock_tokens(tokenizer, self.seq_len + 1),
         )
 
 
 class NanogptDataset(MockableDataset, IterableDataset):
     """
     Dataset class for NanoGPT Dataset.
+
+    Built with ``mock``, it reads no shard and yields :meth:`mock_iter` samples (see MockableDataset).
 
     A NanoGPT Dataset is a dataset that stores tokens in a binary file.
     The header contains:
@@ -331,8 +333,6 @@ class NanogptDataset(MockableDataset, IterableDataset):
             Requires ``bos_token`` to be provided.
         bos_token : int, optional, default None.
             Token ID marking beginning-of-document.
-        mock_tokens : MockTokens, optional, default None.
-            Token ids to serve instead of the shards' tokens: no shard is read.
     """
 
     def __init__(
@@ -343,14 +343,13 @@ class NanogptDataset(MockableDataset, IterableDataset):
         bos_token: int | None = None,
         shuffle_files: bool = False,
         align_to_bos: bool = False,
-        mock_tokens: MockTokens | None = None,
     ) -> None:
-        super().__init__(mock_tokens)
+        super().__init__()
         if isinstance(file_pattern, (str, Path)):
             self.files: List[str] = sorted(glob.glob(str(file_pattern)))
         else:
             self.files = list(map(str, file_pattern))
-        if not self.files and self.mock_tokens is None:
+        if not self.files:
             raise FileNotFoundError(f"No files matched pattern {file_pattern}")
         self.seq_len = int(seq_len)
         self.shuffle_files = shuffle_files
@@ -498,22 +497,25 @@ class NanogptDataset(MockableDataset, IterableDataset):
         Yields:
             Dictionary containing 'input_ids' and 'labels' for training
         """
-        tokens = self.mock_tokens
-        if tokens is not None:
-            # Ranks and dataloader workers take turns along the walk, as each reads its own shards.
-            worker_id, num_workers = _get_worker_id_and_total_workers(get_worker_info())
-            for index in itertools.count(worker_id, num_workers):
-                yield self.sample_from_tokens(tokens.sample(index))
-            return
         worker_files, rng, split_single_file, file_start_pos, file_end_pos = self._setup_worker_context(
             self.files, self.shuffle_files
         )
 
         yield from self._get_file_iterator(worker_files, rng, split_single_file, file_start_pos, file_end_pos)
 
-    def sample_from_tokens(self, ids: np.ndarray) -> dict[str, list[int]]:
-        """Make the sample of ``seq_len + 1`` token ids: the labels are the inputs shifted by one."""
-        return dict(input_ids=ids[:-1].tolist(), labels=ids[1:].tolist())
+    def mock_iter(self, mock: MockTokens) -> Iterator[dict]:
+        """
+        Iterate over mock samples without end, in place of the shards' samples.
+
+        Ranks and dataloader workers take turns along the vocabulary walk, as each reads its own shards.
+
+        Yields:
+            Dictionary containing 'input_ids' and 'labels' for training
+        """
+        worker_id, num_workers = _get_worker_id_and_total_workers(get_worker_info())
+        for index in itertools.count(worker_id, num_workers):
+            ids = mock.sample(index)
+            yield dict(input_ids=ids[:-1].tolist(), labels=ids[1:].tolist())
 
     def __len__(self) -> int:  # type: ignore[override]
         raise NotImplementedError("__len__ is not implemented for NanogptDataset.")

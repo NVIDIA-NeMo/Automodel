@@ -38,7 +38,6 @@ from nemo_automodel.components.datasets.loader import (
     make_collate_fn,
     make_packing_config,
 )
-from nemo_automodel.components.datasets.mockable import MockableDatasetConfig
 from nemo_automodel.components.datasets.packing import DEFAULT_PACKED_SEQUENCE_CONTRACT, BatchOutputFormat
 from nemo_automodel.recipes._typed_config import RecipeConfig
 
@@ -102,9 +101,6 @@ def test_legacy_dataset_registration_preserves_public_parameter_parity(legacy_ta
         runtime_parameters.update(
             {"micro_batch_size", "global_batch_size", "trainer_max_steps", "trainer_val_check_interval"}
         )
-    # A mockable config makes the dataset's mock tokens from its mock fields.
-    if issubclass(config_type, MockableDatasetConfig):
-        runtime_parameters.add("mock_tokens")
 
     missing = legacy_parameters - config_fields - runtime_parameters
     assert not missing, f"{config_target} does not preserve legacy parameter(s): {', '.join(sorted(missing))}"

@@ -438,7 +438,7 @@ uv run automodel examples/llm_pretrain/megatron_pretrain_gpt2.yaml --nproc-per-n
   --dataset.mock true --validation_dataset.mock true
 ```
 
-A mock dataset reads no data files. It keeps the sequence length, sample fields and number of samples of the split it replaces, and its token ids walk the tokenizer's vocabulary in order (`k, k + 1, k + 2, ...`) without the special tokens, which costs no random number generation. Since a mock split has no files to make one pass over, its number of samples comes from `step_scheduler.max_steps` or `num_train_samples` for training, `num_val_samples` for validation and `num_test_samples` for testing. Mock samples carry no `dataset_id`, so `domain_mixture` recipes need their data. A run on mock tokens measures speed and memory, not learning.
+A mock dataset reads no data files. It keeps the sequence length, sample fields (but no `attention_mask`) and number of samples of the split it replaces, and its token ids walk the tokenizer's vocabulary in order (`k, k + 1, k + 2, ...`) without the special tokens, which costs no random number generation. Since a mock split has no files to make one pass over, its number of samples comes from `step_scheduler.max_steps` or `num_train_samples` for training, `num_val_samples` for validation and `num_test_samples` for testing. Mock samples carry no `dataset_id`, so `domain_mixture` recipes need their data. A run on mock tokens measures speed and memory, not learning.
 
 ### Sample Output
 

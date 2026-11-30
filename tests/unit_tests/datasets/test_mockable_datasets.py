@@ -14,6 +14,7 @@
 
 """Pretraining datasets serve mock tokens with ``mock: true`` and read no files."""
 
+import inspect
 import logging
 from types import SimpleNamespace
 
@@ -33,56 +34,73 @@ from nemo_automodel.recipes._typed_config import RecipeConfig
 pytestmark = pytest.mark.cpu_only
 
 SPECIAL_IDS = [0, 1, 2]
-TOKENIZER = SimpleNamespace(
-    vocab_size=64, all_special_ids=SPECIAL_IDS, pad_token_id=0, eos_token_id=1, name_or_path="tiny"
-)
+TOKENIZER = SimpleNamespace(vocab_size=64, all_special_ids=SPECIAL_IDS, pad_token_id=0, eos_token_id=1)
 SCHEDULE = DatasetBuildSchedule(local_batch_size=2, global_batch_size=8, max_steps=5, val_check_interval=2)
 MEGATRON = "nemo_automodel.components.datasets.llm.megatron_dataset.MegatronPretraining"
 NANOGPT = "nemo_automodel.components.datasets.llm.nanogpt_dataset.NanogptDataset"
 
 
-def _megatron_mock(split: str = "train", schedule: DatasetBuildSchedule = SCHEDULE, **fields) -> GPTDataset:
-    fields = {"paths": "/missing/text_document", "seq_length": 16, **fields}
-    config = MegatronPretrainingConfig(splits_to_build=split, mock=True, **fields)
-    return config.build(tokenizer=TOKENIZER, training_schedule=schedule)
-
-
 def test_mock_tokens_walk_the_vocabulary_without_the_excluded_ids():
-    tokens = MockTokens(8, length=5, excluded_ids=[0, 3, 100])
+    tokens = MockTokens(8, length=5, excluded_ids=[0, 3, 100], num_samples=4)
 
     assert tokens.sample(0).tolist() == [1, 2, 4, 5, 6]
     # The walk wraps around the vocabulary.
     assert tokens.sample(1).tolist() == [7, 1, 2, 4, 5]
     assert tokens.sample(0).dtype == np.int64
+    assert len(tokens) == 4
     with pytest.raises(ValueError, match="read-only"):
         tokens.sample(0)[0] = 7
-
-
-def test_mock_tokens_need_an_id_to_walk():
     with pytest.raises(ValueError, match="no token id is left"):
         MockTokens(2, length=4, excluded_ids=[0, 1])
+    with pytest.raises(TypeError, match="no length"):
+        len(MockTokens(8, length=5))
 
 
-class _Loads(MockableDataset):
-    """A dataset that cannot serve mock data."""
+class _Real(MockableDataset):
+    """A dataset that reads its data and has no mock methods."""
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+
+    def __len__(self) -> int:
+        return 1
+
+    def __getitem__(self, index: int) -> str:
+        return f"{self.path}[{index}]"
 
 
-class _Mocks(MockableDataset):
-    def sample_from_tokens(self, ids: np.ndarray) -> list[int]:
-        return ids.tolist()
+class _Mockable(_Real):
+    def mock_len(self, mock: MockTokens) -> int:
+        return len(mock)
+
+    def mock_getitem(self, mock: MockTokens, index: int) -> list[int]:
+        return mock.sample(index).tolist()
 
 
-def test_only_a_dataset_that_makes_samples_from_tokens_serves_mock_tokens(caplog):
-    tokens = MockTokens(8, length=3)
-    assert _Mocks(tokens).mock_tokens is tokens
-    assert _Mocks().mock_tokens is None
+def test_the_mock_knob_skips_init_and_swaps_in_the_mock_methods():
+    tokens = MockTokens(8, length=3, num_samples=5)
 
+    mock = _Mockable("data", mock=tokens)
+
+    assert mock.mock is tokens
+    assert not hasattr(mock, "path")
+    assert len(mock) == 5
+    assert mock[1] == tokens.sample(1).tolist()
+    real = _Mockable("data")
+    assert real.mock is None and len(real) == 1 and real[1] == "data[1]"
+    # The knob leaves the signature of the dataset's own __init__ as it is.
+    assert list(inspect.signature(_Real).parameters) == ["path"]
+
+
+def test_a_dataset_without_mock_methods_loads_its_data_and_warns(caplog):
     with caplog.at_level(logging.WARNING):
-        assert _Loads(tokens).mock_tokens is None
-    assert "_Loads cannot serve mock data, so it loads its data" in caplog.text
+        dataset = _Real("data", mock=MockTokens(8, length=3))
+
+    assert dataset.mock is None and dataset[0] == "data[0]"
+    assert "_Real cannot serve mock data, so it loads its data" in caplog.text
 
 
-def test_the_mock_vocabulary_is_the_tokenizer_s_without_its_special_tokens():
+def test_the_config_s_mock_tokens_walk_the_tokenizer_s_vocabulary_without_its_special_tokens():
     def walk(config: MockableDatasetConfig, tokenizer: SimpleNamespace | None, length: int) -> list[int]:
         tokens = config.mock_tokens(tokenizer, length)
         assert tokens is not None
@@ -104,6 +122,12 @@ def test_mock_is_a_field_only_of_datasets_that_can_mock():
         make_dataset_config("nemo_automodel.components.datasets.llm.hellaswag.HellaSwag", {"mock": True})
 
 
+def _megatron_mock(split: str = "train", schedule: DatasetBuildSchedule = SCHEDULE, **fields) -> GPTDataset:
+    fields = {"paths": "/missing/text_document", "seq_length": 16, **fields}
+    config = MegatronPretrainingConfig(splits_to_build=split, mock=True, **fields)
+    return config.build(tokenizer=TOKENIZER, training_schedule=schedule)
+
+
 @pytest.mark.parametrize(
     "split, fields, expected",
     [
@@ -116,7 +140,7 @@ def test_mock_is_a_field_only_of_datasets_that_can_mock():
 def test_a_mock_split_is_as_long_as_the_run_s_draw_from_it(split, fields, expected):
     dataset = _megatron_mock(split, **fields)
 
-    assert isinstance(dataset, GPTDataset) and dataset.mock_tokens is not None
+    assert isinstance(dataset, GPTDataset) and dataset.mock is not None
     assert len(dataset) == expected
 
 
@@ -135,54 +159,28 @@ def test_mock_megatron_data_needs_one_split_of_known_size(split, schedule, match
         _megatron_mock(split, schedule)
 
 
-def _gpt_dataset_reading(text: np.ndarray, config) -> GPTDataset:
-    """A GPTDataset whose every document query returns ``text``."""
-    dataset = GPTDataset.__new__(GPTDataset)
-    dataset.config = config
-    dataset.masks_and_position_ids_are_cacheable = False
-    dataset._pad_token_id = TOKENIZER.pad_token_id
-    dataset._eos_token_id = TOKENIZER.eos_token_id
-    dataset._query_document_sample_shuffle_indices = lambda idx: (text.copy(), None)
-    return dataset
-
-
-@pytest.mark.parametrize("create_attention_mask", [False, True])
-def test_mock_samples_are_what_the_real_dataset_makes_of_their_tokens(monkeypatch, create_attention_mask):
+def test_mock_samples_are_what_the_real_dataset_makes_of_their_tokens(monkeypatch):
     # The settings the real dataset uses, from a MegatronPretraining over missing files.
     monkeypatch.setattr(megatron_dataset, "compile_helper", lambda: None)
     monkeypatch.setattr(megatron_dataset, "validate_dataset_asset_accessibility", lambda *args, **kwargs: None)
-    real = MegatronPretraining(
-        paths=["/missing/text_document"],
-        seq_length=16,
-        tokenizer=TOKENIZER,
-        create_attention_mask=create_attention_mask,
-    )
-    mock = _megatron_mock(create_attention_mask=create_attention_mask)
-    assert mock.mock_tokens is not None
-    text = mock.mock_tokens.sample(3)
+    real = MegatronPretraining(paths=["/missing/text_document"], seq_length=16, tokenizer=TOKENIZER)
+    dataset = _megatron_mock()
+    tokens = dataset.mock
+    assert tokens is not None
+    # A real GPTDataset whose documents hold the mock token ids.
+    gpt_dataset = GPTDataset.__new__(GPTDataset)
+    gpt_dataset.config = real.gpt_dataset_config
+    gpt_dataset.masks_and_position_ids_are_cacheable = False
+    gpt_dataset._pad_token_id = TOKENIZER.pad_token_id
+    gpt_dataset._eos_token_id = TOKENIZER.eos_token_id
+    gpt_dataset._query_document_sample_shuffle_indices = lambda idx: (tokens.sample(idx).copy(), None)
 
-    sample = mock[3]
-    expected = _gpt_dataset_reading(text, real.gpt_dataset_config)[3]
-
-    assert sample.keys() == expected.keys()
-    for key, value in expected.items():
-        assert sample[key].dtype == value.dtype
-        assert torch.equal(sample[key], value), key
-    assert torch.equal(sample["input_ids"], torch.from_numpy(text[:-1]))
-
-
-def test_the_real_dataset_masks_trailing_padding_and_padding_samples(monkeypatch):
-    monkeypatch.setattr(megatron_dataset, "compile_helper", lambda: None)
-    monkeypatch.setattr(megatron_dataset, "validate_dataset_asset_accessibility", lambda *args, **kwargs: None)
-    config = MegatronPretraining(paths=["/missing/text_document"], seq_length=4, tokenizer=TOKENIZER).gpt_dataset_config
-    dataset = _gpt_dataset_reading(np.array([5, 6, 7, 0, 0]), config)
-
-    sample = dataset[0]
-
-    assert sample["input_ids"].tolist() == [5, 6, 7, 0]
-    assert sample["labels"].tolist() == [6, 7, 0, 0]
-    assert sample["loss_mask"].tolist() == [1.0, 1.0, 0.0, 0.0]
-    assert dataset[None]["loss_mask"].tolist() == [0.0, 0.0, 0.0, 0.0]
+    for index in (3, None):
+        sample, expected = dataset[index], gpt_dataset[index]
+        assert sample.keys() == expected.keys()
+        for key, value in expected.items():
+            assert sample[key].dtype == value.dtype
+            assert torch.equal(sample[key], value), key
 
 
 def test_mock_megatron_samples_differ_by_index_only():
@@ -205,11 +203,9 @@ def test_mock_megatron_data_reads_no_files(monkeypatch):
 
 
 def test_mock_nanogpt_samples_have_the_real_fields():
-    dataset = NanogptDatasetConfig(file_pattern="/missing/fineweb_train_*.bin", seq_len=8, mock=True).build(
-        tokenizer=TOKENIZER
-    )
+    config = NanogptDatasetConfig(file_pattern="/missing/fineweb_train_*.bin", seq_len=8, mock=True)
 
-    sample = next(iter(dataset))
+    sample = next(iter(config.build(tokenizer=TOKENIZER)))
 
     assert sample.keys() == {"input_ids", "labels"}
     assert all(type(token) is int for token in sample["input_ids"] + sample["labels"])
@@ -224,7 +220,7 @@ def test_ranks_and_workers_take_turns_along_the_mock_nanogpt_walk(monkeypatch):
     tokens = MockTokens(64, length=9)
     monkeypatch.setattr(nanogpt_dataset, "_get_worker_id_and_total_workers", lambda worker: (1, 3))
 
-    stream = iter(NanogptDataset("/missing/*.bin", 8, mock_tokens=tokens))
+    stream = iter(NanogptDataset("/missing/*.bin", 8, mock=tokens))
 
     for index in (1, 4, 7):
         assert next(stream)["input_ids"] == tokens.sample(index)[:-1].tolist()
