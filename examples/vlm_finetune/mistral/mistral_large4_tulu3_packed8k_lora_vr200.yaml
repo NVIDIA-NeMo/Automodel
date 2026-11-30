@@ -57,7 +57,7 @@ distributed:
   defer_fsdp_grad_sync: false
   moe:
     reshard_after_forward: true
-    wrap_outer_model: false
+    wrap_outer_model: true  # the frozen vision encoder sits outside the text FSDP root
     ignore_router_for_ac: true
 
 freeze_config:
