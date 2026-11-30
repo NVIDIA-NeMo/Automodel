@@ -51,13 +51,15 @@ it would turn every launch of the recipe, CI tests included, into a short
 performance run without checkpoints. A mapping under `benchmark` remains the
 section of the deprecated benchmarking recipes, which reject `--benchmark`.
 
-A benchmark run reads no data: every dataset that can serve mock token ids (the
-Megatron and NanoGPT pretraining datasets) gets `mock: true`, so a pretraining recipe
+In a benchmark run, every dataset that can serve mock token ids (the
+Megatron and NanoGPT pretraining datasets) defaults to `mock: true`, so a pretraining recipe
 can be benchmarked before its data is downloaded or preprocessed. The mock dataset
 keeps the sequence length, sample fields and number of samples of the real one, and
 its token ids walk the tokenizer's vocabulary in order without the special tokens,
 which costs no random number generation. A dataset that sets `mock` itself keeps
-that setting, so `--dataset.mock false` benchmarks the real data. A NanoGPT recipe
+that setting, so `--dataset.mock false` benchmarks the real data. Recipes with
+`domain_mixture` keep real data by default because mock samples have no `dataset_id`.
+Explicitly enabling mocks for those recipes is unsupported. A NanoGPT recipe
 without a tokenizer also needs `--dataset.mock_vocab_size`. Like the synthetic
 workloads below, a mock run measures runtime performance, not learning, and MoE
 routing on mock tokens differs from routing on text.

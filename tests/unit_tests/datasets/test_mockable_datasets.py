@@ -108,7 +108,7 @@ def test_the_config_s_mock_samples_walk_the_tokenizer_s_vocabulary_without_its_s
         return samples[0].tolist()
 
     assert walk(MockableDatasetConfig(mock=True), TOKENIZER, 61) == list(range(3, 64))
-    assert walk(MockableDatasetConfig(mock=True, mock_vocab_size=5), TOKENIZER, 2) == [3, 4]
+    assert walk(MockableDatasetConfig(mock=True, mock_vocab_size=5), TOKENIZER, 6) == [3, 4, 3, 4, 3, 4]
     assert walk(MockableDatasetConfig(mock=True, mock_vocab_size=3), None, 3) == [0, 1, 2]
     assert MockableDatasetConfig().mock_samples(TOKENIZER, 3) is None
     with pytest.raises(ValueError, match="mock_vocab_size"):
@@ -266,11 +266,10 @@ def test_a_mock_nanogpt_recipe_loads_batches_without_its_data():
     assert batch["input_ids"].shape == batch["labels"].shape == (2, 8)
 
 
-@pytest.mark.parametrize(
-    "benchmark, dataset_mock, expected",
-    [(True, None, True), (True, False, False), (False, None, False)],
-)
-def test_a_benchmark_run_mocks_the_data_unless_the_dataset_sets_mock(benchmark, dataset_mock, expected):
+@pytest.mark.parametrize("benchmark", [False, True])
+@pytest.mark.parametrize("dataset_mock", [None, False, True])
+@pytest.mark.parametrize("domain_mixture", [False, True])
+def test_a_benchmark_run_mocks_the_data_unless_the_dataset_sets_mock(benchmark, dataset_mock, domain_mixture):
     dataset = {"_target_": MEGATRON, "paths": "/missing/text_document", "splits_to_build": "train"}
     validation = {**dataset, "splits_to_build": "validation", "num_val_samples": 4}
     if dataset_mock is not None:
@@ -282,12 +281,35 @@ def test_a_benchmark_run_mocks_the_data_unless_the_dataset_sets_mock(benchmark, 
     }
     if benchmark:
         raw["benchmark"] = True
+    if domain_mixture:
+        raw["domain_mixture"] = {"domains": [{"name": "web", "path": "/missing/text_document", "sampling_weight": 1.0}]}
 
     config = RecipeConfig(ConfigNode(raw))
 
+    expected = dataset_mock if dataset_mock is not None else benchmark and not domain_mixture
     assert config.dataloader is not None
     assert config.dataloader.dataset_config.mock is expected
     assert config.validation_dataloaders["default"].dataset_config.mock is expected
+
+
+def test_the_benchmark_switch_preserves_real_domain_mixture_data(tmp_path):
+    recipe = tmp_path / "domain_recipe.yaml"
+    recipe.write_text(
+        "step_scheduler: {global_batch_size: 8, local_batch_size: 2, max_steps: 1000}\n"
+        f"dataset: {{_target_: {MEGATRON}, paths: /missing/text_document, splits_to_build: train}}\n"
+        "domain_mixture:\n"
+        "  domains: [{name: web, path: /missing/text_document, sampling_weight: 1.0}]\n"
+    )
+
+    config = RecipeConfig(
+        parse_args_and_load_config(
+            argv=["--config", str(recipe), "--benchmark", "--ci.perf_testing.schedule", "nightly"]
+        )
+    )
+
+    assert config.benchmark_summary is not None
+    assert config.dataloader is not None
+    assert config.dataloader.dataset_config.mock is False
 
 
 def test_a_benchmark_run_leaves_datasets_that_cannot_mock_as_they_are():

@@ -244,7 +244,7 @@ def convert_split_vector_to_split_matrix(
     return matrix
 
 
-class GPTDataset(MockableDataset):
+class GPTDataset(MockableDataset[dict[str, torch.Tensor]]):
     """The base GPT dataset
 
     Built with ``mock``, it reads no documents and serves :meth:`mock_getitem` samples (see MockableDataset).

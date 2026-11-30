@@ -300,7 +300,7 @@ class NanogptDatasetConfig(MockableDatasetConfig):
         )
 
 
-class NanogptDataset(MockableDataset, IterableDataset):
+class NanogptDataset(MockableDataset[dict[str, list[int]]], IterableDataset):
     """
     Dataset class for NanoGPT Dataset.
 

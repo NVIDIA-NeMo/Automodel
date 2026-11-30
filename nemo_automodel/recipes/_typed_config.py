@@ -490,9 +490,10 @@ class RecipeConfig:
         target, dataset_kwargs = _callable_and_kwargs(dataset_node)
         dataset_kwargs.pop("tokenizer", None)
         dataset_config = make_dataset_config(target, dataset_kwargs)
-        # A benchmark run reads no data: a dataset that can mock does, unless it sets `mock` itself.
+        # Domain mixtures need real dataset IDs; other benchmark datasets mock unless explicitly configured.
         if (
             self._is_benchmark_run
+            and self._raw.get("domain_mixture", None) is None
             and "mock" not in dataset_kwargs
             and isinstance(dataset_config, MockableDatasetConfig)
         ):

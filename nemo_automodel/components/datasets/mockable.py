@@ -20,13 +20,15 @@ import functools
 import logging
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeVar
 
 import numpy as np
 from torch.utils.data import Dataset
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
 logger = logging.getLogger(__name__)
+
+_SampleT = TypeVar("_SampleT")
 
 
 class MockSamples:
@@ -105,7 +107,7 @@ def _replaced_by_mock(method: Callable[..., Any], mock_name: str) -> Callable[..
     return data_method
 
 
-class MockableDataset(Dataset):
+class MockableDataset(Dataset[_SampleT]):
     """Base of datasets that can serve mock token ids instead of reading their data.
 
     Every subclass's constructor takes a ``mock`` knob. Given :class:`MockSamples`, the subclass's own ``__init__``
@@ -135,11 +137,11 @@ class MockableDataset(Dataset):
         """Whether this dataset makes mock samples, that is, implements :meth:`mock_getitem` or :meth:`mock_iter`."""
         return cls.mock_getitem is not MockableDataset.mock_getitem or cls.mock_iter is not MockableDataset.mock_iter
 
-    def mock_getitem(self, idx: int) -> object:
+    def mock_getitem(self, idx: int) -> _SampleT:
         """Return mock sample ``idx``, made of ``self.mock_samples[idx]``, in place of ``__getitem__``."""
         raise NotImplementedError(f"{type(self).__name__} has no mock_getitem")
 
-    def mock_iter(self) -> Iterator[object]:
+    def mock_iter(self) -> Iterator[_SampleT]:
         """Yield the mock samples in place of ``__iter__``."""
         raise NotImplementedError(f"{type(self).__name__} has no mock_iter")
 
