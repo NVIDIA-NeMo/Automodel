@@ -4895,3 +4895,52 @@ def test_neat_flash_pp_rebuilds_offsets_for_each_microbatch(document_ids: list[l
     recipe._forward_backward_step(0, batch, loss_buffer=[], num_label_tokens=8, num_batches=1)
     assert len(seen) == 2
     assert set(batch) == original_keys
+
+
+@pytest.mark.parametrize(
+    "device",
+    ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU"))],
+)
+def test_non_last_pp_stage_buffers_zero_loss_without_stream_sync(device: str) -> None:
+    """A PP rank without the last stage buffers a zero loss made on the device after the schedule step.
+
+    A zero built from a host scalar (``torch.tensor(0.0, device=...)``) is copied from pageable memory, which
+    synchronizes the stream: the host then waits for the whole backward of the step. On CUDA,
+    ``set_sync_debug_mode("error")`` turns such a synchronization into an error.
+    """
+    stepped = []
+    recipe = object.__new__(TrainFinetuneRecipeForNextTokenPrediction)
+    recipe.dist_env = SimpleNamespace(device=torch.device(device))
+    recipe.device_mesh = None
+    recipe.pp_enabled = True
+    recipe.pp = SimpleNamespace(
+        pp_batch_size=2,
+        pp_microbatch_size=1,
+        update_seq_len=lambda length: None,
+        info=SimpleNamespace(
+            has_first_stage=True,
+            has_last_stage=False,
+            schedule=SimpleNamespace(step=lambda input_ids, **kwargs: stepped.append(input_ids.device.type)),
+        ),
+    )
+    recipe.tokenizer = None
+    recipe.te_quantization = None
+    recipe.domain_mixture = None
+    recipe.model_parts = [nn.Identity()]
+    recipe.loss_fn = MaskedCrossEntropy()
+    batch = {"input_ids": torch.ones(2, 4, dtype=torch.long), "labels": torch.ones(2, 4, dtype=torch.long)}
+    loss_buffer: list[torch.Tensor] = []
+
+    if device == "cuda":
+        torch.cuda.synchronize()
+        torch.cuda.set_sync_debug_mode("error")
+    try:
+        recipe._forward_backward_step(0, batch, loss_buffer=loss_buffer, num_label_tokens=8, num_batches=1)
+    finally:
+        if device == "cuda":
+            torch.cuda.set_sync_debug_mode("default")
+
+    assert stepped == [device]
+    (loss,) = loss_buffer
+    assert loss.device.type == device and loss.shape == () and loss.dtype == torch.float32
+    assert loss.item() == 0.0

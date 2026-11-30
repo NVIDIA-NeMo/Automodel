@@ -1369,7 +1369,9 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             if self.pp.info.has_last_stage:
                 local_loss = torch.sum(torch.stack(losses))
             else:
-                local_loss = torch.tensor(0.0, device=self.dist_env.device)
+                # Filled on the device: torch.tensor(0.0, device=...) copies a host scalar and synchronizes the
+                # stream, so the host would wait here for the whole backward of the step.
+                local_loss = torch.zeros((), device=self.dist_env.device)
 
             loss_buffer.append(local_loss.clone().detach())
         else:
