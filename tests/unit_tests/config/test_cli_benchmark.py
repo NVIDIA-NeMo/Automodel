@@ -173,6 +173,63 @@ def test_explicit_cli_settings_win_over_benchmark_defaults(canonical_yaml: Path,
     assert cfg.model.backend.fake_gate_noise == 0.25
 
 
+@pytest.mark.parametrize(
+    "argv, benchmark",
+    [
+        (["--benchmark"], True),
+        (["--benchmark=True"], True),
+        (["--benchmark", "true"], True),
+        (["--benchmark=true"], True),
+        (["--benchmark", "false"], False),
+        (["--benchmark=False"], False),
+    ],
+)
+def test_benchmark_flag_overrides_the_switch(canonical_yaml: Path, argv: list[str], benchmark: bool) -> None:
+    """Every spelling of --benchmark sets the same switch; false runs the recipe normally."""
+    cfg = parse_args_and_load_config(str(canonical_yaml), argv=argv)
+    assert cfg.step_scheduler.max_steps == (50 if benchmark else 1000)
+    assert cfg.checkpoint.enabled is not benchmark
+    assert "benchmark" not in cfg
+
+
+@pytest.mark.parametrize("argv, benchmark", [([], True), (["--benchmark", "false"], False)])
+def test_yaml_benchmark_switch(canonical_yaml: Path, argv: list[str], benchmark: bool) -> None:
+    """`benchmark: true` in the YAML runs the benchmark, and the command line can turn it off."""
+    data = yaml.safe_load(canonical_yaml.read_text())
+    data["benchmark"] = True
+    canonical_yaml.write_text(yaml.safe_dump(data))
+    cfg = parse_args_and_load_config(str(canonical_yaml), argv=argv)
+    assert cfg.step_scheduler.max_steps == (50 if benchmark else 1000)
+    assert cfg.checkpoint.enabled is not benchmark
+    assert "benchmark" not in cfg
+
+
+@pytest.mark.parametrize("argv", [["--benchmark", "1"], ["--benchmark", "fast"], ["--benchmark=null"]])
+def test_benchmark_switch_rejects_non_booleans(canonical_yaml: Path, argv: list[str]) -> None:
+    """A mistyped switch must fail instead of silently running the normal recipe."""
+    with pytest.raises(ValueError, match="benchmark must be true or false"):
+        parse_args_and_load_config(str(canonical_yaml), argv=argv)
+
+
+def test_legacy_benchmark_section_is_not_the_switch(tmp_path: Path) -> None:
+    """The deprecated benchmarking recipes keep their `benchmark` section and refuse --benchmark."""
+    path = tmp_path / "legacy.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "recipe": "BenchmarkingRecipeForNextTokenPrediction",
+                "benchmark": {"warmup_steps": 3},
+                "step_scheduler": {"max_steps": 30},
+            }
+        )
+    )
+    cfg = parse_args_and_load_config(str(path), argv=["--benchmark.warmup_steps", "5"])
+    assert cfg.benchmark.warmup_steps == 5
+    assert cfg.step_scheduler.max_steps == 30
+    with pytest.raises(ValueError, match="deprecated benchmarking recipe"):
+        parse_args_and_load_config(str(path), argv=["--benchmark"])
+
+
 def test_normal_launch_retains_training_settings(canonical_yaml: Path) -> None:
     """Performance metadata alone must not opt normal training into benchmark mode."""
     cfg = parse_args_and_load_config(str(canonical_yaml), argv=[])

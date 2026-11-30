@@ -17,7 +17,8 @@ automodel examples/llm_pretrain/qwen/qwen3_moe_30b_te_deepep.yaml \
   --benchmark --nproc-per-node 8
 ```
 
-The flag applies `ci.perf_testing.fake_balanced_gate`, `fake_gate_noise` and
+The flag (or the `benchmark: true` switch described below) applies
+`ci.perf_testing.fake_balanced_gate`, `fake_gate_noise` and
 `benchmark_static_routing` when specified, disables checkpoint saving,
 and defaults to 50 steps with no epoch limit. Validation is
 disabled unless `ci.perf_testing.validation: true` retains the recipe's cadence.
@@ -30,12 +31,24 @@ Explicit CLI settings take precedence; for example, add
 parallelism and optimizer settings continue to come from the canonical YAML.
 The `schedule` and `time` metadata do not submit or resize a local job.
 
-The same flag works with external `torchrun`, including Slurm jobs:
+The same flag works with external `torchrun`, including Slurm jobs, and with every
+recipe entry point that loads its config from the command line:
 
 ```bash
 torchrun --standalone --nproc-per-node=8 -m nemo_automodel.cli.app \
   examples/llm_pretrain/qwen/qwen3_moe_30b_te_deepep.yaml --benchmark
+torchrun --nproc-per-node=8 -m nemo_automodel.recipes.llm.train_ft \
+  --config examples/llm_pretrain/qwen/qwen3_moe_30b_te_deepep.yaml --benchmark
 ```
+
+`--benchmark` is the command-line form of a top-level `benchmark` switch, so a copy
+of a recipe can set `benchmark: true` instead, for example in a Slurm job that has a
+fixed command line. `--benchmark true`, `--benchmark false` and `--benchmark=true`
+override the YAML like any other key, and any value other than true or false is an
+error. The example recipes never set the switch, which the YAML linter enforces:
+it would turn every launch of the recipe, CI tests included, into a short
+performance run without checkpoints. A mapping under `benchmark` remains the
+section of the deprecated benchmarking recipes, which reject `--benchmark`.
 
 Performance CI skips validation by default. Set `ci.perf_testing.validation: true`
 to retain the canonical recipe's periodic and checkpoint-triggered validation

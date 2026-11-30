@@ -219,6 +219,30 @@ def test_linter_rejects_duplicate_top_level_keys():
     assert any("Duplicate top-level key `model`" in error.message for error in errors)
 
 
+@pytest.mark.parametrize("value", ["true", "false"])
+def test_linter_rejects_the_benchmark_switch_in_examples(value: str):
+    text = (
+        "recipe: TrainFinetuneRecipeForNextTokenPrediction\n"
+        f"benchmark: {value}\n"
+        "ci:\n  cluster_tag: h100\n  nemo_ci_schedule: skipped\n"
+    )
+    errors = lint_yaml_text(text, Path("examples/llm_finetune/switch.yaml"), Path.cwd())
+
+    assert len(errors) == 1
+    assert "must not set the top-level `benchmark` switch" in errors[0].message
+    assert errors[0].line == 2
+
+
+def test_linter_accepts_the_legacy_benchmark_section():
+    text = (
+        "recipe: BenchmarkingRecipeForNextTokenPrediction\n"
+        "benchmark:\n  warmup_steps: 3\n"
+        "ci:\n  cluster_tag: h100\n  nemo_ci_schedule: skipped\n"
+    )
+
+    assert lint_yaml_text(text, Path("examples/llm_benchmark/legacy.yaml"), Path.cwd()) == []
+
+
 def _perf_text(perf_block: str) -> str:
     # `nemo_ci_schedule` follows the block so the asserted perf_testing line numbers stay put.
     return (

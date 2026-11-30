@@ -106,6 +106,7 @@ def lint_yaml_text(text: str, path: Path, automodel_dir: Path) -> list[LintError
     key_lines = _top_level_key_lines(document)
     errors = _lint_top_level_keys(path, key_lines)
     errors.extend(_lint_wandb_disabled(path, data, key_lines))
+    errors.extend(_lint_benchmark_switch(path, data, key_lines))
     if _relative_path(path, automodel_dir) not in EXCLUDED_RECIPE_FILES:
         errors.extend(_lint_ci_cluster_tag(path, data, key_lines))
         errors.extend(_lint_ci_perf_testing(path, data, document, key_lines))
@@ -396,6 +397,33 @@ def _lint_duplicate_keys(path: Path, node: yaml.Node | None, name: str) -> list[
                 )
             seen.setdefault(key_node.value, line)
     return errors
+
+
+def _lint_benchmark_switch(path: Path, data: dict, key_lines: list[tuple[str, int]]) -> list[LintError]:
+    """Keep the ``benchmark`` switch out of example recipes.
+
+    ``benchmark: true`` makes every launch of a recipe a short performance run without checkpoints, including the
+    CI tests of the example, so examples leave it to ``--benchmark`` or to a developer's own copy of the YAML. A
+    mapping under ``benchmark`` is the section of the deprecated benchmarking recipes and is allowed.
+
+    Args:
+        path: Path of the YAML file being linted.
+        data: The parsed YAML mapping.
+        key_lines: ``(key, line)`` pairs for the document's top-level keys.
+
+    Returns:
+        A lint error if a top-level ``benchmark`` key holds anything but a mapping.
+    """
+    if "benchmark" not in data or isinstance(data["benchmark"], dict):
+        return []
+    return [
+        LintError(
+            path,
+            dict(key_lines).get("benchmark", 1),
+            "Example recipes must not set the top-level `benchmark` switch: it would make every launch, CI tests "
+            "included, a short performance run without checkpoints. Pass --benchmark on the command line instead.",
+        )
+    ]
 
 
 def _lint_wandb_disabled(path: Path, data: dict, key_lines: list[tuple[str, int]]) -> list[LintError]:

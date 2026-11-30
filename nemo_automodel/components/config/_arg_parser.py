@@ -86,10 +86,12 @@ def parse_cli_argv(default_cfg_path: str | None = None, argv: list[str] | None =
 
 def parse_args_and_load_config(default_cfg_path: str | None = None, argv: list[str] | None = None) -> ConfigNode:
     """
-    Load YAML and apply CLI overrides, including opt-in ``--benchmark`` controls.
+    Load YAML and apply CLI overrides, including the opt-in benchmark switch.
 
-    Benchmark defaults come from ``ci.perf_testing`` and the Core Models measurement
-    budget. Explicit dotted CLI overrides take precedence over those defaults.
+    ``benchmark: true`` in the YAML runs the recipe as its performance benchmark. ``--benchmark`` is the same key
+    on the command line, so ``--benchmark``, ``--benchmark true`` and ``--benchmark false`` override the YAML.
+    Benchmark defaults come from ``ci.perf_testing`` and the Core Models measurement budget. Explicit dotted CLI
+    overrides take precedence over those defaults.
 
     Args:
         default_cfg_path: Default YAML configuration path.
@@ -97,25 +99,33 @@ def parse_args_and_load_config(default_cfg_path: str | None = None, argv: list[s
 
     Returns:
         Loaded configuration with benchmark defaults and explicit overrides applied.
-        argv (list[str], optional): Argument list to parse. Defaults to ``sys.argv[1:]``.
+
+    Raises:
+        ValueError: If the benchmark switch is not a boolean, ``--benchmark`` targets a legacy benchmarking
+            recipe, or ``ci.perf_testing`` is invalid for a benchmark run.
     """
     cfg_path, overrides = parse_cli_argv(default_cfg_path, argv=argv)
     print(f"cfg-path: {cfg_path}")
     # load the base YAML
     cfg = load_yaml_config(cfg_path)
 
-    benchmark = "benchmark=True" in overrides
+    # A mapping under `benchmark` is the section of the deprecated benchmarking recipes, not the switch.
+    legacy_benchmark_section = isinstance(cfg.get("benchmark"), ConfigNode)
     explicit_keys: set[str] = set()
     # Apply explicit overrides before reading performance metadata, so callers may
     # opt into validation or change the fake-gate choice on the command line too.
     for kv in overrides:
-        if kv == "benchmark=True":
-            continue
         dotted, val_str = kv.split("=", 1)
+        if dotted == "benchmark" and legacy_benchmark_section:
+            raise ValueError(
+                "--benchmark runs a training recipe as its performance benchmark, but this YAML's `benchmark` "
+                "section belongs to a deprecated benchmarking recipe; launch its canonical training recipe "
+                "(examples/llm_benchmark/README.md) instead"
+            )
         cfg.set_by_dotted(dotted, translate_value(val_str))
         explicit_keys.add(dotted)
 
-    if benchmark:
+    if _pop_benchmark_switch(cfg):
         _apply_benchmark_overrides(cfg, explicit_keys=explicit_keys)
 
     # Resolve the optional `wandb.enable` / `trackio.enable` toggles after overrides, so that
@@ -124,6 +134,28 @@ def parse_args_and_load_config(default_cfg_path: str | None = None, argv: list[s
     _resolve_logger_enable(cfg, "trackio")
 
     return cfg
+
+
+def _pop_benchmark_switch(cfg: ConfigNode) -> bool:
+    """Remove the top-level ``benchmark`` switch from ``cfg`` and return whether it is on.
+
+    Args:
+        cfg: Loaded configuration after the command-line overrides, updated in place.
+
+    Returns:
+        Whether to run the recipe as its performance benchmark. A missing switch is off, and a mapping under
+        ``benchmark`` (the section of the deprecated benchmarking recipes) stays in place and is not a switch.
+
+    Raises:
+        ValueError: If ``benchmark`` is neither a boolean nor a mapping.
+    """
+    switch = cfg.get("benchmark", False)
+    if isinstance(switch, ConfigNode):
+        return False
+    if not isinstance(switch, bool):
+        raise ValueError(f"benchmark must be true or false, got {switch!r}")
+    cfg.__dict__.pop("benchmark", None)
+    return switch
 
 
 # Performance-only routing switches. Each one sets the ``BackendConfig`` field of the same name.
