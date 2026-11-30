@@ -110,7 +110,9 @@ ci:
                                   # Without it, none run. ci.deprecated: true also disables them.
     schedule: weekly              # Required. nightly, weekly, or disabled (keeps the settings, pauses the runs)
     time: "00:40:00"              # Optional. Wall time of the performance run (HH:MM:SS, same format as ci.time)
+    warmup_steps: 10              # Optional. 0-49: leading steps of the 50 that the reported averages leave out
     fake_balanced_gate: false     # Optional boolean. Omit to use the recipe's own MoE routing setting
+    fake_gate_noise: 0.0          # Optional number, 0-1. Needs fake_balanced_gate: true; > 0 unbalances routing
     benchmark_static_routing: false # Optional boolean. true needs fake_balanced_gate: true and fixed-shape batches
     validation: false            # Optional boolean. Default false; true uses the recipe's validation cadence
 ```
@@ -120,12 +122,18 @@ sequence packing, batch sizes, model/backend settings, precision, optimizer, and
 settings in the recipe itself when changing the workload users should run. Generic `config_overrides` are
 not supported in `ci.perf_testing`.
 
-The optional model changes are `fake_balanced_gate` and `benchmark_static_routing`, which map to the
-`model.backend` fields of the same names. Omitting either preserves the recipe's setting. Results with a fake
-gate must be identified as balanced-routing measurements, not presented as the throughput of real routing.
-`benchmark_static_routing: true` requires `fake_balanced_gate: true`. It caches the first microbatch's routing
-metadata to skip per-microbatch host syncs, so set it only on recipes whose batches all have the same shape,
-such as the synthetic `llm_pretrain` counterparts of the legacy benchmarks.
+The optional model changes are `fake_balanced_gate`, `fake_gate_noise` and `benchmark_static_routing`, which
+map to the `model.backend` fields of the same names. Omitting any of them preserves the recipe's setting. Results
+with a fake gate must be identified as balanced-routing measurements, not presented as the throughput of real
+routing. `fake_gate_noise` requires `fake_balanced_gate: true`: 0 routes tokens evenly, and larger values route
+them unevenly to imitate a learned gate. A nonzero noise also reads one value back to the host in every MoE layer
+to seed the routing. `benchmark_static_routing: true` requires `fake_balanced_gate: true` and a noise of 0. It
+caches the first microbatch's routing metadata to skip per-microbatch host syncs, so set it only on recipes whose
+batches all have the same shape, such as the synthetic `llm_pretrain` counterparts of the legacy benchmarks.
+
+`warmup_steps` does not change the run. It tells Core Models how many of the 50 steps to leave out of the averages
+it reports, as `benchmark.warmup_steps` did for the legacy benchmarking recipe. The counterparts of the legacy
+benchmarks in `examples/llm_benchmark/README.md` carry their benchmark's value.
 
 Performance runs skip validation by default:
 omitting `validation` or setting it to `false` disables both periodic and checkpoint-triggered validation.

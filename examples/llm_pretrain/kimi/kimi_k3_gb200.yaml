@@ -33,7 +33,7 @@ model:
   use_sdpa_patching: false
   backend:
     _target_: nemo_automodel.components.models.common.BackendConfig
-    attn: eager
+    attn: fa4  # MLA on FlashAttention 4 (#4023), as in the legacy benchmark
     linear: torch
     rms_norm: torch_fp32
     experts: te
@@ -110,3 +110,4 @@ ci:
     schedule: weekly
     fake_balanced_gate: true
     benchmark_static_routing: true
+    warmup_steps: 3

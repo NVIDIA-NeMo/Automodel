@@ -3,9 +3,10 @@
 The standalone synthetic recipes are retained while they migrate to the
 [`ci.perf_testing` system in PR #4637](https://github.com/NVIDIA-NeMo/Automodel/pull/4637).
 Make runtime tuning changes in the canonical training recipe. Performance settings
-allow scheduling, walltime, and optional booleans `fake_balanced_gate`,
-`benchmark_static_routing` and `validation`; they do not permit another copy of the
-model, data, batches, parallelism or optimizer.
+allow scheduling, walltime, a `warmup_steps` measurement window, the balanced-gate
+settings `fake_balanced_gate`, `fake_gate_noise` and `benchmark_static_routing`, and
+`validation`; they do not permit another copy of the model, data, batches, parallelism
+or optimizer.
 Balanced-gate results must be labeled: they remove routing imbalance and are not
 measurements of learned routing.
 
@@ -16,10 +17,14 @@ automodel examples/llm_pretrain/qwen/qwen3_moe_30b_te_deepep.yaml \
   --benchmark --nproc-per-node 8
 ```
 
-The flag applies `ci.perf_testing.fake_balanced_gate` and
-`ci.perf_testing.benchmark_static_routing` when specified, disables checkpoint saving,
+The flag applies `ci.perf_testing.fake_balanced_gate`, `fake_gate_noise` and
+`benchmark_static_routing` when specified, disables checkpoint saving,
 and defaults to 50 steps with no epoch limit. Validation is
 disabled unless `ci.perf_testing.validation: true` retains the recipe's cadence.
+`ci.perf_testing.warmup_steps` does not change the run: Core Models leaves that many
+leading steps out of the averages it reports, as the legacy recipe's
+`benchmark.warmup_steps` did. Every counterpart below carries its legacy benchmark's
+value. No legacy benchmark sets a nonzero `fake_gate_noise`, so no counterpart sets it.
 Explicit CLI settings take precedence; for example, add
 `--step_scheduler.max_steps 100` for a longer run. Model, dataset, batch,
 parallelism and optimizer settings continue to come from the canonical YAML.
@@ -57,6 +62,10 @@ counterparts enable it for performance runs with
 `ci.perf_testing.benchmark_static_routing: true`, as their legacy benchmarks do. It
 requires the balanced gate and fixed-shape batches. The seven Qwen3-MoE GB200
 counterparts use FA4 attention, unlike their TE or compiled SDPA legacy benchmarks.
+The Kimi K3 1K counterpart uses FA4 attention like its legacy benchmark, whose header
+figures predate that change and were measured with eager attention. The GPT-OSS 120B
+MXFP8 GB200 counterparts use Adam `foreach: true` (#4681); the legacy benchmark keeps
+`foreach: false`, which it needs only when the expert-parallel size equals the world size.
 
 The legacy `qwen/qwen3_moe_30b_te_fp8.yaml` and `moonlight/moonlight_16b_te_fp8.yaml`
 put activation checkpointing and resharding in a top-level `parallelizer` section,
@@ -159,13 +168,18 @@ loss upcast, optimizer-state and gradient-reduction precision come from throughp
 benchmarks; their effect on finetuning convergence has not been validated.
 
 The packed Qwen30B GB200 recipes use FA4 attention, unlike their TE or compiled SDPA
-legacy benchmarks. The packed Qwen30B MXFP8 recipe keeps RoPE fusion disabled because
-its THD path has a documented NaN-gradient issue. Static routing stays disabled in
-these finetuning recipes, including the Kimi, Step-5 and Qwen3-30B BF16 GB200 ones: it
-is only valid when every microbatch has the same shape, and these supervised recipes
-have not been checked for that. None of these exceptions is hidden in performance
-overrides. No current legacy benchmark enables a positive `packed_sequence_size`;
-fixed-length synthetic data alone does not request THD packing.
+legacy benchmarks. Kimi K3 finetuning uses FA4 attention like the 1K benchmark; its
+packed rows take the document-causal FA4 path. The packed Qwen30B MXFP8 recipe keeps
+RoPE fusion disabled because its THD path has a documented NaN-gradient issue. Static
+routing stays disabled in these finetuning recipes, including the Kimi, Step-5 and
+Qwen3-30B BF16 GB200 ones: it is only valid when every microbatch has the same shape,
+and these supervised recipes have not been checked for that. For the same reason the
+Qwen3-30B BF16 GB200 and DeepSeek V4 finetuning recipes leave out their benchmarks'
+`dispatcher_equal_token_counts`: HybridEP hangs when expert-parallel ranks dispatch
+different token counts. DeepSeek V4's `dispatcher_async_dispatch` only affects DeepEP
+and UCCL-EP, so it does nothing under its HybridEP dispatcher. None of these exceptions
+is hidden in performance overrides. No current legacy benchmark enables a positive
+`packed_sequence_size`; fixed-length synthetic data alone does not request THD packing.
 
 GLM-4.7 Flash finetuning explicitly sets `gate_precision: float32`. The benchmark
 and pretraining configs omit this setting, and `Glm4MoeLiteForCausalLM` resolves it
@@ -237,8 +251,10 @@ precision, kernels, topology, routing mode and software image. Short runs can
 still be distorted by compilation, startup, final partial batches or exhaustion.
 The performance generator requests 50 steps and derives the required epoch count,
 so a short supervised dataset cannot silently truncate that measurement window.
-Normal training and the legacy benchmark also have different timing boundaries;
-report wall time and tokens per step alongside TPS when diagnosing a remaining gap.
+`ci.perf_testing.warmup_steps` excludes the same leading steps that the legacy
+benchmark excluded, but normal training and the legacy benchmark still time steps
+differently; report wall time and tokens per step alongside TPS when diagnosing a
+remaining gap.
 
 ## Packed finetuning comparison
 

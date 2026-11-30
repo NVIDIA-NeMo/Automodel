@@ -209,9 +209,20 @@ def _lint_ci_nemo_ci_schedule(
     return []
 
 
-PERF_TESTING_KEYS = ("schedule", "time", "fake_balanced_gate", "benchmark_static_routing", "validation")
+PERF_TESTING_KEYS = (
+    "schedule",
+    "time",
+    "warmup_steps",
+    "fake_balanced_gate",
+    "fake_gate_noise",
+    "benchmark_static_routing",
+    "validation",
+)
 PERF_TESTING_BOOLEAN_KEYS = ("fake_balanced_gate", "benchmark_static_routing", "validation")
 PERF_TESTING_SCHEDULES = ("nightly", "weekly", "disabled")
+# Steps of every performance run: `--benchmark` sets `step_scheduler.max_steps` to this, and
+# tests/unit_tests/config/test_cli_benchmark.py keeps the two in step.
+PERF_TESTING_STEPS = 50
 CI_TIME_FORMAT = "%H:%M:%S"  # Same format that tests/ci_tests/utils/generate_ci_tests.py parses for `ci.time`.
 
 
@@ -224,10 +235,14 @@ def _lint_ci_perf_testing(
 
     - ``schedule``: required, one of ``PERF_TESTING_SCHEDULES``. ``disabled`` keeps the settings but pauses the runs.
     - ``time``: ``HH:MM:SS`` wall time of the run, parsed like ``ci.time``.
+    - ``warmup_steps``: optional integer from 0 to ``PERF_TESTING_STEPS - 1``. It does not change the run;
+      Core Models leaves that many leading steps out of the averages it reports.
     - ``fake_balanced_gate``: optional boolean; sets ``model.backend.fake_balanced_gate``.
+    - ``fake_gate_noise``: optional number from 0 to 1; sets ``model.backend.fake_gate_noise``. It requires
+      ``fake_balanced_gate: true``, the only gate it shapes.
     - ``benchmark_static_routing``: optional boolean; sets ``model.backend.benchmark_static_routing``.
-      ``true`` requires ``fake_balanced_gate: true``. It caches the first microbatch's routing metadata,
-      so only fixed-shape synthetic recipes may enable it.
+      ``true`` requires ``fake_balanced_gate: true`` and a ``fake_gate_noise`` of 0. It caches the first
+      microbatch's routing metadata, so only fixed-shape synthetic recipes may enable it.
     - ``validation``: optional boolean, default false; true preserves the recipe's validation cadence.
 
     ``ci.deprecated: true`` applies to the section as well: a deprecated recipe runs no tests.
@@ -291,13 +306,43 @@ def _lint_perf_testing_values(
     for key in PERF_TESTING_BOOLEAN_KEYS:
         if key in section and not isinstance(section[key], bool):
             error(f"`{key}` must be a boolean.", section_lines.get(key))
+    if "warmup_steps" in section and not _is_count_below(section["warmup_steps"], PERF_TESTING_STEPS):
+        error(
+            f"`warmup_steps` must be an integer from 0 to {PERF_TESTING_STEPS - 1}; "
+            f"every performance run takes {PERF_TESTING_STEPS} steps.",
+            section_lines.get("warmup_steps"),
+        )
     if section.get("benchmark_static_routing") is True and section.get("fake_balanced_gate") is not True:
         error(
             "`benchmark_static_routing: true` requires `fake_balanced_gate: true`; "
             "the cached routing metadata is only valid under the balanced gate.",
             section_lines.get("benchmark_static_routing"),
         )
+    if "fake_gate_noise" in section:
+        errors.extend(_lint_fake_gate_noise(path, section, section_lines.get("fake_gate_noise") or default_line))
     return errors
+
+
+def _is_count_below(value: object, limit: int) -> bool:
+    """Whether ``value`` is an integer in ``[0, limit)``; YAML booleans are not counts."""
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value < limit
+
+
+def _lint_fake_gate_noise(path: Path, section: dict[str, object], line: int) -> list[LintError]:
+    """Validate ``ci.perf_testing.fake_gate_noise`` against the routing switches it depends on."""
+    noise = section["fake_gate_noise"]
+    if isinstance(noise, bool) or not isinstance(noise, (int, float)) or not 0 <= noise <= 1:
+        message = "`fake_gate_noise` must be a number from 0 to 1."
+    elif section.get("fake_balanced_gate") is not True:
+        message = "`fake_gate_noise` requires `fake_balanced_gate: true`; it only shapes the balanced gate."
+    elif noise > 0 and section.get("benchmark_static_routing") is True:
+        message = (
+            "`benchmark_static_routing: true` requires `fake_gate_noise: 0`; "
+            "a noisy gate routes every microbatch differently, so the cached routing metadata would go stale."
+        )
+    else:
+        return []
+    return [LintError(path, line, f"`ci.perf_testing`: {message}")]
 
 
 def _is_ci_time(value: object) -> bool:

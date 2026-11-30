@@ -127,8 +127,12 @@ def parse_args_and_load_config(default_cfg_path: str | None = None, argv: list[s
 
 
 # Performance-only routing switches. Each one sets the ``BackendConfig`` field of the same name.
-# ``benchmark_static_routing`` additionally requires the balanced gate, which ``BackendConfig`` enforces.
-_PERF_BACKEND_KEYS = ("fake_balanced_gate", "benchmark_static_routing")
+# ``benchmark_static_routing`` additionally requires the balanced gate without noise, which ``BackendConfig``
+# enforces.
+_PERF_BACKEND_KEYS = ("fake_balanced_gate", "fake_gate_noise", "benchmark_static_routing")
+# Read by Core Models, not by the run: ``schedule`` and ``time`` place the job, and ``warmup_steps`` is the
+# number of leading steps that its reported averages leave out.
+_PERF_MEASUREMENT_KEYS = ("schedule", "time", "warmup_steps")
 
 
 def _apply_benchmark_overrides(cfg: ConfigNode, *, explicit_keys: set[str]) -> None:
@@ -144,14 +148,21 @@ def _apply_benchmark_overrides(cfg: ConfigNode, *, explicit_keys: set[str]) -> N
     perf = cfg.get("ci.perf_testing")
     if not isinstance(perf, ConfigNode):
         raise ValueError("--benchmark requires a ci.perf_testing mapping in the canonical training YAML")
-    unknown = set(perf.to_yaml_dict()) - {"schedule", "time", "validation", *_PERF_BACKEND_KEYS}
+    unknown = set(perf.to_yaml_dict()) - {*_PERF_MEASUREMENT_KEYS, "validation", *_PERF_BACKEND_KEYS}
     if unknown:
         raise ValueError(f"ci.perf_testing contains unsupported settings: {sorted(unknown)}")
-    for key in (*_PERF_BACKEND_KEYS, "validation"):
+    for key in ("fake_balanced_gate", "benchmark_static_routing", "validation"):
         if key in perf and not isinstance(perf.get(key), bool):
             raise ValueError(f"ci.perf_testing.{key} must be a boolean")
+    # bool is a subclass of int, so it is rejected explicitly in both numeric checks.
+    noise = perf.get("fake_gate_noise", 0.0)
+    if isinstance(noise, bool) or not isinstance(noise, (int, float)) or not 0.0 <= noise <= 1.0:
+        raise ValueError(f"ci.perf_testing.fake_gate_noise must be a number from 0 to 1, got {noise!r}")
+    warmup_steps = perf.get("warmup_steps", 0)
+    if isinstance(warmup_steps, bool) or not isinstance(warmup_steps, int) or warmup_steps < 0:
+        raise ValueError(f"ci.perf_testing.warmup_steps must be a non-negative integer, got {warmup_steps!r}")
 
-    defaults: dict[str, bool | int | None] = {
+    defaults: dict[str, bool | int | float | None] = {
         "checkpoint.enabled": False,
         "step_scheduler.max_steps": 50,
         "step_scheduler.num_epochs": None,

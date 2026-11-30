@@ -91,3 +91,4 @@ ci:
     schedule: nightly
     fake_balanced_gate: true
     benchmark_static_routing: true
+    warmup_steps: 10

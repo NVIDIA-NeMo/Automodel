@@ -121,3 +121,4 @@ ci:
     schedule: weekly
     fake_balanced_gate: true
     benchmark_static_routing: true
+    warmup_steps: 7

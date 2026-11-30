@@ -18,6 +18,7 @@ import pytest
 import yaml
 
 from nemo_automodel.components.config._arg_parser import parse_args_and_load_config
+from tools.lint_example_yamls import PERF_TESTING_STEPS
 
 pytestmark = pytest.mark.cpu_only
 
@@ -61,6 +62,7 @@ def test_benchmark_defaults_preserve_canonical_workload(canonical_yaml: Path) ->
     assert cfg.step_scheduler.validate_on_checkpoint is False
     assert cfg.model.backend.fake_balanced_gate is False
     assert "benchmark_static_routing" not in cfg.model.backend
+    assert "fake_gate_noise" not in cfg.model.backend
     assert cfg.step_scheduler.global_batch_size == 256
     assert cfg.step_scheduler.local_batch_size == 4
     assert cfg.model.backend.attn == "sdpa"
@@ -103,6 +105,38 @@ def test_benchmark_metadata_controls_static_routing(canonical_yaml: Path, static
     assert normal.model.backend.fake_balanced_gate is False
 
 
+@pytest.mark.parametrize("noise", [0, 0.3, 1.0])
+def test_benchmark_metadata_controls_fake_gate_noise(canonical_yaml: Path, noise: float) -> None:
+    """The balanced gate's noise reaches the backend only through the benchmark flag."""
+    data = yaml.safe_load(canonical_yaml.read_text())
+    data["model"]["backend"]["fake_gate_noise"] = 0.7
+    data["ci"]["perf_testing"].update(fake_balanced_gate=True, fake_gate_noise=noise)
+    canonical_yaml.write_text(yaml.safe_dump(data))
+    cfg = parse_args_and_load_config(str(canonical_yaml), argv=["--benchmark"])
+    assert cfg.model.backend.fake_gate_noise == noise
+    assert cfg.model.backend.fake_balanced_gate is True
+    normal = parse_args_and_load_config(str(canonical_yaml), argv=[])
+    assert normal.model.backend.fake_gate_noise == 0.7
+    assert normal.model.backend.fake_balanced_gate is False
+
+
+def test_benchmark_warmup_steps_leave_the_run_unchanged(canonical_yaml: Path) -> None:
+    """warmup_steps is for Core Models' averages; the benchmark run is the same with or without it."""
+    without = parse_args_and_load_config(str(canonical_yaml), argv=["--benchmark"]).to_yaml_dict()
+    data = yaml.safe_load(canonical_yaml.read_text())
+    data["ci"]["perf_testing"]["warmup_steps"] = 10
+    canonical_yaml.write_text(yaml.safe_dump(data))
+    with_warmup = parse_args_and_load_config(str(canonical_yaml), argv=["--benchmark"]).to_yaml_dict()
+    assert with_warmup["ci"]["perf_testing"].pop("warmup_steps") == 10
+    assert with_warmup == without
+
+
+def test_linter_step_budget_matches_benchmark_default(canonical_yaml: Path) -> None:
+    """The linter bounds warmup_steps by the number of steps that --benchmark runs."""
+    cfg = parse_args_and_load_config(str(canonical_yaml), argv=["--benchmark"])
+    assert cfg.step_scheduler.max_steps == PERF_TESTING_STEPS
+
+
 @pytest.mark.parametrize("flag_first", [True, False])
 def test_explicit_cli_settings_win_over_benchmark_defaults(canonical_yaml: Path, flag_first: bool) -> None:
     """Explicit budgets and metadata overrides work regardless of flag order."""
@@ -123,6 +157,10 @@ def test_explicit_cli_settings_win_over_benchmark_defaults(canonical_yaml: Path,
         "true",
         "--model.backend.benchmark_static_routing",
         "false",
+        "--ci.perf_testing.fake_gate_noise",
+        "0.5",
+        "--model.backend.fake_gate_noise",
+        "0.25",
     ]
     argv = ["--benchmark", *overrides] if flag_first else [*overrides, "--benchmark"]
     cfg = parse_args_and_load_config(str(canonical_yaml), argv=argv)
@@ -132,6 +170,7 @@ def test_explicit_cli_settings_win_over_benchmark_defaults(canonical_yaml: Path,
     assert cfg.step_scheduler.val_every_steps == 10
     assert cfg.model.backend.fake_balanced_gate is False
     assert cfg.model.backend.benchmark_static_routing is False
+    assert cfg.model.backend.fake_gate_noise == 0.25
 
 
 def test_normal_launch_retains_training_settings(canonical_yaml: Path) -> None:
@@ -149,6 +188,15 @@ def test_normal_launch_retains_training_settings(canonical_yaml: Path) -> None:
         ({"fake_balanced_gate": None}, "fake_balanced_gate must be a boolean"),
         ({"fake_balanced_gate": "invalid"}, "fake_balanced_gate must be a boolean"),
         ({"benchmark_static_routing": 1}, "benchmark_static_routing must be a boolean"),
+        ({"fake_gate_noise": 1.5}, "fake_gate_noise must be a number from 0 to 1"),
+        ({"fake_gate_noise": -0.1}, "fake_gate_noise must be a number from 0 to 1"),
+        ({"fake_gate_noise": True}, "fake_gate_noise must be a number from 0 to 1"),
+        ({"fake_gate_noise": None}, "fake_gate_noise must be a number from 0 to 1"),
+        ({"fake_gate_noise": "high"}, "fake_gate_noise must be a number from 0 to 1"),
+        ({"warmup_steps": -1}, "warmup_steps must be a non-negative integer"),
+        ({"warmup_steps": 2.5}, "warmup_steps must be a non-negative integer"),
+        ({"warmup_steps": True}, "warmup_steps must be a non-negative integer"),
+        ({"warmup_steps": None}, "warmup_steps must be a non-negative integer"),
         ({"overrides": {"dataset": "synthetic"}}, "unsupported settings"),
     ],
 )
