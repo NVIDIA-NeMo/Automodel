@@ -287,7 +287,6 @@ jobs:
       )
       && !cancelled()
     runs-on: ${{ startsWith(matrix.runner, 'ephe-v2-') && format('{0}-a{1}', matrix.runner, github.run_attempt) || matrix.runner }}
-    environment: ${{ contains(matrix.registry, 'azure') && 'nemo-ci' || '' }}
     steps:
       - name: Get PR info
         id: get-pr-info
