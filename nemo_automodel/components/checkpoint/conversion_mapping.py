@@ -85,8 +85,14 @@ MODELS_REQUIRING_TENSOR_MERGING = {
     "nemotron_h",
 }
 
+# Model types that also cover models with nothing to merge (dense configs, remote-code classes with one
+# module per expert). For these, merging applies only to a model that holds one of these grouped parameters.
+_GROUPED_EXPERT_PARAMETER_SUFFIXES: dict[str, tuple[str, ...]] = {
+    "nemotron_h": ("mixer.experts.up_proj", "mixer.experts.down_proj"),
+}
 
-def requires_tensor_merging(model_type: str) -> bool:
+
+def requires_tensor_merging(model_type: str, model: "nn.Module | None" = None) -> bool:
     """
     Check if a model type requires tensor merging during checkpoint loading.
 
@@ -96,11 +102,24 @@ def requires_tensor_merging(model_type: str) -> bool:
 
     Args:
         model_type: The model type string from config.model_type
+        model: Optional model instance. For a model type in ``_GROUPED_EXPERT_PARAMETER_SUFFIXES``,
+            merging is required only when the model holds one of the listed grouped parameters.
+            The answer comes from the whole model's key list (``_pre_shard_hf_state_dict_keys``,
+            which every rank and pipeline stage carries), or from the model's parameter names
+            before that list exists, so that every rank and stage of one model agrees.
 
     Returns:
         True if the model type requires tensor merging during loading.
     """
-    return model_type in MODELS_REQUIRING_TENSOR_MERGING
+    if model_type not in MODELS_REQUIRING_TENSOR_MERGING:
+        return False
+    grouped_suffixes = _GROUPED_EXPERT_PARAMETER_SUFFIXES.get(model_type)
+    if grouped_suffixes is None or model is None:
+        return True
+    keys = getattr(model, "_pre_shard_hf_state_dict_keys", None)
+    if keys is None:
+        keys = (name for name, _ in model.named_parameters())
+    return any(key.endswith(grouped_suffixes) for key in keys)
 
 
 def get_checkpoint_conversion_mapping(model_type: str) -> list | None:
