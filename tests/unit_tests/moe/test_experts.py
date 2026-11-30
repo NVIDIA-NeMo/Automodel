@@ -2593,9 +2593,14 @@ def test_te_rejects_the_hybridep_capacity_factor_without_grouped_tensor(moe_conf
         GroupedExpertsTE(moe_config, backend=backend, dispatcher_backend="hybridep")
 
 
-@pytest.mark.parametrize("fp8", [False, True])
-def test_te_passes_the_capacity_factor_to_the_hybridep_manager(moe_config, fake_native_te, monkeypatch, fp8):
-    """With te_grouped_tensor the capacity factor reaches the HybridEP manager, with 128-row expert padding under FP8."""
+@pytest.mark.parametrize(
+    "quantization",
+    [{}, {"te_fp8": {"recipe": "mxfp8"}}, {"te_nvfp4": {}}],
+    ids=["bf16", "te_fp8", "te_nvfp4"],
+)
+def test_te_passes_the_capacity_factor_to_the_hybridep_manager(moe_config, fake_native_te, monkeypatch, quantization):
+    """With te_grouped_tensor the capacity factor reaches the HybridEP manager, with 128-row expert padding under
+    FP8 or NVFP4."""
     import nemo_automodel.components.moe.megatron.token_dispatcher as token_dispatcher
     from nemo_automodel.components.moe.experts import GroupedExpertsTE
 
@@ -2610,7 +2615,7 @@ def test_te_passes_the_capacity_factor_to_the_hybridep_manager(moe_config, fake_
         dispatcher="hybridep",
         te_grouped_tensor=True,
         dispatcher_capacity_factor=1.5,
-        te_fp8={"recipe": "mxfp8"} if fp8 else None,
+        **quantization,
     )
     experts = GroupedExpertsTE(moe_config, backend=backend, dispatcher_backend="hybridep")
     group = Mock()
@@ -2624,7 +2629,7 @@ def test_te_passes_the_capacity_factor_to_the_hybridep_manager(moe_config, fake_
 
     manager = experts.token_dispatcher._comm_manager
     assert manager.hybridep_capacity_factor == 1.5
-    assert manager.pad_multiple == (128 if fp8 else None)
+    assert manager.pad_multiple == (128 if quantization else None)
 
 
 def test_te_native_recipe_validation_and_padding(moe_config, fake_native_te):

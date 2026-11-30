@@ -2014,7 +2014,8 @@ class GroupedExpertsTE(nn.Module):
                 (cache the per-microbatch split list under forced-balanced routing),
                 ``te_grouped_tensor`` (prefer TE native grouped-tensor GEMMs),
                 ``dispatcher_equal_token_counts`` and ``dispatcher_capacity_factor`` (passed to the
-                HybridEP dispatcher) and ``te_fp8`` (HybridEP then pads each expert's rows in capacity mode).
+                HybridEP dispatcher) and ``te_fp8`` or ``te_nvfp4`` (HybridEP then pads each expert's rows in
+                capacity mode).
             dispatcher_backend: Backend for the flex token dispatcher ("deepep" or "hybridep").
             dispatcher_num_sms: Number of SMs to use for the dispatcher backend.
             dispatcher_share_token_dispatcher: Whether to share a flex dispatcher communication manager across layers.
@@ -2096,11 +2097,13 @@ class GroupedExpertsTE(nn.Module):
                 "dispatcher_capacity_factor is not supported for experts with expert_bias=True; "
                 "the down-projection bias correction of GroupedExpertsTE reads the split sizes on the host"
             )
-        # Under FP8 the capacity buffer's expert segments come out of HybridEP's permute already padded to the
-        # strictest TE grouped-GEMM alignment (zero rows, padded counts), so no padding copy is needed.
+        # Under FP8 or NVFP4 the capacity buffer's expert segments come out of HybridEP's permute already padded to
+        # the strictest TE grouped-GEMM alignment (zero rows, padded counts), so no padding copy is needed.
         self.dispatch_pad_multiple = (
             _TE_GROUPED_SEGMENT_ROWS
-            if self.dispatcher_capacity_factor is not None and backend is not None and backend.te_fp8 is not None
+            if self.dispatcher_capacity_factor is not None
+            and backend is not None
+            and backend.te_quantization is not None
             else None
         )
         self.dispatcher_hybridep_max_tokens_per_rank = (
@@ -2660,9 +2663,9 @@ class GroupedExpertsTE(nn.Module):
         ``tokens_per_expert.sum()`` are routed tokens, and keeps the counts on the device. The host-split path
         would read them with ``tolist()`` and drain the compute stream in every MoE layer. Here TE's
         grouped-tensor GEMMs take the split sizes as a CUDA int64 tensor. A quantized recipe needs every expert
-        segment aligned: HybridEP already pads the segments (``dispatch_pad_multiple``) whenever FP8 is
-        configured; otherwise the Triton expert padding (``expert_padding``) aligns them, reading the counts on
-        the device as well. No GEMM reads the rows past the routed total, and the HybridEP combine ignores them.
+        segment aligned: HybridEP already pads the segments (``dispatch_pad_multiple``) whenever ``te_fp8`` or
+        ``te_nvfp4`` is configured; otherwise the Triton expert padding (``expert_padding``) aligns them, reading
+        the counts on the device as well. No GEMM reads the rows past the routed total, and the HybridEP combine ignores them.
 
         Args:
             hidden: ``[capacity, expert_dim]`` dispatched rows grouped by local expert, in ``compute_dtype``.

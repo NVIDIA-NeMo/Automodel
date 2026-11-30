@@ -676,8 +676,8 @@ class BackendConfig:
             the combination). ``GroupedExpertsTE``, which HybridEP uses for every ``experts`` value
             other than ``torch_mm``, ``gmm`` and ``torch_mm_mxfp8``, accepts the factor only with
             ``te_grouped_tensor=True``: its grouped-tensor GEMMs then read the per-expert split sizes
-            on the device (no ``tolist()``), and HybridEP pads each expert's rows for the ``te_fp8``
-            recipe.
+            on the device (no ``tolist()``), and HybridEP pads each expert's rows for the ``te_fp8`` or
+            ``te_nvfp4`` recipe.
         dispatcher_equal_token_counts: HybridEP only. Declare that every EP rank dispatches the
             same row count, so the per-dispatch EP-group max all-reduce (and its host sync)
             that derives the pad size is skipped and the count is only aligned. Default False;
