@@ -84,6 +84,7 @@ jobs:
       || needs.pre-flight.outputs.is_deployment_workflow == 'true')
     container:
       image: ${{ needs.setup-install-image.outputs.cuda_image }}
+    environment: nemo-ci
     strategy:
       fail-fast: false
       matrix:
@@ -159,6 +160,7 @@ jobs:
     name: Build CUDA wheelhouse - Python${{ matrix.python-version }} - AMD64/Linux - NGC CUDA
     container:
       image: ${{ needs.setup-install-image.outputs.cuda_image }}
+    environment: nemo-ci
     needs: [pre-flight, setup-install-image]
     if: |
       !(needs.pre-flight.outputs.docs_only == 'true'
@@ -252,6 +254,7 @@ jobs:
     name: Pip - Python${{ matrix.python-version }}${{ matrix.extra-groups != '' && format('[{0}]', matrix.extra-groups) || '' }} - AMD64/Linux - NGC CUDA
     container:
       image: ${{ needs.setup-install-image.outputs.cuda_image }}
+    environment: nemo-ci
     needs: [pre-flight, setup-install-image, cuda-wheelhouse]
     if: |
       !(needs.pre-flight.outputs.docs_only == 'true'
@@ -348,6 +351,7 @@ jobs:
     if: |
       !(needs.pre-flight.outputs.docs_only == 'true'
       || needs.pre-flight.outputs.is_deployment_workflow == 'true')
+    environment: nemo-ci
     strategy:
       fail-fast: false
       matrix:

@@ -43,8 +43,7 @@ inputs:
     required: false
     default: ""
   PAT:
-    description: "Deprecated legacy input"
-    deprecationMessage: "Remove the PAT input. Tests use the supplied container image."
+    description: "Deprecated token input"
     required: false
   container-image:
     description: "Container image to use for test"
