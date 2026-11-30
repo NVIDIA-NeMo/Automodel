@@ -36,7 +36,7 @@ case "$(uname -m)" in
     *) echo "Unsupported architecture: $(uname -m)" >&2; exit 1 ;;
 esac
 
-multiarch=$(dpkg-architecture -qDEB_HOST_MULTIARCH)
+multiarch=$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null)
 lib_dir=/usr/lib/${multiarch}
 include_dir=/usr/include/${multiarch}
 if [ ! -e "${lib_dir}/libcudnn.so.9" ]; then
@@ -83,13 +83,20 @@ done
 ldconfig
 
 # The dpkg database still lists the replaced packages; hold them so apt does not reinstall the old version.
-dpkg-query -W -f='${Package} ${Status}\n' 'libcudnn9*' 2>/dev/null |
-    awk '$NF == "installed" { print $1 }' | xargs -r apt-mark hold >/dev/null
-
-if ldconfig -p | grep -F libcudnn | grep -v -F "=> ${lib_dir}/"; then
-    echo "cuDNN libraries outside ${lib_dir} remain on the loader path" >&2
-    exit 1
+mapfile -t cudnn_packages < <(dpkg-query -W -f='${Package} ${Status}\n' 'libcudnn9*' 2>/dev/null |
+    awk '$NF == "installed" { print $1 }')
+if [ "${#cudnn_packages[@]}" -gt 0 ]; then
+    apt-mark hold "${cudnn_packages[@]}" >/dev/null
 fi
+
+# Compare resolved directories: with a merged /usr, ldconfig reports /lib/<multiarch> for the same files.
+real_lib_dir=$(readlink -f "${lib_dir}")
+for path in $(ldconfig -p | awk '/libcudnn/ { print $NF }'); do
+    if [ "$(readlink -f "$(dirname "${path}")")" != "${real_lib_dir}" ]; then
+        echo "cuDNN library outside ${lib_dir} on the loader path: ${path}" >&2
+        exit 1
+    fi
+done
 for link in "${lib_dir}"/libcudnn*.so.9; do
     expected="${lib_dir}/$(basename "${link}" .so.9).so.${cudnn_version}"
     if [ "$(readlink -f "${link}")" != "${expected}" ]; then
