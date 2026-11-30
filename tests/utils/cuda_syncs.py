@@ -38,7 +38,10 @@ def _profiled_sync_calls(fn: Callable[[], object]) -> list[str]:
         with record_function(_WINDOW):
             fn()
     events = profiler.events()
-    (window,) = [event for event in events if event.name == _WINDOW]
+    # record_function also adds a GPU-side annotation of the same name; the window is the host-side range.
+    (window,) = [
+        event for event in events if event.name == _WINDOW and event.device_type == torch.autograd.DeviceType.CPU
+    ]
     return [
         name
         for event in sorted(events, key=lambda event: event.time_range.start)

@@ -224,12 +224,6 @@ class TestHybridEPRuntimeInitialization:
         """
         initializer = HybridEPPipelineRuntimeInitializer(hybrid_ep_manager, 16, torch.bfloat16)
         monkeypatch.setattr(hybrid_ep_manager, "equal_token_counts", True)
-        monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
-        monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 2)
-        reduce_calls = []
-        monkeypatch.setattr(
-            torch.distributed, "all_reduce", lambda tensor, op=None, group=None: reduce_calls.append(op)
-        )
         initialize_calls = []
         monkeypatch.setattr(
             hybrid_ep_manager,
@@ -237,10 +231,20 @@ class TestHybridEPRuntimeInitialization:
             lambda **kwargs: initialize_calls.append(kwargs["num_tokens"]),
         )
         fused_a2a.reset_hybrid_ep_buffer()
+        reduce_calls = []
 
         def prepare_three_steps() -> None:
-            for num_tokens in (513, 513, 1100):
-                initializer.prepare(num_tokens=num_tokens, device=torch.device(device))
+            # Fake a two-rank EP group only around prepare(): torch.profiler queries torch.distributed when it starts.
+            with monkeypatch.context() as fake_group:
+                fake_group.setattr(torch.distributed, "is_initialized", lambda: True)
+                fake_group.setattr(torch.distributed, "get_world_size", lambda group=None: 2)
+                fake_group.setattr(
+                    torch.distributed,
+                    "all_reduce",
+                    lambda tensor, op=None, group=None: reduce_calls.append("all_reduce"),
+                )
+                for num_tokens in (513, 513, 1100):
+                    initializer.prepare(num_tokens=num_tokens, device=torch.device(device))
 
         if device == "cuda":
             assert cuda_host_syncs(prepare_three_steps) == []
