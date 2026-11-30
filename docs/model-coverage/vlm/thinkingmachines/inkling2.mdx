@@ -266,13 +266,37 @@ uv run python -m nemo_automodel.components.models.inkling2.quantized_export \
 The output has the released tensor names, dtypes, shapes, and shards. The
 `config.json`, `hf_quant_config.json`, `mtp.safetensors`, tokenizer files
 (`tiktoken/` included), and other files are copied from the release. Experts
-that training left unchanged keep their released bytes. Changed experts are
-quantized again with round-to-nearest, the rule the release declares, and the
-other tensors are cast to their released dtype. A text-only save takes the
-vision tower from the release. The export builds and writes one output shard at
-a time. It takes the consolidated save of a full fine-tune; a LoRA run saves
-only the adapter, which is not an input to the export. Use it for serving only,
-and resume training from the floating-point checkpoint.
+that training left unchanged keep their released bytes. Each changed expert is
+written in whichever encoding decodes closest to its trained weights: its
+released bytes, or its trained weights quantized again with round-to-nearest,
+the rule the release declares (for NVFP4, under the released `amax` or a
+recomputed one). The other tensors are cast to their released dtype. A
+text-only save takes the vision tower from the release. The export builds and
+writes one output shard at a time. It takes the consolidated save of a full
+fine-tune; a LoRA run saves only the adapter, which is not an input to the
+export. Use it for serving only, and resume training from the floating-point
+checkpoint.
+
+Expert updates smaller than half a quantization step do not reach the export.
+Training starts from the released experts, so every expert weight starts on its
+quantization grid, and round-to-nearest gives back the released code unless
+training moved the weight by more than half a step. A short run at a small
+learning rate, such as the full fine-tuning recipes on this page (5e-6 for 50 or
+100 steps), may leave most or all experts that way. Their export serves the
+released experts next to attention, router, and other weights that were trained
+along with expert updates the export drops. The tool prints how many changed
+experts kept their released bytes (`rounded_to_release_experts`, also logged as
+a warning) and how many it wrote with new codes or scales
+(`requantized_experts`). If you plan to serve the export and most changed
+experts kept their released bytes, train with the routed experts frozen, so the
+other weights are trained against the experts the export serves:
+
+```yaml
+freeze_config:
+  freeze_vision_tower: true
+  freeze_modules:
+  - glob: "*.mlp.experts"
+```
 
 ## Packed Context Parallelism
 
