@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import faulthandler
+import logging
 import types
 from pathlib import Path
 from unittest.mock import Mock
@@ -1420,20 +1421,37 @@ class TestAutoPipelinePerEdgeP2P:
         ap.build(model, loss_fn=lambda logits, targets: torch.tensor(0.0))
         return seen
 
-    def test_enabled_stages_are_built_with_per_edge_p2p_and_option_is_restored(self, monkeypatch):
+    def test_default_builds_stages_with_per_edge_p2p_and_restores_option(self, monkeypatch):
         fake_config = _install_fake_dist_config(monkeypatch)
 
-        seen = self._build(monkeypatch, fake_config, pp_p2p_per_edge=True)
+        seen = self._build(monkeypatch, fake_config)
 
         assert seen == [True]
         assert fake_config.pipeline_per_edge_p2p is False
 
-    def test_disabled_does_not_touch_torch_distributed_config(self, monkeypatch):
+    def test_disabled_builds_stages_without_per_edge_p2p(self, monkeypatch):
+        fake_config = _install_fake_dist_config(monkeypatch)
+
+        seen = self._build(monkeypatch, fake_config, pp_p2p_per_edge=False)
+
+        assert seen == [False]
+
+    @pytest.mark.parametrize("missing", ["module", "option"])
+    def test_build_without_the_option_keeps_default_communicators(self, monkeypatch, caplog, missing):
         import sys
 
-        # A None entry makes any import of the module raise ImportError, as on PyTorch builds without it.
-        monkeypatch.setitem(sys.modules, "torch.distributed.config", None)
+        if missing == "module":
+            # A None entry makes any import of the module raise ImportError, as on PyTorch 2.10.
+            monkeypatch.setitem(sys.modules, "torch.distributed.config", None)
+        else:
+            # The module exists but predates the per-edge option; patching it would raise.
+            fake = types.ModuleType("torch.distributed.config")
+            fake.patch = Mock(side_effect=AssertionError("patched an option this build does not have"))
+            monkeypatch.setitem(sys.modules, "torch.distributed.config", fake)
+            monkeypatch.setattr(torch.distributed, "config", fake, raising=False)
 
-        seen = self._build(monkeypatch, None)
+        with caplog.at_level(logging.INFO, logger=autopipeline_module.__name__):
+            seen = self._build(monkeypatch, None)
 
         assert seen == [None]
+        assert "has no torch.distributed.config.pipeline_per_edge_p2p" in caplog.text

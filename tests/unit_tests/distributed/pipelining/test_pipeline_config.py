@@ -44,8 +44,8 @@ class TestPipelineConfigPpSeqLen:
 
 
 class TestPipelineConfigP2PPerEdge:
-    def test_per_edge_p2p_is_off_by_default(self):
-        assert PipelineConfig().pp_p2p_per_edge is False
+    def test_per_edge_p2p_is_on_by_default(self):
+        assert PipelineConfig().pp_p2p_per_edge is True
 
-    def test_per_edge_p2p_set_via_constructor(self):
-        assert PipelineConfig(pp_p2p_per_edge=True).pp_p2p_per_edge is True
+    def test_per_edge_p2p_can_be_disabled(self):
+        assert PipelineConfig(pp_p2p_per_edge=False).pp_p2p_per_edge is False

@@ -100,8 +100,9 @@ class PipelineConfig:
             are built. Otherwise every stage send and receive shares the
             pipeline process group's communicator, so the traffic to the
             previous and the next stage is serialized. The option is set only
-            while the stages are constructed. Requires a PyTorch build that has
-            it (the 26.11 base image does). Defaults to False.
+            while the stages are constructed. On a PyTorch build without the
+            option (the 26.11 base image has it), the stages keep PyTorch's
+            default communicators. Defaults to True.
     """
 
     pp_schedule: str | None = "1f1b"
@@ -120,7 +121,7 @@ class PipelineConfig:
     pp_seq_len: int | None = None
     pp_recv_buffer_pool: bool = False
     pp_recv_buffer_pool_slack: int = 2
-    pp_p2p_per_edge: bool = False
+    pp_p2p_per_edge: bool = True
 
     def __post_init__(self) -> None:
         """Validate the recv-buffer-pool knobs."""

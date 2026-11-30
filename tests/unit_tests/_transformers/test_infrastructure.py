@@ -1437,7 +1437,8 @@ def test_checkpoint_load_order_includes_cp_sharding(dp_shard_size: int, cp_size:
     assert [event[0] for event in events.mock_calls] == expected
 
 
-def test_instantiate_pipeline_forwards_per_edge_p2p():
+@pytest.mark.parametrize(("config_kwargs", "expected"), [({}, True), ({"pp_p2p_per_edge": False}, False)])
+def test_instantiate_pipeline_forwards_per_edge_p2p(config_kwargs, expected):
     from nemo_automodel._transformers.infrastructure import _instantiate_pipeline
     from nemo_automodel.components.distributed.pipelining.config import PipelineConfig
 
@@ -1449,6 +1450,6 @@ def test_instantiate_pipeline_forwards_per_edge_p2p():
         pipeline_axis_kwargs=lambda: {"pp_axis_name": "pp"},
     )
 
-    pipeline = _instantiate_pipeline(PipelineConfig(pp_p2p_per_edge=True), mesh, device=torch.device("cpu"))
+    pipeline = _instantiate_pipeline(PipelineConfig(**config_kwargs), mesh, device=torch.device("cpu"))
 
-    assert pipeline.pp_p2p_per_edge is True
+    assert pipeline.pp_p2p_per_edge is expected

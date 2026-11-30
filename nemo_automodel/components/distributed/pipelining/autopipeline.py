@@ -38,6 +38,7 @@ from nemo_automodel.components.distributed.pipelining.runtime import (
     PipelineRuntimeInitializer,
     collect_pipeline_runtime_initializers,
 )
+from nemo_automodel.shared.import_utils import safe_import_from
 
 logger = logging.getLogger(__name__)
 
@@ -50,17 +51,25 @@ def per_edge_p2p_context(enabled: bool) -> AbstractContextManager:
     preconnects it before the first step. Without it, PyTorch 2.15 sends every stage's activations and
     gradients through the pipeline process group's single communicator, so the traffic to the previous
     and the next stage is serialized and an interleaved 1F1B step loses the overlap it had under
-    PyTorch 2.14. The option is patched only for the duration of the context, and
-    ``torch.distributed.config`` is imported only when the option is requested because older PyTorch
-    builds do not have it.
+    PyTorch 2.14. The option is patched only for the duration of the context. Older PyTorch builds
+    lack the option, and some lack ``torch.distributed.config`` entirely. On those builds the stages
+    keep PyTorch's default communicators.
 
     Args:
         enabled: Whether stages constructed inside the context use per-edge communicators.
 
     Returns:
-        A context manager that patches the option, or a no-op context when ``enabled`` is False.
+        A context manager that patches the option, or a no-op context when ``enabled`` is False or
+        the PyTorch build does not have the option.
     """
     if not enabled:
+        return nullcontext()
+    has_option, _ = safe_import_from("torch.distributed.config", "pipeline_per_edge_p2p")
+    if not has_option:
+        logger.info(
+            "pp_p2p_per_edge: this PyTorch build has no torch.distributed.config.pipeline_per_edge_p2p; "
+            "pipeline stages use PyTorch's default P2P communicators"
+        )
         return nullcontext()
     import torch.distributed.config as dist_config
 
@@ -116,7 +125,7 @@ class AutoPipeline:
         pp_recv_buffer_pool: bool = False,
         pp_recv_buffer_pool_slack: int = 2,
         # One communicator per directed pipeline rank edge (see per_edge_p2p_context)
-        pp_p2p_per_edge: bool = False,
+        pp_p2p_per_edge: bool = True,
     ):
         # Validation
         if pp_schedule_csv is None and pp_schedule is None:
