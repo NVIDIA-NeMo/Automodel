@@ -29,12 +29,12 @@ from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 logger = logging.getLogger(__name__)
 
 
-class MockTokens:
-    """The mock data of a :class:`MockableDataset`: samples of token ids that walk a vocabulary in order.
+class MockSamples:
+    """The token ids of the samples of a mock :class:`MockableDataset`, which walk a vocabulary in order.
 
-    The walk is ``k, k + 1, k + 2, ...`` over the vocabulary, wrapping around at its end. Sample ``i`` is the
+    The walk is ``k, k + 1, k + 2, ...`` over the vocabulary, wrapping around at its end. ``samples[i]`` is the
     ``length`` ids that follow the first ``i * length`` ids of the walk, so reading a sample costs one slice and no
-    random numbers.
+    random numbers. ``len(samples)`` is the number of samples of a map-style dataset.
     """
 
     def __init__(
@@ -66,8 +66,8 @@ class MockTokens:
             raise TypeError("an endless stream of mock samples has no length")
         return self.num_samples
 
-    def sample(self, index: int) -> np.ndarray:
-        """Return the int64 ids of sample ``index``, as a read-only view."""
+    def __getitem__(self, index: int) -> np.ndarray:
+        """Return the int64 token ids of sample ``index``, as a read-only view."""
         start = index * self.length % self._period
         return self._walk[start : start + self.length]
 
@@ -80,10 +80,11 @@ def _skipped_by_mock(init: Callable[..., None]) -> Callable[..., None]:
     """Wrap a :class:`MockableDataset` subclass's ``__init__`` so that its ``mock`` knob skips it."""
 
     @functools.wraps(init)
-    def __init__(self: MockableDataset, *args: Any, mock: MockTokens | None = None, **kwargs: Any) -> None:
+    def __init__(self: MockableDataset, *args: Any, mock: MockSamples | None = None, **kwargs: Any) -> None:
         if mock is not None and type(self).can_mock():
             # The subclass's __init__ only prepares the data, which a mock never reads.
-            self.mock = mock
+            self.is_mock = True
+            self.mock_samples = mock
             return
         if mock is not None:
             logger.warning("%s cannot serve mock data, so it loads its data", type(self).__name__)
@@ -97,10 +98,9 @@ def _replaced_by_mock(method: Callable[..., Any], mock_name: str) -> Callable[..
 
     @functools.wraps(method)
     def data_method(self: MockableDataset, *args: Any, **kwargs: Any) -> Any:
-        mock = self.mock
-        if mock is None:
-            return method(self, *args, **kwargs)
-        return getattr(self, mock_name)(mock, *args, **kwargs)
+        if self.is_mock:
+            return getattr(self, mock_name)(*args, **kwargs)
+        return method(self, *args, **kwargs)
 
     return data_method
 
@@ -108,15 +108,17 @@ def _replaced_by_mock(method: Callable[..., Any], mock_name: str) -> Callable[..
 class MockableDataset(Dataset):
     """Base of datasets that can serve mock token ids instead of reading their data.
 
-    Every subclass's constructor takes a ``mock`` knob. Given :class:`MockTokens`, the subclass's own ``__init__``
+    Every subclass's constructor takes a ``mock`` knob. Given :class:`MockSamples`, the subclass's own ``__init__``
     does not run, and its ``__getitem__``, ``__iter__`` and ``__len__`` run :meth:`mock_getitem`,
-    :meth:`mock_iter` and :meth:`mock_len` instead, which get the mock tokens and make the dataset's samples from
-    them. A subclass implements the mock methods its data methods need. One that implements none of them loads
-    its data even when a mock is asked for, and warns that it does.
+    :meth:`mock_iter` and :meth:`mock_len` instead, which make the dataset's samples from :attr:`mock_samples`.
+    A subclass implements the mock methods its data methods need. One that implements none of them loads its data
+    even when a mock is asked for, and warns that it does.
     """
 
-    mock: MockTokens | None = None
-    """The mock data served instead of the dataset's data; None while the dataset serves its data."""
+    is_mock: bool = False
+    """Whether the dataset serves :attr:`mock_samples` instead of its data."""
+    mock_samples: MockSamples
+    """The token ids of the mock samples, set when the dataset is built with ``mock``."""
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         """Make the ``mock`` knob skip the subclass's ``__init__`` and replace its data methods."""
@@ -133,15 +135,15 @@ class MockableDataset(Dataset):
         """Whether this dataset makes mock samples, that is, implements :meth:`mock_getitem` or :meth:`mock_iter`."""
         return cls.mock_getitem is not MockableDataset.mock_getitem or cls.mock_iter is not MockableDataset.mock_iter
 
-    def mock_getitem(self, mock: MockTokens, index: int) -> object:
-        """Return mock sample ``index``, made of ``mock.sample(index)``, in place of ``__getitem__``."""
+    def mock_getitem(self, idx: int) -> object:
+        """Return mock sample ``idx``, made of ``self.mock_samples[idx]``, in place of ``__getitem__``."""
         raise NotImplementedError(f"{type(self).__name__} has no mock_getitem")
 
-    def mock_iter(self, mock: MockTokens) -> Iterator[object]:
+    def mock_iter(self) -> Iterator[object]:
         """Yield the mock samples in place of ``__iter__``."""
         raise NotImplementedError(f"{type(self).__name__} has no mock_iter")
 
-    def mock_len(self, mock: MockTokens) -> int:
+    def mock_len(self) -> int:
         """Return the number of mock samples in place of ``__len__``."""
         raise NotImplementedError(f"{type(self).__name__} has no mock_len")
 
@@ -152,8 +154,8 @@ class MockableDatasetConfig:
 
     Subclassing it gives a dataset config the ``mock`` switch. With ``mock: true`` the dataset keeps what its config
     describes (sequence length, sample fields and dtypes, number of samples, ...) but takes its token ids from
-    :class:`MockTokens` instead of its files, so a recipe runs without its data and without preprocessing, for
-    example to benchmark it. Each subclass's ``build`` hands :meth:`mock_tokens` to its :class:`MockableDataset`.
+    :class:`MockSamples` instead of its files, so a recipe runs without its data and without preprocessing, for
+    example to benchmark it. Each subclass's ``build`` hands :meth:`mock_samples` to its :class:`MockableDataset`.
     """
 
     mock: bool = False
@@ -161,10 +163,10 @@ class MockableDatasetConfig:
     mock_vocab_size: int | None = None
     """Mock token ids are below this; defaults to the tokenizer's vocabulary size."""
 
-    def mock_tokens(
+    def mock_samples(
         self, tokenizer: PreTrainedTokenizerBase | None, length: int, num_samples: int | None = None
-    ) -> MockTokens | None:
-        """Return the mock data when ``mock`` is set, and None otherwise.
+    ) -> MockSamples | None:
+        """Return the mock samples when ``mock`` is set, and None otherwise.
 
         Its token ids walk the vocabulary without its special tokens, which keeps padding and document boundaries
         out of the mock samples, so every position is trained on.
@@ -184,6 +186,6 @@ class MockableDatasetConfig:
                 raise ValueError(
                     "mock data needs a vocabulary size: set the dataset's mock_vocab_size or give the recipe a tokenizer"
                 )
-            return MockTokens(self.mock_vocab_size, length, num_samples=num_samples)
+            return MockSamples(self.mock_vocab_size, length, num_samples=num_samples)
         vocab_size = tokenizer.vocab_size if self.mock_vocab_size is None else self.mock_vocab_size
-        return MockTokens(vocab_size, length, tokenizer.all_special_ids, num_samples)
+        return MockSamples(vocab_size, length, tokenizer.all_special_ids, num_samples)

@@ -107,8 +107,9 @@ class MegatronPretrainingConfig(MockableDatasetConfig):
             Requested Megatron dataset split, of mock token ids when ``mock`` is set.
         """
         if self.mock:
-            mock = self.mock_tokens(tokenizer, self.seq_length + 1, self._mock_num_samples(training_schedule))
-            return GPTDataset(mock=mock)
+            return GPTDataset(
+                mock=self.mock_samples(tokenizer, self.seq_length + 1, self._mock_num_samples(training_schedule))
+            )
         mp = MegatronPretraining(
             paths=self.paths,
             seq_length=self.seq_length,

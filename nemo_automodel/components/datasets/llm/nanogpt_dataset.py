@@ -68,7 +68,7 @@ import torch
 from torch.utils.data import IterableDataset, get_worker_info
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
-from nemo_automodel.components.datasets.mockable import MockableDataset, MockableDatasetConfig, MockTokens
+from nemo_automodel.components.datasets.mockable import MockableDataset, MockableDatasetConfig
 
 __all__ = ["NanogptDataset", "load_bin_shard"]
 
@@ -296,7 +296,7 @@ class NanogptDatasetConfig(MockableDatasetConfig):
             bos_token=self.bos_token,
             shuffle_files=self.shuffle_files,
             align_to_bos=self.align_to_bos,
-            mock=self.mock_tokens(tokenizer, self.seq_len + 1),
+            mock=self.mock_samples(tokenizer, self.seq_len + 1),
         )
 
 
@@ -503,7 +503,7 @@ class NanogptDataset(MockableDataset, IterableDataset):
 
         yield from self._get_file_iterator(worker_files, rng, split_single_file, file_start_pos, file_end_pos)
 
-    def mock_iter(self, mock: MockTokens) -> Iterator[dict]:
+    def mock_iter(self) -> Iterator[dict]:
         """
         Iterate over mock samples without end, in place of the shards' samples.
 
@@ -514,7 +514,7 @@ class NanogptDataset(MockableDataset, IterableDataset):
         """
         worker_id, num_workers = _get_worker_id_and_total_workers(get_worker_info())
         for index in itertools.count(worker_id, num_workers):
-            ids = mock.sample(index)
+            ids = self.mock_samples[index]
             yield dict(input_ids=ids[:-1].tolist(), labels=ids[1:].tolist())
 
     def __len__(self) -> int:  # type: ignore[override]

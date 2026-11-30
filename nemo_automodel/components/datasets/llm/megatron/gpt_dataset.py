@@ -30,7 +30,7 @@ from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
 from nemo_automodel.components.datasets.llm.formatting_utils import _get_right_trailing_pad_mask
 from nemo_automodel.components.datasets.llm.megatron.indexed_dataset import IndexedDataset, ObjectStorageConfig
-from nemo_automodel.components.datasets.mockable import MockableDataset, MockTokens
+from nemo_automodel.components.datasets.mockable import MockableDataset
 
 # taken and modified from https://github.com/NVIDIA/Megatron-LM/blob/5e798111e60f45e82c336ef7b89d8d793c93208f/megatron/core/datasets/gpt_dataset.py
 logger = logging.getLogger(__name__)
@@ -458,25 +458,23 @@ class GPTDataset(MockableDataset):
                 # "position_ids": position_ids,
             }
 
-    def mock_len(self, mock: MockTokens) -> int:
+    def mock_len(self) -> int:
         """Return the number of mock samples."""
-        return len(mock)
+        return len(self.mock_samples)
 
-    def mock_getitem(self, mock: MockTokens, index: int | None) -> dict[str, torch.Tensor]:
-        """Return mock sample ``index``: the fields of a sample without attention mask, of mock token ids
+    def mock_getitem(self, idx: int | None) -> dict[str, torch.Tensor]:
+        """Return mock sample ``idx``: the fields of a sample without attention mask, of mock token ids
 
         Args:
-            mock (MockTokens): The mock data, sequence_length + 1 token ids per sample
-
-            index (Optional[int]): The index into the dataset, or None for a batch padding sequence
+            idx (Optional[int]): The index into the dataset, or None for a batch padding sequence
 
         Returns:
             dict[str, torch.Tensor]: The sample information wrapped in a dictionary
         """
-        # A writable copy of the read-only walk.
-        text = torch.from_numpy(mock.sample(0 if index is None else index).copy())
+        # A writable copy of the mock token ids, sequence_length + 1 of them.
+        text = torch.from_numpy(self.mock_samples[0 if idx is None else idx].copy())
         # Batch padding sequence so we mask the loss
-        loss_mask = torch.full((len(text) - 1,), 0.0 if index is None else 1.0)
+        loss_mask = torch.full((len(text) - 1,), 0.0 if idx is None else 1.0)
         return {"input_ids": text[:-1], "labels": text[1:], "loss_mask": loss_mask}
 
     def _query_document_sample_shuffle_indices(self, idx: int) -> Tuple[numpy.ndarray, numpy.ndarray]:
