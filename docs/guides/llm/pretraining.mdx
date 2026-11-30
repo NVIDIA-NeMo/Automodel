@@ -429,6 +429,17 @@ If you saved or plan to use the provided configuration at `examples/llm_pretrain
 uv run automodel examples/llm_pretrain/megatron_pretrain_gpt2.yaml --nproc-per-node 2
 ```
 
+### Run Without the Data
+
+To try or benchmark a recipe before you download and preprocess its data, set `mock: true` on its datasets:
+
+```bash
+uv run automodel examples/llm_pretrain/megatron_pretrain_gpt2.yaml --nproc-per-node 2 \
+  --dataset.mock true --validation_dataset.mock true
+```
+
+A mock dataset reads no data files. It keeps the sequence length, sample fields and number of samples of the split it replaces, and draws its token ids at random from the tokenizer's vocabulary, leaving out the special tokens. A split's number of samples comes from `step_scheduler.max_steps` or from `num_train_samples`, `num_val_samples` and `num_test_samples`, since a mock split has no files to make one pass over. When `paths` blends several corpora in an explicit list, each mock sample also names one of them in `dataset_id`, as samples of a real blend do, so `domain_mixture` recipes run too. A run on random tokens measures speed and memory, not learning: its loss does not converge.
+
 ### Sample Output
 
 During training, stepwise logs report loss, memory usage, and tokens per second. The recipe saves checkpoints under the configured `checkpoints/` directory.

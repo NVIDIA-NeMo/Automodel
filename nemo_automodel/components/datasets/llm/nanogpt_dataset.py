@@ -60,13 +60,16 @@ import os
 import random
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator, List, Sequence
+from typing import ClassVar, Iterator, List, Sequence
 
 import numpy as np
 import torch
 from torch.utils.data import IterableDataset, get_worker_info
+from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
-__all__ = ["NanogptDataset", "load_bin_shard"]
+from nemo_automodel.components.datasets.mockable import MockableDatasetConfig, MockTokens
+
+__all__ = ["MockNanogptDataset", "NanogptDataset", "load_bin_shard"]
 
 # Support both legacy fineweb.py format and new nanogpt_data_processor.py format
 MAGIC = 2788_95051  # New format magic number
@@ -260,8 +263,15 @@ def _get_worker_id_and_total_workers(worker: get_worker_info) -> tuple[int, int]
 
 
 @dataclass
-class NanogptDatasetConfig:
-    """Construction-time configuration for :class:`NanogptDataset`."""
+class NanogptDatasetConfig(MockableDatasetConfig):
+    """Construction-time configuration for :class:`NanogptDataset`.
+
+    With ``mock: true`` the dataset is a :class:`MockNanogptDataset`: endless random samples of ``seq_len``
+    tokens, and no shard files read.
+    """
+
+    # Only mock data uses the tokenizer, for its vocabulary.
+    accepts_tokenizer: ClassVar[bool] = True
 
     file_pattern: str | Sequence[str]
     """Glob pattern or explicit list of ``.bin`` shard file paths."""
@@ -274,8 +284,19 @@ class NanogptDatasetConfig:
     align_to_bos: bool = False
     """Ensure every returned slice starts at a ``bos_token`` boundary."""
 
-    def build(self) -> "NanogptDataset":
-        """Build a :class:`NanogptDataset` from this :class:`NanogptDatasetConfig`."""
+    def build(self, *, tokenizer: PreTrainedTokenizerBase | None = None) -> NanogptDataset | MockNanogptDataset:
+        """Build a :class:`NanogptDataset` from this config, or its mock when ``mock`` is set.
+
+        Args:
+            tokenizer: Runtime tokenizer of the recipe; only mock data uses it, for its vocabulary.
+        """
+        if self.mock:
+            return MockNanogptDataset(
+                self.seq_len,
+                self.mock_tokens(tokenizer),
+                bos_token=self.bos_token,
+                align_to_bos=self.align_to_bos,
+            )
         return NanogptDataset(
             file_pattern=self.file_pattern,
             seq_len=self.seq_len,
@@ -491,3 +512,49 @@ class NanogptDataset(IterableDataset):
 
     def __getitem__(self, index: int):
         raise NotImplementedError("__getitem__ is not implemented for NanogptDataset.")
+
+
+class MockNanogptDataset(IterableDataset):
+    """Random-token stand-in for :class:`NanogptDataset`: endless samples of ``seq_len`` tokens, no shard files.
+
+    Its samples have the fields and types of :class:`NanogptDataset` samples. Like the shards of the real dataset,
+    the token stream differs between ranks and dataloader workers.
+    """
+
+    def __init__(
+        self,
+        seq_len: int,
+        tokens: MockTokens,
+        *,
+        bos_token: int | None = None,
+        align_to_bos: bool = False,
+    ) -> None:
+        """Describe the samples to imitate.
+
+        Args:
+            seq_len: Tokens per sample.
+            tokens: Sampler of the token ids.
+            bos_token: Token id marking beginning-of-document (required when ``align_to_bos``).
+            align_to_bos: Start every sample with ``bos_token``.
+        """
+        super().__init__()
+        if align_to_bos and bos_token is None:
+            raise ValueError("bos_token must be provided when align_to_bos is True")
+        self.seq_len = int(seq_len)
+        self.tokens = tokens
+        self.start_token = bos_token if align_to_bos else None
+
+    def __iter__(self) -> Iterator[dict]:
+        """Yield samples of ``seq_len`` random tokens without end.
+
+        Yields:
+            Dictionary containing 'input_ids' and 'labels' for training
+        """
+        global_worker_id, _ = _get_worker_id_and_total_workers(get_worker_info())
+        rng = np.random.default_rng(global_worker_id)
+        while True:
+            # One token more than the sequence, so that the labels are the next tokens.
+            buf = self.tokens.sample(rng, self.seq_len + 1)
+            if self.start_token is not None:
+                buf[0] = self.start_token
+            yield dict(input_ids=buf[:-1].tolist(), labels=buf[1:].tolist())
