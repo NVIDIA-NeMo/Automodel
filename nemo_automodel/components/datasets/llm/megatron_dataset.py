@@ -23,16 +23,10 @@ from pathlib import Path
 from typing import ClassVar, Dict, List, Union
 
 import numpy as np
-import torch
-from torch.utils.data import Dataset
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
 from nemo_automodel.components.datasets.llm.megatron.builder import BlendedDataset, BlendedMegatronDatasetBuilder
-from nemo_automodel.components.datasets.llm.megatron.gpt_dataset import (
-    GPTDataset,
-    GPTDatasetConfig,
-    _get_ltor_masks_and_position_ids,
-)
+from nemo_automodel.components.datasets.llm.megatron.gpt_dataset import GPTDataset, GPTDatasetConfig
 from nemo_automodel.components.datasets.llm.megatron.indexed_dataset import ObjectStorageConfig, _is_object_storage_path
 from nemo_automodel.components.datasets.llm.megatron.megatron_utils import compile_helper, get_blend_from_list
 from nemo_automodel.components.datasets.loader import DatasetBuildSchedule
@@ -40,12 +34,11 @@ from nemo_automodel.components.datasets.mockable import MockableDatasetConfig, M
 
 logger = logging.getLogger(__name__)
 
-_SPLITS = ("train", "validation", "test")
-# How to give mock data a split's number of samples where a real dataset makes one pass over the split's files.
-_MOCK_SAMPLE_COUNT_HINTS = {
-    "train": "set step_scheduler.max_steps or num_train_samples",
-    "validation": "set num_val_samples and keep trainer_limit_val_batches an integer",
-    "test": "set num_test_samples",
+# The setting that gives a mock split its number of samples: without files there is no epoch to fall back on.
+_MOCK_SAMPLE_COUNTS = {
+    "train": "step_scheduler.max_steps or num_train_samples",
+    "validation": "num_val_samples",
+    "test": "num_test_samples",
 }
 
 
@@ -53,8 +46,7 @@ _MOCK_SAMPLE_COUNT_HINTS = {
 class MegatronPretrainingConfig(MockableDatasetConfig):
     """Construction-time configuration for :class:`MegatronPretraining` (tokenizer is a build arg).
 
-    With ``mock: true`` the requested split is a :class:`MockGPTDataset`: random tokens in samples of the same
-    fields and length, as many samples as the run would draw, and no files read.
+    With ``mock: true`` the requested split is a :class:`MockGPTDataset`, which reads no files.
     """
 
     # The Megatron ``BlendedMegatronDatasetBuilder`` synchronizes index-cache construction across *all* ranks
@@ -101,7 +93,7 @@ class MegatronPretrainingConfig(MockableDatasetConfig):
         *,
         tokenizer: PreTrainedTokenizerBase | None,
         training_schedule: DatasetBuildSchedule,
-    ) -> GPTDataset | BlendedDataset | MockGPTDataset:
+    ) -> GPTDataset | BlendedDataset:
         """Build the Megatron pretraining torch ``Dataset`` (for ``DataloaderConfig.dataset_config``).
 
         Constructs the :class:`MegatronPretraining` builder, runs its ``build()``, and returns the requested
@@ -113,18 +105,10 @@ class MegatronPretrainingConfig(MockableDatasetConfig):
             training_schedule: Local/global batch sizes and train/validation cadence from the recipe.
 
         Returns:
-            Requested Megatron dataset split, or its mock when ``mock`` is set.
-
-        Raises:
-            ValueError: If mock data is asked for no single split, or for a split whose size only its files give.
+            Requested Megatron dataset split; a :class:`MockGPTDataset` when ``mock`` is set.
         """
-        # MegatronPretraining's trainer_val_check_interval is an int: a recipe without validation sizes the
-        # validation split as if it validated every 1000 steps.
-        val_check_interval = (
-            training_schedule.val_check_interval if training_schedule.val_check_interval is not None else 1000
-        )
         if self.mock:
-            return self._build_mock(tokenizer, training_schedule, val_check_interval)
+            return self._build_mock(tokenizer, training_schedule)
         mp = MegatronPretraining(
             paths=self.paths,
             seq_length=self.seq_length,
@@ -140,7 +124,9 @@ class MegatronPretrainingConfig(MockableDatasetConfig):
             num_val_samples=self.num_val_samples,
             num_test_samples=self.num_test_samples,
             trainer_max_steps=training_schedule.max_steps,
-            trainer_val_check_interval=val_check_interval,
+            trainer_val_check_interval=(
+                training_schedule.val_check_interval if training_schedule.val_check_interval is not None else 1000
+            ),
             trainer_limit_val_batches=self.trainer_limit_val_batches,
             trainer_limit_test_batches=self.trainer_limit_test_batches,
             mmap_bin_files=self.mmap_bin_files,
@@ -151,38 +137,59 @@ class MegatronPretrainingConfig(MockableDatasetConfig):
         return mp.get_dataset(split=self.splits_to_build)
 
     def _build_mock(
-        self,
-        tokenizer: PreTrainedTokenizerBase | None,
-        training_schedule: DatasetBuildSchedule,
-        val_check_interval: int,
+        self, tokenizer: PreTrainedTokenizerBase | None, training_schedule: DatasetBuildSchedule
     ) -> MockGPTDataset:
-        """Build the mock of the requested split, as long as the run's draw from the real split."""
+        """Build the requested split from mock tokens, with as many samples as the run draws from it."""
         split = self.splits_to_build
-        if not isinstance(split, str) or split not in _SPLITS:
-            raise ValueError(f"mock data builds one split: set splits_to_build to one of {_SPLITS}, got {split!r}")
-        num_samples = _num_samples_per_split(
-            max_steps=training_schedule.max_steps,
-            global_batch_size=training_schedule.global_batch_size,
-            val_check_interval=val_check_interval,
-            limit_val_batches=self.trainer_limit_val_batches,
-            num_train_samples=self.num_train_samples,
-            num_val_samples=self.num_val_samples,
-            num_test_samples=self.num_test_samples,
-        )[_SPLITS.index(split)]
-        if num_samples is None:
+        if not isinstance(split, str) or split not in _MOCK_SAMPLE_COUNTS:
             raise ValueError(
-                f"mock data needs the number of {split} samples, since it has no files to make one pass over: "
-                f"{_MOCK_SAMPLE_COUNT_HINTS[split]}"
+                f"mock data builds one split: set splits_to_build to train, validation or test, got {split!r}"
             )
-        return MockGPTDataset(
-            num_samples=num_samples,
-            seq_length=self.seq_length,
-            tokens=self.mock_tokens(tokenizer),
-            seed=self.seed,
-            split=split,
+        max_steps = training_schedule.max_steps
+        train_samples = self.num_train_samples
+        if train_samples is None and max_steps is not None and max_steps > 0:
+            train_samples = max_steps * training_schedule.global_batch_size
+        num_samples = {"train": train_samples, "validation": self.num_val_samples, "test": self.num_test_samples}[split]
+        if num_samples is None:
+            raise ValueError(f"mock {split} data has no files to make one pass over: set {_MOCK_SAMPLE_COUNTS[split]}")
+        # The sample settings of MegatronPretraining.gpt_dataset_config.
+        config = GPTDatasetConfig(
+            random_seed=self.seed,
+            sequence_length=self.seq_length,
+            tokenizer=tokenizer,
+            reset_position_ids=False,
+            reset_attention_mask=False,
+            eod_mask_loss=False,
             create_attention_mask=self.create_attention_mask,
-            blend_weights=_mock_blend_weights(self.paths, split),
         )
+        return MockGPTDataset(config, self.mock_tokens(tokenizer, self.seq_length + 1), num_samples)
+
+
+class MockGPTDataset(GPTDataset):
+    """A :class:`GPTDataset` whose token ids walk the vocabulary instead of coming from documents.
+
+    :meth:`GPTDataset.__getitem__` makes its samples, so they have the real fields, dtypes and masks. It reads
+    no files and builds no index.
+    """
+
+    def __init__(self, config: GPTDatasetConfig, tokens: MockTokens, num_samples: int) -> None:
+        """Set only the state that :meth:`GPTDataset.__getitem__` reads."""
+        self.config = config
+        self.tokens = tokens
+        self._num_samples = num_samples
+        # The config resets no positions or masks, so they are computed once.
+        self.masks_and_position_ids_are_cacheable = True
+        self.masks_and_position_ids_are_cached = False
+        # Mock tokens hold no special ids, so no position is padding; distinct ids keep that check one comparison.
+        self._pad_token_id = -1
+        self._eos_token_id = None
+
+    def __len__(self) -> int:
+        return self._num_samples
+
+    def _query_document_sample_shuffle_indices(self, idx: int) -> tuple[np.ndarray, np.ndarray]:
+        # A writable copy, as __getitem__ edits the tokens in place; there are no documents.
+        return self.tokens.sample(idx).copy(), np.empty(0, dtype=np.int64)
 
 
 class MegatronPretraining:
@@ -340,16 +347,43 @@ class MegatronPretraining:
         """
         Build the datasets using the trainer parameters provided during initialization.
         """
-        num_train_samples, num_val_samples, num_test_samples = _num_samples_per_split(
-            max_steps=self.trainer_max_steps,
-            global_batch_size=self.global_batch_size,
-            val_check_interval=self.trainer_val_check_interval,
-            limit_val_batches=self.trainer_limit_val_batches,
-            num_train_samples=self.num_train_samples,
-            num_val_samples=self.num_val_samples,
-            num_test_samples=self.num_test_samples,
-        )
-        if _validates_one_pass(self.trainer_limit_val_batches):
+        train_iters = self.trainer_max_steps
+        if train_iters is None or train_iters == -1:
+            # Full-epoch training: build exhaustive indices
+            num_train_samples = None
+        else:
+            assert train_iters > 0, f"max_steps {train_iters} should be greater than 0"
+            num_train_samples = int(train_iters * self.global_batch_size)
+
+        if self.num_train_samples is not None:
+            if num_train_samples is not None:
+                assert self.num_train_samples >= num_train_samples, (
+                    f"num_train_samples must be greater than or equal to {num_train_samples}."
+                )
+            num_train_samples = self.num_train_samples
+            train_iters = int(num_train_samples / self.global_batch_size)
+
+        if self.num_val_samples is not None:
+            num_val_samples = self.num_val_samples
+        elif train_iters is None or train_iters == -1:
+            num_val_samples = None
+        else:
+            num_val_samples = (
+                int(train_iters // self.trainer_val_check_interval)
+                * self.trainer_limit_val_batches
+                * self.global_batch_size
+            )
+
+        if self.num_test_samples is not None:
+            num_test_samples = self.num_test_samples
+        else:
+            num_test_samples = None
+
+        if (
+            self.trainer_limit_val_batches > 0.0
+            and self.trainer_limit_val_batches <= 1.0
+            and isinstance(self.trainer_limit_val_batches, float)
+        ):
             assert "blend" not in self.build_kwargs, (
                 "When using a single data distribution, limit_val_batches <= 1.0 is not supported. If you'd "
                 "like to run with a fractional value of limit_val_batches, please pass in separate datasets for "
@@ -360,6 +394,9 @@ class MegatronPretraining:
                 "        'test' :[PATHS FOR TEST],  \n"
                 "    }"
             )
+
+            # This is to make sure we only have one epoch on every validation iteration
+            num_val_samples = None
 
         train_valid_test_num_samples = [num_train_samples, num_val_samples, num_test_samples]
         self._train_ds, self._validation_ds, self._test_ds = BlendedMegatronDatasetBuilder(
@@ -400,148 +437,6 @@ class MegatronPretraining:
             object_storage_config=self.object_storage_config,
             **self.build_kwargs,
         )
-
-
-def _validates_one_pass(limit_val_batches: int | float) -> bool:
-    """Whether ``limit_val_batches`` is a fraction, which reads one pass over the validation split per validation."""
-    return isinstance(limit_val_batches, float) and 0.0 < limit_val_batches <= 1.0
-
-
-def _num_samples_per_split(
-    *,
-    max_steps: int | None,
-    global_batch_size: int,
-    val_check_interval: int,
-    limit_val_batches: int | float,
-    num_train_samples: int | None,
-    num_val_samples: int | None,
-    num_test_samples: int | None,
-) -> tuple[int | None, int | None, int | None]:
-    """Return how many train, validation and test samples a run draws; None is one pass over the split's data.
-
-    Args:
-        max_steps: Training steps, or None or -1 for one pass over the training split.
-        global_batch_size: Samples per training step.
-        val_check_interval: Training steps between validations.
-        limit_val_batches: Batches per validation, or a fraction for one pass over the validation split.
-        num_train_samples: Explicit number of training samples, at least ``max_steps`` steps' worth.
-        num_val_samples: Explicit number of validation samples.
-        num_test_samples: Explicit number of test samples.
-    """
-    train_iters = max_steps
-    if train_iters is None or train_iters == -1:
-        # Full-epoch training: build exhaustive indices
-        train_samples = None
-    else:
-        assert train_iters > 0, f"max_steps {train_iters} should be greater than 0"
-        train_samples = int(train_iters * global_batch_size)
-
-    if num_train_samples is not None:
-        if train_samples is not None:
-            assert num_train_samples >= train_samples, (
-                f"num_train_samples must be greater than or equal to {train_samples}."
-            )
-        train_samples = num_train_samples
-        train_iters = int(train_samples / global_batch_size)
-
-    if num_val_samples is not None:
-        val_samples = num_val_samples
-    elif train_iters is None or train_iters == -1:
-        val_samples = None
-    else:
-        val_samples = int(train_iters // val_check_interval * limit_val_batches * global_batch_size)
-
-    if _validates_one_pass(limit_val_batches):
-        # This is to make sure we only have one epoch on every validation iteration
-        val_samples = None
-    return train_samples, val_samples, num_test_samples
-
-
-def _mock_blend_weights(paths: Path | list[str] | dict[str, list[str]], split: str) -> list[float] | None:
-    """Return the weights of the corpora that ``paths`` explicitly blends for ``split``, or None for one corpus.
-
-    Only an explicit list names its corpora without reading files: a single path may be a glob or a JSON blend
-    file, and stands for one corpus here. An unweighted list blends its corpora evenly.
-    """
-    entry = paths.get(split) if isinstance(paths, dict) else paths
-    if not isinstance(entry, (list, tuple)):
-        return None
-    blend = get_blend_from_list(list(entry))
-    if blend is None or len(blend[0]) < 2:
-        return None
-    prefixes, weights = blend
-    return [1.0] * len(prefixes) if weights is None else weights
-
-
-class MockGPTDataset(Dataset):
-    """Random-token stand-in for one split of a Megatron GPT dataset; it reads no files.
-
-    Its samples have the fields, dtypes and shapes of :class:`GPTDataset` samples, plus the ``dataset_id`` of
-    :class:`BlendedDataset` samples when the split blends several corpora. Sample ``i`` depends only on the
-    seed, the split and ``i``, so it is the same in every epoch and on every rank.
-    """
-
-    def __init__(
-        self,
-        *,
-        num_samples: int,
-        seq_length: int,
-        tokens: MockTokens,
-        seed: int,
-        split: str,
-        create_attention_mask: bool,
-        blend_weights: list[float] | None = None,
-    ) -> None:
-        """Describe the split to imitate.
-
-        Args:
-            num_samples: Number of samples.
-            seq_length: Tokens per sample.
-            tokens: Sampler of the token ids.
-            seed: Seed of the token ids.
-            split: ``train``, ``validation`` or ``test``.
-            create_attention_mask: Whether samples carry a causal ``attention_mask``.
-            blend_weights: Weights of the corpora the split blends. Each sample then carries the ``dataset_id``
-                of a corpus drawn with these weights.
-        """
-        self.num_samples = num_samples
-        self.seq_length = seq_length
-        self.tokens = tokens
-        self.seed = seed
-        self.split = split
-        self.create_attention_mask = create_attention_mask
-        self.blend_probabilities = None if blend_weights is None else np.asarray(blend_weights) / sum(blend_weights)
-
-    def __len__(self) -> int:
-        return self.num_samples
-
-    def __getitem__(self, index: int) -> dict[str, torch.Tensor | np.int16]:
-        # A negative index counts from the end, as in GPTDataset; the sampler pads with negative indices.
-        position = range(self.num_samples)[index]
-        rng = np.random.default_rng((self.seed, _SPLITS.index(self.split), position))
-        # One token more than the sequence, as GPTDataset draws it, so that the labels are the next tokens.
-        text = torch.from_numpy(self.tokens.sample(rng, self.seq_length + 1))
-        tokens = text[:-1].contiguous()
-        # The arguments GPTDataset passes under MegatronPretraining's GPTDatasetConfig.
-        attention_mask, loss_mask, _ = _get_ltor_masks_and_position_ids(
-            tokens,
-            eod_token=-10000,
-            reset_position_ids=False,
-            reset_attention_mask=False,
-            eod_mask_loss=False,
-            create_attention_mask=self.create_attention_mask,
-        )
-        sample: dict[str, torch.Tensor | np.int16] = {
-            "input_ids": tokens,
-            "labels": text[1:].contiguous(),
-            "loss_mask": loss_mask,
-        }
-        if attention_mask is not None:
-            sample["attention_mask"] = attention_mask
-        if self.blend_probabilities is None:
-            return sample
-        dataset_id = np.int16(rng.choice(self.blend_probabilities.size, p=self.blend_probabilities))
-        return {"dataset_id": dataset_id, **sample}
 
 
 def is_number_tryexcept(s):

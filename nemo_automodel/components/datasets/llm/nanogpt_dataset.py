@@ -56,6 +56,7 @@ runtime dependency on the NanoGPT codebase.
 from __future__ import annotations
 
 import glob
+import itertools
 import os
 import random
 from dataclasses import dataclass
@@ -266,8 +267,7 @@ def _get_worker_id_and_total_workers(worker: get_worker_info) -> tuple[int, int]
 class NanogptDatasetConfig(MockableDatasetConfig):
     """Construction-time configuration for :class:`NanogptDataset`.
 
-    With ``mock: true`` the dataset is a :class:`MockNanogptDataset`: endless random samples of ``seq_len``
-    tokens, and no shard files read.
+    With ``mock: true`` the dataset is a :class:`MockNanogptDataset`, which reads no shard files.
     """
 
     # Only mock data uses the tokenizer, for its vocabulary.
@@ -291,12 +291,7 @@ class NanogptDatasetConfig(MockableDatasetConfig):
             tokenizer: Runtime tokenizer of the recipe; only mock data uses it, for its vocabulary.
         """
         if self.mock:
-            return MockNanogptDataset(
-                self.seq_len,
-                self.mock_tokens(tokenizer),
-                bos_token=self.bos_token,
-                align_to_bos=self.align_to_bos,
-            )
+            return MockNanogptDataset(self.mock_tokens(tokenizer, self.seq_len + 1))
         return NanogptDataset(
             file_pattern=self.file_pattern,
             seq_len=self.seq_len,
@@ -515,46 +510,15 @@ class NanogptDataset(IterableDataset):
 
 
 class MockNanogptDataset(IterableDataset):
-    """Random-token stand-in for :class:`NanogptDataset`: endless samples of ``seq_len`` tokens, no shard files.
+    """Endless :class:`NanogptDataset` samples whose token ids walk the vocabulary instead of reading shards."""
 
-    Its samples have the fields and types of :class:`NanogptDataset` samples. Like the shards of the real dataset,
-    the token stream differs between ranks and dataloader workers.
-    """
-
-    def __init__(
-        self,
-        seq_len: int,
-        tokens: MockTokens,
-        *,
-        bos_token: int | None = None,
-        align_to_bos: bool = False,
-    ) -> None:
-        """Describe the samples to imitate.
-
-        Args:
-            seq_len: Tokens per sample.
-            tokens: Sampler of the token ids.
-            bos_token: Token id marking beginning-of-document (required when ``align_to_bos``).
-            align_to_bos: Start every sample with ``bos_token``.
-        """
+    def __init__(self, tokens: MockTokens) -> None:
         super().__init__()
-        if align_to_bos and bos_token is None:
-            raise ValueError("bos_token must be provided when align_to_bos is True")
-        self.seq_len = int(seq_len)
         self.tokens = tokens
-        self.start_token = bos_token if align_to_bos else None
 
     def __iter__(self) -> Iterator[dict]:
-        """Yield samples of ``seq_len`` random tokens without end.
-
-        Yields:
-            Dictionary containing 'input_ids' and 'labels' for training
-        """
-        global_worker_id, _ = _get_worker_id_and_total_workers(get_worker_info())
-        rng = np.random.default_rng(global_worker_id)
-        while True:
-            # One token more than the sequence, so that the labels are the next tokens.
-            buf = self.tokens.sample(rng, self.seq_len + 1)
-            if self.start_token is not None:
-                buf[0] = self.start_token
-            yield dict(input_ids=buf[:-1].tolist(), labels=buf[1:].tolist())
+        # Ranks and dataloader workers take turns along the walk, as each reads its own shards.
+        worker_id, num_workers = _get_worker_id_and_total_workers(get_worker_info())
+        for index in itertools.count(worker_id, num_workers):
+            ids = self.tokens.sample(index)
+            yield dict(input_ids=ids[:-1].tolist(), labels=ids[1:].tolist())
