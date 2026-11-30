@@ -19,7 +19,7 @@ def test_dependency_update_uses_separate_git_and_pr_credentials() -> None:
     caller = yaml.safe_load((WORKFLOWS / "dependabot.yml").read_text())["jobs"]
     assert caller["get-release-branch-names"]["permissions"] == {"contents": "read"}
     assert caller["get-release-branch-names"]["if"] == "github.ref == 'refs/heads/main'"
-    assert set(caller["bump-tags"]["secrets"]) == {"PR_APP_PRIVATE_KEY", "SSH_KEY", "SSH_PWD"}
+    assert "secrets" not in caller["bump-tags"]
     jobs = yaml.safe_load((WORKFLOWS / "_update_dependencies.yml").read_text())["jobs"]
     assert jobs["update-lockfile"]["permissions"] == {"contents": "read"}
     create = jobs["create-pr"]
@@ -30,7 +30,9 @@ def test_dependency_update_uses_separate_git_and_pr_credentials() -> None:
     app = steps["Create token to manage the bump pull request"]["with"]
     assert app == {
         "app-id": "${{ vars.PR_APP_ID }}",
-        "private-key": "${{ secrets.PR_APP_PRIVATE_KEY }}",
+        "private-key": "${{ secrets.PR_AUTOMATION_SIGNING_KEY }}",
+        "owner": "${{ github.repository_owner }}",
+        "repositories": "${{ github.event.repository.name }}",
         "permission-pull-requests": "write",
     }
     pr = steps["Create Bump PR"]["with"]

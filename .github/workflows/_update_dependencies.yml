@@ -7,12 +7,15 @@ on:
         type: string
         description: "The target branch to bump"
     secrets:
-      PR_APP_PRIVATE_KEY:
-        required: true
+      PR_AUTOMATION_SIGNING_KEY:
+        description: Signing key supplied by the protected main environment of the create-pr job.
+        required: false
       SSH_KEY:
-        required: true
+        description: GPG signing key supplied by the main environment.
+        required: false
       SSH_PWD:
-        required: true
+        description: GPG passphrase supplied by the main environment.
+        required: false
 
 permissions: {}
 
@@ -140,7 +143,9 @@ jobs:
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         with:
           app-id: ${{ vars.PR_APP_ID }}
-          private-key: ${{ secrets.PR_APP_PRIVATE_KEY }}
+          private-key: ${{ secrets.PR_AUTOMATION_SIGNING_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
           permission-pull-requests: write
 
       - name: Create Bump PR
