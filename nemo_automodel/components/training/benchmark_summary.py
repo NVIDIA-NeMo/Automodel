@@ -21,9 +21,34 @@ weighted by step time. A step's time is its token count over its tokens per seco
 """
 
 import json
-from dataclasses import dataclass, field
+import logging
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class BenchmarkSummaryConfig:
+    """Typed view over the summary of a benchmark run.
+
+    Attributes:
+        warmup_steps: Leading optimizer steps that the averages leave out (``ci.perf_testing.warmup_steps``).
+        json_output_path: Where the summary is also written as JSON (``ci.perf_testing.json_output_path``), or
+            None for the log line alone.
+        global_batch_size: The run's global batch size, reported next to the averages.
+        local_batch_size: The run's local batch size, reported next to the averages.
+    """
+
+    warmup_steps: int = 0
+    json_output_path: str | None = None
+    global_batch_size: int | None = None
+    local_batch_size: int | None = None
+
+    def build(self) -> "BenchmarkSummary":
+        """An empty summary that the training loop records its steps into."""
+        return BenchmarkSummary(self)
 
 
 @dataclass(frozen=True)
@@ -34,16 +59,17 @@ class _Step:
     mfu: float | None
 
 
-@dataclass
 class BenchmarkSummary:
-    """Steady-state throughput of a benchmark run, over the steps after its warmup.
+    """Steady-state throughput of a benchmark run, over the steps after its warmup."""
 
-    Attributes:
-        warmup_steps: Leading optimizer steps that the averages leave out.
-    """
+    def __init__(self, config: BenchmarkSummaryConfig) -> None:
+        """Start a summary with no recorded steps.
 
-    warmup_steps: int = 0
-    _steps: list[_Step] = field(default_factory=list)
+        Args:
+            config: The window, output path and batch sizes of the summary.
+        """
+        self.config = config
+        self._steps: list[_Step] = []
 
     def record(self, step: int, tokens: float, tokens_per_second: float, mfu: float | None) -> None:
         """Add one optimizer step. A step without tokens has no time and is left out.
@@ -66,10 +92,12 @@ class BenchmarkSummary:
         Returns:
             ``total_steps``, ``warmup_steps``, ``training_steps``, ``first_training_step``,
             ``warmup_time_seconds``, ``training_time_seconds``, ``avg_iter_time_seconds``, ``avg_mfu_percent``,
-            ``tokens_per_second``, ``tokens_per_second_per_gpu`` and ``world_size``. The averages are None when
-            no step comes after the warmup, and ``avg_mfu_percent`` is None when an averaged step has no MFU.
+            ``tokens_per_second``, ``tokens_per_second_per_gpu``, ``world_size``, ``global_batch_size`` and
+            ``local_batch_size``. The averages are None when no step comes after the warmup, and
+            ``avg_mfu_percent`` is None when an averaged step has no MFU.
         """
-        warmup, measured = self._steps[: self.warmup_steps], self._steps[self.warmup_steps :]
+        warmup_steps = self.config.warmup_steps
+        warmup, measured = self._steps[:warmup_steps], self._steps[warmup_steps:]
         training_time = sum(step.seconds for step in measured)
         tokens_per_second = sum(step.tokens for step in measured) / training_time if measured else None
         timed_mfu = [(step.mfu, step.seconds) for step in measured if step.mfu is not None]
@@ -78,7 +106,7 @@ class BenchmarkSummary:
             avg_mfu = sum(mfu * seconds for mfu, seconds in timed_mfu) / training_time
         return {
             "total_steps": len(self._steps),
-            "warmup_steps": self.warmup_steps,
+            "warmup_steps": warmup_steps,
             "training_steps": len(measured),
             "first_training_step": measured[0].step if measured else None,
             "warmup_time_seconds": sum(step.seconds for step in warmup),
@@ -88,7 +116,25 @@ class BenchmarkSummary:
             "tokens_per_second": tokens_per_second,
             "tokens_per_second_per_gpu": None if tokens_per_second is None else tokens_per_second / max(world_size, 1),
             "world_size": world_size,
+            "global_batch_size": self.config.global_batch_size,
+            "local_batch_size": self.config.local_batch_size,
         }
+
+    def report(self, world_size: int) -> dict[str, Any]:
+        """Log the summary, and write it as JSON when the config names a path. Call it on one rank.
+
+        Args:
+            world_size: Number of GPUs.
+
+        Returns:
+            The summary, as :meth:`summarize` returns it.
+        """
+        summary = self.summarize(world_size)
+        logger.info(format_benchmark_summary(summary))
+        if self.config.json_output_path is not None:
+            written = write_benchmark_summary(summary, self.config.json_output_path)
+            logger.info("Benchmark summary saved to %s", written.absolute())
+        return summary
 
 
 def format_benchmark_summary(summary: dict[str, Any]) -> str:

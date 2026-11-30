@@ -23,63 +23,58 @@ import pytest
 
 from nemo_automodel.components.config.loader import ConfigNode
 from nemo_automodel.components.loggers.metric_logger import MetricsSample
-from nemo_automodel.components.training.benchmark_summary import BenchmarkSummary
+from nemo_automodel.components.training.benchmark_summary import BenchmarkSummaryConfig
+from nemo_automodel.recipes._typed_config import RecipeConfig
 from nemo_automodel.recipes.llm.train_ft import TrainFinetuneRecipeForNextTokenPrediction
 
 pytestmark = pytest.mark.cpu_only
 
 
-def _bare_recipe(cfg: dict, *, is_main: bool = True) -> TrainFinetuneRecipeForNextTokenPrediction:
-    recipe = TrainFinetuneRecipeForNextTokenPrediction.__new__(TrainFinetuneRecipeForNextTokenPrediction)
-    recipe.cfg = ConfigNode(cfg)
-    recipe.dist_env = SimpleNamespace(is_main=is_main, world_size=8)
-    return recipe
-
-
 @pytest.mark.parametrize(
-    "cfg, warmup_steps",
+    "raw, expected",
     [
         ({}, None),
-        ({"benchmark": True}, 0),
-        ({"benchmark": True, "ci": {"perf_testing": {"schedule": "nightly", "warmup_steps": 3}}}, 3),
+        ({"benchmark": True}, BenchmarkSummaryConfig()),
+        # The deprecated benchmarking recipe's own section is not the switch.
+        ({"benchmark": {"warmup_steps": 3}}, None),
+        (
+            {
+                "benchmark": True,
+                "step_scheduler": {"global_batch_size": 64, "local_batch_size": 2},
+                "ci": {"perf_testing": {"schedule": "nightly", "warmup_steps": 3, "json_output_path": "out.json"}},
+            },
+            BenchmarkSummaryConfig(
+                warmup_steps=3, json_output_path="out.json", global_batch_size=64, local_batch_size=2
+            ),
+        ),
     ],
 )
-def test_only_a_benchmark_run_builds_a_summary(cfg, warmup_steps):
-    summary = _bare_recipe(cfg)._build_benchmark_summary()
-    if warmup_steps is None:
-        assert summary is None
-    else:
-        assert summary.warmup_steps == warmup_steps
+def test_the_config_boundary_types_the_benchmark_summary(raw, expected):
+    assert RecipeConfig(ConfigNode(raw)).benchmark_summary == expected
 
 
-def test_an_ordinary_run_has_no_summary_without_setup():
-    # Bare recipes in other tests skip setup(); the class default keeps their loop free of the summary.
-    assert (
-        TrainFinetuneRecipeForNextTokenPrediction.__new__(TrainFinetuneRecipeForNextTokenPrediction)._benchmark_summary
-        is None
-    )
+class _ThreeSteps:
+    stream_exhausted = False
+
+    def __init__(self):
+        self.step = 0
+        self.epoch = 0
+        self.epochs = [0]
+        self.is_val_step = False
+        self.is_ckpt_step = False
+        self.sigterm_flag = False
+
+    def set_epoch(self, epoch):
+        self.epoch = epoch
+
+    def __iter__(self):
+        for step in (1, 2, 3):
+            self.step = step
+            yield ["batch"]
 
 
-def test_the_loop_records_every_step_and_reports_once():
-    class _ThreeSteps:
-        stream_exhausted = False
-
-        def __init__(self):
-            self.step = 0
-            self.epoch = 0
-            self.epochs = [0]
-            self.is_val_step = False
-            self.is_ckpt_step = False
-            self.sigterm_flag = False
-
-        def set_epoch(self, epoch):
-            self.epoch = epoch
-
-        def __iter__(self):
-            for step in (1, 2, 3):
-                self.step = step
-                yield ["batch"]
-
+def _recipe_with_summary(config: BenchmarkSummaryConfig, *, is_main: bool) -> TrainFinetuneRecipeForNextTokenPrediction:
+    """A recipe whose loop runs three steps at 1024, 8192 and 4096 tokens/s, with no model."""
     recipe = TrainFinetuneRecipeForNextTokenPrediction.__new__(TrainFinetuneRecipeForNextTokenPrediction)
     recipe.model_parts = [MagicMock()]
     recipe.step_scheduler = _ThreeSteps()
@@ -105,66 +100,39 @@ def test_the_loop_records_every_step_and_reports_once():
     recipe.metric_logger_valid = {}
     recipe.checkpointer = SimpleNamespace(finalize=MagicMock())
     recipe.best_metric_key = "default"
-    recipe._benchmark_summary = BenchmarkSummary(warmup_steps=1)
-    recipe._report_benchmark_summary = MagicMock()
-
-    recipe.run_train_validation_loop()
-
-    recipe._report_benchmark_summary.assert_called_once_with(recipe._benchmark_summary)
-    result = recipe._benchmark_summary.summarize(world_size=8)
-    assert result["total_steps"] == 3
-    assert result["first_training_step"] == 2
-    # Steps 2 and 3 take 1 and 2 seconds.
-    assert result["tokens_per_second"] == pytest.approx(2 * 8192 / 3.0)
+    recipe.dist_env = SimpleNamespace(is_main=is_main, world_size=8)
+    recipe._benchmark_summary = config.build()
+    return recipe
 
 
-def _two_steps() -> BenchmarkSummary:
-    summary = BenchmarkSummary(warmup_steps=1)
-    summary.record(1, 81920, 1000.0, 41.5)
-    summary.record(2, 81920, 8192.0, 41.5)
-    return summary
-
-
-def test_the_report_logs_the_summary_and_writes_the_json(tmp_path, caplog):
+def test_the_loop_records_every_step_and_reports_at_the_end(tmp_path, caplog):
     path = tmp_path / "out" / "summary.json"
-    recipe = _bare_recipe(
-        {
-            "benchmark": True,
-            "step_scheduler": {"global_batch_size": 64, "local_batch_size": 2},
-            "ci": {"perf_testing": {"schedule": "nightly", "json_output_path": str(path)}},
-        }
-    )
+    recipe = _recipe_with_summary(BenchmarkSummaryConfig(warmup_steps=1, json_output_path=str(path)), is_main=True)
+
     with caplog.at_level(logging.INFO):
-        recipe._report_benchmark_summary(_two_steps())
-    assert (
-        "benchmark summary: 1 steps after 1 warmup steps | avg step time 10.000 s | tps 8192.00(1024.00/gpu)"
-        " | mfu 41.500000" in caplog.text
-    )
+        recipe.run_train_validation_loop()
+
+    # Steps 2 and 3 take 1 and 2 seconds; step 1 is the warmup.
+    assert "benchmark summary: 2 steps after 1 warmup steps | avg step time 1.500 s" in caplog.text
     data = json.loads(path.read_text())
-    assert data["training_steps"] == 1
-    assert data["avg_iter_time_seconds"] == pytest.approx(10.0)
-    assert data["avg_mfu_percent"] == pytest.approx(41.5)
-    assert data["global_batch_size"] == 64
-    assert data["local_batch_size"] == 2
-    assert data["world_size"] == 8
-
-
-def test_the_report_writes_no_json_without_a_path(tmp_path, caplog, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    recipe = _bare_recipe({"benchmark": True, "step_scheduler": {"global_batch_size": 64}})
-    with caplog.at_level(logging.INFO):
-        recipe._report_benchmark_summary(_two_steps())
-    assert "benchmark summary: 1 steps after 1 warmup steps" in caplog.text
-    assert list(tmp_path.iterdir()) == []
+    assert data["total_steps"] == 3
+    assert data["first_training_step"] == 2
+    assert data["tokens_per_second"] == pytest.approx(2 * 8192 / 3.0)
+    assert data["avg_mfu_percent"] == pytest.approx(40.0)
 
 
 def test_only_the_main_rank_reports(tmp_path, caplog):
     path = tmp_path / "summary.json"
-    recipe = _bare_recipe(
-        {"benchmark": True, "ci": {"perf_testing": {"schedule": "nightly", "json_output_path": str(path)}}},
-        is_main=False,
-    )
+    recipe = _recipe_with_summary(BenchmarkSummaryConfig(json_output_path=str(path)), is_main=False)
+
     with caplog.at_level(logging.INFO):
-        recipe._report_benchmark_summary(_two_steps())
+        recipe.run_train_validation_loop()
+
     assert "benchmark summary" not in caplog.text
     assert not path.exists()
+
+
+def test_an_ordinary_run_has_no_summary():
+    # setup() builds one only for a benchmark run; bare recipes in other tests skip setup().
+    recipe = TrainFinetuneRecipeForNextTokenPrediction.__new__(TrainFinetuneRecipeForNextTokenPrediction)
+    assert recipe._benchmark_summary is None

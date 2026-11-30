@@ -13,11 +13,13 @@
 # limitations under the License.
 
 import json
+import logging
 
 import pytest
 
 from nemo_automodel.components.training.benchmark_summary import (
     BenchmarkSummary,
+    BenchmarkSummaryConfig,
     format_benchmark_summary,
     write_benchmark_summary,
 )
@@ -25,16 +27,25 @@ from nemo_automodel.components.training.benchmark_summary import (
 pytestmark = pytest.mark.cpu_only
 
 
-def _summary(warmup_steps: int, steps: list[tuple[int, float, float, float | None]]) -> BenchmarkSummary:
-    summary = BenchmarkSummary(warmup_steps=warmup_steps)
+def _summary(
+    warmup_steps: int, steps: list[tuple[int, float, float, float | None]], **config: object
+) -> BenchmarkSummary:
+    summary = BenchmarkSummaryConfig(warmup_steps=warmup_steps, **config).build()
     for step, tokens, tokens_per_second, mfu in steps:
         summary.record(step, tokens, tokens_per_second, mfu)
     return summary
 
 
+def test_build_starts_an_empty_summary_with_its_config():
+    config = BenchmarkSummaryConfig(warmup_steps=3, json_output_path="out.json")
+    summary = config.build()
+    assert summary.config is config
+    assert summary.summarize(world_size=8)["total_steps"] == 0
+
+
 def test_the_averages_leave_out_the_warmup_steps():
     steps = [(1, 81920, 1000.0, 10.0), (2, 81920, 2000.0, 20.0), (3, 81920, 8000.0, 40.0), (4, 81920, 6000.0, 30.0)]
-    result = _summary(2, steps).summarize(world_size=8)
+    result = _summary(2, steps, global_batch_size=64, local_batch_size=2).summarize(world_size=8)
     seconds = 81920 / 8000.0 + 81920 / 6000.0
     assert result["total_steps"] == 4
     assert result["warmup_steps"] == 2
@@ -48,7 +59,7 @@ def test_the_averages_leave_out_the_warmup_steps():
     assert result["tokens_per_second_per_gpu"] == pytest.approx(2 * 81920 / seconds / 8)
     # MFU weighted by step time: the slower step counts for more.
     assert result["avg_mfu_percent"] == pytest.approx((40.0 * 81920 / 8000.0 + 30.0 * 81920 / 6000.0) / seconds)
-    assert result["world_size"] == 8
+    assert (result["world_size"], result["global_batch_size"], result["local_batch_size"]) == (8, 64, 2)
 
 
 def test_steps_with_more_tokens_weigh_more():
@@ -92,3 +103,25 @@ def test_the_json_file_has_every_field(tmp_path):
     written = write_benchmark_summary(result, tmp_path / "new" / "dir" / "summary.json")
     assert written == tmp_path / "new" / "dir" / "summary.json"
     assert json.loads(written.read_text()) == result
+
+
+def test_report_logs_the_summary_and_writes_the_json(tmp_path, caplog):
+    path = tmp_path / "out" / "summary.json"
+    steps = [(1, 81920, 1000.0, 41.5), (2, 81920, 8192.0, 41.5)]
+    summary = _summary(1, steps, json_output_path=str(path), global_batch_size=64, local_batch_size=2)
+    with caplog.at_level(logging.INFO):
+        result = summary.report(world_size=8)
+    assert (
+        "benchmark summary: 1 steps after 1 warmup steps | avg step time 10.000 s | tps 8192.00(1024.00/gpu)"
+        " | mfu 41.500000" in caplog.text
+    )
+    assert json.loads(path.read_text()) == result
+    assert (result["global_batch_size"], result["local_batch_size"]) == (64, 2)
+
+
+def test_report_writes_no_json_without_a_path(tmp_path, caplog, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    with caplog.at_level(logging.INFO):
+        _summary(0, [(1, 81920, 8192.0, 41.5)]).report(world_size=8)
+    assert "benchmark summary: 1 steps after 0 warmup steps" in caplog.text
+    assert list(tmp_path.iterdir()) == []

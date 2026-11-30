@@ -105,11 +105,7 @@ from nemo_automodel.components.models.common.packing import (
 )
 from nemo_automodel.components.quantization.fp8 import build_fp8_config
 from nemo_automodel.components.speculative.mtp import compute_mtp_prefix_hits, simulated_accept_length
-from nemo_automodel.components.training.benchmark_summary import (
-    BenchmarkSummary,
-    format_benchmark_summary,
-    write_benchmark_summary,
-)
+from nemo_automodel.components.training.benchmark_summary import BenchmarkSummary
 from nemo_automodel.components.training.domain_mixture import WEIGHTED_AGGREGATE_NAME
 from nemo_automodel.components.training.model_output_utils import get_final_hidden_states
 from nemo_automodel.components.training.rng import ScopedRNG, StatefulRNG
@@ -984,7 +980,10 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             self._partial_cuda_graph_capture_pending = True
         torch.cuda.empty_cache()
 
-        self._benchmark_summary = self._build_benchmark_summary()
+        # `benchmark: true` (or --benchmark) runs this recipe as its performance benchmark, which ends with a
+        # summary of the steps after ci.perf_testing.warmup_steps.
+        if self.cfg.benchmark_summary is not None:
+            self._benchmark_summary = self.cfg.benchmark_summary.build()
 
         # Log step scheduler details
         self._log_step_scheduler_details(self.step_scheduler)
@@ -1226,8 +1225,8 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         self.metric_logger_train.close()
         for v in self.metric_logger_valid.values():
             v.close()
-        if self._benchmark_summary is not None:
-            self._report_benchmark_summary(self._benchmark_summary)
+        if self._benchmark_summary is not None and self.dist_env.is_main:
+            self._benchmark_summary.report(self.dist_env.world_size)
 
         self._finalize_and_close_checkpointer()
 
@@ -1241,34 +1240,6 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         self._partial_cuda_graph_capture_pending = False
 
     # ------------------ helpers ------------------
-    def _build_benchmark_summary(self) -> BenchmarkSummary | None:
-        """The end-of-run summary of a benchmark run, or None for an ordinary run.
-
-        The config parser leaves ``benchmark: true`` in the config of a benchmark run (``--benchmark`` sets the
-        same key). The summary leaves out the first ``ci.perf_testing.warmup_steps`` steps, as Core Models does.
-        """
-        if self.cfg.get("benchmark") is not True:
-            return None
-        return BenchmarkSummary(warmup_steps=self.cfg.get("ci.perf_testing.warmup_steps", 0))
-
-    def _report_benchmark_summary(self, summary: BenchmarkSummary) -> None:
-        """Log the summary of a benchmark run, and write it to ``ci.perf_testing.json_output_path`` when set.
-
-        Args:
-            summary: The steps this run recorded.
-        """
-        if not self.dist_env.is_main:
-            return
-        report = summary.summarize(self.dist_env.world_size) | {
-            "global_batch_size": self.cfg.get("step_scheduler.global_batch_size"),
-            "local_batch_size": self.cfg.get("step_scheduler.local_batch_size"),
-        }
-        logging.info(format_benchmark_summary(report))
-        json_output_path = self.cfg.get("ci.perf_testing.json_output_path")
-        if json_output_path is not None:
-            written = write_benchmark_summary(report, json_output_path)
-            logging.info("Benchmark summary saved to %s", written.absolute())
-
     def _forward_backward_step(
         self,
         idx,
