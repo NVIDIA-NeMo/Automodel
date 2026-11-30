@@ -31,6 +31,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     rm -rf /var/lib/apt/lists/*
 
 FROM ${PYTORCH_IMAGE} AS pytorch
+# Use cuDNN 9.29.0.35 instead of the base image's 9.28.0.42. install_cudnn.sh replaces the files in place, so
+# PyTorch, Transformer Engine and the cuDNN frontend all load the same library. Remove this layer once the base
+# image ships cuDNN 9.29 or later.
+COPY docker/common/install_cudnn.sh /opt/install_cudnn.sh
+RUN bash /opt/install_cudnn.sh 9.29.0.35.dev84893002 \
+        6ab9f3537c41e2cc8855afdb5e8c006f6369f5dd9463e06fa0be1eb151e56844 \
+        dffc192fd9a3a14b79fd925a6f9fc54d37019998372dcb7fd8964aa0eb226be7 && \
+    rm /opt/install_cudnn.sh
+ENV CUDNN_VERSION=9.29.0.35
 
 FROM ${BASE_IMAGE} AS update_base_container
 
