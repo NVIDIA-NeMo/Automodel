@@ -533,6 +533,10 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         self.dist_env = initialize_distributed(
             backend=self.cfg.get("dist_env", {}).get("backend", "nccl"),
             timeout_minutes=self.cfg.get("dist_env", {}).get("timeout_minutes", 1),
+            # MoK's workspace setup calls dist.barrier(async_op=True).block_current_stream(),
+            # which deadlocks on torch's nccl2 backend (pytorch/pytorch#202500). Remove once
+            # every supported torch build contains the fix, pytorch/pytorch commit d6db56f599.
+            legacy_nccl=self.cfg.get("model.backend.dispatcher", None) == "mok",
         )
         # setups logging and adds the rankfilter to logging
         setup_logging()
