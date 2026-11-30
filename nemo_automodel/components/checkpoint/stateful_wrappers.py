@@ -605,23 +605,7 @@ def _materialize_native_fused_adam_state(optimizer: torch.optim.Optimizer) -> No
 def _get_flat_optimizer_state_dict(
     model: torch.nn.Module, optimizer: torch.optim.Optimizer, cpu_offload: bool
 ) -> dict[str, Any]:
-    """Return the flattened DCP optimizer state dict, upcasting TE FusedAdam bf16 states only after CPU offload.
-
-    TE FusedAdam ``state_dict()`` returns each bf16 state as a new fp32 tensor on the parameter's device, and DCP
-    moves tensors to the CPU only after the whole dict is built. With ``cpu_offload``, the raw bf16 states are
-    requested instead, DCP moves them to the CPU, and they are upcast there, so the saved format is unchanged.
-
-    Args:
-        model: Model or pipeline part whose parameters ``optimizer`` updates.
-        optimizer: Optimizer whose state is returned.
-        cpu_offload: Whether DCP moves the state tensors to the CPU.
-
-    Returns:
-        Mapping of ``state.<fqn>.<state_name>`` and ``param_groups.<fqn>.<key>`` to values. Each state tensor has
-        its parameter's shape and DTensor placements; TE FusedAdam bf16 states are returned as fp32. With
-        ``cpu_offload`` every state tensor is a new CPU tensor; otherwise tensors may alias live optimizer state on
-        the parameter's device.
-    """
+    """Return the flattened DCP optimizer state dict, upcasting TE FusedAdam bf16 states only after CPU offload."""
     options = StateDictOptions(flatten_optimizer_state_dict=True, cpu_offload=cpu_offload)
     bf16_state_names = (
         {name for name, dtype in optimizer.name_to_dtype_map.items() if dtype == torch.bfloat16}
@@ -631,8 +615,6 @@ def _get_flat_optimizer_state_dict(
     if not bf16_state_names:
         return get_optimizer_state_dict(model, optimizer, options=options)
 
-    # TE FusedAdam offers no state_dict() option to keep bf16 states, so its get_unscaled_state() is shadowed on
-    # the instance for this call only. An explicit skip_unscale from FusedAdam.step() overrides the bound keyword.
     optimizer.get_unscaled_state = partial(type(optimizer).get_unscaled_state, optimizer, skip_unscale=True)
     try:
         state_dict = get_optimizer_state_dict(model, optimizer, options=options)
