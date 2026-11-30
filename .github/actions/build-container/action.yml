@@ -22,8 +22,9 @@ inputs:
     description: "Path to dockerfile to build"
     required: true
   PAT:
-    description: "GitHub Personal Access Token"
-    required: true
+    description: "Deprecated legacy input"
+    deprecationMessage: "Remove the PAT input. This action builds with public dependencies."
+    required: false
   repo-name:
     description: "The name of the repo to build container"
     required: true
@@ -153,5 +154,3 @@ runs:
         tags: |
           ${{ env.container-registry }}/${{ env.REPO_LOWER }}:${{ fromJSON(steps.get-pr-info.outputs.pr-info || '{}').number || 0 }}
           ${{ env.container-registry }}/${{ env.REPO_LOWER }}:${{ github.sha }}
-        secrets: |
-          GH_TOKEN=${{ inputs.PAT }}
