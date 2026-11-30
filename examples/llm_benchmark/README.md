@@ -20,7 +20,8 @@ automodel examples/llm_pretrain/qwen/qwen3_moe_30b_te_deepep.yaml \
 The flag (or the `benchmark: true` switch described below) applies
 `ci.perf_testing.fake_balanced_gate`, `fake_gate_noise`,
 `benchmark_static_routing` and `dispatcher_equal_token_counts` when specified,
-disables checkpoint saving, and defaults to 50 steps with no epoch limit. Validation is
+disables checkpoint saving, mocks the data (below), and defaults to 50 steps with no
+epoch limit. Validation is
 disabled unless `ci.perf_testing.validation: true` retains the recipe's cadence.
 `ci.perf_testing.warmup_steps` does not change the run: Core Models and the run's own
 summary (below) leave that many leading steps out of their averages, as the legacy
@@ -49,6 +50,17 @@ error. The example recipes never set the switch, which the YAML linter enforces:
 it would turn every launch of the recipe, CI tests included, into a short
 performance run without checkpoints. A mapping under `benchmark` remains the
 section of the deprecated benchmarking recipes, which reject `--benchmark`.
+
+A benchmark run reads no data: every dataset that can serve mock token ids (the
+Megatron and NanoGPT pretraining datasets) gets `mock: true`, so a pretraining recipe
+can be benchmarked before its data is downloaded or preprocessed. The mock dataset
+keeps the sequence length, sample fields and number of samples of the real one, and
+its token ids walk the tokenizer's vocabulary in order without the special tokens,
+which costs no random number generation. A dataset that sets `mock` itself keeps
+that setting, so `--dataset.mock false` benchmarks the real data. A NanoGPT recipe
+without a tokenizer also needs `--dataset.mock_vocab_size`. Like the synthetic
+workloads below, a mock run measures runtime performance, not learning, and MoE
+routing on mock tokens differs from routing on text.
 
 ### How the performance number is computed
 

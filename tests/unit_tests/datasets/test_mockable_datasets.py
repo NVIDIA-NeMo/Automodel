@@ -22,6 +22,7 @@ import numpy as np
 import pytest
 import torch
 
+from nemo_automodel.components.config._arg_parser import parse_args_and_load_config
 from nemo_automodel.components.config.loader import ConfigNode
 from nemo_automodel.components.datasets.llm import megatron_dataset, nanogpt_dataset
 from nemo_automodel.components.datasets.llm.megatron.gpt_dataset import GPTDataset
@@ -263,3 +264,53 @@ def test_a_mock_nanogpt_recipe_loads_batches_without_its_data():
     batch = next(iter(loader))
 
     assert batch["input_ids"].shape == batch["labels"].shape == (2, 8)
+
+
+@pytest.mark.parametrize(
+    "benchmark, dataset_mock, expected",
+    [(True, None, True), (True, False, False), (False, None, False)],
+)
+def test_a_benchmark_run_mocks_the_data_unless_the_dataset_sets_mock(benchmark, dataset_mock, expected):
+    dataset = {"_target_": MEGATRON, "paths": "/missing/text_document", "splits_to_build": "train"}
+    validation = {**dataset, "splits_to_build": "validation", "num_val_samples": 4}
+    if dataset_mock is not None:
+        dataset["mock"] = validation["mock"] = dataset_mock
+    raw = {
+        "dataset": dataset,
+        "validation_dataset": validation,
+        "step_scheduler": {"local_batch_size": 2, "global_batch_size": 8, "max_steps": 5},
+    }
+    if benchmark:
+        raw["benchmark"] = True
+
+    config = RecipeConfig(ConfigNode(raw))
+
+    assert config.dataloader is not None
+    assert config.dataloader.dataset_config.mock is expected
+    assert config.validation_dataloaders["default"].dataset_config.mock is expected
+
+
+def test_a_benchmark_run_leaves_datasets_that_cannot_mock_as_they_are():
+    target = "nemo_automodel.components.datasets.llm.mock_iterable_dataset.MockIterableDataset"
+    raw = {"benchmark": True, "dataset": {"_target_": target}, "step_scheduler": {"global_batch_size": 8}}
+
+    config = RecipeConfig(ConfigNode(raw)).dataloader
+
+    assert config is not None and not isinstance(config.dataset_config, MockableDatasetConfig)
+
+
+def test_the_benchmark_switch_hands_mock_data_to_the_recipe_s_dataset(tmp_path):
+    recipe = tmp_path / "recipe.yaml"
+    recipe.write_text(
+        "step_scheduler: {global_batch_size: 8, local_batch_size: 2, max_steps: 1000}\n"
+        f"dataset: {{_target_: {MEGATRON}, paths: /missing/text_document, seq_length: 16, splits_to_build: train}}\n"
+        "dataloader: {dataloader_type: single}\n"
+        "ci: {perf_testing: {schedule: nightly}}\n"
+    )
+
+    config = RecipeConfig(parse_args_and_load_config(argv=["--config", str(recipe), "--benchmark"])).dataloader
+    assert config is not None
+    dataset = config.build(tokenizer=TOKENIZER, dp_rank=0, dp_world_size=1).dataset
+
+    # The benchmark's 50 steps of 8 samples, none of them read from files.
+    assert isinstance(dataset, GPTDataset) and dataset.is_mock and len(dataset) == 400

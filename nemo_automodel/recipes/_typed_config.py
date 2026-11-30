@@ -42,7 +42,7 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import dataclass, fields, is_dataclass, replace
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, TypeAlias, TypedDict, TypeVar, cast
 
@@ -485,10 +485,18 @@ class RecipeConfig:
             make_collate_fn,
             make_dataset_config,
         )
+        from nemo_automodel.components.datasets.mockable import MockableDatasetConfig
 
         target, dataset_kwargs = _callable_and_kwargs(dataset_node)
         dataset_kwargs.pop("tokenizer", None)
         dataset_config = make_dataset_config(target, dataset_kwargs)
+        # A benchmark run reads no data: a dataset that can mock does, unless it sets `mock` itself.
+        if (
+            self._is_benchmark_run
+            and "mock" not in dataset_kwargs
+            and isinstance(dataset_config, MockableDatasetConfig)
+        ):
+            dataset_config = replace(dataset_config, mock=True)
         loader_kwargs = _as_dict(dataloader_node)
         loader_target = loader_kwargs.pop("_target_", None)
         supported_loader_targets = {
@@ -943,6 +951,11 @@ class RecipeConfig:
         }
         return CheckpointingConfig(**kwargs)
 
+    @property
+    def _is_benchmark_run(self) -> bool:
+        """Whether ``benchmark: true`` (or ``--benchmark``) runs the recipe as its performance benchmark."""
+        return self._raw.get("benchmark") is True
+
     @cached_property
     def benchmark_summary(self) -> "BenchmarkSummaryConfig | None":
         """The end-of-run summary of a benchmark run, or None for an ordinary run.
@@ -953,7 +966,7 @@ class RecipeConfig:
         """
         from nemo_automodel.components.training.benchmark_summary import BenchmarkSummaryConfig
 
-        if self._raw.get("benchmark") is not True:
+        if not self._is_benchmark_run:
             return None
         perf_testing = _as_dict(self._raw.get("ci.perf_testing"))
         return BenchmarkSummaryConfig(
