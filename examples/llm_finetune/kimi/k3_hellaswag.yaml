@@ -115,7 +115,10 @@ validation_dataset:
   _target_: nemo_automodel.components.datasets.llm.squad.make_squad_dataset  #PR4637: nemo_automodel.components.datasets.llm.hellaswag.HellaSwag
   dataset_name: rajpurkar/squad  #PR4637: path_or_dataset: Rowan/hellaswag
   split: validation
-  limit_dataset_samples: 256
+  # One full validation batch for each of the 32 data-parallel ranks
+  # (32 x local_batch_size 128). PP drops incomplete batches, so fewer
+  # samples skip validation on every rank.
+  limit_dataset_samples: 4096
   padding: false  #PR4637: pad_to_max_length: false
   tokenizer:
     _target_: nemo_automodel.NeMoAutoTokenizer.from_pretrained
@@ -124,8 +127,9 @@ validation_dataset:
 
 validation_dataloader:
   _target_: torchdata.stateful_dataloader.StatefulDataLoader
+  # Validation reuses the training PP schedule (64 microbatches of 2 rows), so
+  # batch_size is left unset and defaults to local_batch_size.
   collate_fn: nemo_automodel.components.datasets.utils.default_collater
-  batch_size: 8
 
 optimizer:
   _target_: torch.optim.AdamW
