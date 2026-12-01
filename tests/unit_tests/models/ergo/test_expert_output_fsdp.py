@@ -19,14 +19,14 @@ from nemo_automodel.components._peft.lora import patch_moe_module
 from nemo_automodel.components.models.ergo.layers import ErgoExpertOutputNorm
 from nemo_automodel.components.models.ergo.parallelization import ErgoParallelizer
 from nemo_automodel.components.moe.experts import GroupedExperts
-from tests.unit_tests.models.ergo.test_model import backend, tiny_config, use_cpu_grouped_mm
+from tests.unit_tests.models.ergo.test_model import backend, prepare_spawned_worker, tiny_config
 
 pytestmark = pytest.mark.cpu_only
 
 
 def _worker(rank: int, rendezvous: str, lora: bool, activation_checkpointing: bool) -> None:
     torch.set_num_threads(1)
-    use_cpu_grouped_mm()
+    prepare_spawned_worker()
     dist.init_process_group(
         "gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=2, timeout=timedelta(seconds=20)
     )

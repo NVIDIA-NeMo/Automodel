@@ -22,7 +22,13 @@ from nemo_automodel.components.moe.layers import Gate
 from nemo_automodel.components.moe.parallelizer import parallelize_model
 from nemo_automodel.components.training.utils import scale_grads_and_clip_grad_norm
 from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
-from tests.unit_tests.models.ergo.test_model import backend, native_state, raw_state, tiny_config, use_cpu_grouped_mm
+from tests.unit_tests.models.ergo.test_model import (
+    backend,
+    native_state,
+    prepare_spawned_worker,
+    raw_state,
+    tiny_config,
+)
 
 
 def _worker(
@@ -33,7 +39,7 @@ def _worker(
     world_size: int = 2,
 ) -> None:
     torch.set_num_threads(1)
-    use_cpu_grouped_mm()
+    prepare_spawned_worker()
     dist.init_process_group(
         "gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=world_size, timeout=timedelta(seconds=90)
     )

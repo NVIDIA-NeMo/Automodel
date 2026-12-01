@@ -15,6 +15,7 @@ from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.ergo.config import ErgoConfig
 from nemo_automodel.components.models.ergo.layers import ErgoAttention, ErgoResidual
 from nemo_automodel.components.models.ergo.model import ErgoForCausalLM
+from nemo_automodel.components.moe import experts as moe_experts
 from tests.unit_tests._peft.test_lora_expert_post_transform import _cpu_grouped_mm
 
 
@@ -43,9 +44,17 @@ def backend() -> BackendConfig:
     return BackendConfig(attn="sdpa", linear="torch", experts="torch_mm", dispatcher="torch", rope_fusion=False)
 
 
-def use_cpu_grouped_mm() -> None:
-    """Install the CPU grouped GEMM in a spawned worker, which the autouse fixture does not reach."""
+def prepare_spawned_worker() -> None:
+    """Set up a spawned worker, which the fixtures of the pytest process do not reach.
+
+    The CPU grouped GEMM replaces ``torch._grouped_mm``, which rejects these small CPU operands. The experts'
+    ReLU² runs as its uncompiled function: other test modules set ``TORCH_COMPILE_DISABLE`` at collection time,
+    a spawned worker inherits it before it imports torch, and torch raises when a ``fullgraph=True`` function is
+    called with Dynamo disabled. The worker tests check sharding, precision and gradients, not kernel compilation,
+    so they also skip a cold Inductor build in every worker.
+    """
     torch._grouped_mm = _cpu_grouped_mm
+    moe_experts.relu2_deepep = moe_experts.relu2_deepep._torchdynamo_orig_callable
 
 
 # Published feed-forward tensors whose name or layout differs from the module state: published name, native name,

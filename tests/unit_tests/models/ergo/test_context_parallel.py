@@ -21,14 +21,20 @@ from nemo_automodel.components.distributed.context_parallel.sharder import Conte
 from nemo_automodel.components.distributed.mesh import MeshContext, ParallelismSizes
 from nemo_automodel.components.models.ergo.context_parallel import shard_batch
 from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
-from tests.unit_tests.models.ergo.test_model import make_model, native_state, raw_state, tiny_config, use_cpu_grouped_mm
+from tests.unit_tests.models.ergo.test_model import (
+    make_model,
+    native_state,
+    prepare_spawned_worker,
+    raw_state,
+    tiny_config,
+)
 
 pytestmark = pytest.mark.cpu_only
 
 
 def _worker(rank: int, rendezvous: str, fsdp: bool) -> None:
     torch.set_num_threads(1)
-    use_cpu_grouped_mm()
+    prepare_spawned_worker()
     dist.init_process_group(
         "gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=2, timeout=timedelta(seconds=90)
     )

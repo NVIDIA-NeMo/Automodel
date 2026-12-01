@@ -20,12 +20,12 @@ from nemo_automodel.components.models.ergo.config import ErgoConfig
 from nemo_automodel.components.models.ergo.layers import ErgoExpertOutputNorm
 from nemo_automodel.components.moe.experts import GroupedExperts
 from nemo_automodel.components.moe.parallelizer import ExpertParallel
-from tests.unit_tests.models.ergo.test_model import make_model, use_cpu_grouped_mm
+from tests.unit_tests.models.ergo.test_model import make_model, prepare_spawned_worker
 
 
 def _worker(rank: int, rendezvous: str) -> None:
     torch.set_num_threads(1)
-    use_cpu_grouped_mm()
+    prepare_spawned_worker()
     dist.init_process_group(
         "gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=2, timeout=timedelta(seconds=90)
     )
