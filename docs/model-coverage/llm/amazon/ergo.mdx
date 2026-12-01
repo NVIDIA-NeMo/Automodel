@@ -57,9 +57,9 @@ the shared `ChatDataset` pipeline. Its chat method requires `tokenize=True`.
 
 | Goal | Base recipe | Measured configuration |
 | --- | --- | --- |
-| Text SFT, packed 2K | [HellaSwag SFT](https://github.com/NVIDIA-NeMo/Automodel/blob/f575eab4f453027abdf87814172798efe36af852/examples/llm_finetune/ergo/ergo_hellaswag_sft_pp2_ep64.yaml) | 128 GB200 GPUs; EP64 / PP2 / CP1; compiled normalization; one epoch, 12 updates |
-| Text SFT, packed 128K with context parallelism | [Tulu 3 with TE context parallelism](https://github.com/NVIDIA-NeMo/Automodel/blob/f575eab4f453027abdf87814172798efe36af852/examples/llm_finetune/ergo/ergo_tulu3_packed128k_ep32_pp2_cp32_te.yaml) | 128 GB200 GPUs; EP64 / PP2 / CP64 overrides; 50 updates |
-| LoRA qualification | [HellaSwag LoRA](https://github.com/NVIDIA-NeMo/Automodel/blob/f575eab4f453027abdf87814172798efe36af852/examples/llm_finetune/ergo/ergo_hellaswag_lora_pp.yaml) | Template uses EP8 / PP8; no full-release LoRA training curve reported here |
+| Text SFT, packed 2K | [HellaSwag SFT](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/ergo_hellaswag_sft_pp2_ep64.yaml) | 128 GB200 GPUs; EP64 / PP2 / CP1; compiled normalization; one epoch, 12 updates |
+| Text SFT, packed 128K with context parallelism | [Tulu 3 with TE context parallelism](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/ergo_tulu3_packed128k_ep32_pp2_cp32_te.yaml) | 128 GB200 GPUs; EP64 / PP2 / CP64 overrides; 50 updates |
+| LoRA qualification | [HellaSwag LoRA](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/ergo_hellaswag_lora_pp.yaml) | Template uses EP8 / PP8; no full-release LoRA training curve reported here |
 
 The two measured SFT runs train all 64 layers. Both use FSDP2, HybridEP,
 `torch_mm` experts, activation checkpointing, and pipeline microbatch size 1.
