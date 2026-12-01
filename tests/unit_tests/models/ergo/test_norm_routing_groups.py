@@ -32,7 +32,7 @@ def test_grouped_dispatch_normalizes_each_route_with_its_expert_scale(lora: bool
     weights = torch.rand(4, 2).requires_grad_()
     ids = torch.tensor([[0, 1], [1, 0], [0, 1], [2, 3]])
     valid = torch.tensor([True, True, True, False])
-    actual = experts(x, valid, weights, ids, post_expert_output=norm)
+    actual = experts(x, valid, weights, ids, per_expert_output=norm)
     expected = torch.zeros(4, 16)
     for token in range(3):
         for slot in range(2):

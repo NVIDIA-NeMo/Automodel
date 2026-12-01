@@ -106,11 +106,9 @@ def _compiled_expert_norm() -> Callable[[torch.Tensor, torch.Tensor, float], tor
 class ErgoExpertOutputNorm(nn.Module):
     """Per-expert FP32 scale, sharded on the same expert axis as the MLP.
 
-    The expert module calls it through ``post_expert_output``. ``takes_tokens_per_expert`` asks the grouped GEMM
-    expert paths for the row counts of the expert segments, which say which expert produced each row.
+    The grouped GEMM expert paths call it through ``per_expert_output`` with the row counts of the expert
+    segments, which say which expert produced each row.
     """
-
-    takes_tokens_per_expert = True
 
     def __init__(self, num_experts: int, hidden_size: int, eps: float, *, compile_norm: bool = False) -> None:
         super().__init__()
@@ -242,7 +240,7 @@ class ErgoMoE(MoE):
         if padding_mask is not None:
             valid = ~padding_mask.reshape(-1).bool()
         weights, indices, _ = self.gate(flat, valid, self.cp_mesh)
-        routed = self.experts(flat, valid, weights, indices, post_expert_output=self.experts.output_transform)
+        routed = self.experts(flat, valid, weights, indices, per_expert_output=self.experts.output_transform)
         shared = self.shared_norm(self.shared(flat)).to(x.dtype)
         # The shared expert remains defined for padding rows; the shared loss
         # mask excludes those rows and attention cannot consume padding keys.

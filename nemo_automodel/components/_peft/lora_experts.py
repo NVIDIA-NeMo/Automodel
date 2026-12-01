@@ -29,9 +29,9 @@ from nemo_automodel.components.moe.experts import (
     GroupedExperts,
     GroupedExpertsDeepEP,
     _apply_bias,
+    _apply_per_expert_output,
     _apply_router_weight_fp32,
     _permute_tokens_for_grouped_mm,
-    _post_expert_output,
 )
 from nemo_automodel.shared.utils import dtype_from_str
 
@@ -230,6 +230,7 @@ class GroupedExpertsLoRA(GroupedExperts):
         weights: torch.Tensor,
         indices: torch.Tensor,
         post_expert_output: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        per_expert_output: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Forward pass for GroupedExpertsLoRA with LoRA injection.
 
@@ -243,6 +244,8 @@ class GroupedExpertsLoRA(GroupedExperts):
             indices: Global expert IDs [local_tokens, topk].
             post_expert_output: Optional transform applied after each expert's
                 down projection and before after-down router weighting.
+            per_expert_output: Optional transform that differs per expert, applied at the same point
+                on the grouped GEMM path with the per-expert row counts [local_experts].
 
         Returns:
             Combined local activations [local_tokens, expert_dim], with x's dtype.
@@ -305,8 +308,11 @@ class GroupedExpertsLoRA(GroupedExperts):
                 n_local_experts,
                 experts_start_idx,
                 post_expert_output,
+                per_expert_output,
             )
         else:
+            if per_expert_output is not None:
+                raise ValueError("per_expert_output requires the grouped GEMM expert path")
             y = self._forward_loop_lora(
                 x,
                 weights,
@@ -456,6 +462,7 @@ class GroupedExpertsLoRA(GroupedExperts):
         n_local_experts: int,
         experts_start_idx: int,
         post_expert_output: Callable[[torch.Tensor], torch.Tensor] | None,
+        per_expert_output: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None,
     ) -> torch.Tensor:
         """Apply grouped expert weights and LoRA to routed tokens.
 
@@ -521,7 +528,9 @@ class GroupedExpertsLoRA(GroupedExperts):
                 )
 
             if post_expert_output is not None:
-                output2 = _post_expert_output(post_expert_output, output2, tokens_per_expert)
+                output2 = post_expert_output(output2)
+            if per_expert_output is not None:
+                output2 = _apply_per_expert_output(per_expert_output, output2, tokens_per_expert)
 
             if self.config.apply_router_weight_after_down:
                 output2 = _apply_router_weight_fp32(output2, permuted_probs, torch.float32)
@@ -545,7 +554,9 @@ class GroupedExpertsLoRA(GroupedExperts):
             output2 = torch.matmul(output1_, down_projs[0])
             output2 = output2 + torch.matmul(torch.matmul(output1_ * 0, lora_down_A[0]), lora_down_B[0]) * self.scale
             if post_expert_output is not None:
-                output2 = _post_expert_output(post_expert_output, output2, None)
+                output2 = post_expert_output(output2)
+            if per_expert_output is not None:
+                output2 = _apply_per_expert_output(per_expert_output, output2, None)
             if self.config.apply_router_weight_after_down:
                 # Same after-down weighting as the token path; see _forward_loop.
                 output2 = _apply_router_weight_fp32(output2, dummy_weight, torch.float32)
@@ -722,6 +733,7 @@ class GroupedExpertsDeepEPLoRA(GroupedExpertsDeepEP):
         weights: torch.Tensor,
         indices: torch.Tensor,
         post_expert_output: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        per_expert_output: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Apply LoRA while preserving the base expert transform and routing order.
 
@@ -733,6 +745,8 @@ class GroupedExpertsDeepEPLoRA(GroupedExpertsDeepEP):
             post_expert_output: Optional transform from [routed_tokens, hidden] to the same layout,
                 applied after the down projection and before router weighting when
                 apply_router_weight_after_down is enabled.
+            per_expert_output: Optional transform that differs per expert, applied at the same point
+                with the per-expert row counts [local_experts].
 
         Returns:
             Combined expert output of shape [local_tokens, hidden], with x's dtype.
@@ -804,7 +818,9 @@ class GroupedExpertsDeepEPLoRA(GroupedExpertsDeepEP):
             output2 = output2 + torch.matmul(torch.matmul(output1_ * 0, lora_down_A[0]), lora_down_B[0]) * self.scale
 
         if post_expert_output is not None:
-            output2 = _post_expert_output(post_expert_output, output2, tokens_per_expert)
+            output2 = post_expert_output(output2)
+        if per_expert_output is not None:
+            output2 = _apply_per_expert_output(per_expert_output, output2, tokens_per_expert)
         if self.config.apply_router_weight_after_down:
             output2 = _apply_router_weight_fp32(output2, permuted_probs, compute_dtype)
         assert self.token_dispatcher is not None

@@ -333,11 +333,11 @@ def test_expert_norm_inactive_routes_and_lora(lora, active):
     weights = torch.full((3, 2), 0.5, requires_grad=True)
     indices = torch.tensor([[0, 1]]).expand(3, 2)
     mask = torch.full((3,), active)
-    actual = experts(values, mask, weights, indices, post_expert_output=norm)
+    actual = experts(values, mask, weights, indices, per_expert_output=norm)
     assert actual.shape == values.shape
     assert torch.isfinite(actual).all()
     if lora:
-        torch.testing.assert_close(actual, original(values, mask, weights, indices, post_expert_output=norm))
+        torch.testing.assert_close(actual, original(values, mask, weights, indices, per_expert_output=norm))
     actual.square().sum().backward()
     assert values.grad is not None and weights.grad is not None
     for name, param in experts.named_parameters():

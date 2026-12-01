@@ -71,14 +71,14 @@ def _worker(rank: int, rendezvous: str) -> None:
                     torch.ones(count, dtype=torch.bool),
                     weights,
                     indices[start : start + count],
-                    post_expert_output=sharded.output_transform,
+                    per_expert_output=sharded.output_transform,
                 )
                 expected = reference(
                     all_values,
                     torch.ones(sum(counts), dtype=torch.bool),
                     all_weights,
                     indices,
-                    post_expert_output=reference.output_transform,
+                    per_expert_output=reference.output_transform,
                 )
                 torch.testing.assert_close(actual, expected[start : start + count], rtol=1e-5, atol=1e-5)
                 actual.square().sum().backward()

@@ -62,11 +62,13 @@ def _worker(rank: int, rendezvous: str, lora: bool, activation_checkpointing: bo
             indices = torch.tensor([[0, 1], [2, 3]] if rank == 0 else [[0, 1], [0, 1]])[:count]
             valid = torch.ones(count, dtype=torch.bool)
             actual = (
-                checkpoint(model, values, valid, weights, indices, model.output_transform, use_reentrant=False)
+                checkpoint(model, values, valid, weights, indices, None, model.output_transform, use_reentrant=False)
                 if activation_checkpointing
-                else model(values, valid, weights, indices, model.output_transform)
+                else model(values, valid, weights, indices, per_expert_output=model.output_transform)
             )
-            expected = reference(expected_values, valid, expected_weights, indices, reference.output_transform)
+            expected = reference(
+                expected_values, valid, expected_weights, indices, per_expert_output=reference.output_transform
+            )
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
             actual.square().sum().backward()
             expected.square().sum().backward()
