@@ -126,7 +126,9 @@ ci:
     vllm_merge_lora: true  # vLLM can't serve LoRA on fused mamba layers; deploy the merged adapter instead
     distributed.tp_size: 1  # Native Nemotron-H currently advertises TP1 support.
     tokenizer_name: nvidia/NVIDIA-Nemotron-Nano-9B-v2
+    # Pair the remote-code HF receiver with the legacy adapter export.
     trust_remote_code: true
+    checkpoint.v4_compatible: true
     hf_device_map_auto: true
     dataset.limit_dataset_samples: 500
     validation_dataset.limit_dataset_samples: 500

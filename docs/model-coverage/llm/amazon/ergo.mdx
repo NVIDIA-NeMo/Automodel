@@ -1,0 +1,274 @@
+---
+title: "Ergo"
+subtitle: "HellaSwag SFT and packed Tulu 3 with context parallelism"
+description: "Fine-tune Ergo with NeMo AutoModel using HellaSwag SFT and packed Tulu 3 sequences with context parallelism, including measured training loss curves."
+slug: model-coverage/large-language-models/amazon/ergo
+checkpoint_source: local
+checkpoint_publisher: amazon
+---
+
+Ergo is a text-only Mixture-of-Experts model with approximately 1.106 trillion
+stored parameters. NeMo AutoModel provides a native model implementation,
+SentencePiece tokenizer, checkpoint adapter, and distributed fine-tuning recipes
+for the full 64-layer Ergo checkpoint.
+
+These recipes load a prepared local Ergo checkpoint. Obtain the access-controlled
+source weights for your environment and prepare them as described below.
+
+<Note>
+The complete model finished the HellaSwag and Tulu 3 training runs reported
+below. These short runs establish training execution for the listed settings.
+Full-model logits parity with SGLang and strict BF16 reference-gradient parity
+remain unresolved. The training curves do not establish those numerical gates
+or downstream model quality.
+</Note>
+
+## Model Reference
+
+### Model Architecture
+
+| Property | Value |
+| --- | --- |
+| Architecture | `ErgoForCausalLM` |
+| Model type | `ergo` |
+| Task | Text generation; no vision encoder |
+| Stored parameters | Approximately 1.106T |
+| Language backbone | 64 layers, hidden size 8192 |
+| Attention | GQA; three local layers followed by one global layer |
+| Local attention | 512-token causal window, including the current token; interleaved RoPE |
+| Global attention | Full causal attention, without RoPE |
+| Experts | 256 routed experts, top-8 sigmoid routing, plus a shared expert |
+| Feed-forward activation | ReLU squared; one leading dense layer, then MoE layers |
+| Source precision | BF16 and FP32 tensors |
+| Embedding and LM head | Untied |
+
+Attention applies per-head Q/K normalization. Each expert applies its own
+output RMSNorm before routing-weight multiplication and reduction. Correction
+bias changes expert selection, while normalized unbiased sigmoid scores weight
+the selected experts. Correction biases remain fixed during fine-tuning.
+Residual arithmetic, learned normalization/residual scales, and router
+arithmetic retain FP32; branch compute can use BF16.
+
+The model-owned tokenizer supports reasoning and tool turns. Chat boundaries
+use explicit CONTROL IDs, and `NeMoAutoTokenizer` provides assistant masks for
+the shared `ChatDataset` pipeline. Its chat method requires `tokenize=True`.
+
+## Choose a Workflow
+
+| Goal | Base recipe | Measured configuration |
+| --- | --- | --- |
+| Text SFT, packed 2K | [HellaSwag SFT](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/ergo_hellaswag_sft_pp2_ep64.yaml) | 128 GB200 GPUs; EP64 / PP2 / CP1; compiled normalization; one epoch, 12 updates |
+| Text SFT, packed 128K with context parallelism | [Tulu 3 with TE context parallelism](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/ergo_tulu3_packed128k_ep32_pp2_cp32_te.yaml) | 128 GB200 GPUs; EP64 / PP2 / CP64 overrides; 50 updates |
+| LoRA qualification | [HellaSwag LoRA](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/ergo_hellaswag_lora_pp.yaml) | Template uses EP8 / PP8; no full-release LoRA training curve reported here |
+
+The two measured SFT runs train all 64 layers. Both use FSDP2, HybridEP,
+`torch_mm` experts, activation checkpointing, and pipeline microbatch size 1.
+EP overlaps the data/context mesh: EP64 / PP2 / CP64 uses 128 GPUs, not
+64 times 2 times 64 GPUs.
+
+## Prepare the Checkpoint and Data
+
+Follow the [installation instructions](/get-started/installation) and the
+[Slurm cluster guide](/job-launchers/slurm-cluster). The measured environment
+requires HybridEP, Transformer Engine for Tulu attention and FusedAdam, and
+Cut Cross-Entropy for the fused loss.
+
+The source checkpoint stores experts in range-based blocks and lacks a standard
+weight index. Convert it once into a separate directory:
+
+```bash
+uv run python tools/checkpoint/prepare_ergo.py /path/to/source/model --verify-only
+uv run python tools/checkpoint/prepare_ergo.py /path/to/source/model /path/to/prepared-ergo
+```
+
+The converter renames and transposes tensors, exposes individual experts, and
+writes an index so each PP stage and EP rank can load its own weights. It checks
+headers, tensor coverage, duplicate expert ranges, and free space, streams
+bounded chunks, and publishes the index last. Header validation does not verify
+payload checksums; an interrupted import needs a new destination.
+
+Router import rounds weights through BF16 once by default to match the pinned
+serving loader. `--preserve-router` selects a different import policy. Training
+checkpoint exports preserve updated FP32 values. Reuse the prepared checkpoint
+when changing batch size, learning rate, or parallelism; those changes do not
+require another conversion.
+
+Keep runtime code, compiler caches, dataset caches, and logs on node-local
+storage. The measured runs reused the prepared shared checkpoint, with local
+metadata/indexes and bounded staging of reusable runtime and dataset archives.
+They did not copy the entire checkpoint to every node.
+
+### HellaSwag
+
+The HellaSwag preprocessor supervises the correct ending and masks context and
+padding. NEAT packing preserves document boundaries in 2048-token rows. The
+validation input uses the full validation split: a 1024-example subset packs
+into too few rows for a complete DP64 batch. With `drop_last: true`, only
+complete batches contribute to validation.
+
+### Tulu 3: Packed Sequences with Context Parallelism
+
+CP64 requires document alignment to 128 tokens (`2 * cp_size`). The measured
+CP64 run used a separately retained 128-aligned dataset; changing only the
+training YAML does not realign existing packs. Repacking the original 416 rows
+produced 432 rows while preserving all 63,347 documents and their real token
+content. Freeze and reuse that aligned dataset and row order for comparisons.
+
+The following launch example assumes the 128-aligned dataset already exists.
+TE context parallelism distributes each 131,072-token microbatch across 64
+ranks, yielding 2048 tokens per rank. THD boundaries preserve causal attention
+within each document, including the model's local-attention windows.
+
+## Run HellaSwag SFT
+
+Run from a checkout containing the Ergo implementation. Point the checkpoint
+and dataset variables to locations visible to every worker, and choose a
+node-local output directory on each node:
+
+```bash
+export ERGO_CHECKPOINT=/path/to/prepared-ergo
+export ERGO_HELLASWAG_DATASET=/path/to/hellaswag
+export ERGO_OUTPUT_DIR=/raid/ergo-output
+export WANDB_ENTITY=your-wandb-entity
+export WANDB_PROJECT=ergo-finetuning
+export WANDB_RUN_ID=ergo-hellaswag-001
+export TORCHDYNAMO_DISABLE=0
+mkdir -p "${ERGO_OUTPUT_DIR}"
+```
+
+Within a 32-node allocation with four GB200 GPUs per node, run one launcher
+per node. Set `NODE_RANK` from 0 to 31 and `MASTER_ADDR` to the first node's
+reachable hostname. Authenticate W&B before launching:
+
+```bash
+torchrun --nnodes=32 --nproc-per-node=4 \
+  --node-rank="${NODE_RANK}" \
+  --rdzv-id="${WANDB_RUN_ID}" \
+  --rdzv-backend=c10d --rdzv-endpoint="${MASTER_ADDR}:29500" \
+  -m nemo_automodel.cli.app \
+  examples/llm_finetune/ergo/ergo_hellaswag_sft_pp2_ep64.yaml \
+  --model.pretrained_model_name_or_path "${ERGO_CHECKPOINT}" \
+  --model.backend.compile_norm=true \
+  --wandb.enable=true --wandb.mode=online \
+  --wandb.entity="${WANDB_ENTITY}" --wandb.project="${WANDB_PROJECT}" \
+  --wandb.id="${WANDB_RUN_ID}" --wandb.name="${WANDB_RUN_ID}" \
+  --wandb.dir="${ERGO_OUTPUT_DIR}/wandb"
+```
+
+Compiled normalization reduces temporary activation memory in the expert and
+shared-expert RMSNorm operations. It must run with Dynamo enabled. Both SFT
+recipes disable checkpoint writing by default; configure checkpoint retention
+explicitly for training whose updated weights must be saved.
+
+## Run Tulu 3 SFT with Packed Sequences and Context Parallelism
+
+The checked-in recipe defaults to 64 GPUs with EP32 / PP2 / CP32. Apply the
+following overrides for the measured 128-GPU topology, using the aligned
+packs described above. The completed baseline used eager normalization and
+disabled Dynamo:
+
+```bash
+export ERGO_TULU_PACKS=/path/to/ergo-tulu3-128k-aligned128/train
+export WANDB_RUN_ID=ergo-tulu3-001
+export TORCHDYNAMO_DISABLE=1
+
+torchrun --nnodes=32 --nproc-per-node=4 \
+  --node-rank="${NODE_RANK}" \
+  --rdzv-id="${WANDB_RUN_ID}" \
+  --rdzv-backend=c10d --rdzv-endpoint="${MASTER_ADDR}:29500" \
+  -m nemo_automodel.cli.app \
+  examples/llm_finetune/ergo/ergo_tulu3_packed128k_ep32_pp2_cp32_te.yaml \
+  --model.pretrained_model_name_or_path "${ERGO_CHECKPOINT}" \
+  --dataset.dataset_path="${ERGO_TULU_PACKS}" \
+  --distributed.ep_size=64 --distributed.cp_size=64 \
+  --model.backend.dispatcher_hybridep_max_tokens_per_rank=2048 \
+  --model.backend.compile_norm=false \
+  --packed_sequence.pad_to_multiple_of=128 \
+  --checkpoint.checkpoint_dir="${ERGO_OUTPUT_DIR}/tulu" \
+  --wandb.enable=true --wandb.mode=online \
+  --wandb.entity="${WANDB_ENTITY}" --wandb.project="${WANDB_PROJECT}" \
+  --wandb.id="${WANDB_RUN_ID}" --wandb.name="${WANDB_RUN_ID}" \
+  --wandb.dir="${ERGO_OUTPUT_DIR}/wandb"
+```
+
+## Training Measurements
+
+Both runs completed on OCI HSG using 32 nodes with four GB200 GPUs per node,
+short QoS, and online W&B logging. Completion reports from all 128 ranks
+confirmed the expected optimizer updates. Model checkpoint writing was disabled,
+so these measurements do not qualify full-release checkpoint save/resume.
+
+| Setting | HellaSwag | Tulu 3 |
+| --- | --- | --- |
+| Job / W&B | [9478845](https://wandb.ai/nvidia/automodel-ergo-sft/runs/hsg-9478845) | [9476973](https://wandb.ai/nvidia/automodel-ergo-sft/runs/hsg-9476973) |
+| EP / PP / CP / DP | 64 / 2 / 1 / 64 | 64 / 2 / 64 / 1 |
+| Packing / sequence length | NEAT / 2048 | THD / 131,072 |
+| Global / local batch | 128 / 2 | 8 / 8 |
+| Pipeline | 1F1B; 32 layers per stage | Interleaved1F1B; VPP2; 16 layers per virtual stage |
+| Attention | SDPA | Transformer Engine |
+| Model / compute dtype | FP32 masters / BF16 compute | BF16 model and compute; optimizer FP32 masters |
+| Optimizer | AdamW, `foreach: false` | TE FusedAdam, BF16 moments, parameter remainders |
+| Learning rate | 1e-4 peak; cosine to 1e-5; 10 warmup steps | 5e-6; constant after 5 warmup steps |
+| Weight decay / betas / epsilon | 0.1 / (0.9, 0.95) / 1e-8 | 0.1 / (0.9, 0.95) / 1e-8 |
+| Compiled normalization | Enabled | Disabled |
+| Completed updates | 12; one packed-loader epoch | 50 |
+| First to last training loss | 2.2435 to 1.7765 | 0.7332 to 0.6113 |
+| Validation loss | 1.8048 after update 10 | Not measured |
+| Allocation elapsed time | 14m 49s | 46m 38s |
+
+Allocation times include preparation and cleanup; they are not training-only
+benchmarks. HellaSwag supervises correct endings, while Tulu supervises assistant
+turns. Their losses therefore measure different objectives and are not directly
+comparable.
+
+### HellaSwag loss
+
+![Ergo HellaSwag loss over 12 optimizer updates, with validation after update 10](./ergo-hellaswag-loss.png)
+
+Every recorded training point is shown without smoothing. The diamond is the
+single recorded validation result, taken from complete batches of the packed
+validation split. It is a next-token loss, not HellaSwag multiple-choice accuracy.
+
+### Tulu 3 loss: Packed Sequences with CP64
+
+![Ergo Tulu 3 packed-sequence training loss over 50 optimizer updates with TE context parallelism at CP64](./ergo-tulu3-loss.png)
+
+This is the completed eager-normalization baseline. It must not be interpreted
+as a result for the later compiled-normalization rerun or the latest PR commit.
+The fluctuations reflect different packed training batches; no validation curve
+was collected.
+
+### Measurement provenance
+
+Figures use the retained rank-zero `training.jsonl` records, with `loss` on the
+y-axis and `step + 1` on the x-axis. HellaSwag's validation record has logged
+`step: 9`, shown as completed update 10.
+
+HellaSwag used the compiled-normalization implementation from `5f06b5ba` on its
+retained runtime baseline. Tulu used the retained runtime based on `d8164538`.
+These were packaged runtimes, not clean checkouts of the later PR head
+`b21db815`. A Tulu rerun at that head with compiled normalization is separate
+and is not included in these completed-run measurements.
+
+## Distributed and Kernel Support
+
+The measured paths combine FSDP2, HybridEP, `torch_mm` experts, pipeline
+parallelism, activation checkpointing, and fused linear cross entropy. Tulu
+additionally exercises packed TE context parallelism at CP64. Keep dense and
+MoE `reshard_after_forward` enabled for these capacity points, and preserve the
+recipe's batch, microbatch, and parallelism relationships.
+
+Tensor parallelism greater than one is rejected. Full-release LoRA, other
+parallel layouts, the advertised 1M context limit, and quantized training are
+not established by these runs. Reduced-fixture loading, optimizer continuation,
+and LoRA tests are distinct from full-release qualification.
+
+HybridEP's BF16 combine and the fused BF16 loss path differ from strict FP32
+reference reductions and head backward. Some strict BF16 gradient and
+attention-reference numerical gates remain failing. Decreasing training loss
+does not replace those checks. The architecture and protocol reference is
+SGLang revision `bd598c4f927288ea5c2bb9e84359f51d9c0b5aaf` (Apache-2.0);
+full-model serving-logit parity remains unresolved.
+
+See the [LLM fine-tuning guide](/recipes-e2e-examples/sft-peft) for shared
+training options.

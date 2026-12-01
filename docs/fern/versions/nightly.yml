@@ -68,6 +68,13 @@ navigation:
                 path: ../../model-coverage/llm/allenai/olmo2.mdx
               - page: "OLMoE-1B-7B-0924"
                 path: ../../model-coverage/llm/allenai/olmoe.mdx
+          - section: "Amazon"
+            icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRrABAABXRUJQVlA4TKMBAAAvE8AEAIfjIJIkReo5fvT1/lUw88902XAbgG3bgHQb/f8t/sfpvUcE4DaSJEXqYz7pHvw37lXmn+ma/8CUBUAhAgCkQpOF3/8Pw4IAy7Bgw5AKhFlmGZAALDTV6ofa2PeYX5oopMKbL//uTRm++Pq3HyJl//HVy0t30/5ozNF8Guk6ChTavhQoRJaaKDyeD9/2BeV0OcsWigEX7o8bSn78kfGvkBUEGJDQoPCvZBmAhWo/qWRJWDBsg6lCoEE4hErv34cMDIQSSOMrRjJMMCxF+7YvM0EAAQJhJ1CQbdGvtveT1/NjszSUlcalRo11bnoNxrE1anVbvwDLtm3T0cqObdsp27btlG30/9toQET/J4B/WEgSQkJCAhCAeF8gHK04/XYPTZZABI8HrwcNX40eXNQPO4/Wum+mN7YGzk5abFObx4vjE6tz86dtS5Njvbf9Kz3uy+3dmZGh2fP6zt513/768uBCF83tlVjcFw50RKtvtcYGWzDkAkovxSSQLb/meF8WQ+Hp7v7h8Tmf1vuACRKZTIovmswAJpPxU2A1Gq384wA="/></svg>'
+            slug: amazon
+            path: ../../model-coverage/llm/amazon/index.mdx
+            contents:
+              - page: "Ergo"
+                path: ../../model-coverage/llm/amazon/ergo.mdx
           - section: "BAAI"
             icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRkwCAABXRUJQVlA4TD8CAAAvE8AEAG8FoY0kSVLUrA7R4TjUR+j/eiozaECOJNlVVPNQV0zBb67YpXffFzPTDTuSJFdRzQIu4f8/vojTt2K65j+0MQQgDAEIpAHSEGFpiB6+mDFAuQ6aKITyP8SHQEtJAamtpJAqVKo1DftietixWJAAoYKRUira4bxRMCIr1tN1LnPE/6vFwXp1xTDH4Xf+OLP9vLekmpFC9tiMtlRQw9/yrwlqCEfXcpYtDYjfT2sjlqsMgCzpgpFscbCX7XaMKRDNvUAJARHK4QgCvdxjexNVkPhb/rx/P9kypALj7kPH9rF1KGk5oGK63Cz/c9Iqknb2BUNDoKSiivXxu/x7ez79zen18dDLREAaKlGIEOqoWlsZS6JJa8adhxE6UsF+NZSJMlGIcg38b8v3/49UC+3etq3j5KSxvT3f7h4xPF0BiLZtm272RVzbVmqbqW1bSW03qG3bxl+6/YGI/k8A/jXnnAKg/APOAXAAoPiUAASAt1xuAUosXRgAONgDAqfsrNx8R47kphBiDJuyYivYFsXFpjT6wamiKhNGiKmtiyZ2JYqk9GpfxJeG1bvDtDBRkQfbgrTUnBov64YElGcIw1ucPZtDDSsjI6I8YB60DLcA+AQCwa7wP3g/Mdu9Pl3bODo+x/7tJfYuDhdnJ18fp5ae7uYm+rbGOobfunS98xrt6sP0wv3NgK5TPNrWLesZV88MqVeUgyNnV/2qZ/327dYdpeplfdMAUrFQIpRAIhLCRA9fZ/iUMcY++W32owA="/></svg>'
             slug: baai

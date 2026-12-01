@@ -1508,3 +1508,19 @@ def test_osft_rejects_unsupported_combinations(kwargs, message):
         mesh = MagicMock(tp_size=1, ep_size=2)
     with pytest.raises(NotImplementedError, match=message):
         _validate_osft_support(kwargs.get("peft_config"), None, None, None, mesh, None)
+@pytest.mark.parametrize(("config_kwargs", "expected"), [({}, True), ({"pp_p2p_per_edge": False}, False)])
+def test_instantiate_pipeline_forwards_per_edge_p2p(config_kwargs, expected):
+    from nemo_automodel._transformers.infrastructure import _instantiate_pipeline
+    from nemo_automodel.components.distributed.pipelining.config import PipelineConfig
+
+    pp_mesh = SimpleNamespace(size=lambda: 2, get_local_rank=lambda: 0, get_group=lambda *_, **__: None)
+    mesh = SimpleNamespace(
+        device_mesh={"pp": pp_mesh},
+        moe_mesh=None,
+        pp_size=2,
+        pipeline_axis_kwargs=lambda: {"pp_axis_name": "pp"},
+    )
+
+    pipeline = _instantiate_pipeline(PipelineConfig(**config_kwargs), mesh, device=torch.device("cpu"))
+
+    assert pipeline.pp_p2p_per_edge is expected
