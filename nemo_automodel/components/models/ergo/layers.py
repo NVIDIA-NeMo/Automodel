@@ -123,6 +123,13 @@ class ErgoExpertOutputNorm(nn.Module):
         Expert slicing and distributed operations stay outside this pure tensor
         core. As in Muse Spark, autograd and enclosing checkpoint recomputation
         remain active while selective-checkpoint dispatch accounting is suspended.
+
+        Args:
+            values: Rows of one expert, shape [rows, hidden], in the compute dtype.
+            scale: That expert's FP32 scale, shape [hidden].
+
+        Returns:
+            Normalized rows of shape [rows, hidden] in the dtype of ``values``.
         """
         if self._compiled_core is None:
             return _expert_norm_core(values, scale, self.eps)
@@ -180,6 +187,15 @@ class ErgoGate(Gate):
     """Use the common gate lifecycle with Ergo's exact selected-score division."""
 
     def _route_scores(self, logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Select experts by corrected sigmoid scores and weight them by the uncorrected scores.
+
+        Args:
+            logits: Router logits of shape [tokens, experts] for this rank's tokens.
+
+        Returns:
+            FP32 routing weights [tokens, top_k] (the selected sigmoid scores divided by their sum, times
+            ``route_scale``), int64 expert indices [tokens, top_k], and the FP32 sigmoid scores [tokens, experts].
+        """
         scores = torch.sigmoid(logits.float())
         selection = scores + self._local_score_correction_bias()
         indices = replay_selection(self.router_replay, selection.topk(self.topk, dim=-1).indices)
@@ -239,7 +255,17 @@ class ErgoMoE(MoE):
         self.experts.output_transform = norm.requires_grad_(False)
 
     def forward(self, x: torch.Tensor, padding_mask: torch.Tensor | None = None) -> torch.Tensor:
-        """Normalize routes before weighted reduction; add normalized shared rows."""
+        """Normalize routes before weighted reduction; add normalized shared rows.
+
+        Args:
+            x: Branch input of shape [..., hidden], e.g. [batch, sequence, hidden], in the compute dtype.
+            padding_mask: Optional boolean padding flags with the leading shape of ``x``; padded tokens are not
+                routed.
+
+        Returns:
+            Tensor with the shape and dtype of ``x``: the routed experts' weighted sum plus the normalized shared
+            expert, each in the dtype of ``x``, added in FP32.
+        """
         flat = x.reshape(-1, self.dim)
         valid = torch.ones(flat.shape[0], device=x.device, dtype=torch.bool)
         if padding_mask is not None:
@@ -495,7 +521,20 @@ class ErgoBlock(nn.Module):
         padding_mask: torch.Tensor | None = None,
         **attn_kwargs: Any,
     ) -> torch.Tensor:
-        """Return FP32 residual states with unchanged token shape and ownership."""
+        """Return FP32 residual states with unchanged token shape and ownership.
+
+        Args:
+            residual: FP32 residual states [batch, sequence, hidden] (the CP-local sequence under context
+                parallelism), or [tokens, hidden] for native THD inputs.
+            positions: Integer RoPE positions with the leading shape of ``residual``.
+            attention_mask: Optional document IDs [batch, sequence], zero for padding, or a boolean allow-mask
+                [batch, 1, sequence, sequence]; see ``ErgoAttention.forward``.
+            padding_mask: Optional boolean padding flags with the leading shape of ``residual``.
+            **attn_kwargs: Backend-specific packed attention metadata, passed to the attention.
+
+        Returns:
+            FP32 residual states with the shape of ``residual``.
+        """
         attention = self.attention(
             self.attention_norm(residual).to(self.compute_dtype), positions, attention_mask, **attn_kwargs
         )
