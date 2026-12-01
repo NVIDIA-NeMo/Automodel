@@ -229,9 +229,11 @@ def _join_transport(
             )
         _runtime.api, _runtime.group, _runtime.settings = api, group, settings
         if zero_copy:
-            # Collective: every EP rank registers each buffer as one window.
-            _runtime.expert_output = api.symm_mem_alloc((recv_capacity, hidden_dim), torch.bfloat16, group)
-            _runtime.expert_input_grad = api.symm_mem_alloc((recv_capacity, hidden_dim), torch.bfloat16, group)
+            # Collective: every EP rank registers each buffer as one window on the group NCCL-EP uses.
+            _runtime.expert_output = api.symm_mem_alloc((recv_capacity, hidden_dim), torch.bfloat16, transport_group)
+            _runtime.expert_input_grad = api.symm_mem_alloc(
+                (recv_capacity, hidden_dim), torch.bfloat16, transport_group
+            )
     elif _runtime.group is not group or _runtime.settings != settings:
         raise ValueError("NCCL-EP supports one EP group and one capacity/shape configuration per process")
     return api

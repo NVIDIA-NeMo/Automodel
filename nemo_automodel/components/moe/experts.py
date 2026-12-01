@@ -1840,11 +1840,12 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
         Returns:
             True when the grouped expert GEMMs have routed rows to process.
         """
-        if self.dispatch_rows_never_empty:
-            return True
-        if self.dispatcher_backend == "nccl_ep":
-            return hidden_states.shape[0] > 0
-        return bool(torch.count_nonzero(tokens_per_expert) > 0)
+        return _has_dispatched_rows(
+            hidden_states,
+            tokens_per_expert,
+            never_empty=self.dispatch_rows_never_empty,
+            dispatcher_backend=self.dispatcher_backend,
+        )
 
     def _routed_rows_activation(
         self, tokens_per_expert: torch.Tensor
