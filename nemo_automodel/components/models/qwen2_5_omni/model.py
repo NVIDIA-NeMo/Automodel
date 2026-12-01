@@ -27,7 +27,8 @@ this module is intentionally minimal:
   no custom rewrite is needed);
 - adds :class:`HFCheckpointingMixin` for NeMo-compatible save/load;
 - attaches :class:`Qwen2_5OmniStateDictAdapter` for ``thinker.*`` prefix
-  handling;
+  handling and the mapping between the published checkpoint names and the
+  Transformers 5.22 module layout;
 - does NOT inherit ``MoEFSDPSyncMixin`` (dense, no experts).
 """
 
@@ -115,10 +116,10 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
         self.lm_head = LMHead.from_linear(self.lm_head, logits_dtype=logits_dtype)
 
         # HF Qwen2.5-Omni declares ``audio_tower.audio_bos_eos_token`` as an
-        # ``nn.Embedding(2, output_dim)`` (modeling_qwen2_5_omni.py:751) but it
-        # is never indexed in any forward (audio BOS/EOS are routed through the
-        # text tokenizer's ``embed_tokens`` instead). The unused parameter
-        # still has ``requires_grad=True``, so it ends up in the AdamW
+        # ``nn.Embedding(2, output_dim)`` (``Qwen2_5OmniAudioEncoder.__init__``)
+        # but it is never indexed in any forward (audio BOS/EOS are routed
+        # through the text tokenizer's ``embed_tokens`` instead). The unused
+        # parameter still has ``requires_grad=True``, so it ends up in the AdamW
         # ``param_groups`` and gets no gradients during training -> its AdamW
         # state stays empty -> DCP save omits its ``step``/``exp_avg`` keys ->
         # DCP load template expects them -> ``RuntimeError("Missing key in
@@ -126,9 +127,9 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
         # masked as ``TypeError: cannot pickle code objects`` by DCP's
         # exception-propagation tuple. Delete the dead embedding here so it
         # never enters the optimizer; ``Qwen2_5OmniStateDictAdapter.from_hf``
-        # also strips the matching HF checkpoint key.
-        if hasattr(self, "audio_tower") and hasattr(self.audio_tower, "audio_bos_eos_token"):
-            del self.audio_tower.audio_bos_eos_token
+        # also strips the matching HF checkpoint key. Transformers 5.22 keeps
+        # the audio tower on the inner ``Qwen2_5OmniThinkerModel``.
+        del self.model.audio_tower.audio_bos_eos_token
 
         self.backend = backend or BackendConfig()
         text_config = thinker_config.text_config if hasattr(thinker_config, "text_config") else thinker_config
