@@ -121,8 +121,8 @@ TE current scaling; 10 warmup and 20 measured steps.
 
 - Workload, step counts and TFLOPs as in the GB300 BF16 row: tokens/sec/GPU times the same 75.87 GFLOPs per token.
 - TE NVFP4 for the routed and shared experts and the Mamba input projections of the first 74 layers, MXFP8 for their Mamba output projections, and BF16 for the last 14 layers, the attention and latent projections, the MTP head and `lm_head`.
-- With `NVTE_USE_FAST_MATH=1`: 4.696 s per step, 1,195.41 TFLOPs/sec/GPU, 13,955.62 tokens/sec/GPU.
-- The same recipe without `te_nvfp4`: 5.708 s per step, 983.56 TFLOPs/sec/GPU, 11,482.37 tokens/sec/GPU. The BF16 row above is a different, faster BF16 setting.
+- With `NVTE_USE_FAST_MATH=1`: 4.696 s per step, 1,058.88 TFLOPs/sec/GPU, 13,955.62 tokens/sec/GPU.
+- The same recipe without `te_nvfp4`: 5.708 s per step, 871.22 TFLOPs/sec/GPU, 11,482.37 tokens/sec/GPU. The BF16 row above is a different, faster BF16 setting.
 
 ## Image Generation Performance
 

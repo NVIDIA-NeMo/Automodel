@@ -2522,6 +2522,75 @@ def test_te_grouped_tensor_keeps_the_device_split_sizes_under_static_routing(
     assert (seen[2] is seen[0]) == static_routing
 
 
+def test_te_grouped_tensor_static_routing_follows_the_padded_split_sizes(moe_config, fake_native_te):
+    """A recipe pads the split sizes, so static routing keeps one device tensor per set of sizes."""
+    from nemo_automodel.components.moe.experts import GroupedExpertsTE
+
+    class PadToEight(torch.nn.Module):
+        """Pads the tokens of every expert to a multiple of 8, like a quantization recipe's padding."""
+
+        align_size = 8
+
+        def forward(self, values: torch.Tensor, splits: list[int]) -> tuple[torch.Tensor, list[int]]:
+            padded = [-(-count // 8) * 8 for count in splits]
+            out = values.new_zeros((sum(padded), *values.shape[1:]))
+            source = target = 0
+            for count, padded_count in zip(splits, padded, strict=True):
+                out[target : target + count] = values[source : source + count]
+                source += count
+                target += padded_count
+            return out, padded
+
+    class DropPadding(torch.nn.Module):
+        def forward(self, values: torch.Tensor, splits: list[int]) -> torch.Tensor:
+            pieces, start = [], 0
+            for count in splits:
+                pieces.append(values[start : start + count])
+                start += -(-count // 8) * 8
+            return torch.cat(pieces)
+
+    backend = BackendConfig(
+        experts="te",
+        dispatcher="deepep",
+        te_grouped_tensor=True,
+        fake_balanced_gate=True,
+        benchmark_static_routing=True,
+    )
+    experts = GroupedExpertsTE(moe_config, backend=backend)
+    mesh = Mock()
+    mesh.size.return_value = 2
+    mesh.get_local_rank.return_value = 0
+    mesh.mesh_dim_names = ("ep",)
+    experts.init_token_dispatcher(mesh)
+    experts.expert_activation = lambda values, probabilities: values.chunk(2, -1)[0] * probabilities
+    experts.fp8_padding, experts.fp8_unpadding = PadToEight(), DropPadding()
+    seen: list[tuple[int, torch.Tensor]] = []
+    experts.gate_up_linear.register_forward_pre_hook(
+        lambda module, inputs: seen.append((inputs[0].shape[0], inputs[1]))
+    )
+    recipe = Mock()
+    recipe.mxfp8.return_value = False
+    recipe.float8_block_scaling.return_value = False
+    recipe.nvfp4.return_value = True
+    fake_native_te.state.get_fp8_recipe.return_value = recipe
+
+    # Unquantized, quantized, unquantized, quantized: 3 tokens for the first local expert, 8 rows when padded.
+    for quantized in (False, True, False, True):
+        fake_native_te.state.is_fp8_enabled.return_value = quantized
+        x = torch.randn(3, moe_config.dim, dtype=moe_config.dtype, requires_grad=True)
+        out = experts(
+            x, torch.ones(3, dtype=torch.bool), torch.rand(3, 1, dtype=x.dtype), torch.zeros(3, 1, dtype=torch.long)
+        )
+        assert out.shape == x.shape
+
+    local_experts = moe_config.n_routed_experts // 2
+    assert [(rows, splits.tolist()) for rows, splits in seen] == [
+        (rows, [rows] + [0] * (local_experts - 1)) for rows in (3, 8, 3, 8)
+    ]
+    # Each set of split sizes keeps its own device tensor.
+    assert seen[2][1] is seen[0][1] and seen[3][1] is seen[1][1]
+
+
 @pytest.mark.parametrize("with_post", [False, True])
 @pytest.mark.parametrize("train_router", [False, True])
 def test_te_router_weight_after_down_scales_post_expert_output(moe_config, fake_native_te, with_post, train_router):

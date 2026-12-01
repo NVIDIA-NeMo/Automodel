@@ -2039,8 +2039,9 @@ class GroupedExpertsTE(nn.Module):
         # first-microbatch copy, since forced-balanced routing makes it constant.
         self.static_routing = backend is not None and backend.benchmark_static_routing
         self._static_m_splits: list | None = None
-        # The same counts on the device, as the grouped-tensor GEMMs read them.
-        self._static_grouped_m_splits: torch.Tensor | None = None
+        # The same counts on the device, as the grouped-tensor GEMMs read them, by the split sizes they
+        # hold: a quantization recipe pads the sizes, so they change with the recipe.
+        self._static_grouped_m_splits: dict[tuple[int, ...], torch.Tensor] = {}
         if backend is not None and backend.compile_router_weight:
             _compile_router_weight_cores()
         self.nccl_ep = backend.nccl_ep if backend is not None else NcclEpConfig()
@@ -2536,14 +2537,16 @@ class GroupedExpertsTE(nn.Module):
             # Keep the host list for padding, unpadding, and the legacy TE path.
             if not self.use_grouped_tensor:
                 grouped_m_splits = m_splits
-            elif self._static_grouped_m_splits is not None:
-                # Static routing: the device tensor of the first micro-batch. Building it again from the
-                # cached host list would be a blocking host-to-device copy in every MoE layer.
-                grouped_m_splits = self._static_grouped_m_splits
             else:
-                grouped_m_splits = torch.tensor(m_splits, device=permuted_local_hidden_states.device, dtype=torch.int64)
-                if self.static_routing:
-                    self._static_grouped_m_splits = grouped_m_splits
+                # Static routing keeps the device tensor of each set of split sizes. Building it again from
+                # the cached host list would be a blocking host-to-device copy in every MoE layer.
+                grouped_m_splits = self._static_grouped_m_splits.get(tuple(m_splits)) if self.static_routing else None
+                if grouped_m_splits is None:
+                    grouped_m_splits = torch.tensor(
+                        m_splits, device=permuted_local_hidden_states.device, dtype=torch.int64
+                    )
+                    if self.static_routing:
+                        self._static_grouped_m_splits[tuple(m_splits)] = grouped_m_splits
             # No FSDP mixed-precision wrapper casts EP-local experts when ep_shard is 1, so
             # FP32 master weights meet BF16 dispatched tokens here. TE accepts parameters
             # in another dtype only under torch.autocast, which casts them per GEMM like
@@ -2555,6 +2558,8 @@ class GroupedExpertsTE(nn.Module):
                 else nullcontext()
             )
             if chunks is not None:
+                from nemo_automodel.components.models.common.utils import get_is_first_microbatch
+
                 output2 = expert_mlp_in_chunks(
                     self.gate_up_linear,
                     self.down_linear,
@@ -2563,6 +2568,7 @@ class GroupedExpertsTE(nn.Module):
                     permuted_probs,
                     chunks,
                     cast_weights,
+                    get_is_first_microbatch(),
                 )
             else:
                 with cast_weights:

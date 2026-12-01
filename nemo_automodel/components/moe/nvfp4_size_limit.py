@@ -121,6 +121,7 @@ def expert_mlp_in_chunks(
     probs: torch.Tensor,
     chunks: list[list[int]],
     cast_weights: AbstractContextManager[None],
+    first_microbatch: bool | None,
 ) -> torch.Tensor:
     """Run the expert MLP once per chunk of rows, so that every quantization covers one chunk.
 
@@ -136,16 +137,16 @@ def expert_mlp_in_chunks(
         probs: Routing weight of every row, shape [rows, 1].
         chunks: Rows per expert of every chunk, from :func:`nvfp4_chunks`.
         cast_weights: Context under which the GEMMs run (casts FP32 parameters to the compute dtype).
+        first_microbatch: Micro-batch flag of the step, as the other GEMMs of the step get it; ``None`` when
+            no flag is set and Transformer Engine caches no quantized weights.
 
     Returns:
         Expert outputs of shape [rows, expert_dim].
     """
-    from nemo_automodel.components.models.common.utils import get_is_first_microbatch
-
     row_counts = [sum(chunk) for chunk in chunks]
     # Transformer Engine stores the quantized weights under a micro-batch flag of True or False, and a later
     # call then passes False to reuse them; under None it stores nothing and the later call passes None too.
-    later_call = None if get_is_first_microbatch() is None else False
+    later_call = None if first_microbatch is None else False
     outputs: list[torch.Tensor] = []
     for index, (chunk, hidden, chunk_probs) in enumerate(
         zip(chunks, hidden_states.split(row_counts), probs.split(row_counts), strict=True)
