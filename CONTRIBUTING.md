@@ -196,6 +196,19 @@ The check covers the same paths as Bandit (`app.py`, `nemo_automodel/`, `example
 python tools/lint_no_globals.py
 ```
 
+`tools/lint_no_any.py` rejects `typing.Any`, which turns type checking off for every
+value it reaches. Every reference is reported, including nested (`dict[str, Any]`),
+quoted, alias, `cast` and type-comment uses, which Ruff's `ANN401` does not cover. Use a
+concrete type, a `Protocol`, a `TypedDict`, a `TypeVar` or a union instead. When a value
+is genuinely opaque, such as arguments forwarded unchanged to an untyped third-party API,
+end the line that contains `Any` with `# noqa: ANN401`. The opt-out covers only that
+line, and an opt-out on a line without `Any` is reported as unused. The check
+covers the same paths as `tools/lint_no_globals.py`. Run it with:
+
+```bash
+python tools/lint_no_any.py
+```
+
 ## Python annotation coverage
 
 Every pull request, including documentation-only changes, runs the **Python type
