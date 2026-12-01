@@ -4,7 +4,7 @@
 # scales of decoder layers 1-60 straight into packed storage (about 0.56 bytes per expert weight instead
 # of 2) and dequantizes them inside the grouped GEMMs, so no FP4 tensor cores are needed. The release keeps
 # the experts of layers 0 and 61, attention, router, norms, embeddings and lm_head in floating point; those
-# load as usual. Validated on 4 GB200 nodes x 4 GPUs (EP16): peak 44 GiB per GPU, about 3.7 s per step.
+# load as usual. Validated on 4 GB200 nodes x 4 GPUs (EP16): peak 44 GiB per GPU, about 3.8 s per step.
 # Packed experts must be expert-parallel over the whole mesh (ep_size == number of GPUs).
 recipe: TrainFinetuneRecipeForNextTokenPrediction
 seed: 1234
