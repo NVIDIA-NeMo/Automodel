@@ -485,15 +485,17 @@ def test_shared_pipeline_split_retains_model_forward_and_precision(monkeypatch: 
 
 
 def test_router_bias_selects_but_does_not_weight_and_norm_is_per_expert() -> None:
-    from nemo_automodel.components.models.ergo.layers import ErgoExpertOutputNorm, ErgoGate
+    from nemo_automodel.components.models.ergo.layers import ErgoExpertOutputNorm
+    from nemo_automodel.components.moe.layers import Gate
 
     config = tiny_config()
-    gate = ErgoGate(config.build_moe_config(torch.float32), gate_precision=torch.float32)
+    gate = Gate(config.build_moe_config(torch.float32), gate_precision=torch.float32)
     with torch.no_grad():
         gate.e_score_correction_bias.copy_(torch.tensor([0.0, 0.0, 2.0, 3.0]))
     logits = torch.tensor([[2.0, 1.0, -1.0, -2.0]], requires_grad=True)
     weights, indices, _ = gate._route_scores(logits)
-    assert indices.tolist() == [[3, 2]]
+    # The bias moves the choice to the two experts with the lowest logits; their order is not defined.
+    assert sorted(indices.tolist()[0]) == [2, 3]
     expected = logits.sigmoid().gather(-1, indices)
     expected = expected / expected.sum(-1, keepdim=True) * config.moe_routed_scaling_factor
     torch.testing.assert_close(weights, expected, rtol=0, atol=0)

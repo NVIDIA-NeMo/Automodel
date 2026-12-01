@@ -38,8 +38,7 @@ from nemo_automodel.components.models.common import BackendConfig, initialize_li
 from nemo_automodel.components.models.ergo.config import ErgoConfig
 from nemo_automodel.components.models.ergo.rope import ErgoRotaryFrequencies
 from nemo_automodel.components.moe.config import MoEConfig
-from nemo_automodel.components.moe.layers import Gate, MoE
-from nemo_automodel.components.moe.router_replay import replay_selection
+from nemo_automodel.components.moe.layers import MoE
 from nemo_automodel.components.moe.state_dict_utils import get_expert_slice_for_rank
 
 # Registered names of the modules whose parameters keep FP32 storage and FP32 compute under a lower-precision
@@ -219,27 +218,6 @@ class ErgoComputeRMSNorm(ErgoRMSNorm):
         return F.rms_norm(x, self.weight.shape, self.weight.float(), self.eps).to(x.dtype)
 
 
-class ErgoGate(Gate):
-    """Use the common gate lifecycle with Ergo's exact selected-score division."""
-
-    def _route_scores(self, logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Select experts by corrected sigmoid scores and weight them by the uncorrected scores.
-
-        Args:
-            logits: Router logits of shape [tokens, experts] for this rank's tokens.
-
-        Returns:
-            FP32 routing weights [tokens, top_k] (the selected sigmoid scores divided by their sum, times
-            ``route_scale``), int64 expert indices [tokens, top_k], and the FP32 sigmoid scores [tokens, experts].
-        """
-        scores = torch.sigmoid(logits.float())
-        selection = scores + self._local_score_correction_bias()
-        indices = replay_selection(self.router_replay, selection.topk(self.topk, dim=-1).indices)
-        weights = scores.gather(-1, indices)
-        weights = weights / weights.sum(-1, keepdim=True)
-        return weights * self.route_scale, indices, scores
-
-
 class ErgoDenseFFN(nn.Module):
     """Non-gated ReLU-squared FFN using the selected linear backend."""
 
@@ -260,7 +238,11 @@ class ErgoDenseFFN(nn.Module):
 
 
 class ErgoMoE(MoE):
-    """Common routed experts plus independently normalized shared ReLU² FFN."""
+    """Common routed experts plus independently normalized shared ReLU² FFN.
+
+    Routing is the shared ``Gate`` in FP32: experts are chosen by the corrected sigmoid scores and weighted by the
+    uncorrected scores, normalised and scaled (``score_func="sigmoid_with_bias"`` with ``norm_topk_prob``).
+    """
 
     # Set once ``__init__`` has attached the per-expert output norm to the expert module.
     _expert_norm_attached: bool = False
@@ -277,7 +259,6 @@ class ErgoMoE(MoE):
         if backend.dispatcher_capacity_factor is not None or backend.fake_balanced_gate:
             raise ValueError("Ergo does not support capacity-padded dispatch or a fake gate")
         super().__init__(moe_config, backend)
-        self.gate = ErgoGate(moe_config, gate_precision=torch.float32)
         self.experts.output_transform = ErgoExpertOutputNorm(
             config.num_experts, config.hidden_size, config.rms_norm_eps, compile_norm=backend.compile_norm
         )

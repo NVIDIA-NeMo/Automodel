@@ -16,8 +16,9 @@ from torch.distributed.fsdp import MixedPrecisionPolicy
 
 from nemo_automodel.components.distributed.config import FSDP2Config
 from nemo_automodel.components.distributed.mesh import MeshContext
-from nemo_automodel.components.models.ergo.layers import ErgoExpertOutputNorm, ErgoGate, ErgoResidual, ErgoRMSNorm
+from nemo_automodel.components.models.ergo.layers import ErgoExpertOutputNorm, ErgoResidual, ErgoRMSNorm
 from nemo_automodel.components.models.ergo.model import ErgoForCausalLM
+from nemo_automodel.components.moe.layers import Gate
 from nemo_automodel.components.moe.parallelizer import parallelize_model
 from nemo_automodel.components.training.utils import scale_grads_and_clip_grad_norm
 from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
@@ -88,7 +89,7 @@ def _worker(
             seen.append(type(module).__name__)
 
         for module in model.modules():
-            if isinstance(module, (torch.nn.Embedding, ErgoRMSNorm, ErgoResidual, ErgoExpertOutputNorm, ErgoGate)):
+            if isinstance(module, (torch.nn.Embedding, ErgoRMSNorm, ErgoResidual, ErgoExpertOutputNorm, Gate)):
                 module.register_forward_pre_hook(check_dtype)
         ids = torch.tensor([[3, 7, 1, 9, 4, 8, 6]])
         compute_parameters = {
