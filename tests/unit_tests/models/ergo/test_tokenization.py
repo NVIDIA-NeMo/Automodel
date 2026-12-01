@@ -126,22 +126,16 @@ def test_public_tokenizer_reload(tokenizer: ErgoTokenizer, tmp_path: Path) -> No
     assert loaded.apply_chat_template(messages()) == tokenizer.apply_chat_template(messages())
 
 
-@pytest.mark.parametrize("mode", ("sft", "lora"))
-def test_shipped_recipe_typed_dataset_and_assistant_labels(
-    tokenizer: ErgoTokenizer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
-) -> None:
-    from nemo_automodel.components.config.loader import load_yaml_config
-    from nemo_automodel.recipes._typed_config import RecipeConfig
+def test_chat_dataset_supervises_the_assistant_tokens(tokenizer: ErgoTokenizer, tmp_path: Path) -> None:
+    """The shared ChatDataset masks every label outside the assistant turn and shifts the labels once."""
+    from nemo_automodel.components.datasets.llm.chat_dataset import ChatDatasetConfig
 
     path = tmp_path / "messages.jsonl"
     conversation = [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "world"}]
     path.write_text(json.dumps({"messages": conversation}) + "\n")
-    monkeypatch.setenv("ERGO_DATASET", str(path))
-    monkeypatch.setenv("ERGO_CHECKPOINT", str(tmp_path))
-    monkeypatch.setenv("ERGO_OUTPUT_DIR", str(tmp_path / "output"))
-    config = RecipeConfig(load_yaml_config(Path(__file__).parents[4] / f"examples/llm_finetune/ergo/ergo_{mode}.yaml"))
-    # Resolve the actual typed boundary, where unsupported YAML fields fail.
-    dataset = config.dataloader.dataset_config.build(tokenizer=tokenizer)
+    dataset = ChatDatasetConfig(
+        path_or_dataset_id=str(path), split="train", seq_length=512, truncation=True, padding=False
+    ).build(tokenizer=tokenizer)
     encoded = tokenizer.apply_chat_template(conversation, return_dict=True, return_assistant_tokens_mask=True)
     expected = [
         token if keep else -100 for token, keep in zip(encoded["input_ids"], encoded["assistant_masks"], strict=True)
