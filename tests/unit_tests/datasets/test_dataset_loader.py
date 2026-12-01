@@ -477,6 +477,7 @@ def test_rank_ordering_context_wraps_only_dataset_construction():
     class RecordingPackingConfig:
         prepacked = False
         num_proc = 1
+        cache_dir = None
 
         def build(self, dataset, **_):
             events.append("packing")

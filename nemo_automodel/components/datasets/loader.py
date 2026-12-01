@@ -27,7 +27,7 @@ import inspect
 import logging
 import warnings
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Sized
+from collections.abc import Callable, Iterable, Mapping, Sized
 from contextlib import AbstractContextManager, nullcontext
 from copy import copy
 from dataclasses import dataclass, field, fields, is_dataclass, replace
@@ -48,6 +48,7 @@ from nemo_automodel.components.datasets.packing import (
 from nemo_automodel.shared.rng import ScopedRNG
 
 if TYPE_CHECKING:
+    from datasets import Dataset as HFDataset
     from transformers import PreTrainedTokenizerBase, ProcessorMixin
 
     from nemo_automodel.components.datasets.vlm.loader import VlmDataloaderConfig
@@ -247,15 +248,51 @@ class PackingConfig:
 
     Unset, :meth:`DataloaderConfig.build` uses two per local GPU, and a direct :meth:`build` uses 1.
     """
+    cache_dir: str | None = None
+    """Directory that keeps packed datasets for later runs; unset packs on every run.
+
+    Entries are keyed by the packing settings and sampled tokenized samples. One rank packs and saves
+    an entry while the others wait, then load it memory-mapped, so use a directory every rank can read.
+    """
 
     @property
     def _num_proc(self) -> int:
         """``num_proc``, with an unset value read as 1 (serial)."""
         return 1 if self.num_proc is None else self.num_proc
 
+    @staticmethod
+    def _is_map_style(dataset: object) -> bool:
+        """Whether ``dataset`` is a map-style PyTorch dataset, which tokenizer workers and the cache index."""
+        return isinstance(dataset, Dataset) and not isinstance(dataset, IterableDataset)
+
     def _can_tokenize_in_parallel(self, dataset: object) -> bool:
         """Whether ``num_proc`` worker processes can tokenize ``dataset``: they index it, so it must be map-style."""
-        return self._num_proc > 1 and isinstance(dataset, Dataset) and not isinstance(dataset, IterableDataset)
+        return self._num_proc > 1 and self._is_map_style(dataset)
+
+    def _load_or_pack(
+        self,
+        dataset: object,
+        pack: Callable[[], HFDataset],
+        description: Mapping[str, str | int | bool | list[str] | None],
+    ) -> HFDataset:
+        """Return ``pack()``, reusing the packed dataset saved under ``cache_dir`` for this dataset when set.
+
+        Args:
+            dataset: The dataset ``pack`` packs, after any shuffle; sampled to compute the cache key.
+            pack: Packs ``dataset``.
+            description: Every packing setting and build argument that changes the packed output.
+
+        Returns:
+            The packed dataset.
+        """
+        if self.cache_dir is None:
+            return pack()
+        if not self._is_map_style(dataset):
+            logger.warning("packed_sequence.cache_dir needs a map-style dataset to key; packing without the cache.")
+            return pack()
+        from nemo_automodel.components.datasets.llm.packed_cache import load_or_pack, packed_dataset_key
+
+        return load_or_pack(self.cache_dir, packed_dataset_key(dataset, description), pack)
 
     def _pretokenize(self, dataset: object) -> object:
         """Materialize lazy tokenization in parallel when packing can consume the full dataset."""
@@ -321,17 +358,29 @@ class ThdPackingConfig(PackingConfig):
         logger.info(f"THD-packing dataset with size: {self.packed_sequence_size}")
         if hasattr(dataset, "shuffle"):
             dataset = dataset.shuffle(seed)
-        dataset = self._pretokenize(dataset)
-        dataset = pack_dataset(
+        packed = self._load_or_pack(
             dataset,
-            split=split,
-            packed_sequence_size=self.packed_sequence_size,
-            pad_to_multiple_of=self.pad_to_multiple_of,
-            max_packs=self.max_packs,
-            padding_idx=pad_token_id,
-            cp_size=cp_size,
+            lambda: pack_dataset(
+                self._pretokenize(dataset),
+                split=split,
+                packed_sequence_size=self.packed_sequence_size,
+                pad_to_multiple_of=self.pad_to_multiple_of,
+                max_packs=self.max_packs,
+                padding_idx=pad_token_id,
+                cp_size=cp_size,
+            ),
+            {
+                "strategy": "thd",
+                "packed_sequence_size": self.packed_sequence_size,
+                "pad_to_multiple_of": self.pad_to_multiple_of,
+                "max_packs": self.max_packs,
+                "padding_idx": pad_token_id,
+                "cp_size": cp_size,
+                "split": split,
+                "seed": seed,
+            },
         )
-        return dataset, packed_sequence_thd_collater
+        return packed, packed_sequence_thd_collater
 
 
 @dataclass
@@ -369,16 +418,28 @@ class NeatPackingConfig(PackingConfig):
             )
         elif num_proc > 1:
             logger.info("Tokenizing dataset with num_proc=%s before packing", num_proc)
-        dataset = neat_pack_dataset(
+        packed = self._load_or_pack(
             dataset,
-            split=split,
-            pack_size=self.packed_sequence_size,
-            max_packs=self.max_packs,
-            padding_idx=pad_token_id,
-            drop_long_samples=self.drop_long_samples,
-            num_proc=num_proc,
+            lambda: neat_pack_dataset(
+                dataset,
+                split=split,
+                pack_size=self.packed_sequence_size,
+                max_packs=self.max_packs,
+                padding_idx=pad_token_id,
+                drop_long_samples=self.drop_long_samples,
+                num_proc=num_proc,
+            ),
+            {
+                "strategy": "neat",
+                "packed_sequence_size": self.packed_sequence_size,
+                "max_packs": self.max_packs,
+                "drop_long_samples": self.drop_long_samples,
+                "padding_idx": pad_token_id,
+                "split": split,
+                "seed": seed,
+            },
         )
-        return dataset, partial(neat_packed_collater, packing=packing_contract)
+        return packed, partial(neat_packed_collater, packing=packing_contract)
 
 
 _PACKING_CONFIGS: dict[str, type[PackingConfig]] = {
@@ -890,15 +951,19 @@ class DataloaderConfig:
                             "packed_sequence.num_proc unset: tokenizing with %d processes, 2 per local GPU",
                             packing.num_proc,
                         )
-                dataset, collate_override = packing.build(
-                    dataset,
-                    split=getattr(self.dataset_config, "split", None),
-                    seed=self.seed,
-                    supports_seq_lens=supports_seq_lens,
-                    pad_token_id=getattr(tokenizer, "pad_token_id", 0),
-                    cp_size=cp_size if packing_cp_size is None else packing_cp_size,
-                    packing_contract=packing_contract,
-                )
+                # With a packing cache, the rank-ordering context lets the first rank pack and save the
+                # entry before the others build, so they load it instead of packing again.
+                packing_context = dataset_build_context if packing.cache_dir is not None else None
+                with packing_context or nullcontext():
+                    dataset, collate_override = packing.build(
+                        dataset,
+                        split=getattr(self.dataset_config, "split", None),
+                        seed=self.seed,
+                        supports_seq_lens=supports_seq_lens,
+                        pad_token_id=getattr(tokenizer, "pad_token_id", 0),
+                        cp_size=cp_size if packing_cp_size is None else packing_cp_size,
+                        packing_contract=packing_contract,
+                    )
             elif self.packing is not None:
                 logger.info(
                     "Using prepacked sequence dataset with size %s; skipping loader-side packing",
