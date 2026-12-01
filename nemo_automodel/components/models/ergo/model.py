@@ -189,9 +189,15 @@ class ErgoForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         supports_ep: bool = False
 
     @classmethod
-    def from_config(cls, config: ErgoConfig, **kwargs: Any) -> ErgoForCausalLM:
+    def from_config(
+        cls,
+        config: ErgoConfig,
+        backend: BackendConfig | None = None,
+        *,
+        logits_dtype: torch.dtype | None = torch.float32,
+    ) -> ErgoForCausalLM:
         """Construct from the config resolved by AutoModel's public loader."""
-        return cls(config, **kwargs)
+        return cls(config, backend, logits_dtype=logits_dtype)
 
     def __init__(
         self,
@@ -199,11 +205,8 @@ class ErgoForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         backend: BackendConfig | None = None,
         *,
         logits_dtype: torch.dtype | None = torch.float32,
-        **kwargs: Any,
     ) -> None:
         super().__init__()
-        if kwargs:
-            raise TypeError(f"Unsupported Ergo construction options: {sorted(kwargs)}")
         config.validate_architecture()
         reject_unsupported_tie_word_embeddings(type(self), config)
         self.config = config

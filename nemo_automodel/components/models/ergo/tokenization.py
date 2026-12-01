@@ -44,7 +44,7 @@ SPEAKERS = {
 CHAT_PROTOCOL = "{# Ergo token-ID protocol; reasoning_content #}{% generation %}{% endgeneration %}"
 
 
-def _text(content: Any) -> str:
+def _text(content: str | list[str | Mapping[str, str]] | None) -> str:
     if content is None:
         return ""
     if isinstance(content, str):
