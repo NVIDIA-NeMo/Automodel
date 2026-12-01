@@ -24,7 +24,7 @@ dist_env:
 
 model:
   _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_pretrained
-  pretrained_model_name_or_path: meta-models/Muse-Spark-Open-816B-A42B-NVFP4
+  pretrained_model_name_or_path: meta-models/Muse-Spark-Open-816B-A42B-NVFP4  # pragma: allowlist secret -- Public Hugging Face model ID
   dtype: bfloat16
   config:
     residual_dtype: fp32
