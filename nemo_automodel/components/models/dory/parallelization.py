@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Model-owned FSDP2 and activation-checkpointing plan for Dory.
+"""Model-owned FSDP2, tensor-parallel and activation-checkpointing plan for Dory.
 
 Dory's blocks hold a single mixer (attention or MLP) plus the nGPT SLERP update, so the default submodule
 checkpointing, which looks for ``self_attn`` / ``mlp`` / norm children, finds nothing to wrap. This plan checkpoints
@@ -22,20 +22,119 @@ Blocks listed in the model's ``fsdp_root_layers`` stay in the root FSDP unit ins
 The root unit gathers them once per step and keeps them unsharded through forward, recompute and backward. This is
 required when data-parallel ranks run different numbers of recurrent loops (per-block units would issue mismatched
 collectives), and it saves the per-loop all-gathers of the recurrent block otherwise.
+
+Tensor parallelism (:func:`dory_tensor_parallel_plan`) is Megatron-style and keeps the fused projection GEMMs:
+
+* attention: each rank owns a contiguous block of query heads and of KV heads: ``q_proj`` / ``g_proj`` / ``k_proj`` /
+  ``v_proj`` are column-parallel (``ColwiseParallel``, rows ``Shard(0)``) and the per-channel ``sqk`` / ``s_gate``
+  scales are sharded the same way. The forward keeps its single GEMM over the local ``[q; gate; k; v]`` rows (the
+  projections remain ``nn.Linear`` modules that can also be called directly); the output-gate norm, which spans all
+  heads, all-reduces its sum of squares. ``o_proj`` is row-parallel (``Shard(1)``, output all-reduced).
+* MLP: ``gate_proj`` / ``up_proj`` are column-parallel with the ``suv_gate`` / ``suv_up`` scales sharded alike; the
+  norm of the intermediate activation all-reduces its sum of squares; ``down_proj`` is row-parallel.
+* the embedding and ``lm_head`` (with its per-vocab ``logit_scale``) are vocabulary-parallel; the logits are a
+  vocabulary-sharded DTensor.
+* the nGPT ``attn_alpha`` / ``mlp_alpha`` vectors are replicated.
+
+Every nGPT renormalization axis stays shard-local under this plan (row norms of column-parallel weights, column norms
+of row-parallel weights). Sequence parallelism is not supported, and the plan requires ``backend.linear="torch"``
+without TE quantization.
 """
 
 from torch import nn
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import MixedPrecisionPolicy, OffloadPolicy
+from torch.distributed.tensor import Replicate, Shard, distribute_tensor
+from torch.distributed.tensor.parallel import ColwiseParallel, ParallelStyle, RowwiseParallel
 
+from nemo_automodel.components.distributed.optimized_tp_plans import VocabParallelEmbedding
 from nemo_automodel.components.distributed.parallelizer import ModelParallelizer
 
 
+class _MixerTensorParallel(ParallelStyle):
+    """Shard a Dory mixer's per-channel scale vectors along dim 0 and switch the mixer to its per-rank shard.
+
+    The column-parallel projections themselves get ``ColwiseParallel`` (see :func:`dory_tensor_parallel_plan`), so
+    they stay ``nn.Linear`` modules that can also be called directly. The scales are the per-output-channel vectors
+    of those projections (``sqk`` / ``s_gate`` for the query heads, ``suv_gate`` / ``suv_up`` for the MLP
+    intermediate dimension) and take the same ``Shard(0)`` layout. Applying the style records the tensor-parallel
+    group on the mixer and, for attention, switches the head counts and Transformer Engine attention to the per-rank
+    heads.
+
+    Args:
+        param_names: Names of the mixer's per-channel scale parameters.
+    """
+
+    def __init__(self, param_names: tuple[str, ...]):
+        super().__init__()
+        self.param_names = param_names
+
+    def _apply(self, module: nn.Module, device_mesh: DeviceMesh) -> nn.Module:
+        for name in self.param_names:
+            param = getattr(module, name)
+            sharded = distribute_tensor(param, device_mesh, [Shard(0)], src_data_rank=self.src_data_rank)
+            module.register_parameter(name, nn.Parameter(sharded, requires_grad=param.requires_grad))
+        tp_size = device_mesh.size()
+        module.tp_group = device_mesh.get_group()
+        if hasattr(module, "num_kv_heads"):  # attention
+            module.num_heads //= tp_size
+            module.num_kv_heads //= tp_size
+            module.q_size //= tp_size
+            module.kv_size //= tp_size
+            te_attn = getattr(module, "te_attn", None)
+            if te_attn is not None:
+                te_attn.tp_size = tp_size
+                te_attn.num_gqa_groups_per_partition = te_attn.num_gqa_groups // tp_size
+                te_attn.set_tensor_parallel_group(module.tp_group)
+        return module
+
+
+def dory_tensor_parallel_plan(model: nn.Module) -> dict[str, ParallelStyle]:
+    """Tensor-parallel plan of a :class:`DoryForCausalLM` (see the module docstring), keyed by module path."""
+    plan: dict[str, ParallelStyle] = {"backbone.embeddings": VocabParallelEmbedding(input_layouts=Replicate())}
+    for i, layer_type in enumerate(model.config.layer_types):
+        mixer = f"backbone.layers.{i}.mixer"
+        if layer_type == "mlp":
+            column, row, scales = ("gate_proj", "up_proj"), "down_proj", ("suv_gate", "suv_up")
+        else:
+            column, row, scales = ("q_proj", "g_proj", "k_proj", "v_proj"), "o_proj", ("sqk", "s_gate")
+        plan[mixer] = _MixerTensorParallel(scales)
+        plan.update({f"{mixer}.{name}": ColwiseParallel() for name in column})
+        plan[f"{mixer}.{row}"] = RowwiseParallel()
+    # ColwiseParallel shards every parameter of the head along dim 0: the weight rows and the per-vocab logit_scale.
+    plan["lm_head"] = ColwiseParallel(output_layouts=Shard(-1), use_local_output=False)
+    return plan
+
+
 class DoryModelParallelizer(ModelParallelizer):
-    """FSDP2 plan with whole-block activation checkpointing and optional root-owned blocks."""
+    """FSDP2 plan with Dory's tensor-parallel plan, whole-block activation checkpointing and optional root-owned
+    blocks."""
 
     def _use_full_layer_activation_checkpointing(self, model: nn.Module) -> bool:
         return True
+
+    def _validate_tp_mesh(self, model: nn.Module, tp_mesh: DeviceMesh) -> None:
+        tp_size = tp_mesh.size()
+        config = model.config
+        if config.num_attention_heads % tp_size or config.num_key_value_heads % tp_size:
+            raise ValueError(
+                f"Dory tensor parallelism splits whole heads: num_attention_heads ({config.num_attention_heads}) and "
+                f"num_key_value_heads ({config.num_key_value_heads}) must be divisible by tp_size ({tp_size})."
+            )
+        backend = getattr(model, "backend", None)
+        if getattr(backend, "linear", "torch") != "torch" or getattr(backend, "te_quantization", None) is not None:
+            raise ValueError("Dory tensor parallelism requires backend.linear='torch' without te_fp8 / te_nvfp4.")
+
+    def _apply(self, model: nn.Module, device_mesh: DeviceMesh, **kwargs) -> nn.Module:
+        """Apply Dory's tensor-parallel plan, then the shared AC / FSDP2 flow."""
+        tp_mesh_name = kwargs.get("tp_mesh_name", "tp")
+        if device_mesh[tp_mesh_name].size() > 1:
+            if kwargs.get("sequence_parallel"):
+                raise ValueError("Dory tensor parallelism does not support sequence_parallel=True.")
+            if kwargs.get("tp_shard_plan") is not None:
+                raise ValueError("Dory uses its model-owned tensor-parallel plan; a custom tp_plan is not supported.")
+            kwargs["tp_shard_plan"] = dory_tensor_parallel_plan(model)
+        return super()._apply(model, device_mesh, **kwargs)
 
     def _apply_fsdp_sharding(
         self,
@@ -88,4 +187,4 @@ class DoryModelParallelizer(ModelParallelizer):
 
 PARALLELIZER = DoryModelParallelizer()
 
-__all__ = ["DoryModelParallelizer", "PARALLELIZER"]
+__all__ = ["DoryModelParallelizer", "PARALLELIZER", "dory_tensor_parallel_plan"]

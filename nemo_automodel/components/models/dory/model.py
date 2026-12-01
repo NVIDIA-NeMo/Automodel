@@ -45,8 +45,11 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
+from torch.distributed._functional_collectives import AsyncCollectiveTensor
+from torch.distributed.tensor import DTensor
 from transformers.cache_utils import Cache, DynamicCache, DynamicLayer
 from transformers.generation import GenerationMixin
 from transformers.modeling_outputs import CausalLMOutputWithPast
@@ -197,11 +200,29 @@ def _te_linears(x: torch.Tensor, *linears: nn.Module) -> tuple[torch.Tensor, ...
     return tuple(linear(x) for linear in linears)
 
 
+class _WaitCollective(torch.autograd.Function):
+    """Identity that waits for an ``AsyncCollectiveTensor`` and returns the plain tensor it wraps."""
+
+    @staticmethod
+    def forward(ctx, x: AsyncCollectiveTensor) -> torch.Tensor:
+        return x.wait()
+
+    @staticmethod
+    def backward(ctx, grad: torch.Tensor) -> torch.Tensor:
+        return grad
+
+
+def _wait(x: torch.Tensor) -> torch.Tensor:
+    """Materialize the output of a tensor-parallel module (an ``AsyncCollectiveTensor`` wrapping an in-flight
+    all-reduce): the Triton kernels read raw device pointers, which a tensor subclass does not carry."""
+    return _WaitCollective.apply(x) if isinstance(x, AsyncCollectiveTensor) else x
+
+
 def _project(linear: nn.Module, x: torch.Tensor) -> torch.Tensor:
     """``linear(x)``; Transformer Engine linears run outside torch.compile (their forward is not traceable and
     guards on per-module attributes, which would recompile every block)."""
     if isinstance(linear, nn.Linear):
-        return linear(x)
+        return _wait(linear(x))
     return _te_linears(x, linear)[0]
 
 
@@ -229,6 +250,68 @@ def _make_linear(backend: BackendConfig | None, in_features: int, out_features: 
             backend.linear, in_features, out_features, bias=False, dtype=torch.get_default_dtype()
         )
     return nn.Linear(in_features, out_features, bias=False)
+
+
+def _local(tensor: torch.Tensor) -> torch.Tensor:
+    """The rank-local shard of a tensor-parallel DTensor parameter; plain tensors are returned unchanged."""
+    return tensor.to_local() if isinstance(tensor, DTensor) else tensor
+
+
+class _CopyToTensorParallelRegion(torch.autograd.Function):
+    """Identity in forward; all-reduce of the gradient over the tensor-parallel group in backward.
+
+    Marks a replicated activation entering column-parallel projections: each rank's gradient covers its own
+    output columns only, so the input gradient is their sum.
+    """
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, group: dist.ProcessGroup) -> torch.Tensor:
+        ctx.group = group
+        return x.view_as(x)
+
+    @staticmethod
+    def backward(ctx, grad: torch.Tensor) -> tuple[torch.Tensor, None]:
+        grad = grad.contiguous().clone()
+        dist.all_reduce(grad, group=ctx.group)
+        return grad, None
+
+
+class _AllReduceSum(torch.autograd.Function):
+    """Sum over the tensor-parallel group in forward, and of the gradient in backward.
+
+    For a partial sum whose total feeds every rank's local shard: each rank's gradient of the total covers its own
+    shard only, so the gradient of every partial sum is their sum.
+    """
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, group: dist.ProcessGroup) -> torch.Tensor:
+        ctx.group = group
+        x = x.contiguous().clone()
+        dist.all_reduce(x, group=group)
+        return x
+
+    @staticmethod
+    def backward(ctx, grad: torch.Tensor) -> tuple[torch.Tensor, None]:
+        grad = grad.contiguous().clone()
+        dist.all_reduce(grad, group=ctx.group)
+        return grad, None
+
+
+@torch.compiler.disable
+def _copy_to_tensor_parallel_region(x: torch.Tensor, group: dist.ProcessGroup) -> torch.Tensor:
+    return _CopyToTensorParallelRegion.apply(x, group)
+
+
+@torch.compiler.disable
+def _tensor_parallel_l2norm(x: torch.Tensor, group: dist.ProcessGroup) -> torch.Tensor:
+    """:func:`justnorm` of a last dimension sharded across the tensor-parallel group (fp32 math, input dtype output).
+
+    The sum of squares is all-reduced in forward and its gradient in backward. Same formula as the single-GPU
+    kernel; only the order of the reduction differs.
+    """
+    xf = x.float()
+    sq = _AllReduceSum.apply(xf.square().sum(-1, keepdim=True), group)
+    return (xf * (1.0 / torch.sqrt(sq + NGPT_EPS))).to(x.dtype)
 
 
 def _rotate_half(x: torch.Tensor) -> torch.Tensor:
@@ -277,6 +360,8 @@ class DoryAttention(nn.Module):
         # As in the reference implementation, window_size=(sliding_window, 0): sliding_window + 1 visible keys.
         self.window = config.sliding_window if self.layer_type == "sliding_attention" else None
         self.attn_impl = getattr(backend, "attn", "sdpa") if backend is not None else "sdpa"
+        # Set by the parallelizer: the tensor-parallel group (the head counts above then become per-rank).
+        self.tp_group: dist.ProcessGroup | None = None
         self.te_attn = None
         if self.attn_impl == "te":
             from transformer_engine.pytorch.attention import DotProductAttention
@@ -381,14 +466,18 @@ class DoryAttention(nn.Module):
         lead = hidden_states.shape[:-1]
         # One GEMM over [q; gate; k; v], the reference's fused QKV projection shape (bit-identical results;
         # separate GEMMs make cuBLAS pick different kernels). Parameters keep the HF checkpoint layout.
+        # Under tensor parallelism each rank holds a contiguous block of heads (rows of the column-parallel q/g/k/v and
+        # of the per-channel scales) and runs the same fused GEMM on its local shards; the input gradient is summed
+        # over the ranks as the column-parallel modules' own hooks would.
         if _fp8_enabled():
             # FP8 (TE autocast): one TE linear per projection (FP8 GEMMs); not bit-exact with the reference.
             q, gate, k, v = _te_linears(hidden_states, self.q_proj, self.g_proj, self.k_proj, self.v_proj)
         else:
-            qgkv = F.linear(
-                hidden_states,
-                torch.cat([self.q_proj.weight, self.g_proj.weight, self.k_proj.weight, self.v_proj.weight]),
-            )
+            x = hidden_states
+            if self.tp_group is not None:
+                x = _copy_to_tensor_parallel_region(x, self.tp_group)
+            weights = (self.q_proj.weight, self.g_proj.weight, self.k_proj.weight, self.v_proj.weight)
+            qgkv = F.linear(x, torch.cat([_local(w) for w in weights]))
             q, gate, k, v = qgkv.split([self.q_size, self.q_size, self.kv_size, self.kv_size], dim=-1)
         q = q.reshape(*lead, self.num_heads, self.head_dim)
         k = k.reshape(*lead, self.num_kv_heads, self.head_dim)
@@ -403,7 +492,8 @@ class DoryAttention(nn.Module):
             q = _apply_rope(q, cos, sin)
             k = _apply_rope(k, cos, sin)
         # nGPT q/k normalization after RoPE: q -> (sqk * f)^2 * norm(q), k -> norm(k).
-        q = ngpt_kernels.scaled_l2norm(q, (self.sqk * self.sqk_factor).view(self.num_heads, self.head_dim), NGPT_EPS)
+        sqk = (_local(self.sqk) * self.sqk_factor).view(self.num_heads, self.head_dim)
+        q = ngpt_kernels.scaled_l2norm(q, sqk, NGPT_EPS)
         k = justnorm(k)
 
         if past_key_values is not None:
@@ -431,8 +521,14 @@ class DoryAttention(nn.Module):
         # Output gate (the reference evaluates the logit scaling in the parameter/activation dtype).
         # On GPU one fused kernel (bit-identical to the unfused ops, incl. the compiled gate) applies the scaled
         # gate and the nGPT norm.
-        s_gate = (self.s_gate * self.s_gate_factor).square().to(gate.dtype)
-        out = ngpt_kernels.gated_l2norm(out, gate, s_gate, NGPT_EPS)
+        s_gate = (_local(self.s_gate) * self.s_gate_factor).square().to(gate.dtype)
+        if self.tp_group is None:
+            out = ngpt_kernels.gated_l2norm(out, gate, s_gate, NGPT_EPS)
+        else:
+            # The norm spans all heads: reduce the sum of squares across the tensor-parallel ranks. Same rounding
+            # points as gated_l2norm's unfused form.
+            out = _tensor_parallel_l2norm(_apply_output_gate(out, (gate * s_gate).to(gate.dtype)), self.tp_group)
+        # Row-parallel under tensor parallelism: the output is all-reduced by the o_proj TP hooks.
         return _project(self.o_proj, out)
 
 
@@ -448,19 +544,29 @@ class DoryMLP(nn.Module):
         self.suv_gate = nn.Parameter(torch.ones(f))
         self.suv_up = nn.Parameter(torch.ones(f))
         self.suv_factor = h**0.5
+        # Set by the parallelizer: the tensor-parallel group over which the intermediate dimension is sharded.
+        self.tp_group: dist.ProcessGroup | None = None
 
     def forward(self, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
-        sg, su = self.suv_gate.float() * self.suv_factor, self.suv_up.float() * self.suv_factor
+        sg = _local(self.suv_gate).float() * self.suv_factor
+        su = _local(self.suv_up).float() * self.suv_factor
         if _fp8_enabled():
             # FP8 (TE autocast): the projections run as TE linears; not bit-exact with the reference by construction.
             gate, up = _te_linears(hidden_states, self.gate_proj, self.up_proj)
             m = ngpt_kernels.scaled_swiglu_split(gate, up, sg, su)
         else:
-            # One GEMM over [gate; up] (the reference's fused projection shape), as in DoryAttention.
-            gu = F.linear(hidden_states, torch.cat([self.gate_proj.weight, self.up_proj.weight]))
+            x = hidden_states
+            if self.tp_group is not None:
+                x = _copy_to_tensor_parallel_region(x, self.tp_group)
+            # One GEMM over [gate; up] (the reference's fused projection shape), as in DoryAttention; under tensor
+            # parallelism over this rank's rows of both.
+            gu = F.linear(x, torch.cat([_local(self.gate_proj.weight), _local(self.up_proj.weight)]))
             # nGPT suv scaling + SiLU gating in one fused kernel, bit-identical to the eager fp32/bf16 expression.
             m = ngpt_kernels.scaled_swiglu(gu, sg, su)
-        return _project(self.down_proj, justnorm(m))
+        # fnGPT normalizes the whole intermediate activation; under tensor parallelism it is sharded across ranks.
+        m = justnorm(m) if self.tp_group is None else _tensor_parallel_l2norm(m, self.tp_group)
+        # Row-parallel under tensor parallelism: the output is all-reduced by the down_proj TP hooks.
+        return _project(self.down_proj, m)
 
 
 class DoryBlock(nn.Module):
@@ -747,7 +853,8 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
     class ModelCapabilities:
         """Declared parallelism capabilities for this model class."""
 
-        supports_tp: bool = False
+        # Model-owned plan in parallelization.py (torch linears, no sequence parallelism).
+        supports_tp: bool = True
         supports_cp: bool = False
         supports_pp: bool = False
         supports_ep: bool = False
@@ -890,7 +997,7 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
         for key in ("cache_position", "logits_to_keep", "padding_mask", "output_attentions"):
             kwargs.pop(key, None)
         if inputs_embeds is None:
-            inputs_embeds = self.backbone.embeddings(input_ids)
+            inputs_embeds = _wait(self.backbone.embeddings(input_ids))
         if is_thd:
             use_cache = False
             if inputs_embeds.ndim == 3:
@@ -939,8 +1046,10 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
             logits = logits.unsqueeze(0)
         loss = None
         if labels is not None and logits is not None:
+            # Tensor parallelism returns vocabulary-sharded DTensor logits.
+            full_logits = logits.full_tensor() if isinstance(logits, DTensor) else logits
             loss = F.cross_entropy(
-                logits[..., :-1, :].float().reshape(-1, logits.shape[-1]),
+                full_logits[..., :-1, :].float().reshape(-1, full_logits.shape[-1]),
                 labels[..., 1:].reshape(-1),
                 ignore_index=-100,
             )

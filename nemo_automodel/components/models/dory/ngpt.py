@@ -16,8 +16,9 @@
 
 As in nGPT training, after every optimizer step each canonical weight is
 divided by ``sqrt(sum(w^2, axis)) + eps``, computed on the fp32 optimizer master copy when one exists, and
-the model (bf16) parameter is refreshed from it. Works with FSDP2-sharded (``Shard(0)``) DTensor parameters:
-row norms (``axis=1``) are shard-local, column norms (``axis=0``) all-reduce their sum of squares.
+the model (bf16) parameter is refreshed from it. Works with DTensor parameters of any FSDP2 / tensor-parallel
+layout: the sum of squares is all-reduced over exactly the mesh dimensions that shard the reduction axis (e.g. the
+FSDP2 ``Shard(0)`` dimension for column norms), every other placement keeps the reduction shard-local.
 """
 
 from __future__ import annotations
@@ -27,6 +28,11 @@ from typing import Iterable
 import torch
 import torch.distributed as dist
 from torch.distributed.tensor import DTensor, Shard
+
+try:  # FSDP2 on top of a dim-0 tensor-parallel shard places _StridedShard(0) on the FSDP mesh dimension.
+    from torch.distributed.tensor.placement_types import _StridedShard
+except ImportError:  # pragma: no cover
+    _StridedShard = Shard
 
 __all__ = ["normalize_ngpt_weight_", "normalize_ngpt_weights"]
 
@@ -86,7 +92,7 @@ def _reduction_groups(param: torch.Tensor, axis: int) -> list:
     return [
         param.device_mesh.get_group(mesh_dim)
         for mesh_dim, placement in enumerate(param.placements)
-        if isinstance(placement, Shard) and placement.dim == axis
+        if isinstance(placement, (Shard, _StridedShard)) and placement.dim == axis
     ]
 
 
