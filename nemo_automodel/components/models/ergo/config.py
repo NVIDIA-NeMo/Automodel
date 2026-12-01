@@ -48,6 +48,7 @@ class ErgoConfig(PretrainedConfig):
         moe_routing_method: str = "sigmoid_topk",
         moe_load_balance_strategy: str = "deepseek",
         moe_expert_output_rms_norm: bool = True,
+        moe_latent_size: int = 0,
         source_tp_size: int = 1,
         initializer_range: float = 0.02,
         compute_dtype: str | None = None,
@@ -87,6 +88,7 @@ class ErgoConfig(PretrainedConfig):
         self.moe_routing_method = moe_routing_method
         self.moe_load_balance_strategy = moe_load_balance_strategy
         self.moe_expert_output_rms_norm = moe_expert_output_rms_norm
+        self.moe_latent_size = moe_latent_size
         self.source_tp_size = source_tp_size
         self.initializer_range = initializer_range
         self.compute_dtype = compute_dtype
@@ -141,6 +143,8 @@ class ErgoConfig(PretrainedConfig):
             raise ValueError("Ergo requires sigmoid_topk, deepseek correction bias and per-expert RMSNorm")
         if self.source_tp_size != 1 or self.tie_word_embeddings:
             raise ValueError("Ergo supports untied source_tp_size=1 checkpoints")
+        if self.moe_latent_size != 0:
+            raise ValueError(f"Ergo supports moe_latent_size=0 checkpoints only, got {self.moe_latent_size}")
 
     def build_moe_config(self, dtype: torch.dtype) -> MoEConfig:
         """Construct the shared non-gated expert configuration with a fixed bias."""

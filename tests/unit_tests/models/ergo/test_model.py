@@ -272,6 +272,7 @@ def test_published_checkpoint_loads_and_round_trips(tmp_path: Path) -> None:
         dict(tie_word_embeddings=True),
         dict(moe_expert_output_rms_norm=False),
         dict(global_attention_scale=float("nan")),
+        dict(moe_latent_size=64),
     ],
 )
 def test_invalid_configs_fail_early(values):
