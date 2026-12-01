@@ -1042,6 +1042,58 @@ def test_lora_adapters_on_dory_projections_change_logits_and_receive_gradients()
     assert not missing, missing
 
 
+@pytest.mark.parametrize("projection", ["q_proj", "up_proj"])
+def test_projection_backward_hooks_run_and_match_module_dispatch(projection):
+    """A projection with a module backward hook leaves the fused GEMM: the hook runs once and its gradient
+    transformation reaches the inputs and parameters exactly as with ordinary module dispatch."""
+    torch.manual_seed(0)
+    cfg = tiny_config()
+    plain = DoryForCausalLM(cfg).train()
+    ids = torch.randint(0, cfg.vocab_size, (2, 9))
+    block = 0 if projection == "q_proj" else 1  # input block: runs once per forward (attention, then MLP)
+
+    def run(model, *, backward_hook, force_module_dispatch):
+        model.zero_grad(set_to_none=True)
+        mixer = model.backbone.layers[block].mixer
+        calls = []
+        handles = []
+        if backward_hook:
+
+            def double_grad_input(module, grad_input, grad_output):
+                calls.append(1)
+                return tuple(None if g is None else 2 * g for g in grad_input)
+
+            handles.append(getattr(mixer, projection).register_full_backward_hook(double_grad_input))
+        if force_module_dispatch:  # any forward hook disables the fused path: the reference module dispatch
+            for name in ("q_proj", "g_proj", "k_proj", "v_proj", "gate_proj", "up_proj"):
+                if hasattr(mixer, name):
+                    handles.append(getattr(mixer, name).register_forward_hook(lambda *_: None))
+        loss = model(input_ids=ids).logits.float().square().mean()
+        loss.backward()
+        for h in handles:
+            h.remove()
+        grads = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+        return loss.detach(), grads, len(calls)
+
+    fused_loss, fused_grads, _ = run(plain, backward_hook=False, force_module_dispatch=False)
+    module_loss, module_grads, _ = run(plain, backward_hook=False, force_module_dispatch=True)
+    torch.testing.assert_close(fused_loss, module_loss)  # plain-path parity of the fused GEMM
+    for name, grad in fused_grads.items():
+        torch.testing.assert_close(grad, module_grads[name], msg=name)
+
+    hooked_loss, hooked_grads, hooked_calls = run(plain, backward_hook=True, force_module_dispatch=False)
+    ref_loss, ref_grads, ref_calls = run(plain, backward_hook=True, force_module_dispatch=True)
+    assert hooked_calls == ref_calls == 1
+    torch.testing.assert_close(hooked_loss, ref_loss)
+    assert hooked_grads.keys() == ref_grads.keys()
+    for name, grad in hooked_grads.items():
+        torch.testing.assert_close(grad, ref_grads[name], msg=name, rtol=0, atol=0)
+    # The hook changed the gradients upstream of the projection (the embedding).
+    emb = "backbone.embed_tokens.weight"
+    emb = emb if emb in hooked_grads else next(n for n in hooked_grads if "embed" in n)
+    assert (hooked_grads[emb] - fused_grads[emb]).abs().max() > 1e-6
+
+
 def test_dory_imports_and_runs_on_cpu_without_triton_and_transformer_engine():
     """Triton and Transformer Engine are optional: blocked at import, Dory still builds and runs a CPU forward."""
     import subprocess

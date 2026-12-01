@@ -82,6 +82,16 @@ def normalize_ngpt_weight_(weight: torch.Tensor, axis: int, eps: float = 1e-6) -
 
 
 def _normalize_(local: torch.Tensor, axis: int, param: torch.Tensor, eps: float) -> None:
+    """Normalize ``local`` in place to unit L2 norm along ``axis`` of the global parameter.
+
+    Args:
+        local: This rank's shard of ``param`` (``param`` itself when it is not a DTensor), or of its master copy;
+            any shape. Updated in place.
+        axis: Normalized dimension. When ``param`` shards it (``Shard``/``_StridedShard``), the sum of squares is
+            all-reduced over those mesh dimensions, so every rank divides by the global norm.
+        param: The (possibly DTensor) parameter whose placements define the sharding.
+        eps: Added to the norm.
+    """
     sq = local.float().square().sum(dim=axis, keepdim=True)
     for group in _reduction_groups(param, axis):
         if sq.device.type == "cpu" and dist.get_backend(group) == "nccl":
@@ -105,7 +115,8 @@ def _reduction_groups(param: torch.Tensor, axis: int) -> list:
     ]
 
 
-def _iter_optimizers(optimizer):
+def _iter_optimizers(optimizer) -> list:
+    """Return the underlying optimizers (unwrapping Lightning and chained optimizers); empty for ``None``."""
     if optimizer is None:
         return []
     inner = getattr(optimizer, "optimizer", optimizer)  # Lightning wraps optimizers
@@ -139,6 +150,7 @@ def _get_master(optimizer, param) -> tuple[torch.Tensor | None, torch.Tensor | N
 
 
 def _combine_bf16_remainder(param: torch.Tensor, remainder: torch.Tensor) -> torch.Tensor:
+    """Rebuild the fp32 master from a bf16 local shard and its int16 remainder of the same shape; returns fp32."""
     hi = param.view(torch.int16).to(torch.int32)
     rem = remainder.to(torch.int32)
     hi = hi - (rem < 0).to(torch.int32)  # undo the round-up applied when the master was split
@@ -146,6 +158,7 @@ def _combine_bf16_remainder(param: torch.Tensor, remainder: torch.Tensor) -> tor
 
 
 def _split_into_bf16_remainder(fp32: torch.Tensor, param: torch.Tensor, remainder: torch.Tensor) -> None:
+    """Write fp32 values into a bf16 local shard and its int16 remainder (same shapes), both in place."""
     bits = fp32.view(torch.int32)
     lo = ((bits & 0xFFFF) ^ 0x8000) - 0x8000  # low half as a signed int16 value
     hi = (bits >> 16) + (lo < 0).to(torch.int32)  # round to nearest

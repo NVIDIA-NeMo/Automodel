@@ -278,6 +278,7 @@ def _packed_worker(rank: int, world_size: int, rendezvous: str, tp_size: int, cp
 @pytest.mark.parametrize("tp_size,cp_size", [(1, 2), (2, 1)], ids=["cp2", "tp2"])
 def test_packed_te_attention_parallel_matches_single_device(tmp_path: Path, tp_size: int, cp_size: int) -> None:
     """CP2 (ring full attention + all-gather sliding windows) and TP2 on packed THD sequences with TE attention."""
+    pytest.importorskip("transformer_engine.pytorch")
     mp.spawn(
         _packed_worker,
         args=(2, (tmp_path / "rendezvous").as_uri(), tp_size, cp_size),

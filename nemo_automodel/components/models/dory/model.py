@@ -196,6 +196,15 @@ def slerp_with_alpha(a: torch.Tensor, b: torch.Tensor, alpha: torch.Tensor, alph
 
 
 def _apply_output_gate_eager(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    """Sigmoid output gate ``x * sigmoid(gate)`` with the sigmoid in fp32.
+
+    Args:
+        x: Attention output of shape ``[..., q_size]`` (any leading dimensions; ``q_size`` local under TP).
+        gate: Scaled gate logits with the shape of ``x``.
+
+    Returns:
+        Tensor with the shape and dtype of ``x``.
+    """
     return (x * torch.sigmoid(gate.float())).to(x.dtype)
 
 
@@ -203,6 +212,7 @@ _apply_output_gate_compiled = torch.compile(_apply_output_gate_eager)
 
 
 def _apply_output_gate(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    """:func:`_apply_output_gate_eager`, compiled on CUDA. Same shapes and dtypes."""
     # The reference fuses this with torch.compile; Inductor's sigmoid differs from eager in
     # the last bit on rare elements, so compile it the same way on GPU.
     if x.is_cuda:
@@ -221,6 +231,7 @@ class _WaitCollective(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: AsyncCollectiveTensor) -> torch.Tensor:
+        """Wait for ``x`` (any shape) and return the plain tensor of the same shape; the gradient passes through."""
         return x.wait()
 
     @staticmethod
@@ -238,12 +249,21 @@ def _fusable(*linears: nn.Module, tensor_parallel: bool = False) -> bool:
     """Whether projections can run as one GEMM over their concatenated (local) weights.
 
     Only plain, bias-free linears qualify: ``torch.nn.Linear`` or Transformer Engine's ``Linear`` exactly, without
-    forward hooks other than the tensor-parallel ones of Dory's own plan (the fused path reproduces them). Anything
-    else (e.g. LoRA/DoRA adapters, which subclass ``nn.Linear``, or user hooks) runs its own module forward instead.
+    backward hooks, and without forward hooks other than the tensor-parallel ones of Dory's own plan (the fused path
+    reproduces them). Anything else (e.g. LoRA/DoRA adapters, which subclass ``nn.Linear``, or user hooks) runs its
+    own module forward instead, so its hooks fire.
+
+    Args:
+        *linears: The projection modules that would share one GEMM.
+        tensor_parallel: Whether Dory's tensor-parallel plan is applied (its forward hooks are then expected).
+
+    Returns:
+        ``True`` if the concatenated-weight GEMM is equivalent to calling each module.
     """
     for m in linears:
-        hooked = bool(m._forward_hooks or m._forward_pre_hooks)
-        if (hooked and not tensor_parallel) or getattr(m, "bias", None) is not None:
+        forward_hooked = bool(m._forward_hooks or m._forward_pre_hooks)
+        backward_hooked = bool(m._backward_hooks or m._backward_pre_hooks)
+        if backward_hooked or (forward_hooked and not tensor_parallel) or getattr(m, "bias", None) is not None:
             return False
         cls = type(m)
         if cls is not nn.Linear and not (cls.__module__.startswith("transformer_engine") and cls.__name__ == "Linear"):
@@ -293,6 +313,7 @@ class _CopyToTensorParallelRegion(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, group: dist.ProcessGroup) -> torch.Tensor:
+        """Return a view of ``x`` (any shape, replicated over ``group``); its gradient is all-reduced over ``group``."""
         ctx.group = group
         return x.view_as(x)
 
@@ -312,6 +333,7 @@ class _AllReduceSum(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, group: dist.ProcessGroup) -> torch.Tensor:
+        """Return the sum of ``x`` (any shape, a partial sum on each rank) over ``group``, as a new tensor."""
         ctx.group = group
         x = x.contiguous().clone()
         dist.all_reduce(x, group=group)
@@ -326,6 +348,15 @@ class _AllReduceSum(torch.autograd.Function):
 
 @torch.compiler.disable
 def _copy_to_tensor_parallel_region(x: torch.Tensor, group: dist.ProcessGroup) -> torch.Tensor:
+    """Mark the replicated activation ``x`` (any shape) as the input of column-parallel projections over ``group``.
+
+    Args:
+        x: Activation replicated on every rank of ``group``, e.g. ``[batch, sequence, hidden]`` or ``[tokens, hidden]``.
+        group: Tensor-parallel process group.
+
+    Returns:
+        ``x`` unchanged in forward; in backward its gradient is summed over ``group``.
+    """
     return _CopyToTensorParallelRegion.apply(x, group)
 
 
@@ -335,6 +366,13 @@ def _tensor_parallel_l2norm(x: torch.Tensor, group: dist.ProcessGroup) -> torch.
 
     The sum of squares is all-reduced in forward and its gradient in backward. Same formula as the single-GPU
     kernel; only the order of the reduction differs.
+
+    Args:
+        x: This rank's shard ``[..., local_dim]`` of a tensor whose last dimension is split across ``group``.
+        group: Tensor-parallel process group.
+
+    Returns:
+        The local shard of the normalized tensor, with the shape and dtype of ``x``.
     """
     xf = x.float()
     sq = _AllReduceSum.apply(xf.square().sum(-1, keepdim=True), group)
@@ -342,12 +380,22 @@ def _tensor_parallel_l2norm(x: torch.Tensor, group: dist.ProcessGroup) -> torch.
 
 
 def _rotate_half(x: torch.Tensor) -> torch.Tensor:
+    """Return ``cat(-x2, x1)`` of the two halves of the last dimension of ``x`` (shape ``[..., head_dim]``)."""
     x1, x2 = x.chunk(2, dim=-1)
     return torch.cat((-x2, x1), dim=-1)
 
 
 def _apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    """Non-interleaved RoPE in fp32 (TE fused-RoPE numerics). ``cos``/``sin`` broadcast over heads."""
+    """Non-interleaved RoPE in fp32 (TE fused-RoPE numerics).
+
+    Args:
+        x: Queries or keys ``[batch, sequence, heads, head_dim]``, or packed ``[tokens, heads, head_dim]``.
+        cos: fp32 table ``[batch, sequence, 1, head_dim]`` (or ``[tokens, 1, head_dim]``), broadcast over heads.
+        sin: Same shape as ``cos``.
+
+    Returns:
+        Rotated tensor with the shape and dtype of ``x``.
+    """
     xf = x.float()
     return (xf * cos + _rotate_half(xf) * sin).to(x.dtype)
 
@@ -404,7 +452,30 @@ class DoryAttention(nn.Module):
 
     # Opaque to torch.compile: Inductor's own half-rotation kernels measured ~4x slower than TE's on H100.
     @torch.compiler.disable
-    def _te_rope(self, q, k, inv_freq, is_thd, kwargs, token_freqs=None):
+    def _te_rope(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        inv_freq: torch.Tensor,
+        is_thd: bool,
+        kwargs: dict,
+        token_freqs: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Rotate queries and keys with Transformer Engine's fused RoPE.
+
+        Args:
+            q: Queries ``[batch, sequence, heads, head_dim]`` (BSHD), or packed ``[tokens, heads, head_dim]`` (THD).
+            k: Keys with ``kv_heads`` instead of ``heads``, same layout as ``q``.
+            inv_freq: fp32 inverse frequencies ``[head_dim / 2]``.
+            is_thd: Whether ``q``/``k`` are packed (THD).
+            kwargs: Attention kwargs; for THD without ``token_freqs``, ``cu_seqlens`` (or ``cu_seqlens_padded``) and
+                optionally ``max_seqlen``.
+            token_freqs: Optional per-token angle table ``[tokens, 1, head_dim]`` (THD only); positions restart at 0
+                for every packed document.
+
+        Returns:
+            ``(q, k)`` rotated, with their input shapes and dtypes.
+        """
         if is_thd and token_freqs is not None:
             # Packed THD: TE's THD kernel launches a (max_seqlen x num_sequences) grid, so its cost grows with the
             # number of documents times the longest one (25% of an H100 step at 131k tokens / ~100s of documents).
@@ -433,7 +504,22 @@ class DoryAttention(nn.Module):
         return q, k
 
     @torch.compiler.disable
-    def _core_attention_te(self, q, k, v, is_thd, kwargs):
+    def _core_attention_te(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, is_thd: bool, kwargs: dict
+    ) -> torch.Tensor:
+        """Causal (optionally sliding-window) attention with Transformer Engine.
+
+        Args:
+            q: Queries ``[batch, sequence, heads, head_dim]`` (BSHD) or ``[tokens, heads, head_dim]`` (THD); ``heads``
+                is local under tensor parallelism, and under context parallelism ``tokens`` is this rank's shard.
+            k: Keys with ``kv_heads`` instead of ``heads``, same layout as ``q``.
+            v: Values, same shape as ``k``.
+            is_thd: Whether the input is packed (THD).
+            kwargs: For THD, ``cu_seqlens`` and optionally ``cu_seqlens_padded`` / ``max_seqlen``.
+
+        Returns:
+            Output ``[batch, sequence, heads * head_dim]`` or ``[tokens, heads * head_dim]``.
+        """
         # window_size=(sliding_window, 0) for SWA layers, (-1, 0) otherwise.
         window_size = (-1, 0) if self.window is None else (self.window, 0)
         if is_thd:
@@ -460,8 +546,29 @@ class DoryAttention(nn.Module):
             out = self.te_attn(q, k, v, qkv_format="bshd", attn_mask_type="causal", window_size=window_size)
         return out.reshape(*q.shape[:-2], -1)
 
-    def _core_attention_sdpa(self, q, k, v, attention_mask, q_positions, k_positions):
-        # q: [B, S, H, D], k/v: [B, L, Hk, D]; explicit boolean mask handles padding, causality, windows.
+    def _core_attention_sdpa(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        attention_mask: torch.Tensor | None,
+        q_positions: torch.Tensor,
+        k_positions: torch.Tensor,
+    ) -> torch.Tensor:
+        """Masked PyTorch SDPA attention (left padding, KV cache, sliding window).
+
+        Args:
+            q: Queries ``[batch, sequence, heads, head_dim]``.
+            k: Keys ``[batch, keys, kv_heads, head_dim]`` (``keys`` includes cached positions).
+            v: Values, same shape as ``k``.
+            attention_mask: Optional boolean ``[batch, keys]`` marking valid keys.
+            q_positions: Query positions ``[batch, sequence]``.
+            k_positions: Key positions ``[batch, keys]``.
+
+        Returns:
+            Output ``[batch, sequence, heads, head_dim]``.
+        """
+        # The explicit boolean mask handles padding, causality and windows.
         allowed = k_positions[:, None, :] <= q_positions[:, :, None]
         if self.window is not None:
             allowed = allowed & (k_positions[:, None, :] >= q_positions[:, :, None] - self.window)
@@ -598,6 +705,17 @@ class DoryMLP(nn.Module):
         self.tp_group: dist.ProcessGroup | None = None
 
     def forward(self, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
+        """nGPT SwiGLU MLP.
+
+        Args:
+            hidden_states: ``[batch, sequence, hidden]``, or packed ``[tokens, hidden]``; replicated across
+                tensor-parallel ranks.
+            **kwargs: Ignored (uniform block interface).
+
+        Returns:
+            Output with the shape of ``hidden_states``. Under tensor parallelism, the intermediate dimension is
+            sharded and the output is replicated after the ``down_proj`` all-reduce.
+        """
         sg = _local(self.suv_gate).float() * self.suv_factor
         su = _local(self.suv_up).float() * self.suv_factor
         if _fp8_enabled():
@@ -639,14 +757,38 @@ class DoryBlock(nn.Module):
             self.mixer = DoryMLP(config, backend)
             self.mlp_alpha = nn.Parameter(torch.full((config.hidden_size,), std))
 
-    def forward(self, hidden_states: torch.Tensor, position_embeddings=None, fp8_recipe=None, **kwargs) -> torch.Tensor:
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+        fp8_recipe=None,
+        **kwargs,
+    ) -> torch.Tensor:
+        """Mixer followed by the nGPT SLERP residual update.
+
+        Args:
+            hidden_states: Unit-norm hidden states ``[batch, sequence, hidden]``, or packed ``[tokens, hidden]``.
+            position_embeddings: RoPE tables for attention blocks (see :meth:`DoryRotaryEmbedding.forward`);
+                ``None`` for MLP blocks.
+            fp8_recipe: The forward's Transformer Engine FP8 recipe, re-entered by activation-checkpoint replays.
+            **kwargs: Attention arguments (see :meth:`DoryAttention.forward`).
+
+        Returns:
+            Unit-norm hidden states with the shape and dtype of ``hidden_states``.
+        """
         if fp8_recipe is not None and not _fp8_enabled():
             # Activation-checkpoint recomputation: replay with the forward's FP8 recipe so the replay matches.
             with te_autocast(enabled=True, recipe=fp8_recipe):
                 return self._forward_impl(hidden_states, position_embeddings=position_embeddings, **kwargs)
         return self._forward_impl(hidden_states, position_embeddings=position_embeddings, **kwargs)
 
-    def _forward_impl(self, hidden_states: torch.Tensor, position_embeddings=None, **kwargs) -> torch.Tensor:
+    def _forward_impl(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        """:meth:`forward` without the FP8 recipe handling; same shapes."""
         if self.is_attention:
             out = self.mixer(hidden_states, position_embeddings=position_embeddings, **kwargs)
             return slerp_with_alpha(hidden_states, out, self.attn_alpha, self.alpha_scale)
@@ -666,7 +808,8 @@ class DoryRotaryEmbedding(nn.Module):
             if kind in set(config.layer_types)
         }
 
-    def compute_inv_freq(self, theta: float, device) -> torch.Tensor:
+    def compute_inv_freq(self, theta: float, device: torch.device) -> torch.Tensor:
+        """Return the fp32 inverse frequencies ``[head_dim / 2]`` for ``theta``, computed on ``device``."""
         return 1.0 / (theta ** (torch.arange(0, self.head_dim, 2, dtype=torch.float32, device=device) / self.head_dim))
 
     @torch.no_grad()
@@ -749,7 +892,8 @@ class DoryBackbone(nn.Module):
                 all_hidden.append(h)
         return h
 
-    def _run(self, layer: DoryBlock, h, rope, cache_offset: int, **kw):
+    def _run(self, layer: DoryBlock, h: torch.Tensor, rope: dict, cache_offset: int, **kw) -> torch.Tensor:
+        """Run one block on ``h`` (``[batch, sequence, hidden]`` or ``[tokens, hidden]``); same shape out."""
         kind = layer.mixer.layer_type if layer.is_attention else None
         return layer(
             h,
@@ -768,6 +912,24 @@ class DoryBackbone(nn.Module):
         output_hidden_states: bool = False,
         **kwargs,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...] | None]:
+        """Input block, ``num_loops`` recurrent loops and output block.
+
+        Args:
+            inputs_embeds: Unit-norm input embeddings ``[batch, sequence, hidden]``, or packed ``[tokens, hidden]``
+                (under context parallelism, this rank's shard of the tokens).
+            positions: Token positions ``[batch, sequence]``, or ``[tokens]`` restarting at 0 for every packed
+                document.
+            attention_mask: Optional boolean ``[batch, total_sequence]`` marking valid keys (left padding, cache).
+            past_key_values: Optional KV cache with one slot per (recurrent loop, layer).
+            num_loops: Recurrent loops; ``None`` uses ``config.n_recurrent_loops``.
+            output_hidden_states: Whether to return block outputs.
+            **kwargs: Packed-attention arguments (``qkv_format="thd"``, ``cu_seqlens``, ...).
+
+        Returns:
+            ``(hidden, all_hidden)``: the final unit-norm hidden states with the shape of ``inputs_embeds`` and, if
+            requested, a tuple of block (or checkpoint-group) outputs of that shape, else ``None``. Under tensor
+            parallelism the hidden dimension stays replicated.
+        """
         c = self.config
         n_in, n_rec = c.n_input_layers, c.n_recurrent_layers
         num_loops = c.n_recurrent_loops if num_loops is None else num_loops
@@ -817,11 +979,19 @@ class DoryLMHead(nn.Linear):
         self.logits_dtype = logits_dtype
 
     def effective_scale(self) -> torch.Tensor:
+        """Return the per-vocabulary logit scale ``[vocab]`` in the parameter dtype."""
         # (sz * (1 / std)) evaluated in the parameter dtype, as in the reference.
         return self.logit_scale * self.logit_scale_factor
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """Return the scaled logits of ``hidden_states``."""
+        """Return the scaled logits of ``hidden_states``.
+
+        Args:
+            hidden_states: ``[..., hidden]`` (any leading dimensions).
+
+        Returns:
+            Logits ``[..., vocab]`` in ``logits_dtype`` if set, else in the weight dtype.
+        """
         if self.logits_dtype is not None:
             logits = LMHead.linear(hidden_states, self.weight, logits_dtype=torch.float32)
             return (self.effective_scale().float() * logits).to(self.logits_dtype)
@@ -839,12 +1009,20 @@ class DoryCache(DynamicCache):
     def __init__(self):
         super().__init__()
 
-    def update(self, key_states, value_states, layer_idx, *args, **kwargs):
+    def update(
+        self, key_states: torch.Tensor, value_states: torch.Tensor, layer_idx: int, *args, **kwargs
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Append keys/values ``[batch, kv_heads, new_tokens, head_dim]`` to slot ``layer_idx``.
+
+        Returns:
+            All cached keys and values of that slot, ``[batch, kv_heads, cached_tokens, head_dim]`` each.
+        """
         while len(self.layers) <= layer_idx:
             self.layers.append(DynamicLayer())
         return super().update(key_states, value_states, layer_idx, *args, **kwargs)
 
     def get_seq_length(self, layer_idx: int = 0) -> int:
+        """Return the number of cached tokens in slot ``layer_idx`` (0 for an unused slot)."""
         if len(self.layers) <= layer_idx:
             return 0
         return self.layers[layer_idx].get_seq_length()

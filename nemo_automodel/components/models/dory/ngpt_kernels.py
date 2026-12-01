@@ -17,6 +17,12 @@
 Each kernel handles one row of the last dimension per Triton program, accumulates in fp32 and writes
 the input dtype, which reproduces the reference Triton nGPT kernels' forward numerics.
 CPU tensors (and environments without Triton) use the equivalent PyTorch expressions.
+
+Tensor contracts: the public functions and autograd functions document their shapes. The ``@triton.jit`` kernels
+and the ``torch.library`` custom ops operate on row-major ``[rows, D]`` views of those tensors (all leading
+dimensions flattened into rows, unit stride along ``D``), one program per row (SwiGLU: per element block); per-channel
+scales are ``[D]`` (``scaled_l2norm``: ``[num_scale_rows, D]``, indexed by ``row % num_scale_rows``). They take
+plain local tensors: DTensor shards are unwrapped by the callers.
 """
 
 from __future__ import annotations
@@ -400,8 +406,15 @@ if HAVE_TRITON:
 
 
 class _L2Norm(torch.autograd.Function):
+    """Triton autograd function behind :func:`l2norm`."""
+
     @staticmethod
-    def forward(ctx, x, eps):
+    def forward(ctx, x: torch.Tensor, eps: float) -> torch.Tensor:
+        """Normalize the last dimension of ``x`` (shape ``[..., D]``, any leading dimensions).
+
+        Returns:
+            Tensor with the shape and dtype of ``x``; the gradient ``dx`` has the same shape.
+        """
         x2 = x.contiguous().view(-1, x.shape[-1])
         n, d = x2.shape
         y = torch.empty_like(x2)
@@ -422,8 +435,22 @@ class _L2Norm(torch.autograd.Function):
 
 
 class _ScaledL2Norm(torch.autograd.Function):
+    """Triton autograd function behind :func:`scaled_l2norm`."""
+
     @staticmethod
-    def forward(ctx, x, scale, eps):
+    def forward(ctx, x: torch.Tensor, scale: torch.Tensor, eps: float) -> torch.Tensor:
+        """``scale^2 * l2norm(x)`` over the last dimension.
+
+        Args:
+            x: Tensor of shape ``[..., heads, head_dim]``, with arbitrary leading dimensions (``heads`` local under
+                tensor parallelism).
+            scale: Plain (local) tensor of shape ``[heads, head_dim]``, broadcast over the leading dimensions of ``x``.
+            eps: Added to the sum of squares.
+
+        Returns:
+            Tensor with the shape and dtype of ``x``. In backward, ``dscale`` has the shape of ``scale`` (summed over
+            the leading dimensions).
+        """
         d = x.shape[-1]
         x2 = x.contiguous().view(-1, d)
         s2 = scale.contiguous().view(-1, d)
@@ -456,8 +483,24 @@ class _ScaledL2Norm(torch.autograd.Function):
 
 
 class _SlerpL2Norm(torch.autograd.Function):
+    """Triton autograd function behind :func:`slerp_l2norm`."""
+
     @staticmethod
-    def forward(ctx, a, b, alpha, alpha_scale, eps):
+    def forward(
+        ctx, a: torch.Tensor, b: torch.Tensor, alpha: torch.Tensor, alpha_scale: float, eps: float
+    ) -> torch.Tensor:
+        """nGPT residual update ``norm(norm(a) + |alpha * alpha_scale| * (norm(b) - norm(a)))``.
+
+        Args:
+            a: Residual stream ``[..., D]`` (any leading dimensions).
+            b: Mixer output with the shape of ``a`` (cast to ``a``'s dtype).
+            alpha: Per-channel step ``[D]``, broadcast over the leading dimensions.
+            alpha_scale: Fixed factor of ``alpha``.
+            eps: Added to the sums of squares.
+
+        Returns:
+            Tensor with the shape and dtype of ``a``; ``db`` is returned in ``b``'s dtype and ``dalpha`` as ``[D]``.
+        """
         d = a.shape[-1]
         a2 = a.contiguous().view(-1, d)
         b2 = b.contiguous().view(-1, d).to(a.dtype)
@@ -489,8 +532,21 @@ class _SlerpL2Norm(torch.autograd.Function):
 
 
 class _GatedL2Norm(torch.autograd.Function):
+    """Triton autograd function behind :func:`gated_l2norm`."""
+
     @staticmethod
-    def forward(ctx, x, gate, scale, eps):
+    def forward(ctx, x: torch.Tensor, gate: torch.Tensor, scale: torch.Tensor, eps: float) -> torch.Tensor:
+        """``l2norm(x * sigmoid(gate * scale))`` over the last dimension.
+
+        Args:
+            x: Attention output ``[..., D]`` (any leading dimensions).
+            gate: Gate logits with the shape of ``x`` (may be a strided view of a fused projection output).
+            scale: Per-channel scale ``[D]``, broadcast over the leading dimensions.
+            eps: Added to the sum of squares.
+
+        Returns:
+            Tensor with the shape and dtype of ``x``; ``dgate`` has ``gate``'s shape and ``dscale`` ``scale``'s.
+        """
         d = x.shape[-1]
         x2 = x.contiguous().view(-1, d)
         g2 = gate.reshape(-1, d)
@@ -528,7 +584,17 @@ class _ScaledSwiGLU(torch.autograd.Function):
     BLOCK = 1024
 
     @staticmethod
-    def forward(ctx, gu, sg, su):
+    def forward(ctx, gu: torch.Tensor, sg: torch.Tensor, su: torch.Tensor) -> torch.Tensor:
+        """``silu(gate * sg) * (up * su)`` of the fused projection output.
+
+        Args:
+            gu: ``[..., 2F]`` with the gate in the first ``F`` channels and up in the last ``F``.
+            sg: Gate scale ``[F]``, broadcast over the leading dimensions.
+            su: Up scale ``[F]``, broadcast over the leading dimensions.
+
+        Returns:
+            Tensor ``[..., F]`` in ``gu``'s dtype.
+        """
         shape = gu.shape
         f = shape[-1] // 2
         gu2 = gu.reshape(-1, 2 * f).contiguous()
@@ -552,7 +618,18 @@ class _ScaledSwiGLUSplit(torch.autograd.Function):
     """Separate gate / up inputs ``[..., F]`` (e.g. from two FP8 TE linears); separate contiguous gradients."""
 
     @staticmethod
-    def forward(ctx, g, u, sg, su):
+    def forward(ctx, g: torch.Tensor, u: torch.Tensor, sg: torch.Tensor, su: torch.Tensor) -> torch.Tensor:
+        """``silu(g * sg) * (u * su)``.
+
+        Args:
+            g: Gate projection ``[..., F]``.
+            u: Up projection with the shape of ``g``.
+            sg: Gate scale ``[F]``, broadcast over the leading dimensions.
+            su: Up scale ``[F]``, broadcast over the leading dimensions.
+
+        Returns:
+            Tensor with the shape and dtype of ``g``.
+        """
         shape = g.shape
         f = shape[-1]
         g2, u2 = _rows(g, f), _rows(u, f)
@@ -572,11 +649,14 @@ class _ScaledSwiGLUSplit(torch.autograd.Function):
 
 
 def _rows(x: torch.Tensor, f: int) -> torch.Tensor:
+    """View ``x`` (shape ``[..., f]``) as ``[rows, f]`` with a unit last stride (copying only if needed)."""
     x2 = x.reshape(-1, f)
     return x2 if x2.stride(-1) == 1 else x2.contiguous()
 
 
-def _swiglu_forward(g2, u2, sg32, su32):
+def _swiglu_forward(g2: torch.Tensor, u2: torch.Tensor, sg32: torch.Tensor, su32: torch.Tensor) -> torch.Tensor:
+    """Launch the SwiGLU kernel on row-major ``[rows, F]`` gate/up views with fp32 ``[F]`` scales; returns
+    ``[rows, F]`` in ``g2``'s dtype."""
     out = torch.empty(g2.shape[0], g2.shape[1], dtype=g2.dtype, device=g2.device)
     n = out.numel()
     if n:
@@ -587,7 +667,22 @@ def _swiglu_forward(g2, u2, sg32, su32):
     return out
 
 
-def _swiglu_backward(dy, g2, u2, sg32, su32, dg, du, needs):
+def _swiglu_backward(
+    dy: torch.Tensor,
+    g2: torch.Tensor,
+    u2: torch.Tensor,
+    sg32: torch.Tensor,
+    su32: torch.Tensor,
+    dg: torch.Tensor,
+    du: torch.Tensor,
+    needs: tuple[bool, bool],
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Write the ``[rows, F]`` gate/up gradients into ``dg``/``du`` in place (``dy`` reshapes to ``[rows, F]``).
+
+    Returns:
+        ``(dsg, dsu)``: the fp32 ``[F]`` scale gradients cast to the scales' dtype, or ``None`` where ``needs`` is
+        false.
+    """
     f = g2.shape[1]
     need_sg, need_su = needs
     dy2 = dy.reshape(-1, f).contiguous()
