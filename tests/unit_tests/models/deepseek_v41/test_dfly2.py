@@ -732,7 +732,6 @@ def test_recipe_starts_each_draft_layer_from_its_paired_target_layer() -> None:
                     parameter.normal_(std=0.5)
     recipe = TrainDFly2Recipe.__new__(TrainDFly2Recipe)
     recipe.cfg = ConfigNode({"recipe_args": {"draft_attn_backend": "eager", "confidence_head_stop_gradient": False}})
-    recipe.dist_env = SimpleNamespace(world_size=1)
     recipe.target_model = target
     margs = _DraftArgs(
         target_layer_ids=list(_PAIRED_LAYERS),

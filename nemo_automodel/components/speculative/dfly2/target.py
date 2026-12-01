@@ -86,7 +86,7 @@ class DFly2TargetBatch:
 class DFly2TargetModel:
     """Run a frozen target that implements :class:`DFly2TargetFeatureProvider`."""
 
-    def __init__(self, model: nn.Module, target_layer_ids: Sequence[int]):
+    def __init__(self, model: nn.Module, target_layer_ids: Sequence[int]) -> None:
         if not isinstance(model, DFly2TargetFeatureProvider):
             raise TypeError(f"{type(model).__name__} does not provide DFly2 target features")
         self.model = model.eval()

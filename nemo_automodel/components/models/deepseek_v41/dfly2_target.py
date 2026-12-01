@@ -28,7 +28,7 @@ and the compressed KV and selection are read from the attention state it publish
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import torch
 import torch.distributed as dist
@@ -91,7 +91,7 @@ def dfly2_target_features(
     captured: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
     last_hidden: list[torch.Tensor] = []
 
-    def _capture(layer_id: int):
+    def _capture(layer_id: int) -> Callable[..., None]:
         def _hook(
             module: DeepseekV41Attention,
             args: tuple[torch.Tensor, ...],
