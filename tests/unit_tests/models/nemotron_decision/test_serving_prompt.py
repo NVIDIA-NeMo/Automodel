@@ -433,7 +433,8 @@ SEPARATOR_GOLDEN = {
     "question": {"type": "noul", "instructions": "Does this ticket need a reply today?"},
     "length": 167,
     "separator_index": 92,
-    "ids_sha256": "6f861fbe3a00cab94527be9e4ce42c245242bda0529e4efe0d8c7bca3185fc2c",
+    # SHA-256 of reference prompt token IDs, used as a golden-test checksum.
+    "ids_sha256": "6f861fbe3a00cab94527be9e4ce42c245242bda0529e4efe0d8c7bca3185fc2c",  # pragma: allowlist secret
     "codes": [1065, 1066],
 }
 
