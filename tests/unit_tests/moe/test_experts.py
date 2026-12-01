@@ -2344,32 +2344,6 @@ def test_grouped_experts_te_legacy_constructor_compatibility(moe_config, monkeyp
         assert experts.down_linear.num_gemms == moe_config.n_routed_experts // 2
 
 
-@pytest.mark.cpu_only
-def test_random_stream_separates_streams_and_keeps_generators_in_step():
-    from nemo_automodel.components.moe.experts import _random_stream
-
-    def draw(stream: int) -> tuple[torch.Tensor, torch.Tensor]:
-        """Values drawn inside the stream and the first value drawn after it, from one starting state."""
-        torch.manual_seed(7)
-        with _random_stream(torch.device("cpu"), stream):
-            inside = torch.randn(64)
-        return inside, torch.rand(4)
-
-    first, after_first = draw(0)
-    second, after_second = draw(32)
-    repeated, _ = draw(0)
-    assert not torch.equal(first, second)
-    assert torch.equal(first, repeated)
-    # However much a stream draws, the generator continues one draw after where it was.
-    assert torch.equal(after_first, after_second)
-    torch.manual_seed(7)
-    torch.randint(2**62, (1,))
-    assert torch.equal(after_first, torch.rand(4))
-    # Independent values, not a shifted copy of one sequence.
-    assert abs(float(torch.corrcoef(torch.stack([first, second]))[0, 1])) < 0.5
-    assert not any(torch.equal(first[shift:], second[: 64 - shift]) for shift in range(1, 33))
-
-
 @pytest.mark.parametrize(
     ("name", "first_expert", "expected"),
     [

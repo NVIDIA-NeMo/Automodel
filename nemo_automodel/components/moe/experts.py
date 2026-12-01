@@ -13,8 +13,7 @@
 # limitations under the License.
 
 import re
-from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
@@ -46,6 +45,7 @@ from nemo_automodel.components.moe.optimized_ops import _apply_router_weight_fp3
 from nemo_automodel.components.moe.state_dict_utils import create_dtensor_from_local
 from nemo_automodel.shared.import_utils import is_te_min_version, safe_import, safe_import_te
 from nemo_automodel.shared.matrix_layout import TransposedMatrixModule
+from nemo_automodel.shared.rng import ScopedRNG
 
 _HAVE_TE, transformer_engine = safe_import_te()
 _HAVE_TRITON, triton = safe_import("triton")
@@ -2632,8 +2632,9 @@ class GroupedExpertsTE(nn.Module):
 
         The experts of an expert-parallel rank are local parameters, and the ranks hold one random state once
         a sharded tensor has been drawn, so every rank would draw the same values for its own experts. The
-        draw therefore uses a random stream of its own per first expert: ranks with different experts get
-        independent values, ranks that hold the same experts get the same ones.
+        draw therefore runs under a seed of its own per first expert of the rank: ranks with different experts
+        get independent values, ranks that hold the same experts get the same ones. Afterwards the generators
+        continue from the state they shared.
 
         Args:
             buffer_device: Unused; Transformer Engine keeps a parameter on its device and materializes a
@@ -2642,36 +2643,11 @@ class GroupedExpertsTE(nn.Module):
         """
         parameter = next(self.gate_up_linear.parameters())
         device = torch.device("cuda", torch.cuda.current_device()) if parameter.is_meta else parameter.device
-        first_expert = self.ep_rank * self.num_local_experts
-        with _random_stream(device, first_expert):
+        # One value that every rank draws alike, plus the number of this rank's first expert.
+        base = int(torch.randint(2**31, (1,), device=device).item())
+        with ScopedRNG(seed=base + self.ep_rank * self.num_local_experts):
             self.gate_up_linear.reset_parameters()
             self.down_linear.reset_parameters()
-
-
-@contextmanager
-def _random_stream(device: torch.device, stream: int) -> Iterator[None]:
-    """Draw from stream ``stream`` of the default random generator of ``device`` inside the context.
-
-    One value is drawn from the generator and the generator is reseeded with that value plus ``stream``.
-    Generators in the same state therefore give independent values for different streams and equal values
-    for the same stream. On exit the generator continues from its state after that one draw, whatever was
-    drawn inside, so generators that were in the same state stay in the same state.
-
-    Args:
-        device: Device whose default generator is used; for CUDA without an index, the current device.
-        stream: Non-negative number of the stream.
-    """
-    base = int(torch.randint(2**62, (1,), device=device).item())
-    cuda_devices = []
-    if device.type == "cuda":
-        cuda_devices = [torch.cuda.current_device() if device.index is None else device.index]
-    with torch.random.fork_rng(devices=cuda_devices):
-        if device.type == "cuda":
-            with torch.cuda.device(cuda_devices[0]):
-                torch.cuda.manual_seed(base + stream)
-        else:
-            torch.default_generator.manual_seed(base + stream)
-        yield
 
 
 def _init_weights(module, buffer_device: torch.device, init_std: float = 0.02):
