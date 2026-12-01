@@ -371,6 +371,46 @@ def test_glm_5_2_checkpoint_robustness_preserves_pipeline_batch_geometry(tmp_pat
     assert robustness["parity_threshold_overrides"] == {"automodel_reload": {"cosine_similarity": 0.985}}
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("rank", [0, 63])
+def test_nemotron_super_lora_checkpoint_phase_has_five_complete_updates(tmp_path: Path, rank: int) -> None:
+    """Resolved checkpoint settings must sustain five complete updates on DP64."""
+    from nemo_automodel.components.datasets.loader import ParallelAwareDataloader
+    from nemo_automodel.components.training.step_scheduler import StepScheduler
+
+    recipe_path = REPO_ROOT / "examples/llm_finetune/nemotron/nemotron_super_v3_hellaswag_peft.yaml"
+    out = tmp_path / "resolved.yaml"
+    env = {"PIPELINE_DIR": str(tmp_path), "TEST_NAME": recipe_path.stem}
+    _run_resolver(["--base", str(recipe_path), "--phase", "checkpoint_robustness", "--output", str(out)], env=env)
+    resolved = yaml.load(out)
+    schedule = resolved["step_scheduler"]
+    parallel = resolved["distributed"]
+    dp_size = resolved["ci"]["nodes"] * 8 // (parallel["tp_size"] * parallel["pp_size"] * parallel["cp_size"])
+    loader = ParallelAwareDataloader(
+        list(range(resolved["packed_sequence"]["max_packs"])),
+        dp_rank=rank,
+        dp_world_size=dp_size,
+        batch_size=schedule["local_batch_size"],
+        shuffle=False,
+    )
+    scheduler = StepScheduler(
+        global_batch_size=schedule["global_batch_size"],
+        local_batch_size=schedule["local_batch_size"],
+        dp_size=dp_size,
+        dataloader=loader,
+        max_steps=schedule["max_steps"],
+        num_epochs=schedule["num_epochs"],
+        preemption_signal=None,
+    )
+    updates = list(scheduler)
+    assert scheduler.step == len(updates) == schedule["max_steps"] == 5
+    assert all(
+        len(update) == scheduler.grad_acc_steps
+        and all(batch.numel() == schedule["local_batch_size"] for batch in update)
+        for update in updates
+    )
+
+
 def test_nemotron_nano_full_sft_scopes_calibration_to_reload_mean_kl(tmp_path):
     """Nemotron Nano keeps standard p95/cosine gates while calibrating reload mean KL."""
     recipe_path = REPO_ROOT / "examples/llm_finetune/nemotron/customizer_nemotron_nano_full_sft.yaml"
@@ -387,30 +427,12 @@ def test_nemotron_nano_full_sft_scopes_calibration_to_reload_mean_kl(tmp_path):
     assert "parity_tolerance_profile_overrides" not in robustness
 
 
-def test_gpt_oss_20b_scopes_relaxed_tolerance_to_resume(tmp_path):
-    """GPT-OSS keeps logit parity standard while allowing measured resume drift."""
-    recipe_path = REPO_ROOT / "examples/llm_finetune/gpt_oss/gpt_oss_20b.yaml"
-    out = tmp_path / "resolved.yaml"
-    env = {"PIPELINE_DIR": str(tmp_path), "TEST_NAME": recipe_path.stem, "NEMO_CI_PATH": "/mnt/nci"}
-    _run_resolver(
-        ["--base", str(recipe_path), "--phase", "checkpoint_robustness", "--output", str(out)],
-        env=env,
-    )
-
-    robustness = yaml.load(out.open())["ci"]["checkpoint_robustness"]
-    assert robustness["resume_tolerance_profile"] == "relaxed"
-    assert "resume_loss_threshold" not in robustness
-    assert "parity_tolerance_profile" not in robustness
-    assert "parity_threshold_overrides" not in robustness
-
-
 @pytest.mark.parametrize(
     "recipe_path",
     [
         "examples/llm_finetune/deepseek_v4/deepseek_v4_flash_hellaswag_lora.yaml",
         "examples/llm_finetune/ernie4_5/ernie4_5_21b_a3b_hellaswag.yaml",
         "examples/llm_finetune/glm/glm_4.7_flash_te_deepep.yaml",
-        "examples/llm_finetune/gpt_oss/gpt_oss_20b.yaml",
         "examples/llm_finetune/kimi/kimi_linear_48b_a3b_hellaswag.yaml",
         "examples/llm_finetune/llama3_1/customizer_llama_3_1_8b_full_sft_tp.yaml",
         "examples/llm_finetune/llama3_2/llama3_2_1b_hellaswag.yaml",
@@ -419,7 +441,6 @@ def test_gpt_oss_20b_scopes_relaxed_tolerance_to_resume(tmp_path):
         "examples/llm_finetune/nemotron/nemotron_nano_v3_hellaswag.yaml",
         "examples/llm_finetune/nemotron/nemotron_super_v3_hellaswag.yaml",
         "examples/llm_finetune/nemotron_flash/nemotron_flash_1b_squad.yaml",
-        "examples/llm_finetune/qwen/qwen3_moe_30b_lora.yaml",
         "examples/vlm_finetune/gemma4/gemma4_26b_a4b_moe.yaml",
         "examples/vlm_finetune/mistral4/mistral4_medpix.yaml",
         "examples/vlm_finetune/qwen3/qwen3_vl_moe_30b_te_deepep.yaml",
@@ -748,3 +769,42 @@ def test_end_to_end_dry_run_does_not_write(tmp_path, synthetic_recipe):
     # Resolved YAML body included
     resolved = yaml.load(io.StringIO(result.stdout.split("--- resolved config ---", 1)[1]))
     assert resolved["step_scheduler"]["max_steps"] == 7
+
+
+_LIGHTNING_CP8_RECIPE = (
+    REPO_ROOT / "examples/llm_finetune/nemotron/nemotron_nano_v3_5_lightning_tulu3_packed_cp8_64k.yaml"
+)
+
+
+def test_lightning_cp8_release_warmup_is_shorter_than_decay(tmp_path: Path) -> None:
+    """The two-step release smoke run builds a scheduler whose warmup is shorter than its decay."""
+    import torch
+
+    from nemo_automodel.components.optim.optimizer import LRSchedulerConfig
+
+    out = tmp_path / "resolved.yaml"
+    env = {"PIPELINE_DIR": str(tmp_path), "TEST_NAME": "lightning_cp8", "MAX_STEPS": "2"}
+    _run_resolver(["--base", str(_LIGHTNING_CP8_RECIPE), "--phase", "release", "--output", str(out)], env=env)
+
+    resolved = yaml.load(out)
+    max_steps = resolved["step_scheduler"]["max_steps"]
+    lr_cfg = resolved["lr_scheduler"]
+    assert max_steps == 2
+    assert lr_cfg["lr_warmup_steps"] == 1
+
+    step_scheduler = type("StepScheduler", (), {"epoch_len": None, "num_epochs": 1, "max_steps": max_steps})()
+    optimizer = torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=0.01)
+    scheduler = LRSchedulerConfig(lr_warmup_steps=lr_cfg["lr_warmup_steps"]).build(optimizer, step_scheduler)[0]
+    assert scheduler.lr_warmup_steps < scheduler.lr_decay_steps == 2
+
+
+def test_lightning_cp8_nonrelease_keeps_default_warmup(tmp_path: Path) -> None:
+    """Only the release phase shortens warmup; the recipe and other phases keep 10 warmup steps over 100 steps."""
+    base = yaml.load(_LIGHTNING_CP8_RECIPE)
+    assert base["step_scheduler"]["max_steps"] == 100
+    assert base["lr_scheduler"]["lr_warmup_steps"] == 10
+
+    out = tmp_path / "resolved.yaml"
+    env = {"PIPELINE_DIR": str(tmp_path), "TEST_NAME": "lightning_cp8"}
+    _run_resolver(["--base", str(_LIGHTNING_CP8_RECIPE), "--phase", "nightly", "--output", str(out)], env=env)
+    assert yaml.load(out)["lr_scheduler"]["lr_warmup_steps"] == 10

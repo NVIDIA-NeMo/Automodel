@@ -123,6 +123,7 @@ MODEL_TYPE_OVERVIEW_PATHS = (
     ("Embedding", "embedding/index.mdx"),
     ("Reranking", "reranker/index.mdx"),
     ("WAM", "wam/index.mdx"),
+    ("Decision", "decision/index.mdx"),
 )
 
 
@@ -137,6 +138,7 @@ MODEL_TYPE_ROUTE_CATEGORIES = {
     "Embedding": "embedding-models",
     "Reranking": "reranking-models",
     "WAM": "wam",
+    "Decision": "decision-models",
 }
 
 
@@ -149,14 +151,17 @@ GENERATED_MARKER_PAIRS = (
 
 PROVIDER_ORGS = {
     "allenai": "allenai",
+    "amazon": "amazon",
     "baai": "BAAI",
     "baichuan-inc": "baichuan-inc",
     "baidu": "baidu",
     "bigcode": "bigcode",
     "black-forest-labs": "black-forest-labs",
     "bytedance-seed": "ByteDance-Seed",
+    "cloudflare": "Cloudflare",
     "cohere": "CohereForAI",
     "coherelabs": "CohereLabs",
+    "contrastive-lm": "Contrastive-LM",
     "deepseek-ai": "deepseek-ai",
     "diffusers": "diffusers",
     "eleutherai": "EleutherAI",

@@ -72,6 +72,22 @@ class MoEConfig:
     # expert selection so RL training reuses the rollout's routing decisions. See
     # nemo_automodel.components.moe.router_replay.
     enable_routing_replay: bool = False
+    # Optional per-layer configs for models whose MoE layers differ in expert count, width or
+    # top-k. Keys are backbone layer indices. When None, every MoE layer uses this config.
+    layer_configs: dict[int, "MoEConfig"] | None = None
+
+    def for_layer(self, layer_idx: int | str) -> "MoEConfig":
+        """Return the config for one backbone layer (self when layers are uniform)."""
+        if not self.layer_configs:
+            return self
+        return self.layer_configs[int(layer_idx)]
+
+    @property
+    def routed_expert_counts(self) -> list[int]:
+        """Distinct routed-expert counts across MoE layers."""
+        if not self.layer_configs:
+            return [self.n_routed_experts]
+        return sorted({c.n_routed_experts for c in self.layer_configs.values()})
 
     @property
     def expert_dim(self) -> int:
@@ -104,3 +120,26 @@ class MoEMetricsConfig:
     mode: str = "brief"
     detailed_every_steps: int | None = None
     top_k_experts: int = 0
+
+
+@dataclass(kw_only=True, frozen=True)
+class NcclEpConfig:
+    """Configuration for the optional NCCL-EP token dispatcher (``dispatcher="nccl_ep"``).
+
+    Every EP rank and every NCCL-EP layer in a process must use the same settings.
+    NCCL-EP sizes its dispatch and combine kernels itself; its ``NCCL_EP_COMM_SMS``
+    environment variable tunes that budget.
+
+    Attributes:
+        max_tokens_per_rank: Upper bound on tokens entering one MoE layer per
+            microbatch on one rank, including masked tokens. Required when selecting
+            NCCL-EP. The transport rounds it up to a multiple of 64; inputs may be
+            shorter. Receive buffers remain dropless and are sized per dispatch.
+    """
+
+    max_tokens_per_rank: int | None = None
+
+    def __post_init__(self) -> None:
+        """Validate settings that do not depend on a CUDA device or EP group."""
+        if self.max_tokens_per_rank is not None and self.max_tokens_per_rank <= 0:
+            raise ValueError("nccl_ep.max_tokens_per_rank must be positive")

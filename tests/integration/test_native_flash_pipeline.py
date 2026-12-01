@@ -134,6 +134,7 @@ def _flash_handoff_worker(rank, directory):
             ids,
             target=batch["labels"] if rank == 1 else None,
             losses=losses if rank == 1 else None,
+            return_outputs=rank == 1,
             position_ids=batch["position_ids"],
             _packed_seq_ids=batch["_packed_seq_ids"],
         )
