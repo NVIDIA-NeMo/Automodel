@@ -6,7 +6,7 @@ slug: model-coverage/large-language-models/bytedance-seed/Seed-Coder-8B-Instruct
 
 [Seed-Coder](https://huggingface.co/ByteDance-Seed/Seed-Coder-8B-Instruct) and [Seed-OSS](https://huggingface.co/ByteDance-Seed/Seed-OSS-36B-Instruct) are open-weight models from ByteDance. Both use the `Qwen2ForCausalLM` architecture under the hood.
 
-Set up NeMo AutoModel with the [latest container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-automodel) or follow the [installation instructions](/get-started/installation).
+Set up NeMo AutoModel with the [latest container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-automodel) or follow the [installation instructions](../../../guides/installation.mdx).
 
 ## Fine-Tune Seed-Coder-8B-Instruct
 
@@ -44,4 +44,4 @@ uv run automodel --nproc-per-node=8 examples/llm_finetune/seed/seed_coder_8b_ins
 
 ## Related Resources
 
-- [LLM Fine-Tuning Guide](/recipes-e2e-examples/sft-peft)
+- [LLM Fine-Tuning Guide](../../../guides/llm/finetune.mdx)

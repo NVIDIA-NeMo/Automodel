@@ -7,7 +7,7 @@ This guide covers **FineWeb** data preparation, **defining** a [NanoGPT‑style]
 
 ## Set Up Your Environment
 
-This guide uses an interactive environment to install NeMo AutoModel from Git. You can also install NeMo AutoModel from PyPI or use the bi-monthly Docker container (see the [Installation Guide](/get-started/installation)).
+This guide uses an interactive environment to install NeMo AutoModel from Git. You can also install NeMo AutoModel from PyPI or use the bi-monthly Docker container (see the [Installation Guide](../installation.mdx)).
 
 ```bash
 # clone / install AutoModel (editable for local hacks)
@@ -23,7 +23,7 @@ This guide uses a single machine equipped with 8 H100 NVIDIA GPUs.
 </Note>
 
 <Tip>
-To run this guide on a single GPU, use the single-GPU command in the **Launch Training** section below and scale down the YAML (for example, reduce `step_scheduler.global_batch_size` / `local_batch_size`, and shrink the model using `model.n_layer` / `model.n_embd` / `model.n_head`). For more launch patterns, see [Run on Your Local Workstation](/job-launchers/local-workstation).
+To run this guide on a single GPU, use the single-GPU command in the **Launch Training** section below and scale down the YAML (for example, reduce `step_scheduler.global_batch_size` / `local_batch_size`, and shrink the model using `model.n_layer` / `model.n_embd` / `model.n_head`). For more launch patterns, see [Run on Your Local Workstation](../../launcher/local-workstation.mdx).
 
 </Tip>
 
@@ -36,7 +36,7 @@ To run this guide on a single GPU, use the single-GPU command in the **Launch Tr
 
 Always use the `--max-tokens` flag to stay within these limits (for example, `--max-tokens 2B` or `--max-tokens 1.5B`).
 
-For larger datasets, see [pretraining.md](/recipes-e2e-examples/pretraining), which supports sharded preprocessing without these constraints.
+For larger datasets, see [pretraining.md](./pretraining.mdx), which supports sharded preprocessing without these constraints.
 
 </Warning>
 
@@ -46,7 +46,7 @@ The [FineWeb](https://huggingface.co/datasets/HuggingFaceFW/fineweb) dataset con
 Briefly, FineWeb is built by extracting main text from CommonCrawl WARC HTML, keeping English pages using fastText language scoring, applying multiple quality filters (for example, Gopher repetition and quality checks, C4-style rules, and custom heuristics for list-like or repeated and poorly formatted lines), and then MinHash-deduplicating each crawl independently (5-gram shingling with 14×8 hash functions). Basic PII normalization is applied (for example, anonymizing emails and public IPs). The result is released per-crawl (and convenient sampled subsets), ready for high-throughput streaming.
 
 <Tip>
-To train on more than 2B tokens from FineWeb, see [pretraining.md](/recipes-e2e-examples/pretraining) which uses Megatron Core's sharded dataset format without file size constraints.
+To train on more than 2B tokens from FineWeb, see [pretraining.md](./pretraining.mdx) which uses Megatron Core's sharded dataset format without file size constraints.
 
 </Tip>
 

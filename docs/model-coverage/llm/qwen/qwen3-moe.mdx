@@ -6,7 +6,7 @@ slug: model-coverage/large-language-models/qwen/Qwen3-30B-A3B
 
 [Qwen3 MoE](https://qwenlm.github.io/blog/qwen3/) is the Mixture-of-Experts variant of the Qwen3 series from Alibaba Cloud, activating a small fraction of parameters per token for efficient large-scale training.
 
-Set up NeMo AutoModel with the [latest container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-automodel) or follow the [installation instructions](/get-started/installation).
+Set up NeMo AutoModel with the [latest container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-automodel) or follow the [installation instructions](../../../guides/installation.mdx).
 
 ## Fine-Tune Qwen3-30B-A3B
 
@@ -42,5 +42,5 @@ uv run automodel --nproc-per-node=8 examples/llm_finetune/qwen/qwen3_moe_30b_te_
 
 ## Related Resources
 
-- [LLM Fine-Tuning Guide](/recipes-e2e-examples/sft-peft)
-- [Large MoE Fine-Tuning Guide](/recipes-e2e-examples/large-moe-fine-tuning)
+- [LLM Fine-Tuning Guide](../../../guides/llm/finetune.mdx)
+- [Large MoE Fine-Tuning Guide](../../../guides/llm/large-moe-finetune.mdx)

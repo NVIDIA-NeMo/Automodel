@@ -6,7 +6,7 @@ slug: model-coverage/large-language-models/mistralai/Mixtral-8x7B-v0.1
 
 [Mixtral](https://mistral.ai/news/mixtral-of-experts/) is Mistral AI's Mixture-of-Experts model series. Each token is processed by a subset of experts, enabling a large total parameter count with efficient per-token compute.
 
-Set up NeMo AutoModel with the [latest container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-automodel) or follow the [installation instructions](/get-started/installation).
+Set up NeMo AutoModel with the [latest container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-automodel) or follow the [installation instructions](../../../guides/installation.mdx).
 
 ## Fine-Tune Mixtral-8x7B-v0.1
 
@@ -41,5 +41,5 @@ uv run automodel --nproc-per-node=8 examples/llm_finetune/mistral/mixtral-8x7b-v
 
 ## Related Resources
 
-- [LLM Fine-Tuning Guide](/recipes-e2e-examples/sft-peft)
-- [Large MoE Fine-Tuning Guide](/recipes-e2e-examples/large-moe-fine-tuning)
+- [LLM Fine-Tuning Guide](../../../guides/llm/finetune.mdx)
+- [Large MoE Fine-Tuning Guide](../../../guides/llm/large-moe-finetune.mdx)

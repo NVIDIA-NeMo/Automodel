@@ -21,7 +21,7 @@ the training scope of these recipes.
 
 ## Fine-Tune Inkling-2-Mini
 
-Follow the [installation instructions](/get-started/installation), and then run a recipe from the
+Follow the [installation instructions](../../../guides/installation.mdx), and then run a recipe from the
 repository root on a node with 4 GB200 GPUs. For example, launch the LoRA recipe:
 
 ```bash
@@ -35,7 +35,7 @@ automodel examples/vlm_finetune/inkling2/inkling2_mini_medpix_lora_ep4.yaml --np
 | Full image-text SFT on MedPix | [inkling2_mini_medpix_sft_ep4.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/inkling2/inkling2_mini_medpix_sft_ep4.yaml) |
 | Image-text LoRA on MedPix | [inkling2_mini_medpix_lora_ep4.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/inkling2/inkling2_mini_medpix_lora_ep4.yaml) |
 | 128K packed text SFT on Tulu 3 with context parallelism | [inkling2_mini_tulu3_packed128k_ep4_cp4.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/inkling2/inkling2_mini_tulu3_packed128k_ep4_cp4.yaml) |
-| Prepare your environment | [Installation instructions](/get-started/installation) |
+| Prepare your environment | [Installation instructions](../../../guides/installation.mdx) |
 
 ### Configuration
 
@@ -128,7 +128,7 @@ into its expert input. A low-rank gate of rank 64 decides, per channel and per t
 the input to keep and how much of the message to add. The first pass uses no messages.
 
 Attention, short convolutions, experts, the output vocabulary, and the vision tower work as in
-[Inkling-2-Small](/model-coverage/vision-language-models/thinkingmachines/Inkling-2-Small).
+[Inkling-2-Small](./inkling2.mdx).
 
 ## Distributed and Kernel Support
 
@@ -145,7 +145,7 @@ The recipes use the following distributed and kernel features:
 Pipeline parallelism and tensor parallelism greater than one are not available for this model.
 Packed context-parallel training covers text. Image-text training uses the non-packed path.
 
-Refer to the [LLM fine-tuning guide](/recipes-e2e-examples/sft-peft) for shared training options.
+Refer to the [LLM fine-tuning guide](../../../guides/llm/finetune.mdx) for shared training options.
 
 ## Hugging Face Model Card
 
@@ -155,5 +155,5 @@ View the model card for the [thinkingmachines/Inkling-2-Mini](https://huggingfac
 
 Refer to the following resources for related information:
 
-- [Multi-modal dataset guide](/datasets/multi-modal-dataset)
-- [Run on a cluster](/job-launchers/slurm-cluster)
+- [Multi-modal dataset guide](../../../guides/vlm/dataset.mdx)
+- [Run on a cluster](../../../launcher/slurm.mdx)

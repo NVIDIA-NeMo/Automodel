@@ -6,12 +6,12 @@ slug: model-coverage/large-language-models/MiniMaxAI/MiniMax-M2.1
 
 [MiniMax-M2](https://huggingface.co/MiniMaxAI) is MiniMax's large Mixture-of-Experts language model with linear attention for efficient long-context inference.
 
-Set up NeMo AutoModel with the [latest container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-automodel) or follow the [installation instructions](/get-started/installation).
+Set up NeMo AutoModel with the [latest container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-automodel) or follow the [installation instructions](../../../guides/installation.mdx).
 
 ## Fine-Tune MiniMax-M2.1
 
 <Note>
-This recipe was validated on **8 nodes x 8 GPUs (64 H100s)**. See the [Launcher Guide](/job-launchers/slurm-cluster) for multi-node setup.
+This recipe was validated on **8 nodes x 8 GPUs (64 H100s)**. See the [Launcher Guide](../../../launcher/slurm.mdx) for multi-node setup.
 
 </Note>
 
@@ -46,5 +46,5 @@ uv run automodel --nproc-per-node=8 examples/llm_finetune/minimax_m2/minimax_m2.
 
 ## Related Resources
 
-- [LLM Fine-Tuning Guide](/recipes-e2e-examples/sft-peft)
-- [Large MoE Fine-Tuning Guide](/recipes-e2e-examples/large-moe-fine-tuning)
+- [LLM Fine-Tuning Guide](../../../guides/llm/finetune.mdx)
+- [Large MoE Fine-Tuning Guide](../../../guides/llm/large-moe-finetune.mdx)

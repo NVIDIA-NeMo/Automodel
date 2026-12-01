@@ -7,7 +7,7 @@ position: 17
 This guide shows how to continue training the language backbone of **NVIDIA Nemotron 3.5 Super VL** on raw
 [FineWeb](https://huggingface.co/datasets/HuggingFaceFW/fineweb) text. It follows the
 setup, training, checkpoint, and results structure of the
-[CORD-v2 tutorial](/recipes-e2e-examples/nemotron-3-5-super-vl) and uses a next-token pretraining
+[CORD-v2 tutorial](./nemotron-3-5-super-vl.mdx) and uses a next-token pretraining
 objective and **Megatron-indexed `.bin/.idx` data**.
 
 The model is loaded from
@@ -91,7 +91,7 @@ uv pip install --python "$(command -v python3)" huggingface_hub pyarrow wandb
 
 The training environment also needs Transformer Engine, DeepEP, `mamba_ssm`,
 `causal_conv1d`, and a C++ compiler for the Megatron dataset indexing helper.
-The [installation guide](/get-started/installation) describes the complete environment.
+The [installation guide](../installation.mdx) describes the complete environment.
 
 Set shared paths accessible from every training node:
 
@@ -389,7 +389,7 @@ The recipe's example default is `wandb.enable: false`, following the repository'
 convention. **The commands in this tutorial explicitly enable online W&B.**
 
 Use your cluster-configured Slurm submission script, following the
-[Run on a Cluster guide](/job-launchers/slurm-cluster). In that script, select
+[Run on a Cluster guide](../../launcher/slurm.mdx). In that script, select
 `CONFIG=fineweb_cpt_effective.yaml` and run from the repository root. The configuration
 requires **8 nodes with 8 H100 GPUs each**. The example below calls the configured script
 `fineweb_cpt.sub`; it must provide the cluster's account, partition, container, and mounts,

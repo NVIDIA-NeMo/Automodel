@@ -6,7 +6,7 @@ position: 19
 ---
 Databricks is a widely used platform for managing data, models, applications, and compute on the cloud. This guide shows how to use AutoModel for scalable, performant model training on Databricks.
 
-The specific example here fine-tunes a [Llama-3.2-1B](https://huggingface.co/meta-llama/Llama-3.2-1B) model using the [SQuAD dataset](https://huggingface.co/datasets/rajpurkar/squad) from Hugging Face, but any AutoModel functionality (for example, [model pre-training](/recipes-e2e-examples/pretraining), [VLMs](/model-coverage/vision-language-models/overview), [other supported models](/model-coverage/overview)) can also be run on Databricks.
+The specific example here fine-tunes a [Llama-3.2-1B](https://huggingface.co/meta-llama/Llama-3.2-1B) model using the [SQuAD dataset](https://huggingface.co/datasets/rajpurkar/squad) from Hugging Face, but any AutoModel functionality (for example, [model pre-training](./pretraining.mdx), [VLMs](../../model-coverage/vlm/index.mdx), [other supported models](../../model-coverage/overview.mdx)) can also be run on Databricks.
 
 ## Provision Compute
 
@@ -92,7 +92,7 @@ To run training on a single GPU, use this command:
 In addition to specifying the configuration file, the command accepts the following options:
 
 - `--step_scheduler.max_steps`: Limits the number of training steps taken. This limit is for demonstration purposes. Adapt it for your use case.
-- `--checkpoint.checkpoint_dir`: Tells AutoModel where to [save model checkpoints](/development/checkpointing) from training. Save the model checkpoints in a Databricks Unity Catalog [volume](https://docs.databricks.com/aws/en/volumes/).
+- `--checkpoint.checkpoint_dir`: Tells AutoModel where to [save model checkpoints](../checkpointing.mdx) from training. Save the model checkpoints in a Databricks Unity Catalog [volume](https://docs.databricks.com/aws/en/volumes/).
 - `--checkpoint.staging_dir`: Optional. Specifies a temporary local staging location for checkpoint consolidation before completed files are copied to the final `checkpoint_dir` location.
 - `--checkpoint.is_async`: Uses asynchronous checkpointing.
 
@@ -281,10 +281,10 @@ You can override MLflow settings from the command line:
     --mlflow.tags.learning_rate "1e-5"
 ```
 
-For more details on MLflow configuration options and best practices, see the [MLflow logging guide](/development/mlflow-logging).
+For more details on MLflow configuration options and best practices, see the [MLflow logging guide](../mlflow-logging.mdx).
 
 ## Conclusion
 
 This guide showed how to use AutoModel for model training on Databricks-managed compute, scaling from a single GPU to multi-GPU and multi-node training.
 
-Although this guide fine-tunes a Llama-3.2-1B model using the SQuAD dataset, any supported AutoModel functionality, such as model pre-training and vision-language models (VLMs), can run and scale on Databricks. Check [additional recipes and end-to-end examples](/recipes-e2e-examples/overview) to learn more.
+Although this guide fine-tunes a Llama-3.2-1B model using the SQuAD dataset, any supported AutoModel functionality, such as model pre-training and vision-language models (VLMs), can run and scale on Databricks. Check [additional recipes and end-to-end examples](../overview.mdx) to learn more.

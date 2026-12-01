@@ -473,7 +473,7 @@ the group rules when the optimizer is built. With any other optimizer a non-empt
 the warmup and cosine schedule of these recipes does not apply `lr_mult` or `wd_mult`; an empty list is ignored.
 
 FP32 master weights and moments increase optimizer memory use and the size of the `optim/` checkpoint.
-See the [mixed-precision training guide](/development/mixed-precision-training).
+See the [mixed-precision training guide](../mixed-precision-training.mdx).
 
 **Resuming an existing run.** Earlier EAGLE versions could save AdamW state even when the YAML
 selected another optimizer. To resume the full training state, configure the optimizer and settings

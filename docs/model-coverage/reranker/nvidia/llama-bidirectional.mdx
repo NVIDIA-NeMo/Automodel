@@ -6,9 +6,9 @@ slug: model-coverage/reranking-models/nvidia/llama-nemotron-rerank-1b-v2
 
 NeMo AutoModel provides a retrieval variant of [Meta's Llama](https://www.llama.com/) that defaults to bidirectional attention for reranking. This lets the query and document interact across the full sequence before a classification head produces a relevance score. Set `model.is_causal: true` to use causal attention. When the option is omitted, a saved text-config value takes precedence over the bidirectional default.
 
-For the bi-encoder variant, see [Llama (Bidirectional) for Embedding](/model-coverage/embedding-models/nvidia/llama-embed-nemotron-8b).
+For the bi-encoder variant, see [Llama (Bidirectional) for Embedding](../../embedding/nvidia/llama-bidirectional.mdx).
 
-Set up NeMo AutoModel with the [latest container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-automodel) or follow the [installation instructions](/get-started/installation).
+Set up NeMo AutoModel with the [latest container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-automodel) or follow the [installation instructions](../../../guides/installation.mdx).
 
 ## Train a Reranker with llama-nemotron-rerank-1b-v2
 

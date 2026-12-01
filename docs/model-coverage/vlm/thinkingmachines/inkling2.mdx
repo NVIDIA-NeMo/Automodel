@@ -20,8 +20,8 @@ outside the training scope of these recipes.
 
 ## Fine-Tune Inkling-2-Small
 
-Follow the [installation instructions](/get-started/installation). The recipes run on multiple
-GB200 nodes with four GPUs each. Use the [Slurm launcher guide](/job-launchers/slurm-cluster) for
+Follow the [installation instructions](../../../guides/installation.mdx). The recipes run on multiple
+GB200 nodes with four GPUs each. Use the [Slurm launcher guide](../../../launcher/slurm.mdx) for
 multi-node runs. For example, launch the LoRA recipe on 8 nodes:
 
 ```bash
@@ -40,7 +40,7 @@ Run the text recipe with `examples/llm_finetune/finetune.py`.
 | 128K packed text SFT on Tulu 3 | [inkling2_tulu3_packed128k_ep32_pp2_cp32.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/inkling2/inkling2_tulu3_packed128k_ep32_pp2_cp32.yaml) |
 | Image-text LoRA on MedPix | [inkling2_medpix_lora_ep32.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/inkling2/inkling2_medpix_lora_ep32.yaml) |
 | Full image-text SFT on MedPix | [inkling2_medpix_sft_ep64_pp4.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/inkling2/inkling2_medpix_sft_ep64_pp4.yaml) |
-| Prepare your environment | Follow the [installation instructions](/get-started/installation). |
+| Prepare your environment | Follow the [installation instructions](../../../guides/installation.mdx). |
 
 ### Configuration
 
@@ -131,8 +131,8 @@ in `mtp.safetensors`.
 
 ## Prepare the Checkpoint
 
-Follow the [installation instructions](/get-started/installation) and
-[Slurm cluster guide](/job-launchers/slurm-cluster). Use a CUDA environment
+Follow the [installation instructions](../../../guides/installation.mdx) and
+[Slurm cluster guide](../../../launcher/slurm.mdx). Use a CUDA environment
 with PyTorch FlexAttention, grouped matrix multiplication, Triton gradient
 clipping, and Transformer Engine's FusedAdam for the LoRA and Tulu 3 recipes.
 
@@ -299,7 +299,7 @@ remains to be qualified. Tensor parallelism greater than one, MTP training, and
 quantized activation training are not qualified by these recipes. Packed CP
 training covers text. Image-text pipeline training uses the non-packed path.
 
-See the [LLM fine-tuning guide](/recipes-e2e-examples/sft-peft) for shared
+See the [LLM fine-tuning guide](../../../guides/llm/finetune.mdx) for shared
 training options.
 
 ## Hugging Face Model Card
@@ -313,5 +313,5 @@ View the model cards for both checkpoints:
 
 Refer to the following resources for related information:
 
-- [Multi-modal dataset guide](/datasets/multi-modal-dataset)
-- [Run on a cluster](/job-launchers/slurm-cluster)
+- [Multi-modal dataset guide](../../../guides/vlm/dataset.mdx)
+- [Run on a cluster](../../../launcher/slurm.mdx)

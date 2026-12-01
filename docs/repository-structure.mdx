@@ -8,7 +8,7 @@ This introductory guide presents the structure of the NeMo AutoModel repository,
 ## What is NeMo AutoModel?
 NeMo AutoModel is a PyTorch library for fine-tuning and pretraining large-scale models. In particular, it provides:
 - **Optimized implementations** for training efficiency, including fused kernels and memory-saving techniques.
-- [**Day-0 support**](/model-coverage/overview) for LLMs and VLMs available on the Hugging Face Hub.
+- [**Day-0 support**](./model-coverage/overview.mdx) for LLMs and VLMs available on the Hugging Face Hub.
 - **Seamless integration** with Hugging Face datasets, tokenizers, and related tools.
 - **Distributed training strategies** using FSDP2 and MegatronFSDP across multi-GPU and multi-node environments.
 - **End-to-end workflows** with recipes for data preparation, training, and evaluation.
@@ -150,5 +150,5 @@ implementation lives in `nemo_automodel/cli/`, and both console scripts resolve 
 ## Next Steps
 
 Learn how to train models with NeMo AutoModel on:
-- **Your local workstation**: See [`docs/launcher/local-workstation.mdx`](/job-launchers/local-workstation).
-- **A cluster**: See [`docs/launcher/slurm.mdx`](/job-launchers/slurm-cluster).
+- **Your local workstation**: See [`docs/launcher/local-workstation.mdx`](./launcher/local-workstation.mdx).
+- **A cluster**: See [`docs/launcher/slurm.mdx`](./launcher/slurm.mdx).

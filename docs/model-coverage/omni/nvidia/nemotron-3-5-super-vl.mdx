@@ -7,10 +7,10 @@ slug: model-coverage/omni/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16
 [NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16)
 pairs a Nemotron Super NemotronH (hybrid Mamba-2 and Attention) Mixture-of-Experts (MoE) language
 backbone with a RADIO v2.5-H vision encoder, sharing its `NemotronH_Omni_Reasoning_V3`
-architecture and vision stack with [Nemotron-3-Nano-Omni](/model-coverage/omni/nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16).
+architecture and vision stack with [Nemotron-3-Nano-Omni](./nemotron-omni.mdx).
 The BF16 checkpoint has no audio encoder, so audio inputs are not supported.
 
-Set up NeMo AutoModel with the [latest container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-automodel) or follow the [installation instructions](/get-started/installation).
+Set up NeMo AutoModel with the [latest container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-automodel) or follow the [installation instructions](../../../guides/installation.mdx).
 
 ## Fine-Tune NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16
 
@@ -30,9 +30,9 @@ uv run automodel examples/vlm_finetune/nemotron_3_5_super_vl/nemotron_3_5_super_
 
 | Goal | Start Here |
 | --- | --- |
-| Full SFT on receipt images | Follow the [CORD-v2 guide](/recipes-e2e-examples/nemotron-3-5-super-vl). |
-| Text-to-SQL with LoRA | Follow the [Spider guide](/recipes-e2e-examples/nemotron-3-5-super-vl-text-to-sql). |
-| Continued pretraining on raw text | Follow the [FineWeb guide](/recipes-e2e-examples/nemotron-3-5-super-vl-continued-pretraining), including Megatron data preparation. |
+| Full SFT on receipt images | Follow the [CORD-v2 guide](../../../guides/vlm/nemotron-3-5-super-vl.mdx). |
+| Text-to-SQL with LoRA | Follow the [Spider guide](../../../guides/vlm/nemotron-3-5-super-vl-text-to-sql.mdx). |
+| Continued pretraining on raw text | Follow the [FineWeb guide](../../../guides/vlm/nemotron-3-5-super-vl-continued-pretraining.mdx), including Megatron data preparation. |
 | Full SFT, text-only (vision/audio towers frozen and unused) | Use [nemotron_3_5_super_vl_tulu3_text_100steps.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/nemotron_3_5_super_vl/nemotron_3_5_super_vl_tulu3_text_100steps.yaml). Dataset: Tulu-3. |
 | 256K packed SFT on 16 GB200 GPUs, `cp_size=8` / `ep_size=16`; text-only packs (`inject_fake_images: false`) | Use [nemotron_3_5_super_vl_tulu3_packed_256k_cp8_ep16_gb200.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/nemotron_3_5_super_vl/nemotron_3_5_super_vl_tulu3_packed_256k_cp8_ep16_gb200.yaml). Dataset: Tulu-3 (packed, THD). |
 | Low-rank adaptation (LoRA) (rank 64) on the LLM linear projections, base model frozen; receipt image to structured field tokens; single node | Use [nemotron_3_5_super_vl_cord_v2_peft.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/nemotron_3_5_super_vl/nemotron_3_5_super_vl_cord_v2_peft.yaml). Dataset: CORD-v2. |
@@ -40,7 +40,7 @@ uv run automodel examples/vlm_finetune/nemotron_3_5_super_vl/nemotron_3_5_super_
 ### LoRA on CORD-v2
 
 `nemotron_3_5_super_vl_cord_v2_peft.yaml` fine-tunes the model on CORD-v2 receipt field extraction
-with LoRA adapters. Follow the [CORD-v2 guide](/recipes-e2e-examples/nemotron-3-5-super-vl) for data
+with LoRA adapters. Follow the [CORD-v2 guide](../../../guides/vlm/nemotron-3-5-super-vl.mdx) for data
 preparation, training, and evaluation. Because the base weights are frozen, there are no fp32 master
 weights or optimizer states for them, so the 121B model trains on a single node of 8 H100 (`cp_size 1`, `ep_size 8`) instead of the
 4 nodes that full SFT needs.
@@ -79,6 +79,6 @@ weights or optimizer states for them, so the 121B model trains on a single node 
 
 ## Related Resources
 
-- [CORD-v2 SFT and LoRA](/recipes-e2e-examples/nemotron-3-5-super-vl)
-- [Text-to-SQL with LoRA](/recipes-e2e-examples/nemotron-3-5-super-vl-text-to-sql)
-- [Continued Pretraining on FineWeb](/recipes-e2e-examples/nemotron-3-5-super-vl-continued-pretraining)
+- [CORD-v2 SFT and LoRA](../../../guides/vlm/nemotron-3-5-super-vl.mdx)
+- [Text-to-SQL with LoRA](../../../guides/vlm/nemotron-3-5-super-vl-text-to-sql.mdx)
+- [Continued Pretraining on FineWeb](../../../guides/vlm/nemotron-3-5-super-vl-continued-pretraining.mdx)

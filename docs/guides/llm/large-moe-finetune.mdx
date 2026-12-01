@@ -5,7 +5,7 @@ position: 5
 ---
 ## Introduction
 
-Mixture-of-Experts (MoE) architectures have become the dominant design for frontier language models, activating only a fraction of their total parameters per token to deliver strong performance at reduced compute cost. This guide shows you how to fine-tune four example MoE LLMs with NVIDIA NeMo AutoModel. For a full list of supported architectures, see the [LLM model coverage](/model-coverage/large-language-models/overview) page.
+Mixture-of-Experts (MoE) architectures have become the dominant design for frontier language models, activating only a fraction of their total parameters per token to deliver strong performance at reduced compute cost. This guide shows you how to fine-tune four example MoE LLMs with NVIDIA NeMo AutoModel. For a full list of supported architectures, see the [LLM model coverage](../../model-coverage/llm/index.mdx) page.
 
 | Model | Hugging Face Checkpoint | Validated Using |
 |-------|--------------|-----------------|
@@ -14,7 +14,7 @@ Mixture-of-Experts (MoE) architectures have become the dominant design for front
 | Step-3.5 Flash | [`stepfun-ai/Step-3.5-Flash`](https://huggingface.co/stepfun-ai/Step-3.5-Flash) | 64 H100 GPUs (8 nodes x 8) |
 | DeepSeek-V3.2 | [`deepseek-ai/DeepSeek-V3.2`](https://huggingface.co/deepseek-ai/DeepSeek-V3.2) | 256 H100 GPUs (32 nodes x 8) |
 
-To set up your environment to run NeMo AutoModel, follow the [installation guide](/get-started/installation).
+To set up your environment to run NeMo AutoModel, follow the [installation guide](../installation.mdx).
 
 ## Data
 
@@ -26,7 +26,7 @@ All four recipes use the [HellaSwag](https://huggingface.co/datasets/rowan/hella
 - **Split**: `train` (used for both training and validation in these recipes)
 - **Task**: Next-token prediction on commonsense sentence completions
 
-For details on how to swap in your own dataset, see the [LLM Dataset Guide](/datasets/text-dataset) and the [Dataset Overview](/datasets/overview).
+For details on how to swap in your own dataset, see the [LLM Dataset Guide](./dataset.mdx) and the [Dataset Overview](../dataset-overview.mdx).
 
 ## Recipes
 
@@ -203,7 +203,7 @@ CUDA_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc_per_node=2 \
 
 ## Launch Training
 
-NeMo AutoModel supports direct Slurm submission, local interactive runs through the NeMo AutoModel CLI, and external `torchrun`. For full details on Slurm batch jobs, multi-node configuration, environment variables, and other launch options, see the [Run on a Cluster](/job-launchers/slurm-cluster) guide.
+NeMo AutoModel supports direct Slurm submission, local interactive runs through the NeMo AutoModel CLI, and external `torchrun`. For full details on Slurm batch jobs, multi-node configuration, environment variables, and other launch options, see the [Run on a Cluster](../../launcher/slurm.mdx) guide.
 
 ### NeMo AutoModel CLI
 

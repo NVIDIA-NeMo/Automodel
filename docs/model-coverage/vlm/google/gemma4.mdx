@@ -6,7 +6,7 @@ slug: model-coverage/vision-language-models/google/gemma-4-31B-it
 
 [gemma-4-31B-it](https://huggingface.co/google/gemma-4-31B-it) is a multimodal Gemma 4 checkpoint for image-text inputs. NeMo AutoModel provides full-parameter and Low-Rank Adaptation (LoRA) recipes, including tensor-parallel and pipeline-parallel variants.
 
-Set up NeMo AutoModel with the [latest container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-automodel) or follow the [installation instructions](/get-started/installation).
+Set up NeMo AutoModel with the [latest container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-automodel) or follow the [installation instructions](../../../guides/installation.mdx).
 
 The full-parameter recipes `gemma4_31b.yaml`, `gemma4_31b_te.yaml` and `gemma4_31b_tp4_pp4.yaml` require Transformer Engine (the `cuda` extra, pre-built in the NeMo AutoModel container).
 
@@ -39,4 +39,4 @@ uv run automodel examples/vlm_finetune/gemma4/gemma4_31b.yaml --nproc-per-node 8
 
 ## Related Resources
 
-- [Gemma 4 Fine-Tuning Guide](/recipes-e2e-examples/gemma-4)
+- [Gemma 4 Fine-Tuning Guide](../../../guides/vlm/gemma4.mdx)

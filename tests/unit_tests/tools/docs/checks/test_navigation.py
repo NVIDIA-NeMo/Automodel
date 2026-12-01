@@ -16,6 +16,7 @@
 # Over the default 5s budget on purpose: this module drives git through subprocesses over throwaway repositories.
 # Shrink the work or the process count before raising this further.
 
+import os
 import shutil
 from pathlib import Path
 
@@ -83,8 +84,73 @@ def test_retired_model_routes_redirect_to_provider_indexes():
     _validate_redirects(Path(__file__).resolve().parents[5])
 
 
-def test_internal_links_from_model_coverage_resolve_to_nightly_routes():
+def test_docs_links_resolve_on_github_and_the_docs_site():
     _validate_internal_links(Path(__file__).resolve().parents[5])
+
+
+def _write_link_fixture(root: Path, page_text: str) -> None:
+    pages = {
+        "index.mdx": page_text,
+        "guides/install.mdx": "## Setup\n",
+        "guides/github-only.md": "[Recipe](../../examples/recipe.yaml)\n",
+        "orphan.mdx": "",
+    }
+    for relative, text in pages.items():
+        path = root / "docs" / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    (root / "examples").mkdir()
+    (root / "examples/recipe.yaml").write_text("")
+    config = root / "docs/fern/versions/nightly.yml"
+    config.parent.mkdir(parents=True)
+    config.write_text(
+        "navigation:\n"
+        "  - page: Home\n    path: ../../index.mdx\n"
+        "  - section: Guides\n    contents:\n      - page: Install\n        path: ../../guides/install.mdx\n"
+    )
+
+
+def test_relative_page_links_resolve_on_github_and_the_docs_site(tmp_path: Path) -> None:
+    _write_link_fixture(
+        tmp_path,
+        "[Install](./guides/install.mdx#setup) [Recipe](https://github.com/NVIDIA-NeMo/Automodel)\n"
+        '[Section](#setup) [Index](/get-started/llms.txt) <Card href="./guides/install.mdx" />\n'
+        "`[Inline](/get-started/installation)`\n"
+        "```md\n[Fenced](/get-started/installation)\n```\n",
+    )
+
+    _validate_internal_links(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("link", "error"),
+    [
+        ("/get-started/installation", "is a site path; link the page's source file instead"),
+        ('<Card href="/get-started/installation" />', "is a site path"),
+        ("./guides/missing.mdx", "does not resolve to a file"),
+        ("./orphan.mdx", "is not a page in nightly navigation"),
+        ("../examples/recipe.yaml", "leaves docs/; link repository files with a GitHub URL"),
+    ],
+)
+def test_page_links_that_break_on_github_or_the_docs_site_are_rejected(tmp_path: Path, link: str, error: str) -> None:
+    _write_link_fixture(tmp_path, link if link.startswith("<") else f"[Page]({link})\n")
+
+    with pytest.raises(ValueError, match=error):
+        _validate_internal_links(tmp_path)
+
+
+def test_provider_index_links_must_reach_a_model_card(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[5]
+    shutil.copytree(repo_root / "docs/model-coverage", tmp_path / "docs/model-coverage")
+    for relative in ("docs/fern/docs.yml", "docs/fern/versions/nightly.yml"):
+        destination = tmp_path / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(repo_root / relative, destination)
+    index = tmp_path / "docs/model-coverage/diffusion/black-forest-labs/index.mdx"
+    index.write_text(index.read_text().replace("(./flux.mdx)", "(./flux-1-dev.mdx)", 1))
+
+    with pytest.raises(ValueError, match="provider index link './flux-1-dev.mdx' does not reach a model card"):
+        _validate_provider_sections(tmp_path)
 
 
 @pytest.mark.parametrize(
@@ -111,6 +177,8 @@ def test_navigation_accepts_a_card_at_a_previously_shared_source_location(tmp_pa
     config.write_text(
         config.read_text().replace("../../" + current.removeprefix("docs/"), "../../" + source.removeprefix("docs/"))
     )
+    index = card.parent / "index.mdx"
+    index.write_text(index.read_text().replace("(./flux.mdx)", f"({os.path.relpath(shared, index.parent)})", 1))
 
     _validate_provider_sections(tmp_path)
     _, _, catalog = _load_model_doc_catalog(tmp_path / "docs")

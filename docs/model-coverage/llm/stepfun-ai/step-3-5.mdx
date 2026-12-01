@@ -6,12 +6,12 @@ slug: model-coverage/large-language-models/stepfun-ai/Step-3.5-Flash
 
 [Step-3.5-Flash](https://huggingface.co/stepfun-ai/Step-3.5-Flash) is a Mixture-of-Experts language model from Stepfun AI, designed for efficient inference.
 
-Set up NeMo AutoModel with the [latest container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-automodel) or follow the [installation instructions](/get-started/installation).
+Set up NeMo AutoModel with the [latest container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-automodel) or follow the [installation instructions](../../../guides/installation.mdx).
 
 ## Fine-Tune Step-3.5-Flash
 
 <Note>
-This recipe was validated on **16 nodes x 8 GPUs (128 H100s)**. See the [Launcher Guide](/job-launchers/slurm-cluster) for multi-node setup.
+This recipe was validated on **16 nodes x 8 GPUs (128 H100s)**. See the [Launcher Guide](../../../launcher/slurm.mdx) for multi-node setup.
 
 </Note>
 
@@ -46,5 +46,5 @@ uv run automodel --nproc-per-node=8 examples/llm_finetune/stepfun/step_3.5_flash
 
 ## Related Resources
 
-- [LLM Fine-Tuning Guide](/recipes-e2e-examples/sft-peft)
-- [Large MoE Fine-Tuning Guide](/recipes-e2e-examples/large-moe-fine-tuning)
+- [LLM Fine-Tuning Guide](../../../guides/llm/finetune.mdx)
+- [Large MoE Fine-Tuning Guide](../../../guides/llm/large-moe-finetune.mdx)

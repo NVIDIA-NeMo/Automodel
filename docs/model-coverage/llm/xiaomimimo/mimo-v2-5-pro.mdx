@@ -41,7 +41,7 @@ slug: model-coverage/large-language-models/xiaomimimo/MiMo-V2.5-Pro
 
 ## Try with NeMo AutoModel
 
-**1. Install** ([full instructions](/get-started/installation)):
+**1. Install** ([full instructions](../../../guides/installation.mdx)):
 
 ```bash
 uv pip install nemo-automodel
@@ -54,15 +54,15 @@ git clone https://github.com/NVIDIA-NeMo/Automodel.git
 cd Automodel
 ```
 
-**3. Launch on the cluster** with an 18-node allocation and eight GPU workers per node, using the [SLURM cluster guide](/job-launchers/slurm-cluster). Set `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` in each worker's environment and select `examples/llm_finetune/mimo_v25/mimo_v25_pro_hellaswag.yaml`.
+**3. Launch on the cluster** with an 18-node allocation and eight GPU workers per node, using the [SLURM cluster guide](../../../launcher/slurm.mdx). Set `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` in each worker's environment and select `examples/llm_finetune/mimo_v25/mimo_v25_pro_hellaswag.yaml`.
 
 The recipe runs a 20-step pretrained training sanity check with validation every five steps and checkpoint writing disabled. It uses BF16 weights and AdamW state; its measured memory requirement applies to this precision choice. The validated run used PP18 / EP8 with expert dispatch confined to each node. A single-node launch cannot run this recipe.
 
-See the [Installation Guide](/get-started/installation) and [LLM Fine-Tuning Guide](/recipes-e2e-examples/sft-peft).
+See the [Installation Guide](../../../guides/installation.mdx) and [LLM Fine-Tuning Guide](../../../guides/llm/finetune.mdx).
 
 ## Fine-Tuning
 
-See the [LLM Fine-Tuning Guide](/recipes-e2e-examples/sft-peft).
+See the [LLM Fine-Tuning Guide](../../../guides/llm/finetune.mdx).
 
 ## Hugging Face Model Cards
 

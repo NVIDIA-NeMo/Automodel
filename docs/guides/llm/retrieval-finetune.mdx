@@ -47,7 +47,7 @@ a small candidate set and you want a stronger reranking stage.
 Before running the examples:
 
 - Use a NeMo AutoModel environment with the full GPU training dependencies installed. For multi-GPU runs, use the NGC
-  container. For source checkouts, refer to [Installation](/get-started/installation) and run
+  container. For source checkouts, refer to [Installation](../installation.mdx) and run
   `uv sync --locked --all-groups --extra all`.
 - Run the commands from a source checkout or an NGC container workspace that contains the repository `examples/` tree.
   The YAML configs and mining helpers use repository-relative paths. For an installed package without the repository,
@@ -166,7 +166,7 @@ architecture honors the selected policy before relying on it for retrieval.
 
 ## Prepare Data
 
-Use the retrieval dataset format described in [Retrieval Dataset](/datasets/retrieval-dataset). Choose the data path that
+Use the retrieval dataset format described in [Retrieval Dataset](./retrieval-dataset.mdx). Choose the data path that
 matches the workflow you need:
 
 | Data Path | Use When | Notes |
@@ -183,7 +183,7 @@ step.
 
 The normalized preparation tool currently accepts local corpus ID-based JSON sources. Convert `hf://` or inline JSONL
 data to that layout first, or keep loading those sources directly. Refer to
-[Retrieval Dataset](/datasets/retrieval-dataset#normalized-arrow-for-large-vl-datasets) for the training config and to
+[Retrieval Dataset](./retrieval-dataset.mdx#normalized-arrow-for-large-vl-datasets) for the training config and to
 the [retrieval data preparation tools](https://github.com/NVIDIA-NeMo/Automodel/blob/main/tools/retrieval/README.md)
 for local and Slurm CPU commands.
 
@@ -218,7 +218,7 @@ a corpus split with `id` and `text` columns, then replace inline `pos_doc` and `
 all known positives for each query in your query relevance judgments (qrels) or source metadata, even if each training
 row uses only the first positive. Otherwise, in-batch negatives and mined hard negatives can accidentally treat another
 relevant passage as a negative. The detailed source schemas and conversion rules are in
-[Retrieval Dataset](/datasets/retrieval-dataset).
+[Retrieval Dataset](./retrieval-dataset.mdx).
 
 For larger corpora, use the corpus ID-based JSON format from the dataset guide. The same
 `nemo_automodel.components.datasets.llm.retrieval_dataset.RetrievalDatasetConfig` also loads `hf://` sources that
@@ -625,7 +625,7 @@ memory and want maximum adaptation.
 
 After an initial bi-encoder run, use `examples/retrieval/data_utils/mine_hard_negatives.py` to retrieve confusing
 passages from a corpus. The miner accepts the corpus ID-based local JSON format described in
-[Retrieval Dataset](/datasets/retrieval-dataset). It does not accept inline JSONL or `hf://` sources directly. Mine one
+[Retrieval Dataset](./retrieval-dataset.mdx). It does not accept inline JSONL or `hf://` sources directly. Mine one
 corpus-backed JSON file at a time.
 
 The miner enforces that the input resolves to exactly one corpus, but it does not enforce every required data invariant.
@@ -903,7 +903,7 @@ Use the following checks to diagnose common retrieval training problems:
 | Symptom | Check |
 |---------|-------|
 | Training fails with empty negatives | Ensure every record has `neg_doc` when `n_passages > 1`. |
-| Dataset records fail to load | Check the supported schemas in [Retrieval Dataset](/datasets/retrieval-dataset). |
+| Dataset records fail to load | Check the supported schemas in [Retrieval Dataset](./retrieval-dataset.mdx). |
 | Loss does not move | Verify the positive passage is first and negatives are not duplicates of the positive. |
 | Poor retrieval quality | Mine harder negatives and align training and inference prefixes. |
 | Out of memory (OOM) at startup or first batch | Lower `local_batch_size`, `q_max_len`, `p_max_len`, or `rerank_max_length`. Use LoRA for larger backbones. |
@@ -921,6 +921,6 @@ Refer to the following files for implementation and configuration details:
   [nemo_automodel/recipes/retrieval/train_bi_encoder.py](https://github.com/NVIDIA-NeMo/Automodel/blob/main/nemo_automodel/recipes/retrieval/train_bi_encoder.py)
 - Cross-encoder recipe:
   [nemo_automodel/recipes/retrieval/train_cross_encoder.py](https://github.com/NVIDIA-NeMo/Automodel/blob/main/nemo_automodel/recipes/retrieval/train_cross_encoder.py)
-- Retrieval dataset guide: [Retrieval Dataset](/datasets/retrieval-dataset)
+- Retrieval dataset guide: [Retrieval Dataset](./retrieval-dataset.mdx)
 - Llama-Embed-Nemotron-8B example:
   [examples/retrieval/bi_encoder/llama_embed_nemotron_8b/llama_embed_nemotron_8b.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/retrieval/bi_encoder/llama_embed_nemotron_8b/llama_embed_nemotron_8b.yaml)

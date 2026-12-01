@@ -6,10 +6,10 @@ slug: model-coverage/diffusion/wan-ai/Wan2.1-T2V-1.3B-Diffusers
 
 [Wan 2.1](https://huggingface.co/Wan-AI/Wan2.1-T2V-1.3B-Diffusers) is a text-to-video diffusion model from Wan AI, trained with flow matching on a large-scale video dataset. It generates high-quality short video clips from text prompts.
 
-Set up NeMo AutoModel with the [latest container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-automodel) or follow the [installation instructions](/get-started/installation).
+Set up NeMo AutoModel with the [latest container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-automodel) or follow the [installation instructions](../../../guides/installation.mdx).
 
 The 1.3B fine-tuning configuration uses 16 data-parallel ranks. Use the
-[launcher guide](/job-launchers/slurm-cluster) to run it across the required ranks.
+[launcher guide](../../../launcher/slurm.mdx) to run it across the required ranks.
 
 ## Fine-Tune Wan2.1-T2V-1.3B-Diffusers
 
@@ -49,5 +49,5 @@ uv run automodel examples/diffusion/finetune/wan2_1_t2v_flow_multinode.yaml --np
 
 ## Related Resources
 
-- [Diffusion Fine-Tuning Guide](/recipes-e2e-examples/diffusion-fine-tuning)
-- [Dataset Preparation](/datasets/diffusion-dataset)
+- [Diffusion Fine-Tuning Guide](../../../guides/diffusion/finetune.mdx)
+- [Dataset Preparation](../../../guides/diffusion/dataset.mdx)

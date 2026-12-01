@@ -6,12 +6,12 @@ slug: model-coverage/vision-language-models/mistralai/Mistral-Small-4-119B-2603
 
 [Mistral-Small-4-119B](https://huggingface.co/mistralai/Mistral-Small-4-119B-2603) is Mistral AI's multimodal MoE model supporting both text and image inputs at scale.
 
-Set up NeMo AutoModel with the [latest container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-automodel) or follow the [installation instructions](/get-started/installation).
+Set up NeMo AutoModel with the [latest container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-automodel) or follow the [installation instructions](../../../guides/installation.mdx).
 
 ## Fine-Tune Mistral-Small-4-119B-2603
 
 <Note>
-This recipe was validated on **4 nodes x 8 GPUs (32 H100s)**. See the [Launcher Guide](/job-launchers/slurm-cluster) for multi-node setup.
+This recipe was validated on **4 nodes x 8 GPUs (32 H100s)**. See the [Launcher Guide](../../../launcher/slurm.mdx) for multi-node setup.
 
 </Note>
 
@@ -46,4 +46,4 @@ uv run automodel --nproc-per-node=8 examples/vlm_finetune/mistral4/mistral4_medp
 
 ## Related Resources
 
-- [VLM Fine-Tuning Guide](/recipes-e2e-examples/gemma-3-3n)
+- [VLM Fine-Tuning Guide](../../../guides/omni/gemma3-3n.mdx)

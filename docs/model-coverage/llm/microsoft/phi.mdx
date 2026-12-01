@@ -4,9 +4,9 @@ description: "Use phi-2 with NeMo AutoModel for language model fine-tuning, with
 slug: model-coverage/large-language-models/microsoft/phi-2
 ---
 
-[Microsoft's Phi](https://azure.microsoft.com/en-us/products/phi) are compact, high-capability language models designed to punch above their weight class. Phi-1.5 and Phi-2 use a standard transformer decoder architecture (`PhiForCausalLM`). For Phi-3 and Phi-4 see [Phi-3 / Phi-4](/model-coverage/large-language-models/microsoft/Phi-4).
+[Microsoft's Phi](https://azure.microsoft.com/en-us/products/phi) are compact, high-capability language models designed to punch above their weight class. Phi-1.5 and Phi-2 use a standard transformer decoder architecture (`PhiForCausalLM`). For Phi-3 and Phi-4 see [Phi-3 / Phi-4](./phi3.mdx).
 
-Set up NeMo AutoModel with the [latest container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-automodel) or follow the [installation instructions](/get-started/installation).
+Set up NeMo AutoModel with the [latest container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-automodel) or follow the [installation instructions](../../../guides/installation.mdx).
 
 ## Fine-Tune phi-2
 
@@ -42,4 +42,4 @@ uv run automodel --nproc-per-node=8 examples/llm_finetune/phi/phi_2_squad.yaml
 
 ## Related Resources
 
-- [LLM Fine-Tuning Guide](/recipes-e2e-examples/sft-peft)
+- [LLM Fine-Tuning Guide](../../../guides/llm/finetune.mdx)

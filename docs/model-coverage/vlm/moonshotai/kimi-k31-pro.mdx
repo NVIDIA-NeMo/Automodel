@@ -36,8 +36,8 @@ Use [k31_medpix_nonpacked.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/ma
 
 Set `FLA_DISABLE_TENSOR_CACHE=1` before launching PP training, as the recipe launcher environment does. This prevents FLA metadata-cache hits and misses from changing the operation sequence during activation-checkpoint recomputation across microbatches.
 
-Allocate the recipe's resources through the [Slurm launcher](/job-launchers/slurm-cluster). The full 93-layer model completed 100 optimizer steps on nonpacked MedPix. Each step used 4,096-token padded sequences and a global batch size of 256. The run used cuDNN Frontend 1.30.0 and AutoModel's native distributed checkpoint loading. All 256 ranks completed every update with finite gradients before and after clipping. Training loss was 1.7097 at step 0 and 0.5750 at step 99.
+Allocate the recipe's resources through the [Slurm launcher](../../../launcher/slurm.mdx). The full 93-layer model completed 100 optimizer steps on nonpacked MedPix. Each step used 4,096-token padded sequences and a global batch size of 256. The run used cuDNN Frontend 1.30.0 and AutoModel's native distributed checkpoint loading. All 256 ranks completed every update with finite gradients before and after clipping. Training loss was 1.7097 at step 0 and 0.5750 at step 99.
 
 This full-model validation covers nonpacked CP1 training. Packed image CP and full-model CP2 training are outside its scope.
 
-See [text-model architecture and validation](/model-coverage/large-language-models/moonshotai/Kimi-K3.1-Pro) for text-only coverage.
+See [text-model architecture and validation](../../llm/moonshotai/kimi-k31-pro.mdx) for text-only coverage.

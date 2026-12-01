@@ -52,11 +52,11 @@ docker run --gpus all -it --rm --shm-size=8g -v $(pwd)/checkpoints:/opt/Automode
 ```
 
 <Info>
-Docker containers are ephemeral, and files written inside the container are lost when it stops. The `-v` flag in the `docker run` command above bind-mounts a local `checkpoints/` directory into the container so that saved checkpoints persist across runs. For more details, see [Save Checkpoints When Using Docker](/development/checkpointing#save-checkpoints-when-using-docker).
+Docker containers are ephemeral, and files written inside the container are lost when it stops. The `-v` flag in the `docker run` command above bind-mounts a local `checkpoints/` directory into the container so that saved checkpoints persist across runs. For more details, see [Save Checkpoints When Using Docker](../checkpointing.mdx#save-checkpoints-when-using-docker).
 
 </Info>
 
-For the full set of installation methods, see the [Installation Guide](/get-started/installation).
+For the full set of installation methods, see the [Installation Guide](../installation.mdx).
 
 ## Configure Your Training Recipe
 
@@ -153,7 +153,7 @@ model:
 | `_target_` | Points to [`NeMoAutoModelForCausalLM.from_pretrained`](https://github.com/NVIDIA-NeMo/Automodel/blob/main/nemo_automodel/_transformers/auto_model.py), which is a factory method that downloads (or loads from cache) a pretrained Hugging Face model and wraps it with NeMo distributed-training support. |
 | `pretrained_model_name_or_path` | A keyword argument to `from_pretrained`. NeMo AutoModel supports common Hugging Face [`from_pretrained`](https://huggingface.co/docs/transformers/main_classes/model#transformers.PreTrainedModel.from_pretrained) arguments, for example, `cache_dir` and `dtype`. Check the NeMo loader documentation for supported arguments; the deprecated `torch_dtype` spelling remains supported. |
 
-This guide uses **Meta Llama 3.2 1B** as a running example. Replace `pretrained_model_name_or_path` with any supported [Hugging Face model ID](/model-coverage/large-language-models/overview).
+This guide uses **Meta Llama 3.2 1B** as a running example. Replace `pretrained_model_name_or_path` with any supported [Hugging Face model ID](../../model-coverage/llm/index.mdx).
 
 <Accordion title="About Llama 3.2 1B">
 Llama is a family of decoder-only transformer models developed by Meta. The 1B variant is a compact model suitable for research and edge deployment, featuring rotary position embeddings (RoPE), grouped-query attention (GQA), and SwiGLU activations.
@@ -184,10 +184,10 @@ validation_dataset:
 
 | Key | Role |
 |-----|------|
-| `_target_` | Points to [`make_squad_dataset`](https://github.com/NVIDIA-NeMo/Automodel/blob/main/nemo_automodel/components/datasets/llm/squad.py), which is a factory function that downloads the SQuAD dataset, tokenizes it, and returns a `torch.utils.data.Dataset`. To use a different dataset, change `_target_` to a different factory function (see [Integrate Your Own Text Dataset](/datasets/text-dataset)). |
+| `_target_` | Points to [`make_squad_dataset`](https://github.com/NVIDIA-NeMo/Automodel/blob/main/nemo_automodel/components/datasets/llm/squad.py), which is a factory function that downloads the SQuAD dataset, tokenizes it, and returns a `torch.utils.data.Dataset`. To use a different dataset, change `_target_` to a different factory function (see [Integrate Your Own Text Dataset](./dataset.mdx)). |
 | `dataset_name`, `split` | Keyword arguments passed to `make_squad_dataset`. Each dataset factory defines its own parameters. Check the function signature to see what is available. |
 
-This guide uses **SQuAD v1.1** as a running example. Swap the dataset by changing `_target_` and the dataset arguments. See [Integrate Your Own Text Dataset](/datasets/text-dataset) and [Dataset Overview: LLM, VLM, and Retrieval Datasets](/datasets/overview).
+This guide uses **SQuAD v1.1** as a running example. Swap the dataset by changing `_target_` and the dataset arguments. See [Integrate Your Own Text Dataset](./dataset.mdx) and [Dataset Overview: LLM, VLM, and Retrieval Datasets](../dataset-overview.mdx).
 
 <Accordion title="About SQuAD v1.1">
 The Stanford Question Answering Dataset (SQuAD) is a reading comprehension dataset where each example consists of a Wikipedia passage, a question, and an answer span. SQuAD v1.1 guarantees all questions are answerable from the context, making it suitable for straightforward fine-tuning.
@@ -224,7 +224,7 @@ Including a `peft:` section enables LoRA fine-tuning. Remove it entirely to run 
 For MoE models with adaptive router correction biases, freeze those updates as
 well as the base parameters. This preserves routing when reloading the saved
 adapters; see
-[Router Correction Biases in MoE Models](/development/checkpointing#router-correction-biases-in-moe-models)
+[Router Correction Biases in MoE Models](../checkpointing.mdx#router-correction-biases-in-moe-models)
 for the recipe settings.
 
 #### QLoRA for Quantized Low-Rank Adaptation
@@ -280,7 +280,7 @@ gradient accumulation steps = global_batch_size / (local_batch_size × DP size)
 With the values above, a single DP rank accumulates 8 micro-batches; 8 DP ranks require no accumulation. `global_batch_size` must be divisible by `local_batch_size × DP size`.
 
 <Note>
-Most example recipes use bf16 training by default for memory and throughput. If you are running long fine-tuning, especially full-parameter SFT, and you require a higher-precision optimizer state, set `model.dtype: float32` explicitly when using `torch.optim.Adam` or `AdamW`. The deprecated `model.torch_dtype` key remains supported. The mixed-precision compute policy does not set optimizer-state precision. See the [Mixed-Precision Training Guide](/development/mixed-precision-training) for the recommended Transformer Engine (TE) and torch AdamW patterns.
+Most example recipes use bf16 training by default for memory and throughput. If you are running long fine-tuning, especially full-parameter SFT, and you require a higher-precision optimizer state, set `model.dtype: float32` explicitly when using `torch.optim.Adam` or `AdamW`. The deprecated `model.torch_dtype` key remains supported. The mixed-precision compute policy does not set optimizer-state precision. See the [Mixed-Precision Training Guide](../mixed-precision-training.mdx) for the recommended Transformer Engine (TE) and torch AdamW patterns.
 
 </Note>
 
@@ -894,9 +894,9 @@ The following table describes the config fields for the fine-tuning recipe:
 | `seed` | Optional | Controls the checkpointable, rank-aware RNG that the recipe constructs. Source: [`rng.py`](https://github.com/NVIDIA-NeMo/Automodel/blob/main/nemo_automodel/components/training/rng.py). |
 | `step_scheduler` | Optional (recommended) | Set `global_batch_size` and `local_batch_size`; accumulation is derived as `global / (local × DP size)`. `ckpt_every_steps` and `val_every_steps` are counted in optimizer steps. |
 | `distributed` | Yes | `dp_size: null` means auto-detect from world size. Adjust `tp_size` for tensor parallelism across GPUs. |
-| `prewarm` | Optional | Enable targeted initialization warmups for first-step out-of-memory errors, or `pipeline_stage_compile` to reduce pipeline-parallel startup time. See [Prewarm One-Time CUDA Initialization](/get-started/configuration#prewarm-one-time-cuda-initialization), including [HybridEP JIT cache configuration](/get-started/configuration#reuse-hybridep-jit-kernels-across-jobs) for reuse across jobs. Source: [`prewarm.py`](https://github.com/NVIDIA-NeMo/Automodel/blob/main/nemo_automodel/components/training/prewarm.py). |
+| `prewarm` | Optional | Enable targeted initialization warmups for first-step out-of-memory errors, or `pipeline_stage_compile` to reduce pipeline-parallel startup time. See [Prewarm One-Time CUDA Initialization](../configuration.mdx#prewarm-one-time-cuda-initialization), including [HybridEP JIT cache configuration](../configuration.mdx#reuse-hybridep-jit-kernels-across-jobs) for reuse across jobs. Source: [`prewarm.py`](https://github.com/NVIDIA-NeMo/Automodel/blob/main/nemo_automodel/components/training/prewarm.py). |
 | `checkpoint` | Recommended | Set `checkpoint_dir` to a persistent path, especially in Docker. `save_consolidated` defaults to `final`: intermediate SFT checkpoints are sharded and the final checkpoint also exports consolidated HF weights. |
-| `optimizer` | Yes | Any supported `torch.optim` class can be selected using `_target_`; `RecipeConfig` normalizes it to an `OptimizerConfig` that owns construction. For long fine-tuning, especially full-parameter SFT, see the [Mixed-Precision Training Guide](/development/mixed-precision-training) before combining torch AdamW with bf16 resident parameters. |
+| `optimizer` | Yes | Any supported `torch.optim` class can be selected using `_target_`; `RecipeConfig` normalizes it to an `OptimizerConfig` that owns construction. For long fine-tuning, especially full-parameter SFT, see the [Mixed-Precision Training Guide](../mixed-precision-training.mdx) before combining torch AdamW with bf16 resident parameters. |
 | `wandb` | Optional | Uncomment and configure to enable Weights & Biases logging. |
 
 For the fine-tuning recipe itself, see [`train_ft.py`](https://github.com/NVIDIA-NeMo/Automodel/blob/main/nemo_automodel/recipes/llm/train_ft.py).
@@ -1105,7 +1105,7 @@ When choosing a combination, keep these rules in mind:
 
 ## Next Steps
 
-- [Integrate Your Own Text Dataset](/datasets/text-dataset) to swap the SQuAD example for your own data.
-- [Recipes and End-to-End Examples](/recipes-e2e-examples/overview) to browse the validated recipe guides available in NeMo AutoModel.
-- [Dataset Overview: LLM, VLM, and Retrieval Datasets](/datasets/overview) to see all supported dataset types across LLM, VLM, and retrieval tasks.
-- [Knowledge Distillation](/recipes-e2e-examples/knowledge-distillation) to distill a fine-tuned model into a smaller one.
+- [Integrate Your Own Text Dataset](./dataset.mdx) to swap the SQuAD example for your own data.
+- [Recipes and End-to-End Examples](../overview.mdx) to browse the validated recipe guides available in NeMo AutoModel.
+- [Dataset Overview: LLM, VLM, and Retrieval Datasets](../dataset-overview.mdx) to see all supported dataset types across LLM, VLM, and retrieval tasks.
+- [Knowledge Distillation](./knowledge-distillation.mdx) to distill a fine-tuned model into a smaller one.

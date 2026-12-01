@@ -7,7 +7,7 @@ position: 4
 This guide explains how to fine-tune **Qwen2.5-3B** for **multi-turn agentic tool use** with [NeMo AutoModel](https://github.com/NVIDIA-NeMo/Automodel). The model receives tool definitions and a conversation that interleaves tool calls and responses. It learns to emit correct `tool_calls` (tool name and arguments) and use the returned results across several turns.
 
 <Note>
-This is the **multi-turn** counterpart to the single-turn [Function Calling with FunctionGemma](/recipes-e2e-examples/function-calling) guide. That guide maps one user query to one set of tool calls using `make_xlam_dataset`. This guide handles full multi-turn agent traces (`user → tool_call → tool response → assistant → ...`) using `make_agent_chat_dataset`.
+This is the **multi-turn** counterpart to the single-turn [Function Calling with FunctionGemma](./toolcalling.mdx) guide. That guide maps one user query to one set of tool calls using `make_xlam_dataset`. This guide handles full multi-turn agent traces (`user → tool_call → tool response → assistant → ...`) using `make_agent_chat_dataset`.
 
 </Note>
 
@@ -471,4 +471,4 @@ For a single-GPU run, use the LoRA config [`examples/llm_finetune/agent/qwen2_5_
 automodel examples/llm_finetune/agent/qwen2_5_3b_function_calling_lora.yaml
 ```
 
-See the [SFT and PEFT guide](/recipes-e2e-examples/sft-peft) for tuning LoRA rank, alpha, and target modules.
+See the [SFT and PEFT guide](./finetune.mdx) for tuning LoRA rank, alpha, and target modules.

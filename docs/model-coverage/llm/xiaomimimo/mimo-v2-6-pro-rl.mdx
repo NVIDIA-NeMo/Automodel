@@ -6,7 +6,7 @@ slug: model-coverage/large-language-models/xiaomimimo/MiMo-V2.6-Pro-RL
 
 [MiMo-V2.6-Pro-RL](https://huggingface.co/XiaomiMiMo/MiMo-V2.6-Pro-RL) is Xiaomi's hybrid-attention Mixture-of-Experts (MoE) model. It uses the registered `MiMoV2ForCausalLM` model class. When `vision_config` is not `None`, the implementation sets `self.visual` to a `MiMoVisionTransformer`.
 
-Set up NeMo AutoModel with the [latest container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-automodel) or follow the [installation instructions](/get-started/installation).
+Set up NeMo AutoModel with the [latest container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-automodel) or follow the [installation instructions](../../../guides/installation.mdx).
 
 ## Choose a Workflow
 
@@ -18,7 +18,7 @@ The recipes target GB200 nodes with 4 GPUs per node. Keep each expert-parallel g
 | Fine-tune on MedPix-VQA (32 nodes, EP64 / PP2) | Use [mimo_v2_6_pro_rl_medpix_nonpacked4k_ep64pp2_100steps.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/mimo_v2_flash/mimo_v2_6_pro_rl_medpix_nonpacked4k_ep64pp2_100steps.yaml). |
 | Apply LoRA on MedPix-VQA (8 nodes, EP16 / PP2) | Use [mimo_v2_6_pro_rl_medpix_nonpacked4k_lora_ep16pp2_100steps.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/mimo_v2_flash/mimo_v2_6_pro_rl_medpix_nonpacked4k_lora_ep16pp2_100steps.yaml). |
 
-Follow the [launcher guide](/job-launchers/overview) to run a multi-node recipe.
+Follow the [launcher guide](../../../launcher/overview.mdx) to run a multi-node recipe.
 
 ## Model Reference
 
@@ -38,6 +38,6 @@ Follow the [launcher guide](/job-launchers/overview) to run a multi-node recipe.
 
 ## Related Resources
 
-- [MiMo-V2-Flash](/model-coverage/large-language-models/xiaomimimo/MiMo-V2-Flash)
-- [LLM Fine-Tuning Guide](/recipes-e2e-examples/sft-peft)
-- [Launcher Guide](/job-launchers/overview)
+- [MiMo-V2-Flash](./mimo-v2-flash.mdx)
+- [LLM Fine-Tuning Guide](../../../guides/llm/finetune.mdx)
+- [Launcher Guide](../../../launcher/overview.mdx)

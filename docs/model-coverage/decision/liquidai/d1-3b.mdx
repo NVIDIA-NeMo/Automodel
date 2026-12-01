@@ -5,7 +5,7 @@ slug: model-coverage/decision-models/liquidai/d1-3B
 ---
 
 [d1-3B](https://huggingface.co/LiquidAI/d1-3B) is a Liquid AI decision model built on the LFM2-VL vision-language
-architecture. Like other [decision models](/model-coverage/decision-models/overview), it returns a probability for
+architecture. Like other [decision models](../index.mdx), it returns a probability for
 every allowed option of each typed question. NeMo AutoModel provides experimental post-training for D1-3B and the
 related D1 Omni model through the `d1_posttrain.py` example. The example keeps the backbone frozen and trains only the
 readout: additive answer-token rows for D1-3B, or the released marker head for D1 Omni. It adapts the readout on

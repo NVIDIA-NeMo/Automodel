@@ -10,7 +10,7 @@ The encoder loads text-only checkpoints directly. For Ministral3 vision-language
 
 For multimodal retrieval training, the registered `Mistral3BidirectionalModel` combines the Pixtral vision tower with a bidirectional Ministral3 language tower. `Mistral3VLBidirectionalForSequenceClassification` adds the corresponding reranking head.
 
-Set up NeMo AutoModel with the [latest container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-automodel) or follow the [installation instructions](/get-started/installation).
+Set up NeMo AutoModel with the [latest container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-automodel) or follow the [installation instructions](../../../guides/installation.mdx).
 
 This page provides checkpoint and architecture details. Use the available checkpoint table below to
 choose the base or instruct variant.
@@ -66,7 +66,7 @@ The bi-encoder supports multiple pooling strategies to aggregate token represent
 
 ## Try with NeMo AutoModel
 
-**1. Clone and install from source** ([full instructions](/get-started/installation)):
+**1. Clone and install from source** ([full instructions](../../../guides/installation.mdx)):
 
 ```bash
 git clone https://github.com/NVIDIA-NeMo/Automodel.git
@@ -74,7 +74,7 @@ cd Automodel
 uv sync --locked --all-groups --all-extras
 ```
 
-**2. Prepare your retrieval dataset.** Use the [corpus-ID JSON format](/datasets/retrieval-dataset#corpus-id-based-json) to associate each query with positive and negative document IDs. Include the referenced corpus and its `merlin_metadata.json` file, with a corpus class that matches your document format. These recipes do not require a particular dataset.
+**2. Prepare your retrieval dataset.** Use the [corpus-ID JSON format](../../../guides/llm/retrieval-dataset.mdx#corpus-id-based-json) to associate each query with positive and negative document IDs. Include the referenced corpus and its `merlin_metadata.json` file, with a corpus class that matches your document format. These recipes do not require a particular dataset.
 
 In the example you select, replace `dataset.data_dir_list[0].path` with the path to your training JSON file. The example path `<DATASETS_PATH>/retrieval/train.json` is a placeholder, not a bundled dataset.
 
@@ -87,7 +87,7 @@ uv run automodel examples/retrieval/bi_encoder/mistral3_vl_embedding.yaml --npro
 uv run automodel examples/retrieval/cross_encoder/mistral3_vl_reranker.yaml --nproc-per-node 8
 ```
 
-See the [Installation Guide](/get-started/installation).
+See the [Installation Guide](../../../guides/installation.mdx).
 
 The reranker's scoring projection and `model.temperature` scaling run in FP32, including under BF16 autocast. The recipe also computes cross entropy in FP32. Keep the top-level `temperature: 1.0` when using a non-unit model temperature; setup rejects two active temperature sources.
 

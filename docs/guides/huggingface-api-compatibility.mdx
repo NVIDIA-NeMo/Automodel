@@ -35,7 +35,7 @@ NeMo AutoModel keeps v4 interoperability where practical:
 - **Artifact format**: Write checkpoints in Hugging Face-compatible `save_pretrained` layouts (config, tokenizer, and safetensors). Default exports target Transformers v5 and later.
 
 <Note>
-The experimental `checkpoint.v4_compatible` option preserves selected v4 metadata, but compatibility remains model- and artifact-specific. Validate that path before using a consolidated checkpoint in a v4 environment. For checkpoint layouts, refer to [Checkpointing](/development/checkpointing).
+The experimental `checkpoint.v4_compatible` option preserves selected v4 metadata, but compatibility remains model- and artifact-specific. Validate that path before using a consolidated checkpoint in a v4 environment. For checkpoint layouts, refer to [Checkpointing](./checkpointing.mdx).
 
 </Note>
 
@@ -57,7 +57,7 @@ These APIs follow familiar Hugging Face Transformers patterns for model loading,
 NeMo AutoModel introduces several optimizations and architectural changes to improve training efficiency and hardware utilization.
 
 - **Performance features**: NeMo AutoModel can automatically apply optional kernel patches and optimizations (for example, SDPA selection, Liger kernels, and DeepEP) while keeping the public model API the same.
-- **Distributed training stack**: NeMo AutoModel recipes and CLI are designed for multi-GPU and multi-node fine-tuning with PyTorch-native distributed features such as FSDP2 and pipeline parallelism. When loading models directly from Python, pass a [`DistributedSetup`](/development/distributed-setup) using `from_pretrained(..., distributed_setup=...)` to enable tensor, pipeline, context, and expert parallelism.
+- **Distributed training stack**: NeMo AutoModel recipes and CLI are designed for multi-GPU and multi-node fine-tuning with PyTorch-native distributed features such as FSDP2 and pipeline parallelism. When loading models directly from Python, pass a [`DistributedSetup`](./distributed-setup.mdx) using `from_pretrained(..., distributed_setup=...)` to enable tensor, pipeline, context, and expert parallelism.
 - **CUDA expectation**: NeMo AutoModel `NeMoAutoModel*` wrappers are primarily optimized for NVIDIA GPU workflows and offer support for CPU workflows as well.
 
 <Info>
@@ -265,7 +265,7 @@ Equivalent legacy flags and explicit routes can be combined. Contradictory route
 
 NeMo AutoModel training recipes write checkpoints as sharded safetensors by default and generate a per-checkpoint helper that can export Hugging Face-compatible consolidated safetensors after training:
 
-- See [Checkpointing](/development/checkpointing) for checkpoint formats and example directory layouts.
-- See [Model Coverage](/model-coverage/overview) for notes on how model support depends on the pinned Transformers version.
+- See [Checkpointing](./checkpointing.mdx) for checkpoint formats and example directory layouts.
+- See [Model Coverage](../model-coverage/overview.mdx) for notes on how model support depends on the pinned Transformers version.
 
 If your goal is to train or fine-tune in NeMo AutoModel and deploy in the Hugging Face ecosystem, keep `model_save_format: safetensors`. Use either `save_consolidated: final` for final-checkpoint export or `save_consolidated: false` plus `bash <checkpoint>/model/consolidate.sh` after training. Then load `model/consolidated/` using standard Hugging Face APIs or downstream inference engines. Set `save_consolidated: every` (or legacy `true`) only if you want inline Hugging Face export at every checkpoint save.

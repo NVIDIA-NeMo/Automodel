@@ -86,8 +86,8 @@ FSDP mixed precision must use `param_dtype: bfloat16`, `reduce_dtype: float32`,
 `lm_head_precision: float32`. These settings preserve FP32 mHC coefficients
 across module boundaries; the language-model head returns FP32 logits.
 
-See the [Slurm Launcher Guide](/job-launchers/slurm-cluster) and
-[Installation Guide](/get-started/installation) for setup. Compilation caches
+See the [Slurm Launcher Guide](../../../launcher/slurm.mdx) and
+[Installation Guide](../../../guides/installation.mdx) for setup. Compilation caches
 and communication prewarming must match the backend, topology, and local
 input shapes.
 
@@ -322,7 +322,7 @@ and million-token training are unsupported. Image inputs also require
 unpacked batches. Indexers remain frozen because hard top-k selection has no
 language-model gradient; indexer distillation is outside this implementation.
 Native DSpark draft training is available through the
-[DSpark training guide](/recipes-e2e-examples/dspark-speculative-decoding), with
+[DSpark training guide](../../../guides/speculative/dspark.mdx), with
 the target frozen and DSpark gradients isolated from the target backbone.
 Fine-tuning does not reproduce the report's
 Engram pretraining optimizer. Bitwise training continuation is not established

@@ -9,7 +9,7 @@ The Hugging Face configuration declares the `Lfm3VlForConditionalGeneration` arc
 
 ## Fine-Tune LFM3-VL-2B
 
-Follow the [installation instructions](/get-started/installation), then run the recipe from the repository root:
+Follow the [installation instructions](../../../guides/installation.mdx), then run the recipe from the repository root:
 
 ```bash
 automodel examples/vlm_finetune/lfm3/lfm3_vl_2b_medpix.yaml --nproc-per-node 8
@@ -22,7 +22,7 @@ automodel examples/vlm_finetune/lfm3/lfm3_vl_2b_medpix.yaml --nproc-per-node 8
 | Supervised fine-tuning (SFT) on MedPix | Use [lfm3_vl_2b_medpix.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/lfm3/lfm3_vl_2b_medpix.yaml). Dataset: MedPix-VQA. |
 
 <Note>
-The checkpoint's processor configuration names image and video processors that exist only as remote code. NeMo AutoModel builds the equivalent Qwen2-VL image and Qwen3-VL video processors from the stored settings, the same mapping Transformers 5.23.0 uses, so `AutoProcessor.from_pretrained` works without `trust_remote_code`. The language model applies the rotary-embedding handling described for [LFM3-1.7B](/model-coverage/large-language-models/liquidai/LFM3-1.7B).
+The checkpoint's processor configuration names image and video processors that exist only as remote code. NeMo AutoModel builds the equivalent Qwen2-VL image and Qwen3-VL video processors from the stored settings, the same mapping Transformers 5.23.0 uses, so `AutoProcessor.from_pretrained` works without `trust_remote_code`. The language model applies the rotary-embedding handling described for [LFM3-1.7B](../../llm/liquidai/lfm3-1-7b.mdx).
 </Note>
 
 ## Model Reference
@@ -44,4 +44,4 @@ The checkpoint's processor configuration names image and video processors that e
 
 ## Related Resources
 
-- [VLM Fine-Tuning Guide](/recipes-e2e-examples/gemma-3-3n)
+- [VLM Fine-Tuning Guide](../../../guides/omni/gemma3-3n.mdx)

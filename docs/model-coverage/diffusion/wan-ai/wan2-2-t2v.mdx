@@ -6,7 +6,7 @@ slug: model-coverage/diffusion/wan-ai/Wan2.2-T2V-A14B-Diffusers
 
 [Wan 2.2 T2V-A14B](https://huggingface.co/Wan-AI/Wan2.2-T2V-A14B-Diffusers) is the successor to Wan 2.1, also a text-to-video flow-matching DiT. Its defining feature is a **two-stage denoising pipeline**: a high-noise `transformer` handles the early/noisy timesteps and a low-noise `transformer_2` handles the later/cleaner timesteps, switching at `boundary_ratio * num_train_timesteps` (default `0.875`). Each transformer is ~14B parameters, for ~28B total.
 
-Set up NeMo AutoModel with the [latest container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-automodel) or follow the [installation instructions](/get-started/installation).
+Set up NeMo AutoModel with the [latest container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-automodel) or follow the [installation instructions](../../../guides/installation.mdx).
 
 ## Fine-Tune Wan2.2-T2V-A14B-Diffusers
 
@@ -100,5 +100,5 @@ Each finetuning run only holds one of the two transformers on GPU - the recipe d
 
 ## Related Resources
 
-- [Diffusion Fine-Tuning Guide](/recipes-e2e-examples/diffusion-fine-tuning)
-- [Dataset Preparation](/datasets/diffusion-dataset)
+- [Diffusion Fine-Tuning Guide](../../../guides/diffusion/finetune.mdx)
+- [Dataset Preparation](../../../guides/diffusion/dataset.mdx)
