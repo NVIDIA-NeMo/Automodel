@@ -14,7 +14,6 @@
 
 """Check full-source initialization copies and Falcon H1 with real CUDA sharding."""
 
-import socket
 from datetime import timedelta
 from pathlib import Path
 
@@ -31,13 +30,13 @@ from nemo_automodel.components.checkpoint.checkpointing import Checkpointer
 from nemo_automodel.components.checkpoint.config import CheckpointingConfig
 
 
-def _worker(rank: int, world_size: int, port: int, root: str, dtype: torch.dtype) -> None:
+def _worker(rank: int, world_size: int, rendezvous: str, root: str, dtype: torch.dtype) -> None:
     torch.cuda.set_device(rank)
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     device = torch.device("cuda", rank)
     dist.init_process_group(
-        "nccl", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world_size, timeout=timedelta(seconds=120)
+        "nccl", init_method=f"file://{rendezvous}", rank=rank, world_size=world_size, timeout=timedelta(seconds=120)
     )
     try:
         mesh = init_device_mesh("cuda", (world_size,))
@@ -141,7 +140,6 @@ def _worker(rank: int, world_size: int, port: int, root: str, dtype: torch.dtype
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA GPUs for real FSDP2 initialization")
 @pytest.mark.parametrize("world_size,dtype", [(1, torch.float32), (2, torch.float32), (2, torch.bfloat16)])
 def test_dtensor_initialization_and_falcon_h1_parity(tmp_path: Path, world_size: int, dtype: torch.dtype) -> None:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_worker, args=(world_size, port, str(tmp_path), dtype), nprocs=world_size, join=True)
+    mp.spawn(
+        _worker, args=(world_size, str(tmp_path / "rendezvous"), str(tmp_path), dtype), nprocs=world_size, join=True
+    )

@@ -21,7 +21,6 @@ import io
 import json
 import os
 import random
-import socket
 import traceback
 from dataclasses import dataclass, replace
 from datetime import timedelta
@@ -227,15 +226,15 @@ def _step(
     return {"loss": global_loss.item(), "norm": norm.item(), "batch": _snapshot(batch)}
 
 
-def _worker(rank: int, port: int, directory: str) -> None:
+def _worker(rank: int, rendezvous: str, directory: str) -> None:
     """Save after two updates, then compare two uninterrupted/restored updates."""
-    os.environ.update(
-        MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), RANK=str(rank), WORLD_SIZE="2", LOCAL_RANK=str(rank)
-    )
+    os.environ.update(RANK=str(rank), WORLD_SIZE="2", LOCAL_RANK=str(rank))
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
     torch.backends.cuda.matmul.allow_tf32 = False
-    dist.init_process_group("nccl", rank=rank, world_size=2, timeout=timedelta(minutes=5))
+    dist.init_process_group(
+        "nccl", init_method=f"file://{rendezvous}", rank=rank, world_size=2, timeout=timedelta(minutes=5)
+    )
     checkpoint = None
     try:
         rng = StatefulRNG(146, ranked=True)
@@ -337,10 +336,7 @@ def _worker(rank: int, port: int, directory: str) -> None:
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA GPUs")
 def test_two_rank_native_checkpoint_continuation(tmp_path: Path) -> None:
     """Use exactly two allocated GPUs and actual DCP model/optimizer restore."""
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
-    mp.spawn(_worker, args=(port, str(tmp_path)), nprocs=2, join=True)
+    mp.spawn(_worker, args=(str(tmp_path / "rendezvous"), str(tmp_path)), nprocs=2, join=True)
     evidence = tmp_path / "checkpoint_resume_metrics.json"
     assert evidence.is_file()
     print(f"FLINT_CHECKPOINT_EVIDENCE={evidence}")
@@ -492,14 +488,14 @@ def _te_step(
     return {"loss": float(global_loss), "norm": float(norm), "batch": _snapshot(batch), "precision_counts": counts}
 
 
-def _te_worker(rank: int, port: int, directory: str) -> None:
+def _te_worker(rank: int, rendezvous: str, directory: str) -> None:
     """Save model/optimizer/scheduler/RNG after two updates and continue twice."""
-    os.environ.update(
-        MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), RANK=str(rank), WORLD_SIZE="2", LOCAL_RANK=str(rank)
-    )
+    os.environ.update(RANK=str(rank), WORLD_SIZE="2", LOCAL_RANK=str(rank))
     torch.cuda.set_device(rank)
     torch.backends.cuda.matmul.allow_tf32 = False
-    dist.init_process_group("nccl", rank=rank, world_size=2, timeout=timedelta(minutes=8))
+    dist.init_process_group(
+        "nccl", init_method=f"file://{rendezvous}", rank=rank, world_size=2, timeout=timedelta(minutes=8)
+    )
     checkpointer = None
     try:
         provenance = _provenance()
@@ -630,12 +626,9 @@ def _te_worker(rank: int, port: int, directory: str) -> None:
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA GPUs")
 def test_two_rank_te_mixed_optimizer_public_checkpoint(tmp_path: Path) -> None:
     """Require exact public DCP continuation; norm logs follow the existing protocol."""
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
     directory = Path(os.environ.get("FLINT_BACKEND_EVIDENCE", str(tmp_path)))
     directory.mkdir(parents=True, exist_ok=True)
-    mp.spawn(_te_worker, args=(port, str(directory)), nprocs=2, join=True)
+    mp.spawn(_te_worker, args=(str(tmp_path / "rendezvous"), str(directory)), nprocs=2, join=True)
     assert (directory / "te_dcp_resume.json").is_file()
 
 
@@ -974,16 +967,16 @@ def _checkpoint(state: _State, directory: str) -> Checkpointer:
     )
 
 
-def _nopp_worker(rank: int, port: int, source: str, directory: str, activation_checkpointing: bool) -> None:
+def _nopp_worker(rank: int, rendezvous: str, source: str, directory: str, activation_checkpointing: bool) -> None:
     """Require exact restore and two continued updates on a genuine no-PP topology."""
-    os.environ.update(
-        MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), RANK=str(rank), WORLD_SIZE="2", LOCAL_RANK=str(rank)
-    )
+    os.environ.update(RANK=str(rank), WORLD_SIZE="2", LOCAL_RANK=str(rank))
     torch.cuda.set_device(rank)
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     torch.set_float32_matmul_precision("highest")
-    dist.init_process_group("nccl", rank=rank, world_size=2, timeout=timedelta(minutes=12))
+    dist.init_process_group(
+        "nccl", init_method=f"file://{rendezvous}", rank=rank, world_size=2, timeout=timedelta(minutes=12)
+    )
     output = Path(directory, f"nopp_checkpoint_rank_{rank}.json")
     record: dict[str, Any] = {"status": "running", "rank": rank, "phase": "construction"}
     checkpointer = restored_checkpointer = None
@@ -1146,10 +1139,12 @@ def test_two_gpu_nopp_checkpoint_continuation(tmp_path: Path, activation_checkpo
     config.save_pretrained(source)
     save_file(model.state_dict_adapter.to_hf(model.state_dict()), source / "model.safetensors")
     del model
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
-    mp.spawn(_nopp_worker, args=(port, str(source), str(directory), activation_checkpointing), nprocs=2, join=True)
+    mp.spawn(
+        _nopp_worker,
+        args=(str(tmp_path / "rendezvous"), str(source), str(directory), activation_checkpointing),
+        nprocs=2,
+        join=True,
+    )
     assert json.loads(Path(directory, "nopp_checkpoint.json").read_text())["status"] == "passed"
 
 
@@ -1507,14 +1502,14 @@ def _composed_checkpoint(state: _TrainingState, directory: str) -> Checkpointer:
     )
 
 
-def _composed_worker(rank: int, port: int, source: str, directory: str) -> None:
+def _composed_worker(rank: int, rendezvous: str, source: str, directory: str) -> None:
     """Save after two updates, rebuild publicly, restore and continue twice."""
-    os.environ.update(
-        MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), RANK=str(rank), WORLD_SIZE="4", LOCAL_RANK=str(rank)
-    )
+    os.environ.update(RANK=str(rank), WORLD_SIZE="4", LOCAL_RANK=str(rank))
     torch.cuda.set_device(rank)
     torch.backends.cuda.matmul.allow_tf32 = False
-    dist.init_process_group("nccl", rank=rank, world_size=4, timeout=timedelta(minutes=12))
+    dist.init_process_group(
+        "nccl", init_method=f"file://{rendezvous}", rank=rank, world_size=4, timeout=timedelta(minutes=12)
+    )
     checkpoint = restored_checkpoint = None
     record: dict[str, Any] = {"status": "running", "rank": rank, "phase": "construction"}
     output = Path(directory, f"composed_checkpoint_rank_{rank}.json")
@@ -1704,8 +1699,5 @@ def test_four_rank_composed_mixed_optimizer_checkpoint(tmp_path: Path) -> None:
     config.save_pretrained(source)
     save_file(model.state_dict_adapter.to_hf(model.state_dict()), source / "model.safetensors")
     del model
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
-    mp.spawn(_composed_worker, args=(port, str(source), str(directory)), nprocs=4, join=True)
+    mp.spawn(_composed_worker, args=(str(tmp_path / "rendezvous"), str(source), str(directory)), nprocs=4, join=True)
     assert json.loads((directory / "composed_checkpoint.json").read_text())["status"] == "passed"

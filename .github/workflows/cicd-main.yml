@@ -117,6 +117,10 @@ jobs:
         run: |
           source ./venv/bin/activate
           uv run --active python tools/lint_model_parallelizer_contract.py
+      - name: Require a port-free rendezvous for test process groups
+        run: |
+          source ./venv/bin/activate
+          uv run --active python tools/lint_test_rendezvous.py
 
   import_linting:
     needs: [pre-flight]
