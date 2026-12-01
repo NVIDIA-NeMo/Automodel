@@ -151,6 +151,7 @@ GENERATED_MARKER_PAIRS = (
 
 PROVIDER_ORGS = {
     "allenai": "allenai",
+    "amazon": "amazon",
     "baai": "BAAI",
     "baichuan-inc": "baichuan-inc",
     "baidu": "baidu",
