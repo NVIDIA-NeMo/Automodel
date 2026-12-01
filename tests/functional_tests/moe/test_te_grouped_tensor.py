@@ -26,7 +26,7 @@ from torch.utils.checkpoint import checkpoint
 
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.common.utils import TENvfp4Config, set_is_first_microbatch
-from nemo_automodel.components.moe import nvfp4_dispatch
+from nemo_automodel.components.moe import nvfp4_size_limit
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.experts import GroupedExpertsTE
 from nemo_automodel.shared.import_utils import is_te_min_version
@@ -457,7 +457,7 @@ def test_native_te_grouped_tensor_matches_the_split_path_under_nvfp4(checkpointe
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="TE grouped GEMMs require CUDA")
-def test_nvfp4_dispatch_above_the_grouped_limit_stops_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_nvfp4_rows_above_the_grouped_limit_stop_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
     """A grouped-tensor module refuses a dispatch above the grouped quantization limit and runs one at the limit.
 
     The limit is lowered so that this small dispatch exceeds it by one element.
@@ -472,13 +472,13 @@ def test_nvfp4_dispatch_above_the_grouped_limit_stops_the_run(monkeypatch: pytes
     calls = _record_gemm_calls(candidate)
     x, probs, upstream = _random_batch(sum(counts))
 
-    monkeypatch.setattr(nvfp4_dispatch, "NVFP4_GROUPED_QUANTIZE_MAX_ELEMENTS", 768 * 1024 - 1)
+    monkeypatch.setattr(nvfp4_size_limit, "NVFP4_GROUPED_QUANTIZE_MAX_ELEMENTS", 768 * 1024 - 1)
     with pytest.raises(ValueError, match="Set backend.te_grouped_tensor: false"):
         _nvfp4_step(candidate, recipe, x, probs, upstream, checkpointed=False)
     assert calls == []
 
     # Within the limit the module runs grouped-tensor GEMMs, with the result of one GEMM per expert.
-    monkeypatch.setattr(nvfp4_dispatch, "NVFP4_GROUPED_QUANTIZE_MAX_ELEMENTS", 768 * 1024)
+    monkeypatch.setattr(nvfp4_size_limit, "NVFP4_GROUPED_QUANTIZE_MAX_ELEMENTS", 768 * 1024)
     per_expert, grouped = (
         _nvfp4_step(module, recipe, x, probs, upstream, checkpointed=False) for module in (reference, candidate)
     )
@@ -491,7 +491,7 @@ def test_nvfp4_dispatch_above_the_grouped_limit_stops_the_run(monkeypatch: pytes
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="TE grouped GEMMs require CUDA")
 @pytest.mark.parametrize("checkpointed", [False, True])
-def test_nvfp4_dispatch_above_the_per_expert_limit_runs_in_chunks(
+def test_nvfp4_rows_above_the_per_expert_limit_run_in_chunks(
     monkeypatch: pytest.MonkeyPatch, checkpointed: bool
 ) -> None:
     """A dispatch above the per-expert quantization limit is quantized in chunks of rows and stays right.
@@ -528,7 +528,7 @@ def test_nvfp4_dispatch_above_the_per_expert_limit_runs_in_chunks(
                 calls.clear()
                 weight_quantized.clear()
                 with monkeypatch.context() as lowered:
-                    lowered.setattr(nvfp4_dispatch, "NVFP4_QUANTIZE_MAX_ELEMENTS", limit)
+                    lowered.setattr(nvfp4_size_limit, "NVFP4_QUANTIZE_MAX_ELEMENTS", limit)
                     chunked = _nvfp4_step(candidate, recipe, x, probs, upstream, checkpointed=checkpointed)
                 chunked_quantizations = sum(weight_quantized)
 

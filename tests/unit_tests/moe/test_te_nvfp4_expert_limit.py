@@ -27,11 +27,11 @@ import torch.nn.functional as F
 from nemo_automodel.components.models.common import utils as common_utils
 from nemo_automodel.components.models.common.utils import BackendConfig
 from nemo_automodel.components.moe import experts as experts_module
-from nemo_automodel.components.moe import nvfp4_dispatch
+from nemo_automodel.components.moe import nvfp4_size_limit
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.experts import GroupedExpertsTE
 from nemo_automodel.components.moe.layers import MoE
-from nemo_automodel.components.moe.nvfp4_dispatch import nvfp4_dispatch_chunks, plan_dispatch_chunks
+from nemo_automodel.components.moe.nvfp4_size_limit import nvfp4_chunks, plan_chunks
 
 
 class _FakeGroupedLinear(torch.nn.Module):
@@ -372,8 +372,8 @@ def _run(
 
 @pytest.mark.cpu_only
 def test_limits_stay_below_the_offsets_at_which_the_kernels_fail():
-    assert nvfp4_dispatch.NVFP4_GROUPED_QUANTIZE_MAX_ELEMENTS == GROUPED_LIMIT == 2**31 * 15 // 16
-    assert nvfp4_dispatch.NVFP4_QUANTIZE_MAX_ELEMENTS == PER_EXPERT_LIMIT == 2**32 * 15 // 16
+    assert nvfp4_size_limit.NVFP4_GROUPED_QUANTIZE_MAX_ELEMENTS == GROUPED_LIMIT == 2**31 * 15 // 16
+    assert nvfp4_size_limit.NVFP4_QUANTIZE_MAX_ELEMENTS == PER_EXPERT_LIMIT == 2**32 * 15 // 16
 
 
 @pytest.mark.cpu_only
@@ -397,13 +397,13 @@ def test_limits_stay_below_the_offsets_at_which_the_kernels_fail():
     ],
 )
 def test_chunk_plan_of_small_dispatches(rows_per_expert, max_rows, align, expected):
-    assert plan_dispatch_chunks(rows_per_expert, max_rows=max_rows, align=align) == expected
+    assert plan_chunks(rows_per_expert, max_rows=max_rows, align=align) == expected
 
 
 @pytest.mark.cpu_only
 def test_chunk_plan_rejects_a_chunk_smaller_than_one_block():
     with pytest.raises(ValueError, match="at most 100 rows cannot hold a block of 128 rows"):
-        plan_dispatch_chunks([128, 256], max_rows=100, align=128)
+        plan_chunks([128, 256], max_rows=100, align=128)
 
 
 @pytest.mark.cpu_only
@@ -416,7 +416,7 @@ def test_chunk_plan_covers_every_row_in_order_within_the_limit():
         max_rows = generator.randint(align, 24 * align)
         capacity = max_rows // align * align
 
-        chunks = plan_dispatch_chunks(rows_per_expert, max_rows=max_rows, align=align)
+        chunks = plan_chunks(rows_per_expert, max_rows=max_rows, align=align)
 
         # Every row of every expert is in exactly one chunk, in whole blocks, and no chunk is over the limit.
         assert [sum(chunk[expert] for chunk in chunks) for expert in range(experts)] == rows_per_expert
@@ -499,9 +499,9 @@ def test_chunks_of_a_dispatch_by_recipe_path_and_size(kind, grouped, rows_per_ex
 
     if expected == "error":
         with pytest.raises(ValueError, match=r"grouped NVFP4 quantization.*Set backend.te_grouped_tensor: false"):
-            nvfp4_dispatch_chunks(recipe, m_splits, width=RANK_WIDTH, align=NVFP4_ROW_ALIGN, grouped=grouped)
+            nvfp4_chunks(recipe, m_splits, width=RANK_WIDTH, align=NVFP4_ROW_ALIGN, grouped=grouped)
     else:
-        chunks = nvfp4_dispatch_chunks(recipe, m_splits, width=RANK_WIDTH, align=NVFP4_ROW_ALIGN, grouped=grouped)
+        chunks = nvfp4_chunks(recipe, m_splits, width=RANK_WIDTH, align=NVFP4_ROW_ALIGN, grouped=grouped)
         assert chunks == expected
 
 
@@ -518,7 +518,7 @@ def test_a_dispatch_too_large_for_grouped_quantization_stops_the_run(fake_te_sta
 
     # 30 rows of the 16-wide intermediate are 480 elements: one element above the limit stops the dispatch
     # before any GEMM runs.
-    monkeypatch.setattr(nvfp4_dispatch, "NVFP4_GROUPED_QUANTIZE_MAX_ELEMENTS", 30 * INTER_DIM - 1)
+    monkeypatch.setattr(nvfp4_size_limit, "NVFP4_GROUPED_QUANTIZE_MAX_ELEMENTS", 30 * INTER_DIM - 1)
     with pytest.raises(
         ValueError, match=rf"30 rows holds {30 * INTER_DIM} elements, more than the {30 * INTER_DIM - 1}"
     ):
@@ -526,7 +526,7 @@ def test_a_dispatch_too_large_for_grouped_quantization_stops_the_run(fake_te_sta
     assert [layer.calls for layer in layers] == [[], []]
 
     # At the limit the dispatch runs grouped-tensor GEMMs with device split sizes.
-    monkeypatch.setattr(nvfp4_dispatch, "NVFP4_GROUPED_QUANTIZE_MAX_ELEMENTS", 30 * INTER_DIM)
+    monkeypatch.setattr(nvfp4_size_limit, "NVFP4_GROUPED_QUANTIZE_MAX_ELEMENTS", 30 * INTER_DIM)
     _run(module, hidden, probs, upstream)
     assert [layer.calls for layer in layers] == [[_Call(counts, False, True)]] * 2
 
@@ -580,7 +580,7 @@ def test_a_dispatch_too_large_for_one_nvfp4_quantization_runs_in_chunks(fake_te_
     assert [layer.calls for layer in layers] == [[_Call(counts, True, False)]] * 2
 
     # 10 rows of the 16-wide intermediate fit one quantization, 11 do not.
-    monkeypatch.setattr(nvfp4_dispatch, "NVFP4_QUANTIZE_MAX_ELEMENTS", 11 * INTER_DIM - 1)
+    monkeypatch.setattr(nvfp4_size_limit, "NVFP4_QUANTIZE_MAX_ELEMENTS", 11 * INTER_DIM - 1)
     chunked = _run(module, hidden, probs, upstream)
 
     # Every chunk went through both projections with host split sizes. The first call leaves the weight cache

@@ -12,14 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Routed-expert dispatches too large for one Transformer Engine NVFP4 quantization.
+"""Workaround for the size limit of Transformer Engine's NVFP4 quantization.
 
 Transformer Engine quantizes the rows of all experts of a ``GroupedLinear`` call together, and its NVFP4
-kernels address that tensor with 32-bit element offsets (Transformer Engine 2.19 to 2.21). Beyond 2**32
-elements with one GEMM per expert, and beyond 2**31 on the grouped-tensor path, they return wrong values
-without an error. A dispatch above the first limit is quantized and multiplied in consecutive chunks of rows;
-the grouped-tensor path is not chunked and stops the run. FP8 and MXFP8 quantization and unquantized GEMMs
-have no such limit.
+kernels address that tensor with 32-bit element offsets (Transformer Engine 2.19 to 2.21,
+https://github.com/NVIDIA/TransformerEngine/issues/3971). Beyond 2**32 elements with one GEMM per expert, and
+beyond 2**31 on the grouped-tensor path, they return wrong values without an error. A call above the first
+limit is quantized and multiplied in consecutive chunks of rows; the grouped-tensor path is not chunked and
+stops the run. FP8 and MXFP8 quantization and unquantized GEMMs have no such limit.
+
+This module and its use in ``experts.py`` can go once Transformer Engine handles these sizes.
 """
 
 from __future__ import annotations
@@ -38,10 +40,10 @@ NVFP4_QUANTIZE_MAX_ELEMENTS = 2**32 - 2**28
 NVFP4_GROUPED_QUANTIZE_MAX_ELEMENTS = 2**31 - 2**27
 
 
-def plan_dispatch_chunks(rows_per_expert: list[int], *, max_rows: int, align: int) -> list[list[int]]:
+def plan_chunks(rows_per_expert: list[int], *, max_rows: int, align: int) -> list[list[int]]:
     """Cut the rows of a rank's experts into consecutive chunks of at most ``max_rows`` rows.
 
-    The dispatched rows are grouped by expert, so a chunk is a row range of that tensor. A chunk ends before
+    The rows a rank's experts receive are grouped by expert, so a chunk is a row range of that tensor. A chunk ends before
     the first expert whose rows no longer fit into it, as long as that expert fits a chunk of its own; only an
     expert with more rows than one chunk holds is cut, and then at a multiple of ``align`` rows from its start.
 
@@ -52,7 +54,7 @@ def plan_dispatch_chunks(rows_per_expert: list[int], *, max_rows: int, align: in
 
     Returns:
         For every chunk the rows it holds of each expert, zero for the experts outside it. The chunks cover
-        the rows of all experts in order; a dispatch without rows is one empty chunk.
+        the rows of all experts in order; a call without rows is one empty chunk.
 
     Raises:
         ValueError: If ``max_rows`` is smaller than ``align``.
@@ -77,10 +79,10 @@ def plan_dispatch_chunks(rows_per_expert: list[int], *, max_rows: int, align: in
     return chunks
 
 
-def nvfp4_dispatch_chunks(
+def nvfp4_chunks(
     recipe: Recipe | None, rows_per_expert: list[int], *, width: int, align: int, grouped: bool
 ) -> list[list[int]] | None:
-    """Rows per expert of the calls an NVFP4 dispatch needs; ``None`` for a dispatch that fits one call.
+    """Rows per expert of the calls that NVFP4 experts need for these rows; ``None`` when one call fits.
 
     Args:
         recipe: Active Transformer Engine recipe, ``None`` outside a quantized autocast. A custom recipe can
@@ -94,7 +96,7 @@ def nvfp4_dispatch_chunks(
         ``None`` when one call per projection is within the limit, else the rows per expert of every chunk.
 
     Raises:
-        ValueError: If ``grouped`` and the dispatch is beyond the limit of the grouped quantization.
+        ValueError: If ``grouped`` and the rows are beyond the limit of the grouped quantization.
     """
     if recipe is None or not (recipe.nvfp4() or recipe.custom()):
         return None
@@ -108,7 +110,7 @@ def nvfp4_dispatch_chunks(
         )
     if elements <= NVFP4_QUANTIZE_MAX_ELEMENTS:
         return None
-    return plan_dispatch_chunks(rows_per_expert, max_rows=NVFP4_QUANTIZE_MAX_ELEMENTS // width, align=align)
+    return plan_chunks(rows_per_expert, max_rows=NVFP4_QUANTIZE_MAX_ELEMENTS // width, align=align)
 
 
 def expert_mlp_in_chunks(
@@ -132,7 +134,7 @@ def expert_mlp_in_chunks(
         activation: Expert activation, called with the up-projected rows and their routing weights.
         hidden_states: Dispatched rows of shape [rows, expert_dim], grouped by expert.
         probs: Routing weight of every row, shape [rows, 1].
-        chunks: Rows per expert of every chunk, from :func:`nvfp4_dispatch_chunks`.
+        chunks: Rows per expert of every chunk, from :func:`nvfp4_chunks`.
         cast_weights: Context under which the GEMMs run (casts FP32 parameters to the compute dtype).
 
     Returns:

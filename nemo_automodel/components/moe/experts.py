@@ -40,7 +40,7 @@ from nemo_automodel.components.moe.megatron.token_dispatcher import (
     TokenDispatcherConfig,
 )
 from nemo_automodel.components.moe.mxfp8 import select_grouped_mm
-from nemo_automodel.components.moe.nvfp4_dispatch import expert_mlp_in_chunks, nvfp4_dispatch_chunks
+from nemo_automodel.components.moe.nvfp4_size_limit import expert_mlp_in_chunks, nvfp4_chunks
 from nemo_automodel.components.moe.optimized_ops import _apply_router_weight_fp32, _compile_router_weight_cores
 from nemo_automodel.components.moe.state_dict_utils import create_dtensor_from_local
 from nemo_automodel.shared.import_utils import is_te_min_version, safe_import, safe_import_te
@@ -2524,8 +2524,8 @@ class GroupedExpertsTE(nn.Module):
             row_align = padding.align_size
 
         if sum(m_splits) > 0:
-            # An NVFP4 dispatch too large for one quantization runs in chunks of rows.
-            chunks = nvfp4_dispatch_chunks(
+            # Under NVFP4, rows too many for one Transformer Engine quantization run in chunks.
+            chunks = nvfp4_chunks(
                 recipe,
                 m_splits,
                 width=max(self.config.expert_dim, self.config.moe_inter_dim * (2 if self.is_gated else 1)),
