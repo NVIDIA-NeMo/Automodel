@@ -20,7 +20,7 @@ dist_env:
   timeout_minutes: 20
 model:
   _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_pretrained
-  pretrained_model_name_or_path: ${oc.env:ERGO_CHECKPOINT}
+  pretrained_model_name_or_path: checkpoints/Ergo-bf16
   dtype: bfloat16
   config:
     compute_dtype: bfloat16
@@ -65,7 +65,7 @@ distributed:
 checkpoint:
   # Enable after the smoke run.
   enabled: false
-  checkpoint_dir: ${oc.env:ERGO_OUTPUT_DIR}/hellaswag-sft-pp2-ep64
+  checkpoint_dir: checkpoints/ergo_hellaswag_sft_pp2_ep64
   model_save_format: safetensors
   save_consolidated: false
   is_async: false
@@ -74,12 +74,12 @@ checkpoint:
 # Dataset and tokenizer caches must be prepared on node-local storage on HSG.
 dataset:
   _target_: nemo_automodel.components.datasets.llm.hellaswag.HellaSwag
-  path_or_dataset: ${oc.env:ERGO_HELLASWAG_DATASET,rowan/hellaswag}
+  path_or_dataset: rowan/hellaswag
   split: train
   pad_to_max_length: false
 validation_dataset:
   _target_: nemo_automodel.components.datasets.llm.hellaswag.HellaSwag
-  path_or_dataset: ${oc.env:ERGO_HELLASWAG_DATASET,rowan/hellaswag}
+  path_or_dataset: rowan/hellaswag
   split: validation
   # The reference's 1,024-example subset packs to fewer than one DP64 batch.
   limit_dataset_samples: null

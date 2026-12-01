@@ -183,6 +183,9 @@ torchrun --nnodes=32 --nproc-per-node=4 \
   -m nemo_automodel.cli.app \
   examples/llm_finetune/ergo/ergo_hellaswag_sft_pp2_ep64.yaml \
   --model.pretrained_model_name_or_path "${ERGO_CHECKPOINT}" \
+  --dataset.path_or_dataset="${ERGO_HELLASWAG_DATASET}" \
+  --validation_dataset.path_or_dataset="${ERGO_HELLASWAG_DATASET}" \
+  --checkpoint.checkpoint_dir="${ERGO_OUTPUT_DIR}/hellaswag" \
   --model.backend.compile_norm=true \
   --wandb.enable=true --wandb.mode=online \
   --wandb.entity="${WANDB_ENTITY}" --wandb.project="${WANDB_PROJECT}" \

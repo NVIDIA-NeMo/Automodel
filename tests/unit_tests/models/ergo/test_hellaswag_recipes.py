@@ -26,11 +26,9 @@ from tests.unit_tests.models.ergo.test_tokenization import tokenizer  # noqa: F4
 
 @pytest.mark.cpu_only
 def test_pp2_packed_hellaswag_preserves_document_loss_and_gradients(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tokenizer: PreTrainedTokenizerBase
+    monkeypatch: pytest.MonkeyPatch, tokenizer: PreTrainedTokenizerBase
 ) -> None:
     """Exercise the recipe's real packing/loader path against independent documents."""
-    monkeypatch.setenv("ERGO_CHECKPOINT", str(tmp_path))
-    monkeypatch.setenv("ERGO_OUTPUT_DIR", str(tmp_path))
     repo = Path(__file__).resolve().parents[4]
     config = load_yaml_config(repo / "examples/llm_finetune/ergo/ergo_hellaswag_sft_pp2_ep64.yaml")
     typed = RecipeConfig(config)
@@ -83,7 +81,7 @@ def test_pp2_packed_hellaswag_preserves_document_loss_and_gradients(
 @pytest.mark.parametrize("mode", ["sft", "lora"])
 @pytest.mark.parametrize("schedule", ["1f1b", "interleaved1f1b"])
 def test_hellaswag_64layer_pp_loss_and_gradients(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tokenizer: PreTrainedTokenizerBase, mode: str, schedule: str
+    monkeypatch: pytest.MonkeyPatch, tokenizer: PreTrainedTokenizerBase, mode: str, schedule: str
 ) -> None:
     """Check actual dataset masking, stage ownership, FP32 transport and backward.
 
@@ -91,8 +89,6 @@ def test_hellaswag_64layer_pp_loss_and_gradients(
     Tokenization, preprocessing, collation, splitting, model forward, LoRA and
     gradients use production implementations. This is not a multi-process test.
     """
-    monkeypatch.setenv("ERGO_CHECKPOINT", str(tmp_path))
-    monkeypatch.setenv("ERGO_OUTPUT_DIR", str(tmp_path))
     repo = Path(__file__).resolve().parents[4]
     recipe = load_yaml_config(repo / f"examples/llm_finetune/ergo/ergo_hellaswag_{mode}_pp.yaml")
     rows = Dataset.from_list(
