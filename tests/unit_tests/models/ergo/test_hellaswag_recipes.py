@@ -82,7 +82,9 @@ def test_pp2_packed_hellaswag_preserves_document_loss_and_gradients(
 
 @pytest.mark.parametrize("mode", ["sft", "lora"])
 @pytest.mark.parametrize("schedule", ["1f1b", "interleaved1f1b"])
-def test_hellaswag_64layer_pp_loss_and_gradients(tmp_path, monkeypatch, tokenizer, mode, schedule):
+def test_hellaswag_64layer_pp_loss_and_gradients(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tokenizer: PreTrainedTokenizerBase, mode: str, schedule: str
+) -> None:
     """Check actual dataset masking, stage ownership, FP32 transport and backward.
 
     Only network dataset loading and the P2P transport object are replaced.
@@ -101,7 +103,7 @@ def test_hellaswag_64layer_pp_loss_and_gradients(tmp_path, monkeypatch, tokenize
     )
     calls = []
 
-    def load_dataset(path, *, split):
+    def load_dataset(path: str, *, split: str) -> Dataset:
         calls.append((path, split))
         return rows
 

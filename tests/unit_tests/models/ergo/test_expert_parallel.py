@@ -5,6 +5,7 @@
 
 import copy
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 import torch
@@ -96,7 +97,7 @@ def _worker(rank: int, rendezvous: str) -> None:
 
 
 @pytest.mark.timeout(180)
-def test_ep_norm_ownership_ragged_empty_ranks_and_lora(tmp_path):
+def test_ep_norm_ownership_ragged_empty_ranks_and_lora(tmp_path: Path) -> None:
     mp.spawn(_worker, args=(str(tmp_path / "rendezvous"),), nprocs=2, join=True)
 
 
@@ -132,5 +133,5 @@ def _checkpoint_destination_worker(rank: int, rendezvous: str) -> None:
 
 
 @pytest.mark.timeout(180)
-def test_published_expert_tensors_fill_the_experts_each_rank_owns(tmp_path):
+def test_published_expert_tensors_fill_the_experts_each_rank_owns(tmp_path: Path) -> None:
     mp.spawn(_checkpoint_destination_worker, args=(str(tmp_path / "rendezvous"),), nprocs=2, join=True)

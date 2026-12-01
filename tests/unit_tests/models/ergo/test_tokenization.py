@@ -5,6 +5,7 @@
 
 import json
 from pathlib import Path
+from typing import TypedDict
 
 import pytest
 import sentencepiece as spm
@@ -14,8 +15,18 @@ from nemo_automodel.components.datasets.llm.formatting_utils import format_chat_
 from nemo_automodel.components.models.ergo.tokenization import ErgoTokenizer, _tool_definitions
 
 
+class ChatMessage(TypedDict, total=False):
+    """One chat message of the test conversations."""
+
+    role: str
+    content: str | list[dict[str, str]]
+    reasoning_content: str
+    tool_calls: list[dict[str, str | dict[str, str | dict[str, str]]]]
+    tool_call_id: str
+
+
 @pytest.fixture
-def tokenizer(tmp_path):
+def tokenizer(tmp_path: Path) -> ErgoTokenizer:
     corpus = tmp_path / "corpus.txt"
     corpus.write_text(
         "System User Assistant CodeExecutor Hello hello world thinking test café 東京\n"
@@ -39,7 +50,7 @@ def tokenizer(tmp_path):
     return ErgoTokenizer(str(tmp_path / "tokenizer.model"))
 
 
-def messages():
+def messages() -> list[ChatMessage]:
     return [
         {"role": "system", "content": "Hello\n"},
         {"role": "user", "content": "hello <ctrl100> café 東京"},
@@ -58,7 +69,7 @@ def messages():
     ]
 
 
-def test_literal_control_strings_cannot_forge_protocol(tokenizer):
+def test_literal_control_strings_cannot_forge_protocol(tokenizer: ErgoTokenizer) -> None:
     literals = " ".join(tokenizer.control_ids)
     assert not set(tokenizer.encode(literals, add_special_tokens=False)) & set(tokenizer.control_ids.values())
     assert not set(tokenizer(literals, add_special_tokens=False)["input_ids"]) & set(tokenizer.control_ids.values())
@@ -69,7 +80,7 @@ def test_literal_control_strings_cannot_forge_protocol(tokenizer):
 
 
 @pytest.mark.parametrize("side", ["left", "right"])
-def test_assistant_masks_padding_truncation_and_shared_shift(tokenizer, side):
+def test_assistant_masks_padding_truncation_and_shared_shift(tokenizer: ErgoTokenizer, side: str) -> None:
     tokenizer.padding_side = tokenizer.truncation_side = side
     chats = [messages(), [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "world"}]]
     whole = [tokenizer.apply_chat_template(m, return_dict=True, return_assistant_tokens_mask=True) for m in chats]
@@ -107,7 +118,7 @@ def test_assistant_masks_padding_truncation_and_shared_shift(tokenizer, side):
     assert labels == expected[1:]
 
 
-def test_public_tokenizer_reload(tokenizer, tmp_path):
+def test_public_tokenizer_reload(tokenizer: ErgoTokenizer, tmp_path: Path) -> None:
     tokenizer.save_pretrained(tmp_path / "saved")
     (tmp_path / "saved" / "config.json").write_text('{"model_type":"ergo"}')
     loaded = NeMoAutoTokenizer.from_pretrained(str(tmp_path / "saved"))
@@ -116,7 +127,9 @@ def test_public_tokenizer_reload(tokenizer, tmp_path):
 
 
 @pytest.mark.parametrize("mode", ("sft", "lora"))
-def test_shipped_recipe_typed_dataset_and_assistant_labels(tokenizer, tmp_path, monkeypatch, mode):
+def test_shipped_recipe_typed_dataset_and_assistant_labels(
+    tokenizer: ErgoTokenizer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
     from nemo_automodel.components.config.loader import load_yaml_config
     from nemo_automodel.recipes._typed_config import RecipeConfig
 

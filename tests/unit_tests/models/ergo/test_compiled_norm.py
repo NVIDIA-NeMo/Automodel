@@ -63,6 +63,7 @@ def test_compiled_expert_norm_gradients_and_checkpoint(dtype: torch.dtype, rows:
 
 def test_checkpoint_worker_inherits_and_restores_compile_budget() -> None:
     """A worker's default limit must not invalidate previously compiled variants."""
+    from collections.abc import Iterator
     from concurrent.futures import ThreadPoolExecutor
     from contextlib import contextmanager
 
@@ -76,7 +77,7 @@ def test_checkpoint_worker_inherits_and_restores_compile_budget() -> None:
     events = []
 
     @contextmanager
-    def original_context():
+    def original_context() -> Iterator[None]:
         events.append("enter")
         try:
             yield
@@ -87,7 +88,7 @@ def test_checkpoint_worker_inherits_and_restores_compile_budget() -> None:
         factory = block.nemo_checkpoint_context_fn(lambda: (original_context(), original_context()))
         forward, recompute = factory()
 
-    def recompute_on_worker():
+    def recompute_on_worker() -> None:
         with torch._dynamo.config.patch(cache_size_limit=1, accumulated_cache_size_limit=2):
             with forward:
                 assert torch._dynamo.config.cache_size_limit == 13

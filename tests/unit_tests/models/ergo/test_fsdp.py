@@ -5,6 +5,7 @@
 
 import copy
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 import torch
@@ -81,7 +82,7 @@ def _worker(
         )
         seen = []
 
-        def check_dtype(module, args):
+        def check_dtype(module: torch.nn.Module, args: tuple[torch.Tensor, ...]) -> None:
             """Inspect FP32 parameter owners; arbitrary-shaped input tensors remain unchanged."""
             assert all(parameter.dtype == torch.float32 for parameter in module.parameters(recurse=False))
             seen.append(type(module).__name__)
@@ -124,20 +125,20 @@ def _worker(
 
 
 @pytest.mark.timeout(180)
-def test_fsdp_preserves_intrinsic_fp32_compute(tmp_path):
+def test_fsdp_preserves_intrinsic_fp32_compute(tmp_path: Path) -> None:
     mp.spawn(_worker, args=(str(tmp_path / "rendezvous"),), nprocs=2, join=True)
 
 
 @pytest.mark.timeout(180)
-def test_fsdp_activation_checkpointing_preserves_precision_and_parameter_ownership(tmp_path):
+def test_fsdp_activation_checkpointing_preserves_precision_and_parameter_ownership(tmp_path: Path) -> None:
     mp.spawn(_worker, args=(str(tmp_path / "rendezvous"), False, True), nprocs=2, join=True)
 
 
 @pytest.mark.timeout(180)
-def test_single_rank_fsdp_preserves_compute_rounding_and_fp32_master_gradients(tmp_path):
+def test_single_rank_fsdp_preserves_compute_rounding_and_fp32_master_gradients(tmp_path: Path) -> None:
     mp.spawn(_worker, args=(str(tmp_path / "rendezvous"), False, True, 1), nprocs=1, join=True)
 
 
 @pytest.mark.timeout(180)
-def test_model_ep_and_fsdp_preserve_scale_ownership_and_gradients(tmp_path):
+def test_model_ep_and_fsdp_preserve_scale_ownership_and_gradients(tmp_path: Path) -> None:
     mp.spawn(_worker, args=(str(tmp_path / "rendezvous"), True), nprocs=2, join=True)
