@@ -11,7 +11,7 @@ import sentencepiece as spm
 
 from nemo_automodel import NeMoAutoTokenizer
 from nemo_automodel.components.datasets.llm.formatting_utils import format_chat_template
-from nemo_automodel.components.models.ergo.tokenization import ErgoTokenizer
+from nemo_automodel.components.models.ergo.tokenization import ErgoTokenizer, _tool_definitions
 
 
 @pytest.fixture
@@ -135,3 +135,53 @@ def test_shipped_recipe_typed_dataset_and_assistant_labels(tokenizer, tmp_path, 
     ][1:]
     assert list(dataset[0]["labels"]) == expected
     assert any(label == -100 for label in expected) and any(label >= 0 for label in expected)
+
+
+def test_tools_render_as_the_published_chat_template(tokenizer: ErgoTokenizer) -> None:
+    """Tool schemas stay complete and compact, and string arguments are inserted as given.
+
+    The expected text is written out from the rules of ``chat_template.jinja`` published with the weights: the
+    whole ``parameters`` schema in client key order, ``type: object`` and ``properties: {}`` added at the root when
+    missing, compact JSON separators, and a string ``arguments`` value copied without re-serialization.
+    """
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "one",
+                "description": "call one",
+                "parameters": {
+                    "properties": {
+                        "query": {"type": "string", "enum": ["a", "b"]},
+                        "ids": {"type": "array", "items": {"type": "integer"}},
+                    },
+                    "required": ["query"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        {"type": "function", "function": {"name": "two"}},
+    ]
+    assert _tool_definitions(tools) == (
+        "\nThe tool definition is:\n\n```json\n"
+        '[{"type":"function","function":{"name":"one","description":"call one","parameters":'
+        '{"type":"object","properties":{"query":{"type":"string","enum":["a","b"]},'
+        '"ids":{"type":"array","items":{"type":"integer"}}},"required":["query"],"additionalProperties":false}}},'
+        '{"type":"function","function":{"name":"two","description":"","parameters":'
+        '{"type":"object","properties":{}}}}]'
+        "\n```"
+    )
+    arguments = '{"query": "a", "ids": [1, 2]}'
+    chat = [
+        {"role": "user", "content": "hello"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "a", "function": {"name": "one", "arguments": arguments}}],
+        },
+    ]
+    ids = tokenizer.apply_chat_template(chat, tools=tools)
+    call = tokenizer.sp_model.encode('{"name":"one","arguments":' + arguments + "}", out_type=int)
+    start = ids.index(tokenizer.control_ids["<ctrl3>"]) + 1
+    assert ids[start : start + len(call)] == call
+    assert ids[start + len(call)] == tokenizer.control_ids["<ctrl4>"]

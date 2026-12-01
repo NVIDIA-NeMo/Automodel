@@ -85,18 +85,17 @@ def _tool_definitions(tools: Sequence[Mapping[str, Any]]) -> str:
     for tool in tools:
         function = tool["function"]
         parameters = function.get("parameters") or {}
-        schema = {
-            "type": parameters.get("type", "object"),
-            "properties": {
-                name: {"type": prop.get("type"), "description": prop.get("description")}
-                for name, prop in (parameters.get("properties") or {}).items()
-            },
-        }
-        if parameters.get("required"):
-            schema["required"] = parameters["required"]
+        # Keep the complete schema in client key order and add the missing root defaults.
+        schema = {} if "type" in parameters else {"type": "object"}
+        if "type" not in parameters and "properties" not in parameters:
+            schema["properties"] = {}
+        for key, value in parameters.items():
+            schema[key] = value
+            if key == "type" and "properties" not in parameters:
+                schema["properties"] = {}
         definitions.append(
             {
-                "type": tool.get("type", "function"),
+                "type": "function",
                 "function": {
                     "name": function["name"],
                     "description": function.get("description") or "",
@@ -104,7 +103,7 @@ def _tool_definitions(tools: Sequence[Mapping[str, Any]]) -> str:
                 },
             }
         )
-    payload = json.dumps(definitions, ensure_ascii=False, indent=2)
+    payload = json.dumps(definitions, ensure_ascii=False, separators=(",", ":"))
     return f"\nThe tool definition is:\n\n```json\n{payload}\n```"
 
 
@@ -212,19 +211,18 @@ class ErgoTokenizer(PreTrainedTokenizer):
                 for call in message.get("tool_calls") or []:
                     function = call["function"]
                     arguments = function.get("arguments") or {}
+                    name = json.dumps(function["name"], ensure_ascii=False)
                     if isinstance(arguments, str):
-                        arguments = json.loads(arguments)
-                    if not isinstance(arguments, dict):
-                        raise ValueError("Ergo tool arguments must be a JSON object")
-                    append(self.control_ids["<ctrl3>"], True)
-                    append(
-                        json.dumps(
+                        # A JSON string is inserted as given, as the published chat template does.
+                        call_text = f'{{"name":{name},"arguments":{arguments}}}'
+                    else:
+                        call_text = json.dumps(
                             {"name": function["name"], "arguments": arguments},
                             ensure_ascii=False,
                             separators=(",", ":"),
-                        ),
-                        True,
-                    )
+                        )
+                    append(self.control_ids["<ctrl3>"], True)
+                    append(call_text, True)
                     append(self.control_ids["<ctrl4>"], True)
             else:
                 content = _text(message.get("content"))
