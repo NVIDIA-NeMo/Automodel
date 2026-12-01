@@ -1455,3 +1455,5 @@ class TestAutoPipelinePerEdgeP2P:
 
         assert seen == [None]
         assert "has no torch.distributed.config.pipeline_per_edge_p2p" in caplog.text
+        # Probing for a missing option logs that one line, not the failed lookup's traceback.
+        assert "Traceback" not in caplog.text

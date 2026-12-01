@@ -38,7 +38,7 @@ from nemo_automodel.components.distributed.pipelining.runtime import (
     PipelineRuntimeInitializer,
     collect_pipeline_runtime_initializers,
 )
-from nemo_automodel.shared.import_utils import safe_import_from
+from nemo_automodel.shared.import_utils import safe_import
 
 logger = logging.getLogger(__name__)
 
@@ -64,15 +64,15 @@ def per_edge_p2p_context(enabled: bool) -> AbstractContextManager:
     """
     if not enabled:
         return nullcontext()
-    has_option, _ = safe_import_from("torch.distributed.config", "pipeline_per_edge_p2p")
-    if not has_option:
+    has_config, dist_config = safe_import("torch.distributed.config")
+    # Probe for the option quietly: on a build whose config module lacks it, safe_import_from would
+    # log the failed lookup's traceback on every pipeline run.
+    if not (has_config and hasattr(dist_config, "pipeline_per_edge_p2p")):
         logger.info(
             "pp_p2p_per_edge: this PyTorch build has no torch.distributed.config.pipeline_per_edge_p2p; "
             "pipeline stages use PyTorch's default P2P communicators"
         )
         return nullcontext()
-    import torch.distributed.config as dist_config
-
     return dist_config.patch(pipeline_per_edge_p2p=True)
 
 
