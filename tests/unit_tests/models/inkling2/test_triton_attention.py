@@ -575,6 +575,30 @@ def test_model_with_triton_backend_matches_eager_backend_on_cuda() -> None:
 
 
 @needs_gpu_triton
+def test_model_follows_documents_rewritten_in_reused_layout_buffers() -> None:
+    """A caller keeps one Boolean mask and one position buffer and rewrites the positions between calls.
+
+    The second call starts a document at column 40: its queries must not attend the keys before it.
+    The expected logits come from the eager backend on fresh tensors.
+    """
+    torch.manual_seed(6)
+    eager, triton = _model("eager").cuda(), _model("triton").cuda()
+    triton.load_state_dict(eager.state_dict())
+    ids = torch.randint(0, 37, (2, 70), generator=torch.Generator().manual_seed(7)).cuda()
+    mask = torch.ones(2, 70, dtype=torch.bool, device="cuda")
+    positions = torch.arange(70, device="cuda").repeat(2, 1)
+    with torch.no_grad():
+        one_document = eager(ids, attention_mask=mask.clone(), position_ids=positions.clone())
+        actual = triton(ids, attention_mask=mask, position_ids=positions)
+        torch.testing.assert_close(actual[..., :37], one_document[..., :37], rtol=1e-3, atol=1e-4)
+        positions[:, 40:] -= 40
+        two_documents = eager(ids, attention_mask=mask.clone(), position_ids=positions.clone())
+        assert (two_documents[:, 40:, :37] - one_document[:, 40:, :37]).abs().max() > 1e-2
+        actual = triton(ids, attention_mask=mask, position_ids=positions)
+        torch.testing.assert_close(actual[..., :37], two_documents[..., :37], rtol=1e-3, atol=1e-4)
+
+
+@needs_gpu_triton
 def test_recompute_reuses_the_recorded_forward(monkeypatch: pytest.MonkeyPatch) -> None:
     """Under the replay channel the second forward runs no forward kernel and gives the same gradients."""
     from nemo_automodel.components.models.inkling2 import triton_attention

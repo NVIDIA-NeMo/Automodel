@@ -627,6 +627,10 @@ class Inkling2ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         ):
             raise ValueError("position_ids exceed the configured context range")
         validate_document_positions(valid, positions)
+        if position_ids is not None and self.backend.attn == "triton" and self.cp_mesh is None:
+            # The Triton key ranges are kept per layout tensor. A caller may rewrite its position
+            # buffer in place between calls, so this forward gives the layers a tensor of its own.
+            positions = positions.clone()
         # Storage selects projection precision. An outer autocast must not silently
         # downcast FP32 routing, residual mixing, attention reductions or output logits.
         with torch.autocast(device_type=input_ids.device.type, enabled=False):
