@@ -70,7 +70,7 @@ EP overlaps the data/context mesh: EP64 / PP2 / CP64 uses 128 GPUs, not
 
 Follow the [installation instructions](/get-started/installation) and the
 [Slurm cluster guide](/job-launchers/slurm-cluster). The measured environment
-requires HybridEP, Transformer Engine for Tulu attention and FusedAdam, and
+requires HybridEP, Transformer Engine for FusedAdam and Tulu attention, and
 Cut Cross-Entropy for the fused loss.
 
 Download [Amazon-FMR/Ergo-bf16](https://huggingface.co/Amazon-FMR/Ergo-bf16)
@@ -250,6 +250,11 @@ so these measurements do not qualify full-release checkpoint save/resume.
 | First to last training loss | 2.2435 to 1.7765 | 0.7332 to 0.6113 |
 | Validation loss | 1.8048 after update 10 | Not measured |
 | Allocation elapsed time | 14m 49s | 46m 38s |
+
+The HellaSwag run was measured with FP32 master weights in the model and AdamW.
+The recipe has since moved to BF16 weights with TE FusedAdam, which keeps the
+FP32 master weights in the optimizer, as the Tulu recipe does. That setting has
+not been rerun on the full model.
 
 Allocation times include preparation and cleanup; they are not training-only
 benchmarks. HellaSwag supervises correct endings, while Tulu supervises assistant

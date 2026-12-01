@@ -21,7 +21,7 @@ dist_env:
 model:
   _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_pretrained
   pretrained_model_name_or_path: ${oc.env:ERGO_CHECKPOINT}
-  dtype: float32
+  dtype: bfloat16
   config:
     compute_dtype: bfloat16
   attn_implementation: sdpa
@@ -63,7 +63,7 @@ distributed:
     wrap_outer_model: true
     ignore_router_for_ac: true
 checkpoint:
-  # Enable after the smoke run; full SFT checkpoints include FP32 masters.
+  # Enable after the smoke run.
   enabled: false
   checkpoint_dir: ${oc.env:ERGO_OUTPUT_DIR}/hellaswag-sft-pp2-ep64
   model_save_format: safetensors
@@ -103,20 +103,24 @@ validation_dataloader:
   drop_last: true
   collate_fn: nemo_automodel.components.datasets.utils.neat_packed_collater
 loss_fn:
-  # BF16 CCE operands with gradients returned to the FP32 master parameters.
-  # This saves head memory but differs from the strict FP32 head backward.
-  _target_: nemo_automodel.components.models.ergo.loss.ErgoFusedLinearCrossEntropy
+  # Fused BF16 training path.
+  _target_: nemo_automodel.components.loss.linear_ce.FusedLinearCrossEntropy
   impl: cce
   logit_softcapping: 0.0
   reduction: sum
 optimizer:
-  _target_: torch.optim.AdamW
-  # Bound optimizer temporary memory at this 128-GPU capacity point.
-  foreach: false
+  # BF16 parameters; the optimizer keeps the FP32 master weights.
+  _target_: transformer_engine.pytorch.optimizers.FusedAdam
+  lr: 1.0e-4
   betas: [0.9, 0.95]
   eps: 1.0e-8
-  lr: 1.0e-4
   weight_decay: 0.1
+  adam_w_mode: true
+  master_weights: true
+  master_weight_dtype: float32
+  store_param_remainders: true
+  exp_avg_dtype: bfloat16
+  exp_avg_sq_dtype: bfloat16
 lr_scheduler:
   lr_decay_style: cosine
   lr_warmup_steps: 10

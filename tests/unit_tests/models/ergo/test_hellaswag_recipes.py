@@ -16,9 +16,9 @@ from nemo_automodel.components._peft.lora import apply_lora_to_linear_modules
 from nemo_automodel.components.config.loader import load_yaml_config
 from nemo_automodel.components.datasets.llm import hellaswag
 from nemo_automodel.components.distributed.pipelining.functional import split_model_into_stages
+from nemo_automodel.components.loss.linear_ce import FusedLinearCrossEntropy
 from nemo_automodel.components.loss.masked_ce import MaskedCrossEntropy
 from nemo_automodel.components.models.common.packing import configure_packing_for_models
-from nemo_automodel.components.models.ergo.loss import ErgoFusedLinearCrossEntropy
 from nemo_automodel.recipes._typed_config import RecipeConfig
 from tests.unit_tests.models.ergo.test_model import make_model, native_state, raw_state, tiny_config
 from tests.unit_tests.models.ergo.test_tokenization import tokenizer  # noqa: F401
@@ -58,7 +58,7 @@ def test_pp2_packed_hellaswag_preserves_document_loss_and_gradients(
     labels = batch["labels"][:, :real_tokens]
     positions = batch["position_ids"][:, :real_tokens]
     docs = docs[:, :real_tokens]
-    assert isinstance(typed.loss_fn.build(), ErgoFusedLinearCrossEntropy)
+    assert isinstance(typed.loss_fn.build(), FusedLinearCrossEntropy)
     # CPU document-boundary oracle; the fused CUDA path is qualified separately.
     loss_fn = MaskedCrossEntropy()
     packed_logits = model(inputs, attention_mask=docs, position_ids=positions).logits

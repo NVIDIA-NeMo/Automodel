@@ -79,7 +79,7 @@ checkpoint:
   is_async: false
   load_metadata_with_gloo: true
 loss_fn:
-  # Fused BF16 training path; differs from the strict FP32 head backward.
+  # Fused BF16 training path.
   _target_: nemo_automodel.components.loss.linear_ce.FusedLinearCrossEntropy
   impl: cce
   logit_softcapping: 0.0
