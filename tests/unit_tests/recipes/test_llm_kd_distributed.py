@@ -250,14 +250,34 @@ class _HookedModel(_MixedMeshModel):
     """Records the optional model training hooks the recipe calls around the optimizer step."""
 
     def __init__(self, expert_mesh: DeviceMesh, dense_mesh: DeviceMesh) -> None:
+        """Create the parameters (see :class:`_MixedMeshModel`) and an empty event log.
+
+        Args:
+            expert_mesh: Mesh of the ``expert`` parameter.
+            dense_mesh: Mesh of the ``dense`` parameter.
+        """
         super().__init__(expert_mesh, dense_mesh)
         self.events = []
 
     def on_train_step_start(self, step, dp_group):
+        """Record the step-start hook.
+
+        Args:
+            step: Training step passed by the recipe.
+            dp_group: Data-parallel process group passed by the recipe.
+
+        Returns:
+            The metrics ``{"num_loops": 2.0}``.
+        """
         self.events.append(("step_start", step, dp_group))
         return {"num_loops": 2.0}
 
     def on_optimizer_step(self, optimizer):
+        """Record the optimizer-step hook with the value of the ``dense`` parameter (a replicated ``[1]`` DTensor).
+
+        Args:
+            optimizer: The optimizer that stepped.
+        """
         # Called after the update: the parameter already holds the stepped value.
         self.events.append(("optimizer_step", optimizer, self.dense.to_local().item()))
 
@@ -284,6 +304,18 @@ def test_llm_kd_step_calls_model_training_hooks(single_rank_gloo, pp_enabled):
     recipe._get_dp_process_group = lambda include_cp=True: None
 
     def forward(*args, **kwargs):
+        """Stand-in for the recipe's forward/backward step that records the call.
+
+        Args:
+            *args: The recipe's positional arguments (micro-batch index and batch dict with a ``labels`` tensor
+                ``[1, 2]``); ignored.
+            **kwargs: The recipe's keyword arguments. With pipeline parallelism, ``loss_buffer`` (a list) is
+                appended to in place with a 0-d fp32 ``1.0``.
+
+        Returns:
+            ``None`` with pipeline parallelism, else the 0-d fp32 ``(local_loss, kd_loss, ce_loss)`` that
+            ``_forward_backward_step`` returns.
+        """
         model.events.append("forward")
         if pp_enabled:
             kwargs["loss_buffer"].append(torch.tensor(1.0))

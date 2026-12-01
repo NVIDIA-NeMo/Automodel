@@ -27,6 +27,11 @@ from nemo_automodel.recipes.llm.train_ft import TrainFinetuneRecipeForNextTokenP
 
 
 def _tiny_dory() -> DoryForCausalLM:
+    """Small 8-block Dory with a loop schedule and the recurrent block (layers 2-5) in the root FSDP unit.
+
+    Returns:
+        The fp32 model on CPU.
+    """
     config = DoryConfig(
         vocab_size=128,
         hidden_size=64,
@@ -54,6 +59,17 @@ def _tiny_dory() -> DoryForCausalLM:
 
 
 def _run(rank: int, world_size: int, init_file: str) -> None:
+    """One gloo rank: run the recipe's training hooks on a DDP-wrapped Dory around one Adam step.
+
+    Args:
+        rank: Global rank.
+        world_size: Number of ranks.
+        init_file: Path of the file used for the process-group rendezvous.
+
+    Raises:
+        AssertionError: If the step-start hook did not see the data-parallel group or the nGPT weights are not
+            back on the unit sphere after the optimizer-step hook.
+    """
     dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=world_size)
     try:
         torch.manual_seed(0)

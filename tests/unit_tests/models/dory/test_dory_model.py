@@ -31,6 +31,14 @@ requires_cuda = pytest.mark.run_only_on("GPU")
 
 
 def tiny_config(**kwargs) -> DoryConfig:
+    """Small 8-block Dory configuration (2 input, 4 recurrent, 2 output blocks; hidden 64, 4/2 heads of 16).
+
+    Args:
+        **kwargs: Overrides of the default fields.
+
+    Returns:
+        The validated configuration.
+    """
     defaults = dict(
         vocab_size=128,
         hidden_size=64,
@@ -56,6 +64,15 @@ def tiny_config(**kwargs) -> DoryConfig:
 
 
 def _ref_l2(x, eps=1e-6):
+    """Reference L2 normalization in the dtype of ``x`` (no fp32 upcast).
+
+    Args:
+        x: Tensor ``[..., d]``.
+        eps: Added to the sum of squares.
+
+    Returns:
+        New tensor with the shape and dtype of ``x``, normalized over the last dimension.
+    """
     return x / torch.sqrt(x.square().sum(-1, keepdim=True) + eps)
 
 
@@ -348,6 +365,16 @@ def test_scaled_swiglu_kernel_is_bit_identical_to_eager(rows):
     dy = torch.randn(rows, f, device="cuda").to(torch.bfloat16)
 
     def eager(gu, sg, su):
+        """Eager reference of :func:`ngpt_kernels.scaled_swiglu`.
+
+        Args:
+            gu: bf16 ``[rows, 2F]`` fused projection (gate first).
+            sg: fp32 gate scale ``[F]``.
+            su: fp32 up scale ``[F]``.
+
+        Returns:
+            ``[rows, F]`` in ``gu``'s dtype.
+        """
         g, u = gu.chunk(2, dim=-1)
         g = (sg * g.float()).to(gu.dtype)
         u = (su * u.float()).to(gu.dtype)
@@ -399,6 +426,16 @@ def test_gated_l2norm_kernel_is_bit_identical_to_unfused(rows, d, train_scale):
     dy = torch.randn(2, rows, d, device="cuda", dtype=torch.bfloat16)
 
     def run(fused_kernel):
+        """Forward and backward (with the shared ``dy``) of the fused kernel or the unfused reference.
+
+        Args:
+            fused_kernel: Whether to use :func:`ngpt_kernels.gated_l2norm`.
+
+        Returns:
+            ``(y, dx, dfused, ds)``: bf16 output ``[2, rows, d]``, its input gradient, the gradient of the fused
+            ``[2, rows, 3d]`` projection (nonzero only in the gate slice) and the scale gradient ``[d]`` (``None``
+            when the scale is frozen), all computed on fresh clones of the shared inputs.
+        """
         f, x, s = fused.clone().requires_grad_(), x0.clone().requires_grad_(), s0.clone().requires_grad_(train_scale)
         gate = f[..., d : 2 * d]
         if fused_kernel:
@@ -457,6 +494,14 @@ def test_fp8_activation_checkpoint_replay_matches_plain_backward():
     ids = torch.randint(0, cfg.vocab_size, (2, 16), device="cuda")
 
     def grads(checkpointed):
+        """Gradients of a squared-logit loss under FP8 autocast.
+
+        Args:
+            checkpointed: Whether every block is wrapped in non-reentrant activation checkpointing.
+
+        Returns:
+            The non-``None`` parameter gradients of a deep copy of ``model``, in parameter order.
+        """
         m = copy.deepcopy(model)
         if checkpointed:
             for i, layer in enumerate(m.backbone.layers):
@@ -479,6 +524,15 @@ def test_grouped_activation_checkpointing_gives_identical_gradients(group):
     ids = torch.randint(0, cfg.vocab_size, (2, 24), device="cuda")
 
     def grads(k):
+        """Gradients and final hidden states of a deep copy of ``model`` with checkpoint groups of ``k`` blocks.
+
+        Args:
+            k: ``checkpoint_group_size`` (0 disables grouped checkpointing).
+
+        Returns:
+            ``(grads, hidden)``: the parameter gradients in parameter order (``None`` for unused parameters) and the
+            final hidden states ``[2, 24, hidden]``.
+        """
         m = copy.deepcopy(model)
         m.backbone.checkpoint_group_size = k
         # Training with fused CE asks for hidden states (uses only the last one): grouping must stay active.
@@ -520,6 +574,14 @@ def test_checkpoint_free_layers_skips_last_groups_with_identical_gradients():
     n = len(model.backbone.layers)
 
     def grads(free):
+        """Gradients of a deep copy of ``model`` with groups of 2 blocks and ``free`` never-checkpointed blocks.
+
+        Args:
+            free: ``checkpoint_free_layers``.
+
+        Returns:
+            ``(grads, calls)``: the parameter gradients in parameter order and the number of checkpoint calls.
+        """
         m = copy.deepcopy(model)
         m.backbone.checkpoint_group_size = 2
         m.backbone.checkpoint_free_layers = free
@@ -559,6 +621,15 @@ def test_fsdp_root_layers_skip_per_block_fsdp_units_with_identical_numerics(tmp_
         parallelizer = DoryForCausalLM.parallelizer
 
         def run(root_layers):
+            """FSDP2-shard a deep copy of ``base`` with ``root_layers`` in the root unit, then run forward and backward.
+
+            Args:
+                root_layers: Block indices kept in the root FSDP unit.
+
+            Returns:
+                ``(units, logits, grads)``: indices of the blocks that are their own FSDP units, the detached bf16
+                logits ``[2, 24, vocab]`` and the full (unsharded) gradients keyed by parameter name.
+            """
             m = copy.deepcopy(base)
             m.fsdp_root_layers = list(root_layers)
             parallelizer._apply_fsdp_sharding(m, mesh, mp)
@@ -600,6 +671,15 @@ def test_sharded_activation_checkpointing_wraps_whole_blocks_with_identical_grad
         mp = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32, cast_forward_inputs=False)
 
         def run(activation_checkpointing):
+            """Parallelize a deep copy of ``base`` and run forward and backward.
+
+            Args:
+                activation_checkpointing: Whether the parallelizer applies activation checkpointing.
+
+            Returns:
+                ``(wrapped, grads)``: the number of checkpoint-wrapped blocks and the full (unsharded) gradients keyed
+                by parameter name without the checkpoint-wrapper prefix.
+            """
             m = DoryForCausalLM.parallelizer._apply(
                 copy.deepcopy(base),
                 mesh,
@@ -626,11 +706,28 @@ def test_sharded_activation_checkpointing_wraps_whole_blocks_with_identical_grad
 
 
 def _ngpt_compile_cases():
+    """Test cases for the ``torch.compile`` path of every public nGPT kernel.
+
+    Returns:
+        Mapping from kernel name to ``(fn, make_inputs)``: ``fn`` calls the kernel (multiplying the activations by 1
+        so they are non-leaf graph values) and ``make_inputs(n)`` returns fresh CUDA leaf tensors that require grad,
+        with ``n`` rows (bf16 activations; fp32 scales, bf16 for ``gated_l2norm``).
+    """
     from nemo_automodel.components.models.dory import ngpt_kernels as K
 
     bf = torch.bfloat16
 
     def t(*shape, dtype=bf, scale=False):
+        """Random CUDA leaf tensor that requires grad.
+
+        Args:
+            *shape: Tensor shape.
+            dtype: Dtype of normal samples.
+            scale: Draw fp32 uniform ``[0, 1)`` samples (scales) instead of normal ones in ``dtype``.
+
+        Returns:
+            The tensor.
+        """
         x = torch.rand(*shape, device="cuda") if scale else torch.randn(*shape, device="cuda", dtype=dtype)
         return x.requires_grad_()
 
@@ -706,6 +803,12 @@ def test_truncation_depth_backpropagates_through_last_loops_only(num_loops, dept
     ids = torch.randint(0, cfg.vocab_size, (2, 9))
 
     def reference_grads():
+        """Hand-rolled truncated backpropagation: loops before ``num_loops - depth`` run under ``no_grad``.
+
+        Returns:
+            ``(logits, grads)``: the logits ``[2, 9, vocab]`` of a deep copy of ``model`` and its gradients keyed by
+            parameter name (``None`` for parameters without one).
+        """
         m = copy.deepcopy(model)
         bb = m.backbone
         positions = torch.arange(ids.shape[1])[None].expand_as(ids)
@@ -726,6 +829,14 @@ def test_truncation_depth_backpropagates_through_last_loops_only(num_loops, dept
         return logits, {n: p.grad for n, p in m.named_parameters()}
 
     def grads(truncation):
+        """Logits and gradients of a deep copy of ``model`` with the given ``truncation_depth``.
+
+        Args:
+            truncation: ``truncation_depth`` (``None`` backpropagates through every loop).
+
+        Returns:
+            ``(logits, grads)``: the logits ``[2, 9, vocab]`` and the gradients keyed by parameter name.
+        """
         m = copy.deepcopy(model)
         m.backbone.truncation_depth = truncation
         out = m(input_ids=ids, num_loops=num_loops)
@@ -832,13 +943,31 @@ def test_training_options_stay_out_of_the_saved_config(tmp_path):
 
 
 class _FakeGroup:
+    """Process-group stand-in exposing only ``rank()`` and ``size()``."""
+
     def __init__(self, rank, size):
+        """Record the rank and the group size.
+
+        Args:
+            rank: Value of :meth:`rank`.
+            size: Value of :meth:`size`.
+        """
         self._rank, self._size = rank, size
 
     def rank(self):
+        """Return the recorded rank.
+
+        Returns:
+            The rank.
+        """
         return self._rank
 
     def size(self):
+        """Return the recorded group size.
+
+        Returns:
+            The group size.
+        """
         return self._size
 
 
@@ -1053,6 +1182,17 @@ def test_projection_backward_hooks_run_and_match_module_dispatch(projection):
     block = 0 if projection == "q_proj" else 1  # input block: runs once per forward (attention, then MLP)
 
     def run(model, *, backward_hook, force_module_dispatch):
+        """Forward and backward of a squared-logit loss with optional hooks on the tested projection.
+
+        Args:
+            model: The model; its gradients are reset first and the hooks are removed afterwards.
+            backward_hook: Register a full backward hook that doubles the projection's input gradient.
+            force_module_dispatch: Register no-op forward hooks that disable the fused projection GEMM.
+
+        Returns:
+            ``(loss, grads, calls)``: the detached fp32 scalar loss, cloned gradients keyed by parameter name and the
+            number of backward-hook calls.
+        """
         model.zero_grad(set_to_none=True)
         mixer = model.backbone.layers[block].mixer
         calls = []
@@ -1060,6 +1200,16 @@ def test_projection_backward_hooks_run_and_match_module_dispatch(projection):
         if backward_hook:
 
             def double_grad_input(module, grad_input, grad_output):
+                """Full backward hook that doubles the projection's input gradient.
+
+                Args:
+                    module: The hooked projection.
+                    grad_input: Gradients of the module inputs (``[2, 9, hidden]`` or ``None``).
+                    grad_output: Gradients of the module outputs (unused).
+
+                Returns:
+                    ``grad_input`` with every tensor doubled (new tensors).
+                """
                 calls.append(1)
                 return tuple(None if g is None else 2 * g for g in grad_input)
 

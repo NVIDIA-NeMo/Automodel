@@ -42,13 +42,19 @@ def normalize_ngpt_weights(specs: Iterable[tuple[str, torch.Tensor, int]], optim
     """Project trainable canonical weights back onto the unit sphere.
 
     Args:
-        specs: ``(name, parameter, axis)`` triples (see ``DoryForCausalLM.ngpt_weight_specs``).
+        specs: ``(name, parameter, axis)`` triples (see ``DoryForCausalLM.ngpt_weight_specs``): 2-D weights
+            ``[out, in]`` (plain tensors or DTensors of any FSDP2 / tensor-parallel layout); ``axis`` 1 normalizes
+            rows, 0 columns. Parameters with ``requires_grad=False`` are skipped.
         optimizer: The optimizer that owns the parameters. Supported: any optimizer whose state holds no
             separate master copy (the parameters are the master), and Transformer Engine ``FusedAdam`` with
             ``master_weights=True``, either with full fp32 masters or with ``store_param_remainders=True``
             (fp32 master = bf16 parameter + int16 remainder; reconstructed, normalized and split back exactly
             as TE's kernel does).
         eps: Added to the norm.
+
+    Returns:
+        None. Each trainable parameter's local shard is updated in place, and so is its optimizer master copy
+        (fp32 master, or bf16 parameter plus int16 remainder) when one exists; the norm is computed in fp32.
     """
     for _, param, axis in specs:
         if not param.requires_grad:
@@ -77,6 +83,9 @@ def normalize_ngpt_weight_(weight: torch.Tensor, axis: int, eps: float = 1e-6) -
         weight: Matrix ``[out, in]`` (plain tensor or ``DTensor``).
         axis: 1 normalizes every row (over the input dimension), 0 every column (over the output dimension).
         eps: Added to the norm.
+
+    Returns:
+        None. ``weight`` (its local shard, for a ``DTensor``) is updated in place, in its own dtype (fp32 math).
     """
     _normalize_(weight._local_tensor if isinstance(weight, DTensor) else weight, axis, weight, eps)
 
@@ -91,6 +100,9 @@ def _normalize_(local: torch.Tensor, axis: int, param: torch.Tensor, eps: float)
             all-reduced over those mesh dimensions, so every rank divides by the global norm.
         param: The (possibly DTensor) parameter whose placements define the sharding.
         eps: Added to the norm.
+
+    Returns:
+        None. ``local`` is overwritten with ``local / (||local||_axis + eps)`` (fp32 math, ``local``'s dtype).
     """
     sq = local.float().square().sum(dim=axis, keepdim=True)
     for group in _reduction_groups(param, axis):
@@ -105,7 +117,16 @@ def _normalize_(local: torch.Tensor, axis: int, param: torch.Tensor, eps: float)
 
 
 def _reduction_groups(param: torch.Tensor, axis: int) -> list:
-    """Process groups across which ``axis`` is sharded (the sum of squares must be reduced over them)."""
+    """Process groups across which ``axis`` is sharded (the sum of squares must be reduced over them).
+
+    Args:
+        param: Parameter, a plain tensor or a ``DTensor``.
+        axis: Tensor dimension of ``param`` that is normalized.
+
+    Returns:
+        One process group per mesh dimension whose placement is ``Shard(axis)`` / ``_StridedShard(axis)``; empty for
+        a plain tensor or when ``axis`` is not sharded.
+    """
     if not isinstance(param, DTensor):
         return []
     return [
@@ -116,7 +137,15 @@ def _reduction_groups(param: torch.Tensor, axis: int) -> list:
 
 
 def _iter_optimizers(optimizer) -> list:
-    """Return the underlying optimizers (unwrapping Lightning and chained optimizers); empty for ``None``."""
+    """Return the underlying optimizers (unwrapping Lightning and chained optimizers).
+
+    Args:
+        optimizer: An optimizer, a wrapper with an ``optimizer`` attribute, a chained optimizer with
+            ``chained_optimizers``, or ``None``.
+
+    Returns:
+        The optimizers whose ``state`` may hold master copies; empty for ``None``.
+    """
     if optimizer is None:
         return []
     inner = getattr(optimizer, "optimizer", optimizer)  # Lightning wraps optimizers
@@ -124,11 +153,20 @@ def _iter_optimizers(optimizer) -> list:
 
 
 def _get_master(optimizer, param) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-    """Return ``(fp32_master, None)``, ``(None, int16_remainder)`` or ``(None, None)`` (local shards).
+    """Find the optimizer master copy of ``param``.
 
     Only low-precision parameters have a master copy that the optimizer updates: Transformer Engine's FusedAdam
     also creates ``master_param`` for fp32 parameters, but updates those parameters directly and leaves the copy
     stale, so fp32 parameters are their own master.
+
+    Args:
+        optimizer: The optimizer (or wrapper, see :func:`_iter_optimizers`), or ``None``.
+        param: The parameter (plain tensor or ``DTensor``) used as the optimizer-state key.
+
+    Returns:
+        ``(fp32_master, None)``, ``(None, int16_remainder)`` or ``(None, None)``. The tensors are the optimizer's own
+        state (local shards with the shape of ``param``'s local shard), returned without copying, so callers that
+        write them update the optimizer state.
     """
     if param.dtype == torch.float32:
         return None, None
@@ -150,7 +188,15 @@ def _get_master(optimizer, param) -> tuple[torch.Tensor | None, torch.Tensor | N
 
 
 def _combine_bf16_remainder(param: torch.Tensor, remainder: torch.Tensor) -> torch.Tensor:
-    """Rebuild the fp32 master from a bf16 local shard and its int16 remainder of the same shape; returns fp32."""
+    """Rebuild the fp32 master from a bf16 local shard and its int16 remainder.
+
+    Args:
+        param: bf16 local shard (any shape) holding the rounded top 16 bits of the master.
+        remainder: int16 tensor with the shape of ``param`` holding the low 16 bits.
+
+    Returns:
+        New fp32 tensor with the shape of ``param``, bit-exact with the optimizer's master.
+    """
     hi = param.view(torch.int16).to(torch.int32)
     rem = remainder.to(torch.int32)
     hi = hi - (rem < 0).to(torch.int32)  # undo the round-up applied when the master was split
@@ -158,7 +204,16 @@ def _combine_bf16_remainder(param: torch.Tensor, remainder: torch.Tensor) -> tor
 
 
 def _split_into_bf16_remainder(fp32: torch.Tensor, param: torch.Tensor, remainder: torch.Tensor) -> None:
-    """Write fp32 values into a bf16 local shard and its int16 remainder (same shapes), both in place."""
+    """Split fp32 values into a bf16 local shard and its int16 remainder, as TE's kernel does.
+
+    Args:
+        fp32: fp32 master values, any shape.
+        param: bf16 local shard with the shape of ``fp32``; overwritten in place with the rounded top 16 bits.
+        remainder: int16 tensor with the shape of ``fp32``; overwritten in place with the low 16 bits.
+
+    Returns:
+        None. ``param`` and ``remainder`` are updated in place.
+    """
     bits = fp32.view(torch.int32)
     lo = ((bits & 0xFFFF) ^ 0x8000) - 0x8000  # low half as a signed int16 value
     hi = (bits >> 16) + (lo < 0).to(torch.int32)  # round to nearest

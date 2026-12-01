@@ -60,6 +60,11 @@ class DoryConfig(PretrainedConfig):
     tie_word_embeddings: bool = False
 
     def __post_init__(self, **kwargs):
+        """Fill the released Dory defaults for unset ``layer_types``, ``rope_parameters`` and ``n_recurrent_layers``.
+
+        Args:
+            **kwargs: Forwarded to ``PretrainedConfig.__post_init__``.
+        """
         if self.layer_types is None:
             self.layer_types = [
                 "mlp" if i % 2 else ("full_attention" if i % 8 == 6 else "sliding_attention")
@@ -76,14 +81,24 @@ class DoryConfig(PretrainedConfig):
 
     # Transformers' generic validators know neither the "mlp" layer type nor per-layer-type RoPE.
     def validate_layer_type(self) -> None:
-        """Check that ``layer_types`` has one supported entry per block."""
+        """Check that ``layer_types`` has one supported entry per block.
+
+        Raises:
+            ValueError: If the length differs from ``num_hidden_layers`` or a type is not ``sliding_attention``,
+                ``full_attention`` or ``mlp``.
+        """
         if len(self.layer_types) != self.num_hidden_layers:
             raise ValueError("layer_types must have num_hidden_layers entries")
         if set(self.layer_types) - {"sliding_attention", "full_attention", "mlp"}:
             raise ValueError(f"Unsupported Dory layer types: {sorted(set(self.layer_types))}")
 
     def validate_rope(self) -> None:
-        """Check that every attention layer type has default RoPE with full rotary dimension."""
+        """Check that every attention layer type has default RoPE with full rotary dimension.
+
+        Raises:
+            ValueError: If an attention layer type lacks default RoPE with a positive ``rope_theta``, or its
+                ``partial_rotary_factor`` is not 1.
+        """
         for kind in set(self.layer_types) - {"mlp"}:
             rope = self.rope_parameters.get(kind)
             if rope is None or rope.get("rope_type", "default") != "default" or float(rope["rope_theta"]) <= 0:
@@ -92,7 +107,13 @@ class DoryConfig(PretrainedConfig):
                 raise ValueError("Dory implementation supports partial_rotary_factor=1.0 only")
 
     def validate_architecture(self) -> None:
-        """Check the block partition, the loop count, GQA and the fixed architecture choices."""
+        """Check the block partition, the loop count, GQA and the fixed architecture choices.
+
+        Raises:
+            ValueError: If the input / recurrent / output blocks do not partition ``num_hidden_layers``, there is no
+                recurrent loop, the query heads are not a multiple of the KV heads, or the activation, biases or
+                embedding tying differ from the released model.
+        """
         if self.n_input_layers + self.n_recurrent_layers + self.n_output_layers != self.num_hidden_layers:
             raise ValueError("n_input_layers + n_recurrent_layers + n_output_layers must equal num_hidden_layers")
         if self.n_recurrent_loops < 1:

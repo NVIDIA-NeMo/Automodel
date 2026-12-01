@@ -49,12 +49,30 @@ requires_two_gpus = pytest.mark.skipif(
 
 
 def _full(tensor: torch.Tensor) -> torch.Tensor:
+    """Gather a DTensor into a full plain tensor.
+
+    Args:
+        tensor: A ``DTensor`` (any placements) or a plain tensor.
+
+    Returns:
+        The full tensor (``full_tensor()``, a collective over the mesh), or ``tensor`` itself when it is plain.
+    """
     return tensor.full_tensor() if isinstance(tensor, DTensor) else tensor
 
 
 def _model_pair(config, backend, device, dtype):
     """A reference model and a copy to parallelize. The per-channel vectors are randomized, so a scale sharded out of
-    step with its projection rows changes the result."""
+    step with its projection rows changes the result.
+
+    Args:
+        config: Dory configuration.
+        backend: Kernel selection.
+        device: Device of both models.
+        dtype: Parameter dtype of both models.
+
+    Returns:
+        ``(reference, copy)``: two identical :class:`DoryForCausalLM` instances (seed 0).
+    """
     torch.manual_seed(0)
     reference = DoryForCausalLM(config, backend=backend)
     with torch.no_grad():
@@ -66,18 +84,44 @@ def _model_pair(config, backend, device, dtype):
 
 
 def _parallelize(model, world_size, param_dtype, **sizes):
+    """Parallelize ``model`` with Automodel's FSDP2 setup (no input casting, fp32 gradient reduction).
+
+    Args:
+        model: The model; parallelized in place.
+        world_size: Number of ranks.
+        param_dtype: FSDP2 compute dtype of the parameters.
+        **sizes: Parallelism sizes (``tp_size``, ``cp_size``, ...); the data-parallel size takes the rest.
+
+    Returns:
+        ``(model, device_mesh)``: the parallelized model and the full device mesh.
+    """
     policy = MixedPrecisionPolicy(param_dtype=param_dtype, reduce_dtype=torch.float32, cast_forward_inputs=False)
     setup = DistributedSetup.build(FSDP2Config(mp_policy=policy), ParallelismSizes(**sizes), world_size=world_size)
     return model.parallelizer.parallelize(model, setup.mesh_context), setup.mesh_context.device_mesh
 
 
 def _tp_placement(param):
+    """Placement of ``param`` on the tensor-parallel mesh dimension.
+
+    Args:
+        param: A parameter (``DTensor`` or plain tensor).
+
+    Returns:
+        The ``"tp"`` placement (e.g. ``Shard(0)``), or ``None`` for a plain tensor or a mesh without ``"tp"``.
+    """
     names = param.device_mesh.mesh_dim_names if isinstance(param, DTensor) else ()
     return param.placements[names.index("tp")] if "tp" in names else None
 
 
 def _assert_tensor_parallel_layout(model):
-    """Column-parallel rows and their scales on Shard(0), row-parallel weights on Shard(1), alphas replicated."""
+    """Column-parallel rows and their scales on Shard(0), row-parallel weights on Shard(1), alphas replicated.
+
+    Args:
+        model: The tensor-parallel model (parameters are read only).
+
+    Raises:
+        AssertionError: If a checked parameter has another tensor-parallel placement.
+    """
     expected = {
         "backbone.embeddings.weight": Shard(0),
         "lm_head.weight": Shard(0),
@@ -97,7 +141,16 @@ def _assert_tensor_parallel_layout(model):
 
 def _assert_projections_run_as_tensor_parallel_modules(reference, tp_mesh, device):
     """The plan keeps every projection a callable module: column-parallel ones return this rank's output columns,
-    row-parallel ones the full (all-reduced) output, as the fused forward computes them."""
+    row-parallel ones the full (all-reduced) output, as the fused forward computes them.
+
+    Args:
+        reference: The unparallelized model; a deep copy is parallelized (``reference`` is not modified).
+        tp_mesh: 1-D tensor-parallel mesh.
+        device: Device of the random ``[2, 5, hidden]`` / ``[2, 5, in_features]`` inputs.
+
+    Raises:
+        AssertionError: If a projection output differs from the matching slice of the reference.
+    """
     model = copy.deepcopy(reference)
     parallelize_module(model, tp_mesh, dory_tensor_parallel_plan(model))
     tp_size, tp_rank = tp_mesh.size(), tp_mesh.get_local_rank()
@@ -116,6 +169,19 @@ def _assert_projections_run_as_tensor_parallel_modules(reference, tp_mesh, devic
 
 
 def _tensor_parallel_worker(rank: int, world_size: int, rendezvous: str, device_type: str, tp_size: int) -> None:
+    """One rank of the TP (x FSDP2) parity test: three fp32 SGD steps against a single-device reference.
+
+    Args:
+        rank: Global rank.
+        world_size: Number of ranks (``tp_size`` times the data-parallel size).
+        rendezvous: ``init_method`` URL of the process group.
+        device_type: ``"cuda"`` (NCCL, Triton kernels) or ``"cpu"`` (gloo, PyTorch kernels).
+        tp_size: Tensor-parallel size.
+
+    Raises:
+        AssertionError: If the layout, logits ``[2, 12, vocab]`` (this data-parallel rank's rows), loss, gradients
+            or renormalized weights differ from the reference.
+    """
     if device_type == "cuda":
         torch.cuda.set_device(rank)
     dist.init_process_group(
@@ -206,6 +272,17 @@ def test_tensor_parallel_matches_single_device_gpu(tmp_path: Path) -> None:
 
 
 def _packed_batch(config, lengths, device):
+    """A packed (THD) batch of random documents.
+
+    Args:
+        config: Dory configuration (``vocab_size``).
+        lengths: Document lengths, packed in order.
+        device: Device of the batch tensors.
+
+    Returns:
+        ``(ids, batch, make_cp_batch_for_te)``: the packed token IDs ``[tokens]``, a factory of fresh batch dicts
+        (see the nested ``batch``) and Automodel's context-parallel batch sharder.
+    """
     from nemo_automodel.components.distributed.context_parallel.utils import make_cp_batch_for_te
 
     total = sum(lengths)
@@ -213,6 +290,12 @@ def _packed_batch(config, lengths, device):
     positions = torch.cat([torch.arange(n) for n in lengths])[None].to(device)
 
     def batch():
+        """Fresh copies of the packed batch tensors.
+
+        Returns:
+            ``input_ids`` / ``labels`` / ``position_ids`` ``[1, tokens]`` (positions restart at 0 for every document)
+            and ``seq_lens`` / ``seq_lens_padded`` ``[1, documents]``, all int64.
+        """
         return {
             "input_ids": ids.clone(),
             "labels": ids.clone(),
@@ -225,11 +308,34 @@ def _packed_batch(config, lengths, device):
 
 
 def _thd_logits(model, batch):
+    """Logits of a packed batch prepared by ``make_cp_batch_for_te``.
+
+    Args:
+        model: Dory model with Transformer Engine attention.
+        batch: Dict with ``input_ids`` / ``position_ids`` ``[1, tokens]`` (this rank's tokens under context
+            parallelism), ``cu_seqlens`` / ``cu_seqlens_padded`` and ``max_seqlen``.
+
+    Returns:
+        Logits ``[tokens, vocab]`` (a vocabulary-sharded DTensor under tensor parallelism).
+    """
     keys = ("input_ids", "position_ids", "cu_seqlens", "cu_seqlens_padded", "max_seqlen")
     return model(**{key: batch[key] for key in keys}, qkv_format="thd").logits.squeeze(0)
 
 
 def _packed_worker(rank: int, world_size: int, rendezvous: str, tp_size: int, cp_size: int) -> None:
+    """One rank of the packed TE-attention parity test under TP or CP (NCCL, bf16).
+
+    Args:
+        rank: Global rank (also the CUDA device).
+        world_size: Number of ranks.
+        rendezvous: ``init_method`` URL of the process group.
+        tp_size: Tensor-parallel size.
+        cp_size: Context-parallel size.
+
+    Raises:
+        AssertionError: If this rank's logits (its context-parallel token shard), the loss or the gradients differ
+            from the single-device reference beyond the bf16 tolerances.
+    """
     torch.cuda.set_device(rank)
     dist.init_process_group("nccl", init_method=rendezvous, rank=rank, world_size=world_size)
     try:
@@ -291,13 +397,31 @@ class _FakeMesh:
     """Device-mesh stand-in for the validation paths, which only read sizes and dimension names."""
 
     def __init__(self, **sizes: int):
+        """Record the mesh dimensions.
+
+        Args:
+            **sizes: Size per mesh dimension name.
+        """
         self.mesh_dim_names = tuple(sizes)
         self._sizes = sizes
 
     def __getitem__(self, name: str):
+        """Return a sub-mesh stand-in.
+
+        Args:
+            name: Mesh dimension name.
+
+        Returns:
+            An object whose ``size()`` is that dimension's size.
+        """
         return SimpleNamespace(size=lambda: self._sizes[name])
 
     def size(self) -> int:
+        """Return the tensor-parallel size (the mesh is used as the TP mesh).
+
+        Returns:
+            The ``"tp"`` size.
+        """
         return self._sizes["tp"]
 
 

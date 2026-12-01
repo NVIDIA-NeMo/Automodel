@@ -2426,11 +2426,27 @@ class TestRunTrainOptimStepSetsMoEScale:
         events = []
 
         class HookedModel(nn.Linear):
+            """Linear model that records the optional training hooks in ``events``."""
+
             def on_train_step_start(self, step, dp_group):
+                """Record the step-start hook.
+
+                Args:
+                    step: Training step passed by the recipe.
+                    dp_group: Data-parallel process group passed by the recipe.
+
+                Returns:
+                    The metrics ``{"num_loops": 3.0}``.
+                """
                 events.append(("step_start", step, dp_group))
                 return {"num_loops": 3.0}
 
             def on_optimizer_step(self, optimizer):
+                """Record the optimizer-step hook.
+
+                Args:
+                    optimizer: The optimizer that stepped.
+                """
                 events.append(("optimizer_step_hook", optimizer))
 
         optimizer = SimpleNamespace(
@@ -2440,6 +2456,19 @@ class TestRunTrainOptimStepSetsMoEScale:
         object.__setattr__(recipe, "optimizer", [optimizer])
 
         def forward_backward_step(idx, batch, *, loss_buffer, **kwargs):
+            """Stand-in for the recipe's forward/backward step that records the call.
+
+            Args:
+                idx: Micro-batch index.
+                batch: Micro-batch dict with ``input_ids`` and ``labels`` tensors of shape ``[1, 3]`` (int64); not
+                    modified.
+                loss_buffer: List of per-micro-batch scalar loss tensors; appended to in place with a 0-d fp32
+                    ``0.5``.
+                **kwargs: The recipe's other keyword arguments (``num_label_tokens``, ``num_batches``, ...); ignored.
+
+            Returns:
+                None.
+            """
             events.append("forward_backward")
             loss_buffer.append(torch.tensor(0.5))
 

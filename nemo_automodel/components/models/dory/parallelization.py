@@ -73,10 +73,27 @@ class _MixerTensorParallel(ParallelStyle):
     """
 
     def __init__(self, param_names: tuple[str, ...]):
+        """Record the scale parameters to shard.
+
+        Args:
+            param_names: Names of the mixer's per-channel scale parameters (1-D ``[q_size]`` or ``[intermediate]``).
+        """
         super().__init__()
         self.param_names = param_names
 
     def _apply(self, module: nn.Module, device_mesh: DeviceMesh) -> nn.Module:
+        """Shard the scales and switch ``module`` to its per-rank shard, in place.
+
+        Args:
+            module: A :class:`DoryAttention` or :class:`DoryMLP` mixer with full (unsharded) scale parameters.
+            device_mesh: 1-D tensor-parallel mesh; its size must divide the head counts (attention).
+
+        Returns:
+            ``module`` itself, mutated: each scale is replaced by a ``Shard(0)`` DTensor parameter (rank ``r`` owns
+            the ``r``-th contiguous block of channels, matching its column-parallel projection rows), ``tp_group`` is
+            set, and for attention ``num_heads`` / ``num_kv_heads`` / ``q_size`` / ``kv_size`` (and the TE attention
+            module's GQA groups) become per-rank values.
+        """
         for name in self.param_names:
             param = getattr(module, name)
             sharded = distribute_tensor(param, device_mesh, [Shard(0)], src_data_rank=self.src_data_rank)
@@ -97,7 +114,15 @@ class _MixerTensorParallel(ParallelStyle):
 
 
 def dory_tensor_parallel_plan(model: nn.Module) -> dict[str, ParallelStyle]:
-    """Tensor-parallel plan of a :class:`DoryForCausalLM` (see the module docstring), keyed by module path."""
+    """Tensor-parallel plan of a :class:`DoryForCausalLM` (see the module docstring).
+
+    Args:
+        model: The (unsharded) Dory model; only ``model.config.layer_types`` is read.
+
+    Returns:
+        Parallel styles keyed by module path (``backbone.embeddings``, every mixer and its projections, ``lm_head``),
+        for ``parallelize_module`` on the tensor-parallel mesh.
+    """
     plan: dict[str, ParallelStyle] = {"backbone.embeddings": VocabParallelEmbedding(input_layouts=Replicate())}
     for i, layer_type in enumerate(model.config.layer_types):
         mixer = f"backbone.layers.{i}.mixer"
@@ -114,7 +139,19 @@ def dory_tensor_parallel_plan(model: nn.Module) -> dict[str, ParallelStyle]:
 
 
 def _configure_context_parallel_attention(model: nn.Module, cp_mesh: DeviceMesh) -> None:
-    """Point every Transformer Engine attention module of the model at the context-parallel group."""
+    """Point every Transformer Engine attention module of the model at the context-parallel group.
+
+    Args:
+        model: The Dory model; modified in place (each attention mixer's ``te_attn`` context-parallel group and
+            communication type, and its ``cp_size``).
+        cp_mesh: 1-D context-parallel mesh.
+
+    Returns:
+        None.
+
+    Raises:
+        ValueError: If the model does not use Transformer Engine attention (``backend.attn='te'``).
+    """
     backbone = getattr(model, "backbone", None)
     if getattr(getattr(model, "backend", None), "attn", None) != "te" or backbone is None:
         raise ValueError(
@@ -138,9 +175,30 @@ class DoryModelParallelizer(ModelParallelizer):
     root-owned blocks."""
 
     def _use_full_layer_activation_checkpointing(self, model: nn.Module) -> bool:
+        """Opt into whole-block activation checkpointing (Dory blocks have no attention / MLP children to wrap).
+
+        Args:
+            model: The model being parallelized (unused).
+
+        Returns:
+            Always ``True``.
+        """
         return True
 
     def _validate_tp_mesh(self, model: nn.Module, tp_mesh: DeviceMesh) -> None:
+        """Check that Dory's tensor-parallel plan supports ``model`` on ``tp_mesh``.
+
+        Args:
+            model: The Dory model (its ``config`` and ``backend`` are read).
+            tp_mesh: Tensor-parallel mesh.
+
+        Returns:
+            None.
+
+        Raises:
+            ValueError: If the head counts are not divisible by the tensor-parallel size, or the backend uses
+                non-torch linears or TE quantization.
+        """
         tp_size = tp_mesh.size()
         config = model.config
         if config.num_attention_heads % tp_size or config.num_key_value_heads % tp_size:
@@ -153,7 +211,22 @@ class DoryModelParallelizer(ModelParallelizer):
             raise ValueError("Dory tensor parallelism requires backend.linear='torch' without te_fp8 / te_nvfp4.")
 
     def _apply(self, model: nn.Module, device_mesh: DeviceMesh, *args, **kwargs) -> nn.Module:
-        """Apply Dory's tensor- and context-parallel plans, then the shared AC / FSDP2 flow."""
+        """Apply Dory's tensor- and context-parallel plans, then the shared AC / FSDP2 flow.
+
+        Args:
+            model: The Dory model; parallelized in place.
+            device_mesh: Full device mesh with (at least) a tensor-parallel dimension and optionally ``cp``.
+            *args: Forwarded to :meth:`ModelParallelizer._apply`.
+            **kwargs: Forwarded to :meth:`ModelParallelizer._apply`; ``tp_shard_plan`` is set to
+                :func:`dory_tensor_parallel_plan` when the tensor-parallel size is above 1.
+
+        Returns:
+            The parallelized model (parameters become DTensors, sharded over the tensor-parallel and FSDP meshes).
+
+        Raises:
+            ValueError: For ``sequence_parallel=True`` or a custom ``tp_shard_plan`` under tensor parallelism, or
+                context parallelism without Transformer Engine attention.
+        """
         tp_mesh_name = kwargs.get("tp_mesh_name", "tp")
         if device_mesh[tp_mesh_name].size() > 1:
             if kwargs.get("sequence_parallel"):
@@ -177,6 +250,24 @@ class DoryModelParallelizer(ModelParallelizer):
         reshard_after_forward: bool | None = None,
         **kwargs,
     ) -> None:
+        """FSDP2-shard the blocks, keeping ``fsdp_root_layers`` in the root unit.
+
+        Without ``fsdp_root_layers`` (or under pipeline parallelism) this is the shared implementation.
+
+        Args:
+            module: The Dory model; its non-root blocks are wrapped with ``fully_shard`` in place.
+            mesh: FSDP (data-parallel) mesh.
+            mp_policy: FSDP2 mixed-precision policy.
+            offload_policy: FSDP2 offload policy.
+            enable_fsdp2_prefetch: Whether to set explicit forward / backward prefetching between the block units.
+            fsdp2_backward_prefetch_depth: Number of preceding block units prefetched in backward.
+            fsdp2_forward_prefetch_depth: Number of following block units prefetched in forward.
+            reshard_after_forward: Reshard policy of the block units; ``None`` reshards all but the last one.
+            **kwargs: Forwarded to the shared implementation.
+
+        Returns:
+            None. The root unit itself is created by the caller.
+        """
         backbone = getattr(module, "backbone", None)
         root_layers = frozenset(getattr(module, "fsdp_root_layers", None) or ())
         pp = "pp" in (mesh.mesh_dim_names or ()) and mesh["pp"].size() > 1

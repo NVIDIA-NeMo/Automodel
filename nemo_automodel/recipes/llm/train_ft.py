@@ -145,6 +145,12 @@ def _hook_owner(model_part: nn.Module) -> nn.Module:
     """The module that defines a model part's optional training hooks: the wrapped model under DDP.
 
     ``DistributedDataParallel`` does not expose its module's methods, while FSDP2 keeps the model's own class.
+
+    Args:
+        model_part: A model part as held by the recipe (possibly DDP-wrapped).
+
+    Returns:
+        ``model_part.module`` for a ``DistributedDataParallel`` wrapper, else ``model_part`` itself.
     """
     if isinstance(model_part, nn.parallel.DistributedDataParallel):
         return model_part.module
@@ -1749,6 +1755,10 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
 
         Models use it for per-step training state, e.g. a looped model drawing its number of loops. The
         returned metrics are logged with the step.
+
+        Returns:
+            The merged metric dicts returned by the hooks (``{}`` when no model part defines the hook). Each hook gets
+            the current step and the data-parallel process group without context parallelism.
         """
         metrics = {}
         for mp in self.model_parts:
@@ -1762,6 +1772,10 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
 
         Models use it to restore parameter constraints that the optimizer update breaks, e.g. nGPT models
         projecting their weights back onto the unit sphere.
+
+        Returns:
+            None. The hook is called once per (model part, optimizer) pair and may update parameters and optimizer
+            state in place.
         """
         for mp in self.model_parts:
             hook = getattr(_hook_owner(mp), "on_optimizer_step", None)

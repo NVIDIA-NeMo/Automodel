@@ -180,6 +180,14 @@ def scaled_swiglu(gu: torch.Tensor, scale_gate: torch.Tensor, scale_up: torch.Te
 
 
 def _use_triton(x: torch.Tensor) -> bool:
+    """Whether ``x`` takes the Triton path.
+
+    Args:
+        x: Input tensor of a public op (any shape and dtype).
+
+    Returns:
+        ``True`` if Triton is importable and ``x`` is a CUDA tensor; CPU tensors use the PyTorch expressions.
+    """
     return HAVE_TRITON and x.is_cuda
 
 
@@ -187,8 +195,14 @@ if HAVE_TRITON:
 
     @triton.jit
     def _swiglu_fwd(G, U, stride_g, stride_u, SG, SU, OUT, N, F: tl.constexpr, BLOCK: tl.constexpr):
-        # G / U: gate and up activations [rows, F] with row strides (two halves of one fused GEMM output, or two
-        # separate projections).
+        """``OUT = silu(sg * g) * (su * u)`` elementwise, fp32 math rounded to the output dtype where eager rounds.
+
+        One program per ``BLOCK`` elements of the flattened ``[rows, F]`` output. ``G`` / ``U``: gate and up
+        activations ``[rows, F]`` with unit column stride and row strides ``stride_g`` / ``stride_u`` (two halves of
+        one fused ``[rows, 2F]`` GEMM output, or two separate projections). ``SG`` / ``SU``: fp32 scales ``[F]``.
+        ``OUT``: contiguous ``[rows, F]`` in the activation dtype. ``N = rows * F``. Constexprs: ``F`` (intermediate
+        width) and ``BLOCK`` (elements per program).
+        """
         idx = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)  # int64: offsets exceed 2^31
         mask = idx < N
         row = idx // F
@@ -223,6 +237,15 @@ if HAVE_TRITON:
         NEED_SU: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
+        """Backward of :func:`_swiglu_fwd` for ``BLOCK`` elements of the flattened ``[rows, F]`` gradient.
+
+        ``DY``: contiguous incoming gradient ``[rows, F]`` (activation dtype). ``G`` / ``U`` / ``stride_g`` /
+        ``stride_u`` / ``SG`` / ``SU`` / ``N``: as in the forward. ``DG`` / ``DU``: gate and up gradients ``[rows, F]``
+        (activation dtype, unit column stride, row strides ``stride_dg`` / ``stride_du``; may be the two halves of one
+        fused ``[rows, 2F]`` gradient), written in full. ``PG`` / ``PU``: contiguous fp32 ``[rows, F]`` per-element
+        scale-gradient partials, written only when the constexpr ``NEED_SG`` / ``NEED_SU`` is set (otherwise any
+        unused pointer). ``F`` and ``BLOCK`` as in the forward.
+        """
         idx = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)  # int64: offsets exceed 2^31
         mask = idx < N
         row = idx // F
@@ -250,6 +273,13 @@ if HAVE_TRITON:
 
     @triton.jit
     def _gated_l2norm_fwd(X, G, S, Y, RNORM, stride_x, stride_g, D: tl.constexpr, eps, BLOCK_D: tl.constexpr):
+        """One row of ``Y = l2norm(x * sigmoid(g * s))``, rounded to the output dtype where the unfused path stores.
+
+        ``X``: attention output ``[rows, D]`` with row stride ``stride_x``; ``G``: gate logits ``[rows, D]`` with row
+        stride ``stride_g`` (unit column stride); ``S``: gate scale ``[D]`` in the gate dtype; ``Y``: output ``[rows,
+        D]`` with row stride ``stride_x``; ``RNORM``: fp32 ``[rows]`` reciprocal norms, saved for backward. ``eps`` is
+        added to the sum of squares. Constexprs: ``D`` (row length) and ``BLOCK_D`` (power of two ``>= D``).
+        """
         row = tl.program_id(0).to(tl.int64)  # int64: row * stride exceeds 2^31 at >130k tokens
         cols = tl.arange(0, BLOCK_D)
         mask = cols < D
@@ -279,6 +309,13 @@ if HAVE_TRITON:
         BLOCK_D: tl.constexpr,
         WRITE_PART: tl.constexpr,
     ):
+        """Backward of :func:`_gated_l2norm_fwd` for one row (forward recomputed from ``X``, ``G`` and ``RNORM``).
+
+        ``DY`` / ``DX``: incoming and input gradients ``[rows, D]`` with row stride ``stride_x``; ``X`` / ``G`` /
+        ``S`` / ``RNORM`` / ``stride_g``: as in the forward. ``DG``: contiguous gate gradient ``[rows, D]`` in the gate
+        dtype. ``PS``: contiguous ``[rows, D]`` per-element partials of the scale gradient in the gate dtype, written
+        only when the constexpr ``WRITE_PART`` is set. ``D`` / ``BLOCK_D`` as in the forward.
+        """
         row = tl.program_id(0).to(tl.int64)  # int64: row * stride exceeds 2^31 at >130k tokens
         cols = tl.arange(0, BLOCK_D)
         mask = cols < D
@@ -301,6 +338,12 @@ if HAVE_TRITON:
 
     @triton.jit
     def _l2norm_fwd(X, Y, RNORM, stride, D: tl.constexpr, eps, BLOCK_D: tl.constexpr):
+        """One row of ``Y = X / sqrt(sum(X^2) + eps)`` in fp32, stored in ``Y``'s dtype.
+
+        ``X`` / ``Y``: ``[rows, D]`` with the shared row stride ``stride`` (unit column stride); ``RNORM``: fp32
+        ``[rows]`` reciprocal norms, saved for backward. Constexprs: ``D`` (row length) and ``BLOCK_D`` (power of two
+        ``>= D``).
+        """
         row = tl.program_id(0).to(tl.int64)  # int64: row * stride exceeds 2^31 at >130k tokens
         cols = tl.arange(0, BLOCK_D)
         mask = cols < D
@@ -311,6 +354,11 @@ if HAVE_TRITON:
 
     @triton.jit
     def _l2norm_bwd(DY, Y, RNORM, DX, stride, D: tl.constexpr, BLOCK_D: tl.constexpr):
+        """One row of ``DX = (DY - Y * sum(DY * Y)) * RNORM`` (fp32 math, stored in ``DX``'s dtype).
+
+        ``DY`` / ``Y`` / ``DX``: ``[rows, D]`` with the shared row stride ``stride``; ``Y`` is the forward output and
+        ``RNORM`` the fp32 ``[rows]`` reciprocal norms of :func:`_l2norm_fwd`. ``D`` / ``BLOCK_D`` as in the forward.
+        """
         # d/dx (x * r) = r * (I - y y^T) with y = x * r
         row = tl.program_id(0).to(tl.int64)  # int64: row * stride exceeds 2^31 at >130k tokens
         cols = tl.arange(0, BLOCK_D)
@@ -323,6 +371,12 @@ if HAVE_TRITON:
 
     @triton.jit
     def _scaled_l2norm_fwd(X, SCALE, Y, RNORM, stride, num_scale_rows, D: tl.constexpr, eps, BLOCK_D: tl.constexpr):
+        """One row of ``Y = s^2 * X / sqrt(sum(X^2) + eps)`` in fp32, stored in ``Y``'s dtype.
+
+        ``X`` / ``Y``: ``[rows, D]`` with the shared row stride ``stride``; ``SCALE``: contiguous ``[num_scale_rows,
+        D]`` (e.g. ``[heads, head_dim]``), row ``r`` uses scale row ``r % num_scale_rows``; ``RNORM``: fp32 ``[rows]``
+        reciprocal norms, saved for backward. Constexprs: ``D`` and ``BLOCK_D`` (power of two ``>= D``).
+        """
         row = tl.program_id(0).to(tl.int64)  # int64: row * stride exceeds 2^31 at >130k tokens
         cols = tl.arange(0, BLOCK_D)
         mask = cols < D
@@ -346,6 +400,13 @@ if HAVE_TRITON:
         BLOCK_D: tl.constexpr,
         WRITE_PART: tl.constexpr,
     ):
+        """Backward of :func:`_scaled_l2norm_fwd` for one row.
+
+        ``DY`` / ``X`` / ``DX``: ``[rows, D]`` with the shared row stride ``stride``; ``SCALE`` / ``num_scale_rows`` /
+        ``RNORM``: as in the forward. ``DSCALE_PART``: contiguous fp32 ``[rows, D]`` per-row partials ``2 s dy n`` of
+        the scale gradient, written only when the constexpr ``WRITE_PART`` is set. ``D`` / ``BLOCK_D`` as in the
+        forward.
+        """
         # y = s^2 * n, n = x * r: dn = dy * s^2, dx = r * (dn - n (dn . n)), ds_partial = 2 s * dy * n
         row = tl.program_id(0).to(tl.int64)  # int64: row * stride exceeds 2^31 at >130k tokens
         cols = tl.arange(0, BLOCK_D)
@@ -363,6 +424,12 @@ if HAVE_TRITON:
 
     @triton.jit
     def _slerp_fwd(A, B, LR, Y, stride, D: tl.constexpr, eps, BLOCK_D: tl.constexpr):
+        """One row of the nGPT update ``Y = norm(norm(A) + LR * (norm(B) - norm(A)))`` in fp32.
+
+        ``A`` / ``B`` / ``Y``: ``[rows, D]`` with the shared row stride ``stride`` (``B`` already in ``A``'s dtype);
+        ``LR``: fp32 ``[D]`` step ``|alpha * alpha_scale|``. ``eps`` is added to every sum of squares. Constexprs:
+        ``D`` and ``BLOCK_D`` (power of two ``>= D``).
+        """
         row = tl.program_id(0).to(tl.int64)  # int64: row * stride exceeds 2^31 at >130k tokens
         cols = tl.arange(0, BLOCK_D)
         mask = cols < D
@@ -379,6 +446,13 @@ if HAVE_TRITON:
     def _slerp_bwd(
         DY, A, B, LR, DA, DB, DLR_PART, stride, D: tl.constexpr, eps, BLOCK_D: tl.constexpr, WRITE_PART: tl.constexpr
     ):
+        """Backward of :func:`_slerp_fwd` for one row.
+
+        ``DY`` / ``DA`` / ``DB``: incoming gradient and the gradients of ``A`` / ``B``, ``[rows, D]`` with the shared
+        row stride ``stride``; ``A`` / ``B`` / ``LR`` / ``eps``: as in the forward. ``DLR_PART``: contiguous fp32
+        ``[rows, D]`` per-row partials of the ``LR`` gradient, written only when the constexpr ``WRITE_PART`` is set.
+        ``D`` / ``BLOCK_D`` as in the forward.
+        """
         # Recompute the forward in fp32, then back-propagate through the three normalizations.
         row = tl.program_id(0).to(tl.int64)  # int64: row * stride exceeds 2^31 at >130k tokens
         cols = tl.arange(0, BLOCK_D)
@@ -410,7 +484,12 @@ class _L2Norm(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, eps: float) -> torch.Tensor:
-        """Normalize the last dimension of ``x`` (shape ``[..., D]``, any leading dimensions).
+        """Normalize the last dimension of ``x`` (fp32 math, ``x``'s dtype out).
+
+        Args:
+            ctx: Autograd context; saves the output (``[rows, D]``) and the fp32 ``[rows]`` reciprocal norms.
+            x: Tensor ``[..., D]`` with any leading dimensions (flattened into ``rows``); a plain local tensor.
+            eps: Added to the sum of squares.
 
         Returns:
             Tensor with the shape and dtype of ``x``; the gradient ``dx`` has the same shape.
@@ -427,6 +506,15 @@ class _L2Norm(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy):
+        """Gradient of :meth:`forward`.
+
+        Args:
+            ctx: Context holding the forward output ``y`` ``[rows, D]`` and the fp32 reciprocal norms ``[rows]``.
+            dy: Gradient of the output, shape of ``x`` (``[..., D]``); cast to ``x``'s dtype.
+
+        Returns:
+            ``(dx, None)``: ``dx`` with the shape of ``dy`` in ``x``'s dtype, and no gradient for ``eps``.
+        """
         y, rnorm = ctx.saved_tensors
         dy2 = dy.contiguous().view(y.shape).to(y.dtype)
         dx = torch.empty_like(y)
@@ -442,6 +530,8 @@ class _ScaledL2Norm(torch.autograd.Function):
         """``scale^2 * l2norm(x)`` over the last dimension.
 
         Args:
+            ctx: Autograd context; saves ``x`` as ``[rows, head_dim]``, ``scale`` as ``[heads, head_dim]`` and the fp32
+                ``[rows]`` reciprocal norms.
             x: Tensor of shape ``[..., heads, head_dim]``, with arbitrary leading dimensions (``heads`` local under
                 tensor parallelism).
             scale: Plain (local) tensor of shape ``[heads, head_dim]``, broadcast over the leading dimensions of ``x``.
@@ -466,6 +556,20 @@ class _ScaledL2Norm(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy):
+        """Gradients of :meth:`forward` with respect to ``x`` and ``scale``.
+
+        Args:
+            ctx: Context holding ``x`` as ``[rows, head_dim]`` (``rows`` = all leading dimensions of ``x`` flattened),
+                ``scale`` as ``[heads, head_dim]`` and the fp32 reciprocal norms ``[rows]``.
+            dy: Gradient of the output, shape of ``x`` (``[..., heads, head_dim]``); cast to ``x``'s dtype.
+
+        Returns:
+            ``(dx, dscale, None)``: ``dx`` with the shape of ``dy`` in ``x``'s dtype; ``dscale`` with the shape and
+            dtype of ``scale``, the fp32 per-element partials ``2 * scale * dy * l2norm(x)`` summed over all leading
+            dimensions of ``x`` (this rank's rows only: under tensor parallelism ``scale`` is the local head shard,
+            and data-parallel reduction is left to FSDP), or ``None`` when ``scale`` needs no gradient; no gradient for
+            ``eps``.
+        """
         x2, s2, rnorm = ctx.saved_tensors
         d = x2.shape[1]
         dy2 = dy.contiguous().view(-1, d).to(x2.dtype)
@@ -492,6 +596,8 @@ class _SlerpL2Norm(torch.autograd.Function):
         """nGPT residual update ``norm(norm(a) + |alpha * alpha_scale| * (norm(b) - norm(a)))``.
 
         Args:
+            ctx: Autograd context; saves ``a`` and ``b`` as ``[rows, D]`` (``b`` cast to ``a``'s dtype), ``alpha`` and
+                the fp32 step ``[D]`` (the backward recomputes the forward from them).
             a: Residual stream ``[..., D]`` (any leading dimensions).
             b: Mixer output with the shape of ``a`` (cast to ``a``'s dtype).
             alpha: Per-channel step ``[D]``, broadcast over the leading dimensions.
@@ -514,6 +620,19 @@ class _SlerpL2Norm(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy):
+        """Gradients of :meth:`forward` with respect to ``a``, ``b`` and ``alpha``.
+
+        Args:
+            ctx: Context holding ``a`` and ``b`` as ``[rows, D]`` (both in ``a``'s dtype), ``alpha`` and the fp32 step
+                ``lr = |alpha * alpha_scale|`` ``[D]``.
+            dy: Gradient of the output, shape of ``a`` (``[..., D]``); cast to ``a``'s dtype.
+
+        Returns:
+            ``(da, db, dalpha, None, None)``: ``da`` with the shape of ``dy`` in ``a``'s dtype; ``db`` with that shape
+            in ``b``'s original dtype; ``dalpha`` ``[D]`` in ``alpha``'s dtype (the fp32 per-row partials summed over
+            all leading dimensions, times ``sign(alpha * alpha_scale) * alpha_scale``) or ``None`` when ``alpha``
+            needs no gradient; no gradients for ``alpha_scale`` and ``eps``.
+        """
         a2, b2, alpha, lr = ctx.saved_tensors
         d = a2.shape[1]
         dy2 = dy.contiguous().view(-1, d).to(a2.dtype)
@@ -539,6 +658,8 @@ class _GatedL2Norm(torch.autograd.Function):
         """``l2norm(x * sigmoid(gate * scale))`` over the last dimension.
 
         Args:
+            ctx: Autograd context; saves ``x`` and ``gate`` as ``[rows, D]``, ``scale`` as ``[D]`` in the gate dtype and
+                the fp32 ``[rows]`` reciprocal norms.
             x: Attention output ``[..., D]`` (any leading dimensions).
             gate: Gate logits with the shape of ``x`` (may be a strided view of a fused projection output).
             scale: Per-channel scale ``[D]``, broadcast over the leading dimensions.
@@ -563,6 +684,19 @@ class _GatedL2Norm(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy):
+        """Gradients of :meth:`forward` with respect to ``x``, ``gate`` and ``scale``.
+
+        Args:
+            ctx: Context holding ``x`` and ``gate`` as ``[rows, D]``, ``scale`` as ``[D]`` (gate dtype) and the fp32
+                reciprocal norms ``[rows]``.
+            dy: Gradient of the output, shape of ``x`` (``[..., D]``); cast to ``x``'s dtype.
+
+        Returns:
+            ``(dx, dgate, dscale, None)``: ``dx`` with the shape of ``dy`` in ``x``'s dtype; ``dgate`` with ``gate``'s
+            shape and dtype (contiguous, also for a strided ``gate``); ``dscale`` with ``scale``'s shape, the
+            gate-dtype per-element products summed over the leading dimensions (as ATen sums the unfused path), or
+            ``None`` when ``scale`` needs no gradient; no gradient for ``eps``.
+        """
         x2, g2, s1, rnorm = ctx.saved_tensors
         d = x2.shape[1]
         dy2 = dy.contiguous().view(-1, d).to(x2.dtype)
@@ -588,6 +722,7 @@ class _ScaledSwiGLU(torch.autograd.Function):
         """``silu(gate * sg) * (up * su)`` of the fused projection output.
 
         Args:
+            ctx: Autograd context; saves ``gu`` as ``[rows, 2F]`` and both scales as fp32 ``[F]``.
             gu: ``[..., 2F]`` with the gate in the first ``F`` channels and up in the last ``F``.
             sg: Gate scale ``[F]``, broadcast over the leading dimensions.
             su: Up scale ``[F]``, broadcast over the leading dimensions.
@@ -606,6 +741,17 @@ class _ScaledSwiGLU(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy):
+        """Gradients of :meth:`forward` with respect to ``gu``, ``sg`` and ``su``.
+
+        Args:
+            ctx: Context holding ``gu`` as ``[rows, 2F]`` and the fp32 scales ``[F]``.
+            dy: Gradient of the output ``[..., F]`` in ``gu``'s dtype.
+
+        Returns:
+            ``(dgu, dsg, dsu)``: ``dgu`` ``[..., 2F]`` in ``gu``'s dtype (gate gradient in the first ``F`` channels);
+            ``dsg`` / ``dsu`` fp32 ``[F]`` (per-element partials summed over all leading dimensions; autograd casts
+            them to the scales' dtype), or ``None`` for a scale that needs no gradient.
+        """
         gu2, sg32, su32 = ctx.saved_tensors
         f = gu2.shape[-1] // 2
         dgu = torch.empty_like(gu2)
@@ -622,6 +768,8 @@ class _ScaledSwiGLUSplit(torch.autograd.Function):
         """``silu(g * sg) * (u * su)``.
 
         Args:
+            ctx: Autograd context; saves ``g`` and ``u`` as ``[rows, F]`` (unit last stride) and both scales as fp32
+                ``[F]``.
             g: Gate projection ``[..., F]``.
             u: Up projection with the shape of ``g``.
             sg: Gate scale ``[F]``, broadcast over the leading dimensions.
@@ -641,6 +789,17 @@ class _ScaledSwiGLUSplit(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy):
+        """Gradients of :meth:`forward` with respect to ``g``, ``u``, ``sg`` and ``su``.
+
+        Args:
+            ctx: Context holding ``g`` and ``u`` as ``[rows, F]`` and the fp32 scales ``[F]``.
+            dy: Gradient of the output, shape of ``g`` (``[..., F]``), in ``g``'s dtype.
+
+        Returns:
+            ``(dg, du, dsg, dsu)``: ``dg`` / ``du`` with the shape of ``g`` in ``g``'s / ``u``'s dtype (new contiguous
+            tensors); ``dsg`` / ``dsu`` fp32 ``[F]`` (per-element partials summed over all leading dimensions;
+            autograd casts them to the scales' dtype), or ``None`` for a scale that needs no gradient.
+        """
         g2, u2, sg32, su32 = ctx.saved_tensors
         dg = torch.empty(g2.shape, dtype=g2.dtype, device=g2.device)
         du = torch.empty(u2.shape, dtype=u2.dtype, device=u2.device)
@@ -649,14 +808,32 @@ class _ScaledSwiGLUSplit(torch.autograd.Function):
 
 
 def _rows(x: torch.Tensor, f: int) -> torch.Tensor:
-    """View ``x`` (shape ``[..., f]``) as ``[rows, f]`` with a unit last stride (copying only if needed)."""
+    """View ``x`` as ``[rows, f]`` with a unit last stride (copying only if needed).
+
+    Args:
+        x: Tensor ``[..., f]``, possibly a strided view (e.g. one half of a fused projection output).
+        f: Size of the last dimension.
+
+    Returns:
+        ``[rows, f]`` (``rows`` = the leading dimensions flattened), a view of ``x`` when possible; the row stride
+        may exceed ``f``. Same dtype as ``x``.
+    """
     x2 = x.reshape(-1, f)
     return x2 if x2.stride(-1) == 1 else x2.contiguous()
 
 
 def _swiglu_forward(g2: torch.Tensor, u2: torch.Tensor, sg32: torch.Tensor, su32: torch.Tensor) -> torch.Tensor:
-    """Launch the SwiGLU kernel on row-major ``[rows, F]`` gate/up views with fp32 ``[F]`` scales; returns
-    ``[rows, F]`` in ``g2``'s dtype."""
+    """Launch :func:`_swiglu_fwd` (no kernel launch for zero rows).
+
+    Args:
+        g2: Gate activations ``[rows, F]`` with unit last stride (any row stride).
+        u2: Up activations with the shape of ``g2`` (unit last stride, any row stride).
+        sg32: Contiguous fp32 gate scale ``[F]``.
+        su32: Contiguous fp32 up scale ``[F]``.
+
+    Returns:
+        New contiguous ``silu(sg32 * g2) * (su32 * u2)`` of shape ``[rows, F]`` in ``g2``'s dtype.
+    """
     out = torch.empty(g2.shape[0], g2.shape[1], dtype=g2.dtype, device=g2.device)
     n = out.numel()
     if n:
@@ -677,11 +854,23 @@ def _swiglu_backward(
     du: torch.Tensor,
     needs: tuple[bool, bool],
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-    """Write the ``[rows, F]`` gate/up gradients into ``dg``/``du`` in place (``dy`` reshapes to ``[rows, F]``).
+    """Launch :func:`_swiglu_bwd`, writing the gate/up gradients into ``dg`` / ``du`` in place.
+
+    Args:
+        dy: Gradient of the SwiGLU output, any shape with ``rows * F`` elements (reshaped to a contiguous
+            ``[rows, F]``), in the activation dtype.
+        g2: Forward gate activations ``[rows, F]`` (unit last stride, any row stride).
+        u2: Forward up activations with the shape of ``g2``.
+        sg32: Contiguous fp32 gate scale ``[F]``.
+        su32: Contiguous fp32 up scale ``[F]``.
+        dg: Preallocated gate gradient ``[rows, F]`` (unit last stride, any row stride, e.g. the first half of a fused
+            ``[rows, 2F]`` gradient); overwritten in place.
+        du: Preallocated up gradient, like ``dg``; overwritten in place.
+        needs: ``(need_sg, need_su)``: which scale gradients to compute.
 
     Returns:
-        ``(dsg, dsu)``: the fp32 ``[F]`` scale gradients cast to the scales' dtype, or ``None`` where ``needs`` is
-        false.
+        ``(dsg, dsu)``: fp32 ``[F]`` scale gradients (fp32 per-element partials summed over the rows), or ``None``
+        where ``needs`` is false.
     """
     f = g2.shape[1]
     need_sg, need_su = needs
@@ -723,11 +912,28 @@ if HAVE_TRITON:
     _LIB = "dory_ngpt"
 
     def _block(d: int) -> int:
+        """Column block of the row kernels.
+
+        Args:
+            d: Row length ``D``.
+
+        Returns:
+            The smallest power of two ``>= d`` (``BLOCK_D``).
+        """
         return triton.next_power_of_2(d)
 
     # l2norm ------------------------------------------------------------------------------------------------------
     @torch.library.custom_op(f"{_LIB}::l2norm_fwd", mutates_args=())
     def _op_l2norm_fwd(x2: torch.Tensor, eps: float) -> tuple[torch.Tensor, torch.Tensor]:
+        """Custom-op forward of :func:`l2norm`.
+
+        Args:
+            x2: Contiguous ``[rows, D]`` (a plain local tensor).
+            eps: Added to the sum of squares.
+
+        Returns:
+            ``(y, rnorm)``: new ``[rows, D]`` output in ``x2``'s dtype and the fp32 ``[rows]`` reciprocal norms.
+        """
         n, d = x2.shape
         y = torch.empty_like(x2)
         rnorm = torch.empty(n, dtype=torch.float32, device=x2.device)
@@ -737,10 +943,29 @@ if HAVE_TRITON:
 
     @_op_l2norm_fwd.register_fake
     def _(x2, eps):
+        """Fake (meta) implementation for tracing.
+
+        Args:
+            x2: Fake ``[rows, D]`` input.
+            eps: Unused.
+
+        Returns:
+            Empty ``([rows, D] like x2, fp32 [rows])``, the real op's output metadata.
+        """
         return torch.empty_like(x2), x2.new_empty(x2.shape[0], dtype=torch.float32)
 
     @torch.library.custom_op(f"{_LIB}::l2norm_bwd", mutates_args=())
     def _op_l2norm_bwd(dy2: torch.Tensor, y: torch.Tensor, rnorm: torch.Tensor) -> torch.Tensor:
+        """Custom-op backward of :func:`l2norm`.
+
+        Args:
+            dy2: Contiguous incoming gradient ``[rows, D]`` in ``y``'s dtype.
+            y: Forward output ``[rows, D]``.
+            rnorm: fp32 ``[rows]`` reciprocal norms from the forward.
+
+        Returns:
+            New ``dx`` ``[rows, D]`` in ``y``'s dtype.
+        """
         dx = torch.empty_like(y)
         if y.shape[0]:
             _l2norm_bwd[(y.shape[0],)](dy2, y, rnorm, dx, y.stride(0), y.shape[1], BLOCK_D=_block(y.shape[1]))
@@ -748,12 +973,42 @@ if HAVE_TRITON:
 
     @_op_l2norm_bwd.register_fake
     def _(dy2, y, rnorm):
+        """Fake (meta) implementation for tracing.
+
+        Args:
+            dy2: Fake incoming gradient ``[rows, D]``.
+            y: Fake forward output ``[rows, D]``.
+            rnorm: Fake ``[rows]`` reciprocal norms.
+
+        Returns:
+            Empty ``[rows, D]`` like ``y``.
+        """
         return torch.empty_like(y)
 
     def _l2norm_setup(ctx, inputs, output):
+        """Autograd setup of :func:`_op_l2norm_fwd`: save the output and the reciprocal norms on ``ctx``.
+
+        Args:
+            ctx: Autograd context.
+            inputs: ``(x2, eps)`` of the forward call.
+            output: ``(y, rnorm)``: ``[rows, D]`` output and fp32 ``[rows]`` reciprocal norms.
+
+        Returns:
+            None. The tensors are saved on ``ctx`` (no copies).
+        """
         ctx.save_for_backward(output[0], output[1])
 
     def _l2norm_backward(ctx, dy, _drnorm):
+        """Autograd backward of :func:`_op_l2norm_fwd`.
+
+        Args:
+            ctx: Context holding ``y`` ``[rows, D]`` and the fp32 ``rnorm`` ``[rows]``.
+            dy: Gradient of ``y``, ``[rows, D]``; made contiguous and cast to ``y``'s dtype.
+            _drnorm: Gradient of ``rnorm``; ignored (the reciprocal norms are a saved intermediate).
+
+        Returns:
+            ``(dx, None)``: ``dx`` ``[rows, D]`` in ``y``'s dtype, and no gradient for ``eps``.
+        """
         y, rnorm = ctx.saved_tensors
         return _op_l2norm_bwd(dy.contiguous().to(y.dtype), y, rnorm), None
 
@@ -762,6 +1017,17 @@ if HAVE_TRITON:
     # scaled l2norm -----------------------------------------------------------------------------------------------
     @torch.library.custom_op(f"{_LIB}::scaled_l2norm_fwd", mutates_args=())
     def _op_scaled_l2norm_fwd(x2: torch.Tensor, s2: torch.Tensor, eps: float) -> tuple[torch.Tensor, torch.Tensor]:
+        """Custom-op forward of :func:`scaled_l2norm`.
+
+        Args:
+            x2: Contiguous ``[rows, D]``; ``rows`` is a multiple of ``num_scale_rows`` (e.g. ``tokens * heads``).
+            s2: Contiguous scale ``[num_scale_rows, D]`` (e.g. ``[heads, head_dim]``, local heads under TP); row ``r``
+                of ``x2`` uses scale row ``r % num_scale_rows``.
+            eps: Added to the sum of squares.
+
+        Returns:
+            ``(y, rnorm)``: new ``[rows, D]`` output in ``x2``'s dtype and the fp32 ``[rows]`` reciprocal norms.
+        """
         n, d = x2.shape
         y = torch.empty_like(x2)
         rnorm = torch.empty(n, dtype=torch.float32, device=x2.device)
@@ -771,12 +1037,36 @@ if HAVE_TRITON:
 
     @_op_scaled_l2norm_fwd.register_fake
     def _(x2, s2, eps):
+        """Fake (meta) implementation for tracing.
+
+        Args:
+            x2: Fake ``[rows, D]`` input.
+            s2: Fake ``[num_scale_rows, D]`` scale.
+            eps: Unused.
+
+        Returns:
+            Empty ``([rows, D] like x2, fp32 [rows])``, the real op's output metadata.
+        """
         return torch.empty_like(x2), x2.new_empty(x2.shape[0], dtype=torch.float32)
 
     @torch.library.custom_op(f"{_LIB}::scaled_l2norm_bwd", mutates_args=())
     def _op_scaled_l2norm_bwd(
         dy2: torch.Tensor, x2: torch.Tensor, s2: torch.Tensor, rnorm: torch.Tensor, need_scale: bool
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Custom-op backward of :func:`scaled_l2norm`.
+
+        Args:
+            dy2: Contiguous incoming gradient ``[rows, D]`` in ``x2``'s dtype.
+            x2: Forward input ``[rows, D]``.
+            s2: Forward scale ``[num_scale_rows, D]``.
+            rnorm: fp32 ``[rows]`` reciprocal norms from the forward.
+            need_scale: Whether to compute the scale gradient.
+
+        Returns:
+            ``(dx, dscale)``: ``dx`` ``[rows, D]`` in ``x2``'s dtype; ``dscale`` ``[num_scale_rows, D]`` in ``s2``'s
+            dtype, the fp32 partials summed over the rows sharing each scale row, or zeros when ``need_scale`` is
+            false (a custom op cannot return ``None``).
+        """
         n, d = x2.shape
         dx = torch.empty_like(x2)
         part = torch.empty(x2.shape, dtype=torch.float32, device=x2.device) if need_scale else dx
@@ -789,13 +1079,46 @@ if HAVE_TRITON:
 
     @_op_scaled_l2norm_bwd.register_fake
     def _(dy2, x2, s2, rnorm, need_scale):
+        """Fake (meta) implementation for tracing.
+
+        Args:
+            dy2: Fake incoming gradient ``[rows, D]``.
+            x2: Fake forward input ``[rows, D]``.
+            s2: Fake scale ``[num_scale_rows, D]``.
+            rnorm: Fake ``[rows]`` reciprocal norms.
+            need_scale: Unused.
+
+        Returns:
+            Empty ``(like x2, like s2)``.
+        """
         return torch.empty_like(x2), torch.empty_like(s2)
 
     def _scaled_l2norm_setup(ctx, inputs, output):
+        """Autograd setup of :func:`_op_scaled_l2norm_fwd`: save ``x2``, ``s2`` and the reciprocal norms on ``ctx``.
+
+        Args:
+            ctx: Autograd context.
+            inputs: ``(x2, s2, eps)`` of the forward call.
+            output: ``(y, rnorm)``: ``[rows, D]`` output and fp32 ``[rows]`` reciprocal norms.
+
+        Returns:
+            None. The tensors are saved on ``ctx`` (no copies).
+        """
         x2, s2, _ = inputs
         ctx.save_for_backward(x2, s2, output[1])
 
     def _scaled_l2norm_backward(ctx, dy, _drnorm):
+        """Autograd backward of :func:`_op_scaled_l2norm_fwd`.
+
+        Args:
+            ctx: Context holding ``x2`` ``[rows, D]``, ``s2`` ``[num_scale_rows, D]`` and the fp32 ``rnorm`` ``[rows]``.
+            dy: Gradient of ``y``, ``[rows, D]``; made contiguous and cast to ``x2``'s dtype.
+            _drnorm: Gradient of ``rnorm``; ignored.
+
+        Returns:
+            ``(dx, dscale, None)``: ``dx`` ``[rows, D]`` in ``x2``'s dtype; ``dscale`` ``[num_scale_rows, D]`` in
+            ``s2``'s dtype, or ``None`` when ``s2`` needs no gradient; no gradient for ``eps``.
+        """
         x2, s2, rnorm = ctx.saved_tensors
         need_scale = ctx.needs_input_grad[1]
         dx, dscale = _op_scaled_l2norm_bwd(dy.contiguous().to(x2.dtype), x2, s2, rnorm, need_scale)
@@ -806,6 +1129,17 @@ if HAVE_TRITON:
     # slerp -------------------------------------------------------------------------------------------------------
     @torch.library.custom_op(f"{_LIB}::slerp_fwd", mutates_args=())
     def _op_slerp_fwd(a2: torch.Tensor, b2: torch.Tensor, lr: torch.Tensor, eps: float) -> torch.Tensor:
+        """Custom-op forward of :func:`slerp_l2norm`.
+
+        Args:
+            a2: Contiguous residual stream ``[rows, D]``.
+            b2: Contiguous block output ``[rows, D]`` in ``a2``'s dtype.
+            lr: Contiguous fp32 step ``|alpha * alpha_scale|`` ``[D]``.
+            eps: Added to the sums of squares.
+
+        Returns:
+            New ``[rows, D]`` output in ``a2``'s dtype.
+        """
         y = torch.empty_like(a2)
         if a2.shape[0]:
             _slerp_fwd[(a2.shape[0],)](a2, b2, lr, y, a2.stride(0), a2.shape[1], eps, BLOCK_D=_block(a2.shape[1]))
@@ -813,12 +1147,37 @@ if HAVE_TRITON:
 
     @_op_slerp_fwd.register_fake
     def _(a2, b2, lr, eps):
+        """Fake (meta) implementation for tracing.
+
+        Args:
+            a2: Fake ``[rows, D]`` residual stream.
+            b2: Fake ``[rows, D]`` block output.
+            lr: Fake ``[D]`` step.
+            eps: Unused.
+
+        Returns:
+            Empty ``[rows, D]`` like ``a2``.
+        """
         return torch.empty_like(a2)
 
     @torch.library.custom_op(f"{_LIB}::slerp_bwd", mutates_args=())
     def _op_slerp_bwd(
         dy2: torch.Tensor, a2: torch.Tensor, b2: torch.Tensor, lr: torch.Tensor, eps: float, need_lr: bool
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Custom-op backward of :func:`slerp_l2norm` (recomputes the forward).
+
+        Args:
+            dy2: Contiguous incoming gradient ``[rows, D]`` in ``a2``'s dtype.
+            a2: Forward residual stream ``[rows, D]``.
+            b2: Forward block output ``[rows, D]``.
+            lr: fp32 step ``[D]``.
+            eps: Added to the sums of squares, as in the forward.
+            need_lr: Whether to compute the step gradient.
+
+        Returns:
+            ``(da, db, dlr)``: ``da`` / ``db`` ``[rows, D]`` in ``a2``'s / ``b2``'s dtype; ``dlr`` fp32 ``[D]`` (the
+            per-row partials summed over the rows), or zeros when ``need_lr`` is false.
+        """
         d = a2.shape[1]
         da, db = torch.empty_like(a2), torch.empty_like(b2)
         part = torch.empty(a2.shape, dtype=torch.float32, device=a2.device) if need_lr else da
@@ -831,14 +1190,47 @@ if HAVE_TRITON:
 
     @_op_slerp_bwd.register_fake
     def _(dy2, a2, b2, lr, eps, need_lr):
+        """Fake (meta) implementation for tracing.
+
+        Args:
+            dy2: Fake incoming gradient ``[rows, D]``.
+            a2: Fake residual stream ``[rows, D]``.
+            b2: Fake block output ``[rows, D]``.
+            lr: Fake ``[D]`` step.
+            eps: Unused.
+            need_lr: Unused.
+
+        Returns:
+            Empty ``(like a2, like b2, like lr)``.
+        """
         return torch.empty_like(a2), torch.empty_like(b2), torch.empty_like(lr)
 
     def _slerp_setup(ctx, inputs, output):
+        """Autograd setup of :func:`_op_slerp_fwd`: save the inputs and ``eps`` on ``ctx`` (backward recomputes).
+
+        Args:
+            ctx: Autograd context.
+            inputs: ``(a2, b2, lr, eps)`` of the forward call.
+            output: The ``[rows, D]`` output (not saved).
+
+        Returns:
+            None. The tensors are saved on ``ctx`` (no copies).
+        """
         a2, b2, lr, eps = inputs
         ctx.save_for_backward(a2, b2, lr)
         ctx.eps = eps
 
     def _slerp_backward(ctx, dy):
+        """Autograd backward of :func:`_op_slerp_fwd`.
+
+        Args:
+            ctx: Context holding ``a2`` / ``b2`` ``[rows, D]``, the fp32 ``lr`` ``[D]`` and ``eps``.
+            dy: Gradient of the output, ``[rows, D]``; made contiguous and cast to ``a2``'s dtype.
+
+        Returns:
+            ``(da, db, dlr, None)``: ``da`` / ``db`` ``[rows, D]``; ``dlr`` fp32 ``[D]`` or ``None`` when ``lr`` needs
+            no gradient (autograd carries it on to ``alpha``); no gradient for ``eps``.
+        """
         a2, b2, lr = ctx.saved_tensors
         need_lr = ctx.needs_input_grad[2]
         da, db, dlr = _op_slerp_bwd(dy.contiguous().to(a2.dtype), a2, b2, lr, ctx.eps, need_lr)
@@ -851,6 +1243,17 @@ if HAVE_TRITON:
     def _op_gated_fwd(
         x2: torch.Tensor, g2: torch.Tensor, s1: torch.Tensor, eps: float
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Custom-op forward of :func:`gated_l2norm`.
+
+        Args:
+            x2: Contiguous attention output ``[rows, D]``.
+            g2: Gate logits ``[rows, D]`` with unit last stride.
+            s1: Contiguous gate scale ``[D]`` in ``g2``'s dtype.
+            eps: Added to the sum of squares.
+
+        Returns:
+            ``(y, rnorm)``: new ``[rows, D]`` output in ``x2``'s dtype and the fp32 ``[rows]`` reciprocal norms.
+        """
         n, d = x2.shape
         y = torch.empty_like(x2)
         rnorm = torch.empty(n, dtype=torch.float32, device=x2.device)
@@ -860,12 +1263,38 @@ if HAVE_TRITON:
 
     @_op_gated_fwd.register_fake
     def _(x2, g2, s1, eps):
+        """Fake (meta) implementation for tracing.
+
+        Args:
+            x2: Fake ``[rows, D]`` attention output.
+            g2: Fake ``[rows, D]`` gate logits.
+            s1: Fake ``[D]`` scale.
+            eps: Unused.
+
+        Returns:
+            Empty ``([rows, D] like x2, fp32 [rows])``, the real op's output metadata.
+        """
         return torch.empty_like(x2), x2.new_empty(x2.shape[0], dtype=torch.float32)
 
     @torch.library.custom_op(f"{_LIB}::gated_l2norm_bwd", mutates_args=())
     def _op_gated_bwd(
         dy2: torch.Tensor, x2: torch.Tensor, g2: torch.Tensor, s1: torch.Tensor, rnorm: torch.Tensor, need_scale: bool
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Custom-op backward of :func:`gated_l2norm`.
+
+        Args:
+            dy2: Contiguous incoming gradient ``[rows, D]`` in ``x2``'s dtype.
+            x2: Forward attention output ``[rows, D]``.
+            g2: Forward gate logits ``[rows, D]`` (unit last stride).
+            s1: Gate scale ``[D]`` in ``g2``'s dtype.
+            rnorm: fp32 ``[rows]`` reciprocal norms from the forward.
+            need_scale: Whether to compute the scale gradient.
+
+        Returns:
+            ``(dx, dg, ds)``: ``dx`` ``[rows, D]`` in ``x2``'s dtype; ``dg`` contiguous ``[rows, D]`` in ``g2``'s dtype;
+            ``ds`` ``[D]`` in ``g2``'s dtype (the gate-dtype per-element products summed over the rows), or zeros
+            when ``need_scale`` is false.
+        """
         n, d = x2.shape
         dx = torch.empty_like(x2)
         dg = torch.empty(g2.shape, dtype=g2.dtype, device=x2.device)
@@ -891,13 +1320,47 @@ if HAVE_TRITON:
 
     @_op_gated_bwd.register_fake
     def _(dy2, x2, g2, s1, rnorm, need_scale):
+        """Fake (meta) implementation for tracing.
+
+        Args:
+            dy2: Fake incoming gradient ``[rows, D]``.
+            x2: Fake attention output ``[rows, D]``.
+            g2: Fake gate logits ``[rows, D]``.
+            s1: Fake ``[D]`` scale.
+            rnorm: Fake ``[rows]`` reciprocal norms.
+            need_scale: Unused.
+
+        Returns:
+            Empty ``(like x2, contiguous like g2, like s1)``.
+        """
         return torch.empty_like(x2), torch.empty(g2.shape, dtype=g2.dtype, device=g2.device), torch.empty_like(s1)
 
     def _gated_setup(ctx, inputs, output):
+        """Autograd setup of :func:`_op_gated_fwd`: save ``x2``, ``g2``, ``s1`` and the reciprocal norms on ``ctx``.
+
+        Args:
+            ctx: Autograd context.
+            inputs: ``(x2, g2, s1, eps)`` of the forward call.
+            output: ``(y, rnorm)``: ``[rows, D]`` output and fp32 ``[rows]`` reciprocal norms.
+
+        Returns:
+            None. The tensors are saved on ``ctx`` (no copies).
+        """
         x2, g2, s1, _ = inputs
         ctx.save_for_backward(x2, g2, s1, output[1])
 
     def _gated_backward(ctx, dy, _drnorm):
+        """Autograd backward of :func:`_op_gated_fwd`.
+
+        Args:
+            ctx: Context holding ``x2`` / ``g2`` ``[rows, D]``, ``s1`` ``[D]`` and the fp32 ``rnorm`` ``[rows]``.
+            dy: Gradient of ``y``, ``[rows, D]``; made contiguous and cast to ``x2``'s dtype.
+            _drnorm: Gradient of ``rnorm``; ignored.
+
+        Returns:
+            ``(dx, dg, ds, None)``: ``dx`` / ``dg`` ``[rows, D]``; ``ds`` ``[D]`` or ``None`` when ``s1`` needs no
+            gradient; no gradient for ``eps``.
+        """
         x2, g2, s1, rnorm = ctx.saved_tensors
         need_scale = ctx.needs_input_grad[2]
         dx, dg, ds = _op_gated_bwd(dy.contiguous().to(x2.dtype), x2, g2, s1, rnorm, need_scale)
@@ -908,10 +1371,32 @@ if HAVE_TRITON:
     # scaled SwiGLU (separate gate / up rows) --------------------------------------------------------------------
     @torch.library.custom_op(f"{_LIB}::swiglu_fwd", mutates_args=())
     def _op_swiglu_fwd(g2: torch.Tensor, u2: torch.Tensor, sg32: torch.Tensor, su32: torch.Tensor) -> torch.Tensor:
+        """Custom-op forward of :func:`scaled_swiglu` / :func:`scaled_swiglu_split`.
+
+        Args:
+            g2: Gate activations ``[rows, F]`` with unit last stride (any row stride, e.g. half of a fused output).
+            u2: Up activations with the shape of ``g2`` (unit last stride).
+            sg32: Contiguous fp32 gate scale ``[F]``.
+            su32: Contiguous fp32 up scale ``[F]``.
+
+        Returns:
+            New contiguous ``[rows, F]`` in ``g2``'s dtype.
+        """
         return _swiglu_forward(g2, u2, sg32, su32)
 
     @_op_swiglu_fwd.register_fake
     def _(g2, u2, sg32, su32):
+        """Fake (meta) implementation for tracing.
+
+        Args:
+            g2: Fake ``[rows, F]`` gate activations.
+            u2: Fake ``[rows, F]`` up activations.
+            sg32: Fake ``[F]`` gate scale.
+            su32: Fake ``[F]`` up scale.
+
+        Returns:
+            Empty contiguous ``[rows, F]`` in ``g2``'s dtype.
+        """
         return torch.empty(g2.shape, dtype=g2.dtype, device=g2.device)
 
     @torch.library.custom_op(f"{_LIB}::swiglu_bwd", mutates_args=())
@@ -924,6 +1409,21 @@ if HAVE_TRITON:
         need_sg: bool,
         need_su: bool,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Custom-op backward of the scaled SwiGLU.
+
+        Args:
+            dy2: Incoming gradient ``[rows, F]`` in the activation dtype.
+            g2: Forward gate activations ``[rows, F]`` (unit last stride).
+            u2: Forward up activations ``[rows, F]`` (unit last stride).
+            sg32: fp32 gate scale ``[F]``.
+            su32: fp32 up scale ``[F]``.
+            need_sg: Whether to compute the gate-scale gradient.
+            need_su: Whether to compute the up-scale gradient.
+
+        Returns:
+            ``(dg, du, dsg, dsu)``: new contiguous ``[rows, F]`` gate / up gradients in ``g2``'s / ``u2``'s dtype, and
+            fp32 ``[F]`` scale gradients (zeros where not needed: a custom op cannot return ``None``).
+        """
         dg = torch.empty(g2.shape, dtype=g2.dtype, device=g2.device)
         du = torch.empty(u2.shape, dtype=u2.dtype, device=u2.device)
         dsg, dsu = _swiglu_backward(dy2, g2, u2, sg32, su32, dg, du, (need_sg, need_su))
@@ -931,6 +1431,20 @@ if HAVE_TRITON:
 
     @_op_swiglu_bwd.register_fake
     def _(dy2, g2, u2, sg32, su32, need_sg, need_su):
+        """Fake (meta) implementation for tracing.
+
+        Args:
+            dy2: Fake incoming gradient ``[rows, F]``.
+            g2: Fake gate activations ``[rows, F]``.
+            u2: Fake up activations ``[rows, F]``.
+            sg32: Fake ``[F]`` gate scale.
+            su32: Fake ``[F]`` up scale.
+            need_sg: Unused.
+            need_su: Unused.
+
+        Returns:
+            Empty ``(contiguous like g2, contiguous like u2, like sg32, like su32)``.
+        """
         return (
             torch.empty(g2.shape, dtype=g2.dtype, device=g2.device),
             torch.empty(u2.shape, dtype=u2.dtype, device=u2.device),
@@ -939,9 +1453,29 @@ if HAVE_TRITON:
         )
 
     def _swiglu_setup(ctx, inputs, output):
+        """Autograd setup of :func:`_op_swiglu_fwd`: save all four inputs on ``ctx`` (backward recomputes).
+
+        Args:
+            ctx: Autograd context.
+            inputs: ``(g2, u2, sg32, su32)`` of the forward call.
+            output: The ``[rows, F]`` output (not saved).
+
+        Returns:
+            None. The tensors are saved on ``ctx`` (no copies).
+        """
         ctx.save_for_backward(*inputs)
 
     def _swiglu_backward_op(ctx, dy):
+        """Autograd backward of :func:`_op_swiglu_fwd`.
+
+        Args:
+            ctx: Context holding ``g2`` / ``u2`` ``[rows, F]`` and the fp32 scales ``[F]``.
+            dy: Gradient of the output, ``[rows, F]``; made contiguous.
+
+        Returns:
+            ``(dg, du, dsg, dsu)``: ``[rows, F]`` gate / up gradients and fp32 ``[F]`` scale gradients, ``None`` for a
+            scale that needs no gradient.
+        """
         g2, u2, sg32, su32 = ctx.saved_tensors
         need_sg, need_su = ctx.needs_input_grad[2], ctx.needs_input_grad[3]
         dg, du, dsg, dsu = _op_swiglu_bwd(dy.contiguous(), g2, u2, sg32, su32, need_sg, need_su)
@@ -951,17 +1485,48 @@ if HAVE_TRITON:
 
 
 def _compiled_l2norm(x, eps):
+    """:func:`l2norm` under ``torch.compile`` (custom op on a ``[rows, D]`` view).
+
+    Args:
+        x: Tensor ``[..., D]``.
+        eps: Added to the sum of squares.
+
+    Returns:
+        Tensor with the shape and dtype of ``x``.
+    """
     x2 = x.contiguous().view(-1, x.shape[-1])
     return _op_l2norm_fwd(x2, eps)[0].view(x.shape)
 
 
 def _compiled_scaled_l2norm(x, scale, eps):
+    """:func:`scaled_l2norm` under ``torch.compile``.
+
+    Args:
+        x: Tensor ``[..., heads, head_dim]`` (``heads`` local under tensor parallelism).
+        scale: Plain local tensor ``[heads, head_dim]``, viewed as ``[heads, head_dim]`` rows of length ``D``.
+        eps: Added to the sum of squares.
+
+    Returns:
+        Tensor with the shape and dtype of ``x``.
+    """
     d = x.shape[-1]
     y = _op_scaled_l2norm_fwd(x.contiguous().view(-1, d), scale.contiguous().view(-1, d), eps)[0]
     return y.view(x.shape)
 
 
 def _compiled_slerp_l2norm(a, b, alpha, alpha_scale, eps):
+    """:func:`slerp_l2norm` under ``torch.compile``.
+
+    Args:
+        a: Residual stream ``[..., D]``.
+        b: Block output with the shape of ``a`` (cast to ``a``'s dtype).
+        alpha: Per-channel step ``[D]``; its gradient flows through the fp32 ``|alpha * alpha_scale|``.
+        alpha_scale: Fixed factor of ``alpha``.
+        eps: Added to the sums of squares.
+
+    Returns:
+        Tensor with the shape and dtype of ``a``.
+    """
     d = a.shape[-1]
     lr = (alpha.float() * alpha_scale).abs().contiguous()
     y = _op_slerp_fwd(a.contiguous().view(-1, d), b.contiguous().view(-1, d).to(a.dtype), lr, eps)
@@ -969,6 +1534,17 @@ def _compiled_slerp_l2norm(a, b, alpha, alpha_scale, eps):
 
 
 def _compiled_gated_l2norm(x, gate, scale, eps):
+    """:func:`gated_l2norm` under ``torch.compile``.
+
+    Args:
+        x: Attention output ``[..., D]``.
+        gate: Gate logits with the shape of ``x`` (copied to a contiguous ``[rows, D]``).
+        scale: Gate scale ``[D]``, cast to ``gate``'s dtype.
+        eps: Added to the sum of squares.
+
+    Returns:
+        Tensor with the shape and dtype of ``x``.
+    """
     d = x.shape[-1]
     s1 = scale.reshape(-1).to(gate.dtype).contiguous()
     y = _op_gated_fwd(x.contiguous().view(-1, d), gate.reshape(-1, d).contiguous(), s1, eps)[0]
@@ -976,12 +1552,33 @@ def _compiled_gated_l2norm(x, gate, scale, eps):
 
 
 def _compiled_scaled_swiglu_split(gate, up, scale_gate, scale_up):
+    """:func:`scaled_swiglu_split` under ``torch.compile``.
+
+    Args:
+        gate: Gate projection ``[..., F]``.
+        up: Up projection with the shape of ``gate``.
+        scale_gate: Gate scale ``[F]`` (used in fp32).
+        scale_up: Up scale ``[F]`` (used in fp32).
+
+    Returns:
+        Tensor with the shape and dtype of ``gate``.
+    """
     f = gate.shape[-1]
     out = _op_swiglu_fwd(_rows(gate, f), _rows(up, f), scale_gate.float().contiguous(), scale_up.float().contiguous())
     return out.reshape(gate.shape)
 
 
 def _compiled_scaled_swiglu(gu, scale_gate, scale_up):
+    """:func:`scaled_swiglu` under ``torch.compile``.
+
+    Args:
+        gu: Fused projection ``[..., 2F]`` (gate first, then up); the halves are passed as strided ``[rows, F]`` views.
+        scale_gate: Gate scale ``[F]`` (used in fp32).
+        scale_up: Up scale ``[F]`` (used in fp32).
+
+    Returns:
+        Tensor ``[..., F]`` in ``gu``'s dtype.
+    """
     f = gu.shape[-1] // 2
     gu2 = gu.reshape(-1, 2 * f)
     out = _op_swiglu_fwd(gu2[:, :f], gu2[:, f:], scale_gate.float().contiguous(), scale_up.float().contiguous())

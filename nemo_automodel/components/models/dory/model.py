@@ -95,7 +95,18 @@ NGPT_EPS = 1e-6
 
 
 def parse_layer_ids(spec: str | int | list | tuple) -> list[int]:
-    """Parse layer ids given as ``"16-55"``, ``"0,2,4-7"``, an int or a list of ints / such strings."""
+    """Parse layer ids given as ``"16-55"``, ``"0,2,4-7"``, an int or a list of ints / such strings.
+
+    Args:
+        spec: An int, a comma-separated string of ids and inclusive ``lo-hi`` ranges, or a list / tuple of ints and
+            such strings.
+
+    Returns:
+        The sorted, de-duplicated layer ids.
+
+    Raises:
+        ValueError: If a part is not an integer or a ``lo-hi`` range.
+    """
     if isinstance(spec, int):
         return [spec]
     if isinstance(spec, str):
@@ -129,6 +140,12 @@ class LoopSchedule:
     seed: int = 1234
 
     def __post_init__(self):
+        """Validate the fields.
+
+        Raises:
+            ValueError: If ``max_loops < 1``, ``one_loop_rank_fraction`` is outside ``[0, 1]`` or ``sampler`` is not
+                ``"torch"`` / ``"hash"``.
+        """
         if self.max_loops < 1:
             raise ValueError(f"loop_schedule.max_loops must be >= 1, got {self.max_loops}")
         if not 0.0 <= self.one_loop_rank_fraction <= 1.0:
@@ -140,7 +157,18 @@ class LoopSchedule:
 
     @classmethod
     def from_config(cls, spec: dict) -> LoopSchedule:
-        """Build a schedule from a dict with the field names as keys; unknown keys raise."""
+        """Build a schedule from a dict with the field names as keys.
+
+        Args:
+            spec: Mapping with any of ``max_loops``, ``one_loop_rank_fraction``, ``sampler`` and ``seed``; missing
+                keys take the field defaults.
+
+        Returns:
+            The validated schedule.
+
+        Raises:
+            ValueError: For unknown keys or invalid values.
+        """
         unknown = set(spec) - {"max_loops", "one_loop_rank_fraction", "sampler", "seed"}
         if unknown:
             raise ValueError(f"Unknown loop_schedule keys: {sorted(unknown)}")
@@ -152,14 +180,31 @@ class LoopSchedule:
         )
 
     def num_one_loop_ranks(self, dp_size: int) -> int:
-        """Number of data-parallel ranks that run a single loop at every step."""
+        """Number of data-parallel ranks that run a single loop at every step.
+
+        Args:
+            dp_size: Data-parallel world size.
+
+        Returns:
+            ``round(one_loop_rank_fraction * dp_size)``, at least 1 for the hash sampler when the fraction is
+            positive and ``dp_size > 1``.
+        """
         n_one = round(self.one_loop_rank_fraction * dp_size)
         if self.sampler == "hash" and self.one_loop_rank_fraction > 0 and dp_size > 1:
             n_one = max(1, n_one)
         return n_one
 
     def __call__(self, step: int, dp_rank: int = 0, dp_size: int = 1) -> int:
-        """Loop count of ``dp_rank`` at training step ``step``."""
+        """Loop count of ``dp_rank`` at training step ``step``.
+
+        Args:
+            step: Training step; the draw is a deterministic function of it (and of ``seed`` for ``"torch"``).
+            dp_rank: This rank's index in the data-parallel group.
+            dp_size: Data-parallel world size.
+
+        Returns:
+            The step's shared draw in ``[1, max_loops]``, or 1 if ``dp_rank`` is in this step's single-loop group.
+        """
         hashed = self.sampler == "hash"
         if hashed:
             val = int(hashlib.md5(str(step).encode()).hexdigest()[:8], 16) / 0x100000000
@@ -186,12 +231,31 @@ class LoopSchedule:
 
 
 def justnorm(x: torch.Tensor) -> torch.Tensor:
-    """L2-normalize the last dimension in fp32 and cast back to the input dtype."""
+    """L2-normalize the last dimension in fp32 and cast back to the input dtype.
+
+    Args:
+        x: Tensor ``[..., d]`` (e.g. ``[batch, sequence, hidden]`` or packed ``[tokens, hidden]``); a plain local
+            tensor whose last dimension is complete on this rank (see :func:`_tensor_parallel_l2norm` otherwise).
+
+    Returns:
+        New tensor with the shape and dtype of ``x``, ``x / sqrt(sum(x^2) + 1e-6)`` over the last dimension.
+    """
     return ngpt_kernels.l2norm(x, NGPT_EPS)
 
 
 def slerp_with_alpha(a: torch.Tensor, b: torch.Tensor, alpha: torch.Tensor, alpha_scale: float) -> torch.Tensor:
-    """nGPT residual update ``norm(norm(a) + |alpha * scale| * (norm(b) - norm(a)))``."""
+    """nGPT residual update ``norm(norm(a) + |alpha * scale| * (norm(b) - norm(a)))``.
+
+    Args:
+        a: Residual stream ``[batch, sequence, hidden]`` or packed ``[tokens, hidden]`` (any leading dimensions);
+            the hidden dimension is replicated across tensor-parallel ranks.
+        b: Mixer output with the shape of ``a`` (cast to ``a``'s dtype).
+        alpha: Learned per-channel step ``[hidden]`` (fp32 math), broadcast over the leading dimensions.
+        alpha_scale: Fixed factor of ``alpha``.
+
+    Returns:
+        New unit-norm tensor with the shape and dtype of ``a``.
+    """
     return ngpt_kernels.slerp_l2norm(a, b, alpha, alpha_scale, NGPT_EPS)
 
 
@@ -212,7 +276,15 @@ _apply_output_gate_compiled = torch.compile(_apply_output_gate_eager)
 
 
 def _apply_output_gate(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-    """:func:`_apply_output_gate_eager`, compiled on CUDA. Same shapes and dtypes."""
+    """:func:`_apply_output_gate_eager`, compiled on CUDA.
+
+    Args:
+        x: Attention output ``[..., q_size]`` (``q_size`` local under tensor parallelism).
+        gate: Scaled gate logits with the shape of ``x``.
+
+    Returns:
+        ``x * sigmoid(gate)`` (sigmoid in fp32) with the shape and dtype of ``x``.
+    """
     # The reference fuses this with torch.compile; Inductor's sigmoid differs from eager in
     # the last bit on rare elements, so compile it the same way on GPU.
     if x.is_cuda:
@@ -222,7 +294,15 @@ def _apply_output_gate(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
 
 @torch.compiler.disable
 def _te_linears(x: torch.Tensor, *linears: nn.Module) -> tuple[torch.Tensor, ...]:
-    """Transformer Engine (FP8) projections of ``x``; opaque to torch.compile (TE modules are not traceable)."""
+    """Transformer Engine (FP8) projections of ``x``; opaque to torch.compile (TE modules are not traceable).
+
+    Args:
+        x: Input activation ``[..., in_features]``, e.g. ``[batch, sequence, hidden]`` or packed ``[tokens, hidden]``.
+        *linears: Linear modules sharing the input ``x``.
+
+    Returns:
+        One output ``[..., out_features]`` per module, in order.
+    """
     return tuple(linear(x) for linear in linears)
 
 
@@ -231,17 +311,41 @@ class _WaitCollective(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: AsyncCollectiveTensor) -> torch.Tensor:
-        """Wait for ``x`` (any shape) and return the plain tensor of the same shape; the gradient passes through."""
+        """Wait for ``x`` and return the plain tensor it wraps.
+
+        Args:
+            ctx: Autograd context (unused).
+            x: ``AsyncCollectiveTensor`` of any shape, e.g. the output of a tensor-parallel module.
+
+        Returns:
+            The plain tensor with the shape and dtype of ``x``; the gradient passes through unchanged.
+        """
         return x.wait()
 
     @staticmethod
     def backward(ctx, grad: torch.Tensor) -> torch.Tensor:
+        """Identity backward.
+
+        Args:
+            ctx: Autograd context (unused).
+            grad: Gradient of the output, shape of ``x``.
+
+        Returns:
+            ``grad`` itself (no copy).
+        """
         return grad
 
 
 def _wait(x: torch.Tensor) -> torch.Tensor:
     """Materialize the output of a tensor-parallel module (an ``AsyncCollectiveTensor`` wrapping an in-flight
-    all-reduce): the Triton kernels read raw device pointers, which a tensor subclass does not carry."""
+    all-reduce): the Triton kernels read raw device pointers, which a tensor subclass does not carry.
+
+    Args:
+        x: Any tensor; ``AsyncCollectiveTensor`` outputs are waited for.
+
+    Returns:
+        A plain tensor with the shape and dtype of ``x`` (``x`` itself when it is not an ``AsyncCollectiveTensor``).
+    """
     return _WaitCollective.apply(x) if isinstance(x, AsyncCollectiveTensor) else x
 
 
@@ -273,25 +377,54 @@ def _fusable(*linears: nn.Module, tensor_parallel: bool = False) -> bool:
 
 def _project(linear: nn.Module, x: torch.Tensor) -> torch.Tensor:
     """``linear(x)``; Transformer Engine linears run outside torch.compile (their forward is not traceable and
-    guards on per-module attributes, which would recompile every block)."""
+    guards on per-module attributes, which would recompile every block).
+
+    Args:
+        linear: A projection module (``nn.Linear`` or a subclass, e.g. LoRA, possibly with tensor-parallel hooks;
+            or a Transformer Engine linear).
+        x: Input ``[..., in_features]``: replicated for column-parallel modules, this rank's input shard for
+            row-parallel ones.
+
+    Returns:
+        Plain tensor ``[..., out_features]``: this rank's output columns for column-parallel modules, the all-reduced
+        full output for row-parallel ones.
+    """
     if isinstance(linear, nn.Linear):
         return _wait(linear(x))
     return _te_linears(x, linear)[0]
 
 
 def _fp8_enabled() -> bool:
-    """Whether a Transformer Engine FP8 autocast is active (Automodel ``backend.te_fp8``)."""
+    """Whether a Transformer Engine FP8 autocast is active (Automodel ``backend.te_fp8``).
+
+    Returns:
+        ``True`` inside an enabled TE FP8 autocast; always ``False`` without Transformer Engine.
+    """
     return HAVE_TE and FP8GlobalStateManager.is_fp8_enabled()
 
 
 def _fp8_recipe():
-    """The active Transformer Engine FP8 recipe, or ``None``."""
+    """The active Transformer Engine FP8 recipe.
+
+    Returns:
+        The recipe of the enclosing TE FP8 autocast, or ``None`` outside one.
+    """
     if not _fp8_enabled():
         return None
     return FP8GlobalStateManager.get_fp8_recipe()
 
 
 def _make_linear(backend: BackendConfig | None, in_features: int, out_features: int) -> nn.Module:
+    """Create a bias-free projection.
+
+    Args:
+        backend: Kernel selection; ``backend.linear`` other than ``"torch"`` selects that implementation.
+        in_features: Input size.
+        out_features: Output size.
+
+    Returns:
+        A linear module with weight ``[out_features, in_features]`` in the default dtype.
+    """
     if backend is not None and backend.linear != "torch":
         return initialize_linear_module(
             backend.linear, in_features, out_features, bias=False, dtype=torch.get_default_dtype()
@@ -300,7 +433,14 @@ def _make_linear(backend: BackendConfig | None, in_features: int, out_features: 
 
 
 def _local(tensor: torch.Tensor) -> torch.Tensor:
-    """The rank-local shard of a tensor-parallel DTensor parameter; plain tensors are returned unchanged."""
+    """The rank-local shard of a tensor-parallel DTensor parameter; plain tensors are returned unchanged.
+
+    Args:
+        tensor: A plain tensor or a ``DTensor`` (e.g. ``Shard(0)`` per-channel scales or projection weights).
+
+    Returns:
+        The local shard (``to_local()``, sharing storage, gradients flow back to the DTensor), or ``tensor`` itself.
+    """
     return tensor.to_local() if isinstance(tensor, DTensor) else tensor
 
 
@@ -313,12 +453,31 @@ class _CopyToTensorParallelRegion(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, group: dist.ProcessGroup) -> torch.Tensor:
-        """Return a view of ``x`` (any shape, replicated over ``group``); its gradient is all-reduced over ``group``."""
+        """Return a view of ``x``; its gradient is all-reduced over ``group``.
+
+        Args:
+            ctx: Autograd context; records ``group``.
+            x: Activation of any shape, replicated over ``group``.
+            group: Tensor-parallel process group.
+
+        Returns:
+            A view of ``x`` (same shape, dtype and storage).
+        """
         ctx.group = group
         return x.view_as(x)
 
     @staticmethod
     def backward(ctx, grad: torch.Tensor) -> tuple[torch.Tensor, None]:
+        """Sum the per-rank input gradients.
+
+        Args:
+            ctx: Autograd context holding the tensor-parallel group.
+            grad: This rank's gradient of the output, shape of ``x`` (covering its own output columns only).
+
+        Returns:
+            ``(summed, None)``: a new contiguous tensor with the sum of ``grad`` over the group (``grad`` itself is not
+            modified), and no gradient for ``group``.
+        """
         grad = grad.contiguous().clone()
         dist.all_reduce(grad, group=ctx.group)
         return grad, None
@@ -333,7 +492,16 @@ class _AllReduceSum(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, group: dist.ProcessGroup) -> torch.Tensor:
-        """Return the sum of ``x`` (any shape, a partial sum on each rank) over ``group``, as a new tensor."""
+        """Return the sum of ``x`` over ``group``, as a new tensor.
+
+        Args:
+            ctx: Autograd context; records ``group``.
+            x: This rank's partial sum, any shape (e.g. fp32 ``[..., 1]`` sums of squares); not modified.
+            group: Tensor-parallel process group.
+
+        Returns:
+            New contiguous tensor with the shape and dtype of ``x`` holding the sum over ``group``.
+        """
         ctx.group = group
         x = x.contiguous().clone()
         dist.all_reduce(x, group=group)
@@ -341,6 +509,16 @@ class _AllReduceSum(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad: torch.Tensor) -> tuple[torch.Tensor, None]:
+        """Sum the gradient of the total over the group.
+
+        Args:
+            ctx: Autograd context holding the tensor-parallel group.
+            grad: This rank's gradient of the total, shape of ``x``.
+
+        Returns:
+            ``(summed, None)``: a new contiguous tensor with the sum of ``grad`` over the group, and no gradient for
+            ``group``.
+        """
         grad = grad.contiguous().clone()
         dist.all_reduce(grad, group=ctx.group)
         return grad, None
@@ -380,7 +558,14 @@ def _tensor_parallel_l2norm(x: torch.Tensor, group: dist.ProcessGroup) -> torch.
 
 
 def _rotate_half(x: torch.Tensor) -> torch.Tensor:
-    """Return ``cat(-x2, x1)`` of the two halves of the last dimension of ``x`` (shape ``[..., head_dim]``)."""
+    """Rotate the two halves of the last dimension (non-interleaved RoPE).
+
+    Args:
+        x: Tensor ``[..., head_dim]`` with an even ``head_dim``.
+
+    Returns:
+        New tensor ``cat(-x2, x1)`` (``x1`` / ``x2`` the first / second halves) with the shape and dtype of ``x``.
+    """
     x1, x2 = x.chunk(2, dim=-1)
     return torch.cat((-x2, x1), dim=-1)
 
@@ -409,6 +594,13 @@ class DoryAttention(nn.Module):
     """GQA attention with RoPE, nGPT q/k normalization, sigmoid output gate and fnGPT output norm."""
 
     def __init__(self, config: DoryConfig, layer_idx: int, backend=None):
+        """Create the projections and nGPT scales of one attention block (full head counts; see the TP plan).
+
+        Args:
+            config: The model configuration.
+            layer_idx: Physical block index; selects sliding-window or full attention from ``config.layer_types``.
+            backend: Kernel selection (``backend.attn``, ``backend.linear``); ``None`` uses SDPA and torch linears.
+        """
         super().__init__()
         self.layer_idx = layer_idx
         self.layer_type = config.layer_types[layer_idx]
@@ -464,7 +656,8 @@ class DoryAttention(nn.Module):
         """Rotate queries and keys with Transformer Engine's fused RoPE.
 
         Args:
-            q: Queries ``[batch, sequence, heads, head_dim]`` (BSHD), or packed ``[tokens, heads, head_dim]`` (THD).
+            q: Queries ``[batch, sequence, heads, head_dim]`` (BSHD), or packed ``[tokens, heads, head_dim]`` (THD);
+                ``heads`` is local under tensor parallelism, ``tokens`` this rank's shard under context parallelism.
             k: Keys with ``kv_heads`` instead of ``heads``, same layout as ``q``.
             inv_freq: fp32 inverse frequencies ``[head_dim / 2]``.
             is_thd: Whether ``q``/``k`` are packed (THD).
@@ -597,7 +790,9 @@ class DoryAttention(nn.Module):
         """Gated nGPT attention.
 
         Args:
-            hidden_states: ``[batch, sequence, hidden]``, or ``[tokens, hidden]`` for packed (THD) input.
+            hidden_states: ``[batch, sequence, hidden]``, or ``[tokens, hidden]`` for packed (THD) input; replicated
+                across tensor-parallel ranks (which then hold ``num_heads / tp_size`` query heads each), and under
+                context parallelism ``tokens`` is this rank's shard.
             position_embeddings: ``(cos, sin, inv_freq, angles)`` from :class:`DoryRotaryEmbedding` for this
                 layer's attention kind.
             attention_mask: Boolean ``[batch, total_sequence]`` marking valid keys (left padding / cache); ``None``
@@ -608,7 +803,9 @@ class DoryAttention(nn.Module):
             **kwargs: ``qkv_format="thd"`` with ``cu_seqlens`` / ``max_seqlen`` for packed input.
 
         Returns:
-            Attention output with the shape of ``hidden_states``, unit-normalized over the hidden dimension.
+            Attention output with the shape and dtype of ``hidden_states``: ``o_proj`` of the gated attention output,
+            which is unit-normalized over all heads (the projection itself is not normalized). Under tensor
+            parallelism the output is replicated after the ``o_proj`` all-reduce.
         """
         is_thd = kwargs.get("qkv_format") == "thd"
         if self.cp_size > 1 and not is_thd:
@@ -693,6 +890,12 @@ class DoryMLP(nn.Module):
     """SwiGLU MLP with nGPT ``suv`` scaling and fnGPT normalization of the activation."""
 
     def __init__(self, config: DoryConfig, backend=None):
+        """Create the projections and ``suv`` scales (full intermediate size; see the TP plan).
+
+        Args:
+            config: The model configuration.
+            backend: Kernel selection (``backend.linear``); ``None`` uses torch linears.
+        """
         super().__init__()
         h, f = config.hidden_size, config.intermediate_size
         self.gate_proj = _make_linear(backend, h, f)
@@ -745,6 +948,13 @@ class DoryBlock(nn.Module):
     """One physical block: a single mixer followed by the nGPT SLERP residual update."""
 
     def __init__(self, config: DoryConfig, layer_idx: int, backend=None):
+        """Create the block's mixer (from ``config.layer_types[layer_idx]``) and its SLERP step ``alpha``.
+
+        Args:
+            config: The model configuration.
+            layer_idx: Physical block index.
+            backend: Kernel selection, passed to the mixer.
+        """
         super().__init__()
         self.layer_idx = layer_idx
         self.is_attention = config.layer_types[layer_idx] != "mlp"
@@ -788,7 +998,16 @@ class DoryBlock(nn.Module):
         position_embeddings: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
         **kwargs,
     ) -> torch.Tensor:
-        """:meth:`forward` without the FP8 recipe handling; same shapes."""
+        """:meth:`forward` without the FP8 recipe handling.
+
+        Args:
+            hidden_states: Unit-norm hidden states ``[batch, sequence, hidden]``, or packed ``[tokens, hidden]``.
+            position_embeddings: RoPE tables for attention blocks; ``None`` for MLP blocks.
+            **kwargs: Attention arguments (see :meth:`DoryAttention.forward`); MLP blocks ignore them.
+
+        Returns:
+            Unit-norm hidden states with the shape and dtype of ``hidden_states``.
+        """
         if self.is_attention:
             out = self.mixer(hidden_states, position_embeddings=position_embeddings, **kwargs)
             return slerp_with_alpha(hidden_states, out, self.attn_alpha, self.alpha_scale)
@@ -800,6 +1019,11 @@ class DoryRotaryEmbedding(nn.Module):
     """Per-layer-type RoPE tables (fp32). Frequencies are computed on the activations' device, as in the reference."""
 
     def __init__(self, config: DoryConfig):
+        """Record ``head_dim`` and the RoPE base of every attention kind used by ``config.layer_types``.
+
+        Args:
+            config: The model configuration.
+        """
         super().__init__()
         self.head_dim = config.head_dim
         self.thetas = {
@@ -809,7 +1033,15 @@ class DoryRotaryEmbedding(nn.Module):
         }
 
     def compute_inv_freq(self, theta: float, device: torch.device) -> torch.Tensor:
-        """Return the fp32 inverse frequencies ``[head_dim / 2]`` for ``theta``, computed on ``device``."""
+        """Return the inverse frequencies of RoPE base ``theta``.
+
+        Args:
+            theta: RoPE base.
+            device: Device to compute on (the activations' device, as in the reference).
+
+        Returns:
+            fp32 tensor ``[head_dim / 2]`` with ``theta^(-2i / head_dim)``.
+        """
         return 1.0 / (theta ** (torch.arange(0, self.head_dim, 2, dtype=torch.float32, device=device) / self.head_dim))
 
     @torch.no_grad()
@@ -849,6 +1081,15 @@ class DoryBackbone(nn.Module):
         checkpoint_group_size: int = 0,
         checkpoint_free_layers: int = 0,
     ):
+        """Create the embedding, the blocks and the RoPE module.
+
+        Args:
+            config: The model configuration.
+            backend: Kernel selection, passed to every block.
+            truncation_depth: See :class:`DoryForCausalLM`.
+            checkpoint_group_size: See :class:`DoryForCausalLM`.
+            checkpoint_free_layers: See :class:`DoryForCausalLM`.
+        """
         super().__init__()
         self.config = config
         self.truncation_depth = truncation_depth
@@ -864,6 +1105,24 @@ class DoryBackbone(nn.Module):
         With ``checkpoint_group_size = k > 0`` (training), every ``k`` consecutive blocks are one activation
         checkpoint, so only 1/k of the block inputs stay resident; numerics are unchanged. Blocks with
         ``layer_idx >= num_hidden_layers - checkpoint_free_layers`` are never checkpointed.
+
+        Args:
+            layers: The segment's consecutive :class:`DoryBlock` modules, in execution order.
+            h: Unit-norm segment input, tensor of shape ``[batch, sequence, hidden]``, or packed ``[tokens, hidden]``.
+                Under CP, tokens are this rank's local shard; hidden is replicated across TP ranks.
+            rope: Mapping from attention kind (``"sliding_attention"`` / ``"full_attention"``) to the fp32 tensors
+                ``(cos, sin, inv_freq, angles)`` of :meth:`DoryRotaryEmbedding.forward`: ``cos`` / ``sin`` /
+                ``angles`` of shape ``positions.shape + [1, head_dim]``, ``inv_freq`` of shape ``[head_dim / 2]``.
+                Read only.
+            cache_offset: Added to each block's ``layer_idx`` to select its KV-cache slot (``loop * num_hidden_layers``
+                for recurrent loop ``loop``, 0 otherwise).
+            all_hidden: Optional list of tensors with the shape of ``h``; appended to in place with block outputs
+                (ungrouped) or checkpoint-group outputs (grouped training). ``None`` records nothing.
+            **kw: Forwarded to every block (``attention_mask``, ``past_key_values``, ``positions``, ``fp8_recipe`` and
+                the packed-attention kwargs).
+
+        Returns:
+            Unit-norm output of the last block, with the shape and dtype of ``h``.
         """
         k = self.checkpoint_group_size
         if k <= 0 or not (self.training and torch.is_grad_enabled()):
@@ -875,6 +1134,17 @@ class DoryBackbone(nn.Module):
         from torch.utils.checkpoint import checkpoint
 
         def run_group(x, group):
+            """Run one checkpoint group (re-run in backward when checkpointed).
+
+            Args:
+                x: Unit-norm group input with the layout of ``h`` (``[batch, sequence, hidden]`` or packed ``[tokens,
+                    hidden]``); the only activation a checkpointed group saves.
+                group: Consecutive :class:`DoryBlock` modules of the segment. ``rope``, ``cache_offset`` and ``kw``
+                    come from the enclosing call.
+
+            Returns:
+                Unit-norm output of the group's last block, with the shape and dtype of ``x``.
+            """
             for layer in group:
                 x = self._run(layer, x, rope, cache_offset, **kw)
             return x
@@ -893,7 +1163,19 @@ class DoryBackbone(nn.Module):
         return h
 
     def _run(self, layer: DoryBlock, h: torch.Tensor, rope: dict, cache_offset: int, **kw) -> torch.Tensor:
-        """Run one block on ``h`` (``[batch, sequence, hidden]`` or ``[tokens, hidden]``); same shape out."""
+        """Run one block, passing the RoPE tables of its attention kind and its KV-cache slot.
+
+        Args:
+            layer: The block.
+            h: Unit-norm input ``[batch, sequence, hidden]`` or packed ``[tokens, hidden]`` (CP-local tokens,
+                hidden replicated across TP ranks).
+            rope: Per-attention-kind RoPE tensors (see :meth:`_run_segment`).
+            cache_offset: Added to ``layer.layer_idx`` to select the KV-cache slot.
+            **kw: Forwarded to the block.
+
+        Returns:
+            Unit-norm output with the shape and dtype of ``h``.
+        """
         kind = layer.mixer.layer_type if layer.is_attention else None
         return layer(
             h,
@@ -973,13 +1255,26 @@ class DoryLMHead(nn.Linear):
     def __init__(
         self, hidden_size: int, vocab_size: int, initializer_range: float, logits_dtype: torch.dtype | None = None
     ):
+        """Create the bias-free ``[vocab, hidden]`` projection and the ``[vocab]`` logit scale.
+
+        Args:
+            hidden_size: Hidden size.
+            vocab_size: Vocabulary size.
+            initializer_range: Initial value of ``logit_scale``; its inverse is the fixed scale factor.
+            logits_dtype: Dtype of the logits; ``None`` keeps the weight dtype.
+        """
         super().__init__(hidden_size, vocab_size, bias=False)
         self.logit_scale = nn.Parameter(torch.full((vocab_size,), initializer_range))
         self.logit_scale_factor = 1.0 / initializer_range
         self.logits_dtype = logits_dtype
 
     def effective_scale(self) -> torch.Tensor:
-        """Return the per-vocabulary logit scale ``[vocab]`` in the parameter dtype."""
+        """Return the per-vocabulary logit scale.
+
+        Returns:
+            ``logit_scale / initializer_range``, ``[vocab]`` in the parameter dtype (a vocabulary-sharded DTensor
+            under tensor parallelism).
+        """
         # (sz * (1 / std)) evaluated in the parameter dtype, as in the reference.
         return self.logit_scale * self.logit_scale_factor
 
@@ -990,7 +1285,8 @@ class DoryLMHead(nn.Linear):
             hidden_states: ``[..., hidden]`` (any leading dimensions).
 
         Returns:
-            Logits ``[..., vocab]`` in ``logits_dtype`` if set, else in the weight dtype.
+            Logits ``[..., vocab]`` in ``logits_dtype`` if set, else in the weight dtype. Under tensor parallelism the
+            module's hooks return them as a vocabulary-sharded DTensor.
         """
         if self.logits_dtype is not None:
             logits = LMHead.linear(hidden_states, self.weight, logits_dtype=torch.float32)
@@ -999,7 +1295,12 @@ class DoryLMHead(nn.Linear):
         return (self.effective_scale() * logits).to(logits.dtype)
 
     def logits_weight(self) -> torch.Tensor:
-        """Weight ``W`` with the logit scale folded in (``logits == hidden @ W.T``), for fused linear CE."""
+        """Weight ``W`` with the logit scale folded in (``logits == hidden @ W.T``), for fused linear CE.
+
+        Returns:
+            New tensor ``[vocab, hidden]`` in the weight dtype (differentiable with respect to the weight and the
+            logit scale).
+        """
         return self.weight * self.effective_scale().unsqueeze(-1).to(self.weight.dtype)
 
 
@@ -1007,12 +1308,20 @@ class DoryCache(DynamicCache):
     """Growable full-length KV cache: one slot per (recurrent loop, layer) pair, created on first use."""
 
     def __init__(self):
+        """Create an empty cache; slots are added by :meth:`update`."""
         super().__init__()
 
     def update(
         self, key_states: torch.Tensor, value_states: torch.Tensor, layer_idx: int, *args, **kwargs
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Append keys/values ``[batch, kv_heads, new_tokens, head_dim]`` to slot ``layer_idx``.
+        """Append keys/values to slot ``layer_idx``, creating the missing slots.
+
+        Args:
+            key_states: New keys ``[batch, kv_heads, new_tokens, head_dim]``.
+            value_states: New values, same shape as ``key_states``.
+            layer_idx: Slot index, ``layer_idx + loop * num_hidden_layers`` of the block execution.
+            *args: Forwarded to ``DynamicCache.update``.
+            **kwargs: Forwarded to ``DynamicCache.update``.
 
         Returns:
             All cached keys and values of that slot, ``[batch, kv_heads, cached_tokens, head_dim]`` each.
@@ -1022,7 +1331,14 @@ class DoryCache(DynamicCache):
         return super().update(key_states, value_states, layer_idx, *args, **kwargs)
 
     def get_seq_length(self, layer_idx: int = 0) -> int:
-        """Return the number of cached tokens in slot ``layer_idx`` (0 for an unused slot)."""
+        """Return the number of cached tokens in a slot.
+
+        Args:
+            layer_idx: Slot index.
+
+        Returns:
+            The cached sequence length of slot ``layer_idx`` (0 for an unused slot).
+        """
         if len(self.layers) <= layer_idx:
             return 0
         return self.layers[layer_idx].get_seq_length()
@@ -1038,6 +1354,14 @@ class DoryPreTrainedModel(PreTrainedModel):
 
     @torch.no_grad()
     def _init_weights(self, module: nn.Module) -> None:
+        """Initialize the parameters ``module`` owns directly, in place, skipping those loaded from a checkpoint.
+
+        Args:
+            module: A submodule visited by ``post_init`` (plain tensors or DTensor / CPU-offloaded shards).
+
+        Returns:
+            None. Canonical weights get normal init projected onto the unit sphere; scales get their initial values.
+        """
         # nGPT init: random rows projected onto the unit sphere along the hidden dimension (see
         # ngpt_weight_specs); learned scales start at initializer_range (effective value 1 after their
         # fixed factors). ``transformers.initialization`` skips parameters loaded from a checkpoint.
@@ -1119,6 +1443,13 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
         fsdp_root_layers: str | int | list | None = None,
         logits_dtype: torch.dtype | None = None,
     ):
+        """Build the model; the arguments are documented on the class.
+
+        Raises:
+            NotImplementedError: If ``config`` ties the word embeddings.
+            ValueError: For ``truncation_depth < 1``, negative ``checkpoint_group_size`` / ``checkpoint_free_layers``,
+                invalid ``loop_schedule`` keys or values, or unparsable ``fsdp_root_layers``.
+        """
         reject_unsupported_tie_word_embeddings(type(self), config)
         super().__init__(config)
         if truncation_depth is not None and truncation_depth < 1:
@@ -1141,15 +1472,27 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
         self.post_init()
 
     def get_input_embeddings(self) -> nn.Module:
-        """Return the token embedding."""
+        """Return the token embedding.
+
+        Returns:
+            The ``nn.Embedding`` with weight ``[vocab, hidden]``.
+        """
         return self.backbone.embeddings
 
     def set_input_embeddings(self, value: nn.Module) -> None:
-        """Replace the token embedding."""
+        """Replace the token embedding.
+
+        Args:
+            value: Embedding module mapping token IDs to ``[..., hidden]``.
+        """
         self.backbone.embeddings = value
 
     def get_output_embeddings(self) -> nn.Module:
-        """Return the LM head."""
+        """Return the LM head.
+
+        Returns:
+            The :class:`DoryLMHead` with weight ``[vocab, hidden]`` and ``logit_scale`` ``[vocab]``.
+        """
         return self.lm_head
 
     def _get_resized_embeddings(
@@ -1219,7 +1562,11 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
         return old_lm_head
 
     def ngpt_weight_specs(self) -> list[tuple[str, torch.Tensor, int]]:
-        """Weights to re-normalize after each optimizer step (see :func:`ngpt.normalize_ngpt_weights`)."""
+        """Weights to re-normalize after each optimizer step (see :func:`ngpt.normalize_ngpt_weights`).
+
+        Returns:
+            ``(name, parameter, axis)`` triples, see :func:`ngpt_weight_specs`.
+        """
         return ngpt_weight_specs(self)
 
     def on_train_step_start(
@@ -1228,7 +1575,19 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
         """Training hook, called once per step before the forward: draw this rank's loop count.
 
         With ``loop_schedule`` set, training-mode forwards without an explicit ``num_loops`` run the drawn number of
-        recurrent loops. Returns ``{"num_loops": k}`` for logging, or ``None`` without a schedule.
+        recurrent loops.
+
+        Args:
+            step: Training step, the seed of the draw.
+            dp_group: Data-parallel process group (excluding context parallelism), or ``None`` for one rank.
+
+        Returns:
+            ``{"num_loops": k}`` for logging, or ``None`` without a schedule.
+
+        Raises:
+            ValueError: If data-parallel ranks may draw different loop counts while the recurrent block is not in
+                ``fsdp_root_layers``, or if ``checkpoint_group_size`` is combined with per-block activation
+                checkpointing.
         """
         if self.loop_schedule is None:
             self._train_num_loops = None
@@ -1248,10 +1607,22 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
         return {"num_loops": float(self._train_num_loops)}
 
     def on_optimizer_step(self, optimizer: torch.optim.Optimizer | None = None) -> None:
-        """Training hook, called after every optimizer step: project the nGPT weights back onto the unit sphere."""
+        """Training hook, called after every optimizer step: project the nGPT weights back onto the unit sphere.
+
+        Args:
+            optimizer: The optimizer that stepped; its master copies (if any) are renormalized too.
+
+        Returns:
+            None. Parameters (local shards) and master copies are updated in place.
+        """
         normalize_ngpt_weights(self.ngpt_weight_specs(), optimizer)
 
     def _check_recurrent_block_is_root_owned(self) -> None:
+        """Check that every recurrent block is in ``fsdp_root_layers``.
+
+        Raises:
+            ValueError: Listing the recurrent blocks that are missing.
+        """
         c = self.config
         owned = set(self.fsdp_root_layers)
         missing = [i for i in range(c.n_input_layers, c.n_input_layers + c.n_recurrent_layers) if i not in owned]
@@ -1263,6 +1634,11 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
             )
 
     def _supports_default_dynamic_cache(self) -> bool:
+        """Tell ``generate`` not to create a ``DynamicCache``.
+
+        Returns:
+            ``False``: :meth:`prepare_inputs_for_generation` creates a :class:`DoryCache` instead.
+        """
         # HF's DynamicCache has one slot per physical layer; the recurrent block needs one per loop.
         return False
 
@@ -1275,6 +1651,19 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
         use_cache: bool = True,
         **kwargs,
     ):
+        """Prepare one ``generate`` step's model inputs, starting a :class:`DoryCache` when caching.
+
+        Args:
+            input_ids: Token IDs ``[batch, sequence]`` generated so far.
+            past_key_values: The cache of the previous steps, or ``None`` at the first step.
+            attention_mask: ``[batch, total_sequence]`` (1 = valid token, left padding).
+            inputs_embeds: Optional ``[batch, sequence, hidden]`` embeddings for the first step.
+            use_cache: Whether to keep a KV cache.
+            **kwargs: Forwarded to ``GenerationMixin.prepare_inputs_for_generation``.
+
+        Returns:
+            The keyword arguments of :meth:`forward` for this step.
+        """
         # Explicit ``inputs_embeds``: ``generate`` only accepts embeddings (e.g. multimodal inputs spliced in)
         # when this signature names the argument.
         if past_key_values is None and use_cache:
@@ -1318,7 +1707,9 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
                 replaces ``input_ids``.
             labels: ``[batch, sequence]`` (or ``[1, tokens]`` packed) target IDs, shifted inside; ``-100`` is ignored.
             use_cache: Return a cache for generation (not for packed input).
-            output_hidden_states: Also return the input of every block execution and the final hidden states.
+            output_hidden_states: Also return the output of every block execution (of every checkpoint group with
+                ``checkpoint_group_size`` in training; loops truncated by ``truncation_depth`` record none), followed
+                by the final hidden states.
             return_dict: Unused; a :class:`CausalLMOutputWithPast` is always returned.
             compute_logits: ``False`` skips the LM head (fused-loss training reads ``hidden_states`` instead).
             num_loops: Recurrent loops for this call; defaults to the drawn training loop count or
@@ -1327,8 +1718,10 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
 
         Returns:
             :class:`CausalLMOutputWithPast` with ``logits`` ``[batch, sequence, vocab]`` (packed: ``[1, tokens,
-            vocab]``), ``loss`` (scalar mean over non-ignored labels) when ``labels`` are given, the cache, and the
-            hidden states (``[batch, sequence, hidden]`` or ``[tokens, hidden]``, unit norm) when requested.
+            vocab]``; a vocabulary-sharded DTensor under tensor parallelism), ``loss`` (fp32 scalar mean over
+            non-ignored labels) when ``labels`` are given, the cache, and the hidden states (a tuple of
+            ``[batch, sequence, hidden]`` or ``[tokens, hidden]`` unit-norm tensors) when requested. With
+            ``compute_logits=False``, a plain dict with the same keys, ``logits`` and ``past_key_values`` ``None``.
         """
         is_thd = kwargs.get("qkv_format") == "thd"
         if num_loops is None and self.training:
@@ -1409,6 +1802,15 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
 
 
 def _module_ngpt_specs(module: nn.Module) -> list[tuple[torch.Tensor, int]]:
+    """Canonical (unit-sphere) weights that ``module`` owns directly (not recursive).
+
+    Args:
+        module: Any submodule of a Dory model.
+
+    Returns:
+        ``(weight, axis)`` pairs of the module's own parameter objects (plain tensors or DTensors, not copies); empty
+        for modules without canonical weights.
+    """
     # (weight, axis): axis=1 normalizes each row over the hidden input dim; axis=0 normalizes each
     # column over the hidden output dim.
     if isinstance(module, DoryAttention):
@@ -1425,7 +1827,16 @@ def _module_ngpt_specs(module: nn.Module) -> list[tuple[torch.Tensor, int]]:
 
 
 def ngpt_weight_specs(model: nn.Module) -> list[tuple[str, torch.Tensor, int]]:
-    """Return ``(name, parameter, axis)`` for every Dory weight kept on the unit sphere."""
+    """Return ``(name, parameter, axis)`` for every Dory weight kept on the unit sphere.
+
+    Args:
+        model: A Dory model or a module containing one (possibly FSDP2 / tensor-parallel sharded).
+
+    Returns:
+        Triples of the parameter's qualified name in ``model``, the parameter itself (a ``[out, in]`` plain tensor or
+        DTensor, not a copy) and the normalized axis (1: rows over the input dimension, 0: columns over the output
+        dimension).
+    """
     by_id = {id(p): n for n, p in model.named_parameters()}
     specs = []
     for module in model.modules():
