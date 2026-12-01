@@ -37,11 +37,14 @@ output and the gradients agree with mamba_ssm's as closely as two runs of mamba_
 of the norm weight: it is the sum of per-program partial sums, so its float32 summation order follows the grid.
 
 ``checkpoint_exempt=True`` builds the scan from two autograd nodes instead of one. The inputs node saves what
-the scan reads (the projected input and the parameters); the kernel node runs the forward and keeps the scan
-output and the norm statistics outside autograd's saved tensors. Under a non-reentrant activation checkpoint
-the saved tensors of the inputs node are the last ones the checkpoint tracks, so its recompute ends before
-the scan kernels run again, while the kernel node's state stays alive from the forward. The backward is the
-same computation, issued by the inputs node once the recompute has rebuilt the projected input.
+the scan reads (the projected input and the parameters); the kernel node runs the forward and saves the scan
+output and the norm statistics under saved-tensor hooks of its own, which keep them as they are. Only the
+innermost pair of hooks applies, so a non-reentrant activation checkpoint around the scan does not track these
+two tensors: they stay alive from the forward, the saved tensors of the inputs node are the last ones the
+checkpoint tracks, and its recompute ends before the scan kernels run again. Autograd frees the two tensors
+like any saved tensor, after a backward that does not retain the graph. The backward is the same computation,
+issued by the inputs node once the recompute has rebuilt the projected input; the kernel node hands it the
+output gradient and its two saved tensors for that call.
 """
 
 import math
@@ -491,11 +494,17 @@ class _SplitConv1dScanFn(torch.autograd.Function):
         )
 
 
-class _KernelState:
-    """What the kernel node of a split scan keeps from its forward for the backward of the inputs node.
+def _keep_saved_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    """Pack and unpack hook that keeps a tensor saved for backward as it is."""
+    return tensor
 
-    It stands in for the autograd context in mamba_ssm's forward, so the tensors that forward would save are
-    received here instead of entering autograd's saved tensors.
+
+class _KernelState:
+    """Carries tensors between the two nodes of a split scan; it holds them only while one node hands them over.
+
+    In the forward it stands in for the autograd context in mamba_ssm's forward and receives the tensors that
+    forward would save; the kernel node saves the scan output and the norm statistics from it. In a backward
+    the kernel node puts the output gradient and those two saved tensors here for the inputs node.
     """
 
     def __init__(self) -> None:
@@ -508,8 +517,14 @@ class _KernelState:
         self.autocast_dtype = torch.float16
 
     def save_for_backward(self, *tensors: torch.Tensor | None) -> None:
-        """Keep the scan output and the norm statistics; the inputs node saves the rest."""
+        """Receive the scan output and the norm statistics; the inputs node saves the rest."""
         self.scan_out, self.rstd = tensors[3], tensors[10]
+
+    def take(self) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        """Return the output gradient, the scan output and the norm statistics, and stop holding them."""
+        tensors = (self.dout, self.scan_out, self.rstd)
+        self.dout = self.scan_out = self.rstd = None
+        return tensors
 
 
 class _ScanInputsFn(torch.autograd.Function):
@@ -565,7 +580,7 @@ class _ScanInputsFn(torch.autograd.Function):
     def backward(
         ctx: torch.autograd.function.FunctionCtx, placeholder: torch.Tensor
     ) -> tuple[torch.Tensor | None, ...]:
-        """Compute every gradient from the output gradient the kernel node left in the shared state.
+        """Compute every gradient from what the kernel node left in the shared state.
 
         Args:
             ctx: Autograd context of the forward.
@@ -578,7 +593,8 @@ class _ScanInputsFn(torch.autograd.Function):
         """
         del placeholder
         state = ctx.state
-        if state.dout is None or state.scan_out is None or state.rstd is None:
+        dout, scan_out, rstd = state.take()
+        if dout is None or scan_out is None or rstd is None:
             raise RuntimeError("the kernel node of a split Mamba scan did not run before its inputs node")
         (
             zxbcdt,
@@ -595,7 +611,7 @@ class _ScanInputsFn(torch.autograd.Function):
         with torch.autocast("cuda", enabled=state.used_autocast, dtype=state.autocast_dtype):
             dzxbcdt, dconv1d_weight, dconv1d_bias, ddt_bias, dA, dD, drmsnorm_weight, doutproj_weight, doutproj_bias = (
                 _scan_backward(
-                    state.dout,
+                    dout,
                     zxbcdt,
                     conv1d_weight,
                     conv1d_bias,
@@ -606,13 +622,12 @@ class _ScanInputsFn(torch.autograd.Function):
                     rmsnorm_weight,
                     outproj_weight,
                     outproj_bias,
-                    state.scan_out,
-                    state.rstd,
+                    scan_out,
+                    rstd,
                     ctx.settings,
                     ctx.norm_backward_grid_scale,
                 )  # fmt: skip
             )
-        state.dout = None
         return (
             dzxbcdt,
             dconv1d_weight,
@@ -649,10 +664,11 @@ class _ScanKernelFn(torch.autograd.Function):
         settings: _ScanSettings,
         state: _KernelState,
     ) -> torch.Tensor:
-        """Run mamba_ssm's fused forward; ``state`` receives what it would save for the backward.
+        """Run mamba_ssm's fused forward and save the scan output and the norm statistics.
 
         Args:
-            ctx: Autograd context; keeps ``state`` and the shape of ``zxbcdt``.
+            ctx: Autograd context; receives the two tensors through ``save_for_backward`` and keeps ``state``
+                and the shape of ``zxbcdt``.
             zxbcdt: Output of the inputs node, ``[batch, seqlen, dim + conv_dim + nheads]``.
             conv1d_weight: ``[conv_dim, kernel_size]``, detached.
             conv1d_bias: ``[conv_dim]`` or None, detached.
@@ -664,7 +680,7 @@ class _ScanKernelFn(torch.autograd.Function):
             outproj_weight: ``[out_dim, dim]`` or None, detached.
             outproj_bias: ``[out_dim]`` or None, detached.
             settings: Scalar settings of the scan.
-            state: Receives the scan output, the norm statistics and the autocast state.
+            state: Receives the autocast state, and what mamba_ssm's forward would save.
 
         Returns:
             ``[batch, seqlen, dim]``, or ``[batch, seqlen, out_dim]`` with an output projection.
@@ -673,14 +689,17 @@ class _ScanKernelFn(torch.autograd.Function):
         state.autocast_dtype = torch.get_autocast_dtype("cuda")
         ctx.state = state
         ctx.input_shape = zxbcdt.shape
-        return _library_forward(
+        out = _library_forward(
             state, zxbcdt, conv1d_weight, conv1d_bias, dt_bias, A, D, seq_idx, rmsnorm_weight, outproj_weight,
             outproj_bias, settings,
         )  # fmt: skip
+        _, scan_out, rstd = state.take()
+        ctx.save_for_backward(scan_out, rstd)
+        return out
 
     @staticmethod
     def backward(ctx: torch.autograd.function.FunctionCtx, dout: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
-        """Hand the output gradient to the inputs node.
+        """Hand the output gradient and the two saved tensors to the inputs node.
 
         Args:
             ctx: Autograd context of the forward.
@@ -689,7 +708,9 @@ class _ScanKernelFn(torch.autograd.Function):
         Returns:
             A zero in the shape of ``zxbcdt`` for the inputs node and None for the eleven other arguments.
         """
-        ctx.state.dout = dout
+        state = ctx.state
+        state.dout = dout
+        state.scan_out, state.rstd = ctx.saved_tensors
         # The inputs node computes every gradient. It runs only if this node passes it a gradient, so pass a
         # zero of the input's shape that occupies one element.
         return (dout.new_zeros(()).expand(ctx.input_shape), *([None] * 11))
@@ -760,5 +781,8 @@ def split_conv1d_scan(
         return _SplitConv1dScanFn.apply(*tensors, settings, norm_backward_grid_scale)
     state = _KernelState()
     tracked = _ScanInputsFn.apply(*tensors, settings, norm_backward_grid_scale, state)
-    # The parameters reach autograd through the inputs node; the kernel node reads their values only.
-    return _ScanKernelFn.apply(tracked, *(None if t is None else t.detach() for t in tensors[1:]), settings, state)
+    # The parameters reach autograd through the inputs node; the kernel node reads their values only. Only the
+    # innermost pair of saved-tensor hooks applies, so what the kernel node saves bypasses the hooks of an
+    # enclosing activation checkpoint and is kept from the forward.
+    with torch.autograd.graph.saved_tensors_hooks(_keep_saved_tensor, _keep_saved_tensor):
+        return _ScanKernelFn.apply(tracked, *(None if t is None else t.detach() for t in tensors[1:]), settings, state)

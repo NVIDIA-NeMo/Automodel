@@ -32,7 +32,7 @@ from nemo_automodel.components.models.common import (
     initialize_linear_module,
     initialize_rms_norm_module,
 )
-from nemo_automodel.components.models.nemotron_v3.mamba_scan import split_conv1d_scan
+from nemo_automodel.components.models.nemotron_v3.mamba_scan import _keep_saved_tensor, split_conv1d_scan
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
 # Elements of the projected states that the Triton kernels of the Mamba2 training scan (mamba_ssm) can address:
@@ -66,11 +66,6 @@ def _full_tensor_if_dtensor(tensor: torch.Tensor) -> torch.Tensor:
     if isinstance(tensor, DTensor):
         tensor = tensor.full_tensor()
     return tensor.clone()
-
-
-def _keep_saved_tensor(tensor: torch.Tensor) -> torch.Tensor:
-    """Pack and unpack hook that keeps a tensor saved for backward as it is."""
-    return tensor
 
 
 class NemotronV3Attention(nn.Module):
