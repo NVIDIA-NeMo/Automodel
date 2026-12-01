@@ -274,10 +274,11 @@ def test_static_check_jobs_check_out_the_merge_before_running(job_name):
 @pytest.mark.parametrize(
     "case",
     [
-        "valid",
+        "outdated-base-snapshot",
         "stale-head",
         "stale-base",
         "wrong-pr-parent",
+        "reversed-parents",
         "single-parent",
         "extra-parent",
         "closed",
@@ -311,30 +312,34 @@ def test_container_build_resolves_only_the_vetted_revision(tmp_path: Path, case:
     assert resolver["id"] == "revision"
 
     head, base, merge, other = (c * 40 for c in "abcd")
-    pr = {
-        "state": "closed" if case == "closed" else "open",
-        "head": {"sha": other if case == "stale-head" else head},
-        "base": {"sha": base},
-        "merge_commit_sha": None if case == "pending" else merge,
-    }
     parents = {
         "stale-base": [other, head],
         "wrong-pr-parent": [base, other],
+        "reversed-parents": [head, base],
         "single-parent": [head],
         "extra-parent": [base, head, other],
     }.get(case, [base, head])
+    pr = {
+        "state": "CLOSED" if case == "closed" else "OPEN",
+        "headRefOid": other if case == "stale-head" else head,
+        "baseRefOid": other,
+        "baseRef": {"name": "main", "target": {"oid": base}},
+        "potentialMergeCommit": None
+        if case == "pending"
+        else {"oid": merge, "parents": {"nodes": [{"oid": parent} for parent in parents]}},
+    }
     ref = {"main": "main", "queue": "gh-readonly-queue/main/pr-7-test", "deployment": "deploy-release/test"}.get(
         case, "pull-request/7"
     )
     output = tmp_path / "outputs"
-    fixture = """
+    args_file = tmp_path / "graphql-args"
+    fixture = r"""
 gh() {
-  [[ "$1" == api && "$3" == --jq && $# == 4 ]] || return 1
-  case "$2" in
-    repos/example/repo/pulls/7) jq -r "$4" <<< "$PR_JSON" ;;
-    "repos/example/repo/git/commits/$MERGE_SHA") jq -r "$4" <<< "$COMMIT_JSON" ;;
-    *) return 1 ;;
-  esac
+  [[ "$1 $2" == "api graphql" ]] || return 1
+  printf '%s\0' "$@" >> "$GH_ARGS"
+  while [[ $# -gt 1 && "$1" != --jq ]]; do shift; done
+  [[ "$1" == --jq && $# == 2 ]] || return 1
+  jq -r "$2" <<< "$PR_JSON"
 }
 """
     env = {
@@ -343,16 +348,23 @@ gh() {
         "GITHUB_SHA": head,
         "GITHUB_REPOSITORY": "example/repo",
         "GITHUB_OUTPUT": str(output),
-        "MERGE_SHA": merge,
-        "PR_JSON": json.dumps(pr),
-        "COMMIT_JSON": json.dumps({"parents": [{"sha": parent} for parent in parents]}),
+        "GH_ARGS": str(args_file),
+        "PR_JSON": json.dumps({"data": {"repository": {"pullRequest": pr}}}),
     }
     result = subprocess.run(["bash"], input=fixture + resolver["run"], text=True, env=env, capture_output=True)
-    if case in {"valid", "main", "queue", "deployment"}:
+    if ref == "pull-request/7":
+        args = args_file.read_bytes().decode().split("\0")
+        assert args.count("graphql") == 1
+        assert {"owner=example", "repo=repo", "number=7"} <= set(args)
+        query = "".join(next(arg for arg in args if arg.startswith("query=")).split())
+        assert "baseRef{target{oid}}" in query and "parents(first:3){nodes{oid}}" in query
+    else:
+        assert not args_file.exists()
+    if case in {"outdated-base-snapshot", "main", "queue", "deployment"}:
         assert result.returncode == 0, result.stderr
         assert output.read_text().splitlines() == (
             [f"sha={merge}", "pr_number=7", f"base={base}"]
-            if case == "valid"
+            if case == "outdated-base-snapshot"
             else [f"sha={head}", "pr_number=", "base="]
         )
     else:
