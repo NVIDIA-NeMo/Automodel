@@ -34,6 +34,7 @@ from nemo_automodel.components.datasets.loader import (
 from nemo_automodel.components.datasets.zephon.config import (
     ZephonCacheOptions,
     ZephonDataloaderConfig,
+    ZephonInstructionDatasetConfig,
     ZephonOptions,
     ZephonPackingOptions,
     ZephonParquetRGCacheOptions,
@@ -203,6 +204,134 @@ def test_pretraining_examples_select_matching_source_and_preparation(family: str
         )
 
 
+@pytest.mark.parametrize("family", ["qwen", "llama3_2"])
+def test_instruction_examples_select_chat_tokenization_and_whole_documents(family: str) -> None:
+    import yaml
+
+    path = Path(__file__).resolve().parents[4] / "examples/llm_finetune" / family / "zephon.yaml"
+    config = RecipeConfig(ConfigNode(yaml.safe_load(path.read_text()))).dataloader
+    assert isinstance(config, ZephonDataloaderConfig)
+    dataset = config.dataset_config
+    assert isinstance(dataset, ZephonInstructionDatasetConfig)
+    assert dataset.use_hf_chat_template and dataset.answer_only_loss_mask
+    assert dataset.column_mapping == {"context": "input", "question": "instruction", "answer": "output"}
+    assert dataset.zephon.packing.pack_algorithm == "best_fit"
+    assert dataset.zephon.sources[0].path == "hf://yahma/alpaca-cleaned/train"
+
+
+def test_explicit_instruction_config_selects_sft_without_native_translation():
+    from nemo_automodel.components.datasets.llm.column_mapped_text_instruction_dataset import (
+        ColumnMappedTextInstructionDatasetConfig,
+    )
+
+    values = _recipe(
+        dataset_type="ZephonInstructionDatasetConfig",
+        dataset={
+            "column_mapping": {"question": "prompt", "answer": "response"},
+            "use_hf_chat_template": True,
+            "zephon": {**_SETTINGS, "workers": {"map_parallelism": 3}},
+        },
+    )
+    resolved = RecipeConfig(ConfigNode(values)).dataloader
+    assert isinstance(resolved, ZephonDataloaderConfig)
+    assert isinstance(resolved.dataset_config, ZephonInstructionDatasetConfig)
+    assert resolved.dataset_config.use_hf_chat_template
+    assert resolved.dataset_config.zephon.workers.map_parallelism == 3
+    values["dataset"] = {
+        "_target_": "nemo_automodel.components.datasets.llm.column_mapped_text_instruction_dataset.ColumnMappedTextInstructionDatasetConfig",
+        "path_or_dataset_id": "unused",
+        "column_mapping": {"question": "prompt", "answer": "response"},
+    }
+    values["dataloader"] = {}
+    assert isinstance(
+        RecipeConfig(ConfigNode(values)).dataloader.dataset_config, ColumnMappedTextInstructionDatasetConfig
+    )
+
+
+@pytest.mark.parametrize(
+    "dataset_name", ["ColumnMappedTextInstructionDataset", "ColumnMappedTextInstructionDatasetConfig"]
+)
+def test_explicit_zephon_loader_translates_native_instructions(dataset_name):
+    values = {
+        "dataset": {
+            "_target_": f"nemo_automodel.components.datasets.llm.column_mapped_text_instruction_dataset.{dataset_name}",
+            "path_or_dataset_id": "org/instructions",
+            "split": "train",
+            "name": "english",
+            "column_mapping": {"question": "prompt", "answer": "response"},
+            "answer_only_loss_mask": False,
+            "use_hf_chat_template": True,
+        },
+        "dataloader": {"_target_": ZephonDataloaderConfig},
+    }
+    original = deepcopy(values)
+    loader = RecipeConfig(ConfigNode(values)).dataloader
+    dataset = loader.dataset_config
+    assert isinstance(loader, ZephonDataloaderConfig)
+    assert isinstance(dataset, ZephonInstructionDatasetConfig)
+    assert dataset.zephon.sources == (ZephonSource(name="source_0", path="hf://org/instructions/english/train"),)
+    assert dataset.column_mapping == {"question": "prompt", "answer": "response"}
+    assert dataset.use_hf_chat_template and not dataset.answer_only_loss_mask
+    assert values == original
+
+
+@pytest.mark.parametrize(
+    "field, value", [("seq_length", 32), ("padding", "max_length"), ("truncation", True), ("limit_dataset_samples", 2)]
+)
+def test_native_instruction_translation_rejects_non_equivalent_settings(field, value):
+    values = {
+        "dataset": {
+            "_target_": "nemo_automodel.components.datasets.llm.column_mapped_text_instruction_dataset.ColumnMappedTextInstructionDatasetConfig",
+            "path_or_dataset_id": "org/instructions",
+            "column_mapping": {"question": "prompt", "answer": "response"},
+            field: value,
+        },
+        "dataloader": {"_target_": ZephonDataloaderConfig},
+    }
+    with pytest.raises(ValueError, match=field):
+        RecipeConfig(ConfigNode(values)).dataloader
+
+
+def test_native_instruction_translation_still_rejects_native_packing():
+    values = {
+        "dataset": {
+            "_target_": "nemo_automodel.components.datasets.llm.column_mapped_text_instruction_dataset.ColumnMappedTextInstructionDatasetConfig",
+            "path_or_dataset_id": "org/instructions",
+            "column_mapping": {"question": "prompt", "answer": "response"},
+        },
+        "dataloader": {"_target_": ZephonDataloaderConfig},
+        "packed_sequence": {},
+    }
+    with pytest.raises(ValueError, match="Stream datasets own packing"):
+        RecipeConfig(ConfigNode(values)).dataloader
+
+
+def test_translated_instructions_require_a_template_when_requested(tokenizer):
+    from nemo_automodel.components.datasets.llm.column_mapped_text_instruction_dataset import (
+        ColumnMappedTextInstructionDatasetConfig,
+    )
+    from nemo_automodel.components.datasets.zephon.llm import resolve_token_ids
+
+    dataset = ZephonDataloaderConfig.adapt_dataset_config(
+        ColumnMappedTextInstructionDatasetConfig(
+            path_or_dataset_id="org/instructions",
+            column_mapping={"question": "prompt", "answer": "response"},
+            use_hf_chat_template=True,
+        )
+    )
+    with patch("nemo_automodel.components.datasets.zephon.pipeline.create_source_pipeline") as create:
+        with pytest.raises(ValueError, match="requires a tokenizer chat template"):
+            dataset.tokenize(
+                tokenizer=tokenizer,
+                options=dataset.zephon,
+                ids=resolve_token_ids(tokenizer, pad_token_id=None),
+                seed=42,
+                dp_rank=0,
+                dp_world_size=1,
+            )
+        create.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "name",
     [
@@ -255,20 +384,40 @@ def test_special_token_policy_is_explicit_on_the_dataset_without_warnings(policy
         ZephonTextDatasetConfig(zephon={**_SETTINGS, "tokenize_special_tokens": policy})
 
 
-def test_numeric_token_overrides_require_corresponding_explicit_insertion():
+def test_instruction_special_tokens_validate_template_ownership():
+    for policy in ("assistant_eos", "tokenizer_default"):
+        with pytest.raises(ValueError, match="require use_hf_chat_template=false"):
+            ZephonInstructionDatasetConfig(
+                zephon=_SETTINGS,
+                column_mapping={"question": "q", "answer": "a"},
+                use_hf_chat_template=True,
+                special_tokens=policy,
+            )
     assert (
-        ZephonTextDatasetConfig(
-            zephon=_SETTINGS, tokenize_special_tokens="bos_eos", bos_token_id=0, eos_token_id=7
-        ).bos_token_id
-        == 0
+        ZephonInstructionDatasetConfig(
+            zephon=_SETTINGS,
+            column_mapping={"question": "q", "answer": "a"},
+            use_hf_chat_template=True,
+            special_tokens="eos",
+        ).special_tokens
+        == "eos"
     )
+
+
+@pytest.mark.parametrize("instruction", [False, True])
+def test_numeric_token_overrides_require_corresponding_explicit_insertion(instruction):
+    config_type = ZephonInstructionDatasetConfig if instruction else ZephonTextDatasetConfig
+    fields = {"zephon": _SETTINGS, **({"column_mapping": {"question": "q", "answer": "a"}} if instruction else {})}
+    policy_field = "special_tokens" if instruction else "tokenize_special_tokens"
+    assert config_type(**fields, **{policy_field: "bos_eos", "bos_token_id": 0, "eos_token_id": 7}).bos_token_id == 0
     for invalid_id in (True, -1, 1.5, "7"):
         with pytest.raises(ValueError, match="nonnegative integer"):
-            ZephonTextDatasetConfig(zephon=_SETTINGS, tokenize_special_tokens="bos_eos", eos_token_id=invalid_id)
+            config_type(**fields, **{policy_field: "bos_eos", "eos_token_id": invalid_id})
     for token_name, opposite_policy in (("bos_token_id", "eos"), ("eos_token_id", "bos")):
-        for policy in (opposite_policy, "none", "tokenizer_default"):
+        policies = [opposite_policy, "none", "tokenizer_default"] + (["assistant_eos", None] if instruction else [])
+        for policy in policies:
             with pytest.raises(ValueError, match=f"{token_name} requires an explicit"):
-                ZephonTextDatasetConfig(zephon=_SETTINGS, tokenize_special_tokens=policy, **{token_name: 7})
+                config_type(**fields, **{policy_field: policy, token_name: 7})
 
 
 @pytest.mark.parametrize(
@@ -287,6 +436,7 @@ def test_packing_defaults_are_resolved_once(algorithm, expected):
     [
         ("ZephonTextDatasetConfig", {}),
         ("ZephonPretokenizedTextDatasetConfig", {}),
+        ("ZephonInstructionDatasetConfig", {"column_mapping": {"question": "q", "answer": "a"}}),
     ],
 )
 def test_unknown_dataset_fields_are_actionable(target, kwargs):
@@ -666,6 +816,19 @@ def test_pretokenized_source_alias_keeps_encoding_settings():
     config = ZephonPretokenizedTextDatasetConfig(path_or_dataset_id="org/corpus", tokens_field="tokens")
     assert config.zephon.sources[0].path == "hf://org/corpus/train"
     assert config.tokens_field == "tokens"
+    assert replace(config).zephon.sources == config.zephon.sources
+
+
+def test_instruction_source_alias_keeps_supervision_settings():
+    config = ZephonInstructionDatasetConfig(
+        path_or_dataset_id="org/corpus",
+        column_mapping={"question": "q", "answer": "a"},
+        answer_only_loss_mask=False,
+        use_hf_chat_template=True,
+    )
+    assert config.zephon.sources[0].path == "hf://org/corpus/train"
+    assert config.column_mapping == {"question": "q", "answer": "a"}
+    assert not config.answer_only_loss_mask and config.use_hf_chat_template
     assert replace(config).zephon.sources == config.zephon.sources
 
 
