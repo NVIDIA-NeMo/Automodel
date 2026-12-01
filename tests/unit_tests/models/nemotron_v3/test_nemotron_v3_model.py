@@ -13,6 +13,8 @@
 # limitations under the License.
 
 
+import math
+
 import pytest
 import torch
 
@@ -1498,6 +1500,82 @@ def test_parameter_freezing_survives_materialization_with_intrinsic_fp32(tmp_pat
     assert targets[bias_name].dtype == torch.float32
 
 
+@pytest.mark.cpu_only
+def test_random_initialization_of_a_meta_built_model_sets_every_mamba_mixer_parameter():
+    """A model built on the meta device keeps no constructor values; the production initializer supplies them."""
+    from nemo_automodel.components.checkpoint.checkpointing import Checkpointer
+    from nemo_automodel.components.models.nemotron_v3.model import NemotronHForCausalLM
+
+    backend = BackendConfig(
+        linear="torch", attn="sdpa", rms_norm="torch", dispatcher="torch", enable_hf_state_dict_adapter=False
+    )
+    config = MockNemotronV3Config(
+        torch_dtype="float32", layers_block_type=["mamba", "moe"], mamba_num_heads=8, n_groups=2
+    )
+    with torch.device("meta"):
+        model = NemotronHForCausalLM(config, backend=backend)
+    Checkpointer.initialize_model_weights(model, torch.device("cpu"))
+
+    mixer = model.model.layers["0"].mixer
+    intermediate = config.mamba_num_heads * config.mamba_head_dim
+    out_bound = 1.0 / math.sqrt(intermediate) / math.sqrt(config.num_hidden_layers)
+    conv_bound = 1.0 / math.sqrt(config.conv_kernel)
+    for name, weight, bound in (
+        ("in_proj.weight", mixer.in_proj.weight, 1.0 / math.sqrt(config.hidden_size)),
+        ("out_proj.weight", mixer.out_proj.weight, out_bound),
+        ("conv1d.weight", mixer.conv1d.weight, conv_bound),
+        ("conv1d.bias", mixer.conv1d.bias, conv_bound),
+    ):
+        # A uniform(-bound, bound) sample: inside the bound, with standard deviation bound / sqrt(3).
+        assert float(weight.detach().abs().max()) <= bound, name
+        assert float(weight.detach().std()) == pytest.approx(bound / math.sqrt(3), rel=0.2), name
+    torch.testing.assert_close(mixer.norm.weight.detach(), torch.ones(intermediate))
+    torch.testing.assert_close(mixer.D.detach(), torch.ones(config.mamba_num_heads))
+    torch.testing.assert_close(mixer.A_log.detach(), torch.log(torch.arange(1, config.mamba_num_heads + 1).float()))
+    step_size = torch.nn.functional.softplus(mixer.dt_bias.detach())
+    assert float(step_size.min()) >= config.time_step_floor
+    assert float(step_size.max()) <= config.time_step_max * 1.001
+
+
+@skip_if_no_mamba
+def test_first_backward_after_random_initialization_reaches_every_mamba_block_parameter():
+    """Zero-filled storage stands in for a fresh allocation; the production initializer must make the block train."""
+    from nemo_automodel.components.checkpoint.checkpointing import Checkpointer
+    from nemo_automodel.components.models.nemotron_v3.model import NemotronHForCausalLM
+
+    backend = BackendConfig(
+        linear="torch", attn="sdpa", rms_norm="torch", dispatcher="torch", enable_hf_state_dict_adapter=False
+    )
+    config = MockNemotronV3Config(layers_block_type=["mamba", "attention"], mamba_num_heads=8, n_groups=2)
+    model = NemotronHForCausalLM(config, backend=backend).to(torch.bfloat16).cuda()
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.zero_()
+    Checkpointer.initialize_model_weights(model, torch.device("cuda"))
+
+    input_ids = torch.randint(0, config.vocab_size, (2, 16), device="cuda")
+    logits = model(input_ids).logits
+    assert torch.isfinite(logits).all()
+    logits.float().square().mean().backward()
+
+    mamba_block = dict(model.model.layers["0"].named_parameters())
+    assert set(mamba_block) == {
+        "norm.weight",
+        "mixer.in_proj.weight",
+        "mixer.conv1d.weight",
+        "mixer.conv1d.bias",
+        "mixer._fp32_params.dt_bias",
+        "mixer._fp32_params.A_log",
+        "mixer._fp32_params.D",
+        "mixer.norm.weight",
+        "mixer.out_proj.weight",
+    }
+    for name, parameter in mamba_block.items():
+        assert parameter.grad is not None, name
+        assert torch.isfinite(parameter.grad).all(), name
+        assert float(parameter.grad.abs().max()) > 0.0, name
+
+
 @skip_if_no_gpu
 def test_factory_freezes_only_explicit_parameters_on_one_rank(tmp_path):
     """Unlisted parameters retain FP32 storage and trainability when FSDP is skipped."""
@@ -1573,3 +1651,88 @@ def test_factory_preserves_intrinsic_fp32_without_a_trainable_surface(tmp_path):
     torch.testing.assert_close(bias.detach().cpu(), weights[bias_name], rtol=0, atol=0)
     assert parameters["model.layers.0.norm.weight"].dtype == torch.bfloat16
     assert all(p.requires_grad for p in parameters.values())
+
+
+def _per_layer_moe_config(**overrides) -> MockNemotronV3Config:
+    """Config whose MoE layers declare their own shape in ``block_configs`` and have no global MoE fields."""
+    config = MockNemotronV3Config(
+        num_hidden_layers=3,
+        layers_block_type=["moe", "attention", "moe"],
+        block_configs=[
+            {"block_type": "moe", "n_routed_experts": 4, "num_experts_per_tok": 2, "moe_intermediate_size": 64},
+            {"block_type": "attention"},
+            {"block_type": "moe", "n_routed_experts": 6, "num_experts_per_tok": 3, "moe_intermediate_size": 96},
+        ],
+        **overrides,
+    )
+    for global_field in ("n_routed_experts", "num_experts_per_tok", "moe_intermediate_size"):
+        delattr(config, global_field)
+    return config
+
+
+def _torch_backend() -> BackendConfig:
+    return BackendConfig(
+        linear="torch",
+        attn="sdpa",
+        rms_norm="torch",
+        dispatcher="torch",
+        fake_balanced_gate=False,
+        enable_hf_state_dict_adapter=False,
+    )
+
+
+def test_model_builds_each_moe_layer_with_its_own_shape():
+    from nemo_automodel.components.models.nemotron_v3.model import NemotronV3Model
+
+    model = NemotronV3Model(_per_layer_moe_config(), backend=_torch_backend())
+
+    assert sorted(model.moe_config.layer_configs) == [0, 2]
+    assert model.moe_config.routed_expert_counts == [4, 6]
+    for layer_idx, n_experts, top_k, width in ((0, 4, 2, 64), (2, 6, 3, 96)):
+        layer_config = model.moe_config.for_layer(layer_idx)
+        assert layer_config.n_routed_experts == n_experts
+        assert layer_config.n_activated_experts == top_k
+        assert layer_config.moe_inter_dim == width
+        assert layer_config.layer_configs is None
+        experts = model.layers[str(layer_idx)].mixer.experts
+        assert experts.gate_and_up_projs.shape == (n_experts, 256, width)
+        assert experts.down_projs.shape == (n_experts, width, 256)
+
+
+def test_model_with_global_moe_shape_has_no_layer_configs():
+    from nemo_automodel.components.models.nemotron_v3.model import NemotronV3Model
+
+    config = MockNemotronV3Config(layers_block_type=["moe", "attention"])
+    model = NemotronV3Model(config, backend=_torch_backend())
+
+    assert model.moe_config.layer_configs is None
+    assert model.moe_config.for_layer(0) is model.moe_config
+    assert model.layers["0"].mixer.experts.gate_and_up_projs.shape[0] == config.n_routed_experts
+
+
+def test_model_without_global_or_per_layer_moe_shape_raises():
+    from nemo_automodel.components.models.nemotron_v3.model import NemotronV3Model
+
+    config = MockNemotronV3Config(layers_block_type=["moe", "attention"])
+    del config.n_routed_experts
+
+    with pytest.raises(AttributeError, match="n_routed_experts"):
+        NemotronV3Model(config, backend=_torch_backend())
+
+
+def test_model_reads_per_layer_moe_shape_from_block_config_objects():
+    from types import SimpleNamespace
+
+    from nemo_automodel.components.models.nemotron_v3.model import NemotronV3Model
+
+    # The released config class turns each block_configs entry into an object with attributes.
+    config = _per_layer_moe_config()
+    config.block_configs = [SimpleNamespace(**block) for block in config.block_configs]
+    model = NemotronV3Model(config, backend=_torch_backend())
+
+    assert sorted(model.moe_config.layer_configs) == [0, 2]
+    for layer_idx, n_experts, top_k, width in ((0, 4, 2, 64), (2, 6, 3, 96)):
+        assert model.layers[str(layer_idx)].mixer.gate.topk == top_k
+        experts = model.layers[str(layer_idx)].mixer.experts
+        assert experts.gate_and_up_projs.shape == (n_experts, 256, width)
+        assert experts.down_projs.shape == (n_experts, width, 256)
