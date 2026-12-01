@@ -43,7 +43,7 @@
 # which has no layout: every Transformer Engine GEMM runs NVFP4.
 #
 # Hardware and software: Blackwell GPUs with NVFP4 kernels (validated on GB300 only), Transformer Engine 2.19
-# or newer. NVFP4 grouped GEMMs take at most 64 experts per rank, so the 512 experts need ep_size >= 8.
+# or newer. The 512 experts were run at ep_size: 16 only (32 experts per rank).
 # Leave te_nvfp4.row_scaled_activation at false with cuBLAS older than 13.8.1 on GB300.
 # The quantized GEMMs need every size to be a multiple of 32: the tokens of a micro-batch
 # (local_batch_size x seq_length) and the layer widths, which this model satisfies. Other sizes stop the run
@@ -55,8 +55,8 @@
 #     tensor. With balanced routing that is 22 x 4 x 8192 rows = 1.9e9 elements (3.9e9 with local_batch_size:
 #     8); the learned gate of a randomly initialized model sent one rank up to 3.6 times the balanced rows
 #     (measured, below). A dispatch above 2**32 - 2**28 elements is quantized and multiplied in consecutive
-#     chunks of rows that each stay within that count, whatever its size. With te_grouped_tensor: true the
-#     limit is 2**31 and a larger dispatch stops the run, so this file leaves it off.
+#     chunks of rows that each stay within that count, whatever its size. With te_grouped_tensor: true a
+#     dispatch above 2**31 - 2**27 elements stops the run, so this file leaves it off.
 #   - Dense Transformer Engine linears are not checked. The largest one here, the Mamba input projection,
 #     holds 4 x 8192 x 18560 = 0.6e9 elements in its output.
 #   - The Mamba scan stops the run with an error above 2**31 - 1 projected elements: 15 or more sequences of

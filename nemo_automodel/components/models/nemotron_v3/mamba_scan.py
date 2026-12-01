@@ -524,11 +524,25 @@ class _KernelState:
         self.autocast_dtype = torch.float16
 
     def save_for_backward(self, *tensors: torch.Tensor | None) -> None:
-        """Receive the scan output and the norm statistics; the inputs node saves the rest."""
+        """Receive the scan output and the norm statistics; the inputs node saves the rest.
+
+        Args:
+            *tensors: The thirteen tensors mamba_ssm's forward saves, in its order. The fourth is the scan
+                output, of shape [batch, seqlen, nheads, headdim], and the eleventh the reciprocal RMS of
+                the norm, float32 of shape [ngroups * batch * seqlen]. Both are kept as they are, not
+                copied; the others are not read.
+        """
         self.scan_out, self.rstd = tensors[3], tensors[10]
 
     def take(self) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
-        """Return the output gradient, the scan output and the norm statistics, and stop holding them."""
+        """Return the output gradient, the scan output and the norm statistics, and stop holding them.
+
+        Returns:
+            ``dout``: gradient of the scan's output, tensor of shape [batch, seqlen, nheads * headdim], or
+            [batch, seqlen, out_dim] with an output projection, any strides; ``scan_out``: tensor of shape
+            [batch, seqlen, nheads, headdim]; ``rstd``: float32 tensor of shape [ngroups * batch * seqlen].
+            Each is the tensor handed in (not a copy), or None when none was handed in since the last call.
+        """
         tensors = (self.dout, self.scan_out, self.rstd)
         self.dout = self.scan_out = self.rstd = None
         return tensors
