@@ -1112,19 +1112,19 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
 
     def _forward_grouped_mm(
         self,
-        x,
-        token_mask,
-        weights,
-        indices,
-        gate_and_up_projs,
-        down_projs,
-        gate_up_proj_bias,
-        down_proj_bias,
-        n_local_experts,
-        experts_start_idx,
-        post_expert_output,
-        per_expert_output,
-    ):
+        x: torch.Tensor,
+        token_mask: torch.Tensor,
+        weights: torch.Tensor,
+        indices: torch.Tensor,
+        gate_and_up_projs: torch.Tensor,
+        down_projs: torch.Tensor,
+        gate_up_proj_bias: torch.Tensor | None,
+        down_proj_bias: torch.Tensor | None,
+        n_local_experts: int,
+        experts_start_idx: int,
+        post_expert_output: Callable[[torch.Tensor], torch.Tensor] | None,
+        per_expert_output: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None,
+    ) -> torch.Tensor:
         """Grouped GEMM forward path using torch._grouped_mm."""
         (
             sorted_token_ids,
