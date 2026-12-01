@@ -539,7 +539,10 @@ class TritonLinearLoRA(LinearLoRA):
 
 @functools.cache
 def _patched_linear_lora_class(linear_lora_cls: type[LinearLoRA], cls: type[nn.Module]) -> type[LinearLoRA]:
-    """Return the shared LoRA subclass for one adapter implementation and base linear class."""
+    """Return the LoRA subclass shared by every linear patched with this (adapter, base) class pair.
+
+    Cached for the process lifetime and never invalidated; per-module adapter state must stay on the instance.
+    """
     return type("PatchedLinearLoRA", (linear_lora_cls, cls), {})
 
 
