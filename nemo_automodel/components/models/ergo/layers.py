@@ -42,6 +42,42 @@ from nemo_automodel.components.moe.layers import Gate, MoE
 from nemo_automodel.components.moe.router_replay import replay_selection
 from nemo_automodel.components.moe.state_dict_utils import get_expert_slice_for_rank
 
+# Registered names of the modules whose parameters keep FP32 storage and FP32 compute under a lower-precision
+# branch policy: the token table, every normalization and residual scale, the router and the per-expert output
+# norm. The FSDP sidecar finds them by these names and gives each its own FP32 unit.
+FP32_OWNER_MODULE_NAMES: frozenset[str] = frozenset(
+    {
+        "embed_tokens",
+        "norm",
+        "attention_norm",
+        "q_norm",
+        "k_norm",
+        "post_attention_norm",
+        "post_attention_residual",
+        "ffn_norm",
+        "gate",
+        "output_transform",
+        "shared_norm",
+        "post_ffn_norm",
+        "post_ffn_residual",
+    }
+)
+# Name of the parameter-free child that marks a module as an FP32 owner when FSDP is handed that module on its
+# own, without the registered name above.
+FP32_OWNER_MARKER = "fp32_owner"
+
+
+class ErgoTokenEmbedding(nn.Embedding):
+    """FP32 token table [vocab, hidden].
+
+    The shared FSDP flows shard the input embedding as a unit of its own and hand over the bare module, so the
+    table names itself an FP32 owner with a parameter-free child. The child adds no state-dict entry.
+    """
+
+    def __init__(self, vocab_size: int, hidden_size: int) -> None:
+        super().__init__(vocab_size, hidden_size, dtype=torch.float32)
+        self.register_module(FP32_OWNER_MARKER, nn.Identity())
+
 
 class ErgoRMSNorm(nn.Module):
     """Learned FP32 RMSNorm; callers explicitly own any branch-output cast."""
@@ -212,6 +248,10 @@ class ErgoDenseFFN(nn.Module):
         self.up = initialize_linear_module(backend.linear, hidden_size, inner_size, dtype=dtype)
         self.down = initialize_linear_module(backend.linear, inner_size, hidden_size, dtype=dtype)
 
+    def set_cp_mesh(self, cp_mesh: DeviceMesh) -> None:
+        """Accept the stage's context-parallel mesh; the dense FFN has no router that needs it."""
+        del cp_mesh
+
     def forward(self, x: torch.Tensor, padding_mask: torch.Tensor | None = None) -> torch.Tensor:
         """Return [..., hidden] after BF16/FP32 projection and ReLU² rounding."""
         del padding_mask
@@ -244,6 +284,10 @@ class ErgoMoE(MoE):
         self._expert_norm_attached = True
         self.shared = ErgoDenseFFN(config.hidden_size, config.shared_intermediate_size, backend, moe_config.dtype)
         self.shared_norm = ErgoComputeRMSNorm(config.hidden_size, config.rms_norm_eps)
+
+    def set_cp_mesh(self, cp_mesh: DeviceMesh) -> None:
+        """Bind the stage's context-parallel mesh, which the router passes to the shared gate."""
+        self.cp_mesh = cp_mesh
 
     def __setattr__(self, name: str, value: torch.Tensor | nn.Module | None) -> None:
         """Keep the output norm with the experts when LoRA replaces the expert module, and freeze it."""

@@ -32,7 +32,7 @@ from nemo_automodel.components.models.common.tie_word_embeddings import (
 from nemo_automodel.components.models.common.utils import cast_model_to_dtype
 from nemo_automodel.components.models.ergo.config import ErgoConfig
 from nemo_automodel.components.models.ergo.context_parallel import shard_batch, shard_te_batch
-from nemo_automodel.components.models.ergo.layers import ErgoBlock, ErgoRMSNorm
+from nemo_automodel.components.models.ergo.layers import ErgoBlock, ErgoRMSNorm, ErgoTokenEmbedding
 from nemo_automodel.components.models.ergo.parallelization import ErgoParallelizer
 from nemo_automodel.components.models.ergo.rope import ErgoRotaryFrequencies
 from nemo_automodel.components.models.ergo.state_dict_adapter import ErgoStateDictAdapter
@@ -49,7 +49,7 @@ class ErgoModel(nn.Module):
         self.config = config
         self.backend = backend
         self.cp_mesh: DeviceMesh | None = None
-        self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, dtype=torch.float32)
+        self.embed_tokens = ErgoTokenEmbedding(config.vocab_size, config.hidden_size)
         rotary_frequencies = ErgoRotaryFrequencies(config)
         self.layers = nn.ModuleDict(
             {

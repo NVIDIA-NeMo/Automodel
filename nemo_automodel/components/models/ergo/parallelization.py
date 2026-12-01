@@ -15,13 +15,7 @@ from nemo_automodel.components.distributed import ModelParallelizer
 from nemo_automodel.components.distributed.config import FSDP2Config
 from nemo_automodel.components.distributed.mesh import MeshContext
 from nemo_automodel.components.distributed.parallelizer_utils import fully_shard_by_dtype
-from nemo_automodel.components.models.ergo.layers import (
-    ErgoExpertOutputNorm,
-    ErgoGate,
-    ErgoMoE,
-    ErgoResidual,
-    ErgoRMSNorm,
-)
+from nemo_automodel.components.models.ergo.layers import FP32_OWNER_MARKER, FP32_OWNER_MODULE_NAMES
 
 
 class ErgoParallelizer(ModelParallelizer):
@@ -74,8 +68,7 @@ class ErgoParallelizer(ModelParallelizer):
         model.model.cp_mesh = cp_mesh
         for layer in model.model.layers.values():
             layer.attention.setup_cp_attention(cp_mesh)
-            if isinstance(layer.feed_forward, ErgoMoE):
-                layer.feed_forward.cp_mesh = cp_mesh
+            layer.feed_forward.set_cp_mesh(cp_mesh)
 
     def _use_full_layer_activation_checkpointing(self, model: nn.Module) -> bool:
         """Checkpoint stateless residual blocks without wrapping the read-only MLP alias.
@@ -126,9 +119,14 @@ class ErgoParallelizer(ModelParallelizer):
         # Expert projections are direct Parameters while their FP32 output
         # transform is a child. Isolate that child first: a whole-tree minority
         # grouping cannot isolate direct projections from a different-dtype child.
-        for child in list(module.modules()):
-            if not isinstance(child, (nn.Embedding, ErgoRMSNorm, ErgoResidual, ErgoExpertOutputNorm, ErgoGate)):
-                continue
+        # The model declares its FP32 owners by registered name. A module handed
+        # over on its own has no name here and carries the marker child instead.
+        fp32_owners = [
+            child for name, child in module.named_modules() if name.rpartition(".")[2] in FP32_OWNER_MODULE_NAMES
+        ]
+        if FP32_OWNER_MARKER in dict(module.named_children()):
+            fp32_owners.insert(0, module)
+        for child in fp32_owners:
             if isinstance(child, FSDPModule) or all(parameter in owned for parameter in child.parameters()):
                 continue
             fully_shard_by_dtype(
