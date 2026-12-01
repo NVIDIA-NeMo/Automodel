@@ -141,6 +141,16 @@ logger = logging.getLogger(__name__)
 # ---------------------------
 #  Stateless helper functions
 # ---------------------------
+def _hook_owner(model_part: nn.Module) -> nn.Module:
+    """The module that defines a model part's optional training hooks: the wrapped model under DDP.
+
+    ``DistributedDataParallel`` does not expose its module's methods, while FSDP2 keeps the model's own class.
+    """
+    if isinstance(model_part, nn.parallel.DistributedDataParallel):
+        return model_part.module
+    return model_part
+
+
 def _get_model_name(cfg_model):
     if cfg_model.get("pretrained_model_name_or_path", None) is not None:
         return cfg_model.pretrained_model_name_or_path
@@ -1742,7 +1752,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         """
         metrics = {}
         for mp in self.model_parts:
-            hook = getattr(mp, "on_train_step_start", None)
+            hook = getattr(_hook_owner(mp), "on_train_step_start", None)
             if hook is not None:
                 metrics.update(hook(self.step_scheduler.step, self._get_dp_process_group(include_cp=False)) or {})
         return metrics
@@ -1754,7 +1764,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         projecting their weights back onto the unit sphere.
         """
         for mp in self.model_parts:
-            hook = getattr(mp, "on_optimizer_step", None)
+            hook = getattr(_hook_owner(mp), "on_optimizer_step", None)
             if hook is not None:
                 for opt in self.optimizer:
                     hook(opt)
