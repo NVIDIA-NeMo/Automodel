@@ -136,5 +136,8 @@ ci:
   max_steps: 2
   env_vars:
     REQUIRE_FINITE_METRICS: "true"
+  release:
+    # LR warmup must be shorter than the 2-step smoke run.
+    lr_scheduler.lr_warmup_steps: 1
   perf_testing:
     schedule: nightly

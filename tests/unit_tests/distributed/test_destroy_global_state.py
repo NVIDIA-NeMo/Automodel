@@ -14,6 +14,8 @@
 
 """Unit tests for ``destroy_global_state`` DeepEP-aware teardown ordering."""
 
+import os
+
 import nemo_automodel.components.distributed.init_utils as init_utils
 import nemo_automodel.components.moe.megatron.fused_a2a as fused_a2a
 
@@ -77,3 +79,53 @@ def test_initialize_distributed_already_initialized(monkeypatch):
     assert dist_info.world_size == 1
     assert dist_info.device == init_utils.torch.device("cpu")
     assert dist_info.is_main is True
+
+
+def _capture_nccl2_env_at_process_group_creation(monkeypatch) -> list[str | None]:
+    """Stub out process-group creation and record the backend selector it would have seen."""
+    seen: list[str | None] = []
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    monkeypatch.setenv("RANK", "1")
+    monkeypatch.setattr(init_utils.torch.distributed, "is_initialized", lambda: False)
+    monkeypatch.setattr(init_utils.torch.cuda, "device_count", lambda: 0)
+    monkeypatch.setattr(
+        init_utils.torch.distributed,
+        "init_process_group",
+        lambda **kwargs: seen.append(os.environ.get("TORCH_DIST_USE_NCCL2")),
+    )
+    monkeypatch.setattr(init_utils.torch.distributed, "barrier", lambda **kwargs: None)
+    monkeypatch.setattr(init_utils.torch.distributed, "get_rank", lambda: 1)
+    monkeypatch.setattr(init_utils.torch.distributed, "get_world_size", lambda: 2)
+    monkeypatch.setattr(init_utils.atexit, "register", lambda fn: fn)
+    return seen
+
+
+def test_initialize_distributed_legacy_nccl_selects_legacy_backend(monkeypatch):
+    # setenv then delenv so monkeypatch restores the variable after the test.
+    monkeypatch.setenv("TORCH_DIST_USE_NCCL2", "placeholder")
+    monkeypatch.delenv("TORCH_DIST_USE_NCCL2")
+    seen = _capture_nccl2_env_at_process_group_creation(monkeypatch)
+
+    init_utils.initialize_distributed(backend="nccl", legacy_nccl=True)
+
+    assert seen == ["0"]
+
+
+def test_initialize_distributed_keeps_default_backend_without_legacy_nccl(monkeypatch):
+    monkeypatch.setenv("TORCH_DIST_USE_NCCL2", "placeholder")
+    monkeypatch.delenv("TORCH_DIST_USE_NCCL2")
+    seen = _capture_nccl2_env_at_process_group_creation(monkeypatch)
+
+    init_utils.initialize_distributed(backend="nccl")
+
+    assert seen == [None]
+    assert "TORCH_DIST_USE_NCCL2" not in os.environ
+
+
+def test_initialize_distributed_legacy_nccl_keeps_explicit_environment_value(monkeypatch):
+    monkeypatch.setenv("TORCH_DIST_USE_NCCL2", "1")
+    seen = _capture_nccl2_env_at_process_group_creation(monkeypatch)
+
+    init_utils.initialize_distributed(backend="nccl", legacy_nccl=True)
+
+    assert seen == ["1"]
