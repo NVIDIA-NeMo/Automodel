@@ -152,7 +152,7 @@ class DoryModelParallelizer(ModelParallelizer):
         if getattr(backend, "linear", "torch") != "torch" or getattr(backend, "te_quantization", None) is not None:
             raise ValueError("Dory tensor parallelism requires backend.linear='torch' without te_fp8 / te_nvfp4.")
 
-    def _apply(self, model: nn.Module, device_mesh: DeviceMesh, **kwargs) -> nn.Module:
+    def _apply(self, model: nn.Module, device_mesh: DeviceMesh, *args, **kwargs) -> nn.Module:
         """Apply Dory's tensor- and context-parallel plans, then the shared AC / FSDP2 flow."""
         tp_mesh_name = kwargs.get("tp_mesh_name", "tp")
         if device_mesh[tp_mesh_name].size() > 1:
@@ -163,7 +163,7 @@ class DoryModelParallelizer(ModelParallelizer):
             kwargs["tp_shard_plan"] = dory_tensor_parallel_plan(model)
         if "cp" in (device_mesh.mesh_dim_names or ()) and device_mesh["cp"].size() > 1:
             _configure_context_parallel_attention(model, device_mesh["cp"])
-        return super()._apply(model, device_mesh, **kwargs)
+        return super()._apply(model, device_mesh, *args, **kwargs)
 
     def _apply_fsdp_sharding(
         self,
