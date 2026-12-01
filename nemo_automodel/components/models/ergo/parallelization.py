@@ -13,6 +13,7 @@ from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, OffloadPoli
 
 from nemo_automodel.components.distributed import ModelParallelizer
 from nemo_automodel.components.distributed.config import FSDP2Config
+from nemo_automodel.components.distributed.init_utils import get_world_size_safe
 from nemo_automodel.components.distributed.mesh import MeshContext
 from nemo_automodel.components.distributed.parallelizer_utils import fully_shard_by_dtype
 from nemo_automodel.components.models.ergo.layers import FP32_OWNER_MARKER, FP32_OWNER_MODULE_NAMES
@@ -58,6 +59,13 @@ class ErgoParallelizer(ModelParallelizer):
 
         if not isinstance(model, ErgoForCausalLM):
             raise TypeError("ErgoParallelizer requires an Ergo model or pipeline stage")
+        # The size-one FSDP path below serves single-rank meshes inside a larger job, such as pipeline stages.
+        # A job of one rank is not a layout this model trains in, and its first forward would fail on devices.
+        if get_world_size_safe() == 1:
+            raise ValueError(
+                "Ergo does not support training on a single rank (world size 1); its layouts combine expert "
+                "parallelism with pipeline or data parallelism. Launch at least two ranks."
+            )
         if mesh_context.tp_size != 1:
             raise ValueError("Ergo qualification currently requires TP1")
         if mesh_context.cp_size <= 1:

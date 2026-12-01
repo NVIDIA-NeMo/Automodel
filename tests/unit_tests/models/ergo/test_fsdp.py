@@ -62,14 +62,16 @@ def _worker(
             for layer in list(model.model.layers.values())[1:]:
                 assert layer.feed_forward.experts.output_transform.scale.to_local().shape == (2, 16)
         elif world_size == 1:
-            model.parallelizer.parallelize(
-                model,
-                MeshContext(
-                    device_mesh=mesh,
-                    strategy_config=FSDP2Config(mp_policy=policy),
-                    activation_checkpointing=activation_checkpointing,
-                ),
+            context = MeshContext(
+                device_mesh=mesh,
+                strategy_config=FSDP2Config(mp_policy=policy),
+                activation_checkpointing=activation_checkpointing,
             )
+            # A job of one rank is rejected at the public entry. The size-one FSDP path still serves
+            # single-rank meshes inside larger jobs, such as pipeline stages, so it is exercised directly.
+            with pytest.raises(ValueError, match="single rank"):
+                model.parallelizer.parallelize(model, context)
+            model.parallelizer._apply_unsharded(model, context)
         else:
             model.parallelizer._apply(
                 model,
@@ -136,7 +138,8 @@ def test_fsdp_activation_checkpointing_preserves_precision_and_parameter_ownersh
 
 
 @pytest.mark.timeout(180)
-def test_single_rank_fsdp_preserves_compute_rounding_and_fp32_master_gradients(tmp_path: Path) -> None:
+def test_single_rank_mesh_fsdp_preserves_compute_rounding_and_fp32_master_gradients(tmp_path: Path) -> None:
+    """A one-rank job is refused early; the size-one FSDP path keeps compute rounding and FP32 gradients."""
     mp.spawn(_worker, args=(str(tmp_path / "rendezvous"), False, True, 1), nprocs=1, join=True)
 
 
