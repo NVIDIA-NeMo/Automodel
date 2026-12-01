@@ -94,6 +94,55 @@ complete batches contribute to validation.
 
 ### Tulu 3: Packed Sequences with Context Parallelism
 
+The Tulu recipe reads packs that are prepared once and saved to disk; it does
+not tokenize or pack at startup. Packs made with another model's tokenizer
+cannot be reused. Prepare them as follows:
+
+1. Tokenize `allenai/tulu-3-sft-mixture` with the Ergo tokenizer through
+   `ChatDataset`, without padding or truncation. Only assistant turns are
+   supervised.
+2. Shuffle the documents with seed 1234.
+3. Pack them into 131,072-token THD rows with `pack_dataset`. A conversation
+   longer than a row is dropped whole. Each document is aligned to
+   `2 * cp_size` tokens: 64 for the recipe's CP32, 128 for CP64.
+4. Shuffle the packed rows with the same seed and save them at the recipe's
+   `dataset.dataset_path`.
+
+```python
+import random
+
+from torch.utils.data import Subset
+
+from nemo_automodel import NeMoAutoTokenizer
+from nemo_automodel.components.datasets.llm.chat_dataset import ChatDatasetConfig
+from nemo_automodel.components.datasets.llm.packed_sequence import pack_dataset
+
+seed = 1234
+tokenizer = NeMoAutoTokenizer.from_pretrained("/path/to/Ergo-bf16")
+dataset = ChatDatasetConfig(
+    path_or_dataset_id="allenai/tulu-3-sft-mixture",
+    split="train",
+    padding=False,
+    truncation=False,
+    unshifted=False,
+).build(tokenizer=tokenizer)
+indices = list(range(len(dataset)))
+random.Random(seed).shuffle(indices)
+packs = pack_dataset(
+    Subset(dataset, indices),
+    split=None,
+    packed_sequence_size=131072,
+    max_packs=416,  # 50 updates of 8 rows, plus 16 spare rows
+    padding_idx=tokenizer.pad_token_id,
+    drop_long_samples=True,
+    cp_size=1,
+    pad_to_multiple_of=64,  # 128 for CP64
+).shuffle(seed=seed)
+packs.save_to_disk("data/ergo_tulu3_packed128k/train")
+```
+
+This step needs the tokenizer files only: no model weights and no GPU.
+
 CP64 requires document alignment to 128 tokens (`2 * cp_size`). The measured
 CP64 run used a separately retained 128-aligned dataset; changing only the
 training YAML does not realign existing packs. Repacking the original 416 rows

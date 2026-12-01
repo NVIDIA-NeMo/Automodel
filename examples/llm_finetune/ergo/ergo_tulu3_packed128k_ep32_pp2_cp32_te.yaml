@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Experimental adaptation of Muse-Spark-open's 50-step frozen Tulu3 recipe.
 # Full 64-layer CP32/EP32, 128K memory, TE FusedAdam and convergence are unqualified.
-# Prepare Ergo-specific packs with prepare_tulu3_data.py; Muse token IDs cannot be reused.
+# The dataset path must contain Tulu3 128K THD packs made with the Ergo tokenizer; Muse token IDs
+# cannot be reused. The model page describes how to prepare them (seed 1234, 64-token alignment).
 recipe: TrainFinetuneRecipeForNextTokenPrediction
 seed: 1234
 step_scheduler:
