@@ -46,11 +46,10 @@ Widening on load also makes the usual "divide by the max first, then square"
 overflow dance unnecessary, so the 2-norm needs a single pass over the
 gradients instead of two.
 
-**In-place scaling.** Clipping multiplies every gradient by one coefficient and
-expert-parallel normalization divides the expert gradients by one ratio.
-``multi_tensor_mul_`` and ``multi_tensor_div_`` do that in one launch per
-device and dtype and reproduce the arithmetic of the per-tensor ``mul_`` /
-``div_`` they replace bit for bit (see their docstrings).
+**In-place scaling.** Clipping multiplies every gradient by one coefficient.
+``multi_tensor_mul_`` does that in one launch per device and dtype and
+reproduces the arithmetic of the per-tensor ``mul_`` it replaces bit for bit
+(see its docstring).
 """
 
 from __future__ import annotations
@@ -405,16 +404,6 @@ def _mul_by_dtype_(tensors: Sequence[torch.Tensor], factors: dict[torch.dtype, t
         )
 
 
-def _split_by_kernel_eligibility(tensors: Sequence[torch.Tensor]) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
-    """Split the non-empty ``tensors`` into those the kernels can address and the rest."""
-    eligible: list[torch.Tensor] = []
-    ineligible: list[torch.Tensor] = []
-    for t in tensors:
-        if t.numel():
-            (eligible if _kernel_eligible(t) else ineligible).append(t)
-    return eligible, ineligible
-
-
 def multi_tensor_mul_(tensors: Sequence[torch.Tensor], factor: torch.Tensor) -> None:
     """``t.mul_(factor)`` for every tensor, in one kernel launch per device and dtype.
 
@@ -435,39 +424,17 @@ def multi_tensor_mul_(tensors: Sequence[torch.Tensor], factor: torch.Tensor) -> 
         factor: 0-dim floating-point tensor on any device. It is never synchronized
             to the host.
     """
-    eligible, ineligible = _split_by_kernel_eligibility(tensors)
+    eligible: list[torch.Tensor] = []
+    for t in tensors:
+        if not t.numel():
+            continue
+        if _kernel_eligible(t):
+            eligible.append(t)
+        else:
+            t.mul_(factor.to(t.device))
     if eligible:
         factor64 = factor.detach().to(torch.float64)
         _mul_by_dtype_(eligible, {dtype: factor64.to(dtype).to(torch.float64) for dtype in {t.dtype for t in eligible}})
-    for t in ineligible:
-        t.mul_(factor.to(t.device))
-
-
-def multi_tensor_div_(tensors: Sequence[torch.Tensor], divisor: float) -> None:
-    """``t.div_(divisor)`` for every tensor, in one kernel launch per device and dtype.
-
-    The results are bit-identical to the per-tensor op on CUDA, which for a Python
-    scalar multiplies by the reciprocal: the reciprocal is taken in fp32 for BF16,
-    FP16 and FP32 tensors and in fp64 for FP64 tensors, and the product is rounded
-    once to the tensor's dtype. Tensors the kernel cannot address (non-CUDA,
-    non-contiguous, other dtypes) take the per-tensor op itself.
-
-    Args:
-        tensors: Plain local tensors of arbitrary shape, scaled in place. DTensor
-            gradients must already be unwrapped with ``to_local()``. No two entries
-            may share storage.
-        divisor: Python scalar.
-    """
-    eligible, ineligible = _split_by_kernel_eligibility(tensors)
-    if eligible:
-        reciprocals: dict[torch.dtype, torch.Tensor] = {}
-        for dtype in {t.dtype for t in eligible}:
-            arithmetic_dtype = torch.float64 if dtype == torch.float64 else torch.float32
-            reciprocal = torch.ones((), dtype=arithmetic_dtype) / torch.tensor(divisor, dtype=arithmetic_dtype)
-            reciprocals[dtype] = reciprocal.to(torch.float64).pin_memory()
-        _mul_by_dtype_(eligible, reciprocals)
-    for t in ineligible:
-        t.div_(divisor)
 
 
 # Elements per slice in the fallback path. Bounds the widened temporary to a

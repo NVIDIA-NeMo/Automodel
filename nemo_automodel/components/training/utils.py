@@ -28,7 +28,6 @@ from nemo_automodel.components.training.triton.grad_norm import (
 )
 from nemo_automodel.components.training.triton.grad_norm import (
     multi_tensor_absmax,
-    multi_tensor_div_,
     multi_tensor_mul_,
     multi_tensor_sumsq,
 )
@@ -167,6 +166,20 @@ def _local_gradient(gradient: torch.Tensor) -> torch.Tensor:
         The tensor itself, or a DTensor's local shard; both alias the gradient's storage.
     """
     return gradient.to_local() if isinstance(gradient, DTensor) else gradient
+
+
+def _foreach_div_by_device_and_dtype(gradients: list[torch.Tensor], divisor: float) -> None:
+    """Divide gradients in place with one ``torch._foreach_div_`` per device and dtype.
+
+    Args:
+        gradients: Rank-local gradient tensors of arbitrary shape; no two share storage.
+        divisor: Python scalar.
+    """
+    groups: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = {}
+    for gradient in gradients:
+        groups.setdefault((gradient.device, gradient.dtype), []).append(gradient)
+    for group in groups.values():
+        torch._foreach_div_(group, divisor)
 
 
 def _use_fused_grad_norm(representative: torch.Tensor, norm_type: float) -> bool:
@@ -776,8 +789,8 @@ def scale_grads_and_clip_grad_norm(
     ep_param_ids = _ep_local_expert_param_ids(model_parts, ep_axis_name) if moe_mesh is not None else None
 
     # Single pass over parameters to collect the gradients each scaling applies to. The
-    # divisions themselves run as one multi-tensor launch per dtype (multi_tensor_div_),
-    # not one launch per gradient: TE grouped experts alone hold thousands of tensors.
+    # divisions themselves run as one torch._foreach_div_ per device and dtype, not one
+    # op per gradient: TE grouped experts alone hold thousands of tensors.
     if pp_divisor is not None or ep_ratio is not None:
         pp_scaled_gradients: list[torch.Tensor] = []
         ep_scaled_gradients: list[torch.Tensor] = []
@@ -806,9 +819,9 @@ def scale_grads_and_clip_grad_norm(
                     if is_ep_sharded_dtensor or is_expert_param:
                         ep_scaled_gradients.append(_local_gradient(p.grad))
         if pp_divisor is not None:
-            multi_tensor_div_(pp_scaled_gradients, pp_divisor)
+            _foreach_div_by_device_and_dtype(pp_scaled_gradients, pp_divisor)
         if ep_ratio is not None:
-            multi_tensor_div_(ep_scaled_gradients, ep_ratio)
+            _foreach_div_by_device_and_dtype(ep_scaled_gradients, ep_ratio)
 
     # Clip with the existing PP/EP-aware helper
     return clip_grad_norm(

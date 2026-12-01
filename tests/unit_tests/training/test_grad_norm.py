@@ -19,7 +19,6 @@ from nemo_automodel.components.training.triton.grad_norm import (
     _CHUNK,
     HAVE_TRITON,
     _build_chunk_ends,
-    multi_tensor_div_,
     multi_tensor_mul_,
     multi_tensor_sumsq,
     sumsq_reference,
@@ -93,19 +92,15 @@ def _with_kernel_ineligible_tensors(tensors: list[torch.Tensor]) -> list[torch.T
 
 
 @pytest.mark.cpu_only
-def test_multi_tensor_scaling_on_cpu_applies_the_per_tensor_ops():
+def test_multi_tensor_mul_on_cpu_applies_the_per_tensor_op():
     tensors = [torch.linspace(-3, 3, 11).to(torch.bfloat16), torch.linspace(-1, 1, 5), torch.empty(0)]
     factor = torch.tensor(0.3712345678901234, dtype=torch.float64)
 
     multiplied = [t.clone() for t in tensors]
     multi_tensor_mul_(multiplied, factor)
-    divided = [t.clone() for t in tensors]
-    multi_tensor_div_(divided, 3.0)
 
     for original, actual in zip(tensors, multiplied, strict=True):
         assert torch.equal(actual, original.clone().mul_(factor))
-    for original, actual in zip(tensors, divided, strict=True):
-        assert torch.equal(actual, original.clone().div_(3.0))
 
 
 @pytest.mark.skipif(not HAVE_TRITON or not torch.cuda.is_available(), reason="requires Triton and CUDA")
@@ -117,19 +112,6 @@ def test_multi_tensor_mul_is_bit_identical_to_per_tensor_mul(factor_device, fact
     expected = [t.clone().mul_(operand.to(t.device)) for t in tensors]
 
     multi_tensor_mul_(tensors, operand)
-
-    for actual, reference in zip(tensors, expected, strict=True):
-        assert actual.dtype == reference.dtype
-        assert torch.equal(actual, reference)
-
-
-@pytest.mark.skipif(not HAVE_TRITON or not torch.cuda.is_available(), reason="requires Triton and CUDA")
-@pytest.mark.parametrize("divisor", [0.3712345678901234, 1.0, 3.0, 4.0, 6.0, 64.0])
-def test_multi_tensor_div_is_bit_identical_to_per_tensor_div(divisor):
-    tensors = _with_kernel_ineligible_tensors(_scale_test_tensors("cuda"))
-    expected = [t.clone().div_(divisor) for t in tensors]
-
-    multi_tensor_div_(tensors, divisor)
 
     for actual, reference in zip(tensors, expected, strict=True):
         assert actual.dtype == reference.dtype
