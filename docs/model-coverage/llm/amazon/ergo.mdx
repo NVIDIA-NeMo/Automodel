@@ -108,14 +108,7 @@ complete batches contribute to validation.
 
 ### Tulu 3: Packed Sequences with Context Parallelism
 
-Use the Ergo tokenizer to prepare assistant-supervised Tulu 3 packs. The
-[Tulu preparation helper](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/prepare_tulu3_data.py)
-shuffles documents with seed 1234, preserves document boundaries in THD
-metadata, and shuffles completed rows once more. Documents longer than a pack
-are dropped whole. Position IDs restart within each document.
-
-CP64 requires document alignment to 128 tokens (`2 * cp_size`). The helper's
-current default is 64-token alignment for the base CP32 recipe. The measured
+CP64 requires document alignment to 128 tokens (`2 * cp_size`). The measured
 CP64 run used a separately retained 128-aligned dataset; changing only the
 training YAML does not realign existing packs. Repacking the original 416 rows
 produced 432 rows while preserving all 63,347 documents and their real token
