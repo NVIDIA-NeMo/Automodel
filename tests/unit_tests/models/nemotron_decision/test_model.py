@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+from safetensors.torch import load_file, save_file
 from transformers.models.ministral3.configuration_ministral3 import Ministral3Config
 from transformers.models.ministral3.modeling_ministral3 import Ministral3Model
 
@@ -82,6 +83,27 @@ def test_parameter_names_match_the_checkpoint_layout(model):
     assert all(name.startswith(("encoder.", "diffusion_head.")) for name in names)
     assert model.get_output_embeddings() is model.diffusion_head
     assert model.get_input_embeddings() is model.encoder.embed_tokens
+
+
+@pytest.mark.parametrize("standard_names", [True, False], ids=["standard", "legacy"])
+def test_both_checkpoint_weight_layouts_load(model, tmp_path, standard_names):
+    """Current checkpoints name the weights ``model.*``/``lm_head.*``; earlier ones ``encoder.*``/``diffusion_head.*``."""
+    model.save_pretrained(tmp_path)
+    if standard_names:
+        weights = load_file(str(tmp_path / "model.safetensors"))
+        renamed = {
+            name.replace("encoder.", "model.", 1).replace("diffusion_head.", "lm_head.", 1): tensor
+            for name, tensor in weights.items()
+        }
+        assert set(renamed) != set(weights)
+        save_file(renamed, str(tmp_path / "model.safetensors"))
+
+    loaded = NemotronForDecision.from_pretrained(tmp_path)
+
+    expected = model.state_dict()
+    assert set(loaded.state_dict()) == set(expected)
+    for name, tensor in loaded.state_dict().items():
+        torch.testing.assert_close(tensor, expected[name], atol=0, rtol=0)
 
 
 def _bf16_model(**kwargs):
