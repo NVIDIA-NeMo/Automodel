@@ -18,7 +18,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeAlias
 
 from transformers import BatchEncoding, PreTrainedTokenizer
 
@@ -42,6 +42,8 @@ SPEAKERS = {
 # A descriptor for the shared data formatter's generation/reasoning feature
 # discovery. This tokenizer executes its ID protocol, never this Jinja string.
 CHAT_PROTOCOL = "{# Ergo token-ID protocol; reasoning_content #}{% generation %}{% endgeneration %}"
+
+JsonValue: TypeAlias = str | int | float | bool | None | list["JsonValue"] | dict[str, "JsonValue"]
 
 
 def _text(content: str | list[str | Mapping[str, str]] | None) -> str:
@@ -91,7 +93,7 @@ def _tool_definitions(tools: Sequence[Mapping[str, Any]]) -> str:
         function = tool["function"]
         parameters = function.get("parameters") or {}
         # Keep the complete schema in client key order and add the missing root defaults.
-        schema = {} if "type" in parameters else {"type": "object"}
+        schema: dict[str, JsonValue] = {} if "type" in parameters else {"type": "object"}
         if "type" not in parameters and "properties" not in parameters:
             schema["properties"] = {}
         for key, value in parameters.items():
