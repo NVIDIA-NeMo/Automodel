@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# Qualification template. Use a prepared reduced-size checkpoint first.
+# Qualification template. Use a reduced-size checkpoint first.
 # Distributed axes beyond FSDP remain disabled until GPU recipes are qualified.
 recipe: TrainFinetuneRecipeForNextTokenPrediction
 seed: 1234

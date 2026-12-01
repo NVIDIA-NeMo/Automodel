@@ -24,7 +24,7 @@ from nemo_automodel.components.datasets.llm.packed_sequence import pack_dataset
 def main() -> None:
     """Prepare a bounded number of assistant-supervised packs for the Tulu recipe."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model-path", required=True, help="Prepared Ergo checkpoint containing tokenizer assets")
+    parser.add_argument("--model-path", required=True, help="Ergo checkpoint directory containing tokenizer assets")
     parser.add_argument(
         "--dataset", default="allenai/tulu-3-sft-mixture", help="Hub ID or local messages JSONL/Parquet"
     )

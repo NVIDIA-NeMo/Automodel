@@ -3,7 +3,6 @@
 
 """Independent Ergo forward/backward, precision and lifecycle checks."""
 
-import json
 from pathlib import Path
 from unittest.mock import patch
 
@@ -16,7 +15,6 @@ from nemo_automodel.components.models.ergo.config import ErgoConfig
 from nemo_automodel.components.models.ergo.layers import ErgoAttention, ErgoLMHead, ErgoResidual
 from nemo_automodel.components.models.ergo.model import ErgoForCausalLM
 from tests.unit_tests._peft.test_lora_expert_post_transform import _cpu_grouped_mm
-from tools.checkpoint.prepare_ergo import canonical_name, expected_tensors, inspect_manifest, prepare
 
 
 def tiny_config(**overrides) -> ErgoConfig:
@@ -49,10 +47,66 @@ def use_cpu_grouped_mm() -> None:
     torch._grouped_mm = _cpu_grouped_mm
 
 
+# Published feed-forward tensors whose name or layout differs from the module state: published name, native name,
+# and whether the published matrix is the transpose of the module weight. Stated here independently of the adapter.
+PUBLISHED_FEED_FORWARD = {
+    "gate_kernel": ("gate.weight", True),
+    "router_bias": ("gate.e_score_correction_bias", False),
+    "up_proj": ("experts.gate_and_up_projs", False),
+    "down_proj": ("experts.down_projs", False),
+    "expert_output_norm.scale": ("experts.output_transform.scale", False),
+    "shared_up_proj": ("shared.up.weight", True),
+    "shared_down_proj": ("shared.down.weight", True),
+    "shared_expert_output_norm.scale": ("shared_norm.weight", False),
+}
+
+
+def published_shapes(config: ErgoConfig) -> dict[str, tuple[int, ...]]:
+    """Names and shapes of the tensors in a published checkpoint of this configuration."""
+    h, e, inner = config.hidden_size, config.num_experts, config.moe_intermediate_size
+    result = {
+        "tok_embeddings.weight": (config.vocab_size, h),
+        "output.weight": (config.vocab_size, h),
+        "norm.weight": (h,),
+    }
+    for layer in range(config.num_hidden_layers):
+        prefix = f"layers.{layer}."
+        result[prefix + "attention.wqkv.weight"] = (
+            (config.num_attention_heads + 2 * config.num_key_value_heads) * config.head_dim,
+            h,
+        )
+        result[prefix + "attention.wo.weight"] = (h, h)
+        for name in ("attention.q_norm", "attention.k_norm"):
+            result[prefix + name + ".weight"] = (config.head_dim,)
+        for name in ("attention_norm", "post_attention_norm", "ffn_norm", "post_ffn_norm"):
+            result[prefix + name + ".weight"] = (h,)
+        for name in ("post_attention_residual", "post_ffn_residual"):
+            result[prefix + name + ".scale"] = (h,)
+        ffn = prefix + "feed_forward."
+        if layer < config.num_dense_blocks:
+            result[ffn + "up.weight"] = (config.first_dense_intermediate_size, h)
+            result[ffn + "down.weight"] = (h, config.first_dense_intermediate_size)
+        else:
+            result.update(
+                {
+                    ffn + "gate_kernel": (h, e),
+                    ffn + "router_bias": (e,),
+                    ffn + "up_proj": (e, h, inner),
+                    ffn + "down_proj": (e, inner, h),
+                    ffn + "expert_output_norm.scale": (e, h),
+                    ffn + "shared_up_proj": (h, config.shared_intermediate_size),
+                    ffn + "shared_down_proj": (config.shared_intermediate_size, h),
+                    ffn + "shared_expert_output_norm.scale": (h,),
+                }
+            )
+    return result
+
+
 def raw_state(config: ErgoConfig) -> dict[str, torch.Tensor]:
+    """Random weights under the published names and layouts."""
     torch.manual_seed(17)
     state = {}
-    for name, shape in expected_tensors(config).items():
+    for name, shape in published_shapes(config).items():
         value = torch.randn(shape) * 0.06
         if "norm" in name:
             value = 1 + value
@@ -63,15 +117,18 @@ def raw_state(config: ErgoConfig) -> dict[str, torch.Tensor]:
 
 
 def native_state(raw: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """The module state that published weights ``raw`` stand for."""
     result = {}
     for key, value in raw.items():
-        if key.endswith((".up_proj", ".down_proj")):
-            prefix, leaf = key.rsplit(".", 1)
-            native = "gate_and_up_projs" if leaf == "up_proj" else "down_projs"
-            result[f"model.{prefix}.experts.{native}"] = value.clone()
+        if key == "tok_embeddings.weight":
+            name, transpose = "model.embed_tokens.weight", False
+        elif key == "output.weight":
+            name, transpose = "lm_head.weight", False
         else:
-            name, transpose = canonical_name(key)
-            result[name] = (value.t() if transpose else value).clone()
+            block, separator, leaf = key.partition(".feed_forward.")
+            leaf, transpose = PUBLISHED_FEED_FORWARD.get(leaf, (leaf, False))
+            name = "model." + block + separator + leaf
+        result[name] = (value.t() if transpose else value).clone()
     return result
 
 
@@ -203,54 +260,19 @@ def test_pipeline_materialization_keeps_fp32_masters_with_bf16_compute() -> None
     torch.testing.assert_close(model.state_dict(), expected, rtol=0, atol=0)
 
 
-def write_source(path: Path, config: ErgoConfig, raw: dict[str, torch.Tensor]) -> None:
-    path.mkdir()
-    (path / "config.json").write_text(config.to_json_string())
-    shards = []
-    for key, value in raw.items():
-        entries = [(key, value)]
-        if key.endswith((".up_proj", ".down_proj")):
-            entries = [(f"{key}[{i}:{i + 2}]", value[i : i + 2]) for i in range(0, config.num_experts, 2)]
-        for name, tensor in entries:
-            filename = f"model-{len(shards):05d}.safetensors"
-            save_file({name: tensor.contiguous()}, path / filename)
-            shards.append(
-                dict(
-                    shard=filename,
-                    tensor=name,
-                    dtype={torch.float32: "F32", torch.bfloat16: "BF16"}[tensor.dtype],
-                    shape=list(tensor.shape),
-                    written_bytes=(path / filename).stat().st_size,
-                    checksums={},
-                )
-            )
-    (path / "ergo_export_manifest.json").write_text(
-        json.dumps(dict(format="ergo_safetensors", format_version=1, shards=shards))
-    )
-
-
-def test_streamed_import_and_missing_slab(tmp_path):
+def test_published_checkpoint_loads_and_round_trips(tmp_path: Path) -> None:
+    """A checkpoint in the published layout loads as it is and is written back with the same tensors."""
     config = tiny_config()
     raw = raw_state(config)
-    source, destination = tmp_path / "source", tmp_path / "canonical"
-    write_source(source, config, raw)
-    record = prepare(source, destination, router_round_bf16=False, chunk_bytes=4096)
-    index = json.loads((destination / "model.safetensors.index.json").read_text())
-    canonical = {}
-    for shard in set(index["weight_map"].values()):
-        canonical.update(load_file(destination / shard))
+    save_file(raw, tmp_path / "model.safetensors")
     model = make_model(config)
-    imported = model.state_dict_adapter.from_hf(canonical)
-    model.load_state_dict(imported, strict=True)
+    model.load_state_dict(model.state_dict_adapter.from_hf(load_file(tmp_path / "model.safetensors")), strict=True)
     for key, value in native_state(raw).items():
         torch.testing.assert_close(model.state_dict()[key], value, rtol=0, atol=0)
-    assert record["shards"] == len(set(index["weight_map"].values()))
-    manifest_path = source / "ergo_export_manifest.json"
-    manifest = json.loads(manifest_path.read_text())
-    manifest["shards"].pop()
-    manifest_path.write_text(json.dumps(manifest))
-    with pytest.raises(ValueError, match="Missing tensor or expert range"):
-        inspect_manifest(source, config)
+    exported = model.state_dict_adapter.to_hf(model.state_dict())
+    assert {name: tuple(tensor.shape) for name, tensor in exported.items()} == published_shapes(config)
+    for name, tensor in exported.items():
+        torch.testing.assert_close(tensor, raw[name], rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
@@ -489,30 +511,3 @@ def test_router_bias_selects_but_does_not_weight_and_norm_is_per_expert():
         atol=2e-4,
         rtol=2e-3,
     )
-
-
-def test_source_router_rounding_and_import_failure_preflight(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
-    import tools.checkpoint.prepare_ergo as importer
-
-    config, source, destination = tiny_config(), tmp_path / "source", tmp_path / "canonical"
-    raw = raw_state(config)
-    write_source(source, config, raw)
-    with monkeypatch.context() as patch:
-        patch.setattr(importer.shutil, "disk_usage", lambda _: SimpleNamespace(free=0))
-        with pytest.raises(OSError, match="Insufficient destination space"):
-            prepare(source, destination)
-        assert not destination.exists()
-    record = prepare(source, destination)
-    index = json.loads((destination / "model.safetensors.index.json").read_text())
-    key = "model.layers.1.feed_forward.gate.weight"
-    gate = load_file(destination / index["weight_map"][key])[key]
-    torch.testing.assert_close(gate, raw["layers.1.feed_forward.gate_kernel"].t().bfloat16().float(), rtol=0, atol=0)
-    assert record["shards"] < record["tensors"]
-    manifest_path = source / "ergo_export_manifest.json"
-    manifest = json.loads(manifest_path.read_text())
-    manifest["shards"].append(manifest["shards"][-1])
-    manifest_path.write_text(json.dumps(manifest))
-    with pytest.raises(ValueError, match="duplicate shard"):
-        inspect_manifest(source, config)

@@ -19,7 +19,7 @@ from nemo_automodel.components.models.ergo.config import ErgoConfig
 from nemo_automodel.components.models.ergo.layers import ErgoExpertOutputNorm
 from nemo_automodel.components.moe.experts import GroupedExperts
 from nemo_automodel.components.moe.parallelizer import ExpertParallel
-from tests.unit_tests.models.ergo.test_model import use_cpu_grouped_mm
+from tests.unit_tests.models.ergo.test_model import make_model, use_cpu_grouped_mm
 
 
 def _worker(rank: int, rendezvous: str) -> None:
@@ -98,3 +98,39 @@ def _worker(rank: int, rendezvous: str) -> None:
 @pytest.mark.timeout(180)
 def test_ep_norm_ownership_ragged_empty_ranks_and_lora(tmp_path):
     mp.spawn(_worker, args=(str(tmp_path / "rendezvous"),), nprocs=2, join=True)
+
+
+def _checkpoint_destination_worker(rank: int, rendezvous: str) -> None:
+    torch.set_num_threads(1)
+    dist.init_process_group(
+        "gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=2, timeout=timedelta(seconds=90)
+    )
+    try:
+        mesh = init_device_mesh("cpu", (2,), mesh_dim_names=("ep",))
+        model = make_model()
+        experts = model.model.layers["1"].feed_forward.experts
+        parallelize_module(experts, mesh, ExpertParallel())
+        destinations = model.state_dict_adapter.to_hf(model.state_dict(), for_checkpoint_load=True)
+        # Each published expert tensor is one destination with all four experts, of which this rank holds two.
+        for name, shape in (("up_proj", (4, 16, 8)), ("down_proj", (4, 8, 16)), ("expert_output_norm.scale", (4, 16))):
+            destination = destinations[f"layers.1.feed_forward.{name}"]
+            assert tuple(destination.shape) == shape, name
+            assert tuple(destination.to_local().shape) == (2, *shape[1:]), name
+            destination.to_local().fill_(rank + 1.0)
+            # Rank 0 fills experts 0 and 1 and rank 1 fills experts 2 and 3.
+            rows = destination.full_tensor().flatten(1)
+            torch.testing.assert_close(rows, torch.tensor([1.0, 1.0, 2.0, 2.0])[:, None].expand_as(rows))
+        # What was written to the destinations is in the model's own expert rows.
+        native = model.state_dict_adapter.from_hf(destinations)
+        for name in ("gate_and_up_projs", "down_projs", "output_transform.scale"):
+            loaded = native[f"model.layers.1.feed_forward.experts.{name}"].to_local()
+            owned = experts.get_parameter(name).to_local()
+            assert torch.count_nonzero(loaded - (rank + 1.0)) == 0, name
+            assert torch.count_nonzero(owned - (rank + 1.0)) == 0, name
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.timeout(180)
+def test_published_expert_tensors_fill_the_experts_each_rank_owns(tmp_path):
+    mp.spawn(_checkpoint_destination_worker, args=(str(tmp_path / "rendezvous"),), nprocs=2, join=True)
