@@ -12,10 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+import signal
+import subprocess
+import sys
+import textwrap
+
 import pytest
 from datasets import Dataset
 
 from nemo_automodel.components.datasets.llm.packed_sequence import pack_dataset, tokenize_dataset_parallel
+
+pytestmark = pytest.mark.cpu_only
 
 
 class _FakeTokenizingDataset:
@@ -682,3 +690,119 @@ def test_neat_pack_num_proc_matches_serial():
     parallel = neat_pack_dataset(ds, split="train", pack_size=8, num_proc=3)
 
     assert parallel.to_list() == serial.to_list()
+
+
+class _WorkerIdentityDataset(_FakeTokenizingDataset):
+    def __getitem__(self, idx: int) -> dict:
+        return {**super().__getitem__(idx), "worker_pid": os.getpid()}
+
+
+def test_parallel_tokenization_runs_in_children() -> None:
+    materialized = tokenize_dataset_parallel(_WorkerIdentityDataset(n=2050), num_proc=2)
+
+    assert len(materialized) == 2050
+    assert all(pid != os.getpid() for pid in materialized["worker_pid"])
+
+
+@pytest.mark.parametrize("num_proc", [1, 2])
+@pytest.mark.parametrize("case", ["nullable_metadata", "empty_lists", "integer_width"])
+def test_materialization_reconciles_chunk_schemas(num_proc: int, case: str) -> None:
+    rows = [{"input_ids": [7], "labels": [11]} for _ in range(1025)]
+    if case == "nullable_metadata":
+        dataset = Dataset.from_dict(
+            {"input_ids": [[7]] * 1025, "labels": [[11]] * 1025, "meta": [None] * 1024 + [{"source": "x"}]}
+        )
+        rows = dataset.to_list()
+    elif case == "empty_lists":
+        rows[:1024] = [{"input_ids": [], "labels": []} for _ in range(1024)]
+        dataset = rows
+    else:
+        rows[-1]["input_ids"] = [2**31]
+        dataset = rows
+
+    materialized = tokenize_dataset_parallel(dataset, num_proc=num_proc)
+
+    assert materialized.to_list() == rows
+
+
+def _run_tokenization_subprocess(script: str) -> None:
+    """Bound hangs and kill the entire worker group if a regression prevents shutdown."""
+    with subprocess.Popen(
+        [sys.executable, "-c", textwrap.dedent(script)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        start_new_session=True,
+    ) as process:
+        try:
+            output, _ = process.communicate(timeout=45)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            output, _ = process.communicate()
+            pytest.fail(f"Tokenization subprocess hung:\n{output}")
+        assert process.returncode == 0, output
+
+
+def test_tokenization_reports_dead_worker() -> None:
+    _run_tokenization_subprocess(
+        """
+        import os
+        import signal
+        from concurrent.futures.process import BrokenProcessPool
+        from nemo_automodel.components.datasets.llm.packed_sequence import tokenize_dataset_parallel
+
+        class Rows:
+            def __len__(self):
+                return 2050
+
+            def __getitem__(self, index):
+                if index == 5:
+                    os.kill(os.getpid(), signal.SIGKILL)
+                return {"input_ids": [index], "labels": [index]}
+
+        try:
+            tokenize_dataset_parallel(Rows(), num_proc=2)
+        except BrokenProcessPool:
+            pass
+        else:
+            raise AssertionError("A killed worker must fail materialization")
+        """
+    )
+
+
+@pytest.mark.parametrize("parallelism", [None, "false", "true"])
+def test_forked_tokenizer_is_safe_after_parent_encoding(
+    monkeypatch: pytest.MonkeyPatch, parallelism: str | None
+) -> None:
+    monkeypatch.setenv("RAYON_NUM_THREADS", "2")
+    if parallelism is None:
+        monkeypatch.delenv("TOKENIZERS_PARALLELISM", raising=False)
+    else:
+        monkeypatch.setenv("TOKENIZERS_PARALLELISM", parallelism)
+    _run_tokenization_subprocess(
+        """
+        import os
+        from tokenizers import Tokenizer
+        from tokenizers.models import WordLevel
+        from tokenizers.pre_tokenizers import Whitespace
+        from nemo_automodel.components.datasets.llm.packed_sequence import tokenize_dataset_parallel
+
+        tokenizer = Tokenizer(WordLevel({"[UNK]": 0, "hello": 1, "world": 2}, unk_token="[UNK]"))
+        tokenizer.pre_tokenizer = Whitespace()
+        tokenizer.encode_batch(["hello world"] * 64)
+        parent_setting = os.environ.get("TOKENIZERS_PARALLELISM")
+
+        class Rows:
+            def __len__(self):
+                return 2050
+
+            def __getitem__(self, index):
+                ids = tokenizer.encode_batch(["hello world", "hello world"])[0].ids
+                return {"input_ids": ids, "labels": ids}
+
+        result = tokenize_dataset_parallel(Rows(), num_proc=2)
+        assert len(result) == 2050
+        assert result[0] == result[-1] == {"input_ids": [1, 2], "labels": [1, 2]}
+        assert os.environ.get("TOKENIZERS_PARALLELISM") == parent_setting
+        """
+    )

@@ -16,7 +16,9 @@ import itertools
 import logging
 import math
 import multiprocessing
+import os
 from collections.abc import Iterable
+from concurrent.futures import ProcessPoolExecutor
 
 import pyarrow as pa
 import torch
@@ -45,22 +47,27 @@ def _init_tokenize_worker(dataset: "torch.utils.data.Dataset") -> None:
         dataset: The map-style dataset the parent passed to ``tokenize_dataset_parallel``.
     """
     global _WORKER_DATASET
+    # A tokenizer may have used Rayon threads before the fork. Keep encoding serial in
+    # workers, as Dataset.map does, without changing the parent's environment.
+    os.environ["TOKENIZERS_PARALLELISM"] = "false"
     _WORKER_DATASET = dataset
 
 
 def _rows_to_table(rows: list[dict]) -> pa.Table:
     """Convert tokenized sample dicts to an Arrow table.
 
-    ``Dataset.from_list`` picks the column types, so ``input_ids`` becomes int32 and
+    ``Dataset.from_dict`` picks the column types, so ``input_ids`` becomes int32 and
     ``attention_mask`` int8 whenever the values fit, as ``datasets.Dataset.map`` stores them.
 
     Args:
-        rows: Tokenized samples with the same keys, each value a list of ints or a mapping.
+        rows: Tokenized samples, each value a list of ints or a mapping. Missing keys
+            are represented as nulls rather than dropping fields absent from the first row.
 
     Returns:
         A table with one row per sample and one column per key.
     """
-    return Dataset.from_list(rows).data.table
+    keys = dict.fromkeys(key for row in rows for key in row)
+    return Dataset.from_dict({key: [row.get(key) for row in rows] for key in keys}).data.table
 
 
 def _tokenize_index_range(bounds: tuple[int, int]) -> pa.Table:
@@ -116,8 +123,11 @@ def tokenize_dataset_parallel(dataset: "torch.utils.data.Dataset | Iterable[dict
         n = len(dataset)
         bounds = [(start, min(start + _TOKENIZE_CHUNK_ROWS, n)) for start in range(0, n, _TOKENIZE_CHUNK_ROWS)]
         context = multiprocessing.get_context("fork")
-        with context.Pool(num_proc, initializer=_init_tokenize_worker, initargs=(dataset,)) as pool:
-            tables.extend(pool.imap(_tokenize_index_range, bounds))
+        pool = ProcessPoolExecutor(num_proc, mp_context=context, initializer=_init_tokenize_worker, initargs=(dataset,))
+        try:
+            tables.extend(pool.map(_tokenize_index_range, bounds))
+        finally:
+            pool.shutdown(cancel_futures=True)
     else:
         rows = iter(dataset)
         while chunk := list(itertools.islice(rows, _TOKENIZE_CHUNK_ROWS)):
@@ -126,7 +136,9 @@ def tokenize_dataset_parallel(dataset: "torch.utils.data.Dataset | Iterable[dict
         return Dataset.from_list([])
     # One contiguous chunk: Arrow take() on a chunked list column concatenates every chunk on
     # each call, which makes per-pack gathers quadratic in the number of chunks.
-    table = pa.concat_tables(tables).combine_chunks()
+    # Chunks can infer null/list<null> from missing values or empty lists, and integer
+    # widths can differ. Reconcile these schemas instead of requiring identical inference.
+    table = pa.concat_tables(tables, promote_options="permissive").combine_chunks()
     del tables
     # An explicit fingerprint: without one, Dataset() pickles and hashes the whole in-memory table,
     # a transient of about three times its size.

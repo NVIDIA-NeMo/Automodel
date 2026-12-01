@@ -179,10 +179,10 @@ def _pack_chunk(
     dest = pack_of_token * pack_size + (token - start[first][pack_of_token])
 
     rows = pa.array(order)
-    id_values = pc.list_flatten(input_ids.take(rows)).to_numpy()
-    label_values = pc.list_flatten(labels.take(rows)).to_numpy()
+    id_values = pc.list_flatten(input_ids.take(rows)).to_numpy(zero_copy_only=False)
+    label_values = pc.list_flatten(labels.take(rows)).to_numpy(zero_copy_only=False)
     if loss_mask is not None:
-        mask_values = pc.list_flatten(loss_mask.take(rows)).to_numpy()
+        mask_values = pc.list_flatten(loss_mask.take(rows)).to_numpy(zero_copy_only=False)
         label_values = np.where(mask_values != 0, label_values, CROSS_ENTROPY_IGNORE_IDX)
 
     size = per_pack.size * pack_size
@@ -255,6 +255,14 @@ def neat_pack_dataset(
     input_ids = table.column("input_ids").chunk(0)
     labels = table.column("labels").chunk(0)
     loss_mask = table.column("loss_mask").chunk(0) if "loss_mask" in table.column_names else None
+    if loss_mask is not None and loss_mask.null_count:
+        # A missing per-row mask means full supervision. Arrow represents absent keys
+        # as null lists; fill those before checking lengths and flattening the masks.
+        unmasked = pa.ListArray.from_arrays(
+            input_ids.offsets,
+            pa.array(np.ones(len(input_ids.values), dtype=loss_mask.type.value_type.to_pandas_dtype())),
+        )
+        loss_mask = pc.if_else(pc.is_null(loss_mask), unmasked, loss_mask)
     lengths = pc.list_value_length(input_ids).to_numpy().astype(np.int64)
     for name, column in (("labels", labels), ("loss_mask", loss_mask)):
         if column is not None and not np.array_equal(lengths, pc.list_value_length(column).to_numpy()):

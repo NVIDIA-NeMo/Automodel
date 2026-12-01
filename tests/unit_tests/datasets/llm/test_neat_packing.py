@@ -15,6 +15,7 @@
 
 import random
 
+import numpy as np
 import pytest
 import torch
 from datasets import Dataset, DatasetDict
@@ -27,6 +28,8 @@ from nemo_automodel.components.datasets.llm.neat_packing import (
 from nemo_automodel.components.datasets.utils import neat_packed_collater
 from nemo_automodel.components.models.common.packed_seq import indexed_mask_to_4d_block_causal
 from nemo_automodel.components.models.common.packing import PackingCapabilities, get_packing_capabilities
+
+pytestmark = pytest.mark.cpu_only
 
 
 class TestGreedyKnapsack:
@@ -157,6 +160,45 @@ class TestPackMatchesReference:
         for packed in (few_docs, many_docs):
             assert packed.features["labels"].feature.dtype == "int64"
             assert packed.features["position_ids"].feature.dtype == "int64"
+
+    @pytest.mark.parametrize("num_proc", [1, 2])
+    @pytest.mark.parametrize("masked_index", [0, 1, 1024])
+    def test_optional_masks_per_row(self, num_proc: int, masked_index: int) -> None:
+        samples = [{"input_ids": [i], "labels": [i]} for i in range(1025)]
+        samples[masked_index]["loss_mask"] = [0]
+
+        packed = neat_pack_dataset(samples, split="train", pack_size=8, num_proc=num_proc)
+
+        assert packed.to_list() == _reference_packs(samples, pack_size=8, padding_idx=0)
+
+    @pytest.mark.parametrize("num_proc", [1, 2])
+    @pytest.mark.parametrize("mask", [[True, False], torch.tensor([True, False]), np.array([True, False])])
+    def test_boolean_loss_mask(self, num_proc: int, mask: list[bool] | torch.Tensor | np.ndarray) -> None:
+        """Preserve boolean supervision masks.
+
+        Args:
+            num_proc: Tokenization workers.
+            mask: Boolean mask of shape [tokens], aligned with the two input tokens.
+        """
+        packed = neat_pack_dataset(
+            [{"input_ids": [1, 2], "labels": [11, 22], "loss_mask": mask}],
+            split="train",
+            pack_size=4,
+            num_proc=num_proc,
+        )
+
+        assert packed[0]["labels"] == [11, -100, -100, -100]
+
+    @pytest.mark.parametrize("num_proc", [1, 2])
+    def test_empty_document_is_padded(self, num_proc: int) -> None:
+        packed = neat_pack_dataset([{"input_ids": [], "labels": []}], split="train", pack_size=4, num_proc=num_proc)
+
+        assert packed[0] == {
+            "input_ids": [0] * 4,
+            "labels": [-100] * 4,
+            "attention_mask": [0] * 4,
+            "position_ids": [0] * 4,
+        }
 
 
 class TestNeatPackDataset:
