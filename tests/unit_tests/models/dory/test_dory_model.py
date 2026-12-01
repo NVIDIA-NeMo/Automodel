@@ -155,6 +155,34 @@ def test_normalize_ngpt_weights_after_optimizer_step():
         torch.testing.assert_close(norms, torch.ones_like(norms), atol=1e-5, rtol=0, msg=name)
 
 
+def test_dory_default_backend_is_resolved_to_the_reference_kernels():
+    # Recipes read the model's kernel selection (e.g. ``backend.te_quantization``); ``None`` keeps SDPA + torch.
+    backend = DoryForCausalLM(tiny_config()).backend
+    assert (backend.attn, backend.linear, backend.te_fp8) == ("sdpa", "torch", None)
+
+
+def test_dory_training_with_the_optimizer_hook_lowers_loss_and_keeps_weights_on_sphere():
+    """Short functional check of the training contract the fine-tuning recipe follows."""
+    torch.manual_seed(0)
+    cfg = tiny_config()
+    model = DoryForCausalLM(cfg).train()
+    opt = torch.optim.Adam(model.parameters(), lr=1e-2, betas=(0.9, 0.95))
+    ids = torch.randint(0, cfg.vocab_size, (4, 16))
+    losses = []
+    for step in range(20):
+        model.on_train_step_start(step)
+        loss = model(input_ids=ids, labels=ids).loss
+        loss.backward()
+        opt.step()
+        opt.zero_grad()
+        model.on_optimizer_step(opt)
+        losses.append(loss.item())
+    assert losses[-1] < 0.8 * losses[0]
+    for name, weight, axis in model.ngpt_weight_specs():
+        norms = weight.float().norm(dim=axis)
+        torch.testing.assert_close(norms, torch.ones_like(norms), atol=1e-5, rtol=0, msg=name)
+
+
 def test_normalize_ngpt_weights_skips_frozen():
     model = DoryForCausalLM(tiny_config())
     emb = model.backbone.embeddings.weight

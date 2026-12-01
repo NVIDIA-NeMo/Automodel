@@ -1,0 +1,79 @@
+---
+title: "NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16"
+description: "Fine-tune NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16, a looped nGPT language model, with NeMo AutoModel's native implementation and a checked-in SQuAD recipe."
+slug: model-coverage/large-language-models/nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16
+---
+
+[NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16) is a looped decoder.
+An input block, a recurrent block that runs several times (two loops by default), and an output block are built from nGPT layers.
+Their hidden states and canonical weights stay on the unit sphere.
+NeMo AutoModel runs its own `DoryForCausalLM` with fused projections and Triton nGPT kernels, so the checkpoint loads without remote code.
+
+## Fine-Tune Dory1.0-4B
+
+Follow the [installation instructions](/get-started/installation), then run the recipe from the repository root:
+
+```bash
+automodel examples/llm_finetune/dory/dory1_0_4b_squad.yaml --nproc-per-node 8
+```
+
+## Choose a Workflow
+
+| Goal | Start Here |
+| --- | --- |
+| Full-parameter SFT on SQuAD | Use the [recipe configuration](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/dory/dory1_0_4b_squad.yaml). |
+
+### Configuration
+
+| Setting | Configuration |
+| --- | --- |
+| Hardware | - |
+| Strategy | FSDP2; `tp_size=1`, `cp_size=1` |
+| Nodes | - |
+| Features | fp32 parameters and Adam moments, bf16 compute |
+| Advanced | - |
+
+<Note>
+nGPT weights must stay on the unit sphere. After every optimizer step the recipe calls the model's `on_optimizer_step` hook, which renormalizes them, also for FSDP2 shards and CPU-offloaded parameters.
+The optimizer follows the nGPT recipe: Adam without weight decay, no warmup and a cosine decay to 0.
+
+</Note>
+
+On GPUs with less memory, keep the parameters, gradients and Adam state in host memory:
+
+```bash
+automodel examples/llm_finetune/dory/dory1_0_4b_squad.yaml --nproc-per-node 2 \
+  --distributed.offload_policy._target_ torch.distributed.fsdp.CPUOffloadPolicy \
+  --distributed.activation_checkpointing true
+```
+
+## Looped Training Options
+
+`DoryForCausalLM` takes training-only constructor arguments, set under `model:` in the recipe. They do not change the saved `config.json`.
+
+| Argument | Effect |
+| --- | --- |
+| `loop_schedule` | Draws the number of recurrent loops per step, optionally one loop on a rotating group of data-parallel ranks. Needs `fsdp_root_layers` to cover the recurrent block when data-parallel ranks differ. |
+| `truncation_depth` | Backpropagates through the last loops only. |
+| `checkpoint_group_size`, `checkpoint_free_layers` | Grouped activation checkpointing; replaces `distributed.activation_checkpointing`. |
+| `fsdp_root_layers` | Blocks kept in the root FSDP unit, for example `16-55` for the recurrent block. |
+
+Packed sequences need `model.backend.attn: te`; unpacked batches use SDPA.
+
+## Model Reference
+
+### Model Architecture
+
+| Property | Value |
+| --- | --- |
+| Task | Text generation |
+| Architecture | `DoryForCausalLM` |
+| Parameters | 4B |
+
+### Available Models
+
+- [`nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16`](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16)
+
+## Related Resources
+
+- [LLM Fine-Tuning Guide](/recipes-e2e-examples/sft-peft)

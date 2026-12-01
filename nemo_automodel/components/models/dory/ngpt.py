@@ -28,7 +28,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed.tensor import DTensor, Shard
 
-__all__ = ["normalize_ngpt_weights"]
+__all__ = ["normalize_ngpt_weight_", "normalize_ngpt_weights"]
 
 
 @torch.no_grad()
@@ -60,10 +60,22 @@ def normalize_ngpt_weights(specs: Iterable[tuple[str, torch.Tensor, int]], optim
             _normalize_(local_param, axis, param, eps)
 
 
+@torch.no_grad()
+def normalize_ngpt_weight_(weight: torch.Tensor, axis: int, eps: float = 1e-6) -> None:
+    """Project one weight onto the unit sphere along ``axis`` in place (plain, DTensor or CPU-offloaded shards)."""
+    _normalize_(weight._local_tensor if isinstance(weight, DTensor) else weight, axis, weight, eps)
+
+
 def _normalize_(local: torch.Tensor, axis: int, param: torch.Tensor, eps: float) -> None:
     sq = local.float().square().sum(dim=axis, keepdim=True)
     for group in _reduction_groups(param, axis):
-        dist.all_reduce(sq, group=group)
+        if sq.device.type == "cpu" and dist.get_backend(group) == "nccl":
+            # CPU-offloaded shards (FSDP2 CPUOffloadPolicy): NCCL reduces only device tensors.
+            on_device = sq.to(torch.device("cuda", torch.cuda.current_device()))
+            dist.all_reduce(on_device, group=group)
+            sq = on_device.cpu()
+        else:
+            dist.all_reduce(sq, group=group)
     local.copy_((local.float() / (sq.sqrt() + eps)).to(local.dtype))
 
 

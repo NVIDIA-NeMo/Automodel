@@ -61,7 +61,7 @@ from nemo_automodel.components.models.common.tie_word_embeddings import (
 )
 from nemo_automodel.components.models.dory import ngpt_kernels
 from nemo_automodel.components.models.dory.config import DoryConfig
-from nemo_automodel.components.models.dory.ngpt import normalize_ngpt_weights
+from nemo_automodel.components.models.dory.ngpt import normalize_ngpt_weight_, normalize_ngpt_weights
 from nemo_automodel.components.models.dory.parallelization import PARALLELIZER
 
 __all__ = [
@@ -696,8 +696,11 @@ class DoryPreTrainedModel(PreTrainedModel):
 
         std = self.config.initializer_range
         for weight, axis in _module_ngpt_specs(module):
+            if getattr(weight, "_is_hf_initialized", False):
+                continue
             init.normal_(weight, 0.0, std)
-            init.copy_(weight, _normalize_along(weight, axis))
+            # Shard-local with a reduction across shards: also correct for FSDP2 DTensor and CPU-offloaded shards.
+            normalize_ngpt_weight_(weight, axis, NGPT_EPS)
         if isinstance(module, DoryLMHead):
             init.constant_(module.logit_scale, std)
         elif isinstance(module, DoryAttention):
@@ -769,7 +772,8 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
             raise ValueError(f"truncation_depth must be >= 1 or None, got {truncation_depth}")
         if checkpoint_group_size < 0 or checkpoint_free_layers < 0:
             raise ValueError("checkpoint_group_size and checkpoint_free_layers must be >= 0")
-        self.backend = backend
+        # ``None`` keeps the reference numerics (torch linears, SDPA); recipes read the resolved kernel selection.
+        self.backend = backend if backend is not None else BackendConfig(attn="sdpa", linear="torch", rope_fusion=False)
         self.loop_schedule = LoopSchedule.from_config(loop_schedule) if loop_schedule is not None else None
         self.fsdp_root_layers = parse_layer_ids(fsdp_root_layers) if fsdp_root_layers is not None else []
         self.backbone = DoryBackbone(
@@ -954,11 +958,6 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
 # ---------------------------------------------------------------------------------------------------
 # nGPT weight normalization (training): the unit-sphere projection applied after every optimizer step.
 # ---------------------------------------------------------------------------------------------------
-
-
-def _normalize_along(weight: torch.Tensor, axis: int) -> torch.Tensor:
-    w = weight.float()
-    return (w / (w.square().sum(dim=axis, keepdim=True).sqrt() + NGPT_EPS)).to(weight.dtype)
 
 
 def _module_ngpt_specs(module: nn.Module) -> list[tuple[torch.Tensor, int]]:

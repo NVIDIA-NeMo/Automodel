@@ -337,6 +337,8 @@ navigation:
                 path: ../../model-coverage/llm/nvidia/nvidia-nemotron-3-ultra-550b-a55b-bf16.mdx
               - page: "NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16"
                 path: ../../model-coverage/llm/nvidia/nvidia-nemotron-3-5-lightning-30b-a3b-bf16.mdx
+              - page: "NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16"
+                path: ../../model-coverage/llm/nvidia/nvidia-nemotron-labs-dory1-0-4b-bf16.mdx
               - page: "NVIDIA-Nemotron-Nano-9B-v2"
                 path: ../../model-coverage/llm/nvidia/nvidia-nemotron-nano-9b-v2.mdx
           - section: "OpenAI"
