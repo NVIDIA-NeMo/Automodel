@@ -733,6 +733,34 @@ def _apply_bias(value, bias, tokens_per_expert, permuted_probs=None, reuse_input
     return (flat_value + expanded_bias).view(shape).to(value.dtype)
 
 
+def _post_expert_output(
+    post_expert_output: Callable[[torch.Tensor], torch.Tensor],
+    values: torch.Tensor,
+    tokens_per_expert: torch.Tensor | None,
+) -> torch.Tensor:
+    """Call the ``post_expert_output`` callback of a grouped GEMM expert path.
+
+    A callback receives the expert outputs alone. A callback that sets ``takes_tokens_per_expert = True`` also
+    receives the row counts of the expert segments as a second argument, for an operation that differs per expert.
+
+    Args:
+        post_expert_output: Callback from expert outputs to a tensor of the same shape.
+        values: Expert outputs [routed_tokens, hidden] grouped by local expert in ascending order, or the
+            placeholder row [hidden] or [1, hidden] of a rank that received no tokens.
+        tokens_per_expert: Integer row counts [local_experts] of the segments of ``values``, or ``None`` for the
+            placeholder row, which is computed with the first local expert.
+
+    Returns:
+        The callback's result, with the shape of ``values``.
+    """
+    if not getattr(post_expert_output, "takes_tokens_per_expert", False):
+        return post_expert_output(values)
+    if tokens_per_expert is None:
+        one_row = torch.ones(1, dtype=torch.long, device=values.device)
+        return post_expert_output(values.reshape(1, -1), one_row).reshape(values.shape)
+    return post_expert_output(values, tokens_per_expert)
+
+
 class GroupedExperts(TransposedMatrixModule, nn.Module):
     """
     Sparse MoE implementation using all-gather/reduce-scatter primitives.
@@ -885,7 +913,9 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
             post_expert_output: Optional operation applied independently to each
                 routed expert output after its down projection and before the
                 routing-weighted top-k reduction. The input and output layout is
-                ``[routed_tokens, expert_dim]``.
+                ``[routed_tokens, expert_dim]``. On the grouped GEMM path, a callback
+                with ``takes_tokens_per_expert = True`` also receives the per-expert
+                row counts ``[local_experts]``.
 
         Returns:
             torch.Tensor: Output tensor after expert computation.
@@ -1155,7 +1185,7 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
                 )
 
             if post_expert_output is not None:
-                output2 = post_expert_output(output2)
+                output2 = _post_expert_output(post_expert_output, output2, tokens_per_expert)
 
             if self.config.apply_router_weight_after_down:
                 # Chunked custom-autograd multiply (saves the raw inputs only);
@@ -1172,7 +1202,7 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
             output1_ = self.expert_activation_grouped(output1, weights[0, 0, None].unsqueeze(0))
             output2 = torch.matmul(output1_, down_projs[0])
             if post_expert_output is not None:
-                output2 = post_expert_output(output2)
+                output2 = _post_expert_output(post_expert_output, output2, None)
             if self.config.apply_router_weight_after_down:
                 y[0, 0] += output2[0]
             else:
@@ -1736,7 +1766,9 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
                 Shape is [num_tokens, num_activated_experts].
             post_expert_output: Optional operation applied to dispatched expert
                 outputs with shape ``[routed_tokens, expert_dim]`` after the
-                down projection and before token combine.
+                down projection and before token combine. A callback with
+                ``takes_tokens_per_expert = True`` also receives the per-expert
+                row counts ``[local_experts]``.
 
         Returns:
             torch.Tensor: Output tensor after expert computation.
@@ -1849,7 +1881,7 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
                 )
 
         if post_expert_output is not None:
-            output2 = post_expert_output(output2)
+            output2 = _post_expert_output(post_expert_output, output2, tokens_per_expert)
 
         if self.config.apply_router_weight_after_down and not router_weight_already_applied:
             # HybridEP/DeepEP combine expects the expert activation dtype. Keep

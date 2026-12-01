@@ -1,0 +1,518 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Independent Ergo forward/backward, precision and lifecycle checks."""
+
+import json
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+import torch
+from safetensors.torch import load_file, save_file
+
+from nemo_automodel.components.models.common import BackendConfig
+from nemo_automodel.components.models.ergo.config import ErgoConfig
+from nemo_automodel.components.models.ergo.layers import ErgoAttention, ErgoLMHead, ErgoResidual
+from nemo_automodel.components.models.ergo.model import ErgoForCausalLM
+from tests.unit_tests._peft.test_lora_expert_post_transform import _cpu_grouped_mm
+from tools.checkpoint.prepare_ergo import canonical_name, expected_tensors, inspect_manifest, prepare
+
+
+def tiny_config(**overrides) -> ErgoConfig:
+    values = dict(
+        hidden_size=16,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=4,
+        vocab_size=64,
+        num_experts=4,
+        num_experts_per_tok=2,
+        first_dense_intermediate_size=32,
+        moe_intermediate_size=8,
+        shared_intermediate_size=16,
+        max_position_embeddings=1024,
+        local_attention_window=3,
+        torch_dtype="float32",
+    )
+    values.update(overrides)
+    return ErgoConfig(**values)
+
+
+def backend() -> BackendConfig:
+    return BackendConfig(attn="sdpa", linear="torch", experts="torch_mm", dispatcher="torch", rope_fusion=False)
+
+
+def use_cpu_grouped_mm() -> None:
+    """Install the CPU grouped GEMM in a spawned worker, which the autouse fixture does not reach."""
+    torch._grouped_mm = _cpu_grouped_mm
+
+
+def raw_state(config: ErgoConfig) -> dict[str, torch.Tensor]:
+    torch.manual_seed(17)
+    state = {}
+    for name, shape in expected_tensors(config).items():
+        value = torch.randn(shape) * 0.06
+        if "norm" in name:
+            value = 1 + value
+        if name.endswith("router_bias"):
+            value = torch.arange(config.num_experts).float() * 0.01
+        state[name] = value
+    return state
+
+
+def native_state(raw: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    result = {}
+    for key, value in raw.items():
+        if key.endswith((".up_proj", ".down_proj")):
+            prefix, leaf = key.rsplit(".", 1)
+            native = "gate_and_up_projs" if leaf == "up_proj" else "down_projs"
+            result[f"model.{prefix}.experts.{native}"] = value.clone()
+        else:
+            name, transpose = canonical_name(key)
+            result[name] = (value.t() if transpose else value).clone()
+    return result
+
+
+def make_model(config: ErgoConfig | None = None) -> ErgoForCausalLM:
+    model = ErgoForCausalLM(config or tiny_config(), backend=backend())
+    model.initialize_weights(torch.device("cpu"), torch.float32)
+    return model
+
+
+def test_bf16_head_preserves_fp32_projection_adjoint():
+    torch.manual_seed(25)
+    head = ErgoLMHead(16, 64, dtype=torch.bfloat16, logits_dtype=torch.float32)
+    hidden = torch.randn(7, 16, dtype=torch.bfloat16).requires_grad_()
+    expected_hidden = hidden.detach().clone().requires_grad_()
+    expected_weight = head.weight.detach().clone().requires_grad_()
+    upstream = torch.randn(7, 64)  # Deliberately not rounded to BF16.
+    actual = head(hidden)
+    expected = torch.nn.functional.linear(expected_hidden.float(), expected_weight.float())
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    actual.backward(upstream)
+    expected.backward(upstream)
+    torch.testing.assert_close(hidden.grad, expected_hidden.grad, rtol=0, atol=0)
+    torch.testing.assert_close(head.weight.grad, expected_weight.grad, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_chunked_head_loss_preserves_projection_gradients(dtype):
+    from nemo_automodel.components.loss.chunked_ce import ChunkedCrossEntropy
+
+    torch.manual_seed(25)
+    head = ErgoLMHead(16, 64, dtype=dtype, logits_dtype=torch.float32)
+    hidden = torch.randn(2, 7, 16, dtype=dtype, requires_grad=True)
+    labels = torch.randint(0, 64, (2, 7))
+    labels[0, 2] = -100
+    expected_hidden = hidden.detach().clone().requires_grad_()
+    expected_weight = head.weight.detach().clone().requires_grad_()
+    criterion = ChunkedCrossEntropy(chunk_len=3, reduction="mean", compile=False)
+    criterion.validate_lm_head(head)
+    actual = criterion(hidden, labels, head.weight, lm_head=head)
+    expected = torch.nn.functional.cross_entropy(
+        torch.nn.functional.linear(expected_hidden.float(), expected_weight.float()).flatten(0, 1), labels.flatten()
+    )
+    torch.testing.assert_close(actual, expected)
+    actual.backward()
+    expected.backward()
+    torch.testing.assert_close(hidden.grad, expected_hidden.grad, rtol=2e-4, atol=2e-5)
+    torch.testing.assert_close(head.weight.grad, expected_weight.grad, rtol=2e-4, atol=2e-5)
+
+
+def test_extreme_residual_scales_have_finite_gradients():
+    residual = ErgoResidual(7)
+    with torch.no_grad():
+        residual.scale.copy_(torch.tensor([-1000.0, -100.0, -1.0, 0.0, 1.0, 100.0, 1000.0]))
+    branch, stream = torch.randn(3, 7, requires_grad=True), torch.randn(3, 7, requires_grad=True)
+    (residual(branch, stream) * torch.randn(3, 7)).sum().backward()
+    for gradient in (residual.scale.grad, branch.grad, stream.grad):
+        assert torch.isfinite(gradient).all()
+    assert residual.scale.grad[2:5].abs().sum() > 0
+
+
+def test_training_update_roundtrip_preserves_unrounded_router():
+    model = make_model()
+    optimizer = torch.optim.AdamW(model.parameters(), lr=0.001)
+    ids = torch.tensor([[3, 7, 1, 9, 4]])
+    model(ids, labels=ids).loss.backward()
+    optimizer.step()
+    saved = model.state_dict_adapter.to_hf(model.state_dict())
+    restored = make_model()
+    restored.load_state_dict(restored.state_dict_adapter.from_hf(saved), strict=True)
+    for name, value in model.state_dict().items():
+        torch.testing.assert_close(restored.state_dict()[name], value, rtol=0, atol=0)
+    torch.testing.assert_close(restored(ids).logits, model(ids).logits, rtol=0, atol=0)
+    gate = model.model.layers["1"].feed_forward.gate.weight
+    assert not torch.equal(gate, gate.bfloat16().float())
+
+
+def test_document_boundaries_match_separate_forwards():
+    model = make_model()
+    first, second = torch.tensor([[3, 9, 4, 7]]), torch.tensor([[5, 6, 8]])
+    ids = torch.cat((first, second), dim=1)
+    positions = torch.tensor([[0, 1, 2, 3, 0, 1, 2]])
+    docs = torch.tensor([[1, 1, 1, 1, 2, 2, 2]])
+    packed = model(ids, position_ids=positions, attention_mask=docs).logits
+    expected = torch.cat((model(first).logits, model(second).logits), dim=1)
+    torch.testing.assert_close(packed, expected, rtol=1e-5, atol=1e-5)
+
+
+def test_meta_initializer_and_precision():
+    with torch.device("meta"):
+        model = ErgoForCausalLM(tiny_config(), backend=backend())
+    model.initialize_weights(torch.device("cpu"), torch.bfloat16)
+    for name, value in model.state_dict().items():
+        assert value.device.type == "cpu" and value.isfinite().all(), name
+    assert model.model.embed_tokens.weight.dtype == torch.float32
+    assert model.model.layers["1"].feed_forward.experts.output_transform.scale.dtype == torch.float32
+    assert model.model.layers["1"].attention.wqkv.weight.dtype == torch.bfloat16
+    assert torch.isfinite(model(torch.tensor([[3, 7, 1, 9]])).logits).all()
+
+
+def test_initializer_preserves_materialized_storage():
+    model = make_model()
+    parameters = {name: (value, value.data_ptr()) for name, value in model.named_parameters()}
+    buffers = {name: value.data_ptr() for name, value in model.named_buffers()}
+    model.initialize_weights(dtype=torch.float32)
+    for name, value in model.named_parameters():
+        original, pointer = parameters[name]
+        assert value is original and value.data_ptr() == pointer, name
+    for name, value in model.named_buffers():
+        assert value.data_ptr() == buffers[name], name
+    loss = model(torch.tensor([[3, 7, 1, 9]]), labels=torch.tensor([[3, 7, 1, 9]])).loss
+    loss.backward()
+    assert torch.isfinite(loss)
+
+
+def test_pipeline_materialization_keeps_fp32_masters_with_bf16_compute() -> None:
+    """PP checkpoint loading skips random initialization without changing storage precision."""
+    from nemo_automodel.components.checkpoint.checkpointing import Checkpointer
+
+    config = tiny_config(compute_dtype="bfloat16")
+    with torch.device("meta"):
+        model = ErgoForCausalLM(config, backend=backend())
+    model._skip_init_weights_on_load = True
+    Checkpointer.initialize_model_weights(model, torch.device("cpu"))
+    expected = native_state(raw_state(config))
+    model.load_state_dict(expected)
+    assert model.compute_dtype == torch.bfloat16
+    for name, parameter in model.named_parameters():
+        assert parameter.dtype == torch.float32, name
+    torch.testing.assert_close(model.state_dict(), expected, rtol=0, atol=0)
+
+
+def write_source(path: Path, config: ErgoConfig, raw: dict[str, torch.Tensor]) -> None:
+    path.mkdir()
+    (path / "config.json").write_text(config.to_json_string())
+    shards = []
+    for key, value in raw.items():
+        entries = [(key, value)]
+        if key.endswith((".up_proj", ".down_proj")):
+            entries = [(f"{key}[{i}:{i + 2}]", value[i : i + 2]) for i in range(0, config.num_experts, 2)]
+        for name, tensor in entries:
+            filename = f"model-{len(shards):05d}.safetensors"
+            save_file({name: tensor.contiguous()}, path / filename)
+            shards.append(
+                dict(
+                    shard=filename,
+                    tensor=name,
+                    dtype={torch.float32: "F32", torch.bfloat16: "BF16"}[tensor.dtype],
+                    shape=list(tensor.shape),
+                    written_bytes=(path / filename).stat().st_size,
+                    checksums={},
+                )
+            )
+    (path / "ergo_export_manifest.json").write_text(
+        json.dumps(dict(format="ergo_safetensors", format_version=1, shards=shards))
+    )
+
+
+def test_streamed_import_and_missing_slab(tmp_path):
+    config = tiny_config()
+    raw = raw_state(config)
+    source, destination = tmp_path / "source", tmp_path / "canonical"
+    write_source(source, config, raw)
+    record = prepare(source, destination, router_round_bf16=False, chunk_bytes=4096)
+    index = json.loads((destination / "model.safetensors.index.json").read_text())
+    canonical = {}
+    for shard in set(index["weight_map"].values()):
+        canonical.update(load_file(destination / shard))
+    model = make_model(config)
+    imported = model.state_dict_adapter.from_hf(canonical)
+    model.load_state_dict(imported, strict=True)
+    for key, value in native_state(raw).items():
+        torch.testing.assert_close(model.state_dict()[key], value, rtol=0, atol=0)
+    assert record["shards"] == len(set(index["weight_map"].values()))
+    manifest_path = source / "ergo_export_manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["shards"].pop()
+    manifest_path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="Missing tensor or expert range"):
+        inspect_manifest(source, config)
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        dict(head_dim=3),
+        dict(num_experts_per_tok=5),
+        dict(tie_word_embeddings=True),
+        dict(moe_expert_output_rms_norm=False),
+        dict(global_attention_scale=float("nan")),
+    ],
+)
+def test_invalid_configs_fail_early(values):
+    with pytest.raises(ValueError):
+        tiny_config(**values)
+
+
+def test_config_registry_and_constructor_from_checkpoint(tmp_path):
+    from nemo_automodel import NeMoAutoModelForCausalLM
+    from nemo_automodel._transformers.model_init import _init_model, get_hf_config
+
+    config = tiny_config()
+    (tmp_path / "config.json").write_text(config.to_json_string())
+    resolved = get_hf_config(str(tmp_path), "sdpa", local_files_only=True)
+    assert isinstance(resolved, ErgoConfig)
+    for supplied in (resolved, str(tmp_path)):
+        is_custom, loaded = _init_model(
+            NeMoAutoModelForCausalLM,
+            supplied,
+            "sdpa",
+            torch.float32,
+            None,
+            False,
+            backend=backend(),
+            local_files_only=True,
+        )
+        assert is_custom and isinstance(loaded, ErgoForCausalLM)
+        assert loaded.get_input_embeddings().weight is not loaded.get_output_embeddings().weight
+
+
+def test_low_memory_destinations_write_through_to_final_storage():
+    model = make_model()
+    state = model.state_dict()
+    exported = model.state_dict_adapter.to_hf(state, for_checkpoint_load=True)
+    expected = {}
+    for index, (name, tensor) in enumerate(exported.items()):
+        tensor.fill_(index + 1)
+        expected[name] = tensor.clone()
+    for name, tensor in model.state_dict_adapter.to_hf(model.state_dict()).items():
+        torch.testing.assert_close(tensor, expected[name], rtol=0, atol=0)
+    for name, tensor in state.items():
+        assert torch.count_nonzero(tensor) == tensor.numel(), name
+
+
+@pytest.mark.parametrize("lora", [False, True])
+@pytest.mark.parametrize("active", [False, True])
+def test_expert_norm_inactive_routes_and_lora(lora, active):
+    from nemo_automodel.components._peft.lora import patch_moe_module
+
+    moe = make_model().model.layers["1"].feed_forward
+    original, norm = moe.experts, moe.experts.output_transform
+    if lora:
+        # Replacing the experts, as LoRA patching does, keeps the norm with them and freezes it.
+        moe.experts = patch_moe_module(original, dim=2)
+    experts = moe.experts
+    assert experts.output_transform is norm
+    assert norm.scale.requires_grad is not lora
+    values = torch.randn(3, 16, requires_grad=True)
+    weights = torch.full((3, 2), 0.5, requires_grad=True)
+    indices = torch.tensor([[0, 1]]).expand(3, 2)
+    mask = torch.full((3,), active)
+    actual = experts(values, mask, weights, indices, post_expert_output=norm)
+    assert actual.shape == values.shape
+    assert torch.isfinite(actual).all()
+    if lora:
+        torch.testing.assert_close(actual, original(values, mask, weights, indices, post_expert_output=norm))
+    actual.square().sum().backward()
+    assert values.grad is not None and weights.grad is not None
+    for name, param in experts.named_parameters():
+        if param.requires_grad:
+            assert param.grad is not None and torch.isfinite(param.grad).all(), name
+
+
+@pytest.mark.parametrize("experts,dispatcher", [("torch", "torch"), ("torch", "hybridep"), ("te", "hybridep")])
+def test_backends_that_would_skip_the_expert_norm_are_rejected(experts, dispatcher):
+    from nemo_automodel.components.models.ergo.layers import ErgoMoE
+
+    config = tiny_config()
+    with pytest.raises(ValueError, match="torch_mm or gmm"):
+        ErgoMoE(config, config.build_moe_config(torch.float32), BackendConfig(experts=experts, dispatcher=dispatcher))
+
+
+def test_lora_optimizer_resume_preserves_norms_and_router():
+    from nemo_automodel.components._peft.lora import PeftConfig, apply_lora_to_linear_modules
+
+    model = make_model()
+    base = {k: v.clone() for k, v in model.state_dict().items()}
+    peft = PeftConfig(dim=2, alpha=4, target_modules=["*.wqkv", "*.wo", "*.up", "*.down", "*.experts"])
+    assert apply_lora_to_linear_modules(model, peft) > 0
+    optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad), lr=0.01)
+    ids = torch.tensor([[3, 7, 1, 9, 4]])
+    before = model(ids).logits.detach()
+    for _ in range(3):
+        optimizer.zero_grad()
+        model(ids, labels=ids).loss.backward()
+        optimizer.step()
+    assert not torch.equal(model(ids).logits, before)
+    for name, value in model.state_dict().items():
+        if "output_transform" in name or ".gate." in name:
+            torch.testing.assert_close(value, base[name], rtol=0, atol=0)
+    restored = make_model()
+    apply_lora_to_linear_modules(restored, peft)
+    restored.load_state_dict(model.state_dict(), strict=True)
+    torch.testing.assert_close(restored(ids).logits, model(ids).logits, rtol=0, atol=0)
+
+
+def test_fa4_adapter_receives_inclusive_past_distance():
+    """Check the real shared adapter's window conversion without importing CUDA kernels."""
+    config = tiny_config(local_attention_window=512)
+    reference_attention = ErgoAttention(config, 0, backend(), torch.float32)
+
+    def factory(attn, heads, head_dim, value_dim, scale, **kwargs):
+        def kernel(q, k, v, *, window_size, causal, deterministic=False):
+            """Emulate FA4's inclusive distance contract for BSHD Q/K/V tensors."""
+            assert window_size == (511, None) and causal
+            distance = torch.arange(q.shape[1])[:, None] - torch.arange(k.shape[1])[None, :]
+            mask = (distance >= 0) & (distance <= window_size[0])
+            return torch.nn.functional.scaled_dot_product_attention(
+                q.transpose(1, 2),
+                k.transpose(1, 2),
+                v.transpose(1, 2),
+                attn_mask=mask,
+                scale=scale,
+                enable_gqa=True,
+            ).transpose(1, 2)
+
+        return None, kernel
+
+    with patch("nemo_automodel.components.models.ergo.layers.initialize_attn_module_and_func", factory):
+        fast = ErgoAttention(config, 0, BackendConfig(attn="fa4", linear="torch"), torch.float32)
+    fast.load_state_dict(reference_attention.state_dict())
+    x = torch.randn(1, 513, config.hidden_size)
+    positions = torch.arange(513).unsqueeze(0)
+    torch.testing.assert_close(fast(x, positions), reference_attention(x, positions), rtol=1e-5, atol=1e-5)
+
+
+def test_te_rejects_document_ids_as_padding_mask():
+    with patch(
+        "nemo_automodel.components.models.ergo.layers.initialize_attn_module_and_func", return_value=(None, None)
+    ):
+        attention = ErgoAttention(tiny_config(), 0, BackendConfig(attn="te", linear="torch"), torch.float32)
+    with pytest.raises(ValueError, match="THD document boundaries"):
+        attention(torch.randn(1, 4, 16), torch.tensor([[0, 1, 0, 1]]), torch.tensor([[1, 1, 2, 2]]))
+
+
+def test_pipeline_preserves_fp32_residuals_global_layer_ids_and_gradients():
+    import copy
+
+    full = make_model()
+    first, last = copy.deepcopy(full), copy.deepcopy(full)
+    first.model.layers = torch.nn.ModuleDict({k: v for k, v in first.model.layers.items() if int(k) < 2})
+    first.model.norm = first.lm_head = None
+    last.model.layers = torch.nn.ModuleDict({k: v for k, v in last.model.layers.items() if int(k) >= 2})
+    last.model.embed_tokens = None
+    ids = torch.tensor([[3, 7, 1, 9, 4]])
+    residual = first(ids).logits
+    assert residual.dtype == torch.float32
+    assert not last.model.layers["3"].attention.is_local
+    expected, actual = full(ids, labels=ids), last(residual, labels=ids)
+    torch.testing.assert_close(actual.logits, expected.logits, rtol=0, atol=0)
+    actual.loss.backward()
+    expected.loss.backward()
+    for part in (first, last):
+        for name, parameter in part.named_parameters():
+            torch.testing.assert_close(parameter.grad, full.get_parameter(name).grad, rtol=0, atol=0, msg=name)
+    inputs, outputs = first.get_pipeline_stage_metas(is_first=True, microbatch_size=1, seq_len=5, dtype=torch.bfloat16)
+    assert inputs[0].dtype == torch.long and outputs[0].dtype == torch.float32
+    assert outputs[0].shape == residual.shape
+
+
+def test_shared_pipeline_split_retains_model_forward_and_precision(monkeypatch):
+    from types import SimpleNamespace
+
+    from nemo_automodel.components.distributed.pipelining.functional import split_model_into_stages
+
+    # Exercise shared splitting/forward hooks here; the CUDA runner covers P2P.
+    monkeypatch.setattr(
+        "nemo_automodel.components.distributed.pipelining.functional.PipelineStage",
+        lambda submod, *args, **kwargs: SimpleNamespace(submod=submod),
+    )
+    model = make_model()
+    parts = []
+    for rank in range(2):
+        mesh = SimpleNamespace(size=lambda: 2, get_local_rank=lambda: rank, get_group=lambda _: None)
+        _, local = split_model_into_stages(model, mesh, "pp", "1f1b", torch.device("cpu"))
+        parts.extend(local)
+    ids = torch.tensor([[3, 7, 1, 9, 4]])
+    residual = parts[0](ids)
+    assert residual.dtype == torch.float32
+    assert list(parts[0].model.layers) == ["0", "1"]
+    assert list(parts[1].model.layers) == ["2", "3"]
+    actual, expected = parts[1](residual), model(ids).logits
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    actual.square().sum().backward()
+    expected.square().sum().backward()
+    for part in parts:
+        for name, parameter in part.named_parameters():
+            torch.testing.assert_close(parameter.grad, model.get_parameter(name).grad, rtol=0, atol=0, msg=name)
+
+
+def test_router_bias_selects_but_does_not_weight_and_norm_is_per_expert():
+    from nemo_automodel.components.models.ergo.layers import ErgoExpertOutputNorm, ErgoGate
+
+    config = tiny_config()
+    gate = ErgoGate(config.build_moe_config(torch.float32), gate_precision=torch.float32)
+    with torch.no_grad():
+        gate.e_score_correction_bias.copy_(torch.tensor([0.0, 0.0, 2.0, 3.0]))
+    logits = torch.tensor([[2.0, 1.0, -1.0, -2.0]], requires_grad=True)
+    weights, indices, _ = gate._route_scores(logits)
+    assert indices.tolist() == [[3, 2]]
+    expected = logits.sigmoid().gather(-1, indices)
+    expected = expected / expected.sum(-1, keepdim=True) * config.moe_routed_scaling_factor
+    torch.testing.assert_close(weights, expected, rtol=0, atol=0)
+    norm = ErgoExpertOutputNorm(2, 2, 1e-12)
+    with torch.no_grad():
+        norm.scale.copy_(torch.tensor([[1.0, 2.0], [3.0, 4.0]]))
+    values = torch.tensor([[1.0, 3.0], [4.0, 2.0]], requires_grad=True)
+    normalized = norm(values, torch.tensor([1, 1]))
+    wanted = torch.stack([torch.nn.functional.rms_norm(values[i], (2,), norm.scale[i], 1e-12) for i in range(2)])
+    torch.testing.assert_close(normalized, wanted)
+    assert not torch.allclose(normalized.sum(0), torch.nn.functional.rms_norm(values.sum(0), (2,), None, 1e-12))
+    torch.autograd.gradcheck(
+        lambda x, scale: torch.func.functional_call(norm, {"scale": scale}, (x, torch.tensor([1, 1]))),
+        (values.detach().double().requires_grad_(), norm.scale.detach().double().requires_grad_()),
+        eps=1e-3,
+        atol=2e-4,
+        rtol=2e-3,
+    )
+
+
+def test_source_router_rounding_and_import_failure_preflight(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import tools.checkpoint.prepare_ergo as importer
+
+    config, source, destination = tiny_config(), tmp_path / "source", tmp_path / "canonical"
+    raw = raw_state(config)
+    write_source(source, config, raw)
+    with monkeypatch.context() as patch:
+        patch.setattr(importer.shutil, "disk_usage", lambda _: SimpleNamespace(free=0))
+        with pytest.raises(OSError, match="Insufficient destination space"):
+            prepare(source, destination)
+        assert not destination.exists()
+    record = prepare(source, destination)
+    index = json.loads((destination / "model.safetensors.index.json").read_text())
+    key = "model.layers.1.feed_forward.gate.weight"
+    gate = load_file(destination / index["weight_map"][key])[key]
+    torch.testing.assert_close(gate, raw["layers.1.feed_forward.gate_kernel"].t().bfloat16().float(), rtol=0, atol=0)
+    assert record["shards"] < record["tensors"]
+    manifest_path = source / "ergo_export_manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["shards"].append(manifest["shards"][-1])
+    manifest_path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="duplicate shard"):
+        inspect_manifest(source, config)

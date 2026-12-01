@@ -324,6 +324,8 @@ class ChunkedCrossEntropy(LinearCrossEntropy):
         if loss_weights is not None and loss_weights.shape != labels.shape:
             raise ValueError("loss_weights.shape must match labels.shape")
         weight = self.materialize_lm_weight(lm_weight, grad_reduce_group=grad_reduce_group)
+        if lm_head is not None:
+            weight = lm_head.prepare_chunked_weight(weight)
         losses = _ChunkedLinearCE.apply(
             hidden_states.reshape(-1, hidden_states.shape[-1]),
             weight,

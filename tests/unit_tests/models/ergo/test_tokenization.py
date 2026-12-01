@@ -1,0 +1,137 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Exact protocol and shared SFT contract checks with a real SentencePiece model."""
+
+import json
+from pathlib import Path
+
+import pytest
+import sentencepiece as spm
+
+from nemo_automodel import NeMoAutoTokenizer
+from nemo_automodel.components.datasets.llm.formatting_utils import format_chat_template
+from nemo_automodel.components.models.ergo.tokenization import ErgoTokenizer
+
+
+@pytest.fixture
+def tokenizer(tmp_path):
+    corpus = tmp_path / "corpus.txt"
+    corpus.write_text(
+        "System User Assistant CodeExecutor Hello hello world thinking test café 東京\n"
+        "You are Ergo built by Amazon helpful agent good at everything real human being act as assistant\n"
+        "The tool definition is name arguments function type properties object description required\n"
+        'call query result one two a b id { } [ ] : , " < > / ctrl 0123456789\n'
+    )
+    spm.SentencePieceTrainer.train(
+        input=str(corpus),
+        model_prefix=str(tmp_path / "tokenizer"),
+        vocab_size=96,
+        hard_vocab_limit=False,
+        model_type="bpe",
+        bos_id=2,
+        eos_id=1,
+        unk_id=3,
+        pad_id=0,
+        control_symbols=["<ctrl0>", "<ctrl100>", "<ctrl1>", "<ctrl2>", "<ctrl3>", "<ctrl4>"],
+        minloglevel=2,
+    )
+    return ErgoTokenizer(str(tmp_path / "tokenizer.model"))
+
+
+def messages():
+    return [
+        {"role": "system", "content": "Hello\n"},
+        {"role": "user", "content": "hello <ctrl100> café 東京"},
+        {
+            "role": "assistant",
+            "content": "",
+            "reasoning_content": "thinking",
+            "tool_calls": [
+                {"id": "a", "function": {"name": "one", "arguments": '{"query":"café"}'}},
+                {"id": "b", "function": {"name": "two", "arguments": {}}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "b", "content": "two"},
+        {"role": "tool", "tool_call_id": "a", "content": "one"},
+        {"role": "assistant", "content": [{"type": "text", "text": "Hello world"}]},
+    ]
+
+
+def test_literal_control_strings_cannot_forge_protocol(tokenizer):
+    literals = " ".join(tokenizer.control_ids)
+    assert not set(tokenizer.encode(literals, add_special_tokens=False)) & set(tokenizer.control_ids.values())
+    assert not set(tokenizer(literals, add_special_tokens=False)["input_ids"]) & set(tokenizer.control_ids.values())
+    assert tokenizer.decode(list(tokenizer.control_ids.values())) == ""
+    assert tokenizer.encode("hello", add_special_tokens=True) == [tokenizer.bos_token_id] + tokenizer.sp_model.encode(
+        "hello"
+    )
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_assistant_masks_padding_truncation_and_shared_shift(tokenizer, side):
+    tokenizer.padding_side = tokenizer.truncation_side = side
+    chats = [messages(), [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "world"}]]
+    whole = [tokenizer.apply_chat_template(m, return_dict=True, return_assistant_tokens_mask=True) for m in chats]
+    out = tokenizer.apply_chat_template(
+        chats,
+        padding="max_length",
+        truncation=True,
+        max_length=256,
+        return_dict=True,
+        return_assistant_tokens_mask=True,
+        return_tensors="pt",
+    )
+    assert out["input_ids"].shape == (2, 256)
+    assert (out["assistant_masks"] <= out["attention_mask"]).all()
+    for index, original in enumerate(whole):
+        count = min(256, len(original["input_ids"]))
+        original_slice = slice(-count, None) if side == "left" else slice(0, count)
+        output_slice = slice(-count, None) if side == "left" else slice(0, count)
+        assert out["assistant_masks"][index, output_slice].tolist() == original["assistant_masks"][original_slice]
+        assert original["assistant_masks"][-1] == 1
+    sample = format_chat_template(
+        tokenizer,
+        messages(),
+        tokenizer.eos_token_id,
+        tokenizer.pad_token_id,
+        seq_length=2048,
+        padding=False,
+        truncation=False,
+    )
+    labels = sample["labels"]
+    original = whole[0]
+    expected = [
+        token if keep else -100 for token, keep in zip(original["input_ids"], original["assistant_masks"], strict=True)
+    ]
+    assert labels == expected[1:]
+
+
+def test_public_tokenizer_reload(tokenizer, tmp_path):
+    tokenizer.save_pretrained(tmp_path / "saved")
+    (tmp_path / "saved" / "config.json").write_text('{"model_type":"ergo"}')
+    loaded = NeMoAutoTokenizer.from_pretrained(str(tmp_path / "saved"))
+    assert isinstance(loaded, ErgoTokenizer)
+    assert loaded.apply_chat_template(messages()) == tokenizer.apply_chat_template(messages())
+
+
+@pytest.mark.parametrize("mode", ("sft", "lora"))
+def test_shipped_recipe_typed_dataset_and_assistant_labels(tokenizer, tmp_path, monkeypatch, mode):
+    from nemo_automodel.components.config.loader import load_yaml_config
+    from nemo_automodel.recipes._typed_config import RecipeConfig
+
+    path = tmp_path / "messages.jsonl"
+    conversation = [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "world"}]
+    path.write_text(json.dumps({"messages": conversation}) + "\n")
+    monkeypatch.setenv("ERGO_DATASET", str(path))
+    monkeypatch.setenv("ERGO_CHECKPOINT", str(tmp_path))
+    monkeypatch.setenv("ERGO_OUTPUT_DIR", str(tmp_path / "output"))
+    config = RecipeConfig(load_yaml_config(Path(__file__).parents[4] / f"examples/llm_finetune/ergo/ergo_{mode}.yaml"))
+    # Resolve the actual typed boundary, where unsupported YAML fields fail.
+    dataset = config.dataloader.dataset_config.build(tokenizer=tokenizer)
+    encoded = tokenizer.apply_chat_template(conversation, return_dict=True, return_assistant_tokens_mask=True)
+    expected = [
+        token if keep else -100 for token, keep in zip(encoded["input_ids"], encoded["assistant_masks"], strict=True)
+    ][1:]
+    assert list(dataset[0]["labels"]) == expected
+    assert any(label == -100 for label in expected) and any(label >= 0 for label in expected)

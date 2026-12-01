@@ -31,6 +31,7 @@ from nemo_automodel.components.moe.experts import (
     _apply_bias,
     _apply_router_weight_fp32,
     _permute_tokens_for_grouped_mm,
+    _post_expert_output,
 )
 from nemo_automodel.shared.utils import dtype_from_str
 
@@ -520,7 +521,7 @@ class GroupedExpertsLoRA(GroupedExperts):
                 )
 
             if post_expert_output is not None:
-                output2 = post_expert_output(output2)
+                output2 = _post_expert_output(post_expert_output, output2, tokens_per_expert)
 
             if self.config.apply_router_weight_after_down:
                 output2 = _apply_router_weight_fp32(output2, permuted_probs, torch.float32)
@@ -544,7 +545,7 @@ class GroupedExpertsLoRA(GroupedExperts):
             output2 = torch.matmul(output1_, down_projs[0])
             output2 = output2 + torch.matmul(torch.matmul(output1_ * 0, lora_down_A[0]), lora_down_B[0]) * self.scale
             if post_expert_output is not None:
-                output2 = post_expert_output(output2)
+                output2 = _post_expert_output(post_expert_output, output2, None)
             if self.config.apply_router_weight_after_down:
                 # Same after-down weighting as the token path; see _forward_loop.
                 output2 = _apply_router_weight_fp32(output2, dummy_weight, torch.float32)
@@ -803,7 +804,7 @@ class GroupedExpertsDeepEPLoRA(GroupedExpertsDeepEP):
             output2 = output2 + torch.matmul(torch.matmul(output1_ * 0, lora_down_A[0]), lora_down_B[0]) * self.scale
 
         if post_expert_output is not None:
-            output2 = post_expert_output(output2)
+            output2 = _post_expert_output(post_expert_output, output2, tokens_per_expert)
         if self.config.apply_router_weight_after_down:
             output2 = _apply_router_weight_fp32(output2, permuted_probs, compute_dtype)
         assert self.token_dispatcher is not None

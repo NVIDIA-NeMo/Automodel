@@ -362,6 +362,8 @@ def ensure_fsdp_ops_sac_ignored() -> None:
     # well and otherwise fail SAC replay with ``aten.split.Tensor encountered
     # during backward but not found in storage`` whenever the expert unit is
     # resharded between forward and recompute (per-microbatch gradient sync).
+    # The mixed-precision input-staging path similarly splits a flat compute
+    # buffer with explicit sizes before foreach-copying master weights into it.
     ignore_sac_ops(
         list(
             map(
@@ -371,11 +373,15 @@ def ensure_fsdp_ops_sac_ignored() -> None:
                     "fsdp.split_with_sizes_copy",
                     "fsdp.chunk_cat",
                     "fsdp.copy_",
+                    # Mixed-precision FSDP input staging may happen only on
+                    # recompute after prefetched weights were resharded.
+                    "aten._foreach_copy_",
                     "c10d._allgather_base_",
                     "aten.empty.memory_format",
                     "aten.empty_like",
                     "aten.view",
                     "aten.split.Tensor",
+                    "aten.split_with_sizes",
                     "aten.cat.out",
                 ],
             )

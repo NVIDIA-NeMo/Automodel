@@ -185,12 +185,16 @@ def test_recompute_only_fsdp_unshard_op_bypasses_selective_ac_replay(monkeypatch
     fsdp_empty = torch.ops.aten.empty.memory_format
     fsdp_empty_like = torch.ops.aten.empty_like.default
     fsdp_view = torch.ops.aten.view.default
+    fsdp_foreach_copy = torch.ops.aten._foreach_copy_.default
+    fsdp_split_with_sizes = torch.ops.aten.split_with_sizes.default
     sac_ignored = set(torch.utils.checkpoint.SAC_IGNORED_OPS)
+    sac_ignored.discard(fsdp_foreach_copy)
+    sac_ignored.discard(fsdp_split_with_sizes)
     monkeypatch.setattr(torch.utils.checkpoint, "SAC_IGNORED_OPS", sac_ignored)
     ac.ensure_fsdp_ops_sac_ignored()
 
     def policy(ctx, func, *args, **kwargs):
-        if func in (fsdp_copy_in, fsdp_empty, fsdp_empty_like, fsdp_view):
+        if func in (fsdp_copy_in, fsdp_empty, fsdp_empty_like, fsdp_view, fsdp_foreach_copy, fsdp_split_with_sizes):
             return CheckpointPolicy.MUST_SAVE
         return CheckpointPolicy.PREFER_RECOMPUTE
 
@@ -198,6 +202,7 @@ def test_recompute_only_fsdp_unshard_op_bypasses_selective_ac_replay(monkeypatch
         return create_selective_checkpoint_contexts(policy)
 
     fsdp_state = {"unsharded": False}
+    staged = []
 
     def checkpointed_module(x: torch.Tensor) -> torch.Tensor:
         """Run a checkpointed FSDP-unshard stand-in.
@@ -209,6 +214,10 @@ def test_recompute_only_fsdp_unshard_op_bypasses_selective_ac_replay(monkeypatch
             Tensor of shape [features].
         """
         if fsdp_state["unsharded"]:
+            compute_input = torch.empty_like(x, dtype=torch.bfloat16)
+            sizes = [x.numel() // 2, x.numel() - x.numel() // 2]
+            torch._foreach_copy_(list(compute_input.split(sizes)), list(x.detach().split(sizes)))
+            staged.append(compute_input)
             all_gather_output = torch.empty_like(x)
             torch.empty(x.shape, dtype=x.dtype, device=x.device)
             fsdp_copy_in([x.detach()], all_gather_output, [x.numel()], x.numel(), 0)
@@ -221,6 +230,8 @@ def test_recompute_only_fsdp_unshard_op_bypasses_selective_ac_replay(monkeypatch
     out.sum().backward()
 
     assert torch.allclose(x.grad, x.detach().cos())
+    assert len(staged) == 1
+    torch.testing.assert_close(staged[0], x.detach().to(torch.bfloat16), rtol=0, atol=0)
 
 
 def test_fsdp_runtime_ops_are_all_ignored_by_selective_ac(monkeypatch):
@@ -238,12 +249,14 @@ def test_fsdp_runtime_ops_are_all_ignored_by_selective_ac(monkeypatch):
         torch.ops.fsdp.split_with_sizes_copy.default,
         torch.ops.fsdp.chunk_cat.default,
         torch.ops.fsdp.copy_.default,
+        torch.ops.aten._foreach_copy_.default,
         torch.ops.c10d._allgather_base_.default,
         torch.ops.aten.empty.memory_format,
         torch.ops.aten.empty_like.default,
         torch.ops.aten.view.default,
         # non-zero-dim shard copy-out path: torch.chunk -> aten.split.Tensor, torch.cat(out=)
         torch.ops.aten.split.Tensor,
+        torch.ops.aten.split_with_sizes.default,
         torch.ops.aten.cat.out,
     }
     assert expected <= sac_ignored

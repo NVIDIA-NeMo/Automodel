@@ -1,0 +1,527 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Differentiable Ergo layers built on AutoModel attention and expert engines.
+
+The mathematical contract was inspected in the supplied Ergo SGLang release,
+revision bd598c4f927288ea5c2bb9e84359f51d9c0b5aaf,
+python/sglang/srt/models/ergo.py (Apache-2.0). This implementation is independent;
+inference-only coefficient caching and kernels are not reused.
+Numerical operation order is also validated against the release's
+python/sglang/test/ergo_naive_reference.py at that revision.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from dataclasses import replace
+from functools import lru_cache
+from typing import Any
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+from torch.distributed.device_mesh import DeviceMesh
+
+from nemo_automodel.components.attention.utils import (
+    initialize_attn_module_and_func,
+    postprocess_output_for_attn,
+    preprocess_args_and_kwargs_for_attn,
+)
+from nemo_automodel.components.distributed.context_parallel.sharder import (
+    contiguous_local_indices,
+    gather_token_tensor_by_indices,
+)
+from nemo_automodel.components.distributed.context_parallel.utils import cp_dispatcher_suspended
+from nemo_automodel.components.models.common import BackendConfig, LMHead, initialize_linear_module
+from nemo_automodel.components.models.ergo.config import ErgoConfig
+from nemo_automodel.components.models.ergo.rope import ErgoRotaryFrequencies
+from nemo_automodel.components.moe.config import MoEConfig
+from nemo_automodel.components.moe.layers import Gate, MoE
+from nemo_automodel.components.moe.router_replay import replay_selection
+from nemo_automodel.components.moe.state_dict_utils import get_expert_slice_for_rank
+
+
+class ErgoLMHead(LMHead):
+    """Preserve Ergo's FP32 vocabulary projection and its backward precision."""
+
+    def prepare_chunked_weight(self, weight: torch.Tensor) -> torch.Tensor:
+        """Accumulate chunk adjoints in FP32 before casting once to [vocab, hidden].
+
+        The supplied weight already carries the FSDP compute rounding. Hoist
+        its FP32 view outside the recomputed chunks to avoid rounding each
+        chunk's weight gradient to BF16 before accumulation.
+        """
+        return weight if self.logits_dtype is None else weight.float()
+
+    def project(self, input: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        """Project [..., hidden] with [vocab, hidden] weights through FP32 math.
+
+        Branch activations and weights are rounded to compute dtype before this
+        boundary. The generic head rounds the incoming logits gradient to that
+        dtype; Ergo's source math instead differentiates its FP32 projection.
+        Reuse the shared projection API so chunked loss follows the same rule.
+        FP32 operand copies increase temporary memory and need scale profiling.
+        """
+        if self.logits_dtype is None:
+            return super().project(input, weight)
+        return super().project(input.to(weight.dtype).float(), weight.float())
+
+
+class ErgoRMSNorm(nn.Module):
+    """Learned FP32 RMSNorm; callers explicitly own any branch-output cast."""
+
+    def __init__(self, hidden_size: int, eps: float) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(hidden_size, dtype=torch.float32))
+        self.eps = eps
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Normalize [..., hidden] in FP32 and return FP32 on the input device."""
+        return F.rms_norm(x.float(), self.weight.shape, self.weight.float(), self.eps)
+
+
+class ErgoResidual(nn.Module):
+    """Learned variance-preserving residual blend with stable live gradients."""
+
+    def __init__(self, hidden_size: int) -> None:
+        super().__init__()
+        self.scale = nn.Parameter(torch.zeros(hidden_size, dtype=torch.float32))
+
+    def forward(self, branch: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
+        """Blend matching [..., hidden] branch/residual tensors in FP32.
+
+        Match the source operation order while its exponential is normal.
+        Clamp unselected branches and factor the extreme positive tail to
+        avoid sqrt(0) derivatives without detaching learned coefficients.
+
+        Args:
+            branch: Tensor of shape [..., hidden], with arbitrary leading dimensions.
+            residual: Tensor with the same shape as branch.
+
+        Returns:
+            FP32 blended tensor of shape [..., hidden].
+        """
+        scale = self.scale.float()
+        beta = torch.sigmoid(scale)
+        small_beta = torch.sigmoid(scale.clamp(max=1.0))
+        direct = torch.sqrt(1.0 - small_beta * small_beta)
+        source_scale = scale.clamp(min=1.0, max=80.0)
+        source_tail = beta * torch.sqrt(2.0 * torch.exp(-source_scale) + torch.exp(-2.0 * source_scale))
+        # exp(-80) stays normal in FP32; outside that range use a finite-gradient
+        # factorization. Clamping also keeps the unselected derivative finite.
+        tail_exp = torch.exp(-0.5 * scale.clamp(min=80.0))
+        extreme_tail = beta * tail_exp * torch.sqrt(2.0 + tail_exp * tail_exp)
+        tail = torch.where(scale <= 80.0, source_tail, extreme_tail)
+        alpha = torch.where(scale < 1.0, direct, tail)
+        return beta * branch.float() + alpha * residual.float()
+
+
+def _expert_norm_core(values: torch.Tensor, scale: torch.Tensor, eps: float) -> torch.Tensor:
+    """Normalize [routes, hidden] with an FP32 [hidden] scale and retain input dtype."""
+    return F.rms_norm(values, (values.shape[-1],), scale, eps).to(values.dtype)
+
+
+@lru_cache(maxsize=1)
+def _compiled_expert_norm() -> Callable[[torch.Tensor, torch.Tensor, float], torch.Tensor]:
+    """Cache pure compiled math, without retaining parameters or activations."""
+    return torch.compile(_expert_norm_core, fullgraph=True, dynamic=True, options={"emulate_precision_casts": True})
+
+
+class ErgoExpertOutputNorm(nn.Module):
+    """Per-expert FP32 scale, sharded on the same expert axis as the MLP.
+
+    The expert module calls it through ``post_expert_output``. ``takes_tokens_per_expert`` asks the grouped GEMM
+    expert paths for the row counts of the expert segments, which say which expert produced each row.
+    """
+
+    takes_tokens_per_expert = True
+
+    def __init__(self, num_experts: int, hidden_size: int, eps: float, *, compile_norm: bool = False) -> None:
+        super().__init__()
+        self.scale = nn.Parameter(torch.ones(num_experts, hidden_size, dtype=torch.float32))
+        self.num_experts = num_experts
+        self.eps = eps
+        self._compiled_core = _compiled_expert_norm() if compile_norm else None
+
+    def _normalize(self, values: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+        """Keep compiled normalization scratch operations outside SAC caching.
+
+        Expert slicing and distributed operations stay outside this pure tensor
+        core. As in Muse Spark, autograd and enclosing checkpoint recomputation
+        remain active while selective-checkpoint dispatch accounting is suspended.
+        """
+        if self._compiled_core is None:
+            return _expert_norm_core(values, scale, self.eps)
+        from torch.utils._python_dispatch import _disable_current_modes
+
+        with _disable_current_modes():
+            return self._compiled_core(values, scale, self.eps)
+
+    def forward(self, values: torch.Tensor, tokens_per_expert: torch.Tensor | None = None) -> torch.Tensor:
+        """Apply each expert's weighted RMSNorm in the incoming compute dtype.
+
+        Args:
+            values: Tensor of shape [routes, hidden], grouped in local expert order.
+            tokens_per_expert: Integer tensor of shape [local_experts], with segment lengths.
+
+        Returns:
+            Tensor of shape [routes, hidden], preserving input dtype and device.
+
+        Raises:
+            ValueError: If the expert path did not pass ``tokens_per_expert``.
+        """
+        if tokens_per_expert is None:
+            raise ValueError("The per-expert output norm needs tokens_per_expert, which only grouped GEMM experts pass")
+        local_scale, _, _ = get_expert_slice_for_rank(self.scale, self.num_experts)
+        counts = tokens_per_expert.tolist()
+        # Keep one module invocation for FSDP even when ranks activate different
+        # experts. Weighted BF16 RMSNorm has different rounding from normalizing
+        # an upcast tensor and multiplying a row-expanded scale afterwards.
+        if values.shape[0] == 0:
+            return values + (local_scale[: len(counts)].sum() * 0.0).to(values.dtype)
+        outputs = [
+            self._normalize(segment, local_scale[index].float())
+            for index, segment in enumerate(values.split(counts))
+            if counts[index]
+        ]
+        return torch.cat(outputs)
+
+
+class ErgoComputeRMSNorm(ErgoRMSNorm):
+    """Q/K and shared-expert normalization in the incoming compute dtype."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Normalize expert outputs with FP32 weights inside weighted RMSNorm.
+
+        Args:
+            x: Tensor of shape [..., hidden], with arbitrary leading dimensions.
+
+        Returns:
+            Tensor with the same shape, dtype and device as x.
+        """
+        return F.rms_norm(x, self.weight.shape, self.weight.float(), self.eps).to(x.dtype)
+
+
+class ErgoGate(Gate):
+    """Use the common gate lifecycle with Ergo's exact selected-score division."""
+
+    def _route_scores(self, logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        scores = torch.sigmoid(logits.float())
+        selection = scores + self._local_score_correction_bias()
+        indices = replay_selection(self.router_replay, selection.topk(self.topk, dim=-1).indices)
+        weights = scores.gather(-1, indices)
+        weights = weights / weights.sum(-1, keepdim=True)
+        return weights * self.route_scale, indices, scores
+
+
+class ErgoDenseFFN(nn.Module):
+    """Non-gated ReLU-squared FFN using the selected linear backend."""
+
+    def __init__(self, hidden_size: int, inner_size: int, backend: BackendConfig, dtype: torch.dtype) -> None:
+        super().__init__()
+        self.up = initialize_linear_module(backend.linear, hidden_size, inner_size, dtype=dtype)
+        self.down = initialize_linear_module(backend.linear, inner_size, hidden_size, dtype=dtype)
+
+    def forward(self, x: torch.Tensor, padding_mask: torch.Tensor | None = None) -> torch.Tensor:
+        """Return [..., hidden] after BF16/FP32 projection and ReLU² rounding."""
+        del padding_mask
+        up = self.up(x)
+        return self.down(F.relu(up.float()).square().to(up.dtype))
+
+
+class ErgoMoE(MoE):
+    """Common routed experts plus independently normalized shared ReLU² FFN."""
+
+    def __init__(self, config: ErgoConfig, moe_config: MoEConfig, backend: BackendConfig) -> None:
+        backend = replace(backend, gate_precision=torch.float32)
+        # Only the grouped GEMM expert paths call the per-expert output norm. The per-expert loop
+        # (experts: torch) would skip it, and with an EP dispatcher that setting selects TE experts.
+        if backend.experts not in ("torch_mm", "gmm") or backend.dispatcher not in ("torch", "deepep", "hybridep"):
+            raise ValueError(
+                f"Ergo requires grouped GEMM experts (experts: torch_mm or gmm) with the torch, deepep or hybridep "
+                f"dispatcher, got experts: {backend.experts} and dispatcher: {backend.dispatcher}"
+            )
+        if backend.dispatcher_capacity_factor is not None or backend.fake_balanced_gate:
+            raise ValueError("Ergo does not support capacity-padded dispatch or a fake gate")
+        super().__init__(moe_config, backend)
+        self.gate = ErgoGate(moe_config, gate_precision=torch.float32)
+        self.experts.output_transform = ErgoExpertOutputNorm(
+            config.num_experts, config.hidden_size, config.rms_norm_eps, compile_norm=backend.compile_norm
+        )
+        self.shared = ErgoDenseFFN(config.hidden_size, config.shared_intermediate_size, backend, moe_config.dtype)
+        self.shared_norm = ErgoComputeRMSNorm(config.hidden_size, config.rms_norm_eps)
+
+    def __setattr__(self, name: str, value: torch.Tensor | nn.Module | None) -> None:
+        """Keep the output norm with the experts when LoRA replaces the expert module, and freeze it."""
+        if name == "experts" and isinstance(value, nn.Module):
+            norm = getattr(self._modules.get("experts"), "output_transform", None)
+            if norm is not None and getattr(value, "output_transform", None) is None:
+                value.output_transform = norm.requires_grad_(False)
+        super().__setattr__(name, value)
+
+    def forward(self, x: torch.Tensor, padding_mask: torch.Tensor | None = None) -> torch.Tensor:
+        """Normalize routes before weighted reduction; add normalized shared rows."""
+        flat = x.reshape(-1, self.dim)
+        valid = torch.ones(flat.shape[0], device=x.device, dtype=torch.bool)
+        if padding_mask is not None:
+            valid = ~padding_mask.reshape(-1).bool()
+        weights, indices, _ = self.gate(flat, valid, self.cp_mesh)
+        routed = self.experts(flat, valid, weights, indices, post_expert_output=self.experts.output_transform)
+        shared = self.shared_norm(self.shared(flat)).to(x.dtype)
+        # The shared expert remains defined for padding rows; the shared loss
+        # mask excludes those rows and attention cannot consume padding keys.
+        return (routed.float() + shared.float()).to(x.dtype).reshape(x.shape)
+
+
+class ErgoAttention(nn.Module):
+    """GQA with Q/K norm, local interleaved RoPE and every-fourth global NoPE."""
+
+    def __init__(
+        self,
+        config: ErgoConfig,
+        layer_id: int,
+        backend: BackendConfig,
+        dtype: torch.dtype,
+        *,
+        rotary_frequencies: ErgoRotaryFrequencies | None = None,
+    ) -> None:
+        super().__init__()
+        if backend.attn not in ("sdpa", "te", "fa4"):
+            raise ValueError("Ergo attention supports sdpa, te and fa4 backends")
+        self.config = config
+        self.rotary_frequencies = (
+            rotary_frequencies if rotary_frequencies is not None else ErgoRotaryFrequencies(config)
+        )
+        self.backend = backend
+        self.cp_mesh: DeviceMesh | None = None
+        self.is_local = (layer_id + 1) % config.global_attention_every_n_layers != 0
+        # TE accepts inclusive past distance; the shared FA4 adapter accepts
+        # token count and subtracts one before calling the kernel.
+        left_window = config.local_attention_window - (1 if backend.attn == "te" else 0)
+        self.window_size = (left_window, 0) if self.is_local else (-1, 0)
+        self.scaling = config.head_dim**-0.5
+        if not self.is_local and config.global_attention_scale is not None:
+            self.scaling *= config.global_attention_scale
+        self.widths = (config.num_attention_heads * config.head_dim,) + (
+            config.num_key_value_heads * config.head_dim,
+        ) * 2
+        self.wqkv = initialize_linear_module(backend.linear, config.hidden_size, sum(self.widths), dtype=dtype)
+        self.wo = initialize_linear_module(backend.linear, self.widths[0], config.hidden_size, dtype=dtype)
+        self.q_norm = ErgoComputeRMSNorm(config.head_dim, config.rms_norm_eps)
+        self.k_norm = ErgoComputeRMSNorm(config.head_dim, config.rms_norm_eps)
+        self.attn_module, self.attn_func = initialize_attn_module_and_func(
+            backend.attn,
+            config.num_attention_heads,
+            config.head_dim,
+            config.head_dim,
+            self.scaling,
+            num_gqa_groups=config.num_key_value_heads,
+        )
+
+    def setup_cp_attention(self, cp_mesh: DeviceMesh) -> None:
+        """Bind a stage-local CP group through the shared MoE attention contract."""
+        if self.backend.attn not in ("sdpa", "te"):
+            raise ValueError("Ergo context parallelism requires SDPA or TE attention")
+        self.cp_mesh = cp_mesh
+        if self.backend.attn == "te":
+            group = cp_mesh.get_group()
+            self.attn_module.set_context_parallel_group(
+                group,
+                torch.distributed.get_process_group_ranks(group),
+                torch.cuda.Stream(),
+                # TE's P2P partial-output rounding perturbs Ergo's sensitive
+                # expert selection. Native KV AllGather keeps each query's
+                # attention reduction intact for both local and global layers.
+                cp_comm_type="all_gather",
+            )
+
+    def _rotate(self, x: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        """Rotate adjacent pairs using the source's CPU-rounded frequency table.
+
+        Args:
+            x: Queries or keys [batch, sequence, heads, channels] or
+                [tokens, heads, channels], on the same device as positions.
+            positions: Integer IDs [batch, sequence] or [tokens].
+
+        Returns:
+            Rotated queries or keys with the input shape, dtype and device.
+        """
+        frequencies = self.rotary_frequencies(positions).unsqueeze(-2)
+        pairs = torch.view_as_complex(x.float().reshape(*x.shape[:-1], -1, 2))
+        return torch.view_as_real(pairs * frequencies).flatten(-2).to(x.dtype)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        positions: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        **attn_kwargs: Any,
+    ) -> torch.Tensor:
+        """Attend local queries to global keys, preserving document boundaries.
+
+        Args:
+            x: Branch states [batch, local_sequence, hidden], or native THD
+                [tokens, hidden]. SDPA CP shards contiguous sequence intervals.
+            positions: RoPE positions matching the local token axes.
+            attention_mask: Document IDs [batch, local_sequence], zero for
+                padding. Without CP, also accepts a boolean allow-mask
+                [batch, 1, sequence, sequence].
+            **attn_kwargs: Backend-specific packed attention metadata.
+
+        Returns:
+            Attention output with x's shape and dtype. Differentiable CP key
+            transport sums remote-query gradients back to their token owners.
+        """
+        q, k, v = self.wqkv(x).split(self.widths, dim=-1)
+        q = q.reshape(*x.shape[:-1], self.config.num_attention_heads, self.config.head_dim)
+        k = k.reshape(*x.shape[:-1], self.config.num_key_value_heads, self.config.head_dim)
+        v = v.reshape_as(k)
+        q, k = self.q_norm(q).to(q.dtype), self.k_norm(k).to(k.dtype)
+        if self.is_local:
+            q, k = self._rotate(q, positions), self._rotate(k, positions)
+        if self.backend.attn == "sdpa":
+            if x.ndim != 3:
+                raise ValueError("Ergo SDPA is the BSHD oracle; native THD requires TE or FA4")
+            seq = x.shape[-2]
+            index = torch.arange(seq, device=x.device)
+            key_index = index
+            key_docs = attention_mask
+            if self.cp_mesh is not None and self.cp_mesh.size() > 1:
+                if attention_mask is not None and attention_mask.ndim != 2:
+                    raise ValueError("Ergo SDPA CP requires document IDs [batch, local_sequence]")
+                full_seq = seq * self.cp_mesh.size()
+                index = contiguous_local_indices(self.cp_mesh, full_seq, device=x.device)
+                key_index = torch.arange(full_seq, device=x.device)
+                kv = gather_token_tensor_by_indices(self.cp_mesh, torch.stack((k, v), dim=2), index)
+                k, v = kv.unbind(dim=2)
+                if attention_mask is not None:
+                    key_docs = gather_token_tensor_by_indices(self.cp_mesh, attention_mask, index)
+            distance = index[:, None] - key_index[None, :]
+            mask = distance >= 0
+            if self.is_local:
+                mask = mask & (distance < self.config.local_attention_window)
+            mask = mask[None, None]
+            if attention_mask is not None:
+                if attention_mask.ndim == 2:
+                    docs = attention_mask
+                    mask = mask & (docs[:, None, :, None] == key_docs[:, None, None, :])
+                    mask = mask & (key_docs[:, None, None, :] > 0)
+                elif attention_mask.ndim == 4 and attention_mask.dtype == torch.bool:
+                    mask = mask & attention_mask
+                else:
+                    raise ValueError("Ergo expects document IDs [B,S] or a boolean allow-mask [B,1,S,S]")
+            out = self.attn_func(
+                q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), attn_mask=mask, is_causal=False
+            )
+            out = out.transpose(1, 2)
+        else:
+            if self.backend.attn == "te" and attention_mask is not None and attention_mask.ndim == 2:
+                if torch.any(attention_mask > 1):
+                    raise ValueError("Packed Ergo TE attention requires THD document boundaries, not document IDs")
+            q, k, v, kwargs = preprocess_args_and_kwargs_for_attn(
+                q, k, v, attention_mask, self.backend.attn, window_size=self.window_size, **attn_kwargs
+            )
+            # TE owns CP communication; the shared batch context only shards
+            # auxiliary streams and must not install a second SDPA transport.
+            with cp_dispatcher_suspended(self.cp_mesh):
+                out = self.attn_func(q, k, v, **kwargs)
+            out = postprocess_output_for_attn(out, self.backend.attn)
+        return self.wo(out.reshape(*x.shape[:-1], self.widths[0]))
+
+
+class ErgoBlock(nn.Module):
+    """One FP32 residual block with explicitly rounded branch computation."""
+
+    def __init__(
+        self,
+        config: ErgoConfig,
+        layer_id: int,
+        backend: BackendConfig,
+        dtype: torch.dtype,
+        *,
+        rotary_frequencies: ErgoRotaryFrequencies | None = None,
+    ) -> None:
+        super().__init__()
+        self.layer_idx = layer_id
+        self._compile_expert_norm = backend.compile_norm and layer_id >= config.num_dense_blocks
+        self.compute_dtype = dtype
+        self.attention_norm = ErgoRMSNorm(config.hidden_size, config.rms_norm_eps)
+        self.attention = ErgoAttention(config, layer_id, backend, dtype, rotary_frequencies=rotary_frequencies)
+        self.post_attention_norm = ErgoRMSNorm(config.hidden_size, config.rms_norm_eps)
+        self.post_attention_residual = ErgoResidual(config.hidden_size)
+        self.ffn_norm = ErgoRMSNorm(config.hidden_size, config.rms_norm_eps)
+        self.feed_forward = (
+            ErgoDenseFFN(config.hidden_size, config.first_dense_intermediate_size, backend, dtype)
+            if layer_id < config.num_dense_blocks
+            else ErgoMoE(config, config.build_moe_config(dtype), backend)
+        )
+        self.post_ffn_norm = ErgoRMSNorm(config.hidden_size, config.rms_norm_eps)
+        self.post_ffn_residual = ErgoResidual(config.hidden_size)
+
+    def nemo_checkpoint_context_fn(
+        self,
+        context_fn: Callable[[], tuple[AbstractContextManager, AbstractContextManager]] | None,
+    ) -> Callable[[], tuple[AbstractContextManager, AbstractContextManager]] | None:
+        """Preserve the caller's compilation budget on checkpoint worker threads.
+
+        Args:
+            context_fn: Existing forward/recompute context factory, if present.
+
+        Returns:
+            Composed contexts retaining the caller's Dynamo limits, following
+            Muse Spark's checkpoint hook. Eager blocks retain their factory.
+        """
+        if not self._compile_expert_norm:
+            return context_fn
+        cache_limit = torch._dynamo.config.cache_size_limit
+        accumulated_limit = torch._dynamo.config.accumulated_cache_size_limit
+
+        @contextmanager
+        def with_compile_budget(context: AbstractContextManager) -> Iterator[None]:
+            with (
+                context,
+                torch._dynamo.config.patch(
+                    cache_size_limit=cache_limit,
+                    accumulated_cache_size_limit=accumulated_limit,
+                ),
+            ):
+                yield
+
+        def checkpoint_contexts() -> tuple[AbstractContextManager, AbstractContextManager]:
+            forward, recompute = context_fn() if context_fn is not None else (nullcontext(), nullcontext())
+            return with_compile_budget(forward), with_compile_budget(recompute)
+
+        return checkpoint_contexts
+
+    @property
+    def mlp(self) -> ErgoDenseFFN | ErgoMoE:
+        """Expose the checkpoint-named FFN to shared EP/FSDP discovery."""
+        return self.feed_forward
+
+    @property
+    def self_attn(self) -> ErgoAttention:
+        """Expose the checkpoint-named attention to shared CP discovery."""
+        return self.attention
+
+    @property
+    def layer_type(self) -> str:
+        """Select window-compatible TE transport in the shared MoE parallelizer."""
+        return "sliding_attention" if self.attention.is_local else "full_attention"
+
+    def forward(
+        self,
+        residual: torch.Tensor,
+        positions: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        padding_mask: torch.Tensor | None = None,
+        **attn_kwargs: Any,
+    ) -> torch.Tensor:
+        """Return FP32 residual states with unchanged token shape and ownership."""
+        attention = self.attention(
+            self.attention_norm(residual).to(self.compute_dtype), positions, attention_mask, **attn_kwargs
+        )
+        residual = self.post_attention_residual(self.post_attention_norm(attention), residual)
+        ffn = self.feed_forward(self.ffn_norm(residual).to(self.compute_dtype), padding_mask)
+        return self.post_ffn_residual(self.post_ffn_norm(ffn), residual)

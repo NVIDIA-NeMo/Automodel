@@ -187,6 +187,17 @@ class LMHead(nn.Linear):
         """
         return self.project(input, self.weight)
 
+    def prepare_chunked_weight(self, weight: torch.Tensor) -> torch.Tensor:
+        """Prepare [vocab, hidden] weight once before chunked-loss recomputation.
+
+        The default preserves the projection's compute dtype and aliases its
+        input. A head whose projection differentiates a higher-precision weight
+        view may return that view here, so chunk gradients accumulate before
+        the single cast back to the original weight dtype. This must preserve
+        projection values and the autograd connection to the supplied weight.
+        """
+        return weight
+
     def project(self, input: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         """Project hidden states with a supplied vocabulary weight.
 

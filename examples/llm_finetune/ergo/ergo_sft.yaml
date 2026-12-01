@@ -1,0 +1,78 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Qualification template. Use a prepared reduced-size checkpoint first.
+# Distributed axes beyond FSDP remain disabled until GPU recipes are qualified.
+recipe: TrainFinetuneRecipeForNextTokenPrediction
+seed: 1234
+step_scheduler:
+  global_batch_size: 2
+  local_batch_size: 1
+  max_steps: 4
+  num_epochs: null
+  ckpt_every_steps: 2
+  val_every_steps: 100
+  save_checkpoint_every_epoch: false
+  validate_on_checkpoint: false
+dist_env:
+  backend: nccl
+  timeout_minutes: 15
+model:
+  _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_pretrained
+  pretrained_model_name_or_path: ${oc.env:ERGO_CHECKPOINT}
+  dtype: float32
+  config:
+    compute_dtype: bfloat16
+  attn_implementation: sdpa
+  use_liger_kernel: false
+  use_sdpa_patching: false
+  backend:
+    _target_: nemo_automodel.components.models.common.BackendConfig
+    attn: sdpa
+    linear: torch
+    experts: torch_mm
+    dispatcher: hybridep
+    rope_fusion: false
+distributed:
+  strategy: fsdp2
+  tp_size: 1
+  cp_size: 1
+  pp_size: 1
+  ep_size: 1
+  activation_checkpointing: false
+  reshard_after_forward: true
+checkpoint:
+  enabled: true
+  checkpoint_dir: ${oc.env:ERGO_OUTPUT_DIR}/checkpoints
+  model_save_format: safetensors
+  save_consolidated: final
+  load_metadata_with_gloo: true
+dataset:
+  _target_: nemo_automodel.components.datasets.llm.chat_dataset.ChatDataset
+  path_or_dataset_id: ${oc.env:ERGO_DATASET}
+  split: train
+  seq_length: 512
+  truncation: true
+  padding: false
+dataloader:
+  _target_: torchdata.stateful_dataloader.StatefulDataLoader
+  batch_size: 1
+  num_workers: 0
+  shuffle: false
+  collate_fn: nemo_automodel.components.datasets.utils.default_collater
+loss_fn:
+  _target_: nemo_automodel.components.loss.masked_ce.MaskedCrossEntropy
+optimizer:
+  _target_: torch.optim.AdamW
+  lr: 0.00001
+  weight_decay: 0.01
+lr_scheduler:
+  lr_decay_style: constant
+clip_grad_norm:
+  max_norm: 1.0
+ci:
+  nemo_ci_schedule: skipped
+  cluster_tag: gb200
+  recipe_owner: snowmanwwg
+  nodes: 1
+  nproc_per_node: 2
+  time: "00:30:00"
