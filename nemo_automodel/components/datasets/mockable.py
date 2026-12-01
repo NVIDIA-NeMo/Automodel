@@ -16,17 +16,13 @@
 
 from __future__ import annotations
 
-import functools
-import logging
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Any, Self, TypeVar
+from typing import Self, TypeVar
 
 import numpy as np
 from torch.utils.data import Dataset
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
-
-logger = logging.getLogger(__name__)
 
 _SampleT = TypeVar("_SampleT")
 
@@ -81,94 +77,25 @@ class MockSamples:
         return self._walk[start : start + self.length]
 
 
-# The data methods of a dataset and the mock methods that stand in for them.
-_MOCK_METHODS = {"__getitem__": "mock_getitem", "__iter__": "mock_iter", "__len__": "mock_len"}
-
-
-def _skipped_by_mock(init: Callable[..., None]) -> Callable[..., None]:
-    """Wrap a :class:`MockableDataset` subclass's ``__init__`` so that its ``mock`` knob skips it."""
-
-    @functools.wraps(init)
-    def __init__(self: MockableDataset, *args: Any, mock: MockSamples | None = None, **kwargs: Any) -> None:
-        if mock is not None and type(self).can_mock():
-            # The subclass's __init__ only prepares the data, which a mock never reads.
-            self.is_mock = True
-            self.mock_samples = mock
-            return
-        if mock is not None:
-            logger.warning("%s cannot serve mock data, so it loads its data", type(self).__name__)
-        init(self, *args, **kwargs)
-
-    return __init__
-
-
-def _replaced_by_mock(method: Callable[..., Any], mock_name: str) -> Callable[..., Any]:
-    """Wrap a data method of a :class:`MockableDataset` subclass so that a mock runs ``mock_name`` instead."""
-
-    @functools.wraps(method)
-    def data_method(self: MockableDataset, *args: Any, **kwargs: Any) -> Any:
-        if self.is_mock:
-            return getattr(self, mock_name)(*args, **kwargs)
-        return method(self, *args, **kwargs)
-
-    return data_method
-
-
 class MockableDataset(Dataset[_SampleT]):
     """Base of datasets that can serve mock token ids instead of reading their data.
 
-    Every subclass's constructor takes a ``mock`` knob, and :meth:`mocked` is its typed form. Given
-    :class:`MockSamples`, the subclass's own ``__init__`` does not run, and its ``__getitem__``, ``__iter__`` and
-    ``__len__`` run :meth:`mock_getitem`, :meth:`mock_iter` and :meth:`mock_len` instead, which make the dataset's
-    samples from :attr:`mock_samples`. A subclass implements the mock methods its data methods need. One that
-    implements none of them loads its data even when ``mock`` is given, and warns that it does.
+    :meth:`mocked` builds a dataset without running its data-loading ``__init__``. Each subclass's data methods
+    check :attr:`is_mock` and serve :attr:`mock_samples` through their own mock implementation when it is true.
     """
 
     is_mock: bool = False
     """Whether the dataset serves :attr:`mock_samples` instead of its data."""
     mock_samples: MockSamples
-    """The token ids of the mock samples, set when the dataset is built with ``mock``."""
-
-    def __init_subclass__(cls, **kwargs: Any) -> None:
-        """Make the ``mock`` knob skip the subclass's ``__init__`` and replace its data methods."""
-        super().__init_subclass__(**kwargs)
-        methods = vars(cls)
-        if "__init__" in methods:
-            setattr(cls, "__init__", _skipped_by_mock(methods["__init__"]))
-        for name, mock_name in _MOCK_METHODS.items():
-            if name in methods:
-                setattr(cls, name, _replaced_by_mock(methods[name], mock_name))
+    """The token ids of the mock samples, set when the dataset is built with :meth:`mocked`."""
 
     @classmethod
     def mocked(cls, samples: MockSamples) -> Self:
-        """Return a mock of this dataset that serves ``samples``; its ``__init__``, which prepares data, does not run.
-
-        Raises:
-            TypeError: If this dataset has no mock methods.
-        """
-        if not cls.can_mock():
-            raise TypeError(f"{cls.__name__} cannot serve mock data")
+        """Return a mock of this dataset without running its data-loading ``__init__``."""
         dataset = cls.__new__(cls)
         dataset.is_mock = True
         dataset.mock_samples = samples
         return dataset
-
-    @classmethod
-    def can_mock(cls) -> bool:
-        """Whether this dataset makes mock samples, that is, implements :meth:`mock_getitem` or :meth:`mock_iter`."""
-        return cls.mock_getitem is not MockableDataset.mock_getitem or cls.mock_iter is not MockableDataset.mock_iter
-
-    def mock_getitem(self, idx: int) -> _SampleT:
-        """Return mock sample ``idx``, made of ``self.mock_samples[idx]``, in place of ``__getitem__``."""
-        raise NotImplementedError(f"{type(self).__name__} has no mock_getitem")
-
-    def mock_iter(self) -> Iterator[_SampleT]:
-        """Yield the mock samples in place of ``__iter__``."""
-        raise NotImplementedError(f"{type(self).__name__} has no mock_iter")
-
-    def mock_len(self) -> int:
-        """Return the number of mock samples in place of ``__len__``."""
-        raise NotImplementedError(f"{type(self).__name__} has no mock_len")
 
 
 @dataclass(kw_only=True)

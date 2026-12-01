@@ -247,7 +247,7 @@ def convert_split_vector_to_split_matrix(
 class GPTDataset(MockableDataset[dict[str, torch.Tensor]]):
     """The base GPT dataset
 
-    Built with ``mock``, it reads no documents and serves :meth:`mock_getitem` samples (see MockableDataset).
+    Built with :meth:`mocked`, it reads no documents and serves :meth:`mock_getitem` samples (see MockableDataset).
 
     Args:
         indexed_dataset (IndexedDataset): The IndexedDataset around which to build the GPTDataset
@@ -382,6 +382,8 @@ class GPTDataset(MockableDataset[dict[str, torch.Tensor]]):
         Returns:
             int: The effective length of the dataset, capped by num_samples when provided
         """
+        if self.is_mock:
+            return len(self.mock_samples)
         total = self.sample_index.shape[0] - 1
         if self.num_samples is None:
             return total
@@ -396,6 +398,8 @@ class GPTDataset(MockableDataset[dict[str, torch.Tensor]]):
         Returns:
             dict[str, torch.Tensor]: The sample information wrapped in a dictionary
         """
+        if self.is_mock:
+            return self.mock_getitem(idx)
         if idx is None:
             # Batch padding sequence so the index does not matter
             text, _ = self._query_document_sample_shuffle_indices(0)
@@ -457,10 +461,6 @@ class GPTDataset(MockableDataset[dict[str, torch.Tensor]]):
                 "loss_mask": loss_mask,
                 # "position_ids": position_ids,
             }
-
-    def mock_len(self) -> int:
-        """Return the number of mock samples."""
-        return len(self.mock_samples)
 
     def mock_getitem(self, idx: int | None) -> dict[str, torch.Tensor]:
         """Return mock sample ``idx``: the fields of a sample without attention mask, of mock token ids

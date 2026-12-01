@@ -305,7 +305,7 @@ class NanogptDataset(MockableDataset[dict[str, list[int]]], IterableDataset):
     """
     Dataset class for NanoGPT Dataset.
 
-    Built with ``mock``, it reads no shard and yields :meth:`mock_iter` samples (see MockableDataset).
+    Built with :meth:`mocked`, it reads no shard and yields :meth:`mock_iter` samples (see MockableDataset).
 
     A NanoGPT Dataset is a dataset that stores tokens in a binary file.
     The header contains:
@@ -498,6 +498,9 @@ class NanogptDataset(MockableDataset[dict[str, list[int]]], IterableDataset):
         Yields:
             Dictionary containing 'input_ids' and 'labels' for training
         """
+        if self.is_mock:
+            yield from self.mock_iter()
+            return
         worker_files, rng, split_single_file, file_start_pos, file_end_pos = self._setup_worker_context(
             self.files, self.shuffle_files
         )
@@ -508,7 +511,8 @@ class NanogptDataset(MockableDataset[dict[str, list[int]]], IterableDataset):
         """
         Iterate over mock samples without end, in place of the shards' samples.
 
-        Ranks and dataloader workers take turns along the vocabulary walk, as each reads its own shards.
+        Dataloader workers take turns along the vocabulary walk, and so do ranks when the loader has no workers,
+        as with the real shards.
 
         Yields:
             Dictionary containing 'input_ids' and 'labels' for training

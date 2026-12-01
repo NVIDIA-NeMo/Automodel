@@ -15,7 +15,6 @@
 """Pretraining datasets serve mock tokens with ``mock: true`` and read no files."""
 
 import inspect
-import logging
 from types import SimpleNamespace
 
 import numpy as np
@@ -63,31 +62,27 @@ def test_mock_samples_walk_the_vocabulary_without_the_excluded_ids():
         len(MockSamples(8, length=5))
 
 
-class _Real(MockableDataset):
-    """A dataset that reads its data and has no mock methods."""
+class _Mockable(MockableDataset[list[int] | str]):
+    """A dataset that explicitly selects mock samples or its real data."""
 
     def __init__(self, path: str) -> None:
         self.path = path
 
     def __len__(self) -> int:
+        if self.is_mock:
+            return len(self.mock_samples)
         return 1
 
-    def __getitem__(self, index: int) -> str:
+    def __getitem__(self, index: int) -> list[int] | str:
+        if self.is_mock:
+            return self.mock_samples[index].tolist()
         return f"{self.path}[{index}]"
 
 
-class _Mockable(_Real):
-    def mock_len(self) -> int:
-        return len(self.mock_samples)
-
-    def mock_getitem(self, idx: int) -> list[int]:
-        return self.mock_samples[idx].tolist()
-
-
-def test_the_mock_knob_skips_init_and_swaps_in_the_mock_methods():
+def test_mocked_skips_init_and_data_methods_explicitly_select_mock_samples():
     samples = MockSamples(8, length=3, num_samples=5)
 
-    mock = _Mockable("data", mock=samples)
+    mock = _Mockable.mocked(samples)
 
     assert mock.is_mock and mock.mock_samples is samples
     assert not hasattr(mock, "path")
@@ -95,21 +90,7 @@ def test_the_mock_knob_skips_init_and_swaps_in_the_mock_methods():
     assert mock[1] == samples[1].tolist()
     real = _Mockable("data")
     assert not real.is_mock and len(real) == 1 and real[1] == "data[1]"
-    # mocked() is the typed form of the knob, and needs no data arguments.
-    typed = _Mockable.mocked(samples)
-    assert typed.is_mock and not hasattr(typed, "path") and len(typed) == 5
-    with pytest.raises(TypeError, match="_Real cannot serve mock data"):
-        _Real.mocked(samples)
-    # The knob leaves the signature of the dataset's own __init__ as it is.
-    assert list(inspect.signature(_Real).parameters) == ["path"]
-
-
-def test_a_dataset_without_mock_methods_loads_its_data_and_warns(caplog):
-    with caplog.at_level(logging.WARNING):
-        dataset = _Real("data", mock=MockSamples(8, length=3))
-
-    assert not dataset.is_mock and dataset[0] == "data[0]"
-    assert "_Real cannot serve mock data, so it loads its data" in caplog.text
+    assert list(inspect.signature(_Mockable).parameters) == ["path"]
 
 
 def test_the_config_s_mock_samples_walk_the_tokenizer_s_vocabulary_without_its_special_tokens():
@@ -237,7 +218,7 @@ def test_ranks_and_workers_take_turns_along_the_mock_nanogpt_walk(monkeypatch):
     samples = MockSamples(64, length=9)
     monkeypatch.setattr(nanogpt_dataset, "_get_worker_id_and_total_workers", lambda worker: (1, 3))
 
-    stream = iter(NanogptDataset("/missing/*.bin", 8, mock=samples))
+    stream = iter(NanogptDataset.mocked(samples))
 
     for index in (1, 4, 7):
         assert next(stream)["input_ids"] == samples[index][:-1].tolist()
