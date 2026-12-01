@@ -1096,12 +1096,7 @@ class ModelState:
             )
 
         for model_part in self.model:
-            # DCP replaces entries with this part's distributed destinations.
-            # Reusing that mapping for a second virtual pipeline stage would
-            # broadcast DTensors instead of the original full adapter tensors.
-            # A shallow mapping copy preserves payload storage and avoids a
-            # full checkpoint clone while isolating DCP's key/value mutations.
-            set_model_state_dict(model_part, dict(state_dict), options=options)
+            set_model_state_dict(model_part, state_dict, options=options)
 
         if self.uses_tied_lm_head and not self.is_peft:
             for model_part in self.model:
