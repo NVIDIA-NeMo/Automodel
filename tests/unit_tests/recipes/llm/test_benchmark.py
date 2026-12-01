@@ -460,6 +460,33 @@ class TestBenchmarkingRecipeSetup:
         assert mock_recipe.tflops == pytest.approx(expected)
         assert mock_recipe.model_parts[0].config.use_mtp is True
 
+    def test_setup_keeps_mtp_modules_the_model_builds(
+        self, mock_recipe: BenchmarkingRecipeForNextTokenPrediction
+    ) -> None:
+        # Same released config, but the built model has an enabled MTP head, so the count stays.
+        config = MiniMaxM2Config(
+            hidden_size=256,
+            num_hidden_layers=4,
+            num_attention_heads=8,
+            num_key_value_heads=2,
+            head_dim=32,
+            intermediate_size=128,
+            num_local_experts=16,
+            num_experts_per_tok=4,
+            vocab_size=1024,
+            use_mtp=True,
+            num_mtp_modules=3,
+        )
+        mock_recipe.model_parts = [SimpleNamespace(config=config, mtp_config=SimpleNamespace(enabled=True))]
+        mock_recipe._bench_flops_scope = "model"
+        with (
+            patch("nemo_automodel.recipes.llm.benchmark.TrainFinetuneRecipeForNextTokenPrediction.setup"),
+            patch.object(mock_recipe, "_mtp_tflops", return_value=0.0),
+        ):
+            mock_recipe.setup()
+        expected = minimax_m2_flops(config, gbs=256, seq_len=2048) / 1e12
+        assert mock_recipe.tflops == pytest.approx(expected)
+
     @patch("nemo_automodel.recipes.llm.benchmark.get_flops_formula_for_hf_config")
     def test_setup_clears_val_dataloader(self, mock_get_flops, mock_recipe):
         """Test that setup clears the validation dataloader."""

@@ -131,6 +131,23 @@ def test_mtp_head_without_mtp_config_keeps_config():
     assert config_without_unbuilt_mtp(config, model) is config
 
 
+def test_inner_mtp_submodule_keeps_config():
+    # MiniMax M3 keeps the head at model.model.mtp with no mtp_config on the config owner.
+    config = SimpleNamespace(num_mtp_modules=1, use_mtp=True)
+    inner = torch.nn.Module()
+    inner.mtp = torch.nn.Identity()
+    model = _Model(config, model=inner)
+    assert config_without_unbuilt_mtp(config, model) is config
+
+
+def test_unrelated_submodule_does_not_count_as_mtp_head():
+    config = SimpleNamespace(num_mtp_modules=1, use_mtp=True)
+    inner = torch.nn.Module()
+    inner.mtp_proj = torch.nn.Identity()
+    result = config_without_unbuilt_mtp(config, _Model(config, model=inner))
+    assert result.num_mtp_modules == 0 and result.use_mtp is False
+
+
 def test_config_without_mtp_fields_is_returned_as_is():
     config = SimpleNamespace(hidden_size=8, num_nextn_predict_layers=0)
     assert config_without_unbuilt_mtp(config, _Model(config)) is config

@@ -2268,6 +2268,18 @@ def _zero_mtp_depth_fields(config: Any) -> Any:
     return config
 
 
+def _has_inner_mtp_head(model: object) -> bool:
+    """Return True when ``model`` has a submodule named ``mtp`` below the config owner.
+
+    Some models (for example MiniMax M3) keep the head at ``model.model.mtp`` and expose
+    neither ``mtp`` nor ``mtp_config`` on the class that owns the config.
+    """
+    named_modules = getattr(model, "named_modules", None)
+    if not callable(named_modules):
+        return False
+    return any(name.rsplit(".", 1)[-1] == "mtp" for name, _ in named_modules())
+
+
 def config_without_unbuilt_mtp(config: Any, model: object) -> Any:
     """Drop MTP modules from ``config`` when the built ``model`` does not run an MTP head.
 
@@ -2278,8 +2290,8 @@ def config_without_unbuilt_mtp(config: Any, model: object) -> Any:
     passed to the model). Counting the head in those cases overstates the FLOPs and MFU.
 
     The model is taken to run an MTP head when it has an enabled ``mtp_config``. A model
-    with an ``mtp`` attribute but no ``mtp_config`` is left as is, since its head depth is
-    not known here. A model with neither has no MTP head.
+    with an ``mtp`` attribute or an ``mtp`` submodule but no ``mtp_config`` is left as is,
+    since its head depth is not known here. A model with none of these has no MTP head.
 
     Args:
         config: HF config (or composite config with ``text_config``) passed to the formula.
@@ -2293,7 +2305,7 @@ def config_without_unbuilt_mtp(config: Any, model: object) -> Any:
     if mtp_config is not None:
         if getattr(mtp_config, "enabled", False):
             return config
-    elif hasattr(model, "mtp"):
+    elif hasattr(model, "mtp") or _has_inner_mtp_head(model):
         return config
 
     result = _zero_mtp_depth_fields(config)
