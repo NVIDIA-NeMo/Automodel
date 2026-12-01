@@ -3,14 +3,14 @@
 
 """SentencePiece and token-level chat formatting for Ergo.
 
-Protocol adapted from SGLang's ergo_tokenizer.py and encoding_ergo.py at
-bd598c4f927288ea5c2bb9e84359f51d9c0b5aaf (Apache-2.0). CONTROL boundaries are
-inserted by ID; encoding literal message text never creates these boundaries.
+The chat protocol implemented here (speaker labels, the default system prompt, the CONTROL token boundaries,
+tool definitions and tool calls) is the one of the chat template published with the weights:
+Amazon-FMR/Ergo-bf16 at revision f47e685ec4b5095a0880e05cc514a4026859f9ed,
+https://huggingface.co/Amazon-FMR/Ergo-bf16/tree/f47e685ec4b5095a0880e05cc514a4026859f9ed
+Original files: ``chat_template.jinja`` (the protocol) and ``tokenizer.model`` (the SentencePiece model this
+tokenizer loads), under the Amazon Ergo Open-Weights License (``LICENSE.md`` of that repository).
 
-Tool definitions and tool calls follow the rules of the chat template published with the weights,
-``chat_template.jinja`` of Amazon-FMR/Ergo-bf16 at revision f47e685ec4b5095a0880e05cc514a4026859f9ed:
-https://huggingface.co/Amazon-FMR/Ergo-bf16/blob/f47e685ec4b5095a0880e05cc514a4026859f9ed/chat_template.jinja
-(Amazon Ergo Open-Weights License, ``LICENSE.md`` of that repository).
+CONTROL boundaries are inserted by ID; encoding literal message text never creates these boundaries.
 """
 
 from __future__ import annotations
