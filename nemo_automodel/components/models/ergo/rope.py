@@ -56,8 +56,10 @@ class ErgoRotaryFrequencies(nn.Module):
                 channels = torch.arange(0, self.head_dim, 2, device="cpu", dtype=torch.float32)
                 inverse = 1.0 / (self.theta ** (channels / self.head_dim))
                 indices = torch.arange(self.max_positions, device="cpu")
-                angles = torch.outer(indices, inverse).float()
-                self._cpu_frequencies = torch.polar(torch.ones_like(angles), angles)
+                # FP32 angles lose the low bits of large positions, which makes the rotation between two
+                # tokens depend on their absolute position. Build the angles in FP64 and round the table once.
+                angles = torch.outer(indices.double(), inverse.double())
+                self._cpu_frequencies = torch.polar(torch.ones_like(angles), angles).to(torch.complex64)
             if self._device_frequencies is None or self._device_frequencies.device != positions.device:
                 self._device_frequencies = self._cpu_frequencies.to(positions.device)
         return self._device_frequencies[positions]
