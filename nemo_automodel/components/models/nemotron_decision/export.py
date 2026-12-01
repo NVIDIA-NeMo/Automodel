@@ -23,6 +23,7 @@ import hashlib
 import json
 import math
 import shutil
+from collections.abc import Container
 from pathlib import Path
 
 import safetensors.torch as _st
@@ -75,7 +76,7 @@ def checkpoint_fingerprint(checkpoint_dir: str | Path, *, chunk_size: int = 1 <<
 _STANDARD_NAMES = (("encoder.", "model."), ("diffusion_head.", "lm_head."))
 
 
-def _base_name(name: str, base_names) -> str:
+def _base_name(name: str, base_names: Container[str]) -> str:
     """Name a trained tensor the way the base checkpoint does: standard names or the module's own."""
     if name in base_names:
         return name

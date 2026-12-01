@@ -41,7 +41,7 @@ PUBLIC_CODE_REVISION = "59ff0ffee284112fc6ccf37493ced41a11031434"
 TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json")
 
 
-def _tiny_checkpoint(root: Path, seed: int) -> None:
+def _tiny_checkpoint(root: Path, seed: int, *, current_checkpoint: bool) -> None:
     """Write a tiny fp32 random decision checkpoint with the public tokenizer and the decision contract files."""
     from huggingface_hub import hf_hub_download
     from transformers.models.ministral3.configuration_ministral3 import Ministral3Config
@@ -69,7 +69,24 @@ def _tiny_checkpoint(root: Path, seed: int) -> None:
     )
     torch.manual_seed(seed)
     NemotronForDecision(config).save_pretrained(root, safe_serialization=True)
-    write_contract(root)
+    if current_checkpoint:
+        from safetensors.torch import load_file, save_file
+
+        from tests.unit_tests.models.nemotron_decision.char_tokenizer import SEPARATOR_TEMPLATE
+
+        shard = root / "model.safetensors"
+        weights = load_file(str(shard))
+        save_file(
+            {
+                k.replace("encoder.", "model.", 1).replace("diffusion_head.", "lm_head.", 1): v
+                for k, v in weights.items()
+            },
+            str(shard),
+            metadata={"format": "pt"},
+        )
+        write_contract(root, template=SEPARATOR_TEMPLATE, state_end_token_id=101, readout_token_id=100)
+    else:
+        write_contract(root)
 
 
 def _records(root: Path) -> None:
@@ -136,9 +153,14 @@ def _reference_probabilities(
     encoder = Ministral3Model(config)
     for layer in encoder.layers:
         layer.self_attn.is_causal = False
-    encoder.load_state_dict({k.removeprefix("encoder."): v for k, v in weights.items() if k.startswith("encoder.")})
+    encoder_prefix, head_name = (
+        ("model.", "lm_head.weight") if "lm_head.weight" in weights else ("encoder.", "diffusion_head.weight")
+    )
+    encoder.load_state_dict(
+        {k.removeprefix(encoder_prefix): v for k, v in weights.items() if k.startswith(encoder_prefix)}
+    )
     encoder = encoder.to(device=device, dtype=torch.float32).eval()
-    head = weights["diffusion_head.weight"].to(device=device, dtype=torch.float32)
+    head = weights[head_name].to(device=device, dtype=torch.float32)
     out = {}
     with torch.no_grad():
         for record in read_jsonl(test_records):
@@ -287,9 +309,10 @@ def _main() -> None:
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two assigned CUDA GPUs for native FSDP2 setup")
 @pytest.mark.parametrize("method", ["lora", "full"])
-def test_nemotron_decision_recipe_two_gpu(tmp_path, method):
-    _tiny_checkpoint(tmp_path / "base", seed=0)
-    _tiny_checkpoint(tmp_path / "other", seed=1)
+@pytest.mark.parametrize("current_checkpoint", [False, True], ids=["legacy", "standard-with-separator"])
+def test_nemotron_decision_recipe_two_gpu(tmp_path, method, current_checkpoint):
+    _tiny_checkpoint(tmp_path / "base", seed=0, current_checkpoint=current_checkpoint)
+    _tiny_checkpoint(tmp_path / "other", seed=1, current_checkpoint=current_checkpoint)
     _records(tmp_path / "data")
     env = {
         **os.environ,

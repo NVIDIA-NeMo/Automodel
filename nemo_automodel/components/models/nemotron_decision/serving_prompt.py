@@ -51,7 +51,7 @@ import zlib
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 DECISION_CONFIG_FILE = "decision.json"
 DECISION_TEMPLATE_FILE = "decision_template.jinja"
@@ -275,10 +275,16 @@ def prepare_question(
     )
 
 
-def render_decision_ids(tokenizer: Any, template: str, content: str, **template_kwargs: Any) -> list[int]:
+def render_decision_ids(
+    tokenizer: Any,
+    template: str,
+    content: str,
+    *,
+    decision_part: Literal["full", "state", "question"] = "full",
+) -> list[int]:
     """Token ids of ``template`` rendered around ``content``, with control tokens in ``content`` encoded as text.
 
-    ``template_kwargs`` (for example ``decision_part``) are passed to the template unchanged.
+    ``decision_part`` selects the full prompt or one side of the state separator in the checkpoint template.
     """
     control = _control_tokens(tokenizer, template)
     rendered = tokenizer.apply_chat_template(
@@ -287,7 +293,7 @@ def render_decision_ids(tokenizer: Any, template: str, content: str, **template_
         decision_content=_mark(content, _pattern(control)),
         tokenize=False,
         add_generation_prompt=False,
-        **template_kwargs,
+        decision_part=decision_part,
     )
     return _encode_marked(tokenizer, rendered)
 
