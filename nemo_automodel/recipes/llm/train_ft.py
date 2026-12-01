@@ -1618,6 +1618,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
 
         num_batches = len(batches)
         self._set_moe_aux_loss_backward_scale(num_batches=num_batches, num_label_tokens=num_label_tokens)
+        hook_metrics = self._run_train_step_start_hooks()
 
         loss_buffer = []
 
@@ -1660,6 +1661,8 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         for opt in self.optimizer:
             opt.step()
             opt.zero_grad()
+
+        self._run_optimizer_step_hooks()
 
         if hasattr(self.model_parts[0], "update_moe_gate_bias"):
             for mp in self.model_parts:
@@ -1718,6 +1721,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         if self.pack_size:
             # Share of the step's pack capacity holding tokens rather than padding.
             metrics["pack_fill"] = num_tokens_in_batch / (num_packs * self.pack_size)
+        metrics.update(hook_metrics)
         if domain_label_counts is not None:
             total_domain_labels = max(int(domain_label_counts.sum().item()), 1)
             for name, count in zip(self.domain_mixture.names, domain_label_counts.tolist()):
@@ -1729,6 +1733,31 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             epoch=self.step_scheduler.epoch,
             metrics=metrics,
         )
+
+    def _run_train_step_start_hooks(self) -> dict[str, float]:
+        """Call the optional ``on_train_step_start(step, dp_group)`` hook of each model part.
+
+        Models use it for per-step training state, e.g. a looped model drawing its number of loops. The
+        returned metrics are logged with the step.
+        """
+        metrics = {}
+        for mp in self.model_parts:
+            hook = getattr(mp, "on_train_step_start", None)
+            if hook is not None:
+                metrics.update(hook(self.step_scheduler.step, self._get_dp_process_group(include_cp=False)) or {})
+        return metrics
+
+    def _run_optimizer_step_hooks(self) -> None:
+        """Call the optional ``on_optimizer_step(optimizer)`` hook of each model part after the update.
+
+        Models use it to restore parameter constraints that the optimizer update breaks, e.g. nGPT models
+        projecting their weights back onto the unit sphere.
+        """
+        for mp in self.model_parts:
+            hook = getattr(mp, "on_optimizer_step", None)
+            if hook is not None:
+                for opt in self.optimizer:
+                    hook(opt)
 
     @torch.no_grad()
     def _run_validation_epoch(self, val_dataloader):

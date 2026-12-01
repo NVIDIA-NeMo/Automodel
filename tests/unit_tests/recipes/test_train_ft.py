@@ -2420,6 +2420,43 @@ class TestRunTrainOptimStepSetsMoEScale:
         object.__setattr__(recipe, "timestamp", 0.0)
         return recipe
 
+    def test_model_training_hooks_run_around_the_optimizer_step(self, monkeypatch):
+        """Optional model hooks: step start before the forward (metrics logged), optimizer step after the update."""
+        recipe = self._make_recipe(monkeypatch, pp_enabled=False)
+        events = []
+
+        class HookedModel(nn.Linear):
+            def on_train_step_start(self, step, dp_group):
+                events.append(("step_start", step, dp_group))
+                return {"num_loops": 3.0}
+
+            def on_optimizer_step(self, optimizer):
+                events.append(("optimizer_step_hook", optimizer))
+
+        optimizer = SimpleNamespace(
+            step=lambda: events.append("optimizer.step"), zero_grad=lambda: None, param_groups=[{"lr": 0.01}]
+        )
+        object.__setattr__(recipe, "model_parts", [HookedModel(4, 4)])
+        object.__setattr__(recipe, "optimizer", [optimizer])
+
+        def forward_backward_step(idx, batch, *, loss_buffer, **kwargs):
+            events.append("forward_backward")
+            loss_buffer.append(torch.tensor(0.5))
+
+        monkeypatch.setattr(recipe, "_forward_backward_step", forward_backward_step)
+        batches = [{"input_ids": torch.tensor([[1, 2, 3]]), "labels": torch.tensor([[1, 2, 3]])}] * 2
+
+        sample = recipe._run_train_optim_step(batches)
+
+        assert events == [
+            ("step_start", 1, None),
+            "forward_backward",
+            "forward_backward",
+            "optimizer.step",
+            ("optimizer_step_hook", optimizer),
+        ]
+        assert sample.metrics["num_loops"] == 3.0
+
     @pytest.mark.parametrize("backend", [None, "triton", "te"])
     def test_grad_norm_backend_config(self, monkeypatch, backend):
         options = {} if backend is None else {"backend": backend}
