@@ -59,6 +59,8 @@ if TYPE_CHECKING:
     import torch
     from torch.distributed.device_mesh import DeviceMesh
 
+    from nemo_automodel.components.models.bagel.configuration import BagelConfig
+
 logger = logging.getLogger(__name__)
 
 
@@ -129,7 +131,7 @@ def _matches_any(key: str, patterns: list[re.Pattern]) -> bool:
     return any(p.search(key) is not None for p in patterns)
 
 
-def _normalize_stage(stage: Any) -> str:
+def _normalize_stage(stage: int | str) -> str:
     """Normalize ``stage`` to one of ``"stage1"`` or ``"stage2"``.
 
     Accepts either strings (``"stage1"`` / ``"stage2"``) or integers
@@ -143,9 +145,9 @@ def _normalize_stage(stage: Any) -> str:
     return stage
 
 
-def _partition(state_dict: dict[str, Any]) -> dict[str, dict[str, Any]]:
+def _partition(state_dict: dict[str, "torch.Tensor"]) -> dict[str, dict[str, "torch.Tensor"]]:
     """Partition a flat checkpoint dict into UND / GEN / VAE / extra / unknown buckets."""
-    buckets: dict[str, dict[str, Any]] = {"und": {}, "gen": {}, "vae": {}, "extra": {}, "unknown": {}}
+    buckets: dict[str, dict[str, "torch.Tensor"]] = {"und": {}, "gen": {}, "vae": {}, "extra": {}, "unknown": {}}
     for key, tensor in state_dict.items():
         if _matches_any(key, _EXTRA_STATE_RES):
             buckets["extra"][key] = tensor
@@ -183,7 +185,7 @@ class BagelStateDictAdapter(StateDictAdapter):
 
     _supports_low_memory_dcp_load = True
 
-    def __init__(self, config: Any = None, *, stage: Any = "stage1") -> None:
+    def __init__(self, config: BagelConfig | None = None, *, stage: int | str = "stage1") -> None:
         self.config = config
         self.stage = _normalize_stage(stage)
 
@@ -207,9 +209,9 @@ class BagelStateDictAdapter(StateDictAdapter):
         hf_state_dict: dict[str, "torch.Tensor"],
         device_mesh: "DeviceMesh" | None = None,
         *,
-        stage: Any | None = None,
+        stage: int | str | None = None,
         strict: bool = True,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> dict[str, "torch.Tensor"]:
         """Convert an HF-layout BAGEL state dict to the NeMo module-tree layout.
 
@@ -280,7 +282,7 @@ class BagelStateDictAdapter(StateDictAdapter):
     # ------------------------------------------------------------------
     # to_hf: NeMo module tree -> upstream BAGEL checkpoint layout.
     # ------------------------------------------------------------------
-    def to_hf(self, state_dict: dict[str, "torch.Tensor"], **kwargs: Any) -> dict[str, "torch.Tensor"]:
+    def to_hf(self, state_dict: dict[str, "torch.Tensor"], **kwargs: Any) -> dict[str, "torch.Tensor"]:  # noqa: ANN401
         """Convert a NeMo-layout state dict back to the HF BAGEL layout.
 
         The VAE is not part of this module tree and should be saved/loaded
@@ -304,7 +306,7 @@ class BagelStateDictAdapter(StateDictAdapter):
         self,
         fqn: str,
         tensor: "torch.Tensor",
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> list[tuple[str, "torch.Tensor"]]:
         """Return ``[(hf_fqn, tensor)]`` for a single NeMo tensor."""
         if "._extra_state" in fqn:
@@ -320,9 +322,9 @@ class BagelStateDictAdapter(StateDictAdapter):
 def load_bagel_checkpoint_state_dict(
     checkpoint_dir: str | pathlib.Path,
     *,
-    stage: Any = "stage1",
+    stage: int | str = "stage1",
     strict: bool = True,
-    config: Any = None,
+    config: BagelConfig | None = None,
 ) -> dict[str, "torch.Tensor"]:
     """Load a BAGEL HF checkpoint directory into a NeMo-layout state dict.
 
@@ -349,7 +351,7 @@ def load_bagel_checkpoint_state_dict(
     ema_path = checkpoint_dir / "ema.safetensors"
     if not ema_path.exists():
         raise FileNotFoundError(f"Expected BAGEL UND/GEN weights at {ema_path}")
-    merged: dict[str, Any] = load_file(str(ema_path))
+    merged: dict[str, "torch.Tensor"] = load_file(str(ema_path))
     logger.info("Loaded %d keys from %s", len(merged), ema_path)
 
     adapter = BagelStateDictAdapter(config=config, stage=stage_norm)

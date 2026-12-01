@@ -112,7 +112,7 @@ def apply_rope_hf(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torc
     return (x * cos + rotate_half(x) * sin).to(x.dtype)
 
 
-def layer_rope_parameters(config: BeamConfig, layer_type: str) -> dict[str, Any] | None:
+def layer_rope_parameters(config: BeamConfig, layer_type: str) -> dict[str, Any] | None:  # noqa: ANN401
     """Return the layer type's RoPE parameters, or None for NoPE+SSMax.
 
     Reject flat pre-Beam configs and non-default rope_type rather than silently changing positional encoding."""
@@ -283,7 +283,7 @@ class BeamAttention(nn.Module):
         rope_tables: tuple[torch.Tensor, torch.Tensor] | None = None,
         position_ids: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor:
         """Apply gated attention with HF-compatible RoPE or NoPE query scaling.
 
@@ -363,7 +363,7 @@ class BeamAttention(nn.Module):
         v: torch.Tensor,
         attention_mask: torch.Tensor | None,
         qkv_format: str,
-        attn_kwargs: dict[str, Any],
+        attn_kwargs: dict[str, Any],  # noqa: ANN401
     ) -> torch.Tensor:
         """Run backend attention with the correct packed and sliding-window conventions.
 
@@ -454,7 +454,7 @@ class BeamAttention(nn.Module):
             cp_comm_type=comm_type,
         )
 
-    def _sdpa_dropout(self, attn_kwargs: dict[str, Any]) -> None:
+    def _sdpa_dropout(self, attn_kwargs: dict[str, Any]) -> None:  # noqa: ANN401
         """Set training-only dropout on the preprocessed SDPA arguments.
 
         Args:
@@ -596,7 +596,7 @@ class Block(nn.Module):
         position_ids: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor:
         # Under FSDP2 the block's unit does not cast its inputs (the fp32 RoPE tensors must stay fp32), so the
         # hidden state is cast here to the unit's compute dtype, recorded by ``beam_fully_shard_unit``: the resolved

@@ -87,7 +87,7 @@ class Lfm2VlForConditionalGeneration(HFCheckpointingMixin, HFLfm2VlForConditiona
             language.rotary_emb = D1CausalRotaryEmbedding(config.text_config)
         self.tie_weights()
 
-    def tie_weights(self, **kwargs: Any) -> None:
+    def tie_weights(self, **kwargs: Any) -> None:  # noqa: ANN401
         """Honor the checkpoint's tied or independently initialized vocabulary head."""
         reject_unsupported_tie_word_embeddings(type(self), self.config)
         if self.config.tie_word_embeddings:

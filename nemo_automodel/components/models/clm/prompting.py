@@ -53,7 +53,7 @@ def prepare_tokenizer(*, name_or_path: str, revision: str | None) -> PreTrainedT
     return tokenizer
 
 
-def to_text(x: Any, indent: int = 0) -> str:
+def to_text(x: Any, indent: int = 0) -> str:  # noqa: ANN401
     """Render a JSON value as prose: objects become ``key: value`` lines, arrays become ``- item`` lines."""
     if x is None:
         return ""
@@ -83,13 +83,13 @@ def to_text(x: Any, indent: int = 0) -> str:
     return json.dumps(x, ensure_ascii=False)
 
 
-def clm_state_text(state: Any, instructions: Any) -> str:
+def clm_state_text(state: Any, instructions: Any) -> str:  # noqa: ANN401
     """Context first, question last: the layout CLM's state head was trained on."""
     s, i = to_text(state).strip(), to_text(instructions).strip()
     return f"{s}\n\n{i}" if s and i else (s or i)
 
 
-def clm_candidates(question: dict[str, Any]) -> tuple[list[str], list[str]]:
+def clm_candidates(question: dict[str, Any]) -> tuple[list[str], list[str]]:  # noqa: ANN401
     """``(option ids in CLM order, candidate text per option)`` for one question."""
     qtype, crit = question["type"], question.get("criteria")
     instructions = to_text(question.get("instructions")).strip()
@@ -111,7 +111,7 @@ def clm_candidates(question: dict[str, Any]) -> tuple[list[str], list[str]]:
     return list(CLM_NOUL_KEYS), texts
 
 
-def clm_pairs(record: dict[str, Any]) -> dict[str, tuple[str, list[str], list[str]]]:
+def clm_pairs(record: dict[str, Any]) -> dict[str, tuple[str, list[str], list[str]]]:  # noqa: ANN401
     """``{question_id: (state_text, option_ids, candidate_texts)}`` for every question of a record."""
     return {
         qid: (clm_state_text(record["state"], q.get("instructions")), *clm_candidates(q))

@@ -121,7 +121,7 @@ def load_pretrained_generation_config(
     pretrained_model_name_or_path: str | os.PathLike[str],
     config: PretrainedConfig | None = None,
     config_overrides: Collection[str] | None = None,
-    **loading_kwargs: Any,
+    **loading_kwargs: Any,  # noqa: ANN401
 ) -> GenerationConfig | None:
     """The generation config a checkpoint carries, or ``None`` when it carries none.
 
@@ -189,7 +189,7 @@ def restore_pretrained_generation_config(
     model: nn.Module,
     pretrained_model_name_or_path: str | os.PathLike[str],
     config_overrides: Collection[str] | None = None,
-    **loading_kwargs: Any,
+    **loading_kwargs: Any,  # noqa: ANN401
 ) -> None:
     """Replace a model's ``generation_config`` with the one its checkpoint carries, if any.
 
@@ -346,7 +346,7 @@ class TEFp8Config(TEQuantizationConfig):
     """
 
     name: ClassVar[str] = "te_fp8"
-    recipe: Literal["current", "block", "mxfp8"] | Any = "current"
+    recipe: Literal["current", "block", "mxfp8"] | "Recipe" = "current"
 
     def build_recipe(self):
         """Build and return the TE FP8 recipe object.

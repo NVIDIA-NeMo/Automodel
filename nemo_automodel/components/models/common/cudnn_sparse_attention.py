@@ -195,7 +195,7 @@ class _CudnnSparseAttention(torch.autograd.Function):
 
     @staticmethod
     def forward(
-        ctx: Any,
+        ctx: Any,  # noqa: ANN401
         q: torch.Tensor,
         kv_latent: torch.Tensor,
         topk_indices: torch.Tensor,
@@ -275,7 +275,7 @@ class _CudnnSparseAttention(torch.autograd.Function):
         return out
 
     @staticmethod
-    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
+    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor | None, ...]:  # noqa: ANN401
         """Map output gradients to query and gathered latent-KV layouts.
 
         Args:

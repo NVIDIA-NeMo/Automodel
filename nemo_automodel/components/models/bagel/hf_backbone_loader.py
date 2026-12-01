@@ -212,7 +212,7 @@ def initialize_bagel_non_backbone_weights(model: torch.nn.Module, *, seed: int) 
             torch.nn.init.constant_(bagel.llm2vae.bias, 0.0)
 
 
-def load_bagel_hf_backbone_weights(model: torch.nn.Module, model_cfg: Any) -> None:
+def load_bagel_hf_backbone_weights(model: torch.nn.Module, model_cfg: Any) -> None:  # noqa: ANN401
     """Load Qwen/SigLIP HF backbone weights into an already-built BAGEL model."""
     llm_path = model_cfg.get("llm_path", None)
     vit_path = model_cfg.get("vit_path", None)
@@ -230,7 +230,7 @@ def load_bagel_hf_backbone_weights(model: torch.nn.Module, model_cfg: Any) -> No
 
 def build_bagel_from_hf_backbones(
     *,
-    model_cfg: Any,
+    model_cfg: Any,  # noqa: ANN401
     stage: int,
     vae_config: Dict[str, int] | None,
     meta_init: bool = False,

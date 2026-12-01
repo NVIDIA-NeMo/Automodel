@@ -171,7 +171,7 @@ class MLA(nn.Module):
         x: torch.Tensor,
         freqs_cis: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ):
         if self._compiled_forward is not None:  # pragma: no cover - compiled path only on GPU benchmark runs
             return self._compiled_forward(x, freqs_cis, attention_mask, **attn_kwargs)
@@ -182,7 +182,7 @@ class MLA(nn.Module):
         x: torch.Tensor,
         freqs_cis: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ):
         if len(x.shape) == 2:
             qkv_format = "thd"

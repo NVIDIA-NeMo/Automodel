@@ -168,7 +168,7 @@ class DeepseekV32Indexer(nn.Module):
         q_resid: torch.Tensor,
         freqs_cis: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor:
         """Compute top-k indices for sparse attention.
 
@@ -470,7 +470,7 @@ class DeepseekV32MLA(nn.Module):
         x: torch.Tensor,
         freqs_cis: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ):
         if len(x.shape) == 2:
             qkv_format = "thd"

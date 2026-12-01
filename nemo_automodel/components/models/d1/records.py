@@ -40,9 +40,9 @@ class D1TextExample:
 
 
 def encode_d1_record(
-    record: dict[str, Any],
+    record: dict[str, Any],  # noqa: ANN401
     *,
-    tokenizer: Any,
+    tokenizer: Any,  # noqa: ANN401
     prompt: ModuleType,
     omni: bool,
     max_length: int,

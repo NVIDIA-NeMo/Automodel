@@ -50,7 +50,7 @@ MEDIA_TOKEN_KEYS = ("mm_token_type_ids",)
 QUESTION_TYPES = {"noul": 0, "choice": 1, "score": 2}
 
 
-def render(value: Any) -> str:
+def render(value: Any) -> str:  # noqa: ANN401
     """Render a state / instruction value as text (strings verbatim, everything else as compact sorted JSON)."""
     if isinstance(value, str):
         return value
@@ -62,7 +62,7 @@ def render(value: Any) -> str:
     )
 
 
-def question_options(question: dict[str, Any]) -> list[tuple[str, Any]]:
+def question_options(question: dict[str, Any]) -> list[tuple[str, Any]]:  # noqa: ANN401
     """``(option id, description)`` pairs in Clef order: noul ``[true, false]``, choice sorted, score by level."""
     question_type = str(question["type"])
     if question_type == "noul":
@@ -95,14 +95,14 @@ class EncodedRecord:
     input_ids: tuple[int, ...]
     questions: tuple[EncodedQuestion, ...]
     record_id: str
-    media: dict[str, Any] | None = dataclass_field(default=None, compare=False, repr=False)
+    media: dict[str, Any] | None = dataclass_field(default=None, compare=False, repr=False)  # noqa: ANN401
 
 
-def _tokens(tokenizer: Any, text: str) -> list[int]:
+def _tokens(tokenizer: Any, text: str) -> list[int]:  # noqa: ANN401
     return tokenizer(text, add_special_tokens=False).input_ids
 
 
-def _encode_media(processor: Any, record: dict[str, Any]) -> tuple[list[int], dict[str, Any] | None]:
+def _encode_media(processor: Any, record: dict[str, Any]) -> tuple[list[int], dict[str, Any] | None]:  # noqa: ANN401
     images = list(record.get("images") or [])
     videos = list(record.get("videos") or [])
     if not images and not videos:
@@ -125,11 +125,11 @@ def _encode_media(processor: Any, record: dict[str, Any]) -> tuple[list[int], di
 
 
 def encode_record(
-    tokenizer: Any,
-    record: dict[str, Any],
+    tokenizer: Any,  # noqa: ANN401
+    record: dict[str, Any],  # noqa: ANN401
     max_length: int = 16384,
     max_state_tokens: int | None = None,
-    processor: Any | None = None,
+    processor: Any | None = None,  # noqa: ANN401
 ) -> EncodedRecord:
     """Tokenise a SystemOne record into Clef's prompt layout and record question / option token spans.
 
@@ -223,7 +223,7 @@ def collate_records(
     records: list[EncodedRecord],
     pad_token_id: int,
     device: torch.device,
-) -> dict[str, Any]:
+) -> dict[str, Any]:  # noqa: ANN401
     """Right-pad encoded records into a batch.
 
     Args:

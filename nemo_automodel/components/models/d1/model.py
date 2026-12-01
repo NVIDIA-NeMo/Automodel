@@ -105,7 +105,7 @@ class D1OmniModel(HFCheckpointingMixin, PreTrainedModel):
         """
         return D1OmniTextReadout(self)
 
-    def encode_images(self, images: list[Any]) -> torch.Tensor:
+    def encode_images(self, images: list[Any]) -> torch.Tensor:  # noqa: ANN401
         """Encode ordered PIL images into a perception prefix.
 
         Returns:
@@ -113,7 +113,7 @@ class D1OmniModel(HFCheckpointingMixin, PreTrainedModel):
         """
         return self.vision(images)
 
-    def encode_audio(self, audio: Any) -> torch.Tensor:
+    def encode_audio(self, audio: Any) -> torch.Tensor:  # noqa: ANN401
         """Encode a mono 16 kHz clip into a perception prefix.
 
         Args:

@@ -52,7 +52,7 @@ from nemo_automodel.components.utils.model_utils import squeeze_input_for_thd
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
 
-def beam_moe_config(config: BeamConfig, model_dtype: torch.dtype, overrides: dict[str, Any] | None = None) -> MoEConfig:
+def beam_moe_config(config: BeamConfig, model_dtype: torch.dtype, overrides: dict[str, Any] | None = None) -> MoEConfig:  # noqa: ANN401
     """Map Beam's sigmoid/grouped-top-k router and SwiGLU experts to MoEConfig.
 
     Correction bias affects selection only and is never updated. Router storage and
@@ -114,7 +114,7 @@ class BeamModel(nn.Module):
         backend: BackendConfig,
         *,
         moe_config: MoEConfig | None = None,
-        moe_overrides: dict[str, Any] | None = None,
+        moe_overrides: dict[str, Any] | None = None,  # noqa: ANN401
     ) -> None:
         super().__init__()
         if moe_config is not None and moe_overrides is not None:
@@ -162,7 +162,7 @@ class BeamModel(nn.Module):
         position_ids: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor:
         """Run this pipeline stage with one shared FP32 RoPE-table pair per layer type.
 
@@ -270,13 +270,13 @@ class BeamForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         config: BeamConfig,
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> BeamForCausalLM:
         """Construct the native model from an HF BeamConfig and optional backend/MoE overrides."""
         return cls(config, moe_config, backend, **kwargs)
 
     @classmethod
-    def from_pretrained(cls, pretrained_model_name_or_path: str, *model_args: Any, **kwargs: Any) -> BeamForCausalLM:
+    def from_pretrained(cls, pretrained_model_name_or_path: str, *model_args: Any, **kwargs: Any) -> BeamForCausalLM:  # noqa: ANN401
         """Construct from the checkpoint's config; framework checkpoint loading supplies the weights."""
         from transformers import AutoConfig
 
@@ -290,7 +290,7 @@ class BeamForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         backend: BackendConfig | None = None,
         *,
         logits_dtype: torch.dtype | None = None,
-        moe_overrides: dict[str, Any] | None = None,
+        moe_overrides: dict[str, Any] | None = None,  # noqa: ANN401
     ) -> None:
         super().__init__()
         self.config = config
@@ -338,7 +338,7 @@ class BeamForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         padding_mask: torch.Tensor | None = None,
         logits_to_keep: int | torch.Tensor = 0,
         output_hidden_states: bool | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> CausalLMOutputWithPast:
         """Return soft-capped logits or pipeline-stage hidden states.
 
