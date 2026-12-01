@@ -175,7 +175,20 @@ def _multi_tensor_mul_kernel(
     CHUNK: tl.constexpr,
     BLOCK: tl.constexpr,
 ) -> None:
-    """Multiply one chunk of one tensor by the factor, in place."""
+    """Multiply one chunk of one tensor by the factor, in place.
+
+    Args:
+        ptrs_ptr: int64 ``[NUM_TENSORS]``, the address of the first element of each tensor. The tensors are
+            contiguous and share no storage; a program writes only the elements of its own chunk.
+        numel_ptr: int64 ``[NUM_TENSORS]``, the element count of each tensor.
+        chunk_end_ptr: int64 ``[NUM_TENSORS]``, the number of chunks up to and including each tensor, which
+            maps a program to its tensor. Not read when ``NUM_TENSORS`` is 1.
+        factor_ptr: float64 ``[1]``, the factor.
+        DTYPE_ID: Storage dtype of the tensors, a value of ``_DTYPE_IDS``.
+        NUM_TENSORS: Number of tensors.
+        CHUNK: Elements one program multiplies.
+        BLOCK: Elements per load and store.
+    """
     pid = tl.program_id(0)
 
     if NUM_TENSORS == 1:

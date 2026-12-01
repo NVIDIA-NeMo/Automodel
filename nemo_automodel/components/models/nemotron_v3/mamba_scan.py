@@ -495,7 +495,14 @@ class _SplitConv1dScanFn(torch.autograd.Function):
 
 
 def _keep_saved_tensor(tensor: torch.Tensor) -> torch.Tensor:
-    """Pack and unpack hook that keeps a tensor saved for backward as it is."""
+    """Pack and unpack hook that keeps a tensor saved for backward as it is.
+
+    Args:
+        tensor: The tensor autograd saves or reads back, of any shape, dtype and strides.
+
+    Returns:
+        The same tensor; its storage is neither copied nor written.
+    """
     return tensor
 
 
