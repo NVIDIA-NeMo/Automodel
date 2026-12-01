@@ -1,0 +1,128 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# HellaSwag 20-step qualification recipe: PP8 x EP8, 64 GB200 GPUs.
+# Full-checkpoint memory/throughput are not measured.
+# Uses the existing model-owned PP forward and FP32 residual metadata hook.
+recipe: TrainFinetuneRecipeForNextTokenPrediction
+seed: 1234
+step_scheduler:
+  global_batch_size: 64
+  local_batch_size: 8
+  max_steps: 20
+  num_epochs: null
+  ckpt_every_steps: 1000
+  val_every_steps: 10
+  save_checkpoint_every_epoch: false
+  validate_on_checkpoint: false
+dist_env:
+  backend: nccl
+  timeout_minutes: 120
+model:
+  _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_pretrained
+  pretrained_model_name_or_path: ${oc.env:ERGO_CHECKPOINT}
+  dtype: bfloat16
+  config:
+    compute_dtype: bfloat16
+  attn_implementation: sdpa
+  use_liger_kernel: false
+  use_sdpa_patching: false
+  backend:
+    _target_: nemo_automodel.components.models.common.BackendConfig
+    attn: sdpa
+    linear: torch
+    experts: torch_mm
+    dispatcher: hybridep
+    rope_fusion: false
+distributed:
+  strategy: fsdp2
+  tp_size: 1
+  cp_size: 1
+  pp_size: 8
+  ep_size: 8
+  activation_checkpointing: true
+  reshard_after_forward: true
+  defer_fsdp_grad_sync: false
+  mp_policy:
+    _target_: torch.distributed.fsdp.MixedPrecisionPolicy
+    param_dtype: bfloat16
+    reduce_dtype: float32
+    output_dtype: null
+    cast_forward_inputs: false
+  pipeline:
+    pp_schedule: 1f1b
+    pp_microbatch_size: 1
+    layers_per_stage: 8
+    dtype: bfloat16
+    scale_grads_in_schedule: false
+    patch_inner_model: false
+    patch_causal_lm_model: false
+  moe:
+    reshard_after_forward: true
+    wrap_outer_model: true
+    ignore_router_for_ac: true
+checkpoint:
+  # Enable adapter and optimizer checkpoints after the smoke run.
+  enabled: false
+  checkpoint_dir: ${oc.env:ERGO_OUTPUT_DIR}/hellaswag-lora-pp8-ep8
+  model_save_format: safetensors
+  save_consolidated: false
+  is_async: false
+  load_metadata_with_gloo: true
+# The shared preprocessor trains only the gold ending; context/padding are masked.
+# Dataset and tokenizer caches must be prepared on node-local storage on HSG.
+dataset:
+  _target_: nemo_automodel.components.datasets.llm.hellaswag.HellaSwag
+  path_or_dataset: ${oc.env:ERGO_HELLASWAG_DATASET,rowan/hellaswag}
+  split: train
+  pad_to_max_length: false
+validation_dataset:
+  _target_: nemo_automodel.components.datasets.llm.hellaswag.HellaSwag
+  path_or_dataset: ${oc.env:ERGO_HELLASWAG_DATASET,rowan/hellaswag}
+  split: validation
+  limit_dataset_samples: 1024
+  pad_to_max_length: false
+packed_sequence:
+  packed_sequence_size: 0
+dataloader:
+  _target_: torchdata.stateful_dataloader.StatefulDataLoader
+  batch_size: 8
+  num_workers: 0
+  shuffle: true
+  drop_last: true
+  collate_fn:
+    _target_: nemo_automodel.components.datasets.utils.default_collater
+    pad_seq_len_divisible: 32
+validation_dataloader:
+  _target_: torchdata.stateful_dataloader.StatefulDataLoader
+  batch_size: 8
+  num_workers: 0
+  shuffle: false
+  drop_last: true
+  collate_fn:
+    _target_: nemo_automodel.components.datasets.utils.default_collater
+    pad_seq_len_divisible: 32
+loss_fn:
+  _target_: nemo_automodel.components.loss.masked_ce.MaskedCrossEntropy
+optimizer:
+  _target_: torch.optim.AdamW
+  lr: 0.00001
+  weight_decay: 0.01
+lr_scheduler:
+  lr_decay_style: constant
+clip_grad_norm:
+  max_norm: 1.0
+peft:
+  _target_: nemo_automodel.components._peft.lora.PeftConfig
+  dim: 16
+  alpha: 32
+  target_modules: ["*.wqkv", "*.wo", "*.up", "*.down", "*.experts"]
+  lora_dtype: float32
+  use_triton: false
+  expert_weight_format: unquantized
+ci:
+  nemo_ci_schedule: skipped
+  cluster_tag: gb200
+  recipe_owner: snowmanwwg
+  nodes: 16
+  nproc_per_node: 4
+  time: "02:00:00"
