@@ -20,7 +20,7 @@ import functools
 import logging
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
-from typing import Any, TypeVar
+from typing import Any, Self, TypeVar
 
 import numpy as np
 from torch.utils.data import Dataset
@@ -69,7 +69,14 @@ class MockSamples:
         return self.num_samples
 
     def __getitem__(self, index: int) -> np.ndarray:
-        """Return the int64 token ids of sample ``index``, as a read-only view."""
+        """Return the int64 token ids of sample ``index``, as a read-only view.
+
+        Raises:
+            IndexError: If ``index`` is outside a map-style dataset's ``num_samples`` (counted from the end when
+                negative), so that iterating the dataset ends.
+        """
+        if self.num_samples is not None:
+            index = range(self.num_samples)[index]
         start = index * self.length % self._period
         return self._walk[start : start + self.length]
 
@@ -110,11 +117,11 @@ def _replaced_by_mock(method: Callable[..., Any], mock_name: str) -> Callable[..
 class MockableDataset(Dataset[_SampleT]):
     """Base of datasets that can serve mock token ids instead of reading their data.
 
-    Every subclass's constructor takes a ``mock`` knob. Given :class:`MockSamples`, the subclass's own ``__init__``
-    does not run, and its ``__getitem__``, ``__iter__`` and ``__len__`` run :meth:`mock_getitem`,
-    :meth:`mock_iter` and :meth:`mock_len` instead, which make the dataset's samples from :attr:`mock_samples`.
-    A subclass implements the mock methods its data methods need. One that implements none of them loads its data
-    even when a mock is asked for, and warns that it does.
+    Every subclass's constructor takes a ``mock`` knob, and :meth:`mocked` is its typed form. Given
+    :class:`MockSamples`, the subclass's own ``__init__`` does not run, and its ``__getitem__``, ``__iter__`` and
+    ``__len__`` run :meth:`mock_getitem`, :meth:`mock_iter` and :meth:`mock_len` instead, which make the dataset's
+    samples from :attr:`mock_samples`. A subclass implements the mock methods its data methods need. One that
+    implements none of them loads its data even when ``mock`` is given, and warns that it does.
     """
 
     is_mock: bool = False
@@ -131,6 +138,20 @@ class MockableDataset(Dataset[_SampleT]):
         for name, mock_name in _MOCK_METHODS.items():
             if name in methods:
                 setattr(cls, name, _replaced_by_mock(methods[name], mock_name))
+
+    @classmethod
+    def mocked(cls, samples: MockSamples) -> Self:
+        """Return a mock of this dataset that serves ``samples``; its ``__init__``, which prepares data, does not run.
+
+        Raises:
+            TypeError: If this dataset has no mock methods.
+        """
+        if not cls.can_mock():
+            raise TypeError(f"{cls.__name__} cannot serve mock data")
+        dataset = cls.__new__(cls)
+        dataset.is_mock = True
+        dataset.mock_samples = samples
+        return dataset
 
     @classmethod
     def can_mock(cls) -> bool:
@@ -157,7 +178,8 @@ class MockableDatasetConfig:
     Subclassing it gives a dataset config the ``mock`` switch. With ``mock: true`` the dataset keeps what its config
     describes (sequence length, sample fields and dtypes, number of samples, ...) but takes its token ids from
     :class:`MockSamples` instead of its files, so a recipe runs without its data and without preprocessing, for
-    example to benchmark it. Each subclass's ``build`` hands :meth:`mock_samples` to its :class:`MockableDataset`.
+    example to benchmark it. With ``mock`` set, each subclass's ``build`` returns its dataset's
+    :meth:`MockableDataset.mocked` of :meth:`mock_samples`.
     """
 
     mock: bool = False
@@ -167,10 +189,10 @@ class MockableDatasetConfig:
 
     def mock_samples(
         self, tokenizer: PreTrainedTokenizerBase | None, length: int, num_samples: int | None = None
-    ) -> MockSamples | None:
-        """Return the mock samples when ``mock`` is set, and None otherwise.
+    ) -> MockSamples:
+        """Return the samples a mock of this dataset serves.
 
-        Its token ids walk the vocabulary without its special tokens, which keeps padding and document boundaries
+        Their token ids walk the vocabulary without its special tokens, which keeps padding and document boundaries
         out of the mock samples, so every position is trained on.
 
         Args:
@@ -181,8 +203,6 @@ class MockableDatasetConfig:
         Raises:
             ValueError: If neither ``mock_vocab_size`` nor ``tokenizer`` gives the vocabulary size.
         """
-        if not self.mock:
-            return None
         if tokenizer is None:
             if self.mock_vocab_size is None:
                 raise ValueError(

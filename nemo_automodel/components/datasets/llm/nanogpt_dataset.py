@@ -290,13 +290,14 @@ class NanogptDatasetConfig(MockableDatasetConfig):
         Args:
             tokenizer: Runtime tokenizer of the recipe; only mock data uses it, for its vocabulary.
         """
+        if self.mock:
+            return NanogptDataset.mocked(self.mock_samples(tokenizer, self.seq_len + 1))
         return NanogptDataset(
             file_pattern=self.file_pattern,
             seq_len=self.seq_len,
             bos_token=self.bos_token,
             shuffle_files=self.shuffle_files,
             align_to_bos=self.align_to_bos,
-            mock=self.mock_samples(tokenizer, self.seq_len + 1),
         )
 
 
