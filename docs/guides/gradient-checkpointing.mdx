@@ -3,15 +3,15 @@ title: "Use Gradient (Activation) Checkpointing"
 description: "Reduce GPU memory in NeMo AutoModel training with full, selective, and scoped gradient (activation) checkpointing, and combine it with Linear-Cut Cross-Entropy."
 position: 2
 ---
-Gradient checkpointing, also called _activation checkpointing_, trades a little extra compute for a **large reduction in GPU memory** by recomputing intermediate activations during the backward pass instead of storing them.
-It is especially powerful when combined with memory-efficient loss functions (for example, Linear-Cut Cross-Entropy) and parameter sharding using FSDP.
+NeMo AutoModel supports gradient checkpointing, also called _activation checkpointing_, which trades a little extra compute for a **large reduction in GPU memory** by recomputing intermediate activations during the backward pass instead of storing them.
+It is especially effective when combined with memory-efficient loss functions (for example, Linear-Cut Cross-Entropy) and parameter sharding using FSDP.
 
 ## Enable Gradient Checkpointing
 
 ### Configure in YAML
 Add the `activation_checkpointing: true` flag under your distributed strategy.
 
-Example (snippet):
+The following example shows the setting in context:
 
 ```yaml
 # Add this field to the `distributed` section of your recipe config.
@@ -45,9 +45,9 @@ Use `true` or `full` for full activation checkpointing. Use `selective` for PyTo
 
 ### Scope Activation Checkpointing
 
-For multimodal and VLM models, AutoModel can checkpoint only selected model
+For multimodal and VLM models, NeMo AutoModel can checkpoint only selected model
 parts. Use `activation_checkpointing_scope` with FSDP2 or DDP when you want to
-keep the memory/speed profile focused on part of the model:
+keep the memory and speed profile focused on part of the model:
 
 ```yaml
 distributed:
@@ -58,7 +58,7 @@ distributed:
 
 Valid scopes are `all`, `language`, `vision`, `audio`, and `multimodal`.
 `all` is the default. `multimodal` means the non-language towers currently
-identified by AutoModel, such as vision and audio. You can also pass a list,
+identified by NeMo AutoModel, such as vision and audio. You can also pass a list,
 for example:
 
 ```yaml
@@ -69,7 +69,7 @@ distributed:
 ```
 
 Use a narrower scope when only part of a multimodal model is memory-limited or
-when checkpointing trainable vision/audio towers costs more throughput than the
+when checkpointing trainable vision and audio towers costs more throughput than the
 memory savings are worth. Use `all` when you prefer the maximum
 activation-memory reduction across trainable model parts.
 
@@ -77,17 +77,17 @@ activation-memory reduction across trainable model parts.
 Expert-parallel Mixture-of-Experts (MoE) configs (`ep_size > 1`) use the MoE parallelizer's
 activation checkpointing path, which respects the same
 `activation_checkpointing_scope` field with the same semantics: `all` (the
-default) checkpoints the text/MoE decoder blocks plus any trainable
+default) checkpoints the text and MoE decoder blocks plus any trainable
 multimodal towers (vision, audio), `language` the decoder blocks only, and
 `vision`, `audio`, or `multimodal` only the selected trainable tower blocks.
 Tower checkpointing behaves the same as on the generic path and works with
-any attention backend; no additional configuration is needed. Frozen towers
+any attention backend. No additional configuration is needed. Frozen towers
 stay out of activation checkpointing on both paths.
 
 </Note>
 
 <Note>
-If a vision, audio, or other tower is fully frozen, AutoModel leaves it out of
+If a vision, audio, or other tower is fully frozen, NeMo AutoModel leaves it out of
 activation checkpointing. This avoids extra recomputation for model parts that
 do not need parameter gradients. Layers with trainable adapters, such as LoRA,
 can still be checkpointed when their model part is selected by the scope because
@@ -109,7 +109,7 @@ strategy = FSDP2Config(activation_checkpointing_scope="language")
 </Note>
 
 <Tip>
-Selective activation checkpointing (AC) only speeds things up when the model's expensive operations are the ones being saved. To see the per-op save/recompute decisions for your model, set `NEMO_SELECTIVE_AC_TRACE=1`; each unique operation is logged once as `SAVE`, `RECOMPUTE`, or `ALTERNATE`. If an expensive op (for example, an expert grouped-GEMM) shows up as `RECOMPUTE`, selective AC will not beat full checkpointing for that model.
+Selective activation checkpointing (AC) only speeds up training when the model's expensive operations are the ones being saved. To see the per-op save and recompute decisions for your model, set `NEMO_SELECTIVE_AC_TRACE=1`. Each unique operation is logged once as `SAVE`, `RECOMPUTE`, or `ALTERNATE`. If an expensive op (for example, an expert grouped-GEMM) shows up as `RECOMPUTE`, selective AC will not beat full checkpointing for that model.
 
 </Tip>
 
@@ -119,11 +119,14 @@ Selective activation checkpointing (AC) only speeds things up when the model's e
 </Note>
 
 <Note>
-**MoE/expert parallelism:** Selective AC is designed for dense transformers and generally does **not** help Mixture-of-Experts models with expert parallelism. In an MoE block the experts dominate the cost (they are cheap to recompute but expensive to store), and the expert-parallel dispatch/communication is opaque to the selective policy, so it is recomputed regardless. As a result, selective AC tends to add activation memory without a corresponding speedup for MoE, matching what reference implementations such as TorchTitan observe. Prefer **full** activation checkpointing (`true`/`full`) for MoE; selective remains available as an opt-in for FSDP2, including MoE configs, and for DDP.
+**MoE and expert parallelism:** Selective AC is designed for dense transformers and generally does **not** help Mixture-of-Experts models with expert parallelism. In an MoE block the experts dominate the cost (they are cheap to recompute but expensive to store), and the expert-parallel dispatch and communication are opaque to the selective policy, so it is recomputed regardless. As a result, selective AC tends to add activation memory without a corresponding speedup for MoE, matching what reference implementations such as TorchTitan observe. Prefer **full** activation checkpointing (`true`/`full`) for MoE. Selective remains available as an opt-in for FSDP2, including MoE configs, and for DDP.
 
 </Note>
 
 ### Configure Programmatically
+
+The following example enables selective checkpointing through `DistributedSetup`:
+
 ```python
 from nemo_automodel import NeMoAutoModelForCausalLM
 from nemo_automodel.components.distributed.config import DistributedSetup
@@ -140,7 +143,7 @@ model = NeMoAutoModelForCausalLM.from_pretrained(
 )
 ```
 
-## Combine with Linear-Cut Cross-Entropy (LC-CE)
+## Combine with Linear-Cut Cross-Entropy
 
 Linear-Cut Cross-Entropy (LC-CE) reduces the hidden-state memory required to compute the loss by calculating the softmax on the fly, which avoids the need to allocate memory for the logits.
 It is already available using `nemo_automodel.components.loss.linear_ce.FusedLinearCrossEntropy` and can be enabled in recipes by using the following:
@@ -156,57 +159,62 @@ loss_fn:
 
 LC-CE and gradient checkpointing target **different memory hot-spots** (output layer compared to transformer blocks), so their benefits stack almost linearly.
 
-## Example Memory Savings (H100-80GB, Llama-3.2-1B)
-| Technique | Max GPU Mem (GB) | Δ vs Baseline |
+## Example Memory Savings on H100-80GB with Llama-3.2-1B
+
+| Technique | Max GPU Mem (GB) | Change from Baseline |
 |-----------|-----------------|---------------|
 | Baseline | 53.03 | - |
-| + FSDP (dp_size=8) | 47.59 | ↓ 10 % |
-| + Gradient Checkpointing | 33.06 | ↓ 38 % |
-| + LC-CE | 7.30 | ↓ 86 % |
-| **FSDP + LC-CE + Checkpointing** | **7.30** | **↓ 86 %** |
+| + FSDP (dp_size=8) | 47.59 | ↓ 10% |
+| + Gradient Checkpointing | 33.06 | ↓ 38% |
+| + LC-CE | 7.30 | ↓ 86% |
+| **FSDP + LC-CE + Checkpointing** | **7.30** | **↓ 86%** |
 
 <Note>
-- Measurements taken with local batch size = 8, sequence len = 2048, AdamW, PyTorch 2.8.
+- Measurements taken with local batch size = 8, sequence length = 2048, AdamW, PyTorch 2.8.
 - Peak memory reported by `torch.cuda.max_memory_allocated()` averaged across DP ranks.
-- Expect ±5 % variance depending on exact model, sequence length, and GPU architecture.
+- Expect ±5% variance depending on exact model, sequence length, and GPU architecture.
 
 </Note>
 
 ## Performance Considerations
-1. **Extra compute**: Each checkpointed segment is recomputed once during the backward pass. In practice, the wall-clock overhead is ≈5-10% for transformer models.
+
+Consider the following when you enable gradient checkpointing:
+
+1. **Extra compute**: Each checkpointed segment is recomputed once during the backward pass. In practice, the wall-clock overhead is ≈5–10% for transformer models.
 2. **Throughput compared to batch size**: The goal is usually to _increase batch size_ or _sequence length_ while keeping throughput constant.
 3. **MoE recompute cache (HybridEP dispatcher)**: With block checkpointing, the backward re-executes every MoE layer's forward, including the HybridEP combine (unpermute, expert-parallel barrier, all-to-all) and the expert down projection whose output only feeds that combine. `model.backend.dispatcher_recompute_cache` keeps each layer's combine output from the checkpoint forward (one `[tokens, hidden]` activation per MoE layer per in-flight microbatch) and serves it in the recompute:
 
-```yaml
-model:
-  backend:
-    dispatcher: hybridep
-    experts: torch_mm
-    dispatcher_recompute_cache: moe_tail   # none (default) | combine | moe_tail
-distributed:
-  activation_checkpointing: true
-```
+   ```yaml
+   model:
+     backend:
+       dispatcher: hybridep
+       experts: torch_mm
+       dispatcher_recompute_cache: moe_tail   # none (default) | combine | moe_tail
+   distributed:
+     activation_checkpointing: true
+   ```
 
-   `combine` skips the recomputed unpermute, barrier, and combine all-to-all; `moe_tail` additionally builds the down projection's autograd node without running its GEMM (torch grouped-GEMM experts without expert bias, router weight applied inside the activation). Gradients are unchanged. On DeepSeek-V4.1-Flash at 16 GB200 nodes (EP64, 4k sequences, local batch 2) the step time dropped by 1.4 % (`combine`) and 3.9 % (`moe_tail`) for +3.2 GiB of peak allocated memory (40 MoE layers × 80 MiB).
+   `combine` skips the recomputed unpermute, barrier, and combine all-to-all. `moe_tail` also builds the down projection's autograd node without running its GEMM (torch grouped-GEMM experts without expert bias, router weight applied inside the activation). Gradients are unchanged. On DeepSeek-V4.1-Flash at 16 GB200 nodes (EP64, 4k sequences, local batch 2) the step time dropped by 1.4% (`combine`) and 3.9% (`moe_tail`) for +3.2 GiB of peak allocated memory (40 MoE layers × 80 MiB).
 
-   With `activation_checkpointing: moe` the cache is installed only for MoE layers with a latent back-projection (`moe_latent_size`, for example Nemotron 3): that projection saves the combine output for its backward, so the recompute of the MoE-only region would run the combine again. Other MoE-only regions end at the combine and need no cache.
+   With `activation_checkpointing: moe`, the cache is installed only for MoE layers with a latent back-projection (`moe_latent_size`, for example Nemotron 3): that projection saves the combine output for its backward, so the recompute of the MoE-only region would run the combine again. Other MoE-only regions end at the combine and need no cache.
 4. **Mamba blocks that keep their scan state (Nemotron 3)**: Under block checkpointing, a Nemotron 3 model keeps the scan state of the Mamba blocks one setting selects, so their recompute ends after the input projection. Gradients are unchanged.
 
-```yaml
-model:
-  mamba_scan_ac_exempt_blocks: 13     # 0 (default) | N | all
-distributed:
-  activation_checkpointing: true
-```
+   ```yaml
+   model:
+     mamba_scan_ac_exempt_blocks: 13     # 0 (default) | N | all
+   distributed:
+     activation_checkpointing: true
+   ```
 
    - `model.mamba_scan_ac_exempt_blocks` selects the first N Mamba blocks in layer order (`all` for every one). The recompute of such a block ends after its input projection: the scan kernels and the output projection run once per step instead of twice. The block keeps its scan output and what its output projection saves, about 2 hidden-size activations per token plus the saved input of the output projection.
 
    `mamba_scan_ac_exempt_blocks` is not supported with context parallelism (`cp_size` above 1): the context-parallel Mamba scan has no path that keeps this state, and the model stops with an error instead of recomputing it.
 
 ## Verify It Works
-Run a checked-in recipe config with activation checkpointing enabled and inspect the peak memory:
-```bash
 
+Run a checked-in recipe config with activation checkpointing enabled and inspect the peak memory:
+
+```bash
 # If running on 8x GPUs
 uv run automodel examples/llm_finetune/llama3_2/llama3_2_1b_squad.yaml \
   --nproc-per-node 8 \
@@ -216,7 +224,9 @@ uv run automodel examples/llm_finetune/llama3_2/llama3_2_1b_squad.yaml \
 uv run automodel examples/llm_finetune/llama3_2/llama3_2_1b_squad.yaml \
   --distributed.activation_checkpointing true
 ```
+
 Compare the peak memory with the same command run without the override. The exact value depends on the model, batch size, sequence length, loss, and hardware. Look for the memory field in a log line similar to:
-```
+
+```text
 ... | mem <peak-memory> GiB | ...
 ```
