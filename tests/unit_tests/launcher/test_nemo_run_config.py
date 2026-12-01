@@ -43,7 +43,6 @@ def test_executors_file_defaults_to_nemorun_home(monkeypatch):
     import importlib
 
     import nemo_automodel.components.launcher.nemo_run.config as cfg_mod
-
     importlib.reload(cfg_mod)
 
     cfg = cfg_mod.NemoRunConfig()
@@ -56,7 +55,6 @@ def test_executors_file_respects_nemorun_home_env(monkeypatch, tmp_path):
     import importlib
 
     import nemo_automodel.components.launcher.nemo_run.config as cfg_mod
-
     importlib.reload(cfg_mod)
 
     cfg = cfg_mod.NemoRunConfig()
@@ -69,13 +67,11 @@ def test_executors_file_respects_nemorun_home_env(monkeypatch, tmp_path):
 
 
 def test_from_dict_launcher_keys_only():
-    cfg = NemoRunConfig.from_dict(
-        {
-            "executor": "my_slurm",
-            "job_name": "test_job",
-            "detach": False,
-        }
-    )
+    cfg = NemoRunConfig.from_dict({
+        "executor": "my_slurm",
+        "job_name": "test_job",
+        "detach": False,
+    })
     assert cfg.executor == "my_slurm"
     assert cfg.job_name == "test_job"
     assert cfg.detach is False
@@ -83,16 +79,14 @@ def test_from_dict_launcher_keys_only():
 
 
 def test_from_dict_executor_overrides():
-    cfg = NemoRunConfig.from_dict(
-        {
-            "executor": "my_slurm",
-            "nodes": 2,
-            "ntasks_per_node": 8,
-            "partition": "batch",
-            "container_image": "nvcr.io/nvidia/nemo-automodel:26.02",
-            "time": "04:00:00",
-        }
-    )
+    cfg = NemoRunConfig.from_dict({
+        "executor": "my_slurm",
+        "nodes": 2,
+        "ntasks_per_node": 8,
+        "partition": "batch",
+        "container_image": "nvcr.io/nvidia/nemo-automodel:26.02",
+        "time": "04:00:00",
+    })
     assert cfg.executor == "my_slurm"
     assert cfg.overrides == {
         "nodes": 2,
@@ -104,16 +98,14 @@ def test_from_dict_executor_overrides():
 
 
 def test_from_dict_mixed_keys():
-    cfg = NemoRunConfig.from_dict(
-        {
-            "executor": "my_slurm",
-            "job_name": "my_job",
-            "detach": True,
-            "nodes": 4,
-            "container_image": "img.sqsh",
-            "env_vars": {"MY_VAR": "val"},
-        }
-    )
+    cfg = NemoRunConfig.from_dict({
+        "executor": "my_slurm",
+        "job_name": "my_job",
+        "detach": True,
+        "nodes": 4,
+        "container_image": "img.sqsh",
+        "env_vars": {"MY_VAR": "val"},
+    })
     assert cfg.executor == "my_slurm"
     assert cfg.job_name == "my_job"
     assert cfg.overrides == {
@@ -124,13 +116,11 @@ def test_from_dict_mixed_keys():
 
 
 def test_from_dict_explicit_overrides_merged():
-    cfg = NemoRunConfig.from_dict(
-        {
-            "executor": "my_slurm",
-            "overrides": {"mem": "64G"},
-            "nodes": 2,
-        }
-    )
+    cfg = NemoRunConfig.from_dict({
+        "executor": "my_slurm",
+        "overrides": {"mem": "64G"},
+        "nodes": 2,
+    })
     assert cfg.overrides == {"mem": "64G", "nodes": 2}
 
 
