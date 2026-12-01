@@ -675,10 +675,6 @@ class BackendConfig:
             for experts with ``expert_bias`` (``GroupedExpertsDeepEP`` rejects the combination) or by
             ``GroupedExpertsTE``, which HybridEP uses for every ``experts`` value other than
             ``torch_mm``, ``gmm`` and ``torch_mm_mxfp8``.
-        dispatcher_equal_token_counts: HybridEP only. Declare that every EP rank dispatches the
-            same row count, so the per-dispatch EP-group max all-reduce (and its host sync)
-            that derives the pad size is skipped and the count is only aligned. Default False;
-            keep it False for variable-length or in-batch-packed inputs.
         dispatcher_recompute_cache: HybridEP only; effective under full-block activation checkpointing (not
             installed for ``checkpoint_moe_only`` regions, which end at the combine the recompute never re-runs).
             ``"none"`` (default) recomputes the whole MoE layer in the backward. ``"combine"`` keeps
@@ -778,12 +774,6 @@ class BackendConfig:
     # instead of silently truncating. None = blocking.
     # Rejected by GroupedExpertsDeepEP for expert_bias experts (the bias add sizes itself from the buffer rows).
     dispatcher_capacity_factor: float | None = None
-    # HybridEP only: every EP rank dispatches the same number of rows (fixed-shape batches, which is
-    # every batch that is not variable-length / in-batch packed), so the per-dispatch EP-group MAX
-    # all-reduce + int() host sync that derives the pad size is skipped and the local count is only
-    # aligned. Leave False for variable-length inputs: with genuinely unequal aligned counts the
-    # HybridEP collective hangs silently (no exception; the job sits until its time limit).
-    dispatcher_equal_token_counts: bool = False
     # HybridEP only, under block activation checkpointing: "none" | "combine" (serve each MoE layer's combine
     # output from the checkpoint forward in the recompute) | "moe_tail" (also skip the down projection's GEMM
     # in the recompute). One [tokens, hidden] activation per MoE layer per in-flight microbatch.
@@ -982,13 +972,11 @@ class BackendConfig:
                 f"{te_quantization.name} requires at least one TE backend "
                 f"(linear='te' or experts='te'), but got linear='{self.linear}', experts='{self.experts}'"
             )
-        # The sync-free knobs only mean something to the HybridEP dispatcher; elsewhere the capacity factor
+        # The capacity factor only means something to the HybridEP dispatcher; elsewhere it
         # would silently switch off the empty-expert fallback the other dispatchers can hit.
-        sync_free_requested = self.dispatcher_capacity_factor is not None or self.dispatcher_equal_token_counts
-        if sync_free_requested and self.dispatcher != "hybridep":
+        if self.dispatcher_capacity_factor is not None and self.dispatcher != "hybridep":
             raise ValueError(
-                "dispatcher_capacity_factor and dispatcher_equal_token_counts require dispatcher='hybridep', "
-                f"got dispatcher='{self.dispatcher}'"
+                f"dispatcher_capacity_factor requires dispatcher='hybridep', got dispatcher='{self.dispatcher}'"
             )
         if self.dispatcher_capacity_factor is not None and not self.dispatcher_capacity_factor >= 1.0:
             raise ValueError(

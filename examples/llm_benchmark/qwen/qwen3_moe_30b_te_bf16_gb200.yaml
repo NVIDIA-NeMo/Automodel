@@ -20,12 +20,7 @@
 # Parallelism: 2 nodes x 4 GB200, ep_size=8 == world, tp=pp=cp=1, dp_size=8; lbs=16 gives
 # 512 / (8 * 16) = 4 gradient-accumulation micro-batches.
 #
-# Routing knobs that only hold for the benchmark's deterministic balanced gate (fake_balanced_gate
-# with fake_gate_noise 0 and fixed-shape mock batches): benchmark_static_routing caches the
-# per-microbatch routing metadata, and dispatcher_equal_token_counts lets HybridEP size its
-# buffers from the local row count instead of an EP-group max all-reduce and host sync. Together
-# they shorten the step by about 2% at this shape. Do not copy them into a recipe with a learned
-# gate or variable-length inputs.
+# Static routing caches microbatch routing metadata for fixed-shape mock batches with a deterministic balanced gate.
 #
 # ep_size == world leaves the TE expert parameters as plain tensors next to DTensor parameters,
 # so optimizer.foreach=false keeps Adam from batching both kinds in one _foreach_lerp_ call.
@@ -94,7 +89,6 @@ model:
     fake_balanced_gate: true
     enable_hf_state_dict_adapter: true
     enable_fsdp_optimizations: true
-    dispatcher_equal_token_counts: true  # benchmark only: balanced gate, fixed-shape batches
     benchmark_static_routing: true  # benchmark only: requires fake_balanced_gate, noise 0
 
 checkpoint:

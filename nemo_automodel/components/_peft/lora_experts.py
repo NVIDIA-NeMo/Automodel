@@ -583,7 +583,6 @@ class GroupedExpertsDeepEPLoRA(GroupedExpertsDeepEP):
     dispatcher_hybridep_num_blocks_unpermute: int | None
     dispatcher_hybridep_max_tokens_per_rank: int | None
     dispatcher_capacity_factor: float | None
-    dispatcher_equal_token_counts: bool
     dispatch_rows_never_empty: bool
     dispatcher_recompute_cache: str
     n_routed_experts: int
@@ -620,10 +619,9 @@ class GroupedExpertsDeepEPLoRA(GroupedExpertsDeepEP):
         self.dispatcher_hybridep_num_blocks_permute = orig_module.dispatcher_hybridep_num_blocks_permute
         self.dispatcher_hybridep_num_blocks_unpermute = orig_module.dispatcher_hybridep_num_blocks_unpermute
         self.dispatcher_hybridep_max_tokens_per_rank = orig_module.dispatcher_hybridep_max_tokens_per_rank
-        # Sync-free dispatch knobs (BackendConfig.dispatcher_capacity_factor / dispatcher_equal_token_counts) travel
-        # with the other HybridEP settings: the shared dispatcher is built from the first (wrapped) layer.
+        # Capacity mode travels with the other HybridEP settings: the shared dispatcher
+        # is built from the first (wrapped) layer.
         self.dispatcher_capacity_factor = orig_module.dispatcher_capacity_factor
-        self.dispatcher_equal_token_counts = orig_module.dispatcher_equal_token_counts
         self.dispatch_rows_never_empty = orig_module.dispatch_rows_never_empty
         # The combine cache (BackendConfig.dispatcher_recompute_cache) is read by the shared dispatcher's config as
         # well: the replacement must carry it, or the requested mode silently reverts to "none" (review of #4395).

@@ -535,7 +535,6 @@ def test_hybridep_pair_is_accepted_and_keeps_the_state_and_the_checkpoint_keys(m
         ("dispatcher_async_dispatch", True, False),
         ("dispatcher_capacity_factor", 1.5, None),
         # One unpadded document per rank: the ranks of an expert-parallel group hold different token counts.
-        ("dispatcher_equal_token_counts", True, False),
         ("dispatcher_recompute_cache", "combine", "none"),
         ("dispatcher_hybridep_permute_fusion", True, False),
         ("dispatcher_hybridep_compact_routing", True, False),

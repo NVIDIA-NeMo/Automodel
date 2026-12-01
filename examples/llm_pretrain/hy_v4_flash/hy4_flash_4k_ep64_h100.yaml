@@ -58,7 +58,6 @@ model:
     compile_router_weight: true
     compile_hc: true
     compile_norm: true
-    dispatcher_equal_token_counts: true
     fake_balanced_gate: false  # --benchmark turns balanced routing on (ci.perf_testing)
     fake_gate_noise: 0.0
     enable_hf_state_dict_adapter: false
