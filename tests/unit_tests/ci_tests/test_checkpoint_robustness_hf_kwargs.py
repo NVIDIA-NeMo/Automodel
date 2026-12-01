@@ -621,7 +621,7 @@ def test_hf_model_load_context_keeps_meta_for_device_map(
         with _hf_model_load_context(
             trust_remote_code=trust_remote_code,
             has_device_map=has_device_map,
-            hf_config=SimpleNamespace(auto_map=auto_map),
+            hf_config=PretrainedConfig(auto_map=auto_map) if auto_map else PretrainedConfig(),
         ):
             pass
 
