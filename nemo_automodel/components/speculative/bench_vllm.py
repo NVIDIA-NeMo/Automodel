@@ -169,12 +169,12 @@ def _summarize(
     spec_result: WorkloadResult,
     metrics_delta: SpecMetrics | None,
     baseline_result: WorkloadResult | None,
-) -> dict[str, Any]:
+) -> dict[str, str | int | float | None]:
     """Assemble the metrics dict reported to stdout / ``--output-json``."""
     spec_throughput = _output_throughput(spec_result)
     accept_length = _accept_length(metrics_delta)
 
-    summary: dict[str, Any] = {
+    summary: dict[str, str | int | float | None] = {
         "model": gen_cfg.model,
         "num_prompts": spec_result.completed + spec_result.failed,
         "completed": spec_result.completed,
@@ -197,7 +197,7 @@ def _summarize(
     return summary
 
 
-async def _run_summary(args: argparse.Namespace) -> dict[str, Any] | None:
+async def _run_summary(args: argparse.Namespace) -> dict[str, Any] | None:  # noqa: ANN401
     """Validate args, run the workload(s), and return the metrics dict.
 
     Returns ``None`` when no usable prompts were loaded (the caller's cue to

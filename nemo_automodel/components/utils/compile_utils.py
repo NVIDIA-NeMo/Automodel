@@ -73,7 +73,7 @@ class CompileConfig:
         self.options = options or {}
         self.dynamo_cache_size_limit = dynamo_cache_size_limit
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> Dict[str, str | int | bool | Mapping[str, CompileOptionValue] | _ConfigNodeOptions | None]:
         """Convert to dictionary."""
         return {
             "enabled": self.enabled,
@@ -317,7 +317,7 @@ def compile_model(model: nn.Module, config: CompileConfig) -> nn.Module:
         return model
 
 
-def create_compile_config_from_dict(config_dict: Dict[str, Any]) -> CompileConfig:
+def create_compile_config_from_dict(config_dict: Dict[str, Any]) -> CompileConfig:  # noqa: ANN401
     """Create a CompileConfig from a dictionary.
 
     Args:
@@ -337,7 +337,7 @@ def create_compile_config_from_dict(config_dict: Dict[str, Any]) -> CompileConfi
     )
 
 
-def build_compile_config(cfg: Dict[str, Any] | None) -> CompileConfig:
+def build_compile_config(cfg: Dict[str, Any] | None) -> CompileConfig:  # noqa: ANN401
     """Build a compile config from configuration.
 
     Args:

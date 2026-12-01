@@ -153,7 +153,7 @@ def _normalize_gemma4_draft_config(config: PretrainedConfig) -> None:
         config.intermediate_size = int(config.intermediate_size) * top_k
 
 
-def gemma4_eagle4_draft_config(config: PretrainedConfig) -> dict[str, Any]:
+def gemma4_eagle4_draft_config(config: PretrainedConfig) -> dict[str, Any]:  # noqa: ANN401
     """Return the Llama-style EAGLE-4 draft config of a Gemma4 target.
 
     EAGLE-4 drafts are built from a ``LlamaConfig`` (the ``LlamaForCausalLMEagle4``

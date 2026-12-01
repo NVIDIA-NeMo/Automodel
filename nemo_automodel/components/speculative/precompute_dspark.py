@@ -124,7 +124,7 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError(f"--dtype must be one of {sorted(DTYPE_MAP)}, got {args.dtype!r}")
 
 
-def _ensure_resume_compatible(cache_dir: str, manifest: dict[str, Any], existing_shards: set[int]) -> None:
+def _ensure_resume_compatible(cache_dir: str, manifest: dict[str, Any], existing_shards: set[int]) -> None:  # noqa: ANN401
     """Refuse to resume into shards produced with a different configuration."""
     if existing_shards:
         resume_start_sample(existing_shards, int(manifest["shard_size"]))
@@ -278,7 +278,7 @@ def _run(args: argparse.Namespace) -> int:
     return 0
 
 
-def _json_object(value: str) -> dict[str, Any]:
+def _json_object(value: str) -> dict[str, Any]:  # noqa: ANN401
     """Parse a ``--chat-template-kwargs`` value, which must be a JSON object."""
     try:
         parsed = json.loads(value)

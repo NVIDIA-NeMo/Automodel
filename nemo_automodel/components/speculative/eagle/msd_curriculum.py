@@ -136,11 +136,11 @@ class MSDCurriculum:
         self.global_step += 1
         return source
 
-    def state_dict(self) -> dict[str, Any]:
+    def state_dict(self) -> dict[str, int]:
         """Return progress required to resume :meth:`next_source`."""
         return {"global_step": self.global_step}
 
-    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:  # noqa: ANN401
         """Restore curriculum progress from a checkpoint state dictionary."""
         global_step = state_dict.get("global_step")
         if not isinstance(global_step, int) or global_step < 0:

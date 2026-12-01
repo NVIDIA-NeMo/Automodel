@@ -125,7 +125,7 @@ def validate_packing_gates(*, method: str, cp_size: int, target_attn_impl: str, 
         )
 
 
-def apply_draft_fp8(draft_model: nn.Module, cfg_fp8: Any) -> None:
+def apply_draft_fp8(draft_model: nn.Module, cfg_fp8: Any) -> None:  # noqa: ANN401
     """Optionally convert the draft's ``nn.Linear`` layers to torchao ``Float8Linear``, in place.
 
     ``cfg_fp8`` is the recipe's top-level ``fp8:`` YAML block (dict-like, same
@@ -141,7 +141,7 @@ def apply_draft_fp8(draft_model: nn.Module, cfg_fp8: Any) -> None:
     apply_fp8_to_model(draft_model, config=build_fp8_config(cfg_fp8))
 
 
-def apply_draft_compile(draft_model: nn.Module, cfg_compile: Any) -> None:
+def apply_draft_compile(draft_model: nn.Module, cfg_compile: Any) -> None:  # noqa: ANN401
     """Optionally ``torch.compile`` the draft in place (top-level ``compile:`` block).
 
     Same YAML surface as the SFT recipes (``CompileConfig``); no-op when the
@@ -210,7 +210,7 @@ def read_load_metadata_with_gloo(checkpoint_cfg: ConfigNode | None) -> bool:
     return enabled
 
 
-def raise_if_peft_configured(cfg: Any, recipe_name: str, *, supports_draft_weights: bool = False) -> None:
+def raise_if_peft_configured(cfg: ConfigNode, recipe_name: str, *, supports_draft_weights: bool = False) -> None:
     """Fail fast on draft knobs set on a recipe that does not support them.
 
     ``peft:``: the DFlash-family and DSpark drafts register trainable non-LoRA

@@ -54,7 +54,7 @@ class DFlashTargetBatch:
     visual_score: torch.Tensor | None = None  # [B, S] fixed-point offline label scores
 
 
-def resolve_text_config(config: Any) -> Any:
+def resolve_text_config(config: Any) -> Any:  # noqa: ANN401
     """Return the decoder-stack config, unwrapping a multimodal wrapper config.
 
     A ``*ForConditionalGeneration`` target (e.g. ``Qwen3_5ForConditionalGeneration``,

@@ -63,10 +63,10 @@ class DraftSpec:
     """
 
     draft_cls: type[PreTrainedModel]
-    eagle4_draft_config: Callable[[PretrainedConfig], dict[str, Any]] | None = None
+    eagle4_draft_config: Callable[[PretrainedConfig], dict[str, Any]] | None = None  # noqa: ANN401
 
 
-def _target_config_dict(config: PretrainedConfig) -> dict[str, Any]:
+def _target_config_dict(config: PretrainedConfig) -> dict[str, Any]:  # noqa: ANN401
     """EAGLE-4 draft config of a dense Llama-style target: its own config, as a dict."""
     return config.to_dict()
 

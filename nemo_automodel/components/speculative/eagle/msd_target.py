@@ -44,7 +44,7 @@ class _InputEmbeddingCapture:
     def __init__(self) -> None:
         self.value: torch.Tensor | None = None
 
-    def __call__(self, _module: nn.Module, _args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+    def __call__(self, _module: nn.Module, _args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:  # noqa: ANN401
         """Save the fused VLM embedding tensor passed to the language backbone.
 
         Args:

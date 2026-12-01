@@ -228,7 +228,7 @@ class SampleRef:
 _PRIMITIVE_TYPES = (str, int, float, bool, type(None), bytes)
 
 
-def _is_torch_tensor(obj: Any) -> bool:
+def _is_torch_tensor(obj: Any) -> bool:  # noqa: ANN401
     # torch.Tensor is a hard dependency, but the duck-typed check (``hasattr
     # data_ptr``) keeps this safe if a third-party tensor class ever sneaks
     # in -- the contract is structural, not nominal.
@@ -237,7 +237,7 @@ def _is_torch_tensor(obj: Any) -> bool:
     )
 
 
-def _is_numpy_array(obj: Any) -> bool:
+def _is_numpy_array(obj: Any) -> bool:  # noqa: ANN401
     if not _np_ok:
         return False
     try:
@@ -247,13 +247,13 @@ def _is_numpy_array(obj: Any) -> bool:
         return False
 
 
-def _reject_tensor(obj: Any, path: str) -> NoReturn:
+def _reject_tensor(obj: Any, path: str) -> NoReturn:  # noqa: ANN401
     raise ValueError(
         f"tensor-like object is not allowed on the streaming control plane at {path}: type={type(obj).__name__}"
     )
 
 
-def assert_no_tensors(obj: Any, *, path: str = "ref") -> None:
+def assert_no_tensors(obj: Any, *, path: str = "ref") -> None:  # noqa: ANN401
     """Recursively validate that ``obj`` carries no tensors.
 
     Walks dataclasses (any nested dataclass included), ``dict`` with ``str``

@@ -80,7 +80,7 @@ class DFlashDraftSpec:
     # around. A family whose draft is shaped differently registers a builder.
     build_draft_config: Callable[..., PretrainedConfig] | None = None
     draft2_cls: type[nn.Module] | None = None
-    build_target_kwargs: Callable[[Any], dict] = _no_target_kwargs
+    build_target_kwargs: Callable[[Any], dict] = _no_target_kwargs  # noqa: ANN401
     attention_backends: tuple[str, ...] = ("flex_attention", "sdpa", "eager")
     supports_context_parallel: bool = True
 

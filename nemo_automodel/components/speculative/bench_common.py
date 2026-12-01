@@ -85,7 +85,7 @@ def _normalize_server_url(url: str) -> str:
 async def _chat_completion(
     session,
     url: str,
-    payload: dict[str, Any],
+    payload: dict[str, Any],  # noqa: ANN401
     *,
     timeout_s: float,
     max_retries: int,
@@ -121,7 +121,7 @@ async def _chat_completion(
 
 async def _run_workload(
     server: str,
-    prompts: list[list[dict[str, Any]]],
+    prompts: list[list[dict[str, Any]]],  # noqa: ANN401
     gen_cfg: GenerationConfig,
     *,
     concurrency: int,
@@ -133,7 +133,7 @@ async def _run_workload(
     url = _normalize_server_url(server) + "/v1/chat/completions"
     semaphore = asyncio.Semaphore(concurrency)
 
-    async def _worker(slot: int, prompt: list[dict[str, Any]]) -> int | None:
+    async def _worker(slot: int, prompt: list[dict[str, Any]]) -> int | None:  # noqa: ANN401
         """Return the request's completion-token count, or ``None`` on failure."""
         payload = {
             "model": gen_cfg.model,
@@ -168,7 +168,7 @@ async def _run_workload(
     )
 
 
-def _extract_prompt_text(value: Any) -> str | None:
+def _extract_prompt_text(value: Any) -> str | None:  # noqa: ANN401
     """Normalize a raw (non-chat) dataset field into a single prompt string.
 
     Accepts a plain string, or a non-empty list of strings (the first entry is
@@ -182,7 +182,7 @@ def _extract_prompt_text(value: Any) -> str | None:
     return value
 
 
-def _load_prompts(args: argparse.Namespace) -> list[list[dict[str, Any]]]:
+def _load_prompts(args: argparse.Namespace) -> list[list[dict[str, Any]]]:  # noqa: ANN401
     """Load up to ``--num-prompts`` chat prompts.
 
     Reads from ``--prompt-column`` when set (a raw single-turn text field,
@@ -202,7 +202,7 @@ def _load_prompts(args: argparse.Namespace) -> list[list[dict[str, Any]]]:
     )
     prompt_column = getattr(args, "prompt_column", None)
     prompt_context_column = getattr(args, "prompt_context_column", None)
-    prompts: list[list[dict[str, Any]]] = []
+    prompts: list[list[dict[str, Any]]] = []  # noqa: ANN401
     for row in dataset:
         if prompt_column:
             text = _extract_prompt_text(row.get(prompt_column))
@@ -237,7 +237,7 @@ def _validate_workload_args(args: argparse.Namespace) -> None:
         raise ValueError(f"--timeout-s must be > 0, got {args.timeout_s}")
 
 
-def _report_summary(summary: dict[str, Any] | None, output_json: str | None) -> int:
+def _report_summary(summary: dict[str, str | int | float | None] | None, output_json: str | None) -> int:
     """Print a benchmark summary as JSON, optionally also write it to ``output_json``.
 
     Shared tail of ``bench_sglang``/``bench_vllm``'s ``_run``: returns exit code

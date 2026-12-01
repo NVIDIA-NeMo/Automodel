@@ -86,7 +86,7 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 
-def _unwrap_server_info(server_info_json: Any) -> dict[str, Any] | None:
+def _unwrap_server_info(server_info_json: Any) -> dict[str, Any] | None:  # noqa: ANN401
     """Return the dict that holds ``internal_states``.
 
     PD-disaggregated servers nest the decode engine's state under a ``decode``
@@ -103,7 +103,7 @@ def _unwrap_server_info(server_info_json: Any) -> dict[str, Any] | None:
     return server_info_json
 
 
-def _internal_state(server_info_json: Any) -> dict[str, Any] | None:
+def _internal_state(server_info_json: Any) -> dict[str, Any] | None:  # noqa: ANN401
     """Return ``internal_states[0]`` from a ``/server_info`` payload, or ``None``."""
     unwrapped = _unwrap_server_info(server_info_json)
     if unwrapped is None:
@@ -114,7 +114,7 @@ def _internal_state(server_info_json: Any) -> dict[str, Any] | None:
     return None
 
 
-def _extract_accept_length(server_info_json: Any) -> float | None:
+def _extract_accept_length(server_info_json: Any) -> float | None:  # noqa: ANN401
     """Read ``avg_spec_accept_length`` the way SGLang's bench_serving does."""
     state = _internal_state(server_info_json)
     if state is None:
@@ -123,7 +123,7 @@ def _extract_accept_length(server_info_json: Any) -> float | None:
     return float(value) if isinstance(value, (int, float)) else None
 
 
-def _extract_num_steps(server_info_json: Any) -> int | None:
+def _extract_num_steps(server_info_json: Any) -> int | None:  # noqa: ANN401
     """Read ``speculative_num_steps`` from ``/server_info`` if the server reports it."""
     state = _internal_state(server_info_json)
     if state is None:
@@ -146,7 +146,7 @@ def _acceptance_rate(accept_length: float | None, num_steps: int | None) -> floa
     return max(0.0, (accept_length - 1.0) / num_steps)
 
 
-async def _fetch_server_info(server: str, *, timeout_s: float) -> dict[str, Any] | None:
+async def _fetch_server_info(server: str, *, timeout_s: float) -> dict[str, Any] | None:  # noqa: ANN401
     """GET ``<server>/server_info``; return the parsed JSON or ``None`` on failure."""
     aiohttp = _import_aiohttp()
     url = _normalize_server_url(server) + "/server_info"
@@ -171,10 +171,10 @@ def _summarize(
     *,
     gen_cfg: GenerationConfig,
     spec_result: WorkloadResult,
-    server_info: dict[str, Any] | None,
+    server_info: dict[str, Any] | None,  # noqa: ANN401
     num_steps_arg: int | None,
     baseline_result: WorkloadResult | None,
-) -> dict[str, Any]:
+) -> dict[str, str | int | float | None]:
     """Assemble the metrics dict reported to stdout / ``--output-json``."""
     accept_length = _extract_accept_length(server_info)
     num_steps = _extract_num_steps(server_info)
@@ -182,7 +182,7 @@ def _summarize(
         num_steps = num_steps_arg
     spec_throughput = _output_throughput(spec_result)
 
-    summary: dict[str, Any] = {
+    summary: dict[str, str | int | float | None] = {
         "model": gen_cfg.model,
         "num_prompts": spec_result.completed + spec_result.failed,
         "completed": spec_result.completed,
@@ -210,7 +210,7 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError(f"--num-steps must be >= 1 when set, got {args.num_steps}")
 
 
-async def _run_summary(args: argparse.Namespace) -> dict[str, Any] | None:
+async def _run_summary(args: argparse.Namespace) -> dict[str, Any] | None:  # noqa: ANN401
     """Validate args, run the workload(s), and return the metrics dict.
 
     Returns ``None`` when no usable prompts were loaded (the caller's cue to

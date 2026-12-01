@@ -36,7 +36,6 @@ from __future__ import annotations
 import functools
 from collections.abc import Callable
 from types import ModuleType
-from typing import Any
 
 import torch
 
@@ -97,8 +96,8 @@ def _varlen_segments(kv_doc_ids: torch.Tensor, q_length: int, q_global_start: in
     return q_lengths, k_lengths
 
 
-_LAYOUT_CACHE: dict[tuple, Any] = {}
-_LAYOUT_GENERATION: list[Any] = [None, None]
+_LAYOUT_CACHE: dict[tuple, tuple[torch.Tensor, torch.Tensor, int, int]] = {}
+_LAYOUT_GENERATION: list[int | torch.Tensor | None] = [None, None]
 
 
 def _varlen_layout(

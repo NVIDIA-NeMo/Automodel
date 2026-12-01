@@ -34,6 +34,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import torch
+from transformers import PretrainedConfig
 
 from nemo_automodel import NeMoAutoConfig
 from nemo_automodel._transformers import NeMoAutoModelForCausalLM
@@ -68,7 +69,7 @@ def distributed_section_dict(cfg) -> dict:
     return section.to_dict() if hasattr(section, "to_dict") else dict(section)
 
 
-def chat_template_kwargs_from(recipe_cfg) -> dict[str, Any] | None:
+def chat_template_kwargs_from(recipe_cfg) -> dict[str, Any] | None:  # noqa: ANN401
     """Return ``recipe_args.chat_template_kwargs`` as a plain dict, or ``None`` when unset.
 
     DSpark training and the distributed precompute both read it here, so the kwargs a cache
@@ -202,7 +203,7 @@ def build_deepseek_v4_backend(recipe_cfg) -> BackendConfig:
 
 def build_deepseek_v4_target(
     *,
-    cfg: Any,
+    cfg: Any,  # noqa: ANN401
     world_size: int,
     device: torch.device,
     compute_dtype: torch.dtype,
@@ -294,7 +295,7 @@ def build_glm_5_2_backend(recipe_cfg) -> BackendConfig:
 
 def build_glm_5_2_target(
     *,
-    cfg: Any,
+    cfg: Any,  # noqa: ANN401
     world_size: int,
     device: torch.device,
     compute_dtype: torch.dtype,
@@ -388,7 +389,7 @@ def build_kimi_k3_backend(recipe_cfg) -> BackendConfig:
 
 def build_kimi_k3_target(
     *,
-    cfg: Any,
+    cfg: Any,  # noqa: ANN401
     world_size: int,
     device: torch.device,
     compute_dtype: torch.dtype,
@@ -468,7 +469,7 @@ def build_dspark_target(
     model_type: str,
     target_path: str,
     trust_remote_code: bool,
-) -> tuple[Any, torch.nn.Module]:
+) -> tuple[PretrainedConfig, torch.nn.Module]:
     """Build the frozen DSpark target for capture outside training, dispatching on model type.
 
     Used by the entry points that run the target without a draft: the distributed

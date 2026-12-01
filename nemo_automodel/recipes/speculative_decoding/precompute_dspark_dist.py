@@ -103,7 +103,7 @@ def _resolve_cache_settings(recipe_cfg) -> tuple[str, str, int]:
     return output_dir, dtype, shard_size
 
 
-def _ensure_output_dir_compatible(output_dir: str, manifest: dict[str, Any]) -> None:
+def _ensure_output_dir_compatible(output_dir: str, manifest: dict[str, Any]) -> None:  # noqa: ANN401
     """Refuse to write into a directory whose existing manifest describes a different cache.
 
     Distributed precompute writes are idempotent (atomic overwrite), so re-running the

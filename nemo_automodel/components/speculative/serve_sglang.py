@@ -119,7 +119,7 @@ def _load_safetensors_save_file() -> Callable[..., None]:
     return save_file
 
 
-def _torch_load(path: Path) -> Any:
+def _torch_load(path: Path) -> Any:  # noqa: ANN401
     """Load a torch checkpoint with restricted unpickling."""
     return torch.load(path, map_location="cpu", weights_only=True)
 
@@ -191,7 +191,7 @@ def _raise_if_parallel_drafting(config_path: Path) -> None:
         )
 
 
-def _infer_num_hidden_layers(state_dict: dict[str, Any]) -> int | None:
+def _infer_num_hidden_layers(state_dict: dict[str, torch.Tensor]) -> int | None:
     """Infer num_hidden_layers from a state dict by counting unique layer indices."""
     indices = {int(m.group(1)) for key in state_dict if (m := re.search(r"\blayers\.(\d+)\b", key))}
     return len(indices) if indices else None
@@ -262,7 +262,7 @@ def _maybe_export_training_checkpoint(
         return export_dir, token_map_path
 
     export_dir.mkdir(parents=True, exist_ok=True)
-    state_dict: dict[str, Any] | None = None
+    state_dict: dict[str, torch.Tensor] | None = None
     if not exported_weights.exists():
         logger.info("Exporting draft checkpoint %s -> %s", draft_model_path, exported_weights)
         save_file = _load_safetensors_save_file()
