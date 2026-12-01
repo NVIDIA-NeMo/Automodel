@@ -14,6 +14,7 @@
 
 """Loss semantics, shared training interfaces and eager-path regression checks."""
 
+import copy
 from collections.abc import Iterator
 
 import pytest
@@ -23,12 +24,14 @@ from torch.nn import functional as F
 from nemo_automodel.components.loss.chunked_ce import ChunkedCrossEntropy
 from nemo_automodel.components.loss.utils import calculate_loss, prepare_lm_weight
 from nemo_automodel.components.models.common import BackendConfig
+from nemo_automodel.components.models.inkling2.attention import AttentionSources, Inkling2Attention
 from nemo_automodel.components.models.inkling2.layers import Inkling2LMHead
 from nemo_automodel.components.models.inkling2.loss import (
     Inkling2ChunkedLinearCrossEntropy,
     Inkling2FusedLinearCrossEntropy,
 )
 from nemo_automodel.components.models.inkling2.model import Inkling2ForCausalLM
+from nemo_automodel.components.optim.gradient_sketch import GradientSketchOptimizer, SketchSettings
 
 from .test_reference import tiny_config
 
@@ -465,3 +468,38 @@ def test_recipe_hybridep_activation_and_lora_preserve_interleaved_caps(
     expected.sum().backward()
     torch.testing.assert_close(values.grad, expected_values.grad, rtol=0, atol=0)
     torch.testing.assert_close(weights.grad, expected_weights.grad, rtol=0, atol=0)
+
+
+def test_gradient_sketch_updates_the_key_and_value_rows_of_the_fused_projection() -> None:
+    """A full layer projects K and V from their own inputs; a sketch target collects gradients in a module hook.
+
+    The expected update is SGD on the true weight gradient through the optimizer's projection,
+    computed on a copy of the layer without the optimizer.
+    """
+    config = tiny_config()
+    layer = next(index for index in range(config.num_hidden_layers) if index not in config.local_layer_ids)
+    torch.manual_seed(0)
+    module = Inkling2Attention(config, layer, dtype=torch.float32, backend="eager")
+    module.reset_parameters(0.3)
+    reference = copy.deepcopy(module)
+    generator = torch.Generator().manual_seed(1)
+    sources = AttentionSources(*(torch.randn(2, 9, 16, generator=generator) for _ in range(3)))
+    valid = torch.ones(2, 9, dtype=torch.bool)
+    positions = torch.arange(9).repeat(2, 1)
+    lr = 0.01
+    optimizer = GradientSketchOptimizer(
+        module,
+        torch.optim.AdamW(module.parameters(), lr=lr, weight_decay=0.0),
+        SketchSettings(rank=8, target_modules=("qkvr",), optimizer="sgd"),
+    )
+    gradient = torch.autograd.grad(reference(sources, valid, positions).square().sum(), reference.qkvr.weight)[0]
+    projection = optimizer.layers[0].projection
+    expected = -lr * gradient @ projection.T @ projection
+    q_end = module.split_sizes[0]
+    v_end = q_end + module.split_sizes[1] + module.split_sizes[2]
+    assert gradient[q_end:v_end].abs().max() > 0
+    before = module.qkvr.weight.detach().clone()
+    module(sources, valid, positions).square().sum().backward()
+    optimizer.synchronize_and_clip(None, None)
+    optimizer.step()
+    torch.testing.assert_close(module.qkvr.weight.detach() - before, expected, rtol=1e-4, atol=1e-6)

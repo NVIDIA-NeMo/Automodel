@@ -337,10 +337,11 @@ class Inkling2Attention(nn.Module):
             end: Row after the block.
 
         Returns:
-            Tensor of shape [batch, sequence, end - start]. A plain linear layer computes
-            only these rows; a wrapped one (for example LoRA) runs whole and is sliced.
+            Tensor of shape [batch, sequence, end - start]. A plain linear layer without module
+            hooks computes only these rows; a wrapped one (for example LoRA) or a hooked one
+            (for example a GradientSketch target) runs whole and is sliced.
         """
-        if type(self.qkvr) is not nn.Linear:
+        if type(self.qkvr) is not nn.Linear or self.qkvr._forward_hooks or self.qkvr._forward_pre_hooks:
             return self.qkvr(source)[..., start:end]
         bias = None if self.qkvr.bias is None else self.qkvr.bias[start:end]
         return F.linear(source, self.qkvr.weight[start:end], bias)
