@@ -25,7 +25,11 @@ import torch.distributed as dist
 from torch.utils.checkpoint import CheckpointPolicy, checkpoint, create_selective_checkpoint_contexts
 
 from nemo_automodel.components.models.inkling2 import context_parallel
-from nemo_automodel.components.models.inkling2.attention import AttentionSources, Inkling2Attention
+from nemo_automodel.components.models.inkling2.attention import (
+    AttentionSources,
+    Inkling2Attention,
+    _preceding_reach,
+)
 
 from .test_reference import tiny_config
 
@@ -190,3 +194,19 @@ def test_flex_full_layer_on_four_ranks_matches_one_rank_holding_the_sequence(mon
             actual = module(AttentionSources(local, local, local), valid[:, shard], positions[:, shard])
             assert expected[:, shard].abs().max() > 0
             torch.testing.assert_close(actual, expected[:, shard], rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize(("first_position", "rank"), [(1000, 0), (1000, 1), (1000, 3), (5, 1), (5, 0)])
+def test_reach_of_a_rank_is_at_most_the_keys_the_ranks_before_it_hold(
+    first_position: int, rank: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A row's first document may start at a nonzero position without its earlier tokens.
+
+    Only ``rank * SEQUENCE`` keys exist before a rank, whatever the logical position of its first
+    token. The reduction over the ranks is left out, so the value is this rank's own contribution.
+    """
+    monkeypatch.setattr(dist, "all_reduce", lambda tensor, op, group: None)
+    mesh = SimpleNamespace(size=lambda: RANKS, get_local_rank=lambda: rank, get_group=lambda: None)
+    valid = torch.ones(BATCH, SEQUENCE, dtype=torch.bool)
+    positions = first_position + torch.arange(SEQUENCE).repeat(BATCH, 1)
+    assert _preceding_reach(valid, positions, mesh) == min(first_position, rank * SEQUENCE)

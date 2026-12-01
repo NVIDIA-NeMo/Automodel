@@ -60,6 +60,9 @@ def _preceding_reach(valid: torch.Tensor, positions: torch.Tensor, mesh: DeviceM
     with _disable_current_modes():
         first = valid.long().argmax(dim=1, keepdim=True)
         start = torch.where(valid.gather(1, first), positions.gather(1, first), 0).max()
+        # A first document may start at a nonzero position without its earlier tokens; no more keys
+        # precede a rank than the shards before it hold.
+        start = start.clamp_max(mesh.get_local_rank() * valid.shape[1])
         dist.all_reduce(start, op=dist.ReduceOp.MAX, group=mesh.get_group())
         reach = int(start)
     _REACH["reach"] = (weakref.ref(valid), weakref.ref(positions), reach)
