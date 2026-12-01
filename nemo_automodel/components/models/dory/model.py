@@ -66,6 +66,22 @@ from nemo_automodel.components.models.dory import ngpt_kernels
 from nemo_automodel.components.models.dory.config import DoryConfig
 from nemo_automodel.components.models.dory.ngpt import normalize_ngpt_weight_, normalize_ngpt_weights
 from nemo_automodel.components.models.dory.parallelization import PARALLELIZER
+from nemo_automodel.shared.import_utils import UnavailableMeta, safe_import_from, safe_import_te
+
+# Transformer Engine is optional: without it, ``backend.attn="te"`` and FP8 raise when used, and everything else runs
+# on PyTorch.
+HAVE_TE, _ = safe_import_te()
+_TE_MISSING = "Transformer Engine is required for backend.attn='te' and backend.te_fp8 in Dory."
+if HAVE_TE:
+    _, FP8GlobalStateManager = safe_import_from("transformer_engine.pytorch.quantization", "FP8GlobalStateManager")
+    _, te_autocast = safe_import_from("transformer_engine.pytorch.quantization", "autocast")
+    _, DotProductAttention = safe_import_from("transformer_engine.pytorch.attention", "DotProductAttention")
+    _, te_apply_rotary_pos_emb = safe_import_from("transformer_engine.pytorch.attention.rope", "apply_rotary_pos_emb")
+else:
+    FP8GlobalStateManager, te_autocast, DotProductAttention, te_apply_rotary_pos_emb = (
+        UnavailableMeta(name, (), {"_msg": _TE_MISSING})
+        for name in ("FP8GlobalStateManager", "autocast", "DotProductAttention", "apply_rotary_pos_emb")
+    )
 
 __all__ = [
     "DoryForCausalLM",
@@ -218,6 +234,23 @@ def _wait(x: torch.Tensor) -> torch.Tensor:
     return _WaitCollective.apply(x) if isinstance(x, AsyncCollectiveTensor) else x
 
 
+def _fusable(*linears: nn.Module, tensor_parallel: bool = False) -> bool:
+    """Whether projections can run as one GEMM over their concatenated (local) weights.
+
+    Only plain, bias-free linears qualify: ``torch.nn.Linear`` or Transformer Engine's ``Linear`` exactly, without
+    forward hooks other than the tensor-parallel ones of Dory's own plan (the fused path reproduces them). Anything
+    else (e.g. LoRA/DoRA adapters, which subclass ``nn.Linear``, or user hooks) runs its own module forward instead.
+    """
+    for m in linears:
+        hooked = bool(m._forward_hooks or m._forward_pre_hooks)
+        if (hooked and not tensor_parallel) or getattr(m, "bias", None) is not None:
+            return False
+        cls = type(m)
+        if cls is not nn.Linear and not (cls.__module__.startswith("transformer_engine") and cls.__name__ == "Linear"):
+            return False
+    return True
+
+
 def _project(linear: nn.Module, x: torch.Tensor) -> torch.Tensor:
     """``linear(x)``; Transformer Engine linears run outside torch.compile (their forward is not traceable and
     guards on per-module attributes, which would recompile every block)."""
@@ -228,19 +261,13 @@ def _project(linear: nn.Module, x: torch.Tensor) -> torch.Tensor:
 
 def _fp8_enabled() -> bool:
     """Whether a Transformer Engine FP8 autocast is active (Automodel ``backend.te_fp8``)."""
-    try:
-        from transformer_engine.pytorch.quantization import FP8GlobalStateManager
-    except ImportError:
-        return False
-    return FP8GlobalStateManager.is_fp8_enabled()
+    return HAVE_TE and FP8GlobalStateManager.is_fp8_enabled()
 
 
 def _fp8_recipe():
     """The active Transformer Engine FP8 recipe, or ``None``."""
     if not _fp8_enabled():
         return None
-    from transformer_engine.pytorch.quantization import FP8GlobalStateManager
-
     return FP8GlobalStateManager.get_fp8_recipe()
 
 
@@ -366,8 +393,6 @@ class DoryAttention(nn.Module):
         self.cp_size = 1
         self.te_attn = None
         if self.attn_impl == "te":
-            from transformer_engine.pytorch.attention import DotProductAttention
-
             self.te_attn = DotProductAttention(
                 num_attention_heads=self.num_heads,
                 kv_channels=self.head_dim,
@@ -380,16 +405,14 @@ class DoryAttention(nn.Module):
     # Opaque to torch.compile: Inductor's own half-rotation kernels measured ~4x slower than TE's on H100.
     @torch.compiler.disable
     def _te_rope(self, q, k, inv_freq, is_thd, kwargs, token_freqs=None):
-        from transformer_engine.pytorch.attention.rope import apply_rotary_pos_emb
-
         if is_thd and token_freqs is not None:
             # Packed THD: TE's THD kernel launches a (max_seqlen x num_sequences) grid, so its cost grows with the
             # number of documents times the longest one (25% of an H100 step at 131k tokens / ~100s of documents).
             # Same kernel, linear grid: treat the packed tokens as one "sbhd" sequence with a per-token angle row
             # (position-in-document * inv_freq, the very values the THD path reads) -> bit-identical output.
             freqs = token_freqs.reshape(token_freqs.shape[0], 1, 1, -1)
-            q = apply_rotary_pos_emb(q.unsqueeze(1), freqs, tensor_format="sbhd", fused=True).squeeze(1)
-            k = apply_rotary_pos_emb(k.unsqueeze(1), freqs, tensor_format="sbhd", fused=True).squeeze(1)
+            q = te_apply_rotary_pos_emb(q.unsqueeze(1), freqs, tensor_format="sbhd", fused=True).squeeze(1)
+            k = te_apply_rotary_pos_emb(k.unsqueeze(1), freqs, tensor_format="sbhd", fused=True).squeeze(1)
             return q, k
         if is_thd:
             cu_seqlens = kwargs.get("cu_seqlens_padded")
@@ -405,8 +428,8 @@ class DoryAttention(nn.Module):
         freqs = torch.arange(max_len, device=q.device, dtype=torch.float32)[:, None] * inv_freq.float()
         freqs = torch.cat((freqs, freqs), dim=-1)[:, None, None, :]
         fmt = "thd" if is_thd else "bshd"
-        q = apply_rotary_pos_emb(q, freqs, tensor_format=fmt, fused=True, cu_seqlens=cu_seqlens)
-        k = apply_rotary_pos_emb(k, freqs, tensor_format=fmt, fused=True, cu_seqlens=cu_seqlens)
+        q = te_apply_rotary_pos_emb(q, freqs, tensor_format=fmt, fused=True, cu_seqlens=cu_seqlens)
+        k = te_apply_rotary_pos_emb(k, freqs, tensor_format=fmt, fused=True, cu_seqlens=cu_seqlens)
         return q, k
 
     @torch.compiler.disable
@@ -457,13 +480,29 @@ class DoryAttention(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        position_embeddings: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor | None = None,
         past_key_values: Cache | None = None,
         cache_layer_idx: int | None = None,
         positions: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor:
+        """Gated nGPT attention.
+
+        Args:
+            hidden_states: ``[batch, sequence, hidden]``, or ``[tokens, hidden]`` for packed (THD) input.
+            position_embeddings: ``(cos, sin, inv_freq, angles)`` from :class:`DoryRotaryEmbedding` for this
+                layer's attention kind.
+            attention_mask: Boolean ``[batch, total_sequence]`` marking valid keys (left padding / cache); ``None``
+                for unpadded or packed input.
+            past_key_values: KV cache; this layer's slot is ``cache_layer_idx`` (one slot per recurrent loop).
+            cache_layer_idx: Cache slot of this layer execution.
+            positions: Token positions ``[batch, sequence]`` for the masked PyTorch attention path.
+            **kwargs: ``qkv_format="thd"`` with ``cu_seqlens`` / ``max_seqlen`` for packed input.
+
+        Returns:
+            Attention output with the shape of ``hidden_states``, unit-normalized over the hidden dimension.
+        """
         is_thd = kwargs.get("qkv_format") == "thd"
         if self.cp_size > 1 and not is_thd:
             raise ValueError(
@@ -476,9 +515,13 @@ class DoryAttention(nn.Module):
         # Under tensor parallelism each rank holds a contiguous block of heads (rows of the column-parallel q/g/k/v and
         # of the per-channel scales) and runs the same fused GEMM on its local shards; the input gradient is summed
         # over the ranks as the column-parallel modules' own hooks would.
+        projections = (self.q_proj, self.g_proj, self.k_proj, self.v_proj)
         if _fp8_enabled():
             # FP8 (TE autocast): one TE linear per projection (FP8 GEMMs); not bit-exact with the reference.
-            q, gate, k, v = _te_linears(hidden_states, self.q_proj, self.g_proj, self.k_proj, self.v_proj)
+            q, gate, k, v = _te_linears(hidden_states, *projections)
+        elif not _fusable(*projections, tensor_parallel=self.tp_group is not None):
+            # Adapted or hooked projections (e.g. LoRA) must run their own forward.
+            q, gate, k, v = (_project(p, hidden_states) for p in projections)
         else:
             x = hidden_states
             if self.tp_group is not None:
@@ -561,6 +604,10 @@ class DoryMLP(nn.Module):
             # FP8 (TE autocast): the projections run as TE linears; not bit-exact with the reference by construction.
             gate, up = _te_linears(hidden_states, self.gate_proj, self.up_proj)
             m = ngpt_kernels.scaled_swiglu_split(gate, up, sg, su)
+        elif not _fusable(self.gate_proj, self.up_proj, tensor_parallel=self.tp_group is not None):
+            # Adapted or hooked projections (e.g. LoRA) must run their own forward.
+            gate, up = _project(self.gate_proj, hidden_states), _project(self.up_proj, hidden_states)
+            m = ngpt_kernels.scaled_swiglu_split(gate, up, sg, su)
         else:
             x = hidden_states
             if self.tp_group is not None:
@@ -595,9 +642,7 @@ class DoryBlock(nn.Module):
     def forward(self, hidden_states: torch.Tensor, position_embeddings=None, fp8_recipe=None, **kwargs) -> torch.Tensor:
         if fp8_recipe is not None and not _fp8_enabled():
             # Activation-checkpoint recomputation: replay with the forward's FP8 recipe so the replay matches.
-            from transformer_engine.pytorch.quantization import autocast
-
-            with autocast(enabled=True, recipe=fp8_recipe):
+            with te_autocast(enabled=True, recipe=fp8_recipe):
                 return self._forward_impl(hidden_states, position_embeddings=position_embeddings, **kwargs)
         return self._forward_impl(hidden_states, position_embeddings=position_embeddings, **kwargs)
 
@@ -625,7 +670,20 @@ class DoryRotaryEmbedding(nn.Module):
         return 1.0 / (theta ** (torch.arange(0, self.head_dim, 2, dtype=torch.float32, device=device) / self.head_dim))
 
     @torch.no_grad()
-    def forward(self, positions: torch.Tensor) -> dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    def forward(
+        self, positions: torch.Tensor
+    ) -> dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+        """RoPE tables per attention kind (``"sliding_attention"`` / ``"full_attention"``).
+
+        Args:
+            positions: Token positions, shape ``[batch, sequence]`` (padded) or ``[tokens]`` (packed, restarting at
+                0 for every document).
+
+        Returns:
+            Per kind, a tuple ``(cos, sin, inv_freq, angles)``: ``cos`` and ``sin`` of shape ``positions.shape +
+            [1, head_dim]`` (broadcast over heads) for the PyTorch path; ``inv_freq`` of shape ``[head_dim / 2]`` and
+            the per-token angle table ``angles`` (same shape as ``cos``) for the Transformer Engine kernels.
+        """
         out = {}
         for kind, theta in self.thetas.items():
             inv_freq = self.compute_inv_freq(theta, positions.device)
@@ -916,6 +974,72 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
         """Return the LM head."""
         return self.lm_head
 
+    def _get_resized_embeddings(
+        self,
+        old_embeddings: nn.Embedding,
+        new_num_tokens: int | None = None,
+        pad_to_multiple_of: int | None = None,
+        mean_resizing: bool = True,
+    ) -> nn.Embedding:
+        """Resize the token embedding as Transformers does, then put the added rows on the unit sphere.
+
+        Args:
+            old_embeddings: Embedding with weight of shape [vocab, hidden].
+            new_num_tokens: New vocabulary size; None keeps it.
+            pad_to_multiple_of: Round the new size up to a multiple of this value.
+            mean_resizing: Initialize added rows from the mean and covariance of the existing rows.
+
+        Returns:
+            The embedding with weight of shape [new_vocab, hidden]; existing rows are unchanged.
+        """
+        old_num_tokens = old_embeddings.weight.shape[0]
+        new_embeddings = super()._get_resized_embeddings(
+            old_embeddings, new_num_tokens, pad_to_multiple_of, mean_resizing
+        )
+        if new_embeddings.weight.shape[0] > old_num_tokens:
+            normalize_ngpt_weight_(new_embeddings.weight.data[old_num_tokens:], 1, NGPT_EPS)
+        return new_embeddings
+
+    def _get_resized_lm_head(
+        self,
+        old_lm_head: nn.Linear,
+        new_num_tokens: int | None = None,
+        transposed: bool = False,
+        mean_resizing: bool = True,
+    ) -> nn.Linear:
+        """Resize the LM head, keeping the ``DoryLMHead`` with its per-token logit scales and ``logits_dtype``.
+
+        Existing rows and scales are unchanged. Added rows are initialized as Transformers does and put on the unit
+        sphere; added scales take the mean of the existing ones with ``mean_resizing`` (else the initial value).
+
+        Args:
+            old_lm_head: The LM head, with weight of shape [vocab, hidden] and ``logit_scale`` of shape [vocab].
+            new_num_tokens: New vocabulary size; None returns the head unchanged.
+            transposed: Whether the weight is stored as [hidden, vocab] (never for Dory).
+            mean_resizing: Initialize added rows (and scales) from the existing ones.
+
+        Returns:
+            The same ``DoryLMHead`` object with weight [new_vocab, hidden] and ``logit_scale`` [new_vocab].
+        """
+        resized = super()._get_resized_lm_head(old_lm_head, new_num_tokens, transposed, mean_resizing)
+        if resized is old_lm_head or not isinstance(old_lm_head, DoryLMHead):
+            return resized
+        old_num_tokens = old_lm_head.out_features
+        new_num_tokens = resized.out_features
+        with torch.no_grad():
+            if new_num_tokens > old_num_tokens:
+                normalize_ngpt_weight_(resized.weight.data[old_num_tokens:], 1, NGPT_EPS)
+            old_scale = old_lm_head.logit_scale.data
+            fill = old_scale.mean() if mean_resizing else torch.tensor(self.config.initializer_range)
+            scale = fill.to(old_scale).expand(new_num_tokens).clone()
+            keep = min(old_num_tokens, new_num_tokens)
+            scale[:keep] = old_scale[:keep]
+        old_lm_head.logit_scale = nn.Parameter(scale, requires_grad=old_lm_head.logit_scale.requires_grad)
+        old_lm_head.weight = resized.weight
+        old_lm_head.weight.requires_grad_(old_lm_head.weight.requires_grad)
+        old_lm_head.out_features = new_num_tokens
+        return old_lm_head
+
     def ngpt_weight_specs(self) -> list[tuple[str, torch.Tensor, int]]:
         """Weights to re-normalize after each optimizer step (see :func:`ngpt.normalize_ngpt_weights`)."""
         return ngpt_weight_specs(self)
@@ -1001,6 +1125,33 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
         num_loops: int | None = None,
         **kwargs: Any,
     ) -> CausalLMOutputWithPast:
+        """Run the looped decoder and the LM head.
+
+        Args:
+            input_ids: Token IDs ``[batch, sequence]``, or packed ``[1, tokens]`` / ``[tokens]`` with
+                ``qkv_format="thd"``.
+            attention_mask: ``[batch, total_sequence]`` (1 = valid key, including cached tokens); ignored for packed
+                input.
+            position_ids: ``[batch, sequence]``, or packed ``[tokens]`` / ``[1, tokens]`` restarting at 0 for every
+                document (required for packed input). Derived from ``attention_mask`` when omitted.
+            past_key_values: :class:`DoryCache` whose key/value tensors are ``[batch, kv_heads, cached_sequence,
+                head_dim]``, with one slot per physical layer execution (each recurrent loop has its own slots).
+            inputs_embeds: ``[batch, sequence, hidden]``, or packed ``[tokens, hidden]`` / ``[1, tokens, hidden]``;
+                replaces ``input_ids``.
+            labels: ``[batch, sequence]`` (or ``[1, tokens]`` packed) target IDs, shifted inside; ``-100`` is ignored.
+            use_cache: Return a cache for generation (not for packed input).
+            output_hidden_states: Also return the input of every block execution and the final hidden states.
+            return_dict: Unused; a :class:`CausalLMOutputWithPast` is always returned.
+            compute_logits: ``False`` skips the LM head (fused-loss training reads ``hidden_states`` instead).
+            num_loops: Recurrent loops for this call; defaults to the drawn training loop count or
+                ``config.n_recurrent_loops``.
+            **kwargs: Packed-sequence metadata (``qkv_format="thd"``, ``cu_seqlens``, ``max_seqlen``).
+
+        Returns:
+            :class:`CausalLMOutputWithPast` with ``logits`` ``[batch, sequence, vocab]`` (packed: ``[1, tokens,
+            vocab]``), ``loss`` (scalar mean over non-ignored labels) when ``labels`` are given, the cache, and the
+            hidden states (``[batch, sequence, hidden]`` or ``[tokens, hidden]``, unit norm) when requested.
+        """
         is_thd = kwargs.get("qkv_format") == "thd"
         if num_loops is None and self.training:
             num_loops = self._train_num_loops

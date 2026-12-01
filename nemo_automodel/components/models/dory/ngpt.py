@@ -68,7 +68,16 @@ def normalize_ngpt_weights(specs: Iterable[tuple[str, torch.Tensor, int]], optim
 
 @torch.no_grad()
 def normalize_ngpt_weight_(weight: torch.Tensor, axis: int, eps: float = 1e-6) -> None:
-    """Project one weight onto the unit sphere along ``axis`` in place (plain, DTensor or CPU-offloaded shards)."""
+    """Project one weight onto the unit sphere along ``axis`` in place.
+
+    The norm is global: for a sharded ``DTensor`` the sum of squares is all-reduced over the mesh dimensions that
+    shard ``axis``, and each rank rescales only its local shard. Plain tensors and CPU-offloaded shards work too.
+
+    Args:
+        weight: Matrix ``[out, in]`` (plain tensor or ``DTensor``).
+        axis: 1 normalizes every row (over the input dimension), 0 every column (over the output dimension).
+        eps: Added to the norm.
+    """
     _normalize_(weight._local_tensor if isinstance(weight, DTensor) else weight, axis, weight, eps)
 
 
@@ -104,7 +113,14 @@ def _iter_optimizers(optimizer):
 
 
 def _get_master(optimizer, param) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-    """Return ``(fp32_master, None)``, ``(None, int16_remainder)`` or ``(None, None)`` (local shards)."""
+    """Return ``(fp32_master, None)``, ``(None, int16_remainder)`` or ``(None, None)`` (local shards).
+
+    Only low-precision parameters have a master copy that the optimizer updates: Transformer Engine's FusedAdam
+    also creates ``master_param`` for fp32 parameters, but updates those parameters directly and leaves the copy
+    stale, so fp32 parameters are their own master.
+    """
+    if param.dtype == torch.float32:
+        return None, None
     for opt in _iter_optimizers(optimizer):
         state = getattr(opt, "state", {}).get(param)
         if not state or not getattr(opt, "master_weights", False) or "master_param" not in state:

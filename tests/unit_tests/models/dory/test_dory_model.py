@@ -15,6 +15,7 @@
 import copy
 import importlib
 import json
+import os
 import types
 
 import pytest
@@ -307,6 +308,24 @@ def test_ngpt_normalization_with_te_param_remainders_matches_fp32_masters(steps)
         assert (pa.float() - pb.float()).abs().max() <= 2**-8
 
 
+@requires_cuda
+def test_ngpt_normalization_of_fp32_parameters_ignores_te_unused_master_copy():
+    # TE FusedAdam keeps a master_param for fp32 parameters too, but updates the parameter itself and leaves that
+    # copy at its initial value: the normalization must start from the updated parameter.
+    te_adam = pytest.importorskip("transformer_engine.pytorch.optimizers.fused_adam")
+    torch.manual_seed(0)
+    p = torch.nn.Parameter(_ref_l2(torch.randn(64, 256, device="cuda")))
+    w0 = p.detach().clone()
+    opt = te_adam.FusedAdam([p], lr=1e-2, betas=(0.9, 0.95), weight_decay=0.0, master_weights=True)
+    p.grad = torch.randn_like(p)
+    opt.step()
+    updated = p.detach().clone()
+    assert (updated - w0).abs().max() > 1e-3
+    normalize_ngpt_weights([("w", p, 1)], opt)
+    expected = updated / (updated.square().sum(dim=1, keepdim=True).sqrt() + 1e-6)
+    torch.testing.assert_close(p.detach(), expected, atol=1e-6, rtol=1e-6)
+
+
 def test_dory_opts_into_full_block_activation_checkpointing():
     """Automodel's submodule AC finds no ``mlp``/``self_attn`` in a single-mixer Dory block; whole blocks are used."""
     from nemo_automodel.components.distributed.model_parallelizer import get_model_parallelizer
@@ -558,6 +577,50 @@ def test_fsdp_root_layers_skip_per_block_fsdp_units_with_identical_numerics(tmp_
         assert torch.equal(logits_a, logits_b)
         assert grads_a.keys() == grads_b.keys()
         assert all(torch.equal(grads_a[k], grads_b[k]) for k in grads_a)
+    finally:
+        dist.destroy_process_group()
+
+
+@requires_cuda
+@pytest.mark.parametrize("enable_compile", [False, True])
+def test_sharded_activation_checkpointing_wraps_whole_blocks_with_identical_gradients(tmp_path, enable_compile):
+    """The sharded FSDP2 path checkpoints whole Dory blocks, also when per-layer compilation is requested."""
+    import torch.distributed as dist
+    from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import CheckpointWrapper
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.fsdp import MixedPrecisionPolicy
+
+    dist.init_process_group("nccl", init_method=f"file://{tmp_path / 'pg'}", rank=0, world_size=1)
+    try:
+        torch.manual_seed(0)
+        mesh = init_device_mesh("cuda", (1, 1, 1), mesh_dim_names=("dp_replicate", "dp_shard_cp", "tp"))
+        cfg = tiny_config()
+        base = DoryForCausalLM(cfg).cuda().train()
+        ids = torch.randint(0, cfg.vocab_size, (2, 16), device="cuda")
+        mp = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32, cast_forward_inputs=False)
+
+        def run(activation_checkpointing):
+            m = DoryForCausalLM.parallelizer._apply(
+                copy.deepcopy(base),
+                mesh,
+                mp,
+                activation_checkpointing=activation_checkpointing,
+                enable_compile=enable_compile,
+            )
+            m(input_ids=ids).logits.float().square().mean().backward()
+            wrapped = sum(isinstance(layer, CheckpointWrapper) for layer in m.backbone.layers)
+            grads = {
+                k.replace("._checkpoint_wrapped_module", ""): p.grad.full_tensor()
+                for k, p in m.named_parameters()
+                if p.grad is not None
+            }
+            return wrapped, grads
+
+        wrapped, grads = run(True)
+        _, reference = run(False)
+        assert wrapped == len(base.backbone.layers)
+        assert grads.keys() == reference.keys()
+        assert all(torch.equal(grads[k], reference[k]) for k in grads)
     finally:
         dist.destroy_process_group()
 
@@ -908,3 +971,99 @@ def test_lm_head_logits_weight_reproduces_the_scaled_logits():
         model.lm_head.logit_scale.uniform_(0.01, 0.03)
     hidden = torch.randn(3, model.config.hidden_size)
     torch.testing.assert_close(hidden @ model.lm_head.logits_weight().T, model.lm_head(hidden))
+
+
+@pytest.mark.parametrize("new_vocab", [132, 120])
+def test_resize_token_embeddings_keeps_the_scaled_dory_head(new_vocab):
+    from nemo_automodel.components.models.dory.model import DoryLMHead
+
+    torch.manual_seed(0)
+    cfg = tiny_config()
+    model = DoryForCausalLM(cfg)
+    old_vocab = cfg.vocab_size  # the resize updates the (shared) config
+    with torch.no_grad():
+        model.lm_head.logit_scale.mul_(torch.linspace(1.0, 3.0, old_vocab))  # learned, non-uniform scales
+    old_scale = model.lm_head.logit_scale.detach().clone()
+    ids = torch.randint(0, min(old_vocab, new_vocab), (2, 9))
+    before = model.eval()(input_ids=ids).logits
+    model.resize_token_embeddings(new_vocab)
+
+    head = model.get_output_embeddings()
+    assert isinstance(head, DoryLMHead) and head.out_features == new_vocab and model.config.vocab_size == new_vocab
+    keep = min(old_vocab, new_vocab)
+    torch.testing.assert_close(head.logit_scale[:keep], old_scale[:keep], atol=0, rtol=0)
+    if new_vocab > old_vocab:
+        torch.testing.assert_close(head.logit_scale[keep:], old_scale.mean().expand(new_vocab - keep))
+    after = model(input_ids=ids).logits
+    torch.testing.assert_close(after[..., :keep], before[..., :keep], atol=0, rtol=0)  # old tokens unchanged
+    # Every canonical weight, including the resized embedding and head rows, lies on the unit sphere (up to the
+    # normalization epsilon, relatively larger for the small new rows).
+    names = [name for name, _, _ in model.ngpt_weight_specs()]
+    assert "lm_head.weight" in names and "backbone.embeddings.weight" in names
+    for name, weight, axis in model.ngpt_weight_specs():
+        norms = weight.float().norm(dim=axis)
+        torch.testing.assert_close(norms, torch.ones_like(norms), atol=1e-4, rtol=0, msg=name)
+    # The post-step normalization still covers the head, and the state round-trips into a fresh model.
+    opt = torch.optim.SGD(model.parameters(), lr=1.0)
+    for p in model.parameters():
+        p.grad = torch.randn_like(p) * 0.1
+    opt.step()
+    model.on_optimizer_step(opt)
+    norms = head.weight.float().norm(dim=1)
+    torch.testing.assert_close(norms, torch.ones_like(norms), atol=1e-5, rtol=0)
+    reloaded = DoryForCausalLM(tiny_config(vocab_size=new_vocab))
+    reloaded.load_state_dict(model.state_dict(), strict=True)
+    torch.testing.assert_close(reloaded.eval()(input_ids=ids).logits, model(input_ids=ids).logits)
+
+
+def test_lora_adapters_on_dory_projections_change_logits_and_receive_gradients():
+    """Adapted projections run their own forward: the fused [q;g;k;v] / [gate;up] GEMMs apply to plain linears only."""
+    from nemo_automodel.components._peft.lora import apply_lora_to_linear_modules
+    from nemo_automodel.shared.peft_config import PeftConfig
+
+    torch.manual_seed(0)
+    cfg = tiny_config()
+    model = DoryForCausalLM(cfg).train()
+    ids = torch.randint(0, cfg.vocab_size, (2, 9))
+    base = model(input_ids=ids).logits.detach()
+    targets = ["q_proj", "k_proj", "v_proj", "g_proj", "gate_proj", "up_proj"]
+    config = PeftConfig(target_modules=[f"*.{t}" for t in targets], dim=4, alpha=8)
+    patched = apply_lora_to_linear_modules(model, config)
+    assert patched == len(targets) * len(model.backbone.layers) // 2
+    adapters = {n: p for n, p in model.named_parameters() if "lora_" in n}
+    with torch.no_grad():
+        for name, p in adapters.items():
+            if "lora_B" in name:
+                p.normal_(0.0, 0.05)
+    logits = model(input_ids=ids).logits
+    assert (logits - base).abs().max() > 1e-3
+    logits.float().square().mean().backward()
+    missing = [n for n, p in adapters.items() if p.grad is None or not p.grad.abs().sum() > 0]
+    assert not missing, missing
+
+
+def test_dory_imports_and_runs_on_cpu_without_triton_and_transformer_engine():
+    """Triton and Transformer Engine are optional: blocked at import, Dory still builds and runs a CPU forward."""
+    import subprocess
+    import sys
+
+    code = """
+import sys
+for name in ("triton", "transformer_engine"):
+    sys.modules[name] = None  # any import of these now raises ImportError
+import torch
+from nemo_automodel.components.models.dory import model as dory_model, ngpt_kernels
+from nemo_automodel.components.models.dory.config import DoryConfig
+assert not dory_model.HAVE_TE and not ngpt_kernels.HAVE_TRITON
+cfg = DoryConfig(vocab_size=64, hidden_size=32, num_hidden_layers=4, intermediate_size=48, num_attention_heads=2,
+    num_key_value_heads=1, head_dim=16, n_input_layers=2, n_recurrent_layers=0, n_output_layers=2,
+    n_recurrent_loops=1, sliding_window=5, layer_types=["sliding_attention", "mlp", "full_attention", "mlp"],
+    rope_parameters={"sliding_attention": {"rope_type": "default", "rope_theta": 1e4},
+                     "full_attention": {"rope_type": "default", "rope_theta": 1e6}}, initializer_range=0.02)
+model = dory_model.DoryForCausalLM(cfg)
+out = model(input_ids=torch.randint(0, 64, (2, 7)))
+assert out.logits.shape == (2, 7, 64) and torch.isfinite(out.logits).all()
+print("ok")
+"""
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=dict(os.environ))
+    assert result.returncode == 0 and "ok" in result.stdout, result.stderr[-2000:]

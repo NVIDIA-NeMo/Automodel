@@ -23,13 +23,13 @@ from __future__ import annotations
 
 import torch
 
-try:
-    import triton
-    import triton.language as tl
+from nemo_automodel.shared.import_utils import safe_import, safe_import_from
 
-    HAVE_TRITON = True
-except ImportError:  # pragma: no cover
-    HAVE_TRITON = False
+# Triton is optional: without it (and for CPU tensors) every op uses its PyTorch expression.
+_HAVE_TRITON_CORE, triton = safe_import("triton")
+_HAVE_TL, tl = safe_import("triton.language")
+_HAVE_LIBDEVICE, libdevice = safe_import_from("triton.language.extra", "libdevice")
+HAVE_TRITON = _HAVE_TRITON_CORE and _HAVE_TL and _HAVE_LIBDEVICE
 
 __all__ = ["l2norm", "scaled_l2norm", "slerp_l2norm", "scaled_swiglu", "scaled_swiglu_split", "gated_l2norm"]
 
@@ -37,7 +37,15 @@ EPS = 1e-6
 
 
 def l2norm(x: torch.Tensor, eps: float = EPS) -> torch.Tensor:
-    """``x / sqrt(sum(x^2) + eps)`` over the last dimension (fp32 math, input dtype output)."""
+    """``x / sqrt(sum(x^2) + eps)`` over the last dimension (fp32 math, input dtype output).
+
+    Args:
+        x: Any shape ``[..., d]``; each row of the last dimension is normalized independently.
+        eps: Added to the sum of squares.
+
+    Returns:
+        Tensor of the shape and dtype of ``x``.
+    """
     if _use_triton(x):
         return _compiled_l2norm(x, eps) if torch.compiler.is_compiling() else _L2Norm.apply(x, eps)
     xf = x.float()
@@ -45,7 +53,16 @@ def l2norm(x: torch.Tensor, eps: float = EPS) -> torch.Tensor:
 
 
 def scaled_l2norm(x: torch.Tensor, scale: torch.Tensor, eps: float = EPS) -> torch.Tensor:
-    """``scale^2 * l2norm(x)``; ``scale`` has the shape of the trailing dims of ``x`` (e.g. ``[heads, head_dim]``)."""
+    """``scale^2 * l2norm(x)`` (the nGPT query normalization with its learned scale).
+
+    Args:
+        x: ``[..., heads, head_dim]``; normalized over the last dimension.
+        scale: Shape of the trailing dims of ``x`` (e.g. ``[heads, head_dim]``), broadcast over the leading ones.
+        eps: Added to the sum of squares.
+
+    Returns:
+        Tensor of the shape and dtype of ``x``.
+    """
     if _use_triton(x):
         if torch.compiler.is_compiling():
             return _compiled_scaled_l2norm(x, scale, eps)
@@ -60,7 +77,16 @@ def gated_l2norm(x: torch.Tensor, gate: torch.Tensor, scale: torch.Tensor, eps: 
 
     Rounds to the input dtype at the same points as the unfused path (``gate * scale`` in the activation dtype,
     the gate multiply as in the ``torch.compile``-d ``x * sigmoid(gate.float())``, then the fp32 L2 norm), so the
-    forward and all gradients are bit-identical to it on GPU. ``scale`` broadcasts over the last dimension.
+    forward and all gradients are bit-identical to it on GPU.
+
+    Args:
+        x: Attention output ``[..., d]`` (``d = heads * head_dim``).
+        gate: Gate projection, same shape as ``x``.
+        scale: Gate scale ``[d]``, broadcast over the leading dimensions.
+        eps: Added to the sum of squares.
+
+    Returns:
+        Tensor of the shape and dtype of ``x``, unit-normalized over the last dimension.
     """
     if _use_triton(x):
         if torch.compiler.is_compiling():
@@ -71,7 +97,18 @@ def gated_l2norm(x: torch.Tensor, gate: torch.Tensor, scale: torch.Tensor, eps: 
 
 
 def slerp_l2norm(a: torch.Tensor, b: torch.Tensor, alpha: torch.Tensor, alpha_scale: float, eps: float = EPS):
-    """nGPT residual update ``l2norm(l2norm(a) + lr * (l2norm(b) - l2norm(a)))``, ``lr = |alpha * alpha_scale|``."""
+    """nGPT residual update ``l2norm(l2norm(a) + lr * (l2norm(b) - l2norm(a)))``, ``lr = |alpha * alpha_scale|``.
+
+    Args:
+        a: Residual stream ``[..., hidden]``.
+        b: Block output, same shape as ``a``.
+        alpha: Learned per-channel step ``[hidden]``, broadcast over the leading dimensions.
+        alpha_scale: Fixed factor of ``alpha``.
+        eps: Added to the sums of squares.
+
+    Returns:
+        Tensor of the shape and dtype of ``a``, unit-normalized over the last dimension.
+    """
     if _use_triton(a):
         if torch.compiler.is_compiling():
             return _compiled_slerp_l2norm(a, b, alpha, float(alpha_scale), eps)
@@ -85,7 +122,17 @@ def slerp_l2norm(a: torch.Tensor, b: torch.Tensor, alpha: torch.Tensor, alpha_sc
 def scaled_swiglu_split(
     gate: torch.Tensor, up: torch.Tensor, scale_gate: torch.Tensor, scale_up: torch.Tensor
 ) -> torch.Tensor:
-    """:func:`scaled_swiglu` with separate gate / up projections (``[..., F]`` each), e.g. from FP8 TE linears."""
+    """:func:`scaled_swiglu` with separate gate / up projections, e.g. from FP8 TE linears or adapted linears.
+
+    Args:
+        gate: Gate projection ``[..., F]``.
+        up: Up projection ``[..., F]``.
+        scale_gate: fp32 ``[F]``, broadcast over the leading dimensions.
+        scale_up: fp32 ``[F]``, broadcast over the leading dimensions.
+
+    Returns:
+        ``silu(scale_gate * gate) * (scale_up * up)``: ``[..., F]`` in the dtype of ``gate``.
+    """
     if _use_triton(gate):
         if torch.compiler.is_compiling():
             return _compiled_scaled_swiglu_split(gate, up, scale_gate, scale_up)
@@ -104,8 +151,16 @@ def scaled_swiglu(gu: torch.Tensor, scale_gate: torch.Tensor, scale_up: torch.Te
         g = (scale_gate * g.float()).to(dtype); u = (scale_up * u.float()).to(dtype)
         out = (silu(g.float()) * u.float()).to(dtype)
 
-    ``scale_gate`` / ``scale_up`` are fp32 ``[F]``. Gradients match eager autograd; the per-element products
-    for the scale gradients are only formed when a scale requires grad.
+    Gradients match eager autograd; the per-element products for the scale gradients are only formed when a scale
+    requires grad.
+
+    Args:
+        gu: Fused projection ``[..., 2F]`` (gate first, then up).
+        scale_gate: fp32 ``[F]``, broadcast over the leading dimensions.
+        scale_up: fp32 ``[F]``, broadcast over the leading dimensions.
+
+    Returns:
+        ``[..., F]`` in the dtype of ``gu``.
     """
     if _use_triton(gu):
         if torch.compiler.is_compiling():
@@ -123,7 +178,6 @@ def _use_triton(x: torch.Tensor) -> bool:
 
 
 if HAVE_TRITON:
-    from triton.language.extra import libdevice
 
     @triton.jit
     def _swiglu_fwd(G, U, stride_g, stride_u, SG, SU, OUT, N, F: tl.constexpr, BLOCK: tl.constexpr):
