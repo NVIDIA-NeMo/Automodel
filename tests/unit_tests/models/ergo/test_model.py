@@ -179,8 +179,8 @@ def test_document_boundaries_match_separate_forwards() -> None:
 
 def test_meta_initializer_and_precision() -> None:
     with torch.device("meta"):
-        model = ErgoForCausalLM(tiny_config(), backend=backend())
-    model.initialize_weights(torch.device("cpu"), torch.bfloat16)
+        model = ErgoForCausalLM(tiny_config(torch_dtype="bfloat16"), backend=backend())
+    model.initialize_weights(torch.device("cpu"))
     for name, value in model.state_dict().items():
         assert value.device.type == "cpu" and value.isfinite().all(), name
     assert model.model.embed_tokens.weight.dtype == torch.float32
