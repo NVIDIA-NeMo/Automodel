@@ -50,6 +50,14 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 
+from nemo_automodel.shared.import_utils import safe_import
+
+# The scan is reached only when a backend selects it, so the package is resolved at the call.
+_MAMBA_SSM_REQUIRED = (
+    "The fused Mamba2 training scan runs the Triton kernels of mamba_ssm, which is not importable here. "
+    "Install mamba-ssm and causal-conv1d (uv sync --extra cuda)."
+)
+
 
 def _gated_rmsnorm_backward(
     dy: torch.Tensor,
@@ -90,7 +98,8 @@ def _gated_rmsnorm_backward(
         ValueError: If a group is wider than the kernel supports, or ``x`` or ``z`` do not hold the elements
             of a row consecutively.
     """
-    from mamba_ssm.ops.triton.layernorm_gated import _layer_norm_bwd_kernel
+    _, layernorm_gated = safe_import("mamba_ssm.ops.triton.layernorm_gated", msg=_MAMBA_SSM_REQUIRED)
+    _layer_norm_bwd_kernel = layernorm_gated._layer_norm_bwd_kernel
 
     if dy.stride(-1) != 1:
         dy = dy.contiguous()
@@ -190,12 +199,11 @@ def _scan_backward(
         ``rmsnorm_weight``, ``outproj_weight`` and ``outproj_bias``, each in the shape of its tensor; None for
         an absent ``conv1d_bias``, ``outproj_weight`` or ``outproj_bias``.
     """
-    from mamba_ssm.ops.triton.ssd_combined import (
-        _mamba_chunk_scan_combined_bwd,
-        causal_conv1d_bwd_function,
-        causal_conv1d_fwd_function,
-        ensure_stride,
-    )
+    _, ssd_combined = safe_import("mamba_ssm.ops.triton.ssd_combined", msg=_MAMBA_SSM_REQUIRED)
+    _mamba_chunk_scan_combined_bwd = ssd_combined._mamba_chunk_scan_combined_bwd
+    causal_conv1d_bwd_function = ssd_combined.causal_conv1d_bwd_function
+    causal_conv1d_fwd_function = ssd_combined.causal_conv1d_fwd_function
+    ensure_stride = ssd_combined.ensure_stride
 
     batch, seqlen, _ = zxbcdt.shape
     headdim, ngroups = settings.headdim, settings.ngroups
@@ -347,9 +355,9 @@ def _library_forward(
     Returns:
         ``[batch, seqlen, dim]``, or ``[batch, seqlen, out_dim]`` with an output projection.
     """
-    from mamba_ssm.ops.triton.ssd_combined import MambaSplitConv1dScanCombinedFn
+    _, ssd_combined = safe_import("mamba_ssm.ops.triton.ssd_combined", msg=_MAMBA_SSM_REQUIRED)
 
-    return MambaSplitConv1dScanCombinedFn.forward(
+    return ssd_combined.MambaSplitConv1dScanCombinedFn.forward(
         ctx,
         zxbcdt,
         conv1d_weight,

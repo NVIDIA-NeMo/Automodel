@@ -38,6 +38,7 @@ from torch import nn
 
 from nemo_automodel.components.models.common import utils as common_utils
 from nemo_automodel.components.models.common.utils import _EXCLUDED_FORWARD_ATTR, TENvfp4Config, _forward_outside_fp8
+from nemo_automodel.shared.import_utils import safe_import
 
 logger = logging.getLogger(__name__)
 
@@ -219,6 +220,12 @@ def _is_expert_container(module: str) -> bool:
     return match is not None and match["module"] == "experts"
 
 
+# A precision plan applies to Transformer Engine modules only, so the package is resolved where it is used.
+_TRANSFORMER_ENGINE_REQUIRED = (
+    "A precision plan runs on Transformer Engine modules, and transformer_engine is not importable here. "
+    "Use an image that has it, or leave backend.te_quantization unset."
+)
+
 _MXFP8_FORWARD_ATTR = "_te_mxfp8_forward"
 """Instance attribute holding the forward a module had before a precision plan routed it to MXFP8."""
 
@@ -241,16 +248,15 @@ def _forward_in_mxfp8(module: nn.Module, *args: Any, **kwargs: Any) -> Any:
     Returns:
         What that forward returns.
     """
-    from transformer_engine.common.recipe import MXFP8BlockScaling
-    from transformer_engine.pytorch.quantization import FP8GlobalStateManager
-    from transformer_engine.pytorch.quantization import autocast as te_autocast
+    _, te_recipe = safe_import("transformer_engine.common.recipe", msg=_TRANSFORMER_ENGINE_REQUIRED)
+    _, te_quantization = safe_import("transformer_engine.pytorch.quantization", msg=_TRANSFORMER_ENGINE_REQUIRED)
 
     installed = vars(module).get(_MXFP8_FORWARD_ATTR)
-    if not FP8GlobalStateManager.is_fp8_enabled():
+    if not te_quantization.FP8GlobalStateManager.is_fp8_enabled():
         if installed is not None:
             return installed(*args, **kwargs)
         return type(module).forward(module, *args, **kwargs)
-    with te_autocast(enabled=True, recipe=MXFP8BlockScaling()):
+    with te_quantization.autocast(enabled=True, recipe=te_recipe.MXFP8BlockScaling()):
         if installed is not None:
             return installed(*args, **kwargs)
         return type(module).forward(module, *args, **kwargs)
@@ -284,10 +290,10 @@ def te_gemm_modules(model: nn.Module) -> list[tuple[str, str]]:
     """
     if not common_utils.HAVE_TE:
         return []
-    from transformer_engine.pytorch import GroupedLinear, LayerNormLinear, LayerNormMLP, Linear
+    _, te = safe_import("transformer_engine.pytorch", msg=_TRANSFORMER_ENGINE_REQUIRED)
 
     # Transformer Engine has no registry of its GEMM modules; these are the classes that quantize operands.
-    gemm_classes = (GroupedLinear, LayerNormLinear, LayerNormMLP, Linear)
+    gemm_classes = (te.GroupedLinear, te.LayerNormLinear, te.LayerNormMLP, te.Linear)
     found: list[tuple[str, str]] = []
     for name, module in model.named_modules():
         gemm_class = next((cls for cls in gemm_classes if isinstance(module, cls)), None)
