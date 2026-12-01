@@ -20,7 +20,7 @@ slug: model-coverage/large-language-models/reflection/Beam-1.0-501B-A23B
 
 ## Fine-Tune Beam
 
-Follow the [installation instructions](/get-started/installation), then run the LoRA recipe from the repository root on one node of 8x H200 GPUs (141 GB VRAM):
+Follow the [installation instructions](../../../guides/installation.mdx), then run the LoRA recipe from the repository root on one node of 8x H200 GPUs (141 GB VRAM):
 
 ```bash
 uv run automodel --nproc-per-node=8 examples/llm_finetune/beam/beam_1_0_501b_a23b_tulu3_lora_ep8.yaml
@@ -60,7 +60,7 @@ It trains all weights with EP64 on the same Tulu-3 data, using 4,096-token packi
 | Run the primary recipe for this model | Use the [recipe configuration](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/beam/beam_1_0_501b_a23b_tulu3_lora_ep8.yaml). |
 | Run full-parameter SFT on 8 nodes | Use the [full-parameter recipe](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/beam/beam_1_0_501b_a23b_tulu3_ep64_8nodes.yaml). |
 | Train LoRA against NVFP4-resident experts | Use the [NVFP4 LoRA recipe](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/beam/beam_1_0_501b_a23b_tulu3_lora_nvfp4_ep8.yaml) with an experts-only ModelOpt NVFP4 export. |
-| Prepare your environment | Follow the [installation instructions](/get-started/installation). |
+| Prepare your environment | Follow the [installation instructions](../../../guides/installation.mdx). |
 
 ### Configuration
 
@@ -183,5 +183,5 @@ Across all 100 matched steps, the CP4 loss curve differed from CP1 by a mean abs
 
 ## Related Resources
 
-- [LLM fine-tuning guide](/recipes-e2e-examples/sft-peft)
-- [Mixed-precision training](/development/mixed-precision-training)
+- [LLM fine-tuning guide](../../../guides/llm/finetune.mdx)
+- [Mixed-precision training](../../../guides/mixed-precision-training.mdx)

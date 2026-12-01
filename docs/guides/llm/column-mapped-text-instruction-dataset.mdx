@@ -18,7 +18,7 @@ It supports two data sources out-of-the-box:
 1. **Local JSON/JSONL files** - pass a single file path or a list of paths on disk. Newline-delimited JSON works great.
 2. **Hugging Face Hub** - point to any dataset repo (`org/dataset`) that contains the required columns.
 
-For **streaming** (including **Delta Lake / Databricks**), use [`ColumnMappedTextInstructionIterableDataset`](/datasets/columnmapped-iterable). The iterable variant always streams by design to avoid accidentally materializing entire datasets to disk/memory.
+For **streaming** (including **Delta Lake / Databricks**), use [`ColumnMappedTextInstructionIterableDataset`](./column-mapped-text-instruction-iterable-dataset.mdx). The iterable variant always streams by design to avoid accidentally materializing entire datasets to disk/memory.
 
 ---
 ## Quickstart
@@ -161,12 +161,12 @@ dataset:
 ### Streaming / Delta Lake / Databricks
 
 <Note>
-`ColumnMappedTextInstructionDataset` does not support streaming or Delta Lake / Databricks sources. For those, use [`ColumnMappedTextInstructionIterableDataset`](/datasets/columnmapped-iterable).
+`ColumnMappedTextInstructionDataset` does not support streaming or Delta Lake / Databricks sources. For those, use [`ColumnMappedTextInstructionIterableDataset`](./column-mapped-text-instruction-iterable-dataset.mdx).
 
 </Note>
 
 <Note>
-Delta Lake / Databricks (including `delta_sql_query` and authentication) is supported only by `ColumnMappedTextInstructionIterableDataset`. See [`column-mapped-text-instruction-iterable-dataset.mdx`](/datasets/columnmapped-iterable) for details.
+Delta Lake / Databricks (including `delta_sql_query` and authentication) is supported only by `ColumnMappedTextInstructionIterableDataset`. See [`column-mapped-text-instruction-iterable-dataset.mdx`](./column-mapped-text-instruction-iterable-dataset.mdx) for details.
 
 </Note>
 
@@ -229,7 +229,7 @@ sbatch my_cluster.sub
 ```
 
 All cluster-specific settings (nodes, GPUs, partition, container, mounts, secrets)
-live in your sbatch script. See the [cluster guide](/job-launchers/slurm-cluster) for
+live in your sbatch script. See the [cluster guide](../../launcher/slurm.mdx) for
 full examples (Pyxis, bare-metal, Apptainer).
 
 ### Multi-Node Slurm Configuration

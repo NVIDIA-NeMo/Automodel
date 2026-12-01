@@ -4,7 +4,7 @@ description: "Fine-tune MiniMax-M3.1-Flash on MedPix vision-language data with N
 slug: model-coverage/vision-language-models/MiniMaxAI/MiniMax-M3.1-Flash
 ---
 
-[MiniMaxAI/MiniMax-M3.1-Flash](https://huggingface.co/MiniMaxAI/MiniMax-M3.1-Flash) is an update of [MiniMax-M3](/model-coverage/vision-language-models/MiniMaxAI/MiniMax-M3), MiniMax AI's Mixture-of-Experts vision-language model, optimized for agentic coding. NeMo AutoModel loads its mixed-precision checkpoint directly and fine-tunes it with the same model implementation as MiniMax-M3.
+[MiniMaxAI/MiniMax-M3.1-Flash](https://huggingface.co/MiniMaxAI/MiniMax-M3.1-Flash) is an update of [MiniMax-M3](./minimax-m3.mdx), MiniMax AI's Mixture-of-Experts vision-language model, optimized for agentic coding. NeMo AutoModel loads its mixed-precision checkpoint directly and fine-tunes it with the same model implementation as MiniMax-M3.
 
 ## Model Reference
 
@@ -46,7 +46,7 @@ The processor sets `size.shortest_edge: 3136` and `size.longest_edge: 451584`. T
 
 ## Run the Recipe
 
-The recipe needs 16 nodes with 8 GPUs each. See [SLURM Cluster](/job-launchers/slurm-cluster) to submit it as a multi-node job. To log to Weights & Biases, set `wandb.enable: true` and fill in `wandb.project` and `wandb.entity`.
+The recipe needs 16 nodes with 8 GPUs each. See [SLURM Cluster](../../../launcher/slurm.mdx) to submit it as a multi-node job. To log to Weights & Biases, set `wandb.enable: true` and fill in `wandb.project` and `wandb.entity`.
 
 ## Hugging Face Model Cards
 

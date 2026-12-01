@@ -151,7 +151,7 @@ verify the kernels in a performance investigation.
 
 ## Distributed Section (Strategy-Based)
 
-The `distributed:` section is **not** instantiated using `_target_`. Recipes parse it with a fixed schema. Use `strategy: fsdp2`, `strategy: ddp`, or `strategy: megatron_fsdp`. You can also configure parallelism sizes, such as `dp_size`, `tp_size`, and `pp_size`, and strategy-specific options. When pipeline parallelism is enabled (`pp_size > 1`), add a `pipeline:` subsection with options such as `pp_schedule`, `pp_microbatch_size`, and `layers_per_stage`. For examples, see the [Pipeline Parallelism with AutoPipeline](/development/pipeline-parallelism) guide and the recipe configs.
+The `distributed:` section is **not** instantiated using `_target_`. Recipes parse it with a fixed schema. Use `strategy: fsdp2`, `strategy: ddp`, or `strategy: megatron_fsdp`. You can also configure parallelism sizes, such as `dp_size`, `tp_size`, and `pp_size`, and strategy-specific options. When pipeline parallelism is enabled (`pp_size > 1`), add a `pipeline:` subsection with options such as `pp_schedule`, `pp_microbatch_size`, and `layers_per_stage`. For examples, see the [Pipeline Parallelism with AutoPipeline](./pipelining.mdx) guide and the recipe configs.
 
 ## Select Trainable Modules
 
@@ -246,7 +246,7 @@ times and total warmup time. Compare **setup plus the first training iteration**
 runs: moving work into setup makes iteration 0 shorter, but setup time still counts.
 This option targets startup latency; it does not change the kernels used in subsequent
 training steps or promise higher steady-state throughput or MFU. See
-[Pipeline Parallelism](/development/pipeline-parallelism) for the pipeline configuration.
+[Pipeline Parallelism](./pipelining.mdx) for the pipeline configuration.
 
 ### Reuse HybridEP JIT Kernels Across Jobs
 
@@ -261,7 +261,7 @@ Replace the example path with a persistent, writable directory. For reuse across
 make the same shared directory accessible to all training processes. In container or
 Slurm launches, pass the environment variable into every worker and mount the cache
 directory at the configured path inside the container. See
-[Run on a Cluster](/job-launchers/slurm-cluster) for launch and mount examples.
+[Run on a Cluster](../launcher/slurm.mdx) for launch and mount examples.
 
 The first run with an empty cache still compiles kernels. Later runs copy cached `.so`
 files into each process's HybridEP JIT directory and load them when creating the HybridEP
@@ -357,7 +357,7 @@ Rows with a non-finite L2 norm or a norm at or below `min_norm` are replaced wit
 
 This option is intended for diagnosed checkpoint defects where rare token IDs produce extreme input-embedding gradients. It is disabled when the section is absent and is not currently supported with pipeline parallelism.
 
-For diagnosis, safety behavior, verification steps, and performance impact, see [Repair Damaged Input-Embedding Rows](/model-coverage/troubleshooting#repair-damaged-input-embedding-rows).
+For diagnosis, safety behavior, verification steps, and performance impact, see [Repair Damaged Input-Embedding Rows](../model-coverage/troubleshooting.mdx#repair-damaged-input-embedding-rows).
 
 ## Frozen Multimodal FSDP Policy
 
@@ -438,4 +438,4 @@ vim my_cluster.sub
 sbatch my_cluster.sub
 ```
 
-All cluster-specific configuration, including SBATCH directives, the container image, mounts, secrets, and environment variables, resides in your `sbatch` script. See [Run on a Cluster](/job-launchers/slurm-cluster) for complete examples.
+All cluster-specific configuration, including SBATCH directives, the container image, mounts, secrets, and environment variables, resides in your `sbatch` script. See [Run on a Cluster](../launcher/slurm.mdx) for complete examples.

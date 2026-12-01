@@ -9,19 +9,19 @@ NeMo AutoModel integrates with Hugging Face `transformers`. Any LLM or VLM that 
 
 | Auto Class | Task | Status | Details |
 |------------|------|--------|---------|
-| `AutoModelForCausalLM` | Text Generation (LLM) | Supported | See [LLM model list](/model-coverage/large-language-models/overview) |
-| `AutoModelForSeq2SeqLM` | Text-to-Text (Encoder-Decoder) | Supported | See the [HF compatibility mapping](/get-started/hf-compatibility#class-and-method-mapping) and [T5 example recipe](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/t5/t5_small_squad.yaml) |
-| Block-Diffusion LLMs | Text Generation (Diffusion LLM) | Supported | See [Diffusion LLM model list](/model-coverage/dllm/overview) |
-| `AutoModelForImageTextToText` | Image-Text-to-Text (VLM) | Supported | See [VLM model list](/model-coverage/vision-language-models/overview) |
-| Custom multimodal models | Unified multimodal training | Supported | See [Multimodal model list](/model-coverage/multimodal/overview) |
+| `AutoModelForCausalLM` | Text Generation (LLM) | Supported | See [LLM model list](./llm/index.mdx) |
+| `AutoModelForSeq2SeqLM` | Text-to-Text (Encoder-Decoder) | Supported | See the [HF compatibility mapping](../guides/huggingface-api-compatibility.mdx#class-and-method-mapping) and [T5 example recipe](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/t5/t5_small_squad.yaml) |
+| Block-Diffusion LLMs | Text Generation (Diffusion LLM) | Supported | See [Diffusion LLM model list](./dllm/index.mdx) |
+| `AutoModelForImageTextToText` | Image-Text-to-Text (VLM) | Supported | See [VLM model list](./vlm/index.mdx) |
+| Custom multimodal models | Unified multimodal training | Supported | See [Multimodal model list](./multimodal/index.mdx) |
 | `AutoModelForSequenceClassification` | Sequence Classification | Work in Progress | Early support; interfaces might change |
-| Diffusers Pipelines | Diffusion Generation (T2I, T2V) | Supported | See [Diffusion model list](/model-coverage/diffusion/overview) |
-| `NeMoAutoModelBiEncoder` | Embedding Models | Supported | See [Embedding model list](/model-coverage/embedding-models/overview) |
-| `NeMoAutoModelCrossEncoder` | Reranking Models | Supported | See [Reranking model list](/model-coverage/reranking-models/overview) |
+| Diffusers Pipelines | Diffusion Generation (T2I, T2V) | Supported | See [Diffusion model list](./diffusion/index.mdx) |
+| `NeMoAutoModelBiEncoder` | Embedding Models | Supported | See [Embedding model list](./embedding/index.mdx) |
+| `NeMoAutoModelCrossEncoder` | Reranking Models | Supported | See [Reranking model list](./reranker/index.mdx) |
 
 ## Release Log
 
-The table summarizes selected model and feature additions in published NeMo AutoModel releases. Dates are the GitHub release publication dates; each version links to its full release notes. For model additions on `main`, including changes after the latest release, see the [Model Support Log](/whats-new/model-release-log). For tested architectures and example configs, see the [LLM](/model-coverage/large-language-models/overview), [VLM](/model-coverage/vision-language-models/overview), and [Multimodal](/model-coverage/multimodal/overview) pages.
+The table summarizes selected model and feature additions in published NeMo AutoModel releases. Dates are the GitHub release publication dates; each version links to its full release notes. For model additions on `main`, including changes after the latest release, see the [Model Support Log](./latest-models.mdx). For tested architectures and example configs, see the [LLM](./llm/index.mdx), [VLM](./vlm/index.mdx), and [Multimodal](./multimodal/index.mdx) pages.
 
 | Release | Published | New or Expanded Model Support | Key Features |
 |---------|-----------|-------------------------------|--------------|
@@ -105,4 +105,4 @@ This is a practical starting set rather than an exhaustive compatibility list. N
 
 ## Having Issues?
 
-If a model from the Hugging Face Hub does not work as expected, see [Troubleshooting](/model-coverage/troubleshooting) for common issues and solutions.
+If a model from the Hugging Face Hub does not work as expected, see [Troubleshooting](./troubleshooting.mdx) for common issues and solutions.

@@ -41,7 +41,7 @@
 
 ## Try with NeMo AutoModel
 
-**1. Clone and install from source** ([full instructions](/get-started/installation)):
+**1. Clone and install from source** ([full instructions](../../../guides/installation.mdx)):
 
 ```bash
 git clone https://github.com/NVIDIA-NeMo/Automodel.git

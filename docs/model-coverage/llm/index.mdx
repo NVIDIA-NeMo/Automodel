@@ -16,13 +16,13 @@ cd Automodel
 uv sync --locked --all-groups --all-extras
 ```
 
-For other installation options (such as uv), refer to the [NeMo AutoModel Installation Guide](/get-started/installation).
+For other installation options (such as uv), refer to the [NeMo AutoModel Installation Guide](../../guides/installation.mdx).
 
 ## Supported Models
 
-NeMo AutoModel supports the [AutoModelForCausalLM](https://huggingface.co/transformers/v3.5.1/model_doc/auto.html#automodelforcausallm) in the [Text Generation](https://huggingface.co/models?pipeline_tag=text-generation&sort=trending) category. During preprocessing, it uses `transformers.AutoTokenizer`, which is sufficient for most LLM cases. If your model requires custom text handling, override the tokenizer in your recipe YAML or provide a custom dataset `_target_`. Refer to [LLM datasets](/datasets/text-dataset) and [dataset overview](/datasets/overview).
+NeMo AutoModel supports the [AutoModelForCausalLM](https://huggingface.co/transformers/v3.5.1/model_doc/auto.html#automodelforcausallm) in the [Text Generation](https://huggingface.co/models?pipeline_tag=text-generation&sort=trending) category. During preprocessing, it uses `transformers.AutoTokenizer`, which is sufficient for most LLM cases. If your model requires custom text handling, override the tokenizer in your recipe YAML or provide a custom dataset `_target_`. Refer to [LLM datasets](../../guides/llm/dataset.mdx) and [dataset overview](../../guides/dataset-overview.mdx).
 
-This table combines recipe-backed checkpoints with documented model families. Dates show when the current checkpoint first appeared in a recipe, or when a documentation-only family page was added. See the [combined model support log](/model-coverage/release-log) for recipe-backed checkpoints of every model type.
+This table combines recipe-backed checkpoints with documented model families. Dates show when the current checkpoint first appeared in a recipe, or when a documentation-only family page was added. See the [combined model support log](../latest-models.mdx) for recipe-backed checkpoints of every model type.
 
 {/* BEGIN GENERATED MODEL SUPPORT LOG */}
 {/* END GENERATED MODEL SUPPORT LOG */}
@@ -34,9 +34,9 @@ The models listed above can be fine-tuned using NeMo AutoModel. NeMo AutoModel s
 1. **Parameter-Efficient Fine-Tuning (PEFT)**: Updates only a small subset of parameters (typically less than 1%) using techniques such as Low-Rank Adaptation (LoRA).
 2. **Supervised Fine-Tuning (SFT)**: Updates all or most model parameters for deeper adaptation.
 
-See the [Fine-Tuning Guide](/recipes-e2e-examples/sft-peft) to learn how to apply both methods to your data.
+See the [Fine-Tuning Guide](../../guides/llm/finetune.mdx) to learn how to apply both methods to your data.
 
 <Tip>
-In these guides, the `SQuAD v1.1` dataset is used for demonstration purposes, but you can use custom data. Update the recipe YAML `dataset` and `validation_dataset` sections accordingly. Refer to [LLM Datasets](/datasets/text-dataset) and [Dataset Overview](/datasets/overview).
+In these guides, the `SQuAD v1.1` dataset is used for demonstration purposes, but you can use custom data. Update the recipe YAML `dataset` and `validation_dataset` sections accordingly. Refer to [LLM Datasets](../../guides/llm/dataset.mdx) and [Dataset Overview](../../guides/dataset-overview.mdx).
 
 </Tip>

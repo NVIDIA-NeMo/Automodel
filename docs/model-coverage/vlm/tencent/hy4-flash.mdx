@@ -8,10 +8,10 @@ slug: model-coverage/vision-language-models/tencent/Hy4-flash
 
 ## Fine-Tune Hy4-flash
 
-Follow the [installation instructions](/get-started/installation), then review the checked-in recipes and
+Follow the [installation instructions](../../../guides/installation.mdx), then review the checked-in recipes and
 their declared topology below before choosing a local or cluster launcher.
 
-Use the [Slurm launcher guide](/job-launchers/slurm-cluster) for the multi-node runs.
+Use the [Slurm launcher guide](../../../launcher/slurm.mdx) for the multi-node runs.
 
 ## Choose a Workflow
 
@@ -19,7 +19,7 @@ Use the [Slurm launcher guide](/job-launchers/slurm-cluster) for the multi-node 
 | --- | --- |
 | Full fine-tuning on MedPix-VQA | Use [hy4_flash_medpix_4k_ep64.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/hy_v4_flash/hy4_flash_medpix_4k_ep64.yaml). |
 | LoRA fine-tuning on MedPix-VQA | Use [hy4_flash_medpix_4k_ep16_lora.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/hy_v4_flash/hy4_flash_medpix_4k_ep16_lora.yaml). |
-| Text fine-tuning on long packed sequences | See the [language model card](/model-coverage/large-language-models/tencent/Hy4-flash). |
+| Text fine-tuning on long packed sequences | See the [language model card](../../llm/tencent/hy4-flash.mdx). |
 
 ### Configuration
 
@@ -43,7 +43,7 @@ is rejected with an error: training on reasoning traces is not supported.
 ## Launch Requirements
 
 The multi-node launch requirements (`NCCL_PXN_DISABLE=1`, JIT cache placement, and the compiled cores) are on
-the [language model card](/model-coverage/large-language-models/tencent/Hy4-flash#launch-requirements).
+the [language model card](../../llm/tencent/hy4-flash.mdx#launch-requirements).
 
 ## Model Reference
 
@@ -64,4 +64,4 @@ the [language model card](/model-coverage/large-language-models/tencent/Hy4-flas
 
 ## Related Resources
 
-- [Vision-language model fine-tuning guide](/recipes-e2e-examples/gemma-3-3n)
+- [Vision-language model fine-tuning guide](../../../guides/omni/gemma3-3n.mdx)

@@ -68,8 +68,8 @@ EP overlaps the data/context mesh: EP64 / PP2 / CP64 uses 128 GPUs, not
 
 ## Prepare the Checkpoint and Data
 
-Follow the [installation instructions](/get-started/installation) and the
-[Slurm cluster guide](/job-launchers/slurm-cluster). The measured environment
+Follow the [installation instructions](../../../guides/installation.mdx) and the
+[Slurm cluster guide](../../../launcher/slurm.mdx). The measured environment
 requires HybridEP, Transformer Engine for Tulu attention and FusedAdam, and
 Cut Cross-Entropy for the fused loss.
 
@@ -270,5 +270,5 @@ does not replace those checks. The architecture and protocol reference is
 SGLang revision `bd598c4f927288ea5c2bb9e84359f51d9c0b5aaf` (Apache-2.0);
 full-model serving-logit parity remains unresolved.
 
-See the [LLM fine-tuning guide](/recipes-e2e-examples/sft-peft) for shared
+See the [LLM fine-tuning guide](../../../guides/llm/finetune.mdx) for shared
 training options.

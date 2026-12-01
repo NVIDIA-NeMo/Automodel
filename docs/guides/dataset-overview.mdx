@@ -5,9 +5,9 @@ position: 1
 ---
 This page summarizes the datasets supported in NeMo AutoModel for LLM, VLM, and retrieval training and shows how to plug in your own datasets using Python functions or the YAML `_target_` mechanism.
 
-- Refer to [LLM datasets](/datasets/text-dataset), [VLM datasets](/datasets/multi-modal-dataset), [Retrieval dataset](/datasets/retrieval-dataset), and [Retrieval fine-tuning](/recipes-e2e-examples/retrieval-finetune) for deeper, task-specific guides.
+- Refer to [LLM datasets](./llm/dataset.mdx), [VLM datasets](./vlm/dataset.mdx), [Retrieval dataset](./llm/retrieval-dataset.mdx), and [Retrieval fine-tuning](./llm/retrieval-finetune.mdx) for deeper, task-specific guides.
 
-- Use [Zephon](/datasets/zephon) for streaming sources, token-aware mixing, online tokenization, prepacked text and resumable data loading.
+- Use [Zephon](./zephon.mdx) for streaming sources, token-aware mixing, online tokenization, prepacked text and resumable data loading.
 
 - If a dataset you need is missing, open a [GitHub issue](https://github.com/NVIDIA-NeMo/Automodel/issues) with a short description and an example schema so the team can prioritize support.
 
@@ -73,7 +73,7 @@ dataset:
   answer_only_loss_mask: true
   use_hf_chat_template: true
 ```
-See the detailed guide, [Column-Mapped Text Instruction Dataset](/datasets/columnmapped-dataset), for more information.
+See the detailed guide, [Column-Mapped Text Instruction Dataset](./llm/column-mapped-text-instruction-dataset.mdx), for more information.
 
 ### ChatDataset (Multi-Turn Conversations and Tool Calling)
 - Class: `nemo_automodel.components.datasets.llm.ChatDataset`
@@ -234,7 +234,7 @@ dataset:
   ]
 }
 ```
-See the [Function Calling guide](/recipes-e2e-examples/function-calling) for an end-to-end example with FunctionGemma.
+See the [Function Calling guide](./llm/toolcalling.mdx) for an end-to-end example with FunctionGemma.
 For a small reasoning-style chat SFT starting point, see [qwen2_5_0p5b_instruct_fineproofs_chat.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/qwen/qwen2_5_0p5b_instruct_fineproofs_chat.yaml).
 
 ### Retrieval Fine-Tuning
@@ -267,8 +267,8 @@ dataloader:
     p_max_len: 512
   shuffle: true
 ```
-Refer to [Retrieval dataset](/datasets/retrieval-dataset) for more information. For the end-to-end
-workflow, refer to [Retrieval fine-tuning](/recipes-e2e-examples/retrieval-finetune).
+Refer to [Retrieval dataset](./llm/retrieval-dataset.mdx) for more information. For the end-to-end
+workflow, refer to [Retrieval fine-tuning](./llm/retrieval-finetune.mdx).
 
 ### NanoGPT Binary Shards (Pretraining)
 - Class: `nemo_automodel.components.datasets.llm.nanogpt_dataset.NanogptDataset`
@@ -297,7 +297,7 @@ dataset:
   split: "0.99, 0.01, 0.00"  # train, validation, test
   splits_to_build: "train"
 ```
-See the detailed [pretraining guide](/recipes-e2e-examples/pretraining), which uses MegatronPretraining data.
+See the detailed [pretraining guide](./llm/pretraining.mdx), which uses MegatronPretraining data.
 
 ## Streaming Datasets
 
@@ -515,7 +515,7 @@ dataloader:
 ```
 Answer-only loss masking is built into the supported VLM collators. They derive assistant regions from the processor's chat template with `build_labels_from_template`; `start_of_response_token` is not a collate argument.
 
-See [Gemma-3n](/recipes-e2e-examples/gemma-3-3n) and [VLM dataset](/datasets/multi-modal-dataset) for end-to-end examples.
+See [Gemma-3n](./omni/gemma3-3n.mdx) and [VLM dataset](./vlm/dataset.mdx) for end-to-end examples.
 
 ---
 
@@ -547,7 +547,7 @@ data:
     num_workers: 0
 ```
 
-See the [Diffusion Dataset Preparation](/datasets/diffusion-dataset) guide for full preprocessing instructions and configuration details.
+See the [Diffusion Dataset Preparation](./diffusion/dataset.mdx) guide for full preprocessing instructions and configuration details.
 
 ---
 
@@ -585,7 +585,7 @@ dataset:
 ```
 Here, `build_my_dataset` returns either a `datasets.Dataset` or a list or iterator of conversation dicts (for VLM).
 
-Loading the file runs its code, so NeMo AutoModel loads a file from outside the installed package only after you opt in. Launch with `NEMO_ENABLE_USER_MODULES=1 automodel my_config.yaml`. For details, refer to [Target Resolution and Code Execution](/get-started/configuration#target-resolution-and-code-execution).
+Loading the file runs its code, so NeMo AutoModel loads a file from outside the installed package only after you opt in. Launch with `NEMO_ENABLE_USER_MODULES=1 automodel my_config.yaml`. For details, refer to [Target Resolution and Code Execution](./configuration.mdx#target-resolution-and-code-execution).
 
 ### Use ColumnMappedTextInstructionDataset for Most Instruction Datasets (LLM)
 - Ideal when your data has columns like `instruction`, `input`, or `output` but with arbitrary names

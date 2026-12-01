@@ -9,7 +9,7 @@ StepFun's Mixture-of-Experts (MoE) model with alternating sliding-window
 attention (SWA) and learned region-selected attention (CSA). NeMo AutoModel
 implements its language backbone as `Step5ForCausalLM`. The multimodal
 checkpoint also contains a perception encoder; see the
-[vision-language coverage](/model-coverage/vision-language-models/stepfun-ai/Step-5-Preview)
+[vision-language coverage](../../vlm/stepfun-ai/step-5-preview-bf16.mdx)
 for that path and its preprocessing requirements.
 
 ## Model Reference
@@ -58,7 +58,7 @@ automodel examples/llm_finetune/stepfun/step_5_preview_tulu3_sft.yaml --nproc-pe
 ```
 
 Use `--nproc-per-node 8` on H100 nodes, and the
-[Slurm launcher guide](/job-launchers/slurm-cluster) for multi-node allocations.
+[Slurm launcher guide](../../../launcher/slurm.mdx) for multi-node allocations.
 
 ## Attention and Precision
 
@@ -121,8 +121,8 @@ excluded from attention and loss.
 For CP comparisons, reuse one frozen packed dataset and the same logical
 global-batch order. Use the native recipe's globally shifted loss rather than
 passing local, unshifted labels directly to the CP model. See
-[distributed setup](/development/distributed-setup) and
-[pipeline parallelism](/development/pipeline-parallelism).
+[distributed setup](../../../guides/distributed-setup.mdx) and
+[pipeline parallelism](../../../guides/pipelining.mdx).
 
 ## Full-Depth H100 Benchmark
 
@@ -181,5 +181,5 @@ long-context validation.
 - [Step-5-Preview](https://huggingface.co/stepfun-ai/Step-5-Preview)
 - [Hugging Face checkpoint](https://huggingface.co/stepfun-ai/Step-5-Preview-BF16)
 - [Model implementation](https://github.com/NVIDIA-NeMo/Automodel/tree/main/nemo_automodel/components/models/step5)
-- [LLM fine-tuning guide](/recipes-e2e-examples/sft-peft)
-- [Vision-language coverage](/model-coverage/vision-language-models/stepfun-ai/Step-5-Preview)
+- [LLM fine-tuning guide](../../../guides/llm/finetune.mdx)
+- [Vision-language coverage](../../vlm/stepfun-ai/step-5-preview-bf16.mdx)

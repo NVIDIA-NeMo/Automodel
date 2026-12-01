@@ -6,7 +6,7 @@ slug: model-coverage/dllm/google/diffusiongemma-26B-A4B-it
 
 [DiffusionGemma](https://huggingface.co/google) is a block-diffusion language model from Google. Instead of generating tokens left-to-right, it denoises a fixed-length canvas of tokens in parallel: a causal encoder reads the prompt and a bidirectional decoder iteratively refines the response canvas. The released checkpoint is a Mixture-of-Experts model with 26B total parameters and ~4B active per token.
 
-Set up NeMo AutoModel with the [latest container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-automodel) or follow the [installation instructions](/get-started/installation).
+Set up NeMo AutoModel with the [latest container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-automodel) or follow the [installation instructions](../../../guides/installation.mdx).
 
 ## Fine-Tune diffusiongemma-26B-A4B-it
 
@@ -24,7 +24,7 @@ uv run python examples/dllm_sft/prep_gsm8k.py
 
 <Note>
 
-This recipe was validated with **Expert Parallelism (EP=8)** on a single 8xH100 node. See the [Launcher Guide](/job-launchers/slurm-cluster) for multi-node setup.
+This recipe was validated with **Expert Parallelism (EP=8)** on a single 8xH100 node. See the [Launcher Guide](../../../launcher/slurm.mdx) for multi-node setup.
 
 </Note>
 
@@ -66,4 +66,4 @@ uv run automodel examples/dllm_sft/diffusion_gemma_lora.yaml --nproc-per-node 8
 
 ## Related Resources
 
-- [DiffusionGemma Fine-Tuning Guide](/recipes-e2e-examples/diffusiongemma)
+- [DiffusionGemma Fine-Tuning Guide](../../../guides/dllm/diffusiongemma.mdx)

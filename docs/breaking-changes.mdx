@@ -42,7 +42,7 @@ NEMO_ENABLE_USER_MODULES=1 automodel my_config.yaml
 From Python, call `set_enable_user_modules(True)` from `nemo_automodel.components.config.loader` before loading the
 configuration. Without the opt-in, loading the configuration raises `ImportError` and the file does not run. A
 private or dunder symbol (a name that starts with `_` or contains `__`) is now rejected before the file runs. See
-[YAML Configuration](/get-started/configuration#target-resolution-and-code-execution) for details.
+[YAML Configuration](./guides/configuration.mdx#target-resolution-and-code-execution) for details.
 
 ## 0.5.0
 
@@ -63,7 +63,7 @@ distributed:
 
 `per_layer` requires every rank in the FSDP group to execute or skip the frozen multimodal units the same number of
 times and in the same order on every microbatch. Use `replicate` instead to avoid those collectives while keeping a
-full copy of the frozen parameters on every rank. See [YAML Configuration](/development/configuration) for all three
+full copy of the frozen parameters on every rank. See [YAML Configuration](./guides/configuration.mdx#frozen-multimodal-fsdp-policy) for all three
 policies and the `wrap_outer_model` constraint.
 
 ### FSDP2 Default `reduce_dtype` Is Now `float32`
@@ -82,7 +82,7 @@ distributed:
     output_dtype: bfloat16
 ```
 
-See the [mixed-precision training guide](/development/mixed-precision-training) for how FSDP2 reduction dtype interacts with model storage dtype and optimizer state.
+See the [mixed-precision training guide](./guides/mixed-precision-training.mdx) for how FSDP2 reduction dtype interacts with model storage dtype and optimizer state.
 
 ## 0.4.0 · 26.04
 
@@ -193,7 +193,7 @@ Two consequences when upgrading:
 - `[vlm]` alone no longer trains Qwen2.5-VL, Qwen3-Omni, or Mistral VLMs. Add `vlm-media`.
 - `[all]` no longer includes the media extras. Add them with `uv pip install "nemo-automodel[media]"` in the activated environment.
 
-See the [Installation Guide](/get-started/installation#media-extras-video--image-decode) for details.
+See the [Installation Guide](./guides/installation.mdx#media-extras-video--image-decode) for details.
 
 ### CLI Module Lives Inside the Package
 

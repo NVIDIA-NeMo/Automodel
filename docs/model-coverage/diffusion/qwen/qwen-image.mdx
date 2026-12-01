@@ -25,7 +25,7 @@ slug: model-coverage/diffusion/qwen/Qwen-Image
 
 Qwen-Image-Edit-2511 training uses cached target latents, cached context latents, and cached Qwen2.5-VL prompt conditioning. Raw-image online encoding, older Qwen image-edit checkpoints, and multi-node tuning are outside the validated recipe scope. Image-edit inference is supported by the generic generation script.
 
-For the single-GPU LoRA workflow, including its 256p cache, checkpoint restore, and adapter generation commands, see [Qwen-Image-Edit-2511](/model-coverage/diffusion/qwen/Qwen-Image-Edit-2511). The preparation and training commands below describe the full-parameter workflow.
+For the single-GPU LoRA workflow, including its 256p cache, checkpoint restore, and adapter generation commands, see [Qwen-Image-Edit-2511](./qwen-image-edit-2511.mdx). The preparation and training commands below describe the full-parameter workflow.
 
 ## Recipes
 
@@ -205,7 +205,7 @@ uv run python examples/diffusion/generate/generate.py \
   --inference.prompts '["Add mountains in the background"]'
 ```
 
-For this full-parameter workflow, the checkpoint directory must contain the consolidated Diffusers-compatible safetensors written by training with `checkpoint.save_consolidated: final`. Omit `--model.checkpoint` to run with the base `Qwen/Qwen-Image-Edit-2511` weights. For LoRA, use `--model.lora_weights` with the checkpoint's `model/` subdirectory as shown in the [LoRA guide](/model-coverage/diffusion/qwen/Qwen-Image-Edit-2511).
+For this full-parameter workflow, the checkpoint directory must contain the consolidated Diffusers-compatible safetensors written by training with `checkpoint.save_consolidated: final`. Omit `--model.checkpoint` to run with the base `Qwen/Qwen-Image-Edit-2511` weights. For LoRA, use `--model.lora_weights` with the checkpoint's `model/` subdirectory as shown in the [LoRA guide](./qwen-image-edit-2511.mdx).
 
 ## Install
 
@@ -215,4 +215,4 @@ From a source checkout, install the diffusion media dependencies:
 uv sync --locked --all-groups --extra all --extra diffusion-media
 ```
 
-See the [Installation Guide](/get-started/installation) and [Diffusion Training and Fine-Tuning Guide](/recipes-e2e-examples/diffusion-fine-tuning).
+See the [Installation Guide](../../../guides/installation.mdx) and [Diffusion Training and Fine-Tuning Guide](../../../guides/diffusion/finetune.mdx).

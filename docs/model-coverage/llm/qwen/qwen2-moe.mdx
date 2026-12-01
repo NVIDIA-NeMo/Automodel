@@ -6,7 +6,7 @@ slug: model-coverage/large-language-models/qwen/Qwen1.5-MoE-A2.7B
 
 [Qwen1.5-MoE](https://qwenlm.github.io/) is a Mixture-of-Experts variant from Alibaba Cloud that activates only a fraction of parameters per token, enabling efficient training and inference at scale.
 
-Set up NeMo AutoModel with the [latest container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-automodel) or follow the [installation instructions](/get-started/installation).
+Set up NeMo AutoModel with the [latest container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-automodel) or follow the [installation instructions](../../../guides/installation.mdx).
 
 ## Fine-Tune Qwen1.5-MoE-A2.7B
 
@@ -42,5 +42,5 @@ uv run automodel --nproc-per-node=8 examples/llm_finetune/qwen/qwen1_5_moe_a2_7b
 
 ## Related Resources
 
-- [LLM Fine-Tuning Guide](/recipes-e2e-examples/sft-peft)
-- [Large MoE Fine-Tuning Guide](/recipes-e2e-examples/large-moe-fine-tuning)
+- [LLM Fine-Tuning Guide](../../../guides/llm/finetune.mdx)
+- [Large MoE Fine-Tuning Guide](../../../guides/llm/large-moe-finetune.mdx)

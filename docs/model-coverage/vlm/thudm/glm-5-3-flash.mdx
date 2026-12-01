@@ -127,7 +127,7 @@ uv run automodel --nproc-per-node=8 examples/vlm_finetune/glm5_next/glm5_3_flash
 ```
 
 <Note>
-Use the [Slurm Launcher Guide](/job-launchers/slurm-cluster) to configure the
+Use the [Slurm Launcher Guide](../../../launcher/slurm.mdx) to configure the
 multi-node launch. If FlashMLA or cuDNN Frontend is unavailable, change
 `model.backend.attn` to `sdpa`; KDA still requires the FLA dependency.
 

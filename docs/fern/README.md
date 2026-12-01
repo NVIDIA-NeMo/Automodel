@@ -139,14 +139,16 @@ Standard Fern components are also available — `<Note>`, `<Tip>`, `<Info>`, `<W
 
 ### Internal Links
 
-Use **version-agnostic paths** (no `/latest/`, `/v0.4/`, or `/nightly/` prefix):
+Link another page by the relative path to its source file, including the `.mdx` extension. From `docs/guides/llm/finetune.mdx`:
 
 ```mdx
-[Install NeMo AutoModel](/get-started/installation)
-[LLM model list](/model-coverage/large-language-models/overview)
+[Install NeMo AutoModel](../installation.mdx)
+[Model coverage release log](../../model-coverage/overview.mdx#release-log)
 ```
 
-The same MDX backs every version slug — a hard-coded prefix would jump readers across versions. Page slugs come from explicit `slug:` overrides in the version YAML, not from the (often verbose) display title — so `Install NeMo AutoModel` is at `/get-started/installation`, not `/get-started/install-nemo-automodel`.
+GitHub follows the path to the source file, and Fern rewrites a link that ends in `.md` or `.mdx` to the page's published URL when it builds the site, so the link works in both places. Published URLs still come from explicit `slug:` overrides in the version YAML or the page frontmatter, not from file names, so `Install NeMo AutoModel` stays at `/get-started/installation`. Link only pages in nightly navigation, because Fern cannot rewrite a link to any other file, and update links to a file when you move it.
+
+Site paths such as `/get-started/installation` work only on the site, so `check_docs.py` rejects them. The exception is Fern's generated `llms.txt` indexes, such as `/model-coverage/llms.txt`, which have no source file.
 
 ### Cross-Repo References (YAML Configs, Source Files)
 

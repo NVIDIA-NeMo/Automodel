@@ -9,7 +9,7 @@ The Hugging Face configuration declares the `Gemma4UnifiedForConditionalGenerati
 
 ## Fine-Tune Gemma-4-12B
 
-Follow the [installation instructions](/get-started/installation), then run the recipe from the repository root:
+Follow the [installation instructions](../../../guides/installation.mdx), then run the recipe from the repository root:
 
 ```bash
 automodel examples/llm_finetune/gemma/gemma_4_12b_hellaswag.yaml --nproc-per-node 8
@@ -60,7 +60,7 @@ without CP.
 | Train on long sequences with context parallelism | Use the [CP recipe configuration](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/gemma/gemma_4_12b_tulu3_cp2.yaml). |
 | Train on 64K-token sequences on one node | Use the [64K CP recipe configuration](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/gemma/gemma_4_12b_tulu3_cp8_64k.yaml). |
 | Train on 128K-token sequences on two nodes | Use the [128K CP recipe configuration](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/gemma/gemma_4_12b_tulu3_cp16_128k.yaml). |
-| Prepare your environment | Follow the [installation instructions](/get-started/installation). |
+| Prepare your environment | Follow the [installation instructions](../../../guides/installation.mdx). |
 
 ### Configuration
 
@@ -87,4 +87,4 @@ without CP.
 
 ## Related Resources
 
-- [LLM fine-tuning guide](/recipes-e2e-examples/sft-peft)
+- [LLM fine-tuning guide](../../../guides/llm/finetune.mdx)

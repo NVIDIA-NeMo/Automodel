@@ -9,7 +9,7 @@ omnimodal reasoning model. It pairs a NemotronH (hybrid Mamba-2 + Attention) MoE
 language backbone with a RADIO v2.5-H vision encoder and a Parakeet (FastConformer)
 sound encoder, supporting interleaved text, image, and audio inputs.
 
-Set up NeMo AutoModel with the [latest container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-automodel) or follow the [installation instructions](/get-started/installation).
+Set up NeMo AutoModel with the [latest container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-automodel) or follow the [installation instructions](../../../guides/installation.mdx).
 
 ## Fine-Tune Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16
 
@@ -21,7 +21,7 @@ uv run automodel examples/vlm_finetune/nemotron_omni/nemotron_omni_cord_v2.yaml 
 
 For a full walkthrough - dataset preparation, SFT vs. LoRA configs, and
 post-training inference - see the
-[Nemotron-Omni guide](/recipes-e2e-examples/nemotron-omni).
+[Nemotron-Omni guide](../../../guides/vlm/nemotron-omni.mdx).
 
 ## Choose a Workflow
 
@@ -47,4 +47,4 @@ post-training inference - see the
 
 ## Related Resources
 
-- [VLM Fine-Tuning Guide](/recipes-e2e-examples/gemma-3-3n)
+- [VLM Fine-Tuning Guide](../../../guides/omni/gemma3-3n.mdx)

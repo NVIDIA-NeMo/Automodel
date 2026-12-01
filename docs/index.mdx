@@ -21,39 +21,39 @@ PyTorch-native training that scales from 1 GPU to thousands with a single config
 ## Documentation Map
 
 - [Get Started](/get-started/llms.txt): installation, configuration, Hugging Face compatibility, and repository structure.
-- [Training Recipes](/recipes-e2e-examples/overview): reusable training workflows and example configurations.
-- [Tutorials](/tutorials/overview): walkthroughs for specific models and tasks.
+- [Training Recipes](./guides/overview.mdx): reusable training workflows and example configurations.
+- [Tutorials](./guides/tutorials.mdx): walkthroughs for specific models and tasks.
 - [Model Coverage](/model-coverage/llms.txt): supported architectures, model pages, and the model support log.
 - [Development](/development/llms.txt): parallelism, precision, checkpointing, and performance features.
 - [API Reference](/reference/llms.txt): generated Python API documentation.
 
 </llms-only>
 
-<Button small outlined href="/get-started/hf-compatibility">🤗 HF Compatible</Button>
-<Button small outlined href="/performance/performance-summary">🚀 Performance</Button>
-<Button small outlined href="/get-started/key-features">📐 Scalability</Button>
-<Button small outlined href="/recipes-e2e-examples/sft-peft">🎯 SFT and PEFT</Button>
-<Button small outlined href="/recipes-e2e-examples/diffusion-fine-tuning">🎨 Diffusion</Button>
-<Button small outlined href="/recipes-e2e-examples/gemma-4">👁️ VLM</Button>
-<Button small outlined href="/recipes-e2e-examples/gemma-3-3n">🌐 Omni</Button>
-<Button small outlined href="/recipes-e2e-examples/dllm-fine-tuning">🌊 dLLM</Button>
-<Button small outlined href="/recipes-e2e-examples/qwen3-omni-asr">🔊 Audio</Button>
-<Button small outlined href="/recipes-e2e-examples/eagle-speculative-decoding">⚡ Speculative</Button>
+<Button small outlined href="./guides/huggingface-api-compatibility.mdx">🤗 HF Compatible</Button>
+<Button small outlined href="./performance-summary.mdx">🚀 Performance</Button>
+<Button small outlined href="./about/key-features.mdx">📐 Scalability</Button>
+<Button small outlined href="./guides/llm/finetune.mdx">🎯 SFT and PEFT</Button>
+<Button small outlined href="./guides/diffusion/finetune.mdx">🎨 Diffusion</Button>
+<Button small outlined href="./guides/vlm/gemma4.mdx">👁️ VLM</Button>
+<Button small outlined href="./guides/omni/gemma3-3n.mdx">🌐 Omni</Button>
+<Button small outlined href="./guides/dllm/finetune.mdx">🌊 dLLM</Button>
+<Button small outlined href="./guides/audio/qwen3-omni-asr.mdx">🔊 Audio</Button>
+<Button small outlined href="./guides/speculative/eagle.mdx">⚡ Speculative</Button>
 
 <Cards>
-<Card title="About" href="/get-started/about">
+<Card title="About" href="./about/index.mdx">
 Overview of NeMo AutoModel and its capabilities.
 </Card>
 
-<Card title="Key Features" href="/get-started/key-features">
+<Card title="Key Features" href="./about/key-features.mdx">
 Supported workflows, parallelism, recipes, and benchmarks.
 </Card>
 
-<Card title="🤗 HF Integration" href="/get-started/hf-compatibility">
+<Card title="🤗 HF Integration" href="./guides/huggingface-api-compatibility.mdx">
 A `transformers`-compatible library with accelerated model implementations.
 </Card>
 
-<Card title="Model Coverage" href="/model-coverage/overview">
+<Card title="Model Coverage" href="./model-coverage/overview.mdx">
 Built on `transformers` for day-0 model support and OOTB compatibility.
 </Card>
 
@@ -73,13 +73,13 @@ docker run --gpus all -it --rm --shm-size=8g \
 
 This 10-step example fine-tunes [Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B) on HellaSwag using two GPUs. The model and dataset are public; no Hugging Face token is required. Checkpoints are enabled and saved to the mounted `checkpoints` directory.
 
-See the [installation guide](/get-started/installation) for Docker prerequisites, source builds, and multi-node setup.
-See the [configuration guide](/get-started/configuration) for YAML recipes and CLI overrides.
-Launch on a [local workstation](/job-launchers/local-workstation) or [Slurm cluster](/job-launchers/slurm-cluster).
+See the [installation guide](./guides/installation.mdx) for Docker prerequisites, source builds, and multi-node setup.
+See the [configuration guide](./guides/configuration.mdx) for YAML recipes and CLI overrides.
+Launch on a [local workstation](./launcher/local-workstation.mdx) or [Slurm cluster](./launcher/slurm.mdx).
 
 ## 10 Most Recently Supported Models
 
-This short excerpt highlights the 10 newest additions. Pick a model below to start fine-tuning, or see the [full model support log](/model-coverage/release-log) for the complete history.
+This short excerpt highlights the 10 newest additions. Pick a model below to start fine-tuning, or see the [full model support log](./model-coverage/latest-models.mdx) for the complete history.
 
 {/* BEGIN GENERATED LATEST MODEL SUPPORT */}
 {/* END GENERATED LATEST MODEL SUPPORT */}
@@ -90,27 +90,27 @@ Find the right guide for your task: fine-tuning, pretraining, distillation, diff
 
 | I want to...                | Choose this when...                                                                 | Input Data                                        | Model     | Guide                                                     |
 | --------------------------- | ----------------------------------------------------------------------------------- | ------------------------------------------------- | --------- | --------------------------------------------------------- |
-| **SFT (full fine-tune)**    | You need maximum accuracy and have the GPU budget to update all weights             | Instruction / chat dataset                        | LLM       | [Start fine-tuning](/recipes-e2e-examples/sft-peft)               |
-| **PEFT (LoRA)**             | You want to fine-tune on limited GPU memory; updates &lt;1% of parameters             | Instruction / chat dataset                        | LLM       | [Start LoRA](/recipes-e2e-examples/sft-peft)        |
-| **Tool / function calling** | Your model needs to call APIs or tools with structured arguments                    | Function-calling dataset (queries + tool schemas) | LLM       | [Add tool calling](/recipes-e2e-examples/function-calling)             |
-| **Fine-tune VLM**           | Your task involves both images and text (e.g., visual QA, captioning)               | Image + text dataset                              | VLM       | [Fine-tune VLM](/recipes-e2e-examples/gemma-3-3n)                 |
-| **Fine-tune NVIDIA Nemotron 3.5 Super VL** | Adapt the 120B-A12B model with full SFT or LoRA, or train on 256K text packs | CORD-v2 images + text; Tulu-3 text | VLM (MoE) | [CORD-v2 SFT and PEFT](/recipes-e2e-examples/nemotron-3-5-super-vl), [256K GB200 recipe](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/nemotron_3_5_super_vl/nemotron_3_5_super_vl_tulu3_packed_256k_cp8_ep16_gb200.yaml) |
-| **Fine-tune Gemma 4**       | You want to fine-tune Gemma 4 for structured extraction from images (e.g., receipts) | Image + text dataset                              | VLM       | [Fine-tune Gemma 4](/recipes-e2e-examples/gemma-4)                 |
-| **Fine-tune dLLM**          | You want to fine-tune a diffusion language model (e.g., LLaDA) using masked denoising | Instruction / chat dataset                        | dLLM      | [Fine-tune dLLM](/recipes-e2e-examples/dllm-fine-tuning)                 |
-| **Fine-tune Diffusion**     | You want to fine-tune a diffusion model for image or video generation               | Video / Image dataset                             | Diffusion | [Fine-tune Diffusion](/recipes-e2e-examples/diffusion-fine-tuning)       |
-| **Fine-tune VLM-MoE**       | You need large-scale vision-language training with sparse MoE efficiency            | Image + text dataset                              | VLM (MoE) | [Fine-tune VLM-MoE](/recipes-e2e-examples/qwen3-5-vl)                |
-| **Fine-tune agentic VLM-MoE** | You need image/video context for agentic developer workflows                       | Image / video + text dataset                      | VLM (MoE) | [Fine-tune Step-3.7-Flash](/recipes-e2e-examples/step-3-7)        |
-| **Fine-tune Audio ASR**     | Adapt Qwen3-Omni for speech recognition on HF audio datasets                        | Audio + transcript dataset                        | Qwen3-Omni | [Fine-tune Qwen3-Omni ASR](/recipes-e2e-examples/qwen3-omni-asr) |
-| **Embedding fine-tune**     | You want to improve text similarity for search, retrieval, or RAG         | Text pairs / retrieval corpus                     | LLM       | [Train a bi-encoder or cross-encoder](/recipes-e2e-examples/retrieval-finetune), [Nemotron end-to-end text bi-encoder recipe](https://github.com/NVIDIA-NeMo/Nemotron/tree/main/docs/nemotron/embed) |
-| **Fine-tune a large MoE**   | You are adapting a large sparse MoE model (DeepSeek-V3, GLM-5, etc.) to your domain | Text dataset (e.g., HellaSwag)                    | LLM (MoE) | [Fine-tune MoE](/recipes-e2e-examples/large-moe-fine-tuning)         |
-| **Fine-tune DeepSeek-V4 Flash** | You want to fine-tune the DeepSeek-V4 Flash hybrid-attention MoE (SWA / CSA / HCA + hash-routing) | Text dataset (e.g., HellaSwag)                    | LLM (MoE) | [Fine-tune DeepSeek-V4 Flash](/recipes-e2e-examples/deepseek-v4-flash)   |
-| **Fine-tune Hy3-preview**       | You want to fine-tune Tencent's 295B MoE with sigmoid routing and per-head QK RMSNorm              | Text dataset (e.g., HellaSwag)                    | LLM (MoE) | [Fine-tune Hy3-preview](/recipes-e2e-examples/hy3-preview)                |
-| **Fine-tune Nemotron-3 Ultra** | You want to fine-tune NVIDIA's 550B-A55B hybrid Mamba-2 / LatentMoE model with MTP                 | Text dataset (e.g., HellaSwag)                    | LLM (MoE) | [Fine-tune Nemotron-3 Ultra](/recipes-e2e-examples/nemotron-3-ultra) |
-| **Sequence classification** | You need to classify text into categories (sentiment, topic, NLI)                   | Text + labels (e.g., GLUE MRPC)                   | LLM       | [Train classifier](/recipes-e2e-examples/sequence-classification) |
-| **QAT fine-tune**           | You want a quantized model that keeps accuracy for efficient deployment             | Text dataset                                      | LLM       | [Enable QAT](/recipes-e2e-examples/qat)       |
-| **Knowledge distillation**  | You want a smaller, faster model that retains most of the teacher's quality         | Instruction dataset + teacher model               | LLM       | [Distill a model](/recipes-e2e-examples/knowledge-distillation)   |
-| **Pretrain an LLM**         | You are building a base model from scratch on your own corpus                       | Large unlabeled text corpus (e.g., FineWeb-Edu)   | LLM       | [Start pretraining](/recipes-e2e-examples/pretraining)            |
-| **Pretrain (NanoGPT)**      | You want quick pretraining experiments on a single node                             | FineWeb / text corpus                             | LLM       | [Try NanoGPT](/recipes-e2e-examples/nanogpt-pretraining)          |
+| **SFT (full fine-tune)**    | You need maximum accuracy and have the GPU budget to update all weights             | Instruction / chat dataset                        | LLM       | [Start fine-tuning](./guides/llm/finetune.mdx)               |
+| **PEFT (LoRA)**             | You want to fine-tune on limited GPU memory; updates &lt;1% of parameters             | Instruction / chat dataset                        | LLM       | [Start LoRA](./guides/llm/finetune.mdx)        |
+| **Tool / function calling** | Your model needs to call APIs or tools with structured arguments                    | Function-calling dataset (queries + tool schemas) | LLM       | [Add tool calling](./guides/llm/toolcalling.mdx)             |
+| **Fine-tune VLM**           | Your task involves both images and text (e.g., visual QA, captioning)               | Image + text dataset                              | VLM       | [Fine-tune VLM](./guides/omni/gemma3-3n.mdx)                 |
+| **Fine-tune NVIDIA Nemotron 3.5 Super VL** | Adapt the 120B-A12B model with full SFT or LoRA, or train on 256K text packs | CORD-v2 images + text; Tulu-3 text | VLM (MoE) | [CORD-v2 SFT and PEFT](./guides/vlm/nemotron-3-5-super-vl.mdx), [256K GB200 recipe](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/nemotron_3_5_super_vl/nemotron_3_5_super_vl_tulu3_packed_256k_cp8_ep16_gb200.yaml) |
+| **Fine-tune Gemma 4**       | You want to fine-tune Gemma 4 for structured extraction from images (e.g., receipts) | Image + text dataset                              | VLM       | [Fine-tune Gemma 4](./guides/vlm/gemma4.mdx)                 |
+| **Fine-tune dLLM**          | You want to fine-tune a diffusion language model (e.g., LLaDA) using masked denoising | Instruction / chat dataset                        | dLLM      | [Fine-tune dLLM](./guides/dllm/finetune.mdx)                 |
+| **Fine-tune Diffusion**     | You want to fine-tune a diffusion model for image or video generation               | Video / Image dataset                             | Diffusion | [Fine-tune Diffusion](./guides/diffusion/finetune.mdx)       |
+| **Fine-tune VLM-MoE**       | You need large-scale vision-language training with sparse MoE efficiency            | Image + text dataset                              | VLM (MoE) | [Fine-tune VLM-MoE](./guides/vlm/qwen3-5.mdx)                |
+| **Fine-tune agentic VLM-MoE** | You need image/video context for agentic developer workflows                       | Image / video + text dataset                      | VLM (MoE) | [Fine-tune Step-3.7-Flash](./guides/vlm/step-3-7.mdx)        |
+| **Fine-tune Audio ASR**     | Adapt Qwen3-Omni for speech recognition on HF audio datasets                        | Audio + transcript dataset                        | Qwen3-Omni | [Fine-tune Qwen3-Omni ASR](./guides/audio/qwen3-omni-asr.mdx) |
+| **Embedding fine-tune**     | You want to improve text similarity for search, retrieval, or RAG         | Text pairs / retrieval corpus                     | LLM       | [Train a bi-encoder or cross-encoder](./guides/llm/retrieval-finetune.mdx), [Nemotron end-to-end text bi-encoder recipe](https://github.com/NVIDIA-NeMo/Nemotron/tree/main/docs/nemotron/embed) |
+| **Fine-tune a large MoE**   | You are adapting a large sparse MoE model (DeepSeek-V3, GLM-5, etc.) to your domain | Text dataset (e.g., HellaSwag)                    | LLM (MoE) | [Fine-tune MoE](./guides/llm/large-moe-finetune.mdx)         |
+| **Fine-tune DeepSeek-V4 Flash** | You want to fine-tune the DeepSeek-V4 Flash hybrid-attention MoE (SWA / CSA / HCA + hash-routing) | Text dataset (e.g., HellaSwag)                    | LLM (MoE) | [Fine-tune DeepSeek-V4 Flash](./guides/llm/dsv4-flash.mdx)   |
+| **Fine-tune Hy3-preview**       | You want to fine-tune Tencent's 295B MoE with sigmoid routing and per-head QK RMSNorm              | Text dataset (e.g., HellaSwag)                    | LLM (MoE) | [Fine-tune Hy3-preview](./guides/llm/hy3.mdx)                |
+| **Fine-tune Nemotron-3 Ultra** | You want to fine-tune NVIDIA's 550B-A55B hybrid Mamba-2 / LatentMoE model with MTP                 | Text dataset (e.g., HellaSwag)                    | LLM (MoE) | [Fine-tune Nemotron-3 Ultra](./guides/llm/nemotron-3-ultra.mdx) |
+| **Sequence classification** | You need to classify text into categories (sentiment, topic, NLI)                   | Text + labels (e.g., GLUE MRPC)                   | LLM       | [Train classifier](./guides/llm/sequence-classification.mdx) |
+| **QAT fine-tune**           | You want a quantized model that keeps accuracy for efficient deployment             | Text dataset                                      | LLM       | [Enable QAT](./guides/quantization-aware-training.mdx)       |
+| **Knowledge distillation**  | You want a smaller, faster model that retains most of the teacher's quality         | Instruction dataset + teacher model               | LLM       | [Distill a model](./guides/llm/knowledge-distillation.mdx)   |
+| **Pretrain an LLM**         | You are building a base model from scratch on your own corpus                       | Large unlabeled text corpus (e.g., FineWeb-Edu)   | LLM       | [Start pretraining](./guides/llm/pretraining.mdx)            |
+| **Pretrain (NanoGPT)**      | You want quick pretraining experiments on a single node                             | FineWeb / text corpus                             | LLM       | [Try NanoGPT](./guides/llm/nanogpt-pretraining.mdx)          |
 
 ## Performance
 
@@ -123,44 +123,44 @@ Recent BF16 full fine-tuning results on NVIDIA H100 80GB GPUs, using the workloa
 | [MiMo-V2.6-Flash-RL](https://github.com/NVIDIA-NeMo/Automodel/blob/b203f3f9f9f3140c660942a088ff36bbc3a5e856/examples/llm_finetune/mimo_v2_flash/mimo_v2_6_flash_rl_tulu3_packed4k_ep64_cp2_100steps.yaml) | 64 | Tulu-3 packed | 4096 | 640.80 |
 | [Nemotron-3.5-Lightning-30B-A3B-BF16](https://github.com/NVIDIA-NeMo/Automodel/blob/b203f3f9f9f3140c660942a088ff36bbc3a5e856/examples/llm_finetune/nemotron/nemotron_nano_v3_5_lightning_tulu3_packed_cp8_64k.yaml) | 8 | Tulu-3 packed | 8192 | 6,895.85 |
 
-Qwen3.8-27B freezes the vision encoder. See the [full benchmark results](/performance/performance-summary) for measurement settings, pinned recipes, and more models.
+Qwen3.8-27B freezes the vision encoder. See the [full benchmark results](./performance-summary.mdx) for measurement settings, pinned recipes, and more models.
 
 ## Advanced Topics
 
 Parallelism, precision, checkpointing strategies, and experiment tracking.
 
 <Cards>
-<Card title="Pipeline Parallelism" href="/development/pipeline-parallelism">
+<Card title="Pipeline Parallelism" href="./guides/pipelining.mdx">
 Torch-native pipelining composable with FSDP2 and DTensor.
 <Badge>3d-parallelism</Badge>
 </Card>
 
-<Card title="FP8 Training" href="/development/fp8-training">
+<Card title="FP8 Training" href="./guides/fp8-training.mdx">
 Mixed-precision FP8 training with torchao.
 <Badge>FP8</Badge> <Badge>mixed-precision</Badge>
 </Card>
 
-<Card title="Mixed-Precision Training" href="/development/mixed-precision-training">
+<Card title="Mixed-Precision Training" href="./guides/mixed-precision-training.mdx">
 FP32 master weights, BF16 compute, and the precision traps to avoid.
 <Badge>BF16</Badge> <Badge>mixed-precision</Badge>
 </Card>
 
-<Card title="Checkpointing" href="/development/checkpointing">
+<Card title="Checkpointing" href="./guides/checkpointing.mdx">
 Distributed checkpoints with SafeTensors output.
 <Badge>DCP</Badge> <Badge>safetensors</Badge>
 </Card>
 
-<Card title="Gradient Checkpointing" href="/development/gradient-checkpointing">
+<Card title="Gradient Checkpointing" href="./guides/gradient-checkpointing.mdx">
 Trade compute for memory with activation checkpointing.
 <Badge>memory-efficiency</Badge>
 </Card>
 
-<Card title="Quantization-Aware Training" href="/recipes-e2e-examples/qat">
+<Card title="Quantization-Aware Training" href="./guides/quantization-aware-training.mdx">
 Train with quantization for deployment-ready models.
 <Badge>QAT</Badge>
 </Card>
 
-<Card title="Experiment Tracking" href="/development/mlflow-logging">
+<Card title="Experiment Tracking" href="./guides/mlflow-logging.mdx">
 Track experiments and metrics with MLflow and W&B.
 <Badge>MLflow</Badge> <Badge>Wandb</Badge>
 </Card>
@@ -170,15 +170,15 @@ Track experiments and metrics with MLflow and W&B.
 ## For Developers
 
 <Cards>
-<Card title="Repo Internals" href="/get-started/repo-structure">
+<Card title="Repo Internals" href="./repository-structure.mdx">
 Components, recipes, and CLI architecture.
 </Card>
 
-<Card title="API Reference" href="/reference/api-reference">
+<Card title="API Reference" href="./api-reference/index.mdx">
 Auto-generated Python API documentation.
 </Card>
 
-<Card title="Use as a Library" href="/get-started/about">
+<Card title="Use as a Library" href="./about/index.mdx">
 Drop-in accelerated backend for TRL, lm-eval-harness, OpenRLHF, or any code that loads Hugging Face models.
 </Card>
 

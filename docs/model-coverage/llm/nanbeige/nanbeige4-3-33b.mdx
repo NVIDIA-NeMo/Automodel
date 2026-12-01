@@ -55,7 +55,7 @@ user tokens are masked.
 | Full-parameter SFT | [nanbeige4_3_33b_tulu3_packed128k_cp16.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/nanbeige/nanbeige4_3_33b_tulu3_packed128k_cp16.yaml) | Tulu-3 packed to 131,072 tokens, TE attention, CP16 on two 8x H100 nodes, TE FusedAdam with BF16 moments and master weights |
 | LoRA | [nanbeige4_3_33b_tulu3_packed128k_cp8_lora.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/nanbeige/nanbeige4_3_33b_tulu3_packed128k_cp8_lora.yaml) | Rank-16 LoRA on every attention and MLP projection, Tulu-3 packed to 131,072 tokens, TE attention, CP8 on one 8x H100 node |
 
-Follow the [installation instructions](/get-started/installation), then run the
+Follow the [installation instructions](../../../guides/installation.mdx), then run the
 LoRA recipe from the repository root:
 
 ```bash
@@ -105,4 +105,4 @@ These are training losses, not held-out quality measurements.
 
 ## Related Resources
 
-- [LLM fine-tuning guide](/recipes-e2e-examples/sft-peft)
+- [LLM fine-tuning guide](../../../guides/llm/finetune.mdx)

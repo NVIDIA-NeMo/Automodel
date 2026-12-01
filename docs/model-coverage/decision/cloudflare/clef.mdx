@@ -14,7 +14,7 @@ with the head. The recipe trains on text records. It does not support records wi
 ## Post-Train Clef
 
 Set up a source checkout of NeMo AutoModel as described in
-[Run Decision Models with NeMo AutoModel](/model-coverage/decision-models/overview#run-decision-models-with-nemo-automodel).
+[Run Decision Models with NeMo AutoModel](../index.mdx#run-decision-models-with-nemo-automodel).
 Then, from the repository root, generate the fictional alert-triage records that the example configurations read.
 The generator rejects an existing output directory, so skip this step if you already generated `data/soc_triage` for
 another decision model:
@@ -24,7 +24,7 @@ PYTHONPATH=tutorials/decision_models uv run --no-project python -m decision_tuto
     --output-dir data/soc_triage --seed 7
 ```
 
-For the record format, see [Prepare Decision Records](/model-coverage/decision-models/overview#prepare-decision-records).
+For the record format, see [Prepare Decision Records](../index.mdx#prepare-decision-records).
 
 The following commands use the LoRA configuration. To train only the joint schema head on a frozen backbone, replace
 `clef_soc_triage_lora.yaml` with `clef_soc_triage_heads.yaml`, and write to separate directories, such as
@@ -94,7 +94,7 @@ the best validation score for `train.eval_metric`.
 
 ## Related Resources
 
-- [Decision Models overview](/model-coverage/decision-models/overview)
+- [Decision Models overview](../index.mdx)
 - [Decision post-training examples](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/decision/README.md)
 - [Decision-model tutorials](https://github.com/NVIDIA-NeMo/Automodel/blob/main/tutorials/decision_models/README.md)
 - [Clef on Hugging Face](https://huggingface.co/Cloudflare/clef)

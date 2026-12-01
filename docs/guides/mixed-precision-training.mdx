@@ -201,7 +201,7 @@ distributed:
 
 This is the PyTorch AdamW version of the master-weights pattern. Forward and backward run in bf16, the all-reduce or reduce-scatter runs in fp32, and the optimizer applies updates against fp32 resident parameters. With `torch.optim.AdamW`, the resident fp32 sharded parameter is the master weight, so there is no separate fp32 master-weight copy.
 
-The trade-off is the dtype of the *training* checkpoint: NeMo AutoModel's Distributed Checkpoint (DCP) stores the resident model parameters, so this pattern writes them in fp32, which you keep for exact resume. This concerns only the training checkpoint; a consolidated Hugging Face (HF) checkpoint for inference or release is exported separately and follows the model's intended dtype (for fine-tuning, this matches the original HF checkpoint, typically bf16). See [Checkpointing](/development/checkpointing) for details.
+The trade-off is the dtype of the *training* checkpoint: NeMo AutoModel's Distributed Checkpoint (DCP) stores the resident model parameters, so this pattern writes them in fp32, which you keep for exact resume. This concerns only the training checkpoint; a consolidated Hugging Face (HF) checkpoint for inference or release is exported separately and follows the model's intended dtype (for fine-tuning, this matches the original HF checkpoint, typically bf16). See [Checkpointing](./checkpointing.mdx) for details.
 
 ### Precision and Robustness
 

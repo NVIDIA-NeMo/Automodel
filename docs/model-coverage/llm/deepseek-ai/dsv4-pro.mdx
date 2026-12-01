@@ -22,8 +22,8 @@ torchrun --nproc-per-node=8 \
   -c examples/llm_finetune/deepseek_v4/deepseek_v4_pro_hellaswag_all_tilelang_pp8_ep64_20steps.yaml
 ```
 
-See the [Launcher Guide](/job-launchers/slurm-cluster) for cluster-specific
-setup and the [Large MoE Fine-Tuning Guide](/recipes-e2e-examples/large-moe-fine-tuning)
+See the [Launcher Guide](../../../launcher/slurm.mdx) for cluster-specific
+setup and the [Large MoE Fine-Tuning Guide](../../../guides/llm/large-moe-finetune.mdx)
 for the full multi-node environment setup.
 
 ### Notes for Cold Starts and Large Rank Counts
