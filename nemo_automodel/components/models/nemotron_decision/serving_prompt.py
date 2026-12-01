@@ -51,7 +51,21 @@ import zlib
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypedDict
+
+if TYPE_CHECKING:
+    from transformers import PreTrainedTokenizerFast
+
+JsonValue: TypeAlias = "str | int | float | bool | None | list[JsonValue] | dict[str, JsonValue]"
+
+
+class DecisionOption(TypedDict):
+    """One option in prompt order."""
+
+    code: str
+    label: str
+    meaning: JsonValue
+
 
 DECISION_CONFIG_FILE = "decision.json"
 DECISION_TEMPLATE_FILE = "decision_template.jinja"
@@ -251,7 +265,9 @@ def prepare_question(
     order = list(range(len(labels)))
     if shuffle_seed is not None:
         random.Random(perm_seed(shuffle_seed)).shuffle(order)
-    options = [{"code": codes[i], "label": labels[j], "meaning": meanings[j]} for i, j in enumerate(order)]
+    options: list[DecisionOption] = [
+        {"code": codes[i], "label": labels[j], "meaning": meanings[j]} for i, j in enumerate(order)
+    ]
     separator = contract.state_end_token_id
     if separator is None:
         content = json.dumps(
@@ -299,11 +315,11 @@ def render_decision_ids(
 
 
 def _separated_ids(
-    tokenizer: Any,
+    tokenizer: PreTrainedTokenizerFast,
     template: str,
-    state: Any,
-    instructions: Any,
-    options: list[dict[str, Any]],
+    state: JsonValue,
+    instructions: JsonValue,
+    options: list[DecisionOption],
     separator: int,
     mask_token_id: int,
 ) -> list[int]:

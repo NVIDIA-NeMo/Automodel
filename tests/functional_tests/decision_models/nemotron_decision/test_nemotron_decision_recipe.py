@@ -310,7 +310,7 @@ def _main() -> None:
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two assigned CUDA GPUs for native FSDP2 setup")
 @pytest.mark.parametrize("method", ["lora", "full"])
 @pytest.mark.parametrize("current_checkpoint", [False, True], ids=["legacy", "standard-with-separator"])
-def test_nemotron_decision_recipe_two_gpu(tmp_path, method, current_checkpoint):
+def test_nemotron_decision_recipe_two_gpu(tmp_path: Path, method: str, current_checkpoint: bool) -> None:
     _tiny_checkpoint(tmp_path / "base", seed=0, current_checkpoint=current_checkpoint)
     _tiny_checkpoint(tmp_path / "other", seed=1, current_checkpoint=current_checkpoint)
     _records(tmp_path / "data")

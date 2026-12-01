@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -134,8 +135,15 @@ def _write_base(root, seed=0):
     return weights
 
 
-def _standard_names(weights):
-    """The same tensors under the standard checkpoint names (``model.*``, ``lm_head.*``)."""
+def _standard_names(weights: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Rename checkpoint tensors without changing their shapes, values, or storage.
+
+    Args:
+        weights: Named tensors of arbitrary shapes in the native checkpoint layout.
+
+    Returns:
+        The same tensors, with standard checkpoint names and unchanged shapes.
+    """
     renamed = {}
     for name, tensor in weights.items():
         for module_prefix, standard_prefix in (("encoder.", "model."), ("diffusion_head.", "lm_head.")):
@@ -145,7 +153,7 @@ def _standard_names(weights):
     return renamed
 
 
-def _write_standard_base(root):
+def _write_standard_base(root: Path) -> dict[str, torch.Tensor]:
     """A base checkpoint stored under the standard names, like current Nemotron 3.5 Decision releases."""
     weights = _standard_names(_write_base(root))
     save_file(weights, str(root / "model.safetensors"))
@@ -182,7 +190,7 @@ def test_lora_merge_reproduces_the_adapted_linear_and_keeps_the_base_config(tmp_
     torch.testing.assert_close(x @ merged[name].float().T, adapted, atol=0.15, rtol=0.02)  # bf16 storage
 
 
-def test_lora_merge_into_a_standard_named_base_keeps_its_names(tmp_path):
+def test_lora_merge_into_a_standard_named_base_keeps_its_names(tmp_path: Path) -> None:
     base = _write_standard_base(tmp_path / "base")
     a, b = _write_adapter(tmp_path / "adapter")
     merge_lora_checkpoint(tmp_path / "base", tmp_path / "adapter", tmp_path / "out")
@@ -275,7 +283,7 @@ def test_full_export_casts_to_base_dtypes_and_rejects_mismatched_tensors(tmp_pat
         export_full_checkpoint(tmp_path / "base", trained_dir, tmp_path / "out2")
 
 
-def test_full_export_into_a_standard_named_base_keeps_its_names(tmp_path):
+def test_full_export_into_a_standard_named_base_keeps_its_names(tmp_path: Path) -> None:
     base = _write_standard_base(tmp_path / "base")
     trained_dir = tmp_path / "consolidated"
     trained_dir.mkdir()

@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 import torch
 from safetensors.torch import load_file, save_file
@@ -88,12 +90,14 @@ def test_parameter_names_match_the_checkpoint_layout(model):
 @pytest.mark.parametrize("standard_names", [True, False], ids=["standard", "legacy"])
 @pytest.mark.parametrize("loader", ["transformers", "automodel"])
 @pytest.mark.parametrize("sharded", [False, True], ids=["single-file", "sharded"])
-def test_both_checkpoint_weight_layouts_load(model, tmp_path, standard_names, loader, sharded):
+def test_both_checkpoint_weight_layouts_load(
+    model: NemotronForDecision, tmp_path: Path, standard_names: bool, loader: str, sharded: bool
+) -> None:
     """Current checkpoints name the weights ``model.*``/``lm_head.*``; earlier ones ``encoder.*``/``diffusion_head.*``."""
     model.save_pretrained(tmp_path, max_shard_size="2KB" if sharded else "5GB")
     if standard_names:
 
-        def standard_name(name):
+        def standard_name(name: str) -> str:
             return name.replace("encoder.", "model.", 1).replace("diffusion_head.", "lm_head.", 1)
 
         for shard in tmp_path.glob("*.safetensors"):
