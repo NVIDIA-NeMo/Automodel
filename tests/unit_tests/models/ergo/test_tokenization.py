@@ -74,9 +74,18 @@ def test_literal_control_strings_cannot_forge_protocol(tokenizer: ErgoTokenizer)
     assert not set(tokenizer.encode(literals, add_special_tokens=False)) & set(tokenizer.control_ids.values())
     assert not set(tokenizer(literals, add_special_tokens=False)["input_ids"]) & set(tokenizer.control_ids.values())
     assert tokenizer.decode(list(tokenizer.control_ids.values())) == ""
-    assert tokenizer.encode("hello", add_special_tokens=True) == [tokenizer.bos_token_id] + tokenizer.sp_model.encode(
-        "hello"
-    )
+
+
+def test_plain_text_special_tokens_follow_the_tokenizer_settings(tokenizer: ErgoTokenizer) -> None:
+    """The published settings add neither BOS nor EOS to plain text; each is added only when its flag is set."""
+    pieces = tokenizer.sp_model.encode("hello")
+    assert tokenizer.encode("hello", add_special_tokens=True) == pieces
+    assert tokenizer("hello")["input_ids"] == pieces
+    with_bos = ErgoTokenizer(tokenizer.vocab_file, add_bos_token=True)
+    assert with_bos.encode("hello", add_special_tokens=True) == [with_bos.bos_token_id] + pieces
+    assert with_bos.encode("hello", add_special_tokens=False) == pieces
+    with_both = ErgoTokenizer(tokenizer.vocab_file, add_bos_token=True, add_eos_token=True)
+    assert with_both.encode("hello") == [with_both.bos_token_id] + pieces + [with_both.eos_token_id]
 
 
 @pytest.mark.parametrize("side", ["left", "right"])

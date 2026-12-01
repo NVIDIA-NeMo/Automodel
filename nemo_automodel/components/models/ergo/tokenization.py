@@ -120,10 +120,23 @@ class ErgoTokenizer(PreTrainedTokenizer):
     vocab_files_names = {"vocab_file": "tokenizer.model"}
     model_input_names = ["input_ids", "attention_mask"]
 
-    def __init__(self, vocab_file: str, **kwargs: Any) -> None:
+    def __init__(
+        self, vocab_file: str, *, add_bos_token: bool = False, add_eos_token: bool = False, **kwargs: Any
+    ) -> None:
+        """Load the SentencePiece model and the plain-text special-token settings.
+
+        Args:
+            vocab_file: Path of the SentencePiece ``tokenizer.model``.
+            add_bos_token: Whether plain-text encoding with special tokens starts with BOS. The published
+                ``tokenizer_config.json`` sets it to false, which is the default here.
+            add_eos_token: Whether plain-text encoding with special tokens ends with EOS; false as published.
+            **kwargs: Remaining ``PreTrainedTokenizer`` options, such as the special-token strings.
+        """
         if not HAVE_SENTENCEPIECE:
             raise ImportError("ErgoTokenizer requires sentencepiece")
         self.vocab_file = vocab_file
+        self.add_bos_token = add_bos_token
+        self.add_eos_token = add_eos_token
         self.sp_model = spm.SentencePieceProcessor(model_file=vocab_file)
         self.control_ids = {
             piece: self.sp_model.piece_to_id(piece)
@@ -142,7 +155,7 @@ class ErgoTokenizer(PreTrainedTokenizer):
             if index >= 0:
                 kwargs.setdefault(f"{name}_token", self.sp_model.id_to_piece(index))
         kwargs["chat_template"] = CHAT_PROTOCOL
-        super().__init__(**kwargs)
+        super().__init__(add_bos_token=add_bos_token, add_eos_token=add_eos_token, **kwargs)
         self.additional_stop_token_ids = {self.control_ids["<ctrl100>"]}
 
     @property
@@ -180,8 +193,19 @@ class ErgoTokenizer(PreTrainedTokenizer):
     def build_inputs_with_special_tokens(
         self, token_ids_0: list[int], token_ids_1: list[int] | None = None
     ) -> list[int]:
-        """Match source plain-text add_special_tokens: one leading BOS."""
-        return [self.bos_token_id] + token_ids_0 + (token_ids_1 or [])
+        """Add BOS and EOS to plain text only as the tokenizer settings say.
+
+        Args:
+            token_ids_0: Token IDs of the text, of any length.
+            token_ids_1: Optional token IDs of a second text, appended to the first.
+
+        Returns:
+            The IDs of both texts, with BOS in front when ``add_bos_token`` is set and EOS at the end when
+            ``add_eos_token`` is set. The published settings set neither. Chats never pass through here.
+        """
+        bos = [self.bos_token_id] if self.add_bos_token else []
+        eos = [self.eos_token_id] if self.add_eos_token else []
+        return bos + token_ids_0 + (token_ids_1 or []) + eos
 
     def save_vocabulary(self, save_directory: str, filename_prefix: str | None = None) -> tuple[str]:
         """Save the exact SentencePiece binary for lossless tokenizer reload."""
