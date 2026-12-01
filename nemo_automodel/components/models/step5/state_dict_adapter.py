@@ -54,7 +54,11 @@ class Step5StateDictAdapter(Step3p5StateDictAdapter):
     """
 
     _supports_low_memory_dcp_load = False
-    loads_unquantized_checkpoint_in_parts = True
+
+    @property
+    def loads_unquantized_checkpoint_in_parts(self) -> bool:
+        """Only grouped-mm experts expose parameter storage that BF16 parts can fill in place."""
+        return self.backend.experts in {"gmm", "torch_mm", "torch_mm_mxfp8"} and self.backend.dispatcher != "mok"
 
     def __init__(self, config: Step5Config, moe_config: MoEConfig, backend: BackendConfig, dtype: torch.dtype) -> None:
         super().__init__(config, moe_config, backend, dtype)

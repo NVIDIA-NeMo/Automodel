@@ -2235,6 +2235,8 @@ class TestLoadModelCustomModelGuard:
         """An opted-in adapter fills model storage part by part instead of converting the full state dict."""
 
         class PartAdapter(StateDictAdapter):
+            """Identity adapter: each part and conversion returns the model's own [4, 4] weight / [4] bias tensors."""
+
             loads_unquantized_checkpoint_in_parts = opted_in
 
             def iter_checkpoint_load_parts(self, model_state_dict, device_mesh=None):

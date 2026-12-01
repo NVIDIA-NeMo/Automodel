@@ -359,6 +359,16 @@ def test_checkpoint_parts_without_quantization_do_not_request_scales():
 
 
 @pytest.mark.parametrize(
+    ("experts", "dispatcher", "expected"),
+    [("torch_mm", "hybridep", True), ("te", "deepep", False), ("torch", "hybridep", False), ("torch_mm", "mok", False)],
+)
+def test_unquantized_part_loading_requires_aliased_expert_storage(experts, dispatcher, expected):
+    adapter = make_model().state_dict_adapter
+    adapter.backend = SimpleNamespace(experts=experts, dispatcher=dispatcher)
+    assert adapter.loads_unquantized_checkpoint_in_parts is expected
+
+
+@pytest.mark.parametrize(
     "weight_name",
     [
         "model.embed_tokens.weight",
