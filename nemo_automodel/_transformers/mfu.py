@@ -389,12 +389,13 @@ class AutoMFU:
         return cur
 
     @staticmethod
-    def _unwrap_config_owner(config_or_model: object) -> object | None:
-        """Return the model that owns the config ``_unwrap_config`` finds, or None for a bare config.
+    def _unwrap_config_owner(config_or_model: object) -> torch.nn.Module | None:
+        """Return the module that owns the config ``_unwrap_config`` finds, or None.
 
         Follows the same wrapper attributes as ``_unwrap_config`` and stops at the first
         object that has a ``config``, which is where model-level settings such as
-        ``mtp_config`` live.
+        ``mtp_config`` live. Returns None for a bare config and for an owner that is not
+        a ``torch.nn.Module``, so those keep the config as is.
         """
         cur = config_or_model
         visited = set()
@@ -402,7 +403,7 @@ class AutoMFU:
             visited.add(id(cur))
             config = getattr(cur, "config", None)
             if config is not None and config is not cur:
-                return cur
+                return cur if isinstance(cur, torch.nn.Module) else None
             next_obj = None
             for attr in _UNWRAP_ATTRS:
                 candidate = getattr(cur, attr, None)

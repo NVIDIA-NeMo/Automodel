@@ -15,9 +15,12 @@
 import copy
 import warnings
 from collections.abc import Sequence
-from typing import Any, Callable, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Protocol, TypeVar
 
 from typing_extensions import TypeIs
+
+if TYPE_CHECKING:
+    import torch
 
 _ConfigT_co = TypeVar("_ConfigT_co", covariant=True)
 
@@ -2268,7 +2271,7 @@ def _zero_mtp_depth_fields(config: Any) -> Any:
     return config
 
 
-def _has_inner_mtp_head(model: object) -> bool:
+def _has_inner_mtp_head(model: "torch.nn.Module") -> bool:
     """Return True when ``model`` has a submodule named ``mtp`` below the config owner.
 
     Some models (for example MiniMax M3) keep the head at ``model.model.mtp`` and expose
@@ -2280,7 +2283,7 @@ def _has_inner_mtp_head(model: object) -> bool:
     return any(name.rsplit(".", 1)[-1] == "mtp" for name, _ in named_modules())
 
 
-def config_without_unbuilt_mtp(config: Any, model: object) -> Any:
+def config_without_unbuilt_mtp(config: Any, model: "torch.nn.Module") -> Any:
     """Drop MTP modules from ``config`` when the built ``model`` does not run an MTP head.
 
     Released HF configs often declare MTP modules (``num_nextn_predict_layers``,

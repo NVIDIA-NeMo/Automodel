@@ -165,7 +165,7 @@ def test_composite_config_drops_text_config_mtp_layers():
 def test_auto_mfu_from_model_without_mtp_head(wrap):
     config = _minimax_m2_config()
     model = _Model(config)
-    calculator = AutoMFU.from_config(_Wrapper(model) if wrap else model, peak_tflops=989.0)
+    calculator = AutoMFU.from_config(_Wrapper(model) if wrap else model)
 
     expected = flops_utils.minimax_m2_flops(_minimax_m2_config(use_mtp=False), gbs=2, seq_len=SEQ)
     assert calculator.get_flops((2, SEQ)) == expected
@@ -174,11 +174,19 @@ def test_auto_mfu_from_model_without_mtp_head(wrap):
 def test_auto_mfu_from_model_with_mtp_head_counts_it():
     config = _minimax_m2_config()
     model = _Model(config, mtp_config=SimpleNamespace(enabled=True, num_layers=3))
-    calculator = AutoMFU.from_config(_Wrapper(model), peak_tflops=989.0)
+    calculator = AutoMFU.from_config(_Wrapper(model))
     assert calculator.get_flops((2, SEQ)) == flops_utils.minimax_m2_flops(config, gbs=2, seq_len=SEQ)
 
 
 def test_auto_mfu_from_bare_config_is_unchanged():
     config = _minimax_m2_config()
-    calculator = AutoMFU.from_config(config, peak_tflops=989.0)
+    calculator = AutoMFU.from_config(config)
     assert calculator.get_flops((2, SEQ)) == flops_utils.minimax_m2_flops(config, gbs=2, seq_len=SEQ)
+
+
+def test_unwrap_config_owner_returns_only_modules():
+    config = SimpleNamespace(num_mtp_modules=1, use_mtp=True)
+    model = _Model(config)
+    assert AutoMFU._unwrap_config_owner(_Wrapper(model)) is model
+    assert AutoMFU._unwrap_config_owner(SimpleNamespace(config=config)) is None
+    assert AutoMFU._unwrap_config_owner(config) is None
