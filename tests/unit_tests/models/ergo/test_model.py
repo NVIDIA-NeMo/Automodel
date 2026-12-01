@@ -213,14 +213,20 @@ def test_initializer_preserves_materialized_storage() -> None:
     assert torch.isfinite(loss)
 
 
-def test_loader_initialization_keeps_configured_storage_precision() -> None:
-    """The loader's dtype hint is the FP32 embedding; a BF16 configuration keeps BF16 matrices."""
+@pytest.mark.parametrize("compute", [{}, {"compute_dtype": "bfloat16"}], ids=["storage only", "compute_dtype"])
+def test_loader_initialization_keeps_configured_storage_precision(compute: dict[str, str]) -> None:
+    """The loader's dtype hint is the FP32 embedding; a BF16 configuration keeps BF16 matrices and BF16 compute.
+
+    The published ``config.json`` names the storage dtype only, so the case without ``compute_dtype`` is the one
+    a checkpoint loaded with its own configuration takes.
+    """
     from nemo_automodel.components.checkpoint.checkpointing import Checkpointer
 
-    config = tiny_config(torch_dtype="bfloat16", compute_dtype="bfloat16")
+    config = tiny_config(torch_dtype="bfloat16", **compute)
     with torch.device("meta"):
         model = ErgoForCausalLM(config, backend=backend())
     Checkpointer.initialize_model_weights(model, torch.device("cpu"))
+    assert model.compute_dtype == torch.bfloat16
     dtypes = {name: parameter.dtype for name, parameter in model.named_parameters()}
     for name in (
         "model.layers.0.feed_forward.up.weight",
