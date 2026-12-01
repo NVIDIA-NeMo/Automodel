@@ -371,7 +371,14 @@ class ErgoForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
     def initialize_weights(
         self, buffer_device: torch.device | None = None, dtype: torch.dtype = torch.bfloat16
     ) -> None:
-        """Materialize and initialize every parameter and routing buffer."""
+        """Materialize and initialize every parameter and routing buffer.
+
+        Args:
+            buffer_device: Device for parameters and buffers; None keeps the parameters' device.
+            dtype: Storage and compute dtype for a configuration without ``compute_dtype``. With
+                ``compute_dtype`` configured it is ignored: storage keeps the precision the constructor
+                established from the configuration's ``dtype``.
+        """
         parameter_device = next(self.parameters()).device
         device = buffer_device or parameter_device
         # The public loader materializes sharded storage before calling this
@@ -394,7 +401,10 @@ class ErgoForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         for name, buffer in self.named_buffers():
             if name.endswith("e_score_correction_bias"):
                 buffer.zero_()
-        if any(parameter.dtype != dtype for parameter in self.parameters()):
+        # With a configured compute dtype the constructor already established storage precision. The loader
+        # passes the dtype of the first parameter, the token embedding, which is FP32 at every storage
+        # precision, and a second cast of sharded parameters would not keep the FP32 ones intact.
+        if self.config.compute_dtype is None and any(parameter.dtype != dtype for parameter in self.parameters()):
             cast_model_to_dtype(self, dtype, skip_modules=("output_transform", "gate"))
 
     def update_moe_gate_bias(self) -> None:

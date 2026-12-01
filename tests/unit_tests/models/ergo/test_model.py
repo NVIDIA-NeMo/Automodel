@@ -203,6 +203,35 @@ def test_initializer_preserves_materialized_storage():
     assert torch.isfinite(loss)
 
 
+def test_loader_initialization_keeps_configured_storage_precision() -> None:
+    """The loader's dtype hint is the FP32 embedding; a BF16 configuration keeps BF16 matrices."""
+    from nemo_automodel.components.checkpoint.checkpointing import Checkpointer
+
+    config = tiny_config(torch_dtype="bfloat16", compute_dtype="bfloat16")
+    with torch.device("meta"):
+        model = ErgoForCausalLM(config, backend=backend())
+    Checkpointer.initialize_model_weights(model, torch.device("cpu"))
+    dtypes = {name: parameter.dtype for name, parameter in model.named_parameters()}
+    for name in (
+        "model.layers.0.feed_forward.up.weight",
+        "model.layers.1.attention.wqkv.weight",
+        "model.layers.1.attention.wo.weight",
+        "model.layers.1.feed_forward.experts.gate_and_up_projs",
+        "model.layers.1.feed_forward.experts.down_projs",
+        "model.layers.1.feed_forward.shared.up.weight",
+        "lm_head.weight",
+    ):
+        assert dtypes[name] == torch.bfloat16, name
+    for name in (
+        "model.embed_tokens.weight",
+        "model.layers.1.attention_norm.weight",
+        "model.layers.1.post_ffn_residual.scale",
+        "model.layers.1.feed_forward.experts.output_transform.scale",
+        "model.norm.weight",
+    ):
+        assert dtypes[name] == torch.float32, name
+
+
 def test_pipeline_materialization_keeps_fp32_masters_with_bf16_compute() -> None:
     """PP checkpoint loading skips random initialization without changing storage precision."""
     from nemo_automodel.components.checkpoint.checkpointing import Checkpointer
