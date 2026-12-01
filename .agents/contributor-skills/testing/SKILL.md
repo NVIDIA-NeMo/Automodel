@@ -87,5 +87,10 @@ passes but the recipe fails for a real user.
 
 - Keep unit test configs tiny: small hidden dims, 1-2 layers, short sequences.
 - Set `CUDA_VISIBLE_DEVICES` explicitly when running multi-GPU tests locally.
-- Watch for port conflicts when running multiple `torchrun` processes.
-  Use `--master_port` to avoid collisions.
+- Never hand ranks a TCP port picked in advance (`MASTER_PORT` or `tcp://`):
+  another process can take it first, and `init_process_group` fails with
+  `EADDRINUSE`. Give `mp.spawn` workers
+  `init_method=f"file://{tmp_path}/rendezvous"`, with one file per process
+  group. Give a single in-process rank `store=dist.HashStore()`. Launch scripts
+  with `torchrun --standalone`, not a fixed `--master_port`.
+  `tools/lint_test_rendezvous.py` enforces this in CI.

@@ -15,7 +15,7 @@
 """Real two-rank FSDP2 lifecycle coverage for generic freeze configuration."""
 
 import copy
-import socket
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -76,13 +76,6 @@ class _TinyFreezeModel(nn.Module):
         return self.classifier(self.backbone(inputs))
 
 
-def _free_port() -> int:
-    """Return an available localhost TCP port for the spawned process group."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
 def _full_tensor(tensor: torch.Tensor) -> torch.Tensor:
     """Replicate a possibly sharded tensor on every rank.
 
@@ -95,12 +88,12 @@ def _full_tensor(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.full_tensor() if isinstance(tensor, DTensor) else tensor
 
 
-def _worker(rank: int, port: int) -> None:
+def _worker(rank: int, rendezvous: str) -> None:
     """Run one rank of the real FSDP2 trainability lifecycle regression."""
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=f"file://{rendezvous}",
         rank=rank,
         world_size=_WORLD_SIZE,
     )
@@ -189,6 +182,6 @@ def _worker(rank: int, port: int) -> None:
     not torch.cuda.is_available() or torch.cuda.device_count() < _WORLD_SIZE,
     reason="requires two CUDA GPUs",
 )
-def test_freeze_config_survives_real_fsdp2_forward_backward_and_optimizer_step() -> None:
+def test_freeze_config_survives_real_fsdp2_forward_backward_and_optimizer_step(tmp_path: Path) -> None:
     """Selected FSDP2 parameters remain trainable and synchronized through one update."""
-    mp.spawn(_worker, args=(_free_port(),), nprocs=_WORLD_SIZE, join=True)
+    mp.spawn(_worker, args=(str(tmp_path / "rendezvous"),), nprocs=_WORLD_SIZE, join=True)
