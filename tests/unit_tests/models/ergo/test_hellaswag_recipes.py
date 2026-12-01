@@ -90,7 +90,9 @@ def test_hellaswag_64layer_pp_loss_and_gradients(
     gradients use production implementations. This is not a multi-process test.
     """
     repo = Path(__file__).resolve().parents[4]
-    recipe = load_yaml_config(repo / f"examples/llm_finetune/ergo/ergo_hellaswag_{mode}_pp.yaml")
+    # The PP8 HellaSwag recipe this model ships is the LoRA one. The full-parameter case takes the same data,
+    # loader, loss and pipeline settings from it and leaves the adapter out.
+    recipe = load_yaml_config(repo / "examples/llm_finetune/ergo/ergo_hellaswag_lora_pp.yaml")
     rows = Dataset.from_list(
         [
             {"ctx": "Hello world", "endings": ["one", "two", "three", "four"], "label": "1"},
