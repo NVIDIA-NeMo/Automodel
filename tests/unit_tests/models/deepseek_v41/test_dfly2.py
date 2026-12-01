@@ -103,6 +103,36 @@ def _draft(**overrides) -> DeepseekV41DFly2Model:
     return DeepseekV41DFly2Config(**values).build(_backend())
 
 
+def _attach_heads(draft: DeepseekV41DFly2Model) -> None:
+    draft.initialize_embeddings_and_head(embed_tokens=torch.nn.Embedding(64, 16), lm_head=torch.nn.Linear(16, 64))
+
+
+def _randomize(*modules: torch.nn.Module) -> None:
+    """Give modules values a fresh draft does not have (fresh norms are ones, sinks and mHC mixes match)."""
+    with torch.no_grad():
+        for module in modules:
+            for parameter in module.parameters():
+                parameter.normal_(std=0.5)
+
+
+def _assert_copied(draft_parent: torch.nn.Module, source_parent: torch.nn.Module, names: tuple[str, ...]) -> None:
+    for name in names:
+        theirs = getattr(source_parent, name).state_dict()
+        for key, value in getattr(draft_parent, name).state_dict().items():
+            torch.testing.assert_close(value, theirs[key], rtol=0, atol=0, msg=f"{name}.{key}")
+
+
+def _draft_features(batch: int, sequence: int) -> tuple:
+    """Random draft inputs: token ids, keys and key lists per paired layer, and last hidden states."""
+    generator = torch.Generator().manual_seed(23)
+    input_ids = torch.randint(0, 60, (batch, sequence), generator=generator)
+    context_keys = tuple(torch.randn(batch, 2 * sequence, 8, generator=generator) for _ in _PAIRED_LAYERS)
+    context_indices = tuple(
+        torch.randint(-1, 2 * sequence, (batch, sequence, 4), generator=generator).int() for _ in _PAIRED_LAYERS
+    )
+    return input_ids, context_keys, context_indices, torch.randn(batch, sequence, 16, generator=generator)
+
+
 def test_capture_reproduces_each_paired_target_attention() -> None:
     """A draft attention started from its paired layer reproduces that layer from the captured keys alone.
 
@@ -173,7 +203,7 @@ def test_only_ratio_one_layers_can_be_paired() -> None:
 def test_fresh_draft_starts_as_its_backbone_and_trains_every_head() -> None:
     torch.manual_seed(11)
     draft = _draft()
-    draft.initialize_embeddings_and_head(embed_tokens=torch.nn.Embedding(64, 16), lm_head=torch.nn.Linear(16, 64))
+    _attach_heads(draft)
     hidden = torch.randn(1, 6, 16)
     previous = torch.randn(1, 6, 16)
     keys = torch.randn(1, 10, 8)
@@ -184,12 +214,8 @@ def test_fresh_draft_starts_as_its_backbone_and_trains_every_head() -> None:
     torch.testing.assert_close(corrected, hidden, rtol=0, atol=0)
     assert draft.mtp_fusion(torch.randn(1, 2, 16), torch.randn(1, 2, 16)).abs().max() == 0
 
-    sequence = 10
-    input_ids = torch.randint(0, 60, (1, sequence))
-    loss_mask = torch.ones(1, sequence)
-    context_keys = [torch.randn(1, 2 * sequence, 8) for _ in _PAIRED_LAYERS]
-    context_indices = [torch.randint(-1, 2 * sequence, (1, sequence, 5), dtype=torch.int32) for _ in _PAIRED_LAYERS]
-    outputs = draft(input_ids, loss_mask, context_keys, context_indices, torch.randn(1, sequence, 16))
+    input_ids, context_keys, context_indices, last_hidden = _draft_features(1, 10)
+    outputs = draft(input_ids, torch.ones(1, 10), context_keys, context_indices, last_hidden)
     assert outputs.draft_logits.shape == (1, 4, 2, 64)
     assert outputs.aligned_target_logits.shape == (1, 4, 2, 64)
     outputs.draft_logits.square().mean().backward()
@@ -204,7 +230,7 @@ def test_fresh_draft_starts_as_its_backbone_and_trains_every_head() -> None:
 def test_drafted_slots_label_the_tokens_after_the_anchor() -> None:
     torch.manual_seed(2)
     draft = _draft(num_anchors=1)
-    draft.initialize_embeddings_and_head(embed_tokens=torch.nn.Embedding(64, 16), lm_head=torch.nn.Linear(16, 64))
+    _attach_heads(draft)
     input_ids = torch.arange(10, 20).view(1, -1)
     loss_mask = torch.zeros(1, 10)
     loss_mask[0, 6:8] = 1
@@ -222,17 +248,11 @@ def test_drafted_slots_label_the_tokens_after_the_anchor() -> None:
 
 def test_confidence_head_reads_detached_draft_states() -> None:
     draft = _draft(enable_confidence_head=True, confidence_head_stop_gradient=True)
-    draft.initialize_embeddings_and_head(embed_tokens=torch.nn.Embedding(64, 16), lm_head=torch.nn.Linear(16, 64))
-    sequence = 10
+    _attach_heads(draft)
     normalized = []
     draft.final_norm.register_forward_hook(lambda module, args, output: normalized.append(output))
-    outputs = draft(
-        torch.randint(0, 60, (1, sequence)),
-        torch.ones(1, sequence),
-        [torch.randn(1, 2 * sequence, 8) for _ in _PAIRED_LAYERS],
-        [torch.randint(-1, 2 * sequence, (1, sequence, 4), dtype=torch.int32) for _ in _PAIRED_LAYERS],
-        torch.randn(1, sequence, 16),
-    )
+    input_ids, context_keys, context_indices, last_hidden = _draft_features(1, 10)
+    outputs = draft(input_ids, torch.ones(1, 10), context_keys, context_indices, last_hidden)
     assert outputs.confidence_pred.shape == (1, 4, 2) and outputs.confidence_pred.dtype == torch.float32
     # The head reads the final-normalized states.
     expected = draft.confidence_head(normalized[0].view(1, 4, 3, 16)[:, :, 1:])
@@ -298,7 +318,7 @@ def test_warm_start_reads_the_released_layout(tmp_path: Path) -> None:
 
     draft = _draft()
     cast_model_to_dtype(draft, torch.bfloat16)
-    draft.initialize_embeddings_and_head(embed_tokens=torch.nn.Embedding(64, 16), lm_head=torch.nn.Linear(16, 64))
+    _attach_heads(draft)
     load_dspark_draft_weights(
         draft, str(tmp_path), keep_target_embeddings=True, target_layer_ids=list(_PAIRED_LAYERS), mask_token_id=63
     )
@@ -343,16 +363,6 @@ def test_draft_does_not_inherit_the_targets_sparse_backward() -> None:
     assert draft.dfly2_config.text_config.sparse_attention_backward == "atomic"
 
 
-def _fsdp_draft_features(batch: int, sequence: int) -> tuple:
-    generator = torch.Generator().manual_seed(23)
-    input_ids = torch.randint(0, 60, (batch, sequence), generator=generator)
-    context_keys = tuple(torch.randn(batch, 2 * sequence, 8, generator=generator) for _ in _PAIRED_LAYERS)
-    context_indices = tuple(
-        torch.randint(-1, 2 * sequence, (batch, sequence, 4), generator=generator).int() for _ in _PAIRED_LAYERS
-    )
-    return input_ids, context_keys, context_indices, torch.randn(batch, sequence, 16, generator=generator)
-
-
 def _fsdp_trainer():
     from nemo_automodel.components.speculative.dfly2 import DFly2TrainerModule
 
@@ -360,7 +370,7 @@ def _fsdp_trainer():
     # depend on how the global batch is split across ranks.
     draft = _draft(num_anchors=16, enable_confidence_head=True, confidence_head_stop_gradient=False)
     torch.manual_seed(29)
-    draft.initialize_embeddings_and_head(embed_tokens=torch.nn.Embedding(64, 16), lm_head=torch.nn.Linear(16, 64))
+    _attach_heads(draft)
     with torch.no_grad():
         # Open every zero-initialized head so all parameters carry gradient.
         draft.mtp_fusion.gate.fill_(0.5)
@@ -370,37 +380,48 @@ def _fsdp_trainer():
     return DFly2TrainerModule(draft, confidence_head_alpha=1.0)
 
 
-def _fsdp_training_worker(rank: int, rendezvous: str, reference_path: str, compute_dtype: str) -> None:
+def _init_gloo(rank: int, rendezvous: str) -> None:
     from datetime import timedelta
 
     import torch.distributed as dist
-    from torch.distributed.device_mesh import init_device_mesh
-    from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
-    from torch.distributed.tensor import DTensor
-
-    from nemo_automodel.components.distributed.parallelizer_utils import fully_shard_by_dtype
-    from nemo_automodel.recipes.speculative_decoding.train_dfly2 import TrainDFly2Recipe
 
     dist.init_process_group(
         "gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=2, timeout=timedelta(seconds=90)
     )
+
+
+def _shard_like_the_recipe(trainer: torch.nn.Module, param_dtype: torch.dtype) -> None:
+    """Dtype-uniform FSDP2 units for the draft units, then the root, over two CPU ranks."""
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
+
+    from nemo_automodel.components.distributed.parallelizer_utils import fully_shard_by_dtype
+    from nemo_automodel.recipes.speculative_decoding.train_dfly2 import TrainDFly2Recipe
+
+    mesh = init_device_mesh("cpu", (2,), mesh_dim_names=("dp",))
+    policy = MixedPrecisionPolicy(param_dtype=param_dtype, reduce_dtype=torch.float32, cast_forward_inputs=False)
+    for unit in TrainDFly2Recipe._draft_fsdp_units(trainer.draft_model):
+        fully_shard_by_dtype(
+            unit,
+            mesh=mesh,
+            mp_policy=policy,
+            offload_policy=None,
+            fp32_compute_module_names=tuple(trainer.draft_model._keep_in_fp32_modules_strict),
+        )
+    fully_shard(trainer, mesh=mesh, mp_policy=policy)
+
+
+def _fsdp_training_worker(rank: int, rendezvous: str, reference_path: str, compute_dtype: str) -> None:
+    import torch.distributed as dist
+    from torch.distributed.tensor import DTensor
+
+    _init_gloo(rank, rendezvous)
     try:
         trainer = _fsdp_trainer()
-        mesh = init_device_mesh("cpu", (2,), mesh_dim_names=("dp",))
         param_dtype = getattr(torch, compute_dtype)
-        policy = MixedPrecisionPolicy(param_dtype=param_dtype, reduce_dtype=torch.float32, cast_forward_inputs=False)
-        # The recipe's sharding: dtype-uniform units for the draft units, then the root.
-        for unit in TrainDFly2Recipe._draft_fsdp_units(trainer.draft_model):
-            fully_shard_by_dtype(
-                unit,
-                mesh=mesh,
-                mp_policy=policy,
-                offload_policy=None,
-                fp32_compute_module_names=tuple(trainer.draft_model._keep_in_fp32_modules_strict),
-            )
-        fully_shard(trainer, mesh=mesh, mp_policy=policy)
+        _shard_like_the_recipe(trainer, param_dtype)
 
-        input_ids, keys, indices, last_hidden = _fsdp_draft_features(2, 10)
+        input_ids, keys, indices, last_hidden = _draft_features(2, 10)
         local = slice(rank, rank + 1)
         loss_mask = torch.ones(2, 10)
         loss_mask[0, 7:] = 0  # an uneven split of supervised slots across the ranks
@@ -454,7 +475,7 @@ def test_fsdp_gradient_matches_the_single_process_global_batch(tmp_path: Path, c
     import torch.multiprocessing as mp
 
     trainer = _fsdp_trainer()
-    input_ids, keys, indices, last_hidden = _fsdp_draft_features(2, 10)
+    input_ids, keys, indices, last_hidden = _draft_features(2, 10)
     loss_mask = torch.ones(2, 10)
     loss_mask[0, 7:] = 0
     metrics = trainer(
@@ -491,7 +512,7 @@ def test_each_drafted_slot_reads_only_what_exists_when_its_block_is_drafted() ->
     sequence, block_size = 10, 3
     # Every candidate anchor is taken, so block j sits at anchor j.
     draft = _draft(num_anchors=sequence, block_size=block_size)
-    draft.initialize_embeddings_and_head(embed_tokens=torch.nn.Embedding(64, 16), lm_head=torch.nn.Linear(16, 64))
+    _attach_heads(draft)
     with torch.no_grad():
         # Open the zero-initialized heads so every path carries signal.
         draft.mtp_fusion.gate.fill_(1.0)
@@ -585,7 +606,7 @@ def test_each_draft_layer_reads_its_own_paired_layer() -> None:
     torch.manual_seed(3)
     sequence = 8
     draft = _draft(num_anchors=sequence)
-    draft.initialize_embeddings_and_head(embed_tokens=torch.nn.Embedding(64, 16), lm_head=torch.nn.Linear(16, 64))
+    _attach_heads(draft)
     with torch.no_grad():
         draft.layers[1].attn.wo_b.weight.zero_()
         draft.hidden_correction.attention.wo_b.weight.zero_()
@@ -604,37 +625,19 @@ def test_each_draft_layer_reads_its_own_paired_layer() -> None:
 
 
 def _consolidated_save_worker(rank: int, root: str) -> None:
-    from datetime import timedelta
-
     import torch.distributed as dist
-    from torch.distributed.device_mesh import init_device_mesh
-    from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 
     from nemo_automodel.components.checkpoint.checkpointing import Checkpointer, CheckpointingConfig
-    from nemo_automodel.components.distributed.parallelizer_utils import fully_shard_by_dtype
     from nemo_automodel.components.speculative.dfly2 import DFly2TrainerModule
-    from nemo_automodel.recipes.speculative_decoding.train_dfly2 import TrainDFly2Recipe
 
-    dist.init_process_group(
-        "gloo", init_method=f"file://{root}/rendezvous", rank=rank, world_size=2, timeout=timedelta(seconds=90)
-    )
+    _init_gloo(rank, f"{root}/rendezvous")
     try:
         draft = _draft(enable_confidence_head=True)
         torch.manual_seed(13)
-        draft.initialize_embeddings_and_head(embed_tokens=torch.nn.Embedding(64, 16), lm_head=torch.nn.Linear(16, 64))
+        _attach_heads(draft)
         expected = {key: value.detach().clone() for key, value in draft.state_dict().items()}
         trainer = DFly2TrainerModule(draft)
-        mesh = init_device_mesh("cpu", (2,), mesh_dim_names=("dp",))
-        policy = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32, cast_forward_inputs=False)
-        for unit in TrainDFly2Recipe._draft_fsdp_units(draft):
-            fully_shard_by_dtype(
-                unit,
-                mesh=mesh,
-                mp_policy=policy,
-                offload_policy=None,
-                fp32_compute_module_names=tuple(draft._keep_in_fp32_modules_strict),
-            )
-        fully_shard(trainer, mesh=mesh, mp_policy=policy)
+        _shard_like_the_recipe(trainer, torch.bfloat16)
         # As the recipe builds it: native draft keys, no reference checkpoint.
         checkpointer = Checkpointer(
             CheckpointingConfig(
@@ -687,16 +690,10 @@ def test_attentive_correction_starts_from_the_last_layer_closed() -> None:
     draft = _draft()
     source = draft.layers[-1].attn
     correction = draft.hidden_correction.attention
+    _randomize(source.q_norm, source.wq_b, source.kv_norm, source.wo_a, source.sinks_param)
     with torch.no_grad():
-        # Fresh norms and sinks match on both sides; give the source its own values.
-        for module in (source.q_norm, source.wq_b, source.kv_norm, source.wo_a, source.sinks_param):
-            for parameter in module.parameters():
-                parameter.normal_(std=0.5)
         draft.initialize_attentive_correction()
-    for name in ("q_norm", "wq_b", "kv_norm", "wo_a"):
-        theirs = getattr(source, name).state_dict()
-        for key, value in getattr(correction, name).state_dict().items():
-            torch.testing.assert_close(value, theirs[key], rtol=0, atol=0, msg=f"{name}.{key}")
+    _assert_copied(correction, source, ("q_norm", "wq_b", "kv_norm", "wo_a"))
     # The hidden columns of the query and key inputs take the layer's projections; the
     # previous-embedding columns start at zero, and so does the output.
     torch.testing.assert_close(correction.q_in.weight[:, :16], source.wq_a.weight, rtol=0, atol=0)
@@ -715,21 +712,17 @@ def test_recipe_starts_each_draft_layer_from_its_paired_target_layer() -> None:
     from nemo_automodel.recipes.speculative_decoding.train_dspark import _DraftArgs
 
     target = _target()
-    with torch.no_grad():
-        # Fresh norms, sinks and mHC mixes match on both sides; give the source its own values.
-        for layer_id in _PAIRED_LAYERS:
-            paired = target.model.layers[str(layer_id)]
-            for module in (
-                paired.attn.sinks_param,
-                paired.attn.q_norm,
-                paired.attn.kv_norm,
-                paired.attn_norm,
-                paired.ffn_norm,
-                paired.attn_hc,
-                paired.ffn_hc,
-            ):
-                for parameter in module.parameters():
-                    parameter.normal_(std=0.5)
+    for layer_id in _PAIRED_LAYERS:
+        paired = target.model.layers[str(layer_id)]
+        _randomize(
+            paired.attn.sinks_param,
+            paired.attn.q_norm,
+            paired.attn.kv_norm,
+            paired.attn_norm,
+            paired.ffn_norm,
+            paired.attn_hc,
+            paired.ffn_hc,
+        )
     recipe = TrainDFly2Recipe.__new__(TrainDFly2Recipe)
     recipe.cfg = ConfigNode({"recipe_args": {"draft_attn_backend": "eager", "confidence_head_stop_gradient": False}})
     recipe.target_model = target
@@ -745,13 +738,8 @@ def test_recipe_starts_each_draft_layer_from_its_paired_target_layer() -> None:
     assert draft.confidence_head is not None and draft.dfly2_config.confidence_head_stop_gradient is False
     for layer, layer_id in zip(draft.layers, _PAIRED_LAYERS):
         source = target.model.layers[str(layer_id)]
-        pairs = [
-            (layer.attn, source.attn, ("wq_a", "q_norm", "wq_b", "wkv", "kv_norm", "wo_a", "wo_b", "sinks_param")),
-            (layer, source, ("attn_norm", "ffn_norm", "attn_hc", "ffn_hc")),
-            (layer.ffn, source.ffn, ("shared_experts",)),
-        ]
-        for draft_parent, target_parent, names in pairs:
-            for name in names:
-                theirs = getattr(target_parent, name).state_dict()
-                for key, value in getattr(draft_parent, name).state_dict().items():
-                    torch.testing.assert_close(value, theirs[key], rtol=0, atol=0, msg=f"{layer_id}.{name}.{key}")
+        _assert_copied(
+            layer.attn, source.attn, ("wq_a", "q_norm", "wq_b", "wkv", "kv_norm", "wo_a", "wo_b", "sinks_param")
+        )
+        _assert_copied(layer, source, ("attn_norm", "ffn_norm", "attn_hc", "ffn_hc"))
+        _assert_copied(layer.ffn, source.ffn, ("shared_experts",))

@@ -74,7 +74,6 @@ def test_dropped_blocks_and_sequence_start_anchors_read_nothing_from_the_context
 
 
 def _outputs(draft_logits: torch.Tensor, target_logits: torch.Tensor, eval_mask: torch.Tensor, confidence=None):
-    batch, blocks, drafted, _ = draft_logits.shape
     return DSparkForwardOutput(
         draft_logits=draft_logits,
         target_ids=target_logits.argmax(-1),
@@ -83,6 +82,10 @@ def _outputs(draft_logits: torch.Tensor, target_logits: torch.Tensor, eval_mask:
         confidence_pred=confidence,
         aligned_target_logits=target_logits,
     )
+
+
+def _loss(outputs: DSparkForwardOutput):
+    return compute_dfly2_loss(outputs=outputs, dpace_alpha=0.5, lk_eta=3.0, confidence_head_alpha=1.0)
 
 
 def _reference_loss(draft_logits, target_logits, target_ids, mask, alpha, eta):
@@ -109,7 +112,7 @@ def test_objective_matches_the_written_out_formula() -> None:
     mask[0, 1, 2:] = False
     mask[1, 2] = False
     outputs = _outputs(draft_logits, target_logits, mask)
-    loss, terms = compute_dfly2_loss(outputs=outputs, dpace_alpha=0.5, lk_eta=3.0, confidence_head_alpha=1.0)
+    loss, terms = _loss(outputs)
     expected, expected_tv = _reference_loss(draft_logits, target_logits, outputs.target_ids, mask, 0.5, 3.0)
     torch.testing.assert_close(loss, expected, rtol=1e-5, atol=1e-6)
     torch.testing.assert_close(terms["l1_loss"], expected_tv, rtol=1e-5, atol=1e-6)
@@ -125,9 +128,7 @@ def test_objective_matches_the_written_out_formula() -> None:
 def test_identical_distributions_give_zero_distillation_and_full_acceptance() -> None:
     logits = torch.randn(1, 2, 3, 7)
     mask = torch.ones(1, 2, 3, dtype=torch.bool)
-    loss, terms = compute_dfly2_loss(
-        outputs=_outputs(logits.clone(), logits, mask), dpace_alpha=0.5, lk_eta=3.0, confidence_head_alpha=1.0
-    )
+    loss, terms = _loss(_outputs(logits.clone(), logits, mask))
     torch.testing.assert_close(loss, torch.zeros(()), atol=1e-6, rtol=0)
     torch.testing.assert_close(terms["accept_rate_per_pos_num"], terms["accept_rate_per_pos_den"])
     # Every drafted token accepted: tau counts the anchor plus the three drafted tokens.
@@ -140,15 +141,8 @@ def test_confidence_head_regresses_the_acceptance_probability() -> None:
     target_logits = torch.randn(1, 2, 3, 7)
     mask = torch.ones(1, 2, 3, dtype=torch.bool)
     confidence = torch.zeros(1, 2, 3, requires_grad=True)
-    _, without = compute_dfly2_loss(
-        outputs=_outputs(draft_logits, target_logits, mask), dpace_alpha=0.5, lk_eta=3.0, confidence_head_alpha=1.0
-    )
-    loss, terms = compute_dfly2_loss(
-        outputs=_outputs(draft_logits, target_logits, mask, confidence),
-        dpace_alpha=0.5,
-        lk_eta=3.0,
-        confidence_head_alpha=1.0,
-    )
+    _, without = _loss(_outputs(draft_logits, target_logits, mask))
+    loss, terms = _loss(_outputs(draft_logits, target_logits, mask, confidence))
     # At logit 0 the BCE is log 2 for any target; the loss adds it on top of the LK term.
     torch.testing.assert_close(terms["confidence_loss"], torch.tensor(2.0).log())
     torch.testing.assert_close(terms["loss"], without["loss"] + terms["confidence_loss"])
