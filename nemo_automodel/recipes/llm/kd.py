@@ -867,6 +867,7 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
         loss_buffer = []
         num_batches = len(batches)
         self._set_moe_aux_loss_backward_scale(num_batches=num_batches, num_label_tokens=num_label_tokens)
+        hook_metrics = self._run_train_step_start_hooks()
 
         # number of tokens in the batch, excluding any tail padding.
         num_tokens_in_batch = torch.tensor(
@@ -902,6 +903,8 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
         for opt in self.optimizer:
             opt.step()
             opt.zero_grad()
+
+        self._run_optimizer_step_hooks()
 
         if self.lr_scheduler is not None:
             for scheduler in self.lr_scheduler:
@@ -949,6 +952,7 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
                 "num_label_tokens": num_label_tokens,
                 "kd_ratio": self.kd_ratio,
                 "temperature": getattr(self.kd_loss_fn, "temperature", float("nan")),
+                **hook_metrics,
             },
         )
 
@@ -968,6 +972,7 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
         num_tokens_in_batch = self._dp_allreduce(num_tokens_in_batch).item()
         num_batches = len(batches)
         self._set_moe_aux_loss_backward_scale(num_batches=num_batches, num_label_tokens=num_label_tokens)
+        hook_metrics = self._run_train_step_start_hooks()
 
         prepare_for_grad_accumulation(self.model_parts, pp_enabled=True)
 
@@ -1004,6 +1009,8 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
         for opt in self.optimizer:
             opt.step()
             opt.zero_grad()
+
+        self._run_optimizer_step_hooks()
 
         if hasattr(self.model_parts[0], "update_moe_gate_bias"):
             for mp in self.model_parts:
@@ -1092,6 +1099,7 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
                 "num_label_tokens": num_label_tokens,
                 "kd_ratio": self.kd_ratio,
                 "temperature": getattr(self.kd_loss_fn, "temperature", float("nan")),
+                **hook_metrics,
             },
         )
 

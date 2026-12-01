@@ -244,3 +244,66 @@ def test_llm_kd_validation_uses_loss_ignore_index(monkeypatch):
     assert seen_num_label_tokens == [2]
     assert metrics.metrics["num_label_tokens"] == 2
     assert metrics.metrics["val_loss"] == pytest.approx(1.0)
+
+
+class _HookedModel(_MixedMeshModel):
+    """Records the optional model training hooks the recipe calls around the optimizer step."""
+
+    def __init__(self, expert_mesh: DeviceMesh, dense_mesh: DeviceMesh) -> None:
+        super().__init__(expert_mesh, dense_mesh)
+        self.events = []
+
+    def on_train_step_start(self, step, dp_group):
+        self.events.append(("step_start", step, dp_group))
+        return {"num_loops": 2.0}
+
+    def on_optimizer_step(self, optimizer):
+        # Called after the update: the parameter already holds the stepped value.
+        self.events.append(("optimizer_step", optimizer, self.dense.to_local().item()))
+
+
+@pytest.mark.parametrize("pp_enabled", [False, True])
+def test_llm_kd_step_calls_model_training_hooks(single_rank_gloo, pp_enabled):
+    """KD calls the student's step-start hook before the forward and its optimizer hook after the update."""
+    expert_mesh = DeviceMesh("cpu", torch.tensor([0]), mesh_dim_names=("ep",))
+    dense_mesh = DeviceMesh("cpu", torch.tensor([0]), mesh_dim_names=("dp_shard_cp",))
+    model = _HookedModel(expert_mesh, dense_mesh)
+    _set_grads(model, expert_grad=0.0, dense_grad=1.0)
+
+    if pp_enabled:
+        pp_mesh = DeviceMesh("cpu", torch.tensor([0]), mesh_dim_names=("pp",))
+        device_mesh = Mock()
+        device_mesh.mesh_dim_names = ("pp", "tp")
+        device_mesh.mesh = torch.tensor([0])
+        device_mesh.__getitem__ = Mock(
+            side_effect=lambda axis: pp_mesh if axis == "pp" else Mock(size=Mock(return_value=1))
+        )
+    else:
+        device_mesh = DeviceMesh("cpu", torch.tensor([0]), mesh_dim_names=("tp",))
+    recipe = _make_recipe(model, device_mesh, expert_mesh)
+    recipe._get_dp_process_group = lambda include_cp=True: None
+
+    def forward(*args, **kwargs):
+        model.events.append("forward")
+        if pp_enabled:
+            kwargs["loss_buffer"].append(torch.tensor(1.0))
+            return None
+        return torch.tensor(1.0), torch.tensor(0.75), torch.tensor(0.25)
+
+    if pp_enabled:
+        recipe.pp_enabled = True
+        recipe.pp = SimpleNamespace(pp_batch_size=1, pp_microbatch_size=1)
+        recipe.dist_env = SimpleNamespace(device=torch.device("cpu"), rank=0, is_main=True)
+        recipe._forward_backward_step_pp = Mock(
+            side_effect=lambda i, batch, loss_buffer, num_label_tokens, num_batches: forward(loss_buffer=loss_buffer)
+        )
+    else:
+        recipe._forward_backward_step = Mock(side_effect=forward)
+
+    metrics = recipe._run_train_optim_step([{"labels": torch.tensor([[1, 2]])}], max_grad_norm=None)
+
+    assert [e if isinstance(e, str) else e[0] for e in model.events] == ["step_start", "forward", "optimizer_step"]
+    assert model.events[0][1:] == (1, None)
+    assert model.events[2][1] is recipe.optimizer[0]
+    assert model.events[2][2] < 20.0  # the hook saw the updated parameter
+    assert metrics.metrics["num_loops"] == 2.0
