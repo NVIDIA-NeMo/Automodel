@@ -16,6 +16,7 @@
 # Over the default 5s budget on purpose: this module drives git through subprocesses over throwaway repositories.
 # Shrink the work or the process count before raising this further.
 
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -40,6 +41,35 @@ def test_model_card_path_aliases_preserve_published_paths():
 
 def test_changed_model_cards_match_linked_recipe_identity():
     _validate_changed_card_identity(Path(__file__).resolve().parents[5])
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "rejected"),
+    [
+        ("(/get-started/installation)", "(../../../../guides/installation.mdx)", False),
+        ("org/Other-7B)", "org/Another-7B)", True),
+    ],
+)
+def test_changed_card_identity_checks_only_identity_edits(tmp_path: Path, old: str, new: str, rejected: bool):
+    card = tmp_path / "docs/model-coverage/llm/org/model.mdx"
+    card.parent.mkdir(parents=True)
+    # The committed card already violates the rule: its title does not match its primary checkpoint.
+    card.write_text(
+        '---\ntitle: "Model-7B"\nslug: model-coverage/large-language-models/org/Model-7B\n---\n'
+        "[Checkpoint](https://huggingface.co/org/Other-7B)\n[Install](/get-started/installation)\n"
+    )
+    git = ["git", "-C", str(tmp_path), "-c", "core.hooksPath=/dev/null"]
+    git += ["-c", "user.name=Test", "-c", "user.email=test@example.com"]
+    for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "base"]):
+        subprocess.run([*git, *args], check=True, capture_output=True)
+    subprocess.run([*git, "update-ref", "refs/remotes/origin/main", "HEAD"], check=True, capture_output=True)
+    card.write_text(card.read_text().replace(old, new))
+
+    if rejected:
+        with pytest.raises(ValueError, match="title must match the primary HF checkpoint"):
+            _validate_changed_card_identity(tmp_path)
+    else:
+        _validate_changed_card_identity(tmp_path)
 
 
 @pytest.mark.parametrize(

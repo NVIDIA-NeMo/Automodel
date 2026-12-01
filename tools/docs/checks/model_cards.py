@@ -21,6 +21,7 @@ from pathlib import Path
 import yaml
 
 from tools.docs.build.coverage_tables import (
+    RECIPE_LINK_PATTERN,
     _iter_pretrained_model_ids,
     _read_documented_recipe,
 )
@@ -148,6 +149,29 @@ def _validate_card_aliases(repo_root: Path) -> None:
             raise ValueError(f"Compatibility card must stay synchronized with {canonical}: {alias}")
 
 
+def _card_identity(document: str) -> tuple[str, list[str], list[str]]:
+    """Return the frontmatter and checkpoint links that a model card's identity depends on."""
+    frontmatter = document.split("---", 2)[1] if document.startswith("---") else ""
+    return (
+        frontmatter,
+        re.findall("https://huggingface\\.co/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", document),
+        [match[0] for match in RECIPE_LINK_PATTERN.finditer(document)],
+    )
+
+
+def _identity_changed(repo_root: Path, base: str, card: Path) -> bool:
+    """Return whether a model card is new or its identity differs from the merge base."""
+    previous = subprocess.run(
+        ["git", "show", f"{base}:{card.relative_to(repo_root).as_posix()}"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    current = card.read_text(encoding="utf-8")
+    return previous.returncode != 0 or _card_identity(previous.stdout) != _card_identity(current)
+
+
 def _validate_changed_card_identity(repo_root: Path) -> None:
     base = subprocess.check_output(["git", "merge-base", "HEAD", "origin/main"], cwd=repo_root, text=True).strip()
     changed = subprocess.check_output(
@@ -158,11 +182,14 @@ def _validate_changed_card_identity(repo_root: Path) -> None:
     changed += subprocess.check_output(
         ["git", "ls-files", "--others", "--exclude-standard", "--", "docs"], cwd=repo_root, text=True
     ).splitlines()
-    changed += [f"docs/model-coverage/{kind}/stepfun-ai/step-5-preview-bf16.mdx" for kind in ("llm", "vlm")]
     cards = set(_model_card_paths(repo_root))
     aliases = _model_card_aliases(repo_root)
     canonical_paths = {aliases.get(repo_root / relative, repo_root / relative) for relative in changed}
-    for card in sorted(canonical_paths):
+    # Link and prose edits leave a card's identity alone, so only new cards and identity edits are checked.
+    edited = {card for card in canonical_paths & cards if _identity_changed(repo_root, base, card)}
+    forced = [f"docs/model-coverage/{kind}/stepfun-ai/step-5-preview-bf16.mdx" for kind in ("llm", "vlm")]
+    edited |= {aliases.get(repo_root / relative, repo_root / relative) for relative in forced}
+    for card in sorted(edited):
         if card in cards:
             _validate_model_card_recipe_identity(repo_root, card)
 

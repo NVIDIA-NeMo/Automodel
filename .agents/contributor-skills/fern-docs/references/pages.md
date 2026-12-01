@@ -40,8 +40,9 @@
 Keep the existing model-card filename and directory when the released checkpoint
 name differs from the original MDX name. Update its frontmatter `title`, `description`, and
 explicit `slug`, Hugging Face links, and linked recipe checkpoint IDs to the
-released identity. Update the sidebar label and provider-index link, leaving the
-navigation `path` pointed at the original MDX file. For example, an existing
+released identity. Update the sidebar label and the provider-index label; the
+provider-index link and the navigation `path` keep pointing at the original MDX
+file. For example, an existing
 `preview-name.mdx` can use:
 
 ```yaml
