@@ -788,7 +788,9 @@ def apply_lora_to_linear_modules(
                     alpha=peft_config.alpha,
                     lora_A_init_method=peft_config.lora_A_init,
                     lora_dtype=lora_dtype,
-                    expert_weight_format=peft_config.expert_weight_format,
+                    expert_weight_format=(
+                        "unquantized" if module.config.keep_float_experts else peft_config.expert_weight_format
+                    ),
                 )
 
                 model.set_submodule(name, new_module)

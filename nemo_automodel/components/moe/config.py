@@ -72,6 +72,9 @@ class MoEConfig:
     # expert selection so RL training reuses the rollout's routing decisions. See
     # nemo_automodel.components.moe.router_replay.
     enable_routing_replay: bool = False
+    # Keep this layer's routed experts in floating point when peft.expert_weight_format: nvfp4 packs the
+    # others: a quantized checkpoint can leave the experts of some layers unquantized.
+    keep_float_experts: bool = False
     # Optional per-layer configs for models whose MoE layers differ in expert count, width or
     # top-k. Keys are backbone layer indices. When None, every MoE layer uses this config.
     layer_configs: dict[int, "MoEConfig"] | None = None

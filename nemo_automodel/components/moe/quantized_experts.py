@@ -565,10 +565,13 @@ class NVFP4ExpertStorageMixin:
         """Names of the packed codes, e4m3 block scales and fp32 row scales replacing base projection ``name``."""
         return name + "_nvfp4", name + "_scales", name + "_global"
 
+    # Set by the subclasses whose forward applies the router weight after the down projection.
+    supports_router_weight_after_down = False
+
     def _validate_nvfp4_config(self) -> None:
         """Reject execution modes that the packed expert computation does not implement."""
-        if self.config.apply_router_weight_after_down:
-            raise NotImplementedError("NVFP4 experts do not support apply_router_weight_after_down=True.")
+        if self.config.apply_router_weight_after_down and not self.supports_router_weight_after_down:
+            raise NotImplementedError(f"{type(self).__name__} does not support apply_router_weight_after_down=True.")
         # DeepEP experts always use native grouped MM; only plain experts can select the loop backend.
         if isinstance(self, GroupedExperts) and not self.use_torch_mm:
             raise NotImplementedError(
@@ -1307,7 +1310,7 @@ def apply_nvfp4_to_moe_experts(model: nn.Module) -> nn.Module:
             if isinstance(module, NVFP4ExpertStorageMixin):
                 continue
             new_cls = frozen_conversions.get(type(module))
-            if new_cls is None:
+            if new_cls is None or module.config.keep_float_experts:
                 continue
             new_module = new_cls(module)
             parent_name, _, child_name = name.rpartition(".")
@@ -1346,9 +1349,11 @@ def validate_nvfp4_checkpoint_config(checkpoint_dir: str) -> None:
     ``config.json``'s ``quantization_config``. The packed storage implements NVFP4 with 16-column blocks and
     experts-only quantization (the dense projections, attention, router, norms and embeddings must stay in
     floating point: they are loaded by the ordinary base load). The safetensors headers of a local checkpoint are
-    then checked against the per-expert layout the state-dict adapters map onto the packed parameters: every
-    routed-expert projection must carry ``weight`` (``U8`` or ``I8`` codes, [out, in / 2]), ``weight_scale``
-    (``F8_E4M3``, [out, in / NVFP4_BLOCK_SIZE]) and a scalar ``F32`` ``weight_scale_2``. The checkpoint load
+    then checked against the layouts the state-dict adapters map onto the packed parameters: every routed-expert
+    projection must carry ``weight`` (``U8`` or ``I8`` codes, [out, in / 2]), ``weight_scale`` (``F8_E4M3``,
+    [out, in / NVFP4_BLOCK_SIZE]) and a scalar ``F32`` ``weight_scale_2``. A stacked export holds the same three
+    tensors per layer with a leading expert axis and one ``weight_scale_2`` per expert (two for a fused gate/up
+    projection); its unquantized layers keep floating-point experts. The checkpoint load
     enforces shapes only and copies with dtype conversion, so a wrongly typed export would otherwise load silently.
     A checkpoint that also quantized the dense layers fails later in the base load.
 
@@ -1393,8 +1398,11 @@ def validate_nvfp4_checkpoint_config(checkpoint_dir: str) -> None:
     _validate_nvfp4_expert_tensor_headers(checkpoint_dir)
 
 
+# ModelOpt NVFP4 expert tensors: per expert as "experts.{E}.{proj}.weight" plus "_scale" / "_scale_2", or stacked
+# over a leading expert axis as "experts.{proj}" plus "_weight_scale" / "_weight_scale_2".
 _NVFP4_EXPERT_TENSOR = re.compile(
-    r"\.experts\.\d+\.(?:gate_proj|up_proj|down_proj)\.(weight|weight_scale|weight_scale_2)$"
+    r"\.experts\.(?:\d+\.(?:gate_proj|up_proj|down_proj)\.weight|(?P<stacked>gate_up_proj|down_proj))"
+    r"(?P<scale>(?:_weight)?_scale(?:_2)?)?$"
 )
 _NVFP4_EXPERT_TENSOR_DTYPES = {"weight": ("U8", "I8"), "weight_scale": ("F8_E4M3",), "weight_scale_2": ("F32",)}
 
@@ -1404,8 +1412,8 @@ def _validate_nvfp4_expert_tensor_headers(checkpoint_dir: str) -> None:
     files = sorted(glob.glob(os.path.join(checkpoint_dir, "*.safetensors")))
     if not files:
         return
-    # "<...>.experts.{E}.{proj}" -> {suffix: shape}
-    projections: dict[str, dict[str, list[int]]] = {}
+    # (projection name, whether it is stacked over experts) -> {suffix: shape}
+    projections: dict[tuple[str, bool], dict[str, list[int]]] = {}
     for file_name in files:
         with open(file_name, "rb") as stream:
             header_size = int.from_bytes(stream.read(8), "little")
@@ -1414,33 +1422,41 @@ def _validate_nvfp4_expert_tensor_headers(checkpoint_dir: str) -> None:
             match = _NVFP4_EXPERT_TENSOR.search(key)
             if match is None:
                 continue
-            suffix = match.group(1)
+            stacked = match["stacked"] is not None
+            suffix = "weight" + (match["scale"] or "").removeprefix("_weight")
             dtype = entry.get("dtype")
+            if stacked and suffix == "weight" and dtype in ("BF16", "F16", "F32"):
+                continue  # a stacked export keeps the experts of its unquantized layers under the same name
             if dtype not in _NVFP4_EXPERT_TENSOR_DTYPES[suffix]:
                 raise ValueError(
                     f"{key}: expected dtype {' or '.join(_NVFP4_EXPERT_TENSOR_DTYPES[suffix])} for a ModelOpt NVFP4 "
                     f"expert {suffix}, found {dtype!r}; expert_weight_format='nvfp4' needs an experts-only NVFP4 export"
                 )
-            projections.setdefault(key[: -len(suffix) - 1], {})[suffix] = list(entry.get("shape", []))
+            name = key[: match.end("stacked")] if stacked else key[: -len(suffix) - 1]
+            projections.setdefault((name, stacked), {})[suffix] = list(entry.get("shape", []))
     if not projections:
         raise ValueError(
             f"{checkpoint_dir}: no routed-expert weight / weight_scale / weight_scale_2 tensors found; "
             "expert_weight_format='nvfp4' needs an experts-only ModelOpt NVFP4 export"
         )
-    for name, shapes in projections.items():
+    for (name, stacked), shapes in projections.items():
         missing = [suffix for suffix in _NVFP4_EXPERT_TENSOR_DTYPES if suffix not in shapes]
         if missing:
             raise ValueError(f"{name}: missing {missing} in the checkpoint (ModelOpt NVFP4 layout)")
         weight, scales, tensor_scale = shapes["weight"], shapes["weight_scale"], shapes["weight_scale_2"]
         if (
-            len(weight) != 2
-            or len(scales) != 2
-            or scales[0] != weight[0]
-            or scales[1] * NVFP4_BLOCK_SIZE != weight[1] * 2
+            len(weight) != (3 if stacked else 2)
+            or scales[:-1] != weight[:-1]
+            or scales[-1] * NVFP4_BLOCK_SIZE != weight[-1] * 2
         ):
             raise ValueError(
                 f"{name}: weight_scale shape {scales} does not match packed weight shape {weight} "
                 f"(one float8_e4m3fn scale per {NVFP4_BLOCK_SIZE} columns)"
             )
-        if math.prod(tensor_scale) != 1:
-            raise ValueError(f"{name}: weight_scale_2 must be a scalar, found shape {tensor_scale}")
+        # A stacked tensor holds one scale per expert, and two for the fused gate/up projection.
+        scale_count = weight[0] * (2 if name.endswith("gate_up_proj") else 1) if stacked else 1
+        if math.prod(tensor_scale) != scale_count:
+            raise ValueError(
+                f"{name}: weight_scale_2 must hold {scale_count} value(s), a scalar per projection, "
+                f"found shape {tensor_scale}"
+            )

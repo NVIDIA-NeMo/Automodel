@@ -32,6 +32,7 @@ from nemo_automodel.components.moe.experts import (
     GroupedExperts,
     GroupedExpertsDeepEP,
     _apply_bias,
+    _apply_router_weight_fp32,
     _permute_tokens_for_grouped_mm,
 )
 from nemo_automodel.components.moe.quantized_experts import NVFP4ExpertStorageMixin
@@ -50,6 +51,8 @@ class GroupedExpertsLoRANVFP4(NVFP4ExpertStorageMixin, GroupedExpertsLoRA):
     per-expert NVFP4 checkpoint through the model's state-dict adapter; materialized base weights are
     quantized immediately.
     """
+
+    supports_router_weight_after_down = True
 
     def __init__(
         self,
@@ -84,8 +87,8 @@ class GroupedExpertsLoRANVFP4(NVFP4ExpertStorageMixin, GroupedExpertsLoRA):
         NVFP4GroupedMM over the packed weights. ``x`` is [tokens, hidden],
         ``token_mask`` is [tokens], and ``weights`` / ``indices`` are [tokens, topk].
         ``post_expert_output`` preserves [routed_tokens, hidden] after the down
-        projection and before combining tokens. After-down router weighting
-        is rejected by the packed storage constructor.
+        projection, before the router weight of ``apply_router_weight_after_down``
+        and before combining tokens.
         """
         assert not isinstance(x, DTensor)
         input_dtype = x.dtype
@@ -180,6 +183,8 @@ class GroupedExpertsLoRANVFP4(NVFP4ExpertStorageMixin, GroupedExpertsLoRA):
         if tokens_per_expert.sum() > 0:
             permuted_x = x[sorted_token_ids]
             permuted_probs = sorted_weights.unsqueeze(-1)
+            after_down = self.config.apply_router_weight_after_down
+            activation_probs = torch.ones_like(permuted_probs) if after_down else permuted_probs
 
             gate_up_proj_bias: torch.Tensor | None = None
             down_proj_bias: torch.Tensor | None = None
@@ -199,7 +204,7 @@ class GroupedExpertsLoRANVFP4(NVFP4ExpertStorageMixin, GroupedExpertsLoRA):
                 assert gate_up_proj_bias is not None
                 output1 = _apply_bias(output1, gate_up_proj_bias, tokens_per_expert)
 
-            output1 = self.expert_activation_grouped(output1, permuted_probs)
+            output1 = self.expert_activation_grouped(output1, activation_probs)
 
             # Down projection + LoRA
             output2 = self._nvfp4_base_mm(output1, "down_projs", offs)
@@ -209,10 +214,14 @@ class GroupedExpertsLoRANVFP4(NVFP4ExpertStorageMixin, GroupedExpertsLoRA):
 
             if self.expert_bias:
                 assert down_proj_bias is not None
-                output2 = _apply_bias(output2, down_proj_bias, tokens_per_expert, permuted_probs)
+                output2 = _apply_bias(
+                    output2, down_proj_bias, tokens_per_expert, None if after_down else permuted_probs
+                )
 
             if post_expert_output is not None:
                 output2 = post_expert_output(output2)
+            if after_down:
+                output2 = _apply_router_weight_fp32(output2, permuted_probs, torch.float32)
             scatter_ids = sorted_token_ids.unsqueeze(1).expand_as(output2)
             y.scatter_add_(0, scatter_ids, output2.float())
         else:
@@ -248,6 +257,8 @@ class GroupedExpertsDeepEPLoRANVFP4(NVFP4ExpertStorageMixin, GroupedExpertsDeepE
     model's state-dict adapter; materialized bases are quantized immediately.
     """
 
+    supports_router_weight_after_down = True
+
     def __init__(
         self,
         orig_module: GroupedExpertsDeepEP,
@@ -281,8 +292,8 @@ class GroupedExpertsDeepEPLoRANVFP4(NVFP4ExpertStorageMixin, GroupedExpertsDeepE
         grouped GEMMs with ``NVFP4GroupedMM`` over the packed weights. ``x`` is
         [local_tokens, hidden], ``token_mask`` is [local_tokens], and ``weights`` /
         ``indices`` are [local_tokens, topk]. ``post_expert_output`` preserves
-        [routed_tokens, hidden] after the down projection and before unpermutation.
-        After-down router weighting is rejected by the packed storage constructor.
+        [routed_tokens, hidden] after the down projection, before the router weight of
+        ``apply_router_weight_after_down`` and before unpermutation.
         """
         assert not isinstance(x, DTensor)
         assert self.n_routed_experts % self.ep_size == 0
@@ -290,6 +301,8 @@ class GroupedExpertsDeepEPLoRANVFP4(NVFP4ExpertStorageMixin, GroupedExpertsDeepE
         permuted_local_hidden_states, tokens_per_expert, permuted_probs = self._dispatch_tokens(
             x, token_mask, weights, indices
         )
+        after_down = self.config.apply_router_weight_after_down
+        activation_probs = torch.ones_like(permuted_probs) if after_down else permuted_probs
 
         lora_gate_and_up_A, lora_gate_and_up_B = _pad_lora_rank_for_grouped_mm(
             _to_grouped_mm_operand(self.lora_gate_and_up_A, x.dtype),
@@ -317,7 +330,7 @@ class GroupedExpertsDeepEPLoRANVFP4(NVFP4ExpertStorageMixin, GroupedExpertsDeepE
                 assert self.down_proj_bias is not None
                 output1 = _apply_bias(output1, _to_local(self.gate_up_proj_bias), tokens_per_expert)
 
-            output1 = self.expert_activation(output1, permuted_probs)
+            output1 = self.expert_activation(output1, activation_probs)
 
             # Down projection (NVFP4 base) + LoRA
             output2 = self._nvfp4_base_mm(output1, "down_projs", offs)
@@ -328,7 +341,9 @@ class GroupedExpertsDeepEPLoRANVFP4(NVFP4ExpertStorageMixin, GroupedExpertsDeepE
             if self.expert_bias:
                 assert self.gate_up_proj_bias is not None
                 assert self.down_proj_bias is not None
-                output2 = _apply_bias(output2, _to_local(self.down_proj_bias), tokens_per_expert, permuted_probs)
+                output2 = _apply_bias(
+                    output2, _to_local(self.down_proj_bias), tokens_per_expert, None if after_down else permuted_probs
+                )
         else:
             # Dummy computation for gradient flow; dequantize only expert 0.
             gate_up_w0 = self._nvfp4_dequant_expert0("gate_and_up_projs", x.dtype)
@@ -344,6 +359,9 @@ class GroupedExpertsDeepEPLoRANVFP4(NVFP4ExpertStorageMixin, GroupedExpertsDeepE
 
         if post_expert_output is not None:
             output2 = post_expert_output(output2)
+        if after_down:
+            # The combine expects the activation dtype: multiply in FP32, then cast back.
+            output2 = _apply_router_weight_fp32(output2, permuted_probs, x.dtype)
         assert self.token_dispatcher is not None
         y = self.token_dispatcher.token_unpermutation(output2)
         return y
