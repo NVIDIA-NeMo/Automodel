@@ -125,8 +125,13 @@ class ErgoTokenizer(PreTrainedTokenizer):
         for piece, index in self.control_ids.items():
             if self.sp_model.id_to_piece(index) != piece or not self.sp_model.is_control(index):
                 raise ValueError(f"Ergo chat requires SentencePiece CONTROL piece {piece}")
-        for name in ("bos", "eos", "pad", "unk"):
-            index = getattr(self.sp_model, f"{name}_id")()
+        special_ids = {
+            "bos": self.sp_model.bos_id(),
+            "eos": self.sp_model.eos_id(),
+            "pad": self.sp_model.pad_id(),
+            "unk": self.sp_model.unk_id(),
+        }
+        for name, index in special_ids.items():
             if index >= 0:
                 kwargs.setdefault(f"{name}_token", self.sp_model.id_to_piece(index))
         kwargs["chat_template"] = CHAT_PROTOCOL

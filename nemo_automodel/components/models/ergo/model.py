@@ -138,6 +138,7 @@ class ErgoForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
     tie_word_embeddings_support: TieSupport = TieSupport.UNTIED_ONLY
     _pp_keep_self_forward: bool = True
     _pp_return_hidden_states_supported: bool = True
+    _pp_return_hidden_states: bool = False
     parallelizer = ErgoParallelizer()
     _keep_in_fp32_modules_strict = [
         "embed_tokens",
@@ -320,7 +321,7 @@ class ErgoForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
                 raise ValueError("Only Ergo's final pipeline stage can compute a language-model loss")
             return CausalLMOutputWithPast(logits=hidden, hidden_states=hidden)
         hidden = hidden.to(self.compute_dtype)
-        if getattr(self, "_pp_return_hidden_states", False) is True:
+        if self._pp_return_hidden_states:
             if labels is not None:
                 raise ValueError("Pipeline hidden-state output requires an external loss")
             return hidden
@@ -357,7 +358,7 @@ class ErgoForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
             device="meta",
             dtype=torch.long if is_first else torch.float32,
         )
-        hidden_output = self.lm_head is None or getattr(self, "_pp_return_hidden_states", False) is True
+        hidden_output = self.lm_head is None or self._pp_return_hidden_states
         width = self.config.hidden_size if hidden_output else self.config.vocab_size
         output_dtype = (
             torch.float32

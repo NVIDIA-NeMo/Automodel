@@ -206,6 +206,9 @@ class ErgoDenseFFN(nn.Module):
 class ErgoMoE(MoE):
     """Common routed experts plus independently normalized shared ReLU² FFN."""
 
+    # Set once ``__init__`` has attached the per-expert output norm to the expert module.
+    _expert_norm_attached: bool = False
+
     def __init__(self, config: ErgoConfig, moe_config: MoEConfig, backend: BackendConfig) -> None:
         backend = replace(backend, gate_precision=torch.float32)
         # Only the grouped GEMM expert paths call the per-expert output norm. The per-expert loop
@@ -222,16 +225,18 @@ class ErgoMoE(MoE):
         self.experts.output_transform = ErgoExpertOutputNorm(
             config.num_experts, config.hidden_size, config.rms_norm_eps, compile_norm=backend.compile_norm
         )
+        self._expert_norm_attached = True
         self.shared = ErgoDenseFFN(config.hidden_size, config.shared_intermediate_size, backend, moe_config.dtype)
         self.shared_norm = ErgoComputeRMSNorm(config.hidden_size, config.rms_norm_eps)
 
     def __setattr__(self, name: str, value: torch.Tensor | nn.Module | None) -> None:
         """Keep the output norm with the experts when LoRA replaces the expert module, and freeze it."""
-        if name == "experts" and isinstance(value, nn.Module):
-            norm = getattr(self._modules.get("experts"), "output_transform", None)
-            if norm is not None and getattr(value, "output_transform", None) is None:
-                value.output_transform = norm.requires_grad_(False)
+        if name != "experts" or not self._expert_norm_attached:
+            super().__setattr__(name, value)
+            return
+        norm = self.experts.output_transform
         super().__setattr__(name, value)
+        self.experts.output_transform = norm.requires_grad_(False)
 
     def forward(self, x: torch.Tensor, padding_mask: torch.Tensor | None = None) -> torch.Tensor:
         """Normalize routes before weighted reduction; add normalized shared rows."""
