@@ -175,9 +175,14 @@ def _validate_provider_sections(repo_root: Path) -> None:
             else:
                 index_document = index_path.read_text(encoding="utf-8")
                 for label, href in re.findall("^- \\[`([^`]+)`\\]\\(([^)]+)\\)$", index_document, re.MULTILINE):
-                    checkpoint_name = href.rstrip("/").rsplit("/", 1)[-1]
-                    label_route = href.rsplit("/", 1)[0] + "/" + label
-                    declared_alias = redirects.get("/nemo/automodel" + label_route) == "/nemo/automodel" + href
+                    # Checkpoints without a card link to Hugging Face; cards are linked by source path.
+                    destination = href if href.startswith("https://") else _linked_route(index_path, href)
+                    if destination is None:
+                        offenders.append(f"{provider_slug}: provider index link {href!r} does not reach a model card")
+                        continue
+                    checkpoint_name = destination.rstrip("/").rsplit("/", 1)[-1]
+                    label_route = destination.rsplit("/", 1)[0] + "/" + label
+                    declared_alias = redirects.get("/nemo/automodel" + label_route) == "/nemo/automodel" + destination
                     if label.casefold() != checkpoint_name.casefold() and (not declared_alias):
                         offenders.append(
                             f"{provider_slug}: provider index label {label!r} does not match {checkpoint_name!r}"
@@ -288,12 +293,15 @@ def _validate_recipe_routes(repo_root: Path) -> None:
         provider_href = f"/{provider_route}"
         document = index_path.read_text(encoding="utf-8")
         labels = set()
-        for label, href in re.findall("^- \\[`([^`]+)`\\]\\((/model-coverage/[^)]+)\\)$", document, re.MULTILINE):
+        for label, href in re.findall("^- \\[`([^`]+)`\\]\\(([^)]+)\\)$", document, re.MULTILINE):
+            route = _linked_route(index_path, href)
+            if route is None or not route.startswith("/model-coverage/"):
+                continue
             normalized_label = label.casefold()
             if normalized_label in labels:
                 duplicates.append((provider_href, label))
             labels.add(normalized_label)
-            index_routes.setdefault(provider_href, set()).add(href)
+            index_routes.setdefault(provider_href, set()).add(route)
     if duplicates:
         raise ValueError(f"Duplicate model names within one provider index: {duplicates}")
     docs_config = yaml.safe_load((repo_root / "docs" / "fern" / "docs.yml").read_text(encoding="utf-8"))
@@ -381,25 +389,73 @@ def _validate_redirects(repo_root: Path) -> None:
             raise ValueError(f"Published Moonlight route {source} must redirect to {destination}")
 
 
+def _navigated_paths(items: list[_NavigationItem], config_dir: Path) -> set[Path]:
+    paths = set()
+    for item in items:
+        path = item.get("path")
+        if isinstance(path, str):
+            paths.add((config_dir / path).resolve())
+        paths |= _navigated_paths(item.get("contents", []), config_dir)
+    return paths
+
+
+def _linked_route(page: Path, href: str) -> str | None:
+    """Return the published route of the page that a relative source link targets."""
+    target = (page.parent / href.split("#", 1)[0]).resolve()
+    slug = _frontmatter_slug(target) if target.is_file() else None
+    return None if slug is None else f"/{slug}"
+
+
+def _link_targets(document: str) -> list[str]:
+    """Return Markdown and JSX link targets outside fenced and inline code."""
+    targets = []
+    fence = None
+    for line in document.splitlines():
+        fence_match = re.match("\\s*(`{3,}|~{3,})", line)
+        if fence is not None:
+            if fence_match is not None and fence_match.group(1).startswith(fence):
+                fence = None
+        elif fence_match is not None:
+            fence = fence_match.group(1)
+        else:
+            targets += re.findall('(?:\\]\\(|href=\\{?")([^)"\\s]+)', re.sub("`[^`]*`", "", line))
+    return targets
+
+
 def _validate_internal_links(repo_root: Path) -> None:
-    docs_config = yaml.safe_load((repo_root / "docs" / "fern" / "docs.yml").read_text(encoding="utf-8"))
-    redirects = {redirect["source"]: redirect["destination"] for redirect in docs_config["redirects"]}
-    config_path = repo_root / "docs" / "fern" / "versions" / "nightly.yml"
+    """Require page links that resolve both on GitHub and on the Fern site.
+
+    GitHub resolves a link against the source file, and Fern rewrites a relative link to an
+    ``.md`` or ``.mdx`` page in navigation to that page's published route. A site path such as
+    ``/get-started/installation`` only resolves on the site, except for Fern's generated
+    ``llms.txt`` indexes, which have no source file.
+    """
+    docs_root = (repo_root / "docs").resolve()
+    config_path = docs_root / "fern" / "versions" / "nightly.yml"
     navigation = yaml.safe_load(config_path.read_text(encoding="utf-8"))["navigation"]
-    routes = _collect_fern_routes(navigation, config_dir=config_path.parent)
-    broken_links: list[tuple[Path, str]] = []
-    pages = set((repo_root / "docs" / "model-coverage").rglob("*.mdx")) | set(_model_card_paths(repo_root))
-    for page in sorted(pages):
-        document = page.read_text(encoding="utf-8")
-        for link in re.findall("\\]\\((/[^)#?]+)", document):
-            if link == "/model-coverage/llms.txt":
+    navigated = _navigated_paths(navigation, config_path.parent)
+    offenders: list[str] = []
+    for page in sorted(docs_root.rglob("*.md*")):
+        relative = page.relative_to(docs_root)
+        if page.suffix not in {".md", ".mdx"} or relative.parts[0] == "fern":
+            continue
+        for link in _link_targets(page.read_text(encoding="utf-8")):
+            target = link.split("#", 1)[0]
+            if not target or re.match("[A-Za-z][A-Za-z0-9+.-]*:", target):
                 continue
-            route = link.rstrip("/")
-            redirected = redirects.get(f"/nemo/automodel{route}", "").removeprefix("/nemo/automodel")
-            if route not in routes and redirected not in routes:
-                broken_links.append((page.relative_to(repo_root), link))
-    if broken_links:
+            if target.startswith("/"):
+                if not target.endswith("/llms.txt"):
+                    offenders.append(f"{relative}: {link} is a site path; link the page's source file instead")
+                continue
+            resolved = (page.parent / target).resolve()
+            if not resolved.is_file():
+                offenders.append(f"{relative}: {link} does not resolve to a file")
+            elif page in navigated and not resolved.is_relative_to(docs_root):
+                offenders.append(f"{relative}: {link} leaves docs/; link repository files with a GitHub URL")
+            elif page in navigated and resolved.suffix in {".md", ".mdx"} and resolved not in navigated:
+                offenders.append(f"{relative}: {link} is not a page in nightly navigation")
+    if offenders:
         raise ValueError(
-            "Model coverage pages link to missing nightly routes:\n"
-            + "\n".join((f"  - {page}: {link}" for (page, link) in broken_links))
+            "Documentation pages have links that do not resolve on both GitHub and the docs site:\n"
+            + "\n".join((f"  - {offender}" for offender in offenders))
         )

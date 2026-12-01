@@ -15,8 +15,10 @@ live on the `docs-archive` branch, not on `main`.
    frontmatter `title:` as the page H1, so don't add a leading `# H1`.
 2. Use Fern components (`<Note>`, `<Tip>`, `<Info>`, `<Warning>`, `<Error>`),
    not GitHub `> [!NOTE]`. Raw HTML must be valid JSX (`<img ... />`).
-3. Link internal pages without a version prefix (`/get-started/installation`,
-   not `/latest/...`) and reference page images relatively (`./image.png`).
+3. Link internal pages by the relative path to their source file
+   (`../installation.mdx`, not `/get-started/installation`), so the link works
+   on GitHub and on the site, and reference page images relatively
+   (`./image.png`).
 4. Check that changed claims, commands, config keys, and links match current code.
 5. Before committing, run this from the repository root:
 

@@ -133,14 +133,14 @@ position: 1                  # optional — orders auto-discovered pages within 
 
 ## Internal links
 
-Use **version-agnostic** paths — no `/latest/`, `/v0.4/`, or `/nightly/` prefix:
+Link another page by the relative path to its source file, including the `.mdx` extension. From `docs/guides/llm/finetune.mdx`:
 
 ```mdx
-[Install NeMo AutoModel](/get-started/installation)
-[Llama coverage](/model-coverage/large-language-models/llama)
+[Install NeMo AutoModel](../installation.mdx)
+[Model coverage release log](../../model-coverage/overview.mdx#release-log)
 ```
 
-The same MDX backs every version slug; a hard-coded prefix sends readers across versions unintentionally. URL slugs come from explicit `slug:` overrides in the version YAML (set during the migration so URLs stay short while sidebar titles match the verbose published H1s) — so `Install NeMo AutoModel` is at `/get-started/installation`, not `/get-started/install-nemo-automodel`.
+GitHub follows the path to the source file, and Fern rewrites a link that ends in `.md` or `.mdx` to the page's published URL when it builds the site. URL slugs still come from explicit `slug:` overrides in the version YAML or the page frontmatter (set during the migration so URLs stay short while sidebar titles match the verbose published H1s), so `Install NeMo AutoModel` stays at `/get-started/installation`. Link only pages in nightly navigation, because Fern cannot rewrite a link to any other file, and update links to a file when you move it. `check_docs.py` rejects site paths such as `/get-started/installation`, except Fern's generated `llms.txt` indexes, which have no source file.
 
 For cross-repo references (yaml configs, Python source), use absolute GitHub URLs:
 
