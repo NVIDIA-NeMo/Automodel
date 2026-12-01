@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tensor-parallel Dory against the single-device model.
+"""Tensor- and context-parallel Dory against the single-device model.
 
 Each distributed test runs one multi-process world and compares, on every rank, the parallel model with an unsharded
 copy of the same weights: logits, loss, gradients (gathered with ``full_tensor``) and the parameters after optimizer
@@ -38,6 +38,7 @@ from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.dory.model import DoryForCausalLM
 from nemo_automodel.components.models.dory.parallelization import (
     PARALLELIZER,
+    _configure_context_parallel_attention,
     dory_tensor_parallel_plan,
 )
 from tests.unit_tests.models.dory.test_dory_model import tiny_config
@@ -204,6 +205,87 @@ def test_tensor_parallel_matches_single_device_gpu(tmp_path: Path) -> None:
     mp.spawn(_tensor_parallel_worker, args=(2, (tmp_path / "rendezvous").as_uri(), "cuda", 2), nprocs=2, join=True)
 
 
+def _packed_batch(config, lengths, device):
+    from nemo_automodel.components.distributed.context_parallel.utils import make_cp_batch_for_te
+
+    total = sum(lengths)
+    ids = torch.randint(0, config.vocab_size, (1, total), generator=torch.Generator().manual_seed(3)).to(device)
+    positions = torch.cat([torch.arange(n) for n in lengths])[None].to(device)
+
+    def batch():
+        return {
+            "input_ids": ids.clone(),
+            "labels": ids.clone(),
+            "position_ids": positions.clone(),
+            "seq_lens": torch.tensor([lengths], device=device),
+            "seq_lens_padded": torch.tensor([lengths], device=device),
+        }
+
+    return ids[0], batch, make_cp_batch_for_te
+
+
+def _thd_logits(model, batch):
+    keys = ("input_ids", "position_ids", "cu_seqlens", "cu_seqlens_padded", "max_seqlen")
+    return model(**{key: batch[key] for key in keys}, qkv_format="thd").logits.squeeze(0)
+
+
+def _packed_worker(rank: int, world_size: int, rendezvous: str, tp_size: int, cp_size: int) -> None:
+    torch.cuda.set_device(rank)
+    dist.init_process_group("nccl", init_method=rendezvous, rank=rank, world_size=world_size)
+    try:
+        # Three recurrent loops over a 5-token sliding window and full attention; documents of 24 / 16 / 8 tokens
+        # split into 2 * cp_size chunks each, so windows and causal masks cross the context-parallel shards.
+        config = tiny_config(n_recurrent_loops=3)
+        backend = BackendConfig(attn="te", linear="torch", rope_fusion=False)
+        reference, model = _model_pair(config, backend, "cuda", torch.bfloat16)
+        model, mesh = _parallelize(model, world_size, torch.bfloat16, tp_size=tp_size, cp_size=cp_size)
+        cp_mesh = mesh["cp"] if cp_size > 1 else None
+        ids, batch, make_cp_batch_for_te = _packed_batch(config, [24, 16, 8], "cuda")
+        expected = _thd_logits(reference, make_cp_batch_for_te(None, batch()))
+        local_batch, local_indices = make_cp_batch_for_te(cp_mesh, batch(), return_local_indices=True)
+        logits = _full(_thd_logits(model, local_batch))
+
+        # BF16 Transformer Engine attention on both sides; the parallel run only reorders reductions (ring /
+        # all-gather softmax merges, TP all-reduces). Measured: <= 1 BF16 ulp of the |logits| <= 0.5 here and ~1%
+        # relative gradient error. Without the context-parallel K/V exchange the logits differ by ~7e-2.
+        torch.testing.assert_close(logits.float(), expected[local_indices].float(), rtol=0, atol=8e-3)
+        targets = torch.roll(ids, -1)
+        # Each rank's share of the global token-mean loss. FSDP averages the gradients over the cp_size ranks that
+        # hold different tokens, hence the cp_size factor; TP ranks hold the same tokens.
+        share = F.cross_entropy(logits.float(), targets[local_indices], reduction="sum") / ids.numel()
+        (cp_size * share).backward()
+        expected_loss = F.cross_entropy(expected.float(), targets)
+        expected_loss.backward()
+        loss = share.detach().clone()
+        if cp_mesh is not None:
+            dist.all_reduce(loss, group=cp_mesh.get_group())
+        torch.testing.assert_close(loss, expected_loss.detach(), rtol=2e-3, atol=0)
+        reference_params = dict(reference.named_parameters())
+        for name, param in model.named_parameters():
+            grad, reference_grad = _full(param.grad).float(), reference_params[name].grad.float()
+            error = (grad - reference_grad).norm() / reference_grad.norm()
+            assert error < 3e-2, (name, error.item())
+
+        if cp_size > 1:
+            with pytest.raises(ValueError, match="packed"):
+                model(input_ids=ids[None, :8])
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.run_only_on("GPU")
+@requires_two_gpus
+@pytest.mark.parametrize("tp_size,cp_size", [(1, 2), (2, 1)], ids=["cp2", "tp2"])
+def test_packed_te_attention_parallel_matches_single_device(tmp_path: Path, tp_size: int, cp_size: int) -> None:
+    """CP2 (ring full attention + all-gather sliding windows) and TP2 on packed THD sequences with TE attention."""
+    mp.spawn(
+        _packed_worker,
+        args=(2, (tmp_path / "rendezvous").as_uri(), tp_size, cp_size),
+        nprocs=2,
+        join=True,
+    )
+
+
 class _FakeMesh:
     """Device-mesh stand-in for the validation paths, which only read sizes and dimension names."""
 
@@ -229,3 +311,25 @@ def test_tensor_parallel_rejects_unsupported_configurations():
     model.backend = SimpleNamespace(linear="te", te_quantization=None)
     with pytest.raises(ValueError, match="backend.linear='torch'"):
         PARALLELIZER._validate_tp_mesh(model, _FakeMesh(tp=2))
+
+
+def test_context_parallel_requires_te_attention_and_packed_input():
+    model = DoryForCausalLM(tiny_config())
+    with pytest.raises(ValueError, match="backend.attn='te'"):
+        _configure_context_parallel_attention(model, _FakeMesh(cp=2))
+    for layer in model.backbone.layers:
+        if layer.is_attention:
+            layer.mixer.cp_size = 2
+    with pytest.raises(ValueError, match="packed"):
+        model(input_ids=torch.zeros(1, 8, dtype=torch.long))
+
+
+def test_context_parallel_with_packing_is_declared_for_te_attention():
+    from nemo_automodel._transformers.capabilities import ModelSupports
+
+    model = DoryForCausalLM(tiny_config())
+    model.backend = SimpleNamespace(attn="te")
+    supports = ModelSupports(model, SimpleNamespace(cp_size=2, tp_size=1, pp_size=1, ep_size=1))
+    assert supports.supports_tp and supports.supports_cp and supports.supports_cp_with_sequence_packing
+    model.backend = SimpleNamespace(attn="sdpa")
+    assert not supports.supports_cp and not supports.supports_cp_with_sequence_packing

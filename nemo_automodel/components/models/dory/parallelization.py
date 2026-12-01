@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Model-owned FSDP2, tensor-parallel and activation-checkpointing plan for Dory.
+"""Model-owned FSDP2, tensor-parallel, context-parallel and activation-checkpointing plan for Dory.
 
 Dory's blocks hold a single mixer (attention or MLP) plus the nGPT SLERP update, so the default submodule
 checkpointing, which looks for ``self_attn`` / ``mlp`` / norm children, finds nothing to wrap. This plan checkpoints
@@ -39,8 +39,15 @@ Tensor parallelism (:func:`dory_tensor_parallel_plan`) is Megatron-style and kee
 Every nGPT renormalization axis stays shard-local under this plan (row norms of column-parallel weights, column norms
 of row-parallel weights). Sequence parallelism is not supported, and the plan requires ``backend.linear="torch"``
 without TE quantization.
+
+Context parallelism runs packed (THD) sequences through Transformer Engine attention: the batch is load-balanced
+across the context-parallel ranks (two chunks per document and rank), full-attention layers exchange K/V
+ring-wise (``p2p``) and sliding-window layers all-gather K/V (``all_gather``, the TE communication type that
+supports sliding windows). Unpacked (BSHD) inputs raise under context parallelism.
 """
 
+import torch
+import torch.distributed as dist
 from torch import nn
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import MixedPrecisionPolicy, OffloadPolicy
@@ -106,9 +113,29 @@ def dory_tensor_parallel_plan(model: nn.Module) -> dict[str, ParallelStyle]:
     return plan
 
 
+def _configure_context_parallel_attention(model: nn.Module, cp_mesh: DeviceMesh) -> None:
+    """Point every Transformer Engine attention module of the model at the context-parallel group."""
+    backbone = getattr(model, "backbone", None)
+    if getattr(getattr(model, "backend", None), "attn", None) != "te" or backbone is None:
+        raise ValueError(
+            "Dory context parallelism requires Transformer Engine attention (backend.attn='te') and packed sequences."
+        )
+    cp_group = cp_mesh.get_group()
+    cp_ranks = dist.get_process_group_ranks(cp_group)
+    cp_stream = torch.cuda.Stream()
+    for layer in backbone.layers:
+        if not layer.is_attention:
+            continue
+        attention = layer.mixer
+        # TE context parallelism supports sliding windows with the all-gather and all-to-all exchanges only.
+        cp_comm_type = "all_gather" if attention.window is not None else "p2p"
+        attention.te_attn.set_context_parallel_group(cp_group, cp_ranks, cp_stream, cp_comm_type=cp_comm_type)
+        attention.cp_size = cp_mesh.size()
+
+
 class DoryModelParallelizer(ModelParallelizer):
-    """FSDP2 plan with Dory's tensor-parallel plan, whole-block activation checkpointing and optional root-owned
-    blocks."""
+    """FSDP2 plan with Dory's tensor- and context-parallel plans, whole-block activation checkpointing and optional
+    root-owned blocks."""
 
     def _use_full_layer_activation_checkpointing(self, model: nn.Module) -> bool:
         return True
@@ -126,7 +153,7 @@ class DoryModelParallelizer(ModelParallelizer):
             raise ValueError("Dory tensor parallelism requires backend.linear='torch' without te_fp8 / te_nvfp4.")
 
     def _apply(self, model: nn.Module, device_mesh: DeviceMesh, **kwargs) -> nn.Module:
-        """Apply Dory's tensor-parallel plan, then the shared AC / FSDP2 flow."""
+        """Apply Dory's tensor- and context-parallel plans, then the shared AC / FSDP2 flow."""
         tp_mesh_name = kwargs.get("tp_mesh_name", "tp")
         if device_mesh[tp_mesh_name].size() > 1:
             if kwargs.get("sequence_parallel"):
@@ -134,6 +161,8 @@ class DoryModelParallelizer(ModelParallelizer):
             if kwargs.get("tp_shard_plan") is not None:
                 raise ValueError("Dory uses its model-owned tensor-parallel plan; a custom tp_plan is not supported.")
             kwargs["tp_shard_plan"] = dory_tensor_parallel_plan(model)
+        if "cp" in (device_mesh.mesh_dim_names or ()) and device_mesh["cp"].size() > 1:
+            _configure_context_parallel_attention(model, device_mesh["cp"])
         return super()._apply(model, device_mesh, **kwargs)
 
     def _apply_fsdp_sharding(

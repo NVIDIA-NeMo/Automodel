@@ -360,8 +360,10 @@ class DoryAttention(nn.Module):
         # As in the reference implementation, window_size=(sliding_window, 0): sliding_window + 1 visible keys.
         self.window = config.sliding_window if self.layer_type == "sliding_attention" else None
         self.attn_impl = getattr(backend, "attn", "sdpa") if backend is not None else "sdpa"
-        # Set by the parallelizer: the tensor-parallel group (the head counts above then become per-rank).
+        # Set by the parallelizer: the tensor-parallel group (the head counts above then become per-rank) and the
+        # context-parallel size (TE attention then exchanges K/V across the context-parallel group).
         self.tp_group: dist.ProcessGroup | None = None
+        self.cp_size = 1
         self.te_attn = None
         if self.attn_impl == "te":
             from transformer_engine.pytorch.attention import DotProductAttention
@@ -463,6 +465,11 @@ class DoryAttention(nn.Module):
         **kwargs,
     ) -> torch.Tensor:
         is_thd = kwargs.get("qkv_format") == "thd"
+        if self.cp_size > 1 and not is_thd:
+            raise ValueError(
+                "Dory context parallelism supports packed (THD) sequences only: enable sequence packing "
+                "(packed_sequence.packed_sequence_size > 0) with backend.attn='te'."
+            )
         lead = hidden_states.shape[:-1]
         # One GEMM over [q; gate; k; v], the reference's fused QKV projection shape (bit-identical results;
         # separate GEMMs make cuBLAS pick different kernels). Parameters keep the HF checkpoint layout.
@@ -848,6 +855,8 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
     _keep_in_fp32_modules = ["rotary_emb"]
     # Transformer Engine modules carry an ``_extra_state`` buffer that HF checkpoints do not store.
     _keys_to_ignore_on_load_missing = [r"\._extra_state$"]
+    # Context parallelism shards packed (THD) sequences with Transformer Engine attention only.
+    _packed_cp_attn_backends = ("te",)
 
     @dataclass(frozen=True)
     class ModelCapabilities:
@@ -855,7 +864,8 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
 
         # Model-owned plan in parallelization.py (torch linears, no sequence parallelism).
         supports_tp: bool = True
-        supports_cp: bool = False
+        # Packed (THD) sequences with backend.attn="te".
+        supports_cp: bool = True
         supports_pp: bool = False
         supports_ep: bool = False
         # Packed sequences need backend.attn="te".
