@@ -3,6 +3,7 @@
 
 """Independent Ergo forward/backward, precision and lifecycle checks."""
 
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import patch
 
@@ -17,7 +18,7 @@ from nemo_automodel.components.models.ergo.model import ErgoForCausalLM
 from tests.unit_tests._peft.test_lora_expert_post_transform import _cpu_grouped_mm
 
 
-def tiny_config(**overrides) -> ErgoConfig:
+def tiny_config(**overrides: int | float | str | bool) -> ErgoConfig:
     values = dict(
         hidden_size=16,
         num_hidden_layers=4,
@@ -138,7 +139,7 @@ def make_model(config: ErgoConfig | None = None) -> ErgoForCausalLM:
     return model
 
 
-def test_extreme_residual_scales_have_finite_gradients():
+def test_extreme_residual_scales_have_finite_gradients() -> None:
     residual = ErgoResidual(7)
     with torch.no_grad():
         residual.scale.copy_(torch.tensor([-1000.0, -100.0, -1.0, 0.0, 1.0, 100.0, 1000.0]))
@@ -149,7 +150,7 @@ def test_extreme_residual_scales_have_finite_gradients():
     assert residual.scale.grad[2:5].abs().sum() > 0
 
 
-def test_training_update_roundtrip_preserves_unrounded_router():
+def test_training_update_roundtrip_preserves_unrounded_router() -> None:
     model = make_model()
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.001)
     ids = torch.tensor([[3, 7, 1, 9, 4]])
@@ -165,7 +166,7 @@ def test_training_update_roundtrip_preserves_unrounded_router():
     assert not torch.equal(gate, gate.bfloat16().float())
 
 
-def test_document_boundaries_match_separate_forwards():
+def test_document_boundaries_match_separate_forwards() -> None:
     model = make_model()
     first, second = torch.tensor([[3, 9, 4, 7]]), torch.tensor([[5, 6, 8]])
     ids = torch.cat((first, second), dim=1)
@@ -176,7 +177,7 @@ def test_document_boundaries_match_separate_forwards():
     torch.testing.assert_close(packed, expected, rtol=1e-5, atol=1e-5)
 
 
-def test_meta_initializer_and_precision():
+def test_meta_initializer_and_precision() -> None:
     with torch.device("meta"):
         model = ErgoForCausalLM(tiny_config(), backend=backend())
     model.initialize_weights(torch.device("cpu"), torch.bfloat16)
@@ -188,7 +189,7 @@ def test_meta_initializer_and_precision():
     assert torch.isfinite(model(torch.tensor([[3, 7, 1, 9]])).logits).all()
 
 
-def test_initializer_preserves_materialized_storage():
+def test_initializer_preserves_materialized_storage() -> None:
     model = make_model()
     parameters = {name: (value, value.data_ptr()) for name, value in model.named_parameters()}
     buffers = {name: value.data_ptr() for name, value in model.named_buffers()}
@@ -275,12 +276,12 @@ def test_published_checkpoint_loads_and_round_trips(tmp_path: Path) -> None:
         dict(moe_latent_size=64),
     ],
 )
-def test_invalid_configs_fail_early(values):
+def test_invalid_configs_fail_early(values: dict[str, int | float | bool]) -> None:
     with pytest.raises(ValueError):
         tiny_config(**values)
 
 
-def test_config_registry_and_constructor_from_checkpoint(tmp_path):
+def test_config_registry_and_constructor_from_checkpoint(tmp_path: Path) -> None:
     from nemo_automodel import NeMoAutoModelForCausalLM
     from nemo_automodel._transformers.model_init import _init_model, get_hf_config
 
@@ -303,7 +304,7 @@ def test_config_registry_and_constructor_from_checkpoint(tmp_path):
         assert loaded.get_input_embeddings().weight is not loaded.get_output_embeddings().weight
 
 
-def test_low_memory_destinations_write_through_to_final_storage():
+def test_low_memory_destinations_write_through_to_final_storage() -> None:
     model = make_model()
     state = model.state_dict()
     exported = model.state_dict_adapter.to_hf(state, for_checkpoint_load=True)
@@ -319,7 +320,7 @@ def test_low_memory_destinations_write_through_to_final_storage():
 
 @pytest.mark.parametrize("lora", [False, True])
 @pytest.mark.parametrize("active", [False, True])
-def test_expert_norm_inactive_routes_and_lora(lora, active):
+def test_expert_norm_inactive_routes_and_lora(lora: bool, active: bool) -> None:
     from nemo_automodel.components._peft.lora import patch_moe_module
 
     moe = make_model().model.layers["1"].feed_forward
@@ -347,7 +348,7 @@ def test_expert_norm_inactive_routes_and_lora(lora, active):
 
 
 @pytest.mark.parametrize("experts,dispatcher", [("torch", "torch"), ("torch", "hybridep"), ("te", "hybridep")])
-def test_backends_that_would_skip_the_expert_norm_are_rejected(experts, dispatcher):
+def test_backends_that_would_skip_the_expert_norm_are_rejected(experts: str, dispatcher: str) -> None:
     from nemo_automodel.components.models.ergo.layers import ErgoMoE
 
     config = tiny_config()
@@ -355,7 +356,7 @@ def test_backends_that_would_skip_the_expert_norm_are_rejected(experts, dispatch
         ErgoMoE(config, config.build_moe_config(torch.float32), BackendConfig(experts=experts, dispatcher=dispatcher))
 
 
-def test_lora_optimizer_resume_preserves_norms_and_router():
+def test_lora_optimizer_resume_preserves_norms_and_router() -> None:
     from nemo_automodel.components._peft.lora import PeftConfig, apply_lora_to_linear_modules
 
     model = make_model()
@@ -379,13 +380,23 @@ def test_lora_optimizer_resume_preserves_norms_and_router():
     torch.testing.assert_close(restored(ids).logits, model(ids).logits, rtol=0, atol=0)
 
 
-def test_fa4_adapter_receives_inclusive_past_distance():
+def test_fa4_adapter_receives_inclusive_past_distance() -> None:
     """Check the real shared adapter's window conversion without importing CUDA kernels."""
     config = tiny_config(local_attention_window=512)
     reference_attention = ErgoAttention(config, 0, backend(), torch.float32)
 
-    def factory(attn, heads, head_dim, value_dim, scale, **kwargs):
-        def kernel(q, k, v, *, window_size, causal, deterministic=False):
+    def factory(
+        attn: str, heads: int, head_dim: int, value_dim: int, scale: float, **kwargs: int
+    ) -> tuple[None, Callable[..., torch.Tensor]]:
+        def kernel(
+            q: torch.Tensor,
+            k: torch.Tensor,
+            v: torch.Tensor,
+            *,
+            window_size: tuple[int, int | None],
+            causal: bool,
+            deterministic: bool = False,
+        ) -> torch.Tensor:
             """Emulate FA4's inclusive distance contract for BSHD Q/K/V tensors."""
             assert window_size == (511, None) and causal
             distance = torch.arange(q.shape[1])[:, None] - torch.arange(k.shape[1])[None, :]
@@ -409,7 +420,7 @@ def test_fa4_adapter_receives_inclusive_past_distance():
     torch.testing.assert_close(fast(x, positions), reference_attention(x, positions), rtol=1e-5, atol=1e-5)
 
 
-def test_te_rejects_document_ids_as_padding_mask():
+def test_te_rejects_document_ids_as_padding_mask() -> None:
     with patch(
         "nemo_automodel.components.models.ergo.layers.initialize_attn_module_and_func", return_value=(None, None)
     ):
@@ -418,7 +429,7 @@ def test_te_rejects_document_ids_as_padding_mask():
         attention(torch.randn(1, 4, 16), torch.tensor([[0, 1, 0, 1]]), torch.tensor([[1, 1, 2, 2]]))
 
 
-def test_pipeline_preserves_fp32_residuals_global_layer_ids_and_gradients():
+def test_pipeline_preserves_fp32_residuals_global_layer_ids_and_gradients() -> None:
     import copy
 
     full = make_model()
@@ -443,7 +454,7 @@ def test_pipeline_preserves_fp32_residuals_global_layer_ids_and_gradients():
     assert outputs[0].shape == residual.shape
 
 
-def test_shared_pipeline_split_retains_model_forward_and_precision(monkeypatch):
+def test_shared_pipeline_split_retains_model_forward_and_precision(monkeypatch: pytest.MonkeyPatch) -> None:
     from types import SimpleNamespace
 
     from nemo_automodel.components.distributed.pipelining.functional import split_model_into_stages
@@ -473,7 +484,7 @@ def test_shared_pipeline_split_retains_model_forward_and_precision(monkeypatch):
             torch.testing.assert_close(parameter.grad, model.get_parameter(name).grad, rtol=0, atol=0, msg=name)
 
 
-def test_router_bias_selects_but_does_not_weight_and_norm_is_per_expert():
+def test_router_bias_selects_but_does_not_weight_and_norm_is_per_expert() -> None:
     from nemo_automodel.components.models.ergo.layers import ErgoExpertOutputNorm, ErgoGate
 
     config = tiny_config()
