@@ -2240,16 +2240,20 @@ class TestLoadModelCustomModelGuard:
             loads_unquantized_checkpoint_in_parts = opted_in
 
             def iter_checkpoint_load_parts(self, model_state_dict, device_mesh=None):
+                """Yield one part per model tensor ([4, 4] weight, [4] bias), aliasing that tensor."""
                 for name, tensor in model_state_dict.items():
                     yield CheckpointLoadPart({name: tensor}, frozenset((name,)), frozenset(), lambda: None)
 
             def to_hf(self, state_dict, **kwargs):
+                """Return a shallow copy of state_dict; values keep their layouts and alias the inputs."""
                 return dict(state_dict)
 
             def from_hf(self, hf_state_dict, device_mesh=None, **kwargs):
+                """Return a shallow copy of hf_state_dict; values keep their layouts and alias the inputs."""
                 return dict(hf_state_dict)
 
             def convert_single_tensor_to_hf(self, fqn, tensor, **kwargs):
+                """Return [(fqn, tensor)] with tensor ([4, 4] weight or [4] bias) unchanged and aliased."""
                 return [(fqn, tensor)]
 
         CustomModel = type("CustomModel", (torch.nn.Module,), {})
