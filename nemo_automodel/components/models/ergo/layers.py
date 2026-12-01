@@ -34,39 +34,13 @@ from nemo_automodel.components.distributed.context_parallel.sharder import (
     gather_token_tensor_by_indices,
 )
 from nemo_automodel.components.distributed.context_parallel.utils import cp_dispatcher_suspended
-from nemo_automodel.components.models.common import BackendConfig, LMHead, initialize_linear_module
+from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module
 from nemo_automodel.components.models.ergo.config import ErgoConfig
 from nemo_automodel.components.models.ergo.rope import ErgoRotaryFrequencies
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.layers import Gate, MoE
 from nemo_automodel.components.moe.router_replay import replay_selection
 from nemo_automodel.components.moe.state_dict_utils import get_expert_slice_for_rank
-
-
-class ErgoLMHead(LMHead):
-    """Preserve Ergo's FP32 vocabulary projection and its backward precision."""
-
-    def prepare_chunked_weight(self, weight: torch.Tensor) -> torch.Tensor:
-        """Accumulate chunk adjoints in FP32 before casting once to [vocab, hidden].
-
-        The supplied weight already carries the FSDP compute rounding. Hoist
-        its FP32 view outside the recomputed chunks to avoid rounding each
-        chunk's weight gradient to BF16 before accumulation.
-        """
-        return weight if self.logits_dtype is None else weight.float()
-
-    def project(self, input: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-        """Project [..., hidden] with [vocab, hidden] weights through FP32 math.
-
-        Branch activations and weights are rounded to compute dtype before this
-        boundary. The generic head rounds the incoming logits gradient to that
-        dtype; Ergo's source math instead differentiates its FP32 projection.
-        Reuse the shared projection API so chunked loss follows the same rule.
-        FP32 operand copies increase temporary memory and need scale profiling.
-        """
-        if self.logits_dtype is None:
-            return super().project(input, weight)
-        return super().project(input.to(weight.dtype).float(), weight.float())
 
 
 class ErgoRMSNorm(nn.Module):

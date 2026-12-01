@@ -23,7 +23,7 @@ from nemo_automodel.components.distributed.context_parallel.sharder import (
     shard_sequence_for_cp_contiguous,
     shard_sequence_for_cp_round_robin,
 )
-from nemo_automodel.components.models.common import BackendConfig, HFCheckpointingMixin, slice_logits_to_keep
+from nemo_automodel.components.models.common import BackendConfig, HFCheckpointingMixin, LMHead, slice_logits_to_keep
 from nemo_automodel.components.models.common.packing import prepare_packed_metadata
 from nemo_automodel.components.models.common.tie_word_embeddings import (
     TieSupport,
@@ -32,7 +32,7 @@ from nemo_automodel.components.models.common.tie_word_embeddings import (
 from nemo_automodel.components.models.common.utils import cast_model_to_dtype
 from nemo_automodel.components.models.ergo.config import ErgoConfig
 from nemo_automodel.components.models.ergo.context_parallel import shard_batch, shard_te_batch
-from nemo_automodel.components.models.ergo.layers import ErgoBlock, ErgoLMHead, ErgoRMSNorm
+from nemo_automodel.components.models.ergo.layers import ErgoBlock, ErgoRMSNorm
 from nemo_automodel.components.models.ergo.parallelization import ErgoParallelizer
 from nemo_automodel.components.models.ergo.rope import ErgoRotaryFrequencies
 from nemo_automodel.components.models.ergo.state_dict_adapter import ErgoStateDictAdapter
@@ -210,7 +210,7 @@ class ErgoForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         self.compute_dtype = dtype_from_str(config.compute_dtype or config.dtype, torch.bfloat16)
         self.moe_config = config.build_moe_config(self.compute_dtype)
         self.model = ErgoModel(config, self.backend, self.compute_dtype)
-        self.lm_head = ErgoLMHead(
+        self.lm_head = LMHead(
             config.hidden_size, config.vocab_size, dtype=self.compute_dtype, logits_dtype=logits_dtype
         )
         if self.backend.enable_hf_state_dict_adapter:
@@ -267,7 +267,7 @@ class ErgoForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
                 prepared["padding_mask"] = ~mask.bool()
         return prepared
 
-    def get_output_embeddings(self) -> ErgoLMHead:
+    def get_output_embeddings(self) -> LMHead:
         """Return the untied output projection."""
         return self.lm_head
 

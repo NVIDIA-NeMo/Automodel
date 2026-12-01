@@ -13,7 +13,7 @@ class ErgoFusedLinearCrossEntropy(FusedLinearCrossEntropy):
     """Use BF16 head operands while retaining the original optimizer parameters.
 
     This training approximation uses the shared CCE kernels, with no softcap
-    by default. It does not preserve ErgoLMHead's strict FP32 backward math.
+    by default.
     Gather before casting so gradients from a BF16 compute view return to an
     FP32 master before the shared DP/CP reduction. No parameter is replaced.
     """

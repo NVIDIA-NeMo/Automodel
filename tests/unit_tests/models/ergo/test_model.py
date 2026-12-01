@@ -12,7 +12,7 @@ from safetensors.torch import load_file, save_file
 
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.ergo.config import ErgoConfig
-from nemo_automodel.components.models.ergo.layers import ErgoAttention, ErgoLMHead, ErgoResidual
+from nemo_automodel.components.models.ergo.layers import ErgoAttention, ErgoResidual
 from nemo_automodel.components.models.ergo.model import ErgoForCausalLM
 from tests.unit_tests._peft.test_lora_expert_post_transform import _cpu_grouped_mm
 
@@ -136,46 +136,6 @@ def make_model(config: ErgoConfig | None = None) -> ErgoForCausalLM:
     model = ErgoForCausalLM(config or tiny_config(), backend=backend())
     model.initialize_weights(torch.device("cpu"), torch.float32)
     return model
-
-
-def test_bf16_head_preserves_fp32_projection_adjoint():
-    torch.manual_seed(25)
-    head = ErgoLMHead(16, 64, dtype=torch.bfloat16, logits_dtype=torch.float32)
-    hidden = torch.randn(7, 16, dtype=torch.bfloat16).requires_grad_()
-    expected_hidden = hidden.detach().clone().requires_grad_()
-    expected_weight = head.weight.detach().clone().requires_grad_()
-    upstream = torch.randn(7, 64)  # Deliberately not rounded to BF16.
-    actual = head(hidden)
-    expected = torch.nn.functional.linear(expected_hidden.float(), expected_weight.float())
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-    actual.backward(upstream)
-    expected.backward(upstream)
-    torch.testing.assert_close(hidden.grad, expected_hidden.grad, rtol=0, atol=0)
-    torch.testing.assert_close(head.weight.grad, expected_weight.grad, rtol=0, atol=0)
-
-
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_chunked_head_loss_preserves_projection_gradients(dtype):
-    from nemo_automodel.components.loss.chunked_ce import ChunkedCrossEntropy
-
-    torch.manual_seed(25)
-    head = ErgoLMHead(16, 64, dtype=dtype, logits_dtype=torch.float32)
-    hidden = torch.randn(2, 7, 16, dtype=dtype, requires_grad=True)
-    labels = torch.randint(0, 64, (2, 7))
-    labels[0, 2] = -100
-    expected_hidden = hidden.detach().clone().requires_grad_()
-    expected_weight = head.weight.detach().clone().requires_grad_()
-    criterion = ChunkedCrossEntropy(chunk_len=3, reduction="mean", compile=False)
-    criterion.validate_lm_head(head)
-    actual = criterion(hidden, labels, head.weight, lm_head=head)
-    expected = torch.nn.functional.cross_entropy(
-        torch.nn.functional.linear(expected_hidden.float(), expected_weight.float()).flatten(0, 1), labels.flatten()
-    )
-    torch.testing.assert_close(actual, expected)
-    actual.backward()
-    expected.backward()
-    torch.testing.assert_close(hidden.grad, expected_hidden.grad, rtol=2e-4, atol=2e-5)
-    torch.testing.assert_close(head.weight.grad, expected_weight.grad, rtol=2e-4, atol=2e-5)
 
 
 def test_extreme_residual_scales_have_finite_gradients():
