@@ -16,7 +16,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from nemo_automodel.components.moe.layers import MLP, _clamped_swiglu_act, _relu2_act
+from nemo_automodel.components.moe.layers import MLP, _clamped_swiglu_act, _compiled_relu2
 
 pytestmark = pytest.mark.timeout(600)  # one inductor graph compiles on the CPU
 
@@ -27,7 +27,7 @@ def test_compiled_relu2_matches_the_eager_chain():
     up = (torch.randn(6, 8) * 3).to(torch.bfloat16).requires_grad_(True)
     grad = torch.randn(6, 8).to(torch.bfloat16)
 
-    out = _relu2_act(up)
+    out = _compiled_relu2(up)
     out.backward(grad)
 
     up_e = up.detach().clone().requires_grad_(True)
@@ -52,7 +52,7 @@ def test_relu2_mlp_keeps_the_eager_chain_on_cpu(monkeypatch):
         """Stand-in for the compiled island that must stay unused."""
         raise AssertionError("the compiled ReLU-squared must not run for CPU inputs")
 
-    monkeypatch.setattr(layers, "_relu2_act", fail)
+    monkeypatch.setattr(layers, "_compiled_relu2", fail)
     torch.manual_seed(2)
     mlp = MLP(dim=8, inter_dim=16, backend="torch", dtype=torch.float32, activation="relu2")
     x = torch.randn(4, 8)
