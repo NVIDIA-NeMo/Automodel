@@ -48,7 +48,7 @@ model:
   use_sdpa_patching: false
   backend:
     _target_: nemo_automodel.components.models.common.BackendConfig
-    attn: eager
+    attn: fa4  # FA4 MLA (#4023) as in the 1K benchmark; packed rows take its document-causal path
     linear: torch
     rms_norm: torch_fp32
     experts: te  #PR4637: torch_mm
@@ -158,6 +158,7 @@ ci:
   perf_testing:
     fake_balanced_gate: true
     schedule: weekly
+    warmup_steps: 3
   env_vars:
     # Keep each EP32 group within one NVLink block: 8 nodes x 4 GPUs.
     SBATCH_SEGMENT_SIZE: "8"

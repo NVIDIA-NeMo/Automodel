@@ -4898,3 +4898,32 @@ def test_neat_flash_pp_rebuilds_offsets_for_each_microbatch(document_ids: list[l
     recipe._forward_backward_step(0, batch, loss_buffer=[], num_label_tokens=8, num_batches=1)
     assert len(seen) == 2
     assert set(batch) == original_keys
+
+
+class _StopAfterDistributedInit(Exception):
+    """Ends ``setup()`` right after the process-group arguments have been captured."""
+
+
+@pytest.mark.parametrize(
+    ("dispatcher", "expected_legacy_nccl"),
+    [("mok", True), ("hybridep", False), ("torch", False), (None, False)],
+)
+def test_setup_selects_legacy_nccl_only_for_mok(monkeypatch, dispatcher, expected_legacy_nccl):
+    import nemo_automodel.recipes.llm.train_ft as train_ft
+
+    received: dict[str, str | int | bool] = {}
+
+    def fake_initialize_distributed(**kwargs: str | int | bool) -> None:
+        received.update(kwargs)
+        raise _StopAfterDistributedInit
+
+    monkeypatch.setattr(train_ft, "initialize_distributed", fake_initialize_distributed)
+    monkeypatch.setattr(train_ft.torch.cuda, "reset_peak_memory_stats", lambda: None)
+    model_cfg = {} if dispatcher is None else {"backend": {"dispatcher": dispatcher}}
+    recipe = TrainFinetuneRecipeForNextTokenPrediction.__new__(TrainFinetuneRecipeForNextTokenPrediction)
+    recipe.cfg = ConfigNode({"model": model_cfg})
+
+    with pytest.raises(_StopAfterDistributedInit):
+        recipe.setup()
+
+    assert received["legacy_nccl"] is expected_legacy_nccl
