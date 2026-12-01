@@ -319,6 +319,9 @@ class MuseSparkHFStateDictAdapter(MuseSparkStateDictAdapter):
                 value = _permute_rope_rows(value, head_dim, to_hf=False)
             elif native.endswith(("projs_nvfp4", "projs_scales", "projs_global")):
                 # Codes and block scales keep the checkpoint layout [experts, out, in / 2 or 16].
+                # Under expert parallelism a DCP load returns DTensor destinations that hold only this rank's
+                # experts; a plain tensor holds every expert and is sliced to this rank's range here. Either kind
+                # arrives through the same argument, and only the tensor type tells them apart.
                 if not isinstance(value, DTensor):
                     value = state_dict_utils.create_dtensor_from_local(value[start:end], device_mesh, rank)
                 if native.endswith("_global"):
