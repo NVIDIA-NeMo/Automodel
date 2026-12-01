@@ -104,7 +104,9 @@ trained on. The fingerprint is only recorded when the base is a local directory.
 The recipe accepts Nemotron 3.5 Decision checkpoints as they ship: `config.json` lists
 `"architectures": ["NemotronForDecision"]` (`model_type: ministral3`), and the directory holds the checkpoint's
 decision contract, `decision.json` and `decision_template.jinja`. NeMo AutoModel loads the model natively, so its
-remote code is not needed. Vision and quantized (for example, NVFP4) variants stop at setup with an explicit error.
+remote code is not needed. Weights may use the standard names (`model.*`, `lm_head.*`) or the earlier `encoder.*` and
+`diffusion_head.*`; exports keep the base checkpoint's names. Vision and quantized (for example, NVFP4) variants stop
+at setup with an explicit error.
 Post-train the bf16 checkpoint and quantize afterwards.
 
 ---
@@ -172,6 +174,8 @@ The checkpoint owns its prompt, and the recipe renders every question exactly as
 - options keep the question's order (`choice`: criteria order; `noul`: `false`, `true`; `score`: level 0 upwards),
   each with the code `decision.json` assigns to its position (`A`, `B`, ...);
 - control tokens inside the state or question are encoded as plain text, so they cannot act as control tokens;
+- when `decision.json` sets `state_end_token_id`, that token closes the state value, between the state and the
+  question;
 - the template ends with the mask token.
 
 The probability of each option is the decision head's distribution at that mask, restricted to the option codes.

@@ -422,8 +422,8 @@ def test_parity_with_the_checkpoint_preparation(public_tokenizer, tmp_path, case
     )
 
 
-# Golden prompt of a separator-trained checkpoint (nemotron-decide-8b-jsonsep-pd3w-s230, request "q1" of its packed
-# golden fixtures): the checkpoint's single read of the question, without the trailing mask.
+# Golden prompt of a separator-trained Nemotron 3.5 Decision checkpoint (state_end_token_id 101): the checkpoint's
+# own single read of the question, without the trailing mask.
 SEPARATOR_GOLDEN = {
     "state": {
         "ticket": "I was charged twice for my March invoice and support has not answered in three days.",
