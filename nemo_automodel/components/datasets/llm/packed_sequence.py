@@ -12,11 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import itertools
 import logging
 import math
+import multiprocessing
+from collections.abc import Iterable
 
+import pyarrow as pa
 import torch
 from datasets import Dataset, DatasetDict
+from datasets.fingerprint import generate_random_fingerprint
 from torch.nn import functional as F
 
 logger = logging.getLogger(__name__)
@@ -24,71 +29,108 @@ logger = logging.getLogger(__name__)
 CROSS_ENTROPY_IGNORE_IDX = -100
 PACK_TYPE = dict[str, torch.Tensor | list[int]]
 
+# Rows converted to Arrow at a time; with num_proc > 1 also the unit of work sent to a worker.
+_TOKENIZE_CHUNK_ROWS = 1024
 
-def _materialize_row(index_row: dict[str, int], dataset: "torch.utils.data.Dataset") -> dict:
-    """Return ``dataset[i]`` for the row's ``__index__`` (a ``datasets.Dataset.map`` worker).
-
-    The row is produced by the dataset's own ``__getitem__``, so any per-index
-    behavior (e.g. a sample-skipping fallback) is preserved exactly rather than
-    re-implemented.
-
-    Args:
-        index_row: A single mapped row holding the integer ``"__index__"``.
-        dataset: The map-style dataset to index.
-
-    Returns:
-        The tokenized sample dict ``dataset[index_row["__index__"]]``.
-    """
-    return dataset[index_row["__index__"]]
+# The dataset a tokenize_dataset_parallel worker indexes. Only _init_tokenize_worker sets it, inside
+# a forked worker, so the parent's module state never changes. The pool forks, so each worker
+# inherits the dataset once instead of unpickling it (tokenizer included) with every task.
+_WORKER_DATASET: "torch.utils.data.Dataset | None" = None
 
 
-def tokenize_dataset_parallel(dataset: "torch.utils.data.Dataset", num_proc: int) -> Dataset:
-    """Pre-tokenize a map-style dataset in parallel before packing.
-
-    Iterating a lazily-tokenizing dataset (e.g. ``ChatDataset``) tokenizes each
-    sample serially in a single process, which dominates the cost of preparing a
-    packed dataset. This helper front-loads that work by calling the dataset's
-    own ``__getitem__`` over ``range(len(dataset))`` with ``num_proc`` worker
-    processes and returns a HuggingFace ``Dataset`` of the tokenized rows in
-    original order. The result can be handed to :func:`pack_dataset` (or
-    ``neat_pack_dataset``) unchanged.
-
-    Caveats (the caller in ``build_dataloader`` gates on the first three):
-
-    - ``dataset`` must be indexable (``__len__`` + ``__getitem__``) and its
-      ``__getitem__`` must be a deterministic pure function of the index. Rows
-      are produced in ``num_proc`` separate worker processes, so a
-      ``__getitem__`` that consults process-global state (RNG-driven
-      augmentation, counters) would diverge from serial iteration.
-    - Does not honor ``max_packs``: the whole dataset is tokenized up front,
-      whereas serial packing stops early once ``max_packs`` is reached.
-    - ``dataset`` is pickled into every worker via ``fn_kwargs``. This is cheap
-      for the Arrow-backed datasets used here (``self.dataset`` pickles as an
-      mmap reference), but an in-memory (list-backed) dataset is copied once per
-      worker, so size ``num_proc`` for the node's memory as well as its CPUs.
-    - Runs independently on each data-parallel rank, like the serial packing
-      pass it replaces; ``dp_local_ranks * num_proc`` should not oversubscribe
-      the node's CPUs. Caching is disabled so every run re-tokenizes fresh.
+def _init_tokenize_worker(dataset: "torch.utils.data.Dataset") -> None:
+    """Pool initializer: keep the dataset a forked worker inherited for its tasks.
 
     Args:
-        dataset: A map-style dataset exposing ``__len__`` and ``__getitem__``
-            whose items are tokenized dicts (``input_ids``, ``labels`` and,
-            optionally, ``loss_mask``), each a ``list[int]``.
-        num_proc: Number of worker processes used for tokenization. Must be > 1
-            for this helper to be worthwhile; the caller gates on that.
+        dataset: The map-style dataset the parent passed to ``tokenize_dataset_parallel``.
+    """
+    global _WORKER_DATASET
+    _WORKER_DATASET = dataset
+
+
+def _rows_to_table(rows: list[dict]) -> pa.Table:
+    """Convert tokenized sample dicts to an Arrow table.
+
+    ``Dataset.from_list`` picks the column types, so ``input_ids`` becomes int32 and
+    ``attention_mask`` int8 whenever the values fit, as ``datasets.Dataset.map`` stores them.
+
+    Args:
+        rows: Tokenized samples with the same keys, each value a list of ints or a mapping.
 
     Returns:
-        A HuggingFace ``Dataset`` of the tokenized rows in original order.
+        A table with one row per sample and one column per key.
     """
-    index_dataset = Dataset.from_dict({"__index__": list(range(len(dataset)))})
-    return index_dataset.map(
-        _materialize_row,
-        fn_kwargs={"dataset": dataset},
-        num_proc=num_proc,
-        remove_columns=["__index__"],
-        load_from_cache_file=False,
-        desc="Pre-tokenizing dataset for packing",
-    )
+    return Dataset.from_list(rows).data.table
+
+
+def _tokenize_index_range(bounds: tuple[int, int]) -> pa.Table:
+    """Worker task: tokenize ``dataset[i]`` for ``i`` in ``range(*bounds)`` into one Arrow table.
+
+    Args:
+        bounds: ``(start, stop)`` indices into the worker's dataset.
+
+    Returns:
+        The tokenized rows of that range, in index order.
+    """
+    start, stop = bounds
+    return _rows_to_table([_WORKER_DATASET[i] for i in range(start, stop)])
+
+
+def tokenize_dataset_parallel(dataset: "torch.utils.data.Dataset | Iterable[dict]", num_proc: int) -> Dataset:
+    """Materialize a lazily tokenizing dataset into an Arrow-backed ``Dataset``.
+
+    Iterating a lazily tokenizing dataset (e.g. ``ChatDataset``) tokenizes each sample
+    serially in a single process, which dominates the cost of preparing a packed dataset.
+    With ``num_proc > 1``, worker processes call the dataset's own ``__getitem__`` on
+    contiguous index ranges and return each range as an Arrow table; with ``num_proc == 1``
+    the dataset is iterated in this process, as serial packing does. Either way the rows
+    come back in order, in one contiguous Arrow table that :func:`pack_dataset` and
+    ``neat_pack_dataset`` consume unchanged.
+
+    Caveats:
+
+    - With ``num_proc > 1``, ``dataset`` must be indexable (``__len__`` + ``__getitem__``)
+      and its ``__getitem__`` must be a deterministic pure function of the index. Rows
+      are produced in separate processes, so a ``__getitem__`` that consults
+      process-global state (RNG-driven augmentation, counters) would diverge from
+      serial iteration. The caller in ``PackingConfig`` gates on indexability.
+    - Workers are forked: they inherit ``dataset`` without pickling it and must not use
+      CUDA. Each tokenized range is pickled back to this process as an Arrow table.
+    - Tokenizes the whole dataset, so it does not stop early at ``max_packs``.
+    - Runs independently on each data-parallel rank; ``dp_local_ranks * num_proc``
+      should not oversubscribe the node's CPUs. Nothing is cached between runs.
+
+    Args:
+        dataset: A dataset whose items are tokenized dicts (``input_ids``, ``labels``
+            and, optionally, ``loss_mask``), each a ``list[int]``. Must be indexable
+            when ``num_proc > 1``.
+        num_proc: Number of worker processes used for tokenization; ``1`` tokenizes
+            in this process.
+
+    Returns:
+        A HuggingFace ``Dataset`` of the tokenized rows in original order, backed by a
+        single-chunk Arrow table.
+    """
+    tables: list[pa.Table] = []
+    if num_proc > 1:
+        n = len(dataset)
+        bounds = [(start, min(start + _TOKENIZE_CHUNK_ROWS, n)) for start in range(0, n, _TOKENIZE_CHUNK_ROWS)]
+        context = multiprocessing.get_context("fork")
+        with context.Pool(num_proc, initializer=_init_tokenize_worker, initargs=(dataset,)) as pool:
+            tables.extend(pool.imap(_tokenize_index_range, bounds))
+    else:
+        rows = iter(dataset)
+        while chunk := list(itertools.islice(rows, _TOKENIZE_CHUNK_ROWS)):
+            tables.append(_rows_to_table(chunk))
+    if not tables:
+        return Dataset.from_list([])
+    # One contiguous chunk: Arrow take() on a chunked list column concatenates every chunk on
+    # each call, which makes per-pack gathers quadratic in the number of chunks.
+    table = pa.concat_tables(tables).combine_chunks()
+    del tables
+    # An explicit fingerprint: without one, Dataset() pickles and hashes the whole in-memory table,
+    # a transient of about three times its size.
+    return Dataset(table, fingerprint=generate_random_fingerprint())
 
 
 # based on https://github.com/pytorch/torchtune/blob/v0.6.1/torchtune/datasets/_packed.py#L17

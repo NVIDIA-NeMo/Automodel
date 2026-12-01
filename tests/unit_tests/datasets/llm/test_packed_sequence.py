@@ -22,8 +22,7 @@ class _FakeTokenizingDataset:
     """Minimal map-style dataset that "tokenizes" lazily in ``__getitem__``.
 
     Each row is a deterministic function of the index so that both order and
-    per-index content can be asserted after parallel materialization. Defined at
-    module scope so it is picklable to ``datasets.map`` worker processes.
+    per-index content can be asserted after parallel materialization.
     """
 
     def __init__(self, n: int, with_loss_mask: bool = True):
@@ -586,9 +585,10 @@ def _materialize_serial(ds):
 
 
 @pytest.mark.parametrize("num_proc", [1, 2])
-def test_tokenize_dataset_parallel_matches_serial(num_proc):
-    """Parallel materialization is row-for-row identical to serial iteration."""
-    ds = _FakeTokenizingDataset(n=13)
+@pytest.mark.parametrize("n", [13, 2500])
+def test_tokenize_dataset_parallel_matches_serial(num_proc, n):
+    """Parallel materialization is row-for-row identical to serial iteration, across several chunks too."""
+    ds = _FakeTokenizingDataset(n=n)
     serial = _materialize_serial(ds)
 
     materialized = tokenize_dataset_parallel(ds, num_proc=num_proc)
@@ -655,3 +655,30 @@ def test_neat_pack_over_pretokenized_matches_lazy():
     for i in range(len(packs_lazy)):
         for key in packs_lazy.column_names:
             assert list(packs_lazy[i][key]) == list(packs_pre[i][key]), (i, key)
+
+
+class _FailingDataset(_FakeTokenizingDataset):
+    """Raises for one index, like a malformed sample in a lazily tokenizing dataset."""
+
+    def __getitem__(self, idx: int) -> dict:
+        if idx == 5:
+            raise RuntimeError("malformed sample 5")
+        return super().__getitem__(idx)
+
+
+def test_tokenize_dataset_parallel_propagates_worker_errors():
+    """A worker's exception reaches the caller instead of being dropped or hanging the pool."""
+    with pytest.raises(RuntimeError, match="malformed sample 5"):
+        tokenize_dataset_parallel(_FailingDataset(n=10), num_proc=2)
+
+
+def test_neat_pack_num_proc_matches_serial():
+    """neat packing gives the same packs whether its num_proc workers or this process tokenize."""
+    from nemo_automodel.components.datasets.llm.neat_packing import neat_pack_dataset
+
+    ds = _FakeTokenizingDataset(n=2500, with_loss_mask=True)
+
+    serial = neat_pack_dataset(ds, split="train", pack_size=8)
+    parallel = neat_pack_dataset(ds, split="train", pack_size=8, num_proc=3)
+
+    assert parallel.to_list() == serial.to_list()

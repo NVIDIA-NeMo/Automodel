@@ -24,15 +24,26 @@ with eager / SDPA attention backends — no Transformer Engine dependency.
 """
 
 import heapq
+import itertools
 import logging
 import time
+from collections.abc import Iterable
 
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
 import torch
-from datasets import Dataset
+from datasets import Dataset, DatasetDict
+from datasets.fingerprint import generate_random_fingerprint
+
+from nemo_automodel.components.datasets.llm.packed_sequence import tokenize_dataset_parallel
 
 logger = logging.getLogger(__name__)
 
 CROSS_ENTROPY_IGNORE_IDX = -100
+
+# Packs assembled per NumPy pass; bounds the scratch arrays to a few hundred MB at 8K tokens.
+_PACKS_PER_CHUNK = 1024
 
 
 def greedy_knapsack(lengths: list[int], max_length: int) -> list[list[int]]:
@@ -98,144 +109,210 @@ def greedy_knapsack(lengths: list[int], max_length: int) -> list[list[int]]:
     return bins
 
 
-def _build_packed_sample(
-    samples: list[dict],
-    pack_size: int,
-    padding_idx: int,
-) -> dict:
-    """Concatenate multiple samples into a single packed sample.
+def _packed_schema(token_min: int, token_max: int, max_documents: int) -> pa.Schema:
+    """Return the column types of a NEAT-packed dataset.
+
+    ``Dataset.from_dict`` narrows ``input_ids`` to int32 and ``attention_mask`` to int8 when
+    every value fits (``datasets.arrow_writer.OptimizedTypedSequence``), and stores the other
+    columns as int64. Packed datasets keep exactly those types.
 
     Args:
-        samples: List of sample dicts, each with ``input_ids`` and ``labels``
-            (already autoregressive-shifted by the dataset).
-        pack_size: Target packed sequence length (pad to this).
-        padding_idx: Token ID used for padding ``input_ids``.
+        token_min: Smallest value stored in ``input_ids``, padding included.
+        token_max: Largest value stored in ``input_ids``, padding included.
+        max_documents: Largest number of documents in one pack.
 
     Returns:
-        Dict with ``input_ids``, ``labels``, ``attention_mask``,
-        ``position_ids`` — all tensors of shape ``[pack_size]``.
+        A schema with list columns ``input_ids``, ``labels``, ``attention_mask`` and ``position_ids``.
     """
-    all_input_ids: list[int] = []
-    all_labels: list[int] = []
-    all_attention_mask: list[int] = []
-    all_position_ids: list[int] = []
+    int32 = np.iinfo(np.int32)
+    ids_type = pa.int32() if int32.min <= token_min and token_max <= int32.max else pa.int64()
+    mask_type = pa.int8() if max_documents <= np.iinfo(np.int8).max else pa.int64()
+    return pa.schema(
+        [
+            ("input_ids", pa.list_(ids_type)),
+            ("labels", pa.list_(pa.int64())),
+            ("attention_mask", pa.list_(mask_type)),
+            ("position_ids", pa.list_(pa.int64())),
+        ]
+    )
 
-    for seq_idx, sample in enumerate(samples, start=1):
-        ids = sample["input_ids"]
-        labs = sample["labels"]
-        # Ensure lists
-        if isinstance(ids, torch.Tensor):
-            ids = ids.tolist()
-        if isinstance(labs, torch.Tensor):
-            labs = labs.tolist()
 
-        seq_len = len(ids)
-        all_input_ids.extend(ids)
-        all_labels.extend(labs)
-        all_attention_mask.extend([seq_idx] * seq_len)
-        all_position_ids.extend(range(seq_len))
+def _pack_chunk(
+    input_ids: pa.ListArray,
+    labels: pa.ListArray,
+    loss_mask: pa.ListArray | None,
+    lengths: np.ndarray,
+    order: np.ndarray,
+    per_pack: np.ndarray,
+    pack_size: int,
+    padding_idx: int,
+    schema: pa.Schema,
+) -> pa.RecordBatch:
+    """Lay out consecutive packs: concatenate each pack's samples and pad it to ``pack_size``.
 
-    # Pad to pack_size
-    current_len = len(all_input_ids)
-    pad_len = pack_size - current_len
+    Args:
+        input_ids: Token ids of every sample, one list per sample.
+        labels: Labels of every sample, one list per sample, aligned with ``input_ids``.
+        loss_mask: Optional per-token mask of every sample; labels where it is 0 become -100.
+        lengths: int64 array of shape [samples], the token count of every sample.
+        order: int64 array of shape [chunk_samples], the samples of these packs in pack order,
+            as indices into ``input_ids``.
+        per_pack: int64 array of shape [chunk_packs], how many consecutive entries of ``order``
+            each pack holds.
+        pack_size: Length of every packed row.
+        padding_idx: ``input_ids`` value of the padding after a pack's last document.
+        schema: Column types of the packed rows.
 
-    if pad_len > 0:
-        all_input_ids.extend([padding_idx] * pad_len)
-        all_labels.extend([CROSS_ENTROPY_IGNORE_IDX] * pad_len)
-        all_attention_mask.extend([0] * pad_len)
-        all_position_ids.extend([0] * pad_len)
+    Returns:
+        One row per pack. ``input_ids``, ``labels``, ``attention_mask`` and ``position_ids``
+        each hold ``pack_size`` values: the documents in order, then padding (``padding_idx``,
+        -100, 0, 0). ``attention_mask`` is the 1-based document index within the pack and
+        ``position_ids`` restart at 0 for every document.
+    """
+    seq_len = lengths[order]
+    first = np.cumsum(per_pack) - per_pack  # entry of ``order`` holding each pack's first document
+    start = np.cumsum(seq_len) - seq_len  # each document's offset in the concatenated documents
+    token = np.arange(int(seq_len.sum()), dtype=np.int64)
+    document_of_token = np.repeat(np.arange(order.size), seq_len)
+    pack_of_document = np.repeat(np.arange(per_pack.size), per_pack)
+    pack_of_token = pack_of_document[document_of_token]
+    dest = pack_of_token * pack_size + (token - start[first][pack_of_token])
 
-    return {
-        "input_ids": torch.tensor(all_input_ids, dtype=torch.long),
-        "labels": torch.tensor(all_labels, dtype=torch.long),
-        "attention_mask": torch.tensor(all_attention_mask, dtype=torch.long),
-        "position_ids": torch.tensor(all_position_ids, dtype=torch.long),
+    rows = pa.array(order)
+    id_values = pc.list_flatten(input_ids.take(rows)).to_numpy()
+    label_values = pc.list_flatten(labels.take(rows)).to_numpy()
+    if loss_mask is not None:
+        mask_values = pc.list_flatten(loss_mask.take(rows)).to_numpy()
+        label_values = np.where(mask_values != 0, label_values, CROSS_ENTROPY_IGNORE_IDX)
+
+    size = per_pack.size * pack_size
+    values = {
+        "input_ids": np.full(size, padding_idx, dtype=schema.field("input_ids").type.value_type.to_pandas_dtype()),
+        "labels": np.full(size, CROSS_ENTROPY_IGNORE_IDX, dtype=np.int64),
+        "attention_mask": np.zeros(size, dtype=schema.field("attention_mask").type.value_type.to_pandas_dtype()),
+        "position_ids": np.zeros(size, dtype=np.int64),
     }
+    values["input_ids"][dest] = id_values
+    values["labels"][dest] = label_values
+    values["attention_mask"][dest] = (np.arange(order.size) - first[pack_of_document] + 1)[document_of_token]
+    values["position_ids"][dest] = token - start[document_of_token]
+    offsets = pa.array(np.arange(0, size + 1, pack_size, dtype=np.int32))
+    return pa.record_batch(
+        [pa.ListArray.from_arrays(offsets, pa.array(values[field.name])) for field in schema], schema=schema
+    )
 
 
 def neat_pack_dataset(
-    dataset,
+    dataset: "Dataset | DatasetDict | torch.utils.data.Dataset | Iterable[dict]",
     split: str,
     pack_size: int,
     max_packs: int | None = None,
     padding_idx: int = 0,
     drop_long_samples: bool = False,
+    num_proc: int = 1,
 ) -> Dataset:
-    """Pack a dataset using greedy knapsack for better utilization.
+    """Pack tokenized samples into fixed-length rows with a greedy knapsack.
+
+    The samples are first materialized into one Arrow table (``tokenize_dataset_parallel``,
+    which tokenizes a lazy dataset). Sample lengths then come from the list offsets, and the
+    packs are assembled with NumPy, ``_PACKS_PER_CHUNK`` packs at a time.
 
     Args:
-        dataset: HuggingFace dataset or dataset dict.
+        dataset: Samples with list fields ``input_ids`` and ``labels`` of equal length and an
+            optional ``loss_mask`` of the same length, which sets labels to -100 where it is 0.
+            A HuggingFace ``Dataset``, a ``DatasetDict`` holding ``split``, or a dataset that
+            tokenizes each sample on access (e.g. ``ChatDataset``).
         split: Dataset split key (e.g. ``"train"``).
         pack_size: Target packed sequence length.
         max_packs: Optional cap on number of packs to create.
         padding_idx: Token ID for padding.
         drop_long_samples: If ``True``, silently drop samples longer than
             ``pack_size``; otherwise raise ``ValueError``.
+        num_proc: Worker processes that tokenize the samples; values above 1 need an
+            indexable dataset (see ``tokenize_dataset_parallel``).
 
     Returns:
-        A HuggingFace ``Dataset`` of packed samples.
+        A HuggingFace ``Dataset`` with one row per pack and list columns ``input_ids``,
+        ``labels``, ``attention_mask`` and ``position_ids`` of length ``pack_size``. Documents
+        appear in knapsack order followed by padding (``padding_idx``, -100, 0, 0);
+        ``attention_mask`` is the 1-based document index within the pack and ``position_ids``
+        restart at 0 for every document.
+
+    Raises:
+        ValueError: If a sample is longer than ``pack_size`` and ``drop_long_samples`` is
+            ``False``, if a sample's ``labels`` or ``loss_mask`` length differs from its
+            ``input_ids`` length, or if no sample remains.
     """
     try:
         dataset = dataset[split]
     except Exception:
         logger.warning("Dataset split '%s' not found. Using entire dataset.", split)
 
-    # Collect all samples and their lengths
-    samples: list[dict] = []
-    lengths: list[int] = []
-    n_dropped = 0
+    # A single-chunk table, so the column reads below are zero-copy.
+    table = tokenize_dataset_parallel(dataset, num_proc=num_proc).with_format("arrow")[:]
+    if table.num_rows == 0:
+        raise ValueError("No samples remaining after filtering.")
+    input_ids = table.column("input_ids").chunk(0)
+    labels = table.column("labels").chunk(0)
+    loss_mask = table.column("loss_mask").chunk(0) if "loss_mask" in table.column_names else None
+    lengths = pc.list_value_length(input_ids).to_numpy().astype(np.int64)
+    for name, column in (("labels", labels), ("loss_mask", loss_mask)):
+        if column is not None and not np.array_equal(lengths, pc.list_value_length(column).to_numpy()):
+            raise ValueError(f"Every sample needs as many {name} values as input_ids.")
 
-    for sample in dataset:
-        ids = sample["input_ids"]
-        seq_len = len(ids) if isinstance(ids, list) else ids.shape[0]
-
-        if seq_len > pack_size:
-            if drop_long_samples:
-                n_dropped += 1
-                continue
+    too_long = lengths > pack_size
+    if too_long.any():
+        if not drop_long_samples:
             raise ValueError(
-                f"Sample is too long ({seq_len} > {pack_size}). Set drop_long_samples=True or increase pack_size."
+                f"Sample is too long ({lengths[too_long][0]} > {pack_size}). "
+                "Set drop_long_samples=True or increase pack_size."
             )
-
-        # Apply loss_mask to labels if present
-        if "loss_mask" in sample:
-            labels = sample["labels"]
-            loss_mask = sample["loss_mask"]
-            if isinstance(labels, list):
-                labels = [lab if mask else CROSS_ENTROPY_IGNORE_IDX for lab, mask in zip(labels, loss_mask)]
-                sample["labels"] = labels
-            else:
-                labels = labels.clone()
-                labels[torch.tensor(loss_mask) == 0] = CROSS_ENTROPY_IGNORE_IDX
-                sample["labels"] = labels
-
-        samples.append(sample)
-        lengths.append(seq_len)
-
-    if n_dropped > 0:
-        logger.info("Dropped %d samples exceeding pack_size=%d.", n_dropped, pack_size)
-
-    if not samples:
+        logger.info("Dropped %d samples exceeding pack_size=%d.", too_long.sum(), pack_size)
+    kept = np.flatnonzero(~too_long)
+    if kept.size == 0:
         raise ValueError("No samples remaining after filtering.")
 
-    # Run greedy knapsack
-    bins = greedy_knapsack(lengths, pack_size)
+    bins = greedy_knapsack(lengths[kept].tolist(), pack_size)
     logger.info(
         "Greedy knapsack: %d samples -> %d packs (avg utilization: %.1f%%)",
-        len(samples),
+        kept.size,
         len(bins),
-        100.0 * sum(lengths) / (len(bins) * pack_size) if bins else 0,
+        100.0 * lengths[kept].sum() / (len(bins) * pack_size),
+    )
+    if max_packs is not None:
+        bins = bins[:max_packs]
+
+    per_pack = np.fromiter((len(b) for b in bins), dtype=np.int64, count=len(bins))
+    order = kept[np.fromiter(itertools.chain.from_iterable(bins), dtype=np.int64, count=int(per_pack.sum()))]
+    first = np.cumsum(per_pack) - per_pack
+    # min_max is null when every sample is empty; padding is always a candidate value.
+    stored_ids = [padding_idx, *(v for v in pc.min_max(pc.list_flatten(input_ids)).as_py().values() if v is not None)]
+    schema = _packed_schema(
+        token_min=min(stored_ids),
+        token_max=max(stored_ids),
+        max_documents=int(per_pack.max()) if bins else 0,
     )
 
-    # Build packed samples
-    packs: list[dict] = []
-    for bin_indices in bins:
-        if max_packs is not None and len(packs) >= max_packs:
-            break
-        bin_samples = [samples[i] for i in bin_indices]
-        packed = _build_packed_sample(bin_samples, pack_size, padding_idx)
-        packs.append(packed)
+    # Keep each chunk's list offsets within int32.
+    packs_per_chunk = max(1, min(_PACKS_PER_CHUNK, (np.iinfo(np.int32).max - 1) // pack_size))
+    batches = []
+    for pack_start in range(0, len(bins), packs_per_chunk):
+        pack_stop = min(pack_start + packs_per_chunk, len(bins))
+        doc_stop = first[pack_stop] if pack_stop < len(bins) else order.size
+        batches.append(
+            _pack_chunk(
+                input_ids,
+                labels,
+                loss_mask,
+                lengths,
+                order[first[pack_start] : doc_stop],
+                per_pack[pack_start:pack_stop],
+                pack_size,
+                padding_idx,
+                schema,
+            )
+        )
 
-    logger.info("Total number of packs created: %d", len(packs))
-
-    return Dataset.from_dict({key: [pack[key] for pack in packs] for key in packs[0].keys()})
+    logger.info("Total number of packs created: %d", len(bins))
+    # An explicit fingerprint: without one, Dataset() pickles and hashes the whole packed table.
+    return Dataset(pa.Table.from_batches(batches, schema=schema), fingerprint=generate_random_fingerprint())

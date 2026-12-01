@@ -245,14 +245,13 @@ class PackingConfig:
     num_proc: int = 1
     """Number of processes used to pre-tokenize an indexable dataset before packing."""
 
+    def _can_tokenize_in_parallel(self, dataset: object) -> bool:
+        """Whether ``num_proc`` worker processes can tokenize ``dataset``: they index it, so it must be map-style."""
+        return self.num_proc > 1 and isinstance(dataset, Dataset) and not isinstance(dataset, IterableDataset)
+
     def _pretokenize(self, dataset: object) -> object:
         """Materialize lazy tokenization in parallel when packing can consume the full dataset."""
-        can_pretokenize = (
-            self.num_proc > 1
-            and isinstance(dataset, Dataset)
-            and not isinstance(dataset, IterableDataset)
-            and self.max_packs is None
-        )
+        can_pretokenize = self._can_tokenize_in_parallel(dataset) and self.max_packs is None
         if can_pretokenize:
             from nemo_automodel.components.datasets.llm.packed_sequence import tokenize_dataset_parallel
 
@@ -354,7 +353,14 @@ class NeatPackingConfig(PackingConfig):
         logger.info(f"NEAT-packing dataset with size: {self.packed_sequence_size}")
         if hasattr(dataset, "shuffle"):
             dataset = dataset.shuffle(seed)
-        dataset = self._pretokenize(dataset)
+        num_proc = self.num_proc if self._can_tokenize_in_parallel(dataset) else 1
+        if num_proc < self.num_proc:
+            logger.info(
+                "num_proc=%s set but the dataset is not an indexable map-style dataset; tokenizing it serially.",
+                self.num_proc,
+            )
+        elif num_proc > 1:
+            logger.info("Tokenizing dataset with num_proc=%s before packing", num_proc)
         dataset = neat_pack_dataset(
             dataset,
             split=split,
@@ -362,6 +368,7 @@ class NeatPackingConfig(PackingConfig):
             max_packs=self.max_packs,
             padding_idx=pad_token_id,
             drop_long_samples=self.drop_long_samples,
+            num_proc=num_proc,
         )
         return dataset, partial(neat_packed_collater, packing=packing_contract)
 
