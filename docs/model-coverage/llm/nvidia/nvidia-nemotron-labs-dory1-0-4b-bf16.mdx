@@ -22,13 +22,15 @@ automodel examples/llm_finetune/dory/dory1_0_4b_squad.yaml --nproc-per-node 8
 | Goal | Start Here |
 | --- | --- |
 | Full-parameter SFT on SQuAD | Use the [recipe configuration](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/dory/dory1_0_4b_squad.yaml). |
+| Full-parameter SFT with tensor parallelism | Use the [TP2 recipe configuration](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/dory/dory1_0_4b_squad_tp2.yaml). |
+| Packed sequences with context parallelism | Use the [packed CP2 recipe configuration](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/dory/dory1_0_4b_squad_packed_cp2.yaml). |
 
 ### Configuration
 
 | Setting | Configuration |
 | --- | --- |
 | Hardware | - |
-| Strategy | FSDP2; `tp_size=1`, `cp_size=1` |
+| Strategy | FSDP2; `tp_size=1`, `cp_size=1` (TP2 and packed CP2 variants available) |
 | Nodes | - |
 | Features | fp32 parameters and Adam moments, bf16 compute |
 | Advanced | - |
@@ -46,6 +48,22 @@ automodel examples/llm_finetune/dory/dory1_0_4b_squad.yaml --nproc-per-node 2 \
   --distributed.offload_policy._target_ torch.distributed.fsdp.CPUOffloadPolicy \
   --distributed.activation_checkpointing true
 ```
+
+## Tensor and Context Parallelism
+
+Set `distributed.tp_size` or `distributed.cp_size` to combine tensor or context parallelism with FSDP2:
+
+```bash
+automodel examples/llm_finetune/dory/dory1_0_4b_squad_tp2.yaml --nproc-per-node 8
+automodel examples/llm_finetune/dory/dory1_0_4b_squad_packed_cp2.yaml --nproc-per-node 8
+```
+
+| Parallelism | Supported Configuration | Limitations |
+| --- | --- | --- |
+| Tensor parallelism | Splits the attention heads (with the `sqk` and output-gate scales) and the MLP intermediate dimension (with the `suv` scales). Shards the embedding and `lm_head` (with its logit scale) by vocabulary. | Needs `tp_size` to divide both head counts (16 query, 4 KV heads: `tp_size` 2 or 4). Requires `backend.linear: torch` without FP8. No `sequence_parallel`. |
+| Context parallelism | Packed (THD) sequences with `model.backend.attn: te`. Each document is split into `2 * cp_size` load-balanced chunks. Full-attention layers exchange K/V ring-wise; sliding-window layers all-gather it. | Unpacked batches raise an error. Sliding-window layers need Transformer Engine FusedAttention or FlashAttention 3 or 4. |
+
+The nGPT renormalization after each optimizer step stays correct for every TP and FSDP2 shard layout.
 
 ## Looped Training Options
 
