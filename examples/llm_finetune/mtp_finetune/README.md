@@ -117,8 +117,10 @@ normalizer: exact distribution parity with the untouched checkpoint is not
 guaranteed. The gated path still preserves the clean distribution of this
 initialized verifier, provided clean inputs do not contain the reserved ids.
 
-PEFT checkpoints save LoRA and sampler tensors, but not the frozen randomized
-mask rows. An external loader must recreate those rows with the same seed and
-load the sampler explicitly. Start a new training run for this sampler:
-checkpoints from the former zero-initialized residual sampler have different
-semantics and must not be resumed as paper-sampler checkpoints.
+PEFT checkpoints store the frozen mask embedding rows alongside the LoRA and
+sampler tensors. Load the tokenizer from the adapter checkpoint to preserve
+the mask IDs and embedding table size. PEFT restores those rows through
+`trainable_token_indices`, and AutoModel's checkpoint loader restores them
+into the native embedding table. External inference still needs to load the
+sampler explicitly. Start a new training run when switching from the former
+zero-initialized residual sampler to the paper sampler.
