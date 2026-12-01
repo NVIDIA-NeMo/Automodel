@@ -54,6 +54,7 @@ class Step5StateDictAdapter(Step3p5StateDictAdapter):
     """
 
     _supports_low_memory_dcp_load = False
+    loads_unquantized_checkpoint_in_parts = True
 
     def __init__(self, config: Step5Config, moe_config: MoEConfig, backend: BackendConfig, dtype: torch.dtype) -> None:
         super().__init__(config, moe_config, backend, dtype)

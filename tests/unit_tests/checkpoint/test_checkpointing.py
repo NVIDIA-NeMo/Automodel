@@ -70,7 +70,7 @@ from nemo_automodel.components.checkpoint.checkpointing import (
     is_cloud_path,
     save_config,
 )
-from nemo_automodel.components.checkpoint.state_dict_adapter import StateDictAdapter
+from nemo_automodel.components.checkpoint.state_dict_adapter import CheckpointLoadPart, StateDictAdapter
 from nemo_automodel.components.checkpoint.stateful_wrappers import (
     ModelState,
     OptimizerState,
@@ -2229,6 +2229,45 @@ class TestLoadModelCustomModelGuard:
         assert dcp_load.call_count == 2  # shared tensors and one bounded decoder-layer group
         for key, expected in expected_state.items():
             torch.testing.assert_close(model.state_dict()[key], expected)
+
+    @pytest.mark.parametrize("opted_in", [True, False])
+    def test_unquantized_checkpoint_loads_in_parts_only_when_adapter_opts_in(self, tmp_path, opted_in):
+        """An opted-in adapter fills model storage part by part instead of converting the full state dict."""
+
+        class PartAdapter(StateDictAdapter):
+            loads_unquantized_checkpoint_in_parts = opted_in
+
+            def iter_checkpoint_load_parts(self, model_state_dict, device_mesh=None):
+                for name, tensor in model_state_dict.items():
+                    yield CheckpointLoadPart({name: tensor}, frozenset((name,)), frozenset(), lambda: None)
+
+            def to_hf(self, state_dict, **kwargs):
+                return dict(state_dict)
+
+            def from_hf(self, hf_state_dict, device_mesh=None, **kwargs):
+                return dict(hf_state_dict)
+
+            def convert_single_tensor_to_hf(self, fqn, tensor, **kwargs):
+                return [(fqn, tensor)]
+
+        CustomModel = type("CustomModel", (torch.nn.Module,), {})
+        CustomModel.__module__ = "nemo_automodel.components.models.step5.model"
+        model = CustomModel()
+        model.layer = torch.nn.Linear(4, 4)
+        model.config = SimpleNamespace(tie_word_embeddings=False, quantization_config=None)
+        model.state_dict_adapter = PartAdapter()
+        expected = {key: torch.full_like(tensor, 3.0) for key, tensor in model.state_dict().items()}
+        model_path = tmp_path / "model"
+        model_path.mkdir()
+        save_file(expected, model_path / "model.safetensors")
+
+        checkpointer = self._make_checkpointer()
+        with patch.object(checkpointer, "_load_model_in_parts", wraps=checkpointer._load_model_in_parts) as in_parts:
+            checkpointer.load_model(model, model_path=str(model_path), is_init_step=True)
+
+        assert in_parts.call_count == int(opted_in)
+        for key, value in expected.items():
+            torch.testing.assert_close(model.state_dict()[key], value)
 
     def test_gpt_oss_mxfp4_checkpoint_loads_without_full_cpu_state(self, tmp_path):
         """The one-GPU GPT-OSS path must decode packed experts into persistent model tensors."""

@@ -58,6 +58,8 @@ class StateDictAdapter(ABC):
     """
 
     _supports_low_memory_dcp_load: bool = False
+    # Set when iter_checkpoint_load_parts also serves unquantized checkpoints without full-size temporaries.
+    loads_unquantized_checkpoint_in_parts: bool = False
 
     @property
     def checkpoint_key_aliases(self) -> dict[str, str]:
