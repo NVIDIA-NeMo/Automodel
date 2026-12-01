@@ -97,12 +97,12 @@ def _repo_folder(repo_id: str) -> str:
 
 
 def _has_snapshot(repo_dir: Path) -> bool:
-    """A cache entry is usable iff ``snapshots/<rev>/`` holds a tokenizer file or folder."""
+    """A cache entry is usable iff ``snapshots/<rev>/`` holds tokenizer assets."""
     snapshots = repo_dir / "snapshots"
     if not snapshots.is_dir():
         return False
     for rev in snapshots.iterdir():
-        if rev.is_dir() and any(rev.glob("tokenizer*")):
+        if rev.is_dir() and any(next(rev.glob(p), None) for p in ("tokenizer*", "tekken.json", "vocab.*", "*.model")):
             return True
     return False
 
