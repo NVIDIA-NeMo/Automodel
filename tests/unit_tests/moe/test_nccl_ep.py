@@ -26,10 +26,29 @@ from torch.utils.checkpoint import checkpoint
 import nemo_automodel.components.moe.nccl_ep as nccl_ep
 from nemo_automodel.components.models.common.utils import BackendConfig
 from nemo_automodel.components.moe.config import MoEConfig, NcclEpConfig
-from nemo_automodel.components.moe.experts import GroupedExpertsDeepEP
+from nemo_automodel.components.moe.experts import GroupedExpertsDeepEP, swiglu_routed_rows
 from nemo_automodel.components.moe.layers import MoE
 
 _ORDERED_LAYOUT_ENV = "NCCL_EP_HT_EM_AG_SCAN_MODE"
+
+
+def _packed(buffer, rows, values):
+    """Lay routed values out in the buffer's expert-packed rows.
+
+    Args:
+        buffer: Routing state with ``positions`` of shape [routed_rows] and the padded and
+            received row counts.
+        rows: Number of rows of the result, ``buffer.received_rows``.
+        values: Tensor of shape [routed_rows, *features].
+
+    Returns:
+        Tensor of shape [rows, *features]: alignment padding rows are zero, as NCCL-EP
+        writes them, and NaN rows stand in for an unused fixed-capacity tail.
+    """
+    packed = values.new_full((rows, *values.shape[1:]), float("nan"))
+    packed[: buffer.padded_rows] = 0
+    packed[buffer.positions] = values
+    return packed
 
 
 class _Dispatch(torch.autograd.Function):
@@ -37,35 +56,40 @@ class _Dispatch(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, tokens, weights, buffer):
-        """Gather routed rows in the buffer's layout.
+        """Scatter routed rows into the buffer's expert-packed layout.
 
         Args:
             tokens: Tensor of shape [tokens, hidden].
             weights: Tensor of shape [tokens, top_k].
-            buffer: Routing state whose ``rows`` and ``slots`` have shape [received_tokens].
+            buffer: Routing state whose ``rows``, ``slots``, and ``positions`` have shape
+                [routed_rows].
 
         Returns:
-            Received rows [received_tokens, hidden] and their weights [received_tokens].
+            Received rows [received_rows, hidden] and weights [received_rows], laid out by
+            :func:`_packed`.
         """
         ctx.buffer = buffer
         ctx.shapes = tokens.shape, weights.shape
-        return tokens[buffer.rows], weights[buffer.rows, buffer.slots]
+        received = _packed(buffer, buffer.received_rows, tokens[buffer.rows])
+        return received, _packed(buffer, buffer.received_rows, weights[buffer.rows, buffer.slots])
 
     @staticmethod
     def backward(ctx, grad_received, grad_weights):
         """Scatter received-row gradients back through the handle held on ctx.
 
         Args:
-            grad_received: Tensor of shape [received_tokens, hidden].
-            grad_weights: Tensor of shape [received_tokens].
+            grad_received: Tensor of shape [received_rows, hidden].
+            grad_weights: Tensor of shape [received_rows].
 
         Returns:
             Gradients for tokens [tokens, hidden] and weights [tokens, top_k].
         """
-        rows, slots = ctx.buffer.rows, ctx.buffer.slots
+        rows, slots, positions = ctx.buffer.rows, ctx.buffer.slots, ctx.buffer.positions
         token_shape, weight_shape = ctx.shapes
-        grad_tokens = grad_received.new_zeros(token_shape).index_add(0, rows, grad_received)
-        grad_topk = grad_weights.new_zeros(weight_shape).index_put((rows, slots), grad_weights, accumulate=True)
+        grad_tokens = grad_received.new_zeros(token_shape).index_add(0, rows, grad_received[positions])
+        grad_topk = grad_weights.new_zeros(weight_shape).index_put(
+            (rows, slots), grad_weights[positions], accumulate=True
+        )
         return grad_tokens, grad_topk, None
 
 
@@ -73,19 +97,23 @@ class _Combine(torch.autograd.Function):
     """Emulated TE combine with the same ctx-held routing handle."""
 
     @staticmethod
-    def forward(ctx, expert_out, buffer, num_local_tokens):
+    def forward(ctx, expert_out, buffer, num_local_tokens, grad_out):
         """Sum received rows back into source tokens.
 
         Args:
-            expert_out: Tensor of shape [received_tokens, hidden].
+            expert_out: Tensor of shape [received_rows, hidden]; padding rows and rows past
+                the padded count are ignored.
             buffer: Routing state from the matching dispatch.
             num_local_tokens: Rows of the result.
+            grad_out: Optional caller-owned storage of shape [received_rows, hidden] that
+                backward writes the expert-output gradient into.
 
         Returns:
             Tensor of shape [num_local_tokens, hidden].
         """
-        ctx.buffer = buffer
-        return expert_out.new_zeros(num_local_tokens, expert_out.shape[1]).index_add(0, buffer.rows, expert_out)
+        ctx.buffer, ctx.received_rows, ctx.grad_out = buffer, expert_out.shape[0], grad_out
+        routed = expert_out[buffer.positions]
+        return expert_out.new_zeros(num_local_tokens, expert_out.shape[1]).index_add(0, buffer.rows, routed)
 
     @staticmethod
     def backward(ctx, grad):
@@ -95,15 +123,22 @@ class _Combine(torch.autograd.Function):
             grad: Tensor of shape [num_local_tokens, hidden].
 
         Returns:
-            Gradient for the received rows, [received_tokens, hidden].
+            Gradient for the received rows, [received_rows, hidden], laid out by
+            :func:`_packed`; written into ``grad_out`` when the caller supplied it.
         """
-        return grad[ctx.buffer.rows], None, None
+        grad_expert_out = _packed(ctx.buffer, ctx.received_rows, grad[ctx.buffer.rows])
+        if ctx.grad_out is None:
+            return grad_expert_out, None, None, None
+        ctx.grad_out.copy_(grad_expert_out)
+        return ctx.grad_out, None, None, None
 
 
 class _Transport:
     def __init__(self):
         self.bootstraps = []
         self.buffers = []
+        self.symmetric = []
+        self.symmetric_groups = []
         self.finalized = 0
         self.ordered = False
         self.dispatches = 0
@@ -119,6 +154,13 @@ class _Transport:
 
     def ep_finalize(self):
         self.finalized += 1
+
+    def symm_mem_alloc(self, shape, dtype, group):
+        """Return uninitialized storage of ``shape``; NaN stands in for its contents."""
+        tensor = torch.full(shape, float("nan"), dtype=dtype)
+        self.symmetric.append(tensor)
+        self.symmetric_groups.append(group)
+        return tensor
 
     def EpBuffer(self, **kwargs):
         buffer = SimpleNamespace(**kwargs)
@@ -139,7 +181,7 @@ class _Transport:
 
         Returns:
             Expert-packed activations [received_tokens, hidden], probabilities
-            [received_tokens], and counts [local_experts].
+            [received_tokens], and counts [local_experts] padded to the buffer alignment.
         """
         assert tokens.shape[0] == indices.shape[0] == weights.shape[0] <= buffer.max_tokens_per_rank
         assert indices.dtype == torch.int64 and weights.dtype == torch.float32
@@ -151,22 +193,37 @@ class _Transport:
             position = position.flip(0)
         self.dispatches += 1
         order = (experts * (rows.numel() + 1) + position).argsort()
-        buffer.rows, buffer.slots = rows[order], slots[order]
+        rows, slots, experts = rows[order], slots[order], experts[order]
+        alignment = max(buffer.alignment, 1)
+        counts = torch.bincount(experts, minlength=buffer.num_local_experts)
+        padded = (counts + alignment - 1) // alignment * alignment
+        rank_in_expert = torch.arange(rows.numel()) - (counts.cumsum(0) - counts)[experts]
+        buffer.positions = (padded.cumsum(0) - padded)[experts] + rank_in_expert
+        buffer.padded_rows = int(padded.sum())
+        if buffer.recv_capacity_per_rank is not None and buffer.padded_rows > buffer.recv_capacity_per_rank:
+            raise RuntimeError("receive capacity overflow traps")
+        buffer.received_rows = buffer.recv_capacity_per_rank or buffer.padded_rows
+        buffer.rows, buffer.slots = rows, slots
         received, probs = _Dispatch.apply(tokens, weights, buffer)
-        return received, probs, torch.bincount(experts, minlength=buffer.num_local_experts)
+        return received, probs, padded
 
-    def ep_combine(self, buffer, expert_out, *, num_local_tokens):
+    def ep_combine(self, buffer, expert_out, *, num_local_tokens, grad_out=None):
         """Sum packed expert outputs back into source rows.
 
         Args:
             buffer: Per-call routing state.
             expert_out: Tensor of shape [received_tokens, hidden].
             num_local_tokens: Rows of the dispatched input.
+            grad_out: Optional storage that backward writes the expert-output gradient into.
 
         Returns:
             Tensor of shape [num_local_tokens, hidden].
         """
-        return _Combine.apply(expert_out, buffer, num_local_tokens)
+        if self.bootstraps[-1][1].get("zero_copy"):
+            # Zero-copy combine reads its input from, and writes its gradient into, registered windows.
+            assert expert_out.data_ptr() == self.symmetric[0].data_ptr()
+            assert grad_out.data_ptr() == self.symmetric[1].data_ptr()
+        return _Combine.apply(expert_out, buffer, num_local_tokens, grad_out)
 
 
 @pytest.fixture
@@ -218,9 +275,14 @@ def _moe_config(**overrides) -> MoEConfig:
     return MoEConfig(**values)
 
 
-def _manager(group, *, max_tokens=5, hidden_dim=4):
+def _manager(group, *, max_tokens=5, hidden_dim=4, expert_alignment=1):
     return nccl_ep.NcclEpManager(
-        NcclEpConfig(max_tokens_per_rank=max_tokens), group=group, hidden_dim=hidden_dim, num_experts=4, top_k=2
+        NcclEpConfig(max_tokens_per_rank=max_tokens),
+        group=group,
+        hidden_dim=hidden_dim,
+        num_experts=4,
+        top_k=2,
+        expert_alignment=expert_alignment,
     )
 
 
@@ -267,11 +329,14 @@ def _reference(hidden, weights, indices, scales):
     return output
 
 
+@pytest.mark.parametrize("expert_alignment", [1, 4])
 @pytest.mark.parametrize("checkpointed", [False, True])
 @pytest.mark.parametrize("tokens", [0, 3, 5])
 @pytest.mark.parametrize("weights_dtype", [torch.float32, torch.bfloat16])
-def test_roundtrip_gradients_and_inflight_buffers(transport, group, checkpointed, tokens, weights_dtype):
-    manager = _manager(group)
+def test_roundtrip_gradients_and_inflight_buffers(
+    transport, group, checkpointed, tokens, weights_dtype, expert_alignment
+):
+    manager = _manager(group, expert_alignment=expert_alignment)
     torch.manual_seed(7)
     hidden = torch.randn(tokens, 4, dtype=torch.bfloat16, requires_grad=True)
     weights = torch.tensor([[0.25, 0.75]] * tokens, dtype=weights_dtype).reshape(tokens, 2).requires_grad_()
@@ -297,6 +362,7 @@ def test_roundtrip_gradients_and_inflight_buffers(transport, group, checkpointed
     for value, ref in zip((hidden, weights, scales), reference_inputs):
         torch.testing.assert_close(value.grad, ref.grad, rtol=0.02, atol=0.0625)
     assert len({id(x) for x in transport.buffers}) == len(transport.buffers)
+    assert {x.alignment for x in transport.buffers} == {expert_alignment if expert_alignment > 1 else 0}
     assert len(transport.bootstraps) == 1
     # Checkpoint replay can stop before combine. A subsequent full forward must
     # replace that abandoned handle and release its own handle after combine.
@@ -369,6 +435,29 @@ def test_context_reuse_rejection_and_cleanup(transport, group):
     assert len(transport.bootstraps) == 2
 
 
+def test_zero_copy_buffers_register_on_the_legacy_group(transport, monkeypatch):
+    group = SimpleNamespace(size=lambda: 2, _get_backend=lambda device: SimpleNamespace())
+    legacy = SimpleNamespace(size=lambda: 2)
+    fake_dist = SimpleNamespace(
+        group=SimpleNamespace(WORLD=SimpleNamespace(bound_device_id=None)),
+        get_backend=lambda pg: "nccl",
+        get_process_group_ranks=lambda pg: [0, 1],
+        new_group=lambda *args, **kwargs: legacy,
+        barrier=lambda **kwargs: None,
+    )
+    monkeypatch.setattr(nccl_ep, "dist", fake_dist)
+    nccl_ep.NcclEpManager(
+        NcclEpConfig(max_tokens_per_rank=5, recv_capacity_factor=1.0, zero_copy=True),
+        group=group,
+        hidden_dim=4,
+        num_experts=4,
+        top_k=2,
+    )
+    # The windows must be registered on the communicator that NCCL-EP borrowed.
+    assert transport.bootstraps[0][0] is legacy
+    assert transport.symmetric_groups == [legacy, legacy]
+
+
 def test_groups_without_a_lendable_communicator_use_a_legacy_group(transport, monkeypatch):
     # PyTorch 2.15's default ProcessGroupNCCL2 backend has no _comm_ptr for Transformer Engine to borrow.
     group = SimpleNamespace(size=lambda: 2, _get_backend=lambda device: SimpleNamespace())
@@ -429,6 +518,122 @@ def test_groups_spanning_nvlink_domains_are_rejected_before_bootstrap(transport,
     assert transport.domain_queries == [group]
 
 
+def test_fixed_receive_capacity_ignores_unused_rows(transport, group):
+    manager = nccl_ep.NcclEpManager(
+        NcclEpConfig(max_tokens_per_rank=5, recv_capacity_factor=1.5),
+        group=group,
+        hidden_dim=4,
+        num_experts=4,
+        top_k=2,
+    )
+    assert transport.bootstraps[0][1]["recv_capacity_per_rank"] == 192
+    torch.manual_seed(11)
+    hidden = torch.randn(5, 4, dtype=torch.bfloat16, requires_grad=True)
+    weights = torch.tensor([[0.25, 0.75]] * 5, requires_grad=True)
+    indices = torch.tensor([[1, 0]] * 5)
+    manager.token_indices, manager.token_probs = indices, weights
+    received, probs = manager.get_permuted_hidden_states_by_experts(manager.dispatch(hidden))
+    assert received.shape == (192, 4) and transport.buffers[-1].recv_capacity_per_rank == 192
+    # Expert math runs over every row, as the grouped GEMM epilogues do; NaN rows stand in for the unused tail.
+    out = manager.combine((received.float() * probs[:, None]).bfloat16())
+    upstream = torch.randn_like(hidden)
+    (out.float() * upstream).sum().backward()
+    reference = [x.detach().clone().requires_grad_() for x in (hidden, weights)]
+    expected = (reference[0].float() * reference[1].sum(-1, keepdim=True)).bfloat16()
+    (expected.float() * upstream).sum().backward()
+    torch.testing.assert_close(out, expected)
+    torch.testing.assert_close(hidden.grad, reference[0].grad)
+    torch.testing.assert_close(weights.grad, reference[1].grad)
+
+
+def test_expert_alignment_pads_segments_and_capacity(transport, group):
+    manager = nccl_ep.NcclEpManager(
+        NcclEpConfig(max_tokens_per_rank=5, recv_capacity_factor=1.5),
+        group=group,
+        hidden_dim=4,
+        num_experts=4,
+        top_k=2,
+        expert_alignment=16,
+    )
+    # 192 routed rows plus up to 15 padding rows for each of the two local experts, rounded to 16.
+    assert manager.recv_capacity == 224
+    assert transport.bootstraps[0][1]["recv_capacity_per_rank"] == 224
+    hidden = torch.randn(5, 4, dtype=torch.bfloat16)
+    manager.token_indices, manager.token_probs = torch.tensor([[1, 0]] * 5), torch.full((5, 2), 0.5)
+    received = manager.dispatch(hidden)
+    assert transport.buffers[-1].alignment == 16
+    assert manager.get_number_of_tokens_per_expert().tolist() == [16, 16]
+    assert received.shape == (224, 4)
+    assert torch.equal(received[5:16], torch.zeros(11, 4, dtype=torch.bfloat16))
+    assert torch.equal(received[:5], hidden) and torch.equal(received[16:21], hidden)
+    with pytest.raises(ValueError, match="power of two"):
+        _manager(group, expert_alignment=3)
+
+
+def test_zero_copy_buffers_carry_expert_output_and_gradient(transport, group):
+    manager = nccl_ep.NcclEpManager(
+        NcclEpConfig(max_tokens_per_rank=5, recv_capacity_factor=1.0, zero_copy=True),
+        group=group,
+        hidden_dim=4,
+        num_experts=4,
+        top_k=2,
+    )
+    assert transport.bootstraps[0][1]["zero_copy"]
+    assert [tuple(x.shape) for x in transport.symmetric] == [(128, 4), (128, 4)]
+    assert transport.symmetric_groups == [group, group]
+    output_buffer, grad_buffer = manager.expert_buffers()
+    assert output_buffer.data_ptr() == transport.symmetric[0].data_ptr() and not output_buffer.requires_grad
+    assert grad_buffer.data_ptr() == transport.symmetric[1].data_ptr()
+
+    class WriteInto(torch.autograd.Function):
+        """Stand-in for a GEMM with ``out=``: write [rows, hidden] values into ``out`` and return it."""
+
+        @staticmethod
+        def forward(ctx, values, out):
+            out.copy_(values)
+            return out
+
+        @staticmethod
+        def backward(ctx, grad):
+            return grad, None
+
+    hidden = torch.randn(5, 4, dtype=torch.bfloat16, requires_grad=True)
+    manager.token_indices, manager.token_probs = torch.tensor([[1, 0]] * 5), torch.full((5, 2), 0.5)
+    received, probs = manager.get_permuted_hidden_states_by_experts(manager.dispatch(hidden))
+    with pytest.raises(RuntimeError, match="symmetric buffer"):
+        manager.combine(received)
+    expert_out = WriteInto.apply((received.float() * probs[:, None]).bfloat16(), output_buffer)
+    out = manager.combine(expert_out)
+    torch.testing.assert_close(out, hidden)
+    upstream = torch.randn_like(hidden)
+    (out.float() * upstream).sum().backward()
+    torch.testing.assert_close(hidden.grad, (upstream * 0.5 * 2).bfloat16())
+    # Combine backward wrote the routed rows' gradient into the shared buffer.
+    torch.testing.assert_close(grad_buffer[:5], upstream.bfloat16())
+    nccl_ep.finalize_nccl_ep()
+    assert nccl_ep._runtime.expert_output is None and nccl_ep._runtime.expert_input_grad is None
+
+
+def test_fixed_receive_capacity_overflow_is_not_dropped(transport, group):
+    manager = nccl_ep.NcclEpManager(
+        NcclEpConfig(max_tokens_per_rank=5, recv_capacity_factor=1.0),
+        group=group,
+        hidden_dim=4,
+        num_experts=4,
+        top_k=2,
+    )
+    manager.token_indices = torch.tensor([[1, 0]] * 5)
+    manager.token_probs = torch.full((5, 2), 0.5)
+    transport.buffers.clear()
+    manager.dispatch(torch.zeros(5, 4, dtype=torch.bfloat16))
+    assert transport.buffers[-1].recv_capacity_per_rank == 128
+    manager.recv_capacity = 4
+    manager.token_indices = torch.tensor([[1, 0]] * 5)
+    manager.token_probs = torch.full((5, 2), 0.5)
+    with pytest.raises(RuntimeError, match="overflow"):
+        manager.dispatch(torch.zeros(5, 4, dtype=torch.bfloat16))
+
+
 @pytest.mark.parametrize("rows", [0, 3])
 def test_nccl_ep_row_check_reads_the_host_extent(rows):
     # A meta tensor cannot be read on the host: the NCCL-EP check must not touch the counts.
@@ -457,6 +662,23 @@ def test_nccl_ep_row_check_reads_the_host_extent(rows):
         ({}, "max_tokens_per_rank"),
         ({"nccl_ep": {"max_tokens_per_rank": 0}}, "positive"),
         ({"nccl_ep": {"max_tokens_per_rank": 5}, "dispatcher_async_dispatch": True}, "async_dispatch"),
+        ({"nccl_ep": {"max_tokens_per_rank": 5, "recv_capacity_factor": 0.5}}, "recv_capacity_factor"),
+        (
+            {"nccl_ep": {"max_tokens_per_rank": 5}, "experts": "te", "te_grouped_tensor": False},
+            "te_grouped_tensor=False",
+        ),
+        ({"nccl_ep": {"max_tokens_per_rank": 5, "zero_copy": True}}, "recv_capacity_factor"),
+        (
+            {"nccl_ep": {"max_tokens_per_rank": 5, "recv_capacity_factor": 1.5}, "experts": "torch"},
+            "recv_capacity_factor requires experts='te' or 'torch_mm'",
+        ),
+        (
+            {
+                "nccl_ep": {"max_tokens_per_rank": 5, "recv_capacity_factor": 1.5, "zero_copy": True},
+                "experts": "torch_mm",
+            },
+            "zero_copy requires experts='te'",
+        ),
     ],
 )
 def test_invalid_backend_config(kwargs, match):
@@ -609,14 +831,94 @@ def test_backend_preserves_explicit_selection(experts):
     assert config.experts == experts
     assert isinstance(config.nccl_ep, NcclEpConfig)
     assert config.nccl_ep.max_tokens_per_rank == 17
+    # TE experts always run the grouped-tensor GEMMs under NCCL-EP.
+    assert config.te_grouped_tensor is (experts == "te")
+
+
+def test_backend_accepts_te_capacity_and_zero_copy():
+    config = BackendConfig(
+        dispatcher="nccl_ep",
+        experts="te",
+        nccl_ep={"max_tokens_per_rank": 17, "recv_capacity_factor": 1.25, "zero_copy": True},
+    )
+    assert config.te_grouped_tensor and config.nccl_ep.zero_copy
+
+
+def test_fixed_receive_capacity_rejects_expert_bias():
+    config = MoEConfig(
+        n_routed_experts=4,
+        n_shared_experts=0,
+        n_activated_experts=2,
+        n_expert_groups=1,
+        n_limited_groups=1,
+        train_gate=True,
+        gate_bias_update_factor=0.0,
+        aux_loss_coeff=0.0,
+        score_func="softmax",
+        route_scale=1.0,
+        dim=4,
+        inter_dim=8,
+        moe_inter_dim=8,
+        norm_topk_prob=False,
+        expert_bias=True,
+    )
+    backend = BackendConfig(
+        dispatcher="nccl_ep",
+        experts="torch_mm",
+        nccl_ep={"max_tokens_per_rank": 17, "recv_capacity_factor": 1.25},
+    )
+    with pytest.raises(ValueError, match="expert_bias"):
+        GroupedExpertsDeepEP(config, backend=backend, dispatcher_backend=backend.dispatcher)
 
 
 def test_lora_preserves_nccl_ep_capacity():
     from nemo_automodel.components._peft.lora_experts import GroupedExpertsDeepEPLoRA
 
-    config = _moe_config()
-    backend = BackendConfig(dispatcher="nccl_ep", experts="torch_mm", nccl_ep={"max_tokens_per_rank": 17})
+    config = _moe_config(dim=64, inter_dim=64, moe_inter_dim=64)
+    backend = BackendConfig(
+        dispatcher="nccl_ep", experts="torch_mm", nccl_ep={"max_tokens_per_rank": 17, "recv_capacity_factor": 1.25}
+    )
     original = GroupedExpertsDeepEP(config, backend=backend, dispatcher_backend=backend.dispatcher)
     wrapped = GroupedExpertsDeepEPLoRA(original, lora_dim=2)
     assert wrapped.nccl_ep is original.nccl_ep
     assert wrapped.dispatcher_backend == "nccl_ep"
+    # A fixed receive buffer keeps the SwiGLU bounded to the routed rows through the wrappers.
+    assert original.routed_rows_swiglu is original.expert_activation
+    assert wrapped.routed_rows_swiglu is wrapped.expert_activation
+    from nemo_automodel.components.moe.quantized_experts import GroupedExpertsDeepEPMXFP4
+
+    packed = GroupedExpertsDeepEPMXFP4(original)
+    assert packed.routed_rows_swiglu is packed.expert_activation
+
+
+def test_installed_activation_replaces_the_routed_row_bound():
+    config = MoEConfig(
+        n_routed_experts=4,
+        n_shared_experts=0,
+        n_activated_experts=2,
+        n_expert_groups=1,
+        n_limited_groups=1,
+        train_gate=True,
+        gate_bias_update_factor=0.0,
+        aux_loss_coeff=0.0,
+        score_func="softmax",
+        route_scale=1.0,
+        dim=4,
+        inter_dim=8,
+        moe_inter_dim=8,
+        norm_topk_prob=False,
+    )
+    backend = BackendConfig(
+        dispatcher="nccl_ep", experts="torch_mm", nccl_ep={"max_tokens_per_rank": 17, "recv_capacity_factor": 1.25}
+    )
+    experts = GroupedExpertsDeepEP(config, backend=backend, dispatcher_backend=backend.dispatcher)
+    counts = torch.tensor([3, 5])
+    bounded = experts._routed_rows_activation(counts)
+    assert bounded.func is swiglu_routed_rows and bounded.keywords["routed_rows"].tolist() == [8]
+
+    def installed(values, probabilities):
+        return values.chunk(2, -1)[0] * probabilities
+
+    # A model-specific activation runs on every row instead of being replaced by the default SwiGLU.
+    experts.expert_activation = installed
+    assert experts._routed_rows_activation(counts) is installed

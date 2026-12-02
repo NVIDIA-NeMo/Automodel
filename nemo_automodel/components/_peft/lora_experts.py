@@ -644,6 +644,7 @@ class GroupedExpertsDeepEPLoRA(GroupedExpertsDeepEP):
         self.gate_and_up_projs = orig_module.gate_and_up_projs
         self.down_projs = orig_module.down_projs
         self.expert_activation = orig_module.expert_activation
+        self.routed_rows_swiglu = orig_module.routed_rows_swiglu
 
         if self.expert_bias:
             self.gate_up_proj_bias = orig_module.gate_up_proj_bias
@@ -788,7 +789,7 @@ class GroupedExpertsDeepEPLoRA(GroupedExpertsDeepEP):
                 gate_up_proj_bias = _to_local(self.gate_up_proj_bias)
                 output1 = _apply_bias(output1, gate_up_proj_bias, tokens_per_expert)
 
-            output1 = self.expert_activation(output1, activation_probs)
+            output1 = self._routed_rows_activation(tokens_per_expert_gpu)(output1, activation_probs)
 
             # Down projection + LoRA
             output2 = torch._grouped_mm(output1, down_projs, offs=offs)

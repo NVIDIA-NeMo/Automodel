@@ -630,10 +630,13 @@ class BackendConfig:
             dispatch but routes the expert grouped GEMMs through torchao's MXFP8
             scaled grouped GEMM (training-only; GB200/sm_100+ with torchao installed,
             else falls back to torch._grouped_mm at runtime).
-        te_grouped_tensor: Prefer TE 2.19 native grouped-tensor GEMMs for ``experts="te"``.
-            Requires ``dispatcher="deepep"``, ``"hybridep"``, or ``"uccl_ep"``.
-            Device and precision support follows TE's ``GroupedLinear`` contract.
-            Parameters and checkpoints retain their existing layouts.
+        te_grouped_tensor: Use TE 2.19 native grouped-tensor GEMMs for ``experts="te"``.
+            Requires ``dispatcher="deepep"``, ``"hybridep"``, ``"uccl_ep"``, or
+            ``"nccl_ep"``. ``None`` (default) resolves to True for ``experts="te"`` with
+            ``dispatcher="nccl_ep"`` and to False otherwise. NCCL-EP always uses these GEMMs,
+            which read its per-expert row counts on the device, and rejects False. Device and
+            precision support follows TE's ``GroupedLinear`` contract. Parameters and
+            checkpoints retain their existing layouts.
         dispatcher: MoE token dispatcher. "torch" uses DTensor all-gather/reduce-scatter,
             "deepep" uses DeepEP, "hybridep" uses HybridEP, "uccl_ep" uses UCCL-EP,
             "nccl_ep" uses Transformer Engine NCCL-EP,
@@ -766,7 +769,7 @@ class BackendConfig:
         else "torch"
     )
     nccl_ep: NcclEpConfig = field(default_factory=NcclEpConfig)
-    te_grouped_tensor: bool = False
+    te_grouped_tensor: bool | None = None
     dispatcher_num_sms: int = 20
     dispatcher_share_token_dispatcher: bool = True
     dispatcher_async_dispatch: bool = False
@@ -897,9 +900,31 @@ class BackendConfig:
             self.nccl_ep = NcclEpConfig(**self.nccl_ep)
         elif not isinstance(self.nccl_ep, NcclEpConfig):
             raise TypeError("nccl_ep must be an NcclEpConfig or mapping")
+        if self.te_grouped_tensor is None:
+            self.te_grouped_tensor = self.dispatcher == "nccl_ep" and self.experts == "te"
         if self.dispatcher == "nccl_ep":
             if self.nccl_ep.max_tokens_per_rank is None:
                 raise ValueError("dispatcher='nccl_ep' requires nccl_ep.max_tokens_per_rank")
+            if self.experts == "te" and not self.te_grouped_tensor:
+                raise ValueError(
+                    "dispatcher='nccl_ep' with experts='te' always uses TE grouped-tensor GEMMs, which read the "
+                    "per-expert row counts on the device; remove te_grouped_tensor=False"
+                )
+            if self.nccl_ep.recv_capacity_factor is not None and self.experts not in (
+                "te",
+                "torch_mm",
+                "gmm",
+                "torch_mm_mxfp8",
+            ):
+                raise ValueError(
+                    "nccl_ep.recv_capacity_factor requires experts='te' or 'torch_mm': the grouped GEMMs must "
+                    f"bound the routed rows with device-side offsets; got experts={self.experts!r}"
+                )
+            if self.nccl_ep.zero_copy and self.experts != "te":
+                raise ValueError(
+                    "nccl_ep.zero_copy requires experts='te': only its grouped GEMMs write into the shared "
+                    f"symmetric buffers; got experts={self.experts!r}"
+                )
             if self.dispatcher_async_dispatch:
                 raise ValueError("dispatcher_async_dispatch is not supported by NCCL-EP")
 
@@ -934,9 +959,9 @@ class BackendConfig:
         if self.te_grouped_tensor:
             if self.experts != "te":
                 raise ValueError("te_grouped_tensor=True requires experts='te'.")
-            if self.dispatcher not in ("deepep", "hybridep", "uccl_ep"):
+            if self.dispatcher not in ("deepep", "hybridep", "uccl_ep", "nccl_ep"):
                 raise ValueError(
-                    "te_grouped_tensor=True requires dispatcher='deepep', 'hybridep', or 'uccl_ep'; "
+                    "te_grouped_tensor=True requires dispatcher='deepep', 'hybridep', 'uccl_ep', or 'nccl_ep'; "
                     f"got dispatcher='{self.dispatcher}'."
                 )
 
@@ -1303,10 +1328,39 @@ def _make_lazy_te_patcher():
                 is_first_microbatch = get_is_first_microbatch()
             return _original_linear_forward(self, x, is_first_microbatch=is_first_microbatch, **kwargs)
 
-        def _patched_grouped_linear_forward(self, inp, m_splits, is_first_microbatch=None):
+        def _patched_grouped_linear_forward(
+            self: "TEGroupedLinear",
+            inp: torch.Tensor,
+            m_splits: torch.Tensor | list[int],
+            is_first_microbatch: bool | None = None,
+            out: torch.Tensor | None = None,
+            dgrad_out: torch.Tensor | None = None,
+        ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | list[torch.Tensor]]:
+            """Preserve TE's buffer API while supplying the training microbatch flag.
+
+            Args:
+                inp: Tensor of shape [rows, in_features], packed by expert.
+                m_splits: Integer tensor of shape [experts] or equivalent host list,
+                    counting each expert's leading rows, including alignment padding.
+                is_first_microbatch: Explicit cache flag, or None to use the training flag.
+                out: Optional contiguous non-grad tensor of shape [rows, out_features]
+                    in the activation dtype. TE writes only the routed rows in place.
+                dgrad_out: Optional contiguous non-grad tensor of shape [rows, in_features]
+                    in the activation dtype, written in place by backward.
+
+            Returns:
+                Output tensor of shape [rows, out_features], aliasing out when supplied.
+                With TE's return_bias option, also returns bias of shape [experts,
+                out_features] or a list of per-expert tensors of shape [out_features].
+            """
             if is_first_microbatch is None:
                 is_first_microbatch = get_is_first_microbatch()
-            return _original_grouped_linear_forward(self, inp, m_splits, is_first_microbatch=is_first_microbatch)
+            # Older TE versions lack buffer arguments; preserve their no-buffer call.
+            if out is None and dgrad_out is None:
+                return _original_grouped_linear_forward(self, inp, m_splits, is_first_microbatch=is_first_microbatch)
+            return _original_grouped_linear_forward(
+                self, inp, m_splits, is_first_microbatch=is_first_microbatch, out=out, dgrad_out=dgrad_out
+            )
 
         TERMSNorm.forward = _patched_rmsnorm_forward
         TELinear.forward = _patched_linear_forward
