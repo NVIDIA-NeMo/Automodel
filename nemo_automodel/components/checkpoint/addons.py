@@ -125,7 +125,7 @@ class CheckpointAddon(Protocol):
         model_path: str,
         consolidated_path: str | None,
         hf_metadata_dir: str | None,
-        tokenizer: "PreTrainedTokenizerBase | None",
+        tokenizer: "PreTrainedTokenizerBase | ProcessorMixin | None",
         peft_config: _AutomodelPeftConfig | None,
         exported_tensor_names: Collection[str],
         fqn_to_file_index_mapping: dict[str, int] | None,
@@ -144,7 +144,7 @@ class CheckpointAddon(Protocol):
                 not consolidate.
             hf_metadata_dir: Directory for Hugging Face metadata, or ``None`` when the checkpoint config does not
                 write it.
-            tokenizer: Optional tokenizer saved beside the metadata.
+            tokenizer: Optional tokenizer or processor saved beside the metadata.
             peft_config: Adapter settings, or ``None`` for a full-model save.
             exported_tensor_names: Keys of the state dict this save writes, after Hugging Face conversion.
             fqn_to_file_index_mapping: Hugging Face tensor names mapped to their consolidated shard index, or
