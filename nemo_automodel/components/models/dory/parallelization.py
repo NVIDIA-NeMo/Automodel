@@ -19,9 +19,10 @@ checkpointing, which looks for ``self_attn`` / ``mlp`` / norm children, finds no
 whole blocks instead: a block saves only its input, and a recurrent block saves one input per loop.
 
 Blocks listed in the model's ``fsdp_root_layers`` stay in the root FSDP unit instead of getting their own units.
-The root unit gathers them once per step and keeps them unsharded through forward, recompute and backward. This is
-required when data-parallel ranks run different numbers of recurrent loops (per-block units would issue mismatched
-collectives), and it saves the per-loop all-gathers of the recurrent block otherwise.
+The root unit gathers them once per step and keeps them unsharded through forward, recompute and backward. The model
+requires it for the recurrent block in every data-parallel run with a ``loop_schedule`` (ranks may run different
+numbers of recurrent loops, and per-block units would then issue mismatched collectives), and it saves the per-loop
+all-gathers of the recurrent block otherwise.
 
 Tensor parallelism (:func:`dory_tensor_parallel_plan`) is Megatron-style and keeps the fused projection GEMMs:
 

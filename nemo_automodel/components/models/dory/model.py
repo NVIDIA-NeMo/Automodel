@@ -1434,8 +1434,9 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
             activation checkpoint (``0`` disables it). Replaces the trainer's per-block activation checkpointing.
         checkpoint_free_layers: Training only. The last ``checkpoint_free_layers`` blocks are never checkpointed.
         fsdp_root_layers: Blocks (``"16-55"``, ``"0,2,4-7"`` or a list of ids) that stay in the root FSDP unit instead
-            of their own units. Required for the recurrent block when ``loop_schedule`` gives data-parallel ranks
-            different loop counts.
+            of their own units. Must cover the recurrent block in every data-parallel run (more than one data-parallel
+            rank) with a ``loop_schedule``: ranks may draw different loop counts, and :meth:`on_train_step_start`
+            raises otherwise, even when the schedule gives all ranks the same count.
         logits_dtype: Dtype of the logits (see :class:`DoryLMHead`). ``None`` keeps the reference numerics.
     """
 
@@ -1622,8 +1623,8 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
             ``{"num_loops": k}`` for logging, or ``None`` without a schedule.
 
         Raises:
-            ValueError: If data-parallel ranks may draw different loop counts while the recurrent block is not in
-                ``fsdp_root_layers``, or if ``checkpoint_group_size`` is combined with per-block activation
+            ValueError: If a ``loop_schedule`` is set with more than one data-parallel rank while the recurrent block
+                is not in ``fsdp_root_layers``, or if ``checkpoint_group_size`` is combined with per-block activation
                 checkpointing.
         """
         if self.backbone.checkpoint_group_size and any(
