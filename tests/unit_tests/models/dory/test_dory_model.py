@@ -20,6 +20,7 @@ import types
 
 import pytest
 import torch
+from huggingface_hub.errors import StrictDataclassClassValidationError
 
 from nemo_automodel.components.models.dory import ngpt_kernels
 from nemo_automodel.components.models.dory.config import DoryConfig
@@ -81,6 +82,15 @@ def test_dory_config_layout_validation():
         tiny_config(n_input_layers=3)  # partition no longer sums to num_hidden_layers
     with pytest.raises(Exception):
         tiny_config(layer_types=["mamba"] * 8)
+
+
+@pytest.mark.parametrize("mode", ["last_loop", "bogus_value"])
+def test_dory_config_rejects_unimplemented_recurrent_kv_cache_modes(mode):
+    assert tiny_config().recurrent_kv_cache_mode == "per_loop"
+    # huggingface_hub's strict dataclass wraps the validator's ValueError.
+    with pytest.raises(StrictDataclassClassValidationError, match="recurrent_kv_cache_mode='per_loop' only") as err:
+        tiny_config(recurrent_kv_cache_mode=mode)
+    assert isinstance(err.value.__cause__, ValueError)
 
 
 def test_dory_init_puts_canonical_weights_on_unit_sphere():
@@ -1126,12 +1136,18 @@ def test_released_config_json_resolves_to_block_layout(tmp_path):
         "num_key_value_heads": 2,
         "head_dim": 16,
         "vocab_size": 128,
+        "recurrent_kv_cache_mode": "per_loop",
     }
     (tmp_path / "config.json").write_text(json.dumps(released))
     _register_custom_configs()
     cfg = AutoConfig.from_pretrained(tmp_path)
     assert isinstance(cfg, DoryConfig)
     assert (cfg.num_hidden_layers, cfg.n_input_layers, cfg.n_recurrent_layers) == (8, 2, 4)
+    assert cfg.recurrent_kv_cache_mode == "per_loop"
+    released["recurrent_kv_cache_mode"] = "last_loop"
+    (tmp_path / "config.json").write_text(json.dumps(released))
+    with pytest.raises(StrictDataclassClassValidationError, match="recurrent_kv_cache_mode='per_loop' only"):
+        AutoConfig.from_pretrained(tmp_path)
 
 
 @requires_cuda  # NeMoAutoModelForCausalLM.from_config queries the current CUDA device

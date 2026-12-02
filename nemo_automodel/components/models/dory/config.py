@@ -54,6 +54,9 @@ class DoryConfig(PretrainedConfig):
     n_recurrent_layers: int | None = None
     n_output_layers: int = 16
     n_recurrent_loops: int = 2
+    # KV cache of the recurrent block during generation: "per_loop" keeps one slot per loop (the only mode
+    # implemented; the released checkpoints set it).
+    recurrent_kv_cache_mode: str = "per_loop"
     hidden_act: str = "silu"
     mlp_bias: bool = False
     attention_bias: bool = False
@@ -107,12 +110,12 @@ class DoryConfig(PretrainedConfig):
                 raise ValueError("Dory implementation supports partial_rotary_factor=1.0 only")
 
     def validate_architecture(self) -> None:
-        """Check the block partition, the loop count, GQA and the fixed architecture choices.
+        """Check the block partition, the loop count, GQA, the KV-cache mode and the fixed architecture choices.
 
         Raises:
             ValueError: If the input / recurrent / output blocks do not partition ``num_hidden_layers``, there is no
-                recurrent loop, the query heads are not a multiple of the KV heads, or the activation, biases or
-                embedding tying differ from the released model.
+                recurrent loop, the query heads are not a multiple of the KV heads, ``recurrent_kv_cache_mode`` is
+                not ``"per_loop"``, or the activation, biases or embedding tying differ from the released model.
         """
         if self.n_input_layers + self.n_recurrent_layers + self.n_output_layers != self.num_hidden_layers:
             raise ValueError("n_input_layers + n_recurrent_layers + n_output_layers must equal num_hidden_layers")
@@ -120,6 +123,11 @@ class DoryConfig(PretrainedConfig):
             raise ValueError("n_recurrent_loops must be >= 1")
         if self.num_attention_heads % self.num_key_value_heads:
             raise ValueError("num_attention_heads must be divisible by num_key_value_heads")
+        if self.recurrent_kv_cache_mode != "per_loop":
+            raise ValueError(
+                "Dory implements recurrent_kv_cache_mode='per_loop' only (one KV-cache slot per recurrent loop); "
+                f"got {self.recurrent_kv_cache_mode!r}"
+            )
         if self.hidden_act != "silu" or self.mlp_bias or self.attention_bias or self.tie_word_embeddings:
             raise ValueError("Dory requires SiLU, bias-free projections and untied embeddings")
 
