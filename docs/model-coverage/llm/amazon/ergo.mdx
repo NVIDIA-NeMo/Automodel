@@ -60,7 +60,7 @@ the shared `ChatDataset` pipeline. Its chat method requires `tokenize=True`.
 | Text SFT, packed 2K | [HellaSwag SFT](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/ergo_hellaswag_sft_pp2_ep64.yaml) | 128 GB200 GPUs; EP64 / PP2 / CP1; compiled normalization; one epoch, 12 updates |
 | Text SFT, packed 128K with context parallelism | [Tulu 3 with TE context parallelism](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/ergo_tulu3_packed128k_ep32_pp2_cp32_te.yaml) | 128 GB200 GPUs; EP64 / PP2 / CP64 overrides; 50 updates |
 | Text SFT, packed 128K with MagiAttention context parallelism | [Tulu 3 with MagiAttention context parallelism](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/ergo_tulu3_packed128k_ep64_pp2_cp16_magi.yaml) | 128 GB200 GPUs; EP64 / PP2 / CP16 / DP4; throughput measured from random initialization, no training curve |
-| LoRA qualification | [HellaSwag LoRA](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/ergo_hellaswag_lora_pp.yaml) | Template uses EP8 / PP8; no full-release LoRA training curve reported here |
+| LoRA qualification | [HellaSwag LoRA](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/ergo_hellaswag_lora_ep32.yaml) | Template uses 32 GB200 GPUs; EP32 / DP32 without pipeline parallelism; sized on a one-node replica, no full-release LoRA run reported here |
 | Synthetic pretraining benchmark | [Ergo EP64 / PP2 on GB200](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_pretrain/ergo/ergo_ep64_pp2_gb200.yaml) | 128 GB200 GPUs; EP64 / PP2 / CP1; mock 4096-token rows, balanced routing; 22.44% MFU |
 
 The two measured SFT runs train all 64 layers. Both use FSDP2, HybridEP,
@@ -384,6 +384,17 @@ The eager column uses SDPA and eager RoPE; the fused column uses the settings
 above. A BF16 matrix multiply of these shapes reached 1,400 to 1,650 TFLOPs/s
 on the same GPU, 55% to 65% of the 2,500 TFLOPs/s peak.
 
+Cumulative effect on a training step, on one node with `--benchmark` (16
+layers, 16 experts over EP4, 16,384 mock tokens per rank):
+
+| Configuration | Tokens/s per GPU | MFU |
+| --- | ---: | ---: |
+| SDPA, eager elementwise operators, eager RoPE, `cce` loss | 2,943 | 10.88% |
+| + Triton elementwise kernels | 3,552 | 13.13% |
+| + compiled fused linear cross entropy | 4,549 | 16.82% |
+| + FlashAttention 4 dense path and Triton RoPE | 6,935 | 25.63% |
+| + compiled router-weight multiply and HybridEP recompute cache | 7,684 | 28.40% |
+
 ### Synthetic Pretraining Benchmark
 
 [`ergo_ep64_pp2_gb200.yaml`](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_pretrain/ergo/ergo_ep64_pp2_gb200.yaml)
@@ -464,6 +475,24 @@ gate through the dynamic dispatch), the same packs ran at:
 | TE context parallelism, eager elementwise operators, `cce` loss | 3,971 |
 | TE context parallelism, kernels and settings of this section | 7,029 |
 | MagiAttention context parallelism, kernels and settings of this section | 7,518 |
+
+### LoRA Memory
+
+LoRA keeps the BF16 base frozen, so it needs neither the optimizer state of
+full fine-tuning nor pipeline stages to fit.
+[`ergo_hellaswag_lora_ep32.yaml`](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/ergo_hellaswag_lora_ep32.yaml)
+uses EP32 / DP32 on 32 GB200 GPUs, a quarter of the full fine-tuning
+allocation. The layout was sized on one node that holds the same weights per
+rank (64 layers, with the expert count reduced in proportion to EP4), from
+random initialization with the balanced gate and 4096-token mock rows. It has
+not been run on 8 nodes or with the released weights.
+
+| Per-rank weights of | Rows per rank | Peak memory per GPU | Tokens/s per GPU |
+| --- | ---: | ---: | ---: |
+| EP32 on 32 GPUs, recipe settings (SDPA, masked cross entropy) | 2 | 118.1 GiB | 1,253 |
+| EP32 on 32 GPUs, FA4 and compiled fused loss | 4 | 145.8 GiB | 2,418 |
+| EP16 on 16 GPUs, FA4 and compiled fused loss | 1 | 163.4 GiB | 1,404 |
+| EP16 on 16 GPUs, FA4 and compiled fused loss | 2 | Out of memory | - |
 
 ## Distributed and Kernel Support
 
