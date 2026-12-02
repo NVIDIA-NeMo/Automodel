@@ -27,7 +27,7 @@ from torch.autograd import Function
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor
 
-from nemo_automodel.components.moe import swiglu_triton
+from nemo_automodel.components.moe import relu2_triton, swiglu_triton
 from nemo_automodel.components.moe.config import MoEConfig, NcclEpConfig
 from nemo_automodel.components.moe.megatron.fused_a2a import hybridep_combine_output_cached
 from nemo_automodel.components.moe.megatron.moe_utils import (
@@ -1274,6 +1274,24 @@ def relu2_deepep(x, permuted_probs):
     return (inter * permuted_probs).to(x.dtype)
 
 
+def relu2_grouped(x: torch.Tensor, permuted_probs: torch.Tensor) -> torch.Tensor:
+    """ReLU squared for grouped experts: Triton kernels on CUDA, the compiled function elsewhere.
+
+    See :mod:`nemo_automodel.components.moe.relu2_triton` for the kernels and the layout guard.
+
+    Args:
+        x: Up-projection output of shape [rows, intermediate], grouped by expert.
+        permuted_probs: Routing probabilities of shape [rows, 1] (ones when the router weight is applied
+            after the down projection).
+
+    Returns:
+        ``relu(x) ** 2 * permuted_probs`` of shape [rows, intermediate] in the dtype of ``x``.
+    """
+    if relu2_triton.uses_triton_kernel(x, permuted_probs):
+        return relu2_triton.relu2_triton(x, permuted_probs)
+    return relu2_deepep(x, permuted_probs)
+
+
 @torch.compile(fullgraph=True, options={"max_autotune": True})
 def _swiglu_clamped_deepep_compiled(
     x: torch.Tensor,
@@ -1349,7 +1367,7 @@ def get_expert_activation_for_deepep(config: MoEConfig):
     elif config.expert_activation == "geglu":
         return weighted_bias_geglu_impl
     elif config.expert_activation == "relu2":
-        return relu2_deepep
+        return relu2_grouped
     else:
         raise ValueError(f"Invalid expert activation: {config.expert_activation}")
 

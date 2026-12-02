@@ -59,7 +59,9 @@ the shared `ChatDataset` pipeline. Its chat method requires `tokenize=True`.
 | --- | --- | --- |
 | Text SFT, packed 2K | [HellaSwag SFT](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/ergo_hellaswag_sft_pp2_ep64.yaml) | 128 GB200 GPUs; EP64 / PP2 / CP1; compiled normalization; one epoch, 12 updates |
 | Text SFT, packed 128K with context parallelism | [Tulu 3 with TE context parallelism](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/ergo_tulu3_packed128k_ep32_pp2_cp32_te.yaml) | 128 GB200 GPUs; EP64 / PP2 / CP64 overrides; 50 updates |
+| Text SFT, packed 128K with MagiAttention context parallelism | [Tulu 3 with MagiAttention context parallelism](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/ergo_tulu3_packed128k_ep64_pp2_cp16_magi.yaml) | 128 GB200 GPUs; EP64 / PP2 / CP16 / DP4; throughput measured from random initialization, no training curve |
 | LoRA qualification | [HellaSwag LoRA](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/ergo_hellaswag_lora_pp.yaml) | Template uses EP8 / PP8; no full-release LoRA training curve reported here |
+| Synthetic pretraining benchmark | [Ergo EP64 / PP2 on GB200](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_pretrain/ergo/ergo_ep64_pp2_gb200.yaml) | 128 GB200 GPUs; EP64 / PP2 / CP1; mock 4096-token rows, balanced routing; 22.44% MFU |
 
 The two measured SFT runs train all 64 layers. Both use FSDP2, HybridEP,
 `torch_mm` experts, activation checkpointing, and pipeline microbatch size 1.
@@ -293,6 +295,176 @@ These were packaged runtimes, not clean checkouts of the later PR head
 `b21db815`. A Tulu rerun at that head with compiled normalization is separate
 and is not included in these completed-run measurements.
 
+## Training Performance
+
+These are throughput measurements from random initialization on OCI HSG (GB200,
+four GPUs per node). They load no released weights and are separate from the
+training runs above.
+
+<Note>
+Measure throughput with `--benchmark`, which routes with the balanced gate, or
+with the released weights. The router of a randomly initialized Ergo is heavily
+skewed: in an 8-layer probe with 64 experts over EP16, the busiest rank received
+2.0 to 2.9 times the mean number of expert rows and some experts received none.
+The other ranks then wait at every expert-parallel exchange.
+</Note>
+
+### Model FLOPs
+
+`ErgoConfig.flops_formula` counts the useful matrix-multiply work of one
+full-parameter optimizer step. Every counted product is trainable, so one
+multiply-accumulate costs six FLOPs: forward, input gradient, and weight
+gradient. For `B` sequences of `S` tokens:
+
+```text
+FLOPs = 6 * B * (S * P + A)
+
+P = L * (H * (Nq + 2 * Nkv) * D + Nq * D * H)        attention projections
+  + Ld * 2 * H * Fd                                  leading dense block
+  + (L - Ld) * (H * E + K * 2 * H * Fe + 2 * H * Fs) router, top-K experts, shared expert
+  + H * V                                            LM head
+
+A = Nq * 2 * D * (Lg * S * (S + 1) / 2 + (L - Lg) * (W * (W + 1) / 2 + (S - W) * W))
+```
+
+`L` is the number of layers (64), `Ld` the leading dense blocks (1), `Lg` the
+global-attention layers (16), `H` the hidden size (8192), `Nq` and `Nkv` the
+query and key/value heads (64 and 8), `D` the head dimension (128), `Fd`, `Fe`
+and `Fs` the dense, expert and shared intermediate sizes (32768, 4096 and
+8192), `E` the experts (256), `K` the experts per token (8), `V` the vocabulary
+(262144), and `W` the local window (512). `A` counts the permitted query-key
+pairs: all causal pairs in a global layer, and at most `W` keys per query in a
+local layer (the form above holds for `S >= W`).
+
+The released configuration costs 334.04 GFLOPs per token at 4096 tokens.
+Normalization, RoPE, ReLU squared, the residual blends, activation
+recomputation, padding, optimizer updates, and communication are excluded. A
+packed row is the sum over its documents, not one sequence of the row length.
+MFU divides the achieved FLOPs per GPU by the 2,500 TFLOPs/s GB200 dense BF16
+peak.
+
+### Kernels
+
+`model.config.elementwise_backend: triton` replaces the eager elementwise
+chains with one Triton kernel per pass, each with an analytic backward:
+
+- RMSNorm over rows read in place: the per-head Q/K normalization, and the
+  per-expert output normalization, which reads its row groups on the device.
+- Branch RMSNorm fused with the FP32 residual blend.
+- The shared expert's RMSNorm fused with the addition of the routed output.
+- ReLU squared for the leading dense block and the shared expert.
+
+The kernels follow the rounding sequence of the eager BF16 chains. Reductions,
+such as the mean square of a row and the norm scale gradient, are accumulated
+in another order, so results can differ in the last BF16 bit. The default,
+`torch`, keeps the eager operators.
+
+The routed experts' weighted ReLU squared (`relu(x) ** 2 * probs`) has its own
+Triton kernel in the shared grouped-expert path. It runs on CUDA whenever Triton
+is available, independently of `elementwise_backend`, and matches the compiled
+PyTorch activation bit for bit except for the summation order of the routing
+probability gradient.
+
+The performance recipes combine these kernels with FlashAttention 4 for
+unpadded rows (`attn: fa4`), the Triton RoPE kernel (`rope: triton`), the
+compiled fused linear cross entropy (`loss_fn.impl: torch_compile`), the
+compiled router-weight multiply, and the HybridEP recompute cache
+(`dispatcher_recompute_cache: combine`).
+
+One block at the released dimensions on one GB200 (4096 tokens, eight experts,
+top-8, forward and backward without communication):
+
+| Block | Forward / backward, eager (ms) | Forward / backward, fused (ms) | Module MFU, eager | Module MFU, fused |
+| --- | ---: | ---: | ---: | ---: |
+| MoE block, local attention | 14.38 / 25.41 | 7.21 / 14.84 | 20.5% | 37.0% |
+| MoE block, global attention | 14.15 / 25.23 | 7.26 / 15.20 | 21.4% | 37.5% |
+| Leading dense block | 7.38 / 12.92 | 4.24 / 9.52 | 33.7% | 49.7% |
+
+The eager column uses SDPA and eager RoPE; the fused column uses the settings
+above. A BF16 matrix multiply of these shapes reached 1,400 to 1,650 TFLOPs/s
+on the same GPU, 55% to 65% of the 2,500 TFLOPs/s peak.
+
+### Synthetic Pretraining Benchmark
+
+[`ergo_ep64_pp2_gb200.yaml`](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_pretrain/ergo/ergo_ep64_pp2_gb200.yaml)
+builds the released configuration without reading a checkpoint and trains on
+fixed 4096-token mock rows. Launch it with the `torchrun` command of the
+HellaSwag recipe above, replacing the recipe path and every override with
+`--benchmark`. Request 16 nodes per NVLink domain (`--segment=16` on HSG) so
+that each EP64 group, which is one pipeline stage, stays inside one domain, and
+check that the GPUs of each group report one `ClusterUUID` and `CliqueId`.
+
+| Setting | Value |
+| --- | --- |
+| Job | 9523976, 32 nodes, two NVLink domains of 16 nodes |
+| EP / PP / CP / DP | 64 / 2 / 1 / 64 |
+| Global / local batch / PP microbatch | 2048 / 32 / 2 (16 microbatches per step) |
+| Sequence length | 4096 |
+| Routing | Balanced gate, static routing, equal token counts |
+| Kernels | FA4, Triton RoPE and elementwise kernels, `torch_mm` experts, HybridEP |
+| Activation checkpointing | Enabled |
+| Warmup / measured steps | 3 / 20 |
+| Time per step | 39.02 s |
+| Tokens/s | 214,912 (1,679 per GPU) |
+| MFU | 22.44% (561 model TFLOPs/s per GPU) |
+| Peak memory per GPU | 116.2 GiB |
+
+A three-node replica with the same per-rank load (64 layers, 24 experts over
+EP6, PP2) reached 24.21% MFU at 133.8 GiB. On that replica,
+`reshard_after_forward: false` for dense and MoE parameters reached 24.72% at
+159.0 GiB, and `defer_fsdp_grad_sync: true` ran out of memory. The recipe keeps
+both at their memory-saving values.
+
+### Packed 128K with MagiAttention Context Parallelism
+
+[`ergo_tulu3_packed128k_ep64_pp2_cp16_magi.yaml`](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/ergo_tulu3_packed128k_ep64_pp2_cp16_magi.yaml)
+trains the packed Tulu 3 rows with `attn: magi` on EP64 / PP2 / CP16 / DP4.
+Launch it as the TE recipe above with the recipe path changed and without the
+`--distributed.*`, `--model.backend.*`, and `--packed_sequence.*` overrides.
+Set `TORCHDYNAMO_DISABLE=0`: the compiled loss and the compiled router-weight
+multiply need Dynamo. Packs aligned to 64 tokens satisfy the 32-token alignment
+of CP16. Request 16 nodes per NVLink domain, as for the pretraining benchmark.
+
+MagiAttention and its Blackwell attention-kernel dependencies must be present
+in the training environment. The measurements below used its FA4 backend
+(`MAGI_ATTENTION_FA4_BACKEND=1`) with the native group collective disabled
+(`MAGI_ATTENTION_NATIVE_GRPCOLL=0`).
+
+Each pack gets one MagiAttention dispatch in 512-token chunks, the size of the
+local window. Two attention masks share that token ownership: full causal
+attention within each document for the global layers, and the 512-token causal
+window for the local layers. A rank receives only the keys and values its own
+queries attend, where the TE path gathers every key and value of the pack in
+every layer. Sixteen ranks hold 8192 tokens of a pack each, four packs run side
+by side, and local batch size 16 gives sixteen pipeline microbatches per step.
+
+With `--benchmark` the recipe routes with the balanced gate. Static routing
+replays one dispatch for every microbatch, so it also dispatches the padded
+tokens of a pack; the loss mask still excludes them.
+
+These measurements use random initialization and existing 128K Tulu 3 packs
+made with another tokenizer, because the released weights and Ergo-tokenized
+packs were not available on the cluster. They measure throughput only. The
+MFU of a packed run sums `ErgoConfig.flops_formula` over the documents of every
+pack; padded tokens count as no work. The trainer's logged MFU treats each
+131,072-token row as one sequence and is higher.
+
+| Run | GPUs | Layout | Time per step (s) | Tokens/s per GPU | Document MFU | Logged MFU | Peak memory per GPU |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| Per-rank replica, 64 layers, 64 experts | 32 | EP16 / PP2 / CP16 / DP1, 16 packs per step | 42.36 | 1,521 | 19.55% | 26.82% | 121.4 GiB |
+
+The replica gives every rank the load of the full recipe: 8192 tokens per
+microbatch, 32 layers, and four local experts.
+
+On one node (16 layers, 16 experts, EP4 / CP4, one pack per step, balanced
+gate through the dynamic dispatch), the same packs ran at:
+
+| Configuration | Tokens/s per GPU |
+| --- | ---: |
+| TE context parallelism, eager elementwise operators, `cce` loss | 3,971 |
+| TE context parallelism, kernels and settings of this section | 7,029 |
+| MagiAttention context parallelism, kernels and settings of this section | 7,518 |
+
 ## Distributed and Kernel Support
 
 The measured paths combine FSDP2, HybridEP, `torch_mm` experts, pipeline
@@ -300,6 +472,11 @@ parallelism, activation checkpointing, and fused linear cross entropy. Tulu
 additionally exercises packed TE context parallelism at CP64. Keep dense and
 MoE `reshard_after_forward` enabled for these capacity points, and preserve the
 recipe's batch, microbatch, and parallelism relationships.
+
+Packed context parallelism accepts `attn: sdpa`, `te`, or `magi`. The
+performance recipes add FlashAttention 4 for unpadded rows, the Triton
+elementwise kernels, and packed MagiAttention context parallelism at CP16;
+those paths have throughput measurements from random initialization only.
 
 Tensor parallelism greater than one is rejected. Full-release LoRA, other
 parallel layouts, the advertised 1M context limit, and quantized training are

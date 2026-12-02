@@ -72,8 +72,8 @@ class ErgoParallelizer(ModelParallelizer):
             raise ValueError("Ergo qualification currently requires TP1")
         if mesh_context.cp_size <= 1:
             return
-        if model.backend.attn not in ("sdpa", "te"):
-            raise ValueError("Ergo context parallelism requires SDPA or TE attention")
+        if model.backend.attn not in ("sdpa", "te", "magi"):
+            raise ValueError("Ergo context parallelism requires SDPA, TE or Magi attention")
         cp_mesh = mesh_context.device_mesh["cp"]
         model.model.cp_mesh = cp_mesh
         for layer in model.model.layers.values():
