@@ -116,7 +116,7 @@ def _get_lm_head_weight(model: nn.Module) -> torch.Tensor:
     raise ValueError("lm_head.weight not found in model")
 
 
-def _get_final_hidden_states(model_output: Any) -> Any | None:
+def _get_final_hidden_states(model_output: Any) -> torch.Tensor | None:  # noqa: ANN401
     """Return the final hidden-states tensor from an HF-like model output.
 
     Local copy of ``components.training.model_output_utils.get_final_hidden_states``
@@ -169,7 +169,7 @@ def prepare_lm_weight(
     return loss_fn.materialize_lm_weight(_get_lm_head_weight(model), grad_reduce_group=grad_reduce_group)
 
 
-def calculate_loss(loss_fn: nn.Module, **kwargs: Any) -> torch.Tensor:
+def calculate_loss(loss_fn: nn.Module, **kwargs: Any) -> torch.Tensor:  # noqa: ANN401
     """Calculate a logits-based or linear-projection cross-entropy loss.
 
     Args:

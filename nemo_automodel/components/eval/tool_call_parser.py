@@ -53,7 +53,7 @@ class ParsedToolCall:
     """
 
     name: str | None
-    arguments: Dict[str, Any]
+    arguments: Dict[str, Any]  # noqa: ANN401
     arguments_valid_json: bool
     raw: str
 
@@ -114,7 +114,7 @@ def _extract_balanced(text: str, start: int, opener: str, closer: str) -> str | 
     return None
 
 
-def _coerce_args(args_value: Any) -> Tuple[Dict[str, Any], bool]:
+def _coerce_args(args_value: Any) -> Tuple[Dict[str, Any], bool]:  # noqa: ANN401
     """Normalize an ``arguments`` field to a dict.
 
     Accepts a dict (passthrough) or a JSON-encoded string. Returns the
@@ -134,7 +134,7 @@ def _coerce_args(args_value: Any) -> Tuple[Dict[str, Any], bool]:
     return {}, False
 
 
-def _from_call_object(obj: Dict[str, Any], raw: str) -> ParsedToolCall | None:
+def _from_call_object(obj: Dict[str, Any], raw: str) -> ParsedToolCall | None:  # noqa: ANN401
     """Build a :class:`ParsedToolCall` from a ``{"name": ..., "arguments": ...}`` dict.
 
     Llama 3.1 emits ``parameters`` instead of ``arguments``; both are accepted.
@@ -308,7 +308,7 @@ def parse_tool_calls(text: str) -> List[ParsedToolCall]:
     return _parse_generic_json(text)
 
 
-def _coerce_gt_args(args_value: Any) -> Dict[str, Any]:
+def _coerce_gt_args(args_value: Any) -> Dict[str, Any]:  # noqa: ANN401
     """Normalize a ground-truth ``arguments`` field to a dict."""
     if isinstance(args_value, dict):
         return args_value
@@ -321,7 +321,7 @@ def _coerce_gt_args(args_value: Any) -> Dict[str, Any]:
     return {}
 
 
-def _score_one_pair(pred: ParsedToolCall | None, gt: Dict[str, Any]) -> Dict[str, float]:
+def _score_one_pair(pred: ParsedToolCall | None, gt: Dict[str, Any]) -> Dict[str, float]:  # noqa: ANN401
     """Score a single (pred, gt) tool-call pair. ``pred`` may be ``None``."""
     metrics = {
         "has_call": 0.0,
@@ -361,7 +361,7 @@ def _score_one_pair(pred: ParsedToolCall | None, gt: Dict[str, Any]) -> Dict[str
 
 def compute_sample_metrics(
     pred_calls: List[ParsedToolCall],
-    gt_calls: List[Dict[str, Any]],
+    gt_calls: List[Dict[str, Any]],  # noqa: ANN401
 ) -> Dict[str, float]:
     """Compute per-sample tool-call metrics across all GT positions.
 

@@ -94,7 +94,7 @@ class _ChunkedLinearCE(torch.autograd.Function):
     @staticmethod
     @torch.amp.custom_fwd(device_type="cuda")
     def forward(
-        ctx: Any,
+        ctx: Any,  # noqa: ANN401
         hidden: torch.Tensor,
         weight: torch.Tensor,
         labels: torch.Tensor,
@@ -133,7 +133,8 @@ class _ChunkedLinearCE(torch.autograd.Function):
     @torch.autograd.function.once_differentiable
     @torch.amp.custom_bwd(device_type="cuda")
     def backward(
-        ctx: Any, grad_out: torch.Tensor
+        ctx: Any,  # noqa: ANN401
+        grad_out: torch.Tensor,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None, None, None, None, None, None]:
         """Recompute one projection/CE graph at a time.
 

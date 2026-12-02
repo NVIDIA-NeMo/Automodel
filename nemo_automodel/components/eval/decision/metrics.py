@@ -59,7 +59,7 @@ class DecisionEvaluator:
             raise ValueError("num_bins must be positive")
         self.slice_keys = tuple(slice_keys)
         self.num_bins = num_bins
-        self.rows: list[dict[str, Any]] = []
+        self.rows: list[dict[str, Any]] = []  # noqa: ANN401
 
     def add(
         self,
@@ -69,7 +69,7 @@ class DecisionEvaluator:
         probabilities: Sequence[float],
         label: int,
         rewards: Sequence[float] | None = None,
-        meta: dict[str, Any] | None = None,
+        meta: dict[str, Any] | None = None,  # noqa: ANN401
     ) -> None:
         """Add one identified decision with probabilities in option_ids order.
 
@@ -107,7 +107,7 @@ class DecisionEvaluator:
 
     def add_batch(
         self,
-        records: Sequence[dict[str, Any]],
+        records: Sequence[dict[str, Any]],  # noqa: ANN401
         targets_per_record: Sequence[Sequence[EvaluationTargetProtocol]],
         probs_per_record: Sequence[Sequence[Sequence[float]]],
     ) -> None:
@@ -168,7 +168,7 @@ class DecisionEvaluator:
             by_record[r["record_id"]] = by_record.get(r["record_id"], True) and r["pred"] == r["label"]
         return sum(by_record.values()) / max(len(by_record), 1)
 
-    def summary(self) -> dict[str, Any]:
+    def summary(self) -> dict[str, Any]:  # noqa: ANN401
         """Return ``{"overall": {...}, "questions": {qid: {...}}, "slices": {key: {value: {...}}}}``."""
         by_question: dict[str, list[dict]] = defaultdict(list)
         for r in self.rows:
@@ -188,12 +188,12 @@ class DecisionEvaluator:
             }
         return {"overall": overall, "questions": questions, "slices": slices}
 
-    def predictions(self) -> list[dict[str, Any]]:
+    def predictions(self) -> list[dict[str, Any]]:  # noqa: ANN401
         """Return the accumulated identified decisions and their aligned probabilities."""
         return list(self.rows)
 
 
-def save_summary(summary: dict[str, Any], path: str | Path) -> None:
+def save_summary(summary: dict[str, Any], path: str | Path) -> None:  # noqa: ANN401
     """Write a :meth:`DecisionEvaluator.summary` dictionary as JSON."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)

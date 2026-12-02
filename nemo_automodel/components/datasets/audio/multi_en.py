@@ -96,7 +96,7 @@ class Source:
     known_count: int | None = None  # from metadata, for reporting only
 
 
-def _coerce_source(spec: "Source | Mapping[str, Any]") -> "Source":
+def _coerce_source(spec: "Source | Mapping[str, Any]") -> "Source":  # noqa: ANN401
     """Coerce a YAML/CLI source spec into a :class:`Source`.
 
     The recipe config loader passes nested ``dataset.sources`` entries as plain
@@ -189,7 +189,7 @@ def _load_and_normalize_source(src: Source, *, audio_column: str, text_column: s
 
 def build_multi_en_source_mix(
     *,
-    sources: list[Source | Mapping[str, Any]] | None = None,
+    sources: list[Source | Mapping[str, Any]] | None = None,  # noqa: ANN401
     audio_column: str = "audio",
     text_column: str = "text",
     shuffle_seed: int | None = 42,
@@ -246,7 +246,7 @@ def make_multi_en_asr_dataset(
     min_audio_duration_seconds: float | None = 1.0,
     max_audio_duration_seconds: float | None = 30.0,
     shuffle_seed: int | None = 42,
-    sources: list[Source | Mapping[str, Any]] | None = None,
+    sources: list[Source | Mapping[str, Any]] | None = None,  # noqa: ANN401
     audio_column: str = "audio",
     text_column: str = "text",
 ) -> Dataset:

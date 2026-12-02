@@ -127,7 +127,7 @@ class ToolCallAccuracyEvaluator:
         self._raise_on_cuda_oom = raise_on_cuda_oom
         self.run_on_fsdp2 = run_on_fsdp2
 
-        self._samples_cache: List[Dict[str, Any]] | None = None
+        self._samples_cache: List[Dict[str, Any]] | None = None  # noqa: ANN401
 
     @property
     def sample_shard(self) -> tuple[int, int] | None:
@@ -195,7 +195,7 @@ class ToolCallAccuracyEvaluator:
                 break
         return input_ids
 
-    def _load_samples(self) -> List[Dict[str, Any]]:
+    def _load_samples(self) -> List[Dict[str, Any]]:  # noqa: ANN401
         if self._samples_cache is None:
             self._samples_cache = make_agent_chat_eval_samples(
                 dataset_name=self._dataset_name,
@@ -210,7 +210,7 @@ class ToolCallAccuracyEvaluator:
             )
         return self._samples_cache
 
-    def _iter_my_samples(self) -> List[Dict[str, Any]]:
+    def _iter_my_samples(self) -> List[Dict[str, Any]]:  # noqa: ANN401
         all_samples = self._load_samples()
         if self._sample_shard is None:
             return all_samples
@@ -222,7 +222,7 @@ class ToolCallAccuracyEvaluator:
     def _render_prompt_ids(
         self,
         tokenizer: PreTrainedTokenizerBase,
-        sample: Dict[str, Any],
+        sample: Dict[str, Any],  # noqa: ANN401
         skip_reasons: Dict[str, int] | None = None,
     ) -> List[int] | None:
         """Render one eval sample's prompt through ``apply_chat_template``.
@@ -237,7 +237,7 @@ class ToolCallAccuracyEvaluator:
         Returns ``None`` if the template raises (e.g. doesn't accept the
         ``tools`` kwarg) or if the prompt exceeds ``max_prompt_tokens``.
         """
-        kwargs: Dict[str, Any] = {
+        kwargs: Dict[str, Any] = {  # noqa: ANN401
             "add_generation_prompt": True,
             "tokenize": False,
         }

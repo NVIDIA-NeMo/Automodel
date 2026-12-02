@@ -49,7 +49,7 @@ from nemo_automodel.shared.import_utils import MISSING_QWEN_VL_UTILS_MSG
 
 
 def dspark_vlm_collate_fn(
-    examples: Sequence[Dict[str, Any]],
+    examples: Sequence[Dict[str, Any]],  # noqa: ANN401
     processor,
     max_length: int,
     inject_fake_image: bool = True,
@@ -170,7 +170,7 @@ def build_dspark_vlm_dataloader(
     # See build_eagle3_dataloader for the forkserver/persistent_workers rationale:
     # the target model is already on CUDA by the time these workers spawn, so
     # `fork` (inheriting a live CUDA context) would abort; `forkserver` avoids it.
-    worker_kwargs: dict[str, Any] = {}
+    worker_kwargs: dict[str, Any] = {}  # noqa: ANN401
     if num_workers > 0:
         worker_kwargs["persistent_workers"] = True
         if torch.cuda.is_available():

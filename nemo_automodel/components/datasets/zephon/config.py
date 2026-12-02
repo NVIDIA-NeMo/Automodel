@@ -574,7 +574,7 @@ _OPTION_GROUPS = {
 }
 
 
-def _group_recipe_options(values: dict[str, Any]) -> dict[str, Any]:
+def _group_recipe_options(values: dict[str, Any]) -> dict[str, Any]:  # noqa: ANN401
     """Accept grouped settings or flat setting names, rejecting duplicates.
 
     A setting may occur only once per input. The caller merges TOML and YAML
@@ -613,7 +613,7 @@ def _group_recipe_options(values: dict[str, Any]) -> dict[str, Any]:
     return values
 
 
-def resolve_zephon_settings(values: dict[str, Any]) -> dict[str, Any]:
+def resolve_zephon_settings(values: dict[str, Any]) -> dict[str, Any]:  # noqa: ANN401
     """Read integration TOML, with per-setting inline override precedence.
 
     Relative paths belong to the TOML that declares them; explicit inline sources
@@ -621,7 +621,7 @@ def resolve_zephon_settings(values: dict[str, Any]) -> dict[str, Any]:
     """
     inline = dict(values)
     data_config = inline.pop("data_config", None)
-    values: dict[str, Any] = {}
+    values: dict[str, Any] = {}  # noqa: ANN401
     if data_config is not None:
         recipe_path = Path(data_config).expanduser().resolve()
         if not recipe_path.is_file():
@@ -670,7 +670,9 @@ def resolve_zephon_settings(values: dict[str, Any]) -> dict[str, Any]:
 
 
 def zephon_options_from_values(
-    values: dict[str, Any], *, options_type: type[ZephonOptions] = ZephonOptions
+    values: dict[str, Any],  # noqa: ANN401
+    *,
+    options_type: type[ZephonOptions] = ZephonOptions,
 ) -> ZephonOptions:
     """Construct typed groups at the integration's recipe boundary."""
     values = resolve_zephon_settings(values)

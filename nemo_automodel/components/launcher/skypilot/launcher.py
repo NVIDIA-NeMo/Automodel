@@ -85,10 +85,10 @@ class SkyPilotLauncher(Launcher):
 
     def launch(
         self,
-        config: Dict[str, Any],
+        config: Dict[str, Any],  # noqa: ANN401
         config_path: Path,
         recipe_target: str,
-        launcher_config: Dict[str, Any],
+        launcher_config: Dict[str, Any],  # noqa: ANN401
         extra_args: List[str] | None = None,
     ) -> int:
         from nemo_automodel.components.launcher.skypilot.utils import submit_skypilot_job

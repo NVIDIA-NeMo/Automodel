@@ -26,6 +26,7 @@ from typing import Any, Dict, List, Literal, NotRequired, Sequence, TypedDict
 import numpy as np
 import torch
 from numpy.typing import NDArray
+from transformers.processing_utils import ProcessorMixin
 
 from nemo_automodel.components.datasets.vlm.collate_fns import build_labels_from_template
 
@@ -44,7 +45,7 @@ class _AudioProcessorKwargs(TypedDict):
     audio: NotRequired[list[NDArray[np.float32]]]
 
 
-def _extract_audios_from_conversation(conversation: Sequence[Dict[str, Any]]) -> List[Any]:
+def _extract_audios_from_conversation(conversation: Sequence[Dict[str, Any]]) -> List[Any]:  # noqa: ANN401
     """Walk a Qwen-Omni-style conversation and collect audio payloads in order.
 
     The returned list contains the raw audio objects (typically 1-D ``np.ndarray``
@@ -52,7 +53,7 @@ def _extract_audios_from_conversation(conversation: Sequence[Dict[str, Any]]) ->
     message's content list. Used by :func:`qwen3_omni_asr_collate_fn` to feed the
     processor's ``audio=`` kwarg without going through ``qwen_omni_utils``.
     """
-    audios: List[Any] = []
+    audios: List[Any] = []  # noqa: ANN401
     for message in conversation:
         content = message.get("content")
         if not isinstance(content, list):
@@ -63,7 +64,7 @@ def _extract_audios_from_conversation(conversation: Sequence[Dict[str, Any]]) ->
     return audios
 
 
-def _validate_and_coerce_audio_payload(payload: Any, sample_index: int) -> NDArray[np.float32]:
+def _validate_and_coerce_audio_payload(payload: Any, sample_index: int) -> NDArray[np.float32]:  # noqa: ANN401
     """Coerce an audio payload to a 1-D ``float32`` ``np.ndarray`` or raise.
 
     The single rule:
@@ -113,7 +114,7 @@ def _validate_and_coerce_audio_payload(payload: Any, sample_index: int) -> NDArr
     return payload
 
 
-def _conversation_ends_with_assistant_text(conversation: Sequence[Dict[str, Any]]) -> bool:
+def _conversation_ends_with_assistant_text(conversation: Sequence[Dict[str, Any]]) -> bool:  # noqa: ANN401
     """Return True iff the last turn is an ``assistant`` turn with non-empty text content."""
     if not conversation:
         return False
@@ -133,8 +134,8 @@ def _conversation_ends_with_assistant_text(conversation: Sequence[Dict[str, Any]
 
 
 def qwen3_omni_asr_collate_fn(
-    examples: Sequence[Dict[str, Any]],
-    processor: Any,
+    examples: Sequence[Dict[str, Any]],  # noqa: ANN401
+    processor: ProcessorMixin,
 ) -> Dict[str, torch.Tensor]:
     """Collate Qwen3-Omni ASR conversations into model inputs without ``qwen_omni_utils``.
 
@@ -215,8 +216,8 @@ def qwen3_omni_asr_collate_fn(
 
 
 def qwen2_5_omni_asr_collate_fn(
-    examples: Sequence[Dict[str, Any]],
-    processor: Any,
+    examples: Sequence[Dict[str, Any]],  # noqa: ANN401
+    processor: ProcessorMixin,
 ) -> Dict[str, torch.Tensor]:
     """Collate Qwen2.5-Omni ASR conversations.
 
