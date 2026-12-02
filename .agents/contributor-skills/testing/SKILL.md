@@ -60,7 +60,8 @@ or:
 Each pytest session starts with empty Triton, TorchInductor, and CUDA compiler caches.
 Tests and their Python workers share these scratch directories until the session exits.
 By default, a Triton autotuned kernel launches the first configuration that survives its
-input-dependent pruning. Apply the pytest marker to a test that needs native candidate benchmarking.
+input-dependent pruning. The kernel parity suite opts into native candidate benchmarking for every
+test under `tests/functional_tests/kernel_parity/`. Elsewhere, apply the marker to opt in a test.
 
 ```python
 @pytest.mark.triton_autotune
