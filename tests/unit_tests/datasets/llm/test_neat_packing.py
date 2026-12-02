@@ -147,6 +147,26 @@ class TestPackMatchesReference:
         expected = _reference_packs(samples, pack_size=32, padding_idx=2, max_packs=max_packs)
         assert packed.to_list() == expected
 
+    def test_random_samples_across_pack_chunks(self) -> None:
+        """Compare every packed column with the reference across multiple layout chunks."""
+        samples = self._samples(n=5000, max_len=8, seed=1, loss_mask=True)
+
+        packed = neat_pack_dataset(Dataset.from_list(samples), split="train", pack_size=8, padding_idx=2)
+
+        assert len(packed) > 2 * 1024
+        assert packed.to_list() == _reference_packs(samples, pack_size=8, padding_idx=2)
+
+    @pytest.mark.parametrize(("documents", "dtype"), [(127, "int8"), (128, "int64")])
+    def test_attention_mask_narrowing_boundary(self, documents: int, dtype: str) -> None:
+        """Preserve positive document IDs at the int8 storage boundary."""
+        rows = {"input_ids": [[7]] * documents, "labels": [[7]] * documents}
+
+        packed = neat_pack_dataset(Dataset.from_dict(rows), split="train", pack_size=documents)
+
+        assert len(packed) == 1
+        assert packed.features["attention_mask"].feature.dtype == dtype
+        assert packed[0]["attention_mask"] == list(range(1, documents + 1))
+
     def test_schema_matches_from_dict(self):
         """Packs keep the column types Dataset.from_dict gave the per-pack tensors."""
         few_docs = neat_pack_dataset(Dataset.from_list(self._samples(50, 6, 1, False)), split="train", pack_size=8)

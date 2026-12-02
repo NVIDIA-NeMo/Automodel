@@ -692,10 +692,10 @@ def test_tokenize_dataset_parallel_starts_no_more_workers_than_chunks(n, in_this
     assert ({row["input_ids"][0] for row in rows} == {os.getpid()}) is in_this_process
 
 
-def test_tokenize_dataset_parallel_propagates_worker_errors():
+def test_tokenize_dataset_parallel_propagates_worker_errors() -> None:
     """A worker's exception reaches the caller instead of being dropped or hanging the pool."""
     with pytest.raises(RuntimeError, match="malformed sample 5"):
-        tokenize_dataset_parallel(_FailingDataset(n=10), num_proc=2)
+        tokenize_dataset_parallel(_FailingDataset(n=2050), num_proc=2)
 
 
 def test_neat_pack_num_proc_matches_serial():
