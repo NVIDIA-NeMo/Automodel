@@ -8,7 +8,7 @@ PyTorch operators: every cast, multiply and reduction is one pass over a [tokens
 is 8192, and the routed experts' outputs hold eight rows per token), and autograd keeps FP32 copies of
 the intermediates for the backward.
 
-A chain that a library kernel computes uses it: Transformer Engine's squared ReLU (``moe/squared_relu.py``),
+A chain that a library kernel computes uses it: Transformer Engine's squared ReLU (``common/squared_relu.py``),
 and QuACK's RMSNorm for the per-head Q/K normalization. Three chains have no library kernel and get Triton kernels here: the
 per-expert output RMSNorm, where every row takes the scale of its expert and the row groups stay on the
 device, the shared expert's RMSNorm plus the routed output, and the branch RMSNorm plus the residual blend.

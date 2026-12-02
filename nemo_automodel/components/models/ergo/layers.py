@@ -36,12 +36,12 @@ from nemo_automodel.components.distributed.context_parallel.sharder import (
 from nemo_automodel.components.distributed.context_parallel.utils import cp_dispatcher_suspended
 from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module
 from nemo_automodel.components.models.common.rope_triton import apply_complex_rope
+from nemo_automodel.components.models.common.squared_relu import squared_relu
 from nemo_automodel.components.models.ergo import kernels
 from nemo_automodel.components.models.ergo.config import ErgoConfig
 from nemo_automodel.components.models.ergo.rope import ErgoRotaryFrequencies
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.layers import MoE
-from nemo_automodel.components.moe.squared_relu import squared_relu
 from nemo_automodel.components.moe.state_dict_utils import get_expert_slice_for_rank
 
 # Registered names of the modules whose parameters keep FP32 storage and FP32 compute under a lower-precision
