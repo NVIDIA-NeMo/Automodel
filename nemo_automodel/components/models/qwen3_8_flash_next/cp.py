@@ -197,12 +197,12 @@ def _pad_right(tensor: torch.Tensor, length: int, value: int | bool) -> torch.Te
 def shard_batch_for_qwen3_8_flash_next_cp(
     cp_mesh: DeviceMesh,
     tp_mesh: DeviceMesh | None,
-    batch: dict[str, Any],
+    batch: dict[str, Any],  # noqa: ANN401
     *,
     loss_mask: torch.Tensor | None = None,
     padding_token_id: int = 0,
     pad_multiple: int = 4,
-) -> tuple[Callable[[], contextlib.AbstractContextManager[Any]], dict[str, Any], ShardLayout]:
+) -> tuple[Callable[[], contextlib.AbstractContextManager[None]], dict[str, Any], ShardLayout]:  # noqa: ANN401
     """Validate, pad, and contiguously shard a Qwen3.8-Flash-Next text batch.
 
     Args:

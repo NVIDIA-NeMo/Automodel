@@ -221,7 +221,7 @@ class _FixedCapacityAllToAll(torch.autograd.Function):
 
     @staticmethod
     def forward(
-        ctx: Any,
+        ctx: Any,  # noqa: ANN401
         input_tensor: torch.Tensor,
         input_split_sizes: tuple[int, ...],
         output_split_sizes: tuple[int, ...],
@@ -266,7 +266,7 @@ class _FixedCapacityAllToAll(torch.autograd.Function):
 
     @staticmethod
     def backward(
-        ctx: Any,
+        ctx: Any,  # noqa: ANN401
         grad_output: torch.Tensor,
     ) -> tuple[torch.Tensor, None, None, None, None, None, None]:
         """Route output gradients back to the ranks that supplied the rows, averaged over the group.
@@ -305,14 +305,14 @@ class _PaddedAllToAll(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx: Any, padded: torch.Tensor, process_group: dist.ProcessGroup) -> torch.Tensor:
+    def forward(ctx: Any, padded: torch.Tensor, process_group: dist.ProcessGroup) -> torch.Tensor:  # noqa: ANN401
         ctx.process_group = process_group
         out = torch.empty_like(padded)
         dist.all_to_all_single(out, padded.contiguous(), group=process_group)
         return out
 
     @staticmethod
-    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor, None]:
+    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor, None]:  # noqa: ANN401
         grad_input = torch.empty_like(grad_output)
         dist.all_to_all_single(grad_input, grad_output.contiguous(), group=ctx.process_group)
         grad_input.div_(dist.get_world_size(ctx.process_group))

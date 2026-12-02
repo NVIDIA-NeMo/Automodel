@@ -103,7 +103,7 @@ class Qwen3_8_FlashNextStateDictAdapter(Qwen3_5MoeStateDictAdapter):
         """Return native parameters already populated through checkpoint views."""
         return set(self._view_loaded_native_keys)
 
-    def get_hf_state_dict_keys(self, state_dict: dict[str, Any]) -> list[str]:
+    def get_hf_state_dict_keys(self, state_dict: dict[str, torch.Tensor]) -> list[str]:
         """Return the rank-independent global HF key set without gathering PLE.
 
         Consolidated checkpoint planning requires the same global key list on
@@ -130,7 +130,7 @@ class Qwen3_8_FlashNextStateDictAdapter(Qwen3_5MoeStateDictAdapter):
             )
         return keys
 
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs: Any) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: torch.Tensor, **kwargs: Any) -> list[tuple[str, Any]]:  # noqa: ANN401
         """Convert one native tensor, specializing the PLE and MTP entries."""
         if fqn.startswith("mtp."):
             return []
@@ -153,10 +153,10 @@ class Qwen3_8_FlashNextStateDictAdapter(Qwen3_5MoeStateDictAdapter):
 
     def from_hf(
         self,
-        hf_state_dict: dict[str, Any],
+        hf_state_dict: dict[str, torch.Tensor],
         device_mesh: DeviceMesh | None = None,
-        **kwargs: Any,
-    ) -> dict[str, Any]:
+        **kwargs: Any,  # noqa: ANN401
+    ) -> dict[str, torch.Tensor]:
         """Drop PLE and MTP checkpoint keys; the table was written through views.
 
         The PLE entries returned by :meth:`to_hf` alias the native parameter,
@@ -164,7 +164,7 @@ class Qwen3_8_FlashNextStateDictAdapter(Qwen3_5MoeStateDictAdapter):
         ``view_loaded_native_keys`` records the native key as loaded.
         """
         self._view_loaded_native_keys.clear()
-        filtered_state_dict: dict[str, Any] = {}
+        filtered_state_dict: dict[str, torch.Tensor] = {}
         for key, value in hf_state_dict.items():
             if key.startswith("mtp."):
                 continue

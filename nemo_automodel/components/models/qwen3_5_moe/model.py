@@ -18,10 +18,11 @@ import copy
 import inspect
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, Union
+from typing import Any, Callable, Union
 
 import torch
 import torch.nn as nn
+from transformers.cache_utils import Cache
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from nemo_automodel.shared.import_utils import UnavailableError, UnavailableMeta
@@ -115,7 +116,7 @@ class Qwen3_5MoeCausalLMOutputWithPast(CausalLMOutputWithPast):
 class _Qwen3_5MoeAttention(Qwen3NextAttention):
     """Qwen3.5-MoE full attention with packed block-diagonal CP dispatch."""
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
+    def __init__(self, *args: Any, **kwargs: Any) -> None:  # noqa: ANN401
         super().__init__(*args, **kwargs)
         self._base_attn_func = self.attn_func
         self.attn_func = self._dispatch_attention
@@ -125,7 +126,7 @@ class _Qwen3_5MoeAttention(Qwen3NextAttention):
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor:
         """Route preprocessed QKV through packed CP or the configured backend.
 
@@ -173,7 +174,7 @@ class Qwen3_5MoeBlock(Block):
         padding_mask: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
         packed_gdn_metadata: GatedDeltaPackedMetadata | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor:
         """Run one Qwen3.5-MoE decoder block.
 
@@ -273,7 +274,7 @@ class Qwen3_5MoeBlock(Block):
         self.mlp.init_weights(buffer_device)
 
 
-def _resolve_mtp_num_layers(config: Any, override: int | None = None) -> int:
+def _resolve_mtp_num_layers(config: Qwen3_5MoeTextConfig, override: int | None = None) -> int:
     if override is not None:
         return int(override)
     value = getattr(config, "num_nextn_predict_layers", None)
@@ -301,7 +302,7 @@ def _qwen3_5_moe_backend(backend: BackendConfig | None = None) -> BackendConfig:
 
 
 def build_mtp_config_from_hf(
-    config: Any,
+    config: Any,  # noqa: ANN401
     *,
     loss_scaling_factor: float = 0.1,
     num_nextn_predict_layers: int | None = None,
@@ -434,7 +435,7 @@ class Qwen3_5MoeMTPSublayer(Qwen3_5MoeBlock):
         position_ids: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor:
         if self.has_fusion:
             if embed_input is None:
@@ -500,7 +501,7 @@ def build_qwen3_5_moe_mtp(
 class Fp32SafeQwen3_5MoeTextRotaryEmbedding(Qwen3_5MoeTextRotaryEmbedding):
     """Ensure inv_freq stays in float32 across ``.to(dtype)`` calls."""
 
-    def _apply(self, fn: Any, recurse: bool = True):
+    def _apply(self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True):
         inv_freq_fp32 = self.inv_freq.detach().clone().to(torch.float32)
         result = super()._apply(fn, recurse=recurse)
         self.register_buffer(
@@ -514,7 +515,7 @@ class Fp32SafeQwen3_5MoeTextRotaryEmbedding(Qwen3_5MoeTextRotaryEmbedding):
 class Fp32SafeQwen3_5MoeVisionRotaryEmbedding(Qwen3_5MoeVisionRotaryEmbedding):
     """Ensure the vision rotary inv_freq buffer remains float32."""
 
-    def _apply(self, fn: Any, recurse: bool = True):
+    def _apply(self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True):
         inv_freq_fp32 = self.inv_freq.detach().clone().to(torch.float32)
         result = super()._apply(fn, recurse=recurse)
         self.register_buffer(
@@ -733,9 +734,9 @@ class Qwen3_5MoeTextModelBackend(nn.Module):
         position_ids: torch.Tensor | None = None,
         cache_position: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
-        past_key_values: Any | None = None,
+        past_key_values: Cache | None = None,
         use_cache: bool | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> Qwen3_5MoeModelOutputWithPast:
         """Decode text tokens with model-forward-owned packed GDN metadata.
 
@@ -916,7 +917,7 @@ class Qwen3_5MoeForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         config: Qwen3_5MoeTextConfig,
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ):
         return cls(config, moe_config=moe_config, backend=backend, **kwargs)
 
@@ -924,8 +925,8 @@ class Qwen3_5MoeForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
     def from_pretrained(
         cls,
         pretrained_model_name_or_path: str,
-        *model_args: Any,
-        **kwargs: Any,
+        *model_args: Any,  # noqa: ANN401
+        **kwargs: Any,  # noqa: ANN401
     ):
         if not _QWEN3_5_MOE_HF_AVAILABLE:
             raise UnavailableError("transformers.models.qwen3_5_moe is not available.")
@@ -1002,7 +1003,7 @@ class Qwen3_5MoeForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
     def set_output_embeddings(self, new_embeddings: nn.Module) -> None:
         self.lm_head = new_embeddings
 
-    def prepare_mtp_inputs_for_cp(self, batch: dict[str, Any], *, ignore_index: int = -100) -> MTPContextParallelInputs:
+    def prepare_mtp_inputs_for_cp(self, batch: dict[str, Any], *, ignore_index: int = -100) -> MTPContextParallelInputs:  # noqa: ANN401
         """Prepare text-model future-token streams before CP sharding.
 
         Args:
@@ -1026,7 +1027,7 @@ class Qwen3_5MoeForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         input_ids: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Any | None = None,
+        past_key_values: Cache | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         labels: torch.LongTensor | None = None,
         mtp_per_depth_input_ids: tuple[torch.LongTensor, ...] | None = None,
@@ -1036,7 +1037,7 @@ class Qwen3_5MoeForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         output_hidden_states: bool | None = None,
         cache_position: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> Qwen3_5MoeCausalLMOutputWithPast:
         """Run the text-only causal LM forward pass.
 
@@ -1400,7 +1401,7 @@ class Qwen3_5MoeForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5MoeForCo
             outputs = self.model.get_image_features(pixel_values, grid_thw, return_dict=True)
         return torch.cat(outputs.pooler_output, dim=0)
 
-    def get_pipeline_kwargs_chunk_dims(self, kwargs: dict[str, Any]) -> dict[str, int]:
+    def get_pipeline_kwargs_chunk_dims(self, kwargs: dict[str, Any]) -> dict[str, int]:  # noqa: ANN401
         """Return model-owned PP microbatch split dims for keyword inputs.
 
         Qwen3.5-MoE mRoPE position ids can arrive as ``[T/H/W, batch, seq]`` or
@@ -1415,10 +1416,10 @@ class Qwen3_5MoeForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5MoeForCo
 
     def prepare_model_inputs_for_cp(
         self,
-        batch: dict[str, Any],
+        batch: dict[str, Any],  # noqa: ANN401
         *,
         num_chunks: int = 1,
-    ) -> dict[str, Any]:
+    ) -> dict[str, ContextParallelSharder | torch.Tensor | None]:
         """Return a sharder-only CP backend plus the full-sequence mRoPE positions.
 
         Embedding and the VLM->LM multimodal scatter now run inside ``forward``
@@ -1457,7 +1458,7 @@ class Qwen3_5MoeForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5MoeForCo
 
         # Normalize a [N, 2] H/W grid to the [N, 3] T/H/W grid get_rope_index and
         # the forward's embed path expect; write it back so the forward reads it.
-        promoted: dict[str, Any] = {}
+        promoted: dict[str, torch.Tensor | None] = {}
         if image_grid_thw is None and image_grid_hws is not None and image_grid_hws.numel() > 0:
             if image_grid_hws.shape[-1] == 2:
                 ones = torch.ones(
@@ -1516,7 +1517,7 @@ class Qwen3_5MoeForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5MoeForCo
             **promoted,
         }
 
-    def prepare_mtp_inputs_for_cp(self, batch: dict[str, Any], *, ignore_index: int = -100) -> MTPContextParallelInputs:
+    def prepare_mtp_inputs_for_cp(self, batch: dict[str, Any], *, ignore_index: int = -100) -> MTPContextParallelInputs:  # noqa: ANN401
         """Prepare Qwen VLM future-token streams before CP sharding.
 
         Call this after :meth:`prepare_model_inputs_for_cp` has materialized
@@ -1660,7 +1661,7 @@ class Qwen3_5MoeForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5MoeForCo
         mtp_per_depth_valid_masks: tuple[torch.BoolTensor, ...] | None = None,
         logits_to_keep: Union[int, torch.Tensor] = 0,
         output_hidden_states: bool | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ):
         """Run Qwen3.5-MoE VLM generation with model-owned CP embedding.
 

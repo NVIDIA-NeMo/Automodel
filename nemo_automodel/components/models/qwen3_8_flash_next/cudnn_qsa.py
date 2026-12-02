@@ -68,7 +68,12 @@ class _CudnnQSA(torch.autograd.Function):
 
     @staticmethod
     def forward(
-        ctx: Any, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, indices: torch.Tensor, scale: float
+        ctx: Any,  # noqa: ANN401
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        indices: torch.Tensor,
+        scale: float,
     ) -> torch.Tensor:
         """Run forward on contiguous packed Q [T,H,256], K/V [T,1,256].
 
@@ -92,7 +97,7 @@ class _CudnnQSA(torch.autograd.Function):
 
     @staticmethod
     @once_differentiable
-    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
+    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor | None, ...]:  # noqa: ANN401
         """Return BF16 dQ [T,H,256], dK/dV [T,1,256], and two None entries.
 
         Args:
