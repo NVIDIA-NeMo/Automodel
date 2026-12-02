@@ -33,6 +33,8 @@ from nemo_automodel._transformers.registry import _CUSTOM_CONFIG_REGISTRATIONS, 
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.hy_mt2.config import HyMT2Config
 
+pytestmark = pytest.mark.triton_autotune
+
 # Registered classes without a vocabulary head: embedding, decision and policy models.
 _NO_LM_HEAD = {
     "D1OmniModel",
@@ -157,6 +159,10 @@ _BUILD_KWARGS: dict[str, Callable[[], dict[str, object]]] = {
     "ErgoForCausalLM": lambda: {
         "backend": BackendConfig(attn="sdpa", linear="torch", experts="torch_mm", dispatcher="torch", rope_fusion=False)
     },
+    # TE linear initialization can allocate CUDA storage even inside torch.device("meta").
+    # These constructor-only checks must keep the released model sizes on meta.
+    "MiMoV2ForCausalLM": lambda: {"backend": BackendConfig(linear="torch")},
+    "MuseSpark1xOmniForCausalLM": lambda: {"backend": BackendConfig(linear="torch")},
     # The HF state-dict adapter expects the released checkpoint's single PLE layer.
     "Qwen3_8_FlashNextForConditionalGeneration": lambda: {"backend": BackendConfig(enable_hf_state_dict_adapter=False)},
 }
