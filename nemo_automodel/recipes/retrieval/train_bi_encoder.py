@@ -240,7 +240,7 @@ class TrainBiEncoderRecipe(BaseRecipe):
         if not math.isfinite(self.temperature) or self.temperature <= 0:
             raise ValueError(f"temperature must be finite and greater than 0, got {self.temperature!r}")
 
-    def _build_optimizer_param_groups(self) -> list[dict[str, Any]]:
+    def _build_optimizer_param_groups(self) -> list[dict[str, Any]]:  # noqa: ANN401
         """Build optimizer parameter groups for trainable model parameters."""
         model = self.model_parts[0]
         decay_params = []

@@ -111,7 +111,7 @@ class TrainCLMHeadsRecipe(BaseRecipe):
         self.output_dir = Path(self.cfg.get("output_dir", f"runs/clm_{self.tag}"))
         self.device = self.dist_env.device
 
-        self.splits: dict[str, list[dict[str, Any]]] = {}
+        self.splits: dict[str, list[dict[str, Any]]] = {}  # noqa: ANN401
         for split in ("train", "validation", "test"):
             path = self.cfg.get(f"data.{split}", None)
             if path:
@@ -253,7 +253,9 @@ class TrainCLMHeadsRecipe(BaseRecipe):
 
     # ------------------------------------------------------------------ forward / eval
     def _forward(
-        self, heads: CLMHeadPair, records: list[dict[str, Any]]
+        self,
+        heads: CLMHeadPair,
+        records: list[dict[str, Any]],  # noqa: ANN401
     ) -> tuple[list[list[QuestionLogits]], list[list[QuestionTarget]]]:
         """Score records while retaining actual question and option output order.
 
@@ -286,7 +288,10 @@ class TrainCLMHeadsRecipe(BaseRecipe):
 
     @torch.no_grad()
     def evaluate(
-        self, heads: CLMHeadPair, records: list[dict[str, Any]], batch_size: int = 256
+        self,
+        heads: CLMHeadPair,
+        records: list[dict[str, Any]],  # noqa: ANN401
+        batch_size: int = 256,
     ) -> tuple[dict, list[dict]]:
         """Return ``(summary, per-question predictions)`` for ``records``."""
         heads.eval()
@@ -351,7 +356,7 @@ class TrainCLMHeadsRecipe(BaseRecipe):
     def _train(self, heads: CLMHeadPair) -> CLMHeadPair:
         """Train ``heads`` in place; return a copy of the best heads by validation ``train.eval_metric``."""
 
-        def tget(key: str, default: Any) -> Any:
+        def tget(key: str, default: float | str) -> Any:  # noqa: ANN401
             return self.cfg.get(f"train.{key}", default)
 
         loss_cfg = self.loss_config

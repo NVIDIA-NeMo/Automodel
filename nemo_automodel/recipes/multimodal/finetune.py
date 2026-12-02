@@ -57,6 +57,7 @@ from nemo_automodel.components.loggers.log_utils import setup_logging  # noqa: E
 from nemo_automodel.components.loggers.loggers import TrackioConfig  # noqa: E402
 from nemo_automodel.components.loggers.metric_logger import MetricsSample, build_metric_logger  # noqa: E402
 from nemo_automodel.components.loggers.wandb_utils import init_wandb_run, suppress_wandb_log_messages  # noqa: E402
+from nemo_automodel.components.models.bagel.autoencoder import AutoEncoder, AutoEncoderParams  # noqa: E402
 from nemo_automodel.components.models.bagel.configuration import resolve_bagel_backend  # noqa: E402
 from nemo_automodel.components.models.bagel.hf_backbone_loader import (  # noqa: E402
     build_bagel_from_hf_backbones,
@@ -148,7 +149,7 @@ def _load_bagel_tokenizer(model_path: str):
     return tokenizer, special_tokens_dict, num_new
 
 
-def _first_path(*values: Any) -> str | None:
+def _first_path(*values: str | pathlib.Path | None) -> str | None:
     """Return the first non-empty string-like path from ``values``."""
     for value in values:
         if value is None:
@@ -249,7 +250,7 @@ def _resolve_bagel_vae_path(model_path: str | None, vae_path: str | None) -> str
     return hf_hub_download(repo_id=model_path, filename="ae.safetensors")
 
 
-def _load_bagel_vae(vae_path: str) -> tuple[Any, Any]:
+def _load_bagel_vae(vae_path: str) -> tuple[AutoEncoder, AutoEncoderParams]:
     """Load BAGEL's autoencoder from AM-owned code."""
 
     from nemo_automodel.components.models.bagel.autoencoder import load_bagel_autoencoder
@@ -697,7 +698,7 @@ class FinetuneRecipeForMultimodal(BaseRecipe):
             for pg in opt.param_groups:
                 pg["lr"] = self.base_lr * scale
 
-    def _prepare_batch(self, batch) -> Dict[str, Any]:
+    def _prepare_batch(self, batch) -> Dict[str, Any]:  # noqa: ANN401
         """Move the SimpleCustomBatch packed dict onto the current CUDA device."""
         device = self.dist_env.device
         batch = batch.cuda(device)

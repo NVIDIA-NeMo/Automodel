@@ -141,7 +141,7 @@ def _build_teacher_model(
     # Build teacher model using the same infrastructure as student
     # but without PEFT/FP8/QAT (teacher should be frozen in full precision)
     with ScopedRNG(seed=seed, ranked=True):
-        kwargs: Dict[str, Any] = {
+        kwargs: Dict[str, bool | DistributedSetup | None] = {
             "has_packed_sequence": has_packed_sequence,
             "distributed_setup": distributed_setup,
             "load_metadata_with_gloo": load_metadata_with_gloo,
@@ -169,7 +169,7 @@ def _build_teacher_model_with_pp(
     activation_checkpointing: bool,
     *,
     load_metadata_with_gloo: bool = False,
-) -> Any:
+) -> Any:  # noqa: ANN401
     """Build a frozen teacher model with the supplied distributed setup.
 
     Teacher is built via build_model with pipeline_config so it becomes an AutoPipeline
@@ -516,7 +516,7 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
 
         return pp_kd_loss_fn
 
-    def _get_separate_teacher_logits(self, batch: dict[str, Any]) -> torch.Tensor:
+    def _get_separate_teacher_logits(self, batch: dict[str, Any]) -> torch.Tensor:  # noqa: ANN401
         """Request teacher logits for one student batch.
 
         Args:
@@ -540,7 +540,7 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
         return teacher_logits
 
     @torch.no_grad()
-    def _teacher_forward_separate(self, batch: dict[str, Any]) -> torch.Tensor | None:
+    def _teacher_forward_separate(self, batch: dict[str, Any]) -> torch.Tensor | None:  # noqa: ANN401
         """Run one teacher batch and materialize transport-ready logits.
 
         Args:

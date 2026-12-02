@@ -270,7 +270,7 @@ def build_model(
     cfg_quantization=None,
     distributed_setup: DistributedSetup | None = None,
     cfg_qat=None,
-    cfg_freeze: ConfigNode | dict[str, Any] | FreezeConfig | None = None,
+    cfg_freeze: ConfigNode | dict[str, Any] | FreezeConfig | None = None,  # noqa: ANN401
     sdpa_method: list[str] | None = None,
     device_mesh=None,
     *,

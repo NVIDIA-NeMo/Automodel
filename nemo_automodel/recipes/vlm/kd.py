@@ -258,7 +258,7 @@ class KnowledgeDistillationRecipeForVLM(FinetuneRecipeForVLM):
         temperature = getattr(self.kd_loss_fn, "temperature", "N/A")
         logger.info(f"Knowledge-distillation enabled: ratio={self.kd_ratio}, T={temperature}")
 
-    def _get_separate_teacher_logits(self, batch: dict[str, Any]) -> torch.Tensor:
+    def _get_separate_teacher_logits(self, batch: dict[str, Any]) -> torch.Tensor:  # noqa: ANN401
         """Request teacher logits for one student VLM batch.
 
         Args:
@@ -282,7 +282,7 @@ class KnowledgeDistillationRecipeForVLM(FinetuneRecipeForVLM):
         return teacher_logits
 
     @torch.no_grad()
-    def _teacher_forward_separate(self, batch: dict[str, Any]) -> torch.Tensor:
+    def _teacher_forward_separate(self, batch: dict[str, Any]) -> torch.Tensor:  # noqa: ANN401
         """Run one teacher VLM batch and materialize full logits.
 
         Args:

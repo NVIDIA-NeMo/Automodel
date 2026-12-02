@@ -117,7 +117,7 @@ class _Decision:
         target: Supervision aligned with ``prompt.labels``.
     """
 
-    record: dict[str, Any]
+    record: dict[str, Any]  # noqa: ANN401
     prompt: PreparedQuestion
     target: QuestionTarget
 
@@ -196,7 +196,7 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
         if not 0 < self.max_tokens <= read_limit:
             raise ValueError(f"data.max_tokens must be in [1, {read_limit}] (the checkpoint's read limit)")
         self.slice_keys = list(self.cfg.get("data.slice_keys", []) or [])
-        self.records: dict[str, list[dict[str, Any]]] = {}
+        self.records: dict[str, list[dict[str, Any]]] = {}  # noqa: ANN401
         self.decisions: dict[str, list[_Decision]] = {}
         self.skipped: dict[str, int] = {}
         for split in ("train", "validation", "test"):
@@ -257,7 +257,7 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
                 self.model, device_mesh=self.device_mesh, is_peft=self.peft_config is not None
             )
 
-    def _encode_split(self, records: list[dict[str, Any]], *, train: bool) -> tuple[list[_Decision], int]:
+    def _encode_split(self, records: list[dict[str, Any]], *, train: bool) -> tuple[list[_Decision], int]:  # noqa: ANN401
         """Encode every supervised question of ``records`` in the checkpoint's option order.
 
         Training keeps the questions the objective weights (a gold answer, or soft labels when they replace the
@@ -295,12 +295,15 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
         return decisions, skipped
 
     @staticmethod
-    def _target(record: dict[str, Any], prompt: PreparedQuestion) -> QuestionTarget:
+    def _target(record: dict[str, Any], prompt: PreparedQuestion) -> QuestionTarget:  # noqa: ANN401
         """Supervision of ``prompt``'s question, aligned with the prompt's option order."""
         return question_targets(record, {prompt.question_id: prompt.labels})[0]
 
     def _targets(
-        self, record: dict[str, Any], target: QuestionTarget, device: torch.device | None = None
+        self,
+        record: dict[str, Any],  # noqa: ANN401
+        target: QuestionTarget,
+        device: torch.device | None = None,
     ) -> DecisionTargets:
         """One-question loss targets with the configured question weights, on ``device`` (CPU by default)."""
         return DecisionTargets.from_questions(
@@ -323,7 +326,7 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
         )
 
     @torch.no_grad()
-    def evaluate(self, split: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    def evaluate(self, split: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:  # noqa: ANN401
         """Score every decision of ``split`` with the shared ``DecisionEvaluator``.
 
         Every rank runs the same number of forwards; padded duplicates are scored once.
@@ -359,7 +362,7 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
         return evaluator.summary(), evaluator.predictions()
 
     # ------------------------------------------------------------------ stage I/O
-    def _save_stage(self, path: Path, validation: dict[str, Any] | None) -> None:
+    def _save_stage(self, path: Path, validation: dict[str, Any] | None) -> None:  # noqa: ANN401
         """Publish the trainable weights (LoRA adapter or consolidated full weights) as an immutable stage."""
         self.checkpointer.lifecycle.reserve(str(path))
         self.checkpointer.save_model(self.model, str(path), peft_config=self.peft_config)
@@ -427,13 +430,13 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
                 overall.get("nll", float("nan")),
             )
 
-    def _log(self, name: str, record: dict[str, Any]) -> None:
+    def _log(self, name: str, record: dict[str, float]) -> None:
         if self.dist_env.is_main:
             with (self.output_dir / name).open("a") as handle:
                 handle.write(json.dumps(record) + "\n")
             logger.info("%s %s", name.split(".")[0], json.dumps(record))
 
-    def _validate(self, step: int) -> dict[str, Any] | None:
+    def _validate(self, step: int) -> dict[str, Any] | None:  # noqa: ANN401
         """Selection record of the current weights on the validation split, or ``None`` without one."""
         if "validation" not in self.decisions:
             return None
@@ -499,7 +502,7 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
         start = self._validate(0)
         # LoRA: the start is a saved, selectable stage (B is zero, so the adapter equals the base). Full fine-tuning
         # does not save the base weights, so selection is among trained stages, matching LOWEST_VAL.
-        best: tuple[dict[str, Any] | None, int] = (start, 0) if is_lora else (None, 0)
+        best: tuple[dict[str, Any] | None, int] = (start, 0) if is_lora else (None, 0)  # noqa: ANN401
         if is_lora:
             self._save_stage(self.output_dir / "step_00000000", start)
         order = list(range(len(decisions)))

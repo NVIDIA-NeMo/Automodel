@@ -16,7 +16,7 @@ import inspect
 import logging
 from collections import deque
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
@@ -130,7 +130,7 @@ def _should_load_before_shard(
     return result
 
 
-def sliding_window_overwrite(model_name: str) -> dict[str, Any]:
+def sliding_window_overwrite(model_name: str) -> dict[str, None]:
     """Returns configuration overrides to handle sliding window settings based on model rules.
 
     Args:

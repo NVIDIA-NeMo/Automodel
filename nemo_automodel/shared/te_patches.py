@@ -132,7 +132,11 @@ def _skip_fused_adam_scaling_of_empty_states(fused_adam_cls: type) -> None:
         return
 
     def _apply_scale_unless_empty(
-        self: Any, state_name: str, unscaled_state: torch.Tensor, scaled_state: Any, scale: torch.Tensor
+        self: Any,  # noqa: ANN401
+        state_name: str,
+        unscaled_state: torch.Tensor,
+        scaled_state: torch.Tensor,
+        scale: torch.Tensor,
     ) -> None:
         """Rescale one optimizer state unless the state and its buffer are both empty.
 
@@ -272,7 +276,7 @@ def _apply_fused_adam_in_place_load_patch() -> None:
     if getattr(fused_adam_cls.load_state_dict, "_nemo_in_place_load_patch", False) is True:
         return
 
-    def _load_state_dict_in_place(self: Any, state_dict: dict[str, Any]) -> None:
+    def _load_state_dict_in_place(self: Any, state_dict: dict[str, Any]) -> None:  # noqa: ANN401
         """Load an optimizer state dict produced by ``FusedAdam.state_dict``.
 
         Args:

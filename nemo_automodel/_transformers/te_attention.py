@@ -65,7 +65,7 @@ import contextlib
 import logging
 import os
 import types
-from typing import Any
+from typing import Any, Callable
 
 import torch
 import torch.nn.functional as F
@@ -140,7 +140,7 @@ def _proj_out_features(proj: torch.nn.Module | None) -> int | None:
     return None
 
 
-def _infer_attn_params(module: torch.nn.Module) -> dict[str, Any] | None:
+def _infer_attn_params(module: torch.nn.Module) -> dict[str, Any] | None:  # noqa: ANN401
     """Infer attention hyper-parameters from a HF ``self_attn`` module.
 
     Returns ``None`` when the module does not match the expected layout.
@@ -356,7 +356,7 @@ def _make_te_sdpa(
     original_sdpa,
     window_size: tuple[int, int] = (-1, 0),
     softmax_scale: float | None = None,
-) -> Any:
+) -> Callable[..., torch.Tensor]:
     """Return a callable that replaces ``F.scaled_dot_product_attention``.
 
     The replacement:
@@ -379,7 +379,7 @@ def _make_te_sdpa(
         is_causal: bool = False,
         scale: float | None = None,
         enable_gqa: bool = False,
-        **_unused: Any,
+        **_unused: Any,  # noqa: ANN401
     ) -> torch.Tensor:
         global _SCALE_MISMATCH_WARNED
 

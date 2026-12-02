@@ -358,7 +358,7 @@ class EmbeddingDistillRecipe(TrainBiEncoderRecipe):
             torch.distributed.all_reduce(param.grad, op=torch.distributed.ReduceOp.SUM, group=dp_group)
             param.grad.div_(dp_size)
 
-    def _build_optimizer_param_groups(self) -> list[dict[str, Any]]:
+    def _build_optimizer_param_groups(self) -> list[dict[str, Any]]:  # noqa: ANN401
         """Build optimizer groups with projection params isolated before checkpoint restore."""
         model = self.model_parts[0]
         decay_params = []

@@ -1161,7 +1161,7 @@ class _NeMoAutoModelForRetrievalBase:
     def from_pretrained(
         cls,
         pretrained_model_name_or_path: str,
-        *model_args: Any,
+        *model_args: Any,  # noqa: ANN401
         attn_implementation: str = DEFAULT_ATTN_IMPLEMENTATION,
         use_liger_kernel: bool = True,
         use_sdpa_patching: bool = True,
@@ -1346,7 +1346,7 @@ class NeMoAutoModelBiEncoder(_NeMoAutoModelForRetrievalBase):
         do_distributed_inbatch_negative: bool = False,
         detach_distributed_inbatch_negatives: bool = True,
         is_causal: bool | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> PreTrainedModel:
         """Load a bi-encoder model with infrastructure.
 
@@ -1403,10 +1403,10 @@ class NeMoAutoModelCrossEncoder(_NeMoAutoModelForRetrievalBase):
     def from_pretrained(
         cls,
         pretrained_model_name_or_path: str,
-        *model_args: Any,
+        *model_args: Any,  # noqa: ANN401
         attn_implementation: str = DEFAULT_ATTN_IMPLEMENTATION,
         is_causal: bool | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> PreTrainedModel:
         """Load a cross-encoder model with a configurable self-attention mode.
 
