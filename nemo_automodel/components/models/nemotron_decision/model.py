@@ -28,7 +28,7 @@ from typing import Any
 
 import torch
 from torch import nn
-from transformers import PreTrainedModel
+from transformers import PretrainedConfig, PreTrainedModel
 from transformers.modeling_outputs import BaseModelOutput, MaskedLMOutput
 from transformers.models.ministral3.configuration_ministral3 import Ministral3Config
 
@@ -57,7 +57,7 @@ class NemotronForDecision(PreTrainedModel):
         supports_pp: bool = False
         supports_ep: bool = False
 
-    def __init__(self, config: Ministral3Config, *, logits_dtype: torch.dtype | None = None, **kwargs: Any) -> None:
+    def __init__(self, config: Ministral3Config, *, logits_dtype: torch.dtype | None = None, **kwargs: Any) -> None:  # noqa: ANN401
         """Build the encoder and head.
 
         Args:
@@ -72,7 +72,7 @@ class NemotronForDecision(PreTrainedModel):
         self.post_init()
 
     @classmethod
-    def supports_config(cls, config: Any) -> bool:
+    def supports_config(cls, config: PretrainedConfig) -> bool:
         """True for text Ministral 3 decision checkpoints (no vision tower, no quantization)."""
         return (
             getattr(config, "model_type", None) == "ministral3"
@@ -103,7 +103,7 @@ class NemotronForDecision(PreTrainedModel):
         position_ids: torch.LongTensor | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         output_last_hidden_states_only: bool = False,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> BaseModelOutput | MaskedLMOutput:
         """Read the sequence bidirectionally.
 

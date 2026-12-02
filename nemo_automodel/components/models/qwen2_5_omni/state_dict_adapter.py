@@ -17,6 +17,7 @@ import re
 from typing import Any
 
 import torch
+from torch.distributed.device_mesh import DeviceMesh
 
 from nemo_automodel.components.checkpoint.state_dict_adapter import StateDictAdapter
 from nemo_automodel.components.models.common import BackendConfig
@@ -76,7 +77,7 @@ class Qwen2_5OmniStateDictAdapter(StateDictAdapter):
 
     def __init__(
         self,
-        config: Any,
+        config: Any,  # noqa: ANN401
         backend: BackendConfig | None = None,
         dtype: torch.dtype = torch.float32,
     ):
@@ -87,11 +88,11 @@ class Qwen2_5OmniStateDictAdapter(StateDictAdapter):
 
     def to_hf(
         self,
-        state_dict: dict[str, Any],
+        state_dict: dict[str, torch.Tensor],
         exclude_key_regex: str | None = None,
         quantization: bool = False,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         """Rename native keys to the HF Qwen2.5-Omni checkpoint names.
 
         Args:
@@ -111,10 +112,10 @@ class Qwen2_5OmniStateDictAdapter(StateDictAdapter):
 
     def from_hf(
         self,
-        hf_state_dict: dict[str, Any],
-        device_mesh: Any | None = None,
+        hf_state_dict: dict[str, torch.Tensor],
+        device_mesh: DeviceMesh | None = None,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         """Rename HF Qwen2.5-Omni checkpoint keys to native keys.
 
         Args:
@@ -124,7 +125,7 @@ class Qwen2_5OmniStateDictAdapter(StateDictAdapter):
         Returns:
             The thinker's values under native names, without talker, token2wav and deleted keys.
         """
-        out: dict[str, Any] = {}
+        out: dict[str, torch.Tensor] = {}
         saw_thinker = False
         for key, value in hf_state_dict.items():
             # Drop talker/token2wav keys in either position: bare (full omni
@@ -144,7 +145,7 @@ class Qwen2_5OmniStateDictAdapter(StateDictAdapter):
         self._uses_thinker_prefix = saw_thinker or self._uses_thinker_prefix
         return out
 
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: torch.Tensor, **kwargs) -> list[tuple[str, torch.Tensor]]:
         """Rename one native key to its HF checkpoint name; ``tensor`` passes through unchanged."""
         exclude_key_regex = kwargs.get("exclude_key_regex", None)
         key = self._to_hf_key(fqn)

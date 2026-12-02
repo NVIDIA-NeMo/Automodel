@@ -53,7 +53,7 @@ class _FlashBoundaries:
     max_k: int
 
 
-def _packed_attention(self: nn.Module, hidden: torch.Tensor, metadata: _FlashBoundaries, **kwargs: Any) -> Any:
+def _packed_attention(self: nn.Module, hidden: torch.Tensor, metadata: _FlashBoundaries, **kwargs: Any) -> Any:  # noqa: ANN401
     """Use the released projections/RoPE with explicit, padding-aware segments.
 
     As in the release, FP32 query, key and value return to the autocast dtype
@@ -137,7 +137,7 @@ def _root_forward(
     max_length_k: int | None = None,
     padding_mask: torch.Tensor | None = None,
     _packed_seq_ids: torch.Tensor | None = None,
-) -> Any:
+) -> Any:  # noqa: ANN401
     """Route generic FlashAttention packing metadata into the released DeciLM forward.
 
     Args:
@@ -200,9 +200,9 @@ def _root_forward(
 def _causal_mask(
     self: nn.Module,
     attention_mask: torch.Tensor | _FlashBoundaries | None,
-    *args: Any,
-    **kwargs: Any,
-) -> Any:
+    *args: Any,  # noqa: ANN401
+    **kwargs: Any,  # noqa: ANN401
+) -> Any:  # noqa: ANN401
     """Keep packed boundaries instead of building the release's causal mask.
 
     Args:
@@ -221,13 +221,13 @@ def _causal_mask(
 
 def _attention_forward(
     self: nn.Module,
-    *args: Any,
+    *args: Any,  # noqa: ANN401
     cu_seq_lens_q: torch.Tensor | None = None,
     cu_seq_lens_k: torch.Tensor | None = None,
     max_length_q: int | None = None,
     max_length_k: int | None = None,
-    **kwargs: Any,
-) -> Any:
+    **kwargs: Any,  # noqa: ANN401
+) -> Any:  # noqa: ANN401
     """Dispatch packed calls to varlen attention and others to the released forward.
 
     Args:

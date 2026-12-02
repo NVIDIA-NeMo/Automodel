@@ -70,12 +70,12 @@ class NemotronHCausalLMOutputWithPast(CausalLMOutputWithPast):
     mtp_loss_scaling_factor: float | None = None
 
 
-def _block_field(block: Any, key: str) -> Any:
+def _block_field(block: Any, key: str) -> Any:  # noqa: ANN401
     """Read one field of a ``block_configs`` entry, which is a dict in config.json and may be an object."""
     return block.get(key) if isinstance(block, dict) else getattr(block, key, None)
 
 
-def _per_layer_moe_fields(config: Any) -> dict[int, dict]:
+def _per_layer_moe_fields(config: Any) -> dict[int, dict]:  # noqa: ANN401
     """Read per-layer MoE shapes from a config's ``block_configs``.
 
     Returns {layer_idx: {n_routed_experts, n_activated_experts, moe_inter_dim}} for MoE layers that
@@ -222,7 +222,7 @@ class NemotronV3Model(nn.Module):
         inputs_embeds: torch.Tensor | None = None,
         past_key_values=None,
         cache_position: torch.LongTensor | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor:
         """Forward pass through the model.  Supports BSHD ``[B, S, H]`` and THD ``[T, H]``.
 
@@ -661,7 +661,7 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
 
     def prepare_mtp_inputs_for_cp(
         self,
-        batch: dict[str, Any],
+        batch: dict[str, Any],  # noqa: ANN401
         *,
         ignore_index: int = -100,
     ) -> MTPContextParallelInputs | None:
@@ -768,7 +768,7 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
         causal_mask_mapping: dict[str, torch.Tensor] | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         labels: torch.LongTensor | None = None,
-        past_key_values: Any | None = None,
+        past_key_values: Any | None = None,  # noqa: ANN401
         use_cache: bool | None = None,
         cache_position: torch.LongTensor | None = None,
         position_ids: torch.Tensor | None = None,
@@ -780,7 +780,7 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
         return_dict: bool | None = None,
         compute_logits: bool = True,
         compute_mtp: bool = True,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> CausalLMOutputWithPast:
         """Forward pass with optional loss computation.
 
@@ -1188,7 +1188,7 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
         input_ids: torch.LongTensor,
         attention_mask: torch.Tensor | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
-        past_key_values: Any | None = None,
+        past_key_values: Any | None = None,  # noqa: ANN401
         cache_position: torch.LongTensor | None = None,
         use_cache: bool | None = True,
         **kwargs,

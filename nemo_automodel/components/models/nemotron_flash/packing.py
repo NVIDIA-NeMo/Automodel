@@ -170,7 +170,7 @@ def _root_forward(
     max_length_k: int | None = None,
     padding_mask: torch.Tensor | None = None,
     _packed_seq_ids: torch.Tensor | None = None,
-) -> Any:
+) -> Any:  # noqa: ANN401
     """Route loader packing metadata into the released causal-LM forward.
 
     Args:
@@ -249,8 +249,8 @@ def _backbone_forward(
     attention_mask: torch.Tensor | _PackedInput | None = None,
     position_ids: torch.Tensor | None = None,
     inputs_embeds: torch.Tensor | None = None,
-    **kwargs: Any,
-) -> Any:
+    **kwargs: Any,  # noqa: ANN401
+) -> Any:  # noqa: ANN401
     """Run the released backbone over prefixed documents when packing metadata is present.
 
     Args:
@@ -312,8 +312,8 @@ def _mamba_forward(
     self: nn.Module,
     hidden_states: torch.Tensor,
     attention_mask: torch.Tensor | _PhysicalDocuments | None = None,
-    **kwargs: Any,
-) -> Any:
+    **kwargs: Any,  # noqa: ANN401
+) -> Any:  # noqa: ANN401
     """Reset the Mamba2 convolution and scan state at packed document boundaries.
 
     Args:
@@ -364,8 +364,8 @@ def _delta_forward(
     self: nn.Module,
     hidden_states: torch.Tensor,
     attention_mask: torch.Tensor | _PhysicalDocuments | None = None,
-    **kwargs: Any,
-) -> Any:
+    **kwargs: Any,  # noqa: ANN401
+) -> Any:  # noqa: ANN401
     """Pass packed document boundaries to the released DeltaNet kernels.
 
     Args:
@@ -389,10 +389,10 @@ def _delta_forward(
 
 def _short_convolution_forward(
     self: nn.Module,
-    *args: Any,
+    *args: Any,  # noqa: ANN401
     seq_idx: torch.Tensor | _PhysicalDocuments | None = None,
-    **kwargs: Any,
-) -> Any:
+    **kwargs: Any,  # noqa: ANN401
+) -> Any:  # noqa: ANN401
     """Translate packed boundaries into the installed FLA short-convolution API.
 
     Args:
@@ -423,7 +423,7 @@ def _attention_forward(
     value: torch.Tensor,
     attention_mask: torch.Tensor | _PhysicalDocuments | None,
     query_length: int,
-    **kwargs: Any,
+    **kwargs: Any,  # noqa: ANN401
 ) -> torch.Tensor:
     """Run released FlashAttention-2 inputs with variable-length document boundaries.
 

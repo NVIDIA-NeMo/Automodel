@@ -38,7 +38,7 @@ NOUL_ALIASES = {"true": "true", "yes": "true", "1": "true", "false": "false", "n
 SIMPLE_QUESTION_ID = "decision"
 
 
-def read_jsonl(path: str | Path) -> list[dict[str, Any]]:
+def read_jsonl(path: str | Path) -> list[dict[str, Any]]:  # noqa: ANN401
     """Read one JSON value per ``\\n``-terminated line (not ``str.splitlines``: U+2028 is legal inside JSON strings)."""
     rows = []
     for number, line in enumerate(Path(path).read_text(encoding="utf-8").split("\n"), 1):
@@ -50,7 +50,7 @@ def read_jsonl(path: str | Path) -> list[dict[str, Any]]:
     return rows
 
 
-def write_jsonl(path: str | Path, rows: Iterable[dict[str, Any]]) -> None:
+def write_jsonl(path: str | Path, rows: Iterable[dict[str, Any]]) -> None:  # noqa: ANN401
     """Write rows as UTF-8 JSONL, creating parent directories."""
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8") as handle:
@@ -58,7 +58,7 @@ def write_jsonl(path: str | Path, rows: Iterable[dict[str, Any]]) -> None:
             handle.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
-def normalize_label(kind: str, label: Any) -> str:
+def normalize_label(kind: str, label: Any) -> str:  # noqa: ANN401
     """Normalize a gold/soft label key (noul labels are lower-case ``true``/``false``)."""
     if kind == "noul":
         normalized = NOUL_ALIASES.get(str(label).strip().lower())
@@ -68,7 +68,7 @@ def normalize_label(kind: str, label: Any) -> str:
     return str(label)
 
 
-def convert_simple_line(line: dict[str, Any], number: int = 0) -> dict[str, Any]:
+def convert_simple_line(line: dict[str, Any], number: int = 0) -> dict[str, Any]:  # noqa: ANN401
     """Convert one simple decision line into a single-question SystemOne record.
 
     Args:
@@ -88,7 +88,7 @@ def convert_simple_line(line: dict[str, Any], number: int = 0) -> dict[str, Any]
             raise ValueError(f'missing "{name}"')
     kind = line.get("type", "choice")
     options = line.get("options")
-    question: dict[str, Any] = {"type": kind, "instructions": str(line["question"])}
+    question: dict[str, Any] = {"type": kind, "instructions": str(line["question"])}  # noqa: ANN401
     if kind == "choice":
         if isinstance(options, list):
             options = {str(o): str(o) for o in options}
@@ -108,7 +108,7 @@ def convert_simple_line(line: dict[str, Any], number: int = 0) -> dict[str, Any]
     label = normalize_label(kind, line["label"])
     if label not in labels:
         raise ValueError(f"label {label!r} is not one of {labels}")
-    record: dict[str, Any] = {
+    record: dict[str, Any] = {  # noqa: ANN401
         "id": str(line.get("id", f"row-{number}")),
         "state": line["state"],
         "questions": {SIMPLE_QUESTION_ID: question},
@@ -126,14 +126,14 @@ def convert_simple_line(line: dict[str, Any], number: int = 0) -> dict[str, Any]
     return record
 
 
-def in_heldout(record: dict[str, Any], fraction: float, seed: str | int) -> bool:
+def in_heldout(record: dict[str, Any], fraction: float, seed: str | int) -> bool:  # noqa: ANN401
     """Deterministic group-disjoint split: hash of ``seed|meta.group`` (or the state) below ``fraction``."""
     key = (record.get("meta") or {}).get("group") or json.dumps(record["state"], sort_keys=True, ensure_ascii=False)
     digest = int(hashlib.sha256(f"{seed}|{key}".encode()).hexdigest()[:8], 16) / 16**8
     return digest < fraction
 
 
-def has_media(record: dict[str, Any]) -> bool:
+def has_media(record: dict[str, Any]) -> bool:  # noqa: ANN401
     """True for records with images or videos (top-level, or ``state.image``): never read as text decisions."""
     state = record.get("state")
     return bool(
@@ -145,9 +145,9 @@ def has_media(record: dict[str, Any]) -> bool:
 
 
 def encode_question(
-    tokenizer: Any,
+    tokenizer: Any,  # noqa: ANN401
     contract: DecisionContract,
-    record: dict[str, Any],
+    record: dict[str, Any],  # noqa: ANN401
     question_id: str,
     *,
     mask_token_id: int,

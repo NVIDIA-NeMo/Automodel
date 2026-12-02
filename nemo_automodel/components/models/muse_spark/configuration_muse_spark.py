@@ -26,16 +26,16 @@ class MuseSparkConfig(MuseSpark1xOmniConfig):
 
     def __init__(
         self,
-        text_config: dict[str, Any] | None = None,
-        vision_config: dict[str, Any] | None = None,
-        audio_config: dict[str, Any] | None = None,
+        text_config: dict[str, Any] | None = None,  # noqa: ANN401
+        vision_config: dict[str, Any] | None = None,  # noqa: ANN401
+        audio_config: dict[str, Any] | None = None,  # noqa: ANN401
         out_hidden_size: int | None = None,
         projector_hidden_size: int = 4096,
         projector_hidden_act: str = "gelu",
         image_token_id: int = 200092,
         video_token_id: int = 200091,
         audio_token_id: int = 200038,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> None:
         text = {
             "model_type": "muse_spark_text",
@@ -230,8 +230,10 @@ class MuseSparkConfig(MuseSpark1xOmniConfig):
 
     @classmethod
     def from_dict(
-        cls, config_dict: dict[str, Any], **kwargs: Any
-    ) -> MuseSparkConfig | tuple[MuseSparkConfig, dict[str, Any]]:
+        cls,
+        config_dict: dict[str, Any],  # noqa: ANN401
+        **kwargs: Any,  # noqa: ANN401
+    ) -> MuseSparkConfig | tuple[MuseSparkConfig, dict[str, Any]]:  # noqa: ANN401
         """Apply prefix overrides before constructing the attention schedules."""
         # PretrainedConfig normally applies overrides after __init__. The layer
         # count must participate in construction so all schedules stay aligned.
@@ -259,7 +261,7 @@ class MuseSparkConfig(MuseSpark1xOmniConfig):
         return self._qk_scale_factor
 
     @property
-    def vision_navit_config(self) -> dict[str, Any]:
+    def vision_navit_config(self) -> dict[str, Any]:  # noqa: ANN401
         """Translate the HF vision schema for the native NaViT implementation."""
         vision = self._hf_vision_config
         return vision | {
@@ -274,7 +276,7 @@ class MuseSparkConfig(MuseSpark1xOmniConfig):
             "projector_input_dim": self.projector_hidden_size,
         }
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:  # noqa: ANN401
         """Serialize the HF nested schema, including native decoder-prefix overrides."""
         output = super().to_dict()
         common_keys = set(PretrainedConfig().to_dict())

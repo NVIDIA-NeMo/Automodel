@@ -117,7 +117,7 @@ def find_resize_target(
     )
 
 
-def _image_to_uint8(image: Any) -> torch.Tensor:
+def _image_to_uint8(image: Image.Image | np.ndarray | torch.Tensor) -> torch.Tensor:
     """Convert one PIL/NumPy/Tensor image to contiguous uint8 ``[3,H,W]``."""
     if isinstance(image, Image.Image):
         array = np.array(image.convert("RGB"), copy=True)
@@ -142,7 +142,7 @@ def _image_to_uint8(image: Any) -> torch.Tensor:
 
 
 def _resize_and_normalize(
-    image: Any,
+    image: Image.Image | np.ndarray | torch.Tensor,
     target_height: int,
     target_width: int,
     image_mean: tuple[float, float, float],
@@ -202,7 +202,7 @@ class MuseSparkImageProcessor(BaseImageProcessor):
         frame_factor: int = 2,
         image_mean: tuple[float, float, float] = (0.5, 0.5, 0.5),
         image_std: tuple[float, float, float] = (0.5, 0.5, 0.5),
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> None:
         """Store the checkpoint preprocessing contract."""
         super().__init__(**kwargs)
@@ -226,10 +226,10 @@ class MuseSparkImageProcessor(BaseImageProcessor):
 
     def preprocess(
         self,
-        images: Any,
+        images: Any,  # noqa: ANN401
         *,
         return_tensors: str | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> BatchFeature:
         """Preprocess a flat image list into patch and grid tensors.
 
@@ -276,7 +276,7 @@ class MuseSparkImageProcessor(BaseImageProcessor):
         }
         return BatchFeature(data=data, tensor_type=return_tensors)
 
-    def preprocess_video(self, video: Any) -> MuseSparkVideoFeatures:
+    def preprocess_video(self, video: Any) -> MuseSparkVideoFeatures:  # noqa: ANN401
         """Preprocess one video into flattened temporal clips.
 
         Args:
@@ -288,7 +288,7 @@ class MuseSparkImageProcessor(BaseImageProcessor):
             Flattened patches, one ``[clips,h,w]`` grid, tokens per clip, and
             sampled timestamps.
         """
-        metadata: dict[str, Any] = {}
+        metadata: dict[str, Any] = {}  # noqa: ANN401
         if isinstance(video, tuple) and len(video) == 2 and isinstance(video[1], dict):
             frames, metadata = video
         else:

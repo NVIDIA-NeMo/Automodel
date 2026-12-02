@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Any
-
 import torch
 
 
@@ -73,7 +71,7 @@ class NemotronHybridCache:
         key_states: torch.Tensor,
         value_states: torch.Tensor,
         layer_idx: int,
-        cache_kwargs: dict[str, Any] | None = None,
+        cache_kwargs: dict[str, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Attention KV cache: append new K/V and return accumulated tensors."""
         if len(self.key_cache) <= layer_idx:
