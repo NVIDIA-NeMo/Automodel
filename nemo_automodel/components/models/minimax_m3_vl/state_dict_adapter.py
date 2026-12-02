@@ -611,11 +611,11 @@ class MiniMaxM3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter)
             native.update(self._mtp_from_hf(mtp_keys, device_mesh))
         return native
 
-    def _mtp_from_hf(self, mtp_keys: dict[str, Any], device_mesh: Optional["DeviceMesh"] = None) -> dict[str, Any]:
+    def _mtp_from_hf(self, mtp_keys: dict[str, Any], device_mesh: Optional["DeviceMesh"] = None) -> dict[str, Any]:  # noqa: ANN401
         """Convert MTP tensors through a temporary one-layer text namespace."""
         pattern = re.compile(r"(?P<pfx>.*?)mtp\.layers\.(?P<d>\d+)\.(?P<rest>.+)")
-        tl_hf: dict[str, Any] = {}
-        passthrough: dict[str, Any] = {}
+        tl_hf: dict[str, torch.Tensor] = {}
+        passthrough: dict[str, torch.Tensor] = {}
         for key, value in mtp_keys.items():
             m = pattern.match(key)
             if m is None:
@@ -714,7 +714,7 @@ class MiniMaxM3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter)
 
         return result
 
-    def _mtp_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs) -> list[tuple[str, Any]]:
+    def _mtp_tensor_to_hf(self, fqn: str, tensor: torch.Tensor, **kwargs) -> list[tuple[str, torch.Tensor]]:
         m = re.match(r"(?P<head>.*?)mtp\.layers\.(?P<d>\d+)\.(?P<rest>.+)", fqn)
         if m is None:
             exclude_key_regex = kwargs.get("exclude_key_regex", None)
@@ -824,11 +824,11 @@ class MiniMaxM3VLStateDictAdapter(StateDictAdapter):
             return key[len("vision_tower.") :]
         return key
 
-    def from_hf(self, hf_state_dict: dict[str, torch.Tensor], device_mesh=None, **kwargs) -> dict[str, Any]:
+    def from_hf(self, hf_state_dict: dict[str, torch.Tensor], device_mesh=None, **kwargs) -> dict[str, torch.Tensor]:
         # Native text keys are model.* / lm_head.* (self.model + self.lm_head);
         # the checkpoint's language_model. prefix is stripped here and re-added in to_hf.
-        text_hf: dict[str, Any] = {}
-        native: dict[str, Any] = {}
+        text_hf: dict[str, torch.Tensor] = {}
+        native: dict[str, torch.Tensor] = {}
         for key, value in hf_state_dict.items():
             if key.startswith("language_model."):
                 text_hf[key[len("language_model.") :]] = value
@@ -840,8 +840,8 @@ class MiniMaxM3VLStateDictAdapter(StateDictAdapter):
         native.update(self.text_adapter.from_hf(text_hf, device_mesh=device_mesh, **kwargs))
         return native
 
-    def to_hf(self, state_dict: dict[str, Any], exclude_key_regex=None, quantization: bool = False, **kwargs):
-        hf_state_dict: dict[str, Any] = {}
+    def to_hf(self, state_dict: dict[str, torch.Tensor], exclude_key_regex=None, quantization: bool = False, **kwargs):
+        hf_state_dict: dict[str, torch.Tensor] = {}
         for key, tensor in state_dict.items():
             for hf_key, hf_tensor in self.convert_single_tensor_to_hf(
                 key, tensor, exclude_key_regex=exclude_key_regex, quantization=quantization, **kwargs
@@ -887,11 +887,11 @@ class MiniMaxM3DSparkStateDictAdapter(StateDictAdapter):
 
     def to_hf(
         self,
-        state_dict: dict[str, Any],
+        state_dict: dict[str, torch.Tensor],
         exclude_key_regex: str | None = None,
         quantization: bool = False,
-        **kwargs: Any,
-    ) -> dict[str, Any]:
+        **kwargs: Any,  # noqa: ANN401
+    ) -> dict[str, torch.Tensor]:
         """Rename native draft tensors to released names.
 
         Args:
@@ -904,7 +904,7 @@ class MiniMaxM3DSparkStateDictAdapter(StateDictAdapter):
         Returns:
             Mapping from released names to the same tensor objects.
         """
-        output: dict[str, Any] = {}
+        output: dict[str, torch.Tensor] = {}
         for key, value in state_dict.items():
             output.update(
                 self.convert_single_tensor_to_hf(
@@ -919,10 +919,10 @@ class MiniMaxM3DSparkStateDictAdapter(StateDictAdapter):
 
     def from_hf(
         self,
-        hf_state_dict: dict[str, Any],
+        hf_state_dict: dict[str, torch.Tensor],
         device_mesh: DeviceMesh | None = None,
-        **kwargs: Any,
-    ) -> dict[str, Any]:
+        **kwargs: Any,  # noqa: ANN401
+    ) -> dict[str, torch.Tensor]:
         """Rename released draft tensors to native names.
 
         Args:
@@ -941,7 +941,7 @@ class MiniMaxM3DSparkStateDictAdapter(StateDictAdapter):
         Raises:
             ValueError: A scale has no matching weight, or an FP8 weight has no scale.
         """
-        native: dict[str, Any] = {}
+        native: dict[str, torch.Tensor] = {}
         for key in [key for key in hf_state_dict if not key.endswith("_scale_inv")]:
             value = hf_state_dict.pop(key)
             scale = hf_state_dict.pop(f"{key}_scale_inv", None)
@@ -954,7 +954,7 @@ class MiniMaxM3DSparkStateDictAdapter(StateDictAdapter):
             raise ValueError(f"Checkpoint scales have no matching weight: {sorted(hf_state_dict)[:3]}")
         return native
 
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs: Any) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs: Any) -> list[tuple[str, torch.Tensor]]:  # noqa: ANN401
         """Rename one native draft tensor.
 
         Args:

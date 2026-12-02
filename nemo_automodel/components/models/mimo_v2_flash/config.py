@@ -176,7 +176,7 @@ class MiMoV2Config(MiMoV2FlashConfig):
 
     model_type = "mimo_v2"
 
-    def __init__(self, **kwargs: Any) -> None:
+    def __init__(self, **kwargs: Any) -> None:  # noqa: ANN401
         """Initialize V2.5/V2.6 fields through the shared MiMo config.
 
         Transformers dataclass-wraps ``PretrainedConfig`` subclasses that do

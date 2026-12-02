@@ -17,6 +17,7 @@ from typing import Any, Union
 
 import torch
 import torch.nn as nn
+from transformers import PretrainedConfig
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from nemo_automodel.components.models.common import (
@@ -43,7 +44,7 @@ from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 class Block(nn.Module):
     """MiniMax-M2 transformer block with attention + MoE."""
 
-    def __init__(self, layer_idx: int, config: Any, moe_config: MoEConfig, backend: BackendConfig):
+    def __init__(self, layer_idx: int, config: PretrainedConfig, moe_config: MoEConfig, backend: BackendConfig):
         super().__init__()
         self.self_attn = MiniMaxM2Attention(config, backend)
         self.mlp = MoE(moe_config, backend)
@@ -64,7 +65,7 @@ class Block(nn.Module):
         freqs_cis: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor:
         if attention_mask is not None and padding_mask is None:
             padding_mask = attention_mask.bool().logical_not()
@@ -91,7 +92,7 @@ class Block(nn.Module):
 class MiniMaxM2Model(nn.Module):
     def __init__(
         self,
-        config: Any,
+        config: PretrainedConfig,
         backend: BackendConfig,
         *,
         moe_config: MoEConfig | None = None,
@@ -196,7 +197,7 @@ class MiniMaxM2Model(nn.Module):
         position_ids: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor:
         """Run the decoder layers on padded or packed (THD) input.
 
@@ -286,7 +287,7 @@ class MiniMaxM2ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
     @classmethod
     def from_config(
         cls,
-        config: Any,
+        config: PretrainedConfig,
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
         **kwargs,
@@ -313,7 +314,7 @@ class MiniMaxM2ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
 
     def __init__(
         self,
-        config: Any,
+        config: PretrainedConfig,
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
         *,
@@ -361,7 +362,7 @@ class MiniMaxM2ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         padding_mask: torch.Tensor | None = None,
         logits_to_keep: Union[int, torch.Tensor] = 0,
         output_hidden_states: bool | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> CausalLMOutputWithPast:
         """Run the decoder and project the kept positions to vocabulary logits.
 

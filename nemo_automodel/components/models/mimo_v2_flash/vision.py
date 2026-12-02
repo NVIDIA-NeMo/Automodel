@@ -279,7 +279,7 @@ class MiMoVisionPatchMerger(nn.Module):
 class MiMoVisionTransformer(nn.Module):
     """MiMo-V2.6 vision encoder with checkpoint-compatible parameter names."""
 
-    def __init__(self, config: dict[str, Any] | Any, *, dtype: torch.dtype) -> None:
+    def __init__(self, config: dict[str, Any] | SimpleNamespace, *, dtype: torch.dtype) -> None:  # noqa: ANN401
         super().__init__()
         config = SimpleNamespace(**config) if isinstance(config, dict) else config
         self.config = config

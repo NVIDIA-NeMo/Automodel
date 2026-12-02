@@ -13,10 +13,11 @@
 # limitations under the License.
 
 import re
-from typing import Any, Optional
+from typing import Optional
 
 import torch
 from torch.distributed.device_mesh import DeviceMesh
+from transformers import PretrainedConfig
 
 from nemo_automodel.components.checkpoint.state_dict_adapter import StateDictAdapter
 from nemo_automodel.components.models.common import BackendConfig
@@ -54,7 +55,7 @@ class MiniMaxM2StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter)
 
     def __init__(
         self,
-        config: Any,
+        config: PretrainedConfig,
         moe_config: MoEConfig,
         backend: BackendConfig,
         dtype: torch.dtype = torch.float32,
@@ -74,7 +75,7 @@ class MiniMaxM2StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter)
         """MiniMax M2 exposes fused expert parameters under mlp in Transformers v5."""
         return ("mlp.experts.gate_up_proj", "mlp.experts.down_proj")
 
-    def _dequantize(self, state_dict: dict[str, Any]) -> dict[str, Any]:
+    def _dequantize(self, state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         scale_inv_keys = []
         for key, weight in state_dict.items():
             if key.endswith(".weight") and key + "_scale_inv" in state_dict:
@@ -105,11 +106,11 @@ class MiniMaxM2StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter)
 
     def to_hf(
         self,
-        state_dict: dict[str, Any],
+        state_dict: dict[str, torch.Tensor],
         exclude_key_regex: str | None = None,
         quantization: bool = False,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         hf_state_dict = {}
         for fqn, tensor in state_dict.items():
             converted_tensors = self.convert_single_tensor_to_hf(
@@ -126,10 +127,10 @@ class MiniMaxM2StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter)
 
     def from_hf(
         self,
-        hf_state_dict: dict[str, Any],
+        hf_state_dict: dict[str, torch.Tensor],
         device_mesh: Optional["DeviceMesh"] = None,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         """Convert HF checkpoint to native format in-place.
 
         Operates in-place on the input dict to avoid allocating a full copy,
@@ -148,7 +149,7 @@ class MiniMaxM2StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter)
                 hf_state_dict[new_key] = hf_state_dict.pop(key)
         return self._from_hf_w_merged_experts(hf_state_dict, device_mesh)
 
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: torch.Tensor, **kwargs) -> list[tuple[str, torch.Tensor]]:
         quantization = kwargs.get("quantization", False)
         exclude_key_regex = kwargs.get("exclude_key_regex", None)
 

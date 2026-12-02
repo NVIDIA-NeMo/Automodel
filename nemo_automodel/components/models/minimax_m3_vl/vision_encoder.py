@@ -24,12 +24,12 @@ Vision weights are stored unquantized (head_dim is not MXFP8-aligned), and the
 checkpoint keeps separate ``q/k/v/out_proj`` (no QKV fusion).
 """
 
-from typing import Any
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from transformers.activations import ACT2FN
+
+from nemo_automodel.components.models.minimax_m3_vl.config import MiniMaxM3VLVisionConfig
 
 
 def _rotate_half(x: torch.Tensor) -> torch.Tensor:
@@ -56,7 +56,7 @@ def _apply_vision_rope(q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin:
 class MiniMaxM3VisionEmbeddings(nn.Module):
     """Conv3d patch embedding over pre-patchified pixel values ([N, C*T*P*P])."""
 
-    def __init__(self, config: Any):
+    def __init__(self, config: MiniMaxM3VLVisionConfig):
         super().__init__()
         self.num_channels = config.num_channels
         self.patch_size = config.patch_size
@@ -80,7 +80,7 @@ class MiniMaxM3VisionEmbeddings(nn.Module):
 class MiniMaxM3VisionAttention(nn.Module):
     """Bidirectional multi-head attention with separate q/k/v/out projections + 3D RoPE."""
 
-    def __init__(self, config: Any):
+    def __init__(self, config: MiniMaxM3VLVisionConfig):
         super().__init__()
         self.num_heads = config.num_attention_heads
         self.head_dim = config.hidden_size // self.num_heads
@@ -106,7 +106,7 @@ class MiniMaxM3VisionAttention(nn.Module):
 class MiniMaxM3VisionEncoderLayer(nn.Module):
     """CLIP-style encoder block: pre-norm attention + pre-norm GELU MLP (fc1/fc2)."""
 
-    def __init__(self, config: Any):
+    def __init__(self, config: MiniMaxM3VLVisionConfig):
         super().__init__()
         self.layer_norm1 = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
         self.self_attn = MiniMaxM3VisionAttention(config)
@@ -126,7 +126,7 @@ class MiniMaxM3VisionEncoderLayer(nn.Module):
 class MiniMaxM3VisionTransformer(nn.Module):
     """Conv3d embeddings + pre_layrnorm + bidirectional CLIP encoder with 3D RoPE."""
 
-    def __init__(self, config: Any):
+    def __init__(self, config: MiniMaxM3VLVisionConfig):
         super().__init__()
         self.config = config
         self.spatial_merge_size = config.img_token_compression_config.get("spatial_merge_size", 2)
@@ -245,7 +245,7 @@ class MiniMaxM3VisionModel(nn.Module):
 
     def __init__(
         self,
-        config: Any,
+        config: MiniMaxM3VLVisionConfig,
         text_hidden_size: int,
         projector_hidden_size: int,
         *,

@@ -347,7 +347,7 @@ def _register_with_auto_image_processor() -> None:
 _register_with_auto_image_processor()
 
 
-def build_mimo_v2_processor(pretrained_model_name_or_path: str, **kwargs: Any) -> ProcessorMixin:
+def build_mimo_v2_processor(pretrained_model_name_or_path: str, **kwargs: Any) -> ProcessorMixin:  # noqa: ANN401
     """Build the MiMo-V2 chat processor with sglang-aligned image preprocessing.
 
     Loads the checkpoint's stock processor (tokenizer, chat template, video

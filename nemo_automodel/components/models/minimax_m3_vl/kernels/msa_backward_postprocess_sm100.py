@@ -152,7 +152,7 @@ class _MSAGradFinalizeSm100:
 
 
 @lru_cache(maxsize=None)
-def _compile(dq_dtype: torch.dtype, interleaved: bool) -> Any:
+def _compile(dq_dtype: torch.dtype, interleaved: bool) -> Any:  # noqa: ANN401
     """Compile the finalize once per dQ pool dtype and layout."""
     in_dtype = {torch.float16: cutlass.Float16, torch.bfloat16: cutlass.BFloat16}[dq_dtype]
     n_rows = cute.sym_int32(symbol="dq_rows")

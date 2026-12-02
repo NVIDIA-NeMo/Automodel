@@ -69,7 +69,7 @@ class MiniMaxM3CausalLMOutput:
     mtp_per_depth_logits: list[torch.Tensor] | None = None
 
 
-def build_moe_config(config: Any, dtype: torch.dtype) -> MoEConfig:
+def build_moe_config(config: MiniMaxM3VLTextConfig, dtype: torch.dtype) -> MoEConfig:
     """Build the routed-expert ``MoEConfig`` for the M3 backbone.
 
     Shared experts are handled in :class:`~...layers.Block` (SwiGLU-OAI), so
@@ -113,7 +113,7 @@ class MiniMaxM3TextModel(nn.Module):
 
     def __init__(
         self,
-        config: Any,
+        config: MiniMaxM3VLTextConfig,
         backend: BackendConfig,
         *,
         moe_config: MoEConfig | None = None,
@@ -186,7 +186,7 @@ class MiniMaxM3TextModel(nn.Module):
         num_mtp = int(getattr(config, "num_mtp_modules", 0) or 0)
         self.mtp = MiniMaxM3MTP(config, self.moe_config, backend, num_mtp) if num_mtp > 0 else None
 
-    def make_freqs_cis(self, position_ids: torch.Tensor, **attn_kwargs: Any) -> torch.Tensor:
+    def make_freqs_cis(self, position_ids: torch.Tensor, **attn_kwargs: Any) -> torch.Tensor:  # noqa: ANN401
         return position_ids_to_freqs_cis(
             self.rotary_emb,
             position_ids,
@@ -203,7 +203,7 @@ class MiniMaxM3TextModel(nn.Module):
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
         inputs_embeds: torch.Tensor | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor:
         """Map ids/positions/padding[B,S], embeds[B,S,H] and mask[B,S] or [B,1,S,S] to hidden[B,S,H]."""
         # Pipeline stages after the first receive the previous stage's hidden
@@ -287,7 +287,7 @@ class MiniMaxM3TextModel(nn.Module):
         position_ids: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> list[torch.Tensor]:
         """Per-depth MTP logits from the final hidden states (shares ``lm_head``)."""
         if position_ids is None:
@@ -319,7 +319,11 @@ class MiniMaxM3SparseForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMix
 
     @classmethod
     def from_config(
-        cls, config: Any, moe_config: MoEConfig | None = None, backend: BackendConfig | None = None, **kwargs
+        cls,
+        config: MiniMaxM3VLTextConfig,
+        moe_config: MoEConfig | None = None,
+        backend: BackendConfig | None = None,
+        **kwargs,
     ):
         return cls(config, moe_config, backend, **kwargs)
 
@@ -330,7 +334,7 @@ class MiniMaxM3SparseForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMix
 
     def __init__(
         self,
-        config: Any,
+        config: MiniMaxM3VLTextConfig,
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
         *,
@@ -375,7 +379,7 @@ class MiniMaxM3SparseForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMix
         position_ids: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor | MiniMaxM3CausalLMOutput:
         """Map ids/positions/padding[B,S] and mask[B,S] or [B,1,S,S] to logits[B,S,V] or MTP logits; MSA uses BSHD."""
         if attn_kwargs.get("qkv_format") == "thd":
@@ -483,7 +487,11 @@ class MiniMaxM3SparseForConditionalGeneration(HFCheckpointingMixin, nn.Module, M
 
     @classmethod
     def from_config(
-        cls, config: Any, moe_config: MoEConfig | None = None, backend: BackendConfig | None = None, **kwargs
+        cls,
+        config: MiniMaxM3VLConfig,
+        moe_config: MoEConfig | None = None,
+        backend: BackendConfig | None = None,
+        **kwargs,
     ):
         return cls(config, moe_config, backend, **kwargs)
 
@@ -494,7 +502,7 @@ class MiniMaxM3SparseForConditionalGeneration(HFCheckpointingMixin, nn.Module, M
 
     def __init__(
         self,
-        config: Any,
+        config: MiniMaxM3VLConfig,
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
         *,
@@ -744,10 +752,10 @@ class MiniMaxM3SparseForConditionalGeneration(HFCheckpointingMixin, nn.Module, M
 
     def prepare_model_inputs_for_cp(
         self,
-        batch: dict[str, Any],
+        batch: dict[str, Any],  # noqa: ANN401
         *,
         num_chunks: int = 1,
-    ) -> dict[str, Any]:
+    ) -> dict[str, ContextParallelSharder]:
         """Return a sharder-only CP backend; embed + splice + shard happen in forward.
 
         The returned :class:`ContextParallelSharder` round-robin-shards only the
@@ -783,7 +791,7 @@ class MiniMaxM3SparseForConditionalGeneration(HFCheckpointingMixin, nn.Module, M
         attention_mask: torch.Tensor | None = None,
         inputs_embeds: torch.Tensor | None = None,
         logits_to_keep: int | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor | MiniMaxM3CausalLMOutput | dict[str, torch.Tensor]:
         """Run one MiniMax-M3 VL microbatch, consuming staged PP media when present.
 

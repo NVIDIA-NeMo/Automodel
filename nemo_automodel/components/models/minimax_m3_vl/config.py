@@ -106,7 +106,7 @@ class MiniMaxM3QuantizationConfig(TypedDict, total=False):
     group_size: int
 
 
-def _json_safe_value(value: Any) -> Any:
+def _json_safe_value(value: Any) -> Any:  # noqa: ANN401
     """Convert config values that are valid in-memory but not JSON serializable."""
     if value.__class__.__module__ == "torch" and value.__class__.__name__ == "dtype":
         return str(value).removeprefix("torch.")
@@ -364,7 +364,7 @@ class MiniMaxM3DSparkReleasedConfig:
     markov_head_type: str
     ffn_hidden_size: int
     sliding_window: int
-    exported_config: dict[str, Any]
+    exported_config: dict[str, Any]  # noqa: ANN401
 
     @classmethod
     def from_target(cls, target_name_or_path: str) -> MiniMaxM3DSparkReleasedConfig | None:

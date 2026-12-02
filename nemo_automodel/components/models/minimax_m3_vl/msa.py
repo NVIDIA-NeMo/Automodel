@@ -55,7 +55,7 @@ _CROSS_ATTENTION_ARGUMENTS = ("encoder_hidden_states", "key_value_states")
 _WARMUP_MAX_DOCS = (16, 32, 64, 128, 256)
 
 
-def require_msa_support(attention: Any, backend: BackendConfig) -> None:
+def require_msa_support(attention: Any, backend: BackendConfig) -> None:  # noqa: ANN401
     """Reject, at construction, an attention layer or backend the MSA kernels are not built for.
 
     Args:
@@ -104,7 +104,7 @@ def require_msa_support(attention: Any, backend: BackendConfig) -> None:
         )
 
 
-def _reject_unsupported_runtime(attn_kwargs: Mapping[str, Any]) -> None:
+def _reject_unsupported_runtime(attn_kwargs: Mapping[str, Any]) -> None:  # noqa: ANN401
     """Reject cache/THD/window/cross-attention/capture; tensor kwargs are checked only for presence."""
     qkv_format = attn_kwargs.get("qkv_format", "bshd")
     if qkv_format != "bshd":
@@ -294,7 +294,7 @@ class MSAMicrobatch:
         packed_seq_ids: torch.Tensor | None,
         attention_mask: torch.Tensor | None,
         padding_mask: torch.Tensor | None,
-        attn_kwargs: Mapping[str, Any],
+        attn_kwargs: Mapping[str, Any],  # noqa: ANN401
         forced_blocks: tuple[int, int],
     ) -> "MSAMicrobatch":
         """Return this microbatch's state, building it once per batch tensor.
@@ -506,7 +506,7 @@ class _SelectionPlan:
     the second lets the planner pick a variant from an SM-count estimate.
     """
 
-    plan: Any
+    plan: Any  # noqa: ANN401
     score_shape: tuple[int, int, int]
     num_blocks: int
     candidate: torch.Tensor  # bool [tokens, blocks]: blocks of the query's own document at or before its own
@@ -644,7 +644,12 @@ class _SparseAttention(torch.autograd.Function):
 
     @staticmethod
     def forward(
-        ctx: Any, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, q2k: torch.Tensor, msa: MSAMicrobatch
+        ctx: Any,  # noqa: ANN401
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        q2k: torch.Tensor,
+        msa: MSAMicrobatch,
     ) -> torch.Tensor:
         """Run bf16 q[tokens, 64, 128], k/v[tokens, 4, 128], int32 q2k[4, tokens, 16] -> bf16 out[tokens, 64, 128]."""
         ctx.set_materialize_grads(False)
@@ -701,7 +706,7 @@ class _SparseAttention(torch.autograd.Function):
 
     @staticmethod
     @once_differentiable
-    def backward(ctx: Any, grad_out: torch.Tensor | None) -> tuple[Any, ...]:
+    def backward(ctx: Any, grad_out: torch.Tensor | None) -> tuple[torch.Tensor | None, ...]:  # noqa: ANN401
         """Map bf16 grad_out[tokens, 64, 128] to dq[tokens, 64, 128], dk/dv[tokens, 4, 128] and two None slots."""
         q, k, v, out, lse, row_ptr, q_indices, scheduler_metadata, work_count, positions, starts, cu_seqlens = (
             ctx.saved_tensors

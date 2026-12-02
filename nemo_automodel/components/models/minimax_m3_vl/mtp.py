@@ -32,6 +32,7 @@ import torch.nn as nn
 
 from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module
 from nemo_automodel.components.models.common.mtp.mtp import roll_tensor
+from nemo_automodel.components.models.minimax_m3_vl.config import MiniMaxM3VLTextConfig
 from nemo_automodel.components.models.minimax_m3_vl.layers import Block, MiniMaxM3RMSNorm
 from nemo_automodel.components.moe.layers import MoEConfig
 
@@ -45,7 +46,7 @@ class MiniMaxM3MTPBlock(nn.Module):
     indexer automatically.
     """
 
-    def __init__(self, config: Any, moe_config: MoEConfig, backend: BackendConfig):
+    def __init__(self, config: MiniMaxM3VLTextConfig, moe_config: MoEConfig, backend: BackendConfig):
         super().__init__()
         gemma = getattr(config, "use_gemma_norm", False)
         self.enorm = MiniMaxM3RMSNorm(
@@ -68,7 +69,7 @@ class MiniMaxM3MTPBlock(nn.Module):
         freqs_cis: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor:
         x = self.eh_proj(torch.cat([self.enorm(embed_input), self.hnorm(hidden_states)], dim=-1))
         x = self.transformer_layer(
@@ -87,7 +88,7 @@ class MiniMaxM3MTPBlock(nn.Module):
 class MiniMaxM3MTP(nn.Module):
     """Stack of MTP depths (M3 ships a single depth)."""
 
-    def __init__(self, config: Any, moe_config: MoEConfig, backend: BackendConfig, num_modules: int):
+    def __init__(self, config: MiniMaxM3VLTextConfig, moe_config: MoEConfig, backend: BackendConfig, num_modules: int):
         super().__init__()
         self.layers = nn.ModuleList([MiniMaxM3MTPBlock(config, moe_config, backend) for _ in range(num_modules)])
 
@@ -99,7 +100,7 @@ class MiniMaxM3MTP(nn.Module):
         embed_fn,
         lm_head: nn.Module,
         freqs_cis: torch.Tensor,
-        **block_kwargs: Any,
+        **block_kwargs: Any,  # noqa: ANN401
     ) -> list[torch.Tensor]:
         """Return per-depth next-token-+k logits using the shared ``lm_head``."""
         per_depth_logits: list[torch.Tensor] = []

@@ -573,7 +573,7 @@ class _MSATaskBuildSm100:
 
 
 @lru_cache(maxsize=1)
-def _compile() -> Any:
+def _compile() -> Any:  # noqa: ANN401
     """Compile the four-launch build once per process with dynamic work, row, edge, document and bin counts."""
     n_work = cute.sym_int32(symbol="work_capacity")
     n_rows = cute.sym_int32(symbol="rows_plus_one")

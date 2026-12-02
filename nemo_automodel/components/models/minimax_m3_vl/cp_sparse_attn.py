@@ -305,13 +305,13 @@ class MiniMaxM3CPSparseAttention(MiniMaxM3Attention):
     Dense layers (0-2) are untouched; they use the standard DTensor-SDPA CP path.
     """
 
-    _cp_mesh: Any
+    _cp_mesh: Any  # noqa: ANN401
 
-    def __init__(self, config: Any, backend: Any, *, is_sparse_attention_layer: bool = True):
+    def __init__(self, config: Any, backend: Any, *, is_sparse_attention_layer: bool = True):  # noqa: ANN401
         super().__init__(config, backend, is_sparse_attention_layer=is_sparse_attention_layer)
         self._cp_mesh = None
 
-    def setup_cp_attention(self, cp_mesh: Any) -> None:
+    def setup_cp_attention(self, cp_mesh: dist.DeviceMesh) -> None:
         """Install the CP submesh consumed by :meth:`_cp_forward` (model-owned CP).
 
         Called post-FSDP by the MoE parallelizer's ``apply_cp`` for each sparse
@@ -327,7 +327,7 @@ class MiniMaxM3CPSparseAttention(MiniMaxM3Attention):
         *,
         freqs_cis: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor:
         cp_mesh = self._cp_mesh
         if cp_mesh is None or cp_mesh.size() <= 1 or self.indexer is None:
@@ -475,7 +475,7 @@ class MiniMaxM3CPSparseAttention(MiniMaxM3Attention):
             replay[0].record(block_sel)
         return block_sel
 
-    def _cp_forward(self, x: torch.Tensor, *, freqs_cis: torch.Tensor, **attn_kwargs: Any) -> torch.Tensor:
+    def _cp_forward(self, x: torch.Tensor, *, freqs_cis: torch.Tensor, **attn_kwargs: Any) -> torch.Tensor:  # noqa: ANN401
         if x.dim() != 3:
             raise NotImplementedError("MiniMax M3 CP sparse attention supports bshd (3-D) input only.")
         bsz, t_local, _ = x.shape
