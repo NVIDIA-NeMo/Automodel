@@ -13,10 +13,11 @@
 # limitations under the License.
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 import torch
 import torch.nn as nn
+from transformers.cache_utils import Cache
 from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.models.qwen3_vl_moe.configuration_qwen3_vl_moe import Qwen3VLMoeConfig, Qwen3VLMoeTextConfig
 from transformers.models.qwen3_vl_moe.modeling_qwen3_vl_moe import (
@@ -52,7 +53,7 @@ from .state_dict_adapter import Qwen3VLMoeStateDictAdapter
 class Fp32SafeQwen3VLMoeTextRotaryEmbedding(Qwen3VLMoeTextRotaryEmbedding):
     """Ensure inv_freq stays in float32"""
 
-    def _apply(self, fn: Any, recurse: bool = True):
+    def _apply(self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True):
         fp32_buffers = {
             name: buf.detach().clone().to(torch.float32)
             for name, buf in self.named_buffers(recurse=False)
@@ -68,7 +69,7 @@ class Fp32SafeQwen3VLMoeTextRotaryEmbedding(Qwen3VLMoeTextRotaryEmbedding):
 class Fp32SafeQwen3VLMoeVisionRotaryEmbedding(Qwen3VLMoeVisionRotaryEmbedding):
     """Ensure the vision rotary inv_freq buffer remains float32."""
 
-    def _apply(self, fn: Any, recurse: bool = True):
+    def _apply(self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True):
         fp32_buffers = {
             name: buf.detach().clone().to(torch.float32)
             for name, buf in self.named_buffers(recurse=False)
@@ -92,7 +93,7 @@ class Qwen3VLMoeBlock(Block):
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor:
         if freqs_cis is None and position_embeddings is not None:
             cos, sin = position_embeddings
@@ -380,9 +381,9 @@ class Qwen3VLMoeTextModelBackend(nn.Module):
         visual_pos_masks: torch.Tensor | None = None,
         deepstack_visual_embeds: list[torch.Tensor] | None = None,
         padding_mask: torch.Tensor | None = None,
-        past_key_values: Any | None = None,
+        past_key_values: Cache | None = None,
         use_cache: bool | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> Qwen3VLMoeModelOutputWithPast:
         """Run the text decoder; packed (THD) input from the multimodal wrapper comes back batched.
 
@@ -629,7 +630,7 @@ class Qwen3VLMoeForConditionalGeneration(HFCheckpointingMixin, HFQwen3VLMoeForCo
         cache_position: torch.Tensor | None = None,
         logits_to_keep: int | torch.Tensor = 0,
         output_hidden_states: bool | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ):
         """Run text and media inputs while preserving their distinct leading axes.
 

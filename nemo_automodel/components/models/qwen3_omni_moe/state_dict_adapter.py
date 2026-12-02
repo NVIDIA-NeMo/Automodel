@@ -13,10 +13,12 @@
 # limitations under the License.
 
 import logging
-from typing import Any, Optional
+from typing import Optional
 
 import torch
+from torch import Tensor
 from torch.distributed.device_mesh import DeviceMesh
+from transformers import PretrainedConfig
 
 from nemo_automodel.components.checkpoint.state_dict_adapter import StateDictAdapter
 from nemo_automodel.components.models.common import BackendConfig
@@ -33,7 +35,7 @@ class Qwen3OmniMoeStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapt
 
     def __init__(
         self,
-        config: Any,
+        config: PretrainedConfig,
         moe_config: MoEConfig,
         backend: BackendConfig,
         dtype: torch.dtype = torch.float32,
@@ -46,8 +48,8 @@ class Qwen3OmniMoeStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapt
         self._uses_thinker_prefix = True
 
     def to_hf(
-        self, state_dict: dict[str, Any], exclude_key_regex: str | None = None, quantization: bool = False, **kwargs
-    ) -> dict[str, Any]:
+        self, state_dict: dict[str, Tensor], exclude_key_regex: str | None = None, quantization: bool = False, **kwargs
+    ) -> dict[str, Tensor]:
         hf_state_dict = self._to_hf_w_split_experts(state_dict, quantization=quantization, **kwargs)
         hf_state_dict = {
             self._export_peft_key(key, v4_compatible=kwargs.get("v4_compatible", False)): value
@@ -65,10 +67,10 @@ class Qwen3OmniMoeStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapt
 
     def from_hf(
         self,
-        hf_state_dict: dict[str, Any],
+        hf_state_dict: dict[str, Tensor],
         device_mesh: Optional["DeviceMesh"] = None,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Tensor]:
         # Detect the checkpoint's layout from its expert weight keys. PEFT
         # saves nest the thinker namespace inside the "base_model.model."
         # outer prefix, so check both positions, and consider every matching
@@ -181,7 +183,7 @@ class Qwen3OmniMoeStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapt
             return "base_model.model." + key.removeprefix("base_model.model.thinker.")
         return key.removeprefix("thinker.")
 
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: Tensor, **kwargs) -> list[tuple[str, Tensor]]:
         exclude_key_regex = kwargs.get("exclude_key_regex", None)
 
         converted = self._convert_single_merged_expert_to_hf_split_experts(fqn, tensor, **kwargs)

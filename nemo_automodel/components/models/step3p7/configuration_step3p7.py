@@ -17,7 +17,7 @@ from typing import Any, Sequence, Union
 from transformers.configuration_utils import PretrainedConfig
 
 
-def _json_safe_value(value: Any) -> Any:
+def _json_safe_value(value: Any) -> Any:  # noqa: ANN401
     """Convert config values that are valid in-memory but not JSON serializable."""
     if value.__class__.__module__ == "torch" and value.__class__.__name__ == "dtype":
         return str(value).removeprefix("torch.")
@@ -96,7 +96,7 @@ class Step3p7TextConfig(PretrainedConfig):
         moe_num_experts: int = 288,
         moe_top_k: int = 8,
         rope_theta: float = 10000,
-        rope_scaling: dict[str, Any] | None = None,
+        rope_scaling: dict[str, Any] | None = None,  # noqa: ANN401
         max_position_embeddings: int = 128000,
         share_expert_dims: int = 1280,
         share_expert_dim: int | None = None,
@@ -111,7 +111,7 @@ class Step3p7TextConfig(PretrainedConfig):
         moe_router_activation: str = "softmax",
         moe_router_scaling_factor: float = 1.0,
         need_fp32_gate: bool = False,
-        attention_other_setting: dict[str, Any] | None = None,
+        attention_other_setting: dict[str, Any] | None = None,  # noqa: ANN401
         swiglu_limits: list[float | None] | None = None,
         swiglu_limits_shared: list[float | None] | None = None,
         use_rope_layers: list[bool] | None = None,
@@ -252,9 +252,9 @@ class Step3p7TextConfig(PretrainedConfig):
 
 
 def _normalize_per_layer_values(
-    values: Sequence[Any] | None,
+    values: Sequence[str | float | None] | None,
     num_hidden_layers: int,
-) -> list[Any] | None:
+) -> list[Any] | None:  # noqa: ANN401
     if values is None:
         return None
     normalized = list(values)
@@ -268,11 +268,11 @@ def _normalize_per_layer_values(
 
 
 def _slice_mtp_per_layer_values(
-    values: Sequence[Any] | None,
+    values: Sequence[str | float | None] | None,
     num_hidden_layers: int,
     num_nextn_predict_layers: int,
-    default: Any,
-) -> list[Any]:
+    default: str | float | None,
+) -> list[str | float | None]:
     if num_nextn_predict_layers <= 0:
         return []
     if values is None:

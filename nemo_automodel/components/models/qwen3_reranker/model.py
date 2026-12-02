@@ -103,7 +103,7 @@ class Qwen3RerankerConfig(Qwen3Config):
         self,
         yes_token_id: int | None = None,
         no_token_id: int | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> None:
         self.yes_token_id = yes_token_id
         self.no_token_id = no_token_id
@@ -254,7 +254,10 @@ class Qwen3RerankerForCausalReranking(Qwen3ForCausalLM):
 
     @classmethod
     def from_pretrained(
-        cls, pretrained_model_name_or_path: str | PathLike[str] | None, *args: Any, **kwargs: Any
+        cls,
+        pretrained_model_name_or_path: str | PathLike[str] | None,
+        *args: Any,  # noqa: ANN401
+        **kwargs: Any,  # noqa: ANN401
     ) -> "Qwen3RerankerForCausalReranking":
         """Load weights and resolve the "yes"/"no" token ids if not already set.
 
@@ -338,7 +341,7 @@ class Qwen3RerankerForCausalReranking(Qwen3ForCausalLM):
         position_ids: torch.LongTensor | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         labels: torch.LongTensor | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> SequenceClassifierOutputWithPast:
         """Score each query-document pair at its last attended token.
 

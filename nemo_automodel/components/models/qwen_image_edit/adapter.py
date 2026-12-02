@@ -106,7 +106,7 @@ class QwenImageEditAdapter(ModelAdapter):
 
     @staticmethod
     def _validate_context_latents(
-        context_latents: Any,
+        context_latents: Any,  # noqa: ANN401
         *,
         batch_size: int,
         channels: int,
@@ -147,7 +147,7 @@ class QwenImageEditAdapter(ModelAdapter):
             validated.append(latent)
         return validated
 
-    def prepare_inputs(self, context: FlowMatchingContext) -> dict[str, Any]:
+    def prepare_inputs(self, context: FlowMatchingContext) -> dict[str, Any]:  # noqa: ANN401
         """Build Qwen edit conditioning from a cached flow-matching batch.
 
         Args:
@@ -229,7 +229,7 @@ class QwenImageEditAdapter(ModelAdapter):
             "_target_latent_shape": (channels, target_height, target_width),
         }
 
-    def forward(self, model: nn.Module, inputs: dict[str, Any]) -> torch.Tensor:
+    def forward(self, model: nn.Module, inputs: dict[str, Any]) -> torch.Tensor:  # noqa: ANN401
         """Run the upstream transformer and return only target predictions.
 
         Args:

@@ -16,7 +16,9 @@ import logging
 from typing import Any, Optional
 
 import torch
+from torch import Tensor
 from torch.distributed.device_mesh import DeviceMesh
+from transformers.models.qwen3_next.configuration_qwen3_next import Qwen3NextConfig
 
 from nemo_automodel.components.checkpoint.state_dict_adapter import StateDictAdapter
 from nemo_automodel.components.models.common import BackendConfig
@@ -59,7 +61,7 @@ class Qwen3NextStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter)
 
     def __init__(
         self,
-        config: Any,
+        config: Qwen3NextConfig,
         moe_config: MoEConfig,
         backend: BackendConfig,
         dtype: torch.dtype = torch.float32,
@@ -78,7 +80,7 @@ class Qwen3NextStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter)
         # Reverse mapping for to_hf conversion
         self.internal_to_hf_map = {v: k for k, v in self.hf_to_internal_map.items()}
 
-    def _apply_key_mapping(self, state_dict: dict[str, Any], mapping: dict[str, str]) -> dict[str, Any]:
+    def _apply_key_mapping(self, state_dict: dict[str, Tensor], mapping: dict[str, str]) -> dict[str, Tensor]:
         """Apply key substring mappings to state dict keys.
 
         Args:
@@ -99,8 +101,8 @@ class Qwen3NextStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter)
         return new_state_dict
 
     def to_hf(
-        self, state_dict: dict[str, Any], exclude_key_regex: str | None = None, quantization: bool = False, **kwargs
-    ) -> dict[str, Any]:
+        self, state_dict: dict[str, Tensor], exclude_key_regex: str | None = None, quantization: bool = False, **kwargs
+    ) -> dict[str, Tensor]:
         hf_state_dict = {}
         for fqn, tensor in state_dict.items():
             converted_tensors = self.convert_single_tensor_to_hf(
@@ -113,10 +115,10 @@ class Qwen3NextStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter)
 
     def from_hf(
         self,
-        hf_state_dict: dict[str, Any],
+        hf_state_dict: dict[str, Any],  # noqa: ANN401
         device_mesh: Optional["DeviceMesh"] = None,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Tensor]:
         # Detect whether HF checkpoints use the "model." prefix
         for key in hf_state_dict.keys():
             if ".mlp.experts." in key and key.endswith(".weight"):
@@ -134,7 +136,7 @@ class Qwen3NextStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter)
         # Then convert routed experts from split to grouped format
         return self._from_hf_w_merged_experts(hf_state_dict, device_mesh)
 
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: Tensor, **kwargs) -> list[tuple[str, Any]]:  # noqa: ANN401
         """Convert a single tensor from native format to HuggingFace format.
 
         Args:
@@ -174,6 +176,6 @@ class Qwen3NextStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter)
 
         return mapped_result
 
-    def forced_hf_dtype_mapping(self, state_dict: dict[str, Any]) -> dict[str, str]:
+    def forced_hf_dtype_mapping(self, state_dict: dict[str, Any]) -> dict[str, str]:  # noqa: ANN401
         """Return HF export dtype overrides for intrinsically-fp32 GDN tensors."""
         return forced_gated_delta_net_fp32_dtype_mapping(state_dict)

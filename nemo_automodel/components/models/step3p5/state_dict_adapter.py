@@ -42,6 +42,7 @@ from typing import Any, Optional
 
 import torch
 from torch.distributed.device_mesh import DeviceMesh
+from transformers import PretrainedConfig
 
 from nemo_automodel.components.checkpoint.state_dict_adapter import StateDictAdapter
 from nemo_automodel.components.models.common import BackendConfig
@@ -129,7 +130,7 @@ class Step3p5StateDictAdapter(StateDictAdapter):
 
     def __init__(
         self,
-        config: Any,
+        config: PretrainedConfig,
         moe_config: MoEConfig,
         backend: BackendConfig,
         dtype: torch.dtype = torch.float32,
@@ -147,11 +148,11 @@ class Step3p5StateDictAdapter(StateDictAdapter):
 
     def to_hf(
         self,
-        state_dict: dict[str, Any],
+        state_dict: dict[str, torch.Tensor],
         exclude_key_regex: str | None = None,
         quantization: bool = False,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         """Convert from native model state dict to HuggingFace format."""
         hf_state_dict = {}
 
@@ -166,10 +167,10 @@ class Step3p5StateDictAdapter(StateDictAdapter):
 
     def from_hf(
         self,
-        hf_state_dict: dict[str, Any],
+        hf_state_dict: dict[str, Any],  # noqa: ANN401
         device_mesh: Optional["DeviceMesh"] = None,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         """Convert HF checkpoint to native format.
 
         Handles Step3p5's grouped MoELinear format:
@@ -195,7 +196,7 @@ class Step3p5StateDictAdapter(StateDictAdapter):
             start_expert, end_expert = 0, n_experts
             rank = None
 
-        state_dict: dict[str, Any] = {}
+        state_dict: dict[str, torch.Tensor] = {}
         # Track gate_proj and up_proj tensors to merge them
         pending_gate_up: dict[str, dict[str, torch.Tensor]] = {}
 
@@ -315,9 +316,9 @@ class Step3p5StateDictAdapter(StateDictAdapter):
     def convert_single_tensor_to_hf(
         self,
         fqn: str,
-        tensor: Any,
+        tensor: torch.Tensor,
         **kwargs,
-    ) -> list[tuple[str, Any]]:
+    ) -> list[tuple[str, torch.Tensor]]:
         """Convert a single tensor from native format to HuggingFace format.
 
         Args:

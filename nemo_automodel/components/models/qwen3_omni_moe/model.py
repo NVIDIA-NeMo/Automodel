@@ -25,7 +25,7 @@ https://github.com/huggingface/transformers/blob/6d195c6262a0ac2ef44f7b9a3086175
 """
 
 from dataclasses import dataclass
-from typing import Any, Union
+from typing import Any, Callable, Union
 
 import torch
 import torch.nn as nn
@@ -71,7 +71,7 @@ from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 class Qwen3OmniMoeThinkerTextRotaryEmbedding(HFQwen3OmniMoeThinkerTextRotaryEmbedding):
     """Ensure HF rotary frequency buffers stay fp32 across module-wide casts."""
 
-    def _apply(self, fn: Any, recurse: bool = True):
+    def _apply(self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True):
         fp32_buffers = {
             name: buf.detach().clone().to(torch.float32)
             for name, buf in self.named_buffers(recurse=False)
@@ -157,7 +157,7 @@ class Qwen3OmniMoeThinkerTextModel(
         # args for deepstack
         visual_pos_masks: torch.Tensor | None = None,
         deepstack_visual_embeds: list[torch.Tensor] | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor:
         r"""Run the thinker text decoder; packed (THD) input comes back batched.
 
@@ -558,7 +558,7 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         video_second_per_grid: torch.Tensor | None = None,
         logits_to_keep: Union[int, torch.Tensor] = 0,
         output_hidden_states: bool | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor | dict | CausalLMOutputWithPast:
         """Forward pass with multimodal fusion.
 
@@ -763,7 +763,7 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
 
         # 5. Optionally compute loss/aux outputs
         if labels is not None or output_router_logits:
-            output: dict[str, Any] = {"logits": logits}
+            output: dict[str, torch.Tensor] = {"logits": logits}
 
             aux_loss = None
             if labels is not None:

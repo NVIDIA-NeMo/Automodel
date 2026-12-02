@@ -153,7 +153,7 @@ class Qwen3ContextAwareRerankerCollator(DataCollatorWithPadding):
     def __init__(
         self,
         rerank_max_length: int,
-        *args: Any,
+        *args: Any,  # noqa: ANN401
         instructions: dict[str | tuple[str, ...] | frozenset[str], str] | None = None,
         system_message: str | None = None,
         reasoning_drop_prob: float = 0.5,
@@ -165,7 +165,7 @@ class Qwen3ContextAwareRerankerCollator(DataCollatorWithPadding):
         passage_max_length: int | None = None,
         prefix_template: str | None = None,
         suffix_template: str | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> None:
         """
         Args:
@@ -370,7 +370,7 @@ class Qwen3ContextAwareRerankerCollator(DataCollatorWithPadding):
             return text
         return self.tokenizer.decode(ids[:limit])
 
-    def __call__(self, features: list[dict[str, Any]]) -> "BatchEncoding":
+    def __call__(self, features: list[dict[str, Any]]) -> "BatchEncoding":  # noqa: ANN401
         """Tokenize flattened query-document rows into a padded batch.
 
         Args:

@@ -144,7 +144,7 @@ class Qwen3NextFp32GatedDeltaNet(Qwen3NextGatedDeltaNet):
     def forward(  # pragma: no cover - verbatim HF GDN forward; needs CUDA conv1d/FLA kernels (GPU/functional only)
         self,
         hidden_states: torch.Tensor,
-        cache_params: Any | None = None,
+        cache_params: Any | None = None,  # noqa: ANN401
         attention_mask: torch.Tensor | None = None,
     ):
         # Mirrors transformers ``Qwen3NextGatedDeltaNet.forward`` with the gate routed
@@ -328,7 +328,7 @@ class Qwen3NextAttention(nn.Module):
         *,
         freqs_cis: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor:
         if len(x.shape) == 2:
             qkv_format = "thd"

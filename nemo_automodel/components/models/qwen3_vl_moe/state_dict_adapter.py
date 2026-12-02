@@ -16,6 +16,7 @@ import re
 from typing import Any, Optional
 
 import torch
+from torch import Tensor
 from torch.distributed.device_mesh import DeviceMesh
 
 from nemo_automodel.components.checkpoint.state_dict_adapter import StateDictAdapter
@@ -46,7 +47,7 @@ class Qwen3VLMoeStateDictAdapter(StateDictAdapter):
 
     def __init__(
         self,
-        config: Any,
+        config: Any,  # noqa: ANN401
         moe_config: MoEConfig,
         backend: BackendConfig,
         dtype: torch.dtype = torch.float32,
@@ -58,8 +59,8 @@ class Qwen3VLMoeStateDictAdapter(StateDictAdapter):
         self._uses_model_prefix = True
 
     def to_hf(
-        self, state_dict: dict[str, Any], exclude_key_regex: str | None = None, quantization: bool = False, **kwargs
-    ) -> dict[str, Any]:
+        self, state_dict: dict[str, Tensor], exclude_key_regex: str | None = None, quantization: bool = False, **kwargs
+    ) -> dict[str, Tensor]:
         """Rename native keys to HF keys. Tensors passed through as-is (no comms)."""
         hf_state_dict = {}
         for fqn, tensor in state_dict.items():
@@ -69,10 +70,10 @@ class Qwen3VLMoeStateDictAdapter(StateDictAdapter):
 
     def from_hf(
         self,
-        hf_state_dict: dict[str, Any],
+        hf_state_dict: dict[str, Tensor],
         device_mesh: Optional["DeviceMesh"] = None,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Tensor]:
         """Rename HF keys to native keys.
 
         DTensors (DCP path): just rename, no tensor ops.
@@ -99,7 +100,7 @@ class Qwen3VLMoeStateDictAdapter(StateDictAdapter):
                     ep_shard_rank = ep_shard_sub.get_local_rank()
                     ep_shard_size = ep_shard_sub.size()
 
-        state_dict: dict[str, Any] = {}
+        state_dict: dict[str, Tensor] = {}
         for key, value in hf_state_dict.items():
             match = re.match(
                 r"(?:model\.)?language_model\.layers\.(\d+)\.mlp\.experts\.(gate_up_proj|down_proj)$",
@@ -136,7 +137,7 @@ class Qwen3VLMoeStateDictAdapter(StateDictAdapter):
 
         return state_dict
 
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: Tensor, **kwargs) -> list[tuple[str, Tensor]]:
         """Rename a single native key to HF format. Tensor passed through as-is."""
         exclude_key_regex = kwargs.get("exclude_key_regex")
 
