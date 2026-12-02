@@ -24,8 +24,7 @@ finite, and a loss confined to gated-off tokens must leave every adapter
 gradient exactly zero.
 """
 
-import os
-import socket
+from pathlib import Path
 
 import pytest
 import torch
@@ -48,12 +47,6 @@ _WORLD_SIZE = 2
 _LOCAL_BATCH = 2
 _SEQ = 16
 _VOCAB = 128
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
 
 
 def _build_model(device: torch.device) -> Qwen3ForCausalLM:
@@ -107,9 +100,8 @@ def _lora_grads(model: torch.nn.Module) -> dict[str, torch.Tensor]:
     return grads
 
 
-def _run_rank(rank: int, port: int, activation_checkpointing: bool, bf16: bool) -> None:
-    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
-    dist.init_process_group("nccl", rank=rank, world_size=_WORLD_SIZE)
+def _run_rank(rank: int, rendezvous: str, activation_checkpointing: bool, bf16: bool) -> None:
+    dist.init_process_group("nccl", init_method=f"file://{rendezvous}", rank=rank, world_size=_WORLD_SIZE)
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
     try:
@@ -181,5 +173,9 @@ def _run_rank(rank: int, port: int, activation_checkpointing: bool, bf16: bool) 
     [(False, False), (True, False), (False, True)],
     ids=["fp32", "fp32-activation-checkpointing", "bf16-mixed-precision"],
 )
-def test_lora_token_gate_fsdp2_matches_single_process_reference(activation_checkpointing: bool, bf16: bool) -> None:
-    mp.spawn(_run_rank, args=(_free_port(), activation_checkpointing, bf16), nprocs=_WORLD_SIZE, join=True)
+def test_lora_token_gate_fsdp2_matches_single_process_reference(
+    tmp_path: Path, activation_checkpointing: bool, bf16: bool
+) -> None:
+    mp.spawn(
+        _run_rank, args=(str(tmp_path / "rendezvous"), activation_checkpointing, bf16), nprocs=_WORLD_SIZE, join=True
+    )

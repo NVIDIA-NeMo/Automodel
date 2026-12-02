@@ -980,19 +980,19 @@ class TestIDLMLoss:
         assert torch.isclose(out.total_loss, summed / global_denom, atol=1e-5)
 
 
-def _init_single_process_group():
+def _init_single_process_group(rendezvous):
     """Trivial single-process gloo group for DTensor tests (mirrors test_kd_loss)."""
     if not torch.distributed.is_available():
         return None
     if not torch.distributed.is_initialized():
-        torch.distributed.init_process_group(backend="gloo", init_method="tcp://127.0.0.1:29507", rank=0, world_size=1)
+        torch.distributed.init_process_group(backend="gloo", init_method=f"file://{rendezvous}", rank=0, world_size=1)
     return torch.distributed.group.WORLD
 
 
 @pytest.fixture(scope="module")
-def trivial_pg():
+def trivial_pg(tmp_path_factory):
     process_group_already_initialized = torch.distributed.is_initialized()
-    pg = _init_single_process_group()
+    pg = _init_single_process_group(str(tmp_path_factory.mktemp("trivial_pg") / "rendezvous"))
     if pg is None:
         pytest.skip("torch.distributed not available")
     try:

@@ -605,3 +605,32 @@ def test_spec_generate_rejects_invalid_sampling_parameters():
     target = _ConstantTarget(cfg, forced_token_id=3)
     with pytest.raises(ValueError, match="sampling parameters"):
         draft.spec_generate(target, torch.tensor([[1, 2]]), 4, stop_token_ids=None, temperature=1.0, top_p=1.5)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("seed", [42, 43])
+def test_spec_generate_matches_real_verifier_after_rejections(seed: int) -> None:
+    """Rejected draft tokens must leave no state in the verifier's live KV cache."""
+    from transformers import Qwen3ForCausalLM
+
+    torch.manual_seed(seed)
+    config = _draft_cfg()
+    target_config = Qwen3Config(
+        vocab_size=VOCAB,
+        hidden_size=HIDDEN,
+        intermediate_size=64,
+        num_hidden_layers=NUM_TARGET_LAYERS,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        max_position_embeddings=64,
+        tie_word_embeddings=False,
+    )
+    target_config._attn_implementation = "sdpa"
+    target = Qwen3ForCausalLM(target_config).eval()
+    draft = Qwen3DFlash2DraftModel(config).eval()
+    prompt = torch.tensor([[1, 2, 3]])
+    with torch.no_grad():
+        expected = target.generate(prompt, max_new_tokens=12, do_sample=False)
+        actual = draft.spec_generate(target, prompt, 12, stop_token_ids=None, temperature=0.0)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
