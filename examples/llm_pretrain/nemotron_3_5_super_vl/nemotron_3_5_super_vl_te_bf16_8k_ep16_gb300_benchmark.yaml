@@ -70,6 +70,8 @@
 #     -m nemo_automodel.cli.app \
 #     examples/llm_pretrain/nemotron_3_5_super_vl/nemotron_3_5_super_vl_te_bf16_8k_ep16_gb300_benchmark.yaml \
 #     --benchmark --step_scheduler.max_steps 26
+# The run ends with a "benchmark summary" line: the averages over the 20 steps after
+# ci.perf_testing.warmup_steps.
 # The measured runs also passed --numa-binding=node to torchrun and set OMP_NUM_THREADS=8 in every rank; the
 # effect of either was not measured.
 
@@ -193,3 +195,4 @@ ci:
   perf_testing:
     schedule: disabled
     fake_balanced_gate: true
+    warmup_steps: 6
