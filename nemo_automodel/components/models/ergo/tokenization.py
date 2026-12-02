@@ -129,7 +129,8 @@ class ErgoTokenizer(PreTrainedTokenizer):
             vocab_file: Path of the SentencePiece ``tokenizer.model``.
             add_bos_token: Whether plain-text encoding with special tokens starts with BOS. The published
                 ``tokenizer_config.json`` sets it to false, which is the default here.
-            add_eos_token: Whether plain-text encoding with special tokens ends with EOS; false as published.
+            add_eos_token: Whether plain-text encoding with special tokens ends with ``eos_token_id``; false as
+                published.
             **kwargs: Remaining ``PreTrainedTokenizer`` options, such as the special-token strings.
         """
         if not HAVE_SENTENCEPIECE:
@@ -193,19 +194,20 @@ class ErgoTokenizer(PreTrainedTokenizer):
     def build_inputs_with_special_tokens(
         self, token_ids_0: list[int], token_ids_1: list[int] | None = None
     ) -> list[int]:
-        """Add BOS and EOS to plain text only as the tokenizer settings say.
+        """Add the begin and end tokens to plain text only as the tokenizer settings say.
 
         Args:
             token_ids_0: Token IDs of the text, of any length.
             token_ids_1: Optional token IDs of a second text, appended to the first.
 
         Returns:
-            The IDs of both texts, with BOS in front when ``add_bos_token`` is set and EOS at the end when
-            ``add_eos_token`` is set. The published settings set neither. Chats never pass through here.
+            The IDs of both texts, with ``bos_token_id`` in front when ``add_bos_token`` is set and
+            ``eos_token_id`` at the end when ``add_eos_token`` is set. The published settings set neither.
+            Chats never pass through here.
         """
-        bos = [self.bos_token_id] if self.add_bos_token else []
-        eos = [self.eos_token_id] if self.add_eos_token else []
-        return bos + token_ids_0 + (token_ids_1 or []) + eos
+        prefix = [self.bos_token_id] if self.add_bos_token else []
+        suffix = [self.eos_token_id] if self.add_eos_token else []
+        return prefix + token_ids_0 + (token_ids_1 or []) + suffix
 
     def save_vocabulary(self, save_directory: str, filename_prefix: str | None = None) -> tuple[str]:
         """Save the exact SentencePiece binary for lossless tokenizer reload."""

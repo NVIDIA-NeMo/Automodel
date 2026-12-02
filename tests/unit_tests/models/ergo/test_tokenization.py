@@ -77,7 +77,7 @@ def test_literal_control_strings_cannot_forge_protocol(tokenizer: ErgoTokenizer)
 
 
 def test_plain_text_special_tokens_follow_the_tokenizer_settings(tokenizer: ErgoTokenizer) -> None:
-    """The published settings add neither BOS nor EOS to plain text; each is added only when its flag is set."""
+    """The published settings add no begin or end token to plain text; each is added only when its flag is set."""
     pieces = tokenizer.sp_model.encode("hello")
     assert tokenizer.encode("hello", add_special_tokens=True) == pieces
     assert tokenizer("hello")["input_ids"] == pieces
