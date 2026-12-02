@@ -18,6 +18,8 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
+from transformers.cache_utils import Cache
+from transformers.modeling_outputs import BaseModelOutputWithPooling
 from transformers.models.gemma4_unified.configuration_gemma4_unified import Gemma4UnifiedConfig
 from transformers.models.gemma4_unified.modeling_gemma4_unified import (
     Gemma4UnifiedCausalLMOutputWithPast,
@@ -112,14 +114,14 @@ class Gemma4UnifiedForConditionalGeneration(
         position_ids: torch.Tensor | None = None,
         image_position_ids: torch.Tensor | None = None,
         video_position_ids: torch.Tensor | None = None,
-        past_key_values: Any = None,
+        past_key_values: Cache | None = None,
         mm_token_type_ids: torch.Tensor | None = None,
         inputs_embeds: torch.Tensor | None = None,
         labels: torch.Tensor | None = None,
         use_cache: bool | None = None,
         logits_to_keep: int | torch.Tensor = 0,
-        mm_encoder_outputs: dict[str, Any] | None = None,
-        **kwargs: Any,
+        mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
+        **kwargs: Any,  # noqa: ANN401
     ) -> Gemma4UnifiedCausalLMOutputWithPast:
         """Hugging Face's forward, or the context-parallel forward once CP is set up.
 

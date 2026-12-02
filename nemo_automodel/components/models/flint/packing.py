@@ -37,10 +37,10 @@ if TYPE_CHECKING:
 
 def _prepare_inputs_for_cp(
     model: FlintForCausalLM,
-    batch: dict[str, Any],
+    batch: dict[str, Any],  # noqa: ANN401
     *,
     num_chunks: int,
-) -> dict[str, Any]:
+) -> dict[str, Any]:  # noqa: ANN401
     """Choose a shared text sharder while preserving PP's global-id boundary.
 
     Args:
@@ -63,7 +63,7 @@ def _prepare_inputs_for_cp(
         if model.cp_mesh is not None and model.cp_mesh.size() > 1:
             raise ValueError("Flint context parallelism requires Transformer Engine learned-sink attention")
     if batch.get("qkv_format") != "thd":
-        prepared: dict[str, Any] = {
+        prepared: dict[str, ContextParallelSharder | torch.Tensor] = {
             "cp_sharder": ContextParallelSharder(
                 shard_batch=shard_batch_aux_only,
                 local_token_global_indices=round_robin_local_indices,
@@ -89,11 +89,11 @@ def _prepare_inputs_for_cp(
     def shard_thd(
         cp_mesh: DeviceMesh | None,
         tp_mesh: DeviceMesh | None,
-        local_batch: dict[str, Any],
+        local_batch: dict[str, Any],  # noqa: ANN401
         *,
         loss_mask: torch.Tensor | None = None,
         padding_token_id: int = 0,
-    ) -> tuple[Any, dict[str, Any], ShardLayout | None]:
+    ) -> tuple[type[contextlib.nullcontext], dict[str, Any], ShardLayout | None]:  # noqa: ANN401
         """Use shared TE partitioning and retain each PP chunk's global indices.
 
         Args:

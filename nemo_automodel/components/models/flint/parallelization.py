@@ -45,7 +45,7 @@ class FlintModelParallelizer(ModelParallelizer):
 
     _customizes_moe_fsdp = True
 
-    def _apply(self, model: nn.Module, device_mesh: DeviceMesh, **kwargs: Any) -> nn.Module:
+    def _apply(self, model: nn.Module, device_mesh: DeviceMesh, **kwargs: Any) -> nn.Module:  # noqa: ANN401
         """Apply inherited FSDP policies and retain this stage's CP token mesh.
 
         Args:

@@ -54,7 +54,7 @@ from nemo_automodel.components.utils.model_utils import squeeze_input_for_thd
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
 
-def _config_dtype(config: Any) -> torch.dtype:
+def _config_dtype(config: Ernie4_5Config | Ernie4_5_MoeConfig) -> torch.dtype:
     return get_dtype(getattr(config, "torch_dtype", getattr(config, "dtype", None)), torch.bfloat16)
 
 
@@ -110,7 +110,7 @@ class Ernie4_5Attention(nn.Module):
         *,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor:
         if len(x.shape) == 2:
             qkv_format = "thd"
@@ -184,7 +184,7 @@ class Ernie4_5Block(nn.Module):
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor:
         del padding_mask
         attn_out = self.self_attn(
@@ -240,7 +240,7 @@ class Ernie4_5MoeBlock(nn.Module):
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor:
         if attention_mask is not None and padding_mask is None:
             padding_mask = attention_mask.bool().logical_not()
@@ -291,7 +291,7 @@ class Ernie4_5Model(nn.Module):
         position_ids: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor:
         """Run the decoder layers on padded or packed (THD) input.
 
@@ -421,7 +421,7 @@ class Ernie4_5_MoeModel(nn.Module):
         position_ids: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor:
         """Run the decoder layers on padded or packed (THD) input.
 
@@ -551,7 +551,7 @@ class Ernie4_5ForCausalLM(HFCheckpointingMixin, nn.Module):
         padding_mask: torch.Tensor | None = None,
         logits_to_keep: Union[int, torch.Tensor] = 0,
         output_hidden_states: bool | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> CausalLMOutputWithPast:
         """Run the decoder and project the kept positions to vocabulary logits.
 
@@ -711,7 +711,7 @@ class Ernie4_5_MoeForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin)
         padding_mask: torch.Tensor | None = None,
         logits_to_keep: Union[int, torch.Tensor] = 0,
         output_hidden_states: bool | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> CausalLMOutputWithPast:
         """Run the decoder and project the kept positions to vocabulary logits.
 

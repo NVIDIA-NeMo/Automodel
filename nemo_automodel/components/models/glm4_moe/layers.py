@@ -104,7 +104,7 @@ class Glm4MoeAttention(nn.Module):
         *,
         freqs_cis: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor:
         if len(x.shape) == 2:
             qkv_format = "thd"

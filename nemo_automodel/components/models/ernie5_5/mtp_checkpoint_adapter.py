@@ -87,7 +87,7 @@ class Ernie5_5MTPCheckpointAdapter(Ernie5_5MTPStateDictAdapter):
         self._failed = False
         self._ended_destinations: list[weakref.ReferenceType[torch.Tensor]] = []
 
-    def __deepcopy__(self, memo: dict[int, Any]) -> Ernie5_5MTPCheckpointAdapter:
+    def __deepcopy__(self, memo: dict[int, Any]) -> Ernie5_5MTPCheckpointAdapter:  # noqa: ANN401
         """Copy the adapter without sharing a live session with a copied model.
 
         Args:

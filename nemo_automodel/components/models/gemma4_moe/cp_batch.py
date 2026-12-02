@@ -31,8 +31,6 @@ it returns under the ``"cp_sharder"`` batch key, which the CP dispatch invokes i
 place of the default load-balanced ``context_parallel`` path.
 """
 
-from typing import Any
-
 import torch
 
 from nemo_automodel.components.distributed.context_parallel.sharder import (
@@ -83,7 +81,7 @@ def make_contiguous_aux_only_shard_cp_batch_and_ctx(
     loss_mask=None,
     padding_token_id: int = 0,
     extra_seq_keys: dict[str, int] | None = None,
-    extra_pad_values: dict[str, Any] | None = None,
+    extra_pad_values: dict[str, int] | None = None,
 ):
     """Aux-only contiguous CP shard for Gemma4's sunk (in-forward) pre-embed.
 

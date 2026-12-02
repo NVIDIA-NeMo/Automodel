@@ -406,7 +406,7 @@ class Gemma4MoEDecoderLayer(nn.Module):
         cache_position: torch.LongTensor | None = None,
         mm_token_type_ids: torch.Tensor | None = None,
         shared_kv_states: dict[str, tuple[torch.Tensor, torch.Tensor]] | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor:
         # --- Attention ---
         residual = x
@@ -782,7 +782,7 @@ class Gemma4MoETextModelBackend(nn.Module):
         past_key_values=None,
         use_cache: bool | None = None,
         cp_enabled: bool = False,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> BaseModelOutputWithPast:
         if past_key_values is not None or use_cache:
             raise NotImplementedError("KV cache not supported for the Gemma4 MoE backend.")
@@ -979,10 +979,10 @@ class Gemma4ContextParallelMixin:
 
     def prepare_model_inputs_for_cp(
         self,
-        batch: dict[str, Any],
+        batch: dict[str, Any],  # noqa: ANN401
         *,
         num_chunks: int = 1,
-    ) -> dict[str, Any]:
+    ) -> dict[str, ContextParallelSharder]:
         """Return a sharder-only CP backend; embed + splice + slice happen in forward.
 
         Sunk (Megatron-style per-microbatch) CP: the returned
@@ -1333,7 +1333,7 @@ class Gemma4ForConditionalGeneration(
         mm_token_type_ids: torch.Tensor | None = None,
         logits_to_keep: Union[int, torch.Tensor] = 0,
         output_hidden_states: bool | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ):
         """Run Gemma4, retaining native image policy for document-causal inputs.
 
@@ -1695,7 +1695,7 @@ class Gemma4ForConditionalGeneration(
         pixel_values: torch.Tensor | None,
         image_position_ids: torch.Tensor | None,
         mm_token_type_ids: torch.Tensor | None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any]:  # noqa: ANN401
         """Sunk CP: embed + vision splice + per-layer inputs on the FULL sequence,
         then keep this rank's contiguous slice (differentiable).
 

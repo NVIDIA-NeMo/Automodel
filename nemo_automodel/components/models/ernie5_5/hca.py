@@ -210,7 +210,7 @@ class Ernie5_5HCAAttention(DeepseekV4Attention):
         attention_mask: torch.Tensor | None,
         start_pos: int,
         position_ids: torch.Tensor | None,
-        extra: dict[str, Any],
+        extra: dict[str, Any],  # noqa: ANN401
     ) -> torch.Tensor:
         """Reject every input outside the single-document eager path.
 
@@ -276,7 +276,7 @@ class Ernie5_5HCAAttention(DeepseekV4Attention):
         rotary_compress: nn.Module | None = None,
         start_pos: int = 0,
         position_ids: torch.Tensor | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Run windowed attention over local and compressed keys, then mix heads and gate.
 
