@@ -20,7 +20,7 @@ import types
 
 import pytest
 import torch
-from huggingface_hub.errors import StrictDataclassClassValidationError
+from huggingface_hub.errors import StrictDataclassFieldValidationError
 
 from nemo_automodel.components.models.dory import ngpt_kernels
 from nemo_automodel.components.models.dory.config import DoryConfig
@@ -87,10 +87,10 @@ def test_dory_config_layout_validation():
 @pytest.mark.parametrize("mode", ["last_loop", "bogus_value"])
 def test_dory_config_rejects_unimplemented_recurrent_kv_cache_modes(mode):
     assert tiny_config().recurrent_kv_cache_mode == "per_loop"
-    # huggingface_hub's strict dataclass wraps the validator's ValueError.
-    with pytest.raises(StrictDataclassClassValidationError, match="recurrent_kv_cache_mode='per_loop' only") as err:
+    # huggingface_hub's strict dataclass checks the Literal field type and wraps the TypeError.
+    with pytest.raises(StrictDataclassFieldValidationError, match="recurrent_kv_cache_mode") as err:
         tiny_config(recurrent_kv_cache_mode=mode)
-    assert isinstance(err.value.__cause__, ValueError)
+    assert isinstance(err.value.__cause__, TypeError)
 
 
 def test_dory_init_puts_canonical_weights_on_unit_sphere():
@@ -1189,10 +1189,15 @@ def test_released_config_json_resolves_to_block_layout(tmp_path):
     assert isinstance(cfg, DoryConfig)
     assert (cfg.num_hidden_layers, cfg.n_input_layers, cfg.n_recurrent_layers) == (8, 2, 4)
     assert cfg.recurrent_kv_cache_mode == "per_loop"
+    # from_pretrained keywords are set on the config after construction, so only the field type can reject them.
+    with pytest.raises(StrictDataclassFieldValidationError, match="recurrent_kv_cache_mode") as err:
+        AutoConfig.from_pretrained(tmp_path, recurrent_kv_cache_mode="last_loop")
+    assert isinstance(err.value.__cause__, TypeError)
     released["recurrent_kv_cache_mode"] = "last_loop"
     (tmp_path / "config.json").write_text(json.dumps(released))
-    with pytest.raises(StrictDataclassClassValidationError, match="recurrent_kv_cache_mode='per_loop' only"):
+    with pytest.raises(StrictDataclassFieldValidationError, match="recurrent_kv_cache_mode") as err:
         AutoConfig.from_pretrained(tmp_path)
+    assert isinstance(err.value.__cause__, TypeError)
 
 
 @requires_cuda  # NeMoAutoModelForCausalLM.from_config queries the current CUDA device
