@@ -4,26 +4,27 @@
 """Two-GPU distributed model contracts for Muse Spark Open."""
 
 import copy
-import socket
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from nemo_automodel.components.distributed.context_parallel.sharder import ContextParallelSharder
-from nemo_automodel.components.moe.parallelizer import apply_fsdp
-from tests.unit_tests.models.muse_spark.conftest import tiny_muse_spark_model
 from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
 
+from nemo_automodel.components.distributed.context_parallel.sharder import ContextParallelSharder
+from nemo_automodel.components.moe.parallelizer import apply_fsdp
+from tests.unit_tests.models.muse_spark.conftest import tiny_muse_spark_model
 
-def _padding_worker(rank: int, port: int) -> None:
+
+def _padding_worker(rank: int, rendezvous: str) -> None:
     """Check local padding, CP-added padding, and independent PP microbatch rows."""
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=f"file://{rendezvous}",
         rank=rank,
         world_size=2,
         timeout=timedelta(seconds=120),
@@ -57,20 +58,17 @@ def _padding_worker(rank: int, port: int) -> None:
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA GPUs")
-def test_cp_padding_matches_local_tokens_and_pipeline_chunks() -> None:
+def test_cp_padding_matches_local_tokens_and_pipeline_chunks(tmp_path: Path) -> None:
     """Padding survives attention-mask removal and follows CP then PP partitioning."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_padding_worker, args=(port,), nprocs=2, join=True)
+    mp.spawn(_padding_worker, args=(str(tmp_path / "rendezvous"),), nprocs=2, join=True)
 
 
-def _pipeline_residual_worker(rank: int, port: int) -> None:
+def _pipeline_residual_worker(rank: int, rendezvous: str) -> None:
     """Compare a two-stage four-layer model with its unpartitioned reference."""
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=f"file://{rendezvous}",
         rank=rank,
         world_size=2,
         timeout=timedelta(seconds=180),
@@ -161,19 +159,16 @@ def _pipeline_residual_worker(rank: int, port: int) -> None:
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA GPUs")
-def test_fp32_pipeline_residual_values_and_gradients() -> None:
+def test_fp32_pipeline_residual_values_and_gradients(tmp_path: Path) -> None:
     """BF16 compute preserves the FP32 residual across model partition boundaries."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_pipeline_residual_worker, args=(port,), nprocs=2, join=True)
+    mp.spawn(_pipeline_residual_worker, args=(str(tmp_path / "rendezvous"),), nprocs=2, join=True)
 
 
-def _router_checkpoint_worker(rank: int, port: int) -> None:
+def _router_checkpoint_worker(rank: int, rendezvous: str) -> None:
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=f"file://{rendezvous}",
         rank=rank,
         world_size=2,
         timeout=timedelta(seconds=180),
@@ -201,8 +196,5 @@ def _router_checkpoint_worker(rank: int, port: int) -> None:
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA GPUs")
-def test_router_fp32_survives_sharded_initialization() -> None:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_router_checkpoint_worker, args=(port,), nprocs=2, join=True)
+def test_router_fp32_survives_sharded_initialization(tmp_path: Path) -> None:
+    mp.spawn(_router_checkpoint_worker, args=(str(tmp_path / "rendezvous"),), nprocs=2, join=True)
