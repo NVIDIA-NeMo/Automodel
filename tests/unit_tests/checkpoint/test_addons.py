@@ -324,33 +324,25 @@ class TestExtractTargetModules:
         assert "model.layers.0.self_attn.o_proj" in result
         assert "model.layers.0.mlp.down_proj" in result
 
-    def test_qkv_proj_expanded(self):
-        """qkv_proj is expanded to q_proj, k_proj, v_proj."""
+    def test_qkv_proj_kept_fused(self):
+        """qkv_proj keeps the fused name its LoRA tensors are exported under."""
         model = _make_model_with_named_modules(
             [
                 "model.layers.0.self_attn.qkv_proj.lora_A",
                 "model.layers.0.self_attn.qkv_proj.lora_B",
             ]
         )
-        result = _extract_target_modules(model)
-        assert "model.layers.0.self_attn.q_proj" in result
-        assert "model.layers.0.self_attn.k_proj" in result
-        assert "model.layers.0.self_attn.v_proj" in result
-        # Combined name should NOT appear
-        assert all("qkv_proj" not in m for m in result)
+        assert _extract_target_modules(model) == ["model.layers.0.self_attn.qkv_proj"]
 
-    def test_gate_up_proj_expanded(self):
-        """gate_up_proj is expanded to gate_proj, up_proj."""
+    def test_gate_up_proj_kept_fused(self):
+        """gate_up_proj keeps the fused name its LoRA tensors are exported under."""
         model = _make_model_with_named_modules(
             [
                 "model.layers.0.mlp.gate_up_proj.lora_A",
                 "model.layers.0.mlp.gate_up_proj.lora_B",
             ]
         )
-        result = _extract_target_modules(model)
-        assert "model.layers.0.mlp.gate_proj" in result
-        assert "model.layers.0.mlp.up_proj" in result
-        assert all("gate_up_proj" not in m for m in result)
+        assert _extract_target_modules(model) == ["model.layers.0.mlp.gate_up_proj"]
 
     def test_mixed_combined_and_regular(self):
         """Mixed combined and regular module names."""
@@ -364,28 +356,21 @@ class TestExtractTargetModules:
         )
         result = _extract_target_modules(model)
         expected = {
-            "model.layers.0.self_attn.q_proj",
-            "model.layers.0.self_attn.k_proj",
-            "model.layers.0.self_attn.v_proj",
+            "model.layers.0.self_attn.qkv_proj",
             "model.layers.0.self_attn.o_proj",
-            "model.layers.0.mlp.gate_proj",
-            "model.layers.0.mlp.up_proj",
+            "model.layers.0.mlp.gate_up_proj",
             "model.layers.0.mlp.down_proj",
         }
         assert set(result) == expected
 
     def test_torch_compile_prefix_stripped(self):
-        """_orig_mod. prefix from torch.compile is stripped before expansion."""
+        """_orig_mod. prefix from torch.compile is stripped."""
         model = _make_model_with_named_modules(
             [
                 "_orig_mod.model.layers.0.self_attn.qkv_proj.lora_A",
             ]
         )
-        result = _extract_target_modules(model)
-        assert "model.layers.0.self_attn.q_proj" in result
-        assert "model.layers.0.self_attn.k_proj" in result
-        assert "model.layers.0.self_attn.v_proj" in result
-        assert all("_orig_mod" not in m for m in result)
+        assert _extract_target_modules(model) == ["model.layers.0.self_attn.qkv_proj"]
 
     def test_result_is_sorted(self):
         """Return value is sorted."""
