@@ -72,7 +72,7 @@ from nemo_automodel.components.checkpoint._backports.hf_storage import (
     get_fqn_to_dtype_mapping,
     get_fqn_to_file_index_mapping,
 )
-from nemo_automodel.components.checkpoint.addons import ConsolidatedHFAddon, PeftAddon
+from nemo_automodel.components.checkpoint.addons import CheckpointAddon, ConsolidatedHFAddon, PeftAddon
 from nemo_automodel.components.checkpoint.conversion_mapping import (
     get_combined_key_mapping,
     requires_tensor_merging,
@@ -99,8 +99,9 @@ from nemo_automodel.shared.import_utils import get_torch_version
 from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
 
 if TYPE_CHECKING:
-    from peft import PeftConfig
     from transformers.tokenization_utils_base import PreTrainedTokenizerBase
+
+    from nemo_automodel.shared.peft_config import PeftConfig
 
 
 from nemo_automodel.components.checkpoint.config import CheckpointingConfig, SaveConsolidatedMode, _is_geq_torch_2_9
@@ -729,7 +730,7 @@ class Checkpointer:
         self._consolidation_thread: threading.Thread | None = None
         self._consolidation_error: BaseException | None = None
 
-        self._addons = []
+        self._addons: list[CheckpointAddon] = []
         if _should_write_hf_metadata(self.config):
             self._addons.append(ConsolidatedHFAddon())
         if self.config.is_peft:
