@@ -2246,14 +2246,30 @@ class TestLoadModelCustomModelGuard:
             def iter_checkpoint_load_parts(
                 self, model_state_dict: dict[str, torch.Tensor], device_mesh: DeviceMesh | None = None
             ) -> Iterator[CheckpointLoadPart]:
-                """Yield one part per model tensor ([out=4, in=4] weight, [out=4] bias), aliasing that tensor."""
+                """Yield one load part per model tensor.
+
+                Args:
+                    model_state_dict: layer.weight of shape [out=4, in=4] and layer.bias of shape [out=4].
+                    device_mesh: Unused.
+
+                Yields:
+                    A part whose checkpoint_tensors maps one key to its model tensor, aliasing that storage.
+                """
                 for name, tensor in model_state_dict.items():
                     yield CheckpointLoadPart({name: tensor}, frozenset((name,)), frozenset(), lambda: None)
 
             def to_hf(
                 self, state_dict: dict[str, torch.Tensor], **kwargs: str | bool | DeviceMesh | None
             ) -> dict[str, torch.Tensor]:
-                """Return a shallow copy of state_dict; [out, in] weight / [out] bias values alias the inputs."""
+                """Return the state dict unchanged under the same keys.
+
+                Args:
+                    state_dict: layer.weight of shape [out=4, in=4] and layer.bias of shape [out=4].
+                    **kwargs: Ignored adapter options.
+
+                Returns:
+                    A shallow copy whose values keep their shapes and alias the input tensors.
+                """
                 return dict(state_dict)
 
             def from_hf(
@@ -2262,13 +2278,31 @@ class TestLoadModelCustomModelGuard:
                 device_mesh: DeviceMesh | None = None,
                 **kwargs: str | bool | None,
             ) -> dict[str, torch.Tensor]:
-                """Return a shallow copy of hf_state_dict; [out, in] weight / [out] bias values alias the inputs."""
+                """Return the HF state dict unchanged under the same keys.
+
+                Args:
+                    hf_state_dict: layer.weight of shape [out=4, in=4] and layer.bias of shape [out=4].
+                    device_mesh: Unused.
+                    **kwargs: Ignored adapter options.
+
+                Returns:
+                    A shallow copy whose values keep their shapes and alias the input tensors.
+                """
                 return dict(hf_state_dict)
 
             def convert_single_tensor_to_hf(
                 self, fqn: str, tensor: torch.Tensor, **kwargs: str | bool | None
             ) -> list[tuple[str, torch.Tensor]]:
-                """Return [(fqn, tensor)] with tensor ([out=4, in=4] weight or [out=4] bias) unchanged and aliased."""
+                """Return the tensor unchanged under its own key.
+
+                Args:
+                    fqn: layer.weight or layer.bias.
+                    tensor: Shape [out=4, in=4] for layer.weight or [out=4] for layer.bias.
+                    **kwargs: Ignored adapter options.
+
+                Returns:
+                    [(fqn, tensor)], where tensor keeps its shape and aliases the input storage.
+                """
                 return [(fqn, tensor)]
 
         CustomModel = type("CustomModel", (torch.nn.Module,), {})
