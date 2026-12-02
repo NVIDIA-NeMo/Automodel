@@ -18,6 +18,8 @@ from types import SimpleNamespace
 
 import pytest
 import torch.nn as nn
+from torch.distributed.tensor import Replicate
+from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel
 
 import nemo_automodel.components.distributed.parallelizer as parallelizer
 from nemo_automodel.components.distributed.optimized_tp_plans import (
@@ -86,6 +88,25 @@ class TestGetHfTpShardPlanReplicatedStyles:
         plan["model.q_norm"]._apply(model.model.q_norm, device_mesh=object())
 
         assert model.model.q_norm._nemo_tp_replica_grad_reduction == "sum"
+
+    def test_tied_embedding_rowwise_style_is_translated(self):
+        # transformers >= 5.18 adds "embed_tokens": "embedding_rowwise" to the base
+        # plan of tied-embedding models; it must translate instead of raising, which
+        # used to drop the whole HF plan and fall back to the default base plan.
+        model = self._build_model_with_inner_plan(
+            {
+                "embed_tokens": "embedding_rowwise",
+                "layers.*.self_attn.q_proj": "colwise",
+            }
+        )
+
+        plan = parallelizer.get_hf_tp_shard_plan(model)
+
+        embedding_style = plan["model.embed_tokens"]
+        assert isinstance(embedding_style, RowwiseParallel)
+        assert embedding_style.input_layouts == (Replicate(),)
+        assert embedding_style.output_layouts == (Replicate(),)
+        assert isinstance(plan["model.layers.*.self_attn.q_proj"], ColwiseParallel)
 
 
 class TestParallelizeQwen35VlmRegistered:

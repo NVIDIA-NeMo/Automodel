@@ -918,6 +918,11 @@ def translate_to_torch_parallel_style(style: str):
         return ColwiseParallel(output_layouts=Replicate())
     elif style == "rowwise_rep":
         return RowwiseParallel(input_layouts=Replicate())
+    elif style == "embedding_rowwise":
+        # transformers >= 5.18 adds this for tied embeddings; HF maps it to
+        # RowwiseParallel(input_layouts=Replicate(), output_layouts=Replicate()),
+        # which is the same vocab-sharded embedding as "rowwise_rep" above.
+        return RowwiseParallel(input_layouts=Replicate())
     elif style == "sequence_parallel":
         return SequenceParallel()
     elif style == "replicated_with_grad_allreduce":
