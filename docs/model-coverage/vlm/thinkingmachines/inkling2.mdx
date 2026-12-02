@@ -253,8 +253,8 @@ Training saves the experts in floating point. Serving runtimes that read
 layers 0-39 and MXFP8 in layers 40-47 for `Inkling-2-Small`, MXFP8 in every
 layer for `Inkling-2-Small-MXFP8`. The export writes the layout of the release
 passed as `--released`, so pass the checkpoint the run started from, with a
-consolidated save (written with `checkpoint.save_consolidated`, or by the
-`model/consolidate.sh` helper; see [Checkpointing](/development/checkpointing)):
+consolidated save (written with `checkpoint.save_consolidated` or by the
+`model/consolidate.sh` helper, as described in [Checkpointing](/development/checkpointing)):
 
 ```bash
 uv run python -m nemo_automodel.components.models.inkling2.quantized_export \
@@ -273,7 +273,7 @@ the rule the release declares (for NVFP4, under the released `amax` or a
 recomputed one). The other tensors are cast to their released dtype. A
 text-only save takes the vision tower from the release. The export builds and
 writes one output shard at a time. It takes the consolidated save of a full
-fine-tune; a LoRA run saves only the adapter, which is not an input to the
+fine-tune. A LoRA run saves only the adapter, which is not an input to the
 export. Use it for serving only, and resume training from the floating-point
 checkpoint.
 
@@ -282,7 +282,7 @@ Training starts from the released experts, so every expert weight starts on its
 quantization grid, and round-to-nearest gives back the released code unless
 training moved the weight by more than half a step. A short run at a small
 learning rate, such as the full fine-tuning recipes on this page (5e-6 for 50 or
-100 steps), may leave most or all experts that way. Their export serves the
+100 steps), can leave most or all experts that way. Their export serves the
 released experts next to attention, router, and other weights that were trained
 along with expert updates the export drops. The tool prints how many changed
 experts kept their released bytes (`rounded_to_release_experts`, also logged as

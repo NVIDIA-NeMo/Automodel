@@ -97,8 +97,9 @@ holds one contiguous shard of the row, 32,768 tokens here.
 Training saves the experts in floating point. Serving runtimes that read `hf_quant_config.json` expect
 the released expert layout instead: NVFP4 in layers 0-19 and MXFP8 in layers 20-23. To write a
 fine-tuned model in that layout, pass the released checkpoint and a consolidated save (written with
-`checkpoint.save_consolidated`, or by the `model/consolidate.sh` helper; see
-[Checkpointing](/development/checkpointing)):
+`checkpoint.save_consolidated`, or by the `model/consolidate.sh` helper, as described in
+[Checkpointing](/development/checkpointing)). The recipes ship with checkpoint writing disabled, so add
+`--checkpoint.enabled=true --checkpoint.save_consolidated=final` to the training command:
 
 ```bash
 uv run python -m nemo_automodel.components.models.inkling2.quantized_export \
@@ -111,14 +112,15 @@ The output has the released tensor names, dtypes, shapes, and shards, with the r
 `config.json`, `hf_quant_config.json`, `mtp.safetensors`, and tokenizer files. Experts that training
 left unchanged keep their released bytes. Each changed expert is written in whichever encoding decodes
 closest to its trained weights: its released bytes, or its trained weights quantized again with
-round-to-nearest, the rule the release declares. The export takes the consolidated save of a full
+round-to-nearest, the rule the release declares (for NVFP4, under the released `amax` or a recomputed
+one). The export takes the consolidated save of a full
 fine-tune, not a LoRA adapter. Use the export for serving only, and resume training from the
 floating-point checkpoint.
 
 Expert updates smaller than half a quantization step do not reach the export: training starts from the
 released experts, on their quantization grid, and round-to-nearest gives back the released code unless
 a weight moved by more than half a step. The full fine-tuning recipes here run 100 steps at 5e-6, which
-may leave most or all experts with their released bytes. Their export then serves the released experts
+can leave most or all experts with their released bytes. Their export then serves the released experts
 next to attention, router, and other weights that were trained along with the dropped expert updates.
 The tool prints how many changed experts kept their released bytes (`rounded_to_release_experts`, also
 logged as a warning) and how many it wrote with new codes or scales (`requantized_experts`). If you plan
