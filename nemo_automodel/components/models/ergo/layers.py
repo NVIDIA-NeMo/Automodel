@@ -46,7 +46,7 @@ from nemo_automodel.components.moe.state_dict_utils import get_expert_slice_for_
 
 # Registered names of the modules whose parameters keep FP32 storage and FP32 compute under a lower-precision
 # branch policy: the token table, every normalization and residual scale, the router and the per-expert output
-# norm. The FSDP sidecar finds them by these names and gives each its own FP32 unit.
+# norm. The FSDP sidecar finds them by these names and gives the FP32 owners of a block one shared FP32 unit.
 FP32_OWNER_MODULE_NAMES: frozenset[str] = frozenset(
     {
         "embed_tokens",

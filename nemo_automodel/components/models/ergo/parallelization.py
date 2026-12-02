@@ -8,16 +8,22 @@ from __future__ import annotations
 import os
 from dataclasses import replace
 
+import torch
 import torch.distributed as dist
 from torch import nn
 from torch.distributed.device_mesh import DeviceMesh
-from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, OffloadPolicy
+from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, OffloadPolicy, fully_shard
 
 from nemo_automodel.components.distributed import ModelParallelizer
 from nemo_automodel.components.distributed.config import FSDP2Config
 from nemo_automodel.components.distributed.mesh import MeshContext
 from nemo_automodel.components.distributed.parallelizer_utils import fully_shard_by_dtype
 from nemo_automodel.components.models.ergo.layers import FP32_OWNER_MARKER, FP32_OWNER_MODULE_NAMES
+
+
+def _all_fp32(modules: list[nn.Module]) -> bool:
+    """Whether every parameter of the modules is stored in FP32, so one FSDP group can hold them all."""
+    return all(parameter.dtype == torch.float32 for module in modules for parameter in module.parameters())
 
 
 class ErgoParallelizer(ModelParallelizer):
@@ -136,9 +142,36 @@ class ErgoParallelizer(ModelParallelizer):
         ]
         if FP32_OWNER_MARKER in dict(module.named_children()):
             fp32_owners.insert(0, module)
-        for child in fp32_owners:
-            if isinstance(child, FSDPModule) or all(parameter in owned for parameter in child.parameters()):
-                continue
+        pending = [
+            child
+            for child in fp32_owners
+            if not isinstance(child, FSDPModule) and not all(parameter in owned for parameter in child.parameters())
+        ]
+        nested = {inner for outer in pending for inner in outer.modules() if inner is not outer}
+        pending = [child for child in pending if child not in nested]
+        # The token table stays a unit of its own: grouped with the final norm it would stay gathered for the
+        # whole forward.
+        grouped = [child for child in pending if not isinstance(child, nn.Embedding)]
+        if len(grouped) > 1 and mp_policy is not None and _all_fp32(grouped):
+            # A block has about ten FP32 owners of one small vector or matrix each. As separate FSDP units every
+            # one issues its own all-gather per forward, recompute and backward and its own reduce-scatter per
+            # microbatch; as one group they share one of each. The group is gathered at the block's first FP32
+            # owner and resharded after its last.
+            group_kwargs: dict[str, DeviceMesh | MixedPrecisionPolicy | OffloadPolicy | bool | int] = {
+                "mesh": mesh,
+                "mp_policy": replace(
+                    mp_policy, param_dtype=torch.float32, reduce_dtype=torch.float32, cast_forward_inputs=False
+                ),
+            }
+            if offload_policy is not None:
+                group_kwargs["offload_policy"] = offload_policy
+            if reshard_after_forward is not None:
+                group_kwargs["reshard_after_forward"] = reshard_after_forward
+            fully_shard(grouped, **group_kwargs)
+            for child in grouped:
+                owned.update(child.parameters())
+            pending = [child for child in pending if isinstance(child, nn.Embedding)]
+        for child in pending:
             fully_shard_by_dtype(
                 child,
                 mesh=mesh,

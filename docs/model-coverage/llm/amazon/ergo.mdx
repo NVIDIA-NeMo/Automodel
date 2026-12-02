@@ -490,6 +490,14 @@ stage, attributes the time as follows:
   node at the same per-rank load, the packed recipe ran a step in 18.6 s and
   the dense pretraining recipe in 17.85 s.
 
+A block has about ten FP32 parameter owners: its normalization weights,
+residual scales, and router. They now form one FSDP group per block instead of
+one unit each, which leaves a block two units on the data-parallel mesh. On one node at the
+recipe's per-rank load this cut the all-gathers of a step from 6,385 to 2,321
+and the reduce-scatters from 3,456 to 1,170, and the step from 18.61 s to
+17.69 s for the packed recipe and from 17.85 s to 17.62 s for the pretraining
+recipe, with 1 GiB more memory. The full-model runs above predate this change.
+
 Running the FSDP collectives once per step instead (`defer_fsdp_grad_sync:
 true` with `reshard_after_forward: false` for dense and MoE parameters) cut the
 one-node step from 18.62 s to 16.78 s, but does not fit the full model: job
@@ -498,7 +506,8 @@ step's peak from 84.0 to 136.7 GiB, and about 28 GiB of each GPU is held
 outside PyTorch, which the logged peak does not include. The recipe keeps both
 at their memory-saving values. With two loader workers alone the full-model
 step is expected to take the 41.3 to 42.9 s of its optimizer step, about 20.2%
-document MFU; that configuration has not been run on the full model.
+document MFU; neither that configuration nor the grouped FP32 owners have been
+run on the full model.
 
 On one node (16 layers, 16 experts, EP4 / CP4, one pack per step, balanced
 gate through the dynamic dispatch), the same packs ran at:

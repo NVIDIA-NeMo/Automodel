@@ -16,7 +16,12 @@ from torch.distributed.fsdp import MixedPrecisionPolicy
 
 from nemo_automodel.components.distributed.config import FSDP2Config
 from nemo_automodel.components.distributed.mesh import MeshContext
-from nemo_automodel.components.models.ergo.layers import ErgoExpertOutputNorm, ErgoResidual, ErgoRMSNorm
+from nemo_automodel.components.models.ergo.layers import (
+    FP32_OWNER_MODULE_NAMES,
+    ErgoExpertOutputNorm,
+    ErgoResidual,
+    ErgoRMSNorm,
+)
 from nemo_automodel.components.models.ergo.model import ErgoForCausalLM
 from nemo_automodel.components.moe.layers import Gate
 from nemo_automodel.components.moe.parallelizer import parallelize_model
@@ -86,6 +91,18 @@ def _worker(
                 enable_fsdp2_prefetch=False,
                 activation_checkpointing=activation_checkpointing,
             )
+            # The FP32 owners of a block communicate as one FSDP group: one all-gather and one reduce-scatter
+            # for the block's norms, residual scales and router instead of one per module.
+            for layer in model.model.layers.values():
+                owners = [
+                    module
+                    for name, module in layer.named_modules()
+                    if name.rpartition(".")[2] in FP32_OWNER_MODULE_NAMES - {"output_transform"}
+                    and next(module.parameters(), None) is not None
+                ]
+                assert len(owners) >= 6
+                assert len({id(module._get_fsdp_state()._fsdp_param_group) for module in owners}) == 1
+            assert model.model.embed_tokens._get_fsdp_state() is not model.model.norm._get_fsdp_state()
         assert {canonical_parameter_fqn(n) for n, _ in model.named_parameters()} == set(
             dict(reference.named_parameters())
         )
