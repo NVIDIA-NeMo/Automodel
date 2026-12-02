@@ -84,12 +84,20 @@ MODEL_ARCH_MAPPING = OrderedDict(
             ("nemo_automodel.components.models.diffusion_gemma.model", "DiffusionGemmaForBlockDiffusion"),
         ),
         (
+            "ErgoForCausalLM",
+            ("nemo_automodel.components.models.ergo.model", "ErgoForCausalLM"),
+        ),
+        (
             "Ernie4_5_MoeForCausalLM",
             ("nemo_automodel.components.models.ernie4_5.model", "Ernie4_5_MoeForCausalLM"),
         ),
         (
             "Ernie5_5_MoeForCausalLM",
             ("nemo_automodel.components.models.ernie5_5.model", "Ernie5_5_MoeForCausalLM"),
+        ),
+        (
+            "Ernie5_5MTPForCausalLM",
+            ("nemo_automodel.components.models.ernie5_5.mtp_training", "Ernie5_5MTPForCausalLM"),
         ),
         (
             "FlintForCausalLM",
@@ -456,6 +464,7 @@ MODEL_ARCH_MAPPING = OrderedDict(
 # checkpoint config.json.  Registered eagerly with AutoConfig so that
 # AutoConfig.from_pretrained can resolve them without trust_remote_code.
 _CUSTOM_CONFIG_REGISTRATIONS: Dict[str, Tuple[str, str]] = {
+    "ergo": ("nemo_automodel.components.models.ergo.config", "ErgoConfig"),
     "d1_omni": ("nemo_automodel.components.models.d1.config", "D1OmniConfig"),
     "step5": ("nemo_automodel.components.models.step5.configuration", "Step5Config"),
     "step5_vl": ("nemo_automodel.components.models.step5.configuration", "Step5VLConfig"),

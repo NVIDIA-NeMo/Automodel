@@ -677,8 +677,9 @@ class BackendConfig:
             ``torch_mm``, ``gmm`` and ``torch_mm_mxfp8``.
         dispatcher_equal_token_counts: HybridEP only. Declare that every EP rank dispatches the
             same row count, so the per-dispatch EP-group max all-reduce (and its host sync)
-            that derives the pad size is skipped and the count is only aligned. Default False;
-            keep it False for variable-length or in-batch-packed inputs.
+            that derives the pad size is skipped and the count is only aligned. Under pipeline
+            parallelism the per-step EP-group max of the HybridEP buffer capacity is skipped too.
+            Default False; keep it False for variable-length or in-batch-packed inputs.
         dispatcher_recompute_cache: HybridEP only; effective under full-block activation checkpointing (not
             installed for ``checkpoint_moe_only`` regions, which end at the combine the recompute never re-runs).
             ``"none"`` (default) recomputes the whole MoE layer in the backward. ``"combine"`` keeps
@@ -781,7 +782,8 @@ class BackendConfig:
     # HybridEP only: every EP rank dispatches the same number of rows (fixed-shape batches, which is
     # every batch that is not variable-length / in-batch packed), so the per-dispatch EP-group MAX
     # all-reduce + int() host sync that derives the pad size is skipped and the local count is only
-    # aligned. Leave False for variable-length inputs: with genuinely unequal aligned counts the
+    # aligned; under PP, so is the per-step EP-group max of the HybridEP buffer capacity (and its
+    # .item()). Leave False for variable-length inputs: with genuinely unequal aligned counts the
     # HybridEP collective hangs silently (no exception; the job sits until its time limit).
     dispatcher_equal_token_counts: bool = False
     # HybridEP only, under block activation checkpointing: "none" | "combine" (serve each MoE layer's combine
@@ -1191,7 +1193,7 @@ def initialize_rms_norm_module(
         from transformer_engine.pytorch.module.rmsnorm import RMSNorm as TransformerEngineRMSNorm
 
         _patch_te_modules()
-        return TransformerEngineRMSNorm(normalized_shape=dim, eps=eps, device=device, params_dtype=dtype)
+        return TransformerEngineRMSNorm(normalized_shape=dim, eps=eps, device=_te_device(device), params_dtype=dtype)
     elif rms_norm_impl == "torch":
         return nn.RMSNorm(dim, eps=eps, device=device, dtype=dtype)
     elif rms_norm_impl == "torch_fp32":
@@ -1207,6 +1209,17 @@ def initialize_rms_norm_module(
         return quack_rms_norm(dim, eps=eps, device=device, dtype=dtype)
     else:
         raise ValueError(f"Unsupported RMSNorm implementation: {rms_norm_impl}")
+
+
+def _te_device(device: torch.device | str | None) -> torch.device | str | None:
+    """Return the ``device`` argument for a Transformer Engine module constructor.
+
+    TE ``Linear`` defers parameter initialization only when ``device`` is the string ``"meta"``. Given ``None`` or
+    ``torch.device("meta")``, it allocates and initializes its weights on CUDA, even inside ``torch.device("meta")``.
+    TE ``RMSNorm`` maps ``None`` to the current CUDA device. Meta construction therefore passes ``"meta"``.
+    """
+    target = torch.get_default_device() if device is None else torch.device(device)
+    return "meta" if target.type == "meta" else device
 
 
 def initialize_linear_module(
@@ -1239,9 +1252,8 @@ def initialize_linear_module(
         from transformer_engine.pytorch.module.linear import Linear as TransformerEngineLinear
 
         _patch_te_modules()
-        # Create TE module directly on meta device (same as GroupedExpertsTE)
         return TransformerEngineLinear(
-            in_features=in_features, out_features=out_features, bias=bias, device=device, params_dtype=dtype
+            in_features=in_features, out_features=out_features, bias=bias, device=_te_device(device), params_dtype=dtype
         )
     elif linear_impl == "quack":
         available, quack_linear = safe_import_from(
