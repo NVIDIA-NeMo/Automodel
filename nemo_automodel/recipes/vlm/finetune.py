@@ -94,6 +94,7 @@ from nemo_automodel.components.models.common.packing import (
     validate_thd_packing_support,
 )
 from nemo_automodel.components.quantization.fp8 import build_fp8_config
+from nemo_automodel.components.training import stall_diag
 from nemo_automodel.components.training.model_output_utils import get_final_hidden_states
 from nemo_automodel.components.training.rng import ScopedRNG, StatefulRNG
 from nemo_automodel.components.training.utils import (
@@ -809,6 +810,7 @@ class FinetuneRecipeForVLM(BaseRecipe):
         for mp in self.model_parts:
             mp.train()
         self.timestamp = time.perf_counter()
+        stall_diag.install()
 
         pbar = self._make_progress_bar()
         log_data = None
@@ -817,7 +819,9 @@ class FinetuneRecipeForVLM(BaseRecipe):
             for epoch in self.step_scheduler.epochs:
                 self.step_scheduler.set_epoch(epoch)
                 for batch_idx, batches in enumerate(self.step_scheduler):
+                    stall_diag.on_batches_ready(self.step_scheduler.step)
                     log_data = self._run_train_optim_step(batches, self.max_grad_norm)
+                    stall_diag.on_step_done(self.step_scheduler.step)
                     # log
                     self.log_train_metrics(log_data)
                     self._update_progress_bar(pbar, log_data.metrics)
