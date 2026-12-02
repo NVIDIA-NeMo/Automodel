@@ -611,7 +611,9 @@ class MiniMaxM3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter)
             native.update(self._mtp_from_hf(mtp_keys, device_mesh))
         return native
 
-    def _mtp_from_hf(self, mtp_keys: dict[str, Any], device_mesh: Optional["DeviceMesh"] = None) -> dict[str, Any]:  # noqa: ANN401
+    def _mtp_from_hf(
+        self, mtp_keys: dict[str, torch.Tensor], device_mesh: Optional["DeviceMesh"] = None
+    ) -> dict[str, torch.Tensor]:
         """Convert MTP tensors through a temporary one-layer text namespace."""
         pattern = re.compile(r"(?P<pfx>.*?)mtp\.layers\.(?P<d>\d+)\.(?P<rest>.+)")
         tl_hf: dict[str, torch.Tensor] = {}
