@@ -23,40 +23,17 @@ not bit for bit.
 
 from __future__ import annotations
 
-from functools import lru_cache
-from typing import Protocol
-
 import torch
 
-from nemo_automodel.shared.import_utils import safe_import, safe_import_from
+from nemo_automodel.shared.import_utils import safe_import
 
 _HAVE_TRITON, triton = safe_import("triton")
 _HAVE_TRITON_LANGUAGE, tl = safe_import("triton.language")
 HAVE_TRITON: bool = bool(_HAVE_TRITON and _HAVE_TRITON_LANGUAGE)
 
 
-class _QuackRMSNorm(Protocol):
-    """The part of ``quack.rmsnorm.rmsnorm`` used here."""
-
-    def __call__(
-        self, x: torch.Tensor, weight: torch.Tensor, *, out_dtype: torch.dtype, eps: float
-    ) -> torch.Tensor: ...
-
-
-@lru_cache(maxsize=1)
-def _quack_rms_norm() -> _QuackRMSNorm | None:
-    """Return QuACK's RMSNorm function, or None when quack-kernels is not installed."""
-    available, function = safe_import_from("quack.rmsnorm", "rmsnorm")
-    return function if available else None
-
-
-def has_library_rms_norm() -> bool:
-    """Whether QuACK's RMSNorm kernels are importable."""
-    return _quack_rms_norm() is not None
-
-
 def library_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float, *, out_dtype: torch.dtype) -> torch.Tensor:
-    """Apply a weighted RMSNorm with QuACK's kernels; callers check ``has_library_rms_norm`` first.
+    """Apply a weighted RMSNorm with QuACK's kernels.
 
     Computes ``x * rsqrt(mean(x ** 2) + eps) * weight`` in FP32 and rounds once to ``out_dtype``.
 
@@ -69,7 +46,10 @@ def library_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float, *, out_d
     Returns:
         Tensor with the shape of ``x`` in ``out_dtype``.
     """
-    return _quack_rms_norm()(x, weight, out_dtype=out_dtype, eps=eps)
+    # Imported on first use: quack.rmsnorm loads the CuTe DSL, about a second that CPU-only paths never need.
+    from quack.rmsnorm import rmsnorm
+
+    return rmsnorm(x, weight, out_dtype=out_dtype, eps=eps)
 
 
 # Elements one program holds per loop iteration: 8 per thread at eight warps.

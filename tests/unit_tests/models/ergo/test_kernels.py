@@ -15,9 +15,7 @@ from nemo_automodel.components.models.ergo.layers import ErgoBlock
 requires_gpu_triton = pytest.mark.skipif(
     not torch.cuda.is_available() or not kernels.HAVE_TRITON, reason="CUDA and Triton are required"
 )
-requires_gpu_quack = pytest.mark.skipif(
-    not torch.cuda.is_available() or not kernels.has_library_rms_norm(), reason="CUDA and quack-kernels are required"
-)
+requires_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 
 EPS = 1e-12
 # A BF16 value differs from its neighbour by 2 ** -8 relative. The kernels differ from the eager chains only
@@ -58,7 +56,7 @@ def _eager_expert_norm(x: torch.Tensor, scale: torch.Tensor, counts: list[int]) 
     return torch.cat(segments)
 
 
-@requires_gpu_quack
+@requires_gpu
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_library_rms_norm_matches_the_eager_chain_on_a_projection_slice(dtype: torch.dtype) -> None:
     """Query heads are a [batch, sequence, heads, head_dim] view of the first columns of a wider projection."""
@@ -112,7 +110,7 @@ def test_expert_norm_matches_the_eager_chain_with_uneven_and_empty_experts() -> 
     assert results[0][2][[1, 3]].count_nonzero() == 0
 
 
-@requires_gpu_quack
+@requires_gpu
 def test_tolerance_detects_a_wrong_rounding_sequence() -> None:
     """Rounding the normalized values before the scale is a different chain, and the tolerance rejects it."""
     torch.manual_seed(11)
