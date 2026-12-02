@@ -1,0 +1,138 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# HellaSwag 20-step LoRA recipe on the MXFP4 release (Amazon-FMR/Ergo): EP32 / DP32 without pipeline
+# parallelism, 8 nodes / 32 GB200. It is ergo_hellaswag_lora_ep32.yaml with the routed experts kept packed:
+# the base load fills the 4-bit codes and block scales of the release as they are, and the grouped GEMMs
+# dequantize them on the fly. Every other tensor of the release is floating point and loads as in the BF16
+# recipe. Only the LoRA adapters train; a checkpoint holds the adapters and optimizer state, never the base.
+# Packed experts need expert parallelism over all ranks (ep_size = GPUs, no pipeline stages) and torch_mm
+# experts.
+# Measured on one GB200 node only. It has not been run on 8 nodes or with the 64-layer release.
+# - The first four layers of the release (256 experts over EP4): every rank's packed rows equal the files byte
+#   for byte; logits and three LoRA steps are bit-identical to floating-point experts decoded independently of
+#   the loader; 8 steps of this recipe's training loop on a local chat dataset, with an adapter checkpoint.
+# - A replica that holds this layout's per-rank weights (64 layers, 32 experts over EP4, random packed bytes,
+#   balanced gate, two 4096-token mock rows per rank): 71.9 GiB peak per GPU and 1,119 tokens/s/GPU, where the
+#   BF16 recipe's replica takes 118.1 GiB and ran at 1,256 tokens/s/GPU in the same session.
+recipe: TrainFinetuneRecipeForNextTokenPrediction
+seed: 1234
+step_scheduler:
+  # 32 GPUs / (PP=1 * CP=1) = DP=32; GBS=64 gives GA=1.
+  global_batch_size: 64
+  local_batch_size: 2
+  max_steps: 20
+  num_epochs: null
+  ckpt_every_steps: 1000
+  val_every_steps: 10
+  save_checkpoint_every_epoch: false
+  validate_on_checkpoint: false
+dist_env:
+  backend: nccl
+  timeout_minutes: 120
+model:
+  _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_pretrained
+  pretrained_model_name_or_path: checkpoints/Ergo
+  dtype: bfloat16
+  config:
+    compute_dtype: bfloat16
+    # One Triton kernel per pass for the RMSNorm and residual chains and the dense ReLU squared.
+    elementwise_backend: triton
+  attn_implementation: sdpa
+  use_liger_kernel: false
+  use_sdpa_patching: false
+  backend:
+    _target_: nemo_automodel.components.models.common.BackendConfig
+    attn: sdpa
+    linear: torch
+    experts: torch_mm
+    dispatcher: hybridep
+    rope_fusion: false
+distributed:
+  strategy: fsdp2
+  tp_size: 1
+  cp_size: 1
+  pp_size: 1
+  ep_size: 32
+  activation_checkpointing: true
+  reshard_after_forward: true
+  defer_fsdp_grad_sync: false
+  mp_policy:
+    _target_: torch.distributed.fsdp.MixedPrecisionPolicy
+    param_dtype: bfloat16
+    reduce_dtype: float32
+    output_dtype: null
+    cast_forward_inputs: false
+  moe:
+    reshard_after_forward: true
+    wrap_outer_model: true
+    ignore_router_for_ac: true
+checkpoint:
+  # Enable adapter and optimizer checkpoints after the smoke run.
+  enabled: false
+  checkpoint_dir: checkpoints/ergo_hellaswag_lora_mxfp4_ep32
+  model_save_format: safetensors
+  save_consolidated: false
+  is_async: false
+  load_metadata_with_gloo: true
+# The shared preprocessor trains only the gold ending; context/padding are masked.
+# Dataset and tokenizer caches must be prepared on node-local storage on HSG.
+dataset:
+  _target_: nemo_automodel.components.datasets.llm.hellaswag.HellaSwag
+  path_or_dataset: rowan/hellaswag
+  split: train
+  pad_to_max_length: false
+validation_dataset:
+  _target_: nemo_automodel.components.datasets.llm.hellaswag.HellaSwag
+  path_or_dataset: rowan/hellaswag
+  split: validation
+  limit_dataset_samples: 1024
+  pad_to_max_length: false
+packed_sequence:
+  packed_sequence_size: 0
+dataloader:
+  _target_: torchdata.stateful_dataloader.StatefulDataLoader
+  batch_size: 2
+  num_workers: 0
+  shuffle: true
+  drop_last: true
+  collate_fn:
+    _target_: nemo_automodel.components.datasets.utils.default_collater
+    pad_seq_len_divisible: 32
+validation_dataloader:
+  _target_: torchdata.stateful_dataloader.StatefulDataLoader
+  batch_size: 2
+  num_workers: 0
+  shuffle: false
+  drop_last: true
+  collate_fn:
+    _target_: nemo_automodel.components.datasets.utils.default_collater
+    pad_seq_len_divisible: 32
+loss_fn:
+  _target_: nemo_automodel.components.loss.masked_ce.MaskedCrossEntropy
+optimizer:
+  _target_: torch.optim.AdamW
+  lr: 0.00001
+  weight_decay: 0.01
+lr_scheduler:
+  lr_decay_style: constant
+clip_grad_norm:
+  max_norm: 1.0
+peft:
+  _target_: nemo_automodel.components._peft.lora.PeftConfig
+  dim: 16
+  alpha: 32
+  target_modules: ["*.wqkv", "*.wo", "*.up", "*.down", "*.experts"]
+  lora_dtype: float32
+  use_triton: false
+  # Keep the frozen routed experts packed as MXFP4; the adapters of the experts stay FP32.
+  expert_weight_format: mxfp4
+ci:
+  nemo_ci_schedule: skipped
+  cluster_tag: gb200
+  recipe_owner: HuiyingLi
+  nodes: 8
+  nproc_per_node: 4
+  time: "02:00:00"
+  env_vars:
+    # Keep the EP32 group within one NVLink domain: 8 nodes x 4 GPUs.
+    SBATCH_SEGMENT_SIZE: "8"

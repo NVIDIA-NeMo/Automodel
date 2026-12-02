@@ -6,13 +6,24 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Literal
+from typing import Any, Literal, TypedDict
 
 import torch
 from transformers import PretrainedConfig
 
 from nemo_automodel.components.models.ergo.flops import model_flops
 from nemo_automodel.components.moe.config import MoEConfig
+
+
+class ErgoQuantizationConfig(TypedDict):
+    """``quantization_config`` block in the ``config.json`` of the MXFP4 release.
+
+    Attributes:
+        quant_method: Storage format of the routed-expert projections. Every other tensor of that release is
+            stored in floating point, as in the BF16 release.
+    """
+
+    quant_method: Literal["mxfp4"]
 
 
 class ErgoConfig(PretrainedConfig):
@@ -55,6 +66,7 @@ class ErgoConfig(PretrainedConfig):
         initializer_range: float = 0.02,
         compute_dtype: str | None = None,
         elementwise_backend: Literal["torch", "triton"] = "torch",
+        quantization_config: ErgoQuantizationConfig | None = None,
         tie_word_embeddings: bool = False,
         bos_token_id: int = 2,
         eos_token_id: int = 1,
@@ -99,6 +111,9 @@ class ErgoConfig(PretrainedConfig):
         # operators, "triton" one kernel per pass on CUDA (the same arithmetic; sums are accumulated in another
         # order).
         self.elementwise_backend = elementwise_backend
+        # Set by the MXFP4 release, whose routed experts load packed (peft.expert_weight_format: mxfp4); None
+        # for floating-point weights.
+        self.quantization_config = quantization_config
         self.use_cache = False
         self.architectures = ["ErgoForCausalLM"]
         self.validate_architecture()
@@ -154,6 +169,11 @@ class ErgoConfig(PretrainedConfig):
             raise ValueError("Ergo supports untied source_tp_size=1 checkpoints")
         if self.moe_latent_size != 0:
             raise ValueError(f"Ergo supports moe_latent_size=0 checkpoints only, got {self.moe_latent_size}")
+        if self.quantization_config is not None and self.quantization_config != {"quant_method": "mxfp4"}:
+            raise ValueError(
+                "Ergo reads quantized checkpoints whose quantization_config is {'quant_method': 'mxfp4'} only, "
+                f"got {self.quantization_config}"
+            )
 
     def build_moe_config(self, dtype: torch.dtype) -> MoEConfig:
         """Construct the shared non-gated expert configuration with a fixed bias."""
