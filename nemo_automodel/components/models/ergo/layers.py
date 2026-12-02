@@ -293,7 +293,7 @@ class ErgoComputeRMSNorm(ErgoRMSNorm):
             Tensor with the same shape, dtype and device as x.
         """
         weight = self.weight.float()
-        if addend is None and self.fused and x.is_cuda and kernels.has_library_rms_norm():
+        if addend is None and self.fused and x.is_cuda:
             return kernels.library_rms_norm(x, weight, self.eps, out_dtype=x.dtype)
         if addend is not None and _use_kernels(self.fused, x):
             return kernels.rms_norm(x, weight, self.eps, out_dtype=x.dtype, addend=addend)
