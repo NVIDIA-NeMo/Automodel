@@ -22,7 +22,7 @@ from tests.unit_tests.models.ergo.test_mxfp4_experts import MOE_LAYERS, PUBLISHE
 pytestmark = pytest.mark.cpu_only
 
 _REPO = Path(__file__).resolve().parents[4]
-_RECIPE = _REPO / "examples/llm_finetune/ergo/ergo_hellaswag_lora_mxfp4_ep32.yaml"
+_RECIPE = _REPO / "examples/llm_finetune/ergo/ergo_hellaswag_lora_mxfp4_ep8.yaml"
 _BF16_RECIPE = _REPO / "examples/llm_finetune/ergo/ergo_hellaswag_lora_ep32.yaml"
 
 
@@ -30,7 +30,7 @@ def _load(path: Path) -> dict:
     return yaml.safe_load(path.read_text())
 
 
-def test_recipe_is_the_bf16_lora_recipe_with_the_packed_base() -> None:
+def test_recipe_is_the_bf16_lora_recipe_with_the_packed_base_on_a_quarter_of_the_gpus() -> None:
     recipe, bf16 = _load(_RECIPE), _load(_BF16_RECIPE)
 
     assert recipe["model"]["pretrained_model_name_or_path"] == "checkpoints/Ergo"
@@ -38,11 +38,19 @@ def test_recipe_is_the_bf16_lora_recipe_with_the_packed_base() -> None:
     assert recipe["peft"]["expert_weight_format"] == "mxfp4"
     assert bf16["peft"]["expert_weight_format"] == "unquantized"
     assert recipe["checkpoint"]["checkpoint_dir"] != bf16["checkpoint"]["checkpoint_dir"]
-    # Topology, precision, kernels, data, optimizer and adapters are those of the BF16 recipe.
+    # Packed experts fit 8 GPUs where the BF16 experts need 32; the rows per rank stay the same.
+    assert (recipe["distributed"]["ep_size"], bf16["distributed"]["ep_size"]) == (8, 32)
+    assert (recipe["ci"]["nodes"], bf16["ci"]["nodes"]) == (2, 8)
+    assert recipe["step_scheduler"]["local_batch_size"] == bf16["step_scheduler"]["local_batch_size"]
+    # Precision, kernels, data, optimizer and adapters are those of the BF16 recipe.
     recipe["model"]["pretrained_model_name_or_path"] = bf16["model"]["pretrained_model_name_or_path"]
     recipe["peft"]["expert_weight_format"] = bf16["peft"]["expert_weight_format"]
     recipe["checkpoint"]["checkpoint_dir"] = bf16["checkpoint"]["checkpoint_dir"]
     recipe["ci"]["recipe_owner"] = bf16["ci"]["recipe_owner"]
+    recipe["distributed"]["ep_size"] = bf16["distributed"]["ep_size"]
+    recipe["step_scheduler"]["global_batch_size"] = bf16["step_scheduler"]["global_batch_size"]
+    recipe["ci"]["nodes"] = bf16["ci"]["nodes"]
+    recipe["ci"]["env_vars"]["SBATCH_SEGMENT_SIZE"] = bf16["ci"]["env_vars"]["SBATCH_SEGMENT_SIZE"]
     assert recipe == bf16
     # Values are written out; none is read from the environment when the recipe is parsed.
     assert "${" not in _RECIPE.read_text()
