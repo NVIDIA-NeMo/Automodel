@@ -28,7 +28,7 @@ import logging
 import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Mapping, Sized
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, nullcontext
 from copy import copy
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from functools import partial
@@ -262,7 +262,7 @@ class PackingConfig:
 
     @staticmethod
     def _is_map_style(dataset: object) -> bool:
-        """Whether ``dataset`` is a map-style PyTorch dataset, which tokenizer workers and the cache index."""
+        """Whether ``dataset`` is a map-style PyTorch dataset that tokenizer workers can index."""
         return isinstance(dataset, Dataset) and not isinstance(dataset, IterableDataset)
 
     def _can_tokenize_in_parallel(self, dataset: object) -> bool:
@@ -287,7 +287,9 @@ class PackingConfig:
         """
         if self.cache_dir is None:
             return pack()
-        if not self._is_map_style(dataset):
+        from datasets import Dataset as HFDataset
+
+        if not (self._is_map_style(dataset) or isinstance(dataset, HFDataset)):
             logger.warning("packed_sequence.cache_dir needs a map-style dataset to key; packing without the cache.")
             return pack()
         from nemo_automodel.components.datasets.llm.packed_cache import load_or_pack, packed_dataset_key
@@ -879,8 +881,9 @@ class DataloaderConfig:
             dp_world_size: Size of the data-parallel group.
             pp_enabled: Whether pipeline parallelism requires dropping incomplete batches.
             tokenizer: Runtime tokenizer or multimodal processor for tokenizer-aware datasets and collators.
-            dataset_build_context: Optional caller-owned rank-ordering context used only while materializing the
-                dataset. Collective dataset builders should pass ``None``.
+            dataset_build_context: Optional caller-owned rank-ordering context entered once for dataset construction.
+                When packing uses a cache, the same scope also covers packing and publication.
+                Collective dataset builders should pass ``None``.
             supports_seq_lens: Whether the model forward contract accepts THD ``seq_lens`` metadata.
             cp_size: Actual context-parallel world size, including model-owned CP.
             packing_cp_size: Optional native packing alignment degree when a model owns CP dispatch.
@@ -939,22 +942,23 @@ class DataloaderConfig:
                         ignore_index=ignore_index,
                     )
                 )
-            dataset = self._build_dataset(tokenizer=tokenizer, dataset_build_context=dataset_build_context)
+            with ExitStack() as build_scope:
+                build_scope.enter_context(dataset_build_context or nullcontext())
+                dataset = self._build_dataset(tokenizer=tokenizer, dataset_build_context=None)
+                if self.packing is None or self.packing.prepacked or self.packing.cache_dir is None:
+                    # Preserve the original scope endpoint when packing cannot reuse a cache.
+                    build_scope.close()
 
-            collate_override = None
-            if self.packing is not None and not self.packing.prepacked:
-                packing = self.packing
-                if packing.num_proc is None:
-                    packing = replace(packing, num_proc=max(1, 2 * local_gpus))
-                    if packing.num_proc > 1:
-                        logger.info(
-                            "packed_sequence.num_proc unset: tokenizing with %d processes, 2 per local GPU",
-                            packing.num_proc,
-                        )
-                # With a packing cache, the rank-ordering context lets the first rank pack and save the
-                # entry before the others build, so they load it instead of packing again.
-                packing_context = dataset_build_context if packing.cache_dir is not None else None
-                with packing_context or nullcontext():
+                collate_override = None
+                if self.packing is not None and not self.packing.prepacked:
+                    packing = self.packing
+                    if packing.num_proc is None:
+                        packing = replace(packing, num_proc=max(1, 2 * local_gpus))
+                        if packing.num_proc > 1:
+                            logger.info(
+                                "packed_sequence.num_proc unset: tokenizing with %d processes, 2 per local GPU",
+                                packing.num_proc,
+                            )
                     dataset, collate_override = packing.build(
                         dataset,
                         split=getattr(self.dataset_config, "split", None),
@@ -964,11 +968,11 @@ class DataloaderConfig:
                         cp_size=cp_size if packing_cp_size is None else packing_cp_size,
                         packing_contract=packing_contract,
                     )
-            elif self.packing is not None:
-                logger.info(
-                    "Using prepacked sequence dataset with size %s; skipping loader-side packing",
-                    self.packing.packed_sequence_size,
-                )
+                elif self.packing is not None:
+                    logger.info(
+                        "Using prepacked sequence dataset with size %s; skipping loader-side packing",
+                        self.packing.packed_sequence_size,
+                    )
 
             # Collate: packing override -> custom collate_fn -> shared default.
             collate_fn = collate_override or self.collate_fn

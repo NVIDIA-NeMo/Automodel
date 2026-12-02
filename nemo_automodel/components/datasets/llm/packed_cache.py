@@ -35,6 +35,8 @@ import pyarrow as pa
 import torch
 from datasets import Dataset
 
+from nemo_automodel.components.datasets.llm.packed_sequence import tokenize_dataset_parallel
+
 logger = logging.getLogger(__name__)
 
 # Bump when packed output changes for a reason the key below does not capture.
@@ -55,7 +57,9 @@ def _table_digest(table: pa.Table) -> str:
     return hashlib.sha256(sink.getvalue().to_pybytes()).hexdigest()
 
 
-def packed_dataset_key(dataset: "torch.utils.data.Dataset", description: Mapping[str, str | int | bool | None]) -> str:
+def packed_dataset_key(
+    dataset: "torch.utils.data.Dataset | Dataset", description: Mapping[str, str | int | bool | list[str] | None]
+) -> str:
     """Return the cache key of packing ``dataset`` as ``description`` says.
 
     The key covers the description (strategy, sizes and build arguments), the number of samples,
@@ -72,7 +76,7 @@ def packed_dataset_key(dataset: "torch.utils.data.Dataset", description: Mapping
     """
     n = len(dataset)
     indices = sorted({round(i * (n - 1) / (_SAMPLED_ROWS - 1)) for i in range(_SAMPLED_ROWS)}) if n else []
-    rows = Dataset.from_list([dataset[i] for i in indices]).data.table if indices else pa.table({})
+    rows = tokenize_dataset_parallel([dataset[i] for i in indices], num_proc=1).data.table
     package = importlib.resources.files("nemo_automodel.components.datasets.llm")
     code = hashlib.sha256(b"".join(package.joinpath(name).read_bytes() for name in _PACKING_MODULES)).hexdigest()
     payload = {
@@ -84,6 +88,24 @@ def packed_dataset_key(dataset: "torch.utils.data.Dataset", description: Mapping
         "libraries": {name: importlib.metadata.version(name) for name in _LIBRARIES},
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:32]
+
+
+def _load_cached_dataset(entry: Path) -> Dataset | None:
+    """Read a disposable cache entry without letting malformed manifests fail training.
+
+    Args:
+        entry: Published Dataset.save_to_disk directory.
+
+    Returns:
+        Memory-mapped dataset, or None when its files or metadata cannot be read.
+    """
+    try:
+        # None follows IN_MEMORY_MAX_SIZE; False is required for mmap even when that
+        # setting asks datasets to copy small datasets into RAM.
+        return Dataset.load_from_disk(str(entry), keep_in_memory=False)
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
+        logger.warning("Cannot load packed dataset %s (%s); continuing without the cache.", entry, error)
+        return None
 
 
 def load_or_pack(cache_dir: str, key: str, pack: Callable[[], Dataset]) -> Dataset:
@@ -107,10 +129,8 @@ def load_or_pack(cache_dir: str, key: str, pack: Callable[[], Dataset]) -> Datas
     root = Path(cache_dir)
     entry = root / key
     if entry.is_dir():
-        try:
-            dataset = Dataset.load_from_disk(str(entry))
-        except (OSError, ValueError) as error:
-            logger.warning("Cannot load packed dataset %s (%s); packing again without the cache.", entry, error)
+        dataset = _load_cached_dataset(entry)
+        if dataset is None:
             return pack()
         with contextlib.suppress(OSError):  # a read-only cache still serves hits
             os.utime(entry)
@@ -118,6 +138,10 @@ def load_or_pack(cache_dir: str, key: str, pack: Callable[[], Dataset]) -> Datas
         return dataset
 
     packed = pack()
+    # Some supported datasets versions save empty results without an Arrow shard
+    # and cannot reload them. Keep their schema in memory instead.
+    if len(packed) == 0:
+        return packed
     staging = root / f".{key}.{socket.gethostname()}.{os.getpid()}.tmp"
     try:
         root.mkdir(parents=True, exist_ok=True)
@@ -130,4 +154,5 @@ def load_or_pack(cache_dir: str, key: str, pack: Callable[[], Dataset]) -> Datas
             logger.warning("Cannot save packed dataset to %s (%s); continuing without the cache.", entry, error)
             return packed
         logger.info("Packed dataset %s was published by another run; using it.", entry)
-    return Dataset.load_from_disk(str(entry))
+    dataset = _load_cached_dataset(entry)
+    return dataset if dataset is not None else packed
