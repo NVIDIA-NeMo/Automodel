@@ -47,16 +47,17 @@ ring-wise (``p2p``) and sliding-window layers all-gather K/V (``all_gather``, th
 supports sliding windows). Unpacked (BSHD) inputs raise under context parallelism.
 """
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.distributed as dist
 from torch import nn
 from torch.distributed.device_mesh import DeviceMesh
-from torch.distributed.fsdp import MixedPrecisionPolicy, OffloadPolicy
+from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, OffloadPolicy
 from torch.distributed.tensor import Replicate, Shard, distribute_tensor
 from torch.distributed.tensor.parallel import ColwiseParallel, ParallelStyle, RowwiseParallel
 
+from nemo_automodel.components.distributed.multimodal_fsdp import FrozenMultimodalSharding
 from nemo_automodel.components.distributed.optimized_tp_plans import VocabParallelEmbedding
 from nemo_automodel.components.distributed.parallelizer import ModelParallelizer
 
@@ -174,6 +175,8 @@ def _configure_context_parallel_attention(model: nn.Module, cp_mesh: DeviceMesh)
         if not layer.is_attention:
             continue
         attention = cast("DoryAttention", layer.mixer)
+        if attention.te_attn is None:  # created for every attention block when backend.attn == "te"
+            raise ValueError("Dory context parallelism requires Transformer Engine attention (backend.attn='te').")
         # TE context parallelism supports sliding windows with the all-gather and all-to-all exchanges only.
         cp_comm_type = "all_gather" if attention.window is not None else "p2p"
         attention.te_attn.set_context_parallel_group(cp_group, cp_ranks, cp_stream, cp_comm_type=cp_comm_type)
@@ -220,14 +223,15 @@ class DoryModelParallelizer(ModelParallelizer):
         if backend.linear != "torch" or backend.te_quantization is not None:
             raise ValueError("Dory tensor parallelism requires backend.linear='torch' without te_fp8 / te_nvfp4.")
 
-    def _apply(self, model: nn.Module, device_mesh: DeviceMesh, *args, **kwargs) -> nn.Module:
+    def _apply(self, model: nn.Module, device_mesh: DeviceMesh, *args: Any, **kwargs: Any) -> nn.Module:
         """Apply Dory's tensor- and context-parallel plans, then the shared AC / FSDP2 flow.
 
         Args:
             model: The Dory model; parallelized in place.
             device_mesh: Full device mesh with (at least) a tensor-parallel dimension and optionally ``cp``.
-            *args: Forwarded to :meth:`ModelParallelizer._apply`.
-            **kwargs: Forwarded to :meth:`ModelParallelizer._apply`; ``tp_shard_plan`` is set to
+            *args: The remaining arguments of :meth:`ModelParallelizer._apply`, forwarded to it (typed there).
+            **kwargs: The keyword arguments of :meth:`ModelParallelizer._apply`, forwarded to it (typed there);
+                ``tp_shard_plan`` is set to
                 :func:`dory_tensor_parallel_plan` when the tensor-parallel size is above 1.
 
         Returns:
@@ -258,7 +262,8 @@ class DoryModelParallelizer(ModelParallelizer):
         fsdp2_backward_prefetch_depth: int = 2,
         fsdp2_forward_prefetch_depth: int = 1,
         reshard_after_forward: bool | None = None,
-        **kwargs,
+        frozen_multimodal_sharding: FrozenMultimodalSharding = "root",
+        ignored_multimodal_params: set[nn.Parameter] | None = None,
     ) -> None:
         """FSDP2-shard the blocks, keeping ``fsdp_root_layers`` in the root unit.
 
@@ -273,7 +278,8 @@ class DoryModelParallelizer(ModelParallelizer):
             fsdp2_backward_prefetch_depth: Number of preceding block units prefetched in backward.
             fsdp2_forward_prefetch_depth: Number of following block units prefetched in forward.
             reshard_after_forward: Reshard policy of the block units; ``None`` reshards all but the last one.
-            **kwargs: Forwarded to the shared implementation.
+            frozen_multimodal_sharding: Forwarded to the shared implementation (Dory has no multimodal modules).
+            ignored_multimodal_params: Forwarded to the shared implementation.
 
         Returns:
             None. The root unit itself is created by the caller.
@@ -291,7 +297,8 @@ class DoryModelParallelizer(ModelParallelizer):
                 fsdp2_backward_prefetch_depth,
                 fsdp2_forward_prefetch_depth,
                 reshard_after_forward,
-                **kwargs,
+                frozen_multimodal_sharding,
+                ignored_multimodal_params,
             )
         units = [layer for layer in dory.backbone.layers if layer.layer_idx not in root_layers]
         for i, layer in enumerate(units):
@@ -306,9 +313,11 @@ class DoryModelParallelizer(ModelParallelizer):
             )
         if not enable_fsdp2_prefetch or reshard_after_forward is False:
             return
-        for i, unit in enumerate(units):
-            forward = units[i + 1 : i + 1 + fsdp2_forward_prefetch_depth]
-            backward = units[max(0, i - fsdp2_backward_prefetch_depth) : i][::-1]
+        # fully_shard turned every unit into an FSDPModule in place.
+        fsdp_units = [cast(FSDPModule, unit) for unit in units]
+        for i, unit in enumerate(fsdp_units):
+            forward = fsdp_units[i + 1 : i + 1 + fsdp2_forward_prefetch_depth]
+            backward = fsdp_units[max(0, i - fsdp2_backward_prefetch_depth) : i][::-1]
             if forward:
                 unit.set_modules_to_forward_prefetch(forward)
             if backward:

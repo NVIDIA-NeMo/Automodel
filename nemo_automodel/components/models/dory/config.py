@@ -21,6 +21,8 @@ halves those counts; this class keeps the block layout that :class:`DoryForCausa
 registered for ``model_type="dory"`` ahead of the built-in one.
 """
 
+from typing import Any
+
 from huggingface_hub.dataclasses import strict
 from transformers import PretrainedConfig
 
@@ -62,11 +64,11 @@ class DoryConfig(PretrainedConfig):
     attention_bias: bool = False
     tie_word_embeddings: bool = False
 
-    def __post_init__(self, **kwargs):
+    def __post_init__(self, **kwargs: Any) -> None:
         """Fill the released Dory defaults for unset ``layer_types``, ``rope_parameters`` and ``n_recurrent_layers``.
 
         Args:
-            **kwargs: Forwarded to ``PretrainedConfig.__post_init__``.
+            **kwargs: Forwarded unchanged to ``PretrainedConfig.__post_init__`` (untyped there).
         """
         if self.layer_types is None:
             self.layer_types = [

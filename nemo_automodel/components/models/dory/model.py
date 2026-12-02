@@ -42,8 +42,9 @@ from __future__ import annotations
 
 import hashlib
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any, TypeAlias, TypedDict, cast
 
 import torch
 import torch.distributed as dist
@@ -55,6 +56,7 @@ from transformers.cache_utils import Cache, DynamicCache, DynamicLayer
 from transformers.generation import GenerationMixin
 from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.modeling_utils import PreTrainedModel
+from typing_extensions import Unpack
 
 from nemo_automodel.components.distributed.activation_checkpointing import unwrap_checkpoint_wrapper
 from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module
@@ -69,6 +71,9 @@ from nemo_automodel.components.models.dory.config import DoryConfig
 from nemo_automodel.components.models.dory.ngpt import normalize_ngpt_weight_, normalize_ngpt_weights
 from nemo_automodel.components.models.dory.parallelization import PARALLELIZER
 from nemo_automodel.shared.import_utils import UnavailableMeta, safe_import_from, safe_import_te
+
+if TYPE_CHECKING:
+    from transformer_engine.common.recipe import Recipe
 
 # Transformer Engine is optional: without it, ``backend.attn="te"`` and FP8 raise when used, and everything else runs
 # on PyTorch.
@@ -94,8 +99,48 @@ __all__ = [
 
 NGPT_EPS = 1e-6
 
+# Per attention kind, the fp32 RoPE tables ``(cos, sin, inv_freq, angles)`` of :meth:`DoryRotaryEmbedding.forward`.
+RopeTables: TypeAlias = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+AutogradContext = ngpt_kernels.AutogradContext
 
-def parse_layer_ids(spec: str | int | list | tuple) -> list[int]:
+
+class PackedSequenceKwargs(TypedDict, total=False):
+    """Packed-sequence (THD) metadata that :meth:`DoryForCausalLM.forward` passes to every attention block.
+
+    Attributes:
+        qkv_format: ``"thd"`` for packed input.
+        cu_seqlens: int32 ``[documents + 1]`` cumulative document lengths (on the tokens' device).
+        cu_seqlens_padded: int32 ``[documents + 1]`` cumulative padded document lengths.
+        max_seqlen: Longest (padded) document length.
+    """
+
+    qkv_format: str
+    cu_seqlens: torch.Tensor
+    cu_seqlens_padded: torch.Tensor
+    max_seqlen: int
+
+
+class _BlockInputs(PackedSequenceKwargs, total=False):
+    """Attention inputs shared by every block of a forward (see :meth:`DoryAttention.forward`)."""
+
+    attention_mask: torch.Tensor | None
+    past_key_values: Cache | None
+    positions: torch.Tensor
+
+
+class BlockKwargs(_BlockInputs, total=False):
+    """Keyword arguments of :meth:`DoryBlock.forward` besides the RoPE tables and the FP8 recipe."""
+
+    cache_layer_idx: int
+
+
+class SegmentKwargs(_BlockInputs, total=False):
+    """Keyword arguments :meth:`DoryBackbone._run_segment` passes to every block (besides its KV-cache slot)."""
+
+    fp8_recipe: Recipe | None
+
+
+def parse_layer_ids(spec: str | int | Sequence[int | str]) -> list[int]:
     """Parse layer ids given as ``"16-55"``, ``"0,2,4-7"``, an int or a list of ints / such strings.
 
     Args:
@@ -140,7 +185,7 @@ class LoopSchedule:
     sampler: str = "torch"
     seed: int = 1234
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         """Validate the fields.
 
         Raises:
@@ -287,7 +332,7 @@ class _WaitCollective(torch.autograd.Function):
     """Identity that waits for an ``AsyncCollectiveTensor`` and returns the plain tensor it wraps."""
 
     @staticmethod
-    def forward(ctx, x: AsyncCollectiveTensor) -> torch.Tensor:
+    def forward(ctx: AutogradContext, x: AsyncCollectiveTensor) -> torch.Tensor:
         """Wait for ``x`` and return the plain tensor it wraps.
 
         Args:
@@ -300,7 +345,7 @@ class _WaitCollective(torch.autograd.Function):
         return x.wait()
 
     @staticmethod
-    def backward(ctx, grad: torch.Tensor) -> torch.Tensor:
+    def backward(ctx: AutogradContext, grad: torch.Tensor) -> torch.Tensor:
         """Identity backward.
 
         Args:
@@ -380,7 +425,7 @@ def _fp8_enabled() -> bool:
     return HAVE_TE and FP8GlobalStateManager.is_fp8_enabled()
 
 
-def _fp8_recipe():
+def _fp8_recipe() -> Recipe | None:
     """The active Transformer Engine FP8 recipe.
 
     Returns:
@@ -409,6 +454,20 @@ def _make_linear(backend: BackendConfig | None, in_features: int, out_features: 
     return nn.Linear(in_features, out_features, bias=False)
 
 
+def _drop_cu_seqlens_padding(cu_seqlens: torch.Tensor) -> torch.Tensor:
+    """Flatten collated cumulative sequence lengths and drop their ``-1000`` padding entries.
+
+    Args:
+        cu_seqlens: int32 cumulative lengths ``[documents + 1]``, or ``[1, padded_documents + 1]`` as collated, padded
+            with ``-1000``.
+
+    Returns:
+        New contiguous int32 tensor ``[documents + 1]``.
+    """
+    flat = cu_seqlens.reshape(-1)
+    return flat[flat != -1000].contiguous()
+
+
 def _local(tensor: torch.Tensor) -> torch.Tensor:
     """The rank-local shard of a tensor-parallel DTensor parameter; plain tensors are returned unchanged.
 
@@ -416,7 +475,8 @@ def _local(tensor: torch.Tensor) -> torch.Tensor:
         tensor: A plain tensor or a ``DTensor`` (e.g. ``Shard(0)`` per-channel scales or projection weights).
 
     Returns:
-        The local shard (``to_local()``, sharing storage, gradients flow back to the DTensor), or ``tensor`` itself.
+        The local shard (``to_local()``, sharing storage, gradients flow back to the DTensor): for ``Shard(0)`` over
+        ``tp`` ranks, ``[n / tp, ...]`` of a global ``[n, ...]``; or ``tensor`` itself.
     """
     return tensor.to_local() if isinstance(tensor, DTensor) else tensor
 
@@ -429,7 +489,7 @@ class _CopyToTensorParallelRegion(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, x: torch.Tensor, group: dist.ProcessGroup) -> torch.Tensor:
+    def forward(ctx: AutogradContext, x: torch.Tensor, group: dist.ProcessGroup) -> torch.Tensor:
         """Return a view of ``x``; its gradient is all-reduced over ``group``.
 
         Args:
@@ -444,7 +504,7 @@ class _CopyToTensorParallelRegion(torch.autograd.Function):
         return x.view_as(x)
 
     @staticmethod
-    def backward(ctx, grad: torch.Tensor) -> tuple[torch.Tensor, None]:
+    def backward(ctx: AutogradContext, grad: torch.Tensor) -> tuple[torch.Tensor, None]:
         """Sum the per-rank input gradients.
 
         Args:
@@ -468,7 +528,7 @@ class _AllReduceSum(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, x: torch.Tensor, group: dist.ProcessGroup) -> torch.Tensor:
+    def forward(ctx: AutogradContext, x: torch.Tensor, group: dist.ProcessGroup) -> torch.Tensor:
         """Return the sum of ``x`` over ``group``, as a new tensor.
 
         Args:
@@ -485,7 +545,7 @@ class _AllReduceSum(torch.autograd.Function):
         return x
 
     @staticmethod
-    def backward(ctx, grad: torch.Tensor) -> tuple[torch.Tensor, None]:
+    def backward(ctx: AutogradContext, grad: torch.Tensor) -> tuple[torch.Tensor, None]:
         """Sum the gradient of the total over the group.
 
         Args:
@@ -570,7 +630,7 @@ def _apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.
 class DoryAttention(nn.Module):
     """GQA attention with RoPE, nGPT q/k normalization, sigmoid output gate and fnGPT output norm."""
 
-    def __init__(self, config: DoryConfig, layer_idx: int, backend=None):
+    def __init__(self, config: DoryConfig, layer_idx: int, backend: BackendConfig | None = None) -> None:
         """Create the projections and nGPT scales of one attention block (full head counts; see the TP plan).
 
         Args:
@@ -641,7 +701,7 @@ class DoryAttention(nn.Module):
         k: torch.Tensor,
         inv_freq: torch.Tensor,
         is_thd: bool,
-        kwargs: dict,
+        kwargs: PackedSequenceKwargs,
         token_freqs: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Rotate queries and keys with Transformer Engine's fused RoPE.
@@ -689,7 +749,7 @@ class DoryAttention(nn.Module):
 
     @torch.compiler.disable
     def _core_attention_te(
-        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, is_thd: bool, kwargs: dict
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, is_thd: bool, kwargs: PackedSequenceKwargs
     ) -> torch.Tensor:
         """Causal (optionally sliding-window) attention with Transformer Engine.
 
@@ -776,7 +836,7 @@ class DoryAttention(nn.Module):
         past_key_values: Cache | None = None,
         cache_layer_idx: int | None = None,
         positions: torch.Tensor | None = None,
-        **kwargs,
+        **kwargs: Unpack[PackedSequenceKwargs],
     ) -> torch.Tensor:
         """Gated nGPT attention.
 
@@ -880,7 +940,7 @@ class DoryAttention(nn.Module):
 class DoryMLP(nn.Module):
     """SwiGLU MLP with nGPT ``suv`` scaling and fnGPT normalization of the activation."""
 
-    def __init__(self, config: DoryConfig, backend=None):
+    def __init__(self, config: DoryConfig, backend: BackendConfig | None = None) -> None:
         """Create the projections and ``suv`` scales (full intermediate size; see the TP plan).
 
         Args:
@@ -908,13 +968,12 @@ class DoryMLP(nn.Module):
         """
         return [(self.gate_proj.weight, 1), (self.up_proj.weight, 1), (self.down_proj.weight, 0)]
 
-    def forward(self, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """nGPT SwiGLU MLP.
 
         Args:
             hidden_states: ``[batch, sequence, hidden]``, or packed ``[tokens, hidden]``; replicated across
                 tensor-parallel ranks.
-            **kwargs: Ignored (uniform block interface).
 
         Returns:
             Output with the shape of ``hidden_states``. Under tensor parallelism, the intermediate dimension is
@@ -948,7 +1007,7 @@ class DoryMLP(nn.Module):
 class DoryBlock(nn.Module):
     """One physical block: a single mixer followed by the nGPT SLERP residual update."""
 
-    def __init__(self, config: DoryConfig, layer_idx: int, backend=None):
+    def __init__(self, config: DoryConfig, layer_idx: int, backend: BackendConfig | None = None) -> None:
         """Create the block's mixer (from ``config.layer_types[layer_idx]``) and its SLERP step ``alpha``.
 
         Args:
@@ -958,7 +1017,8 @@ class DoryBlock(nn.Module):
         """
         super().__init__()
         self.layer_idx = layer_idx
-        self.is_attention = config.layer_types[layer_idx] != "mlp"
+        self.layer_type: str = config.layer_types[layer_idx]
+        self.is_attention = self.layer_type != "mlp"
         self.alpha_scale = config.ngpt_alpha_init / config.initializer_range
         std = config.initializer_range
         self.mixer: DoryAttention | DoryMLP
@@ -973,8 +1033,8 @@ class DoryBlock(nn.Module):
         self,
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
-        fp8_recipe=None,
-        **kwargs,
+        fp8_recipe: Recipe | None = None,
+        **kwargs: Unpack[BlockKwargs],
     ) -> torch.Tensor:
         """Mixer followed by the nGPT SLERP residual update.
 
@@ -998,7 +1058,7 @@ class DoryBlock(nn.Module):
         self,
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
-        **kwargs,
+        **kwargs: Unpack[BlockKwargs],
     ) -> torch.Tensor:
         """:meth:`forward` without the FP8 recipe handling.
 
@@ -1020,7 +1080,7 @@ class DoryBlock(nn.Module):
 class DoryRotaryEmbedding(nn.Module):
     """Per-layer-type RoPE tables (fp32). Frequencies are computed on the activations' device, as in the reference."""
 
-    def __init__(self, config: DoryConfig):
+    def __init__(self, config: DoryConfig) -> None:
         """Record ``head_dim`` and the RoPE base of every attention kind used by ``config.layer_types``.
 
         Args:
@@ -1082,7 +1142,7 @@ class DoryBackbone(nn.Module):
         truncation_depth: int | None = None,
         checkpoint_group_size: int = 0,
         checkpoint_free_layers: int = 0,
-    ):
+    ) -> None:
         """Create the embedding, the blocks and the RoPE module.
 
         Args:
@@ -1101,7 +1161,15 @@ class DoryBackbone(nn.Module):
         self.layers = nn.ModuleList([DoryBlock(config, i, backend) for i in range(config.num_hidden_layers)])
         self.rotary_emb = DoryRotaryEmbedding(config)
 
-    def _run_segment(self, layers, h, rope, cache_offset: int, all_hidden, **kw):
+    def _run_segment(
+        self,
+        layers: list[DoryBlock],
+        h: torch.Tensor,
+        rope: dict[str, RopeTables],
+        cache_offset: int,
+        all_hidden: list[torch.Tensor] | None,
+        **kw: Unpack[SegmentKwargs],
+    ) -> torch.Tensor:
         """Run consecutive blocks of one segment (input / one recurrent loop / output).
 
         With ``checkpoint_group_size = k > 0`` (training), every ``k`` consecutive blocks are one activation
@@ -1135,7 +1203,7 @@ class DoryBackbone(nn.Module):
             return h
         from torch.utils.checkpoint import checkpoint
 
-        def run_group(x, group):
+        def run_group(x: torch.Tensor, group: list[DoryBlock]) -> torch.Tensor:
             """Run one checkpoint group (re-run in backward when checkpointed).
 
             Args:
@@ -1164,7 +1232,14 @@ class DoryBackbone(nn.Module):
                 all_hidden.append(h)
         return h
 
-    def _run(self, layer: DoryBlock, h: torch.Tensor, rope: dict, cache_offset: int, **kw) -> torch.Tensor:
+    def _run(
+        self,
+        layer: DoryBlock,
+        h: torch.Tensor,
+        rope: dict[str, RopeTables],
+        cache_offset: int,
+        **kw: Unpack[SegmentKwargs],
+    ) -> torch.Tensor:
         """Run one block, passing the RoPE tables of its attention kind and its KV-cache slot.
 
         Args:
@@ -1178,10 +1253,9 @@ class DoryBackbone(nn.Module):
         Returns:
             Unit-norm output with the shape and dtype of ``h``.
         """
-        kind = layer.mixer.layer_type if layer.is_attention else None
         return layer(
             h,
-            position_embeddings=rope[kind] if kind is not None else None,
+            position_embeddings=rope[layer.layer_type] if layer.is_attention else None,
             cache_layer_idx=layer.layer_idx + cache_offset,
             **kw,
         )
@@ -1194,7 +1268,7 @@ class DoryBackbone(nn.Module):
         past_key_values: Cache | None = None,
         num_loops: int | None = None,
         output_hidden_states: bool = False,
-        **kwargs,
+        **kwargs: Unpack[PackedSequenceKwargs],
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...] | None]:
         """Input block, ``num_loops`` recurrent loops and output block.
 
@@ -1218,12 +1292,19 @@ class DoryBackbone(nn.Module):
         n_in, n_rec = c.n_input_layers, c.n_recurrent_layers
         num_loops = c.n_recurrent_loops if num_loops is None else num_loops
         rope = self.rotary_emb(positions)
-        kw = dict(attention_mask=attention_mask, past_key_values=past_key_values, positions=positions, **kwargs)
         # Blocks re-enter this FP8 recipe when activation checkpointing replays them in backward (outside autocast).
-        kw["fp8_recipe"] = _fp8_recipe()
+        kw: SegmentKwargs = {
+            **kwargs,
+            "attention_mask": attention_mask,
+            "past_key_values": past_key_values,
+            "positions": positions,
+            "fp8_recipe": _fp8_recipe(),
+        }
         all_hidden = [] if output_hidden_states else None
 
-        h = self._run_segment(list(self.layers[:n_in]), inputs_embeds, rope, 0, all_hidden, **kw)
+        # DoryBlocks, possibly inside the trainer's checkpoint wrappers (which forward attribute access).
+        blocks = cast(list[DoryBlock], list(self.layers))
+        h = self._run_segment(blocks[:n_in], inputs_embeds, rope, 0, all_hidden, **kw)
 
         # Latent recurrence: input_copy initial state, residual input transform, replace output
         # transform, with nGPT boundary normalization.
@@ -1235,14 +1316,14 @@ class DoryBackbone(nn.Module):
             with torch.set_grad_enabled(torch.is_grad_enabled() and loop_idx >= grad_start):
                 h = justnorm(state + input_h)
                 # Independent per-loop KV cache slots: loop i of layer j uses slot i * num_layers + j.
-                recurrent = list(self.layers[n_in : n_in + n_rec])
+                recurrent = blocks[n_in : n_in + n_rec]
                 # Truncated (no-grad) loops record no hidden states: training asks for them only for the final one,
                 # and keeping every block output of an un-checkpointed loop would cost one activation per block.
                 loop_hidden = all_hidden if loop_idx >= grad_start else None
                 h = self._run_segment(recurrent, h, rope, loop_idx * c.num_hidden_layers, loop_hidden, **kw)
                 state = justnorm(h)
 
-        h = self._run_segment(list(self.layers[n_in + n_rec :]), state, rope, 0, all_hidden, **kw)
+        h = self._run_segment(blocks[n_in + n_rec :], state, rope, 0, all_hidden, **kw)
         return h, (tuple(all_hidden) if all_hidden is not None else None)
 
 
@@ -1256,7 +1337,7 @@ class DoryLMHead(nn.Linear):
 
     def __init__(
         self, hidden_size: int, vocab_size: int, initializer_range: float, logits_dtype: torch.dtype | None = None
-    ):
+    ) -> None:
         """Create the bias-free ``[vocab, hidden]`` projection and the ``[vocab]`` logit scale.
 
         Args:
@@ -1317,12 +1398,12 @@ class DoryLMHead(nn.Linear):
 class DoryCache(DynamicCache):
     """Growable full-length KV cache: one slot per (recurrent loop, layer) pair, created on first use."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         """Create an empty cache; slots are added by :meth:`update`."""
         super().__init__()
 
     def update(
-        self, key_states: torch.Tensor, value_states: torch.Tensor, layer_idx: int, *args, **kwargs
+        self, key_states: torch.Tensor, value_states: torch.Tensor, layer_idx: int, *args: Any, **kwargs: Any
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Append keys/values to slot ``layer_idx``, creating the missing slots.
 
@@ -1330,8 +1411,9 @@ class DoryCache(DynamicCache):
             key_states: New keys ``[batch, kv_heads, new_tokens, head_dim]``.
             value_states: New values, same shape as ``key_states``.
             layer_idx: Slot index, ``layer_idx + loop * num_hidden_layers`` of the block execution.
-            *args: Forwarded to ``DynamicCache.update``.
-            **kwargs: Forwarded to ``DynamicCache.update``.
+            *args: Forwarded unchanged to ``DynamicCache.update`` (untyped there; the extras vary across Transformers
+                versions).
+            **kwargs: Forwarded unchanged to ``DynamicCache.update``.
 
         Returns:
             All cached keys and values of that slot, ``[batch, kv_heads, cached_tokens, head_dim]`` each.
@@ -1399,8 +1481,9 @@ class DoryPreTrainedModel(PreTrainedModel):
         """Draw canonical weights from ``N(0, initializer_range)`` and project them onto the unit sphere, in place.
 
         Args:
-            weights: ``(weight, axis)`` pairs (plain tensors or DTensor / CPU-offloaded shards); weights that
-                Transformers marks as loaded from a checkpoint (``_is_hf_initialized``) are skipped.
+            weights: ``(weight, axis)`` pairs of 2-D ``[out, in]`` parameters (plain tensors or DTensor / CPU-offloaded
+                shards), normalized over ``axis`` (1: rows, 0: columns); weights that Transformers marks as loaded
+                from a checkpoint (``_is_hf_initialized``) are skipped.
         """
         from transformers import initialization as init
 
@@ -1469,9 +1552,9 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
         truncation_depth: int | None = None,
         checkpoint_group_size: int = 0,
         checkpoint_free_layers: int = 0,
-        fsdp_root_layers: str | int | list | None = None,
+        fsdp_root_layers: str | int | Sequence[int | str] | None = None,
         logits_dtype: torch.dtype | None = None,
-    ):
+    ) -> None:
         """Build the model; the arguments are documented on the class.
 
         Raises:
@@ -1602,7 +1685,8 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
         """
         weights = [(self.backbone.embeddings.weight, 1)]
         for layer in self.backbone.layers:
-            weights += layer.mixer.ngpt_weights()
+            # A DoryBlock, possibly inside the trainer's checkpoint wrapper (which forwards attribute access).
+            weights += cast(DoryBlock, layer).mixer.ngpt_weights()
         weights += self.lm_head.ngpt_weights()
         by_id = {id(p): n for n, p in self.named_parameters()}
         return [(by_id[id(weight)], weight, axis) for weight, axis in weights if id(weight) in by_id]
@@ -1687,8 +1771,8 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
         attention_mask: torch.Tensor | None = None,
         inputs_embeds: torch.Tensor | None = None,
         use_cache: bool = True,
-        **kwargs,
-    ):
+        **kwargs: Any,
+    ) -> dict[str, Any]:
         """Prepare one ``generate`` step's model inputs, starting a :class:`DoryCache` when caching.
 
         Args:
@@ -1697,7 +1781,8 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
             attention_mask: ``[batch, total_sequence]`` (1 = valid token, left padding).
             inputs_embeds: Optional ``[batch, sequence, hidden]`` embeddings for the first step.
             use_cache: Whether to keep a KV cache.
-            **kwargs: Forwarded to ``GenerationMixin.prepare_inputs_for_generation``.
+            **kwargs: Generation model kwargs, forwarded unchanged to ``GenerationMixin.prepare_inputs_for_generation``
+                (which leaves them untyped).
 
         Returns:
             The keyword arguments of :meth:`forward` for this step.
@@ -1752,7 +1837,10 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
             compute_logits: ``False`` skips the LM head (fused-loss training reads ``hidden_states`` instead).
             num_loops: Recurrent loops for this call; defaults to the drawn training loop count or
                 ``config.n_recurrent_loops``.
-            **kwargs: Packed-sequence metadata (``qkv_format="thd"``, ``cu_seqlens``, ``max_seqlen``).
+            **kwargs: Batch keys from the collater or ``generate``; only the packed-sequence metadata is read
+                (``qkv_format="thd"``, int32 ``cu_seqlens`` / ``cu_seqlens_padded``, possibly padded with ``-1000``,
+                and ``max_seqlen`` as an int or a one-element tensor). Typed ``Any`` because the set of keys and
+                their types depends on the caller; they are converted to :class:`PackedSequenceKwargs` here.
 
         Returns:
             :class:`CausalLMOutputWithPast` with ``logits`` ``[batch, sequence, vocab]`` (packed: ``[1, tokens,
@@ -1773,8 +1861,8 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
             )
         if num_loops is None and self.training:
             num_loops = self._train_num_loops
-        for key in ("cache_position", "logits_to_keep", "padding_mask", "output_attentions"):
-            kwargs.pop(key, None)
+        # Only the packed-sequence metadata reaches the blocks; other batch / generate keys are not used.
+        packed: PackedSequenceKwargs = {}
         if inputs_embeds is None:
             inputs_embeds = _wait(self.backbone.embeddings(input_ids))
         if is_thd:
@@ -1784,14 +1872,14 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
             if position_ids is None:
                 raise ValueError("Packed THD input requires position_ids.")
             positions = position_ids.reshape(-1)
-            for key in ("cu_seqlens", "cu_seqlens_padded"):
-                value = kwargs.get(key)
-                if value is not None:
-                    value = value.reshape(-1)
-                    kwargs[key] = value[value != -1000].contiguous()
+            packed["qkv_format"] = "thd"
+            if kwargs.get("cu_seqlens") is not None:
+                packed["cu_seqlens"] = _drop_cu_seqlens_padding(kwargs["cu_seqlens"])
+            if kwargs.get("cu_seqlens_padded") is not None:
+                packed["cu_seqlens_padded"] = _drop_cu_seqlens_padding(kwargs["cu_seqlens_padded"])
             if kwargs.get("max_seqlen") is not None:
                 # A one-element tensor (collated batches) or an int.
-                kwargs["max_seqlen"] = int(kwargs["max_seqlen"])
+                packed["max_seqlen"] = int(kwargs["max_seqlen"])
             attention_mask = None
         else:
             if use_cache and past_key_values is None:
@@ -1818,7 +1906,7 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
             past_key_values=past_key_values if use_cache else None,
             num_loops=num_loops,
             output_hidden_states=bool(output_hidden_states),
-            **kwargs,
+            **packed,
         )
         if output_hidden_states:
             all_hidden = all_hidden + (hidden,)

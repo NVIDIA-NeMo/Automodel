@@ -38,7 +38,9 @@ __all__ = ["normalize_ngpt_weight_", "normalize_ngpt_weights"]
 
 
 @torch.no_grad()
-def normalize_ngpt_weights(specs: Iterable[tuple[str, torch.Tensor, int]], optimizer=None, eps: float = 1e-6) -> None:
+def normalize_ngpt_weights(
+    specs: Iterable[tuple[str, torch.Tensor, int]], optimizer: torch.optim.Optimizer | None = None, eps: float = 1e-6
+) -> None:
     """Project trainable canonical weights back onto the unit sphere.
 
     Args:
@@ -116,7 +118,7 @@ def _normalize_(local: torch.Tensor, axis: int, param: torch.Tensor, eps: float)
     local.copy_((local.float() / (sq.sqrt() + eps)).to(local.dtype))
 
 
-def _reduction_groups(param: torch.Tensor, axis: int) -> list:
+def _reduction_groups(param: torch.Tensor, axis: int) -> list[dist.ProcessGroup]:
     """Process groups across which ``axis`` is sharded (the sum of squares must be reduced over them).
 
     Args:
@@ -136,7 +138,7 @@ def _reduction_groups(param: torch.Tensor, axis: int) -> list:
     ]
 
 
-def _iter_optimizers(optimizer) -> list:
+def _iter_optimizers(optimizer: torch.optim.Optimizer | None) -> list[torch.optim.Optimizer]:
     """Return the underlying optimizers (unwrapping Lightning and chained optimizers).
 
     Args:
@@ -152,7 +154,9 @@ def _iter_optimizers(optimizer) -> list:
     return list(getattr(inner, "chained_optimizers", [inner]))
 
 
-def _get_master(optimizer, param) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+def _get_master(
+    optimizer: torch.optim.Optimizer | None, param: torch.Tensor
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     """Find the optimizer master copy of ``param``.
 
     Only low-precision parameters have a master copy that the optimizer updates: Transformer Engine's FusedAdam
