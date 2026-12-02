@@ -24,7 +24,6 @@ import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -83,7 +82,7 @@ class BenchmarkSummary:
         if tokens_per_second > 0:
             self._steps.append(_Step(step, tokens, tokens / tokens_per_second, mfu))
 
-    def summarize(self, world_size: int) -> dict[str, Any]:
+    def summarize(self, world_size: int) -> dict[str, int | float | None]:
         """Average the steps after the warmup, under the field names of the legacy benchmark summary.
 
         Args:
@@ -120,7 +119,7 @@ class BenchmarkSummary:
             "local_batch_size": self.config.local_batch_size,
         }
 
-    def report(self, world_size: int) -> dict[str, Any]:
+    def report(self, world_size: int) -> dict[str, int | float | None]:
         """Log the summary, and write it as JSON when the config names a path. Call it on one rank.
 
         Args:
@@ -137,7 +136,7 @@ class BenchmarkSummary:
         return summary
 
 
-def format_benchmark_summary(summary: dict[str, Any]) -> str:
+def format_benchmark_summary(summary: dict[str, int | float | None]) -> str:
     """The log line of a summary from :meth:`BenchmarkSummary.summarize`.
 
     Args:
@@ -163,7 +162,7 @@ def format_benchmark_summary(summary: dict[str, Any]) -> str:
     return line
 
 
-def write_benchmark_summary(summary: dict[str, Any], path: str | Path) -> Path:
+def write_benchmark_summary(summary: dict[str, int | float | None], path: str | Path) -> Path:
     """Write a summary as JSON, creating the parent directory.
 
     Args:

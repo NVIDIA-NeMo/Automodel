@@ -39,10 +39,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_Canonicalizer = Callable[[tuple[Any, ...], dict[str, Any]], tuple[tuple[Any, ...], dict[str, Any]]]
+_Canonicalizer = Callable[[tuple[Any, ...], dict[str, Any]], tuple[tuple[Any, ...], dict[str, Any]]]  # noqa: ANN401
 
 
-def _get_make_graphed_callables() -> Callable[..., Any]:
+def _get_make_graphed_callables() -> Callable[..., Any]:  # noqa: ANN401
     """Load Transformer Engine's graph helper only when the feature is enabled."""
     has_te, _transformer_engine = safe_import_te()
     if not has_te:
@@ -57,7 +57,7 @@ def _get_make_graphed_callables() -> Callable[..., Any]:
     return make_graphed_callables
 
 
-def _tensor_metadata(tensor: torch.Tensor) -> tuple[Any, ...]:
+def _tensor_metadata(tensor: torch.Tensor) -> tuple[Any, ...]:  # noqa: ANN401
     """Return metadata that must stay invariant across graph replays.
 
     Args:
@@ -79,7 +79,7 @@ def _tensor_metadata(tensor: torch.Tensor) -> tuple[Any, ...]:
     )
 
 
-def _named_buffer_storage(target: nn.Module) -> tuple[tuple[Any, ...], ...]:
+def _named_buffer_storage(target: nn.Module) -> tuple[tuple[Any, ...], ...]:  # noqa: ANN401
     """Return buffer identities and storage properties captured by a graph."""
     signatures = []
     for name, buffer in target.named_buffers():
@@ -121,7 +121,7 @@ def _alias_pattern(tensors: Sequence[torch.Tensor]) -> tuple[int, ...]:
     return tuple(pattern)
 
 
-def _is_transformer_engine_pybind_enum(value: Any) -> bool:
+def _is_transformer_engine_pybind_enum(value: Any) -> bool:  # noqa: ANN401
     """Return whether ``value`` is an immutable enum exported by TE's extension."""
     value_type = type(value)
     members = getattr(value_type, "__members__", None)
@@ -134,7 +134,7 @@ def _is_transformer_engine_pybind_enum(value: Any) -> bool:
     )
 
 
-def _same_control_value(expected: Any, actual: Any) -> bool:
+def _same_control_value(expected: Any, actual: Any) -> bool:  # noqa: ANN401
     """Compare non-tensor graph controls without invoking tensor-like equality."""
     if type(expected) is not type(actual):
         return False
@@ -159,7 +159,7 @@ def _same_control_value(expected: Any, actual: Any) -> bool:
     return expected is actual
 
 
-def _describe_control_value(value: Any) -> str:
+def _describe_control_value(value: Any) -> str:  # noqa: ANN401
     """Return a bounded diagnostic for one non-tensor graph control."""
     type_name = f"{type(value).__module__}.{type(value).__qualname__}"
     try:
@@ -176,14 +176,14 @@ class _CapturedCall:
     """Detached sample inputs and the invariants required for a safe replay."""
 
     tree_spec: TreeSpec
-    template_leaves: tuple[Any, ...]
+    template_leaves: tuple[Any, ...]  # noqa: ANN401
     tensor_positions: tuple[int, ...]
     tensor_input_indices: tuple[int, ...]
     sample_tensors: tuple[torch.Tensor, ...]
-    tensor_metadata: tuple[tuple[Any, ...], ...]
+    tensor_metadata: tuple[tuple[Any, ...], ...]  # noqa: ANN401
 
     @classmethod
-    def from_call(cls, args: tuple[Any, ...], kwargs: dict[str, Any]) -> _CapturedCall:
+    def from_call(cls, args: tuple[Any, ...], kwargs: dict[str, Any]) -> _CapturedCall:  # noqa: ANN401
         leaves, tree_spec = tree_flatten((args, kwargs))
         tensor_positions = tuple(index for index, leaf in enumerate(leaves) if isinstance(leaf, torch.Tensor))
         tensors = tuple(leaves[index] for index in tensor_positions)
@@ -219,7 +219,7 @@ class _CapturedCall:
             tensor_metadata=tuple(_tensor_metadata(tensor) for tensor in unique_tensors),
         )
 
-    def rebuild(self, tensors: Sequence[torch.Tensor]) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    def rebuild(self, tensors: Sequence[torch.Tensor]) -> tuple[tuple[Any, ...], dict[str, Any]]:  # noqa: ANN401
         """Reconstruct the target call and its aliases from unique tensor inputs."""
         if len(tensors) != len(self.sample_tensors):
             raise RuntimeError(f"Expected {len(self.sample_tensors)} unique tensor inputs, got {len(tensors)}")
@@ -229,7 +229,7 @@ class _CapturedCall:
         args, kwargs = tree_unflatten(leaves, self.tree_spec)
         return args, kwargs
 
-    def validate(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[bool, str, tuple[torch.Tensor, ...]]:
+    def validate(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[bool, str, tuple[torch.Tensor, ...]]:  # noqa: ANN401
         """Validate a replay call and return its flattened tensor inputs."""
         leaves, tree_spec = tree_flatten((args, kwargs))
         if tree_spec != self.tree_spec:
@@ -282,7 +282,7 @@ class _TensorOnlyCallAdapter(nn.Module):
         self.target = target
         self.captured_call = captured_call
 
-    def forward(self, *tensor_inputs: torch.Tensor) -> Any:
+    def forward(self, *tensor_inputs: torch.Tensor) -> Any:  # noqa: ANN401
         """Rebuild and execute the captured target call."""
         args, kwargs = self.captured_call.rebuild(tensor_inputs)
         return self.target(*args, **kwargs)
@@ -371,7 +371,7 @@ class _ExplicitParameterCallAdapter(nn.Module):
             )
         return dynamic_inputs + tuple(parameter for _name, parameter in named_parameters)
 
-    def forward(self, *tensor_inputs: torch.Tensor) -> Any:
+    def forward(self, *tensor_inputs: torch.Tensor) -> Any:  # noqa: ANN401
         """Run the target with explicit parameter values."""
         expected_inputs = self.dynamic_input_count + len(self.parameter_names)
         if len(tensor_inputs) != expected_inputs:
@@ -436,7 +436,7 @@ class _PartialGraphEntry:
         self._capture_owner_unsharded = False
         self._closed = False
 
-    def _canonicalize(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    def _canonicalize(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[tuple[Any, ...], dict[str, Any]]:  # noqa: ANN401
         if self.canonicalizer is None:
             return args, kwargs
         return self.canonicalizer(args, kwargs)
@@ -446,7 +446,7 @@ class _PartialGraphEntry:
         if self._closed:
             raise RuntimeError(f"Partial CUDA graph entry {self.name!r} is closed")
 
-        def record_call(_module: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+        def record_call(_module: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:  # noqa: ANN401
             canonical_args, canonical_kwargs = self._canonicalize(args, kwargs)
             if self.captured_call is None:
                 self.captured_call = _CapturedCall.from_call(canonical_args, canonical_kwargs)
@@ -563,7 +563,7 @@ class _PartialGraphEntry:
         self.capture_count = len(adapters)
         self._captured_training = self.target.training
 
-        def dispatch(*args: Any, **kwargs: Any) -> Any:
+        def dispatch(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
             try:
                 canonical_args, canonical_kwargs = self._canonicalize(args, kwargs)
                 validation_results = tuple(
@@ -614,8 +614,9 @@ class _PartialGraphEntry:
 
 
 def _canonicalize_bf16_fused_attention(
-    args: tuple[Any, ...], kwargs: dict[str, Any]
-) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    args: tuple[Any, ...],  # noqa: ANN401
+    kwargs: dict[str, Any],  # noqa: ANN401
+) -> tuple[tuple[Any, ...], dict[str, Any]]:  # noqa: ANN401
     """Remove ignored FP8 metadata while requiring the DPA compute itself to be BF16."""
     if kwargs.get("fp8", False):
         raise RuntimeError("partial attention CUDA graphs require BF16 dot-product attention")

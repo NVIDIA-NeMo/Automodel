@@ -7,6 +7,7 @@ from __future__ import annotations
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
+from types import TracebackType
 from typing import Any
 
 import torch
@@ -58,7 +59,7 @@ class TimerBase(ABC):
         self,
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
-        exc_tb: Any,
+        exc_tb: TracebackType | None,
     ) -> None:
         """
         Stop the timer when exiting a context using the configured barrier option.
@@ -187,10 +188,10 @@ class Timer(TimerBase):
         self._active_time = 0.0
         self._started = False
         # Note that None will default to the global process group
-        self._barrier_group: Any = None
+        self._barrier_group: torch.distributed.ProcessGroup | None = None
         self._start_time = time.time()
 
-    def set_barrier_group(self, barrier_group: Any) -> None:
+    def set_barrier_group(self, barrier_group: torch.distributed.ProcessGroup | None) -> None:
         """
         Sets barrier group.
 
@@ -525,7 +526,7 @@ class Timers:
     def write(
         self,
         names: Sequence[str],
-        writer: Any,
+        writer: Any,  # noqa: ANN401
         iteration: int,
         normalizer: float = 1.0,
         reset: bool = True,
@@ -559,7 +560,7 @@ class Timers:
     def write_to_wandb(
         self,
         names: Sequence[str],
-        writer: Any,
+        writer: Any,  # noqa: ANN401
         iteration: int,
         normalizer: float = 1.0,
         reset: bool = True,

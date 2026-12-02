@@ -77,7 +77,7 @@ class SketchSettings:
         object.__setattr__(self, "target_parameters", tuple(self.target_parameters))
         object.__setattr__(self, "target_prefixes", tuple(self.target_prefixes))
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, str | int | float | bool | list[str]]:
         """Plain-value form stored in optimizer ``param_groups`` for checkpoints."""
         return {
             "rank": self.rank,
@@ -213,13 +213,13 @@ class _AccumulateSketch(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx: Any, output: Tensor, projected: Tensor, sketch: Tensor) -> Tensor:  # type: ignore[override]
+    def forward(ctx: Any, output: Tensor, projected: Tensor, sketch: Tensor) -> Tensor:  # type: ignore[override]  # noqa: ANN401
         ctx.save_for_backward(projected)
         ctx.sketch = sketch
         return output
 
     @staticmethod
-    def backward(ctx: Any, *grad_outputs: Tensor) -> tuple[Tensor, None, None]:  # type: ignore[override]
+    def backward(ctx: Any, *grad_outputs: Tensor) -> tuple[Tensor, None, None]:  # type: ignore[override]  # noqa: ANN401
         (gradient,) = grad_outputs
         (projected,) = ctx.saved_tensors
         with torch.no_grad():
@@ -235,13 +235,13 @@ class _ProjectWeightGradient(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx: Any, weight: Tensor, state: "SketchState", row_offset: int) -> Tensor:  # type: ignore[override]
+    def forward(ctx: Any, weight: Tensor, state: "SketchState", row_offset: int) -> Tensor:  # type: ignore[override]  # noqa: ANN401
         ctx.state = state
         ctx.row_offset = row_offset
         return weight.view_as(weight)
 
     @staticmethod
-    def backward(ctx: Any, *grad_outputs: Tensor) -> tuple[None, None, None]:  # type: ignore[override]
+    def backward(ctx: Any, *grad_outputs: Tensor) -> tuple[None, None, None]:  # type: ignore[override]  # noqa: ANN401
         (gradient,) = grad_outputs
         state: SketchState = ctx.state
         rows = gradient.reshape(-1, gradient.shape[-1])
@@ -330,7 +330,7 @@ class SketchState:
         self.swapped_weight = weight
         cast(dict[str, Tensor | None], module._parameters)[self.weight_name] = projected
 
-    def expert_post_hook(self, module: nn.Module, inputs: tuple[Tensor, ...], output: Any) -> None:
+    def expert_post_hook(self, module: nn.Module, inputs: tuple[Tensor, ...], output: Any) -> None:  # noqa: ANN401
         """Restore the real parameter after the fused expert forward."""
         if self.swapped_weight is not None:
             cast(dict[str, Tensor | None], module._parameters)[self.weight_name] = self.swapped_weight

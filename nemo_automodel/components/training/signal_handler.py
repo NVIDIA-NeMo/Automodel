@@ -52,12 +52,12 @@ def get_device(local_rank: int | None = None) -> torch.device:
 
 
 def all_gather_item(
-    item: Any,
+    item: Any,  # noqa: ANN401
     dtype: torch.dtype,
     group: torch.distributed.ProcessGroup | None = None,
     async_op: bool = False,
     local_rank: int | None = None,
-) -> list[Any]:
+) -> list[Any]:  # noqa: ANN401
     """Perform an all_gather operation on a single Python object.
 
     Converts the item to a tensor, performs all_gather, and converts back to a list
@@ -169,7 +169,7 @@ class DistributedSignalHandler:
         self._signal_received = False
         self.released = False
 
-        def handler(signum: int, frame: Any | None) -> None:
+        def handler(signum: int, frame: types.FrameType | None) -> None:
             logging.info("Received signal {}, initiating graceful stop".format(signum))
             self._signal_received = True
 

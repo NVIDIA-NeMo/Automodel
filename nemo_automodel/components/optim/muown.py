@@ -362,7 +362,9 @@ class Muown(_MuonBase):
                         )
 
     def _create_adamw_tasks(
-        self, param_groups: list[dict[str, Any]], algo_name: str = "adamw"
+        self,
+        param_groups: list[dict[str, Any]],  # noqa: ANN401
+        algo_name: str = "adamw",
     ) -> Generator[AsyncTask, None, None]:
         """Schedule PyTorch AdamW for the non-matrix parameter groups.
 
@@ -381,7 +383,7 @@ class Muown(_MuonBase):
             else:
                 yield AsyncTask(self._update_adamw_group(group))
 
-    def _update_adamw_group(self, group: dict[str, Any]) -> Generator[None, None, None]:
+    def _update_adamw_group(self, group: dict[str, Any]) -> Generator[None, None, None]:  # noqa: ANN401
         """Apply AdamW to local shards using PyTorch's reference arithmetic.
 
         Args:
@@ -432,7 +434,9 @@ class Muown(_MuonBase):
         yield
 
     def _create_muon_tasks(
-        self, param_groups: list[dict[str, Any]], algo_name: str = "muon"
+        self,
+        param_groups: list[dict[str, Any]],  # noqa: ANN401
+        algo_name: str = "muon",
     ) -> Generator[AsyncTask, None, None]:
         """Schedule groups with matrix layouts and ownership documented by Muown.
 
@@ -464,7 +468,7 @@ class Muown(_MuonBase):
     def _update_batch(
         self,
         params: list[Tensor],
-        group: dict[str, Any],
+        group: dict[str, Any],  # noqa: ANN401
         shard_dim: int | None,
         process_group: dist.ProcessGroup | None,
         world_size: int,

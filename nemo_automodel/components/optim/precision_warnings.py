@@ -34,7 +34,7 @@ _TORCH_ADAM_TARGETS = {
 def warn_if_torch_adam_with_bf16_params(
     *,
     optimizer: Optimizer | Iterable[Optimizer] | None = None,
-    optimizer_cfg: Any | None = None,
+    optimizer_cfg: Any | None = None,  # noqa: ANN401
     parameters: Iterable[torch.nn.Parameter] | None = None,
     is_peft: bool = False,
     context: str = "recipe",
@@ -74,7 +74,7 @@ def _is_torch_adam_optimizer(optimizer: Optimizer | Iterable[Optimizer] | None) 
     return any(isinstance(opt, (torch.optim.Adam, torch.optim.AdamW)) for opt in optimizers)
 
 
-def _is_torch_adam_config(optimizer_cfg: Any | None) -> bool:
+def _is_torch_adam_config(optimizer_cfg: Any | None) -> bool:  # noqa: ANN401
     target = getattr(optimizer_cfg, "_target_", None)
     if target is None and isinstance(optimizer_cfg, dict):
         target = optimizer_cfg.get("_target_", None)

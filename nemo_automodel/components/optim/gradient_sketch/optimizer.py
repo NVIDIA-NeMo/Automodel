@@ -88,7 +88,7 @@ class GradientSketchOptimizer(torch.optim.Optimizer):
         group["params"] = [p for p in group["params"] if id(p) not in targets and p.requires_grad]
         self.native = native
         self.anchor_handle = (
-            cast(Any, model).get_input_embeddings().register_forward_hook(self._anchor)
+            cast(Any, model).get_input_embeddings().register_forward_hook(self._anchor)  # noqa: ANN401
             if hasattr(model, "get_input_embeddings")
             else None
         )
@@ -183,7 +183,7 @@ class GradientSketchOptimizer(torch.optim.Optimizer):
         self.ready = False
 
     @torch.no_grad()
-    def synchronize_and_clip(self, process_group: Any, max_norm: float | None) -> Tensor:
+    def synchronize_and_clip(self, process_group: dist.ProcessGroup | None, max_norm: float | None) -> Tensor:
         """Average sketches across data-parallel ranks, then clip the implied gradient globally.
 
         After the all-reduce every rank holds the full averaged sketch, so the sketch part of the
@@ -254,7 +254,7 @@ class GradientSketchOptimizer(torch.optim.Optimizer):
                 )
 
     @torch.no_grad()
-    def _verify_shared_projections(self, process_group: Any) -> None:
+    def _verify_shared_projections(self, process_group: dist.ProcessGroup | None) -> None:
         fingerprint = torch.stack([layer.projection.double().sum() for layer in self.layers])
         lowest, highest = fingerprint.clone(), fingerprint.clone()
         dist.all_reduce(lowest, op=dist.ReduceOp.MIN, group=process_group)
@@ -386,7 +386,7 @@ class GradientSketchOptimizer(torch.optim.Optimizer):
         for key, target in expected.items():
             _rows(target).copy_(_rows(sketch_state[key]).to(torch.float32))
 
-    def state_dict(self) -> dict[str, Any]:
+    def state_dict(self) -> dict[str, Any]:  # noqa: ANN401
         """Pack ``param_groups[0]`` (settings, ``update_count``) with the native optimizer's own state dict.
 
         The native half comes from ``native.state_dict()`` so an optimizer with its own
@@ -400,7 +400,7 @@ class GradientSketchOptimizer(torch.optim.Optimizer):
         packed["state"] = {index + offset: value for index, value in native_state.items()}
         return packed
 
-    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:  # noqa: ANN401
         """Load native state, group settings and ``update_count`` from :meth:`state_dict`.
 
         The native half is handed to ``native.load_state_dict`` (``torch.optim.Optimizer``
