@@ -1,11 +1,8 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # HellaSwag 20-step LoRA qualification recipe: EP32 / DP32 without pipeline parallelism, 8 nodes / 32 GB200.
-# The frozen BF16 base needs no pipeline stages. The layout was sized on one node that holds its per-rank
-# weights (64 layers, 32 experts over EP4, random initialization, balanced gate, two 4096-token mock rows
-# per rank): 118.1 GiB peak per GPU and 1,253 tokens/s/GPU. It has not been run on 8 nodes or with the
-# released weights. The same replica of EP16 on 16 GPUs peaked at 163 GiB with one 4096-token row per rank
-# and ran out of memory with two.
+# The frozen BF16 base needs no pipeline stages. This layout has not been run on 8 nodes or with the released
+# weights.
 recipe: TrainFinetuneRecipeForNextTokenPrediction
 seed: 1234
 step_scheduler:
