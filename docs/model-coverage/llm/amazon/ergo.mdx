@@ -12,8 +12,8 @@ stored parameters. NeMo AutoModel provides a native model implementation,
 SentencePiece tokenizer, checkpoint adapter, and distributed fine-tuning recipes
 for the full 64-layer Ergo checkpoint.
 
-These recipes load a prepared local Ergo checkpoint. Obtain the access-controlled
-source weights for your environment and prepare them as described below.
+These recipes load a local copy of the published BF16 weights,
+[Amazon-FMR/Ergo-bf16](https://huggingface.co/Amazon-FMR/Ergo-bf16) on Hugging Face.
 
 <Note>
 The complete model finished the HellaSwag and Tulu 3 training runs reported
@@ -70,31 +70,17 @@ EP overlaps the data/context mesh: EP64 / PP2 / CP64 uses 128 GPUs, not
 
 Follow the [installation instructions](/get-started/installation) and the
 [Slurm cluster guide](/job-launchers/slurm-cluster). The measured environment
-requires HybridEP, Transformer Engine for Tulu attention and FusedAdam, and
+requires HybridEP, Transformer Engine for FusedAdam and Tulu attention, and
 Cut Cross-Entropy for the fused loss.
 
-The source checkpoint stores experts in range-based blocks and lacks a standard
-weight index. Convert it once into a separate directory:
-
-```bash
-uv run python tools/checkpoint/prepare_ergo.py /path/to/source/model --verify-only
-uv run python tools/checkpoint/prepare_ergo.py /path/to/source/model /path/to/prepared-ergo
-```
-
-The converter renames and transposes tensors, exposes individual experts, and
-writes an index so each PP stage and EP rank can load its own weights. It checks
-headers, tensor coverage, duplicate expert ranges, and free space, streams
-bounded chunks, and publishes the index last. Header validation does not verify
-payload checksums; an interrupted import needs a new destination.
-
-Router import rounds weights through BF16 once by default to match the pinned
-serving loader. `--preserve-router` selects a different import policy. Training
-checkpoint exports preserve updated FP32 values. Reuse the prepared checkpoint
-when changing batch size, learning rate, or parallelism; those changes do not
-require another conversion.
+Download [Amazon-FMR/Ergo-bf16](https://huggingface.co/Amazon-FMR/Ergo-bf16)
+(about 2.2 TB) to storage that every worker can read. The weights load as
+downloaded, with no conversion step: each PP stage and EP rank reads its own
+layers and experts through the standard weight index. Reuse the same download
+when changing batch size, learning rate, or parallelism.
 
 Keep runtime code, compiler caches, dataset caches, and logs on node-local
-storage. The measured runs reused the prepared shared checkpoint, with local
+storage. The measured runs reused one shared checkpoint, with local
 metadata/indexes and bounded staging of reusable runtime and dataset archives.
 They did not copy the entire checkpoint to every node.
 
@@ -107,6 +93,55 @@ into too few rows for a complete DP64 batch. With `drop_last: true`, only
 complete batches contribute to validation.
 
 ### Tulu 3: Packed Sequences with Context Parallelism
+
+The Tulu recipe reads packs that are prepared once and saved to disk; it does
+not tokenize or pack at startup. Packs made with another model's tokenizer
+cannot be reused. Prepare them as follows:
+
+1. Tokenize `allenai/tulu-3-sft-mixture` with the Ergo tokenizer through
+   `ChatDataset`, without padding or truncation. Only assistant turns are
+   supervised.
+2. Shuffle the documents with seed 1234.
+3. Pack them into 131,072-token THD rows with `pack_dataset`. A conversation
+   longer than a row is dropped whole. Each document is aligned to
+   `2 * cp_size` tokens: 64 for the recipe's CP32, 128 for CP64.
+4. Shuffle the packed rows with the same seed and save them at the recipe's
+   `dataset.dataset_path`.
+
+```python
+import random
+
+from torch.utils.data import Subset
+
+from nemo_automodel import NeMoAutoTokenizer
+from nemo_automodel.components.datasets.llm.chat_dataset import ChatDatasetConfig
+from nemo_automodel.components.datasets.llm.packed_sequence import pack_dataset
+
+seed = 1234
+tokenizer = NeMoAutoTokenizer.from_pretrained("/path/to/Ergo-bf16")
+dataset = ChatDatasetConfig(
+    path_or_dataset_id="allenai/tulu-3-sft-mixture",
+    split="train",
+    padding=False,
+    truncation=False,
+    unshifted=False,
+).build(tokenizer=tokenizer)
+indices = list(range(len(dataset)))
+random.Random(seed).shuffle(indices)
+packs = pack_dataset(
+    Subset(dataset, indices),
+    split=None,
+    packed_sequence_size=131072,
+    max_packs=416,  # 50 updates of 8 rows, plus 16 spare rows
+    padding_idx=tokenizer.pad_token_id,
+    drop_long_samples=True,
+    cp_size=1,
+    pad_to_multiple_of=64,  # 128 for CP64
+).shuffle(seed=seed)
+packs.save_to_disk("data/ergo_tulu3_packed128k/train")
+```
+
+This step needs the tokenizer files only: no model weights and no GPU.
 
 CP64 requires document alignment to 128 tokens (`2 * cp_size`). The measured
 CP64 run used a separately retained 128-aligned dataset; changing only the
@@ -126,7 +161,7 @@ and dataset variables to locations visible to every worker, and choose a
 node-local output directory on each node:
 
 ```bash
-export ERGO_CHECKPOINT=/path/to/prepared-ergo
+export ERGO_CHECKPOINT=/path/to/Ergo-bf16
 export ERGO_HELLASWAG_DATASET=/path/to/hellaswag
 export ERGO_OUTPUT_DIR=/raid/ergo-output
 export WANDB_ENTITY=your-wandb-entity
@@ -148,6 +183,9 @@ torchrun --nnodes=32 --nproc-per-node=4 \
   -m nemo_automodel.cli.app \
   examples/llm_finetune/ergo/ergo_hellaswag_sft_pp2_ep64.yaml \
   --model.pretrained_model_name_or_path "${ERGO_CHECKPOINT}" \
+  --dataset.path_or_dataset="${ERGO_HELLASWAG_DATASET}" \
+  --validation_dataset.path_or_dataset="${ERGO_HELLASWAG_DATASET}" \
+  --checkpoint.checkpoint_dir="${ERGO_OUTPUT_DIR}/hellaswag" \
   --model.backend.compile_norm=true \
   --wandb.enable=true --wandb.mode=online \
   --wandb.entity="${WANDB_ENTITY}" --wandb.project="${WANDB_PROJECT}" \
@@ -215,6 +253,11 @@ so these measurements do not qualify full-release checkpoint save/resume.
 | First to last training loss | 2.2435 to 1.7765 | 0.7332 to 0.6113 |
 | Validation loss | 1.8048 after update 10 | Not measured |
 | Allocation elapsed time | 14m 49s | 46m 38s |
+
+The HellaSwag run was measured with FP32 master weights in the model and AdamW.
+The recipe has since moved to BF16 weights with TE FusedAdam, which keeps the
+FP32 master weights in the optimizer, as the Tulu recipe does. That setting has
+not been rerun on the full model.
 
 Allocation times include preparation and cleanup; they are not training-only
 benchmarks. HellaSwag supervises correct endings, while Tulu supervises assistant

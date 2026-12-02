@@ -922,9 +922,19 @@ class HybridEPPipelineRuntimeInitializer:
         return capacity if combine_chunk <= 0 else -(-capacity // combine_chunk) * combine_chunk
 
     def _resolve_group_capacity(self, *, num_tokens: int, device: torch.device) -> int:
-        """Return the EP-group maximum JIT capacity for this batch."""
+        """Return the EP-group maximum JIT capacity for this batch.
+
+        ``prepare()`` runs before every pipeline step, so the group maximum costs an all-reduce and a
+        host read per step. With ``equal_token_counts`` every EP rank dispatches the same row count by
+        contract (fixed-shape batches), so the local capacity is the group maximum, as in ``dispatch()``.
+        Every rank reads the same setting, so either all ranks enter the all-reduce or none does.
+        """
         capacity = self.required_capacity(num_tokens)
-        if not torch.distributed.is_initialized() or torch.distributed.get_world_size(self.manager.group) == 1:
+        if (
+            self.manager.equal_token_counts
+            or not torch.distributed.is_initialized()
+            or torch.distributed.get_world_size(self.manager.group) == 1
+        ):
             return capacity
 
         group_capacity = torch.tensor(capacity, dtype=torch.int64, device=device)
