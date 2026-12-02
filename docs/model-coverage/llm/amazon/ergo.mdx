@@ -433,8 +433,14 @@ trains the packed Tulu 3 rows with `attn: magi` on EP64 / PP2 / CP16 / DP4.
 Launch it as the TE recipe above with the recipe path changed and without the
 `--distributed.*`, `--model.backend.*`, and `--packed_sequence.*` overrides.
 Set `TORCHDYNAMO_DISABLE=0`: the compiled loss and the compiled router-weight
-multiply need Dynamo. Packs aligned to 64 tokens satisfy the 32-token alignment
-of CP16. Request 16 nodes per NVLink domain, as for the pretraining benchmark.
+multiply need Dynamo. Request 16 nodes per NVLink domain, as for the
+pretraining benchmark.
+
+MagiAttention dispatches fixed 512-token chunks, so the documents of a pack
+need no alignment. Prepare the packs as above with `pad_to_multiple_of=1`.
+Packs aligned for TE also run, but their per-document padding takes about 3.5%
+of every row: on one node the same documents repacked without it carried 3.6%
+more real tokens per step at the same step time.
 
 MagiAttention and its Blackwell attention-kernel dependencies must be present
 in the training environment. The measurements below used its FA4 backend
@@ -460,12 +466,39 @@ MFU of a packed run sums `ErgoConfig.flops_formula` over the documents of every
 pack; padded tokens count as no work. The trainer's logged MFU treats each
 131,072-token row as one sequence and is higher.
 
-| Run | GPUs | Layout | Time per step (s) | Tokens/s per GPU | Document MFU | Logged MFU | Peak memory per GPU |
-| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| Per-rank replica, 64 layers, 64 experts | 32 | EP16 / PP2 / CP16 / DP1, 16 packs per step | 42.36 | 1,521 | 19.55% | 26.82% | 121.4 GiB |
+| Run | GPUs | Layout | Packs | Time per step (s) | Real tokens/s per GPU | Document MFU | Logged MFU | Peak memory per GPU |
+| --- | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Full model, job 9527702 | 128 | EP64 / PP2 / CP16 / DP4, 64 packs per step | No alignment padding | 44.8 | 1,435 | 19.15% | 25.4% | 116.3 GiB |
+| Per-rank replica, 64 layers, 64 experts, job 9525990 | 32 | EP16 / PP2 / CP16 / DP1, 16 packs per step | Aligned to 64 tokens | 42.36 | 1,469 | 19.55% | 26.82% | 121.4 GiB |
 
 The replica gives every rank the load of the full recipe: 8192 tokens per
-microbatch, 32 layers, and four local experts.
+microbatch, 32 layers, and four local experts. Both runs loaded their rows on
+the training thread (`num_workers: 0`).
+
+A profile of one step of the full-model run, on one rank of each pipeline
+stage, attributes the time as follows:
+
+- The optimizer step itself took 41.3 to 42.9 s. The remaining 2.3 s of every
+  step loaded and collated the sixteen rows of a rank on the training thread;
+  the recipe now uses two loader workers.
+- FSDP collectives ran once per layer and microbatch: 12,900 all-gathers
+  (4.0 s) and 6,900 reduce-scatters (4.2 s) on the first-stage rank, about a
+  fifth of its GPU time. In the 64-rank group each call costs more than twice
+  what it costs on one node.
+- MagiAttention is not the bottleneck: building the sixteen plans of a step
+  took 0.7 to 1.5 s, and its attention kernels and exchanges under 4 s. On one
+  node at the same per-rank load, the packed recipe ran a step in 18.6 s and
+  the dense pretraining recipe in 17.85 s.
+
+Running the FSDP collectives once per step instead (`defer_fsdp_grad_sync:
+true` with `reshard_after_forward: false` for dense and MoE parameters) cut the
+one-node step from 18.62 s to 16.78 s, but does not fit the full model: job
+9529479 ran out of memory in its second step. That setting raised the first
+step's peak from 84.0 to 136.7 GiB, and about 28 GiB of each GPU is held
+outside PyTorch, which the logged peak does not include. The recipe keeps both
+at their memory-saving values. With two loader workers alone the full-model
+step is expected to take the 41.3 to 42.9 s of its optimizer step, about 20.2%
+document MFU; that configuration has not been run on the full model.
 
 On one node (16 layers, 16 experts, EP4 / CP4, one pack per step, balanced
 gate through the dynamic dispatch), the same packs ran at:
