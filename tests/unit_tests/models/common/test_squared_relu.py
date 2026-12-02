@@ -18,8 +18,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from nemo_automodel.components.moe import squared_relu as squared_relu_module
-from nemo_automodel.components.moe.squared_relu import squared_relu
+from nemo_automodel.components.models.common import squared_relu as squared_relu_module
+from nemo_automodel.components.models.common.squared_relu import squared_relu
 
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="Transformer Engine's kernels run on CUDA")
 

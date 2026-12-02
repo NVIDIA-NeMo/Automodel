@@ -22,6 +22,7 @@ from torch.distributed.tensor import DTensor, Partial, Replicate
 
 from nemo_automodel.components.distributed.init_utils import get_world_size_safe
 from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module
+from nemo_automodel.components.models.common.squared_relu import squared_relu
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.experts import (
     GroupedExperts,
@@ -38,7 +39,6 @@ from nemo_automodel.components.moe.megatron.moe_utils import (
 from nemo_automodel.components.moe.mok_experts import GroupedExpertsMoK
 from nemo_automodel.components.moe.quantized_experts import GroupedExpertsTENVFP4
 from nemo_automodel.components.moe.router_replay import RouterReplay, replay_selection
-from nemo_automodel.components.moe.squared_relu import squared_relu
 
 
 class MLP(nn.Module):
