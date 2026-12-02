@@ -157,30 +157,6 @@ class LoopSchedule:
         if self.sampler not in ("torch", "hash"):
             raise ValueError(f"loop_schedule.sampler must be torch or hash, got {self.sampler}")
 
-    @classmethod
-    def from_config(cls, spec: dict) -> LoopSchedule:
-        """Build a schedule from a dict with the field names as keys.
-
-        Args:
-            spec: Mapping with any of ``max_loops``, ``one_loop_rank_fraction``, ``sampler`` and ``seed``; missing
-                keys take the field defaults.
-
-        Returns:
-            The validated schedule.
-
-        Raises:
-            ValueError: For unknown keys or invalid values.
-        """
-        unknown = set(spec) - {"max_loops", "one_loop_rank_fraction", "sampler", "seed"}
-        if unknown:
-            raise ValueError(f"Unknown loop_schedule keys: {sorted(unknown)}")
-        return cls(
-            max_loops=int(spec.get("max_loops", 4)),
-            one_loop_rank_fraction=float(spec.get("one_loop_rank_fraction", 0.0)),
-            sampler=str(spec.get("sampler", "torch")),
-            seed=int(spec.get("seed", 1234)),
-        )
-
     def num_one_loop_ranks(self, dp_size: int) -> int:
         """Number of data-parallel ranks that run a single loop at every step.
 
@@ -1403,8 +1379,9 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
         config: The model configuration.
         backend: Kernel selection; ``attn="te"`` is required for packed THD input. ``None`` uses SDPA and
             ``torch.nn.Linear``.
-        loop_schedule: Training only. Per-step loop count (keys of :class:`LoopSchedule`), drawn by
-            :meth:`on_train_step_start`. ``None`` always runs ``config.n_recurrent_loops`` loops.
+        loop_schedule: Training only. Per-step loop count, drawn by :meth:`on_train_step_start` (in YAML, a block with
+            ``_target_: nemo_automodel.components.models.dory.LoopSchedule``). ``None`` always runs
+            ``config.n_recurrent_loops`` loops.
         truncation_depth: Training only. Backpropagate through the last ``truncation_depth`` recurrent loops;
             earlier loops run without gradients. ``None`` backpropagates through all loops.
         checkpoint_group_size: Training only. Every ``checkpoint_group_size`` consecutive blocks of a segment form one
@@ -1441,7 +1418,7 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
         config: DoryConfig,
         backend: BackendConfig | None = None,
         *,
-        loop_schedule: dict | None = None,
+        loop_schedule: LoopSchedule | None = None,
         truncation_depth: int | None = None,
         checkpoint_group_size: int = 0,
         checkpoint_free_layers: int = 0,
@@ -1453,7 +1430,7 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
         Raises:
             NotImplementedError: If ``config`` ties the word embeddings.
             ValueError: For ``truncation_depth < 1``, negative ``checkpoint_group_size`` / ``checkpoint_free_layers``,
-                invalid ``loop_schedule`` keys or values, or unparsable ``fsdp_root_layers``.
+                or unparsable ``fsdp_root_layers``.
         """
         reject_unsupported_tie_word_embeddings(type(self), config)
         super().__init__(config)
@@ -1463,7 +1440,7 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
             raise ValueError("checkpoint_group_size and checkpoint_free_layers must be >= 0")
         # ``None`` keeps the reference numerics (torch linears, SDPA); recipes read the resolved kernel selection.
         self.backend = backend if backend is not None else BackendConfig(attn="sdpa", linear="torch", rope_fusion=False)
-        self.loop_schedule = LoopSchedule.from_config(loop_schedule) if loop_schedule is not None else None
+        self.loop_schedule = loop_schedule
         self.fsdp_root_layers = parse_layer_ids(fsdp_root_layers) if fsdp_root_layers is not None else []
         self.backbone = DoryBackbone(
             config,

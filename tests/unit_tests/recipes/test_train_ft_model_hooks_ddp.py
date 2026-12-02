@@ -22,7 +22,7 @@ import torch.multiprocessing as mp
 from torch import nn
 
 from nemo_automodel.components.models.dory.config import DoryConfig
-from nemo_automodel.components.models.dory.model import DoryForCausalLM
+from nemo_automodel.components.models.dory.model import DoryForCausalLM, LoopSchedule
 from nemo_automodel.recipes.llm.train_ft import TrainFinetuneRecipeForNextTokenPrediction
 
 
@@ -54,7 +54,7 @@ def _tiny_dory() -> DoryForCausalLM:
     )
     # One loop on half the data-parallel ranks; the recurrent block stays in the root unit (layers 2-5).
     return DoryForCausalLM(
-        config, loop_schedule={"max_loops": 3, "one_loop_rank_fraction": 0.5}, fsdp_root_layers="2-5"
+        config, loop_schedule=LoopSchedule(max_loops=3, one_loop_rank_fraction=0.5), fsdp_root_layers="2-5"
     )
 
 

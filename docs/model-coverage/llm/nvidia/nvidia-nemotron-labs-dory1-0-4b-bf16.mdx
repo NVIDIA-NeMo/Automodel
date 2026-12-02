@@ -71,10 +71,23 @@ The nGPT renormalization after each optimizer step stays correct for every TP an
 
 | Argument | Effect |
 | --- | --- |
-| `loop_schedule` | Draws the number of recurrent loops per step, optionally one loop on a rotating group of data-parallel ranks. Needs `fsdp_root_layers` to cover the recurrent block when data-parallel ranks differ. |
+| `loop_schedule` | A `LoopSchedule` that draws the number of recurrent loops per step, optionally one loop on a rotating group of data-parallel ranks. Needs `fsdp_root_layers` to cover the recurrent block when data-parallel ranks differ. |
 | `truncation_depth` | Backpropagates through the last loops only. |
 | `checkpoint_group_size`, `checkpoint_free_layers` | Grouped activation checkpointing; replaces `distributed.activation_checkpointing`. |
 | `fsdp_root_layers` | Blocks kept in the root FSDP unit, for example `16-55` for the recurrent block. |
+
+`loop_schedule` is built from its own `_target_`:
+
+```yaml
+model:
+  _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_pretrained
+  pretrained_model_name_or_path: nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16
+  loop_schedule:
+    _target_: nemo_automodel.components.models.dory.LoopSchedule
+    max_loops: 3
+    sampler: hash
+  fsdp_root_layers: 16-55
+```
 
 Packed sequences need `model.backend.attn: te`; unpacked batches use SDPA.
 

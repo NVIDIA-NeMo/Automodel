@@ -989,12 +989,33 @@ def test_loop_schedule_single_loop_ranks_rotate():
 
 
 def test_loop_schedule_validation():
-    with pytest.raises(ValueError, match="Unknown loop_schedule keys"):
-        DoryForCausalLM(tiny_config(), loop_schedule={"max_loop": 4})
+    with pytest.raises(TypeError, match="max_loop"):
+        LoopSchedule(max_loop=4)
     with pytest.raises(ValueError, match="sampler"):
-        DoryForCausalLM(tiny_config(), loop_schedule={"sampler": "numpy"})
+        LoopSchedule(sampler="numpy")
     with pytest.raises(ValueError, match="max_loops"):
-        DoryForCausalLM(tiny_config(), loop_schedule={"max_loops": 0})
+        LoopSchedule(max_loops=0)
+    with pytest.raises(ValueError, match="one_loop_rank_fraction"):
+        LoopSchedule(one_loop_rank_fraction=1.5)
+
+
+def test_loop_schedule_is_built_from_a_yaml_target():
+    from nemo_automodel.components.config.loader import ConfigNode
+
+    node = ConfigNode(
+        {
+            "_target_": "nemo_automodel.components.models.dory.DoryForCausalLM",
+            "loop_schedule": {
+                "_target_": "nemo_automodel.components.models.dory.LoopSchedule",
+                "max_loops": 3,
+                "sampler": "hash",
+            },
+            "fsdp_root_layers": "2-5",
+        }
+    )
+    model = node.instantiate(config=tiny_config())
+    assert isinstance(model, DoryForCausalLM)
+    assert model.loop_schedule == LoopSchedule(max_loops=3, one_loop_rank_fraction=0.0, sampler="hash", seed=1234)
 
 
 def test_training_option_validation():
@@ -1014,7 +1035,7 @@ def test_fsdp_root_layers_parsing():
 def test_training_options_stay_out_of_the_saved_config(tmp_path):
     model = DoryForCausalLM(
         tiny_config(n_recurrent_loops=3),
-        loop_schedule={"max_loops": 4},
+        loop_schedule=LoopSchedule(max_loops=4),
         truncation_depth=1,
         checkpoint_group_size=2,
         fsdp_root_layers="2-5",
@@ -1056,7 +1077,7 @@ class _FakeGroup:
 
 def test_on_train_step_start_sets_the_loop_count_used_by_training_forwards():
     torch.manual_seed(0)
-    model = DoryForCausalLM(tiny_config(), loop_schedule={"max_loops": 4, "sampler": "hash"}).train()
+    model = DoryForCausalLM(tiny_config(), loop_schedule=LoopSchedule(max_loops=4, sampler="hash")).train()
     ids = torch.randint(0, 128, (1, 6))
     assert model.on_train_step_start(0, None) == {"num_loops": 4.0}  # hash draw at step 0
     assert model.on_train_step_start(6, None) == {"num_loops": 1.0}
@@ -1081,7 +1102,7 @@ def test_on_train_step_start_without_schedule_is_a_no_op():
     assert model._train_num_loops is None
 
 
-@pytest.mark.parametrize("loop_schedule", [None, {"max_loops": 2}])
+@pytest.mark.parametrize("loop_schedule", [None, LoopSchedule(max_loops=2)])
 def test_checkpoint_group_size_rejects_trainer_activation_checkpointing(loop_schedule):
     from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
 
@@ -1106,7 +1127,7 @@ def test_packed_input_without_te_attention_raises_before_the_forward():
 
 
 def test_on_train_step_start_requires_root_owned_recurrent_block_with_data_parallel():
-    model = DoryForCausalLM(tiny_config(), loop_schedule={"max_loops": 4, "one_loop_rank_fraction": 0.5})
+    model = DoryForCausalLM(tiny_config(), loop_schedule=LoopSchedule(max_loops=4, one_loop_rank_fraction=0.5))
     with pytest.raises(ValueError, match="fsdp_root_layers to cover 2-5"):
         model.on_train_step_start(0, _FakeGroup(0, 2))
     model.fsdp_root_layers = [2, 3, 4, 5]
@@ -1180,7 +1201,7 @@ def test_automodel_forwards_training_options_to_the_constructor():
 
     model = NeMoAutoModelForCausalLM.from_config(
         tiny_config(architectures=["DoryForCausalLM"]),
-        loop_schedule={"max_loops": 3},
+        loop_schedule=LoopSchedule(max_loops=3),
         truncation_depth=1,
         checkpoint_group_size=2,
         fsdp_root_layers="2-5",
