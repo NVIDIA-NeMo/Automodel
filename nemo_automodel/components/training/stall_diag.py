@@ -329,6 +329,9 @@ def on_step_done(step: int) -> None:
 
     # Autotuner.run's time includes the JIT compiles it triggers, which are also recorded on their own.
     compile_s = sum(seconds for kind, _, seconds, _ in events if kind != "autotune")
+    if step == 0 and int(os.environ.get("LOCAL_RANK", "0")) < 2:
+        # Inductor sets a per-GPU TRITON_CACHE_DIR on its first kernel unless one is already set.
+        _emit(f"step=0 triton_cache_dir={os.environ.get('TRITON_CACHE_DIR')}")
     if _rank() == 0:
         _emit(
             f"step={step} total={total:.2f}s data_wait={data_wait:.2f}s compute={compute:.2f}s "
