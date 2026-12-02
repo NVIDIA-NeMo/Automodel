@@ -55,6 +55,23 @@ or:
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
 ```
 
+## Triton autotuning
+
+Each pytest session starts with empty Triton, TorchInductor, and CUDA compiler caches.
+Tests and their Python workers share these scratch directories until the session exits.
+By default, a Triton autotuned kernel launches the first configuration that survives its
+input-dependent pruning. The kernel parity suite opts into native candidate benchmarking for every
+test under `tests/functional_tests/kernel_parity/`. Elsewhere, apply the marker to opt in a test.
+
+```python
+@pytest.mark.triton_autotune
+def test_kernel_candidate_selection():
+    ...
+```
+
+For an entire invocation, use
+`pytest --triton-autotune tests/functional_tests/context_parallel`.
+
 ## Adding a Unit Test
 
 1. Place the file under `tests/unit_tests/<domain>/test_<name>.py`.
