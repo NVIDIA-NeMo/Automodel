@@ -8,6 +8,12 @@ the keys and values each rank's queries can attend. A local layer attends at mos
 ``local_attention_window`` keys of the query's document, so its exchange is a narrow band; a global layer
 exchanges the causal keys of each document. The two masks share one token partition, so the residual
 stream never moves between layers.
+
+The plan follows ``muse_spark/magi_cp.py``: one dispatch per pack in 512-token chunks, a full-causal key and window
+keys that share its token partition, and plans selected per pipeline microbatch. It stays separate because the
+input contracts differ: Ergo concatenates the packs of one pipeline microbatch into one token stream and has a
+single window, ``local_attention_window``; Muse dispatches one pack per microbatch and builds one key per entry of
+``layer_sliding_windows``.
 """
 
 from __future__ import annotations

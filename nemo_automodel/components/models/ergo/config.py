@@ -174,6 +174,7 @@ class ErgoConfig(PretrainedConfig):
             norm_topk_prob=True,
             expert_activation="relu2",
             apply_router_weight_after_down=True,
+            relu2_kernel="triton" if self.elementwise_backend == "triton" else "compiled",
             router_weights_fp32=True,
             force_e_score_correction_bias=True,
             gate_dtype=torch.float32,

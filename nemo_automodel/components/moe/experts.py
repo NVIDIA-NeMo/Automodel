@@ -1275,9 +1275,10 @@ def relu2_deepep(x, permuted_probs):
 
 
 def relu2_grouped(x: torch.Tensor, permuted_probs: torch.Tensor) -> torch.Tensor:
-    """ReLU squared for grouped experts: Triton kernels on CUDA, the compiled function elsewhere.
+    """ReLU squared for grouped experts with ``MoEConfig.relu2_kernel="triton"``.
 
-    See :mod:`nemo_automodel.components.moe.relu2_triton` for the kernels and the layout guard.
+    Triton kernels on CUDA, the compiled function elsewhere. See
+    :mod:`nemo_automodel.components.moe.relu2_triton` for the kernels, their rounding and the layout guard.
 
     Args:
         x: Up-projection output of shape [rows, intermediate], grouped by expert.
@@ -1367,7 +1368,7 @@ def get_expert_activation_for_deepep(config: MoEConfig):
     elif config.expert_activation == "geglu":
         return weighted_bias_geglu_impl
     elif config.expert_activation == "relu2":
-        return relu2_grouped
+        return relu2_grouped if config.relu2_kernel == "triton" else relu2_deepep
     else:
         raise ValueError(f"Invalid expert activation: {config.expert_activation}")
 

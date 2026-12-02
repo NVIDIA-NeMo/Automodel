@@ -359,11 +359,13 @@ such as the mean square of a row and the norm scale gradient, are accumulated
 in another order, so results can differ in the last BF16 bit. The default,
 `torch`, keeps the eager operators.
 
-The routed experts' weighted ReLU squared (`relu(x) ** 2 * probs`) has its own
-Triton kernel in the shared grouped-expert path. It runs on CUDA whenever Triton
-is available, independently of `elementwise_backend`, and matches the compiled
-PyTorch activation bit for bit except for the summation order of the routing
-probability gradient.
+The routed experts' weighted ReLU squared (`relu(x) ** 2 * probs`) uses its own
+Triton kernel under `elementwise_backend: triton`. It matches the eager PyTorch
+chain bit for bit except for the summation order of the routing-probability
+gradient; in BF16 that chain rounds `relu(x) ** 2` before the probability
+multiply, unlike the compiled activation other models use. Ergo applies the
+router weight after the down projection, so its probabilities are ones and the
+two agree.
 
 The performance recipes combine these kernels with FlashAttention 4 for
 unpadded rows (`attn: fa4`), the Triton RoPE kernel (`rope: triton`), the

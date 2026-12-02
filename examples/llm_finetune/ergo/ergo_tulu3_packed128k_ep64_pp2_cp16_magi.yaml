@@ -112,6 +112,7 @@ packed_sequence:
   packed_sequence_size: 131072
   packing_strategy: thd
   prepacked: true
+  # Not read for prepacked rows: the alignment is the one the packs on disk were built with.
   pad_to_multiple_of: 1
 dataloader:
   _target_: torchdata.stateful_dataloader.StatefulDataLoader

@@ -276,3 +276,9 @@ def test_block_with_kernels_matches_the_eager_block(layer_id: int) -> None:
 def test_elementwise_backend_is_validated() -> None:
     with pytest.raises(ValueError, match="elementwise_backend"):
         ErgoConfig(elementwise_backend="cuda")
+
+
+@pytest.mark.parametrize("elementwise_backend,relu2_kernel", [("torch", "compiled"), ("triton", "triton")])
+def test_elementwise_backend_selects_the_routed_expert_activation(elementwise_backend: str, relu2_kernel: str) -> None:
+    config = ErgoConfig(elementwise_backend=elementwise_backend)
+    assert config.build_moe_config(torch.bfloat16).relu2_kernel == relu2_kernel

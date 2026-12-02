@@ -45,6 +45,8 @@ class MoEConfig:
     expert_activation: Literal["swiglu", "swigluoai", "quick_geglu", "geglu", "relu2"] = "swiglu"
     # Preserve models whose low-precision numerics require routing after the down projection.
     apply_router_weight_after_down: bool = False
+    # Grouped-expert ReLU squared: the compiled PyTorch function, or the Triton kernels of relu2_triton.py on CUDA.
+    relu2_kernel: Literal["compiled", "triton"] = "compiled"
     activation_alpha: float = 1.702
     activation_limit: float = 7.0
     # When > 0, ``expert_activation="swiglu"`` dispatches to a clamped FP32

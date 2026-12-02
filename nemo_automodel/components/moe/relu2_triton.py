@@ -23,8 +23,12 @@ bandwidth on GB200 for a 131072 x 4096 BF16 output (1.7 ms per pass). These kern
 * backward: the upstream gradient times the probability, rounded to ``x.dtype``, times ``2 * relu(x)``, and
   the per-row probability gradient ``sum(grad * relu(x) ** 2)`` accumulated in registers.
 
-The square of two values of ``x.dtype`` is exact in FP32, so the results equal the PyTorch chain bit for bit
-except for the probability gradient, whose FP32 sum is accumulated in another order.
+The square of two values of ``x.dtype`` is exact in FP32, so the results equal the eager PyTorch chain bit for
+bit except for the probability gradient, whose FP32 sum is accumulated in another order. In BF16 and FP16 that
+chain is not what the compiled ``experts.relu2_deepep`` computes: compiled, the product with the probability
+stays in FP32 until the final store, so about one element in eight differs by one unit in the last place. In
+FP32, and with probabilities of one, the two agree bit for bit. ``MoEConfig.relu2_kernel`` selects the kernels;
+the default keeps the compiled function.
 """
 
 from __future__ import annotations

@@ -112,8 +112,7 @@ def test_packed_magi_topology_splits_every_pack_evenly_and_fills_the_allocation(
     assert recipe["model"]["backend"]["dispatcher_hybridep_max_tokens_per_rank"] == tokens_per_rank
     # The Magi dispatch moves whole local-attention windows, so a rank's share is a multiple of the window.
     assert tokens_per_rank % ErgoConfig().local_attention_window == 0
-    # Those chunks ignore document boundaries, so the documents carry no alignment padding.
-    assert packing["pad_to_multiple_of"] == 1
+    assert packing["prepacked"] is True
 
 
 def test_packed_magi_benchmark_mode_uses_the_balanced_gate_only_under_perf_testing() -> None:

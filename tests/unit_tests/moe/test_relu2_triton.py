@@ -17,7 +17,8 @@ import torch
 import torch.nn.functional as F
 
 from nemo_automodel.components.moe import relu2_triton
-from nemo_automodel.components.moe.experts import relu2_grouped
+from nemo_automodel.components.moe.config import MoEConfig
+from nemo_automodel.components.moe.experts import get_expert_activation_for_deepep, relu2_deepep, relu2_grouped
 
 pytestmark = pytest.mark.timeout(600)
 requires_gpu_triton = pytest.mark.skipif(
@@ -155,3 +156,31 @@ def test_guard_rejects_unsupported_layouts() -> None:
         assert not relu2_triton.uses_triton_kernel(x, probs.to(torch.bfloat16))  # probs dtype
         assert not relu2_triton.uses_triton_kernel(x, probs[:2])  # one probability per row
         assert not relu2_triton.uses_triton_kernel(x.to(torch.float64), probs)  # dtype
+
+
+def _relu2_config(**overrides: str) -> MoEConfig:
+    return MoEConfig(
+        n_routed_experts=4,
+        n_shared_experts=0,
+        n_activated_experts=2,
+        n_expert_groups=1,
+        n_limited_groups=1,
+        train_gate=True,
+        gate_bias_update_factor=0.0,
+        aux_loss_coeff=0.0,
+        score_func="softmax",
+        route_scale=1.0,
+        dim=16,
+        inter_dim=32,
+        moe_inter_dim=32,
+        norm_topk_prob=False,
+        expert_activation="relu2",
+        **overrides,
+    )
+
+
+def test_triton_kernel_is_opt_in_for_grouped_experts() -> None:
+    """Other models keep the compiled activation, whose BF16 result and memory the kernels do not reproduce."""
+    assert get_expert_activation_for_deepep(_relu2_config()) is relu2_deepep
+    assert get_expert_activation_for_deepep(_relu2_config(relu2_kernel="compiled")) is relu2_deepep
+    assert get_expert_activation_for_deepep(_relu2_config(relu2_kernel="triton")) is relu2_grouped
