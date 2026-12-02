@@ -1251,9 +1251,12 @@ def test_dory_imports_and_runs_on_cpu_without_triton_and_transformer_engine():
 
     code = """
 import sys
+import torch
+# Import the third-party stack first: Transformers' quantizers (torchao -> mslk) import triton themselves in some
+# environments. Only the imports Dory makes after this point must survive triton / Transformer Engine missing.
+import transformers.modeling_utils
 for name in ("triton", "transformer_engine"):
     sys.modules[name] = None  # any import of these now raises ImportError
-import torch
 from nemo_automodel.components.models.dory import model as dory_model, ngpt_kernels
 from nemo_automodel.components.models.dory.config import DoryConfig
 assert not dory_model.HAVE_TE and not ngpt_kernels.HAVE_TRITON
