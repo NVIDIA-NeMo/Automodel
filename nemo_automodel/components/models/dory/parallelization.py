@@ -47,7 +47,8 @@ ring-wise (``p2p``) and sliding-window layers all-gather K/V (``all_gather``, th
 supports sliding windows). Unpacked (BSHD) inputs raise under context parallelism.
 """
 
-from typing import TYPE_CHECKING, Any, cast
+from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING, cast
 
 import torch
 import torch.distributed as dist
@@ -223,16 +224,55 @@ class DoryModelParallelizer(ModelParallelizer):
         if backend.linear != "torch" or backend.te_quantization is not None:
             raise ValueError("Dory tensor parallelism requires backend.linear='torch' without te_fp8 / te_nvfp4.")
 
-    def _apply(self, model: nn.Module, device_mesh: DeviceMesh, *args: Any, **kwargs: Any) -> nn.Module:
+    def _apply(
+        self,
+        model: nn.Module,
+        device_mesh: DeviceMesh,
+        mp_policy: MixedPrecisionPolicy | None = None,
+        offload_policy: OffloadPolicy | None = None,
+        sequence_parallel: bool = False,
+        activation_checkpointing: bool = False,
+        tp_shard_plan: dict[str, ParallelStyle] | str | None = None,
+        dp_replicate_mesh_name: str = "dp_replicate",
+        dp_shard_cp_mesh_name: str = "dp_shard_cp",
+        tp_mesh_name: str = "tp",
+        enable_async_tensor_parallel: bool = False,
+        enable_compile: bool = False,
+        enable_fsdp2_prefetch: bool = True,
+        fsdp2_backward_prefetch_depth: int = 2,
+        fsdp2_forward_prefetch_depth: int = 1,
+        reshard_after_forward: bool | None = None,
+        # The base annotation is distributed.config.ActivationCheckpointingScope, which that module does not export.
+        activation_checkpointing_scope: str | Sequence[str] | None = "all",
+        frozen_multimodal_sharding: FrozenMultimodalSharding = "root",
+        reapply_trainability: Callable[[nn.Module], None] | None = None,
+    ) -> nn.Module:
         """Apply Dory's tensor- and context-parallel plans, then the shared AC / FSDP2 flow.
+
+        Takes the arguments of :meth:`ModelParallelizer._apply` and forwards them all to it; only the ones below
+        are read here.
 
         Args:
             model: The Dory model; parallelized in place.
             device_mesh: Full device mesh with (at least) a tensor-parallel dimension and optionally ``cp``.
-            *args: The remaining arguments of :meth:`ModelParallelizer._apply`, forwarded to it (typed there).
-            **kwargs: The keyword arguments of :meth:`ModelParallelizer._apply`, forwarded to it (typed there);
-                ``tp_shard_plan`` is set to
-                :func:`dory_tensor_parallel_plan` when the tensor-parallel size is above 1.
+            mp_policy: Forwarded unchanged.
+            offload_policy: Forwarded unchanged.
+            sequence_parallel: Must be ``False`` under tensor parallelism.
+            activation_checkpointing: Forwarded unchanged.
+            tp_shard_plan: Must be ``None`` under tensor parallelism, where it is replaced by
+                :func:`dory_tensor_parallel_plan`; forwarded unchanged otherwise.
+            dp_replicate_mesh_name: Forwarded unchanged.
+            dp_shard_cp_mesh_name: Forwarded unchanged.
+            tp_mesh_name: Name of the tensor-parallel dimension of ``device_mesh``.
+            enable_async_tensor_parallel: Forwarded unchanged.
+            enable_compile: Forwarded unchanged.
+            enable_fsdp2_prefetch: Forwarded unchanged.
+            fsdp2_backward_prefetch_depth: Forwarded unchanged.
+            fsdp2_forward_prefetch_depth: Forwarded unchanged.
+            reshard_after_forward: Forwarded unchanged.
+            activation_checkpointing_scope: Forwarded unchanged.
+            frozen_multimodal_sharding: Forwarded unchanged.
+            reapply_trainability: Forwarded unchanged.
 
         Returns:
             The parallelized model (parameters become DTensors, sharded over the tensor-parallel and FSDP meshes).
@@ -241,16 +281,35 @@ class DoryModelParallelizer(ModelParallelizer):
             ValueError: For ``sequence_parallel=True`` or a custom ``tp_shard_plan`` under tensor parallelism, or
                 context parallelism without Transformer Engine attention.
         """
-        tp_mesh_name = kwargs.get("tp_mesh_name", "tp")
         if device_mesh[tp_mesh_name].size() > 1:
-            if kwargs.get("sequence_parallel"):
+            if sequence_parallel:
                 raise ValueError("Dory tensor parallelism does not support sequence_parallel=True.")
-            if kwargs.get("tp_shard_plan") is not None:
+            if tp_shard_plan is not None:
                 raise ValueError("Dory uses its model-owned tensor-parallel plan; a custom tp_plan is not supported.")
-            kwargs["tp_shard_plan"] = dory_tensor_parallel_plan(model)
+            tp_shard_plan = dory_tensor_parallel_plan(model)
         if "cp" in (device_mesh.mesh_dim_names or ()) and device_mesh["cp"].size() > 1:
             _configure_context_parallel_attention(model, device_mesh["cp"])
-        return super()._apply(model, device_mesh, *args, **kwargs)
+        return super()._apply(
+            model=model,
+            device_mesh=device_mesh,
+            mp_policy=mp_policy,
+            offload_policy=offload_policy,
+            sequence_parallel=sequence_parallel,
+            activation_checkpointing=activation_checkpointing,
+            tp_shard_plan=tp_shard_plan,
+            dp_replicate_mesh_name=dp_replicate_mesh_name,
+            dp_shard_cp_mesh_name=dp_shard_cp_mesh_name,
+            tp_mesh_name=tp_mesh_name,
+            enable_async_tensor_parallel=enable_async_tensor_parallel,
+            enable_compile=enable_compile,
+            enable_fsdp2_prefetch=enable_fsdp2_prefetch,
+            fsdp2_backward_prefetch_depth=fsdp2_backward_prefetch_depth,
+            fsdp2_forward_prefetch_depth=fsdp2_forward_prefetch_depth,
+            reshard_after_forward=reshard_after_forward,
+            activation_checkpointing_scope=activation_checkpointing_scope,
+            frozen_multimodal_sharding=frozen_multimodal_sharding,
+            reapply_trainability=reapply_trainability,
+        )
 
     def _apply_fsdp_sharding(
         self,

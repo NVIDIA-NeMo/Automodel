@@ -27,15 +27,11 @@ plain local tensors: DTensor shards are unwrapped by the callers.
 
 from __future__ import annotations
 
-from typing import Any, TypeAlias
+from typing import Protocol
 
 import torch
 
 from nemo_automodel.shared.import_utils import safe_import, safe_import_from
-
-# Autograd and torch.library contexts carry per-op attributes (``ctx.block``, ``ctx.eps``, ...) that
-# ``torch.autograd.function.FunctionCtx`` does not declare, so the ``ctx`` parameters are left dynamically typed.
-AutogradContext: TypeAlias = Any
 
 # Triton is optional: without it (and for CPU tensors) every op uses its PyTorch expression.
 _HAVE_TRITON_CORE, triton = safe_import("triton")
@@ -487,11 +483,22 @@ if HAVE_TRITON:
             tl.store(DLR_PART + row * D + cols, ds * (yb - ya), mask=mask)
 
 
+class _L2NormContext(Protocol):
+    """Autograd context of :class:`_L2Norm`: what its forward keeps for the backward."""
+
+    block: int
+
+    @property
+    def saved_tensors(self) -> tuple[torch.Tensor, torch.Tensor]: ...
+
+    def save_for_backward(self, *tensors: torch.Tensor) -> None: ...
+
+
 class _L2Norm(torch.autograd.Function):
     """Triton autograd function behind :func:`l2norm`."""
 
     @staticmethod
-    def forward(ctx: AutogradContext, x: torch.Tensor, eps: float) -> torch.Tensor:
+    def forward(ctx: _L2NormContext, x: torch.Tensor, eps: float) -> torch.Tensor:
         """Normalize the last dimension of ``x`` (fp32 math, ``x``'s dtype out).
 
         Args:
@@ -513,7 +520,7 @@ class _L2Norm(torch.autograd.Function):
         return y.view(x.shape)
 
     @staticmethod
-    def backward(ctx: AutogradContext, dy: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
+    def backward(ctx: _L2NormContext, dy: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
         """Gradient of :meth:`forward`.
 
         Args:
@@ -530,11 +537,26 @@ class _L2Norm(torch.autograd.Function):
         return dx.view(dy.shape), None
 
 
+class _ScaledL2NormContext(Protocol):
+    """Autograd context of :class:`_ScaledL2Norm`: what its forward keeps for the backward."""
+
+    block: int
+    scale_shape: torch.Size
+
+    @property
+    def saved_tensors(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]: ...
+
+    @property
+    def needs_input_grad(self) -> tuple[bool, bool, bool]: ...
+
+    def save_for_backward(self, *tensors: torch.Tensor) -> None: ...
+
+
 class _ScaledL2Norm(torch.autograd.Function):
     """Triton autograd function behind :func:`scaled_l2norm`."""
 
     @staticmethod
-    def forward(ctx: AutogradContext, x: torch.Tensor, scale: torch.Tensor, eps: float) -> torch.Tensor:
+    def forward(ctx: _ScaledL2NormContext, x: torch.Tensor, scale: torch.Tensor, eps: float) -> torch.Tensor:
         """``scale^2 * l2norm(x)`` over the last dimension.
 
         Args:
@@ -563,7 +585,7 @@ class _ScaledL2Norm(torch.autograd.Function):
         return y.view(x.shape)
 
     @staticmethod
-    def backward(ctx: AutogradContext, dy: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
+    def backward(ctx: _ScaledL2NormContext, dy: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
         """Gradients of :meth:`forward` with respect to ``x`` and ``scale``.
 
         Args:
@@ -594,12 +616,29 @@ class _ScaledL2Norm(torch.autograd.Function):
         return dx.view(dy.shape), dscale, None
 
 
+class _SlerpL2NormContext(Protocol):
+    """Autograd context of :class:`_SlerpL2Norm`: what its forward keeps for the backward."""
+
+    alpha_scale: float
+    eps: float
+    block: int
+    b_dtype: torch.dtype
+
+    @property
+    def saved_tensors(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]: ...
+
+    @property
+    def needs_input_grad(self) -> tuple[bool, bool, bool, bool, bool]: ...
+
+    def save_for_backward(self, *tensors: torch.Tensor) -> None: ...
+
+
 class _SlerpL2Norm(torch.autograd.Function):
     """Triton autograd function behind :func:`slerp_l2norm`."""
 
     @staticmethod
     def forward(
-        ctx: AutogradContext, a: torch.Tensor, b: torch.Tensor, alpha: torch.Tensor, alpha_scale: float, eps: float
+        ctx: _SlerpL2NormContext, a: torch.Tensor, b: torch.Tensor, alpha: torch.Tensor, alpha_scale: float, eps: float
     ) -> torch.Tensor:
         """nGPT residual update ``norm(norm(a) + |alpha * alpha_scale| * (norm(b) - norm(a)))``.
 
@@ -627,7 +666,7 @@ class _SlerpL2Norm(torch.autograd.Function):
         return y.view(a.shape)
 
     @staticmethod
-    def backward(ctx: AutogradContext, dy: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
+    def backward(ctx: _SlerpL2NormContext, dy: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
         """Gradients of :meth:`forward` with respect to ``a``, ``b`` and ``alpha``.
 
         Args:
@@ -658,12 +697,29 @@ class _SlerpL2Norm(torch.autograd.Function):
         return da.view(dy.shape), db.view(dy.shape).to(ctx.b_dtype), dalpha, None, None
 
 
+class _GatedL2NormContext(Protocol):
+    """Autograd context of :class:`_GatedL2Norm`: what its forward keeps for the backward."""
+
+    block: int
+    gate_shape: torch.Size
+    gate_dtype: torch.dtype
+    scale_shape: torch.Size
+
+    @property
+    def saved_tensors(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]: ...
+
+    @property
+    def needs_input_grad(self) -> tuple[bool, bool, bool, bool]: ...
+
+    def save_for_backward(self, *tensors: torch.Tensor) -> None: ...
+
+
 class _GatedL2Norm(torch.autograd.Function):
     """Triton autograd function behind :func:`gated_l2norm`."""
 
     @staticmethod
     def forward(
-        ctx: AutogradContext, x: torch.Tensor, gate: torch.Tensor, scale: torch.Tensor, eps: float
+        ctx: _GatedL2NormContext, x: torch.Tensor, gate: torch.Tensor, scale: torch.Tensor, eps: float
     ) -> torch.Tensor:
         """``l2norm(x * sigmoid(gate * scale))`` over the last dimension.
 
@@ -693,7 +749,7 @@ class _GatedL2Norm(torch.autograd.Function):
         return y.view(x.shape)
 
     @staticmethod
-    def backward(ctx: AutogradContext, dy: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
+    def backward(ctx: _GatedL2NormContext, dy: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
         """Gradients of :meth:`forward` with respect to ``x``, ``gate`` and ``scale``.
 
         Args:
@@ -722,13 +778,27 @@ class _GatedL2Norm(torch.autograd.Function):
         return dx.view(dy.shape), dg.view(ctx.gate_shape), dscale, None
 
 
+class _ScaledSwiGLUContext(Protocol):
+    """Autograd context of :class:`_ScaledSwiGLU`: what its forward keeps for the backward."""
+
+    shape: torch.Size
+
+    @property
+    def saved_tensors(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]: ...
+
+    @property
+    def needs_input_grad(self) -> tuple[bool, bool, bool]: ...
+
+    def save_for_backward(self, *tensors: torch.Tensor) -> None: ...
+
+
 class _ScaledSwiGLU(torch.autograd.Function):
     """Fused ``[gate; up]`` input ``[..., 2F]``; the gradient is one ``[..., 2F]`` tensor."""
 
     BLOCK = 1024
 
     @staticmethod
-    def forward(ctx: AutogradContext, gu: torch.Tensor, sg: torch.Tensor, su: torch.Tensor) -> torch.Tensor:
+    def forward(ctx: _ScaledSwiGLUContext, gu: torch.Tensor, sg: torch.Tensor, su: torch.Tensor) -> torch.Tensor:
         """``silu(gate * sg) * (up * su)`` of the fused projection output.
 
         Args:
@@ -750,7 +820,7 @@ class _ScaledSwiGLU(torch.autograd.Function):
         return out.reshape(*shape[:-1], f)
 
     @staticmethod
-    def backward(ctx: AutogradContext, dy: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
+    def backward(ctx: _ScaledSwiGLUContext, dy: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
         """Gradients of :meth:`forward` with respect to ``gu``, ``sg`` and ``su``.
 
         Args:
@@ -770,12 +840,26 @@ class _ScaledSwiGLU(torch.autograd.Function):
         return dgu.reshape(ctx.shape), dsg, dsu
 
 
+class _ScaledSwiGLUSplitContext(Protocol):
+    """Autograd context of :class:`_ScaledSwiGLUSplit`: what its forward keeps for the backward."""
+
+    shape: torch.Size
+
+    @property
+    def saved_tensors(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]: ...
+
+    @property
+    def needs_input_grad(self) -> tuple[bool, bool, bool, bool]: ...
+
+    def save_for_backward(self, *tensors: torch.Tensor) -> None: ...
+
+
 class _ScaledSwiGLUSplit(torch.autograd.Function):
     """Separate gate / up inputs ``[..., F]`` (e.g. from two FP8 TE linears); separate contiguous gradients."""
 
     @staticmethod
     def forward(
-        ctx: AutogradContext, g: torch.Tensor, u: torch.Tensor, sg: torch.Tensor, su: torch.Tensor
+        ctx: _ScaledSwiGLUSplitContext, g: torch.Tensor, u: torch.Tensor, sg: torch.Tensor, su: torch.Tensor
     ) -> torch.Tensor:
         """``silu(g * sg) * (u * su)``.
 
@@ -800,7 +884,7 @@ class _ScaledSwiGLUSplit(torch.autograd.Function):
         return out.reshape(shape)
 
     @staticmethod
-    def backward(ctx: AutogradContext, dy: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
+    def backward(ctx: _ScaledSwiGLUSplitContext, dy: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
         """Gradients of :meth:`forward` with respect to ``g``, ``u``, ``sg`` and ``su``.
 
         Args:
@@ -920,6 +1004,54 @@ def _swiglu_backward(
 # kernel is one opaque graph node (Inductor fuses the surrounding elementwise code) and autograd is registered on
 # the forward op. Same kernels, same math; eager execution keeps using the autograd Functions.
 
+
+class _L2NormOpContext(Protocol):
+    """Autograd context of :func:`_op_l2norm_fwd` (``_l2norm_setup`` / ``_l2norm_backward``)."""
+
+    @property
+    def saved_tensors(self) -> tuple[torch.Tensor, torch.Tensor]: ...
+
+    def save_for_backward(self, *tensors: torch.Tensor) -> None: ...
+
+
+class _ScaledL2NormOpContext(Protocol):
+    """Autograd context of :func:`_op_scaled_l2norm_fwd` (``_scaled_l2norm_setup`` / ``_scaled_l2norm_backward``)."""
+
+    @property
+    def saved_tensors(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]: ...
+
+    @property
+    def needs_input_grad(self) -> tuple[bool, bool, bool]: ...
+
+    def save_for_backward(self, *tensors: torch.Tensor) -> None: ...
+
+
+class _SlerpOpContext(Protocol):
+    """Autograd context of :func:`_op_slerp_fwd` (``_slerp_setup`` / ``_slerp_backward``)."""
+
+    eps: float
+
+    @property
+    def saved_tensors(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]: ...
+
+    @property
+    def needs_input_grad(self) -> tuple[bool, bool, bool, bool]: ...
+
+    def save_for_backward(self, *tensors: torch.Tensor) -> None: ...
+
+
+class _FourTensorOpContext(Protocol):
+    """Autograd context of :func:`_op_gated_fwd` and :func:`_op_swiglu_fwd`: four saved tensors, four inputs."""
+
+    @property
+    def saved_tensors(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]: ...
+
+    @property
+    def needs_input_grad(self) -> tuple[bool, bool, bool, bool]: ...
+
+    def save_for_backward(self, *tensors: torch.Tensor) -> None: ...
+
+
 if HAVE_TRITON:
     _LIB = "dory_ngpt"
 
@@ -998,7 +1130,7 @@ if HAVE_TRITON:
         return torch.empty_like(y)
 
     def _l2norm_setup(
-        ctx: AutogradContext, inputs: tuple[torch.Tensor, float], output: tuple[torch.Tensor, torch.Tensor]
+        ctx: _L2NormOpContext, inputs: tuple[torch.Tensor, float], output: tuple[torch.Tensor, torch.Tensor]
     ) -> None:
         """Autograd setup of :func:`_op_l2norm_fwd`: save the output and the reciprocal norms on ``ctx``.
 
@@ -1013,7 +1145,7 @@ if HAVE_TRITON:
         ctx.save_for_backward(output[0], output[1])
 
     def _l2norm_backward(
-        ctx: AutogradContext, dy: torch.Tensor, _drnorm: torch.Tensor | None
+        ctx: _L2NormOpContext, dy: torch.Tensor, _drnorm: torch.Tensor | None
     ) -> tuple[torch.Tensor | None, ...]:
         """Autograd backward of :func:`_op_l2norm_fwd`.
 
@@ -1112,7 +1244,7 @@ if HAVE_TRITON:
         return torch.empty_like(x2), torch.empty_like(s2)
 
     def _scaled_l2norm_setup(
-        ctx: AutogradContext,
+        ctx: _ScaledL2NormOpContext,
         inputs: tuple[torch.Tensor, torch.Tensor, float],
         output: tuple[torch.Tensor, torch.Tensor],
     ) -> None:
@@ -1130,7 +1262,7 @@ if HAVE_TRITON:
         ctx.save_for_backward(x2, s2, output[1])
 
     def _scaled_l2norm_backward(
-        ctx: AutogradContext, dy: torch.Tensor, _drnorm: torch.Tensor | None
+        ctx: _ScaledL2NormOpContext, dy: torch.Tensor, _drnorm: torch.Tensor | None
     ) -> tuple[torch.Tensor | None, ...]:
         """Autograd backward of :func:`_op_scaled_l2norm_fwd`.
 
@@ -1232,7 +1364,7 @@ if HAVE_TRITON:
         return torch.empty_like(a2), torch.empty_like(b2), torch.empty_like(lr)
 
     def _slerp_setup(
-        ctx: AutogradContext, inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor, float], output: torch.Tensor
+        ctx: _SlerpOpContext, inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor, float], output: torch.Tensor
     ) -> None:
         """Autograd setup of :func:`_op_slerp_fwd`: save the inputs and ``eps`` on ``ctx`` (backward recomputes).
 
@@ -1248,7 +1380,7 @@ if HAVE_TRITON:
         ctx.save_for_backward(a2, b2, lr)
         ctx.eps = eps
 
-    def _slerp_backward(ctx: AutogradContext, dy: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
+    def _slerp_backward(ctx: _SlerpOpContext, dy: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
         """Autograd backward of :func:`_op_slerp_fwd`.
 
         Args:
@@ -1366,7 +1498,7 @@ if HAVE_TRITON:
         return torch.empty_like(x2), torch.empty(g2.shape, dtype=g2.dtype, device=g2.device), torch.empty_like(s1)
 
     def _gated_setup(
-        ctx: AutogradContext,
+        ctx: _FourTensorOpContext,
         inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor, float],
         output: tuple[torch.Tensor, torch.Tensor],
     ) -> None:
@@ -1384,7 +1516,7 @@ if HAVE_TRITON:
         ctx.save_for_backward(x2, g2, s1, output[1])
 
     def _gated_backward(
-        ctx: AutogradContext, dy: torch.Tensor, _drnorm: torch.Tensor | None
+        ctx: _FourTensorOpContext, dy: torch.Tensor, _drnorm: torch.Tensor | None
     ) -> tuple[torch.Tensor | None, ...]:
         """Autograd backward of :func:`_op_gated_fwd`.
 
@@ -1497,7 +1629,7 @@ if HAVE_TRITON:
         )
 
     def _swiglu_setup(
-        ctx: AutogradContext,
+        ctx: _FourTensorOpContext,
         inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
         output: torch.Tensor,
     ) -> None:
@@ -1513,7 +1645,7 @@ if HAVE_TRITON:
         """
         ctx.save_for_backward(*inputs)
 
-    def _swiglu_backward_op(ctx: AutogradContext, dy: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
+    def _swiglu_backward_op(ctx: _FourTensorOpContext, dy: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
         """Autograd backward of :func:`_op_swiglu_fwd`.
 
         Args:

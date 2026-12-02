@@ -44,12 +44,13 @@ import hashlib
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, TypeAlias, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, TypedDict, cast
 
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
+from torch.autograd.function import FunctionCtx
 from torch.distributed._functional_collectives import AsyncCollectiveTensor
 from torch.distributed.tensor import DTensor
 from transformers.cache_utils import Cache, DynamicCache, DynamicLayer
@@ -101,7 +102,6 @@ NGPT_EPS = 1e-6
 
 # Per attention kind, the fp32 RoPE tables ``(cos, sin, inv_freq, angles)`` of :meth:`DoryRotaryEmbedding.forward`.
 RopeTables: TypeAlias = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
-AutogradContext = ngpt_kernels.AutogradContext
 
 
 class PackedSequenceKwargs(TypedDict, total=False):
@@ -332,7 +332,7 @@ class _WaitCollective(torch.autograd.Function):
     """Identity that waits for an ``AsyncCollectiveTensor`` and returns the plain tensor it wraps."""
 
     @staticmethod
-    def forward(ctx: AutogradContext, x: AsyncCollectiveTensor) -> torch.Tensor:
+    def forward(ctx: FunctionCtx, x: AsyncCollectiveTensor) -> torch.Tensor:
         """Wait for ``x`` and return the plain tensor it wraps.
 
         Args:
@@ -345,7 +345,7 @@ class _WaitCollective(torch.autograd.Function):
         return x.wait()
 
     @staticmethod
-    def backward(ctx: AutogradContext, grad: torch.Tensor) -> torch.Tensor:
+    def backward(ctx: FunctionCtx, grad: torch.Tensor) -> torch.Tensor:
         """Identity backward.
 
         Args:
@@ -481,6 +481,12 @@ def _local(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.to_local() if isinstance(tensor, DTensor) else tensor
 
 
+class _TensorParallelGroupContext(Protocol):
+    """Autograd context of :class:`_CopyToTensorParallelRegion` and :class:`_AllReduceSum`: the reduction group."""
+
+    group: dist.ProcessGroup
+
+
 class _CopyToTensorParallelRegion(torch.autograd.Function):
     """Identity in forward; all-reduce of the gradient over the tensor-parallel group in backward.
 
@@ -489,7 +495,7 @@ class _CopyToTensorParallelRegion(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx: AutogradContext, x: torch.Tensor, group: dist.ProcessGroup) -> torch.Tensor:
+    def forward(ctx: _TensorParallelGroupContext, x: torch.Tensor, group: dist.ProcessGroup) -> torch.Tensor:
         """Return a view of ``x``; its gradient is all-reduced over ``group``.
 
         Args:
@@ -504,7 +510,7 @@ class _CopyToTensorParallelRegion(torch.autograd.Function):
         return x.view_as(x)
 
     @staticmethod
-    def backward(ctx: AutogradContext, grad: torch.Tensor) -> tuple[torch.Tensor, None]:
+    def backward(ctx: _TensorParallelGroupContext, grad: torch.Tensor) -> tuple[torch.Tensor, None]:
         """Sum the per-rank input gradients.
 
         Args:
@@ -528,7 +534,7 @@ class _AllReduceSum(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx: AutogradContext, x: torch.Tensor, group: dist.ProcessGroup) -> torch.Tensor:
+    def forward(ctx: _TensorParallelGroupContext, x: torch.Tensor, group: dist.ProcessGroup) -> torch.Tensor:
         """Return the sum of ``x`` over ``group``, as a new tensor.
 
         Args:
@@ -545,7 +551,7 @@ class _AllReduceSum(torch.autograd.Function):
         return x
 
     @staticmethod
-    def backward(ctx: AutogradContext, grad: torch.Tensor) -> tuple[torch.Tensor, None]:
+    def backward(ctx: _TensorParallelGroupContext, grad: torch.Tensor) -> tuple[torch.Tensor, None]:
         """Sum the gradient of the total over the group.
 
         Args:
