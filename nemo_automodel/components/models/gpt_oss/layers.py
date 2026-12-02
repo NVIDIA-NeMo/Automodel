@@ -37,13 +37,13 @@ from nemo_automodel.components.models.gpt_oss.rope_utils import apply_rotary_emb
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
 
-def _has_thd_metadata(attn_kwargs: dict[str, Any]) -> bool:
+def _has_thd_metadata(attn_kwargs: dict[str, Any]) -> bool:  # noqa: ANN401
     return attn_kwargs.get("cu_seqlens") is not None or (
         attn_kwargs.get("cu_seqlens_q") is not None and attn_kwargs.get("cu_seqlens_kv") is not None
     )
 
 
-def _use_physical_fa4_layout(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, kwargs: dict[str, Any]) -> bool:
+def _use_physical_fa4_layout(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, kwargs: dict[str, Any]) -> bool:  # noqa: ANN401
     """Restrict physical THD dispatch to the measured SM100 kernel geometry.
 
     Args:
@@ -141,7 +141,7 @@ class GptOssAttention(nn.Module):
         x: torch.Tensor,
         freqs_cis: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor:
         """Attend with the configured backend and the original learned sink parameter.
 

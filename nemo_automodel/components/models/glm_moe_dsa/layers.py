@@ -256,7 +256,7 @@ class GlmMoeDsaIndexer(nn.Module):
         q_resid: torch.Tensor,
         freqs_cis: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor:
         """Compute top-k indices for sparse attention.
 
@@ -471,7 +471,7 @@ class _AbsorbedSparseQuery(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx: Any, q_nope: torch.Tensor, q_pe: torch.Tensor, w_kc: torch.Tensor) -> torch.Tensor:
+    def forward(ctx: Any, q_nope: torch.Tensor, q_pe: torch.Tensor, w_kc: torch.Tensor) -> torch.Tensor:  # noqa: ANN401
         """Absorb the key up-projection into the query.
 
         Args:
@@ -494,7 +494,8 @@ class _AbsorbedSparseQuery(torch.autograd.Function):
 
     @staticmethod
     def backward(
-        ctx: Any, grad_out: torch.Tensor
+        ctx: Any,  # noqa: ANN401
+        grad_out: torch.Tensor,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
         """Route the latent columns' gradient through the GEMM and the rope columns' gradient straight to ``q_pe``.
 
@@ -659,7 +660,7 @@ class GlmMoeDsaMLA(nn.Module):
         q_resid: torch.Tensor,
         freqs_cis: torch.Tensor,
         attention_mask: torch.Tensor | None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor:
         """Run the indexer, or replay its recorded selection during an activation-checkpoint recompute.
 
@@ -785,7 +786,7 @@ class GlmMoeDsaMLA(nn.Module):
         attention_mask: torch.Tensor | None = None,
         prev_topk_indices: torch.Tensor | None = None,
         return_topk_indices: bool = False,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Run MLA with (optionally shared) DSA sparse attention.
 

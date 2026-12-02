@@ -75,7 +75,7 @@ class Glm5NextCausalLMOutputWithPast(CausalLMOutputWithPast):
 def build_glm5_next_moe_config(
     config: Glm5NextTextConfig,
     dtype: torch.dtype,
-    overrides: dict[str, Any] | None = None,
+    overrides: dict[str, Any] | None = None,  # noqa: ANN401
 ) -> MoEConfig:
     """Translate the GLM router/expert contract to AutoModel's grouped MoE."""
     values = dict(
@@ -170,7 +170,7 @@ class Glm5NextTextModel(nn.Module):
         backend: Glm5NextBackendConfig,
         *,
         moe_config: MoEConfig | None = None,
-        moe_overrides: dict[str, Any] | None = None,
+        moe_overrides: dict[str, Any] | None = None,  # noqa: ANN401
     ) -> None:
         super().__init__()
         if moe_config is not None and moe_overrides is not None:
@@ -201,7 +201,7 @@ class Glm5NextTextModel(nn.Module):
         inputs_embeds: torch.Tensor | None = None,
         glm5_next_packed_context: Glm5NextPackedContext,
         padding_mask: torch.Tensor | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor:
         """Decode local tokens, preserving residual streams between PP stages.
 
@@ -276,7 +276,7 @@ class Glm5NextModel(nn.Module):
         backend: Glm5NextBackendConfig,
         *,
         moe_config: MoEConfig | None = None,
-        moe_overrides: dict[str, Any] | None = None,
+        moe_overrides: dict[str, Any] | None = None,  # noqa: ANN401
     ) -> None:
         super().__init__()
         self.visual = Glm5NextVisionModel(config.vision_config)
@@ -330,7 +330,7 @@ class Glm5NextForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPS
         config: Glm5NextConfig,
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> "Glm5NextForConditionalGeneration":
         """Construct from an already resolved native config."""
         return cls(config, moe_config=moe_config, backend=backend, **kwargs)
@@ -339,8 +339,8 @@ class Glm5NextForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPS
     def from_pretrained(
         cls,
         pretrained_model_name_or_path: str,
-        *model_args: Any,
-        **kwargs: Any,
+        *model_args: Any,  # noqa: ANN401
+        **kwargs: Any,  # noqa: ANN401
     ) -> "Glm5NextForConditionalGeneration":
         """Resolve the local config and generation settings; checkpoint loading is owned by AutoModel."""
         config = Glm5NextConfig.from_pretrained(pretrained_model_name_or_path)
@@ -355,7 +355,7 @@ class Glm5NextForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPS
         backend: BackendConfig | None = None,
         *,
         logits_dtype: torch.dtype | None = None,
-        moe_overrides: dict[str, Any] | None = None,
+        moe_overrides: dict[str, Any] | None = None,  # noqa: ANN401
         mtp_loss_scaling_factor: float = 0.1,
     ) -> None:
         super().__init__()
@@ -512,7 +512,7 @@ class Glm5NextForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPS
         logits_to_keep: int | torch.Tensor = 0,
         output_hidden_states: bool | None = None,
         glm5_next_packed_context: Glm5NextPackedContext | Glm5NextPackedMetadata | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> Glm5NextCausalLMOutputWithPast | torch.Tensor:
         """Decode ids ``[B,S]`` or a PP activation ``[B,Slocal,hc_mult,H]``.
 
@@ -712,7 +712,7 @@ class Glm5NextForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPS
             for depth in range(1, self.mtp_config.num_layers + 1)
         )
 
-    def prepare_mtp_inputs_for_cp(self, batch: dict[str, Any], *, ignore_index: int = -100) -> MTPContextParallelInputs:
+    def prepare_mtp_inputs_for_cp(self, batch: dict[str, Any], *, ignore_index: int = -100) -> MTPContextParallelInputs:  # noqa: ANN401
         """Shift MTP targets globally with the same document map the GLM CP sharder uses.
 
         Args:
@@ -739,7 +739,7 @@ class Glm5NextForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPS
             ignore_index=ignore_index,
         )
 
-    def prepare_model_inputs_for_cp(self, batch: dict[str, Any], *, num_chunks: int = 1) -> dict[str, Any]:
+    def prepare_model_inputs_for_cp(self, batch: dict[str, Any], *, num_chunks: int = 1) -> dict[str, Any]:  # noqa: ANN401
         """Install GLM's contiguous packed sharder while leaving media and ids global."""
         del batch
         return {

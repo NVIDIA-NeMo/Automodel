@@ -173,7 +173,7 @@ def segment_cu_seqlens(doc_ids_row: torch.Tensor) -> torch.Tensor:
 def build_fla_cp_context(
     packed_context: Glm5NextPackedContext,
     row: int,
-    cp_group: Any,
+    cp_group: dist.ProcessGroup,
     conv_kernel_size: int,
 ):
     """Build FLA's KDA context for one batch row.
@@ -209,7 +209,7 @@ class _AllGatherSequence(torch.autograd.Function):
     """Autograd-aware all-gather of equal contiguous sequence shards."""
 
     @staticmethod
-    def forward(ctx, local_tensor: torch.Tensor, group: Any, dim: int) -> torch.Tensor:
+    def forward(ctx, local_tensor: torch.Tensor, group: dist.ProcessGroup, dim: int) -> torch.Tensor:
         """Concatenate every rank's sequence shard in rank order.
 
         Args:
@@ -290,7 +290,7 @@ class _AllGatherBackwardAnchor(torch.autograd.Function):
         return grad_output.new_zeros(ctx.input_shape)
 
 
-def all_gather_sequence(tensor: torch.Tensor, cp_group: Any, *, dim: int = 1) -> torch.Tensor:
+def all_gather_sequence(tensor: torch.Tensor, cp_group: dist.ProcessGroup, *, dim: int = 1) -> torch.Tensor:
     """Gather a sequence-sharded tensor while preserving K/V gradient flow."""
     return _AllGatherSequence.apply(tensor, cp_group, dim)
 
@@ -312,7 +312,7 @@ def _pad_sequence_dim(tensor: torch.Tensor, pad_len: int, value: float | int | b
     return torch.cat((tensor, pad), dim=1)
 
 
-def _normalize_batch_axis(batch: dict[str, Any]) -> None:
+def _normalize_batch_axis(batch: dict[str, Any]) -> None:  # noqa: ANN401
     """Restore the placeholder batch axis used by THD VLM collaters."""
     input_ids = batch["input_ids"]
     if input_ids.ndim != 1:
@@ -327,7 +327,7 @@ def _normalize_batch_axis(batch: dict[str, Any]) -> None:
             batch[key] = value.unsqueeze(0)
 
 
-def _global_doc_ids_from_batch(batch: dict[str, Any], seq_len: int) -> torch.Tensor:
+def _global_doc_ids_from_batch(batch: dict[str, Any], seq_len: int) -> torch.Tensor:  # noqa: ANN401
     """Resolve the global document map before removing packing metadata."""
     packed_ids = batch.get("_packed_seq_ids")
     if isinstance(packed_ids, torch.Tensor):
@@ -361,13 +361,13 @@ def _global_doc_ids_from_batch(batch: dict[str, Any], seq_len: int) -> torch.Ten
 def shard_batch_for_glm5_next_cp(
     cp_mesh: DeviceMesh | None,
     tp_mesh: DeviceMesh | None,
-    batch: dict[str, Any],
+    batch: dict[str, Any],  # noqa: ANN401
     *,
     loss_mask: torch.Tensor | None = None,
     padding_token_id: int = 0,
     shard_primary: bool = False,
     num_chunks: int = 1,
-) -> tuple[Callable[[], AbstractContextManager[None]], dict[str, Any], ShardLayout]:
+) -> tuple[Callable[[], AbstractContextManager[None]], dict[str, Any], ShardLayout]:  # noqa: ANN401
     """Contiguously shard packed GLM-5.3 token streams.
 
     The top-level VLM uses ``shard_primary=False``: image features must be

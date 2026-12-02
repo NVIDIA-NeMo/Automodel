@@ -14,7 +14,7 @@
 
 import logging
 import re
-from typing import Any, Optional
+from typing import Optional
 
 import torch
 from torch.distributed.device_mesh import DeviceMesh
@@ -384,7 +384,7 @@ class GlmMoeDsaStateDictAdapter(Glm4MoeStateDictAdapter):
             return False
         return tuple(weight_block_size) == (BLOCK_SIZE, BLOCK_SIZE)
 
-    def _dequantize(self, state_dict: dict[str, Any]) -> dict[str, Any]:
+    def _dequantize(self, state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         scale_inv_keys = []
         dequantized_count = 0
         for key, weight in state_dict.items():
@@ -411,15 +411,15 @@ class GlmMoeDsaStateDictAdapter(Glm4MoeStateDictAdapter):
 
     def from_hf(
         self,
-        hf_state_dict: dict[str, Any],
+        hf_state_dict: dict[str, torch.Tensor],
         device_mesh: Optional["DeviceMesh"] = None,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         """Dequantize blockwise FP8 tensors before merging per-expert weights."""
         hf_state_dict = self._dequantize(hf_state_dict)
         return super().from_hf(hf_state_dict, device_mesh=device_mesh, **kwargs)
 
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: torch.Tensor, **kwargs) -> list[tuple[str, torch.Tensor]]:
         quantization = kwargs.get("quantization", False) and self._uses_blockwise_fp8_checkpoint()
         exclude_key_regex = kwargs.get("exclude_key_regex", None)
 

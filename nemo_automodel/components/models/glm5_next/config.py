@@ -17,7 +17,7 @@ from transformers.configuration_utils import PretrainedConfig
 from nemo_automodel.components.models.glm5_next.flops import glm5_next_flops
 
 
-def _drop_unset_architectures(config_dict: dict[str, Any]) -> dict[str, Any]:
+def _drop_unset_architectures(config_dict: dict[str, Any]) -> dict[str, Any]:  # noqa: ANN401
     """Omit an unset ``architectures`` from a nested config's serialized dictionary.
 
     The released checkpoint lists ``architectures`` only at the top level. A
@@ -36,7 +36,7 @@ def _layer_split(layer_types: list[str]) -> tuple[list[int], list[int]]:
     return kda_layers, full_attn_layers
 
 
-def _json_safe_value(value: Any) -> Any:
+def _json_safe_value(value: Any) -> Any:  # noqa: ANN401
     """Return a JSON-serializable representation of a config value."""
     if value.__class__.__module__ == "torch" and value.__class__.__name__ == "dtype":
         return str(value).removeprefix("torch.")
@@ -93,7 +93,7 @@ class Glm5NextTextConfig(PretrainedConfig):
         linear_num_heads: int = 64,
         linear_conv_kernel_dim: int = 4,
         linear_lower_bound: float | None = -5.0,
-        linear_attn_config: dict[str, Any] | None = None,
+        linear_attn_config: dict[str, Any] | None = None,  # noqa: ANN401
         hc_mult: int = 4,
         hc_eps: float = 1e-6,
         hc_sinkhorn_iters: int = 20,
@@ -110,7 +110,7 @@ class Glm5NextTextConfig(PretrainedConfig):
         bos_token_id: int | None = None,
         eos_token_id: int | list[int] | None = None,
         tie_word_embeddings: bool = False,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> None:
         self.vocab_size = vocab_size
         self.hidden_size = hidden_size
@@ -257,7 +257,7 @@ class Glm5NextTextConfig(PretrainedConfig):
         """Alias used by Hugging Face expert implementations."""
         return self.n_routed_experts
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:  # noqa: ANN401
         config_dict = _json_safe_value(super().to_dict())
         # Config overrides set ``layer_types`` / ``num_hidden_layers`` after construction, so the
         # serialized split is derived from the schedule the model is built from.
@@ -292,7 +292,7 @@ class Glm5NextVisionConfig(PretrainedConfig):
         projection_intermediate_size: int = 10240,
         initializer_range: float = 0.02,
         swiglu_limit: float = 10.0,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> None:
         self.depth = depth
         self.num_hidden_layers = depth
@@ -315,7 +315,7 @@ class Glm5NextVisionConfig(PretrainedConfig):
         self.swiglu_limit = swiglu_limit
         super().__init__(**kwargs)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:  # noqa: ANN401
         return _json_safe_value(super().to_dict())
 
 
@@ -328,8 +328,8 @@ class Glm5NextConfig(PretrainedConfig):
 
     def __init__(
         self,
-        text_config: dict[str, Any] | Glm5NextTextConfig | None = None,
-        vision_config: dict[str, Any] | Glm5NextVisionConfig | None = None,
+        text_config: dict[str, Any] | Glm5NextTextConfig | None = None,  # noqa: ANN401
+        vision_config: dict[str, Any] | Glm5NextVisionConfig | None = None,  # noqa: ANN401
         image_token_id: int = 154854,
         video_token_id: int = 154855,
         image_start_token_id: int = 154830,
@@ -337,7 +337,7 @@ class Glm5NextConfig(PretrainedConfig):
         video_start_token_id: int = 154832,
         video_end_token_id: int = 154833,
         tie_word_embeddings: bool = False,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> None:
         if text_config is None:
             text_config = Glm5NextTextConfig()
@@ -365,7 +365,7 @@ class Glm5NextConfig(PretrainedConfig):
         del decoder
         return self.text_config
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:  # noqa: ANN401
         config_dict = _json_safe_value(super().to_dict())
         # Only the nested dictionaries drop an unset ``architectures``. The sub-configs' own
         # ``to_dict`` keeps the key: Transformers' nested diff (``recursive_diff_dict``) looks up
