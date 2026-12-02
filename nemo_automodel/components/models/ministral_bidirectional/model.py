@@ -58,7 +58,7 @@ class Ministral3BidirectionalConfig(Ministral3Config):
         pooling: str = "avg",
         temperature: float = 1.0,
         is_causal: bool = False,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> None:
         self.pooling = pooling
         self.temperature = temperature
@@ -100,7 +100,7 @@ class Ministral3BidirectionalModel(Ministral3Model):
         inputs_embeds: torch.FloatTensor | None = None,
         use_cache: bool | None = None,
         cache_position: torch.LongTensor | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> BaseModelOutputWithPast:
         """Forward pass with the attention mode stored in the model config.
 
@@ -210,7 +210,7 @@ class Mistral3BidirectionalConfig(Mistral3Config):
         pooling: str = "avg",
         temperature: float | None = None,
         score_temperature: float | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> None:
         # Released rerankers separate scoring from generation temperature; legacy checkpoints use temperature.
         temperature = score_temperature if score_temperature is not None else temperature
@@ -221,13 +221,13 @@ class Mistral3BidirectionalConfig(Mistral3Config):
         self.pooling = pooling
         self.temperature = temperature
 
-    def __post_init__(self, **kwargs: Any) -> None:
+    def __post_init__(self, **kwargs: Any) -> None:  # noqa: ANN401
         if self.text_config is not None:
             if isinstance(self.text_config, dict):
                 self.text_config = Ministral3BidirectionalConfig(**self.text_config)
         super().__post_init__(**kwargs)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:  # noqa: ANN401
         """Serialize pooling under its public configuration key."""
         config_dict = super().to_dict()
         config_dict.pop("_pooling", None)
@@ -310,8 +310,8 @@ class Mistral3BidirectionalModel(Mistral3Model):
     def from_pretrained(
         cls,
         pretrained_model_name_or_path: str,
-        *model_args: Any,
-        **kwargs: Any,
+        *model_args: Any,  # noqa: ANN401
+        **kwargs: Any,  # noqa: ANN401
     ) -> "Mistral3BidirectionalModel":
         """Load stock Mistral3 weights into the bidirectional VL layout.
 
@@ -420,7 +420,7 @@ class Mistral3BidirectionalModel(Mistral3Model):
         output_hidden_states: bool | None = None,
         return_dict: bool | None = None,
         run_dummy_vision: bool | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> tuple[torch.Tensor, ...] | Mistral3ModelOutputWithPast:
         """Run text or multimodal inputs through one FSDP root forward.
 
@@ -576,8 +576,8 @@ class Mistral3VLBidirectionalForSequenceClassification(Mistral3PreTrainedModel):
     def from_pretrained(
         cls,
         pretrained_model_name_or_path: str | os.PathLike | None,
-        *model_args: Any,
-        **kwargs: Any,
+        *model_args: Any,  # noqa: ANN401
+        **kwargs: Any,  # noqa: ANN401
     ) -> "Mistral3VLBidirectionalForSequenceClassification":
         """Load stock Mistral3 VLM weights into the reranker layout.
 
@@ -621,7 +621,7 @@ class Mistral3VLBidirectionalForSequenceClassification(Mistral3PreTrainedModel):
 
         return Mistral3RerankerMetadataExporter(self)
 
-    def save_pretrained(self, save_directory: str | os.PathLike, **kwargs: Any) -> None:
+    def save_pretrained(self, save_directory: str | os.PathLike, **kwargs: Any) -> None:  # noqa: ANN401
         """Save trained weights using the shared Transformers/vLLM reranker head name."""
         state_dict = kwargs.pop("state_dict", None)
         if state_dict is None:
@@ -663,7 +663,7 @@ class Mistral3VLBidirectionalForSequenceClassification(Mistral3PreTrainedModel):
         output_hidden_states: bool | None = None,
         return_dict: bool | None = None,
         run_dummy_vision: bool | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> SequenceClassifierOutputWithPast | tuple[torch.Tensor, ...]:
         """Score each multimodal question-document sequence.
 

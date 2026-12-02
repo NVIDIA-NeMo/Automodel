@@ -261,7 +261,7 @@ class MuseGlimmerAttention(nn.Module):
         attention_mask: torch.Tensor | None = None,
         past_key_values: Cache | None = None,
         cache_position: torch.Tensor | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor:
         is_thd = kwargs.get("qkv_format") == "thd"
         if is_thd and hidden_states.ndim != 2:
@@ -368,7 +368,7 @@ class MuseGlimmerDecoderLayer(GradientCheckpointingLayer):
         attention_mask: torch.Tensor | None = None,
         past_key_values: Cache | None = None,
         cache_position: torch.Tensor | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor:
         residual = hidden_states
         attn_output = self.self_attn(
@@ -545,7 +545,7 @@ class MuseGlimmerModel(MuseGlimmerPreTrainedModel):
         pixel_values_videos: torch.Tensor | None = None,
         video_grid_thw: torch.Tensor | None = None,
         vision_mask: torch.Tensor | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> BaseModelOutputWithPast:
         """Run the decoder on padded or packed (THD) input; packed input comes back batched.
 
@@ -750,7 +750,7 @@ class MuseGlimmerForConditionalGeneration(HFCheckpointingMixin, MuseGlimmerPreTr
         backend: BackendConfig | None = None,
         *,
         logits_dtype: torch.dtype | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> "MuseGlimmerForConditionalGeneration":
         del kwargs
         return cls(config, backend=backend, logits_dtype=logits_dtype)
@@ -838,7 +838,7 @@ class MuseGlimmerForConditionalGeneration(HFCheckpointingMixin, MuseGlimmerPreTr
                 cp_comm_type=comm_type,
             )
 
-    def _validate_thd_documents(self, batch: dict[str, Any]) -> int:
+    def _validate_thd_documents(self, batch: dict[str, Any]) -> int:  # noqa: ANN401
         """Record real lengths and validate the TE p2p path when CP is active."""
         seq_lens = batch.get("seq_lens")
         if not isinstance(seq_lens, torch.Tensor):
@@ -858,10 +858,10 @@ class MuseGlimmerForConditionalGeneration(HFCheckpointingMixin, MuseGlimmerPreTr
 
     def prepare_model_inputs_for_cp(
         self,
-        batch: dict[str, Any],
+        batch: dict[str, Any],  # noqa: ANN401
         *,
         num_chunks: int = 1,
-    ) -> dict[str, Any]:
+    ) -> dict[str, int | torch.Tensor | ContextParallelSharder]:
         """Select native MuseGlimmer CP preparation for BSHD or packed TE THD."""
         del num_chunks
         if batch.get("qkv_format") == "thd":
@@ -906,7 +906,7 @@ class MuseGlimmerForConditionalGeneration(HFCheckpointingMixin, MuseGlimmerPreTr
         video_grid_thw: torch.Tensor | None = None,
         vision_mask: torch.Tensor | None = None,
         logits_to_keep: int | torch.Tensor = 0,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> CausalLMOutputWithPast:
         """Run the vision-language decoder and project the kept positions to scaled vocabulary logits.
 

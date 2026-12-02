@@ -43,7 +43,10 @@ class Mistral3ForSequenceClassification(Mistral3PreTrainedModel):
 
     @classmethod
     def from_pretrained(
-        cls, pretrained_model_name_or_path: str | os.PathLike | None, *model_args: Any, **kwargs: Any
+        cls,
+        pretrained_model_name_or_path: str | os.PathLike | None,
+        *model_args: Any,  # noqa: ANN401
+        **kwargs: Any,  # noqa: ANN401
     ) -> "Mistral3ForSequenceClassification":
         """Load the shared classifier head without changing global Transformers conversion mappings."""
         key_mapping = dict(kwargs.pop("key_mapping", None) or {})
@@ -58,7 +61,7 @@ class Mistral3ForSequenceClassification(Mistral3PreTrainedModel):
         pixel_values: torch.Tensor | None = None,
         image_sizes: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> SequenceClassifierOutputWithPast:
         """Score tokenized text or multimodal pairs.
 

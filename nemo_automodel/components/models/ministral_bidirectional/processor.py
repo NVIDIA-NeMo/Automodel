@@ -28,7 +28,7 @@ import numpy as np
 import torch
 from PIL import Image
 from tokenizers.normalizers import Replace, Sequence
-from transformers import BatchEncoding, PixtralProcessor
+from transformers import BatchEncoding, BatchFeature, PixtralProcessor
 from transformers.tokenization_utils_tokenizers import TokenizersBackend
 from transformers.utils import cached_file
 
@@ -172,7 +172,7 @@ class PassageModality(IntEnum):
     IMAGE_TEXT = 2
 
 
-def load_image(image: Any) -> Image.Image:
+def load_image(image: Any) -> Image.Image:  # noqa: ANN401
     """Load one retrieval image without fetching remote content.
 
     Args:
@@ -225,7 +225,9 @@ class Mistral3BiEncoderProcessor(PixtralProcessor):
 
     @classmethod
     def from_pretrained(
-        cls, pretrained_model_name_or_path: str | os.PathLike, **kwargs: Any
+        cls,
+        pretrained_model_name_or_path: str | os.PathLike,
+        **kwargs: Any,  # noqa: ANN401
     ) -> "Mistral3BiEncoderProcessor":
         """Restore saved retrieval prompts unless explicitly overridden.
 
@@ -266,7 +268,7 @@ class Mistral3BiEncoderProcessor(PixtralProcessor):
     def check_argument_for_proper_class(
         self,
         argument_name: str,
-        argument: Any,
+        argument: Any,  # noqa: ANN401
     ) -> type | tuple[type, ...]:
         """Validate the retrieval tokenizer without importing MistralCommonBackend.
 
@@ -302,7 +304,7 @@ class Mistral3BiEncoderProcessor(PixtralProcessor):
         sub_processor_type: str,
         pretrained_model_name_or_path: str,
         subfolder: str = "",
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> TokenizersBackend:
         """Load the processor tokenizer directly, bypassing automatic backend selection."""
         tokenizer_subfolder = (
@@ -326,8 +328,8 @@ class Mistral3BiEncoderProcessor(PixtralProcessor):
 
     def __init__(
         self,
-        image_processor: Any = None,
-        tokenizer: Any = None,
+        image_processor: Any = None,  # noqa: ANN401
+        tokenizer: TokenizersBackend | None = None,
         patch_size: int = 16,
         spatial_merge_size: int = 1,
         chat_template: str | None = None,
@@ -346,7 +348,7 @@ class Mistral3BiEncoderProcessor(PixtralProcessor):
         image_longest_edge: int | None = None,
         use_prompt_template: bool = False,
         export_as_stock_processor: bool = True,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> None:
         super().__init__(
             image_processor=image_processor,
@@ -415,7 +417,7 @@ class Mistral3BiEncoderProcessor(PixtralProcessor):
         return_tensors: Literal["pt", "np"] = "pt",
         padding: bool | str | None = None,
         truncation: bool = True,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> BatchEncoding:
         """Process query strings into tokenized model inputs.
 
@@ -453,12 +455,12 @@ class Mistral3BiEncoderProcessor(PixtralProcessor):
 
     def process_documents(
         self,
-        documents: dict[str, list[Any]] | list[dict[str, Any]],
+        documents: dict[str, list[Any]] | list[dict[str, Any]],  # noqa: ANN401
         return_tensors: Literal["pt", "np"] = "pt",
         padding: bool | str | None = None,
         truncation: bool = True,
-        **kwargs: Any,
-    ) -> dict[str, Any]:
+        **kwargs: Any,  # noqa: ANN401
+    ) -> dict[str, Any]:  # noqa: ANN401
         """Process text and image documents into model inputs.
 
         Args:
@@ -512,10 +514,10 @@ class Mistral3BiEncoderProcessor(PixtralProcessor):
 
     def process_queries_documents_biencoder(
         self,
-        features: list[dict[str, Any]],
+        features: list[dict[str, Any]],  # noqa: ANN401
         return_tensors: Literal["pt", "np"] = "pt",
-        **kwargs: Any,
-    ) -> dict[str, Any]:
+        **kwargs: Any,  # noqa: ANN401
+    ) -> dict[str, Any]:  # noqa: ANN401
         """Process grouped retrieval examples into the bi-encoder batch format.
 
         Args:
@@ -624,12 +626,12 @@ class Mistral3BiEncoderProcessor(PixtralProcessor):
 
     def process_queries_documents_crossencoder(
         self,
-        features: list[dict[str, Any]],
+        features: list[dict[str, Any]],  # noqa: ANN401
         return_tensors: Literal["pt", "np"] = "pt",
         padding: bool | str | None = None,
         truncation: bool = True,
-        **kwargs: Any,
-    ) -> dict[str, Any]:
+        **kwargs: Any,  # noqa: ANN401
+    ) -> BatchFeature:
         """Process flattened query-document pairs for vision cross-encoder training.
 
         Each feature contains one ``question``, ``doc_text``, and optional
@@ -697,7 +699,7 @@ class Mistral3BiEncoderProcessor(PixtralProcessor):
 
         return batch
 
-    def merge_batch_dict(self, query_batch_dict: dict[str, Any], doc_batch_dict: dict[str, Any]) -> dict[str, Any]:
+    def merge_batch_dict(self, query_batch_dict: dict[str, Any], doc_batch_dict: dict[str, Any]) -> dict[str, Any]:  # noqa: ANN401
         """Prefix and merge query and document processor outputs.
 
         Args:
@@ -725,10 +727,10 @@ class Mistral3BiEncoderProcessor(PixtralProcessor):
     def add_dummy_labels(
         self,
         questions: list[str],
-        merged_batch_dict: dict[str, Any],
+        merged_batch_dict: dict[str, Any],  # noqa: ANN401
         *,
         return_tensors: Literal["pt", "np"] = "pt",
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any]:  # noqa: ANN401
         """Add dummy labels expected by the retrieval training loop.
 
         Args:
@@ -756,7 +758,7 @@ class Mistral3BiEncoderProcessor(PixtralProcessor):
         padding: bool | str | None,
         truncation: bool,
         images: list[Image.Image] | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> BatchEncoding:
         """Tokenize text and optional images with the retrieval length policy.
 
@@ -837,7 +839,7 @@ class Mistral3BiEncoderProcessor(PixtralProcessor):
         self,
         save_directory: str | os.PathLike,
         push_to_hub: bool = False,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> list[str]:
         """Save either a stock Pixtral processor or this custom processor.
 
@@ -864,7 +866,7 @@ class Mistral3BiEncoderProcessor(PixtralProcessor):
         return PixtralProcessor.save_pretrained(self, save_directory, push_to_hub=push_to_hub, **kwargs)
 
     @staticmethod
-    def _extract_document_fields(documents: dict[str, list[Any]] | list[dict[str, Any]]) -> tuple[list[Any], list[Any]]:
+    def _extract_document_fields(documents: dict[str, list[Any]] | list[dict[str, Any]]) -> tuple[list[Any], list[Any]]:  # noqa: ANN401
         if isinstance(documents, dict):
             images = documents["images"]
             texts = documents["texts"]

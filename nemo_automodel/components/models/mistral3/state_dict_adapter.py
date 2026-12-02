@@ -127,13 +127,13 @@ _CAUSAL_LM_DECODER_LAYER_KEY = re.compile(r"^(model\.layers\.(\d+))\.")
 _VLM_DECODER_LAYER_KEY = re.compile(r"^(model\.language_model(?:\.model)?\.layers\.(\d+))\.")
 
 
-def _config_attr(config: Any | None, attr: str) -> Any:
+def _config_attr(config: Any | None, attr: str) -> Any:  # noqa: ANN401
     if isinstance(config, dict):
         return config.get(attr)
     return getattr(config, attr, None)
 
 
-def _is_mistral3p5_128b_config(config: Any | None) -> bool:
+def _is_mistral3p5_128b_config(config: Any | None) -> bool:  # noqa: ANN401
     text_config = _config_attr(config, "text_config")
     return (
         _config_attr(text_config, "model_type") == "ministral3"
@@ -141,7 +141,7 @@ def _is_mistral3p5_128b_config(config: Any | None) -> bool:
     )
 
 
-def _uses_identity_vlm_layout(config: Any | None) -> bool:
+def _uses_identity_vlm_layout(config: Any | None) -> bool:  # noqa: ANN401
     """Return True for FP8 VLM checkpoints whose disk keys already match HF."""
     return _is_mistral3p5_128b_config(config)
 
@@ -212,7 +212,7 @@ class Mistral3FP8StateDictAdapter(StateDictAdapter):
         self._num_hidden_layers = num_hidden_layers
 
     @classmethod
-    def for_causal_lm(cls, config: Any | None = None) -> "Mistral3FP8StateDictAdapter":
+    def for_causal_lm(cls, config: Any | None = None) -> "Mistral3FP8StateDictAdapter":  # noqa: ANN401
         """Text-only path for per-tensor FP8 Ministral3ForCausalLM checkpoints.
 
         Devstral-2 stores text-model keys in the same layout exposed by the
@@ -223,7 +223,7 @@ class Mistral3FP8StateDictAdapter(StateDictAdapter):
         return cls(layout_name="causal_lm", num_hidden_layers=_config_attr(config, "num_hidden_layers"))
 
     @classmethod
-    def for_vlm_full(cls, config: Any | None = None) -> "Mistral3FP8StateDictAdapter":
+    def for_vlm_full(cls, config: Any | None = None) -> "Mistral3FP8StateDictAdapter":  # noqa: ANN401
         """Full-VLM path for Mistral3ForConditionalGeneration checkpoints.
 
         Mistral3 FP8 VLM checkpoints have two observed body-key layouts. The
@@ -278,11 +278,11 @@ class Mistral3FP8StateDictAdapter(StateDictAdapter):
     # --------------------------------------------------------------------- #
     def to_hf(
         self,
-        state_dict: dict[str, Any],
+        state_dict: dict[str, torch.Tensor],
         exclude_key_regex: str | None = None,
         quantization: bool = False,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         """Convert a model-native state dict to HF (on-disk) layout.
 
         When ``quantization=True`` the weight placeholder is also cast to
@@ -292,7 +292,7 @@ class Mistral3FP8StateDictAdapter(StateDictAdapter):
         A scalar ``_scale_inv`` placeholder is also emitted so DCP pulls it
         alongside the weight.
         """
-        hf: dict[str, Any] = {}
+        hf: dict[str, torch.Tensor] = {}
         for model_key, value in state_dict.items():
             if exclude_key_regex is not None:
                 if re.match(exclude_key_regex, model_key):
@@ -410,12 +410,12 @@ class Mistral3FP8StateDictAdapter(StateDictAdapter):
     # --------------------------------------------------------------------- #
     def from_hf(
         self,
-        hf_state_dict: dict[str, Any],
+        hf_state_dict: dict[str, torch.Tensor],
         device_mesh: "DeviceMesh" | None = None,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         """Convert an HF-format (possibly FP8) state dict to model-native format."""
-        native: dict[str, Any] = {}
+        native: dict[str, torch.Tensor] = {}
         dequantized = 0
         dropped_scales = 0
         dropped_act_scales = 0
@@ -452,7 +452,7 @@ class Mistral3FP8StateDictAdapter(StateDictAdapter):
     # --------------------------------------------------------------------- #
     # Per-tensor conversion (save path)                                      #
     # --------------------------------------------------------------------- #
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: torch.Tensor, **kwargs) -> list[tuple[str, torch.Tensor]]:
         """Per-tensor model → HF used by ``Checkpointer.save_model``."""
         quantization = kwargs.get("quantization", False)
         hf_key = self._native_to_hf(fqn)

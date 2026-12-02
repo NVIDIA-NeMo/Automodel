@@ -97,7 +97,7 @@ class Mistral4MLA(MLA):
         x: torch.Tensor,
         freqs_cis: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor:
         """Apply Mistral 4 multi-head latent attention.
 
@@ -283,7 +283,7 @@ class Mistral4Model(nn.Module):
         position_ids: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor:
         """Run the decoder layers on padded or packed (THD) input.
 
@@ -469,7 +469,7 @@ class Mistral4ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         padding_mask: torch.Tensor | None = None,
         logits_to_keep: Union[int, torch.Tensor] = 0,
         output_hidden_states: bool | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> CausalLMOutputWithPast:
         """Run the decoder and project the kept positions to vocabulary logits.
 
@@ -648,7 +648,7 @@ if _HF_MISTRAL3_AVAILABLE:
             output_hidden_states: bool | None = None,
             return_dict: bool | None = None,
             cache_position: torch.Tensor | None = None,
-            **kwargs: Any,
+            **kwargs: Any,  # noqa: ANN401
         ) -> BaseModelOutputWithPast:
             h = self.model(
                 input_ids=input_ids,
@@ -913,7 +913,7 @@ if _HF_MISTRAL3_AVAILABLE:
             pixel_values: torch.Tensor | None = None,
             image_sizes: torch.Tensor | None = None,
             inputs_embeds: torch.Tensor | None = None,
-            **kwargs: Any,
+            **kwargs: Any,  # noqa: ANN401
         ) -> torch.Tensor:
             """Run one text/image microbatch, consuming staged media when present.
 
