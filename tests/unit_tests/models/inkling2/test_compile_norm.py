@@ -144,10 +144,7 @@ def _assert_compiled_matches_eager(
         atol: Absolute tolerance as a fraction of the largest eager value of each tensor.
     """
     assert layers._CORES_COMPILED
-    # One chain serves many source counts, query counts and dtypes; the model's layers call the
-    # chains with the same allowance of compiled variants.
-    with layers.compile_variants():
-        outputs, gradients = _outputs_and_gradients(run, leaves)
+    outputs, gradients = _outputs_and_gradients(run, leaves)
     with use_eager():
         assert not layers._CORES_COMPILED
         expected_outputs, expected_gradients = _outputs_and_gradients(run, leaves)
@@ -208,14 +205,14 @@ def test_compile_norm_rebinds_the_chains_once(restore_chains: None) -> None:
 def test_depth_mixture_compiles_the_variants_of_a_48_layer_model(
     restore_chains: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """One chain holds more than 64 variants: the chains raise at the limit instead of running eagerly.
+    """compile_cores raises the recompile limit, so one chain holds the 72 variants of a 48-layer model.
 
     A 48-layer model mixes 0 to 23 completed blocks, and every count is one variant of the chain
     in each class of calls; the three classes here differ in gradient mode and value normalization.
     Dynamo alone traces and guards the variants; no kernel is generated.
     """
     monkeypatch.setattr(torch, "compile", partial(torch.compile, backend="eager"))
-    # compile_utils sets the limit to 256 at import; start below the 72 variants in every session.
+    # Start below the 72 variants, whatever another module set before; compile_cores raises the limit.
     monkeypatch.setattr(torch._dynamo.config, "recompile_limit", 8)
     layers.compile_cores()
     norm = nn.RMSNorm(8, eps=1e-6)
@@ -224,13 +221,12 @@ def test_depth_mixture_compiles_the_variants_of_a_48_layer_model(
     # Start from an empty cache, and leave none of these variants to the tests that follow.
     reset_code(code)
     try:
-        with layers.compile_variants():
-            for gradients, normalize_values in ((True, False), (False, False), (True, True)):
-                query = ResidualQuery(8, 1, normalize_values=normalize_values)
-                with torch.set_grad_enabled(gradients):
-                    for count in range(len(blocks)):
-                        (mixed,) = query(ResidualState(tuple(blocks[:count]), blocks[-1]), (norm,))
-                        assert mixed.shape == (1, 2, 8) and torch.isfinite(mixed).all()
+        for gradients, normalize_values in ((True, False), (False, False), (True, True)):
+            query = ResidualQuery(8, 1, normalize_values=normalize_values)
+            with torch.set_grad_enabled(gradients):
+                for count in range(len(blocks)):
+                    (mixed,) = query(ResidualState(tuple(blocks[:count]), blocks[-1]), (norm,))
+                    assert mixed.shape == (1, 2, 8) and torch.isfinite(mixed).all()
         assert len(_debug_get_cache_entry_list(code)) == 3 * len(blocks)
     finally:
         reset_code(code)

@@ -32,6 +32,7 @@ from nemo_automodel.components.models.common.lm_head import LMHead
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.experts import GroupedExperts, GroupedExpertsDeepEP
 from nemo_automodel.components.moe.layers import MoE
+from nemo_automodel.components.utils.compile_utils import configure_torch_dynamo
 
 from .config import Inkling2TextConfig
 from .context_parallel import convolution_prefix
@@ -438,10 +439,6 @@ _clip = _clip_core
 _scaled_clip = _scaled_clip_core
 _CORES_COMPILED = False
 _ACTIVATION_COMPILED = False
-# The depth mixture alone compiles one variant per source count (half the depth) for every class of
-# batch shape and gradient mode a process runs. Dynamo checks accumulated_recompile_limit, 256 by
-# default, before recompile_limit, and compile_variants leaves it as it is: a chain stops at 256 variants.
-_CORE_VARIANTS = 256
 
 
 def _compiled(core: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]:
@@ -478,6 +475,11 @@ def compile_cores() -> None:
     global _dynamic_convolution, _clip, _scaled_clip, _CORES_COMPILED
     if _CORES_COMPILED:
         return
+    # The depth mixture alone compiles one variant per source count (half the depth) for every class
+    # of batch shape and gradient mode a process runs: raise dynamo's recompile limit to the shared
+    # setting. Dynamo also checks accumulated_recompile_limit, 256 by default, so a chain holds at most
+    # 256 variants; with fullgraph=True a chain that reaches a limit raises instead of running eagerly.
+    configure_torch_dynamo()
     compile_activation()
     _mix = _compiled(_mix_core)
     _mix_normalize = _compiled(_mix_normalize_core)
@@ -500,21 +502,6 @@ def compile_activation() -> None:
         return
     _swiglu = _compiled(_swiglu_core)
     _ACTIVATION_COMPILED = True
-
-
-def compile_variants() -> AbstractContextManager[None]:
-    """Allow a compiled chain ``_CORE_VARIANTS`` variants instead of dynamo's default recompile limit.
-
-    One chain serves several source counts, query counts, storage dtypes, batch shapes and
-    gradient modes. Only ``recompile_limit`` is raised. Dynamo checks ``accumulated_recompile_limit``
-    (256 by default) first, and that one is not raised here, so a chain holds at most 256 variants.
-    The chains are compiled with ``fullgraph=True``, so a chain that reaches the limit raises
-    ``FailOnRecompileLimitHit`` instead of running eagerly.
-    """
-    if not _CORES_COMPILED:
-        return nullcontext()
-    limit = max(torch._dynamo.config.recompile_limit, _CORE_VARIANTS)
-    return torch._dynamo.config.patch(recompile_limit=limit)
 
 
 def outside_dispatch_modes() -> AbstractContextManager[None]:

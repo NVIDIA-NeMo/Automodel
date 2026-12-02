@@ -58,7 +58,6 @@ from .layers import (
     accumulate,
     close_block,
     compile_cores,
-    compile_variants,
     normalize,
     outside_dispatch_modes,
     residual_mix,
@@ -172,48 +171,45 @@ class Inkling2DecoderLayer(nn.Module):
         Returns:
             New state with tensors of shape [batch, sequence, hidden]; previous state is unchanged.
         """
-        with compile_variants():
-            norms = tuple(cast(nn.RMSNorm, norm) for norm in self.attn_norms)
-            messages = None
-            if bank is None and self.attn_query is not None:
-                normed = self.attn_query(state, norms)
-            else:
-                streams = (state.partial,) * len(norms) if self.attn_query is None else self.attn_query(state)
-                if bank is not None:
-                    assert self.controllers is not None and message_queries is not None
-                    messages = residual_mix(bank, message_queries, normalize_values=True)
-                    # In later passes a local layer also gets separate Q, K and V inputs, through its one norm.
-                    streams, norms = (streams * 3, norms * 3) if self.is_local else (streams, norms)
-                    streams = tuple(
-                        self.controllers[name](stream.float(), message)
-                        for name, stream, message in zip(("attn", "k", "v"), streams, messages)
-                    )
-                normed = tuple(normalize(stream, norm) for norm, stream in zip(norms, streams))
-            sources = (
-                AttentionSources(normed[0], normed[0], normed[0]) if len(normed) == 1 else AttentionSources(*normed)
-            )
-            with outside_dispatch_modes():
-                attention = self.attn_sconv(self.attn(sources, valid, positions), valid, positions=positions)
-            blocks = (*state.blocks, state.partial) if self.is_boundary else state.blocks
-            # Mixture arithmetic sees the FP32 sum before the residual storage cast.
-            partial = attention.float() if self.is_boundary else accumulate(state.partial, attention)
-            mlp_norm = cast(nn.RMSNorm, self.mlp_norm)
-            if messages is None:
-                mlp_input = self.mlp_query(ResidualState(blocks, partial), (mlp_norm,))[0]
-            else:
-                mlp_stream = self.mlp_query(ResidualState(blocks, partial))[0]
-                if messages is not None:
-                    assert self.controllers is not None
-                    mlp_stream = self.controllers["mlp"](mlp_stream, messages[3])
-                mlp_input = normalize(mlp_stream, mlp_norm)
-            gate = self.mlp.gate
-            if isinstance(gate, Gate) and gate.router_replay is not None:
-                # An argument, not loop state: the activation-checkpoint recompute repeats this call.
-                gate.router_replay.visit = visit
-            expert_output = self.mlp(mlp_input, padding_mask=~valid)
-            with outside_dispatch_modes():
-                mlp = self.mlp_sconv(expert_output, valid, positions=positions)
-            return ResidualState(blocks, close_block(partial, mlp))
+        norms = tuple(cast(nn.RMSNorm, norm) for norm in self.attn_norms)
+        messages = None
+        if bank is None and self.attn_query is not None:
+            normed = self.attn_query(state, norms)
+        else:
+            streams = (state.partial,) * len(norms) if self.attn_query is None else self.attn_query(state)
+            if bank is not None:
+                assert self.controllers is not None and message_queries is not None
+                messages = residual_mix(bank, message_queries, normalize_values=True)
+                # In later passes a local layer also gets separate Q, K and V inputs, through its one norm.
+                streams, norms = (streams * 3, norms * 3) if self.is_local else (streams, norms)
+                streams = tuple(
+                    self.controllers[name](stream.float(), message)
+                    for name, stream, message in zip(("attn", "k", "v"), streams, messages)
+                )
+            normed = tuple(normalize(stream, norm) for norm, stream in zip(norms, streams))
+        sources = AttentionSources(normed[0], normed[0], normed[0]) if len(normed) == 1 else AttentionSources(*normed)
+        with outside_dispatch_modes():
+            attention = self.attn_sconv(self.attn(sources, valid, positions), valid, positions=positions)
+        blocks = (*state.blocks, state.partial) if self.is_boundary else state.blocks
+        # Mixture arithmetic sees the FP32 sum before the residual storage cast.
+        partial = attention.float() if self.is_boundary else accumulate(state.partial, attention)
+        mlp_norm = cast(nn.RMSNorm, self.mlp_norm)
+        if messages is None:
+            mlp_input = self.mlp_query(ResidualState(blocks, partial), (mlp_norm,))[0]
+        else:
+            mlp_stream = self.mlp_query(ResidualState(blocks, partial))[0]
+            if messages is not None:
+                assert self.controllers is not None
+                mlp_stream = self.controllers["mlp"](mlp_stream, messages[3])
+            mlp_input = normalize(mlp_stream, mlp_norm)
+        gate = self.mlp.gate
+        if isinstance(gate, Gate) and gate.router_replay is not None:
+            # An argument, not loop state: the activation-checkpoint recompute repeats this call.
+            gate.router_replay.visit = visit
+        expert_output = self.mlp(mlp_input, padding_mask=~valid)
+        with outside_dispatch_modes():
+            mlp = self.mlp_sconv(expert_output, valid, positions=positions)
+        return ResidualState(blocks, close_block(partial, mlp))
 
     @torch.no_grad()
     def reset_parameters(self, init_std: float, buffer_device: torch.device) -> None:
@@ -685,8 +681,7 @@ class Inkling2ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
                 (positions.long(), valid.long()), dim=-1
             )
         assert self.norm is not None and self.output_query is not None
-        with compile_variants():
-            hidden = self.output_query(state, (cast(nn.RMSNorm, self.norm),))[0]
+        hidden = self.output_query(state, (cast(nn.RMSNorm, self.norm),))[0]
         return hidden if return_hidden or self._pp_return_hidden_states else self._project_logits(hidden)
 
     def _run_layers(self, state: ResidualState, valid: torch.Tensor, positions: torch.Tensor) -> ResidualState:
