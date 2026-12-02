@@ -1081,6 +1081,30 @@ def test_on_train_step_start_without_schedule_is_a_no_op():
     assert model._train_num_loops is None
 
 
+@pytest.mark.parametrize("loop_schedule", [None, {"max_loops": 2}])
+def test_checkpoint_group_size_rejects_trainer_activation_checkpointing(loop_schedule):
+    from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
+
+    model = DoryForCausalLM(tiny_config(), loop_schedule=loop_schedule, checkpoint_group_size=2).train()
+    model.on_train_step_start(0, None)  # no per-block checkpointing: accepted
+    model.backbone.layers[0] = checkpoint_wrapper(model.backbone.layers[0])
+    with pytest.raises(ValueError, match="checkpoint_group_size replaces per-block activation checkpointing"):
+        model.on_train_step_start(0, None)
+
+
+def test_packed_input_without_te_attention_raises_before_the_forward():
+    model = DoryForCausalLM(tiny_config())
+    assert model.backend.attn == "sdpa"
+    ids = torch.randint(0, 128, (1, 8))
+    with pytest.raises(ValueError, match="Packed \\(THD\\) sequences need backend.attn='te'"):
+        model(
+            input_ids=ids,
+            position_ids=torch.arange(8)[None],
+            qkv_format="thd",
+            cu_seqlens=torch.tensor([0, 3, 8], dtype=torch.int32),
+        )
+
+
 def test_on_train_step_start_requires_root_owned_recurrent_block_with_data_parallel():
     model = DoryForCausalLM(tiny_config(), loop_schedule={"max_loops": 4, "one_loop_rank_fraction": 0.5})
     with pytest.raises(ValueError, match="fsdp_root_layers to cover 2-5"):

@@ -56,6 +56,7 @@ from transformers.generation import GenerationMixin
 from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.modeling_utils import PreTrainedModel
 
+from nemo_automodel.components.distributed.activation_checkpointing import unwrap_checkpoint_wrapper
 from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
 from nemo_automodel.components.models.common.lm_head import LMHead
@@ -1593,6 +1594,13 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
                 ``fsdp_root_layers``, or if ``checkpoint_group_size`` is combined with per-block activation
                 checkpointing.
         """
+        if self.backbone.checkpoint_group_size and any(
+            unwrap_checkpoint_wrapper(m) is not m for m in self.backbone.modules()
+        ):
+            raise ValueError(
+                "checkpoint_group_size replaces per-block activation checkpointing: disable the trainer's "
+                "activation checkpointing"
+            )
         if self.loop_schedule is None:
             self._train_num_loops = None
             return None
@@ -1600,13 +1608,6 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
         dp_rank = dp_group.rank() if dp_group is not None else 0
         if dp_size > 1:
             self._check_recurrent_block_is_root_owned()
-        if self.backbone.checkpoint_group_size and any(
-            hasattr(m, "_checkpoint_wrapped_module") for m in self.backbone.modules()
-        ):
-            raise ValueError(
-                "checkpoint_group_size replaces per-block activation checkpointing: disable the trainer's "
-                "activation checkpointing"
-            )
         self._train_num_loops = self.loop_schedule(step, dp_rank, dp_size)
         return {"num_loops": float(self._train_num_loops)}
 
@@ -1726,8 +1727,17 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
             non-ignored labels) when ``labels`` are given, the cache, and the hidden states (a tuple of
             ``[batch, sequence, hidden]`` or ``[tokens, hidden]`` unit-norm tensors) when requested. With
             ``compute_logits=False``, a plain dict with the same keys, ``logits`` and ``past_key_values`` ``None``.
+
+        Raises:
+            ValueError: For packed (THD) input without ``backend.attn="te"``, or without ``position_ids``.
         """
         is_thd = kwargs.get("qkv_format") == "thd"
+        if is_thd and self.backend.attn != "te":
+            # Without TE attention the packs are not flattened and would fail later with a shape error.
+            raise ValueError(
+                "Packed (THD) sequences need backend.attn='te' (Transformer Engine attention); got "
+                f"backend.attn={self.backend.attn!r}. Set model.backend.attn: te or disable sequence packing."
+            )
         if num_loops is None and self.training:
             num_loops = self._train_num_loops
         for key in ("cache_position", "logits_to_keep", "padding_mask", "output_attentions"):
