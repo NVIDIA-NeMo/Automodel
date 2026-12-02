@@ -11,6 +11,8 @@ from typing import Any
 
 from transformers import PretrainedConfig
 
+from nemo_automodel.components.models.muse_spark.flops import model_flops
+
 
 def expand_global_attention_schedule(
     schedule: list[int] | tuple[int, ...] | None,
@@ -39,6 +41,10 @@ class MuseSpark1xOmniConfig(PretrainedConfig):
 
     model_type = "musespark1x_omni"
     keys_to_ignore_at_inference = ["past_key_values"]
+    # The generic transformer formula miscounts the output gate, the windowed layers and the
+    # compressed-width experts. MuseSparkConfig inherits this hook, and AutoMFU falls back to
+    # the config's formula for a model instance.
+    flops_formula = staticmethod(model_flops)
 
     def __init__(
         self,
