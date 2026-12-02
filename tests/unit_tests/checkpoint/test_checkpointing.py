@@ -18,8 +18,10 @@ import logging
 import os
 import pickle
 import random
+from collections.abc import Iterator
 from contextlib import ExitStack
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
@@ -2231,7 +2233,9 @@ class TestLoadModelCustomModelGuard:
             torch.testing.assert_close(model.state_dict()[key], expected)
 
     @pytest.mark.parametrize("opted_in", [True, False])
-    def test_unquantized_checkpoint_loads_in_parts_only_when_adapter_opts_in(self, tmp_path, opted_in):
+    def test_unquantized_checkpoint_loads_in_parts_only_when_adapter_opts_in(
+        self, tmp_path: Path, opted_in: bool
+    ) -> None:
         """An opted-in adapter fills model storage part by part instead of converting the full state dict."""
 
         class PartAdapter(StateDictAdapter):
@@ -2239,20 +2243,31 @@ class TestLoadModelCustomModelGuard:
 
             loads_unquantized_checkpoint_in_parts = opted_in
 
-            def iter_checkpoint_load_parts(self, model_state_dict, device_mesh=None):
+            def iter_checkpoint_load_parts(
+                self, model_state_dict: dict[str, torch.Tensor], device_mesh: DeviceMesh | None = None
+            ) -> Iterator[CheckpointLoadPart]:
                 """Yield one part per model tensor ([4, 4] weight, [4] bias), aliasing that tensor."""
                 for name, tensor in model_state_dict.items():
                     yield CheckpointLoadPart({name: tensor}, frozenset((name,)), frozenset(), lambda: None)
 
-            def to_hf(self, state_dict, **kwargs):
+            def to_hf(
+                self, state_dict: dict[str, torch.Tensor], **kwargs: str | bool | DeviceMesh | None
+            ) -> dict[str, torch.Tensor]:
                 """Return a shallow copy of state_dict; values keep their layouts and alias the inputs."""
                 return dict(state_dict)
 
-            def from_hf(self, hf_state_dict, device_mesh=None, **kwargs):
+            def from_hf(
+                self,
+                hf_state_dict: dict[str, torch.Tensor],
+                device_mesh: DeviceMesh | None = None,
+                **kwargs: str | bool | None,
+            ) -> dict[str, torch.Tensor]:
                 """Return a shallow copy of hf_state_dict; values keep their layouts and alias the inputs."""
                 return dict(hf_state_dict)
 
-            def convert_single_tensor_to_hf(self, fqn, tensor, **kwargs):
+            def convert_single_tensor_to_hf(
+                self, fqn: str, tensor: torch.Tensor, **kwargs: str | bool | None
+            ) -> list[tuple[str, torch.Tensor]]:
                 """Return [(fqn, tensor)] with tensor ([4, 4] weight or [4] bias) unchanged and aliased."""
                 return [(fqn, tensor)]
 
