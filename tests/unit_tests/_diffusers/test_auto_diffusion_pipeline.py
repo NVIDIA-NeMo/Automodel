@@ -279,6 +279,59 @@ def test_replace_linear_with_transformer_engine_keeps_excluded_modules_in_high_p
     assert not isinstance(module["add_q_proj"], FakeTransformerEngineLinear)
 
 
+class _StrictRowsLinear(torch.nn.Linear):
+    """Stand-in for a Transformer Engine linear that, like FP8 GEMMs, rejects row counts not divisible by 16."""
+
+    def __init__(self, in_features, out_features, bias=True, device=None, params_dtype=None):
+        super().__init__(in_features, out_features, bias=bias, device=device, dtype=params_dtype)
+
+    def forward(self, inp, *args, **kwargs):
+        rows = inp.numel() // inp.shape[-1]
+        if rows % 16:
+            raise ValueError(f"rows ({rows}) must be divisible by 16")
+        return super().forward(inp, *args, **kwargs)
+
+
+@pytest.mark.parametrize("shape", [(1, 21, 8), (2, 21, 8), (3, 16, 8)])
+def test_row_padded_te_linear_matches_the_plain_linear_in_output_and_gradients(shape):
+    from nemo_automodel._diffusers.auto_diffusion_pipeline import _row_padded_te_linear_cls
+
+    torch.manual_seed(0)
+    padded = _row_padded_te_linear_cls(_StrictRowsLinear)(8, 4)
+    reference = torch.nn.Linear(8, 4)
+    reference.load_state_dict(padded.state_dict())
+    x = torch.randn(*shape)
+    x_ref = x.clone().requires_grad_(True)
+    x_padded = x.clone().requires_grad_(True)
+
+    out_padded = padded(x_padded)
+    out_ref = reference(x_ref)
+    out_padded.sum().backward()
+    out_ref.sum().backward()
+
+    assert out_padded.shape == out_ref.shape
+    assert torch.allclose(out_padded, out_ref, atol=1e-6)
+    assert torch.allclose(padded.weight.grad, reference.weight.grad, atol=1e-5)
+    assert torch.allclose(x_padded.grad, x_ref.grad, atol=1e-6)
+
+
+def test_replace_linear_with_transformer_engine_pads_rows_only_for_fp8_safe_conversion():
+    from nemo_automodel._diffusers.auto_diffusion_pipeline import _replace_linear_with_transformer_engine
+
+    fake_transformer_engine = SimpleNamespace(pytorch=SimpleNamespace(Linear=_StrictRowsLinear))
+    with patch(f"{MODULE_PATH}.safe_import_te", return_value=(True, fake_transformer_engine)):
+        fp8_module = torch.nn.ModuleDict({"proj": torch.nn.Linear(16, 16)})
+        _replace_linear_with_transformer_engine(fp8_module, "transformer", fp8_safe_only=True)
+        bf16_module = torch.nn.ModuleDict({"proj": torch.nn.Linear(16, 16)})
+        _replace_linear_with_transformer_engine(bf16_module, "transformer")
+
+    odd_rows = torch.randn(1, 21, 16)
+    assert fp8_module["proj"](odd_rows).shape == (1, 21, 16)
+    assert type(bf16_module["proj"]) is _StrictRowsLinear
+    with pytest.raises(ValueError, match="divisible by 16"):
+        bf16_module["proj"](odd_rows)
+
+
 def test_replace_linear_with_transformer_engine_requires_optional_dependency():
     from nemo_automodel._diffusers.auto_diffusion_pipeline import _replace_linear_with_transformer_engine
 
