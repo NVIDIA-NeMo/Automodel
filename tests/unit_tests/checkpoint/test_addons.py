@@ -25,6 +25,7 @@ from torch.nn.parallel import DistributedDataParallel
 from nemo_automodel.components._peft.lora import PeftConfig, apply_lora_to_linear_modules
 from nemo_automodel.components.checkpoint.addons import (
     ConsolidatedHFAddon,
+    PeftAddon,
     _check_modules_to_save_cover_exported_tensors,
     _extract_modules_to_save,
     _extract_target_modules,
@@ -194,6 +195,34 @@ def test_consolidated_hf_addon_uses_standard_metadata_when_exporter_declines_wit
 
     get_metadata_exporter.assert_called_once_with(tokenizer=None, original_model_path=None)
     assert (metadata_dir / "config.json").is_file()
+
+
+def test_consolidated_hf_addon_pre_save_requires_metadata_dir():
+    with pytest.raises(ValueError, match="hf_metadata_dir"):
+        ConsolidatedHFAddon().pre_save(
+            model_state=ModelState(nn.Linear(2, 2)),
+            hf_metadata_dir=None,
+            fqn_to_file_index_mapping={},
+            original_model_path=None,
+        )
+
+
+def test_consolidated_hf_addon_post_save_requires_metadata_path_when_consolidating(tmp_path):
+    ConsolidatedHFAddon().post_save(consolidated_path=None, hf_metadata_path=None)
+    with pytest.raises(ValueError, match="hf_metadata_path"):
+        ConsolidatedHFAddon().post_save(consolidated_path=str(tmp_path), hf_metadata_path=None)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_peft_addon_pre_save_requires_peft_config(tmp_path):
+    with pytest.raises(ValueError, match="peft_config"):
+        PeftAddon().pre_save(
+            model_path=str(tmp_path),
+            model_state=ModelState(nn.Linear(2, 2)),
+            peft_config=None,
+            original_model_path=None,
+        )
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_model_state_keeps_lm_head_when_storage_not_shared():
