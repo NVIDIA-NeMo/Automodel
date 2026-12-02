@@ -211,6 +211,36 @@ class TestHybridEPRuntimeInitialization:
         assert initialize_calls[0]["num_tokens"] == 1024
         assert fused_a2a._hybrid_ep_initialized_capacity == 1024
 
+    def test_runtime_capacity_skips_group_max_with_equal_token_counts(self, hybrid_ep_manager, monkeypatch):
+        """Equal EP row counts make the local capacity the group maximum, so prepare() runs no collective.
+
+        prepare() runs before every pipeline step. The functional test
+        tests/functional_tests/distributed/pipelining/test_pp_step_host_syncs.py counts its host syncs on GPUs.
+        """
+        initializer = HybridEPPipelineRuntimeInitializer(hybrid_ep_manager, 16, torch.bfloat16)
+        monkeypatch.setattr(hybrid_ep_manager, "equal_token_counts", True)
+        monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+        monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 2)
+        reduce_calls = []
+        monkeypatch.setattr(
+            torch.distributed, "all_reduce", lambda tensor, op=None, group=None: reduce_calls.append("all_reduce")
+        )
+        initialize_calls = []
+        monkeypatch.setattr(
+            hybrid_ep_manager,
+            "initialize_runtime",
+            lambda **kwargs: initialize_calls.append(kwargs["num_tokens"]),
+        )
+        fused_a2a.reset_hybrid_ep_buffer()
+
+        for num_tokens in (513, 513, 1100):
+            initializer.prepare(num_tokens=num_tokens, device=torch.device("cpu"))
+
+        assert reduce_calls == []
+        # The local capacity (513 -> 576, 1100 -> 1152); the runtime is rebuilt only when it grows.
+        assert initialize_calls == [576, 1152]
+        assert fused_a2a._hybrid_ep_initialized_capacity == 1152
+
     def test_runtime_state_is_process_global_and_reinitializes_only_on_growth(self, hybrid_ep_manager, monkeypatch):
         with patch(
             "nemo_automodel.components.moe.megatron.token_dispatcher.hybrid_ep_dispatch",
