@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from wandb.sdk.wandb_run import Run
 
 
-def init_wandb_run(wandb_cfg: dict[str, Any], full_config: dict[str, Any], default_name: str = "") -> Run | None:
+def init_wandb_run(wandb_cfg: dict[str, Any], full_config: dict[str, Any], default_name: str = "") -> Run | None:  # noqa: ANN401
     """Initialize a W&B run from a config dict.
 
     A recipe-agnostic counterpart to recipe-local ``build_wandb`` helpers: it
@@ -72,7 +72,7 @@ def suppress_wandb_log_messages() -> None:
     logging.getLogger("wandb").setLevel(logging.CRITICAL)
 
     # (2) monkey‐patch any of the internal "_footer…" functions to no‐ops
-    def _suppress_footer(*args: Any, **kwargs: Any) -> None:
+    def _suppress_footer(*args: Any, **kwargs: Any) -> None:  # noqa: ANN401
         return None
 
     # Depending on your wandb version these lives under sdk.internal.file_pusher

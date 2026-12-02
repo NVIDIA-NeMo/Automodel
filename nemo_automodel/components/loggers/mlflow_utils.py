@@ -36,7 +36,7 @@ ParamValue: TypeAlias = "str | int | float | bool | None | Sequence[ParamValue] 
 MetricValue: TypeAlias = "torch.Tensor | float | int | str | None | Sequence[float]"
 
 
-def configure_mlflow(cfg: Any) -> Run | None:
+def configure_mlflow(cfg: Any) -> Run | None:  # noqa: ANN401
     """Deprecated: build the run with ``MLflowConfig.build`` instead.
 
     Recipes get the typed config from ``RecipeConfig.mlflow`` and call

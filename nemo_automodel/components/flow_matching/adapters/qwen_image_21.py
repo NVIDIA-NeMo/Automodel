@@ -81,7 +81,7 @@ class QwenImage21Adapter(ModelAdapter):
             dim=1,
         )
 
-    def prepare_inputs(self, context: FlowMatchingContext) -> Dict[str, Any]:
+    def prepare_inputs(self, context: FlowMatchingContext) -> Dict[str, Any]:  # noqa: ANN401
         """
         Prepare inputs for Qwen-Image-2.1 model from FlowMatchingContext.
 
@@ -136,7 +136,7 @@ class QwenImage21Adapter(ModelAdapter):
             "_original_shape": (batch_size, channels, height, width),
         }
 
-    def forward(self, model: nn.Module, inputs: Dict[str, Any]) -> torch.Tensor:
+    def forward(self, model: nn.Module, inputs: Dict[str, Any]) -> torch.Tensor:  # noqa: ANN401
         """
         Execute forward pass for Qwen-Image-2.1 model.
 

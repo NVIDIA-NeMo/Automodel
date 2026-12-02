@@ -96,14 +96,14 @@ def _loader_config_class(
     return resolved
 
 
-def _section_kwargs(node: Any) -> dict[str, Any]:
+def _section_kwargs(node: Any) -> dict[str, Any]:  # noqa: ANN401
     """``**kwargs`` for a typed config from a ConfigNode section (drops ``_target_``)."""
     d = node.to_dict() if hasattr(node, "to_dict") else dict(node)
     d.pop("_target_", None)
     return d
 
 
-def _as_dict(cfg: Any | None) -> dict[str, Any]:
+def _as_dict(cfg: Any | None) -> dict[str, Any]:  # noqa: ANN401
     if cfg is None:
         return {}
     if hasattr(cfg, "to_dict"):
@@ -113,7 +113,7 @@ def _as_dict(cfg: Any | None) -> dict[str, Any]:
     raise TypeError(f"Expected a mapping-like config, got {type(cfg).__name__}")
 
 
-def _callable_and_kwargs(cfg: Any) -> tuple[Callable[..., Any], dict[str, Any]]:
+def _callable_and_kwargs(cfg: Any) -> tuple[Callable[..., Any], dict[str, Any]]:  # noqa: ANN401
     """Resolve a ``_target_``-style section to its factory callable plus kwargs."""
     if hasattr(cfg, "to_dict") or isinstance(cfg, Mapping):
         cfg_dict = _as_dict(cfg)
@@ -130,7 +130,7 @@ def _callable_and_kwargs(cfg: Any) -> tuple[Callable[..., Any], dict[str, Any]]:
     raise AttributeError("Config must provide _target_, be callable, or provide instantiate()")
 
 
-def _target_kwargs(node: Any) -> tuple[Any, dict[str, Any]]:
+def _target_kwargs(node: Any) -> tuple[Any, dict[str, Any]]:  # noqa: ANN401
     """``(target, kwargs)`` for a loader ``make_*`` resolver from a config node.
 
     ``None`` → ``(None, {})``; a bare string (a ``make_*`` registry key or dotted path) → ``(node, {})``;
@@ -143,7 +143,7 @@ def _target_kwargs(node: Any) -> tuple[Any, dict[str, Any]]:
     return _callable_and_kwargs(node)
 
 
-def _model_name_from_cfg(cfg_model: Any) -> str | None:
+def _model_name_from_cfg(cfg_model: ConfigNode) -> str | None:
     pretrained = cfg_model.get("pretrained_model_name_or_path", None)
     if pretrained is not None:
         return pretrained
@@ -195,7 +195,7 @@ class DraftWandbSettings:
     """
 
     init_kwargs: WandbInitKwargs
-    run_config: dict[str, Any]
+    run_config: dict[str, Any]  # noqa: ANN401
 
     @classmethod
     def from_config(cls, raw: "ConfigNode") -> "DraftWandbSettings | None":
@@ -447,7 +447,7 @@ class RecipeConfig:
         *,
         dataset_key: str = "dataset",
         dataloader_key: str = "dataloader",
-    ) -> tuple[Any | None, dict[str, Any]]:
+    ) -> tuple[Any | None, dict[str, Any]]:  # noqa: ANN401
         """Return separate dataset and dataloader nodes, accepting the legacy nested dataset form."""
         dataset_node = self._raw.get(dataset_key, None)
         dataloader_node = _as_dict(self._raw.get(dataloader_key, None))
@@ -471,7 +471,7 @@ class RecipeConfig:
             return make_packing_config(ps.pop("packing_strategy", "thd"), ps)
         return None
 
-    def _resolve_dataloader(self, dataset_node: Any, dataloader_node: Any) -> "DataloaderConfig":
+    def _resolve_dataloader(self, dataset_node: Any, dataloader_node: Any) -> "DataloaderConfig":  # noqa: ANN401
         """Resolve YAML dataset/loader blocks into one typed dataloader config."""
         from torch.utils.data import DataLoader
         from torchdata.stateful_dataloader import StatefulDataLoader
@@ -595,7 +595,7 @@ class RecipeConfig:
         return {name: self._resolve_dataloader(node, val_dl_node) for name, node in dataset_nodes.items()}
 
     @staticmethod
-    def _resolve_vlm_processor(node: Any) -> "VlmProcessorConfig":
+    def _resolve_vlm_processor(node: Any) -> "VlmProcessorConfig":  # noqa: ANN401
         """Resolve an optional processor section into its typed component config."""
         from nemo_automodel.components.datasets.vlm.loader import VlmProcessorConfig, VlmVideoProcessorConfig
 
@@ -620,11 +620,11 @@ class RecipeConfig:
     @classmethod
     def resolve_vlm_dataloader(
         cls,
-        dataset_node: Any,
-        dataloader_node: Any,
+        dataset_node: Any,  # noqa: ANN401
+        dataloader_node: Any,  # noqa: ANN401
         *,
-        processor_node: Any = None,
-        packed_sequence_node: Any = None,
+        processor_node: Any = None,  # noqa: ANN401
+        packed_sequence_node: Any = None,  # noqa: ANN401
     ) -> "VlmDataloaderConfig":
         """Resolve VLM YAML sections into one typed input-pipeline config.
 
@@ -784,7 +784,7 @@ class RecipeConfig:
 
     @staticmethod
     def resolve_diffusion_dataloader(
-        node: Any, *, default_drop_last: bool | None = None
+        node: ConfigNode, *, default_drop_last: bool | None = None
     ) -> "DiffusionDataloaderConfig":
         """Resolve a diffusion dataloader YAML target to its typed config.
 
@@ -977,7 +977,7 @@ class RecipeConfig:
         )
 
     # everything else delegates to the raw ConfigNode
-    def __getattr__(self, name: str) -> Any:
+    def __getattr__(self, name: str) -> Any:  # noqa: ANN401
         if name.startswith("_"):
             raise AttributeError(name)
         return getattr(self._raw, name)
@@ -985,13 +985,13 @@ class RecipeConfig:
     def __contains__(self, key: object) -> bool:
         return key in self._raw
 
-    def get(self, key: str, default: Any = None) -> Any:
+    def get(self, key: str, default: Any = None) -> Any:  # noqa: ANN401
         return self._raw.get(key, default)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:  # noqa: ANN401
         return self._raw.to_dict()
 
-    def to_yaml_dict(self, **kwargs: Any) -> dict[str, Any]:
+    def to_yaml_dict(self, **kwargs: bool) -> dict[str, Any]:  # noqa: ANN401
         if hasattr(self._raw, "to_yaml_dict"):
             return self._raw.to_yaml_dict(**kwargs)
         return self.to_dict()

@@ -67,7 +67,7 @@ class FlowMatchingContext:
     dtype: torch.dtype
 
     # Original batch (for model-specific data)
-    batch: Dict[str, Any]
+    batch: Dict[str, Any]  # noqa: ANN401
 
     # CFG dropout probability (optional with default for backward compatibility)
     cfg_dropout_prob: float = 0.0

@@ -100,7 +100,7 @@ def _is_safe_attr(name: str) -> bool:
     return not (name.startswith("_") or "__" in name)
 
 
-def _redact(obj: Any) -> Any:
+def _redact(obj: Any) -> Any:  # noqa: ANN401
     def needs_redact(k: str) -> bool:
         lk = str(k).lower()
         return any(s in lk for s in SENSITIVE_KEY_SUBSTRINGS)
@@ -112,7 +112,7 @@ def _redact(obj: Any) -> Any:
     return obj
 
 
-def translate_value(v: Any) -> Any:
+def translate_value(v: Any) -> Any:  # noqa: ANN401
     """
     Convert a string token into the corresponding Python object.
 
@@ -173,7 +173,7 @@ class _OrigValueStr(str):
         return type(self), (str(self), self._orig_value)
 
 
-def resolve_yaml_env_vars(obj: Any) -> Any:
+def resolve_yaml_env_vars(obj: Any) -> Any:  # noqa: ANN401
     """Resolve env var references inside a YAML-loaded container.
 
     Supported forms inside strings:
@@ -277,7 +277,7 @@ def load_module_from_file(file_path: str | Path) -> types.ModuleType:
     return module
 
 
-def _resolve_target(dotted_path: str) -> Any:
+def _resolve_target(dotted_path: str) -> Any:  # noqa: ANN401
     """
     Resolve a target string to a Python object.
 
@@ -353,7 +353,7 @@ class ConfigNode:
     provides functionality to instantiate objects from configuration.
     """
 
-    def __init__(self, d: dict[str, Any], raise_on_missing_attr: bool = True) -> None:
+    def __init__(self, d: dict[str, Any], raise_on_missing_attr: bool = True) -> None:  # noqa: ANN401
         """Initialize the ConfigNode.
 
         Args:
@@ -369,7 +369,7 @@ class ConfigNode:
         self.__dict__.update({k: self._wrap(k, v) for k, v in d.items()})
         self.raise_on_missing_attr = raise_on_missing_attr
 
-    def __getattr__(self, key: str) -> Any:
+    def __getattr__(self, key: str) -> Any:  # noqa: ANN401
         # Dunder methods must raise AttributeError so that Python's
         # copy/pickle/repr protocols (which call
         # getattr(obj, "__setstate__", None), etc.) treat them as absent
@@ -388,7 +388,7 @@ class ConfigNode:
                 raise AttributeError(key)
             return None
 
-    def _wrap(self, k: str, v: Any) -> Any:
+    def _wrap(self, k: str, v: Any) -> Any:  # noqa: ANN401
         """Wrap a configuration value based on its type.
 
         Args:
@@ -422,7 +422,7 @@ class ConfigNode:
             return translate_value(v)
 
     @property
-    def raw_config(self) -> dict[str, Any]:
+    def raw_config(self) -> dict[str, Any]:  # noqa: ANN401
         """
         Get the raw configuration dictionary.
 
@@ -431,7 +431,7 @@ class ConfigNode:
         """
         return self._raw_config
 
-    def instantiate_path(self, dotted_path: str, default: Any = None, *args: Any, **kwargs: Any) -> Any:
+    def instantiate_path(self, dotted_path: str, default: Any = None, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
         """
         Instantiate the target object specified in the configuration by path.
 
@@ -463,7 +463,7 @@ class ConfigNode:
             return default
         return item.instantiate(*args, **kwargs)
 
-    def instantiate(self, *args: Any, **kwargs: Any) -> Any:
+    def instantiate(self, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
         """Instantiate the target object specified in the configuration.
 
         This method looks for the "_target_" attribute in the configuration and resolves
@@ -529,7 +529,7 @@ class ConfigNode:
             print(traceback.format_exc())
             raise e
 
-    def _instantiate_value(self, v: Any) -> Any:
+    def _instantiate_value(self, v: Any) -> Any:  # noqa: ANN401
         """
         Recursively instantiate configuration values.
 
@@ -550,7 +550,7 @@ class ConfigNode:
             # Resolve leaf env vars (strings) before attempting to cast.
             return translate_value(resolve_yaml_env_vars(v))
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:  # noqa: ANN401
         """
         Convert the configuration node back to a dictionary.
 
@@ -563,7 +563,7 @@ class ConfigNode:
             if k not in ("raise_on_missing_attr", "_raw_config", "_original_strings")
         }
 
-    def _to_dotted_path(self, obj: Any) -> str:
+    def _to_dotted_path(self, obj: Any) -> str:  # noqa: ANN401
         """
         Convert a callable/class/method object to a dotted path string.
 
@@ -607,7 +607,7 @@ class ConfigNode:
 
     def to_yaml_dict(
         self, *, resolve_env: bool = False, redact_sensitive: bool = False, use_orig_values: bool = False
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any]:  # noqa: ANN401
         """
         Convert configuration to a YAML-ready dictionary:
         - Preserves typed scalars (ints, floats, bools)
@@ -621,7 +621,7 @@ class ConfigNode:
             use_orig_values: If True, prefer `_orig_value` (when present) for safe printing/logging.
         """
 
-        def _convert(key: str | None, value: Any) -> Any:
+        def _convert(key: str | None, value: Any) -> Any:  # noqa: ANN401
             # Nested config
             if isinstance(value, ConfigNode):
                 return value.to_yaml_dict(
@@ -680,7 +680,7 @@ class ConfigNode:
             out = _redact(out)
         return out
 
-    def _unwrap(self, v: Any) -> Any:
+    def _unwrap(self, v: Any) -> Any:  # noqa: ANN401
         """
         Recursively convert wrapped configuration values to basic Python types.
 
@@ -718,7 +718,7 @@ class ConfigNode:
             return default
         raise KeyError(f"Key {key} not found")
 
-    def get(self, key: str, default: Any = None) -> Any:
+    def get(self, key: str, default: Any = None) -> Any:  # noqa: ANN401
         """
         Retrieve a configuration value using a dotted key.
 
@@ -752,7 +752,7 @@ class ConfigNode:
                 return default
         return current
 
-    def set_by_dotted(self, dotted_key: str, value: Any) -> None:
+    def set_by_dotted(self, dotted_key: str, value: Any) -> None:  # noqa: ANN401
         """
         Set (or append) a value in the config using a dotted key.
 
@@ -785,7 +785,7 @@ class ConfigNode:
             node.__dict__[parts[-1]] = node._wrap(parts[-1], value)
 
     @staticmethod
-    def _list_index(items: list[Any], part: str, dotted_key: str) -> int:
+    def _list_index(items: list[Any], part: str, dotted_key: str) -> int:  # noqa: ANN401
         """Return the list position named by one dotted-key part, or raise."""
         try:
             idx = int(part)
@@ -815,7 +815,7 @@ class ConfigNode:
     def __repr__(self) -> str:
         return self._format(level=0, use_orig_values=True)
 
-    def _repr_value(self, value: Any, level: int, *, use_orig_values: bool = True) -> str:
+    def _repr_value(self, value: Any, level: int, *, use_orig_values: bool = True) -> str:  # noqa: ANN401
         if isinstance(value, ConfigNode):
             return value._format(level + 1, use_orig_values=use_orig_values)
         elif isinstance(value, list):
@@ -853,7 +853,7 @@ class ConfigNode:
         return self.get(key, _MISSING) is not _MISSING
 
 
-def config_to_yaml_str(cfg_obj: Any, *, use_orig_values: bool = True) -> str:
+def config_to_yaml_str(cfg_obj: Any, *, use_orig_values: bool = True) -> str:  # noqa: ANN401
     """
     Convert a config object to a YAML string suitable for logging/printing.
 

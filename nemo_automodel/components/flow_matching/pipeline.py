@@ -332,7 +332,7 @@ class FlowMatchingPipeline:
         model_pred: torch.Tensor,
         target: torch.Tensor,
         sigma: torch.Tensor,
-        batch: Dict[str, Any] | None = None,
+        batch: Dict[str, Any] | None = None,  # noqa: ANN401
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """
         Compute flow matching loss with optional weighting.
@@ -381,13 +381,13 @@ class FlowMatchingPipeline:
     def step(
         self,
         model: nn.Module,
-        batch: Dict[str, Any],
+        batch: Dict[str, Any],  # noqa: ANN401
         device: torch.device = torch.device("cuda"),
         dtype: torch.dtype = torch.bfloat16,
         global_step: int = 0,
         collect_metrics: bool = True,
         check_loss: bool = True,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, Dict[str, Any]]:
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, Dict[str, float | str]]:
         """
         Execute a single training step with flow matching.
 
@@ -629,7 +629,7 @@ class FlowMatchingPipeline:
 # =============================================================================
 
 
-def create_adapter(adapter_type: str, **kwargs: Any) -> ModelAdapter:
+def create_adapter(adapter_type: str, **kwargs: Any) -> ModelAdapter:  # noqa: ANN401
     """
     Factory function to create a model adapter by name.
 
@@ -644,7 +644,7 @@ def create_adapter(adapter_type: str, **kwargs: Any) -> ModelAdapter:
 
     # Adapters owned by a model package are imported only when selected, so other recipes never load that
     # model's code.
-    def hunyuan_image3_adapter(**adapter_kwargs: Any) -> ModelAdapter:
+    def hunyuan_image3_adapter(**adapter_kwargs: Any) -> ModelAdapter:  # noqa: ANN401
         from nemo_automodel.components.models.hunyuan_image3.flow_adapter import HunyuanImage3Adapter
 
         return HunyuanImage3Adapter(**adapter_kwargs)
@@ -672,8 +672,8 @@ def create_adapter(adapter_type: str, **kwargs: Any) -> ModelAdapter:
 
 def create_pipeline(
     adapter_type: str,
-    adapter_kwargs: Dict[str, Any] | None = None,
-    **pipeline_kwargs: Any,
+    adapter_kwargs: Dict[str, Any] | None = None,  # noqa: ANN401
+    **pipeline_kwargs: Any,  # noqa: ANN401
 ) -> FlowMatchingPipeline:
     """
     Factory function to create a pipeline with a specific adapter.

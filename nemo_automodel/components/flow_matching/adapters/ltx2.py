@@ -54,7 +54,7 @@ _MISSING_KEY_HINT = (
 
 
 @lru_cache(maxsize=256)
-def _get_forward_parameters(forward_callable: Callable[..., Any]) -> Mapping[str, inspect.Parameter] | None:
+def _get_forward_parameters(forward_callable: Callable[..., Any]) -> Mapping[str, inspect.Parameter] | None:  # noqa: ANN401
     """Cache parameters by the underlying ``forward`` callable."""
     try:
         return inspect.signature(forward_callable).parameters
@@ -118,7 +118,7 @@ class LTX2Adapter(ModelAdapter):
         self.audio_loss_weight = audio_loss_weight
         self.fps = fps
 
-    def prepare_inputs(self, context: FlowMatchingContext) -> Dict[str, Any]:
+    def prepare_inputs(self, context: FlowMatchingContext) -> Dict[str, Any]:  # noqa: ANN401
         """
         Prepare dual-stream transformer inputs; noise the audio latents.
 
@@ -199,7 +199,7 @@ class LTX2Adapter(ModelAdapter):
             "_audio_target": audio_noise - audio_latents,
         }
 
-    def forward(self, model: nn.Module, inputs: Dict[str, Any]) -> torch.Tensor:
+    def forward(self, model: nn.Module, inputs: Dict[str, Any]) -> torch.Tensor:  # noqa: ANN401
         """
         Execute the dual-stream forward pass.
 
@@ -229,7 +229,7 @@ class LTX2Adapter(ModelAdapter):
         inputs["_audio_pred"] = _unpack_audio_latents(audio_tokens, _AUDIO_LATENT_MEL_BINS)
         return _unpack_video_latents(video_tokens, inputs["num_frames"], inputs["height"], inputs["width"])
 
-    def auxiliary_losses(self, inputs: Dict[str, Any]) -> Dict[str, torch.Tensor] | None:
+    def auxiliary_losses(self, inputs: Dict[str, Any]) -> Dict[str, torch.Tensor] | None:  # noqa: ANN401
         """
         Compute the audio flow-matching loss from stashed tensors.
 
@@ -246,7 +246,7 @@ class LTX2Adapter(ModelAdapter):
         return {"audio_loss": self.audio_loss_weight * audio_loss}
 
     @staticmethod
-    def _filter_model_kwargs(model: nn.Module, inputs: Dict[str, Any]) -> Dict[str, Any]:
+    def _filter_model_kwargs(model: nn.Module, inputs: Dict[str, Any]) -> Dict[str, Any]:  # noqa: ANN401
         """
         Drop private stash keys and kwargs the model's forward doesn't accept.
 

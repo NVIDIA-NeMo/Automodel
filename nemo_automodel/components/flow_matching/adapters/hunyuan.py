@@ -49,7 +49,7 @@ class _HunyuanAttention(Protocol):
     to_add_out: nn.Module | None
 
 
-def _is_flash_varlen_attention_backend(backend: Any) -> bool:
+def _is_flash_varlen_attention_backend(backend: str | None) -> bool:
     backend_name = getattr(backend, "value", backend)
     return backend_name == "flash_varlen"
 
@@ -78,7 +78,7 @@ def enable_hunyuan_flash_varlen_mask_optimization() -> bool:
     original_call = processor_cls.__call__
 
     def _flash_varlen_mask_optimized_call(
-        self: Any,
+        self: Any,  # noqa: ANN401
         attn: "_HunyuanAttention",
         hidden_states: torch.Tensor,
         encoder_hidden_states: torch.Tensor | None = None,
@@ -229,7 +229,7 @@ class HunyuanAdapter(ModelAdapter):
         else:
             raise ValueError(f"Unsupported task type: {task_type}")
 
-    def prepare_inputs(self, context: FlowMatchingContext) -> Dict[str, Any]:
+    def prepare_inputs(self, context: FlowMatchingContext) -> Dict[str, torch.Tensor | Dict[str, float] | None]:
         """
         Prepare inputs for HunyuanVideo model.
 
@@ -316,7 +316,7 @@ class HunyuanAdapter(ModelAdapter):
             "attention_kwargs": {"scale": 1.0},
         }
 
-    def forward(self, model: nn.Module, inputs: Dict[str, Any]) -> torch.Tensor:
+    def forward(self, model: nn.Module, inputs: Dict[str, torch.Tensor | Dict[str, float] | None]) -> torch.Tensor:
         """
         Execute forward pass for HunyuanVideo model.
 

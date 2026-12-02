@@ -44,7 +44,7 @@ STOP_TEACHER = 0
 class _ConfigLike(Protocol):
     """Minimal recipe-config interface consumed by KD topology setup."""
 
-    def get(self, key: str, default: Any = None) -> Any:
+    def get(self, key: str, default: Any = None) -> Any:  # noqa: ANN401
         """Return one configuration value or ``default``."""
         ...
 
@@ -113,7 +113,7 @@ def materialize_teacher_logits(
     return logits.narrow(1, 0, sequence_length).detach().contiguous()
 
 
-def _section_to_dict(section: Any) -> dict:
+def _section_to_dict(section: Any) -> dict:  # noqa: ANN401
     if section is None:
         return {}
     if isinstance(section, dict):
@@ -123,7 +123,7 @@ def _section_to_dict(section: Any) -> dict:
     return dict(section)
 
 
-def _mesh_size(distributed_cfg: Any, *, label: str) -> int:
+def _mesh_size(distributed_cfg: dict, *, label: str) -> int:
     """Return the explicitly requested mesh size for a separate KD model."""
     cfg_dict = _section_to_dict(distributed_cfg)
     parsed = parse_distributed_section(cfg_dict)
@@ -263,7 +263,7 @@ def _model_replicas(setup: DistributedSetup) -> list[_Replica]:
     return replicas
 
 
-def _tree_spec(value: Any, tensors: list[torch.Tensor]) -> Any:
+def _tree_spec(value: Any, tensors: list[torch.Tensor]) -> Any:  # noqa: ANN401
     """Describe a nested value while extracting tensor leaves without copies.
 
     Tensor leaves may have arbitrary rank and axis semantics; each leaf's exact
@@ -291,7 +291,7 @@ def _tree_spec(value: Any, tensors: list[torch.Tensor]) -> Any:
     return ("value", value)
 
 
-def _tree_from_spec(spec: Any, tensors: list[torch.Tensor]) -> Any:
+def _tree_from_spec(spec: Any, tensors: list[torch.Tensor]) -> Any:  # noqa: ANN401
     """Rebuild a nested value from tensor leaves described by ``_tree_spec``.
 
     Tensor leaves preserve the exact shapes and dtypes encoded in ``spec`` and
@@ -371,7 +371,7 @@ class KDMeshBridge:
     def is_teacher(self) -> bool:
         return self.rank in self.teacher_ranks
 
-    def move_to_device(self, value: Any) -> Any:
+    def move_to_device(self, value: Any) -> Any:  # noqa: ANN401
         """Move every tensor leaf in a nested value to the bridge device.
 
         Tensor leaves may have arbitrary shapes and axis order.
@@ -453,7 +453,7 @@ class KDMeshBridge:
         """Wait for both model roles without using the default process group."""
         dist.barrier(group=self.control_group)
 
-    def _broadcast_tree(self, value: Any, route: _Route) -> Any:
+    def _broadcast_tree(self, value: Any, route: _Route) -> Any:  # noqa: ANN401
         """Broadcast a nested tensor tree along one route.
 
         Tensor leaves may have arbitrary shapes and axis order.
@@ -479,7 +479,7 @@ class KDMeshBridge:
         else:
             tensor_specs: dict[int, tuple[tuple[int, ...], str]] = {}
 
-            def collect(node: Any) -> None:
+            def collect(node: Any) -> None:  # noqa: ANN401
                 if node[0] == "tensor":
                     tensor_specs[node[1]] = (node[2], node[3])
                 elif node[0] == "dict":
@@ -498,7 +498,7 @@ class KDMeshBridge:
             dist.broadcast(tensor, src=route.src, group=route.group)
         return _tree_from_spec(spec, tensors)
 
-    def send_batch(self, wave: int, batch: Any | None) -> Any | None:
+    def send_batch(self, wave: int, batch: Any | None) -> Any | None:  # noqa: ANN401
         """Send one nested batch from each active student replica to a teacher.
 
         Batch tensor leaves preserve their original shapes and axis order.

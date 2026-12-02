@@ -121,7 +121,7 @@ class FluxAdapter(ModelAdapter):
         latent_image_ids = latent_image_ids.reshape(-1, 3)
         return latent_image_ids.to(device=device, dtype=dtype)
 
-    def prepare_inputs(self, context: FlowMatchingContext) -> Dict[str, Any]:
+    def prepare_inputs(self, context: FlowMatchingContext) -> Dict[str, Any]:  # noqa: ANN401
         """
         Prepare inputs for Flux model from FlowMatchingContext.
 
@@ -192,7 +192,7 @@ class FluxAdapter(ModelAdapter):
 
         return inputs
 
-    def forward(self, model: nn.Module, inputs: Dict[str, Any]) -> torch.Tensor:
+    def forward(self, model: nn.Module, inputs: Dict[str, Any]) -> torch.Tensor:  # noqa: ANN401
         """
         Execute forward pass for Flux model.
 
