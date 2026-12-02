@@ -48,3 +48,19 @@ jobs:
       pr-number: ${{ fromJSON(needs.pr-info.outputs.pr-number) }}
     secrets:
       GUARDWORDS_DEPLOY_KEY: ${{ secrets.GUARDWORDS_DEPLOY_KEY }}
+
+  guardwords-required:
+    name: Guardwords required
+    if: ${{ always() }}
+    needs: [pr-info, guardwords-check]
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 2
+    steps:
+      - name: Require successful verification and scan
+        env:
+          VERIFICATION: ${{ needs.pr-info.result }}
+          SCAN: ${{ needs.guardwords-check.result }}
+        run: |
+          echo "Verification=$VERIFICATION scan=$SCAN"
+          test "$VERIFICATION" = success && test "$SCAN" = success

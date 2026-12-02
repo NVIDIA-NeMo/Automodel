@@ -96,6 +96,24 @@ def test_guardwords_uses_only_the_current_mirror(tmp_path: Path, current_head: b
     }
 
 
+@pytest.mark.parametrize("verification", ["success", "failure", "cancelled", "skipped"])
+@pytest.mark.parametrize("scan", ["success", "failure", "cancelled", "skipped"])
+def test_guardwords_required_accepts_only_successful_dependencies(verification: str, scan: str) -> None:
+    """Run the required check for every outcome of mirror verification and scanning."""
+    job = yaml.safe_load((WORKFLOWS / "guardwords-check.yml").read_text())["jobs"]["guardwords-required"]
+    assert job["if"] == "${{ always() }}"
+    assert set(job["needs"]) == {"pr-info", "guardwords-check"}
+    (step,) = job["steps"]
+    assert step["env"] == {
+        "VERIFICATION": "${{ needs.pr-info.result }}",
+        "SCAN": "${{ needs.guardwords-check.result }}",
+    }
+    result = subprocess.run(
+        ["bash", "-e"], input=step["run"], text=True, env={"VERIFICATION": verification, "SCAN": scan}, check=False
+    )
+    assert (result.returncode == 0) == (verification == "success" and scan == "success")
+
+
 @pytest.mark.parametrize("file", ["cicd-approve-test-queue.yml", "dependabot.yml"])
 @pytest.mark.parametrize("team", ["", "S123"])
 def test_failure_alert_routes_to_ci_channel(file: str, team: str, tmp_path: Path) -> None:
