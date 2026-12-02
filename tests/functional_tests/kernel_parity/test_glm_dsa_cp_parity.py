@@ -31,9 +31,9 @@ from __future__ import annotations
 import datetime
 import itertools
 import os
-import socket
 import sys
 import time
+from pathlib import Path
 
 import pytest
 import torch
@@ -77,12 +77,6 @@ class _Mesh:
 
     def get_local_rank(self) -> int:
         return self._rank
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
 
 
 def _config() -> GlmMoeDsaConfig:
@@ -312,11 +306,9 @@ def _check_layout(
     return metrics
 
 
-def _parity_worker(rank: int, port: int) -> None:
+def _parity_worker(rank: int, rendezvous: str) -> None:
     started = time.monotonic()
     try:
-        os.environ["MASTER_ADDR"] = "127.0.0.1"
-        os.environ["MASTER_PORT"] = str(port)
         os.environ["RANK"] = str(rank)
         os.environ["LOCAL_RANK"] = str(rank)
         os.environ["WORLD_SIZE"] = str(_WORLD_SIZE)
@@ -325,6 +317,7 @@ def _parity_worker(rank: int, port: int) -> None:
         torch.cuda.set_device(rank)
         dist.init_process_group(
             "nccl",
+            init_method=f"file://{rendezvous}",
             rank=rank,
             world_size=_WORLD_SIZE,
             timeout=datetime.timedelta(seconds=120),
@@ -386,5 +379,5 @@ def _parity_worker(rank: int, port: int) -> None:
     or any(torch.cuda.get_device_capability(rank)[0] < 9 for rank in range(_WORLD_SIZE)),
     reason="requires the cuDNN DSA kernels, NCCL and two SM90+ GPUs",
 )
-def test_cp2_contiguous_and_head_tail_match_the_single_process_model() -> None:
-    mp.spawn(_parity_worker, args=(_free_port(),), nprocs=_WORLD_SIZE, join=True)
+def test_cp2_contiguous_and_head_tail_match_the_single_process_model(tmp_path: Path) -> None:
+    mp.spawn(_parity_worker, args=(str(tmp_path / "rendezvous"),), nprocs=_WORLD_SIZE, join=True)

@@ -3,7 +3,8 @@
 
 # GB200 real-data training variant; runtime tuning migrated from
 # examples/llm_benchmark/deepseek/deepseek_v4_flash_mok_32gpu.yaml
-# Run with --nproc-per-node 4 and --nnodes 8. GPU validation is pending.
+# Run with --nproc-per-node 4 and --nnodes 8. Validated on one 4x GB200 node with a 4-layer
+# random-init model and ep_size 4; the full 8-node configuration has not been run.
 recipe: TrainFinetuneRecipeForNextTokenPrediction
 
 seed: 1234
@@ -49,7 +50,7 @@ model:
   mtp_loss_scaling_factor: 0.1
   backend:
     _target_: nemo_automodel.components.models.common.BackendConfig
-    attn: torch
+    attn: tilelang  # DeepSeek-V4 trains on packed THD batches only through the TileLang kernels
     linear: torch
     rms_norm: torch_fp32
     rope_fusion: false
@@ -84,15 +85,17 @@ dataset:
     _target_: transformers.AutoTokenizer.from_pretrained
     pretrained_model_name_or_path: deepseek-ai/DeepSeek-V4-Flash
 
+# MoK needs the same token count on every EP rank, at least 512 and a multiple of 256.
+# THD packing gives each rank exactly packed_sequence_size tokens per sample.
 packed_sequence:
-  packed_sequence_size: 0
+  packed_sequence_size: 4096
+  packing_strategy: thd
 
 dataloader:
   _target_: torchdata.stateful_dataloader.StatefulDataLoader
-  collate_fn:
-    _target_: nemo_automodel.components.datasets.utils.default_collater
-    pad_seq_len_divisible: 64
+  collate_fn: nemo_automodel.components.datasets.utils.packed_sequence_thd_collater
   shuffle: true
+  drop_last: true
 
 validation_dataset:
   _target_: nemo_automodel.components.datasets.llm.squad.make_squad_dataset
@@ -104,9 +107,7 @@ validation_dataset:
 
 validation_dataloader:
   _target_: torchdata.stateful_dataloader.StatefulDataLoader
-  collate_fn:
-    _target_: nemo_automodel.components.datasets.utils.default_collater
-    pad_seq_len_divisible: 64
+  collate_fn: nemo_automodel.components.datasets.utils.packed_sequence_thd_collater
   shuffle: false
   drop_last: true
 
