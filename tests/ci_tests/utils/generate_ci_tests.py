@@ -378,7 +378,7 @@ def generate_job(
     base_job = _build_job(
         config,
         scope,
-        extends=".llm_benchmark_test" if "benchmark" in config.stem else f".{test_folder}_test",
+        extends=f".{test_folder}_test",
         stage=_compute_base_stage(test_folder, config, has_robustness),
         allow_failure=base_allow_failure,
         known_issue_id=known_issue_id,

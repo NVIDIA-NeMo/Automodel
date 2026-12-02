@@ -21,7 +21,7 @@ recipe body only ever sees typed component configs and calls
 
 Known sections are exposed as cached, typed attributes that own a ``build()`` or
 ``apply()``: ``wandb``/``trackio``/``mlflow``/``step_scheduler``/``lr_scheduler``/``prewarm``/
-``embedding_row_repair``/``domain_mixture`` map to component config
+``embedding_row_repair``/``domain_mixture``/``benchmark_summary`` map to component config
 dataclasses; the ``optimizer`` and ``loss_fn`` blocks resolve to a component
 :class:`~nemo_automodel.components.optim.optimizer.OptimizerConfig` /
 :class:`~nemo_automodel.components.loss.loss.LossConfig` via
@@ -42,7 +42,7 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import dataclass, fields, is_dataclass, replace
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, TypeAlias, TypedDict, TypeVar, cast
 
@@ -62,6 +62,7 @@ if TYPE_CHECKING:
     from nemo_automodel.components.loss.loss import LossConfig
     from nemo_automodel.components.loss.mtp import MTPLossConfig
     from nemo_automodel.components.optim.optimizer import OptimizerConfig
+    from nemo_automodel.components.training.benchmark_summary import BenchmarkSummaryConfig
     from nemo_automodel.components.training.domain_mixture import DomainMixtureConfig
     from nemo_automodel.components.training.embedding_row_repair import EmbeddingRowRepairConfig
     from nemo_automodel.components.training.prewarm import PrewarmConfig
@@ -357,7 +358,7 @@ class RecipeConfig:
     """Typed view over the YAML config consumed by recipes.
 
     ``wandb``, ``trackio``, ``mlflow``, ``step_scheduler``, ``lr_scheduler``, ``optimizer``,
-    ``loss_fn``, ``domain_mixture`` and ``checkpoint`` are exposed as typed objects (``optimizer`` is an
+    ``loss_fn``, ``domain_mixture``, ``benchmark_summary`` and ``checkpoint`` are exposed as typed objects (``optimizer`` is an
     :class:`~nemo_automodel.components.optim.optimizer.OptimizerConfig`,
     ``checkpoint`` a
     :class:`~nemo_automodel.components.checkpoint.config.CheckpointingConfig`);
@@ -484,10 +485,19 @@ class RecipeConfig:
             make_collate_fn,
             make_dataset_config,
         )
+        from nemo_automodel.components.datasets.mockable import MockableDatasetConfig
 
         target, dataset_kwargs = _callable_and_kwargs(dataset_node)
         dataset_kwargs.pop("tokenizer", None)
         dataset_config = make_dataset_config(target, dataset_kwargs)
+        # Domain mixtures need real dataset IDs; other benchmark datasets mock unless explicitly configured.
+        if (
+            self._is_benchmark_run
+            and self._raw.get("domain_mixture", None) is None
+            and "mock" not in dataset_kwargs
+            and isinstance(dataset_config, MockableDatasetConfig)
+        ):
+            dataset_config = replace(dataset_config, mock=True)
         loader_kwargs = _as_dict(dataloader_node)
         loader_target = loader_kwargs.pop("_target_", None)
         supported_loader_targets = {
@@ -941,6 +951,30 @@ class RecipeConfig:
             "is_peft": bool(self._raw.get("peft", None)),
         }
         return CheckpointingConfig(**kwargs)
+
+    @property
+    def _is_benchmark_run(self) -> bool:
+        """Whether ``benchmark: true`` (or ``--benchmark``) runs the recipe as its performance benchmark."""
+        return self._raw.get("benchmark") is True
+
+    @cached_property
+    def benchmark_summary(self) -> "BenchmarkSummaryConfig | None":
+        """The end-of-run summary of a benchmark run, or None for an ordinary run.
+
+        The config parser leaves ``benchmark: true`` in the config of a benchmark run (``--benchmark`` sets the same
+        key); a mapping under ``benchmark`` is the deprecated benchmarking recipe's own section. The window and the
+        JSON path come from ``ci.perf_testing``, and the batch sizes that the summary reports from ``step_scheduler``.
+        """
+        from nemo_automodel.components.training.benchmark_summary import BenchmarkSummaryConfig
+
+        if not self._is_benchmark_run:
+            return None
+        perf_testing = _as_dict(self._raw.get("ci.perf_testing"))
+        return BenchmarkSummaryConfig(
+            **{key: value for key, value in perf_testing.items() if key in ("warmup_steps", "json_output_path")},
+            global_batch_size=self._raw.get("step_scheduler.global_batch_size"),
+            local_batch_size=self._raw.get("step_scheduler.local_batch_size"),
+        )
 
     # everything else delegates to the raw ConfigNode
     def __getattr__(self, name: str) -> Any:

@@ -5021,3 +5021,68 @@ def test_setup_prepacked_validation_keeps_neat_packed_collater(monkeypatch, pack
     assert mask[4, 2].item() is False  # document 2 does not attend to document 1
     assert mask[4, 3].item() is True  # same document, causal
     assert mask[4, 5].item() is False  # no attention to later tokens
+
+
+class _StopAfterDistributedInit(Exception):
+    """Ends ``setup()`` right after the process-group arguments have been captured."""
+
+
+@pytest.mark.parametrize(
+    ("dispatcher", "expected_legacy_nccl"),
+    [("mok", True), ("hybridep", False), ("torch", False), (None, False)],
+)
+def test_setup_selects_legacy_nccl_only_for_mok(monkeypatch, dispatcher, expected_legacy_nccl):
+    import nemo_automodel.recipes.llm.train_ft as train_ft
+
+    received: dict[str, str | int | bool] = {}
+
+    def fake_initialize_distributed(**kwargs: str | int | bool) -> None:
+        received.update(kwargs)
+        raise _StopAfterDistributedInit
+
+    monkeypatch.setattr(train_ft, "initialize_distributed", fake_initialize_distributed)
+    monkeypatch.setattr(train_ft.torch.cuda, "reset_peak_memory_stats", lambda: None)
+    model_cfg = {} if dispatcher is None else {"backend": {"dispatcher": dispatcher}}
+    recipe = TrainFinetuneRecipeForNextTokenPrediction.__new__(TrainFinetuneRecipeForNextTokenPrediction)
+    recipe.cfg = ConfigNode({"model": model_cfg})
+
+    with pytest.raises(_StopAfterDistributedInit):
+        recipe.setup()
+
+    assert received["legacy_nccl"] is expected_legacy_nccl
+
+
+def test_non_last_pp_stage_buffers_a_zero_loss() -> None:
+    """A PP rank without the last stage buffers a 0-dim float32 zero on the recipe device after the schedule step.
+
+    On CUDA the zero must be made on the device: copying a host scalar synchronizes the stream. A CPU run cannot
+    see that; tests/functional_tests/distributed/pipelining/test_pp_step_host_syncs.py counts the syncs on GPUs.
+    """
+    stepped = []
+    recipe = object.__new__(TrainFinetuneRecipeForNextTokenPrediction)
+    recipe.dist_env = SimpleNamespace(device=torch.device("cpu"))
+    recipe.device_mesh = None
+    recipe.pp_enabled = True
+    recipe.pp = SimpleNamespace(
+        pp_batch_size=2,
+        pp_microbatch_size=1,
+        update_seq_len=lambda length: None,
+        info=SimpleNamespace(
+            has_first_stage=True,
+            has_last_stage=False,
+            schedule=SimpleNamespace(step=lambda input_ids, **kwargs: stepped.append(tuple(input_ids.shape))),
+        ),
+    )
+    recipe.tokenizer = None
+    recipe.te_quantization = None
+    recipe.domain_mixture = None
+    recipe.model_parts = [nn.Identity()]
+    recipe.loss_fn = MaskedCrossEntropy()
+    batch = {"input_ids": torch.ones(2, 4, dtype=torch.long), "labels": torch.ones(2, 4, dtype=torch.long)}
+    loss_buffer: list[torch.Tensor] = []
+
+    recipe._forward_backward_step(0, batch, loss_buffer=loss_buffer, num_label_tokens=8, num_batches=1)
+
+    assert stepped == [(2, 4)]
+    (loss,) = loss_buffer
+    assert loss.shape == () and loss.dtype == torch.float32 and loss.item() == 0.0

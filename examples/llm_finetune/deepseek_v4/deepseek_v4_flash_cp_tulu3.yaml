@@ -154,3 +154,5 @@ ci:
   nodes: 16
   # Cold multi-node start + TileLang JIT runs past the 00:10:00 default.
   time: "00:30:00"
+  release:
+    step_scheduler.max_steps: 10
