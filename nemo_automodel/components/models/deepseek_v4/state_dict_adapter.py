@@ -265,10 +265,10 @@ class DeepSeekV4StateDictAdapter(StateDictAdapter):
 
     def from_hf(
         self,
-        hf_state_dict: dict[str, Any],
+        hf_state_dict: dict[str, torch.Tensor],
         device_mesh: DeviceMesh | None = None,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         """Convert HF checkpoint to internal format.
 
         Steps:
@@ -306,8 +306,8 @@ class DeepSeekV4StateDictAdapter(StateDictAdapter):
         # ``[model.]layers.{N+k}.*``.  Normalize either format to temporary
         # ``layers.{k}.*`` keys so the standard dequantize / aggregate / rename
         # pipeline can handle FP4 routed experts and FP8 projections uniformly.
-        mtp_hf: dict[str, Any] = {}
-        backbone_hf: dict[str, Any] = {}
+        mtp_hf: dict[str, torch.Tensor] = {}
+        backbone_hf: dict[str, torch.Tensor] = {}
         native_mtp_re = re.compile(r"^mtp\.(\d+)\.")
         for key in list(hf_state_dict.keys()):
             val = hf_state_dict[key]
@@ -363,7 +363,7 @@ class DeepSeekV4StateDictAdapter(StateDictAdapter):
 
         return state_dict
 
-    def _dequantize(self, state_dict: dict[str, Any]) -> dict[str, Any]:
+    def _dequantize(self, state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         """Dequantize FP8 weights.  Handles both `.scale` and `_scale_inv` suffixes."""
         scale_keys_to_remove: list[str] = []
         for key in list(state_dict.keys()):
@@ -399,9 +399,9 @@ class DeepSeekV4StateDictAdapter(StateDictAdapter):
 
     def _aggregate_experts(
         self,
-        state_dict: dict[str, Any],
+        state_dict: dict[str, torch.Tensor],
         device_mesh: DeviceMesh | None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         """Aggregate per-expert weights (w1/w2/w3) into stacked gate_and_up/down tensors."""
         if self.expert_storage_format == "mxfp4":
             return self._aggregate_experts_packed(state_dict, device_mesh)
@@ -422,7 +422,7 @@ class DeepSeekV4StateDictAdapter(StateDictAdapter):
 
         # layer -> {"gate_and_up": {expert_id: {"w1": ..., "w3": ...}}, "down": {expert_id: tensor}}
         by_layer: dict[str, dict] = {}
-        out: dict[str, Any] = {}
+        out: dict[str, torch.Tensor] = {}
 
         for key in list(state_dict.keys()):
             value = state_dict.pop(key)
@@ -492,9 +492,9 @@ class DeepSeekV4StateDictAdapter(StateDictAdapter):
 
     def _aggregate_experts_packed(
         self,
-        state_dict: dict[str, Any],
+        state_dict: dict[str, Any],  # noqa: ANN401
         device_mesh: DeviceMesh | None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         """Aggregate per-expert packed fp4 weights + e8m0 scales WITHOUT dequantizing.
 
         Concatenates gate (w1) and up (w3) along the output dim and stacks experts
@@ -517,7 +517,7 @@ class DeepSeekV4StateDictAdapter(StateDictAdapter):
 
         # layer -> {"gate_and_up": {eid: {"w1": (packed, scale), "w3": (...)}}, "down": {eid: (packed, scale)}}
         by_layer: dict[str, dict] = {}
-        out: dict[str, Any] = {}
+        out: dict[str, torch.Tensor] = {}
 
         for key in list(state_dict.keys()):
             m = _EXPERT_PATTERN.match(key)
@@ -567,7 +567,7 @@ class DeepSeekV4StateDictAdapter(StateDictAdapter):
 
         return out
 
-    def _rename_all(self, state_dict: dict[str, Any]) -> dict[str, Any]:
+    def _rename_all(self, state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         """Apply the HF->internal rename table to every key."""
         return {_rename_hf_key(k): v for k, v in state_dict.items()}
 
@@ -577,11 +577,11 @@ class DeepSeekV4StateDictAdapter(StateDictAdapter):
 
     def to_hf(
         self,
-        state_dict: dict[str, Any],
+        state_dict: dict[str, torch.Tensor],
         exclude_key_regex: str | None = None,
         quantization: bool = False,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         """Convert internal state dict to HF V4 format.
 
         Splits stacked expert weights back to per-expert w1/w2/w3 tensors,
@@ -589,7 +589,7 @@ class DeepSeekV4StateDictAdapter(StateDictAdapter):
         """
         state_dict = self._drop_hash_layer_gate_bias(state_dict, _HashBiasScope.INTERNAL)
 
-        hf_state_dict: dict[str, Any] = {}
+        hf_state_dict: dict[str, torch.Tensor] = {}
 
         for fqn, tensor in state_dict.items():
             converted = self.convert_single_tensor_to_hf(
@@ -630,7 +630,7 @@ class DeepSeekV4StateDictAdapter(StateDictAdapter):
             return 0
         return int(data.get("num_hash_layers", 0) or 0)
 
-    def _drop_hash_layer_gate_bias(self, state_dict: dict[str, Any], scope: "_HashBiasScope") -> dict[str, Any]:
+    def _drop_hash_layer_gate_bias(self, state_dict: dict[str, Any], scope: "_HashBiasScope") -> dict[str, Any]:  # noqa: ANN401
         """The first ``num_hash_layers`` layers use hash-clustering routing and
         their HF checkpoint has no ``ffn.gate.bias`` / ``e_score_correction_bias``
         tensor.  The model side, however, creates the bias parameter uniformly
@@ -656,7 +656,7 @@ class DeepSeekV4StateDictAdapter(StateDictAdapter):
             return state_dict
         hash_layer_ids = {str(i) for i in range(num_hash_layers)}
         pat = scope.value
-        filtered: dict[str, Any] = {}
+        filtered: dict[str, torch.Tensor] = {}
         for key, value in state_dict.items():
             m = pat.match(key)
             if m is not None and m.group(1) in hash_layer_ids:
@@ -759,7 +759,7 @@ class DeepSeekV4StateDictAdapter(StateDictAdapter):
         """
         return ".".join(_PEFT_MODULES_TO_HF.get(part, part) for part in name.split("."))
 
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: torch.Tensor, **kwargs) -> list[tuple[str, torch.Tensor]]:
         """Export one base-model or LoRA tensor to its receiving checkpoint layout.
 
         Args:
@@ -874,7 +874,7 @@ class DeepSeekV4StateDictAdapter(StateDictAdapter):
         return result
 
     @staticmethod
-    def _build_fp4_expert_placeholders(value: Any) -> tuple[Any, Any]:
+    def _build_fp4_expert_placeholders(value: Any) -> tuple[torch.Tensor, torch.Tensor]:  # noqa: ANN401
         """Return (int8 packed weight, float8_e8m0fnu scale) placeholders whose
         shapes / dtypes match the on-disk V4 Flash routed-expert layout.
 
@@ -906,7 +906,7 @@ class DeepSeekV4StateDictAdapter(StateDictAdapter):
         return packed, scale
 
     @staticmethod
-    def _build_fp8_expert_placeholders(value: Any) -> tuple[Any, Any]:
+    def _build_fp8_expert_placeholders(value: Any) -> tuple[torch.Tensor, torch.Tensor]:  # noqa: ANN401
         """Return placeholders for the DeepSeek V4 Base routed-expert FP8 layout."""
         if is_dtensor(value):
             local_fp8 = DeepSeekV4StateDictAdapter._empty_or_cast_fp8(value.to_local())
@@ -918,7 +918,7 @@ class DeepSeekV4StateDictAdapter(StateDictAdapter):
         return fp8_val, scale
 
     @staticmethod
-    def _build_fp8_global_scale_placeholder(value: Any) -> torch.Tensor:
+    def _build_fp8_global_scale_placeholder(value: Any) -> torch.Tensor:  # noqa: ANN401
         if is_dtensor(value):
             local = value.to_local()
             return torch.ones(
@@ -930,7 +930,7 @@ class DeepSeekV4StateDictAdapter(StateDictAdapter):
         return torch.ones(DeepSeekV4StateDictAdapter._scale_shape_from_shape(value.shape), dtype=torch.float32)
 
     @staticmethod
-    def _build_fp8_dtensor_scale_placeholder(value: Any) -> Any:
+    def _build_fp8_dtensor_scale_placeholder(value: Any) -> torch.Tensor:  # noqa: ANN401
         if is_dtensor(value):
             local = value.to_local()
             scale_local = torch.ones(
@@ -1106,7 +1106,7 @@ class DeepSeekV4StateDictAdapter(StateDictAdapter):
         scale_expanded = scale_expanded[..., : fp4_vals.shape[-1]]
         return (fp4_vals * scale_expanded).to(dtype)
 
-    def _split_merged_expert(self, fqn: str, tensor: Any) -> list[tuple[str, Any]]:
+    def _split_merged_expert(self, fqn: str, tensor: torch.Tensor) -> list[tuple[str, Any]]:  # noqa: ANN401
         """Inverse of expert aggregation: split gate_and_up/down stacks into per-expert keys.
 
         Handles DTensor inputs (EP-sharded) by working on the local shard only,

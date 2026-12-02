@@ -366,7 +366,7 @@ class DiffusionGemmaForBlockDiffusion(HFCheckpointingMixin, MoEFSDPSyncMixin, Pr
         config: DiffusionGemmaConfig,
         moe_config: "MoEConfig | None" = None,
         backend: "BackendConfig | None" = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> "DiffusionGemmaForBlockDiffusion":
         return cls(config, moe_config=moe_config, backend=backend, **kwargs)
 
@@ -518,7 +518,7 @@ class DiffusionGemmaForBlockDiffusion(HFCheckpointingMixin, MoEFSDPSyncMixin, Pr
         decoder_attention_mask: dict | None = None,
         decoder_padding_mask: torch.Tensor | None = None,
         do_self_conditioning: torch.Tensor | bool | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> "DiffusionGemmaOutput":
         """Training forward — single shared stack run twice + two-pass self-cond.
 

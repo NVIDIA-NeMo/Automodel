@@ -144,7 +144,7 @@ def _seq_lens_from_cu_seqlens(cu_seqlens: torch.Tensor, name: str) -> torch.Tens
     return seq_lens.unsqueeze(0) if seq_lens.dim() == 1 else seq_lens
 
 
-def _normalize_thd_packing_metadata(attn_kwargs: dict[str, Any]) -> None:
+def _normalize_thd_packing_metadata(attn_kwargs: dict[str, Any]) -> None:  # noqa: ANN401
     """Accept standard THD offsets at the DSV4 model boundary.
 
     DSV4 internally uses ``seq_lens`` to build document-aware masks. Packed
@@ -292,7 +292,7 @@ class DeepseekV4Block(nn.Module):
         padding_mask: torch.Tensor | None = None,
         input_ids: torch.Tensor | None = None,
         vision_token_types: torch.Tensor | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor:
         """Transform one HC block.
 
@@ -858,7 +858,7 @@ class DeepseekV4Model(nn.Module):
         n_images_per_sample: torch.Tensor | None = None,
         vision_token_types: torch.Tensor | None = None,
         return_hc_hidden: bool = False,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Run the DSV4 text backbone with an optional image embedding bridge.
 
@@ -1414,10 +1414,10 @@ class DeepseekV4ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
 
     def prepare_model_inputs_for_cp(
         self,
-        batch: dict[str, Any],
+        batch: dict[str, Any],  # noqa: ANN401
         *,
         num_chunks: int = 1,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any]:  # noqa: ANN401
         """Model-owned context-parallel batch prep (Miles-style contiguous shard).
 
         Returns a ``ContextParallelSharder`` (under the ``"cp_sharder"`` batch key) so
@@ -1456,7 +1456,7 @@ class DeepseekV4ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         vision_token_types: torch.Tensor | None = None,
         logits_to_keep: Union[int, torch.Tensor] = 0,
         output_hidden_states: bool | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> "DeepseekV4CausalLMOutput" | tuple[torch.Tensor, ...] | torch.Tensor:
         """Run causal language modeling with optional DSV4 visual inputs.
 

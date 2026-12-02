@@ -83,7 +83,7 @@ class DeepseekV41TextConfig(PretrainedConfig):
         tie_word_embeddings: bool = False,
         max_position_embeddings: int = 1048576,
         rope_theta: float = 10000.0,
-        rope_scaling: dict[str, Any] | None = None,
+        rope_scaling: dict[str, Any] | None = None,  # noqa: ANN401
         n_routed_experts: int = 384,
         n_shared_experts: int = 1,
         num_experts_per_tok: int = 6,
@@ -131,7 +131,7 @@ class DeepseekV41TextConfig(PretrainedConfig):
         pad_token_id: int | None = 2,
         bos_token_id: int = 0,
         eos_token_id: int = 1,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> None:
         self.vocab_size = vocab_size
         self.hidden_size = hidden_size
@@ -384,7 +384,7 @@ class DeepseekV41VisionConfig(PretrainedConfig):
         max_image_tokens: int = 1024,
         min_pixels: int = 295936,
         max_wh_ratio: float | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> None:
         super().__init__(**kwargs)
         self.num_hidden_layers = num_hidden_layers
@@ -433,8 +433,8 @@ class DeepseekV41Config(PretrainedConfig):
 
     def __init__(
         self,
-        text_config: dict[str, Any] | DeepseekV41TextConfig | None = None,
-        vision_config: dict[str, Any] | DeepseekV41VisionConfig | None = None,
+        text_config: dict[str, Any] | DeepseekV41TextConfig | None = None,  # noqa: ANN401
+        vision_config: dict[str, Any] | DeepseekV41VisionConfig | None = None,  # noqa: ANN401
         image_token_id: int = 129264,
         dtype: str = "bfloat16",
         pad_token_id: int | None = 2,
@@ -442,7 +442,7 @@ class DeepseekV41Config(PretrainedConfig):
         eos_token_id: int = 1,
         tie_word_embeddings: bool = False,
         architectures: list[str] | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> None:
         if isinstance(text_config, dict):
             text_config = DeepseekV41TextConfig(**text_config)
@@ -536,7 +536,7 @@ class DeepseekV41DSparkConfig:
     confidence_head_alpha: float
     confidence_head_with_markov: bool
     confidence_head_stop_gradient: bool = False
-    quantization_config: dict[str, Any] | None = None
+    quantization_config: dict[str, Any] | None = None  # noqa: ANN401
 
     def build(self) -> DeepseekV41DSparkModel:
         """Validate the released contract and build its training adapter.

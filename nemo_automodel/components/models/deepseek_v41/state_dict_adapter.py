@@ -334,7 +334,7 @@ class DeepseekV41StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapte
     def _expert_path_segment(self) -> str:
         return "ffn.experts"
 
-    def get_hf_state_dict_keys(self, state_dict: dict[str, Any]) -> list[str]:
+    def get_hf_state_dict_keys(self, state_dict: dict[str, torch.Tensor]) -> list[str]:
         """Return global checkpoint names without inspecting owner-local values.
 
         Args:
@@ -367,10 +367,10 @@ class DeepseekV41StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapte
 
     def from_hf(
         self,
-        hf_state_dict: dict[str, Any],
+        hf_state_dict: dict[str, torch.Tensor],
         device_mesh: DeviceMesh | None = None,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         """Convert the released HF checkpoint to the internal format.
 
         Steps: discard DSpark draft tensors, unconstructed layers and non-local
@@ -439,7 +439,7 @@ class DeepseekV41StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapte
         """Apply :func:`restore_engram_padding` with the logical row count of decoder layer ``layer_id``."""
         return restore_engram_padding(tensor, self._engram_rows[layer_id])
 
-    def _dequantize(self, state_dict: dict[str, Any]) -> dict[str, Any]:
+    def _dequantize(self, state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         """Dequantize paired weights and require scales for retained packed tensors.
 
         Args:
@@ -545,11 +545,11 @@ class DeepseekV41StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapte
 
     def to_hf(
         self,
-        state_dict: dict[str, Any],
+        state_dict: dict[str, torch.Tensor],
         exclude_key_regex: str | None = None,
         quantization: bool = False,
-        **kwargs: Any,
-    ) -> dict[str, Any]:
+        **kwargs: Any,  # noqa: ANN401
+    ) -> dict[str, torch.Tensor]:
         """Export native tensors under the released checkpoint's key names.
 
         Args:
@@ -580,7 +580,7 @@ class DeepseekV41StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapte
             )
         return output
 
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs: Any) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs: Any) -> list[tuple[str, torch.Tensor]]:  # noqa: ANN401
         """Convert one internal tensor to HF keys, optionally emitting on-disk quantized placeholders.
 
         With ``quantization=True`` the placeholders mirror the released layout so
@@ -636,7 +636,7 @@ class DeepseekV41StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapte
                 converted.append((key, value))
         return converted
 
-    def forced_hf_dtype_mapping(self, state_dict: dict[str, Any]) -> dict[str, str]:
+    def forced_hf_dtype_mapping(self, state_dict: dict[str, torch.Tensor]) -> dict[str, str]:
         """Preserve full-precision parameters when checkpoint export casts weights.
 
         Args:
@@ -706,7 +706,7 @@ class DeepseekV41DSparkStateDictAdapter(MoESplitExpertsStateDictMixin, StateDict
         """Return whether a tensor in a released checkpoint belongs to the draft."""
         return key in ("embed.weight", "head.weight") or key.startswith("mtp.")
 
-    def get_hf_state_dict_keys(self, state_dict: dict[str, Any]) -> list[str]:
+    def get_hf_state_dict_keys(self, state_dict: dict[str, torch.Tensor]) -> list[str]:
         """Return released names for the draft's native state-dict keys."""
         keys: list[str] = []
         for fqn in state_dict:
@@ -724,10 +724,10 @@ class DeepseekV41DSparkStateDictAdapter(MoESplitExpertsStateDictMixin, StateDict
 
     def from_hf(
         self,
-        hf_state_dict: dict[str, Any],
+        hf_state_dict: dict[str, torch.Tensor],
         device_mesh: DeviceMesh | None = None,
-        **kwargs: Any,
-    ) -> dict[str, Any]:
+        **kwargs: Any,  # noqa: ANN401
+    ) -> dict[str, torch.Tensor]:
         """Convert released draft tensors to native grouped storage.
 
         Args:
@@ -751,8 +751,8 @@ class DeepseekV41DSparkStateDictAdapter(MoESplitExpertsStateDictMixin, StateDict
                 hf_state_dict.pop(key)
         self._dequantize(hf_state_dict)
 
-        converted: dict[str, Any] = {}
-        expert_state: dict[str, Any] = {}
+        converted: dict[str, torch.Tensor] = {}
+        expert_state: dict[str, torch.Tensor] = {}
         for key in list(hf_state_dict):
             value = hf_state_dict.pop(key)
             if key.endswith(".scale"):
@@ -770,7 +770,7 @@ class DeepseekV41DSparkStateDictAdapter(MoESplitExpertsStateDictMixin, StateDict
         converted.update({re.sub(r"^layers\.(\d+)\.", r"mtp.\1.", key): value for key, value in merged.items()})
         return converted
 
-    def _dequantize(self, state_dict: dict[str, Any]) -> None:
+    def _dequantize(self, state_dict: dict[str, torch.Tensor]) -> None:
         """Replace paired released draft weights and scales with BF16 tensors."""
         for key in list(state_dict):
             if not key.endswith(".weight"):
@@ -789,13 +789,13 @@ class DeepseekV41DSparkStateDictAdapter(MoESplitExpertsStateDictMixin, StateDict
 
     def to_hf(
         self,
-        state_dict: dict[str, Any],
+        state_dict: dict[str, torch.Tensor],
         exclude_key_regex: str | None = None,
         quantization: bool = False,
-        **kwargs: Any,
-    ) -> dict[str, Any]:
+        **kwargs: Any,  # noqa: ANN401
+    ) -> dict[str, torch.Tensor]:
         """Export native draft tensors under released checkpoint names."""
-        output: dict[str, Any] = {}
+        output: dict[str, torch.Tensor] = {}
         for key, value in state_dict.items():
             output.update(
                 self.convert_single_tensor_to_hf(
@@ -808,7 +808,7 @@ class DeepseekV41DSparkStateDictAdapter(MoESplitExpertsStateDictMixin, StateDict
             )
         return output
 
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs: Any) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs: Any) -> list[tuple[str, torch.Tensor]]:  # noqa: ANN401
         """Convert one native draft tensor to released checkpoint storage."""
         quantization = kwargs.get("quantization", False)
         if quantization and not kwargs.get("for_checkpoint_load", False):
@@ -834,7 +834,7 @@ class DeepseekV41DSparkStateDictAdapter(MoESplitExpertsStateDictMixin, StateDict
             released = [(_dspark_released_key(fqn), tensor)]
 
         exclude = kwargs.get("exclude_key_regex")
-        converted: list[tuple[str, Any]] = []
+        converted: list[tuple[str, torch.Tensor]] = []
         for key, value in released:
             if exclude and re.match(exclude, key):
                 continue
@@ -849,7 +849,7 @@ class DeepseekV41DSparkStateDictAdapter(MoESplitExpertsStateDictMixin, StateDict
                 converted.append((key, value))
         return converted
 
-    def forced_hf_dtype_mapping(self, state_dict: dict[str, Any]) -> dict[str, str]:
+    def forced_hf_dtype_mapping(self, state_dict: dict[str, torch.Tensor]) -> dict[str, str]:
         """Return released draft keys whose trained values must remain FP32."""
         return {
             _dspark_released_key(key): "float32"

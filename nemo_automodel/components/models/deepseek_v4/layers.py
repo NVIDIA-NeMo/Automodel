@@ -1728,7 +1728,7 @@ class DeepseekV4Attention(nn.Module):
         rotary_compress: nn.Module | None = None,
         start_pos: int = 0,
         position_ids: torch.Tensor | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Run sliding-window, compressed, and sparse attention for one layer.
 
