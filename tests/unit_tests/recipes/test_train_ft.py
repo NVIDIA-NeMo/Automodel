@@ -20,6 +20,7 @@ import types
 from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Literal
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -4936,13 +4937,13 @@ class TestRunTrainOptimStepOSFTProjection:
             (False, ["clip", "project_gradients", "step", "zero_grad", "project_parameters"]),
         ],
     )
-    def test_projection_order(self, monkeypatch, before_clip, expected):
+    def test_projection_order(self, monkeypatch: pytest.MonkeyPatch, before_clip: bool, expected: list[str]) -> None:
         from nemo_automodel.components._peft.osft import OSFTConfig
 
         recipe = TestRunTrainOptimStepSetsMoEScale._make_recipe(self, monkeypatch, pp_enabled=False)
         calls = []
 
-        def clip(*args, **kwargs):
+        def clip(*args: object, **kwargs: object) -> torch.Tensor:
             calls.append("clip")
             return torch.tensor(1.0)
 
@@ -4972,10 +4973,59 @@ class TestRunTrainOptimStepOSFTProjection:
 
         assert calls == expected
 
-    def test_no_projection_without_osft(self, monkeypatch):
+    def test_no_projection_without_osft(self, monkeypatch: pytest.MonkeyPatch) -> None:
         recipe = TestRunTrainOptimStepSetsMoEScale._make_recipe(self, monkeypatch, pp_enabled=False)
         object.__setattr__(recipe, "osft_projector", None)
         sample = recipe._run_train_optim_step(
             [{"input_ids": torch.tensor([[1, 2, 3]]), "labels": torch.tensor([[1, 2, 3]])}]
         )
         assert sample.metrics["grad_norm"] == 1.0
+
+
+_OSFTRecipeName = Literal["finetune", "benchmark", "kd", "dllm", "dllm_gemma"]
+
+
+def _osft_recipe_class(name: _OSFTRecipeName) -> type[TrainFinetuneRecipeForNextTokenPrediction]:
+    if name == "benchmark":
+        from nemo_automodel.recipes.llm.benchmark import BenchmarkingRecipeForNextTokenPrediction
+
+        return BenchmarkingRecipeForNextTokenPrediction
+    if name == "kd":
+        from nemo_automodel.recipes.llm.kd import KnowledgeDistillationRecipeForNextTokenPrediction
+
+        return KnowledgeDistillationRecipeForNextTokenPrediction
+    if name == "dllm":
+        from nemo_automodel.recipes.dllm.train_ft import DiffusionLMSFTRecipe
+
+        return DiffusionLMSFTRecipe
+    if name == "dllm_gemma":
+        from nemo_automodel.recipes.dllm.train_ft import DiffusionGemmaSFTRecipe
+
+        return DiffusionGemmaSFTRecipe
+    return TrainFinetuneRecipeForNextTokenPrediction
+
+
+@pytest.mark.parametrize(
+    ("name", "supported"),
+    [("finetune", True), ("benchmark", True), ("kd", False), ("dllm", False), ("dllm_gemma", False)],
+)
+def test_osft_section_only_accepted_by_recipes_that_project(name: _OSFTRecipeName, supported: bool) -> None:
+    """Recipes whose optimizer step does not run the OSFT projections reject `osft:` at setup."""
+    from nemo_automodel.components._peft.osft import OSFTConfig
+
+    recipe_cls = _osft_recipe_class(name)
+    recipe = recipe_cls.__new__(recipe_cls)
+    recipe.cfg = ConfigNode(
+        {"osft": {"_target_": "nemo_automodel.components._peft.osft.OSFTConfig", "unfreeze_rank_ratio": 0.25}}
+    )
+    if supported:
+        assert isinstance(recipe._build_osft_config(), OSFTConfig)
+    else:
+        with pytest.raises(ValueError, match=f"{recipe_cls.__name__} does not run the OSFT projections"):
+            recipe._build_osft_config()
+
+
+def test_no_osft_section_builds_no_config() -> None:
+    recipe = TrainFinetuneRecipeForNextTokenPrediction.__new__(TrainFinetuneRecipeForNextTokenPrediction)
+    recipe.cfg = ConfigNode({})
+    assert recipe._build_osft_config() is None

@@ -169,37 +169,45 @@ def prepare_lm_weight(
     return loss_fn.materialize_lm_weight(_get_lm_head_weight(model), grad_reduce_group=grad_reduce_group)
 
 
-def _apply_output_logit_scaling(loss_fn: nn.Module, model: nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
-    """Fold the model's post-projection logit transform into the hidden states fed to a linear-projection loss.
+def _validate_output_logit_transform(loss_fn: nn.Module, model: nn.Module) -> None:
+    """Reject model logit transforms that a linear-projection loss would silently drop.
 
-    Linear-projection losses compute ``hidden_states @ lm_weight.T`` themselves, so any transform the model applies
-    to its logits after ``lm_head`` must be reproduced here. Granite's ``logits_scaling`` divides the logits, which
-    equals dividing the hidden states. Final-logit softcapping must match the loss's own ``logit_softcapping`` (losses
-    without one reject it). Transforms that cannot be reproduced are rejected.
+    Linear-projection losses compute ``hidden_states @ lm_weight.T`` themselves, so a transform the model applies
+    to its logits after the head is not part of their loss. The meaning of such fields is model-specific (for
+    example, Granite divides its logits by ``logits_scaling`` while HyperCLOVAX multiplies them by it), so a shared
+    loss must not infer it from a field name:
+
+    * a non-unit ``logits_scaling`` or ``logit_scale`` is rejected; ``MaskedCrossEntropy`` goes through the model's
+      own head and stays correct;
+    * ``final_logit_softcapping`` must equal the loss's own ``logit_softcapping`` (``FusedLinearCrossEntropy``);
+      losses without one reject it. ``ChunkedCrossEntropy`` is exempt: it projects through the model's
+      ``LMHead``, which applies the softcap itself, and ``validate_lm_head`` already checks it.
 
     Args:
         loss_fn: The linear-projection loss.
-        model: Owning model; its (text) config declares the output transform.
-        hidden_states: Final hidden states of shape ``[batch, sequence, hidden]``.
+        model: The unwrapped model; its (text) config declares the output transform.
 
-    Returns:
-        ``hidden_states``, divided by ``logits_scaling`` when the model declares one.
+    Raises:
+        ValueError: If the loss cannot reproduce the model's logit transform.
     """
     config = getattr(model, "config", None)
     if config is None:
-        return hidden_states
+        return
     text_config = config.get_text_config() if hasattr(config, "get_text_config") else config
 
     def numeric(name: str) -> float | None:
         value = getattr(text_config, name, None)
         return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
-    logit_scale = numeric("logit_scale")
-    if logit_scale is not None and logit_scale != 1.0:
-        raise ValueError(
-            f"{type(loss_fn).__name__} does not support logit_scale; use MaskedCrossEntropy to preserve the "
-            "model's post-projection logit transform"
-        )
+    for name in ("logits_scaling", "logit_scale"):
+        value = numeric(name)
+        if value is not None and value != 1.0:
+            raise ValueError(
+                f"{type(loss_fn).__name__} does not support the model's {name}={value}; use MaskedCrossEntropy to "
+                "preserve the model's post-projection logit transform"
+            )
+    if isinstance(loss_fn, ChunkedCrossEntropy):
+        return
     model_softcap = numeric("final_logit_softcapping")
     # Losses that implement softcapping themselves (FusedLinearCrossEntropy) must match the model's value.
     loss_softcap = getattr(loss_fn, "logit_softcapping", None)
@@ -214,10 +222,6 @@ def _apply_output_logit_scaling(loss_fn: nn.Module, model: nn.Module, hidden_sta
             f"{type(loss_fn).__name__}.logit_softcapping={loss_softcap or 0} does not match the model's "
             f"final_logit_softcapping={model_softcap}; set loss_fn.logit_softcapping={model_softcap or 0}"
         )
-    scaling = numeric("logits_scaling")
-    if scaling is None or scaling == 1.0:
-        return hidden_states
-    return hidden_states / scaling
 
 
 def calculate_loss(loss_fn: nn.Module, **kwargs: Any) -> torch.Tensor:
@@ -244,6 +248,8 @@ def calculate_loss(loss_fn: nn.Module, **kwargs: Any) -> torch.Tensor:
         loss_fn_kwargs["loss_weights"] = loss_weights
     if isinstance(loss_fn, LinearCrossEntropy):
         model = kwargs.pop("model")
+        unwrapped = model.module if isinstance(model, nn.parallel.DistributedDataParallel) else model
+        _validate_output_logit_transform(loss_fn, unwrapped)
         # Reuse a caller-materialized LM head when provided so a single
         # full_tensor() all-gather is shared across the main loss and every MTP
         # depth (see calculate_mtp_loss). Re-gathering the (vocab x hidden) head
@@ -257,12 +263,11 @@ def calculate_loss(loss_fn: nn.Module, **kwargs: Any) -> torch.Tensor:
             loss_fn_kwargs["logits_dtype"] = kwargs.pop(
                 "logits_dtype", logits.dtype if isinstance(logits, torch.Tensor) else None
             )
-            unwrapped = model.module if isinstance(model, nn.parallel.DistributedDataParallel) else model
             head = _get_lm_head_module(unwrapped)
             loss_fn_kwargs["lm_head"] = head if isinstance(head, LMHead) else None
         loss_fn_kwargs.update(
             {
-                "hidden_states": _apply_output_logit_scaling(loss_fn, model, kwargs.pop("hidden_states")),
+                "hidden_states": kwargs.pop("hidden_states"),
                 "labels": labels,
                 "lm_weight": lm_head,
                 "grad_reduce_group": kwargs.pop("grad_reduce_group", None),

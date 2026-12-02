@@ -3502,7 +3502,7 @@ class TestExtractModelLayers:
 
 
 @pytest.mark.parametrize("declared", [True, False, None])
-def test_base_parallelizer_full_layer_checkpointing_follows_model_capability(declared):
+def test_base_parallelizer_full_layer_checkpointing_follows_model_capability(declared: bool | None) -> None:
     """The base hook defers to the model's ``supports_full_layer_activation_checkpointing`` capability."""
     from nemo_automodel.components.distributed.parallelizer import ModelParallelizer
 

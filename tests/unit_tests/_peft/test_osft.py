@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from typing import Literal
+
 import pytest
 import torch
 import torch.nn as nn
@@ -26,8 +28,12 @@ from nemo_automodel.components._peft.osft import (
     initialize_osft,
 )
 
+ForwardMode = Literal["auto", "reconstruct", "factored"]
 
-def _make_layer(n=48, m=32, urr=0.25, mode="auto", bias=False, seed=0):
+
+def _make_layer(
+    n: int = 48, m: int = 32, urr: float = 0.25, mode: ForwardMode = "auto", bias: bool = False, seed: int = 0
+) -> tuple[OSFTLinear, torch.Tensor]:
     gen = torch.Generator().manual_seed(seed)
     weight = torch.randn(n, m, generator=gen, dtype=torch.float64)
     cfg = OSFTConfig(unfreeze_rank_ratio=urr, forward_mode=mode)
@@ -44,25 +50,25 @@ def _make_layer(n=48, m=32, urr=0.25, mode="auto", bias=False, seed=0):
     ("n", "m", "urr", "expected"),
     [(4096, 4096, 0.25, 3072), (1024, 4096, 0.25, 768), (12288, 4096, 0.5, 2048), (8, 8, 0.01, 7)],
 )
-def test_rank_high_matches_mini_trainer_rule(n, m, urr, expected):
+def test_rank_high_matches_mini_trainer_rule(n: int, m: int, urr: float, expected: int) -> None:
     assert OSFTConfig(unfreeze_rank_ratio=urr).rank_high(n, m) == expected
 
 
 @pytest.mark.parametrize("ratio", [0.0, 1.0, -0.1, 1.5])
-def test_invalid_ratio_rejected(ratio):
+def test_invalid_ratio_rejected(ratio: float) -> None:
     with pytest.raises(ValueError):
         OSFTConfig(unfreeze_rank_ratio=ratio)
 
 
 @pytest.mark.parametrize("mode", ["reconstruct", "factored"])
 @pytest.mark.parametrize(("n", "m"), [(48, 32), (32, 48), (40, 40)])
-def test_forward_equals_dense_linear_at_init(mode, n, m):
+def test_forward_equals_dense_linear_at_init(mode: ForwardMode, n: int, m: int) -> None:
     layer, weight = _make_layer(n, m, mode=mode, bias=True)
     x = torch.randn(3, 5, m, dtype=torch.float64)
     torch.testing.assert_close(layer(x), F.linear(x, weight, layer.bias), rtol=1e-10, atol=1e-10)
 
 
-def test_reconstruct_backward_matches_factored_autograd():
+def test_reconstruct_backward_matches_factored_autograd() -> None:
     recon, _ = _make_layer(mode="reconstruct")
     fact, _ = _make_layer(mode="factored")
     x = torch.randn(2, 7, 32, dtype=torch.float64)
@@ -75,7 +81,7 @@ def test_reconstruct_backward_matches_factored_autograd():
         assert getattr(recon, name).grad is None
 
 
-def test_gradient_projection_removes_frozen_components():
+def test_gradient_projection_removes_frozen_components() -> None:
     layer, _ = _make_layer()
     layer(torch.randn(4, 32, dtype=torch.float64)).sum().backward()
     OSFTProjector(layer).project_gradients()
@@ -83,7 +89,7 @@ def test_gradient_projection_removes_frozen_components():
     assert (layer.osft_V_high.t() @ layer.osft_V_low.grad).abs().max() < 1e-10
 
 
-def test_parameter_projection_removes_leak_and_is_idempotent():
+def test_parameter_projection_removes_leak_and_is_idempotent() -> None:
     layer, _ = _make_layer()
     proj = OSFTProjector(layer)
     with torch.no_grad():
@@ -98,7 +104,7 @@ def test_parameter_projection_removes_leak_and_is_idempotent():
 
 
 class _Block(nn.Module):
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
         self.q_proj = nn.Linear(16, 16, bias=True)
         self.down_proj = nn.Linear(24, 16, bias=False)
@@ -106,7 +112,7 @@ class _Block(nn.Module):
         self.lm_head = nn.Linear(16, 30, bias=False)
 
 
-def test_apply_osft_replaces_only_targets():
+def test_apply_osft_replaces_only_targets() -> None:
     model = _Block()
     assert apply_osft(model, OSFTConfig(target_modules=["q_proj", "down_proj"])) == 2
     assert isinstance(model.q_proj, OSFTLinear) and model.q_proj.bias is not None
@@ -117,14 +123,14 @@ def test_apply_osft_replaces_only_targets():
     assert not model.q_proj.osft_U_high.requires_grad and model.q_proj.osft_U_low.requires_grad
 
 
-def test_apply_osft_rejects_non_linear_target_and_empty_match():
+def test_apply_osft_rejects_non_linear_target_and_empty_match() -> None:
     with pytest.raises(TypeError):
         apply_osft(_Block(), OSFTConfig(target_modules=["norm"]))
     with pytest.raises(ValueError):
         apply_osft(_Block(), OSFTConfig(target_modules=["does_not_exist"]))
 
 
-def test_state_dict_base_load_then_merged_export():
+def test_state_dict_base_load_then_merged_export() -> None:
     base = nn.Linear(32, 48, bias=True).double()
     layer = OSFTLinear(32, 48, OSFTConfig().rank_high(48, 32), bias=True, dtype=torch.float64)
     # before initialization the dense key is a template a checkpoint loader can fill
@@ -138,7 +144,7 @@ def test_state_dict_base_load_then_merged_export():
     torch.testing.assert_close(exported["bias"], base.bias.detach())
 
 
-def test_base_load_ignores_echoed_own_factors():
+def test_base_load_ignores_echoed_own_factors() -> None:
     """A full-state-dict loader passes the layer's own (undecomposed) factor tensors back with the base weight.
 
     Regression test: those echoes used to be read as a resume, which discarded the base weight and skipped the
@@ -154,7 +160,7 @@ def test_base_load_ignores_echoed_own_factors():
     torch.testing.assert_close(layer.state_dict()["weight"], base.weight.detach(), rtol=1e-10, atol=1e-10)
 
 
-def test_state_dict_with_factors_resumes_exactly():
+def test_state_dict_with_factors_resumes_exactly() -> None:
     src, _ = _make_layer(bias=True)
     with torch.no_grad():
         src.osft_U_low.add_(0.01)
@@ -174,11 +180,13 @@ def test_state_dict_with_factors_resumes_exactly():
         (16384, 1024, 4096, 768, 256, "reconstruct"),
     ],
 )
-def test_choose_path_matches_measured_winner(tokens, n, m, rank_high, rank_low, expected):
+def test_choose_path_matches_measured_winner(
+    tokens: int, n: int, m: int, rank_high: int, rank_low: int, expected: str
+) -> None:
     assert _choose_path(tokens, n, m, rank_high, rank_low) == expected
 
 
-def test_apply_osft_carries_over_materialized_weights():
+def test_apply_osft_carries_over_materialized_weights() -> None:
     """Weights loaded before the swap (e.g. weights_already_loaded) must survive into the factors."""
     model = _Block().double()
     ref_q = (model.q_proj.weight.detach().clone(), model.q_proj.bias.detach().clone())
@@ -189,7 +197,7 @@ def test_apply_osft_carries_over_materialized_weights():
     torch.testing.assert_close(model.q_proj(x), F.linear(x, *ref_q), rtol=1e-10, atol=1e-10)
 
 
-def test_strict_load_still_reports_unexpected_keys():
+def test_strict_load_still_reports_unexpected_keys() -> None:
     layer, _ = _make_layer(bias=True)
     state = layer.state_dict()
     state["not_a_param"] = torch.zeros(1)
@@ -197,14 +205,14 @@ def test_strict_load_still_reports_unexpected_keys():
         layer.load_state_dict(state, strict=True)
 
 
-def test_missing_base_weight_explains_from_config():
+def test_missing_base_weight_explains_from_config() -> None:
     layer = OSFTLinear(32, 48, 24, bias=False)
     with pytest.raises(RuntimeError, match="from_pretrained"):
         initialize_osft(layer)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU autocast")
-def test_reconstruct_path_works_under_autocast():
+def test_reconstruct_path_works_under_autocast() -> None:
     """fp32 factors + bf16 autocast: backward must run under the forward's autocast state."""
     torch.manual_seed(0)
     weight = torch.randn(48, 32, device="cuda")
@@ -221,14 +229,14 @@ def test_reconstruct_path_works_under_autocast():
 
 @pytest.mark.run_only_on("GPU")
 @pytest.mark.parametrize("mode", ["reconstruct", "factored"])
-def test_backward_is_bitwise_deterministic_on_cuda_bf16(mode):
+def test_backward_is_bitwise_deterministic_on_cuda_bf16(mode: ForwardMode) -> None:
     """Two identical backward passes give bit-identical factor gradients (CUDA, bf16 training dtype).
 
     A random upstream gradient is used because an all-ones gradient (``out.sum().backward()``) makes every
     reduction order produce exactly representable sums, hiding non-deterministic accumulation.
     """
 
-    def grads():
+    def grads() -> dict[str, torch.Tensor]:
         layer, _ = _make_layer(1536, 512, urr=0.25, mode=mode, bias=True, seed=3)
         layer = layer.to(device="cuda", dtype=torch.bfloat16)
         gen = torch.Generator(device="cuda").manual_seed(7)
@@ -243,3 +251,50 @@ def test_backward_is_bitwise_deterministic_on_cuda_bf16(mode):
     assert first.keys() == second.keys() and {"osft_U_low", "osft_S_low", "osft_V_low", "input"} <= first.keys()
     for name in first:
         assert torch.equal(first[name], second[name]), f"{mode}: {name} gradient differs between identical runs"
+
+
+def test_frozen_factors_stay_frozen_under_an_unfreeze_selector() -> None:
+    """A freeze_config unfreeze selector over an OSFT layer must not make the protected subspace trainable."""
+    from nemo_automodel._transformers.infrastructure import _apply_trainability_policy
+    from nemo_automodel.components.utils.model_utils import FreezeConfig, ModuleSelector
+
+    model = _Block()
+    apply_osft(model, OSFTConfig(target_modules=["q_proj", "down_proj"]))
+    freeze = FreezeConfig(
+        freeze_modules=[ModuleSelector(path="q_proj")], unfreeze_modules=[ModuleSelector(path="q_proj")]
+    )
+    # Applied twice, as apply_model_infrastructure does (before sharding and after initialize_osft).
+    for _ in range(2):
+        _apply_trainability_policy(model, peft_enabled=False, freeze_config=freeze, strict=False)
+        for layer in (model.q_proj, model.down_proj):
+            assert not any(p.requires_grad for p in (layer.osft_U_high, layer.osft_S_high, layer.osft_V_high))
+            assert all(p.requires_grad for p in (layer.osft_U_low, layer.osft_S_low, layer.osft_V_low))
+
+
+def test_frozen_module_cast_keeps_osft_factors_in_the_master_dtype() -> None:
+    """On one device, the factors of an OSFT layer (frozen next to trainable) keep the model's fp32 storage."""
+    from nemo_automodel.components._peft.osft import osft_parameters
+    from nemo_automodel.components.models.common.utils import cast_frozen_modules_to_compute_dtype
+
+    model = _Block().float()
+    apply_osft(model, OSFTConfig(target_modules=["q_proj", "down_proj"]))
+    cast_frozen_modules_to_compute_dtype(model, torch.bfloat16, keep_storage=osft_parameters(model))
+    for layer in (model.q_proj, model.down_proj):
+        assert all(p.dtype == torch.float32 for p in layer.parameters())
+
+
+@pytest.mark.run_only_on("GPU")
+def test_merged_weight_is_exact_fp32_even_with_tf32_enabled() -> None:
+    """Exports and checkpoints merge in exact fp32, so they match the base weight under NGC's default TF32."""
+    torch.manual_seed(0)
+    base = torch.randn(1024, 768, device="cuda")
+    layer = OSFTLinear(768, 1024, OSFTConfig().rank_high(1024, 768), bias=False, device="cuda")
+    layer._base_weight = base.clone()
+    initialize_osft(layer)
+    previous = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = True
+    try:
+        error = (torch.linalg.norm(layer.merged_weight() - base) / torch.linalg.norm(base)).item()
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = previous
+    assert error < 1e-5, f"merged weight is {error:.2e} off the base (TF32 leaked into the merge)"

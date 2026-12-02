@@ -305,14 +305,14 @@ class TestModelSupportsCpVisionFrameSharding:
 
 
 class TestModelSupportsFullLayerActivationCheckpointing:
-    def test_declared_capability_is_exposed(self):
+    def test_declared_capability_is_exposed(self) -> None:
         model = _FullLayerACModel()
         _attach(model)
 
         assert model.supports.supports_full_layer_activation_checkpointing is True
         assert model.supports_full_layer_activation_checkpointing is True
 
-    def test_undeclared_capability_defaults_false(self):
+    def test_undeclared_capability_defaults_false(self) -> None:
         model = _Bare()
         _attach(model)
 

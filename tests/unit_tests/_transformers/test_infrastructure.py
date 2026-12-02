@@ -16,12 +16,17 @@ import os
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING, Literal
 from unittest.mock import MagicMock, call, patch
 
 import pytest
 import torch
 
 from nemo_automodel._transformers.utils import _should_load_before_shard
+
+if TYPE_CHECKING:
+    from nemo_automodel.components._peft.config import PeftConfig
+    from nemo_automodel.components._peft.osft import OSFTConfig
 
 # Over the default 5s budget on purpose: this module spawns worker processes; every child re-imports torch from scratch.
 # Shrink the work or the process count before raising this further.
@@ -1438,16 +1443,18 @@ def test_checkpoint_load_order_includes_cp_sharding(dp_shard_size: int, cp_size:
 
 
 class _TinyOSFTTargetModel(torch.nn.Module):
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
         self.q_proj = torch.nn.Linear(8, 12, bias=True)
         self.lm_head = torch.nn.Linear(12, 5, bias=False)
 
-    def forward(self, x):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.lm_head(self.q_proj(x))
 
 
-def _apply_single_rank(model, **kwargs):
+def _apply_single_rank(
+    model: torch.nn.Module, osft_config: "OSFTConfig", peft_config: "PeftConfig | None" = None
+) -> torch.nn.Module:
     from nemo_automodel._transformers.infrastructure import apply_model_infrastructure
     from nemo_automodel.components.distributed import DDPConfig, MeshContext
 
@@ -1466,11 +1473,12 @@ def _apply_single_rank(model, **kwargs):
             device=torch.device("cpu"),
             load_base_model=False,
             model_wrapper=MeshContext(strategy_config=DDPConfig()),
-            **kwargs,
+            osft_config=osft_config,
+            peft_config=peft_config,
         )
 
 
-def test_apply_model_infrastructure_applies_osft_to_materialized_model():
+def test_apply_model_infrastructure_applies_osft_to_materialized_model() -> None:
     """Targets are decomposed from already-loaded weights and the HF export layout keeps dense keys only."""
     from nemo_automodel.components._peft.osft import OSFTConfig, OSFTLinear
 
@@ -1489,25 +1497,50 @@ def test_apply_model_infrastructure_applies_osft_to_materialized_model():
     assert not any(".osft_" in key for key in keys)
 
 
+def test_apply_model_infrastructure_rejects_unsupported_osft_before_surgery() -> None:
+    """The support check runs inside apply_model_infrastructure, before any module is swapped."""
+    from nemo_automodel.components._peft.osft import OSFTConfig
+
+    model = _TinyOSFTTargetModel()
+    with pytest.raises(NotImplementedError, match="OSFT does not support peft"):
+        _apply_single_rank(model, osft_config=OSFTConfig(target_modules=["q_proj"]), peft_config=MagicMock())
+    assert type(model.q_proj) is torch.nn.Linear
+
+
+def _mesh(tp_size: int = 1, ep_size: int = 1, dp_replicate_size: int | None = None) -> MagicMock:
+    return MagicMock(tp_size=tp_size, ep_size=ep_size, dp_replicate_size=dp_replicate_size)
+
+
 @pytest.mark.parametrize(
-    ("kwargs", "message"),
+    ("case", "message"),
     [
-        ({"peft_config": MagicMock()}, "peft"),
-        ({"mesh": "tp"}, "tensor parallelism"),
-        ({"mesh": "ep"}, "expert parallelism"),
+        ("peft", "peft"),
+        ("fp8", "fp8"),
+        ("tp", "tensor parallelism"),
+        ("ep", "expert parallelism"),
+        ("hsdp", "hybrid sharding"),
     ],
 )
-def test_osft_rejects_unsupported_combinations(kwargs, message):
+def test_osft_rejects_unsupported_combinations(case: Literal["peft", "fp8", "tp", "ep", "hsdp"], message: str) -> None:
+    from nemo_automodel._transformers.infrastructure import _validate_osft_support
+    from nemo_automodel.components.quantization.fp8 import FP8Config
+
+    peft_config = MagicMock() if case == "peft" else None
+    fp8_config = FP8Config(enabled=True) if case == "fp8" else None
+    mesh = {"tp": _mesh(tp_size=2), "ep": _mesh(ep_size=2), "hsdp": _mesh(dp_replicate_size=2)}.get(case, _mesh())
+    with pytest.raises(NotImplementedError, match=message):
+        _validate_osft_support(peft_config, None, fp8_config, None, mesh, None)
+
+
+def test_osft_accepts_default_mesh_and_disabled_fp8() -> None:
     from nemo_automodel._transformers.infrastructure import _validate_osft_support
     from nemo_automodel.components.distributed import MeshContext
+    from nemo_automodel.components.quantization.fp8 import FP8Config
 
-    mesh = MeshContext()
-    if kwargs.get("mesh") == "tp":
-        mesh = MagicMock(tp_size=2, ep_size=1)
-    elif kwargs.get("mesh") == "ep":
-        mesh = MagicMock(tp_size=1, ep_size=2)
-    with pytest.raises(NotImplementedError, match=message):
-        _validate_osft_support(kwargs.get("peft_config"), None, None, None, mesh, None)
+    _validate_osft_support(None, None, None, None, MeshContext(), None)
+    _validate_osft_support(None, None, FP8Config(enabled=False), None, _mesh(), None)
+
+
 @pytest.mark.parametrize(("config_kwargs", "expected"), [({}, True), ({"pp_p2p_per_edge": False}, False)])
 def test_instantiate_pipeline_forwards_per_edge_p2p(config_kwargs, expected):
     from nemo_automodel._transformers.infrastructure import _instantiate_pipeline

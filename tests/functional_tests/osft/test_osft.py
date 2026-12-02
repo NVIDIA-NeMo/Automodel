@@ -20,7 +20,7 @@ OSFT_FSDP2_CHECKPOINT_FILENAME = "L2_OSFT_FSDP2_Checkpoint.sh"
 
 
 class TestOSFT:
-    def test_osft_fsdp2_checkpoint(self):
+    def test_osft_fsdp2_checkpoint(self) -> None:
         try:
             run_test_script(TEST_FOLDER, OSFT_FSDP2_CHECKPOINT_FILENAME)
         finally:

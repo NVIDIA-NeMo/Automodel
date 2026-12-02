@@ -390,7 +390,7 @@ def build_model(
                 compile_config=kwargs.get("compile_config"),
                 quantization_config=kwargs.get("quantization_config"),
                 freeze_config=kwargs.get("freeze_config"),
-                osft_config=kwargs.get("osft_config"),
+                osft_config=osft_config,
                 pretrained_model_name_or_path=None,
                 load_base_model=False,
                 load_metadata_with_gloo=load_metadata_with_gloo,
@@ -495,6 +495,12 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
     domain_mixture = None
     # Set by setup() for a benchmark run (`benchmark: true` or --benchmark); None is an ordinary run.
     _benchmark_summary: BenchmarkSummary | None = None
+    # OSFT: set in setup() when the config has an ``osft:`` section.
+    osft_config: OSFTConfig | None = None
+    osft_projector: OSFTProjector | None = None
+    # Whether this recipe's optimizer step runs the OSFT projections. Subclasses that replace
+    # ``_run_train_optim_step`` without calling them set this to False, so ``setup()`` rejects ``osft:``.
+    supports_osft: bool = True
     # Tokens per pack when sequence packing is on; setup() sets it.
     pack_size = None
 
@@ -704,9 +710,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         self.peft_config = None
         if self.cfg.get("peft", None) is not None:
             self.peft_config = self.cfg.peft.instantiate()
-        self.osft_config = None
-        if self.cfg.get("osft", None) is not None:
-            self.osft_config = self.cfg.osft.instantiate()
+        self.osft_config = self._build_osft_config()
 
         # Checkpoint config (model-derived fields are filled in by RecipeConfig)
         checkpoint_config = self.cfg.checkpoint
@@ -1594,6 +1598,21 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             dp_mesh = get_flat_mesh(device_mesh, "dp_cp")
         return dp_mesh.get_group()
 
+    def _build_osft_config(self) -> OSFTConfig | None:
+        """Instantiate the ``osft:`` section, or return ``None`` when the config has none.
+
+        Raises:
+            ValueError: If this recipe's optimizer step does not run the OSFT projections (``supports_osft``).
+        """
+        if self.cfg.get("osft", None) is None:
+            return None
+        if not self.supports_osft:
+            raise ValueError(
+                f"{type(self).__name__} does not run the OSFT projections in its optimizer step, so it cannot "
+                "train with an `osft:` section; remove the section or use TrainFinetuneRecipeForNextTokenPrediction"
+            )
+        return self.cfg.osft.instantiate()
+
     def _run_train_optim_step(self, batches, max_grad_norm: float | None = None):
         """Execute a single training step.
 
@@ -1671,9 +1690,13 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                 prepare_after_first_microbatch()
 
         synchronize_tp_replica_gradients(self.model_parts, self.device_mesh)
-        osft_projector = getattr(self, "osft_projector", None)
-        project_before_clip = osft_projector is not None and self.osft_config.project_gradients_before_clipping
-        if project_before_clip:
+        osft_projector = self.osft_projector
+        project_before_clip = (
+            osft_projector is not None
+            and self.osft_config is not None
+            and self.osft_config.project_gradients_before_clipping
+        )
+        if osft_projector is not None and project_before_clip:
             osft_projector.project_gradients()
         grad_norm = clip_grads_for_optimizers(
             self.optimizer,

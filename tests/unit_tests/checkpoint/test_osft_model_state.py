@@ -25,7 +25,7 @@ pytestmark = pytest.mark.cpu_only
 
 
 class _Tiny(nn.Module):
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
         self.q_proj = nn.Linear(16, 24, bias=True)
         self.norm = nn.LayerNorm(24)
@@ -41,7 +41,7 @@ def _osft_model(materialize: bool = True) -> tuple[nn.Module, dict[str, torch.Te
     return model, base
 
 
-def test_init_step_template_has_dense_weight_and_no_factors():
+def test_init_step_template_has_dense_weight_and_no_factors() -> None:
     model, base = _osft_model(materialize=False)
     template = ModelState(model, is_init_step=True).state_dict()
 
@@ -50,7 +50,7 @@ def test_init_step_template_has_dense_weight_and_no_factors():
     assert {"q_proj.weight", "q_proj.bias", "norm.weight", "norm.bias"} <= set(template)
 
 
-def test_resumable_save_carries_factors_and_merged_weight():
+def test_resumable_save_carries_factors_and_merged_weight() -> None:
     model, base = _osft_model()
     saved = ModelState(model).state_dict()
 
@@ -58,7 +58,7 @@ def test_resumable_save_carries_factors_and_merged_weight():
     torch.testing.assert_close(saved["q_proj.weight"], base["q_proj.weight"], rtol=1e-5, atol=1e-6)
 
 
-def test_resume_restores_factors_exactly():
+def test_resume_restores_factors_exactly() -> None:
     model, _ = _osft_model()
     with torch.no_grad():
         model.q_proj.osft_U_low.add_(0.01)

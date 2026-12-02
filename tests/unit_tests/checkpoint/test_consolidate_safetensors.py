@@ -435,7 +435,7 @@ def test_consolidate_ignores_mapping_keys_missing_from_input_shards(tmp_path, ca
 
 
 @pytest.mark.run_only_on("CPU")
-def test_every_rank_consolidation_skips_resume_only_osft_factors(tmp_path):
+def test_every_rank_consolidation_skips_resume_only_osft_factors(tmp_path: Path) -> None:
     """OSFT factors are saved for resume only and are left out of both the exported shards and the index."""
     input_dir = tmp_path / "input"
     output_dir = tmp_path / "output"

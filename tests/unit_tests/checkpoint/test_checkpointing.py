@@ -20,6 +20,7 @@ import pickle
 import random
 from contextlib import ExitStack
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
@@ -626,14 +627,14 @@ def test_divide_keys_by_size_places_oversized_tensor_alone():
     }
 
 
-def test_consolidated_index_excludes_osft_factors(tmp_path):
+def test_consolidated_index_excludes_osft_factors(tmp_path: Path) -> None:
     """HF exports carry each OSFT layer's merged ``weight``; its factors stay in the resumable checkpoint."""
 
     class FakeTensor:
-        def numel(self):
+        def numel(self) -> int:
             return 1
 
-        def element_size(self):
+        def element_size(self) -> int:
             return 1
 
     config = CheckpointingConfig(

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""OSFT end to end under FSDP2: training, resumable checkpoint, bitwise resume, and HF export.
+"""OSFT end to end under FSDP2: training, resumable checkpoint, exact resume, and HF export.
 
 Launched by tests/functional_tests/osft/L2_OSFT_FSDP2_Checkpoint.sh with torchrun (2 ranks) and recipe overrides.
 """
@@ -51,7 +51,7 @@ def _read_safetensors_dir(path: Path) -> dict[str, torch.Tensor]:
     return tensors
 
 
-def test_osft_checkpoint():
+def test_osft_checkpoint() -> None:
     # Bitwise resume is only meaningful with deterministic kernels: flash-attn's backward and the MoE token
     # dispatch otherwise differ in the last bits between two identical steps (CUBLAS_WORKSPACE_CONFIG and
     # FLASH_ATTENTION_DETERMINISTIC are exported by L2_OSFT_FSDP2_Checkpoint.sh).
@@ -111,7 +111,7 @@ def test_osft_checkpoint():
             torch.testing.assert_close(_full(value), trained[name][p], rtol=0, atol=0, msg=f"{name}.{p}")
 
     # Optimizer state (AdamW moments and step count of every trainable factor) round-trips bitwise.
-    def _optim_state(trainer):
+    def _optim_state(trainer: TrainFinetuneRecipeForNextTokenPrediction) -> dict[str, torch.Tensor | float]:
         state = {}
         for opt in trainer.optimizer:
             names = {id(p): n for n, p in trainer.model_parts[0].named_parameters()}
@@ -127,24 +127,31 @@ def test_osft_checkpoint():
     for key, value in ref_state.items():
         torch.testing.assert_close(resumed_state[key], value, rtol=0, atol=0, msg=key)
 
-    # The next update after resuming equals the uninterrupted run's next update, bitwise.
+    # The next update after resuming equals the uninterrupted run's next update, relative to the update itself.
+    # Restored state is checked bitwise above; this step runs in bf16 compute, where some upstream kernels (for
+    # example MoE expert dispatch in recent Transformers releases) are not bit-reproducible even with deterministic
+    # algorithms enabled, and perturb the update by up to ~4e-4 of its size. A real resume error is orders of
+    # magnitude larger: dropping the optimizer moments changes this update by more than 100%. A large learning rate
+    # for this one step makes the update dominate fp32 rounding, and the 1e-2 bound separates the two cleanly.
     data = iter(resumed.dataloader)
     grad_acc = cfg.step_scheduler.global_batch_size // (cfg.step_scheduler.local_batch_size * dist.get_world_size())
     batches = [next(data) for _ in range(grad_acc)]
     for t in (trainer, resumed):
         t.model_parts[0].train()
         t.timestamp = time.perf_counter()  # set by run_train_validation_loop; used for throughput logging
+        for opt in t.optimizer:
+            for group in opt.param_groups:
+                group["lr"] = 1e-3
         t._run_train_optim_step(copy.deepcopy(batches), t.max_grad_norm)
     for name, m in _osft_modules(resumed.model_parts[0]).items():
-        ref_module = _osft_modules(trainer.model_parts[0])[name]
+        ref_module = dict(_osft_modules(trainer.model_parts[0])[name].named_parameters())
         for p, value in m.named_parameters():
-            torch.testing.assert_close(
-                _full(value), _full(dict(ref_module.named_parameters())[p]), rtol=0, atol=0, msg=f"next step {name}.{p}"
-            )
-    moved = max(
-        (_full(value) - trained[name][p]).abs().max().item()
-        for name, m in _osft_modules(resumed.model_parts[0]).items()
-        for p, value in m.named_parameters()
-        if value.requires_grad
-    )
-    assert moved > 0, "the extra step did not update the factors; the bitwise comparison would be vacuous"
+            if not value.requires_grad:
+                # Frozen factors never change, so they must stay bitwise equal.
+                torch.testing.assert_close(_full(value), _full(ref_module[p]), rtol=0, atol=0, msg=f"{name}.{p}")
+                continue
+            ref = _full(ref_module[p])
+            update = (ref - trained[name][p]).abs().max().item()
+            diff = (_full(value) - ref).abs().max().item()
+            assert update > 0, f"{name}.{p}: the extra step did not update it; the comparison would be vacuous"
+            assert diff <= 1e-2 * update, f"{name}.{p}: resumed update differs by {diff:.3e} (update {update:.3e})"

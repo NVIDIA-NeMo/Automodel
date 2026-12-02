@@ -285,6 +285,9 @@ def _verify_tokenizer_compatibility(student_cfg, teacher_cfg, trust_remote_code=
 class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNextTokenPrediction):
     """Fine-tune a student model via knowledge distillation."""
 
+    # Its optimizer step does not run the OSFT projections, so setup() rejects an ``osft:`` section.
+    supports_osft = False
+
     def _create_distributed_setup(self) -> DistributedSetup:
         self.kd_distributed_setups = create_kd_distributed_setups(self.cfg, world_size=self.dist_env.world_size)
         self.separate_meshes = self.kd_distributed_setups.separate

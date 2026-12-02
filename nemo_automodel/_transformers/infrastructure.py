@@ -40,7 +40,14 @@ from nemo_automodel._transformers.v4_patches.kv_sharing import (
 )
 from nemo_automodel._transformers.v4_patches.rotary import fix_rotary_embeddings, should_fix_rotary_embeddings
 from nemo_automodel.components._peft.lora import apply_lora_to_linear_modules
-from nemo_automodel.components._peft.osft import OSFT_KEY_MARKER, apply_osft, initialize_osft
+from nemo_automodel.components._peft.osft import (
+    OSFT_KEY_MARKER,
+    OSFTConfig,
+    apply_osft,
+    freeze_osft_frozen_factors,
+    initialize_osft,
+    osft_parameters,
+)
 from nemo_automodel.components.checkpoint.checkpointing import (
     Checkpointer,
     CheckpointingConfig,
@@ -106,6 +113,10 @@ from nemo_automodel.shared.utils import dtype_from_str
 
 if TYPE_CHECKING:
     from torchao.quantization.qat.linear import Int4WeightOnlyQATQuantizer, Int8DynActInt4WeightQATQuantizer
+    from transformers import BitsAndBytesConfig
+
+    from nemo_automodel.components._peft.config import PeftConfig
+    from nemo_automodel.components.quantization.fp8 import FP8Config
 
 logger = logging.getLogger(__name__)
 
@@ -184,16 +195,29 @@ def _validate_nvfp4_checkpoint(pretrained_model_name_or_path: str, cache_dir: st
     validate_nvfp4_checkpoint_config(checkpoint_dir)
 
 
-def _validate_osft_support(peft_config, quantization_config, fp8_config, qat_quantizer, mesh, autopipeline) -> None:
-    """Reject configurations OSFT does not support yet, instead of training them incorrectly."""
+def _validate_osft_support(
+    peft_config: "PeftConfig | None",
+    quantization_config: "BitsAndBytesConfig | None",
+    fp8_config: "FP8Config | None",
+    qat_quantizer: "Int4WeightOnlyQATQuantizer | Int8DynActInt4WeightQATQuantizer | None",
+    mesh: MeshContext,
+    autopipeline: AutoPipeline | None,
+) -> None:
+    """Reject configurations OSFT does not support yet, before any model surgery or checkpoint load.
+
+    OSFT's factors and projections assume FSDP2 (or single-device) data parallelism over a 1-D mesh, so every
+    other parallelism and every module-replacing or precision-changing feature is rejected here instead of
+    failing later or training incorrectly. A disabled ``fp8`` section (``enabled: false``) is accepted.
+    """
     unsupported = {
         "peft": peft_config is not None,
         "quantization": quantization_config is not None,
-        "fp8": fp8_config is not None,
+        "fp8": fp8_config is not None and fp8_config.enabled,
         "qat": qat_quantizer is not None,
         "tensor parallelism": mesh.tp_size > 1,
         "pipeline parallelism": autopipeline is not None,
         "expert parallelism": mesh.ep_size > 1,
+        "hybrid sharding (HSDP)": (mesh.dp_replicate_size or 1) > 1,
     }
     enabled = [name for name, on in unsupported.items() if on]
     if enabled:
@@ -532,6 +556,8 @@ def _apply_trainability_policy(
     freeze_deepseek_v4_indexer_params(model)
     freeze_minimax_m3_indexer_params(model)
     freeze_kimi_k3_indexer_params(model)
+    # OSFT's frozen subspace stays frozen whatever freeze_config unfreezes (no-op without OSFT layers).
+    freeze_osft_frozen_factors(model)
 
 
 def _prepare_trainability_before_sharding(
@@ -550,7 +576,7 @@ def _prepare_trainability_before_sharding(
         and frozen_compute_dtype is not None
     ):
         prepare_frozen_parameters_for_sharding(
-            model, frozen_compute_dtype, keep_storage=packed_expert_parameters(model)
+            model, frozen_compute_dtype, keep_storage=packed_expert_parameters(model) | osft_parameters(model)
         )
 
 
@@ -634,7 +660,7 @@ def apply_model_infrastructure(
     weights_already_loaded=False,
     inject_te_attention: bool = False,
     load_metadata_with_gloo: bool = False,
-    osft_config=None,
+    osft_config: OSFTConfig | None = None,
     **_kwargs,
 ):
     """Apply sharding, PEFT, quantization, and checkpoint loading to a model.
@@ -1065,7 +1091,10 @@ def apply_model_infrastructure(
         compute_dtype = None
     if compute_dtype is not None:
         for mp in model.parts if hasattr(model, "parts") else [model]:
-            cast_frozen_modules_to_compute_dtype(mp, compute_dtype, keep_storage=packed_expert_parameters(mp))
+            # OSFT layers own frozen and trainable factors; keep all of them in the master dtype.
+            cast_frozen_modules_to_compute_dtype(
+                mp, compute_dtype, keep_storage=packed_expert_parameters(mp) | osft_parameters(mp)
+            )
 
     # Re-apply the Megatron-FSDP per-parameter state dropped by the lm-head re-tie and
     # post-wrap checkpoint reload, so the deferred optimizer registration and first

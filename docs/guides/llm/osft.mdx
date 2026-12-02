@@ -58,7 +58,7 @@ automodel examples/llm_finetune/qwen/qwen3_8b_squad_osft.yaml --nproc-per-node 8
 |---|---|---|
 | `unfreeze_rank_ratio` | `0.25` | Fraction of each matrix's singular directions (the smallest) that stays trainable. Larger values learn more and protect less. |
 | `target_modules` | q/k/v/o and gate/up/down projections | Wildcard patterns of dense linear layers to decompose. Models with fused projections need their own names, for example `["*.qkv_proj", "*.o_proj", "*.gate_up_proj", "*.down_proj"]` for Phi-3/Phi-4. |
-| `exclude_modules` | `[]` | Wildcard patterns to exclude. Mutually exclusive with `target_modules`. |
+| `exclude_modules` | `[]` | Wildcard patterns to exclude. Mutually exclusive with `target_modules`: set `target_modules: null` to use it. Every other linear layer is then decomposed, including the output head, so exclude the head too, for example `["*.o_proj", "lm_head"]`. |
 | `forward_mode` | `auto` | `reconstruct` materializes `W_eff` and runs one dense GEMM; `factored` multiplies through the factors. `auto` picks the cheaper one per layer and per call from the layer shape and token count. |
 | `project_gradients_before_clipping` | `true` | Project gradients before gradient-norm clipping, so the clipped norm is the norm of the update actually applied. |
 
@@ -141,6 +141,9 @@ paper authors' reference implementation (with Liger kernels and flash-attn).
 ## Limits
 
 OSFT currently supports FSDP2 (and single-device) data parallelism. It raises an error when combined with PEFT,
-quantization, FP8, QAT, or tensor, pipeline, or expert parallelism. Target modules must be dense linear layers
+quantization, FP8, QAT, tensor, pipeline, or expert parallelism, or hybrid sharding (HSDP). Target modules must be dense linear layers
 (`torch.nn.Linear` or Transformer Engine `Linear`); MoE expert weights are not decomposed. Ranks are allocated
 uniformly by `unfreeze_rank_ratio`; the paper's adaptive per-layer allocation is not implemented.
+
+Models that transform their logits after the output head with `logits_scaling` (for example Granite) need
+`loss_fn: MaskedCrossEntropy`; the linear-projection losses reject them, with OSFT or without.

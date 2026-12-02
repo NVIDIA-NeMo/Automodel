@@ -19,7 +19,7 @@ Covers every dense model that declares ``supports_full_layer_activation_checkpoi
 
 import pytest
 import torch
-from transformers import LlamaConfig, Qwen2Config, Qwen3Config
+from transformers import LlamaConfig, PretrainedConfig, Qwen2Config, Qwen3Config
 
 from nemo_automodel._transformers.model_capabilities import query_capabilities
 from nemo_automodel.components.distributed.activation_checkpointing import (
@@ -47,7 +47,7 @@ _BACKEND = dict(attn="sdpa", linear="torch", rms_norm="torch_fp32")
 _FP32_ONLY = {"baichuan"}
 
 
-def _with_attn(config, impl="sdpa"):
+def _with_attn(config: PretrainedConfig, impl: str = "sdpa") -> PretrainedConfig:
     config._attn_implementation = impl
     return config
 
@@ -98,12 +98,12 @@ def _loss_and_grads(model: torch.nn.Module) -> tuple[torch.Tensor, dict[str, tor
 
 
 @pytest.mark.parametrize("name", sorted(_MODELS))
-def test_model_declares_full_layer_activation_checkpointing(name):
+def test_model_declares_full_layer_activation_checkpointing(name: str) -> None:
     assert query_capabilities(_MODELS[name][0]).supports_full_layer_activation_checkpointing is True
 
 
 @pytest.mark.parametrize("name", sorted(_MODELS))
-def test_full_layer_checkpointing_matches_submodule_and_no_checkpointing(name):
+def test_full_layer_checkpointing_matches_submodule_and_no_checkpointing(name: str) -> None:
     ref_loss, ref_grads = _loss_and_grads(_build(name, None))
     for ac in ("submodule", "full_layer"):
         loss, grads = _loss_and_grads(_build(name, ac))
