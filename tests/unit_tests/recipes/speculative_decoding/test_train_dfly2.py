@@ -86,6 +86,9 @@ def test_confidence_head_is_off_and_detached_by_default() -> None:
     # DFly2 drafts without a head unless asked, so the released drafter (which has none) loads.
     alpha = recipe._resolve_confidence_head_alpha(recipe.cfg.recipe_args)
     assert alpha == 0.0
+    dspark = TrainDSparkRecipe.__new__(TrainDSparkRecipe)
+    assert dspark._resolve_confidence_head_alpha(ConfigNode({})) == 1.0
+    assert recipe._resolve_confidence_head_alpha(ConfigNode({"confidence_head_alpha": 0.5})) == 0.5
     target_config = _target_config()
     recipe._build_model_owned_draft(target_config, _margs(confidence_head_alpha=alpha))
     options = target_config.build_dfly2_draft.call_args.args[0]

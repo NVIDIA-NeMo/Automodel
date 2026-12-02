@@ -115,10 +115,10 @@ def _randomize(*modules: torch.nn.Module) -> None:
                 parameter.normal_(std=0.5)
 
 
-def _assert_copied(draft_parent: torch.nn.Module, source_parent: torch.nn.Module, names: tuple[str, ...]) -> None:
-    for name in names:
-        theirs = getattr(source_parent, name).state_dict()
-        for key, value in getattr(draft_parent, name).state_dict().items():
+def _assert_copied(pairs: dict[str, tuple[torch.nn.Module, torch.nn.Module]]) -> None:
+    for name, (copy, source) in pairs.items():
+        theirs = source.state_dict()
+        for key, value in copy.state_dict().items():
             torch.testing.assert_close(value, theirs[key], rtol=0, atol=0, msg=f"{name}.{key}")
 
 
@@ -693,7 +693,14 @@ def test_attentive_correction_starts_from_the_last_layer_closed() -> None:
     _randomize(source.q_norm, source.wq_b, source.kv_norm, source.wo_a, source.sinks_param)
     with torch.no_grad():
         draft.initialize_attentive_correction()
-    _assert_copied(correction, source, ("q_norm", "wq_b", "kv_norm", "wo_a"))
+    _assert_copied(
+        {
+            "q_norm": (correction.q_norm, source.q_norm),
+            "wq_b": (correction.wq_b, source.wq_b),
+            "kv_norm": (correction.kv_norm, source.kv_norm),
+            "wo_a": (correction.wo_a, source.wo_a),
+        }
+    )
     # The hidden columns of the query and key inputs take the layer's projections; the
     # previous-embedding columns start at zero, and so does the output.
     torch.testing.assert_close(correction.q_in.weight[:, :16], source.wq_a.weight, rtol=0, atol=0)
@@ -738,8 +745,21 @@ def test_recipe_starts_each_draft_layer_from_its_paired_target_layer() -> None:
     assert draft.confidence_head is not None and draft.dfly2_config.confidence_head_stop_gradient is False
     for layer, layer_id in zip(draft.layers, _PAIRED_LAYERS):
         source = target.model.layers[str(layer_id)]
+        attn, source_attn = layer.attn, source.attn
         _assert_copied(
-            layer.attn, source.attn, ("wq_a", "q_norm", "wq_b", "wkv", "kv_norm", "wo_a", "wo_b", "sinks_param")
+            {
+                "attn.wq_a": (attn.wq_a, source_attn.wq_a),
+                "attn.q_norm": (attn.q_norm, source_attn.q_norm),
+                "attn.wq_b": (attn.wq_b, source_attn.wq_b),
+                "attn.wkv": (attn.wkv, source_attn.wkv),
+                "attn.kv_norm": (attn.kv_norm, source_attn.kv_norm),
+                "attn.wo_a": (attn.wo_a, source_attn.wo_a),
+                "attn.wo_b": (attn.wo_b, source_attn.wo_b),
+                "attn.sinks_param": (attn.sinks_param, source_attn.sinks_param),
+                "attn_norm": (layer.attn_norm, source.attn_norm),
+                "ffn_norm": (layer.ffn_norm, source.ffn_norm),
+                "attn_hc": (layer.attn_hc, source.attn_hc),
+                "ffn_hc": (layer.ffn_hc, source.ffn_hc),
+                "ffn.shared_experts": (layer.ffn.shared_experts, source.ffn.shared_experts),
+            }
         )
-        _assert_copied(layer, source, ("attn_norm", "ffn_norm", "attn_hc", "ffn_hc"))
-        _assert_copied(layer.ffn, source.ffn, ("shared_experts",))
