@@ -10,7 +10,6 @@ from typing import Literal, TypedDict, Unpack
 
 import torch
 from torch.distributed.device_mesh import DeviceMesh
-from torch.distributed.tensor import DTensor
 
 from nemo_automodel.components.checkpoint.state_dict_adapter import StateDictAdapter
 from nemo_automodel.components.models.common import BackendConfig
@@ -174,14 +173,6 @@ def _reinterpret_bytes(tensor: torch.Tensor, dtype: torch.dtype) -> torch.Tensor
         A view of the same bytes with the shape of ``tensor``, so a write to either is seen by both. A DTensor
         gives a DTensor on the same mesh with the same placements and the same local rows.
     """
-    if isinstance(tensor, DTensor):
-        return DTensor.from_local(
-            tensor.to_local().view(dtype),
-            tensor.device_mesh,
-            tensor.placements,
-            shape=tensor.shape,
-            stride=tensor.stride(),
-        )
     return tensor.view(dtype)
 
 
