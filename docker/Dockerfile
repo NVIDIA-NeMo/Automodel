@@ -31,6 +31,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     rm -rf /var/lib/apt/lists/*
 
 FROM ${PYTORCH_IMAGE} AS pytorch
+# Use cuDNN 9.29.0.40 instead of the base image's 9.28.0.42 by upgrading the Debian packages the base image installs
+# it with, from NVIDIA's CUDA repository. Remove this layer once the base image ships cuDNN 9.29 or later.
+ENV CUDNN_VERSION=9.29.0.40
+RUN CUDA_REPO="https://developer.download.nvidia.com/compute/cuda/repos/ubuntu$(. /etc/lsb-release; echo "${DISTRIB_RELEASE}" | tr -d .)/$(uname -m | sed s/aarch64/sbsa/)" && \
+    curl -fsSL "${CUDA_REPO}/3bf863cc.pub" -o /usr/share/keyrings/nvidia-cuda.asc && \
+    echo "deb [signed-by=/usr/share/keyrings/nvidia-cuda.asc] ${CUDA_REPO}/ /" > /etc/apt/sources.list.d/nvidia-cuda.list && \
+    apt-get update && \
+    apt-get install -y --no-install-recommends "libcudnn9-cuda-13=${CUDNN_VERSION}-1" \
+        "libcudnn9-dev-cuda-13=${CUDNN_VERSION}-1" "libcudnn9-headers-cuda-13=${CUDNN_VERSION}-1" && \
+    rm -f /etc/apt/sources.list.d/nvidia-cuda.list /usr/share/keyrings/nvidia-cuda.asc && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/*
 
 FROM ${BASE_IMAGE} AS update_base_container
 
