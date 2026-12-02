@@ -87,3 +87,9 @@ repos:
         language: system
         entry: python tools/lint_numpy_pickle.py
         types: [python]
+      - id: test-file-rendezvous
+        name: "Require a port-free rendezvous for test process groups"
+        language: system
+        entry: python tools/lint_test_rendezvous.py
+        files: '^tests/.*\.py$'
+        types: [python]
