@@ -138,7 +138,15 @@ def _worker(rank: int, world_size: int, rendezvous: str, root: str, dtype: torch
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA GPUs for real FSDP2 initialization")
-@pytest.mark.parametrize("world_size,dtype", [(1, torch.float32), (2, torch.float32), (2, torch.bfloat16)])
+@pytest.mark.parametrize(
+    "world_size,dtype",
+    [
+        # Mamba's first FP32 chunk-state config exceeds the GPU's shared-memory limit.
+        pytest.param(1, torch.float32, marks=pytest.mark.triton_autotune),
+        pytest.param(2, torch.float32, marks=pytest.mark.triton_autotune),
+        (2, torch.bfloat16),
+    ],
+)
 def test_dtensor_initialization_and_falcon_h1_parity(tmp_path: Path, world_size: int, dtype: torch.dtype) -> None:
     mp.spawn(
         _worker, args=(world_size, str(tmp_path / "rendezvous"), str(tmp_path), dtype), nprocs=world_size, join=True
