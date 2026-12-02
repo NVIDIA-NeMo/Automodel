@@ -8,8 +8,8 @@ PyTorch operators: every cast, multiply and reduction is one pass over a [tokens
 is 8192, and the routed experts' outputs hold eight rows per token), and autograd keeps FP32 copies of
 the intermediates for the backward.
 
-A chain that a library kernel computes uses it: Transformer Engine's squared ReLU, and QuACK's RMSNorm for
-the per-head Q/K normalization. Three chains have no library kernel and get Triton kernels here: the
+A chain that a library kernel computes uses it: Transformer Engine's squared ReLU (``moe/squared_relu.py``),
+and QuACK's RMSNorm for the per-head Q/K normalization. Three chains have no library kernel and get Triton kernels here: the
 per-expert output RMSNorm, where every row takes the scale of its expert and the row groups stay on the
 device, the shared expert's RMSNorm plus the routed output, and the branch RMSNorm plus the residual blend.
 Each Triton kernel reads its inputs once or twice and writes one output; each backward is the analytic
@@ -24,7 +24,6 @@ not bit for bit.
 from __future__ import annotations
 
 from functools import lru_cache
-from types import ModuleType
 from typing import Protocol
 
 import torch
@@ -45,57 +44,15 @@ class _QuackRMSNorm(Protocol):
 
 
 @lru_cache(maxsize=1)
-def _transformer_engine() -> ModuleType | None:
-    """Return Transformer Engine's kernel module, or None when it is not installed."""
-    available, module = safe_import("transformer_engine_torch")
-    return module if available else None
-
-
-@lru_cache(maxsize=1)
 def _quack_rms_norm() -> _QuackRMSNorm | None:
     """Return QuACK's RMSNorm function, or None when quack-kernels is not installed."""
     available, function = safe_import_from("quack.rmsnorm", "rmsnorm")
     return function if available else None
 
 
-def has_squared_relu() -> bool:
-    """Whether Transformer Engine's squared ReLU kernels are importable."""
-    return _transformer_engine() is not None
-
-
 def has_library_rms_norm() -> bool:
     """Whether QuACK's RMSNorm kernels are importable."""
     return _quack_rms_norm() is not None
-
-
-class _SquaredReLU(torch.autograd.Function):
-    """ReLU squared through Transformer Engine's ``srelu`` and ``dsrelu`` kernels."""
-
-    @staticmethod
-    def forward(ctx: torch.autograd.function.FunctionCtx, x: torch.Tensor) -> torch.Tensor:
-        """Return ``relu(x) ** 2`` in the dtype of ``x`` and save ``x`` for the backward."""
-        ctx.save_for_backward(x)
-        return _transformer_engine().srelu(x, None)
-
-    @staticmethod
-    def backward(ctx: torch.autograd.function.FunctionCtx, grad_output: torch.Tensor) -> torch.Tensor:
-        """Return the gradient of ``x``: ``2 * relu(x) * grad_output``."""
-        (x,) = ctx.saved_tensors
-        return _transformer_engine().dsrelu(grad_output.contiguous(), x, None)
-
-
-def squared_relu(x: torch.Tensor) -> torch.Tensor:
-    """Apply ``relu(x) ** 2`` with Transformer Engine's kernels; callers check ``has_squared_relu`` first.
-
-    Squares in FP32 and rounds once to the dtype of ``x``, as the eager ``relu(x.float()).square().to(x.dtype)``.
-
-    Args:
-        x: CUDA tensor of any shape in FP32, FP16 or BF16.
-
-    Returns:
-        Contiguous tensor with the shape and dtype of ``x``.
-    """
-    return _SquaredReLU.apply(x.contiguous())
 
 
 def library_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float, *, out_dtype: torch.dtype) -> torch.Tensor:

@@ -41,6 +41,7 @@ from nemo_automodel.components.models.ergo.config import ErgoConfig
 from nemo_automodel.components.models.ergo.rope import ErgoRotaryFrequencies
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.layers import MoE
+from nemo_automodel.components.moe.squared_relu import squared_relu
 from nemo_automodel.components.moe.state_dict_utils import get_expert_slice_for_rank
 
 # Registered names of the modules whose parameters keep FP32 storage and FP32 compute under a lower-precision
@@ -321,8 +322,8 @@ class ErgoDenseFFN(nn.Module):
         """Return [..., hidden] after BF16/FP32 projection and ReLU² rounding."""
         del padding_mask
         up = self.up(x)
-        if self.fused and up.is_cuda and kernels.has_squared_relu():
-            return self.down(kernels.squared_relu(up.reshape(-1, up.shape[-1])).view(up.shape))
+        if self.fused:
+            return self.down(squared_relu(up))
         return self.down(F.relu(up.float()).square().to(up.dtype))
 
 

@@ -18,9 +18,6 @@ requires_gpu_triton = pytest.mark.skipif(
 requires_gpu_quack = pytest.mark.skipif(
     not torch.cuda.is_available() or not kernels.has_library_rms_norm(), reason="CUDA and quack-kernels are required"
 )
-requires_gpu_te = pytest.mark.skipif(
-    not torch.cuda.is_available() or not kernels.has_squared_relu(), reason="CUDA and Transformer Engine are required"
-)
 
 EPS = 1e-12
 # A BF16 value differs from its neighbour by 2 ** -8 relative. The kernels differ from the eager chains only
@@ -283,23 +280,3 @@ def test_block_with_kernels_matches_the_eager_block(layer_id: int) -> None:
 def test_elementwise_backend_is_validated() -> None:
     with pytest.raises(ValueError, match="elementwise_backend"):
         ErgoConfig(elementwise_backend="cuda")
-
-
-@requires_gpu_te
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-def test_squared_relu_is_bit_identical_to_the_eager_chain(dtype: torch.dtype) -> None:
-    torch.manual_seed(29)
-    values = torch.randn(3, 17, 640, device="cuda", dtype=dtype) * 3
-    upstream = torch.randn(3, 17, 640, device="cuda", dtype=dtype)
-
-    results = []
-    for use_kernel in (True, False):
-        x = values.clone().requires_grad_()
-        output = kernels.squared_relu(x) if use_kernel else F.relu(x.float()).square().to(dtype)
-        output.backward(upstream)
-        results.append((output, x.grad))
-
-    (output, gradient), (expected_output, expected_gradient) = results
-    assert output.dtype == dtype and (expected_output > 0).any() and (expected_output == 0).any()
-    assert torch.equal(output, expected_output)
-    assert torch.equal(gradient, expected_gradient)
