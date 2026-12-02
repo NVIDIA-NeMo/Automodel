@@ -35,7 +35,7 @@ def test_synthetic_pretrain_recipe_builds_the_released_model_from_its_configurat
     config = ErgoConfig(**settings)
     # The recipe overrides precision and kernels only; the architecture is the released one.
     assert (config.num_hidden_layers, config.num_experts, config.hidden_size) == (64, 256, 8192)
-    assert config.elementwise_backend == "triton"
+    assert config.elementwise_backend == "fused"
     assert recipe["dataset"]["vocab_size"] == config.vocab_size
     assert recipe["dataset"]["exclude_token_ids"] == [config.pad_token_id]
 

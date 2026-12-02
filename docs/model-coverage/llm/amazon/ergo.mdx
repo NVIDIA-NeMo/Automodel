@@ -326,8 +326,8 @@ exchange.
 | [Packed 128K with MagiAttention](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/ergo_tulu3_packed128k_ep64_pp2_cp16_magi.yaml) | EP64 / PP2 / CP16 / DP4, 64 packs per step | 40.86 | 1,576 | 21.04% | 116.6 GiB |
 
 Both rows use `--benchmark` (balanced gate, static routing, equal token
-counts), activation checkpointing, FA4 or MagiAttention, the Triton RoPE and
-elementwise kernels, `torch_mm` experts, and HybridEP. MFU divides the achieved
+counts), activation checkpointing, FA4 or MagiAttention, the Triton RoPE
+kernel, the fused elementwise kernels, `torch_mm` experts, and HybridEP. MFU divides the achieved
 model FLOPs per GPU by the 2,500 TFLOPs/s GB200 dense BF16 peak. The packed row
 counts real tokens and sums the FLOPs formula over the documents of every pack;
 padded tokens count as no work.
@@ -366,27 +366,25 @@ packed row is the sum over its documents, not one sequence of the row length.
 
 ### Kernels
 
-`model.config.elementwise_backend: triton` replaces the eager elementwise
-chains with one Triton kernel per pass, each with an analytic backward:
+`model.config.elementwise_backend: fused` replaces the eager elementwise
+chains with one kernel per chain. A chain uses a library kernel where one
+computes it, and a Triton kernel of this model otherwise:
 
-- RMSNorm over rows read in place: the per-head Q/K normalization, and the
-  per-expert output normalization, which reads its row groups on the device.
-- Branch RMSNorm fused with the FP32 residual blend.
-- The shared expert's RMSNorm fused with the addition of the routed output.
-- ReLU squared for the leading dense block and the shared expert.
+| Chain | Kernel |
+| --- | --- |
+| ReLU squared of the leading dense block and the shared expert | Transformer Engine `srelu` and `dsrelu` |
+| Per-head Q/K RMSNorm | QuACK `rmsnorm` |
+| Per-expert output RMSNorm | Triton: every row takes its expert's scale, and the row groups are read on the device |
+| Shared expert's RMSNorm plus the routed output | Triton: the addition is part of the kernel |
+| Branch RMSNorm plus the FP32 residual blend | Triton: the blend is part of the kernel |
+
+The routed experts keep the compiled ReLU squared of the shared MoE code.
 
 The kernels follow the rounding sequence of the eager BF16 chains. Reductions,
 such as the mean square of a row and the norm scale gradient, are accumulated
-in another order, so results can differ in the last BF16 bit. The default,
-`torch`, keeps the eager operators.
-
-The routed experts' weighted ReLU squared (`relu(x) ** 2 * probs`) uses its own
-Triton kernel under `elementwise_backend: triton`. It matches the eager PyTorch
-chain bit for bit except for the summation order of the routing-probability
-gradient; in BF16 that chain rounds `relu(x) ** 2` before the probability
-multiply, unlike the compiled activation other models use. Ergo applies the
-router weight after the down projection, so its probabilities are ones and the
-two agree.
+in another order, so results can differ in the last BF16 bit; the squared ReLU
+is bit-identical. The default, `torch`, keeps the eager operators, and so does
+a chain whose library is not installed.
 
 The performance recipes combine these kernels with FlashAttention 4 for
 unpadded rows (`attn: fa4`), the Triton RoPE kernel (`rope: triton`), the
@@ -456,7 +454,7 @@ MoE `reshard_after_forward` enabled for these capacity points, and preserve the
 recipe's batch, microbatch, and parallelism relationships.
 
 Packed context parallelism accepts `attn: sdpa`, `te`, or `magi`. The
-performance recipes add FlashAttention 4 for unpadded rows, the Triton
+performance recipes add FlashAttention 4 for unpadded rows, the fused
 elementwise kernels, and packed MagiAttention context parallelism at CP16;
 those paths have throughput measurements from random initialization only.
 

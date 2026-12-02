@@ -54,7 +54,7 @@ class ErgoConfig(PretrainedConfig):
         source_tp_size: int = 1,
         initializer_range: float = 0.02,
         compute_dtype: str | None = None,
-        elementwise_backend: Literal["torch", "triton"] = "torch",
+        elementwise_backend: Literal["torch", "fused"] = "torch",
         tie_word_embeddings: bool = False,
         bos_token_id: int = 2,
         eos_token_id: int = 1,
@@ -96,8 +96,9 @@ class ErgoConfig(PretrainedConfig):
         self.initializer_range = initializer_range
         self.compute_dtype = compute_dtype
         # Kernels of the RMSNorm and residual chains and of the dense ReLU squared: "torch" runs the eager
-        # operators, "triton" one kernel per pass on CUDA (the same arithmetic; sums are accumulated in another
-        # order).
+        # operators, "fused" one kernel per chain on CUDA: Transformer Engine's squared ReLU, QuACK's RMSNorm,
+        # and this model's Triton kernels where no library covers the chain (the same arithmetic; sums are
+        # accumulated in another order).
         self.elementwise_backend = elementwise_backend
         self.use_cache = False
         self.architectures = ["ErgoForCausalLM"]
@@ -107,8 +108,8 @@ class ErgoConfig(PretrainedConfig):
         """Reject shapes and checkpoint variants not described by this implementation."""
         if self.compute_dtype not in (None, "float32", "bfloat16"):
             raise ValueError("Ergo compute_dtype must be float32 or bfloat16")
-        if self.elementwise_backend not in ("torch", "triton"):
-            raise ValueError(f"Ergo elementwise_backend must be 'torch' or 'triton', got {self.elementwise_backend!r}")
+        if self.elementwise_backend not in ("torch", "fused"):
+            raise ValueError(f"Ergo elementwise_backend must be 'torch' or 'fused', got {self.elementwise_backend!r}")
         dimensions = (
             self.vocab_size,
             self.hidden_size,
@@ -174,7 +175,6 @@ class ErgoConfig(PretrainedConfig):
             norm_topk_prob=True,
             expert_activation="relu2",
             apply_router_weight_after_down=True,
-            relu2_kernel="triton" if self.elementwise_backend == "triton" else "compiled",
             router_weights_fp32=True,
             force_e_score_correction_bias=True,
             gate_dtype=torch.float32,

@@ -39,7 +39,6 @@ from nemo_automodel.components.models.common.rope_triton import apply_complex_ro
 from nemo_automodel.components.models.ergo import kernels
 from nemo_automodel.components.models.ergo.config import ErgoConfig
 from nemo_automodel.components.models.ergo.rope import ErgoRotaryFrequencies
-from nemo_automodel.components.moe import relu2_triton
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.layers import MoE
 from nemo_automodel.components.moe.state_dict_utils import get_expert_slice_for_rank
@@ -292,9 +291,12 @@ class ErgoComputeRMSNorm(ErgoRMSNorm):
         Returns:
             Tensor with the same shape, dtype and device as x.
         """
-        if _use_kernels(self.fused, x):
-            return kernels.rms_norm(x, self.weight.float(), self.eps, out_dtype=x.dtype, addend=addend)
-        normalized = F.rms_norm(x, self.weight.shape, self.weight.float(), self.eps).to(x.dtype)
+        weight = self.weight.float()
+        if addend is None and self.fused and x.is_cuda and kernels.has_library_rms_norm():
+            return kernels.library_rms_norm(x, weight, self.eps, out_dtype=x.dtype)
+        if addend is not None and _use_kernels(self.fused, x):
+            return kernels.rms_norm(x, weight, self.eps, out_dtype=x.dtype, addend=addend)
+        normalized = F.rms_norm(x, self.weight.shape, weight, self.eps).to(x.dtype)
         if addend is None:
             return normalized
         return (addend.float() + normalized.float()).to(x.dtype)
@@ -319,9 +321,8 @@ class ErgoDenseFFN(nn.Module):
         """Return [..., hidden] after BF16/FP32 projection and ReLU² rounding."""
         del padding_mask
         up = self.up(x)
-        rows = up.reshape(-1, up.shape[-1])
-        if self.fused and relu2_triton.uses_triton_kernel(rows, None):
-            return self.down(relu2_triton.relu2_triton(rows).view(up.shape))
+        if self.fused and up.is_cuda and kernels.has_squared_relu():
+            return self.down(kernels.squared_relu(up.reshape(-1, up.shape[-1])).view(up.shape))
         return self.down(F.relu(up.float()).square().to(up.dtype))
 
 
@@ -352,7 +353,7 @@ class ErgoMoE(MoE):
         # Benchmark static routing replays one dispatch for every microbatch, which needs the same rows each
         # time: packed padding is routed like any other token and stays excluded by the loss mask.
         self.route_padding = backend.benchmark_static_routing
-        fused = config.elementwise_backend == "triton"
+        fused = config.elementwise_backend == "fused"
         self.experts.output_transform = ErgoExpertOutputNorm(
             config.num_experts,
             config.hidden_size,
@@ -436,7 +437,7 @@ class ErgoAttention(nn.Module):
         ) * 2
         self.wqkv = initialize_linear_module(backend.linear, config.hidden_size, sum(self.widths), dtype=dtype)
         self.wo = initialize_linear_module(backend.linear, self.widths[0], config.hidden_size, dtype=dtype)
-        fused = config.elementwise_backend == "triton"
+        fused = config.elementwise_backend == "fused"
         self.q_norm = ErgoComputeRMSNorm(config.head_dim, config.rms_norm_eps, fused=fused)
         self.k_norm = ErgoComputeRMSNorm(config.head_dim, config.rms_norm_eps, fused=fused)
         # Magi attends through the plan that magi_cp.py prepares for every packed microbatch.
@@ -589,7 +590,7 @@ class ErgoBlock(nn.Module):
         self.layer_idx = layer_id
         self._compile_expert_norm = backend.compile_norm and layer_id >= config.num_dense_blocks
         self.compute_dtype = dtype
-        fused = config.elementwise_backend == "triton"
+        fused = config.elementwise_backend == "fused"
         self.attention_norm = ErgoRMSNorm(config.hidden_size, config.rms_norm_eps)
         self.attention = ErgoAttention(config, layer_id, backend, dtype, rotary_frequencies=rotary_frequencies)
         self.post_attention_norm = ErgoBranchRMSNorm(config.hidden_size, config.rms_norm_eps, fused=fused)

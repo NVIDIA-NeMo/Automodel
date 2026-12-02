@@ -35,8 +35,8 @@ model:
     _target_: nemo_automodel.components.models.ergo.config.ErgoConfig
     dtype: bfloat16
     compute_dtype: bfloat16
-    # One Triton kernel per pass for the ReLU squared, RMSNorm and residual chains.
-    elementwise_backend: triton
+    # One kernel per chain for the ReLU squared, RMSNorm and residual chains.
+    elementwise_backend: fused
   torch_dtype: bfloat16
   use_liger_kernel: false
   backend:
