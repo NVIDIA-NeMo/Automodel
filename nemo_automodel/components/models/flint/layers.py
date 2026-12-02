@@ -200,7 +200,7 @@ class FlintAttention(nn.Module):
         *,
         position_ids: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> torch.Tensor:
         """Compute full-sequence causal attention with a zero-value sink category.
 
@@ -452,7 +452,7 @@ class FlintDecoderLayer(nn.Module):
         position_ids: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> torch.Tensor:
         """Apply the block while preserving the shared MoE's padding convention.
 

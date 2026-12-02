@@ -25,6 +25,11 @@ parameter, return, variable and attribute annotations, nested arguments such as
 ``TypeVar`` bounds. Ruff's ``ANN401`` covers only a bare ``Any`` parameter or
 return annotation, hence this checker.
 
+The one exemption is a bare ``Any`` annotation on ``*args`` or ``**kwargs``, as
+with Ruff's ``allow-star-arg-any``: arguments forwarded unchanged to another
+callable could only be typed with a ``TypedDict`` and ``Unpack`` per callee.
+``*args: list[Any]`` or ``**kwargs: Any | None`` is still reported.
+
 When a value is genuinely opaque, opt the line out, optionally with a reason::
 
     def forward(self, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401 - mirrors the wrapped module
@@ -32,7 +37,7 @@ When a value is genuinely opaque, opt the line out, optionally with a reason::
 The opt-out covers only the physical line that contains ``Any``; there is no
 file-level form. It reuses Ruff's code for the same rule, so one comment
 satisfies both tools, and is parsed the way Ruff parses ``# noqa`` codes. An
-opt-out on a line without ``Any`` is reported as unused.
+opt-out on a line with no reported ``Any`` is itself reported as unused.
 """
 
 from __future__ import annotations
@@ -49,7 +54,7 @@ from pathlib import Path
 DEFAULT_PATHS = ("app.py", "nemo_automodel", "examples", "scripts", "tools", "tutorials")
 NOQA_CODE = "ANN401"
 ANY_MESSAGE = "typing.Any is not allowed"
-UNUSED_MESSAGE = f"unused `# noqa: {NOQA_CODE}`: this line has no typing.Any"
+UNUSED_MESSAGE = f"unused `# noqa: {NOQA_CODE}`: this line has no reported typing.Any"
 
 HINT = (
     "typing.Any disables type checking for every value it reaches. Use a precise type, "
@@ -193,10 +198,34 @@ class _AnyVisitor(ast.NodeVisitor):
         if comment and not comment.strip().startswith("ignore"):
             self._visit_text(comment, (line, 0), mode=mode)
 
+    def _is_bare_any(self, node: ast.expr | None) -> bool:
+        """Return whether an annotation is exactly ``Any``, quoted or not."""
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            try:
+                node = ast.parse(node.value.strip(), mode="eval").body
+            except SyntaxError:
+                return False
+        return node is not None and self._is_any(node)
+
     def visit_arg(self, node: ast.arg) -> None:
         """Check a parameter annotation and its type comment."""
         self._visit_type(node.annotation)
         self._visit_type_comment(node.type_comment, node.lineno)
+
+    def visit_arguments(self, node: ast.arguments) -> None:
+        """Check every parameter, except a bare ``Any`` annotation on ``*args`` or ``**kwargs``."""
+        for arg in (*node.posonlyargs, *node.args, *node.kwonlyargs):
+            self.visit(arg)
+        for arg in (node.vararg, node.kwarg):
+            if arg is None:
+                continue
+            if self._is_bare_any(arg.annotation):
+                self._visit_type_comment(arg.type_comment, arg.lineno)
+            else:
+                self.visit(arg)
+        for default in (*node.defaults, *node.kw_defaults):
+            if default is not None:
+                self.visit(default)
 
     def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         """Check the return annotation and the signature type comment, then the rest of the function."""

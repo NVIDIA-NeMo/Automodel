@@ -629,7 +629,7 @@ class FlowMatchingPipeline:
 # =============================================================================
 
 
-def create_adapter(adapter_type: str, **kwargs: Any) -> ModelAdapter:  # noqa: ANN401
+def create_adapter(adapter_type: str, **kwargs: Any) -> ModelAdapter:
     """
     Factory function to create a model adapter by name.
 
@@ -644,7 +644,7 @@ def create_adapter(adapter_type: str, **kwargs: Any) -> ModelAdapter:  # noqa: A
 
     # Adapters owned by a model package are imported only when selected, so other recipes never load that
     # model's code.
-    def hunyuan_image3_adapter(**adapter_kwargs: Any) -> ModelAdapter:  # noqa: ANN401
+    def hunyuan_image3_adapter(**adapter_kwargs: Any) -> ModelAdapter:
         from nemo_automodel.components.models.hunyuan_image3.flow_adapter import HunyuanImage3Adapter
 
         return HunyuanImage3Adapter(**adapter_kwargs)
@@ -673,7 +673,7 @@ def create_adapter(adapter_type: str, **kwargs: Any) -> ModelAdapter:  # noqa: A
 def create_pipeline(
     adapter_type: str,
     adapter_kwargs: Dict[str, Any] | None = None,  # noqa: ANN401
-    **pipeline_kwargs: Any,  # noqa: ANN401
+    **pipeline_kwargs: Any,
 ) -> FlowMatchingPipeline:
     """
     Factory function to create a pipeline with a specific adapter.

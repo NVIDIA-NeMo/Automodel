@@ -349,7 +349,7 @@ class AutoPipeline:
         target: torch.Tensor | None = None,
         losses: list[torch.Tensor] | None = None,
         return_outputs: bool = False,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> Any:  # noqa: ANN401
         """Run one pipeline schedule step with model-owned input chunking.
 

@@ -121,7 +121,7 @@ def load_pretrained_generation_config(
     pretrained_model_name_or_path: str | os.PathLike[str],
     config: PretrainedConfig | None = None,
     config_overrides: Collection[str] | None = None,
-    **loading_kwargs: Any,  # noqa: ANN401
+    **loading_kwargs: Any,
 ) -> GenerationConfig | None:
     """The generation config a checkpoint carries, or ``None`` when it carries none.
 
@@ -189,7 +189,7 @@ def restore_pretrained_generation_config(
     model: nn.Module,
     pretrained_model_name_or_path: str | os.PathLike[str],
     config_overrides: Collection[str] | None = None,
-    **loading_kwargs: Any,  # noqa: ANN401
+    **loading_kwargs: Any,
 ) -> None:
     """Replace a model's ``generation_config`` with the one its checkpoint carries, if any.
 

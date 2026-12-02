@@ -430,7 +430,7 @@ class Gemma4WithDrafter(nn.Module, HFCheckpointingMixin):
         input_ids: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> Gemma4JointOutput:
         """Joint forward: base first, then drafter consuming the base's outputs.
 

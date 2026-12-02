@@ -176,7 +176,7 @@ def load_torch_ckpt(
     *,
     weights_only: bool | None = None,
     mmap: bool | None = None,
-    **pickle_load_args: Any,  # noqa: ANN401
+    **pickle_load_args: Any,
 ) -> Any:  # noqa: ANN401
     """Load a torch checkpoint with restricted unpickling by default.
 

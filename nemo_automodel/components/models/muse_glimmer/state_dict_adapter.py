@@ -102,7 +102,7 @@ class MuseGlimmerStateDictAdapter(StateDictAdapter):
             return "model.vision_tower." + key[len("model.vision_encoder.") :]
         return key
 
-    def from_hf(self, hf_state_dict: dict[str, torch.Tensor], **kwargs: Any) -> dict[str, torch.Tensor]:  # noqa: ANN401
+    def from_hf(self, hf_state_dict: dict[str, torch.Tensor], **kwargs: Any) -> dict[str, torch.Tensor]:
         del kwargs
         if not any(key.startswith(("model.language_model.", "model.vision_tower.")) for key in hf_state_dict):
             return dict(hf_state_dict)
@@ -124,7 +124,7 @@ class MuseGlimmerStateDictAdapter(StateDictAdapter):
         self,
         state_dict: dict[str, torch.Tensor],
         exclude_key_regex: str | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> dict[str, torch.Tensor]:
         converted: dict[str, torch.Tensor] = {}
         for key, value in state_dict.items():

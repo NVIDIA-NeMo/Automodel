@@ -81,7 +81,7 @@ class HunyuanImage3Config(PretrainedConfig):
         eos_token_id: int | list[int] | None = 127957,
         tie_word_embeddings: bool = False,
         torch_dtype: str = "bfloat16",
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ):
         self.vocab_size = vocab_size
         self.hidden_size = hidden_size

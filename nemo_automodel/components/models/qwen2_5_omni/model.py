@@ -164,7 +164,7 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
         rope_deltas: torch.LongTensor | None = None,
         logits_to_keep: Union[int, torch.Tensor] = 0,
         output_hidden_states: bool | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ):
         """Multimodal forward that mirrors HF's Thinker but supports cut-CE.
 

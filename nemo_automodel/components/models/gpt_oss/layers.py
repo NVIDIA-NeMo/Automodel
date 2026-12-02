@@ -141,7 +141,7 @@ class GptOssAttention(nn.Module):
         x: torch.Tensor,
         freqs_cis: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> torch.Tensor:
         """Attend with the configured backend and the original learned sink parameter.
 

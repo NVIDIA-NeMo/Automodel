@@ -170,7 +170,7 @@ def initialize_attn_module_and_func(
     attn_mask_type: str = "causal",
     qkv_format: str = "bshd",
     num_gqa_groups: int | None = None,
-    **kwargs: Any,  # noqa: ANN401
+    **kwargs: Any,
 ) -> tuple[nn.Module | None, Callable[..., torch.Tensor]]:
     """Initialize an attention backend module and callable."""
     if attn_impl == "te":
@@ -276,7 +276,7 @@ def initialize_attn_module_and_func(
         }
         default_causal = attn_mask_type == "causal"
 
-        def attn_func(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **call_kwargs: Any) -> torch.Tensor:  # noqa: ANN401
+        def attn_func(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **call_kwargs: Any) -> torch.Tensor:
             """Run dense or varlen FA4 and restore a padded BSHD result when requested.
 
             Args:
@@ -432,7 +432,7 @@ def preprocess_args_and_kwargs_for_attn(
     attn_impl: str,
     *,
     fa4_physical_layout: bool = False,
-    **kwargs: Any,  # noqa: ANN401
+    **kwargs: Any,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any]]:  # noqa: ANN401
     """Preprocess attention inputs based on backend requirements.
 

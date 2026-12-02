@@ -184,7 +184,7 @@ class MuseSparkTextModel(nn.Module):
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
         output_hidden_states: bool = False,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> BaseModelOutputWithPast:
         """Run BSHD or packed THD decoder activations.
 
@@ -312,7 +312,7 @@ class MuseSpark1xOmniForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMix
         backend: BackendConfig | None = None,
         *,
         logits_dtype: torch.dtype | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> "MuseSpark1xOmniForCausalLM":
         """Construct the native model from a resolved checkpoint config."""
         del kwargs
@@ -839,7 +839,7 @@ class MuseSpark1xOmniForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMix
         video_grid_thw: torch.Tensor | None = None,
         audio_values: list[torch.Tensor] | torch.Tensor | None = None,
         logits_to_keep: int | torch.Tensor = 0,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> CausalLMOutputWithPast | tuple[torch.Tensor, ...] | torch.Tensor:
         """Run causal language modeling for BSHD or packed THD multimodal inputs.
 

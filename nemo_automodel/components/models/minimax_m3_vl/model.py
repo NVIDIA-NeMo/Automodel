@@ -186,7 +186,7 @@ class MiniMaxM3TextModel(nn.Module):
         num_mtp = int(getattr(config, "num_mtp_modules", 0) or 0)
         self.mtp = MiniMaxM3MTP(config, self.moe_config, backend, num_mtp) if num_mtp > 0 else None
 
-    def make_freqs_cis(self, position_ids: torch.Tensor, **attn_kwargs: Any) -> torch.Tensor:  # noqa: ANN401
+    def make_freqs_cis(self, position_ids: torch.Tensor, **attn_kwargs: Any) -> torch.Tensor:
         return position_ids_to_freqs_cis(
             self.rotary_emb,
             position_ids,
@@ -203,7 +203,7 @@ class MiniMaxM3TextModel(nn.Module):
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
         inputs_embeds: torch.Tensor | None = None,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> torch.Tensor:
         """Map ids/positions/padding[B,S], embeds[B,S,H] and mask[B,S] or [B,1,S,S] to hidden[B,S,H]."""
         # Pipeline stages after the first receive the previous stage's hidden
@@ -287,7 +287,7 @@ class MiniMaxM3TextModel(nn.Module):
         position_ids: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> list[torch.Tensor]:
         """Per-depth MTP logits from the final hidden states (shares ``lm_head``)."""
         if position_ids is None:
@@ -379,7 +379,7 @@ class MiniMaxM3SparseForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMix
         position_ids: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> torch.Tensor | MiniMaxM3CausalLMOutput:
         """Map ids/positions/padding[B,S] and mask[B,S] or [B,1,S,S] to logits[B,S,V] or MTP logits; MSA uses BSHD."""
         if attn_kwargs.get("qkv_format") == "thd":
@@ -791,7 +791,7 @@ class MiniMaxM3SparseForConditionalGeneration(HFCheckpointingMixin, nn.Module, M
         attention_mask: torch.Tensor | None = None,
         inputs_embeds: torch.Tensor | None = None,
         logits_to_keep: int | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> torch.Tensor | MiniMaxM3CausalLMOutput | dict[str, torch.Tensor]:
         """Run one MiniMax-M3 VL microbatch, consuming staged PP media when present.
 

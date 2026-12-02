@@ -56,7 +56,7 @@ class MuseGlimmerTextConfig(PretrainedConfig):
         bos_token_id: int = 200000,
         eos_token_id: int = 200001,
         pad_token_id: int | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> None:
         if layer_rope_theta is None:
             layer_rope_theta = [
@@ -119,7 +119,7 @@ class MuseGlimmerVisionConfig(PretrainedConfig):
         layer_norm_eps: float = 1e-5,
         layer_types: list[str] | None = None,
         rope_parameters: dict[str, Any] | None = None,  # noqa: ANN401
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> None:
         if layer_types is None:
             layer_types = [
@@ -218,7 +218,7 @@ class MuseGlimmerConfig(PretrainedConfig):
         out_hidden_size: int | None = None,
         projector_hidden_size: int | None = None,
         projector_hidden_act: str = "gelu",
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> None:
         canonical_layout = text_config is not None
         if isinstance(text_config, dict):

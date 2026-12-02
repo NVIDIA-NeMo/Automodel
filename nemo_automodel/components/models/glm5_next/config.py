@@ -110,7 +110,7 @@ class Glm5NextTextConfig(PretrainedConfig):
         bos_token_id: int | None = None,
         eos_token_id: int | list[int] | None = None,
         tie_word_embeddings: bool = False,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> None:
         self.vocab_size = vocab_size
         self.hidden_size = hidden_size
@@ -292,7 +292,7 @@ class Glm5NextVisionConfig(PretrainedConfig):
         projection_intermediate_size: int = 10240,
         initializer_range: float = 0.02,
         swiglu_limit: float = 10.0,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> None:
         self.depth = depth
         self.num_hidden_layers = depth
@@ -337,7 +337,7 @@ class Glm5NextConfig(PretrainedConfig):
         video_start_token_id: int = 154832,
         video_end_token_id: int = 154833,
         tie_word_embeddings: bool = False,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> None:
         if text_config is None:
             text_config = Glm5NextTextConfig()

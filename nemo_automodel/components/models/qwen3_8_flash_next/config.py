@@ -96,7 +96,7 @@ class Qwen3_8_FlashNextTextConfig(PretrainedConfig):
         pad_token_id: int | None = None,
         bos_token_id: int = 248044,
         eos_token_id: int = 248044,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> None:
         if hc_count <= 1:
             raise ValueError(f"Qwen3.8-Flash-Next requires hc_count > 1, got {hc_count}.")
@@ -296,7 +296,7 @@ class Qwen3_8_FlashNextVisionConfig(PretrainedConfig):
         spatial_merge_size: int = 2,
         temporal_patch_size: int = 2,
         deepstack_visual_indexes: list[int] | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
         self.depth = depth
@@ -334,7 +334,7 @@ class Qwen3_8_FlashNextConfig(PretrainedConfig):
         tie_word_embeddings: bool = False,
         rope_parameters: dict[str, Any] | None = None,  # noqa: ANN401
         architectures: list[str] | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> None:
         # The nested text config is authoritative. Older exports may carry a
         # stale duplicate of this field at the top level.
@@ -377,7 +377,7 @@ class Qwen3_8_FlashNextLegacyTextConfig(Qwen3_8_FlashNextTextConfig):
 
     model_type = "qwen4_exp_text"
 
-    def __init__(self, **kwargs: Any) -> None:  # noqa: ANN401
+    def __init__(self, **kwargs: Any) -> None:
         """Pass through so transformers keeps the parent's field handling.
 
         ``PreTrainedConfig.__init_subclass__`` dataclass-wraps subclasses and
@@ -397,6 +397,6 @@ class Qwen3_8_FlashNextLegacyConfig(Qwen3_8_FlashNextConfig):
 
     model_type = "qwen4_exp"
 
-    def __init__(self, **kwargs: Any) -> None:  # noqa: ANN401
+    def __init__(self, **kwargs: Any) -> None:
         """Pass through so transformers keeps the parent's sub-config conversion."""
         super().__init__(**kwargs)

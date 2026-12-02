@@ -243,7 +243,7 @@ class _TorchShortConvolution(nn.Module):
         *,
         cu_seqlens: torch.Tensor | None = None,
         cu_seqlens_cpu: torch.Tensor | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> tuple[torch.Tensor, None]:
         """Apply causal depthwise convolution and SiLU, resetting at packed boundaries.
 
@@ -441,7 +441,7 @@ class Glm5NextLinearAttention(nn.Module):
         *,
         packed_context: Glm5NextPackedContext | None = None,
         padding_mask: torch.Tensor | None = None,
-        **_: Any,  # noqa: ANN401
+        **_: Any,
     ) -> torch.Tensor:
         """Run KDA over local tokens without crossing documents.
 
@@ -860,7 +860,7 @@ class Glm5NextSparseAttention(nn.Module):
         *,
         packed_context: Glm5NextPackedContext,
         padding_mask: torch.Tensor | None = None,
-        **_: Any,  # noqa: ANN401
+        **_: Any,
     ) -> torch.Tensor:
         """Run document-isolated sparse attention for this rank's queries.
 
@@ -1178,7 +1178,7 @@ class Glm5NextDecoderLayer(nn.Module):
         *,
         packed_context: Glm5NextPackedContext,
         padding_mask: torch.Tensor | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> torch.Tensor:
         """Apply attention and feed-forward sublayers through two mHC mixers.
 

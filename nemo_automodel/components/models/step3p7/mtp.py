@@ -179,7 +179,7 @@ class Step3p5MTPBlock(Block):
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         e = self.enorm(embed_input)
         h = self.hnorm(hidden_states)
@@ -248,7 +248,7 @@ class Step3p5MTPModule(nn.Module):
         embed_fn=None,
         embed_inputs: tuple[torch.Tensor, ...] | list[torch.Tensor] | None = None,
         position_ids: torch.LongTensor | None = None,
-        **block_kwargs: Any,  # noqa: ANN401
+        **block_kwargs: Any,
     ) -> list[torch.Tensor]:
         per_depth_logits: list[torch.Tensor] = []
         cur_input_ids = input_ids

@@ -819,7 +819,7 @@ def clip_grads_for_optimizers(
     model_parts: list[torch.nn.Module],
     *,
     dp_group: ProcessGroup | None = None,
-    **clip_kwargs: Any,  # noqa: ANN401
+    **clip_kwargs: Any,
 ) -> torch.Tensor | float:
     """Clip gradients the way the configured optimizers require.
 

@@ -79,7 +79,7 @@ class InklingTextConfig(PretrainedConfig):
         mtp_local_layer_ids: list[int] | None = None,
         dense_mlp_idx: int = 0,
         dense_intermediate_size: int | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> None:
         if layer_types is None:
             local_layers = (
@@ -176,7 +176,7 @@ class InklingAudioConfig(PretrainedConfig):
         text_hidden_size: int = 6144,
         rms_norm_eps: float = 1e-6,
         initializer_range: float = 0.02,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> None:
         self.n_mel_bins = n_mel_bins
         self.mel_vocab_size = mel_vocab_size
@@ -208,7 +208,7 @@ class InklingVisionConfig(PretrainedConfig):
         num_attention_heads: int = 16,
         rms_norm_eps: float = 1e-6,
         initializer_range: float = 0.02,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> None:
         self.text_hidden_size = text_hidden_size
         self.patch_size = patch_size
@@ -242,7 +242,7 @@ class InklingConfig(PretrainedConfig):
         image_bos_token_id: int = 200005,
         audio_bos_token_id: int = 200020,
         mtp_config: dict[str, Any] | None = None,  # noqa: ANN401
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> None:
         mtp_config = mtp_config or {}
         if isinstance(text_config, dict):

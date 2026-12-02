@@ -45,7 +45,7 @@ def _load_processor_config(path_or_id: str, **kwargs: Any) -> dict[str, Any]:  #
         return json.load(stream)
 
 
-def _load_chat_template(path_or_id: str, **kwargs: Any) -> str | None:  # noqa: ANN401
+def _load_chat_template(path_or_id: str, **kwargs: Any) -> str | None:
     local = os.path.join(path_or_id, "chat_template.jinja")
     if not os.path.isfile(local):
         if os.path.isdir(path_or_id):
@@ -79,7 +79,7 @@ def _enable_image_placeholders(template: str | None) -> str | None:
     return template.replace(_MEDIA_REMINDER, _IMAGE_PLACEHOLDER, 1)
 
 
-def build_glm5_next_processor(pretrained_model_name_or_path: str, **kwargs: Any) -> ProcessorMixin:  # noqa: ANN401
+def build_glm5_next_processor(pretrained_model_name_or_path: str, **kwargs: Any) -> ProcessorMixin:
     """Create the image-only GLM-5.3 processor used by MedPix recipes."""
     processor_config = _load_processor_config(pretrained_model_name_or_path, **kwargs)
     image_kwargs = dict(processor_config.get("image_processor", {}))

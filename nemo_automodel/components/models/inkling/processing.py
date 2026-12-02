@@ -55,7 +55,7 @@ class InklingProcessor(ProcessorMixin):
         num_dmel_bins: int = 16,
         dmel_min_value: float = -7.0,
         dmel_max_value: float = 2.0,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> None:
         del kwargs
         self.image_token = getattr(tokenizer, "image_token", image_token)
@@ -78,7 +78,7 @@ class InklingProcessor(ProcessorMixin):
         text: str | list[str] | None = None,
         videos: VideoInput | None = None,
         audio: AudioInput | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> BatchFeature:
         """Prepare text, image patches, and dMel tokens without version-specific HF hooks.
 
@@ -223,7 +223,7 @@ class InklingProcessor(ProcessorMixin):
         return [name for name in dict.fromkeys(names) if name not in self.unused_input_names]
 
 
-def build_inkling_processor(pretrained_model_name_or_path: str, **kwargs: Any) -> InklingProcessor:  # noqa: ANN401
+def build_inkling_processor(pretrained_model_name_or_path: str, **kwargs: Any) -> InklingProcessor:
     """Load Inkling's native processor without Transformers model registration.
 
     Args:

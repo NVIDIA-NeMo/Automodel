@@ -153,7 +153,7 @@ class Qwen3ContextAwareRerankerCollator(DataCollatorWithPadding):
     def __init__(
         self,
         rerank_max_length: int,
-        *args: Any,  # noqa: ANN401
+        *args: Any,
         instructions: dict[str | tuple[str, ...] | frozenset[str], str] | None = None,
         system_message: str | None = None,
         reasoning_drop_prob: float = 0.5,
@@ -165,7 +165,7 @@ class Qwen3ContextAwareRerankerCollator(DataCollatorWithPadding):
         passage_max_length: int | None = None,
         prefix_template: str | None = None,
         suffix_template: str | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> None:
         """
         Args:

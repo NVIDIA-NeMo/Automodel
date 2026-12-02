@@ -123,7 +123,7 @@ def _tokenize_chat(
     tools: List[Dict] | None = None,
     truncation: Union[str, bool] = "do_not_truncate",
     seq_length: int | None = None,
-    **template_kwargs: Any,  # noqa: ANN401
+    **template_kwargs: Any,
 ) -> List[int]:
     """Tokenize chat messages without padding and return input ids.
 

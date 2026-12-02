@@ -379,7 +379,7 @@ def _make_te_sdpa(
         is_causal: bool = False,
         scale: float | None = None,
         enable_gqa: bool = False,
-        **_unused: Any,  # noqa: ANN401
+        **_unused: Any,
     ) -> torch.Tensor:
         global _SCALE_MISMATCH_WARNED
 

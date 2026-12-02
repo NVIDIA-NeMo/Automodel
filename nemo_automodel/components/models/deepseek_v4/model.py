@@ -292,7 +292,7 @@ class DeepseekV4Block(nn.Module):
         padding_mask: torch.Tensor | None = None,
         input_ids: torch.Tensor | None = None,
         vision_token_types: torch.Tensor | None = None,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> torch.Tensor:
         """Transform one HC block.
 
@@ -858,7 +858,7 @@ class DeepseekV4Model(nn.Module):
         n_images_per_sample: torch.Tensor | None = None,
         vision_token_types: torch.Tensor | None = None,
         return_hc_hidden: bool = False,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Run the DSV4 text backbone with an optional image embedding bridge.
 
@@ -1456,7 +1456,7 @@ class DeepseekV4ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         vision_token_types: torch.Tensor | None = None,
         logits_to_keep: Union[int, torch.Tensor] = 0,
         output_hidden_states: bool | None = None,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> "DeepseekV4CausalLMOutput" | tuple[torch.Tensor, ...] | torch.Tensor:
         """Run causal language modeling with optional DSV4 visual inputs.
 

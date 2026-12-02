@@ -248,7 +248,7 @@ class AutoMFU:
         config_or_path_or_model: PretrainedConfig | str | PathLike[str] | object,
         *,
         compute_dtype: torch.dtype | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> AutoMFU:
         """Create AutoMFU from a config object, model object, or model path/ID.
 
@@ -288,7 +288,7 @@ class AutoMFU:
         model_id_or_local_path_or_model: str | PathLike[str] | object,
         *,
         compute_dtype: torch.dtype | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> AutoMFU:
         """Create AutoMFU from model ID, local path, or a model object.
 

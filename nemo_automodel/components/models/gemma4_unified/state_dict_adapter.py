@@ -77,7 +77,7 @@ class Gemma4UnifiedStateDictAdapter(StateDictAdapter):
         self,
         state_dict: "dict[str, torch.Tensor]",
         exclude_key_regex: str | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> "dict[str, torch.Tensor]":
         """Rename model FQNs to published Hugging Face FQNs.
 
@@ -102,7 +102,7 @@ class Gemma4UnifiedStateDictAdapter(StateDictAdapter):
         self,
         hf_state_dict: "dict[str, torch.Tensor]",
         device_mesh: "DeviceMesh | None" = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> "dict[str, torch.Tensor]":
         """Rename published Hugging Face FQNs back to model FQNs.
 

@@ -83,7 +83,7 @@ class Qwen3_5DenseStateDictAdapter(StateDictAdapter):
     def __init__(self, *, route_linear_attn_fp32_params: bool = True) -> None:
         self.route_linear_attn_fp32_params = route_linear_attn_fp32_params
 
-    def to_hf(self, state_dict: dict[str, torch.Tensor], **kwargs: Any) -> dict[str, torch.Tensor]:  # noqa: ANN401
+    def to_hf(self, state_dict: dict[str, torch.Tensor], **kwargs: Any) -> dict[str, torch.Tensor]:
         hf_state_dict: dict[str, Any] = {}  # noqa: ANN401
         for key, value in state_dict.items():
             hf_key = map_qwen3_5_mtp_to_hf_key(_strip_fp32_prefix(key))
@@ -94,7 +94,7 @@ class Qwen3_5DenseStateDictAdapter(StateDictAdapter):
         self,
         hf_state_dict: dict[str, torch.Tensor],
         device_mesh: DeviceMesh | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> dict[str, torch.Tensor]:
         del device_mesh, kwargs
         native_state_dict: dict[str, Any] = {}  # noqa: ANN401

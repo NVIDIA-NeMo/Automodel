@@ -46,7 +46,7 @@ class D1OmniConfig(PretrainedConfig):
         audio_text_length: int = 15360,
         temperatures: dict[str, float] | None = None,
         tie_word_embeddings: bool = False,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> None:
         kwargs.setdefault("architectures", ["D1OmniModel"])
         super().__init__(tie_word_embeddings=tie_word_embeddings, **kwargs)

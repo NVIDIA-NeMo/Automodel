@@ -74,7 +74,7 @@ def _lazy_jit(fn, jit_args: tuple[Any, ...], jit_kwargs: dict[str, Any]):  # noq
     return wrapper
 
 
-def _phony_jit(*args: Any, **kwargs: Any):  # noqa: ANN401
+def _phony_jit(*args: Any, **kwargs: Any):
     if len(args) == 1 and callable(args[0]) and not kwargs:
         return _lazy_jit(args[0], (), {})
 

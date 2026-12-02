@@ -494,7 +494,7 @@ class MiMoV2FlashAttention(nn.Module):
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor | None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> torch.Tensor:
         """Run TE attention with native V dimensions, padding for legacy TE a2a CP.
 
@@ -573,7 +573,7 @@ class MiMoV2FlashAttention(nn.Module):
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         if self.backend.attn == "te":
             return self._forward_te(hidden_states, position_embeddings, attention_mask, **kwargs), None
@@ -666,7 +666,7 @@ class MiMoV2FlashBlock(nn.Module):
         attention_mask: torch.Tensor | None = None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         padding_mask: torch.Tensor | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> torch.Tensor:
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
@@ -897,7 +897,7 @@ class MiMoV2FlashModel(nn.Module):
         qkv_format: str | None = None,
         cp_size: int = 1,
         cp_rank: int = 0,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> torch.Tensor:
         """Run the text backbone in BSHD or genuine TE THD layout.
 
@@ -1296,7 +1296,7 @@ class MiMoV2FlashForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         video_grid_thw: torch.Tensor | None = None,
         logits_to_keep: Union[int, torch.Tensor] = 0,
         output_hidden_states: bool | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> CausalLMOutputWithPast | torch.Tensor:
         """Run the text or vision-language forward and project the kept positions to vocabulary logits.
 
@@ -1510,8 +1510,8 @@ class MiMoV2ForCausalLM(MiMoV2FlashForCausalLM):
     def from_pretrained(
         cls,
         pretrained_model_name_or_path: str,
-        *model_args: Any,  # noqa: ANN401
-        **kwargs: Any,  # noqa: ANN401
+        *model_args: Any,
+        **kwargs: Any,
     ) -> "MiMoV2ForCausalLM":
         """Resolve a MiMo-V2 config while checkpoint loading remains framework-owned."""
         config = MiMoV2Config.from_pretrained(pretrained_model_name_or_path)

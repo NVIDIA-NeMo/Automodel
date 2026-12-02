@@ -74,7 +74,7 @@ def _debug_vision_enabled() -> bool:
     return os.environ.get("NEMO_STEP3P7_DEBUG_VISION", "0").lower() in ("1", "true", "yes")
 
 
-def _debug_vision_log(message: str, *args: Any) -> None:  # noqa: ANN401
+def _debug_vision_log(message: str, *args: Any) -> None:
     logger.warning(message, *args)
     print(message % args, flush=True)
 
@@ -225,7 +225,7 @@ class Step3p7Model(nn.Module):
         patch_pixel_values: torch.Tensor | None = None,
         num_patches: torch.Tensor | list[int] | tuple[int, ...] | None = None,
         image_embeds: torch.Tensor | None = None,
-        **_: Any,  # noqa: ANN401
+        **_: Any,
     ) -> list[torch.Tensor] | torch.Tensor | None:
         if image_embeds is not None:
             return image_embeds.reshape(-1, image_embeds.shape[-1])
@@ -288,7 +288,7 @@ class Step3p7Model(nn.Module):
         patch_pixel_values: torch.Tensor | None = None,
         num_patches: torch.Tensor | list[int] | tuple[int, ...] | None = None,
         image_embeds: torch.Tensor | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> torch.Tensor:
         if inputs_embeds is None:
             if input_ids is None:
@@ -349,7 +349,7 @@ class Step3p7ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPSy
         config: Step3p7Config,
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ):
         return cls(config, moe_config=moe_config, backend=backend, **kwargs)
 
@@ -357,8 +357,8 @@ class Step3p7ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPSy
     def from_pretrained(
         cls,
         pretrained_model_name_or_path: str,
-        *model_args: Any,  # noqa: ANN401
-        **kwargs: Any,  # noqa: ANN401
+        *model_args: Any,
+        **kwargs: Any,
     ):
         config = Step3p7Config.from_pretrained(pretrained_model_name_or_path)
         return cls.from_config(config, *model_args, **kwargs)
@@ -559,7 +559,7 @@ class Step3p7ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPSy
         cache_position: torch.Tensor | None = None,
         logits_to_keep: Union[int, torch.Tensor] = 0,
         output_hidden_states: bool | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> torch.Tensor | Step3p7CausalLMOutput:
         """Run one microbatch with direct or explicitly staged patch-based media.
 

@@ -703,7 +703,7 @@ class KimiMLAAttention(nn.Module):
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
         packed_context: "KimiPackedContext | None" = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> torch.Tensor:
         """Run MLA full attention.
 
@@ -1346,7 +1346,7 @@ class KimiDeltaAttention(nn.Module):
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
         packed_context: "KimiPackedContext | None" = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> torch.Tensor:
         """Run KDA linear attention.
 
@@ -1853,7 +1853,7 @@ class KimiDecoderLayer(nn.Module):
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
         block_residual: torch.Tensor | None = None,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Run one Kimi decoder layer.
 
@@ -1906,7 +1906,7 @@ class KimiDecoderLayer(nn.Module):
         *,
         attention_mask: torch.Tensor | None,
         padding_mask: torch.Tensor | None,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run one decoder layer using K3's learned block-residual mixing.
 
@@ -2139,7 +2139,7 @@ class KimiK3TextModel(nn.Module):
         kimi_packed_doc_ids: torch.Tensor | None = None,
         kimi_packed_seq_start: int = 0,
         kimi_packed_cp_size: int = 1,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Run the Kimi Linear decoder.
 
@@ -2369,7 +2369,7 @@ class KimiK3ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         config: KimiK3TextConfig,
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> "KimiK3ForCausalLM":
         return cls(config, moe_config=moe_config, backend=backend, **kwargs)
 
@@ -2377,8 +2377,8 @@ class KimiK3ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
     def from_pretrained(
         cls,
         pretrained_model_name_or_path: str,
-        *model_args: Any,  # noqa: ANN401
-        **kwargs: Any,  # noqa: ANN401
+        *model_args: Any,
+        **kwargs: Any,
     ) -> "KimiK3ForCausalLM":
         config = KimiK3Config.from_pretrained(pretrained_model_name_or_path)
         return cls.from_config(config, *model_args, **kwargs)
@@ -2568,7 +2568,7 @@ class KimiK3ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         padding_mask: torch.Tensor | None = None,
         logits_to_keep: int | torch.Tensor = 0,
         output_hidden_states: bool | None = None,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> CausalLMOutputWithPast | torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Run Kimi Linear causal LM.
 

@@ -123,7 +123,7 @@ class Qwen3MoeAttention(nn.Module):
         *,
         freqs_cis: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> torch.Tensor:
         """Apply attention to batched or THD hidden states.
 
@@ -153,7 +153,7 @@ class Qwen3MoeAttention(nn.Module):
         *,
         freqs_cis: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> torch.Tensor:
         """Project hidden states and execute the explicitly selected attention backend.
 

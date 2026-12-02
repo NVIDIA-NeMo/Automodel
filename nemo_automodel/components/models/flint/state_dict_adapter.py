@@ -387,7 +387,7 @@ class FlintStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
         quantization: bool = False,
         *,
         for_checkpoint_load: bool = False,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> dict[str, torch.Tensor]:
         """Expose HF tensors, preserving resident precision and load aliases.
 
@@ -462,7 +462,7 @@ class FlintStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
         self,
         fqn: str,
         tensor: torch.Tensor,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> list[tuple[str, torch.Tensor]]:
         """Convert one global native weight using the shared expert machinery.
 
@@ -510,7 +510,7 @@ class FlintStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
         self,
         hf_state_dict: dict[str, torch.Tensor],
         device_mesh: DeviceMesh | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> dict[str, torch.Tensor]:
         """Validate and consume HF weights, joining only the owned expert rows.
 

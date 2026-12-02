@@ -548,7 +548,7 @@ class DeepseekV41StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapte
         state_dict: dict[str, torch.Tensor],
         exclude_key_regex: str | None = None,
         quantization: bool = False,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> dict[str, torch.Tensor]:
         """Export native tensors under the released checkpoint's key names.
 
@@ -726,7 +726,7 @@ class DeepseekV41DSparkStateDictAdapter(MoESplitExpertsStateDictMixin, StateDict
         self,
         hf_state_dict: dict[str, torch.Tensor],
         device_mesh: DeviceMesh | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> dict[str, torch.Tensor]:
         """Convert released draft tensors to native grouped storage.
 
@@ -792,7 +792,7 @@ class DeepseekV41DSparkStateDictAdapter(MoESplitExpertsStateDictMixin, StateDict
         state_dict: dict[str, torch.Tensor],
         exclude_key_regex: str | None = None,
         quantization: bool = False,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> dict[str, torch.Tensor]:
         """Export native draft tensors under released checkpoint names."""
         output: dict[str, torch.Tensor] = {}

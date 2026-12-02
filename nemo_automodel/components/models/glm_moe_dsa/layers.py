@@ -256,7 +256,7 @@ class GlmMoeDsaIndexer(nn.Module):
         q_resid: torch.Tensor,
         freqs_cis: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> torch.Tensor:
         """Compute top-k indices for sparse attention.
 
@@ -660,7 +660,7 @@ class GlmMoeDsaMLA(nn.Module):
         q_resid: torch.Tensor,
         freqs_cis: torch.Tensor,
         attention_mask: torch.Tensor | None,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> torch.Tensor:
         """Run the indexer, or replay its recorded selection during an activation-checkpoint recompute.
 
@@ -786,7 +786,7 @@ class GlmMoeDsaMLA(nn.Module):
         attention_mask: torch.Tensor | None = None,
         prev_topk_indices: torch.Tensor | None = None,
         return_topk_indices: bool = False,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Run MLA with (optionally shared) DSA sparse attention.
 

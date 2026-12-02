@@ -308,7 +308,7 @@ class DeepseekV41Processor(ProcessorMixin):
         super().__init__(tokenizer=tokenizer, chat_template=_LABEL_CHAT_TEMPLATE)
 
     @classmethod
-    def from_pretrained(cls, pretrained_model_name_or_path: str | Path, **kwargs: Any) -> DeepseekV41Processor:  # noqa: ANN401
+    def from_pretrained(cls, pretrained_model_name_or_path: str | Path, **kwargs: Any) -> DeepseekV41Processor:
         """Load the checkpoint's fast tokenizer and nested vision configuration."""
         loading = {
             key: kwargs[key]
@@ -319,7 +319,7 @@ class DeepseekV41Processor(ProcessorMixin):
         config = DeepseekV41Config.from_pretrained(pretrained_model_name_or_path, **loading)
         return cls(tokenizer=tokenizer, config=config)
 
-    def save_pretrained(self, save_directory: str | Path, **kwargs: Any) -> list[str]:  # noqa: ANN401
+    def save_pretrained(self, save_directory: str | Path, **kwargs: Any) -> list[str]:
         """Persist the model's image settings alongside the tokenizer and processor.
 
         Args:
@@ -343,7 +343,7 @@ class DeepseekV41Processor(ProcessorMixin):
         padding: bool | str = False,
         truncation: bool = False,
         max_length: int | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> BatchFeature:
         """Expand image placeholders and concatenate patches without pseudo token IDs.
 
@@ -478,7 +478,7 @@ class DeepseekV41Processor(ProcessorMixin):
         return_tensors: str | None = None,
         add_generation_prompt: bool = True,
         processor_kwargs: dict[str, Any] | None = None,  # noqa: ANN401
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> str | list[str] | list[list[int]] | torch.Tensor | BatchFeature:
         """Render standard chat-mode system/user/assistant messages and local images.
 

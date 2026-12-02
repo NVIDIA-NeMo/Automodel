@@ -370,7 +370,7 @@ def _download_model_weights(
     hf_config: PretrainedConfig,
     pretrained_model_name_or_path: str,
     process_group: torch.distributed.ProcessGroup | None = None,
-    **kwargs: Any,  # noqa: ANN401
+    **kwargs: Any,
 ) -> None:
     """Download weights at the config's resolved commit, retaining Hub options."""
     if not os.path.isdir(pretrained_model_name_or_path):

@@ -124,7 +124,7 @@ class KimiK3TextConfig(PretrainedConfig):
         activation_situ_beta: float | None = 4.0,
         activation_situ_linear_beta: float | None = 25.0,
         num_nextn_predict_layers: int = 0,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> None:
         if num_key_value_heads is None:
             num_key_value_heads = num_attention_heads
@@ -341,7 +341,7 @@ class KimiK3VisionConfig(PretrainedConfig):
         media_placeholder_token_id: int = 163605,
         pad_token_id: int = 0,
         text_hidden_size: int = 7168,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> None:
         checkpoint_attn = kwargs.pop("_attn_implementation", None)
         self.patch_size = patch_size
@@ -390,7 +390,7 @@ class KimiK3Config(PretrainedConfig):
         media_placeholder_token_id: int = 163605,
         pad_token_id: int = 0,
         architectures: list[str] | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> None:
         if text_config is None:
             text_config = KimiK3TextConfig()
@@ -439,7 +439,7 @@ class KimiK31Config(KimiK3Config):
         text_config: dict[str, Any] | KimiK3TextConfig | None = None,  # noqa: ANN401
         vision_config: dict[str, Any] | KimiK3VisionConfig | None = None,  # noqa: ANN401
         architectures: list[str] | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> None:
         if text_config is None:
             text_config = KimiK3TextConfig(dsa_config={})

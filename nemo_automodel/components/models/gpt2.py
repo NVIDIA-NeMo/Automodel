@@ -214,7 +214,7 @@ def build_gpt2_model(
     eos_token_id: int = 50256,  # kept for API backward-compat (unused)
     attn_implementation: str = "flash_attention_2",  # retained but ignored
     logits_dtype: torch.dtype | str | None = None,
-    **extra_cfg: Any,  # ignored to preserve call-sites that used to pass config tweaks  # noqa: ANN401
+    **extra_cfg: Any,  # ignored to preserve call-sites that used to pass config tweaks
 ) -> nn.Module:
     """Instantiate and return a *pure-PyTorch* GPT-2 language model.
 

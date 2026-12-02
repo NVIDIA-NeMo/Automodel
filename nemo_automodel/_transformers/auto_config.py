@@ -122,7 +122,7 @@ class NeMoAutoConfig(AutoConfig):
     def from_pretrained(
         cls,
         pretrained_model_name_or_path: str | os.PathLike,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> PretrainedConfig | tuple[PretrainedConfig, dict[str, Any]]:  # noqa: ANN401
         """Load a config without re-reading a concurrently updated Hub branch ref.
 
@@ -146,7 +146,7 @@ class NeMoAutoConfig(AutoConfig):
     def _load_config_with_layer_types_fix(
         cls,
         pretrained_model_name_or_path: str | os.PathLike,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> PretrainedConfig | tuple[PretrainedConfig, dict[str, Any]]:  # noqa: ANN401
         """Retry config construction after removing layer types beyond the decoder."""
         kwargs = kwargs.copy()
@@ -198,7 +198,7 @@ class NeMoAutoConfig(AutoConfig):
     def get_config_dict(
         cls,
         pretrained_model_name_or_path: str | os.PathLike,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> tuple[dict[str, Any], dict[str, Any]]:  # noqa: ANN401
         """Read the config dictionary for Automodel's custom-config registry.
 

@@ -174,7 +174,7 @@ class BagelConfig(PretrainedConfig):
         llm_config: Union[Dict[str, Any], Qwen2Config, None] = None,  # noqa: ANN401
         vit_config: Union[Dict[str, Any], SiglipVisionConfig, None] = None,  # noqa: ANN401
         vae_config: Union[Dict[str, Any], None] = None,  # noqa: ANN401
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> None:
         # Resolve aliases: if both are passed and conflict, prefer the AM name.
         if text_config is None and llm_config is not None:

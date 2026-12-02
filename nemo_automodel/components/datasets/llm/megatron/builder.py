@@ -599,7 +599,7 @@ class BlendedMegatronDatasetBuilder:
         cls: Union[Type[GPTDataset | BlendedDataset], Callable],
         is_built_on_rank: Callable,
         synchronize_ranks: bool,
-        *args: Any,  # noqa: ANN401
+        *args: Any,
     ) -> Union[GPTDataset | BlendedDataset, Iterable] | None:
         """Build the GPTDataset or BlendedDataset
 

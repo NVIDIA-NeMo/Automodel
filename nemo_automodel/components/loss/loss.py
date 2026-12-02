@@ -269,7 +269,7 @@ LOSS_CONFIG_REGISTRY: dict[str, type[LossConfig]] = {
 }
 
 
-def build_loss_config(loss: LossConfig | str | Callable[..., nn.Module], **loss_kwargs: Any) -> LossConfig:  # noqa: ANN401
+def build_loss_config(loss: LossConfig | str | Callable[..., nn.Module], **loss_kwargs: Any) -> LossConfig:
     """Normalize a loss ``loss`` target plus ``kwargs`` into a :class:`LossConfig`.
 
     The single normalization entry point shared by the recipe layer (which
@@ -319,7 +319,7 @@ def build_loss_config(loss: LossConfig | str | Callable[..., nn.Module], **loss_
     return LossFromFactoryConfig(factory=loss, kwargs=dict(loss_kwargs))
 
 
-def build_loss_module(loss: LossConfig | Callable[..., nn.Module], **loss_kwargs: Any) -> nn.Module:  # noqa: ANN401
+def build_loss_module(loss: LossConfig | Callable[..., nn.Module], **loss_kwargs: Any) -> nn.Module:
     """Build a loss function.
 
     Thin dispatcher: it normalizes ``loss`` to a :class:`LossConfig` via

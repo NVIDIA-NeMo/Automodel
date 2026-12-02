@@ -180,7 +180,7 @@ class KimiLinear48BStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdap
         state_dict: dict[str, torch.Tensor],
         exclude_key_regex: str | None = None,
         quantization: bool = False,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> dict[str, torch.Tensor]:
         """Convert Automodel native tensors to Kimi HF checkpoint keys."""
         previous_device_mesh = getattr(self, "_active_device_mesh", None)
@@ -227,7 +227,7 @@ class KimiLinear48BStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdap
         self,
         hf_state_dict: dict[str, torch.Tensor],
         device_mesh: DeviceMesh | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> dict[str, torch.Tensor]:
         """Convert Kimi HF checkpoint keys to Automodel native keys.
 

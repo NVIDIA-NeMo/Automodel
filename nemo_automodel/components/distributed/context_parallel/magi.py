@@ -412,7 +412,7 @@ def register_magi_attention() -> None:  # pragma: no cover - requires GPU + magi
         dropout: float = 0.0,
         scaling: float | None = None,
         is_causal: bool | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ):
         cp_group = getattr(module, "cp_group", None)
         if cp_group is None:

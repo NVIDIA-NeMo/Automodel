@@ -328,7 +328,7 @@ class Qwen3NextAttention(nn.Module):
         *,
         freqs_cis: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> torch.Tensor:
         if len(x.shape) == 2:
             qkv_format = "thd"

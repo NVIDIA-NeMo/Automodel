@@ -405,7 +405,7 @@ class InklingAttention(nn.Module):
         attention_mask: torch.Tensor,
         conv_mask: torch.Tensor | None = None,
         past_key_values: InklingDynamicCache | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Apply self-attention.
 
@@ -534,7 +534,7 @@ class InklingDecoderLayer(nn.Module):
         attention_mask: torch.Tensor,
         conv_mask: torch.Tensor | None = None,
         past_key_values: InklingDynamicCache | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> torch.Tensor:
         """Apply attention and feed-forward residual blocks.
 
@@ -625,7 +625,7 @@ class InklingTextModel(nn.Module):
         past_key_values: InklingDynamicCache | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         use_cache: bool | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> BaseModelOutputWithPast:
         """Run the text backbone.
 

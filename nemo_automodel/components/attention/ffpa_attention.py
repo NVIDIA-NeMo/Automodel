@@ -431,7 +431,7 @@ def ffpa_mask(
     mask_function: Callable | None = None,
     attention_mask: torch.Tensor | None = None,
     dtype: torch.dtype = torch.float32,
-    **kwargs: Any,  # noqa: ANN401
+    **kwargs: Any,
 ) -> "torch.Tensor | BlockMask | None":
     """Build the attention mask used by the registered FFPA backend.
 
@@ -504,7 +504,7 @@ def ffpa_attention_forward(
     dropout: float | int = 0.0,
     scaling: float | None = None,
     softcap: float | None = None,
-    **kwargs: Any,  # noqa: ANN401
+    **kwargs: Any,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Route the Hugging Face attention interface through FFPA or an eligible fallback.
 

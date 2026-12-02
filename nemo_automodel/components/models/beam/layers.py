@@ -283,7 +283,7 @@ class BeamAttention(nn.Module):
         rope_tables: tuple[torch.Tensor, torch.Tensor] | None = None,
         position_ids: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> torch.Tensor:
         """Apply gated attention with HF-compatible RoPE or NoPE query scaling.
 
@@ -596,7 +596,7 @@ class Block(nn.Module):
         position_ids: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> torch.Tensor:
         # Under FSDP2 the block's unit does not cast its inputs (the fp32 RoPE tensors must stay fp32), so the
         # hidden state is cast here to the unit's compute dtype, recorded by ``beam_fully_shard_unit``: the resolved

@@ -613,7 +613,7 @@ class DeepseekV41ForCausalLM(DeepseekV41PipelineMixin, HFCheckpointingMixin, Pre
         supports_cp_vision_frame_sharding: bool = True
 
     @classmethod
-    def from_config(cls, config: DeepseekV41Config, **kwargs: Any) -> DeepseekV41ForCausalLM:  # noqa: ANN401
+    def from_config(cls, config: DeepseekV41Config, **kwargs: Any) -> DeepseekV41ForCausalLM:
         """Construct using the NeMo registry's configuration entry point."""
         return cls(config, **kwargs)
 

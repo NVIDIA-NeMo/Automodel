@@ -354,7 +354,7 @@ class KimiMLAAttention(nn.Module):
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
         packed_context: "KimiPackedContext | None" = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> torch.Tensor:
         """Run MLA full attention.
 
@@ -627,7 +627,7 @@ class KimiDeltaAttention(nn.Module):
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
         packed_context: "KimiPackedContext | None" = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> torch.Tensor:
         """Run KDA linear attention.
 
@@ -860,7 +860,7 @@ class KimiDecoderLayer(nn.Module):
         *,
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> torch.Tensor:
         """Run one Kimi decoder layer.
 
@@ -1099,7 +1099,7 @@ class KimiLinear48BModel(nn.Module):
         padding_mask: torch.Tensor | None = None,
         cache_position: torch.Tensor | None = None,
         kimi_packed_context: KimiPackedContext | None = None,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> torch.Tensor:
         """Run the Kimi Linear decoder.
 
@@ -1252,7 +1252,7 @@ class KimiLinear48BForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin
         config: KimiLinear48BConfig,
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> "KimiLinear48BForCausalLM":
         return cls(config, moe_config=moe_config, backend=backend, **kwargs)
 
@@ -1260,8 +1260,8 @@ class KimiLinear48BForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin
     def from_pretrained(
         cls,
         pretrained_model_name_or_path: str,
-        *model_args: Any,  # noqa: ANN401
-        **kwargs: Any,  # noqa: ANN401
+        *model_args: Any,
+        **kwargs: Any,
     ) -> "KimiLinear48BForCausalLM":
         config = KimiLinear48BConfig.from_pretrained(pretrained_model_name_or_path)
         return cls.from_config(config, *model_args, **kwargs)
@@ -1315,7 +1315,7 @@ class KimiLinear48BForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin
         padding_mask: torch.Tensor | None = None,
         logits_to_keep: int | torch.Tensor = 0,
         output_hidden_states: bool | None = None,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> CausalLMOutputWithPast:
         """Run Kimi Linear causal LM.
 

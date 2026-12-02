@@ -41,7 +41,7 @@ class Mistral3RerankerStateDictAdapter(StateDictAdapter):
         """Map the current head name to the name used by older training checkpoints."""
         return {"language_model.score.weight": "score.weight"}
 
-    def to_hf(self, state_dict: dict[str, torch.Tensor], **kwargs: Any) -> dict[str, torch.Tensor]:  # noqa: ANN401
+    def to_hf(self, state_dict: dict[str, torch.Tensor], **kwargs: Any) -> dict[str, torch.Tensor]:
         """Rename the native scoring head without changing tensor values.
 
         Args:
@@ -57,7 +57,7 @@ class Mistral3RerankerStateDictAdapter(StateDictAdapter):
         self,
         hf_state_dict: dict[str, torch.Tensor],
         device_mesh: "DeviceMesh | None" = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> dict[str, torch.Tensor]:
         """Restore the native head name, accepting legacy score.weight checkpoints too.
 
@@ -94,7 +94,7 @@ class Mistral3RerankerStateDictAdapter(StateDictAdapter):
         self,
         fqn: str,
         tensor: torch.Tensor,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> list[tuple[str, torch.Tensor]]:
         """Rename one parameter without gathering or copying it.
 

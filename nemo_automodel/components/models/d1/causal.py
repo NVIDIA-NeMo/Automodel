@@ -142,7 +142,7 @@ class D1CausalAttention(Lfm2Attention):
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor | None,
         past_key_values: Cache | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Run standard GQA after the checkpoint's float32 half-split rotation.
 

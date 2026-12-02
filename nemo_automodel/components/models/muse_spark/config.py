@@ -96,7 +96,7 @@ class MuseSpark1xOmniConfig(PretrainedConfig):
         pad_token_id: int | None = None,
         bos_token_id: int = 200000,
         eos_token_id: int = 200001,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> None:
         if global_attn_cfg is None:
             global_attn_cfg = [2048, 2048, 2048, 0]

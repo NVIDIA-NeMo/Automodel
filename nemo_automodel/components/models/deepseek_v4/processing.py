@@ -251,7 +251,7 @@ class DeepseekV4VisionProcessor(ProcessorMixin):
         tokenizer: Any,  # noqa: ANN401
         config: DeepseekV4Config,
         chat_template: str | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> None:
         self.config = config
         if getattr(tokenizer, "chat_template", None) is None:
@@ -259,7 +259,7 @@ class DeepseekV4VisionProcessor(ProcessorMixin):
         super().__init__(tokenizer=tokenizer, chat_template=chat_template, **kwargs)
 
     @classmethod
-    def from_pretrained(cls, pretrained_model_name_or_path: str, **kwargs: Any) -> "DeepseekV4VisionProcessor":  # noqa: ANN401
+    def from_pretrained(cls, pretrained_model_name_or_path: str, **kwargs: Any) -> "DeepseekV4VisionProcessor":
         """Load the tokenizer and vision settings from one checkpoint."""
         tokenizer_kwargs = {
             key: kwargs[key]
@@ -347,7 +347,7 @@ class DeepseekV4VisionProcessor(ProcessorMixin):
         return_dict: bool = False,
         return_tensors: str | None = None,
         processor_kwargs: dict[str, Any] | None = None,  # noqa: ANN401
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> Any:  # noqa: ANN401
         """Render or tokenize one conversation or a batch of conversations."""
         del kwargs
@@ -373,7 +373,7 @@ class DeepseekV4VisionProcessor(ProcessorMixin):
         text: str | list[str],
         images: Any = None,  # noqa: ANN401
         return_tensors: str | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> BatchFeature:
         """Tokenize text and expand each image placeholder into pseudo IDs.
 
@@ -474,11 +474,11 @@ class DeepseekV4VisionProcessor(ProcessorMixin):
             data["image_grid_hws"] = torch.tensor(all_grids, dtype=torch.long)
         return BatchFeature(data=data, tensor_type=return_tensors)
 
-    def batch_decode(self, *args: Any, **kwargs: Any) -> list[str]:  # noqa: ANN401
+    def batch_decode(self, *args: Any, **kwargs: Any) -> list[str]:
         """Forward batched decoding to the underlying tokenizer."""
         return self.tokenizer.batch_decode(*args, **kwargs)
 
-    def decode(self, *args: Any, **kwargs: Any) -> str:  # noqa: ANN401
+    def decode(self, *args: Any, **kwargs: Any) -> str:
         """Forward decoding to the underlying tokenizer."""
         return self.tokenizer.decode(*args, **kwargs)
 

@@ -116,7 +116,7 @@ class Qwen3_5MoeCausalLMOutputWithPast(CausalLMOutputWithPast):
 class _Qwen3_5MoeAttention(Qwen3NextAttention):
     """Qwen3.5-MoE full attention with packed block-diagonal CP dispatch."""
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:  # noqa: ANN401
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._base_attn_func = self.attn_func
         self.attn_func = self._dispatch_attention
@@ -126,7 +126,7 @@ class _Qwen3_5MoeAttention(Qwen3NextAttention):
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> torch.Tensor:
         """Route preprocessed QKV through packed CP or the configured backend.
 
@@ -174,7 +174,7 @@ class Qwen3_5MoeBlock(Block):
         padding_mask: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
         packed_gdn_metadata: GatedDeltaPackedMetadata | None = None,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> torch.Tensor:
         """Run one Qwen3.5-MoE decoder block.
 
@@ -435,7 +435,7 @@ class Qwen3_5MoeMTPSublayer(Qwen3_5MoeBlock):
         position_ids: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> torch.Tensor:
         if self.has_fusion:
             if embed_input is None:
@@ -736,7 +736,7 @@ class Qwen3_5MoeTextModelBackend(nn.Module):
         padding_mask: torch.Tensor | None = None,
         past_key_values: Cache | None = None,
         use_cache: bool | None = None,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> Qwen3_5MoeModelOutputWithPast:
         """Decode text tokens with model-forward-owned packed GDN metadata.
 
@@ -917,7 +917,7 @@ class Qwen3_5MoeForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         config: Qwen3_5MoeTextConfig,
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ):
         return cls(config, moe_config=moe_config, backend=backend, **kwargs)
 
@@ -925,8 +925,8 @@ class Qwen3_5MoeForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
     def from_pretrained(
         cls,
         pretrained_model_name_or_path: str,
-        *model_args: Any,  # noqa: ANN401
-        **kwargs: Any,  # noqa: ANN401
+        *model_args: Any,
+        **kwargs: Any,
     ):
         if not _QWEN3_5_MOE_HF_AVAILABLE:
             raise UnavailableError("transformers.models.qwen3_5_moe is not available.")
@@ -1037,7 +1037,7 @@ class Qwen3_5MoeForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         output_hidden_states: bool | None = None,
         cache_position: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> Qwen3_5MoeCausalLMOutputWithPast:
         """Run the text-only causal LM forward pass.
 
@@ -1661,7 +1661,7 @@ class Qwen3_5MoeForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5MoeForCo
         mtp_per_depth_valid_masks: tuple[torch.BoolTensor, ...] | None = None,
         logits_to_keep: Union[int, torch.Tensor] = 0,
         output_hidden_states: bool | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ):
         """Run Qwen3.5-MoE VLM generation with model-owned CP embedding.
 

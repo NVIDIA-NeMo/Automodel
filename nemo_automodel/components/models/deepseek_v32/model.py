@@ -266,7 +266,7 @@ class DeepseekV32ForCausalLM(DeepseekV3ForCausalLM):
         padding_mask: torch.Tensor | None = None,
         logits_to_keep: Union[int, torch.Tensor] = 0,
         output_hidden_states: bool | None = None,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> CausalLMOutputWithPast:
         """Run the decoder and project the kept positions to vocabulary logits.
 

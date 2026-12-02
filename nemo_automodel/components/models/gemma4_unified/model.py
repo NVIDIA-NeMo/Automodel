@@ -121,7 +121,7 @@ class Gemma4UnifiedForConditionalGeneration(
         use_cache: bool | None = None,
         logits_to_keep: int | torch.Tensor = 0,
         mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> Gemma4UnifiedCausalLMOutputWithPast:
         """Hugging Face's forward, or the context-parallel forward once CP is set up.
 

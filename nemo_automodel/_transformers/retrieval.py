@@ -295,7 +295,7 @@ def _load_from_extracted_state(
     backbone_class: type[PreTrainedModel],
     config: PretrainedConfig,
     extracted_model: PreTrainedModel,
-    **hf_kwargs: Any,  # noqa: ANN401
+    **hf_kwargs: Any,
 ) -> PreTrainedModel:
     """Load a target backbone from an extracted model's in-memory state dict."""
     # Preserve model-owned loading behavior for in-memory checkpoints as well.
@@ -316,7 +316,7 @@ def _build_backbone_from_extracted_submodel(
     temperature: float | None,
     *,
     model_name_or_path: str | None = None,
-    **hf_kwargs: Any,  # noqa: ANN401
+    **hf_kwargs: Any,
 ) -> PreTrainedModel:
     """Build a task-specific retrieval backbone from an extracted text submodel."""
     text_config = extracted_model.config
@@ -439,7 +439,7 @@ def build_encoder_backbone(
     is_causal: bool | None = None,
     *,
     model_args: tuple[Any, ...] = (),  # noqa: ANN401
-    **hf_kwargs: Any,  # noqa: ANN401
+    **hf_kwargs: Any,
 ) -> PreTrainedModel:
     """Build an encoder backbone from a pretrained checkpoint.
 
@@ -777,7 +777,7 @@ class BiEncoderModel(nn.Module):
         detach_distributed_inbatch_negatives: bool = True,
         trust_remote_code: bool = False,
         is_causal: bool | None = None,
-        **hf_kwargs: Any,  # noqa: ANN401
+        **hf_kwargs: Any,
     ) -> "BiEncoderModel":
         """Build bi-encoder model from a pretrained backbone."""
         effective_task = cls._TASK if cls._TASK is not None else task
@@ -939,7 +939,7 @@ class BiEncoderModel(nn.Module):
         export_config.pooling = self.pooling
         return export_config
 
-    def save_pretrained(self, save_directory: str, **kwargs: Any) -> None:  # noqa: ANN401
+    def save_pretrained(self, save_directory: str, **kwargs: Any) -> None:
         save_encoder_pretrained(self, save_directory, **kwargs)
 
     def encode(self, input_dict: Mapping[str, Any] | None) -> torch.Tensor | None:  # noqa: ANN401
@@ -986,7 +986,7 @@ class BiEncoderModel(nn.Module):
     def forward(
         self,
         input_dict: Mapping[str, Any] | None = None,  # noqa: ANN401
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> torch.Tensor | None:
         """Encode tokenized inputs while preserving PyTorch module hook semantics.
 
@@ -1046,7 +1046,7 @@ class CrossEncoderModel(nn.Module):
         *,
         model_args: tuple[Any, ...] = (),  # noqa: ANN401
         is_causal: bool | None = None,
-        **hf_kwargs: Any,  # noqa: ANN401
+        **hf_kwargs: Any,
     ) -> "CrossEncoderModel":
         """Build a cross-encoder while preserving saved or native attention by default.
 
@@ -1071,13 +1071,13 @@ class CrossEncoderModel(nn.Module):
         )
         return cls(model=backbone, is_causal=is_causal)
 
-    def save_pretrained(self, save_directory: str, **kwargs: Any) -> None:  # noqa: ANN401
+    def save_pretrained(self, save_directory: str, **kwargs: Any) -> None:
         save_encoder_pretrained(self, save_directory, **kwargs)
 
     def forward(
         self,
         input_dict: Mapping[str, Any] | None = None,  # noqa: ANN401
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> ModelOutput | tuple[torch.Tensor, ...]:
         """Score tokenized query-document pairs with the wrapped backbone.
 

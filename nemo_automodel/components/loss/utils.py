@@ -169,7 +169,7 @@ def prepare_lm_weight(
     return loss_fn.materialize_lm_weight(_get_lm_head_weight(model), grad_reduce_group=grad_reduce_group)
 
 
-def calculate_loss(loss_fn: nn.Module, **kwargs: Any) -> torch.Tensor:  # noqa: ANN401
+def calculate_loss(loss_fn: nn.Module, **kwargs: Any) -> torch.Tensor:
     """Calculate a logits-based or linear-projection cross-entropy loss.
 
     Args:

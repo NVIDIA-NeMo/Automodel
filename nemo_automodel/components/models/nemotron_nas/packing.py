@@ -200,8 +200,8 @@ def _root_forward(
 def _causal_mask(
     self: nn.Module,
     attention_mask: torch.Tensor | _FlashBoundaries | None,
-    *args: Any,  # noqa: ANN401
-    **kwargs: Any,  # noqa: ANN401
+    *args: Any,
+    **kwargs: Any,
 ) -> Any:  # noqa: ANN401
     """Keep packed boundaries instead of building the release's causal mask.
 
@@ -221,12 +221,12 @@ def _causal_mask(
 
 def _attention_forward(
     self: nn.Module,
-    *args: Any,  # noqa: ANN401
+    *args: Any,
     cu_seq_lens_q: torch.Tensor | None = None,
     cu_seq_lens_k: torch.Tensor | None = None,
     max_length_q: int | None = None,
     max_length_k: int | None = None,
-    **kwargs: Any,  # noqa: ANN401
+    **kwargs: Any,
 ) -> Any:  # noqa: ANN401
     """Dispatch packed calls to varlen attention and others to the released forward.
 

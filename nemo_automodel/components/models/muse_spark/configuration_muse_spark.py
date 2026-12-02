@@ -35,7 +35,7 @@ class MuseSparkConfig(MuseSpark1xOmniConfig):
         image_token_id: int = 200092,
         video_token_id: int = 200091,
         audio_token_id: int = 200038,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> None:
         text = {
             "model_type": "muse_spark_text",
@@ -232,7 +232,7 @@ class MuseSparkConfig(MuseSpark1xOmniConfig):
     def from_dict(
         cls,
         config_dict: dict[str, Any],  # noqa: ANN401
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> MuseSparkConfig | tuple[MuseSparkConfig, dict[str, Any]]:  # noqa: ANN401
         """Apply prefix overrides before constructing the attention schedules."""
         # PretrainedConfig normally applies overrides after __init__. The layer

@@ -201,7 +201,7 @@ class Glm5NextTextModel(nn.Module):
         inputs_embeds: torch.Tensor | None = None,
         glm5_next_packed_context: Glm5NextPackedContext,
         padding_mask: torch.Tensor | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> torch.Tensor:
         """Decode local tokens, preserving residual streams between PP stages.
 
@@ -330,7 +330,7 @@ class Glm5NextForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPS
         config: Glm5NextConfig,
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> "Glm5NextForConditionalGeneration":
         """Construct from an already resolved native config."""
         return cls(config, moe_config=moe_config, backend=backend, **kwargs)
@@ -339,8 +339,8 @@ class Glm5NextForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPS
     def from_pretrained(
         cls,
         pretrained_model_name_or_path: str,
-        *model_args: Any,  # noqa: ANN401
-        **kwargs: Any,  # noqa: ANN401
+        *model_args: Any,
+        **kwargs: Any,
     ) -> "Glm5NextForConditionalGeneration":
         """Resolve the local config and generation settings; checkpoint loading is owned by AutoModel."""
         config = Glm5NextConfig.from_pretrained(pretrained_model_name_or_path)
@@ -512,7 +512,7 @@ class Glm5NextForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPS
         logits_to_keep: int | torch.Tensor = 0,
         output_hidden_states: bool | None = None,
         glm5_next_packed_context: Glm5NextPackedContext | Glm5NextPackedMetadata | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> Glm5NextCausalLMOutputWithPast | torch.Tensor:
         """Decode ids ``[B,S]`` or a PP activation ``[B,Slocal,hc_mult,H]``.
 

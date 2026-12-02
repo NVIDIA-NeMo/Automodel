@@ -249,7 +249,7 @@ class Inkling2TextConfig(PretrainedConfig):
         tie_word_embeddings: bool = False,
         quantization_config: Inkling2QuantizationConfig | Inkling2ReleasedQuantizationLabel | None = None,
         loop_config: Inkling2LoopConfig | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> None:
         # Hugging Face owns the open-ended serialized metadata at this boundary.
         kwargs["tie_word_embeddings"] = tie_word_embeddings
@@ -420,7 +420,7 @@ class Inkling2VisionConfig(PretrainedConfig):
         mlp_ratio: float = 4.0,
         posemb_grid_size: int = 32,
         layer_norm_eps: float = 1e-5,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
         if (
@@ -467,7 +467,7 @@ class Inkling2Config(PretrainedConfig):
         vision_config: Inkling2VisionConfig | dict[str, Any] | None = None,  # noqa: ANN401
         mtp_config: dict[str, Any] | None = None,  # noqa: ANN401
         quantization_config: Inkling2QuantizationConfig | Inkling2ReleasedQuantizationLabel | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> None:
         # Serialized dictionaries are accepted only at Hugging Face's config boundary.
         self.text_config = (
@@ -508,7 +508,7 @@ class Inkling2LegacyConfig(Inkling2Config):
 
     model_type = "inkling2_mm_model"
 
-    def __init__(self, **kwargs: Any) -> None:  # noqa: ANN401
+    def __init__(self, **kwargs: Any) -> None:
         # Transformers dataclass-wraps subclasses without an explicit initializer.
         # Delegate so nested text/vision dictionaries retain their typed conversion.
         super().__init__(**kwargs)
@@ -519,6 +519,6 @@ class Inkling2LoopConfiguration(Inkling2Config):
 
     model_type = "inkling2_loop"
 
-    def __init__(self, **kwargs: Any) -> None:  # noqa: ANN401
+    def __init__(self, **kwargs: Any) -> None:
         # Transformers dataclass-wraps subclasses without an explicit initializer.
         super().__init__(**kwargs)

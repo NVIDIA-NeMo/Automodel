@@ -406,7 +406,7 @@ class Gemma4MoEDecoderLayer(nn.Module):
         cache_position: torch.LongTensor | None = None,
         mm_token_type_ids: torch.Tensor | None = None,
         shared_kv_states: dict[str, tuple[torch.Tensor, torch.Tensor]] | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> torch.Tensor:
         # --- Attention ---
         residual = x
@@ -782,7 +782,7 @@ class Gemma4MoETextModelBackend(nn.Module):
         past_key_values=None,
         use_cache: bool | None = None,
         cp_enabled: bool = False,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> BaseModelOutputWithPast:
         if past_key_values is not None or use_cache:
             raise NotImplementedError("KV cache not supported for the Gemma4 MoE backend.")
@@ -1333,7 +1333,7 @@ class Gemma4ForConditionalGeneration(
         mm_token_type_ids: torch.Tensor | None = None,
         logits_to_keep: Union[int, torch.Tensor] = 0,
         output_hidden_states: bool | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ):
         """Run Gemma4, retaining native image policy for document-causal inputs.
 

@@ -93,7 +93,7 @@ class Qwen3VLMoeBlock(Block):
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> torch.Tensor:
         if freqs_cis is None and position_embeddings is not None:
             cos, sin = position_embeddings
@@ -383,7 +383,7 @@ class Qwen3VLMoeTextModelBackend(nn.Module):
         padding_mask: torch.Tensor | None = None,
         past_key_values: Cache | None = None,
         use_cache: bool | None = None,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> Qwen3VLMoeModelOutputWithPast:
         """Run the text decoder; packed (THD) input from the multimodal wrapper comes back batched.
 
@@ -630,7 +630,7 @@ class Qwen3VLMoeForConditionalGeneration(HFCheckpointingMixin, HFQwen3VLMoeForCo
         cache_position: torch.Tensor | None = None,
         logits_to_keep: int | torch.Tensor = 0,
         output_hidden_states: bool | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ):
         """Run text and media inputs while preserving their distinct leading axes.
 

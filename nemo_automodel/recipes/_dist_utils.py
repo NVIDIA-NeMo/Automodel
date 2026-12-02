@@ -330,7 +330,7 @@ def create_distributed_setup_from_config(
     ep_size: int | None = None,
     pipeline: dict | None = None,
     moe: dict | None = None,
-    **strategy_kwargs: Any,  # noqa: ANN401
+    **strategy_kwargs: Any,
 ) -> DistributedSetup:
     """Parse recipe distributed settings and create a distributed setup.
 

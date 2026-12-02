@@ -327,7 +327,7 @@ class MiniMaxM3CPSparseAttention(MiniMaxM3Attention):
         *,
         freqs_cis: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> torch.Tensor:
         cp_mesh = self._cp_mesh
         if cp_mesh is None or cp_mesh.size() <= 1 or self.indexer is None:
@@ -475,7 +475,7 @@ class MiniMaxM3CPSparseAttention(MiniMaxM3Attention):
             replay[0].record(block_sel)
         return block_sel
 
-    def _cp_forward(self, x: torch.Tensor, *, freqs_cis: torch.Tensor, **attn_kwargs: Any) -> torch.Tensor:  # noqa: ANN401
+    def _cp_forward(self, x: torch.Tensor, *, freqs_cis: torch.Tensor, **attn_kwargs: Any) -> torch.Tensor:
         if x.dim() != 3:
             raise NotImplementedError("MiniMax M3 CP sparse attention supports bshd (3-D) input only.")
         bsz, t_local, _ = x.shape

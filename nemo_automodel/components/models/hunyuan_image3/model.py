@@ -263,7 +263,7 @@ class HunyuanImage3ForCausalMM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin
         config: HunyuanImage3Config,
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> "HunyuanImage3ForCausalMM":
         return cls(config, moe_config, backend, **kwargs)
 
@@ -271,8 +271,8 @@ class HunyuanImage3ForCausalMM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin
     def from_pretrained(
         cls,
         pretrained_model_name_or_path: str,
-        *model_args: Any,  # noqa: ANN401
-        **kwargs: Any,  # noqa: ANN401
+        *model_args: Any,
+        **kwargs: Any,
     ) -> "HunyuanImage3ForCausalMM":
         config = HunyuanImage3Config.from_pretrained(pretrained_model_name_or_path)
         return cls.from_config(config, *model_args, **kwargs)
@@ -327,7 +327,7 @@ class HunyuanImage3ForCausalMM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin
         timestep: torch.Tensor,
         valid_lengths: torch.Tensor | None = None,
         return_dict: bool = False,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> tuple[torch.Tensor] | dict[str, torch.Tensor]:
         """Predict the flow velocity of the noisy latents.
 

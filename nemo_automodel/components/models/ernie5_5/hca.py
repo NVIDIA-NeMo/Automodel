@@ -276,7 +276,7 @@ class Ernie5_5HCAAttention(DeepseekV4Attention):
         rotary_compress: nn.Module | None = None,
         start_pos: int = 0,
         position_ids: torch.Tensor | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Run windowed attention over local and compressed keys, then mix heads and gate.
 

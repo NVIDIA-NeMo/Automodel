@@ -483,7 +483,7 @@ def build_chat_segments(
     add_generation_prompt: bool = True,
     thinking: bool = True,
     image_prompts: list[str] | None = None,
-    **kwargs: Any,  # noqa: ANN401
+    **kwargs: Any,
 ) -> list[EncodeSegment]:
     # Re-sort tool results by tool_call_id at the lowest layer so every caller
     # (processor or direct tokenizer) gets correctly ordered XTML. The helper is

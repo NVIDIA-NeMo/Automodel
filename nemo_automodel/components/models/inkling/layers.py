@@ -108,7 +108,7 @@ class _InklingShortConvolutionFP32(nn.Module):
         hidden_states: torch.Tensor,
         past_key_values: Any | None = None,  # noqa: ANN401
         conv_mask: torch.Tensor | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> torch.Tensor:
         """Apply the causal short convolution with a residual connection.
 
@@ -172,7 +172,7 @@ class InklingShortConvolution(nn.Module):
         hidden_states: torch.Tensor,
         past_key_values: Any | None = None,  # noqa: ANN401
         conv_mask: torch.Tensor | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> torch.Tensor:
         """Run the short convolution in fp32 and cast the result back.
 

@@ -222,7 +222,7 @@ class NemotronV3Model(nn.Module):
         inputs_embeds: torch.Tensor | None = None,
         past_key_values=None,
         cache_position: torch.LongTensor | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> torch.Tensor:
         """Forward pass through the model.  Supports BSHD ``[B, S, H]`` and THD ``[T, H]``.
 
@@ -780,7 +780,7 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
         return_dict: bool | None = None,
         compute_logits: bool = True,
         compute_mtp: bool = True,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> CausalLMOutputWithPast:
         """Forward pass with optional loss computation.
 

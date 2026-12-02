@@ -348,7 +348,7 @@ class Qwen3VLForConditionalGeneration(HFCheckpointingMixin, HFQwen3VLForConditio
         use_cache: bool | None = None,
         cache_position: torch.LongTensor | None = None,
         logits_to_keep: int | torch.Tensor = 0,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> tuple | Qwen3VLCausalLMOutputWithPast:
         """Run Qwen3-VL, including its model-owned multimodal and CP paths.
 

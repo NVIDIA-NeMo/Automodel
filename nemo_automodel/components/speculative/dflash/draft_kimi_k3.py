@@ -78,7 +78,7 @@ class KimiK3DFlashAttention(KimiMLAAttention):
         hidden_states: torch.Tensor,
         target_hidden: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> torch.Tensor:
         """Attend the draft block over ``[context | noise]``.
 
@@ -241,7 +241,7 @@ class KimiK3DFlashDraftModel(nn.Module):
         attention_mask: torch.Tensor | None = None,
         noise_embedding: torch.Tensor | None = None,
         target_hidden: torch.Tensor | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> torch.Tensor:
         """Predict the draft blocks' hidden states.
 

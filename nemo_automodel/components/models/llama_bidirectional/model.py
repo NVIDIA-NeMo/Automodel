@@ -55,7 +55,7 @@ class LlamaBidirectionalConfig(LlamaConfig):
         pooling: str = "avg",
         temperature: float = 1.0,
         is_causal: bool = False,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> None:
         """
         Initialize LlamaBidirectionalConfig.

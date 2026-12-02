@@ -118,7 +118,7 @@ class MuseSparkProcessor(ProcessorMixin):
         text: str | list[str] | None = None,
         videos: Any | None = None,  # noqa: ANN401
         audio: Any | None = None,  # noqa: ANN401
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> BatchFeature:
         """Tokenize prompts after expanding image/video/audio placeholders.
 
@@ -212,7 +212,7 @@ class MuseSparkProcessor(ProcessorMixin):
         return list(dict.fromkeys(names))
 
 
-def _load_chat_template(path_or_id: str, **kwargs: Any) -> str | None:  # noqa: ANN401
+def _load_chat_template(path_or_id: str, **kwargs: Any) -> str | None:
     """Load the checkpoint's nonstandard Muse chat-template filename."""
     filename = "muse_spark_1_2_oss.jinja"
     local = os.path.join(path_or_id, filename)
@@ -230,7 +230,7 @@ def _load_chat_template(path_or_id: str, **kwargs: Any) -> str | None:  # noqa: 
         return stream.read()
 
 
-def build_muse_spark_processor(pretrained_model_name_or_path: str, **kwargs: Any) -> MuseSparkProcessor:  # noqa: ANN401
+def build_muse_spark_processor(pretrained_model_name_or_path: str, **kwargs: Any) -> MuseSparkProcessor:
     """Build the native processor directly from a Muse Spark Open checkpoint."""
     load_keys = {"cache_dir", "force_download", "local_files_only", "revision", "subfolder", "token"}
     load_kwargs = {key: value for key, value in kwargs.items() if key in load_keys}

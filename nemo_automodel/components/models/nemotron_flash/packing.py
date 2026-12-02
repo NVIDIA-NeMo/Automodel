@@ -249,7 +249,7 @@ def _backbone_forward(
     attention_mask: torch.Tensor | _PackedInput | None = None,
     position_ids: torch.Tensor | None = None,
     inputs_embeds: torch.Tensor | None = None,
-    **kwargs: Any,  # noqa: ANN401
+    **kwargs: Any,
 ) -> Any:  # noqa: ANN401
     """Run the released backbone over prefixed documents when packing metadata is present.
 
@@ -312,7 +312,7 @@ def _mamba_forward(
     self: nn.Module,
     hidden_states: torch.Tensor,
     attention_mask: torch.Tensor | _PhysicalDocuments | None = None,
-    **kwargs: Any,  # noqa: ANN401
+    **kwargs: Any,
 ) -> Any:  # noqa: ANN401
     """Reset the Mamba2 convolution and scan state at packed document boundaries.
 
@@ -364,7 +364,7 @@ def _delta_forward(
     self: nn.Module,
     hidden_states: torch.Tensor,
     attention_mask: torch.Tensor | _PhysicalDocuments | None = None,
-    **kwargs: Any,  # noqa: ANN401
+    **kwargs: Any,
 ) -> Any:  # noqa: ANN401
     """Pass packed document boundaries to the released DeltaNet kernels.
 
@@ -389,9 +389,9 @@ def _delta_forward(
 
 def _short_convolution_forward(
     self: nn.Module,
-    *args: Any,  # noqa: ANN401
+    *args: Any,
     seq_idx: torch.Tensor | _PhysicalDocuments | None = None,
-    **kwargs: Any,  # noqa: ANN401
+    **kwargs: Any,
 ) -> Any:  # noqa: ANN401
     """Translate packed boundaries into the installed FLA short-convolution API.
 
@@ -423,7 +423,7 @@ def _attention_forward(
     value: torch.Tensor,
     attention_mask: torch.Tensor | _PhysicalDocuments | None,
     query_length: int,
-    **kwargs: Any,  # noqa: ANN401
+    **kwargs: Any,
 ) -> torch.Tensor:
     """Run released FlashAttention-2 inputs with variable-length document boundaries.
 

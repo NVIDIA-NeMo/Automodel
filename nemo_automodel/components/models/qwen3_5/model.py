@@ -357,7 +357,7 @@ class Qwen3_5DenseMTPSublayer(Qwen3_5DecoderLayer):
         position_ids: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
         past_key_values: Cache | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> torch.Tensor:
         if self.has_fusion:
             if embed_input is None:
@@ -467,7 +467,7 @@ def _dense_moe_config(config: Qwen3_5TextConfig, dtype: torch.dtype) -> MoEConfi
 class _Qwen3_5Attention(Qwen3NextAttention):
     """Qwen3.5 full attention with packed block-diagonal CP dispatch."""
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:  # noqa: ANN401
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._base_attn_func = self.attn_func
         self.attn_func = self._dispatch_attention
@@ -477,7 +477,7 @@ class _Qwen3_5Attention(Qwen3NextAttention):
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> torch.Tensor:
         """Route preprocessed QKV through packed CP or the configured backend.
 
@@ -546,7 +546,7 @@ class Qwen3_5DenseBlock(Block):
         padding_mask: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
         packed_gdn_metadata: GatedDeltaPackedMetadata | None = None,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> torch.Tensor:
         """Run one dense Qwen3.5 decoder block.
 
@@ -711,7 +711,7 @@ class Qwen3_5DenseTextBackbone(nn.Module):
         past_key_values: Cache | None = None,
         use_cache: bool | None = None,
         output_hidden_states: bool | None = None,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> BaseModelOutputWithPast:
         """Decode text tokens with model-forward-owned packed GDN metadata.
 
@@ -870,7 +870,7 @@ class Qwen3_5Model(HFQwen3_5Model):
         pixel_values: torch.Tensor,
         image_grid_thw: torch.Tensor | None = None,
         host_image_grid_thw: HostTensor | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> tuple | BaseModelOutputWithPooling:
         """Encode image patches, keeping SDPA segment lengths on the host.
 
@@ -1162,7 +1162,7 @@ class Qwen3_5ForCausalLM(HFCheckpointingMixin, nn.Module):
         cls,
         config: Qwen3_5TextConfig,
         backend: BackendConfig | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ):
         return cls(config, backend=backend, **kwargs)
 
@@ -1170,8 +1170,8 @@ class Qwen3_5ForCausalLM(HFCheckpointingMixin, nn.Module):
     def from_pretrained(
         cls,
         pretrained_model_name_or_path: str,
-        *model_args: Any,  # noqa: ANN401
-        **kwargs: Any,  # noqa: ANN401
+        *model_args: Any,
+        **kwargs: Any,
     ):
         config = Qwen3_5TextConfig.from_pretrained(pretrained_model_name_or_path)
         return cls.from_config(config, *model_args, **kwargs)
@@ -1240,7 +1240,7 @@ class Qwen3_5ForCausalLM(HFCheckpointingMixin, nn.Module):
         labels: torch.LongTensor | None = None,
         use_cache: bool | None = None,
         logits_to_keep: int | torch.Tensor = 0,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> Qwen3_5CausalLMOutputWithPast:
         """Compute causal-LM logits and optional multi-token prediction states.
 
@@ -1423,7 +1423,7 @@ class Qwen3_5ForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5ForConditio
         cls,
         config: Qwen3_5Config,
         backend: BackendConfig | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ):
         return cls(config, backend=backend, **kwargs)
 
@@ -1431,8 +1431,8 @@ class Qwen3_5ForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5ForConditio
     def from_pretrained(
         cls,
         pretrained_model_name_or_path: str,
-        *model_args: Any,  # noqa: ANN401
-        **kwargs: Any,  # noqa: ANN401
+        *model_args: Any,
+        **kwargs: Any,
     ):
         config = Qwen3_5Config.from_pretrained(pretrained_model_name_or_path)
         return cls.from_config(config, *model_args, **kwargs)
@@ -1884,7 +1884,7 @@ class Qwen3_5ForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5ForConditio
         mtp_per_depth_input_ids: tuple[torch.LongTensor, ...] | None = None,
         mtp_per_depth_position_ids: tuple[torch.LongTensor, ...] | None = None,
         mtp_per_depth_valid_masks: tuple[torch.BoolTensor, ...] | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> Qwen3_5CausalLMOutputWithPast:
         effective_use_cache = False if use_cache is None and self.training else use_cache
         kwargs = dict(kwargs)

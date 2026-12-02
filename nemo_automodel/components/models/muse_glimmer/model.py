@@ -261,7 +261,7 @@ class MuseGlimmerAttention(nn.Module):
         attention_mask: torch.Tensor | None = None,
         past_key_values: Cache | None = None,
         cache_position: torch.Tensor | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> torch.Tensor:
         is_thd = kwargs.get("qkv_format") == "thd"
         if is_thd and hidden_states.ndim != 2:
@@ -368,7 +368,7 @@ class MuseGlimmerDecoderLayer(GradientCheckpointingLayer):
         attention_mask: torch.Tensor | None = None,
         past_key_values: Cache | None = None,
         cache_position: torch.Tensor | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> torch.Tensor:
         residual = hidden_states
         attn_output = self.self_attn(
@@ -545,7 +545,7 @@ class MuseGlimmerModel(MuseGlimmerPreTrainedModel):
         pixel_values_videos: torch.Tensor | None = None,
         video_grid_thw: torch.Tensor | None = None,
         vision_mask: torch.Tensor | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> BaseModelOutputWithPast:
         """Run the decoder on padded or packed (THD) input; packed input comes back batched.
 
@@ -750,7 +750,7 @@ class MuseGlimmerForConditionalGeneration(HFCheckpointingMixin, MuseGlimmerPreTr
         backend: BackendConfig | None = None,
         *,
         logits_dtype: torch.dtype | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> "MuseGlimmerForConditionalGeneration":
         del kwargs
         return cls(config, backend=backend, logits_dtype=logits_dtype)
@@ -906,7 +906,7 @@ class MuseGlimmerForConditionalGeneration(HFCheckpointingMixin, MuseGlimmerPreTr
         video_grid_thw: torch.Tensor | None = None,
         vision_mask: torch.Tensor | None = None,
         logits_to_keep: int | torch.Tensor = 0,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> CausalLMOutputWithPast:
         """Run the vision-language decoder and project the kept positions to scaled vocabulary logits.
 

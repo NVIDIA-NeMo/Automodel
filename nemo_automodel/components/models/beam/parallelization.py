@@ -44,7 +44,7 @@ def beam_fully_shard_unit(
     module: nn.Module,
     *,
     mp_policy: MixedPrecisionPolicy | None = None,
-    **kwargs: Any,  # noqa: ANN401
+    **kwargs: Any,
 ) -> nn.Module:
     """Shard one FSDP unit without casting a Beam block's FP32 rotary inputs.
 
@@ -70,7 +70,7 @@ class BeamModelParallelizer(ModelParallelizer):
 
     _customizes_moe_fsdp = True
 
-    def _fully_shard_module(self, module: nn.Module, **kwargs: Any) -> nn.Module:  # noqa: ANN401
+    def _fully_shard_module(self, module: nn.Module, **kwargs: Any) -> nn.Module:
         """Apply ``beam_fully_shard_unit`` to every FSDP unit."""
         return beam_fully_shard_unit(module, **kwargs)
 
@@ -115,7 +115,7 @@ class _DenseBlockParallelizer(ModelParallelizer):
         self._unit_parallelizer = unit_parallelizer
         self._fp32_compute_module_names = fp32_compute_module_names
 
-    def _fully_shard_module(self, module: nn.Module, **kwargs: Any) -> nn.Module:  # noqa: ANN401
+    def _fully_shard_module(self, module: nn.Module, **kwargs: Any) -> nn.Module:
         """Shard a Beam block into dtype-uniform units; shard any other module as one Beam unit."""
         if not (self._fp32_compute_module_names and is_beam_block(module)):
             return self._unit_parallelizer._fully_shard_module(module, **kwargs)

@@ -330,7 +330,7 @@ class BagelForUnifiedMultimodal(HFCheckpointingMixin, nn.Module):
         *,
         stage: Union[int, str] = 1,
         strict: bool = False,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> "BagelForUnifiedMultimodal":
         """Load a BAGEL-7B-MoT checkpoint directory into this class.
 

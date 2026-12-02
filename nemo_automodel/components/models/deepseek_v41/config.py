@@ -131,7 +131,7 @@ class DeepseekV41TextConfig(PretrainedConfig):
         pad_token_id: int | None = 2,
         bos_token_id: int = 0,
         eos_token_id: int = 1,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> None:
         self.vocab_size = vocab_size
         self.hidden_size = hidden_size
@@ -384,7 +384,7 @@ class DeepseekV41VisionConfig(PretrainedConfig):
         max_image_tokens: int = 1024,
         min_pixels: int = 295936,
         max_wh_ratio: float | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
         self.num_hidden_layers = num_hidden_layers
@@ -442,7 +442,7 @@ class DeepseekV41Config(PretrainedConfig):
         eos_token_id: int = 1,
         tie_word_embeddings: bool = False,
         architectures: list[str] | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> None:
         if isinstance(text_config, dict):
             text_config = DeepseekV41TextConfig(**text_config)

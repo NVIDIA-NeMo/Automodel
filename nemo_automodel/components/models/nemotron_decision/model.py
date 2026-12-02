@@ -57,7 +57,7 @@ class NemotronForDecision(PreTrainedModel):
         supports_pp: bool = False
         supports_ep: bool = False
 
-    def __init__(self, config: Ministral3Config, *, logits_dtype: torch.dtype | None = None, **kwargs: Any) -> None:  # noqa: ANN401
+    def __init__(self, config: Ministral3Config, *, logits_dtype: torch.dtype | None = None, **kwargs: Any) -> None:
         """Build the encoder and head.
 
         Args:
@@ -103,7 +103,7 @@ class NemotronForDecision(PreTrainedModel):
         position_ids: torch.LongTensor | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         output_last_hidden_states_only: bool = False,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> BaseModelOutput | MaskedLMOutput:
         """Read the sequence bidirectionally.
 

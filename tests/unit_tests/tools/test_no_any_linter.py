@@ -49,10 +49,45 @@ def test_rejects_parameter_and_return_annotations():
         """
         from typing import Any
 
-        def f(x: Any, *args: Any, **kwargs: Any) -> Any:
+        def f(x: Any, /, y: Any = None, *, z: Any) -> Any:
             return x
         """
     ) == [4, 4, 4, 4]
+
+
+def test_allows_bare_any_on_star_args():
+    """Like Ruff's ``allow-star-arg-any``: forwarded arguments would need a TypedDict and Unpack per callee."""
+    source = """
+        import typing
+        from typing import Any
+
+        def f(*args: Any, **kwargs: typing.Any) -> None:
+            pass
+
+        async def g(*args: "Any", **kwargs: "typing.Any") -> None:
+            pass
+        """
+    assert _lint(source) == []
+
+
+def test_rejects_any_nested_in_star_args():
+    assert _lines(
+        """
+        from typing import Any
+
+        def f(*args: list[Any], **kwargs: Any | None) -> None:
+            pass
+
+        def g(**kwargs: "dict[str, Any]") -> None:
+            pass
+        """
+    ) == [4, 4, 7]
+
+
+def test_opt_out_on_exempt_star_args_is_unused():
+    assert _lint("from typing import Any\n\ndef f(*args: Any) -> None:  # noqa: ANN401\n    pass\n") == [
+        (3, UNUSED_MESSAGE)
+    ]
 
 
 def test_rejects_nested_any():

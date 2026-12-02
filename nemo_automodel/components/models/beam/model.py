@@ -162,7 +162,7 @@ class BeamModel(nn.Module):
         position_ids: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> torch.Tensor:
         """Run this pipeline stage with one shared FP32 RoPE-table pair per layer type.
 
@@ -270,13 +270,13 @@ class BeamForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         config: BeamConfig,
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> BeamForCausalLM:
         """Construct the native model from an HF BeamConfig and optional backend/MoE overrides."""
         return cls(config, moe_config, backend, **kwargs)
 
     @classmethod
-    def from_pretrained(cls, pretrained_model_name_or_path: str, *model_args: Any, **kwargs: Any) -> BeamForCausalLM:  # noqa: ANN401
+    def from_pretrained(cls, pretrained_model_name_or_path: str, *model_args: Any, **kwargs: Any) -> BeamForCausalLM:
         """Construct from the checkpoint's config; framework checkpoint loading supplies the weights."""
         from transformers import AutoConfig
 
@@ -338,7 +338,7 @@ class BeamForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         padding_mask: torch.Tensor | None = None,
         logits_to_keep: int | torch.Tensor = 0,
         output_hidden_states: bool | None = None,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> CausalLMOutputWithPast:
         """Return soft-capped logits or pipeline-stage hidden states.
 

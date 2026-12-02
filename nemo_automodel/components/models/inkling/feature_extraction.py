@@ -71,7 +71,7 @@ class InklingFeatureExtractor(SequenceFeatureExtractor):
         audio_token_duration_s: float = 0.05,
         window_size_multiplier: float = 2.0,
         n_fft: int | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> None:
         super().__init__(
             feature_size=feature_size,
@@ -142,7 +142,7 @@ class InklingFeatureExtractor(SequenceFeatureExtractor):
         return_attention_mask: bool | None = True,
         return_tensors: str | TensorType | None = None,
         device: str | torch.device = "cpu",
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> BatchFeature:
         """Extract log-mel features from one clip or a batch.
 

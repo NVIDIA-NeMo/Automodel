@@ -157,7 +157,7 @@ class Qwen3OmniMoeThinkerTextModel(
         # args for deepstack
         visual_pos_masks: torch.Tensor | None = None,
         deepstack_visual_embeds: list[torch.Tensor] | None = None,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> torch.Tensor:
         r"""Run the thinker text decoder; packed (THD) input comes back batched.
 
@@ -558,7 +558,7 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         video_second_per_grid: torch.Tensor | None = None,
         logits_to_keep: Union[int, torch.Tensor] = 0,
         output_hidden_states: bool | None = None,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> torch.Tensor | dict | CausalLMOutputWithPast:
         """Forward pass with multimodal fusion.
 

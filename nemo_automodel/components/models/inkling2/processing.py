@@ -104,7 +104,7 @@ class Inkling2Processor(ProcessorMixin):
         local_files_only: bool = False,
         token: str | bool | None = None,
         revision: str = "main",
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> "Inkling2Processor":
         """Load the released tokenizer and verify its image preprocessing contract."""
         path = Path(pretrained_model_name_or_path) / "image_preprocessing.json"
@@ -146,7 +146,7 @@ class Inkling2Processor(ProcessorMixin):
         return_assistant_tokens_mask: bool = False,
         processor_kwargs: dict[str, Any] | None = None,  # noqa: ANN401
         add_generation_prompt: bool = False,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> BatchFeature | torch.Tensor | str | list[str]:
         """Render image/text conversations through the released control-token grammar.
 

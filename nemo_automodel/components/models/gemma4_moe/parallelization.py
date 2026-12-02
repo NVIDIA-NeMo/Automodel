@@ -283,7 +283,7 @@ class Gemma4ModelParallelizer(ModelParallelizer):
         """Keep Gemma4's replay-safe shared attention inside the checkpoint region."""
         return bool(getattr(model, "kv_sharing_survives_checkpoint_replay", False))
 
-    def _apply(self, model: nn.Module, device_mesh: DeviceMesh, **kwargs: Any) -> nn.Module:  # noqa: ANN401
+    def _apply(self, model: nn.Module, device_mesh: DeviceMesh, **kwargs: Any) -> nn.Module:
         """Apply Gemma4 tensor parallelism."""
         tp_mesh_name = kwargs.get("tp_mesh_name", "tp")
         tp_mesh = device_mesh[tp_mesh_name]

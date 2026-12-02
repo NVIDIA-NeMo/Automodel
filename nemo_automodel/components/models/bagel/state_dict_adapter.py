@@ -211,7 +211,7 @@ class BagelStateDictAdapter(StateDictAdapter):
         *,
         stage: int | str | None = None,
         strict: bool = True,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> dict[str, "torch.Tensor"]:
         """Convert an HF-layout BAGEL state dict to the NeMo module-tree layout.
 
@@ -282,7 +282,7 @@ class BagelStateDictAdapter(StateDictAdapter):
     # ------------------------------------------------------------------
     # to_hf: NeMo module tree -> upstream BAGEL checkpoint layout.
     # ------------------------------------------------------------------
-    def to_hf(self, state_dict: dict[str, "torch.Tensor"], **kwargs: Any) -> dict[str, "torch.Tensor"]:  # noqa: ANN401
+    def to_hf(self, state_dict: dict[str, "torch.Tensor"], **kwargs: Any) -> dict[str, "torch.Tensor"]:
         """Convert a NeMo-layout state dict back to the HF BAGEL layout.
 
         The VAE is not part of this module tree and should be saved/loaded
@@ -306,7 +306,7 @@ class BagelStateDictAdapter(StateDictAdapter):
         self,
         fqn: str,
         tensor: "torch.Tensor",
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> list[tuple[str, "torch.Tensor"]]:
         """Return ``[(hf_fqn, tensor)]`` for a single NeMo tensor."""
         if "._extra_state" in fqn:

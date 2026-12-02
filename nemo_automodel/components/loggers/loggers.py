@@ -176,7 +176,7 @@ class WandbConfig:
     extra: dict[str, Any] = field(default_factory=dict)  # noqa: ANN401
 
     @classmethod
-    def from_kwargs(cls, **kwargs: Any) -> "WandbConfig":  # noqa: ANN401
+    def from_kwargs(cls, **kwargs: Any) -> "WandbConfig":
         """Build from a flat kwargs dict, routing unknown keys to ``extra``.
 
         Keys matching a named field are assigned directly; everything else
@@ -263,7 +263,7 @@ class TrackioConfig:
     extra: dict[str, Any] = field(default_factory=dict)  # noqa: ANN401
 
     @classmethod
-    def from_kwargs(cls, **kwargs: Any) -> "TrackioConfig":  # noqa: ANN401
+    def from_kwargs(cls, **kwargs: Any) -> "TrackioConfig":
         """Build from a flat kwargs dict, routing unknown keys to ``extra``."""
         known = {f.name for f in fields(cls) if f.name != "extra"}
         direct = {k: v for k, v in kwargs.items() if k in known}

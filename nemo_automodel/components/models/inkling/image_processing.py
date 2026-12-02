@@ -86,7 +86,7 @@ class InklingImageProcessor(TorchvisionBackend):
         do_center_crop: bool | None = None,
         crop_size: SizeDict | None = None,
         resample: PILImageResampling | int | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> None:
         """Validate model-specific image preprocessing settings."""
         del kwargs
@@ -138,7 +138,7 @@ class InklingImageProcessor(TorchvisionBackend):
         rescale_image_frac: float | None,
         rescale_image_max_upscaled_long_edge: int | None,
         return_tensors: str | TensorType | None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> BatchFeature:
         """Process normalized channels-first image tensors.
 

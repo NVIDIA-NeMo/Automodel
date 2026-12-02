@@ -98,7 +98,7 @@ class KimiK3ForConditionalGeneration(KimiK3ForCausalLM):
         config: KimiK3Config,
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> "KimiK3ForConditionalGeneration":
         return cls(config, moe_config=moe_config, backend=backend, **kwargs)
 
@@ -106,8 +106,8 @@ class KimiK3ForConditionalGeneration(KimiK3ForCausalLM):
     def from_pretrained(
         cls,
         pretrained_model_name_or_path: str,
-        *model_args: Any,  # noqa: ANN401
-        **kwargs: Any,  # noqa: ANN401
+        *model_args: Any,
+        **kwargs: Any,
     ) -> "KimiK3ForConditionalGeneration":
         config = KimiK3Config.from_pretrained(pretrained_model_name_or_path)
         return cls.from_config(config, *model_args, **kwargs)
@@ -331,7 +331,7 @@ class KimiK3ForConditionalGeneration(KimiK3ForCausalLM):
         output_hidden_states: bool | None = None,
         kimi_vlm_full_input: bool = False,
         kimi_vlm_token_order: torch.Tensor | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> CausalLMOutputWithPast | torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Run text-only or multimodal K3 inputs.
 
@@ -505,8 +505,8 @@ class KimiK31ForConditionalGeneration(KimiK3ForConditionalGeneration):
     def from_pretrained(
         cls,
         pretrained_model_name_or_path: str,
-        *model_args: Any,  # noqa: ANN401
-        **kwargs: Any,  # noqa: ANN401
+        *model_args: Any,
+        **kwargs: Any,
     ) -> "KimiK31ForConditionalGeneration":
         config = KimiK31Config.from_pretrained(pretrained_model_name_or_path)
         return cls.from_config(config, *model_args, **kwargs)

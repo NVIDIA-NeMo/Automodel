@@ -280,7 +280,7 @@ class InklingVisionModel(nn.Module):
             )
         self.final_norm = InklingRMSNorm(config.text_hidden_size, config.rms_norm_eps, dtype=model_dtype)
 
-    def forward(self, pixel_values: torch.Tensor, **kwargs: Any) -> BaseModelOutputWithPooling:  # noqa: ANN401
+    def forward(self, pixel_values: torch.Tensor, **kwargs: Any) -> BaseModelOutputWithPooling:
         """Encode preprocessed image/video patches.
 
         Args:
@@ -324,7 +324,7 @@ class InklingModel(nn.Module):
         """Return the text token-embedding module."""
         return self.language_model.get_input_embeddings()
 
-    def get_image_features(self, pixel_values: torch.Tensor, **kwargs: Any) -> BaseModelOutputWithPooling:  # noqa: ANN401
+    def get_image_features(self, pixel_values: torch.Tensor, **kwargs: Any) -> BaseModelOutputWithPooling:
         """Project image/video patches into text hidden space.
 
         Args:
@@ -399,7 +399,7 @@ class InklingModel(nn.Module):
         past_key_values: InklingDynamicCache | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         use_cache: bool | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> InklingModelOutputWithPast:
         """Merge multimodal features and run the text backbone.
 

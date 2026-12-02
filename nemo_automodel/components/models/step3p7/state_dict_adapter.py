@@ -130,7 +130,7 @@ class Step3p7StateDictAdapter(StateDictAdapter):
         self,
         hf_state_dict: dict[str, torch.Tensor],
         device_mesh: DeviceMesh | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> dict[str, torch.Tensor]:
         text_hf: dict[str, torch.Tensor] = {}
         native: dict[str, torch.Tensor] = {}
@@ -160,7 +160,7 @@ class Step3p7StateDictAdapter(StateDictAdapter):
         state_dict: dict[str, torch.Tensor],
         exclude_key_regex: str | None = None,
         quantization: bool = False,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> dict[str, torch.Tensor]:
         hf_state_dict: dict[str, torch.Tensor] = {}
         for key, tensor in state_dict.items():
@@ -178,7 +178,7 @@ class Step3p7StateDictAdapter(StateDictAdapter):
         self,
         fqn: str,
         tensor: torch.Tensor,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> list[tuple[str, torch.Tensor]]:
         exclude_key_regex = kwargs.get("exclude_key_regex")
         mtp_key = self._map_mtp_to_hf(fqn)

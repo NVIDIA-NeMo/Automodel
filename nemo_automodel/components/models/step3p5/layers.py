@@ -278,7 +278,7 @@ class Step3p5Attention(nn.Module):
         freqs_cis: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> torch.Tensor:
         if len(x.shape) == 2:
             qkv_format = "thd"

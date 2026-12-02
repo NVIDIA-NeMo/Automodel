@@ -54,7 +54,7 @@ ruff check --fix nemo_automodel/components/models/llama/
 | Restricted PyTorch load | B614 | Requires explicit `weights_only=True` for `torch.load` |
 | No module-namespace mutation | `tools/lint_no_globals.py` | Bans `globals()`, module-scope `vars()`, `sys.modules[__name__].__dict__` and `setattr(sys.modules[__name__], ...)`; only the PEP 562 cache `globals()[name] = ...` inside a module-level `__getattr__(name)` is exempt |
 | Ambiguous variable names | E741 | Error (e.g., `l`, `O`, `I`) |
-| No `typing.Any` | `tools/lint_no_any.py` | Rejects every reference to `typing.Any`/`typing_extensions.Any`, including nested (`dict[str, Any]`), quoted, alias, `cast` and type-comment uses; a line opts out with `# noqa: ANN401` |
+| No `typing.Any` | `tools/lint_no_any.py` | Rejects every reference to `typing.Any`/`typing_extensions.Any`, including nested (`dict[str, Any]`), quoted, alias, `cast` and type-comment uses, except a bare `*args: Any`/`**kwargs: Any`; a line opts out with `# noqa: ANN401` |
 
 Tests (`tests/`) are excluded from Ruff, Bandit, the module-namespace check
 and the `typing.Any` check. Docstring rules (`D`) are also relaxed in test files.
@@ -67,9 +67,10 @@ Required on all public API functions and methods.
 - Use `X | Y` instead of `Union[X, Y]`
 - Use built-in generics (`list`, `dict`, `tuple`) instead of `typing` equivalents
 - Do not use `typing.Any`. Write the contract as a concrete type, `Protocol`,
-  `TypedDict`, `TypeVar` or union. When a value is genuinely opaque, for example
-  arguments forwarded unchanged to an untyped third-party API, end that line with
-  `# noqa: ANN401`. The opt-out covers only its own physical line.
+  `TypedDict`, `TypeVar` or union. A bare `*args: Any`/`**kwargs: Any` is exempt.
+  When a value is genuinely opaque, for example an object owned by an untyped
+  third-party API, end that line with `# noqa: ANN401`. The opt-out covers only
+  its own physical line.
 
 ## Docstrings
 

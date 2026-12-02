@@ -432,7 +432,7 @@ class MiniMaxM3Indexer(nn.Module):
         *,
         freqs_cis: torch.Tensor,
         num_q_heads: int,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> torch.Tensor:
         """Map x[batch, sequence, hidden] and freqs_cis[batch, sequence, rotary] to a bool keep-mask
         [batch, num_q_heads, sequence, sequence]."""
@@ -557,7 +557,7 @@ class MiniMaxM3Attention(nn.Module):
         freqs_cis: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
         msa: MSAMicrobatch | None = None,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> torch.Tensor:
         """Map x[batch, sequence, hidden] and freqs_cis[batch, sequence, rotary] to output[batch, sequence, hidden].
 
@@ -655,7 +655,7 @@ class MiniMaxM3MSAAttention(MiniMaxM3Attention):
         freqs_cis: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
         msa: MSAMicrobatch,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> torch.Tensor:
         """Map x[batch, sequence, hidden] and freqs_cis[batch, sequence, rotary] to output[batch, sequence, hidden].
 
@@ -767,7 +767,7 @@ class Block(nn.Module):
         freqs_cis: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> torch.Tensor:
         if attention_mask is not None and padding_mask is None:
             # Derive a per-token [B, T] pad mask (True = pad) for the MoE router.

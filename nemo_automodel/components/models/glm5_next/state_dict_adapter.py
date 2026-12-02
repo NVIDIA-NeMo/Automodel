@@ -267,7 +267,7 @@ class Glm5NextStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
         self,
         hf_state_dict: dict[str, torch.Tensor],
         device_mesh: DeviceMesh | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> dict[str, torch.Tensor]:
         """Dequantize, route flat parameters, aggregate experts and move MTP layers under ``mtp.``.
 
@@ -304,7 +304,7 @@ class Glm5NextStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
         state_dict: dict[str, torch.Tensor],
         exclude_key_regex: str | None = None,
         quantization: bool = False,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> dict[str, torch.Tensor]:
         """Expand grouped experts and restore released checkpoint names."""
         output: dict[str, torch.Tensor] = {}

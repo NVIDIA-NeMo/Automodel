@@ -1953,7 +1953,7 @@ class _ExpertGroupedLinear(GroupedLinear):
     ranks, and the names TE uses resolve to them.
     """
 
-    def __init__(self, *args: Any, first_expert: int, **kwargs: Any) -> None:  # noqa: ANN401
+    def __init__(self, *args: Any, first_expert: int, **kwargs: Any) -> None:
         """
         Args:
             *args: ``GroupedLinear`` arguments.
@@ -1964,7 +1964,7 @@ class _ExpertGroupedLinear(GroupedLinear):
         self.first_expert = first_expert  # TE registers the parameters in its __init__.
         super().__init__(*args, **kwargs)
 
-    def register_parameter(self, name: str, param: nn.Parameter | None, **kwargs: Any) -> None:  # noqa: ANN401
+    def register_parameter(self, name: str, param: nn.Parameter | None, **kwargs: Any) -> None:
         super().register_parameter(_global_expert_name(name, self.first_expert), param, **kwargs)
 
     def __getattr__(self, name: str) -> torch.Tensor | nn.Module:

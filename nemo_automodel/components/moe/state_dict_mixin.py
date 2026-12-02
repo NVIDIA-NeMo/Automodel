@@ -761,7 +761,7 @@ class MoESplitExpertsStateDictMixin:
 
         return result
 
-    def _to_hf_w_split_experts(self, state_dict: dict[str, torch.Tensor], **kwargs: Any) -> dict[str, torch.Tensor]:  # noqa: ANN401
+    def _to_hf_w_split_experts(self, state_dict: dict[str, torch.Tensor], **kwargs: Any) -> dict[str, torch.Tensor]:
         """Convert DeepEP format to HuggingFace format.
 
         Handles ``gate_and_up_projs`` / ``down_projs`` -> individual expert

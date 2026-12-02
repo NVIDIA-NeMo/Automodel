@@ -69,7 +69,7 @@ class MiniMaxM3MTPBlock(nn.Module):
         freqs_cis: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> torch.Tensor:
         x = self.eh_proj(torch.cat([self.enorm(embed_input), self.hnorm(hidden_states)], dim=-1))
         x = self.transformer_layer(
@@ -100,7 +100,7 @@ class MiniMaxM3MTP(nn.Module):
         embed_fn,
         lm_head: nn.Module,
         freqs_cis: torch.Tensor,
-        **block_kwargs: Any,  # noqa: ANN401
+        **block_kwargs: Any,
     ) -> list[torch.Tensor]:
         """Return per-depth next-token-+k logits using the shared ``lm_head``."""
         per_depth_logits: list[torch.Tensor] = []

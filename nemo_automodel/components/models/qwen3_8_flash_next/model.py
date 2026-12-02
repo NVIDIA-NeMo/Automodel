@@ -267,7 +267,7 @@ class Qwen3_8_FlashNextTextModelBackend(nn.Module):
         use_cache: bool | None = None,
         output_hidden_states: bool | None = None,
         _qwen3_8_flash_next_cp_context: Qwen3_8_FlashNextCPContext | None = None,
-        **attn_kwargs: Any,  # noqa: ANN401
+        **attn_kwargs: Any,
     ) -> BaseModelOutputWithPast:
         """Run the HC decoder and final HC mixer.
 
@@ -471,7 +471,7 @@ class Qwen3_8_FlashNextModel(nn.Module):
         past_key_values: Cache | None = None,
         output_hidden_states: bool | None = None,
         _qwen3_8_flash_next_cp_context: Qwen3_8_FlashNextCPContext | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> BaseModelOutputWithPast:
         """Run the language-only Qwen3.8-Flash-Next decoder.
 
@@ -542,7 +542,7 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
         config: Qwen3_8_FlashNextConfig,
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> Qwen3_8_FlashNextForConditionalGeneration:
         """Construct from a parsed Qwen3.8-Flash-Next configuration."""
         return cls(config, moe_config=moe_config, backend=backend, **kwargs)
@@ -551,8 +551,8 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
     def from_pretrained(
         cls,
         pretrained_model_name_or_path: str,
-        *model_args: Any,  # noqa: ANN401
-        **kwargs: Any,  # noqa: ANN401
+        *model_args: Any,
+        **kwargs: Any,
     ) -> Qwen3_8_FlashNextForConditionalGeneration:
         """Construct architecture from a local/HF config before checkpoint load."""
         config = Qwen3_8_FlashNextConfig.from_pretrained(pretrained_model_name_or_path)
@@ -780,7 +780,7 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
         logits_to_keep: int | torch.Tensor = 0,
         output_hidden_states: bool | None = None,
         _qwen3_8_flash_next_cp_context: Qwen3_8_FlashNextCPContext | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> Qwen3_8_FlashNextCausalLMOutput:
         """Run language-only generation and project final HC-mixed states.
 

@@ -83,7 +83,7 @@ class KimiLinear48BConfig(PretrainedConfig):
         kda_unpad_inputs: bool = True,
         kda_use_fused_gate: bool = True,
         kda_use_qk_l2norm_in_kernel: bool = True,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> None:
         self.vocab_size = vocab_size
         self.hidden_size = hidden_size

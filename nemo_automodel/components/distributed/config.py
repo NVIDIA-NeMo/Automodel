@@ -494,7 +494,7 @@ _STRATEGY_MAP: Dict[str, _StrategyConfigClass] = {
 
 def _resolve_strategy_config(
     strategy: str | DistributedStrategyConfig,
-    **strategy_kwargs: Any,  # noqa: ANN401
+    **strategy_kwargs: Any,
 ) -> DistributedStrategyConfig:
     """Resolve a setup-level strategy name or config object."""
     if isinstance(strategy, (FSDP2Config, MegatronFSDPConfig, DDPConfig)):

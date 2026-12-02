@@ -65,7 +65,7 @@ def make_cv17_dataset(
     sampling_rate: int = 16000,
     audio_column: str = "audio",
     text_column: str = "transcription",
-    **load_kwargs: Any,  # noqa: ANN401
+    **load_kwargs: Any,
 ) -> Dataset:
     """Load and preprocess the CommonVoice 17 dataset for audio-to-text fine-tuning.
 
@@ -320,7 +320,7 @@ def make_hf_audio_asr_dataset(
     drop_empty_text: bool = True,
     min_audio_duration_seconds: float | None = None,
     max_audio_duration_seconds: float | None = None,
-    **load_kwargs: Any,  # noqa: ANN401
+    **load_kwargs: Any,
 ) -> Dataset:
     """Lazy HuggingFace audio→text dataset builder for Qwen-Omni ASR fine-tuning.
 

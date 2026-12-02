@@ -202,7 +202,7 @@ class MuseSparkImageProcessor(BaseImageProcessor):
         frame_factor: int = 2,
         image_mean: tuple[float, float, float] = (0.5, 0.5, 0.5),
         image_std: tuple[float, float, float] = (0.5, 0.5, 0.5),
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> None:
         """Store the checkpoint preprocessing contract."""
         super().__init__(**kwargs)
@@ -229,7 +229,7 @@ class MuseSparkImageProcessor(BaseImageProcessor):
         images: Any,  # noqa: ANN401
         *,
         return_tensors: str | None = None,
-        **kwargs: Any,  # noqa: ANN401
+        **kwargs: Any,
     ) -> BatchFeature:
         """Preprocess a flat image list into patch and grid tensors.
 
