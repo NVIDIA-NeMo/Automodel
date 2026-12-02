@@ -87,6 +87,78 @@ class TestQuackBackend:
             initializer(*args)
 
 
+@contextmanager
+def _fake_te_modules():
+    """Stand in for TE ``Linear`` and ``RMSNorm`` and record the ``device`` each constructor receives."""
+    devices: list[torch.device | str | None] = []
+
+    class Linear(nn.Module):
+        def __init__(self, in_features, out_features, bias, device, params_dtype):
+            super().__init__()
+            devices.append(device)
+
+    class RMSNorm(nn.Module):
+        def __init__(self, normalized_shape, eps, device, params_dtype):
+            super().__init__()
+            devices.append(device)
+
+    linear = types.ModuleType("transformer_engine.pytorch.module.linear")
+    linear.Linear = Linear
+    rmsnorm = types.ModuleType("transformer_engine.pytorch.module.rmsnorm")
+    rmsnorm.RMSNorm = RMSNorm
+    modules = {"transformer_engine.pytorch.module.linear": linear, "transformer_engine.pytorch.module.rmsnorm": rmsnorm}
+    with (
+        patch.dict("sys.modules", modules),
+        patch("nemo_automodel.components.models.common.utils._patch_te_modules"),
+    ):
+        yield devices
+
+
+class TestTEMetaDevice:
+    """TE modules built for the meta device keep their parameters there.
+
+    TE defers parameter initialization only for the string ``"meta"``; for ``None`` or ``torch.device("meta")``
+    it allocates and initializes the weights on CUDA, even inside ``torch.device("meta")``.
+    """
+
+    @pytest.mark.parametrize(
+        "build",
+        [
+            lambda device: initialize_linear_module("te", 8, 16, device=device),
+            lambda device: initialize_rms_norm_module("te", 8, device=device),
+        ],
+        ids=["linear", "rms_norm"],
+    )
+    def test_meta_construction_passes_te_the_meta_string(self, build):
+        with _fake_te_modules() as devices:
+            with torch.device("meta"):
+                build(None)
+            build(torch.device("meta"))
+            build(None)
+            build("cpu")
+
+        assert devices == ["meta", "meta", None, "cpu"]
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="Transformer Engine modules need CUDA")
+    def test_te_modules_built_on_meta_allocate_cuda_memory_only_when_materialized(self):
+        pytest.importorskip("transformer_engine.pytorch")
+        allocated = torch.cuda.memory_allocated()
+        with torch.device("meta"):
+            linear = initialize_linear_module("te", 256, 512)
+            norm = initialize_rms_norm_module("te", 256)
+
+        assert all(param.is_meta for module in (linear, norm) for param in module.parameters())
+        assert torch.cuda.memory_allocated() == allocated
+
+        for module in (linear, norm):
+            module.to_empty(device="cuda")
+            module.reset_parameters()
+        out = linear(norm(torch.randn(4, 256, device="cuda", dtype=torch.bfloat16)))
+
+        assert out.shape == (4, 512)
+        assert torch.isfinite(out).all()
+
+
 class TestIsOptimStep:
     def teardown_method(self):
         set_is_optim_step(False)

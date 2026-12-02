@@ -23,7 +23,6 @@ import importlib.metadata
 import json
 import math
 import os
-import socket
 import traceback
 from datetime import timedelta
 from pathlib import Path
@@ -224,12 +223,12 @@ def test_te_actual_learned_sink_forward_and_every_gradient(layer_index: int, pad
     _record(f"te_attention_{layer_index}_padding_{padded}", metrics)
 
 
-def _parallel_worker(rank: int, port: int, cp: bool, evidence: str) -> None:
+def _parallel_worker(rank: int, rendezvous: str, cp: bool, evidence: str) -> None:
     """Compare a real two-rank native TE update against unsharded TE.
 
     Args:
         rank: Local CUDA/NCCL rank in a two-process job.
-        port: Free localhost rendezvous port.
+        rendezvous: FileStore path for the process group rendezvous.
         cp: Select CP2 ownership rather than DP2 replicated sequences.
         evidence: Rank-zero JSON output path; all ranks enter every collective.
     """
@@ -243,13 +242,13 @@ def _parallel_worker(rank: int, port: int, cp: bool, evidence: str) -> None:
     from nemo_automodel.components.distributed import DistributedSetup, FSDP2Config, ParallelismSizes
     from tests.functional_tests.models.flint.reference import full_native_tensors
 
-    os.environ.update(
-        MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), RANK=str(rank), WORLD_SIZE="2", LOCAL_RANK=str(rank)
-    )
+    os.environ.update(RANK=str(rank), WORLD_SIZE="2", LOCAL_RANK=str(rank))
     torch.cuda.set_device(rank)
     torch.manual_seed(74375)
     device = torch.device("cuda", rank)
-    dist.init_process_group("nccl", rank=rank, world_size=2, timeout=timedelta(minutes=8))
+    dist.init_process_group(
+        "nccl", init_method=f"file://{rendezvous}", rank=rank, world_size=2, timeout=timedelta(minutes=8)
+    )
     provenance = _provenance()
     try:
         config = te_config(dtype=torch.float32)
@@ -395,18 +394,18 @@ def _parallel_worker(rank: int, port: int, cp: bool, evidence: str) -> None:
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("cp", [False, True], ids=["fsdp2", "fsdp2_cp2"])
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA GPUs")
-def test_te_fsdp_protected_sink_and_cp_gradients(cp: bool) -> None:
+def test_te_fsdp_protected_sink_and_cp_gradients(tmp_path: Path, cp: bool) -> None:
     """Exercise actual TE saved-offset lifetime, FP32 residuals and one SGD update."""
-    import socket
-
     import torch.multiprocessing as mp
 
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
     directory = Path(os.environ.get("FLINT_BACKEND_EVIDENCE", "/tmp/flint-backends"))
     directory.mkdir(parents=True, exist_ok=True)
-    mp.spawn(_parallel_worker, args=(port, cp, str(directory / f"te_parallel_cp_{cp}.json")), nprocs=2, join=True)
+    mp.spawn(
+        _parallel_worker,
+        args=(str(tmp_path / "rendezvous"), cp, str(directory / f"te_parallel_cp_{cp}.json")),
+        nprocs=2,
+        join=True,
+    )
 
 
 def _reference_attention(
@@ -624,17 +623,19 @@ def _global_max(value: torch.Tensor) -> float:
     return float(value)
 
 
-def _worker(rank: int, port: int, directory: str) -> None:
+def _worker(rank: int, rendezvous: str, directory: str) -> None:
     """Compare replicated CP1 with actual CP2 attention on local [T/2,H] rows.
 
     Args:
         rank: CUDA/context rank in a two-rank process group.
-        port: Task-owned rendezvous port on localhost.
+        rendezvous: FileStore path for the process group rendezvous.
         directory: Evidence destination outside the checkpoint directory.
     """
-    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), RANK=str(rank), WORLD_SIZE="2")
+    os.environ.update(RANK=str(rank), WORLD_SIZE="2")
     torch.cuda.set_device(rank)
-    dist.init_process_group("nccl", timeout=datetime.timedelta(minutes=8))
+    dist.init_process_group(
+        "nccl", init_method=f"file://{rendezvous}", rank=rank, world_size=2, timeout=datetime.timedelta(minutes=8)
+    )
     destination = Path(directory) / f"te_long_document_cp_rank{rank}.json"
     result: dict[str, Any] = {"status": "running", "rank": rank, "scope": __doc__}
     try:
@@ -788,14 +789,11 @@ def _worker(rank: int, port: int, directory: str) -> None:
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA GPUs")
-def test_source_dimension_swa513_cp2_long_document_parity_and_isolation() -> None:
+def test_source_dimension_swa513_cp2_long_document_parity_and_isolation(tmp_path: Path) -> None:
     """Exercise real CP2 [T/2,2048] attention against replicated CP1 [T,2048]."""
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
     directory = Path(os.environ.get("FLINT_BACKEND_EVIDENCE", "/tmp/flint-long-document-cp"))
     directory.mkdir(parents=True, exist_ok=True)
-    mp.spawn(_worker, args=(port, str(directory)), nprocs=2, join=True)
+    mp.spawn(_worker, args=(str(tmp_path / "rendezvous"), str(directory)), nprocs=2, join=True)
 
 
 def _packed_batch(device: torch.device) -> dict[str, torch.Tensor | str]:
@@ -834,16 +832,16 @@ def _packed_batch(device: torch.device) -> dict[str, torch.Tensor | str]:
     }
 
 
-def _magi_worker(rank: int, port: int, evidence: str) -> None:
+def _magi_worker(rank: int, rendezvous: str, evidence: str) -> None:
     """Hold FP32 masters/BF16 compute fixed while changing only context degree."""
-    os.environ.update(
-        MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), RANK=str(rank), WORLD_SIZE="2", LOCAL_RANK=str(rank)
-    )
+    os.environ.update(RANK=str(rank), WORLD_SIZE="2", LOCAL_RANK=str(rank))
     os.environ["MAGI_ATTENTION_DSINK_ALL_REDUCE_OP"] = "none"
     torch.cuda.set_device(rank)
     torch.backends.cuda.matmul.allow_tf32 = False
     device = torch.device("cuda", rank)
-    dist.init_process_group("nccl", rank=rank, world_size=2, timeout=timedelta(minutes=10))
+    dist.init_process_group(
+        "nccl", init_method=f"file://{rendezvous}", rank=rank, world_size=2, timeout=timedelta(minutes=10)
+    )
     try:
         torch.manual_seed(94375)
         config = te_config(dtype=torch.float32)
@@ -972,9 +970,8 @@ def _magi_worker(rank: int, port: int, evidence: str) -> None:
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA GPUs")
 def test_actual_magi_context_parallel_learned_sink_training(tmp_path: Path) -> None:
     """Run the real optional distributed kernel; absence of Magi is an explicit failure."""
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
     _directory = Path(os.environ.get("FLINT_MAGI_EVIDENCE", str(tmp_path)))
     _directory.mkdir(parents=True, exist_ok=True)
-    mp.spawn(_magi_worker, args=(port, str(_directory / "magi_cp1_cp2.json")), nprocs=2, join=True)
+    mp.spawn(
+        _magi_worker, args=(str(tmp_path / "rendezvous"), str(_directory / "magi_cp1_cp2.json")), nprocs=2, join=True
+    )

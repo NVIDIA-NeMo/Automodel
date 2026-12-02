@@ -850,7 +850,8 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
             if self.pp.info.has_last_stage:
                 loss_buffer.append(torch.sum(torch.stack(student_losses)).detach().clone())
             else:
-                loss_buffer.append(torch.tensor(0.0, device=self.dist_env.device))
+                # Filled on the device; a host scalar would synchronize the stream after the schedule.
+                loss_buffer.append(torch.zeros((), device=self.dist_env.device))
 
     def _run_train_optim_step(self, batches, max_grad_norm: float | None = None):
         """Execute a single training step.

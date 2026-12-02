@@ -5029,3 +5029,39 @@ def test_no_osft_section_builds_no_config() -> None:
     recipe = TrainFinetuneRecipeForNextTokenPrediction.__new__(TrainFinetuneRecipeForNextTokenPrediction)
     recipe.cfg = ConfigNode({})
     assert recipe._build_osft_config() is None
+
+
+def test_non_last_pp_stage_buffers_a_zero_loss() -> None:
+    """A PP rank without the last stage buffers a 0-dim float32 zero on the recipe device after the schedule step.
+
+    On CUDA the zero must be made on the device: copying a host scalar synchronizes the stream. A CPU run cannot
+    see that; tests/functional_tests/distributed/pipelining/test_pp_step_host_syncs.py counts the syncs on GPUs.
+    """
+    stepped = []
+    recipe = object.__new__(TrainFinetuneRecipeForNextTokenPrediction)
+    recipe.dist_env = SimpleNamespace(device=torch.device("cpu"))
+    recipe.device_mesh = None
+    recipe.pp_enabled = True
+    recipe.pp = SimpleNamespace(
+        pp_batch_size=2,
+        pp_microbatch_size=1,
+        update_seq_len=lambda length: None,
+        info=SimpleNamespace(
+            has_first_stage=True,
+            has_last_stage=False,
+            schedule=SimpleNamespace(step=lambda input_ids, **kwargs: stepped.append(tuple(input_ids.shape))),
+        ),
+    )
+    recipe.tokenizer = None
+    recipe.te_quantization = None
+    recipe.domain_mixture = None
+    recipe.model_parts = [nn.Identity()]
+    recipe.loss_fn = MaskedCrossEntropy()
+    batch = {"input_ids": torch.ones(2, 4, dtype=torch.long), "labels": torch.ones(2, 4, dtype=torch.long)}
+    loss_buffer: list[torch.Tensor] = []
+
+    recipe._forward_backward_step(0, batch, loss_buffer=loss_buffer, num_label_tokens=8, num_batches=1)
+
+    assert stepped == [(2, 4)]
+    (loss,) = loss_buffer
+    assert loss.shape == () and loss.dtype == torch.float32 and loss.item() == 0.0
