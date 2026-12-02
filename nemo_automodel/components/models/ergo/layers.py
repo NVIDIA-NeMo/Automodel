@@ -64,6 +64,9 @@ FP32_OWNER_MODULE_NAMES: frozenset[str] = frozenset(
         "post_ffn_residual",
     }
 )
+# Registered names of the FP32 owners that keep an FSDP unit of their own instead of joining their block's group:
+# the token table, which grouped with the final norm would stay gathered for the whole forward.
+FP32_UNGROUPED_OWNER_NAMES: frozenset[str] = frozenset({"embed_tokens"})
 # Name of the parameter-free child that marks a module as an FP32 owner when FSDP is handed that module on its
 # own, without the registered name above.
 FP32_OWNER_MARKER = "fp32_owner"

@@ -102,7 +102,6 @@ def _worker(
                 ]
                 assert len(owners) >= 6
                 assert len({id(module._get_fsdp_state()._fsdp_param_group) for module in owners}) == 1
-            assert model.model.embed_tokens._get_fsdp_state() is not model.model.norm._get_fsdp_state()
         assert {canonical_parameter_fqn(n) for n, _ in model.named_parameters()} == set(
             dict(reference.named_parameters())
         )
@@ -148,6 +147,34 @@ def _worker(
             )
     finally:
         dist.destroy_process_group()
+
+
+def _frozen_token_table_worker(rank: int, rendezvous: str) -> None:
+    torch.set_num_threads(1)
+    prepare_spawned_worker()
+    dist.init_process_group(
+        "gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=2, timeout=timedelta(seconds=90)
+    )
+    try:
+        mesh = init_device_mesh("cpu", (1, 2, 1, 1), mesh_dim_names=("dp_replicate", "dp_shard", "cp", "tp"))
+        model = ErgoForCausalLM(tiny_config(compute_dtype="bfloat16"), backend=backend())
+        model.initialize_weights(torch.device("cpu"), torch.float32)
+        # A frozen table, as under LoRA, is not split off as an embedding unit, so it reaches the root unit
+        # together with the final norm.
+        model.model.embed_tokens.requires_grad_(False)
+        policy = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32, cast_forward_inputs=False)
+        model.parallelizer._apply(model, device_mesh=mesh, mp_policy=policy, enable_fsdp2_prefetch=False)
+        table = model.model.embed_tokens._get_fsdp_state()._fsdp_param_group
+        assert table is not None
+        assert table is not model.model.norm._get_fsdp_state()._fsdp_param_group
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.timeout(180)
+def test_frozen_token_table_keeps_its_own_fsdp_unit(tmp_path: Path) -> None:
+    """Grouped with the final norm, the token table would stay gathered for the whole forward."""
+    mp.spawn(_frozen_token_table_worker, args=(str(tmp_path / "rendezvous"),), nprocs=2, join=True)
 
 
 @pytest.mark.timeout(180)
