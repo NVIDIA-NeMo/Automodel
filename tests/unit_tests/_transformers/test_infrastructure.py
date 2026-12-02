@@ -27,6 +27,7 @@ from nemo_automodel._transformers.utils import _should_load_before_shard
 if TYPE_CHECKING:
     from nemo_automodel.components._peft.config import PeftConfig
     from nemo_automodel.components._peft.osft import OSFTConfig
+    from nemo_automodel.components.distributed import DDPConfig, FSDP2Config
 
 # Over the default 5s budget on purpose: this module spawns worker processes; every child re-imports torch from scratch.
 # Shrink the work or the process count before raising this further.
@@ -1453,7 +1454,10 @@ class _TinyOSFTTargetModel(torch.nn.Module):
 
 
 def _apply_single_rank(
-    model: torch.nn.Module, osft_config: "OSFTConfig", peft_config: "PeftConfig | None" = None
+    model: torch.nn.Module,
+    osft_config: "OSFTConfig",
+    peft_config: "PeftConfig | None" = None,
+    strategy_config: "DDPConfig | FSDP2Config | None" = None,
 ) -> torch.nn.Module:
     from nemo_automodel._transformers.infrastructure import apply_model_infrastructure
     from nemo_automodel.components.distributed import DDPConfig, MeshContext
@@ -1472,7 +1476,7 @@ def _apply_single_rank(
             is_meta_device=False,
             device=torch.device("cpu"),
             load_base_model=False,
-            model_wrapper=MeshContext(strategy_config=DDPConfig()),
+            model_wrapper=MeshContext(strategy_config=strategy_config or DDPConfig()),
             osft_config=osft_config,
             peft_config=peft_config,
         )
@@ -1495,6 +1499,23 @@ def test_apply_model_infrastructure_applies_osft_to_materialized_model() -> None
     keys = set(result._pre_shard_hf_state_dict_keys)
     assert {"q_proj.weight", "q_proj.bias", "lm_head.weight"} <= keys
     assert not any(".osft_" in key for key in keys)
+
+
+def test_apply_model_infrastructure_keeps_osft_factors_fp32_on_one_process() -> None:
+    """On one process, the final frozen-dtype cast keeps every OSFT factor in the fp32 master dtype.
+
+    FSDP2Config's default mixed-precision policy computes in bf16, so the cast at the end of
+    apply_model_infrastructure runs; without the OSFT keep_storage the factors would become bf16.
+    """
+    from nemo_automodel.components._peft.osft import OSFTConfig
+    from nemo_automodel.components.distributed import FSDP2Config
+
+    result = _apply_single_rank(
+        _TinyOSFTTargetModel(), osft_config=OSFTConfig(target_modules=["q_proj"]), strategy_config=FSDP2Config()
+    )
+
+    assert {p.dtype for p in result.q_proj.parameters()} == {torch.float32}
+    result(torch.randn(3, 8))
 
 
 def test_apply_model_infrastructure_rejects_unsupported_osft_before_surgery() -> None:
