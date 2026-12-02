@@ -870,6 +870,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                 ),
                 domain_mixture=self.cfg.get("domain_mixture", None),
                 is_training=is_training,
+                local_gpus=torch.cuda.device_count(),
             )
 
         self.dataloader = materialize_loader(dataloader_config)

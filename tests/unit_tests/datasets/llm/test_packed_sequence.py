@@ -674,6 +674,24 @@ class _FailingDataset(_FakeTokenizingDataset):
         return super().__getitem__(idx)
 
 
+class _ProcessRecordingDataset(_FakeTokenizingDataset):
+    """Records which process tokenized each row."""
+
+    def __getitem__(self, idx: int) -> dict:
+        row = super().__getitem__(idx)
+        row["input_ids"] = [os.getpid()] * len(row["input_ids"])
+        return row
+
+
+@pytest.mark.parametrize(("n", "in_this_process"), [(1000, True), (2500, False)], ids=["one-chunk", "three-chunks"])
+def test_tokenize_dataset_parallel_starts_no_more_workers_than_chunks(n, in_this_process):
+    """A dataset of a single 1,024-row chunk is tokenized here instead of forking a pool."""
+    rows = tokenize_dataset_parallel(_ProcessRecordingDataset(n), num_proc=8)
+
+    assert len(rows) == n
+    assert ({row["input_ids"][0] for row in rows} == {os.getpid()}) is in_this_process
+
+
 def test_tokenize_dataset_parallel_propagates_worker_errors():
     """A worker's exception reaches the caller instead of being dropped or hanging the pool."""
     with pytest.raises(RuntimeError, match="malformed sample 5"):

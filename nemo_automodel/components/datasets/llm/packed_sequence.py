@@ -122,6 +122,9 @@ def tokenize_dataset_parallel(dataset: "torch.utils.data.Dataset | Iterable[dict
     if num_proc > 1:
         n = len(dataset)
         bounds = [(start, min(start + _TOKENIZE_CHUNK_ROWS, n)) for start in range(0, n, _TOKENIZE_CHUNK_ROWS)]
+        # No more workers than chunks; a dataset of a single chunk is tokenized in this process.
+        num_proc = min(num_proc, len(bounds))
+    if num_proc > 1:
         context = multiprocessing.get_context("fork")
         pool = ProcessPoolExecutor(num_proc, mp_context=context, initializer=_init_tokenize_worker, initargs=(dataset,))
         try:

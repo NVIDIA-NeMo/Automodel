@@ -30,7 +30,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Sized
 from contextlib import AbstractContextManager, nullcontext
 from copy import copy
-from dataclasses import dataclass, field, fields, is_dataclass
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, Protocol, TypedDict, TypeVar, cast, runtime_checkable
 
@@ -242,12 +242,20 @@ class PackingConfig:
     max_packs: int | None = None
     prepacked: bool = False
     """Whether the dataset already contains packed samples and must not be repacked."""
-    num_proc: int = 1
-    """Number of processes used to pre-tokenize an indexable dataset before packing."""
+    num_proc: int | None = None
+    """Processes that tokenize an indexable dataset before packing; 1 tokenizes serially.
+
+    Unset, :meth:`DataloaderConfig.build` uses two per local GPU, and a direct :meth:`build` uses 1.
+    """
+
+    @property
+    def _num_proc(self) -> int:
+        """``num_proc``, with an unset value read as 1 (serial)."""
+        return 1 if self.num_proc is None else self.num_proc
 
     def _can_tokenize_in_parallel(self, dataset: object) -> bool:
         """Whether ``num_proc`` worker processes can tokenize ``dataset``: they index it, so it must be map-style."""
-        return self.num_proc > 1 and isinstance(dataset, Dataset) and not isinstance(dataset, IterableDataset)
+        return self._num_proc > 1 and isinstance(dataset, Dataset) and not isinstance(dataset, IterableDataset)
 
     def _pretokenize(self, dataset: object) -> object:
         """Materialize lazy tokenization in parallel when packing can consume the full dataset."""
@@ -255,9 +263,9 @@ class PackingConfig:
         if can_pretokenize:
             from nemo_automodel.components.datasets.llm.packed_sequence import tokenize_dataset_parallel
 
-            logger.info("Pre-tokenizing dataset with num_proc=%s before packing", self.num_proc)
-            return tokenize_dataset_parallel(dataset, num_proc=self.num_proc)
-        if self.num_proc > 1:
+            logger.info("Pre-tokenizing dataset with num_proc=%s before packing", self._num_proc)
+            return tokenize_dataset_parallel(dataset, num_proc=self._num_proc)
+        if self._num_proc > 1:
             logger.info(
                 "num_proc=%s set but skipping parallel pre-tokenization: it requires an indexable "
                 "map-style dataset and an unset max_packs; falling back to serial packing.",
@@ -353,11 +361,11 @@ class NeatPackingConfig(PackingConfig):
         logger.info(f"NEAT-packing dataset with size: {self.packed_sequence_size}")
         if hasattr(dataset, "shuffle"):
             dataset = dataset.shuffle(seed)
-        num_proc = self.num_proc if self._can_tokenize_in_parallel(dataset) else 1
-        if num_proc < self.num_proc:
+        num_proc = self._num_proc if self._can_tokenize_in_parallel(dataset) else 1
+        if num_proc < self._num_proc:
             logger.info(
                 "num_proc=%s set but the dataset is not an indexable map-style dataset; tokenizing it serially.",
-                self.num_proc,
+                self._num_proc,
             )
         elif num_proc > 1:
             logger.info("Tokenizing dataset with num_proc=%s before packing", num_proc)
@@ -801,6 +809,7 @@ class DataloaderConfig:
         attn_implementation: str | None = None,
         packing_contract: PackedSequenceContract = DEFAULT_PACKED_SEQUENCE_CONTRACT,
         ignore_index: int = -100,
+        local_gpus: int = 0,
     ) -> Iterable[object]:
         """Build the configured dataset, packing, sampler, collator, and stateful dataloader.
 
@@ -825,6 +834,8 @@ class DataloaderConfig:
                 the attention conversion; recipes provide it automatically.
             ignore_index: Stream-backend label exclusion value. Native collators retain
                 their own configured supervision policy and do not consume this value.
+            local_gpus: GPUs on this node. An unset ``packed_sequence.num_proc`` tokenizes with
+                two processes per GPU, or serially without GPUs.
 
         Returns:
             Stateful, data-parallel-aware dataloader.
@@ -871,7 +882,15 @@ class DataloaderConfig:
 
             collate_override = None
             if self.packing is not None and not self.packing.prepacked:
-                dataset, collate_override = self.packing.build(
+                packing = self.packing
+                if packing.num_proc is None:
+                    packing = replace(packing, num_proc=max(1, 2 * local_gpus))
+                    if packing.num_proc > 1:
+                        logger.info(
+                            "packed_sequence.num_proc unset: tokenizing with %d processes, 2 per local GPU",
+                            packing.num_proc,
+                        )
+                dataset, collate_override = packing.build(
                     dataset,
                     split=getattr(self.dataset_config, "split", None),
                     seed=self.seed,
