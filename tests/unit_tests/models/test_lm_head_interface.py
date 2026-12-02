@@ -33,6 +33,8 @@ from nemo_automodel._transformers.registry import _CUSTOM_CONFIG_REGISTRATIONS, 
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.hy_mt2.config import HyMT2Config
 
+pytestmark = pytest.mark.triton_autotune
+
 # Registered classes without a vocabulary head: embedding, decision and policy models.
 _NO_LM_HEAD = {
     "D1OmniModel",
