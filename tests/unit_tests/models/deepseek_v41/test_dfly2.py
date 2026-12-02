@@ -465,7 +465,9 @@ def _fsdp_training_worker(rank: int, rendezvous: str, reference_path: str, compu
     20, hard_timeout=70, reason="Two-process gloo FSDP2 forward and backward of the draft against one process."
 )
 @pytest.mark.parametrize("compute_dtype", ["float32", "bfloat16"])
-def test_fsdp_gradient_matches_the_single_process_global_batch(tmp_path: Path, compute_dtype: str) -> None:
+def test_fsdp_gradient_matches_the_single_process_global_batch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, compute_dtype: str
+) -> None:
     """Sharded like the recipe over two ranks, the draft's gradient equals the one-process gradient.
 
     The objective divides by the weight sum of all ranks and scales by the world size, so
@@ -490,6 +492,9 @@ def test_fsdp_gradient_matches_the_single_process_global_batch(tmp_path: Path, c
     assert "draft_model.confidence_head.confidence_proj.weight" in reference
     assert "draft_model.mtp_fusion.gate" in reference
     torch.save(reference, tmp_path / "reference.pt")
+    # Other unit-test modules disable compilation during collection; the spawned workers need the
+    # fullgraph MoE activation compiled.
+    monkeypatch.setenv("TORCH_COMPILE_DISABLE", "0")
     mp.spawn(
         _fsdp_training_worker,
         args=(str(tmp_path / "rendezvous"), str(tmp_path / "reference.pt"), compute_dtype),
