@@ -136,7 +136,7 @@
 # file, 1.57e9 tokens, in 3.44 hours. One run.
 #   - Training loss 13.94 at step 0 and 3.541 over steps 1400-1499, finite in every step. The same file
 #     without the te_nvfp4 block (BF16), same seed, initial weights and data order: 3.521, and 3.525 in a
-#     second run. NVFP4 ends 0.020 (0.57%) above BF16; the two BF16 runs differ by 0.004.
+#     second run. NVFP4 ends 0.020 (0.56%) above BF16; the two BF16 runs differ by 0.004.
 #   - 7.99 s per step (8,203 tokens/s/GPU; median of steps 100-1499) against 8.37 s for BF16; peak memory of
 #     the busiest GPU 205.6 GiB (nvidia-smi) against 212.5 GiB.
 #   - Figure, tables and limits: docs/model-coverage/omni/nvidia/nemotron-3-5-super-vl.mdx, section "NVFP4
