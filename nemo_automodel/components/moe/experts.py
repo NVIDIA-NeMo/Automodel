@@ -1953,7 +1953,7 @@ class _ExpertGroupedLinear(GroupedLinear):
     ranks, and the names TE uses resolve to them.
     """
 
-    def __init__(self, *args: Any, first_expert: int, **kwargs: Any) -> None:
+    def __init__(self, *args: Any, first_expert: int, **kwargs: Any) -> None:  # noqa: ANN401
         """
         Args:
             *args: ``GroupedLinear`` arguments.
@@ -1964,7 +1964,7 @@ class _ExpertGroupedLinear(GroupedLinear):
         self.first_expert = first_expert  # TE registers the parameters in its __init__.
         super().__init__(*args, **kwargs)
 
-    def register_parameter(self, name: str, param: nn.Parameter | None, **kwargs: Any) -> None:
+    def register_parameter(self, name: str, param: nn.Parameter | None, **kwargs: Any) -> None:  # noqa: ANN401
         super().register_parameter(_global_expert_name(name, self.first_expert), param, **kwargs)
 
     def __getattr__(self, name: str) -> torch.Tensor | nn.Module:
@@ -2259,7 +2259,7 @@ class GroupedExpertsTE(nn.Module):
             value = value.to_local()
         self._set_stacked_bias(self.down_linear, value)
 
-    def state_dict(self, *args, destination=None, prefix="", keep_vars=False, **kwargs) -> Dict[str, Any]:
+    def state_dict(self, *args, destination=None, prefix="", keep_vars=False, **kwargs) -> Dict[str, torch.Tensor]:
         """
         Return state dict with stacked tensors in DeepEP format.
 
@@ -2298,7 +2298,7 @@ class GroupedExpertsTE(nn.Module):
 
     def _load_from_state_dict(
         self,
-        state_dict: Dict[str, Any],
+        state_dict: Dict[str, torch.Tensor],
         prefix: str,
         local_metadata,
         strict,

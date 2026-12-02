@@ -227,7 +227,7 @@ class EventOverlap:
         stream_ptr = int(torch.cuda.current_stream().cuda_stream)
         self.event.current_stream_wait(stream_ptr)
 
-    def __enter__(self) -> Any:
+    def __enter__(self) -> EventOverlap:
         """
         Utility for overlapping and Python `with` syntax.
 
@@ -241,7 +241,7 @@ class EventOverlap:
         """
         return self
 
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+    def __exit__(self, exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: Any) -> None:  # noqa: ANN401
         """
         Utility for overlapping and Python `with` syntax.
 

@@ -88,7 +88,7 @@ def _gen_file_name(index: int, largest_index: int, shard_index: int | None = Non
         return FILE_NAME.format(cpt_idx=f"{index}".zfill(5), num_files=f"{largest_index}".zfill(5)) + SUFFIX
 
 
-def _get_safetensors_file_metadata(file_bytes: io.IOBase) -> tuple[Any, int]:
+def _get_safetensors_file_metadata(file_bytes: io.IOBase) -> tuple[Any, int]:  # noqa: ANN401
     # this uses the same logic that's done in HF code base
     # https://github.com/2404589803/huggingface_hub/blob/main/src/huggingface_hub/hf_api.py#L5308
     # and follows their documentation on how their files are serialized
@@ -111,7 +111,7 @@ def _get_dtype(dtype_str: str) -> torch.dtype:
     return dtype
 
 
-def _get_dcp_custom_metadata(metadata: Any) -> Any | None:
+def _get_dcp_custom_metadata(metadata: Any) -> dict[str, dict[str, list[int]]] | None:  # noqa: ANN401
     if DEFAULT_EXTRA_METADATA_KEY in metadata:
         custom_metadata = metadata[DEFAULT_EXTRA_METADATA_KEY]
         if CUSTOM_METADATA_KEY in custom_metadata:

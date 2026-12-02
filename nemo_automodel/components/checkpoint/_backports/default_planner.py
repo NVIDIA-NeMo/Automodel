@@ -255,11 +255,11 @@ class DefaultSavePlanner(SavePlanner):
         object = self.lookup_object(write_item.index)
         return self.transform_object(write_item, object)
 
-    def lookup_object(self, index: MetadataIndex) -> Any:
+    def lookup_object(self, index: MetadataIndex) -> Any:  # noqa: ANN401
         """Extension from the planner interface to make it easy to extend the default planner."""
         return find_state_dict_object(self.state_dict, index)
 
-    def transform_object(self, write_item: WriteItem, object: Any):
+    def transform_object(self, write_item: WriteItem, object: Any):  # noqa: ANN401
         """Extension from the planner interface to make it easy to extend the default planner."""
         if write_item.type == WriteItemType.BYTE_IO:
             bytes = io.BytesIO()
@@ -443,7 +443,7 @@ class _EmptyStateDictLoadPlanner(DefaultLoadPlanner):
         super().set_up_planner(state_dict, metadata, is_coordinator)
 
 
-def create_default_local_load_plan(state_dict: dict[str, Any], metadata: Metadata, strict: bool = True) -> LoadPlan:
+def create_default_local_load_plan(state_dict: dict[str, Any], metadata: Metadata, strict: bool = True) -> LoadPlan:  # noqa: ANN401
     requests = []
     """
     Create the ``LoadPlan`` used by DefaultLoadPlanner.
@@ -491,7 +491,7 @@ def create_default_global_load_plan(
     return all_plans
 
 
-def create_default_local_save_plan(state_dict: dict[str, Any], is_coordinator: bool) -> SavePlan:
+def create_default_local_save_plan(state_dict: dict[str, Any], is_coordinator: bool) -> SavePlan:  # noqa: ANN401
     """
     Create the ``SavePlan`` used by DefaultSavePlanner.
 

@@ -97,7 +97,7 @@ class _RouterWeightMulFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(
-        ctx: Any,
+        ctx: Any,  # noqa: ANN401
         x: torch.Tensor,
         probs: torch.Tensor,
         out_dtype: torch.dtype,
@@ -137,7 +137,7 @@ class _RouterWeightMulFunction(torch.autograd.Function):
         return out
 
     @staticmethod
-    def backward(ctx: Any, grad_out: torch.Tensor) -> tuple[torch.Tensor | None, torch.Tensor | None, None, None]:
+    def backward(ctx: Any, grad_out: torch.Tensor) -> tuple[torch.Tensor | None, torch.Tensor | None, None, None]:  # noqa: ANN401
         """Compute chunked fp32 gradients for the router-weight multiply.
 
         Args:

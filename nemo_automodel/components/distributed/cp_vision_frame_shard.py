@@ -599,7 +599,7 @@ def maybe_distribute_visual(
     visual: torch.nn.Module,
     pixel_values: torch.Tensor | None,
     grid_thw: torch.Tensor | None,
-) -> Any:
+) -> Any:  # noqa: ANN401
     """Run ``visual(pixel_values, grid_thw=grid_thw, return_dict=True)`` but distribute the
     forward across the CP group when enabled, returning an output object whose
     ``pooler_output`` (and ``deepstack_features`` list, if any) are the FULL gathered

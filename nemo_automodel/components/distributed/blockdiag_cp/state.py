@@ -24,7 +24,6 @@ synonyms or defaults.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
 
 from torch import Tensor
 from torch.distributed import ProcessGroup
@@ -70,11 +69,11 @@ _ATTN_BACKEND_REVERSE = {syn: canon for canon, syns in ATTN_BACKEND_SYNONYMS.ite
 _KV_EXCHANGE_REVERSE = {syn: canon for canon, syns in KV_EXCHANGE_SYNONYMS.items() for syn in syns}
 
 
-def _clean(value: Any) -> str:
+def _clean(value: str) -> str:
     return str(value).strip().lower().replace("-", "_")
 
 
-def normalize_attn_backend(value: Any) -> str:
+def normalize_attn_backend(value: str | None) -> str:
     """Canonicalize an attention-backend knob to one of ``ATTN_BACKEND_VALUES``.
 
     ``None``/``""``/``auto``/``default`` map to the default (``flash``).
@@ -101,7 +100,7 @@ def normalize_attn_backend(value: Any) -> str:
     )
 
 
-def normalize_kv_exchange(value: Any) -> str:
+def normalize_kv_exchange(value: str | None) -> str:
     """Canonicalize a KV-exchange knob to one of ``KV_EXCHANGE_VALUES``.
 
     ``None``/``""``/``auto``/``default`` map to the default (``allgather``).

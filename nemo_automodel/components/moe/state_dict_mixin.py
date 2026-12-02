@@ -188,7 +188,7 @@ class MoESplitExpertsStateDictMixin:
 
     def _validate_expert_availability(
         self,
-        hf_state_dict: dict[str, Any],
+        hf_state_dict: dict[str, torch.Tensor],
         n_experts: int | Callable[[int], int],
         device_mesh: Optional["DeviceMesh"] = None,
     ) -> None:
@@ -325,7 +325,7 @@ class MoESplitExpertsStateDictMixin:
             return split_weights
 
     def _concatenate_expert_weights(
-        self, expert_weights_by_layer: dict[str, Any], n_experts: int
+        self, expert_weights_by_layer: dict[str, dict[str, dict[int, torch.Tensor]]], n_experts: int
     ) -> torch.Tensor | None:
         """Concatenate the weights of separate experts into GroupedExpert weights.
 
@@ -439,7 +439,7 @@ class MoESplitExpertsStateDictMixin:
         out_fqn = f"{prefix}layers.{layer_num}.{expert_segment}.{pw_suffix}"
         return [(out_fqn, out)]
 
-    def _convert_paramwrapper_to_native(self, state_dict: dict[str, Any]) -> dict[str, Any]:
+    def _convert_paramwrapper_to_native(self, state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         """Convert PEFT ParamWrapper LoRA keys to native grouped MoE LoRA format.
 
         This is the reverse of ``_convert_lora_to_paramwrapper``. It detects
@@ -494,7 +494,7 @@ class MoESplitExpertsStateDictMixin:
         # shapes distinguish the two generations identifies the layout for the
         # whole file, including the tensors whose own shapes cannot (e.g.
         # MiniMax M2's gate_up pair, where hidden == 2 * moe intermediate).
-        matches: list[tuple[str, str, Any, str]] = []
+        matches: list[tuple[str, str, torch.Tensor, str]] = []
         votes: set[bool] = set()
         for key, tensor in state_dict.items():
             m = pw_pattern.match(key)
@@ -677,7 +677,7 @@ class MoESplitExpertsStateDictMixin:
 
         return result
 
-    def _recombine_lora_expert_keys(self, state_dict: dict[str, Any]) -> dict[str, Any]:
+    def _recombine_lora_expert_keys(self, state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         """Recombine per-expert HF LoRA keys back to grouped MoE LoRA format.
 
         This is the reverse of ``_convert_lora_expert_to_hf``.  It detects
@@ -761,7 +761,7 @@ class MoESplitExpertsStateDictMixin:
 
         return result
 
-    def _to_hf_w_split_experts(self, state_dict: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    def _to_hf_w_split_experts(self, state_dict: dict[str, torch.Tensor], **kwargs: Any) -> dict[str, torch.Tensor]:  # noqa: ANN401
         """Convert DeepEP format to HuggingFace format.
 
         Handles ``gate_and_up_projs`` / ``down_projs`` -> individual expert
@@ -769,7 +769,7 @@ class MoESplitExpertsStateDictMixin:
         ``_convert_single_merged_expert_to_hf_split_experts`` for adapter
         compatibility (e.g. ``exclude_key_regex``).
         """
-        hf_state_dict: dict[str, Any] = {}
+        hf_state_dict: dict[str, torch.Tensor] = {}
 
         for fqn, tensor in state_dict.items():
             converted = self._convert_single_merged_expert_to_hf_split_experts(fqn, tensor, **kwargs)
@@ -783,10 +783,10 @@ class MoESplitExpertsStateDictMixin:
 
     def _from_hf_w_merged_experts(
         self,
-        hf_state_dict: dict[str, Any],
+        hf_state_dict: dict[str, Any],  # noqa: ANN401
         device_mesh: Optional["DeviceMesh"] = None,
         reset_view_loaded_keys: bool = True,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         """Convert HF checkpoint to native format.
 
         For gated activations (SwiGLU, Quick-GEGLU):
@@ -854,7 +854,7 @@ class MoESplitExpertsStateDictMixin:
         else:
             rank = None
 
-        state_dict: dict[str, Any] = {}
+        state_dict: dict[str, torch.Tensor] = {}
         expert_weights_by_layer: dict[str, dict[str, dict[int, torch.Tensor]]] = {}
 
         # Handle both formats:

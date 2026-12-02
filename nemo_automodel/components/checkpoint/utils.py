@@ -484,7 +484,7 @@ def get_tied_lm_head_source_names(model: nn.Module, lm_head_param_name: str | No
 
 
 def materialize_missing_tied_lm_head(
-    state_dict: dict[str, Any],
+    state_dict: dict[str, torch.Tensor],
     model: nn.Module,
     *,
     allow_current_lm_head_fallback: bool = False,
@@ -529,7 +529,7 @@ def materialize_missing_tied_lm_head(
 
 def _get_checkpoint_tensor_dtypes(
     pretrained_model_name_or_path: str,
-    hf_config: Any,
+    hf_config: Any,  # noqa: ANN401
     load_kwargs: Mapping[str, _CheckpointLoadValue] | None = None,
 ) -> dict[str, torch.dtype]:
     """Inspect checkpoint tensors and return their exact dtypes by key.

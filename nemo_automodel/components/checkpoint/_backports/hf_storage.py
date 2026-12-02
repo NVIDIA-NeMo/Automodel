@@ -165,7 +165,7 @@ class _HuggingFaceStorageWriter(FsspecWriter):
     def prepare_global_plan(self, plans: list[SavePlan]) -> list[SavePlan]:
         new_plans = []
         for i, plan in enumerate(plans, start=1):
-            storage_data: dict[str, Any] = {}
+            storage_data: dict[str, int] = {}
             # save default shard mapping. We only use fqn_to_index_mapping for consolidation.
             # if self._fqn_to_index_mapping is not None:
             #     storage_data["fqn_to_index_mapping"] = self._fqn_to_index_mapping
@@ -187,7 +187,7 @@ class _HuggingFaceStorageWriter(FsspecWriter):
             return fut
 
         # storage_plan is a map from key to file index
-        storage_data: dict[str, Any] = plan.storage_data
+        storage_data: dict[str, Any] = plan.storage_data  # noqa: ANN401
         storage_plan: dict[str, int] | None = None
         shard_index: int | None = None
         if "fqn_to_index_mapping" in storage_data:

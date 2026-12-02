@@ -26,7 +26,7 @@ import struct
 import tempfile
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, BinaryIO
 
 import torch
 from torch import distributed as dist
@@ -264,7 +264,7 @@ class _InputFileData:
     """
 
     metadata_size: int = 0
-    metadata: Any = None
+    metadata: Any = None  # noqa: ANN401
 
 
 def _parse_input_metadata(
@@ -343,9 +343,9 @@ def _parse_input_metadata(
     _drop_missing_output_fqns(output_files_data, set(fqn_to_size_mapping))
 
 
-def _compute_safetensors_metadata_and_offsets(output_data: _OutputFileData) -> dict[str, Any]:
+def _compute_safetensors_metadata_and_offsets(output_data: _OutputFileData) -> dict[str, dict[str, list[int] | str]]:
     """Compute the safetensors header metadata and output tensor offsets."""
-    metadata: dict[str, Any] = {}
+    metadata: dict[str, dict[str, list[int] | str]] = {}
     curr_offset = 0
 
     for fqn, fqn_data in output_data.fqn_data.items():
@@ -361,7 +361,7 @@ def _compute_safetensors_metadata_and_offsets(output_data: _OutputFileData) -> d
     return metadata
 
 
-def _write_safetensors_header(output_stream: Any, output_data: _OutputFileData, metadata: dict[str, Any]) -> None:
+def _write_safetensors_header(output_stream: BinaryIO, output_data: _OutputFileData, metadata: dict[str, Any]) -> None:  # noqa: ANN401
     """Write a safetensors header to an already-open output stream."""
     json_metadata = json.dumps(metadata)
     json_bytes = json_metadata.encode("utf-8")
@@ -700,7 +700,7 @@ def _write_overall_metadata_file(
             total_size += math.prod(fqn_data.shape_in_file) * fqn_data.dtype_size
             weight_map[fqn] = os.path.basename(output_path)
 
-    metadata_to_write: dict[str, Any] = {}
+    metadata_to_write: dict[str, dict[str, int] | dict[str, str]] = {}
     metadata_to_write["metadata"] = {"total_size": total_size}
     metadata_to_write["weight_map"] = weight_map
 
@@ -787,7 +787,7 @@ def _write_overall_metadata_file_from_shards(
         weight_map[fqn] = _gen_file_name(idx, max_index)
 
     # Write the metadata file
-    metadata_to_write: dict[str, Any] = {}
+    metadata_to_write: dict[str, dict[str, int] | dict[str, str]] = {}
     metadata_to_write["metadata"] = {"total_size": total_size}
     metadata_to_write["weight_map"] = weight_map
 
