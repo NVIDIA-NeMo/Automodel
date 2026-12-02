@@ -1097,7 +1097,8 @@ class FinetuneRecipeForVLM(BaseRecipe):
             if self.pp.info.has_last_stage:
                 local_loss = torch.sum(torch.stack(losses))
             else:
-                local_loss = torch.tensor(0.0, device=self.dist_env.device)
+                # Filled on the device; a host scalar would synchronize the stream after the schedule.
+                local_loss = torch.zeros((), device=self.dist_env.device)
 
             loss_buffer.append(local_loss.clone().detach())
         else:
