@@ -75,13 +75,13 @@ class HunyuanImage3Config(PretrainedConfig):
         image_base_size: int = 1024,
         image_token_id: int = 128006,
         timestep_token_id: int = 128017,
-        vae: dict[str, Any] | None = None,
+        vae: dict[str, Any] | None = None,  # noqa: ANN401
         pad_token_id: int | None = 128009,
         bos_token_id: int | None = 127958,
         eos_token_id: int | list[int] | None = 127957,
         tie_word_embeddings: bool = False,
         torch_dtype: str = "bfloat16",
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ):
         self.vocab_size = vocab_size
         self.hidden_size = hidden_size

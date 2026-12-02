@@ -79,7 +79,7 @@ class InklingTextConfig(PretrainedConfig):
         mtp_local_layer_ids: list[int] | None = None,
         dense_mlp_idx: int = 0,
         dense_intermediate_size: int | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> None:
         if layer_types is None:
             local_layers = (
@@ -176,7 +176,7 @@ class InklingAudioConfig(PretrainedConfig):
         text_hidden_size: int = 6144,
         rms_norm_eps: float = 1e-6,
         initializer_range: float = 0.02,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> None:
         self.n_mel_bins = n_mel_bins
         self.mel_vocab_size = mel_vocab_size
@@ -208,7 +208,7 @@ class InklingVisionConfig(PretrainedConfig):
         num_attention_heads: int = 16,
         rms_norm_eps: float = 1e-6,
         initializer_range: float = 0.02,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> None:
         self.text_hidden_size = text_hidden_size
         self.patch_size = patch_size
@@ -234,15 +234,15 @@ class InklingConfig(PretrainedConfig):
 
     def __init__(
         self,
-        text_config: InklingTextConfig | dict[str, Any] | None = None,
-        audio_config: InklingAudioConfig | dict[str, Any] | None = None,
-        vision_config: InklingVisionConfig | dict[str, Any] | None = None,
+        text_config: InklingTextConfig | dict[str, Any] | None = None,  # noqa: ANN401
+        audio_config: InklingAudioConfig | dict[str, Any] | None = None,  # noqa: ANN401
+        vision_config: InklingVisionConfig | dict[str, Any] | None = None,  # noqa: ANN401
         image_token_id: int = 200054,
         audio_token_id: int = 200053,
         image_bos_token_id: int = 200005,
         audio_bos_token_id: int = 200020,
-        mtp_config: dict[str, Any] | None = None,
-        **kwargs: Any,
+        mtp_config: dict[str, Any] | None = None,  # noqa: ANN401
+        **kwargs: Any,  # noqa: ANN401
     ) -> None:
         mtp_config = mtp_config or {}
         if isinstance(text_config, dict):

@@ -42,10 +42,10 @@ Hy3-preview does not) can be added here without affecting Hy3-preview.
 
 import logging
 import re
-from typing import Any
 
 import torch
 from torch.distributed.device_mesh import DeviceMesh
+from transformers import PretrainedConfig
 
 from nemo_automodel.components.checkpoint.state_dict_adapter import StateDictAdapter
 from nemo_automodel.components.models.common import BackendConfig
@@ -74,7 +74,7 @@ class HyMT2StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
 
     def __init__(
         self,
-        config: Any,
+        config: PretrainedConfig,
         moe_config: MoEConfig,
         backend: BackendConfig,
         dtype: torch.dtype = torch.bfloat16,
@@ -87,14 +87,14 @@ class HyMT2StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
 
     def to_hf(
         self,
-        state_dict: dict[str, Any],
+        state_dict: dict[str, torch.Tensor],
         exclude_key_regex: str | None = None,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         """Native -> on-disk Hy-MT2 HF: per-expert split + name renames."""
-        hf_split: dict[str, Any] = self._to_hf_w_split_experts(state_dict, **kwargs)
+        hf_split: dict[str, torch.Tensor] = self._to_hf_w_split_experts(state_dict, **kwargs)
 
-        out: dict[str, Any] = {}
+        out: dict[str, torch.Tensor] = {}
         for k, v in hf_split.items():
             new_k = k
             for pat, repl in _NATIVE_TO_HF_RENAMES:
@@ -108,12 +108,12 @@ class HyMT2StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
 
     def from_hf(
         self,
-        hf_state_dict: dict[str, Any],
+        hf_state_dict: dict[str, torch.Tensor],
         device_mesh: DeviceMesh | None = None,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         """On-disk Hy-MT2 HF -> native: filter MTP, rename, then merge experts."""
-        renamed: dict[str, Any] = {}
+        renamed: dict[str, torch.Tensor] = {}
         for k, v in hf_state_dict.items():
             if self._is_mtp_key(k):
                 continue
@@ -129,9 +129,9 @@ class HyMT2StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
     def convert_single_tensor_to_hf(
         self,
         fqn: str,
-        tensor: Any,
+        tensor: torch.Tensor,
         **kwargs,
-    ) -> list[tuple[str, Any]]:
+    ) -> list[tuple[str, torch.Tensor]]:
         """Per-tensor variant of ``to_hf`` for streaming-save code paths."""
         exclude_key_regex = kwargs.get("exclude_key_regex", None)
 
@@ -141,7 +141,7 @@ class HyMT2StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
         else:
             pairs = [(fqn, tensor)]
 
-        out: list[tuple[str, Any]] = []
+        out: list[tuple[str, torch.Tensor]] = []
         for k, v in pairs:
             new_k = k
             for pat, repl in _NATIVE_TO_HF_RENAMES:

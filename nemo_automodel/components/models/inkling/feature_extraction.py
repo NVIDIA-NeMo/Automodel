@@ -71,7 +71,7 @@ class InklingFeatureExtractor(SequenceFeatureExtractor):
         audio_token_duration_s: float = 0.05,
         window_size_multiplier: float = 2.0,
         n_fft: int | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> None:
         super().__init__(
             feature_size=feature_size,
@@ -142,7 +142,7 @@ class InklingFeatureExtractor(SequenceFeatureExtractor):
         return_attention_mask: bool | None = True,
         return_tensors: str | TensorType | None = None,
         device: str | torch.device = "cpu",
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> BatchFeature:
         """Extract log-mel features from one clip or a batch.
 
@@ -172,7 +172,7 @@ class InklingFeatureExtractor(SequenceFeatureExtractor):
         if isinstance(raw_speech, (np.ndarray, torch.Tensor)):
             if raw_speech.ndim > 2:
                 raise ValueError(f"A single audio array must have one or two dimensions, got {raw_speech.ndim}")
-            clips: list[Any] = [raw_speech]
+            clips: list[np.ndarray | torch.Tensor | list[float]] = [raw_speech]
         elif isinstance(raw_speech, (list, tuple)):
             if not raw_speech:
                 raise ValueError("Received an empty audio input")

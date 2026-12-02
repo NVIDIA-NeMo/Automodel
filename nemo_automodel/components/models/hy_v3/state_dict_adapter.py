@@ -45,10 +45,10 @@ that match the actual on-disk strings.
 
 import logging
 import re
-from typing import Any
 
 import torch
 from torch.distributed.device_mesh import DeviceMesh
+from transformers import PretrainedConfig
 
 from nemo_automodel.components.checkpoint.state_dict_adapter import StateDictAdapter
 from nemo_automodel.components.models.common import BackendConfig
@@ -82,7 +82,7 @@ class HYV3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
 
     def __init__(
         self,
-        config: Any,
+        config: PretrainedConfig,
         moe_config: MoEConfig,
         backend: BackendConfig,
         dtype: torch.dtype = torch.bfloat16,
@@ -99,10 +99,10 @@ class HYV3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
 
     def to_hf(
         self,
-        state_dict: dict[str, Any],
+        state_dict: dict[str, torch.Tensor],
         exclude_key_regex: str | None = None,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         """Convert native state dict back to the on-disk Tencent format.
 
         Steps:
@@ -111,10 +111,10 @@ class HYV3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
              gate.weight -> router.gate.weight, shared_experts. -> shared_mlp.).
         """
         # Step 1: per-expert split via the mixin. Pass-through for non-expert keys.
-        hf_split: dict[str, Any] = self._to_hf_w_split_experts(state_dict, **kwargs)
+        hf_split: dict[str, torch.Tensor] = self._to_hf_w_split_experts(state_dict, **kwargs)
 
         # Step 2: rename native -> on-disk Tencent.
-        out: dict[str, Any] = {}
+        out: dict[str, torch.Tensor] = {}
         for k, v in hf_split.items():
             new_k = k
             for pat, repl in _NATIVE_TO_HF_RENAMES:
@@ -132,10 +132,10 @@ class HYV3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
 
     def from_hf(
         self,
-        hf_state_dict: dict[str, Any],
+        hf_state_dict: dict[str, torch.Tensor],
         device_mesh: DeviceMesh | None = None,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         """Convert the on-disk Tencent state dict to native format.
 
         Steps:
@@ -145,7 +145,7 @@ class HYV3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
              (validates expert availability against the rank's EP slice).
         """
         # Step 1 + 2: filter MTP, rename to native names, in a single pass.
-        renamed: dict[str, Any] = {}
+        renamed: dict[str, torch.Tensor] = {}
         for k, v in hf_state_dict.items():
             if self._is_mtp_key(k):
                 continue
@@ -166,9 +166,9 @@ class HYV3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
     def convert_single_tensor_to_hf(
         self,
         fqn: str,
-        tensor: Any,
+        tensor: torch.Tensor,
         **kwargs,
-    ) -> list[tuple[str, Any]]:
+    ) -> list[tuple[str, torch.Tensor]]:
         """Per-tensor variant of ``to_hf`` (used by save paths that stream tensors).
 
         Mirrors ``to_hf`` but operating on one (fqn, tensor) at a time:
@@ -184,7 +184,7 @@ class HYV3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
         else:
             pairs = [(fqn, tensor)]
 
-        out: list[tuple[str, Any]] = []
+        out: list[tuple[str, torch.Tensor]] = []
         for k, v in pairs:
             new_k = k
             for pat, repl in _NATIVE_TO_HF_RENAMES:

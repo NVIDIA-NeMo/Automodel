@@ -16,6 +16,7 @@ from typing import Any
 
 import torch
 from torch import nn
+from transformers import PretrainedConfig
 
 from nemo_automodel.components.attention.utils import (
     initialize_attn_module_and_func,
@@ -40,7 +41,7 @@ class HYV3Attention(nn.Module):
       - RoPE applied after per-head norm
     """
 
-    def __init__(self, config: Any, backend: BackendConfig):
+    def __init__(self, config: PretrainedConfig, backend: BackendConfig):
         super().__init__()
         self.backend = backend
 
@@ -83,7 +84,7 @@ class HYV3Attention(nn.Module):
         *,
         freqs_cis: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor:
         if len(x.shape) == 2:
             qkv_format = "thd"

@@ -78,7 +78,7 @@ def _rename(key: str, renames: tuple[tuple[re.Pattern[str], str], ...]) -> str:
     return key
 
 
-def _all_alias(pairs: list[tuple[str, Any]], tensor: Any) -> bool:
+def _all_alias(pairs: list[tuple[str, torch.Tensor]], tensor: torch.Tensor) -> bool:
     """Check whether plain checkpoint destinations alias the grouped model weight.
 
     Args:
@@ -102,7 +102,9 @@ def _all_alias(pairs: list[tuple[str, Any]], tensor: Any) -> bool:
     )
 
 
-def _group_split_experts(pairs: list[tuple[str, Any]]) -> tuple[dict[str, tuple[Any, Any]], list[tuple[str, Any]]]:
+def _group_split_experts(
+    pairs: list[tuple[str, torch.Tensor]],
+) -> tuple[dict[str, tuple[torch.Tensor, torch.Tensor]], list[tuple[str, torch.Tensor]]]:
     """Pair per-expert ``up_proj`` / ``gate_proj`` entries by expert.
 
     Args:
@@ -111,8 +113,8 @@ def _group_split_experts(pairs: list[tuple[str, Any]]) -> tuple[dict[str, tuple[
     Returns:
         ``({expert stem: (up, gate)}, other entries)``.
     """
-    experts: dict[str, dict[str, Any]] = {}
-    others: list[tuple[str, Any]] = []
+    experts: dict[str, dict[str, torch.Tensor]] = {}
+    others: list[tuple[str, torch.Tensor]] = []
     for key, value in pairs:
         match = _SPLIT_EXPERT_KEY.match(key)
         if match is None:
@@ -128,7 +130,7 @@ def _group_split_experts(pairs: list[tuple[str, Any]]) -> tuple[dict[str, tuple[
 class HunyuanImage3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
     """Converts between the released HunyuanImage-3.0 checkpoint and the native grouped-expert model."""
 
-    def __init__(self, config: Any, moe_config: MoEConfig, backend: BackendConfig, dtype: torch.dtype = torch.bfloat16):
+    def __init__(self, config: Any, moe_config: MoEConfig, backend: BackendConfig, dtype: torch.dtype = torch.bfloat16):  # noqa: ANN401
         self.config = config
         self.moe_config = moe_config
         self.backend = backend
@@ -150,7 +152,7 @@ class HunyuanImage3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdap
         name = _rename(name, _NATIVE_TO_HF_RENAMES)
         return re.sub(r"\.self_attn\.(?:q_proj|k_proj|v_proj)$", ".self_attn.qkv_proj", name)
 
-    def to_hf(self, state_dict: dict[str, Any], exclude_key_regex: str | None = None, **kwargs: Any) -> dict[str, Any]:
+    def to_hf(self, state_dict: dict[str, Any], exclude_key_regex: str | None = None, **kwargs: Any) -> dict[str, Any]:  # noqa: ANN401
         """Convert a native state dict to released checkpoint keys.
 
         With ``for_checkpoint_load=True`` the fused expert entries become host buffers for DCP (one
@@ -160,7 +162,7 @@ class HunyuanImage3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdap
         """
         if kwargs.get("for_checkpoint_load"):
             self._fused_load_destinations = {}
-        out: dict[str, Any] = {}
+        out: dict[str, torch.Tensor] = {}
         for fqn, tensor in state_dict.items():
             for key, value in self.convert_single_tensor_to_hf(
                 fqn, tensor, exclude_key_regex=exclude_key_regex, **kwargs
@@ -168,7 +170,7 @@ class HunyuanImage3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdap
                 out[key] = value
         return out
 
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs: Any) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: torch.Tensor, **kwargs: Any) -> list[tuple[str, Any]]:  # noqa: ANN401
         """Convert one native tensor to one or more released checkpoint entries.
 
         Args:
@@ -209,8 +211,11 @@ class HunyuanImage3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdap
         return out
 
     def from_hf(
-        self, hf_state_dict: dict[str, Any], device_mesh: DeviceMesh | None = None, **kwargs: Any
-    ) -> dict[str, Any]:
+        self,
+        hf_state_dict: dict[str, torch.Tensor],
+        device_mesh: DeviceMesh | None = None,
+        **kwargs: Any,  # noqa: ANN401
+    ) -> dict[str, torch.Tensor]:
         """Convert released checkpoint entries to the native layout (local experts only under EP).
 
         Args:
@@ -224,7 +229,7 @@ class HunyuanImage3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdap
             (columns ``[gate | up]``) and ``down_projs`` of shape [local_experts, expert_hidden, hidden]. Grouped
             tensors loaded in place through DCP destinations are absent (see ``view_loaded_native_keys``).
         """
-        native: dict[str, Any] = {}
+        native: dict[str, torch.Tensor] = {}
         intermediate = self.moe_config.moe_inter_dim
         destinations, self._fused_load_destinations = self._fused_load_destinations, {}
         for key in list(hf_state_dict):

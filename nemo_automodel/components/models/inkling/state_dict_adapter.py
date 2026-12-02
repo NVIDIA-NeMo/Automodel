@@ -15,13 +15,13 @@
 """State-dict adapter for the native Thinking Machines Inkling checkpoint."""
 
 import re
-from typing import Any
 
 import torch
 from torch.distributed.device_mesh import DeviceMesh
 
 from nemo_automodel.components.checkpoint.state_dict_adapter import StateDictAdapter
 from nemo_automodel.components.models.common import BackendConfig
+from nemo_automodel.components.models.inkling.configuration import InklingTextConfig
 from nemo_automodel.components.moe import state_dict_utils
 from nemo_automodel.components.moe.config import MoEConfig
 
@@ -155,7 +155,7 @@ class InklingStateDictAdapter(StateDictAdapter):
 
     def __init__(
         self,
-        config: Any,
+        config: InklingTextConfig,
         moe_config: MoEConfig,
         backend: BackendConfig,
         dtype: torch.dtype = torch.float32,
@@ -167,11 +167,11 @@ class InklingStateDictAdapter(StateDictAdapter):
 
     def to_hf(
         self,
-        state_dict: dict[str, Any],
+        state_dict: dict[str, torch.Tensor],
         exclude_key_regex: str | None = None,
         quantization: bool = False,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         """Expose raw Inkling checkpoint keys, using views for large matrices."""
         checkpoint_state = {}
         for fqn, tensor in state_dict.items():
@@ -179,7 +179,7 @@ class InklingStateDictAdapter(StateDictAdapter):
                 checkpoint_state[key] = value
         return checkpoint_state
 
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: torch.Tensor, **kwargs) -> list[tuple[str, torch.Tensor]]:
         """Convert one native tensor to the raw Inkling checkpoint layout."""
         raw_key = _native_to_raw_key(fqn)
         if kwargs.get("exclude_key_regex") and re.match(kwargs["exclude_key_regex"], raw_key):
@@ -190,10 +190,10 @@ class InklingStateDictAdapter(StateDictAdapter):
 
     def from_hf(
         self,
-        hf_state_dict: dict[str, Any],
+        hf_state_dict: dict[str, torch.Tensor],
         device_mesh: DeviceMesh | None = None,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         """Load raw Inkling keys or an already-converted Transformers state dict."""
         n_experts = self.moe_config.n_routed_experts
         start_expert, end_expert, rank = 0, n_experts, None
@@ -205,11 +205,11 @@ class InklingStateDictAdapter(StateDictAdapter):
                 else device_mesh.get_rank()
             )
 
-        state_dict: dict[str, Any] = {}
+        state_dict: dict[str, torch.Tensor] = {}
         dense_parts: dict[str, dict[str, torch.Tensor]] = {}
         shared_parts: dict[str, dict[str, torch.Tensor]] = {}
 
-        def convert_raw_matrix(raw_key: str, value: Any) -> Any:
+        def convert_raw_matrix(raw_key: str, value: torch.Tensor) -> torch.Tensor:
             is_expert = _RAW_EXPERT_RE.fullmatch(raw_key) is not None
             if state_dict_utils.is_dtensor(value):
                 return value.transpose(-1, -2)

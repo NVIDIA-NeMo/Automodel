@@ -22,6 +22,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from transformers.modeling_outputs import BaseModelOutputWithPooling
 from transformers.utils import ModelOutput
 
 from nemo_automodel.components.models.common import BackendConfig
@@ -85,7 +86,7 @@ class InklingForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPSy
         config: InklingConfig,
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
-        **kwargs: Any,
+        **kwargs: torch.dtype | None,
     ) -> "InklingForConditionalGeneration":
         """Construct an Inkling model from its local AutoModel config."""
         return cls(config, moe_config=moe_config, backend=backend, **kwargs)
@@ -94,8 +95,8 @@ class InklingForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPSy
     def from_pretrained(
         cls,
         pretrained_model_name_or_path: str,
-        *model_args: Any,
-        **kwargs: Any,
+        *model_args: Any,  # noqa: ANN401
+        **kwargs: Any,  # noqa: ANN401
     ) -> "InklingForConditionalGeneration":
         """Construct the native model tree for checkpoint loading.
 
@@ -169,7 +170,7 @@ class InklingForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPSy
         """Replace the language-model output projection."""
         self.lm_head = embeddings
 
-    def get_image_features(self, pixel_values: torch.Tensor, **kwargs: Any) -> Any:
+    def get_image_features(self, pixel_values: torch.Tensor, **kwargs: Any) -> BaseModelOutputWithPooling:  # noqa: ANN401
         """Encode image/video patches through the native vision tower.
 
         Args:
@@ -236,7 +237,7 @@ class InklingForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPSy
         labels: torch.LongTensor | None = None,
         use_cache: bool | None = None,
         logits_to_keep: int | torch.Tensor = 0,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> InklingCausalLMOutputWithPast | torch.Tensor:
         """Run native Inkling multimodal conditional generation.
 
