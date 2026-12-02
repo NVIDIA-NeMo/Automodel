@@ -51,4 +51,4 @@ def __getattr__(name: str):
 
 
 def __dir__() -> list[str]:
-    return sorted(set(globals()).union(__all__, {"rotary"}))
+    return sorted([*__all__, "kv_sharing", "layer_types", "rotary"])

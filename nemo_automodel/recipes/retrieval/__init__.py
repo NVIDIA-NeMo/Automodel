@@ -42,4 +42,4 @@ def __getattr__(name: str):
 
 
 def __dir__() -> list[str]:
-    return sorted(set(globals()).union(__all__, _RECIPE_MODULES.values()))
+    return sorted([*__all__, *_RECIPE_MODULES.values()])
