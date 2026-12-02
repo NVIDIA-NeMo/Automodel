@@ -30,7 +30,7 @@ from torch.utils.cpp_extension import load_inline
 def _verify_single_cudnn() -> None:
     """Require PyTorch and Transformer Engine to share one cuDNN, at the version the image pins or later.
 
-    docker/common/install_cudnn.sh replaces the PyTorch base image's cuDNN in place. A process maps a single
+    The pytorch stage of docker/Dockerfile upgrades the base image's cuDNN packages. A process maps a single
     libcudnn.so.9, so a second copy on the loader path would let whichever library loads first choose the version
     for every other consumer.
     """
