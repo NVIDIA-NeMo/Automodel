@@ -157,6 +157,10 @@ _BUILD_KWARGS: dict[str, Callable[[], dict[str, object]]] = {
     "ErgoForCausalLM": lambda: {
         "backend": BackendConfig(attn="sdpa", linear="torch", experts="torch_mm", dispatcher="torch", rope_fusion=False)
     },
+    # TE linear initialization can allocate CUDA storage even inside torch.device("meta").
+    # These constructor-only checks must keep the released model sizes on meta.
+    "MiMoV2ForCausalLM": lambda: {"backend": BackendConfig(linear="torch")},
+    "MuseSpark1xOmniForCausalLM": lambda: {"backend": BackendConfig(linear="torch")},
     # The HF state-dict adapter expects the released checkpoint's single PLE layer.
     "Qwen3_8_FlashNextForConditionalGeneration": lambda: {"backend": BackendConfig(enable_hf_state_dict_adapter=False)},
 }
