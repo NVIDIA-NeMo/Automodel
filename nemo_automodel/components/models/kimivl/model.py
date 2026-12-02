@@ -103,7 +103,7 @@ class KimiVLConfig(PretrainedConfig):
 
         super().__init__(pad_token_id=pad_token_id, architectures=architectures, **kwargs)
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> Dict[str, Any]:  # noqa: ANN401
         output = super().to_dict()
         output["vision_config"] = self.vision_config.to_dict()
         output["text_config"] = self.text_config.to_dict()

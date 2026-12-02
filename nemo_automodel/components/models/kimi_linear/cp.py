@@ -44,6 +44,7 @@ from typing import Any
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
+from torch.nn.attention.flex_attention import BlockMask
 
 from nemo_automodel.components.distributed.context_parallel.sharder import ShardLayout
 
@@ -192,7 +193,7 @@ def segment_cu_seqlens(doc_ids_row: torch.Tensor) -> torch.Tensor:
 def build_fla_cp_context(
     packed_context: KimiPackedContext,
     row: int,
-    cp_group: Any,
+    cp_group: dist.ProcessGroup,
     conv_kernel_size: int,
 ):
     """Build FLA's per-row context-parallel context for a KDA layer.
@@ -222,7 +223,7 @@ class _AllGatherSequence(torch.autograd.Function):
     """Autograd-aware all-gather of equal-sized shards along the sequence axis."""
 
     @staticmethod
-    def forward(ctx, local_tensor: torch.Tensor, group: Any, dim: int) -> torch.Tensor:
+    def forward(ctx, local_tensor: torch.Tensor, group: dist.ProcessGroup, dim: int) -> torch.Tensor:
         dim = dim if dim >= 0 else local_tensor.ndim + dim
         world_size = dist.get_world_size(group)
         local_tensor = local_tensor.contiguous()
@@ -242,7 +243,7 @@ class _AllGatherSequence(torch.autograd.Function):
         return grad_full.narrow(ctx.dim, start, ctx.local_size).contiguous(), None, None
 
 
-def all_gather_sequence(tensor: torch.Tensor, cp_group: Any, *, dim: int = 1) -> torch.Tensor:
+def all_gather_sequence(tensor: torch.Tensor, cp_group: dist.ProcessGroup, *, dim: int = 1) -> torch.Tensor:
     """All-gather a sequence-sharded tensor while keeping autograd connected.
 
     Args:
@@ -288,8 +289,8 @@ def build_document_causal_mask(
     return torch.zeros(allowed.shape, dtype=dtype, device=device).masked_fill_(~allowed, min_value).unsqueeze(1)
 
 
-_BLOCK_MASK_CACHE: dict[tuple, Any] = {}
-_BLOCK_MASK_GENERATION: list[Any] = [None, None]
+_BLOCK_MASK_CACHE: dict[tuple, BlockMask] = {}
+_BLOCK_MASK_GENERATION: list[int | torch.Tensor | None] = [None, None]
 
 
 def _block_mask_cache_generation(doc_ids: torch.Tensor) -> None:
@@ -344,7 +345,7 @@ def _document_causal_block_mask(
     return block_mask
 
 
-_COMPILED_FLEX_ATTENTION: list[Any] = [None]
+_COMPILED_FLEX_ATTENTION: list[Any] = [None]  # noqa: ANN401
 
 
 def _compiled_flex_attention():

@@ -354,7 +354,7 @@ class KimiMLAAttention(nn.Module):
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
         packed_context: "KimiPackedContext | None" = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor:
         """Run MLA full attention.
 
@@ -627,7 +627,7 @@ class KimiDeltaAttention(nn.Module):
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
         packed_context: "KimiPackedContext | None" = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor:
         """Run KDA linear attention.
 
@@ -741,7 +741,7 @@ class KimiDeltaAttention(nn.Module):
         hidden_states: torch.Tensor,
         *,
         cu_seqlens: torch.Tensor | None = None,
-        cp_context: Any = None,
+        cp_context: Any = None,  # noqa: ANN401
     ) -> torch.Tensor:
         """Run the KDA projections, convolutions and delta-rule kernel.
 
@@ -755,7 +755,7 @@ class KimiDeltaAttention(nn.Module):
         Returns:
             Tensor of shape [batch, sequence, hidden].
         """
-        kernel_kwargs: dict[str, Any] = {} if cp_context is None else {"cp_context": cp_context}
+        kernel_kwargs: dict[str, Any] = {} if cp_context is None else {"cp_context": cp_context}  # noqa: ANN401
         conv_kwargs = dict(cache=None, output_final_state=False, cu_seqlens=cu_seqlens, **kernel_kwargs)
 
         q, _ = self.q_conv1d(x=self.q_proj(hidden_states), **conv_kwargs)
@@ -860,7 +860,7 @@ class KimiDecoderLayer(nn.Module):
         *,
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor:
         """Run one Kimi decoder layer.
 
@@ -1007,7 +1007,7 @@ class KimiDecoderLayer(nn.Module):
 def _build_moe_config(
     config: KimiLinear48BConfig,
     model_dtype: torch.dtype,
-    moe_overrides: dict[str, Any] | None,
+    moe_overrides: dict[str, Any] | None,  # noqa: ANN401
 ) -> MoEConfig:
     moe_defaults = dict(
         dim=config.hidden_size,
@@ -1051,7 +1051,7 @@ class KimiLinear48BModel(nn.Module):
         backend: BackendConfig,
         *,
         moe_config: MoEConfig | None = None,
-        moe_overrides: dict[str, Any] | None = None,
+        moe_overrides: dict[str, Any] | None = None,  # noqa: ANN401
     ) -> None:
         super().__init__()
         self.backend = backend
@@ -1099,7 +1099,7 @@ class KimiLinear48BModel(nn.Module):
         padding_mask: torch.Tensor | None = None,
         cache_position: torch.Tensor | None = None,
         kimi_packed_context: KimiPackedContext | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor:
         """Run the Kimi Linear decoder.
 
@@ -1252,7 +1252,7 @@ class KimiLinear48BForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin
         config: KimiLinear48BConfig,
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> "KimiLinear48BForCausalLM":
         return cls(config, moe_config=moe_config, backend=backend, **kwargs)
 
@@ -1260,8 +1260,8 @@ class KimiLinear48BForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin
     def from_pretrained(
         cls,
         pretrained_model_name_or_path: str,
-        *model_args: Any,
-        **kwargs: Any,
+        *model_args: Any,  # noqa: ANN401
+        **kwargs: Any,  # noqa: ANN401
     ) -> "KimiLinear48BForCausalLM":
         config = KimiLinear48BConfig.from_pretrained(pretrained_model_name_or_path)
         return cls.from_config(config, *model_args, **kwargs)
@@ -1273,7 +1273,7 @@ class KimiLinear48BForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin
         backend: BackendConfig | None = None,
         *,
         logits_dtype: torch.dtype | None = None,
-        moe_overrides: dict[str, Any] | None = None,
+        moe_overrides: dict[str, Any] | None = None,  # noqa: ANN401
     ) -> None:
         super().__init__()
         reject_unsupported_tie_word_embeddings(type(self), config)
@@ -1315,7 +1315,7 @@ class KimiLinear48BForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin
         padding_mask: torch.Tensor | None = None,
         logits_to_keep: int | torch.Tensor = 0,
         output_hidden_states: bool | None = None,
-        **attn_kwargs: Any,
+        **attn_kwargs: Any,  # noqa: ANN401
     ) -> CausalLMOutputWithPast:
         """Run Kimi Linear causal LM.
 
@@ -1379,7 +1379,7 @@ class KimiLinear48BForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin
         )
         return CausalLMOutputWithPast(logits=logits, hidden_states=hidden_states if output_hidden_states else None)
 
-    def prepare_model_inputs_for_cp(self, batch: dict[str, Any], *, num_chunks: int = 1) -> dict[str, Any]:
+    def prepare_model_inputs_for_cp(self, batch: dict[str, Any], *, num_chunks: int = 1) -> dict[str, Any]:  # noqa: ANN401
         """Hand the recipe Kimi Linear's own context-parallel batch sharding.
 
         KDA's recurrent state (and FLA's CP kernels) require every rank to own one

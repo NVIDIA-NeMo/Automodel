@@ -136,14 +136,14 @@ class Llavaonevision1_5Config(PretrainedConfig):
 
         super().__init__(architectures=architectures, **kwargs)
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> Dict[str, Any]:  # noqa: ANN401
         output = super().to_dict()
         output["vision_config"] = self.vision_config.to_dict()
         output["text_config"] = self.text_config.to_dict()
         return output
 
 
-def _build_text_config(data: Dict[str, Any]) -> PretrainedConfig:
+def _build_text_config(data: Dict[str, Any]) -> PretrainedConfig:  # noqa: ANN401
     """Coerce a text_config dict from HF (or user) into a Qwen3Config.
 
     LLaVA-OV-1.5's text backbone is Qwen3 (q/k norm, GQA, standard SiLU MLP).
@@ -163,7 +163,7 @@ def _build_text_config(data: Dict[str, Any]) -> PretrainedConfig:
     return Qwen3Config(**data)
 
 
-def _coerce_text_config(tc: Any) -> PretrainedConfig:
+def _coerce_text_config(tc: Union[Dict, PretrainedConfig]) -> PretrainedConfig:
     """Accept a raw HF remote-code text config and return a Qwen3Config.
 
     The constructor path for NeMo custom models is ``cls(hf_config)`` where
@@ -182,7 +182,7 @@ def _coerce_text_config(tc: Any) -> PretrainedConfig:
     raise TypeError(f"Unsupported text_config type: {type(tc)!r}")
 
 
-def _coerce_vision_config(vc: Any) -> RiceConfig:
+def _coerce_vision_config(vc: Union[Dict, PretrainedConfig]) -> RiceConfig:
     if isinstance(vc, RiceConfig):
         return vc
     if isinstance(vc, PretrainedConfig):

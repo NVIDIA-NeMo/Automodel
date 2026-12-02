@@ -24,6 +24,7 @@ from torch.distributed.device_mesh import DeviceMesh
 
 from nemo_automodel.components.checkpoint.state_dict_adapter import StateDictAdapter
 from nemo_automodel.components.models.common import BackendConfig
+from nemo_automodel.components.models.kimi_linear.config import KimiLinear48BConfig
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.state_dict_mixin import MoESplitExpertsStateDictMixin
 
@@ -38,7 +39,7 @@ _KDA_FP32_HOLDER = re.compile(r"(\.self_attn)\._fp32_params\.")
 _KDA_FP32_PARAM_NAMES = ("A_log", "dt_bias")
 
 
-def _upcast_fp32_state_tensor(key: str, value: Any) -> Any:
+def _upcast_fp32_state_tensor(key: str, value: torch.Tensor) -> torch.Tensor:
     if isinstance(value, torch.Tensor) and any(part in key for part in _FP32_KEY_PARTS):
         return value.to(torch.float32)
     return value
@@ -101,7 +102,7 @@ class KimiLinear48BStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdap
 
     def __init__(
         self,
-        config: Any,
+        config: KimiLinear48BConfig,
         moe_config: MoEConfig,
         backend: BackendConfig,
         dtype: torch.dtype = torch.float32,
@@ -176,15 +177,15 @@ class KimiLinear48BStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdap
 
     def to_hf(
         self,
-        state_dict: dict[str, Any],
+        state_dict: dict[str, torch.Tensor],
         exclude_key_regex: str | None = None,
         quantization: bool = False,
-        **kwargs: Any,
-    ) -> dict[str, Any]:
+        **kwargs: Any,  # noqa: ANN401
+    ) -> dict[str, torch.Tensor]:
         """Convert Automodel native tensors to Kimi HF checkpoint keys."""
         previous_device_mesh = getattr(self, "_active_device_mesh", None)
         self._active_device_mesh = kwargs.get("device_mesh")
-        hf_state_dict: dict[str, Any] = {}
+        hf_state_dict: dict[str, torch.Tensor] = {}
         try:
             for fqn, tensor in state_dict.items():
                 converted_tensors = self.convert_single_tensor_to_hf(
@@ -200,7 +201,7 @@ class KimiLinear48BStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdap
             self._active_device_mesh = previous_device_mesh
         return hf_state_dict
 
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs: Any) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: torch.Tensor, **kwargs: Any) -> list[tuple[str, Any]]:  # noqa: ANN401
         """Convert one Automodel tensor to one or more Kimi HF tensors.
 
         Args:
@@ -224,10 +225,10 @@ class KimiLinear48BStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdap
 
     def from_hf(
         self,
-        hf_state_dict: dict[str, Any],
+        hf_state_dict: dict[str, torch.Tensor],
         device_mesh: DeviceMesh | None = None,
-        **kwargs: Any,
-    ) -> dict[str, Any]:
+        **kwargs: Any,  # noqa: ANN401
+    ) -> dict[str, torch.Tensor]:
         """Convert Kimi HF checkpoint keys to Automodel native keys.
 
         Args:

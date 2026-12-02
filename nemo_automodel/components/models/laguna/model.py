@@ -22,6 +22,7 @@ from typing import Any, Union
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from transformers.cache_utils import Cache
 from transformers.masking_utils import create_causal_mask, create_sliding_window_causal_mask
 from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
@@ -212,7 +213,7 @@ def _eager_attention_forward(
     attention_mask: torch.Tensor | None,
     scaling: float,
     dropout: float = 0.0,
-    **kwargs: Any,
+    **kwargs: Any,  # noqa: ANN401
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run eager attention over projected query/key/value states.
 
@@ -251,7 +252,7 @@ def _sdpa_attention_forward(
     attention_mask: torch.Tensor | None,
     scaling: float,
     dropout: float = 0.0,
-    **kwargs: Any,
+    **kwargs: Any,  # noqa: ANN401
 ) -> tuple[torch.Tensor, None]:
     """Run SDPA attention over projected query/key/value states.
 
@@ -455,7 +456,7 @@ class LagunaAttention(nn.Module):
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Run Laguna attention for one decoder layer.
 
@@ -571,7 +572,7 @@ class LagunaBlock(nn.Module):
         attention_mask: torch.Tensor | None = None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         padding_mask: torch.Tensor | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor:
         """Run a decoder block.
 
@@ -612,7 +613,7 @@ class LagunaBlock(nn.Module):
         self.mlp.init_weights(buffer_device)
 
 
-def _config_with_rope(config: LagunaConfig, rope_parameters: dict[str, Any]) -> LagunaConfig:
+def _config_with_rope(config: LagunaConfig, rope_parameters: dict[str, Any]) -> LagunaConfig:  # noqa: ANN401
     rope_config = copy.deepcopy(config)
     rope_config.rope_parameters = dict(rope_parameters)
     rope_config.partial_rotary_factor = rope_config.rope_parameters.get("partial_rotary_factor")
@@ -779,7 +780,7 @@ class LagunaModel(nn.Module):
         position_ids: torch.Tensor | None = None,
         attention_mask: torch.Tensor | dict[str, torch.Tensor] | None = None,
         padding_mask: torch.Tensor | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> torch.Tensor:
         """Run the Laguna decoder stack.
 
@@ -933,11 +934,11 @@ class LagunaForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         position_ids: torch.Tensor | None = None,
         attention_mask: torch.Tensor | dict[str, torch.Tensor] | None = None,
         padding_mask: torch.Tensor | None = None,
-        past_key_values: Any = None,
+        past_key_values: Cache | None = None,
         use_cache: bool | None = None,
         logits_to_keep: Union[int, torch.Tensor] = 0,
         output_hidden_states: bool | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> CausalLMOutputWithPast:
         """Run the Laguna causal language model.
 

@@ -15,13 +15,13 @@
 from __future__ import annotations
 
 import re
-from typing import Any
 
 import torch
 from torch.distributed.device_mesh import DeviceMesh
 
 from nemo_automodel.components.checkpoint.state_dict_adapter import StateDictAdapter
 from nemo_automodel.components.models.common import BackendConfig
+from nemo_automodel.components.models.laguna.config import LagunaConfig
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.state_dict_mixin import MoESplitExpertsStateDictMixin
 
@@ -50,7 +50,7 @@ class LagunaStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
 
     def __init__(
         self,
-        config: Any,
+        config: LagunaConfig,
         moe_config: MoEConfig,
         backend: BackendConfig,
         dtype: torch.dtype = torch.bfloat16,
@@ -63,12 +63,12 @@ class LagunaStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
 
     def from_hf(
         self,
-        hf_state_dict: dict[str, Any],
+        hf_state_dict: dict[str, torch.Tensor],
         device_mesh: DeviceMesh | None = None,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         del kwargs
-        normalized: dict[str, Any] = {}
+        normalized: dict[str, torch.Tensor] = {}
         for key, value in hf_state_dict.items():
             if ".mlp.experts." in key and key.endswith(".weight"):
                 self._uses_model_prefix = key.startswith("model.")
@@ -77,11 +77,11 @@ class LagunaStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
 
     def to_hf(
         self,
-        state_dict: dict[str, Any],
+        state_dict: dict[str, torch.Tensor],
         exclude_key_regex: str | None = None,
         **kwargs,
-    ) -> dict[str, Any]:
-        hf_state_dict: dict[str, Any] = {}
+    ) -> dict[str, torch.Tensor]:
+        hf_state_dict: dict[str, torch.Tensor] = {}
         for fqn, tensor in state_dict.items():
             converted_tensors = self.convert_single_tensor_to_hf(
                 fqn,
@@ -93,12 +93,12 @@ class LagunaStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
                 hf_state_dict[key] = value
         return hf_state_dict
 
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: torch.Tensor, **kwargs) -> list[tuple[str, torch.Tensor]]:
         exclude_key_regex = kwargs.get("exclude_key_regex", None)
         expert_split = self._convert_single_merged_expert_to_hf_split_experts(fqn, tensor, **kwargs)
         pairs = expert_split if expert_split is not None else [(fqn, tensor)]
 
-        out: list[tuple[str, Any]] = []
+        out: list[tuple[str, torch.Tensor]] = []
         for key, value in pairs:
             renamed = _apply_renames(key, _NATIVE_TO_HF_RENAMES)
             if exclude_key_regex and re.match(exclude_key_regex, renamed):

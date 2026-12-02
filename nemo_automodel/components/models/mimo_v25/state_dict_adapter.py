@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Any
 
 import torch
 from torch.distributed.device_mesh import DeviceMesh
@@ -29,6 +28,7 @@ from nemo_automodel.components.models.deepseek_v3.state_dict_adapter import (
     create_scale_inv_for_weight,
     dequantize_from_fp8,
 )
+from nemo_automodel.components.models.mimo_v25.config import MiMoV2Config
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.state_dict_mixin import MoESplitExpertsStateDictMixin
 
@@ -67,7 +67,7 @@ class MiMoV2StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
 
     def __init__(
         self,
-        config: Any,
+        config: MiMoV2Config,
         moe_config: MoEConfig,
         backend: BackendConfig,
         dtype: torch.dtype = torch.bfloat16,
@@ -80,10 +80,10 @@ class MiMoV2StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
 
     def from_hf(
         self,
-        hf_state_dict: dict[str, Any],
+        hf_state_dict: dict[str, torch.Tensor],
         device_mesh: DeviceMesh | None = None,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         del kwargs
         for key in hf_state_dict.keys():
             if ".mlp.experts." in key and key.endswith(".weight"):
@@ -94,11 +94,11 @@ class MiMoV2StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
 
     def to_hf(
         self,
-        state_dict: dict[str, Any],
+        state_dict: dict[str, torch.Tensor],
         exclude_key_regex: str | None = None,
         quantization: bool = False,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         """Export HF weights or allocate destinations for an FP8 base checkpoint.
 
         Args:
@@ -118,7 +118,7 @@ class MiMoV2StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
             intermediate] tensors, which may alias the grouped input storage.
             FP8 load destinations include per-block scale tensors instead.
         """
-        hf_state_dict: dict[str, Any] = {}
+        hf_state_dict: dict[str, torch.Tensor] = {}
         for fqn, tensor in state_dict.items():
             for key, value in self.convert_single_tensor_to_hf(
                 fqn,
@@ -130,7 +130,7 @@ class MiMoV2StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
                 hf_state_dict[key] = value
         return hf_state_dict
 
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: torch.Tensor, **kwargs) -> list[tuple[str, torch.Tensor]]:
         """Convert one parameter into HF weights and FP8 scale tensors.
 
         Args:
@@ -160,7 +160,7 @@ class MiMoV2StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
         if not quantization:
             return result
 
-        quantized_result: list[tuple[str, Any]] = []
+        quantized_result: list[tuple[str, torch.Tensor]] = []
         for key, value in result:
             if _should_quantize_key(key):
                 quantized = value.to(dtype=torch.float8_e4m3fn)
@@ -182,7 +182,7 @@ class MiMoV2StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
                 quantized_result.append((key, value))
         return quantized_result
 
-    def _dequantize(self, state_dict: dict[str, Any]) -> dict[str, Any]:
+    def _dequantize(self, state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         scale_inv_keys: list[str] = []
         dequantized_count = 0
         for key in list(state_dict.keys()):
