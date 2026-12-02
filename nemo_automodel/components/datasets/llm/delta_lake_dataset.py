@@ -93,7 +93,7 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterator
+from typing import Any, Dict, Iterator, NoReturn
 
 from nemo_automodel.components.datasets.reservoir_sampler import ReservoirSampler
 
@@ -164,7 +164,7 @@ def _is_deletion_vectors_error(e: BaseException) -> bool:
     return "deletionvectors" in msg or "deletion vectors" in msg
 
 
-def _get_spark_session() -> Any | None:
+def _get_spark_session() -> Any | None:  # noqa: ANN401
     """Get an active Spark session if available (Databricks notebooks/jobs).
 
     Returns:
@@ -282,7 +282,7 @@ def _build_uc_table_fqn(catalog: str, schema: str, table: str) -> str:
 
 
 def _try_resolve_uc_table_from_system_tables(
-    spark: Any,
+    spark: Any,  # noqa: ANN401
     *,
     table_id: str | None = None,
     storage_location: str | None = None,
@@ -322,7 +322,7 @@ def _try_resolve_uc_table_from_system_tables(
     return None
 
 
-def _resolve_uc_table_from_unity_storage_path(spark: Any, path: str) -> str | None:
+def _resolve_uc_table_from_unity_storage_path(spark: Any, path: str) -> str | None:  # noqa: ANN401
     """If *path* looks like UC managed storage, try to resolve to catalog.schema.table."""
     ids = _parse_unity_storage_ids(path)
     if ids is None:
@@ -410,7 +410,7 @@ class DeltaLakeIterator:
         # Add environment-based storage options
         self._add_env_storage_options()
 
-    def _iter_all_rows(self) -> Iterator[Dict[str, Any]]:
+    def _iter_all_rows(self) -> Iterator[Dict[str, Any]]:  # noqa: ANN401
         """Iterate over all rows (no sharding)."""
         # Custom SQL query: prefer Spark when available, fall back to Databricks SQL connector.
         if self.sql_query is not None:
@@ -484,7 +484,7 @@ class DeltaLakeIterator:
                         self.storage_options[key] = value
                         break
 
-    def _iter_with_spark(self) -> Iterator[Dict[str, Any]]:
+    def _iter_with_spark(self) -> Iterator[Dict[str, Any]]:  # noqa: ANN401
         """Iterate using Spark (supports deletion vectors on Databricks).
 
         This backend requires a working SparkSession (e.g., Databricks notebooks/jobs).
@@ -560,7 +560,7 @@ class DeltaLakeIterator:
         for row in df.toLocalIterator():
             yield row.asDict(recursive=True)
 
-    def _iter_with_deltalake(self) -> Iterator[Dict[str, Any]]:
+    def _iter_with_deltalake(self) -> Iterator[Dict[str, Any]]:  # noqa: ANN401
         """Iterate using deltalake library."""
         if self.sql_query is not None:
             raise RuntimeError(
@@ -598,7 +598,7 @@ class DeltaLakeIterator:
             for i in range(num_rows):
                 yield {col: batch_dict[col][i] for col in batch_dict}
 
-    def _iter_with_databricks_sql(self) -> Iterator[Dict[str, Any]]:
+    def _iter_with_databricks_sql(self) -> Iterator[Dict[str, Any]]:  # noqa: ANN401
         """Iterate using Databricks SQL Connector (for Unity Catalog tables).
 
         This is the recommended method for accessing Unity Catalog tables
@@ -666,7 +666,7 @@ class DeltaLakeIterator:
                     for row in batch:
                         yield dict(zip(columns, row))
 
-    def __iter__(self) -> Iterator[Dict[str, Any]]:
+    def __iter__(self) -> Iterator[Dict[str, Any]]:  # noqa: ANN401
         """Iterate over rows in the Delta Lake table.
 
         Yields:
@@ -766,11 +766,11 @@ class DeltaLakeDataset:
         """Return the number of rows in the table."""
         raise RuntimeError("__len__ is not supported in streaming mode.")
 
-    def __getitem__(self, idx: int) -> Dict[str, Any]:
+    def __getitem__(self, idx: int) -> NoReturn:
         """Get a specific row by index."""
         raise RuntimeError("__getitem__ is not supported in streaming mode.")
 
-    def __iter__(self) -> Iterator[Dict[str, Any]]:
+    def __iter__(self) -> Iterator[Dict[str, Any]]:  # noqa: ANN401
         """Iterate over rows in the dataset."""
         yield from self._data_iterator
 
@@ -832,7 +832,7 @@ class _LimitedDeltaLakeDataset:
         self._base = base
         self._limit = limit
 
-    def __iter__(self) -> Iterator[Dict[str, Any]]:
+    def __iter__(self) -> Iterator[Dict[str, Any]]:  # noqa: ANN401
         count = 0
         for row in self._base:
             if count >= self._limit:

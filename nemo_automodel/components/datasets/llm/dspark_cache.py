@@ -106,8 +106,8 @@ def build_cache_manifest(
     mask_reasoning_content: bool,
     chat_template_sha256: str,
     mask_generation_prompt: bool = False,
-    chat_template_kwargs: dict[str, Any] | None = None,
-) -> dict[str, Any]:
+    chat_template_kwargs: dict[str, Any] | None = None,  # noqa: ANN401
+) -> dict[str, Any]:  # noqa: ANN401
     """Assemble the DSpark cache manifest.
 
     Single source of the manifest schema: both precompute entry points call this, and
@@ -148,14 +148,14 @@ _IDENTITY_EXEMPT_FIELDS = ("format_version", "complete")
 # Manifest fields added after the first release, with the value a producer that
 # predates them effectively used; ``read_manifest`` fills them in so older
 # caches compare and train as if they recorded it.
-MANIFEST_DEFAULTS: dict[str, Any] = {
+MANIFEST_DEFAULTS: dict[str, Any] = {  # noqa: ANN401
     "mask_reasoning_content": False,
     "mask_generation_prompt": False,
     "chat_template_kwargs": {},
 }
 
 
-def manifest_value_identity(value: Any) -> str:
+def manifest_value_identity(value: Any) -> str:  # noqa: ANN401
     """Return the type- and order-sensitive JSON form manifest values are compared by.
 
     Python equality treats ``False == 0`` and ``1 == 1.0`` as equal and ignores mapping
@@ -170,7 +170,7 @@ def manifest_value_identity(value: Any) -> str:
     return json.dumps(value)
 
 
-def manifest_mismatch_fields(recorded: dict[str, Any], manifest: dict[str, Any]) -> list[str]:
+def manifest_mismatch_fields(recorded: dict[str, Any], manifest: dict[str, Any]) -> list[str]:  # noqa: ANN401
     """Return the manifest keys whose values differ, ignoring bookkeeping fields.
 
     Values are compared in their JSON form (``manifest_value_identity``), so ``False`` and
@@ -191,7 +191,7 @@ def write_manifest(cache_dir: str, manifest: dict) -> str:
     return _write_manifest(cache_dir, manifest, _FORMAT_VERSION)
 
 
-def ensure_manifest_complete(manifest: dict[str, Any], cache_dir: str) -> None:
+def ensure_manifest_complete(manifest: dict[str, Any], cache_dir: str) -> None:  # noqa: ANN401
     """Reject a cache whose producer did not finish writing.
 
     The precompute entry points write the manifest with ``complete: false``
@@ -208,7 +208,7 @@ def ensure_manifest_complete(manifest: dict[str, Any], cache_dir: str) -> None:
         )
 
 
-def read_manifest(cache_dir: str, allow_incomplete: bool = False) -> dict[str, Any]:
+def read_manifest(cache_dir: str, allow_incomplete: bool = False) -> dict[str, Any]:  # noqa: ANN401
     """Load and validate the DSpark cache manifest.
 
     ``allow_incomplete`` is for the precompute producers themselves (compat

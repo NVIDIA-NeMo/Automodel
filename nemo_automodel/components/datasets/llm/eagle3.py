@@ -32,7 +32,7 @@ from nemo_automodel.components.datasets.llm.offline_cache import sync_cache_phas
 logger = logging.getLogger(__name__)
 
 
-def _stack_batch(features: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
+def _stack_batch(features: list[dict[str, Any]]) -> dict[str, torch.Tensor]:  # noqa: ANN401
     """Stack a batch of pre-padded unshifted chat samples."""
     batch = {}
     for key in ("input_ids", "loss_mask", "attention_mask"):
@@ -126,7 +126,7 @@ def build_packed_eagle3_dataset(
     return packs
 
 
-def _pack_collate(features: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
+def _pack_collate(features: list[dict[str, list[int]]]) -> dict[str, torch.Tensor]:
     """Collate packed rows; ragged ``seq_lens`` is 0-padded to ``[B, max_docs]``."""
     batch = {}
     for key in ("input_ids", "loss_mask", "attention_mask", "position_ids", "doc_remaining"):
@@ -155,7 +155,7 @@ def build_eagle3_dataloader(
     packed_sequence_size: int = 0,
     dp_mesh=None,
     mask_generation_prompt: bool = False,
-    chat_template_kwargs: dict[str, Any] | None = None,
+    chat_template_kwargs: dict[str, Any] | None = None,  # noqa: ANN401
 ) -> DataLoader:
     """Build a dataloader backed by the repo's chat formatting utilities.
 
@@ -234,7 +234,7 @@ def build_eagle3_dataloader(
     #     every epoch boundary -- exactly when the abort surfaced (the first
     #     epoch ran fine). Keeping workers alive across epochs removes that
     #     re-fork entirely.
-    worker_kwargs: dict[str, Any] = {}
+    worker_kwargs: dict[str, Any] = {}  # noqa: ANN401
     if num_workers > 0:
         worker_kwargs["persistent_workers"] = True
         if torch.cuda.is_available():

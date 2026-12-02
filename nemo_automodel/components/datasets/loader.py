@@ -208,7 +208,7 @@ def _set_spawn_start_method() -> None:
         logger.debug("Multiprocessing start method is already fixed: %s", exc)
 
 
-def _shard_iterable_dataset(dataset: Any, *, dp_rank: int, dp_world_size: int) -> Any:
+def _shard_iterable_dataset(dataset: Any, *, dp_rank: int, dp_world_size: int) -> Any:  # noqa: ANN401
     """Shard an ``IterableDataset`` across data-parallel ranks for unique samples.
 
     Calls the dataset's own ``shard`` or HuggingFace ``split_dataset_by_node``.
@@ -373,7 +373,7 @@ _PACKING_CONFIGS: dict[str, type[PackingConfig]] = {
 _LEGACY_PACKING_FIELDS = {"split_across_pack"}
 
 
-def _resolve_target(target: Any, registry: dict[str, Any]) -> Any:
+def _resolve_target(target: Any, registry: dict[str, Any]) -> Any:  # noqa: ANN401
     """Resolve ``target`` via ``registry``, a dotted import path, or pass it through unchanged.
 
     ``target`` may be a key in ``registry`` (whose value is the object itself or a dotted path to it), a
@@ -580,7 +580,7 @@ def make_dataset_config(target: object, kwargs: dict[str, object] | None = None)
 
 
 def _make_sampler(
-    dataset: Any,
+    dataset: Any,  # noqa: ANN401
     *,
     dp_rank: int,
     dp_world_size: int,

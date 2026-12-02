@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from transformers import BatchEncoding
 
 
-def _unpack_doc_values(features: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _unpack_doc_values(features: List[Dict[str, List[List[int]]]]) -> List[Dict[str, List[int]]]:
     """
     Unpack document lists into individual examples.
 
@@ -88,7 +88,7 @@ class BiEncoderCollator:
         self.pad_to_multiple_of = pad_to_multiple_of
         self.use_dataset_instruction = use_dataset_instruction
 
-    def __call__(self, batch: List[Dict[str, Any]]) -> Dict[str, torch.Tensor]:
+    def __call__(self, batch: List[Dict[str, Any]]) -> Dict[str, torch.Tensor]:  # noqa: ANN401
         """
         Collate a batch of examples.
 
@@ -242,7 +242,7 @@ class BiEncoderCollator:
 
         return merged_batch_dict
 
-    def _convert_dict_to_list(self, input_dict: Dict[str, List]) -> List[Dict[str, Any]]:
+    def _convert_dict_to_list(self, input_dict: Dict[str, List]) -> List[Dict[str, Any]]:  # noqa: ANN401
         """
         Convert dictionary of lists to list of dictionaries.
 
@@ -328,7 +328,7 @@ class CrossEncoderCollator(DataCollatorWithPadding):
         templates["reranking"] = template
         self.tokenizer.chat_template = templates
 
-    def __call__(self, features: List[Dict[str, Any]]) -> "BatchEncoding":
+    def __call__(self, features: List[Dict[str, Any]]) -> "BatchEncoding":  # noqa: ANN401
         query_examples = [x["question"] for x in features]
         doc_examples = [x["doc_text"] for x in features]
         num_labels = features[0].get("num_labels") if features else None

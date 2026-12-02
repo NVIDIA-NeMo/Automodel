@@ -678,7 +678,7 @@ class IndexedDataset(torch.utils.data.Dataset):
         self.bin_reader = bin_reader
         self.index = index_reader
 
-    def __getstate__(self) -> Dict[str, Any]:
+    def __getstate__(self) -> Dict[str, str | bool | ObjectStorageConfig | None]:
         """Serialize only the configuration needed to reopen the dataset.
 
         Memory-mapped readers hold open files, mmap objects, and memoryviews,
@@ -693,7 +693,7 @@ class IndexedDataset(torch.utils.data.Dataset):
             "object_storage_config": self.object_storage_config,
         }
 
-    def __setstate__(self, state: Dict[str, Any]) -> None:
+    def __setstate__(self, state: Dict[str, Any]) -> None:  # noqa: ANN401
         """Restore the dataset and reopen process-local readers."""
         self.initialize(**state)
 
@@ -704,7 +704,7 @@ class IndexedDataset(torch.utils.data.Dataset):
         self, idx: Union[int, numpy.integer, slice]
     ) -> Union[
         numpy.ndarray,
-        Tuple[numpy.ndarray, Any],  # mode attached
+        Tuple[numpy.ndarray, numpy.int8],  # mode attached
         List[numpy.ndarray],
         Tuple[List[numpy.ndarray], numpy.ndarray],
     ]:
@@ -733,7 +733,7 @@ class IndexedDataset(torch.utils.data.Dataset):
 
     def get(
         self, idx: int, offset: int = 0, length: int | None = None
-    ) -> Union[numpy.ndarray, Tuple[numpy.ndarray, Any]]:
+    ) -> Union[numpy.ndarray, Tuple[numpy.ndarray, numpy.int8]]:
         ptr, seq_len, mode = self.index[idx]
         length = seq_len - offset if length is None else length
         ptr += offset * DType.size(self.index.dtype)

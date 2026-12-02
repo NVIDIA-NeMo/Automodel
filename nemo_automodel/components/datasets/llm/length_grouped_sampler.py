@@ -35,7 +35,7 @@ from __future__ import annotations
 import itertools
 import logging
 import time
-from typing import Any, Dict, Iterator
+from typing import Dict, Iterator
 
 import torch
 import torch.distributed as dist
@@ -168,10 +168,10 @@ class LengthGroupedSampler(Sampler[int]):
         """Set the epoch for deterministic per-epoch shuffling."""
         self.epoch = epoch
 
-    def state_dict(self) -> Dict[str, Any]:
+    def state_dict(self) -> Dict[str, int]:
         return {"yielded": self.yielded, "epoch": self.epoch}
 
-    def load_state_dict(self, state_dict: Dict[str, Any]) -> None:
+    def load_state_dict(self, state_dict: Dict[str, int]) -> None:
         self._next_yielded = state_dict["yielded"]
         self.epoch = state_dict["epoch"]
 

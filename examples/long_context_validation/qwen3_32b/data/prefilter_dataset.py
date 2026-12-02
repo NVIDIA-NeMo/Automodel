@@ -132,7 +132,7 @@ def parse_args() -> argparse.Namespace:
 # ---------------------------------------------------------------------------
 
 
-def clean_message(msg: Dict[str, Any]) -> Dict[str, Any]:
+def clean_message(msg: Dict[str, Any]) -> Dict[str, Any]:  # noqa: ANN401
     """Reduce a CoderForge message to a minimal, ChatDataset-safe OpenAI message.
 
     Drops the union-schema fields that would otherwise break normalization:
@@ -146,12 +146,12 @@ def clean_message(msg: Dict[str, Any]) -> Dict[str, Any]:
         A cleaned message dict with only the keys the chat template needs.
     """
     role = msg.get("role")
-    out: Dict[str, Any] = {"role": role, "content": msg.get("content") or ""}
+    out: Dict[str, Any] = {"role": role, "content": msg.get("content") or ""}  # noqa: ANN401
 
     if role == "assistant":
         tool_calls = msg.get("tool_calls")
         if isinstance(tool_calls, list) and tool_calls:
-            cleaned: List[Dict[str, Any]] = []
+            cleaned: List[Dict[str, Any]] = []  # noqa: ANN401
             for i, call in enumerate(tool_calls):
                 fn = call.get("function") or {}
                 args = fn.get("arguments")
@@ -181,7 +181,7 @@ def clean_message(msg: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
-def parse_and_clean(messages_str: str, tools_str: str | None) -> tuple[List[Dict[str, Any]], List[Dict] | None]:
+def parse_and_clean(messages_str: str, tools_str: str | None) -> tuple[List[Dict[str, Any]], List[Dict] | None]:  # noqa: ANN401
     """Parse the JSON-string ``messages``/``tools`` columns and clean messages.
 
     Args:
@@ -239,7 +239,7 @@ def add_token_lengths(dataset, tokenizer, num_proc: int | None = None):
 
     np = _auto_num_proc(len(dataset), num_proc)
 
-    def _measure(row: Dict[str, Any]) -> Dict[str, Any]:
+    def _measure(row: Dict[str, Any]) -> Dict[str, int | bool]:  # noqa: ANN401
         try:
             messages, tools = parse_and_clean(row["messages"], row.get("tools"))
             n = _tokenized_chat_length(tokenizer, messages, tools=tools)

@@ -96,7 +96,7 @@ _RESERVED_CHAT_TEMPLATE_KWARGS = frozenset(
 )
 
 
-def _validate_chat_template_kwargs(chat_template_kwargs: dict[str, Any] | None) -> dict[str, Any]:
+def _validate_chat_template_kwargs(chat_template_kwargs: dict[str, Any] | None) -> dict[str, Any]:  # noqa: ANN401
     """Return a copy of ``chat_template_kwargs`` (``{}`` for ``None``) after checking it can be forwarded.
 
     Raises:
@@ -118,12 +118,12 @@ def _validate_chat_template_kwargs(chat_template_kwargs: dict[str, Any] | None) 
 
 def _tokenize_chat(
     tokenizer: "PreTrainedTokenizer",
-    messages: List[Dict[str, Any]],
+    messages: List[Dict[str, Any]],  # noqa: ANN401
     *,
     tools: List[Dict] | None = None,
     truncation: Union[str, bool] = "do_not_truncate",
     seq_length: int | None = None,
-    **template_kwargs: Any,
+    **template_kwargs: Any,  # noqa: ANN401
 ) -> List[int]:
     """Tokenize chat messages without padding and return input ids.
 
@@ -206,7 +206,7 @@ def _is_consistent_render_prefix(
 
 def _build_multiturn_assistant_mask(
     tokenizer: "PreTrainedTokenizer",
-    formatted_text: List[Dict[str, Any]],
+    formatted_text: List[Dict[str, Any]],  # noqa: ANN401
     input_ids: List[int],
     *,
     tools: List[Dict] | None = None,
@@ -214,7 +214,7 @@ def _build_multiturn_assistant_mask(
     seq_length: int | None = None,
     unpadded_full_ids: "list[int] | None" = None,
     prefix_cache: "dict[int, list[int]] | None" = None,
-    template_kwargs: dict[str, Any] | None = None,
+    template_kwargs: dict[str, Any] | None = None,  # noqa: ANN401
 ) -> List[int]:
     """Build a fallback loss mask that supervises every assistant turn.
 
@@ -287,7 +287,7 @@ def _build_multiturn_assistant_mask(
     return assistant_mask
 
 
-def _masked_reasoning_message(message: Dict[str, Any]) -> Dict[str, Any]:
+def _masked_reasoning_message(message: Dict[str, Any]) -> Dict[str, Any]:  # noqa: ANN401
     """Return a copy of a message with reasoning_content removed."""
     masked = dict(message)
     masked["reasoning_content"] = ""
@@ -346,14 +346,14 @@ def _find_reasoning_span(full_segment: List[int], masked_segment: List[int]) -> 
 
 def _build_reasoning_mask(
     tokenizer: "PreTrainedTokenizer",
-    formatted_text: List[Dict[str, Any]],
+    formatted_text: List[Dict[str, Any]],  # noqa: ANN401
     input_ids: List[int],
     *,
     tools: List[Dict] | None = None,
     truncation: Union[str, bool] = "do_not_truncate",
     seq_length: int | None = None,
     unpadded_full_ids: "list[int] | None" = None,
-    template_kwargs: dict[str, Any] | None = None,
+    template_kwargs: dict[str, Any] | None = None,  # noqa: ANN401
 ) -> List[int]:
     """Build a token mask for reasoning_content spans inside assistant turns.
 
@@ -435,7 +435,7 @@ def _appended_generation_prompt_length(base_ids: list[int], generation_ids: list
 
 def _build_generation_prompt_mask(
     tokenizer: "PreTrainedTokenizer",
-    formatted_text: list[dict[str, Any]],
+    formatted_text: list[dict[str, Any]],  # noqa: ANN401
     input_ids: list[int],
     *,
     tools: list[dict] | None = None,
@@ -443,7 +443,7 @@ def _build_generation_prompt_mask(
     seq_length: int | None = None,
     unpadded_full_ids: list[int] | None = None,
     prefix_cache: dict[int, list[int]] | None = None,
-    template_kwargs: dict[str, Any] | None = None,
+    template_kwargs: dict[str, Any] | None = None,  # noqa: ANN401
 ) -> list[int]:
     """Mark the tokens of each assistant turn that the generation prompt supplies.
 
@@ -503,7 +503,7 @@ def _build_generation_prompt_mask(
     """
     generation_prompt_mask = [0] * len(input_ids)
     template_kwargs = template_kwargs or {}
-    render_kwargs: dict[str, Any] = dict(tools=tools, truncation=truncation, seq_length=seq_length, **template_kwargs)
+    render_kwargs: dict[str, Any] = dict(tools=tools, truncation=truncation, seq_length=seq_length, **template_kwargs)  # noqa: ANN401
 
     if unpadded_full_ids is None:
         unpadded_full_ids = _tokenize_chat(tokenizer, formatted_text, **render_kwargs)
@@ -939,7 +939,7 @@ def format_prompt_completion(
 
 def format_chat_template(
     tokenizer: "PreTrainedTokenizer",
-    formatted_text: List[Dict[str, Any]],
+    formatted_text: List[Dict[str, Any]],  # noqa: ANN401
     eos_token_id: int,
     pad_token_id: int,
     seq_length: int | None = None,
@@ -951,7 +951,7 @@ def format_chat_template(
     train_on_last_turn_only: bool = False,
     unshifted: bool = False,
     mask_generation_prompt: bool = False,
-    chat_template_kwargs: dict[str, Any] | None = None,
+    chat_template_kwargs: dict[str, Any] | None = None,  # noqa: ANN401
 ) -> Dict[str, List[int]]:
     """
     Format a chat template style example.

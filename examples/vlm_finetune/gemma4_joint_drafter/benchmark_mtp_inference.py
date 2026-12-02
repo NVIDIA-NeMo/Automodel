@@ -69,6 +69,7 @@ import os
 import sys
 import time
 from dataclasses import dataclass, field
+from types import ModuleType
 from typing import Any
 
 import torch
@@ -115,7 +116,7 @@ DEFAULT_PROMPTS: list[str] = [
 # ---------------------------------------------------------------------------
 
 
-def _import_transformers() -> Any:
+def _import_transformers() -> ModuleType:
     try:
         import transformers  # noqa: F401
     except ImportError as exc:  # pragma: no cover -- env error
@@ -160,7 +161,7 @@ class _ForwardCounter:
     def reset(self) -> None:
         self.count = 0
 
-    def __call__(self, _module: torch.nn.Module, _args: Any, _kwargs: Any) -> None:
+    def __call__(self, _module: torch.nn.Module, _args: Any, _kwargs: Any) -> None:  # noqa: ANN401
         self.count += 1
 
 
@@ -189,7 +190,7 @@ class RunStats:
         return self.new_tokens / self.target_forwards if self.target_forwards > 0 else 0.0
 
 
-def _format_prompt(tokenizer: Any, prompt_text: str) -> torch.Tensor:
+def _format_prompt(tokenizer: Any, prompt_text: str) -> torch.Tensor:  # noqa: ANN401
     """Apply the model's chat template to ``prompt_text``.
 
     Falls back to a raw tokenization when no chat template is registered.
@@ -209,7 +210,7 @@ def _format_prompt(tokenizer: Any, prompt_text: str) -> torch.Tensor:
 @torch.no_grad()
 def _generate(
     base: torch.nn.Module,
-    tokenizer: Any,
+    tokenizer: Any,  # noqa: ANN401
     input_ids: torch.Tensor,
     *,
     max_new_tokens: int,
@@ -232,7 +233,7 @@ def _generate(
     torch.cuda.synchronize()
     t0 = time.perf_counter()
 
-    generate_kwargs: dict[str, Any] = dict(
+    generate_kwargs: dict[str, Any] = dict(  # noqa: ANN401
         max_new_tokens=max_new_tokens,
         do_sample=False,
         temperature=1.0,
@@ -258,7 +259,7 @@ def _run_one_prompt(
     prompt_text: str,
     base: torch.nn.Module,
     drafter: torch.nn.Module | None,
-    tokenizer: Any,
+    tokenizer: Any,  # noqa: ANN401
     max_new_tokens: int,
     num_assistant_tokens: int,
     target_counter: _ForwardCounter,

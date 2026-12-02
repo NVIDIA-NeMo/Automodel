@@ -33,7 +33,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Sequence, TypedDict
+from typing import TYPE_CHECKING, Any, Sequence, TypedDict
 
 from nemo_automodel.components.datasets.llm.retrieval_dataset import (
     EXAMPLE_TEMPLATE,
@@ -42,6 +42,9 @@ from nemo_automodel.components.datasets.llm.retrieval_dataset import (
     RetrievalTransform,
 )
 from nemo_automodel.shared.import_utils import safe_import
+
+if TYPE_CHECKING:
+    from datasets import Dataset
 
 _VALID_MODEL_TYPES = ("bi_encoder", "cross_encoder")
 _NORMALIZED_RETRIEVAL_FORMAT = "nemo_automodel_normalized_vl_retrieval_arrow"
@@ -122,7 +125,7 @@ def _load_arrow_shards(paths: Sequence[Path]):
     return shards[0] if len(shards) == 1 else datasets.concatenate_datasets(shards)
 
 
-def _decode_image_bytes(image_bytes: bytes | None) -> Any:
+def _decode_image_bytes(image_bytes: bytes | None) -> Any:  # noqa: ANN401
     if not image_bytes:
         return ""
     has_pil, image_module = safe_import("PIL.Image")
@@ -135,12 +138,12 @@ def _decode_image_bytes(image_bytes: bytes | None) -> Any:
 class NormalizedArrowCorpusDataset(AbstractDataset):
     """Local Arrow corpus addressable by document id."""
 
-    def __init__(self, dataset: Any, path: str) -> None:
+    def __init__(self, dataset: Dataset, path: str) -> None:
         self.path = path
         self.data = dataset
         self.docid2idx = {str(doc_id): idx for idx, doc_id in enumerate(self.data["id"])}
 
-    def get_document_by_id(self, doc_id: str) -> dict[str, Any]:
+    def get_document_by_id(self, doc_id: str) -> dict[str, Any]:  # noqa: ANN401
         """Return one normalized corpus document by ID."""
         row = self.data[self.docid2idx[str(doc_id)]]
         example = deepcopy(EXAMPLE_TEMPLATE)
@@ -157,7 +160,7 @@ class NormalizedArrowCorpusDataset(AbstractDataset):
         return sorted(self.docid2idx.keys())
 
 
-def _load_metadata(bundle_root: Path) -> dict[str, Any]:
+def _load_metadata(bundle_root: Path) -> dict[str, Any]:  # noqa: ANN401
     metadata_path = bundle_root / "metadata.json"
     if not metadata_path.is_file():
         raise FileNotFoundError(f"Normalized retrieval metadata not found: {metadata_path}")
@@ -179,7 +182,7 @@ def _load_metadata(bundle_root: Path) -> dict[str, Any]:
     return metadata
 
 
-def _load_corpus_dict(bundle_root: Path, metadata: dict[str, Any]) -> dict[str, CorpusInfo]:
+def _load_corpus_dict(bundle_root: Path, metadata: dict[str, Any]) -> dict[str, CorpusInfo]:  # noqa: ANN401
     corpus_dict = {}
     for corpus_meta in metadata.get("corpora", []):
         corpus_id = corpus_meta["corpus_id"]
@@ -245,7 +248,7 @@ def _merge_corpus_dicts(corpus_dicts: Sequence[dict[str, CorpusInfo]]) -> dict[s
     return merged
 
 
-def _select_source_samples(dataset: Any, num_samples: int | None, *, seed: int) -> Any:
+def _select_source_samples(dataset: Dataset, num_samples: int | None, *, seed: int) -> Dataset:
     if num_samples is None:
         return dataset
     if num_samples > len(dataset):
@@ -263,7 +266,7 @@ def _load_normalized_bundle_components(
     *,
     num_samples: int | None,
     seed: int,
-) -> tuple[Any, dict[str, CorpusInfo]]:
+) -> tuple[Any, dict[str, CorpusInfo]]:  # noqa: ANN401
     metadata = _load_metadata(bundle_root)
     if "sources" in metadata:
         datasets = _import_datasets()
@@ -328,7 +331,7 @@ def make_normalized_retrieval_dataset(
     cycle_positive_docs: bool = False,
     use_text_in_document: bool = False,
     data_dir_list: NormalizedDataPath | None = None,
-) -> Any:
+) -> Dataset:
     """Build a normalized portable retrieval dataset from local Arrow bundles.
 
     Args:
@@ -421,7 +424,7 @@ class NormalizedRetrievalDatasetConfig:
     use_text_in_document: bool = False
     data_dir_list: NormalizedDataPath | None = None
 
-    def build(self) -> Any:
+    def build(self) -> Dataset:
         """Build the normalized retrieval dataset."""
         return make_normalized_retrieval_dataset(
             data_path=self.data_path,

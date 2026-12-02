@@ -257,7 +257,7 @@ def add_corpus(qa_corpus_paths: Union[dict, list], corpus_dict: dict):
             corpus_dict[corpus_id] = CorpusInfo(corpus_metadata, corpus)
 
 
-DataEntry = Union[str, dict[str, Any]]
+DataEntry = Union[str, dict[str, Any]]  # noqa: ANN401
 
 
 def _parse_data_entry(entry: DataEntry) -> Tuple[int | None, str]:

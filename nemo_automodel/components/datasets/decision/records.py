@@ -82,7 +82,7 @@ def pad_and_shard_records(
     return padded[rank::world_size]
 
 
-def load_records(path: str | Path, limit: int | None = None) -> list[dict[str, Any]]:
+def load_records(path: str | Path, limit: int | None = None) -> list[dict[str, Any]]:  # noqa: ANN401
     """Read a JSONL split, requiring unique nonempty stringified record IDs.
 
     Validate before distributed padding, which may intentionally repeat records.
@@ -119,7 +119,7 @@ def load_records(path: str | Path, limit: int | None = None) -> list[dict[str, A
     return records
 
 
-def validate_record(record: dict[str, Any]) -> None:
+def validate_record(record: dict[str, Any]) -> None:  # noqa: ANN401
     """Raise ``ValueError`` if a record is not a well-formed SystemOne example."""
     if "state" not in record:
         raise ValueError(f"record {record.get('id')!r} has no state")
@@ -175,7 +175,7 @@ def validate_record(record: dict[str, Any]) -> None:
             )
 
 
-def canonical_option_ids(question: dict[str, Any]) -> list[str]:
+def canonical_option_ids(question: dict[str, Any]) -> list[str]:  # noqa: ANN401
     """All option ids of a question (order-free set semantics; used for validation)."""
     qtype = question["type"]
     if qtype == "noul":
@@ -197,7 +197,7 @@ class QuestionTarget:
     soft_labels: tuple[float, ...] | None = None  # distribution aligned with option_ids
 
 
-def question_targets(record: dict[str, Any], option_orders: dict[str, Iterable[str]]) -> list[QuestionTarget]:
+def question_targets(record: dict[str, Any], option_orders: dict[str, Iterable[str]]) -> list[QuestionTarget]:  # noqa: ANN401
     """Align a record's answers, rewards and soft labels with the option order a model uses.
 
     Args:

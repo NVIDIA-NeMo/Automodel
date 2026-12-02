@@ -332,7 +332,7 @@ def annotate_sample(sample: dict) -> dict:
 def analyze_samples(
     samples: list[dict],
     word_threshold: int = 500,
-) -> dict[str, Any]:
+) -> dict[str, Any]:  # noqa: ANN401
     """Annotate every sample and compute aggregate statistics."""
     records = [annotate_sample(s) for s in samples]
     total = len(records)

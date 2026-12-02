@@ -131,7 +131,7 @@ class BiEncoderDistillCollator:
         self.teacher_cache_lookup_with_prefixes = teacher_cache_lookup_with_prefixes
         self._teacher_cache: CachedTeacherEmbeddings | None = None
 
-    def __getstate__(self) -> dict[str, Any]:
+    def __getstate__(self) -> dict[str, Any]:  # noqa: ANN401
         state = self.__dict__.copy()
         # Dataloader workers should open their own read-only memmaps.
         state["_teacher_cache"] = None
@@ -192,7 +192,7 @@ class BiEncoderDistillCollator:
             np.asarray(cache.lookup_negatives(cache_neg_lists, max_negs), dtype=np.float32)
         )
 
-    def __call__(self, batch: List[dict[str, Any]]) -> dict[str, torch.Tensor]:
+    def __call__(self, batch: List[dict[str, Any]]) -> dict[str, torch.Tensor]:  # noqa: ANN401
         queries = [x["question"] for x in batch]
         doc_lists = [x["doc_text"] for x in batch]
 

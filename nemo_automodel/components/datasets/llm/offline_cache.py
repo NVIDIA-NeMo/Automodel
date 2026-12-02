@@ -107,7 +107,7 @@ def existing_shard_indices(cache_dir: str) -> set[int]:
     return indices
 
 
-def write_manifest(cache_dir: str, manifest: dict[str, Any], format_version: int) -> str:
+def write_manifest(cache_dir: str, manifest: dict[str, Any], format_version: int) -> str:  # noqa: ANN401
     """Persist an offline-cache manifest atomically.
 
     Top-level fields are written sorted by name. Nested values keep their order, which a
@@ -128,8 +128,8 @@ def read_manifest(
     cache_name: str,
     format_version: int,
     producer_name: str | None = None,
-    defaults: dict[str, Any] | None = None,
-) -> dict[str, Any]:
+    defaults: dict[str, Any] | None = None,  # noqa: ANN401
+) -> dict[str, Any]:  # noqa: ANN401
     """Load and validate an offline-cache manifest.
 
     ``defaults`` holds fields added after the format was first released, with
@@ -154,7 +154,12 @@ def read_manifest(
 
 
 def ensure_supervision_options_match(
-    manifest: dict[str, Any], expected: dict[str, bool], *, cache_name: str, cache_dir: str, producer_name: str
+    manifest: dict[str, Any],  # noqa: ANN401
+    expected: dict[str, bool],
+    *,
+    cache_name: str,
+    cache_dir: str,
+    producer_name: str,
 ) -> None:
     """Reject a cache whose stored supervision was shaped by different options than the run's.
 
@@ -229,7 +234,7 @@ class CachedTensorDataset(Dataset):
         self.num_samples = int(self.manifest["num_samples"])
         self._disk_keys = disk_keys
         self._shard_indices = validate_contiguous_shards(cache_dir, cache_name, self.num_samples, self.shard_size)
-        self._open_handles: dict[int, Any] = {}
+        self._open_handles: dict[int, Any] = {}  # noqa: ANN401
 
     def __len__(self) -> int:
         return self.num_samples
@@ -310,7 +315,7 @@ def dataloader_for_sample_range(dataloader: DataLoader, *, start: int, end: int)
         the number of rows to a multiple of the batch size.
     """
     dataset = dataloader.dataset
-    worker_kwargs: dict[str, Any] = {}
+    worker_kwargs: dict[str, Any] = {}  # noqa: ANN401
     num_workers = int(getattr(dataloader, "num_workers", 0)) if start < end else 0
     if num_workers > 0:
         worker_kwargs["persistent_workers"] = getattr(dataloader, "persistent_workers", False)

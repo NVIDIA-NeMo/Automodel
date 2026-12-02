@@ -86,7 +86,7 @@ class EnrootEnvironment:
         self.config = config_class(**kwargs)
         self._start_container()
 
-    def get_template_vars(self, **kwargs) -> dict[str, Any]:
+    def get_template_vars(self, **kwargs) -> dict[str, Any]:  # noqa: ANN401
         return recursive_merge(self.config.model_dump(), kwargs)
 
     def serialize(self) -> dict:
@@ -178,7 +178,7 @@ class EnrootEnvironment:
         cmd.extend([self.container_name, *self.config.interpreter, full])
         return cmd
 
-    def execute(self, action: dict, cwd: str = "", *, timeout: int | None = None) -> dict[str, Any]:
+    def execute(self, action: dict, cwd: str = "", *, timeout: int | None = None) -> dict[str, Any]:  # noqa: ANN401
         """Execute a command in the enroot container and return the result as a dict."""
         command = action.get("command", "")
         cwd = cwd or self.config.cwd

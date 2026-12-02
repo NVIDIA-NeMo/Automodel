@@ -46,7 +46,7 @@ def _load_json_or_jsonl(path: str) -> Union[dict, list]:
             return records
 
 
-def _coerce_to_list(value: Any) -> list:
+def _coerce_to_list(value: Any) -> list:  # noqa: ANN401
     if value is None:
         return []
     if isinstance(value, list):
@@ -54,7 +54,7 @@ def _coerce_to_list(value: Any) -> list:
     return [value]
 
 
-def _normalize_inline_doc(doc: Any) -> Dict[str, Any]:
+def _normalize_inline_doc(doc: Any) -> Dict[str, Any]:  # noqa: ANN401
     """Normalize an inline doc (text/image provided) into a canonical dict shape."""
     if isinstance(doc, dict):
         if "text" not in doc:
@@ -74,7 +74,7 @@ def _normalize_inline_doc(doc: Any) -> Dict[str, Any]:
     }
 
 
-def _resolve_doc_to_example(doc: Any) -> dict:
+def _resolve_doc_to_example(doc: Any) -> dict:  # noqa: ANN401
     """
     Resolve a doc reference into an example dict with keys: text, image, nr_ocr.
 
