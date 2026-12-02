@@ -46,6 +46,8 @@ ring-wise (``p2p``) and sliding-window layers all-gather K/V (``all_gather``, th
 supports sliding windows). Unpacked (BSHD) inputs raise under context parallelism.
 """
 
+from typing import TYPE_CHECKING, cast
+
 import torch
 import torch.distributed as dist
 from torch import nn
@@ -56,6 +58,9 @@ from torch.distributed.tensor.parallel import ColwiseParallel, ParallelStyle, Ro
 
 from nemo_automodel.components.distributed.optimized_tp_plans import VocabParallelEmbedding
 from nemo_automodel.components.distributed.parallelizer import ModelParallelizer
+
+if TYPE_CHECKING:
+    from nemo_automodel.components.models.dory.model import DoryAttention, DoryForCausalLM
 
 
 class _MixerTensorParallel(ParallelStyle):
@@ -70,16 +75,19 @@ class _MixerTensorParallel(ParallelStyle):
 
     Args:
         param_names: Names of the mixer's per-channel scale parameters.
+        is_attention: Whether the mixer is a :class:`DoryAttention` (else a :class:`DoryMLP`).
     """
 
-    def __init__(self, param_names: tuple[str, ...]):
-        """Record the scale parameters to shard.
+    def __init__(self, param_names: tuple[str, ...], is_attention: bool) -> None:
+        """Record the scale parameters to shard and the mixer kind.
 
         Args:
             param_names: Names of the mixer's per-channel scale parameters (1-D ``[q_size]`` or ``[intermediate]``).
+            is_attention: Whether the mixer is a :class:`DoryAttention` (its head counts then become per-rank).
         """
         super().__init__()
         self.param_names = param_names
+        self.is_attention = is_attention
 
     def _apply(self, module: nn.Module, device_mesh: DeviceMesh) -> nn.Module:
         """Shard the scales and switch ``module`` to its per-rank shard, in place.
@@ -95,21 +103,22 @@ class _MixerTensorParallel(ParallelStyle):
             module's GQA groups) become per-rank values.
         """
         for name in self.param_names:
-            param = getattr(module, name)
+            param = module.get_parameter(name)
             sharded = distribute_tensor(param, device_mesh, [Shard(0)], src_data_rank=self.src_data_rank)
             module.register_parameter(name, nn.Parameter(sharded, requires_grad=param.requires_grad))
         tp_size = device_mesh.size()
         module.tp_group = device_mesh.get_group()
-        if hasattr(module, "num_kv_heads"):  # attention
-            module.num_heads //= tp_size
-            module.num_kv_heads //= tp_size
-            module.q_size //= tp_size
-            module.kv_size //= tp_size
-            te_attn = getattr(module, "te_attn", None)
+        if self.is_attention:
+            attention = cast("DoryAttention", module)
+            attention.num_heads //= tp_size
+            attention.num_kv_heads //= tp_size
+            attention.q_size //= tp_size
+            attention.kv_size //= tp_size
+            te_attn = attention.te_attn
             if te_attn is not None:
                 te_attn.tp_size = tp_size
                 te_attn.num_gqa_groups_per_partition = te_attn.num_gqa_groups // tp_size
-                te_attn.set_tensor_parallel_group(module.tp_group)
+                te_attn.set_tensor_parallel_group(attention.tp_group)
         return module
 
 
@@ -130,7 +139,7 @@ def dory_tensor_parallel_plan(model: nn.Module) -> dict[str, ParallelStyle]:
             column, row, scales = ("gate_proj", "up_proj"), "down_proj", ("suv_gate", "suv_up")
         else:
             column, row, scales = ("q_proj", "g_proj", "k_proj", "v_proj"), "o_proj", ("sqk", "s_gate")
-        plan[mixer] = _MixerTensorParallel(scales)
+        plan[mixer] = _MixerTensorParallel(scales, is_attention=layer_type != "mlp")
         plan.update({f"{mixer}.{name}": ColwiseParallel() for name in column})
         plan[f"{mixer}.{row}"] = RowwiseParallel()
     # ColwiseParallel shards every parameter of the head along dim 0: the weight rows and the per-vocab logit_scale.
@@ -152,18 +161,18 @@ def _configure_context_parallel_attention(model: nn.Module, cp_mesh: DeviceMesh)
     Raises:
         ValueError: If the model does not use Transformer Engine attention (``backend.attn='te'``).
     """
-    backbone = getattr(model, "backbone", None)
-    if getattr(getattr(model, "backend", None), "attn", None) != "te" or backbone is None:
+    dory = cast("DoryForCausalLM", model)
+    if dory.backend.attn != "te":
         raise ValueError(
             "Dory context parallelism requires Transformer Engine attention (backend.attn='te') and packed sequences."
         )
     cp_group = cp_mesh.get_group()
     cp_ranks = dist.get_process_group_ranks(cp_group)
     cp_stream = torch.cuda.Stream()
-    for layer in backbone.layers:
+    for layer in dory.backbone.layers:
         if not layer.is_attention:
             continue
-        attention = layer.mixer
+        attention = cast("DoryAttention", layer.mixer)
         # TE context parallelism supports sliding windows with the all-gather and all-to-all exchanges only.
         cp_comm_type = "all_gather" if attention.window is not None else "p2p"
         attention.te_attn.set_context_parallel_group(cp_group, cp_ranks, cp_stream, cp_comm_type=cp_comm_type)
@@ -206,8 +215,8 @@ class DoryModelParallelizer(ModelParallelizer):
                 f"Dory tensor parallelism splits whole heads: num_attention_heads ({config.num_attention_heads}) and "
                 f"num_key_value_heads ({config.num_key_value_heads}) must be divisible by tp_size ({tp_size})."
             )
-        backend = getattr(model, "backend", None)
-        if getattr(backend, "linear", "torch") != "torch" or getattr(backend, "te_quantization", None) is not None:
+        backend = cast("DoryForCausalLM", model).backend
+        if backend.linear != "torch" or backend.te_quantization is not None:
             raise ValueError("Dory tensor parallelism requires backend.linear='torch' without te_fp8 / te_nvfp4.")
 
     def _apply(self, model: nn.Module, device_mesh: DeviceMesh, *args, **kwargs) -> nn.Module:
@@ -268,10 +277,10 @@ class DoryModelParallelizer(ModelParallelizer):
         Returns:
             None. The root unit itself is created by the caller.
         """
-        backbone = getattr(module, "backbone", None)
-        root_layers = frozenset(getattr(module, "fsdp_root_layers", None) or ())
+        dory = cast("DoryForCausalLM", module)
+        root_layers = frozenset(dory.fsdp_root_layers)
         pp = "pp" in (mesh.mesh_dim_names or ()) and mesh["pp"].size() > 1
-        if not root_layers or backbone is None or pp:
+        if not root_layers or pp:
             return super()._apply_fsdp_sharding(
                 module,
                 mesh,
@@ -283,7 +292,7 @@ class DoryModelParallelizer(ModelParallelizer):
                 reshard_after_forward,
                 **kwargs,
             )
-        units = [layer for layer in backbone.layers if layer.layer_idx not in root_layers]
+        units = [layer for layer in dory.backbone.layers if layer.layer_idx not in root_layers]
         for i, layer in enumerate(units):
             self._fully_shard_module(
                 layer,

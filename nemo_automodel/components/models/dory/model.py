@@ -90,7 +90,6 @@ __all__ = [
     "LoopSchedule",
     "justnorm",
     "slerp_with_alpha",
-    "ngpt_weight_specs",
 ]
 
 NGPT_EPS = 1e-6
@@ -607,7 +606,7 @@ class DoryAttention(nn.Module):
         # (sliding_window + 1 keys). Transformers, vLLM and llama.cpp use `sliding_window` keys instead, which differs
         # from training on positions >= sliding_window.
         self.window = config.sliding_window if self.layer_type == "sliding_attention" else None
-        self.attn_impl = getattr(backend, "attn", "sdpa") if backend is not None else "sdpa"
+        self.attn_impl = backend.attn if backend is not None else "sdpa"
         # Set by the parallelizer: the tensor-parallel group (the head counts above then become per-rank) and the
         # context-parallel size (TE attention then exchanges K/V across the context-parallel group).
         self.tp_group: dist.ProcessGroup | None = None
@@ -622,6 +621,17 @@ class DoryAttention(nn.Module):
                 softmax_scale=self.softmax_scale,
                 attention_dropout=0.0,
             )
+
+    def ngpt_weights(self) -> list[tuple[torch.Tensor, int]]:
+        """The projection weights kept on the unit sphere.
+
+        Returns:
+            ``(weight, axis)`` pairs of the parameter objects themselves (plain tensors or DTensors, not copies):
+            ``q_proj`` / ``k_proj`` / ``v_proj`` / ``g_proj`` ``[out, hidden]`` normalized per row (axis 1, over the
+            hidden input), and ``o_proj`` ``[hidden, q_size]`` normalized per column (axis 0, over the hidden output).
+        """
+        rows = [(p.weight, 1) for p in (self.q_proj, self.k_proj, self.v_proj, self.g_proj)]
+        return rows + [(self.o_proj.weight, 0)]
 
     # Opaque to torch.compile: Inductor's own half-rotation kernels measured ~4x slower than TE's on H100.
     @torch.compiler.disable
@@ -888,6 +898,16 @@ class DoryMLP(nn.Module):
         # Set by the parallelizer: the tensor-parallel group over which the intermediate dimension is sharded.
         self.tp_group: dist.ProcessGroup | None = None
 
+    def ngpt_weights(self) -> list[tuple[torch.Tensor, int]]:
+        """The projection weights kept on the unit sphere.
+
+        Returns:
+            ``(weight, axis)`` pairs of the parameter objects themselves (plain tensors or DTensors, not copies):
+            ``gate_proj`` / ``up_proj`` ``[intermediate, hidden]`` normalized per row (axis 1, over the hidden input),
+            and ``down_proj`` ``[hidden, intermediate]`` normalized per column (axis 0, over the hidden output).
+        """
+        return [(self.gate_proj.weight, 1), (self.up_proj.weight, 1), (self.down_proj.weight, 0)]
+
     def forward(self, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
         """nGPT SwiGLU MLP.
 
@@ -941,6 +961,7 @@ class DoryBlock(nn.Module):
         self.is_attention = config.layer_types[layer_idx] != "mlp"
         self.alpha_scale = config.ngpt_alpha_init / config.initializer_range
         std = config.initializer_range
+        self.mixer: DoryAttention | DoryMLP
         if self.is_attention:
             self.mixer = DoryAttention(config, layer_idx, backend)
             self.attn_alpha = nn.Parameter(torch.full((config.hidden_size,), std))
@@ -1275,6 +1296,14 @@ class DoryLMHead(nn.Linear):
         logits = super().forward(hidden_states)
         return (self.effective_scale() * logits).to(logits.dtype)
 
+    def ngpt_weights(self) -> list[tuple[torch.Tensor, int]]:
+        """The output projection weight kept on the unit sphere.
+
+        Returns:
+            ``[(weight, 1)]``: the ``[vocab, hidden]`` parameter itself, normalized per row (over the hidden input).
+        """
+        return [(self.weight, 1)]
+
     def logits_weight(self) -> torch.Tensor:
         """Weight ``W`` with the logit scale folded in (``logits == hidden @ W.T``), for fused linear CE.
 
@@ -1346,25 +1375,42 @@ class DoryPreTrainedModel(PreTrainedModel):
         # nGPT init: random rows projected onto the unit sphere along the hidden dimension (see
         # ngpt_weight_specs); learned scales start at initializer_range (effective value 1 after their
         # fixed factors). ``transformers.initialization`` skips parameters loaded from a checkpoint.
+        # Transformers' ``_init_weights`` contract visits every submodule, so it dispatches on the module class.
         from transformers import initialization as init
 
         std = self.config.initializer_range
-        for weight, axis in _module_ngpt_specs(module):
-            if getattr(weight, "_is_hf_initialized", False):
-                continue
-            init.normal_(weight, 0.0, std)
-            # Shard-local with a reduction across shards: also correct for FSDP2 DTensor and CPU-offloaded shards.
-            normalize_ngpt_weight_(weight, axis, NGPT_EPS)
         if isinstance(module, DoryLMHead):
+            self._init_ngpt_weights(module.ngpt_weights())
             init.constant_(module.logit_scale, std)
         elif isinstance(module, DoryAttention):
+            self._init_ngpt_weights(module.ngpt_weights())
             init.constant_(module.sqk, std)
             init.constant_(module.s_gate, std)
         elif isinstance(module, DoryMLP):
+            self._init_ngpt_weights(module.ngpt_weights())
             init.ones_(module.suv_gate)
             init.ones_(module.suv_up)
+        elif isinstance(module, nn.Embedding):
+            self._init_ngpt_weights([(module.weight, 1)])
         elif isinstance(module, DoryBlock):
             init.constant_(module.attn_alpha if module.is_attention else module.mlp_alpha, std)
+
+    def _init_ngpt_weights(self, weights: list[tuple[torch.Tensor, int]]) -> None:
+        """Draw canonical weights from ``N(0, initializer_range)`` and project them onto the unit sphere, in place.
+
+        Args:
+            weights: ``(weight, axis)`` pairs (plain tensors or DTensor / CPU-offloaded shards); weights that
+                Transformers marks as loaded from a checkpoint (``_is_hf_initialized``) are skipped.
+        """
+        from transformers import initialization as init
+
+        for weight, axis in weights:
+            # Flag set by Transformers' loading on the parameters it filled; it has no accessor.
+            if getattr(weight, "_is_hf_initialized", False):
+                continue
+            init.normal_(weight, 0.0, self.config.initializer_range)
+            # Shard-local with a reduction across shards: also correct for FSDP2 DTensor and CPU-offloaded shards.
+            normalize_ngpt_weight_(weight, axis, NGPT_EPS)
 
 
 @dataclass
@@ -1544,12 +1590,21 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
         return old_lm_head
 
     def ngpt_weight_specs(self) -> list[tuple[str, torch.Tensor, int]]:
-        """Weights to re-normalize after each optimizer step (see :func:`ngpt.normalize_ngpt_weights`).
+        """Weights kept on the unit sphere, re-normalized after each optimizer step (see
+        :func:`ngpt.normalize_ngpt_weights`).
 
         Returns:
-            ``(name, parameter, axis)`` triples, see :func:`ngpt_weight_specs`.
+            ``(name, parameter, axis)`` triples in module order (embedding, blocks, LM head): the parameter's qualified
+            name in this model, the parameter itself (a ``[out, in]`` plain tensor or DTensor, possibly FSDP2 /
+            tensor-parallel sharded, not a copy) and the normalized axis (1: rows over the input dimension, 0:
+            columns over the output dimension).
         """
-        return ngpt_weight_specs(self)
+        weights = [(self.backbone.embeddings.weight, 1)]
+        for layer in self.backbone.layers:
+            weights += layer.mixer.ngpt_weights()
+        weights += self.lm_head.ngpt_weights()
+        by_id = {id(p): n for n, p in self.named_parameters()}
+        return [(by_id[id(weight)], weight, axis) for weight, axis in weights if id(weight) in by_id]
 
     def on_train_step_start(
         self, step: int, dp_group: torch.distributed.ProcessGroup | None = None
@@ -1729,11 +1784,13 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
                 raise ValueError("Packed THD input requires position_ids.")
             positions = position_ids.reshape(-1)
             for key in ("cu_seqlens", "cu_seqlens_padded"):
-                if isinstance(kwargs.get(key), torch.Tensor):
-                    value = kwargs[key].reshape(-1)
+                value = kwargs.get(key)
+                if value is not None:
+                    value = value.reshape(-1)
                     kwargs[key] = value[value != -1000].contiguous()
-            if isinstance(kwargs.get("max_seqlen"), torch.Tensor):
-                kwargs["max_seqlen"] = int(kwargs["max_seqlen"].item())
+            if kwargs.get("max_seqlen") is not None:
+                # A one-element tensor (collated batches) or an int.
+                kwargs["max_seqlen"] = int(kwargs["max_seqlen"])
             attention_mask = None
         else:
             if use_cache and past_key_values is None:
@@ -1790,51 +1847,6 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
 # ---------------------------------------------------------------------------------------------------
 # nGPT weight normalization (training): the unit-sphere projection applied after every optimizer step.
 # ---------------------------------------------------------------------------------------------------
-
-
-def _module_ngpt_specs(module: nn.Module) -> list[tuple[torch.Tensor, int]]:
-    """Canonical (unit-sphere) weights that ``module`` owns directly (not recursive).
-
-    Args:
-        module: Any submodule of a Dory model.
-
-    Returns:
-        ``(weight, axis)`` pairs of the module's own parameter objects (plain tensors or DTensors, not copies); empty
-        for modules without canonical weights.
-    """
-    # (weight, axis): axis=1 normalizes each row over the hidden input dim; axis=0 normalizes each
-    # column over the hidden output dim.
-    if isinstance(module, DoryAttention):
-        return [(m.weight, 1) for m in (module.q_proj, module.k_proj, module.v_proj, module.g_proj)] + [
-            (module.o_proj.weight, 0)
-        ]
-    if isinstance(module, DoryMLP):
-        return [(module.gate_proj.weight, 1), (module.up_proj.weight, 1), (module.down_proj.weight, 0)]
-    if isinstance(module, nn.Embedding):
-        return [(module.weight, 1)]
-    if isinstance(module, DoryLMHead):
-        return [(module.weight, 1)]
-    return []
-
-
-def ngpt_weight_specs(model: nn.Module) -> list[tuple[str, torch.Tensor, int]]:
-    """Return ``(name, parameter, axis)`` for every Dory weight kept on the unit sphere.
-
-    Args:
-        model: A Dory model or a module containing one (possibly FSDP2 / tensor-parallel sharded).
-
-    Returns:
-        Triples of the parameter's qualified name in ``model``, the parameter itself (a ``[out, in]`` plain tensor or
-        DTensor, not a copy) and the normalized axis (1: rows over the input dimension, 0: columns over the output
-        dimension).
-    """
-    by_id = {id(p): n for n, p in model.named_parameters()}
-    specs = []
-    for module in model.modules():
-        for weight, axis in _module_ngpt_specs(module):
-            if id(weight) in by_id:
-                specs.append((by_id[id(weight)], weight, axis))
-    return specs
 
 
 DoryForCausalLM.parallelizer = PARALLELIZER

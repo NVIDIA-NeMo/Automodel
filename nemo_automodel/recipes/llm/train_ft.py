@@ -30,6 +30,7 @@ import inspect
 import logging
 import pathlib
 import time
+from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
@@ -61,6 +62,7 @@ from nemo_automodel._transformers.infrastructure import (
     instantiate_infrastructure,
 )
 from nemo_automodel._transformers.utils import apply_cache_compatibility_patches
+from nemo_automodel.components.checkpoint.utils import unwrap_ddp_model
 from nemo_automodel.components.config._arg_parser import parse_args_and_load_config
 from nemo_automodel.components.config.loader import ConfigNode
 from nemo_automodel.components.cuda_graphs import PartialCudaGraphManager
@@ -141,20 +143,27 @@ logger = logging.getLogger(__name__)
 # ---------------------------
 #  Stateless helper functions
 # ---------------------------
-def _hook_owner(model_part: nn.Module) -> nn.Module:
-    """The module that defines a model part's optional training hooks: the wrapped model under DDP.
+def _model_training_hooks(
+    model_part: nn.Module,
+) -> tuple[
+    Callable[[int, torch.distributed.ProcessGroup | None], dict[str, float] | None] | None,
+    Callable[[Optimizer], None] | None,
+]:
+    """Return a model part's optional ``(on_train_step_start, on_optimizer_step)`` hooks, ``None`` where absent.
 
-    ``DistributedDataParallel`` does not expose its module's methods, while FSDP2 keeps the model's own class.
+    Model parts are arbitrary ``nn.Module`` classes (Automodel's own and Transformers') with no shared interface
+    for optional per-step training hooks, so this is the one place that looks them up by name, on the module that
+    DDP wraps (DDP does not expose its module's methods).
 
     Args:
         model_part: A model part as held by the recipe (possibly DDP-wrapped).
 
     Returns:
-        ``model_part.module`` for a ``DistributedDataParallel`` wrapper, else ``model_part`` itself.
+        The bound ``on_train_step_start(step, dp_group)`` and ``on_optimizer_step(optimizer)`` methods of the model,
+        each ``None`` when the model does not define it.
     """
-    if isinstance(model_part, nn.parallel.DistributedDataParallel):
-        return model_part.module
-    return model_part
+    owner = unwrap_ddp_model(model_part)
+    return getattr(owner, "on_train_step_start", None), getattr(owner, "on_optimizer_step", None)
 
 
 def _get_model_name(cfg_model):
@@ -1762,7 +1771,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         """
         metrics = {}
         for mp in self.model_parts:
-            hook = getattr(_hook_owner(mp), "on_train_step_start", None)
+            hook = _model_training_hooks(mp)[0]
             if hook is not None:
                 metrics.update(hook(self.step_scheduler.step, self._get_dp_process_group(include_cp=False)) or {})
         return metrics
@@ -1778,7 +1787,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             state in place.
         """
         for mp in self.model_parts:
-            hook = getattr(_hook_owner(mp), "on_optimizer_step", None)
+            hook = _model_training_hooks(mp)[1]
             if hook is not None:
                 for opt in self.optimizer:
                     hook(opt)
