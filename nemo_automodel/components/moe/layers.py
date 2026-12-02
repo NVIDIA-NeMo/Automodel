@@ -38,6 +38,7 @@ from nemo_automodel.components.moe.megatron.moe_utils import (
 from nemo_automodel.components.moe.mok_experts import GroupedExpertsMoK
 from nemo_automodel.components.moe.quantized_experts import GroupedExpertsTENVFP4
 from nemo_automodel.components.moe.router_replay import RouterReplay, replay_selection
+from nemo_automodel.components.moe.squared_relu import squared_relu
 
 
 class MLP(nn.Module):
@@ -109,9 +110,7 @@ class MLP(nn.Module):
             torch.Tensor: Output tensor after MLP computation.
         """
         if not self.is_gated:
-            up = self.up_proj(x)
-            # Fused on CUDA; CPU inputs keep the eager chain, as for the clamped SwiGLU below.
-            return self.down_proj(_compiled_relu2(up) if x.is_cuda else F.relu(up).pow(2))
+            return self.down_proj(squared_relu(self.up_proj(x)))
         if self.swiglu_limit > 0.0:
             # Mirror DSV4 reference Expert.forward: fp32 SwiGLU with one-sided
             # gate clamp and symmetric up clamp; cast back before down_proj.
@@ -146,12 +145,6 @@ def _clamped_swiglu_act(gate: torch.Tensor, up: torch.Tensor, limit: float) -> t
     gate_f = gate.float().clamp(max=limit)
     up_f = up.float().clamp(min=-limit, max=limit)
     return (F.silu(gate_f) * up_f).to(gate.dtype)
-
-
-@torch.compile(fullgraph=True)
-def _compiled_relu2(up: torch.Tensor) -> torch.Tensor:
-    """``relu(up) ** 2`` fused into one kernel per direction; compiled like ``_clamped_swiglu_act``."""
-    return F.relu(up).pow(2)
 
 
 class FakeBalancedGate(nn.Module):
