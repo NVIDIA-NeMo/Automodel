@@ -479,7 +479,9 @@ def _ring_num_prior_chunks(ctx: CPRingAttentionContext) -> int:
     return max(0, min(full, n_prior))
 
 
-def _collect_ring_kv_chunks(ctx: Any) -> list[tuple[int, torch.Tensor, torch.Tensor, dict[str, torch.Tensor | None]]]:  # noqa: ANN401
+def _collect_ring_kv_chunks(
+    ctx: CPRingAttentionContext,
+) -> list[tuple[int, torch.Tensor, torch.Tensor, dict[str, torch.Tensor | None]]]:
     current_key = ctx.key.contiguous()
     current_value = ctx.value.contiguous()
     current_metadata = {name: value.contiguous() if value is not None else None for name, value in ctx.metadata.items()}
@@ -511,7 +513,9 @@ def _collect_ring_kv_chunks(ctx: Any) -> list[tuple[int, torch.Tensor, torch.Ten
     return chunks
 
 
-def _run_gemma4_cp_ring_attention_forward(attention_module: torch.nn.Module, ctx: Any) -> torch.Tensor:  # noqa: ANN401
+def _run_gemma4_cp_ring_attention_forward(
+    attention_module: torch.nn.Module, ctx: CPRingAttentionContext
+) -> torch.Tensor:
     """Run Gemma4 local-query/ring-key CP attention forward with FlexAttention."""
     if ctx.dropout_p:
         raise NotImplementedError("Gemma4 FlexAttention ring CP does not support attention dropout.")
@@ -972,7 +976,9 @@ def _run_gemma4_cp_ffpa_varlen_ring_forward(
 
 class _Gemma4FFPAVarlenRingAttention(torch.autograd.Function):
     @staticmethod
-    def forward(autograd_ctx, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, ring_ctx: Any):  # noqa: ANN401
+    def forward(
+        autograd_ctx, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, ring_ctx: CPRingAttentionContext
+    ):
         runtime_ctx = replace(ring_ctx, query=query, key=key, value=value)
         seg_by_owner: dict[int, Any] = {}  # noqa: ANN401
         out_final, lse_final = _run_gemma4_cp_ffpa_varlen_ring_forward(runtime_ctx, seg_sink=seg_by_owner)
@@ -1075,7 +1081,9 @@ class _Gemma4FFPAVarlenRingAttention(torch.autograd.Function):
 
 class _Gemma4FlexRingAttention(torch.autograd.Function):
     @staticmethod
-    def forward(autograd_ctx, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, ring_ctx: Any):  # noqa: ANN401
+    def forward(
+        autograd_ctx, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, ring_ctx: CPRingAttentionContext
+    ):
         runtime_ctx = replace(ring_ctx, query=query, key=key, value=value)
         out = _run_gemma4_cp_ring_attention_forward(ring_ctx.module, runtime_ctx)
         autograd_ctx.save_for_backward(query, key, value)
@@ -1168,7 +1176,9 @@ class _Gemma4LocalKernelRingAttention(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(autograd_ctx, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, ring_ctx: Any):  # noqa: ANN401
+    def forward(
+        autograd_ctx, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, ring_ctx: CPRingAttentionContext
+    ):
         from nemo_automodel.components.models.gemma4_moe.cp_local_ring import sliding_ring_compute_fa_fwd
 
         runtime_ctx = replace(ring_ctx, query=query, key=key, value=value)

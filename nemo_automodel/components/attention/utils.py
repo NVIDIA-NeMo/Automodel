@@ -202,7 +202,9 @@ def initialize_attn_module_and_func(
         default_scale = cast(float | None, kwargs.get("scale", softmax_scale))
         default_enable_gqa = cast(bool, kwargs.get("enable_gqa", num_gqa_groups is not None))
 
-        def attn_func(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **call_kwargs: Any) -> torch.Tensor:  # noqa: ANN401
+        def attn_func(
+            q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **call_kwargs: torch.Tensor | float | bool | None
+        ) -> torch.Tensor:
             unexpected_call_kwargs = call_kwargs.keys() - supported_sdpa_kwargs
             if unexpected_call_kwargs:
                 raise TypeError(f"Unsupported SDPA attention kwargs: {sorted(unexpected_call_kwargs)}")

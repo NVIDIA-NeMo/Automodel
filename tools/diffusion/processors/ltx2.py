@@ -469,7 +469,9 @@ class LTX2Processor(BaseVideoProcessor):
         }
 
     @staticmethod
-    def _pack_text_embeds(hidden_states: torch.Tensor, attention_mask: torch.Tensor, connectors: Any) -> torch.Tensor:  # noqa: ANN401
+    def _pack_text_embeds(
+        hidden_states: torch.Tensor, attention_mask: torch.Tensor, connectors: torch.nn.Module
+    ) -> torch.Tensor:
         """
         Flatten stacked Gemma hidden states into the connectors' expected input.
 

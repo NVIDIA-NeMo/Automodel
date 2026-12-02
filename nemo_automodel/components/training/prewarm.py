@@ -51,7 +51,7 @@ import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import torch
 from torch.distributed.device_mesh import DeviceMesh
@@ -59,6 +59,9 @@ from torch.distributed.device_mesh import DeviceMesh
 from nemo_automodel.components.training._mamba_ssd_prewarm import _prewarm_mamba_ssd_autotune
 from nemo_automodel.components.training._prewarm_utils import _resolve_cuda_device
 from nemo_automodel.shared.import_utils import safe_import, safe_import_from
+
+if TYPE_CHECKING:
+    from torch.distributed.pipelining import PipelineStage
 
 logger = logging.getLogger(__name__)
 
@@ -106,7 +109,7 @@ class PrewarmConfig:
         batch_size: int = 1,
         pp_mesh: DeviceMesh | None = None,
         ep_mesh: DeviceMesh | None = None,
-        stages: list[Any] | None = None,  # noqa: ANN401
+        stages: list[PipelineStage] | None = None,
     ) -> None:
         """Run the enabled prewarms.
 
@@ -724,7 +727,7 @@ def _prewarm_comm_groups(
     return len(groups)
 
 
-def _prewarm_pipeline_stages(stages: list[Any] | None, device: torch.device | int | str | None) -> int:  # noqa: ANN401
+def _prewarm_pipeline_stages(stages: list[PipelineStage] | None, device: torch.device | int | str | None) -> int:
     """Run one forward + backward microbatch on every local pipeline stage.
 
     Each stage's inputs are built from its static ``inputs_meta`` (set by

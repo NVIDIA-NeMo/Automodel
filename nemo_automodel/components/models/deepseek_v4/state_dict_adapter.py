@@ -630,7 +630,9 @@ class DeepSeekV4StateDictAdapter(StateDictAdapter):
             return 0
         return int(data.get("num_hash_layers", 0) or 0)
 
-    def _drop_hash_layer_gate_bias(self, state_dict: dict[str, Any], scope: "_HashBiasScope") -> dict[str, Any]:  # noqa: ANN401
+    def _drop_hash_layer_gate_bias(
+        self, state_dict: dict[str, torch.Tensor], scope: "_HashBiasScope"
+    ) -> dict[str, torch.Tensor]:
         """The first ``num_hash_layers`` layers use hash-clustering routing and
         their HF checkpoint has no ``ffn.gate.bias`` / ``e_score_correction_bias``
         tensor.  The model side, however, creates the bias parameter uniformly

@@ -23,7 +23,8 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Tuple, Union
+from types import TracebackType
+from typing import Tuple, Union
 
 import numpy as np
 import torch
@@ -241,7 +242,9 @@ class EventOverlap:
         """
         return self
 
-    def __exit__(self, exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: Any) -> None:  # noqa: ANN401
+    def __exit__(
+        self, exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: TracebackType | None
+    ) -> None:
         """
         Utility for overlapping and Python `with` syntax.
 

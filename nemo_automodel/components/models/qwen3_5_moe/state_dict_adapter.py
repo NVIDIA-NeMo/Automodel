@@ -184,7 +184,9 @@ def _slice_ep_shard_dim1(
     return local_tensor[:, ep_shard_rank * chunk : (ep_shard_rank + 1) * chunk, :]
 
 
-def _filter_excluded(result: list[tuple[str, Any]], exclude_key_regex: str | None) -> list[tuple[str, Any]]:  # noqa: ANN401
+def _filter_excluded(
+    result: list[tuple[str, torch.Tensor]], exclude_key_regex: str | None
+) -> list[tuple[str, torch.Tensor]]:
     """Remove exported HF entries matched by ``exclude_key_regex``."""
     if not exclude_key_regex:
         return result
@@ -441,7 +443,9 @@ class Qwen3_5MoeStateDictAdapter(StateDictAdapter):
                                 self._mtp_fp8_weight_keys.add(key)
         return self._mtp_fp8_weight_keys
 
-    def _apply_key_mapping(self, state_dict: dict[str, Any], mapping: dict[str, str]) -> dict[str, Any]:  # noqa: ANN401
+    def _apply_key_mapping(
+        self, state_dict: dict[str, torch.Tensor], mapping: dict[str, str]
+    ) -> dict[str, torch.Tensor]:
         """Apply key substring mappings to state dict keys."""
         new_state_dict = {}
         for key, value in state_dict.items():
