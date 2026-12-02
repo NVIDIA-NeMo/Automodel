@@ -1,14 +1,19 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Triton kernels for Ergo's elementwise chains: RMSNorm and the residual blend.
+"""Kernels for Ergo's elementwise chains: ReLU squared, RMSNorm and the residual blend.
 
 An Ergo block spends more time in these chains than in its matrix products when they run as separate
 PyTorch operators: every cast, multiply and reduction is one pass over a [tokens, hidden] tensor (hidden
 is 8192, and the routed experts' outputs hold eight rows per token), and autograd keeps FP32 copies of
-the intermediates for the backward. Each kernel here reads its inputs once or twice and writes one output;
-each backward is the analytic gradient of the whole chain and saves the chain's inputs and one FP32
-inverse RMS per row.
+the intermediates for the backward.
+
+A chain that a library kernel computes uses it: Transformer Engine's squared ReLU (``common/squared_relu.py``),
+and QuACK's RMSNorm for the per-head Q/K normalization. Three chains have no library kernel and get Triton kernels here: the
+per-expert output RMSNorm, where every row takes the scale of its expert and the row groups stay on the
+device, the shared expert's RMSNorm plus the routed output, and the branch RMSNorm plus the residual blend.
+Each Triton kernel reads its inputs once or twice and writes one output; each backward is the analytic
+gradient of the whole chain and saves the chain's inputs and one FP32 inverse RMS per row.
 
 The arithmetic is that of the eager modules in ``layers.py``, including every rounding to the compute
 dtype between two steps (noted per function). Sums over a row or a column are accumulated in a different
@@ -18,13 +23,54 @@ not bit for bit.
 
 from __future__ import annotations
 
+from functools import lru_cache
+from typing import Protocol
+
 import torch
 
-from nemo_automodel.shared.import_utils import safe_import
+from nemo_automodel.shared.import_utils import safe_import, safe_import_from
 
 _HAVE_TRITON, triton = safe_import("triton")
 _HAVE_TRITON_LANGUAGE, tl = safe_import("triton.language")
 HAVE_TRITON: bool = bool(_HAVE_TRITON and _HAVE_TRITON_LANGUAGE)
+
+
+class _QuackRMSNorm(Protocol):
+    """The part of ``quack.rmsnorm.rmsnorm`` used here."""
+
+    def __call__(
+        self, x: torch.Tensor, weight: torch.Tensor, *, out_dtype: torch.dtype, eps: float
+    ) -> torch.Tensor: ...
+
+
+@lru_cache(maxsize=1)
+def _quack_rms_norm() -> _QuackRMSNorm | None:
+    """Return QuACK's RMSNorm function, or None when quack-kernels is not installed."""
+    available, function = safe_import_from("quack.rmsnorm", "rmsnorm")
+    return function if available else None
+
+
+def has_library_rms_norm() -> bool:
+    """Whether QuACK's RMSNorm kernels are importable."""
+    return _quack_rms_norm() is not None
+
+
+def library_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float, *, out_dtype: torch.dtype) -> torch.Tensor:
+    """Apply a weighted RMSNorm with QuACK's kernels; callers check ``has_library_rms_norm`` first.
+
+    Computes ``x * rsqrt(mean(x ** 2) + eps) * weight`` in FP32 and rounds once to ``out_dtype``.
+
+    Args:
+        x: CUDA tensor of shape [..., width] in FP32 or the compute dtype; a strided view is read in place.
+        weight: FP32 scale of shape [width].
+        eps: Value added to the mean square.
+        out_dtype: Dtype of the result.
+
+    Returns:
+        Tensor with the shape of ``x`` in ``out_dtype``.
+    """
+    return _quack_rms_norm()(x, weight, out_dtype=out_dtype, eps=eps)
+
 
 # Elements one program holds per loop iteration: 8 per thread at eight warps.
 _TILE_ELEMENTS = 2048

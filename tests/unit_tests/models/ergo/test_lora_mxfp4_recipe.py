@@ -87,11 +87,11 @@ def test_backend_and_adapters_select_the_packed_lora_experts() -> None:
     assert model["backend"]["dispatcher"] == "hybridep"
     assert model["_target_"].endswith("NeMoAutoModelForCausalLM.from_pretrained")
     # With the recipe's overrides the released configuration selects the expert path the packed classes
-    # implement: ReLU squared with its Triton kernel, router weight after the per-expert output norm.
+    # implement: ReLU squared, router weight after the per-expert output norm.
     config = ErgoConfig(**{**PUBLISHED_MXFP4_CONFIG, **model["config"]})
     moe = config.build_moe_config(torch.bfloat16)
     assert config.quantization_config == {"quant_method": "mxfp4"}
-    assert (moe.expert_activation, moe.relu2_kernel, moe.apply_router_weight_after_down) == ("relu2", "triton", True)
+    assert (moe.expert_activation, moe.apply_router_weight_after_down) == ("relu2", True)
     # A base checkpoint read needs no dequantization: nothing but the routed experts is packed.
     assert "dequantize_base_checkpoint" not in recipe["checkpoint"]
 

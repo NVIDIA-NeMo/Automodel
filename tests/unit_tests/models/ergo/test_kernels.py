@@ -1,7 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""GPU numerical checks of Ergo's Triton kernels against the eager chains they replace."""
+"""GPU numerical checks of Ergo's elementwise kernels against the eager chains they replace."""
 
 import pytest
 import torch
@@ -14,6 +14,9 @@ from nemo_automodel.components.models.ergo.layers import ErgoBlock
 
 requires_gpu_triton = pytest.mark.skipif(
     not torch.cuda.is_available() or not kernels.HAVE_TRITON, reason="CUDA and Triton are required"
+)
+requires_gpu_quack = pytest.mark.skipif(
+    not torch.cuda.is_available() or not kernels.has_library_rms_norm(), reason="CUDA and quack-kernels are required"
 )
 
 EPS = 1e-12
@@ -55,9 +58,9 @@ def _eager_expert_norm(x: torch.Tensor, scale: torch.Tensor, counts: list[int]) 
     return torch.cat(segments)
 
 
-@requires_gpu_triton
+@requires_gpu_quack
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-def test_rms_norm_reads_a_projection_slice_in_place(dtype: torch.dtype) -> None:
+def test_library_rms_norm_matches_the_eager_chain_on_a_projection_slice(dtype: torch.dtype) -> None:
     """Query heads are a [batch, sequence, heads, head_dim] view of the first columns of a wider projection."""
     torch.manual_seed(5)
     heads, head_dim = 6, 128
@@ -71,7 +74,7 @@ def test_rms_norm_reads_a_projection_slice_in_place(dtype: torch.dtype) -> None:
         scale = weight.clone().requires_grad_()
         query = source[..., : heads * head_dim].reshape(2, 9, heads, head_dim)
         if use_kernel:
-            output = kernels.rms_norm(query, scale, EPS, out_dtype=dtype)
+            output = kernels.library_rms_norm(query, scale, EPS, out_dtype=dtype)
         else:
             output = F.rms_norm(query, (head_dim,), scale, EPS).to(dtype)
         output.backward(upstream)
@@ -109,7 +112,7 @@ def test_expert_norm_matches_the_eager_chain_with_uneven_and_empty_experts() -> 
     assert results[0][2][[1, 3]].count_nonzero() == 0
 
 
-@requires_gpu_triton
+@requires_gpu_quack
 def test_tolerance_detects_a_wrong_rounding_sequence() -> None:
     """Rounding the normalized values before the scale is a different chain, and the tolerance rejects it."""
     torch.manual_seed(11)
@@ -121,7 +124,8 @@ def test_tolerance_detects_a_wrong_rounding_sequence() -> None:
     rounded_twice = (normalized.to(torch.bfloat16).float() * scale).to(torch.bfloat16)
 
     assert reference.dtype == torch.bfloat16
-    assert _relative_error(kernels.rms_norm(x, scale, EPS, out_dtype=torch.bfloat16), reference) <= BF16_TOLERANCE
+    kernel = kernels.library_rms_norm(x, scale, EPS, out_dtype=torch.bfloat16)
+    assert _relative_error(kernel, reference) <= BF16_TOLERANCE
     assert _relative_error(rounded_twice, reference) > 5 * BF16_TOLERANCE
 
 
@@ -247,7 +251,7 @@ def test_block_with_kernels_matches_the_eager_block(layer_id: int) -> None:
         for name, buffer in eager.named_buffers():
             if name.endswith("e_score_correction_bias"):
                 buffer.zero_()
-    fused = build("triton", "triton")
+    fused = build("fused", "triton")
     fused.load_state_dict(eager.state_dict())
     eager, fused = eager.cuda(), fused.cuda()
 
@@ -276,9 +280,3 @@ def test_block_with_kernels_matches_the_eager_block(layer_id: int) -> None:
 def test_elementwise_backend_is_validated() -> None:
     with pytest.raises(ValueError, match="elementwise_backend"):
         ErgoConfig(elementwise_backend="cuda")
-
-
-@pytest.mark.parametrize("elementwise_backend,relu2_kernel", [("torch", "compiled"), ("triton", "triton")])
-def test_elementwise_backend_selects_the_routed_expert_activation(elementwise_backend: str, relu2_kernel: str) -> None:
-    config = ErgoConfig(elementwise_backend=elementwise_backend)
-    assert config.build_moe_config(torch.bfloat16).relu2_kernel == relu2_kernel

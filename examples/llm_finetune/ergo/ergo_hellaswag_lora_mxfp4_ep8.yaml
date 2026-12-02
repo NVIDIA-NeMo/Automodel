@@ -37,8 +37,8 @@ model:
   dtype: bfloat16
   config:
     compute_dtype: bfloat16
-    # One Triton kernel per pass for the RMSNorm and residual chains and the dense ReLU squared.
-    elementwise_backend: triton
+    # One kernel per chain for the ReLU squared, RMSNorm and residual chains.
+    elementwise_backend: fused
   attn_implementation: sdpa
   use_liger_kernel: false
   use_sdpa_patching: false

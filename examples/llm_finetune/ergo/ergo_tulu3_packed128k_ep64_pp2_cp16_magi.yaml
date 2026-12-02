@@ -9,12 +9,9 @@
 # fixed 512-token chunks, so the documents need no alignment: pack them with pad_to_multiple_of=1. The
 # 64-token alignment TE context parallelism needs leaves about 3.5% of every row as padding.
 #
-# Throughput with --benchmark on OCI HSG, random initialization, unaligned packs made with another
-# tokenizer (job 9527702, 2026-12-02, 32 nodes, loader workers still at 0): 44.8 s per step,
-# 1,435 real tokens/s/GPU, 116.3 GiB per GPU. Summed over the documents of every pack that is 19.15% MFU;
-# the trainer's logged MFU, which treats each row as one sequence, is 25.4%. The optimizer step took
-# 41.3 to 42.9 s of each step and row loading on the training thread the rest, which the loader workers
-# below move off that thread; that setting was measured on one node only.
+# Measured with --benchmark on OCI HSG (job 9536818, 2026-12-02; 16 nodes per NVLink domain, random
+# initialization, unaligned packs made with another tokenizer, 2 warmup and 8 measured steps): 40.86 s per
+# step, 1,576 real tokens/s/GPU, 116.6 GiB peak per GPU, 21.04% MFU summed over the documents of every pack.
 recipe: TrainFinetuneRecipeForNextTokenPrediction
 seed: 1234
 step_scheduler:
@@ -38,8 +35,8 @@ model:
   dtype: bfloat16
   config:
     compute_dtype: bfloat16
-    # One Triton kernel per pass for the RMSNorm and residual chains and the dense ReLU squared.
-    elementwise_backend: triton
+    # One kernel per chain for the ReLU squared, RMSNorm and residual chains.
+    elementwise_backend: fused
   attn_implementation: sdpa
   use_liger_kernel: false
   use_sdpa_patching: false

@@ -18,7 +18,11 @@ from nemo_automodel.components.distributed import ModelParallelizer
 from nemo_automodel.components.distributed.config import FSDP2Config
 from nemo_automodel.components.distributed.mesh import MeshContext
 from nemo_automodel.components.distributed.parallelizer_utils import fully_shard_by_dtype
-from nemo_automodel.components.models.ergo.layers import FP32_OWNER_MARKER, FP32_OWNER_MODULE_NAMES
+from nemo_automodel.components.models.ergo.layers import (
+    FP32_OWNER_MARKER,
+    FP32_OWNER_MODULE_NAMES,
+    FP32_UNGROUPED_OWNER_NAMES,
+)
 
 
 def _all_fp32(modules: list[nn.Module]) -> bool:
@@ -149,9 +153,10 @@ class ErgoParallelizer(ModelParallelizer):
         ]
         nested = {inner for outer in pending for inner in outer.modules() if inner is not outer}
         pending = [child for child in pending if child not in nested]
-        # The token table stays a unit of its own: grouped with the final norm it would stay gathered for the
-        # whole forward.
-        grouped = [child for child in pending if not isinstance(child, nn.Embedding)]
+        ungrouped = {
+            child for name, child in module.named_modules() if name.rpartition(".")[2] in FP32_UNGROUPED_OWNER_NAMES
+        }
+        grouped = [child for child in pending if child not in ungrouped]
         if len(grouped) > 1 and mp_policy is not None and _all_fp32(grouped):
             # A block has about ten FP32 owners of one small vector or matrix each. As separate FSDP units every
             # one issues its own all-gather per forward, recompute and backward and its own reduce-scatter per
@@ -170,7 +175,7 @@ class ErgoParallelizer(ModelParallelizer):
             fully_shard(grouped, **group_kwargs)
             for child in grouped:
                 owned.update(child.parameters())
-            pending = [child for child in pending if isinstance(child, nn.Embedding)]
+            pending = [child for child in pending if child in ungrouped]
         for child in pending:
             fully_shard_by_dtype(
                 child,

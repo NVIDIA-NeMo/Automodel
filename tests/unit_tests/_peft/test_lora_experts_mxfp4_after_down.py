@@ -212,7 +212,7 @@ def _shift_by_one(values: torch.Tensor, tokens_per_expert: torch.Tensor) -> torc
     return values + 1.0
 
 
-def _config(*, after_down: bool, relu2_kernel: str = "compiled", dtype: torch.dtype = torch.float32) -> MoEConfig:
+def _config(*, after_down: bool, dtype: torch.dtype = torch.float32) -> MoEConfig:
     return MoEConfig(
         n_routed_experts=EXPERTS,
         n_shared_experts=0,
@@ -229,7 +229,6 @@ def _config(*, after_down: bool, relu2_kernel: str = "compiled", dtype: torch.dt
         moe_inter_dim=INTER,
         norm_topk_prob=False,
         expert_activation="relu2",
-        relu2_kernel=relu2_kernel,
         apply_router_weight_after_down=after_down,
         dtype=dtype,
     )
@@ -416,21 +415,14 @@ def _unpacked_twin(kind: str, module: PackedExperts) -> UnpackedExperts:
     return twin
 
 
-@pytest.mark.parametrize("relu2_kernel", ["compiled", "triton"])
 @pytest.mark.parametrize("callbacks", CALLBACKS)
 @pytest.mark.parametrize("after_down", [False, True], ids=["weight-before-down", "weight-after-down"])
 @pytest.mark.parametrize("kind", list(PACKED_CLASSES))
 @pytest.mark.usefixtures("cpu_grouped_mm")
-def test_router_weight_order_and_callbacks_match_references(
-    kind: str, after_down: bool, callbacks: str, relu2_kernel: str
-) -> None:
-    """Outputs and gradients match the decoded-weight reference and the unpacked classes for both orders.
-
-    FP32 on CPU, where both ``relu2_kernel`` values select the same activation function; the Triton kernels
-    are exercised by the CUDA test below.
-    """
+def test_router_weight_order_and_callbacks_match_references(kind: str, after_down: bool, callbacks: str) -> None:
+    """Outputs and gradients match the decoded-weight reference and the unpacked classes for both orders."""
     torch.manual_seed(41)
-    config = _config(after_down=after_down, relu2_kernel=relu2_kernel)
+    config = _config(after_down=after_down)
     module = _pack(kind, _base_experts(kind, config))
     norm = _PerExpertNorm(torch.rand(EXPERTS, HIDDEN) + 0.5)
     x, token_mask, weights, indices = _routing()
@@ -516,16 +508,14 @@ def test_rank_without_routes_contributes_zero_and_keeps_its_gradient_edges(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-@pytest.mark.parametrize("relu2_kernel", ["compiled", "triton"])
 @pytest.mark.parametrize("kind", list(PACKED_CLASSES))
-def test_after_down_per_expert_norm_matches_unpacked_bf16_on_cuda(kind: str, relu2_kernel: str) -> None:
+def test_after_down_per_expert_norm_matches_unpacked_bf16_on_cuda(kind: str) -> None:
     """In BF16 on CUDA, the packed classes match the unpacked ones holding the same (exactly decoded) weights.
 
-    Every MXFP4 value is a BF16 value, so both modules multiply the same operands with the CUDA grouped GEMM;
-    with ``relu2_kernel="triton"`` both run the Triton activation kernels.
+    Every MXFP4 value is a BF16 value, so both modules multiply the same operands with the CUDA grouped GEMM.
     """
     torch.manual_seed(47)
-    config = _config(after_down=True, relu2_kernel=relu2_kernel, dtype=torch.bfloat16)
+    config = _config(after_down=True, dtype=torch.bfloat16)
     module = _pack(kind, _base_experts(kind, config, "cuda"))
     twin = _unpacked_twin(kind, module)
     norm = _PerExpertNorm(torch.rand(EXPERTS, HIDDEN) + 0.5)
