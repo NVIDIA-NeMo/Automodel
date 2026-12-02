@@ -1351,8 +1351,8 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
 
                 input_ids = batch.pop("input_ids")
 
-                # Update PP stage shapes for the current batch's seq_len.
-                # This is a no-op when the length hasn't changed.
+                # Update PP stage shapes for the current batch's seq_len (skipped when the length is
+                # unchanged) and prepare model-owned runtimes such as the HybridEP buffer.
                 self.pp.update_seq_len(input_ids.shape[1])
 
                 # Filter out None values and empty dicts from batch to avoid PP chunking errors
@@ -1391,7 +1391,9 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             if self.pp.info.has_last_stage:
                 local_loss = torch.sum(torch.stack(losses))
             else:
-                local_loss = torch.tensor(0.0, device=self.dist_env.device)
+                # Filled on the device: torch.tensor(0.0, device=...) copies a host scalar and synchronizes the
+                # stream, so the host would wait here for the whole backward of the step.
+                local_loss = torch.zeros((), device=self.dist_env.device)
 
             loss_buffer.append(local_loss.clone().detach())
         else:

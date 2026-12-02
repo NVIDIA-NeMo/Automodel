@@ -677,8 +677,9 @@ class BackendConfig:
             ``torch_mm``, ``gmm`` and ``torch_mm_mxfp8``.
         dispatcher_equal_token_counts: HybridEP only. Declare that every EP rank dispatches the
             same row count, so the per-dispatch EP-group max all-reduce (and its host sync)
-            that derives the pad size is skipped and the count is only aligned. Default False;
-            keep it False for variable-length or in-batch-packed inputs.
+            that derives the pad size is skipped and the count is only aligned. Under pipeline
+            parallelism the per-step EP-group max of the HybridEP buffer capacity is skipped too.
+            Default False; keep it False for variable-length or in-batch-packed inputs.
         dispatcher_recompute_cache: HybridEP only; effective under full-block activation checkpointing (not
             installed for ``checkpoint_moe_only`` regions, which end at the combine the recompute never re-runs).
             ``"none"`` (default) recomputes the whole MoE layer in the backward. ``"combine"`` keeps
@@ -781,7 +782,8 @@ class BackendConfig:
     # HybridEP only: every EP rank dispatches the same number of rows (fixed-shape batches, which is
     # every batch that is not variable-length / in-batch packed), so the per-dispatch EP-group MAX
     # all-reduce + int() host sync that derives the pad size is skipped and the local count is only
-    # aligned. Leave False for variable-length inputs: with genuinely unequal aligned counts the
+    # aligned; under PP, so is the per-step EP-group max of the HybridEP buffer capacity (and its
+    # .item()). Leave False for variable-length inputs: with genuinely unequal aligned counts the
     # HybridEP collective hangs silently (no exception; the job sits until its time limit).
     dispatcher_equal_token_counts: bool = False
     # HybridEP only, under block activation checkpointing: "none" | "combine" (serve each MoE layer's combine
