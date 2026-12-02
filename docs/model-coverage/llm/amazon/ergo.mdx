@@ -58,22 +58,24 @@ the shared `ChatDataset` pipeline. Its chat method requires `tokenize=True`.
 | Goal | Base recipe | Measured configuration |
 | --- | --- | --- |
 | Text SFT, packed 2K | [HellaSwag SFT](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/ergo_hellaswag_sft_pp2_ep64.yaml) | 128 GB200 GPUs; EP64 / PP2 / CP1; compiled normalization; one epoch, 12 updates |
-| Text SFT, packed 128K with context parallelism | [Tulu 3 with TE context parallelism](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/ergo_tulu3_packed128k_ep32_pp2_cp32_te.yaml) | 128 GB200 GPUs; EP64 / PP2 / CP64 overrides; 50 updates |
-| Text SFT, packed 128K with MagiAttention context parallelism | [Tulu 3 with MagiAttention context parallelism](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/ergo_tulu3_packed128k_ep64_pp2_cp16_magi.yaml) | 128 GB200 GPUs; EP64 / PP2 / CP16 / DP4; balanced routing from random initialization; 21.04% MFU, no training curve |
+| Text SFT, packed 128K with context parallelism | [Tulu 3 with MagiAttention context parallelism](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/ergo_tulu3_packed128k_ep64_pp2_cp16_magi.yaml) | 128 GB200 GPUs; EP64 / PP2 / CP16 / DP4; balanced routing from random initialization; 21.04% MFU, no training curve |
 | LoRA qualification | [HellaSwag LoRA](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/ergo_hellaswag_lora_ep32.yaml) | Template uses 32 GB200 GPUs; EP32 / DP32 without pipeline parallelism; no full-release LoRA run reported here |
 | Synthetic pretraining benchmark | [Ergo EP64 / PP2 on GB200](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_pretrain/ergo/ergo_ep64_pp2_gb200.yaml) | 128 GB200 GPUs; EP64 / PP2 / CP1; mock 4096-token rows, balanced routing; 22.44% MFU |
 
 The two measured SFT runs train all 64 layers. Both use FSDP2, HybridEP,
 `torch_mm` experts, activation checkpointing, and pipeline microbatch size 1.
 EP overlaps the data/context mesh: EP64 / PP2 / CP64 uses 128 GPUs, not
-64 times 2 times 64 GPUs.
+64 times 2 times 64 GPUs. The measured Tulu 3 run used Transformer Engine
+context parallelism at CP64 with an earlier recipe, which the MagiAttention
+recipe replaces; Training Measurements records its configuration.
 
 ## Prepare the Checkpoint and Data
 
 Follow the [installation instructions](/get-started/installation) and the
 [Slurm cluster guide](/job-launchers/slurm-cluster). The measured environment
 requires HybridEP, Transformer Engine for FusedAdam and Tulu attention, and
-Cut Cross-Entropy for the fused loss.
+Cut Cross-Entropy for the fused loss. The packed Tulu 3 recipe uses
+MagiAttention for context parallelism instead of Transformer Engine attention.
 
 Download [Amazon-FMR/Ergo-bf16](https://huggingface.co/Amazon-FMR/Ergo-bf16)
 (about 2.2 TB) to storage that every worker can read. The weights load as
@@ -105,8 +107,8 @@ cannot be reused. Prepare them as follows:
    supervised.
 2. Shuffle the documents with seed 1234.
 3. Pack them into 131,072-token THD rows with `pack_dataset`. A conversation
-   longer than a row is dropped whole. Each document is aligned to
-   `2 * cp_size` tokens: 64 for the recipe's CP32, 128 for CP64.
+   longer than a row is dropped whole. The documents need no alignment
+   (`pad_to_multiple_of=1`): MagiAttention dispatches fixed 512-token chunks.
 4. Shuffle the packed rows with the same seed and save them at the recipe's
    `dataset.dataset_path`.
 
@@ -134,27 +136,21 @@ packs = pack_dataset(
     Subset(dataset, indices),
     split=None,
     packed_sequence_size=131072,
-    max_packs=416,  # 50 updates of 8 rows, plus 16 spare rows
+    max_packs=3216,  # 50 updates of 64 rows, plus 16 spare rows
     padding_idx=tokenizer.pad_token_id,
     drop_long_samples=True,
     cp_size=1,
-    pad_to_multiple_of=64,  # 128 for CP64
+    pad_to_multiple_of=1,
 ).shuffle(seed=seed)
 packs.save_to_disk("data/ergo_tulu3_packed128k/train")
 ```
 
 This step needs the tokenizer files only: no model weights and no GPU.
 
-CP64 requires document alignment to 128 tokens (`2 * cp_size`). The measured
-CP64 run used a separately retained 128-aligned dataset; changing only the
-training YAML does not realign existing packs. Repacking the original 416 rows
-produced 432 rows while preserving all 63,347 documents and their real token
-content. Freeze and reuse that aligned dataset and row order for comparisons.
-
-The following launch example assumes the 128-aligned dataset already exists.
-TE context parallelism distributes each 131,072-token microbatch across 64
-ranks, yielding 2048 tokens per rank. THD boundaries preserve causal attention
-within each document, including the model's local-attention windows.
+MagiAttention context parallelism distributes each 131,072-token pack across
+16 ranks, 8192 tokens per rank. THD boundaries preserve causal attention
+within each document, including the model's local-attention windows. Freeze
+and reuse one packed dataset and row order for comparisons.
 
 ## Run HellaSwag SFT
 
@@ -202,28 +198,26 @@ explicitly for training whose updated weights must be saved.
 
 ## Run Tulu 3 SFT with Packed Sequences and Context Parallelism
 
-The checked-in recipe defaults to 64 GPUs with EP32 / PP2 / CP32. Apply the
-following overrides for the measured 128-GPU topology, using the aligned
-packs described above. The completed baseline used eager normalization and
-disabled Dynamo:
+The recipe runs on 128 GPUs with EP64 / PP2 / CP16 / DP4 and reads the packs
+described above. Keep Dynamo enabled: the compiled loss and the compiled
+router-weight multiply need it. MagiAttention and its Blackwell
+attention-kernel dependencies must be present in the training environment.
 
 ```bash
-export ERGO_TULU_PACKS=/path/to/ergo-tulu3-128k-aligned128/train
+export ERGO_TULU_PACKS=/path/to/ergo-tulu3-128k/train
 export WANDB_RUN_ID=ergo-tulu3-001
-export TORCHDYNAMO_DISABLE=1
+export TORCHDYNAMO_DISABLE=0
+export MAGI_ATTENTION_FA4_BACKEND=1
+export MAGI_ATTENTION_NATIVE_GRPCOLL=0
 
 torchrun --nnodes=32 --nproc-per-node=4 \
   --node-rank="${NODE_RANK}" \
   --rdzv-id="${WANDB_RUN_ID}" \
   --rdzv-backend=c10d --rdzv-endpoint="${MASTER_ADDR}:29500" \
   -m nemo_automodel.cli.app \
-  examples/llm_finetune/ergo/ergo_tulu3_packed128k_ep32_pp2_cp32_te.yaml \
+  examples/llm_finetune/ergo/ergo_tulu3_packed128k_ep64_pp2_cp16_magi.yaml \
   --model.pretrained_model_name_or_path "${ERGO_CHECKPOINT}" \
   --dataset.dataset_path="${ERGO_TULU_PACKS}" \
-  --distributed.ep_size=64 --distributed.cp_size=64 \
-  --model.backend.dispatcher_hybridep_max_tokens_per_rank=2048 \
-  --model.backend.compile_norm=false \
-  --packed_sequence.pad_to_multiple_of=128 \
   --checkpoint.checkpoint_dir="${ERGO_OUTPUT_DIR}/tulu" \
   --wandb.enable=true --wandb.mode=online \
   --wandb.entity="${WANDB_ENTITY}" --wandb.project="${WANDB_PROJECT}" \
@@ -231,12 +225,30 @@ torchrun --nnodes=32 --nproc-per-node=4 \
   --wandb.dir="${ERGO_OUTPUT_DIR}/wandb"
 ```
 
+Request 16 nodes per NVLink domain (`--segment=16` on HSG) so that each EP64
+group, which is one pipeline stage, stays inside one domain.
+
+This recipe has a throughput measurement from random initialization only (see
+Training Performance). It has not been run with the released weights; the
+Tulu 3 loss curve below comes from the Transformer Engine recipe it replaces.
+
 ## Training Measurements
 
 Both runs completed on OCI HSG using 32 nodes with four GB200 GPUs per node,
 short QoS, and online W&B logging. Completion reports from all 128 ranks
 confirmed the expected optimizer updates. Model checkpoint writing was disabled,
 so these measurements do not qualify full-release checkpoint save/resume.
+
+The Tulu 3 run predates the MagiAttention recipe. It used the Transformer
+Engine context-parallel recipe
+[`ergo_tulu3_packed128k_ep32_pp2_cp32_te.yaml`](https://github.com/NVIDIA-NeMo/Automodel/blob/8e91fc2aff668700cebe01fb4b0ee0c5d6eee3f3/examples/llm_finetune/ergo/ergo_tulu3_packed128k_ep32_pp2_cp32_te.yaml),
+since removed, with `TORCHDYNAMO_DISABLE=1` and the overrides
+`--distributed.ep_size=64 --distributed.cp_size=64`,
+`--model.backend.dispatcher_hybridep_max_tokens_per_rank=2048`,
+`--model.backend.compile_norm=false`, and
+`--packed_sequence.pad_to_multiple_of=128`. Its packs aligned every document
+to 128 tokens (`2 * cp_size`, which TE context parallelism requires): 432
+rows holding 63,347 documents.
 
 | Setting | HellaSwag | Tulu 3 |
 | --- | --- | --- |
@@ -399,19 +411,14 @@ stays inside one domain, and check that the GPUs of each group report one
 
 [`ergo_tulu3_packed128k_ep64_pp2_cp16_magi.yaml`](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/ergo_tulu3_packed128k_ep64_pp2_cp16_magi.yaml)
 trains the packed Tulu 3 rows with `attn: magi` on EP64 / PP2 / CP16 / DP4.
-Launch it as the TE recipe above with the recipe path changed and without the
-`--distributed.*`, `--model.backend.*`, and `--packed_sequence.*` overrides.
-Set `TORCHDYNAMO_DISABLE=0`: the compiled loss and the compiled router-weight
-multiply need Dynamo. Request 16 nodes per NVLink domain, as for the
-pretraining benchmark.
+Launch it with the Tulu 3 command above; add `--benchmark` to measure
+throughput with the balanced gate.
 
 MagiAttention dispatches fixed 512-token chunks, so the documents of a pack
-need no alignment. Prepare the packs as above with `pad_to_multiple_of=1`.
-Packs aligned for TE also run, but their per-document padding takes about 3.5%
-of every row.
+need no alignment. Packs that pad every document to a multiple of 64 tokens
+also run, but that padding takes about 3.5% of every row.
 
-MagiAttention and its Blackwell attention-kernel dependencies must be present
-in the training environment. The measurement used its FA4 backend
+The measurement used MagiAttention's FA4 backend
 (`MAGI_ATTENTION_FA4_BACKEND=1`) with the native group collective disabled
 (`MAGI_ATTENTION_NATIVE_GRPCOLL=0`).
 
