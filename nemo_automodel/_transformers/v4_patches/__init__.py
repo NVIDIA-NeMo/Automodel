@@ -14,6 +14,9 @@
 
 """Compatibility patches for legacy v4-style transformer models."""
 
+from importlib import import_module
+from typing import TYPE_CHECKING
+
 from nemo_automodel._transformers.v4_patches.kv_sharing import (
     install_kv_sharing_holder,
     should_install_kv_sharing_holder,
@@ -22,10 +25,9 @@ from nemo_automodel._transformers.v4_patches.layer_types import (
     install_layer_types_patch_hook,
     patch_allowed_layer_types,
 )
-from nemo_automodel._transformers.v4_patches.rotary import (
-    fix_rotary_embeddings,
-    should_fix_rotary_embeddings,
-)
+
+if TYPE_CHECKING:
+    from .rotary import fix_rotary_embeddings, should_fix_rotary_embeddings
 
 __all__ = [
     "fix_rotary_embeddings",
@@ -35,3 +37,18 @@ __all__ = [
     "should_fix_rotary_embeddings",
     "should_install_kv_sharing_holder",
 ]
+
+
+def __getattr__(name: str):
+    # The layer-type hook runs at package startup. Only the rotary patches need torch.
+    if name == "rotary":
+        return import_module(".rotary", __name__)
+    if name in ("fix_rotary_embeddings", "should_fix_rotary_embeddings"):
+        attr = getattr(import_module(".rotary", __name__), name)
+        globals()[name] = attr
+        return attr
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()).union(__all__, {"rotary"}))

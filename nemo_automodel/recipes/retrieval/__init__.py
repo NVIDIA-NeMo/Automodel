@@ -12,14 +12,34 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .distill_bi_encoder import EmbeddingDistillRecipe
-from .mine_hard_negatives import MineHardNegativesRecipe
-from .train_bi_encoder import TrainBiEncoderRecipe
-from .train_cross_encoder import TrainCrossEncoderRecipe
+from importlib import import_module
+from typing import TYPE_CHECKING
 
-__all__ = [
-    "MineHardNegativesRecipe",
-    "TrainBiEncoderRecipe",
-    "TrainCrossEncoderRecipe",
-    "EmbeddingDistillRecipe",
-]
+if TYPE_CHECKING:
+    from .distill_bi_encoder import EmbeddingDistillRecipe
+    from .mine_hard_negatives import MineHardNegativesRecipe
+    from .train_bi_encoder import TrainBiEncoderRecipe
+    from .train_cross_encoder import TrainCrossEncoderRecipe
+
+_RECIPE_MODULES = {
+    "MineHardNegativesRecipe": "mine_hard_negatives",
+    "TrainBiEncoderRecipe": "train_bi_encoder",
+    "TrainCrossEncoderRecipe": "train_cross_encoder",
+    "EmbeddingDistillRecipe": "distill_bi_encoder",
+}
+
+__all__ = list(_RECIPE_MODULES)
+
+
+def __getattr__(name: str):
+    if name in _RECIPE_MODULES:
+        attr = getattr(import_module(f".{_RECIPE_MODULES[name]}", __name__), name)
+        globals()[name] = attr
+        return attr
+    if name in _RECIPE_MODULES.values():
+        return import_module(f".{name}", __name__)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()).union(__all__, _RECIPE_MODULES.values()))
