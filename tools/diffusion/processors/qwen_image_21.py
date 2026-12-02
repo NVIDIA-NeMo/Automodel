@@ -51,7 +51,7 @@ class QwenImage21Processor(BaseModelProcessor):
     def default_model_name(self) -> str:
         return "Qwen/Qwen-Image-2.1"
 
-    def load_models(self, model_name: str, device: str) -> Dict[str, Any]:
+    def load_models(self, model_name: str, device: str) -> Dict[str, Any]:  # noqa: ANN401
         """
         Load Qwen-Image-2.1 models.
 
@@ -102,7 +102,7 @@ class QwenImage21Processor(BaseModelProcessor):
     def encode_image(
         self,
         image_tensor: torch.Tensor,
-        models: Dict[str, Any],
+        models: Dict[str, Any],  # noqa: ANN401
         device: str,
     ) -> torch.Tensor:
         """
@@ -142,7 +142,7 @@ class QwenImage21Processor(BaseModelProcessor):
     def encode_text(
         self,
         prompt: str,
-        models: Dict[str, Any],
+        models: Dict[str, Any],  # noqa: ANN401
         device: str,
     ) -> Dict[str, torch.Tensor]:
         """
@@ -175,7 +175,7 @@ class QwenImage21Processor(BaseModelProcessor):
     def verify_latent(
         self,
         latent: torch.Tensor,
-        models: Dict[str, Any],
+        models: Dict[str, Any],  # noqa: ANN401
         device: str,
     ) -> bool:
         """
@@ -220,8 +220,8 @@ class QwenImage21Processor(BaseModelProcessor):
         self,
         latent: torch.Tensor,
         text_encodings: Dict[str, torch.Tensor],
-        metadata: Dict[str, Any],
-    ) -> Dict[str, Any]:
+        metadata: Dict[str, Any],  # noqa: ANN401
+    ) -> Dict[str, Any]:  # noqa: ANN401
         """
         Construct cache dictionary for Qwen-Image-2.1.
 

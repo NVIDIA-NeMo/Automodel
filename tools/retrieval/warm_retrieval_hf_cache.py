@@ -57,7 +57,7 @@ _RETRIEVAL_DATASET_TARGETS = {
 }
 
 
-def _load_yaml(path: Path) -> dict[str, Any]:
+def _load_yaml(path: Path) -> dict[str, Any]:  # noqa: ANN401
     # Keep module import stdlib-only until _configure_hf_cache() has run.
     from nemo_automodel.shared.import_utils import safe_import
 
@@ -72,7 +72,7 @@ def _load_yaml(path: Path) -> dict[str, Any]:
     return cfg
 
 
-def _extract_dataset_config(config_path: Path) -> dict[str, Any]:
+def _extract_dataset_config(config_path: Path) -> dict[str, Any]:  # noqa: ANN401
     cfg = _load_yaml(config_path)
     dataset_cfg = cfg.get("dataset")
     if dataset_cfg is None:
@@ -95,11 +95,11 @@ def _extract_dataset_config(config_path: Path) -> dict[str, Any]:
 
 
 def _dataset_kwargs_from_config(
-    dataset_cfg: dict[str, Any],
-    dataset_factory: Callable[..., Any],
+    dataset_cfg: dict[str, Any],  # noqa: ANN401
+    dataset_factory: Callable[..., Any],  # noqa: ANN401
     *,
     max_train_samples: int | None,
-) -> dict[str, Any]:
+) -> dict[str, Any]:  # noqa: ANN401
     kwargs = {k: v for k, v in dataset_cfg.items() if k != "_target_"}
     if max_train_samples is not None:
         kwargs["max_train_samples"] = max_train_samples
@@ -123,7 +123,7 @@ def _configure_hf_cache(cache_dir: str | None) -> dict[str, str | None]:
     return {env_name: cache_path for env_name in _HF_CACHE_ENV_VARS}
 
 
-def _touch_example(example: dict[str, Any]) -> dict[str, int]:
+def _touch_example(example: dict[str, Any]) -> dict[str, int]:  # noqa: ANN401
     doc_text = example.get("doc_text") or []
     doc_image = example.get("doc_image") or []
     stats = {"documents": len(doc_text), "images": 0}
@@ -143,8 +143,8 @@ def warm_retrieval_hf_cache(
     max_train_samples: int | None = None,
     log_every: int = 1000,
     report_path: str | None = None,
-    dataset_factory: Callable[..., Any] | None = None,
-) -> dict[str, Any]:
+    dataset_factory: Callable[..., Any] | None = None,  # noqa: ANN401
+) -> dict[str, str | int | float | dict[str, str | None] | None]:
     """Build the original retrieval dataset and optionally touch transformed samples."""
     if touch_samples < 0:
         raise ValueError(f"touch_samples must be >= 0, got {touch_samples}")

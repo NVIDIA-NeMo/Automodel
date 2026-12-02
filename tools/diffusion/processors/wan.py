@@ -98,7 +98,7 @@ class WanProcessor(BaseVideoProcessor):
         # Therefore, pixel dimensions must be divisible by 8 * 2 = 16
         return 16
 
-    def load_models(self, model_name: str, device: str) -> Dict[str, Any]:
+    def load_models(self, model_name: str, device: str) -> Dict[str, Any]:  # noqa: ANN401
         """
         Load Wan2.1 models.
 
@@ -222,7 +222,7 @@ class WanProcessor(BaseVideoProcessor):
     def encode_video(
         self,
         video_tensor: torch.Tensor,
-        models: Dict[str, Any],
+        models: Dict[str, Any],  # noqa: ANN401
         device: str,
         deterministic: bool = True,
         **kwargs,
@@ -268,7 +268,7 @@ class WanProcessor(BaseVideoProcessor):
     def encode_text(
         self,
         prompt: str,
-        models: Dict[str, Any],
+        models: Dict[str, Any],  # noqa: ANN401
         device: str,
     ) -> Dict[str, torch.Tensor]:
         """
@@ -331,8 +331,8 @@ class WanProcessor(BaseVideoProcessor):
         self,
         latent: torch.Tensor,
         text_encodings: Dict[str, torch.Tensor],
-        metadata: Dict[str, Any],
-    ) -> Dict[str, Any]:
+        metadata: Dict[str, Any],  # noqa: ANN401
+    ) -> Dict[str, Any]:  # noqa: ANN401
         """
         Construct cache dictionary for Wan.
 

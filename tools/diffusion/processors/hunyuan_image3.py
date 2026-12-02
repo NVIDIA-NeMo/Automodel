@@ -51,7 +51,7 @@ class HunyuanImage3Processor(BaseModelProcessor):
     def default_model_name(self) -> str:
         return "tencent/HunyuanImage-3.0"
 
-    def load_models(self, model_name: str, device: str) -> Dict[str, Any]:
+    def load_models(self, model_name: str, device: str) -> Dict[str, Any]:  # noqa: ANN401
         from transformers import AutoConfig
 
         from nemo_automodel._diffusers._hf_cache import resolve_diffusion_model_dir
@@ -64,11 +64,11 @@ class HunyuanImage3Processor(BaseModelProcessor):
         self._prompt_tokenizer = HunyuanImage3PromptTokenizer.from_pretrained(model_dir, config)
         return {"vae": load_release_vae(model_dir, config.vae, device)}
 
-    def target_resolution(self, width: int, height: int, bucket: Dict[str, Any]) -> tuple[int, int]:
+    def target_resolution(self, width: int, height: int, bucket: Dict[str, Any]) -> tuple[int, int]:  # noqa: ANN401
         """Snap to the release's resolution group; the generic bucket's resolution is not used."""
         return self._prompt_tokenizer.target_size(width, height)
 
-    def encode_image(self, image_tensor: torch.Tensor, models: Dict[str, Any], device: str) -> torch.Tensor:
+    def encode_image(self, image_tensor: torch.Tensor, models: Dict[str, Any], device: str) -> torch.Tensor:  # noqa: ANN401
         vae = models["vae"]
         with torch.no_grad(), torch.autocast(device_type="cuda", dtype=torch.float16, enabled=device != "cpu"):
             latent = vae.encode(image_tensor.to(device, dtype=torch.float32)).latent_dist.sample()
@@ -79,17 +79,20 @@ class HunyuanImage3Processor(BaseModelProcessor):
             latent = latent.squeeze(2)
         return latent.squeeze(0).cpu()
 
-    def encode_text(self, prompt: str, models: Dict[str, Any], device: str) -> Dict[str, Any]:
+    def encode_text(self, prompt: str, models: Dict[str, Any], device: str) -> Dict[str, torch.Tensor]:  # noqa: ANN401
         # The token sequence depends on the bucket resolution; get_cache_data builds it from metadata["prompt"].
         return {}
 
-    def verify_latent(self, latent: torch.Tensor, models: Dict[str, Any], device: str) -> bool:
+    def verify_latent(self, latent: torch.Tensor, models: Dict[str, Any], device: str) -> bool:  # noqa: ANN401
         channels = int(self._config.vae["latent_channels"])
         return bool(torch.isfinite(latent).all()) and latent.ndim == 3 and latent.shape[0] == channels
 
     def get_cache_data(
-        self, latent: torch.Tensor, text_encodings: Dict[str, Any], metadata: Dict[str, Any]
-    ) -> Dict[str, Any]:
+        self,
+        latent: torch.Tensor,
+        text_encodings: Dict[str, torch.Tensor],
+        metadata: Dict[str, Any],  # noqa: ANN401
+    ) -> Dict[str, Any]:  # noqa: ANN401
         width, height = (int(v) for v in metadata["bucket_resolution"])
         tokens = self._prompt_tokenizer(metadata["prompt"], height, width)
         if tuple(latent.shape[-2:]) != (height // 16, width // 16):

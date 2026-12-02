@@ -47,7 +47,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any
 
-from nemo_automodel.components.datasets.llm.retrieval_dataset import load_datasets
+from nemo_automodel.components.datasets.llm.retrieval_dataset import DataEntry, load_datasets
 from nemo_automodel.shared.import_utils import safe_import
 
 logger = logging.getLogger(__name__)
@@ -64,7 +64,7 @@ class ArrowShardWriter:
         self,
         output_dir: Path,
         samples_per_shard: int,
-        features: Any,
+        features: Any,  # noqa: ANN401
         *,
         filename_prefix: str,
         writer_batch_size: int = 100,
@@ -97,7 +97,7 @@ class ArrowShardWriter:
             writer_batch_size=self.writer_batch_size,
         )
 
-    def write(self, record: dict[str, Any]) -> None:
+    def write(self, record: dict[str, str | bytes | list[dict[str, str]]]) -> None:
         if self.num_records % self.samples_per_shard == 0:
             self._open_next_shard()
         assert self._writer is not None
@@ -110,7 +110,7 @@ class ArrowShardWriter:
             self._writer = None
 
 
-def _load_dataset_args_from_config(config_path: str) -> tuple[list[Any], int | None]:
+def _load_dataset_args_from_config(config_path: str) -> tuple[list[DataEntry] | DataEntry, int | None]:
     has_yaml, yaml = safe_import("yaml")
     if not has_yaml:
         raise ImportError("PyYAML is required to load --config. Install pyyaml or pass --data-dir-list explicitly.")
@@ -131,7 +131,7 @@ def _load_dataset_args_from_config(config_path: str) -> tuple[list[Any], int | N
     return dataset_cfg["data_dir_list"], dataset_cfg.get("n_passages")
 
 
-def _normalize_doc_refs(value: Any, *, field_name: str) -> list[dict[str, str]]:
+def _normalize_doc_refs(value: Any, *, field_name: str) -> list[dict[str, str]]:  # noqa: ANN401
     if value is None:
         return []
     if not isinstance(value, list):
@@ -145,7 +145,7 @@ def _normalize_doc_refs(value: Any, *, field_name: str) -> list[dict[str, str]]:
     return refs
 
 
-def _image_to_jpeg_bytes(image: Any, jpeg_quality: int) -> bytes:
+def _image_to_jpeg_bytes(image: Any, jpeg_quality: int) -> bytes:  # noqa: ANN401
     if image is None or (isinstance(image, str) and not image):
         return b""
     if isinstance(image, str):
@@ -164,7 +164,7 @@ def _image_to_jpeg_bytes(image: Any, jpeg_quality: int) -> bytes:
     return buffer.getvalue()
 
 
-def _corpus_text(doc: dict[str, Any]) -> str:
+def _corpus_text(doc: dict[str, Any]) -> str:  # noqa: ANN401
     text = doc.get("text", "")
     return "" if text is None else str(text)
 
@@ -197,7 +197,7 @@ def _prepare_multi_source_output_dir(output_dir: Path, *, resume: bool = False) 
     (output_dir / "sources").mkdir(exist_ok=resume)
 
 
-def _split_data_dir_list(data_dir_list: Any) -> list[Any]:
+def _split_data_dir_list(data_dir_list: list[DataEntry] | DataEntry) -> list[DataEntry]:
     if isinstance(data_dir_list, (str, dict)):
         return [data_dir_list]
     if isinstance(data_dir_list, list):
@@ -207,7 +207,7 @@ def _split_data_dir_list(data_dir_list: Any) -> list[Any]:
     raise ValueError(f"Unsupported data_dir_list type: {type(data_dir_list).__name__}")
 
 
-def _as_data_dir_list(value: Any) -> list[Any]:
+def _as_data_dir_list(value: list[DataEntry] | DataEntry | None) -> list[DataEntry]:
     if value is None:
         return []
     if isinstance(value, list):
@@ -215,24 +215,24 @@ def _as_data_dir_list(value: Any) -> list[Any]:
     return [value]
 
 
-def _source_entry_key(source_entry: Any) -> str:
+def _source_entry_key(source_entry: DataEntry | list[DataEntry]) -> str:
     payload = json.dumps(source_entry, sort_keys=True, default=str)
     return hashlib.sha1(payload.encode("utf-8")).hexdigest()
 
 
-def _source_entry_name(source_entry: Any) -> str:
+def _source_entry_name(source_entry: DataEntry) -> str:
     source_path = source_entry.get("path") if isinstance(source_entry, dict) else source_entry
     name = Path(str(source_path)).stem or "source"
     name = re.sub(r"[^A-Za-z0-9_.-]+", "_", name).strip("._")
     return name or "source"
 
 
-def _loaded_dataset_fingerprint(dataset: Any) -> str | None:
+def _loaded_dataset_fingerprint(dataset: Any) -> str | None:  # noqa: ANN401
     fingerprint = getattr(dataset, "_fingerprint", None)
     return fingerprint if isinstance(fingerprint, str) and fingerprint else None
 
 
-def _loaded_source_fingerprint(dataset: Any, corpus_dict: dict[str, Any]) -> str | None:
+def _loaded_source_fingerprint(dataset: Any, corpus_dict: dict[str, Any]) -> str | None:  # noqa: ANN401
     """Fingerprint the loaded query and corpus datasets used by one source."""
     query_fingerprint = _loaded_dataset_fingerprint(dataset)
     if query_fingerprint is None:
@@ -264,7 +264,7 @@ def _loaded_source_fingerprint(dataset: Any, corpus_dict: dict[str, Any]) -> str
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
+def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:  # noqa: ANN401
     temp_path = path.with_name(f".{path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex}")
     try:
         temp_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
@@ -277,7 +277,7 @@ def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
 
 def _validate_or_write_resume_state(
     output_dir: Path,
-    data_dir_list: list[Any],
+    data_dir_list: list[DataEntry],
     source_fingerprint: str | None,
     *,
     samples_per_shard: int,
@@ -322,7 +322,7 @@ def _validate_or_write_resume_state(
     _write_json_atomic(state_path, expected_state)
 
 
-def _load_top_level_metadata(output_dir: Path) -> dict[str, Any]:
+def _load_top_level_metadata(output_dir: Path) -> dict[str, Any]:  # noqa: ANN401
     metadata_path = output_dir / "metadata.json"
     if not metadata_path.is_file():
         raise FileNotFoundError(f"Normalized retrieval metadata not found: {metadata_path}")
@@ -352,7 +352,7 @@ def _source_dir_index(path: Path) -> int | None:
     return int(suffix)
 
 
-def _next_source_index(output_dir: Path, metadata: dict[str, Any]) -> int:
+def _next_source_index(output_dir: Path, metadata: dict[str, Any]) -> int:  # noqa: ANN401
     indices = [
         int(source["source_index"])
         for source in metadata.get("sources", [])
@@ -364,7 +364,7 @@ def _next_source_index(output_dir: Path, metadata: dict[str, Any]) -> int:
     return max(indices, default=-1) + 1
 
 
-def _source_metadata_from_dir(output_dir: Path, source_idx: int, source_entry: Any) -> dict[str, Any]:
+def _source_metadata_from_dir(output_dir: Path, source_idx: int, source_entry: DataEntry) -> dict[str, Any]:  # noqa: ANN401
     source_dir = output_dir / "sources" / f"source-{source_idx:05d}"
     metadata_path = source_dir / "metadata.json"
     if not metadata_path.is_file():
@@ -385,7 +385,7 @@ def _source_metadata_from_dir(output_dir: Path, source_idx: int, source_entry: A
     }
 
 
-def _existing_source_keys(metadata: dict[str, Any]) -> set[str]:
+def _existing_source_keys(metadata: dict[str, Any]) -> set[str]:  # noqa: ANN401
     keys = set()
     for source in metadata.get("sources", []):
         if not isinstance(source, dict):
@@ -478,10 +478,10 @@ def _collect_refs_from_train_shards(train_dir: Path) -> tuple[list[str], int, di
 
 def _existing_corpus_metadata_if_complete(
     corpus_id: str,
-    corpus_info: Any,
+    corpus_info: Any,  # noqa: ANN401
     corpus_output_dir: Path,
     refs: set[str],
-) -> dict[str, Any] | None:
+) -> dict[str, Any] | None:  # noqa: ANN401
     """Return metadata for a complete existing corpus directory, or None if it must be rewritten."""
     shard_paths = _arrow_shard_paths(corpus_output_dir, "corpus")
     if not shard_paths:
@@ -521,7 +521,7 @@ def _existing_corpus_metadata_if_complete(
 
 
 def _write_train_shards(
-    dataset: Any,
+    dataset: Any,  # noqa: ANN401
     output_dir: Path,
     *,
     max_samples: int | None,
@@ -578,14 +578,14 @@ def _write_train_shards(
 
 
 def _write_corpus_shards(
-    corpus_dict: dict[str, Any],
+    corpus_dict: dict[str, Any],  # noqa: ANN401
     refs_by_corpus: dict[str, set[str]],
     output_dir: Path,
     *,
     docs_per_shard: int,
     jpeg_quality: int,
     resume: bool = False,
-) -> list[dict[str, Any]]:
+) -> list[dict[str, Any]]:  # noqa: ANN401
     has_datasets, datasets = safe_import("datasets")
     if not has_datasets:
         raise ImportError("datasets is required to write normalized retrieval Arrow shards. Install datasets.")
@@ -599,7 +599,7 @@ def _write_corpus_shards(
             "complex_ocr": datasets.Value("string"),
         }
     )
-    corpus_metadata: list[dict[str, Any]] = []
+    corpus_metadata: list[dict[str, Any]] = []  # noqa: ANN401
     for corpus_id in sorted(refs_by_corpus):
         if corpus_id not in corpus_dict:
             raise ValueError(f"Unknown corpus_id {corpus_id!r}; available corpora: {sorted(corpus_dict)}")
@@ -653,7 +653,7 @@ def _write_corpus_shards(
 
 
 def _prepare_single_normalized_dataset(
-    data_dir_list: list[Any],
+    data_dir_list: list[DataEntry],
     output_dir: Path,
     *,
     samples_per_shard: int,
@@ -662,7 +662,7 @@ def _prepare_single_normalized_dataset(
     max_samples: int | None,
     jpeg_quality: int,
     resume: bool = False,
-) -> dict[str, Any]:
+) -> dict[str, Any]:  # noqa: ANN401
     """Write a normalized portable Arrow retrieval bundle."""
     _prepare_output_dir(output_dir, resume=resume)
     dataset, corpus_dict = load_datasets(data_dir_list, concatenate=True, seed=seed)
@@ -718,7 +718,7 @@ def _prepare_single_normalized_dataset(
 
 
 def _prepare_source_bundle(
-    source_entry: Any,
+    source_entry: DataEntry,
     output_dir: Path,
     source_idx: int,
     *,
@@ -729,7 +729,7 @@ def _prepare_source_bundle(
     jpeg_quality: int,
     resume: bool,
     staged: bool,
-) -> tuple[dict[str, Any], Path]:
+) -> tuple[dict[str, int | str | DataEntry], Path]:
     sources_dir = output_dir / "sources"
     source_dir = sources_dir / f"source-{source_idx:05d}"
     if staged:
@@ -777,7 +777,7 @@ def _prepare_source_bundle(
 
 
 def _append_normalized_sources(
-    data_dir_list: list[Any],
+    data_dir_list: list[DataEntry] | DataEntry,
     output_dir: Path,
     *,
     samples_per_shard: int,
@@ -785,7 +785,7 @@ def _append_normalized_sources(
     seed: int,
     max_samples: int | None,
     jpeg_quality: int,
-) -> dict[str, Any]:
+) -> dict[str, Any]:  # noqa: ANN401
     metadata = _load_top_level_metadata(output_dir)
     sources_dir = output_dir / "sources"
     if not sources_dir.is_dir():
@@ -847,7 +847,7 @@ def _append_normalized_sources(
 
 
 def _prepare_normalized_source(
-    data_dir_list: list[Any],
+    data_dir_list: list[DataEntry] | DataEntry,
     output_dir: Path,
     source_index: int,
     *,
@@ -857,7 +857,7 @@ def _prepare_normalized_source(
     max_samples: int | None,
     jpeg_quality: int,
     resume: bool = False,
-) -> dict[str, Any]:
+) -> dict[str, int | str | DataEntry]:
     """Write one source bundle under a top-level normalized output directory."""
     source_entries = _split_data_dir_list(data_dir_list)
     if source_index < 0 or source_index >= len(source_entries):
@@ -880,12 +880,12 @@ def _prepare_normalized_source(
 
 
 def _finalize_normalized_sources(
-    data_dir_list: list[Any],
+    data_dir_list: list[DataEntry] | DataEntry,
     output_dir: Path,
     *,
     samples_per_shard: int,
     docs_per_shard: int,
-) -> dict[str, Any]:
+) -> dict[str, Any]:  # noqa: ANN401
     """Write top-level metadata for source bundles prepared independently."""
     source_entries = _split_data_dir_list(data_dir_list)
     source_metadata = [
@@ -912,7 +912,7 @@ def _finalize_normalized_sources(
 
 
 def prepare_normalized_dataset(
-    data_dir_list: list[Any],
+    data_dir_list: list[DataEntry] | DataEntry,
     output_dir: Path,
     *,
     samples_per_shard: int,
@@ -922,7 +922,7 @@ def prepare_normalized_dataset(
     jpeg_quality: int,
     resume: bool = False,
     append: bool = False,
-) -> dict[str, Any]:
+) -> dict[str, Any]:  # noqa: ANN401
     """Write a normalized portable Arrow retrieval bundle."""
     if resume and append:
         raise ValueError("--resume and --append are mutually exclusive")

@@ -110,7 +110,7 @@ class LTX2Processor(BaseVideoProcessor):
         # Video VAE downsamples spatially by 32; pixel dims must be divisible by 32.
         return 32
 
-    def load_models(self, model_name: str, device: str) -> Dict[str, Any]:
+    def load_models(self, model_name: str, device: str) -> Dict[str, Any]:  # noqa: ANN401
         """
         Load LTX-2.3 encoding components (all frozen).
 
@@ -318,7 +318,7 @@ class LTX2Processor(BaseVideoProcessor):
     def encode_video(
         self,
         video_tensor: torch.Tensor,
-        models: Dict[str, Any],
+        models: Dict[str, Any],  # noqa: ANN401
         device: str,
         deterministic: bool = True,
         **kwargs,
@@ -353,7 +353,7 @@ class LTX2Processor(BaseVideoProcessor):
         self,
         video_path: str,
         num_frames: int,
-        models: Dict[str, Any],
+        models: Dict[str, Any],  # noqa: ANN401
         device: str,
     ) -> Dict[str, torch.Tensor]:
         """
@@ -413,7 +413,7 @@ class LTX2Processor(BaseVideoProcessor):
     def encode_text(
         self,
         prompt: str,
-        models: Dict[str, Any],
+        models: Dict[str, Any],  # noqa: ANN401
         device: str,
     ) -> Dict[str, torch.Tensor]:
         """
@@ -469,7 +469,7 @@ class LTX2Processor(BaseVideoProcessor):
         }
 
     @staticmethod
-    def _pack_text_embeds(hidden_states: torch.Tensor, attention_mask: torch.Tensor, connectors: Any) -> torch.Tensor:
+    def _pack_text_embeds(hidden_states: torch.Tensor, attention_mask: torch.Tensor, connectors: Any) -> torch.Tensor:  # noqa: ANN401
         """
         Flatten stacked Gemma hidden states into the connectors' expected input.
 
@@ -495,7 +495,7 @@ class LTX2Processor(BaseVideoProcessor):
         return LTX2Pipeline._pack_text_embeds(hidden_states, sequence_lengths, device=hidden_states.device)
 
     @staticmethod
-    def _latent_stats(vae: Any) -> Tuple[torch.Tensor, torch.Tensor]:
+    def _latent_stats(vae: Any) -> Tuple[torch.Tensor, torch.Tensor]:  # noqa: ANN401
         """Return (latents_mean, latents_std) from VAE buffers or config lists."""
         mean = getattr(vae, "latents_mean", None)
         std = getattr(vae, "latents_std", None)
@@ -508,8 +508,8 @@ class LTX2Processor(BaseVideoProcessor):
         self,
         latent: torch.Tensor,
         text_encodings: Dict[str, torch.Tensor],
-        metadata: Dict[str, Any],
-    ) -> Dict[str, Any]:
+        metadata: Dict[str, Any],  # noqa: ANN401
+    ) -> Dict[str, Any]:  # noqa: ANN401
         """
         Construct the cache dictionary for LTX-2.3.
 
