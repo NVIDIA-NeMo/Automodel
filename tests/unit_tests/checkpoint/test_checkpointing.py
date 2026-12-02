@@ -2246,14 +2246,14 @@ class TestLoadModelCustomModelGuard:
             def iter_checkpoint_load_parts(
                 self, model_state_dict: dict[str, torch.Tensor], device_mesh: DeviceMesh | None = None
             ) -> Iterator[CheckpointLoadPart]:
-                """Yield one part per model tensor ([4, 4] weight, [4] bias), aliasing that tensor."""
+                """Yield one part per model tensor ([out=4, in=4] weight, [out=4] bias), aliasing that tensor."""
                 for name, tensor in model_state_dict.items():
                     yield CheckpointLoadPart({name: tensor}, frozenset((name,)), frozenset(), lambda: None)
 
             def to_hf(
                 self, state_dict: dict[str, torch.Tensor], **kwargs: str | bool | DeviceMesh | None
             ) -> dict[str, torch.Tensor]:
-                """Return a shallow copy of state_dict; values keep their layouts and alias the inputs."""
+                """Return a shallow copy of state_dict; [out, in] weight / [out] bias values alias the inputs."""
                 return dict(state_dict)
 
             def from_hf(
@@ -2262,13 +2262,13 @@ class TestLoadModelCustomModelGuard:
                 device_mesh: DeviceMesh | None = None,
                 **kwargs: str | bool | None,
             ) -> dict[str, torch.Tensor]:
-                """Return a shallow copy of hf_state_dict; values keep their layouts and alias the inputs."""
+                """Return a shallow copy of hf_state_dict; [out, in] weight / [out] bias values alias the inputs."""
                 return dict(hf_state_dict)
 
             def convert_single_tensor_to_hf(
                 self, fqn: str, tensor: torch.Tensor, **kwargs: str | bool | None
             ) -> list[tuple[str, torch.Tensor]]:
-                """Return [(fqn, tensor)] with tensor ([4, 4] weight or [4] bias) unchanged and aliased."""
+                """Return [(fqn, tensor)] with tensor ([out=4, in=4] weight or [out=4] bias) unchanged and aliased."""
                 return [(fqn, tensor)]
 
         CustomModel = type("CustomModel", (torch.nn.Module,), {})
