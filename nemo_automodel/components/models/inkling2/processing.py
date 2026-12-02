@@ -104,7 +104,7 @@ class Inkling2Processor(ProcessorMixin):
         local_files_only: bool = False,
         token: str | bool | None = None,
         revision: str = "main",
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> "Inkling2Processor":
         """Load the released tokenizer and verify its image preprocessing contract."""
         path = Path(pretrained_model_name_or_path) / "image_preprocessing.json"
@@ -138,15 +138,15 @@ class Inkling2Processor(ProcessorMixin):
     # Our SFT contract also keeps template controls keyword-only.
     def apply_chat_template(  # ty: ignore[invalid-method-override]
         self,
-        conversation: list[dict[str, Any]] | list[list[dict[str, Any]]],
+        conversation: list[dict[str, Any]] | list[list[dict[str, Any]]],  # noqa: ANN401
         *,
         tokenize: bool = False,
         return_dict: bool = False,
         return_tensors: str | None = None,
         return_assistant_tokens_mask: bool = False,
-        processor_kwargs: dict[str, Any] | None = None,
+        processor_kwargs: dict[str, Any] | None = None,  # noqa: ANN401
         add_generation_prompt: bool = False,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> BatchFeature | torch.Tensor | str | list[str]:
         """Render image/text conversations through the released control-token grammar.
 
@@ -171,7 +171,7 @@ class Inkling2Processor(ProcessorMixin):
         """
         del add_generation_prompt
         batched = bool(conversation) and isinstance(conversation[0], list)
-        conversations = cast(list[list[dict[str, Any]]], conversation if batched else [conversation])
+        conversations = cast(list[list[dict[str, Any]]], conversation if batched else [conversation])  # noqa: ANN401
         prepared, all_patches, all_grids, counts = [], [], [], []
         for messages in conversations:
             output, count = [], 0

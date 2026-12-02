@@ -296,7 +296,7 @@ class Inkling2StateDictAdapter(StateDictAdapter):
         tensor: torch.Tensor,
         *,
         for_checkpoint_load: bool = False,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> list[tuple[str, torch.Tensor]]:
         """Return source-layout tensors, gathering row shards only when the layout requires it.
 
@@ -393,7 +393,7 @@ class Inkling2StateDictAdapter(StateDictAdapter):
         device_mesh: DeviceMesh | None = None,
         v4_compatible: bool = False,
         legacy_paramwrapper_layout: bool = False,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> dict[str, torch.Tensor]:
         """Export floating source-layout views, or allocate DCP load destinations.
 
@@ -491,7 +491,7 @@ class Inkling2StateDictAdapter(StateDictAdapter):
         self,
         hf_state_dict: dict[str, torch.Tensor],
         device_mesh: DeviceMesh | None = None,
-        **kwargs: Any,
+        **kwargs: Any,  # noqa: ANN401
     ) -> dict[str, torch.Tensor]:
         """Convert an already-read text checkpoint, preserving interleaving and supplied floating dtypes.
 

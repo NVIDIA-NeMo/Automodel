@@ -300,7 +300,7 @@ class _AllGatherSequence(torch.autograd.Function):
     """Autograd-aware all-gather of equal-sized shards along the sequence axis."""
 
     @staticmethod
-    def forward(ctx, local_tensor: torch.Tensor, group: Any, dim: int) -> torch.Tensor:
+    def forward(ctx, local_tensor: torch.Tensor, group: dist.ProcessGroup, dim: int) -> torch.Tensor:
         dim = dim if dim >= 0 else local_tensor.ndim + dim
         world_size = dist.get_world_size(group)
         local_tensor = local_tensor.contiguous()
@@ -320,7 +320,7 @@ class _AllGatherSequence(torch.autograd.Function):
         return grad_full.narrow(ctx.dim, start, ctx.local_size).contiguous(), None, None
 
 
-def all_gather_sequence(tensor: torch.Tensor, cp_group: Any, *, dim: int = 1) -> torch.Tensor:
+def all_gather_sequence(tensor: torch.Tensor, cp_group: dist.ProcessGroup, *, dim: int = 1) -> torch.Tensor:
     """All-gather a sequence-sharded tensor while keeping autograd connected.
 
     Args:
@@ -467,7 +467,7 @@ def sparse_keep_block_mask(keep: torch.Tensor) -> BlockMask:
     )
 
 
-_COMPILED_FLEX_ATTENTION: list[Any] = [None]
+_COMPILED_FLEX_ATTENTION: list[Any] = [None]  # noqa: ANN401
 
 
 def _compiled_flex_attention():

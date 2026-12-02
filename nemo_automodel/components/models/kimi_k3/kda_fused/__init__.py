@@ -33,6 +33,7 @@ from __future__ import annotations
 import hashlib
 import os
 import threading
+from types import ModuleType
 from typing import Any
 
 import torch
@@ -47,7 +48,7 @@ _EXT_NAME = "nemo_fused_chunk_kda_fwd"
 _STALE_LOCK_SECONDS = 600.0
 
 _ext_lock = threading.Lock()
-_fwd_ext: Any = None
+_fwd_ext: ModuleType | None = None
 
 
 def _build_dir() -> str:
@@ -75,7 +76,7 @@ def _lock_age(build_dir: str) -> float | None:
         return None
 
 
-def _import_prebuilt(build_dir: str) -> Any | None:
+def _import_prebuilt(build_dir: str) -> ModuleType | None:
     """Import the extension straight from its built ``.so`` when it exists and no build is in progress.
 
     ``torch.utils.cpp_extension.load_inline`` takes a file lock in the build directory on EVERY call, even when
@@ -117,7 +118,7 @@ def _clear_stale_lock(build_dir: str) -> None:
             pass
 
 
-def _forward_ext() -> Any:
+def _forward_ext() -> ModuleType:
     """Return the CUDA forward extension: prebuilt .so if present, else JIT-build it once (file-locked by torch)."""
     global _fwd_ext
     if _fwd_ext is None:
@@ -154,7 +155,7 @@ def fused_kda_unsupported_reason(
     cu_seqlens: torch.Tensor | None,
     *,
     mode: str = "chunk",
-    cp_context: Any = None,
+    cp_context: Any = None,  # noqa: ANN401
     use_qk_l2norm_in_kernel: bool = True,
     safe_gate: bool = True,
 ) -> str | None:
