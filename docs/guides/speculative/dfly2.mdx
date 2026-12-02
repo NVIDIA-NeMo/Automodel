@@ -6,19 +6,19 @@ description: "Train a DFly2 block-parallel speculative-decoding drafter for Deep
 This guide shows you how to train a DFly2 speculative-decoding drafter for
 DeepSeek-V4.1-Flash with [NeMo AutoModel](https://github.com/NVIDIA-NeMo/Automodel).
 
-## What is DFly2?
+## What Is DFly2?
 
 [DFly2](https://arxiv.org/abs/2611.34776) is a block-parallel drafter for
 sparse-attention targets. Each draft layer is paired with one of the target's
 sparse-attention layers and owns no context projection of its own:
 
-- **KV sharing**: the draft layer reads the keys its paired target layer
+- **KV sharing**: The draft layer reads the keys its paired target layer
   attends over, so the served drafter keeps no KV cache of its own.
-- **Index sharing**: it reads them at the positions that layer attends from the
+- **Index sharing**: It reads them at the positions that layer attends from the
   row before the block's anchor, so the drafter runs no indexer and its context
   read has a fixed size at any context length.
 
-On DeepSeek-V4.1-Flash the paired layers are the ratio-1 layers 28, 32, and 36.
+On DeepSeek-V4.1-Flash, the paired layers are the ratio-1 layers 28, 32, and 36.
 Each one attends over its own 128-token sliding window plus the shared global
 latents at its indexer's top-512 picks. Around the backbone, the target's final
 hidden state is fused into the anchor slot, and a hidden correction (a SwiGLU
@@ -27,7 +27,7 @@ prefix) adjusts every slot before the frozen LM head. A block of `block_size`
 slots holds the anchor and drafts `block_size - 1` tokens.
 
 The draft shares and freezes the target's embedding and LM head. The recipe,
-`TrainDFly2Recipe`, reuses the DSpark recipe's frozen EP/FSDP2 target, anchor
+`TrainDFly2Recipe`, reuses the DSpark recipe's frozen EP and FSDP2 target, anchor
 sampling, gradient accumulation, metrics, and checkpointing.
 
 ## Objective
@@ -39,9 +39,9 @@ before its label:
 |------|---------|
 | LK distillation | `lambda * KL + (1 - lambda) * TV` with `lambda = exp(-lk_eta * (1 - TV))`: distills while the draft is far from the target, then optimizes the acceptance probability `1 - TV` |
 | D-PACE weights (`dpace_alpha`, default 0.5) | detached per-slot weights from the draft's confidence on the corpus token, emphasizing the slots that decide the accepted length |
-| `L_conf` (`confidence_head_alpha`, default 0.0) | optional BCE training a confidence head, on the detached final-normalized states, against the slot's acceptance probability |
+| `L_conf` (`confidence_head_alpha`, default 0.0) | optional binary cross-entropy (BCE) training a confidence head, on the detached final-normalized states, against the slot's acceptance probability |
 
-The logs report the corpus cross entropy (`ce`), the TV term (`tv`), the
+The logs report the corpus cross-entropy (`ce`), the TV term (`tv`), the
 per-position acceptance `accept_rate@k`, and the expected accepted block length
 `tau`.
 
@@ -76,7 +76,7 @@ The key settings in `recipe_args` are:
 | `target_layer_ids` | `[28, 32, 36]` | paired ratio-1 target layers, one per draft layer |
 | `block_size` | `6` | slots per block: the anchor plus five drafted tokens |
 | `mask_token_id` | `128799` | token filling the non-anchor slots |
-| `draft_attn_backend` | `tilelang` | the sparse kernel reads each key list directly; `sdpa` builds a dense mask and suits only short rows |
+| `draft_attn_backend` | `tilelang` | the sparse kernel reads each key list directly, while `sdpa` builds a dense mask and suits only short rows |
 | `draft_weights_path` | unset | warm-start every draft weight from a released draft or an earlier run |
 
 Without `draft_weights_path`, each draft layer's attention, norms, mHC mixes, and
@@ -87,14 +87,15 @@ warm start checks the paired layers, block size, and mask token recorded in the
 checkpoint's `config.json` against the run's.
 
 The example trains with AdamW and FP32 master weights at a global batch of 256
-sequences; the paper uses Muon. Its learning rate is for a fresh draft: when
-warm-starting from the released draft, lower it (for example to `5.0e-6`), or the
+sequences. The paper uses Muon. Its learning rate is for a fresh draft: when
+warm-starting from the released draft, lower it (for example, to `5.0e-6`), or the
 first steps move the converged draft away from its optimum.
 
 <Note>
 The DFly2 path trains against a colocated text target on unpacked rows. Sequence
 packing, image inputs, the precomputed and remote target backends, and TP, PP,
 and CP are not supported.
+
 </Note>
 
 ## Checkpoints
