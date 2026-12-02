@@ -24,9 +24,9 @@ model dtype, every L2 normalization / SLERP / SUV scaling is computed in fp32 fr
 (Triton kernels, forward and backward), and the scale products the reference evaluates on (bf16)
 parameters (``sqk``, ``s_gate``, ``logit_scale``) are evaluated in the parameter dtype. Sliding-window
 attention sees ``sliding_window + 1`` keys: the release was trained with Megatron-LM, which passes
-``window_size=(sliding_window, 0)`` to Transformer Engine attention. Projections that share an
-input run as one GEMM over the concatenated weights. Packed (THD) sequences and FP8 use Transformer
-Engine (``backend.attn="te"``, ``backend.te_fp8``).
+``window_size=(sliding_window, 0)`` to Transformer Engine attention. ``torch.nn.Linear`` projections that
+share an input run as one GEMM over the concatenated weights (Transformer Engine linears run one GEMM each).
+Packed (THD) sequences and FP8 use Transformer Engine (``backend.attn="te"``, ``backend.te_fp8``).
 
 Parameter names match the Hugging Face checkpoint, so it loads without a state-dict adapter.
 
@@ -329,10 +329,10 @@ def _wait(x: torch.Tensor) -> torch.Tensor:
 def _fusable(*linears: nn.Module, tensor_parallel: bool = False) -> bool:
     """Whether projections can run as one GEMM over their concatenated (local) weights.
 
-    Only plain, bias-free linears qualify: ``torch.nn.Linear`` or Transformer Engine's ``Linear`` exactly, without
-    backward hooks, and without forward hooks other than the tensor-parallel ones of Dory's own plan (the fused path
-    reproduces them). Anything else (e.g. LoRA/DoRA adapters, which subclass ``nn.Linear``, or user hooks) runs its
-    own module forward instead, so its hooks fire.
+    Only plain, bias-free ``torch.nn.Linear`` modules qualify, without backward hooks, and without forward hooks other
+    than the tensor-parallel ones of Dory's own plan (the fused path reproduces them). Anything else runs its own
+    module forward instead, so its hooks fire: e.g. LoRA/DoRA adapters (which subclass ``nn.Linear``), user hooks, and
+    Transformer Engine linears (``backend.linear="te"``), which run one GEMM per module.
 
     Args:
         *linears: The projection modules that would share one GEMM.
@@ -342,12 +342,12 @@ def _fusable(*linears: nn.Module, tensor_parallel: bool = False) -> bool:
         ``True`` if the concatenated-weight GEMM is equivalent to calling each module.
     """
     for m in linears:
+        # Exact class: subclasses (e.g. LoRA) override forward, so their output is not F.linear of the weight.
+        if type(m) is not nn.Linear or m.bias is not None:
+            return False
         forward_hooked = bool(m._forward_hooks or m._forward_pre_hooks)
         backward_hooked = bool(m._backward_hooks or m._backward_pre_hooks)
-        if backward_hooked or (forward_hooked and not tensor_parallel) or getattr(m, "bias", None) is not None:
-            return False
-        cls = type(m)
-        if cls is not nn.Linear and not (cls.__module__.startswith("transformer_engine") and cls.__name__ == "Linear"):
+        if backward_hooked or (forward_hooked and not tensor_parallel):
             return False
     return True
 
@@ -815,7 +815,7 @@ class DoryAttention(nn.Module):
             # FP8 (TE autocast): one TE linear per projection (FP8 GEMMs); not bit-exact with the reference.
             q, gate, k, v = _te_linears(hidden_states, *projections)
         elif not _fusable(*projections, tensor_parallel=self.tp_group is not None):
-            # Adapted or hooked projections (e.g. LoRA) must run their own forward.
+            # Transformer Engine linears, adapted or hooked projections (e.g. LoRA) run their own forward.
             q, gate, k, v = (_project(p, hidden_states) for p in projections)
         else:
             x = hidden_states
@@ -927,7 +927,7 @@ class DoryMLP(nn.Module):
             gate, up = _te_linears(hidden_states, self.gate_proj, self.up_proj)
             m = ngpt_kernels.scaled_swiglu_split(gate, up, sg, su)
         elif not _fusable(self.gate_proj, self.up_proj, tensor_parallel=self.tp_group is not None):
-            # Adapted or hooked projections (e.g. LoRA) must run their own forward.
+            # Transformer Engine linears, adapted or hooked projections (e.g. LoRA) run their own forward.
             gate, up = _project(self.gate_proj, hidden_states), _project(self.up_proj, hidden_states)
             m = ngpt_kernels.scaled_swiglu_split(gate, up, sg, su)
         else:

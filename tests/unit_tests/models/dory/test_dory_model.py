@@ -1305,6 +1305,30 @@ def test_lora_adapters_on_dory_projections_change_logits_and_receive_gradients()
     assert not missing, missing
 
 
+def test_only_plain_bias_free_torch_linears_share_one_gemm():
+    from nemo_automodel.components.models.dory.model import _fusable
+
+    class Adapted(torch.nn.Linear):
+        """``nn.Linear`` subclass standing in for an adapter that overrides ``forward``."""
+
+    plain = torch.nn.Linear(4, 4, bias=False)
+    assert _fusable(plain, torch.nn.Linear(4, 2, bias=False))
+    assert not _fusable(plain, torch.nn.Linear(4, 2, bias=True))
+    assert not _fusable(plain, Adapted(4, 2, bias=False))
+    hooked = torch.nn.Linear(4, 2, bias=False)
+    hooked.register_forward_hook(lambda *_: None)
+    assert not _fusable(plain, hooked)
+    assert _fusable(plain, hooked, tensor_parallel=True)  # Dory's own TP hooks are reproduced by the fused path
+
+
+@requires_cuda
+def test_transformer_engine_linears_run_per_module():
+    te = pytest.importorskip("transformer_engine.pytorch")
+    from nemo_automodel.components.models.dory.model import _fusable
+
+    assert not _fusable(te.Linear(64, 64, bias=False), te.Linear(64, 64, bias=False))
+
+
 @pytest.mark.parametrize("projection", ["q_proj", "up_proj"])
 def test_projection_backward_hooks_run_and_match_module_dispatch(projection):
     """A projection with a module backward hook leaves the fused GEMM: the hook runs once and its gradient
