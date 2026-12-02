@@ -23,7 +23,8 @@ The forward pass reproduces the reference training implementation's numerics: ac
 model dtype, every L2 normalization / SLERP / SUV scaling is computed in fp32 from model-dtype inputs
 (Triton kernels, forward and backward), and the scale products the reference evaluates on (bf16)
 parameters (``sqk``, ``s_gate``, ``logit_scale``) are evaluated in the parameter dtype. Sliding-window
-attention sees ``sliding_window + 1`` keys (window ``(sliding_window, 0)``). Projections that share an
+attention sees ``sliding_window + 1`` keys: the release was trained with Megatron-LM, which passes
+``window_size=(sliding_window, 0)`` to Transformer Engine attention. Projections that share an
 input run as one GEMM over the concatenated weights. Packed (THD) sequences and FP8 use Transformer
 Engine (``backend.attn="te"``, ``backend.te_fp8``).
 
@@ -624,7 +625,10 @@ class DoryAttention(nn.Module):
             g0 = config.hidden_size**0.5
         self.s_gate_factor = g0**0.5 / std
         self.softmax_scale = 1.0 / math.sqrt(self.head_dim)
-        # As in the reference implementation, window_size=(sliding_window, 0): sliding_window + 1 visible keys.
+        # Training convention: Dory was trained with Megatron-LM, which passes window_size=(sliding_window, 0) to
+        # Transformer Engine attention, so a query sees itself and the `sliding_window` previous keys
+        # (sliding_window + 1 keys). Transformers, vLLM and llama.cpp use `sliding_window` keys instead, which differs
+        # from training on positions >= sliding_window.
         self.window = config.sliding_window if self.layer_type == "sliding_attention" else None
         self.attn_impl = getattr(backend, "attn", "sdpa") if backend is not None else "sdpa"
         # Set by the parallelizer: the tensor-parallel group (the head counts above then become per-rank) and the

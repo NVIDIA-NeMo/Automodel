@@ -118,19 +118,92 @@ def test_dory_left_padding_matches_unpadded():
     torch.testing.assert_close(out, ref, atol=1e-5, rtol=1e-5)
 
 
-def test_dory_sliding_window_sees_window_plus_one_keys():
-    # window_size=(sliding_window, 0): a query sees itself plus `sliding_window` previous keys.
-    torch.manual_seed(0)
-    cfg = tiny_config(sliding_window=3, layer_types=["sliding_attention", "mlp"] * 4)
-    model = DoryForCausalLM(cfg).eval()
-    ids = torch.randint(0, cfg.vocab_size, (1, 12))
-    base = model(input_ids=ids).logits
-    changed = ids.clone()
-    changed[0, 0] = (ids[0, 0] + 1) % cfg.vocab_size
-    out = model(input_ids=changed).logits
-    # Single layer reach is 3 tokens back, 8 attention layers -> token 0 can only influence later positions
-    # transitively; position 1..3 sees token 0 directly in the first layer.
-    assert not torch.allclose(out[0, 3], base[0, 3])
+def _windowed_attention_reference(q, k, v, window, scale):
+    """Explicit masked-softmax attention in fp64: query ``i`` attends to keys ``i - window .. i`` (``window + 1`` keys).
+
+    Args:
+        q: Queries ``[batch, sequence, heads, head_dim]``.
+        k: Keys ``[batch, sequence, kv_heads, head_dim]``.
+        v: Values, same shape as ``k``.
+        window: Number of previous keys each query sees besides its own.
+        scale: Softmax scale.
+
+    Returns:
+        fp64 output ``[batch, sequence, heads, head_dim]``.
+    """
+    groups = q.shape[2] // k.shape[2]
+    k = k.double().repeat_interleave(groups, dim=2)
+    v = v.double().repeat_interleave(groups, dim=2)
+    scores = torch.einsum("bqhd,bkhd->bhqk", q.double(), k) * scale
+    i = torch.arange(q.shape[1])[:, None]
+    j = torch.arange(k.shape[1])[None, :]
+    allowed = (j <= i) & (j >= i - window)
+    probs = scores.masked_fill(~allowed, float("-inf")).softmax(-1)
+    return torch.einsum("bhqk,bkhd->bqhd", probs, v)
+
+
+def _sliding_window_attention_inputs(attn, seq, device="cpu", dtype=torch.float32):
+    """Random q / k / v for one Dory attention layer.
+
+    Args:
+        attn: The :class:`DoryAttention` whose head counts are used.
+        seq: Sequence length.
+        device: Device of the tensors.
+        dtype: Dtype of the tensors.
+
+    Returns:
+        ``(q, k, v)``: ``[1, seq, heads, head_dim]`` and ``[1, seq, kv_heads, head_dim]`` (twice).
+    """
+    g = torch.Generator().manual_seed(0)
+    q = torch.randn(1, seq, attn.num_heads, attn.head_dim, generator=g)
+    k = torch.randn(1, seq, attn.num_kv_heads, attn.head_dim, generator=g)
+    v = torch.randn(1, seq, attn.num_kv_heads, attn.head_dim, generator=g)
+    return q.to(device, dtype), k.to(device, dtype), v.to(device, dtype)
+
+
+def test_dory_sliding_window_attends_to_window_plus_one_keys():
+    # Training convention (Megatron-LM -> Transformer Engine window_size=(sliding_window, 0)): query q sees keys
+    # q - sliding_window .. q, i.e. sliding_window + 1 keys. Pinned on a sequence three times the window.
+    from nemo_automodel.components.models.dory.model import DoryAttention
+
+    window, seq = 5, 16
+    cfg = tiny_config(sliding_window=window)
+    attn = DoryAttention(cfg, layer_idx=0)
+    assert attn.layer_type == "sliding_attention"
+    q, k, v = _sliding_window_attention_inputs(attn, seq)
+    pos = torch.arange(seq)[None]
+
+    out = attn._core_attention_sdpa(q, k, v, None, pos, pos)
+    ref = _windowed_attention_reference(q, k, v, window, attn.softmax_scale)
+    torch.testing.assert_close(out.double(), ref, atol=1e-5, rtol=1e-5)
+
+    # Query `last` depends on key `last - window` and not on key `last - window - 1`.
+    last = seq - 1
+    for key, expect_change in ((last - window, True), (last - window - 1, False)):
+        v2 = v.clone()
+        v2[:, key] += 1.0
+        changed = attn._core_attention_sdpa(q, k, v2, None, pos, pos)[:, last]
+        assert torch.equal(changed, out[:, last]) is not expect_change, key
+
+
+@requires_cuda
+def test_dory_te_sliding_window_attends_to_window_plus_one_keys():
+    pytest.importorskip("transformer_engine")
+    from nemo_automodel.components.models.common import BackendConfig
+    from nemo_automodel.components.models.dory.model import DoryAttention
+
+    window, seq = 5, 16
+    cfg = tiny_config(sliding_window=window, head_dim=64, num_attention_heads=2, num_key_value_heads=1, hidden_size=128)
+    attn = DoryAttention(cfg, layer_idx=0, backend=BackendConfig(attn="te", linear="torch", rope_fusion=False))
+    attn = attn.cuda().to(torch.bfloat16)
+    q, k, v = _sliding_window_attention_inputs(attn, seq, device="cuda", dtype=torch.bfloat16)
+    with torch.no_grad():
+        out = attn._core_attention_te(q, k, v, False, {}).view(1, seq, attn.num_heads, attn.head_dim)
+    ref = _windowed_attention_reference(q.cpu(), k.cpu(), v.cpu(), window, attn.softmax_scale)
+    torch.testing.assert_close(out.double().cpu(), ref, atol=2e-2, rtol=2e-2)
+    # One key fewer is clearly distinguishable at bf16 tolerance.
+    narrow = _windowed_attention_reference(q.cpu(), k.cpu(), v.cpu(), window - 1, attn.softmax_scale)
+    assert (out.double().cpu()[:, window:] - narrow[:, window:]).abs().max() > 0.1
 
 
 def test_dory_kv_cache_generation_matches_full_recompute():
