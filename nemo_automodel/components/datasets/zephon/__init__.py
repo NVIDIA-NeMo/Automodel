@@ -24,12 +24,22 @@ if TYPE_CHECKING:
         ZephonPretokenizedTextDatasetConfig,
         ZephonTextDatasetConfig,
     )
+    from nemo_automodel.components.datasets.zephon.vlm_config import (
+        ZephonVlmDatasetConfig,
+        ZephonVlmOptions,
+        ZephonVlmSource,
+    )
+    from nemo_automodel.components.datasets.zephon.vlm_input import VlmInputOptions
 
 __all__ = [
     "ZephonDataloaderConfig",
     "ZephonInstructionDatasetConfig",
     "ZephonPretokenizedTextDatasetConfig",
     "ZephonTextDatasetConfig",
+    "ZephonVlmDatasetConfig",
+    "ZephonVlmOptions",
+    "ZephonVlmSource",
+    "VlmInputOptions",
 ]
 
 
@@ -37,7 +47,12 @@ def __getattr__(name: str) -> type:
     """Load configuration only when requested, keeping worker helpers lightweight."""
     if name not in __all__:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    module = importlib.import_module(".config", __name__)
+    module_name = (
+        ".vlm_config"
+        if name in ("ZephonVlmDatasetConfig", "ZephonVlmOptions", "ZephonVlmSource", "VlmInputOptions")
+        else ".config"
+    )
+    module = importlib.import_module(module_name, __name__)
     value = getattr(module, name)
     globals()[name] = value
     return value
