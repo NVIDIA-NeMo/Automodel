@@ -7,8 +7,8 @@ checkpoint_source: local
 checkpoint_publisher: amazon
 ---
 
-Ergo is a text-only Mixture-of-Experts model with approximately 1.106 trillion
-stored parameters. NeMo AutoModel provides a native model implementation,
+NeMo AutoModel supports Ergo, a text-only Mixture-of-Experts model with approximately 1.106 trillion
+stored parameters. It provides a native model implementation,
 SentencePiece tokenizer, checkpoint adapter, and distributed fine-tuning recipes
 for the full 64-layer Ergo checkpoint.
 
@@ -16,7 +16,7 @@ These recipes load a local copy of the published BF16 weights,
 [Amazon-FMR/Ergo-bf16](https://huggingface.co/Amazon-FMR/Ergo-bf16) on Hugging Face.
 One LoRA recipe loads the MXFP4 release,
 [Amazon-FMR/Ergo](https://huggingface.co/Amazon-FMR/Ergo), and keeps its 4-bit
-routed experts packed; see [LoRA on the MXFP4 Release](#lora-on-the-mxfp4-release).
+routed experts packed. Refer to [LoRA on the MXFP4 Release](#lora-on-the-mxfp4-release).
 
 <Note>
 The complete model finished the HellaSwag and Tulu 3 training runs reported
@@ -24,6 +24,7 @@ below. These short runs establish training execution for the listed settings.
 Full-model logits parity with SGLang and strict BF16 reference-gradient parity
 remain unresolved. The training curves do not establish those numerical gates
 or downstream model quality.
+
 </Note>
 
 ## Model Reference
@@ -34,14 +35,14 @@ or downstream model quality.
 | --- | --- |
 | Architecture | `ErgoForCausalLM` |
 | Model type | `ergo` |
-| Task | Text generation; no vision encoder |
+| Task | Text generation, no vision encoder |
 | Stored parameters | Approximately 1.106T |
 | Language backbone | 64 layers, hidden size 8192 |
-| Attention | GQA; three local layers followed by one global layer |
-| Local attention | 512-token causal window, including the current token; interleaved RoPE |
+| Attention | GQA, with three local layers followed by one global layer |
+| Local attention | 512-token causal window, including the current token, with interleaved RoPE |
 | Global attention | Full causal attention, without RoPE |
 | Experts | 256 routed experts, top-8 sigmoid routing, plus a shared expert |
-| Feed-forward activation | ReLU squared; one leading dense layer, then MoE layers |
+| Feed-forward activation | ReLU squared, with one leading dense layer, then MoE layers |
 | Source precision | BF16 and FP32 tensors |
 | Embedding and LM head | Untied |
 
@@ -50,7 +51,7 @@ output RMSNorm before routing-weight multiplication and reduction. Correction
 bias changes expert selection, while normalized unbiased sigmoid scores weight
 the selected experts. Correction biases remain fixed during fine-tuning.
 Residual arithmetic, learned normalization/residual scales, and router
-arithmetic retain FP32; branch compute can use BF16.
+arithmetic retain FP32. Branch compute can use BF16.
 
 The model-owned tokenizer supports reasoning and tool turns. Chat boundaries
 use explicit CONTROL IDs, and `NeMoAutoTokenizer` provides assistant masks for
@@ -60,18 +61,18 @@ the shared `ChatDataset` pipeline. Its chat method requires `tokenize=True`.
 
 | Goal | Base recipe | Measured configuration |
 | --- | --- | --- |
-| Text SFT, packed 2K | [HellaSwag SFT](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/ergo_hellaswag_sft_pp2_ep64.yaml) | 128 GB200 GPUs; EP64 / PP2 / CP1; compiled normalization; one epoch, 12 updates |
-| Text SFT, packed 128K with context parallelism | [Tulu 3 with MagiAttention context parallelism](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/ergo_tulu3_packed128k_ep64_pp2_cp16_magi.yaml) | 128 GB200 GPUs; EP64 / PP2 / CP16 / DP4; balanced routing from random initialization; 21.04% MFU, no training curve |
-| LoRA qualification | [HellaSwag LoRA](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/ergo_hellaswag_lora_ep32.yaml) | 32 GB200 GPUs; EP32 / DP32 without pipeline parallelism; 100 updates at global batch 64, reported with the MXFP4 comparison |
-| LoRA on the MXFP4 release | [HellaSwag LoRA, MXFP4 experts](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/ergo_hellaswag_lora_mxfp4_ep8.yaml) | 8 GB200 GPUs; EP8 / DP8 without pipeline parallelism; 20 updates as written, and 100 updates at global batch 64 on 8 and 16 GPUs |
-| Synthetic pretraining benchmark | [Ergo EP64 / PP2 on GB200](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_pretrain/ergo/ergo_ep64_pp2_gb200.yaml) | 128 GB200 GPUs; EP64 / PP2 / CP1; mock 4096-token rows, balanced routing; 22.44% MFU |
+| Text SFT, packed 2K | [HellaSwag SFT](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/ergo_hellaswag_sft_pp2_ep64.yaml) | 128 GB200 GPUs, EP64 / PP2 / CP1, compiled normalization, one epoch, 12 updates |
+| Text SFT, packed 128K with context parallelism | [Tulu 3 with MagiAttention context parallelism](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/ergo_tulu3_packed128k_ep64_pp2_cp16_magi.yaml) | 128 GB200 GPUs, EP64 / PP2 / CP16 / DP4, balanced routing from random initialization, 21.04% MFU, no training curve |
+| LoRA qualification | [HellaSwag LoRA](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/ergo_hellaswag_lora_ep32.yaml) | 32 GB200 GPUs, EP32 / DP32 without pipeline parallelism, 100 updates at global batch 64, reported with the MXFP4 comparison |
+| LoRA on the MXFP4 release | [HellaSwag LoRA, MXFP4 experts](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/ergo_hellaswag_lora_mxfp4_ep8.yaml) | 8 GB200 GPUs, EP8 / DP8 without pipeline parallelism, 20 updates as written, and 100 updates at global batch 64 on 8 and 16 GPUs |
+| Synthetic pretraining benchmark | [Ergo EP64 / PP2 on GB200](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_pretrain/ergo/ergo_ep64_pp2_gb200.yaml) | 128 GB200 GPUs, EP64 / PP2 / CP1, mock 4096-token rows, balanced routing, 22.44% MFU |
 
 The two measured SFT runs train all 64 layers. Both use FSDP2, HybridEP,
 `torch_mm` experts, activation checkpointing, and pipeline microbatch size 1.
 EP overlaps the data/context mesh: EP64 / PP2 / CP64 uses 128 GPUs, not
 64 times 2 times 64 GPUs. The measured Tulu 3 run used Transformer Engine
 context parallelism at CP64 with an earlier recipe, which the MagiAttention
-recipe replaces; Training Measurements records its configuration.
+recipe replaces. Training Measurements records its configuration.
 
 ## Prepare the Checkpoint and Data
 
@@ -102,8 +103,8 @@ complete batches contribute to validation.
 
 ### Tulu 3: Packed Sequences with Context Parallelism
 
-The Tulu recipe reads packs that are prepared once and saved to disk; it does
-not tokenize or pack at startup. Packs made with another model's tokenizer
+The Tulu recipe reads prebuilt packs saved to disk. It does not tokenize or pack
+at startup. Packs made with another model's tokenizer
 cannot be reused. Prepare them as follows:
 
 1. Tokenize `allenai/tulu-3-sft-mixture` with the Ergo tokenizer through
@@ -197,7 +198,7 @@ torchrun --nnodes=32 --nproc-per-node=4 \
 
 Compiled normalization reduces temporary activation memory in the expert and
 shared-expert RMSNorm operations. It must run with Dynamo enabled. Both SFT
-recipes disable checkpoint writing by default; configure checkpoint retention
+recipes disable checkpoint writing by default. Configure checkpoint retention
 explicitly for training whose updated weights must be saved.
 
 ## Run Tulu 3 SFT with Packed Sequences and Context Parallelism
@@ -232,8 +233,8 @@ torchrun --nnodes=32 --nproc-per-node=4 \
 Request 16 nodes per NVLink domain (`--segment=16` on HSG) so that each EP64
 group, which is one pipeline stage, stays inside one domain.
 
-This recipe has a throughput measurement from random initialization only (see
-Training Performance). It has not been run with the released weights; the
+This recipe has a throughput measurement from random initialization only (refer to
+Training Performance). It has not been run with the released weights. The
 Tulu 3 loss curve below comes from the Transformer Engine recipe it replaces.
 
 ## LoRA on the MXFP4 Release
@@ -312,7 +313,7 @@ non-finite loss or gradient norm.
 With the same global batch on a half and a quarter of the GPUs, each GPU
 processes two and four times the rows of the BF16 run, and a step takes 4.5 s
 and 6.0 s where the BF16 run takes 3.2 s. The BF16 base load (2,216 GB) took
-175 s; the MXFP4 base load took 72 to 90 s. Validation uses the first 1,024
+175 s. The MXFP4 base load took 72 to 90 s. Validation uses the first 1,024
 rows of the validation split (14,023 supervised tokens), a different sample
 from the shuffled training batches, so its level is not comparable to the
 training loss.
@@ -348,14 +349,14 @@ rows holding 63,347 documents.
 | EP / PP / CP / DP | 64 / 2 / 1 / 64 | 64 / 2 / 64 / 1 |
 | Packing / sequence length | NEAT / 2048 | THD / 131,072 |
 | Global / local batch | 128 / 2 | 8 / 8 |
-| Pipeline | 1F1B; 32 layers per stage | Interleaved1F1B; VPP2; 16 layers per virtual stage |
+| Pipeline | 1F1B, 32 layers per stage | Interleaved1F1B, VPP2, 16 layers per virtual stage |
 | Attention | SDPA | Transformer Engine |
-| Model / compute dtype | FP32 masters / BF16 compute | BF16 model and compute; optimizer FP32 masters |
+| Model / compute dtype | FP32 masters / BF16 compute | BF16 model and compute, optimizer FP32 masters |
 | Optimizer | AdamW, `foreach: false` | TE FusedAdam, BF16 moments, parameter remainders |
-| Learning rate | 1e-4 peak; cosine to 1e-5; 10 warmup steps | 5e-6; constant after 5 warmup steps |
+| Learning rate | 1e-4 peak, cosine to 1e-5, 10 warmup steps | 5e-6, constant after 5 warmup steps |
 | Weight decay / betas / epsilon | 0.1 / (0.9, 0.95) / 1e-8 | 0.1 / (0.9, 0.95) / 1e-8 |
 | Compiled normalization | Enabled | Disabled |
-| Completed updates | 12; one packed-loader epoch | 50 |
+| Completed updates | 12, one packed-loader epoch | 50 |
 | First to last training loss | 2.2435 to 1.7765 | 0.7332 to 0.6113 |
 | Validation loss | 1.8048 after update 10 | Not measured |
 | Allocation elapsed time | 14m 49s | 46m 38s |
@@ -365,12 +366,12 @@ The recipe has since moved to BF16 weights with TE FusedAdam, which keeps the
 FP32 master weights in the optimizer, as the Tulu recipe does. That setting has
 not been rerun on the full model.
 
-Allocation times include preparation and cleanup; they are not training-only
+Allocation times include preparation and cleanup. They are not training-only
 benchmarks. HellaSwag supervises correct endings, while Tulu supervises assistant
 turns. Their losses therefore measure different objectives and are not directly
 comparable.
 
-### HellaSwag loss
+### HellaSwag Loss
 
 ![Ergo HellaSwag loss over 12 optimizer updates, with validation after update 10](./ergo-hellaswag-loss.png)
 
@@ -378,16 +379,16 @@ Every recorded training point is shown without smoothing. The diamond is the
 single recorded validation result, taken from complete batches of the packed
 validation split. It is a next-token loss, not HellaSwag multiple-choice accuracy.
 
-### Tulu 3 loss: Packed Sequences with CP64
+### Tulu 3 Loss for Packed Sequences with CP64
 
 ![Ergo Tulu 3 packed-sequence training loss over 50 optimizer updates with TE context parallelism at CP64](./ergo-tulu3-loss.png)
 
 This is the completed eager-normalization baseline. It must not be interpreted
 as a result for the later compiled-normalization rerun or the latest PR commit.
-The fluctuations reflect different packed training batches; no validation curve
+The fluctuations reflect different packed training batches. No validation curve
 was collected.
 
-### Measurement provenance
+### Measurement Provenance
 
 Figures use the retained rank-zero `training.jsonl` records, with `loss` on the
 y-axis and `step + 1` on the x-axis. HellaSwag's validation record has logged
@@ -410,6 +411,7 @@ Measure throughput with `--benchmark`, which routes with the balanced gate, or
 with the released weights. The router of a randomly initialized Ergo is heavily
 skewed, and the ranks with fewer expert rows then wait at every expert-parallel
 exchange.
+
 </Note>
 
 | Recipe | Layout | Time per step (s) | Tokens/s per GPU | MFU | Peak memory per GPU |
@@ -421,8 +423,8 @@ Both rows use `--benchmark` (balanced gate, static routing, equal token
 counts), activation checkpointing, FA4 or MagiAttention, the Triton RoPE
 kernel, the fused elementwise kernels, `torch_mm` experts, and HybridEP. MFU divides the achieved
 model FLOPs per GPU by the 2,500 TFLOPs/s GB200 dense BF16 peak. The packed row
-counts real tokens and sums the FLOPs formula over the documents of every pack;
-padded tokens count as no work.
+counts real tokens and sums the FLOPs formula over the documents of every pack.
+Padded tokens count as no work.
 
 ### Model FLOPs
 
@@ -474,7 +476,7 @@ The routed experts keep the compiled ReLU squared of the shared MoE code.
 
 The kernels follow the rounding sequence of the eager BF16 chains. Reductions,
 such as the mean square of a row and the norm scale gradient, are accumulated
-in another order, so results can differ in the last BF16 bit; the squared ReLU
+in another order, so results can differ in the last BF16 bit. The squared ReLU
 is bit-identical. The default, `torch`, keeps the eager operators, and so does
 a chain whose library is not installed.
 
@@ -501,7 +503,7 @@ stays inside one domain, and check that the GPUs of each group report one
 
 [`ergo_tulu3_packed128k_ep64_pp2_cp16_magi.yaml`](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/ergo_tulu3_packed128k_ep64_pp2_cp16_magi.yaml)
 trains the packed Tulu 3 rows with `attn: magi` on EP64 / PP2 / CP16 / DP4.
-Launch it with the Tulu 3 command above; add `--benchmark` to measure
+Launch it with the Tulu 3 command above. Add `--benchmark` to measure
 throughput with the balanced gate.
 
 MagiAttention dispatches fixed 512-token chunks, so the documents of a pack
@@ -522,7 +524,7 @@ by side, and local batch size 16 gives sixteen pipeline microbatches per step.
 
 With `--benchmark` the recipe routes with the balanced gate. Static routing
 replays one dispatch for every microbatch, so it also dispatches the padded
-tokens of a pack; the loss mask still excludes them.
+tokens of a pack. The loss mask still excludes them.
 
 The measurement used random initialization and 128K Tulu 3 packs made with
 another tokenizer, because the released weights and Ergo-tokenized packs were
@@ -548,13 +550,13 @@ recipe's batch, microbatch, and parallelism relationships.
 
 Packed context parallelism accepts `attn: sdpa`, `te`, or `magi`. The
 performance recipes add FlashAttention 4 for unpadded rows, the fused
-elementwise kernels, and packed MagiAttention context parallelism at CP16;
-those paths have throughput measurements from random initialization only.
+elementwise kernels, and packed MagiAttention context parallelism at CP16.
+Those paths have throughput measurements from random initialization only.
 
 Tensor parallelism greater than one is rejected. Other parallel layouts, the
 advertised 1M context limit, and training of quantized weights are not
 established by these runs. Full-release LoRA is measured separately, with BF16
-experts and with the packed MXFP4 experts, which stay frozen; see
+experts and with the packed MXFP4 experts, which stay frozen. Refer to
 [LoRA on the MXFP4 Release](#lora-on-the-mxfp4-release). Reduced-fixture
 loading, optimizer continuation, and LoRA tests are distinct from full-release
 qualification.
@@ -563,8 +565,8 @@ HybridEP's BF16 combine and the fused BF16 loss path differ from strict FP32
 reference reductions and head backward. Some strict BF16 gradient and
 attention-reference numerical gates remain failing. Decreasing training loss
 does not replace those checks. The architecture and protocol reference is
-SGLang revision `bd598c4f927288ea5c2bb9e84359f51d9c0b5aaf` (Apache-2.0);
-full-model serving-logit parity remains unresolved.
+SGLang revision `bd598c4f927288ea5c2bb9e84359f51d9c0b5aaf` (Apache-2.0).
+Full-model serving-logit parity remains unresolved.
 
-See the [LLM fine-tuning guide](/recipes-e2e-examples/sft-peft) for shared
+Refer to the [LLM fine-tuning guide](/recipes-e2e-examples/sft-peft) for shared
 training options.
