@@ -7,7 +7,7 @@ on:
         type: string
         description: "The target branch to bump"
     secrets:
-      PR_APP_PRIVATE_KEY:
+      OIDC_EXCHANGE_URL:
         required: true
       SSH_KEY:
         required: true
@@ -95,6 +95,7 @@ jobs:
   create-pr:
     permissions:
       contents: write
+      id-token: write
     needs: [update-lockfile, pre-flight]
     runs-on: ubuntu-latest
     environment: main
@@ -135,13 +136,14 @@ jobs:
           cp -- "$RUNNER_TEMP/dependency-locks/uv.lock" uv.lock
           cp -- "$RUNNER_TEMP/dependency-locks/docker/common/uv-pytorch.lock" docker/common/uv-pytorch.lock
 
+      # The organization's OIDC exchange service issues this short-lived App token only to this
+      # job on main with the main environment.
       - name: Create token to manage the bump pull request
         id: pr-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/oidc-exchange@03b8dbf75a54aa539e1af6c1ca8c565540a02b7b
         with:
-          app-id: ${{ vars.PR_APP_ID }}
-          private-key: ${{ secrets.PR_APP_PRIVATE_KEY }}
-          permission-pull-requests: write
+          url: ${{ secrets.OIDC_EXCHANGE_URL }}
+          permissions: '{"pull_requests":"write"}'
 
       - name: Create Bump PR
         uses: peter-evans/create-pull-request@c5a7806660adbe173f04e3e038b0ccdcd758773c # v6
@@ -166,3 +168,9 @@ jobs:
             🙏 Please merge this PR only if the CI workflow completed successfully.
           commit-message: ${{ env.title }}
           signoff: true
+
+      - name: Revoke token to manage the bump pull request
+        if: always() && steps.pr-token.outputs.token != ''
+        uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/oidc-exchange/revoke@03b8dbf75a54aa539e1af6c1ca8c565540a02b7b
+        with:
+          token: ${{ steps.pr-token.outputs.token }}

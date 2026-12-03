@@ -213,3 +213,34 @@ else:
     raise AssertionError("Missing-model diagnostic was lost")
 """
     )
+
+
+def test_package_startup_defers_rotary_and_retrieval_implementations():
+    _run_in_fresh_python(
+        """
+import sys
+
+import nemo_automodel
+from nemo_automodel._transformers import v4_patches
+from nemo_automodel.recipes import retrieval
+
+assert "torch" not in sys.modules
+assert "transformers" not in sys.modules
+assert f"{v4_patches.__name__}.rotary" not in sys.modules
+assert not any(name.startswith(retrieval.__name__ + ".") for name in sys.modules)
+
+from transformers import configuration_utils
+assert "deltanet" in configuration_utils.ALLOWED_LAYER_TYPES
+assert v4_patches.fix_rotary_embeddings is v4_patches.rotary.fix_rotary_embeddings
+assert v4_patches.should_fix_rotary_embeddings is v4_patches.rotary.should_fix_rotary_embeddings
+
+from nemo_automodel.recipes.retrieval import TrainBiEncoderRecipe
+assert TrainBiEncoderRecipe is retrieval.train_bi_encoder.TrainBiEncoderRecipe
+for module in ("distill_bi_encoder", "mine_hard_negatives", "train_cross_encoder"):
+    assert f"{retrieval.__name__}.{module}" not in sys.modules
+assert set(retrieval.__all__) <= set(dir(retrieval))
+assert retrieval.EmbeddingDistillRecipe is retrieval.distill_bi_encoder.EmbeddingDistillRecipe
+assert retrieval.MineHardNegativesRecipe is retrieval.mine_hard_negatives.MineHardNegativesRecipe
+assert retrieval.TrainCrossEncoderRecipe is retrieval.train_cross_encoder.TrainCrossEncoderRecipe
+"""
+    )

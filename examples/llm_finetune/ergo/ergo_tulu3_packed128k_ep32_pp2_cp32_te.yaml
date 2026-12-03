@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Experimental adaptation of Muse-Spark-open's 50-step frozen Tulu3 recipe.
 # Full 64-layer CP32/EP32, 128K memory, TE FusedAdam and convergence are unqualified.
-# Prepare Ergo-specific packs with prepare_tulu3_data.py; Muse token IDs cannot be reused.
+# The dataset path must contain Tulu3 128K THD packs made with the Ergo tokenizer; Muse token IDs
+# cannot be reused. The model page describes how to prepare them (seed 1234, 64-token alignment).
 recipe: TrainFinetuneRecipeForNextTokenPrediction
 seed: 1234
 step_scheduler:
@@ -21,7 +22,7 @@ dist_env:
   timeout_minutes: 20
 model:
   _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_pretrained
-  pretrained_model_name_or_path: checkpoints/ergo-prepared
+  pretrained_model_name_or_path: checkpoints/Ergo-bf16
   dtype: bfloat16
   config:
     compute_dtype: bfloat16
@@ -78,7 +79,7 @@ checkpoint:
   is_async: false
   load_metadata_with_gloo: true
 loss_fn:
-  # Fused BF16 training path; differs from the strict FP32 head backward.
+  # Fused BF16 training path.
   _target_: nemo_automodel.components.loss.linear_ce.FusedLinearCrossEntropy
   impl: cce
   logit_softcapping: 0.0
