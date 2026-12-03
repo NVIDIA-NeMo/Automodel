@@ -907,7 +907,11 @@ class ZephonTextDatasetConfig(ZephonLanguageDatasetConfig):
 
 @dataclass(frozen=True, kw_only=True)
 class ZephonInstructionDatasetConfig(ZephonLanguageDatasetConfig):
-    """Normalize instruction columns and delegate tokenization to Zephon.
+    """Tokenize mapped instruction columns or an existing list of chat messages.
+
+    Choose one input. ``column_mapping`` builds a conversation from
+    string columns, while ``messages_field`` reads role/content turns directly.
+    ``max_length`` caps each tokenized conversation before packing.
 
     ``special_tokens`` selects conversation-level BOS/EOS insertion, tokenizer
     postprocessing, or the plain-chat per-assistant EOS policy. Its
@@ -920,7 +924,9 @@ class ZephonInstructionDatasetConfig(ZephonLanguageDatasetConfig):
     postprocessors.
     """
 
-    column_mapping: dict[str, str]
+    column_mapping: dict[str, str] | None = None
+    messages_field: str | None = None
+    max_length: int | None = None
     answer_only_loss_mask: bool = True
     use_hf_chat_template: bool = False
     # None is an AutoModel choice: a chat template owns its special tokens;
@@ -931,11 +937,22 @@ class ZephonInstructionDatasetConfig(ZephonLanguageDatasetConfig):
 
     def __post_init__(self) -> None:
         super().__post_init__()
-        roles = set(self.column_mapping)
-        if "answer" not in roles or not roles <= {"context", "question", "answer"} or len(roles) not in (2, 3):
-            raise ValueError("Instruction column_mapping needs answer and context and/or question")
-        if not all(isinstance(value, str) and value for value in self.column_mapping.values()):
-            raise ValueError("Instruction column names must be nonempty strings")
+        if (self.column_mapping is None) == (self.messages_field is None):
+            raise ValueError("Select exactly one of column_mapping and messages_field")
+        if self.messages_field is not None and (
+            not isinstance(self.messages_field, str) or not self.messages_field.strip()
+        ):
+            raise ValueError("messages_field must be a nonempty string")
+        if self.column_mapping is not None:
+            roles = set(self.column_mapping)
+            if "answer" not in roles or not roles <= {"context", "question", "answer"} or len(roles) not in (2, 3):
+                raise ValueError("Instruction column_mapping needs answer and context and/or question")
+            if not all(isinstance(value, str) and value for value in self.column_mapping.values()):
+                raise ValueError("Instruction column names must be nonempty strings")
+        if self.max_length is not None and (
+            isinstance(self.max_length, bool) or not isinstance(self.max_length, int) or self.max_length < 2
+        ):
+            raise ValueError("max_length must be an integer of at least 2")
         if self.special_tokens not in (None, "bos_eos", "bos", "eos", "none", "tokenizer_default", "assistant_eos"):
             raise ValueError("Unknown instruction special_tokens policy")
         if self.use_hf_chat_template and self.special_tokens in ("assistant_eos", "tokenizer_default"):
@@ -981,12 +998,20 @@ class ZephonInstructionDatasetConfig(ZephonLanguageDatasetConfig):
         bos_token_id = self.bos_token_id if self.bos_token_id is not None else ids.bos
         eos_token_id = self.eos_token_id if self.eos_token_id is not None else ids.eos
         pipeline = create_source_pipeline(options, seed=seed, dp_rank=dp_rank, dp_world_size=dp_world_size)
-        pipeline.map_transform(
-            partial(normalize_instruction_chat, config=self), parallelism=options.workers.map_parallelism
-        )
+        if self.column_mapping is not None:
+            pipeline.map_transform(
+                partial(
+                    normalize_instruction_chat,
+                    column_mapping=self.column_mapping,
+                    use_hf_chat_template=self.use_hf_chat_template,
+                ),
+                parallelism=options.workers.map_parallelism,
+            )
         # tokenize_chat already emits NumPy token IDs and loss masks.
         return pipeline.tokenize_chat(
             tokenizer=tokenizer,
+            field=self.messages_field or "messages",
+            max_length=self.max_length,
             chat_template=template,
             apply_chat_template=self.use_hf_chat_template,
             special_tokens=policy,

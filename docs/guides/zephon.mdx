@@ -148,6 +148,18 @@ tokens. Tokenization and loss masking use
 Zephon's built-in `tokenize_chat()`. The example recipes use `best_fit` to pack
 whole conversations. See [preparing samples](https://docs.zephon.io/pipelines/preparing_samples.html).
 
+For datasets such as Tulu 3 that already store a list of `{role, content}`
+messages, set `messages_field: messages` in place of `column_mapping`. Zephon
+passes every turn to `tokenize_chat()`. With the model's chat template and
+answer-only loss, each assistant reply contributes targets and user prompts
+supply context.
+
+The [Step 5 Tulu 3 recipe](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/stepfun/step_5_preview_tulu3_sft_zephon.yaml)
+sets `dataset.max_length: 4096` to keep the first 4,096 tokens of each
+conversation and `dataset.zephon.packing.seq_len: 8192` for the model input.
+If truncation leaves only prompt tokens, Zephon skips that conversation.
+Zephon controls the order of the conversations and their grouping into packs.
+
 To reuse an existing `ColumnMappedTextInstructionDatasetConfig`, set
 `dataloader._target_` to
 `nemo_automodel.components.datasets.zephon.ZephonDataloaderConfig`. Keep native

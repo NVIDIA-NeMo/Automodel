@@ -125,6 +125,75 @@ def test_chat_supervision_is_selected_inside_zephon(config, tokenizer, template,
         assert list(loader) == []
 
 
+@pytest.mark.parametrize("messages_field", ["messages", "dialogue"])
+def test_multiturn_parquet_matches_native_after_truncation(
+    config: DataloaderConfig, tokenizer: PreTrainedTokenizerFast, tmp_path: Path, messages_field: str
+) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from nemo_automodel.components.datasets.llm.formatting_utils import format_chat_template
+
+    tokenizer.chat_template = PREFIX
+    messages = [
+        {"role": "system", "content": "w0"},
+        {"role": "user", "content": "w1"},
+        {"role": "assistant", "content": "w2"},
+        {"role": "user", "content": "w3"},
+        {"role": "assistant", "content": "w5 w6 w7 w8"},
+    ]
+    prompt_only_after_cut = [{"role": "user", "content": "w9 " * 10}, {"role": "assistant", "content": "w10"}]
+    directory = tmp_path / "tulu"
+    directory.mkdir()
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {"id": str(i), messages_field: turns, "source": "test"}
+                for i, turns in enumerate((messages, prompt_only_after_cut))
+            ]
+        ),
+        directory / "train.parquet",
+    )
+    dataset = ZephonInstructionDatasetConfig(
+        path_or_dataset_id=str(directory),
+        messages_field=messages_field,
+        use_hf_chat_template=True,
+        max_length=8,
+        zephon=replace(
+            config.dataset_config.zephon,
+            sources=(),
+            source=replace(config.dataset_config.zephon.source, chunk_size=2),
+            packing=replace(config.dataset_config.zephon.packing, seq_len=15, pack_algorithm="best_fit"),
+        ),
+    )
+    config = replace(config, dataset_config=dataset, batch_size=1)
+    ids, mask = [], []
+    for turns in (messages, prompt_only_after_cut):
+        native = format_chat_template(
+            tokenizer,
+            turns,
+            tokenizer.eos_token_id,
+            tokenizer.pad_token_id,
+            seq_length=8,
+            truncation=True,
+            padding="do_not_pad",
+            unshifted=True,
+        )
+        ids.append(native["input_ids"])
+        mask.append(native["loss_mask"])
+    assert mask == [[0, 0, 1, 1, 0, 1, 1, 1], [0] * 8]
+    labels = [token if supervise else -100 for token, supervise in zip(ids[0][1:], mask[0][1:])]
+    with closing(
+        config.build(tokenizer=tokenizer, dp_rank=0, dp_world_size=1, training_schedule=_training_schedule(config))
+    ) as loader:
+        batch = next(loader)
+        assert batch["input_ids"][0, :7].tolist() == ids[0][:-1]
+        assert batch["labels"][0, :7].tolist() == labels
+        assert batch["labels"][0, 7:].eq(-100).all()
+        assert batch["_packed_seq_ids"].max().item() == 1
+        assert list(loader) == []
+
+
 def test_chat_template_keeps_its_turn_marker_without_canonical_eos(config, tokenizer):
     tokenizer.add_special_tokens({"additional_special_tokens": ["[EOT]"]})
     turn_end = tokenizer.convert_tokens_to_ids("[EOT]")

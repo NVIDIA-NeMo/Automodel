@@ -26,10 +26,7 @@ import numpy as np
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
 
-    from nemo_automodel.components.datasets.zephon.config import (
-        ZephonInstructionDatasetConfig,
-        ZephonPretokenizedTextDatasetConfig,
-    )
+    from nemo_automodel.components.datasets.zephon.config import ZephonPretokenizedTextDatasetConfig
 
 
 @dataclass(frozen=True)
@@ -88,7 +85,7 @@ def resolve_token_ids(tokenizer: PreTrainedTokenizerBase, *, pad_token_id: int |
 
 
 def normalize_instruction_chat(
-    payload: Mapping[str, Any], *, config: ZephonInstructionDatasetConfig
+    payload: Mapping[str, Any], *, column_mapping: Mapping[str, str], use_hf_chat_template: bool
 ) -> dict[str, list[dict[str, str]]]:
     """Normalize instruction columns into messages for Zephon's SFT tokenizer.
 
@@ -102,10 +99,10 @@ def normalize_instruction_chat(
         instruction_prompt_completion,
     )
 
-    mapped = {role: payload[column] for role, column in config.column_mapping.items()}
+    mapped = {role: payload[column] for role, column in column_mapping.items()}
     if not all(isinstance(value, str) for value in mapped.values()):
         raise ValueError("Instruction context/question/answer columns must contain strings")
-    if config.use_hf_chat_template:
+    if use_hf_chat_template:
         messages = instruction_messages(mapped)
     else:
         prompt, answer = instruction_prompt_completion(mapped)

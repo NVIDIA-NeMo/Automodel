@@ -219,6 +219,39 @@ def test_instruction_examples_select_chat_tokenization_and_whole_documents(famil
     assert dataset.zephon.sources[0].path == "hf://yahma/alpaca-cleaned/train"
 
 
+def test_tulu3_example_selects_messages_and_separate_token_limits() -> None:
+    import yaml
+
+    path = Path(__file__).resolve().parents[4] / "examples/llm_finetune/stepfun/step_5_preview_tulu3_sft_zephon.yaml"
+    recipe = yaml.safe_load(path.read_text())
+    # CPU loader tests do not install the recipe's Transformer Engine optimizer.
+    recipe.pop("optimizer")
+    config = RecipeConfig(ConfigNode(recipe)).dataloader
+    assert isinstance(config, ZephonDataloaderConfig)
+    dataset = config.dataset_config
+    assert isinstance(dataset, ZephonInstructionDatasetConfig)
+    assert dataset.messages_field == "messages" and dataset.column_mapping is None
+    assert dataset.use_hf_chat_template and dataset.answer_only_loss_mask
+    assert dataset.zephon.sources[0].path == "hf://allenai/tulu-3-sft-mixture/train"
+    assert dataset.max_length == 4096
+    assert dataset.zephon.packing.seq_len == 8192 and dataset.zephon.packing.pack_algorithm == "best_fit"
+
+
+@pytest.mark.parametrize(
+    "settings, message",
+    [
+        ({}, "exactly one"),
+        ({"messages_field": "messages", "column_mapping": {"question": "q", "answer": "a"}}, "exactly one"),
+        ({"messages_field": " "}, "nonempty string"),
+        ({"messages_field": "messages", "max_length": 1}, "max_length"),
+        ({"messages_field": "messages", "max_length": 2.5}, "max_length"),
+    ],
+)
+def test_instruction_input_validation(settings: dict, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        ZephonInstructionDatasetConfig(path_or_dataset_id="org/chat", **settings)
+
+
 def test_explicit_instruction_config_selects_sft_without_native_translation():
     from nemo_automodel.components.datasets.llm.column_mapped_text_instruction_dataset import (
         ColumnMappedTextInstructionDatasetConfig,

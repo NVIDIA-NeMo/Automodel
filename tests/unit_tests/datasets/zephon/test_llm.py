@@ -16,14 +16,12 @@
 
 import subprocess
 import sys
-from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 import pytest
 
 from nemo_automodel.components.datasets.zephon.config import (
-    ZephonInstructionDatasetConfig,
     ZephonPretokenizedTextDatasetConfig,
 )
 from nemo_automodel.components.datasets.zephon.llm import (
@@ -38,17 +36,15 @@ _SETTINGS = {"sources": [{"name": "text", "path": "unused"}]}
 
 
 def test_instruction_normalization_retains_native_messages_and_whitespace():
-    config = ZephonInstructionDatasetConfig(
-        zephon=_SETTINGS, column_mapping={"context": "c", "question": "q", "answer": "a"}
-    )
+    columns = {"context": "c", "question": "q", "answer": "a"}
     payload = {"c": "w0", "q": "w1", "a": "w2 w3"}
-    assert normalize_instruction_chat(payload, config=config) == {
+    assert normalize_instruction_chat(payload, column_mapping=columns, use_hf_chat_template=False) == {
         "messages": [
             {"role": "user", "content": "w0 w1 "},
             {"role": "assistant", "content": "w2 w3"},
         ]
     }
-    assert normalize_instruction_chat(payload, config=replace(config, use_hf_chat_template=True)) == {
+    assert normalize_instruction_chat(payload, column_mapping=columns, use_hf_chat_template=True) == {
         "messages": [
             {"role": "system", "content": "w0"},
             {"role": "user", "content": "w1"},
@@ -59,9 +55,10 @@ def test_instruction_normalization_retains_native_messages_and_whitespace():
 
 
 def test_instruction_normalization_rejects_nontext_columns():
-    config = ZephonInstructionDatasetConfig(zephon=_SETTINGS, column_mapping={"question": "q", "answer": "a"})
     with pytest.raises(ValueError, match="must contain strings"):
-        normalize_instruction_chat({"q": ["w0"], "a": "w1"}, config=config)
+        normalize_instruction_chat(
+            {"q": ["w0"], "a": "w1"}, column_mapping={"question": "q", "answer": "a"}, use_hf_chat_template=False
+        )
 
 
 def test_pretokenized_schema_preserves_unshifted_tokens_and_masks():
