@@ -71,8 +71,8 @@ The shipped example configs only cover a subset. The following list shows the ta
   `gemma4_e4b_eagle3.yaml`, `gemma4_31b_eagle3.yaml`, `gemma4_26b_a4b_eagle3.yaml`.
 - **Kimi K3** (`KimiK3ForCausalLM`, `KimiK3ForConditionalGeneration`): EAGLE-3,
   using a dedicated no-positional-embedding (NoPE) MLA draft class (eager attention, no context or
-  tensor parallelism and no sequence packing, see
-  `eagle3/README-kimi-k3.md`).
+  tensor parallelism, and no sequence packing). Refer to
+  `eagle3/README-kimi-k3.md`.
 - **DFlash, DFlash 2, Domino, and JetSpec**: `Qwen3ForCausalLM`, `Qwen3MoeForCausalLM`,
   `Qwen3_5ForCausalLM`, `Qwen3_5ForConditionalGeneration`, `Qwen3_5MoeForCausalLM`,
   `Qwen3_5MoeForConditionalGeneration` (the Qwen3.5 family, which `Qwen/Qwen3.8-27B`
@@ -221,9 +221,9 @@ draft to `model/consolidated` (serve-ready, same layout as full fine-tuning runs
 no external merge step is needed. Not supported with `parallel_drafting`
 (P-EAGLE trains `mask_hidden` and the embeddings, which the LoRA freeze would
 lock), with `freeze_embeddings: false` (same freeze conflict), with `fp8:`,
-or in the DFlash-family, DSpark, and EAGLE-1/2 recipes (rejected explicitly.
-Their drafts carry trainable non-LoRA heads that the freeze would silently
-lock). See
+or in the DFlash-family, DSpark, and EAGLE-1/2 recipes. These recipes are
+rejected explicitly because their drafts carry trainable non-LoRA heads that the freeze would silently
+lock. Refer to
 `eagle3/qwen3_eagle3_lora.yaml`.
 
 ## Target Backends
@@ -557,8 +557,8 @@ server-cumulative average.
 ### vLLM
 
 `serve_vllm.py` is the vLLM companion. It serves EAGLE-3, P-EAGLE (vLLM's
-parallel-drafting runtime, vLLM >= 0.16), and the DFlash family (vLLM's `dflash`
-method, vLLM >= 0.20):
+parallel-drafting runtime, vLLM 0.16 or later), and the DFlash family (vLLM's `dflash`
+method, vLLM 0.20 or later):
 
 ```bash
 python -m nemo_automodel.components.speculative.serve_vllm --target Qwen/Qwen3-8B --draft /path/to/run/epoch_0_step_1000 --port 8000
