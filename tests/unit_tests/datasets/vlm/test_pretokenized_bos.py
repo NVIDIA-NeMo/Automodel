@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""``PreTokenizedDatasetWrapper`` renders the chat template and then tokenizes the text; BOS must appear once."""
+"""The native pretokenization wrapper preserves the processor's BOS policy."""
 
 import pytest
 import torch
@@ -53,6 +53,7 @@ class _Tokenizer:
         self.tokenizer_bos = tokenizer_bos
         self.bos_token = "<bos>" if has_bos_token else None
         self.bos_token_id = BOS if has_bos_token else None
+        self.special_tokens_map = {"bos_token": self.bos_token} if has_bos_token else {}
 
     def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
         ids = _ids(text)
@@ -67,17 +68,14 @@ class _Tokenizer:
 
 
 class _Processor(ProcessorMixin):
-    """Processor whose template has no generation keyword, so the wrapper renders first and tokenizes second."""
-
-    attributes = []
-    chat_template = "{% for m in messages %}<|turn>{{ m.role }}\n{{ m.content }}<turn|>\n{% endfor %}"
+    """Use the Transformers chat API with a small tokenizer and no remote assets."""
 
     def __init__(self, template_bos: bool, tokenizer_bos: bool, has_bos_token: bool = True) -> None:
         self.tokenizer = _Tokenizer(template_bos, tokenizer_bos, has_bos_token)
-
-    def apply_chat_template(self, conversations, tokenize=False, **kwargs):
-        assert not tokenize
-        return [_render(conversation, self.tokenizer.template_bos) for conversation in conversations]
+        self.chat_template = ("<bos>" if template_bos else "") + (
+            "{% for m in messages %}<|turn>{{ 'model' if m.role == 'assistant' else m.role }}\n"
+            "{{ m.content }}<turn|>\n{% endfor %}"
+        )
 
     def __call__(self, text, images=None, videos=None, return_tensors="pt", add_special_tokens=True, **kwargs):
         ids = torch.tensor([self.tokenizer.encode(t, add_special_tokens=add_special_tokens) for t in text])
