@@ -242,22 +242,28 @@ def test_packing_code_change_invalidates_key(tmp_path: Path, monkeypatch: pytest
     assert packed_dataset_key(_CountingDataset(10), description) != original
 
 
-def _loader_packs(cache_dir: str | None, seq_length: int) -> list[dict]:
+def _loader_packs(
+    config_type: type[NeatPackingConfig | ThdPackingConfig], cache_dir: str | None, seq_length: int
+) -> list[dict]:
     config = DataloaderConfig(
         dataset_config=_TruncatingDatasetConfig(seq_length),
-        packing=NeatPackingConfig(packed_sequence_size=16, cache_dir=cache_dir),
+        packing=config_type(packed_sequence_size=16, cache_dir=cache_dir),
         shuffle=False,
     )
     return config.build(dp_rank=0, dp_world_size=1).dataset.to_list()
 
 
-def test_dataset_setting_outside_the_sampled_rows_misses(tmp_path: Path) -> None:
-    first = _loader_packs(str(tmp_path), seq_length=8)
-    assert first == _loader_packs(None, seq_length=8)
-    assert _loader_packs(None, seq_length=16) != first  # only sample 1 changes, and the key does not sample it
+@pytest.mark.parametrize("config_type", [NeatPackingConfig, ThdPackingConfig])
+def test_dataset_setting_outside_the_sampled_rows_misses(
+    tmp_path: Path, config_type: type[NeatPackingConfig | ThdPackingConfig]
+) -> None:
+    first = _loader_packs(config_type, str(tmp_path), seq_length=8)
+    assert first == _loader_packs(config_type, None, seq_length=8)
+    updated = _loader_packs(config_type, None, seq_length=16)
+    assert updated != first  # only sample 1 changes, and the key does not sample it
 
-    assert _loader_packs(str(tmp_path), seq_length=16) == _loader_packs(None, seq_length=16)
-    assert _loader_packs(str(tmp_path), seq_length=8) == first
+    assert _loader_packs(config_type, str(tmp_path), seq_length=16) == updated
+    assert _loader_packs(config_type, str(tmp_path), seq_length=8) == first
     assert len(_entries(tmp_path)) == 2
 
 
@@ -298,6 +304,35 @@ def test_cached_packs_match_uncached(tmp_path):
     cached, _ = NeatPackingConfig(packed_sequence_size=8, cache_dir=str(tmp_path)).build(_CountingDataset(50))
 
     assert cached.to_list() == uncached.to_list()
+
+
+def test_thd_keeps_positional_document_alignment() -> None:
+    config = ThdPackingConfig(8, None, False, 1, 4)
+    packed, _ = config.build(_ConstantDataset(2))
+
+    assert packed[0]["seq_lens_padded"] == [4, 4]
+
+
+def test_neat_keeps_positional_drop_long_samples() -> None:
+    config = NeatPackingConfig(2, None, False, 1, False)
+
+    with pytest.raises(ValueError, match="too long"):
+        config.build(_ConstantDataset(1))
+
+
+def test_thd_cache_ignores_unused_metadata(tmp_path: Path) -> None:
+    class DatasetWithMetadata(_CountingDataset):
+        def __getitem__(self, idx: int) -> dict:
+            return {**super().__getitem__(idx), "source_path": Path(f"corpus/{idx}.json")}
+
+    config = ThdPackingConfig(packed_sequence_size=8)
+    uncached, _ = config.build(DatasetWithMetadata(8))
+    cached_config = replace(config, cache_dir=str(tmp_path))
+    cached, _ = cached_config.build(DatasetWithMetadata(8))
+    reloaded, _ = cached_config.build(DatasetWithMetadata(8))
+
+    assert cached.to_list() == reloaded.to_list() == uncached.to_list()
+    assert len(_entries(tmp_path)) == 1
 
 
 def test_entry_published_by_another_run_wins(tmp_path):

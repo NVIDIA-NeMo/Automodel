@@ -249,11 +249,11 @@ class PackingConfig:
 
     Unset, :meth:`DataloaderConfig.build` uses two per local GPU, and a direct :meth:`build` uses 1.
     """
-    cache_dir: str | None = None
+    cache_dir: str | None = field(default=None, kw_only=True)
     """Directory that keeps packed datasets for later runs; unset packs on every run.
 
-    Entries are keyed by the packing and dataset settings and sampled tokenized samples. One rank packs and
-    saves an entry while the others wait, then load it memory-mapped, so use a directory every rank can read.
+    Entries are keyed by the packing and dataset settings and sampled tokenized records. With a rank-ordering
+    build context, the first rank can publish an entry for waiting ranks to load memory-mapped.
     """
 
     @property
@@ -987,7 +987,11 @@ class DataloaderConfig:
                                 "packed_sequence.num_proc unset: tokenizing with %d processes, 2 per local GPU",
                                 packing.num_proc,
                             )
-                    dataset, collate_override = packing.build(
+                    build_packing = packing.build
+                    if packing.cache_dir is not None:
+                        # Cache identity distinguishes dataset settings that affect unsampled rows.
+                        build_packing = partial(build_packing, dataset_settings=repr(self.dataset_config))
+                    dataset, collate_override = build_packing(
                         dataset,
                         split=getattr(self.dataset_config, "split", None),
                         seed=self.seed,
@@ -995,8 +999,6 @@ class DataloaderConfig:
                         pad_token_id=getattr(tokenizer, "pad_token_id", 0),
                         cp_size=cp_size if packing_cp_size is None else packing_cp_size,
                         packing_contract=packing_contract,
-                        # Dataset settings such as seq_length can change samples that the cache key does not sample.
-                        dataset_settings=repr(self.dataset_config),
                     )
                 elif self.packing is not None:
                     logger.info(

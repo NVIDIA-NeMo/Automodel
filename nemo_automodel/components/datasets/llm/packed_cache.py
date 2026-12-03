@@ -65,9 +65,9 @@ def packed_dataset_key(
     """Return the cache key of packing ``dataset`` as ``description`` says.
 
     The key covers the description (strategy, sizes, build arguments and the settings that built
-    the dataset), the number of samples, the content of up to ``_SAMPLED_ROWS`` evenly spaced
-    tokenized samples (so a change of data, tokenizer or chat template changes it), the source of
-    the packing modules and the versions of the libraries that tokenize and store the samples.
+    the dataset), the number of samples, the token IDs, labels and optional loss masks of up to
+    ``_SAMPLED_ROWS`` evenly spaced samples, the source of the packing modules and the versions
+    of the libraries that tokenize and store the samples.
 
     Args:
         dataset: Map-style dataset of tokenized samples, indexed for the sampled rows.
@@ -82,14 +82,18 @@ def packed_dataset_key(
     n = len(dataset)
     sampled = n if samples_read is None else min(n, samples_read)
     indices = sorted({round(i * (sampled - 1) / (_SAMPLED_ROWS - 1)) for i in range(_SAMPLED_ROWS)}) if sampled else []
-    rows = tokenize_dataset_parallel([dataset[i] for i in indices], num_proc=1).data.table
+    rows = [
+        {field: row[field] for field in ("input_ids", "labels", "loss_mask") if field in row}
+        for row in (dataset[index] for index in indices)
+    ]
+    table = tokenize_dataset_parallel(rows, num_proc=1).data.table
     package = importlib.resources.files("nemo_automodel.components.datasets.llm")
     code = hashlib.sha256(b"".join(package.joinpath(name).read_bytes() for name in _PACKING_MODULES)).hexdigest()
     payload = {
         "format": _CACHE_FORMAT,
         "description": dict(description),
         "samples": n,
-        "sampled_rows": _table_digest(rows),
+        "sampled_rows": _table_digest(table),
         "code": code,
         "libraries": {name: importlib.metadata.version(name) for name in _LIBRARIES},
     }
