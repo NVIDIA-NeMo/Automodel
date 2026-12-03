@@ -28,7 +28,7 @@ import logging
 import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Mapping, Sized
-from contextlib import AbstractContextManager, ExitStack, nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from copy import copy
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from functools import partial
@@ -235,9 +235,8 @@ class PackingConfig:
     Subclasses (:class:`ThdPackingConfig` / :class:`NeatPackingConfig`) pick the packing strategy and the
     matching collater. :meth:`build` returns ``(dataset, collate_fn)`` — the packed dataset and the
     packing-specific collater. Construction-time knobs are the fields; runtime / model-derived values
-    (``split`` / ``seed`` / ``supports_seq_lens`` / ``pad_token_id`` / ``cp_size`` / ``packing_contract`` /
-    ``dataset_settings``) are :meth:`build` args. ``dataset_settings`` describes the configuration that built
-    the dataset, such as its repr, for the ``cache_dir`` key.
+    (``split`` / ``seed`` / ``supports_seq_lens`` / ``pad_token_id`` / ``cp_size`` / ``packing_contract``)
+    are :meth:`build` args.
     """
 
     packed_sequence_size: int
@@ -252,8 +251,11 @@ class PackingConfig:
     cache_dir: str | None = field(default=None, kw_only=True)
     """Directory that keeps packed datasets for later runs; unset packs on every run.
 
-    Entries are keyed by the packing and dataset settings and sampled tokenized records. With a rank-ordering
-    build context, the first rank can publish an entry for waiting ranks to load memory-mapped.
+    Entries are keyed by the packing settings, sampled tokenized samples and the dataset code. A direct
+    :meth:`build` keeps them in this directory, so give each dataset configuration its own.
+    :meth:`DataloaderConfig.build` does that with a subdirectory per configuration, and packs inside its
+    rank-ordering build context: the first rank publishes an entry that the waiting ranks load memory-mapped.
+    Caching needs a map-style dataset; a streaming one raises ``TypeError``.
     """
 
     @property
@@ -261,37 +263,26 @@ class PackingConfig:
         """``num_proc``, with an unset value read as 1 (serial)."""
         return 1 if self.num_proc is None else self.num_proc
 
-    @staticmethod
-    def _is_map_style(dataset: object) -> bool:
-        """Whether ``dataset`` is a map-style PyTorch dataset that tokenizer workers can index."""
-        # PyTorch marks map-style datasets only by class, so the type probe stays in this adapter.
-        return isinstance(dataset, Dataset) and not isinstance(dataset, IterableDataset)
-
-    @staticmethod
-    def _is_indexable(dataset: object) -> bool:
-        """Whether the packing cache can key ``dataset``: a map-style PyTorch or a Hugging Face ``Dataset``."""
-        # PyTorch and Hugging Face mark indexable datasets only by class, so the type probe stays in this adapter.
-        from datasets import Dataset as HFDataset
-
-        return PackingConfig._is_map_style(dataset) or isinstance(dataset, HFDataset)
-
     def _can_tokenize_in_parallel(self, dataset: object) -> bool:
         """Whether ``num_proc`` worker processes can tokenize ``dataset``: they index it, so it must be map-style."""
-        return self._num_proc > 1 and self._is_map_style(dataset)
+        return self._num_proc > 1 and isinstance(dataset, Dataset) and not isinstance(dataset, IterableDataset)
 
     def _load_or_pack(
         self,
         dataset: object,
         pack: Callable[[], HFDataset],
-        description: Mapping[str, str | int | bool | list[str] | None],
+        build_args: Mapping[str, str | int | bool | list[str] | None],
         samples_read: int | None = None,
     ) -> HFDataset:
-        """Return ``pack()``, reusing the packed dataset saved under ``cache_dir`` for this dataset when set.
+        """Return ``pack()``, reusing the packed dataset saved under ``cache_dir`` for the same inputs when set.
+
+        The key covers this config and ``build_args``. It leaves out ``num_proc`` and ``cache_dir``, which do not
+        change the packs.
 
         Args:
-            dataset: The dataset ``pack`` packs, after any shuffle; sampled to compute the cache key.
+            dataset: The map-style dataset that ``pack`` packs, after any shuffle; its sampled rows key the entry.
             pack: Packs ``dataset``.
-            description: Every packing setting, build argument and dataset setting that changes the packed output.
+            build_args: The :meth:`build` arguments that reach the packer.
             samples_read: How many leading samples ``pack`` surely reads when it can stop before the last one;
                 the key samples only these. ``None``: ``pack`` reads every sample.
 
@@ -300,12 +291,10 @@ class PackingConfig:
         """
         if self.cache_dir is None:
             return pack()
-        if not self._is_indexable(dataset):
-            logger.warning("packed_sequence.cache_dir needs a map-style dataset to key; packing without the cache.")
-            return pack()
         from nemo_automodel.components.datasets.llm.packed_cache import load_or_pack, packed_dataset_key
 
-        return load_or_pack(self.cache_dir, packed_dataset_key(dataset, description, samples_read), pack)
+        settings = {"packing": repr(replace(self, num_proc=None, cache_dir=None)), **build_args}
+        return load_or_pack(self.cache_dir, packed_dataset_key(dataset, settings, samples_read), pack)
 
     def _pretokenize(self, dataset: object) -> object:
         """Materialize lazy tokenization in parallel when packing can consume the full dataset."""
@@ -334,7 +323,6 @@ class PackingConfig:
         cp_size: int = 1,
         attn_implementation: str | None = None,
         packing_contract: PackedSequenceContract = DEFAULT_PACKED_SEQUENCE_CONTRACT,
-        dataset_settings: str | None = None,
     ) -> tuple[object, CollateFn | None]:
         """Pack ``dataset`` and return ``(dataset, collate_fn)``."""
         raise NotImplementedError
@@ -361,7 +349,6 @@ class ThdPackingConfig(PackingConfig):
         cp_size: int = 1,
         attn_implementation: str | None = None,
         packing_contract: PackedSequenceContract = DEFAULT_PACKED_SEQUENCE_CONTRACT,
-        dataset_settings: str | None = None,
     ) -> tuple[object, CollateFn | None]:
         """Pack with THD, rejecting models that cannot consume sequence lengths."""
         resolve_packing_contract(packing_contract, attn_implementation)
@@ -384,17 +371,7 @@ class ThdPackingConfig(PackingConfig):
                 padding_idx=pad_token_id,
                 cp_size=cp_size,
             ),
-            {
-                "strategy": "thd",
-                "packed_sequence_size": self.packed_sequence_size,
-                "pad_to_multiple_of": self.pad_to_multiple_of,
-                "max_packs": self.max_packs,
-                "padding_idx": pad_token_id,
-                "cp_size": cp_size,
-                "split": split,
-                "seed": seed,
-                "dataset": dataset_settings,
-            },
+            {"split": split, "seed": seed, "pad_token_id": pad_token_id, "cp_size": cp_size},
             # With max_packs, THD packing stops reading once the packs are full. Every pack holds at least one
             # sample, so it reads at least the first max_packs samples, and the key samples only those.
             samples_read=self.max_packs,
@@ -419,7 +396,6 @@ class NeatPackingConfig(PackingConfig):
         cp_size: int = 1,
         attn_implementation: str | None = None,
         packing_contract: PackedSequenceContract = DEFAULT_PACKED_SEQUENCE_CONTRACT,
-        dataset_settings: str | None = None,
     ) -> tuple[object, CollateFn]:
         """Pack with NEAT and configure the collator for the selected attention implementation."""
         del supports_seq_lens, cp_size
@@ -449,16 +425,7 @@ class NeatPackingConfig(PackingConfig):
                 drop_long_samples=self.drop_long_samples,
                 num_proc=num_proc,
             ),
-            {
-                "strategy": "neat",
-                "packed_sequence_size": self.packed_sequence_size,
-                "max_packs": self.max_packs,
-                "drop_long_samples": self.drop_long_samples,
-                "padding_idx": pad_token_id,
-                "split": split,
-                "seed": seed,
-                "dataset": dataset_settings,
-            },
+            {"split": split, "seed": seed, "pad_token_id": pad_token_id},
         )
         return packed, partial(neat_packed_collater, packing=packing_contract)
 
@@ -569,8 +536,8 @@ class _LegacyDatasetConfig:
     a tokenizer, and :meth:`build` forwards only that explicit runtime dependency.
 
     The repr names the target by its import path, ``target``, and leaves out the factory object, whose repr holds
-    an address that differs between processes. The packing cache keys an entry on this repr, so every rank and run
-    must render it alike.
+    an address that differs between processes. The packing cache names a dataset's directory after this repr, so
+    every rank and run must render it alike.
     """
 
     target: str
@@ -678,8 +645,8 @@ def make_dataset_config(target: object, kwargs: dict[str, object] | None = None)
         return cast(DatasetConfig, obj(**kwargs))
     parameters = inspect.signature(obj).parameters
     accepts_tokenizer = "tokenizer" in parameters
-    # A target without an import path keeps its own repr, which can differ between processes: its runs then miss
-    # the packing cache rather than share an entry with another such target.
+    # A target without an import path is named by its own repr. That repr shows an address, so the packing cache
+    # refuses the dataset rather than give every process its own entries.
     return _LegacyDatasetConfig(
         target=target_path or repr(obj), factory=obj, kwargs=kwargs, accepts_tokenizer=accepts_tokenizer
     )
@@ -862,26 +829,53 @@ class DataloaderConfig:
         warnings.warn("emits_thd is deprecated; use output_format", FutureWarning, stacklevel=2)
         return self.output_format == "thd"
 
-    def _build_dataset(
-        self,
-        *,
-        tokenizer: "PreTrainedTokenizerBase | ProcessorMixin | None",
-        dataset_build_context: AbstractContextManager[object] | None,
-    ) -> object:
-        """Materialize only the dataset inside the caller-provided ordering context."""
-        with dataset_build_context or nullcontext():
-            if isinstance(self.dataset_config, ScheduledDatasetConfig):
-                if self.dataset_build_schedule is None:
-                    raise ValueError(
-                        f"{type(self.dataset_config).__name__} requires step-scheduler values to build the dataset"
-                    )
-                return self.dataset_config.build(
-                    tokenizer=tokenizer,
-                    training_schedule=self.dataset_build_schedule,
+    def _build_dataset(self, *, tokenizer: "PreTrainedTokenizerBase | ProcessorMixin | None") -> object:
+        """Materialize the configured dataset."""
+        if isinstance(self.dataset_config, ScheduledDatasetConfig):
+            if self.dataset_build_schedule is None:
+                raise ValueError(
+                    f"{type(self.dataset_config).__name__} requires step-scheduler values to build the dataset"
                 )
-            if isinstance(self.dataset_config, TokenizerDatasetConfig):
-                return self.dataset_config.build(tokenizer=tokenizer)
-            return self.dataset_config.build()
+            return self.dataset_config.build(
+                tokenizer=tokenizer,
+                training_schedule=self.dataset_build_schedule,
+            )
+        if isinstance(self.dataset_config, TokenizerDatasetConfig):
+            return self.dataset_config.build(tokenizer=tokenizer)
+        return self.dataset_config.build()
+
+    def _packing_for_build(self, local_gpus: int) -> PackingConfig | None:
+        """Return the packing this loader runs, with its runtime defaults resolved; ``None`` packs nothing.
+
+        An unset ``num_proc`` becomes two processes per local GPU. A ``cache_dir`` becomes the subdirectory for this
+        dataset configuration, so a dataset setting that changes only samples the key does not sample still misses.
+
+        Args:
+            local_gpus: GPUs on this node.
+
+        Returns:
+            The resolved packing config, or ``None`` without packing or for prepacked data.
+        """
+        packing = self.packing
+        if packing is None:
+            return None
+        if packing.prepacked:
+            logger.info(
+                "Using prepacked sequence dataset with size %s; skipping loader-side packing",
+                packing.packed_sequence_size,
+            )
+            return None
+        if packing.num_proc is None:
+            packing = replace(packing, num_proc=max(1, 2 * local_gpus))
+            if packing.num_proc > 1:
+                logger.info(
+                    "packed_sequence.num_proc unset: tokenizing with %d processes, 2 per local GPU", packing.num_proc
+                )
+        if packing.cache_dir is not None:
+            from nemo_automodel.components.datasets.llm.packed_cache import dataset_cache_dir
+
+            packing = replace(packing, cache_dir=dataset_cache_dir(packing.cache_dir, repr(self.dataset_config)))
+        return packing
 
     def build(
         self,
@@ -910,8 +904,8 @@ class DataloaderConfig:
             pp_enabled: Whether pipeline parallelism requires dropping incomplete batches.
             tokenizer: Runtime tokenizer or multimodal processor for tokenizer-aware datasets and collators.
             dataset_build_context: Optional caller-owned rank-ordering context entered once for dataset construction.
-                When packing uses a cache, the same scope also covers packing and publication.
-                Collective dataset builders should pass ``None``.
+                With ``packed_sequence.cache_dir``, it also covers packing, so one rank publishes the entry that the
+                others load. Collective dataset builders should pass ``None``.
             supports_seq_lens: Whether the model forward contract accepts THD ``seq_lens`` metadata.
             cp_size: Actual context-parallel world size, including model-owned CP.
             packing_cp_size: Optional native packing alignment degree when a model owns CP dispatch.
@@ -970,41 +964,32 @@ class DataloaderConfig:
                         ignore_index=ignore_index,
                     )
                 )
-            with ExitStack() as build_scope:
-                build_scope.enter_context(dataset_build_context or nullcontext())
-                dataset = self._build_dataset(tokenizer=tokenizer, dataset_build_context=None)
-                if self.packing is None or self.packing.prepacked or self.packing.cache_dir is None:
-                    # Preserve the original scope endpoint when packing cannot reuse a cache.
-                    build_scope.close()
+            packing = self._packing_for_build(local_gpus)
 
-                collate_override = None
-                if self.packing is not None and not self.packing.prepacked:
-                    packing = self.packing
-                    if packing.num_proc is None:
-                        packing = replace(packing, num_proc=max(1, 2 * local_gpus))
-                        if packing.num_proc > 1:
-                            logger.info(
-                                "packed_sequence.num_proc unset: tokenizing with %d processes, 2 per local GPU",
-                                packing.num_proc,
-                            )
-                    build_packing = packing.build
-                    if packing.cache_dir is not None:
-                        # Cache identity distinguishes dataset settings that affect unsampled rows.
-                        build_packing = partial(build_packing, dataset_settings=repr(self.dataset_config))
-                    dataset, collate_override = build_packing(
-                        dataset,
-                        split=getattr(self.dataset_config, "split", None),
-                        seed=self.seed,
-                        supports_seq_lens=supports_seq_lens,
-                        pad_token_id=getattr(tokenizer, "pad_token_id", 0),
-                        cp_size=cp_size if packing_cp_size is None else packing_cp_size,
-                        packing_contract=packing_contract,
-                    )
-                elif self.packing is not None:
-                    logger.info(
-                        "Using prepacked sequence dataset with size %s; skipping loader-side packing",
-                        self.packing.packed_sequence_size,
-                    )
+            def pack(dataset: object) -> tuple[object, CollateFn | None]:
+                """Pack ``dataset``; without packing, return it with no collator override."""
+                if packing is None:
+                    return dataset, None
+                return packing.build(
+                    dataset,
+                    split=getattr(self.dataset_config, "split", None),
+                    seed=self.seed,
+                    supports_seq_lens=supports_seq_lens,
+                    pad_token_id=getattr(tokenizer, "pad_token_id", 0),
+                    cp_size=cp_size if packing_cp_size is None else packing_cp_size,
+                    packing_contract=packing_contract,
+                )
+
+            build_scope = dataset_build_context or nullcontext()
+            if packing is not None and packing.cache_dir is not None:
+                # The first rank packs and publishes while the others wait, then they load its entry.
+                with build_scope:
+                    dataset, collate_override = pack(self._build_dataset(tokenizer=tokenizer))
+            else:
+                # Every rank packs for itself, so only dataset construction is ordered.
+                with build_scope:
+                    dataset = self._build_dataset(tokenizer=tokenizer)
+                dataset, collate_override = pack(dataset)
 
             # Collate: packing override -> custom collate_fn -> shared default.
             collate_fn = collate_override or self.collate_fn

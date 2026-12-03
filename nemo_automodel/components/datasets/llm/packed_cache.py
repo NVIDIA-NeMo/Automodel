@@ -14,9 +14,10 @@
 
 """Reuse packed datasets across runs from a directory of content-keyed entries.
 
-Each entry is a ``Dataset.save_to_disk`` directory named by :func:`packed_dataset_key`. A run
-that finds its key loads the entry memory-mapped; otherwise it packs, saves the result under a
-temporary name and renames it into place, so readers never see a partial entry.
+:func:`dataset_cache_dir` gives each dataset configuration its own directory. Inside it, each entry is a
+``Dataset.save_to_disk`` directory named by :func:`packed_dataset_key`. A run that finds its key loads the entry
+memory-mapped; otherwise it packs, saves the result under a temporary name and renames it into place, so readers
+never see a partial entry.
 """
 
 import contextlib
@@ -30,9 +31,9 @@ import shutil
 import socket
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import Protocol
 
 import pyarrow as pa
-import torch
 from datasets import Dataset
 
 from nemo_automodel.components.datasets.llm.packed_sequence import tokenize_dataset_parallel
@@ -41,12 +42,63 @@ logger = logging.getLogger(__name__)
 
 # Bump when packed output changes for a reason the key below does not capture.
 _CACHE_FORMAT = 1
-# Samples tokenized to fingerprint the dataset, its tokenizer and its chat template.
+# Samples tokenized to fingerprint the dataset's records, its tokenizer and its chat template.
 _SAMPLED_ROWS = 64
-# Modules whose code produces the packed rows from tokenized samples.
-_PACKING_MODULES = ("neat_packing.py", "packed_sequence.py", "packed_cache.py")
+# Packages whose modules turn dataset records into tokenized samples and packs. A change to any of their modules
+# changes every key.
+_CODE_PACKAGES = ("nemo_automodel.components.datasets", "nemo_automodel.components.datasets.llm")
 # Libraries that tokenize the samples or store the packs.
 _LIBRARIES = ("datasets", "pyarrow", "tokenizers", "transformers")
+# The default repr of a function, or of an object without its own repr, shows a memory address.
+_ADDRESS = " at 0x"
+
+
+class TokenizedSamples(Protocol):
+    """Map-style dataset of tokenized samples: a length, and the sample at each index."""
+
+    def __len__(self) -> int: ...
+
+    def __getitem__(self, index: int, /) -> Mapping[str, list[int]]: ...
+
+
+def _require_process_independent(description: str) -> None:
+    """Raise if ``description`` shows a memory address, which differs between processes.
+
+    Args:
+        description: Settings rendered for a cache name.
+
+    Raises:
+        ValueError: If ``description`` holds the default repr of a function or object. Every process would get
+            its own name for the same settings, so no other rank or run could reuse an entry.
+    """
+    start = description.find(_ADDRESS)
+    if start >= 0:
+        raise ValueError(
+            "packed_sequence.cache_dir: the settings hold a function or object whose repr differs between processes "
+            f"({description[max(0, start - 60) : start + 20]}...), so no other rank or run could reuse the packs. "
+            "Unset cache_dir for this dataset."
+        )
+
+
+def dataset_cache_dir(cache_dir: str, dataset_settings: str) -> str:
+    """Return the directory under ``cache_dir`` that holds the packed entries of one dataset configuration.
+
+    Dataset settings, such as a maximum sequence length, can change samples that the key does not sample. Each
+    configuration therefore keeps its entries in its own directory, named by a digest of ``dataset_settings``.
+
+    Args:
+        cache_dir: Root of the packing cache.
+        dataset_settings: The dataset configuration, rendered the same way in every process, such as the repr of
+            a dataclass config.
+
+    Returns:
+        ``cache_dir`` joined with a 16-character digest of ``dataset_settings``.
+
+    Raises:
+        ValueError: If ``dataset_settings`` shows a memory address.
+    """
+    _require_process_independent(dataset_settings)
+    return os.path.join(cache_dir, hashlib.sha256(dataset_settings.encode()).hexdigest()[:16])
 
 
 def _table_digest(table: pa.Table) -> str:
@@ -57,128 +109,130 @@ def _table_digest(table: pa.Table) -> str:
     return hashlib.sha256(sink.getvalue().to_pybytes()).hexdigest()
 
 
+def _code_digest() -> str:
+    """Hash the source of every module in the packages that build tokenized samples and packs."""
+    digest = hashlib.sha256()
+    for package in _CODE_PACKAGES:
+        for module in sorted(importlib.resources.files(package).iterdir(), key=lambda path: path.name):
+            if module.name.endswith(".py"):
+                digest.update(module.name.encode())
+                digest.update(module.read_bytes())
+    return digest.hexdigest()
+
+
 def packed_dataset_key(
-    dataset: "torch.utils.data.Dataset | Dataset",
-    description: Mapping[str, str | int | bool | list[str] | None],
+    dataset: TokenizedSamples,
+    settings: Mapping[str, str | int | bool | list[str] | None],
     samples_read: int | None = None,
 ) -> str:
-    """Return the cache key of packing ``dataset`` as ``description`` says.
+    """Return the cache key of packing ``dataset`` with ``settings``.
 
-    The key covers the description (strategy, sizes, build arguments and the settings that built
-    the dataset), the number of samples, the token IDs, labels and optional loss masks of up to
-    ``_SAMPLED_ROWS`` evenly spaced samples, the source of the packing modules and the versions
-    of the libraries that tokenize and store the samples.
+    The key covers ``settings``, the number of samples, the token IDs, labels and optional loss masks of up to
+    ``_SAMPLED_ROWS`` evenly spaced samples, the source of the dataset packages that build samples and packs, and
+    the versions of the libraries that tokenize and store them. It does not cover the dataset's configuration:
+    each configuration keeps its entries in its own directory, from :func:`dataset_cache_dir`.
 
     Args:
-        dataset: Map-style dataset of tokenized samples, indexed for the sampled rows.
-        description: Every setting that changes the packed output, as JSON-serializable values.
-        samples_read: How many leading samples packing surely reads when it can stop before the
-            last one. Only these are sampled, so the key reads no sample that packing skips.
-            ``None`` samples the whole dataset.
+        dataset: The dataset that packing reads, after any shuffle.
+        settings: Every packing setting and build argument that changes the packed output, as JSON values.
+        samples_read: How many leading samples packing surely reads when it can stop before the last one. Only
+            these are sampled, so the key reads no sample that packing skips. ``None`` samples the whole dataset.
 
     Returns:
         A 32-character hexadecimal key.
+
+    Raises:
+        TypeError: If ``dataset`` has no length, as a streaming dataset does.
+        ValueError: If ``settings`` show a memory address.
     """
-    n = len(dataset)
+    try:
+        n = len(dataset)
+    except TypeError as error:
+        raise TypeError(
+            "packed_sequence.cache_dir needs a map-style dataset to key; unset cache_dir to pack a streaming dataset"
+        ) from error
     sampled = n if samples_read is None else min(n, samples_read)
     indices = sorted({round(i * (sampled - 1) / (_SAMPLED_ROWS - 1)) for i in range(_SAMPLED_ROWS)}) if sampled else []
+    # Only the fields that packing reads, so metadata that Arrow cannot store does not fail the key.
     rows = [
         {field: row[field] for field in ("input_ids", "labels", "loss_mask") if field in row}
         for row in (dataset[index] for index in indices)
     ]
-    table = tokenize_dataset_parallel(rows, num_proc=1).data.table
-    package = importlib.resources.files("nemo_automodel.components.datasets.llm")
-    code = hashlib.sha256(b"".join(package.joinpath(name).read_bytes() for name in _PACKING_MODULES)).hexdigest()
+    rendered_settings = json.dumps(dict(settings), sort_keys=True)
+    _require_process_independent(rendered_settings)
     payload = {
         "format": _CACHE_FORMAT,
-        "description": dict(description),
+        "settings": rendered_settings,
         "samples": n,
-        "sampled_rows": _table_digest(table),
-        "code": code,
+        # The Arrow table that packing would read for these samples.
+        "sampled_rows": _table_digest(tokenize_dataset_parallel(rows, num_proc=1).data.table),
+        "code": _code_digest(),
         "libraries": {name: importlib.metadata.version(name) for name in _LIBRARIES},
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:32]
 
 
-def _is_published(entry: Path) -> bool:
-    """Whether ``entry`` exists, reading a failed status check as no entry.
+def _load(entry: Path) -> Dataset | None:
+    """Load a published entry memory-mapped.
 
     Args:
-        entry: Entry directory to look up.
+        entry: ``Dataset.save_to_disk`` directory.
 
     Returns:
-        False also when its status cannot be read, as in a cache directory without search
-        permission: such a directory can neither serve an entry nor take a new one.
+        The dataset, or ``None`` with a warning when its files cannot be read.
     """
+    logger.info("Loading packed dataset from %s", entry)
     try:
-        return entry.is_dir()
-    except OSError:
-        return False
-
-
-def _load_cached_dataset(entry: Path) -> Dataset | None:
-    """Read a disposable cache entry without letting malformed manifests fail training.
-
-    Args:
-        entry: Published Dataset.save_to_disk directory.
-
-    Returns:
-        Memory-mapped dataset, or None when its files or metadata cannot be read.
-    """
-    try:
-        # None follows IN_MEMORY_MAX_SIZE; False is required for mmap even when that
-        # setting asks datasets to copy small datasets into RAM.
+        # False maps the files even when datasets.config.IN_MEMORY_MAX_SIZE asks for a copy in memory.
         return Dataset.load_from_disk(str(entry), keep_in_memory=False)
-    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
-        logger.warning("Cannot load packed dataset %s (%s); continuing without the cache.", entry, error)
+    except OSError as error:
+        logger.warning("Cannot read packed dataset %s (%s); continuing without the cache.", entry, error)
         return None
 
 
 def load_or_pack(cache_dir: str, key: str, pack: Callable[[], Dataset]) -> Dataset:
     """Load the packed dataset saved under ``key``, or pack it and save it there.
 
-    A hit refreshes the entry's modification time, so external pruning can drop entries that no
-    run has used for a while. A miss calls ``pack``, saves the result as ``.<key>.<host>.<pid>.tmp``
-    and renames it to ``key``; when another run publishes the same key first, its entry wins. If
-    the directory cannot be searched, the entry cannot be read or the result cannot be saved, the
-    run continues with ``pack()``'s in-memory result and logs a warning; ``pack`` runs once.
+    A hit refreshes the entry's modification time, so external pruning can drop entries that no run has used for a
+    while. A miss calls ``pack``, saves the result as ``.<key>.<host>.<pid>.tmp`` and renames it to ``key``; when
+    another run publishes the same key first, its entry wins. When the directory cannot be searched or written, or
+    the entry's files cannot be read, the run continues with ``pack()``'s in-memory result and logs a warning;
+    ``pack`` runs once.
 
     Args:
-        cache_dir: Directory holding the entries; shared by all ranks so that one rank's entry
-            serves the others.
+        cache_dir: Directory holding the entries; shared by all ranks so that one rank's entry serves the others.
         key: Entry name from :func:`packed_dataset_key`.
         pack: Produces the packed dataset on a miss.
 
     Returns:
         The packed dataset, memory-mapped from the entry when one could be read or written.
     """
-    root = Path(cache_dir)
-    entry = root / key
-    if _is_published(entry):
-        dataset = _load_cached_dataset(entry)
+    entry = Path(cache_dir) / key
+    # os.path.isdir, unlike Path.is_dir, reads a failed status check, as in a directory without search permission,
+    # as no entry.
+    if os.path.isdir(entry):
+        dataset = _load(entry)
         if dataset is None:
             return pack()
         with contextlib.suppress(OSError):  # a read-only cache still serves hits
             os.utime(entry)
-        logger.info("Loaded packed dataset from %s", entry)
         return dataset
 
     packed = pack()
-    # Some supported datasets versions save empty results without an Arrow shard
-    # and cannot reload them. Keep their schema in memory instead.
     if len(packed) == 0:
+        # datasets 5.1 saves an empty dataset without an Arrow file and cannot load it back.
         return packed
-    staging = root / f".{key}.{socket.gethostname()}.{os.getpid()}.tmp"
+    staging = entry.with_name(f".{key}.{socket.gethostname()}.{os.getpid()}.tmp")
     try:
-        root.mkdir(parents=True, exist_ok=True)
+        entry.parent.mkdir(parents=True, exist_ok=True)
         packed.save_to_disk(str(staging))
-        staging.rename(entry)
+        staging.rename(entry)  # fails when another run has published the key
         logger.info("Saved packed dataset to %s", entry)
     except OSError as error:
         shutil.rmtree(staging, ignore_errors=True)
-        if not _is_published(entry):
+        if not os.path.isdir(entry):
             logger.warning("Cannot save packed dataset to %s (%s); continuing without the cache.", entry, error)
             return packed
         logger.info("Packed dataset %s was published by another run; using it.", entry)
-    dataset = _load_cached_dataset(entry)
-    return dataset if dataset is not None else packed
+    dataset = _load(entry)
+    return packed if dataset is None else dataset

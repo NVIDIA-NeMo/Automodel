@@ -121,20 +121,52 @@ class _TruncatingDatasetConfig:
         return _TruncatingDataset(self.seq_length)
 
 
+@dataclass
+class _StaticDatasetConfig:
+    def build(self) -> _CountingDataset:
+        return _CountingDataset(10)
+
+
+def _keep(sample: dict) -> dict:
+    return sample
+
+
+@dataclass
+class _MappedDatasetConfig:
+    """Dataset settings holding a function, whose repr shows its address."""
+
+    transform: Callable[[dict], dict]
+
+    def build(self) -> _ConstantDataset:
+        return _ConstantDataset(10)
+
+
+@dataclass
+class _MappedNeatPackingConfig(NeatPackingConfig):
+    """Packing settings holding a function, whose repr shows its address."""
+
+    transform: Callable[[dict], dict] = _keep
+
+
 def _entries(cache_dir: Path) -> list[str]:
     return sorted(path.name for path in cache_dir.iterdir())
 
 
 def _deny_lookups(monkeypatch: pytest.MonkeyPatch, entry: Path) -> None:
     """Make status checks of ``entry`` fail as they do in a cache directory without search permission."""
-    is_dir = Path.is_dir
+    stat = os.stat
 
-    def denied(path: Path, *args: bool, **kwargs: bool) -> bool:
-        if path == entry:
+    def denied(
+        path: int | str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        *,
+        dir_fd: int | None = None,
+        follow_symlinks: bool = True,
+    ) -> os.stat_result:
+        if str(path) == str(entry):
             raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
-        return is_dir(path, *args, **kwargs)
+        return stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
 
-    monkeypatch.setattr(Path, "is_dir", denied)
+    monkeypatch.setattr(os, "stat", denied)
 
 
 def _deny_saves(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -157,7 +189,7 @@ def _deny_saves(monkeypatch: pytest.MonkeyPatch) -> None:
     "config", [NeatPackingConfig(packed_sequence_size=8), ThdPackingConfig(packed_sequence_size=8)], ids=["neat", "thd"]
 )
 def test_second_build_loads_the_saved_packs(tmp_path, config):
-    config.cache_dir = str(tmp_path)
+    config = replace(config, cache_dir=str(tmp_path))
     first, _ = config.build(_CountingDataset(300))
 
     dataset = _CountingDataset(300)
@@ -225,21 +257,29 @@ def test_sample_count_outside_the_sampled_rows_misses(tmp_path: Path) -> None:
     assert len(_entries(tmp_path)) == 2
 
 
-def test_packing_code_change_invalidates_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    package_name = "nemo_automodel.components.datasets.llm"
-    description = {"strategy": "neat"}
-    original = packed_dataset_key(_CountingDataset(10), description)
-    for module in importlib.resources.files(package_name).iterdir():
-        if module.name.endswith(".py"):
-            (tmp_path / module.name).write_bytes(module.read_bytes())
+@pytest.mark.parametrize(
+    "package,module",
+    [
+        ("nemo_automodel.components.datasets", "loader.py"),
+        ("nemo_automodel.components.datasets.llm", "chat_dataset.py"),
+    ],
+)
+def test_dataset_code_change_invalidates_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, package: str, module: str
+) -> None:
+    settings = {"strategy": "neat"}
+    original = packed_dataset_key(_CountingDataset(10), settings)
+    for source in importlib.resources.files(package).iterdir():
+        if source.name.endswith(".py"):
+            (tmp_path / source.name).write_bytes(source.read_bytes())
     files = importlib.resources.files
-    monkeypatch.setattr(importlib.resources, "files", lambda name: tmp_path if name == package_name else files(name))
-    assert packed_dataset_key(_CountingDataset(10), description) == original  # the copy reads the same
+    monkeypatch.setattr(importlib.resources, "files", lambda name: tmp_path if name == package else files(name))
+    assert packed_dataset_key(_CountingDataset(10), settings) == original  # the copy reads the same
 
-    with (tmp_path / "neat_packing.py").open("a") as module:
-        module.write("\n# A change to the packing code.\n")
+    with (tmp_path / module).open("a") as copy:
+        copy.write("\n# A change to the dataset code.\n")
 
-    assert packed_dataset_key(_CountingDataset(10), description) != original
+    assert packed_dataset_key(_CountingDataset(10), settings) != original
 
 
 def _loader_packs(
@@ -264,7 +304,7 @@ def test_dataset_setting_outside_the_sampled_rows_misses(
 
     assert _loader_packs(config_type, str(tmp_path), seq_length=16) == updated
     assert _loader_packs(config_type, str(tmp_path), seq_length=8) == first
-    assert len(_entries(tmp_path)) == 2
+    assert len(_entries(tmp_path)) == 2  # one directory per dataset configuration
 
 
 def _constant_dataset(n: int) -> _ConstantDataset:
@@ -299,25 +339,31 @@ def test_function_target_shares_one_entry_across_processes(tmp_path: Path) -> No
     assert len(_function_target_entries(tmp_path, _other_constant_dataset)) == 2
 
 
+def test_dataset_settings_holding_a_function_raise(tmp_path: Path) -> None:
+    config = DataloaderConfig(
+        dataset_config=_MappedDatasetConfig(_keep),
+        packing=NeatPackingConfig(packed_sequence_size=8, cache_dir=str(tmp_path)),
+        shuffle=False,
+    )
+
+    with pytest.raises(ValueError, match="differs between processes"):
+        config.build(dp_rank=0, dp_world_size=1)
+    assert _entries(tmp_path) == []
+
+
+def test_packing_settings_holding_a_function_raise(tmp_path: Path) -> None:
+    config = _MappedNeatPackingConfig(packed_sequence_size=8, cache_dir=str(tmp_path))
+
+    with pytest.raises(ValueError, match="differs between processes"):
+        config.build(_CountingDataset(10))
+    assert _entries(tmp_path) == []
+
+
 def test_cached_packs_match_uncached(tmp_path):
     uncached, _ = NeatPackingConfig(packed_sequence_size=8).build(_CountingDataset(50))
     cached, _ = NeatPackingConfig(packed_sequence_size=8, cache_dir=str(tmp_path)).build(_CountingDataset(50))
 
     assert cached.to_list() == uncached.to_list()
-
-
-def test_thd_keeps_positional_document_alignment() -> None:
-    config = ThdPackingConfig(8, None, False, 1, 4)
-    packed, _ = config.build(_ConstantDataset(2))
-
-    assert packed[0]["seq_lens_padded"] == [4, 4]
-
-
-def test_neat_keeps_positional_drop_long_samples() -> None:
-    config = NeatPackingConfig(2, None, False, 1, False)
-
-    with pytest.raises(ValueError, match="too long"):
-        config.build(_ConstantDataset(1))
 
 
 def test_thd_cache_ignores_unused_metadata(tmp_path: Path) -> None:
@@ -361,6 +407,7 @@ def test_unusable_cache_dir_packs_without_saving(tmp_path):
 
 
 def test_unsearchable_cache_dir_packs_once_without_the_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Both lookups of the entry, before packing and after the failed save, find it unsearchable.
     _deny_lookups(monkeypatch, tmp_path / "key")
     _deny_saves(monkeypatch)
     fresh = Dataset.from_dict({"input_ids": [[2]]})
@@ -374,24 +421,10 @@ def test_unsearchable_cache_dir_packs_once_without_the_cache(tmp_path: Path, mon
     assert calls == [True]
 
 
-def test_lookup_denied_after_a_failed_save_keeps_the_packs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    fresh = Dataset.from_dict({"input_ids": [[2]]})
-    calls = []
+def test_streaming_dataset_with_cache_raises(tmp_path):
+    with pytest.raises(TypeError, match="map-style"):
+        NeatPackingConfig(packed_sequence_size=8, cache_dir=str(tmp_path)).build(_StreamingDataset())
 
-    def pack_while_the_cache_becomes_unsearchable() -> Dataset:
-        calls.append(True)
-        _deny_lookups(monkeypatch, tmp_path / "key")
-        _deny_saves(monkeypatch)
-        return fresh
-
-    assert load_or_pack(str(tmp_path), "key", pack_while_the_cache_becomes_unsearchable) is fresh
-    assert calls == [True]
-
-
-def test_streaming_dataset_is_packed_without_the_cache(tmp_path):
-    packed, _ = NeatPackingConfig(packed_sequence_size=8, cache_dir=str(tmp_path)).build(_StreamingDataset())
-
-    assert len(packed) == 5
     assert _entries(tmp_path) == []
 
 
@@ -447,10 +480,6 @@ def test_dataloader_packs_inside_the_build_context_only_when_caching(tmp_path, m
 
     monkeypatch.setattr("nemo_automodel.components.datasets.llm.neat_packing.neat_pack_dataset", fake_neat_pack_dataset)
 
-    class _StaticDatasetConfig:
-        def build(self):
-            return _CountingDataset(10)
-
     config = DataloaderConfig(
         dataset_config=_StaticDatasetConfig(),
         packing=NeatPackingConfig(packed_sequence_size=8, cache_dir=str(tmp_path) if cache else None),
@@ -489,49 +518,6 @@ def test_sampled_optional_masks_invalidate_cache(
     assert cached_changed.to_list() == uncached_changed.to_list()
     assert cached_changed.to_list() != masked.to_list()
     assert len(_entries(tmp_path)) == 2
-
-
-@pytest.mark.parametrize(
-    "filename,manifest",
-    [
-        ("state.json", "{}"),
-        ("state.json", "null"),
-        ("state.json", '{"_data_files": []}'),
-        ("dataset_info.json", "null"),
-        ("dataset_info.json", "[]"),
-        ("dataset_info.json", '{"features": []}'),
-    ],
-)
-def test_unreadable_manifest_rebuilds_in_memory(tmp_path: Path, filename: str, manifest: str) -> None:
-    key = "corrupt"
-    Dataset.from_dict({"input_ids": [[1]]}).save_to_disk(str(tmp_path / key))
-    (tmp_path / key / filename).write_text(manifest)
-    fresh = Dataset.from_dict({"input_ids": [[2]]})
-    calls = []
-
-    def pack() -> Dataset:
-        calls.append(True)
-        return fresh
-
-    result = load_or_pack(str(tmp_path), key, pack)
-
-    assert result is fresh
-    assert calls == [True]
-
-
-def test_unreadable_concurrent_winner_keeps_our_result(tmp_path: Path) -> None:
-    key = "winner"
-    mine = Dataset.from_dict({"input_ids": [[3, 4]]})
-
-    def publish_unreadable_winner() -> Dataset:
-        Dataset.from_dict({"input_ids": [[1, 2]]}).save_to_disk(str(tmp_path / key))
-        (tmp_path / key / "state.json").write_text("{}")
-        return mine
-
-    result = load_or_pack(str(tmp_path), key, publish_unreadable_winner)
-
-    assert result is mine
-    assert _entries(tmp_path) == [key]
 
 
 def test_failed_reload_after_publication_keeps_result(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

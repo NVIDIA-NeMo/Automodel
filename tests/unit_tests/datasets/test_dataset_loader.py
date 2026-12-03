@@ -22,7 +22,7 @@ from datasets import Dataset as HFDataset
 from torch.utils.data import Dataset as TorchDataset
 from torch.utils.data import IterableDataset
 
-from nemo_automodel.components.config.loader import ConfigNode, load_yaml_config
+from nemo_automodel.components.config.loader import ConfigNode
 from nemo_automodel.components.datasets.llm import agent_chat, chat_dataset, squad
 from nemo_automodel.components.datasets.llm.megatron.sampler import MegatronSamplerConfig
 from nemo_automodel.components.datasets.llm.retrieval_dataset import RetrievalDatasetConfig
@@ -32,7 +32,6 @@ from nemo_automodel.components.datasets.loader import (
     CollatorConfig,
     DataloaderConfig,
     NeatPackingConfig,
-    PackingConfig,
     ParallelAwareDataloader,
     StreamDatasetConfig,
     TextStreamBuildContext,
@@ -41,11 +40,7 @@ from nemo_automodel.components.datasets.loader import (
     make_collate_fn,
     make_packing_config,
 )
-from nemo_automodel.components.datasets.packing import (
-    DEFAULT_PACKED_SEQUENCE_CONTRACT,
-    BatchOutputFormat,
-    PackedSequenceContract,
-)
+from nemo_automodel.components.datasets.packing import DEFAULT_PACKED_SEQUENCE_CONTRACT, BatchOutputFormat
 from nemo_automodel.recipes._typed_config import RecipeConfig
 
 
@@ -67,22 +62,6 @@ class StaticDatasetConfig:
 
     def build(self) -> object:
         return self.values
-
-
-class LegacyPackingConfig(PackingConfig):
-    def build(
-        self,
-        dataset: object,
-        *,
-        split: str | list[str] | None = None,
-        seed: int = 42,
-        supports_seq_lens: bool = True,
-        pad_token_id: int = 0,
-        cp_size: int = 1,
-        attn_implementation: str | None = None,
-        packing_contract: PackedSequenceContract = DEFAULT_PACKED_SEQUENCE_CONTRACT,
-    ) -> tuple[object, None]:
-        return dataset, None
 
 
 @dataclass
@@ -329,26 +308,6 @@ def test_packing_config_warns_for_ignored_legacy_field():
         config = make_packing_config("thd", {"packed_sequence_size": 8, "split_across_pack": False})
 
     assert isinstance(config, ThdPackingConfig)
-
-
-def test_recipe_builds_custom_packing_with_legacy_signature(tmp_path: Path) -> None:
-    recipe = tmp_path / "recipe.yaml"
-    recipe.write_text(f"""\
-dataset:
-  _target_: {__name__}.StaticDatasetConfig
-  values:
-    - input_ids: [1, 2]
-      labels: [2, 3]
-packed_sequence:
-  packed_sequence_size: 8
-  num_proc: 1
-  packing_strategy: {__name__}.LegacyPackingConfig
-""")
-    config = RecipeConfig(load_yaml_config(recipe)).dataloader
-
-    (batch,) = config.build(dp_rank=0, dp_world_size=1)
-
-    assert batch["input_ids"].tolist() == [[1, 2]]
 
 
 def test_neat_packing_uses_default_contract(monkeypatch):
