@@ -3,7 +3,7 @@ title: "Nemotron 3.5 Decision"
 description: "Post-train Nemotron 3.5 Decision 8B on fictional SOC alert triage with LoRA or backbone fine-tuning, then export it and score typed decisions with Hugging Face Transformers."
 position: 16
 ---
-**A step-by-step guide to post-training Nemotron 3.5 Decision 8B with
+This step-by-step guide shows how to post-train Nemotron 3.5 Decision 8B with
 [NeMo AutoModel](https://github.com/NVIDIA-NeMo/Automodel). The model is an 8B decision model that uses a bidirectional Ministral 3 encoder to score
 the supplied options in one forward pass. The guide runs LoRA on a single GPU or backbone fine-tuning on
 one node on a fictional SOC alert-triage dataset, then exports the result and scores it with the checkpoint's own
@@ -11,7 +11,7 @@ code on Hugging Face Transformers.**
 
 ---
 
-## What is Nemotron 3.5 Decision?
+## What Is Nemotron 3.5 Decision?
 
 Nemotron 3.5 Decision 8B (architecture `NemotronForDecision`) answers **typed decision questions** about a
 structured or free-text *state*. Each question is one of three types:
@@ -28,14 +28,15 @@ forward pass, with no sampling.
 
 Key architectural details:
 - **Backbone**: 34-layer Ministral 3 encoder read bidirectionally, hidden dim 4096, 32 attention heads (8 KV heads), head dim 128
-- **Vocabulary**: 131,072 tokens; mask token id `100`
+- **Vocabulary**: 131,072 tokens, with mask token ID `100`
 - **Context**: YaRN RoPE scaling to 262,144 positions
 - **Attention**: fully bidirectional (`is_causal: false`); text only
-- **Parameters**: 8.49B in total, of which 7.42B are decoder layers; ~17 GB in bf16
+- **Attention**: Fully bidirectional (`is_causal: false`), text only
+- **Parameters**: 8.49B in total (7.42B in decoder layers), ~17 GB in bf16
 
 ## Post-Train for SOC Alert Triage
 
-This guide post-trains the model on a **fictional SOC (security operations center) alert-triage** dataset that ships
+This guide post-trains the model on a **fictional security operations center (SOC) alert-triage** dataset that ships
 with NeMo AutoModel. Every alert comes with five questions:
 
 | Question | Type | Options |
@@ -48,12 +49,13 @@ with NeMo AutoModel. Every alert comes with five questions:
 
 The labels follow a fictional tutorial policy. The base model answers from general knowledge: it gets 71% of the
 held-out questions right, and only 38% of the `severity` questions. After 40 LoRA steps it follows the policy on
-every held-out question. The same recipe runs on your own decisions (see
+every held-out question. The same recipe runs on your own decisions (refer to
 [Bring Your Own Decisions](#bring-your-own-decisions)).
 
 <Warning>
 The tutorial data and labels are fictional. Accuracy on them shows that post-training works; it does not measure
 operational security performance.
+
 </Warning>
 
 ## Guide Overview
@@ -73,7 +75,11 @@ operational security performance.
   checkpointing); longer states need more.
 - **Backbone fine-tuning**: one node of 8 GPUs (~26 GiB peak per GPU; fp32 weights and AdamW state for the decoder
   layers, sharded with FSDP2).
-- **Training time** (measured on 8x B200): LoRA ~3.5 min on one GPU and backbone fine-tuning ~2.5 min on 8 GPUs. Both
+- **LoRA**: 1 GPU. Peak memory was ~18 GiB with this dataset's short prompts (bf16 base, activation
+  checkpointing). Longer states need more.
+- **Backbone fine-tuning**: 1 node of 8 GPUs (~26 GiB peak per GPU, with fp32 weights and AdamW state for the decoder
+  layers sharded with FSDP2).
+- **Training time** (measured on 8x B200): LoRA ~3.5 min on 1 GPU and backbone fine-tuning ~2.5 min on 8 GPUs. Both
   include model loading, validation, and test scoring. Scoring the base model takes ~1 min.
 - **Disk**: ~17 GB for the base checkpoint, ~170 MB per LoRA stage (adapter only), ~48 GB per backbone fine-tuning stage
   (sharded and consolidated weights), and ~17 GB per exported checkpoint.
@@ -96,16 +102,17 @@ Place the Nemotron 3.5 Decision 8B bf16 checkpoint in a **local directory**. Thi
 `checkpoints/nemotron-3.5-decision-8b`.
 
 <Note>
-Use the local directory, not a Hugging Face id, in every command below. Each saved stage records a fingerprint of
+Use the local directory, not a Hugging Face ID, in every command below. Each saved stage records a fingerprint of
 the base checkpoint's configuration and weights, and the export refuses to merge a stage into a base it was not
 trained on. The fingerprint is only recorded when the base is a local directory.
+
 </Note>
 
 The recipe accepts Nemotron 3.5 Decision checkpoints as they ship: `config.json` lists
 `"architectures": ["NemotronForDecision"]` (`model_type: ministral3`), and the directory holds the checkpoint's
 decision contract, `decision.json` and `decision_template.jinja`. NeMo AutoModel loads the model natively, so its
-remote code is not needed. Weights may use the standard names (`model.*`, `lm_head.*`) or the earlier `encoder.*` and
-`diffusion_head.*`; exports keep the base checkpoint's names. Vision and quantized (for example, NVFP4) variants stop
+remote code is not needed. Weights can use the standard names (`model.*`, `lm_head.*`) or the earlier `encoder.*` and
+`diffusion_head.*`. Exports keep the base checkpoint's names. Vision and quantized (for example, NVFP4) variants stop
 at setup with an explicit error.
 Post-train the bf16 checkpoint and quantize afterwards.
 
@@ -122,7 +129,6 @@ PYTHONPATH=tutorials/decision_models uv run --no-project python -m decision_tuto
 ```
 
 Expected output:
-```
 INFO:__main__:Wrote {'train': 128, 'validation': 32, 'test': 32}
 ```
 
@@ -176,7 +182,14 @@ The checkpoint owns its prompt, and the recipe renders every question exactly as
 - control tokens inside the state or question are encoded as plain text, so they cannot act as control tokens;
 - when `decision.json` sets `state_end_token_id`, that token closes the state value, between the state and the
   question;
-- the template ends with the mask token.
+
+- `decision_template.jinja` writes a fixed system message, then a JSON user turn `{"state", "question", "options"}`.
+- Options keep the question's order (`choice`: criteria order; `noul`: `false`, `true`; `score`: level 0 upwards),
+  each with the code `decision.json` assigns to its position (`A`, `B`, ...).
+- Control tokens inside the state or question are encoded as plain text, so they cannot act as control tokens.
+- When `decision.json` sets `state_end_token_id`, that token closes the state value, between the state and the
+  question.
+- The template ends with the mask token.
 
 The probability of each option is the decision head's distribution at that mask, restricted to the option codes.
 
@@ -278,17 +291,17 @@ loss:
 
 What the recipe trains:
 
-- **Loss**: the shared decision objective (`DecisionLoss`) with label smoothing, Brier, and ranked-probability terms
+- **Loss**: The shared decision objective (`DecisionLoss`) with label smoothing, Brier, and ranked-probability terms
   off, which is cross-entropy over the options: against the gold answer, or against a question's `soft_labels` when
   the record has them. `loss.soft_label_kl_weight > 0` switches to gold cross-entropy plus a weighted KL term to the
   soft labels.
-- **Option shuffle**: an explicit, training-only setting. With `canonical_fraction: 0.5`, half of the training reads
+- **Option shuffle**: An explicit, training-only setting. With `canonical_fraction: 0.5`, half of the training reads
   keep the checkpoint's option order and the other half shuffle the options and re-code them by position, so the model
   learns what the options *mean*, not which letter they had. Evaluation always uses the checkpoint's order, and the
   recipe's default (`1.0`) never shuffles.
-- **Frozen readout**: the embeddings and decision head never train, and no new parameters are added. The exported
+- **Frozen readout**: The embeddings and decision head never train, and no new parameters are added. The exported
   checkpoint scores decisions exactly as the base checkpoint's own code does.
-- **Long questions**: questions longer than `data.max_tokens` are skipped and counted, never truncated.
+- **Long questions**: Questions longer than `data.max_tokens` are skipped and counted, never truncated.
 
 With rank 32 on the attention and MLP projections of all 34 layers, LoRA trains **89.1M parameters (1.04% of the
 model)**.
@@ -306,7 +319,9 @@ It trains **7.42B parameters**: all 34 encoder blocks and the final norm. The in
 projection (the decision head) stay frozen. The head's rows for the option codes are the readout, so keeping them
 fixed keeps every code's meaning identical to the base checkpoint, so the exported model reads its decision contract
 exactly as the base does. It keeps fp32 weights and AdamW state for the trained parameters, so it uses one node of 8
-GPUs (see
+fixed keeps every code's meaning identical to the base checkpoint. As a result, the exported model reads its decision
+contract exactly as the base does. It keeps fp32 weights and AdamW state for the trained parameters, so it uses 1 node of 8
+GPUs (refer to
 [Hardware Requirements](#hardware-requirements)).
 
 ---
@@ -323,7 +338,8 @@ automodel examples/decision/nemotron_decision_soc_triage_lora.yaml --nproc-per-n
     --output_dir runs/soc/base
 ```
 
-```
+Expected output:
+
 [eval] validation accuracy=0.7625 nll=0.6412
 [eval] test accuracy=0.7125 nll=0.7516
 ```
@@ -350,7 +366,6 @@ automodel examples/decision/nemotron_decision_soc_triage_lora.yaml --nproc-per-n
 
 ### Training Log for LoRA
 
-```
 Trainable parameters: 89,128,960
 Trainable parameters percentage: 1.04%
 
@@ -366,11 +381,10 @@ validation {"step": 40, "accuracy": 1.0, "correct": 160, "nll": 0.001, "decision
 [train] test accuracy=1.0000 nll=0.0012
 ```
 
-Each step takes ~3.6 s on one B200 (16 questions, activation checkpointing).
+Each step takes ~3.6 s on 1 B200 GPU (16 questions, activation checkpointing).
 
 ### Training Log for Backbone Fine-Tuning
 
-```
 validation {"step": 0, "accuracy": 0.7625, "correct": 122, "nll": 0.6412, "decisions": 160}
 training {"step": 1, "epoch": 1, "loss": 0.72928, "grad_norm": 147.3218, "lr": 5e-07, "seconds": 3.17}
 training {"step": 10, "epoch": 1, "loss": 0.0571, "grad_norm": 12.4478, "lr": 9.05e-07, "seconds": 0.81}
@@ -398,7 +412,6 @@ the selected stage, and is never used for selection.
 
 ### Checkpoints Saved
 
-```
 runs/soc/lora/
   step_00000000/            # the starting checkpoint (LoRA only)
   step_00000040/
@@ -437,6 +450,7 @@ uv run python examples/decision/export_nemotron_decision.py \
     --stage runs/soc/lora/LOWEST_VAL \
     --output exports/soc_lora
 ```
+Expected output:
 
 ```json
 {
@@ -506,20 +520,19 @@ print({option: round(p, 4) for option, p in zip(batch.questions[0]["options"], p
 ```
 
 Output of the post-trained export (`CKPT = "exports/soc_lora"`):
-```
 escalate
 {'close': 0.0001, 'contain': 0.0001, 'escalate': 0.9995, 'monitor': 0.0002}
 ```
 
 The base model on the same alert (`CKPT = "checkpoints/nemotron-3.5-decision-8b"`):
-```
 close
 {'close': 0.8992, 'contain': 0.0165, 'escalate': 0.0693, 'monitor': 0.015}
 ```
 
 The evidence is ambiguous and the asset is critical, so the tutorial policy escalates. The base model closes the
 alert with 90% probability; the post-trained model escalates. `system_one` returns each answer with its probabilities
-(`choice` and `score`) or the probability of `true` (`noul`); `score` options are their positions (`"0"` for
+alert with 90% probability, and the post-trained model escalates. `system_one` returns each answer with its probabilities
+(`choice` and `score`) or the probability of `true` (`noul`). The `score` options are their positions (`"0"` for
 `Informational` through `"4"` for `Critical`).
 
 ### Evaluate the Test Split
@@ -542,7 +555,8 @@ for line in open("data/soc_triage/test.jsonl"):
 print(f"test accuracy {correct / total:.4f} ({correct}/{total})")
 ```
 
-```
+Expected output:
+
 test accuracy 1.0000 (160/160)
 ```
 
@@ -552,15 +566,17 @@ backbone fine-tuning export. On the base checkpoint the same loop gives 0.7125 (
 decision for decision.
 
 **Resources:** one GPU with ~16 GiB for the bf16 weights.
-**Runtime:** ~119 ms per question on 1x B200, one question at a time; the 160 test questions take ~19 s.
+**Resources:** 1 GPU with ~16 GiB for the bf16 weights.
+
+**Runtime:** ~119 ms per question on 1x B200, one question at a time. The 160 test questions take ~19 s.
 
 ---
 
 ## Step 5 — Results
 
-### Evaluation on the 160 Test Questions (32 Held-Out Alerts)
+### Evaluation on the 160 Test Questions from 32 Held-Out Alerts
 
-| Model | Accuracy | Cross-entropy | `choice` | `noul` | `score` |
+| Model | Accuracy | Cross-Entropy | `choice` | `noul` | `score` |
 |---|---|---|---|---|---|
 | Base | 71.3% (114/160) | 0.752 | 78.1% | 84.4% | 37.5% |
 | LoRA, step 40 (`LOWEST_VAL`) | **100% (160/160)** | **0.001** | 100% | 100% | 100% |
@@ -568,7 +584,7 @@ decision for decision.
 
 ### Accuracy by Question
 
-| Question | Base | LoRA | Backbone fine-tuning |
+| Question | Base | LoRA | Backbone Fine-Tuning |
 |---|---|---|---|
 | `verdict` | 20/32 | 32/32 | 32/32 |
 | `action` | 23/32 | 32/32 | 32/32 |
@@ -582,9 +598,9 @@ asset is escalated, and where the severity thresholds sit. Post-training teaches
 100% here because the fictional policy is deterministic. On your own data, compare the two methods on your held-out
 split.
 
-### Sample Predictions (Test Split)
+### Sample Predictions from the Test Split
 
-| Alert evidence | Question | Gold | Base: top answer (p) | LoRA: top answer (p) |
+| Alert Evidence | Question | Gold | Base: Top Answer (p) | LoRA: Top Answer (p) |
 |---|---|---|---|---|
 | A replayed sensor event does not correspond to activity on this asset (ambiguous, critical asset) | `action` | `escalate` | `close` (0.90) | `escalate` (1.00) |
 | A replayed sensor event does not correspond to activity on this asset (ambiguous, ordinary asset) | `needs_human` | `true` | `false` (0.87) | `true` (1.00) |
@@ -593,7 +609,7 @@ split.
 
 ### Summary
 
-| | LoRA | Backbone fine-tuning |
+| Metric | LoRA | Backbone Fine-Tuning |
 |---|---|---|
 | Trainable params | 89.1M (1.04%) | 7.42B (decoder layers and final norm) |
 | Learning rate | 1e-4 (AdamW, cosine) | 1e-6 (AdamW, cosine) |
