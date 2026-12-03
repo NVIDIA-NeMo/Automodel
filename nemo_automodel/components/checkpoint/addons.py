@@ -421,8 +421,8 @@ def _extract_modules_to_save(
         pp_group: Pipeline-parallel process group, or None without pipeline parallelism.
 
     Returns:
-        Sorted module names in the Hugging Face layout, with the same combined-projection splits and
-        adapter renames as ``target_modules``. Empty when only LoRA weights train.
+        Sorted module names in the Hugging Face layout, with combined projections split and the
+        same adapter renames as ``target_modules``. Empty when only LoRA weights train.
 
     Raises:
         ValueError: If a trainable non-LoRA parameter cannot be restored by Hugging Face PEFT;
@@ -590,10 +590,6 @@ def _extract_target_modules(
     """
     Extract the target modules from the model used by LoRA/PEFT layers.
 
-    Combined-projection module names (e.g. ``qkv_proj``, ``gate_up_proj``) are
-    expanded to the individual HF projection names for adapter_config.json
-    compatibility with vLLM, TensorRT-LLM, and HF PEFT.
-
     For MoE expert LoRA, grouped 3-D adapter parameters are expanded to
     per-expert HF projection names when in v4-compatible mode (where
     per-expert ``target_modules`` are used).  In v5 mode (``v4_compatible=False``)
@@ -619,7 +615,7 @@ def _extract_target_modules(
                 if target_name.startswith("_orig_mod."):
                     target_name = target_name[len("_orig_mod.") :]
                 target_name = canonical_parameter_fqn(target_name)
-                final_target_modules.update(_split_combined_projection(target_name))
+                final_target_modules.add(target_name)
 
     # MoE expert LoRA: adapter weights are nn.Parameter (not nn.Module) so
     # they don't appear in named_modules(). Expand to per-expert HF names,

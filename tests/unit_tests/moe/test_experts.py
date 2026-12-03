@@ -2582,6 +2582,35 @@ def test_te_passes_equal_token_counts_to_the_hybridep_manager(
     assert experts.token_dispatcher._comm_manager.equal_token_counts is bool(equal_token_counts)
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("experts_backend", ["torch_mm", "te"])
+def test_init_token_dispatcher_passes_max_num_local_experts_to_the_hybridep_manager(
+    moe_config, fake_native_te, monkeypatch, experts_backend
+):
+    """The largest per-rank expert count of the process reaches the HybridEP manager from both expert classes; dropped,
+    the manager sizes the process-global buffer for its own layer and a later layer with more experts reallocates it."""
+    import nemo_automodel.components.moe.experts as experts_module
+    import nemo_automodel.components.moe.megatron.token_dispatcher as token_dispatcher
+
+    # The real dispatcher builds the manager; only the HybridEP kernel entry point is missing on CPU.
+    monkeypatch.setattr(experts_module, "MoEFlexTokenDispatcher", token_dispatcher.MoEFlexTokenDispatcher)
+    monkeypatch.setattr(token_dispatcher.MoEFlexTokenDispatcher, "shared_hybridep_manager", None)
+    monkeypatch.setattr(token_dispatcher, "hybrid_ep_dispatch", Mock())
+    experts_cls = experts_module.GroupedExpertsTE if experts_backend == "te" else GroupedExpertsDeepEP
+    backend = BackendConfig(experts=experts_backend, dispatcher="hybridep")
+    experts = experts_cls(moe_config, backend=backend, dispatcher_backend="hybridep")
+    group = Mock()
+    group.size.return_value = 2
+    mesh = Mock()
+    mesh.size.return_value = 2
+    mesh.get_local_rank.return_value = 0
+    mesh.get_group.return_value = group
+    mesh.mesh_dim_names = ("ep",)
+    experts.init_token_dispatcher(mesh, max_num_local_experts=62)
+
+    assert experts.token_dispatcher._comm_manager.max_num_local_experts == 62
+
+
 def test_te_rejects_the_hybridep_capacity_factor(moe_config, fake_native_te):
     """Capacity mode pads the dispatched buffer past the routed rows, which TE's per-expert split sizes cannot
     describe, so the TE experts refuse the factor instead of silently keeping the blocking dispatch."""

@@ -14,7 +14,6 @@
 
 """Exercise standard HF DCP loading with real shared parameters and GPU sharding."""
 
-import socket
 from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -33,12 +32,14 @@ from nemo_automodel.components.checkpoint.checkpointing import Checkpointer
 from nemo_automodel.components.checkpoint.config import CheckpointingConfig
 
 
-def _worker(rank: int, world_size: int, port: int, checkpoint_root: str, strategy: str, dtype: torch.dtype) -> None:
+def _worker(
+    rank: int, world_size: int, rendezvous: str, checkpoint_root: str, strategy: str, dtype: torch.dtype
+) -> None:
     """Load a shared-embedding checkpoint and compare weights, gradients, and an optimizer step on each rank."""
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=f"file://{rendezvous}",
         rank=rank,
         world_size=world_size,
         timeout=timedelta(seconds=120),
@@ -136,7 +137,9 @@ def _worker(rank: int, world_size: int, port: int, checkpoint_root: str, strateg
 )
 def test_hf_shared_parameters_load_on_gpu(tmp_path: Path, world_size: int, strategy: str, dtype: torch.dtype) -> None:
     """DCP must restore omitted aliases without breaking distributed gradients or parameter ownership."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_worker, args=(world_size, port, str(tmp_path), strategy, dtype), nprocs=world_size, join=True)
+    mp.spawn(
+        _worker,
+        args=(world_size, str(tmp_path / "rendezvous"), str(tmp_path), strategy, dtype),
+        nprocs=world_size,
+        join=True,
+    )
