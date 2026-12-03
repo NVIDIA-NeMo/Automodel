@@ -567,9 +567,14 @@ class _LegacyDatasetConfig:
     targets with no config yet (a handful of VLM ``make_*`` factories) land here instead. Wraps the target so
     it satisfies the typed dataset build contract. Config resolution records whether the external target accepts
     a tokenizer, and :meth:`build` forwards only that explicit runtime dependency.
+
+    The repr names the target by its import path, ``target``, and leaves out the factory object, whose repr holds
+    an address that differs between processes. The packing cache keys an entry on this repr, so every rank and run
+    must render it alike.
     """
 
-    factory: Callable[..., object]
+    target: str
+    factory: Callable[..., object] = field(repr=False)
     kwargs: dict[str, object]
     accepts_tokenizer: bool = False
 
@@ -673,7 +678,11 @@ def make_dataset_config(target: object, kwargs: dict[str, object] | None = None)
         return cast(DatasetConfig, obj(**kwargs))
     parameters = inspect.signature(obj).parameters
     accepts_tokenizer = "tokenizer" in parameters
-    return _LegacyDatasetConfig(obj, kwargs, accepts_tokenizer=accepts_tokenizer)
+    # A target without an import path keeps its own repr, which can differ between processes: its runs then miss
+    # the packing cache rather than share an entry with another such target.
+    return _LegacyDatasetConfig(
+        target=target_path or repr(obj), factory=obj, kwargs=kwargs, accepts_tokenizer=accepts_tokenizer
+    )
 
 
 def _make_sampler(

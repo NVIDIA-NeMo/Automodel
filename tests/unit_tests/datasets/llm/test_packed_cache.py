@@ -17,6 +17,8 @@ import importlib.metadata
 import importlib.resources
 import os
 import pickle
+import types
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -28,7 +30,12 @@ from torch.utils.data import Dataset as TorchDataset
 from torch.utils.data import IterableDataset
 
 from nemo_automodel.components.datasets.llm.packed_cache import load_or_pack, packed_dataset_key
-from nemo_automodel.components.datasets.loader import DataloaderConfig, NeatPackingConfig, ThdPackingConfig
+from nemo_automodel.components.datasets.loader import (
+    DataloaderConfig,
+    NeatPackingConfig,
+    ThdPackingConfig,
+    make_dataset_config,
+)
 
 pytestmark = pytest.mark.cpu_only
 
@@ -252,6 +259,38 @@ def test_dataset_setting_outside_the_sampled_rows_misses(tmp_path: Path) -> None
     assert _loader_packs(str(tmp_path), seq_length=16) == _loader_packs(None, seq_length=16)
     assert _loader_packs(str(tmp_path), seq_length=8) == first
     assert len(_entries(tmp_path)) == 2
+
+
+def _constant_dataset(n: int) -> _ConstantDataset:
+    return _ConstantDataset(n)
+
+
+def _other_constant_dataset(n: int) -> _ConstantDataset:
+    return _ConstantDataset(n)
+
+
+def _function_target_entries(cache_dir: Path, factory: Callable[[int], _ConstantDataset]) -> list[str]:
+    """Build a dataset ``_target_`` with no typed config through the cache, and list the entries afterwards."""
+    config = DataloaderConfig(
+        dataset_config=make_dataset_config(factory, {"n": 100}),
+        packing=NeatPackingConfig(packed_sequence_size=16, cache_dir=str(cache_dir)),
+        shuffle=False,
+    )
+    config.build(dp_rank=0, dp_world_size=1)
+    return _entries(cache_dir)
+
+
+def test_function_target_shares_one_entry_across_processes(tmp_path: Path) -> None:
+    # Another rank or a later run imports the factory at another address. A copy of the function object, with
+    # the same import path, stands in for it here.
+    elsewhere = types.FunctionType(_constant_dataset.__code__, _constant_dataset.__globals__)
+    assert repr(elsewhere) != repr(_constant_dataset)
+
+    first = _function_target_entries(tmp_path, _constant_dataset)
+    assert len(first) == 1
+    assert _function_target_entries(tmp_path, elsewhere) == first
+    # Another target whose samples are the same is still another dataset setting.
+    assert len(_function_target_entries(tmp_path, _other_constant_dataset)) == 2
 
 
 def test_cached_packs_match_uncached(tmp_path):
