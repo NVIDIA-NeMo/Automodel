@@ -129,7 +129,8 @@ def test_sequence_ids_reach_hf_convolution_by_keyword(monkeypatch: pytest.Monkey
             gated: Tensor of shape [batch, hidden, sequence].
             weight: Tensor of shape [hidden, kernel].
             bias: Tensor of shape [hidden].
-            **kwargs: Keywords forwarded by ``Lfm2ShortConv.forward``.
+            **kwargs: Forwarded keywords. seq_idx is an integer Tensor of shape [batch, sequence] containing
+                packed-sequence IDs.
 
         Returns:
             Tensor of shape [batch, hidden, sequence].
