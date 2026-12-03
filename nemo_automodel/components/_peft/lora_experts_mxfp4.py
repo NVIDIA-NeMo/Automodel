@@ -76,6 +76,7 @@ class GroupedExpertsLoRAMXFP4(MXFP4ExpertStorageMixin, GroupedExpertsLoRA):
         weights: torch.Tensor,
         indices: torch.Tensor,
         post_expert_output: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        per_expert_output: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Forward pass with mxfp4 base weights and LoRA injection.
 
@@ -84,8 +85,10 @@ class GroupedExpertsLoRAMXFP4(MXFP4ExpertStorageMixin, GroupedExpertsLoRA):
         ``token_mask`` is [tokens], and ``weights`` / ``indices`` are [tokens, topk].
         ``post_expert_output`` preserves [routed_tokens, hidden] after the down
         projection and before combining tokens. After-down router weighting
-        is rejected by the packed storage constructor.
+        is rejected by the packed storage constructor. ``per_expert_output`` is not supported.
         """
+        if per_expert_output is not None:
+            raise NotImplementedError("per_expert_output is not supported with packed expert weights")
         assert not isinstance(x, DTensor)
         input_dtype = x.dtype
 
@@ -273,6 +276,7 @@ class GroupedExpertsDeepEPLoRAMXFP4(MXFP4ExpertStorageMixin, GroupedExpertsDeepE
         weights: torch.Tensor,
         indices: torch.Tensor,
         post_expert_output: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        per_expert_output: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Forward with mxfp4 base weights, DeepEP dispatch, and LoRA injection.
 
@@ -281,8 +285,10 @@ class GroupedExpertsDeepEPLoRAMXFP4(MXFP4ExpertStorageMixin, GroupedExpertsDeepE
         [local_tokens, hidden], ``token_mask`` is [local_tokens], and ``weights`` /
         ``indices`` are [local_tokens, topk]. ``post_expert_output`` preserves
         [routed_tokens, hidden] after the down projection and before unpermutation.
-        After-down router weighting is rejected by the packed storage constructor.
+        After-down router weighting is rejected by the packed storage constructor. ``per_expert_output`` is not supported.
         """
+        if per_expert_output is not None:
+            raise NotImplementedError("per_expert_output is not supported with packed expert weights")
         assert not isinstance(x, DTensor)
         assert self.n_routed_experts % self.ep_size == 0
 
