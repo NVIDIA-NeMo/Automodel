@@ -113,6 +113,7 @@ dataset:
       pack_algorithm: best_fit
     cache:
       cache_dir: /tmp/zephon-cache
+      cache_limit_bytes: 64gb
     checkpoint:
       run_id: step-5-preview-tulu3-sft
 
