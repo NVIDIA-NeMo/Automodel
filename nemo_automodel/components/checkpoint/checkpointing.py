@@ -848,6 +848,8 @@ class Checkpointer:
             optimizer_part_ids: Global pipeline-stage indices corresponding to
                 per-model-part optimizers.
         """
+        if not self.config.save_optimizer:
+            return
         optimizer_path = os.path.join(weights_path, "optim")
         _ensure_shared_dirs(optimizer_path, process_group=self.process_group)
         optimizer_state = OptimizerState(
@@ -874,9 +876,9 @@ class Checkpointer:
         """
         Load optimizer (and optional scheduler) state from `weights_path/optim` using DCP.
 
-        If the checkpoint was written with `checkpoint.save_optimizer=False`, the `optim`
-        subdirectory does not exist; this is not an error, the optimizer and scheduler are
-        left at their freshly-constructed state and a warning is logged.
+        If the checkpoint's `config.yaml` records `checkpoint.save_optimizer: false`, the
+        optimizer and scheduler are left at their freshly-constructed state and a warning is
+        logged. Otherwise missing optimizer state is an error.
 
         Args:
             optimizer: Optimizer or per-model-part optimizers to populate.
@@ -887,9 +889,9 @@ class Checkpointer:
                 per-model-part optimizers.
         """
         optimizer_path = os.path.join(weights_path, "optim")
-        if not os.path.exists(optimizer_path):
+        if _optimizer_was_omitted(weights_path):
             logger.warning(
-                "No optimizer state found at %s (checkpoint.save_optimizer was False when this "
+                "No optimizer state at %s (checkpoint.save_optimizer was False when this "
                 "checkpoint was written). Resuming with a freshly-initialized optimizer/scheduler.",
                 optimizer_path,
             )
@@ -2454,6 +2456,24 @@ def to_empty_parameters_only(
         The same module instance
     """
     return _apply(model, lambda t: torch.empty_like(t, device=device, dtype=dtype), recurse=recurse)
+
+
+def _optimizer_was_omitted(weights_path: str) -> bool:
+    """True if the checkpoint's saved config records `checkpoint.save_optimizer: false`."""
+    config_path = os.path.join(weights_path, "config.yaml")
+    if is_cloud_path(weights_path):
+        _ensure_msc_available()
+        opener = msc.open
+    else:
+        opener = open
+    try:
+        with opener(config_path, "r") as f:
+            # BaseLoader: only strings are needed, and recipe configs may carry custom tags.
+            config = yaml.load(f, Loader=yaml.BaseLoader)
+    except FileNotFoundError:
+        return False
+    checkpoint = config.get("checkpoint") if isinstance(config, dict) else None
+    return isinstance(checkpoint, dict) and str(checkpoint.get("save_optimizer")).lower() == "false"
 
 
 def save_config(config: dict[str, Any], weights_path: str) -> None:
