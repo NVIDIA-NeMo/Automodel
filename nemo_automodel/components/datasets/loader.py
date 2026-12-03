@@ -235,8 +235,9 @@ class PackingConfig:
     Subclasses (:class:`ThdPackingConfig` / :class:`NeatPackingConfig`) pick the packing strategy and the
     matching collater. :meth:`build` returns ``(dataset, collate_fn)`` — the packed dataset and the
     packing-specific collater. Construction-time knobs are the fields; runtime / model-derived values
-    (``split`` / ``seed`` / ``supports_seq_lens`` / ``pad_token_id`` / ``cp_size`` / ``packing_contract``)
-    are :meth:`build` args.
+    (``split`` / ``seed`` / ``supports_seq_lens`` / ``pad_token_id`` / ``cp_size`` / ``packing_contract`` /
+    ``dataset_settings``) are :meth:`build` args. ``dataset_settings`` describes the configuration that built
+    the dataset, such as its repr, for the ``cache_dir`` key.
     """
 
     packed_sequence_size: int
@@ -251,8 +252,8 @@ class PackingConfig:
     cache_dir: str | None = None
     """Directory that keeps packed datasets for later runs; unset packs on every run.
 
-    Entries are keyed by the packing settings and sampled tokenized samples. One rank packs and saves
-    an entry while the others wait, then load it memory-mapped, so use a directory every rank can read.
+    Entries are keyed by the packing and dataset settings and sampled tokenized samples. One rank packs and
+    saves an entry while the others wait, then load it memory-mapped, so use a directory every rank can read.
     """
 
     @property
@@ -263,7 +264,16 @@ class PackingConfig:
     @staticmethod
     def _is_map_style(dataset: object) -> bool:
         """Whether ``dataset`` is a map-style PyTorch dataset that tokenizer workers can index."""
+        # PyTorch marks map-style datasets only by class, so the type probe stays in this adapter.
         return isinstance(dataset, Dataset) and not isinstance(dataset, IterableDataset)
+
+    @staticmethod
+    def _is_indexable(dataset: object) -> bool:
+        """Whether the packing cache can key ``dataset``: a map-style PyTorch or a Hugging Face ``Dataset``."""
+        # PyTorch and Hugging Face mark indexable datasets only by class, so the type probe stays in this adapter.
+        from datasets import Dataset as HFDataset
+
+        return PackingConfig._is_map_style(dataset) or isinstance(dataset, HFDataset)
 
     def _can_tokenize_in_parallel(self, dataset: object) -> bool:
         """Whether ``num_proc`` worker processes can tokenize ``dataset``: they index it, so it must be map-style."""
@@ -274,27 +284,28 @@ class PackingConfig:
         dataset: object,
         pack: Callable[[], HFDataset],
         description: Mapping[str, str | int | bool | list[str] | None],
+        samples_read: int | None = None,
     ) -> HFDataset:
         """Return ``pack()``, reusing the packed dataset saved under ``cache_dir`` for this dataset when set.
 
         Args:
             dataset: The dataset ``pack`` packs, after any shuffle; sampled to compute the cache key.
             pack: Packs ``dataset``.
-            description: Every packing setting and build argument that changes the packed output.
+            description: Every packing setting, build argument and dataset setting that changes the packed output.
+            samples_read: How many leading samples ``pack`` surely reads when it can stop before the last one;
+                the key samples only these. ``None``: ``pack`` reads every sample.
 
         Returns:
             The packed dataset.
         """
         if self.cache_dir is None:
             return pack()
-        from datasets import Dataset as HFDataset
-
-        if not (self._is_map_style(dataset) or isinstance(dataset, HFDataset)):
+        if not self._is_indexable(dataset):
             logger.warning("packed_sequence.cache_dir needs a map-style dataset to key; packing without the cache.")
             return pack()
         from nemo_automodel.components.datasets.llm.packed_cache import load_or_pack, packed_dataset_key
 
-        return load_or_pack(self.cache_dir, packed_dataset_key(dataset, description), pack)
+        return load_or_pack(self.cache_dir, packed_dataset_key(dataset, description, samples_read), pack)
 
     def _pretokenize(self, dataset: object) -> object:
         """Materialize lazy tokenization in parallel when packing can consume the full dataset."""
@@ -323,6 +334,7 @@ class PackingConfig:
         cp_size: int = 1,
         attn_implementation: str | None = None,
         packing_contract: PackedSequenceContract = DEFAULT_PACKED_SEQUENCE_CONTRACT,
+        dataset_settings: str | None = None,
     ) -> tuple[object, CollateFn | None]:
         """Pack ``dataset`` and return ``(dataset, collate_fn)``."""
         raise NotImplementedError
@@ -349,6 +361,7 @@ class ThdPackingConfig(PackingConfig):
         cp_size: int = 1,
         attn_implementation: str | None = None,
         packing_contract: PackedSequenceContract = DEFAULT_PACKED_SEQUENCE_CONTRACT,
+        dataset_settings: str | None = None,
     ) -> tuple[object, CollateFn | None]:
         """Pack with THD, rejecting models that cannot consume sequence lengths."""
         resolve_packing_contract(packing_contract, attn_implementation)
@@ -380,7 +393,11 @@ class ThdPackingConfig(PackingConfig):
                 "cp_size": cp_size,
                 "split": split,
                 "seed": seed,
+                "dataset": dataset_settings,
             },
+            # With max_packs, THD packing stops reading once the packs are full. Every pack holds at least one
+            # sample, so it reads at least the first max_packs samples, and the key samples only those.
+            samples_read=self.max_packs,
         )
         return packed, packed_sequence_thd_collater
 
@@ -402,6 +419,7 @@ class NeatPackingConfig(PackingConfig):
         cp_size: int = 1,
         attn_implementation: str | None = None,
         packing_contract: PackedSequenceContract = DEFAULT_PACKED_SEQUENCE_CONTRACT,
+        dataset_settings: str | None = None,
     ) -> tuple[object, CollateFn]:
         """Pack with NEAT and configure the collator for the selected attention implementation."""
         del supports_seq_lens, cp_size
@@ -439,6 +457,7 @@ class NeatPackingConfig(PackingConfig):
                 "padding_idx": pad_token_id,
                 "split": split,
                 "seed": seed,
+                "dataset": dataset_settings,
             },
         )
         return packed, partial(neat_packed_collater, packing=packing_contract)
@@ -967,6 +986,8 @@ class DataloaderConfig:
                         pad_token_id=getattr(tokenizer, "pad_token_id", 0),
                         cp_size=cp_size if packing_cp_size is None else packing_cp_size,
                         packing_contract=packing_contract,
+                        # Dataset settings such as seq_length can change samples that the cache key does not sample.
+                        dataset_settings=repr(self.dataset_config),
                     )
                 elif self.packing is not None:
                     logger.info(

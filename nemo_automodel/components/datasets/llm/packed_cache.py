@@ -58,24 +58,30 @@ def _table_digest(table: pa.Table) -> str:
 
 
 def packed_dataset_key(
-    dataset: "torch.utils.data.Dataset | Dataset", description: Mapping[str, str | int | bool | list[str] | None]
+    dataset: "torch.utils.data.Dataset | Dataset",
+    description: Mapping[str, str | int | bool | list[str] | None],
+    samples_read: int | None = None,
 ) -> str:
     """Return the cache key of packing ``dataset`` as ``description`` says.
 
-    The key covers the description (strategy, sizes and build arguments), the number of samples,
-    the content of up to ``_SAMPLED_ROWS`` evenly spaced tokenized samples (so a change of data,
-    tokenizer or chat template changes it), the source of the packing modules and the versions
-    of the libraries that tokenize and store the samples.
+    The key covers the description (strategy, sizes, build arguments and the settings that built
+    the dataset), the number of samples, the content of up to ``_SAMPLED_ROWS`` evenly spaced
+    tokenized samples (so a change of data, tokenizer or chat template changes it), the source of
+    the packing modules and the versions of the libraries that tokenize and store the samples.
 
     Args:
         dataset: Map-style dataset of tokenized samples, indexed for the sampled rows.
         description: Every setting that changes the packed output, as JSON-serializable values.
+        samples_read: How many leading samples packing surely reads when it can stop before the
+            last one. Only these are sampled, so the key reads no sample that packing skips.
+            ``None`` samples the whole dataset.
 
     Returns:
         A 32-character hexadecimal key.
     """
     n = len(dataset)
-    indices = sorted({round(i * (n - 1) / (_SAMPLED_ROWS - 1)) for i in range(_SAMPLED_ROWS)}) if n else []
+    sampled = n if samples_read is None else min(n, samples_read)
+    indices = sorted({round(i * (sampled - 1) / (_SAMPLED_ROWS - 1)) for i in range(_SAMPLED_ROWS)}) if sampled else []
     rows = tokenize_dataset_parallel([dataset[i] for i in indices], num_proc=1).data.table
     package = importlib.resources.files("nemo_automodel.components.datasets.llm")
     code = hashlib.sha256(b"".join(package.joinpath(name).read_bytes() for name in _PACKING_MODULES)).hexdigest()
@@ -88,6 +94,22 @@ def packed_dataset_key(
         "libraries": {name: importlib.metadata.version(name) for name in _LIBRARIES},
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:32]
+
+
+def _is_published(entry: Path) -> bool:
+    """Whether ``entry`` exists, reading a failed status check as no entry.
+
+    Args:
+        entry: Entry directory to look up.
+
+    Returns:
+        False also when its status cannot be read, as in a cache directory without search
+        permission: such a directory can neither serve an entry nor take a new one.
+    """
+    try:
+        return entry.is_dir()
+    except OSError:
+        return False
 
 
 def _load_cached_dataset(entry: Path) -> Dataset | None:
@@ -114,8 +136,8 @@ def load_or_pack(cache_dir: str, key: str, pack: Callable[[], Dataset]) -> Datas
     A hit refreshes the entry's modification time, so external pruning can drop entries that no
     run has used for a while. A miss calls ``pack``, saves the result as ``.<key>.<host>.<pid>.tmp``
     and renames it to ``key``; when another run publishes the same key first, its entry wins. If
-    the entry cannot be read or the result cannot be saved, the run continues with ``pack()``'s
-    in-memory result and logs a warning.
+    the directory cannot be searched, the entry cannot be read or the result cannot be saved, the
+    run continues with ``pack()``'s in-memory result and logs a warning; ``pack`` runs once.
 
     Args:
         cache_dir: Directory holding the entries; shared by all ranks so that one rank's entry
@@ -128,7 +150,7 @@ def load_or_pack(cache_dir: str, key: str, pack: Callable[[], Dataset]) -> Datas
     """
     root = Path(cache_dir)
     entry = root / key
-    if entry.is_dir():
+    if _is_published(entry):
         dataset = _load_cached_dataset(entry)
         if dataset is None:
             return pack()
@@ -150,7 +172,7 @@ def load_or_pack(cache_dir: str, key: str, pack: Callable[[], Dataset]) -> Datas
         logger.info("Saved packed dataset to %s", entry)
     except OSError as error:
         shutil.rmtree(staging, ignore_errors=True)
-        if not entry.is_dir():
+        if not _is_published(entry):
             logger.warning("Cannot save packed dataset to %s (%s); continuing without the cache.", entry, error)
             return packed
         logger.info("Packed dataset %s was published by another run; using it.", entry)

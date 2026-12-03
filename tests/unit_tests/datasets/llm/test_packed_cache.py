@@ -12,10 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import errno
 import importlib.metadata
+import importlib.resources
 import os
 import pickle
 from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import datasets.config
@@ -52,8 +55,95 @@ class _StreamingDataset(IterableDataset):
         return iter({"input_ids": [i, i], "labels": [i, i]} for i in range(20))
 
 
+class _ConstantDataset(TorchDataset):
+    """``n`` identical samples, so datasets of different lengths have the same sampled rows."""
+
+    def __init__(self, n: int) -> None:
+        self.n = n
+
+    def __len__(self) -> int:
+        return self.n
+
+    def __getitem__(self, idx: int) -> dict:
+        if idx >= self.n:
+            raise IndexError(idx)
+        return {"input_ids": [1, 2, 3], "labels": [1, 2, 3]}
+
+
+class _MalformedSampleDataset(TorchDataset):
+    """100 four-token samples; reading sample ``bad`` raises, as a malformed record would."""
+
+    def __init__(self, bad: int) -> None:
+        self.bad = bad
+
+    def __len__(self) -> int:
+        return 100
+
+    def __getitem__(self, idx: int) -> dict:
+        if idx >= 100:
+            raise IndexError(idx)
+        if idx == self.bad:
+            raise ValueError(f"malformed sample {idx}")
+        return {"input_ids": [idx] * 4, "labels": [idx] * 4}
+
+
+class _TruncatingDataset(TorchDataset):
+    """300 two-token samples, except sample 1, which has 12 tokens cut to ``seq_length``.
+
+    The cache key samples 64 evenly spaced rows of 300, and sample 1 is not one of them.
+    """
+
+    def __init__(self, seq_length: int) -> None:
+        self.seq_length = seq_length
+
+    def __len__(self) -> int:
+        return 300
+
+    def __getitem__(self, idx: int) -> dict:
+        if idx >= 300:
+            raise IndexError(idx)
+        ids = list(range(12 if idx == 1 else 2))[: self.seq_length]
+        return {"input_ids": ids, "labels": ids}
+
+
+@dataclass
+class _TruncatingDatasetConfig:
+    seq_length: int
+
+    def build(self) -> _TruncatingDataset:
+        return _TruncatingDataset(self.seq_length)
+
+
 def _entries(cache_dir: Path) -> list[str]:
     return sorted(path.name for path in cache_dir.iterdir())
+
+
+def _deny_lookups(monkeypatch: pytest.MonkeyPatch, entry: Path) -> None:
+    """Make status checks of ``entry`` fail as they do in a cache directory without search permission."""
+    is_dir = Path.is_dir
+
+    def denied(path: Path, *args: bool, **kwargs: bool) -> bool:
+        if path == entry:
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+        return is_dir(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "is_dir", denied)
+
+
+def _deny_saves(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make ``save_to_disk`` fail as it does in a cache directory without write permission."""
+
+    def denied(
+        self: Dataset,
+        dataset_path: str | bytes | os.PathLike,
+        max_shard_size: str | int | None = None,
+        num_shards: int | None = None,
+        num_proc: int | None = None,
+        storage_options: dict | None = None,
+    ) -> None:
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(dataset_path))
+
+    monkeypatch.setattr(Dataset, "save_to_disk", denied)
 
 
 @pytest.mark.parametrize(
@@ -77,6 +167,91 @@ def test_key_follows_packing_settings_and_sample_content(tmp_path):
         NeatPackingConfig(packed_sequence_size=size, cache_dir=str(tmp_path)).build(_CountingDataset(300, offset))
 
     assert len(_entries(tmp_path)) == 3
+
+
+@pytest.mark.parametrize(
+    "config_type,fields,build_args",
+    [
+        pytest.param(ThdPackingConfig, {"pad_to_multiple_of": 2}, {}, id="thd-pad_to_multiple_of"),
+        pytest.param(ThdPackingConfig, {"max_packs": 3}, {}, id="thd-max_packs"),
+        pytest.param(ThdPackingConfig, {}, {"pad_token_id": 7}, id="thd-padding_idx"),
+        pytest.param(ThdPackingConfig, {}, {"cp_size": 2}, id="thd-cp_size"),
+        pytest.param(NeatPackingConfig, {"max_packs": 3}, {}, id="neat-max_packs"),
+        pytest.param(NeatPackingConfig, {}, {"pad_token_id": 7}, id="neat-padding_idx"),
+    ],
+)
+def test_changed_packing_setting_misses(
+    tmp_path: Path,
+    config_type: type[NeatPackingConfig | ThdPackingConfig],
+    fields: dict[str, int],
+    build_args: dict[str, int],
+) -> None:
+    config = config_type(packed_sequence_size=8, cache_dir=str(tmp_path))
+    first, _ = config.build(_CountingDataset(50))
+
+    changed = replace(config, **fields)
+    cached, _ = changed.build(_CountingDataset(50), **build_args)
+    uncached, _ = replace(changed, cache_dir=None).build(_CountingDataset(50), **build_args)
+
+    assert uncached.to_list() != first.to_list()  # the setting changes the packs
+    assert cached.to_list() == uncached.to_list()
+
+
+def test_neat_drop_long_samples_misses(tmp_path: Path) -> None:
+    NeatPackingConfig(packed_sequence_size=4, cache_dir=str(tmp_path)).build(_CountingDataset(50))
+
+    # Samples of 5 tokens: an uncached build raises, so a cached one must not load the entry above.
+    with pytest.raises(ValueError, match="too long"):
+        NeatPackingConfig(packed_sequence_size=4, drop_long_samples=False, cache_dir=str(tmp_path)).build(
+            _CountingDataset(50)
+        )
+
+
+def test_sample_count_outside_the_sampled_rows_misses(tmp_path: Path) -> None:
+    config = NeatPackingConfig(packed_sequence_size=8, cache_dir=str(tmp_path))
+    config.build(_ConstantDataset(100))
+
+    cached, _ = config.build(_ConstantDataset(200))
+    uncached, _ = NeatPackingConfig(packed_sequence_size=8).build(_ConstantDataset(200))
+
+    assert cached.to_list() == uncached.to_list()
+    assert len(_entries(tmp_path)) == 2
+
+
+def test_packing_code_change_invalidates_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    package_name = "nemo_automodel.components.datasets.llm"
+    description = {"strategy": "neat"}
+    original = packed_dataset_key(_CountingDataset(10), description)
+    for module in importlib.resources.files(package_name).iterdir():
+        if module.name.endswith(".py"):
+            (tmp_path / module.name).write_bytes(module.read_bytes())
+    files = importlib.resources.files
+    monkeypatch.setattr(importlib.resources, "files", lambda name: tmp_path if name == package_name else files(name))
+    assert packed_dataset_key(_CountingDataset(10), description) == original  # the copy reads the same
+
+    with (tmp_path / "neat_packing.py").open("a") as module:
+        module.write("\n# A change to the packing code.\n")
+
+    assert packed_dataset_key(_CountingDataset(10), description) != original
+
+
+def _loader_packs(cache_dir: str | None, seq_length: int) -> list[dict]:
+    config = DataloaderConfig(
+        dataset_config=_TruncatingDatasetConfig(seq_length),
+        packing=NeatPackingConfig(packed_sequence_size=16, cache_dir=cache_dir),
+        shuffle=False,
+    )
+    return config.build(dp_rank=0, dp_world_size=1).dataset.to_list()
+
+
+def test_dataset_setting_outside_the_sampled_rows_misses(tmp_path: Path) -> None:
+    first = _loader_packs(str(tmp_path), seq_length=8)
+    assert first == _loader_packs(None, seq_length=8)
+    assert _loader_packs(None, seq_length=16) != first  # only sample 1 changes, and the key does not sample it
+
+    assert _loader_packs(str(tmp_path), seq_length=16) == _loader_packs(None, seq_length=16)
+    assert _loader_packs(str(tmp_path), seq_length=8) == first
+    assert len(_entries(tmp_path)) == 2
 
 
 def test_cached_packs_match_uncached(tmp_path):
@@ -111,11 +286,61 @@ def test_unusable_cache_dir_packs_without_saving(tmp_path):
     assert packed.to_list() == uncached.to_list()
 
 
+def test_unsearchable_cache_dir_packs_once_without_the_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _deny_lookups(monkeypatch, tmp_path / "key")
+    _deny_saves(monkeypatch)
+    fresh = Dataset.from_dict({"input_ids": [[2]]})
+    calls = []
+
+    def pack() -> Dataset:
+        calls.append(True)
+        return fresh
+
+    assert load_or_pack(str(tmp_path), "key", pack) is fresh
+    assert calls == [True]
+
+
+def test_lookup_denied_after_a_failed_save_keeps_the_packs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fresh = Dataset.from_dict({"input_ids": [[2]]})
+    calls = []
+
+    def pack_while_the_cache_becomes_unsearchable() -> Dataset:
+        calls.append(True)
+        _deny_lookups(monkeypatch, tmp_path / "key")
+        _deny_saves(monkeypatch)
+        return fresh
+
+    assert load_or_pack(str(tmp_path), "key", pack_while_the_cache_becomes_unsearchable) is fresh
+    assert calls == [True]
+
+
 def test_streaming_dataset_is_packed_without_the_cache(tmp_path):
     packed, _ = NeatPackingConfig(packed_sequence_size=8, cache_dir=str(tmp_path)).build(_StreamingDataset())
 
     assert len(packed) == 5
     assert _entries(tmp_path) == []
+
+
+def test_capped_thd_key_reads_only_samples_that_packing_reads(tmp_path: Path) -> None:
+    # One pack of four tokens: THD stops after reading samples 0 and 1, so sample 99 never fails it.
+    config = ThdPackingConfig(packed_sequence_size=4, max_packs=1)
+    uncached, _ = config.build(_MalformedSampleDataset(bad=99))
+
+    cached, _ = replace(config, cache_dir=str(tmp_path)).build(_MalformedSampleDataset(bad=99))
+    hit, _ = replace(config, cache_dir=str(tmp_path)).build(_MalformedSampleDataset(bad=99))
+
+    assert cached.to_list() == hit.to_list() == uncached.to_list()
+    assert len(uncached) == 1
+    assert hit.cache_files  # capped builds still reuse their entry
+
+
+@pytest.mark.parametrize("cache", [False, True])
+def test_capped_thd_raises_on_a_malformed_sample_it_reads(tmp_path: Path, cache: bool) -> None:
+    # THD reads sample 1 to close its one pack; the key samples only sample 0, so packing must raise.
+    config = ThdPackingConfig(packed_sequence_size=4, max_packs=1, cache_dir=str(tmp_path) if cache else None)
+
+    with pytest.raises(ValueError, match="malformed sample 1"):
+        config.build(_MalformedSampleDataset(bad=1))
 
 
 class _RecordingContext:
