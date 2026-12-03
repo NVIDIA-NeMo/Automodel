@@ -1196,7 +1196,7 @@ def initialize_rms_norm_module(
         from transformer_engine.pytorch.module.rmsnorm import RMSNorm as TransformerEngineRMSNorm
 
         _patch_te_modules()
-        return TransformerEngineRMSNorm(normalized_shape=dim, eps=eps, device=device, params_dtype=dtype)
+        return TransformerEngineRMSNorm(normalized_shape=dim, eps=eps, device=_te_device(device), params_dtype=dtype)
     elif rms_norm_impl == "torch":
         return nn.RMSNorm(dim, eps=eps, device=device, dtype=dtype)
     elif rms_norm_impl == "torch_fp32":
@@ -1212,6 +1212,17 @@ def initialize_rms_norm_module(
         return quack_rms_norm(dim, eps=eps, device=device, dtype=dtype)
     else:
         raise ValueError(f"Unsupported RMSNorm implementation: {rms_norm_impl}")
+
+
+def _te_device(device: torch.device | str | None) -> torch.device | str | None:
+    """Return the ``device`` argument for a Transformer Engine module constructor.
+
+    TE ``Linear`` defers parameter initialization only when ``device`` is the string ``"meta"``. Given ``None`` or
+    ``torch.device("meta")``, it allocates and initializes its weights on CUDA, even inside ``torch.device("meta")``.
+    TE ``RMSNorm`` maps ``None`` to the current CUDA device. Meta construction therefore passes ``"meta"``.
+    """
+    target = torch.get_default_device() if device is None else torch.device(device)
+    return "meta" if target.type == "meta" else device
 
 
 def initialize_linear_module(
@@ -1244,9 +1255,8 @@ def initialize_linear_module(
         from transformer_engine.pytorch.module.linear import Linear as TransformerEngineLinear
 
         _patch_te_modules()
-        # Create TE module directly on meta device (same as GroupedExpertsTE)
         return TransformerEngineLinear(
-            in_features=in_features, out_features=out_features, bias=bias, device=device, params_dtype=dtype
+            in_features=in_features, out_features=out_features, bias=bias, device=_te_device(device), params_dtype=dtype
         )
     elif linear_impl == "quack":
         available, quack_linear = safe_import_from(
