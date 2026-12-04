@@ -33,7 +33,10 @@ unaffected:
    the backward kernel then computes garbage from it.
 
 The patches below are feature-detected against the buggy source lines, so they
-automatically become no-ops once the upstream fixes land.
+automatically become no-ops once the upstream fixes land. diffusers 0.40 fixed
+both bugs, but its rewritten backward ops still contain the old key/value
+transpose line, so they are recognised by their new ``lse`` keyword parameter
+instead (see ``_backward_fixed_upstream``).
 """
 
 import inspect
@@ -286,6 +289,33 @@ def _apply_op_patch(op_name: str, fixed_op, buggy_marker: str) -> bool:
     return True
 
 
+def _backward_fixed_upstream(backward_op_name: str) -> bool:
+    """Whether a backend's backward op is the fixed diffusers>=0.40 rewrite.
+
+    diffusers 0.40 rewrote these ops: the forward saves query/key/value/out/lse
+    in model layout, and the backward transposes them itself and takes ``query``,
+    ``key``, ``value``, ``out`` and ``lse`` keyword overrides for ring attention.
+    That backward still contains ``_BUGGY_KV_TRANSPOSE_MARKER``, so the source
+    check alone would replace it with a backward that expects kernel layout.
+
+    Args:
+        backward_op_name: Attribute name of the backward op on
+            ``diffusers.models.attention_dispatch``.
+
+    Returns:
+        True if the installed backward op takes an ``lse`` parameter.
+    """
+    from diffusers.models import attention_dispatch
+
+    current = getattr(attention_dispatch, backward_op_name, None)
+    if current is None:
+        return False
+    try:
+        return "lse" in inspect.signature(current).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 def apply_native_flash_backward_patch() -> bool:
     """Replace diffusers' buggy ``_native_flash`` backward op if present.
 
@@ -293,6 +323,11 @@ def apply_native_flash_backward_patch() -> bool:
         True if the patch was applied (now or by a previous call), False if the
         installed diffusers does not need it.
     """
+
+    if _backward_fixed_upstream("_native_flash_attention_backward_op"):
+        logger.info("[CP patch] diffusers _native_flash ops already fixed upstream; not patching")
+        return False
+
     return _apply_op_patch(
         "_native_flash_attention_backward_op",
         _fixed_native_flash_attention_backward_op,
@@ -311,6 +346,13 @@ def apply_cudnn_attention_patch() -> bool:
         True if either patch was applied (now or by a previous call), False if
         the installed diffusers does not need them.
     """
+
+    # The forward and backward ops must agree on the saved-tensor layout, so
+    # patch both or neither.
+    if _backward_fixed_upstream("_cudnn_attention_backward_op"):
+        logger.info("[CP patch] diffusers _native_cudnn ops already fixed upstream; not patching")
+        return False
+
     forward_applied = _apply_op_patch(
         "_cudnn_attention_forward_op",
         _fixed_cudnn_attention_forward_op,
