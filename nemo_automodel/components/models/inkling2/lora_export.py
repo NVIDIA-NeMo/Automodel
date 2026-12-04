@@ -38,7 +38,7 @@ import re
 import shutil
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import NotRequired, TypedDict, get_origin, get_type_hints
 
 import torch
 from safetensors import safe_open
@@ -51,6 +51,21 @@ ADAPTER_WEIGHTS = "adapter_model.safetensors"
 ADAPTER_CONFIG = "adapter_config.json"
 _PREFIX = "base_model.model."
 _ATTENTION = re.compile(r"layers\.(\d+)\.attn\.(qkvr|wo_ud)\.lora_([AB])\.weight")
+
+
+class AdapterConfig(TypedDict):
+    """``adapter_config.json`` as the PEFT checkpointer writes it (``checkpoint/addons.py``)."""
+
+    task_type: str
+    peft_type: str
+    r: int
+    lora_alpha: int
+    use_dora: bool
+    target_modules: list[str]
+    bias: str
+    base_model_name_or_path: str
+    target_parameters: NotRequired[list[str]]
+    modules_to_save: NotRequired[list[str]]
 
 
 def convert_attention_adapter(
@@ -130,6 +145,38 @@ def _released_targets(state: Mapping[str, torch.Tensor]) -> list[str]:
     return sorted({key.split(".")[-3] for key in state})
 
 
+def _read_adapter_config(path: Path) -> AdapterConfig:
+    """Read an ``adapter_config.json`` and check its fields against :class:`AdapterConfig`.
+
+    The ``AdapterConfig`` annotation is not checked at run time, so this checks the file before the export reads
+    ``r`` or copies the other fields to its output. Each required field must be present, and each declared field
+    that is present must have the declared type. A ``list[...]`` field is checked to be a list but its items are
+    not: the export replaces ``target_modules`` and rejects a non-empty ``target_parameters`` or
+    ``modules_to_save``.
+
+    Args:
+        path: The LoRA run's ``adapter_config.json``.
+
+    Returns:
+        The parsed file. Fields that ``AdapterConfig`` does not declare are kept.
+
+    Raises:
+        ValueError: If the file is not a JSON object, a required field is missing, or a field has another type.
+    """
+    config = json.loads(path.read_text())
+    if not isinstance(config, dict):
+        raise ValueError(f"{path} does not hold a JSON object")
+    # Reflection is confined here, at the JSON boundary. typing has no runtime check for a TypedDict (isinstance and
+    # runtime_checkable reject one), so get_type_hints reads AdapterConfig's fields and types, and this check cannot
+    # drift from the static type.
+    for key, hint in get_type_hints(AdapterConfig).items():
+        if key in config or key in AdapterConfig.__required_keys__:
+            kind = get_origin(hint) or hint  # list[str] -> list
+            if not isinstance(config.get(key), kind):
+                raise ValueError(f"{path}: {key} must be {kind.__name__}, got {config.get(key)!r}")
+    return config
+
+
 def export_adapter(*, released: str | Path, adapters: str | Path, out: str | Path) -> list[str]:
     """Write the attention adapter saved in ``adapters`` under the released names to the new directory ``out``.
 
@@ -146,8 +193,9 @@ def export_adapter(*, released: str | Path, adapters: str | Path, out: str | Pat
 
     Raises:
         FileExistsError: If ``out`` or a partial export from an interrupted run exists.
-        ValueError: If the adapter config uses features a released-name adapter cannot carry
-            (DoRA, ``modules_to_save``, ``target_parameters``) or the tensors are not attention adapters.
+        ValueError: If the adapter config lacks a field the PEFT checkpointer writes or has one of another type,
+            uses features a released-name adapter cannot carry (DoRA, ``modules_to_save``, ``target_parameters``),
+            or the tensors are not attention adapters.
     """
     released, adapters, out = str(released), Path(adapters), Path(out)
     if out.exists():
@@ -155,14 +203,14 @@ def export_adapter(*, released: str | Path, adapters: str | Path, out: str | Pat
     partial = out.with_name(f".{out.name}.partial")
     if partial.exists():
         raise FileExistsError(f"{partial} is left from an interrupted export; remove it and run again")
-    peft: dict[str, Any] = json.loads((adapters / ADAPTER_CONFIG).read_text())
+    peft = _read_adapter_config(adapters / ADAPTER_CONFIG)
     for field in ("use_dora", "modules_to_save", "target_parameters"):
         if peft.get(field):
             raise ValueError(f"{ADAPTER_CONFIG} sets {field}; only plain LoRA on attention projections is exported")
     with safe_open(str(adapters / ADAPTER_WEIGHTS), framework="pt") as source:
         state = {key: source.get_tensor(key) for key in source.keys()}
         metadata = source.metadata()
-    tensors = convert_attention_adapter(state, Inkling2TextConfig.from_pretrained(released), int(peft["r"]))
+    tensors = convert_attention_adapter(state, Inkling2TextConfig.from_pretrained(released), peft["r"])
     targets = _released_targets(tensors)
     partial.mkdir(parents=True)
     try:

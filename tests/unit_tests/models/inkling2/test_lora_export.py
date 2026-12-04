@@ -23,7 +23,12 @@ from nemo_automodel.components._peft.lora import apply_lora_to_linear_modules
 from nemo_automodel.components.checkpoint.config import CheckpointingConfig
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.inkling2.config import Inkling2Config, Inkling2TextConfig
-from nemo_automodel.components.models.inkling2.lora_export import convert_attention_adapter, export_adapter, main
+from nemo_automodel.components.models.inkling2.lora_export import (
+    AdapterConfig,
+    convert_attention_adapter,
+    export_adapter,
+    main,
+)
 from nemo_automodel.components.models.inkling2.model import Inkling2ForCausalLM
 from nemo_automodel.components.models.inkling2.multimodal import Inkling2ForConditionalGeneration
 from nemo_automodel.shared.peft_config import PeftConfig
@@ -222,6 +227,27 @@ def test_adapter_configs_a_released_name_adapter_cannot_carry_are_rejected(
     (adapters / "adapter_config.json").write_text(json.dumps({**peft, field: value}))
     with pytest.raises(ValueError, match=f"sets {field}"):
         export_adapter(released=write_released_config(tmp_path / "base", config), adapters=adapters, out=tmp_path / "o")
+    assert not (tmp_path / "o").exists()
+
+
+def test_adapter_configs_missing_or_mistyping_a_checkpointer_field_are_rejected(tmp_path: Path) -> None:
+    """The checkpointer writes the required AdapterConfig fields; each one missing or mistyped is rejected."""
+    config = tiny_config()
+    adapters = save_lora_run(Inkling2ForCausalLM(config), tmp_path / "run", ATTENTION)
+    base = write_released_config(tmp_path / "base", config)
+    saved = json.loads((adapters / "adapter_config.json").read_text())
+    assert saved.keys() == AdapterConfig.__required_keys__
+    cases = [
+        *(({k: v for k, v in saved.items() if k != key}, f"{key} must be") for key in sorted(saved)),
+        ({**saved, "r": "4"}, "r must be int, got '4'"),
+        ({**saved, "use_dora": "false"}, "use_dora must be bool, got 'false'"),
+        ({**saved, "modules_to_save": "lm_head"}, "modules_to_save must be list, got 'lm_head'"),
+        ([saved], "does not hold a JSON object"),
+    ]
+    for broken, message in cases:
+        (adapters / "adapter_config.json").write_text(json.dumps(broken))
+        with pytest.raises(ValueError, match=message):
+            export_adapter(released=base, adapters=adapters, out=tmp_path / "o")
     assert not (tmp_path / "o").exists()
 
 
