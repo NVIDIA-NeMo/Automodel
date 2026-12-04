@@ -717,6 +717,8 @@ class _NormResidual(torch.autograd.Function):
                 BLOCK_R=block_r,
                 BLOCK_C=block_c,
                 num_warps=_NUM_WARPS,
+                # Preserve the FP32 multiply/add boundaries of the residual blend.
+                enable_fp_fusion=False,
             )
         # The residual is read again only by the residual coefficient's gradient.
         ctx.saves_residual = alpha.requires_grad

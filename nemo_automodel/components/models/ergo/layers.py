@@ -7,8 +7,10 @@ The mathematical contract was inspected in the supplied Ergo SGLang release,
 revision bd598c4f927288ea5c2bb9e84359f51d9c0b5aaf,
 python/sglang/srt/models/ergo.py (Apache-2.0). This implementation is independent;
 inference-only coefficient caching and kernels are not reused.
-Numerical operation order is also validated against the release's
-python/sglang/test/ergo_naive_reference.py at that revision.
+Numerical operation order follows the published Hugging Face implementation:
+https://github.com/huggingface/transformers/blob/c7dbc44b01662fbf53f9e39bd0ab1902f3e4a20c/src/transformers/models/ergo/modeling_ergo.py
+(Apache-2.0). Router operand/weight rounding and residual coefficients are
+adapted to that contract; shared routing and projection infrastructure is reused.
 """
 
 from __future__ import annotations
@@ -35,16 +37,17 @@ from nemo_automodel.components.distributed.context_parallel.sharder import (
 )
 from nemo_automodel.components.distributed.context_parallel.utils import cp_dispatcher_suspended
 from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module
+from nemo_automodel.components.models.common.lm_head import LMHead
 from nemo_automodel.components.models.common.rope_triton import apply_complex_rope
 from nemo_automodel.components.models.common.squared_relu import squared_relu
 from nemo_automodel.components.models.ergo import kernels
 from nemo_automodel.components.models.ergo.config import ErgoConfig
 from nemo_automodel.components.models.ergo.rope import ErgoRotaryFrequencies
 from nemo_automodel.components.moe.config import MoEConfig
-from nemo_automodel.components.moe.layers import MoE
+from nemo_automodel.components.moe.layers import Gate, MoE
 from nemo_automodel.components.moe.state_dict_utils import get_expert_slice_for_rank
 
-# Registered names of the modules whose parameters keep FP32 storage and FP32 compute under a lower-precision
+# Registered names of modules whose parameters keep FP32 storage and precision-sensitive arithmetic under a lower-precision
 # branch policy: the token table, every normalization and residual scale, the router and the per-expert output
 # norm. The FSDP sidecar finds them by these names and gives the FP32 owners of a block one shared FP32 unit.
 FP32_OWNER_MODULE_NAMES: frozenset[str] = frozenset(
@@ -155,9 +158,8 @@ class ErgoResidual(nn.Module):
     ) -> torch.Tensor:
         """Blend matching [..., hidden] branch/residual tensors in FP32.
 
-        Match the source operation order while its exponential is normal.
-        Clamp unselected branches and factor the extreme positive tail to
-        avoid sqrt(0) derivatives without detaching learned coefficients.
+        Evaluate the residual coefficient with the Hugging Face operation order.
+        The softplus factorization also keeps gradients finite at extreme scales.
 
         Args:
             branch: Tensor of shape [..., hidden], with arbitrary leading dimensions.
@@ -170,24 +172,25 @@ class ErgoResidual(nn.Module):
         """
         scale = self.scale.float()
         beta = torch.sigmoid(scale)
-        small_beta = torch.sigmoid(scale.clamp(max=1.0))
-        direct = torch.sqrt(1.0 - small_beta * small_beta)
-        source_scale = scale.clamp(min=1.0, max=80.0)
-        source_tail = beta * torch.sqrt(2.0 * torch.exp(-source_scale) + torch.exp(-2.0 * source_scale))
-        # exp(-80) stays normal in FP32; outside that range use a finite-gradient
-        # factorization. Clamping also keeps the unselected derivative finite.
-        tail_exp = torch.exp(-0.5 * scale.clamp(min=80.0))
-        extreme_tail = beta * tail_exp * torch.sqrt(2.0 + tail_exp * tail_exp)
-        tail = torch.where(scale <= 80.0, source_tail, extreme_tail)
-        alpha = torch.where(scale < 1.0, direct, tail)
+        alpha = torch.sqrt(1.0 + beta) * torch.exp(-0.5 * F.softplus(scale))
         if norm is not None:
             return norm(branch, ErgoBlend(beta, alpha, residual))
         return beta * branch.float() + alpha * residual.float()
 
 
 def _expert_norm_core(values: torch.Tensor, scale: torch.Tensor, eps: float) -> torch.Tensor:
-    """Normalize [routes, hidden] with an FP32 [hidden] scale and retain input dtype."""
-    return F.rms_norm(values, (values.shape[-1],), scale, eps).to(values.dtype)
+    """Normalize in FP32, then apply the expert scale before the output cast.
+
+    Args:
+        values: Expert rows of shape [routes, hidden] in the branch dtype.
+        scale: FP32 scale of shape [hidden] for one expert.
+        eps: Stabilizer added to the mean square.
+
+    Returns:
+        Normalized tensor of shape [routes, hidden], in the input dtype.
+    """
+    normalized = F.rms_norm(values.float(), (values.shape[-1],), eps=eps)
+    return (normalized * scale).to(values.dtype)
 
 
 @lru_cache(maxsize=1)
@@ -267,8 +270,8 @@ class ErgoExpertOutputNorm(nn.Module):
             )
         counts = tokens_per_expert.tolist()
         # Keep one module invocation for FSDP even when ranks activate different
-        # experts. Weighted BF16 RMSNorm has different rounding from normalizing
-        # an upcast tensor and multiplying a row-expanded scale afterwards.
+        # experts. Normalize in FP32 before applying each expert's FP32 scale,
+        # matching the published reference without a row-expanded scale tensor.
         if values.shape[0] == 0:
             return values + (local_scale[: len(counts)].sum() * 0.0).to(values.dtype)
         outputs = [
@@ -283,7 +286,7 @@ class ErgoComputeRMSNorm(ErgoRMSNorm):
     """Q/K and shared-expert normalization in the incoming compute dtype."""
 
     def forward(self, x: torch.Tensor, addend: torch.Tensor | None = None) -> torch.Tensor:
-        """Normalize expert outputs with FP32 weights inside weighted RMSNorm.
+        """Upcast branch outputs before weighted RMSNorm and round the result once.
 
         Args:
             x: Tensor of shape [..., hidden], with arbitrary leading dimensions.
@@ -297,7 +300,7 @@ class ErgoComputeRMSNorm(ErgoRMSNorm):
             return kernels.library_rms_norm(x, weight, self.eps, out_dtype=x.dtype)
         if addend is not None and _use_kernels(self.fused, x):
             return kernels.rms_norm(x, weight, self.eps, out_dtype=x.dtype, addend=addend)
-        normalized = F.rms_norm(x, self.weight.shape, weight, self.eps).to(x.dtype)
+        normalized = F.rms_norm(x.float(), self.weight.shape, weight, self.eps).to(x.dtype)
         if addend is None:
             return normalized
         return (addend.float() + normalized.float()).to(x.dtype)
@@ -327,11 +330,56 @@ class ErgoDenseFFN(nn.Module):
         return self.down(F.relu(up.float()).square().to(up.dtype))
 
 
+class ErgoGate(Gate):
+    """FP32 router state with branch-dtype operands and rounded routing weights.
+
+    Shared Gate owns selection, replay, load tracking and auxiliary losses. Only
+    the projection and the final rounding differ from its default policy.
+    """
+
+    def _compute_router_logits(self, x: torch.Tensor) -> torch.Tensor:
+        """Accumulate branch-rounded operands into FP32 router logits.
+
+        Args:
+            x: Local token states of shape [tokens, hidden], in the branch dtype.
+
+        Returns:
+            FP32 logits of shape [tokens, experts]. The FP32 master weight is
+            unchanged; its cast remains differentiable during training.
+        """
+        weight = self.weight.to(x.dtype)
+        if not torch.is_grad_enabled():
+            return LMHead.linear(x, weight, logits_dtype=torch.float32)
+        # LMHead's custom backward rounds the incoming gradient before its GEMM.
+        # The reference router instead differentiates an FP32 projection of the
+        # branch-rounded operands, so retain ordinary autograd for training.
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            return F.linear(x.float(), weight.float())
+
+    def forward(
+        self, x: torch.Tensor, token_mask: torch.Tensor, cp_mesh: DeviceMesh | None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Route tokens using Gate's contract, rounding weights through the branch dtype.
+
+        Args:
+            x: Local token states of shape [tokens, hidden].
+            token_mask: Boolean validity mask of shape [tokens].
+            cp_mesh: Optional context-parallel mesh used for auxiliary loss.
+
+        Returns:
+            FP32 weights of shape [tokens, topk] rounded through ``x.dtype``,
+            integer expert indices of shape [tokens, topk], and optional scalar
+            auxiliary loss. Master parameters and correction bias remain FP32.
+        """
+        weights, indices, aux_loss = super().forward(x, token_mask, cp_mesh)
+        return weights.to(x.dtype).float(), indices, aux_loss
+
+
 class ErgoMoE(MoE):
     """Common routed experts plus independently normalized shared ReLU² FFN.
 
-    Routing is the shared ``Gate`` in FP32: experts are chosen by the corrected sigmoid scores and weighted by the
-    uncorrected scores, normalised and scaled (``score_func="sigmoid_with_bias"`` with ``norm_topk_prob``).
+    ErgoGate retains shared routing features with the published rounding policy:
+    corrected sigmoid scores select experts; normalized uncorrected scores weight them.
     """
 
     # Set once ``__init__`` has attached the per-expert output norm to the expert module.
@@ -351,6 +399,10 @@ class ErgoMoE(MoE):
         if backend.dispatcher_capacity_factor is not None:
             raise ValueError("Ergo does not support capacity-padded dispatch")
         super().__init__(moe_config, backend)
+        if not backend.fake_balanced_gate:
+            gate = ErgoGate(moe_config, gate_precision=torch.float32)
+            gate.use_routing_core = self.gate.use_routing_core
+            self.gate = gate
         # Benchmark static routing replays one dispatch for every microbatch, which needs the same rows each
         # time: packed padding is routed like any other token and stays excluded by the loss mask.
         self.route_padding = backend.benchmark_static_routing
@@ -470,7 +522,7 @@ class ErgoAttention(nn.Module):
             )
 
     def _rotate(self, x: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
-        """Rotate adjacent pairs using the source's CPU-rounded frequency table.
+        """Rotate adjacent pairs with separately rounded FP32 products, as in Hugging Face.
 
         Args:
             x: Queries or keys [batch, sequence, heads, channels] or
@@ -484,10 +536,13 @@ class ErgoAttention(nn.Module):
         if self.backend.rope == "triton":
             # The shared kernel takes [batch, sequence, heads, channels]; packed THD tokens form one batch.
             if x.ndim == 3:
-                return apply_complex_rope(x.unsqueeze(0), frequencies.unsqueeze(0)).squeeze(0)
-            return apply_complex_rope(x, frequencies)
-        pairs = torch.view_as_complex(x.float().reshape(*x.shape[:-1], -1, 2))
-        return torch.view_as_real(pairs * frequencies.unsqueeze(-2)).flatten(-2).to(x.dtype)
+                return apply_complex_rope(x.unsqueeze(0), frequencies.unsqueeze(0), fuse_multiply_add=False).squeeze(0)
+            return apply_complex_rope(x, frequencies, fuse_multiply_add=False)
+        even, odd = x.float().unflatten(-1, (-1, 2)).unbind(-1)
+        cos, sin = frequencies.real.unsqueeze(-2), frequencies.imag.unsqueeze(-2)
+        real = even * cos - odd * sin
+        imag = odd * cos + even * sin
+        return torch.stack((real, imag), dim=-1).flatten(-2).to(x.dtype)
 
     def forward(
         self,
