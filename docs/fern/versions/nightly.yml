@@ -709,6 +709,8 @@ navigation:
                 path: ../../model-coverage/vlm/qwen/qwen3-6-35b-a3b.mdx
               - page: "Qwen3.8-27B"
                 path: ../../model-coverage/vlm/qwen/qwen3-8-vl.mdx
+              - page: "Qwen4-35B-A3B"
+                path: ../../model-coverage/vlm/qwen/qwen4-35b-a3b.mdx
           - section: "StepFun AI"
             icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRrYDAABXRUJQVlA4TKkDAAAvE8AEEB4ptm0rklTzHwpjMytSzMyM8R98iLhFg7gyVamUPRTudkyOuUPlCpsSsmzbpp257zNi27Zt27btpGWrZdvs5QMDWwDYQtL+/+Pu2bZt2zZWTdK041kjcGzbWtasXyAZj1Y4VHGZDDoSdxgEXdx/LWMtWuf7/v8dtW3bMK7J7C9I4nvKIhADf23n+O7s1Q/dQTnpXpa94UVZnA3qydVu7tw9x3/CIBCLXOH8myzht+MRb93gdhgcjNAsTlJPzYGBDdB6RKk4oWQ83FnYfZ5gylrh9NBaw2s/uBilrA1LXpiOMLoGuvZA3SlNwSUx6QqEvQN/Bo4Bqs1V+ZOrLIddVVzNkNfGozw3E+XhRXLbJql6/8sLTjxPuXE97OnXPD+2Zpd2VZd3VMiBRCi5Kn8yb47nsLlAmZrTsX9ZYvMWsWw/Rs4dKf4pS7pBXZoOxhxFLCrkgCqKmyJW9+00PveOoT1iw3YUSw7x9HMs+jZGwB/m+lME+/bQVfomCE2H29jfHarwJ6hJgJ6B2Ll5+wQNR8SCo9hTLvHIB9znDbX/jmGwRI3aI01FJRHqkfzU4JKxOHzs2ZcDpL6IhTxG5vWJ2qZRXQ4RJQ6j4DwIjkX0SIRuK4GvSrApQh0BWgqtDR2DUEywb4GvYeP+i1j+i2gUAiAgAZCMg8INx1z+doVrkAhQAJQYOEwA4oKLCIZqyiyiShNAEYiu6wGfBBySAh7VeBKA/wDoV207UGgh0MIxtG0A9edV4MlDMuEfgoBe13VLEKGw3xuAIt/fgQiHar9/qwKNLA7tMvrPTagPCUVEx0FwI+RbQq4j5JsV6kvA25dBcCwC88EyAhCBSAzqBxUfm+JgKo+7KvRI3ldRr1JRiYzw3oqn138AxL6mo5faWJXreu1tY98+ztcO2LdvaPXsjtbevHhRQcVaPCqBeKkbIhR8fcxLZk4H6yZnrY1PICYvmM3kqtm7JO/rOesan3uKioMAFSAK6YaABGcIxOIBR66dcquw39V39rs4zkFnxz3kZLZHHczfaRvrnrU03mUTf90wGG5pkTsqFQXBCFQI5Mr8yZ/c7RXWDgQJ+wOFPb4ldnn77PWIOepa5LRjzDlbn3OWOrpsQFFDRFKH3EdV+JNc2mBNaFTYEFm7XxNdYXOUsCW0zA7/kN1eAQfcQs45lrhsHXLb5D/cMFFxecsVGvkXYyJJzseTqr3J2FIwGxEvNgfFi53eYXDILeqeswvORkgY/EkSAA=="/></svg>'
             slug: stepfun-ai
@@ -1124,6 +1126,9 @@ navigation:
           - page: "Train a DSpark Drafter for Speculative Decoding"
             path: ../../guides/speculative/dspark.mdx
             slug: dspark-speculative-decoding
+          - page: "Train a DFly2 Drafter for Speculative Decoding"
+            path: ../../guides/speculative/dfly2.mdx
+            slug: dfly2-speculative-decoding
           - page: "Finetune a Model's Native MTP Head for Speculative Decoding"
             path: ../../guides/speculative/mtp.mdx
             slug: mtp-speculative-decoding
