@@ -33,6 +33,7 @@ from nemo_automodel.components.models.common.utils import cast_model_to_dtype
 from nemo_automodel.components.models.ergo.config import ErgoConfig
 from nemo_automodel.components.models.ergo.context_parallel import shard_batch, shard_te_batch
 from nemo_automodel.components.models.ergo.layers import ErgoBlock, ErgoRMSNorm, ErgoTokenEmbedding
+from nemo_automodel.components.models.ergo.magi_cp import prepare_magi_inputs
 from nemo_automodel.components.models.ergo.parallelization import ErgoParallelizer
 from nemo_automodel.components.models.ergo.rope import ErgoRotaryFrequencies
 from nemo_automodel.components.models.ergo.state_dict_adapter import ErgoStateDictAdapter
@@ -79,13 +80,19 @@ class ErgoModel(nn.Module):
                 boolean allow-mask [batch, 1, sequence, sequence] without CP.
             padding_mask: Boolean padding indicators matching local token axes.
             **attn_kwargs: Backend-specific packed attention metadata. The
-                ergo_te_local_indices map selects stage-zero IDs exactly once.
+                ergo_local_indices map selects stage-zero IDs exactly once.
+                Magi adds the step's ergo_magi_plans and this microbatch's
+                index ergo_magi_microbatch [1], resolved here to ergo_magi_plan.
 
         Returns:
             FP32 states [batch, local_sequence, hidden] or [tokens, hidden].
         """
         packed = attn_kwargs.get("qkv_format") == "thd"
-        local_indices = attn_kwargs.pop("ergo_te_local_indices", None)
+        local_indices = attn_kwargs.pop("ergo_local_indices", None)
+        magi_microbatch = attn_kwargs.pop("ergo_magi_microbatch", None)
+        if magi_microbatch is not None:
+            # Resolve the plan once per stage, outside the checkpointed layers.
+            attn_kwargs["ergo_magi_plan"] = attn_kwargs.pop("ergo_magi_plans").select(magi_microbatch)
         if packed and local_indices is not None and self.embed_tokens is not None:
             input_ids = input_ids.reshape(-1).index_select(0, local_indices.reshape(-1))
         if packed:
@@ -127,6 +134,16 @@ class ErgoModel(nn.Module):
             and (self.cp_mesh is None or self.backend.attn == "sdpa")
         ):
             attention_mask = (~padding_mask.bool()).long()
+        if (
+            self.backend.attn == "fa4"
+            and not packed
+            and attention_mask is not None
+            and attention_mask.ndim == 2
+            and bool((attention_mask == 1).all())
+        ):
+            # Rows without padding take FA4's dense causal kernel. With a mask, every layer would convert the
+            # batch to variable-length segments and gather and scatter its queries, keys and values.
+            attention_mask = None
         for layer in self.layers.values():
             residual = layer(residual, position_ids, attention_mask, padding_mask, **attn_kwargs)
         return self.norm(residual) if self.norm is not None else residual
@@ -156,13 +173,13 @@ class ErgoForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         "feed_forward.gate.e_score_correction_bias",
         "model.norm",
     ]
-    _packed_cp_attn_backends = ("sdpa", "te")
+    _packed_cp_attn_backends = ("sdpa", "te", "magi")
     packed_mask_type = "document_ids"
 
     @property
     def supports_thd(self) -> bool:
-        """TE owns packed preparation at CP1 as well as CP>1, including PP."""
-        return self.backend.attn == "te"
+        """TE owns packed preparation at CP1 as well as CP>1, including PP; Magi owns it under CP."""
+        return self.backend.attn in ("te", "magi")
 
     @property
     def _owns_cp_attention(self) -> bool:
@@ -251,8 +268,10 @@ class ErgoForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
                     shard_batch=shard_batch, local_token_global_indices=contiguous_local_indices
                 )
             }
+        if self.backend.attn == "magi":
+            return prepare_magi_inputs(self.model, batch, num_chunks=num_chunks)
         if self.backend.attn != "te":
-            raise ValueError("Ergo context parallelism requires SDPA or TE attention")
+            raise ValueError("Ergo context parallelism requires SDPA, TE or Magi attention")
         if batch.get("qkv_format") == "thd":
             return {"cp_sharder": ContextParallelSharder(shard_batch=partial(shard_te_batch, num_chunks=num_chunks))}
         prepared = {
