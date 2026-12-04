@@ -155,6 +155,7 @@ PROVIDER_ORGS = {
     "baai": "BAAI",
     "baichuan-inc": "baichuan-inc",
     "baidu": "baidu",
+    "bigai": "bigai",
     "bigcode": "bigcode",
     "black-forest-labs": "black-forest-labs",
     "bytedance-seed": "ByteDance-Seed",
