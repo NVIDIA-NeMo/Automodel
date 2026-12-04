@@ -329,7 +329,8 @@ uv run python -m nemo_automodel.components.models.inkling2.lora_export \
 ```
 
 Load the output on the released checkpoint as a LoRA adapter, for example with
-vLLM's `--enable-lora --max-lora-rank 8`.
+vLLM's `--enable-lora --max-lora-rank 8`. Loading in vLLM was checked with
+Inkling-2-Mini.
 
 ## Packed Context Parallelism
 
