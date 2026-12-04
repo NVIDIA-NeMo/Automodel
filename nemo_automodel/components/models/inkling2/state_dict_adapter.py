@@ -252,7 +252,16 @@ class Inkling2StateDictAdapter(StateDictAdapter):
         self._pending: list[tuple[frozenset[str], _QuantizedProjection | _FloatingLayout]] = []
         self._view_loaded_native_keys: set[str] = set()
 
-    def _split_sizes(self, layer: int) -> tuple[int, ...]:
+    def qkvr_split_sizes(self, layer: int) -> tuple[int, ...]:
+        """Row counts of the released projections fused in ``layers.<layer>.attn.qkvr``.
+
+        Args:
+            layer: Decoder layer index; local and full-attention layers have their own head counts.
+
+        Returns:
+            Rows of ``wq_du``, ``wk_dv``, ``wv_dv``, ``wr_du``, ``gate_attn`` and ``attn_sink_proj``, in the fused
+            row order. The fused weight pads their sum to a multiple of 8 with rows no released tensor holds.
+        """
         cfg = self.config
         local = layer in cfg.local_layer_ids
         q = cfg.swa_num_attention_heads if local else cfg.num_attention_heads
@@ -353,7 +362,7 @@ class Inkling2StateDictAdapter(StateDictAdapter):
             return [(f"model.llm.attn_res.{kind}_queries.{index}", tensor.squeeze(0))]
         if suffix.startswith("attn.qkvr."):
             leaf = suffix.rsplit(".", 1)[1]
-            sizes = self._split_sizes(layer)
+            sizes = self.qkvr_split_sizes(layer)
             if for_checkpoint_load and tensor.shape[0] > sum(sizes):
                 # These native-only rows have no source tensor. Materialized meta models may contain garbage here.
                 with torch.no_grad():

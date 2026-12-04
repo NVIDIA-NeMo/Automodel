@@ -98,7 +98,7 @@ def convert_attention_adapter(
             raise ValueError(f"layers.{layer}.attn.{module} has lora_{''.join(pair)} only")
         lora_a, lora_b = pair["A"], pair["B"]
         # The same per-layer sizes the base qkvr export splits by; wo_ud maps [Q] back to [hidden].
-        sizes = adapter._split_sizes(layer)
+        sizes = adapter.qkvr_split_sizes(layer)
         if module == "qkvr":
             expected = {"A": [rank, config.hidden_size], "B": [sum(sizes) + (-sum(sizes) % 8), rank]}
         else:
@@ -118,7 +118,15 @@ def convert_attention_adapter(
 
 
 def _released_targets(state: Mapping[str, torch.Tensor]) -> list[str]:
-    # base_model.model.model.llm.layers.N.attn.<projection>.lora_{A,B}.weight
+    """Released projection names of an exported adapter, for ``target_modules``.
+
+    Args:
+        state: Output of :func:`convert_attention_adapter`, keyed
+            ``base_model.model.model.llm.layers.N.attn.<projection>.lora_{A,B}.weight``; tensor values are not read.
+
+    Returns:
+        The sorted distinct ``<projection>`` names.
+    """
     return sorted({key.split(".")[-3] for key in state})
 
 
