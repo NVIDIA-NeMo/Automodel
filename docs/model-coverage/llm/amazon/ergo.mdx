@@ -296,9 +296,6 @@ steps.
 | LoRA, MXFP4 experts | 4 nodes / 16 GB200s, EP16 | 57.5 GiB | 65.5 GiB | 1.6815 | 2.8625 / 2.5285 / 2.3230 / 2.2089 | 4.5 s |
 | LoRA, MXFP4 experts | 2 nodes / 8 GB200s, EP8 | 98.5 GiB | 110.9 GiB | 1.6834 | 2.8660 / 2.5349 / 2.3355 / 2.2175 | 6.0 s |
 
-![Ergo HellaSwag LoRA training loss over 100 optimizer updates with BF16 experts at EP32 and MXFP4 experts at EP16 and EP8](./ergo-hellaswag-lora-mxfp4-loss.png)
-
-Every recorded training point of the three runs is shown without smoothing.
 Across the 100 steps, the MXFP4 training loss differed from the BF16 run by a
 mean absolute difference of 0.0038 at EP16 (maximum 0.0088) and 0.0029 at EP8
 (maximum 0.0089). The validation loss differed by at most 0.0247 and 0.0181,
@@ -324,6 +321,11 @@ with the full release (the recipe leaves checkpointing disabled), and runs
 longer than 100 steps. These runs establish training execution and agreement
 with BF16 LoRA over 100 steps, not downstream model quality. They are Slurm
 jobs 9538287 (MXFP4) and 9540161 (BF16).
+
+The figure shows every recorded training point of the three runs, without
+smoothing.
+
+<img src="./ergo-hellaswag-lora-mxfp4-loss.png" alt="Ergo HellaSwag LoRA training loss over 100 optimizer updates with BF16 experts at EP32 and MXFP4 experts at EP16 and EP8" width="640" />
 
 ## Training Measurements
 
