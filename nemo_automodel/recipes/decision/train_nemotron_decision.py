@@ -181,6 +181,7 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
         self.model = self.cfg.model.instantiate(peft_config=self.peft_config, distributed_setup=self.distributed_setup)
         require_decision_config(self.model.config)
         self.mask_token_id = int(self.model.config.mask_token_id)
+        self.contract.check_readout(self.mask_token_id)
         if self.peft_config is None:
             for name, parameter in self.model.named_parameters():
                 parameter.requires_grad_(full_finetune_trainable(name))

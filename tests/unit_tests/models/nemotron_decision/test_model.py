@@ -16,8 +16,11 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 import torch
+from safetensors.torch import load_file, save_file
 from transformers.models.ministral3.configuration_ministral3 import Ministral3Config
 from transformers.models.ministral3.modeling_ministral3 import Ministral3Model
 
@@ -82,6 +85,66 @@ def test_parameter_names_match_the_checkpoint_layout(model):
     assert all(name.startswith(("encoder.", "diffusion_head.")) for name in names)
     assert model.get_output_embeddings() is model.diffusion_head
     assert model.get_input_embeddings() is model.encoder.embed_tokens
+
+
+@pytest.mark.parametrize("standard_names", [True, False], ids=["standard", "legacy"])
+@pytest.mark.parametrize("loader", ["transformers", "automodel"])
+@pytest.mark.parametrize("sharded", [False, True], ids=["single-file", "sharded"])
+def test_both_checkpoint_weight_layouts_load(
+    model: NemotronForDecision, tmp_path: Path, standard_names: bool, loader: str, sharded: bool
+) -> None:
+    """Current checkpoints name the weights ``model.*``/``lm_head.*``; earlier ones ``encoder.*``/``diffusion_head.*``."""
+    model.save_pretrained(tmp_path, max_shard_size="2KB" if sharded else "5GB")
+    if standard_names:
+
+        def standard_name(name: str) -> str:
+            return name.replace("encoder.", "model.", 1).replace("diffusion_head.", "lm_head.", 1)
+
+        for shard in tmp_path.glob("*.safetensors"):
+            weights = load_file(str(shard))
+            renamed = {standard_name(name): tensor for name, tensor in weights.items()}
+            assert set(renamed) != set(weights)
+            save_file(renamed, str(shard), metadata={"format": "pt"})
+        if sharded:
+            import json
+
+            index_path = tmp_path / "model.safetensors.index.json"
+            index = json.loads(index_path.read_text())
+            index["weight_map"] = {standard_name(name): shard for name, shard in index["weight_map"].items()}
+            index_path.write_text(json.dumps(index))
+
+    if loader == "transformers":
+        loaded = NemotronForDecision.from_pretrained(tmp_path)
+    else:
+        from nemo_automodel.components.checkpoint.checkpointing import Checkpointer, CheckpointingConfig
+
+        checkpointer = Checkpointer(
+            CheckpointingConfig(
+                enabled=True,
+                checkpoint_dir=str(tmp_path / "stages"),
+                model_repo_id=str(tmp_path),
+                model_cache_dir=str(tmp_path),
+                model_save_format="safetensors",
+                save_consolidated=False,
+            ),
+            dp_rank=0,
+            tp_rank=0,
+            pp_rank=0,
+            moe_mesh=None,
+        )
+        loaded = NemotronForDecision(_config()).eval()
+        with torch.no_grad():
+            for parameter in loaded.parameters():
+                parameter.zero_()
+        checkpointer.load_base_model(loaded, torch.device("cpu"), str(tmp_path), str(tmp_path))
+
+    expected = model.state_dict()
+    assert set(loaded.state_dict()) == set(expected)
+    for name, tensor in loaded.state_dict().items():
+        torch.testing.assert_close(tensor, expected[name], atol=0, rtol=0)
+    ids = torch.tensor([[5, 6, 7, 8, 3]])
+    with torch.no_grad():
+        torch.testing.assert_close(loaded(input_ids=ids).logits, model(input_ids=ids).logits, atol=0, rtol=0)
 
 
 def _bf16_model(**kwargs):
