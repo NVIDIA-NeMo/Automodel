@@ -257,10 +257,11 @@ def shard_batch_for_qwen3_8_flash_next_cp(
     )
     packed_cu_seqlens = batch.pop("cu_seqlens", None)
     loader_seq_lens = batch.pop("seq_lens", None)
-    batch.pop("seq_lens_padded", None)
+    loader_seq_lens_padded = batch.pop("seq_lens_padded", None)
     if packed_cu_seqlens is None and loader_seq_lens is not None:
         packed_cu_seqlens = packed_boundaries_from_seq_lens(
             loader_seq_lens,
+            seq_lens_padded=loader_seq_lens_padded,
             total_tokens=batch["input_ids"].shape[1],
         )
     supported_packed_keys = {"cu_seqlens", "seq_lens", "seq_lens_padded"}
@@ -481,26 +482,39 @@ def qwen3_8_flash_next_cp_left_halo(
 def packed_boundaries_from_seq_lens(
     seq_lens: torch.Tensor,
     *,
+    seq_lens_padded: torch.Tensor | None = None,
     total_tokens: int | None = None,
     sentinel: int = -1000,
 ) -> torch.Tensor:
     """Convert loader ``seq_lens`` metadata to physical document boundaries.
 
-    The THD packer concatenates documents contiguously and pads only the pack
-    tail, so physical boundaries follow the REAL lengths (``seq_lens``); the
-    loader's ``seq_lens_padded`` is TE-specific virtual-layout metadata and
-    must not be used for physical offsets. When ``total_tokens`` exceeds the
-    packed length, the trailing pack padding becomes its own segment so pad
-    tokens never join a real document.
+    The pack must hold its documents contiguously, with padding only at the
+    pack tail, so physical boundaries follow the real lengths (``seq_lens``).
+    A pack whose documents are padded inside the pack
+    (``packed_sequence.pad_to_multiple_of`` above one) is rejected. When
+    ``total_tokens`` exceeds the packed length, the trailing pack padding
+    becomes its own segment so pad tokens never join a real document.
 
     Args:
         seq_lens: Real per-document lengths ``[num_docs]`` or ``[1, num_docs]``.
+        seq_lens_padded: Optional physical per-document spans of the same shape.
+            Only the last document of a row may be longer than its real length.
         total_tokens: Physical row length including trailing pack padding.
         sentinel: Filler value marking unused length slots.
 
     Returns:
         int64 boundaries ``[num_docs (+1 pad segment) + 1]`` starting at zero.
     """
+    if seq_lens_padded is not None:
+        real = seq_lens.reshape(-1, seq_lens.shape[-1])
+        spans = seq_lens_padded.reshape(real.shape)
+        followed = real[:, 1:] != sentinel
+        padded_documents = int((spans[:, :-1] != real[:, :-1])[followed].sum())
+        if padded_documents:
+            raise NotImplementedError(
+                "Qwen3.8-Flash-Next packed sequences require contiguous documents, but seq_lens_padded pads "
+                f"{padded_documents} documents inside the pack; set packed_sequence.pad_to_multiple_of to 1"
+            )
     widths = seq_lens.reshape(-1).to(dtype=torch.long)
     widths = widths[widths != sentinel]
     if widths.numel() == 0 or bool((widths <= 0).any()):

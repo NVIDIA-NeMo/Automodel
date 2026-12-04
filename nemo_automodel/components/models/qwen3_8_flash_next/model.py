@@ -334,7 +334,7 @@ class Qwen3_8_FlashNextTextModelBackend(nn.Module):
         if past_key_values is not None or use_cache:
             raise NotImplementedError("Qwen3.8-Flash-Next training does not support recurrent or KV caches")
         loader_seq_lens = attn_kwargs.pop("seq_lens", None)
-        attn_kwargs.pop("seq_lens_padded", None)
+        loader_seq_lens_padded = attn_kwargs.pop("seq_lens_padded", None)
         if attn_kwargs.get("qkv_format") in (None, "thd"):
             attn_kwargs.pop("qkv_format", None)
         if loader_seq_lens is not None and attn_kwargs.get("cu_seqlens") is None:
@@ -343,6 +343,7 @@ class Qwen3_8_FlashNextTextModelBackend(nn.Module):
                 raise ValueError("packed seq_lens require input_ids or inputs_embeds for the physical row length")
             attn_kwargs["cu_seqlens"] = packed_boundaries_from_seq_lens(
                 loader_seq_lens,
+                seq_lens_padded=loader_seq_lens_padded,
                 total_tokens=packed_reference.shape[1],
             )
         if self._cp_enabled and _qwen3_8_flash_next_cp_context is None:

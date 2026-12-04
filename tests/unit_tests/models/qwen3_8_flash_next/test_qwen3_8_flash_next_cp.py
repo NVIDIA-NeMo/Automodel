@@ -25,6 +25,8 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch import nn
 
+from nemo_automodel.components.datasets.llm.packed_sequence import pack_dataset
+from nemo_automodel.components.datasets.utils import packed_sequence_thd_collater
 from nemo_automodel.components.distributed.blockdiag_cp import BlockdiagCpModelState
 from nemo_automodel.components.distributed.context_parallel.sharder import (
     ContextParallelSharder,
@@ -314,6 +316,35 @@ def test_cp_enabled_text_model_requires_model_owned_batch_context() -> None:
             input_ids=torch.ones(1, 4, dtype=torch.long),
             position_ids=torch.arange(4).view(1, -1),
         )
+
+
+def test_packs_with_padding_between_documents_are_rejected() -> None:
+    # Document boundaries follow the real lengths, so only the pack tail may hold padding.
+    documents = [{"input_ids": [7] * length, "labels": [7] * length} for length in (3, 5, 2)]
+
+    def loader_batch(pad_to_multiple_of: int) -> dict[str, torch.Tensor | str]:
+        packs = pack_dataset(
+            [dict(document) for document in documents],
+            split=None,
+            packed_sequence_size=16,
+            pad_to_multiple_of=pad_to_multiple_of,
+        )
+        return packed_sequence_thd_collater([packs[0]])
+
+    _, batch, _ = shard_batch_for_qwen3_8_flash_next_cp(_FakeMesh(1), None, loader_batch(1), pad_multiple=2)
+    assert batch["_qwen3_8_flash_next_cp_context"].global_cu_seqlens.tolist() == [0, 3, 8, 10, 16]
+
+    padded = loader_batch(4)
+    assert padded["seq_lens_padded"].tolist() == [[4, 8, 4]]
+    with pytest.raises(NotImplementedError, match="pad_to_multiple_of"):
+        Qwen3_8_FlashNextTextModelBackend(_qsa_config(), _backend())(
+            input_ids=padded["input_ids"],
+            position_ids=padded["position_ids"],
+            seq_lens=padded["seq_lens"],
+            seq_lens_padded=padded["seq_lens_padded"],
+        )
+    with pytest.raises(NotImplementedError, match="pad_to_multiple_of"):
+        shard_batch_for_qwen3_8_flash_next_cp(_FakeMesh(1), None, padded, pad_multiple=2)
 
 
 def test_gdn_override_synthesizes_one_contiguous_global_segment(monkeypatch: pytest.MonkeyPatch) -> None:
