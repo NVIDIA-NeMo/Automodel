@@ -285,6 +285,9 @@ def apply_packing_adapters(model: nn.Module, *, mesh: MeshContext | None = None)
     model._nemo_unpacked_forward = model.forward
     model.forward = MethodType(_root_forward, model)
     model.validate_packed_attention_backend = MethodType(_validate_backend, model)
+    # The root translates Flash offsets before the remote backbone runs. Bypass
+    # module registration so the instance can name itself as the metadata entry.
+    object.__setattr__(model, "packed_metadata_entry_module", model)
     backbone = model.model
     backbone._nemo_unpacked_causal_mask = backbone._update_causal_mask
     backbone._update_causal_mask = MethodType(_causal_mask, backbone)

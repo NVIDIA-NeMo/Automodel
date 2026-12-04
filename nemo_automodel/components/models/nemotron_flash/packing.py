@@ -484,6 +484,9 @@ def apply_packing_adapters(model: nn.Module, *, mesh: MeshContext | None = None)
     model.validate_packed_attention_backend = MethodType(_validate_backend, model)
     model._nemo_unpacked_forward = model.forward
     model.forward = MethodType(_root_forward, model)
+    # The root translates packing metadata before the remote backbone runs.
+    # Avoid registering the model as its own child module.
+    object.__setattr__(model, "packed_metadata_entry_module", model)
     backbone = model.model
     backbone._nemo_unpacked_forward = backbone.forward
     backbone.forward = MethodType(_backbone_forward, backbone)
