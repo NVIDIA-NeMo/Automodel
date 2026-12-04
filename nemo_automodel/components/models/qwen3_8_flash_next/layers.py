@@ -223,7 +223,9 @@ class Qwen3_8_FlashNextGatedDeltaNet(CPAwareGatedDeltaNet):
             dtype=get_dtype(getattr(config, "torch_dtype", None), torch.bfloat16),
         )
 
-    def forward(self, hidden_states: torch.Tensor, **kwargs: object) -> torch.Tensor:
+    def forward(
+        self, hidden_states: torch.Tensor, *, cu_seqlens_cpu: torch.Tensor | None = None, **kwargs: object
+    ) -> torch.Tensor:
         """Route packed boundaries around the inherited non-CP varlen path.
 
         Without CP, ``cu_seqlens`` flows to the inherited FLA varlen forward
@@ -234,10 +236,10 @@ class Qwen3_8_FlashNextGatedDeltaNet(CPAwareGatedDeltaNet):
         Args:
             hidden_states: Tensor of shape [batch, sequence, hidden]. Packed
                 non-CP inputs have one physical row; a padded tail must be its own segment.
+            cu_seqlens_cpu: Optional CPU copy of ``cu_seqlens`` of the same shape.
             **kwargs: Arguments with the tensor layouts documented by
                 :meth:`CPAwareGatedDeltaNet.forward`. ``cu_seqlens`` contains
                 document boundaries of shape [documents + 1], global under CP;
-                ``cu_seqlens_cpu`` is an optional CPU copy of the same shape;
                 ``attention_mask`` has shape [batch, sequence], with document-ID
                 change points matching ``cu_seqlens``. IDs and ``indices`` are
                 normalized to consecutive documents covering the full row.
@@ -287,9 +289,9 @@ class Qwen3_8_FlashNextGatedDeltaNet(CPAwareGatedDeltaNet):
                 # window. Canonical IDs prevent reused labels joining disjoint documents.
                 kwargs["attention_mask"] = document_ids
                 kwargs["indices"] = torch.arange(hidden_states.shape[1], device=hidden_states.device)
-            return super().forward(hidden_states, cu_seqlens=cu_seqlens, **kwargs)
+            return super().forward(hidden_states, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, **kwargs)
         self._packed_global_cu_seqlens = cu_seqlens
-        self._packed_global_cu_seqlens_cpu = kwargs.pop("cu_seqlens_cpu", None)
+        self._packed_global_cu_seqlens_cpu = cu_seqlens_cpu
         try:
             return super().forward(hidden_states, **kwargs)
         finally:
@@ -346,7 +348,7 @@ class Qwen3_8_FlashNextGatedDeltaNet(CPAwareGatedDeltaNet):
             # CPU copy from the CP context, neither copy below needs a
             # device-to-host read or a host-to-device transfer in this call.
             cu_seqlens = packed_boundaries.reshape(-1).to(device=hidden_states.device, dtype=torch.long)
-            cu_seqlens_cpu = getattr(self, "_packed_global_cu_seqlens_cpu", None)
+            cu_seqlens_cpu = self._packed_global_cu_seqlens_cpu
             if cu_seqlens_cpu is None:
                 cu_seqlens_cpu = cu_seqlens.cpu()
             cu_seqlens_cpu = cu_seqlens_cpu.reshape(-1).to(dtype=torch.long)
@@ -614,7 +616,7 @@ def _qsa_route_extents(
     if packed_cu_seqlens is not None:
         # The CP context holds a CPU copy of its own boundaries, so the longest document is
         # found without a device-to-host read in every QSA layer.
-        host_boundaries = getattr(cp_context, "global_cu_seqlens_cpu", None)
+        host_boundaries = None if cp_context is None else cp_context.global_cu_seqlens_cpu
         if host_boundaries is None or packed_cu_seqlens is not cp_context.global_cu_seqlens:
             host_boundaries = packed_cu_seqlens
         max_visible_tokens = int(host_boundaries.diff().max())
@@ -988,7 +990,7 @@ class Qwen3_8_FlashNextDecoderLayer(nn.Module):
             packed_cu_seqlens_cpu = None
             if packed_cu_seqlens is None and cp_context is not None:
                 packed_cu_seqlens = getattr(cp_context, "global_cu_seqlens", None)
-                packed_cu_seqlens_cpu = getattr(cp_context, "global_cu_seqlens_cpu", None)
+                packed_cu_seqlens_cpu = cp_context.global_cu_seqlens_cpu
             if isinstance(packed_cu_seqlens, torch.Tensor):
                 packed_cu_seqlens = packed_cu_seqlens.to(torch.long)
             attn_output = self.linear_attn(

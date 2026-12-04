@@ -68,7 +68,7 @@ class Qwen3_8_FlashNextCPContext:
     local_sequence_start: int
     local_sequence_length: int
     global_cu_seqlens: torch.Tensor | None = None
-    global_cu_seqlens_cpu: torch.Tensor | None = field(init=False, default=None, repr=False, compare=False)
+    global_cu_seqlens_cpu: torch.Tensor | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         """Validate the replicated metadata and contiguous rank mapping."""
@@ -127,7 +127,12 @@ class Qwen3_8_FlashNextCPContext:
                     "Qwen3.8-Flash-Next CP global_cu_seqlens must start at 0, be strictly increasing, and end at or "
                     f"before the padded global length {expected_global_length}; got last={int(boundaries[-1])}"
                 )
-            object.__setattr__(self, "global_cu_seqlens_cpu", boundaries.detach().cpu())
+            if self.global_cu_seqlens_cpu is not None and (
+                self.global_cu_seqlens_cpu.device.type != "cpu" or self.global_cu_seqlens_cpu.shape != boundaries.shape
+            ):
+                raise ValueError("Qwen3.8-Flash-Next CP global_cu_seqlens_cpu must be a CPU copy of global_cu_seqlens")
+        elif self.global_cu_seqlens_cpu is not None:
+            raise ValueError("Qwen3.8-Flash-Next CP global_cu_seqlens_cpu needs global_cu_seqlens")
 
     @property
     def global_sequence_length(self) -> int:
@@ -369,6 +374,7 @@ def shard_batch_for_qwen3_8_flash_next_cp(
         local_sequence_start=local_sequence_start,
         local_sequence_length=local_sequence_length,
         global_cu_seqlens=packed_cu_seqlens,
+        global_cu_seqlens_cpu=None if packed_cu_seqlens is None else packed_cu_seqlens.detach().cpu(),
     )
     return (
         ctx_factory,

@@ -236,6 +236,7 @@ def _cp_context(
         local_sequence_start=rank * local_length,
         local_sequence_length=local_length,
         global_cu_seqlens=global_cu_seqlens,
+        global_cu_seqlens_cpu=None if global_cu_seqlens is None else global_cu_seqlens.cpu(),
     )
 
 
@@ -458,6 +459,7 @@ def test_decoder_layer_hands_the_context_cpu_boundaries_to_gdn() -> None:
         local_sequence_start=0,
         local_sequence_length=8,
         global_cu_seqlens=torch.tensor([0, 3, 8]),
+        global_cu_seqlens_cpu=torch.tensor([0, 3, 8]),
     )
     assert context.global_cu_seqlens_cpu is not None
     assert context.global_cu_seqlens_cpu.device.type == "cpu"
@@ -507,6 +509,7 @@ def test_packed_cp_qsa_reads_boundary_values_from_the_context_cpu_copy() -> None
         local_sequence_start=0,
         local_sequence_length=12,
         global_cu_seqlens=torch.tensor(boundaries),
+        global_cu_seqlens_cpu=torch.tensor(boundaries),
     )
     # The context is built; from here on a host read of its device boundaries fails the test.
     object.__setattr__(context, "global_cu_seqlens", context.global_cu_seqlens.as_subclass(_DeviceOnlyBoundaries))
