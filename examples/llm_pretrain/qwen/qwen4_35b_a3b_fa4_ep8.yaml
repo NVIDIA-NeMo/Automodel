@@ -1,0 +1,190 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Qwen4-35B-A3B language-model pretraining from random initialization on fixed-length mock tokens.
+#
+# Hardware target: 2 nodes x 8 H100 80GB (16 GPUs); BF16; FSDP2 over all 16 GPUs with EP8, no CP/PP/TP.
+# FSDP2 shards every parameter, its gradient and its TE FusedAdam state over the 16 GPUs (the experts
+# across the two EP8 groups): about 32 GiB per GPU.  On one node that is about 65 GiB, which leaves no room
+# for this batch.  Each node is one EP8 group, so HybridEP never dispatches across nodes, and every GPU runs
+# two 8192-token sequences per forward, one forward per step.  Peak GPU memory is 66 GiB; the first run on a
+# node, with empty compile caches, peaked at 74 GiB.
+#
+# From the AutoModel repository root:
+#   # Required on the validated cluster image: its injected NCCL network provider corrupts cross-node
+#   # Engram payloads on H100 + InfiniBand; use NCCL's internal IB path.
+#   export NCCL_NET_PLUGIN=none
+#   export NCCL_NET=IB
+#   export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+#   cp slurm.sub qwen4_35b_a3b_pretrain.sub
+#   # In qwen4_35b_a3b_pretrain.sub set CONFIG to this YAML and -N 2, configure the cluster
+#   # account/container mounts, then run:
+#   sbatch qwen4_35b_a3b_pretrain.sub
+# Add --benchmark to the automodel command for the performance run (ci.perf_testing below).
+
+recipe: TrainFinetuneRecipeForNextTokenPrediction
+
+seed: 1234
+
+step_scheduler:
+  global_batch_size: 32
+  local_batch_size: 2
+  max_steps: 1000
+  num_epochs: null
+  ckpt_every_steps: 1000
+  save_checkpoint_every_epoch: false
+  val_every_steps: null
+  gc_every_steps: 100
+  log_remote_every_steps: 1
+  loss_average_window_steps: 1
+
+dist_env:
+  backend: nccl
+  timeout_minutes: 30
+
+model:
+  _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_config
+  config:
+    # Architecture from the checkpoint's own config.json; the weights are randomly initialized
+    # (load_base_model: false).
+    _target_: nemo_automodel.NeMoAutoConfig.from_pretrained
+    pretrained_model_name_or_path: Qwen/Qwen4-35B-A3B
+    language_model_only: true
+    trust_remote_code: false
+  trust_remote_code: false
+  load_base_model: false
+  torch_dtype: bfloat16
+  use_liger_kernel: false
+  use_sdpa_patching: false
+  backend:
+    _target_: nemo_automodel.components.models.common.BackendConfig
+    attn: fa4
+    linear: torch
+    rms_norm: torch_fp32
+    experts: torch_mm
+    dispatcher: hybridep
+    # Every rank holds the same number of fixed-length rows, so HybridEP can skip the row-count
+    # all-reduce (and its host synchronization) of every dispatch.  Ranks with unequal row counts would hang.
+    dispatcher_equal_token_counts: true
+    # In the activation-checkpoint recompute, reuse each MoE layer's combined output from the forward
+    # instead of re-running the combine all-to-all and the down projection that feeds it.
+    dispatcher_recompute_cache: moe_tail
+    # Fixed 2 x 8192 tokens per rank: each static HyperConnection chain compiles once, not per step.
+    compile_hc: true
+    rope_fusion: false
+    fake_balanced_gate: false
+    gate_precision: float32
+    enable_hf_state_dict_adapter: true
+    enable_fsdp_optimizations: true
+
+checkpoint:
+  enabled: false
+  checkpoint_dir: checkpoints/qwen4_35b_a3b_fa4_ep8
+  model_save_format: safetensors
+  save_consolidated: false
+
+distributed:
+  strategy: fsdp2
+  tp_size: 1
+  cp_size: 1
+  pp_size: 1
+  ep_size: 8
+  sequence_parallel: false
+  activation_checkpointing: true
+  moe:
+    # true frees the unsharded parameters after each forward; false needs about 12 GiB more per GPU.
+    reshard_after_forward: true
+    wrap_outer_model: true
+
+loss_fn:
+  _target_: nemo_automodel.components.loss.linear_ce.FusedLinearCrossEntropy
+  ignore_index: -100
+  # Compiled projection + CE over the 16384 tokens of a forward (16384 x 248320 logits, 8 GiB in BF16,
+  # rounded to BF16 as the model's own LM head does).  The default cce kernel is slower at this size.
+  impl: torch_compile
+
+dataset:
+  _target_: nemo_automodel.components.datasets.llm.mock_iterable_dataset.MockIterableDatasetConfig
+  # Mock tokens need no tokenizer.
+  tokenizer: null
+  vocab_size: 248320
+  seq_len: 8192
+  include_position_ids: false
+  exclude_token_ids: [0]
+
+dataloader:
+  _target_: torchdata.stateful_dataloader.StatefulDataLoader
+  collate_fn: nemo_automodel.components.datasets.utils.default_collater
+  num_workers: 4
+  pin_memory: true
+
+optimizer:
+  # BF16 torch AdamW quantizes the update directly into BF16 model storage;
+  # at this LR most dense parameters would not change at all.
+  # TE keeps an exact FP32 master as a BF16 value plus a 16-bit remainder.
+  # The Adam moments are BF16: with FP32 moments the 55.5B trainable
+  # parameters need about 45 GiB per GPU on 16 GPUs, with BF16 moments about 32 GiB.
+  _target_: transformer_engine.pytorch.optimizers.fused_adam.FusedAdam
+  betas: [0.9, 0.95]
+  eps: 1.0e-8
+  lr: 1.0e-5
+  weight_decay: 0.1
+  adam_w_mode: true
+  bias_correction: true
+  master_weights: true
+  master_weight_dtype: torch.float32
+  store_param_remainders: true
+  exp_avg_dtype: torch.bfloat16
+  exp_avg_sq_dtype: torch.bfloat16
+  param_group_overrides:
+    - pattern: '\.ple\.ple_embedding\.ngram_embedding\.weight$'
+      lr_mult: 5.0
+      wd_mult: 0.0
+
+lr_scheduler:
+  lr_warmup_steps: 10
+  lr_decay_steps: 200
+  lr_decay_style: cosine
+  min_lr: 1.0e-06
+
+clip_grad_norm:
+  max_norm: 1.0
+
+wandb:
+  enable: false
+  project: qwen4-35b-a3b-pretrain
+  name: qwen4_35b_a3b_fa4_ep8
+  dir: wandb
+
+rng:
+  _target_: nemo_automodel.components.training.rng.StatefulRNG
+  seed: 1234
+  ranked: true
+
+ci:
+  nemo_ci_schedule: skipped
+  cluster_tag: h100
+  recipe_owner: huiyingl
+  # 2 EP8 groups under FSDP2 (ep_size 8) = 16 GPUs => 2 nodes (8 GPUs/node).
+  nodes: 2
+  nproc_per_node: 8
+  time: "00:35:00"
+  env_vars:
+    NCCL_NET_PLUGIN: none
+    NCCL_NET: IB
+    PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
+  perf_testing:
+    schedule: nightly
+    fake_balanced_gate: true
+    warmup_steps: 20
