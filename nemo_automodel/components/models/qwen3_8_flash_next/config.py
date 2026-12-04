@@ -119,6 +119,17 @@ class Qwen3_8_FlashNextTextConfig(PretrainedConfig):
             rope_scaling = dict(rope_scaling)
         if rope_parameters is None:
             rope_parameters = dict(rope_scaling)
+        # The rotary always interleaves the three position axes and reads mrope_section.
+        if rope_parameters.get("mrope_interleaved", True) is not True:
+            raise ValueError("Qwen3.8-Flash-Next supports only mrope_interleaved: true.")
+        if "mrope_section" in rope_parameters:
+            mrope_section = list(rope_parameters["mrope_section"])
+            rotary_pairs = int(head_dim * partial_rotary_factor) // 2
+            if len(mrope_section) != 3 or sum(mrope_section) != rotary_pairs:
+                raise ValueError(
+                    f"Qwen3.8-Flash-Next mrope_section must have three entries summing to {rotary_pairs}, "
+                    f"got {mrope_section}."
+                )
 
         if layer_types is None:
             # Transformers' GatedDeltaNet reads layer_types directly during construction.

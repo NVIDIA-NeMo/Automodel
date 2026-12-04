@@ -327,6 +327,29 @@ def test_invalid_hyperconnection_count_is_rejected() -> None:
         Qwen3_8_FlashNextTextConfig(hc_count=1)
 
 
+@pytest.mark.parametrize(
+    ("rope_update", "message"),
+    [
+        ({"mrope_interleaved": False}, "mrope_interleaved"),
+        ({"mrope_section": [2, 1, 1, 0]}, "mrope_section"),
+        ({"mrope_section": [8, 8, 8]}, "mrope_section"),
+    ],
+)
+def test_unsupported_mrope_layout_is_rejected(rope_update: dict[str, bool | list[int]], message: str) -> None:
+    rope_parameters = {**_CHECKPOINT_CONFIG["text_config"]["rope_parameters"], **rope_update}
+    with pytest.raises(ValueError, match=message):
+        Qwen3_8_FlashNextTextConfig(head_dim=256, rope_parameters=rope_parameters)
+
+
+def test_released_mrope_layout_and_absent_keys_are_accepted() -> None:
+    released = Qwen3_8_FlashNextTextConfig(
+        head_dim=256, rope_parameters=_CHECKPOINT_CONFIG["text_config"]["rope_parameters"]
+    )
+    assert released.rope_parameters["mrope_section"] == [11, 11, 10]
+    assert "mrope_section" not in Qwen3_8_FlashNextTextConfig(rope_parameters={"rope_theta": 10000.0}).rope_parameters
+    Qwen3_8_FlashNextTextConfig()
+
+
 def test_qsa_attention_has_no_public_query_chunk_or_rematerialization_config() -> None:
     serialized = Qwen3_8_FlashNextTextConfig().to_dict()
 
