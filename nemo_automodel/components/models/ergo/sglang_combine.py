@@ -69,8 +69,8 @@ class DeepEPCombine:
 
 
 _HEADER_HASHES = {
-    "deep_ep/common/compiled.cuh": "3833f2556673bfacc4017bead12bcb2f1f543d3ab8731a8749361e0997859f07",
-    "deep_ep/common/ptx.cuh": "d4d156a933f852d37e52f7f44d7bc9f4ab49dcc7911c3b88a5a52757fb2fb087",
-    "deep_ep/common/exception.cuh": "489616d28c7eaf2d7a6619841fd722da5570ec91d709cb386d2a1d6f086b0e7a",
-    "deep_ep/impls/combine_utils.cuh": "1a9e35956e7f0978bd84ad6a5f571cc58ded7c763cd2e598e7b5a3262cb3d916",
+    "deep_ep/common/compiled.cuh": "3833f2556673bfacc4017bead12bcb2f1f543d3ab8731a8749361e0997859f07",  # pragma: allowlist secret
+    "deep_ep/common/ptx.cuh": "d4d156a933f852d37e52f7f44d7bc9f4ab49dcc7911c3b88a5a52757fb2fb087",  # pragma: allowlist secret
+    "deep_ep/common/exception.cuh": "489616d28c7eaf2d7a6619841fd722da5570ec91d709cb386d2a1d6f086b0e7a",  # pragma: allowlist secret
+    "deep_ep/impls/combine_utils.cuh": "1a9e35956e7f0978bd84ad6a5f571cc58ded7c763cd2e598e7b5a3262cb3d916",  # pragma: allowlist secret
 }

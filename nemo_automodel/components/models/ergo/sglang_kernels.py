@@ -26,7 +26,7 @@ import torch
 import torch.nn.functional as F
 from torch.autograd.function import FunctionCtx
 
-SGLANG_REVISION = "d87fc00dc1bcc9593d9221ca3283ce597e580fc4"
+SGLANG_REVISION = "d87fc00dc1bcc9593d9221ca3283ce597e580fc4"  # pragma: allowlist secret
 
 
 def validate_sglang_source() -> None:
@@ -244,13 +244,13 @@ def rotary(
 
 
 _SOURCE_HASHES: dict[str, str] = {
-    "srt/models/ergo.py": "a8b06a04698e26d93d6b0c8df091624af77aa9bb62cd93a3de2ac335e81c1201",
-    "srt/layers/rotary_embedding/base.py": "0d06f60df9594b9227a5cbea8fa50dcd2593cc003c686dcf4dcf9d3130cb8ce4",
-    "kernels/ops/layernorm/fused_rmsnorm.py": "508c852316bf8bc093758ae3b33d53bdf957555b3ffabd2173bc578cc48a4e4f",
-    "kernels/ops/layernorm/ergo_norm_residual.py": "3e5fdc2f6dc3bd7c7ab8da90c535e3834cbb59cd766316c09efdaf3b2c582052",
-    "kernels/ops/attention/rope.py": "b31159b6ba527971a63ef5d59e4a42edae7a60dd1e7256fcd373c136e095b74a",
-    "kernels/ops/activation/activation.py": "4cb97fde5294a5aa60fa6ddcdbfc4499789dcdc6ea4ed6fdbe6e9fa7ccf672e4",
-    "kernels/ops/gemm/bf16_fp32.py": "0d8a9bf2da243963b9ce7f3c93c264962817738a6606282f7544bbc6081cfbc7",
-    "kernels/ops/moe/ep_moe_kernels.py": "d90d4d943ee32bdcdf8e901edeb31c42810bfd71c0f35cd283278cb63aa5afce",
-    "kernels/ops/moe/moe_fused_gate.py": "5d2c85536fdeaf24f24b0944997314fb78dac07324d8268f92a0785b9b9d8c33",
+    "srt/models/ergo.py": "a8b06a04698e26d93d6b0c8df091624af77aa9bb62cd93a3de2ac335e81c1201",  # pragma: allowlist secret
+    "srt/layers/rotary_embedding/base.py": "0d06f60df9594b9227a5cbea8fa50dcd2593cc003c686dcf4dcf9d3130cb8ce4",  # pragma: allowlist secret
+    "kernels/ops/layernorm/fused_rmsnorm.py": "508c852316bf8bc093758ae3b33d53bdf957555b3ffabd2173bc578cc48a4e4f",  # pragma: allowlist secret
+    "kernels/ops/layernorm/ergo_norm_residual.py": "3e5fdc2f6dc3bd7c7ab8da90c535e3834cbb59cd766316c09efdaf3b2c582052",  # pragma: allowlist secret
+    "kernels/ops/attention/rope.py": "b31159b6ba527971a63ef5d59e4a42edae7a60dd1e7256fcd373c136e095b74a",  # pragma: allowlist secret
+    "kernels/ops/activation/activation.py": "4cb97fde5294a5aa60fa6ddcdbfc4499789dcdc6ea4ed6fdbe6e9fa7ccf672e4",  # pragma: allowlist secret
+    "kernels/ops/gemm/bf16_fp32.py": "0d8a9bf2da243963b9ce7f3c93c264962817738a6606282f7544bbc6081cfbc7",  # pragma: allowlist secret
+    "kernels/ops/moe/ep_moe_kernels.py": "d90d4d943ee32bdcdf8e901edeb31c42810bfd71c0f35cd283278cb63aa5afce",  # pragma: allowlist secret
+    "kernels/ops/moe/moe_fused_gate.py": "5d2c85536fdeaf24f24b0944997314fb78dac07324d8268f92a0785b9b9d8c33",  # pragma: allowlist secret
 }
