@@ -12,4 +12,4 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Training adapters for the native GS1 decision model."""
+"""GS1 decision reads, native training-line conversion and the Transformers compatibility patch."""

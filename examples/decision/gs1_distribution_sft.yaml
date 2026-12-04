@@ -12,10 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-recipe: nemo_automodel.recipes.decision.train_gs1.TrainGS1DecisionRecipe
+# Full fine-tuning of GS1-0.8B on target distributions: distribution NLL + brier_weight * Brier, one question per read.
+#
+#   uv run python examples/decision/prepare_gs1_data.py --input distribution-v4.5/train.jsonl \
+#       --output data/gs1/train.jsonl --max-questions 3000 --seed 42
+#   automodel examples/decision/gs1_distribution_sft.yaml --nproc-per-node 8
 
+recipe: nemo_automodel.recipes.decision.train_nemotron_decision.TrainNemotronDecisionRecipe
+
+mode: train
 seed: 42
 output_dir: runs/gs1/0.8b-distribution-sft
+init_from: null
 
 dist_env:
   backend: nccl
@@ -24,13 +32,18 @@ dist_env:
 model:
   _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_pretrained
   pretrained_model_name_or_path: bigai/GS1-0.8B
-  revision: 5c8dfd6486ac0eaabd27d3ec7637982bcd5eb3e9
-  code_revision: 5c8dfd6486ac0eaabd27d3ec7637982bcd5eb3e9
+  revision: 5c8dfd6486ac0eaabd27d3ec7637982bcd5eb3e9  # pragma: allowlist secret
+  code_revision: 5c8dfd6486ac0eaabd27d3ec7637982bcd5eb3e9  # pragma: allowlist secret
   trust_remote_code: true
   force_hf: true
   use_liger_kernel: false
   use_sdpa_patching: false
   dtype: float32
+
+reader:
+  _target_: nemo_automodel.components.models.gs1.reader.GS1ReaderConfig
+
+peft: null
 
 distributed:
   strategy: ddp
@@ -46,23 +59,33 @@ optimizer:
   lr: 1.0e-5
   weight_decay: 0.0
 
+lr_scheduler:
+  lr_decay_style: constant
+
 checkpoint:
   enabled: true
-  save_consolidated: final
+  save_consolidated: every  # stages are not final saves; each stage is a complete HF checkpoint
 
 data:
-  train: /path/to/distribution-v4.5/train.jsonl
-  max_examples: 3000
-  max_length: 16384
+  train: data/gs1/train.jsonl
+  max_tokens: 16384  # longer questions are skipped and counted (the compiler never truncates)
 
 train:
-  epochs: 1
-  local_batch_size: 1
+  global_batch_size: 8      # questions per optimizer step over all ranks (one question per forward)
+  epochs: 1.0
+  warmup_fraction: 0.0      # one warmup step reaches the full LR: constant from the first update
+  canonical_fraction: 1.0   # the GS1 compiler fixes the candidate order
   max_grad_norm: 1.0
-  log_interval: 10
+  val_every_steps: 125      # stage interval; without data.validation the last stage is selected
 
 loss:
+  _target_: nemo_automodel.components.loss.decision.DecisionLossConfig
+  mode: sft
+  label_smoothing: 0.0
   brier_weight: 1.0
+  ordinal_weight: 0.0
+  soft_label_kl_weight: 0.0    # soft labels replace the gold answer as the target
+  soft_label_gold_mask: false
 
 ci:
   nemo_ci_schedule: skipped

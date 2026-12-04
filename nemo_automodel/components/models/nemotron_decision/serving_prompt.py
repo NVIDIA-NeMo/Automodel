@@ -49,6 +49,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from nemo_automodel.components.models.common.decision_reader import DecisionRead
+
 DECISION_CONFIG_FILE = "decision.json"
 DECISION_TEMPLATE_FILE = "decision_template.jinja"
 QUESTION_TYPES = ("choice", "noul", "score")
@@ -118,12 +120,10 @@ def _read_checkpoint_file(path: str | Path, name: str, revision: str | None) -> 
 
 
 @dataclass(frozen=True)
-class PreparedQuestion:
-    """One tokenized decision prompt (without the trailing mask) and its option readout."""
+class PreparedQuestion(DecisionRead):
+    """One tokenized decision prompt (without the trailing mask) and its option readout, in prompt order."""
 
-    question_id: str
     kind: str
-    labels: tuple[str, ...]  # API option labels in prompt order
     code_token_ids: tuple[int, ...]  # single-token code of each option, same order as ``labels``
     input_ids: tuple[int, ...]  # prompt tokens; the mask token is appended by the caller
 

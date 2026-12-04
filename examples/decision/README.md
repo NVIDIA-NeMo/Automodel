@@ -6,7 +6,8 @@
 | `clef_soc_triage_heads.yaml` | `TrainClefDecisionRecipe` | CLEF frozen backbone + joint schema head, using the same eval / SFT / reward loop |
 | `clef_soc_triage_lora.yaml` | `TrainClefDecisionRecipe` | Clef 27B: LoRA + joint schema head with FSDP2, eval / SFT / RL, stage chaining with `init_from` |
 | `d1_posttrain.py` | `D1PostTraining` | Experimental frozen-backbone D1-3B answer-token rows or Omni marker-head adaptation, with a publisher-baseline gate |
-| `gs1_distribution_sft.yaml` | `TrainGS1DecisionRecipe` | Native GS1 compiler, hybrid backbone, and decision head with distribution NLL + expected Brier SFT |
+| `gs1_distribution_sft.yaml` | `TrainNemotronDecisionRecipe` | GS1 (`reader: GS1ReaderConfig`): full fine-tuning on target distributions, one question per read |
+| `prepare_gs1_data.py` | — | Convert native GS1 `request`/`targets` JSONL to single-question SystemOne records with soft labels |
 | `export_clef_release.py` | — | Merge a Clef stage (LoRA + head) into a directory with the `Cloudflare/clef` release layout |
 | `nemotron_decision_soc_triage_lora.yaml` | `TrainNemotronDecisionRecipe` | Nemotron 3.5 Decision: LoRA (or backbone) post-training on fictional SOC triage, one question per read |
 | `nemotron_decision_support_routing_lora.yaml` | `TrainNemotronDecisionRecipe` | The same recipe on a synthetic support-routing dataset in one-decision JSONL (bring your own) |
@@ -68,34 +69,44 @@ their own license terms:
 [D1-3B](https://huggingface.co/LiquidAI/d1-3B) and [D1 Omni](https://huggingface.co/LiquidAI/d1-omni-600M).
 No publisher weights are included in these examples.
 
-GS1 checkpoints expose their native `AutoModel` implementation, prompt compiler, hybrid backbone, and cross-attention
-decision head through their Hub code. The recipe loads that checkpoint through NeMo AutoModel's DDP path and samples up
-to 3,000 text-only questions from a native `request`/`targets` JSONL file. Its single-stage objective is
-`distribution_NLL + brier_weight * expected_Brier`; `brier_weight` defaults to 1.0. Image/video states and tensor,
-context, pipeline, and expert parallelism are not supported by this initial recipe.
+GS1 checkpoints ship their `AutoModel` implementation, prompt compiler, hybrid backbone, and cross-attention decision
+head as Hub code. `gs1_distribution_sft.yaml` runs them with `TrainNemotronDecisionRecipe` and
+`reader: GS1ReaderConfig`: the checkpoint's own compiler encodes each question, and its decision head scores the
+candidates. Targets, the objective, metrics, and stage selection are the shared decision components described in the
+Nemotron section below. With `loss.soft_label_kl_weight: 0` the soft labels are the target, so the loss is distribution
+NLL + `brier_weight` * Brier, with the same gradients as NLL + expected Brier. GS1 runs are full fine-tuning
+(`peft: null`) with DDP. Image/video states, option shuffling, and tensor, context, pipeline, and expert parallelism are
+not supported.
 
 The GS1 family provides [0.8B](https://huggingface.co/bigai/GS1-0.8B),
 [2B](https://huggingface.co/bigai/GS1-2B), [4B](https://huggingface.co/bigai/GS1-4B), and
 [9B](https://huggingface.co/bigai/GS1-9B) checkpoints; the example YAML pins GS1-0.8B.
 
 The checkpoint code requires Transformers 5.3 or newer and `typesafe-sdk==0.7.0`. Install the optional GS1 runtime
-dependency with `uv pip install "typesafe-sdk==0.7.0"`, then set `data.train` in
-`examples/decision/gs1_distribution_sft.yaml` to your `distribution-v4.5/train.jsonl` path and run:
+dependency with `uv pip install "typesafe-sdk==0.7.0"`, convert your native `request`/`targets` JSONL, and train:
 
 ```bash
+uv run python examples/decision/prepare_gs1_data.py --input distribution-v4.5/train.jsonl \
+    --output data/gs1/train.jsonl --max-questions 3000 --seed 42
 automodel examples/decision/gs1_distribution_sft.yaml --nproc-per-node 8
 ```
 
-Load the exported checkpoint in a fresh process after applying the Transformers compatibility adapter:
+`prepare_gs1_data.py` keeps text-only questions with 2-255 candidates and writes each one as a record: its target
+distribution becomes `soft_labels`, and its most probable candidate becomes the `answers` entry that metrics score.
+`--max-questions` keeps a seeded reservoir sample. Convert a held-out file the same way and set `data.validation` to
+select stages by validation accuracy; without one, the last stage is published. The published weights are a complete
+Hugging Face checkpoint under `model/consolidated` of the stage (`runs/gs1/0.8b-distribution-sft/LOWEST_VAL`, or
+`LATEST` without a validation split). Use the tokenizer of the pinned base revision with it, and apply the Transformers
+compatibility patch before loading it in a fresh process:
 
 ```python
-from nemo_automodel.components.models.gs1.training import ensure_gs1_transformers_compat
+from nemo_automodel.components.models.gs1.compat import ensure_gs1_transformers_compat
 
 ensure_gs1_transformers_compat()
 
 from transformers import AutoModel
 
-model = AutoModel.from_pretrained("runs/gs1/0.8b-distribution-sft/final", trust_remote_code=True)
+model = AutoModel.from_pretrained("runs/gs1/0.8b-distribution-sft/LATEST/model/consolidated", trust_remote_code=True)
 ```
 
 CLEF uses complete optimizer windows and drops an incomplete final window. Its global batch size must be positive,
