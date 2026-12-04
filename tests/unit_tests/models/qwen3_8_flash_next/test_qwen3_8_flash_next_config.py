@@ -334,29 +334,36 @@ def test_qsa_attention_has_no_public_query_chunk_or_rematerialization_config() -
     assert "qsa_attention_activation_recompute" not in serialized
 
 
-def test_legacy_qwen4_exp_checkpoint_config_resolves_via_autoconfig(tmp_path) -> None:
-    """Immutable pre-rename checkpoint dumps must resolve to the renamed classes."""
-    import json
-
-    from transformers import AutoConfig
-
-    from nemo_automodel._transformers.registry import MODEL_ARCH_MAPPING
-    from nemo_automodel.components.models.qwen3_8_flash_next.config import Qwen3_8_FlashNextLegacyConfig
+@pytest.mark.parametrize(
+    ("model_type", "architecture", "config_cls_name"),
+    [
+        # Immutable pre-rename checkpoint dumps.
+        ("qwen4_exp", "Qwen4ExpForConditionalGeneration", "Qwen3_8_FlashNextLegacyConfig"),
+        # Qwen4 MoE checkpoints (Qwen4-35B-A3B).
+        ("qwen4_moe", "Qwen4MoeForConditionalGeneration", "Qwen4MoeConfig"),
+    ],
+)
+def test_aliased_checkpoint_config_resolves_via_autoconfig(tmp_path, model_type, architecture, config_cls_name) -> None:
+    """Checkpoints stored under other identifiers must resolve to the Qwen3.8-Flash-Next classes."""
+    from nemo_automodel.components.models.qwen3_8_flash_next import config as config_module
 
     checkpoint_config = {
-        "model_type": "qwen4_exp",
-        "architectures": ["Qwen4ExpForConditionalGeneration"],
-        "text_config": {"model_type": "qwen4_exp_text", "hidden_size": 8},
+        "model_type": model_type,
+        "architectures": [architecture],
+        "text_config": {"model_type": f"{model_type}_text", "hidden_size": 8},
+        "vision_config": {"model_type": f"{model_type}_vision", "out_hidden_size": 8},
     }
     (tmp_path / "config.json").write_text(json.dumps(checkpoint_config))
 
-    from nemo_automodel.components.models.qwen3_8_flash_next.config import Qwen3_8_FlashNextTextConfig
-
     resolved = AutoConfig.from_pretrained(tmp_path)
-    assert isinstance(resolved, Qwen3_8_FlashNextLegacyConfig)
+    assert type(resolved) is getattr(config_module, config_cls_name)
     assert isinstance(resolved.text_config, Qwen3_8_FlashNextTextConfig)
     assert resolved.text_config.hidden_size == 8
-    assert resolved.model_type == "qwen4_exp"
-    assert resolved.architectures == ["Qwen4ExpForConditionalGeneration"]
-    module_path, class_name = MODEL_ARCH_MAPPING["Qwen4ExpForConditionalGeneration"]
-    assert class_name == "Qwen3_8_FlashNextForConditionalGeneration"
+    assert isinstance(resolved.vision_config, Qwen3_8_FlashNextVisionConfig)
+    assert resolved.vision_config.out_hidden_size == 8
+    assert resolved.model_type == model_type
+    assert resolved.architectures == [architecture]
+    assert MODEL_ARCH_MAPPING[architecture] == (
+        "nemo_automodel.components.models.qwen3_8_flash_next.model",
+        "Qwen3_8_FlashNextForConditionalGeneration",
+    )

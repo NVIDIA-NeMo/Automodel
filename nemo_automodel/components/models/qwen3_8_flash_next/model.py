@@ -22,6 +22,13 @@ the decoder layers into stages that exchange the flattened HyperConnection state
 ``lm_head``. Tensor parallelism remains unsupported. Context parallelism uses a
 model-owned contiguous sequence shard for QSA, GDN, and PLE, and composes with
 sequence packing; it has not been validated together with pipeline parallelism.
+
+Image inputs are supported for padded ``[batch, sequence]`` batches when the
+configuration is not ``language_model_only``: the vision tower's merged features
+replace the image placeholder embeddings, the QSA rotary positions become the
+three-axis text/image positions, and PLE still hashes the raw token IDs. Video
+inputs, and image inputs combined with context parallelism, pipeline
+parallelism, or packed sequences, are rejected.
 """
 
 from __future__ import annotations
@@ -42,6 +49,7 @@ from nemo_automodel.components.distributed.context_parallel.sharder import (
     ContextParallelSharder,
     contiguous_local_indices,
 )
+from nemo_automodel.components.distributed.pipelining.media import next_vlm_media_chunk
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
 from nemo_automodel.components.models.common.lm_head import LMHead, slice_logits_to_keep
@@ -67,13 +75,30 @@ from .cp import (
     shard_batch_for_qwen3_8_flash_next_cp,
 )
 from .engram import (
-    QWEN3_8_FLASH_NEXT_NGRAM_PADDED_ROWS,
     Qwen3_8_FlashNextEngramTableConfig,
     Qwen3_8_FlashNextNGramEmbedding,
     Qwen3_8_FlashNextPLELayer,
+    qwen3_8_flash_next_ngram_layout,
 )
 from .layers import Qwen3_8_FlashNextDecoderLayer, Qwen3_8_FlashNextHyperConnection
 from .state_dict_adapter import Qwen3_8_FlashNextStateDictAdapter
+from .vision import Qwen3_8_FlashNextVisionModel, qwen3_8_flash_next_image_position_ids
+
+# Batch keys that describe packed documents in one physical row.
+_PACKED_SEQUENCE_KEYS = (
+    "cu_seqlens",
+    "cu_seqlens_q",
+    "cu_seqlens_kv",
+    "cu_seqlens_padded",
+    "seq_lens",
+    "seq_lens_padded",
+    "packed_seq_ids",
+    "_packed_seq_ids",
+    "indices",
+    "max_seqlen",
+    "max_seqlen_q",
+    "max_seqlen_kv",
+)
 
 
 @dataclass
@@ -110,7 +135,8 @@ class Qwen3_8_FlashNextTextModelBackend(nn.Module):
             group rather than the world. Only the MoE parallelizer binds it,
             so PLE layers require ``ep_size > 1``.
         engram_table_config: Optional tiny-table override for unit tests. The
-            released checkpoint uses ``[320001536, 160]`` globally.
+            table shape otherwise follows the configuration: ``[320001536, 160]``
+            for Qwen3.8-Flash-Next and ``[160003584, 128]`` for Qwen4-35B-A3B.
 
     Tensor layout:
         Token embeddings start as ``[batch, sequence, hidden_size]``. Decoder
@@ -188,8 +214,11 @@ class Qwen3_8_FlashNextTextModelBackend(nn.Module):
                         "ple_embed_dim must divide evenly over all n-gram heads; "
                         f"got {config.ple_embed_dim} and {ngram_heads} heads"
                     )
+                head_vocab_sizes, head_offsets, padded_rows = qwen3_8_flash_next_ngram_layout(
+                    config.ngram_vocab_size_base, ngram_heads, config.make_ngram_vocab_size_divisible_by
+                )
                 table_config = engram_table_config or Qwen3_8_FlashNextEngramTableConfig(
-                    num_embeddings=QWEN3_8_FLASH_NEXT_NGRAM_PADDED_ROWS,
+                    num_embeddings=padded_rows,
                     embedding_dim=config.ple_embed_dim // ngram_heads,
                     initializer_range=config.initializer_range,
                 )
@@ -197,7 +226,7 @@ class Qwen3_8_FlashNextTextModelBackend(nn.Module):
                 if engram_process_group is None and not distributed and engram_table_config is None:
                     raise RuntimeError(
                         "The released Qwen3.8-Flash-Next PLE table must be constructed after "
-                        "torch.distributed initialization so its 320M rows are owner-sharded. "
+                        "torch.distributed initialization so its rows are owner-sharded. "
                         "Pass an explicit tiny engram_table_config only for a single-rank test."
                     )
                 table = table_config.build(
@@ -212,6 +241,8 @@ class Qwen3_8_FlashNextTextModelBackend(nn.Module):
                     ngram_size=config.ngram_size,
                     heads_per_ngram=config.heads_per_ngram,
                     eos_token_id=config.eos_token_id,
+                    ngram_heads_vocab_sizes=head_vocab_sizes,
+                    ngram_heads_offsets=head_offsets,
                 )
                 ple = Qwen3_8_FlashNextPLELayer(
                     ple_embedding,
@@ -319,21 +350,9 @@ class Qwen3_8_FlashNextTextModelBackend(nn.Module):
                 "Qwen3.8-Flash-Next context parallelism is enabled, but the model-owned contiguous batch context is missing"
             )
         if _qwen3_8_flash_next_cp_context is not None:
-            packed_keys = (
-                "cu_seqlens",
-                "cu_seqlens_q",
-                "cu_seqlens_kv",
-                "cu_seqlens_padded",
-                "seq_lens",
-                "seq_lens_padded",
-                "packed_seq_ids",
-                "_packed_seq_ids",
-                "indices",
-                "max_seqlen",
-                "max_seqlen_q",
-                "max_seqlen_kv",
-            )
-            if attn_kwargs.get("qkv_format") == "thd" or any(attn_kwargs.get(key) is not None for key in packed_keys):
+            if attn_kwargs.get("qkv_format") == "thd" or any(
+                attn_kwargs.get(key) is not None for key in _PACKED_SEQUENCE_KEYS
+            ):
                 raise NotImplementedError(
                     "Qwen3.8-Flash-Next packed context parallelism requires document boundaries to be normalized "
                     "into the model-owned CP context by its batch sharder"
@@ -438,7 +457,11 @@ class Qwen3_8_FlashNextTextModelBackend(nn.Module):
 
 
 class Qwen3_8_FlashNextModel(nn.Module):
-    """Language-only Qwen3.8-Flash-Next decoder wrapper."""
+    """Qwen3.8-Flash-Next decoder with its optional vision tower.
+
+    ``visual`` is ``None`` when ``config.language_model_only`` is set; such a
+    model accepts text only.
+    """
 
     def __init__(
         self,
@@ -452,6 +475,11 @@ class Qwen3_8_FlashNextModel(nn.Module):
     ) -> None:
         super().__init__()
         self.config = config
+        self.visual = (
+            None
+            if config.language_model_only
+            else Qwen3_8_FlashNextVisionModel(config.vision_config).to(_resolve_model_dtype(config.text_config))
+        )
         self.language_model = Qwen3_8_FlashNextTextModelBackend(
             config.text_config,
             backend,
@@ -461,6 +489,44 @@ class Qwen3_8_FlashNextModel(nn.Module):
             engram_table_config=engram_table_config,
         )
 
+    def embed_image_text(
+        self,
+        input_ids: torch.Tensor,
+        pixel_values: torch.Tensor,
+        image_grid_thw: torch.Tensor,
+    ) -> torch.Tensor:
+        """Embed token IDs and write the image features over the image placeholders.
+
+        Args:
+            input_ids: Raw token IDs of shape ``[batch, sequence]``. Every image
+                occupies a run of ``config.image_token_id`` placeholders.
+            pixel_values: Flattened image patches of shape ``[patches,
+                in_channels * temporal_patch_size * patch_size * patch_size]``,
+                concatenated over all images in order of appearance.
+            image_grid_thw: Integer tensor ``[images, 3]`` with each image's
+                unmerged (frames, height, width) patch counts.
+
+        Returns:
+            Embeddings of shape ``[batch, sequence, hidden_size]``. Placeholder
+            positions hold the merged image features in row-major placeholder
+            order; every other position holds its token embedding.
+
+        Raises:
+            ValueError: If the number of placeholders differs from the number of
+                merged image features.
+        """
+        inputs_embeds = self.language_model.embed_tokens(input_ids)
+        image_embeds = self.visual(pixel_values.type(self.visual.dtype), grid_thw=image_grid_thw).pooler_output
+        image_embeds = image_embeds.to(device=inputs_embeds.device, dtype=inputs_embeds.dtype)
+        image_mask = input_ids == self.config.image_token_id
+        placeholders = int(image_mask.sum())
+        if placeholders != image_embeds.shape[0]:
+            raise ValueError(
+                f"input_ids hold {placeholders} image placeholder tokens but the images produce "
+                f"{image_embeds.shape[0]} features"
+            )
+        return inputs_embeds.masked_scatter(image_mask.unsqueeze(-1), image_embeds)
+
     def forward(
         self,
         input_ids: torch.Tensor | None = None,
@@ -468,24 +534,38 @@ class Qwen3_8_FlashNextModel(nn.Module):
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
         inputs_embeds: torch.Tensor | None = None,
+        pixel_values: torch.Tensor | None = None,
+        image_grid_thw: torch.Tensor | None = None,
+        mm_token_type_ids: torch.Tensor | None = None,
         past_key_values: Cache | None = None,
         output_hidden_states: bool | None = None,
         _qwen3_8_flash_next_cp_context: Qwen3_8_FlashNextCPContext | None = None,
         **kwargs: Any,
     ) -> BaseModelOutputWithPast:
-        """Run the language-only Qwen3.8-Flash-Next decoder.
+        """Run the Qwen3.8-Flash-Next decoder on text or image-text input.
 
         Args:
             input_ids: Raw IDs of shape ``[batch, sequence]``; required on the
-                stage that holds the PLE layer.
+                stage that holds the PLE layer and for image input. PLE hashes
+                them unchanged, image placeholders included.
             attention_mask: Optional token-validity mask of shape
                 ``[batch, sequence]`` or backend-specific attention mask.
             position_ids: Optional positions of shape ``[batch, sequence]`` or
-                ``[axes, batch, sequence]``.
+                ``[axes, batch, sequence]``. When omitted with image input they
+                are the three-axis text/image positions ``[3, batch, sequence]``.
             inputs_embeds: Optional embeddings of shape
                 ``[batch, sequence, hidden_size]``, or the incoming HC state
                 ``[batch, sequence, hc_count * hidden_size]`` on a non-first
-                pipeline stage.
+                pipeline stage. Not accepted together with ``pixel_values``.
+            pixel_values: Optional flattened image patches of shape ``[patches,
+                in_channels * temporal_patch_size * patch_size * patch_size]``.
+            image_grid_thw: Integer tensor ``[images, 3]`` with each image's
+                unmerged (frames, height, width) patch counts; required with
+                ``pixel_values``.
+            mm_token_type_ids: Optional integer tensor ``[batch, sequence]``, 0
+                for text and 1 for image placeholders. It is read only with
+                ``pixel_values``; when omitted there, it is derived from the
+                image placeholder IDs.
             past_key_values: Cache state; unsupported for training.
             output_hidden_states: Capture decoder HC states.
             _qwen3_8_flash_next_cp_context: Internal contiguous CP metadata with replicated
@@ -498,6 +578,26 @@ class Qwen3_8_FlashNextModel(nn.Module):
             ``[batch, sequence, hc_count * hidden_size]`` on a non-final
             pipeline stage.
         """
+        if pixel_values is not None:
+            if self.visual is None:
+                raise ValueError(
+                    "This Qwen3.8-Flash-Next model was built with language_model_only=True and has no vision "
+                    "tower; build it with language_model_only=False to pass pixel_values"
+                )
+            if input_ids is None or inputs_embeds is not None or image_grid_thw is None:
+                raise ValueError(
+                    "Qwen3.8-Flash-Next image input requires input_ids and image_grid_thw, and no inputs_embeds"
+                )
+            inputs_embeds = self.embed_image_text(input_ids, pixel_values, image_grid_thw)
+            if position_ids is None:
+                if mm_token_type_ids is None:
+                    mm_token_type_ids = (input_ids == self.config.image_token_id).long()
+                position_ids = qwen3_8_flash_next_image_position_ids(
+                    mm_token_type_ids,
+                    image_grid_thw,
+                    attention_mask,
+                    spatial_merge_size=self.config.vision_config.spatial_merge_size,
+                )
         return self.language_model(
             input_ids=input_ids,
             inputs_embeds=inputs_embeds,
@@ -511,10 +611,20 @@ class Qwen3_8_FlashNextModel(nn.Module):
 
 
 class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
-    """Trainable language-only Qwen3.8-Flash-Next causal-LM wrapper."""
+    """Trainable Qwen3.8-Flash-Next causal-LM wrapper for text and image-text input.
+
+    ``config.language_model_only`` builds the decoder alone; otherwise
+    ``model.visual`` holds the vision tower and padded image-text batches are
+    accepted (no video, and no images under CP, PP, or sequence packing).
+    """
 
     tie_word_embeddings_support: TieSupport = TieSupport.UNTIED_ONLY
     _keep_in_fp32_modules_strict = ["_fp32_params"]
+    # Rotary frequency buffers of the language model and the vision tower.
+    # ``cast_frozen_modules_to_compute_dtype`` skips buffers whose names match,
+    # so a frozen tower (or a fully frozen model) keeps the exact FP32 values
+    # instead of their BF16 rounding.
+    _keep_in_fp32_modules = ["rotary_emb", "rotary_pos_emb"]
     _owns_cp_attention = True
     # Packed (THD) training and packed CP are owned by the model's
     # route-indexed QSA path for the listed CUDA backends.
@@ -556,7 +666,6 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
     ) -> Qwen3_8_FlashNextForConditionalGeneration:
         """Construct architecture from a local/HF config before checkpoint load."""
         config = Qwen3_8_FlashNextConfig.from_pretrained(pretrained_model_name_or_path)
-        config.language_model_only = True
         model = cls.from_config(config, *model_args, **kwargs)
         restore_pretrained_generation_config(model, pretrained_model_name_or_path)
         return model
@@ -573,11 +682,6 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
         moe_overrides: dict[str, Any] | None = None,
     ) -> None:
         reject_unsupported_tie_word_embeddings(type(self), config)
-        if not config.language_model_only:
-            raise NotImplementedError(
-                "Qwen3.8-Flash-Next AutoModel support is currently language-only; set "
-                "config.language_model_only=True. Vision and video training have not been validated."
-            )
         super().__init__()
         self.config = config
         self.backend = _qwen3_8_flash_next_backend(backend)
@@ -756,8 +860,15 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
             Mapping containing one unresolved ``cp_sharder``. Once invoked it
             returns local contiguous token tensors of shape ``[batch,
             padded_global_sequence / cp_size, ...]``.
+
+        Raises:
+            NotImplementedError: If the batch carries image or video input.
         """
-        del batch, num_chunks
+        if any(batch.get(key) is not None for key in ("pixel_values", "pixel_values_videos")):
+            raise NotImplementedError(
+                "Qwen3.8-Flash-Next image and video inputs are not supported with context parallelism; use cp_size=1"
+            )
+        del num_chunks
         return {
             "cp_sharder": ContextParallelSharder(
                 shard_batch=partial(
@@ -779,10 +890,16 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
         use_cache: bool | None = None,
         logits_to_keep: int | torch.Tensor = 0,
         output_hidden_states: bool | None = None,
+        pixel_values: torch.Tensor | None = None,
+        image_grid_thw: torch.Tensor | None = None,
+        mm_token_type_ids: torch.Tensor | None = None,
+        n_images_per_sample: torch.Tensor | None = None,
+        pixel_values_videos: torch.Tensor | None = None,
+        video_grid_thw: torch.Tensor | None = None,
         _qwen3_8_flash_next_cp_context: Qwen3_8_FlashNextCPContext | None = None,
         **kwargs: Any,
     ) -> Qwen3_8_FlashNextCausalLMOutput:
-        """Run language-only generation and project final HC-mixed states.
+        """Run the decoder on text or image-text input and project final HC-mixed states.
 
         Args:
             input_ids: Raw tokenizer IDs of shape ``[batch, sequence]``. On a
@@ -808,6 +925,18 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
                 ``config.output_hidden_states=True`` returns only the final
                 state for fused linear cross entropy without retaining every
                 decoder activation.
+            pixel_values: Optional flattened image patches of shape ``[patches,
+                in_channels * temporal_patch_size * patch_size * patch_size]``
+                for the image placeholders of a padded ``[batch, sequence]``
+                batch.
+            image_grid_thw: Integer tensor ``[images, 3]`` with each image's
+                unmerged (frames, height, width) patch counts.
+            mm_token_type_ids: Optional integer tensor ``[batch, sequence]``, 0
+                for text and 1 for image placeholders.
+            n_images_per_sample: Per-row image counts ``[batch]`` from the VLM
+                collator. Accepted for recipe compatibility and unused.
+            pixel_values_videos: Video patches; unsupported.
+            video_grid_thw: Video patch grids; unsupported.
             _qwen3_8_flash_next_cp_context: Internal contiguous CP metadata with replicated
                 raw-ID/padding tensors of shape ``[batch, global_sequence]``.
             **kwargs: Text-attention backend metadata.
@@ -816,10 +945,41 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
             Causal-LM output with logits ``[batch, kept_sequence, vocab_size]``.
             A pipeline stage without ``lm_head`` returns its outgoing state in
             the ``logits`` field: ``[batch, sequence, hc_count * hidden_size]``.
+
+        Raises:
+            NotImplementedError: For video input, and for image input combined
+                with context parallelism, pipeline parallelism, or packed
+                sequences.
         """
-        del labels
+        del labels, n_images_per_sample
         if use_cache:
             raise NotImplementedError("Qwen3.8-Flash-Next training does not support caches")
+        if pixel_values_videos is not None or video_grid_thw is not None:
+            raise NotImplementedError("Qwen3.8-Flash-Next video inputs are not supported; only images are implemented")
+        if pixel_values is None:
+            # The VLM recipe stages media on a pipeline stage instead of passing it.
+            staged_media = next_vlm_media_chunk(self)
+            if staged_media is not None and (
+                staged_media.pixel_values is not None or staged_media.pixel_values_videos is not None
+            ):
+                raise NotImplementedError(
+                    "Qwen3.8-Flash-Next image and video inputs are not supported with pipeline parallelism; "
+                    "use pp_size=1"
+                )
+        else:
+            if self._cp_enabled or _qwen3_8_flash_next_cp_context is not None:
+                raise NotImplementedError(
+                    "Qwen3.8-Flash-Next image inputs are not supported with context parallelism; use cp_size=1"
+                )
+            if self.lm_head is None or self.model.language_model.embed_tokens is None:
+                raise NotImplementedError(
+                    "Qwen3.8-Flash-Next image inputs are not supported with pipeline parallelism; use pp_size=1"
+                )
+            if kwargs.get("qkv_format") == "thd" or any(kwargs.get(key) is not None for key in _PACKED_SEQUENCE_KEYS):
+                raise NotImplementedError(
+                    "Qwen3.8-Flash-Next image inputs are not supported with packed sequences; "
+                    "use padded [batch, sequence] batches"
+                )
         # A non-first pipeline stage receives the previous stage's floating-point
         # HC state in the input_ids slot.
         if input_ids is not None and input_ids.is_floating_point():
@@ -836,6 +996,9 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
             attention_mask=attention_mask,
             position_ids=position_ids,
             inputs_embeds=inputs_embeds,
+            pixel_values=pixel_values,
+            image_grid_thw=image_grid_thw,
+            mm_token_type_ids=mm_token_type_ids,
             past_key_values=past_key_values,
             output_hidden_states=capture_all_hidden_states,
             _qwen3_8_flash_next_cp_context=_qwen3_8_flash_next_cp_context,
@@ -869,6 +1032,8 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
             buffer_device = (
                 torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
             )
+        if self.model.visual is not None:
+            self.model.visual.reset_parameters()
         self.model.language_model.init_weights(buffer_device)
         if self.lm_head is not None:
             std = self.config.text_config.hidden_size**-0.5

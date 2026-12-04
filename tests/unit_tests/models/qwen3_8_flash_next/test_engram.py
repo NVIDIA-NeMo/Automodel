@@ -38,11 +38,50 @@ from nemo_automodel.components.models.qwen3_8_flash_next.engram import (
     Qwen3_8_FlashNextNGramEmbedding,
     Qwen3_8_FlashNextOwnerShardedEmbedding,
     Qwen3_8_FlashNextPLELayer,
+    qwen3_8_flash_next_ngram_layout,
 )
 
 # Over the default 5s budget on purpose: this module spawns worker processes; every child re-imports torch from scratch.
 # Shrink the work or the process count before raising this further.
 pytestmark = [pytest.mark.timeout(70), pytest.mark.cpu_only]
+
+# ``ngram_heads_vocab_sizes`` and ``ngram_heads_offsets`` of Qwen4-35B-A3B (``ngram_vocab_size_base`` 10,000,000).
+QWEN4_35B_A3B_NGRAM_HEAD_VOCAB_SIZES = (
+    10000019,
+    10000079,
+    10000103,
+    10000121,
+    10000139,
+    10000141,
+    10000169,
+    10000189,
+    10000223,
+    10000229,
+    10000247,
+    10000253,
+    10000261,
+    10000271,
+    10000303,
+    10000339,
+)
+QWEN4_35B_A3B_NGRAM_HEAD_OFFSETS = (
+    0,
+    10000019,
+    20000098,
+    30000201,
+    40000322,
+    50000461,
+    60000602,
+    70000771,
+    80000960,
+    90001183,
+    100001412,
+    110001659,
+    120001912,
+    130002173,
+    140002444,
+    150002747,
+)
 
 
 class _RowIdLookup(nn.Module):
@@ -224,6 +263,45 @@ def test_checkpoint_hash_fixture_uses_raw_ids_and_resets_after_eos() -> None:
     assert tuple(embedding.layer_multipliers.tolist()) == QWEN3_8_FLASH_NEXT_LAYER_MULTIPLIERS
     assert tuple(embedding.ngram_heads_vocab_sizes.tolist()) == QWEN3_8_FLASH_NEXT_NGRAM_HEAD_VOCAB_SIZES
     assert tuple(embedding.ngram_heads_offsets.tolist()) == QWEN3_8_FLASH_NEXT_NGRAM_HEAD_OFFSETS
+
+
+@pytest.mark.parametrize(
+    ("vocab_size_base", "divisible_by", "head_vocab_sizes", "head_offsets", "padded_rows"),
+    [
+        # ``ngram_heads_vocab_sizes`` / ``ngram_heads_offsets`` buffers and summed shard rows of the
+        # Qwen3.8-Flash-Next checkpoint.
+        (
+            20_000_000,
+            128,
+            QWEN3_8_FLASH_NEXT_NGRAM_HEAD_VOCAB_SIZES,
+            QWEN3_8_FLASH_NEXT_NGRAM_HEAD_OFFSETS,
+            320001536,
+        ),
+        # The same buffers and padded row count for Qwen4-35B-A3B.
+        (10_000_000, 512, QWEN4_35B_A3B_NGRAM_HEAD_VOCAB_SIZES, QWEN4_35B_A3B_NGRAM_HEAD_OFFSETS, 160003584),
+    ],
+)
+def test_ngram_layout_matches_checkpoint_buffers(
+    vocab_size_base: int,
+    divisible_by: int,
+    head_vocab_sizes: tuple[int, ...],
+    head_offsets: tuple[int, ...],
+    padded_rows: int,
+) -> None:
+    assert qwen3_8_flash_next_ngram_layout(vocab_size_base, 16, divisible_by) == (
+        head_vocab_sizes,
+        head_offsets,
+        padded_rows,
+    )
+
+
+def test_ngram_layout_packs_heads_back_to_back_and_pads_rows() -> None:
+    # Primes at or above 8 are 11, 13, 17; their sum 41 pads to 48.
+    assert qwen3_8_flash_next_ngram_layout(8, 3, 16) == ((11, 13, 17), (0, 11, 24), 48)
+    # A prime base is itself the first modulus, and an exact multiple is not padded further.
+    assert qwen3_8_flash_next_ngram_layout(11, 2, 24) == ((11, 13), (0, 11), 24)
+    with pytest.raises(ValueError, match="n-gram table layout"):
+        qwen3_8_flash_next_ngram_layout(10_000_000, 16, 0)
 
 
 def test_tiny_hash_fixture_proves_packed_head_offsets() -> None:

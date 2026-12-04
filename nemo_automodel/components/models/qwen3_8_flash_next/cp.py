@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import torch
@@ -53,6 +53,11 @@ class Qwen3_8_FlashNextCPContext:
             ``[num_docs + 1]`` for a THD batch of one row. The final boundary
             may be smaller than the padded global length; the remaining tail
             is CP padding that belongs to no document.
+        global_cu_seqlens_cpu: CPU copy of ``global_cu_seqlens`` with shape
+            ``[num_docs + 1]``, derived once when the context is built. The
+            GatedDeltaNet and QSA layers plan their segments and routes on
+            the host from it, so they do not read the device tensor in every
+            layer call.
     """
 
     group: dist.ProcessGroup | None
@@ -63,6 +68,7 @@ class Qwen3_8_FlashNextCPContext:
     local_sequence_start: int
     local_sequence_length: int
     global_cu_seqlens: torch.Tensor | None = None
+    global_cu_seqlens_cpu: torch.Tensor | None = field(init=False, default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         """Validate the replicated metadata and contiguous rank mapping."""
@@ -121,6 +127,7 @@ class Qwen3_8_FlashNextCPContext:
                     "Qwen3.8-Flash-Next CP global_cu_seqlens must start at 0, be strictly increasing, and end at or "
                     f"before the padded global length {expected_global_length}; got last={int(boundaries[-1])}"
                 )
+            object.__setattr__(self, "global_cu_seqlens_cpu", boundaries.detach().cpu())
 
     @property
     def global_sequence_length(self) -> int:

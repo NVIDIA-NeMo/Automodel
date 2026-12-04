@@ -400,3 +400,18 @@ class Qwen3_8_FlashNextLegacyConfig(Qwen3_8_FlashNextConfig):
     def __init__(self, **kwargs: Any) -> None:
         """Pass through so transformers keeps the parent's sub-config conversion."""
         super().__init__(**kwargs)
+
+
+class Qwen4MoeConfig(Qwen3_8_FlashNextConfig):
+    """Config for Qwen4 MoE checkpoints such as Qwen4-35B-A3B.
+
+    They store ``model_type: qwen4_moe`` and architecture
+    ``Qwen4MoeForConditionalGeneration``. The architecture family and the
+    implementation are those of Qwen3.8-Flash-Next; only configured sizes differ.
+    """
+
+    model_type = "qwen4_moe"
+
+    # ``PreTrainedConfig.__init_subclass__`` generates a constructor for a subclass
+    # that defines none, and the generated one skips the parent's sub-config conversion.
+    __init__ = Qwen3_8_FlashNextConfig.__init__
