@@ -2292,6 +2292,7 @@ def get_flops_formula_for_hf_config(config: Any) -> Callable | None:
         "Qwen3_8_FlashNextTextConfig": qwen3_8_flash_next_flops,
         "Qwen3_8_FlashNextLegacyConfig": qwen3_8_flash_next_flops,
         "Qwen3_8_FlashNextLegacyTextConfig": qwen3_8_flash_next_flops,
+        "Qwen4MoeConfig": qwen3_8_flash_next_flops,
         "Qwen3VLMoeConfig": qwen3_flops,  # Qwen3 VL 235B text backbone
         "Qwen3VLMoeTextConfig": qwen3_flops,
         "Qwen3VLConfig": qwen3_flops,

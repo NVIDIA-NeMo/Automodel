@@ -131,7 +131,6 @@ dataset:
 packed_sequence:
   packed_sequence_size: 131072
   packing_strategy: thd
-  pad_to_multiple_of: 64
   max_packs: 100  # max_steps * global_batch_size, without tokenizing the whole mixture up front
   num_proc: 1
 
