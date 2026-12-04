@@ -16,6 +16,7 @@ import logging
 import os
 import sys
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
@@ -638,6 +639,7 @@ def test_recipe_timing_and_global_sample_helpers_use_distributed_reductions(monk
     recipe = object.__new__(TrainDiffusionRecipe)
     recipe.device = torch.device("cpu")
     recipe._sync_device = MagicMock()
+    recipe._get_dp_group_size = MagicMock(return_value=2)
     recipe._get_dp_group = MagicMock(return_value="dp-group")
     all_reduce_calls = []
 
@@ -661,6 +663,41 @@ def test_recipe_timing_and_global_sample_helpers_use_distributed_reductions(monk
     assert global_samples == 23
     assert all_reduce_calls[0] == (diffusion_train.dist.ReduceOp.MAX, None)
     assert all_reduce_calls[1] == (diffusion_train.dist.ReduceOp.SUM, "dp-group")
+
+
+def _distributed_sample_count_worker(rank: int, rendezvous: str) -> None:
+    os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
+    torch.distributed.init_process_group(
+        "gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30)
+    )
+    try:
+        recipe = object.__new__(TrainDiffusionRecipe)
+        # CP ranks share the same three samples; distinct DP ranks can hold unequal batches.
+        for dp_size, cp_size, local_samples, expected in ((1, 2, 3, 3), (2, 1, 3 - rank, 5)):
+            mesh = _build_diffusion_mesh_context(
+                fsdp_cfg={"dp_size": dp_size, "cp_size": cp_size},
+                ddp_cfg=None,
+                world_size=2,
+                dtype=torch.float32,
+                lora_enabled=False,
+            )
+            recipe.device_mesh = mesh.device_mesh
+            observed = recipe._count_global_samples(local_samples)
+            assert observed == expected, f"DP={dp_size}, CP={cp_size}: counted {observed}, expected {expected}"
+        recipe.device_mesh = None
+        observed = recipe._count_global_samples(3 - rank)
+        assert observed == 5, f"meshless DP: counted {observed}, expected 5"
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+@pytest.mark.runtime_budget(30, hard_timeout=60, reason="Launch two CPU ranks and count samples on CP and DP meshes")
+@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="requires Gloo")
+def test_global_samples_count_each_data_parallel_batch_once(tmp_path: Path) -> None:
+    assert object.__new__(TrainDiffusionRecipe)._count_global_samples(3) == 3
+    torch.multiprocessing.spawn(
+        _distributed_sample_count_worker, args=(f"file://{tmp_path / 'rendezvous'}",), nprocs=2, join=True
+    )
 
 
 def test_recipe_cuda_helpers_can_be_exercised_without_cuda_runtime(monkeypatch):

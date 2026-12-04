@@ -1356,7 +1356,9 @@ class TrainDiffusionRecipe(BaseRecipe):
     def _count_global_samples(self, local_samples: int) -> int:
         """Count samples processed across the data-parallel group."""
         global_samples = int(local_samples)
-        if dist.is_initialized():
+        # A singleton DP mesh returns None for its process group; reducing over
+        # None would sum the same batch across all ranks in WORLD.
+        if self._get_dp_group_size() > 1:
             sample_count = torch.tensor(global_samples, device=self._get_collective_device(), dtype=torch.long)
             dist.all_reduce(sample_count, op=dist.ReduceOp.SUM, group=self._get_dp_group())
             global_samples = int(sample_count.item())
