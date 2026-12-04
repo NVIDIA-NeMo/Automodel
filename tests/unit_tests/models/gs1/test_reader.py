@@ -219,6 +219,23 @@ def test_prepare_requires_typesafe_sdk_and_patches_transformers(monkeypatch):
     assert patched == [True]
 
 
+def test_causal_conv1d_compat_passes_the_input_positionally(monkeypatch) -> None:
+    """The causal-conv1d kernel calls its input ``x``, and Transformers' fallback calls it ``hidden_states``."""
+    ensure_gs1_transformers_compat()
+    from transformers.models.qwen3_5 import modeling_qwen3_5
+
+    calls = []
+
+    def kernel(x, weight, bias=None, seq_idx=None, initial_states=None, activation=None):
+        calls.append((x, weight, bias, activation))
+        return x
+
+    monkeypatch.setattr(modeling_qwen3_5, "causal_conv1d_fn", kernel)
+    x, weight = torch.randn(1, 4, 5), torch.randn(4, 3)
+    assert modeling_qwen3_5.Qwen3_5GatedDeltaNet.causal_conv1d_fn(x=x, weight=weight, bias=None, activation="silu") is x
+    assert len(calls) == 1 and calls[0][0] is x and calls[0][1] is weight and calls[0][2:] == (None, "silu")
+
+
 def test_transformers_cache_compatibility() -> None:
     ensure_gs1_transformers_compat()
     from transformers import Qwen3_5Config

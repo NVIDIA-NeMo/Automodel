@@ -32,7 +32,9 @@ def ensure_gs1_transformers_compat() -> None:
         def causal_conv1d_compat(
             *, x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None, activation: str | None
         ) -> torch.Tensor:
-            return modeling_qwen3_5.causal_conv1d_fn(hidden_states=x, weight=weight, bias=bias, activation=activation)
+            # Positional, as in Transformers' own call: with the causal-conv1d package installed, the kernel wrapper
+            # drops keywords the package does not name, and the package calls its input `x`, not `hidden_states`.
+            return modeling_qwen3_5.causal_conv1d_fn(x, weight, bias, activation=activation)
 
         gated_delta_net.causal_conv1d_fn = staticmethod(causal_conv1d_compat)
     if not hasattr(gated_delta_net, "chunk_gated_delta_rule"):
