@@ -19,7 +19,11 @@ import torch
 from PIL import Image
 
 from nemo_automodel.components.datasets.vlm.datasets import PreTokenizedDatasetWrapper, encode_vlm_document
-from nemo_automodel.components.datasets.vlm.preprocessing import collate_position_ids, merge_vlm_documents
+from nemo_automodel.components.datasets.vlm.preprocessing import (
+    collate_position_ids,
+    merge_media_values,
+    merge_vlm_documents,
+)
 from tests.utils.vlm_fixtures import processor as processor
 
 
@@ -135,6 +139,22 @@ def test_document_assembly_can_omit_native_targets_and_attention_ids():
     torch.testing.assert_close(merged["pixel_values"], documents[0]["pixel_values"])
 
 
+@pytest.mark.parametrize("shape", [(7, 16), (2, 7, 16), (2, 3, 6, 8)])
+def test_singleton_media_reuses_packed_storage_unless_casting(shape):
+    pixels = torch.randn(shape)
+    assert merge_media_values([pixels]) is pixels
+    converted = merge_media_values([pixels], dtype=torch.bfloat16)
+    torch.testing.assert_close(converted, pixels.bfloat16(), rtol=0, atol=0)
+    assert merge_media_values([converted], dtype=torch.bfloat16) is converted
+
+
+def test_singleton_strided_media_retains_dense_concatenation_layout():
+    pixels = torch.randn(8, 32)[:, ::2]
+    merged = merge_media_values([pixels])
+    assert merged.is_contiguous()
+    torch.testing.assert_close(merged, pixels)
+
+
 def test_position_field_collation_preserves_mrope_and_pads_only_tail():
     first = torch.tensor([[0, 1, 2], [0, 2, 2], [0, 1, 1]])
     second = torch.tensor([[0, 1], [0, 1], [0, 2]])
@@ -183,8 +203,6 @@ def test_assembly_preserves_supplied_scalar_positions_and_alignment():
 
 
 def test_shared_media_merge_preserves_processor_precision_unless_caller_converts():
-    from nemo_automodel.components.datasets.vlm.preprocessing import merge_media_values
-
     pixels = torch.tensor([[[1.0001, 0.5001]]], dtype=torch.float32)
     merged = merge_media_values([pixels, pixels])
     torch.testing.assert_close(merged, torch.cat((pixels, pixels)), rtol=0, atol=0)

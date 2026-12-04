@@ -22,6 +22,8 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import ClassVar, Literal
 
+import torch
+
 from nemo_automodel.components.datasets.packing import BatchOutputFormat
 from nemo_automodel.components.datasets.vlm.loader import (
     VlmDataloaderBuild,
@@ -68,11 +70,15 @@ class ZephonVlmOptions(ZephonOptions):
     # is unsupported. These factories also own defaults for partial YAML groups.
     source: ZephonSourceOptions = field(default_factory=partial(ZephonSourceOptions, token_estimation=None))
     packing: ZephonPackingOptions = field(default_factory=partial(ZephonPackingOptions, pack_algorithm="first_fit"))
+    pixel_dtype: Literal["bfloat16", "float32"] | None = None
+    """Pixel storage dtype after encoding. None preserves the processor output."""
     inject_fake_images: bool = True
     on_media_error: Literal["raise", "drop"] = "raise"
 
     def __post_init__(self) -> None:
         super().__post_init__()
+        if self.pixel_dtype not in (None, "bfloat16", "float32"):
+            raise ValueError("pixel_dtype must be bfloat16, float32 or None")
         if self.on_media_error not in ("raise", "drop"):
             raise ValueError("on_media_error must be 'raise' or 'drop'")
 
@@ -142,10 +148,12 @@ class ZephonVlmDatasetConfig(ZephonStreamDatasetConfig[VlmStreamBuildContext, Vl
         from nemo_automodel.components.datasets.zephon.vlm import (
             VlmEncoderConfig,
             convert_image_batch,
-            merge_image_documents,
             prepare_fake_image_document,
         )
+        from nemo_automodel.components.datasets.zephon.vlm_packing import merge_image_documents
 
+        options = self.zephon
+        pixel_dtype = {None: None, "bfloat16": torch.bfloat16, "float32": torch.float32}[options.pixel_dtype]
         with context.dataset_build_context or nullcontext():
             processor = context.processor_config.build(
                 pretrained_model_name_or_path=context.pretrained_model_name_or_path
@@ -155,9 +163,10 @@ class ZephonVlmDatasetConfig(ZephonStreamDatasetConfig[VlmStreamBuildContext, Vl
             apply_vlm_chat_template(processor, context.chat_template)
             ids = resolve_token_ids(processor.tokenizer, pad_token_id=self.zephon.packing.pad_token_id)
             fake_document = (
-                prepare_fake_image_document(processor, positions) if self.zephon.inject_fake_images else None
+                prepare_fake_image_document(processor, positions, pixel_dtype=pixel_dtype)
+                if options.inject_fake_images
+                else None
             )
-        options = self.zephon
         fake_length = 0 if fake_document is None else len(fake_document["input_ids"])
         # Expanded image tokens and the optional fake segment share the input budget.
         pack_length = sequence_length + 1 - fake_length
@@ -173,6 +182,7 @@ class ZephonVlmDatasetConfig(ZephonStreamDatasetConfig[VlmStreamBuildContext, Vl
                 raise ValueError("max_num_documents must be at least local_batch_size when scoped to the batch")
         operator = VlmEncoderConfig(
             processor=context.processor_config,
+            pixel_dtype=pixel_dtype,
             inject_fake_images=False,
             on_media_error=self.zephon.on_media_error,
             parallelism=options.workers.tokenize_parallelism,
