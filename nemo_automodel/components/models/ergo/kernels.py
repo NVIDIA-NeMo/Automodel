@@ -328,7 +328,7 @@ if HAVE_TRITON:
             normalized = x * rstd[:, None] * tl.load(weight_ptr + col, mask=col_ok, other=0.0)[None, :]
             beta = tl.load(beta_ptr + col, mask=col_ok, other=0.0)[None, :]
             alpha = tl.load(alpha_ptr + col, mask=col_ok, other=0.0)[None, :]
-            tl.store(out_ptr + offset, beta * normalized + alpha * residual, mask=mask)
+            tl.store(out_ptr + offset, tl.fma(beta, normalized, alpha * residual), mask=mask)
 
     @triton.jit
     def _norm_residual_bwd_kernel(
@@ -717,7 +717,7 @@ class _NormResidual(torch.autograd.Function):
                 BLOCK_R=block_r,
                 BLOCK_C=block_c,
                 num_warps=_NUM_WARPS,
-                # Preserve the FP32 multiply/add boundaries of the residual blend.
+                # The explicit branch FMA matches addcmul; keep the residual product and norm rounds separate.
                 enable_fp_fusion=False,
             )
         # The residual is read again only by the residual coefficient's gradient.

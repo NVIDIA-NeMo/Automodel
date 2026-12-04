@@ -11,7 +11,8 @@ Numerical policies follow SGLang's BF16 Ergo implementation at
 https://github.com/sgl-project/sglang/tree/d87fc00dc1bcc9593d9221ca3283ce597e580fc4
 (python/sglang/srt/models/ergo.py, Apache-2.0). Router operands are rounded to
 branch precision, routing weights stay FP32, and residual coefficients follow
-its piecewise formula. Training uses native AutoModel attention and experts;
+its piecewise formula. On CUDA, the residual product is rounded before the branch's
+fused multiply/add, as in SGLang's residual kernel. Training uses native AutoModel attention and experts;
 serving kernels and parallel-reduction order can still differ.
 """
 
@@ -146,7 +147,7 @@ class ErgoBranchRMSNorm(ErgoRMSNorm):
         normalized = F.rms_norm(x.float(), self.weight.shape, weight, self.eps)
         if blend is None:
             return normalized
-        return blend.beta * normalized + blend.alpha * blend.residual.float()
+        return torch.addcmul(blend.alpha * blend.residual.float(), blend.beta, normalized)
 
 
 class _ResidualCoefficients(torch.autograd.Function):
@@ -217,7 +218,7 @@ class ErgoResidual(nn.Module):
         beta, alpha = _ResidualCoefficients.apply(scale)
         if norm is not None:
             return norm(branch, ErgoBlend(beta, alpha, residual))
-        return beta * branch.float() + alpha * residual.float()
+        return torch.addcmul(alpha * residual.float(), beta, branch.float())
 
 
 def _expert_norm_core(values: torch.Tensor, scale: torch.Tensor, eps: float) -> torch.Tensor:

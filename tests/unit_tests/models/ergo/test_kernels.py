@@ -281,12 +281,14 @@ def test_elementwise_backend_is_validated() -> None:
 
 
 @requires_gpu_triton
-def test_residual_blend_preserves_separate_fp32_products() -> None:
+def test_residual_blend_fuses_branch_product_after_rounding_residual_product() -> None:
     """An exact unit-RMS input isolates blend rounding from reduction-order differences."""
     torch.manual_seed(41)
     branch = torch.ones(3, 17, 64, device="cuda", dtype=torch.bfloat16)
     weight, beta, alpha = (torch.randn(64, device="cuda") for _ in range(3))
     residual = torch.randn(3, 17, 64, device="cuda")
     actual = kernels.rms_norm_residual(branch, weight, EPS, beta=beta, alpha=alpha, residual=residual)
-    expected = beta * F.rms_norm(branch.float(), (64,), weight, EPS) + alpha * residual
+    normalized = branch.float() * weight
+    expected = (beta.double() * normalized.double() + (alpha * residual).double()).float()
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert not torch.equal(expected, beta * normalized + alpha * residual)

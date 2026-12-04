@@ -7,7 +7,7 @@ import torch
 import torch.nn.functional as F
 
 from nemo_automodel.components.models.ergo.config import ErgoConfig
-from nemo_automodel.components.models.ergo.layers import ErgoGate, ErgoResidual
+from nemo_automodel.components.models.ergo.layers import ErgoBlend, ErgoBranchRMSNorm, ErgoGate, ErgoResidual
 from nemo_automodel.components.models.ergo.rope import ErgoRotaryFrequencies
 
 
@@ -84,7 +84,12 @@ def test_residual_source_forward_and_independent_fp64_gradient(device: str) -> N
         scales < 1.0, (1.0 - beta.square()).sqrt(), beta * (2.0 * (-scales).exp() + (-2.0 * scales).exp()).sqrt()
     )
     actual = module(branch, residual)
-    torch.testing.assert_close(actual, beta * branch + alpha * residual, rtol=0, atol=0)
+    # Independent FP64 emulation of one FP32 FMA: the residual product is
+    # rounded first, then the exact branch product is added and rounded once.
+    expected_forward = (beta.double() * branch.double() + (alpha * residual).double()).float()
+    # CPU addcmul may use separate multiplication and addition; CUDA contracts
+    # the branch product. The CUDA check is the serving-arithmetic regression.
+    torch.testing.assert_close(actual, expected_forward, rtol=0, atol=0 if device == "cuda" else 2e-7)
     upstream = torch.randn_like(actual)
     actual.backward(upstream)
     b, r, s = (t.detach().double().requires_grad_() for t in (branch, residual, module.scale))
@@ -98,6 +103,37 @@ def test_residual_source_forward_and_independent_fp64_gradient(device: str) -> N
     with torch.no_grad():
         module.scale.add_(0.125)
     assert not torch.equal(module(branch, residual), actual)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA FMA and Triton comparison")
+@pytest.mark.parametrize("fused", [False, True])
+def test_normalized_residual_fma_and_independent_gradient(fused: bool) -> None:
+    """Unit-RMS rows isolate residual rounding from differences in norm reductions."""
+    torch.manual_seed(71)
+    norm = ErgoBranchRMSNorm(256, 1e-12, fused=fused).cuda()
+    with torch.no_grad():
+        norm.weight.uniform_(0.5, 1.5)
+    branch = torch.ones(3, 256, device="cuda")
+    branch[:, ::2] = -1
+    branch.requires_grad_()
+    residual = torch.randn_like(branch, requires_grad=True)
+    beta = torch.rand(256, device="cuda", requires_grad=True)
+    alpha = torch.rand(256, device="cuda", requires_grad=True)
+    actual = norm(branch, ErgoBlend(beta, alpha, residual))
+    normalized = branch * norm.weight
+    expected = (beta.double() * normalized.double() + (alpha * residual).double()).float()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    # Prove that the fixture rejects the old two-rounding implementation.
+    assert not torch.equal(expected, beta * normalized + alpha * residual)
+    upstream = torch.randn_like(actual)
+    actual.backward(upstream)
+    inputs = (branch, residual, beta, alpha, norm.weight)
+    x, r, b, a, w = (value.detach().double().requires_grad_() for value in inputs)
+    oracle = b * F.rms_norm(x, (256,), w, norm.eps) + a * r
+    oracle.backward(upstream.double())
+    for value, reference in zip(inputs, (x, r, b, a, w)):
+        assert value.grad is not None and value.grad.isfinite().all()
+        torch.testing.assert_close(value.grad.double(), reference.grad, rtol=2e-5, atol=2e-6)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA rounding comparison")
