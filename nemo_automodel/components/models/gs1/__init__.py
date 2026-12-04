@@ -12,4 +12,4 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""GS1 decision reads, native training-line conversion and the Transformers compatibility patch."""
+"""GS1 decision reads and the Transformers compatibility patch."""

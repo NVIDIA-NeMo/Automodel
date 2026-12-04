@@ -29,13 +29,8 @@ import random
 import sys
 from pathlib import Path
 
-from nemo_automodel.components.datasets.decision.records import validate_record
-from nemo_automodel.components.models.gs1.records import (
-    MAX_CANDIDATES,
-    candidate_ids,
-    contains_media,
-    convert_gs1_line,
-)
+from nemo_automodel.components.datasets.decision.gs1 import MAX_CANDIDATES, contains_media, convert_gs1_line
+from nemo_automodel.components.datasets.decision.records import canonical_option_ids
 
 
 def main() -> None:
@@ -56,15 +51,13 @@ def main() -> None:
                 continue
             try:
                 records = convert_gs1_line(json.loads(text), number)
-                for record in records:
-                    validate_record(record)
             except (ValueError, KeyError, TypeError) as error:
                 malformed += 1
                 print(f"{args.input}:{number}: skipped: {error}", file=sys.stderr)
                 continue
             for record in records:
                 (question,) = record["questions"].values()
-                if contains_media(record["state"]) or not 2 <= len(candidate_ids(question)) <= MAX_CANDIDATES:
+                if contains_media(record["state"]) or not 2 <= len(canonical_option_ids(question)) <= MAX_CANDIDATES:
                     media_or_size += 1
                     continue
                 eligible += 1

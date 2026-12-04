@@ -27,7 +27,6 @@ from transformers import PreTrainedTokenizerBase
 from nemo_automodel.components.checkpoint.utils import unwrap_ddp_model
 from nemo_automodel.components.models.common.decision_reader import DecisionRead, DecisionReader, DecisionReaderConfig
 from nemo_automodel.components.models.gs1.compat import ensure_gs1_transformers_compat
-from nemo_automodel.components.models.gs1.records import contains_media
 from nemo_automodel.shared.import_utils import safe_import
 
 STAGE_FORMAT = "gs1-decision-stage-v1"
@@ -46,6 +45,7 @@ class GS1Branch(Protocol):
     question_start_position: int
     question_span: tuple[int, int]
     state_evidence_start: int
+    visual_inputs: dict[str, Any] | None  # processor outputs (``pixel_values``, ...) of an image state
 
 
 class GS1CompiledRequest(Protocol):
@@ -115,26 +115,28 @@ class GS1DecisionReader(DecisionReader[GS1Read]):
     def encode(self, record: dict[str, Any], question_id: str, *, shuffle_seed: int | None = None) -> GS1Read | None:
         """Compile one question with the record's state (see ``DecisionReader.encode``).
 
-        Returns ``None`` for media states, for requests the checkpoint's schema or compiler rejects (including reads
-        longer than ``data.max_tokens``; the compiler never truncates) and for questions with fewer than two candidates.
+        Returns ``None`` for requests the checkpoint's schema or compiler rejects (including reads longer than
+        ``data.max_tokens``; the compiler never truncates), for branches that need visual inputs (this reader passes
+        token IDs only) and for questions with fewer than two candidates.
 
         Raises:
             ValueError: If ``shuffle_seed`` is set: the compiler fixes the candidate order.
         """
         if shuffle_seed is not None:
             raise ValueError("GS1 reads keep the compiler's candidate order; set train.canonical_fraction: 1.0")
-        state = record["state"]
-        if contains_media(state):
-            return None
         try:
             request = self.request_type.model_validate(
-                {"model": self.model_id, "state": state, "questions": {question_id: record["questions"][question_id]}}
+                {
+                    "model": self.model_id,
+                    "state": record["state"],
+                    "questions": {question_id: record["questions"][question_id]},
+                }
             )
             compiled = self.compiler.compile(request)
         except ValueError:  # pydantic's ValidationError is a ValueError
             return None
         branch = compiled.branches[0]
-        if len(branch.candidates) < 2:
+        if branch.visual_inputs is not None or len(branch.candidates) < 2:
             return None
         return GS1Read(
             question_id=question_id,

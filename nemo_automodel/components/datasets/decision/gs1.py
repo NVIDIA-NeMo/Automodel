@@ -16,7 +16,8 @@
 
 A native line is ``{"request": {"state", "questions", optional "id"}, "targets": {question_id: {"candidate_ids",
 "distribution"}}}``. Its request is a SystemOne request, so a record keeps the state and question unchanged and adds
-the target distribution as ``soft_labels``.
+the target distribution as ``soft_labels``. Reading a record is the model's business (the GS1 decision reader); this
+module only converts and validates the data.
 """
 
 from __future__ import annotations
@@ -24,11 +25,13 @@ from __future__ import annotations
 import math
 from typing import Any
 
-MAX_CANDIDATES = 255
+from nemo_automodel.components.datasets.decision.records import canonical_option_ids, validate_record
+
+MAX_CANDIDATES = 255  # GS1's request schema accepts at most 255 candidates per question
 
 
 def contains_media(state: Any) -> bool:
-    """Whether a request state holds image or video blocks (top-level list items only, as the GS1 compiler reads it).
+    """Whether a request state holds image or video blocks (top-level list items).
 
     Args:
         state: The ``state`` of a request.
@@ -41,31 +44,8 @@ def contains_media(state: Any) -> bool:
     )
 
 
-def candidate_ids(question: dict[str, Any]) -> list[str]:
-    """Candidate IDs of a question, in the order the GS1 compiler gives them.
-
-    Args:
-        question: One question of a request.
-
-    Returns:
-        The choice criteria keys, ``["false", "true"]`` for ``noul``, or ``"0".."K-1"`` for ``score``.
-
-    Raises:
-        ValueError: If the question type is unsupported or its criteria are malformed.
-    """
-    kind = question.get("type")
-    criteria = question.get("criteria")
-    if kind == "choice" and isinstance(criteria, dict):
-        return list(criteria)
-    if kind == "noul":
-        return ["false", "true"]
-    if kind == "score" and isinstance(criteria, list):
-        return [str(index) for index in range(len(criteria))]
-    raise ValueError(f"unsupported or malformed GS1 question type: {kind!r}")
-
-
 def convert_gs1_line(line: dict[str, Any], number: int = 0) -> list[dict[str, Any]]:
-    """Convert one native GS1 training line into single-question SystemOne records.
+    """Convert one native GS1 training line into validated single-question SystemOne records.
 
     Args:
         line: A native line (see the module docstring).
@@ -78,8 +58,9 @@ def convert_gs1_line(line: dict[str, Any], number: int = 0) -> list[dict[str, An
         in the loss.
 
     Raises:
-        ValueError: If the state is null (not a GS1 request), the targets do not name exactly the request's questions
-            and each question's candidates, or a distribution is not finite, nonnegative and normalized.
+        ValueError: If the state is null (not a GS1 request), a record is not a valid SystemOne record, the targets do
+            not name exactly the request's questions and each question's candidates, or a distribution is not finite,
+            nonnegative and normalized.
     """
     request = line["request"]
     questions = request["questions"]
@@ -91,10 +72,16 @@ def convert_gs1_line(line: dict[str, Any], number: int = 0) -> list[dict[str, An
     request_id = str(request.get("id", f"line-{number}"))
     records = []
     for question_id, question in questions.items():
+        record: dict[str, Any] = {
+            "id": f"{request_id}/{question_id}",
+            "state": request["state"],
+            "questions": {question_id: question},
+        }
+        validate_record(record)
         target = targets[question_id]
         ids = [str(candidate) for candidate in target["candidate_ids"]]
         values = [float(value) for value in target["distribution"]]
-        if len(ids) != len(values) or sorted(ids) != sorted(candidate_ids(question)):
+        if len(ids) != len(values) or sorted(ids) != sorted(canonical_option_ids(question)):
             raise ValueError(f"question {question_id!r}: targets must name each candidate once, with one probability")
         if any(not math.isfinite(value) or value < 0 for value in values) or not math.isclose(
             sum(values), 1.0, rel_tol=0, abs_tol=1e-6
@@ -103,13 +90,7 @@ def convert_gs1_line(line: dict[str, Any], number: int = 0) -> list[dict[str, An
                 f"question {question_id!r}: the target distribution must be finite, nonnegative and sum to 1"
             )
         soft_labels = dict(zip(ids, values, strict=True))
-        records.append(
-            {
-                "id": f"{request_id}/{question_id}",
-                "state": request["state"],
-                "questions": {question_id: question},
-                "answers": {question_id: max(ids, key=soft_labels.__getitem__)},
-                "soft_labels": {question_id: soft_labels},
-            }
-        )
+        record["answers"] = {question_id: max(ids, key=soft_labels.__getitem__)}
+        record["soft_labels"] = {question_id: soft_labels}
+        records.append(record)
     return records

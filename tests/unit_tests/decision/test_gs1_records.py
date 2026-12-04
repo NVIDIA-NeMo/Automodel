@@ -20,8 +20,8 @@ from pathlib import Path
 
 import pytest
 
+from nemo_automodel.components.datasets.decision.gs1 import contains_media, convert_gs1_line
 from nemo_automodel.components.datasets.decision.records import question_targets, validate_record
-from nemo_automodel.components.models.gs1.records import candidate_ids, contains_media, convert_gs1_line
 
 pytestmark = pytest.mark.cpu_only
 
@@ -94,12 +94,18 @@ def test_a_null_state_is_not_a_gs1_request():
         convert_gs1_line(_line(state=None))
 
 
-def test_candidate_order_follows_the_compiler():
-    assert candidate_ids({"type": "choice", "criteria": {"x": None, "y": "Y"}}) == ["x", "y"]
-    assert candidate_ids({"type": "noul"}) == ["false", "true"]
-    assert candidate_ids({"type": "score", "criteria": ["low", "mid", "high"]}) == ["0", "1", "2"]
-    with pytest.raises(ValueError, match="unsupported"):
-        candidate_ids({"type": "choice", "criteria": ["x"]})
+@pytest.mark.parametrize(
+    "question, message",
+    [
+        ({"type": "choice", "instructions": "Pick.", "criteria": ["x"]}, "choice criteria"),
+        ({"type": "rank", "instructions": "Rank."}, "type must be one of"),
+    ],
+)
+def test_questions_must_be_systemone_questions(question, message):
+    line = _line()
+    line["request"]["questions"]["decision"] = question
+    with pytest.raises(ValueError, match=message):
+        convert_gs1_line(line)
 
 
 def test_media_filter_only_matches_top_level_state_blocks():
@@ -120,7 +126,7 @@ def test_prepare_script_samples_text_questions_like_the_former_loader(tmp_path):
     source = tmp_path / "native.jsonl"
     source.write_text("".join(json.dumps(line) + "\n" for line in lines) + "not json\n")
     output = tmp_path / "out" / "train.jsonl"
-    script = Path(__file__).resolve().parents[4] / "examples" / "decision" / "prepare_gs1_data.py"
+    script = Path(__file__).resolve().parents[3] / "examples" / "decision" / "prepare_gs1_data.py"
     result = subprocess.run(
         [sys.executable, str(script), "--input", str(source), "--output", str(output), "--max-questions", "4"],
         capture_output=True,

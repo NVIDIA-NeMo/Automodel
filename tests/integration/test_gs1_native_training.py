@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import base64
+import io
 import os
 import subprocess
 import sys
@@ -19,13 +21,14 @@ import tempfile
 
 import pytest
 import torch
+from PIL import Image
 from transformers import AutoConfig, AutoModel, AutoTokenizer
 
-from nemo_automodel.components.datasets.decision.records import question_targets, validate_record
+from nemo_automodel.components.datasets.decision.gs1 import convert_gs1_line
+from nemo_automodel.components.datasets.decision.records import question_targets
 from nemo_automodel.components.loss.decision import DecisionLossConfig
 from nemo_automodel.components.loss.decision_batch import DecisionTargets, QuestionLogits, assemble_decision_batch
 from nemo_automodel.components.models.gs1.reader import GS1ReaderConfig
-from nemo_automodel.components.models.gs1.records import convert_gs1_line
 
 
 @pytest.mark.skipif(
@@ -78,10 +81,22 @@ def test_native_checkpoint_reads_and_trains_through_the_decision_reader() -> Non
             },
         }
     )
-    for record in records:
-        validate_record(record)
     reads = [(record, reader.encode(record, next(iter(record["questions"])))) for record in records]
     assert all(read is not None for _, read in reads)
+    png = io.BytesIO()
+    Image.new("RGB", (64, 64)).save(png, format="PNG")
+    image = {"type": "image", "image": "data:image/png;base64," + base64.b64encode(png.getvalue()).decode()}
+    (visual,) = convert_gs1_line(
+        {
+            "request": {
+                "id": "visual",
+                "state": [{"type": "text", "text": "Attached receipt:"}, image],
+                "questions": {"flag": {"type": "noul", "instructions": "Is the receipt blank?"}},
+            },
+            "targets": {"flag": {"candidate_ids": ["false", "true"], "distribution": [0.1, 0.9]}},
+        }
+    )
+    assert reader.encode(visual, "flag") is None  # an image state compiles to visual inputs, which reads do not pass
 
     model.eval()
     with torch.no_grad():

@@ -21,11 +21,11 @@ import torch.distributed as dist
 from pydantic import BaseModel, ConfigDict, JsonValue
 from torch import nn
 
+from nemo_automodel.components.datasets.decision.gs1 import convert_gs1_line
 from nemo_automodel.components.datasets.decision.records import question_targets
 from nemo_automodel.components.models.gs1 import reader as gs1_reader
 from nemo_automodel.components.models.gs1.compat import ensure_gs1_transformers_compat
 from nemo_automodel.components.models.gs1.reader import GS1DecisionReader, GS1ReaderConfig
-from nemo_automodel.components.models.gs1.records import convert_gs1_line
 
 pytestmark = pytest.mark.cpu_only
 
@@ -44,6 +44,7 @@ class _Branch:
     question_start_position: int = 0
     question_span: tuple[int, int] = (0, 0)
     state_evidence_start: int = 0
+    visual_inputs: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -61,7 +62,8 @@ class _Request(BaseModel):
 
 
 class _Compiler:
-    """Compiles state ``(1, 2, 3)`` and suffix ``(8, 9)``; raises past ``max_context`` like the native compiler."""
+    """Compiles state ``(1, 2, 3)`` and suffix ``(8, 9)``; like the native compiler, raises past ``max_context`` and
+    attaches visual inputs to the branch of an image state."""
 
     def __init__(self, max_context: int = 64) -> None:
         self.max_context = max_context
@@ -75,7 +77,12 @@ class _Compiler:
         candidates = tuple(criteria) if isinstance(criteria, dict) else ("false", "true")
         if 5 > self.max_context:
             raise ValueError(f"Branch exceeds {self.max_context} tokens; no truncation")
-        return _Compiled((1, 2, 3), (_Branch((8, 9), ("question_context", "decision_head_query"), candidates),))
+        image = isinstance(value.state, list) and any(
+            isinstance(item, dict) and item.get("type") == "image" for item in value.state
+        )
+        visual_inputs = {"pixel_values": torch.zeros(1, 3)} if image else None
+        roles = ("question_context", "decision_head_query")
+        return _Compiled((1, 2, 3), (_Branch((8, 9), roles, candidates, visual_inputs=visual_inputs),))
 
 
 class _Model(nn.Module):
@@ -148,7 +155,8 @@ def test_structured_text_states_are_read(state):
 
 def test_unreadable_questions_are_skipped():
     reader = _reader(_Model())
-    assert reader.encode(_record([{"type": "image", "path": "x.png"}]), "decision") is None  # media
+    image = [{"type": "image", "image": "data:image/png;base64,AAAA"}]
+    assert reader.encode(_record(image), "decision") is None  # needs visual inputs, which reads do not pass
     assert reader.encode({**_record(), "state": None}, "decision") is None  # rejected by the request schema
     assert reader.encode(_record(criteria={"only": "One option"}), "decision") is None  # one candidate
     assert _reader(_Model(), _Compiler(max_context=4)).encode(_record(), "decision") is None  # over max_tokens
