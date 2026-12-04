@@ -84,7 +84,7 @@ def family(request, processor):
 def _source(tmp_path, processor):
     processor.save_pretrained(tmp_path / "processor")
     image = tmp_path / "image.png"
-    Image.new("RGB", (8, 8), "blue").save(image)
+    Image.new("RGB", (8, 8), (41, 137, 213)).save(image)
 
     def document(*, with_image):
         return {
@@ -155,9 +155,18 @@ def _forward(model, batch):
     return model(**{name: value for name, value in batch.items() if name != "labels"}, use_cache=False).logits
 
 
-def test_leading_fake_only_for_all_text_packs_preserves_source_accounting_and_outputs(family, tmp_path, monkeypatch):
+@pytest.mark.parametrize("pixel_dtype", [None, "bfloat16"])
+def test_leading_fake_only_for_all_text_packs_preserves_source_accounting_and_outputs(
+    family, tmp_path, monkeypatch, pixel_dtype
+):
     _, processor, model = family
     documents, config = _source(tmp_path, processor)
+    config = replace(
+        config,
+        dataset_config=replace(
+            config.dataset_config, zephon=replace(config.dataset_config.zephon, pixel_dtype=pixel_dtype)
+        ),
+    )
     position_state = resolve_image_position_state(model)
     fake = prepare_fake_image_document(processor, position_state)
     fake_length = len(fake["input_ids"])
@@ -203,6 +212,12 @@ def test_leading_fake_only_for_all_text_packs_preserves_source_accounting_and_ou
             assert len(payload["input_ids"]) == source_tokens + prefix
             assert source_tokens <= config.dataset_config.zephon.packing.seq_len + 1 - fake_length
             assert payload["n_images_per_sample"] == 1
+        for record, reference in ((first, fake), (second, raw_documents[2])):
+            pixels = reference["pixel_values"]
+            if pixel_dtype == "bfloat16":
+                pixels = pixels.bfloat16()
+            torch.testing.assert_close(record.payload["packed_samples"]["pixel_values"], pixels, atol=0, rtol=0)
+            assert actual["pixel_values"].dtype == pixels.dtype
         first_payload = first.payload["packed_samples"]
         assert not first_payload["processor_attention_mask"][:fake_length].any()
         assert not first_payload["loss_mask"][:fake_length].any()

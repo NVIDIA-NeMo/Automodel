@@ -97,7 +97,7 @@ def _model(backend="sdpa"):
     )
 
 
-def _loader(source, model, *, runner="inline", fake=False, max_documents=2, xdoc=False):
+def _loader(source, model, *, runner="inline", fake=False, max_documents=2, xdoc=False, pixel_dtype=None, mtp=False):
     directory, _, _ = source
     config = ZephonVlmDataloaderConfig(
         dataset_config=ZephonVlmDatasetConfig(
@@ -120,7 +120,8 @@ def _loader(source, model, *, runner="inline", fake=False, max_documents=2, xdoc
                 ),
                 training=ZephonTrainingOptions(mask_segment_starts=True, allow_cross_document_attention=xdoc),
                 workers=ZephonWorkerOptions(tokenize_parallelism=1),
-                runtime=ZephonRuntimeOptions(runner=runner, mtp_mode=False),
+                runtime=ZephonRuntimeOptions(runner=runner, mtp_mode=mtp),
+                pixel_dtype=pixel_dtype,
                 inject_fake_images=fake,
             )
         ),
@@ -223,14 +224,18 @@ def test_xdoc_retains_local_geometry_media_supervision_and_native_pp_restriction
         validate_hf_model_for_pipeline_support(model)
 
 
-def test_process_loader_restores_images_and_fake_token_exclusions(source):
+@pytest.mark.parametrize("mtp,pixel_dtype", [(False, None), (True, "bfloat16")])
+def test_process_loader_restores_images_and_fake_token_exclusions(source, mtp, pixel_dtype):
     model = _model()
     original, restored = (
-        _loader(source, model, runner="process", fake=True, max_documents=1),
-        _loader(source, model, runner="process", fake=True, max_documents=1),
+        _loader(source, model, runner="process", fake=True, max_documents=1, mtp=mtp, pixel_dtype=pixel_dtype),
+        _loader(source, model, runner="process", fake=True, max_documents=1, mtp=mtp, pixel_dtype=pixel_dtype),
     )
     try:
-        next(original)
+        held_pixels = next(original)["pixel_values"]
+        expected_pixels = held_pixels.clone()
+        if pixel_dtype == "bfloat16":
+            assert held_pixels.dtype == torch.bfloat16
         checkpoint = original.state_dict()
         expected = list(original)
         assert expected
@@ -242,3 +247,4 @@ def test_process_loader_restores_images_and_fake_token_exclusions(source):
     finally:
         original.close()
         restored.close()
+    torch.testing.assert_close(held_pixels, expected_pixels, atol=0, rtol=0)
