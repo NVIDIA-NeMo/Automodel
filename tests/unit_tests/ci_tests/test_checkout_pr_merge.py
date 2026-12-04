@@ -20,6 +20,8 @@ alone cannot see the rule but GitHub's test merge commit can. ``gh`` is replaced
 by a stub that replays canned ``pulls/<N>`` lookups.
 """
 
+import base64
+import json
 import os
 import shutil
 import subprocess
@@ -100,7 +102,14 @@ class Result:
     gh_calls: list[str]
 
 
-def _run(tmp_path: Path, repo: Repo, responses: list[str], *, ref: str = f"refs/heads/pull-request/{PR}") -> Result:
+def _run(
+    tmp_path: Path,
+    repo: Repo,
+    responses: list[str],
+    *,
+    ref: str = f"refs/heads/pull-request/{PR}",
+    extra_env: dict[str, str] | None = None,
+) -> Result:
     """Clone the vetted head like actions/checkout, then run the script against it."""
     runner = tmp_path / "runner"
     _git(tmp_path, "clone", "-q", "--depth=1", "--branch", f"pull-request/{PR}", repo.origin.as_uri(), str(runner))
@@ -128,6 +137,7 @@ def _run(tmp_path: Path, repo: Repo, responses: list[str], *, ref: str = f"refs/
         "GITHUB_REPOSITORY": "NVIDIA-NeMo/Automodel",
         "MERGE_LOOKUP_ATTEMPTS": "3",
         "MERGE_LOOKUP_DELAY": "0",
+        **(extra_env or {}),
     }
     proc = subprocess.run(["bash", str(SCRIPT)], cwd=runner, env=env, capture_output=True, text=True)
     calls_file = fake / "calls"
@@ -204,6 +214,41 @@ def test_keeps_the_head_when_github_has_no_usable_merge(tmp_path, repo, response
     assert message in result.output
 
 
+def test_fetch_uses_the_job_token_without_persisting_it(tmp_path, repo):
+    """Only the merge fetch receives GH_TOKEN, through its environment, after clearing any persisted header."""
+    token = "ghs_example"
+    basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    wrapper = tmp_path / "git_wrapper"
+    wrapper.mkdir()
+    log = tmp_path / "fetch_env"
+    (wrapper / "git").write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = fetch ]; then\n'
+        '  printf "%s\\n" "${GIT_CONFIG_COUNT:-}" "${GIT_CONFIG_KEY_0:-}" "${GIT_CONFIG_VALUE_0-unset}" '
+        '"${GIT_CONFIG_KEY_1:-}" "${GIT_CONFIG_VALUE_1:-}" >> "$FETCH_LOG"\n'
+        "fi\n"
+        f'exec {shutil.which("git")} "$@"\n'
+    )
+    (wrapper / "git").chmod(0o755)
+    path = os.pathsep.join([str(wrapper), str(tmp_path / "fake_gh"), os.environ["PATH"]])
+
+    result = _run(
+        tmp_path,
+        repo,
+        [f"true|{repo.merge}|main"],
+        extra_env={"GH_TOKEN": token, "FETCH_LOG": str(log), "PATH": path},
+    )
+
+    assert result.returncode == 0, result.output
+    assert result.checked_out == repo.merge
+    header = "http.https://github.com/.extraheader"
+    assert log.read_text().splitlines() == ["2", header, "", header, f"AUTHORIZATION: basic {basic}"]
+    git_config = (result.runner / ".git/config").read_text()
+    assert token not in git_config
+    assert basic not in git_config
+    assert token not in result.output
+
+
 def test_ignores_refs_that_are_not_pull_request_mirrors(tmp_path, repo):
     result = _run(tmp_path, repo, [f"true|{repo.merge}|main"], ref="refs/heads/main")
 
@@ -218,8 +263,122 @@ def test_static_check_jobs_check_out_the_merge_before_running(job_name):
     steps = workflow["jobs"][job_name]["steps"]
 
     assert steps[0]["uses"].startswith("actions/checkout@")
+    assert steps[0]["with"]["persist-credentials"] is False
     merge_step = steps[1]
     assert merge_step["run"] == "bash .github/scripts/checkout-pr-merge.sh"
     assert merge_step["if"] == "startsWith(github.ref, 'refs/heads/pull-request/')"
     assert merge_step["env"] == {"GH_TOKEN": "${{ github.token }}"}
     assert workflow["permissions"]["pull-requests"] == "read"
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "outdated-base-snapshot",
+        "stale-head",
+        "stale-base",
+        "wrong-pr-parent",
+        "reversed-parents",
+        "single-parent",
+        "extra-parent",
+        "closed",
+        "pending",
+        "main",
+        "queue",
+        "deployment",
+    ],
+)
+@pytest.mark.parametrize("builder", ["workflow", "composite"])
+def test_container_build_resolves_only_the_vetted_revision(tmp_path: Path, case: str, builder: str) -> None:
+    """Pin PR images to the exact GitHub test merge and preserve the event SHA for other revisions."""
+    if builder == "workflow":
+        workflow = yaml.safe_load((ROOT / ".github/workflows/cicd-main.yml").read_text())
+        jobs = workflow["jobs"]
+        resolver = jobs["cicd-compute-build-matrix"]["steps"][0]
+        assert jobs["cicd-compute-build-matrix"]["outputs"]["sha"] == "${{ steps.revision.outputs.sha }}"
+        assert "needs.cicd-compute-build-matrix.result == 'success'" in jobs["cicd-container-build"]["if"]
+        for name in ("cicd-container-build", "cicd-unit-tests", "cicd-e2e-tests", "cicd-e2e-tests-gb200", "Coverage"):
+            checkout = jobs[name]["steps"][0]["with"]
+            assert checkout["ref"] == "${{ needs.cicd-compute-build-matrix.outputs.sha }}"
+            assert checkout["persist-credentials"] is False
+            if name != "cicd-container-build":
+                assert "needs.cicd-container-build.result == 'success'" in jobs[name]["if"]
+    else:
+        action = yaml.safe_load((ROOT / ".github/actions/build-container/action.yml").read_text())
+        install_gh, resolver, checkout, *_ = action["runs"]["steps"]
+        assert install_gh["name"] == "Install GH CLI"
+        assert checkout["with"]["ref"] == "${{ steps.revision.outputs.sha }}"
+        assert checkout["with"]["persist-credentials"] is False
+    assert resolver["id"] == "revision"
+
+    head, base, merge, other = (c * 40 for c in "abcd")
+    parents = {
+        "stale-base": [other, head],
+        "wrong-pr-parent": [base, other],
+        "reversed-parents": [head, base],
+        "single-parent": [head],
+        "extra-parent": [base, head, other],
+    }.get(case, [base, head])
+    pr = {
+        "state": "CLOSED" if case == "closed" else "OPEN",
+        "headRefOid": other if case == "stale-head" else head,
+        "baseRefOid": other,
+        "baseRef": {"name": "main", "target": {"oid": base}},
+        "potentialMergeCommit": None
+        if case == "pending"
+        else {"oid": merge, "parents": {"nodes": [{"oid": parent} for parent in parents]}},
+    }
+    ref = {"main": "main", "queue": "gh-readonly-queue/main/pr-7-test", "deployment": "deploy-release/test"}.get(
+        case, "pull-request/7"
+    )
+    output = tmp_path / "outputs"
+    args_file = tmp_path / "graphql-args"
+    fixture = r"""
+gh() {
+  [[ "$1 $2" == "api graphql" ]] || return 1
+  printf '%s\0' "$@" >> "$GH_ARGS"
+  while [[ $# -gt 1 && "$1" != --jq ]]; do shift; done
+  [[ "$1" == --jq && $# == 2 ]] || return 1
+  jq -r "$2" <<< "$PR_JSON"
+}
+"""
+    env = {
+        "PATH": os.environ["PATH"],
+        "GITHUB_REF": f"refs/heads/{ref}",
+        "GITHUB_SHA": head,
+        "GITHUB_REPOSITORY": "example/repo",
+        "GITHUB_OUTPUT": str(output),
+        "GH_ARGS": str(args_file),
+        "PR_JSON": json.dumps({"data": {"repository": {"pullRequest": pr}}}),
+    }
+    result = subprocess.run(["bash"], input=fixture + resolver["run"], text=True, env=env, capture_output=True)
+    if ref == "pull-request/7":
+        args = args_file.read_bytes().decode().split("\0")
+        assert args.count("graphql") == 1
+        assert {"owner=example", "repo=repo", "number=7"} <= set(args)
+        query = "".join(next(arg for arg in args if arg.startswith("query=")).split())
+        assert "baseRef{target{oid}}" in query and "parents(first:3){nodes{oid}}" in query
+    else:
+        assert not args_file.exists()
+    if case in {"outdated-base-snapshot", "main", "queue", "deployment"}:
+        assert result.returncode == 0, result.stderr
+        assert output.read_text().splitlines() == (
+            [f"sha={merge}", "pr_number=7", f"base={base}"]
+            if case == "outdated-base-snapshot"
+            else [f"sha={head}", "pr_number=", "base="]
+        )
+    else:
+        assert result.returncode != 0
+        assert not output.exists()
+
+
+def test_container_action_builds_without_caller_credentials() -> None:
+    """Keep the deprecated input compatible and omit credentials from the caller's Dockerfile."""
+    action = yaml.safe_load((ROOT / ".github/actions/build-container/action.yml").read_text())
+    assert action["inputs"]["PAT"]["required"] is False
+    assert "deprecationMessage" in action["inputs"]["PAT"]
+    steps = action["runs"]["steps"]
+    assert "inputs.PAT" not in json.dumps(steps)
+    build = next(step["with"] for step in steps if step["name"] == "Build and push")
+    assert build["context"] == "."
+    assert not {"secrets", "secret-envs", "secret-files", "ssh"} & build.keys()

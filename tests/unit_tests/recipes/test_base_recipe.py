@@ -454,6 +454,17 @@ def test_step_throughput_counts_context_parallel_flops_once(monkeypatch):
     assert mfu == pytest.approx(2.0)
 
 
+def test_step_throughput_with_null_calculator_keeps_token_rate(monkeypatch):
+    recipe = BaseRecipe()
+    recipe.timestamp = 10.0
+    monkeypatch.setattr(time, "perf_counter", lambda: 12.0)
+
+    tps, mfu = recipe._step_throughput([{"input_ids": torch.ones(1, 8, dtype=torch.long)}], num_tokens_in_batch=16)
+
+    assert tps == 8.0
+    assert mfu is None
+
+
 def test_optimizer_checkpoint_part_ids_use_global_pipeline_stage_indices(tmp_path):
     recipe_inst = _ToyRecipe(tmp_path)
     recipe_inst.pp = SimpleNamespace(
@@ -2273,6 +2284,7 @@ def test_finite_recipe_publishes_periodic_and_terminal_checkpoints_with_validati
     recipe.domain_mixture = None
     recipe.partial_cuda_graph_manager = None
     recipe._partial_cuda_graph_capture_pending = False
+    recipe._benchmark_summary = None
     recipe._enable_qat_if_delayed = lambda step: None
     recipe._collect_moe_load_balance = lambda: None
     recipe._make_progress_bar = lambda: None

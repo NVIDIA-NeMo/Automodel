@@ -65,6 +65,7 @@ possibly-missing-attribute = "ignore"
 include = [
     "nemo_automodel/components/attention/**",
     "nemo_automodel/components/_peft/**",
+    "nemo_automodel/components/datasets/audio/collate_fns.py",
     "nemo_automodel/components/config/**",
     "nemo_automodel/components/flow_matching/**",
     "nemo_automodel/components/launcher/**",
@@ -83,6 +84,7 @@ include = [
     "nemo_automodel/components/eval/tool_call_parser.py",
     "nemo_automodel/components/loss/kd_loss.py",
     "nemo_automodel/components/datasets/reservoir_sampler.py",
+    "nemo_automodel/components/datasets/lazy_mapped_dataset.py",
 ]
 
 [overrides.rules]
