@@ -12,11 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""MoE load balance metrics utilities.
+"""MoE expert-load metrics.
 
-Provides functions to enable load balance tracking on Gate modules,
-collect per-layer expert load data, and compute brief/detailed metrics
-suitable for wandb logging.
+Computes brief and detailed expert-load metrics from per-layer expert loads.
+:class:`~nemo_automodel.components.moe.router_metrics.MoERouterMetrics` collects
+the loads: each sums a gate's routed tokens over all training microbatches of an
+optimizer step and over every data-, context- and pipeline-parallel rank, and is
+keyed by the layer label (the backbone layer index, or for example ``mtp_0``) in
+model order.
 
 Expert utilization is a ratio of ``current_load / ideal_load`` where
 ``ideal_load = total_tokens / n_experts``.  A value of 1.0 means the
@@ -33,8 +36,8 @@ Modes:
   utilization, diversity metrics) plus top-K/bottom-K individual expert
   utilization ratios.
 - **detailed**: Everything in brief, plus per-layer breakdowns
-  (``moe/layer_{i}/cv``, ``moe/layer_{i}/utilization_mean``,
-  ``moe/layer_{i}/expert_diversity``, etc.).
+  (``moe/layer_{label}/cv``, ``moe/layer_{label}/utilization_mean``,
+  ``moe/layer_{label}/expert_diversity``, etc.).
 """
 
 from __future__ import annotations
@@ -45,45 +48,20 @@ from collections.abc import Mapping
 from typing import TypedDict
 
 import torch
-import torch.nn as nn
 
 
 class ExpertLoadRecord(TypedDict):
-    """Most recent routing statistics of one MoE ``Gate``.
+    """Expert load of one MoE layer over an optimizer step.
 
     Attributes:
         expert_load: Tensor of shape [n_experts], indexed by routed-expert ID,
-            holding the number of tokens routed to each expert in the Gate's
-            last forward. The Gate produces int64 counts on the routing device;
-            float counts are also accepted because consumers convert with
-            ``.float()``. Detached from autograd. When collected with a
-            ``dp_group`` it is a new tensor summed over that group (global
-            counts); otherwise it is the rank-local tensor stored on the Gate
-            (aliased, not copied).
-        aux_loss: Tensor of shape [] (a detached scalar) holding the
-            load-balancing loss most recently computed by the Gate, or ``None``
-            if it has never computed one (``aux_loss_coeff == 0`` or no
-            training-mode forward yet). It is not reset by forwards that skip
-            the aux loss, so it can be older than ``expert_load``.
-        n_experts: Number of routed experts of the Gate (``n_routed_experts``).
+            holding the number of tokens routed to each expert. Integer or
+            float counts; consumers convert with ``.float()``.
+        n_experts: Number of routed experts of the layer.
     """
 
     expert_load: torch.Tensor
-    aux_loss: torch.Tensor | None
     n_experts: int
-
-
-class _LayerStats(TypedDict):
-    """Per-layer load-balance scalars.
-
-    Attributes:
-        cv: Coefficient of variation (std / mean) of the expert load; 0.0 when
-            the mean load is 0.
-        aux_loss: Python value of the layer's aux loss, or ``None`` when absent.
-    """
-
-    cv: float
-    aux_loss: float | None
 
 
 class _DiversityStats(TypedDict):
@@ -99,95 +77,35 @@ class _DiversityStats(TypedDict):
     expert_diversity: float
 
 
-def enable_load_balance_tracking(model: nn.Module) -> None:
-    """Enable load balance tracking on all Gate modules in the model.
-
-    Sets ``_track_load_balance = True`` on every Gate instance found via
-    ``model.modules()``.  This causes each Gate to store its most recent
-    ``expert_load`` tensor after every forward pass with negligible overhead
-    (one ``.detach()`` copy per layer).
-
-    Args:
-        model: The model (or model part) to enable tracking on.
-    """
-    from nemo_automodel.components.moe.layers import Gate
-
-    for module in model.modules():
-        if isinstance(module, Gate):
-            module._track_load_balance = True
-
-
-def collect_expert_loads(
-    model: nn.Module,
-    dp_group: torch.distributed.ProcessGroup | None = None,
-) -> dict[str, ExpertLoadRecord]:
-    """Collect the most recent expert load data from all Gate modules.
-
-    When ``dp_group`` is provided, expert loads are all-reduced across the
-    data-parallel group so the metrics reflect global token routing rather
-    than a single rank's view.  This is important when DP > 1 or EP > 1
-    because each rank only routes its local shard of tokens through the
-    (replicated) gate.
-
-    Args:
-        model: The model (or model part) to collect from.
-        dp_group: Optional DP (or DP+CP) process group for all-reducing
-            expert loads.  Pass ``None`` to skip reduction (rank-local view).
-
-    Returns:
-        Dictionary mapping the Gate's qualified module name to its
-        :class:`ExpertLoadRecord`. Gates that have not stored a load since
-        tracking was enabled are omitted.
-    """
-    from nemo_automodel.components.moe.layers import Gate
-
-    loads: dict[str, ExpertLoadRecord] = {}
-    for name, module in model.named_modules():
-        if isinstance(module, Gate) and module._last_expert_load is not None:
-            expert_load = module._last_expert_load
-            if dp_group is not None:
-                expert_load = expert_load.clone()
-                torch.distributed.all_reduce(expert_load, group=dp_group)
-            loads[name] = {
-                "expert_load": expert_load,
-                "aux_loss": module._last_aux_loss,
-                "n_experts": module.n_experts,
-            }
-    return loads
-
-
 def _compute_per_layer_stats(
     layer_loads: Mapping[str, ExpertLoadRecord],
-) -> tuple[list[_LayerStats], list[torch.Tensor]]:
-    """Compute per-layer CV, aux_loss and per-layer utilization ratios.
+) -> tuple[list[float], list[torch.Tensor]]:
+    """Compute the per-layer CV and per-layer utilization ratios.
 
     Args:
-        layer_loads: Mapping from layer name to :class:`ExpertLoadRecord`;
-            each ``expert_load`` is a Tensor of shape [n_experts] and each
-            ``aux_loss`` a Tensor of shape [] or ``None``. Not mutated.
+        layer_loads: Mapping from layer label to :class:`ExpertLoadRecord`, in
+            model order; each ``expert_load`` is a Tensor of shape [n_experts].
+            Not mutated.
 
     Returns:
-        (per_layer_metrics, per_layer_utilizations) where:
-        - per_layer_metrics: list of :class:`_LayerStats`, one per layer in
-          sorted layer-name order.
-        - per_layer_utilizations: list, in the same order, of float32 Tensors
-          of shape [n_experts] on the load's device, holding each expert's
-          utilization ratio (1.0 = ideal, >1 = overloaded, <1 = underloaded).
-          New tensors; the input loads are not aliased.
+        (per_layer_cv, per_layer_utilizations) in the mapping's order, where:
+        - per_layer_cv: coefficient of variation (sample std / mean) of each
+          layer's expert load; 0.0 when the mean load is 0.
+        - per_layer_utilizations: float32 Tensors of shape [n_experts] on the
+          load's device, holding each expert's utilization ratio (1.0 = ideal,
+          >1 = overloaded, <1 = underloaded). New tensors; the input loads are
+          not aliased.
     """
-    per_layer_metrics: list[_LayerStats] = []
+    per_layer_cv: list[float] = []
     per_layer_utilizations: list[torch.Tensor] = []
 
-    for _name, data in sorted(layer_loads.items()):
+    for data in layer_loads.values():
         load = data["expert_load"].float()
         mean = load.mean()
         std = load.std()
         total = load.sum()
 
-        cv = (std / mean).item() if mean > 0 else 0.0
-        aux_loss = data["aux_loss"].item() if data["aux_loss"] is not None else None
-
-        per_layer_metrics.append(_LayerStats(cv=cv, aux_loss=aux_loss))
+        per_layer_cv.append((std / mean).item() if mean > 0 else 0.0)
 
         # Utilization ratio: current / ideal (1.0 = perfect balance)
         n_experts = load.shape[0]
@@ -195,7 +113,7 @@ def _compute_per_layer_stats(
         utilization_ratio = (load / ideal) if ideal > 0 else torch.zeros_like(load)
         per_layer_utilizations.append(utilization_ratio)
 
-    return per_layer_metrics, per_layer_utilizations
+    return per_layer_cv, per_layer_utilizations
 
 
 def _aggregate_stats(values: list[float], prefix: str) -> dict[str, float]:
@@ -217,6 +135,7 @@ def _aggregate_stats(values: list[float], prefix: str) -> dict[str, float]:
 
 
 def _compute_expert_utilization(
+    labels: list[str],
     per_layer_utilizations: list[torch.Tensor],
     top_k: int = 5,
 ) -> dict[str, float]:
@@ -233,59 +152,62 @@ def _compute_expert_utilization(
     renders them on a single chart.
 
     Args:
+        labels: Layer labels, in the order of ``per_layer_utilizations``.
         per_layer_utilizations: List of Tensor[n_experts] utilization ratio per layer.
         top_k: Number of top (highest) and bottom (lowest) experts to emit.
 
     Returns:
-        Dict like ``{"moe_expert_utilization/layer_0_expert_5": 1.23, ...}``.
+        Dict like ``{"moe_expert_utilization/layer_3_expert_5": 1.23, ...}``.
     """
     if not per_layer_utilizations or top_k <= 0:
         return {}
 
-    # Build flat list of (utilization, layer_idx, expert_idx)
-    all_entries: list[tuple[float, int, int]] = []
-    for layer_idx, util in enumerate(per_layer_utilizations):
-        for expert_idx in range(util.shape[0]):
-            all_entries.append((util[expert_idx].item(), layer_idx, expert_idx))
+    # Build flat list of (utilization, layer_label, expert_idx)
+    all_entries: list[tuple[float, str, int]] = []
+    for label, util in zip(labels, per_layer_utilizations, strict=True):
+        for expert_idx, value in enumerate(util.tolist()):
+            all_entries.append((value, label, expert_idx))
 
     all_entries.sort(key=lambda x: x[0])
     k = min(top_k, len(all_entries))
 
     metrics: dict[str, float] = {}
     # Bottom-K (lowest utilization)
-    for val, layer_idx, expert_idx in all_entries[:k]:
-        metrics[f"moe_expert_utilization/layer_{layer_idx}_expert_{expert_idx}"] = val
+    for val, label, expert_idx in all_entries[:k]:
+        metrics[f"moe_expert_utilization/layer_{label}_expert_{expert_idx}"] = val
     # Top-K (highest utilization)
-    for val, layer_idx, expert_idx in all_entries[-k:]:
-        metrics[f"moe_expert_utilization/layer_{layer_idx}_expert_{expert_idx}"] = val
+    for val, label, expert_idx in all_entries[-k:]:
+        metrics[f"moe_expert_utilization/layer_{label}_expert_{expert_idx}"] = val
 
     return metrics
 
 
 def _compute_utilization_aggregates(
+    labels: list[str],
     per_layer_utilizations: list[torch.Tensor],
     per_layer: bool = False,
 ) -> dict[str, float]:
     """Compute aggregate utilization stats across all experts globally.
 
     Args:
+        labels: Layer labels, in the order of ``per_layer_utilizations``.
         per_layer_utilizations: List of Tensor[n_experts] utilization ratio per layer.
         per_layer: If True, also emit per-layer utilization means.
 
     Returns:
         Dict with ``moe/expert_utilization_{p25,median,p75,min,max}`` and optionally
-        ``moe/layer_{i}/utilization_mean`` when ``per_layer=True``.
+        ``moe/layer_{label}/utilization_mean`` when ``per_layer=True``.
     """
     metrics: dict[str, float] = {}
     if not per_layer_utilizations:
         return metrics
 
     all_ratios: list[float] = []
-    for layer_idx, util in enumerate(per_layer_utilizations):
+    for label, util in zip(labels, per_layer_utilizations, strict=True):
         ratios = util.tolist()
         all_ratios.extend(ratios)
         if per_layer:
-            metrics[f"moe/layer_{layer_idx}/utilization_mean"] = util.mean().item()
+            metrics[f"moe/layer_{label}/utilization_mean"] = util.mean().item()
 
     # Global aggregates (skip mean — it's always 1.0 by construction)
     sorted_ratios = sorted(all_ratios)
@@ -338,12 +260,14 @@ def _compute_diversity_per_layer(
 
 
 def _aggregate_diversity_metrics(
+    labels: list[str],
     per_layer_diversity: list[_DiversityStats],
     per_layer: bool = False,
 ) -> dict[str, float]:
     """Aggregate per-layer diversity metrics into model-level summaries.
 
     Args:
+        labels: Layer labels, in the order of ``per_layer_diversity``.
         per_layer_diversity: Output of :func:`_compute_diversity_per_layer`.
         per_layer: If ``True``, also emit per-layer keys (for detailed mode).
 
@@ -364,9 +288,9 @@ def _aggregate_diversity_metrics(
     metrics["moe/expert_diversity_min"] = min(diversities)
 
     if per_layer:
-        for i, m in enumerate(per_layer_diversity):
-            metrics[f"moe/layer_{i}/dead_expert_frac"] = m["dead_expert_frac"]
-            metrics[f"moe/layer_{i}/expert_diversity"] = m["expert_diversity"]
+        for label, m in zip(labels, per_layer_diversity, strict=True):
+            metrics[f"moe/layer_{label}/dead_expert_frac"] = m["dead_expert_frac"]
+            metrics[f"moe/layer_{label}/expert_diversity"] = m["expert_diversity"]
 
     return metrics
 
@@ -381,36 +305,28 @@ def compute_brief_metrics(
     - ``moe/cv_{mean,median,min,max}`` — CV aggregated across all MoE layers.
     - ``moe/expert_utilization_{p25,median,p75,min,max}`` — utilization ratio stats
       across all experts globally (1.0 = ideal).
-    - ``moe/aux_loss_mean`` — aux loss averaged across layers (when available).
-    - ``moe_expert_utilization/layer_{i}_expert_{j}`` — top-K highest and bottom-K
+    - ``moe_expert_utilization/layer_{label}_expert_{j}`` — top-K highest and bottom-K
       lowest utilization experts globally.
+    - ``moe/dead_expert_frac_mean`` and ``moe/expert_diversity_{mean,min}``.
 
     Args:
-        layer_loads: Output of :func:`collect_expert_loads`: a mapping from
-            layer name to :class:`ExpertLoadRecord`, whose ``expert_load`` is a
-            Tensor of shape [n_experts] and ``aux_loss`` a Tensor of shape []
-            or ``None``. Layers are ordered by name. Not mutated.
+        layer_loads: Mapping from layer label to :class:`ExpertLoadRecord`, in
+            model order. Not mutated.
         top_k: Number of top/bottom experts to emit globally.
 
     Returns:
-        Flat dictionary suitable for ``wandb.log()``.
+        Flat dictionary of metric name to value.
     """
-    per_layer, per_layer_utils = _compute_per_layer_stats(layer_loads)
-    if not per_layer:
+    per_layer_cv, per_layer_utils = _compute_per_layer_stats(layer_loads)
+    if not per_layer_cv:
         return {}
 
+    labels = list(layer_loads)
     metrics: dict[str, float] = {}
-
-    cvs = [m["cv"] for m in per_layer]
-    aux_losses = [m["aux_loss"] for m in per_layer if m["aux_loss"] is not None]
-
-    metrics.update(_aggregate_stats(cvs, "moe/cv"))
-    if aux_losses:
-        metrics["moe/aux_loss_mean"] = sum(aux_losses) / len(aux_losses)
-
-    metrics.update(_compute_expert_utilization(per_layer_utils, top_k=top_k))
-    metrics.update(_compute_utilization_aggregates(per_layer_utils, per_layer=False))
-    metrics.update(_aggregate_diversity_metrics(_compute_diversity_per_layer(per_layer_utils), per_layer=False))
+    metrics.update(_aggregate_stats(per_layer_cv, "moe/cv"))
+    metrics.update(_compute_expert_utilization(labels, per_layer_utils, top_k=top_k))
+    metrics.update(_compute_utilization_aggregates(labels, per_layer_utils, per_layer=False))
+    metrics.update(_aggregate_diversity_metrics(labels, _compute_diversity_per_layer(per_layer_utils), per_layer=False))
     return metrics
 
 
@@ -421,40 +337,25 @@ def compute_detailed_metrics(
     """Compute detailed load-balance metrics: per-layer scalars + aggregates + utilization.
 
     Includes everything from :func:`compute_brief_metrics` plus per-layer
-    breakdowns:
-    - ``moe/layer_{i}/cv``, ``moe/layer_{i}/aux_loss``
-    - ``moe/layer_{i}/utilization_mean`` — per-layer mean utilization.
+    breakdowns: ``moe/layer_{label}/cv``, ``moe/layer_{label}/utilization_mean``,
+    ``moe/layer_{label}/dead_expert_frac`` and ``moe/layer_{label}/expert_diversity``.
 
     Args:
-        layer_loads: Output of :func:`collect_expert_loads`: a mapping from
-            layer name to :class:`ExpertLoadRecord`, whose ``expert_load`` is a
-            Tensor of shape [n_experts] and ``aux_loss`` a Tensor of shape []
-            or ``None``. Layers are ordered by name. Not mutated.
+        layer_loads: Mapping from layer label to :class:`ExpertLoadRecord`, in
+            model order. Not mutated.
         top_k: Number of top/bottom experts to emit globally.
 
     Returns:
-        Flat dictionary suitable for ``wandb.log()``.
+        Flat dictionary of metric name to value.
     """
-    per_layer, per_layer_utils = _compute_per_layer_stats(layer_loads)
-    if not per_layer:
+    per_layer_cv, per_layer_utils = _compute_per_layer_stats(layer_loads)
+    if not per_layer_cv:
         return {}
 
-    metrics: dict[str, float] = {}
-
-    cvs: list[float] = []
-    aux_losses: list[float] = []
-    for i, m in enumerate(per_layer):
-        metrics[f"moe/layer_{i}/cv"] = m["cv"]
-        cvs.append(m["cv"])
-        if m["aux_loss"] is not None:
-            metrics[f"moe/layer_{i}/aux_loss"] = m["aux_loss"]
-            aux_losses.append(m["aux_loss"])
-
-    metrics.update(_aggregate_stats(cvs, "moe/cv"))
-    if aux_losses:
-        metrics["moe/aux_loss_mean"] = sum(aux_losses) / len(aux_losses)
-
-    metrics.update(_compute_expert_utilization(per_layer_utils, top_k=top_k))
-    metrics.update(_compute_utilization_aggregates(per_layer_utils, per_layer=True))
-    metrics.update(_aggregate_diversity_metrics(_compute_diversity_per_layer(per_layer_utils), per_layer=True))
+    labels = list(layer_loads)
+    metrics: dict[str, float] = {f"moe/layer_{label}/cv": cv for label, cv in zip(labels, per_layer_cv, strict=True)}
+    metrics.update(_aggregate_stats(per_layer_cv, "moe/cv"))
+    metrics.update(_compute_expert_utilization(labels, per_layer_utils, top_k=top_k))
+    metrics.update(_compute_utilization_aggregates(labels, per_layer_utils, per_layer=True))
+    metrics.update(_aggregate_diversity_metrics(labels, _compute_diversity_per_layer(per_layer_utils), per_layer=True))
     return metrics

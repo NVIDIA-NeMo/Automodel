@@ -2286,7 +2286,6 @@ def test_finite_recipe_publishes_periodic_and_terminal_checkpoints_with_validati
     recipe._partial_cuda_graph_capture_pending = False
     recipe._benchmark_summary = None
     recipe._enable_qat_if_delayed = lambda step: None
-    recipe._collect_moe_load_balance = lambda: None
     recipe._make_progress_bar = lambda: None
     recipe.log_train_metrics = lambda sample: None
     recipe._update_progress_bar = lambda *args: None

@@ -405,6 +405,8 @@ class BenchmarkingRecipeForNextTokenPrediction(TrainFinetuneRecipeForNextTokenPr
             for opt in self.optimizer:
                 opt.zero_grad()
 
+            self.moe_router_metrics.start_step(i)
+
             # Time the iteration
             iter_timer = "iteration_warmup" if i < warmup_steps else "iteration"
             with self.timers(iter_timer, log_level=1):
@@ -485,12 +487,13 @@ class BenchmarkingRecipeForNextTokenPrediction(TrainFinetuneRecipeForNextTokenPr
                 if self.trackio_logger is not None:
                     self.trackio_logger.log_metrics({"loss": reporting_loss}, step=i)
 
-            # Collect and log MoE load balance metrics (inherited from train_ft)
-            self._collect_moe_load_balance()
-            if self._wandb_enabled and self.wandb_run is not None:
-                self._log_moe_metrics(i, self.wandb_run.log)
-            if self.trackio_logger is not None:
-                self._log_moe_metrics(i, self.trackio_logger.log_metrics)
+            # Reduce and log the MoE router metrics of this iteration (collective on every rank)
+            moe_metrics = self.moe_router_metrics.finish_step(i)
+            if moe_metrics:
+                if self._wandb_enabled and self.wandb_run is not None:
+                    self.wandb_run.log(moe_metrics, step=i)
+                if self.trackio_logger is not None:
+                    self.trackio_logger.log_metrics(moe_metrics, step=i)
 
             # Calculate and log MFU
             self._log_iteration_metrics(iter_timer, ga_steps, peak_tflops, rank, i)

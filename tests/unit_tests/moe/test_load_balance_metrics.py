@@ -14,31 +14,23 @@
 
 """Unit tests for MoE load balance metrics."""
 
-
 import pytest
 import torch
-import torch.nn as nn
 
 from nemo_automodel.components.moe.load_balance_metrics import (
     ExpertLoadRecord,
-    collect_expert_loads,
     compute_brief_metrics,
     compute_detailed_metrics,
-    enable_load_balance_tracking,
 )
 
 
-def _make_layer_loads(loads_list, aux_losses=None):
-    """Helper to build a layer_loads dict from a list of 1-D tensors."""
-    result = {}
-    for i, load in enumerate(loads_list):
-        al = None if aux_losses is None else aux_losses[i]
-        result[f"layers.{i}.moe.gate"] = {
-            "expert_load": torch.tensor(load, dtype=torch.float32),
-            "aux_loss": torch.tensor(al) if al is not None else None,
-            "n_experts": len(load),
-        }
-    return result
+def _make_layer_loads(loads_list: list[list[float]], labels: list[str] | None = None) -> dict[str, ExpertLoadRecord]:
+    """Build label-keyed expert-load records in model order; labels default to "0", "1", ..."""
+    labels = labels if labels is not None else [str(index) for index in range(len(loads_list))]
+    return {
+        label: ExpertLoadRecord(expert_load=torch.tensor(load, dtype=torch.float32), n_experts=len(load))
+        for label, load in zip(labels, loads_list, strict=True)
+    }
 
 
 class TestComputeBriefMetrics:
@@ -105,10 +97,12 @@ class TestComputeBriefMetrics:
 
     def test_expert_utilization_top_k_global(self):
         """Top-K filtering should emit top/bottom K experts globally across all layers."""
-        layer_loads = _make_layer_loads([
-            [100.0, 200.0, 300.0, 400.0, 500.0, 600.0, 700.0, 900.0],
-            [50.0, 200.0, 300.0, 400.0, 500.0, 600.0, 700.0, 800.0],
-        ])
+        layer_loads = _make_layer_loads(
+            [
+                [100.0, 200.0, 300.0, 400.0, 500.0, 600.0, 700.0, 900.0],
+                [50.0, 200.0, 300.0, 400.0, 500.0, 600.0, 700.0, 800.0],
+            ]
+        )
         metrics = compute_brief_metrics(layer_loads, top_k=2)
 
         util_keys = [k for k in metrics if k.startswith("moe_expert_utilization/layer_")]
@@ -120,12 +114,14 @@ class TestComputeBriefMetrics:
 
     def test_top_k_caps_total_keys(self):
         """With many layers, total expert utilization keys should be at most 2*top_k."""
-        layer_loads = _make_layer_loads([
-            [100.0, 200.0, 300.0, 400.0, 500.0, 600.0, 700.0, 800.0],
-            [110.0, 210.0, 310.0, 410.0, 510.0, 610.0, 710.0, 810.0],
-            [120.0, 220.0, 320.0, 420.0, 520.0, 620.0, 720.0, 820.0],
-            [130.0, 230.0, 330.0, 430.0, 530.0, 630.0, 730.0, 830.0],
-        ])
+        layer_loads = _make_layer_loads(
+            [
+                [100.0, 200.0, 300.0, 400.0, 500.0, 600.0, 700.0, 800.0],
+                [110.0, 210.0, 310.0, 410.0, 510.0, 610.0, 710.0, 810.0],
+                [120.0, 220.0, 320.0, 420.0, 520.0, 620.0, 720.0, 820.0],
+                [130.0, 230.0, 330.0, 430.0, 530.0, 630.0, 730.0, 830.0],
+            ]
+        )
         metrics = compute_brief_metrics(layer_loads, top_k=3)
 
         util_keys = [k for k in metrics if k.startswith("moe_expert_utilization/layer_")]
@@ -142,22 +138,11 @@ class TestComputeBriefMetrics:
         assert "moe/cv_mean" in metrics
         assert "moe/expert_utilization_median" in metrics
 
-    def test_no_aux_loss(self):
-        """When aux_loss is None, aux_loss_mean should be absent."""
-        layer_loads = _make_layer_loads([[100.0, 100.0]])
-        metrics = compute_brief_metrics(layer_loads)
+    def test_emits_no_router_loss_keys(self):
+        """Router loss values are reported by the router metrics, not by the expert-load metrics."""
+        metrics = compute_brief_metrics(_make_layer_loads([[100.0, 100.0]]))
 
-        assert "moe/aux_loss_mean" not in metrics
-
-    def test_with_aux_loss(self):
-        """Aux loss mean should be computed when available."""
-        layer_loads = _make_layer_loads(
-            [[100.0, 100.0], [200.0, 100.0]],
-            aux_losses=[0.1, 0.3],
-        )
-        metrics = compute_brief_metrics(layer_loads)
-
-        assert metrics["moe/aux_loss_mean"] == pytest.approx(0.2, abs=1e-6)
+        assert not any("aux_loss" in key for key in metrics)
 
     def test_zero_load_expert(self):
         """Zero-load expert should give utilization_min=0."""
@@ -241,14 +226,25 @@ class TestComputeDetailedMetrics:
 
     def test_per_layer_values_correct(self):
         """Per-layer CV should match expected values."""
-        layer_loads = _make_layer_loads(
-            [[100.0, 100.0, 100.0, 100.0]],
-            aux_losses=[0.5],
-        )
+        layer_loads = _make_layer_loads([[100.0, 100.0, 100.0, 100.0]])
         metrics = compute_detailed_metrics(layer_loads)
 
         assert metrics["moe/layer_0/cv"] == pytest.approx(0.0, abs=1e-6)
-        assert metrics["moe/layer_0/aux_loss"] == pytest.approx(0.5, abs=1e-6)
+        assert "moe/layer_0/aux_loss" not in metrics
+
+    def test_keys_use_layer_labels_not_positions(self):
+        """Layer 10 must not be reported as the second layer of a lexicographic name sort."""
+        layer_loads = _make_layer_loads([[100.0, 100.0], [300.0, 100.0], [100.0, 400.0]], labels=["2", "10", "mtp_0"])
+        metrics = compute_detailed_metrics(layer_loads, top_k=2)
+
+        assert metrics["moe/layer_2/cv"] == pytest.approx(0.0, abs=1e-6)
+        assert metrics["moe/layer_mtp_0/cv"] > metrics["moe/layer_10/cv"] > 0.0
+        assert not any(key.startswith(("moe/layer_0/", "moe/layer_1/")) for key in metrics)
+        # The globally most and least utilized experts keep their layer's label.
+        assert metrics["moe_expert_utilization/layer_10_expert_0"] == pytest.approx(1.5)
+        assert metrics["moe_expert_utilization/layer_10_expert_1"] == pytest.approx(0.5)
+        assert metrics["moe_expert_utilization/layer_mtp_0_expert_0"] == pytest.approx(0.4)
+        assert metrics["moe_expert_utilization/layer_mtp_0_expert_1"] == pytest.approx(1.6)
 
     def test_includes_per_layer_utilization_mean(self):
         """Detailed mode should include per-layer utilization means."""
@@ -331,106 +327,3 @@ class TestDiversityMetrics:
         metrics = compute_brief_metrics({})
         assert "moe/dead_expert_frac_mean" not in metrics
         assert "moe/expert_diversity_mean" not in metrics
-
-
-class TestEnableLoadBalanceTracking:
-    def test_sets_flag_on_gate_modules(self):
-        """enable_load_balance_tracking should set _track_load_balance on all Gates."""
-        from nemo_automodel.components.moe.config import MoEConfig
-        from nemo_automodel.components.moe.layers import Gate
-
-        config = MoEConfig(
-            n_routed_experts=4,
-            n_shared_experts=0,
-            n_activated_experts=2,
-            n_expert_groups=1,
-            n_limited_groups=1,
-            train_gate=False,
-            gate_bias_update_factor=0.0,
-            aux_loss_coeff=0.0,
-            score_func="softmax",
-            route_scale=1.0,
-            dim=16,
-            inter_dim=32,
-            moe_inter_dim=32,
-            norm_topk_prob=False,
-        )
-        gate = Gate(config)
-        parent = nn.Module()
-        parent.gate = gate
-        assert gate._track_load_balance is False
-
-        enable_load_balance_tracking(parent)
-        assert gate._track_load_balance is True
-
-
-class TestCollectExpertLoads:
-    def test_returns_correct_structure(self):
-        """collect_expert_loads should return data from Gates with stored loads."""
-        from nemo_automodel.components.moe.config import MoEConfig
-        from nemo_automodel.components.moe.layers import Gate
-
-        config = MoEConfig(
-            n_routed_experts=4,
-            n_shared_experts=0,
-            n_activated_experts=2,
-            n_expert_groups=1,
-            n_limited_groups=1,
-            train_gate=False,
-            gate_bias_update_factor=0.0,
-            aux_loss_coeff=0.0,
-            score_func="softmax",
-            route_scale=1.0,
-            dim=16,
-            inter_dim=32,
-            moe_inter_dim=32,
-            norm_topk_prob=False,
-        )
-        gate = Gate(config)
-        gate._track_load_balance = True
-        gate._last_expert_load = torch.tensor([10.0, 20.0, 30.0, 40.0])
-        gate._last_aux_loss = torch.tensor(0.5)
-
-        parent = nn.Module()
-        parent.gate = gate
-
-        loads = collect_expert_loads(parent)
-        assert len(loads) == 1
-
-        key = list(loads.keys())[0]
-        assert "gate" in key
-        # The runtime record carries exactly the keys its declared TypedDict contract names.
-        assert set(loads[key]) == ExpertLoadRecord.__required_keys__ == {"expert_load", "aux_loss", "n_experts"}
-        assert loads[key]["n_experts"] == 4
-        assert torch.equal(loads[key]["expert_load"], torch.tensor([10.0, 20.0, 30.0, 40.0]))
-        assert loads[key]["aux_loss"].item() == pytest.approx(0.5)
-
-    def test_skips_gates_without_load(self):
-        """Gates without stored expert_load should be skipped."""
-        from nemo_automodel.components.moe.config import MoEConfig
-        from nemo_automodel.components.moe.layers import Gate
-
-        config = MoEConfig(
-            n_routed_experts=4,
-            n_shared_experts=0,
-            n_activated_experts=2,
-            n_expert_groups=1,
-            n_limited_groups=1,
-            train_gate=False,
-            gate_bias_update_factor=0.0,
-            aux_loss_coeff=0.0,
-            score_func="softmax",
-            route_scale=1.0,
-            dim=16,
-            inter_dim=32,
-            moe_inter_dim=32,
-            norm_topk_prob=False,
-        )
-        gate = Gate(config)
-        gate._track_load_balance = True
-
-        parent = nn.Module()
-        parent.gate = gate
-
-        loads = collect_expert_loads(parent)
-        assert len(loads) == 0

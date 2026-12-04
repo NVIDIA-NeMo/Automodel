@@ -201,6 +201,85 @@ CUDA_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc_per_node=2 \
   tests/functional_tests/moe/run_nccl_ep_fsdp_parity.py
 ```
 
+## Balance and Monitor Expert Routing
+
+### Router Balancing Losses
+
+Besides `aux_loss_coeff`, MoE models accept three optional router losses. Their coefficients are `MoEConfig` fields like the other MoE settings, so models that accept `moe_overrides` take them under `model.moe_overrides`. Each loss is off at `0.0`:
+
+| Setting | Loss |
+|---|---|
+| `seq_aux_loss_coeff` | Load-balancing loss of every sequence (batch row), averaged over sequences: `E * sum_e f_e * P_e` for `E` experts, where `f_e` is the expert's share of the sequence's top-k slots and `P_e` its mean routing probability over the sequence's tokens. |
+| `global_aux_loss_coeff` | The same loss against the expert load of every data-parallel and context-parallel rank, accumulated over the microbatches of the optimizer step. |
+| `z_loss_coeff` | Mean squared log-sum-exp of the router logits, which keeps the logits small. |
+
+```yaml
+model:
+  moe_overrides:
+    seq_aux_loss_coeff: 1.0e-4
+    global_aux_loss_coeff: 1.0e-3
+    z_loss_coeff: 1.0e-3
+```
+
+Both balancing losses score 1.0 for a perfectly balanced router. They select experts by the unbiased top-k of the normalized routing probabilities, so the score-correction bias and `norm_topk_prob` do not change them. The global loss requires a recipe that marks optimizer steps (the LLM and VLM fine-tuning, knowledge-distillation, and benchmark recipes) and, with more than one data-parallel rank, a model parallelized by the MoE parallelizer. Routers that do not expose their logits, such as ERNIE 5.5, reject these losses.
+
+### Log Router Metrics
+
+The `moe_metrics` section adds expert-load and router metrics to the training metrics of every step, so they reach the JSONL training log and every configured remote logger; the console log line of each step gets a summary:
+
+```yaml
+moe_metrics:
+  enabled: true
+  mode: brief                 # detailed adds per-layer keys
+  detailed_every_steps: null  # in detailed mode, log the per-layer keys every N steps (null: every step)
+  top_k_experts: 0            # log the N most and least utilized experts individually
+  router_diagnostics: [health, seq_aux_decomposition, routing_balance, expert_bias, logits, decision_entropy]
+  diagnostics_every_steps: 1
+  logits_sample_stride: 100
+```
+
+The metrics cover every microbatch of the optimizer step and are reduced over the data-parallel, context-parallel, and pipeline-parallel ranks, so every rank reports the same values. Layers are labeled by their layer index (`moe/layer_3/cv`), or by stack and index for other layer stacks such as multi-token prediction (`moe/layer_mtp_0/cv`).
+
+| Keys | Content |
+|---|---|
+| `moe/{loss}_mean` | Router loss values (`aux_loss`, `seq_aux_loss`, `global_aux_loss`, `z_loss`), weighted by valid tokens over the step and averaged over layers. Detailed mode adds `moe/layer_{label}/{loss}`. |
+| `moe/cv_*`, `moe/expert_utilization_*`, `moe/dead_expert_frac_mean`, `moe/expert_diversity_*` | Balance of the routed expert load. |
+| `moe_router/{family}/{statistic}` | Router diagnostics averaged over layers. `moe_router/health/{statistic}_worst` holds the worst layer; detailed mode adds `moe_router/layer_{label}/{family}/{statistic}`. |
+
+The diagnostic families are:
+
+- `health`: the sequence and global-batch balancing losses and their gap, the imbalance of the expert assignment and of the routing probabilities, the imbalance and max-over-mean of the global expert load, and the relative margin between the k-th and the next routing probability.
+- `seq_aux_decomposition`: the sequence balancing loss split into assignment imbalance, score imbalance, and their coupling (the loss equals 1 plus the coupling).
+- `routing_balance`: imbalance, max-over-mean, and inactive-expert share of the load tokens are actually routed to, and its total-variation distance and top-k overlap with the unbiased top-k.
+- `expert_bias`: statistics of the score-correction bias and its correlation with expert scores and loads.
+- `logits`: root mean square over tokens of the router-logit L2 norm, the maximum logit, and the median of every `logits_sample_stride`-th logit.
+- `decision_entropy`: entropy of the routing probabilities divided by `log E`, averaged over tokens.
+
+The diagnostics add computation to every router; on large runs, compute them every few steps with `diagnostics_every_steps`.
+
+### Dump Expert Loads and Trace Routing
+
+```yaml
+moe_metrics:
+  tokens_per_expert:
+    every_steps: 100          # each microbatch's expert load, per rank and layer
+  routing_trace:
+    every_steps: 1000
+    layers: [3, 10]           # layer labels; omit to trace every MoE layer
+    max_tokens: 4096          # leading tokens of each microbatch on each rank
+    save_logits: true
+    save_hidden_states: true
+    save_router_weights: true
+```
+
+Every rank appends to `tokens_per_expert_rank<rank>.jsonl` and to `routing_trace_rank<rank>.jsonl` with a `.bin` file for the traced tensors, under `<checkpoint_dir>/moe_routing` unless the section sets `output_dir`. Analyze a trace directory from the repository root with:
+
+```bash
+uv run python -m tools.moe_routing.analyze <checkpoint_dir>/moe_routing --output-dir routing_analysis
+```
+
+The command writes CSV files with the routing frequency of every expert, the share of routed tokens taken by the most used experts next to the share under balanced routing, and how well each layer's router predicts its routing from the router input of the previous MoE layer. The prediction needs `save_hidden_states` and `save_router_weights`.
+
 ## Launch Training
 
 NeMo AutoModel supports direct Slurm submission, local interactive runs through the NeMo AutoModel CLI, and external `torchrun`. For full details on Slurm batch jobs, multi-node configuration, environment variables, and other launch options, see the [Run on a Cluster](/job-launchers/slurm-cluster) guide.

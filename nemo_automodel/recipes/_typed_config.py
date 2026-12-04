@@ -61,6 +61,7 @@ if TYPE_CHECKING:
     from nemo_automodel.components.datasets.vlm.loader import VlmDataloaderConfig, VlmProcessorConfig
     from nemo_automodel.components.loss.loss import LossConfig
     from nemo_automodel.components.loss.mtp import MTPLossConfig
+    from nemo_automodel.components.moe.router_metrics import MoEMetricsConfig
     from nemo_automodel.components.optim.optimizer import OptimizerConfig
     from nemo_automodel.components.training.benchmark_summary import BenchmarkSummaryConfig
     from nemo_automodel.components.training.domain_mixture import DomainMixtureConfig
@@ -358,7 +359,8 @@ class RecipeConfig:
     """Typed view over the YAML config consumed by recipes.
 
     ``wandb``, ``trackio``, ``mlflow``, ``step_scheduler``, ``lr_scheduler``, ``optimizer``,
-    ``loss_fn``, ``domain_mixture``, ``benchmark_summary`` and ``checkpoint`` are exposed as typed objects (``optimizer`` is an
+    ``loss_fn``, ``domain_mixture``, ``benchmark_summary``, ``moe_metrics`` and ``checkpoint`` are exposed as typed objects
+    (``optimizer`` is an
     :class:`~nemo_automodel.components.optim.optimizer.OptimizerConfig`,
     ``checkpoint`` a
     :class:`~nemo_automodel.components.checkpoint.config.CheckpointingConfig`);
@@ -974,6 +976,28 @@ class RecipeConfig:
             **{key: value for key, value in perf_testing.items() if key in ("warmup_steps", "json_output_path")},
             global_batch_size=self._raw.get("step_scheduler.global_batch_size"),
             local_batch_size=self._raw.get("step_scheduler.local_batch_size"),
+        )
+
+    @cached_property
+    def moe_metrics(self) -> "MoEMetricsConfig":
+        """MoE router metrics, expert-load dumps and routing traces; disabled without a ``moe_metrics`` section."""
+        from nemo_automodel.components.moe.router_metrics import (
+            MoEMetricsConfig,
+            RoutingTraceConfig,
+            TokensPerExpertDumpConfig,
+        )
+
+        kwargs = _as_dict(self._raw.get("moe_metrics", None))
+        families = tuple(kwargs.pop("router_diagnostics", None) or ())
+        tokens_per_expert = TokensPerExpertDumpConfig(**_as_dict(kwargs.pop("tokens_per_expert", None)))
+        trace_kwargs = _as_dict(kwargs.pop("routing_trace", None))
+        if trace_kwargs.get("layers") is not None:
+            trace_kwargs["layers"] = tuple(trace_kwargs["layers"])
+        return MoEMetricsConfig(
+            **kwargs,
+            router_diagnostics=families,
+            tokens_per_expert=tokens_per_expert,
+            routing_trace=RoutingTraceConfig(**trace_kwargs),
         )
 
     # everything else delegates to the raw ConfigNode
