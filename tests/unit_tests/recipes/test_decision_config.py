@@ -530,3 +530,60 @@ def test_nemotron_decision_reads_each_supervised_question_and_counts_unreadable_
         )
     decisions, skipped = recipe._encode_split([record], train=False)
     assert [d.prompt.question_id for d in decisions] == ["gold", "reward"] and skipped == 1
+
+
+def test_nemotron_decision_setup_rejects_a_mismatched_readout(tmp_path: Path) -> None:
+    """Recipe setup rejects a checkpoint whose declared readout differs from its model mask."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import torch
+    from transformers.models.ministral3.configuration_ministral3 import Ministral3Config
+
+    from nemo_automodel.components.config.loader import ConfigNode
+    from nemo_automodel.components.models.nemotron_decision.model import NemotronForDecision
+    from nemo_automodel.recipes.decision.train_nemotron_decision import TrainNemotronDecisionRecipe
+    from tests.unit_tests.models.nemotron_decision.char_tokenizer import write_contract
+
+    config = Ministral3Config(
+        vocab_size=64,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        max_position_embeddings=128,
+        mask_token_id=3,
+        architectures=["NemotronForDecision"],
+        attn_implementation="sdpa",
+    )
+    model = NemotronForDecision(config)
+    checkpoint = write_contract(tmp_path / "checkpoint", readout_token_id=4)
+    model.config.save_pretrained(checkpoint)
+    recipe = TrainNemotronDecisionRecipe(
+        ConfigNode(
+            {
+                "mode": "eval",
+                "output_dir": str(tmp_path / "run"),
+                "model": {
+                    "_target_": "nemo_automodel.NeMoAutoModelForCausalLM.from_pretrained",
+                    "pretrained_model_name_or_path": str(checkpoint),
+                },
+            }
+        )
+    )
+    topology = (None, SimpleNamespace(tp_size=1, cp_size=1), None, None, None, False, None, None, False)
+    recipe_module = "nemo_automodel.recipes.decision.train_nemotron_decision"
+    with (
+        patch(
+            f"{recipe_module}.initialize_distributed",
+            return_value=SimpleNamespace(device=torch.device("cpu"), world_size=1),
+        ),
+        patch(f"{recipe_module}.setup_logging"),
+        patch(f"{recipe_module}.create_distributed_setup_from_config"),
+        patch.object(recipe, "_distributed_setup_attributes", return_value=topology),
+        patch.object(recipe.cfg.model, "instantiate", return_value=model),
+        pytest.raises(ValueError, match="readout_token_id 4 differs from the model config's mask_token_id 3"),
+    ):
+        recipe.setup()

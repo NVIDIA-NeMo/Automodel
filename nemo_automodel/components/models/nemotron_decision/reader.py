@@ -122,9 +122,14 @@ class NemotronDecisionReaderConfig(DecisionReaderConfig[PreparedQuestion]):
     """Read Nemotron 3.5 Decision checkpoints; the recipe's default ``reader``."""
 
     def prepare(self, model_path: str, revision: str | None) -> None:
-        """Reject an unsupported checkpoint, or one without a decision contract, before its weights load."""
-        require_decision_config(AutoConfig.from_pretrained(model_path, revision=revision))
-        DecisionContract.from_pretrained(model_path, revision=revision)
+        """Reject a checkpoint this reader cannot train, before its weights load.
+
+        Rejects an unsupported architecture, a checkpoint without a decision contract, and a contract whose readout
+        token is not the model config's mask token.
+        """
+        config = AutoConfig.from_pretrained(model_path, revision=revision)
+        require_decision_config(config)
+        DecisionContract.from_pretrained(model_path, revision=revision).check_readout(int(config.mask_token_id))
 
     def _build(
         self,

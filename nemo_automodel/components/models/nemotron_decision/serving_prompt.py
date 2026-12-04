@@ -30,7 +30,11 @@ The checkpoint owns its prompt contract, and training reads each question exactl
 * control tokens inside the user content are encoded as plain text, so only the template's own control tokens are
   special;
 * the template ends with the mask token, and the answer is the head's distribution at that mask restricted to the
-  option codes.
+  option codes;
+* a checkpoint trained with a state separator names it as ``state_end_token_id`` in ``decision.json``. The prompt then
+  closes the state value with that token, as the checkpoint's own preparation does: the template renders the state
+  part (``decision_part="state"``) and the question part (``decision_part="question"``), and the separator token id
+  goes between them, so user text on either side stays sanitized.
 
 An optional, explicit option shuffle (training only) permutes the options and re-codes them by position, so the model
 learns option meanings rather than codes. The permutation seed is ``crc32(f"{seed}|perm")``, independent of the coin
@@ -47,7 +51,21 @@ import zlib
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypedDict
+
+if TYPE_CHECKING:
+    from transformers import PreTrainedTokenizerFast
+
+JsonValue: TypeAlias = "str | int | float | bool | None | list[JsonValue] | dict[str, JsonValue]"
+
+
+class DecisionOption(TypedDict):
+    """One option in prompt order."""
+
+    code: str
+    label: str
+    meaning: JsonValue
+
 
 from nemo_automodel.components.models.common.decision_reader import DecisionRead
 
@@ -68,11 +86,16 @@ class DecisionContract:
         template: The Jinja decision template; it renders ``decision_content`` and ends with the mask token.
         labels: Option codes per question type, in position order.
         max_input_tokens: Longest read the checkpoint accepts, mask included.
+        state_end_token_id: Token that closes the state value in the prompt, or ``None`` for the plain JSON prompt.
+        readout_token_id: Token the answer is read at, when ``decision.json`` declares it; it must equal the model
+            config's ``mask_token_id``.
     """
 
     template: str
     labels: dict[str, tuple[str, ...]]
     max_input_tokens: int
+    state_end_token_id: int | None = None
+    readout_token_id: int | None = None
 
     @classmethod
     def from_pretrained(cls, path: str | Path, *, revision: str | None = None) -> DecisionContract:
@@ -96,13 +119,35 @@ class DecisionContract:
         max_input_tokens = config.get("max_input_tokens", 131072)
         if type(max_input_tokens) is not int or max_input_tokens < 1:
             raise ValueError(f"{DECISION_CONFIG_FILE}: max_input_tokens must be a positive integer")
-        return cls(template=template, labels=labels, max_input_tokens=max_input_tokens)
+        token_ids = {}
+        for name in ("state_end_token_id", "readout_token_id"):
+            value = config.get(name)
+            if value is not None and (type(value) is not int or value < 0):
+                raise ValueError(f"{DECISION_CONFIG_FILE}: {name} must be a non-negative integer or null")
+            token_ids[name] = value
+        if (
+            token_ids["state_end_token_id"] is not None
+            and token_ids["state_end_token_id"] == token_ids["readout_token_id"]
+        ):
+            raise ValueError(f"{DECISION_CONFIG_FILE}: state_end_token_id must differ from readout_token_id")
+        return cls(template=template, labels=labels, max_input_tokens=max_input_tokens, **token_ids)
 
     @property
     def sha256(self) -> str:
-        """Identity of the contract (template, codes and limit)."""
+        """Identity of the contract (template, codes, limit and, when set, the state separator)."""
         payload = {"template": self.template, "labels": self.labels, "max_input_tokens": self.max_input_tokens}
+        # Only a separator changes the prompt; leaving it out when unset keeps earlier identities stable.
+        if self.state_end_token_id is not None:
+            payload["state_end_token_id"] = self.state_end_token_id
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+    def check_readout(self, mask_token_id: int) -> None:
+        """Raise if ``decision.json`` declares a readout token other than the model config's mask token."""
+        if self.readout_token_id is not None and self.readout_token_id != mask_token_id:
+            raise ValueError(
+                f"{DECISION_CONFIG_FILE}: readout_token_id {self.readout_token_id} differs from the model config's "
+                f"mask_token_id {mask_token_id}"
+            )
 
 
 def _read_checkpoint_file(path: str | Path, name: str, revision: str | None) -> str:
@@ -220,13 +265,21 @@ def prepare_question(
     order = list(range(len(labels)))
     if shuffle_seed is not None:
         random.Random(perm_seed(shuffle_seed)).shuffle(order)
-    options = [{"code": codes[i], "label": labels[j], "meaning": meanings[j]} for i, j in enumerate(order)]
-    content = json.dumps(
-        {"state": state, "question": question["instructions"], "options": options},
-        ensure_ascii=False,
-        allow_nan=False,
-    )
-    ids = render_decision_ids(tokenizer, contract.template, content)
+    options: list[DecisionOption] = [
+        {"code": codes[i], "label": labels[j], "meaning": meanings[j]} for i, j in enumerate(order)
+    ]
+    separator = contract.state_end_token_id
+    if separator is None:
+        content = json.dumps(
+            {"state": state, "question": question["instructions"], "options": options},
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+        ids = render_decision_ids(tokenizer, contract.template, content)
+    else:
+        ids = _separated_ids(
+            tokenizer, contract.template, state, question["instructions"], options, separator, mask_token_id
+        )
     if not ids or ids[-1] != mask_token_id or ids.count(mask_token_id) != 1:
         raise ValueError("the decision template must produce exactly one trailing mask token")
     return PreparedQuestion(
@@ -238,8 +291,17 @@ def prepare_question(
     )
 
 
-def render_decision_ids(tokenizer: Any, template: str, content: str) -> list[int]:
-    """Token ids of ``template`` rendered around ``content``, with control tokens in ``content`` encoded as text."""
+def render_decision_ids(
+    tokenizer: Any,
+    template: str,
+    content: str,
+    *,
+    decision_part: Literal["full", "state", "question"] = "full",
+) -> list[int]:
+    """Token ids of ``template`` rendered around ``content``, with control tokens in ``content`` encoded as text.
+
+    ``decision_part`` selects the full prompt or one side of the state separator in the checkpoint template.
+    """
     control = _control_tokens(tokenizer, template)
     rendered = tokenizer.apply_chat_template(
         [{"role": "user", "content": ""}],
@@ -247,8 +309,42 @@ def render_decision_ids(tokenizer: Any, template: str, content: str) -> list[int
         decision_content=_mark(content, _pattern(control)),
         tokenize=False,
         add_generation_prompt=False,
+        decision_part=decision_part,
     )
     return _encode_marked(tokenizer, rendered)
+
+
+def _separated_ids(
+    tokenizer: PreTrainedTokenizerFast,
+    template: str,
+    state: JsonValue,
+    instructions: JsonValue,
+    options: list[DecisionOption],
+    separator: int,
+    mask_token_id: int,
+) -> list[int]:
+    """Prompt ids with ``separator`` right after the state value, as the checkpoint's preparation builds them.
+
+    The state part is ``{"state": <state>`` (the object left open); the question part starts with the comma before
+    ``"question"`` and closes the object. Each part is rendered and sanitized on its own, so the separator is the
+    only control token between them.
+    """
+    if separator not in tokenizer.added_tokens_decoder or separator == mask_token_id:
+        raise ValueError("state_end_token_id must be an added tokenizer token other than the mask token")
+    state_content = json.dumps({"state": state}, ensure_ascii=False, allow_nan=False)[:-1]
+    question_content = (
+        ", " + json.dumps({"question": instructions, "options": options}, ensure_ascii=False, allow_nan=False)[1:]
+    )
+    state_ids = render_decision_ids(tokenizer, template, state_content, decision_part="state")
+    if separator in state_ids or mask_token_id in state_ids:
+        raise ValueError(
+            "with state_end_token_id set, decision_template.jinja must render the state part without the mask or "
+            "separator token (it needs decision_part support)"
+        )
+    question_ids = render_decision_ids(tokenizer, template, question_content, decision_part="question")
+    if separator in question_ids:
+        raise ValueError("the state separator must occur exactly once in the prompt")
+    return [*state_ids, separator, *question_ids]
 
 
 def _control_tokens(tokenizer: Any, template: str) -> tuple[str, ...]:
