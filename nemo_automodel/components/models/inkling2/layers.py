@@ -27,7 +27,7 @@ from torch.nn import functional as F
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.common.lm_head import LMHead
 from nemo_automodel.components.moe.config import MoEConfig
-from nemo_automodel.components.moe.experts import GroupedExperts, GroupedExpertsDeepEP, is_gated_activation
+from nemo_automodel.components.moe.experts import GroupedExperts, GroupedExpertsDeepEP
 from nemo_automodel.components.moe.layers import Gate, MoE
 
 from .config import Inkling2TextConfig
@@ -184,14 +184,33 @@ def _validate_moe_config(config: Inkling2TextConfig, moe_config: MoEConfig) -> N
         or moe_config.expert_bias
         or moe_config.moe_latent_size is not None
         or moe_config.layer_configs is not None
-        or not is_gated_activation(moe_config.expert_activation)
     ):
         raise ValueError(
             "Inkling2 MoE does not support shared experts, router/expert biases, latent projections, "
-            "per-layer MoE configs, or non-gated expert activations"
+            "or per-layer MoE configs"
         )
     if moe_config.dtype not in (torch.float32, torch.bfloat16) or moe_config.gate_dtype != torch.float32:
         raise ValueError("Inkling2 MoE requires float32/bfloat16 compute dtype and float32 gate_dtype")
+    if (
+        moe_config.expert_activation != MoEConfig.expert_activation
+        or moe_config.activation_alpha != MoEConfig.activation_alpha
+        or moe_config.activation_limit != MoEConfig.activation_limit
+        or moe_config.swiglu_limit != MoEConfig.swiglu_limit
+        or moe_config.swiglu_clamp_after_activation != MoEConfig.swiglu_clamp_after_activation
+        or moe_config.shared_expert_gate != MoEConfig.shared_expert_gate
+        or moe_config.shared_expert_inter_dim != MoEConfig.shared_expert_inter_dim
+        or moe_config.shared_expert_activation != MoEConfig.shared_expert_activation
+        or moe_config.inter_dim != config.intermediate_size
+        or moe_config.force_e_score_correction_bias != config.use_gate_bias
+        or not moe_config.router_weights_fp32
+    ):
+        raise ValueError(
+            "Inkling2 experts always run the model's capped SwiGLU with FP32 routing weights, no shared "
+            "experts, inter_dim=intermediate_size and the gate bias of use_gate_bias; leave "
+            "expert_activation, activation_alpha, activation_limit, swiglu_limit, "
+            "swiglu_clamp_after_activation, shared_expert_*, inter_dim, force_e_score_correction_bias and "
+            "router_weights_fp32 at those values"
+        )
 
 
 class Inkling2MoE(MoE):

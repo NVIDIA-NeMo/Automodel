@@ -297,12 +297,46 @@ def test_moe_overrides_and_moe_config_wire_routing_replay() -> None:
             ({"dim": 32}, "dimensions must match"),
             ({"router_bias": True}, "does not support shared experts"),
             ({"n_shared_experts": 1}, "does not support shared experts"),
-            ({"expert_activation": "relu2"}, "does not support shared experts"),
             ({"gate_dtype": "bfloat16"}, "float32 gate_dtype"),
             ({"dtype": "float16"}, "float32/bfloat16 compute dtype"),
+            ({"expert_activation": "relu2"}, "capped SwiGLU with FP32 routing weights"),
+            ({"expert_activation": "geglu"}, "capped SwiGLU with FP32 routing weights"),
+            ({"expert_activation": "quick_geglu"}, "capped SwiGLU with FP32 routing weights"),
+            ({"expert_activation": "swigluoai"}, "capped SwiGLU with FP32 routing weights"),
+            ({"activation_alpha": 1.0}, "capped SwiGLU with FP32 routing weights"),
+            ({"activation_limit": 5.0}, "capped SwiGLU with FP32 routing weights"),
+            ({"swiglu_limit": 2.0}, "capped SwiGLU with FP32 routing weights"),
+            ({"swiglu_clamp_after_activation": True}, "capped SwiGLU with FP32 routing weights"),
+            ({"shared_expert_gate": True}, "capped SwiGLU with FP32 routing weights"),
+            ({"shared_expert_inter_dim": 16}, "capped SwiGLU with FP32 routing weights"),
+            ({"shared_expert_activation": "relu2"}, "capped SwiGLU with FP32 routing weights"),
+            ({"inter_dim": 32}, "capped SwiGLU with FP32 routing weights"),
+            (
+                {"force_e_score_correction_bias": not text_config.use_gate_bias},
+                "capped SwiGLU with FP32 routing weights",
+            ),
+            ({"router_weights_fp32": False}, "capped SwiGLU with FP32 routing weights"),
         ):
             with pytest.raises(ValueError, match=pattern):
                 Inkling2ForCausalLM(text_config, moe_overrides=bad_overrides)
+        for bad_factory in (
+            lambda: Inkling2ForCausalLM.from_config(text_config, moe_overrides={"router_weights_fp32": False}),
+            lambda: _init_model(
+                Inkling2ForCausalLM,
+                pretrained_model_name_or_path_or_config=text_config,
+                attn_implementation="eager",
+                torch_dtype=torch.float32,
+                quantization_config=None,
+                force_hf=False,
+                device_map=None,
+                moe_overrides={"router_weights_fp32": False},
+            ),
+            lambda: Inkling2ForConditionalGeneration.from_config(
+                vlm_config, moe_overrides={"router_weights_fp32": False}
+            ),
+        ):
+            with pytest.raises(ValueError, match="capped SwiGLU with FP32 routing weights"):
+                bad_factory()
         bad_layer_cfg = Inkling2MoE.default_moe_config(text_config, dtype=torch.float32)
         bad_layer_cfg.layer_configs = {0: bad_layer_cfg}
         with pytest.raises(ValueError, match="per-layer MoE configs"):
