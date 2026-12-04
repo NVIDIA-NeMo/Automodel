@@ -30,7 +30,6 @@ import inspect
 import logging
 import pathlib
 import time
-from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
@@ -108,6 +107,7 @@ from nemo_automodel.components.models.common.packing import (
 from nemo_automodel.components.quantization.fp8 import build_fp8_config
 from nemo_automodel.components.speculative.mtp import compute_mtp_prefix_hits, simulated_accept_length
 from nemo_automodel.components.training.domain_mixture import WEIGHTED_AGGREGATE_NAME
+from nemo_automodel.components.training.loop_schedule import LoopScheduled
 from nemo_automodel.components.training.model_output_utils import get_final_hidden_states
 from nemo_automodel.components.training.rng import ScopedRNG, StatefulRNG
 from nemo_automodel.components.training.utils import (
@@ -143,29 +143,6 @@ logger = logging.getLogger(__name__)
 # ---------------------------
 #  Stateless helper functions
 # ---------------------------
-def _model_training_hooks(
-    model_part: nn.Module,
-) -> tuple[
-    Callable[[int, torch.distributed.ProcessGroup | None], dict[str, float] | None] | None,
-    Callable[[Optimizer], None] | None,
-]:
-    """Return a model part's optional ``(on_train_step_start, on_optimizer_step)`` hooks, ``None`` where absent.
-
-    Model parts are arbitrary ``nn.Module`` classes (Automodel's own and Transformers') with no shared interface
-    for optional per-step training hooks, so this is the one place that looks them up by name, on the module that
-    DDP wraps (DDP does not expose its module's methods).
-
-    Args:
-        model_part: A model part as held by the recipe (possibly DDP-wrapped).
-
-    Returns:
-        The bound ``on_train_step_start(step, dp_group)`` and ``on_optimizer_step(optimizer)`` methods of the model,
-        each ``None`` when the model does not define it.
-    """
-    owner = unwrap_ddp_model(model_part)
-    return getattr(owner, "on_train_step_start", None), getattr(owner, "on_optimizer_step", None)
-
-
 def _get_model_name(cfg_model):
     if cfg_model.get("pretrained_model_name_or_path", None) is not None:
         return cfg_model.pretrained_model_name_or_path
@@ -1254,6 +1231,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         num_label_tokens,
         num_batches,
         is_train: bool = True,
+        num_loops: int | None = None,
     ):
         """Run one local batch and accumulate its loss and optional gradients.
 
@@ -1270,6 +1248,8 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             num_label_tokens: Global supervised-token count for loss normalization.
             num_batches: Number of microbatches in the accumulation window.
             is_train: Whether to backpropagate the combined main and MTP loss.
+            num_loops: The step's recurrent loop count for a looped LM (:meth:`_draw_num_loops`), passed to the
+                forward; ``None`` passes none.
         """
         if self.pp_enabled and "_packed_seq_ids" in batch:
             # Flat Flash offsets span the whole local batch and cannot be split
@@ -1408,6 +1388,8 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             )
             with train_ctx(), sync_ctx, te_ctx:
                 batch = filter_forward_kwargs(model, batch)
+                if num_loops is not None:  # only looped LMs (LoopScheduled) take num_loops
+                    batch["num_loops"] = num_loops
                 if isinstance(self.loss_fn, LinearCrossEntropy):
                     # use num_logits_to_keep to avoid full logits matrix in memory
                     out = model(**{**batch, "logits_to_keep": 1, "output_hidden_states": True})
@@ -1643,7 +1625,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
 
         num_batches = len(batches)
         self._set_moe_aux_loss_backward_scale(num_batches=num_batches, num_label_tokens=num_label_tokens)
-        hook_metrics = self._run_train_step_start_hooks()
+        num_loops = self._draw_num_loops()
 
         loss_buffer = []
 
@@ -1654,7 +1636,12 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                 prepare_for_final_backward(self.model_parts, pp_enabled=self.pp_enabled)
 
             self._forward_backward_step(
-                i, batch, loss_buffer=loss_buffer, num_label_tokens=num_label_tokens, num_batches=num_batches
+                i,
+                batch,
+                loss_buffer=loss_buffer,
+                num_label_tokens=num_label_tokens,
+                num_batches=num_batches,
+                num_loops=num_loops,
             )
 
             if i == 0:
@@ -1686,8 +1673,6 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         for opt in self.optimizer:
             opt.step()
             opt.zero_grad()
-
-        self._run_optimizer_step_hooks()
 
         if hasattr(self.model_parts[0], "update_moe_gate_bias"):
             for mp in self.model_parts:
@@ -1746,7 +1731,8 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         if self.pack_size:
             # Share of the step's pack capacity holding tokens rather than padding.
             metrics["pack_fill"] = num_tokens_in_batch / (num_packs * self.pack_size)
-        metrics.update(hook_metrics)
+        if num_loops is not None:
+            metrics["num_loops"] = float(num_loops)
         if domain_label_counts is not None:
             total_domain_labels = max(int(domain_label_counts.sum().item()), 1)
             for name, count in zip(self.domain_mixture.names, domain_label_counts.tolist()):
@@ -1759,38 +1745,20 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             metrics=metrics,
         )
 
-    def _run_train_step_start_hooks(self) -> dict[str, float]:
-        """Call the optional ``on_train_step_start(step, dp_group)`` hook of each model part.
-
-        Models use it for per-step training state, e.g. a looped model drawing its number of loops. The
-        returned metrics are logged with the step.
+    def _draw_num_loops(self) -> int | None:
+        """Draw this rank's recurrent loop count for the current step of a looped LM.
 
         Returns:
-            The merged metric dicts returned by the hooks (``{}`` when no model part defines the hook). Each hook gets
-            the current step and the data-parallel process group without context parallelism.
+            ``None`` unless the model is a :class:`LoopScheduled` with a ``loop_schedule``. Otherwise the schedule's
+            count for the current step on this rank of the data-parallel group without context parallelism: every
+            training forward of the step runs it (``num_loops``) and the step logs it.
         """
-        metrics = {}
-        for mp in self.model_parts:
-            hook = _model_training_hooks(mp)[0]
-            if hook is not None:
-                metrics.update(hook(self.step_scheduler.step, self._get_dp_process_group(include_cp=False)) or {})
-        return metrics
-
-    def _run_optimizer_step_hooks(self) -> None:
-        """Call the optional ``on_optimizer_step(optimizer)`` hook of each model part after the update.
-
-        Models use it to restore parameter constraints that the optimizer update breaks, e.g. nGPT models
-        projecting their weights back onto the unit sphere.
-
-        Returns:
-            None. The hook is called once per (model part, optimizer) pair and may update parameters and optimizer
-            state in place.
-        """
-        for mp in self.model_parts:
-            hook = _model_training_hooks(mp)[1]
-            if hook is not None:
-                for opt in self.optimizer:
-                    hook(opt)
+        model = unwrap_ddp_model(self.model_parts[0])
+        if not isinstance(model, LoopScheduled) or model.loop_schedule is None:
+            return None
+        dp_group = self._get_dp_process_group(include_cp=False)
+        dp_rank, dp_size = (dp_group.rank(), dp_group.size()) if dp_group is not None else (0, 1)
+        return model.loop_schedule(self.step_scheduler.step, dp_rank, dp_size)
 
     @torch.no_grad()
     def _run_validation_epoch(self, val_dataloader):

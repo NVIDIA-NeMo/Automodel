@@ -26,6 +26,7 @@ from torch.distributed.tensor import DTensor, Replicate
 
 from nemo_automodel.components.loss.masked_ce import MaskedCrossEntropy
 from nemo_automodel.components.moe.megatron.moe_utils import MoEAuxLossAutoScaler
+from nemo_automodel.components.training.loop_schedule import LoopScheduled
 from nemo_automodel.recipes.llm import kd as llm_kd
 
 
@@ -246,96 +247,47 @@ def test_llm_kd_validation_uses_loss_ignore_index(monkeypatch):
     assert metrics.metrics["val_loss"] == pytest.approx(1.0)
 
 
-class _HookedModel(_MixedMeshModel):
-    """Records the optional model training hooks the recipe calls around the optimizer step."""
+class _LoopedModel(_MixedMeshModel, LoopScheduled):
+    """A looped student whose loop schedule draws 2 loops at every step."""
 
     def __init__(self, expert_mesh: DeviceMesh, dense_mesh: DeviceMesh) -> None:
-        """Create the parameters (see :class:`_MixedMeshModel`) and an empty event log.
+        """Create the parameters (see :class:`_MixedMeshModel`) and the schedule.
 
         Args:
             expert_mesh: Mesh of the ``expert`` parameter.
             dense_mesh: Mesh of the ``dense`` parameter.
         """
         super().__init__(expert_mesh, dense_mesh)
-        self.events = []
+        self.draws = []
+        self.loop_schedule = self._draw
 
-    def on_train_step_start(self, step, dp_group):
-        """Record the step-start hook.
+    def _draw(self, step: int, dp_rank: int, dp_size: int) -> int:
+        """Record the draw.
 
         Args:
             step: Training step passed by the recipe.
-            dp_group: Data-parallel process group passed by the recipe.
+            dp_rank: Data-parallel rank passed by the recipe.
+            dp_size: Data-parallel size passed by the recipe.
 
         Returns:
-            The metrics ``{"num_loops": 2.0}``.
+            2 loops.
         """
-        self.events.append(("step_start", step, dp_group))
-        return {"num_loops": 2.0}
-
-    def on_optimizer_step(self, optimizer):
-        """Record the optimizer-step hook with the value of the ``dense`` parameter (a replicated ``[1]`` DTensor).
-
-        Args:
-            optimizer: The optimizer that stepped.
-        """
-        # Called after the update: the parameter already holds the stepped value.
-        self.events.append(("optimizer_step", optimizer, self.dense.to_local().item()))
+        self.draws.append((step, dp_rank, dp_size))
+        return 2
 
 
-@pytest.mark.parametrize("pp_enabled", [False, True])
-def test_llm_kd_step_calls_model_training_hooks(single_rank_gloo, pp_enabled):
-    """KD calls the student's step-start hook before the forward and its optimizer hook after the update."""
+def test_llm_kd_step_passes_the_students_drawn_loop_count(single_rank_gloo):
+    """KD draws a looped student's loop count once per step, passes it to every student forward and logs it."""
     expert_mesh = DeviceMesh("cpu", torch.tensor([0]), mesh_dim_names=("ep",))
     dense_mesh = DeviceMesh("cpu", torch.tensor([0]), mesh_dim_names=("dp_shard_cp",))
-    model = _HookedModel(expert_mesh, dense_mesh)
+    model = _LoopedModel(expert_mesh, dense_mesh)
     _set_grads(model, expert_grad=0.0, dense_grad=1.0)
+    recipe = _make_recipe(model, DeviceMesh("cpu", torch.tensor([0]), mesh_dim_names=("tp",)), expert_mesh)
+    recipe._get_dp_process_group = lambda include_cp=False: None
+    recipe._forward_backward_step = Mock(return_value=(torch.tensor(1.0), torch.tensor(0.75), torch.tensor(0.25)))
 
-    if pp_enabled:
-        pp_mesh = DeviceMesh("cpu", torch.tensor([0]), mesh_dim_names=("pp",))
-        device_mesh = Mock()
-        device_mesh.mesh_dim_names = ("pp", "tp")
-        device_mesh.mesh = torch.tensor([0])
-        device_mesh.__getitem__ = Mock(
-            side_effect=lambda axis: pp_mesh if axis == "pp" else Mock(size=Mock(return_value=1))
-        )
-    else:
-        device_mesh = DeviceMesh("cpu", torch.tensor([0]), mesh_dim_names=("tp",))
-    recipe = _make_recipe(model, device_mesh, expert_mesh)
-    recipe._get_dp_process_group = lambda include_cp=True: None
+    metrics = recipe._run_train_optim_step([{"labels": torch.tensor([[1, 2]])}] * 2, max_grad_norm=None)
 
-    def forward(*args, **kwargs):
-        """Stand-in for the recipe's forward/backward step that records the call.
-
-        Args:
-            *args: The recipe's positional arguments (micro-batch index and batch dict with a ``labels`` tensor
-                ``[1, 2]``); ignored.
-            **kwargs: The recipe's keyword arguments. With pipeline parallelism, ``loss_buffer`` (a list) is
-                appended to in place with a 0-d fp32 ``1.0``.
-
-        Returns:
-            ``None`` with pipeline parallelism, else the 0-d fp32 ``(local_loss, kd_loss, ce_loss)`` that
-            ``_forward_backward_step`` returns.
-        """
-        model.events.append("forward")
-        if pp_enabled:
-            kwargs["loss_buffer"].append(torch.tensor(1.0))
-            return None
-        return torch.tensor(1.0), torch.tensor(0.75), torch.tensor(0.25)
-
-    if pp_enabled:
-        recipe.pp_enabled = True
-        recipe.pp = SimpleNamespace(pp_batch_size=1, pp_microbatch_size=1)
-        recipe.dist_env = SimpleNamespace(device=torch.device("cpu"), rank=0, is_main=True)
-        recipe._forward_backward_step_pp = Mock(
-            side_effect=lambda i, batch, loss_buffer, num_label_tokens, num_batches: forward(loss_buffer=loss_buffer)
-        )
-    else:
-        recipe._forward_backward_step = Mock(side_effect=forward)
-
-    metrics = recipe._run_train_optim_step([{"labels": torch.tensor([[1, 2]])}], max_grad_norm=None)
-
-    assert [e if isinstance(e, str) else e[0] for e in model.events] == ["step_start", "forward", "optimizer_step"]
-    assert model.events[0][1:] == (1, None)
-    assert model.events[2][1] is recipe.optimizer[0]
-    assert model.events[2][2] < 20.0  # the hook saw the updated parameter
+    assert model.draws == [(1, 0, 1)]  # once per step: the recipe's step, one rank
+    assert [call.kwargs["num_loops"] for call in recipe._forward_backward_step.call_args_list] == [2, 2]
     assert metrics.metrics["num_loops"] == 2.0

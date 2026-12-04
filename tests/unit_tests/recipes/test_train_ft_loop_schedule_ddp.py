@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The fine-tuning recipe finds a model's optional training hooks when the model is wrapped in DDP."""
+"""The fine-tuning recipe draws a looped model's loop count when the model is wrapped in DDP."""
 
 from types import SimpleNamespace
 
@@ -59,7 +59,7 @@ def _tiny_dory() -> DoryForCausalLM:
 
 
 def _run(rank: int, world_size: int, init_file: str) -> None:
-    """One gloo rank: run the recipe's training hooks on a DDP-wrapped Dory around one Adam step.
+    """One gloo rank: draw the step's loop count of a DDP-wrapped Dory and train one step with it.
 
     Args:
         rank: Global rank.
@@ -67,37 +67,29 @@ def _run(rank: int, world_size: int, init_file: str) -> None:
         init_file: Path of the file used for the process-group rendezvous.
 
     Raises:
-        AssertionError: If the step-start hook did not see the data-parallel group or the nGPT weights are not
-            back on the unit sphere after the optimizer-step hook.
+        AssertionError: If the recipe's draw is not the schedule's count of this rank of the data-parallel group.
     """
     dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=world_size)
     try:
         torch.manual_seed(0)
         model = _tiny_dory().train()
         ddp = nn.parallel.DistributedDataParallel(model)
-        optimizer = torch.optim.Adam(ddp.parameters(), lr=1e-2)
         recipe = object.__new__(TrainFinetuneRecipeForNextTokenPrediction)
         recipe.model_parts = [ddp]
-        recipe.optimizer = [optimizer]
         recipe.step_scheduler = SimpleNamespace(step=4)
         recipe._get_dp_process_group = lambda include_cp=False: dist.group.WORLD
 
-        metrics = recipe._run_train_step_start_hooks()
-        assert metrics.get("num_loops") == float(model._train_num_loops)
-        draws = [None] * world_size
-        dist.all_gather_object(draws, model._train_num_loops)
-        assert 1 in draws  # the rotating one-loop rank: the schedule saw the data-parallel group
+        num_loops = recipe._draw_num_loops()
 
+        assert num_loops == model.loop_schedule(4, rank, world_size)
+        draws = [None] * world_size
+        dist.all_gather_object(draws, num_loops)
+        assert 1 in draws  # the rotating one-loop rank: the schedule saw the data-parallel group
         ids = torch.randint(0, 128, (2, 9), generator=torch.Generator().manual_seed(rank))
-        ddp(input_ids=ids, labels=ids).loss.backward()
-        optimizer.step()
-        recipe._run_optimizer_step_hooks()
-        for name, weight, axis in model.ngpt_weight_specs():
-            norms = weight.detach().float().norm(dim=axis)
-            torch.testing.assert_close(norms, torch.ones_like(norms), atol=1e-5, rtol=0, msg=name)
+        ddp(input_ids=ids, labels=ids, num_loops=num_loops).loss.backward()  # different loop counts per rank
     finally:
         dist.destroy_process_group()
 
 
-def test_model_training_hooks_run_under_ddp(tmp_path):
+def test_the_recipe_draws_a_ddp_wrapped_models_loop_count(tmp_path):
     mp.spawn(_run, args=(2, str(tmp_path / "init")), nprocs=2, join=True)

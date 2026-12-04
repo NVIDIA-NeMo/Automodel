@@ -12,11 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tensor- and context-parallel Dory against the single-device model.
+"""Tensor-, context- and data-parallel Dory against the single-device model.
 
 Each distributed test runs one multi-process world and compares, on every rank, the parallel model with an unsharded
 copy of the same weights: logits, loss, gradients (gathered with ``full_tensor``) and the parameters after optimizer
-steps followed by the nGPT renormalization (``on_optimizer_step``).
+steps, which end with the projection onto the unit hypersphere that the optimizer configs register.
 """
 
 import copy
@@ -35,12 +35,13 @@ from torch.distributed.tensor.parallel import parallelize_module
 from nemo_automodel.components.distributed.config import DistributedSetup, FSDP2Config
 from nemo_automodel.components.distributed.mesh import ParallelismSizes
 from nemo_automodel.components.models.common import BackendConfig
-from nemo_automodel.components.models.dory.model import DoryForCausalLM
+from nemo_automodel.components.models.dory.model import DoryForCausalLM, LoopSchedule
 from nemo_automodel.components.models.dory.parallelization import (
     PARALLELIZER,
     _configure_context_parallel_attention,
     dory_tensor_parallel_plan,
 )
+from nemo_automodel.components.optim.optimizer import build_optimizer_config
 from tests.unit_tests.models.dory.test_dory_model import tiny_config
 
 requires_two_gpus = pytest.mark.skipif(
@@ -60,7 +61,7 @@ def _full(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.full_tensor() if isinstance(tensor, DTensor) else tensor
 
 
-def _model_pair(config, backend, device, dtype):
+def _model_pair(config, backend, device, dtype, **options):
     """A reference model and a copy to parallelize. The per-channel vectors are randomized, so a scale sharded out of
     step with its projection rows changes the result.
 
@@ -69,12 +70,13 @@ def _model_pair(config, backend, device, dtype):
         backend: Kernel selection.
         device: Device of both models.
         dtype: Parameter dtype of both models.
+        **options: Training-only constructor arguments of both models (e.g. ``loop_schedule``).
 
     Returns:
         ``(reference, copy)``: two identical :class:`DoryForCausalLM` instances (seed 0).
     """
     torch.manual_seed(0)
-    reference = DoryForCausalLM(config, backend=backend)
+    reference = DoryForCausalLM(config, backend=backend, **options)
     with torch.no_grad():
         for param in reference.parameters():
             if param.ndim == 1:
@@ -203,8 +205,11 @@ def _tensor_parallel_worker(rank: int, world_size: int, rendezvous: str, device_
         ids = torch.randint(0, config.vocab_size, (2 * dp_size, 12), generator=torch.Generator().manual_seed(1))
         ids = ids.to(device)
         rows = slice(2 * dp_rank, 2 * dp_rank + 2)
-        optimizer = torch.optim.SGD(model.parameters(), lr=0.5)
-        reference_optimizer = torch.optim.SGD(reference.parameters(), lr=0.5)
+        # Built as the recipes build a YAML ``_target_`` optimizer: every step ends by projecting the weights (here the
+        # sharded DTensors) back onto the unit hypersphere.
+        sgd = build_optimizer_config(torch.optim.SGD, {"lr": 0.5})
+        (optimizer,) = sgd.build(model, device_mesh=mesh)
+        (reference_optimizer,) = sgd.build(reference)
         # FP32 everywhere: the parallel model differs from the reference only by the order of the TP / DP reductions
         # (all-reduced norms and row-parallel outputs, FSDP gradient averages): ~1e-7 relative on the activations.
         # Gradients are sums over all tokens (the recurrent weights also over loops) whose GPU kernels split the
@@ -228,12 +233,10 @@ def _tensor_parallel_worker(rank: int, world_size: int, rendezvous: str, device_
                     _full(param.grad), reference_params[name].grad, **grad_tolerance, msg=lambda m, n=name: f"{n}: {m}"
                 )
 
-            # The step leaves the weights off the unit sphere; on_optimizer_step projects them back, reducing the
-            # norms over the mesh dimensions that shard them.
+            # The update leaves the weights off the unit hypersphere; the projection that ends each step puts them
+            # back, reducing the norms over the mesh dimensions that shard them.
             optimizer.step()
             reference_optimizer.step()
-            model.on_optimizer_step(optimizer)
-            reference.on_optimizer_step(reference_optimizer)
             for name, param in model.named_parameters():
                 torch.testing.assert_close(
                     _full(param.detach()),
@@ -243,7 +246,7 @@ def _tensor_parallel_worker(rank: int, world_size: int, rendezvous: str, device_
                 )
             optimizer.zero_grad()
             reference_optimizer.zero_grad()
-        for name, weight, axis in model.ngpt_weight_specs():
+        for name, weight, axis in model.weight_specs():
             norms = _full(weight.detach()).norm(dim=axis)
             torch.testing.assert_close(
                 norms, torch.ones_like(norms), rtol=0, atol=1e-5, msg=lambda m, n=name: f"{n}: {m}"
@@ -269,6 +272,78 @@ def test_tensor_parallel_matches_single_device_cpu(tmp_path: Path, world_size: i
 def test_tensor_parallel_matches_single_device_gpu(tmp_path: Path) -> None:
     """TP2 on NCCL with the Triton nGPT kernels: logits, loss, gradients and renormalized SGD steps match."""
     mp.spawn(_tensor_parallel_worker, args=(2, (tmp_path / "rendezvous").as_uri(), "cuda", 2), nprocs=2, join=True)
+
+
+def _loop_schedule_worker(rank: int, world_size: int, rendezvous: str) -> None:
+    """One gloo rank of FSDP2 mixed-depth training against a single-device model, driven as the trainer drives it.
+
+    The recurrent block (blocks 2-5) is in the root FSDP unit, as a ``loop_schedule`` with data parallelism requires.
+    Every step each rank runs ``num_loops = schedule(step, rank, world_size)``: with ``one_loop_rank_fraction=0.5``
+    one of the two ranks runs a single loop, so the ranks run different loop counts.
+
+    Args:
+        rank: Global rank.
+        world_size: Number of (data-parallel) ranks.
+        rendezvous: ``init_method`` URL of the process group.
+
+    Raises:
+        AssertionError: If a step runs another loop count than the rank's draw, the ranks never run different counts,
+            or the loss or the parameters after the SGD step differ from the reference.
+    """
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=world_size)
+    try:
+        config = tiny_config()
+        backend = BackendConfig(attn="sdpa", linear="torch", rope_fusion=False)
+        schedule = LoopSchedule(max_loops=3, one_loop_rank_fraction=0.5)
+        reference, model = _model_pair(
+            config, backend, torch.device("cpu"), torch.float32, loop_schedule=schedule, fsdp_root_layers="2-5"
+        )
+        model, _ = _parallelize(model, world_size, torch.float32)
+        ids = torch.randint(0, config.vocab_size, (2 * world_size, 12), generator=torch.Generator().manual_seed(1))
+        rows = [slice(2 * r, 2 * r + 2) for r in range(world_size)]
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.5)
+        reference_optimizer = torch.optim.SGD(reference.parameters(), lr=0.5)
+        calls = []
+        model.backbone.layers[config.n_input_layers].register_forward_hook(lambda *_: calls.append(1))
+        counts_per_step = []
+        for step in range(3):
+            counts = [schedule(step, r, world_size) for r in range(world_size)]
+            counts_per_step.append(counts)
+            calls.clear()
+            out = model(input_ids=ids[rows[rank]], labels=ids[rows[rank]], num_loops=counts[rank])
+            assert len(calls) == counts[rank]
+            # Every rank's micro-batch at its own count, averaged as FSDP2 averages the gradients.
+            expected = (
+                sum(reference(input_ids=ids[r], labels=ids[r], num_loops=k).loss for r, k in zip(rows, counts))
+                / world_size
+            )
+            loss = out.loss.detach().clone()
+            dist.all_reduce(loss)  # each rank holds the mean over equally many tokens
+            torch.testing.assert_close(loss / world_size, expected, rtol=1e-5, atol=1e-5)
+            out.loss.backward()
+            expected.backward()
+            optimizer.step()
+            reference_optimizer.step()
+            optimizer.zero_grad()
+            reference_optimizer.zero_grad()
+            reference_params = dict(reference.named_parameters())
+            for name, param in model.named_parameters():
+                torch.testing.assert_close(
+                    _full(param.detach()),
+                    reference_params[name].detach(),
+                    rtol=1e-4,
+                    atol=1e-5,
+                    msg=lambda m, n=name: f"{n}: {m}",
+                )
+        assert any(len(set(counts)) > 1 for counts in counts_per_step)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.cpu_only
+def test_loop_schedule_under_fsdp2_matches_single_device(tmp_path: Path) -> None:
+    """FSDP2 over 2 ranks (gloo, CPU kernels), recurrent block in the root unit: per-rank loop counts match."""
+    mp.spawn(_loop_schedule_worker, args=(2, (tmp_path / "rendezvous").as_uri()), nprocs=2, join=True)
 
 
 def _packed_batch(config, lengths, device):
@@ -436,6 +511,12 @@ def test_tensor_parallel_rejects_unsupported_configurations():
     model.backend = SimpleNamespace(linear="te", te_quantization=None)
     with pytest.raises(ValueError, match="backend.linear='torch'"):
         PARALLELIZER._validate_tp_mesh(model, _FakeMesh(tp=2))
+
+
+def test_loop_schedule_with_data_parallelism_needs_the_recurrent_block_in_the_root_unit():
+    model = DoryForCausalLM(tiny_config(), loop_schedule=LoopSchedule(max_loops=4, one_loop_rank_fraction=0.5))
+    with pytest.raises(ValueError, match="fsdp_root_layers to cover 2-5"):
+        PARALLELIZER._apply(model, _FakeMesh(dp=2, tp=1))
 
 
 def test_context_parallel_requires_te_attention_and_packed_input():

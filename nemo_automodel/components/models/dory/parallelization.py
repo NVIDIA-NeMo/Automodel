@@ -58,6 +58,7 @@ from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, OffloadPoli
 from torch.distributed.tensor import Replicate, Shard, distribute_tensor
 from torch.distributed.tensor.parallel import ColwiseParallel, ParallelStyle, RowwiseParallel
 
+from nemo_automodel.components.distributed.mesh_utils import get_flat_mesh
 from nemo_automodel.components.distributed.multimodal_fsdp import FrozenMultimodalSharding
 from nemo_automodel.components.distributed.optimized_tp_plans import VocabParallelEmbedding
 from nemo_automodel.components.distributed.parallelizer import ModelParallelizer
@@ -123,6 +124,26 @@ class _MixerTensorParallel(ParallelStyle):
                 te_attn.num_gqa_groups_per_partition = te_attn.num_gqa_groups // tp_size
                 te_attn.set_tensor_parallel_group(attention.tp_group)
         return module
+
+
+def _check_recurrent_block_is_root_owned(dory: "DoryForCausalLM") -> None:
+    """Check that every recurrent block is in ``fsdp_root_layers``.
+
+    Args:
+        dory: The Dory model.
+
+    Raises:
+        ValueError: Listing the recurrent blocks that are missing.
+    """
+    c = dory.config
+    owned = set(dory.fsdp_root_layers)
+    missing = [i for i in range(c.n_input_layers, c.n_input_layers + c.n_recurrent_layers) if i not in owned]
+    if missing:
+        raise ValueError(
+            "loop_schedule with data parallelism needs the recurrent block owned by the root FSDP unit: set "
+            f"fsdp_root_layers to cover {c.n_input_layers}-{c.n_input_layers + c.n_recurrent_layers - 1} "
+            f"(missing {missing})"
+        )
 
 
 def dory_tensor_parallel_plan(model: nn.Module) -> dict[str, ParallelStyle]:
@@ -278,9 +299,13 @@ class DoryModelParallelizer(ModelParallelizer):
             The parallelized model (parameters become DTensors, sharded over the tensor-parallel and FSDP meshes).
 
         Raises:
-            ValueError: For ``sequence_parallel=True`` or a custom ``tp_shard_plan`` under tensor parallelism, or
-                context parallelism without Transformer Engine attention.
+            ValueError: For ``sequence_parallel=True`` or a custom ``tp_shard_plan`` under tensor parallelism, context
+                parallelism without Transformer Engine attention, or a ``loop_schedule`` with more than one
+                data-parallel rank while ``fsdp_root_layers`` misses a recurrent block.
         """
+        dory = cast("DoryForCausalLM", model)
+        if dory.loop_schedule is not None and get_flat_mesh(device_mesh, "dp").size() > 1:
+            _check_recurrent_block_is_root_owned(dory)
         if device_mesh[tp_mesh_name].size() > 1:
             if sequence_parallel:
                 raise ValueError("Dory tensor parallelism does not support sequence_parallel=True.")

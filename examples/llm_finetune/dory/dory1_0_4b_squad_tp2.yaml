@@ -22,9 +22,8 @@
 #   automodel examples/llm_finetune/dory/dory1_0_4b_squad_tp2.yaml --nproc-per-node 8
 # Adjust --nproc-per-node to the number of GPUs available on your machine.
 #
-# nGPT keeps its weights on the unit sphere: after every optimizer step the recipe calls the model's
-# on_optimizer_step hook, which renormalizes them. The optimizer follows the nGPT recipe: Adam without weight
-# decay, no warmup and a cosine decay to 0.
+# nGPT keeps its weights on the unit hypersphere: the optimizer projects them back onto it after every step. The
+# optimizer follows the nGPT recipe: Adam without weight decay, no warmup and a cosine decay to 0.
 
 recipe: TrainFinetuneRecipeForNextTokenPrediction
 

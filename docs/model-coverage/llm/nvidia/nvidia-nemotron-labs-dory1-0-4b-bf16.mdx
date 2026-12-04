@@ -6,7 +6,7 @@ slug: model-coverage/large-language-models/nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4
 
 NeMo AutoModel supports [NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16), a looped decoder.
 An input block, a recurrent block that runs several times (two loops by default), and an output block are built from nGPT layers.
-Their hidden states and canonical weights stay on the unit sphere.
+Their hidden states and canonical weights stay on the unit hypersphere.
 NeMo AutoModel runs its own `DoryForCausalLM` with fused projections and Triton nGPT kernels, so the checkpoint loads without remote code.
 
 ## Fine-Tune Dory1.0-4B
@@ -36,7 +36,7 @@ automodel examples/llm_finetune/dory/dory1_0_4b_squad.yaml --nproc-per-node 8
 | Advanced | - |
 
 <Note>
-nGPT weights must stay on the unit sphere. After every optimizer step the recipe calls the model's `on_optimizer_step` hook, which renormalizes them, also for FSDP2 shards and CPU-offloaded parameters.
+nGPT weights must stay on the unit hypersphere. `DoryForCausalLM` is a `UnitHypersphereWeights` model (`nemo_automodel.components.optim.hypersphere`): every optimizer that AutoModel builds for it projects the weights listed by `weight_specs()` back onto the hypersphere after every step, whatever the optimizer (including Transformer Engine `FusedAdam` master weights), also for FSDP2 shards and CPU-offloaded parameters. A trainer that builds its own optimizer calls `register_hypersphere_projection(optimizer, model)` once.
 The optimizer follows the nGPT recipe: Adam without weight decay, no warmup, and a cosine decay to 0.
 
 </Note>
@@ -71,7 +71,7 @@ The nGPT renormalization after each optimizer step stays correct for every TP an
 
 | Argument | Effect |
 | --- | --- |
-| `loop_schedule` | A `LoopSchedule` that draws the number of recurrent loops per step, optionally one loop on a rotating group of data-parallel ranks. With more than one data-parallel rank, `fsdp_root_layers` must cover the recurrent block (otherwise the first step raises an error), even when every rank draws the same count. |
+| `loop_schedule` | A `LoopSchedule` that draws the number of recurrent loops per step, optionally one loop on a rotating group of data-parallel ranks. The recipe draws each step's count and passes it to the forward as `num_loops`. With more than one data-parallel rank, `fsdp_root_layers` must cover the recurrent block (otherwise FSDP2 parallelization raises an error), even when every rank draws the same count. |
 | `truncation_depth` | Backpropagates through the last loops only. |
 | `checkpoint_group_size`, `checkpoint_free_layers` | Grouped activation checkpointing. Replaces `distributed.activation_checkpointing`. |
 | `fsdp_root_layers` | Blocks kept in the root FSDP unit, for example `16-55` for the recurrent block. |

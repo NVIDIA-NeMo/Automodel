@@ -25,7 +25,9 @@ from huggingface_hub.errors import StrictDataclassFieldValidationError
 from nemo_automodel.components.models.dory import ngpt_kernels
 from nemo_automodel.components.models.dory.config import DoryConfig
 from nemo_automodel.components.models.dory.model import DoryForCausalLM, LoopSchedule, justnorm
-from nemo_automodel.components.models.dory.ngpt import normalize_ngpt_weights
+from nemo_automodel.components.optim.hypersphere import normalize_hypersphere_weights
+from nemo_automodel.components.optim.optimizer import AdamConfig
+from nemo_automodel.components.training.loop_schedule import LoopScheduled
 
 # CUDA-only tests (Triton kernels, TE, FSDP on NCCL): skipped on the CPU runners.
 requires_cuda = pytest.mark.run_only_on("GPU")
@@ -93,10 +95,10 @@ def test_dory_config_rejects_unimplemented_recurrent_kv_cache_modes(mode):
     assert isinstance(err.value.__cause__, TypeError)
 
 
-def test_dory_init_puts_canonical_weights_on_unit_sphere():
+def test_dory_init_puts_canonical_weights_on_unit_hypersphere():
     torch.manual_seed(0)
     model = DoryForCausalLM(tiny_config())
-    for name, weight, axis in model.ngpt_weight_specs():
+    for name, weight, axis in model.weight_specs():
         norms = weight.float().norm(dim=axis)
         torch.testing.assert_close(norms, torch.ones_like(norms), atol=1e-5, rtol=0, msg=name)
 
@@ -111,7 +113,7 @@ def test_dory_forward_shapes_and_hidden_states():
     # input blocks + recurrent blocks per loop + output blocks + final hidden state
     expected = cfg.n_input_layers + cfg.n_recurrent_layers * cfg.n_recurrent_loops + cfg.n_output_layers + 1
     assert len(out.hidden_states) == expected
-    # nGPT: every block output lies on the unit sphere
+    # nGPT: every block output lies on the unit hypersphere
     for h in out.hidden_states:
         torch.testing.assert_close(h.norm(dim=-1), torch.ones(2, 11), atol=1e-4, rtol=0)
 
@@ -241,16 +243,16 @@ def test_dory_generate_from_inputs_embeds_matches_input_ids():
     assert torch.equal(from_embeds, from_ids[:, prompt.shape[1] :])  # embeds-only generation returns new tokens
 
 
-def test_normalize_ngpt_weights_after_optimizer_step():
+def test_normalize_hypersphere_weights_after_optimizer_step():
     torch.manual_seed(0)
     model = DoryForCausalLM(tiny_config())
     opt = torch.optim.SGD(model.parameters(), lr=1.0)
     for p in model.parameters():
-        p.grad = torch.randn_like(p) * 0.1  # an update that moves weights off the sphere
+        p.grad = torch.randn_like(p) * 0.1  # an update that moves weights off the hypersphere
     opt.step()
-    specs = model.ngpt_weight_specs()
+    specs = model.weight_specs()
     assert any((w.float().norm(dim=a) - 1).abs().max() > 1e-3 for _, w, a in specs)
-    normalize_ngpt_weights(specs, opt)
+    normalize_hypersphere_weights(specs, opt)
     for name, weight, axis in specs:
         norms = weight.float().norm(dim=axis)
         torch.testing.assert_close(norms, torch.ones_like(norms), atol=1e-5, rtol=0, msg=name)
@@ -262,35 +264,33 @@ def test_dory_default_backend_is_resolved_to_the_reference_kernels():
     assert (backend.attn, backend.linear, backend.te_fp8) == ("sdpa", "torch", None)
 
 
-def test_dory_training_with_the_optimizer_hook_lowers_loss_and_keeps_weights_on_sphere():
-    """Short functional check of the training contract the fine-tuning recipe follows."""
+def test_dory_training_lowers_loss_and_keeps_weights_on_hypersphere():
+    """Short functional check of the training contract the fine-tuning recipe follows (forward, backward, step)."""
     torch.manual_seed(0)
     cfg = tiny_config()
     model = DoryForCausalLM(cfg).train()
-    opt = torch.optim.Adam(model.parameters(), lr=1e-2, betas=(0.9, 0.95))
+    (opt,) = AdamConfig(lr=1e-2, betas=(0.9, 0.95), weight_decay=0.0).build(model)
     ids = torch.randint(0, cfg.vocab_size, (4, 16))
     losses = []
-    for step in range(20):
-        model.on_train_step_start(step)
+    for _ in range(20):
         loss = model(input_ids=ids, labels=ids).loss
         loss.backward()
         opt.step()
         opt.zero_grad()
-        model.on_optimizer_step(opt)
         losses.append(loss.item())
     assert losses[-1] < 0.8 * losses[0]
-    for name, weight, axis in model.ngpt_weight_specs():
+    for name, weight, axis in model.weight_specs():
         norms = weight.float().norm(dim=axis)
         torch.testing.assert_close(norms, torch.ones_like(norms), atol=1e-5, rtol=0, msg=name)
 
 
-def test_normalize_ngpt_weights_skips_frozen():
+def test_normalize_hypersphere_weights_skips_frozen():
     model = DoryForCausalLM(tiny_config())
     emb = model.backbone.embeddings.weight
     emb.requires_grad_(False)
     with torch.no_grad():
         emb.mul_(3.0)
-    normalize_ngpt_weights(model.ngpt_weight_specs())
+    normalize_hypersphere_weights(model.weight_specs())
     assert torch.allclose(emb.norm(dim=1), torch.full((emb.shape[0],), 3.0), atol=1e-4)
 
 
@@ -366,64 +366,6 @@ def test_dory_thd_packing_matches_per_sequence_bshd():
 def test_justnorm_cpu():
     x = torch.randn(3, 10)
     torch.testing.assert_close(justnorm(x).norm(dim=-1), torch.ones(3), atol=1e-5, rtol=0)
-
-
-@requires_cuda
-def test_bf16_remainder_split_roundtrip():
-    from nemo_automodel.components.models.dory.ngpt import _combine_bf16_remainder, _split_into_bf16_remainder
-
-    x = torch.randn(4096, device="cuda") * 3
-    p = torch.empty(4096, device="cuda", dtype=torch.bfloat16)
-    r = torch.empty(4096, device="cuda", dtype=torch.int16)
-    _split_into_bf16_remainder(x.clone(), p, r)
-    assert torch.equal(_combine_bf16_remainder(p, r), x)
-    assert (p.float() - x).abs().max() <= x.abs().max() * 2**-8  # bf16 is a nearest rounding of the master
-
-
-@requires_cuda
-@pytest.mark.parametrize("steps", [3])
-def test_ngpt_normalization_with_te_param_remainders_matches_fp32_masters(steps):
-    te_adam = pytest.importorskip("transformer_engine.pytorch.optimizers.fused_adam")
-    from nemo_automodel.components.models.dory.ngpt import _combine_bf16_remainder
-
-    torch.manual_seed(0)
-    w0 = _ref_l2(torch.randn(64, 256, device="cuda")).to(torch.bfloat16)
-    pa = torch.nn.Parameter(w0.clone())  # remainders
-    pb = torch.nn.Parameter(w0.clone())  # explicit fp32 masters
-    kw = dict(lr=1e-2, betas=(0.9, 0.95), weight_decay=0.0, master_weights=True)
-    opt_a = te_adam.FusedAdam([pa], store_param_remainders=True, **kw)
-    opt_b = te_adam.FusedAdam([pb], store_param_remainders=False, **kw)
-    for _ in range(steps):
-        g = torch.randn_like(pa)
-        pa.grad, pb.grad = g.clone(), g.clone()
-        opt_a.step()
-        opt_b.step()
-        normalize_ngpt_weights([("w", pa, 1)], opt_a)
-        normalize_ngpt_weights([("w", pb, 1)], opt_b)
-        master_a = _combine_bf16_remainder(pa.detach(), opt_a.state[pa]["master_param"])
-        master_b = opt_b.state[pb]["master_param"]
-        torch.testing.assert_close(master_a, master_b, atol=0, rtol=0)
-        torch.testing.assert_close(master_a.norm(dim=1), torch.ones(64, device="cuda"), atol=1e-5, rtol=0)
-        # the bf16 parameters agree up to TE's round-half-up vs PyTorch's round-half-even ties
-        assert (pa.float() - pb.float()).abs().max() <= 2**-8
-
-
-@requires_cuda
-def test_ngpt_normalization_of_fp32_parameters_ignores_te_unused_master_copy():
-    # TE FusedAdam keeps a master_param for fp32 parameters too, but updates the parameter itself and leaves that
-    # copy at its initial value: the normalization must start from the updated parameter.
-    te_adam = pytest.importorskip("transformer_engine.pytorch.optimizers.fused_adam")
-    torch.manual_seed(0)
-    p = torch.nn.Parameter(_ref_l2(torch.randn(64, 256, device="cuda")))
-    w0 = p.detach().clone()
-    opt = te_adam.FusedAdam([p], lr=1e-2, betas=(0.9, 0.95), weight_decay=0.0, master_weights=True)
-    p.grad = torch.randn_like(p)
-    opt.step()
-    updated = p.detach().clone()
-    assert (updated - w0).abs().max() > 1e-3
-    normalize_ngpt_weights([("w", p, 1)], opt)
-    expected = updated / (updated.square().sum(dim=1, keepdim=True).sqrt() + 1e-6)
-    torch.testing.assert_close(p.detach(), expected, atol=1e-6, rtol=1e-6)
 
 
 def test_dory_opts_into_full_block_activation_checkpointing():
@@ -1046,71 +988,57 @@ def test_training_options_stay_out_of_the_saved_config(tmp_path):
     assert not {"loop_schedule", "truncation_depth", "checkpoint_group_size", "fsdp_root_layers"} & set(saved)
 
 
-class _FakeGroup:
-    """Process-group stand-in exposing only ``rank()`` and ``size()``."""
-
-    def __init__(self, rank, size):
-        """Record the rank and the group size.
-
-        Args:
-            rank: Value of :meth:`rank`.
-            size: Value of :meth:`size`.
-        """
-        self._rank, self._size = rank, size
-
-    def rank(self):
-        """Return the recorded rank.
-
-        Returns:
-            The rank.
-        """
-        return self._rank
-
-    def size(self):
-        """Return the recorded group size.
-
-        Returns:
-            The group size.
-        """
-        return self._size
-
-
-def test_on_train_step_start_sets_the_loop_count_used_by_training_forwards():
+def test_num_loops_sets_the_recurrent_loop_count():
     torch.manual_seed(0)
-    model = DoryForCausalLM(tiny_config(), loop_schedule=LoopSchedule(max_loops=4, sampler="hash")).train()
+    model = DoryForCausalLM(tiny_config()).train()
     ids = torch.randint(0, 128, (1, 6))
-    assert model.on_train_step_start(0, None) == {"num_loops": 4.0}  # hash draw at step 0
-    assert model.on_train_step_start(6, None) == {"num_loops": 1.0}
     seen = []
     handle = model.backbone.layers[2].register_forward_hook(lambda *_: seen.append(1))  # first recurrent block
     try:
-        model(input_ids=ids)
-        assert len(seen) == 1  # the drawn single loop
+        model(input_ids=ids, num_loops=1)
+        assert len(seen) == 1
         seen.clear()
         model(input_ids=ids, num_loops=3)
-        assert len(seen) == 3  # an explicit num_loops wins
+        assert len(seen) == 3
+        seen.clear()
+        model(input_ids=ids)
+        assert len(seen) == 2  # training forwards default to config.n_recurrent_loops
         seen.clear()
         model.eval()(input_ids=ids)
-        assert len(seen) == 2  # eval forwards use config.n_recurrent_loops
+        assert len(seen) == 2  # and so do eval forwards
     finally:
         handle.remove()
 
 
-def test_on_train_step_start_without_schedule_is_a_no_op():
-    model = DoryForCausalLM(tiny_config()).train()
-    assert model.on_train_step_start(3, None) is None
-    assert model._train_num_loops is None
+def test_a_scheduled_model_runs_the_loop_count_its_trainer_passes():
+    torch.manual_seed(0)
+    schedule = LoopSchedule(max_loops=4, sampler="hash")
+    model = DoryForCausalLM(tiny_config(), loop_schedule=schedule).train()
+    assert isinstance(model, LoopScheduled) and model.loop_schedule is schedule  # read by the trainer
+    ids = torch.randint(0, 128, (1, 6))
+    seen = []
+    handle = model.backbone.layers[2].register_forward_hook(lambda *_: seen.append(1))  # first recurrent block
+    try:
+        model(input_ids=ids, num_loops=schedule(6, 0, 1))
+        assert len(seen) == 1  # the trainer's draw for step 6 (hash sampler)
+        seen.clear()
+        model(input_ids=ids)
+        assert len(seen) == 2  # the model draws nothing itself: without num_loops, config.n_recurrent_loops
+    finally:
+        handle.remove()
 
 
-@pytest.mark.parametrize("loop_schedule", [None, LoopSchedule(max_loops=2)])
-def test_checkpoint_group_size_rejects_trainer_activation_checkpointing(loop_schedule):
+def test_checkpoint_group_size_rejects_trainer_activation_checkpointing():
     from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
 
-    model = DoryForCausalLM(tiny_config(), loop_schedule=loop_schedule, checkpoint_group_size=2).train()
-    model.on_train_step_start(0, None)  # no per-block checkpointing: accepted
+    model = DoryForCausalLM(tiny_config(), checkpoint_group_size=2).train()
+    ids = torch.randint(0, 128, (1, 6))
+    model(input_ids=ids)  # no per-block checkpointing: accepted
     model.backbone.layers[0] = checkpoint_wrapper(model.backbone.layers[0])
     with pytest.raises(ValueError, match="checkpoint_group_size replaces per-block activation checkpointing"):
-        model.on_train_step_start(0, None)
+        model(input_ids=ids)
+    with torch.no_grad():
+        model.eval()(input_ids=ids)  # grouped checkpointing applies to training forwards only
 
 
 def test_packed_input_without_te_attention_raises_before_the_forward():
@@ -1126,25 +1054,14 @@ def test_packed_input_without_te_attention_raises_before_the_forward():
         )
 
 
-def test_on_train_step_start_requires_root_owned_recurrent_block_with_data_parallel():
-    model = DoryForCausalLM(tiny_config(), loop_schedule=LoopSchedule(max_loops=4, one_loop_rank_fraction=0.5))
-    with pytest.raises(ValueError, match="fsdp_root_layers to cover 2-5"):
-        model.on_train_step_start(0, _FakeGroup(0, 2))
-    model.fsdp_root_layers = [2, 3, 4, 5]
-    assert model.on_train_step_start(0, _FakeGroup(1, 2)) is not None
-
-
-def test_on_optimizer_step_renormalizes_ngpt_weights():
+def test_optimizer_projects_the_hypersphere_weights_after_each_step():
     torch.manual_seed(0)
     model = DoryForCausalLM(tiny_config())
-    opt = torch.optim.SGD(model.parameters(), lr=1.0)
+    (opt,) = AdamConfig(lr=0.1, weight_decay=0.0).build(model)
     for p in model.parameters():
         p.grad = torch.randn_like(p)
     opt.step()
-    specs = model.ngpt_weight_specs()
-    assert any(not torch.allclose(w.norm(dim=axis), torch.ones(1), atol=1e-3) for _, w, axis in specs)
-    model.on_optimizer_step(opt)
-    for name, w, axis in specs:
+    for name, w, axis in model.weight_specs():
         torch.testing.assert_close(w.norm(dim=axis), torch.ones_like(w.norm(dim=axis)), atol=1e-5, rtol=0, msg=name)
 
 
@@ -1264,11 +1181,11 @@ def test_resize_token_embeddings_keeps_the_scaled_dory_head(new_vocab):
         torch.testing.assert_close(head.logit_scale[keep:], old_scale.mean().expand(new_vocab - keep))
     after = model(input_ids=ids).logits
     torch.testing.assert_close(after[..., :keep], before[..., :keep], atol=0, rtol=0)  # old tokens unchanged
-    # Every canonical weight, including the resized embedding and head rows, lies on the unit sphere (up to the
+    # Every canonical weight, including the resized embedding and head rows, lies on the unit hypersphere (up to the
     # normalization epsilon, relatively larger for the small new rows).
-    names = [name for name, _, _ in model.ngpt_weight_specs()]
+    names = [name for name, _, _ in model.weight_specs()]
     assert "lm_head.weight" in names and "backbone.embeddings.weight" in names
-    for name, weight, axis in model.ngpt_weight_specs():
+    for name, weight, axis in model.weight_specs():
         norms = weight.float().norm(dim=axis)
         torch.testing.assert_close(norms, torch.ones_like(norms), atol=1e-4, rtol=0, msg=name)
     # The post-step normalization still covers the head, and the state round-trips into a fresh model.
@@ -1276,7 +1193,7 @@ def test_resize_token_embeddings_keeps_the_scaled_dory_head(new_vocab):
     for p in model.parameters():
         p.grad = torch.randn_like(p) * 0.1
     opt.step()
-    model.on_optimizer_step(opt)
+    normalize_hypersphere_weights(model.weight_specs(), opt)
     norms = head.weight.float().norm(dim=1)
     torch.testing.assert_close(norms, torch.ones_like(norms), atol=1e-5, rtol=0)
     reloaded = DoryForCausalLM(tiny_config(vocab_size=new_vocab))

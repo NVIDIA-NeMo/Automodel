@@ -33,9 +33,11 @@ Parameter names match the Hugging Face checkpoint, so it loads without a state-d
 Training-only options are constructor arguments (``NeMoAutoModelForCausalLM.from_pretrained`` forwards them):
 ``loop_schedule`` (per-step loop count, :class:`LoopSchedule`), ``truncation_depth`` (backpropagate through the
 last loops only), ``checkpoint_group_size`` / ``checkpoint_free_layers`` (grouped activation checkpointing) and
-``fsdp_root_layers`` (blocks kept in the root FSDP unit, see ``parallelization.py``). A trainer drives them through
-two methods: ``on_train_step_start(step, dp_group)`` draws the step's loop count and
-``on_optimizer_step(optimizer)`` projects the nGPT weights back onto the unit sphere.
+``fsdp_root_layers`` (blocks kept in the root FSDP unit, see ``parallelization.py``). The model keeps no per-step
+state: it is a :class:`~nemo_automodel.components.training.loop_schedule.LoopScheduled`, whose trainer draws each
+step's loop count and passes it to the forward as ``num_loops``, and a
+:class:`~nemo_automodel.components.optim.hypersphere.UnitHypersphereWeights`, whose optimizers project the nGPT weights
+back onto the unit hypersphere after every step.
 """
 
 from __future__ import annotations
@@ -69,8 +71,9 @@ from nemo_automodel.components.models.common.tie_word_embeddings import (
 )
 from nemo_automodel.components.models.dory import ngpt_kernels
 from nemo_automodel.components.models.dory.config import DoryConfig
-from nemo_automodel.components.models.dory.ngpt import normalize_ngpt_weight_, normalize_ngpt_weights
 from nemo_automodel.components.models.dory.parallelization import PARALLELIZER
+from nemo_automodel.components.optim.hypersphere import UnitHypersphereWeights, normalize_hypersphere_weight_
+from nemo_automodel.components.training.loop_schedule import LoopScheduled
 from nemo_automodel.shared.import_utils import UnavailableMeta, safe_import_from, safe_import_te
 
 if TYPE_CHECKING:
@@ -689,7 +692,7 @@ class DoryAttention(nn.Module):
             )
 
     def ngpt_weights(self) -> list[tuple[torch.Tensor, int]]:
-        """The projection weights kept on the unit sphere.
+        """The projection weights kept on the unit hypersphere.
 
         Returns:
             ``(weight, axis)`` pairs of the parameter objects themselves (plain tensors or DTensors, not copies):
@@ -965,7 +968,7 @@ class DoryMLP(nn.Module):
         self.tp_group: dist.ProcessGroup | None = None
 
     def ngpt_weights(self) -> list[tuple[torch.Tensor, int]]:
-        """The projection weights kept on the unit sphere.
+        """The projection weights kept on the unit hypersphere.
 
         Returns:
             ``(weight, axis)`` pairs of the parameter objects themselves (plain tensors or DTensors, not copies):
@@ -1293,7 +1296,20 @@ class DoryBackbone(nn.Module):
             ``(hidden, all_hidden)``: the final unit-norm hidden states with the shape of ``inputs_embeds`` and, if
             requested, a tuple of block (or checkpoint-group) outputs of that shape, else ``None``. Under tensor
             parallelism the hidden dimension stays replicated.
+
+        Raises:
+            ValueError: If ``checkpoint_group_size`` is set in training while the trainer's activation checkpointing
+                also wraps modules of this backbone.
         """
+        if (
+            self.checkpoint_group_size
+            and self.training
+            and any(unwrap_checkpoint_wrapper(m) is not m for m in self.modules())
+        ):
+            raise ValueError(
+                "checkpoint_group_size replaces per-block activation checkpointing: disable the trainer's "
+                "activation checkpointing"
+            )
         c = self.config
         n_in, n_rec = c.n_input_layers, c.n_recurrent_layers
         num_loops = c.n_recurrent_loops if num_loops is None else num_loops
@@ -1384,7 +1400,7 @@ class DoryLMHead(nn.Linear):
         return (self.effective_scale() * logits).to(logits.dtype)
 
     def ngpt_weights(self) -> list[tuple[torch.Tensor, int]]:
-        """The output projection weight kept on the unit sphere.
+        """The output projection weight kept on the unit hypersphere.
 
         Returns:
             ``[(weight, 1)]``: the ``[vocab, hidden]`` parameter itself, normalized per row (over the hidden input).
@@ -1458,10 +1474,11 @@ class DoryPreTrainedModel(PreTrainedModel):
             module: A submodule visited by ``post_init`` (plain tensors or DTensor / CPU-offloaded shards).
 
         Returns:
-            None. Canonical weights get normal init projected onto the unit sphere; scales get their initial values.
+            None. Canonical weights get normal init projected onto the unit hypersphere; scales get their initial
+            values.
         """
-        # nGPT init: random rows projected onto the unit sphere along the hidden dimension (see
-        # ngpt_weight_specs); learned scales start at initializer_range (effective value 1 after their
+        # nGPT init: random rows projected onto the unit hypersphere along the hidden dimension (see
+        # weight_specs); learned scales start at initializer_range (effective value 1 after their
         # fixed factors). ``transformers.initialization`` skips parameters loaded from a checkpoint.
         # Transformers' ``_init_weights`` contract visits every submodule, so it dispatches on the module class.
         from transformers import initialization as init
@@ -1484,7 +1501,7 @@ class DoryPreTrainedModel(PreTrainedModel):
             init.constant_(module.attn_alpha if module.is_attention else module.mlp_alpha, std)
 
     def _init_ngpt_weights(self, weights: list[tuple[torch.Tensor, int]]) -> None:
-        """Draw canonical weights from ``N(0, initializer_range)`` and project them onto the unit sphere, in place.
+        """Draw canonical weights from ``N(0, initializer_range)`` and project them onto the unit hypersphere, in place.
 
         Args:
             weights: ``(weight, axis)`` pairs of 2-D ``[out, in]`` parameters (plain tensors or DTensor / CPU-offloaded
@@ -1499,7 +1516,7 @@ class DoryPreTrainedModel(PreTrainedModel):
                 continue
             init.normal_(weight, 0.0, self.config.initializer_range)
             # Shard-local with a reduction across shards: also correct for FSDP2 DTensor and CPU-offloaded shards.
-            normalize_ngpt_weight_(weight, axis, NGPT_EPS)
+            normalize_hypersphere_weight_(weight, axis, NGPT_EPS)
 
 
 @dataclass
@@ -1507,16 +1524,19 @@ class DoryCausalLMOutput(CausalLMOutputWithPast):
     pass
 
 
-class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin):
+class DoryForCausalLM(
+    HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin, UnitHypersphereWeights, LoopScheduled
+):
     """Dory causal LM (BSHD with optional KV cache, or packed THD with TE attention).
 
     Args:
         config: The model configuration.
         backend: Kernel selection; ``attn="te"`` is required for packed THD input. ``None`` uses SDPA and
             ``torch.nn.Linear``.
-        loop_schedule: Training only. Per-step loop count, drawn by :meth:`on_train_step_start` (in YAML, a block with
-            ``_target_: nemo_automodel.components.models.dory.LoopSchedule``). ``None`` always runs
-            ``config.n_recurrent_loops`` loops.
+        loop_schedule: Training only. Per-step loop count, drawn by the trainer and passed to the step's training
+            forwards as ``num_loops`` (see :class:`~nemo_automodel.components.training.loop_schedule.LoopScheduled`;
+            in YAML, a block with ``_target_: nemo_automodel.components.models.dory.LoopSchedule``). ``None`` always
+            runs ``config.n_recurrent_loops`` loops.
         truncation_depth: Training only. Backpropagate through the last ``truncation_depth`` recurrent loops;
             earlier loops run without gradients. ``None`` backpropagates through all loops.
         checkpoint_group_size: Training only. Every ``checkpoint_group_size`` consecutive blocks of a segment form one
@@ -1524,8 +1544,8 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
         checkpoint_free_layers: Training only. The last ``checkpoint_free_layers`` blocks are never checkpointed.
         fsdp_root_layers: Blocks (``"16-55"``, ``"0,2,4-7"`` or a list of ids) that stay in the root FSDP unit instead
             of their own units. Must cover the recurrent block in every data-parallel run (more than one data-parallel
-            rank) with a ``loop_schedule``: ranks may draw different loop counts, and :meth:`on_train_step_start`
-            raises otherwise, even when the schedule gives all ranks the same count.
+            rank) with a ``loop_schedule``: ranks may draw different loop counts, and FSDP2 parallelization raises
+            otherwise, even when the schedule gives all ranks the same count.
         logits_dtype: Dtype of the logits (see :class:`DoryLMHead`). ``None`` keeps the reference numerics.
     """
 
@@ -1586,7 +1606,6 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
             checkpoint_free_layers=checkpoint_free_layers,
         )
         self.lm_head = DoryLMHead(config.hidden_size, config.vocab_size, config.initializer_range, logits_dtype)
-        self._train_num_loops: int | None = None  # set by ``on_train_step_start``
         self.post_init()
 
     def get_input_embeddings(self) -> nn.Module:
@@ -1620,7 +1639,7 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
         pad_to_multiple_of: int | None = None,
         mean_resizing: bool = True,
     ) -> nn.Embedding:
-        """Resize the token embedding as Transformers does, then put the added rows on the unit sphere.
+        """Resize the token embedding as Transformers does, then put the added rows on the unit hypersphere.
 
         Args:
             old_embeddings: Embedding with weight of shape [vocab, hidden].
@@ -1636,7 +1655,7 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
             old_embeddings, new_num_tokens, pad_to_multiple_of, mean_resizing
         )
         if new_embeddings.weight.shape[0] > old_num_tokens:
-            normalize_ngpt_weight_(new_embeddings.weight.data[old_num_tokens:], 1, NGPT_EPS)
+            normalize_hypersphere_weight_(new_embeddings.weight.data[old_num_tokens:], 1, NGPT_EPS)
         return new_embeddings
 
     def _get_resized_lm_head(
@@ -1649,7 +1668,7 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
         """Resize the LM head, keeping the ``DoryLMHead`` with its per-token logit scales and ``logits_dtype``.
 
         Existing rows and scales are unchanged. Added rows are initialized as Transformers does and put on the unit
-        sphere; added scales take the mean of the existing ones with ``mean_resizing`` (else the initial value).
+        hypersphere; added scales take the mean of the existing ones with ``mean_resizing`` (else the initial value).
 
         Args:
             old_lm_head: The LM head, with weight of shape [vocab, hidden] and ``logit_scale`` of shape [vocab].
@@ -1667,7 +1686,7 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
         new_num_tokens = resized.out_features
         with torch.no_grad():
             if new_num_tokens > old_num_tokens:
-                normalize_ngpt_weight_(resized.weight.data[old_num_tokens:], 1, NGPT_EPS)
+                normalize_hypersphere_weight_(resized.weight.data[old_num_tokens:], 1, NGPT_EPS)
             old_scale = old_lm_head.logit_scale.data
             fill = old_scale.mean() if mean_resizing else torch.tensor(self.config.initializer_range)
             scale = fill.to(old_scale).expand(new_num_tokens).clone()
@@ -1679,9 +1698,9 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
         old_lm_head.out_features = new_num_tokens
         return old_lm_head
 
-    def ngpt_weight_specs(self) -> list[tuple[str, torch.Tensor, int]]:
-        """Weights kept on the unit sphere, re-normalized after each optimizer step (see
-        :func:`ngpt.normalize_ngpt_weights`).
+    def weight_specs(self) -> list[tuple[str, torch.Tensor, int]]:
+        """Weights kept on the unit hypersphere; the optimizer projects them back after every step (see
+        :func:`~nemo_automodel.components.optim.hypersphere.register_hypersphere_projection`).
 
         Returns:
             ``(name, parameter, axis)`` triples in module order (embedding, blocks, LM head): the parameter's qualified
@@ -1696,70 +1715,6 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
         weights += self.lm_head.ngpt_weights()
         by_id = {id(p): n for n, p in self.named_parameters()}
         return [(by_id[id(weight)], weight, axis) for weight, axis in weights if id(weight) in by_id]
-
-    def on_train_step_start(
-        self, step: int, dp_group: torch.distributed.ProcessGroup | None = None
-    ) -> dict[str, float] | None:
-        """Training hook, called once per step before the forward: draw this rank's loop count.
-
-        With ``loop_schedule`` set, training-mode forwards without an explicit ``num_loops`` run the drawn number of
-        recurrent loops.
-
-        Args:
-            step: Training step, the seed of the draw.
-            dp_group: Data-parallel process group (excluding context parallelism), or ``None`` for one rank.
-
-        Returns:
-            ``{"num_loops": k}`` for logging, or ``None`` without a schedule.
-
-        Raises:
-            ValueError: If a ``loop_schedule`` is set with more than one data-parallel rank while the recurrent block
-                is not in ``fsdp_root_layers``, or if ``checkpoint_group_size`` is combined with per-block activation
-                checkpointing.
-        """
-        if self.backbone.checkpoint_group_size and any(
-            unwrap_checkpoint_wrapper(m) is not m for m in self.backbone.modules()
-        ):
-            raise ValueError(
-                "checkpoint_group_size replaces per-block activation checkpointing: disable the trainer's "
-                "activation checkpointing"
-            )
-        if self.loop_schedule is None:
-            self._train_num_loops = None
-            return None
-        dp_size = dp_group.size() if dp_group is not None else 1
-        dp_rank = dp_group.rank() if dp_group is not None else 0
-        if dp_size > 1:
-            self._check_recurrent_block_is_root_owned()
-        self._train_num_loops = self.loop_schedule(step, dp_rank, dp_size)
-        return {"num_loops": float(self._train_num_loops)}
-
-    def on_optimizer_step(self, optimizer: torch.optim.Optimizer | None = None) -> None:
-        """Training hook, called after every optimizer step: project the nGPT weights back onto the unit sphere.
-
-        Args:
-            optimizer: The optimizer that stepped; its master copies (if any) are renormalized too.
-
-        Returns:
-            None. Parameters (local shards) and master copies are updated in place.
-        """
-        normalize_ngpt_weights(self.ngpt_weight_specs(), optimizer)
-
-    def _check_recurrent_block_is_root_owned(self) -> None:
-        """Check that every recurrent block is in ``fsdp_root_layers``.
-
-        Raises:
-            ValueError: Listing the recurrent blocks that are missing.
-        """
-        c = self.config
-        owned = set(self.fsdp_root_layers)
-        missing = [i for i in range(c.n_input_layers, c.n_input_layers + c.n_recurrent_layers) if i not in owned]
-        if missing:
-            raise ValueError(
-                "loop_schedule with data parallelism needs the recurrent block owned by the root FSDP unit: set "
-                f"fsdp_root_layers to cover {c.n_input_layers}-{c.n_input_layers + c.n_recurrent_layers - 1} "
-                f"(missing {missing})"
-            )
 
     def _supports_default_dynamic_cache(self) -> bool:
         """Tell ``generate`` not to create a ``DynamicCache``.
@@ -1841,8 +1796,8 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
                 by the final hidden states.
             return_dict: Unused; a :class:`CausalLMOutputWithPast` is always returned.
             compute_logits: ``False`` skips the LM head (fused-loss training reads ``hidden_states`` instead).
-            num_loops: Recurrent loops for this call; defaults to the drawn training loop count or
-                ``config.n_recurrent_loops``.
+            num_loops: Recurrent loops for this call (in training, the trainer passes the step's ``loop_schedule``
+                draw); ``None`` runs ``config.n_recurrent_loops``.
             **kwargs: Batch keys from the collater or ``generate``; only the packed-sequence metadata is read
                 (``qkv_format="thd"``, int32 ``cu_seqlens`` / ``cu_seqlens_padded``, possibly padded with ``-1000``,
                 and ``max_seqlen`` as an int or a one-element tensor). Typed ``Any`` because the set of keys and
@@ -1865,8 +1820,6 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
                 "Packed (THD) sequences need backend.attn='te' (Transformer Engine attention); got "
                 f"backend.attn={self.backend.attn!r}. Set model.backend.attn: te or disable sequence packing."
             )
-        if num_loops is None and self.training:
-            num_loops = self._train_num_loops
         # Only the packed-sequence metadata reaches the blocks; other batch / generate keys are not used.
         packed: PackedSequenceKwargs = {}
         if inputs_embeds is None:
@@ -1940,7 +1893,7 @@ class DoryForCausalLM(HFCheckpointingMixin, DoryPreTrainedModel, GenerationMixin
 
 
 # ---------------------------------------------------------------------------------------------------
-# nGPT weight normalization (training): the unit-sphere projection applied after every optimizer step.
+# nGPT weight normalization (training): the unit-hypersphere projection applied after every optimizer step.
 # ---------------------------------------------------------------------------------------------------
 
 

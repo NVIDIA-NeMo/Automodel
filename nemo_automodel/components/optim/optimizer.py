@@ -51,8 +51,10 @@ from typing import TYPE_CHECKING, Any, ClassVar, Required, TypedDict, cast
 
 import torch
 from torch.distributed.tensor import DTensor, Shard
+from torch.nn.parallel import DistributedDataParallel
 
 from nemo_automodel.components.optim.dion import build_dion_optimizer, get_dion_mesh, is_dion_optimizer
+from nemo_automodel.components.optim.hypersphere import UnitHypersphereWeights, register_hypersphere_projection
 from nemo_automodel.components.optim.precision_warnings import warn_if_torch_adam_with_bf16_params
 from nemo_automodel.components.optim.scheduler import OptimizerParamScheduler
 from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
@@ -184,6 +186,24 @@ def _trainable_params_or_groups(part: torch.nn.Module, overrides: list[ParamGrou
     return [p for _, p in named_params]
 
 
+def _with_hypersphere_projection(part: torch.nn.Module, optimizer: torch.optim.Optimizer) -> torch.optim.Optimizer:
+    """Register the unit-hypersphere projection of a model part on its optimizer, if the part needs it.
+
+    Args:
+        part: The model part ``optimizer`` updates (possibly DDP-wrapped).
+        optimizer: The part's optimizer.
+
+    Returns:
+        ``optimizer``. When the part (the module DDP wraps) is a :class:`UnitHypersphereWeights` model, every
+        ``step()`` now ends by projecting its weights back onto the hypersphere (see
+        :func:`~nemo_automodel.components.optim.hypersphere.register_hypersphere_projection`).
+    """
+    module = part.module if isinstance(part, DistributedDataParallel) else part
+    if isinstance(module, UnitHypersphereWeights):
+        register_hypersphere_projection(optimizer, module)
+    return optimizer
+
+
 @dataclass
 class OptimizerConfig:
     """Base optimizer config.
@@ -221,7 +241,9 @@ class OptimizerConfig:
         """Build one optimizer per ``model.parts`` (or ``[model]``).
 
         Applies the shared per-part concerns (TP ``foreach`` disabling, per-group
-        LR/WD overrides) and delegates the actual optimizer instantiation to
+        LR/WD overrides, the unit-hypersphere projection of
+        :class:`~nemo_automodel.components.optim.hypersphere.UnitHypersphereWeights`
+        parts) and delegates the actual optimizer instantiation to
         :meth:`_build_optimizer`. Megatron-FSDP optimizer sharding is applied by
         the recipe layer, not here.
 
@@ -238,7 +260,7 @@ class OptimizerConfig:
         optimizers: list[torch.optim.Optimizer] = []
         for part in getattr(model, "parts", [model]):
             params = _trainable_params_or_groups(part, self.param_group_overrides)
-            optimizers.append(self._build_optimizer(params, foreach=foreach))
+            optimizers.append(_with_hypersphere_projection(part, self._build_optimizer(params, foreach=foreach)))
         warn_if_torch_adam_with_bf16_params(optimizer=optimizers, is_peft=is_peft, context="optim", logger=logger)
         return optimizers
 
@@ -542,7 +564,7 @@ class _DionConfigBase(OptimizerConfig):
                 if k not in _DION_GROUPING_FIELDS and k not in _NON_CONSTRUCTOR_FIELDS
             }
             opt = self._make_optimizer(param_groups, {**ctor_kwargs, **mesh_kwargs})
-            optimizers.append(opt)
+            optimizers.append(_with_hypersphere_projection(part, opt))
         return optimizers
 
     def _apply_adamw_param_patterns(self, model: torch.nn.Module, groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -938,7 +960,7 @@ class OptimizerFromFactoryConfig(OptimizerConfig):
             # them out of TE's native multi-tensor kernel.
             if _is_te_fused_adam(self.factory):
                 apply_fused_adam_empty_shard_patch()
-            optimizers.append(self.factory(params=params, **kwargs))
+            optimizers.append(_with_hypersphere_projection(part, self.factory(params=params, **kwargs)))
         warn_if_torch_adam_with_bf16_params(optimizer=optimizers, is_peft=is_peft, context="optim", logger=logger)
         return optimizers
 

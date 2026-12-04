@@ -44,6 +44,7 @@ from nemo_automodel.components.loss.masked_ce import MaskedCrossEntropy
 from nemo_automodel.components.loss.mtp import PipelineCausalLMLoss, calculate_mtp_loss
 from nemo_automodel.components.models.deepseek_v4.cp import dsv4_cp_local_seq_multiple
 from nemo_automodel.components.optim.optimizer import build_optimizer_config
+from nemo_automodel.components.training.loop_schedule import LoopScheduled
 from nemo_automodel.recipes._typed_config import RecipeConfig, _as_dict, _callable_and_kwargs
 from nemo_automodel.recipes.llm.train_ft import (
     TrainFinetuneRecipeForNextTokenPrediction,
@@ -2404,7 +2405,9 @@ class TestRunTrainOptimStepSetsMoEScale:
         monkeypatch.setattr(recipe, "_get_dp_group_size", lambda include_cp=False: dp_group_size)
         monkeypatch.setattr(recipe, "_get_cp_group_size", lambda: cp_group_size)
 
-        def mock_forward_backward_step(idx, batch, *, loss_buffer, num_label_tokens, num_batches, is_train=True):
+        def mock_forward_backward_step(
+            idx, batch, *, loss_buffer, num_label_tokens, num_batches, is_train=True, num_loops=None
+        ):
             loss_buffer.append(torch.tensor(0.5))
 
         monkeypatch.setattr(recipe, "_forward_backward_step", mock_forward_backward_step)
@@ -2420,56 +2423,45 @@ class TestRunTrainOptimStepSetsMoEScale:
         object.__setattr__(recipe, "timestamp", 0.0)
         return recipe
 
-    def test_model_training_hooks_run_around_the_optimizer_step(self, monkeypatch):
-        """Optional model hooks: step start before the forward (metrics logged), optimizer step after the update."""
+    @pytest.mark.parametrize("scheduled", [True, False])
+    def test_a_looped_models_loop_count_is_drawn_once_per_step(self, monkeypatch, scheduled):
+        """A LoopScheduled model's loop count: drawn once per step, passed to every micro-batch, logged."""
         recipe = self._make_recipe(monkeypatch, pp_enabled=False)
-        events = []
+        draws = []
 
-        class HookedModel(nn.Linear):
-            """Linear model that records the optional training hooks in ``events``."""
+        class LoopedModel(nn.Linear, LoopScheduled):
+            """Linear model standing in for a looped LM."""
 
-            def on_train_step_start(self, step, dp_group):
-                """Record the step-start hook.
+        def schedule(step: int, dp_rank: int, dp_size: int) -> int:
+            """Record the draw.
 
-                Args:
-                    step: Training step passed by the recipe.
-                    dp_group: Data-parallel process group passed by the recipe.
+            Args:
+                step: Training step passed by the recipe.
+                dp_rank: Data-parallel rank passed by the recipe.
+                dp_size: Data-parallel size passed by the recipe.
 
-                Returns:
-                    The metrics ``{"num_loops": 3.0}``.
-                """
-                events.append(("step_start", step, dp_group))
-                return {"num_loops": 3.0}
+            Returns:
+                3 loops.
+            """
+            draws.append((step, dp_rank, dp_size))
+            return 3
 
-            def on_optimizer_step(self, optimizer):
-                """Record the optimizer-step hook.
+        model = LoopedModel(4, 4)
+        model.loop_schedule = schedule if scheduled else None
+        object.__setattr__(recipe, "model_parts", [model])
+        forwards = []
 
-                Args:
-                    optimizer: The optimizer that stepped.
-                """
-                events.append(("optimizer_step_hook", optimizer))
-
-        optimizer = SimpleNamespace(
-            step=lambda: events.append("optimizer.step"), zero_grad=lambda: None, param_groups=[{"lr": 0.01}]
-        )
-        object.__setattr__(recipe, "model_parts", [HookedModel(4, 4)])
-        object.__setattr__(recipe, "optimizer", [optimizer])
-
-        def forward_backward_step(idx, batch, *, loss_buffer, **kwargs):
-            """Stand-in for the recipe's forward/backward step that records the call.
+        def forward_backward_step(idx, batch, *, loss_buffer, num_loops, **kwargs):
+            """Stand-in for the recipe's forward/backward step that records the loop count it gets.
 
             Args:
                 idx: Micro-batch index.
-                batch: Micro-batch dict with ``input_ids`` and ``labels`` tensors of shape ``[1, 3]`` (int64); not
-                    modified.
-                loss_buffer: List of per-micro-batch scalar loss tensors; appended to in place with a 0-d fp32
-                    ``0.5``.
-                **kwargs: The recipe's other keyword arguments (``num_label_tokens``, ``num_batches``, ...); ignored.
-
-            Returns:
-                None.
+                batch: Micro-batch dict; not modified.
+                loss_buffer: List of per-micro-batch scalar losses; appended to in place with a 0-d fp32 ``0.5``.
+                num_loops: The loop count passed by the recipe.
+                **kwargs: The recipe's other keyword arguments; ignored.
             """
-            events.append("forward_backward")
+            forwards.append(num_loops)
             loss_buffer.append(torch.tensor(0.5))
 
         monkeypatch.setattr(recipe, "_forward_backward_step", forward_backward_step)
@@ -2477,14 +2469,13 @@ class TestRunTrainOptimStepSetsMoEScale:
 
         sample = recipe._run_train_optim_step(batches)
 
-        assert events == [
-            ("step_start", 1, None),
-            "forward_backward",
-            "forward_backward",
-            "optimizer.step",
-            ("optimizer_step_hook", optimizer),
-        ]
-        assert sample.metrics["num_loops"] == 3.0
+        if scheduled:
+            assert draws == [(1, 0, 1)]  # the recipe's step; one rank (no device mesh)
+            assert forwards == [3, 3]
+            assert sample.metrics["num_loops"] == 3.0
+        else:
+            assert forwards == [None, None]
+            assert "num_loops" not in sample.metrics
 
     @pytest.mark.parametrize("backend", [None, "triton", "te"])
     def test_grad_norm_backend_config(self, monkeypatch, backend):
@@ -2559,6 +2550,7 @@ class TestRunTrainOptimStepSetsMoEScale:
             num_label_tokens: int,
             num_batches: int,
             is_train: bool = True,
+            num_loops: int | None = None,
         ) -> None:
             """Accumulate one scalar loss in the tiny reference model.
 
@@ -2569,6 +2561,7 @@ class TestRunTrainOptimStepSetsMoEScale:
                 num_label_tokens: Total supervised tokens in the update.
                 num_batches: Number of accumulated microbatches.
                 is_train: Whether this is a training step.
+                num_loops: Loop count of a looped model; ``None`` here.
             """
             loss = model(torch.ones(1, 1)).sum()
             loss.backward()
@@ -2649,7 +2642,9 @@ class TestRunTrainOptimStepSetsMoEScale:
         recipe.loss_fn = MaskedCrossEntropy(ignore_index=0)
         seen_counts = []
 
-        def forward_backward_step(idx, batch, *, loss_buffer, num_label_tokens, num_batches, is_train=True):
+        def forward_backward_step(
+            idx, batch, *, loss_buffer, num_label_tokens, num_batches, is_train=True, num_loops=None
+        ):
             seen_counts.append(num_label_tokens)
             loss_buffer.append(torch.tensor(0.5))
 
@@ -3272,6 +3267,34 @@ def _make_mtp_forward_backward_recipe(model, monkeypatch, *, calculate_mtp_loss=
     )
     monkeypatch.setattr("nemo_automodel.recipes.llm.train_ft.get_final_hidden_states", lambda out: None)
     return recipe
+
+
+@pytest.mark.parametrize("num_loops", [None, 3])
+def test_forward_backward_step_passes_the_loop_count_to_the_forward(monkeypatch, num_loops):
+    """The step's ``num_loops`` reaches the model's forward; without one the forward gets no such keyword."""
+    seen = []
+
+    class _LoopedModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.supports = SimpleNamespace(mtp_enabled=False, supports_mtp_cp=False)
+
+        def forward(self, input_ids, **kwargs):
+            seen.append(kwargs.get("num_loops", "absent"))
+            return SimpleNamespace(
+                logits=torch.zeros(*input_ids.shape, 6),
+                mtp_per_depth_h=None,
+                mtp_per_depth_logits=None,
+                mtp_loss_scaling_factor=1.0,
+            )
+
+    recipe = _make_mtp_forward_backward_recipe(_LoopedModel(), monkeypatch)
+    batch = {"input_ids": torch.tensor([[10, 11, 12]]), "labels": torch.tensor([[1, 1, 1]])}
+    recipe._forward_backward_step(
+        idx=0, batch=batch, loss_buffer=[], num_label_tokens=3, num_batches=1, is_train=False, num_loops=num_loops
+    )
+
+    assert seen == ["absent" if num_loops is None else num_loops]
 
 
 def test_forward_backward_step_eval_scores_mtp_against_verifier_not_label(monkeypatch):

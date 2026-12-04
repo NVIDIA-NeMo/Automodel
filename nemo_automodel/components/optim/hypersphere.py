@@ -12,39 +12,49 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Post-optimizer-step nGPT weight normalization (keeps canonical weights on the unit sphere).
+"""Weights kept on the unit hypersphere: projected back onto it after every optimizer step.
 
-As in nGPT training, after every optimizer step each canonical weight is
-divided by ``sqrt(sum(w^2, axis)) + eps``, computed on the fp32 optimizer master copy when one exists, and
-the model (bf16) parameter is refreshed from it. Works with DTensor parameters of any FSDP2 / tensor-parallel
-layout: the sum of squares is all-reduced over exactly the mesh dimensions that shard the reduction axis (e.g. the
-FSDP2 ``Shard(0)`` dimension for column norms), every other placement keeps the reduction shard-local.
+A model whose weights must keep unit norm along one axis (as in nGPT) implements :class:`UnitHypersphereWeights`.
+After every optimizer step each such weight is divided by ``sqrt(sum(w^2, axis)) + eps``, computed on the fp32
+optimizer master copy when one exists, and the model (bf16) parameter is refreshed from it. The optimizer configs of
+:mod:`~nemo_automodel.components.optim.optimizer` register that projection on every optimizer they build for such a
+model; other trainers call :func:`register_hypersphere_projection` once after building theirs. Works with DTensor
+parameters of any FSDP2 / tensor-parallel layout: the sum of squares is all-reduced over exactly the mesh dimensions
+that shard the reduction axis (e.g. the FSDP2 ``Shard(0)`` dimension for column norms), every other placement keeps
+the reduction shard-local.
 """
 
 from __future__ import annotations
 
-from typing import Iterable
+from collections.abc import Iterable
 
 import torch
 import torch.distributed as dist
 from torch.distributed.tensor import DTensor, Shard
+from torch.optim.optimizer import Args, Kwargs
+from torch.utils.hooks import RemovableHandle
 
 try:  # FSDP2 on top of a dim-0 tensor-parallel shard places _StridedShard(0) on the FSDP mesh dimension.
     from torch.distributed.tensor.placement_types import _StridedShard
 except ImportError:  # pragma: no cover
     _StridedShard = Shard
 
-__all__ = ["normalize_ngpt_weight_", "normalize_ngpt_weights"]
+__all__ = [
+    "UnitHypersphereWeights",
+    "normalize_hypersphere_weight_",
+    "normalize_hypersphere_weights",
+    "register_hypersphere_projection",
+]
 
 
 @torch.no_grad()
-def normalize_ngpt_weights(
+def normalize_hypersphere_weights(
     specs: Iterable[tuple[str, torch.Tensor, int]], optimizer: torch.optim.Optimizer | None = None, eps: float = 1e-6
 ) -> None:
-    """Project trainable canonical weights back onto the unit sphere.
+    """Project trainable canonical weights back onto the unit hypersphere.
 
     Args:
-        specs: ``(name, parameter, axis)`` triples (see ``DoryForCausalLM.ngpt_weight_specs``): 2-D weights
+        specs: ``(name, parameter, axis)`` triples (see :meth:`UnitHypersphereWeights.weight_specs`): 2-D weights
             ``[out, in]`` (plain tensors or DTensors of any FSDP2 / tensor-parallel layout); ``axis`` 1 normalizes
             rows, 0 columns. Parameters with ``requires_grad=False`` are skipped.
         optimizer: The optimizer that owns the parameters. Supported: any optimizer whose state holds no
@@ -75,8 +85,8 @@ def normalize_ngpt_weights(
 
 
 @torch.no_grad()
-def normalize_ngpt_weight_(weight: torch.Tensor, axis: int, eps: float = 1e-6) -> None:
-    """Project one weight onto the unit sphere along ``axis`` in place.
+def normalize_hypersphere_weight_(weight: torch.Tensor, axis: int, eps: float = 1e-6) -> None:
+    """Project one weight onto the unit hypersphere along ``axis`` in place.
 
     The norm is global: for a sharded ``DTensor`` the sum of squares is all-reduced over the mesh dimensions that
     shard ``axis``, and each rank rescales only its local shard. Plain tensors and CPU-offloaded shards work too.
@@ -90,6 +100,51 @@ def normalize_ngpt_weight_(weight: torch.Tensor, axis: int, eps: float = 1e-6) -
         None. ``weight`` (its local shard, for a ``DTensor``) is updated in place, in its own dtype (fp32 math).
     """
     _normalize_(weight._local_tensor if isinstance(weight, DTensor) else weight, axis, weight, eps)
+
+
+class UnitHypersphereWeights:
+    """Interface of a module whose weights stay on the unit hypersphere through training.
+
+    Every optimizer that the optimizer configs build for a subclass projects the weights :meth:`weight_specs` lists
+    back onto the hypersphere at the end of each step (see :func:`register_hypersphere_projection`).
+    """
+
+    def weight_specs(self) -> list[tuple[str, torch.Tensor, int]]:
+        """Weights kept on the unit hypersphere.
+
+        Returns:
+            ``(name, parameter, axis)`` triples: the parameter's qualified name, the parameter itself (a ``[out, in]``
+            plain tensor or DTensor, not a copy) and the normalized axis (1: rows, 0: columns).
+
+        Raises:
+            NotImplementedError: Unless a subclass implements it.
+        """
+        raise NotImplementedError(f"{type(self).__name__} must implement weight_specs()")
+
+
+def register_hypersphere_projection(
+    optimizer: torch.optim.Optimizer, module: UnitHypersphereWeights
+) -> RemovableHandle:
+    """Make every ``optimizer.step()`` end by projecting ``module``'s unit-hypersphere weights back onto it.
+
+    The projection covers the trainable weights that ``module.weight_specs()`` lists and ``optimizer`` updates, and
+    their optimizer master copies (see :func:`normalize_hypersphere_weights`). It runs as a step post-hook of
+    ``optimizer``, so it also follows the steps that a wrapper such as Lightning's ``LightningOptimizer`` triggers.
+
+    Args:
+        optimizer: Any ``torch.optim.Optimizer``, including Transformer Engine ``FusedAdam``.
+        module: The model ``optimizer`` trains (the model itself, not a DDP wrapper).
+
+    Returns:
+        The hook's handle; ``handle.remove()`` stops the projection.
+    """
+
+    def project(stepped: torch.optim.Optimizer, _args: Args, _kwargs: Kwargs) -> None:
+        owned = {id(param) for group in stepped.param_groups for param in group["params"]}
+        specs = [(name, param, axis) for name, param, axis in module.weight_specs() if id(param) in owned]
+        normalize_hypersphere_weights(specs, stepped)
+
+    return optimizer.register_step_post_hook(project)
 
 
 def _normalize_(local: torch.Tensor, axis: int, param: torch.Tensor, eps: float) -> None:
