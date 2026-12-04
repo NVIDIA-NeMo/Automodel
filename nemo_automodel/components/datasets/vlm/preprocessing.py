@@ -102,23 +102,23 @@ def merge_vlm_documents(
         pad = padded_seq_len - seq_len
         seq_lens.append(seq_len)
         seq_lens_padded.append(padded_seq_len)
-        all_input_ids.append(torch.nn.functional.pad(ids, (0, pad), value=padding_idx))
+        all_input_ids.append(torch.nn.functional.pad(ids, (0, pad), value=padding_idx) if pad else ids)
         if return_labels:
             labels = torch.as_tensor(sample["labels"], dtype=torch.long)
-            all_labels.append(torch.nn.functional.pad(labels, (0, pad), value=-100))
+            all_labels.append(torch.nn.functional.pad(labels, (0, pad), value=-100) if pad else labels)
         if return_attention_mask:
             all_attention_mask.append(ids.new_full((padded_seq_len,), seq_idx))
 
         token_types = sample.get("mm_token_type_ids")
         token_types = ids.new_zeros(seq_len) if token_types is None else torch.as_tensor(token_types, dtype=torch.long)
-        all_mm_token_type_ids.append(torch.nn.functional.pad(token_types, (0, pad)))
+        all_mm_token_type_ids.append(torch.nn.functional.pad(token_types, (0, pad)) if pad else token_types)
 
         if has_vision_token_types:
             types = sample.get("vision_token_types")
             types = ids.new_full((seq_len,), -1) if types is None else torch.as_tensor(types).reshape(-1)
             if types.numel() != seq_len:
                 raise ValueError("vision_token_types must align with shifted input_ids")
-            all_vision_token_types.append(torch.nn.functional.pad(types, (0, pad), value=-1))
+            all_vision_token_types.append(torch.nn.functional.pad(types, (0, pad), value=-1) if pad else types)
         if sample.get("image_grid_hws") is not None:
             image_grid_hws_list.append(sample["image_grid_hws"])
 
@@ -128,6 +128,8 @@ def merge_vlm_documents(
             positions = torch.as_tensor(sample["position_ids"], dtype=torch.long)
             all_position_ids_1d.append(
                 torch.cat((positions, torch.arange(seq_len, padded_seq_len, device=positions.device)))
+                if pad
+                else positions
             )
         else:
             all_position_ids_1d.append(torch.arange(padded_seq_len, device=ids.device))
@@ -240,10 +242,15 @@ def merge_media_values(
     Returns:
         A tensor concatenated along the leading axis, or a flattened list of image
         tensors in document/image order. Inputs are not mutated; ragged list entries
-        can alias inputs when no dtype conversion is needed.
+        and a single dense tensor can alias inputs when no dtype conversion is needed.
     """
     if not values:
         raise ValueError("Media merge requires at least one value.")
+    if len(values) == 1 and isinstance(values[0], torch.Tensor):
+        value = values[0]
+        # Keep cat's dense output layout for strided processor views.
+        if value.ndim > 0 and (value.is_contiguous() or value.is_contiguous(memory_format=torch.channels_last)):
+            return value.to(dtype=dtype)
     if all(isinstance(value, torch.Tensor) for value in values):
         return torch.cat(values, dim=0).to(dtype=dtype)
     # At least one pack carries variable-resolution media as a list: flatten
@@ -284,5 +291,5 @@ def collate_position_ids(values: Sequence[torch.Tensor], *, sequence_length: int
         padding = sequence_length - value.shape[-1]
         if padding < 0:
             raise ValueError("Position IDs exceed the requested sequence_length.")
-        padded.append(torch.cat((value, value.new_zeros((*value.shape[:-1], padding))), dim=-1))
+        padded.append(torch.nn.functional.pad(value, (0, padding)) if padding else value)
     return torch.stack(padded, dim=0 if rank == 1 else 1)
