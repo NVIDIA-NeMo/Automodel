@@ -62,13 +62,18 @@ def moe_config() -> MoEConfig:
         GroupedExpertsDeepEPLoRAMXFP4,
     ),
 )
-def test_rejects_router_weight_after_down(cls: type[torch.nn.Module], device: str, moe_config: MoEConfig) -> None:
+def test_accepts_router_weight_after_down(cls: type[torch.nn.Module], device: str, moe_config: MoEConfig) -> None:
+    """Every packed class takes the after-down router weight; its numerics are checked in
+    ``tests/unit_tests/_peft/test_lora_experts_mxfp4_after_down.py``."""
     config = replace(moe_config, apply_router_weight_after_down=True)
     base = GroupedExpertsDeepEP if issubclass(cls, GroupedExpertsDeepEP) else GroupedExperts
-    with torch.device(device):
+    with torch.device(device), torch.no_grad():
         orig = base(config, BackendConfig(experts="torch_mm"))
-        with pytest.raises(NotImplementedError, match="apply_router_weight_after_down=True"):
-            cls(orig)
+        orig.init_weights(torch.device(device))
+        packed = cls(orig)
+    assert packed.config.apply_router_weight_after_down
+    assert packed.gate_and_up_projs_packed.is_meta == (device == "meta")
+    assert "gate_and_up_projs" not in packed.state_dict()
 
 
 @pytest.mark.parametrize("lora", (False, True))

@@ -84,12 +84,20 @@ MODEL_ARCH_MAPPING = OrderedDict(
             ("nemo_automodel.components.models.diffusion_gemma.model", "DiffusionGemmaForBlockDiffusion"),
         ),
         (
+            "ErgoForCausalLM",
+            ("nemo_automodel.components.models.ergo.model", "ErgoForCausalLM"),
+        ),
+        (
             "Ernie4_5_MoeForCausalLM",
             ("nemo_automodel.components.models.ernie4_5.model", "Ernie4_5_MoeForCausalLM"),
         ),
         (
             "Ernie5_5_MoeForCausalLM",
             ("nemo_automodel.components.models.ernie5_5.model", "Ernie5_5_MoeForCausalLM"),
+        ),
+        (
+            "Ernie5_5MTPForCausalLM",
+            ("nemo_automodel.components.models.ernie5_5.mtp_training", "Ernie5_5MTPForCausalLM"),
         ),
         (
             "FlintForCausalLM",
@@ -321,6 +329,10 @@ MODEL_ARCH_MAPPING = OrderedDict(
             ("nemo_automodel.components.models.hy_v3.model", "HYV3ForCausalLM"),
         ),
         (
+            "HYV4FlashForConditionalGeneration",
+            ("nemo_automodel.components.models.hy_v4_flash.model", "HYV4FlashForConditionalGeneration"),
+        ),
+        (
             "HyMT2ForCausalLM",
             ("nemo_automodel.components.models.hy_mt2.model", "HyMT2ForCausalLM"),
         ),
@@ -453,6 +465,7 @@ MODEL_ARCH_MAPPING = OrderedDict(
 # checkpoint config.json.  Registered eagerly with AutoConfig so that
 # AutoConfig.from_pretrained can resolve them without trust_remote_code.
 _CUSTOM_CONFIG_REGISTRATIONS: Dict[str, Tuple[str, str]] = {
+    "ergo": ("nemo_automodel.components.models.ergo.config", "ErgoConfig"),
     "d1_omni": ("nemo_automodel.components.models.d1.config", "D1OmniConfig"),
     "step5": ("nemo_automodel.components.models.step5.configuration", "Step5Config"),
     "step5_vl": ("nemo_automodel.components.models.step5.configuration", "Step5VLConfig"),
@@ -471,6 +484,9 @@ _CUSTOM_CONFIG_REGISTRATIONS: Dict[str, Tuple[str, str]] = {
     "glm_moe_dsa": ("nemo_automodel.components.models.glm_moe_dsa.config", "GlmMoeDsaConfig"),
     "glm5_next": ("nemo_automodel.components.models.glm5_next.config", "Glm5NextConfig"),
     "hy_v3": ("nemo_automodel.components.models.hy_v3.config", "HYV3Config"),
+    "hy_v4_flash": ("nemo_automodel.components.models.hy_v4_flash.config", "HYV4FlashConfig"),
+    "hy_v4_flash_text": ("nemo_automodel.components.models.hy_v4_flash.config", "HYV4FlashTextConfig"),
+    "hy_v4_flash_vision": ("nemo_automodel.components.models.hy_v4_flash.config", "HYV4FlashVisionConfig"),
     "hunyuan_image_3_moe": ("nemo_automodel.components.models.hunyuan_image3.config", "HunyuanImage3Config"),
     "inkling_mm_model": ("nemo_automodel.components.models.inkling.configuration", "InklingConfig"),
     "inkling2": ("nemo_automodel.components.models.inkling2.config", "Inkling2Config"),
@@ -538,6 +554,7 @@ _CUSTOM_PROCESSOR_REGISTRATIONS: dict[str, tuple[str, str]] = {
     "kimi_k31": ("nemo_automodel.components.models.kimi_k3.processing", "KimiK3Processor"),
     "deepseek_v41": ("nemo_automodel.components.models.deepseek_v41.processing", "DeepseekV41Processor"),
     "lfm3_vl": ("nemo_automodel.components.models.lfm3.processing", "Lfm3VlProcessor"),
+    "hy_v4_flash": ("nemo_automodel.components.models.hy_v4_flash.processing", "HYV4FlashProcessor"),
 }
 
 # model_types whose custom model implementation should win over a transformers

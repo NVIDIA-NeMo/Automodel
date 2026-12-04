@@ -110,7 +110,11 @@ ci:
                                   # Without it, none run. ci.deprecated: true also disables them.
     schedule: weekly              # Required. nightly, weekly, or disabled (keeps the settings, pauses the runs)
     time: "00:40:00"              # Optional. Wall time of the performance run (HH:MM:SS, same format as ci.time)
+    warmup_steps: 10              # Optional. 0-49: leading steps of the 50 that the reported averages leave out
     fake_balanced_gate: false     # Optional boolean. Omit to use the recipe's own MoE routing setting
+    fake_gate_noise: 0.0          # Optional number, 0-1. Needs fake_balanced_gate: true; > 0 unbalances routing
+    benchmark_static_routing: false # Optional boolean. true needs fake_balanced_gate: true and fixed-shape batches
+    dispatcher_equal_token_counts: false # Optional boolean. true needs dispatcher: hybridep and fixed-shape batches
     validation: false            # Optional boolean. Default false; true uses the recipe's validation cadence
 ```
 
@@ -119,9 +123,26 @@ sequence packing, batch sizes, model/backend settings, precision, optimizer, and
 settings in the recipe itself when changing the workload users should run. Generic `config_overrides` are
 not supported in `ci.perf_testing`.
 
-The only optional model change is `fake_balanced_gate`, which maps to `model.backend.fake_balanced_gate`.
-Omitting it preserves the recipe's setting. Results with a fake gate must be identified as balanced-routing
-measurements, not presented as the throughput of real routing. Performance runs skip validation by default:
+The optional model changes are `fake_balanced_gate`, `fake_gate_noise`, `benchmark_static_routing` and
+`dispatcher_equal_token_counts`, which map to the `model.backend` fields of the same names. Omitting any of them
+preserves the recipe's setting. Results with a fake gate must be identified as balanced-routing measurements, not
+presented as the throughput of real routing. `fake_gate_noise` requires `fake_balanced_gate: true`: 0 routes tokens
+evenly, and larger values route them unevenly to imitate a learned gate. A nonzero noise also reads one value back
+to the host in every MoE layer to seed the routing. `benchmark_static_routing: true` requires
+`fake_balanced_gate: true` and a noise of 0. It caches the first microbatch's routing metadata to skip
+per-microbatch host syncs, so set it only on recipes whose batches all have the same shape, such as the synthetic
+`llm_pretrain` counterparts of the legacy benchmarks. `dispatcher_equal_token_counts: true` tells the HybridEP
+dispatcher that every expert-parallel rank dispatches the same number of tokens, so it skips the all-reduce and
+host sync that size each dispatch. It requires `model.backend.dispatcher: hybridep` and, like static routing,
+batches of one shape: HybridEP aborts or hangs when ranks dispatch different token counts.
+
+`warmup_steps` does not change the run. It tells Core Models and the summary that a `--benchmark` run logs at its
+end how many of the 50 steps to leave out of their averages, as `benchmark.warmup_steps` did for the legacy
+benchmarking recipe. The counterparts of the legacy benchmarks in `examples/llm_benchmark/README.md` carry their
+benchmark's value. A `--benchmark` run also accepts `--ci.perf_testing.json_output_path <file>`, where it writes
+that summary as JSON. Example recipes must not set it.
+
+Performance runs skip validation by default:
 omitting `validation` or setting it to `false` disables both periodic and checkpoint-triggered validation.
 Set `validation: true` to use the recipe's `step_scheduler.val_every_steps` and
 `step_scheduler.validate_on_checkpoint` settings. This option applies only to performance CI;
