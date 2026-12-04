@@ -1733,7 +1733,8 @@ def neat_packed_vlm_collater(
         tensors = [x[key] for x in batch if key in x and x[key] is not None]
         if tensors:
             if (
-                key == "pixel_values"
+                len(tensors) > 1
+                and key == "pixel_values"
                 and any(item.get("image_sizes") is not None for item in batch)
                 and all(isinstance(value, torch.Tensor) and value.ndim == 4 for value in tensors)
             ):
@@ -1893,7 +1894,8 @@ def packed_sequence_thd_vlm_collater(
         tensors = [x[key] for x in batch if key in x and x[key] is not None]
         if tensors:
             if (
-                key == "pixel_values"
+                len(tensors) > 1
+                and key == "pixel_values"
                 and any(item.get("image_sizes") is not None for item in batch)
                 and all(isinstance(value, torch.Tensor) and value.ndim == 4 for value in tensors)
             ):
