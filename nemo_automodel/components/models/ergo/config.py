@@ -55,7 +55,6 @@ class ErgoConfig(PretrainedConfig):
         initializer_range: float = 0.02,
         compute_dtype: str | None = None,
         elementwise_backend: Literal["torch", "fused"] = "torch",
-        sglang_reference: bool = False,
         tie_word_embeddings: bool = False,
         bos_token_id: int = 2,
         eos_token_id: int = 1,
@@ -101,9 +100,6 @@ class ErgoConfig(PretrainedConfig):
         # and this model's Triton kernels where no library covers the chain (the same arithmetic; sums are
         # accumulated in another order).
         self.elementwise_backend = elementwise_backend
-        # Experimental, forward-only logits verification against the pinned
-        # SGLang TP4/EP16 operators. Native HF-compatible training stays default.
-        self.sglang_reference = sglang_reference
         self.use_cache = False
         self.architectures = ["ErgoForCausalLM"]
         self.validate_architecture()
@@ -112,8 +108,6 @@ class ErgoConfig(PretrainedConfig):
         """Reject shapes and checkpoint variants not described by this implementation."""
         if self.compute_dtype not in (None, "float32", "bfloat16"):
             raise ValueError("Ergo compute_dtype must be float32 or bfloat16")
-        if not isinstance(self.sglang_reference, bool):
-            raise ValueError("Ergo sglang_reference must be a boolean")
         if self.elementwise_backend not in ("torch", "fused"):
             raise ValueError(f"Ergo elementwise_backend must be 'torch' or 'fused', got {self.elementwise_backend!r}")
         dimensions = (

@@ -7,10 +7,12 @@ The mathematical contract was inspected in the supplied Ergo SGLang release,
 revision bd598c4f927288ea5c2bb9e84359f51d9c0b5aaf,
 python/sglang/srt/models/ergo.py (Apache-2.0). This implementation is independent;
 inference-only coefficient caching and kernels are not reused.
-Numerical operation order follows the published Hugging Face implementation:
-https://github.com/huggingface/transformers/blob/c7dbc44b01662fbf53f9e39bd0ab1902f3e4a20c/src/transformers/models/ergo/modeling_ergo.py
-(Apache-2.0). Router operand/weight rounding and residual coefficients are
-adapted to that contract; shared routing and projection infrastructure is reused.
+Numerical policies follow SGLang's BF16 Ergo implementation at
+https://github.com/sgl-project/sglang/tree/d87fc00dc1bcc9593d9221ca3283ce597e580fc4
+(python/sglang/srt/models/ergo.py, Apache-2.0). Router operands are rounded to
+branch precision, routing weights stay FP32, and residual coefficients follow
+its piecewise formula. Training uses native AutoModel attention and experts;
+serving kernels and parallel-reduction order can still differ.
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ from typing import Any, NamedTuple
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.autograd.function import FunctionCtx
 from torch.distributed.device_mesh import DeviceMesh
 
 from nemo_automodel.components.attention.utils import (
@@ -146,6 +149,46 @@ class ErgoBranchRMSNorm(ErgoRMSNorm):
         return blend.beta * normalized + blend.alpha * blend.residual.float()
 
 
+class _ResidualCoefficients(torch.autograd.Function):
+    """SGLang forward coefficients with a finite analytical first derivative."""
+
+    @staticmethod
+    def forward(ctx: FunctionCtx, scale: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Evaluate live coefficients without caching or modifying the parameter.
+
+        Args:
+            ctx: Context retaining coefficients for backward.
+            scale: FP32 learned residual scale of shape [hidden].
+
+        Returns:
+            FP32 branch and residual coefficients, each of shape [hidden].
+        """
+        beta = scale.sigmoid()
+        alpha = torch.where(
+            scale < 1.0,
+            torch.sqrt(1.0 - beta * beta),
+            beta * torch.sqrt(2.0 * torch.exp(-scale) + torch.exp(-2.0 * scale)),
+        )
+        ctx.save_for_backward(beta, alpha)
+        return beta, alpha
+
+    @staticmethod
+    def backward(ctx: FunctionCtx, grad_beta: torch.Tensor, grad_alpha: torch.Tensor) -> tuple[torch.Tensor]:
+        """Differentiate the smooth blend without the forward's unused branches.
+
+        Args:
+            ctx: Context retaining FP32 [hidden] coefficients.
+            grad_beta: Upstream branch-coefficient gradient of shape [hidden].
+            grad_alpha: Upstream residual-coefficient gradient of shape [hidden].
+
+        Returns:
+            FP32 scale gradient of shape [hidden]. The factorized derivative
+            avoids sqrt(0) and overflow at large positive or negative scales.
+        """
+        beta, alpha = ctx.saved_tensors
+        return (grad_beta * beta * (1.0 - beta) - grad_alpha * alpha * beta.square() / (1.0 + beta),)
+
+
 class ErgoResidual(nn.Module):
     """Learned variance-preserving residual blend with stable live gradients."""
 
@@ -158,8 +201,8 @@ class ErgoResidual(nn.Module):
     ) -> torch.Tensor:
         """Blend matching [..., hidden] branch/residual tensors in FP32.
 
-        Evaluate the residual coefficient with the Hugging Face operation order.
-        The softplus factorization also keeps gradients finite at extreme scales.
+        Evaluate the SGLang coefficient order with finite analytical gradients.
+        Coefficients are recomputed from the live parameter on every forward.
 
         Args:
             branch: Tensor of shape [..., hidden], with arbitrary leading dimensions.
@@ -171,8 +214,7 @@ class ErgoResidual(nn.Module):
             FP32 blended tensor of shape [..., hidden].
         """
         scale = self.scale.float()
-        beta = torch.sigmoid(scale)
-        alpha = torch.sqrt(1.0 + beta) * torch.exp(-0.5 * F.softplus(scale))
+        beta, alpha = _ResidualCoefficients.apply(scale)
         if norm is not None:
             return norm(branch, ErgoBlend(beta, alpha, residual))
         return beta * branch.float() + alpha * residual.float()
@@ -331,10 +373,10 @@ class ErgoDenseFFN(nn.Module):
 
 
 class ErgoGate(Gate):
-    """FP32 router state with branch-dtype operands and rounded routing weights.
+    """FP32 router state and routing weights with branch-dtype GEMM operands.
 
     Shared Gate owns selection, replay, load tracking and auxiliary losses. Only
-    the projection and the final rounding differ from its default policy.
+    the projection differs from its default policy.
     """
 
     def _compute_router_logits(self, x: torch.Tensor) -> torch.Tensor:
@@ -356,29 +398,11 @@ class ErgoGate(Gate):
         with torch.autocast(device_type=x.device.type, enabled=False):
             return F.linear(x.float(), weight.float())
 
-    def forward(
-        self, x: torch.Tensor, token_mask: torch.Tensor, cp_mesh: DeviceMesh | None
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        """Route tokens using Gate's contract, rounding weights through the branch dtype.
-
-        Args:
-            x: Local token states of shape [tokens, hidden].
-            token_mask: Boolean validity mask of shape [tokens].
-            cp_mesh: Optional context-parallel mesh used for auxiliary loss.
-
-        Returns:
-            FP32 weights of shape [tokens, topk] rounded through ``x.dtype``,
-            integer expert indices of shape [tokens, topk], and optional scalar
-            auxiliary loss. Master parameters and correction bias remain FP32.
-        """
-        weights, indices, aux_loss = super().forward(x, token_mask, cp_mesh)
-        return weights.to(x.dtype).float(), indices, aux_loss
-
 
 class ErgoMoE(MoE):
     """Common routed experts plus independently normalized shared ReLU² FFN.
 
-    ErgoGate retains shared routing features with the published rounding policy:
+    ErgoGate retains shared routing features with SGLang operand precision:
     corrected sigmoid scores select experts; normalized uncorrected scores weight them.
     """
 

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import torch
 import torch.nn.functional as F
@@ -41,9 +41,6 @@ from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
 from nemo_automodel.components.utils.model_utils import squeeze_input_for_thd
 from nemo_automodel.shared.utils import dtype_from_str
 
-if TYPE_CHECKING:
-    from nemo_automodel.components.models.ergo.sglang_reference import ErgoSGLangReference
-
 
 class ErgoModel(nn.Module):
     """Embedding, globally numbered decoder blocks and final normalization."""
@@ -53,11 +50,6 @@ class ErgoModel(nn.Module):
         self.config = config
         self.backend = backend
         self.cp_mesh: DeviceMesh | None = None
-        self.sglang_reference: ErgoSGLangReference | None = None
-        if config.sglang_reference:
-            from nemo_automodel.components.models.ergo.sglang_reference import ErgoSGLangReference
-
-            self.sglang_reference = ErgoSGLangReference(config, backend, dtype)
         self.embed_tokens = ErgoTokenEmbedding(config.vocab_size, config.hidden_size)
         rotary_frequencies = ErgoRotaryFrequencies(config)
         self.layers = nn.ModuleDict(
@@ -94,14 +86,7 @@ class ErgoModel(nn.Module):
 
         Returns:
             FP32 states [batch, local_sequence, hidden] or [tokens, hidden].
-            The opt-in SGLang reference returns its fused BF16 norm output.
         """
-        if self.sglang_reference is not None:
-            if attention_mask is not None or padding_mask is not None or attn_kwargs:
-                raise ValueError(
-                    "Ergo sglang_reference supports unpadded single-request prefill without attention metadata"
-                )
-            return self.sglang_reference.hidden_states(self, input_ids, position_ids)
         packed = attn_kwargs.get("qkv_format") == "thd"
         local_indices = attn_kwargs.pop("ergo_local_indices", None)
         magi_microbatch = attn_kwargs.pop("ergo_magi_microbatch", None)
@@ -242,8 +227,6 @@ class ErgoForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         config.validate_architecture()
         reject_unsupported_tie_word_embeddings(type(self), config)
         self.config = config
-        if config.sglang_reference and logits_dtype != torch.float32:
-            raise ValueError("Ergo sglang_reference requires FP32 logits")
         self.backend = replace(backend or BackendConfig(), gate_precision=torch.float32)
         self.compute_dtype = dtype_from_str(config.compute_dtype or config.dtype, torch.bfloat16)
         self.moe_config = config.build_moe_config(self.compute_dtype)
@@ -350,9 +333,6 @@ class ErgoForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
             in both output fields; fused-loss PP returns only local hidden states.
         """
         del output_hidden_states
-        if self.model.sglang_reference is not None:
-            if not isinstance(logits_to_keep, int) or logits_to_keep != 0 or labels is not None:
-                raise ValueError("Ergo sglang_reference requires all-position logits without training labels")
         if labels is not None and self.model.cp_mesh is not None and self.model.cp_mesh.size() > 1:
             raise ValueError("Ergo CP requires recipe-owned shifted labels and external loss")
         hidden = self.model(input_ids, position_ids, attention_mask, padding_mask, **attn_kwargs)
@@ -367,10 +347,7 @@ class ErgoForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
             if labels is not None:
                 raise ValueError("Pipeline hidden-state output requires an external loss")
             return hidden
-        if self.model.sglang_reference is not None:
-            logits = self.model.sglang_reference.logits(hidden, self.lm_head.weight)
-        else:
-            logits = self.lm_head(slice_logits_to_keep(hidden, logits_to_keep))
+        logits = self.lm_head(slice_logits_to_keep(hidden, logits_to_keep))
         loss = None
         if labels is not None:
             if logits.shape[:2] != labels.shape:
