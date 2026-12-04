@@ -299,8 +299,8 @@ def _skip_backend(backward_op_name: str) -> bool:
     check alone would replace it with a backward that expects kernel layout.
     The rewrite is recognised by its ``lse`` parameter rather than by
     ``diffusers.__version__`` so that source installs are judged by the code
-    they contain. A backward op that is missing or cannot be inspected is also
-    left alone, because the layout it expects is unknown.
+    they contain. A backward op that is missing or whose signature cannot be
+    read is also left alone, because the layout it expects is unknown.
 
     Args:
         backward_op_name: Attribute name of the backward op on
@@ -331,9 +331,9 @@ def apply_native_flash_backward_patch() -> bool:
 
     Returns:
         True if the patch was applied (now or by a previous call), False if the
-        installed diffusers does not need it.
+        installed diffusers does not need it or its backward op cannot be
+        classified.
     """
-
     if _skip_backend("_native_flash_attention_backward_op"):
         return False
 
@@ -353,11 +353,11 @@ def apply_cudnn_attention_patch() -> bool:
 
     Returns:
         True if either patch was applied (now or by a previous call), False if
-        the installed diffusers does not need them.
+        the installed diffusers does not need them or its backward op cannot be
+        classified.
     """
-
     # The fixed forward saves tensors in the layout only the fixed backward reads,
-    # so the forward is left alone too whenever the backward is.
+    # so when _skip_backend rules out the backward, the forward is left alone too.
     if _skip_backend("_cudnn_attention_backward_op"):
         return False
 

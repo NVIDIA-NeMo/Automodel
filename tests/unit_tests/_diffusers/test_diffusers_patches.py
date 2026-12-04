@@ -106,6 +106,7 @@ def test_patch_skips_fixed_upstream(monkeypatch, apply_patch, ops):
         assert getattr(attention_dispatch, name) is already_fixed_op
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("apply_patch,ops", PATCH_CASES)
 def test_patch_skips_diffusers_0_40_backward(monkeypatch, apply_patch, ops):
     """The diffusers>=0.40 backward keeps the marker line but takes ``lse``; patch neither op."""
@@ -128,13 +129,14 @@ def test_patch_skips_diffusers_0_40_backward(monkeypatch, apply_patch, ops):
     assert not patches._APPLIED_PATCHES
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("apply_patch,ops", PATCH_CASES)
 @pytest.mark.parametrize("backward_state", ["missing", "unreadable_signature"])
 def test_patch_skips_unknown_backward(monkeypatch, apply_patch, ops, backward_state):
     """A backward op that is missing or has an unreadable signature leaves its backend unpatched."""
     from diffusers.models import attention_dispatch
 
-    # Never called: carries the marker line, but inspect.signature raises TypeError on it.
+    # Never called: carries the marker line, but inspect.signature cannot read it.
     def unreadable_backward(ctx, grad_out, key, **kwargs):
         key = key.transpose(1, 2).contiguous()
         return key
