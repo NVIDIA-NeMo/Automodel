@@ -21,18 +21,23 @@ from safetensors.torch import load_file
 
 from nemo_automodel.components._peft.lora import apply_lora_to_linear_modules
 from nemo_automodel.components.checkpoint.config import CheckpointingConfig
-from nemo_automodel.components.models.inkling2.config import Inkling2TextConfig
+from nemo_automodel.components.models.common import BackendConfig
+from nemo_automodel.components.models.inkling2.config import Inkling2Config, Inkling2TextConfig
 from nemo_automodel.components.models.inkling2.lora_export import convert_attention_adapter, export_adapter, main
 from nemo_automodel.components.models.inkling2.model import Inkling2ForCausalLM
+from nemo_automodel.components.models.inkling2.multimodal import Inkling2ForConditionalGeneration
 from nemo_automodel.shared.peft_config import PeftConfig
 
 from .test_loop import looped_config, looped_model
+from .test_multimodal import vision_config
 from .test_reference import tiny_config
 
 pytestmark = pytest.mark.cpu_only
 
 ATTENTION = ["*.attn.qkvr", "*.attn.wo_ud"]
 RELEASED = ["attn_sink_proj", "gate_attn", "wk_dv", "wo_ud", "wq_du", "wr_du", "wv_dv"]
+# The fused qkvr row order, [Q, K, V, R, gate, sink], before its padding rows.
+FUSED_ORDER = ["wq_du", "wk_dv", "wv_dv", "wr_du", "gate_attn", "attn_sink_proj"]
 
 
 def with_padding(config: Inkling2TextConfig) -> Inkling2TextConfig:
@@ -59,10 +64,22 @@ def write_released_config(folder: Path, config: Inkling2TextConfig) -> Path:
     return folder
 
 
-def save_lora_run(model: Inkling2ForCausalLM, folder: Path, target_modules: list[str]) -> Path:
+def save_lora_run(
+    model: Inkling2ForCausalLM,
+    folder: Path,
+    target_modules: list[str],
+    *,
+    lora_dtype: str = "float32",
+    use_memory_efficient_lora: bool = False,
+) -> Path:
     """Apply rank-4 LoRA with nonzero A and B to ``model`` and save it with the PEFT checkpointer."""
     peft = PeftConfig(
-        target_modules=target_modules, dim=4, alpha=8, dropout=0, lora_dtype="float32", use_memory_efficient_lora=False
+        target_modules=target_modules,
+        dim=4,
+        alpha=8,
+        dropout=0,
+        lora_dtype=lora_dtype,
+        use_memory_efficient_lora=use_memory_efficient_lora,
     )
     apply_lora_to_linear_modules(model, peft)
     with torch.no_grad():
@@ -138,6 +155,46 @@ def test_exported_adapter_merged_into_released_weights_matches_the_lora_model(tm
         export_adapter(released=tmp_path / "base", adapters=adapters, out=out)
 
 
+def test_image_text_model_bf16_memory_efficient_save_exports_its_lora_rows(tmp_path: Path) -> None:
+    """The MedPix recipes' path: the image-text class, BF16 adapters and memory-efficient LoRA."""
+    torch.manual_seed(31)
+    text = with_padding(tiny_config())
+    text.num_hidden_layers = 6
+    text.local_layer_ids = [0, 1, 2, 3, 4]
+    config = Inkling2Config(
+        text_config=text, vision_config=vision_config(), architectures=["Inkling2ForConditionalGeneration"]
+    )
+    backend = BackendConfig(
+        attn="eager",
+        linear="torch",
+        rms_norm="torch",
+        experts="torch",
+        dispatcher="torch",
+        enable_hf_state_dict_adapter=True,
+    )
+    model = Inkling2ForConditionalGeneration(config, backend=backend)
+    adapters = save_lora_run(model, tmp_path / "run", ATTENTION, lora_dtype="bfloat16", use_memory_efficient_lora=True)
+    out = tmp_path / "exported"
+    export_adapter(released=write_released_config(tmp_path / "base", text), adapters=adapters, out=out)
+    tensors = load_file(str(out / "adapter_model.safetensors"))
+    assert len(tensors) == text.num_hidden_layers * len(RELEASED) * 2
+    for layer in range(text.num_hidden_layers):
+        attn = model.layers[str(layer)].attn
+        stem = f"base_model.model.model.llm.layers.{layer}.attn."
+        fused = attn.qkvr.lora_B.weight.detach()
+        rows = torch.cat([tensors[f"{stem}{name}.lora_B.weight"] for name in FUSED_ORDER])
+        assert tensors[f"{stem}wq_du.lora_B.weight"].dtype == torch.bfloat16
+        torch.testing.assert_close(rows, fused[: rows.shape[0]], rtol=0, atol=0)
+        assert fused.shape[0] - rows.shape[0] == (2 if layer in text.local_layer_ids else 4)
+        for name in FUSED_ORDER:
+            torch.testing.assert_close(
+                tensors[f"{stem}{name}.lora_A.weight"], attn.qkvr.lora_A.weight.detach(), rtol=0, atol=0
+            )
+        torch.testing.assert_close(
+            tensors[f"{stem}wo_ud.lora_B.weight"], attn.wo_ud.lora_B.weight.detach(), rtol=0, atol=0
+        )
+
+
 def test_expert_adapters_are_rejected_without_output(tmp_path: Path) -> None:
     config = tiny_config()
     adapters = save_lora_run(Inkling2ForCausalLM(config), tmp_path / "run", [*ATTENTION, "*.mlp.experts"])
@@ -185,9 +242,8 @@ def test_converted_tensors_split_rows_and_reject_malformed_adapters() -> None:
     for layer in range(2):
         attn = model.layers[str(layer)].attn
         fused_b = state[f"base_model.model.layers.{layer}.attn.qkvr.lora_B.weight"]
-        names = ["wq_du", "wk_dv", "wv_dv", "wr_du", "gate_attn", "attn_sink_proj"]
         start = 0
-        for name, size in zip(names, attn.split_sizes, strict=True):
+        for name, size in zip(FUSED_ORDER, attn.split_sizes, strict=True):
             prefix = f"base_model.model.model.llm.layers.{layer}.attn.{name}"
             torch.testing.assert_close(out[f"{prefix}.lora_B.weight"], fused_b[start : start + size], rtol=0, atol=0)
             torch.testing.assert_close(
@@ -204,6 +260,14 @@ def test_converted_tensors_split_rows_and_reject_malformed_adapters() -> None:
     assert not set(pointers) & {tensor.untyped_storage().data_ptr() for tensor in state.values()}
 
     def broken(change: dict[str, torch.Tensor | None]) -> dict[str, torch.Tensor]:
+        """Return ``state`` with each key of ``change`` replaced by its tensor, or removed where it is ``None``.
+
+        Args:
+            change: Adapter key -> replacement Tensor of any shape (the malformed input under test), or ``None``.
+
+        Returns:
+            The edited adapter state, keyed like ``state``.
+        """
         edited = {**state, **change}
         return {key: value for key, value in edited.items() if value is not None}
 
