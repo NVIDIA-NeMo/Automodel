@@ -4,7 +4,7 @@ description: "Fine-tune NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16, a looped nGPT lang
 slug: model-coverage/large-language-models/nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16
 ---
 
-[NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16) is a looped decoder.
+NeMo AutoModel supports [NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16), a looped decoder.
 An input block, a recurrent block that runs several times (two loops by default), and an output block are built from nGPT layers.
 Their hidden states and canonical weights stay on the unit sphere.
 NeMo AutoModel runs its own `DoryForCausalLM` with fused projections and Triton nGPT kernels, so the checkpoint loads without remote code.
@@ -37,11 +37,11 @@ automodel examples/llm_finetune/dory/dory1_0_4b_squad.yaml --nproc-per-node 8
 
 <Note>
 nGPT weights must stay on the unit sphere. After every optimizer step the recipe calls the model's `on_optimizer_step` hook, which renormalizes them, also for FSDP2 shards and CPU-offloaded parameters.
-The optimizer follows the nGPT recipe: Adam without weight decay, no warmup and a cosine decay to 0.
+The optimizer follows the nGPT recipe: Adam without weight decay, no warmup, and a cosine decay to 0.
 
 </Note>
 
-On GPUs with less memory, keep the parameters, gradients and Adam state in host memory:
+On GPUs with less memory, keep the parameters, gradients, and Adam state in host memory:
 
 ```bash
 automodel examples/llm_finetune/dory/dory1_0_4b_squad.yaml --nproc-per-node 2 \
@@ -61,7 +61,7 @@ automodel examples/llm_finetune/dory/dory1_0_4b_squad_packed_cp2.yaml --nproc-pe
 | Parallelism | Supported Configuration | Limitations |
 | --- | --- | --- |
 | Tensor parallelism | Splits the attention heads (with the `sqk` and output-gate scales) and the MLP intermediate dimension (with the `suv` scales). Shards the embedding and `lm_head` (with its logit scale) by vocabulary. | Needs `tp_size` to divide both head counts (16 query, 4 KV heads: `tp_size` 2 or 4). Requires `backend.linear: torch` without FP8. No `sequence_parallel`. |
-| Context parallelism | Packed (THD) sequences with `model.backend.attn: te`. Each document is split into `2 * cp_size` load-balanced chunks. Full-attention layers exchange K/V ring-wise; sliding-window layers all-gather it. | Unpacked batches raise an error. Sliding-window layers need Transformer Engine FusedAttention or FlashAttention 3 or 4. |
+| Context parallelism | Packed (THD) sequences with `model.backend.attn: te`. Each document is split into `2 * cp_size` load-balanced chunks. Full-attention layers exchange K/V ring-wise, and sliding-window layers all-gather it. | Unpacked batches raise an error. Sliding-window layers need Transformer Engine FusedAttention or FlashAttention 3 or 4. |
 
 The nGPT renormalization after each optimizer step stays correct for every TP and FSDP2 shard layout.
 
@@ -73,7 +73,7 @@ The nGPT renormalization after each optimizer step stays correct for every TP an
 | --- | --- |
 | `loop_schedule` | A `LoopSchedule` that draws the number of recurrent loops per step, optionally one loop on a rotating group of data-parallel ranks. With more than one data-parallel rank, `fsdp_root_layers` must cover the recurrent block (otherwise the first step raises an error), even when every rank draws the same count. |
 | `truncation_depth` | Backpropagates through the last loops only. |
-| `checkpoint_group_size`, `checkpoint_free_layers` | Grouped activation checkpointing; replaces `distributed.activation_checkpointing`. |
+| `checkpoint_group_size`, `checkpoint_free_layers` | Grouped activation checkpointing. Replaces `distributed.activation_checkpointing`. |
 | `fsdp_root_layers` | Blocks kept in the root FSDP unit, for example `16-55` for the recurrent block. |
 
 `loop_schedule` is built from its own `_target_`:
@@ -89,7 +89,7 @@ model:
   fsdp_root_layers: 16-55
 ```
 
-Packed sequences need `model.backend.attn: te`; unpacked batches use SDPA.
+Packed sequences need `model.backend.attn: te`. Unpacked batches use SDPA.
 
 ## Model Reference
 
