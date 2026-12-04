@@ -298,6 +298,39 @@ freeze_config:
   - glob: "*.mlp.experts"
 ```
 
+### Serve a LoRA Adapter
+
+A LoRA run saves its adapter in the training layout, with one adapter on the
+fused `attn.qkvr` projection of each layer and one on `attn.wo_ud`. Runtimes
+that load adapters by the released checkpoint's names, such as vLLM, expect one
+adapter per released projection: `wq_du`, `wk_dv`, `wv_dv`, `wr_du`,
+`gate_attn`, `attn_sink_proj`, and `wo_ud`. `lora_export` writes the adapter
+that way. Each projection gets its rows of the fused `lora_B` and a copy of
+`lora_A`, `target_modules` lists the released names, and the rank and alpha are
+unchanged.
+
+The export covers attention adapters only. The MedPix LoRA recipe also trains
+the routed experts, whose released weights are NVFP4/MXFP8, and the export
+rejects an adapter with expert tensors. To serve the adapter, train attention
+only:
+
+```yaml
+peft:
+  target_modules: ["*.attn.qkvr", "*.attn.wo_ud"]
+```
+
+Then pass the checkpoint the run started from and the step's `model` directory:
+
+```bash
+uv run python -m nemo_automodel.components.models.inkling2.lora_export \
+  --released "${INKLING2_MODEL}" \
+  --adapters "${INKLING2_RUN_DIR}/checkpoints/epoch_0_step_99/model" \
+  --out "${INKLING2_RUN_DIR}/inkling2-medpix-attention-lora"
+```
+
+Load the output on the released checkpoint as a LoRA adapter, for example with
+vLLM's `--enable-lora --max-lora-rank 8`.
+
 ## Packed Context Parallelism
 
 The recipe reads `allenai/tulu-3-sft-mixture` from the Hugging Face Hub and
