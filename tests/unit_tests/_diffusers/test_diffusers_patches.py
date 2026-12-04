@@ -14,7 +14,6 @@
 
 import inspect
 
-import diffusers
 import pytest
 import torch
 from packaging.version import Version
@@ -66,6 +65,7 @@ def _reset_patch_state(monkeypatch):
 
 @pytest.mark.parametrize("apply_patch,ops", PATCH_CASES)
 def test_patch_applies_on_buggy_diffusers(apply_patch, ops):
+    import diffusers
     from diffusers.models import attention_dispatch
 
     originals = {name: getattr(attention_dispatch, name) for name in ops}
@@ -111,10 +111,12 @@ def test_patch_skips_diffusers_0_40_backward(monkeypatch, apply_patch, ops):
     """The diffusers>=0.40 backward keeps the marker line but takes ``lse``; patch neither op."""
     from diffusers.models import attention_dispatch
 
+    # Never called: stands in for the upstream signature and its leftover marker line.
     def upstream_backward(ctx, grad_out, *args, query=None, key=None, value=None, out=None, lse=None, **kwargs):
         key = key.transpose(1, 2).contiguous()
         return query, key, value
 
+    assert patches._BUGGY_KV_TRANSPOSE_MARKER in inspect.getsource(upstream_backward)
     for name in ops:
         if name.endswith("_backward_op"):
             monkeypatch.setattr(attention_dispatch, name, upstream_backward)
@@ -123,6 +125,35 @@ def test_patch_skips_diffusers_0_40_backward(monkeypatch, apply_patch, ops):
     assert apply_patch() is False
     for name in ops:
         assert getattr(attention_dispatch, name) is originals[name]
+    assert not patches._APPLIED_PATCHES
+
+
+@pytest.mark.parametrize("apply_patch,ops", PATCH_CASES)
+@pytest.mark.parametrize("backward_state", ["missing", "unreadable_signature"])
+def test_patch_skips_unknown_backward(monkeypatch, apply_patch, ops, backward_state):
+    """A backward op that is missing or has an unreadable signature leaves its backend unpatched."""
+    from diffusers.models import attention_dispatch
+
+    # Never called: carries the marker line, but inspect.signature raises TypeError on it.
+    def unreadable_backward(ctx, grad_out, key, **kwargs):
+        key = key.transpose(1, 2).contiguous()
+        return key
+
+    unreadable_backward.__signature__ = "unreadable"
+    assert patches._BUGGY_KV_TRANSPOSE_MARKER in inspect.getsource(unreadable_backward)
+
+    for name in ops:
+        if not name.endswith("_backward_op"):
+            continue
+        if backward_state == "missing":
+            monkeypatch.delattr(attention_dispatch, name)
+        else:
+            monkeypatch.setattr(attention_dispatch, name, unreadable_backward)
+    originals = {name: getattr(attention_dispatch, name, None) for name in ops}
+
+    assert apply_patch() is False
+    for name in ops:
+        assert getattr(attention_dispatch, name, None) is originals[name]
     assert not patches._APPLIED_PATCHES
 
 
@@ -234,19 +265,21 @@ def _sdpa_reference(
 
 @requires_cuda
 def test_fixed_native_flash_backward_matches_sdpa_grads():
-    """The patched flash backward must reproduce SDPA autograd gradients.
+    """The flash backward selected by the patch must reproduce SDPA autograd gradients.
 
-    The unpatched diffusers op re-transposes the already-transposed key/value
-    saved by the forward, so it either raises or produces garbage gradients.
+    On diffusers<=0.39 the unpatched op re-transposes the already-transposed
+    key/value saved by the forward, so it either raises or produces garbage
+    gradients. On diffusers>=0.40 the patch must keep the upstream op.
     """
     from diffusers.models import attention_dispatch
 
+    patches.apply_native_flash_backward_patch()
     query, key, value = _model_layout_qkv()
     grad_out = torch.randn_like(query)
 
     ctx = _FakeFunctionCtx()
     out = attention_dispatch._native_flash_attention_forward_op(ctx, query, key, value)
-    grad_query, grad_key, grad_value = patches._fixed_native_flash_attention_backward_op(ctx, grad_out)
+    grad_query, grad_key, grad_value = attention_dispatch._native_flash_attention_backward_op(ctx, grad_out)
 
     ref_out, ref_gq, ref_gk, ref_gv = _sdpa_reference(query, key, value, grad_out)
     torch.testing.assert_close(out, ref_out, atol=3e-2, rtol=3e-2)

@@ -36,7 +36,7 @@ The patches below are feature-detected against the buggy source lines, so they
 automatically become no-ops once the upstream fixes land. diffusers 0.40 fixed
 both bugs, but its rewritten backward ops still contain the old key/value
 transpose line, so they are recognised by their new ``lse`` keyword parameter
-instead (see ``_backward_fixed_upstream``).
+instead (see ``_skip_backend``).
 """
 
 import inspect
@@ -289,31 +289,41 @@ def _apply_op_patch(op_name: str, fixed_op, buggy_marker: str) -> bool:
     return True
 
 
-def _backward_fixed_upstream(backward_op_name: str) -> bool:
-    """Whether a backend's backward op is the fixed diffusers>=0.40 rewrite.
+def _skip_backend(backward_op_name: str) -> bool:
+    """Whether to leave a backend's ops unpatched, judged by its backward op.
 
     diffusers 0.40 rewrote these ops: the forward saves query/key/value/out/lse
     in model layout, and the backward transposes them itself and takes ``query``,
     ``key``, ``value``, ``out`` and ``lse`` keyword overrides for ring attention.
     That backward still contains ``_BUGGY_KV_TRANSPOSE_MARKER``, so the source
     check alone would replace it with a backward that expects kernel layout.
+    The rewrite is recognised by its ``lse`` parameter rather than by
+    ``diffusers.__version__`` so that source installs are judged by the code
+    they contain. A backward op that is missing or cannot be inspected is also
+    left alone, because the layout it expects is unknown.
 
     Args:
         backward_op_name: Attribute name of the backward op on
             ``diffusers.models.attention_dispatch``.
 
     Returns:
-        True if the installed backward op takes an ``lse`` parameter.
+        True if neither op of the backend may be replaced.
     """
     from diffusers.models import attention_dispatch
 
     current = getattr(attention_dispatch, backward_op_name, None)
     if current is None:
-        return False
+        logger.info("[CP patch] diffusers has no %s; not patching its backend", backward_op_name)
+        return True
     try:
-        return "lse" in inspect.signature(current).parameters
+        parameters = inspect.signature(current).parameters
     except (TypeError, ValueError):
-        return False
+        logger.warning("[CP patch] Could not inspect %s signature; not patching its backend", backward_op_name)
+        return True
+    if "lse" in parameters:
+        logger.info("[CP patch] diffusers %s already fixed upstream; not patching its backend", backward_op_name)
+        return True
+    return False
 
 
 def apply_native_flash_backward_patch() -> bool:
@@ -324,8 +334,7 @@ def apply_native_flash_backward_patch() -> bool:
         installed diffusers does not need it.
     """
 
-    if _backward_fixed_upstream("_native_flash_attention_backward_op"):
-        logger.info("[CP patch] diffusers _native_flash ops already fixed upstream; not patching")
+    if _skip_backend("_native_flash_attention_backward_op"):
         return False
 
     return _apply_op_patch(
@@ -347,10 +356,9 @@ def apply_cudnn_attention_patch() -> bool:
         the installed diffusers does not need them.
     """
 
-    # The forward and backward ops must agree on the saved-tensor layout, so
-    # patch both or neither.
-    if _backward_fixed_upstream("_cudnn_attention_backward_op"):
-        logger.info("[CP patch] diffusers _native_cudnn ops already fixed upstream; not patching")
+    # The fixed forward saves tensors in the layout only the fixed backward reads,
+    # so the forward is left alone too whenever the backward is.
+    if _skip_backend("_cudnn_attention_backward_op"):
         return False
 
     forward_applied = _apply_op_patch(
