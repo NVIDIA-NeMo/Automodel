@@ -522,6 +522,20 @@ class DeepseekV41Processor(ProcessorMixin):
         result = self(text=texts, images=images, return_tensors=return_tensors, **options)
         return result if return_dict else result["input_ids"]
 
+    def assistant_turn_markers(self) -> tuple[list[int], int]:
+        """Return the tokens that open and close each assistant reply in this processor's chat text.
+
+        The VLM label builder supervises each reply after its header, through the closing
+        end-of-sentence token. The markers come from what ``_render_chat`` writes, not from the
+        tokenizer's chat template: the released template defaults to thinking mode, so its
+        assistant header never occurs in this chat-mode text.
+
+        Returns:
+            The token IDs of the assistant header written before each reply, and the
+            end-of-sentence token ID written after it.
+        """
+        return self.tokenizer.encode(_ASSISTANT, add_special_tokens=False), self.tokenizer.convert_tokens_to_ids(_EOS)
+
     def _render_chat(
         self, messages: Sequence[dict[str, Any]], *, add_generation_prompt: bool
     ) -> tuple[str, list[Image.Image | str | Path | bytes | _ImageRecord]]:

@@ -22,10 +22,11 @@ import pytest
 import torch
 import torch.nn.functional as F
 from PIL import Image
-from tokenizers import Tokenizer, models, pre_tokenizers
+from tokenizers import Tokenizer, decoders, models, pre_tokenizers
 from transformers import AutoProcessor, PreTrainedTokenizerFast
 
 from nemo_automodel._transformers.registry import resolve_custom_config_cls
+from nemo_automodel.components.datasets.vlm.collate_fns import default_collate_fn
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.deepseek_v41.config import (
     DeepseekV41Config,
@@ -57,6 +58,59 @@ def _tokenizer() -> PreTrainedTokenizerFast:
         pad_token="<｜end▁of▁sentence｜>",
         additional_special_tokens=[IMAGE_PLACEHOLDER, "<｜User｜>", "<｜Assistant｜>", "<｜System｜>", "</think>"],
     )
+
+
+def _byte_tokenizer() -> PreTrainedTokenizerFast:
+    """One token per byte, so the label builder's probe conversation encodes, plus the V4.1 chat tokens."""
+    alphabet = sorted(pre_tokenizers.ByteLevel.alphabet())
+    backend = Tokenizer(models.BPE({char: index for index, char in enumerate(alphabet)}, []))
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    backend.decoder = decoders.ByteLevel()
+    return PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        bos_token="<｜begin▁of▁sentence｜>",
+        eos_token="<｜end▁of▁sentence｜>",
+        pad_token="<｜end▁of▁sentence｜>",
+        additional_special_tokens=[
+            IMAGE_PLACEHOLDER,
+            "<｜User｜>",
+            "<｜Assistant｜>",
+            "<｜System｜>",
+            "<think>",
+            "</think>",
+        ],
+    )
+
+
+# Renders assistant turns in thinking mode, as the released chat_template.jinja does by default.
+_THINKING_TEMPLATE = (
+    "{{ bos_token }}{% for message in messages %}{% if message['role'] == 'user' %}"
+    "{{ '<｜User｜>' + message['content'] }}"
+    "{% else %}{{ '<｜Assistant｜><think></think>' + message['content'] + eos_token }}{% endif %}{% endfor %}"
+    "{% if add_generation_prompt %}{{ '<｜Assistant｜><think>' }}{% endif %}"
+)
+
+
+def _label_processor(source: str, tmp_path: Path) -> DeepseekV41Processor:
+    """Build a processor whose tokenizer has a thinking-default template, is reloaded from its save, or has none."""
+    tokenizer = _byte_tokenizer()
+    tokenizer.chat_template = None if source == "no-template" else _THINKING_TEMPLATE
+    config = _config()
+    config.image_token_id = tokenizer.convert_tokens_to_ids(IMAGE_PLACEHOLDER)
+    processor = DeepseekV41Processor(tokenizer, config)
+    if source == "reloaded":
+        processor.save_pretrained(tmp_path)
+        processor = AutoProcessor.from_pretrained(tmp_path, local_files_only=True, trust_remote_code=False)
+    return processor
+
+
+def _replies_with_eos(tokenizer: PreTrainedTokenizerFast, *replies: str) -> list[int]:
+    """Token IDs the labels should supervise: each reply and the end-of-sentence token after it."""
+    return [
+        token
+        for reply in replies
+        for token in tokenizer.encode(reply, add_special_tokens=False) + [tokenizer.eos_token_id]
+    ]
 
 
 def _config() -> DeepseekV41Config:
@@ -273,6 +327,20 @@ def test_chat_image_blocks_expand_in_content_order() -> None:
         batch["pixel_values"], batch["image_grid_hws"], batch["vision_token_types"], downsample_ratio=2
     )
     assert len(records) == 1 and records[0].start == 3
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("source", ["thinking-template", "reloaded", "no-template"])
+def test_collate_supervises_exactly_the_assistant_replies(tmp_path: Path, source: str) -> None:
+    processor = _label_processor(source, tmp_path)
+    conversation = [
+        {"role": "user", "content": [{"type": "text", "text": "Two plus two?"}]},
+        {"role": "assistant", "content": [{"type": "text", "text": "Four."}]},
+        {"role": "user", "content": [{"type": "text", "text": "And two more?"}]},
+        {"role": "assistant", "content": [{"type": "text", "text": "Six."}]},
+    ]
+    labels = default_collate_fn([{"conversation": conversation}], processor)["labels"][0]
+    assert labels[labels != -100].tolist() == _replies_with_eos(processor.tokenizer, "Four.", "Six.")
 
 
 def test_processor_save_reload_preserves_image_settings_and_outputs(tmp_path: Path) -> None:
