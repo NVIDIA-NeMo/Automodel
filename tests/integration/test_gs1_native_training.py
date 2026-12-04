@@ -13,10 +13,13 @@
 # limitations under the License.
 
 import os
+import subprocess
+import sys
+import tempfile
 
 import pytest
 import torch
-from transformers import AutoModel, AutoTokenizer
+from transformers import AutoConfig, AutoModel, AutoTokenizer
 
 from nemo_automodel.components.models.gs1.training import (
     GS1DecisionExample,
@@ -38,13 +41,17 @@ def test_native_checkpoint_compiles_and_runs_forward_backward() -> None:
     tokenizer = AutoTokenizer.from_pretrained(
         model_id, revision=revision, code_revision=revision, trust_remote_code=True
     )
-    model = AutoModel.from_pretrained(
-        model_id,
-        revision=revision,
-        code_revision=revision,
-        trust_remote_code=True,
-        torch_dtype=torch.bfloat16,
-    )
+    if os.getenv("GS1_TEST_CONFIG_ONLY") == "1":
+        config = AutoConfig.from_pretrained(model_id, revision=revision, code_revision=revision, trust_remote_code=True)
+        model = AutoModel.from_config(config, trust_remote_code=True, dtype=torch.float32)
+    else:
+        model = AutoModel.from_pretrained(
+            model_id,
+            revision=revision,
+            code_revision=revision,
+            trust_remote_code=True,
+            dtype=torch.float32,
+        )
     compiler, request_type = GS1TrainingConfig(model_id, revision, revision, max_context=4096).build(model, tokenizer)
     request = request_type.model_validate(
         {
@@ -77,8 +84,11 @@ def test_native_checkpoint_compiles_and_runs_forward_backward() -> None:
         )
         for branch in compiled.branches
     ]
-    device = next(model.parameters()).device
-    batch = collate_gs1_examples(examples, pad_token_id=tokenizer.pad_token_id or 0, device=device)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model.to(device)
+    pad_token_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
+    assert pad_token_id is not None
+    batch = collate_gs1_examples(examples, pad_token_id=pad_token_id, device=device)
 
     def forward(current_batch):
         return model(
@@ -93,7 +103,7 @@ def test_native_checkpoint_compiles_and_runs_forward_backward() -> None:
     with torch.no_grad():
         output = forward(batch)
         for row, example in enumerate(examples):
-            single = collate_gs1_examples([example], pad_token_id=tokenizer.pad_token_id or 0, device=device)
+            single = collate_gs1_examples([example], pad_token_id=pad_token_id, device=device)
             single_output = forward(single)
             width = len(example.target_probs)
             torch.testing.assert_close(output.logits[row, :width], single_output.logits[0, :width])
@@ -103,3 +113,17 @@ def test_native_checkpoint_compiles_and_runs_forward_backward() -> None:
     loss, _ = GS1DecisionObjective()(output.logits, batch.target_probs, batch.option_mask)
     loss.backward()
     assert any(parameter.grad is not None for parameter in model.parameters())
+
+    with tempfile.TemporaryDirectory(prefix="gs1-export-") as export_dir:
+        model.save_pretrained(export_dir)
+        tokenizer.save_pretrained(export_dir)
+        reload_code = """
+import sys
+import torch
+from nemo_automodel.components.models.gs1.training import ensure_gs1_transformers_compat
+ensure_gs1_transformers_compat()
+from transformers import AutoModel
+model = AutoModel.from_pretrained(sys.argv[1], trust_remote_code=True, dtype=torch.float32)
+assert model.config.model_type == "gs1"
+"""
+        subprocess.run([sys.executable, "-c", reload_code, export_dir], check=True)

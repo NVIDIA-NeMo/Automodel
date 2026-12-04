@@ -109,29 +109,53 @@ def ensure_gs1_transformers_compat() -> None:
     from transformers.cache_utils import DynamicCache
     from transformers.models.qwen3_5 import modeling_qwen3_5
 
-    if not hasattr(modeling_qwen3_5, "Qwen3_5DynamicCache"):
+    gated_delta_net = modeling_qwen3_5.Qwen3_5GatedDeltaNet
+    if not hasattr(gated_delta_net, "causal_conv1d_fn"):
+
+        def causal_conv1d_compat(
+            *, x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None, activation: str | None
+        ) -> torch.Tensor:
+            return modeling_qwen3_5.causal_conv1d_fn(hidden_states=x, weight=weight, bias=bias, activation=activation)
+
+        gated_delta_net.causal_conv1d_fn = staticmethod(causal_conv1d_compat)
+    if not hasattr(gated_delta_net, "chunk_gated_delta_rule"):
+        gated_delta_net.chunk_gated_delta_rule = staticmethod(modeling_qwen3_5.torch_chunk_gated_delta_rule)
+
+    cache_class = getattr(modeling_qwen3_5, "Qwen3_5DynamicCache", None)
+    if cache_class is None or not hasattr(cache_class, "conv_states"):
 
         class Qwen3_5DynamicCache(DynamicCache):
             def __init__(self, config: PreTrainedConfig) -> None:
                 super().__init__(config=config)
 
             @property
-            def conv_states(self):
-                return {index: layer.conv_states[0] for index, layer in enumerate(self.layers)}
+            def conv_states(self) -> dict[int, torch.Tensor | None]:
+                return {
+                    index: self.get_conv_state(index)
+                    for index, layer in enumerate(self.layers)
+                    if hasattr(layer, "conv_states")
+                }
 
             @property
-            def recurrent_states(self):
-                return {index: layer.recurrent_states[0] for index, layer in enumerate(self.layers)}
+            def recurrent_states(self) -> dict[int, torch.Tensor | None]:
+                return {
+                    index: self.get_recurrent_state(index)
+                    for index, layer in enumerate(self.layers)
+                    if hasattr(layer, "recurrent_states")
+                }
 
         modeling_qwen3_5.Qwen3_5DynamicCache = Qwen3_5DynamicCache
-        rotary_forward = modeling_qwen3_5.Qwen3_5TextRotaryEmbedding.forward
+    rotary = modeling_qwen3_5.Qwen3_5TextRotaryEmbedding
+    if not getattr(rotary.forward, "_gs1_position_ids_compat", False):
+        rotary_forward = rotary.forward
 
         def rotary_compat(self, x, position_ids):
             if position_ids.ndim == 2:
                 position_ids = position_ids.unsqueeze(0).expand(3, -1, -1)
             return rotary_forward(self, x, position_ids)
 
-        modeling_qwen3_5.Qwen3_5TextRotaryEmbedding.forward = rotary_compat
+        rotary_compat._gs1_position_ids_compat = True
+        rotary.forward = rotary_compat
 
 
 @dataclass(frozen=True)

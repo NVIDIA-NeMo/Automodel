@@ -177,9 +177,25 @@ def test_training_config_builds_native_components(
 def test_transformers_cache_compatibility() -> None:
     ensure_gs1_transformers_compat()
     from transformers import Qwen3_5Config
-    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5DynamicCache
+    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5DynamicCache, Qwen3_5GatedDeltaNet
 
-    assert Qwen3_5DynamicCache(Qwen3_5Config()).layers
+    assert callable(Qwen3_5GatedDeltaNet.causal_conv1d_fn)
+    assert callable(Qwen3_5GatedDeltaNet.chunk_gated_delta_rule)
+    conv = Qwen3_5GatedDeltaNet.causal_conv1d_fn(
+        x=torch.randn(1, 4, 5), weight=torch.randn(4, 3), bias=None, activation="silu"
+    )
+    assert conv.shape == (1, 4, 5) and torch.isfinite(conv).all()
+    cache = Qwen3_5DynamicCache(Qwen3_5Config())
+    linear_layer = next(index for index, layer in enumerate(cache.layers) if hasattr(layer, "conv_states"))
+    conv_state = torch.randn(1, 3, 4)
+    recurrent_state = torch.randn(1, 2, 3, 5)
+    cache.update_conv_state(conv_state, layer_idx=linear_layer, conv_kernel_size=4)
+    cache.update_recurrent_state(recurrent_state, layer_idx=linear_layer)
+
+    assert torch.equal(cache.conv_states[linear_layer], conv_state)
+    assert torch.equal(cache.recurrent_states[linear_layer], recurrent_state)
+    full_attention_layer = next(index for index, layer in enumerate(cache.layers) if not hasattr(layer, "conv_states"))
+    assert full_attention_layer not in cache.conv_states
 
 
 def test_collator_left_pads_and_keeps_branch_rows_aligned() -> None:
