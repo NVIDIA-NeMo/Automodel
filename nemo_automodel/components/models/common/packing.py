@@ -147,10 +147,25 @@ class NativeFA4Consumer(Protocol):
 class PackedMetadataEntryOwner(Protocol):
     """Model whose attention policy needs metadata at a specific forward entry."""
 
-    @property
     def packed_metadata_entry_module(self) -> torch.nn.Module:
         """Return the called module that owns packed attention preparation."""
         ...
+
+
+def root_packed_metadata_entry(model: torch.nn.Module) -> torch.nn.Module:
+    """Name a model as its own packed-metadata entry.
+
+    Adapters whose patched root forward consumes the packed metadata bind this
+    with ``MethodType`` as ``packed_metadata_entry_module``. A bound method,
+    unlike storing the model on itself, is not registered as a child module.
+
+    Args:
+        model: Model that receives the binding.
+
+    Returns:
+        ``model`` itself.
+    """
+    return model
 
 
 @runtime_checkable
@@ -860,7 +875,7 @@ def configure_packing(
 
         uncompiled = getattr(model, "_orig_mod", model)
         if isinstance(uncompiled, PackedMetadataEntryOwner):
-            entry = uncompiled.packed_metadata_entry_module
+            entry = uncompiled.packed_metadata_entry_module()
         else:
             entry = uncompiled.get_decoder() if isinstance(uncompiled, PreTrainedModel) else uncompiled
         selection = (capabilities.packed_mask_type, attn_implementation)
