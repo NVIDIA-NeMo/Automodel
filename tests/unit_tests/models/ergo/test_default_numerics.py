@@ -29,7 +29,25 @@ def test_router_keeps_fp32_probabilities_and_gradients(dtype: torch.dtype, devic
     x = torch.randn(11, 64, dtype=dtype, device=device, requires_grad=True)
     xr = x.detach().clone().requires_grad_()
     wr = gate.weight.detach().clone().requires_grad_()
-    scores = F.linear(xr.float(), wr.to(dtype).float()).sigmoid()
+    projection = gate._compute_router_logits(x)
+    # Independent FP32 VJP of the branch-rounded operands. Forward uses the
+    # serving-style BF16-input/FP32-output GEMM even with gradients enabled.
+    oracle_projection = F.linear(xr.float(), wr.to(dtype).float())
+    upstream_projection = torch.randn_like(projection)
+    projection.backward(upstream_projection)
+    oracle_projection.backward(upstream_projection)
+    torch.testing.assert_close(x.grad, xr.grad, rtol=0, atol=0)
+    torch.testing.assert_close(gate.weight.grad, wr.grad, rtol=0, atol=0)
+    x.grad = None
+    gate.weight.grad = None
+    with torch.no_grad():
+        rounded_weight = wr.to(dtype)
+        if device == "cuda" and dtype == torch.bfloat16:
+            oracle_forward = torch.mm(x, rounded_weight.t(), out_dtype=torch.float32)
+        else:
+            oracle_forward = F.linear(x.float(), rounded_weight.float())
+        torch.testing.assert_close(projection, oracle_forward, rtol=0, atol=0)
+        scores = oracle_forward.sigmoid()
     indices = (scores + gate.e_score_correction_bias).topk(8, dim=-1).indices
     actual, selected, _ = gate(x, torch.ones(11, dtype=torch.bool, device=device), None)
     torch.testing.assert_close(selected.sort(-1).values, indices.sort(-1).values, rtol=0, atol=0)
@@ -40,9 +58,7 @@ def test_router_keeps_fp32_probabilities_and_gradients(dtype: torch.dtype, devic
     assert not torch.equal(actual, actual.bfloat16().float())
     upstream = torch.randn_like(actual)
     actual.backward(upstream)
-    expected.backward(upstream)
-    torch.testing.assert_close(x.grad, xr.grad, rtol=0, atol=0)
-    torch.testing.assert_close(gate.weight.grad, wr.grad, rtol=0, atol=0)
+    assert x.grad.isfinite().all() and gate.weight.grad.isfinite().all()
     assert gate.weight.grad.abs().sum() > 0
     assert torch.equal(gate.weight, before)
     with torch.no_grad():

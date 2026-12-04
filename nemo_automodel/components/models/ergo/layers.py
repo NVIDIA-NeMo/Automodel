@@ -372,6 +372,25 @@ class ErgoDenseFFN(nn.Module):
         return self.down(F.relu(up.float()).square().to(up.dtype))
 
 
+class _RouterProjection(torch.autograd.Function):
+    """One BF16-to-FP32 forward policy with unrounded FP32 upstream gradients."""
+
+    @staticmethod
+    def forward(ctx: FunctionCtx, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        """Project [tokens, hidden] against branch-dtype [experts, hidden] weights."""
+        ctx.save_for_backward(x, weight)
+        return LMHead.linear(x, weight, logits_dtype=torch.float32)
+
+    @staticmethod
+    def backward(ctx: FunctionCtx, grad: torch.Tensor) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Apply the linear VJP in FP32, then cast each operand's gradient once."""
+        x, weight = ctx.saved_tensors
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            grad_x = (grad.float() @ weight.float()).to(x.dtype) if ctx.needs_input_grad[0] else None
+            grad_weight = (grad.float().t() @ x.float()).to(weight.dtype) if ctx.needs_input_grad[1] else None
+        return grad_x, grad_weight
+
+
 class ErgoGate(Gate):
     """FP32 router state and routing weights with branch-dtype GEMM operands.
 
@@ -390,13 +409,10 @@ class ErgoGate(Gate):
             unchanged; its cast remains differentiable during training.
         """
         weight = self.weight.to(x.dtype)
-        if not torch.is_grad_enabled():
-            return LMHead.linear(x, weight, logits_dtype=torch.float32)
         # LMHead's custom backward rounds the incoming gradient before its GEMM.
-        # The reference router instead differentiates an FP32 projection of the
-        # branch-rounded operands, so retain ordinary autograd for training.
-        with torch.autocast(device_type=x.device.type, enabled=False):
-            return F.linear(x.float(), weight.float())
+        # Keep its serving-style forward but differentiate the branch-rounded
+        # operands using FP32 upstream gradients, including during training.
+        return _RouterProjection.apply(x, weight)
 
 
 class ErgoMoE(MoE):
