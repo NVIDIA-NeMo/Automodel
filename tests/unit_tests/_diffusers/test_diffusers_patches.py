@@ -14,8 +14,10 @@
 
 import inspect
 
+import diffusers
 import pytest
 import torch
+from packaging.version import Version
 
 import nemo_automodel._diffusers.diffusers_patches as patches
 
@@ -67,11 +69,13 @@ def test_patch_applies_on_buggy_diffusers(apply_patch, ops):
     from diffusers.models import attention_dispatch
 
     originals = {name: getattr(attention_dispatch, name) for name in ops}
+    # diffusers 0.40 fixed both bugs; its backward ops still contain the marker line.
+    fixed_upstream = Version(diffusers.__version__).release >= (0, 40)
     applied = apply_patch()
 
     any_buggy = False
     for name, (fixed_op, marker) in ops.items():
-        if marker in inspect.getsource(originals[name]):
+        if not fixed_upstream and marker in inspect.getsource(originals[name]):
             any_buggy = True
             assert getattr(attention_dispatch, name) is fixed_op
         else:
@@ -100,6 +104,26 @@ def test_patch_skips_fixed_upstream(monkeypatch, apply_patch, ops):
     assert apply_patch() is False
     for name in ops:
         assert getattr(attention_dispatch, name) is already_fixed_op
+
+
+@pytest.mark.parametrize("apply_patch,ops", PATCH_CASES)
+def test_patch_skips_diffusers_0_40_backward(monkeypatch, apply_patch, ops):
+    """The diffusers>=0.40 backward keeps the marker line but takes ``lse``; patch neither op."""
+    from diffusers.models import attention_dispatch
+
+    def upstream_backward(ctx, grad_out, *args, query=None, key=None, value=None, out=None, lse=None, **kwargs):
+        key = key.transpose(1, 2).contiguous()
+        return query, key, value
+
+    for name in ops:
+        if name.endswith("_backward_op"):
+            monkeypatch.setattr(attention_dispatch, name, upstream_backward)
+    originals = {name: getattr(attention_dispatch, name) for name in ops}
+
+    assert apply_patch() is False
+    for name in ops:
+        assert getattr(attention_dispatch, name) is originals[name]
+    assert not patches._APPLIED_PATCHES
 
 
 def test_patches_are_independent():
