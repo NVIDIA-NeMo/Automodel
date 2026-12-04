@@ -38,6 +38,7 @@ from nemo_automodel.components.models.ergo.parallelization import ErgoParalleliz
 from nemo_automodel.components.models.ergo.rope import ErgoRotaryFrequencies
 from nemo_automodel.components.models.ergo.state_dict_adapter import ErgoStateDictAdapter
 from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
+from nemo_automodel.components.moe.quantized_experts import packed_expert_parameters
 from nemo_automodel.components.utils.model_utils import squeeze_input_for_thd
 from nemo_automodel.shared.utils import dtype_from_str
 
@@ -397,7 +398,8 @@ class ErgoForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         """Materialize and initialize every parameter and routing buffer.
 
         Storage and compute precision are the ones the constructor established from the configuration
-        (``dtype`` and ``compute_dtype``); this method changes neither.
+        (``dtype`` and ``compute_dtype``); this method changes neither. Packed MXFP4 expert codes and block
+        scales are materialized and left as they are: only the base checkpoint gives them values.
 
         Args:
             buffer_device: Device for parameters and buffers; None keeps the parameters' device.
@@ -413,7 +415,11 @@ class ErgoForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
             self.to_empty(device=device)
         # Names here are this family's checkpoint schema, not an inference of
         # another model's precision policy. All scale holders are initialized.
+        # Packed expert codes and block scales have no random initialization: the MXFP4 checkpoint fills them.
+        packed = packed_expert_parameters(self)
         for name, parameter in self.named_parameters():
+            if parameter in packed:
+                continue
             if name.endswith(".scale"):
                 parameter.fill_(0.0 if "residual.scale" in name else 1.0)
             elif parameter.ndim == 1:
