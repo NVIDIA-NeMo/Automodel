@@ -145,6 +145,10 @@ def test_expert_adapters_are_rejected_without_output(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match=r"mlp\.experts\.lora_.* is an expert adapter"):
         export_adapter(released=write_released_config(tmp_path / "base", config), adapters=adapters, out=out)
     assert sorted(p.name for p in tmp_path.iterdir()) == ["base", "run"]
+    # A work directory left by a killed export is reported, not reused.
+    (tmp_path / ".exported.partial").mkdir()
+    with pytest.raises(FileExistsError, match="interrupted export"):
+        export_adapter(released=tmp_path / "base", adapters=adapters, out=out)
 
 
 @pytest.mark.parametrize(
@@ -204,8 +208,11 @@ def test_converted_tensors_split_rows_and_reject_malformed_adapters() -> None:
         return {key: value for key, value in edited.items() if value is not None}
 
     a0 = "base_model.model.layers.0.attn.qkvr.lora_A.weight"
+    b0 = "base_model.model.layers.0.attn.qkvr.lora_B.weight"
     b1 = "base_model.model.layers.1.attn.wo_ud.lora_B.weight"
     cases = [
+        # lora_B without the padding rows of the fused projection.
+        ({b0: torch.randn(70, 4)}, r"qkvr.lora_B has shape \[70, 4\], expected \[72, 4\]"),
         ({a0: None}, "layers.0.attn.qkvr has lora_B only"),
         ({a0: torch.randn(5, hidden)}, r"qkvr.lora_A has shape \[5, 16\], expected \[4, 16\]"),
         ({b1: torch.randn(hidden + 1, 4)}, r"wo_ud.lora_B has shape \[17, 4\], expected \[16, 4\]"),
