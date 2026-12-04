@@ -131,11 +131,17 @@ def test_image_recipe_defaults_keep_documents_whole_without_mutating_input(group
     values = _recipe()
     values["dataset"]["zephon"] = {"sources": values["dataset"]["zephon"]["sources"], **groups}
     options = RecipeConfig(ConfigNode(values)).vlm_dataloader.dataset_config.zephon
+    assert options.pixel_dtype is None
     assert options.packing.pack_algorithm == "first_fit"
     assert options.packing.pack_num_bins == 64
     assert options.packing.drop_oversized and options.packing.shuffle_after_pack
     assert options.source.token_estimation is None
     assert values["dataset"]["zephon"].get("packing", {}) == groups.get("packing", {})
+
+
+def test_image_recipe_rejects_unknown_pixel_precision():
+    with pytest.raises(ValueError, match="pixel_dtype"):
+        ZephonVlmOptions(pixel_dtype="int8")
 
 
 @pytest.mark.parametrize("algorithm", [None, "wrap", "best_fit_wrap"])
@@ -154,6 +160,7 @@ def test_image_example_config_resolves(family: str) -> None:
     assert isinstance(config, VlmDataloaderConfig)
     assert isinstance(config, ZephonVlmDataloaderConfig)
     assert isinstance(config.dataset_config, ZephonVlmDatasetConfig)
+    assert config.dataset_config.zephon.pixel_dtype == "bfloat16"
     assert config.dataset_config.zephon.source.stop_after_passes is None
     assert config.dataset_config.zephon.packing.pack_algorithm == "first_fit"
     source = config.dataset_config.zephon.sources[0]

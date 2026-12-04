@@ -110,8 +110,13 @@ def test_media_field_callbacks_use_none_for_absence_and_preserve_real_shapes():
     for shape in ((2, 3), (2, 2), (2, 17, 2)):
         value = torch.arange(torch.tensor(shape).prod()).reshape(shape)
         result = image_grids([None, value], length=8, shifted=True)
-        assert result.shape == shape
-        torch.testing.assert_close(result, value)
+        assert result is value
+
+
+@pytest.mark.parametrize("shape", [(7, 16), (2, 7, 16), (2, 3, 6, 8)])
+def test_trainer_collation_reuses_one_nonempty_pixel_tensor(shape):
+    pixels = torch.randn(shape)
+    assert image_pixels([None, pixels[:0], pixels], length=8, shifted=True) is pixels
 
 
 def test_fake_prefix_preserves_shifted_targets_without_masking_other_document_starts():

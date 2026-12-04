@@ -51,7 +51,6 @@ from nemo_automodel.components.datasets.vlm.pp_media import prepare_vlm_media_fo
 from nemo_automodel.components.datasets.vlm.preprocessing import (
     collate_position_ids,
     merge_media_values,
-    merge_vlm_documents,
 )
 from nemo_automodel.components.datasets.zephon.attention import (
     TrainingBatch,
@@ -59,6 +58,7 @@ from nemo_automodel.components.datasets.zephon.attention import (
     enable_xdoc_attention,
 )
 from nemo_automodel.components.datasets.zephon.vlm_input import VlmInputOptions, normalize_image_document
+from nemo_automodel.components.datasets.zephon.vlm_packing import merge_image_documents as merge_image_documents
 from nemo_automodel.shared.import_utils import safe_import_from
 
 if TYPE_CHECKING:
@@ -103,6 +103,7 @@ class VlmEncoderConfig:
     chat_template: str | None = None
     on_media_error: Literal["raise", "drop"] = "raise"
     inputs: dict[str, VlmInputOptions] = field(default_factory=dict)
+    pixel_dtype: torch.dtype | None = None
 
     def build(self, *, pretrained_model_name_or_path: str, positions: ImagePositionState) -> BaseOp:
         """Build a Zephon operator with worker-local processor state."""
@@ -193,18 +194,7 @@ class _EncodeImageDocuments(BaseOp):
                 continue
             if "pixel_values_videos" in document or "video_grid_thw" in document:
                 raise ValueError("The image VLM Zephon adapter does not support video documents.")
-            token_types = (
-                document["mm_token_type_ids"]
-                if "mm_token_type_ids" in document
-                else torch.zeros_like(document["input_ids"])
-            )
-            document["position_ids"] = self._positions.positions(
-                document["input_ids"],
-                mm_token_type_ids=token_types.unsqueeze(0),
-                image_grid_thw=document.get("image_grid_thw"),
-                attention_mask=document["attention_mask"],
-            )
-            document["mm_token_type_ids"] = token_types
+            _prepare_image_fields(document, self._positions, self._config.pixel_dtype)
             output.append(SampleRecord(payload=document, meta=record.meta))
         if dropped:
             # Bound diagnostics per invocation; no worker-local counters affect replay.
@@ -214,13 +204,42 @@ class _EncodeImageDocuments(BaseOp):
         return output
 
 
-def prepare_fake_image_document(processor: ProcessorMixin, positions: ImagePositionState) -> EncodedVlmDocument:
+def _prepare_image_fields(
+    document: EncodedVlmDocument, positions: ImagePositionState, pixel_dtype: torch.dtype | None
+) -> None:
+    """Prepare a newly encoded document before it enters a pack or worker queue.
+
+    Args:
+        document: Owned processor output. Add positions and token types for [sequence]
+            input IDs. Pixels retain their [patches, features], [images, patches, features]
+            or [images, channels, height, width] layout.
+        positions: Model policy for scalar [sequence] or multi-axis [axes, sequence] positions.
+        pixel_dtype: Optional storage dtype for pixels, applied after processor normalization.
+    """
+    token_types = (
+        document["mm_token_type_ids"] if "mm_token_type_ids" in document else torch.zeros_like(document["input_ids"])
+    )
+    document["position_ids"] = positions.positions(
+        document["input_ids"],
+        mm_token_type_ids=token_types.unsqueeze(0),
+        image_grid_thw=document.get("image_grid_thw"),
+        attention_mask=document["attention_mask"],
+    )
+    document["mm_token_type_ids"] = token_types
+    if pixel_dtype is not None and "pixel_values" in document:
+        document["pixel_values"] = document["pixel_values"].to(dtype=pixel_dtype)
+
+
+def prepare_fake_image_document(
+    processor: ProcessorMixin, positions: ImagePositionState, *, pixel_dtype: torch.dtype | None = None
+) -> EncodedVlmDocument:
     """Encode one attention-excluded leading segment for all-text packs.
 
     Args:
         processor: Effective parent-owned processor; its own image minimums
             determine the expanded image-token count.
         positions: Configuration-only model coordinate construction.
+        pixel_dtype: Optional pixel storage dtype, shared with real documents.
 
     Returns:
         One unshifted document with token fields [sequence], scalar/multi-axis
@@ -233,77 +252,10 @@ def prepare_fake_image_document(processor: ProcessorMixin, positions: ImagePosit
         processor,
         inject_fake_images=False,
     )
-    token_types = (
-        document["mm_token_type_ids"] if "mm_token_type_ids" in document else torch.zeros_like(document["input_ids"])
-    )
-    document["position_ids"] = positions.positions(
-        document["input_ids"],
-        mm_token_type_ids=token_types.unsqueeze(0),
-        image_grid_thw=document.get("image_grid_thw"),
-        attention_mask=document["attention_mask"],
-    )
-    document["mm_token_type_ids"] = token_types
+    _prepare_image_fields(document, positions, pixel_dtype)
     document["attention_mask"] = torch.zeros_like(document["attention_mask"])
     document["labels"] = torch.full_like(document["labels"], -100)
     return dict(document)
-
-
-def merge_image_documents(
-    documents: list[EncodedVlmDocument], *, fake_document: EncodedVlmDocument | None = None
-) -> dict[str, torch.Tensor | int | None]:
-    """Assemble complete documents chosen by ``pack_sequences`` without shifting.
-
-    Args:
-        documents: Encoded documents: IDs, labels and eligibility [sequence],
-            scalar/multi-axis positions [sequence] or [position_axes, sequence],
-            pixels [patches, features], [images, patches, features], or
-            [images, channels, height, width]; grids [images, 3]; optional image
-            positions [images, patches, 2], sizes [images, 2], and token types
-            [sequence]. No document is mutated.
-        fake_document: Optional pre-encoded, entirely excluded document with the
-            same layouts. Prepend it only when the pack has no real image.
-            Packing capacity must already reserve its complete token length.
-
-    Returns:
-        Unshifted flat token/mask/scalar-boundary tensors [tokens], model positions
-        [tokens] or [position_axes, tokens], pixels/grids/image positions concatenated
-        in document order, and independent processor eligibility [tokens].
-        The synthetic-to-first-real transition is never supervised. Other real
-        document starts retain their existing loss policy. This is a payload, not a batch.
-    """
-    has_image = any(
-        document.get("pixel_values") is not None and document["pixel_values"].shape[0] for document in documents
-    )
-    fake_length = 0
-    if fake_document is not None and not has_image:
-        fake_length = len(fake_document["input_ids"])
-        documents = [fake_document, *documents]
-    # Zephon constructs shifted targets and document IDs from loss masks and positions.
-    merged = merge_vlm_documents(
-        documents,
-        padding_idx=0,
-        has_mrope=documents[0]["position_ids"].ndim == 2,
-        return_labels=False,
-        return_attention_mask=False,
-    )
-    loss_mask = torch.cat([document["labels"].ne(-100) for document in documents])
-    if fake_length:
-        # Prepending synthetic context must not add a target that the normal shift discards.
-        loss_mask[fake_length] = False
-    # Scalar resets are packing boundaries; mRoPE coordinates are never boundaries.
-    return {
-        "input_ids": merged["input_ids"],
-        "loss_mask": loss_mask,
-        "positions": torch.cat([torch.arange(length) for length in merged["seq_lens"]]),
-        "model_position_ids": merged["position_ids"],
-        "mm_token_type_ids": merged["mm_token_type_ids"],
-        "pixel_values": merged["pixel_values"],
-        "image_grid_thw": merged["image_grid_thw"],
-        "image_position_ids": merged["image_position_ids"],
-        "image_sizes": merged.get("image_sizes"),
-        "n_images_per_sample": merged["n_images"],
-        "processor_attention_mask": torch.cat([d["attention_mask"] for d in documents]).bool(),
-    }
 
 
 def image_pixels(values: Sequence[torch.Tensor | None], *, length: int, shifted: bool) -> torch.Tensor | None:
@@ -316,12 +268,12 @@ def image_pixels(values: Sequence[torch.Tensor | None], *, length: int, shifted:
         shifted: Whether tokens are shifted; media is never shifted.
 
     Returns:
-        Processor-precision pixels concatenated on the leading patch/image axis, in document
+        Pixels in their configured storage dtype concatenated on the leading patch/image axis, in document
         order. Spatial image tensors are zero-padded to the maximum height/width.
-        When every document is text-only, return None.
+        A single nonempty pack retains its pixel storage. When every document is text-only, return None.
     """
     present = [value for value in values if value is not None and value.shape[0]]
-    if present and all(value.ndim == 4 for value in present):
+    if len(present) > 1 and all(value.ndim == 4 for value in present):
         return pad_image_tensors(present)
     return merge_media_values(present) if present else None
 
@@ -337,9 +289,11 @@ def image_grids(values: Sequence[torch.Tensor | None], *, length: int, shifted: 
 
     Returns:
         Concatenated grids/positions with their trailing axes unchanged, preserving
-        processor/image order; None when no image metadata is present.
+        processor/image order. A single contiguous tensor aliases the input. Absent metadata returns None.
     """
     present = [value for value in values if value is not None and value.shape[0]]
+    if len(present) == 1:
+        return present[0].contiguous()
     return torch.cat(present, dim=0) if present else None
 
 
