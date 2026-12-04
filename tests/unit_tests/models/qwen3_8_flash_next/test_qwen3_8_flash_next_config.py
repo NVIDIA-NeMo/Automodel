@@ -350,6 +350,18 @@ def test_released_mrope_layout_and_absent_keys_are_accepted() -> None:
     Qwen3_8_FlashNextTextConfig()
 
 
+def test_mrope_section_is_checked_against_the_factor_in_rope_parameters() -> None:
+    # The rotary reads partial_rotary_factor from rope_parameters, not from the constructor argument.
+    rope_parameters = _CHECKPOINT_CONFIG["text_config"]["rope_parameters"]
+    Qwen3_8_FlashNextTextConfig(head_dim=256, partial_rotary_factor=0.5, rope_parameters=rope_parameters)
+    with pytest.raises(ValueError, match="mrope_section"):
+        Qwen3_8_FlashNextTextConfig(
+            head_dim=256,
+            partial_rotary_factor=0.5,
+            rope_parameters={**rope_parameters, "mrope_section": [22, 21, 21]},
+        )
+
+
 def test_qsa_attention_has_no_public_query_chunk_or_rematerialization_config() -> None:
     serialized = Qwen3_8_FlashNextTextConfig().to_dict()
 

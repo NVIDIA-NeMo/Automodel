@@ -124,7 +124,8 @@ class Qwen3_8_FlashNextTextConfig(PretrainedConfig):
             raise ValueError("Qwen3.8-Flash-Next supports only mrope_interleaved: true.")
         if "mrope_section" in rope_parameters:
             mrope_section = list(rope_parameters["mrope_section"])
-            rotary_pairs = int(head_dim * partial_rotary_factor) // 2
+            # The rotary reads the factor from rope_parameters only.
+            rotary_pairs = int(head_dim * rope_parameters.get("partial_rotary_factor", 1.0)) // 2
             if len(mrope_section) != 3 or sum(mrope_section) != rotary_pairs:
                 raise ValueError(
                     f"Qwen3.8-Flash-Next mrope_section must have three entries summing to {rotary_pairs}, "
