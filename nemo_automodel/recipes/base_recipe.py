@@ -385,13 +385,13 @@ class BaseRecipe:
             for opt in optimizers:
                 if hasattr(opt, "synchronize_for_checkpoint"):
                     opt.synchronize_for_checkpoint()
-            self.checkpointer.save_optimizer(
-                optimizer,
-                model,
-                path,
-                scheduler,
-                optimizer_part_ids=self._get_optimizer_checkpoint_part_ids(),
-            )
+        self.checkpointer.save_optimizer(
+            optimizer,
+            model,
+            path,
+            scheduler,
+            optimizer_part_ids=self._get_optimizer_checkpoint_part_ids(),
+        )
         save_config(config.to_yaml_dict(use_orig_values=True), path)
         if is_dist_initialized:
             _dist_barrier(getattr(getattr(self, "mesh_context", None), "process_group", None))

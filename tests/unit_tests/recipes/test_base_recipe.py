@@ -125,7 +125,7 @@ def _patch_checkpoint_ops(monkeypatch):
         def save_optimizer(self, optimizer, model, weights_path, scheduler=None, *, optimizer_part_ids=None):
             """Save optimizer state dict."""
             del model, optimizer_part_ids
-            if optimizer is None:
+            if optimizer is None or not self.config.save_optimizer:
                 return
             optim_dir = os.path.join(weights_path, "optim")
             os.makedirs(optim_dir, exist_ok=True)

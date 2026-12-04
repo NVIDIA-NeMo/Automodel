@@ -116,6 +116,9 @@ _load_metadata_groups: WeakKeyDictionary[torch.distributed.ProcessGroup, torch.d
 )
 
 
+_OPTIMIZER_OMITTED_MARKER = "optimizer_omitted"
+
+
 class _DTensorInitCopyMode(TorchFunctionMode):
     """Adapt full-tensor initialization copies to an already-sharded destination."""
 
@@ -849,7 +852,10 @@ class Checkpointer:
                 per-model-part optimizers.
         """
         if not self.config.save_optimizer:
+            _record_optimizer_omission(weights_path)
             return
+        # Clear before writing: if this save fails, a later load must error instead of skipping.
+        _clear_optimizer_omission(weights_path)
         optimizer_path = os.path.join(weights_path, "optim")
         _ensure_shared_dirs(optimizer_path, process_group=self.process_group)
         optimizer_state = OptimizerState(
@@ -876,7 +882,7 @@ class Checkpointer:
         """
         Load optimizer (and optional scheduler) state from `weights_path/optim` using DCP.
 
-        If the checkpoint's `config.yaml` records `checkpoint.save_optimizer: false`, the
+        If `save_optimizer` recorded that it skipped this checkpoint's optimizer state, the
         optimizer and scheduler are left at their freshly-constructed state and a warning is
         logged. Otherwise missing optimizer state is an error.
 
@@ -2458,22 +2464,45 @@ def to_empty_parameters_only(
     return _apply(model, lambda t: torch.empty_like(t, device=device, dtype=dtype), recurse=recurse)
 
 
+def _record_optimizer_omission(weights_path: str) -> None:
+    """Record in the checkpoint that ``Checkpointer.save_optimizer`` skipped optimizer state by configuration."""
+    marker = os.path.join(weights_path, _OPTIMIZER_OMITTED_MARKER)
+    if is_cloud_path(weights_path):
+        _ensure_msc_available()
+        opener = msc.open
+    else:
+        opener = open
+    with opener(marker, "w") as f:
+        f.write("save_optimizer=False\n")
+
+
+def _clear_optimizer_omission(weights_path: str) -> None:
+    """Remove an omission marker left by an earlier save into the same directory (possible on ``msc://``)."""
+    marker = os.path.join(weights_path, _OPTIMIZER_OMITTED_MARKER)
+    if is_cloud_path(weights_path):
+        _ensure_msc_available()
+        remove = msc.delete
+    else:
+        remove = os.remove
+    try:
+        remove(marker)
+    except FileNotFoundError:
+        pass
+
+
 def _optimizer_was_omitted(weights_path: str) -> bool:
-    """True if the checkpoint's saved config records `checkpoint.save_optimizer: false`."""
-    config_path = os.path.join(weights_path, "config.yaml")
+    """True if ``Checkpointer.save_optimizer`` recorded that it skipped this checkpoint's optimizer state."""
+    marker = os.path.join(weights_path, _OPTIMIZER_OMITTED_MARKER)
     if is_cloud_path(weights_path):
         _ensure_msc_available()
         opener = msc.open
     else:
         opener = open
     try:
-        with opener(config_path, "r") as f:
-            # BaseLoader: only strings are needed, and recipe configs may carry custom tags.
-            config = yaml.load(f, Loader=yaml.BaseLoader)
+        with opener(marker, "r"):
+            return True
     except FileNotFoundError:
         return False
-    checkpoint = config.get("checkpoint") if isinstance(config, dict) else None
-    return isinstance(checkpoint, dict) and str(checkpoint.get("save_optimizer")).lower() == "false"
 
 
 def save_config(config: dict[str, Any], weights_path: str) -> None:
