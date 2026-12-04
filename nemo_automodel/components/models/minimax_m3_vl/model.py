@@ -69,7 +69,7 @@ class MiniMaxM3CausalLMOutput:
     mtp_per_depth_logits: list[torch.Tensor] | None = None
 
 
-def build_moe_config(config: Any, dtype: torch.dtype) -> MoEConfig:
+def build_moe_config(config: MiniMaxM3VLTextConfig, dtype: torch.dtype) -> MoEConfig:
     """Build the routed-expert ``MoEConfig`` for the M3 backbone.
 
     Shared experts are handled in :class:`~...layers.Block` (SwiGLU-OAI), so
@@ -113,7 +113,7 @@ class MiniMaxM3TextModel(nn.Module):
 
     def __init__(
         self,
-        config: Any,
+        config: MiniMaxM3VLTextConfig,
         backend: BackendConfig,
         *,
         moe_config: MoEConfig | None = None,
@@ -319,7 +319,11 @@ class MiniMaxM3SparseForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMix
 
     @classmethod
     def from_config(
-        cls, config: Any, moe_config: MoEConfig | None = None, backend: BackendConfig | None = None, **kwargs
+        cls,
+        config: MiniMaxM3VLTextConfig,
+        moe_config: MoEConfig | None = None,
+        backend: BackendConfig | None = None,
+        **kwargs,
     ):
         return cls(config, moe_config, backend, **kwargs)
 
@@ -330,7 +334,7 @@ class MiniMaxM3SparseForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMix
 
     def __init__(
         self,
-        config: Any,
+        config: MiniMaxM3VLTextConfig,
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
         *,
@@ -483,7 +487,11 @@ class MiniMaxM3SparseForConditionalGeneration(HFCheckpointingMixin, nn.Module, M
 
     @classmethod
     def from_config(
-        cls, config: Any, moe_config: MoEConfig | None = None, backend: BackendConfig | None = None, **kwargs
+        cls,
+        config: MiniMaxM3VLConfig,
+        moe_config: MoEConfig | None = None,
+        backend: BackendConfig | None = None,
+        **kwargs,
     ):
         return cls(config, moe_config, backend, **kwargs)
 
@@ -494,7 +502,7 @@ class MiniMaxM3SparseForConditionalGeneration(HFCheckpointingMixin, nn.Module, M
 
     def __init__(
         self,
-        config: Any,
+        config: MiniMaxM3VLConfig,
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
         *,
@@ -744,10 +752,10 @@ class MiniMaxM3SparseForConditionalGeneration(HFCheckpointingMixin, nn.Module, M
 
     def prepare_model_inputs_for_cp(
         self,
-        batch: dict[str, Any],
+        batch: dict[str, Any],  # noqa: ANN401
         *,
         num_chunks: int = 1,
-    ) -> dict[str, Any]:
+    ) -> dict[str, ContextParallelSharder]:
         """Return a sharder-only CP backend; embed + splice + shard happen in forward.
 
         The returned :class:`ContextParallelSharder` round-robin-shards only the

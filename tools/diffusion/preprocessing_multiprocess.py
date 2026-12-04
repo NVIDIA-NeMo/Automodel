@@ -82,11 +82,11 @@ VIDEO_EXTENSIONS = {"mp4", "avi", "mov", "mkv", "webm"}
 # =============================================================================
 # Global worker state (initialized once per process)
 # =============================================================================
-_worker_models: Dict[str, Any] | None = None
+_worker_models: Dict[str, Any] | None = None  # noqa: ANN401
 _worker_processor: BaseModelProcessor | None = None
 _worker_calculator: MultiTierBucketCalculator | None = None
 _worker_device: str | None = None
-_worker_config: Dict[str, Any] | None = None
+_worker_config: Dict[str, str | int | bool | None] | None = None
 
 
 # =============================================================================
@@ -114,7 +114,7 @@ def _save_metadata_shards(
     model_name: str,
     model_type: str,
     shard_size: int,
-    extra_fields: Dict[str, Any],
+    extra_fields: Dict[str, str | int | None],
 ) -> None:
     """Save metadata in shards and write config file."""
     shard_files = []
@@ -437,7 +437,7 @@ def _init_video_worker(
     model_name: str,
     gpu_id: int,
     max_pixels: int,
-    video_config: Dict[str, Any],
+    video_config: Dict[str, str | int | bool | None],
 ):
     """Initialize video worker process with models on assigned GPU."""
     global _worker_models, _worker_processor, _worker_calculator, _worker_device, _worker_config
@@ -567,7 +567,7 @@ def _frame_to_video_tensor(frame: np.ndarray, dtype: torch.dtype = torch.float16
 def _resolve_video_resolution(
     orig_width: int,
     orig_height: int,
-    config: Dict[str, Any],
+    config: Dict[str, Any],  # noqa: ANN401
 ) -> Tuple[int, int, str | None, float]:
     """Resolve target resolution. Returns (width, height, bucket_id, aspect_ratio)."""
     target_height = config.get("target_height")
@@ -583,7 +583,7 @@ def _resolve_video_resolution(
 
 
 def _save_cache_file(
-    cache_data: Dict[str, Any],
+    cache_data: Dict[str, Any],  # noqa: ANN401
     output_dir: str,
     resolution: str,
     cache_hash: str,
@@ -617,7 +617,7 @@ def _build_result_dict(
     frame_index: int | None = None,
     total_frames_extracted: int | None = None,
     source_frame_index: int | None = None,
-) -> Dict[str, Any]:
+) -> Dict[str, str | int | float | List[int] | None]:
     """Build a result dictionary for a processed video/frame."""
     result = {
         "cache_file": str(cache_file),
@@ -874,7 +874,7 @@ def _process_video_shard_on_gpu(
     model_name: str,
     caption_cache: Dict[str, str],
     max_pixels: int,
-    video_config: Dict[str, Any],
+    video_config: Dict[str, str | int | bool | None],
 ) -> List[Dict]:
     """Process a shard of videos on a specific GPU."""
     _init_video_worker(processor_name, model_name, gpu_id, max_pixels, video_config)

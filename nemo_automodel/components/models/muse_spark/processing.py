@@ -31,7 +31,7 @@ class MuseSparkProcessorKwargs(ProcessingKwargs, total=False):
     _defaults = {"text_kwargs": {"padding": False}}
 
 
-def _flatten_media_groups(media: Any, batch_size: int) -> tuple[list[Any], list[int]]:
+def _flatten_media_groups(media: Any, batch_size: int) -> tuple[list[Any], list[int]]:  # noqa: ANN401
     """Flatten per-sample nested media while retaining sample counts."""
     if media is None:
         return [], [0] * batch_size
@@ -114,10 +114,10 @@ class MuseSparkProcessor(ProcessorMixin):
 
     def __call__(
         self,
-        images: Any | None = None,
+        images: Any | None = None,  # noqa: ANN401
         text: str | list[str] | None = None,
-        videos: Any | None = None,
-        audio: Any | None = None,
+        videos: Any | None = None,  # noqa: ANN401
+        audio: Any | None = None,  # noqa: ANN401
         **kwargs: Any,
     ) -> BatchFeature:
         """Tokenize prompts after expanding image/video/audio placeholders.
@@ -140,7 +140,7 @@ class MuseSparkProcessor(ProcessorMixin):
         return_text_replacement_offsets = text_kwargs.pop("return_text_replacement_offsets", False)
 
         flat_images, image_counts = _flatten_media_groups(images, len(texts))
-        image_inputs: dict[str, Any] = {}
+        image_inputs: dict[str, torch.Tensor | np.ndarray] = {}
         image_replacements: list[str] = []
         if flat_images:
             image_inputs = dict(self.image_processor(flat_images, **merged["images_kwargs"]))
@@ -151,7 +151,7 @@ class MuseSparkProcessor(ProcessorMixin):
             _validate_grouped_placeholders(texts, self.image_token, image_counts, len(image_replacements))
 
         flat_videos, video_counts = _flatten_media_groups(videos, len(texts))
-        video_inputs: dict[str, Any] = {}
+        video_inputs: dict[str, torch.Tensor] = {}
         video_replacements: list[str] = []
         if flat_videos:
             features = [self.image_processor.preprocess_video(video) for video in flat_videos]
@@ -171,7 +171,7 @@ class MuseSparkProcessor(ProcessorMixin):
             }
 
         flat_audio, audio_counts = _flatten_media_groups(audio, len(texts))
-        audio_inputs: dict[str, Any] = {}
+        audio_inputs: dict[str, list[torch.Tensor]] = {}
         audio_replacements: list[str] = []
         if flat_audio:
             waveforms = []

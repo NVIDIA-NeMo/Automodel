@@ -39,7 +39,7 @@ except Exception:  # pragma: no cover
     _TENSOR_LIKE = (torch.Tensor,)
 
 
-def get_final_hidden_states(model_output: Any) -> Any | None:
+def get_final_hidden_states(model_output: Any) -> torch.Tensor | None:  # noqa: ANN401
     """Return the final hidden-states tensor from a HF-like model output.
 
     Supports both common layouts:

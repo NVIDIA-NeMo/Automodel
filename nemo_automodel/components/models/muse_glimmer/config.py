@@ -48,7 +48,7 @@ class MuseGlimmerTextConfig(PretrainedConfig):
         sliding_window: int = 2048,
         layer_types: list[str] | None = None,
         layer_rope_theta: list[float] | None = None,
-        rope_parameters: dict[str, Any] | None = None,
+        rope_parameters: dict[str, Any] | None = None,  # noqa: ANN401
         qk_scale_factor: float = 3.87,
         output_multiplier: float = 0.19611613513818404,
         final_logit_softcapping: float | None = 20.0,
@@ -118,7 +118,7 @@ class MuseGlimmerVisionConfig(PretrainedConfig):
         max_position_embeddings: int = 1024,
         layer_norm_eps: float = 1e-5,
         layer_types: list[str] | None = None,
-        rope_parameters: dict[str, Any] | None = None,
+        rope_parameters: dict[str, Any] | None = None,  # noqa: ANN401
         **kwargs: Any,
     ) -> None:
         if layer_types is None:
@@ -213,8 +213,8 @@ class MuseGlimmerConfig(PretrainedConfig):
         tie_word_embeddings: bool = False,
         bos_token_id: int = 200000,
         eos_token_id: int = 200001,
-        text_config: dict[str, Any] | MuseGlimmerTextConfig | None = None,
-        vision_config: dict[str, Any] | MuseGlimmerVisionConfig | None = None,
+        text_config: dict[str, Any] | MuseGlimmerTextConfig | None = None,  # noqa: ANN401
+        vision_config: dict[str, Any] | MuseGlimmerVisionConfig | None = None,  # noqa: ANN401
         out_hidden_size: int | None = None,
         projector_hidden_size: int | None = None,
         projector_hidden_act: str = "gelu",

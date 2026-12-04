@@ -838,7 +838,7 @@ class MuseGlimmerForConditionalGeneration(HFCheckpointingMixin, MuseGlimmerPreTr
                 cp_comm_type=comm_type,
             )
 
-    def _validate_thd_documents(self, batch: dict[str, Any]) -> int:
+    def _validate_thd_documents(self, batch: dict[str, Any]) -> int:  # noqa: ANN401
         """Record real lengths and validate the TE p2p path when CP is active."""
         seq_lens = batch.get("seq_lens")
         if not isinstance(seq_lens, torch.Tensor):
@@ -858,10 +858,10 @@ class MuseGlimmerForConditionalGeneration(HFCheckpointingMixin, MuseGlimmerPreTr
 
     def prepare_model_inputs_for_cp(
         self,
-        batch: dict[str, Any],
+        batch: dict[str, Any],  # noqa: ANN401
         *,
         num_chunks: int = 1,
-    ) -> dict[str, Any]:
+    ) -> dict[str, int | torch.Tensor | ContextParallelSharder]:
         """Select native MuseGlimmer CP preparation for BSHD or packed TE THD."""
         del num_chunks
         if batch.get("qkv_format") == "thd":

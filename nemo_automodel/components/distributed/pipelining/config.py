@@ -128,7 +128,7 @@ class PipelineConfig:
         if self.pp_recv_buffer_pool_slack < 0:
             raise ValueError(f"pp_recv_buffer_pool_slack must be >= 0, got {self.pp_recv_buffer_pool_slack}")
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> Dict[str, Any]:  # noqa: ANN401
         """Convert config to dictionary."""
         return {
             "pp_schedule": self.pp_schedule,

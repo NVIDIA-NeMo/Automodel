@@ -85,12 +85,12 @@ from nemo_automodel.components.datasets.vlm.utils import default_stop_tokens
 
 
 def _collate_with_retries(
-    examples: list[Any],
+    examples: list[Any],  # noqa: ANN401
     *,
     dataset: torch.utils.data.Dataset,
-    collate_fn: Callable[[list[Any]], Any],
+    collate_fn: Callable[[list[Any]], Any],  # noqa: ANN401
     max_retries: int,
-) -> Any:
+) -> Any:  # noqa: ANN401
     """Call *collate_fn*, re-sampling the entire batch from *dataset* when it raises."""
     last_error = None
     for attempt in range(max_retries):
@@ -105,9 +105,9 @@ def _collate_with_retries(
 
 def make_robust_collate(
     dataset: torch.utils.data.Dataset,
-    collate_fn: Callable[[list[Any]], Any],
+    collate_fn: Callable[[list[Any]], Any],  # noqa: ANN401
     max_retries: int = 10,
-) -> Callable[[list[Any]], Any]:
+) -> Callable[[list[Any]], Any]:  # noqa: ANN401
     """Wrap *collate_fn* so that on failure the entire batch is re-sampled.
 
     The wrapper is a ``functools.partial`` of a module-level function rather than a
@@ -168,7 +168,7 @@ def _find_pattern_indices(template, pattern, search_start_index=0, allow_first_t
     return -1, -1
 
 
-def _extract_assistant_text(message: Dict[str, Any]) -> str:
+def _extract_assistant_text(message: Dict[str, Any]) -> str:  # noqa: ANN401
     content = message.get("content")
     if isinstance(content, str):
         return content
@@ -200,7 +200,7 @@ def _decode_single_token(tokenizer, token_id: int) -> str:
 
 def build_labels(
     input_ids_batch: torch.Tensor,
-    conversations: Sequence[Sequence[Dict[str, Any]]],
+    conversations: Sequence[Sequence[Dict[str, Any]]],  # noqa: ANN401
     processor,
 ) -> torch.Tensor:
     """Construct label and optional loss-mask tensors aligned to assistant responses."""
@@ -454,7 +454,7 @@ def _build_labels_from_markers(
 
 def build_labels_from_template(
     input_ids_batch: torch.Tensor,
-    conversations: Sequence[Sequence[Dict[str, Any]]],
+    conversations: Sequence[Sequence[Dict[str, Any]]],  # noqa: ANN401
     processor,
 ) -> torch.Tensor:
     """Build training labels by scanning ``input_ids`` for chat-template role markers.
@@ -690,7 +690,7 @@ def qwen2_5_collate_fn(examples: list, processor) -> dict[str, torch.Tensor]:
 
 
 def qwen3_omni_collate_fn(
-    examples: Sequence[Dict[str, Any]],
+    examples: Sequence[Dict[str, Any]],  # noqa: ANN401
     processor,
     use_audio_in_video: bool = False,
 ) -> Dict[str, torch.Tensor]:
@@ -780,7 +780,7 @@ def qwen3_omni_collate_fn(
 
 
 def kimi_vl_collate_fn(
-    examples: Sequence[Dict[str, Any]],
+    examples: Sequence[Dict[str, Any]],  # noqa: ANN401
     processor,
     max_length: int | None = None,
 ) -> Dict[str, torch.Tensor]:
@@ -797,7 +797,7 @@ def kimi_vl_collate_fn(
         for conversation in conversations
     ]
 
-    images: List[Any] = []
+    images: List[Any] = []  # noqa: ANN401
     for conversation in conversations:
         for message in conversation:
             content = message.get("content")
@@ -915,7 +915,7 @@ def _expand_image_tokens(
 
 
 def kimi_k25_vl_collate_fn(
-    examples: Sequence[Dict[str, Any]],
+    examples: Sequence[Dict[str, Any]],  # noqa: ANN401
     processor,
     max_length: int | None = None,
     drop_overlong: bool = False,
@@ -958,7 +958,7 @@ def kimi_k25_vl_collate_fn(
 
     for i, conversation in enumerate(conversations):
         # Collect medias for this conversation
-        medias: List[Dict[str, Any]] = []
+        medias: List[Dict[str, Any]] = []  # noqa: ANN401
         for message in conversation:
             content = message.get("content")
             if isinstance(content, list):
@@ -1105,7 +1105,7 @@ def kimi_k25_vl_collate_fn(
 
 
 def nemotron_parse_collate_fn(
-    examples: Sequence[Dict[str, Any]],
+    examples: Sequence[Dict[str, Any]],  # noqa: ANN401
     processor,
     task_prompt: str = "</s><s><predict_bbox><predict_classes><output_markdown>",
 ) -> Dict[str, torch.Tensor]:
@@ -1119,7 +1119,7 @@ def nemotron_parse_collate_fn(
 
     conversations = [example["conversation"] for example in examples]
 
-    images: List[Any] = []
+    images: List[Any] = []  # noqa: ANN401
     targets: List[str] = []
     for conversation in conversations:
         image = None
@@ -1330,13 +1330,13 @@ def _drop_overlong_samples(conversations, processor, max_length):
 
 
 def default_collate_fn(
-    examples: Sequence[Dict[str, Any]],
+    examples: Sequence[Dict[str, Any]],  # noqa: ANN401
     processor,
     max_length: int | None = None,
     drop_overlong: bool = False,
     preserve_alpha: bool = False,
     _post_tokenize_hook=None,
-) -> dict[str, Any]:
+) -> dict[str, Any]:  # noqa: ANN401
     """Default collate function for multimodal VLM datasets.
 
     Args:
@@ -1453,7 +1453,7 @@ def default_collate_fn(
     return batch
 
 
-def _merge_media_values(values: list[Any]) -> torch.Tensor | list[Any]:
+def _merge_media_values(values: list[Any]) -> torch.Tensor | list[Any]:  # noqa: ANN401
     """Merge fixed-shape patch tensors or preserve variable-resolution media lists."""
     if not values:
         raise ValueError("Media merge requires at least one value.")
@@ -1473,7 +1473,7 @@ def _merge_media_values(values: list[Any]) -> torch.Tensor | list[Any]:
 
 
 def pad_collate_fn(
-    examples: Sequence[Dict[str, Any]],
+    examples: Sequence[Dict[str, Any]],  # noqa: ANN401
     processor,
     max_length: int | None = None,
 ) -> Dict[str, torch.Tensor]:
@@ -1716,7 +1716,7 @@ def neat_packed_vlm_collater(
         # Standard 1D: [seq_len] → pad to [max_len], stack to [B, max_len]
         position_ids = torch.stack([_pad_1d(x["position_ids"], 0, max_len) for x in batch])
 
-    result: Dict[str, Any] = {
+    result: Dict[str, Any] = {  # noqa: ANN401
         "input_ids": input_ids,
         "labels": labels,
         "position_ids": position_ids,
@@ -1907,7 +1907,7 @@ def packed_sequence_thd_vlm_collater(
     else:
         position_ids = torch.stack([_pad_seq(x["position_ids"], 0, max_len) for x in batch])
 
-    result: Dict[str, Any] = {
+    result: Dict[str, Any] = {  # noqa: ANN401
         "input_ids": input_ids,
         "labels": labels,
         "position_ids": position_ids,
@@ -1957,7 +1957,7 @@ def packed_sequence_thd_vlm_collater(
 
 
 def nemotron_omni_collate_fn(
-    examples: Sequence[Dict[str, Any]],
+    examples: Sequence[Dict[str, Any]],  # noqa: ANN401
     processor,
     max_length: int | None = None,
     max_video_frames: int = 8,
@@ -1998,13 +1998,13 @@ def nemotron_omni_collate_fn(
             waveform = np.asarray(audio, dtype=np.float32)
         sample_audio[idx] = waveform
 
-    all_images: List[List[Any]] = []
-    all_videos: List[Tuple[List[Any], VideoMetadata | None] | None] = []
+    all_images: List[List[Any]] = []  # noqa: ANN401
+    all_videos: List[Tuple[List[Any], VideoMetadata | None] | None] = []  # noqa: ANN401
     texts: List[str] = []
 
     for conversation in conversations:
-        conv_images: List[Any] = []
-        conv_video: Tuple[List[Any], VideoMetadata | None] | None = None
+        conv_images: List[Any] = []  # noqa: ANN401
+        conv_video: Tuple[List[Any], VideoMetadata | None] | None = None  # noqa: ANN401
         text_conversation = []
         for message in conversation:
             content = message.get("content")
@@ -2076,12 +2076,12 @@ def nemotron_omni_collate_fn(
 
     all_input_ids: List[torch.Tensor] = []
     all_attention_masks: List[torch.Tensor] = []
-    sample_pixel_values: Dict[int, Any] = {}
-    sample_pixel_values_videos: Dict[int, Any] = {}
-    sample_sound_clips: Dict[int, Any] = {}
+    sample_pixel_values: Dict[int, torch.Tensor | List[torch.Tensor]] = {}
+    sample_pixel_values_videos: Dict[int, torch.Tensor | List[torch.Tensor]] = {}
+    sample_sound_clips: Dict[int, Any] = {}  # noqa: ANN401
 
     for i, (text, images, video) in enumerate(zip(texts, all_images, all_videos)):
-        kwargs: Dict[str, Any] = {"text": text, "return_tensors": "pt"}
+        kwargs: Dict[str, Any] = {"text": text, "return_tensors": "pt"}  # noqa: ANN401
         if images:
             kwargs["images"] = images
         if video is not None:
@@ -2139,12 +2139,12 @@ def nemotron_omni_collate_fn(
         padded_input_ids.append(input_ids)
         padded_attention_masks.append(attn_mask)
 
-    result: Dict[str, Any] = {
+    result: Dict[str, Any] = {  # noqa: ANN401
         "input_ids": torch.stack(padded_input_ids),
         "attention_mask": torch.stack(padded_attention_masks),
     }
 
-    def _flatten_pv(per_sample_dict: Dict[int, Any]) -> List[torch.Tensor]:
+    def _flatten_pv(per_sample_dict: Dict[int, torch.Tensor | List[torch.Tensor]]) -> List[torch.Tensor]:
         flat: List[torch.Tensor] = []
         for i in range(len(padded_input_ids)):
             pv = per_sample_dict.get(i)
@@ -2261,7 +2261,7 @@ def _inject_thinking_prefix_tokens(
 
     seq_keys = ["input_ids", "attention_mask"]
     fill_defaults: Dict[str, int] = {"input_ids": pad_id, "attention_mask": 0}
-    inject_defaults: Dict[str, Any] = {"input_ids": prefix_t, "attention_mask": 1}
+    inject_defaults: Dict[str, Any] = {"input_ids": prefix_t, "attention_mask": 1}  # noqa: ANN401
 
     if "mm_token_type_ids" in batch:
         seq_keys.append("mm_token_type_ids")
@@ -2390,7 +2390,7 @@ def _truncate_token_axis(batch: Dict[str, torch.Tensor], max_length: int) -> Non
 
 
 def gemma4_prefix_collate_fn(
-    examples: Sequence[Dict[str, Any]],
+    examples: Sequence[Dict[str, Any]],  # noqa: ANN401
     processor,
     max_length: int | None = None,
 ) -> Dict[str, torch.Tensor]:
@@ -2412,7 +2412,7 @@ def gemma4_prefix_collate_fn(
 
 
 def llava_onevision_collate_fn(
-    examples: Sequence[Dict[str, Any]],
+    examples: Sequence[Dict[str, Any]],  # noqa: ANN401
     processor,
 ) -> Dict[str, torch.Tensor]:
     """Collate function for LLaVA-OneVision-1.5 processors.

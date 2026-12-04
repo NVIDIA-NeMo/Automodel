@@ -925,7 +925,7 @@ class KimiMLAAttention(nn.Module):
         hidden_states: torch.Tensor,
         query_input: torch.Tensor,
         allowed: torch.Tensor,
-        cp_group: Any = None,
+        cp_group: torch.distributed.ProcessGroup | None = None,
     ) -> torch.Tensor:
         """Run the DSA indexer of this layer.
 
@@ -1212,7 +1212,7 @@ class _KimiFp32Module(nn.Module):
         """Reset the wrapped operator."""
         self._fp32_params.reset_parameters()
 
-    def forward(self, *args: Any, **kwargs: Any) -> Any:
+    def forward(self, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
         """Run the operator while its fp32 FSDP unit is unsharded."""
         return self._fp32_params(*args, **kwargs)
 
@@ -1458,7 +1458,7 @@ class KimiDeltaAttention(nn.Module):
         hidden_states: torch.Tensor,
         *,
         cu_seqlens: torch.Tensor | None = None,
-        cp_context: Any = None,
+        cp_context: FLACPContext | None = None,
     ) -> torch.Tensor:
         """Run the KDA projections, convolutions and delta-rule kernel.
 
@@ -1472,7 +1472,7 @@ class KimiDeltaAttention(nn.Module):
         Returns:
             Tensor of shape [batch, sequence, hidden].
         """
-        kernel_kwargs: dict[str, Any] = {} if cp_context is None else {"cp_context": cp_context}
+        kernel_kwargs: dict[str, FLACPContext] = {} if cp_context is None else {"cp_context": cp_context}
         conv_kwargs = dict(cache=None, output_final_state=False, cu_seqlens=cu_seqlens, **kernel_kwargs)
 
         q, _ = self.q_conv1d(x=self.q_proj(hidden_states), **conv_kwargs)
@@ -1591,7 +1591,7 @@ class KimiK3Gate(Gate):
         self,
         hidden_states: torch.Tensor,
         token_mask: torch.Tensor,
-        cp_mesh: Any = None,
+        cp_mesh: torch.distributed.DeviceMesh | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, None]:
         """Route local token states and return fp32 top-k weights.
 
@@ -1713,7 +1713,7 @@ class KimiK3MoE(MoE):
         self,
         hidden_states: torch.Tensor,
         padding_mask: torch.Tensor | None = None,
-        cp_mesh: Any = None,
+        cp_mesh: torch.distributed.DeviceMesh | None = None,
     ) -> torch.Tensor:
         """Run K3 MoE on ``[batch, sequence, hidden]`` states."""
         shape = hidden_states.shape
@@ -1976,7 +1976,7 @@ class KimiDecoderLayer(nn.Module):
 def _build_moe_config(
     config: KimiK3TextConfig,
     model_dtype: torch.dtype,
-    moe_overrides: dict[str, Any] | None,
+    moe_overrides: dict[str, Any] | None,  # noqa: ANN401
 ) -> MoEConfig:
     moe_defaults = dict(
         dim=config.hidden_size,
@@ -2075,7 +2075,7 @@ class KimiK3TextModel(nn.Module):
         backend: BackendConfig,
         *,
         moe_config: MoEConfig | None = None,
-        moe_overrides: dict[str, Any] | None = None,
+        moe_overrides: dict[str, Any] | None = None,  # noqa: ANN401
     ) -> None:
         super().__init__()
         self.backend = backend
@@ -2392,7 +2392,7 @@ class KimiK3ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         kda_mode: str | None = None,
         *,
         logits_dtype: torch.dtype | None = None,
-        moe_overrides: dict[str, Any] | None = None,
+        moe_overrides: dict[str, Any] | None = None,  # noqa: ANN401
     ) -> None:
         super().__init__()
         text_config = getattr(config, "text_config", config)
@@ -2638,10 +2638,10 @@ class KimiK3ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
 
     def prepare_model_inputs_for_cp(
         self,
-        batch: dict[str, Any],
+        batch: dict[str, Any],  # noqa: ANN401
         *,
         num_chunks: int = 1,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any]:  # noqa: ANN401
         """Hand the recipe Kimi K3's own context-parallel batch sharding.
 
         KDA's recurrent state (and FLA's CP kernels) require every rank to own one

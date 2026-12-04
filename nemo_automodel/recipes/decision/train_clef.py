@@ -166,7 +166,7 @@ class TrainClefDecisionRecipe(BaseRecipe):
             self._load_stage(Path(init_from))
 
         max_length = int(self.cfg.get("data.max_length", 4096))
-        self.splits: dict[str, list[tuple[dict[str, Any], EncodedRecord]]] = {}
+        self.splits: dict[str, list[tuple[dict[str, Any], EncodedRecord]]] = {}  # noqa: ANN401
         for split in ("train", "validation", "test"):
             path = self.cfg.get(f"data.{split}", None)
             if not path:
@@ -257,7 +257,7 @@ class TrainClefDecisionRecipe(BaseRecipe):
             logger.info("Initialized stage weights from %s; optimizer/scheduler state is fresh", path)
 
     # ------------------------------------------------------------------ forward
-    def _forward(self, batch: list[tuple[dict[str, Any], EncodedRecord]]) -> list[list[torch.Tensor]]:
+    def _forward(self, batch: list[tuple[dict[str, Any], EncodedRecord]]) -> list[list[torch.Tensor]]:  # noqa: ANN401
         """Run backbone + head on a batch.
 
         Args:
@@ -285,7 +285,9 @@ class TrainClefDecisionRecipe(BaseRecipe):
 
     @torch.no_grad()
     def _score(
-        self, items: list[tuple[dict[str, Any], EncodedRecord]], batch_size: int
+        self,
+        items: list[tuple[dict[str, Any], EncodedRecord]],  # noqa: ANN401
+        batch_size: int,
     ) -> dict[str, list[list[float]]]:
         """Per-record log-probabilities ``{record_id: [[logp per option] per question]}``, gathered on all ranks."""
         self.model.eval()
@@ -306,7 +308,7 @@ class TrainClefDecisionRecipe(BaseRecipe):
             merged.update(part)
         return merged
 
-    def evaluate(self, split: str) -> dict[str, Any]:
+    def evaluate(self, split: str) -> dict[str, Any]:  # noqa: ANN401
         """Score ``split`` and return the metrics summary (identical on every rank)."""
         items = self.splits[split]
         logprobs = self._score(items, int(self.cfg.get("eval.batch_size", 4)))

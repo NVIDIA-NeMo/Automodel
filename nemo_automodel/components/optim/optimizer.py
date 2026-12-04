@@ -61,6 +61,7 @@ from nemo_automodel.shared.utils import dtype_from_str
 
 if TYPE_CHECKING:
     from torch.distributed.device_mesh import DeviceMesh
+    from torch.optim.optimizer import ParamsT
 
     from nemo_automodel.components.optim.gradient_sketch import SketchSettings
     from nemo_automodel.components.training.step_scheduler import StepScheduler
@@ -108,7 +109,7 @@ class ParamGroupOverride:
             raise ValueError("param_group_overrides LR/WD multipliers must be finite and nonnegative.")
 
 
-def _coerce_param_group_overrides(overrides: list[Any]) -> list[ParamGroupOverride]:
+def _coerce_param_group_overrides(overrides: list[Any]) -> list[ParamGroupOverride]:  # noqa: ANN401
     """Coerce a list of dicts (as delivered by YAML) or objects into ``ParamGroupOverride``."""
     coerced: list[ParamGroupOverride] = []
     for override in overrides:
@@ -124,7 +125,7 @@ def _coerce_param_group_overrides(overrides: list[Any]) -> list[ParamGroupOverri
 def _build_param_groups(
     named_params: list[tuple[str, torch.nn.Parameter]],
     overrides: list[ParamGroupOverride],
-) -> list[dict[str, Any]]:
+) -> list[dict[str, list[torch.nn.Parameter] | float]]:
     """Partition ``named_params`` into optimizer groups by name-pattern ``overrides``.
 
     Each parameter joins the group of the first override whose ``pattern`` matches
@@ -158,7 +159,7 @@ def _build_param_groups(
         else:
             default_params.append(param)
 
-    groups: list[dict[str, Any]] = []
+    groups: list[dict[str, list[torch.nn.Parameter] | float]] = []
     if default_params:
         groups.append({"params": default_params})
     for idx, override in enumerate(overrides):
@@ -242,19 +243,17 @@ class OptimizerConfig:
         warn_if_torch_adam_with_bf16_params(optimizer=optimizers, is_peft=is_peft, context="optim", logger=logger)
         return optimizers
 
-    def _build_optimizer(
-        self, params: list[torch.Tensor] | list[dict[str, Any]], *, foreach: bool | None = None
-    ) -> torch.optim.Optimizer:
+    def _build_optimizer(self, params: ParamsT, *, foreach: bool | None = None) -> torch.optim.Optimizer:
         """Construct a single optimizer for ``params`` (one model part)."""
         raise NotImplementedError(f"{type(self).__name__} must implement _build_optimizer()")
 
-    def _constructor_kwargs(self) -> dict[str, Any]:
+    def _constructor_kwargs(self) -> dict[str, Any]:  # noqa: ANN401
         """``asdict(self)`` with non-constructor (grouping) fields removed."""
         return {k: v for k, v in asdict(self).items() if k not in _NON_CONSTRUCTOR_FIELDS}
 
     def build_from_param_groups(
         self,
-        param_groups: list[dict[str, Any]],
+        param_groups: list[dict[str, Any]],  # noqa: ANN401
         *,
         device_mesh: DeviceMesh | None = None,
     ) -> torch.optim.Optimizer:
@@ -273,9 +272,7 @@ class AdamConfig(OptimizerConfig):
     eps: float = 1e-8
     amsgrad: bool = False
 
-    def _build_optimizer(
-        self, params: list[torch.Tensor] | list[dict[str, Any]], *, foreach: bool | None = None
-    ) -> torch.optim.Optimizer:
+    def _build_optimizer(self, params: ParamsT, *, foreach: bool | None = None) -> torch.optim.Optimizer:
         return torch.optim.Adam(
             params,
             **self._constructor_kwargs(),
@@ -294,9 +291,7 @@ class AdamWConfig(OptimizerConfig):
     amsgrad: bool = False
     fused: bool = False
 
-    def _build_optimizer(
-        self, params: list[torch.Tensor] | list[dict[str, Any]], *, foreach: bool | None = None
-    ) -> torch.optim.Optimizer:
+    def _build_optimizer(self, params: ParamsT, *, foreach: bool | None = None) -> torch.optim.Optimizer:
         return torch.optim.AdamW(
             params,
             **self._constructor_kwargs(),
@@ -318,9 +313,7 @@ class FusedAdamConfig(OptimizerConfig):
     master_weights: bool = True
     master_weight_dtype: str | None = None
 
-    def _build_optimizer(
-        self, params: list[torch.Tensor] | list[dict[str, Any]], *, foreach: bool | None = None
-    ) -> torch.optim.Optimizer:
+    def _build_optimizer(self, params: ParamsT, *, foreach: bool | None = None) -> torch.optim.Optimizer:
         """Build TE FusedAdam over every given parameter.
 
         Args:
@@ -358,9 +351,7 @@ class FlashAdamWConfig(OptimizerConfig):
     eps: float = 1e-8
     master_weight_bits: int = 24
 
-    def _build_optimizer(
-        self, params: list[torch.Tensor] | list[dict[str, Any]], *, foreach: bool | None = None
-    ) -> torch.optim.Optimizer:
+    def _build_optimizer(self, params: ParamsT, *, foreach: bool | None = None) -> torch.optim.Optimizer:
         from flashoptim import FlashAdamW
 
         # FlashAdamW forwards params unchanged to torch's Optimizer, including
@@ -379,7 +370,7 @@ class GradientSketchConfig(OptimizerConfig):
 
     supports_megatron_fsdp_sharding: ClassVar[bool] = False
 
-    native: OptimizerConfig | dict[str, Any] = field(default_factory=AdamWConfig)
+    native: OptimizerConfig | dict[str, Any] = field(default_factory=AdamWConfig)  # noqa: ANN401
     rank: int = 256
     seed: int = 42
     distribution: str = "rademacher"
@@ -465,7 +456,7 @@ class GradientSketchConfig(OptimizerConfig):
         return [GradientSketchOptimizer(model, native, self.settings())]
 
     def _build_optimizer(
-        self, params: list[torch.Tensor] | list[dict[str, Any]], *, foreach: bool | None = None
+        self, params: ParamsT, *, foreach: bool | None = None
     ) -> torch.optim.Optimizer:  # pragma: no cover - build() is overridden
         raise NotImplementedError("GradientSketchConfig builds from the model, not from a parameter list")
 
@@ -516,7 +507,7 @@ class _DionConfigBase(OptimizerConfig):
     # Name of the dion constructor argument that receives the resolved device mesh.
     _mesh_kwarg: ClassVar[str] = "distributed_mesh"
 
-    def _make_optimizer(self, param_groups: Any, ctor_kwargs: dict[str, Any]) -> torch.optim.Optimizer:
+    def _make_optimizer(self, param_groups: Any, ctor_kwargs: dict[str, Any]) -> torch.optim.Optimizer:  # noqa: ANN401
         """Instantiate the concrete dion optimizer from grouped params + filtered kwargs."""
         raise NotImplementedError
 
@@ -545,7 +536,7 @@ class _DionConfigBase(OptimizerConfig):
             optimizers.append(opt)
         return optimizers
 
-    def _apply_adamw_param_patterns(self, model: torch.nn.Module, groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _apply_adamw_param_patterns(self, model: torch.nn.Module, groups: list[dict[str, Any]]) -> list[dict[str, Any]]:  # noqa: ANN401
         """Route matching trainable parameters to Dion's auxiliary AdamW.
 
         Args:
@@ -597,8 +588,10 @@ class _DionConfigBase(OptimizerConfig):
         return result
 
     def _apply_param_group_overrides(
-        self, model: torch.nn.Module, groups: list[dict[str, Any]]
-    ) -> list[dict[str, Any]]:
+        self,
+        model: torch.nn.Module,
+        groups: list[dict[str, Any]],  # noqa: ANN401
+    ) -> list[dict[str, Any]]:  # noqa: ANN401
         """Split Dion's layout groups by the first matching parameter-name rule.
 
         Multipliers apply to the selected algorithm's base LR/WD, including
@@ -744,7 +737,9 @@ class MuonConfig(_DionConfigBase):
         return optimizers
 
     def _make_optimizer(
-        self, param_groups: list[_DionParamGroup], ctor_kwargs: dict[str, Any]
+        self,
+        param_groups: list[_DionParamGroup],
+        ctor_kwargs: dict[str, Any],  # noqa: ANN401
     ) -> torch.optim.Optimizer:
         from dion import Muon
 
@@ -811,7 +806,7 @@ class MuownConfig(_DionConfigBase):
     muon_update_scale: float = 1.0
     use_triton: bool = False
 
-    def _make_optimizer(self, param_groups: list[dict[str, Any]], ctor_kwargs: dict[str, Any]) -> torch.optim.Optimizer:
+    def _make_optimizer(self, param_groups: list[dict[str, Any]], ctor_kwargs: dict[str, Any]) -> torch.optim.Optimizer:  # noqa: ANN401
         """Construct Muown using the tensor-layout contract documented on Muown."""
         from nemo_automodel.components.optim.muown import Muown
 
@@ -828,7 +823,7 @@ class NorMuonConfig(_DionConfigBase):
     epsilon: float = 1e-8
     adjust_lr: str = "spectral_norm"
 
-    def _make_optimizer(self, param_groups: list[dict[str, Any]], ctor_kwargs: dict[str, Any]) -> torch.optim.Optimizer:
+    def _make_optimizer(self, param_groups: list[dict[str, Any]], ctor_kwargs: dict[str, Any]) -> torch.optim.Optimizer:  # noqa: ANN401
         from dion import NorMuon
 
         return NorMuon(param_groups, **ctor_kwargs)
@@ -844,7 +839,7 @@ class Dion2Config(_DionConfigBase):
     epsilon: float = 1e-8
     adjust_lr: str = "spectral_norm"
 
-    def _make_optimizer(self, param_groups: list[dict[str, Any]], ctor_kwargs: dict[str, Any]) -> torch.optim.Optimizer:
+    def _make_optimizer(self, param_groups: list[dict[str, Any]], ctor_kwargs: dict[str, Any]) -> torch.optim.Optimizer:  # noqa: ANN401
         from dion import Dion2
 
         return Dion2(param_groups, **ctor_kwargs)
@@ -868,7 +863,7 @@ class DionConfig(_DionConfigBase):
 
     _mesh_kwarg: ClassVar[str] = "outer_shard_mesh"
 
-    def _make_optimizer(self, param_groups: list[dict[str, Any]], ctor_kwargs: dict[str, Any]) -> torch.optim.Optimizer:
+    def _make_optimizer(self, param_groups: list[dict[str, Any]], ctor_kwargs: dict[str, Any]) -> torch.optim.Optimizer:  # noqa: ANN401
         from dion import Dion
 
         return Dion(param_groups, **ctor_kwargs)
@@ -897,7 +892,7 @@ class OptimizerFromFactoryConfig(OptimizerConfig):
     """
 
     factory: Callable[..., torch.optim.Optimizer] | None = None
-    kwargs: dict[str, Any] = field(default_factory=dict)
+    kwargs: dict[str, Any] = field(default_factory=dict)  # noqa: ANN401
 
     def build(
         self,
@@ -944,7 +939,7 @@ class OptimizerFromFactoryConfig(OptimizerConfig):
 
     def build_from_param_groups(
         self,
-        param_groups: list[dict[str, Any]],
+        param_groups: list[dict[str, Any]],  # noqa: ANN401
         *,
         device_mesh: DeviceMesh | None = None,
     ) -> torch.optim.Optimizer:
@@ -1102,7 +1097,7 @@ def _foreach_for_mesh(device_mesh: DeviceMesh | None) -> bool | None:
     return None
 
 
-def _is_te_fused_adam(factory: Callable[..., Any]) -> bool:
+def _is_te_fused_adam(factory: Callable[..., torch.optim.Optimizer]) -> bool:
     """Return ``True`` if ``factory`` is TransformerEngine's ``FusedAdam`` (or a subclass).
 
     ``functools.partial`` wrappers are unwrapped (iteratively, for nested
@@ -1124,7 +1119,7 @@ def _is_te_fused_adam(factory: Callable[..., Any]) -> bool:
     return isinstance(te_fused_adam, type) and isinstance(factory, type) and issubclass(factory, te_fused_adam)
 
 
-def _factory_accepts_foreach(factory: Callable[..., Any]) -> bool:
+def _factory_accepts_foreach(factory: Callable[..., torch.optim.Optimizer]) -> bool:
     """Return ``True`` if ``factory`` accepts a ``foreach`` kwarg.
 
     ``torch.optim`` optimizers take ``foreach``; external factories such as TE
@@ -1169,7 +1164,7 @@ _DION_CONFIG_FOR: dict[str, type[OptimizerConfig]] = {
 }
 
 
-def _import_from_path(path: str) -> Any:
+def _import_from_path(path: str) -> Any:  # noqa: ANN401
     """Import an object from a dotted path, e.g. ``"torch.optim.AdamW"``."""
     module_name, _, attr = path.rpartition(".")
     if not module_name:
@@ -1208,7 +1203,7 @@ def dion_config_class(target: Callable[..., torch.optim.Optimizer]) -> type[Opti
 
 def build_optimizer_config(
     target: OptimizerConfig | str | type[OptimizerConfig] | Callable[..., torch.optim.Optimizer],
-    kwargs: dict[str, Any] | None = None,
+    kwargs: dict[str, Any] | None = None,  # noqa: ANN401
 ) -> OptimizerConfig:
     """Normalize an optimizer ``target`` plus ``kwargs`` into an :class:`OptimizerConfig`.
 
@@ -1264,7 +1259,7 @@ def build_optimizer_config(
 
 def build_optimizer(
     model: torch.nn.Module,
-    config: OptimizerConfig | tuple[str, dict[str, Any]],
+    config: OptimizerConfig | tuple[str, dict[str, Any]],  # noqa: ANN401
     *,
     device_mesh: DeviceMesh | None = None,
 ) -> list[torch.optim.Optimizer]:

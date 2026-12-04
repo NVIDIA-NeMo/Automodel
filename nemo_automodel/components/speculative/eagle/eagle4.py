@@ -99,7 +99,7 @@ class Eagle4Config:
         if window is not None and (not isinstance(window, int) or isinstance(window, bool) or window <= 0):
             raise ValueError(f"eagle4.sliding_window must be a positive integer or null, got {window!r}.")
 
-    def draft_config_updates(self, *, aux_layer_ids: list[int]) -> dict[str, Any]:
+    def draft_config_updates(self, *, aux_layer_ids: list[int]) -> dict[str, Any]:  # noqa: ANN401
         """Return the draft ``config.json`` keys that define this EAGLE-4 draft.
 
         Args:
@@ -107,7 +107,7 @@ class Eagle4Config:
                 recorded as ``eagle_config.eagle_aux_hidden_state_layer_ids`` so
                 the serving engine captures the same layers.
         """
-        updates: dict[str, Any] = {
+        updates: dict[str, Any] = {  # noqa: ANN401
             "architectures": [EAGLE4_ARCHITECTURE],
             # The LlamaForCausalLMEagle4 layer is SwiGLU, whatever the target's MLP.
             "hidden_act": "silu",

@@ -58,11 +58,11 @@ _BACKWARD_MODULE = "nemo_automodel.components.models.minimax_m3_vl.kernels.msa_b
 class MSAKernels:
     """The launchers MSA calls: the official CSR builder, flat forward, scorer and planner, and the local backward."""
 
-    build_k2q_csr: Callable[..., Any]
-    sparse_atten_func: Callable[..., Any]
-    fmha_sm100: Callable[..., Any]
-    fmha_sm100_plan: Callable[..., Any]
-    run_backward: Callable[..., Any]
+    build_k2q_csr: Callable[..., Any]  # noqa: ANN401
+    sparse_atten_func: Callable[..., Any]  # noqa: ANN401
+    fmha_sm100: Callable[..., Any]  # noqa: ANN401
+    fmha_sm100_plan: Callable[..., Any]  # noqa: ANN401
+    run_backward: Callable[..., Any]  # noqa: ANN401
 
 
 @lru_cache(maxsize=1)

@@ -103,7 +103,7 @@ def _resolve_checkpoint_dir(path: Path) -> Path:
     )
 
 
-def _serving_config(config: dict[str, Any]) -> dict[str, Any]:
+def _serving_config(config: dict[str, Any]) -> dict[str, Any]:  # noqa: ANN401
     """Validate a training-side draft config and return the serving ``config.json``.
 
     Raises:
@@ -151,7 +151,7 @@ def _serving_config(config: dict[str, Any]) -> dict[str, Any]:
     return serving
 
 
-def _serving_state_dict(state_dict: dict[str, torch.Tensor], config: dict[str, Any]) -> dict[str, torch.Tensor]:
+def _serving_state_dict(state_dict: dict[str, torch.Tensor], config: dict[str, Any]) -> dict[str, torch.Tensor]:  # noqa: ANN401
     """Drop the ``model.`` prefix and check the tensors match the EAGLE-4 draft exactly.
 
     Args:

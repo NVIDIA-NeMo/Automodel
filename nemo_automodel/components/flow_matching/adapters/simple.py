@@ -19,7 +19,7 @@ This adapter supports simple transformer models with a basic interface,
 such as Wan-style models.
 """
 
-from typing import Any, Dict
+from typing import Dict
 
 import torch
 import torch.nn as nn
@@ -44,7 +44,7 @@ class SimpleAdapter(ModelAdapter):
         pipeline = FlowMatchingPipelineV2(model_adapter=adapter)
     """
 
-    def prepare_inputs(self, context: FlowMatchingContext) -> Dict[str, Any]:
+    def prepare_inputs(self, context: FlowMatchingContext) -> Dict[str, torch.Tensor | Dict[str, float]]:
         """
         Prepare inputs for simple transformer model.
 
@@ -76,7 +76,7 @@ class SimpleAdapter(ModelAdapter):
             "attention_kwargs": {"scale": 1.0},
         }
 
-    def forward(self, model: nn.Module, inputs: Dict[str, Any]) -> torch.Tensor:
+    def forward(self, model: nn.Module, inputs: Dict[str, torch.Tensor | Dict[str, float]]) -> torch.Tensor:
         """
         Execute forward pass for simple transformer model.
 

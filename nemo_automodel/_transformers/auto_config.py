@@ -105,7 +105,7 @@ class NeMoAutoConfig(AutoConfig):
         )
 
     @classmethod
-    def _pin_revision(cls, pretrained_model_name_or_path: str | os.PathLike, kwargs: dict[str, Any]) -> dict[str, Any]:
+    def _pin_revision(cls, pretrained_model_name_or_path: str | os.PathLike, kwargs: dict[str, Any]) -> dict[str, Any]:  # noqa: ANN401
         kwargs = kwargs.copy()
         kwargs["revision"] = cls.resolve_revision(
             pretrained_model_name_or_path,
@@ -120,8 +120,10 @@ class NeMoAutoConfig(AutoConfig):
 
     @classmethod
     def from_pretrained(
-        cls, pretrained_model_name_or_path: str | os.PathLike, **kwargs: Any
-    ) -> PretrainedConfig | tuple[PretrainedConfig, dict[str, Any]]:
+        cls,
+        pretrained_model_name_or_path: str | os.PathLike,
+        **kwargs: Any,
+    ) -> PretrainedConfig | tuple[PretrainedConfig, dict[str, Any]]:  # noqa: ANN401
         """Load a config without re-reading a concurrently updated Hub branch ref.
 
         Args:
@@ -142,8 +144,10 @@ class NeMoAutoConfig(AutoConfig):
 
     @classmethod
     def _load_config_with_layer_types_fix(
-        cls, pretrained_model_name_or_path: str | os.PathLike, **kwargs: Any
-    ) -> PretrainedConfig | tuple[PretrainedConfig, dict[str, Any]]:
+        cls,
+        pretrained_model_name_or_path: str | os.PathLike,
+        **kwargs: Any,
+    ) -> PretrainedConfig | tuple[PretrainedConfig, dict[str, Any]]:  # noqa: ANN401
         """Retry config construction after removing layer types beyond the decoder."""
         kwargs = kwargs.copy()
         trust_remote_code = kwargs.pop("trust_remote_code", False)
@@ -192,8 +196,10 @@ class NeMoAutoConfig(AutoConfig):
 
     @classmethod
     def get_config_dict(
-        cls, pretrained_model_name_or_path: str | os.PathLike, **kwargs: Any
-    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        cls,
+        pretrained_model_name_or_path: str | os.PathLike,
+        **kwargs: Any,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:  # noqa: ANN401
         """Read the config dictionary for Automodel's custom-config registry.
 
         Args:

@@ -182,7 +182,7 @@ class _GatherToGlobal(torch.autograd.Function):
     """Permute a rank-order gather into global token order; the backward permutes the gradient back."""
 
     @staticmethod
-    def forward(ctx: Any, gathered: torch.Tensor, from_global: torch.Tensor, to_global: torch.Tensor, dim: int):
+    def forward(ctx: Any, gathered: torch.Tensor, from_global: torch.Tensor, to_global: torch.Tensor, dim: int):  # noqa: ANN401
         """Reorder ``gathered`` so that index ``i`` along ``dim`` holds global token ``i``.
 
         Args:
@@ -200,7 +200,7 @@ class _GatherToGlobal(torch.autograd.Function):
         return gathered.index_select(dim, to_global)
 
     @staticmethod
-    def backward(ctx: Any, grad_global: torch.Tensor) -> tuple[torch.Tensor, None, None, None]:
+    def backward(ctx: Any, grad_global: torch.Tensor) -> tuple[torch.Tensor, None, None, None]:  # noqa: ANN401
         """Map the global-order gradient back onto the rank-order gather."""
         (from_global,) = ctx.saved_tensors
         return grad_global.index_select(ctx.dim, from_global), None, None, None
@@ -211,7 +211,7 @@ class _ReplayedAllGather(torch.autograd.Function):
 
     @staticmethod
     def forward(
-        ctx: Any,
+        ctx: Any,  # noqa: ANN401
         local: torch.Tensor,
         gathered: torch.Tensor,
         dim: int,
@@ -242,7 +242,7 @@ class _ReplayedAllGather(torch.autograd.Function):
         return gathered.view_as(gathered)
 
     @staticmethod
-    def backward(ctx: Any, grad_gathered: torch.Tensor) -> tuple[torch.Tensor, None, None, None, None]:
+    def backward(ctx: Any, grad_gathered: torch.Tensor) -> tuple[torch.Tensor, None, None, None, None]:  # noqa: ANN401
         """Reduce-scatter the gathered gradient back to each rank's shard, as the gather's backward does."""
         if ctx.reordered:
             (from_global,) = ctx.saved_tensors

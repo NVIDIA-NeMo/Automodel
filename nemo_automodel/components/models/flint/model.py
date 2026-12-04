@@ -303,7 +303,7 @@ class FlintForCausalLM(HFCheckpointingMixin, PreTrainedModel, MoEFSDPSyncMixin):
             or len(self.model.layers) != self.config.num_hidden_layers
         )
 
-    def prepare_model_inputs_for_cp(self, batch: dict[str, Any], *, num_chunks: int = 1) -> dict[str, Any]:
+    def prepare_model_inputs_for_cp(self, batch: dict[str, Any], *, num_chunks: int = 1) -> dict[str, Any]:  # noqa: ANN401
         """Prepare global [B,S] tokens and [B,N] document lengths before PP splitting.
 
         Args:

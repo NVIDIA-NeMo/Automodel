@@ -331,7 +331,7 @@ def load_clm_heads(
     return CLMHeadPair.from_upstream_checkpoint(path).to(map_location)
 
 
-def save_clm_heads(heads: CLMHeadPair, path: str | os.PathLike, extra: dict[str, Any] | None = None) -> None:
+def save_clm_heads(heads: CLMHeadPair, path: str | os.PathLike, extra: dict[str, str] | None = None) -> None:
     """Save heads in the ``contrastive-lm`` checkpoint format (loadable by ``clm-serve`` and :func:`load_clm_heads`)."""
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     ck = {
@@ -353,7 +353,7 @@ def save_clm_heads(heads: CLMHeadPair, path: str | os.PathLike, extra: dict[str,
     torch.save(ck, path)
 
 
-def collect_clm_texts(records: Sequence[dict[str, Any]]) -> list[str]:
+def collect_clm_texts(records: Sequence[dict[str, Any]]) -> list[str]:  # noqa: ANN401
     """Every unique text the encoder must embed for these records (state texts first, then candidates)."""
     states, candidates = {}, {}
     for record in records:
@@ -405,7 +405,9 @@ class EmbeddingTable:
 
 
 def clm_batch(
-    records: Sequence[dict[str, Any]], table: EmbeddingTable, device: torch.device | str | None = None
+    records: Sequence[dict[str, Any]],  # noqa: ANN401
+    table: EmbeddingTable,
+    device: torch.device | str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, list[int], list[dict[str, list[str]]]]:
     """Gather encoder embeddings for a batch of records.
 

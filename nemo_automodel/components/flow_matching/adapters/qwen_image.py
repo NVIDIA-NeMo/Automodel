@@ -96,7 +96,7 @@ class QwenImageAdapter(ModelAdapter):
 
         return latents
 
-    def prepare_inputs(self, context: FlowMatchingContext) -> Dict[str, Any]:
+    def prepare_inputs(self, context: FlowMatchingContext) -> Dict[str, Any]:  # noqa: ANN401
         """
         Prepare inputs for Qwen-Image model from FlowMatchingContext.
 
@@ -151,7 +151,7 @@ class QwenImageAdapter(ModelAdapter):
 
         return inputs
 
-    def forward(self, model: nn.Module, inputs: Dict[str, Any]) -> torch.Tensor:
+    def forward(self, model: nn.Module, inputs: Dict[str, Any]) -> torch.Tensor:  # noqa: ANN401
         """
         Execute forward pass for Qwen-Image model.
 

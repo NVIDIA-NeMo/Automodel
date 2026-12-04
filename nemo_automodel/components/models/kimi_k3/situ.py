@@ -280,7 +280,7 @@ class _AttnResTritonFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(
-        ctx: Any,
+        ctx: Any,  # noqa: ANN401
         prefix_sum: torch.Tensor,
         block_residual: torch.Tensor,
         norm_weight: torch.Tensor,
@@ -295,7 +295,8 @@ class _AttnResTritonFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(
-        ctx: Any, grad_out: torch.Tensor
+        ctx: Any,  # noqa: ANN401
+        grad_out: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, None]:
         prefix_sum, block_residual, norm_weight, proj_weight, stats = ctx.saved_tensors
         grad_out = grad_out if grad_out.stride(-1) == 1 else grad_out.contiguous()
@@ -442,7 +443,7 @@ class _DenseSiTUFunction(torch.autograd.Function):
     """Dense SiTU (no routing weights) on the Triton kernels, saving only the low-precision input."""
 
     @staticmethod
-    def forward(ctx: Any, x: torch.Tensor, beta: float, linear_beta: float | None) -> torch.Tensor:
+    def forward(ctx: Any, x: torch.Tensor, beta: float, linear_beta: float | None) -> torch.Tensor:  # noqa: ANN401
         ctx.beta, ctx.linear_beta = beta, linear_beta
         ctx.save_for_backward(x)
         last = x.shape[-1]
@@ -451,7 +452,7 @@ class _DenseSiTUFunction(torch.autograd.Function):
         return situ_fwd_triton(x2, None, beta, linear_beta, fast_math=ctx.fast_math).reshape(*x.shape[:-1], last // 2)
 
     @staticmethod
-    def backward(ctx: Any, grad_out: torch.Tensor) -> tuple[torch.Tensor, None, None]:
+    def backward(ctx: Any, grad_out: torch.Tensor) -> tuple[torch.Tensor, None, None]:  # noqa: ANN401
         (x,) = ctx.saved_tensors
         last = x.shape[-1]
         d_x2, _ = situ_bwd_triton(
@@ -478,7 +479,7 @@ class _WeightedSiTUFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(
-        ctx: Any,
+        ctx: Any,  # noqa: ANN401
         gate_up: torch.Tensor,
         routing_weights: torch.Tensor,
         beta: float,
@@ -533,7 +534,7 @@ class _WeightedSiTUFunction(torch.autograd.Function):
         return out.reshape(out_shape)
 
     @staticmethod
-    def backward(ctx: Any, grad_out: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None, None, None]:
+    def backward(ctx: Any, grad_out: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None, None, None]:  # noqa: ANN401
         """Recompute fp32 per chunk and return analytic gradients.
 
         Args:

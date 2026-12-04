@@ -23,6 +23,7 @@ import torch.distributed as dist
 
 if TYPE_CHECKING:
     from nemo_automodel.components.config.loader import ConfigNode
+    from nemo_automodel.components.loggers.mlflow_utils import MetricValue
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +79,7 @@ class CometLogger:
 
             logger.info(f"Comet experiment: {self.experiment.url}")
 
-    def log_params(self, params: dict[str, Any]) -> None:
+    def log_params(self, params: dict[str, Any]) -> None:  # noqa: ANN401
         """Log parameters to Comet.
 
         Args:
@@ -89,7 +90,7 @@ class CometLogger:
 
         self.experiment.log_parameters(params)
 
-    def log_metrics(self, metrics: dict[str, Any], step: int | None = None) -> None:
+    def log_metrics(self, metrics: dict[str, MetricValue], step: int | None = None) -> None:
         """Log metrics to Comet.
 
         Args:

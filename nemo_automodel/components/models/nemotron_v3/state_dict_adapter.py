@@ -14,7 +14,7 @@
 
 import logging
 import re
-from typing import Any, Optional
+from typing import Optional
 
 import torch
 from torch.distributed.device_mesh import DeviceMesh
@@ -54,7 +54,7 @@ def _is_mamba_fp32_state_key(key: str) -> bool:
     return False
 
 
-def _upcast_mamba_fp32_state_tensor(key: str, value: Any) -> Any:
+def _upcast_mamba_fp32_state_tensor(key: str, value: torch.Tensor) -> torch.Tensor:
     if _is_mamba_fp32_state_key(key) and isinstance(value, torch.Tensor) and value.dtype.is_floating_point:
         return value.to(torch.float32)
     return value
@@ -198,7 +198,9 @@ class NemotronV3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter
             key,
         )
 
-    def to_hf(self, state_dict: dict[str, Any], exclude_key_regex: str | None = None, **kwargs) -> dict[str, Any]:
+    def to_hf(
+        self, state_dict: dict[str, torch.Tensor], exclude_key_regex: str | None = None, **kwargs
+    ) -> dict[str, torch.Tensor]:
         """Convert from internal model state dict to HuggingFace format.
 
         Args:
@@ -222,10 +224,10 @@ class NemotronV3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter
 
     def from_hf(
         self,
-        hf_state_dict: dict[str, Any],
+        hf_state_dict: dict[str, torch.Tensor],
         device_mesh: Optional["DeviceMesh"] = None,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         """Convert HF checkpoint to internal format.
 
         - Rename backbone → model
@@ -257,8 +259,8 @@ class NemotronV3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter
 
         # Separate MTP keys; they live in their own top-level namespace and
         # are not subject to the backbone/model rename.
-        mtp_state_dict: dict[str, Any] = {}
-        backbone_state_dict: dict[str, Any] = {}
+        mtp_state_dict: dict[str, torch.Tensor] = {}
+        backbone_state_dict: dict[str, torch.Tensor] = {}
         for key in list(hf_state_dict.keys()):
             value = hf_state_dict.pop(key)
             if key.startswith("mtp."):
@@ -302,7 +304,7 @@ class NemotronV3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter
 
         # Re-route MTP keys through the standard merge with prefix stripped.
         if mtp_state_dict:
-            stripped: dict[str, Any] = {}
+            stripped: dict[str, torch.Tensor] = {}
             for key, value in mtp_state_dict.items():
                 stripped_key = key[len("mtp.") :] if key.startswith("mtp.") else key
                 stripped_key = _route_mamba_fp32_holder_key(stripped_key)
@@ -326,7 +328,7 @@ class NemotronV3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter
 
         return merged
 
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: torch.Tensor, **kwargs) -> list[tuple[str, torch.Tensor]]:
         """Convert a single tensor from internal format to HuggingFace format.
 
         Args:
@@ -382,7 +384,7 @@ class NemotronV3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter
 
         return result
 
-    def forced_hf_dtype_mapping(self, state_dict: dict[str, Any]) -> dict[str, str]:
+    def forced_hf_dtype_mapping(self, state_dict: dict[str, torch.Tensor]) -> dict[str, str]:
         """Return HF export dtype overrides for tensors that are intrinsically fp32."""
         forced: dict[str, str] = {}
         for fqn, value in state_dict.items():

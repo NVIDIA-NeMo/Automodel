@@ -14,6 +14,7 @@ from typing import Any, ParamSpec, TypeVar
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.distributed.device_mesh import DeviceMesh
 from transformers.modeling_layers import GradientCheckpointingLayer
 
 from nemo_automodel.components.attention.utils import (
@@ -633,7 +634,7 @@ class MuseSparkGate(Gate):
         self,
         hidden_states: torch.Tensor,
         token_mask: torch.Tensor,
-        cp_mesh: Any = None,
+        cp_mesh: DeviceMesh | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, None]:
         """Route local states with FP32 logits and selection arithmetic.
 
@@ -663,10 +664,10 @@ class MuseSparkGate(Gate):
 def build_muse_spark_moe_config(
     config: MuseSpark1xOmniConfig,
     dtype: torch.dtype,
-    overrides: dict[str, Any] | None = None,
+    overrides: dict[str, Any] | None = None,  # noqa: ANN401
 ) -> MoEConfig:
     """Translate the released Muse router and compressed-expert contract."""
-    values: dict[str, Any] = {
+    values: dict[str, Any] = {  # noqa: ANN401
         "dim": config.hidden_size,
         "inter_dim": config.intermediate_size,
         "moe_inter_dim": config.moe_intermediate_size,
@@ -742,7 +743,7 @@ class MuseSparkMoE(MoE):
         self,
         hidden_states: torch.Tensor,
         padding_mask: torch.Tensor | None = None,
-        cp_mesh: Any = None,
+        cp_mesh: DeviceMesh | None = None,
     ) -> torch.Tensor:
         """Route ``[..., hidden]`` states through compressed, normalized experts."""
         shape = hidden_states.shape

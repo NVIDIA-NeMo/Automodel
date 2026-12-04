@@ -212,10 +212,10 @@ class Qwen3VLForConditionalGeneration(HFCheckpointingMixin, HFQwen3VLForConditio
 
     def prepare_model_inputs_for_cp(
         self,
-        batch: dict[str, Any],
+        batch: dict[str, Any],  # noqa: ANN401
         *,
         num_chunks: int = 1,
-    ) -> dict[str, Any]:
+    ) -> dict[str, ContextParallelSharder | torch.Tensor | None]:
         """Return Qwen3-VL's aux-only sharder and full-sequence mRoPE positions.
 
         Embedding, vision encoding, DeepStack construction, and differentiable
@@ -256,7 +256,7 @@ class Qwen3VLForConditionalGeneration(HFCheckpointingMixin, HFQwen3VLForConditio
                 mm_token_type_ids=batch.get("mm_token_type_ids"),
             )
 
-        prepared: dict[str, Any] = {
+        prepared: dict[str, ContextParallelSharder | torch.Tensor | None] = {
             "cp_sharder": ContextParallelSharder(
                 shard_batch=shard_batch_aux_only,
                 local_token_global_indices=round_robin_local_indices,
@@ -337,7 +337,7 @@ class Qwen3VLForConditionalGeneration(HFCheckpointingMixin, HFQwen3VLForConditio
         input_ids: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Any | None = None,
+        past_key_values: Any | None = None,  # noqa: ANN401
         inputs_embeds: torch.FloatTensor | None = None,
         labels: torch.LongTensor | None = None,
         pixel_values: torch.Tensor | None = None,

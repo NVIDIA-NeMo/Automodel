@@ -50,7 +50,7 @@ def create_source_pipeline(
     seed: int,
     dp_rank: int,
     dp_world_size: int,
-    measure: Callable[[Any], int] | None = None,
+    measure: Callable[[Any], int] | None = None,  # noqa: ANN401
 ) -> Pipeline:
     """Create the shared source/runtime backbone before objective-specific stages.
 

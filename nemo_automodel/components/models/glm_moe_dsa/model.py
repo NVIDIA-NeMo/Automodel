@@ -499,10 +499,10 @@ class GlmMoeDsaForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
 
     def prepare_model_inputs_for_cp(
         self,
-        batch: dict[str, Any],
+        batch: dict[str, Any],  # noqa: ANN401
         *,
         num_chunks: int = 1,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any]:  # noqa: ANN401
         """Attach GLM DSA's packed THD context-parallel batch sharder.
 
         ``BackendConfig.cp_query_layout`` picks the query shard each rank owns: contiguous

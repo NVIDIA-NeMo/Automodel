@@ -98,7 +98,7 @@ class Flux2Adapter(ModelAdapter):
         ids[:, 3] = torch.arange(seq_len, device=device)
         return ids.unsqueeze(0).expand(batch_size, -1, -1)
 
-    def prepare_inputs(self, context: FlowMatchingContext) -> Dict[str, Any]:
+    def prepare_inputs(self, context: FlowMatchingContext) -> Dict[str, Any]:  # noqa: ANN401
         """
         Prepare inputs for FLUX.2 transformer from FlowMatchingContext.
 
@@ -149,7 +149,7 @@ class Flux2Adapter(ModelAdapter):
             "_w_p": w_p,
         }
 
-    def forward(self, model: nn.Module, inputs: Dict[str, Any]) -> torch.Tensor:
+    def forward(self, model: nn.Module, inputs: Dict[str, Any]) -> torch.Tensor:  # noqa: ANN401
         """
         Execute FLUX.2 transformer forward pass.
 

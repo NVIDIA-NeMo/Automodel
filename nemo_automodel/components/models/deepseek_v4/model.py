@@ -144,7 +144,7 @@ def _seq_lens_from_cu_seqlens(cu_seqlens: torch.Tensor, name: str) -> torch.Tens
     return seq_lens.unsqueeze(0) if seq_lens.dim() == 1 else seq_lens
 
 
-def _normalize_thd_packing_metadata(attn_kwargs: dict[str, Any]) -> None:
+def _normalize_thd_packing_metadata(attn_kwargs: dict[str, Any]) -> None:  # noqa: ANN401
     """Accept standard THD offsets at the DSV4 model boundary.
 
     DSV4 internally uses ``seq_lens`` to build document-aware masks. Packed
@@ -1414,10 +1414,10 @@ class DeepseekV4ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
 
     def prepare_model_inputs_for_cp(
         self,
-        batch: dict[str, Any],
+        batch: dict[str, Any],  # noqa: ANN401
         *,
         num_chunks: int = 1,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any]:  # noqa: ANN401
         """Model-owned context-parallel batch prep (Miles-style contiguous shard).
 
         Returns a ``ContextParallelSharder`` (under the ``"cp_sharder"`` batch key) so

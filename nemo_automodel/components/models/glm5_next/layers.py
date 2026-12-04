@@ -491,7 +491,7 @@ class Glm5NextLinearAttention(nn.Module):
         *,
         cu_seqlens: torch.Tensor | None = None,
         cu_seqlens_cpu: torch.Tensor | None = None,
-        cp_context: Any = None,
+        cp_context: Any = None,  # noqa: ANN401
     ) -> torch.Tensor:
         """Project and execute KDA for one packed row or a regular batch.
 
@@ -514,7 +514,7 @@ class Glm5NextLinearAttention(nn.Module):
             # FLA caches metadata by tensor identity. PP interleaves microbatches,
             # so use a fresh identity on both forward and checkpoint recompute.
             cu_seqlens = cu_seqlens.clone()
-        kernel_kwargs: dict[str, Any] = {} if cp_context is None else {"cp_context": cp_context}
+        kernel_kwargs: dict[str, Any] = {} if cp_context is None else {"cp_context": cp_context}  # noqa: ANN401
         # Reuse the context's CPU boundaries so FLA need not synchronize for metadata.
         conv_kwargs = dict(
             cache=None, output_final_state=False, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, **kernel_kwargs
@@ -530,7 +530,7 @@ class Glm5NextLinearAttention(nn.Module):
         if _CHUNK_KDA_OK and hidden_states.is_cuda:
             # The chunk kernel runs at every sequence length: FLA's fused_recurrent_kda
             # implements only the forward pass, so the KDA parameters would get no gradient.
-            kernel_options: dict[str, Any] = {
+            kernel_options: dict[str, bool] = {
                 "use_qk_l2norm_in_kernel": True,
                 "transpose_state_layout": True,
                 "safe_gate": self.config.linear_lower_bound is not None,

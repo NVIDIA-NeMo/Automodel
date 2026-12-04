@@ -43,14 +43,14 @@ logger = logging.getLogger(__name__)
 _SWANLAB_MIRROR_INSTALLED: "SwanLabConfig | None" = None
 
 
-def _builtin_scalar(value: Any) -> Any:
+def _builtin_scalar(value: Any) -> Any:  # noqa: ANN401
     """Return a 0-d numpy / torch value as the equivalent Python scalar; anything else unchanged."""
     if getattr(value, "ndim", None) == 0 and hasattr(value, "item"):
         return value.item()
     return value
 
 
-def _patch_mirror_values(swanlab: Any) -> None:
+def _patch_mirror_values(swanlab: Any) -> None:  # noqa: ANN401
     """Make ``swanlab.sync_wandb`` forward every value W&B logs.
 
     The mirror (swanlab 0.10) forwards only Python ``int``/``float``/``bool``/``str``
@@ -173,7 +173,7 @@ class WandbConfig:
     tags: list[str] = field(default_factory=list)
     notes: str | None = None
     swanlab: SwanLabConfig | None = None
-    extra: dict[str, Any] = field(default_factory=dict)
+    extra: dict[str, Any] = field(default_factory=dict)  # noqa: ANN401
 
     @classmethod
     def from_kwargs(cls, **kwargs: Any) -> "WandbConfig":
@@ -196,7 +196,7 @@ class WandbConfig:
             raise TypeError(f"wandb.swanlab must be a mapping of SwanLab options, got {swanlab!r}")
         return cls(**direct, extra=extra)
 
-    def build(self, run_config: Mapping[str, Any] | None = None, model_name: str | None = None) -> Any:
+    def build(self, run_config: Mapping[str, Any] | None = None, model_name: str | None = None) -> Run:  # noqa: ANN401
         """Initialise WandB and return the run.
 
         Args:
@@ -260,7 +260,7 @@ class TrackioConfig:
     name: str = ""
     group: str | None = None
     space_id: str | None = None
-    extra: dict[str, Any] = field(default_factory=dict)
+    extra: dict[str, Any] = field(default_factory=dict)  # noqa: ANN401
 
     @classmethod
     def from_kwargs(cls, **kwargs: Any) -> "TrackioConfig":
@@ -274,7 +274,7 @@ class TrackioConfig:
         return cls(**direct, extra=extra)
 
     def build(
-        self, run_config: Mapping[str, Any] | None = None, model_name: str | None = None
+        self, run_config: Mapping[str, ParamValue] | None = None, model_name: str | None = None
     ) -> "TrackioLogger | None":
         """Initialise a Trackio run on rank 0 and return its logger.
 

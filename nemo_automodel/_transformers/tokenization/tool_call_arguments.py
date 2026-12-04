@@ -31,7 +31,7 @@ from typing import Any
 from transformers import PreTrainedTokenizerBase
 
 
-def _message_with_dict_arguments(message: Any) -> Any:
+def _message_with_dict_arguments(message: Any) -> Any:  # noqa: ANN401
     """Return ``message`` with JSON-object string arguments parsed; the input is never mutated."""
     if not isinstance(message, dict) or not isinstance(message.get("tool_calls"), list):
         return message
@@ -53,7 +53,7 @@ def _message_with_dict_arguments(message: Any) -> Any:
     return {**message, "tool_calls": tool_calls} if changed else message
 
 
-def tool_call_arguments_as_dicts(conversation: Any) -> Any:
+def tool_call_arguments_as_dicts(conversation: Any) -> Any:  # noqa: ANN401
     """Parse JSON-string tool-call arguments into dicts for one conversation or a batch of conversations.
 
     Args:

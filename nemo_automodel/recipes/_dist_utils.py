@@ -40,7 +40,7 @@ from nemo_automodel.shared.utils import dtype_from_str
 
 logger = logging.getLogger(__name__)
 
-_PARALLELISM_DEFAULTS: Dict[str, Any] = {
+_PARALLELISM_DEFAULTS: Dict[str, Any] = {  # noqa: ANN401
     "tp_size": 1,
     "pp_size": 1,
     "cp_size": 1,
@@ -50,7 +50,7 @@ _PARALLELISM_DEFAULTS: Dict[str, Any] = {
 }
 
 
-def _normalize_activation_checkpointing(value: Any) -> bool | str:
+def _normalize_activation_checkpointing(value: bool | str | None) -> bool | str:
     """Normalize YAML activation checkpointing values.
 
     ``True`` keeps the existing full checkpointing behavior. ``"selective"``
@@ -120,7 +120,7 @@ def parse_distributed_section(cfg_dict: dict) -> dict:
         cfg.pop(key, None)
 
     # Everything still in *cfg* is forwarded to the strategy constructor.
-    strategy_kwargs: Dict[str, Any] = cfg
+    strategy_kwargs: Dict[str, Any] = cfg  # noqa: ANN401
 
     # Coerce the serialized multimodal policy at the YAML boundary so the
     # component layer only receives typed config objects.
@@ -280,7 +280,7 @@ def parse_distributed_section(cfg_dict: dict) -> dict:
     }
 
 
-def _distributed_cfg_to_dict(cfg: Any | None) -> dict:
+def _distributed_cfg_to_dict(cfg: Any | None) -> dict:  # noqa: ANN401
     """Return a distributed config dict from ``cfg`` or an empty fallback."""
     if cfg is None:
         return {}
@@ -293,7 +293,7 @@ def _distributed_cfg_to_dict(cfg: Any | None) -> dict:
     return distributed_cfg.to_dict() if hasattr(distributed_cfg, "to_dict") else dict(distributed_cfg)
 
 
-def _dist_env_timeout_minutes(cfg: Any | None) -> int | None:
+def _dist_env_timeout_minutes(cfg: Any | None) -> int | None:  # noqa: ANN401
     """Return top-level ``dist_env.timeout_minutes`` when available."""
     if cfg is None:
         return None
@@ -316,7 +316,7 @@ def _dist_env_timeout_minutes(cfg: Any | None) -> int | None:
 
 
 def create_distributed_setup_from_config(
-    cfg: Any | None = None,
+    cfg: Any | None = None,  # noqa: ANN401
     world_size: int | None = None,
     *,
     timeout_minutes: int | None = None,

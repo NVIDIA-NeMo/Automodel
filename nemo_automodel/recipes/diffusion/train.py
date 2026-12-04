@@ -17,8 +17,8 @@ from __future__ import annotations
 import logging
 import os
 import time
-from contextlib import nullcontext
-from typing import Any, Dict
+from contextlib import AbstractContextManager, nullcontext
+from typing import Any, Callable, Dict
 
 import torch
 import torch.distributed as dist
@@ -68,7 +68,7 @@ _REMOVED_KEY_MIGRATIONS = {
 }
 
 
-def _reject_removed_diffusion_keys(cfg: Any) -> None:
+def _reject_removed_diffusion_keys(cfg: ConfigNode | RecipeConfig) -> None:
     """Raise with old->new key mapping when a removed diffusion YAML key is present.
 
     Args:
@@ -89,7 +89,7 @@ def _reject_removed_diffusion_keys(cfg: Any) -> None:
         )
 
 
-def _resolve_model_dtypes(cfg: Any) -> tuple[torch.dtype, torch.dtype]:
+def _resolve_model_dtypes(cfg: ConfigNode | RecipeConfig) -> tuple[torch.dtype, torch.dtype]:
     """Resolve model storage and compute dtypes from the recipe config."""
     return (
         dtype_from_str(cfg.get("model.torch_dtype", None), default=torch.bfloat16),
@@ -101,8 +101,8 @@ def _validate_precision_configuration(
     dtype: torch.dtype,
     compute_dtype: torch.dtype,
     *,
-    ddp_cfg: Dict[str, Any] | None,
-    peft_cfg: Any,
+    ddp_cfg: Dict[str, Any] | None,  # noqa: ANN401
+    peft_cfg: Any,  # noqa: ANN401
 ) -> None:
     """Reject split storage/compute dtypes on paths without FSDP param casting."""
     if dtype == compute_dtype:
@@ -124,7 +124,7 @@ def _validate_precision_configuration(
     )
 
 
-def _get_diffusion_microbatch_size(batch: Dict[str, Any]) -> int:
+def _get_diffusion_microbatch_size(batch: Dict[str, Any]) -> int:  # noqa: ANN401
     """Return the number of samples in one local diffusion micro-batch."""
     for key in ("video_latents", "image_latents", "latents", "text_embeddings", "text_embeddings_2"):
         value = batch.get(key)
@@ -133,7 +133,7 @@ def _get_diffusion_microbatch_size(batch: Dict[str, Any]) -> int:
     return 0
 
 
-def _count_local_batch_group_samples(batch_group: list[Dict[str, Any]]) -> int:
+def _count_local_batch_group_samples(batch_group: list[Dict[str, Any]]) -> int:  # noqa: ANN401
     """Count local samples processed by one optimizer step."""
     return sum(_get_diffusion_microbatch_size(batch) for batch in batch_group)
 
@@ -167,8 +167,8 @@ def _calculate_throughput_metrics(
 
 def _build_diffusion_mesh_context(
     *,
-    fsdp_cfg: Dict[str, Any] | None,
-    ddp_cfg: Dict[str, Any] | None,
+    fsdp_cfg: Dict[str, Any] | None,  # noqa: ANN401
+    ddp_cfg: Dict[str, Any] | None,  # noqa: ANN401
     world_size: int,
     dtype: torch.dtype,
     compute_dtype: torch.dtype | None = None,
@@ -259,7 +259,7 @@ def _build_transformer_engine_fp8_recipe(
     amax_history_len: int,
     amax_compute_algo: str,
     fprop_split_accumulator: bool = False,
-) -> Any:
+) -> Any:  # noqa: ANN401
     """Build a Transformer Engine FP8 recipe from CLI-friendly config values.
 
     Args:
@@ -310,7 +310,7 @@ def _build_transformer_engine_fp8_recipe(
     )
 
 
-def _resolve_transformer_engine_autocast() -> Any:
+def _resolve_transformer_engine_autocast() -> Callable[..., AbstractContextManager[None]]:
     """Resolve Transformer Engine's quantization autocast context manager."""
     available, te_autocast = safe_import_from(
         "transformer_engine.pytorch.quantization",
@@ -330,15 +330,15 @@ def build_diffusion_pipeline(
     dtype: torch.dtype,
     compute_dtype: torch.dtype | None = None,
     cpu_offload: bool = False,
-    fsdp_cfg: Dict[str, Any] | None = None,
-    ddp_cfg: Dict[str, Any] | None = None,
+    fsdp_cfg: Dict[str, Any] | None = None,  # noqa: ANN401
+    ddp_cfg: Dict[str, Any] | None = None,  # noqa: ANN401
     attention_backend: str | None = None,
     transformer_engine_linear: bool = False,
     transformer_engine_fp8_safe_only: bool = False,
     transformer_engine_fp8_exclude: tuple[str, ...] = (),
     fuse_qkv_projections: bool = False,
     compact_fused_qkv_projections: bool = False,
-    pipeline_spec: Dict[str, Any] | None = None,
+    pipeline_spec: Dict[str, Any] | None = None,  # noqa: ANN401
     peft_cfg=None,
     model_type=None,
     active_transformer: str | None = None,
@@ -1011,13 +1011,13 @@ class TrainDiffusionRecipe(BaseRecipe):
         if dist.is_initialized():
             dist.barrier()
 
-    def _autocast_context(self) -> Any:
+    def _autocast_context(self) -> nullcontext[None] | torch.autocast:
         """Return the per-forward autocast context used when FSDP2 does not cast parameters."""
         if self._autocast_dtype is None:
             return nullcontext()
         return torch.autocast(device_type=self.device.type, dtype=self._autocast_dtype)
 
-    def _transformer_engine_fp8_context(self) -> Any:
+    def _transformer_engine_fp8_context(self) -> AbstractContextManager[None]:
         """Return the per-forward Transformer Engine FP8 context."""
         if not self.transformer_engine_fp8:
             return nullcontext()

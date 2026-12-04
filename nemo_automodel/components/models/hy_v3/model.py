@@ -28,6 +28,7 @@ from typing import Any, Union
 
 import torch
 import torch.nn as nn
+from transformers import PretrainedConfig
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from nemo_automodel.components.models.common import (
@@ -53,7 +54,7 @@ from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
 
 class Block(nn.Module):
-    def __init__(self, layer_idx: int, config: Any, moe_config: MoEConfig, backend: BackendConfig):
+    def __init__(self, layer_idx: int, config: PretrainedConfig, moe_config: MoEConfig, backend: BackendConfig):
         super().__init__()
         self.self_attn = HYV3Attention(config, backend)
 
@@ -110,7 +111,7 @@ class Block(nn.Module):
 class HYV3Model(nn.Module):
     def __init__(
         self,
-        config: Any,
+        config: PretrainedConfig,
         backend: BackendConfig,
         *,
         moe_config: MoEConfig | None = None,
@@ -266,7 +267,7 @@ class HYV3ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
     @classmethod
     def from_config(
         cls,
-        config: Any,
+        config: PretrainedConfig,
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
         **kwargs,
@@ -287,7 +288,7 @@ class HYV3ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
 
     def __init__(
         self,
-        config: Any,
+        config: PretrainedConfig,
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
         *,

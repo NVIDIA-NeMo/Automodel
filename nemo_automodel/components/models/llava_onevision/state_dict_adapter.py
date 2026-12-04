@@ -29,7 +29,9 @@ Applies the same regex rename HF does via ``_checkpoint_conversion_mapping``:
 """
 
 import re
-from typing import Any
+
+import torch
+from transformers.configuration_utils import PretrainedConfig
 
 from nemo_automodel.components.checkpoint.state_dict_adapter import StateDictAdapter
 
@@ -47,27 +49,27 @@ _NEMO_TO_HF_RULES = [
 class LlavaOneVisionStateDictAdapter(StateDictAdapter):
     _supports_low_memory_dcp_load = True
 
-    def __init__(self, config: Any = None, **kwargs):
+    def __init__(self, config: PretrainedConfig | None = None, **kwargs):
         self.config = config
 
-    def from_hf(self, hf_state_dict: dict[str, Any], **kwargs) -> dict[str, Any]:
+    def from_hf(self, hf_state_dict: dict[str, torch.Tensor], **kwargs) -> dict[str, torch.Tensor]:
         return {_rename(k, _HF_TO_NEMO_RULES): v for k, v in hf_state_dict.items()}
 
     def to_hf(
         self,
-        state_dict: dict[str, Any],
+        state_dict: dict[str, torch.Tensor],
         exclude_key_regex: str | None = None,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         exclude = re.compile(exclude_key_regex) if exclude_key_regex else None
-        out: dict[str, Any] = {}
+        out: dict[str, torch.Tensor] = {}
         for fqn, tensor in state_dict.items():
             if exclude and exclude.match(fqn):
                 continue
             out[_rename(fqn, _NEMO_TO_HF_RULES)] = tensor
         return out
 
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: torch.Tensor, **kwargs) -> list[tuple[str, torch.Tensor]]:
         return [(_rename(fqn, _NEMO_TO_HF_RULES), tensor)]
 
 

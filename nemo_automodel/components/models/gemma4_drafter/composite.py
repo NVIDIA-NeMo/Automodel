@@ -52,6 +52,7 @@ from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFChe
 
 if TYPE_CHECKING:
     from nemo_automodel.components.checkpoint.checkpointing import Checkpointer
+    from nemo_automodel.components.distributed.config import DistributedConfig, DistributedSetup
 
 logger = logging.getLogger(__name__)
 
@@ -232,18 +233,18 @@ class Gemma4WithDrafter(nn.Module, HFCheckpointingMixin):
         freeze_base_for_drafter: bool = False,
         share_embedding_with_base: bool = False,
         base_activation_checkpointing: bool = False,
-        torch_dtype: Any = None,
+        torch_dtype: torch.dtype | str | None = None,
         attn_implementation: str | None = None,
         use_liger_kernel: bool | None = None,
         use_sdpa_patching: bool | None = None,
         text_config: dict | None = None,
-        peft_config: Any = None,
-        device_mesh: Any = None,
-        moe_mesh: Any = None,
-        distributed_config: Any = None,
-        pipeline_config: Any = None,
-        distributed_setup: Any = None,
-        freeze_config: Any = None,
+        peft_config: Any = None,  # noqa: ANN401
+        device_mesh: torch.distributed.device_mesh.DeviceMesh | None = None,
+        moe_mesh: torch.distributed.device_mesh.DeviceMesh | None = None,
+        distributed_config: DistributedConfig | None = None,
+        pipeline_config: Any = None,  # noqa: ANN401
+        distributed_setup: DistributedSetup | None = None,
+        freeze_config: Any = None,  # noqa: ANN401
         cache_dir: str | None = None,
         **kwargs,
     ) -> "Gemma4WithDrafter":
@@ -581,7 +582,7 @@ class Gemma4WithDrafter(nn.Module, HFCheckpointingMixin):
         self,
         save_directory: str,
         checkpointer: "Checkpointer" | None = None,
-        tokenizer: Any = None,
+        tokenizer: Any = None,  # noqa: ANN401
         **kwargs,
     ) -> None:
         """Save base and drafter as two HF-format sub-directories.

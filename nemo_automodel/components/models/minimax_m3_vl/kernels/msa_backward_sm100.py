@@ -1689,7 +1689,7 @@ class _MSABackwardSm100Kernel:
 
 
 @lru_cache(maxsize=1)
-def _compile() -> Any:
+def _compile() -> Any:  # noqa: ANN401
     """Compile the backward once per process with dynamic token, workspace, and task counts.
 
     The fake tensors describe the head-major views ``run_backward`` builds; ``stride_order[i]`` is the
@@ -1700,15 +1700,15 @@ def _compile() -> Any:
     workspace_rows = cute.sym_int32(divisibility=BLOCK_SIZE, symbol="workspace_rows")
     num_tasks = cute.sym_int32(symbol="num_tasks")
 
-    def rows_by_head(dtype: type[cutlass.Numeric], heads: int, rows: Any) -> Any:
+    def rows_by_head(dtype: type[cutlass.Numeric], heads: int, rows: Any) -> Any:  # noqa: ANN401
         # (1, heads, rows, D):(heads*D*rows, D, heads*D, 1)
         return make_fake_compact_tensor(dtype, (1, heads, rows, HEAD_DIM), stride_order=(3, 1, 2, 0), assumed_align=16)
 
-    def row_stats() -> Any:
+    def row_stats() -> Any:  # noqa: ANN401
         # (1, Hq, T):(Hq*T, 1, Hq)
         return make_fake_compact_tensor(Float32, (1, NUM_Q_HEADS, num_tokens), stride_order=(2, 0, 1), assumed_align=16)
 
-    def tasks(width: int) -> Any:
+    def tasks(width: int) -> Any:  # noqa: ANN401
         return make_fake_compact_tensor(Int32, (num_tasks, width), stride_order=(1, 0), assumed_align=16)
 
     fake_args = (

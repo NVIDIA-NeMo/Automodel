@@ -14,7 +14,7 @@
 
 import logging
 import re
-from typing import Any, Optional
+from typing import Optional
 
 import torch
 from torch.distributed.device_mesh import DeviceMesh
@@ -137,7 +137,7 @@ class DeepSeekV3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter
             "model.layers.{}.mlp.experts.{}.down_proj.weight": "model.layers.{}.mlp.experts.down_projs",
         }
 
-    def _dequantize(self, state_dict: dict[str, Any]) -> dict[str, Any]:
+    def _dequantize(self, state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         scale_inv_keys = []
         dequantized_count = 0
         for key, weight in state_dict.items():
@@ -157,8 +157,12 @@ class DeepSeekV3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter
         return state_dict
 
     def to_hf(
-        self, state_dict: dict[str, Any], exclude_key_regex: str | None = None, quantization: bool = False, **kwargs
-    ) -> dict[str, Any]:
+        self,
+        state_dict: dict[str, torch.Tensor],
+        exclude_key_regex: str | None = None,
+        quantization: bool = False,
+        **kwargs,
+    ) -> dict[str, torch.Tensor]:
         """Convert from native model state dict to HuggingFace format.
         Automatically detects format based on backend.dispatcher configuration.
         """
@@ -174,10 +178,10 @@ class DeepSeekV3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter
 
     def from_hf(
         self,
-        hf_state_dict: dict[str, Any],
+        hf_state_dict: dict[str, torch.Tensor],
         device_mesh: Optional["DeviceMesh"] = None,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         """Convert HF checkpoint to native format.
         - Dequantize FP8 tensors if scale_inv buffers are provided
         - Aggregate per-expert weights into grouped tensors
@@ -190,7 +194,7 @@ class DeepSeekV3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter
         hf_state_dict = self._dequantize(hf_state_dict)
         return self._from_hf_w_merged_experts(hf_state_dict, device_mesh)
 
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: torch.Tensor, **kwargs) -> list[tuple[str, torch.Tensor]]:
         """Convert a single tensor from native format to HuggingFace format.
 
         Args:

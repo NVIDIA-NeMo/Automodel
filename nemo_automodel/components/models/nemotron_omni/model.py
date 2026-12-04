@@ -118,7 +118,7 @@ def _pixel_shuffle(x: torch.Tensor, scale_factor: float, ps_version: str) -> tor
     return x
 
 
-def _has_vision_final_layernorm(config: Any) -> bool:
+def _has_vision_final_layernorm(config: Any) -> bool:  # noqa: ANN401
     """Return whether the checkpoint stores a final vision LayerNorm ahead of the projector.
 
     A config that sets ``vision_final_layernorm`` decides for itself (a checkpoint with it False
@@ -1010,7 +1010,7 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
     def compute_mtp_in_eval(self, value: bool) -> None:
         self.language_model.compute_mtp_in_eval = value
 
-    def prepare_mtp_inputs_for_cp(self, batch: dict[str, Any], *, ignore_index: int = -100):
+    def prepare_mtp_inputs_for_cp(self, batch: dict[str, Any], *, ignore_index: int = -100):  # noqa: ANN401
         """Globally ordered MTP future-token inputs/targets, prepared before CP sharding.
 
         Delegates to the NemotronV3 LM (the batch is still the full text-token stream;
@@ -1020,10 +1020,10 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
 
     def prepare_model_inputs_for_cp(
         self,
-        batch: dict[str, Any],
+        batch: dict[str, Any],  # noqa: ANN401
         *,
         num_chunks: int = 1,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any]:  # noqa: ANN401
         """Return a sharder-only CP backend; embed + splice + shard happen in forward.
 
         Embedding and the image/video/audio multimodal scatter now run inside

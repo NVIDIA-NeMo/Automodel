@@ -79,7 +79,7 @@ _MTP_SPLIT_EXPERT_KEY = re.compile(r"mtp\.layers\.\d+\.mlp\.experts\.\d+\.(?:gat
 _MTP_GROUPED_EXPERT_KEY = re.compile(r"mtp\.layers\.\d+\.mlp\.experts\.(?:gate_up_proj|down_proj)")
 
 
-def _block_scale_placeholder(weight: Any) -> torch.Tensor:
+def _block_scale_placeholder(weight: Any) -> torch.Tensor:  # noqa: ANN401
     """Create a regular 128x128 block-scale load target for a 2-D weight.
 
     Args:
@@ -137,7 +137,7 @@ def _mtp_block_scale_placeholder(weight: torch.Tensor) -> torch.Tensor:
     )
 
 
-def _dequantize_block_fp8(weight: Any, scale_inv: Any, dtype: torch.dtype) -> torch.Tensor:
+def _dequantize_block_fp8(weight: Any, scale_inv: Any, dtype: torch.dtype) -> torch.Tensor:  # noqa: ANN401
     """Dequantize one local 2-D 128x128 block-scaled FP8 expert weight.
 
     Args:
@@ -184,7 +184,9 @@ def _slice_ep_shard_dim1(
     return local_tensor[:, ep_shard_rank * chunk : (ep_shard_rank + 1) * chunk, :]
 
 
-def _filter_excluded(result: list[tuple[str, Any]], exclude_key_regex: str | None) -> list[tuple[str, Any]]:
+def _filter_excluded(
+    result: list[tuple[str, torch.Tensor]], exclude_key_regex: str | None
+) -> list[tuple[str, torch.Tensor]]:
     """Remove exported HF entries matched by ``exclude_key_regex``."""
     if not exclude_key_regex:
         return result
@@ -304,7 +306,7 @@ class Qwen3_5MoeStateDictAdapter(StateDictAdapter):
 
     def __init__(
         self,
-        config: Any,
+        config: Any,  # noqa: ANN401
         moe_config: MoEConfig,
         backend: BackendConfig,
         dtype: torch.dtype = torch.float32,
@@ -441,7 +443,9 @@ class Qwen3_5MoeStateDictAdapter(StateDictAdapter):
                                 self._mtp_fp8_weight_keys.add(key)
         return self._mtp_fp8_weight_keys
 
-    def _apply_key_mapping(self, state_dict: dict[str, Any], mapping: dict[str, str]) -> dict[str, Any]:
+    def _apply_key_mapping(
+        self, state_dict: dict[str, torch.Tensor], mapping: dict[str, str]
+    ) -> dict[str, torch.Tensor]:
         """Apply key substring mappings to state dict keys."""
         new_state_dict = {}
         for key, value in state_dict.items():
@@ -455,14 +459,14 @@ class Qwen3_5MoeStateDictAdapter(StateDictAdapter):
 
     def to_hf(
         self,
-        state_dict: dict[str, Any],
+        state_dict: dict[str, torch.Tensor],
         exclude_key_regex: str | None = None,
         quantization: bool = False,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         """Rename native keys to HF keys and transpose expert tensors."""
         mtp_expert_hf_layout = self._get_mtp_expert_hf_layout()
-        hf_state_dict: dict[str, Any] = {}
+        hf_state_dict: dict[str, torch.Tensor] = {}
         for fqn, tensor in state_dict.items():
             for key, value in self.convert_single_tensor_to_hf(
                 fqn,
@@ -476,10 +480,10 @@ class Qwen3_5MoeStateDictAdapter(StateDictAdapter):
 
     def from_hf(
         self,
-        hf_state_dict: dict[str, Any],
+        hf_state_dict: dict[str, Any],  # noqa: ANN401
         device_mesh: Optional["DeviceMesh"] = None,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         """Rename HF keys to native keys and transpose expert tensors.
 
         DTensors (DCP path): rename + transpose; split MTP experts are locally
@@ -515,11 +519,11 @@ class Qwen3_5MoeStateDictAdapter(StateDictAdapter):
                     ep_shard_rank = ep_shard_sub.get_local_rank()
                     ep_shard_size = ep_shard_sub.size()
 
-        state_dict: dict[str, Any] = {}
-        base_expert_parts: dict[str, dict[str, dict[int, dict[str, Any]]]] = {}
+        state_dict: dict[str, Any] = {}  # noqa: ANN401
+        base_expert_parts: dict[str, dict[str, dict[int, dict[str, torch.Tensor]]]] = {}
         mtp_expert_parts: dict[str, dict[str, dict[int, torch.Tensor]]] = {}
 
-        def store_native_key(native_key: str, tensor: Any) -> None:
+        def store_native_key(native_key: str, tensor: torch.Tensor) -> None:
             native_key = route_fp32_holder_key(native_key)
             state_dict[native_key] = upcast_gated_delta_net_fp32_state_tensor(native_key, tensor)
 
@@ -730,7 +734,7 @@ class Qwen3_5MoeStateDictAdapter(StateDictAdapter):
 
         return state_dict
 
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: torch.Tensor, **kwargs) -> list[tuple[str, Any]]:  # noqa: ANN401
         """Rename a single native key to HF format and transpose expert tensors."""
         exclude_key_regex = kwargs.get("exclude_key_regex")
         quantization = kwargs.get("quantization", False)
@@ -856,6 +860,6 @@ class Qwen3_5MoeStateDictAdapter(StateDictAdapter):
             return []
         return [(new_fqn, value)]
 
-    def forced_hf_dtype_mapping(self, state_dict: dict[str, Any]) -> dict[str, str]:
+    def forced_hf_dtype_mapping(self, state_dict: dict[str, Any]) -> dict[str, str]:  # noqa: ANN401
         """Return HF export dtype overrides for intrinsically-fp32 GDN tensors."""
         return forced_gated_delta_net_fp32_dtype_mapping(state_dict)

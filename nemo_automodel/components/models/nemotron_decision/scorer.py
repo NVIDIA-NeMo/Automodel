@@ -38,7 +38,7 @@ def full_finetune_trainable(parameter_name: str) -> bool:
     return parameter_name.startswith(FULL_FINETUNE_PREFIXES)
 
 
-def require_decision_config(config: Any) -> None:
+def require_decision_config(config: Any) -> None:  # noqa: ANN401
     """Reject checkpoints whose runtime contract this recipe does not implement.
 
     The recipe trains Nemotron 3.5 Decision checkpoints: a text Ministral 3 encoder read with fully bidirectional

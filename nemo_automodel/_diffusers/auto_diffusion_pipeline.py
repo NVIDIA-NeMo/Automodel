@@ -109,7 +109,7 @@ class PipelineSpec:
     low_cpu_mem_usage: bool = True
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any] | None) -> "PipelineSpec":
+    def from_dict(cls, d: Dict[str, Any] | None) -> "PipelineSpec":  # noqa: ANN401
         """Create PipelineSpec from YAML dict."""
         if d is None:
             return cls()
@@ -235,7 +235,7 @@ def _iter_pipeline_modules(pipe) -> Iterable[tuple[str, nn.Module]]:
             yield name, value
 
 
-def _move_module_to_device(module: nn.Module, device: torch.device, torch_dtype: Any) -> None:
+def _move_module_to_device(module: nn.Module, device: torch.device, torch_dtype: torch.dtype | str) -> None:
     """Move module to device with specified dtype."""
     dtype: torch.dtype | None
     if torch_dtype == "auto":
@@ -690,7 +690,7 @@ class NeMoAutoDiffusionPipeline:
         self._components = {"transformer": transformer, **components}
 
     @property
-    def components(self) -> Dict[str, Any]:
+    def components(self) -> Dict[str, nn.Module]:
         """Return components dict for compatibility."""
         return {k: v for k, v in self._components.items() if v is not None}
 
@@ -701,7 +701,7 @@ class NeMoAutoDiffusionPipeline:
         *model_args,
         mesh_context: MeshContext | None = None,
         device: torch.device | None = None,
-        torch_dtype: Any = torch.bfloat16,
+        torch_dtype: torch.dtype = torch.bfloat16,
         move_to_device: bool = True,
         load_for_training: bool = False,
         components_to_load: Iterable[str] | None = None,
@@ -1050,7 +1050,7 @@ class NeMoAutoDiffusionPipeline:
     def from_config(
         cls,
         model_id: str,
-        pipeline_spec: Dict[str, Any],
+        pipeline_spec: Dict[str, Any],  # noqa: ANN401
         torch_dtype: torch.dtype = torch.bfloat16,
         device: torch.device | None = None,
         mesh_context: MeshContext | None = None,

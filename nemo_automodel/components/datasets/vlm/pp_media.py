@@ -262,11 +262,11 @@ def _select_image_grid(
 
 
 def prepare_vlm_media_for_pp(
-    batch: MutableMapping[str, Any],
+    batch: MutableMapping[str, Any],  # noqa: ANN401
     *,
     batch_size: int,
     n_microbatches: int,
-) -> MutableMapping[str, Any]:
+) -> MutableMapping[str, Any]:  # noqa: ANN401
     """Move VLM media tensors into pre-chunked PP media storage on the batch.
 
     This is intended to run from VLM collate/dataloader code when PP is enabled.
@@ -339,10 +339,10 @@ def prepare_vlm_media_for_pp(
 
 
 def wrap_vlm_collate_for_pp(
-    collate_fn: Callable[[Any], MutableMapping[str, Any]],
+    collate_fn: Callable[[Any], MutableMapping[str, Any]],  # noqa: ANN401
     *,
     n_microbatches: int,
-) -> Callable[[Any], MutableMapping[str, Any]]:
+) -> Callable[[Any], MutableMapping[str, Any]]:  # noqa: ANN401
     """Wrap a VLM collate function so it prepares media tensors for PP."""
 
     def wrapper(examples):
@@ -362,7 +362,7 @@ def wrap_vlm_collate_for_pp(
     return wrapper
 
 
-def _will_run_forward_metadata_inference(pp: Any) -> bool:
+def _will_run_forward_metadata_inference(pp: Any) -> bool:  # noqa: ANN401
     """Return whether the next schedule step will probe stage 0 with a real forward.
 
     Both the legacy ``_configure_outputs_meta`` API and the newer populated
@@ -394,7 +394,7 @@ def _will_run_forward_metadata_inference(pp: Any) -> bool:
 
 
 @contextmanager
-def stage_vlm_media_for_pp(pp: Any, model_parts: list[torch.nn.Module], batch: MutableMapping[str, Any]):
+def stage_vlm_media_for_pp(pp: Any, model_parts: list[torch.nn.Module], batch: MutableMapping[str, Any]):  # noqa: ANN401
     """Attach dataloader-prepared VLM media chunks to PP stage 0 for one schedule call."""
     pp_media = batch.pop(VLM_PP_MEDIA_KEY, None)
     stage0_model = model_parts[0] if pp_media and getattr(pp.info, "has_first_stage", False) else None

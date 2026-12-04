@@ -2306,7 +2306,7 @@ class GroupedExpertsTE(nn.Module):
             value = value.to_local()
         self._set_stacked_bias(self.down_linear, value)
 
-    def state_dict(self, *args, destination=None, prefix="", keep_vars=False, **kwargs) -> Dict[str, Any]:
+    def state_dict(self, *args, destination=None, prefix="", keep_vars=False, **kwargs) -> Dict[str, torch.Tensor]:
         """
         Return state dict with stacked tensors in DeepEP format.
 
@@ -2345,7 +2345,7 @@ class GroupedExpertsTE(nn.Module):
 
     def _load_from_state_dict(
         self,
-        state_dict: Dict[str, Any],
+        state_dict: Dict[str, torch.Tensor],
         prefix: str,
         local_metadata,
         strict,

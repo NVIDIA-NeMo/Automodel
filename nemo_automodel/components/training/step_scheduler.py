@@ -207,7 +207,7 @@ class StepScheduler(Stateful):
         self.sigterm_flag = False
         self._sig_polled_step: int | None = None
 
-    def __iter__(self) -> Iterator[list[Any]]:
+    def __iter__(self) -> Iterator[list[Any]]:  # noqa: ANN401
         """
         Iterates over dataloader while keeping track of counters.
 
@@ -412,7 +412,7 @@ class StepScheduler(Stateful):
                 return
             yield e
 
-    def state_dict(self) -> dict[str, Any]:
+    def state_dict(self) -> dict[str, int | bool]:
         """
         Get the current state of the scheduler.
 
@@ -431,7 +431,7 @@ class StepScheduler(Stateful):
             }
         return {"step": min(self.max_steps, self.step + 1), "epoch": self.epoch}
 
-    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+    def load_state_dict(self, state_dict: dict[str, int | bool]) -> None:
         """
         Load the scheduler state from a dictionary.
 

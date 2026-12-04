@@ -271,11 +271,11 @@ class ContextParallelSharder:
             the layout never leaks across steps.
     """
 
-    shard_batch: Callable[..., tuple[Callable, dict[str, Any], "ShardLayout | None"]]
+    shard_batch: Callable[..., tuple[Callable, dict[str, Any], "ShardLayout | None"]]  # noqa: ANN401
     local_token_global_indices: Callable[..., torch.Tensor] | None
     shard_layout: "ShardLayout | None"
-    _cp_mesh: Any
-    _tp_mesh: Any
+    _cp_mesh: DeviceMesh | None
+    _tp_mesh: DeviceMesh | None
     _loss_mask: torch.Tensor | None
     _padding_token_id: int
 
@@ -283,9 +283,9 @@ class ContextParallelSharder:
         self,
         model: torch.nn.Module | None = None,
         device_mesh: DeviceMesh | None = None,
-        batch: dict[str, Any] | None = None,
+        batch: dict[str, Any] | None = None,  # noqa: ANN401
         *,
-        shard_batch: Callable[..., tuple[Callable, dict[str, Any], "ShardLayout | None"]] | None = None,
+        shard_batch: Callable[..., tuple[Callable, dict[str, Any], "ShardLayout | None"]] | None = None,  # noqa: ANN401
         local_token_global_indices: Callable[..., torch.Tensor] | None = None,
         shard_layout: "ShardLayout | None" = None,
         padding_token_id: int = 0,
@@ -368,7 +368,7 @@ class ContextParallelSharder:
         self._loss_mask = resolved._loss_mask
         self._padding_token_id = resolved._padding_token_id
 
-    def shard(self, batch: dict[str, Any]) -> tuple[Callable, dict[str, Any]]:
+    def shard(self, batch: dict[str, Any]) -> tuple[Callable, dict[str, Any]]:  # noqa: ANN401
         """Shard a batch and retain its layout for token-aligned tensors."""
         ctx, batch, self.shard_layout = self.shard_batch(
             self._cp_mesh,
@@ -561,7 +561,7 @@ def shard_batch_contiguous(
     padding_token_id: int = 0,
     pad_multiple: int = 1,
     extra_seq_keys: dict[str, int] | None = None,
-    extra_pad_values: dict[str, Any] | None = None,
+    extra_pad_values: dict[str, int] | None = None,
     shard_primary: bool = True,
 ):
     """Prepare and contiguously shard a batch for model-owned CP.

@@ -20,7 +20,7 @@ from typing import Any
 import torch
 
 
-def move_batch_to_device(batch: Mapping[str, Any], device: torch.device) -> dict[str, Any]:
+def move_batch_to_device(batch: Mapping[str, Any], device: torch.device) -> dict[str, Any]:  # noqa: ANN401
     """Transfer training/validation inputs without moving deferred attention IDs.
 
     Args:
@@ -36,7 +36,7 @@ def move_batch_to_device(batch: Mapping[str, Any], device: torch.device) -> dict
         tensors may alias the inputs when they already occupy the destination.
     """
 
-    def move(value: Any) -> Any:
+    def move(value: Any) -> Any:  # noqa: ANN401
         if isinstance(value, torch.Tensor):
             return value.to(device, non_blocking=True)
         if isinstance(value, Mapping):

@@ -210,7 +210,7 @@ def _validate_cached_dspark_manifest(
     seq_length: int,
     compute_dtype: torch.dtype,
     chat_template_sha256: str | None,
-    chat_template_kwargs: dict[str, Any] | None,
+    chat_template_kwargs: dict[str, Any] | None,  # noqa: ANN401
 ) -> None:
     """Validate that a DSpark offline cache matches the configured target/draft run.
 

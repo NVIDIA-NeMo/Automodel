@@ -332,7 +332,7 @@ class FlowMatchingPipeline:
         model_pred: torch.Tensor,
         target: torch.Tensor,
         sigma: torch.Tensor,
-        batch: Dict[str, Any] | None = None,
+        batch: Dict[str, Any] | None = None,  # noqa: ANN401
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """
         Compute flow matching loss with optional weighting.
@@ -381,13 +381,13 @@ class FlowMatchingPipeline:
     def step(
         self,
         model: nn.Module,
-        batch: Dict[str, Any],
+        batch: Dict[str, Any],  # noqa: ANN401
         device: torch.device = torch.device("cuda"),
         dtype: torch.dtype = torch.bfloat16,
         global_step: int = 0,
         collect_metrics: bool = True,
         check_loss: bool = True,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, Dict[str, Any]]:
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, Dict[str, float | str]]:
         """
         Execute a single training step with flow matching.
 
@@ -672,7 +672,7 @@ def create_adapter(adapter_type: str, **kwargs: Any) -> ModelAdapter:
 
 def create_pipeline(
     adapter_type: str,
-    adapter_kwargs: Dict[str, Any] | None = None,
+    adapter_kwargs: Dict[str, Any] | None = None,  # noqa: ANN401
     **pipeline_kwargs: Any,
 ) -> FlowMatchingPipeline:
     """

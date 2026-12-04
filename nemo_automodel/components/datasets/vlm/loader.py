@@ -65,7 +65,7 @@ class _VlmStatefulDataloader(StatefulDataLoader):
 
     _parent_dataset: Stateful | None = None
 
-    def _worker_states(self, dataset_state: Any) -> dict[str, Any]:
+    def _worker_states(self, dataset_state: Any) -> dict[str, Any]:  # noqa: ANN401
         """Give each worker an independently owned copy of common map-style state."""
         return {
             f"worker_{worker_id}": {
@@ -76,21 +76,21 @@ class _VlmStatefulDataloader(StatefulDataLoader):
             for worker_id in range(self.num_workers)
         }
 
-    def _restore_parent_dataset_state(self, dataset_state: Any) -> Stateful | None:
+    def _restore_parent_dataset_state(self, dataset_state: Any) -> Stateful | None:  # noqa: ANN401
         """Restore parent state only when it originated from synchronous loading."""
         if dataset_state is not None and isinstance(self.dataset, Stateful):
             self.dataset.load_state_dict(deepcopy(dataset_state))
             return self.dataset
         return None
 
-    def state_dict(self) -> dict[str, Any]:
+    def state_dict(self) -> dict[str, Any]:  # noqa: ANN401
         """Return native worker snapshots and any migrated synchronous parent state."""
         state = dict(super().state_dict())
         if self._parent_dataset is not None:
             state[_VLM_PARENT_DATASET_STATE] = deepcopy(self._parent_dataset.state_dict())
         return state
 
-    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:  # noqa: ANN401
         """Restore native worker state or migrate legacy map-style synchronous state.
 
         Worker-count changes require stateless map-style worker snapshots.

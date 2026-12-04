@@ -121,6 +121,10 @@ jobs:
         run: |
           source ./venv/bin/activate
           uv run --active python tools/lint_test_rendezvous.py
+      - name: Reject typing.Any
+        run: |
+          source ./venv/bin/activate
+          uv run --active python tools/lint_no_any.py
 
   import_linting:
     needs: [pre-flight]

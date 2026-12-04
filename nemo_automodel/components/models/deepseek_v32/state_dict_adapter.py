@@ -18,7 +18,6 @@ Extends DeepSeekV3StateDictAdapter with mappings for the new Indexer weights.
 """
 
 import re
-from typing import Any
 
 import torch
 
@@ -54,7 +53,7 @@ class DeepSeekV32StateDictAdapter(DeepSeekV3StateDictAdapter):
         """Get the full list of non-quantized keys including indexer keys."""
         return self._base_non_quantized_keys + self._indexer_non_quantized_keys
 
-    def _add_quantization_scale_inv_tensors(self, state_dict: dict[str, Any]) -> dict[str, Any]:
+    def _add_quantization_scale_inv_tensors(self, state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         """Add quantization scale tensors, handling indexer-specific keys."""
         weight_scale_inv_state_dict = {}
         for key, value in state_dict.items():
@@ -71,7 +70,7 @@ class DeepSeekV32StateDictAdapter(DeepSeekV3StateDictAdapter):
         state_dict.update(weight_scale_inv_state_dict)
         return state_dict
 
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: torch.Tensor, **kwargs) -> list[tuple[str, torch.Tensor]]:
         """Convert a single tensor from native format to HuggingFace format.
 
         Handles both standard V3 tensors and V3.2 indexer tensors, ensuring

@@ -121,7 +121,7 @@ class KimiK3ForConditionalGeneration(KimiK3ForCausalLM):
         kda_mode: str | None = None,
         *,
         logits_dtype: torch.dtype | None = None,
-        moe_overrides: dict[str, Any] | None = None,
+        moe_overrides: dict[str, Any] | None = None,  # noqa: ANN401
     ) -> None:
         top_config = config
         super().__init__(

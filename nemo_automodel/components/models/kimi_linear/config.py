@@ -57,7 +57,7 @@ class KimiLinear48BConfig(PretrainedConfig):
         bos_token_id: int = 1,
         eos_token_id: int = 2,
         rope_theta: float = 10000.0,
-        rope_scaling: dict[str, Any] | None = None,
+        rope_scaling: dict[str, Any] | None = None,  # noqa: ANN401
         tie_word_embeddings: bool = False,
         moe_intermediate_size: int | None = None,
         moe_renormalize: bool = True,
@@ -78,7 +78,7 @@ class KimiLinear48BConfig(PretrainedConfig):
         v_head_dim: int | None = None,
         mla_use_nope: bool | None = False,
         num_nextn_predict_layers: int = 0,
-        linear_attn_config: dict[str, Any] | None = None,
+        linear_attn_config: dict[str, Any] | None = None,  # noqa: ANN401
         kda_mode: str = "chunk",
         kda_unpad_inputs: bool = True,
         kda_use_fused_gate: bool = True,

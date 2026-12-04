@@ -153,26 +153,26 @@ def _has_hf_weight_file(path: Path) -> bool:
     )
 
 
-def _load_config(config_path: Path) -> dict[str, Any]:
+def _load_config(config_path: Path) -> dict[str, Any]:  # noqa: ANN401
     """Load a drafter ``config.json`` into a dict."""
     with config_path.open("r") as f:
         return json.load(f)
 
 
-def _is_dflash_config(config: dict[str, Any]) -> bool:
+def _is_dflash_config(config: dict[str, Any]) -> bool:  # noqa: ANN401
     """True when the draft config identifies a DFlash-family draft (DFlash / Domino / JetSpec)."""
     architectures = config.get("architectures") or []
     return any(arch in (_AUTOMODEL_DFLASH_ARCHITECTURE, _VLLM_DFLASH_ARCHITECTURE) for arch in architectures)
 
 
-def _resolve_method(cli_method: str | None, config: dict[str, Any]) -> str:
+def _resolve_method(cli_method: str | None, config: dict[str, Any]) -> str:  # noqa: ANN401
     """Resolve the vLLM speculative method: explicit ``--method``, else detect from the draft config."""
     if cli_method is not None:
         return cli_method
     return "dflash" if _is_dflash_config(config) else "eagle3"
 
 
-def _dflash_config_updates(config: dict[str, Any], *, dflash_causal: bool) -> dict[str, Any]:
+def _dflash_config_updates(config: dict[str, Any], *, dflash_causal: bool) -> dict[str, Any]:  # noqa: ANN401
     """Return the ``config.json`` key changes needed for vLLM to load a DFlash-family draft.
 
     Only the ``architectures`` rewrite (to vLLM's registered ``DFlashDraftModel``)
@@ -183,7 +183,7 @@ def _dflash_config_updates(config: dict[str, Any], *, dflash_causal: bool) -> di
     stamped it).
     """
     dflash_config = dict(config.get("dflash_config") or {})
-    updates: dict[str, Any] = {}
+    updates: dict[str, Any] = {}  # noqa: ANN401
     if config.get("architectures") != [_VLLM_DFLASH_ARCHITECTURE]:
         updates["architectures"] = [_VLLM_DFLASH_ARCHITECTURE]
     if dflash_causal and not dflash_config.get("causal"):
@@ -192,7 +192,7 @@ def _dflash_config_updates(config: dict[str, Any], *, dflash_causal: bool) -> di
     return updates
 
 
-def _vllm_config_updates(config: dict[str, Any], *, dflash_causal: bool = False) -> dict[str, Any]:
+def _vllm_config_updates(config: dict[str, Any], *, dflash_causal: bool = False) -> dict[str, Any]:  # noqa: ANN401
     """Return the ``config.json`` key changes needed for vLLM to load this draft.
 
     A DFlash-family draft gets the DFlash fixups (see ``_dflash_config_updates``).
@@ -212,7 +212,7 @@ def _vllm_config_updates(config: dict[str, Any], *, dflash_causal: bool = False)
     """
     if _is_dflash_config(config):
         return _dflash_config_updates(config, dflash_causal=dflash_causal)
-    updates: dict[str, Any] = {}
+    updates: dict[str, list[str] | int] = {}
     if config.get("architectures") != [_VLLM_DRAFT_ARCHITECTURE]:
         updates["architectures"] = [_VLLM_DRAFT_ARCHITECTURE]
     if config.get("parallel_drafting"):
@@ -230,7 +230,7 @@ def _vllm_config_updates(config: dict[str, Any], *, dflash_causal: bool = False)
     return updates
 
 
-def _rewrite_config_for_vllm(config_path: Path, config: dict[str, Any], *, dflash_causal: bool = False) -> None:
+def _rewrite_config_for_vllm(config_path: Path, config: dict[str, Any], *, dflash_causal: bool = False) -> None:  # noqa: ANN401
     """Patch ``config_path`` in place with the keys vLLM needs (see ``_vllm_config_updates``).
 
     Takes the already-parsed ``config`` so the caller's read is not repeated.
@@ -291,7 +291,7 @@ def _load_safetensors_io():
     return load_file, save_file
 
 
-def _export_is_fresh(draft_dir: Path, export_dir: Path, expected_config: dict[str, Any]) -> bool:
+def _export_is_fresh(draft_dir: Path, export_dir: Path, expected_config: dict[str, Any]) -> bool:  # noqa: ANN401
     """True when ``export_dir`` holds a complete export matching ``expected_config``.
 
     Mtime alone is not sufficient. The exported config also depends on the launch
@@ -317,7 +317,7 @@ def _export_is_fresh(draft_dir: Path, export_dir: Path, expected_config: dict[st
     return exported_config.stat().st_mtime_ns >= src_mtime
 
 
-def _export_for_vllm(draft_dir: Path, config: dict[str, Any], *, dflash_causal: bool = False) -> Path:
+def _export_for_vllm(draft_dir: Path, config: dict[str, Any], *, dflash_causal: bool = False) -> Path:  # noqa: ANN401
     """Materialize a vLLM-loadable copy of ``draft_dir`` in a ``vllm_export/`` subdir.
 
     The safetensors keys are remapped to strip the Automodel ``self.model``
@@ -396,7 +396,7 @@ def _find_draft_dir(draft_path: Path) -> Path | None:
 
 def resolve_draft_artifacts(
     draft: str, *, dry_run: bool = False, dflash_causal: bool = False
-) -> tuple[str, dict[str, Any]]:
+) -> tuple[str, dict[str, Any]]:  # noqa: ANN401
     """Resolve a user-supplied drafter path to the directory and config vLLM expects.
 
     Args:
@@ -456,7 +456,7 @@ def resolve_draft_artifacts(
     return str(draft_dir), config
 
 
-def _resolve_num_speculative_tokens(cli_value: int | None, config: dict[str, Any], method: str) -> int:
+def _resolve_num_speculative_tokens(cli_value: int | None, config: dict[str, Any], method: str) -> int:  # noqa: ANN401
     """Resolve K: CLI value, else ``block_size - 1`` (DFlash) / ``num_depths`` (EAGLE)."""
     if cli_value is not None:
         return cli_value
@@ -479,7 +479,7 @@ def _resolve_num_speculative_tokens(cli_value: int | None, config: dict[str, Any
     return int(num_depths)
 
 
-def _build_speculative_config(args: argparse.Namespace, draft_path: str, config: dict[str, Any]) -> dict[str, Any]:
+def _build_speculative_config(args: argparse.Namespace, draft_path: str, config: dict[str, Any]) -> dict[str, Any]:  # noqa: ANN401
     """Build the vLLM ``--speculative-config`` dict for a resolved draft.
 
     ``parallel_drafting`` is a SpeculativeConfig field that vLLM defaults to
@@ -489,7 +489,7 @@ def _build_speculative_config(args: argparse.Namespace, draft_path: str, config:
     ``dflash`` method itself.
     """
     method = _resolve_method(args.method, config)
-    speculative_config: dict[str, Any] = {
+    speculative_config: dict[str, str | int | bool] = {
         "method": method,
         "model": draft_path,
         "num_speculative_tokens": _resolve_num_speculative_tokens(args.num_speculative_tokens, config, method),

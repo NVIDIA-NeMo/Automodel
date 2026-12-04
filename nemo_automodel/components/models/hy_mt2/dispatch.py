@@ -21,10 +21,10 @@ auto-resolver in ``_transformers/model_init.py`` looks up the fingerprint here
 so all Hy-MT2-specific knowledge stays inside this module.
 """
 
-from typing import Any
+from transformers import PretrainedConfig
 
 
-def is_hy_mt2_config(config: Any) -> bool:
+def is_hy_mt2_config(config: PretrainedConfig) -> bool:
     """Return whether *config* describes Tencent's Hy-MT2-30B-A3B checkpoint."""
     return (
         getattr(config, "model_type", None) == "hy_v3"

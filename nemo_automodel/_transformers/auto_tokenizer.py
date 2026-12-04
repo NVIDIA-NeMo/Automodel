@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 else:
     # Keep importing NeMoAutoTokenizer lightweight while allowing runtime
     # annotation consumers such as typing.get_type_hints() to resolve the name.
-    PreTrainedTokenizerBase = Any
+    PreTrainedTokenizerBase = Any  # noqa: ANN401
 
 logger = logging.getLogger(__name__)
 

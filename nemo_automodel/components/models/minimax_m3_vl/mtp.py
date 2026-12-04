@@ -32,6 +32,7 @@ import torch.nn as nn
 
 from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module
 from nemo_automodel.components.models.common.mtp.mtp import roll_tensor
+from nemo_automodel.components.models.minimax_m3_vl.config import MiniMaxM3VLTextConfig
 from nemo_automodel.components.models.minimax_m3_vl.layers import Block, MiniMaxM3RMSNorm
 from nemo_automodel.components.moe.layers import MoEConfig
 
@@ -45,7 +46,7 @@ class MiniMaxM3MTPBlock(nn.Module):
     indexer automatically.
     """
 
-    def __init__(self, config: Any, moe_config: MoEConfig, backend: BackendConfig):
+    def __init__(self, config: MiniMaxM3VLTextConfig, moe_config: MoEConfig, backend: BackendConfig):
         super().__init__()
         gemma = getattr(config, "use_gemma_norm", False)
         self.enorm = MiniMaxM3RMSNorm(
@@ -87,7 +88,7 @@ class MiniMaxM3MTPBlock(nn.Module):
 class MiniMaxM3MTP(nn.Module):
     """Stack of MTP depths (M3 ships a single depth)."""
 
-    def __init__(self, config: Any, moe_config: MoEConfig, backend: BackendConfig, num_modules: int):
+    def __init__(self, config: MiniMaxM3VLTextConfig, moe_config: MoEConfig, backend: BackendConfig, num_modules: int):
         super().__init__()
         self.layers = nn.ModuleList([MiniMaxM3MTPBlock(config, moe_config, backend) for _ in range(num_modules)])
 

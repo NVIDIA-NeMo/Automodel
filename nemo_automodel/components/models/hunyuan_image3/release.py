@@ -25,6 +25,7 @@ import os
 from typing import Any
 
 import torch
+from transformers import PretrainedConfig
 
 from nemo_automodel.components.models.hunyuan_image3.flow_adapter import (
     PROMPT_IDS_KEY,
@@ -33,7 +34,7 @@ from nemo_automodel.components.models.hunyuan_image3.flow_adapter import (
 )
 
 
-def load_release_vae(model_dir: str, vae_config: dict[str, Any], device: str | torch.device) -> torch.nn.Module:
+def load_release_vae(model_dir: str, vae_config: dict[str, Any], device: str | torch.device) -> torch.nn.Module:  # noqa: ANN401
     """Build the release VAE (``AutoencoderKLConv3D``) and load the checkpoint's ``vae.*`` weights.
 
     Args:
@@ -74,14 +75,14 @@ class HunyuanImage3PromptTokenizer:
         sequence_template: ``sequence_template`` of the checkpoint's generation config.
     """
 
-    def __init__(self, wrapper: Any, image_processor: Any, image_base_size: int, sequence_template: str):
+    def __init__(self, wrapper: Any, image_processor: Any, image_base_size: int, sequence_template: str):  # noqa: ANN401
         self.wrapper = wrapper
         self.image_processor = image_processor
         self.image_base_size = image_base_size
         self.sequence_template = sequence_template
 
     @classmethod
-    def from_pretrained(cls, model_dir: str, config: Any) -> "HunyuanImage3PromptTokenizer":
+    def from_pretrained(cls, model_dir: str, config: PretrainedConfig) -> "HunyuanImage3PromptTokenizer":
         """Load the release tokenizer wrapper and image processor from ``model_dir``.
 
         Args:

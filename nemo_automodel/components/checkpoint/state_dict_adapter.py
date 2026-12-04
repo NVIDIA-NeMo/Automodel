@@ -15,7 +15,7 @@
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Optional
 
 import torch
 
@@ -102,7 +102,7 @@ class StateDictAdapter(ABC):
         return None
 
     @abstractmethod
-    def to_hf(self, state_dict: dict[str, Any], **kwargs) -> dict[str, Any]:
+    def to_hf(self, state_dict: dict[str, torch.Tensor], **kwargs) -> dict[str, torch.Tensor]:
         """Convert from native model state dict to HuggingFace format.
 
         Args:
@@ -116,10 +116,10 @@ class StateDictAdapter(ABC):
     @abstractmethod
     def from_hf(
         self,
-        hf_state_dict: dict[str, Any],
+        hf_state_dict: dict[str, torch.Tensor],
         device_mesh: Optional["DeviceMesh"] = None,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         """Obtain native model state dict from HuggingFace format.
 
         Args:
@@ -133,7 +133,7 @@ class StateDictAdapter(ABC):
         pass
 
     @abstractmethod
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: torch.Tensor, **kwargs) -> list[tuple[str, torch.Tensor]]:
         """Convert a single tensor from native format to HuggingFace format.
 
         Args:
@@ -147,7 +147,7 @@ class StateDictAdapter(ABC):
         """
         pass
 
-    def get_hf_state_dict_keys(self, state_dict: dict[str, Any]) -> list[str]:
+    def get_hf_state_dict_keys(self, state_dict: dict[str, torch.Tensor]) -> list[str]:
         """Return the Hugging Face keys produced by ``to_hf`` without converting real weights.
 
         Args:

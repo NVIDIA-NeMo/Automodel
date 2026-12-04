@@ -370,7 +370,7 @@ class Qwen3ContextAwareRerankerCollator(DataCollatorWithPadding):
             return text
         return self.tokenizer.decode(ids[:limit])
 
-    def __call__(self, features: list[dict[str, Any]]) -> "BatchEncoding":
+    def __call__(self, features: list[dict[str, Any]]) -> "BatchEncoding":  # noqa: ANN401
         """Tokenize flattened query-document rows into a padded batch.
 
         Args:

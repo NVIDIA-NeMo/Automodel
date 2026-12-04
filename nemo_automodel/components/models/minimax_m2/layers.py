@@ -16,6 +16,7 @@ from typing import Any
 
 import torch
 from torch import nn
+from transformers import PretrainedConfig
 
 from nemo_automodel.components.attention.utils import (
     initialize_attn_module_and_func,
@@ -34,7 +35,7 @@ from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 class MiniMaxM2Attention(nn.Module):
     """MiniMax-M2 attention with optional Q/K RMSNorm and partial RoPE."""
 
-    def __init__(self, config: Any, backend: BackendConfig):
+    def __init__(self, config: PretrainedConfig, backend: BackendConfig):
         super().__init__()
         self.backend = backend
 

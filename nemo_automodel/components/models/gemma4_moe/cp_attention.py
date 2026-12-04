@@ -53,19 +53,19 @@ class CPRingAttentionContext:
     query: torch.Tensor
     key: torch.Tensor
     value: torch.Tensor
-    cp_mesh: Any
-    cp_group: Any
+    cp_mesh: torch.distributed.device_mesh.DeviceMesh
+    cp_group: torch.distributed.ProcessGroup
     cp_size: int
     cp_rank: int
     seq_local: int
     seq_full: int
     seq_global_start: int
-    attn_mask: Any
+    attn_mask: torch.Tensor | None
     dropout_p: float
     is_causal: bool
-    scale: Any
+    scale: Any  # noqa: ANN401
     enable_gqa: bool
-    kwargs: dict[str, Any]
+    kwargs: dict[str, Any]  # noqa: ANN401
     metadata: dict[str, torch.Tensor | None]
     metadata_seq_dims: dict[str, int]
     use_vision_bidirectional: bool = False
@@ -151,7 +151,12 @@ def _flex_compile_settings():
 
 
 def _base_gemma4_cp_mask(
-    attention_module: torch.nn.Module, ctx: Any, q_idx, kv_idx, kv_global_start: int = 0, block_overlay=None
+    attention_module: torch.nn.Module,
+    ctx: CPRingAttentionContext,
+    q_idx,
+    kv_idx,
+    kv_global_start: int = 0,
+    block_overlay=None,
 ):
     q_global_idx = q_idx + ctx.seq_global_start
     kv_global_idx = kv_idx + kv_global_start
@@ -181,7 +186,7 @@ def _detach_metadata(metadata: dict[str, torch.Tensor | None]) -> dict[str, torc
 def _ring_exchange(
     tensors: list[tuple[torch.Tensor, torch.Tensor]],
     *,
-    cp_group: Any,
+    cp_group: torch.distributed.ProcessGroup,
     cp_rank: int,
     cp_size: int,
 ) -> None:
@@ -198,7 +203,7 @@ def _ring_exchange(
 def _direct_exchange(
     tensors: list[tuple[torch.Tensor, torch.Tensor]],
     *,
-    cp_group: Any,
+    cp_group: torch.distributed.ProcessGroup,
     cp_rank: int,
     send_cp_rank: int,
     recv_cp_rank: int,
@@ -226,7 +231,7 @@ def _route_kv_grads_to_owners(
     grad_key_by_owner: dict[int, torch.Tensor],
     grad_value_by_owner: dict[int, torch.Tensor],
     *,
-    cp_group: Any,
+    cp_group: torch.distributed.ProcessGroup,
     cp_rank: int,
     cp_size: int,
     n_prior: int | None = None,
@@ -280,7 +285,7 @@ def _merge_flex_chunk(
 
 def _run_gemma4_flex_chunk(
     attention_module: torch.nn.Module,
-    ctx: Any,
+    ctx: Any,  # noqa: ANN401
     *,
     key_chunk: torch.Tensor,
     value_chunk: torch.Tensor,
@@ -453,7 +458,7 @@ def _run_gemma4_flex_chunk(
         ) from flex_err
 
 
-def _ring_num_prior_chunks(ctx: Any) -> int:
+def _ring_num_prior_chunks(ctx: CPRingAttentionContext) -> int:
     """Number of *prior* KV chunks a rank must ring-collect (own chunk excluded).
 
     Global layers and vision-bidirectional layers take the full ``cp_size - 1`` rotation.
@@ -474,7 +479,9 @@ def _ring_num_prior_chunks(ctx: Any) -> int:
     return max(0, min(full, n_prior))
 
 
-def _collect_ring_kv_chunks(ctx: Any) -> list[tuple[int, torch.Tensor, torch.Tensor, dict[str, torch.Tensor | None]]]:
+def _collect_ring_kv_chunks(
+    ctx: CPRingAttentionContext,
+) -> list[tuple[int, torch.Tensor, torch.Tensor, dict[str, torch.Tensor | None]]]:
     current_key = ctx.key.contiguous()
     current_value = ctx.value.contiguous()
     current_metadata = {name: value.contiguous() if value is not None else None for name, value in ctx.metadata.items()}
@@ -506,7 +513,9 @@ def _collect_ring_kv_chunks(ctx: Any) -> list[tuple[int, torch.Tensor, torch.Ten
     return chunks
 
 
-def _run_gemma4_cp_ring_attention_forward(attention_module: torch.nn.Module, ctx: Any) -> torch.Tensor:
+def _run_gemma4_cp_ring_attention_forward(
+    attention_module: torch.nn.Module, ctx: CPRingAttentionContext
+) -> torch.Tensor:
     """Run Gemma4 local-query/ring-key CP attention forward with FlexAttention."""
     if ctx.dropout_p:
         raise NotImplementedError("Gemma4 FlexAttention ring CP does not support attention dropout.")
@@ -590,7 +599,7 @@ def _row_single_doc_full(row: list[int]) -> bool:
     return all(d == doc for d in row)
 
 
-def _build_packed_ring_segments(q_ids: torch.Tensor, k_ids: torch.Tensor) -> dict[str, Any] | None:
+def _build_packed_ring_segments(q_ids: torch.Tensor, k_ids: torch.Tensor) -> dict[str, Any] | None:  # noqa: ANN401
     """Per-document varlen segments shared between a query shard and one KV chunk.
 
     ``q_ids``/``k_ids`` are the ``[B, S]`` ``_packed_seq_ids`` (``0`` = pad, ``>0`` = doc id).
@@ -664,7 +673,7 @@ def _build_packed_ring_segments(q_ids: torch.Tensor, k_ids: torch.Tensor) -> dic
     }
 
 
-def _chunk_dense_eligible(seg: dict[str, Any], causal: bool) -> bool:
+def _chunk_dense_eligible(seg: dict[str, Any], causal: bool) -> bool:  # noqa: ANN401
     """Select this chunk's dense-kernel eligibility for its role in the ring.
 
     A local chunk runs causally (``causal=True``), a cross chunk non-causally; the two precomputed
@@ -694,7 +703,7 @@ def _ring_segment_set_generation(gen_tensor: torch.Tensor) -> None:
 
 def _cached_ring_segments(
     q_ids: torch.Tensor, k_ids: torch.Tensor, *, cp_rank: int, owner: int, cp_size: int
-) -> dict[str, Any] | None:
+) -> dict[str, Any] | None:  # noqa: ANN401
     """Per-step cache around :func:`_build_packed_ring_segments`.
 
     ``owner`` uniquely identifies the rotated k doc map within a step (each rank's
@@ -822,7 +831,7 @@ def _ffpa_varlen_forward_chunk(
     q_pack: torch.Tensor,
     k_pack: torch.Tensor,
     v_pack: torch.Tensor,
-    seg: dict[str, Any],
+    seg: dict[str, Any],  # noqa: ANN401
     *,
     scale: float,
     causal: bool,
@@ -840,7 +849,7 @@ def _ffpa_varlen_backward_chunk(
     v_pack: torch.Tensor,
     out_pack: torch.Tensor,
     lse_pack: torch.Tensor,
-    seg: dict[str, Any],
+    seg: dict[str, Any],  # noqa: ANN401
     *,
     scale: float,
     causal: bool,
@@ -864,7 +873,7 @@ def _ffpa_varlen_backward_chunk(
     )
 
 
-def _ring_use_ffpa_varlen(attention_module: torch.nn.Module, ctx: Any) -> bool:
+def _ring_use_ffpa_varlen(attention_module: torch.nn.Module, ctx: CPRingAttentionContext) -> bool:
     """Whether this ring attention call may use the FFPA *varlen* ring path.
 
     The decision gates collective p2p exchanges so it must be rank-uniform: it
@@ -900,7 +909,9 @@ def _ring_use_ffpa_varlen(attention_module: torch.nn.Module, ctx: Any) -> bool:
 
 
 def _run_gemma4_cp_ffpa_varlen_ring_forward(
-    ctx: Any, *, seg_sink: dict[int, Any] | None = None
+    ctx: CPRingAttentionContext,
+    *,
+    seg_sink: dict[int, Any] | None = None,  # noqa: ANN401
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Forward of the FFPA ring: rotate K/V, per-chunk dense-or-varlen FFPA, online-merge.
 
@@ -965,9 +976,11 @@ def _run_gemma4_cp_ffpa_varlen_ring_forward(
 
 class _Gemma4FFPAVarlenRingAttention(torch.autograd.Function):
     @staticmethod
-    def forward(autograd_ctx, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, ring_ctx: Any):
+    def forward(
+        autograd_ctx, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, ring_ctx: CPRingAttentionContext
+    ):
         runtime_ctx = replace(ring_ctx, query=query, key=key, value=value)
-        seg_by_owner: dict[int, Any] = {}
+        seg_by_owner: dict[int, Any] = {}  # noqa: ANN401
         out_final, lse_final = _run_gemma4_cp_ffpa_varlen_ring_forward(runtime_ctx, seg_sink=seg_by_owner)
         out = out_final.to(query.dtype)
         autograd_ctx.save_for_backward(query, key, value, out, lse_final)
@@ -1068,7 +1081,9 @@ class _Gemma4FFPAVarlenRingAttention(torch.autograd.Function):
 
 class _Gemma4FlexRingAttention(torch.autograd.Function):
     @staticmethod
-    def forward(autograd_ctx, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, ring_ctx: Any):
+    def forward(
+        autograd_ctx, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, ring_ctx: CPRingAttentionContext
+    ):
         runtime_ctx = replace(ring_ctx, query=query, key=key, value=value)
         out = _run_gemma4_cp_ring_attention_forward(ring_ctx.module, runtime_ctx)
         autograd_ctx.save_for_backward(query, key, value)
@@ -1161,7 +1176,9 @@ class _Gemma4LocalKernelRingAttention(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(autograd_ctx, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, ring_ctx: Any):
+    def forward(
+        autograd_ctx, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, ring_ctx: CPRingAttentionContext
+    ):
         from nemo_automodel.components.models.gemma4_moe.cp_local_ring import sliding_ring_compute_fa_fwd
 
         runtime_ctx = replace(ring_ctx, query=query, key=key, value=value)
@@ -1191,7 +1208,7 @@ class _Gemma4LocalKernelRingAttention(torch.autograd.Function):
         return grad_query, grad_key, grad_value, None
 
 
-def _run_gemma4_cp_ring_attention(attention_module: torch.nn.Module, ctx: Any) -> torch.Tensor:
+def _run_gemma4_cp_ring_attention(attention_module: torch.nn.Module, ctx: CPRingAttentionContext) -> torch.Tensor:
     """Run Gemma4 local-query/ring-key CP attention.
 
     Full-attention (global) head_dim=512 layers run their per-chunk attention

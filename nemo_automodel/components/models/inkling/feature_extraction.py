@@ -172,7 +172,7 @@ class InklingFeatureExtractor(SequenceFeatureExtractor):
         if isinstance(raw_speech, (np.ndarray, torch.Tensor)):
             if raw_speech.ndim > 2:
                 raise ValueError(f"A single audio array must have one or two dimensions, got {raw_speech.ndim}")
-            clips: list[Any] = [raw_speech]
+            clips: list[np.ndarray | torch.Tensor | list[float]] = [raw_speech]
         elif isinstance(raw_speech, (list, tuple)):
             if not raw_speech:
                 raise ValueError("Received an empty audio input")

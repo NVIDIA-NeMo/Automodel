@@ -111,14 +111,14 @@ _SHAREGPT_ROLE_MAP = {
 }
 
 
-def _json_load_if_str(value: Any) -> Any:
+def _json_load_if_str(value: Any) -> Any:  # noqa: ANN401
     """Parse ``value`` as JSON if it is a string, otherwise return as-is."""
     if isinstance(value, str):
         return json.loads(value)
     return value
 
 
-def _reasoning_content(turn: Dict[str, Any]) -> str | None:
+def _reasoning_content(turn: Dict[str, Any]) -> str | None:  # noqa: ANN401
     """Return a turn's reasoning/thinking trace as a string, or ``None`` if absent.
 
     Shared by every conversion path so the ``reasoning_content`` field is read
@@ -130,9 +130,9 @@ def _reasoning_content(turn: Dict[str, Any]) -> str | None:
     return reasoning if isinstance(reasoning, str) else str(reasoning)
 
 
-def _sharegpt_to_chatml(conversations: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _sharegpt_to_chatml(conversations: List[Dict[str, Any]]) -> List[Dict[str, Any]]:  # noqa: ANN401
     """Convert ShareGPT ``{from, value}`` turns to chatml ``{role, content}``."""
-    out: List[Dict[str, Any]] = []
+    out: List[Dict[str, Any]] = []  # noqa: ANN401
     for turn in conversations:
         src_role = turn.get("from")
         if src_role not in _SHAREGPT_ROLE_MAP:
@@ -147,7 +147,7 @@ def _sharegpt_to_chatml(conversations: List[Dict[str, Any]]) -> List[Dict[str, A
     return out
 
 
-def _has_assistant_message(example: Dict[str, Any]) -> bool:
+def _has_assistant_message(example: Dict[str, Any]) -> bool:  # noqa: ANN401
     """Return whether an example contains at least one assistant message or tool call."""
     messages = example.get("messages")
     if isinstance(messages, list):
@@ -162,7 +162,7 @@ def _has_assistant_message(example: Dict[str, Any]) -> bool:
     return False
 
 
-def _trim_after_last_assistant(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _trim_after_last_assistant(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:  # noqa: ANN401
     """Remove an incomplete trailing exchange after the final assistant message or tool call."""
     last_assistant = max(
         (idx for idx, message in enumerate(messages) if message.get("role") in _ASSISTANT_ROLES),
@@ -172,10 +172,10 @@ def _trim_after_last_assistant(messages: List[Dict[str, Any]]) -> List[Dict[str,
 
 
 def _convert_messages(
-    messages: List[Dict[str, Any]],
+    messages: List[Dict[str, Any]],  # noqa: ANN401
     example_id: Union[int, str] | None = None,
     drop_history_reasoning_content: bool = False,
-) -> List[Dict[str, Any]]:
+) -> List[Dict[str, Any]]:  # noqa: ANN401
     """Convert chatml-style agent messages to OpenAI chat-completions format.
 
     Native OpenAI assistant ``tool_calls`` and tool ``tool_call_id`` fields
@@ -199,7 +199,7 @@ def _convert_messages(
     Returns:
         A list of OpenAI-format messages suitable for ``apply_chat_template``.
     """
-    out: List[Dict[str, Any]] = []
+    out: List[Dict[str, Any]] = []  # noqa: ANN401
     pending_call_ids: List[str] = []
     call_counter = 0
     id_prefix = f"call_{example_id}" if example_id is not None else "call"
@@ -211,7 +211,7 @@ def _convert_messages(
             raise ValueError(f"Unsupported role in agent messages: {role!r}")
 
         if role == "tool_call":
-            tool_calls: List[Dict[str, Any]] = []
+            tool_calls: List[Dict[str, str | Dict[str, str]]] = []
             pending_call_ids = []
             while i < len(messages) and messages[i].get("role") == "tool_call":
                 call = _json_load_if_str(messages[i].get("content") or "{}")
@@ -266,7 +266,7 @@ def _convert_messages(
             content = messages[i].get("content", "")
             if not isinstance(content, str):
                 content = "" if content is None else str(content)
-            msg: Dict[str, Any] = {"role": role, "content": content}
+            msg: Dict[str, str | List[Dict[str, str | Dict[str, str]]]] = {"role": role, "content": content}
             # Preserve an assistant turn's reasoning/thinking trace so it
             # survives into the rendered chat (chat templates that reference
             # ``reasoning_content`` will emit it; otherwise it is dropped with
@@ -280,7 +280,7 @@ def _convert_messages(
                 if raw_tool_calls is not None:
                     if not isinstance(raw_tool_calls, list):
                         raise ValueError(f"assistant `tool_calls` must be a list: {raw_tool_calls!r}")
-                    tool_calls: List[Dict[str, Any]] = []
+                    tool_calls: List[Dict[str, str | Dict[str, str]]] = []
                     pending_call_ids = []
                     for call in raw_tool_calls:
                         if not isinstance(call, dict):
@@ -324,8 +324,8 @@ def _convert_messages(
 
 def _chat_fits_sequence_length(
     tokenizer,
-    messages: List[Dict[str, Any]],
-    tools: List[Dict[str, Any]] | None,
+    messages: List[Dict[str, Any]],  # noqa: ANN401
+    tools: List[Dict[str, Any]] | None,  # noqa: ANN401
     seq_length: int,
 ) -> bool:
     """Check a rendered length without materializing tokens beyond the budget."""
@@ -343,10 +343,10 @@ def _chat_fits_sequence_length(
 
 def _truncate_messages_to_fit(
     tokenizer,
-    messages: List[Dict[str, Any]],
-    tools: List[Dict[str, Any]] | None,
+    messages: List[Dict[str, Any]],  # noqa: ANN401
+    tools: List[Dict[str, Any]] | None,  # noqa: ANN401
     seq_length: int,
-) -> List[Dict[str, Any]]:
+) -> List[Dict[str, Any]]:  # noqa: ANN401
     """Drop the oldest conversation exchanges until the dialogue fits ``seq_length``.
 
     Unlike token-level ``truncation`` (which clips from the tokenizer's
@@ -397,7 +397,7 @@ def _truncate_messages_to_fit(
 
 
 def _format_example(
-    example: Dict[str, Any],
+    example: Dict[str, Any],  # noqa: ANN401
     tokenizer,
     eos_token_id: int,
     pad_token_id: int,
@@ -440,7 +440,7 @@ def _format_example(
 
 
 def _format_example_impl(
-    example: Dict[str, Any],
+    example: Dict[str, Any],  # noqa: ANN401
     tokenizer,
     eos_token_id: int,
     pad_token_id: int,
@@ -521,8 +521,8 @@ def _format_example_impl(
 
 
 def _extract_eval_samples_from_example(
-    example: Dict[str, Any],
-) -> List[Dict[str, Any]]:
+    example: Dict[str, Any],  # noqa: ANN401
+) -> List[Dict[str, Any]]:  # noqa: ANN401
     """Extract one eval sample per assistant tool-call position.
 
     For each assistant turn in ``example`` that issues tool_calls, emit
@@ -567,14 +567,14 @@ def _extract_eval_samples_from_example(
     example_id = example.get("id")
     formatted = _convert_messages(raw_messages, example_id=example_id)
 
-    samples: List[Dict[str, Any]] = []
+    samples: List[Dict[str, Any]] = []  # noqa: ANN401
     turn_index = 0
     for idx, msg in enumerate(formatted):
         tool_calls = msg.get("tool_calls") if msg.get("role") == "assistant" else None
         if not tool_calls:
             continue
 
-        gt_tool_calls: List[Dict[str, Any]] = []
+        gt_tool_calls: List[Dict[str, Any]] = []  # noqa: ANN401
         for call in tool_calls:
             fn = call.get("function") or {}
             args_raw = fn.get("arguments", "")
@@ -616,7 +616,7 @@ def make_agent_chat_eval_samples(
     revision: str | None = None,
     limit_dataset_samples: int | None = None,
     max_eval_samples: int | None = None,
-) -> List[Dict[str, Any]]:
+) -> List[Dict[str, Any]]:  # noqa: ANN401
     """Build a flat list of tool-call eval samples from an agent SFT dataset.
 
     Each dialogue is expanded into one sample per assistant tool-call
@@ -661,7 +661,7 @@ def make_agent_chat_eval_samples(
             assert isinstance(limit_dataset_samples, int), "Expected limit_dataset_samples to be an int"
             dataset = dataset.select(range(min(limit_dataset_samples, len(dataset))))
 
-    samples: List[Dict[str, Any]] = []
+    samples: List[Dict[str, Any]] = []  # noqa: ANN401
     for example in dataset:
         samples.extend(_extract_eval_samples_from_example(example))
         if max_eval_samples is not None and len(samples) >= max_eval_samples:
@@ -801,7 +801,7 @@ def make_agent_chat_dataset(
 
     if filter_overlong:
 
-        def fits_sequence_length(example: Dict[str, Any]) -> bool:
+        def fits_sequence_length(example: Dict[str, Any]) -> bool:  # noqa: ANN401
             tokenized = _format_example(
                 example,
                 tokenizer,

@@ -19,7 +19,6 @@ import logging
 import os
 import re
 from functools import cached_property
-from typing import Any
 
 import torch
 from huggingface_hub import ResolvedRevision, try_to_load_from_cache
@@ -31,6 +30,7 @@ from nemo_automodel.components.models.deepseek_v3.state_dict_adapter import (
     create_scale_inv_for_weight,
     dequantize_from_fp8,
 )
+from nemo_automodel.components.models.mimo_v2_flash.config import MiMoV2FlashConfig
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.state_dict_mixin import MoESplitExpertsStateDictMixin
 
@@ -143,13 +143,13 @@ def _read_index_tp_size(model_path: str | None, revision: str | None = None) -> 
     return tp_size
 
 
-def _resolve_checkpoint_tp_size(config: Any, revision: str | None = None) -> int:
+def _resolve_checkpoint_tp_size(config: MiMoV2FlashConfig, revision: str | None = None) -> int:
     """Return the fused-QKV checkpoint TP degree from the index of the checkpoint ``config`` was loaded from."""
     model_path = getattr(config, "_name_or_path", None) or getattr(config, "name_or_path", None)
     return _read_index_tp_size(model_path, revision.resolved if isinstance(revision, ResolvedRevision) else revision)
 
 
-def _fused_qkv_sizes(config: Any, layer_idx: int, checkpoint_tp_size: int) -> tuple[int, int, int]:
+def _fused_qkv_sizes(config: MiMoV2FlashConfig, layer_idx: int, checkpoint_tp_size: int) -> tuple[int, int, int]:
     """Return per-checkpoint-shard Q, K, and V row counts for one layer."""
     is_swa = bool(config.hybrid_layer_pattern[layer_idx])
     if is_swa:
@@ -178,7 +178,7 @@ def _split_fused_qkv(
     weight: torch.Tensor,
     scale_inv: torch.Tensor | None,
     *,
-    config: Any,
+    config: MiMoV2FlashConfig,
     layer_idx: int,
     checkpoint_tp_size: int,
     dtype: torch.dtype,
@@ -256,7 +256,7 @@ class MiMoV2FlashStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapte
 
     def __init__(
         self,
-        config: Any,
+        config: MiMoV2FlashConfig,
         moe_config: MoEConfig,
         backend: BackendConfig,
         dtype: torch.dtype = torch.bfloat16,
@@ -276,7 +276,7 @@ class MiMoV2FlashStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapte
         self.internal_to_hf_map = {internal: hf for hf, internal in self.hf_to_internal_map.items()}
 
     @staticmethod
-    def _apply_key_mapping(state_dict: dict[str, Any], mapping: dict[str, str]) -> dict[str, Any]:
+    def _apply_key_mapping(state_dict: dict[str, torch.Tensor], mapping: dict[str, str]) -> dict[str, torch.Tensor]:
         """Rename matching state-dict leaves in place without touching prefixes."""
         for key in list(state_dict):
             for pattern, replacement in mapping.items():
@@ -308,10 +308,10 @@ class MiMoV2FlashStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapte
 
     def from_hf(
         self,
-        hf_state_dict: dict[str, Any],
+        hf_state_dict: dict[str, torch.Tensor],
         device_mesh: DeviceMesh | None = None,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         del kwargs
         for key in hf_state_dict.keys():
             if ".mlp.experts." in key and key.endswith(".weight"):
@@ -323,7 +323,7 @@ class MiMoV2FlashStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapte
         hf_state_dict = self._apply_key_mapping(hf_state_dict, self.hf_to_internal_map)
         return self._from_hf_w_merged_experts(hf_state_dict, device_mesh)
 
-    def _convert_fused_qkv(self, state_dict: dict[str, Any]) -> dict[str, Any]:
+    def _convert_fused_qkv(self, state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         """Replace checkpoint fused QKV tensors with native split projections.
 
         Args:
@@ -374,7 +374,7 @@ class MiMoV2FlashStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapte
             del self._fused_qkv_load_views
         return state_dict
 
-    def _dequantize_mxfp4_experts(self, state_dict: dict[str, Any]) -> dict[str, Any]:
+    def _dequantize_mxfp4_experts(self, state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         """Expand packed expert weights into the native floating-point layout.
 
         Args:
@@ -427,11 +427,11 @@ class MiMoV2FlashStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapte
 
     def to_hf(
         self,
-        state_dict: dict[str, Any],
+        state_dict: dict[str, torch.Tensor],
         exclude_key_regex: str | None = None,
         quantization: bool = False,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         """Convert native tensors to MiMo checkpoint keys and load destinations."""
         load_mode = quantization and kwargs.get("for_checkpoint_load", False)
         if quantization and self._uses_fused_qkv_checkpoint and not load_mode:
@@ -444,7 +444,7 @@ class MiMoV2FlashStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapte
                 tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
             ] = {}
 
-        hf_state_dict: dict[str, Any] = {}
+        hf_state_dict: dict[str, torch.Tensor] = {}
         if load_mode and self._uses_fused_qkv_checkpoint:
             for fqn, query in state_dict.items():
                 match = _SPLIT_Q_WEIGHT.match(fqn)
@@ -561,7 +561,7 @@ class MiMoV2FlashStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapte
             f"{weight_key}_scale_inv": torch.empty((scale_rows, scale_columns), dtype=torch.float32, device=device),
         }
 
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: torch.Tensor, **kwargs) -> list[tuple[str, torch.Tensor]]:
         exclude_key_regex = kwargs.get("exclude_key_regex", None)
 
         split_kwargs = kwargs
@@ -576,7 +576,7 @@ class MiMoV2FlashStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapte
             result = [(key, value) for key, value in result if not re.match(exclude_key_regex, key)]
 
         if load_mode and self._uses_fused_qkv_checkpoint:
-            packed_result: list[tuple[str, Any]] = []
+            packed_result: list[tuple[str, torch.Tensor]] = []
             for key, value in result:
                 if re.search(r"\.mlp\.experts\.\d+\.(?:gate|up|down)_proj\.weight$", key):
                     load_views = getattr(self, "_mxfp4_load_views", None)
@@ -652,7 +652,7 @@ class MiMoV2FlashStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapte
                 scale_inv = torch.cat([scale_inv, pad], dim=0)
         return scale_inv
 
-    def _dequantize(self, state_dict: dict[str, Any]) -> dict[str, Any]:
+    def _dequantize(self, state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         scale_inv_keys = []
         dequantized_count = 0
         for key in list(state_dict.keys()):

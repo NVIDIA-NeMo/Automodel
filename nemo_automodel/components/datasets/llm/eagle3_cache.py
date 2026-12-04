@@ -84,7 +84,7 @@ _CACHE_NAME = "EAGLE-3"
 # Manifest fields added after the first release, with the value a producer that
 # predates them effectively used. ``read_manifest`` fills them in so a cache
 # written before a field existed compares and trains as if it recorded it.
-MANIFEST_DEFAULTS: dict[str, Any] = {"mask_reasoning_content": False, "mask_generation_prompt": False}
+MANIFEST_DEFAULTS: dict[str, bool] = {"mask_reasoning_content": False, "mask_generation_prompt": False}
 
 # Fields the trainer's precomputed-distribution path consumes (what each
 # ``CachedEagle3Dataset`` item yields). ``target_probs`` is the full draft-vocab
@@ -134,12 +134,12 @@ def reconstruct_target_probs(values: torch.Tensor, indices: torch.Tensor, draft_
     return full.scatter_(-1, indices.to(torch.long), values)
 
 
-def write_manifest(cache_dir: str, manifest: dict[str, Any]) -> str:
+def write_manifest(cache_dir: str, manifest: dict[str, Any]) -> str:  # noqa: ANN401
     """Persist the cache manifest atomically (``.tmp`` + ``os.replace``)."""
     return _write_manifest(cache_dir, manifest, _FORMAT_VERSION)
 
 
-def read_manifest(cache_dir: str) -> dict[str, Any]:
+def read_manifest(cache_dir: str) -> dict[str, Any]:  # noqa: ANN401
     """Load the cache manifest, raising if it is missing or the wrong format version.
 
     Fields added after the first release (``MANIFEST_DEFAULTS``) are filled in
@@ -184,7 +184,7 @@ def _validate_safetensors_header(path: str, expected: dict[str, tuple[list[int],
         raise ValueError(f"Invalid EAGLE-3 cache file {path}: {exc}") from exc
 
 
-def validate_eagle3_shard(cache_dir: str, *, shard_index: int, manifest: dict[str, Any]) -> None:
+def validate_eagle3_shard(cache_dir: str, *, shard_index: int, manifest: dict[str, Any]) -> None:  # noqa: ANN401
     """Check the stored shapes and dtypes for one manifest-declared shard.
 
     Args:

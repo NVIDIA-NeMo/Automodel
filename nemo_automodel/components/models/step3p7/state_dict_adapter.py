@@ -23,10 +23,11 @@ from torch.distributed.device_mesh import DeviceMesh
 from nemo_automodel.components.checkpoint.state_dict_adapter import StateDictAdapter
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.step3p5.state_dict_adapter import Step3p5StateDictAdapter
+from nemo_automodel.components.models.step3p7.configuration_step3p7 import Step3p7Config
 from nemo_automodel.components.moe.config import MoEConfig
 
 
-def _mtp_layer_range(config: Any) -> tuple[int, int]:
+def _mtp_layer_range(config: Step3p7Config) -> tuple[int, int]:
     text_config = getattr(config, "text_config", config)
     start = int(getattr(text_config, "mtp_base_layer_idx", getattr(text_config, "num_hidden_layers", 0)) or 0)
     depth = int(getattr(text_config, "num_nextn_predict_layers", 0) or 0)
@@ -46,7 +47,7 @@ class Step3p7StateDictAdapter(StateDictAdapter):
 
     def __init__(
         self,
-        config: Any,
+        config: Step3p7Config,
         moe_config: MoEConfig,
         backend: BackendConfig,
         dtype: torch.dtype = torch.bfloat16,
@@ -127,12 +128,12 @@ class Step3p7StateDictAdapter(StateDictAdapter):
 
     def from_hf(
         self,
-        hf_state_dict: dict[str, Any],
+        hf_state_dict: dict[str, torch.Tensor],
         device_mesh: DeviceMesh | None = None,
         **kwargs: Any,
-    ) -> dict[str, Any]:
-        text_hf: dict[str, Any] = {}
-        native: dict[str, Any] = {}
+    ) -> dict[str, torch.Tensor]:
+        text_hf: dict[str, torch.Tensor] = {}
+        native: dict[str, torch.Tensor] = {}
 
         for key, value in hf_state_dict.items():
             mtp_key = self._map_mtp_from_hf(key)
@@ -156,12 +157,12 @@ class Step3p7StateDictAdapter(StateDictAdapter):
 
     def to_hf(
         self,
-        state_dict: dict[str, Any],
+        state_dict: dict[str, torch.Tensor],
         exclude_key_regex: str | None = None,
         quantization: bool = False,
         **kwargs: Any,
-    ) -> dict[str, Any]:
-        hf_state_dict: dict[str, Any] = {}
+    ) -> dict[str, torch.Tensor]:
+        hf_state_dict: dict[str, torch.Tensor] = {}
         for key, tensor in state_dict.items():
             for hf_key, hf_tensor in self.convert_single_tensor_to_hf(
                 key,
@@ -176,9 +177,9 @@ class Step3p7StateDictAdapter(StateDictAdapter):
     def convert_single_tensor_to_hf(
         self,
         fqn: str,
-        tensor: Any,
+        tensor: torch.Tensor,
         **kwargs: Any,
-    ) -> list[tuple[str, Any]]:
+    ) -> list[tuple[str, torch.Tensor]]:
         exclude_key_regex = kwargs.get("exclude_key_regex")
         mtp_key = self._map_mtp_to_hf(fqn)
         if mtp_key is not None:

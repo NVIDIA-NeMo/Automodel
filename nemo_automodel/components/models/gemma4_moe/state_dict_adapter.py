@@ -65,7 +65,7 @@ class Gemma4MoEStateDictAdapter(StateDictAdapter):
 
     def __init__(
         self,
-        config: Any,
+        config: Any,  # noqa: ANN401
         moe_config: MoEConfig,
         backend: BackendConfig,
         dtype: torch.dtype = torch.float32,
@@ -82,10 +82,10 @@ class Gemma4MoEStateDictAdapter(StateDictAdapter):
     # ------------------------------------------------------------------
     def from_hf(
         self,
-        hf_state_dict: dict[str, Any],
+        hf_state_dict: dict[str, torch.Tensor],
         device_mesh: DeviceMesh | None = None,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         """Convert Hugging Face Gemma4 weights into native model layout.
 
         Args:
@@ -122,7 +122,7 @@ class Gemma4MoEStateDictAdapter(StateDictAdapter):
 
         # Collect MoE expert tensors per layer for combined processing
         expert_buffers: dict[str, dict[str, torch.Tensor]] = defaultdict(dict)
-        state_dict: dict[str, Any] = {}
+        state_dict: dict[str, torch.Tensor] = {}
 
         for key, value in hf_state_dict.items():
             # --- Router keys: router.{proj.weight,scale} -> moe.gate.{proj.weight,scale} ---
@@ -240,11 +240,11 @@ class Gemma4MoEStateDictAdapter(StateDictAdapter):
     # ------------------------------------------------------------------
     def to_hf(
         self,
-        state_dict: dict[str, Any],
+        state_dict: dict[str, Any],  # noqa: ANN401
         exclude_key_regex: str | None = None,
         quantization: bool = False,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         """Convert native Gemma4 weights to Hugging Face keys and layouts.
 
         Args:
@@ -289,7 +289,7 @@ class Gemma4MoEStateDictAdapter(StateDictAdapter):
         )
         self._loading_into_model_weights = load_into_model_storage
 
-        hf_state_dict: dict[str, Any] = {}
+        hf_state_dict: dict[str, torch.Tensor] = {}
 
         for fqn, tensor in state_dict.items():
             # --- Router keys ---
@@ -351,7 +351,7 @@ class Gemma4MoEStateDictAdapter(StateDictAdapter):
         return hf_state_dict
 
     @staticmethod
-    def _supports_ep_load_destination(tensor: Any, n_experts: int) -> bool:
+    def _supports_ep_load_destination(tensor: Any, n_experts: int) -> bool:  # noqa: ANN401
         """Return whether a grouped expert DTensor can receive its HF checkpoint slice in place.
 
         Args:
@@ -437,7 +437,7 @@ class Gemma4MoEStateDictAdapter(StateDictAdapter):
         del local_weights, expert_ids
         return global_tensor
 
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: torch.Tensor, **kwargs) -> list[tuple[str, torch.Tensor]]:
         """Convert a single native tensor back to HF format.
 
         Handles per-tensor conversion for weight streaming (IPC refit) required in RL training:

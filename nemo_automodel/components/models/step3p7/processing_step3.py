@@ -14,7 +14,7 @@
 
 from itertools import product
 from math import ceil
-from typing import Any, Literal, TypedDict, Union
+from typing import Literal, TypedDict, Union
 
 import numpy as np
 import torch
@@ -404,7 +404,7 @@ class Step3VLProcessor(ProcessorMixin):
             text = [text]
         images_per_text = self._normalize_batched_images(images, len(text))
 
-        text_replacement_offsets: list[list[dict[str, Any]]] = [[] for _ in text]
+        text_replacement_offsets: list[list[dict[str, str | tuple[int, int]]]] = [[] for _ in text]
         if not any(images_per_text):
             image_inputs = {}
             text_inputs = self.tokenizer(text, **tokenizer_kwargs)

@@ -563,7 +563,7 @@ class LlamaNemotronVLModel(PreTrainedModel):
         """Return the language model used as the retrieval text tower."""
         return self.language_model
 
-    def _embed_batch(self, inputs: Dict[str, Any], pool_type: str | None = None):
+    def _embed_batch(self, inputs: Dict[str, Any], pool_type: str | None = None):  # noqa: ANN401
         """
         Encodes the inputs into a tensor of embeddings.
         Args:
@@ -594,7 +594,7 @@ class LlamaNemotronVLModel(PreTrainedModel):
         queries_embeddings = self._embed_batch(inputs=queries_dict, **kwargs)
         return queries_embeddings
 
-    def encode_documents(self, images: List[Any] | None = None, texts: List[str] | None = None, **kwargs):
+    def encode_documents(self, images: List[Any] | None = None, texts: List[str] | None = None, **kwargs):  # noqa: ANN401
         """
         Encodes the input document images and texts into a tensor of embeddings.
         Args:

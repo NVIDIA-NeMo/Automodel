@@ -116,7 +116,7 @@ def make_cv17_dataset(
     return dataset.with_transform(_format)
 
 
-def _decode_audio_cell_to_mono_float32(audio_cell: dict[str, Any], target_sampling_rate: int) -> tuple[np.ndarray, int]:
+def _decode_audio_cell_to_mono_float32(audio_cell: dict[str, Any], target_sampling_rate: int) -> tuple[np.ndarray, int]:  # noqa: ANN401
     """Decode a HuggingFace ``Audio(decode=False)`` cell to a 1-D float32 waveform.
 
     Avoids ``torchcodec`` by using ``soundfile`` for both byte and path branches,
@@ -168,7 +168,7 @@ def _build_asr_conversation(
     user_prompt: str | None,
     has_system: bool,
     has_user_text: bool,
-) -> list[dict[str, Any]]:
+) -> list[dict[str, Any]]:  # noqa: ANN401
     """Assemble the Qwen-Omni ASR chat-template conversation for one sample."""
     conversation = []
     if has_system:

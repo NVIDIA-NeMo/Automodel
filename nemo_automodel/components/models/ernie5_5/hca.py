@@ -210,7 +210,7 @@ class Ernie5_5HCAAttention(DeepseekV4Attention):
         attention_mask: torch.Tensor | None,
         start_pos: int,
         position_ids: torch.Tensor | None,
-        extra: dict[str, Any],
+        extra: dict[str, Any],  # noqa: ANN401
     ) -> torch.Tensor:
         """Reject every input outside the single-document eager path.
 

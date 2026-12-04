@@ -26,8 +26,6 @@ The pipeline's convention already matches the release: ``x_t = (1 - sigma) x_0 +
 
 from __future__ import annotations
 
-from typing import Any
-
 import torch
 import torch.nn as nn
 
@@ -52,7 +50,7 @@ class HunyuanImage3Adapter(ModelAdapter):
         self.image_token_id = image_token_id
         self.pad_token_id = pad_token_id
 
-    def prepare_inputs(self, context: FlowMatchingContext) -> dict[str, Any]:
+    def prepare_inputs(self, context: FlowMatchingContext) -> dict[str, torch.Tensor]:
         """Assemble model inputs.
 
         Args:
@@ -94,7 +92,7 @@ class HunyuanImage3Adapter(ModelAdapter):
             "valid_lengths": valid_lengths.to(device, non_blocking=True),
         }
 
-    def forward(self, model: nn.Module, inputs: dict[str, Any]) -> torch.Tensor:
+    def forward(self, model: nn.Module, inputs: dict[str, torch.Tensor]) -> torch.Tensor:
         """Run the model on ``prepare_inputs`` output.
 
         Returns:

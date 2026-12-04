@@ -44,6 +44,7 @@ from nemo_automodel.components.attention.utils import (
 )
 from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module
 from nemo_automodel.components.models.gpt_oss.rope_utils import apply_rotary_emb_qk
+from nemo_automodel.components.models.minimax_m3_vl.config import MiniMaxM3VLTextConfig
 from nemo_automodel.components.models.minimax_m3_vl.msa import MSAMicrobatch, require_msa_support, sparse_attention
 from nemo_automodel.components.models.minimax_m3_vl.recompute import sparse_route_replay
 from nemo_automodel.components.moe.layers import MoE, MoEConfig
@@ -131,7 +132,7 @@ def swiglu_oai(gate: torch.Tensor, up: torch.Tensor, alpha: float, limit: float)
 class MiniMaxM3MLP(nn.Module):
     """Dense / shared-expert MLP with SwiGLU-OAI activation (separate gate/up/down)."""
 
-    def __init__(self, config: Any, intermediate_size: int, backend: BackendConfig):
+    def __init__(self, config: MiniMaxM3VLTextConfig, intermediate_size: int, backend: BackendConfig):
         super().__init__()
         self.alpha = float(getattr(config, "swiglu_alpha", 1.702))
         self.limit = float(getattr(config, "swiglu_limit", 7.0))
@@ -376,7 +377,7 @@ class MiniMaxM3Indexer(nn.Module):
     attends to.
     """
 
-    def __init__(self, config: Any, sparse_cfg: dict, backend: BackendConfig):
+    def __init__(self, config: MiniMaxM3VLTextConfig, sparse_cfg: dict, backend: BackendConfig):
         super().__init__()
         self.backend = backend
         self.num_index_heads = sparse_cfg["sparse_num_index_heads"]
@@ -426,7 +427,12 @@ class MiniMaxM3Indexer(nn.Module):
         )
 
     def forward(
-        self, x: torch.Tensor, *, freqs_cis: torch.Tensor, num_q_heads: int, **attn_kwargs: Any
+        self,
+        x: torch.Tensor,
+        *,
+        freqs_cis: torch.Tensor,
+        num_q_heads: int,
+        **attn_kwargs: Any,
     ) -> torch.Tensor:
         """Map x[batch, sequence, hidden] and freqs_cis[batch, sequence, rotary] to a bool keep-mask
         [batch, num_q_heads, sequence, sequence]."""
@@ -465,7 +471,7 @@ class MiniMaxM3Attention(nn.Module):
 
     def __init__(
         self,
-        config: Any,
+        config: Any,  # noqa: ANN401
         backend: BackendConfig,
         *,
         is_sparse_attention_layer: bool = False,
@@ -519,7 +525,7 @@ class MiniMaxM3Attention(nn.Module):
 
         self.attn_module, self.attn_func = self._initialize_attention()
 
-    def _initialize_attention(self) -> tuple[nn.Module | None, Any]:
+    def _initialize_attention(self) -> tuple[nn.Module | None, Any]:  # noqa: ANN401
         """Return the ``(attn_module, attn_func)`` of ``backend.attn``; a layer with its own kernels overrides this."""
         return initialize_attn_module_and_func(
             attn_impl=self.backend.attn,
@@ -624,7 +630,7 @@ class MiniMaxM3MSAAttention(MiniMaxM3Attention):
     arguments once per microbatch in ``MSAMicrobatch.build``.
     """
 
-    def __init__(self, config: Any, backend: BackendConfig) -> None:
+    def __init__(self, config: MiniMaxM3VLTextConfig, backend: BackendConfig) -> None:
         super().__init__(config, backend, is_sparse_attention_layer=True)
         require_msa_support(self, backend)
 
@@ -634,7 +640,7 @@ class MiniMaxM3MSAAttention(MiniMaxM3Attention):
         branch (moe/parallelizer.py) instead of the ``setup_cp_attention`` rejection below."""
         return None, None
 
-    def setup_cp_attention(self, cp_mesh: Any) -> None:
+    def setup_cp_attention(self, cp_mesh: torch.distributed.DeviceMesh) -> None:
         """Reject context parallelism; ``apply_cp`` dispatches on this method's presence and would otherwise
         only log a warning, leaving CP silently unapplied."""
         raise NotImplementedError(
@@ -674,7 +680,7 @@ class Block(nn.Module):
     shared expert, whose generic ``MLP`` does not implement SwiGLU-OAI).
     """
 
-    def __init__(self, layer_idx: int, config: Any, moe_config: MoEConfig, backend: BackendConfig):
+    def __init__(self, layer_idx: int, config: MiniMaxM3VLTextConfig, moe_config: MoEConfig, backend: BackendConfig):
         super().__init__()
         self.layer_idx = layer_idx
 

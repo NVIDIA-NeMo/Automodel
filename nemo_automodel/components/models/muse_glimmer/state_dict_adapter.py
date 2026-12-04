@@ -102,7 +102,7 @@ class MuseGlimmerStateDictAdapter(StateDictAdapter):
             return "model.vision_tower." + key[len("model.vision_encoder.") :]
         return key
 
-    def from_hf(self, hf_state_dict: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    def from_hf(self, hf_state_dict: dict[str, torch.Tensor], **kwargs: Any) -> dict[str, torch.Tensor]:
         del kwargs
         if not any(key.startswith(("model.language_model.", "model.vision_tower.")) for key in hf_state_dict):
             return dict(hf_state_dict)
@@ -122,11 +122,11 @@ class MuseGlimmerStateDictAdapter(StateDictAdapter):
 
     def to_hf(
         self,
-        state_dict: dict[str, Any],
+        state_dict: dict[str, torch.Tensor],
         exclude_key_regex: str | None = None,
         **kwargs: Any,
-    ) -> dict[str, Any]:
-        converted: dict[str, Any] = {}
+    ) -> dict[str, torch.Tensor]:
+        converted: dict[str, torch.Tensor] = {}
         for key, value in state_dict.items():
             for mapped_key, mapped_value in self.convert_single_tensor_to_hf(
                 key,
@@ -137,7 +137,7 @@ class MuseGlimmerStateDictAdapter(StateDictAdapter):
                 converted[mapped_key] = mapped_value
         return converted
 
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs: Any) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: torch.Tensor, **kwargs: Any) -> list[tuple[str, Any]]:  # noqa: ANN401
         """Convert one native MuseGlimmer tensor to its Hugging Face checkpoint representation."""
         mapped_key = self._native_to_canonical_key(fqn) if self.uses_canonical_layout else fqn
         exclude_key_regex = kwargs.get("exclude_key_regex")

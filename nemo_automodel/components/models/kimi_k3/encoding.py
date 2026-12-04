@@ -54,7 +54,7 @@ class _ImagePromptState:
             raise ValueError(f"image prompt count {len(self.image_prompts)} != consumed placeholder count {self.index}")
 
 
-def _segment(text: Any, *, allow_special: bool = False) -> list[EncodeSegment]:
+def _segment(text: str, *, allow_special: bool = False) -> list[EncodeSegment]:
     text = str(text)
     if not text:
         return []
@@ -65,7 +65,7 @@ def _control(text: str) -> list[EncodeSegment]:
     return _segment(text, allow_special=True)
 
 
-def _text(text: Any) -> list[EncodeSegment]:
+def _text(text: str) -> list[EncodeSegment]:
     return _segment(text, allow_special=False)
 
 
@@ -82,7 +82,7 @@ def _mark_assistant(segments: list[EncodeSegment]) -> list[EncodeSegment]:
 
 def _append_text(
     segments: list[EncodeSegment],
-    text: Any,
+    text: Any,  # noqa: ANN401
     image_state: _ImagePromptState,
 ) -> None:
     text = str(text)
@@ -99,15 +99,15 @@ def _append_text(
             segments.extend(_segment(image_state.next_prompt(), allow_special=True))
 
 
-def _escape_attr_value(value: Any) -> str:
+def _escape_attr_value(value: str | int) -> str:
     return str(value).replace("&", "&amp;").replace('"', "&quot;")
 
 
-def _attr(key: str, value: Any) -> list[EncodeSegment]:
+def _attr(key: str, value: str | int) -> list[EncodeSegment]:
     return _text(f" {key}") + _text('="') + _text(_escape_attr_value(value)) + _text('"')
 
 
-def _open_tag(tag: str, attrs: Iterable[tuple[str, Any]] = ()) -> list[EncodeSegment]:
+def _open_tag(tag: str, attrs: Iterable[tuple[str, str | int]] = ()) -> list[EncodeSegment]:
     segments: list[EncodeSegment] = []
     segments.extend(_control(OPEN_TOKEN))
     segments.extend(_text(tag))
@@ -129,15 +129,15 @@ def _end_of_msg() -> list[EncodeSegment]:
     return _control(END_OF_MSG_TOKEN)
 
 
-def _json_compact(value: Any) -> str:
+def _json_compact(value: Any) -> str:  # noqa: ANN401
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def _is_mapping(value: Any) -> bool:
+def _is_mapping(value: Any) -> bool:  # noqa: ANN401
     return isinstance(value, dict)
 
 
-def _xtml_type(value: Any) -> str:
+def _xtml_type(value: Any) -> str:  # noqa: ANN401
     if isinstance(value, bool):
         return "boolean"
     if value is None:
@@ -151,19 +151,19 @@ def _xtml_type(value: Any) -> str:
     return "array"
 
 
-def _xtml_value(value: Any) -> str:
+def _xtml_value(value: Any) -> str:  # noqa: ANN401
     if isinstance(value, str):
         return value
     return json.dumps(value, ensure_ascii=False)
 
 
-def _get_value(obj: Any, key: str, default: Any = None) -> Any:
+def _get_value(obj: Any, key: str, default: Any = None) -> Any:  # noqa: ANN401
     if isinstance(obj, dict):
         return obj.get(key, default)
     return getattr(obj, key, default)
 
 
-def extract_response_schema(response_format: Any) -> Any:
+def extract_response_schema(response_format: Any) -> Any:  # noqa: ANN401
     if response_format is None:
         return None
 
@@ -188,7 +188,7 @@ def extract_response_schema(response_format: Any) -> Any:
     return json_schema
 
 
-def deep_sort_dict(obj: Any) -> Any:
+def deep_sort_dict(obj: Any) -> Any:  # noqa: ANN401
     if isinstance(obj, dict):
         return {k: deep_sort_dict(v) for k, v in sorted(obj.items())}
     if isinstance(obj, list):
@@ -196,7 +196,7 @@ def deep_sort_dict(obj: Any) -> Any:
     return obj
 
 
-def normalize_tool_arguments(arguments: Any) -> tuple[dict[str, Any], str | None]:
+def normalize_tool_arguments(arguments: Any) -> tuple[dict[str, Any], str | None]:  # noqa: ANN401
     if arguments is None:
         return {}, None
     if isinstance(arguments, dict):
@@ -214,7 +214,7 @@ def normalize_tool_arguments(arguments: Any) -> tuple[dict[str, Any], str | None
     raise TypeError("Kimi K3 tool call arguments must be a dict or a JSON object string.")
 
 
-def normalize_message(message: Any) -> Any:
+def normalize_message(message: Any) -> Any:  # noqa: ANN401
     if not isinstance(message, dict):
         return message
 
@@ -258,11 +258,11 @@ def normalize_message(message: Any) -> Any:
     return normalized
 
 
-def normalize_conversation(conversation: Any) -> Any:
+def normalize_conversation(conversation: Any) -> Any:  # noqa: ANN401
     if not isinstance(conversation, list):
         return conversation
 
-    def normalize_messages(messages: list[Any]) -> list[Any]:
+    def normalize_messages(messages: list[Any]) -> list[Any]:  # noqa: ANN401
         return [normalize_message(message) for message in messages]
 
     if conversation and isinstance(conversation[0], list):
@@ -270,7 +270,7 @@ def normalize_conversation(conversation: Any) -> Any:
     return normalize_messages(conversation)
 
 
-def _tool_call_id_index(tool_calls: Any) -> dict:
+def _tool_call_id_index(tool_calls: Any) -> dict:  # noqa: ANN401
     """Map assistant ``tool_calls[].id`` to ``(1-based position, function name)``.
 
     The position mirrors the chat template's enumeration over ``tool_calls``
@@ -295,7 +295,7 @@ def _tool_call_id_index(tool_calls: Any) -> dict:
     return index
 
 
-def normalize_xtml_tool_result_messages(messages: list[Any]) -> list[Any]:
+def normalize_xtml_tool_result_messages(messages: list[Any]) -> list[Any]:  # noqa: ANN401
     """Re-sort K3 XTML tool results into assistant ``tool_calls`` order.
 
     Serving frameworks generally deliver tool results already in call order. A
@@ -318,7 +318,7 @@ def normalize_xtml_tool_result_messages(messages: list[Any]) -> list[Any]:
     if not isinstance(messages, list):
         return messages
 
-    output: list[Any] = []
+    output: list[Any] = []  # noqa: ANN401
     current_index: dict = {}
     i = 0
     n = len(messages)
@@ -375,12 +375,12 @@ def normalize_xtml_tool_result_messages(messages: list[Any]) -> list[Any]:
     return output
 
 
-def is_batched_conversation(conversation: Any) -> bool:
+def is_batched_conversation(conversation: Any) -> bool:  # noqa: ANN401
     return isinstance(conversation, list) and bool(conversation) and isinstance(conversation[0], list)
 
 
 def _render_content_segments(
-    content: Any,
+    content: Any,  # noqa: ANN401
     image_state: _ImagePromptState,
 ) -> list[EncodeSegment]:
     segments: list[EncodeSegment] = []
@@ -405,7 +405,7 @@ def _internal_system_message(message_type: str, body: str) -> list[EncodeSegment
 
 
 def _render_assistant_segments(
-    message: dict[str, Any],
+    message: dict[str, Any],  # noqa: ANN401
     image_state: _ImagePromptState,
     thinking: bool = True,
 ) -> list[EncodeSegment]:
@@ -453,7 +453,7 @@ def _render_assistant_segments(
     return segments
 
 
-def _render_tool_declare(tools: Any, *, dynamic: bool = False) -> list[EncodeSegment]:
+def _render_tool_declare(tools: Any, *, dynamic: bool = False) -> list[EncodeSegment]:  # noqa: ANN401
     if dynamic:
         body = (
             "## New Tools Available\n"
@@ -477,7 +477,7 @@ def _render_tool_declare(tools: Any, *, dynamic: bool = False) -> list[EncodeSeg
 
 
 def build_chat_segments(
-    messages: list[Any],
+    messages: list[Any],  # noqa: ANN401
     tools: list[dict] | None = None,
     *,
     add_generation_prompt: bool = True,

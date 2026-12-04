@@ -60,7 +60,7 @@ def _should_quantize_key(key: str) -> bool:
     return not any(pattern in key for pattern in _NON_QUANTIZED_PATTERNS)
 
 
-def _dequantize_state_dict(state_dict: dict[str, Any], dtype: torch.dtype) -> dict[str, Any]:
+def _dequantize_state_dict(state_dict: dict[str, Any], dtype: torch.dtype) -> dict[str, Any]:  # noqa: ANN401
     """Dequantize FP8 weights in-place. Handles both per-tensor and block-wise formats.
 
     Mistral 4 HF checkpoint has two FP8 patterns:
@@ -149,7 +149,7 @@ def _dequantize_state_dict(state_dict: dict[str, Any], dtype: torch.dtype) -> di
     return state_dict
 
 
-def _convert_aggregated_experts(state_dict: dict[str, Any]) -> dict[str, Any]:
+def _convert_aggregated_experts(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     """Convert aggregated expert weights from HF format to native format.
 
     HF format (aggregated 3D tensors):
@@ -181,7 +181,7 @@ def _convert_aggregated_experts(state_dict: dict[str, Any]) -> dict[str, Any]:
     return state_dict
 
 
-def _inject_missing_gate_bias(state_dict: dict[str, Any], n_routed_experts: int) -> dict[str, Any]:
+def _inject_missing_gate_bias(state_dict: dict[str, torch.Tensor], n_routed_experts: int) -> dict[str, torch.Tensor]:
     """Inject zero ``e_score_correction_bias`` for MoE layers that lack it.
 
     Some checkpoints (e.g. vv4) don't include the gate bias — it starts at zero
@@ -219,7 +219,7 @@ class Mistral4StateDictAdapter(StateDictAdapter):
         self.backend = backend
         self.dtype = dtype
 
-    def _strip_prefix(self, state_dict: dict[str, Any]) -> dict[str, Any]:
+    def _strip_prefix(self, state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         """Strip ``language_model.`` prefix from all keys."""
         new_sd = {}
         for key, value in state_dict.items():
@@ -231,10 +231,10 @@ class Mistral4StateDictAdapter(StateDictAdapter):
 
     def from_hf(
         self,
-        hf_state_dict: dict[str, Any],
+        hf_state_dict: dict[str, torch.Tensor],
         device_mesh: DeviceMesh | None = None,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         state_dict = self._strip_prefix(hf_state_dict)
         state_dict = _dequantize_state_dict(state_dict, self.dtype)
         state_dict = _convert_aggregated_experts(state_dict)
@@ -243,11 +243,11 @@ class Mistral4StateDictAdapter(StateDictAdapter):
 
     def to_hf(
         self,
-        state_dict: dict[str, Any],
+        state_dict: dict[str, torch.Tensor],
         exclude_key_regex: str | None = None,
         quantization: bool = False,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         hf_state_dict = {}
         for fqn, tensor in state_dict.items():
             converted = self.convert_single_tensor_to_hf(
@@ -257,7 +257,7 @@ class Mistral4StateDictAdapter(StateDictAdapter):
                 hf_state_dict[key] = value
         return hf_state_dict
 
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: torch.Tensor, **kwargs) -> list[tuple[str, torch.Tensor]]:
         exclude_key_regex = kwargs.get("exclude_key_regex")
         quantization = kwargs.get("quantization", False)
 
@@ -329,7 +329,7 @@ class Mistral4MultimodalStateDictAdapter(StateDictAdapter):
         self.backend = backend
         self.dtype = dtype
 
-    def _remap_keys_from_hf(self, state_dict: dict[str, Any]) -> dict[str, Any]:
+    def _remap_keys_from_hf(self, state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         """Remap checkpoint keys to native model keys."""
         new_sd = {}
         for key, value in state_dict.items():
@@ -374,10 +374,10 @@ class Mistral4MultimodalStateDictAdapter(StateDictAdapter):
 
     def from_hf(
         self,
-        hf_state_dict: dict[str, Any],
+        hf_state_dict: dict[str, torch.Tensor],
         device_mesh: DeviceMesh | None = None,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         """Convert HF checkpoint to native format.
 
         Pipeline:
@@ -393,11 +393,11 @@ class Mistral4MultimodalStateDictAdapter(StateDictAdapter):
 
     def to_hf(
         self,
-        state_dict: dict[str, Any],
+        state_dict: dict[str, torch.Tensor],
         exclude_key_regex: str | None = None,
         quantization: bool = False,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         hf_state_dict = {}
         for fqn, tensor in state_dict.items():
             converted = self.convert_single_tensor_to_hf(
@@ -407,7 +407,7 @@ class Mistral4MultimodalStateDictAdapter(StateDictAdapter):
                 hf_state_dict[key] = value
         return hf_state_dict
 
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: torch.Tensor, **kwargs) -> list[tuple[str, torch.Tensor]]:
         exclude_key_regex = kwargs.get("exclude_key_regex")
         quantization = kwargs.get("quantization", False)
 

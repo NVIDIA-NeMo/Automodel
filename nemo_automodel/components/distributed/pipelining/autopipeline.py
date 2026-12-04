@@ -298,7 +298,7 @@ class AutoPipeline:
                 device=self.device,
             )
 
-    def _get_schedule_kwargs_chunk_spec(self, kwargs: dict[str, Any]) -> dict[str, Any] | None:
+    def _get_schedule_kwargs_chunk_spec(self, kwargs: dict[str, Any]) -> dict[str, Any] | None:  # noqa: ANN401
         """Build pipeline microbatch chunking metadata for keyword inputs.
 
         PyTorch's default schedule chunking splits every tensor kwarg on dim 0.
@@ -350,7 +350,7 @@ class AutoPipeline:
         losses: list[torch.Tensor] | None = None,
         return_outputs: bool = False,
         **kwargs: Any,
-    ) -> Any:
+    ) -> Any:  # noqa: ANN401
         """Run one pipeline schedule step with model-owned input chunking.
 
         Args:

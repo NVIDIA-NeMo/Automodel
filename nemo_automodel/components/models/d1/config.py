@@ -36,9 +36,9 @@ class D1OmniConfig(PretrainedConfig):
 
     def __init__(
         self,
-        text_config: dict[str, Any] | Lfm2Config | None = None,
-        vision_config: dict[str, Any] | None = None,
-        audio_config: dict[str, Any] | None = None,
+        text_config: dict[str, Any] | Lfm2Config | None = None,  # noqa: ANN401
+        vision_config: dict[str, Any] | None = None,  # noqa: ANN401
+        audio_config: dict[str, Any] | None = None,  # noqa: ANN401
         projector_hidden_size: int = 2048,
         head_layers: int = 2,
         max_length: int = 16384,
@@ -62,7 +62,7 @@ class D1OmniConfig(PretrainedConfig):
         if min(projector_hidden_size, head_layers, max_length, image_text_length, audio_text_length) <= 0:
             raise ValueError("projection width, layer count, and sequence limits must be positive")
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:  # noqa: ANN401
         """Serialize HF subconfig fields and the release's legacy rotary key.
 
         Returns:

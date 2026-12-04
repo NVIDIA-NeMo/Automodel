@@ -52,7 +52,7 @@ class FluxProcessor(BaseModelProcessor):
     def default_model_name(self) -> str:
         return "black-forest-labs/FLUX.1-dev"
 
-    def load_models(self, model_name: str, device: str) -> Dict[str, Any]:
+    def load_models(self, model_name: str, device: str) -> Dict[str, Any]:  # noqa: ANN401
         """
         Load FLUX models from FluxPipeline.
 
@@ -119,7 +119,7 @@ class FluxProcessor(BaseModelProcessor):
     def encode_image(
         self,
         image_tensor: torch.Tensor,
-        models: Dict[str, Any],
+        models: Dict[str, Any],  # noqa: ANN401
         device: str,
     ) -> torch.Tensor:
         """
@@ -149,7 +149,7 @@ class FluxProcessor(BaseModelProcessor):
     def encode_text(
         self,
         prompt: str,
-        models: Dict[str, Any],
+        models: Dict[str, Any],  # noqa: ANN401
         device: str,
     ) -> Dict[str, torch.Tensor]:
         """
@@ -205,7 +205,7 @@ class FluxProcessor(BaseModelProcessor):
     def verify_latent(
         self,
         latent: torch.Tensor,
-        models: Dict[str, Any],
+        models: Dict[str, Any],  # noqa: ANN401
         device: str,
     ) -> bool:
         """
@@ -250,8 +250,8 @@ class FluxProcessor(BaseModelProcessor):
         self,
         latent: torch.Tensor,
         text_encodings: Dict[str, torch.Tensor],
-        metadata: Dict[str, Any],
-    ) -> Dict[str, Any]:
+        metadata: Dict[str, Any],  # noqa: ANN401
+    ) -> Dict[str, Any]:  # noqa: ANN401
         """
         Construct cache dictionary for FLUX.
 

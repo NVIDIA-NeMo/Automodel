@@ -17,16 +17,19 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from nemo_automodel.shared.import_utils import get_torch_version
+
+if TYPE_CHECKING:
+    import torch
 
 # torch 2.15 removed FSDPParam.to_accumulated_grad_if_needed: FSDP2 sets ``grad_dtype`` on the
 # unsharded param, so autograd accumulates in the reduce dtype and there is no grad to upcast.
 _FSDP_ACCUMULATED_GRAD_REMOVED_VERSION = (2, 15)
 
 
-def _widest_float_dtype(dtypes: Iterable[Any]) -> Any:
+def _widest_float_dtype(dtypes: Iterable[torch.dtype]) -> torch.dtype:
     """Return the float dtype among ``dtypes`` that every other one converts into losslessly.
 
     Args:
@@ -103,7 +106,7 @@ def patch_fsdp_uniform_reduce_dtype() -> None:
     param_group.foreach_reduce = foreach_reduce_uniform_dtype
 
 
-def _has_local_unsharded_grad(fsdp_param: Any) -> bool:
+def _has_local_unsharded_grad(fsdp_param: Any) -> bool:  # noqa: ANN401
     """Whether this rank's backward produced a gradient for ``fsdp_param`` since its last reduction."""
     if not hasattr(fsdp_param, "_unsharded_param"):
         return False
@@ -161,7 +164,7 @@ def patch_fsdp_unused_param_reduction() -> None:
     FSDPParamGroup.post_backward = _post_backward_with_unused_param_reduction
 
 
-def _fsdp_state_param_groups(state: Any) -> list[Any]:
+def _fsdp_state_param_groups(state: Any) -> list[Any]:  # noqa: ANN401
     """Return an FSDP2 state's parameter groups across PyTorch versions that keep one or several."""
     groups = getattr(state, "_fsdp_param_groups", None)
     if groups is not None:
@@ -170,7 +173,7 @@ def _fsdp_state_param_groups(state: Any) -> list[Any]:
     return [group] if group is not None else []
 
 
-def _restore_unused_param_grads(param_groups: list[Any]) -> None:
+def _restore_unused_param_grads(param_groups: list[Any]) -> None:  # noqa: ANN401
     """Reset the gradients that a reduction created for parameters no rank of its domain used.
 
     Args:
@@ -181,7 +184,7 @@ def _restore_unused_param_grads(param_groups: list[Any]) -> None:
     import torch.distributed as dist
     from torch.distributed.fsdp._fully_shard._fsdp_common import DDPMeshInfo, FSDPMeshInfo
 
-    entries_by_domain: dict[tuple[Any, Any, Any], list[tuple[Any, bool, bool]]] = {}
+    entries_by_domain: dict[tuple[Any, Any, Any], list[tuple[Any, bool, bool]]] = {}  # noqa: ANN401
     for group in param_groups:
         reduce_scatter_group = (
             group._reduce_scatter_process_group if isinstance(group.mesh_info, FSDPMeshInfo) else None

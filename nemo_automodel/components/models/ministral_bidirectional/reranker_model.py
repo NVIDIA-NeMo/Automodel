@@ -43,7 +43,10 @@ class Mistral3ForSequenceClassification(Mistral3PreTrainedModel):
 
     @classmethod
     def from_pretrained(
-        cls, pretrained_model_name_or_path: str | os.PathLike | None, *model_args: Any, **kwargs: Any
+        cls,
+        pretrained_model_name_or_path: str | os.PathLike | None,
+        *model_args: Any,
+        **kwargs: Any,
     ) -> "Mistral3ForSequenceClassification":
         """Load the shared classifier head without changing global Transformers conversion mappings."""
         key_mapping = dict(kwargs.pop("key_mapping", None) or {})

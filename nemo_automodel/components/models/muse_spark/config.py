@@ -79,11 +79,11 @@ class MuseSpark1xOmniConfig(PretrainedConfig):
         residual_dtype: str = "fp32",
         output_soft_cap_temp: float | None = 20.0,
         use_fp32_for_output: bool = False,
-        moe: dict[str, Any] | None = None,
-        metap: dict[str, Any] | None = None,
-        numerics_args: dict[str, Any] | None = None,
-        vision_config: dict[str, Any] | None = None,
-        audio_perception_modality_args: dict[str, Any] | None = None,
+        moe: dict[str, Any] | None = None,  # noqa: ANN401
+        metap: dict[str, Any] | None = None,  # noqa: ANN401
+        numerics_args: dict[str, Any] | None = None,  # noqa: ANN401
+        vision_config: dict[str, Any] | None = None,  # noqa: ANN401
+        audio_perception_modality_args: dict[str, Any] | None = None,  # noqa: ANN401
         use_audio_perception: bool = True,
         image_token_id: int = 200090,
         patch_token_id: int = 200092,
@@ -325,7 +325,7 @@ class MuseSpark1xOmniConfig(PretrainedConfig):
         return 3.87 if self.use_sqrt_attn_scaling else 43.7840518911 / math.sqrt(self.head_dim)
 
     @property
-    def vision_navit_config(self) -> dict[str, Any]:
+    def vision_navit_config(self) -> dict[str, Any]:  # noqa: ANN401
         """Return the flattened NaViT configuration mapping."""
         raw = self.vision_config.get("navit_config", self.vision_config)
         navit = dict(raw)

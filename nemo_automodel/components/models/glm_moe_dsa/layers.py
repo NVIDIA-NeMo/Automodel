@@ -471,7 +471,7 @@ class _AbsorbedSparseQuery(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx: Any, q_nope: torch.Tensor, q_pe: torch.Tensor, w_kc: torch.Tensor) -> torch.Tensor:
+    def forward(ctx: Any, q_nope: torch.Tensor, q_pe: torch.Tensor, w_kc: torch.Tensor) -> torch.Tensor:  # noqa: ANN401
         """Absorb the key up-projection into the query.
 
         Args:
@@ -494,7 +494,8 @@ class _AbsorbedSparseQuery(torch.autograd.Function):
 
     @staticmethod
     def backward(
-        ctx: Any, grad_out: torch.Tensor
+        ctx: Any,  # noqa: ANN401
+        grad_out: torch.Tensor,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
         """Route the latent columns' gradient through the GEMM and the rope columns' gradient straight to ``q_pe``.
 

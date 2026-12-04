@@ -979,10 +979,10 @@ class Gemma4ContextParallelMixin:
 
     def prepare_model_inputs_for_cp(
         self,
-        batch: dict[str, Any],
+        batch: dict[str, Any],  # noqa: ANN401
         *,
         num_chunks: int = 1,
-    ) -> dict[str, Any]:
+    ) -> dict[str, ContextParallelSharder]:
         """Return a sharder-only CP backend; embed + splice + slice happen in forward.
 
         Sunk (Megatron-style per-microbatch) CP: the returned
@@ -1695,7 +1695,7 @@ class Gemma4ForConditionalGeneration(
         pixel_values: torch.Tensor | None,
         image_position_ids: torch.Tensor | None,
         mm_token_type_ids: torch.Tensor | None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any]:  # noqa: ANN401
         """Sunk CP: embed + vision splice + per-layer inputs on the FULL sequence,
         then keep this rank's contiguous slice (differentiable).
 

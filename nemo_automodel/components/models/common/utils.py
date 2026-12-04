@@ -346,7 +346,7 @@ class TEFp8Config(TEQuantizationConfig):
     """
 
     name: ClassVar[str] = "te_fp8"
-    recipe: Literal["current", "block", "mxfp8"] | Any = "current"
+    recipe: Literal["current", "block", "mxfp8"] | "Recipe" = "current"
 
     def build_recipe(self):
         """Build and return the TE FP8 recipe object.

@@ -51,7 +51,7 @@ from pathlib import Path
 from typing import Any
 
 
-def unroll_training_data(data: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def unroll_training_data(data: list[dict[str, Any]]) -> list[dict[str, Any]]:  # noqa: ANN401
     """
     Unroll training records with multiple positive docs into individual records.
 

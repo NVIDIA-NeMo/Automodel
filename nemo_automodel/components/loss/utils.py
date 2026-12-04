@@ -116,7 +116,7 @@ def _get_lm_head_weight(model: nn.Module) -> torch.Tensor:
     raise ValueError("lm_head.weight not found in model")
 
 
-def _get_final_hidden_states(model_output: Any) -> Any | None:
+def _get_final_hidden_states(model_output: Any) -> torch.Tensor | None:  # noqa: ANN401
     """Return the final hidden-states tensor from an HF-like model output.
 
     Local copy of ``components.training.model_output_utils.get_final_hidden_states``

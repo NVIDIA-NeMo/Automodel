@@ -81,7 +81,7 @@ MINING_DEFAULTS = {
 }
 
 
-def build_distributed(cfg_dist: Dict[str, Any]) -> DistInfo:
+def build_distributed(cfg_dist: Dict[str, Any]) -> DistInfo:  # noqa: ANN401
     """Build and initialize distributed resources.
 
     Args:
@@ -1165,7 +1165,7 @@ class MineHardNegativesRecipe:
     # Output Generation Methods
     # =========================================================================
 
-    def _get_mining_args_dict(self) -> Dict[str, Any]:
+    def _get_mining_args_dict(self) -> Dict[str, Any]:  # noqa: ANN401
         """Get dictionary of mining arguments for output metadata.
 
         Returns:
@@ -1206,7 +1206,7 @@ class MineHardNegativesRecipe:
             )
         return metadata
 
-    def _build_negative_docs_by_question_id(self) -> Dict[str, List[Dict[str, Any]]]:
+    def _build_negative_docs_by_question_id(self) -> Dict[str, List[Dict[str, str | float]]]:
         """Build mapping from question_id to mined negative documents with scores.
 
         If use_negatives_from_file is True, supplied negatives are prepended

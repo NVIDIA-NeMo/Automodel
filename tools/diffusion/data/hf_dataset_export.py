@@ -275,7 +275,7 @@ def _load_hf_dataset(
     """Load a Hugging Face dataset split."""
     from datasets import load_dataset
 
-    kwargs: dict[str, Any] = {"split": split, "streaming": streaming}
+    kwargs: dict[str, Any] = {"split": split, "streaming": streaming}  # noqa: ANN401
     if config_name is not None:
         kwargs["name"] = config_name
     if trust_remote_code is not None:
@@ -284,7 +284,7 @@ def _load_hf_dataset(
     return load_dataset(dataset_name, **kwargs)
 
 
-def _chain_first(first_row: dict[str, Any], rows):
+def _chain_first(first_row: dict[str, Any], rows):  # noqa: ANN401
     """Yield a consumed first row followed by the remaining iterator."""
     yield first_row
     yield from rows
@@ -348,7 +348,7 @@ def _maybe_cast_mapped_images_decode_false(dataset, mappings: tuple[HFDatasetMed
 def _append_image_edit_manifest_row(
     manifest_file: Path,
     *,
-    row: dict[str, Any],
+    row: dict[str, Any],  # noqa: ANN401
     index: int,
     prompt: str,
     mappings: tuple[HFDatasetMediaMapping, ...],
@@ -400,14 +400,14 @@ def _append_image_edit_manifest_row(
 
 
 def _serialize_metadata_value(
-    value: Any,
+    value: Any,  # noqa: ANN401
     *,
     output_dir: Path,
     index: int,
     metadata_index: int,
     column: str,
     download_timeout: int,
-) -> Any:
+) -> Any:  # noqa: ANN401
     """Convert row metadata to JSON values, materializing image objects by relative path."""
     from PIL import Image
 
@@ -523,7 +523,7 @@ def _maybe_cast_decode_false(dataset, media_type: str, media_column: str):
     return dataset
 
 
-def _get_caption(row: dict[str, Any], caption_column: str | None, fallback: str) -> str:
+def _get_caption(row: dict[str, Any], caption_column: str | None, fallback: str) -> str:  # noqa: ANN401
     """Read a caption from a row."""
     if caption_column is None:
         return fallback
@@ -547,7 +547,7 @@ def _write_sidecar_caption(caption_file: Path, caption: str, caption_field: str)
     caption_file.write_text(json.dumps({caption_field: caption}, indent=2), encoding="utf-8")
 
 
-def _write_image(media_value: Any, output_path: Path, download_timeout: int) -> None:
+def _write_image(media_value: Any, output_path: Path, download_timeout: int) -> None:  # noqa: ANN401
     """Write an image-like HF cell to disk."""
     from PIL import Image
 
@@ -586,7 +586,7 @@ def _write_image(media_value: Any, output_path: Path, download_timeout: int) -> 
     raise ValueError(f"Unsupported image cell type: {type(media_value).__name__}")
 
 
-def _write_binary_or_path(media_value: Any, output_path: Path, download_timeout: int) -> None:
+def _write_binary_or_path(media_value: Any, output_path: Path, download_timeout: int) -> None:  # noqa: ANN401
     """Write a binary/path-like video HF cell to disk."""
     if isinstance(media_value, dict):
         raw_bytes = media_value.get("bytes")
@@ -636,7 +636,7 @@ def _copy_or_download(source: str | Path, output_path: Path, timeout: int) -> No
         shutil.copy2(source_path, output_path)
 
 
-def _media_suffix(media_value: Any, *, default: str, allowed: set[str]) -> str:
+def _media_suffix(media_value: Any, *, default: str, allowed: set[str]) -> str:  # noqa: ANN401
     """Infer an output suffix from a path/URL cell."""
     source_path = None
     if isinstance(media_value, dict):

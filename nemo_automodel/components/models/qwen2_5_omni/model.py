@@ -157,7 +157,7 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
         video_second_per_grid: torch.Tensor | None = None,
         use_audio_in_video: bool | None = None,
         position_ids: torch.Tensor | None = None,
-        past_key_values: Any = None,
+        past_key_values: Any = None,  # noqa: ANN401
         inputs_embeds: torch.FloatTensor | None = None,
         labels: torch.LongTensor | None = None,
         use_cache: bool | None = None,

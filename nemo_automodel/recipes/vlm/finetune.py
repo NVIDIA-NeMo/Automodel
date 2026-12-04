@@ -868,7 +868,7 @@ class FinetuneRecipeForVLM(BaseRecipe):
     def _maybe_add_drafter_loss(
         self,
         *,
-        out: Any,
+        out: Any,  # noqa: ANN401
         base_loss: torch.Tensor,
         labels: torch.Tensor,
         model: nn.Module,

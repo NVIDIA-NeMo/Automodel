@@ -153,7 +153,7 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError(f"--dtype must be one of {sorted(DTYPE_MAP)}, got {args.dtype!r}")
 
 
-def _ensure_resume_compatible(cache_dir: str, manifest: dict[str, Any], existing_shards: set[int]) -> None:
+def _ensure_resume_compatible(cache_dir: str, manifest: dict[str, Any], existing_shards: set[int]) -> None:  # noqa: ANN401
     """Check the manifest and shard numbering before any cache file is written."""
     if not os.path.exists(manifest_path(cache_dir)):
         if existing_shards:

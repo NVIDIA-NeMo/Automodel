@@ -380,9 +380,9 @@ def _magi_state_from_model(model, device_mesh):
 
 
 def _prepare_cp_sharder(
-    model: Any,
+    model: Any,  # noqa: ANN401
     device_mesh: DeviceMesh | None,
-    batch: dict[str, Any],
+    batch: dict[str, Any],  # noqa: ANN401
     *,
     padding_token_id: int = 0,
     num_chunks: int = 1,

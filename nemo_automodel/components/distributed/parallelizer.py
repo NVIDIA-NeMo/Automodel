@@ -893,7 +893,7 @@ def get_hf_tp_shard_plan(model: nn.Module) -> dict[str, ParallelStyle]:
     return translated_plan
 
 
-def import_class_from_path(name: str) -> Any:
+def import_class_from_path(name: str) -> Any:  # noqa: ANN401
     """Import a class from a string path (e.g. 'torch.optim.AdamW').
 
     Args:
@@ -1663,7 +1663,7 @@ def _megatron_fsdp_compat_kwargs(
     preserve_fp32_weights: bool,
     check_for_nan_in_grad: bool,
     report_nan_in_param_grad: bool,
-) -> Dict[str, Any]:
+) -> Dict[str, Any]:  # noqa: ANN401
     """Translate the config precision controls to the Megatron-FSDP 0.5.0 API.
 
     megatron-fsdp==0.5.0, the only supported release, expresses precision

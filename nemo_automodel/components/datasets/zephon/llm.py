@@ -87,7 +87,7 @@ def resolve_token_ids(tokenizer: PreTrainedTokenizerBase, *, pad_token_id: int |
 
 
 def _validate_pretokenized_document(
-    payload: Mapping[str, Any],
+    payload: Mapping[str, Any],  # noqa: ANN401
     *,
     config: ZephonPretokenizedTextDatasetConfig,
     valid_token_ids: np.ndarray,
@@ -145,7 +145,7 @@ def _validate_pretokenized_document(
 
 
 def normalize_pretokenized_document(
-    payload: Mapping[str, Any],
+    payload: Mapping[str, Any],  # noqa: ANN401
     *,
     config: ZephonPretokenizedTextDatasetConfig,
     valid_token_ids: np.ndarray,
@@ -196,7 +196,7 @@ def normalize_pretokenized_document(
     return result
 
 
-def prepare_text_document_without_packing(payload: dict[str, Any], *, max_length: int) -> dict[str, Any]:
+def prepare_text_document_without_packing(payload: dict[str, Any], *, max_length: int) -> dict[str, Any]:  # noqa: ANN401
     """Supply boundaries when packing is off, without guessing from token values.
 
     to_training needs scalar reset positions to derive document IDs and boundary
@@ -225,7 +225,7 @@ def prepare_text_document_without_packing(payload: dict[str, Any], *, max_length
     return {**payload, "positions": np.arange(length, dtype=np.int64)}
 
 
-def measure_pretokenized_document(payload: Mapping[str, Any], *, tokens_field: str) -> int:
+def measure_pretokenized_document(payload: Mapping[str, Any], *, tokens_field: str) -> int:  # noqa: ANN401
     """Count supplied token IDs for mixture calibration, including masked tokens.
 
     Calibration reads the raw document before field normalization, so it needs

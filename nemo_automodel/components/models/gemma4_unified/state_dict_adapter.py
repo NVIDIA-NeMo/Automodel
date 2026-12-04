@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any
 from nemo_automodel.components.checkpoint.state_dict_adapter import StateDictAdapter
 
 if TYPE_CHECKING:
+    import torch
     from torch.distributed.device_mesh import DeviceMesh
 
 # Model FQN prefix -> published Hugging Face checkpoint FQN prefix.
@@ -44,7 +45,7 @@ def _rename_key(key: str, renames: dict[str, str]) -> str:
     return key
 
 
-def _rename_state_dict(state_dict: dict[str, Any], renames: dict[str, str]) -> dict[str, Any]:
+def _rename_state_dict(state_dict: "dict[str, torch.Tensor]", renames: dict[str, str]) -> "dict[str, torch.Tensor]":
     """Return a state dict with renamed keys and unchanged tensor values.
 
     Args:
@@ -58,7 +59,7 @@ def _rename_state_dict(state_dict: dict[str, Any], renames: dict[str, str]) -> d
     Raises:
         ValueError: If two source keys map to the same output key.
     """
-    renamed_state_dict: dict[str, Any] = {}
+    renamed_state_dict: dict[str, torch.Tensor] = {}
     for key, value in state_dict.items():
         renamed_key = _rename_key(key, renames)
         if renamed_key in renamed_state_dict:
@@ -74,10 +75,10 @@ class Gemma4UnifiedStateDictAdapter(StateDictAdapter):
 
     def to_hf(
         self,
-        state_dict: dict[str, Any],
+        state_dict: "dict[str, torch.Tensor]",
         exclude_key_regex: str | None = None,
         **kwargs: Any,
-    ) -> dict[str, Any]:
+    ) -> "dict[str, torch.Tensor]":
         """Rename model FQNs to published Hugging Face FQNs.
 
         Args:
@@ -89,7 +90,7 @@ class Gemma4UnifiedStateDictAdapter(StateDictAdapter):
         Returns:
             A new Hugging Face-keyed mapping whose tensor values alias the inputs.
         """
-        hf_state_dict: dict[str, Any] = {}
+        hf_state_dict: dict[str, torch.Tensor] = {}
         for fqn, value in state_dict.items():
             for hf_fqn, hf_value in self.convert_single_tensor_to_hf(fqn, value, exclude_key_regex=exclude_key_regex):
                 if hf_fqn in hf_state_dict:
@@ -99,10 +100,10 @@ class Gemma4UnifiedStateDictAdapter(StateDictAdapter):
 
     def from_hf(
         self,
-        hf_state_dict: dict[str, Any],
+        hf_state_dict: "dict[str, torch.Tensor]",
         device_mesh: "DeviceMesh | None" = None,
         **kwargs: Any,
-    ) -> dict[str, Any]:
+    ) -> "dict[str, torch.Tensor]":
         """Rename published Hugging Face FQNs back to model FQNs.
 
         Args:
@@ -116,7 +117,7 @@ class Gemma4UnifiedStateDictAdapter(StateDictAdapter):
         """
         return _rename_state_dict(hf_state_dict, _MODEL_KEY_RENAMES)
 
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs: Any) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs: Any) -> list[tuple[str, Any]]:  # noqa: ANN401
         """Rename one model tensor without changing its layout or storage.
 
         Args:

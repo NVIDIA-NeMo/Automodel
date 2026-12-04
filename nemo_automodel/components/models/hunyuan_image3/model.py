@@ -72,7 +72,7 @@ def _model_dtype(config: HunyuanImage3Config) -> torch.dtype:
     return dtype_from_str(getattr(config, "dtype", None) or getattr(config, "torch_dtype", None), torch.bfloat16)
 
 
-def build_moe_config(config: HunyuanImage3Config, overrides: dict[str, Any] | None = None) -> MoEConfig:
+def build_moe_config(config: HunyuanImage3Config, overrides: dict[str, Any] | None = None) -> MoEConfig:  # noqa: ANN401
     """MoE settings of the release: softmax over all experts, top-k, renormalized, one shared expert."""
     if not config.use_mixed_mlp_moe:
         raise NotImplementedError("HunyuanImage-3.0 checkpoints without the shared expert are not supported.")
@@ -85,7 +85,7 @@ def build_moe_config(config: HunyuanImage3Config, overrides: dict[str, Any] | No
 
     if config.hidden_act != "silu":
         raise NotImplementedError(f"Only the SwiGLU (silu) MLP is supported, got {config.hidden_act!r}.")
-    fields: dict[str, Any] = dict(
+    fields: dict[str, Any] = dict(  # noqa: ANN401
         dim=config.hidden_size,
         inter_dim=config.intermediate_size,
         moe_inter_dim=uniform("moe_intermediate_size"),
@@ -269,7 +269,10 @@ class HunyuanImage3ForCausalMM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin
 
     @classmethod
     def from_pretrained(
-        cls, pretrained_model_name_or_path: str, *model_args: Any, **kwargs: Any
+        cls,
+        pretrained_model_name_or_path: str,
+        *model_args: Any,
+        **kwargs: Any,
     ) -> "HunyuanImage3ForCausalMM":
         config = HunyuanImage3Config.from_pretrained(pretrained_model_name_or_path)
         return cls.from_config(config, *model_args, **kwargs)

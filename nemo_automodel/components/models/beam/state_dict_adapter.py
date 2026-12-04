@@ -15,7 +15,7 @@
 """State-dict adapter between Hugging Face Beam checkpoints and the native grouped-experts layout."""
 
 import re
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import torch
 from torch.distributed.device_mesh import DeviceMesh
@@ -119,7 +119,7 @@ class BeamStateDictAdapter(Qwen3MoeStateDictAdapter):
     # to_hf: grouped packed parameters -> per-expert ModelOpt tensors
     # ------------------------------------------------------------------
 
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: torch.Tensor, **kwargs) -> list[tuple[str, torch.Tensor]]:
         """Convert one native tensor to the HF layout, splitting packed NVFP4 experts per expert.
 
         Packed expert parameters (``*_nvfp4`` / ``*_scales`` / ``*_global``) only exist on NVFP4-resident
@@ -135,8 +135,8 @@ class BeamStateDictAdapter(Qwen3MoeStateDictAdapter):
         return packed
 
     def _convert_nvfp4_expert_to_hf(
-        self, fqn: str, tensor: Any, *, for_checkpoint_load: bool = False, **kwargs
-    ) -> list[tuple[str, Any]] | None:
+        self, fqn: str, tensor: torch.Tensor, *, for_checkpoint_load: bool = False, **kwargs
+    ) -> list[tuple[str, torch.Tensor]] | None:
         """Split one grouped packed expert parameter into per-expert ModelOpt checkpoint tensors.
 
         Args:
@@ -210,10 +210,10 @@ class BeamStateDictAdapter(Qwen3MoeStateDictAdapter):
 
     def from_hf(
         self,
-        hf_state_dict: dict[str, Any],
+        hf_state_dict: dict[str, torch.Tensor],
         device_mesh: DeviceMesh | None = None,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         """Convert an HF checkpoint to the native format.
 
         With NVFP4 expert storage the per-expert packed tensors are aggregated first (see
@@ -234,8 +234,8 @@ class BeamStateDictAdapter(Qwen3MoeStateDictAdapter):
         return state_dict
 
     def _aggregate_nvfp4_experts(
-        self, hf_state_dict: dict[str, Any], device_mesh: DeviceMesh | None
-    ) -> tuple[dict[str, Any], set[str]]:
+        self, hf_state_dict: dict[str, torch.Tensor], device_mesh: DeviceMesh | None
+    ) -> tuple[dict[str, torch.Tensor], set[str]]:
         """Pop the per-expert NVFP4 tensors of this rank's experts and stack them into the packed parameters.
 
         Args:
@@ -292,7 +292,7 @@ class BeamStateDictAdapter(Qwen3MoeStateDictAdapter):
             if start_expert <= expert_id < end_expert:
                 groups.setdefault(native_key, {}).setdefault(expert_id, {})[(match.group("proj"), suffix)] = value
 
-        out: dict[str, Any] = {}
+        out: dict[str, torch.Tensor] = {}
         for native_key, experts in groups.items():
             base = native_key.rsplit(".", 1)[1]
             projections = _NVFP4_PROJECTIONS[base]

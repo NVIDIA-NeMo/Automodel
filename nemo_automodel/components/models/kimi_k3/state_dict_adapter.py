@@ -24,6 +24,7 @@ from torch.distributed.device_mesh import DeviceMesh
 
 from nemo_automodel.components.checkpoint.state_dict_adapter import StateDictAdapter
 from nemo_automodel.components.models.common import BackendConfig
+from nemo_automodel.components.models.kimi_k3.config import KimiK3Config, KimiK3TextConfig
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.state_dict_mixin import MoESplitExpertsStateDictMixin
 
@@ -89,7 +90,7 @@ def dequantize_mxfp4(
     return torch.ldexp(unpacked, exponents).reshape(output_features, groups * 32)
 
 
-def _upcast_fp32_state_tensor(key: str, value: Any) -> Any:
+def _upcast_fp32_state_tensor(key: str, value: torch.Tensor) -> torch.Tensor:
     if isinstance(value, torch.Tensor) and any(part in key for part in _FP32_KEY_PARTS):
         return value.to(torch.float32)
     return value
@@ -162,7 +163,7 @@ class KimiK3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
 
     def __init__(
         self,
-        config: Any,
+        config: KimiK3Config | KimiK3TextConfig,
         moe_config: MoEConfig,
         backend: BackendConfig,
         dtype: torch.dtype = torch.float32,
@@ -241,17 +242,17 @@ class KimiK3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
 
     def to_hf(
         self,
-        state_dict: dict[str, Any],
+        state_dict: dict[str, torch.Tensor],
         exclude_key_regex: str | None = None,
         quantization: bool = False,
         **kwargs: Any,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         """Convert Automodel native tensors to Kimi HF checkpoint keys."""
         previous_device_mesh = getattr(self, "_active_device_mesh", None)
         self._active_device_mesh = kwargs.get("device_mesh")
         if quantization:
             self._mxfp4_load_views: dict[str, torch.Tensor] = {}
-        hf_state_dict: dict[str, Any] = {}
+        hf_state_dict: dict[str, torch.Tensor] = {}
         try:
             for fqn, tensor in state_dict.items():
                 converted_tensors = self.convert_single_tensor_to_hf(
@@ -267,7 +268,7 @@ class KimiK3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
             self._active_device_mesh = previous_device_mesh
         return hf_state_dict
 
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs: Any) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs: Any) -> list[tuple[str, torch.Tensor]]:  # noqa: ANN401
         """Convert one Automodel tensor to one or more Kimi HF tensors.
 
         Args:
@@ -296,7 +297,7 @@ class KimiK3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
         result = [(self._add_hf_text_prefix(key), value) for key, value in result]
         result = [(key, self._pad_checkpoint_a_log(key, value)) for key, value in result]
         if kwargs.get("quantization", False):
-            packed_result: list[tuple[str, Any]] = []
+            packed_result: list[tuple[str, torch.Tensor]] = []
             for key, value in result:
                 if re.search(r"\.block_sparse_moe\.experts\.\d+\.w[123]\.weight$", key):
                     load_views = getattr(self, "_mxfp4_load_views", None)
@@ -312,10 +313,10 @@ class KimiK3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
 
     def from_hf(
         self,
-        hf_state_dict: dict[str, Any],
+        hf_state_dict: dict[str, torch.Tensor],
         device_mesh: DeviceMesh | None = None,
         **kwargs: Any,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         """Convert Kimi HF checkpoint keys to Automodel native keys.
 
         Args:
@@ -359,7 +360,7 @@ class KimiK3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
             return "base_model.model." + key.removeprefix("base_model.model.language_model.")
         return key.removeprefix("language_model.")
 
-    def _normalize_checkpoint_tensor(self, key: str, value: Any) -> Any:
+    def _normalize_checkpoint_tensor(self, key: str, value: torch.Tensor) -> torch.Tensor:
         """Remove K3's zero padding from the per-head KDA decay parameter."""
         value = _upcast_fp32_state_tensor(key, value)
         if not key.endswith(".self_attn.A_log") or not isinstance(value, torch.Tensor):
@@ -369,7 +370,7 @@ class KimiK3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
             raise ValueError(f"K3 {key} has {value.shape[-1]} entries, expected at least {num_heads}.")
         return value[..., :num_heads]
 
-    def _pad_checkpoint_a_log(self, key: str, value: Any) -> Any:
+    def _pad_checkpoint_a_log(self, key: str, value: torch.Tensor) -> torch.Tensor:
         """Restore the 128-entry checkpoint storage layout for KDA ``A_log``."""
         if not key.endswith(".self_attn.A_log") or not isinstance(value, torch.Tensor):
             return value
@@ -410,7 +411,7 @@ class KimiK3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
             ),
         ]
 
-    def _dequantize_packed_experts(self, state_dict: dict[str, Any]) -> None:
+    def _dequantize_packed_experts(self, state_dict: dict[str, torch.Tensor]) -> None:
         """Decode packed experts, writing directly into model views when available."""
         grouped: dict[str, dict[str, torch.Tensor]] = {}
         pattern = re.compile(

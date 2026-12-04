@@ -518,10 +518,10 @@ class Step3p7ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPSy
 
     def prepare_model_inputs_for_cp(
         self,
-        batch: dict[str, Any],
+        batch: dict[str, Any],  # noqa: ANN401
         *,
         num_chunks: int = 1,
-    ) -> dict[str, Any]:
+    ) -> dict[str, ContextParallelSharder]:
         """Return a sharder-only CP backend; embed + splice + shard happen in forward.
 
         Embedding and the vision multimodal scatter now run inside ``forward``

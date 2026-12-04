@@ -92,7 +92,7 @@ class GenerationConfig:
     reasoning: str = "none"
 
 
-def _build_manifest(args: argparse.Namespace) -> dict[str, Any]:
+def _build_manifest(args: argparse.Namespace) -> dict[str, str | int | float | None]:
     """Return the regeneration settings that must stay stable across resume.
 
     Fields that change the *content* of the output dataset are included. Fields
@@ -121,7 +121,7 @@ def _build_manifest(args: argparse.Namespace) -> dict[str, Any]:
 
 # Manifest keys introduced after the format shipped, with the value older runs
 # implicitly used. Consulted only when resuming against an existing manifest.
-_MANIFEST_BACKFILL: dict[str, Any] = {"top_k": 0}
+_MANIFEST_BACKFILL: dict[str, str | int | float | None] = {"top_k": 0}
 
 
 def _manifest_path(output_dir: Path) -> Path:
@@ -129,7 +129,7 @@ def _manifest_path(output_dir: Path) -> Path:
     return output_dir / _MANIFEST_NAME
 
 
-def _write_manifest(output_dir: Path, manifest: dict[str, Any]) -> Path:
+def _write_manifest(output_dir: Path, manifest: dict[str, str | int | float | None]) -> Path:
     """Persist the current regeneration config for future ``--resume`` checks."""
     path = _manifest_path(output_dir)
     tmp_path = path.with_suffix(path.suffix + ".tmp")
@@ -140,7 +140,7 @@ def _write_manifest(output_dir: Path, manifest: dict[str, Any]) -> Path:
 
 def _ensure_manifest_compatible(
     output_dir: Path,
-    manifest: dict[str, Any],
+    manifest: dict[str, str | int | float | None],
     *,
     resume: bool,
     existing_shards: set[int],
@@ -218,7 +218,7 @@ def _import_pyarrow_table():
     return pa, pq
 
 
-def _extract_prompt_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+def _extract_prompt_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]] | None:  # noqa: ANN401
     """Return ``messages`` truncated so its tail is *not* an assistant turn.
 
     EAGLE-3 supervision needs an assistant turn produced by the target model.
@@ -261,7 +261,7 @@ def _existing_shard_indices(output_dir: Path) -> set[int]:
 def _write_shard(
     output_dir: Path,
     shard_index: int,
-    rows: list[dict[str, Any]],
+    rows: list[dict[str, Any]],  # noqa: ANN401
 ) -> Path:
     """Write a shard atomically (``.tmp`` then ``os.replace``) so partial writes never linger."""
     pa, pq = _import_pyarrow_table()
@@ -276,11 +276,11 @@ def _write_shard(
 async def _chat_completion(
     session,
     url: str,
-    payload: dict[str, Any],
+    payload: dict[str, Any],  # noqa: ANN401
     *,
     timeout_s: float,
     max_retries: int,
-) -> dict[str, Any]:
+) -> dict[str, Any]:  # noqa: ANN401
     """POST ``payload`` to ``url`` and return the assistant message dict, with bounded retries."""
     aiohttp = _import_aiohttp()
     last_err: Exception | None = None
@@ -312,14 +312,14 @@ async def _chat_completion(
 async def _regenerate_one(
     session,
     url: str,
-    prompt: list[dict[str, Any]],
+    prompt: list[dict[str, Any]],  # noqa: ANN401
     gen_cfg: GenerationConfig,
     *,
     timeout_s: float,
     max_retries: int,
-) -> list[dict[str, Any]]:
+) -> list[dict[str, Any]]:  # noqa: ANN401
     """Call the target server once and return ``prompt + [assistant]``."""
-    payload: dict[str, Any] = {
+    payload: dict[str, Any] = {  # noqa: ANN401
         "model": gen_cfg.model,
         "messages": prompt,
         "max_tokens": gen_cfg.max_new_tokens,
@@ -336,7 +336,7 @@ async def _regenerate_one(
         # server to ignore, silently leaving thinking enabled.
         payload["chat_template_kwargs"] = {"enable_thinking": False}
     msg = await _chat_completion(session, url, payload, timeout_s=timeout_s, max_retries=max_retries)
-    resp_msg: dict[str, Any] = {"role": "assistant", "content": msg.get("content", "")}
+    resp_msg: dict[str, str | None] = {"role": "assistant", "content": msg.get("content", "")}
     if gen_cfg.reasoning == "save":
         reasoning_content = msg.get("reasoning_content")
         if reasoning_content:
@@ -347,13 +347,13 @@ async def _regenerate_one(
 async def _process_shard(
     session,
     url: str,
-    shard_samples: list[tuple[int, list[dict[str, Any]], list[dict[str, Any]]]],
+    shard_samples: list[tuple[int, list[dict[str, Any]], list[dict[str, Any]]]],  # noqa: ANN401
     gen_cfg: GenerationConfig,
     *,
     concurrency: int,
     timeout_s: float,
     max_retries: int,
-) -> list[dict[str, Any]]:
+) -> list[dict[str, Any]]:  # noqa: ANN401
     """Run a single shard's prompts through the target server with bounded concurrency.
 
     ``shard_samples`` items are ``(global_index, original_messages, prompt_messages)``;
@@ -361,9 +361,9 @@ async def _process_shard(
     written rows can preserve the original for traceability.
     """
     semaphore = asyncio.Semaphore(concurrency)
-    results: list[dict[str, Any] | None] = [None] * len(shard_samples)
+    results: list[dict[str, Any] | None] = [None] * len(shard_samples)  # noqa: ANN401
 
-    async def _worker(slot: int, original: list[dict[str, Any]], prompt: list[dict[str, Any]]):
+    async def _worker(slot: int, original: list[dict[str, Any]], prompt: list[dict[str, Any]]):  # noqa: ANN401
         async with semaphore:
             new_messages = await _regenerate_one(
                 session,
@@ -383,9 +383,9 @@ async def _process_shard(
 
 
 def _iter_samples(
-    dataset: Any,
+    dataset: Any,  # noqa: ANN401
     messages_column: str,
-) -> Any:
+) -> Any:  # noqa: ANN401
     """Yield rows' ``messages_column`` from an HF dataset or a list of dicts."""
     for row in dataset:
         yield row[messages_column]
@@ -434,7 +434,7 @@ async def _run(args: argparse.Namespace) -> int:
     completed = 0
     skipped = 0
     usable_prompts = 0
-    shard_samples: list[tuple[int, list[dict[str, Any]], list[dict[str, Any]]]] = []
+    shard_samples: list[tuple[int, list[dict[str, Any]], list[dict[str, Any]]]] = []  # noqa: ANN401
 
     async def _flush_shard(shard_index: int) -> None:
         nonlocal completed, shard_samples

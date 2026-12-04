@@ -41,7 +41,7 @@ adapter only normalises the surrounding key names and splits the fused QKV.
 """
 
 import re
-from typing import Any, Optional
+from typing import Optional
 
 import torch
 from torch.distributed.device_mesh import DeviceMesh
@@ -111,10 +111,10 @@ class BailingMoeV2StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapt
 
     def from_hf(
         self,
-        hf_state_dict: dict[str, Any],
+        hf_state_dict: dict[str, torch.Tensor],
         device_mesh: Optional["DeviceMesh"] = None,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         for key in hf_state_dict.keys():
             if ".mlp.experts." in key and key.endswith(".weight"):
                 self._uses_model_prefix = key.startswith("model.")
@@ -123,9 +123,9 @@ class BailingMoeV2StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapt
         renamed = self._split_fused_qkv_and_rename(hf_state_dict)
         return self._from_hf_w_merged_experts(renamed, device_mesh)
 
-    def _split_fused_qkv_and_rename(self, hf_state_dict: dict[str, Any]) -> dict[str, Any]:
+    def _split_fused_qkv_and_rename(self, hf_state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         """Split each fused ``query_key_value`` weight into q/k/v and apply renames."""
-        out: dict[str, Any] = {}
+        out: dict[str, torch.Tensor] = {}
         num_heads = self.config.num_attention_heads
         num_kv_heads = self.config.num_key_value_heads
         head_dim = self.config.head_dim
@@ -156,13 +156,13 @@ class BailingMoeV2StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapt
 
     def to_hf(
         self,
-        state_dict: dict[str, Any],
+        state_dict: dict[str, torch.Tensor],
         exclude_key_regex: str | None = None,
         quantization: bool = False,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         del quantization  # Bailing MoE V2 ships BF16 only; no FP8 path.
-        hf_state_dict: dict[str, Any] = {}
+        hf_state_dict: dict[str, torch.Tensor] = {}
 
         # Collect q/k/v per layer so we can re-fuse them.
         pending_qkv: dict[str, dict[str, torch.Tensor]] = {}
@@ -196,7 +196,7 @@ class BailingMoeV2StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapt
 
         return hf_state_dict
 
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: torch.Tensor, **kwargs) -> list[tuple[str, torch.Tensor]]:
         """Convert a single native tensor to HuggingFace format.
 
         ``q_proj`` / ``k_proj`` / ``v_proj`` tensors cannot be re-fused without

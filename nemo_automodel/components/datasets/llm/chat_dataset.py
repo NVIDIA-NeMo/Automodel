@@ -163,7 +163,7 @@ def _load_openai_messages(
     if not files:
         raise RuntimeError("No data files provided")
 
-    rows: List[Dict[str, Any]] = []
+    rows: List[Dict[str, Any]] = []  # noqa: ANN401
 
     def _read_file(fp: str) -> None:
         p = Path(fp)
@@ -214,25 +214,25 @@ def _load_openai_messages(
     return rows
 
 
-def _normalize_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _normalize_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:  # noqa: ANN401
     """Ensure messages list is valid and content fields are strings for system/user/assistant.
 
     - Keeps tool_calling fields if present (e.g., tool calls in assistant messages, tool role messages).
     - If content is a list of parts, only keep text parts.
     """
 
-    def _normalize_content(value: Any) -> str:
+    def _normalize_content(value: Any) -> str:  # noqa: ANN401
         if isinstance(value, list):
             return " ".join(part["text"] for part in value if isinstance(part, dict) and "text" in part)
         if value is None:
             return ""
         return str(value)
 
-    def _normalize_tool_calls(tool_calls: Any) -> List[Dict[str, Any]]:
+    def _normalize_tool_calls(tool_calls: Any) -> List[Dict[str, Any]]:  # noqa: ANN401
         if not isinstance(tool_calls, list):
             raise ValueError("assistant message `tool_calls` must be a list")
 
-        normalized_tool_calls: List[Dict[str, Any]] = []
+        normalized_tool_calls: List[Dict[str, Any]] = []  # noqa: ANN401
         for idx, tool_call in enumerate(tool_calls):
             if not isinstance(tool_call, dict):
                 raise ValueError(f"assistant message `tool_calls[{idx}]` must be a dict")
@@ -273,7 +273,7 @@ def _normalize_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
         return normalized_tool_calls
 
-    norm: List[Dict[str, Any]] = []
+    norm: List[Dict[str, Any]] = []  # noqa: ANN401
     for m in messages:
         role = m.get("role")
         out = dict(m)
@@ -319,7 +319,7 @@ _SHAREGPT_ROLE_MAP = {
 }
 
 
-def _conversations_to_messages(conversations: Any) -> List[Dict[str, Any]]:
+def _conversations_to_messages(conversations: Any) -> List[Dict[str, Any]]:  # noqa: ANN401
     """Convert a ShareGPT ``conversations`` list to OpenAI ``messages``.
 
     ShareGPT-style rows store turns as ``{"from": <role>, "value": <text>}`` under
@@ -329,7 +329,7 @@ def _conversations_to_messages(conversations: Any) -> List[Dict[str, Any]]:
     """
     if not isinstance(conversations, list):
         raise ValueError(f"`conversations` must be a list of turns, got {type(conversations).__name__}")
-    messages: List[Dict[str, Any]] = []
+    messages: List[Dict[str, Any]] = []  # noqa: ANN401
     for turn in conversations:
         if not isinstance(turn, dict):
             raise ValueError(f"Each `conversations` turn must be a dict, got {type(turn).__name__}")
@@ -380,7 +380,7 @@ class ChatDatasetConfig:
     mask_generation_prompt: bool = False
     """If ``True``, exclude the template-supplied prefix of each assistant turn (role header and any
     empty reasoning block such as ``<think></think>``) from the loss mask."""
-    chat_template_kwargs: dict[str, Any] | None = None
+    chat_template_kwargs: dict[str, Any] | None = None  # noqa: ANN401
     """Extra chat template variables (e.g. ``{enable_thinking: false}``) for every render."""
 
     def build(self, *, tokenizer: "PreTrainedTokenizerBase | None") -> "ChatDataset":
@@ -434,7 +434,7 @@ class ChatDataset(Dataset):
         unshifted: bool = False,
         skip_invalid_samples: bool = False,
         mask_generation_prompt: bool = False,
-        chat_template_kwargs: dict[str, Any] | None = None,
+        chat_template_kwargs: dict[str, Any] | None = None,  # noqa: ANN401
     ) -> None:
         """Load OpenAI-format chat rows and tokenize via the chat template.
 

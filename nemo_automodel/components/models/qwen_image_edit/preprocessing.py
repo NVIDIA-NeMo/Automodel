@@ -726,7 +726,7 @@ def _image_to_tensor(image: Image.Image, *, device: torch.device, dtype: torch.d
 
 
 def _encode_vae_image(
-    vae: Any,
+    vae: Any,  # noqa: ANN401
     image: Image.Image,
     *,
     device: torch.device,
@@ -758,7 +758,7 @@ def _encode_vae_image(
     return normalized[0, :, 0].detach().to(device="cpu", dtype=storage_dtype)
 
 
-def _verify_vae_latent(vae: Any, latent: torch.Tensor, *, device: torch.device) -> None:
+def _verify_vae_latent(vae: Any, latent: torch.Tensor, *, device: torch.device) -> None:  # noqa: ANN401
     """Decode a cached latent and require a finite RGB result.
 
     Args:

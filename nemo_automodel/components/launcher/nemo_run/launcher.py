@@ -50,7 +50,7 @@ class NemoRunLauncher(Launcher):
     available at ``/nemo_run/code/automodel_config.yaml`` inside the container.
     """
 
-    def _resolve_executor(self, nr_config: NemoRunConfig) -> Any:
+    def _resolve_executor(self, nr_config: NemoRunConfig) -> Any:  # noqa: ANN401
         """Load a named executor or build a local one."""
         try:
             import nemo_run as run
@@ -69,7 +69,7 @@ class NemoRunLauncher(Launcher):
         return executor
 
     @staticmethod
-    def _configure_torchrun(executor: Any, devices: int) -> None:
+    def _configure_torchrun(executor: Any, devices: int) -> None:  # noqa: ANN401
         """Enable the native NeMo-Run Torchrun launcher on *executor*.
 
         Sets ``executor.launcher = "torchrun"`` and
@@ -81,7 +81,7 @@ class NemoRunLauncher(Launcher):
             executor.torchrun_nproc_per_node = devices
 
     @staticmethod
-    def _setup_packager(executor: Any, config_path: str) -> None:
+    def _setup_packager(executor: Any, config_path: str) -> None:  # noqa: ANN401
         """Configure a ``PatternPackager`` that ships the config YAML.
 
         The packager tars the config file and NeMo-Run extracts it into

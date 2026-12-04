@@ -47,8 +47,8 @@ class Qwen3_8_FlashNextTextConfig(PretrainedConfig):
         tie_word_embeddings: bool = False,
         dtype: str = "bfloat16",
         rope_theta: float | None = None,
-        rope_scaling: dict[str, Any] | None = None,
-        rope_parameters: dict[str, Any] | None = None,
+        rope_scaling: dict[str, Any] | None = None,  # noqa: ANN401
+        rope_parameters: dict[str, Any] | None = None,  # noqa: ANN401
         partial_rotary_factor: float | None = None,
         full_attention_interval: int = 4,
         layer_types: list[str] | None = None,
@@ -90,7 +90,7 @@ class Qwen3_8_FlashNextTextConfig(PretrainedConfig):
         qsa_indexer_query_chunk_size: int | None = None,
         qsa_reuse_routes_on_recompute: bool = True,
         # Multi-token prediction.
-        mtp: dict[str, Any] | None = None,
+        mtp: dict[str, Any] | None = None,  # noqa: ANN401
         mtp_num_hidden_layers: int = 1,
         mtp_use_dedicated_embeddings: bool = False,
         pad_token_id: int | None = None,
@@ -324,15 +324,15 @@ class Qwen3_8_FlashNextConfig(PretrainedConfig):
 
     def __init__(
         self,
-        text_config: dict[str, Any] | Qwen3_8_FlashNextTextConfig | None = None,
-        vision_config: dict[str, Any] | Qwen3_8_FlashNextVisionConfig | None = None,
+        text_config: dict[str, Any] | Qwen3_8_FlashNextTextConfig | None = None,  # noqa: ANN401
+        vision_config: dict[str, Any] | Qwen3_8_FlashNextVisionConfig | None = None,  # noqa: ANN401
         image_token_id: int = 248056,
         video_token_id: int = 248057,
         vision_start_token_id: int = 248053,
         vision_end_token_id: int = 248054,
         language_model_only: bool = False,
         tie_word_embeddings: bool = False,
-        rope_parameters: dict[str, Any] | None = None,
+        rope_parameters: dict[str, Any] | None = None,  # noqa: ANN401
         architectures: list[str] | None = None,
         **kwargs: Any,
     ) -> None:

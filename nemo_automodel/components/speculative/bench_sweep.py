@@ -222,11 +222,11 @@ def _warn_if_sglang_stats_will_be_cumulative(args: argparse.Namespace, num_datas
         )
 
 
-async def _run_sweep(args: argparse.Namespace, specs: list[DatasetSpec]) -> list[dict[str, Any]]:
+async def _run_sweep(args: argparse.Namespace, specs: list[DatasetSpec]) -> list[dict[str, str | int | float | None]]:
     """Run one benchmark per dataset spec; one dataset's failure does not abort the sweep."""
     engine = _ENGINE_MODULES[args.engine]
     _warn_if_sglang_stats_will_be_cumulative(args, len(specs))
-    results: list[dict[str, Any]] = []
+    results: list[dict[str, str | int | float | None]] = []
     for spec in specs:
         dataset_args = _dataset_args(args, spec)
         logger.info("[%s] benchmarking %s (engine=%s)", spec.name, spec.input_data, args.engine)
@@ -250,7 +250,7 @@ async def _run_sweep(args: argparse.Namespace, specs: list[DatasetSpec]) -> list
     return results
 
 
-def _weighted_mean(ok_results: list[dict[str, Any]], key: str) -> float | None:
+def _weighted_mean(ok_results: list[dict[str, Any]], key: str) -> float | None:  # noqa: ANN401
     """Completed-weighted mean of ``key`` over already-filtered (error-free) results."""
     pairs = [(r[key], r.get("completed", 0)) for r in ok_results if r.get(key) is not None]
     weight = sum(w for _, w in pairs)
@@ -259,7 +259,7 @@ def _weighted_mean(ok_results: list[dict[str, Any]], key: str) -> float | None:
     return sum(v * w for v, w in pairs) / weight
 
 
-def _aggregate(results: list[dict[str, Any]]) -> dict[str, Any]:
+def _aggregate(results: list[dict[str, Any]]) -> dict[str, Any]:  # noqa: ANN401
     """Completed-weighted rollup of accept_length / acceptance_rate / throughput / speedup."""
     ok = [r for r in results if "error" not in r]
     return {
@@ -273,7 +273,7 @@ def _aggregate(results: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _fmt(value: Any, digits: int = 3) -> str:
+def _fmt(value: str | int | float | None, digits: int = 3) -> str:
     if value is None:
         return "n/a"
     if isinstance(value, float):
@@ -281,7 +281,7 @@ def _fmt(value: Any, digits: int = 3) -> str:
     return str(value)
 
 
-def _row_line(name: str, row: dict[str, Any]) -> str:
+def _row_line(name: str, row: dict[str, str | int | float | None]) -> str:
     """Format one fixed-width row (a dataset result or the aggregate) sharing one column layout."""
     if "error" in row:
         return f"{name:<12} {'ERROR':>9} {row['error']}"
@@ -292,7 +292,7 @@ def _row_line(name: str, row: dict[str, Any]) -> str:
     )
 
 
-def _print_table(results: list[dict[str, Any]], aggregate: dict[str, Any]) -> None:
+def _print_table(results: list[dict[str, Any]], aggregate: dict[str, Any]) -> None:  # noqa: ANN401
     """Hand-rolled fixed-width table: one row per dataset, an error row for failures, then the aggregate."""
     header = f"{'dataset':<12} {'completed':>9} {'accept_len':>10} {'accept_rate':>11} {'tok/s':>10} {'speedup':>8}"
     rule = "-" * len(header)

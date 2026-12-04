@@ -23,10 +23,10 @@ class Launcher(ABC):
     @abstractmethod
     def launch(
         self,
-        config: Dict[str, Any],
+        config: Dict[str, Any],  # noqa: ANN401
         config_path: Path,
         recipe_target: str,
-        launcher_config: Any,
+        launcher_config: Any,  # noqa: ANN401
         extra_args: List[str] | None = None,
     ) -> int:
         """Launch a recipe job.

@@ -74,7 +74,7 @@ class DiffusionGemmaStateDictAdapter(StateDictAdapter):
 
     def __init__(
         self,
-        config: Any,
+        config: Any,  # noqa: ANN401
         moe_config: MoEConfig,
         backend: BackendConfig,
         dtype: torch.dtype = torch.float32,
@@ -89,10 +89,10 @@ class DiffusionGemmaStateDictAdapter(StateDictAdapter):
     # ------------------------------------------------------------------
     def from_hf(
         self,
-        hf_state_dict: dict[str, Any],
+        hf_state_dict: dict[str, torch.Tensor],
         device_mesh: DeviceMesh | None = None,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         n_experts = self.moe_config.n_routed_experts
         if device_mesh is not None:
             start_expert, end_expert = state_dict_utils.get_expert_range_for_rank_from_mesh(device_mesh, n_experts)
@@ -106,7 +106,7 @@ class DiffusionGemmaStateDictAdapter(StateDictAdapter):
             rank = None
 
         expert_buffers: dict[str, dict[str, torch.Tensor]] = defaultdict(dict)
-        state_dict: dict[str, Any] = {}
+        state_dict: dict[str, torch.Tensor] = {}
         embed_weight: torch.Tensor | None = None
 
         for key, value in hf_state_dict.items():
@@ -253,14 +253,14 @@ class DiffusionGemmaStateDictAdapter(StateDictAdapter):
     # ------------------------------------------------------------------
     def to_hf(
         self,
-        state_dict: dict[str, Any],
+        state_dict: dict[str, torch.Tensor],
         exclude_key_regex: str | None = None,
         quantization: bool = False,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         device_mesh: DeviceMesh | None = kwargs.get("device_mesh")
         n_experts = self.moe_config.n_routed_experts
-        hf_state_dict: dict[str, Any] = {}
+        hf_state_dict: dict[str, torch.Tensor] = {}
 
         for fqn, tensor in state_dict.items():
             # lm_head is tied to the embedding; the checkpoint omits it.
@@ -310,7 +310,7 @@ class DiffusionGemmaStateDictAdapter(StateDictAdapter):
 
         return hf_state_dict
 
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: torch.Tensor, **kwargs) -> list[tuple[str, torch.Tensor]]:
         """Convert a single native tensor back to HF format (weight-streaming refit).
 
         Mirrors :meth:`to_hf` per-tensor: router rename, expert transpose +

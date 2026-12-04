@@ -28,7 +28,7 @@ from typing import Any
 
 import torch
 from torch import nn
-from transformers import PreTrainedModel
+from transformers import PretrainedConfig, PreTrainedModel
 from transformers.modeling_outputs import BaseModelOutput, MaskedLMOutput
 from transformers.models.ministral3.configuration_ministral3 import Ministral3Config
 
@@ -72,7 +72,7 @@ class NemotronForDecision(PreTrainedModel):
         self.post_init()
 
     @classmethod
-    def supports_config(cls, config: Any) -> bool:
+    def supports_config(cls, config: PretrainedConfig) -> bool:
         """True for text Ministral 3 decision checkpoints (no vision tower, no quantization)."""
         return (
             getattr(config, "model_type", None) == "ministral3"

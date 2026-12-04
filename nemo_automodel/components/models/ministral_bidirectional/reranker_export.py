@@ -54,7 +54,10 @@ class Mistral3RerankerStateDictAdapter(StateDictAdapter):
         return {"language_model.score.weight" if k == "score.weight" else k: v for k, v in state_dict.items()}
 
     def from_hf(
-        self, hf_state_dict: dict[str, torch.Tensor], device_mesh: "DeviceMesh | None" = None, **kwargs: Any
+        self,
+        hf_state_dict: dict[str, torch.Tensor],
+        device_mesh: "DeviceMesh | None" = None,
+        **kwargs: Any,
     ) -> dict[str, torch.Tensor]:
         """Restore the native head name, accepting legacy score.weight checkpoints too.
 
@@ -88,7 +91,10 @@ class Mistral3RerankerStateDictAdapter(StateDictAdapter):
         return {"language_model.score.weight": dtype_names[weight.dtype]}
 
     def convert_single_tensor_to_hf(
-        self, fqn: str, tensor: torch.Tensor, **kwargs: Any
+        self,
+        fqn: str,
+        tensor: torch.Tensor,
+        **kwargs: Any,
     ) -> list[tuple[str, torch.Tensor]]:
         """Rename one parameter without gathering or copying it.
 

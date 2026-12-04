@@ -227,7 +227,7 @@ class Mistral3BidirectionalConfig(Mistral3Config):
                 self.text_config = Ministral3BidirectionalConfig(**self.text_config)
         super().__post_init__(**kwargs)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:  # noqa: ANN401
         """Serialize pooling under its public configuration key."""
         config_dict = super().to_dict()
         config_dict.pop("_pooling", None)

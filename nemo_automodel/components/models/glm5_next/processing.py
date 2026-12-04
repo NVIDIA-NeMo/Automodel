@@ -34,7 +34,7 @@ _IMAGE_PLACEHOLDER = """{%- if media_type == 'image' -%}
                 {%- endif -%}"""
 
 
-def _load_processor_config(path_or_id: str, **kwargs: Any) -> dict[str, Any]:
+def _load_processor_config(path_or_id: str, **kwargs: Any) -> dict[str, Any]:  # noqa: ANN401
     local = os.path.join(path_or_id, "processor_config.json")
     if not os.path.isfile(local):
         from huggingface_hub import hf_hub_download

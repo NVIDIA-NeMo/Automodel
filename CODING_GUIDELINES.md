@@ -76,7 +76,13 @@ not yet comply; use these guidelines to guide changes within your task's scope.
   This is a syntax check, not type inference or cross-module alias resolution;
   `ty` and caller/implementation review remain necessary. Runtime `object()`
   sentinels and `Literal`/`Annotated` metadata are unaffected.
-- **Avoid `Any`.** It effectively bypasses type checking for affected values and hides errors.
+- **Do not use `Any`.** It effectively bypasses type checking for affected values and hides errors.
+  `tools/lint_no_any.py` rejects every reference to `typing.Any` outside `tests/`, including
+  nested, quoted, alias, `cast`, and type-comment uses. The one exemption is a bare
+  `*args: Any` or `**kwargs: Any`, as with Ruff's `allow-star-arg-any`. Do not swap in `object`
+  to silence it; the annotation policy above still applies. When a value is genuinely opaque,
+  such as an object owned by an untyped third-party API, end the line that contains `Any` with
+  `# noqa: ANN401`. There is no file-level opt-out.
 - **Avoid reflection.** Do not access members by string name or choose behavior by inspecting objects at runtime,
   as with `getattr`, `hasattr`, `setattr`, `isinstance` or `type()` dispatch, `inspect.signature`, `__dict__`, or
   `vars()`. Reflection hides contracts from type checking, and a renamed member silently changes behavior instead

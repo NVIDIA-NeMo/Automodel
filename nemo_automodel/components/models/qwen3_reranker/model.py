@@ -254,7 +254,10 @@ class Qwen3RerankerForCausalReranking(Qwen3ForCausalLM):
 
     @classmethod
     def from_pretrained(
-        cls, pretrained_model_name_or_path: str | PathLike[str] | None, *args: Any, **kwargs: Any
+        cls,
+        pretrained_model_name_or_path: str | PathLike[str] | None,
+        *args: Any,
+        **kwargs: Any,
     ) -> "Qwen3RerankerForCausalReranking":
         """Load weights and resolve the "yes"/"no" token ids if not already set.
 

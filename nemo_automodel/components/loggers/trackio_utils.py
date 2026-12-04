@@ -39,10 +39,10 @@ class TrackioLogger:
         run: The ``trackio.Run`` to log to.
     """
 
-    def __init__(self, run: Any) -> None:
+    def __init__(self, run: Any) -> None:  # noqa: ANN401
         self.run = run
 
-    def log_metrics(self, metrics: Mapping[str, Any], step: int) -> None:
+    def log_metrics(self, metrics: Mapping[str, Any], step: int) -> None:  # noqa: ANN401
         """Log a metrics dictionary at ``step``.
 
         Args:

@@ -1455,7 +1455,7 @@ class MiMoV2FlashForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
                     modules.append(fqn)
         return stage_modules
 
-    def prepare_model_inputs_for_cp(self, batch: dict[str, Any], *, num_chunks: int = 1) -> dict[str, Any]:
+    def prepare_model_inputs_for_cp(self, batch: dict[str, Any], *, num_chunks: int = 1) -> dict[str, Any]:  # noqa: ANN401
         """Install MiMo's model-local adapter around framework TE THD sharding."""
         if self.backend.attn != "te":
             raise ValueError(f"MiMo context parallelism requires model.backend.attn='te'; got {self.backend.attn!r}.")

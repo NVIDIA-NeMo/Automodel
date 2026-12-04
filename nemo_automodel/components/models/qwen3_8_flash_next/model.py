@@ -128,7 +128,7 @@ class Qwen3_8_FlashNextTextModelBackend(nn.Module):
         backend: BackendConfig,
         *,
         moe_config: MoEConfig | None = None,
-        moe_overrides: dict[str, Any] | None = None,
+        moe_overrides: dict[str, Any] | None = None,  # noqa: ANN401
         engram_process_group: dist.ProcessGroup | None = None,
         engram_table_config: Qwen3_8_FlashNextEngramTableConfig | None = None,
     ) -> None:
@@ -145,7 +145,7 @@ class Qwen3_8_FlashNextTextModelBackend(nn.Module):
         self.vocab_size = config.vocab_size
         self.model_dtype = _resolve_model_dtype(config)
 
-        moe_defaults: dict[str, Any] = {
+        moe_defaults: dict[str, Any] = {  # noqa: ANN401
             "dim": config.hidden_size,
             "inter_dim": config.hidden_size,
             "moe_inter_dim": config.moe_intermediate_size,
@@ -446,7 +446,7 @@ class Qwen3_8_FlashNextModel(nn.Module):
         backend: BackendConfig,
         *,
         moe_config: MoEConfig | None = None,
-        moe_overrides: dict[str, Any] | None = None,
+        moe_overrides: dict[str, Any] | None = None,  # noqa: ANN401
         engram_process_group: dist.ProcessGroup | None = None,
         engram_table_config: Qwen3_8_FlashNextEngramTableConfig | None = None,
     ) -> None:
@@ -570,7 +570,7 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
         engram_process_group: dist.ProcessGroup | None = None,
         engram_table_config: Qwen3_8_FlashNextEngramTableConfig | None = None,
         logits_dtype: torch.dtype | None = None,
-        moe_overrides: dict[str, Any] | None = None,
+        moe_overrides: dict[str, Any] | None = None,  # noqa: ANN401
     ) -> None:
         reject_unsupported_tie_word_embeddings(type(self), config)
         if not config.language_model_only:
@@ -742,7 +742,7 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
         outputs_meta = (torch.empty(microbatch_size, seq_len, output_width, device="meta", dtype=output_dtype),)
         return inputs_meta, outputs_meta
 
-    def prepare_model_inputs_for_cp(self, batch: dict[str, Any], *, num_chunks: int = 1) -> dict[str, Any]:
+    def prepare_model_inputs_for_cp(self, batch: dict[str, Any], *, num_chunks: int = 1) -> dict[str, Any]:  # noqa: ANN401
         """Return Qwen3.8-Flash-Next's contiguous model-owned CP batch sharder.
 
         Args:

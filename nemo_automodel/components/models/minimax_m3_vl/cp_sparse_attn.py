@@ -305,13 +305,13 @@ class MiniMaxM3CPSparseAttention(MiniMaxM3Attention):
     Dense layers (0-2) are untouched; they use the standard DTensor-SDPA CP path.
     """
 
-    _cp_mesh: Any
+    _cp_mesh: Any  # noqa: ANN401
 
-    def __init__(self, config: Any, backend: Any, *, is_sparse_attention_layer: bool = True):
+    def __init__(self, config: Any, backend: Any, *, is_sparse_attention_layer: bool = True):  # noqa: ANN401
         super().__init__(config, backend, is_sparse_attention_layer=is_sparse_attention_layer)
         self._cp_mesh = None
 
-    def setup_cp_attention(self, cp_mesh: Any) -> None:
+    def setup_cp_attention(self, cp_mesh: dist.DeviceMesh) -> None:
         """Install the CP submesh consumed by :meth:`_cp_forward` (model-owned CP).
 
         Called post-FSDP by the MoE parallelizer's ``apply_cp`` for each sparse

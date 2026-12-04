@@ -55,7 +55,7 @@ logger = logging.getLogger(__name__)
 _TORCH_MUON = getattr(torch.optim, "Muon", None)
 
 
-def is_dion_optimizer(optimizer_factory: Any) -> bool:
+def is_dion_optimizer(optimizer_factory: Any) -> bool:  # noqa: ANN401
     """Return whether an optimizer factory targets a Dion-family optimizer.
 
     PyTorch's native ``torch.optim.Muon`` is not one, although it matches ``dion.Muon`` by name.
@@ -80,7 +80,7 @@ def _separate_param_groups(
     *,
     supports_batched_matrices: bool = False,
     use_matrix_layout: bool = False,
-) -> list[dict[str, Any]]:
+) -> list[dict[str, Any]]:  # noqa: ANN401
     """
     Separate model parameters into groups for Dion/Muon optimizers.
 
@@ -143,7 +143,7 @@ def _separate_param_groups(
     effective_scalar_lr = scalar_lr if scalar_lr is not None else base_lr
     effective_embed_lr = embed_lr if embed_lr is not None else effective_scalar_lr
 
-    param_groups: list[dict[str, Any]] = [
+    param_groups: list[dict[str, Any]] = [  # noqa: ANN401
         dict(params=matrix_params),
         dict(
             params=vector_params,
@@ -205,9 +205,9 @@ def build_dion_optimizer(
     config: "_DionFamilyConfig",
     model: nn.Module,
     *,
-    device_mesh: Any | None = None,
+    device_mesh: DeviceMesh | None = None,
     mesh_kwarg: str | None = "distributed_mesh",
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], dict[str, DeviceMesh]]:  # noqa: ANN401
     """
     Build the parameter groups and resolve the device mesh for a Dion-family
     optimizer.
@@ -269,7 +269,7 @@ def build_dion_optimizer(
     )
 
     dion_mesh = get_dion_mesh(device_mesh)
-    mesh_kwargs: dict[str, Any] = {}
+    mesh_kwargs: dict[str, DeviceMesh] = {}
     if mesh_kwarg is not None and dion_mesh is not None:
         mesh_kwargs[mesh_kwarg] = dion_mesh
 

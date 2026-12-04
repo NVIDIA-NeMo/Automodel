@@ -17,7 +17,7 @@
 import math
 from collections import OrderedDict
 from dataclasses import Field, fields, is_dataclass
-from typing import Any, ClassVar, Protocol
+from typing import ClassVar, Protocol
 
 import torch
 import torch.distributed as dist
@@ -189,7 +189,7 @@ def _unflatten_mok_tensor_dataclass(
 ) -> tuple[_MoKTensorRecord, int]:
     """Reconstruct a MoK dataclass from checkpoint-managed saved tensors."""
     dataclass_type, field_layout = spec
-    values: dict[str, Any] = {}
+    values: dict[str, torch.Tensor | tuple[torch.Tensor, ...]] = {}
     for name, count in field_layout:
         end = offset + count
         if end > len(tensors):

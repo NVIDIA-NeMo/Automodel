@@ -54,7 +54,7 @@ class BaseModelProcessor(ABC):
         raise NotImplementedError(f"{self.__class__.__name__} does not specify a default model name")
 
     @abstractmethod
-    def load_models(self, model_name: str, device: str) -> Dict[str, Any]:
+    def load_models(self, model_name: str, device: str) -> Dict[str, Any]:  # noqa: ANN401
         """
         Load all required models for this architecture.
 
@@ -71,7 +71,7 @@ class BaseModelProcessor(ABC):
     def encode_image(
         self,
         image_tensor: torch.Tensor,
-        models: Dict[str, Any],
+        models: Dict[str, Any],  # noqa: ANN401
         device: str,
     ) -> torch.Tensor:
         """
@@ -91,7 +91,7 @@ class BaseModelProcessor(ABC):
     def encode_text(
         self,
         prompt: str,
-        models: Dict[str, Any],
+        models: Dict[str, Any],  # noqa: ANN401
         device: str,
     ) -> Dict[str, torch.Tensor]:
         """
@@ -111,7 +111,7 @@ class BaseModelProcessor(ABC):
     def verify_latent(
         self,
         latent: torch.Tensor,
-        models: Dict[str, Any],
+        models: Dict[str, Any],  # noqa: ANN401
         device: str,
     ) -> bool:
         """
@@ -132,8 +132,8 @@ class BaseModelProcessor(ABC):
         self,
         latent: torch.Tensor,
         text_encodings: Dict[str, torch.Tensor],
-        metadata: Dict[str, Any],
-    ) -> Dict[str, Any]:
+        metadata: Dict[str, Any],  # noqa: ANN401
+    ) -> Dict[str, Any]:  # noqa: ANN401
         """
         Construct the cache dictionary to save.
 
@@ -155,7 +155,7 @@ class BaseModelProcessor(ABC):
         """
         pass
 
-    def target_resolution(self, width: int, height: int, bucket: Dict[str, Any]) -> tuple[int, int]:
+    def target_resolution(self, width: int, height: int, bucket: Dict[str, Any]) -> tuple[int, int]:  # noqa: ANN401
         """Return the ``(width, height)`` an image of this size is resized and center-cropped to.
 
         The default is the resolution of ``bucket``, the calculator's best bucket for the image. Override for
@@ -187,7 +187,7 @@ class BaseModelProcessor(ABC):
         image_tensor = image_tensor.permute(2, 0, 1).unsqueeze(0)
         return image_tensor
 
-    def get_vae_scaling_factor(self, models: Dict[str, Any]) -> float:
+    def get_vae_scaling_factor(self, models: Dict[str, Any]) -> float:  # noqa: ANN401
         """
         Get the VAE scaling factor for this model.
 

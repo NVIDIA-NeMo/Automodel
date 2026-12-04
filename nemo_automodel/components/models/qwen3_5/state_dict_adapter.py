@@ -29,6 +29,9 @@ from __future__ import annotations
 import re
 from typing import Any
 
+import torch
+from torch.distributed.device_mesh import DeviceMesh
+
 from nemo_automodel.components.checkpoint.state_dict_adapter import StateDictAdapter
 from nemo_automodel.components.models.common.gated_delta_net_fp32 import (
     forced_gated_delta_net_fp32_dtype_mapping,
@@ -80,8 +83,8 @@ class Qwen3_5DenseStateDictAdapter(StateDictAdapter):
     def __init__(self, *, route_linear_attn_fp32_params: bool = True) -> None:
         self.route_linear_attn_fp32_params = route_linear_attn_fp32_params
 
-    def to_hf(self, state_dict: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-        hf_state_dict: dict[str, Any] = {}
+    def to_hf(self, state_dict: dict[str, torch.Tensor], **kwargs: Any) -> dict[str, torch.Tensor]:
+        hf_state_dict: dict[str, Any] = {}  # noqa: ANN401
         for key, value in state_dict.items():
             hf_key = map_qwen3_5_mtp_to_hf_key(_strip_fp32_prefix(key))
             hf_state_dict[hf_key] = upcast_gated_delta_net_fp32_state_tensor(hf_key, value)
@@ -89,22 +92,22 @@ class Qwen3_5DenseStateDictAdapter(StateDictAdapter):
 
     def from_hf(
         self,
-        hf_state_dict: dict[str, Any],
-        device_mesh: Any | None = None,
+        hf_state_dict: dict[str, torch.Tensor],
+        device_mesh: DeviceMesh | None = None,
         **kwargs: Any,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         del device_mesh, kwargs
-        native_state_dict: dict[str, Any] = {}
+        native_state_dict: dict[str, Any] = {}  # noqa: ANN401
         for key, value in hf_state_dict.items():
             native_key = self._map_from_hf_key(key)
             native_state_dict[native_key] = upcast_gated_delta_net_fp32_state_tensor(native_key, value)
         return native_state_dict
 
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs: Any) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: torch.Tensor, **kwargs: Any) -> list[tuple[str, Any]]:  # noqa: ANN401
         hf_key = map_qwen3_5_mtp_to_hf_key(_strip_fp32_prefix(fqn))
         return [(hf_key, upcast_gated_delta_net_fp32_state_tensor(hf_key, tensor))]
 
-    def forced_hf_dtype_mapping(self, state_dict: dict[str, Any]) -> dict[str, str]:
+    def forced_hf_dtype_mapping(self, state_dict: dict[str, Any]) -> dict[str, str]:  # noqa: ANN401
         """Return HF export dtype overrides for intrinsically-fp32 GDN tensors."""
         return forced_gated_delta_net_fp32_dtype_mapping(state_dict)
 

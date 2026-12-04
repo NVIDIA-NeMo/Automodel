@@ -119,14 +119,14 @@ def gather_window(
 def shard_cp_batch(
     cp_mesh: DeviceMesh | None,
     tp_mesh: DeviceMesh | None,
-    batch: dict[str, Any],
+    batch: dict[str, Any],  # noqa: ANN401
     *,
     loss_mask: torch.Tensor | None = None,
     padding_token_id: int | None = 0,
     pad_multiple: int = 1,
     packed_alignment: int = 1,
     sync_packed_length: bool = False,
-) -> tuple[Callable, dict[str, Any], ShardLayout]:
+) -> tuple[Callable, dict[str, Any], ShardLayout]:  # noqa: ANN401
     """Prepare packed boundaries once, then keep one contiguous query shard.
 
     Args:

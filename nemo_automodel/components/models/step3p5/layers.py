@@ -17,6 +17,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 from torch import nn
+from transformers import PretrainedConfig
 
 from nemo_automodel.components.attention.utils import (
     initialize_attn_module_and_func,
@@ -63,7 +64,7 @@ class Step3p5RMSNorm(nn.Module):
 class Step3p5RotaryEmbedding(nn.Module):
     """Rotary embedding for Step3p5 with per-layer theta and partial rotary factor support."""
 
-    def __init__(self, config: Any, layer_idx: int) -> None:
+    def __init__(self, config: PretrainedConfig, layer_idx: int) -> None:
         super().__init__()
         self.layer_idx = layer_idx
 
@@ -150,7 +151,7 @@ class Step3p5MLP(nn.Module):
 
     def __init__(
         self,
-        config: Any,
+        config: PretrainedConfig,
         backend: BackendConfig,
         intermediate_size: int | None = None,
         swiglu_limit: float | None = None,
@@ -197,7 +198,7 @@ class Step3p5Attention(nn.Module):
     - Sliding window based on layer_types config
     """
 
-    def __init__(self, config: Any, layer_idx: int, backend: BackendConfig) -> None:
+    def __init__(self, config: PretrainedConfig, layer_idx: int, backend: BackendConfig) -> None:
         super().__init__()
         self.config = config
         self.layer_idx = layer_idx

@@ -45,7 +45,7 @@ _VARLEN_WIN_NONE = -(2**31)
 _SDPA_FN: Callable | None = None
 _EAGER_FN: Callable | None = None
 _FLEX_FN: Callable | None = None
-_FFPA_HIGH_LEVEL: tuple[Callable, Any] | None = None
+_FFPA_HIGH_LEVEL: tuple[Callable, Any] | None = None  # noqa: ANN401
 _FFPA_LOW_LEVEL_READY: bool | None = None
 
 
@@ -92,7 +92,7 @@ def _get_flex() -> Callable | None:
     return _FLEX_FN
 
 
-def _is_block_mask(mask: Any) -> bool:
+def _is_block_mask(mask: torch.Tensor | BlockMask | None) -> bool:
     """True for a flex ``BlockMask`` — the marker that a layer should run on FlexAttention."""
     try:
         from torch.nn.attention.flex_attention import BlockMask
@@ -409,7 +409,7 @@ def _ffpa_dense_bwd(
     return _ffpa_attn_backward_cute(grad_out, q, k, v, out, lse, float(scale), bool(causal), **storage)
 
 
-def _get_ffpa_high_level() -> tuple[Callable, Any] | None:
+def _get_ffpa_high_level() -> tuple[Callable, Any] | None:  # noqa: ANN401
     global _FFPA_HIGH_LEVEL
     if _FFPA_HIGH_LEVEL is None:
         try:

@@ -456,7 +456,7 @@ def _write_files_from_queue(
 
                     # Build the safetensors header up-front so we can stream raw tensor bytes without
                     # materializing the full file in memory (safetensors.torch.save returns a full bytes blob).
-                    header: dict[str, Any] = {}
+                    header: dict[str, dict[str, str | list[int]]] = {}
                     tensor_data_offsets: dict[str, tuple[int, int]] = {}
                     data_offset = 0
                     for wi in ordered_tensor_w:
@@ -912,7 +912,7 @@ class FileSystemReader(StorageReader):
         super().__init__()
         self.fs = FileSystem()
         self.path = self.fs.init_path(path)
-        self.storage_data: dict[Any, Any] = {}
+        self.storage_data: dict[Any, Any] = {}  # noqa: ANN401
         self.load_id = _generate_uuid()
         self.transforms = _StorageReaderTransforms(_extension_registry)
 

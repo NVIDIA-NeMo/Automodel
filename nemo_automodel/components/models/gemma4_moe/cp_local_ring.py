@@ -37,6 +37,7 @@ import torch
 
 from nemo_automodel.components.models.gemma4_moe.cp_attention import (
     _RING_SEGMENT_CACHE,
+    CPRingAttentionContext,
     _build_packed_ring_segments,
     _gather_thd,
     _ring_segment_set_generation,
@@ -44,7 +45,7 @@ from nemo_automodel.components.models.gemma4_moe.cp_attention import (
 )
 
 
-def _scale_of(ctx: Any) -> float:
+def _scale_of(ctx: CPRingAttentionContext) -> float:
     return float(ctx.scale) if ctx.scale is not None else ctx.query.shape[-1] ** -0.5
 
 
@@ -55,7 +56,7 @@ def _fold_pad(ids: torch.Tensor, pm: torch.Tensor | None) -> torch.Tensor:
     return ids.masked_fill(pm, 0) if pm is not None else ids
 
 
-def _concat_neighborhood(ctx: Any, chunks: list):
+def _concat_neighborhood(ctx: CPRingAttentionContext, chunks: list):
     """Concatenate the causally-valid collected chunks (owners ``<= cp_rank``) ascending.
 
     ``chunks`` is :func:`cp_attention._collect_ring_kv_chunks` output
@@ -198,7 +199,7 @@ def _owner_grad_dict(per_owner: dict, *, cp_rank, cp_size, n_prior, zeros_like):
     return full
 
 
-def sliding_ring_compute_fa_fwd(ctx: Any, chunks: list):
+def sliding_ring_compute_fa_fwd(ctx: Any, chunks: list):  # noqa: ANN401
     """No-recompute FlashAttention sliding-window forward over the collected ring chunks, saving
     the kernel's backward context so the ring Function needs no forward recompute. Returns
     ``(out[B,Hq,sl,D], saved)``; pass ``saved`` to :func:`sliding_ring_compute_fa_bwd`."""
@@ -281,7 +282,7 @@ def sliding_ring_compute_fa_bwd(saved: dict, grad_out: torch.Tensor):
     return dq.to(dtype), grad_k, grad_v
 
 
-def _cached_sliding_segments(ctx: Any, folded_q_ids: torch.Tensor, folded_nb_ids: torch.Tensor, lo: int):
+def _cached_sliding_segments(ctx: Any, folded_q_ids: torch.Tensor, folded_nb_ids: torch.Tensor, lo: int):  # noqa: ANN401
     """Per-step cache around the neighborhood segment build.
 
     The segment depends only on the doc maps + ring geometry, IDENTICAL across every sliding

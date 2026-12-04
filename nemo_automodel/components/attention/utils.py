@@ -202,7 +202,9 @@ def initialize_attn_module_and_func(
         default_scale = cast(float | None, kwargs.get("scale", softmax_scale))
         default_enable_gqa = cast(bool, kwargs.get("enable_gqa", num_gqa_groups is not None))
 
-        def attn_func(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **call_kwargs: Any) -> torch.Tensor:
+        def attn_func(
+            q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **call_kwargs: torch.Tensor | float | bool | None
+        ) -> torch.Tensor:
             unexpected_call_kwargs = call_kwargs.keys() - supported_sdpa_kwargs
             if unexpected_call_kwargs:
                 raise TypeError(f"Unsupported SDPA attention kwargs: {sorted(unexpected_call_kwargs)}")
@@ -306,7 +308,7 @@ def initialize_attn_module_and_func(
             if unexpected_call_kwargs:
                 raise TypeError(f"Unsupported FA4 attention kwargs: {sorted(unexpected_call_kwargs)}")
 
-            common: dict[str, Any] = {
+            common: dict[str, Any] = {  # noqa: ANN401
                 "softmax_scale": softmax_scale,
                 "causal": cast(bool, call_kwargs.get("causal", default_causal)),
                 "deterministic": torch.are_deterministic_algorithms_enabled(),
@@ -431,7 +433,7 @@ def preprocess_args_and_kwargs_for_attn(
     *,
     fa4_physical_layout: bool = False,
     **kwargs: Any,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any]]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any]]:  # noqa: ANN401
     """Preprocess attention inputs based on backend requirements.
 
     Args:
@@ -474,7 +476,7 @@ def preprocess_args_and_kwargs_for_attn(
     Raises:
         ValueError: If the selected backend cannot consume the input layout.
     """
-    attn_kwargs: dict[str, Any]
+    attn_kwargs: dict[str, Any]  # noqa: ANN401
     # Create attention kwargs based on backend
     if attn_impl == "te":
         attn_kwargs = {

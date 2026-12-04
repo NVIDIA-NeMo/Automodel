@@ -147,7 +147,7 @@ except Exception:
     pass
 
 
-def __getattr__(name: str) -> ModuleType | Any:
+def __getattr__(name: str) -> ModuleType | Any:  # noqa: ANN401
     """
     Lazily import and cache selected submodules / exported symbols when accessed.
 

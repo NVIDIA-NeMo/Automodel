@@ -63,12 +63,12 @@ def _cp_blockdiag_doc_ids(batch: dict, seq_len: int, device, batch_size: int) ->
 def make_cp_blockdiag_batch_and_ctx(
     cp_mesh: DeviceMesh,
     tp_mesh: DeviceMesh | None,
-    batch: dict[str, Any],
+    batch: dict[str, Any],  # noqa: ANN401
     *,
     loss_mask: torch.Tensor | None = None,
     padding_token_id: int = 0,
     shard_primary: bool = True,
-) -> tuple[Callable[[], ContextManager], dict[str, Any], ShardLayout | None]:
+) -> tuple[Callable[[], ContextManager], dict[str, Any], ShardLayout | None]:  # noqa: ANN401
     """Sequentially shard a batch for block-diagonal CP.
 
     Pads the sequence to a multiple of twice the CP world size, slices each

@@ -167,7 +167,7 @@ def build_image_block(n_llm_h: int, n_llm_w: int, start_pos: int) -> tuple[torch
     return types, perm
 
 
-def _load_pil_image(value: Any) -> Image.Image:
+def _load_pil_image(value: Any) -> Image.Image:  # noqa: ANN401
     """Load a supported local, byte, dictionary, or PIL image as RGB."""
     if isinstance(value, Image.Image):
         return value.convert("RGB")
@@ -188,7 +188,7 @@ def _load_pil_image(value: Any) -> Image.Image:
 
 
 def preprocess_image(
-    value: Any,
+    value: Any,  # noqa: ANN401
     config: DeepseekV4Config,
 ) -> tuple[torch.Tensor, int, int, int, int]:
     """Transform one image into normalized ViT patches.
@@ -248,7 +248,7 @@ class DeepseekV4VisionProcessor(ProcessorMixin):
 
     def __init__(
         self,
-        tokenizer: Any,
+        tokenizer: Any,  # noqa: ANN401
         config: DeepseekV4Config,
         chat_template: str | None = None,
         **kwargs: Any,
@@ -279,7 +279,7 @@ class DeepseekV4VisionProcessor(ProcessorMixin):
         return int(token_id)
 
     @staticmethod
-    def _content_text_and_images(content: Any) -> tuple[str, list[Any]]:
+    def _content_text_and_images(content: Any) -> tuple[str, list[Any]]:  # noqa: ANN401
         """Render ordered content blocks and collect their image values."""
         if isinstance(content, str):
             if IMAGE_PLACEHOLDER in content:
@@ -290,7 +290,7 @@ class DeepseekV4VisionProcessor(ProcessorMixin):
         if not isinstance(content, list):
             raise TypeError(f"Message content must be a string or list, got {type(content).__name__}")
         parts: list[str] = []
-        images: list[Any] = []
+        images: list[Any] = []  # noqa: ANN401
         for block in content:
             if not isinstance(block, dict):
                 raise TypeError("DeepSeek-V4 content blocks must be dictionaries")
@@ -316,10 +316,10 @@ class DeepseekV4VisionProcessor(ProcessorMixin):
         # line between blocks, including between an image placeholder and text.
         return "\n\n".join(parts), images
 
-    def _render_conversation(self, conversation: Sequence[dict[str, Any]]) -> tuple[str, list[Any]]:
+    def _render_conversation(self, conversation: Sequence[dict[str, Any]]) -> tuple[str, list[Any]]:  # noqa: ANN401
         """Render one standard conversation into the released chat format."""
         prompt = BOS_TOKEN
-        images: list[Any] = []
+        images: list[Any] = []  # noqa: ANN401
         for index, message in enumerate(conversation):
             role = message.get("role")
             content, message_images = self._content_text_and_images(message.get("content"))
@@ -341,14 +341,14 @@ class DeepseekV4VisionProcessor(ProcessorMixin):
 
     def apply_chat_template(
         self,
-        conversation: Sequence[dict[str, Any]] | Sequence[Sequence[dict[str, Any]]],
+        conversation: Sequence[dict[str, Any]] | Sequence[Sequence[dict[str, Any]]],  # noqa: ANN401
         *,
         tokenize: bool = False,
         return_dict: bool = False,
         return_tensors: str | None = None,
-        processor_kwargs: dict[str, Any] | None = None,
+        processor_kwargs: dict[str, Any] | None = None,  # noqa: ANN401
         **kwargs: Any,
-    ) -> Any:
+    ) -> Any:  # noqa: ANN401
         """Render or tokenize one conversation or a batch of conversations."""
         del kwargs
         is_batched = bool(conversation) and isinstance(conversation[0], (list, tuple))
@@ -371,7 +371,7 @@ class DeepseekV4VisionProcessor(ProcessorMixin):
     def __call__(
         self,
         text: str | list[str],
-        images: Any = None,
+        images: Any = None,  # noqa: ANN401
         return_tensors: str | None = None,
         **kwargs: Any,
     ) -> BatchFeature:
@@ -464,7 +464,7 @@ class DeepseekV4VisionProcessor(ProcessorMixin):
             type_rows.append(types + [-1] * pad_count)
             mask_rows.append([1] * len(ids) + [0] * pad_count)
 
-        data: dict[str, Any] = {
+        data: dict[str, torch.Tensor] = {
             "input_ids": torch.tensor(input_rows, dtype=torch.long),
             "attention_mask": torch.tensor(mask_rows, dtype=torch.long),
             "vision_token_types": torch.tensor(type_rows, dtype=torch.long),

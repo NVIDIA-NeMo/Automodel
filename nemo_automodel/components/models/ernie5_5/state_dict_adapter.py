@@ -155,7 +155,7 @@ class Ernie5_5StateDictAdapter(StateDictAdapter):
         # Tensors that the adapter created as destinations of sessions that have ended.
         self._ended: list[weakref.ReferenceType[torch.Tensor]] = []
 
-    def __deepcopy__(self, memo: dict[int, Any]) -> Self:
+    def __deepcopy__(self, memo: dict[int, Any]) -> Self:  # noqa: ANN401
         """Return an adapter for a deep copy of the configuration that shares no load session with this one.
 
         A model is copied together with its adapter. A copy made while a load session is open, or after one was

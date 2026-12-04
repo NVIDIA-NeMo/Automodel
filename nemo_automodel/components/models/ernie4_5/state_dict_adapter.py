@@ -16,10 +16,10 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Any
 
 import torch
 from torch.distributed.device_mesh import DeviceMesh
+from transformers import Ernie4_5_MoeConfig, Ernie4_5Config
 
 from nemo_automodel.components.checkpoint.state_dict_adapter import StateDictAdapter
 from nemo_automodel.components.models.common import BackendConfig
@@ -34,23 +34,23 @@ class Ernie4_5StateDictAdapter(StateDictAdapter):
 
     _supports_low_memory_dcp_load = True
 
-    def __init__(self, config: Any):
+    def __init__(self, config: Ernie4_5Config):
         self.config = config
 
-    def from_hf(self, hf_state_dict: dict[str, Any], **kwargs) -> dict[str, Any]:
+    def from_hf(self, hf_state_dict: dict[str, torch.Tensor], **kwargs) -> dict[str, torch.Tensor]:
         return dict(hf_state_dict)
 
     def to_hf(
         self,
-        state_dict: dict[str, Any],
+        state_dict: dict[str, torch.Tensor],
         exclude_key_regex: str | None = None,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         if exclude_key_regex is None:
             return dict(state_dict)
         return {key: value for key, value in state_dict.items() if not re.match(exclude_key_regex, key)}
 
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: torch.Tensor, **kwargs) -> list[tuple[str, torch.Tensor]]:
         exclude_key_regex = kwargs.get("exclude_key_regex", None)
         if exclude_key_regex and re.match(exclude_key_regex, fqn):
             return []
@@ -64,7 +64,7 @@ class Ernie4_5_MoeStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapt
 
     def __init__(
         self,
-        config: Any,
+        config: Ernie4_5_MoeConfig,
         moe_config: MoEConfig,
         backend: BackendConfig,
         dtype: torch.dtype = torch.bfloat16,
@@ -83,10 +83,10 @@ class Ernie4_5_MoeStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapt
 
     def from_hf(
         self,
-        hf_state_dict: dict[str, Any],
+        hf_state_dict: dict[str, torch.Tensor],
         device_mesh: "DeviceMesh" | None = None,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         for key in list(hf_state_dict.keys()):
             self._uses_model_prefix = key.startswith("model.")
             if key.startswith("model.mtp_"):
@@ -104,11 +104,11 @@ class Ernie4_5_MoeStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapt
 
     def to_hf(
         self,
-        state_dict: dict[str, Any],
+        state_dict: dict[str, torch.Tensor],
         exclude_key_regex: str | None = None,
         quantization: bool = False,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         hf_state_dict = {}
         for fqn, tensor in state_dict.items():
             converted_tensors = self.convert_single_tensor_to_hf(
@@ -122,7 +122,7 @@ class Ernie4_5_MoeStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapt
                 hf_state_dict[key] = value
         return hf_state_dict
 
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: torch.Tensor, **kwargs) -> list[tuple[str, torch.Tensor]]:
         exclude_key_regex = kwargs.get("exclude_key_regex", None)
         expert_result = self._convert_single_merged_expert_to_hf_split_experts(fqn, tensor, **kwargs)
         if expert_result is not None:

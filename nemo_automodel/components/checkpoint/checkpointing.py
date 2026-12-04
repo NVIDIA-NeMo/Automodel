@@ -124,7 +124,7 @@ class _DTensorInitCopyMode(TorchFunctionMode):
 
     def __torch_function__(
         self, func: Callable, types: tuple[type, ...], args: tuple = (), kwargs: dict | None = None
-    ) -> Any:
+    ) -> Any:  # noqa: ANN401
         """Preserve ``copy_`` semantics while matching the destination's DTensor layout.
 
         Args:
@@ -172,12 +172,12 @@ def _format_restricted_load_error(f: FileLike) -> str:
 def load_torch_ckpt(
     f: FileLike,
     map_location: MAP_LOCATION = None,
-    pickle_module: Any = None,
+    pickle_module: Any = None,  # noqa: ANN401
     *,
     weights_only: bool | None = None,
     mmap: bool | None = None,
     **pickle_load_args: Any,
-) -> Any:
+) -> Any:  # noqa: ANN401
     """Load a torch checkpoint with restricted unpickling by default.
 
     Args:
@@ -477,7 +477,7 @@ def _summarize_state_dict_key_diff(
     loaded_keys: set[str],
     *,
     limit: int = 10,
-) -> dict[str, Any]:
+) -> dict[str, int | list[str]]:
     """Summarize state-dict key mismatches for checkpoint load diagnostics."""
     missing = sorted(expected_keys - loaded_keys)
     unexpected = sorted(loaded_keys - expected_keys)
@@ -513,9 +513,9 @@ class _AsyncSaveContext:
     together in a single place.
     """
 
-    stager: Any | None
-    process_group: Any | None  # torch.distributed.ProcessGroup
-    future: Any | None  # AsyncSaveResponse
+    stager: "DefaultStager | None"
+    process_group: torch.distributed.ProcessGroup | None
+    future: "AsyncSaveResponse | None"
     staging_active: bool = False
 
 
@@ -903,7 +903,7 @@ class Checkpointer:
         optimizer: torch.optim.Optimizer | list[torch.optim.Optimizer],
         model: nn.Module | list[nn.Module],
         weights_path: str,
-        scheduler: Any | None = None,
+        scheduler: Any | None = None,  # noqa: ANN401
         *,
         optimizer_part_ids: list[int] | None = None,
     ) -> None:
@@ -937,7 +937,7 @@ class Checkpointer:
         optimizer: torch.optim.Optimizer | list[torch.optim.Optimizer],
         model: nn.Module | list[nn.Module],
         weights_path: str,
-        scheduler: Any | None = None,
+        scheduler: Any | None = None,  # noqa: ANN401
         *,
         optimizer_part_ids: list[int] | None = None,
     ) -> None:
@@ -1891,7 +1891,7 @@ class Checkpointer:
             self._consolidation_error = None
             raise error
 
-    def save_on_dp_ranks(self, state: Any, state_name: str, path: str) -> None:
+    def save_on_dp_ranks(self, state: Any, state_name: str, path: str) -> None:  # noqa: ANN401
         """Save state shared by all tensor- and pipeline-parallel peers.
 
         This helper is intended for data-parallel-scoped state such as a
@@ -1907,7 +1907,7 @@ class Checkpointer:
         if self.tp_rank == 0 and self.pp_rank == 0:
             torch.save(state.state_dict(), os.path.join(state_dir, f"{state_name}_dp_rank_{self.dp_rank}.pt"))
 
-    def load_on_dp_ranks(self, state: Any, state_name: str, path: str) -> None:
+    def load_on_dp_ranks(self, state: Any, state_name: str, path: str) -> None:  # noqa: ANN401
         """Load state shared by all tensor- and pipeline-parallel peers.
 
         This helper is intended for data-parallel-scoped state such as a
@@ -1926,7 +1926,7 @@ class Checkpointer:
             )
         )
 
-    def save_on_global_ranks(self, state: Any, state_name: str, path: str) -> None:
+    def save_on_global_ranks(self, state: Any, state_name: str, path: str) -> None:  # noqa: ANN401
         """Save state that is unique to every global process rank.
 
         Args:
@@ -1939,7 +1939,7 @@ class Checkpointer:
         global_rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
         torch.save(state.state_dict(), os.path.join(state_dir, f"{state_name}_global_rank_{global_rank}.pt"))
 
-    def load_on_global_ranks(self, state: Any, state_name: str, path: str) -> None:
+    def load_on_global_ranks(self, state: Any, state_name: str, path: str) -> None:  # noqa: ANN401
         """Load state unique to this global rank, with legacy DP fallback.
 
         Args:
@@ -1966,7 +1966,7 @@ class Checkpointer:
             )
         )
 
-    def save_distributed_state(self, state: Any, state_name: str, path: str) -> None:
+    def save_distributed_state(self, state: Any, state_name: str, path: str) -> None:  # noqa: ANN401
         """Save a custom stateful object through DCP on all ranks.
 
         This is intended for auxiliary objects whose state dict contains
@@ -1982,7 +1982,7 @@ class Checkpointer:
         process_group_kwargs = {"process_group": process_group} if process_group is not None else {}
         dcp.save(state_dict, checkpoint_id=state_dir, planner=planner, **process_group_kwargs)
 
-    def load_distributed_state(self, state: Any, state_name: str, path: str) -> None:
+    def load_distributed_state(self, state: Any, state_name: str, path: str) -> None:  # noqa: ANN401
         """Load a custom stateful object previously saved with DCP.
 
         Args:
@@ -2614,7 +2614,7 @@ def to_empty_parameters_only(
     return _apply(model, lambda t: torch.empty_like(t, device=device, dtype=dtype), recurse=recurse)
 
 
-def save_config(config: dict[str, Any], weights_path: str) -> None:
+def save_config(config: dict[str, Any], weights_path: str) -> None:  # noqa: ANN401
     """
     Save a config to a weights path.
 
@@ -2632,7 +2632,7 @@ def save_config(config: dict[str, Any], weights_path: str) -> None:
             yaml.dump(config, f, sort_keys=False, default_flow_style=False)
 
 
-def save_losses(losses: dict[str, Any], weights_path: str) -> None:
+def save_losses(losses: dict[str, float], weights_path: str) -> None:
     """Write checkpoint loss metadata to ``weights_path/losses.json``.
 
     Mirrors :func:`save_config` so the file lands in the checkpoint directory for

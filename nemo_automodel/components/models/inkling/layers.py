@@ -106,7 +106,7 @@ class _InklingShortConvolutionFP32(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        past_key_values: Any | None = None,
+        past_key_values: Any | None = None,  # noqa: ANN401
         conv_mask: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> torch.Tensor:
@@ -170,7 +170,7 @@ class InklingShortConvolution(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        past_key_values: Any | None = None,
+        past_key_values: Any | None = None,  # noqa: ANN401
         conv_mask: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> torch.Tensor:

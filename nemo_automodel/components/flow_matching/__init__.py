@@ -20,7 +20,7 @@ diffusion models using the flow matching objective.
 """
 
 import importlib
-from typing import Any
+from types import FunctionType
 
 _LAZY_ATTRS = {
     "FlowMatchingPipeline": (".pipeline", "FlowMatchingPipeline"),
@@ -36,7 +36,7 @@ _LAZY_ATTRS = {
 __all__ = sorted(_LAZY_ATTRS.keys())
 
 
-def __getattr__(name: str) -> Any:
+def __getattr__(name: str) -> type | FunctionType:
     if name in _LAZY_ATTRS:
         module_path, attr_name = _LAZY_ATTRS[name]
         module = importlib.import_module(module_path, __name__)

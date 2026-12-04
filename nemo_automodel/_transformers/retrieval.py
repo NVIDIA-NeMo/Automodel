@@ -171,7 +171,7 @@ def _move_to_extracted_dtype(model: nn.Module, extracted_model: nn.Module) -> nn
     return model
 
 
-def _get_config_value(config: object, attribute: str, default: Any = None) -> Any:
+def _get_config_value(config: object, attribute: str, default: Any = None) -> Any:  # noqa: ANN401
     """Read a stored configuration value without invoking dynamic attribute fallbacks."""
     if isinstance(config, dict):
         return config.get(attribute, default)
@@ -438,7 +438,7 @@ def build_encoder_backbone(
     loaded_config: PretrainedConfig | None = None,
     is_causal: bool | None = None,
     *,
-    model_args: tuple[Any, ...] = (),
+    model_args: tuple[Any, ...] = (),  # noqa: ANN401
     **hf_kwargs: Any,
 ) -> PreTrainedModel:
     """Build an encoder backbone from a pretrained checkpoint.
@@ -942,7 +942,7 @@ class BiEncoderModel(nn.Module):
     def save_pretrained(self, save_directory: str, **kwargs: Any) -> None:
         save_encoder_pretrained(self, save_directory, **kwargs)
 
-    def encode(self, input_dict: Mapping[str, Any] | None) -> torch.Tensor | None:
+    def encode(self, input_dict: Mapping[str, Any] | None) -> torch.Tensor | None:  # noqa: ANN401
         """Encode inputs and return pooled embeddings.
 
         Args:
@@ -985,7 +985,7 @@ class BiEncoderModel(nn.Module):
 
     def forward(
         self,
-        input_dict: Mapping[str, Any] | None = None,
+        input_dict: Mapping[str, Any] | None = None,  # noqa: ANN401
         **kwargs: Any,
     ) -> torch.Tensor | None:
         """Encode tokenized inputs while preserving PyTorch module hook semantics.
@@ -1044,7 +1044,7 @@ class CrossEncoderModel(nn.Module):
         model_name_or_path: str,
         trust_remote_code: bool = False,
         *,
-        model_args: tuple[Any, ...] = (),
+        model_args: tuple[Any, ...] = (),  # noqa: ANN401
         is_causal: bool | None = None,
         **hf_kwargs: Any,
     ) -> "CrossEncoderModel":
@@ -1076,7 +1076,7 @@ class CrossEncoderModel(nn.Module):
 
     def forward(
         self,
-        input_dict: Mapping[str, Any] | None = None,
+        input_dict: Mapping[str, Any] | None = None,  # noqa: ANN401
         **kwargs: Any,
     ) -> ModelOutput | tuple[torch.Tensor, ...]:
         """Score tokenized query-document pairs with the wrapped backbone.

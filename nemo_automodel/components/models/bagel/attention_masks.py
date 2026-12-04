@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Callable
 
 import torch
 from torch.nn.attention.flex_attention import and_masks
@@ -60,7 +60,7 @@ def create_sparse_mask(
     split_lens: list[int],
     attn_modes: list[str],
     device: torch.device,
-) -> Any:
+) -> Callable[[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]:
     """Create the block-mask predicate for packed multimodal attention."""
     full_or_noise_ids, noise_ids = _repeat_split_labels(split_lens, attn_modes, device=device)
     document_ids = _repeat_document_labels(document_lens, device=device)

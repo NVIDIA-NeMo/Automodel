@@ -19,7 +19,7 @@ from typing import Any
 from transformers.configuration_utils import PretrainedConfig
 
 
-def _normalize_layer_list(name: str, value: list[Any] | None, num_hidden_layers: int) -> list[Any] | None:
+def _normalize_layer_list(name: str, value: list[Any] | None, num_hidden_layers: int) -> list[Any] | None:  # noqa: ANN401
     """Return a per-layer list sized for ``num_hidden_layers``.
 
     ``from_pretrained(..., num_hidden_layers=N)`` is useful for first-layer
@@ -57,7 +57,7 @@ class LagunaConfig(PretrainedConfig):
     eos_token_id: int | list[int] | None = None
 
     @classmethod
-    def from_dict(cls, config_dict: dict[str, Any], **kwargs):
+    def from_dict(cls, config_dict: dict[str, Any], **kwargs):  # noqa: ANN401
         config_dict = dict(config_dict)
         for key in list(kwargs):
             if key in _PRE_INIT_OVERRIDE_FIELDS:
@@ -83,14 +83,14 @@ class LagunaConfig(PretrainedConfig):
         rms_norm_eps: float = 1e-6,
         use_cache: bool = True,
         tie_word_embeddings: bool = False,
-        rope_parameters: dict[str, Any] | None = None,
+        rope_parameters: dict[str, Any] | None = None,  # noqa: ANN401
         partial_rotary_factor: float | None = None,
         attention_dropout: float = 0.0,
         sliding_window: int | None = None,
         layer_types: list[str] | None = None,
         num_attention_heads_per_layer: list[int] | None = None,
         swa_attention_sink_enabled: bool = False,
-        swa_rope_parameters: dict[str, Any] | None = None,
+        swa_rope_parameters: dict[str, Any] | None = None,  # noqa: ANN401
         num_experts: int = 256,
         num_experts_per_tok: int = 16,
         moe_intermediate_size: int = 1024,

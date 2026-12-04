@@ -27,6 +27,7 @@ from typing import Any
 
 import torch
 import torch.nn as nn
+from transformers import PretrainedConfig
 
 from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module
 from nemo_automodel.components.models.common.mtp import MTPConfig, roll_tensor
@@ -35,7 +36,7 @@ from nemo_automodel.components.models.step3p5.model import Block
 from nemo_automodel.components.moe.config import MoEConfig
 
 
-def _get_indexed_value(values: Any, index: int, default: Any) -> Any:
+def _get_indexed_value(values: Any, index: int, default: Any) -> Any:  # noqa: ANN401
     if values is None:
         return default
     if isinstance(values, (list, tuple)):
@@ -47,7 +48,7 @@ def _get_indexed_value(values: Any, index: int, default: Any) -> Any:
     return values
 
 
-def _ensure_indexed(values: Any, index: int, value: Any) -> list[Any]:
+def _ensure_indexed(values: Any, index: int, value: Any) -> list[Any]:  # noqa: ANN401
     if values is None:
         values = []
     elif not isinstance(values, list):
@@ -61,7 +62,7 @@ def _ensure_indexed(values: Any, index: int, value: Any) -> list[Any]:
     return values
 
 
-def _make_mtp_block_config(config: Any, layer_idx: int, depth: int) -> Any:
+def _make_mtp_block_config(config: PretrainedConfig, layer_idx: int, depth: int) -> PretrainedConfig:
     """Return a shallow config copy patched for a dense sliding-attention MTP layer."""
     mtp_cfg = copy.copy(config)
     mtp_cfg.num_hidden_layers = max(int(getattr(config, "num_hidden_layers", 0) or 0), layer_idx + 1)
@@ -115,7 +116,7 @@ def _make_mtp_block_config(config: Any, layer_idx: int, depth: int) -> Any:
 class Step3p5MTPSharedHead(nn.Module):
     """Per-depth Step MTP prediction head."""
 
-    def __init__(self, config: Any, backend: BackendConfig, dtype: torch.dtype) -> None:
+    def __init__(self, config: PretrainedConfig, backend: BackendConfig, dtype: torch.dtype) -> None:
         super().__init__()
         self.norm = Step3p5RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.output = initialize_linear_module(
@@ -148,7 +149,7 @@ class Step3p5MTPBlock(Block):
 
     def __init__(
         self,
-        config: Any,
+        config: PretrainedConfig,
         layer_idx: int,
         depth: int,
         moe_config: MoEConfig,
@@ -209,7 +210,7 @@ class Step3p5MTPModule(nn.Module):
 
     def __init__(
         self,
-        config: Any,
+        config: PretrainedConfig,
         mtp_config: MTPConfig,
         backend: BackendConfig,
         moe_config: MoEConfig,
@@ -273,7 +274,7 @@ class Step3p5MTPModule(nn.Module):
         return per_depth_logits
 
 
-def build_mtp_config_from_hf(config: Any, *, loss_scaling_factor: float = 0.1) -> MTPConfig:
+def build_mtp_config_from_hf(config: PretrainedConfig, *, loss_scaling_factor: float = 0.1) -> MTPConfig:
     """Build Step MTP runtime config from HF-style config fields."""
     num_layers = int(getattr(config, "num_nextn_predict_layers", 0) or 0)
     return MTPConfig(
@@ -284,7 +285,7 @@ def build_mtp_config_from_hf(config: Any, *, loss_scaling_factor: float = 0.1) -
 
 
 def build_step3p5_mtp(
-    config: Any,
+    config: PretrainedConfig,
     mtp_config: MTPConfig,
     backend: BackendConfig,
     moe_config: MoEConfig,

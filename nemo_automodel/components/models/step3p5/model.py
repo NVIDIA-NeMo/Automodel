@@ -17,6 +17,7 @@ from typing import Any, Union
 
 import torch
 import torch.nn as nn
+from transformers import PretrainedConfig
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from nemo_automodel.components.models.common import BackendConfig, get_rope_config
@@ -84,7 +85,7 @@ class Block(nn.Module):
     def __init__(
         self,
         layer_idx: int,
-        config: Any,
+        config: PretrainedConfig,
         moe_config: MoEConfig,
         backend: BackendConfig,
     ) -> None:
@@ -234,7 +235,7 @@ class Step3p5Model(nn.Module):
 
     def __init__(
         self,
-        config: Any,
+        config: PretrainedConfig,
         backend: BackendConfig,
         *,
         moe_config: MoEConfig | None = None,
@@ -454,7 +455,7 @@ class Step3p5ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
     @classmethod
     def from_config(
         cls,
-        config: Any,
+        config: PretrainedConfig,
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
         **kwargs,
@@ -482,7 +483,7 @@ class Step3p5ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
 
     def __init__(
         self,
-        config: Any,
+        config: PretrainedConfig,
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
         *,

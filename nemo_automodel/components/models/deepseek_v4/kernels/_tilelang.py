@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import importlib.util
 from functools import wraps
+from types import ModuleType
 from typing import Any
 
 from nemo_automodel.shared.import_utils import UnavailableError
@@ -25,7 +26,7 @@ from nemo_automodel.shared.import_utils import UnavailableError
 HAS_TILELANG = importlib.util.find_spec("tilelang") is not None
 
 
-def _load_tilelang() -> tuple[Any, Any]:
+def _load_tilelang() -> tuple[ModuleType, ModuleType]:
     try:
         import tilelang as real_tilelang
         from tilelang import language as real_language
@@ -42,7 +43,7 @@ def _cdiv(a: int, b: int) -> int:
     return (a + b - 1) // b
 
 
-def _resolve_pass_configs(real_tilelang: Any, pass_configs: dict[Any, Any] | None) -> dict[Any, Any] | None:
+def _resolve_pass_configs(real_tilelang: ModuleType, pass_configs: dict[str, bool] | None) -> dict[str, bool] | None:
     if pass_configs is None:
         return None
     return {
@@ -51,14 +52,14 @@ def _resolve_pass_configs(real_tilelang: Any, pass_configs: dict[Any, Any] | Non
     }
 
 
-def _resolve_jit_kwargs(real_tilelang: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
+def _resolve_jit_kwargs(real_tilelang: ModuleType, kwargs: dict[str, Any]) -> dict[str, Any]:  # noqa: ANN401
     resolved = dict(kwargs)
     if "pass_configs" in resolved:
         resolved["pass_configs"] = _resolve_pass_configs(real_tilelang, resolved["pass_configs"])
     return resolved
 
 
-def _lazy_jit(fn, jit_args: tuple[Any, ...], jit_kwargs: dict[str, Any]):
+def _lazy_jit(fn, jit_args: tuple[Any, ...], jit_kwargs: dict[str, Any]):  # noqa: ANN401
     compiled = None
 
     @wraps(fn)
@@ -92,7 +93,7 @@ class _PassConfigKey:
 class _Math:
     next_power_of_2 = staticmethod(_next_power_of_2)
 
-    def __getattr__(self, name: str) -> Any:
+    def __getattr__(self, name: str) -> Any:  # noqa: ANN401
         real_tilelang, _ = _load_tilelang()
         return getattr(real_tilelang.math, name)
 
@@ -103,7 +104,7 @@ class _PhonyTileLang:
     jit = staticmethod(_phony_jit)
     math = _Math()
 
-    def __getattr__(self, name: str) -> Any:
+    def __getattr__(self, name: str) -> Any:  # noqa: ANN401
         real_tilelang, _ = _load_tilelang()
         return getattr(real_tilelang, name)
 
@@ -119,7 +120,7 @@ class _PhonyLanguage:
         _, real_language = _load_tilelang()
         return real_language.prim_func(fn)
 
-    def __getattr__(self, name: str) -> Any:
+    def __getattr__(self, name: str) -> Any:  # noqa: ANN401
         _, real_language = _load_tilelang()
         return getattr(real_language, name)
 

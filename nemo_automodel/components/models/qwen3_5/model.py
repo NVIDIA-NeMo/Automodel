@@ -20,10 +20,11 @@ import copy
 import inspect
 from dataclasses import dataclass
 from functools import partial
-from typing import Any
+from typing import Any, Callable
 
 import torch
 import torch.nn as nn
+from transformers.cache_utils import Cache
 from transformers.modeling_outputs import BaseModelOutputWithPast, BaseModelOutputWithPooling, CausalLMOutputWithPast
 from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5Config, Qwen3_5TextConfig
 from transformers.models.qwen3_5.modeling_qwen3_5 import (
@@ -109,7 +110,7 @@ class Qwen3_5CausalLMOutputWithPast(CausalLMOutputWithPast):
     mtp_loss_scaling_factor: float | None = None
 
 
-def _resolve_mtp_num_layers(config: Any, override: int | None = None) -> int:
+def _resolve_mtp_num_layers(config: Qwen3_5TextConfig, override: int | None = None) -> int:
     if override is not None:
         return int(override)
     value = getattr(config, "num_nextn_predict_layers", None)
@@ -182,7 +183,7 @@ def _splice_multimodal_features(
 
 
 def build_mtp_config_from_hf(
-    config: Any,
+    config: Any,  # noqa: ANN401
     *,
     loss_scaling_factor: float = 0.1,
     num_nextn_predict_layers: int | None = None,
@@ -221,7 +222,7 @@ def _split_qwen3_5_position_ids(
     batch_size: int,
     seq_len: int,
     device: torch.device,
-    past_key_values: Any | None = None,
+    past_key_values: Cache | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     if position_ids is None:
         past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
@@ -256,7 +257,7 @@ def _mtp_sdpa_causal_mask(
     config: Qwen3_5TextConfig,
     inputs_embeds: torch.Tensor,
     attention_mask: torch.Tensor | None,
-    past_key_values: Any | None,
+    past_key_values: Cache | None,
     position_ids: torch.Tensor | None,
 ) -> torch.Tensor | None:
     """Build the MTP fallback causal mask in the SDPA layout used by the MTP sublayers.
@@ -355,7 +356,7 @@ class Qwen3_5DenseMTPSublayer(Qwen3_5DecoderLayer):
         rotary_emb: nn.Module,
         position_ids: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
-        past_key_values: Any | None = None,
+        past_key_values: Cache | None = None,
         **kwargs: Any,
     ) -> torch.Tensor:
         if self.has_fusion:
@@ -429,7 +430,7 @@ def build_qwen3_5_dense_mtp(
 class Fp32SafeQwen3_5TextRotaryEmbedding(Qwen3_5TextRotaryEmbedding):
     """Ensure inv_freq stays in float32 across ``.to(dtype)`` calls."""
 
-    def _apply(self, fn: Any, recurse: bool = True):
+    def _apply(self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True):
         inv_freq_fp32 = self.inv_freq.detach().clone().to(torch.float32)
         result = super()._apply(fn, recurse=recurse)
         self.register_buffer("inv_freq", inv_freq_fp32.to(device=self.inv_freq.device), persistent=False)
@@ -707,7 +708,7 @@ class Qwen3_5DenseTextBackbone(nn.Module):
         position_ids: torch.Tensor | None = None,
         cache_position: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
-        past_key_values: Any | None = None,
+        past_key_values: Cache | None = None,
         use_cache: bool | None = None,
         output_hidden_states: bool | None = None,
         **attn_kwargs: Any,
@@ -1234,7 +1235,7 @@ class Qwen3_5ForCausalLM(HFCheckpointingMixin, nn.Module):
         input_ids: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Any | None = None,
+        past_key_values: Cache | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         labels: torch.LongTensor | None = None,
         use_cache: bool | None = None,
@@ -1496,9 +1497,9 @@ class Qwen3_5ForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5ForConditio
         if getattr(self.config, "tie_word_embeddings", False):
             self.lm_head.weight = self.model.language_model.embed_tokens.weight
 
-    def prepare_host_batch_metadata(self, batch: dict[str, Any]) -> dict[str, Any]:
+    def prepare_host_batch_metadata(self, batch: dict[str, Any]) -> dict[str, HostTensor | tuple[bool, ...]]:  # noqa: ANN401
         """Retain host metadata outside distributed tensor input transfers."""
-        metadata: dict[str, Any] = {}
+        metadata: dict[str, HostTensor | tuple[bool, ...]] = {}
         for key, host_key in (
             ("image_grid_thw", "_host_image_grid_thw"),
             ("_packed_seq_ids", "_host_packed_seq_ids"),
@@ -1522,7 +1523,7 @@ class Qwen3_5ForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5ForConditio
     def _pop_staged_vlm_media(
         self,
         input_ids: torch.Tensor | None,
-        kwargs: dict[str, Any],
+        kwargs: dict[str, Any],  # noqa: ANN401
     ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
         """Resolve explicit media or consume the next staged pipeline chunk.
 
@@ -1620,10 +1621,10 @@ class Qwen3_5ForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5ForConditio
 
     def prepare_model_inputs_for_cp(
         self,
-        batch: dict[str, Any],
+        batch: dict[str, Any],  # noqa: ANN401
         *,
         num_chunks: int = 1,
-    ) -> dict[str, Any]:
+    ) -> dict[str, ContextParallelSharder | torch.Tensor | None]:
         """Return a sharder-only CP backend plus the full-sequence mRoPE positions.
 
         Embedding and the VLM->LM multimodal scatter now run inside ``forward``
@@ -1660,7 +1661,7 @@ class Qwen3_5ForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5ForConditio
 
         # Normalize a [N, 2] H/W grid to the [N, 3] T/H/W grid get_rope_index and
         # the forward's embed path expect; write it back so the forward reads it.
-        promoted: dict[str, Any] = {}
+        promoted: dict[str, torch.Tensor | None] = {}
         if image_grid_thw is None and image_grid_hws is not None and image_grid_hws.numel() > 0:
             if image_grid_hws.shape[-1] == 2:
                 ones = torch.ones(
@@ -1724,7 +1725,7 @@ class Qwen3_5ForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5ForConditio
             **promoted,
         }
 
-    def prepare_mtp_inputs_for_cp(self, batch: dict[str, Any], *, ignore_index: int = -100) -> MTPContextParallelInputs:
+    def prepare_mtp_inputs_for_cp(self, batch: dict[str, Any], *, ignore_index: int = -100) -> MTPContextParallelInputs:  # noqa: ANN401
         """Prepare dense Qwen VLM future-token streams before CP sharding.
 
         Call this after :meth:`prepare_model_inputs_for_cp` has materialized
@@ -1869,7 +1870,7 @@ class Qwen3_5ForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5ForConditio
         input_ids: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
-        past_key_values: Any | None = None,
+        past_key_values: Cache | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         labels: torch.LongTensor | None = None,
         pixel_values: torch.Tensor | None = None,

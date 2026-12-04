@@ -114,7 +114,7 @@ def _configure_fsdp_module(
     fsdp_module.set_requires_gradient_sync(requires_gradient_sync)
 
 
-def _fsdp_backward_finalized(fsdp_state: Any) -> bool:
+def _fsdp_backward_finalized(fsdp_state: Any) -> bool:  # noqa: ANN401
     """Return whether FSDP has no backward iteration left to finalize for this root state context.
 
     PyTorch 2.15 (NGC 26.11) records the backward finalization mode when FSDP sees a backward
@@ -308,7 +308,7 @@ def patched_backward_maybe_with_nosync(
     backward_type,
     bwd_kwargs: dict,
     last_backward: bool = False,
-) -> tuple[tuple[torch.Tensor | None, ...], list[dict[str, Any]] | None]:
+) -> tuple[tuple[torch.Tensor | None, ...], list[dict[str, Any]] | None]:  # noqa: ANN401
     """
     Whether using PP with FSDP or DDP, there are some runtime differences between the last backward step and the
     other steps.  Namely, we need to accumulate gradients on previous steps and reduce them on the last step, but
@@ -320,7 +320,7 @@ def patched_backward_maybe_with_nosync(
         backward_type,
     ) -> Callable[
         [],
-        tuple[tuple[torch.Tensor | None, ...], list[dict[str, Any]] | None],
+        tuple[tuple[torch.Tensor | None, ...], list[dict[str, Any]] | None],  # noqa: ANN401
     ]:
         if backward_type == "full":
             return lambda: (

@@ -22,7 +22,7 @@ import numpy as np
 import torch
 from transformers import AutoTokenizer
 from transformers.feature_extraction_utils import BatchFeature
-from transformers.processing_utils import ProcessingKwargs, ProcessorMixin
+from transformers.processing_utils import AudioInput, ImageInput, ProcessingKwargs, ProcessorMixin, VideoInput
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
 from .feature_extraction import InklingFeatureExtractor
@@ -74,10 +74,10 @@ class InklingProcessor(ProcessorMixin):
 
     def __call__(
         self,
-        images: Any | None = None,
+        images: ImageInput | None = None,
         text: str | list[str] | None = None,
-        videos: Any | None = None,
-        audio: Any | None = None,
+        videos: VideoInput | None = None,
+        audio: AudioInput | None = None,
         **kwargs: Any,
     ) -> BatchFeature:
         """Prepare text, image patches, and dMel tokens without version-specific HF hooks.
@@ -97,7 +97,7 @@ class InklingProcessor(ProcessorMixin):
             tokenizer_init_kwargs=getattr(self.tokenizer, "init_kwargs", {}),
             **kwargs,
         )
-        processed_images: dict[str, Any] = {}
+        processed_images: dict[str, torch.Tensor] = {}
         image_replacements: list[str] = []
         if images is not None:
             processed_images = self.image_processor(images, **merged_kwargs["images_kwargs"])
@@ -106,7 +106,7 @@ class InklingProcessor(ProcessorMixin):
                 for idx in range(len(processed_images["num_patches"]))
             ]
 
-        processed_audio: dict[str, Any] = {}
+        processed_audio: dict[str, torch.Tensor] = {}
         audio_replacements: list[str] = []
         if audio is not None:
             audio_batch = self._normalize_audio_batch(audio)
@@ -115,7 +115,7 @@ class InklingProcessor(ProcessorMixin):
                 **merged_kwargs["audio_kwargs"],
             )
 
-        text_inputs: dict[str, Any] = {}
+        text_inputs: dict[str, Any] = {}  # noqa: ANN401
         text_kwargs = dict(merged_kwargs["text_kwargs"])
         return_tensors = text_kwargs.get("return_tensors")
         return_text_replacement_offsets = text_kwargs.pop("return_text_replacement_offsets", False)
@@ -135,7 +135,7 @@ class InklingProcessor(ProcessorMixin):
         return BatchFeature(data=data, tensor_type=return_tensors, skip_tensor_conversion=self.skip_tensor_conversion)
 
     @staticmethod
-    def _normalize_audio_batch(audio: Any) -> list[Any]:
+    def _normalize_audio_batch(audio: Any) -> list[Any]:  # noqa: ANN401
         """Normalize one waveform or a batch into a list of clips."""
         if isinstance(audio, (np.ndarray, torch.Tensor)):
             return [audio]
@@ -153,7 +153,7 @@ class InklingProcessor(ProcessorMixin):
         *,
         image_replacements: list[str],
         audio_replacements: list[str],
-    ) -> tuple[list[str], list[list[dict[str, Any]]]]:
+    ) -> tuple[list[str], list[list[dict[str, str | tuple[int, int]]]]]:
         """Expand media placeholders once per corresponding input, in batch order.
 
         Returns the expanded texts and the per-sample ``text_replacement_offsets``
@@ -182,7 +182,7 @@ class InklingProcessor(ProcessorMixin):
         mel = input_features.double().clamp(min=self.dmel_min_value, max=self.dmel_max_value)
         return (mel.unsqueeze(-1) - bin_centers).abs().argmin(dim=-1).to(torch.int32)
 
-    def _process_audio(self, audio: Any, **kwargs: Any) -> tuple[dict[str, torch.Tensor], list[str]]:
+    def _process_audio(self, audio: Any, **kwargs: Any) -> tuple[dict[str, torch.Tensor], list[str]]:  # noqa: ANN401
         """Extract, quantize, and count a batch of audio clips."""
         audio_inputs = self.feature_extractor(audio, **kwargs)
         processed_audio = {

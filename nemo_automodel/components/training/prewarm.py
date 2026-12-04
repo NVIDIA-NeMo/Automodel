@@ -51,7 +51,7 @@ import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import torch
 from torch.distributed.device_mesh import DeviceMesh
@@ -59,6 +59,9 @@ from torch.distributed.device_mesh import DeviceMesh
 from nemo_automodel.components.training._mamba_ssd_prewarm import _prewarm_mamba_ssd_autotune
 from nemo_automodel.components.training._prewarm_utils import _resolve_cuda_device
 from nemo_automodel.shared.import_utils import safe_import, safe_import_from
+
+if TYPE_CHECKING:
+    from torch.distributed.pipelining import PipelineStage
 
 logger = logging.getLogger(__name__)
 
@@ -106,7 +109,7 @@ class PrewarmConfig:
         batch_size: int = 1,
         pp_mesh: DeviceMesh | None = None,
         ep_mesh: DeviceMesh | None = None,
-        stages: list[Any] | None = None,
+        stages: list[PipelineStage] | None = None,
     ) -> None:
         """Run the enabled prewarms.
 
@@ -202,7 +205,7 @@ class _GDNAttention(Protocol):
     num_v_heads: int
     head_k_dim: int
     head_v_dim: int
-    chunk_gated_delta_rule: Callable[..., Any]
+    chunk_gated_delta_rule: Callable[..., tuple[torch.Tensor, torch.Tensor | None]]
 
 
 def _collect_gdn_autotune_shapes(
@@ -508,7 +511,7 @@ def _prewarm_fla_gdn_cp_kernels(
                 dtype=torch.float32,
             )
 
-            def _merge_grid(meta: dict[str, Any], _V: int = head_v_dim, _H: int = num_heads) -> tuple[int, int]:
+            def _merge_grid(meta: dict[str, Any], _V: int = head_v_dim, _H: int = num_heads) -> tuple[int, int]:  # noqa: ANN401
                 return (triton.cdiv(_V, meta["BV"]), _H)
 
             try:
@@ -724,7 +727,7 @@ def _prewarm_comm_groups(
     return len(groups)
 
 
-def _prewarm_pipeline_stages(stages: list[Any] | None, device: torch.device | int | str | None) -> int:
+def _prewarm_pipeline_stages(stages: list[PipelineStage] | None, device: torch.device | int | str | None) -> int:
     """Run one forward + backward microbatch on every local pipeline stage.
 
     Each stage's inputs are built from its static ``inputs_meta`` (set by
@@ -819,7 +822,7 @@ def _log_compile_times(max_lines: int = 12) -> None:
         logger.info("torch.compile time by phase (aggregate):\n%s", "\n".join(lines[:max_lines]))
 
 
-def _floating_tensors(out: Any) -> list[torch.Tensor]:
+def _floating_tensors(out: Any) -> list[torch.Tensor]:  # noqa: ANN401
     """Collect the floating-point tensors of a stage output (tensor, tuple/list, or a ModelOutput-like object)."""
     if torch.is_tensor(out):
         return [out] if out.is_floating_point() else []

@@ -36,6 +36,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.attention.flex_attention import create_block_mask
+from transformers import PretrainedConfig
 
 from nemo_automodel.components.models.bagel.attention_masks import create_sparse_mask
 from nemo_automodel.components.models.bagel.configuration import (
@@ -379,7 +380,7 @@ class BagelForUnifiedMultimodal(HFCheckpointingMixin, nn.Module):
     # Registry hook.
     # ------------------------------------------------------------------
     @classmethod
-    def supports_config(cls, config: Any) -> bool:
+    def supports_config(cls, config: PretrainedConfig) -> bool:
         """Return ``True`` if this custom class supports ``config``."""
         return getattr(config, "model_type", None) == BagelConfig.model_type
 

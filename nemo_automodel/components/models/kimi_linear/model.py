@@ -741,7 +741,7 @@ class KimiDeltaAttention(nn.Module):
         hidden_states: torch.Tensor,
         *,
         cu_seqlens: torch.Tensor | None = None,
-        cp_context: Any = None,
+        cp_context: Any = None,  # noqa: ANN401
     ) -> torch.Tensor:
         """Run the KDA projections, convolutions and delta-rule kernel.
 
@@ -755,7 +755,7 @@ class KimiDeltaAttention(nn.Module):
         Returns:
             Tensor of shape [batch, sequence, hidden].
         """
-        kernel_kwargs: dict[str, Any] = {} if cp_context is None else {"cp_context": cp_context}
+        kernel_kwargs: dict[str, Any] = {} if cp_context is None else {"cp_context": cp_context}  # noqa: ANN401
         conv_kwargs = dict(cache=None, output_final_state=False, cu_seqlens=cu_seqlens, **kernel_kwargs)
 
         q, _ = self.q_conv1d(x=self.q_proj(hidden_states), **conv_kwargs)
@@ -1007,7 +1007,7 @@ class KimiDecoderLayer(nn.Module):
 def _build_moe_config(
     config: KimiLinear48BConfig,
     model_dtype: torch.dtype,
-    moe_overrides: dict[str, Any] | None,
+    moe_overrides: dict[str, Any] | None,  # noqa: ANN401
 ) -> MoEConfig:
     moe_defaults = dict(
         dim=config.hidden_size,
@@ -1051,7 +1051,7 @@ class KimiLinear48BModel(nn.Module):
         backend: BackendConfig,
         *,
         moe_config: MoEConfig | None = None,
-        moe_overrides: dict[str, Any] | None = None,
+        moe_overrides: dict[str, Any] | None = None,  # noqa: ANN401
     ) -> None:
         super().__init__()
         self.backend = backend
@@ -1273,7 +1273,7 @@ class KimiLinear48BForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin
         backend: BackendConfig | None = None,
         *,
         logits_dtype: torch.dtype | None = None,
-        moe_overrides: dict[str, Any] | None = None,
+        moe_overrides: dict[str, Any] | None = None,  # noqa: ANN401
     ) -> None:
         super().__init__()
         reject_unsupported_tie_word_embeddings(type(self), config)
@@ -1379,7 +1379,7 @@ class KimiLinear48BForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin
         )
         return CausalLMOutputWithPast(logits=logits, hidden_states=hidden_states if output_hidden_states else None)
 
-    def prepare_model_inputs_for_cp(self, batch: dict[str, Any], *, num_chunks: int = 1) -> dict[str, Any]:
+    def prepare_model_inputs_for_cp(self, batch: dict[str, Any], *, num_chunks: int = 1) -> dict[str, Any]:  # noqa: ANN401
         """Hand the recipe Kimi Linear's own context-parallel batch sharding.
 
         KDA's recurrent state (and FLA's CP kernels) require every rank to own one

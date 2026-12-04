@@ -41,7 +41,7 @@ from dataclasses import dataclass, field, fields
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
-    from torch import nn
+    from torch import distributed, nn
 
 
 # ---------------------------------------------------------------------------
@@ -151,7 +151,7 @@ class TEParallelCEConfig(LossConfig):
 
     ignore_index: int = -100
     reduction: str = "sum"
-    tp_group: Any = None
+    tp_group: distributed.ProcessGroup | None = None
 
     def build(self) -> nn.Module:
         from nemo_automodel.components.loss.te_parallel_ce import TEParallelCrossEntropy
@@ -179,7 +179,7 @@ class KDLossConfig(LossConfig):
     ignore_index: int = -100
     temperature: float = 1.0
     fp32_upcast: bool = True
-    tp_group: Any = None
+    tp_group: distributed.ProcessGroup | None = None
     chunk_size: int = 0
 
     def build(self) -> nn.Module:
@@ -243,7 +243,7 @@ class LossFromFactoryConfig(LossConfig):
     """
 
     factory: Callable[..., nn.Module] | None = None
-    kwargs: dict[str, Any] = field(default_factory=dict)
+    kwargs: dict[str, Any] = field(default_factory=dict)  # noqa: ANN401
 
     def build(self) -> nn.Module:
         assert callable(self.factory), "LossFromFactoryConfig.factory must be a callable"

@@ -75,7 +75,7 @@ class Glm5NextCausalLMOutputWithPast(CausalLMOutputWithPast):
 def build_glm5_next_moe_config(
     config: Glm5NextTextConfig,
     dtype: torch.dtype,
-    overrides: dict[str, Any] | None = None,
+    overrides: dict[str, Any] | None = None,  # noqa: ANN401
 ) -> MoEConfig:
     """Translate the GLM router/expert contract to AutoModel's grouped MoE."""
     values = dict(
@@ -170,7 +170,7 @@ class Glm5NextTextModel(nn.Module):
         backend: Glm5NextBackendConfig,
         *,
         moe_config: MoEConfig | None = None,
-        moe_overrides: dict[str, Any] | None = None,
+        moe_overrides: dict[str, Any] | None = None,  # noqa: ANN401
     ) -> None:
         super().__init__()
         if moe_config is not None and moe_overrides is not None:
@@ -276,7 +276,7 @@ class Glm5NextModel(nn.Module):
         backend: Glm5NextBackendConfig,
         *,
         moe_config: MoEConfig | None = None,
-        moe_overrides: dict[str, Any] | None = None,
+        moe_overrides: dict[str, Any] | None = None,  # noqa: ANN401
     ) -> None:
         super().__init__()
         self.visual = Glm5NextVisionModel(config.vision_config)
@@ -355,7 +355,7 @@ class Glm5NextForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPS
         backend: BackendConfig | None = None,
         *,
         logits_dtype: torch.dtype | None = None,
-        moe_overrides: dict[str, Any] | None = None,
+        moe_overrides: dict[str, Any] | None = None,  # noqa: ANN401
         mtp_loss_scaling_factor: float = 0.1,
     ) -> None:
         super().__init__()
@@ -712,7 +712,7 @@ class Glm5NextForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPS
             for depth in range(1, self.mtp_config.num_layers + 1)
         )
 
-    def prepare_mtp_inputs_for_cp(self, batch: dict[str, Any], *, ignore_index: int = -100) -> MTPContextParallelInputs:
+    def prepare_mtp_inputs_for_cp(self, batch: dict[str, Any], *, ignore_index: int = -100) -> MTPContextParallelInputs:  # noqa: ANN401
         """Shift MTP targets globally with the same document map the GLM CP sharder uses.
 
         Args:
@@ -739,7 +739,7 @@ class Glm5NextForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPS
             ignore_index=ignore_index,
         )
 
-    def prepare_model_inputs_for_cp(self, batch: dict[str, Any], *, num_chunks: int = 1) -> dict[str, Any]:
+    def prepare_model_inputs_for_cp(self, batch: dict[str, Any], *, num_chunks: int = 1) -> dict[str, Any]:  # noqa: ANN401
         """Install GLM's contiguous packed sharder while leaving media and ids global."""
         del batch
         return {

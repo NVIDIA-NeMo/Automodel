@@ -54,7 +54,7 @@ from nemo_automodel.components.utils.model_utils import squeeze_input_for_thd
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
 
-def _config_dtype(config: Any) -> torch.dtype:
+def _config_dtype(config: Ernie4_5Config | Ernie4_5_MoeConfig) -> torch.dtype:
     return get_dtype(getattr(config, "torch_dtype", getattr(config, "dtype", None)), torch.bfloat16)
 
 

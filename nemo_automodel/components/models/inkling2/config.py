@@ -463,9 +463,9 @@ class Inkling2Config(PretrainedConfig):
     def __init__(
         self,
         *,
-        text_config: Inkling2TextConfig | dict[str, Any] | None = None,
-        vision_config: Inkling2VisionConfig | dict[str, Any] | None = None,
-        mtp_config: dict[str, Any] | None = None,
+        text_config: Inkling2TextConfig | dict[str, Any] | None = None,  # noqa: ANN401
+        vision_config: Inkling2VisionConfig | dict[str, Any] | None = None,  # noqa: ANN401
+        mtp_config: dict[str, Any] | None = None,  # noqa: ANN401
         quantization_config: Inkling2QuantizationConfig | Inkling2ReleasedQuantizationLabel | None = None,
         **kwargs: Any,
     ) -> None:
@@ -490,7 +490,7 @@ class Inkling2Config(PretrainedConfig):
         kwargs.setdefault("tie_word_embeddings", False)
         super().__init__(**kwargs)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:  # noqa: ANN401
         """Serialize both levels; a stripped source declaration is stripped from the text config too.
 
         The shared floating export removes ``quantization_config`` from this configuration

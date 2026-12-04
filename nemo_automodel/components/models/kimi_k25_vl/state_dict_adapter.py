@@ -14,7 +14,6 @@
 
 import logging
 import re
-from typing import Any
 
 import torch
 
@@ -171,8 +170,12 @@ class KimiK25VLStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter)
         self._quant_shapes_cache: dict[str, tuple] | None = None
 
     def to_hf(
-        self, state_dict: dict[str, Any], exclude_key_regex: str | None = None, quantization: bool = False, **kwargs
-    ) -> dict[str, Any]:
+        self,
+        state_dict: dict[str, torch.Tensor],
+        exclude_key_regex: str | None = None,
+        quantization: bool = False,
+        **kwargs,
+    ) -> dict[str, torch.Tensor]:
         """Convert from native model state dict to HuggingFace format.
 
         If quantization=True, expert weights are quantized to INT4.
@@ -187,7 +190,7 @@ class KimiK25VLStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter)
 
         return hf_state_dict
 
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: torch.Tensor, **kwargs) -> list[tuple[str, torch.Tensor]]:
         """Convert a single tensor from native format to HuggingFace format.
 
         Args:

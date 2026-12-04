@@ -65,7 +65,7 @@ class BagelBackendConfig:
             raise ValueError(f"Unsupported BAGEL RMSNorm backend: {self.rms_norm!r}")
 
 
-def resolve_bagel_backend(backend: Any = None) -> BagelBackendConfig:
+def resolve_bagel_backend(backend: Any = None) -> BagelBackendConfig:  # noqa: ANN401
     """Resolve a mapping against BAGEL's stable torch defaults."""
     if backend is None:
         return BagelBackendConfig()
@@ -84,7 +84,7 @@ def resolve_bagel_backend(backend: Any = None) -> BagelBackendConfig:
     return BagelBackendConfig(**overrides)
 
 
-def _coerce_text_config(cfg: Union[Dict[str, Any], Qwen2Config, None]) -> Qwen2Config:
+def _coerce_text_config(cfg: Union[Dict[str, Any], Qwen2Config, None]) -> Qwen2Config:  # noqa: ANN401
     """Coerce ``cfg`` into a ``Qwen2Config`` with BAGEL's extra attributes set.
 
     BAGEL adds three attributes to Qwen2Config that aren't part of stock
@@ -121,7 +121,7 @@ def _coerce_text_config(cfg: Union[Dict[str, Any], Qwen2Config, None]) -> Qwen2C
     return cfg
 
 
-def _coerce_vision_config(cfg: Union[Dict[str, Any], SiglipVisionConfig, None]) -> SiglipVisionConfig | None:
+def _coerce_vision_config(cfg: Union[Dict[str, Any], SiglipVisionConfig, None]) -> SiglipVisionConfig | None:  # noqa: ANN401
     """Coerce ``cfg`` into a ``SiglipVisionConfig`` (our ``rope``-flag variant)."""
     if cfg is None:
         return None
@@ -148,8 +148,8 @@ class BagelConfig(PretrainedConfig):
 
     def __init__(
         self,
-        vision_config: Union[Dict[str, Any], SiglipVisionConfig, None] = None,
-        text_config: Union[Dict[str, Any], Qwen2Config, None] = None,
+        vision_config: Union[Dict[str, Any], SiglipVisionConfig, None] = None,  # noqa: ANN401
+        text_config: Union[Dict[str, Any], Qwen2Config, None] = None,  # noqa: ANN401
         *,
         visual_und: bool = True,
         visual_gen: bool = False,
@@ -171,9 +171,9 @@ class BagelConfig(PretrainedConfig):
         timestep_shift: float = 1.0,
         pad_token_id: int = 151643,
         # Checkpoint aliases.
-        llm_config: Union[Dict[str, Any], Qwen2Config, None] = None,
-        vit_config: Union[Dict[str, Any], SiglipVisionConfig, None] = None,
-        vae_config: Union[Dict[str, Any], None] = None,
+        llm_config: Union[Dict[str, Any], Qwen2Config, None] = None,  # noqa: ANN401
+        vit_config: Union[Dict[str, Any], SiglipVisionConfig, None] = None,  # noqa: ANN401
+        vae_config: Union[Dict[str, Any], None] = None,  # noqa: ANN401
         **kwargs: Any,
     ) -> None:
         # Resolve aliases: if both are passed and conflict, prefer the AM name.
@@ -245,7 +245,7 @@ class BagelConfig(PretrainedConfig):
     # Serialization: PretrainedConfig.to_dict is naive about nested configs,
     # so we hand-serialize them (matches LlavaOneVisionConfig.to_dict).
     # ------------------------------------------------------------------
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> Dict[str, Any]:  # noqa: ANN401
         output = super().to_dict()
         output.pop("_bagel_vit_select_layer_applied", None)
         output["text_config"] = self.text_config.to_dict() if self.text_config is not None else None

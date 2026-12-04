@@ -38,6 +38,7 @@ from typing import Any, Union
 
 import torch
 import torch.nn as nn
+from transformers import PretrainedConfig
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from nemo_automodel.components.models.common import (
@@ -62,7 +63,7 @@ from nemo_automodel.components.utils.model_utils import squeeze_input_for_thd
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
 
-def _resolve_score_func(config: Any) -> str:
+def _resolve_score_func(config: PretrainedConfig) -> str:
     """Map ``config.moe_router_use_sigmoid`` to a gate ``score_func`` name.
 
     Returns "sigmoid" when the flag is True (Hy-MT2 default) and "softmax"
@@ -78,7 +79,7 @@ def _resolve_score_func(config: Any) -> str:
 class Block(nn.Module):
     """Single Hy-MT2 transformer block: attention + (dense MLP | MoE) + residual norms."""
 
-    def __init__(self, layer_idx: int, config: Any, moe_config: MoEConfig, backend: BackendConfig):
+    def __init__(self, layer_idx: int, config: PretrainedConfig, moe_config: MoEConfig, backend: BackendConfig):
         super().__init__()
         self.self_attn = HyMT2Attention(config, backend)
 
@@ -142,7 +143,7 @@ class HyMT2Model(nn.Module):
 
     def __init__(
         self,
-        config: Any,
+        config: PretrainedConfig,
         backend: BackendConfig,
         *,
         moe_config: MoEConfig | None = None,
@@ -323,7 +324,7 @@ class HyMT2ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
     @classmethod
     def from_config(
         cls,
-        config: Any,
+        config: PretrainedConfig,
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
         **kwargs,
@@ -348,7 +349,7 @@ class HyMT2ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
 
     def __init__(
         self,
-        config: Any,
+        config: PretrainedConfig,
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
         *,

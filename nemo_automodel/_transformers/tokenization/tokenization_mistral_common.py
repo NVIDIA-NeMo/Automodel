@@ -1611,15 +1611,15 @@ class MistralCommonBackend(PreTrainedTokenizerBase):
                         "The last message in the conversation is already an assistant message. Consider using `continue_final_message` instead."
                     )
 
-        def _maybe_adapt_message(message: dict[str, Any]) -> None:
+        def _maybe_adapt_message(message: dict[str, Any]) -> None:  # noqa: ANN401
             """Adapt message to `mistral-common` format and leave validation to `mistral-common`."""
             if not isinstance(message, dict):
                 return message
-            maybe_list_content: str | list[dict[str, str | dict[str, Any]]] | None = message.get("content")
+            maybe_list_content: str | list[dict[str, str | dict[str, Any]]] | None = message.get("content")  # noqa: ANN401
             if not maybe_list_content or isinstance(maybe_list_content, str):
                 return message
 
-            normalized_content: list[dict[str, str | dict[str, Any]]] = []
+            normalized_content: list[dict[str, str | dict[str, Any]]] = []  # noqa: ANN401
             message = message.copy()
             for content in maybe_list_content:
                 content_type = content.get("type", None)
@@ -1679,7 +1679,7 @@ class MistralCommonBackend(PreTrainedTokenizerBase):
         audios: list[np.ndarray] = []
 
         for conversation in conversations:
-            messages: list[dict[str, str | list[dict[str, str | dict[str, Any]]]]] = []
+            messages: list[dict[str, str | list[dict[str, str | dict[str, Any]]]]] = []  # noqa: ANN401
             for message in conversation:
                 message = _maybe_adapt_message(message)
                 messages.append(message)

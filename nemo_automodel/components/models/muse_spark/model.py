@@ -639,7 +639,7 @@ class MuseSpark1xOmniForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMix
             )
         return hidden_states
 
-    def _validate_thd_documents(self, batch: dict[str, Any]) -> int:
+    def _validate_thd_documents(self, batch: dict[str, Any]) -> int:  # noqa: ANN401
         """Validate packed document lengths and return the real maximum length."""
         sequence_lengths = batch.get("seq_lens")
         if not isinstance(sequence_lengths, torch.Tensor):
@@ -648,7 +648,7 @@ class MuseSpark1xOmniForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMix
         maximum = int(real_lengths.max().item()) if real_lengths.numel() else 0
         return maximum
 
-    def prepare_model_inputs_for_cp(self, batch: dict[str, Any], *, num_chunks: int = 1) -> dict[str, Any]:
+    def prepare_model_inputs_for_cp(self, batch: dict[str, Any], *, num_chunks: int = 1) -> dict[str, Any]:  # noqa: ANN401
         """Select BSHD round-robin or packed TE THD context-parallel preparation.
 
         Args:
@@ -672,7 +672,7 @@ class MuseSpark1xOmniForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMix
             maximum = self._validate_thd_documents(batch)
             thd_num_chunks = int(num_chunks)
             pp_stage = self._is_pipeline_parallel_stage()
-            prepared: dict[str, Any] = {"_muse_spark_thd_max_real_seqlen": maximum}
+            prepared: dict[str, Any] = {"_muse_spark_thd_max_real_seqlen": maximum}  # noqa: ANN401
             input_ids = batch.get("input_ids")
             if input_ids is None:
                 return prepared

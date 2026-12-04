@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Literal, Tuple, Union
 import requests
 import torch
 from PIL import Image
-from transformers import BatchEncoding, PretrainedConfig, ProcessorMixin
+from transformers import BatchEncoding, PretrainedConfig, PreTrainedTokenizerBase, ProcessorMixin
 from transformers.image_processing_base import BatchFeature
 from transformers.image_processing_utils_fast import BaseImageProcessorFast, divide_to_patches
 from transformers.image_utils import (
@@ -295,7 +295,7 @@ class LlamaNemotronVLProcessor(ProcessorMixin):
 
     def __init__(
         self,
-        tokenizer: Any,
+        tokenizer: PreTrainedTokenizerBase,
         config: LlamaNemotronVLProcessorConfig | None = None,
         q_max_length: int | None = None,
         p_max_length: int | None = None,
@@ -346,12 +346,12 @@ class LlamaNemotronVLProcessor(ProcessorMixin):
     def __call__(
         self,
         text: List[str] | None = None,
-        images: List[Any] | None = None,
-        text_kwargs: Dict[str, Any] | None = None,
-        images_kwargs: Dict[str, Any] | None = None,
-        common_kwargs: Dict[str, Any] | None = None,
+        images: List[Any] | None = None,  # noqa: ANN401
+        text_kwargs: Dict[str, Any] | None = None,  # noqa: ANN401
+        images_kwargs: Dict[str, Any] | None = None,  # noqa: ANN401
+        common_kwargs: Dict[str, Any] | None = None,  # noqa: ANN401
         **kwargs,
-    ) -> Dict[str, Any]:
+    ) -> Dict[str, Any]:  # noqa: ANN401
         """Process text and/or image inputs into model-ready features.
         This method provides compatibility with the standard HuggingFace processor interface
         used by Sentence Transformers. For image inputs, it delegates to process_documents.
@@ -410,7 +410,7 @@ class LlamaNemotronVLProcessor(ProcessorMixin):
         truncation: bool = True,
         pixel_values_layout: Literal["per_image", "flat_tiles"] = "flat_tiles",
         **kwargs,
-    ) -> Dict[str, Any]:
+    ) -> Dict[str, Any]:  # noqa: ANN401
         """Process documents into model inputs with tokenized text and pixel values.
         Args:
             documents: Either a dict with "images" and "texts" lists, or a list of
@@ -625,7 +625,7 @@ class LlamaNemotronVLProcessor(ProcessorMixin):
 
         return batch_query
 
-    def process_queries_documents_biencoder(self, features: Dict, **kwargs) -> Dict[str, Any]:
+    def process_queries_documents_biencoder(self, features: Dict, **kwargs) -> Dict[str, Any]:  # noqa: ANN401
         """
         (Pdb) features
         [{'image': [<PIL.Image.Image image mode=RGB size=1275x1650 at 0x155059A5C3A0>, <PIL.Image.Image image mode=RGB size=1275x1650 at 0x155059A5C580>, <PIL.Image.Image image mode=RGB size=1275x1650 at 0x155059A5C940>], 'text': ['passage: ', 'passage: ', 'passage: '], 'question': "query: What change did Carl Rey suggest for the Strategic Plan's website objective deadline?"}, {'image': [<PIL.Image.Image image mode=RGB size=1275x1650 at 0x155059A5C0D0>, <PIL.Image.Image image mode=RGB size=1275x1650 at 0x155059A5DC00>, <PIL.Image.Image image mode=RGB size=1275x1650 at 0x155059A5EBF0>], 'text': ['passage: ', 'passage: ', 'passage: '], 'question': 'query: What are the name and TIN requirements for individuals with real estate transactions?'}, {'image': [<PIL.Image.Image image mode=RGB size=1275x1650 at 0x155059A5D390>, <PIL.Image.Image image mode=RGB size=1275x1650 at 0x155059A5C850>, <PIL.Image.Image image mode=RGB size=1275x1650 at 0x155059A5C070>], 'text': ['passage: ', 'passage: ', 'passage: '], 'question': 'query: How does Richard Hooker view human inclinations?'}]

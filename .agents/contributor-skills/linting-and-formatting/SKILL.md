@@ -28,6 +28,7 @@ ruff check .            # exits non-zero on lint violations
 bandit -r app.py nemo_automodel examples scripts tools tutorials -t B614
 python tools/lint_numpy_pickle.py # requires explicit allow_pickle=False on NumPy load/save, including tests
 python tools/lint_no_globals.py   # exits non-zero on globals() / module-namespace mutation
+python tools/lint_no_any.py       # exits non-zero on typing.Any without `# noqa: ANN401`
 ```
 
 To lint a single file or directory:
@@ -53,9 +54,10 @@ ruff check --fix nemo_automodel/components/models/llama/
 | Restricted PyTorch load | B614 | Requires explicit `weights_only=True` for `torch.load` |
 | No module-namespace mutation | `tools/lint_no_globals.py` | Bans `globals()`, module-scope `vars()`, `sys.modules[__name__].__dict__` and `setattr(sys.modules[__name__], ...)`; only the PEP 562 cache `globals()[name] = ...` inside a module-level `__getattr__(name)` is exempt |
 | Ambiguous variable names | E741 | Error (e.g., `l`, `O`, `I`) |
+| No `typing.Any` | `tools/lint_no_any.py` | Rejects every reference to `typing.Any`/`typing_extensions.Any`, including nested (`dict[str, Any]`), quoted, alias, `cast` and type-comment uses, except a bare `*args: Any`/`**kwargs: Any`; a line opts out with `# noqa: ANN401` |
 
-Tests (`tests/`) are excluded from Ruff, Bandit and the module-namespace
-check. Docstring rules (`D`) are also relaxed in test files.
+Tests (`tests/`) are excluded from Ruff, Bandit, the module-namespace check
+and the `typing.Any` check. Docstring rules (`D`) are also relaxed in test files.
 
 ## Type Hints
 
@@ -64,6 +66,11 @@ Required on all public API functions and methods.
 - Use `T | None` instead of `Optional[T]`
 - Use `X | Y` instead of `Union[X, Y]`
 - Use built-in generics (`list`, `dict`, `tuple`) instead of `typing` equivalents
+- Do not use `typing.Any`. Write the contract as a concrete type, `Protocol`,
+  `TypedDict`, `TypeVar` or union. A bare `*args: Any`/`**kwargs: Any` is exempt.
+  When a value is genuinely opaque, for example an object owned by an untyped
+  third-party API, end that line with `# noqa: ANN401`. The opt-out covers only
+  its own physical line.
 
 ## Docstrings
 

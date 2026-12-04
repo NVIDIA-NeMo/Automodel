@@ -731,7 +731,7 @@ class MagiState:
     cp_group: "dist.ProcessGroup" | None = None
     cp_size: int = 1
     domain: str = "llm"  # recipe domain ("llm" | "vlm"), bound at setup
-    device_mesh: Any | None = None  # full device mesh, bound at setup (cp=1 THD conversion)
+    device_mesh: dist.DeviceMesh | None = None  # full device mesh, bound at setup (cp=1 THD conversion)
 
     @property
     def hf_dispatch(self) -> bool:

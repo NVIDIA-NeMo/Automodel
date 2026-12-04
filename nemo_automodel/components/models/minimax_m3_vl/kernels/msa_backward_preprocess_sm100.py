@@ -140,7 +140,7 @@ class _MSABackwardPreprocessSm100:
 
 
 @lru_cache(maxsize=1)
-def _compile() -> Any:
+def _compile() -> Any:  # noqa: ANN401
     """Compile the delta reduction once per process with a dynamic token count."""
     num_tokens = cute.sym_int32(symbol="num_tokens")
     # stride_order[i] is the rank of mode i, 0 = innermost: row-major THD.

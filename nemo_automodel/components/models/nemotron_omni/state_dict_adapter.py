@@ -62,7 +62,7 @@ HF checkpoint key structure (from model.safetensors.index.json):
 
 import logging
 import re
-from typing import Any, Optional
+from typing import Optional
 
 import torch
 from torch.distributed.device_mesh import DeviceMesh
@@ -284,10 +284,10 @@ class NemotronOmniStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapt
 
     def from_hf(
         self,
-        hf_state_dict: dict[str, Any],
+        hf_state_dict: dict[str, torch.Tensor],
         device_mesh: Optional["DeviceMesh"] = None,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         """Convert HF checkpoint state dict to custom Automodel format.
 
         Steps:
@@ -409,10 +409,10 @@ class NemotronOmniStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapt
 
     def to_hf(
         self,
-        state_dict: dict[str, Any],
+        state_dict: dict[str, torch.Tensor],
         exclude_key_regex: str | None = None,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         """Convert custom Automodel state dict to HF format.
 
         Steps:
@@ -501,7 +501,7 @@ class NemotronOmniStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapt
 
         return hf_result
 
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: torch.Tensor, **kwargs) -> list[tuple[str, torch.Tensor]]:
         """Convert a single tensor from custom format to HF format.
 
         Args:

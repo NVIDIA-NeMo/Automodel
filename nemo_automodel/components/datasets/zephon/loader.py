@@ -203,7 +203,7 @@ class ZephonDataLoader(Iterator[TrainingBatch]):
             return {"zephon": self._restored_checkpoint}
         return {"zephon": self._pipeline.checkpoint(as_bytes=True)}
 
-    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:  # noqa: ANN401
         """Restore opaque bytes before iteration; empty state requires a fresh loader.
 
         Args:

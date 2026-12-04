@@ -459,7 +459,10 @@ class FlintStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
         return converted
 
     def convert_single_tensor_to_hf(
-        self, fqn: str, tensor: torch.Tensor, **kwargs: Any
+        self,
+        fqn: str,
+        tensor: torch.Tensor,
+        **kwargs: Any,
     ) -> list[tuple[str, torch.Tensor]]:
         """Convert one global native weight using the shared expert machinery.
 

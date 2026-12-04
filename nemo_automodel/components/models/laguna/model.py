@@ -22,6 +22,7 @@ from typing import Any, Union
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from transformers.cache_utils import Cache
 from transformers.masking_utils import create_causal_mask, create_sliding_window_causal_mask
 from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
@@ -612,7 +613,7 @@ class LagunaBlock(nn.Module):
         self.mlp.init_weights(buffer_device)
 
 
-def _config_with_rope(config: LagunaConfig, rope_parameters: dict[str, Any]) -> LagunaConfig:
+def _config_with_rope(config: LagunaConfig, rope_parameters: dict[str, Any]) -> LagunaConfig:  # noqa: ANN401
     rope_config = copy.deepcopy(config)
     rope_config.rope_parameters = dict(rope_parameters)
     rope_config.partial_rotary_factor = rope_config.rope_parameters.get("partial_rotary_factor")
@@ -933,7 +934,7 @@ class LagunaForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         position_ids: torch.Tensor | None = None,
         attention_mask: torch.Tensor | dict[str, torch.Tensor] | None = None,
         padding_mask: torch.Tensor | None = None,
-        past_key_values: Any = None,
+        past_key_values: Cache | None = None,
         use_cache: bool | None = None,
         logits_to_keep: Union[int, torch.Tensor] = 0,
         output_hidden_states: bool | None = None,

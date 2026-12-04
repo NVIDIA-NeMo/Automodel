@@ -47,7 +47,10 @@ import zlib
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from transformers import PreTrainedTokenizerBase
 
 DECISION_CONFIG_FILE = "decision.json"
 DECISION_TEMPLATE_FILE = "decision_template.jinja"
@@ -133,7 +136,7 @@ def perm_seed(shuffle_seed: int) -> int:
     return zlib.crc32(f"{shuffle_seed}|perm".encode())
 
 
-def question_options(question: dict[str, Any]) -> tuple[list[str], list[Any]]:
+def question_options(question: dict[str, Any]) -> tuple[list[str], list[Any]]:  # noqa: ANN401
     """``(labels, meanings)`` of a question in checkpoint order (noul: false, true; score: level indices).
 
     Raises:
@@ -161,7 +164,7 @@ def question_options(question: dict[str, Any]) -> tuple[list[str], list[Any]]:
     raise ValueError(f"question type must be one of {QUESTION_TYPES}, got {kind!r}")
 
 
-def label_token_ids(tokenizer: Any, codes: tuple[str, ...]) -> tuple[int, ...]:
+def label_token_ids(tokenizer: PreTrainedTokenizerBase, codes: tuple[str, ...]) -> tuple[int, ...]:
     """Token ids of option codes, which must be distinct single known tokens.
 
     Raises:
@@ -174,18 +177,18 @@ def label_token_ids(tokenizer: Any, codes: tuple[str, ...]) -> tuple[int, ...]:
     return tuple(int(t) for t in found)
 
 
-def readout_token_ids(tokenizer: Any, contract: DecisionContract) -> tuple[int, ...]:
+def readout_token_ids(tokenizer: Any, contract: DecisionContract) -> tuple[int, ...]:  # noqa: ANN401
     """Every token id a question can read at its mask (all option codes of every type), sorted."""
     codes = sorted({code for kind in QUESTION_TYPES for code in contract.labels[kind]})
     return tuple(sorted(set(label_token_ids(tokenizer, tuple(codes)))))
 
 
 def prepare_question(
-    tokenizer: Any,
+    tokenizer: PreTrainedTokenizerBase,
     contract: DecisionContract,
-    state: Any,
+    state: Any,  # noqa: ANN401
     question_id: str,
-    question: dict[str, Any],
+    question: dict[str, Any],  # noqa: ANN401
     *,
     mask_token_id: int,
     shuffle_seed: int | None = None,
@@ -238,7 +241,7 @@ def prepare_question(
     )
 
 
-def render_decision_ids(tokenizer: Any, template: str, content: str) -> list[int]:
+def render_decision_ids(tokenizer: Any, template: str, content: str) -> list[int]:  # noqa: ANN401
     """Token ids of ``template`` rendered around ``content``, with control tokens in ``content`` encoded as text."""
     control = _control_tokens(tokenizer, template)
     rendered = tokenizer.apply_chat_template(
@@ -251,7 +254,7 @@ def render_decision_ids(tokenizer: Any, template: str, content: str) -> list[int
     return _encode_marked(tokenizer, rendered)
 
 
-def _control_tokens(tokenizer: Any, template: str) -> tuple[str, ...]:
+def _control_tokens(tokenizer: PreTrainedTokenizerBase, template: str) -> tuple[str, ...]:
     """Special tokens plus the declared (or, if none are declared, template-literal) added tokens."""
     added = list(tokenizer.added_tokens_decoder.values())
     declared = getattr(tokenizer, "chat_control_tokens", None)
@@ -285,7 +288,7 @@ def _mark(text: str, pattern: re.Pattern[str]) -> str:
     return pattern.sub(f"{_MARK_START}\\g<0>{_MARK_END}", text)
 
 
-def _encode_marked(tokenizer: Any, chat: str) -> list[int]:
+def _encode_marked(tokenizer: PreTrainedTokenizerBase, chat: str) -> list[int]:
     """Encode a rendered chat: marked control tokens as plain text, everything else normally."""
     tokens = _pattern(tuple(tokenizer.added_tokens_encoder)).pattern
     pieces = re.split(f"{_MARK_START}({tokens}){_MARK_END}|[{_MARK_START}{_MARK_END}]", chat)
@@ -302,7 +305,7 @@ def _encode_marked(tokenizer: Any, chat: str) -> list[int]:
     return ids
 
 
-def _encode_piece(tokenizer: Any, piece: str, as_text: bool, newline: list[int]) -> list[int]:
+def _encode_piece(tokenizer: PreTrainedTokenizerBase, piece: str, as_text: bool, newline: list[int]) -> list[int]:
     def encode(text: str) -> list[int]:
         return (
             _encode_without_added_tokens(tokenizer, text)
@@ -317,7 +320,7 @@ def _encode_piece(tokenizer: Any, piece: str, as_text: bool, newline: list[int])
     return encode(piece)
 
 
-def _encode_without_added_tokens(tokenizer: Any, text: str) -> list[int]:
+def _encode_without_added_tokens(tokenizer: PreTrainedTokenizerBase, text: str) -> list[int]:
     """Encode ``text`` through the backend's normalizer, pre-tokenizer and model, matching no added token."""
     backend = tokenizer.backend_tokenizer
     if backend.normalizer is not None:

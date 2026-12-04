@@ -176,7 +176,7 @@ class MuseSparkVisionMLP(nn.Module):
 class MuseSparkVisionBlock(GradientCheckpointingLayer):
     """One pre-LayerNorm NaViT encoder block."""
 
-    def __init__(self, config: dict[str, Any], dtype: torch.dtype) -> None:
+    def __init__(self, config: dict[str, Any], dtype: torch.dtype) -> None:  # noqa: ANN401
         super().__init__()
         hidden_size = int(config["hidden_size"])
         self.ln_1 = nn.LayerNorm(hidden_size, eps=float(config.get("norm_eps", 1e-5)), dtype=dtype)
@@ -203,7 +203,7 @@ class MuseSparkVisionBlock(GradientCheckpointingLayer):
 class MuseSparkVisionEncoder(nn.Module):
     """NaViT layer stack alternating sparse and full bidirectional attention."""
 
-    def __init__(self, config: dict[str, Any], dtype: torch.dtype) -> None:
+    def __init__(self, config: dict[str, Any], dtype: torch.dtype) -> None:  # noqa: ANN401
         super().__init__()
         self.sparse_attention_factor = int(config.get("sparse_attention_factor", 4))
         self.layer_types = config.get("layer_types")

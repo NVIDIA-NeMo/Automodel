@@ -38,7 +38,7 @@ logger = logging.getLogger(__name__)
 
 
 @lru_cache(maxsize=256)
-def _get_cached_forward_signature(forward_callable: Callable[..., Any]) -> inspect.Signature | None:
+def _get_cached_forward_signature(forward_callable: Callable[..., Any]) -> inspect.Signature | None:  # noqa: ANN401
     """Best-effort retrieval cached by the underlying ``forward`` callable."""
     try:
         return inspect.signature(forward_callable)
@@ -492,7 +492,7 @@ _FREEZE_CONFIG_OPTIONS = {
 }
 
 
-def _parse_module_selector(entry: Any, *, field_name: str) -> ModuleSelector:
+def _parse_module_selector(entry: Any, *, field_name: str) -> ModuleSelector:  # noqa: ANN401
     """Parse one ``freeze_modules``/``unfreeze_modules`` entry into a ModuleSelector.
 
     Args:
@@ -523,7 +523,7 @@ def _parse_module_selector(entry: Any, *, field_name: str) -> ModuleSelector:
     return ModuleSelector(path=entry.get("path"), glob=entry.get("glob"))
 
 
-def parse_freeze_config(config: FreezeConfig | Mapping[str, Any] | None) -> FreezeConfig | None:
+def parse_freeze_config(config: FreezeConfig | Mapping[str, Any] | None) -> FreezeConfig | None:  # noqa: ANN401
     """Validate raw ``freeze_config`` YAML data and return a typed FreezeConfig.
 
     Args:
@@ -689,7 +689,7 @@ def _resolve_selected_parameters(model: nn.Module, names: tuple[str, ...], *, st
 
 def apply_parameter_freezing(
     model: nn.Module,
-    freeze_config: FreezeConfig | Mapping[str, Any],
+    freeze_config: FreezeConfig | Mapping[str, Any],  # noqa: ANN401
     *,
     strict: bool = True,
 ) -> None:

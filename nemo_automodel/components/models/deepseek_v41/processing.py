@@ -448,7 +448,7 @@ class DeepseekV41Processor(ProcessorMixin):
             data["image_grid_hws"] = torch.tensor(all_grids, dtype=torch.long)
         return BatchFeature(data=data, tensor_type=return_tensors)
 
-    def estimate_packed_tokens(self, conversation: Sequence[dict[str, Any]]) -> tuple[int, int]:
+    def estimate_packed_tokens(self, conversation: Sequence[dict[str, Any]]) -> tuple[int, int]:  # noqa: ANN401
         """Count unshifted chat and image tokens without decoding image pixels.
 
         Args:
@@ -471,13 +471,13 @@ class DeepseekV41Processor(ProcessorMixin):
 
     def apply_chat_template(
         self,
-        conversation: Sequence[dict[str, Any]] | Sequence[Sequence[dict[str, Any]]],
+        conversation: Sequence[dict[str, Any]] | Sequence[Sequence[dict[str, Any]]],  # noqa: ANN401
         *,
         tokenize: bool = False,
         return_dict: bool = False,
         return_tensors: str | None = None,
         add_generation_prompt: bool = True,
-        processor_kwargs: dict[str, Any] | None = None,
+        processor_kwargs: dict[str, Any] | None = None,  # noqa: ANN401
         **kwargs: Any,
     ) -> str | list[str] | list[list[int]] | torch.Tensor | BatchFeature:
         """Render standard chat-mode system/user/assistant messages and local images.
@@ -523,7 +523,10 @@ class DeepseekV41Processor(ProcessorMixin):
         return result if return_dict else result["input_ids"]
 
     def _render_chat(
-        self, messages: Sequence[dict[str, Any]], *, add_generation_prompt: bool
+        self,
+        messages: Sequence[dict[str, Any]],  # noqa: ANN401
+        *,
+        add_generation_prompt: bool,
     ) -> tuple[str, list[Image.Image | str | Path | bytes | _ImageRecord]]:
         """Render the standard-chat subset of DeepSeek's released encoding.py."""
         normalized: list[tuple[str, str, bool]] = []

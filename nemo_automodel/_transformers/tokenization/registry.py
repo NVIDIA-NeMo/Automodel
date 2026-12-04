@@ -19,14 +19,14 @@ from typing import Any, Callable, Dict, Type, Union
 
 logger = logging.getLogger(__name__)
 
-TokenizerImpl = Union[Type[Any], Callable[..., Any], str]
+TokenizerImpl = Union[Type[Any], Callable[..., Any], str]  # noqa: ANN401
 
 _DEFAULT_TOKENIZER_IMPL: TokenizerImpl = (
     "nemo_automodel._transformers.tokenization.nemo_auto_tokenizer:NeMoAutoTokenizerWithBosEosEnforced"
 )
 
 
-def _resolve_tokenizer_impl(tokenizer_impl: TokenizerImpl) -> Union[Type[Any], Callable[..., Any]]:
+def _resolve_tokenizer_impl(tokenizer_impl: TokenizerImpl) -> Union[Type[Any], Callable[..., Any]]:  # noqa: ANN401
     """
     Resolve a tokenizer implementation.
 
@@ -70,7 +70,7 @@ class _TokenizerRegistry:
         self.model_type_to_tokenizer[model_type] = tokenizer_cls
         logger.debug(f"Registered tokenizer {tokenizer_cls} for model type '{model_type}'")
 
-    def get_custom_tokenizer_cls(self, model_type: str) -> Union[Type[Any], Callable[..., Any], None]:
+    def get_custom_tokenizer_cls(self, model_type: str) -> Union[Type[Any], Callable[..., Any], None]:  # noqa: ANN401
         """
         Resolve the custom tokenizer for `model_type` if one is registered and importable.
         Returns None if no custom tokenizer is registered (or if it cannot be imported).
@@ -86,7 +86,7 @@ class _TokenizerRegistry:
             self.model_type_to_tokenizer.pop(model_type, None)
             return None
 
-    def get_tokenizer_cls(self, model_type: str) -> Union[Type[Any], Callable[..., Any]]:
+    def get_tokenizer_cls(self, model_type: str) -> Union[Type[Any], Callable[..., Any]]:  # noqa: ANN401
         """
         Get the tokenizer implementation for a given model type.
 

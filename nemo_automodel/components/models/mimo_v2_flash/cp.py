@@ -76,7 +76,7 @@ def _media_mask(input_ids: torch.Tensor, token_id: int | None, num_chunks: int) 
 
 
 def _chunk_partition_indices(
-    batch: dict[str, Any],
+    batch: dict[str, Any],  # noqa: ANN401
     *,
     cp_mesh,
     num_chunks: int,
@@ -156,7 +156,7 @@ def _chunk_partition_indices(
 def shard_batch_for_mimo_te(
     cp_mesh,
     tp_mesh,
-    batch: dict[str, Any],
+    batch: dict[str, Any],  # noqa: ANN401
     *,
     model: torch.nn.Module | None = None,
     loss_mask: torch.Tensor | None = None,

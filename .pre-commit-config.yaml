@@ -77,6 +77,12 @@ repos:
         entry: python tools/lint_no_globals.py
         files: '^(nemo_automodel|tools|scripts|examples|tutorials)/.*\.py$|^app\.py$'
         types: [file]
+      - id: no-any
+        name: "Disallow typing.Any without # noqa: ANN401"
+        language: system
+        entry: python tools/lint_no_any.py
+        files: '^(nemo_automodel|tools|scripts|examples|tutorials)/.*\.py$|^app\.py$'
+        types: [file]
       - id: model-parallelizer-contract
         name: "Enforce the ModelParallelizer contract"
         language: system

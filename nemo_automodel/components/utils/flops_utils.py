@@ -1720,7 +1720,7 @@ def _kda_attention_per_layer_flops(
     return 6 * gbs * seq_len * (linear_params + conv_per_token + kernel_per_token)
 
 
-def kimi_k3_flops(config: Any, gbs: int = 1, seq_len: int | None = None) -> float:
+def kimi_k3_flops(config: Any, gbs: int = 1, seq_len: int | None = None) -> float:  # noqa: ANN401
     """Model FLOPs for Kimi K3 (hybrid KDA / gated-MLA attention + latent MoE with a SiTU shared expert).
 
     Accepts ``KimiK3TextConfig`` or the multimodal ``KimiK3Config`` / ``KimiK31Config`` wrapper (its
@@ -1866,7 +1866,7 @@ def _sum_min_window(seq_len: int, window: int) -> int:
     return window * (window + 1) // 2 + (seq_len - window) * window
 
 
-def deepseek_v41_flops(config: Any, gbs: int = 1, seq_len: int | None = None) -> float:
+def deepseek_v41_flops(config: Any, gbs: int = 1, seq_len: int | None = None) -> float:  # noqa: ANN401
     """Model FLOPs for DeepSeek-V4.1 (CSA2 sparse attention, single-pass mHC, Engram, MoE).
 
     Accepts ``DeepseekV41TextConfig`` or the multimodal ``DeepseekV41Config`` wrapper (its
@@ -1992,7 +1992,7 @@ def _sum_mod(seq_len: int, ratio: int) -> int:
     return full_cycles * (ratio * (ratio - 1) // 2) + remainder * (remainder + 1) // 2
 
 
-def qwen3_8_flash_next_flops(config: Any, gbs: int = 1, seq_len: int | None = None) -> float:
+def qwen3_8_flash_next_flops(config: Any, gbs: int = 1, seq_len: int | None = None) -> float:  # noqa: ANN401
     """Model FLOPs for Qwen3.8-Flash-Next (GDN + compressed-block QSA, HyperConnections, Engram PLE, MoE).
 
     Accepts ``Qwen3_8_FlashNextTextConfig`` or the multimodal ``Qwen3_8_FlashNextConfig`` wrapper
@@ -2243,7 +2243,7 @@ def step3_5_flash_flops(config: _DenseConfig, gbs: int = 1, seq_len: int | None 
     return gbs * (total_attn + total_mlp + total_vocab + mtp_total)
 
 
-def get_flops_formula_for_hf_config(config: Any) -> Callable | None:
+def get_flops_formula_for_hf_config(config: Any) -> Callable | None:  # noqa: ANN401
     """
     Get the appropriate FLOPs formula function for a given HuggingFace config.
 

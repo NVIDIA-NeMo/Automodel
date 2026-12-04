@@ -364,9 +364,9 @@ def flatten_packed_sequence_metadata(
 
 def prepare_packed_metadata(
     _module: torch.nn.Module,
-    args: tuple[Any, ...],
-    kwargs: dict[str, Any],
-) -> tuple[tuple[Any, ...], dict[str, Any]] | None:
+    args: tuple[Any, ...],  # noqa: ANN401
+    kwargs: dict[str, Any],  # noqa: ANN401
+) -> tuple[tuple[Any, ...], dict[str, Any]] | None:  # noqa: ANN401
     """Flatten packed metadata once after pipeline microbatch splitting.
 
     Args:
@@ -476,9 +476,9 @@ def prepare_packed_metadata(
 
 def _strip_unused_packed_metadata_at_model_entry(
     _module: torch.nn.Module,
-    args: tuple[Any, ...],
-    kwargs: dict[str, Any],
-) -> tuple[tuple[Any, ...], dict[str, Any]] | None:
+    args: tuple[Any, ...],  # noqa: ANN401
+    kwargs: dict[str, Any],  # noqa: ANN401
+) -> tuple[tuple[Any, ...], dict[str, Any]] | None:  # noqa: ANN401
     """Keep dataset-only NEAT offsets away from a legacy THD consumer.
 
     Args:
@@ -581,12 +581,12 @@ def _allows_ordinary_causal_attention(document_ids: torch.Tensor) -> bool:
 
 def _prepare_packed_attention_at_model_entry(
     module: torch.nn.Module,
-    args: tuple[Any, ...],
-    kwargs: dict[str, Any],
+    args: tuple[Any, ...],  # noqa: ANN401
+    kwargs: dict[str, Any],  # noqa: ANN401
     *,
     packed_mask_type: PackedMaskType,
     attn_implementation: str,
-) -> tuple[tuple[Any, ...], dict[str, Any]] | None:
+) -> tuple[tuple[Any, ...], dict[str, Any]] | None:  # noqa: ANN401
     """Materialize the selected document segmentation after PP splitting.
 
     Args:
@@ -678,11 +678,11 @@ def _prepare_packed_attention_at_model_entry(
 
 def _prepare_flash_metadata_before_input_transfer(
     module: torch.nn.Module,
-    args: tuple[Any, ...],
-    kwargs: dict[str, Any],
+    args: tuple[Any, ...],  # noqa: ANN401
+    kwargs: dict[str, Any],  # noqa: ANN401
     *,
     attn_implementation: str,
-) -> tuple[tuple[Any, ...], dict[str, Any]] | None:
+) -> tuple[tuple[Any, ...], dict[str, Any]] | None:  # noqa: ANN401
     """Prepare host offsets before FSDP moves the document map to CUDA.
 
     PP has already selected the microbatch. Keep text Flash kwargs bundled until

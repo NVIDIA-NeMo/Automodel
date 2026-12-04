@@ -58,6 +58,7 @@ if HAS_TE:
 
 from torch.distributed.checkpoint.state_dict import (
     StateDictOptions,
+    ValueType,
     get_model_state_dict,
     get_optimizer_state_dict,
     set_model_state_dict,
@@ -136,8 +137,8 @@ def _trainable_non_lora_parameter_names(model_parts: list[torch.nn.Module]) -> s
 
 
 def _select_peft_tensors(
-    model_state_dict: dict[str, Any], model_parts: list[torch.nn.Module], full_modules: Collection[str]
-) -> dict[str, Any]:
+    model_state_dict: dict[str, ValueType], model_parts: list[torch.nn.Module], full_modules: Collection[str]
+) -> dict[str, ValueType]:
     """Keep the entries of a PEFT model's DCP state dict that its checkpoint holds.
 
     ``get_model_state_dict(..., ignore_frozen_params=True)`` returns the trainable parameters
@@ -204,7 +205,7 @@ def _iter_peft_full_module_buffers(
                 yield name, buffer
 
 
-def _get_peft_full_module_buffers(model: torch.nn.Module, full_modules: Collection[str]) -> dict[str, Any]:
+def _get_peft_full_module_buffers(model: torch.nn.Module, full_modules: Collection[str]) -> dict[str, torch.Tensor]:
     """Collect the persistent buffers of the modules a PEFT checkpoint stores whole, bypassing DCP.
 
     The local counterpart of the buffer selection in ``_select_peft_tensors``; see
@@ -602,7 +603,7 @@ def _materialize_native_fused_adam_state(optimizer: torch.optim.Optimizer) -> No
                 optimizer.initialize_state(param, optimizer.store_param_remainders and param.dtype == torch.bfloat16)
 
 
-def _get_peft_state_dict(model: torch.nn.Module) -> dict[str, Any]:
+def _get_peft_state_dict(model: torch.nn.Module) -> dict[str, torch.Tensor]:
     """Extract only trainable PEFT adapter weights, bypassing DCP.
 
     This function directly iterates over model parameters to collect trainable weights,
@@ -680,11 +681,11 @@ def _broadcast_tensors_across_group(
 
 
 def _gather_peft_state_dict_across_pp(
-    local_state_dict: dict[str, Any],
+    local_state_dict: dict[str, Any],  # noqa: ANN401
     pp_group: "torch.distributed.ProcessGroup",
     *,
     full_modules: Collection[str] = (),
-) -> dict[str, Any]:
+) -> dict[str, torch.Tensor]:
     """All-gather PEFT adapter tensors across a pipeline-parallel group.
 
     Pipeline parallelism partitions the model's layers across PP ranks: each
@@ -729,10 +730,10 @@ def _gather_peft_state_dict_across_pp(
         key: value for key, value in local_state_dict.items() if key.startswith(full_module_prefixes)
     }
     pickled_state_dict = {key: value for key, value in local_state_dict.items() if key not in full_module_tensors}
-    gathered: list[dict[str, Any]] = [None] * world
+    gathered: list[dict[str, torch.Tensor]] = [None] * world
     torch.distributed.all_gather_object(gathered, pickled_state_dict, group=pp_group)
 
-    merged: dict[str, Any] = {}
+    merged: dict[str, torch.Tensor] = {}
     # Iterate in rank order so a duplicate key resolves to the lowest rank.
     for rank_sd in gathered:
         if not rank_sd:
@@ -797,7 +798,7 @@ def _copy_full_tensor_into(target: torch.Tensor, full_tensor: torch.Tensor) -> N
         target.copy_(full_tensor.to(target.device))
 
 
-def _set_peft_state_dict(model: torch.nn.Module, state_dict: dict[str, Any]) -> None:
+def _set_peft_state_dict(model: torch.nn.Module, state_dict: dict[str, torch.Tensor]) -> None:
     """Load PEFT checkpoint tensors into the model, bypassing DCP.
 
     Mirrors the local collection in ``ModelState.state_dict``: assigns saved tensors by name to
@@ -833,7 +834,7 @@ def _set_peft_state_dict(model: torch.nn.Module, state_dict: dict[str, Any]) -> 
         logging.getLogger(__name__).info("_set_peft_state_dict: loaded %d tensors, skipped %d keys", loaded, skipped)
 
 
-def _drop_outer_prefix(sd: dict[str, Any], prefix: str = _PREFIX) -> None:
+def _drop_outer_prefix(sd: dict[str, torch.Tensor], prefix: str = _PREFIX) -> None:
     """
     Remove the *first* occurrence of `prefix` on every key in-place.
     """
@@ -842,7 +843,7 @@ def _drop_outer_prefix(sd: dict[str, Any], prefix: str = _PREFIX) -> None:
             sd[k[len(prefix) :]] = sd.pop(k)
 
 
-def _add_outer_prefix(sd: dict[str, Any], prefix: str = _PREFIX, skip_keys: list[str] | None = None) -> None:
+def _add_outer_prefix(sd: dict[str, Any], prefix: str = _PREFIX, skip_keys: list[str] | None = None) -> None:  # noqa: ANN401
     """
     Prepend `prefix` once to every key in-place (inverse of `_drop_outer_prefix`).
     """
@@ -852,7 +853,7 @@ def _add_outer_prefix(sd: dict[str, Any], prefix: str = _PREFIX, skip_keys: list
             sd[prefix + k] = sd.pop(k)
 
 
-def _rename_dora_keys_to_hf(sd: dict[str, Any]) -> None:
+def _rename_dora_keys_to_hf(sd: dict[str, Any]) -> None:  # noqa: ANN401
     """
     Rename DoRA magnitude keys to match HF PEFT's saved checkpoint format in-place.
 
@@ -867,7 +868,7 @@ def _rename_dora_keys_to_hf(sd: dict[str, Any]) -> None:
             sd[k[: -len(".lora_magnitude")] + ".lora_magnitude_vector"] = sd.pop(k)
 
 
-def _rename_dora_keys_from_hf(sd: dict[str, Any]) -> None:
+def _rename_dora_keys_from_hf(sd: dict[str, torch.Tensor]) -> None:
     """
     Reverse of _rename_dora_keys_to_hf: convert HF PEFT key format back to internal names.
 
@@ -959,7 +960,7 @@ class ModelState:
             _, lm_head_param_name = _get_lm_head_weight_and_name(self.model[0])
             self.lm_head_param_name = lm_head_param_name
 
-    def state_dict(self) -> dict[str, Any]:
+    def state_dict(self) -> dict[str, Any]:  # noqa: ANN401
         """
         Get the model's state dictionary.
 
@@ -1039,7 +1040,7 @@ class ModelState:
 
     def load_state_dict(
         self,
-        state_dict: dict[str, Any],
+        state_dict: dict[str, Any],  # noqa: ANN401
         strict: bool = True,
         broadcast_from_rank0: bool = True,
     ) -> None:
@@ -1102,7 +1103,7 @@ class ModelState:
             for model_part in self.model:
                 ensure_tied_lm_head(model_part)
 
-    def _get_base_model_state_dict(self) -> dict[str, Any]:
+    def _get_base_model_state_dict(self) -> dict[str, ValueType]:
         model_state_dict = {k: v for sd in map(get_model_state_dict, self.model) for k, v in sd.items()}
 
         self._refresh_local_tied_lm_head()
@@ -1127,7 +1128,7 @@ class ModelState:
 
         return model_state_dict
 
-    def _set_base_model_state_dict(self, state_dict: dict[str, Any]) -> None:
+    def _set_base_model_state_dict(self, state_dict: dict[str, ValueType]) -> None:
         func = partial(set_model_state_dict, model_state_dict=state_dict, options=StateDictOptions(strict=False))
         list(map(func, self.model))
 
@@ -1149,7 +1150,7 @@ class OptimizerState:
         self,
         model: torch.nn.Module | list[torch.nn.Module],
         optimizer: torch.optim.Optimizer | list[torch.optim.Optimizer],
-        scheduler: Any | None = None,
+        scheduler: Any | None = None,  # noqa: ANN401
         is_peft: bool = False,
         cpu_offload: bool = False,
         *,
@@ -1209,7 +1210,7 @@ class OptimizerState:
             raise ValueError("gradient sketch checkpointing supports a single optimizer part")
         return sketch_optimizers[0] if sketch_optimizers else None
 
-    def state_dict(self) -> dict[str, Any]:
+    def state_dict(self) -> dict[str, Any]:  # noqa: ANN401
         """
         Get the optimizer and scheduler state dictionaries.
 
@@ -1270,7 +1271,7 @@ class OptimizerState:
 
         return state_dict
 
-    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:  # noqa: ANN401
         """
         Load the state dictionaries into the optimizer and scheduler.
 

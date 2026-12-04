@@ -241,7 +241,7 @@ class Glm5NextStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
     def _expert_path_segment(self) -> str:
         return "mlp.experts"
 
-    def _dequantize(self, state_dict: dict[str, Any]) -> None:
+    def _dequantize(self, state_dict: dict[str, torch.Tensor]) -> None:
         scale_keys = []
         for key, value in list(state_dict.items()):
             scale_key = key + "_scale_inv"
@@ -265,10 +265,10 @@ class Glm5NextStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
 
     def from_hf(
         self,
-        hf_state_dict: dict[str, Any],
+        hf_state_dict: dict[str, torch.Tensor],
         device_mesh: DeviceMesh | None = None,
         **kwargs: Any,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         """Dequantize, route flat parameters, aggregate experts and move MTP layers under ``mtp.``.
 
         Checkpoint layers past ``num_hidden_layers + num_nextn_predict_layers``
@@ -301,13 +301,13 @@ class Glm5NextStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
 
     def to_hf(
         self,
-        state_dict: dict[str, Any],
+        state_dict: dict[str, torch.Tensor],
         exclude_key_regex: str | None = None,
         quantization: bool = False,
         **kwargs: Any,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         """Expand grouped experts and restore released checkpoint names."""
-        output: dict[str, Any] = {}
+        output: dict[str, torch.Tensor] = {}
         for key, value in state_dict.items():
             for hf_key, hf_value in self.convert_single_tensor_to_hf(
                 key,
@@ -319,7 +319,7 @@ class Glm5NextStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
                 output[hf_key] = hf_value
         return output
 
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs: Any) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: torch.Tensor, **kwargs: Any) -> list[tuple[str, Any]]:  # noqa: ANN401
         """Convert one native tensor, including split expert and FP8 load targets."""
         exclude = kwargs.get("exclude_key_regex")
         quantization = kwargs.get("quantization", False)
@@ -328,7 +328,7 @@ class Glm5NextStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
         fqn = self._native_to_hf_mtp_key(fqn)
         expert = self._convert_single_merged_expert_to_hf_split_experts(fqn, tensor, **kwargs)
         result = expert if expert is not None else [(fqn, tensor)]
-        converted: list[tuple[str, Any]] = []
+        converted: list[tuple[str, torch.Tensor]] = []
         for key, value in result:
             key = _native_to_hf_key(key)
             if exclude and re.match(exclude, key):

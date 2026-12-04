@@ -99,7 +99,7 @@ class InteractiveLauncher(Launcher):
         """
         return "LOCAL_RANK" in os.environ and "TORCHELASTIC_RUN_ID" in os.environ
 
-    def _run_recipe_in_process(self, recipe_target: str, config: dict[str, Any]) -> int:
+    def _run_recipe_in_process(self, recipe_target: str, config: dict[str, Any]) -> int:  # noqa: ANN401
         """Instantiate and run a recipe in the current process."""
         recipe = resolve_recipe_cls(recipe_target)(config)
         recipe.setup()
@@ -109,7 +109,7 @@ class InteractiveLauncher(Launcher):
 
     def launch(
         self,
-        config: dict[str, Any],
+        config: dict[str, Any],  # noqa: ANN401
         config_path: Path,
         recipe_target: str,
         launcher_config: int | None = None,

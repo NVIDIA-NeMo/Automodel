@@ -23,7 +23,7 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 
-def load_executor_from_file(name: str, executors_file: str) -> Any:
+def load_executor_from_file(name: str, executors_file: str) -> Any:  # noqa: ANN401
     """Load a named executor from a Python file containing an ``EXECUTOR_MAP``.
 
     The file (typically ``$NEMORUN_HOME/executors.py``) must define a module-level
@@ -71,7 +71,7 @@ def load_executor_from_file(name: str, executors_file: str) -> Any:
     return executor
 
 
-def apply_overrides(executor: Any, overrides: Mapping[str, object]) -> None:
+def apply_overrides(executor: Any, overrides: Mapping[str, object]) -> None:  # noqa: ANN401
     """Apply YAML overrides to an executor via ``setattr``.
 
     Dict and list values are *merged* with existing executor attributes
@@ -108,7 +108,7 @@ def apply_overrides(executor: Any, overrides: Mapping[str, object]) -> None:
             setattr(executor, key, value)
 
 
-def submit_nemo_run_job(script: Any, executor: Any, job_name: str, detach: bool, tail_logs: bool) -> int:
+def submit_nemo_run_job(script: Any, executor: Any, job_name: str, detach: bool, tail_logs: bool) -> int:  # noqa: ANN401
     """Submit a job via NeMo-Run's Experiment API.
 
     Args:

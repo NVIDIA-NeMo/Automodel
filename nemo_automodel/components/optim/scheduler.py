@@ -20,7 +20,7 @@ _LR_DECAY_STYLES = ("constant", "linear", "cosine", "inverse-square-root", "WSD"
 _LR_WSD_DECAY_STYLES = ("linear", "cosine", "exponential", "minus_sqrt")
 
 
-def _as_float(value: Any) -> float | None:
+def _as_float(value: Any) -> float | None:  # noqa: ANN401
     """Return ``value`` as a float, or None when it is not numeric (e.g. relative-step Adafactor's ``lr=None``)."""
     try:
         return float(value)
@@ -234,7 +234,7 @@ class OptimizerParamScheduler:
 
         return self.start_wd + coeff * delta_wd
 
-    def get_lr(self, param_group: dict[str, Any]) -> float:
+    def get_lr(self, param_group: dict[str, Any]) -> float:  # noqa: ANN401
         """
         Learning rate decay functions from: https://openreview.net/pdf?id=BJYwwY9ll pg. 4.
 
@@ -314,7 +314,7 @@ class OptimizerParamScheduler:
             param_group["lr"] = new_lr * param_group.get("lr_mult", 1.0)
             param_group["weight_decay"] = new_wd * param_group.get("wd_mult", 1.0)
 
-    def state_dict(self) -> dict[str, Any]:
+    def state_dict(self) -> dict[str, int | float | str]:
         """
         Return the state dict.
         """
@@ -354,7 +354,7 @@ class OptimizerParamScheduler:
         logger.info("using checkpoint value {} for {}".format(sd_value, name))
         return sd_value
 
-    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:  # noqa: ANN401
         """
         Load the state dict.
 

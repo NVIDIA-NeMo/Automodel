@@ -21,7 +21,7 @@ from typing import Any
 from transformers.configuration_utils import PretrainedConfig
 
 # Defaults of the ``dsa_config`` block, matching the released ``moonshotai/Kimi-K3.1-Pro`` checkpoint.
-_DSA_CONFIG_DEFAULTS: dict[str, Any] = {
+_DSA_CONFIG_DEFAULTS: dict[str, Any] = {  # noqa: ANN401
     "index_topk": 2048,
     "index_head_dim": 128,
     "index_num_heads": 32,
@@ -32,7 +32,7 @@ _DSA_CONFIG_DEFAULTS: dict[str, Any] = {
 }
 
 
-def _normalize_dsa_config(dsa_config: dict[str, Any] | None, full_attn_layers: list[int]) -> dict[str, Any] | None:
+def _normalize_dsa_config(dsa_config: dict[str, Any] | None, full_attn_layers: list[int]) -> dict[str, Any] | None:  # noqa: ANN401
     """Fill the optional ``dsa_config`` fields, defaulting ``dsa_layers`` to every full-attention layer."""
     if dsa_config is None:
         return None
@@ -79,7 +79,7 @@ class KimiK3TextConfig(PretrainedConfig):
         eos_token_id: int = 2,
         architectures: list[str] | None = None,
         rope_theta: float = 10000.0,
-        rope_scaling: dict[str, Any] | None = None,
+        rope_scaling: dict[str, Any] | None = None,  # noqa: ANN401
         tie_word_embeddings: bool = False,
         attention_dropout: float = 0.0,
         max_position_embeddings: int = 1048576,
@@ -108,8 +108,8 @@ class KimiK3TextConfig(PretrainedConfig):
         mla_use_nope: bool = True,
         mla_use_output_gate: bool = True,
         # KDA and residual mixing.
-        linear_attn_config: dict[str, Any] | None = None,
-        dsa_config: dict[str, Any] | None = None,
+        linear_attn_config: dict[str, Any] | None = None,  # noqa: ANN401
+        dsa_config: dict[str, Any] | None = None,  # noqa: ANN401
         kda_mode: str = "chunk",
         kda_unpad_inputs: bool = True,
         kda_use_fused_gate: bool = True,
@@ -384,8 +384,8 @@ class KimiK3Config(PretrainedConfig):
 
     def __init__(
         self,
-        text_config: dict[str, Any] | KimiK3TextConfig | None = None,
-        vision_config: dict[str, Any] | KimiK3VisionConfig | None = None,
+        text_config: dict[str, Any] | KimiK3TextConfig | None = None,  # noqa: ANN401
+        vision_config: dict[str, Any] | KimiK3VisionConfig | None = None,  # noqa: ANN401
         ignore_index: int = -100,
         media_placeholder_token_id: int = 163605,
         pad_token_id: int = 0,
@@ -436,8 +436,8 @@ class KimiK31Config(KimiK3Config):
 
     def __init__(
         self,
-        text_config: dict[str, Any] | KimiK3TextConfig | None = None,
-        vision_config: dict[str, Any] | KimiK3VisionConfig | None = None,
+        text_config: dict[str, Any] | KimiK3TextConfig | None = None,  # noqa: ANN401
+        vision_config: dict[str, Any] | KimiK3VisionConfig | None = None,  # noqa: ANN401
         architectures: list[str] | None = None,
         **kwargs: Any,
     ) -> None:

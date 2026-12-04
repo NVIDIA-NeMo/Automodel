@@ -103,7 +103,7 @@ class RegenConfig:
 
 
 def resolve_regen_config(
-    recipe_cfg: Any,
+    recipe_cfg: Any,  # noqa: ANN401
     *,
     default_target: str,
     default_input_data: str | None,

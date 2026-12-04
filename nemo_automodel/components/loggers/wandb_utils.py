@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from wandb.sdk.wandb_run import Run
 
 
-def init_wandb_run(wandb_cfg: dict[str, Any], full_config: dict[str, Any], default_name: str = "") -> Run | None:
+def init_wandb_run(wandb_cfg: dict[str, Any], full_config: dict[str, Any], default_name: str = "") -> Run | None:  # noqa: ANN401
     """Initialize a W&B run from a config dict.
 
     A recipe-agnostic counterpart to recipe-local ``build_wandb`` helpers: it

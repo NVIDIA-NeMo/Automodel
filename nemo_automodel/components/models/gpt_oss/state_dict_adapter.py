@@ -18,7 +18,7 @@ import re
 from collections import defaultdict
 from collections.abc import Iterator
 from functools import partial
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Optional
 
 import torch
 from transformers import GptOssConfig
@@ -107,7 +107,9 @@ class GPTOSSStateDictAdapter(StateDictAdapter):
         self.internal_to_hf_map = {v: k for k, v in self.hf_to_internal_map.items() if v is not None}
 
     # replace _apply_key_mapping with leaf-aware in-place replacement
-    def _apply_key_mapping(self, state_dict: dict[str, Any], mapping: dict[str, str]) -> dict[str, Any]:
+    def _apply_key_mapping(
+        self, state_dict: dict[str, torch.Tensor], mapping: dict[str, str]
+    ) -> dict[str, torch.Tensor]:
         for key in list(state_dict.keys()):
             new_key = key
             for pattern, replacement in mapping.items():
@@ -264,7 +266,7 @@ class GPTOSSStateDictAdapter(StateDictAdapter):
             )
             del checkpoint_tensors, temporary_checkpoint_keys, conversions, blocks, scales
 
-    def _dequantize_block_scale_tensors(self, state_dict: dict[str, Any]) -> dict[str, Any]:
+    def _dequantize_block_scale_tensors(self, state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         layer_name_to_quantized_weights = defaultdict(dict)
 
         # create the mapping from layer name to quantized weights {layer_name: {"blocks"/"scales": value}}
@@ -398,8 +400,12 @@ class GPTOSSStateDictAdapter(StateDictAdapter):
         return out
 
     def to_hf(
-        self, state_dict: dict[str, Any], exclude_key_regex: str | None = None, quantization: bool = False, **kwargs
-    ) -> dict[str, Any]:
+        self,
+        state_dict: dict[str, torch.Tensor],
+        exclude_key_regex: str | None = None,
+        quantization: bool = False,
+        **kwargs,
+    ) -> dict[str, torch.Tensor]:
         """Convert from native model state dict to HuggingFace format."""
         hf_state_dict = {}
         for fqn, tensor in state_dict.items():
@@ -413,10 +419,10 @@ class GPTOSSStateDictAdapter(StateDictAdapter):
 
     def from_hf(
         self,
-        hf_state_dict: dict[str, Any],
+        hf_state_dict: dict[str, torch.Tensor],
         device_mesh: Optional["DeviceMesh"] = None,
         **kwargs,
-    ) -> dict[str, Any]:
+    ) -> dict[str, torch.Tensor]:
         """Convert HF checkpoint to native format in-place.
         - Apply key mappings from HF to internal format
         - Dequantize block/scale tensors (freeing originals)
@@ -435,7 +441,7 @@ class GPTOSSStateDictAdapter(StateDictAdapter):
 
         return hf_state_dict
 
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: torch.Tensor, **kwargs) -> list[tuple[str, torch.Tensor]]:
         """Convert a single tensor from native format to HuggingFace format.
 
         Args:

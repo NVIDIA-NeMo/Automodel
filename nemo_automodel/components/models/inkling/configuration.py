@@ -234,14 +234,14 @@ class InklingConfig(PretrainedConfig):
 
     def __init__(
         self,
-        text_config: InklingTextConfig | dict[str, Any] | None = None,
-        audio_config: InklingAudioConfig | dict[str, Any] | None = None,
-        vision_config: InklingVisionConfig | dict[str, Any] | None = None,
+        text_config: InklingTextConfig | dict[str, Any] | None = None,  # noqa: ANN401
+        audio_config: InklingAudioConfig | dict[str, Any] | None = None,  # noqa: ANN401
+        vision_config: InklingVisionConfig | dict[str, Any] | None = None,  # noqa: ANN401
         image_token_id: int = 200054,
         audio_token_id: int = 200053,
         image_bos_token_id: int = 200005,
         audio_bos_token_id: int = 200020,
-        mtp_config: dict[str, Any] | None = None,
+        mtp_config: dict[str, Any] | None = None,  # noqa: ANN401
         **kwargs: Any,
     ) -> None:
         mtp_config = mtp_config or {}

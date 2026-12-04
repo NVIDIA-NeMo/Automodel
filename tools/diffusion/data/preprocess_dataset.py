@@ -36,7 +36,7 @@ import argparse
 import json
 import logging
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Dict, List
 
 import imageio
 import numpy as np
@@ -84,7 +84,7 @@ def str_to_bool(value):
     raise argparse.ArgumentTypeError(f"Boolean value expected, got: {value}")
 
 
-def format_text_input(prompt: List[str], system_message: str) -> List[Dict[str, Any]]:
+def format_text_input(prompt: List[str], system_message: str) -> List[List[Dict[str, str]]]:
     """
     Apply text to template.
 

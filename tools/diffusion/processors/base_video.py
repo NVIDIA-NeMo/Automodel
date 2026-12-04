@@ -77,7 +77,7 @@ class BaseVideoProcessor(BaseModelProcessor):
     def encode_video(
         self,
         video_tensor: torch.Tensor,
-        models: Dict[str, Any],
+        models: Dict[str, Any],  # noqa: ANN401
         device: str,
         deterministic: bool = True,
         **kwargs,
@@ -146,7 +146,7 @@ class BaseVideoProcessor(BaseModelProcessor):
     def encode_image(
         self,
         image_tensor: torch.Tensor,
-        models: Dict[str, Any],
+        models: Dict[str, Any],  # noqa: ANN401
         device: str,
     ) -> torch.Tensor:
         """
@@ -169,7 +169,7 @@ class BaseVideoProcessor(BaseModelProcessor):
     def verify_latent(
         self,
         latent: torch.Tensor,
-        models: Dict[str, Any],
+        models: Dict[str, Any],  # noqa: ANN401
         device: str,
     ) -> bool:
         """
@@ -261,7 +261,7 @@ class BaseVideoProcessor(BaseModelProcessor):
         num_frames: int | None = None,
         resize_mode: str = "bilinear",
         center_crop: bool = True,
-    ) -> Tuple[np.ndarray, Dict[str, Any]]:
+    ) -> Tuple[np.ndarray, Dict[str, int | float | Tuple[int, int]]]:
         """
         Load video frames using OpenCV with resizing and optional center crop.
 

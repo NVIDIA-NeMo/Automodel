@@ -16,9 +16,11 @@ from __future__ import annotations
 
 import gc
 import math
+from types import TracebackType
 from typing import Any, Iterable, Literal, Protocol, runtime_checkable
 
 import torch
+from torch.distributed import ProcessGroup
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor, Partial, Replicate
 
@@ -42,7 +44,7 @@ class SketchClippingOptimizer(Protocol):
 
     ready: bool
 
-    def synchronize_and_clip(self, process_group: Any, max_norm: float | None) -> torch.Tensor: ...
+    def synchronize_and_clip(self, process_group: ProcessGroup | None, max_norm: float | None) -> torch.Tensor: ...
 
 
 def _ep_local_expert_param_ids(
@@ -790,7 +792,7 @@ def scale_grads_and_clip_grad_norm(
     )
 
 
-def _reject_presketch_gradient_scaling(model_parts: list[torch.nn.Module], clip_kwargs: dict[str, Any]) -> None:
+def _reject_presketch_gradient_scaling(model_parts: list[torch.nn.Module], clip_kwargs: dict[str, Any]) -> None:  # noqa: ANN401
     """Reject layouts whose gradients ``scale_grads_and_clip_grad_norm`` would pre-scale.
 
     The sketch path bypasses that helper, so expert-parallel ratio scaling and model-owned
@@ -816,7 +818,7 @@ def clip_grads_for_optimizers(
     max_grad_norm: float | None,
     model_parts: list[torch.nn.Module],
     *,
-    dp_group: Any = None,
+    dp_group: ProcessGroup | None = None,
     **clip_kwargs: Any,
 ) -> torch.Tensor | float:
     """Clip gradients the way the configured optimizers require.
@@ -875,7 +877,7 @@ class ScopedModuleOffloading:
         self,
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
-        exc_tb: Any,
+        exc_tb: TracebackType | None,
     ) -> bool:
         if self.enabled:
             move_to_device(self.model, "cpu")

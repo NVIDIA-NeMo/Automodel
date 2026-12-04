@@ -41,7 +41,10 @@ def is_beam_block(module: nn.Module) -> bool:
 
 
 def beam_fully_shard_unit(
-    module: nn.Module, *, mp_policy: MixedPrecisionPolicy | None = None, **kwargs: Any
+    module: nn.Module,
+    *,
+    mp_policy: MixedPrecisionPolicy | None = None,
+    **kwargs: Any,
 ) -> nn.Module:
     """Shard one FSDP unit without casting a Beam block's FP32 rotary inputs.
 

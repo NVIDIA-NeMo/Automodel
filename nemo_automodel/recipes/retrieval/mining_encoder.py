@@ -35,14 +35,17 @@ logger = logging.getLogger(__name__)
 
 
 class _RetrievalProcessor(Protocol):
-    def process_queries(self, queries: list[str], *, return_tensors: Literal["pt"]) -> dict[str, Any]: ...
+    def process_queries(self, queries: list[str], *, return_tensors: Literal["pt"]) -> dict[str, Any]: ...  # noqa: ANN401
 
     def process_documents(
-        self, documents: list[dict[str, Any]], *, return_tensors: Literal["pt"]
-    ) -> dict[str, Any]: ...
+        self,
+        documents: list[dict[str, Any]],  # noqa: ANN401
+        *,
+        return_tensors: Literal["pt"],
+    ) -> dict[str, Any]: ...  # noqa: ANN401
 
 
-def _prepare_document(document: dict[str, Any]) -> tuple[Any, str]:
+def _prepare_document(document: dict[str, Any]) -> tuple[Any, str]:  # noqa: ANN401
     """Use all available document content, normalizing absent images and blank text."""
     image = document.get("image")
     if isinstance(image, str) and image == "":
@@ -156,7 +159,7 @@ class CheckpointMiningEncoder:
         """Whether the checkpoint normalizes embeddings."""
         return self.model.l2_normalize
 
-    def _encode_batch(self, inputs: dict[str, Any]) -> np.ndarray:
+    def _encode_batch(self, inputs: dict[str, Any]) -> np.ndarray:  # noqa: ANN401
         """Return finite embeddings of shape [batch, hidden] for one processor batch."""
         if self.model is None:
             raise RuntimeError("The multimodal mining model has already been released.")
@@ -194,7 +197,7 @@ class CheckpointMiningEncoder:
             embeddings.append(self._encode_batch(dict(inputs)))
         return np.concatenate(embeddings, axis=0)
 
-    def encode_documents(self, documents: list[dict[str, Any]], *, batch_size: int) -> np.ndarray:
+    def encode_documents(self, documents: list[dict[str, Any]], *, batch_size: int) -> np.ndarray:  # noqa: ANN401
         """Encode corpus documents in input order with bounded processor batches."""
         embeddings = []
         for start in range(0, len(documents), batch_size):
@@ -218,7 +221,7 @@ class CheckpointMiningEncoder:
 class SentenceTransformerMiningEncoder:
     """Adapt Sentence Transformers query/document inference to the mining corpus."""
 
-    def __init__(self, *, model: Any) -> None:
+    def __init__(self, *, model: Any) -> None:  # noqa: ANN401
         """Keep the checkpoint's inference pipeline and its embedding metadata together."""
         self.model = model
         pooling = next((module.pooling_mode for module in model if hasattr(module, "pooling_mode")), None)
@@ -234,11 +237,11 @@ class SentenceTransformerMiningEncoder:
             raise ValueError("Sentence Transformers must return one finite embedding per mining query.")
         return embeddings
 
-    def encode_documents(self, documents: list[dict[str, Any]], *, batch_size: int) -> np.ndarray:
+    def encode_documents(self, documents: list[dict[str, Any]], *, batch_size: int) -> np.ndarray:  # noqa: ANN401
         """Encode text, image, and image-text corpus records in input order."""
         if self.model is None:
             raise RuntimeError("The multimodal mining model has already been released.")
-        groups: dict[str, list[tuple[int, Any]]] = {"text": [], "image": [], "message": []}
+        groups: dict[str, list[tuple[int, Any]]] = {"text": [], "image": [], "message": []}  # noqa: ANN401
         for index, document in enumerate(documents):
             image, text = _prepare_document(document)
             if isinstance(image, (bytes, bytearray, memoryview)):
