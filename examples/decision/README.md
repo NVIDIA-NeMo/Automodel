@@ -86,6 +86,18 @@ dependency with `uv pip install "typesafe-sdk==0.7.0"`, then set `data.train` in
 automodel examples/decision/gs1_distribution_sft.yaml --nproc-per-node 8
 ```
 
+Load the exported checkpoint in a fresh process after applying the Transformers compatibility adapter:
+
+```python
+from nemo_automodel.components.models.gs1.training import ensure_gs1_transformers_compat
+
+ensure_gs1_transformers_compat()
+
+from transformers import AutoModel
+
+model = AutoModel.from_pretrained("runs/gs1/0.8b-distribution-sft/final", trust_remote_code=True)
+```
+
 CLEF uses complete optimizer windows and drops an incomplete final window. Its global batch size must be positive,
 divisible by `local_batch_size * DP world size`, and small enough to fit at least one training window. For the
 16-record checked-in fixture, reduce the global batch size (for example, local batch 1, global batch 4, one or two
