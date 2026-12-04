@@ -22,7 +22,7 @@ from transformers import PreTrainedTokenizerFast
 from zephon import Pipeline
 from zephon.work import StaticMixtureWorkSource, TokenEstimation
 
-from nemo_automodel.components.datasets.loader import DataloaderConfig
+from nemo_automodel.components.datasets.loader import DataloaderConfig, DatasetBuildSchedule, TextStreamBuildContext
 from nemo_automodel.components.datasets.zephon.config import (
     ZephonCacheOptions,
     ZephonInstructionDatasetConfig,
@@ -31,17 +31,58 @@ from nemo_automodel.components.datasets.zephon.config import (
     ZephonPretokenizedTextDatasetConfig,
     ZephonTextDatasetConfig,
 )
+from nemo_automodel.components.datasets.zephon.llm import resolve_token_ids
 from nemo_automodel.components.datasets.zephon.pipeline import (
     create_source_pipeline,
-    create_text_pipeline,
     finalize_pipeline,
 )
 from tests.utils.zephon_text_fixtures import config as config
 from tests.utils.zephon_text_fixtures import tokenizer as tokenizer
 
 
+@pytest.fixture
+def text_context(config: DataloaderConfig, tokenizer: PreTrainedTokenizerFast) -> TextStreamBuildContext:
+    return TextStreamBuildContext(
+        tokenizer=tokenizer,
+        seed=42,
+        batch_size=config.batch_size,
+        dp_rank=0,
+        dp_world_size=1,
+        training_schedule=DatasetBuildSchedule(
+            config.batch_size, config.batch_size, max_steps=1, val_check_interval=None
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "dataset_type, settings",
+    [
+        (ZephonTextDatasetConfig, {"tokenize_special_tokens": "eos"}),
+        (
+            ZephonInstructionDatasetConfig,
+            {"column_mapping": {"question": "q", "answer": "a"}, "special_tokens": "eos", "eos_token_id": 1},
+        ),
+        (ZephonPretokenizedTextDatasetConfig, {}),
+    ],
+)
+@pytest.mark.parametrize("pack_algorithm", ["wrap", None])
+def test_text_build_resolves_token_ids_once(config, text_context, dataset_type, settings, pack_algorithm):
+    options = config.dataset_config.zephon
+    dataset = dataset_type(
+        zephon=replace(options, packing=replace(options.packing, pack_algorithm=pack_algorithm)),
+        **settings,
+    )
+    with (
+        patch("nemo_automodel.components.datasets.zephon.llm.resolve_token_ids", wraps=resolve_token_ids) as resolve,
+        # Count the pipeline's original module-level import if it is reintroduced.
+        patch("nemo_automodel.components.datasets.zephon.pipeline.resolve_token_ids", resolve, create=True),
+    ):
+        dataset.build(context=text_context).close()
+    resolve.assert_called_once_with(text_context.tokenizer, pad_token_id=None)
+
+
 @pytest.mark.parametrize("source_kind", ["text", "instruction", "pretokenized"])
-def test_text_operator_parallelism_reaches_public_pipeline(config, tokenizer, source_kind):
+def test_text_operator_parallelism_reaches_public_pipeline(config, text_context, source_kind):
     config = config.dataset_config
     if source_kind == "instruction":
         config = ZephonInstructionDatasetConfig(zephon=config.zephon, column_mapping={"question": "q", "answer": "a"})
@@ -82,7 +123,7 @@ def test_text_operator_parallelism_reaches_public_pipeline(config, tokenizer, so
         patch.object(Pipeline, "shuffle", autospec=True, side_effect=Pipeline.shuffle) as shuffle,
         patch.object(Pipeline, "map_batch", autospec=True, side_effect=Pipeline.map_batch) as batch_map,
     ):
-        create_text_pipeline(config, tokenizer=tokenizer, seed=91, batch_size=2, dp_rank=0, dp_world_size=1)
+        config.build(context=replace(text_context, seed=91)).close()
         batch_map.assert_not_called()
         assert source.call_args.kwargs["seed"] == 91
         assert shuffle.call_args.kwargs["seed"] == 91
@@ -113,7 +154,7 @@ def test_text_operator_parallelism_reaches_public_pipeline(config, tokenizer, so
 
 @pytest.mark.parametrize("instruction", [False, True])
 def test_numeric_overrides_reject_unknown_vocabulary_ids_before_source_start(
-    config: DataloaderConfig, tokenizer: PreTrainedTokenizerFast, instruction: bool
+    config: DataloaderConfig, text_context: TextStreamBuildContext, instruction: bool
 ) -> None:
     source_config = (
         ZephonInstructionDatasetConfig(
@@ -127,16 +168,18 @@ def test_numeric_overrides_reject_unknown_vocabulary_ids_before_source_start(
             zephon=config.dataset_config.zephon, tokenize_special_tokens="eos", eos_token_id=9999
         )
     )
-    config = source_config
     with patch("nemo_automodel.components.datasets.zephon.pipeline.create_source_pipeline") as create_source:
         with pytest.raises(ValueError, match="eos_token_id=9999 is not an existing tokenizer vocabulary ID"):
-            create_text_pipeline(config, tokenizer=tokenizer, seed=42, batch_size=2, dp_rank=0, dp_world_size=1)
+            source_config.build(context=text_context)
         create_source.assert_not_called()
 
 
 @pytest.mark.parametrize("answer_only", [False, True])
 def test_chat_header_supervision_only_applies_to_assistant_loss(
-    config: DataloaderConfig, tokenizer: PreTrainedTokenizerFast, answer_only: bool
+    config: DataloaderConfig,
+    tokenizer: PreTrainedTokenizerFast,
+    text_context: TextStreamBuildContext,
+    answer_only: bool,
 ) -> None:
     tokenizer.chat_template = "{% for message in messages %}{{ message['content'] }}{% endfor %}"
     config = ZephonInstructionDatasetConfig(
@@ -146,7 +189,7 @@ def test_chat_header_supervision_only_applies_to_assistant_loss(
         answer_only_loss_mask=answer_only,
     )
     with patch.object(Pipeline, "tokenize_chat", autospec=True, side_effect=Pipeline.tokenize_chat) as chat:
-        create_text_pipeline(config, tokenizer=tokenizer, seed=42, batch_size=2, dp_rank=0, dp_world_size=1)
+        config.build(context=text_context).close()
     assert chat.call_args.kwargs["supervise_assistant_header"] is answer_only
     assert chat.call_args.kwargs["loss_scope"] == ("all_assistant" if answer_only else "all_tokens")
 
@@ -194,7 +237,9 @@ def test_explicit_pass_limit_reaches_zephon(config):
 
 
 @pytest.mark.parametrize("apply_template,expected", [(False, "tokenizer_default"), (True, "none")])
-def test_instruction_default_special_tokens_follow_template_ownership(config, tokenizer, apply_template, expected):
+def test_instruction_default_special_tokens_follow_template_ownership(
+    config, tokenizer, text_context, apply_template, expected
+):
     tokenizer.chat_template = "{% for message in messages %}{{ message['content'] }}{% endfor %}"
     dataset = ZephonInstructionDatasetConfig(
         zephon=config.dataset_config.zephon,
@@ -202,7 +247,7 @@ def test_instruction_default_special_tokens_follow_template_ownership(config, to
         use_hf_chat_template=apply_template,
     )
     with patch.object(Pipeline, "tokenize_chat", autospec=True, side_effect=Pipeline.tokenize_chat) as chat:
-        create_text_pipeline(dataset, tokenizer=tokenizer, seed=42, batch_size=2, dp_rank=0, dp_world_size=1)
+        dataset.build(context=text_context).close()
     assert chat.call_args.kwargs["special_tokens"] == expected
     assert dataset.special_tokens is None
 
@@ -222,12 +267,12 @@ def test_instruction_default_special_tokens_follow_template_ownership(config, to
     ],
 )
 def test_runtime_buffers_reach_zephon_without_replacing_none_or_zero(
-    config: DataloaderConfig, tokenizer: PreTrainedTokenizerFast, overrides: dict[str, int]
+    config: DataloaderConfig, text_context: TextStreamBuildContext, overrides: dict[str, int]
 ) -> None:
     dataset = config.dataset_config
     dataset = replace(dataset, zephon=replace(dataset.zephon, runtime=replace(dataset.zephon.runtime, **overrides)))
     with patch.object(Pipeline, "options", autospec=True, side_effect=Pipeline.options) as options:
-        create_text_pipeline(dataset, tokenizer=tokenizer, seed=42, batch_size=2, dp_rank=0, dp_world_size=1)
+        dataset.build(context=text_context).close()
     forwarded = next(call.kwargs for call in options.call_args_list if "mtp_mode" in call.kwargs)
     for name in ("prefetch_batches", "default_stage_prefetch", "op_queue_capacity", "mtp_buffer", "mtp_prefetch"):
         assert forwarded[name] == overrides.get(name)

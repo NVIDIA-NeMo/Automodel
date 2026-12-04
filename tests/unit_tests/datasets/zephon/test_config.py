@@ -343,7 +343,6 @@ def test_translated_instructions_require_a_template_when_requested(tokenizer):
     from nemo_automodel.components.datasets.llm.column_mapped_text_instruction_dataset import (
         ColumnMappedTextInstructionDatasetConfig,
     )
-    from nemo_automodel.components.datasets.zephon.llm import resolve_token_ids
 
     dataset = ZephonDataloaderConfig.adapt_dataset_config(
         ColumnMappedTextInstructionDatasetConfig(
@@ -354,14 +353,7 @@ def test_translated_instructions_require_a_template_when_requested(tokenizer):
     )
     with patch("nemo_automodel.components.datasets.zephon.pipeline.create_source_pipeline") as create:
         with pytest.raises(ValueError, match="requires a tokenizer chat template"):
-            dataset.tokenize(
-                tokenizer=tokenizer,
-                options=dataset.zephon,
-                ids=resolve_token_ids(tokenizer, pad_token_id=None),
-                seed=42,
-                dp_rank=0,
-                dp_world_size=1,
-            )
+            dataset.build(context=_context(tokenizer=tokenizer))
         create.assert_not_called()
 
 

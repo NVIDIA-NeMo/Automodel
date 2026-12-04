@@ -84,6 +84,18 @@ def resolve_token_ids(tokenizer: PreTrainedTokenizerBase, *, pad_token_id: int |
     raise ValueError("No padding ID is available; set dataset.zephon.packing.pad_token_id to an existing vocabulary ID")
 
 
+def validate_insertion_token_ids(
+    tokenizer: PreTrainedTokenizerBase, *, bos_token_id: int | None, eos_token_id: int | None
+) -> None:
+    """Check that explicit insertion IDs exist in the resolved tokenizer."""
+    if bos_token_id is None and eos_token_id is None:
+        return
+    valid_ids = set(tokenizer.get_vocab().values())
+    for name, value in (("bos_token_id", bos_token_id), ("eos_token_id", eos_token_id)):
+        if value is not None and value not in valid_ids:
+            raise ValueError(f"{name}={value} is not an existing tokenizer vocabulary ID")
+
+
 def normalize_instruction_chat(
     payload: Mapping[str, Any], *, column_mapping: Mapping[str, str], use_hf_chat_template: bool
 ) -> dict[str, list[dict[str, str]]]:

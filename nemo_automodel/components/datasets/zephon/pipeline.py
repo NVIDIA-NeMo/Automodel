@@ -19,18 +19,28 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from functools import partial
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, Any, Protocol, TypedDict, TypeVar
 
 import torch.distributed as dist
 
-from nemo_automodel.components.datasets.zephon.llm import prepare_text_document_without_packing, resolve_token_ids
+from nemo_automodel.components.datasets.zephon.llm import (
+    prepare_text_document_without_packing,
+    validate_insertion_token_ids,
+)
 from nemo_automodel.shared.import_utils import safe_import
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
     from zephon import Pipeline
 
-    from nemo_automodel.components.datasets.zephon.config import ZephonLanguageDatasetConfig, ZephonOptions
+    from nemo_automodel.components.datasets.zephon.config import (
+        ZephonInstructionDatasetConfig,
+        ZephonLanguageDatasetConfig,
+        ZephonOptions,
+        ZephonPretokenizedTextDatasetConfig,
+        ZephonTextDatasetConfig,
+    )
+    from nemo_automodel.components.datasets.zephon.llm import TokenIds
 
 logger = logging.getLogger(__name__)
 
@@ -180,11 +190,33 @@ def finalize_pipeline(
         logger.warning("Zephon pipeline validation: %s", warning)
 
 
+_TextConfig = TypeVar("_TextConfig", bound="ZephonLanguageDatasetConfig")
+_PrepareConfig = TypeVar("_PrepareConfig", bound="ZephonLanguageDatasetConfig", contravariant=True)
+
+
+class TextPreparation(Protocol[_PrepareConfig]):
+    """Construct a source pipeline with the dataset's text preparation stages."""
+
+    def __call__(
+        self,
+        config: _PrepareConfig,
+        /,
+        *,
+        tokenizer: PreTrainedTokenizerBase,
+        ids: TokenIds,
+        seed: int,
+        dp_rank: int,
+        dp_world_size: int,
+    ) -> Pipeline: ...
+
+
 def create_text_pipeline(
-    config: ZephonLanguageDatasetConfig,
+    config: _TextConfig,
     *,
+    prepare: TextPreparation[_TextConfig],
     batch_size: int,
     tokenizer: PreTrainedTokenizerBase,
+    ids: TokenIds,
     seed: int,
     dp_rank: int,
     dp_world_size: int,
@@ -194,17 +226,12 @@ def create_text_pipeline(
     sequence_length = options.packing.seq_len
     if sequence_length is None:
         raise ValueError("Resolve Zephon seq_len from the model before building the text pipeline")
-    if tokenizer is None:
-        raise ValueError("Zephon requires the resolved model tokenizer")
-    ids = resolve_token_ids(tokenizer, pad_token_id=options.packing.pad_token_id)
     max_documents = options.packing.max_num_documents
     if max_documents is not None and options.packing.max_num_documents_scope == "batch":
         max_documents //= batch_size
         if not max_documents:
             raise ValueError("max_num_documents must be at least local_batch_size when scoped to the batch")
-    pipeline = config.tokenize(
-        tokenizer=tokenizer, options=options, ids=ids, seed=seed, dp_rank=dp_rank, dp_world_size=dp_world_size
-    )
+    pipeline = prepare(config, tokenizer=tokenizer, ids=ids, seed=seed, dp_rank=dp_rank, dp_world_size=dp_world_size)
     if options.packing.pack_algorithm is not None:
         pipeline.pack_flat(
             max_length=sequence_length + 1,
@@ -232,3 +259,135 @@ def create_text_pipeline(
         [(source.name, source.weight) for source in options.sources],
     )
     return pipeline
+
+
+def prepare_raw_text(
+    config: ZephonTextDatasetConfig,
+    /,
+    *,
+    tokenizer: PreTrainedTokenizerBase,
+    ids: TokenIds,
+    seed: int,
+    dp_rank: int,
+    dp_world_size: int,
+) -> Pipeline:
+    """Build raw-text encoding on the shared source pipeline."""
+
+    options = config.zephon
+    validate_insertion_token_ids(tokenizer, bos_token_id=config.bos_token_id, eos_token_id=config.eos_token_id)
+    bos_token_id = config.bos_token_id if config.bos_token_id is not None else ids.bos
+    eos_token_id = config.eos_token_id if config.eos_token_id is not None else ids.eos
+    wrapping = options.packing.pack_algorithm in ("wrap", "best_fit_wrap")
+    pipeline = create_source_pipeline(options, seed=seed, dp_rank=dp_rank, dp_world_size=dp_world_size)
+    return pipeline.tokenize(
+        tokenizer=tokenizer,
+        field=config.text_field,
+        # Keep token buffers dense through packing and worker transport.
+        return_tensors="np",
+        add_attention_mask=False,
+        max_length=options.packing.seq_len + 1 if wrapping and options.packing.seq_len is not None else None,
+        split_long_samples=wrapping,
+        special_tokens=config.tokenize_special_tokens,
+        bos_token_id=bos_token_id if config.tokenize_special_tokens in ("bos", "bos_eos") else None,
+        eos_token_id=eos_token_id if config.tokenize_special_tokens in ("eos", "bos_eos") else None,
+        parallelism=options.workers.tokenize_parallelism,
+    )
+
+
+def prepare_instructions(
+    config: ZephonInstructionDatasetConfig,
+    /,
+    *,
+    tokenizer: PreTrainedTokenizerBase,
+    ids: TokenIds,
+    seed: int,
+    dp_rank: int,
+    dp_world_size: int,
+) -> Pipeline:
+    """Build normalization and chat encoding with the raw-text token IDs.
+
+    Numeric IDs are supplied only for explicit conversation-level
+    insertion. A template or tokenizer-default policy retains its own
+    token choices instead of receiving an unused ID override.
+    """
+    from nemo_automodel.components.datasets.llm.formatting_utils import resolve_chat_template_string
+    from nemo_automodel.components.datasets.zephon.llm import normalize_instruction_chat
+
+    options = config.zephon
+    if config.use_hf_chat_template and not tokenizer.chat_template:
+        raise ValueError("use_hf_chat_template requires a tokenizer chat template")
+    template = None
+    if (
+        config.use_hf_chat_template
+        and isinstance(tokenizer.chat_template, dict)
+        and "default" not in tokenizer.chat_template
+    ):
+        # Native AutoModel permits a named-only template; select its fallback explicitly.
+        template = resolve_chat_template_string(tokenizer.chat_template)
+    policy = config.special_tokens or ("none" if config.use_hf_chat_template else "tokenizer_default")
+    validate_insertion_token_ids(tokenizer, bos_token_id=config.bos_token_id, eos_token_id=config.eos_token_id)
+    bos_token_id = config.bos_token_id if config.bos_token_id is not None else ids.bos
+    eos_token_id = config.eos_token_id if config.eos_token_id is not None else ids.eos
+    pipeline = create_source_pipeline(options, seed=seed, dp_rank=dp_rank, dp_world_size=dp_world_size)
+    if config.column_mapping is not None:
+        pipeline.map_transform(
+            partial(
+                normalize_instruction_chat,
+                column_mapping=config.column_mapping,
+                use_hf_chat_template=config.use_hf_chat_template,
+            ),
+            parallelism=options.workers.map_parallelism,
+        )
+    # tokenize_chat already emits NumPy token IDs and loss masks.
+    return pipeline.tokenize_chat(
+        tokenizer=tokenizer,
+        field=config.messages_field or "messages",
+        max_length=config.max_length,
+        chat_template=template,
+        apply_chat_template=config.use_hf_chat_template,
+        special_tokens=policy,
+        bos_token_id=bos_token_id if policy in ("bos", "bos_eos") else None,
+        eos_token_id=eos_token_id if policy in ("eos", "bos_eos") else None,
+        supervise_assistant_header=config.use_hf_chat_template and config.answer_only_loss_mask,
+        loss_scope="all_assistant" if config.answer_only_loss_mask else "all_tokens",
+        parallelism=options.workers.tokenize_parallelism,
+    )
+
+
+def prepare_pretokenized_text(
+    config: ZephonPretokenizedTextDatasetConfig,
+    /,
+    *,
+    tokenizer: PreTrainedTokenizerBase,
+    ids: TokenIds,
+    seed: int,
+    dp_rank: int,
+    dp_world_size: int,
+) -> Pipeline:
+    """Validate pretokenized fields and calibrate from their original token counts."""
+    import numpy as np
+
+    from nemo_automodel.components.datasets.zephon.llm import (
+        measure_pretokenized_document,
+        normalize_pretokenized_document,
+    )
+
+    options = config.zephon
+    del ids
+    valid_ids = np.asarray(sorted(set(tokenizer.get_vocab().values())), dtype=np.int64)
+    pipeline = create_source_pipeline(
+        options,
+        seed=seed,
+        dp_rank=dp_rank,
+        dp_world_size=dp_world_size,
+        measure=partial(measure_pretokenized_document, tokens_field=config.tokens_field),
+    )
+    return pipeline.map_transform(
+        partial(
+            normalize_pretokenized_document,
+            config=config,
+            valid_token_ids=valid_ids,
+            preserve_positions=options.packing.pack_algorithm is None,
+        ),
+        parallelism=options.workers.map_parallelism,
+    )

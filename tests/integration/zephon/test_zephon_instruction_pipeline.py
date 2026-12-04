@@ -31,6 +31,7 @@ from nemo_automodel.components.datasets.zephon.config import (
     ZephonPretokenizedTextDatasetConfig,
 )
 from nemo_automodel.components.datasets.zephon.llm import resolve_token_ids
+from nemo_automodel.components.datasets.zephon.pipeline import prepare_instructions
 from tests.utils.zephon_text_fixtures import config as config
 from tests.utils.zephon_text_fixtures import tokenizer as tokenizer
 
@@ -76,9 +77,9 @@ def test_chat_tokens_masks_and_positions_stay_numpy_through_packing(config, toke
         use_hf_chat_template=apply_template,
     ).dataset_config
     dataset = replace(dataset, zephon=replace(dataset.zephon, source=replace(dataset.zephon.source, chunk_size=2)))
-    pipeline = dataset.tokenize(
+    pipeline = prepare_instructions(
+        dataset,
         tokenizer=tokenizer,
-        options=dataset.zephon,
         ids=resolve_token_ids(tokenizer, pad_token_id=None),
         seed=42,
         dp_rank=0,
