@@ -7,7 +7,7 @@ This step-by-step guide shows how to post-train Nemotron 3.5 Decision 8B with
 [NeMo AutoModel](https://github.com/NVIDIA-NeMo/Automodel). The model is an 8B decision model that uses a bidirectional Ministral 3 encoder to score
 the supplied options in one forward pass. The guide runs LoRA on a single GPU or backbone fine-tuning on
 one node on a fictional SOC alert-triage dataset, then exports the result and scores it with the checkpoint's own
-code on Hugging Face Transformers.**
+code on Hugging Face Transformers.
 
 ---
 
@@ -30,7 +30,6 @@ Key architectural details:
 - **Backbone**: 34-layer Ministral 3 encoder read bidirectionally, hidden dim 4096, 32 attention heads (8 KV heads), head dim 128
 - **Vocabulary**: 131,072 tokens, with mask token ID `100`
 - **Context**: YaRN RoPE scaling to 262,144 positions
-- **Attention**: fully bidirectional (`is_causal: false`); text only
 - **Attention**: Fully bidirectional (`is_causal: false`), text only
 - **Parameters**: 8.49B in total (7.42B in decoder layers), ~17 GB in bf16
 
@@ -71,10 +70,6 @@ operational security performance.
 
 ## Hardware Requirements
 
-- **LoRA**: one GPU. Peak memory was ~18 GiB with this dataset's short prompts (bf16 base, activation
-  checkpointing); longer states need more.
-- **Backbone fine-tuning**: one node of 8 GPUs (~26 GiB peak per GPU; fp32 weights and AdamW state for the decoder
-  layers, sharded with FSDP2).
 - **LoRA**: 1 GPU. Peak memory was ~18 GiB with this dataset's short prompts (bf16 base, activation
   checkpointing). Longer states need more.
 - **Backbone fine-tuning**: 1 node of 8 GPUs (~26 GiB peak per GPU, with fp32 weights and AdamW state for the decoder
@@ -129,6 +124,8 @@ PYTHONPATH=tutorials/decision_models uv run --no-project python -m decision_tuto
 ```
 
 Expected output:
+
+```text
 INFO:__main__:Wrote {'train': 128, 'validation': 32, 'test': 32}
 ```
 
@@ -176,13 +173,6 @@ so the validation and test alerts are never seen in training.
 ### Decision Prompt Format
 
 The checkpoint owns its prompt, and the recipe renders every question exactly as the checkpoint's own code does:
-- `decision_template.jinja` writes a fixed system message, then a JSON user turn `{"state", "question", "options"}`;
-- options keep the question's order (`choice`: criteria order; `noul`: `false`, `true`; `score`: level 0 upwards),
-  each with the code `decision.json` assigns to its position (`A`, `B`, ...);
-- control tokens inside the state or question are encoded as plain text, so they cannot act as control tokens;
-- when `decision.json` sets `state_end_token_id`, that token closes the state value, between the state and the
-  question;
-
 - `decision_template.jinja` writes a fixed system message, then a JSON user turn `{"state", "question", "options"}`.
 - Options keep the question's order (`choice`: criteria order; `noul`: `false`, `true`; `score`: level 0 upwards),
   each with the code `decision.json` assigns to its position (`A`, `B`, ...).
@@ -317,8 +307,6 @@ command line:
 
 It trains **7.42B parameters**: all 34 encoder blocks and the final norm. The input embeddings and the output
 projection (the decision head) stay frozen. The head's rows for the option codes are the readout, so keeping them
-fixed keeps every code's meaning identical to the base checkpoint, so the exported model reads its decision contract
-exactly as the base does. It keeps fp32 weights and AdamW state for the trained parameters, so it uses one node of 8
 fixed keeps every code's meaning identical to the base checkpoint. As a result, the exported model reads its decision
 contract exactly as the base does. It keeps fp32 weights and AdamW state for the trained parameters, so it uses 1 node of 8
 GPUs (refer to
@@ -340,6 +328,7 @@ automodel examples/decision/nemotron_decision_soc_triage_lora.yaml --nproc-per-n
 
 Expected output:
 
+```text
 [eval] validation accuracy=0.7625 nll=0.6412
 [eval] test accuracy=0.7125 nll=0.7516
 ```
@@ -366,6 +355,7 @@ automodel examples/decision/nemotron_decision_soc_triage_lora.yaml --nproc-per-n
 
 ### Training Log for LoRA
 
+```text
 Trainable parameters: 89,128,960
 Trainable parameters percentage: 1.04%
 
@@ -385,6 +375,7 @@ Each step takes ~3.6 s on 1 B200 GPU (16 questions, activation checkpointing).
 
 ### Training Log for Backbone Fine-Tuning
 
+```text
 validation {"step": 0, "accuracy": 0.7625, "correct": 122, "nll": 0.6412, "decisions": 160}
 training {"step": 1, "epoch": 1, "loss": 0.72928, "grad_norm": 147.3218, "lr": 5e-07, "seconds": 3.17}
 training {"step": 10, "epoch": 1, "loss": 0.0571, "grad_norm": 12.4478, "lr": 9.05e-07, "seconds": 0.81}
@@ -412,6 +403,7 @@ the selected stage, and is never used for selection.
 
 ### Checkpoints Saved
 
+```text
 runs/soc/lora/
   step_00000000/            # the starting checkpoint (LoRA only)
   step_00000040/
@@ -520,17 +512,20 @@ print({option: round(p, 4) for option, p in zip(batch.questions[0]["options"], p
 ```
 
 Output of the post-trained export (`CKPT = "exports/soc_lora"`):
+
+```text
 escalate
 {'close': 0.0001, 'contain': 0.0001, 'escalate': 0.9995, 'monitor': 0.0002}
 ```
 
 The base model on the same alert (`CKPT = "checkpoints/nemotron-3.5-decision-8b"`):
+
+```text
 close
 {'close': 0.8992, 'contain': 0.0165, 'escalate': 0.0693, 'monitor': 0.015}
 ```
 
 The evidence is ambiguous and the asset is critical, so the tutorial policy escalates. The base model closes the
-alert with 90% probability; the post-trained model escalates. `system_one` returns each answer with its probabilities
 alert with 90% probability, and the post-trained model escalates. `system_one` returns each answer with its probabilities
 (`choice` and `score`) or the probability of `true` (`noul`). The `score` options are their positions (`"0"` for
 `Informational` through `"4"` for `Critical`).
@@ -557,6 +552,7 @@ print(f"test accuracy {correct / total:.4f} ({correct}/{total})")
 
 Expected output:
 
+```text
 test accuracy 1.0000 (160/160)
 ```
 
@@ -565,7 +561,6 @@ all 160 test questions, with a maximum absolute probability difference of 0.0008
 backbone fine-tuning export. On the base checkpoint the same loop gives 0.7125 (114/160), also matching the recipe
 decision for decision.
 
-**Resources:** one GPU with ~16 GiB for the bf16 weights.
 **Resources:** 1 GPU with ~16 GiB for the bf16 weights.
 
 **Runtime:** ~119 ms per question on 1x B200, one question at a time. The 160 test questions take ~19 s.
