@@ -241,12 +241,10 @@ def test_transformers_cache_compatibility() -> None:
     from transformers import Qwen3_5Config
     from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5DynamicCache, Qwen3_5GatedDeltaNet
 
+    # What the conv shim forwards is tested above with a stand-in kernel: the causal-conv1d kernel, used when the
+    # package is installed, runs on CUDA only.
     assert callable(Qwen3_5GatedDeltaNet.causal_conv1d_fn)
     assert callable(Qwen3_5GatedDeltaNet.chunk_gated_delta_rule)
-    conv = Qwen3_5GatedDeltaNet.causal_conv1d_fn(
-        x=torch.randn(1, 4, 5), weight=torch.randn(4, 3), bias=None, activation="silu"
-    )
-    assert conv.shape == (1, 4, 5) and torch.isfinite(conv).all()
     cache = Qwen3_5DynamicCache(Qwen3_5Config())
     linear_layer = next(index for index, layer in enumerate(cache.layers) if hasattr(layer, "conv_states"))
     conv_state = torch.randn(1, 3, 4)
