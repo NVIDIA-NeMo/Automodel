@@ -279,6 +279,11 @@ HellaSwag rows have at most 145 tokens. With two 4,096-token rows per rank
 (mock tokens, the full release, EP8) the peak was 124.0 GiB logged and
 142.4 GiB in `nvidia-smi`, at 741 tokens/s per GPU.
 
+One node does not hold the release. With `--distributed.ep_size 4
+--step_scheduler.global_batch_size 8` on 4 GB200 GPUs, a rank's packed experts
+alone take 133.9 GiB: the base loaded, the first step completed at 179.2 GiB
+logged, and the second step ran out of memory.
+
 ### Comparison with LoRA on the BF16 Release
 
 The MXFP4 recipe and
@@ -315,12 +320,11 @@ rows of the validation split (14,023 supervised tokens), a different sample
 from the shuffled training batches, so its level is not comparable to the
 training loss.
 
-Not run: one node (at EP4 a rank's packed experts alone take 133.9 GiB, and
-the estimated peak exceeds a GB200), saving and resuming an adapter checkpoint
-with the full release (the recipe leaves checkpointing disabled), and runs
-longer than 100 steps. These runs establish training execution and agreement
-with BF16 LoRA over 100 steps, not downstream model quality. They are Slurm
-jobs 9538287 (MXFP4) and 9540161 (BF16).
+Not run: saving and resuming an adapter checkpoint with the full release (the
+recipe leaves checkpointing disabled), and runs longer than 100 steps. These
+runs establish training execution and agreement with BF16 LoRA over 100 steps,
+not downstream model quality. They are Slurm jobs 9538287 (MXFP4), 9540161
+(BF16), and 9578924 (MXFP4 on one node).
 
 The figure shows every recorded training point of the three runs, without
 smoothing.

@@ -14,8 +14,10 @@
 #   nvidia-smi, 4.6 s per step.
 # - 100 steps at global batch 64 against ergo_hellaswag_lora_ep32.yaml on the BF16 release: see "LoRA on the
 #   MXFP4 Release" in docs/model-coverage/llm/amazon/ergo.mdx.
-# Not run: one node (EP4 holds 133.9 GiB of packed experts per GPU and its estimated peak exceeds the GPU), and
-# saving or resuming an adapter checkpoint with the full release.
+# - One node does not hold the release: with --distributed.ep_size 4 --step_scheduler.global_batch_size 8, 133.9 GiB
+#   of packed experts per GPU, the base loads, the first step completes at 179.2 GiB logged, and the second step
+#   runs out of memory.
+# Not run: saving or resuming an adapter checkpoint with the full release.
 recipe: TrainFinetuneRecipeForNextTokenPrediction
 seed: 1234
 step_scheduler:
