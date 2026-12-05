@@ -491,7 +491,30 @@ def bert_flops(config: _TransformerConfig, gbs: int = 1, seq_len: int | None = N
     return 72 * gbs * layers * seq_len * hs * hs * (1 + (seq_len / (6 * hs)) + (vocab_size / (12 * hs * layers)))
 
 
-def transformer_flops(config: _DenseConfig, gbs: int = 1, seq_len: int | None = None) -> float:
+def transformer_mlp_width(config: _AttentionConfig) -> int | None:
+    """Return the MLP width ``transformer_flops`` counts, or ``None`` when the config names none.
+
+    Families name this field differently: ``intermediate_size`` (most HF configs),
+    ``ffn_dim`` (OPT) and ``ffn_hidden_size`` (Falcon). BLOOM stores no width and
+    always builds ``4 * hidden_size`` MLPs.
+
+    Args:
+        config: Decoder config resolved to ``transformer_flops``.
+
+    Returns:
+        The MLP intermediate width, or ``None`` if none of these fields holds an int.
+    """
+    for name in ("intermediate_size", "ffn_dim", "ffn_hidden_size"):
+        value = _attr(config, name)
+        # Per-layer width lists (e.g. Gemma 3n) have no single width to count.
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    if _attr(config, "model_type") == "bloom":
+        return 4 * config.hidden_size
+    return None
+
+
+def transformer_flops(config: _AttentionConfig, gbs: int = 1, seq_len: int | None = None) -> float:
     """Calculate FLOPs for a standard Transformer model - accepts either AutoConfig or normalized config.
     Note: This does not cover encoder-decoder models.
     """
@@ -504,7 +527,11 @@ def transformer_flops(config: _DenseConfig, gbs: int = 1, seq_len: int | None = 
     hidden_size = config.hidden_size
     num_layers = config.num_hidden_layers
     num_attention_heads = config.num_attention_heads
-    ffn_hidden_size = config.intermediate_size
+    ffn_hidden_size = transformer_mlp_width(config)
+    if ffn_hidden_size is None:
+        raise AttributeError(
+            f"{type(config).__name__} has no intermediate_size, ffn_dim or ffn_hidden_size for transformer_flops"
+        )
     vocab_size = config.vocab_size
 
     # Handle optional parameters with reasonable defaults

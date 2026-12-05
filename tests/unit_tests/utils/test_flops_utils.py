@@ -619,3 +619,58 @@ def test_mla_moe_flops_accepts_alternate_ffn_field_names():
     del alternate.intermediate_size, alternate.moe_intermediate_size
 
     assert flops_utils.mla_moe_flops(alternate, gbs=1, seq_len=1024) == standard
+
+
+def _registered_non_gated_configs():
+    """Small OPT, BLOOM and Falcon configs; each names its MLP width differently."""
+    from transformers import BloomConfig, FalconConfig, OPTConfig
+
+    return [
+        (OPTConfig(hidden_size=64, ffn_dim=192, num_hidden_layers=2, num_attention_heads=4, vocab_size=128), 192),
+        (BloomConfig(hidden_size=64, n_layer=2, n_head=4, vocab_size=128), 4 * 64),
+        (
+            FalconConfig(
+                hidden_size=64, ffn_hidden_size=160, num_hidden_layers=2, num_attention_heads=4, vocab_size=128
+            ),
+            160,
+        ),
+    ]
+
+
+@pytest.mark.parametrize("config, ffn_hidden_size", _registered_non_gated_configs())
+def test_transformer_flops_reads_family_specific_mlp_width(config, ffn_hidden_size):
+    """OPT (``ffn_dim``), BLOOM (``4 * hidden_size``) and Falcon (``ffn_hidden_size``) have no ``intermediate_size``."""
+    assert flops_utils.get_flops_formula_for_hf_config(config) is flops_utils.transformer_flops
+    equivalent = SimpleNamespace(
+        hidden_size=config.hidden_size,
+        num_hidden_layers=config.num_hidden_layers,
+        num_attention_heads=config.num_attention_heads,
+        num_key_value_heads=getattr(config, "num_key_value_heads", None),
+        intermediate_size=ffn_hidden_size,
+        vocab_size=config.vocab_size,
+    )
+
+    assert flops_utils.transformer_flops(config, gbs=2, seq_len=32) == flops_utils.transformer_flops(
+        equivalent, gbs=2, seq_len=32
+    )
+
+
+def test_automfu_reports_flops_for_opt_config(monkeypatch):
+    from transformers import OPTConfig
+
+    config = OPTConfig(hidden_size=64, ffn_dim=192, num_hidden_layers=2, num_attention_heads=4, vocab_size=128)
+    model = torch.nn.Module()
+    model.config = config
+    _mock_cuda_device(monkeypatch, "H100")
+    calculator = AutoMFU.from_config(model)
+
+    flops = calculator.get_flops((2, 32))
+    assert flops is not None
+    assert flops == flops_utils.transformer_flops(config, gbs=2, seq_len=32)
+
+
+def test_transformer_flops_without_mlp_width_raises():
+    config = SimpleNamespace(hidden_size=64, num_hidden_layers=2, num_attention_heads=4, vocab_size=128)
+
+    with pytest.raises(AttributeError, match="intermediate_size, ffn_dim or ffn_hidden_size"):
+        flops_utils.transformer_flops(config, gbs=1, seq_len=32)
