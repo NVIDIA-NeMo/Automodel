@@ -98,7 +98,7 @@ dependencies = [
 
 [project.optional-dependencies]
 diffusion = [
-    "diffusers>=0.39.0",
+    "diffusers>=0.40.0",
     "ftfy",
     "imageio",
     "torchvision",
