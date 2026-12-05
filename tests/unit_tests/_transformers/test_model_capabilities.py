@@ -166,6 +166,13 @@ def test_dense_qwen_vlms_declare_cp_vision_frame_sharding_support(arch):
     assert caps.supports_cp_vision_frame_sharding is True
 
 
+def test_qwen3_5_moe_vlm_takes_mrope_positions_from_the_recipe_under_pp():
+    """Qwen3.5-MoE declares the batch axis of its mRoPE positions to the PP schedule."""
+    caps = query_capabilities(ModelRegistry.get_model_cls_from_model_arch("Qwen3_5MoeForConditionalGeneration"))
+
+    assert caps.supports_pp_mrope_position_ids is True
+
+
 def test_qwen3_vl_moe_does_not_declare_cp_vision_frame_sharding_support():
     """Qwen3-VL-MoE remains unsupported until it owns a production integration."""
     caps = query_capabilities(ModelRegistry.get_model_cls_from_model_arch("Qwen3VLMoeForConditionalGeneration"))
@@ -239,6 +246,7 @@ def test_query_returns_canonical_type_for_static_class():
     assert caps.supports_mtp_cp is False
     assert caps.supports_mtp_cp_pp is False
     assert caps.supports_cp_vision_frame_sharding is False
+    assert caps.supports_pp_mrope_position_ids is False
 
 
 def test_query_static_class_from_instance():

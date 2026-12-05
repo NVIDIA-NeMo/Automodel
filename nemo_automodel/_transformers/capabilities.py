@@ -348,6 +348,15 @@ class ModelSupports:
         return capabilities.supports_cp_vision_frame_sharding
 
     @property
+    def supports_pp_mrope_position_ids(self) -> bool:
+        """Pipeline stages take host-built mRoPE position ids as a schedule input."""
+        try:
+            capabilities = query_capabilities(self._model)
+        except AttributeError:
+            return False
+        return capabilities.supports_pp_mrope_position_ids
+
+    @property
     def supports_generate(self) -> bool:
         """Model has a ``generate()`` method for autoregressive inference."""
         return callable(getattr(self._model, "generate", None))

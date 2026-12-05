@@ -39,6 +39,7 @@ import torch
 import nemo_automodel.recipes.vlm.finetune as vlm_finetune
 from nemo_automodel.components.config.loader import ConfigNode
 from nemo_automodel.components.datasets.packing import DEFAULT_PACKED_SEQUENCE_CONTRACT
+from nemo_automodel.components.datasets.vlm.pp_media import VLM_PP_MEDIA_KEY
 from nemo_automodel.components.distributed.cp_vision_frame_shard import CpVisionFrameShardingConfig
 from nemo_automodel.recipes.vlm.finetune import FinetuneRecipeForVLM
 
@@ -325,6 +326,8 @@ def test_forward_backward_step_pp_cp_first_stage_sunk_keeps_input_ids_full(
 class _SunkSpyVLM:
     """Sunk VLM: sharder-only CP hook (embeds/shards in forward, consumes nothing)."""
 
+    supports = SimpleNamespace(supports_pp_mrope_position_ids=False)
+
     def __init__(self):
         self.calls = []
 
@@ -416,6 +419,54 @@ def test_forward_backward_step_pp_cp_sunk_model_nonfirst_stage_invokes_hook_keep
     assert seq_lens == [6]
     assert step_batches == [{}]
     assert schedule_calls[0]["model_input"] is None
+
+
+class _MRopePPStage:
+    """PP stage that takes host-built mRoPE positions; its builder records the grids it receives."""
+
+    supports = SimpleNamespace(supports_pp_mrope_position_ids=True)
+
+    def __init__(self):
+        self.image_grids = []
+
+    def get_rope_index(self, input_ids, *, mm_token_type_ids, image_grid_thw, video_grid_thw, attention_mask):
+        """Return positions [3, batch, sequence] numbered in order, and per-row deltas [batch, 1]."""
+        del mm_token_type_ids, video_grid_thw, attention_mask
+        self.image_grids.append(image_grid_thw)
+        return torch.arange(3 * input_ids.numel()).reshape(3, *input_ids.shape), torch.zeros(input_ids.shape[0], 1)
+
+
+def test_forward_backward_step_pp_passes_mrope_positions_to_every_stage(monkeypatch):
+    """A later stage receives no media, so the recipe gives every stage the whole batch's mRoPE positions."""
+    stage = _MRopePPStage()
+    recipe = object.__new__(FinetuneRecipeForVLM)
+    recipe.dist_env = SimpleNamespace(device=torch.device("cpu"))
+    recipe.device_mesh = None
+    recipe.distributed_config = SimpleNamespace(defer_fsdp_grad_sync=True)
+    recipe.model_parts = [stage]
+    recipe.pp_enabled = True
+    recipe.pp = _PPSpy(
+        pp_batch_size=2,
+        pp_microbatch_size=1,
+        info=SimpleNamespace(has_first_stage=False, has_last_stage=True, stages=[], schedule=_ScheduleSpy()),
+        update_seq_len=lambda seq_len: None,
+    )
+    grid = torch.tensor([[1, 2, 2]])
+    batch = {
+        "input_ids": torch.ones(2, 6, dtype=torch.long),
+        "labels": torch.ones(2, 6, dtype=torch.long),
+        "mm_token_type_ids": torch.zeros(2, 6, dtype=torch.long),
+        VLM_PP_MEDIA_KEY: {"pixel_values": [torch.randn(4, 3), torch.randn(0, 3)], "image_grid_hws": [grid, grid[:0]]},
+    }
+    monkeypatch.setattr(vlm_finetune.ContextParallelSharder, "shard", _identity_cp_shard)
+    monkeypatch.setattr(vlm_finetune, "stage_vlm_media_for_pp", lambda *args, **kwargs: nullcontext())
+
+    FinetuneRecipeForVLM._forward_backward_step(recipe, 0, batch, loss_buffer=[], num_label_tokens=12, num_batches=1)
+
+    (image_grid,) = stage.image_grids
+    torch.testing.assert_close(image_grid, grid)
+    (step_kwargs,) = recipe.pp.step_batches
+    torch.testing.assert_close(step_kwargs["position_ids"], torch.arange(36).reshape(3, 2, 6))
 
 
 class _FakePPModel:

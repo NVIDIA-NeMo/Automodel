@@ -1248,6 +1248,9 @@ class Qwen3_5MoeForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5MoeForCo
         supports_thd: bool = False
         supports_mtp_cp: bool = True
         supports_cp_vision_frame_sharding: bool = True
+        # Only the first PP stage sees the media; the recipe builds the mRoPE
+        # positions for every stage, and get_pipeline_kwargs_chunk_dims splits them.
+        supports_pp_mrope_position_ids: bool = True
 
     @classmethod
     def from_config(
