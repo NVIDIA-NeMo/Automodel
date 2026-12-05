@@ -14,6 +14,9 @@ for the full 64-layer Ergo checkpoint.
 
 These recipes load a local copy of the published BF16 weights,
 [Amazon-FMR/Ergo-bf16](https://huggingface.co/Amazon-FMR/Ergo-bf16) on Hugging Face.
+One LoRA recipe loads the MXFP4 release,
+[Amazon-FMR/Ergo](https://huggingface.co/Amazon-FMR/Ergo), and keeps its 4-bit
+routed experts packed. Refer to [LoRA on the MXFP4 Release](#lora-on-the-mxfp4-release).
 
 <Note>
 The complete model finished the HellaSwag and Tulu 3 training runs reported
@@ -60,7 +63,8 @@ the shared `ChatDataset` pipeline. Its chat method requires `tokenize=True`.
 | --- | --- | --- |
 | Text SFT, packed 2K | [HellaSwag SFT](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/ergo_hellaswag_sft_pp2_ep64.yaml) | 128 GB200 GPUs, EP64 / PP2 / CP1, compiled normalization, one epoch, 12 updates |
 | Text SFT, packed 128K with context parallelism | [Tulu 3 with MagiAttention context parallelism](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/ergo_tulu3_packed128k_ep64_pp2_cp16_magi.yaml) | 128 GB200 GPUs, EP64 / PP2 / CP16 / DP4, balanced routing from random initialization, 21.04% MFU, no training curve |
-| LoRA qualification | [HellaSwag LoRA](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/ergo_hellaswag_lora_ep32.yaml) | Template uses 32 GB200 GPUs, EP32 / DP32 without pipeline parallelism, no full-release LoRA run reported here |
+| LoRA qualification | [HellaSwag LoRA](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/ergo_hellaswag_lora_ep32.yaml) | 32 GB200 GPUs, EP32 / DP32 without pipeline parallelism, 100 updates at global batch 64, reported with the MXFP4 comparison |
+| LoRA on the MXFP4 release | [HellaSwag LoRA, MXFP4 experts](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/ergo_hellaswag_lora_mxfp4_ep8.yaml) | 8 GB200 GPUs, EP8 / DP8 without pipeline parallelism, 20 updates as written, and 100 updates at global batch 64 on 8 and 16 GPUs |
 | Synthetic pretraining benchmark | [Ergo EP64 / PP2 on GB200](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_pretrain/ergo/ergo_ep64_pp2_gb200.yaml) | 128 GB200 GPUs, EP64 / PP2 / CP1, mock 4096-token rows, balanced routing, 22.44% MFU |
 
 The two measured SFT runs train all 64 layers. Both use FSDP2, HybridEP,
@@ -232,6 +236,100 @@ group, which is one pipeline stage, stays inside one domain.
 This recipe has a throughput measurement from random initialization only (refer to
 Training Performance). It has not been run with the released weights. The
 Tulu 3 loss curve below comes from the Transformer Engine recipe it replaces.
+
+## LoRA on the MXFP4 Release
+
+[Amazon-FMR/Ergo](https://huggingface.co/Amazon-FMR/Ergo) (about 626 GB) stores
+the routed-expert projections as MXFP4: 4-bit E2M1 codes with one power-of-two
+scale per 32 input columns. Every other tensor is the BF16 or FP32 tensor of
+the BF16 release.
+[`ergo_hellaswag_lora_mxfp4_ep8.yaml`](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/ergo_hellaswag_lora_mxfp4_ep8.yaml)
+is the HellaSwag LoRA recipe with `peft.expert_weight_format: mxfp4` on 2 nodes
+with 8 GB200 GPUs (EP8 / DP8). The base load copies the codes and scales into
+the expert modules as they are, each rank reading its own experts, and the
+expert GEMMs dequantize them on the fly. The download needs no conversion. Only
+the LoRA adapters train, and a checkpoint holds the adapters and the optimizer
+state, not the base.
+
+Launch it like the other recipes, with the checkpoint variable pointing to the
+MXFP4 download. Packed experts require `experts: torch_mm`, expert parallelism
+over every rank (`ep_size` equal to the GPU count, so no pipeline stages), and
+the MXFP4 release itself: its experts are not dequantized for full
+fine-tuning, and the BF16 release is not packed at load. Merged-adapter export
+is not available with packed experts.
+
+The codes and scales take 0.53 bytes per parameter where BF16 takes 2: 535.6 GiB
+for all routed experts where the BF16 release holds 2,016 GiB. At EP8 a rank
+holds 32 of the 256 experts of each of the 63 MoE layers, 66.9 GiB packed. The
+BF16 experts need EP32 to reach 63.0 GiB per rank.
+
+### Full-Release Runs
+
+The recipe ran as written on the complete 64-layer release on OCI HSG (GB200,
+185 GiB per GPU), and with `--distributed.ep_size 16
+--step_scheduler.global_batch_size 32` on 4 nodes. Both runs completed the 20
+steps and both validation passes.
+
+| Layout | Resources | Base Load | Peak Logged Memory | Peak GPU Memory, `nvidia-smi` | Median Step Time | Validation Loss After 10 / 20 Steps |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| EP8 / DP8, the recipe | 2 nodes / 8 GB200s | 81 s | 98.4 GiB | 109.8 GiB | 6.0 s | 3.0093 / 2.9301 |
+| EP16 / DP16 | 4 nodes / 16 GB200s | 53 s | 57.5 GiB | 65.4 GiB | 4.6 s | 3.0004 / 2.9056 |
+
+HellaSwag rows have at most 145 tokens. With two 4,096-token rows per rank
+(mock tokens, the full release, EP8) the peak was 124.0 GiB logged and
+142.4 GiB in `nvidia-smi`, at 741 tokens/s per GPU.
+
+One node does not hold the release. With `--distributed.ep_size 4
+--step_scheduler.global_batch_size 8` on 4 GB200 GPUs, a rank's packed experts
+alone take 133.9 GiB: the base loaded, the first step completed at 179.2 GiB
+logged, and the second step ran out of memory.
+
+### Comparison with LoRA on the BF16 Release
+
+The MXFP4 recipe and
+[`ergo_hellaswag_lora_ep32.yaml`](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/ergo_hellaswag_lora_ep32.yaml)
+on the BF16 release ran for 100 steps at global batch 64, with validation every
+25 steps and every other setting of the recipes unchanged: rank-16 adapters
+(alpha 32) on the recipes' target modules, including every routed expert,
+AdamW at learning rate 1e-5, and seed 1234. The sampler gives every layout the
+same 64 samples at each step, and the logged token counts are equal at all 100
+steps.
+
+| Run | Resources | Peak Logged Memory | Peak GPU Memory, `nvidia-smi` | Mean Loss, Steps 90 to 99 | Validation Loss After 25 / 50 / 75 / 100 Steps | Median Step Time |
+| --- | ---: | ---: | ---: | ---: | --- | ---: |
+| LoRA, BF16 experts | 8 nodes / 32 GB200s, EP32 | 83.3 GiB | 89.2 GiB | 1.6846 | 2.8780 / 2.5530 / 2.3476 / 2.2215 | 3.2 s |
+| LoRA, MXFP4 experts | 4 nodes / 16 GB200s, EP16 | 57.5 GiB | 65.5 GiB | 1.6815 | 2.8625 / 2.5285 / 2.3230 / 2.2089 | 4.5 s |
+| LoRA, MXFP4 experts | 2 nodes / 8 GB200s, EP8 | 98.5 GiB | 110.9 GiB | 1.6834 | 2.8660 / 2.5349 / 2.3355 / 2.2175 | 6.0 s |
+
+Across the 100 steps, the MXFP4 training loss differed from the BF16 run by a
+mean absolute difference of 0.0038 at EP16 (maximum 0.0088) and 0.0029 at EP8
+(maximum 0.0089). The validation loss differed by at most 0.0247 and 0.0181,
+with the MXFP4 runs lower at every evaluation. The two MXFP4 runs differ from
+each other by a mean absolute difference of 0.0026 in training loss (maximum
+0.0084) and by at most 0.0125 in validation loss. The three runs have different
+layouts, and the recipe seeds each rank with `seed + rank`, so the LoRA
+initialization is not the same across layouts: these differences include that
+variation and do not isolate the effect of the 4-bit experts. No run had a
+non-finite loss or gradient norm.
+
+With the same global batch on a half and a quarter of the GPUs, each GPU
+processes two and four times the rows of the BF16 run, and a step takes 4.5 s
+and 6.0 s where the BF16 run takes 3.2 s. The BF16 base load (2,216 GB) took
+175 s. The MXFP4 base load took 72 to 90 s. Validation uses the first 1,024
+rows of the validation split (14,023 supervised tokens), a different sample
+from the shuffled training batches, so its level is not comparable to the
+training loss.
+
+Not run: saving and resuming an adapter checkpoint with the full release (the
+recipe leaves checkpointing disabled), and runs longer than 100 steps. These
+runs establish training execution and agreement with BF16 LoRA over 100 steps,
+not downstream model quality. They are Slurm jobs 9538287 (MXFP4), 9540161
+(BF16), and 9578924 (MXFP4 on one node).
+
+The figure shows every recorded training point of the three runs, without
+smoothing.
+
+<img src="./ergo-hellaswag-lora-mxfp4-loss.png" alt="Ergo HellaSwag LoRA training loss over 100 optimizer updates with BF16 experts at EP32 and MXFP4 experts at EP16 and EP8" width="640" />
 
 ## Training Measurements
 
@@ -444,8 +542,9 @@ LoRA keeps the BF16 base frozen, so it needs neither the optimizer state of
 full fine-tuning nor pipeline stages to fit.
 [`ergo_hellaswag_lora_ep32.yaml`](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/ergo/ergo_hellaswag_lora_ep32.yaml)
 uses EP32 / DP32 on 32 GB200 GPUs, a quarter of the full fine-tuning
-allocation. This layout has not been run on 8 nodes or with the released
-weights.
+allocation. The run of this layout on 8 nodes with the released weights and
+HellaSwag rows is reported under
+[Comparison with LoRA on the BF16 Release](#comparison-with-lora-on-the-bf16-release).
 
 ## Distributed and Kernel Support
 
@@ -460,10 +559,13 @@ performance recipes add FlashAttention 4 for unpadded rows, the fused
 elementwise kernels, and packed MagiAttention context parallelism at CP16.
 Those paths have throughput measurements from random initialization only.
 
-Tensor parallelism greater than one is rejected. Full-release LoRA, other
-parallel layouts, the advertised 1M context limit, and quantized training are
-not established by these runs. Reduced-fixture loading, optimizer continuation,
-and LoRA tests are distinct from full-release qualification.
+Tensor parallelism greater than one is rejected. Other parallel layouts, the
+advertised 1M context limit, and training of quantized weights are not
+established by these runs. Full-release LoRA is measured separately, with BF16
+experts and with the packed MXFP4 experts, which stay frozen. Refer to
+[LoRA on the MXFP4 Release](#lora-on-the-mxfp4-release). Reduced-fixture
+loading, optimizer continuation, and LoRA tests are distinct from full-release
+qualification.
 
 HybridEP's BF16 combine and the fused BF16 loss path differ from strict FP32
 reference reductions and head backward. Some strict BF16 gradient and

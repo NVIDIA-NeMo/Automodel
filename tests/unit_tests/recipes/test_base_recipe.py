@@ -128,7 +128,7 @@ def _patch_checkpoint_ops(monkeypatch):
         def save_optimizer(self, optimizer, model, weights_path, scheduler=None, *, optimizer_part_ids=None):
             """Save optimizer state dict."""
             del model, optimizer_part_ids
-            if optimizer is None:
+            if optimizer is None or not self.config.save_optimizer:
                 return
             optim_dir = os.path.join(weights_path, "optim")
             os.makedirs(optim_dir, exist_ok=True)
@@ -600,6 +600,27 @@ def test_save_checkpoint_optionally_waits_for_async_staging(tmp_path, wait_for_s
     recipe_inst.save_checkpoint(epoch=0, step=0, train_loss=1.0)
 
     assert recipe_inst.checkpointer.staging_waits == int(wait_for_staging)
+
+
+def test_save_checkpoint_skips_optimizer_when_disabled(tmp_path):
+    """checkpoint.save_optimizer=False must skip writing optimizer state entirely."""
+    recipe_inst = _ToyRecipe(tmp_path)
+    recipe_inst.checkpointer.config.save_optimizer = False
+
+    recipe_inst.save_checkpoint(epoch=0, step=0, train_loss=1.0)
+
+    assert not (tmp_path / "epoch_0_step_0" / "optim").exists()
+    # Model saving is unaffected.
+    assert (tmp_path / "epoch_0_step_0" / "model").exists()
+
+
+def test_save_checkpoint_writes_optimizer_by_default(tmp_path):
+    """Default behavior (save_optimizer=True) is unchanged: optim/ is still written."""
+    recipe_inst = _ToyRecipe(tmp_path)
+
+    recipe_inst.save_checkpoint(epoch=0, step=0, train_loss=1.0)
+
+    assert (tmp_path / "epoch_0_step_0" / "optim").exists()
 
 
 def test_untrack_state_removes_state_from_checkpoint_tracking(tmp_path):
