@@ -29,6 +29,10 @@ If no external code was copied or adapted, state "Not applicable."
 
 If you haven't finished some of the above items you can still open "Draft" PR.
 
+Maintainers may push small commits to your branch to get it merged faster; see
+[Maintainer Edits to Your Pull Request](https://github.com/NVIDIA-NeMo/Automodel/blob/main/CONTRIBUTING.md#maintainer-edits-to-your-pull-request).
+If you'd rather they didn't, say so in this description.
+
 # Additional Information
 
 - Related to # (issue)

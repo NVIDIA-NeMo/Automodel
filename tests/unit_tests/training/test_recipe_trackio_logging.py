@@ -20,6 +20,7 @@ from unittest.mock import Mock, call
 import pytest
 import torch
 
+from nemo_automodel.components.config.loader import ConfigNode
 from nemo_automodel.components.loggers.metric_logger import MetricsSample
 from nemo_automodel.components.loggers.trackio_utils import TrackioLogger
 
@@ -42,6 +43,8 @@ def _train_sample(step=7):
             "tps": 10.0,
             "tps_per_gpu": 5.0,
             "num_label_tokens": 42,
+            "num_tokens_per_step": 64,
+            "mfu": 0.35,
         },
     )
 
@@ -49,7 +52,7 @@ def _train_sample(step=7):
 def _ft_recipe(run, recipe_cls=None):
     from nemo_automodel.recipes.llm.train_ft import TrainFinetuneRecipeForNextTokenPrediction
 
-    recipe = (recipe_cls or TrainFinetuneRecipeForNextTokenPrediction)(cfg=None)
+    recipe = (recipe_cls or TrainFinetuneRecipeForNextTokenPrediction)(cfg=ConfigNode({}))
     # Minimal attributes required by the logging methods
     recipe.dist_env = types.SimpleNamespace(is_main=True)
     recipe.step_scheduler = types.SimpleNamespace(step=7, is_remote_logging_step=True)
@@ -70,6 +73,8 @@ def test_log_train_metrics_calls_trackio():
     args, kwargs = run.log.call_args
     assert kwargs.get("step") == 7
     assert args[0]["loss"] == 1.25 and args[0]["epoch"] == 1.0
+    assert args[0]["num_tokens_per_step"] == 64
+    assert args[0]["mfu"] == pytest.approx(0.35)
     # ``step`` / ``timestamp`` are reserved by Trackio and must not be sent as metrics.
     assert "step" not in args[0] and "timestamp" not in args[0]
 
@@ -102,7 +107,7 @@ def test_log_train_metrics_without_trackio_logger_does_not_raise():
     """Recipes built without a ``trackio:`` section (or before setup) skip Trackio."""
     from nemo_automodel.recipes.llm.train_ft import TrainFinetuneRecipeForNextTokenPrediction
 
-    recipe = TrainFinetuneRecipeForNextTokenPrediction(cfg=None)
+    recipe = TrainFinetuneRecipeForNextTokenPrediction(cfg=ConfigNode({}))
     recipe.dist_env = types.SimpleNamespace(is_main=True)
     recipe.step_scheduler = types.SimpleNamespace(step=7, is_remote_logging_step=True)
     recipe.metric_logger_train = types.SimpleNamespace(log=lambda x: None)

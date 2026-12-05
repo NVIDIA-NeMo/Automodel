@@ -17,11 +17,14 @@ import logging
 import math
 import os
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
-from typing import List, Literal, Tuple
+from dataclasses import dataclass, field
+from typing import Literal, Tuple
 
 import torch
 from torch import nn
+
+from nemo_automodel.components.moe.config import NcclEpConfig
+from nemo_automodel.components.moe.nccl_ep import NcclEpManager
 
 from .fused_a2a import (
     fused_combine,
@@ -501,9 +504,13 @@ class _HybridEPManager(_DispatchManager):
         moe_hybridep_capacity_factor: float | None = None,
         moe_hybridep_equal_token_counts: bool = False,
         moe_hybridep_recompute_cache: str = "none",
+        max_num_local_experts: int | None = None,
     ) -> None:
         self.group = group
         self.num_local_experts = num_local_experts
+        # Per-rank expert count of the process-global buffer: the largest over every MoE layer of this
+        # process, so a later layer with more experts never reallocates the buffer (see HybridEPDispatch).
+        self.max_num_local_experts = max(num_local_experts, max_num_local_experts or 0)
         self.num_experts = num_experts
         self.router_topk = router_topk
         self.permute_fusion = permute_fusion
@@ -688,6 +695,7 @@ class _HybridEPManager(_DispatchManager):
             num_blocks_permute=self.moe_hybridep_num_blocks_permute,
             num_blocks_unpermute=self.moe_hybridep_num_blocks_unpermute,
             max_tokens_per_rank=self.moe_hybridep_max_tokens_per_rank,
+            max_local_experts=self.max_num_local_experts,
         )
 
         self.tokens_per_expert = tokens_per_expert
@@ -919,9 +927,19 @@ class HybridEPPipelineRuntimeInitializer:
         return capacity if combine_chunk <= 0 else -(-capacity // combine_chunk) * combine_chunk
 
     def _resolve_group_capacity(self, *, num_tokens: int, device: torch.device) -> int:
-        """Return the EP-group maximum JIT capacity for this batch."""
+        """Return the EP-group maximum JIT capacity for this batch.
+
+        ``prepare()`` runs before every pipeline step, so the group maximum costs an all-reduce and a
+        host read per step. With ``equal_token_counts`` every EP rank dispatches the same row count by
+        contract (fixed-shape batches), so the local capacity is the group maximum, as in ``dispatch()``.
+        Every rank reads the same setting, so either all ranks enter the all-reduce or none does.
+        """
         capacity = self.required_capacity(num_tokens)
-        if not torch.distributed.is_initialized() or torch.distributed.get_world_size(self.manager.group) == 1:
+        if (
+            self.manager.equal_token_counts
+            or not torch.distributed.is_initialized()
+            or torch.distributed.get_world_size(self.manager.group) == 1
+        ):
             return capacity
 
         group_capacity = torch.tensor(capacity, dtype=torch.int64, device=device)
@@ -1008,8 +1026,10 @@ class TokenDispatcherConfig:
     improve stability especially when the number of experts is large (e.g. finegrained-moe).
     None means no changes for dtype."""
 
-    moe_flex_dispatcher_backend: Literal["deepep", "hybridep", "uccl_ep"] = "deepep"
-    """Backend for the flex token dispatcher. Options: 'deepep', 'hybridep', or 'uccl_ep'."""
+    moe_flex_dispatcher_backend: Literal["deepep", "hybridep", "uccl_ep", "nccl_ep"] = "deepep"
+    """Backend for the flex token dispatcher. Options: 'deepep', 'hybridep', 'uccl_ep', or 'nccl_ep'."""
+
+    nccl_ep: NcclEpConfig = field(default_factory=NcclEpConfig)
 
     moe_hybridep_capacity_factor: float | None = None
     """HybridEP capacity mode (mirrors BackendConfig.dispatcher_capacity_factor): after one blocking
@@ -1073,18 +1093,23 @@ class MoEFlexTokenDispatcher:
     def __init__(
         self,
         num_local_experts: int,
-        local_expert_indices: List[int],
+        local_expert_indices: list[int],
         config: TokenDispatcherConfig,
         ep_group: torch.distributed.ProcessGroup,
-    ):
+        hidden_dim: int | None = None,
+        max_num_local_experts: int | None = None,
+    ) -> None:
         """
         Initialize the Flex token dispatcher.
 
         Args:
             num_local_experts (int): Number of local experts on the current device.
-            local_expert_indices (List[int]): Indices of local experts on the current device.
+            local_expert_indices (list[int]): Indices of local experts on the current device.
             config (TokenDispatcherConfig): Configuration for the transformer model.
             ep_group (torch.distributed.ProcessGroup): Process group for MoE operations.
+            hidden_dim: Dispatched token width; required for NCCL-EP initialization.
+            max_num_local_experts: Largest per-rank expert count over every MoE layer of this process. HybridEP
+                sizes its process-global buffer for it; ``None`` means this layer's ``num_local_experts``.
         """
         self.config = config
         self.shared_experts = None
@@ -1101,7 +1126,21 @@ class MoEFlexTokenDispatcher:
 
         backend = self.config.moe_flex_dispatcher_backend
 
-        if backend == "uccl_ep":
+        if backend == "nccl_ep":
+            if hidden_dim is None:
+                raise ValueError("NCCL-EP requires the dispatched hidden dimension at initialization")
+            if self.config.moe_expert_capacity_factor is not None or self.config.moe_router_expert_pad_multiple:
+                raise ValueError("NCCL-EP currently supports eager dropless dispatch without expert padding")
+            if self.config.moe_deepep_async_dispatch:
+                raise ValueError("NCCL-EP does not support dispatcher_async_dispatch")
+            self._comm_manager = NcclEpManager(
+                self.config.nccl_ep,
+                group=ep_group,
+                hidden_dim=hidden_dim,
+                num_experts=self.config.num_moe_experts,
+                top_k=self.config.moe_router_topk,
+            )
+        elif backend == "uccl_ep":
             if set_uccl_num_sms is not None:
                 set_uccl_num_sms(self.config.moe_deepep_num_sms)
             dispatch_fn = uccl_fused_dispatch
@@ -1171,6 +1210,7 @@ class MoEFlexTokenDispatcher:
                         moe_hybridep_capacity_factor=self.config.moe_hybridep_capacity_factor,
                         moe_hybridep_equal_token_counts=self.config.moe_hybridep_equal_token_counts,
                         moe_hybridep_recompute_cache=self.config.moe_hybridep_recompute_cache,
+                        max_num_local_experts=max_num_local_experts,
                     )
                 self._comm_manager = MoEFlexTokenDispatcher.shared_hybridep_manager
                 if (
@@ -1198,6 +1238,15 @@ class MoEFlexTokenDispatcher:
                         "Shared HybridEP dispatchers must use identical routing, fusion, kernel tuning, and sync-free "
                         "dispatch settings (and the same recompute-cache setting)"
                     )
+                shared_counts = (self._comm_manager.num_experts, self._comm_manager.num_local_experts)
+                layer_counts = (self.tp_size * self.config.num_moe_experts, self.num_local_experts)
+                if shared_counts != layer_counts:
+                    raise ValueError(
+                        f"A shared HybridEP dispatcher was built for {shared_counts[0]} experts "
+                        f"({shared_counts[1]} per rank) and cannot serve a layer with {layer_counts[0]} experts "
+                        f"({layer_counts[1]} per rank). Set dispatcher_share_token_dispatcher=False for models "
+                        "whose MoE layers differ in expert count."
+                    )
             else:
                 self._comm_manager = _HybridEPManager(
                     group=ep_group,
@@ -1216,6 +1265,7 @@ class MoEFlexTokenDispatcher:
                     moe_hybridep_capacity_factor=self.config.moe_hybridep_capacity_factor,
                     moe_hybridep_equal_token_counts=self.config.moe_hybridep_equal_token_counts,
                     moe_hybridep_recompute_cache=self.config.moe_hybridep_recompute_cache,
+                    max_num_local_experts=max_num_local_experts,
                 )
             self.hybridep_metadata_processor = _HybridEPMetadataProcessor(
                 num_experts=self.tp_size * self.config.num_moe_experts,
@@ -1224,7 +1274,7 @@ class MoEFlexTokenDispatcher:
             )
         else:
             raise ValueError(
-                f"Invalid backend: {backend}. Please set moe_flex_dispatcher_backend='deepep', 'hybridep', or 'uccl_ep'"
+                f"Invalid backend: {backend}. Please set moe_flex_dispatcher_backend='deepep', 'hybridep', 'uccl_ep', or 'nccl_ep'"
             )
 
     def get_pipeline_runtime_initializers(
