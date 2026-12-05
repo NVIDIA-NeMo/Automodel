@@ -36,6 +36,7 @@ from nemo_automodel.components.moe.megatron.moe_utils import (
     MoEAuxLossAutoScaler,
 )
 from nemo_automodel.components.moe.mok_experts import GroupedExpertsMoK
+from nemo_automodel.components.moe.quantized_experts import GroupedExpertsTENVFP4
 from nemo_automodel.components.moe.router_replay import RouterReplay, replay_selection
 
 
@@ -781,6 +782,53 @@ def _shared_expert_stream(device: torch.device) -> torch.cuda.Stream:
     return stream
 
 
+class _SharedExpertStreamFork(torch.autograd.Function):
+    """Identity on the shared-expert input that orders the side stream against the main stream in both passes.
+
+    Forward (main stream): the side stream waits for main before it reads ``x``. Backward (main stream): main
+    waits for everything the side stream has queued, not only for the kernel that produced ``grad_x``. The
+    shared experts' weight-gradient accumulation also runs on the side stream, and FSDP reduce-scatters and
+    reshards those parameters on the main stream's schedule after this point, so a per-edge event is not
+    enough.
+    """
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, side_stream: torch.cuda.Stream) -> torch.Tensor:
+        ctx.main_stream = torch.cuda.current_stream()
+        ctx.side_stream = side_stream
+        side_stream.wait_stream(ctx.main_stream)
+        x.record_stream(side_stream)
+        return x.view_as(x)
+
+    @staticmethod
+    def backward(ctx, grad_x: torch.Tensor) -> tuple[torch.Tensor, None]:
+        ctx.main_stream.wait_stream(ctx.side_stream)
+        grad_x.record_stream(ctx.main_stream)
+        return grad_x, None
+
+
+class _SharedExpertStreamJoin(torch.autograd.Function):
+    """Identity on the shared-expert output that joins the side stream back into the main stream in both passes.
+
+    Forward (main stream): main waits for the side stream before it reads ``z``. Backward (main stream): the side
+    stream waits for main before the shared-expert backward consumes ``grad_z``.
+    """
+
+    @staticmethod
+    def forward(ctx, z: torch.Tensor, side_stream: torch.cuda.Stream) -> torch.Tensor:
+        ctx.main_stream = torch.cuda.current_stream()
+        ctx.side_stream = side_stream
+        ctx.main_stream.wait_stream(side_stream)
+        z.record_stream(ctx.main_stream)
+        return z.view_as(z)
+
+    @staticmethod
+    def backward(ctx, grad_z: torch.Tensor) -> tuple[torch.Tensor, None]:
+        ctx.side_stream.wait_stream(ctx.main_stream)
+        grad_z.record_stream(ctx.side_stream)
+        return grad_z, None
+
+
 class MoE(nn.Module):
     """
     Mixture-of-Experts (MoE) module.
@@ -818,7 +866,7 @@ class MoE(nn.Module):
             if world_size % 4 != 0:
                 raise ValueError(f"dispatcher='mok' requires world size to be divisible by 4; got {world_size}")
             self.experts = GroupedExpertsMoK(config, backend)
-        elif backend.dispatcher in ("deepep", "hybridep", "uccl_ep") and get_world_size_safe() == 1:
+        elif backend.dispatcher in ("deepep", "hybridep", "uccl_ep", "nccl_ep") and get_world_size_safe() == 1:
             warnings.warn(
                 f"'{backend.dispatcher}' dispatcher is enabled in config, but world size is 1. "
                 "Expert parallelism requires multiple GPUs. Falling back to standard GroupedExperts.",
@@ -826,7 +874,7 @@ class MoE(nn.Module):
                 stacklevel=2,
             )
             self.experts = GroupedExperts(config, backend=backend)
-        elif backend.dispatcher in ("deepep", "hybridep", "uccl_ep"):
+        elif backend.dispatcher in ("deepep", "hybridep", "uccl_ep", "nccl_ep"):
             if backend.experts in ("gmm", "torch_mm", "torch_mm_mxfp8"):
                 self.experts = GroupedExpertsDeepEP(
                     config,
@@ -837,8 +885,11 @@ class MoE(nn.Module):
                     dispatcher_async_dispatch=backend.dispatcher_async_dispatch,
                 )
             else:
-                # All other expert backends use the TE grouped implementation.
-                self.experts = GroupedExpertsTE(
+                # All other expert backends use the TE grouped implementation; with
+                # te_nvfp4.resident_weights its weights are NVFP4 tensors.
+                resident = backend.te_nvfp4 is not None and backend.te_nvfp4.resident_weights
+                experts_cls = GroupedExpertsTENVFP4 if resident else GroupedExpertsTE
+                self.experts = experts_cls(
                     config,
                     backend=backend,
                     dispatcher_backend=backend.dispatcher,
@@ -849,6 +900,16 @@ class MoE(nn.Module):
         else:
             # Default to torch experts
             self.experts = GroupedExperts(config, backend=backend)
+
+        if (
+            backend.te_nvfp4 is not None
+            and backend.te_nvfp4.resident_weights
+            and not isinstance(self.experts, GroupedExpertsTENVFP4)
+        ):
+            raise ValueError(
+                "te_nvfp4.resident_weights needs Transformer Engine experts (backend.experts='te') with the deepep, "
+                f"hybridep or uccl_ep dispatcher on more than one rank; this setup builds {type(self.experts).__name__}."
+            )
 
         if config.n_shared_experts > 0:
             self.shared_experts = MLP(
@@ -954,7 +1015,7 @@ class MoE(nn.Module):
             # Routed experts on the main stream.
             y = self.experts(x_latent, token_mask, weights, indices)
             if shared_stream is not None:
-                self._join_shared_experts(z, shared_stream)
+                z = self._join_shared_experts(z, shared_stream)
 
         if self.fc2_latent_proj is not None:
             # ``self.experts`` is its own FSDP unit; an ``output_dtype`` in the FSDP
@@ -982,19 +1043,15 @@ class MoE(nn.Module):
         own ``forward`` (Kimi K3) reuse both helpers so the stream choreography lives in one place.
         """
         stream = _shared_expert_stream(x.device)
-        stream.wait_stream(torch.cuda.current_stream())
+        x_side = _SharedExpertStreamFork.apply(x, stream)
         with torch.cuda.stream(stream):
-            z = self._shared_expert_output(x)
-        # ``x`` was allocated on the current stream; keep its block alive for the side stream.
-        x.record_stream(stream)
+            z = self._shared_expert_output(x_side)
         return z, stream
 
     @staticmethod
-    def _join_shared_experts(z: torch.Tensor, stream: torch.cuda.Stream) -> None:
-        """Make the current stream wait for the side-stream shared-expert output ``z``."""
-        current = torch.cuda.current_stream()
-        current.wait_stream(stream)
-        z.record_stream(current)
+    def _join_shared_experts(z: torch.Tensor, stream: torch.cuda.Stream) -> torch.Tensor:
+        """Return the side-stream shared-expert output ``z`` joined into the current stream (both passes)."""
+        return _SharedExpertStreamJoin.apply(z, stream)
 
     def init_weights(self, buffer_device: torch.device, init_std: float = 0.02) -> None:
         init_weights_fn = partial(_init_weights, buffer_device=buffer_device, init_std=init_std)

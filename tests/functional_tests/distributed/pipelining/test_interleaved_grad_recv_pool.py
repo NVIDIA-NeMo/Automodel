@@ -13,11 +13,10 @@
 # limitations under the License.
 
 
-"""Actual NCCL interleaved schedule gradient/update parity with pooled receives."""
+"""NCCL interleaved schedule gradient/update parity with pooled or native JIT receives."""
 
 import datetime
-import os
-import socket
+from pathlib import Path
 
 import pytest
 import torch
@@ -28,12 +27,17 @@ from torch.distributed.pipelining import PipelineStage
 from torch.distributed.pipelining.schedules import ScheduleInterleaved1F1B
 from torch.utils.checkpoint import checkpoint
 
-from nemo_automodel.components.distributed.pipelining.recv_buffer_pool import install_interleaved_recv_pool
+from nemo_automodel.components.distributed.pipelining.recv_buffer_pool import (
+    _native_recv_buffers_are_just_in_time,
+    install_interleaved_recv_pool,
+)
 
-# The implementation keeps native buffers on the older prepare-infra API.
-# Remove this gate when interleaved pooling supports that allocation layout.
+_NATIVE_JIT_RECEIVES = _native_recv_buffers_are_just_in_time()
+
+# The older prepare-infra layout has no per-direction setup hooks for pooling.
 pytestmark = pytest.mark.skipif(
-    not all(hasattr(PipelineStage, name) for name in ("_setup_forward_recv_info", "_setup_backward_recv_info")),
+    not _NATIVE_JIT_RECEIVES
+    and not all(hasattr(PipelineStage, name) for name in ("_setup_forward_recv_info", "_setup_backward_recv_info")),
     reason="Interleaved pooling requires PyTorch per-direction stage setup",
 )
 
@@ -66,12 +70,6 @@ class _Block(nn.Module):
             Stage output with the same shape and dtype as x.
         """
         return checkpoint(self._core, x, use_reentrant=False) if self.activation_checkpointing else self._core(x)
-
-
-def _free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
 
 
 def _run_pipeline(
@@ -141,6 +139,9 @@ def _run_pipeline(
         observations.append(snapshot)
         for stage in stages:
             assert stage.chunks == num_microbatches
+            if _NATIVE_JIT_RECEIVES:
+                # JIT receives do not use a distinct descriptor for every microbatch.
+                continue
             if not stage.is_first:
                 distinct = len({id(info) for info in stage.args_recv_info.values()})
                 assert distinct < num_microbatches if pooled else distinct == num_microbatches
@@ -153,7 +154,7 @@ def _run_pipeline(
 def _worker(
     rank: int,
     world_size: int,
-    port: int,
+    init_file: str,
     virtual: int,
     dtype_name: str,
     activation_checkpointing: bool,
@@ -161,11 +162,15 @@ def _worker(
     pool_slack: int = 2,
     num_microbatches: int = 16,
 ) -> None:
-    os.environ["MASTER_ADDR"] = "127.0.0.1"
-    os.environ["MASTER_PORT"] = str(port)
     torch.cuda.set_device(rank)
     torch.set_num_threads(1)
-    dist.init_process_group("nccl", rank=rank, world_size=world_size, timeout=datetime.timedelta(seconds=180))
+    dist.init_process_group(
+        "nccl",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+        timeout=datetime.timedelta(seconds=180),
+    )
     try:
         dtype = torch.bfloat16 if dtype_name == "bfloat16" else torch.float32
         reference = _run_pipeline(
@@ -214,6 +219,7 @@ def test_interleaved_pooled_receives_preserve_every_gradient_and_update(
     activation_checkpointing: bool,
     pool_slack: int,
     num_microbatches: int,
+    tmp_path: Path,
 ) -> None:
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"{world_size} CUDA devices required")
@@ -221,7 +227,7 @@ def test_interleaved_pooled_receives_preserve_every_gradient_and_update(
         _worker,
         args=(
             world_size,
-            _free_port(),
+            str(tmp_path / "process-group"),
             virtual,
             dtype_name,
             activation_checkpointing,
@@ -234,10 +240,13 @@ def test_interleaved_pooled_receives_preserve_every_gradient_and_update(
     )
 
 
+@pytest.mark.skipif(_NATIVE_JIT_RECEIVES, reason="Unsafe aliasing requires the interleaved receive pool")
 @pytest.mark.skipif(torch.cuda.device_count() < 4, reason="Four CUDA devices required")
 @pytest.mark.timeout(240)
 @pytest.mark.parametrize("virtual,num_microbatches", [(4, 16), (2, 32), (2, 64)])
-def test_omitting_owned_forward_inputs_fails_the_checkpointed_parity_check(virtual: int, num_microbatches: int) -> None:
+def test_omitting_owned_forward_inputs_fails_the_checkpointed_parity_check(
+    virtual: int, num_microbatches: int, tmp_path: Path
+) -> None:
     # A version-counter error or numerical mismatch is evidence of the storage
     # defect; unrelated initialization/communication failures must not pass.
     with pytest.raises(
@@ -245,5 +254,8 @@ def test_omitting_owned_forward_inputs_fails_the_checkpointed_parity_check(virtu
         match="not equal|not close|modified by an inplace operation|backward through the graph a second time",
     ):
         mp.spawn(
-            _worker, args=(4, _free_port(), virtual, "bfloat16", True, True, 0, num_microbatches), nprocs=4, join=True
+            _worker,
+            args=(4, str(tmp_path / "process-group"), virtual, "bfloat16", True, True, 0, num_microbatches),
+            nprocs=4,
+            join=True,
         )

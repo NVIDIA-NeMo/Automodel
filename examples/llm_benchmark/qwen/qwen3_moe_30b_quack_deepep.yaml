@@ -21,7 +21,6 @@ seed: 1234
 
 benchmark:
   warmup_steps: 10
-  peak_tflops: 989
   nsys_start: -1
   nsys_end: -1
   nsys_ranks: []
@@ -103,6 +102,7 @@ optimizer:
   weight_decay: 0
 
 ci:
+  nemo_ci_schedule: skipped
   cluster_tag: h100
   recipe_owner: akoumpa
   # Cold-cache QuACK autotuning can take about 48 minutes on B200 during iteration 0.

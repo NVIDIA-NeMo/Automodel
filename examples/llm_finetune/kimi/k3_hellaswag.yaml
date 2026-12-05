@@ -20,8 +20,8 @@
 recipe: TrainFinetuneRecipeForNextTokenPrediction
 
 step_scheduler:
-  global_batch_size: 256
-  local_batch_size: 8
+  global_batch_size: 4096  #PR4637: 256
+  local_batch_size: 128  #PR4637: 8
   ckpt_every_steps: 100
   val_every_steps: 100
   max_steps: 100
@@ -48,13 +48,18 @@ model:
   use_sdpa_patching: false
   backend:
     _target_: nemo_automodel.components.models.common.BackendConfig
-    attn: eager
+    attn: fa4  # FA4 MLA (#4023) as in the 1K benchmark; packed rows take its document-causal path
     linear: torch
     rms_norm: torch_fp32
-    experts: torch_mm
-    dispatcher: torch
+    experts: te  #PR4637: torch_mm
+    dispatcher: hybridep  #PR4637: torch
+    dispatcher_num_sms: 32
     rope_fusion: false
-    fake_balanced_gate: false
+    fake_balanced_gate: false  # benchmark only — see header
+    fake_gate_noise: 0.0
+    compile_situ: true
+    compile_norm: true
+    benchmark_static_routing: false  # requires fake_balanced_gate, noise 0.0
     enable_hf_state_dict_adapter: true
     enable_fsdp_optimizations: true
 
@@ -73,9 +78,10 @@ distributed:
   ep_size: 32
   sequence_parallel: false
   activation_checkpointing: true
+  enable_fsdp2_prefetch: true
   pipeline:
     pp_schedule: 1f1b
-    pp_microbatch_size: 1
+    pp_microbatch_size: 2  #PR4637: 1
     scale_grads_in_schedule: false
     patch_inner_model: false
     patch_causal_lm_model: false
@@ -84,21 +90,21 @@ distributed:
     wrap_outer_model: false
 
 loss_fn:
-  _target_: nemo_automodel.components.loss.masked_ce.MaskedCrossEntropy
+  _target_: nemo_automodel.components.loss.linear_ce.FusedLinearCrossEntropy  #PR4637: nemo_automodel.components.loss.masked_ce.MaskedCrossEntropy
 
 dataset:
-  _target_: nemo_automodel.components.datasets.llm.hellaswag.HellaSwag
-  path_or_dataset: Rowan/hellaswag
+  _target_: nemo_automodel.components.datasets.llm.squad.make_squad_dataset  #PR4637: nemo_automodel.components.datasets.llm.hellaswag.HellaSwag
+  dataset_name: rajpurkar/squad  #PR4637: path_or_dataset: Rowan/hellaswag
   split: train
   limit_dataset_samples: 25600
-  pad_to_max_length: false
+  padding: false  #PR4637: pad_to_max_length: false
   tokenizer:
     _target_: nemo_automodel.NeMoAutoTokenizer.from_pretrained
     pretrained_model_name_or_path: moonshotai/Kimi-K3
     trust_remote_code: false
 
 packed_sequence:
-  packed_sequence_size: 0
+  packed_sequence_size: 1024  #PR4637: 0
 
 dataloader:
   _target_: torchdata.stateful_dataloader.StatefulDataLoader
@@ -106,11 +112,14 @@ dataloader:
   shuffle: true
 
 validation_dataset:
-  _target_: nemo_automodel.components.datasets.llm.hellaswag.HellaSwag
-  path_or_dataset: Rowan/hellaswag
+  _target_: nemo_automodel.components.datasets.llm.squad.make_squad_dataset  #PR4637: nemo_automodel.components.datasets.llm.hellaswag.HellaSwag
+  dataset_name: rajpurkar/squad  #PR4637: path_or_dataset: Rowan/hellaswag
   split: validation
-  limit_dataset_samples: 256
-  pad_to_max_length: false
+  # One full validation batch for each of the 32 data-parallel ranks
+  # (32 x local_batch_size 128). PP drops incomplete batches, so fewer
+  # samples skip validation on every rank.
+  limit_dataset_samples: 4096
+  padding: false  #PR4637: pad_to_max_length: false
   tokenizer:
     _target_: nemo_automodel.NeMoAutoTokenizer.from_pretrained
     pretrained_model_name_or_path: moonshotai/Kimi-K3
@@ -118,8 +127,9 @@ validation_dataset:
 
 validation_dataloader:
   _target_: torchdata.stateful_dataloader.StatefulDataLoader
+  # Validation reuses the training PP schedule (64 microbatches of 2 rows), so
+  # batch_size is left unset and defaults to local_batch_size.
   collate_fn: nemo_automodel.components.datasets.utils.default_collater
-  batch_size: 8
 
 optimizer:
   _target_: torch.optim.AdamW
@@ -139,9 +149,21 @@ clip_grad_norm:
 
 prewarm:
   comm_groups: true
+  fla_gdn_autotune: true
+  cublas_backward: true
 
 ci:
+  nemo_ci_schedule: release
   recipe_owner: huiyingl
   nodes: 64
   cluster_tag: gb200
-  time: "01:30:00"
+  time: "02:00:00"  #PR4637: "01:30:00"
+  nproc_per_node: 4
+  perf_testing:
+    fake_balanced_gate: true
+    schedule: weekly
+    warmup_steps: 3
+  env_vars:
+    # Keep each EP32 group within one NVLink block: 8 nodes x 4 GPUs.
+    SBATCH_SEGMENT_SIZE: "8"
+    PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"

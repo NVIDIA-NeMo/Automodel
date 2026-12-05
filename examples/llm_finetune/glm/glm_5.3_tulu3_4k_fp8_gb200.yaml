@@ -129,6 +129,7 @@ wandb:
   resume: never
 
 ci:
+  nemo_ci_schedule: release
   cluster_tag: gb200
   # pp4 with ep64 requires 256 ranks (64 GB200 nodes x 4 GPUs).
   recipe_owner: huiyingl
@@ -136,6 +137,8 @@ ci:
   time: "02:00:00"
   max_steps: 100
   env_vars:
+    # Keep each EP64 pipeline stage (16 nodes x 4 GPUs) inside one NVLink domain.
+    SBATCH_SEGMENT_SIZE: "16"
     PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
     # GLM-5.3 is new and may not be present in the shared NeMo-CI Hugging Face cache yet.
     HF_HUB_OFFLINE: "0"

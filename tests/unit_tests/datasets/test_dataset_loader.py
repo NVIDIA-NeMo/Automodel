@@ -14,9 +14,12 @@
 
 import inspect
 from dataclasses import dataclass, fields
+from pathlib import Path
 
 import pytest
 import torch
+from datasets import Dataset as HFDataset
+from torch.utils.data import Dataset as TorchDataset
 from torch.utils.data import IterableDataset
 
 from nemo_automodel.components.config.loader import ConfigNode
@@ -354,6 +357,42 @@ def test_dataloader_build_preserves_deprecated_attention_keyword(monkeypatch):
     assert loader.collate_fn.keywords["packing"].packed_mask_type == "flash_varlen"
 
 
+class _TokenizedRows(TorchDataset):
+    """Map-style tokenized samples, so packing may tokenize them in worker processes."""
+
+    def __len__(self) -> int:
+        return 3
+
+    def __getitem__(self, idx: int) -> dict:
+        if idx >= 3:
+            raise IndexError(idx)
+        return {"input_ids": [idx + 1], "labels": [idx + 1]}
+
+
+@pytest.mark.parametrize(
+    ("num_proc", "local_gpus", "expected"),
+    [(None, 4, 8), (None, 0, 1), (3, 8, 3), (1, 8, 1)],
+    ids=["unset-gpus", "unset-no-gpus", "explicit", "explicit-serial"],
+)
+def test_unset_num_proc_tokenizes_with_two_processes_per_local_gpu(monkeypatch, num_proc, local_gpus, expected):
+    used = []
+
+    def fake_neat_pack_dataset(dataset, **kwargs):
+        used.append(kwargs["num_proc"])
+        return HFDataset.from_dict(
+            {"input_ids": [[1]], "labels": [[1]], "attention_mask": [[1]], "position_ids": [[0]]}
+        )
+
+    monkeypatch.setattr("nemo_automodel.components.datasets.llm.neat_packing.neat_pack_dataset", fake_neat_pack_dataset)
+    packing = NeatPackingConfig(packed_sequence_size=8, num_proc=num_proc)
+    config = DataloaderConfig(dataset_config=StaticDatasetConfig(_TokenizedRows()), packing=packing, shuffle=False)
+
+    config.build(dp_rank=0, dp_world_size=1, local_gpus=local_gpus)
+
+    assert used == [expected]
+    assert packing.num_proc == num_proc  # the declarative config is not rewritten
+
+
 def test_megatron_loader_preserves_schedule_and_sampler_config():
     config = RecipeConfig(
         ConfigNode(
@@ -437,6 +476,7 @@ def test_rank_ordering_context_wraps_only_dataset_construction():
 
     class RecordingPackingConfig:
         prepacked = False
+        num_proc = 1
 
         def build(self, dataset, **_):
             events.append("packing")
@@ -791,3 +831,37 @@ def test_recipe_rejects_a_loader_target_that_is_not_a_config_subclass():
     )
     with pytest.raises(ValueError, match="DataloaderConfig subclass"):
         RecipeConfig(raw).dataloader
+
+
+_SYNTHETIC_PRETRAIN_CONFIGS = sorted(
+    path
+    for path in (Path(__file__).resolve().parents[3] / "examples/llm_pretrain").rglob("*.yaml")
+    if "# Synthetic pretraining counterpart of" in path.read_text()
+)
+
+
+@pytest.mark.parametrize("config_path", _SYNTHETIC_PRETRAIN_CONFIGS, ids=lambda path: path.stem)
+def test_synthetic_pretraining_uses_recipe_batch_size(config_path: Path) -> None:
+    """Real migrated loaders honor local batch overrides without an extra axis."""
+    import yaml
+
+    raw = yaml.safe_load(config_path.read_text())
+    # Keep model vocabulary/exclusions, but make the CPU smoke workload tiny.
+    raw["dataset"]["seq_len"] = 16
+    raw["step_scheduler"]["local_batch_size"] = 3
+    raw["dataloader"].update(num_workers=0, pin_memory=False)
+    data_config = {key: raw[key] for key in ("dataset", "dataloader", "step_scheduler")}
+    config = RecipeConfig(ConfigNode(data_config)).dataloader
+    batch = next(iter(config.build(tokenizer=None, dp_rank=0, dp_world_size=1)))
+    assert batch["input_ids"].shape == (3, 16)
+    assert batch["labels"].shape == (3, 16)
+    torch.testing.assert_close(batch["labels"][:, :-1], batch["input_ids"][:, 1:])
+    assert batch["labels"][:, -1].eq(-100).all()
+    # An omitted empty mask and an all-false mask both describe unpadded data.
+    padding_mask = batch.get("padding_mask")
+    assert padding_mask is None or not padding_mask.any()
+    assert "position_ids" not in batch
+    assert batch["input_ids"].min() >= 0
+    assert batch["input_ids"].max() < raw["dataset"]["vocab_size"]
+    for token_id in raw["dataset"]["exclude_token_ids"]:
+        assert batch["input_ids"].ne(token_id).all()
