@@ -386,16 +386,16 @@ def expert_load_heatmap(layer_loads: Mapping[str, ExpertLoadRecord]) -> np.ndarr
     font = ImageFont.load_default()
     measure = ImageDraw.Draw(Image.new("RGB", (1, 1)))
 
-    def bounds(label: str) -> tuple[int, int, int, int]:
+    def bounds(label: str) -> tuple[float, float, float, float]:
         return measure.textbbox((0, 0), label, font=font)
 
     legend_labels = ("8x", "1x", "1/8x", "none")
-    margin_left = max(bounds(label)[2] for label in labels) + 8
+    margin_left = math.ceil(max(bounds(label)[2] for label in labels)) + 8
     margin_top = 18
     grid_width, grid_height = cells.shape[1], cells.shape[0]
     legend_x = margin_left + grid_width + 12
     text_x = legend_x + 12 + 6
-    width = text_x + max(bounds(label)[2] for label in legend_labels) + 6
+    width = text_x + math.ceil(max(bounds(label)[2] for label in legend_labels)) + 6
     swatch_y = margin_top + _HEATMAP_LEGEND_HEIGHT + 8
     height = max(margin_top + grid_height, swatch_y + cell_height) + 6
 
