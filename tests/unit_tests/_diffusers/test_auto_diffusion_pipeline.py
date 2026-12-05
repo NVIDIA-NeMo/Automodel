@@ -1429,6 +1429,45 @@ def test_from_pretrained_transformer_subfolder_loads_that_folder(tmp_path):
     assert all(torch.all(param == 2.0) for param in pipe.transformer.parameters())
 
 
+def test_from_pretrained_transformer_subfolder_applies_variant(tmp_path):
+    # variant (like use_safetensors and low_cpu_mem_usage) must reach the subfolder transformer as it
+    # reaches every other component; the standard transformer_full/ weights hold 2.0, the fp16 variant 3.0.
+    # diffusers refuses a variant that no folder model_index.json names has, so transformer/ gets one (4.0).
+    from nemo_automodel._diffusers.auto_diffusion_pipeline import NeMoAutoDiffusionPipeline
+
+    _write_two_transformer_checkpoint(tmp_path, "LTX2VideoTransformer3DModel", _tiny_ltx2_transformer, "LTX2Pipeline")
+    for subfolder, marker in (("transformer_full", 3.0), ("transformer", 4.0)):
+        variant = _tiny_ltx2_transformer()
+        with torch.no_grad():
+            for param in variant.parameters():
+                param.fill_(marker)
+        variant.save_pretrained(tmp_path / subfolder, variant="fp16")
+    unused = dict.fromkeys(("vae", "audio_vae", "text_encoder", "tokenizer", "connectors", "vocoder"))
+
+    pipe = NeMoAutoDiffusionPipeline.from_pretrained(
+        str(tmp_path),
+        torch_dtype=torch.float32,
+        move_to_device=False,
+        transformer_subfolder="transformer_full",
+        variant="fp16",
+        low_cpu_mem_usage=True,
+        **unused,
+    )
+
+    assert all(torch.all(param == 3.0) for param in pipe.transformer.parameters())
+
+
+def test_from_pretrained_transformer_subfolder_rejects_per_component_options(tmp_path):
+    from nemo_automodel._diffusers.auto_diffusion_pipeline import NeMoAutoDiffusionPipeline
+
+    (tmp_path / "model_index.json").write_text('{"_class_name": "LTX2Pipeline"}')
+
+    with pytest.raises(ValueError, match=r"does not support the loading options \['device_map'\]"):
+        NeMoAutoDiffusionPipeline.from_pretrained(
+            str(tmp_path), move_to_device=False, transformer_subfolder="transformer_full", device_map="cpu"
+        )
+
+
 def test_from_pretrained_transformer_subfolder_rejects_pipeline_that_drops_it(tmp_path):
     # WanPipeline declares `transformer` optional, so diffusers loads transformer/ and drops the one passed in.
     from nemo_automodel._diffusers.auto_diffusion_pipeline import NeMoAutoDiffusionPipeline

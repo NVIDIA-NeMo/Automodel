@@ -218,6 +218,12 @@ def _load_modular_transformer(
 
 
 _HUB_SNAPSHOT_KWARGS = ("revision", "cache_dir", "local_files_only", "token", "force_download")
+# Loading options DiffusionPipeline.from_pretrained passes unchanged to each model it loads; a
+# transformer loaded from transformer_subfolder receives them too.
+_MODEL_LOAD_KWARGS = ("variant", "use_safetensors", "low_cpu_mem_usage")
+# Loading options DiffusionPipeline.from_pretrained resolves per component; not supported with
+# transformer_subfolder, rather than silently not applied to its transformer.
+_PER_COMPONENT_LOAD_KWARGS = ("device_map", "max_memory", "offload_folder", "offload_state_dict", "quantization_config")
 
 
 def _load_modular_pipeline(
@@ -834,6 +840,9 @@ class NeMoAutoDiffusionPipeline:
                 ``model_index.json`` checkpoint whose pipeline takes ``transformer`` as a required
                 argument, such as ``LTX2Pipeline``. Pipelines that declare it optional, such as
                 ``WanPipeline``, raise ``ValueError``: diffusers would load the default folder instead.
+                ``variant``, ``use_safetensors`` and ``low_cpu_mem_usage`` apply to it as to every
+                other component; ``device_map``, ``max_memory``, ``offload_folder``,
+                ``offload_state_dict`` and ``quantization_config`` raise ``ValueError``.
             transformer_engine_linear: Whether to replace torch.nn.Linear modules in the transformer with TE Linear.
             transformer_engine_fp8_safe_only: Whether to skip TE Linear conversion for known FP8-incompatible modules.
             transformer_engine_fp8_exclude: Name fragments of Linear modules to keep in high precision when FP8 is enabled.
@@ -870,6 +879,9 @@ class NeMoAutoDiffusionPipeline:
                 f"transformer_subfolder={transformer_subfolder!r} requires a checkpoint with a "
                 f"model_index.json, and {model_dir} has none."
             )
+        unsupported = sorted(k for k in _PER_COMPONENT_LOAD_KWARGS if kwargs.get(k) is not None)
+        if transformer_subfolder is not None and unsupported:
+            raise ValueError(f"transformer_subfolder does not support the loading options {unsupported}.")
 
         transformer_dir = _transformer_dir(model_dir, transformer_subfolder or "transformer")
         if _has_custom_model(transformer_dir):
@@ -940,8 +952,9 @@ class NeMoAutoDiffusionPipeline:
             if transformer_subfolder is not None:
                 transformer_cls = _index_transformer_class(model_index_path)
                 logger.info("[INFO] Loading %s from subfolder %s", transformer_cls, transformer_subfolder)
+                model_load_kwargs = {k: kwargs[k] for k in _MODEL_LOAD_KWARGS if k in kwargs}
                 replaced_components["transformer"] = transformer_cls.from_pretrained(
-                    model_dir, subfolder=transformer_subfolder, torch_dtype=torch_dtype
+                    model_dir, subfolder=transformer_subfolder, torch_dtype=torch_dtype, **model_load_kwargs
                 )
             # Use DiffusionPipeline.from_pretrained for auto-detection
             pipe = DiffusionPipeline.from_pretrained(
