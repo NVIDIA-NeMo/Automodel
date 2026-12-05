@@ -143,11 +143,18 @@ class TEParallelCrossEntropy:
         Args:
             logits: Input logits. Shape: [B, T, V]
             labels: Target labels. Shape: [B, T]
-            mask: Mask to apply to the loss. Shape: [B, T]
+            mask: Mask to apply to the loss. Shape: [B, T]. ``labels`` is not
+                modified in place -- for a DTensor this matters doubly, since the
+                local shard returned by ``to_local()`` aliases its storage.
             num_label_tokens (int): The number of non-padding tokens.
 
         Returns:
             Computed loss tensor
+
+        Note:
+            Per-token upstream gradients are supported for unreduced losses.
+            This class does not accept ``loss_weights``, so
+            ``_supports_loss_weights`` still rejects it for sample-weighted recipes.
         """
         if not HAVE_TE_PARALLEL_CE:
             raise ImportError(MISSING_TE_PARALLEL_CE_MSG)
@@ -171,7 +178,7 @@ class TEParallelCrossEntropy:
             with torch.no_grad():
                 if mask.device != labels.device:
                     mask = mask.to(labels.device)
-                labels.masked_fill_(mask == 0, self.ignore_index)
+                labels = labels.masked_fill(mask == 0, self.ignore_index)
                 del mask
 
         reduce_loss = self.reduction == "mean"
@@ -185,7 +192,7 @@ class TEParallelCrossEntropy:
         elif self.reduction == "sum":
             loss = te_loss.sum()
             if num_label_tokens is not None:
-                loss = loss / num_label_tokens
+                loss = loss * 0.0 if num_label_tokens == 0 else loss / num_label_tokens
             return loss
         else:
             raise ValueError(f"Invalid reduction: {self.reduction}. Must be one of 'none', 'mean', 'sum'")

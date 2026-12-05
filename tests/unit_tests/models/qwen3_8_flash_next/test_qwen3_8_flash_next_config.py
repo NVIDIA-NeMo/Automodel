@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 from transformers import AutoConfig
@@ -207,7 +208,7 @@ def test_text_config_derives_hybrid_and_ple_metadata() -> None:
         ngram_size=3,
     )
 
-    assert config.layer_types is None
+    assert config.layer_types == ["linear_attention", "linear_attention", "linear_attention", "full_attention"] * 2
     assert config.layers_block_type == [
         "linear_attention",
         "linear_attention",
@@ -224,6 +225,45 @@ def test_text_config_derives_hybrid_and_ple_metadata() -> None:
     assert config.short_conv_state_shape == (256, 9)
     assert config.ngram_context_len == 2
     assert config.hc_mult == 4
+
+
+@pytest.mark.parametrize(
+    ("num_layers", "interval", "expected"),
+    [
+        (3, 1, ["full_attention", "full_attention", "full_attention"]),
+        (5, 2, ["linear_attention", "full_attention", "linear_attention", "full_attention", "linear_attention"]),
+        (2, 4, ["linear_attention", "linear_attention"]),
+    ],
+)
+def test_text_config_materializes_implicit_layer_types(num_layers: int, interval: int, expected: list[str]) -> None:
+    config = Qwen3_8_FlashNextTextConfig(num_hidden_layers=num_layers, full_attention_interval=interval)
+
+    assert config.layer_types == expected
+
+
+def test_explicit_layer_types_override_interval_without_aliasing() -> None:
+    layer_types = ["full_attention", "linear_attention"]
+    config = Qwen3_8_FlashNextTextConfig(num_hidden_layers=2, full_attention_interval=1, layer_types=layer_types)
+
+    assert config.layer_types == ["full_attention", "linear_attention"]
+    assert config.layers_block_type == ["attention", "linear_attention"]
+    assert config.layer_types is not layer_types
+
+
+@pytest.mark.parametrize("include_null", [False, True])
+def test_checkpoint_without_layer_types_resolves_and_round_trips(tmp_path: Path, include_null: bool) -> None:
+    text_config = {"num_hidden_layers": 4, "full_attention_interval": 4}
+    if include_null:
+        text_config["layer_types"] = None
+    payload = {"model_type": "qwen3_8_flash_next", "text_config": text_config}
+    (tmp_path / "config.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    config = AutoConfig.from_pretrained(tmp_path, trust_remote_code=False)
+    expected = ["linear_attention", "linear_attention", "linear_attention", "full_attention"]
+    assert config.text_config.layer_types == expected
+    config.save_pretrained(tmp_path)
+    restored = AutoConfig.from_pretrained(tmp_path, trust_remote_code=False)
+    assert restored.text_config.layer_types == expected
 
 
 def test_sglang_compatible_defaults_do_not_enable_ple() -> None:
@@ -287,6 +327,41 @@ def test_invalid_hyperconnection_count_is_rejected() -> None:
         Qwen3_8_FlashNextTextConfig(hc_count=1)
 
 
+@pytest.mark.parametrize(
+    ("rope_update", "message"),
+    [
+        ({"mrope_interleaved": False}, "mrope_interleaved"),
+        ({"mrope_section": [2, 1, 1, 0]}, "mrope_section"),
+        ({"mrope_section": [8, 8, 8]}, "mrope_section"),
+    ],
+)
+def test_unsupported_mrope_layout_is_rejected(rope_update: dict[str, bool | list[int]], message: str) -> None:
+    rope_parameters = {**_CHECKPOINT_CONFIG["text_config"]["rope_parameters"], **rope_update}
+    with pytest.raises(ValueError, match=message):
+        Qwen3_8_FlashNextTextConfig(head_dim=256, rope_parameters=rope_parameters)
+
+
+def test_released_mrope_layout_and_absent_keys_are_accepted() -> None:
+    released = Qwen3_8_FlashNextTextConfig(
+        head_dim=256, rope_parameters=_CHECKPOINT_CONFIG["text_config"]["rope_parameters"]
+    )
+    assert released.rope_parameters["mrope_section"] == [11, 11, 10]
+    assert "mrope_section" not in Qwen3_8_FlashNextTextConfig(rope_parameters={"rope_theta": 10000.0}).rope_parameters
+    Qwen3_8_FlashNextTextConfig()
+
+
+def test_mrope_section_is_checked_against_the_factor_in_rope_parameters() -> None:
+    # The rotary reads partial_rotary_factor from rope_parameters, not from the constructor argument.
+    rope_parameters = _CHECKPOINT_CONFIG["text_config"]["rope_parameters"]
+    Qwen3_8_FlashNextTextConfig(head_dim=256, partial_rotary_factor=0.5, rope_parameters=rope_parameters)
+    with pytest.raises(ValueError, match="mrope_section"):
+        Qwen3_8_FlashNextTextConfig(
+            head_dim=256,
+            partial_rotary_factor=0.5,
+            rope_parameters={**rope_parameters, "mrope_section": [22, 21, 21]},
+        )
+
+
 def test_qsa_attention_has_no_public_query_chunk_or_rematerialization_config() -> None:
     serialized = Qwen3_8_FlashNextTextConfig().to_dict()
 
@@ -294,29 +369,36 @@ def test_qsa_attention_has_no_public_query_chunk_or_rematerialization_config() -
     assert "qsa_attention_activation_recompute" not in serialized
 
 
-def test_legacy_qwen4_exp_checkpoint_config_resolves_via_autoconfig(tmp_path) -> None:
-    """Immutable pre-rename checkpoint dumps must resolve to the renamed classes."""
-    import json
-
-    from transformers import AutoConfig
-
-    from nemo_automodel._transformers.registry import MODEL_ARCH_MAPPING
-    from nemo_automodel.components.models.qwen3_8_flash_next.config import Qwen3_8_FlashNextLegacyConfig
+@pytest.mark.parametrize(
+    ("model_type", "architecture", "config_cls_name"),
+    [
+        # Immutable pre-rename checkpoint dumps.
+        ("qwen4_exp", "Qwen4ExpForConditionalGeneration", "Qwen3_8_FlashNextLegacyConfig"),
+        # Qwen4 MoE checkpoints (Qwen4-35B-A3B).
+        ("qwen4_moe", "Qwen4MoeForConditionalGeneration", "Qwen4MoeConfig"),
+    ],
+)
+def test_aliased_checkpoint_config_resolves_via_autoconfig(tmp_path, model_type, architecture, config_cls_name) -> None:
+    """Checkpoints stored under other identifiers must resolve to the Qwen3.8-Flash-Next classes."""
+    from nemo_automodel.components.models.qwen3_8_flash_next import config as config_module
 
     checkpoint_config = {
-        "model_type": "qwen4_exp",
-        "architectures": ["Qwen4ExpForConditionalGeneration"],
-        "text_config": {"model_type": "qwen4_exp_text", "hidden_size": 8},
+        "model_type": model_type,
+        "architectures": [architecture],
+        "text_config": {"model_type": f"{model_type}_text", "hidden_size": 8},
+        "vision_config": {"model_type": f"{model_type}_vision", "out_hidden_size": 8},
     }
     (tmp_path / "config.json").write_text(json.dumps(checkpoint_config))
 
-    from nemo_automodel.components.models.qwen3_8_flash_next.config import Qwen3_8_FlashNextTextConfig
-
     resolved = AutoConfig.from_pretrained(tmp_path)
-    assert isinstance(resolved, Qwen3_8_FlashNextLegacyConfig)
+    assert type(resolved) is getattr(config_module, config_cls_name)
     assert isinstance(resolved.text_config, Qwen3_8_FlashNextTextConfig)
     assert resolved.text_config.hidden_size == 8
-    assert resolved.model_type == "qwen4_exp"
-    assert resolved.architectures == ["Qwen4ExpForConditionalGeneration"]
-    module_path, class_name = MODEL_ARCH_MAPPING["Qwen4ExpForConditionalGeneration"]
-    assert class_name == "Qwen3_8_FlashNextForConditionalGeneration"
+    assert isinstance(resolved.vision_config, Qwen3_8_FlashNextVisionConfig)
+    assert resolved.vision_config.out_hidden_size == 8
+    assert resolved.model_type == model_type
+    assert resolved.architectures == [architecture]
+    assert MODEL_ARCH_MAPPING[architecture] == (
+        "nemo_automodel.components.models.qwen3_8_flash_next.model",
+        "Qwen3_8_FlashNextForConditionalGeneration",
+    )

@@ -21,7 +21,6 @@ seed: 1234
 
 benchmark:
   warmup_steps: 10
-  peak_tflops: 989
   nsys_start: -1
   nsys_end: -1
   nsys_ranks: []
@@ -61,7 +60,7 @@ dist_env:
 model:
   _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_config
   config:
-    _target_: transformers.AutoConfig.from_pretrained
+    _target_: nemo_automodel.NeMoAutoConfig.from_pretrained
     pretrained_model_name_or_path: Qwen/Qwen3-30B-A3B
   trust_remote_code: true
   backend:
@@ -70,7 +69,7 @@ model:
     linear: quack
     rms_norm: quack
     rope_fusion: false
-    experts: gmm
+    experts: torch_mm
     dispatcher: deepep
     fake_balanced_gate: true
     enable_hf_state_dict_adapter: true
@@ -103,7 +102,10 @@ optimizer:
   weight_decay: 0
 
 ci:
+  nemo_ci_schedule: skipped
+  cluster_tag: h100
   recipe_owner: akoumpa
-  # CuTe kernels compile on first use before the configured warmup iterations.
-  time: "01:00:00"
+  # Cold-cache QuACK autotuning can take about 48 minutes on B200 during iteration 0.
+  # Allow time for tuning, the remaining benchmark steps, and job setup.
+  time: "01:30:00"
   nodes: 1

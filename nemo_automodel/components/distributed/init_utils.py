@@ -16,10 +16,15 @@ import atexit
 import datetime
 import os
 import signal
+import tempfile
 from dataclasses import dataclass
 
 import torch
 import torch.distributed
+
+# Selects torch's NCCL process-group implementation: "0" is the legacy ProcessGroupNCCL,
+# anything else (or unset) is the nccl2 rewrite that became the default in torch 2.15.
+_NCCL2_ENV_VAR = "TORCH_DIST_USE_NCCL2"
 
 
 def get_rank_safe() -> int:
@@ -88,9 +93,11 @@ class DistInfo:
 
 
 def initialize_distributed(
-    backend,
-    timeout_minutes=1,
-):
+    backend: str,
+    timeout_minutes: int = 1,
+    *,
+    legacy_nccl: bool = False,
+) -> DistInfo:
     """Initialize the torch.distributed environment and core model parallel infrastructure.
 
     This function sets the device based on the local rank, configures the process group,
@@ -100,12 +107,15 @@ def initialize_distributed(
     Args:
         backend (str): The backend to use for torch.distributed (e.g., 'nccl').
         timeout_minutes (int, optional): Timeout (in minutes) for distributed initialization. Defaults to 1.
+        legacy_nccl (bool, optional): Make ``backend="nccl"`` resolve to torch's legacy
+            ``ProcessGroupNCCL`` instead of the ``nccl2`` rewrite that torch 2.15 uses by
+            default. An explicit ``TORCH_DIST_USE_NCCL2`` in the environment takes precedence.
 
     Returns:
         DistInfo: An instance containing the distributed environment configuration.
     """
     device_count = torch.cuda.device_count()
-    device = None
+    device: torch.device
     if torch.distributed.is_initialized():
         if get_rank_safe() == 0:
             print(
@@ -113,33 +123,52 @@ def initialize_distributed(
                 flush=True,
             )
         if device_count > 0:
-            device = torch.cuda.current_device()
+            device = torch.device("cuda", torch.cuda.current_device())
+        else:
+            device = torch.device("cpu")
     else:
         if get_rank_safe() == 0:
             print("> initializing torch distributed with {} workers.".format(get_world_size_safe()), flush=True)
 
-        # Call the init process
-        init_pg_kwargs = {
-            "backend": backend,
-            "world_size": get_world_size_safe(),
-            "rank": get_rank_safe(),
-            "timeout": datetime.timedelta(minutes=timeout_minutes),
-        }
+        if legacy_nccl and _NCCL2_ENV_VAR not in os.environ:
+            # torch reads this variable when the "nccl" backend is first requested, which is
+            # the init_process_group call below, so setting it here is early enough.
+            os.environ[_NCCL2_ENV_VAR] = "0"
+            if get_rank_safe() == 0:
+                print(f"> selecting the legacy NCCL backend ({_NCCL2_ENV_VAR}=0).", flush=True)
 
-        # Manually set the device ids.
-        device = None
+        world_size = get_world_size_safe()
+        rank = get_rank_safe()
+        timeout = datetime.timedelta(minutes=timeout_minutes)
+        store: torch.distributed.Store | None = None
+
         if device_count > 0:
-            rank = get_local_rank_preinit()
-            device = torch.device("cuda", rank)
+            local_rank = get_local_rank_preinit()
+            device = torch.device("cuda", local_rank)
             torch.cuda.set_device(device)
+        else:
+            device = torch.device("cpu")
 
-        if get_world_size_safe() == 1:
-            init_pg_kwargs["world_size"] = 1
-            init_pg_kwargs["rank"] = 0
-            init_pg_kwargs["backend"] = "gloo"
-            init_pg_kwargs["store"] = torch.distributed.HashStore()
+        if world_size == 1:
+            world_size = 1
+            rank = 0
+            backend = "gloo"
+            if hasattr(torch.distributed, "HashStore"):
+                store = torch.distributed.HashStore()
+            else:
+                # Windows builds omit HashStore. Retain the directory until after
+                # process-group teardown; atexit runs callbacks in reverse order.
+                store_dir = tempfile.TemporaryDirectory(prefix="automodel-store-")
+                atexit.register(store_dir.cleanup)
+                store = torch.distributed.FileStore(os.path.join(store_dir.name, "store"), 1)
 
-        torch.distributed.init_process_group(**init_pg_kwargs)
+        torch.distributed.init_process_group(
+            backend=backend,
+            world_size=world_size,
+            rank=rank,
+            timeout=timeout,
+            store=store,
+        )
         atexit.register(destroy_global_state)
         # Skip barrier in single process case (e.g., torchrun --nproc-per-node=1)
         if get_world_size_safe() > 1:
@@ -150,7 +179,7 @@ def initialize_distributed(
     return DistInfo(backend, rank, world_size, device, rank == 0)
 
 
-def destroy_global_state():
+def destroy_global_state() -> None:
     """Destroy the torch.distributed process group during cleanup.
 
     This function is registered to execute at exit to ensure the process group is properly destroyed.

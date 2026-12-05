@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import itertools
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -26,6 +27,11 @@ from torch.distributed.tensor import DTensor, Shard
 
 from nemo_automodel.components.distributed.config import DDPConfig, DistributedSetup
 from nemo_automodel.components.distributed.context_parallel.utils import unshard_context_parallel_tensor
+from nemo_automodel.components.models.common.packing import (
+    configure_packing,
+    get_model_attn_implementation,
+    get_packing_capabilities,
+)
 from nemo_automodel.recipes._dist_utils import create_distributed_setup_from_config, parse_distributed_section
 
 if TYPE_CHECKING:
@@ -41,6 +47,41 @@ class _ConfigLike(Protocol):
     def get(self, key: str, default: Any = None) -> Any:
         """Return one configuration value or ``default``."""
         ...
+
+
+def configure_kd_teacher_packing(
+    teacher_parts: Sequence[torch.nn.Module],
+    student_parts: Sequence[torch.nn.Module],
+    *,
+    control_group: dist.ProcessGroup | None = None,
+) -> None:
+    """Adapt NEAT-packed teachers and check both roles consume the same mask layout.
+
+    Args:
+        teacher_parts: Locally owned teacher stages, empty on student-only ranks.
+        student_parts: Locally owned student stages, empty on teacher-only ranks.
+        control_group: Shared group for separate-mesh KD; all its ranks must call.
+            Same-mesh KD passes None and performs only a local check.
+
+    Raises:
+        ValueError: If teacher and student packed mask layouts disagree.
+    """
+    layouts = [
+        configure_packing(get_model_attn_implementation(part), model=part).packed_mask_type for part in teacher_parts
+    ]
+    layouts.extend(
+        get_packing_capabilities(get_model_attn_implementation(part), model=part).packed_mask_type
+        for part in student_parts
+    )
+    if control_group is not None:
+        gathered_layouts: list[list[str]] = [[] for _ in range(dist.get_world_size(control_group))]
+        dist.all_gather_object(gathered_layouts, layouts, group=control_group)
+        layouts = [layout for rank_layouts in gathered_layouts for layout in rank_layouts]
+    if len(set(layouts)) != 1:
+        raise ValueError(
+            "NEAT-packed KD requires teacher and student to use the same packed mask layout. "
+            "Select compatible attention backends or disable sequence packing."
+        )
 
 
 def materialize_teacher_logits(
@@ -372,15 +413,25 @@ class KDMeshBridge:
             Replicated tensor of shape ``[batch, sequence, vocab]`` for a
             non-TP student, otherwise a contiguous tensor of shape
             ``[batch, sequence, local_vocab]`` matching this rank's shard.
+
+        Raises:
+            ValueError: A vocab-sharded student and the teacher have different global vocabulary sizes.
         """
         if not isinstance(student_logits, DTensor):
             return teacher_logits
         vocab_dim = student_logits.ndim - 1
         for mesh_dim, placement in enumerate(student_logits.placements):
             if isinstance(placement, Shard) and placement.dim in {-1, vocab_dim}:
-                group = student_logits.device_mesh.get_group(mesh_dim)
-                chunks = torch.tensor_split(teacher_logits, dist.get_world_size(group), dim=-1)
-                return chunks[dist.get_rank(group)].contiguous()
+                vocab_size = student_logits.size(vocab_dim)
+                if teacher_logits.size(-1) != vocab_size:
+                    raise ValueError(
+                        f"KD vocabulary sizes must match: teacher={teacher_logits.size(-1)}, student={vocab_size}"
+                    )
+                mesh = student_logits.device_mesh
+                size, offset = placement._local_shard_size_and_offset(
+                    vocab_size, mesh.size(mesh_dim), mesh.get_local_rank(mesh_dim)
+                )
+                return teacher_logits.narrow(-1, offset, size).contiguous()
         return teacher_logits
 
     def broadcast_command(self, command: int | None = None) -> int:

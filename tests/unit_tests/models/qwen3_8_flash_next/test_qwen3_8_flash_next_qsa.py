@@ -22,6 +22,7 @@ from nemo_automodel.components.models.qwen3_8_flash_next import layers as qwen3_
 from nemo_automodel.components.models.qwen3_8_flash_next import qsa as qwen3_8_flash_next_qsa
 from nemo_automodel.components.models.qwen3_8_flash_next.config import Qwen3_8_FlashNextTextConfig
 from nemo_automodel.components.models.qwen3_8_flash_next.flex_qsa import (
+    _membership_flat_offset,
     _routes_to_membership,
     flex_sparse_gqa_attention,
 )
@@ -361,6 +362,43 @@ def test_flex_membership_gives_empty_rows_a_kernel_safe_dummy_route() -> None:
     assert bool(membership.any(dim=-1).all())
 
 
+def test_flex_membership_offset_is_exact_past_int32_range() -> None:
+    # A 65536-token square membership table holds 2**32 entries, so the last
+    # rows sit beyond INT32_MAX. Python ints are the arbitrary-precision
+    # reference: an int32 evaluation would wrap negative here instead.
+    query_length = kv_length = 65536
+    batch_idx, query_idx, kv_idx = 0, 65535, 65535
+
+    offset = _membership_flat_offset(
+        torch.tensor(batch_idx),
+        torch.tensor(query_idx),
+        torch.tensor(kv_idx),
+        query_length,
+        kv_length,
+    )
+
+    assert offset.dtype == torch.int64
+    assert int(offset) == (batch_idx * query_length + query_idx) * kv_length + kv_idx
+    assert int(offset) > torch.iinfo(torch.int32).max
+
+
+def test_flex_membership_offset_matches_direct_indexing() -> None:
+    membership = torch.rand(2, 5, 7) > 0.5
+    flat = membership.reshape(-1)
+
+    for batch_idx in range(membership.shape[0]):
+        for query_idx in range(membership.shape[1]):
+            for kv_idx in range(membership.shape[2]):
+                offset = _membership_flat_offset(
+                    torch.tensor(batch_idx),
+                    torch.tensor(query_idx),
+                    torch.tensor(kv_idx),
+                    membership.shape[1],
+                    membership.shape[2],
+                )
+                assert bool(flat[offset]) == bool(membership[batch_idx, query_idx, kv_idx])
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="FlexAttention requires CUDA")
 def test_flex_qsa_empty_route_rows_have_zero_output_and_gradients() -> None:
     torch.manual_seed(43)
@@ -386,16 +424,73 @@ def test_flex_qsa_empty_route_rows_have_zero_output_and_gradients() -> None:
         assert torch.count_nonzero(tensor.grad) == 0
 
 
-def test_qsa_flex_backend_bypasses_generic_parent_initializer() -> None:
-    backend = _backend()
-    backend.attn = "flex"
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="FlexAttention requires CUDA")
+@pytest.mark.parametrize("query_length", [64, 127])
+def test_flex_qsa_handles_query_lengths_below_one_sparse_block(query_length: int) -> None:
+    # 16 query heads over 2 KV heads (Qwen4-35B-A3B): below 128 queries FlexAttention would pick its decode
+    # kernel, whose query tile does not divide the 128-row sparse block.
+    torch.manual_seed(47)
+    query = torch.randn(1, query_length, 16, 16, device="cuda", dtype=torch.bfloat16)
+    key = torch.randn(1, query_length, 2, 16, device="cuda", dtype=torch.bfloat16)
+    value = torch.randn(1, query_length, 2, 16, device="cuda", dtype=torch.bfloat16)
+    positions = torch.arange(query_length, device="cuda")
+    causal = positions.expand(query_length, query_length)
+    selected = torch.where(causal <= positions[:, None], causal, -1).to(torch.int32)[None]
+
+    output = flex_sparse_gqa_attention(query, key, value, selected)
+
+    expected = gathered_qsa_gqa_attention(query.float(), key.float(), value.float(), selected)
+    relative_l2 = torch.linalg.vector_norm(output.float() - expected) / torch.linalg.vector_norm(expected)
+    assert relative_l2 <= 0.02, f"relative_l2={relative_l2.item()}"
+
+
+@pytest.mark.parametrize("attn_backend", ["flex", "fa4"])
+def test_qsa_sparse_backend_bypasses_generic_parent_initializer(attn_backend: str) -> None:
+    backend = BackendConfig(
+        attn=attn_backend,
+        linear="torch",
+        rms_norm="torch",
+        experts="torch",
+        dispatcher="torch",
+        enable_hf_state_dict_adapter=False,
+    )
 
     attention = Qwen3_8_FlashNextQSAAttention(_config(), layer_idx=0, backend=backend)
 
     assert attention.backend is backend
-    assert attention.backend.attn == "flex"
+    assert attention.backend.attn == attn_backend
     assert attention.attn_module is None
     assert attention.attn_func is None
+    assert attention.qsa_cuda_kernel is qwen3_8_flash_next_qsa.select_qsa_cuda_kernel(attn_backend)
+
+
+@pytest.mark.parametrize("attn_backend", ["flex", "fa4", "cudnn", "sdpa"])
+def test_qsa_cuda_kernel_is_selected_once_at_setup(attn_backend: str) -> None:
+    kernel = qwen3_8_flash_next_qsa.select_qsa_cuda_kernel(attn_backend)
+    expected = {
+        "flex": qwen3_8_flash_next_qsa._bf16_flex_sparse_gqa_attention,
+        "fa4": qwen3_8_flash_next_qsa._fa4_qsa_attention,
+        "cudnn": qwen3_8_flash_next_qsa._cudnn_qsa_attention,
+        "sdpa": None,
+    }[attn_backend]
+
+    assert kernel is expected
+
+
+def test_fa4_qsa_kernel_rejects_a_flex_mask() -> None:
+    query = torch.randn(1, 3, 4, 3)
+    selected = torch.zeros(1, 3, 1, dtype=torch.int32)
+    with pytest.raises(ValueError, match="does not consume a FlexAttention mask"):
+        qwen3_8_flash_next_qsa._fa4_qsa_attention(query, query, query, selected, flex_mask=object())
+
+
+def test_qsa_cuda_without_a_kernel_is_rejected() -> None:
+    query = torch.randn(1, 3, 4, 3)
+    selected = torch.zeros(1, 3, 1, dtype=torch.int32)
+    # The rejection happens before any kernel runs, so a stand-in that reports CUDA is enough on a CPU job.
+    cuda_like = type("CudaLike", (), {"is_cuda": True})()
+    with pytest.raises(RuntimeError, match="requires backend.attn='flex', 'fa4', or 'cudnn'"):
+        qwen3_8_flash_next_qsa.qsa_gqa_attention(cuda_like, query, query, selected, cuda_kernel=None)
 
 
 def test_qsa_flex_backend_uses_cpu_oracle(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -409,6 +504,8 @@ def test_qsa_flex_backend_uses_cpu_oracle(monkeypatch: pytest.MonkeyPatch) -> No
         pytest.fail("CPU QSA must not call the FlexAttention kernel")
 
     monkeypatch.setattr(qwen3_8_flash_next_qsa, "flex_sparse_gqa_attention", fail_if_called)
-    actual = qwen3_8_flash_next_qsa.qsa_gqa_attention(query, key, value, selected, backend="flex")
+    actual = qwen3_8_flash_next_qsa.qsa_gqa_attention(
+        query, key, value, selected, cuda_kernel=qwen3_8_flash_next_qsa.select_qsa_cuda_kernel("flex")
+    )
 
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)

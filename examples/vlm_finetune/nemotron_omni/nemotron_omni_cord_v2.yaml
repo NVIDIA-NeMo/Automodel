@@ -59,7 +59,6 @@ distributed:
   sequence_parallel: false
 
 freeze_config:
-  freeze_embeddings: true
   freeze_vision_tower: true
   freeze_audio_tower: true
   freeze_language_model: false
@@ -107,3 +106,7 @@ optimizer:
   bias_correction: true
   master_weights: true
   master_weight_dtype: torch.float32
+
+ci:
+  nemo_ci_schedule: release
+  cluster_tag: h100

@@ -12,23 +12,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Union
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers import AutoConfig
-from transformers.generation import GenerationConfig, GenerationMixin
+from transformers import AutoConfig, NemotronHConfig
+from transformers.generation import GenerationMixin
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from nemo_automodel._transformers.model_capabilities import ModelCapabilities
 from nemo_automodel.components.models.common import (
     BackendConfig,
     HFCheckpointingMixin,
-    initialize_linear_module,
     initialize_rms_norm_module,
 )
+from nemo_automodel.components.models.common.lm_head import LMHead, slice_logits_to_keep
 from nemo_automodel.components.models.common.mtp import (
     MTPContextParallelInputs,
     prepare_mtp_context_parallel_inputs,
@@ -37,13 +37,18 @@ from nemo_automodel.components.models.common.tie_word_embeddings import (
     TieSupport,
     reject_unsupported_tie_word_embeddings,
 )
-from nemo_automodel.components.models.common.utils import cast_model_to_dtype, compute_lm_head_logits
+from nemo_automodel.components.models.common.utils import (
+    cast_model_to_dtype,
+    generation_config_from_model_config,
+    restore_pretrained_generation_config,
+)
 from nemo_automodel.components.models.nemotron_v3.layers import NemotronV3Block
 from nemo_automodel.components.models.nemotron_v3.mtp import (
     _resolve_block_types_per_sublayer,
     build_mtp_config_from_hf,
     build_nemotron_v3_mtp,
 )
+from nemo_automodel.components.models.nemotron_v3.parallelization import PARALLELIZER
 from nemo_automodel.components.models.nemotron_v3.state_dict_adapter import NemotronV3StateDictAdapter
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
@@ -63,6 +68,31 @@ class NemotronHCausalLMOutputWithPast(CausalLMOutputWithPast):
 
     mtp_per_depth_h: list[torch.Tensor] | None = None
     mtp_loss_scaling_factor: float | None = None
+
+
+def _block_field(block: Any, key: str) -> Any:
+    """Read one field of a ``block_configs`` entry, which is a dict in config.json and may be an object."""
+    return block.get(key) if isinstance(block, dict) else getattr(block, key, None)
+
+
+def _per_layer_moe_fields(config: Any) -> dict[int, dict]:
+    """Read per-layer MoE shapes from a config's ``block_configs``.
+
+    Returns {layer_idx: {n_routed_experts, n_activated_experts, moe_inter_dim}} for MoE layers that
+    declare their own shape, or {} for configs with one global MoE shape.
+    """
+    out: dict[int, dict] = {}
+    for idx, block in enumerate(getattr(config, "block_configs", None) or []):
+        if _block_field(block, "block_type") != "moe":
+            continue
+        fields = {
+            "n_routed_experts": _block_field(block, "n_routed_experts"),
+            "n_activated_experts": _block_field(block, "num_experts_per_tok"),
+            "moe_inter_dim": _block_field(block, "moe_intermediate_size"),
+        }
+        if any(value is not None for value in fields.values()):
+            out[idx] = fields
+    return out
 
 
 class NemotronV3Model(nn.Module):
@@ -110,10 +140,21 @@ class NemotronV3Model(nn.Module):
         if not has_moe:
             self.moe_config = None
         else:
+            # Configs with ``block_configs`` carry MoE shapes per layer and have no global fields.
+            layer_moe = _per_layer_moe_fields(config) if moe_config is None else {}
+
+            def _global_or_first(attr: str, field: str):
+                value = getattr(config, attr, None)
+                if value is None and layer_moe:
+                    value = next(iter(layer_moe.values()))[field]
+                if value is None:
+                    raise AttributeError(f"config has neither a global {attr!r} nor per-layer block_configs")
+                return value
+
             moe_defaults = dict(
-                n_routed_experts=config.n_routed_experts,
+                n_routed_experts=_global_or_first("n_routed_experts", "n_routed_experts"),
                 n_shared_experts=1,  # NemotronV3 has 1 shared expert
-                n_activated_experts=config.num_experts_per_tok,
+                n_activated_experts=_global_or_first("num_experts_per_tok", "n_activated_experts"),
                 n_expert_groups=config.n_group,
                 n_limited_groups=config.topk_group,
                 train_gate=True,
@@ -123,7 +164,7 @@ class NemotronV3Model(nn.Module):
                 route_scale=config.routed_scaling_factor,
                 dim=config.hidden_size,
                 inter_dim=config.intermediate_size,  # For shared expert
-                moe_inter_dim=config.moe_intermediate_size,  # For routed experts
+                moe_inter_dim=_global_or_first("moe_intermediate_size", "moe_inter_dim"),  # For routed experts
                 norm_topk_prob=config.norm_topk_prob,
                 router_bias=False,
                 expert_bias=config.mlp_bias,
@@ -138,6 +179,12 @@ class NemotronV3Model(nn.Module):
             if moe_overrides:
                 moe_defaults.update(moe_overrides)
             self.moe_config = moe_config or MoEConfig(**moe_defaults)
+            if layer_moe:
+                base = self.moe_config
+                base.layer_configs = {
+                    idx: replace(base, layer_configs=None, **{k: v for k, v in fields.items() if v is not None})
+                    for idx, fields in layer_moe.items()
+                }
 
         # Embeddings
         dtype = get_dtype(config.torch_dtype, torch.bfloat16)
@@ -147,7 +194,15 @@ class NemotronV3Model(nn.Module):
         self.layers = nn.ModuleDict()
         for idx in range(config.num_hidden_layers):
             self.layers[str(idx)] = NemotronV3Block(
-                config, layer_idx=idx, moe_config=self.moe_config, backend=self.backend
+                config,
+                layer_idx=idx,
+                # MoE layers get their own shape when the config declares one per layer.
+                moe_config=(
+                    self.moe_config.for_layer(idx)
+                    if self.moe_config is not None and config.layers_block_type[idx] == "moe"
+                    else self.moe_config
+                ),
+                backend=self.backend,
             )
 
         # Final norm
@@ -317,6 +372,19 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
     # Skip patch_hf_model_for_pp; our forward already handles PP routing.
     _pp_keep_self_forward: bool = True
 
+    def get_experts_implementation(self) -> dict[str, str | None]:
+        """Return the configured expert backend for Transformers generation hooks."""
+        return {"": getattr(self.config, "_experts_implementation", None)}
+
+    def set_experts_implementation(self, experts_implementation: str | dict[str, str | None]) -> None:
+        """Set the expert backend used by Transformers generation hooks."""
+        implementation = (
+            experts_implementation
+            if isinstance(experts_implementation, str)
+            else experts_implementation.get("", getattr(self.config, "_experts_implementation", None))
+        )
+        self.config._experts_implementation = implementation
+
     @classmethod
     def get_capabilities(cls, config) -> ModelCapabilities:
         """Return parallelism capabilities for a specific Nemotron-H config.
@@ -368,23 +436,31 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
             NemotronHForCausalLM instance
         """
         config = AutoConfig.from_pretrained(pretrained_model_name_or_path, trust_remote_code=True)
-        return cls.from_config(config, *model_args, **kwargs)
+        model = cls.from_config(config, *model_args, **kwargs)
+        # The checkpoint's own generation settings win over the config-derived
+        # defaults, as in PreTrainedModel.from_pretrained.
+        restore_pretrained_generation_config(model, pretrained_model_name_or_path)
+        return model
 
     def __init__(
         self,
-        config,
+        config: NemotronHConfig,
         backend: BackendConfig | None = None,
         *,
+        moe_config: MoEConfig | None = None,
+        moe_overrides: dict | None = None,
         mtp_loss_scaling_factor: float = 0.1,
         num_nextn_predict_layers: int | None = None,
         mtp_use_repeated_layer: bool = False,
-        **kwargs,
+        logits_dtype: torch.dtype | None = None,
     ):
         """Initialize NemotronV3ForCausalLM.
 
         Args:
             config: NemotronH config.
             backend: Backend configuration.
+            moe_config: MoE configuration (optional, will create default if None).
+            moe_overrides: Optional dict of overrides to apply to the default MoE config.
             mtp_loss_scaling_factor: Auxiliary-loss weight for the MTP head
                 (default ``0.1``). Programmatic override only — not exposed
                 as a YAML knob to keep recipe configs auto-detected.
@@ -397,8 +473,7 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
             mtp_use_repeated_layer: When ``True``, build a single physical
                 MTP depth and reuse it across all iterations. Mirrors
                 Megatron's ``--mtp-use-repeated-layer``. Defaults to ``False``.
-            **kwargs: Additional arguments. Recognized keys:
-                ``moe_config``, ``moe_overrides``.
+            logits_dtype: Dtype of the LM head's logits; None keeps the head's weight dtype.
         """
         super().__init__()
         self.config = config
@@ -406,8 +481,6 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
         self.backend = backend or BackendConfig()
 
         # Base model
-        moe_overrides = kwargs.pop("moe_overrides", None)
-        moe_config = kwargs.pop("moe_config", None)
         self.model = NemotronV3Model(
             config,
             backend=self.backend,
@@ -418,13 +491,7 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
 
         # LM head
         dtype = get_dtype(config.torch_dtype, torch.bfloat16)
-        self.lm_head = initialize_linear_module(
-            self.backend.linear,
-            config.hidden_size,
-            config.vocab_size,
-            bias=False,
-            dtype=dtype,
-        )
+        self.lm_head = LMHead(config.hidden_size, config.vocab_size, dtype=dtype, logits_dtype=logits_dtype)
 
         self.mtp_config = build_mtp_config_from_hf(
             config,
@@ -459,8 +526,11 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
                 dtype=dtype,
             )
 
-        # Required by GenerationMixin.generate().
-        self.generation_config = GenerationConfig()
+        # Required by GenerationMixin.generate(). Seeded from the model config like
+        # PreTrainedModel does, so eos/bos/pad are set: the consolidated export writes
+        # this object to generation_config.json, and a blank one there leaves the
+        # exported model with no stop token.
+        self.generation_config = generation_config_from_model_config(config)
 
     @property
     def device(self) -> torch.device:
@@ -490,7 +560,7 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
         Wraps every decoder block (and MTP block, when present) with a
         non-reentrant checkpoint wrapper so that block activations are recomputed
         during the backward pass instead of being stored. This is the single-GPU
-        entry point: ``FSDP2Manager.parallelize`` calls it when ``world_size == 1``
+        entry point: ``ModelParallelizer.parallelize`` calls it when ``world_size == 1``
         (the expert-parallel path performs the equivalent wrapping inside the MoE
         parallelizer's ``apply_ac``). Without it, the hybrid Mamba2/Attention MoE
         keeps every block's activations live, which is what pushes single-GPU LoRA
@@ -679,7 +749,7 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
             inputs_meta = append_mtp(meta(hidden_shape))
 
         if self.lm_head is not None:
-            primary_out = meta((microbatch_size, seq_len, self.config.vocab_size))
+            primary_out = meta((microbatch_size, seq_len, self.config.vocab_size), self.lm_head.logits_dtype or dtype)
         else:
             primary_out = meta(hidden_shape)
         outputs_meta = append_mtp(primary_out)
@@ -692,7 +762,7 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
 
     def forward(
         self,
-        input_ids: torch.LongTensor | None = None,
+        input_ids: torch.Tensor | None = None,
         *mtp_embed_inputs: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
         causal_mask_mapping: dict[str, torch.Tensor] | None = None,
@@ -701,7 +771,7 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
         past_key_values: Any | None = None,
         use_cache: bool | None = None,
         cache_position: torch.LongTensor | None = None,
-        position_ids: torch.LongTensor | None = None,
+        position_ids: torch.Tensor | None = None,
         mtp_per_depth_input_ids: tuple[torch.LongTensor, ...] | None = None,
         mtp_per_depth_position_ids: tuple[torch.LongTensor, ...] | None = None,
         padding_mask: torch.Tensor | None = None,
@@ -709,6 +779,7 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
         output_hidden_states: bool | None = None,
         return_dict: bool | None = None,
         compute_logits: bool = True,
+        compute_mtp: bool = True,
         **kwargs: Any,
     ) -> CausalLMOutputWithPast:
         """Forward pass with optional loss computation.
@@ -762,10 +833,19 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
                 ``NemotronHCausalLMOutputWithPast`` off-PP).
             compute_logits: Whether to materialize logits. Fused-linear loss callers
                 may disable this off-PP when they consume final hidden states directly.
+            compute_mtp: Whether to run the auxiliary MTP head. Disabling it
+                keeps its parameters and checkpoint topology intact for RL.
+                Only supported off-PP; defaults to True.
             **kwargs: Additional arguments forwarded to the base model
                 (e.g. ``qkv_format``, ``cu_seqlens``, ``cu_seqlens_padded``,
                 ``max_seqlen``, ``seq_idx``, ``cp_rank``, ``cp_size``,
-                ``_packed_seq_ids``).
+                ``_packed_seq_ids``). For THD, ``cu_seqlens_padded`` is an
+                integer tensor [documents + 1] or [1, documents + 1] of global
+                physical token offsets, including document padding, with optional
+                trailing -1000 sentinels. It differs from ``cu_seqlens``, which
+                accumulates real attention lengths, and from rank-local token
+                IDs. ``seq_idx`` and ``_packed_seq_ids`` contain per-token
+                document IDs [batch, sequence] in the local input layout.
 
         Returns:
             Off-PP: :class:`NemotronHCausalLMOutputWithPast` with ``logits``,
@@ -776,8 +856,15 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
               * mid stages: ``(hidden_states, *mtp_embed_inputs)`` arity ``1 + D``.
               * last stage: ``(logits, *mtp_per_depth_h, seq_idx)`` arity
                 ``1 + D + 1`` when MTP is enabled, else ``logits`` alone.
+                The int32 ``seq_idx`` tensor [batch, sequence] identifies
+                documents in that microbatch's physical token layout; its loss
+                must consume the same microbatch. Hidden states and MTP
+                embeddings have shape [batch, sequence, hidden], and logits
+                have shape [batch, sequence, vocab].
         """
         is_pp_stage = self._is_pipeline_parallel_stage()
+        if is_pp_stage and not compute_mtp:
+            raise ValueError("compute_mtp=False is only supported off-PP")
         is_first_stage = getattr(self.model, "embed_tokens", None) is not None
         has_lm_head = self.lm_head is not None
         mtp_depth = int(getattr(self.mtp_config, "num_layers", 0) or 0)
@@ -785,7 +872,9 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
         # CP shards are not contiguous sequence slices. MTP therefore cannot
         # derive future-token embeddings or positions by rolling rank-local
         # tensors; callers must provide both globally shifted tensors.
-        mtp_active = self.mtp is not None and (self.training or (self.compute_mtp_in_eval and not use_cache))
+        mtp_active = (
+            compute_mtp and self.mtp is not None and (self.training or (self.compute_mtp_in_eval and not use_cache))
+        )
         cp_size = int(kwargs.get("cp_size", 1) or 1)
         if cp_size > 1 and mtp_active:
             precomputed_token_sources = int(bool(mtp_embed_inputs)) + int(mtp_per_depth_input_ids is not None)
@@ -840,6 +929,11 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
             attention_mask = None
             causal_mask_mapping = None
 
+        # Non-first PP stages skip squeeze_input_for_thd. Resolve this once
+        # per microbatch here so backbone and MTP attention reuse the same flag.
+        if squeeze_for_thd and kwargs.get("cu_seqlens_padded") is not None and kwargs.get("pad_between_seqs") is None:
+            kwargs["pad_between_seqs"] = not torch.equal(kwargs["cu_seqlens_padded"], kwargs["cu_seqlens"])
+
         # MoE needs a padding_mask; derive from attention_mask when missing.
         if padding_mask is None and attention_mask is not None and attention_mask.dim() == 2:
             padding_mask = attention_mask.bool().logical_not()
@@ -866,7 +960,11 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
             past_key_values.has_previous_state = True
 
         if compute_logits:
-            logits = compute_lm_head_logits(self.lm_head, hidden_states, logits_to_keep).logits
+            logits = (
+                hidden_states
+                if self.lm_head is None
+                else self.lm_head(slice_logits_to_keep(hidden_states, logits_to_keep))
+            )
         else:
             if labels is not None or is_pp_stage:
                 raise ValueError("compute_logits=False is only supported off-PP without labels.")
@@ -905,6 +1003,7 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
                 "qkv_format",
                 "cu_seqlens",
                 "cu_seqlens_padded",
+                "pad_between_seqs",
                 "max_seqlen",
                 "max_seqlen_q",
                 "max_seqlen_kv",
@@ -1013,7 +1112,7 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
                 assert mtp_per_depth_h is not None
                 # seq_idx tail sources, in order of preference:
                 #   1. kwargs["seq_idx"] (neat-path).
-                #   2. derived from kwargs["cu_seqlens"] (THD/TE path).
+                #   2. derived from kwargs["cu_seqlens_padded"] (physical THD offsets).
                 #   3. all-1 sentinel — loss-fn cross-boundary mask is a no-op.
                 if logits.dim() == 3:
                     _B, _S = logits.shape[:2]
@@ -1024,13 +1123,16 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
 
                 _seq_idx_tail = kwargs.get("seq_idx", None)
                 if not isinstance(_seq_idx_tail, torch.Tensor):
-                    _cu = kwargs.get("cu_seqlens", None)
+                    _cu = kwargs.get("cu_seqlens_padded")
+                    if _cu is None and (is_thd or kwargs.get("cu_seqlens") is not None):
+                        raise ValueError("Packed MTP requires cu_seqlens_padded for physical document boundaries")
                     if isinstance(_cu, torch.Tensor):
                         _cu1d = _cu.squeeze(0) if (_cu.dim() == 2 and _cu.shape[0] == 1) else _cu
                         if _cu1d.dim() == 1:
+                            _cu1d = _cu1d[_cu1d != -1000]
                             _positions = torch.arange(_S, device=_cu1d.device)
                             # ``right=True`` so a position equal to a boundary
-                            # (first token of sub-seq k, position == cu_seqlens[k])
+                            # (first token of sub-seq k, position == cu_seqlens_padded[k])
                             # maps to k, not k-1 — matches mtp.py and layers.py.
                             _seq_idx_1d = torch.searchsorted(_cu1d[1:].contiguous(), _positions, right=True).to(
                                 torch.int32
@@ -1168,9 +1270,9 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
 
         Args:
             buffer_device: Device to use for buffer initialization
-            dtype: Target dtype for model weights
+            dtype: Target dtype for model weights; prepared per-parameter storage is preserved.
         """
-        buffer_device = buffer_device or torch.device(f"cuda:{torch.cuda.current_device()}")
+        buffer_device = buffer_device or next(self.parameters()).device
         with buffer_device:
             self.model.initialize_weights(buffer_device=buffer_device)
             if self.lm_head is not None:
@@ -1182,4 +1284,5 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
         cast_model_to_dtype(self, dtype, skip_modules=("_fp32_params",))
 
 
+NemotronHForCausalLM.parallelizer = PARALLELIZER
 ModelClass = NemotronHForCausalLM

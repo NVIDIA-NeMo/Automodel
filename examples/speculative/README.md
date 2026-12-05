@@ -1,15 +1,15 @@
 # Train Draft Models for Speculative Decoding in NeMo AutoModel
 
-This directory trains the **draft models** used for speculative decoding. A draft
+This directory trains the **draft models** used for speculative decoding in NeMo AutoModel. A draft
 proposes several future tokens cheaply, the frozen **target** model verifies them
 in one forward pass, and every accepted token is a step the target never had to
 run autoregressively. The faster and more accurate the draft, the higher the
 acceptance length and the larger the inference speedup.
 
-AutoModel trains the draft. You then serve the draft and target together in an
+NeMo AutoModel trains the draft. You then serve the draft and target together in an
 inference engine (SGLang or vLLM). The training code lives in
 `nemo_automodel/components/speculative/`, the recipes in
-`nemo_automodel/recipes/llm/`, and ready-to-run configs in this folder.
+`nemo_automodel/recipes/speculative_decoding/`, and ready-to-run configs in this folder.
 
 ## Supported Methods
 
@@ -17,18 +17,20 @@ inference engine (SGLang or vLLM). The training code lives in
 |---|---|---|---|
 | **EAGLE-1** | Single decoder block that predicts the next target hidden state. Supervised by SmoothL1 hidden-state loss and a token loss through the frozen target `lm_head`. | `TrainEagle1Recipe` | `eagle1/` |
 | **EAGLE-2** | Same training objective as EAGLE-1 (it differs only in the inference-time tree policy), so the recipe is a thin subclass. | `TrainEagle2Recipe` | `eagle2/` |
-| **EAGLE-3** | Draft with its own `lm_head` over a (optionally compressed) draft vocab, fed three auxiliary target hidden states, trained with a **test-time-training (TTT)** unroll. | `TrainEagle3Recipe` | `eagle3/` |
+| **EAGLE-3** | Draft with its own `lm_head` over an optionally compressed draft vocab, fed three auxiliary target hidden states, trained with a **test-time-training (TTT)** unroll. | `TrainEagle3Recipe` | `eagle3/` |
 | **EAGLE-3.1** | EAGLE-3 with two drafter toggles (`fc_norm`, `norm_output`), matching the vLLM EAGLE-3.1 architecture. | `TrainEagle3Recipe` | `eagle3_1/` |
+| **EAGLE-4** | EAGLE-3.1 with a sliding-window draft layer and a low-rank candidate head over the full vocabulary, trained in two stages (draft, then candidate head) and exported to the `LlamaForCausalLMEagle4` layout. | `TrainEagle3Recipe` (`eagle4:`) | `eagle4/` |
 | **P-EAGLE** | Parallel-drafting EAGLE-3: predicts all `num_depths` tokens in one forward over a COD-subsampled sequence instead of the TTT unroll. Serves on vLLM only. | `TrainEagle3Recipe` (`parallel_drafting: true`) | `p-eagle/` |
 | **DFlash** | Block-parallel drafting: drafts a whole block of `block_size` tokens in one non-causal "denoising" forward over `[anchor, MASK, MASK, ...]`. | `TrainDFlashRecipe` (LLM) / `DiffusionLMSFTRecipe` (DLLM SFT) | `dflash/`, `../dllm_sft/*dflash*` |
-| **DFlash 2** | DFlash backbone plus a two-tap dynamic convolution around every draft sublayer (kills suffix decay) and a pairwise path selector that walks one coherent path through each position's top-k candidates. | `TrainDFlash2Recipe` | `dflash/qwen3_dflash2.yaml`, `dflash/qwen3_8_27b_dflash2.yaml` |
+| **DFlash 2** | DFlash backbone plus a two-tap dynamic convolution around every draft sublayer (removes suffix decay) and a pairwise path selector that walks one coherent path through each position's top-k candidates. | `TrainDFlash2Recipe` | `dflash/qwen3_dflash2.yaml`, `dflash/qwen3_8_27b_dflash2.yaml` |
 | **Domino** | DFlash backbone plus a serial GRU correction head (`prefix_gru` / `embed_proj`) that refines each block position on the previous ones. | `TrainDominoRecipe` | `dflash/qwen3_domino.yaml` |
 | **JetSpec** | DFlash backbone trained as a *causal* parallel tree drafter: causal in-block attention plus forward-KL distillation against the target distribution. | `TrainJetSpecRecipe` | `jetspec/` |
 | **DSpark** | Semi-autoregressive parallel drafting: a parallel backbone drafts the block, a lightweight serial Markov head adds intra-block dependency, and a confidence head predicts per-position acceptance. | `TrainDSparkRecipe` | `dspark/` |
+| **DFly2** | Block-parallel drafting for sparse-attention targets: each draft layer reads its paired target layer's cached keys at the positions that layer's indexer selected, so the drafter keeps no KV cache and runs no indexer of its own. | `TrainDFly2Recipe` | `dfly2/` |
 
-EAGLE-1/2/3 keep their separate code paths: `*_v12.py` files are the **EAGLE-1/2**
-("v1/v2") implementation. The unsuffixed files are the EAGLE-3/3.1 path. Inside
-EAGLE-3, `fc_norm`/`norm_output` upgrade to 3.1 and `parallel_drafting` upgrades
+EAGLE-1, EAGLE-2, and EAGLE-3 keep their separate code paths: `*_v12.py` files are the **EAGLE-1 and EAGLE-2**
+(v1 and v2) implementation. The unsuffixed files are the EAGLE-3 and EAGLE-3.1 path. Inside
+EAGLE-3, `fc_norm` and `norm_output` upgrade to 3.1 and `parallel_drafting` upgrades
 to P-EAGLE, all from the same draft class. Domino and JetSpec reuse the DFlash
 draft class and checkpoint format. Only their training wrappers (and, for
 Domino, the extra head weights) differ. DFlash 2 keeps the same block-drafting
@@ -39,7 +41,7 @@ drafters.
 **Not yet runnable: MSD (multimodal speculative decoding).** `eagle/msd.py`,
 `msd_target.py`, `msd_curriculum.py`, and `msd_decode.py` implement the MSD
 training core, the frozen VLM target wrapper, the two-stage data curriculum, and
-the reference tree-decoding path. MSD extends EAGLE-1/2 feature drafting to
+the reference tree-decoding path. MSD extends EAGLE-1 and EAGLE-2 feature drafting to
 vision-language targets: text positions keep the usual concatenation of target
 features and next-token embeddings, while image positions feed the target's
 already-projected image embeddings straight into the draft. It is deliberately
@@ -51,14 +53,14 @@ is nothing to launch. The recipe and data pipeline are a follow-up change.
 A target's `config.architectures` string selects the draft architecture through a
 registry (`eagle/registry.py`, `dflash/registry.py`, `dspark/registry.py`).
 Capability is per registry, not per (method, target) pair: the EAGLE-3.1
-(`fc_norm` / `norm_output`) and P-EAGLE (`parallel_drafting`) toggles ride on the
+(`fc_norm` and `norm_output`) and P-EAGLE (`parallel_drafting`) toggles ride on the
 same EAGLE-3 dense draft, so they apply to any target the EAGLE-3 registry maps.
-The shipped example configs only cover a subset.
+The shipped example configs only cover a subset. The following list shows the target architectures that each method supports:
 
-- **EAGLE-1/2/3 (and the EAGLE-3.1 / P-EAGLE toggles on top of EAGLE-3)**:
+- **EAGLE-1, EAGLE-2, and EAGLE-3 (and the EAGLE-3.1 and P-EAGLE toggles on top of EAGLE-3)**:
   `LlamaForCausalLM`, `Phi3ForCausalLM`, `Qwen3ForCausalLM`, `Qwen3MoeForCausalLM`.
 - **gpt-oss** (`GptOssForCausalLM`): EAGLE-3 only, using a dedicated draft class.
-- **DeepSeek-V3** (`DeepseekV3ForCausalLM`): EAGLE-3 only, using a dedicated MLA
+- **DeepSeek-V3** (`DeepseekV3ForCausalLM`): EAGLE-3 only, using a dedicated multi-head latent attention (MLA)
   draft class (eager attention, sequence packing not supported yet).
 - **Gemma4** (`Gemma4ForConditionalGeneration`): EAGLE-3 only, using a dedicated
   draft class that reconciles the Gemma4 text config (`hidden_activation`, nested
@@ -68,33 +70,39 @@ The shipped example configs only cover a subset.
   images do not participate in drafting. Configs: `eagle3/gemma4_e2b_eagle3.yaml`,
   `gemma4_e4b_eagle3.yaml`, `gemma4_31b_eagle3.yaml`, `gemma4_26b_a4b_eagle3.yaml`.
 - **Kimi K3** (`KimiK3ForCausalLM`, `KimiK3ForConditionalGeneration`): EAGLE-3,
-  using a dedicated NoPE-MLA draft class (eager attention, no context or
-  tensor parallelism and no sequence packing, see
-  `eagle3/README_kimi_k3.md`).
-- **DFlash / DFlash 2 / Domino / JetSpec**: `Qwen3ForCausalLM`, `Qwen3MoeForCausalLM`,
+  using a dedicated no-positional-embedding (NoPE) MLA draft class (eager attention, no context or
+  tensor parallelism, and no sequence packing). Refer to
+  `eagle3/README-kimi-k3.md`.
+- **DFlash, DFlash 2, Domino, and JetSpec**: `Qwen3ForCausalLM`, `Qwen3MoeForCausalLM`,
   `Qwen3_5ForCausalLM`, `Qwen3_5ForConditionalGeneration`, `Qwen3_5MoeForCausalLM`,
   `Qwen3_5MoeForConditionalGeneration` (the Qwen3.5 family, which `Qwen/Qwen3.8-27B`
-  belongs to; its decoder config is read from the nested `text_config`). All
+  belongs to, and its decoder config is read from the nested `text_config`). All
   DFlash-family recipes reject `distributed.pp_size > 1`: online hidden-state
   capture hooks one complete, non-pipelined target forward.
 - **DFlash on Kimi K3** (`KimiK3ForCausalLM`, `KimiK3ForConditionalGeneration`):
   using a dedicated dense MLA draft class. Plain DFlash only (Domino's projector
   head is Qwen3-only, and there is no DFlash 2 draft for it), and it requires
   `attention_backend: sdpa`. Sequence packing and context parallelism are
-  rejected, because K3 owns both itself. See `dflash/README_kimi_k3.md`.
+  rejected, because K3 owns both itself. Refer to `dflash/README-kimi-k3.md`.
 - **DSpark**: `Qwen3ForCausalLM`, `Qwen3MoeForCausalLM`,
   `DeepseekV4ForCausalLM`, GLM-5.2 (`GlmMoeDsaForCausalLM`), Gemma4
   (`Gemma4ForConditionalGeneration`, `Gemma4UnifiedForConditionalGeneration`),
   and MiniMax M3 VL (`MiniMaxM3SparseForConditionalGeneration`, including a
-  multimodal data path through `recipe_args.multimodal: true`).
+  multimodal data path through `recipe_args.multimodal: true`). MiniMax-M3.1-Flash
+  ships `dspark/config.json`, so its draft follows that contract and exports the
+  released layout (`dspark/minimax_m3_1_flash_dspark.yaml`).
+- **DFly2**: DeepSeek-V4.1-Flash (`DeepseekV41ForCausalLM`), following the released
+  `AngelSlim/DS-V4.1-Flash-DFly2-B6` layout (`dfly2/deepseek_v41_flash_dfly2.yaml`). The
+  draft is model-owned: the target pairs its ratio-1 sparse layers with the draft layers and
+  exposes their cached keys and key lists. Colocated, unpacked, text-only targets only.
 
 Qwen3-MoE is handled exactly like a dense target: the draft only consumes
 post-block hidden states, never per-expert routing. gpt-oss uses a dedicated
 draft class that reuses the target's YaRN rotary embedding but keeps the on-disk
 `architectures` string as the Llama EAGLE-3 draft so inference engines load it
-unchanged. The large-MoE DSpark targets (DeepSeek-V4, GLM-5.2, MiniMax M3) load
-frozen through the same expert-parallel / FSDP paths their fine-tuning recipes use.
-Per-target notes are in `dspark/README_*.md`.
+unchanged. The large mixture-of-experts (MoE) DSpark targets (DeepSeek-V4, GLM-5.2, MiniMax M3) load
+frozen through the same expert-parallel and FSDP paths their fine-tuning recipes use.
+Per-target notes are in `dspark/README-*.md`.
 
 ## Quickstart
 
@@ -112,7 +120,7 @@ Override any config key inline:
 automodel examples/speculative/eagle3/llama_eagle3_perfectblend.yaml --nproc-per-node 8 --recipe_args.micro_batch_size=2
 ```
 
-Run DFlash **DLLM SFT** configs under `../dllm_sft/` with the standard AutoModel
+Run DFlash **DLLM SFT** configs under `../dllm_sft/` with the standard NeMo AutoModel
 SFT entry script:
 
 ```bash
@@ -134,9 +142,10 @@ Select them in the config. All degrade gracefully when a dependency is missing.
 |---|---|---|
 | EAGLE-3 / 3.1 | `eager`, `flash_attention_2` | `recipe_args.draft_attn_implementation` (default `eager`) |
 | EAGLE-1/2 | `eager` only | n/a |
-| P-EAGLE | `flex_attention` (compiled when CUDA + head_dim ≥ 16, else eager flex) | automatic |
+| P-EAGLE | `flex_attention` (compiled when CUDA and head_dim ≥ 16, else eager flex) | automatic |
 | DFlash / DFlash 2 / Domino / JetSpec | `flex_attention`, `sdpa` | `recipe_args.attention_backend` (default `flex_attention`) |
 | DSpark | `flex_attention` (Qwen3 / Gemma4 / MiniMax M3 drafts), `sdpa` (V4 / GLM MLA drafts, fixed) | `recipe_args.attention_backend` |
+| DFly2 | `tilelang`, `cudnn` (sparse key lists, needed for long rows), `sdpa`, `eager` (dense mask, short rows) | `recipe_args.draft_attn_backend` (default `sdpa`) |
 
 For EAGLE-3, FlashAttention-2 is real FA2 over the TTT attention pattern: FA2
 computes the `T×T` causal block and returns `softmax_lse`, and the diagonal
@@ -149,36 +158,36 @@ mask (enforced at runtime).
 
 ### Fused Triton Soft Cross-Entropy
 
-EAGLE-3/P-EAGLE supervise the draft with a masked soft cross-entropy that uses a
+EAGLE-3 and P-EAGLE supervise the draft with a masked soft cross-entropy that uses a
 **fused Triton kernel** when Triton is available and the logits are on CUDA
 (`components/loss/soft_ce.py`, `components/loss/triton/soft_cross_entropy.py`),
 falling back to a pure-PyTorch `log_softmax` path otherwise. The masked reduction
 normalizes by valid-position count.
 
-### Draft-Vocab Compression (d2t / t2d)
+### Draft-Vocab Compression (d2t and t2d)
 
 EAGLE-3 can shrink the draft `lm_head` to `draft_vocab_size < target_vocab_size`.
-Training carries two tensors: `selected_token_ids` (draft index to target id, the
-"d2t" direction) and `selected_token_mask` (a boolean membership mask over the
-full target vocab, the "t2d" direction). The mapping is built and cached by
+Training carries two tensors: `selected_token_ids` (draft index to target ID, the
+`d2t` direction) and `selected_token_mask` (a boolean membership mask over the
+full target vocab, the `t2d` direction). The mapping is built and cached by
 `components/datasets/llm/eagle3.py`. Set `recipe_args.draft_vocab_size` to enable,
 or point `recipe_args.selected_token_ids_path` at a precomputed map. `t2d` is
 unset when the draft vocab is uncompressed.
 
 ### FP8 Draft Training
 
-All spec-decode recipes (EAGLE-1/2, EAGLE-3 / P-EAGLE, DFlash / Domino /
-JetSpec, DSpark) accept the same top-level `fp8:` block as the SFT recipes (see
+All spec-decode recipes (EAGLE-1/2, EAGLE-3, P-EAGLE, DFlash, Domino,
+JetSpec, and DSpark) accept the same top-level `fp8:` block as the SFT recipes (refer to
 `components/quantization/fp8.py`). When enabled, the draft's `nn.Linear` layers
-are swapped to torchao `Float8Linear` before the DDP / FSDP2 wrap, so the
-draft's forward and backward GEMMs run in FP8. Requires SM89+ (H100 or newer);
+are swapped to torchao `Float8Linear` before the DDP or FSDP2 wrap, so the
+draft's forward and backward GEMMs run in FP8. Requires SM89+ (H100 or newer).
 `emulate: true` runs the FP8 numerics on older GPUs for testing. The frozen
 target model is never converted (it already supports FP8-quantized checkpoints
-through dequant-on-load in the DSpark V4 / GLM path). Linears with a weight dim not
+through dequant-on-load in the DSpark V4 and GLM paths). Linears with a weight dim not
 divisible by 16 are skipped automatically. Use `filter_fqns` to exclude more
 (for example, `["lm_head"]`). On DSpark's FSDP2 path, `enable_fsdp_float8_all_gather`
 and `precompute_float8_dynamic_scale_for_fsdp` reduce the cost of computing
-scales at each step. The SFT recipes use the same optimization. See
+scales at each step. The SFT recipes use the same optimization. Refer to
 `eagle3/qwen3_eagle3_fp8.yaml`.
 
 **Pair `fp8:` with `compile:`.** The recipes also accept the SFT recipes'
@@ -198,23 +207,23 @@ the same run).
 ### LoRA Draft Adaptation (EAGLE-3 Only)
 
 The EAGLE-3 recipe accepts the SFT recipes' `peft:` block (`PeftConfig`). The
-base draft is frozen and only `lora_A`/`lora_B` adapters train. Checkpoints are
+base draft is frozen and only `lora_A` and `lora_B` adapters train. Checkpoints are
 adapter-only (`adapter_model.safetensors` through the standard PEFT checkpoint
 path). This is for adapting an existing draft to a new domain or dataset:
 point `recipe_args.draft_weights_path` at the consolidated safetensors export
-of a trained draft to warm-start the base weights (adapters over a randomly
+of a trained draft to warm-start the base weights. Adapters over a randomly
 initialized draft are pointless. `draft_weights_path` also works without
-`peft:` for full-FT continued training). With a compressed draft vocab the
+`peft:` for full fine-tuning continued training. With a compressed draft vocab the
 base run's token mapping must be reused through `selected_token_ids_path` (the
 frozen `lm_head` rows are tied to it). A differing mapping fails fast at
 load. The final checkpoint of a LoRA run also exports the merged
-draft to `model/consolidated` (serve-ready, same layout as full-FT runs), so
+draft to `model/consolidated` (serve-ready, same layout as full fine-tuning runs), so
 no external merge step is needed. Not supported with `parallel_drafting`
 (P-EAGLE trains `mask_hidden` and the embeddings, which the LoRA freeze would
 lock), with `freeze_embeddings: false` (same freeze conflict), with `fp8:`,
-or in the DFlash-family / DSpark / EAGLE-1/2 recipes (rejected explicitly.
-Their drafts carry trainable non-LoRA heads that the freeze would silently
-lock, and only EAGLE-3 implements the warm start). See
+or in the DFlash-family, DSpark, and EAGLE-1/2 recipes. These recipes are
+rejected explicitly because their drafts carry trainable non-LoRA heads that the freeze would silently
+lock. Refer to
 `eagle3/qwen3_eagle3_lora.yaml`.
 
 ## Target Backends
@@ -225,7 +234,7 @@ target distribution). EAGLE-3 supports three ways to run it.
 | Backend | `recipe_args.target_model_backend` | When to Use |
 |---|---|---|
 | **Co-located (default)** | `colocated` | Target and draft share the same GPUs. Simplest, default for every config. |
-| **Remote** | `remote` | Target served on separate GPUs/host. Training streams supervision over HTTP (control) and NCCL (data, with a binary wire fallback). Numerically identical to co-located. |
+| **Remote** | `remote` | Target served on separate GPUs or hosts. Training streams supervision over HTTP (control) and NCCL (data, with a binary wire fallback). Numerically identical to co-located. |
 | **Offline cache** | set `cached_target_path` | Precompute target outputs once to disk, then train without the target loaded. Disk-heavy and largely superseded by the remote backend. |
 
 Remote serving (`eagle3/llama_eagle3_remote.yaml`): start a server first, then
@@ -247,6 +256,114 @@ Offline cache is produced by `precompute_eagle3.py`
 then consumed through `cached_target_path`. DSpark also supports a text-only offline cache through `precompute_dspark.py`
 for HF-loadable single-process text targets.
 
+For a dense EAGLE-3 target that fits on one GPU, run offline precompute across
+several GPUs on the same node. Each rank loads a target replica and writes its
+own global shard indices directly into the cache directory.
+
+```bash
+TARGET=/models/Qwen3-4B
+DATA=/data/target-responses.jsonl
+CACHE=/data/eagle3-qwen3-4b
+PRECOMPUTE_ARGS=(
+  --target-model "$TARGET" --input-data "$DATA" --output-dir "$CACHE"
+  --seq-length 256 --batch-size 4 --shard-size 64
+  --draft-vocab-size 8192 --target-probs-topk 64 --dtype bf16
+)
+
+# Start on two GPUs.
+CUDA_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc-per-node=2 \
+  -m nemo_automodel.components.speculative.precompute_eagle3 "${PRECOMPUTE_ARGS[@]}"
+
+# After an interruption, fill the missing shards on one GPU.
+CUDA_VISIBLE_DEVICES=0 torchrun --standalone --nproc-per-node=1 \
+  -m nemo_automodel.components.speculative.precompute_eagle3 "${PRECOMPUTE_ARGS[@]}" --resume
+```
+
+Use one active job per cache directory and keep the target and dataset
+snapshots, device type, and precompute settings fixed across resumes.
+`--batch-size` is per rank and must divide `--shard-size`. Before writing,
+`--resume` checks the manifest and all committed shard headers, then spreads
+the missing shards evenly across ranks. The smaller draft vocabulary is
+derived from the entire dataset, including completed shards. If a run stopped
+before committing any shards, start again without `--resume` to change settings
+in the same directory. After precompute finishes, set
+`recipe_args.cached_target_path` to `$CACHE` in the training recipe.
+
+DSpark supports the co-located and remote backends too. Its remote server,
+`serve_dspark_target`, reads the same YAML as the training run, so both sides
+load the same target and capture layers. At setup, the trainer still checks the
+served layer count, hidden size, vocab size, and `target_layer_ids` against its
+config. The server captures the features with the same code as the co-located
+path, so training is numerically unchanged. Refer to
+`dspark/qwen3_0.6b_dspark_remote.yaml`:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python -m nemo_automodel.recipes.speculative_decoding.serve_dspark_target -c examples/speculative/dspark/qwen3_0.6b_dspark_remote.yaml
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=1 torchrun --nproc_per_node=1 -m nemo_automodel.recipes.speculative_decoding.train_dspark -c examples/speculative/dspark/qwen3_0.6b_dspark_remote.yaml
+```
+
+The server listens on `target_server.host` and `target_server.port` (default
+`0.0.0.0:8001`) and runs the target in a single process. The DSpark remote
+backend does not prefetch (`target_prefetch_depth` is EAGLE-3 only) and does not
+support sequence packing, multimodal targets, context parallelism, or
+`cached_target_path`. Serving targets that need an expert-parallel mesh across
+several GPUs (DeepSeek V4 and V4.1, GLM-5.2, and Kimi K3) is tracked in issue #4325.
+
+The loss-mask options live under `recipe_args` in the speculative recipes (not under a
+`dataset:` block): `mask_reasoning_content` drops rendered reasoning traces from the loss, and
+`mask_generation_prompt` drops the prefix of each assistant turn that the chat template's
+generation prompt supplies at inference (the role header and any empty reasoning block such as the
+`<think>\n\n</think>\n\n` Qwen3 inserts). Only a generation prompt the template appends to the
+unchanged conversation prefix, and that the rendered turn reproduces in full, is removed. Anything
+else leaves the turn supervised. Both default to `false`. The offline cache stores the loss mask,
+so a cache is tied to the options it was produced with: the producer takes the same two flags,
+records them in the manifest, and the cached trainer refuses to start when the recipe setting
+differs from the manifest. To train with `mask_generation_prompt` on a cache, pass the flag at
+both ends.
+
+Both options locate assistant turns by rendering conversation prefixes, like answer-only
+masking on a template without `{% generation %}` blocks, so they need a template that renders
+earlier turns the same way as the conversation grows. The stock Qwen3 template (`Qwen/Qwen3-8B`)
+does not: it drops the `<think>` block from every assistant turn before the last user query, so
+a multi-turn sample fails while rendering its first assistant turn, whether or not the flags are
+set. With that template keep the data single-turn (PerfectBlend holds 2–72-turn conversations),
+or supply a prefix-stable or `{% generation %}` template. Qwen3-Instruct-2507 renders history
+stably and needs no filtering.
+
+```python
+from pathlib import Path
+from datasets import load_dataset
+
+def single_turn(row):
+    roles = [m["role"] for m in row["messages"]]
+    return roles.count("assistant") == 1 and roles[-1] == "assistant"
+
+out = Path("./cache/dataset/perfectblend-qwen3-8b-regen-single-turn")
+out.mkdir(parents=True, exist_ok=True)
+ds = load_dataset("./cache/dataset/perfectblend-qwen3-8b-regen-messages", split="train")
+ds.filter(single_turn).to_parquet(out / "train.parquet")
+```
+
+```bash
+python -m nemo_automodel.components.speculative.precompute_eagle3 \
+  --target-model Qwen/Qwen3-8B \
+  --input-data ./cache/dataset/perfectblend-qwen3-8b-regen-single-turn \
+  --output-dir ./cache/eagle3_qwen3_8b_maskgen \
+  --mask-generation-prompt
+```
+
+```yaml
+recipe_args:
+  cached_target_path: ./cache/eagle3_qwen3_8b_maskgen
+  mask_generation_prompt: true
+```
+
+The online backends (`colocated`, `remote`) need only the `recipe_args` key, under the same
+template constraint. Refer to the commented line in `eagle3/qwen3_eagle3_perfectblend.yaml`.
+
 For DSpark targets too large to fit on one node (DeepSeek-V4-Flash, GLM-5.2), a
 **distributed** precompute (`precompute_dspark_dist.py`) loads the target frozen
 through the same expert-parallel and FSDP2 path as online training and writes the
@@ -257,12 +374,12 @@ own global-indexed shards straight into the shared `cache_output_dir` (no merge 
 ```bash
 torchrun --nnodes=4 --node-rank=0 --nproc_per_node=8 \
   --master-addr=<NODE0_IP> --master-port=29500 \
-  -m nemo_automodel.recipes.llm.precompute_dspark_dist \
+  -m nemo_automodel.recipes.speculative_decoding.precompute_dspark_dist \
   -c examples/speculative/dspark/deepseek_v4_flash_dspark_precompute.yaml
 ```
 
 Then set the matching training config's `recipe_args.cached_target_path` to that
-`cache_output_dir` to train the draft with no live target. See
+`cache_output_dir` to train the draft with no live target. Refer to
 `dspark/deepseek_v4_flash_dspark_precompute.yaml` and
 `dspark/glm_5.2_dspark_precompute.yaml`.
 
@@ -298,9 +415,9 @@ OpenAI-compatible server works too.
    python -m nemo_automodel.components.speculative.regenerate --input-data Aeala/ShareGPT_Vicuna_unfiltered --output-dir ./regenerated/sharegpt_llama31_8b --target-server http://localhost:30000/v1 --model meta-llama/Llama-3.1-8B-Instruct --concurrency 64 --shard-size 1000
    ```
 
-For each sample the script loads the `messages` column (HF Hub id, local
+For each sample the script loads the `messages` column (HF Hub ID, local
 parquet, or JSON/JSONL, same loader as `ChatDataset`), drops every trailing
-`assistant` turn while keeping the leading `system / user / ...` context
+`assistant` turn while keeping the leading `system`, `user`, and later context
 (intermediate assistant turns in multi-turn conversations are kept), calls
 `/v1/chat/completions` on the target with that prompt, appends the response as the
 new assistant turn, and writes the rebuilt conversations to `shard-NNNNNN.parquet`
@@ -326,14 +443,14 @@ recipe_args:
 
 | Flag | Default | Notes |
 |---|---|---|
-| `--concurrency` | 32 | In-flight requests; raise to saturate the target server. |
+| `--concurrency` | 32 | In-flight requests. Raise to saturate the target server. |
 | `--shard-size` | 1000 | Smaller shards mean more frequent checkpointing and more files. |
 | `--max-new-tokens` | 1024 | Cap per-answer length. |
-| `--temperature` | 0.0 | Greedy by default; drafters are typically trained against argmax answers. |
+| `--temperature` | 0.0 | Greedy by default. Drafters are typically trained against argmax answers. |
 | `--top-p` | 1.0 | Only relevant with `temperature > 0`. |
-| `--timeout-s` | 600 | Per-request timeout; bump for very long generations. |
+| `--timeout-s` | 600 | Per-request timeout. Bump for very long generations. |
 | `--max-retries` | 3 | Retries on 5xx, 429, and transport errors with exponential backoff. |
-| `--split` | `train` | Supports HF slice syntax, e.g., `train[:10000]`. |
+| `--split` | `train` | Supports HF slice syntax, for example, `train[:10000]`. |
 | `--shuffle-seed` | unset | Optional shuffle before slicing. |
 
 ### Regeneration Pitfalls
@@ -345,7 +462,7 @@ recipe_args:
   script retries then fails on the first batch.
 - **Tokenizer mismatch.** The regenerated dataset is consumed by `ChatDataset`,
   which applies the target model's chat template at training time. Make sure the
-  recipe's tokenizer comes from the same model id you used for `--model`, or the
+  recipe's tokenizer comes from the same model ID you used for `--model`, or the
   loss-mask alignment silently drifts.
 
 Datasets are consumed by `ChatDataset`: a `messages` list of `{role, content}`,
@@ -364,10 +481,10 @@ setup rather than training something subtly wrong.
 | Constraint | Applies To |
 |---|---|
 | Cannot combine with sequence packing (`packed_sequence_size > 0`). CP shards the sequence and strips the block-causal mask packing relies on | EAGLE-1/2, EAGLE-3, DFlash, DSpark |
-| Co-located target backend only; the remote backend runs the target out-of-process | EAGLE-3 |
+| Co-located target backend only. The remote backend runs the target out-of-process | EAGLE-3 |
 | Cannot combine with tensor parallelism (`tp_size > 1`) | DFlash |
 | Dense Qwen3-style draft only | DSpark |
-| EAGLE-3 draft attention must be the `Eagle3LlamaAttention` ring path; architectures without it (the DeepSeek MLA draft) raise `NotImplementedError` | EAGLE-3 |
+| EAGLE-3 draft attention must be the `Eagle3LlamaAttention` ring path. Architectures without it (the DeepSeek MLA draft) raise `NotImplementedError` | EAGLE-3 |
 
 ## During-Training Tools (EAGLE-3)
 
@@ -440,8 +557,8 @@ server-cumulative average.
 ### vLLM
 
 `serve_vllm.py` is the vLLM companion. It serves EAGLE-3, P-EAGLE (vLLM's
-parallel-drafting runtime, vLLM >= 0.16), and the DFlash family (vLLM's `dflash`
-method, vLLM >= 0.20):
+parallel-drafting runtime, vLLM 0.16 or later), and the DFlash family (vLLM's `dflash`
+method, vLLM 0.20 or later):
 
 ```bash
 python -m nemo_automodel.components.speculative.serve_vllm --target Qwen/Qwen3-8B --draft /path/to/run/epoch_0_step_1000 --port 8000
@@ -454,9 +571,9 @@ vLLM's registered names, and `--num-speculative-tokens` defaults to `num_depths`
 resolved `vllm serve` command without launching. DFlash notes: vLLM reserves
 `1 + K` query tokens per sequence, so a large block size might need a smaller
 `--max-num-seqs` (forward it through the trailing extra args, for example,
-`-- --max-num-seqs 32`); a JetSpec draft carries `dflash_config.causal=true` so
+`-- --max-num-seqs 32`). A JetSpec draft carries `dflash_config.causal=true` so
 vLLM matches its causal in-block attention (pass `--dflash-causal` for
-checkpoints trained before the recipe stamped it); Domino drafts are rejected
+checkpoints trained before the recipe stamped it). Domino drafts are rejected
 because their GRU correction head has no vLLM runtime.
 
 `bench_vllm.py` measures the same metrics against a running vLLM server, reading
@@ -478,23 +595,23 @@ python -m nemo_automodel.components.speculative.bench_vllm --server http://local
 python -m nemo_automodel.components.speculative.bench_sweep --engine sglang --server http://localhost:30000 --model meta-llama/Llama-3.1-8B-Instruct
 ```
 
-The default suite is the four benchmarks the EAGLE / EAGLE-2 papers report
+The default suite is the four benchmarks the EAGLE and EAGLE-2 papers report
 acceptance and speedup on: MT-Bench (first turn), HumanEval (code), GSM8K
 (math), and Alpaca (single-turn instruction-following). None of these ship a
 chat-messages column, so each is read through `--prompt-column` (a raw text field
 wrapped into a fresh single-turn user message) rather than
-`--messages-column`; both flags are also available on `bench_sglang.py` /
-`bench_vllm.py` directly for a single custom dataset. Pass `--engine vllm` to
+`--messages-column`. Both flags are also available on `bench_sglang.py`
+and `bench_vllm.py` directly for a single custom dataset. Pass `--engine vllm` to
 sweep a vLLM server instead, `--baseline-server` for the speedup column,
 `--datasets <name...>` to run a subset, and `--datasets-config <path.yaml>` to
-swap in an entirely custom dataset list (see
+swap in an entirely custom dataset list (refer to
 `bench_sweep/spec_bench_datasets.yaml`, which mirrors the built-in default and
 doubles as a template). One dataset failing to load or benchmark is reported
 as an error row and excluded from the aggregate rather than aborting the sweep.
 
 **`--engine sglang` caveat with more than one dataset:** SGLang's
 `avg_spec_accept_length` is a server-cumulative running average with no
-reset/delta API, so sweeping several datasets against one live SGLang server
+reset or delta API, so sweeping several datasets against one live SGLang server
 means every dataset after the first reports a blend with prior datasets'
 traffic, not an independent number (a warning is logged when this applies).
 Restart the server between datasets for independent numbers, or use
@@ -506,20 +623,22 @@ such caveat.
 | Draft | SGLang | vLLM |
 |---|---|---|
 | EAGLE-1/2/3, EAGLE-3.1 | yes | yes |
-| P-EAGLE | no (tracked upstream) | yes (parallel-drafting runtime, >= 0.16) |
-| DFlash, JetSpec | no | yes (`dflash` method, >= 0.20) |
+| EAGLE-4 | through the EAGLE-4 engine plugin, after `export_eagle4` (stock SGLang has no EAGLE-4 runtime) | through the EAGLE-4 engine plugin, after `export_eagle4` (stock vLLM has no EAGLE-4 runtime) |
+| P-EAGLE | no (tracked upstream) | yes (parallel-drafting runtime, 0.16 or later) |
+| DFlash, JetSpec | no | yes (`dflash` method, 0.20 or later) |
 | DFlash 2 | not yet wired here (`--speculative-algorithm DFLASH` upstream) | not yet wired here (`dflash` method upstream) |
 | Domino | no | no (the GRU correction head has no engine runtime) |
 | DSpark | no | not yet (runtime in development upstream, unreleased) |
+| DFly2 | no | not yet (runtime in development upstream, unreleased) |
 
 `serve_sglang.py` rejects P-EAGLE drafts with an actionable error. Serve those on
 vLLM.
 
 ## Config Reference (EAGLE-Style Schema)
 
-EAGLE-1/2/3/3.1, P-EAGLE, and the LLM DFlash recipe share one schema. The DFlash
-**DLLM SFT** configs under `../dllm_sft/` use the standard AutoModel SFT schema
-(`step_scheduler` / `model._target_` / `dataset._target_` / `dllm` / `dflash`
+EAGLE-1, EAGLE-2, EAGLE-3, EAGLE-3.1, P-EAGLE, and the LLM DFlash recipe share one schema. The DFlash
+**DLLM SFT** configs under `../dllm_sft/` use the standard NeMo AutoModel SFT schema
+(`step_scheduler`, `model._target_`, `dataset._target_`, `dllm`, and `dflash`
 blocks) instead.
 
 ### Top-Level Sections
@@ -532,9 +651,9 @@ blocks) instead.
 | `distributed` | Optional; only for MoE / large targets. `strategy: fsdp2`, `tp_size`, `pp_size`, `cp_size`, `ep_size`, `activation_checkpointing`, `sequence_parallel`. Absent means DDP. |
 | `optimizer` | `lr`, `betas`, `weight_decay`, optional `warmup_ratio` (0.05), `min_lr_ratio` (0.1). |
 | `checkpoint` | `enabled`, `checkpoint_dir`, `model_save_format: safetensors`, `save_consolidated`, optional `restore_from` (`LATEST` / subdir / path). |
-| `fp8` | Optional; torchao FP8 draft training, same surface as the SFT recipes. See [FP8 Draft Training](#fp8-draft-training). |
+| `fp8` | Optional; torchao FP8 draft training, same surface as the SFT recipes. Refer to [FP8 Draft Training](#fp8-draft-training). |
 | `compile` | Optional; in-place torch.compile of the draft (`CompileConfig`). Strongly recommended with `fp8`. |
-| `peft` | Optional, EAGLE-3 only; LoRA draft adaptation (`PeftConfig`). See [LoRA Draft Adaptation (EAGLE-3 Only)](#lora-draft-adaptation-eagle-3-only). |
+| `peft` | Optional, EAGLE-3 only; LoRA draft adaptation (`PeftConfig`). Refer to [LoRA Draft Adaptation (EAGLE-3 Only)](#lora-draft-adaptation-eagle-3-only). |
 | `wandb` | Optional; `project`, `entity`, `name`. |
 
 ### DFlash-Family Validation Metrics
@@ -545,8 +664,8 @@ block-weighted `val_accept_len`. Domino also reports final-head and base-head
 loss, base accuracy, and base acceptance length. DFlash 2 reports its two loss
 terms (`val_base_loss`, `val_selector_loss`), the backbone's own top-1 accuracy
 and acceptance length (`val_base_accuracy`, `val_base_accept_len`), and
-`val_candidate_recall` -- how often the true token is in the top-k candidate
-list, the ceiling the selector can reach. The reductions sum raw token and block
+`val_candidate_recall` (how often the true token is in the top-k candidate
+list, the ceiling the selector can reach). The reductions sum raw token and block
 statistics across ranks before division, so uneven valid-token counts do not
 bias the result.
 
@@ -575,14 +694,16 @@ checkpoint cadence: `ckpt_every_steps`, `save_checkpoint_every_epoch`.
 | `aux_layer_ids` | EAGLE-3 | Override the default low/mid/high recipe `[1, n//2-1, n-4]`. |
 | `draft_attn_implementation` | EAGLE-3 | `eager` (default) or `flash_attention_2`. |
 | `fc_norm`, `norm_output` | EAGLE-3.1 | Both default false; either alone is a valid intermediate config. |
-| `draft_weights_path` | EAGLE-3 | Warm-start the draft from a consolidated safetensors export (file or directory); required for meaningful LoRA adaptation. |
-| `target_model_backend`, `remote_urls`, `target_prefetch_depth`, `remote_timeout`, `remote_max_retries` | EAGLE-3 remote | See [Target Backends](#target-backends). |
+| `eagle4.sliding_window`, `eagle4.candidate_head.{rank,num_candidates}` | EAGLE-4 | `candidate_head` selects stage 2 and needs `draft_weights_path`; leave `draft_vocab_size` unset. |
+| `draft_weights_path` | EAGLE-3 / DSpark | Warm-start the draft from a consolidated safetensors export (file or directory); required for meaningful LoRA adaptation. DSpark also reads released drafts. Refer to the [DSpark guide](../../docs/guides/speculative/dspark.mdx). |
+| `target_model_backend`, `remote_urls`, `remote_timeout`, `remote_max_retries` | EAGLE-3 / DSpark remote | Refer to [Target Backends](#target-backends). `target_prefetch_depth` is EAGLE-3 only. |
 | `cached_target_path` | EAGLE-3 / DSpark offline | Path to a cache produced by `precompute_eagle3.py`, `precompute_dspark.py`, or (large sharded targets) `precompute_dspark_dist.py`. |
 | `parallel_drafting`, `num_depths`, `num_draft_layers`, `down_sample_ratio`, `down_sample_ratio_min`, `mask_token_id`, `sequence_partitions` | P-EAGLE | `mask_token_id` is required (no default). `sequence_partitions > 1` splits each sequence by dependency lineage to bound long-context memory. |
 | `block_size`, `num_anchors`, `loss_decay_gamma`, `mask_token_id`, `target_layer_ids`, `attention_backend` | DFlash (LLM recipe) | Block drafting knobs. |
 | `conv_kernel_size`, `conv_group_size`, `selector_rank`, `selector_top_k`, `selector_loss_weight` | DFlash 2 | Convolution and path-selector knobs on top of the DFlash set. |
 | `draft_sliding_window` | DFlash family | Bounds how far back a block reads the target context; unset attends over the whole prefix. |
 | `draft_num_attention_heads`, `draft_num_key_value_heads`, `draft_head_dim` | DFlash family | Size the draft's attention independently of the target's; default to the target's shape. |
+| `output_multiplier`, `final_logit_softcapping`, `input_embedding_scale` | DFlash family | The target's logit/embedding transforms, applied in both training and decoding. Identity unless set; the published Muse Glimmer drafter ships a multiplier and a softcap. |
 | `emb_dim`, `gru_hidden_dim`, `pure_draft_prefix_len`, `shift_label` | Domino | Correction-head knobs on top of the DFlash set. |
 | `kd_temperature`, `kd_chunk_size` | JetSpec | Forward-KL distillation knobs on top of the DFlash set. |
 | `markov_rank`, `markov_head_type`, `confidence_head_alpha`, `confidence_head_with_markov`, `ce_loss_alpha` | DSpark | Markov / confidence-head knobs on top of the block-drafting set (`block_size`, `num_anchors`, `mask_token_id`, `target_layer_ids`, and so on). |
@@ -591,9 +712,9 @@ checkpoint cadence: `ckpt_every_steps`, `save_checkpoint_every_epoch`.
 
 The following tree shows the configs in this folder:
 
-```
+```text
 examples/speculative/
-  eagle1/    eagle2/    eagle3/    eagle3_1/    p-eagle/
+  eagle1/    eagle2/    eagle3/    eagle3_1/    eagle4/    p-eagle/
   dflash/                     # DFlash + DFlash 2 (qwen3_dflash2.yaml,
                               #   qwen3_8_27b_dflash2.yaml)
                               #   + Domino (qwen3_domino.yaml) configs
@@ -605,7 +726,7 @@ examples/dllm_sft/            # DFlash DLLM SFT configs (standard SFT schema)
 
 The following tree shows the implementation layout:
 
-```
+```text
 nemo_automodel/components/speculative/
   eagle/        core(.py/_v12), draft_llama(.py/_v12), draft_gpt_oss,
                 draft_deepseek, draft_gemma, draft_kimi_k3, backend, registry,
@@ -616,7 +737,8 @@ nemo_automodel/components/speculative/
   dflash/       core, dflash2_core, domino_core, jetspec_core, draft_qwen3,
                 draft_qwen3_dflash2, registry, target
   dspark/       core, draft_qwen3, draft_deepseek_v4, draft_glm_5_2,
-                draft_gemma4, draft_minimax_m3, markov_head, registry, target
+                draft_gemma4, markov_head, registry, target,
+                remote                      # remote target server logic + client
   regenerate.py            # dataset regeneration with the target model
   regen_loop.py            # on-policy regeneration during training (regen block)
   decode_eval.py           # periodic real accept-length eval (decode_eval block)
@@ -629,7 +751,10 @@ nemo_automodel/components/speculative/
   bench_sglang.py          # acceptance-length / speedup benchmark (SGLang)
   bench_vllm.py            # acceptance-length / speedup benchmark (vLLM)
   bench_sweep.py           # multi-dataset acceptance-length sweep (either engine)
-nemo_automodel/recipes/llm/
+nemo_automodel/recipes/speculative_decoding/
   train_eagle1.py  train_eagle2.py  train_eagle3.py  peagle_recipe.py
-  train_dflash.py  train_domino.py  train_jetspec.py  train_dspark.py
+  train_dflash.py  train_dflash2.py  train_domino.py  train_jetspec.py
+  train_dspark.py  train_vispec.py
+  precompute_dspark_dist.py                 # offline DSpark target precompute
+  serve_dspark_target.py                    # remote DSpark target server
 ```

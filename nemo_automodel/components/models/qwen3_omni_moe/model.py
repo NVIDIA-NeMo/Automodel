@@ -1,4 +1,5 @@
 # Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+# Copyright 2025 The Qwen team, Alibaba Group and the HuggingFace Inc. team. All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -12,15 +13,32 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Qwen3-Omni-MoE Thinker on the NeMo MoE text backbone.
+
+``Qwen3OmniMoeThinkerForConditionalGeneration.get_audio_features``,
+``get_placeholder_mask``, ``get_image_features`` and ``get_video_features`` are
+adapted from the methods of the same names on ``Qwen3OmniMoeThinkerModel`` in
+Hugging Face Transformers (Apache-2.0), release v5.22.2, commit
+6d195c6262a0ac2ef44f7b9a308617562286ff45, file
+src/transformers/models/qwen3_omni_moe/modeling_qwen3_omni_moe.py:
+https://github.com/huggingface/transformers/blob/6d195c6262a0ac2ef44f7b9a308617562286ff45/src/transformers/models/qwen3_omni_moe/modeling_qwen3_omni_moe.py
+"""
+
 from dataclasses import dataclass
 from typing import Any, Union
 
 import torch
 import torch.nn as nn
-from transformers.modeling_outputs import CausalLMOutputWithPast
+from transformers.modeling_outputs import BaseModelOutputWithPooling, CausalLMOutputWithPast
 from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import (
+    Qwen3OmniMoeAudioEncoderConfig,
     Qwen3OmniMoeTextConfig,
     Qwen3OmniMoeThinkerConfig,
+    Qwen3OmniMoeVisionEncoderConfig,
+)
+from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import BaseModelOutputWithDeepstackFeatures
+from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import (
+    Qwen3OmniMoeAudioEncoder as HFQwen3OmniMoeAudioEncoder,
 )
 from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import (
     Qwen3OmniMoeThinkerForConditionalGeneration as HFQwen3OmniMoeThinkerForConditionalGeneration,
@@ -28,14 +46,20 @@ from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import (
 from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import (
     Qwen3OmniMoeThinkerTextRotaryEmbedding as HFQwen3OmniMoeThinkerTextRotaryEmbedding,
 )
+from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import (
+    Qwen3OmniMoeVisionEncoder as HFQwen3OmniMoeVisionEncoder,
+)
+from transformers.processing_utils import Unpack
+from transformers.utils import TransformersKwargs, torch_compilable_check
 
-from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module, initialize_rms_norm_module
+from nemo_automodel.components.models.common import BackendConfig, initialize_rms_norm_module
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
+from nemo_automodel.components.models.common.lm_head import LMHead, slice_logits_to_keep
 from nemo_automodel.components.models.common.tie_word_embeddings import (
     TieSupport,
     reject_unsupported_tie_word_embeddings,
 )
-from nemo_automodel.components.models.common.utils import cast_model_to_dtype, compute_lm_head_logits
+from nemo_automodel.components.models.common.utils import cast_model_to_dtype
 from nemo_automodel.components.models.qwen3_moe.model import Block
 from nemo_automodel.components.models.qwen3_omni_moe.state_dict_adapter import Qwen3OmniMoeStateDictAdapter
 from nemo_automodel.components.moe.config import MoEConfig
@@ -135,13 +159,26 @@ class Qwen3OmniMoeThinkerTextModel(
         deepstack_visual_embeds: list[torch.Tensor] | None = None,
         **attn_kwargs: Any,
     ) -> torch.Tensor:
-        r"""
-        visual_pos_masks (`torch.Tensor` of shape `(batch_size, seqlen)`, *optional*):
-            The mask of the visual positions.
-        deepstack_visual_embeds (`list[torch.Tensor]`, *optional*):
-            The deepstack visual embeddings. The shape is (num_layers, visual_seqlen, embed_dim).
-            The feature is extracted from the different visual encoder layers, and fed to the decoder
-            hidden states. It's from the paper DeepStack(https://arxiv.org/abs/2406.04334).
+        r"""Run the thinker text decoder; packed (THD) input comes back batched.
+
+        Args:
+            input_ids: Optional token IDs of shape [batch, sequence], or packed [tokens].
+            inputs_embeds: Optional embeddings of shape [batch, sequence, hidden], or packed [tokens, hidden].
+            position_ids: Optional positions of shape [batch, sequence] or [axes, batch, sequence], with 3
+                multimodal rotary axes (a 4th leading axis is dropped); packed input passes the thinker's
+                squeezed positions.
+            attention_mask: Tensor of shape [batch, sequence], 1 at valid tokens and 0 at padding; the decoder
+                derives the MoE padding mask from it.
+            padding_mask: Ignored; the MoE padding mask is derived from attention_mask.
+            visual_pos_masks: Optional bool mask of shape [batch, sequence, 1], true at visual placeholder tokens;
+                only its [..., 0] slice is read.
+            deepstack_visual_embeds: Optional list with one Tensor of shape [visual_tokens, hidden] per DeepStack
+                level (https://arxiv.org/abs/2406.04334), taken from successive vision-encoder layers; entry i is
+                added to the visual-token hidden states after decoder layer i.
+            **attn_kwargs: Backend metadata, including packed sequence boundaries.
+
+        Returns:
+            Hidden states of shape [batch, sequence, hidden], or [1, tokens, hidden] for packed input.
         """
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
@@ -190,7 +227,8 @@ class Qwen3OmniMoeThinkerTextModel(
                 )
 
         hidden_states = self.norm(hidden_states)
-
+        if hidden_states.dim() == 2:  # packed (THD) [tokens, hidden] -> [1, tokens, hidden]
+            hidden_states = hidden_states.unsqueeze(0)
         return hidden_states
 
     def _deepstack_process(self, hidden_states, visual_pos_masks, visual_embeds):
@@ -259,7 +297,9 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         config: Qwen3OmniMoeThinkerConfig,
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
-        **kwargs,
+        *,
+        logits_dtype: torch.dtype | None = None,
+        moe_overrides: dict | None = None,
     ):
         base_config = config.thinker_config if hasattr(config, "thinker_config") else config
         backend = backend or BackendConfig()
@@ -286,13 +326,23 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         self.backend = backend
 
         text_config = base_config.text_config if hasattr(base_config, "text_config") else base_config
-        moe_overrides = kwargs.pop("moe_overrides", None)
         self.model = Qwen3OmniMoeThinkerTextModel(
             text_config, backend=self.backend, moe_config=moe_config, moe_overrides=moe_overrides
         )
+        # transformers 5.22 moved the vision/audio towers into the inner thinker model and
+        # routes get_image/get_video/get_audio_features through ``self.model``, which here is
+        # the NeMo text model without towers. Build both towers on the thinker, eagerly and
+        # under their pre-5.22 names, so they stay registered submodules: weight-initialized,
+        # device/dtype-moved, deep-copied, and checkpointed with the rest of the model. Unit
+        # tests that stub the HF ``__init__`` pass bare-namespace sub-configs, which
+        # ``_from_config`` cannot consume; construction is skipped for those.
+        if isinstance(getattr(base_config, "vision_config", None), Qwen3OmniMoeVisionEncoderConfig):
+            self.visual = HFQwen3OmniMoeVisionEncoder._from_config(base_config.vision_config)
+        if isinstance(getattr(base_config, "audio_config", None), Qwen3OmniMoeAudioEncoderConfig):
+            self.audio_tower = HFQwen3OmniMoeAudioEncoder._from_config(base_config.audio_config)
         model_dtype = get_dtype(getattr(text_config, "torch_dtype", None), torch.bfloat16)
-        self.lm_head = initialize_linear_module(
-            self.backend.linear, text_config.hidden_size, text_config.vocab_size, bias=False, dtype=model_dtype
+        self.lm_head = LMHead(
+            text_config.hidden_size, text_config.vocab_size, dtype=model_dtype, logits_dtype=logits_dtype
         )
 
         self.vocab_size = text_config.vocab_size
@@ -325,6 +375,169 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
     def set_output_embeddings(self, new_embeddings):
         self.lm_head = new_embeddings
 
+    def get_audio_features(
+        self,
+        input_features: torch.Tensor,
+        feature_attention_mask: torch.Tensor | None = None,
+        audio_feature_lengths: torch.Tensor | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> BaseModelOutputWithPooling:
+        """Return audio features, calling the audio tower directly.
+
+        transformers 5.22's inherited implementation delegates to ``self.model`` (the
+        text model), which has no audio tower; call ``self.audio_tower`` here instead.
+
+        Args:
+            input_features: Tensor of shape [batch, mel_bins, frames] with log-mel features.
+            feature_attention_mask: Tensor of shape [batch, frames], 1 for valid frames. The
+                clip lengths always come from this mask, so it must be given.
+            audio_feature_lengths: Unused, as in Transformers, which also recomputes the
+                lengths from ``feature_attention_mask``.
+            **kwargs: Forwarded to the audio tower.
+
+        Returns:
+            The audio tower output. ``last_hidden_state`` and ``pooler_output`` are the same
+            Tensor of shape [audio_tokens, hidden]: the tokens of all clips, concatenated in
+            batch order.
+        """
+        if feature_attention_mask is not None:
+            audio_feature_lengths = torch.sum(feature_attention_mask, dim=1)
+            input_features = input_features.permute(0, 2, 1)[feature_attention_mask.bool()].permute(1, 0)
+        else:
+            audio_feature_lengths = None
+        feature_lens = audio_feature_lengths if audio_feature_lengths is not None else feature_attention_mask.sum(-1)
+        return self.audio_tower(input_features, feature_lens=feature_lens, return_dict=True, **kwargs)
+
+    def get_placeholder_mask(
+        self,
+        input_ids: torch.Tensor | None,
+        inputs_embeds: torch.Tensor,
+        image_features: torch.Tensor | None = None,
+        video_features: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Obtains multimodal placeholder mask from ``input_ids`` or ``inputs_embeds``.
+
+        Copied from transformers 5.22; the inherited accessor now lives on the text
+        model (``self.model``), which does not carry the token ids, so it is defined
+        here on the thinker.
+
+        Args:
+            input_ids: Tensor of shape [batch, sequence], or ``None`` to find the
+                placeholders by comparing ``inputs_embeds`` with their embeddings.
+            inputs_embeds: Tensor of shape [batch, sequence, hidden].
+            image_features: Tensor of shape [image_tokens, hidden]; its size must match
+                the number of image placeholders.
+            video_features: Tensor of shape [video_tokens, hidden]; its size must match
+                the number of video placeholders.
+
+        Returns:
+            The image, video and audio placeholder masks, each a bool Tensor of shape
+            [batch, sequence, 1] on the device of ``inputs_embeds``.
+        """
+        if input_ids is None:
+            special_image_mask = inputs_embeds == self.get_input_embeddings()(
+                torch.full((), self.config.image_token_id, dtype=torch.long, device=inputs_embeds.device)
+            )
+            special_image_mask = special_image_mask.all(-1)
+            special_video_mask = inputs_embeds == self.get_input_embeddings()(
+                torch.full((), self.config.video_token_id, dtype=torch.long, device=inputs_embeds.device)
+            )
+            special_video_mask = special_video_mask.all(-1)
+            special_audio_mask = (
+                inputs_embeds
+                == self.get_input_embeddings()(
+                    torch.full((), self.config.audio_token_id, dtype=torch.long, device=inputs_embeds.device)
+                )
+            ).all(-1)
+        else:
+            special_image_mask = input_ids == self.config.image_token_id
+            special_video_mask = input_ids == self.config.video_token_id
+            special_audio_mask = input_ids == self.config.audio_token_id
+
+        n_image_tokens = special_image_mask.sum()
+        special_image_mask = special_image_mask.unsqueeze(-1).to(inputs_embeds.device)
+        if image_features is not None:
+            torch_compilable_check(
+                n_image_tokens * inputs_embeds.shape[-1] == image_features.numel(),
+                f"Image features and image tokens do not match, tokens: {n_image_tokens}, features: {image_features.shape[0]}",
+            )
+
+        n_video_tokens = special_video_mask.sum()
+        special_video_mask = special_video_mask.unsqueeze(-1).to(inputs_embeds.device)
+        if video_features is not None:
+            torch_compilable_check(
+                n_video_tokens * inputs_embeds.shape[-1] == video_features.numel(),
+                f"Video features and video tokens do not match, tokens: {n_video_tokens}, features: {video_features.shape[0]}",
+            )
+
+        special_audio_mask = special_audio_mask.unsqueeze(-1).to(inputs_embeds.device)
+        return special_image_mask, special_video_mask, special_audio_mask
+
+    def get_image_features(
+        self,
+        pixel_values: torch.Tensor,
+        image_grid_thw: torch.Tensor,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> BaseModelOutputWithDeepstackFeatures:
+        """Return vision features for images, calling the vision tower directly.
+
+        transformers 5.22's inherited implementation delegates to ``self.model`` (the
+        text model), which has no vision tower; call ``self.visual`` here instead.
+
+        Args:
+            pixel_values: Tensor of shape [patches, patch_dim] with the flattened patches of
+                all images, where patch_dim is channels * temporal_patch_size * patch_size**2.
+            image_grid_thw: Tensor of shape [images, 3] with each image's temporal, height
+                and width patch counts.
+            **kwargs: Forwarded to the vision tower.
+
+        Returns:
+            The vision tower output. ``pooler_output`` is a tuple with one Tensor of shape
+            [image_tokens, hidden] per image, and ``deepstack_features`` holds one such
+            tuple per deepstack layer.
+        """
+        pixel_values = pixel_values.type(self.visual.dtype)
+        vision_outputs = self.visual(pixel_values, grid_thw=image_grid_thw, **kwargs)
+        split_sizes = (image_grid_thw.prod(-1) // self.visual.spatial_merge_size**2).tolist()
+        vision_outputs.pooler_output = torch.split(vision_outputs.pooler_output, split_sizes)
+        vision_outputs.deepstack_features = [
+            torch.split(feat, split_sizes) for feat in vision_outputs.deepstack_features
+        ]
+        return vision_outputs
+
+    def get_video_features(
+        self,
+        pixel_values_videos: torch.Tensor,
+        video_grid_thw: torch.Tensor,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> BaseModelOutputWithDeepstackFeatures:
+        """Return vision features for videos, calling the vision tower directly.
+
+        See :meth:`get_image_features` for why this bypasses the 5.22 ``self.model``
+        delegation.
+
+        Args:
+            pixel_values_videos: Tensor of shape [patches, patch_dim] with the flattened
+                patches of all videos, where patch_dim is
+                channels * temporal_patch_size * patch_size**2.
+            video_grid_thw: Tensor of shape [videos, 3] with each video's temporal, height
+                and width patch counts.
+            **kwargs: Forwarded to the vision tower.
+
+        Returns:
+            The vision tower output. ``pooler_output`` is a tuple with one Tensor of shape
+            [video_tokens, hidden] per video, and ``deepstack_features`` holds one such
+            tuple per deepstack layer.
+        """
+        pixel_values_videos = pixel_values_videos.type(self.visual.dtype)
+        vision_outputs = self.visual(pixel_values_videos, grid_thw=video_grid_thw, **kwargs)
+        split_sizes = (video_grid_thw.prod(-1) // self.visual.spatial_merge_size**2).tolist()
+        vision_outputs.pooler_output = torch.split(vision_outputs.pooler_output, split_sizes)
+        vision_outputs.deepstack_features = [
+            torch.split(feat, split_sizes) for feat in vision_outputs.deepstack_features
+        ]
+        return vision_outputs
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -350,23 +563,27 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         """Forward pass with multimodal fusion.
 
         Args:
-            input_ids: Input token IDs
-            input_features: Audio input features
-            pixel_values: Image pixel values
-            pixel_values_videos: Video pixel values
-            image_grid_thw: Image grid (temporal, height, width)
-            video_grid_thw: Video grid (temporal, height, width)
-            attention_mask: Attention mask
-            feature_attention_mask: Feature attention mask for audio
-            audio_feature_lengths: Audio feature lengths
-            position_ids: Position IDs (3D for MRoPE)
-            padding_mask: Padding mask
-            inputs_embeds: Optional pre-computed input embeddings
-            labels: Labels for loss computation
+            input_ids: Integer token IDs of shape [batch, sequence], or packed (THD) IDs of shape [1, tokens],
+                which this method squeezes to [tokens].
+            input_features: Audio features of shape [audios, mel_bins, frames].
+            pixel_values: Packed image patches of shape [image_patches, patch_features],
+                where patch_features flattens channels, temporal depth, height, and width.
+            pixel_values_videos: Packed video patches of shape [video_patches, patch_features].
+            image_grid_thw: Integer temporal/height/width grids of shape [images, 3].
+            video_grid_thw: Integer temporal/height/width grids of shape [videos, 3].
+            attention_mask: Padding mask of shape [batch, sequence].
+            feature_attention_mask: Valid audio frames of shape [audios, frames].
+            audio_feature_lengths: Valid frame counts of shape [audios].
+            position_ids: Rotary coordinates of shape [3, batch, sequence].
+            padding_mask: Optional bool mask of shape [batch, sequence], or [1, tokens] when packed, true at
+                padding; the decoder ignores it and derives padding from attention_mask.
+            inputs_embeds: Optional embeddings of shape [batch, sequence, hidden].
+            labels: Target token IDs of shape [batch, sequence].
             output_router_logits: Whether to output router logits
             use_audio_in_video: Whether audio is in video
-            video_second_per_grid: Seconds per grid for videos
-            logits_to_keep: If > 0, only compute logits for the last
+            video_second_per_grid: Temporal grid spacing of shape [videos].
+            logits_to_keep: Integer count or index tensor of shape [selected_positions].
+                If > 0, only compute logits for the last
                 ``logits_to_keep`` token positions (0 = all positions). Enables
                 memory-efficient fused cross-entropy by letting the recipe request
                 a single-position lm_head projection alongside the final hidden
@@ -377,9 +594,13 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
             **attn_kwargs: Additional attention arguments
 
         Returns:
-            Logits tensor, a dict with loss/aux_loss if labels provided, or a
-            :class:`~transformers.modeling_outputs.CausalLMOutputWithPast`
-            carrying the final hidden states when ``output_hidden_states`` is set.
+            With labels or ``output_router_logits``, a dict holding ``logits``, a scalar ``loss`` when labels are
+            given, a zero ``aux_loss`` when ``output_router_logits`` is set, and ``hidden_states`` when requested;
+            otherwise a CausalLMOutputWithPast when hidden states are requested, else the logits Tensor.
+            ``logits`` have shape [batch, kept, vocab], or [1, kept, vocab] for packed input, in the head's
+            ``logits_dtype`` when set and otherwise in its weight dtype, which autocast may lower; without a head
+            (``lm_head`` is None) they are the hidden states. ``hidden_states`` are the final hidden states of
+            shape [batch, sequence, hidden], or [1, tokens, hidden] for packed input.
         """
         output_hidden_states = (
             output_hidden_states
@@ -456,8 +677,15 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         # Images
         if pixel_values is not None:
             image_features = self.get_image_features(pixel_values, image_grid_thw)
+            # transformers >=5.15 returns one tensor per image; earlier versions
+            # return them already stacked.
             image_embeds = image_features.pooler_output
-            image_embeds_multiscale = image_features.deepstack_features
+            if not torch.is_tensor(image_embeds):
+                image_embeds = torch.cat(image_embeds, dim=0)
+            image_embeds_multiscale = [
+                level if torch.is_tensor(level) else torch.cat(level, dim=0)
+                for level in image_features.deepstack_features
+            ]
             image_embeds = image_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             image_mask, _, _ = self.get_placeholder_mask(
                 input_ids, inputs_embeds=inputs_embeds, image_features=image_embeds
@@ -469,8 +697,15 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         # Videos
         if pixel_values_videos is not None:
             video_features = self.get_video_features(pixel_values_videos, video_grid_thw)
+            # transformers >=5.15 returns one tensor per video; earlier versions
+            # return them already stacked.
             video_embeds = video_features.pooler_output
-            video_embeds_multiscale = video_features.deepstack_features
+            if not torch.is_tensor(video_embeds):
+                video_embeds = torch.cat(video_embeds, dim=0)
+            video_embeds_multiscale = [
+                level if torch.is_tensor(level) else torch.cat(level, dim=0)
+                for level in video_features.deepstack_features
+            ]
             video_embeds = video_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             _, video_mask, _ = self.get_placeholder_mask(
                 input_ids, inputs_embeds=inputs_embeds, video_features=video_embeds
@@ -524,11 +759,7 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
             **attn_kwargs,
         )
 
-        is_thd = "qkv_format" in attn_kwargs and attn_kwargs["qkv_format"] == "thd"
-        logits = compute_lm_head_logits(self.lm_head, hidden, logits_to_keep, is_thd=is_thd).logits
-
-        if is_thd and output_hidden_states and hidden.dim() == 2:
-            hidden = hidden.unsqueeze(0)
+        logits = hidden if self.lm_head is None else self.lm_head(slice_logits_to_keep(hidden, logits_to_keep))
 
         # 5. Optionally compute loss/aux outputs
         if labels is not None or output_router_logits:

@@ -37,7 +37,8 @@ step_scheduler:
   local_batch_size: 2
   ckpt_every_steps: 1000
   val_every_steps: 1000
-  max_steps: 6
+  # Exercise optimizer state across updates without a convergence-length run.
+  max_steps: 3
 
 dist_env:
   backend: nccl
@@ -121,7 +122,6 @@ optimizer:
   betas: [0.9, 0.95]
 
 freeze_config:
-  freeze_embeddings: true
   freeze_vision_tower: true
   freeze_audio_tower: true
   freeze_language_model: false

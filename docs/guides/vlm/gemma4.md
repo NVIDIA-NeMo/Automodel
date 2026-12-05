@@ -58,7 +58,7 @@ This guide runs **inside** the NeMo AutoModel Docker container:
 ```bash
 docker run -it --rm --gpus all --ipc=host --network host \
     -v $(pwd):/workspace \
-    nvcr.io/nvidia/nemo-automodel:26.06.00
+    nvcr.io/nvidia/nemo-automodel:26.10.00
 
 # Inside the container:
 huggingface-cli login          # needed for gated model access
@@ -328,7 +328,6 @@ lr_scheduler:
   lr_decay_style: cosine
 
 freeze_config:
-  freeze_embeddings: true
   freeze_vision_tower: true
   freeze_audio_tower: true
   freeze_language_model: false
@@ -340,8 +339,8 @@ Gemma 4 31B instruction-tuned models always emit a thinking-channel prefix
 (`<|channel>thought\n<channel|>`) before the actual response. When this prefix
 is absent from training sequences, the model predicts `<|channel>` but the label
 says answer text, inflating initial loss to ~9. The `gemma4_prefix_collate_fn`
-injects this prefix (masked as -100 in labels so the model is not penalized for it)
-and brings initial loss down to ~3.
+injects this prefix and brings initial loss down to ~3. The four prefix tokens of
+every model turn are supervised, like the answer that follows them.
 
 ---
 

@@ -19,6 +19,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from nemo_automodel.components.config.loader import ConfigNode
 from nemo_automodel.components.loggers.metric_logger import MetricsSample
 
 
@@ -70,7 +71,7 @@ def test_log_train_metrics_calls_mlflow(monkeypatch):
     monkeypatch.setattr(mlflow, "active_run", lambda: object())
     monkeypatch.setattr(mlflow, "log_metrics", log_metrics_mock)
 
-    recipe = TrainFinetuneRecipeForNextTokenPrediction(cfg=None)
+    recipe = TrainFinetuneRecipeForNextTokenPrediction(cfg=ConfigNode({}))
     # Minimal attributes required by the method
     recipe.dist_env = types.SimpleNamespace(is_main=True)
     recipe.step_scheduler = types.SimpleNamespace(step=7, is_remote_logging_step=True)
@@ -93,6 +94,8 @@ def test_log_train_metrics_calls_mlflow(monkeypatch):
             "tps": 10.0,
             "tps_per_gpu": 5.0,
             "num_label_tokens": 42,
+            "num_tokens_per_step": 64,
+            "mfu": 0.35,
         },
     )
     recipe.log_train_metrics(log_data)
@@ -101,6 +104,8 @@ def test_log_train_metrics_calls_mlflow(monkeypatch):
     args, kwargs = log_metrics_mock.call_args
     # First arg is a flat dict of metrics + step/epoch/timestamp
     assert isinstance(args[0], dict) and kwargs.get("step") == log_data.step
+    assert args[0]["num_tokens_per_step"] == 64
+    assert args[0]["mfu"] == pytest.approx(0.35)
 
 
 def test_log_val_metrics_calls_mlflow(monkeypatch):
@@ -113,7 +118,7 @@ def test_log_val_metrics_calls_mlflow(monkeypatch):
     monkeypatch.setattr(mlflow, "active_run", lambda: object())
     monkeypatch.setattr(mlflow, "log_metrics", log_metrics_mock)
 
-    recipe = TrainFinetuneRecipeForNextTokenPrediction(cfg=None)
+    recipe = TrainFinetuneRecipeForNextTokenPrediction(cfg=ConfigNode({}))
     recipe.dist_env = types.SimpleNamespace(is_main=True)
     recipe.comet_logger = None
     # No JSONL logger passed (None) to keep test minimal

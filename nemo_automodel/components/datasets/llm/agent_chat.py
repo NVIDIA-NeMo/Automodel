@@ -92,6 +92,10 @@ logger = logging.getLogger(__name__)
 
 _VALID_MESSAGE_ROLES = {"system", "user", "assistant", "tool_call", "tool_response", "tool"}
 
+# Roles rendered as assistant output: a ``tool_call`` turn becomes an assistant
+# message with ``tool_calls``, so it is a supervised target like ``assistant``.
+_ASSISTANT_ROLES = ("assistant", "tool_call")
+
 # ShareGPT ``from`` -> chatml ``role`` mapping.
 _SHAREGPT_ROLE_MAP = {
     "system": "system",
@@ -144,20 +148,24 @@ def _sharegpt_to_chatml(conversations: List[Dict[str, Any]]) -> List[Dict[str, A
 
 
 def _has_assistant_message(example: Dict[str, Any]) -> bool:
-    """Return whether an example contains at least one assistant message."""
+    """Return whether an example contains at least one assistant message or tool call."""
     messages = example.get("messages")
     if isinstance(messages, list):
-        return any(message.get("role") == "assistant" for message in messages if isinstance(message, dict))
+        return any(message.get("role") in _ASSISTANT_ROLES for message in messages if isinstance(message, dict))
     conversations = example.get("conversations")
     if isinstance(conversations, list):
-        return any(turn.get("from") in ("assistant", "gpt") for turn in conversations if isinstance(turn, dict))
+        return any(
+            _SHAREGPT_ROLE_MAP.get(turn.get("from")) in _ASSISTANT_ROLES
+            for turn in conversations
+            if isinstance(turn, dict)
+        )
     return False
 
 
 def _trim_after_last_assistant(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Remove an incomplete trailing exchange after the final assistant message."""
+    """Remove an incomplete trailing exchange after the final assistant message or tool call."""
     last_assistant = max(
-        (idx for idx, message in enumerate(messages) if message.get("role") == "assistant"),
+        (idx for idx, message in enumerate(messages) if message.get("role") in _ASSISTANT_ROLES),
         default=-1,
     )
     return messages[: last_assistant + 1] if last_assistant >= 0 else messages
@@ -401,6 +409,7 @@ def _format_example(
     drop_history_reasoning_content: bool = False,
     truncate_history: bool = False,
     trim_incomplete_last_turn: bool = False,
+    mask_generation_prompt: bool = False,
 ) -> Dict[str, List[int]]:
     """Render one agent example into tokenized ``input_ids`` / ``labels``.
 
@@ -420,6 +429,7 @@ def _format_example(
             padding=padding,
             truncation=truncation,
             mask_reasoning_content=mask_reasoning_content,
+            mask_generation_prompt=mask_generation_prompt,
             train_on_last_turn_only=train_on_last_turn_only,
             drop_history_reasoning_content=drop_history_reasoning_content,
             truncate_history=truncate_history,
@@ -442,6 +452,7 @@ def _format_example_impl(
     drop_history_reasoning_content: bool = False,
     truncate_history: bool = False,
     trim_incomplete_last_turn: bool = False,
+    mask_generation_prompt: bool = False,
 ) -> Dict[str, List[int]]:
     """Render one agent example into tokenized ``input_ids`` / ``labels``."""
     raw_tools = example.get("tools")
@@ -487,6 +498,7 @@ def _format_example_impl(
         truncation=truncation,
         answer_only_loss_mask=True,
         mask_reasoning_content=mask_reasoning_content,
+        mask_generation_prompt=mask_generation_prompt,
         train_on_last_turn_only=train_on_last_turn_only,
     )
     # Truncation (or over-aggressive last-turn masking) can leave a sample with no
@@ -677,6 +689,7 @@ def make_agent_chat_dataset(
     train_on_last_turn_only: bool = False,
     drop_history_reasoning_content: bool = False,
     truncate_history: bool = False,
+    mask_generation_prompt: bool = False,
 ) -> LazyMappedDataset:
     """Load a multi-turn function-calling SFT dataset.
 
@@ -693,14 +706,14 @@ def make_agent_chat_dataset(
         revision: Optional Hugging Face dataset revision. Agent trace repositories
             may expose training-ready rows under ``refs/convert/parquet``.
         filter_no_assistant: If True, discard incomplete traces that contain no
-            assistant message and therefore have no supervised target.
+            assistant message or tool call and therefore have no supervised target.
         filter_overlong: If True, discard traces that still exceed ``seq_length``
             after whole-exchange history truncation. This avoids token-level
             truncation changing chat-template prefixes while answer-only loss
             masks are constructed.
         trim_incomplete_last_turn: If True, discard messages after the final
-            assistant message so an unfinished user turn cannot replace the
-            supervised target during history truncation.
+            assistant message or tool call so an unfinished user turn cannot
+            replace the supervised target during history truncation.
         chat_template: Optional Jinja template string or file path overriding
             ``tokenizer.chat_template``.
         seq_length: Optional max sequence length for the tokenizer.
@@ -712,6 +725,14 @@ def make_agent_chat_dataset(
             prompt. Requires a chat template that emits ``reasoning_content``.
             Defaults to False, which trains on reasoning tokens like any other
             assistant content.
+        mask_generation_prompt: If True, exclude from the loss the tokens of each
+            assistant turn that the chat template's generation prompt supplies at
+            inference: the role header and any template-inserted empty reasoning
+            block (for example the ``<think></think>`` Nemotron templates
+            emit for non-thinking turns). The model never generates
+            those tokens, so supervising them only reinforces template
+            boilerplate. Detected per template by rendering the generation
+            prompt, so no tag strings are hardcoded. Defaults to False.
         train_on_last_turn_only: If True, supervise only the final assistant
             turn of each dialogue (``mask_history``); all earlier assistant
             turns are excluded from the loss. Defaults to False, which
@@ -790,6 +811,9 @@ def make_agent_chat_dataset(
                 padding=False,
                 truncation=True,
                 mask_reasoning_content=mask_reasoning_content,
+                # Only the length is read here and the loss-mask options never change
+                # input_ids, so skip the generation-prompt renders on this probe.
+                mask_generation_prompt=False,
                 train_on_last_turn_only=train_on_last_turn_only,
                 drop_history_reasoning_content=drop_history_reasoning_content,
                 truncate_history=truncate_history,
@@ -811,6 +835,7 @@ def make_agent_chat_dataset(
         padding=padding,
         truncation=truncation,
         mask_reasoning_content=mask_reasoning_content,
+        mask_generation_prompt=mask_generation_prompt,
         train_on_last_turn_only=train_on_last_turn_only,
         drop_history_reasoning_content=drop_history_reasoning_content,
         truncate_history=truncate_history,
@@ -837,11 +862,11 @@ class AgentChatConfig:
     revision: str | None = None
     """Optional Hugging Face dataset revision."""
     filter_no_assistant: bool = False
-    """If True, discard examples without an assistant message."""
+    """If True, discard examples without an assistant message or tool call."""
     filter_overlong: bool = False
     """If True, discard examples that remain longer than ``seq_length``."""
     trim_incomplete_last_turn: bool = False
-    """If True, discard an unfinished exchange after the final assistant message."""
+    """If True, discard an unfinished exchange after the final assistant message or tool call."""
     chat_template: str | None = None
     """Optional Jinja template string or file path overriding the tokenizer template."""
     seq_length: int | None = None
@@ -860,6 +885,9 @@ class AgentChatConfig:
     """If True, strip ``reasoning_content`` from all but the final assistant turn."""
     truncate_history: bool = False
     """If True, drop oldest exchanges until the dialogue fits ``seq_length``."""
+    mask_generation_prompt: bool = False
+    """If True, exclude the template-supplied prefix of each assistant turn (role header and any
+    empty reasoning block such as ``<think></think>``) from the loss."""
 
     def build(self, *, tokenizer: "PreTrainedTokenizerBase | None") -> LazyMappedDataset:
         """Build the agent chat :class:`LazyMappedDataset` from this :class:`AgentChatConfig` and a runtime tokenizer."""
@@ -878,6 +906,7 @@ class AgentChatConfig:
             padding=self.padding,
             truncation=self.truncation,
             mask_reasoning_content=self.mask_reasoning_content,
+            mask_generation_prompt=self.mask_generation_prompt,
             train_on_last_turn_only=self.train_on_last_turn_only,
             drop_history_reasoning_content=self.drop_history_reasoning_content,
             truncate_history=self.truncate_history,

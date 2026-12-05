@@ -121,7 +121,6 @@ optimizer:
   betas: [0.9, 0.95]
 
 freeze_config:
-  freeze_embeddings: true
   freeze_vision_tower: true
   freeze_audio_tower: true
   freeze_language_model: false
@@ -133,6 +132,8 @@ wandb:
   name: <your_wandb_name>
   dir: <your_wandb_save_dir>
 ci:
+  nemo_ci_schedule: release
+  cluster_tag: h100
   nodes: 2
   time: "01:00:00"
   env_vars:

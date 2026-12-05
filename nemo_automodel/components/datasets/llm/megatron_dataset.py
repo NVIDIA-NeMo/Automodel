@@ -19,25 +19,34 @@ import json
 import logging
 import os
 from dataclasses import dataclass
-from importlib.util import find_spec
 from pathlib import Path
 from typing import ClassVar, Dict, List, Union
 
-import torch.distributed as dist
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
-from nemo_automodel.components.datasets.llm.megatron.builder import BlendedMegatronDatasetBuilder
-from nemo_automodel.components.datasets.llm.megatron.gpt_dataset import GPTDatasetConfig
+from nemo_automodel.components.datasets.llm.megatron.builder import BlendedDataset, BlendedMegatronDatasetBuilder
+from nemo_automodel.components.datasets.llm.megatron.gpt_dataset import GPTDataset, GPTDatasetConfig
 from nemo_automodel.components.datasets.llm.megatron.indexed_dataset import ObjectStorageConfig, _is_object_storage_path
 from nemo_automodel.components.datasets.llm.megatron.megatron_utils import compile_helper, get_blend_from_list
 from nemo_automodel.components.datasets.loader import DatasetBuildSchedule
+from nemo_automodel.components.datasets.mockable import MockableDatasetConfig
 
 logger = logging.getLogger(__name__)
 
+# The setting that gives a mock split its number of samples: without files there is no epoch to fall back on.
+_MOCK_SAMPLE_COUNTS = {
+    "train": "step_scheduler.max_steps or num_train_samples",
+    "validation": "num_val_samples",
+    "test": "num_test_samples",
+}
+
 
 @dataclass
-class MegatronPretrainingConfig:
-    """Construction-time configuration for :class:`MegatronPretraining` (tokenizer is a build arg)."""
+class MegatronPretrainingConfig(MockableDatasetConfig):
+    """Construction-time configuration for :class:`MegatronPretraining` (tokenizer is a build arg).
+
+    With ``mock: true`` the requested split is a mock :class:`GPTDataset`, which reads no files.
+    """
 
     # The Megatron ``BlendedMegatronDatasetBuilder`` synchronizes index-cache construction across *all* ranks
     # via ``torch.distributed.barrier()``. It must therefore run with every rank participating, not behind the
@@ -75,7 +84,7 @@ class MegatronPretrainingConfig:
     """Whether to memory-map .bin files."""
     splits_to_build: str | list[str] | None = None
     """Splits to build (None builds all splits)."""
-    object_storage_config: dict[str, object] | ObjectStorageConfig | None = None
+    object_storage_config: dict[str, str | int] | ObjectStorageConfig | None = None
     """Configuration for reading .bin/.idx files from S3/MSC."""
 
     def build(
@@ -83,7 +92,7 @@ class MegatronPretrainingConfig:
         *,
         tokenizer: PreTrainedTokenizerBase | None,
         training_schedule: DatasetBuildSchedule,
-    ) -> object:
+    ) -> GPTDataset | BlendedDataset:
         """Build the Megatron pretraining torch ``Dataset`` (for ``DataloaderConfig.dataset_config``).
 
         Constructs the :class:`MegatronPretraining` builder, runs its ``build()``, and returns the requested
@@ -95,8 +104,12 @@ class MegatronPretrainingConfig:
             training_schedule: Local/global batch sizes and train/validation cadence from the recipe.
 
         Returns:
-            Requested Megatron dataset split.
+            Requested Megatron dataset split, of mock token ids when ``mock`` is set.
         """
+        if self.mock:
+            return GPTDataset.mocked(
+                self.mock_samples(tokenizer, self.seq_length + 1, self._mock_num_samples(training_schedule))
+            )
         mp = MegatronPretraining(
             paths=self.paths,
             seq_length=self.seq_length,
@@ -123,6 +136,22 @@ class MegatronPretrainingConfig:
         )
         mp.build()
         return mp.get_dataset(split=self.splits_to_build)
+
+    def _mock_num_samples(self, training_schedule: DatasetBuildSchedule) -> int:
+        """Return the number of samples of the requested mock split: as many as the run draws from it."""
+        split = self.splits_to_build
+        if not isinstance(split, str) or split not in _MOCK_SAMPLE_COUNTS:
+            raise ValueError(
+                f"mock data builds one split: set splits_to_build to train, validation or test, got {split!r}"
+            )
+        max_steps = training_schedule.max_steps
+        train_samples = self.num_train_samples
+        if train_samples is None and max_steps is not None and max_steps > 0:
+            train_samples = max_steps * training_schedule.global_batch_size
+        num_samples = {"train": train_samples, "validation": self.num_val_samples, "test": self.num_test_samples}[split]
+        if num_samples is None:
+            raise ValueError(f"mock {split} data has no files to make one pass over: set {_MOCK_SAMPLE_COUNTS[split]}")
+        return num_samples
 
 
 class MegatronPretraining:
@@ -210,19 +239,7 @@ class MegatronPretraining:
                 reading .bin/.idx files from S3/MSC. A dict with ``path_to_idx_cache`` (required)
                 and ``bin_chunk_nbytes`` (optional, default 256 MiB) is also accepted.
         """
-        if find_spec("nemo_automodel.components.datasets.llm.megatron.helpers_cpp") is None:
-            try:
-                if dist.is_available() and dist.is_initialized():
-                    if int(os.environ.get("LOCAL_RANK", "0")) == 0:
-                        compile_helper()
-                    dist.barrier()
-                else:
-                    compile_helper()
-                assert find_spec("nemo_automodel.components.datasets.llm.megatron.helpers_cpp") is not None
-            except AssertionError:
-                raise ImportError(
-                    "Could not compile megatron dataset C++ helper functions and therefore cannot import helpers python file."
-                )
+        compile_helper()
 
         # Normalise object_storage_config: accept plain dict from YAML
         if isinstance(object_storage_config, dict):

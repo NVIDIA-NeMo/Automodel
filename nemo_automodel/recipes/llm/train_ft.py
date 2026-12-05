@@ -34,13 +34,21 @@ from contextlib import nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
-import mlflow
+from nemo_automodel.components.training.batch import move_batch_to_device
+from nemo_automodel.shared.import_utils import safe_import
+
+_HAS_MLFLOW, mlflow = safe_import(
+    "mlflow",
+    msg="mlflow is not installed. To enable MLflow experiment tracking, run: uv add nemo-automodel[mlflow]. For the full MLflow stack: uv add nemo-automodel[mlflow-full]",
+)
 import torch
 import torch.nn as nn
-import wandb
+
+_HAS_WANDB, wandb = safe_import(
+    "wandb", msg="wandb is not installed. To enable W&B experiment tracking, run: uv add nemo-automodel[wandb]"
+)
 from huggingface_hub import constants as hf_constants
 from torchao.float8 import precompute_float8_dynamic_scale_for_fsdp
-from transformers import AutoConfig
 
 from nemo_automodel._transformers import (
     NeMoAutoModelForCausalLM,
@@ -54,14 +62,23 @@ from nemo_automodel._transformers.infrastructure import (
 )
 from nemo_automodel._transformers.utils import apply_cache_compatibility_patches
 from nemo_automodel.components.config._arg_parser import parse_args_and_load_config
+from nemo_automodel.components.config.loader import ConfigNode
 from nemo_automodel.components.cuda_graphs import PartialCudaGraphManager
-from nemo_automodel.components.datasets.loader import DataloaderConfig
+from nemo_automodel.components.datasets.loader import (
+    DataloaderConfig,
+    DatasetBuildSchedule,
+    NeatPackingConfig,
+    close_dataloader,
+)
+from nemo_automodel.components.datasets.utils import neat_packed_collater
 from nemo_automodel.components.distributed.config import DistributedSetup, FSDP2Config, MegatronFSDPConfig
 from nemo_automodel.components.distributed.context_parallel import ContextParallelSharder
 from nemo_automodel.components.distributed.context_parallel.magi import MagiState, setup_magi
 from nemo_automodel.components.distributed.init_utils import initialize_distributed
 from nemo_automodel.components.distributed.mesh import MeshContext
+from nemo_automodel.components.distributed.mesh_utils import get_flat_mesh
 from nemo_automodel.components.distributed.pipelining import AutoPipeline
+from nemo_automodel.components.distributed.tp_replicas import synchronize_tp_replica_gradients
 from nemo_automodel.components.distributed.utils import FirstRankPerNode, dp_eval_sample_shard, get_sync_ctx
 from nemo_automodel.components.loggers.log_utils import setup_logging
 from nemo_automodel.components.loggers.metric_logger import MetricsSample, build_metric_logger
@@ -70,26 +87,41 @@ from nemo_automodel.components.loggers.mlflow_utils import (
     to_float_metrics,
 )
 from nemo_automodel.components.loggers.wandb_utils import suppress_wandb_log_messages
-from nemo_automodel.components.loss.linear_ce import FusedLinearCrossEntropy
+from nemo_automodel.components.loss.chunked_ce import ChunkedCrossEntropy
+from nemo_automodel.components.loss.linear_ce_base import LinearCrossEntropy
 from nemo_automodel.components.loss.masked_ce import MaskedCrossEntropy
-from nemo_automodel.components.loss.mtp import calculate_mtp_loss
-from nemo_automodel.components.loss.utils import _get_lm_head_weight, calculate_loss
+from nemo_automodel.components.loss.mtp import PipelineCausalLMLoss, apply_mtp_kl_recovery, calculate_mtp_loss
+from nemo_automodel.components.loss.utils import (
+    _count_label_tokens,
+    _get_lm_head_module,
+    _get_loss_ignore_index,
+    calculate_loss,
+    prepare_lm_weight,
+)
+from nemo_automodel.components.models.common.packing import (
+    PackingCapabilities,
+    configure_packing_for_models,
+    validate_thd_packing_support,
+)
 from nemo_automodel.components.quantization.fp8 import build_fp8_config
+from nemo_automodel.components.speculative.mtp import compute_mtp_prefix_hits, simulated_accept_length
+from nemo_automodel.components.training.benchmark_summary import BenchmarkSummary
+from nemo_automodel.components.training.domain_mixture import WEIGHTED_AGGREGATE_NAME
 from nemo_automodel.components.training.model_output_utils import get_final_hidden_states
 from nemo_automodel.components.training.rng import ScopedRNG, StatefulRNG
 from nemo_automodel.components.training.utils import (
+    clip_grads_for_optimizers,
     count_tail_padding,
     get_expert_tp_replication_factor,
     prepare_after_first_microbatch,
     prepare_for_final_backward,
     prepare_for_grad_accumulation,
-    scale_grads_and_clip_grad_norm,
 )
 from nemo_automodel.components.utils.compile_utils import (
     build_compile_config,
 )
-from nemo_automodel.components.utils.flops_utils import calculate_mfu
 from nemo_automodel.components.utils.model_utils import (
+    FreezeConfig,
     _supports_logits_to_keep,
     _supports_seq_lens,
     filter_forward_kwargs,
@@ -129,9 +161,15 @@ def _should_pack_validation(
     """Return whether validation must use the configured training packer."""
     if validation_dataloader.packing is None:
         return False
-    if replace(validation_dataloader, packing=None).emits_thd:
+    if replace(validation_dataloader, packing=None).output_format == "thd":
         return True
-    if training_dataloader is None or not training_dataloader.emits_thd:
+    # The NEAT collater consumes packed rows only; unpacked examples lack their position IDs.
+    if (
+        isinstance(validation_dataloader.packing, NeatPackingConfig)
+        and validation_dataloader.collate_fn is neat_packed_collater
+    ):
+        return True
+    if training_dataloader is None or training_dataloader.output_format != "thd":
         return False
     model_requires_packing = bool(
         callable(getattr(model, "should_pack_validation_with_training", None))
@@ -148,28 +186,78 @@ def _should_pack_validation(
     )
 
 
-def _should_precompute_pp_causal_masks(model_config: Any) -> bool:
-    """Return whether the recipe should attach PP causal-mask precomputation."""
-    # TODO: Replace model-type exceptions with a shared mask-ownership capability.
-    return getattr(model_config, "model_type", None) not in ("deepseek_v4", "glm_moe_dsa")
-
-
 def _maybe_downgrade_loss_fn(loss_fn: nn.Module, probe_module: nn.Module, pp_enabled: bool) -> nn.Module:
     """Downgrade to MaskedCrossEntropy when the requested loss cannot run."""
+    # Probe the wrapped model's signature, head, and config; training still calls DDP.
+    if isinstance(probe_module, nn.parallel.DistributedDataParallel):
+        probe_module = probe_module.module
     if not _supports_logits_to_keep(probe_module) and not isinstance(loss_fn, MaskedCrossEntropy):
+        if isinstance(loss_fn, ChunkedCrossEntropy):
+            raise ValueError("ChunkedCrossEntropy requires a model supporting logits_to_keep to avoid full logits")
         logger.warning("logits_to_keep not found in model.forward. Using MaskedCrossEntropy instead.")
-        return MaskedCrossEntropy()
+        return MaskedCrossEntropy(
+            ignore_index=_get_loss_ignore_index(loss_fn),
+            reduction=getattr(loss_fn, "reduction", "sum"),
+        )
     if (
         pp_enabled
-        and isinstance(loss_fn, FusedLinearCrossEntropy)
+        and isinstance(loss_fn, LinearCrossEntropy)
         and not getattr(probe_module, "_pp_return_hidden_states_supported", False)
     ):
+        if isinstance(loss_fn, ChunkedCrossEntropy):
+            raise ValueError("ChunkedCrossEntropy requires pipeline stages that can return hidden states")
         logger.warning(
             "FusedLinearCrossEntropy is not supported under pipeline parallelism for this "
             "model. Using MaskedCrossEntropy instead."
         )
-        return MaskedCrossEntropy()
+        return MaskedCrossEntropy(
+            ignore_index=_get_loss_ignore_index(loss_fn),
+            reduction=getattr(loss_fn, "reduction", "sum"),
+        )
+    if isinstance(loss_fn, ChunkedCrossEntropy):
+        lm_head = _get_lm_head_module(probe_module)
+        if lm_head is not None or not pp_enabled:
+            loss_fn.validate_lm_head(lm_head, model_config=getattr(probe_module, "config", None))
     return loss_fn
+
+
+def _supports_loss_weights(loss_fn: nn.Module) -> bool:
+    """Return whether ``loss_fn`` accepts the per-token ``loss_weights`` contract."""
+    # Inspect ``forward`` for Modules, but the object itself otherwise: for a plain
+    # function or functools.partial, ``__call__`` is a method-wrapper reporting a
+    # bare ``(*args, **kwargs)``, which hides the real parameters. inspect.signature
+    # already follows ``__call__`` for callable instances.
+    call = loss_fn.forward if isinstance(loss_fn, nn.Module) else loss_fn
+    try:
+        parameters = inspect.signature(call).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    # A ``**kwargs`` catch-all is deliberately NOT accepted: it silently swallows
+    # loss_weights (training an unweighted objective while the domain metrics
+    # claim otherwise) or raises TypeError on the first microbatch, long after
+    # setup could have caught it. Require the parameter by name.
+    return any(parameter.name == "loss_weights" for parameter in parameters)
+
+
+def _get_domain_mixture_blend(dataloader_config: DataloaderConfig) -> tuple[list[str], list[float]]:
+    """Extract the explicit Megatron training blend for domain-mixture construction."""
+    from nemo_automodel.components.datasets.llm.megatron_dataset import MegatronPretrainingConfig
+
+    dataset_config = dataloader_config.dataset_config
+    if not isinstance(dataset_config, MegatronPretrainingConfig):
+        raise ValueError("domain_mixture currently requires a MegatronPretraining dataset")
+    paths = dataset_config.paths
+    if isinstance(paths, dict):
+        paths = paths.get("train")
+    if not isinstance(paths, (list, tuple)):
+        raise ValueError("domain_mixture requires an explicit weighted list in dataset.paths")
+
+    from nemo_automodel.components.datasets.llm.megatron.megatron_utils import get_blend_from_list
+
+    blend_paths, blend_weights = get_blend_from_list(list(paths))
+    if blend_weights is None:
+        raise ValueError("domain_mixture requires explicit sampling weights in dataset.paths")
+    return blend_paths, blend_weights
 
 
 def build_model(
@@ -182,9 +270,11 @@ def build_model(
     cfg_quantization=None,
     distributed_setup: DistributedSetup | None = None,
     cfg_qat=None,
-    unfreeze_modules: list[str] | None = None,
+    cfg_freeze: ConfigNode | dict[str, Any] | FreezeConfig | None = None,
     sdpa_method: list[str] | None = None,
     device_mesh=None,
+    *,
+    load_metadata_with_gloo: bool = False,
 ) -> tuple[nn.Module | AutoPipeline, list["Optimizer"]]:  # noqa: F821
     """Build and initialize a model.
 
@@ -198,17 +288,23 @@ def build_model(
         cfg_quantization: Configuration for BitsAndBytes quantization.
         distributed_setup: Resolved distributed topology and policy object.
         cfg_qat: Configuration for QAT (will be instantiated to QATConfig).
-        unfreeze_modules: List of module names/substrings to unfreeze.
+        cfg_freeze: Freeze configuration (``freeze_config`` YAML section as a
+            mapping, or a typed FreezeConfig) controlling parameter trainability.
         sdpa_method: Explicit list of SDPA backend name strings (e.g.
             ``["flash_attention", "efficient_attention"]``), or ``None`` to
             auto-select based on CP / activation checkpointing.
+        load_metadata_with_gloo: Use Gloo for pretrained checkpoint load planning.
         device_mesh: Pre-created device mesh forwarded when ``distributed_setup`` is not provided.
     """
     with ScopedRNG(seed=seed, ranked=True):
         kwargs = {
             "has_packed_sequence": has_packed_sequence,
             "peft_config": cfg_peft,
+            # ConfigNode lives at the recipe boundary; downstream components take
+            # plain mappings or typed FreezeConfig objects.
+            "freeze_config": cfg_freeze.to_dict() if isinstance(cfg_freeze, ConfigNode) else cfg_freeze,
             "sdpa_method": sdpa_method,
+            "load_metadata_with_gloo": load_metadata_with_gloo,
         }
         if distributed_setup is not None:
             kwargs["distributed_setup"] = distributed_setup
@@ -289,17 +385,12 @@ def build_model(
                 fp8_config=kwargs.get("fp8_config"),
                 compile_config=kwargs.get("compile_config"),
                 quantization_config=kwargs.get("quantization_config"),
+                freeze_config=kwargs.get("freeze_config"),
                 pretrained_model_name_or_path=None,
                 load_base_model=False,
+                load_metadata_with_gloo=load_metadata_with_gloo,
                 cache_dir=hf_constants.HF_HUB_CACHE,
             )
-
-    # Explicitly unfreeze specified modules (e.g. task heads) that need full fine-tuning
-    if unfreeze_modules:
-        for name, param in model.named_parameters():
-            if any(module_name in name for module_name in unfreeze_modules):
-                param.requires_grad_(True)
-        logging.info(f"Unfroze parameters matching: {unfreeze_modules}")
 
     return model
 
@@ -349,55 +440,6 @@ def _build_tokenizer(cfg_model, cfg_ds):
     return kwargs, tokenizer
 
 
-def _build_pp_collate_wrapper(cfg_model, pp_enabled: bool):
-    """Return a collate-fn wrapper that precomputes pipeline-parallel causal masks, or ``None``.
-
-    ``None`` when PP is disabled, the model config can't be loaded, or the model
-    computes masks internally (e.g. ``deepseek_v4`` or ``glm_moe_dsa``).  Passed to
-    :meth:`DataloaderConfig.build` as ``collate_wrapper``.
-    """
-    if not pp_enabled:
-        return None
-    try:
-        hf_model_config = AutoConfig.from_pretrained(
-            _get_model_name(cfg_model), trust_remote_code=compute_trust_remote_code_from_model(cfg_model)
-        )
-    except Exception:
-        logger.warning(
-            "Failed to load model config for causal mask precomputation. "
-            "Pipeline parallel mask precomputation will be skipped."
-        )
-        return None
-    if not _should_precompute_pp_causal_masks(hf_model_config):
-        logger.info(
-            "Skipping pipeline parallel causal mask precomputation for model_type=%s.",
-            getattr(hf_model_config, "model_type", None),
-        )
-        return None
-
-    from nemo_automodel.components.datasets.utils import add_causal_masks_to_batch
-
-    def wrapper(base_collate_fn):
-        def chained_collate_fn(batch, base_fn=base_collate_fn, config=hf_model_config):
-            """Collate examples and attach pipeline-parallel causal masks.
-
-            Args:
-                batch: Raw examples accepted by ``base_fn``. Standard token-list fields have per-example shape
-                    ``[S_i]`` and pre-batched tensor fields have shape ``[B_i, ...]``, where ``S_i`` is an
-                    example sequence length and ``B_i`` is a source batch size.
-
-            Returns:
-                Collated mapping whose standard token tensors have shape ``[B, S]``, where ``B`` is local batch
-                size and ``S`` is padded sequence length, plus ``causal_mask_mapping`` entries covering the
-                same ``S`` token axis. Other tensor fields preserve the base collator's documented layout.
-            """
-            return add_causal_masks_to_batch(base_fn(batch), model_config=config)
-
-        return chained_collate_fn
-
-    return wrapper
-
-
 def _build_partial_cuda_graph_manager(
     model_parts: list[nn.Module],
     *,
@@ -443,6 +485,13 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
     # disabled default keeps _forward_backward_step working if setup() is skipped
     # (e.g. unit tests that exercise the step directly). It is read-only.
     magi = MagiState()
+    # Standard next-token training does not enter a recipe-level autocast context.
+    _forward_autocast_dtype: torch.dtype | None = None
+    domain_mixture = None
+    # Set by setup() for a benchmark run (`benchmark: true` or --benchmark); None is an ordinary run.
+    _benchmark_summary: BenchmarkSummary | None = None
+    # Tokens per pack when sequence packing is on; setup() sets it.
+    pack_size = None
 
     def __init__(self, cfg):
         """Initialize the recipe with configuration.
@@ -468,6 +517,13 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         """Whether this rank owns the trainable model and its components."""
         return True
 
+    @property
+    def _packing_contract(self) -> PackingCapabilities:
+        """Query loader requests; KD can include a teacher constructed later."""
+        from nemo_automodel.components.models.common.packing import get_packing_capabilities_for_models
+
+        return get_packing_capabilities_for_models(self.model_parts)
+
     def setup(self):
         """Builds all components needed for training/validation/logging/checkpointing/etc.
 
@@ -480,6 +536,10 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         self.dist_env = initialize_distributed(
             backend=self.cfg.get("dist_env", {}).get("backend", "nccl"),
             timeout_minutes=self.cfg.get("dist_env", {}).get("timeout_minutes", 1),
+            # MoK's workspace setup calls dist.barrier(async_op=True).block_current_stream(),
+            # which deadlocks on torch's nccl2 backend (pytorch/pytorch#202500). Remove once
+            # every supported torch build contains the fix, pytorch/pytorch commit d6db56f599.
+            legacy_nccl=self.cfg.get("model.backend.dispatcher", None) == "mok",
         )
         # setups logging and adds the rankfilter to logging
         setup_logging()
@@ -506,6 +566,9 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         if not self._should_setup_training_components():
             return
 
+        dataloader_config = self.cfg.dataloader
+        packed_input_length = dataloader_config.packed_sequence_length
+
         # MagiAttention (FFA / context-parallel) backend, enabled via
         # model.attn_implementation="magi" (HF) or model.backend.attn="magi" (custom).
         self.magi = setup_magi(self.cfg, self.device_mesh)
@@ -514,6 +577,13 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             suppress_wandb_log_messages()
             run = self.cfg.wandb.build(run_config=self.cfg.to_dict(), model_name=_get_model_name(self.cfg.model))
             logging.info("🚀 View run at {}".format(run.url))
+
+        self.trackio_logger = None
+        if self.dist_env.is_main and self.cfg.trackio is not None:
+            self.trackio_logger = self.cfg.trackio.build(
+                run_config=self.cfg.to_yaml_dict(use_orig_values=True), model_name=_get_model_name(self.cfg.model)
+            )
+            logging.info("Trackio experiment tracking enabled")
 
         if self.dist_env.is_main and self.cfg.mlflow is not None:
             run_config = self.cfg.to_yaml_dict(use_orig_values=True)
@@ -533,10 +603,54 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
 
         # Build loss_fn (will be set on pipeline_config if PP enabled)
         self.loss_fn = self.cfg.loss_fn.build()
-        if self.magi.hf_dispatch and isinstance(self.loss_fn, FusedLinearCrossEntropy):  # pragma: no cover
+        domain_mixture_config = self.cfg.domain_mixture
+        self.domain_mixture = None
+        if domain_mixture_config is not None:
+            if self.pp_enabled:
+                raise ValueError(
+                    "domain_mixture does not currently support pipeline parallelism because the pipeline "
+                    "target contract does not carry per-token objective weights"
+                )
+            if self.mesh_context.cp_size > 1:
+                raise ValueError(
+                    "domain_mixture does not currently support context parallelism because its "
+                    "distributed gradient contract has not been validated"
+                )
+            # Subclasses inherit this setup() but override _forward_backward_step,
+            # so they would accept the config, flip best_metric_key to the weighted
+            # aggregate and demand per-domain validation sets while training a
+            # completely unweighted objective.
+            if (
+                type(self)._forward_backward_step
+                is not TrainFinetuneRecipeForNextTokenPrediction._forward_backward_step
+            ):
+                raise ValueError(
+                    f"domain_mixture is not supported by {type(self).__name__}: it overrides "
+                    "_forward_backward_step and therefore never applies the per-token objective weights, "
+                    "while the inherited validation loop would still report and checkpoint against them"
+                )
+            if self.cfg.dataloader is None:
+                raise ValueError("domain_mixture requires a dataset/dataloader configuration")
+            # Packed provenance is a loader capability, including prepacked and stream input.
+            if self.cfg.dataloader.is_packed:
+                raise ValueError(
+                    "domain_mixture does not support sequence packing because packed batches do not preserve "
+                    "per-token dataset_id provenance"
+                )
+            if not _supports_loss_weights(self.loss_fn):
+                raise ValueError(
+                    f"domain_mixture requires a loss function that accepts loss_weights, got {type(self.loss_fn).__name__}"
+                )
+            reduction = getattr(self.loss_fn, "reduction", None)
+            if reduction != "sum":
+                raise ValueError(
+                    f"domain_mixture requires a loss function with explicit reduction='sum'; got {reduction!r}"
+                )
+            self.domain_mixture = domain_mixture_config.build(blend=_get_domain_mixture_blend(self.cfg.dataloader))
+        if self.magi.hf_dispatch and isinstance(self.loss_fn, LinearCrossEntropy):  # pragma: no cover
             raise ValueError(
                 "The magi HF backend needs full logits and is incompatible with "
-                "FusedLinearCrossEntropy; use a logits-based loss (e.g. MaskedCrossEntropy)."
+                f"{type(self.loss_fn).__name__}; use a logits-based loss (e.g. MaskedCrossEntropy)."
             )
 
         # Pipeline runtime fields: override pp_batch_size and pp_microbatch_size
@@ -553,7 +667,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                 self.mesh_context.cp_size > 1
                 and self.cfg.get("model.backend.attn", self.cfg.get("model.attn_implementation", None)) == "te"
                 and self.cfg.dataloader is not None
-                and self.cfg.dataloader.emits_thd
+                and self.cfg.dataloader.output_format == "thd"
             ):
                 pp_microbatch_size = 1
                 pp_batch_size = pp_batch_size // self.cfg.get("distributed.pipeline.pp_microbatch_size", 1)
@@ -575,7 +689,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
 
             # Infer pp_seq_len from dataset config if not explicitly set
             if hasattr(self.pipeline_config, "pp_seq_len") and self.pipeline_config.pp_seq_len is None:
-                packed_seq_size = self.cfg.get("packed_sequence.packed_sequence_size", 0)
+                packed_seq_size = packed_input_length
                 if packed_seq_size > 0:
                     self.pipeline_config.pp_seq_len = packed_seq_size
                 elif self.cfg.get("dataset.seq_len", None) is not None:
@@ -613,14 +727,16 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         model = build_model(
             self.cfg.model,
             self.peft_config,
-            has_packed_sequence=self.cfg.get("packed_sequence.packed_sequence_size", 0) > 0,
+            has_packed_sequence=dataloader_config.is_packed,
             seed=self.cfg.get("seed", 42),
             cfg_fp8=self.cfg.get("fp8", None),
             cfg_compile=self.cfg.get("compile", None),
             cfg_quantization=self.cfg.get("quantization", None),
             distributed_setup=self.distributed_setup,
             cfg_qat=self.cfg.get("qat", None),
+            cfg_freeze=self.cfg.get("freeze_config", None),
             sdpa_method=self.cfg.get("sdpa_method", None),
+            load_metadata_with_gloo=checkpoint_config.load_metadata_with_gloo,
         )
         self.embedding_row_repair_report = None
         embedding_row_repair = self.cfg.embedding_row_repair
@@ -652,11 +768,23 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             self.model_parts = [model]
             self.pp = None
 
+        from nemo_automodel.components.moe.mok_experts import enable_mok_mxfp8_optimizer_step_cache
+        from nemo_automodel.components.optim.nvfp4_resident_adam import enable_nvfp4_fused_adam_step
+
+        enable_mok_mxfp8_optimizer_step_cache(self.model_parts, self.optimizer)
+        enable_nvfp4_fused_adam_step(self.model_parts, self.optimizer)
+
         # Loss-function capability check
         self.loss_fn = _maybe_downgrade_loss_fn(self.loss_fn, self.model_parts[0], self.pp is not None)
 
-        # Extract TE FP8 config from model backend (set after model construction)
-        self.te_fp8 = self.model_parts[0].backend.te_fp8 if hasattr(self.model_parts[0], "backend") else None
+        # Extract the TE quantization config (te_fp8 or te_nvfp4) from model backend (set after model construction)
+        self.te_quantization = (
+            self.model_parts[0].backend.te_quantization if hasattr(self.model_parts[0], "backend") else None
+        )
+        if self.te_quantization is not None:
+            # Modules named in its exclude_fqns (lm_head by default) run outside the TE autocast.
+            for part in self.model_parts:
+                self.te_quantization.exclude_modules(part)
 
         if self.pp_enabled:
             self._configure_pipeline_loss_fn()
@@ -674,9 +802,15 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                     else self.cfg.get("step_scheduler.local_batch_size", 1)
                 ),
                 pp_mesh=(self.device_mesh["pp"] if self.pp_enabled and self.device_mesh is not None else None),
+                ep_mesh=(
+                    self.moe_mesh["ep"]
+                    if self.moe_mesh is not None and "ep" in (self.moe_mesh.mesh_dim_names or ())
+                    else None
+                ),
+                stages=(self.pp.info.stages if self.pp is not None else None),
             )
 
-        _packed_seq_size = self.cfg.get("packed_sequence.packed_sequence_size", 0)
+        _packed_seq_size = packed_input_length
         if self.mesh_context.cp_size > 1 and _packed_seq_size > 0:
             _m = self.model_parts[0]
             if hasattr(_m, "supports") and not _m.supports_cp_with_sequence_packing:
@@ -695,51 +829,73 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         # Tokenizer + model-derived values are runtime concerns: build them here and pass them to
         # each DataloaderConfig.build(); the configs themselves are resolved at the RecipeConfig boundary.
         _, self.tokenizer = _build_tokenizer(self.cfg.model, self.cfg.dataset)
-        attn_implementation = None
-        if (
-            self.cfg.get("packed_sequence.packed_sequence_size", 0) > 0
-            and self.cfg.get("packed_sequence.packing_strategy", "thd") == "neat"
-        ):
-            from nemo_automodel.components.models.common.packing import configure_packing, get_attn_implementation
+        # Every loader receives model return requests; only packed batched input
+        # configures mask/Flash/gather adapters. THD owns its length-based route.
+        packing_contract = self._packing_contract
+        if dataloader_config.output_format == "thd":
+            validate_thd_packing_support(self.model_parts)
+        elif dataloader_config.is_packed:
+            configure_packing_for_models(self.model_parts)
 
-            attn_implementation = get_attn_implementation(self.cfg.model, model=self.model_parts[0])
-            configure_packing(attn_implementation=attn_implementation)
-        collate_wrapper = _build_pp_collate_wrapper(self.cfg.model, self.pp_enabled)
-
-        def materialize_loader(config):
+        def materialize_loader(config: DataloaderConfig, *, is_training: bool = True):
             process_group = getattr(self.mesh_context, "process_group", None)
             build_context = (
                 nullcontext() if config.dataset_builds_on_all_ranks else FirstRankPerNode(group=process_group)
             )
-            with ScopedRNG(seed=config.seed, ranked=True):
-                return config.build(
-                    tokenizer=self.tokenizer,
-                    dataset_build_context=build_context,
-                    dp_rank=self._get_dp_rank(),
-                    dp_world_size=self._get_dp_group_size(),
-                    pp_enabled=self.pp_enabled,
-                    supports_seq_lens=_supports_seq_lens(self.model_parts[0]),
-                    # Models that own their CP shard the packed row contiguously;
-                    # per-document CP padding is a TE blockdiag concern and would
-                    # make pack composition depend on the topology.
-                    cp_size=(
-                        1
-                        if getattr(self.model_parts[0], "_owns_cp_attention", False)
-                        else self.cfg.get("distributed.cp_size", 1)
-                    ),
-                    attn_implementation=attn_implementation,
-                    collate_wrapper=collate_wrapper,
-                )
+            return config.build(
+                tokenizer=self.tokenizer,
+                dataset_build_context=build_context,
+                dp_rank=self._get_dp_rank(),
+                dp_world_size=self._get_dp_group_size(),
+                pp_enabled=self.pp_enabled,
+                supports_seq_lens=_supports_seq_lens(self.model_parts[0]),
+                # Models and backends that own their CP dispatch do not need
+                # TE's per-document ``2 * cp_size`` packing alignment.
+                cp_size=self.mesh_context.cp_size,
+                packing_cp_size=(
+                    1
+                    if (
+                        getattr(self.model_parts[0], "_owns_cp_attention", False)
+                        or (self.magi.enabled and self.magi.custom)
+                    )
+                    else self.cfg.get("distributed.cp_size", 1)
+                ),
+                packing_contract=packing_contract,
+                ignore_index=_get_loss_ignore_index(self.loss_fn),
+                training_schedule=DatasetBuildSchedule(
+                    local_batch_size=self.cfg.get("step_scheduler.local_batch_size", 1),
+                    global_batch_size=self.cfg.step_scheduler.global_batch_size,
+                    max_steps=self.cfg.get("step_scheduler.max_steps", None),
+                    val_check_interval=self.cfg.get("step_scheduler.val_every_steps", None),
+                ),
+                domain_mixture=self.cfg.get("domain_mixture", None),
+                is_training=is_training,
+                local_gpus=torch.cuda.device_count(),
+            )
 
-        self.dataloader = materialize_loader(self.cfg.dataloader)
+        self.dataloader = materialize_loader(dataloader_config)
+        packing = dataloader_config.packing
+        self.pack_size = packing.packed_sequence_size if packing is not None else None
         self.val_dataloaders = {
             name: materialize_loader(
                 dl_config
                 if _should_pack_validation(self.cfg.dataloader, dl_config, self.model_parts[0])
-                else replace(dl_config, packing=None)
+                else replace(dl_config, packing=None),
+                is_training=False,
             )
             for name, dl_config in self.cfg.validation_dataloaders.items()
         }
+        if self.domain_mixture is not None and self.val_dataloaders:
+            if WEIGHTED_AGGREGATE_NAME in self.val_dataloaders:
+                raise ValueError("validation_dataset_weighted is reserved for the domain_mixture aggregate")
+            missing_validation_domains = [
+                name for name in self.domain_mixture.names if name not in self.val_dataloaders
+            ]
+            if missing_validation_domains:
+                raise ValueError(
+                    "domain_mixture requires one named validation_dataset_<domain> block per domain; "
+                    f"missing {missing_validation_domains}"
+                )
         # Optional tool-call accuracy evaluator for agent SFT runs.
         # Presence of the ``tool_call_eval`` block enables it; absence skips it.
         self.tool_call_evaluator = None
@@ -753,7 +909,10 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                     self.distributed_config, self._get_dp_rank(), self._get_dp_group_size()
                 )
         self._warned_tool_call_eval_skipped = False
-        self.best_metric_key = self.cfg.get("checkpoint.best_metric_key", "default")
+        self.best_metric_key = self.cfg.get(
+            "checkpoint.best_metric_key",
+            WEIGHTED_AGGREGATE_NAME if self.domain_mixture is not None else "default",
+        )
         # Scheduler — typed configs from RecipeConfig, built with runtime args here.
         self.step_scheduler = self.cfg.step_scheduler.build(
             self.dataloader,
@@ -784,7 +943,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             for mp in self.model_parts:
                 enable_load_balance_tracking(mp)
 
-        self.mfu_calculator = self.cfg.mfu.build(model=self.model_parts[0])
+        self.mfu_calculator = self._setup_mfu(self.model_parts[0], recipe_autocast_dtype=self._forward_autocast_dtype)
 
         # NEFTune: noisy embeddings for improved instruction fine-tuning
         neftune_cfg = self.cfg.get("neftune", None)
@@ -801,12 +960,15 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         self.metric_logger_train = build_metric_logger(
             pathlib.Path(self.checkpointer.config.checkpoint_dir) / "training.jsonl"
         )
+        validation_logger_names = list(self.val_dataloaders)
+        if self.domain_mixture is not None and self.val_dataloaders:
+            validation_logger_names.append(WEIGHTED_AGGREGATE_NAME)
         self.metric_logger_valid = {
             name: build_metric_logger(
                 pathlib.Path(self.checkpointer.config.checkpoint_dir)
                 / (f"validation_{name}.jsonl" if name != "default" else "validation.jsonl")
             )
-            for name in self.val_dataloaders.keys()
+            for name in validation_logger_names
         }
 
         # Optionally resume
@@ -822,6 +984,11 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         if self.partial_cuda_graph_manager is not None:
             self._partial_cuda_graph_capture_pending = True
         torch.cuda.empty_cache()
+
+        # `benchmark: true` (or --benchmark) runs this recipe as its performance benchmark, which ends with a
+        # summary of the steps after ci.perf_testing.warmup_steps.
+        if self.cfg.benchmark_summary is not None:
+            self._benchmark_summary = self.cfg.benchmark_summary.build()
 
         # Log step scheduler details
         self._log_step_scheduler_details(self.step_scheduler)
@@ -887,8 +1054,8 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         if last_stage_model is None:
             raise RuntimeError("Pipeline reports a last stage, but no last-stage model part was found")
 
-        # FusedLinearCrossEntropy consumes hidden states: flag the last stage to emit them
-        if isinstance(self.loss_fn, FusedLinearCrossEntropy):
+        # Linear CE consumes hidden states: flag the last stage to emit them
+        if isinstance(self.loss_fn, LinearCrossEntropy):
             last_stage_model._pp_return_hidden_states = True
 
         self.pp.info.schedule._loss_fn = self.cfg.mtp.build(
@@ -940,6 +1107,47 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             logger.warning("Failed to enable fake-quant: %s", e)
 
     # ------------------ main loop ------------------
+    def _run_validation_loaders(self, *, step: int | None = None) -> dict[str, float]:
+        """Validate all configured sources and restore training mode.
+
+        Args:
+            step: Completed optimizer-step index for terminal validation. Omit
+                during ordinary in-loop validation.
+
+        Returns:
+            Validation losses used by checkpoint selection.
+        """
+        val_losses = {}
+        total_validation_tokens = 0
+        for val_name, val_dataloader in self.val_dataloaders.items():
+            val_log_data = self._run_validation_epoch(val_dataloader)
+            if step is not None:
+                val_log_data.step = step
+            val_losses[val_name] = val_log_data.metrics["val_loss"]
+            total_validation_tokens += val_log_data.metrics["num_label_tokens"]
+            self.log_val_metrics(val_name, val_log_data, self.metric_logger_valid[val_name])
+        if self.domain_mixture is not None and val_losses:
+            weighted_loss = self.domain_mixture.weighted_validation_loss(val_losses)
+            val_losses[WEIGHTED_AGGREGATE_NAME] = weighted_loss
+            weighted_log_data = MetricsSample(
+                step=self.step_scheduler.step if step is None else step,
+                epoch=self.step_scheduler.epoch,
+                metrics={
+                    "val_loss": weighted_loss,
+                    "lr": self.optimizer[0].param_groups[0]["lr"],
+                    "num_label_tokens": total_validation_tokens,
+                    "mem": torch.cuda.max_memory_allocated() / 1024**3,
+                },
+            )
+            self.log_val_metrics(
+                WEIGHTED_AGGREGATE_NAME,
+                weighted_log_data,
+                self.metric_logger_valid[WEIGHTED_AGGREGATE_NAME],
+            )
+        for mp in self.model_parts:
+            mp.train()
+        return val_losses
+
     def run_train_validation_loop(self):
         """Run the training loop over all epochs and batches.
 
@@ -951,6 +1159,8 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         self.timestamp = time.perf_counter()
 
         pbar = self._make_progress_bar()
+        train_log_data = None
+        last_validation_step = None
         try:
             for epoch in self.step_scheduler.epochs:
                 self.step_scheduler.set_epoch(epoch)
@@ -961,6 +1171,14 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                     # If QAT delayed fake-quant is configured, enable after threshold
                     self._enable_qat_if_delayed(self.step_scheduler.step)
                     train_log_data = self._run_train_optim_step(batches, self.max_grad_norm)
+                    if self._benchmark_summary is not None:
+                        step_metrics = train_log_data.metrics
+                        self._benchmark_summary.record(
+                            train_log_data.step,
+                            step_metrics["num_tokens_per_step"],
+                            step_metrics["tps"],
+                            step_metrics["mfu"],
+                        )
                     # Capture outside the microbatch loop and only after the
                     # eager optimizer step has completed. This leaves no
                     # pending checkpoint recomputation or GA backward work.
@@ -976,12 +1194,8 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                     # Run validation every val_every_steps
                     val_losses = {}
                     if self.step_scheduler.is_val_step:
-                        for val_name, val_dataloader in self.val_dataloaders.items():
-                            val_log_data = self._run_validation_epoch(val_dataloader)
-                            val_losses[val_name] = val_log_data.metrics["val_loss"]
-                            self.log_val_metrics(val_name, val_log_data, self.metric_logger_valid[val_name])
-                        for mp in self.model_parts:
-                            mp.train()
+                        val_losses = self._run_validation_loaders()
+                        last_validation_step = self.step_scheduler.step
 
                     # Save the checkpoint every ckpt_every_steps
                     if self.step_scheduler.is_ckpt_step:
@@ -993,13 +1207,31 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                             best_metric_key=self.best_metric_key,
                         )
                     self._maybe_collect_garbage()
+            if self.step_scheduler.stream_exhausted and train_log_data is not None:
+                completed_step = self.step_scheduler.step - 1
+                if last_validation_step != completed_step:
+                    val_losses = self._run_validation_loaders(step=completed_step)
+                # The closed-pass frontier has a distinct epoch from an in-loop save.
+                # Keep terminal loader state, final export and validation metrics.
+                self.save_checkpoint(
+                    self.step_scheduler.epoch,
+                    completed_step,
+                    train_log_data.metrics["loss"],
+                    val_losses,
+                    best_metric_key=self.best_metric_key,
+                )
         finally:
+            close_dataloader(self.dataloader)
+            for loader in self.val_dataloaders.values():
+                close_dataloader(loader)
             if pbar is not None:
                 pbar.close()
         # Close JSONL loggers after training loop completes
         self.metric_logger_train.close()
         for v in self.metric_logger_valid.values():
             v.close()
+        if self._benchmark_summary is not None and self.dist_env.is_main:
+            self._benchmark_summary.report(self.dist_env.world_size)
 
         self._finalize_and_close_checkpointer()
 
@@ -1023,16 +1255,34 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         num_batches,
         is_train: bool = True,
     ):
-        # Move batch to device (handle both tensors and dicts of tensors like causal_mask_mapping)
-        batch = {
-            k: (
-                {dk: dv.to(self.dist_env.device, non_blocking=True) for dk, dv in v.items() if dv is not None}
-                if isinstance(v, dict)
-                else (v.to(self.dist_env.device, non_blocking=True) if isinstance(v, torch.Tensor) else v)
-            )
-            for k, v in batch.items()
-        }
+        """Run one local batch and accumulate its loss and optional gradients.
+
+        Args:
+            idx: Microbatch index in the accumulation window.
+            batch: Input mapping with token IDs, labels, and effective packed
+                document IDs of shape [batch, sequence]. NEAT attention metadata
+                is batch-major; legacy THD inputs are flattened by the sharder.
+                THD MTP requires physical boundaries in cu_seqlens_padded of
+                shape [num_sequences + 1] or [1, num_sequences + 1], or
+                _packed_seq_ids [batch, sequence] supplied by the native model
+                sharder from physical seq_lens_padded [batch, num_sequences].
+            loss_buffer: List receiving the detached scalar loss.
+            num_label_tokens: Global supervised-token count for loss normalization.
+            num_batches: Number of microbatches in the accumulation window.
+            is_train: Whether to backpropagate the combined main and MTP loss.
+        """
+        if self.pp_enabled and "_packed_seq_ids" in batch:
+            # Flat Flash offsets span the whole local batch and cannot be split
+            # into PP microbatches. Each model stage rebuilds them from its rows'
+            # document IDs after splitting; keep THD-only metadata unchanged.
+            batch = {
+                key: value
+                for key, value in batch.items()
+                if key not in ("cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k")
+            }
+        batch = move_batch_to_device(batch, self.dist_env.device)
         model = self.model_parts[0] if hasattr(self, "model_parts") else None
+        ignore_index = _get_loss_ignore_index(getattr(self, "loss_fn", None))
         mtp_cp_enabled = not self.pp_enabled and self._get_cp_group_size() > 1 and model.supports.mtp_enabled
         mtp_cp_inputs = None
         if mtp_cp_enabled:
@@ -1043,7 +1293,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                 )
             mtp_cp_inputs = model.prepare_mtp_inputs_for_cp(
                 batch,
-                ignore_index=self.cfg.mtp.ignore_index,
+                ignore_index=ignore_index,
             )
         cp_sharder = ContextParallelSharder(
             model,
@@ -1062,14 +1312,37 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                 cp_sharder.shard_token_tensor(ids, seq_dim=1, fill=0) for ids in mtp_cp_inputs.position_ids
             )
             mtp_per_depth_targets = tuple(
-                cp_sharder.shard_token_tensor(targets, seq_dim=1, fill=self.cfg.mtp.ignore_index)
+                cp_sharder.shard_token_tensor(targets, seq_dim=1, fill=ignore_index)
                 for targets in mtp_cp_inputs.targets
             )
+        # Preserve effective document IDs before model-kwarg filtering. The
+        # loss needs these even when the forward does not accept packing metadata.
+        mtp_seq_idx = batch.get("_packed_seq_ids") if mtp_per_depth_targets is None else None
+        # Preserve packing metadata needed by the loss before model-kwarg filtering.
+        mtp_is_packed = "cu_seqlens" in batch or "cu_seqlens_padded" in batch or batch.get("qkv_format") == "thd"
+        mtp_cu_seqlens = batch.get("cu_seqlens_padded")
         labels = batch.pop("labels")
-        fp8_ctx = self.te_fp8.maybe_te_autocast() if self.te_fp8 is not None else nullcontext()
+        dataset_ids = batch.pop("dataset_id", None)
+        loss_weights = None
+        if is_train and self.domain_mixture is not None:
+            if self.pp_enabled:
+                raise ValueError("domain_mixture does not currently support pipeline parallelism")
+            if self._get_cp_group_size() > 1:
+                raise ValueError("domain_mixture does not currently support context parallelism")
+            if dataset_ids is None:
+                raise ValueError(
+                    "domain_mixture requires each training batch to contain dataset_id; "
+                    "use a blended dataset that emits one ID per sample"
+                )
+            # _run_train_optim_step already bounds-checked every microbatch in this
+            # step, so skip the two blocking device syncs here: they sit before the
+            # forward is enqueued and would cancel the batch's non_blocking prefetch
+            # once per microbatch.
+            loss_weights = self.domain_mixture.loss_weights(dataset_ids, labels, validate_range=False)
+        te_ctx = self.te_quantization.maybe_te_autocast() if self.te_quantization is not None else nullcontext()
 
         if self.pp_enabled:
-            with train_ctx(), fp8_ctx:
+            with train_ctx(), te_ctx:
                 losses = [] if self.pp.info.has_last_stage else None
                 if self.pp.info.has_last_stage:
                     masked_labels = labels.clone()
@@ -1079,24 +1352,30 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
 
                 input_ids = batch.pop("input_ids")
 
-                # Update PP stage shapes for the current batch's seq_len.
-                # This is a no-op when the length hasn't changed.
+                # Update PP stage shapes for the current batch's seq_len (skipped when the length is
+                # unchanged) and prepare model-owned runtimes such as the HybridEP buffer.
                 self.pp.update_seq_len(input_ids.shape[1])
 
                 # Filter out None values and empty dicts from batch to avoid PP chunking errors
                 batch_filtered = {
                     k: v for k, v in batch.items() if v is not None and not (isinstance(v, dict) and len(v) == 0)
                 }
-                # Hand the THD ``cu_seqlens`` to the PP loss to mask cross-sequence boundaries —
+                # Hand physical THD boundaries to the PP loss to mask cross-sequence targets —
                 # the fallback when the model emits no per-microbatch seq_idx tail (which the loss
                 # prefers). One cu_seqlens encodes a single shared layout, so it is only correct at
-                # one pack/microbatch per step; the seq_idx tail handles differing per-microbatch boundaries.
-                cu_seqlens = batch_filtered.get("cu_seqlens")
+                # one pack/microbatch per step; batch-major NEAT metadata instead travels with each
+                # microbatch and its model-provided seq_idx tail.
+                cu_seqlens = (
+                    None if "packed_token_indices" in batch_filtered else batch_filtered.get("cu_seqlens_padded")
+                )
                 if isinstance(cu_seqlens, torch.Tensor) and cu_seqlens.dim() == 2:
                     cu_seqlens = cu_seqlens.squeeze(0)  # [1, T] -> [T]
+                if isinstance(cu_seqlens, torch.Tensor) and cu_seqlens.dim() == 1:
+                    cu_seqlens = cu_seqlens[cu_seqlens != -1000]
                 pp_loss_fn = getattr(self.pp.info.schedule, "_loss_fn", None) if self.pp.info.has_last_stage else None
-                if pp_loss_fn is not None and hasattr(pp_loss_fn, "cu_seqlens"):
+                if isinstance(pp_loss_fn, PipelineCausalLMLoss):
                     pp_loss_fn.cu_seqlens = cu_seqlens
+                    pp_loss_fn.is_packed = mtp_is_packed or mtp_seq_idx is not None
                 if is_train:
                     # Use step for training (forward + backward)
                     if self.pp.info.has_first_stage:
@@ -1113,7 +1392,9 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             if self.pp.info.has_last_stage:
                 local_loss = torch.sum(torch.stack(losses))
             else:
-                local_loss = torch.tensor(0.0, device=self.dist_env.device)
+                # Filled on the device: torch.tensor(0.0, device=...) copies a host scalar and synchronizes the
+                # stream, so the host would wait here for the whole backward of the step.
+                local_loss = torch.zeros((), device=self.dist_env.device)
 
             loss_buffer.append(local_loss.clone().detach())
         else:
@@ -1127,43 +1408,99 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                 if is_train
                 else nullcontext()
             )
-            with train_ctx(), sync_ctx, fp8_ctx:
+            with train_ctx(), sync_ctx, te_ctx:
                 batch = filter_forward_kwargs(model, batch)
-                if isinstance(self.loss_fn, FusedLinearCrossEntropy):
+                if isinstance(self.loss_fn, LinearCrossEntropy):
                     # use num_logits_to_keep to avoid full logits matrix in memory
-                    out = model(logits_to_keep=1, **batch)
+                    out = model(**{**batch, "logits_to_keep": 1, "output_hidden_states": True})
                     if "hidden_states" not in out:
                         raise ValueError(
-                            "FusedLinearCrossEntropy requires the model to output hidden states. Set `model.output_hidden_states=True` in the config."
+                            f"{type(self.loss_fn).__name__} requires the model to output hidden states. Set `model.output_hidden_states=True` in the config."
                         )
                 else:
                     out = model(**batch)
 
                 # Gather the LM head once and share it across the main loss and
-                # all MTP depths (FusedLinearCrossEntropy path) to avoid redundant
+                # all MTP depths (linear CE path) to avoid redundant
                 # full_tensor() gathers that accumulate on-device and OOM.
                 loss_distributed_kwargs = {}
                 shared_lm_weight = None
-                if isinstance(self.loss_fn, FusedLinearCrossEntropy):
+                if isinstance(self.loss_fn, LinearCrossEntropy):
                     grad_reduce_group = self._get_dp_group(include_cp=True) if is_train else None
-                    shared_lm_weight = self.loss_fn.materialize_lm_weight(
-                        _get_lm_head_weight(model),
+                    shared_lm_weight = prepare_lm_weight(
+                        self.loss_fn,
+                        model,
                         grad_reduce_group=grad_reduce_group,
                     )
                     loss_distributed_kwargs["grad_reduce_group"] = grad_reduce_group
+                    if isinstance(self.loss_fn, ChunkedCrossEntropy):
+                        loss_distributed_kwargs["logits_dtype"] = out.logits.dtype
+                # Only forward the domain-mixture weights when configured, so
+                # loss paths that predate them keep their original signature.
+                if loss_weights is not None:
+                    loss_distributed_kwargs["loss_weights"] = loss_weights
+                mtp_per_depth_h = getattr(out, "mtp_per_depth_h", None)
+                mtp_per_depth_logits = getattr(out, "mtp_per_depth_logits", None)
+                logits_for_loss = getattr(out, "logits", out)
+                hidden_states_for_loss = get_final_hidden_states(out)
+                if (
+                    is_train
+                    and (mtp_per_depth_h is not None or mtp_per_depth_logits is not None)
+                    and getattr(self.cfg.mtp, "distillation_mode", "hard") == "soft"
+                ):
+                    # Experimental soft-MTP KL-recovery (apply_mtp_kl_recovery): must run BEFORE
+                    # the main loss below, on the SAME representation (hidden states for the
+                    # LinearCrossEntropy path, logits otherwise) that calculate_loss consumes.
+                    # Packed/THD sequences are out of scope: the main loss's own ignore_index
+                    # gradient masking only zeroes the correction at tail padding, not at
+                    # cross-document packing boundaries (see apply_mtp_kl_recovery's docstring).
+                    if mtp_per_depth_targets is not None or mtp_seq_idx is not None or mtp_is_packed:
+                        raise NotImplementedError(
+                            "mtp.distillation_mode='soft' does not yet support packed/THD sequences "
+                            "or context-parallel MTP targets"
+                        )
+                    soft_scaling_factor = (
+                        self.cfg.mtp.scaling_factor
+                        if self.cfg.mtp.scaling_factor is not None
+                        else out.mtp_loss_scaling_factor
+                    )
+                    if isinstance(self.loss_fn, LinearCrossEntropy):
+                        if mtp_per_depth_logits is not None:
+                            raise ValueError(f"MTP logits are incompatible with {type(self.loss_fn).__name__}")
+                        hidden_states_for_loss = apply_mtp_kl_recovery(
+                            hidden_states_for_loss, mtp_per_depth_h, scaling_factor=soft_scaling_factor
+                        )
+                    else:
+                        if mtp_per_depth_logits is not None:
+                            head_logits = mtp_per_depth_logits
+                        else:
+                            lm_head = _get_lm_head_module(model)
+                            if lm_head is None:
+                                raise ValueError("lm_head module not found in model")
+                            head_logits = [lm_head(h) for h in mtp_per_depth_h]
+                        logits_for_loss = apply_mtp_kl_recovery(
+                            logits_for_loss, head_logits, scaling_factor=soft_scaling_factor
+                        )
+                        del head_logits
                 local_loss = calculate_loss(
                     self.loss_fn,
-                    logits=getattr(out, "logits", out),
+                    logits=logits_for_loss,
                     labels=labels,
                     model=model,
-                    hidden_states=get_final_hidden_states(out),
+                    hidden_states=hidden_states_for_loss,
                     lm_weight=shared_lm_weight,
                     num_label_tokens=num_label_tokens,
                     **loss_distributed_kwargs,
                 )
-                mtp_per_depth_h = getattr(out, "mtp_per_depth_h", None)
-                mtp_per_depth_logits = getattr(out, "mtp_per_depth_logits", None)
-                if mtp_per_depth_h is not None or mtp_per_depth_logits is not None:
+                if is_train and (mtp_per_depth_h is not None or mtp_per_depth_logits is not None):
+                    if mtp_per_depth_targets is not None or mtp_seq_idx is not None:
+                        # CP targets or NEAT document IDs already define the boundaries.
+                        mtp_cu_seqlens = None
+                    elif mtp_is_packed and mtp_cu_seqlens is None:
+                        raise ValueError(
+                            "Packed MTP requires cu_seqlens_padded with physical token boundaries, "
+                            "including padding; cu_seqlens alone is insufficient."
+                        )
                     mtp_cfg = self.cfg.mtp
                     if self._get_cp_group_size() > 1 and mtp_per_depth_targets is None:
                         raise NotImplementedError(
@@ -1178,16 +1515,51 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                         mtp_per_depth_h=mtp_per_depth_h,
                         mtp_per_depth_logits=mtp_per_depth_logits,
                         mtp_per_depth_targets=mtp_per_depth_targets,
+                        seq_idx=mtp_seq_idx,
                         labels=labels,
                         model=model,
                         scaling_factor=scaling_factor,
                         num_label_tokens=num_label_tokens,
-                        ignore_index=mtp_cfg.ignore_index,
-                        # mask cross-boundary MTP label rolls in THD packing (matches the PP path)
-                        cu_seqlens=None if mtp_per_depth_targets is not None else batch.get("cu_seqlens"),
+                        ignore_index=ignore_index,
+                        # MTP shifts index physical token slots, including internal THD padding.
+                        cu_seqlens=mtp_cu_seqlens,
                         lm_weight=shared_lm_weight,
                         **loss_distributed_kwargs,
                     )
+                elif not is_train and (mtp_per_depth_h is not None or mtp_per_depth_logits is not None):
+                    # Eval-only: score against the verifier, no loss term added, so val_loss
+                    # stays main-head CE only (matches pre-metric behavior).
+                    verifier_logits = getattr(out, "logits", None)
+                    if (
+                        mtp_per_depth_targets is None  # CP-sharded verifier targets not supported yet
+                        and isinstance(verifier_logits, torch.Tensor)
+                        # Full-sequence logits, not a LinearCrossEntropy logits_to_keep=1 slice.
+                        and verifier_logits.dim() >= 2
+                        and verifier_logits.shape[-2] == labels.shape[-1]
+                    ):
+                        self._mtp_accept_metrics.append(
+                            compute_mtp_prefix_hits(
+                                model,
+                                mtp_per_depth_h=mtp_per_depth_h,
+                                mtp_per_depth_logits=mtp_per_depth_logits,
+                                verifier_logits=verifier_logits,
+                                labels=labels,
+                                ignore_index=ignore_index,
+                                seq_idx=mtp_seq_idx,
+                                cu_seqlens=mtp_cu_seqlens,
+                            )
+                        )
+                    # Drop the alias explicitly: unlike `out`, it isn't in the del
+                    # list below, so it would otherwise keep full-vocab logits
+                    # alive past this point.
+                    del verifier_logits
+                # Autograd retains tensors needed by the losses. Release the
+                # output container and auxiliary aliases before backward so
+                # unused full-vocabulary logits do not overlap its allocations.
+                # logits_for_loss/hidden_states_for_loss are extra aliases (same
+                # convention as verifier_logits above) introduced by the soft-MTP
+                # KL-recovery patch above; not in `out`'s own del, so drop them too.
+                del out, mtp_per_depth_h, mtp_per_depth_logits, logits_for_loss, hidden_states_for_loss
                 loss_buffer.append(local_loss.clone().detach())
                 if is_train:
                     (local_loss * self._get_dp_group_size(include_cp=True)).backward()
@@ -1199,30 +1571,82 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         torch.distributed.broadcast(tensor, src=pp_src_rank, group=pp_group)
         return tensor
 
+    def _get_dp_process_group(self, include_cp: bool = True):
+        """Process group over which ranks hold the same parameters (dp, plus cp when enabled).
+
+        Unlike ``_get_dp_group`` this returns the group even when its size is 1, so callers never
+        fall back to the default (world) group. Returns ``None`` only without a device mesh.
+        """
+        device_mesh = getattr(self, "device_mesh", None)
+        if not device_mesh:
+            return None
+        dp_mesh = get_flat_mesh(device_mesh, "dp")
+        if include_cp and device_mesh["cp"].size() > 1:
+            dp_mesh = get_flat_mesh(device_mesh, "dp_cp")
+        return dp_mesh.get_group()
+
     def _run_train_optim_step(self, batches, max_grad_norm: float | None = None):
         """Execute a single training step.
 
         Args:
-            batches: List of batches of training data.
+            batches: Microbatches of training data. Each holds ``labels``, a tensor of shape [batch, sequence]
+                right-padded with -100; with sequence packing each row is one pack.
             max_grad_norm: Gradient clipping norm. Optional, if None will not clip gradients.
         """
 
-        num_label_tokens = torch.tensor(
-            sum((batch["labels"] != -100).sum().item() for batch in batches), dtype=torch.long
+        ignore_index = _get_loss_ignore_index(getattr(self, "loss_fn", None))
+        # All three counts are needed as Python integers. Reduce and read them in one
+        # transfer so the later counts do not add more collectives and device syncs.
+        # The second count is the number of tokens in the batch, excluding any tail padding,
+        # and the third is the number of packs (one per row) when packing.
+        token_counts = torch.tensor(
+            [
+                sum(_count_label_tokens(batch["labels"], ignore_index) for batch in batches),
+                sum(batch["labels"].numel() - count_tail_padding(batch["labels"]) for batch in batches),
+                sum(batch["labels"].shape[0] for batch in batches) if self.pack_size else 0,
+            ],
+            dtype=torch.long,
         )
-        num_label_tokens = self._dp_allreduce(num_label_tokens).item()
+        num_label_tokens, num_tokens_in_batch, num_packs = self._dp_allreduce(token_counts).tolist()
+
+        domain_label_counts = None
+        if self.domain_mixture is not None:
+            # This runs between two data-parallel collectives, so a rank-local
+            # raise would leave every peer blocked in all_reduce until the NCCL
+            # watchdog fires. Collect the failure instead and all-reduce a flag so
+            # all ranks abort together, on the same step, with a real traceback.
+            # This also validates every microbatch up front, letting the
+            # per-microbatch weighting skip its bounds-check syncs.
+            ignore_index = getattr(self.loss_fn, "ignore_index", -100)
+            domain_label_counts = torch.zeros(len(self.domain_mixture.names), dtype=torch.long)
+            local_error = ""
+            try:
+                for batch in batches:
+                    dataset_ids = batch.get("dataset_id")
+                    if dataset_ids is None:
+                        raise ValueError(
+                            "domain_mixture requires each training batch to contain dataset_id; "
+                            "use a blended dataset that emits one ID per sample"
+                        )
+                    domain_label_counts += self.domain_mixture.label_counts(
+                        dataset_ids, batch["labels"], ignore_index=ignore_index
+                    ).cpu()
+            except (TypeError, ValueError) as exc:
+                local_error = f"{type(exc).__name__}: {exc}"
+                domain_label_counts.zero_()
+            failed = self._dp_allreduce(torch.tensor(1 if local_error else 0, dtype=torch.long)).item()
+            if failed:
+                raise ValueError(
+                    local_error
+                    or "domain_mixture rejected the dataset_id of another data-parallel rank's batch; "
+                    "see that rank's log for the specific error"
+                )
+            domain_label_counts = self._dp_allreduce(domain_label_counts)
 
         num_batches = len(batches)
         self._set_moe_aux_loss_backward_scale(num_batches=num_batches, num_label_tokens=num_label_tokens)
 
         loss_buffer = []
-
-        # number of tokens in the batch, excluding any tail padding.
-        num_tokens_in_batch = torch.tensor(
-            sum(batch["labels"].numel() - count_tail_padding(batch["labels"]) for batch in batches),
-            dtype=torch.long,
-        )
-        num_tokens_in_batch = self._dp_allreduce(num_tokens_in_batch).item()
 
         prepare_for_grad_accumulation(self.model_parts, pp_enabled=self.pp_enabled)
 
@@ -1237,9 +1661,12 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             if i == 0:
                 prepare_after_first_microbatch()
 
-        grad_norm = scale_grads_and_clip_grad_norm(
+        synchronize_tp_replica_gradients(self.model_parts, self.device_mesh)
+        grad_norm = clip_grads_for_optimizers(
+            self.optimizer,
             max_grad_norm,
             self.model_parts,
+            dp_group=self._get_dp_process_group(include_cp=True),
             norm_type=2.0,
             pp_enabled=self.pp_enabled,
             device_mesh=self.device_mesh,
@@ -1250,6 +1677,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             num_label_tokens=num_label_tokens,
             dp_group_size=self._get_dp_group_size(include_cp=True),
             expert_tp_replication_factor=get_expert_tp_replication_factor(self.model_parts, self.device_mesh),
+            grad_norm_backend=self.cfg.get("clip_grad_norm.backend", "triton"),
         )
 
         # Note(MegatronFSDP): Need to call these functions for MegatronFSDP if not using latest api
@@ -1284,39 +1712,13 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         # self.model_parts[0].install_optimized_model_weights()
         # self.model_parts[0].zero_grad_buffer()
 
-        t = time.perf_counter()
-        time_delta = t - self.timestamp
-        self.timestamp = t
-        tps = num_tokens_in_batch / time_delta
-
-        mfu = None
-        mfu_calculator = getattr(self, "mfu_calculator", None)
-        if batches and mfu_calculator is not None:
-            step_flops = 0.0
-            flops_supported = True
-            for batch in batches:
-                input_ids = batch.get("input_ids")
-                if input_ids is None:
-                    flops_supported = False
-                    break
-                batch_flops = mfu_calculator.get_flops(input_ids)
-                if batch_flops is None:
-                    flops_supported = False
-                    break
-                step_flops += float(batch_flops)
-
-            if flops_supported:
-                step_flops = self._dp_allreduce(
-                    torch.tensor(step_flops, dtype=torch.float64, device=self.dist_env.device), include_cp=True
-                ).item()
-                mfu = calculate_mfu(
-                    step_flops / 1e12,
-                    self.dist_env.world_size,
-                    time_delta,
-                    reference_mfu=mfu_calculator.reference_mfu,
-                )
+        tps, mfu = self._step_throughput(batches, num_tokens_in_batch)
 
         reporting_loss = torch.sum(torch.stack(loss_buffer))
+        if self.pp_enabled:
+            # The last stage's CE may be bf16, while other stages contribute
+            # fp32 zeros. Every PP broadcast participant needs the same dtype.
+            reporting_loss = reporting_loss.float()
         reporting_loss = self._dp_allreduce(reporting_loss, include_cp=True)
         if self.pp_enabled:
             reporting_loss = reporting_loss / num_label_tokens
@@ -1326,23 +1728,33 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         reporting_loss = reporting_loss.cpu().item()
         # fix reporting_loss, tps across ranks
 
+        metrics = {
+            "loss": reporting_loss,
+            "grad_norm": grad_norm,
+            "lr": self.optimizer[0].param_groups[0]["lr"],
+            "mem": torch.cuda.max_memory_allocated() / 1024**3,
+            "tps": tps,
+            # tps is global tokens/sec (num_tokens_in_batch is summed over
+            # the DP group), so per-GPU must divide by the full world size.
+            # Dividing by dp*cp alone inflates it by the pp (and tp) factor.
+            "tps_per_gpu": tps / max(self.dist_env.world_size, 1),
+            "mfu": mfu,
+            "num_tokens_per_step": num_tokens_in_batch,
+            "num_label_tokens": num_label_tokens,
+        }
+        if self.pack_size:
+            # Share of the step's pack capacity holding tokens rather than padding.
+            metrics["pack_fill"] = num_tokens_in_batch / (num_packs * self.pack_size)
+        if domain_label_counts is not None:
+            total_domain_labels = max(int(domain_label_counts.sum().item()), 1)
+            for name, count in zip(self.domain_mixture.names, domain_label_counts.tolist()):
+                metrics[f"domain_mixture/{name}_label_tokens"] = count
+                metrics[f"domain_mixture/{name}_label_fraction"] = count / total_domain_labels
+
         return MetricsSample(
             step=self.step_scheduler.step,
             epoch=self.step_scheduler.epoch,
-            metrics={
-                "loss": reporting_loss,
-                "grad_norm": grad_norm,
-                "lr": self.optimizer[0].param_groups[0]["lr"],
-                "mem": torch.cuda.max_memory_allocated() / 1024**3,
-                "tps": tps,
-                # tps is global tokens/sec (num_tokens_in_batch is summed over
-                # the DP group), so per-GPU must divide by the full world size.
-                # Dividing by dp*cp alone inflates it by the pp (and tp) factor.
-                "tps_per_gpu": tps / max(self.dist_env.world_size, 1),
-                "mfu": mfu,
-                "num_tokens_per_step": num_tokens_in_batch,
-                "num_label_tokens": num_label_tokens,
-            },
+            metrics=metrics,
         )
 
     @torch.no_grad()
@@ -1356,13 +1768,30 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         with ScopedRNG(seed=1, ranked=True):
             for mp in self.model_parts:
                 mp.eval()
+            # Native MTP forwards gate on self.training; models that expose compute_mtp_in_eval
+            # (today: nemotron_v3) opt eval back in so mtp_per_depth_h/_logits are actually produced.
+            # DDP wraps the real model in a new object (unlike FSDP2, which mutates in place), so
+            # hasattr/setattr must target .module or the toggle silently no-ops under DDP.
+            mtp_eval_targets = [
+                mp.module if isinstance(mp, nn.parallel.DistributedDataParallel) else mp for mp in self.model_parts
+            ]
+            mtp_eval_flags = [
+                (target, target.compute_mtp_in_eval)
+                for target in mtp_eval_targets
+                if hasattr(target, "compute_mtp_in_eval")
+            ]
+            for target, _ in mtp_eval_flags:
+                target.compute_mtp_in_eval = True
 
             total_loss = torch.tensor(0.0, dtype=torch.float32, device=self.dist_env.device)
             total_num_label_tokens = 0
+            self._mtp_accept_metrics: list = []
 
             for batch in val_dataloader:
                 loss_buffer = []
-                num_label_tokens = (batch["labels"] != -100).sum().item()
+                num_label_tokens = _count_label_tokens(
+                    batch["labels"], _get_loss_ignore_index(getattr(self, "loss_fn", None))
+                )
                 self._forward_backward_step(
                     0,
                     batch,
@@ -1374,6 +1803,9 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
 
                 total_loss += torch.sum(torch.stack(loss_buffer)).item()
                 total_num_label_tokens += num_label_tokens
+
+            for target, prev in mtp_eval_flags:
+                target.compute_mtp_in_eval = prev
 
         total_loss = self._dp_allreduce(total_loss, include_cp=True)
         total_num_label_tokens = self._dp_allreduce(
@@ -1399,6 +1831,15 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             "num_label_tokens": total_num_label_tokens,
             "mem": torch.cuda.max_memory_allocated() / 1024**3,
         }
+
+        # tau_sim: same metric/naming convention as the EAGLE-3 recipe's train/val tau_sim.
+        if self._mtp_accept_metrics:
+            mtp_prefix_hits = torch.stack([m.prefix_hits for m in self._mtp_accept_metrics]).sum(dim=0)
+            mtp_valid = torch.stack([m.valid for m in self._mtp_accept_metrics]).sum(dim=0)
+            mtp_prefix_hits = self._dp_allreduce(mtp_prefix_hits.to(self.dist_env.device), include_cp=True)
+            mtp_valid = self._dp_allreduce(mtp_valid.to(self.dist_env.device), include_cp=True)
+            if mtp_valid.sum().item() > 0:
+                metrics["val_mtp_tau_sim"] = simulated_accept_length(mtp_prefix_hits, mtp_valid).item()
 
         # Tool-call accuracy is the only signal that catches "loss going
         # down because format was learned but the model picks wrong tools".
@@ -1491,14 +1932,22 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         if not self.dist_env.is_main or log_data is None:
             return
 
-        if wandb.run is not None:
+        if _HAS_WANDB and wandb.run is not None:
             if val_name == "default":
                 wandb.log(log_data.metrics, step=log_data.step)
             else:
                 metrics = {f"val_{val_name}/{k}": v for k, v in log_data.metrics.items()}
                 wandb.log(metrics, step=log_data.step)
 
-        if mlflow.active_run() is not None:
+        trackio_logger = getattr(self, "trackio_logger", None)
+        if trackio_logger is not None:
+            if val_name == "default":
+                trackio_logger.log_metrics(log_data.metrics, step=log_data.step)
+            else:
+                metrics = {f"val_{val_name}/{k}": v for k, v in log_data.metrics.items()}
+                trackio_logger.log_metrics(metrics, step=log_data.step)
+
+        if _HAS_MLFLOW and mlflow.active_run() is not None:
             mlflow.log_metrics(to_float_metrics(log_data.to_dict()), step=log_data.step)
 
         if self.comet_logger is not None:
@@ -1545,45 +1994,58 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                     "tps": Tokens per second.
                     "tps_per_gpu": Tokens per second per GPU.
                     "num_label_tokens": Number of label tokens.
+                    "pack_fill": Share of pack capacity holding tokens; present only with sequence packing.
         """
         if not self.dist_env.is_main:
             return
 
-        # Log to remote services (WandB, MLflow, Comet) according to step_scheduler frequency
+        # Log to remote services (WandB, Trackio, MLflow, Comet) according to step_scheduler frequency
+        trackio_logger = getattr(self, "trackio_logger", None)
         if self.step_scheduler.is_remote_logging_step:
-            if wandb.run is not None:
+            if _HAS_WANDB and wandb.run is not None:
                 wandb.log(log_data.to_dict(), step=self.step_scheduler.step)
-            if mlflow.active_run() is not None:
+            if trackio_logger is not None:
+                trackio_logger.log_metrics(log_data.to_dict(), step=self.step_scheduler.step)
+            if _HAS_MLFLOW and mlflow.active_run() is not None:
                 mlflow.log_metrics(to_float_metrics(log_data.to_dict()), step=log_data.step)
             if self.comet_logger is not None:
                 self.comet_logger.log_metrics(log_data.to_dict(), step=log_data.step)
 
         # Log MoE load balance metrics (already collected/reduced on all ranks)
         if self.step_scheduler.is_remote_logging_step:
-            if wandb.run is not None:
+            if _HAS_WANDB and wandb.run is not None:
                 self._log_moe_metrics(self.step_scheduler.step, wandb.log)
+            if trackio_logger is not None:
+                self._log_moe_metrics(self.step_scheduler.step, trackio_logger.log_metrics)
             if self.comet_logger is not None:
                 self._log_moe_metrics(
                     self.step_scheduler.step, lambda m, step: self.comet_logger.log_metrics(m, step=step)
                 )
-            if mlflow.active_run() is not None:
+            if _HAS_MLFLOW and mlflow.active_run() is not None:
                 self._log_moe_metrics(
                     self.step_scheduler.step, lambda m, step: mlflow.log_metrics(to_float_metrics(m), step=step)
                 )
 
         # JSONL training log (always log for detailed local records)
         self.metric_logger_train.log(log_data)
+        pack_fill = log_data.metrics.get("pack_fill")
+        # Other tools parse this line: Core Models reads its fields for its performance metrics (automodel-ci
+        # tables.FINETUNE_METRICS and its steady-state summary; its drift check pins the format), and teams time
+        # their own runs from it. Keep the field names, order and formats, or tell those owners before changing them.
         logging.info(
-            "step {} | epoch {} | loss {:.4f} | grad_norm {:.4f} | lr {:.2e} | mem {:.2f} GiB | tps {:.2f}({:.2f}/gpu) | num_label_tokens {}".format(
+            "step {} | epoch {} | loss {:.4f}{} | grad_norm {:.4f} | lr {:.2e} | mem {:.2f} GiB | tps {:.2f}({:.2f}/gpu) | num_label_tokens {} | num_tokens_per_step {} | mfu {}".format(
                 log_data.step,
                 log_data.epoch,
                 log_data.metrics["loss"],
+                "" if pack_fill is None else f" | pack_fill {pack_fill:.3f}",
                 log_data.metrics["grad_norm"],
                 log_data.metrics["lr"],
                 log_data.metrics["mem"],
                 log_data.metrics["tps"],
                 log_data.metrics["tps_per_gpu"],
                 log_data.metrics["num_label_tokens"],
+                log_data.metrics["num_tokens_per_step"],
+                log_data.metrics["mfu"],
             )
         )
         torch.cuda.reset_peak_memory_stats()

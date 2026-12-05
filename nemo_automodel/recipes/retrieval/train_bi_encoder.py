@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import pathlib
 import time
 from collections import deque
@@ -27,11 +28,17 @@ from transformers import ProcessorMixin
 
 from nemo_automodel._transformers.utils import apply_cache_compatibility_patches
 from nemo_automodel.components.config._arg_parser import parse_args_and_load_config
+from nemo_automodel.components.datasets.llm.retrieval_collator import CrossEncoderCollator
 from nemo_automodel.components.distributed.config import DDPConfig
 from nemo_automodel.components.distributed.init_utils import initialize_distributed
+from nemo_automodel.components.distributed.tp_replicas import synchronize_tp_replica_gradients
 from nemo_automodel.components.distributed.utils import FirstRankPerNode, get_sync_ctx
 from nemo_automodel.components.loggers.log_utils import setup_logging
-from nemo_automodel.components.loggers.metric_logger import MetricsSample, build_metric_logger
+from nemo_automodel.components.loggers.metric_logger import (
+    DEFAULT_BUFFER_SIZE,
+    MetricsSample,
+    build_metric_logger,
+)
 from nemo_automodel.components.loggers.wandb_utils import suppress_wandb_log_messages
 from nemo_automodel.components.optim.precision_warnings import warn_if_torch_adam_with_bf16_params
 from nemo_automodel.components.training.rng import ScopedRNG, StatefulRNG
@@ -62,9 +69,12 @@ def _unwrap_model_for_attrs(model):
     return getattr(model, "module", model)
 
 
-def _configure_sentence_transformer_export(model, collate_fn) -> None:
-    """Bind the training collator's exact static prompts to bi-encoder export metadata."""
+def _configure_sentence_transformer_export(model, collate_fn, *, tokenizer=None) -> None:
+    """Bind static prompts and validate export against the runtime tokenizer or processor."""
     model = _unwrap_model_for_attrs(model)
+    if isinstance(collate_fn, CrossEncoderCollator):
+        collate_fn.configure_tokenizer_for_export()
+        return
     configure_prompts = getattr(model, "configure_sentence_transformer_prompts", None)
     if configure_prompts is None:
         return
@@ -93,7 +103,7 @@ def _configure_sentence_transformer_export(model, collate_fn) -> None:
         query_prompt = f"{collate_fn.query_prefix} " if collate_fn.query_prefix else ""
         document_prompt = f"{collate_fn.passage_prefix} " if collate_fn.passage_prefix else ""
 
-    configure_prompts(query_prompt=query_prompt, document_prompt=document_prompt)
+    configure_prompts(query_prompt=query_prompt, document_prompt=document_prompt, tokenizer=tokenizer)
 
 
 def _get_autocast_ctx(distributed_config):
@@ -110,6 +120,9 @@ def _get_model_instantiate_kwargs(cfg, distributed_setup, peft_config):
         "distributed_setup": distributed_setup,
         "peft_config": peft_config,
     }
+    freeze_config = cfg.get("freeze_config", None)
+    if freeze_config is not None:
+        kwargs["freeze_config"] = cfg.freeze_config
     if cfg.get("compile", None) is not None:
         kwargs["compile_config"] = build_compile_config(cfg.compile)
     return kwargs
@@ -224,6 +237,8 @@ class TrainBiEncoderRecipe(BaseRecipe):
         self.cfg = cfg if isinstance(cfg, RecipeConfig) else RecipeConfig(cfg)
 
         self.temperature = self.cfg.get("temperature", 1.0)
+        if not math.isfinite(self.temperature) or self.temperature <= 0:
+            raise ValueError(f"temperature must be finite and greater than 0, got {self.temperature!r}")
 
     def _build_optimizer_param_groups(self) -> list[dict[str, Any]]:
         """Build optimizer parameter groups for trainable model parameters."""
@@ -287,14 +302,20 @@ class TrainBiEncoderRecipe(BaseRecipe):
             )
             logging.info("🚀 View run at {}".format(run.url))
 
+        self.trackio_logger = None
+        if self.dist_env.is_main and self.cfg.trackio is not None:
+            self.trackio_logger = self.cfg.trackio.build(
+                run_config=self.cfg.to_yaml_dict(use_orig_values=True),
+                model_name=self.cfg.model.pretrained_model_name_or_path,
+            )
+            logging.info("Trackio experiment tracking enabled")
+
         self._log_experiment_details()
         self._log_library_versions()
 
         self.peft_config = None
         if self.cfg.get("peft", None) is not None:
             self.peft_config = self.cfg.peft.instantiate()
-
-        # fp32 master-weight default planned to be enabled in follow-up PR (resolve_storage_dtype).
 
         checkpoint_config = self.cfg.checkpoint
 
@@ -317,6 +338,7 @@ class TrainBiEncoderRecipe(BaseRecipe):
                 **kwargs,
             )
 
+        self._validate_model(_unwrap_model_for_attrs(model))
         self.model_parts = [model]
         self.pp = None
 
@@ -360,7 +382,9 @@ class TrainBiEncoderRecipe(BaseRecipe):
                 )
 
         self.dataloader = materialize_loader(dataloader_config)
-        _configure_sentence_transformer_export(self.model_parts[0], self.dataloader.collate_fn)
+        _configure_sentence_transformer_export(
+            self.model_parts[0], self.dataloader.collate_fn, tokenizer=self.tokenizer
+        )
         self.train_n_passages = getattr(dataloader_config.dataset_config, "n_passages", 1)
 
         self.val_dataloader = None
@@ -384,17 +408,37 @@ class TrainBiEncoderRecipe(BaseRecipe):
         )
         self._log_model_and_optimizer_details(self.model_parts, self.optimizer, self.lr_scheduler)
 
+        # buffer_size bounds how many records can be pending, so a hard kill that runs no
+        # cleanup loses at most one checkpoint interval of train metrics; it is NOT what keeps
+        # metrics in step with checkpoints, since it counts records rather than watching
+        # checkpoint boundaries. The explicit flush after each successful checkpoint is what
+        # provides that. flush=True because a buffered write only reaches the file object,
+        # whose own buffer dies with the process. Validation is rare enough to write every
+        # point.
+        train_logger_kwargs = {"flush": True}
+        if self.step_scheduler.ckpt_every_steps > 0:
+            train_logger_kwargs["buffer_size"] = min(DEFAULT_BUFFER_SIZE, self.step_scheduler.ckpt_every_steps)
         self.metric_logger_train = build_metric_logger(
-            pathlib.Path(self.checkpointer.config.checkpoint_dir) / "training.jsonl"
+            pathlib.Path(self.checkpointer.config.checkpoint_dir) / "training.jsonl",
+            **train_logger_kwargs,
         )
         self.metric_logger_valid = build_metric_logger(
-            pathlib.Path(self.checkpointer.config.checkpoint_dir) / "validation.jsonl"
+            pathlib.Path(self.checkpointer.config.checkpoint_dir) / "validation.jsonl",
+            buffer_size=1,
+            flush=True,
         )
         self.loss_average_window = deque(maxlen=self.step_scheduler.loss_average_window_steps)
 
         restore_from = self.cfg.get("checkpoint.restore_from", None)
         self.load_checkpoint(restore_from)
         self._log_step_scheduler_details(self.step_scheduler)
+
+    def _validate_model(self, model: torch.nn.Module) -> None:
+        """Validate recipe-specific model settings before constructing the optimizer.
+
+        Args:
+            model: Constructed retrieval model, including infrastructure wrappers.
+        """
 
     def run_train_validation_loop(self):
         """Run the training loop over all epochs and batches."""
@@ -431,13 +475,37 @@ class TrainBiEncoderRecipe(BaseRecipe):
                             train_loss=train_log_data.metrics["loss"],
                             val_loss=val_loss,
                         )
+                        # Flush once the checkpoint save returns, so the metrics describing the
+                        # steps it covers are durable by the time the loop moves on rather than
+                        # waiting for the buffer to fill. This is a post-save boundary, not an
+                        # atomic one: a crash between the save completing and this flush leaves
+                        # the checkpoint on disk with those records still buffered. Buffer size alone
+                        # does not give this: it counts records, and the count only lines up
+                        # with checkpoint steps while training runs from step 0 with periodic
+                        # checkpoints. Resuming at a step that is not a multiple of
+                        # ckpt_every_steps, or a checkpoint taken at an epoch boundary or the
+                        # final step, leaves the two out of phase.
+                        if self.metric_logger_train is not None:
+                            self.metric_logger_train.flush()
+                        if self.metric_logger_valid is not None:
+                            self.metric_logger_valid.flush()
                     self._maybe_collect_garbage()
+
+                    # Poll per step; the StepScheduler iterators stop on the flag.
+                    if self.step_scheduler.sigterm_received:
+                        logger.info(
+                            "Preemption signal received at step %d; stopping cleanly.", self.step_scheduler.step
+                        )
         finally:
             if pbar is not None:
                 pbar.close()
+            # In the finally, not after it: an exception (OOM, NCCL timeout) would
+            # otherwise propagate past these and discard every buffered record.
+            if self.metric_logger_train is not None:
+                self.metric_logger_train.close()
+            if self.metric_logger_valid is not None:
+                self.metric_logger_valid.close()
 
-        self.metric_logger_train.close()
-        self.metric_logger_valid.close()
         self._finalize_and_close_checkpointer()
 
     def _forward_backward_step(self, idx, batch, *, loss_buffer, num_batches, is_train: bool = True):
@@ -484,6 +552,12 @@ class TrainBiEncoderRecipe(BaseRecipe):
                 rank = torch.distributed.get_rank() if dist_initialized else 0
                 world_size = torch.distributed.get_world_size() if dist_initialized else 1
                 preserve_gather_grad = not getattr(attr_model, "detach_distributed_inbatch_negatives", True)
+                passage_doc_ids = batch.get("passage_doc_ids")
+                if world_size > 1:
+                    ranks_with_ids = torch.tensor(int(passage_doc_ids is not None), device=q_reps.device)
+                    torch.distributed.all_reduce(ranks_with_ids)
+                    if 0 < ranks_with_ids.item() < world_size:
+                        raise ValueError("Every rank must use the same present or absent passage_doc_ids policy")
 
                 if use_multi_vector_scoring:
                     all_p = dist_gather_tensor_with_dim1_padding(p_reps, preserve_grad=preserve_gather_grad)
@@ -509,7 +583,6 @@ class TrainBiEncoderRecipe(BaseRecipe):
                     labels = (torch.arange(local_bs, device=q_reps.device) + rank * local_bs) * n_passages
                 if attr_model.l2_normalize:
                     scores = scores / self.temperature
-                passage_doc_ids = batch.get("passage_doc_ids")
                 if passage_doc_ids is not None:
                     all_doc_ids = dist_gather_tensor(passage_doc_ids.contiguous())
                     mask_gathered_passages_same_doc_as_positive(
@@ -547,6 +620,7 @@ class TrainBiEncoderRecipe(BaseRecipe):
         for idx, batch in enumerate(batches):
             self._forward_backward_step(idx, batch, loss_buffer=loss_buffer, num_batches=len(batches), is_train=True)
 
+        synchronize_tp_replica_gradients(self.model_parts, self.device_mesh)
         grad_norm = scale_grads_and_clip_grad_norm(
             max_grad_norm,
             self.model_parts,
@@ -696,6 +770,9 @@ class TrainBiEncoderRecipe(BaseRecipe):
         if self.step_scheduler.is_remote_logging_step:
             if wandb.run is not None:
                 wandb.log(log_data.to_dict(), step=self.step_scheduler.step)
+            trackio_logger = getattr(self, "trackio_logger", None)
+            if trackio_logger is not None:
+                trackio_logger.log_metrics(log_data.to_dict(), step=self.step_scheduler.step)
 
         self.metric_logger_train.log(log_data)
 
@@ -720,6 +797,9 @@ class TrainBiEncoderRecipe(BaseRecipe):
 
         if wandb.run is not None:
             wandb.log(log_data.to_dict(), step=self.step_scheduler.step)
+        trackio_logger = getattr(self, "trackio_logger", None)
+        if trackio_logger is not None:
+            trackio_logger.log_metrics(log_data.to_dict(), step=self.step_scheduler.step)
 
         self.metric_logger_valid.log(log_data)
 

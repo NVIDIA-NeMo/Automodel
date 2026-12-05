@@ -38,11 +38,11 @@ from transformers.processing_utils import Unpack
 from transformers.utils import TransformersKwargs, can_return_tuple, logging
 
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
+from nemo_automodel.components.models.common.lm_head import LMHead, slice_logits_to_keep
 from nemo_automodel.components.models.common.tie_word_embeddings import (
     TieSupport,
     reject_unsupported_tie_word_embeddings,
 )
-from nemo_automodel.components.models.common.utils import compute_lm_head_logits
 from nemo_automodel.components.models.mistral3.state_dict_adapter import Mistral3FP8StateDictAdapter
 
 logger = logging.get_logger(__name__)
@@ -527,7 +527,7 @@ class Ministral3ForCausalLM(HFCheckpointingMixin, Ministral3PreTrainedModel, Gen
         supports_pp: bool = True
         supports_ep: bool = False
 
-    def __init__(self, config: Ministral3Config):
+    def __init__(self, config: Ministral3Config, *, logits_dtype: torch.dtype | None = None):
         quantization_config = getattr(config, "quantization_config", None)
         quant_method = (
             quantization_config.get("quant_method")
@@ -549,10 +549,10 @@ class Ministral3ForCausalLM(HFCheckpointingMixin, Ministral3PreTrainedModel, Gen
         super().__init__(config)
         self.model = Ministral3Model(config)
         self.vocab_size = config.vocab_size
-        self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+        self.lm_head = LMHead(config.hidden_size, config.vocab_size, logits_dtype=logits_dtype)
         self.post_init()
         if quant_method == "fp8":
-            self.state_dict_adapter = Mistral3FP8StateDictAdapter.for_causal_lm()
+            self.state_dict_adapter = Mistral3FP8StateDictAdapter.for_causal_lm(config)
 
     def get_input_embeddings(self):
         return self.model.embed_tokens
@@ -599,7 +599,9 @@ class Ministral3ForCausalLM(HFCheckpointingMixin, Ministral3PreTrainedModel, Gen
         )
 
         hidden_states = outputs.last_hidden_state
-        logits = compute_lm_head_logits(self.lm_head, hidden_states, logits_to_keep).logits
+        logits = (
+            hidden_states if self.lm_head is None else self.lm_head(slice_logits_to_keep(hidden_states, logits_to_keep))
+        )
 
         loss = None
         if labels is not None:
@@ -619,6 +621,26 @@ class Ministral3ForCausalLM(HFCheckpointingMixin, Ministral3PreTrainedModel, Gen
 # -----------------------------------------------------------------------------
 # Register Ministral3 with transformers Auto classes
 # -----------------------------------------------------------------------------
+def _force_register(auto_cls, config_cls, model_cls) -> None:
+    """Map a native transformers config to our model class in ``auto_cls``.
+
+    transformers >=5.15 makes ``_LazyAutoMapping.register`` return without doing
+    anything when the config class lives under ``transformers.*``, so that hub
+    remote code cannot hijack a native config
+    (``models/auto/auto_factory.py``: ``if getattr(key, "__module__",
+    "").startswith("transformers."): return``). Ministral-3 checkpoints declare
+    ``model_type: mistral3``, so ``AutoConfig`` hands back HF's ``Mistral3Config``
+    and the public ``register`` silently no-ops -- ``AutoModelForCausalLM`` then
+    rejects the config outright. Writing the entry the way ``register`` did before
+    that guard keeps Ministral-3 loadable as a causal LM; it is a no-op once the
+    public call has already taken effect (transformers <=5.12).
+    """
+    mapping = auto_cls._model_mapping
+    if config_cls in mapping:
+        return
+    mapping._extra_content[config_cls] = model_cls
+
+
 def _register_ministral3_with_transformers():
     """
     Register Ministral3Config and models with transformers Auto classes.
@@ -659,6 +681,7 @@ def _register_ministral3_with_transformers():
         AutoModelForCausalLM.register(HFMistral3Config, Mistral3ForConditionalGeneration)
     except ValueError as e:
         _logger.debug(f"Mistral3ForConditionalGeneration (CausalLM) registration skipped: {e}")
+    _force_register(AutoModelForCausalLM, HFMistral3Config, Mistral3ForConditionalGeneration)
 
     try:
         AutoModelForImageTextToText.register(HFMistral3Config, Mistral3ForConditionalGeneration)

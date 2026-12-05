@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Dict, Iterator, List, Sequence, Union
 
-from datasets import VerificationMode, load_dataset
+from datasets import ReadInstruction, VerificationMode, load_dataset
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
@@ -31,6 +31,7 @@ from nemo_automodel.components.datasets.llm.formatting_utils import (
     _add_pad_token,
     _has_chat_template,
     _resolve_chat_template,
+    _validate_chat_template_kwargs,
     format_chat_template,
 )
 
@@ -53,20 +54,33 @@ def _as_iter(val: Union[str, Sequence[str]]) -> Iterator[str]:
             yield x
 
 
-_SPLIT_SLICE_RE = re.compile(r"^(\w+)\[(\d*):(\d*)\]$")
+# Hugging Face slice syntax: absolute or percent bounds, either may be negative,
+# e.g. ``train[1024:]``, ``train[-500:]``, ``train[:95%]`` or ``train[-5%:]``.
+_SPLIT_SLICE_RE = re.compile(r"^(\w+)\[(-?\d+%?)?:(-?\d+%?)?\]$")
 
 
 def _parse_split_slice(split: str | None):
-    """Parse a split string like ``"train[1024:]"`` into ``(base_split, slice | None)``."""
+    """Parse a split string like ``"train[1024:]"`` into ``(base_split, bounds | None)``.
+
+    ``bounds`` is a ``(start, stop)`` pair of the raw bound strings (``None`` when a
+    bound is omitted). Resolve the split against a row count with ``_split_slice_indices``.
+    """
     if split is None:
         return split, None
     match = _SPLIT_SLICE_RE.match(split)
     if not match:
         return split, None
-    base = match.group(1)
-    start = int(match.group(2)) if match.group(2) else None
-    end = int(match.group(3)) if match.group(3) else None
-    return base, slice(start, end)
+    return match.group(1), (match.group(2), match.group(3))
+
+
+def _split_slice_indices(split: str, base_split: str, num_rows: int) -> range:
+    """Row indices selected by the slice in ``split`` out of ``num_rows`` rows.
+
+    Bounds are resolved by ``datasets.ReadInstruction`` so units, rounding and
+    range checks match ``load_dataset(..., split=split)``.
+    """
+    (instruction,) = ReadInstruction.from_spec(split).to_absolute({base_split: num_rows})
+    return range(instruction.from_, instruction.to)
 
 
 def _load_openai_messages(
@@ -85,7 +99,8 @@ def _load_openai_messages(
     through to ``load_dataset`` as-is (no default override).
 
     For local files, we manually parse JSONL/JSON to avoid pyarrow type
-    inference issues (e.g., heterogeneous field types under `tools`).
+    inference issues (e.g., heterogeneous field types under `tools`).  A
+    slice in *split* is applied to the parsed rows in file order.
 
     Args:
         path_or_dataset_id: HF dataset ID or local file path(s).
@@ -110,8 +125,7 @@ def _load_openai_messages(
             dataset = dataset.shuffle(seed=shuffle_seed)
 
         if sl is not None:
-            indices = range(*sl.indices(len(dataset)))
-            dataset = dataset.select(indices)
+            dataset = dataset.select(_split_slice_indices(split, base_split, len(dataset)))
 
         return dataset
 
@@ -141,8 +155,7 @@ def _load_openai_messages(
             if shuffle_seed is not None:
                 dataset = dataset.shuffle(seed=shuffle_seed)
             if sl is not None:
-                indices = range(*sl.indices(len(dataset)))
-                dataset = dataset.select(indices)
+                dataset = dataset.select(_split_slice_indices(split, base_split, len(dataset)))
             return dataset
 
     # Fall back to manual JSON/JSONL parsing for local files.
@@ -159,7 +172,7 @@ def _load_openai_messages(
         text = p.read_text(encoding="utf-8")
         if p.suffix.lower() in {".jsonl", ".ndjson"}:
             skipped_lines = 0
-            for line in text.splitlines():
+            for line in text.split("\n"):
                 line = line.strip()
                 if not line:
                     continue
@@ -184,6 +197,19 @@ def _load_openai_messages(
 
     for f in files:
         _read_file(f)
+
+    # Honor a split slice such as ``train[:1024]`` like the HF and Parquet
+    # branches do. Local rows are not shuffled, so the slice is in file order.
+    base_split, sl = _parse_split_slice(split)
+    if sl is not None:
+        rows = [rows[i] for i in _split_slice_indices(split, base_split, len(rows))]
+    elif split is not None and "[" in split:
+        # Returning every row here would silently turn a validation slice into
+        # the whole file, so reject slice syntax that cannot be applied.
+        raise ValueError(
+            f"Unsupported split slice {split!r} for local JSON/JSONL files; use e.g. "
+            "'train[:1024]', 'train[-500:]' or 'train[:95%]'"
+        )
 
     return rows
 
@@ -351,6 +377,11 @@ class ChatDatasetConfig:
     """Passed through to ``format_chat_template``."""
     skip_invalid_samples: bool = False
     """If ``True``, skip malformed JSONL lines when reading local files."""
+    mask_generation_prompt: bool = False
+    """If ``True``, exclude the template-supplied prefix of each assistant turn (role header and any
+    empty reasoning block such as ``<think></think>``) from the loss mask."""
+    chat_template_kwargs: dict[str, Any] | None = None
+    """Extra chat template variables (e.g. ``{enable_thinking: false}``) for every render."""
 
     def build(self, *, tokenizer: "PreTrainedTokenizerBase | None") -> "ChatDataset":
         """Build a :class:`ChatDataset` from this :class:`ChatDatasetConfig` and a runtime tokenizer."""
@@ -364,8 +395,10 @@ class ChatDatasetConfig:
             truncation=self.truncation,
             start_of_turn_token=self.start_of_turn_token,
             chat_template=self.chat_template,
+            chat_template_kwargs=self.chat_template_kwargs,
             shuffle_seed=self.shuffle_seed,
             mask_reasoning_content=self.mask_reasoning_content,
+            mask_generation_prompt=self.mask_generation_prompt,
             mask_history=self.mask_history,
             unshifted=self.unshifted,
             skip_invalid_samples=self.skip_invalid_samples,
@@ -400,6 +433,8 @@ class ChatDataset(Dataset):
         mask_history: bool = False,
         unshifted: bool = False,
         skip_invalid_samples: bool = False,
+        mask_generation_prompt: bool = False,
+        chat_template_kwargs: dict[str, Any] | None = None,
     ) -> None:
         """Load OpenAI-format chat rows and tokenize via the chat template.
 
@@ -425,9 +460,27 @@ class ChatDataset(Dataset):
             skip_invalid_samples: If ``True``, skip malformed JSONL lines when reading local files (warning logs
                 include skip counts). If ``False``, a bad line raises. Does not skip invalid structured rows after
                 load; those still raise when a sample is accessed.
+            mask_generation_prompt: If ``True``, exclude from the loss the tokens of each assistant turn that
+                the chat template's generation prompt supplies at inference: the role header and any
+                template-inserted empty reasoning block (for example the ``<think></think>`` Nemotron
+                templates emit for non-thinking turns). The model never generates those tokens, so
+                supervising them only reinforces template boilerplate. Detected per template by rendering
+                the generation prompt, so no tag strings are hardcoded. Only a generation prompt the
+                template appends to the unchanged conversation prefix, and that the rendered turn
+                reproduces in full, is removed; anything else leaves the turn supervised.
+            chat_template_kwargs: Extra chat template variables (for example ``{"enable_thinking": False}``
+                or DeepSeek-V4.1's ``{"thinking_mode": "thinking"}``), passed to every render, including the
+                ones that build the loss masks. Names the formatting code sets itself, such as ``tools`` or
+                ``add_generation_prompt``, are rejected.
+
+        Raises:
+            TypeError: If ``chat_template_kwargs`` is not a mapping.
+            ValueError: If ``tokenizer`` is missing or has no chat template, or if ``chat_template_kwargs``
+                names an argument the formatting code sets itself.
         """
         if tokenizer is None:
             raise ValueError("Tokenizer is required")
+        chat_template_kwargs = _validate_chat_template_kwargs(chat_template_kwargs)
 
         # Enforce chat-template availability for tool-calling data
         if chat_template is not None:
@@ -442,6 +495,8 @@ class ChatDataset(Dataset):
         self.truncation = truncation
         self.start_of_turn_token = start_of_turn_token
         self.mask_reasoning_content = mask_reasoning_content
+        self.mask_generation_prompt = mask_generation_prompt
+        self.chat_template_kwargs = chat_template_kwargs
         self.mask_history = mask_history
         self.unshifted = unshifted
         self.skip_invalid_samples = skip_invalid_samples
@@ -456,33 +511,12 @@ class ChatDataset(Dataset):
 
         # Ensure pad token presence for downstream padding
         eos_token_id = getattr(self.tokenizer, "eos_token_id", 0)
-        self.pad_token_id = _add_pad_token(self.tokenizer) or eos_token_id
+        self.pad_token_id = _add_pad_token(self.tokenizer)
+        if self.pad_token_id is None:
+            self.pad_token_id = eos_token_id
 
     def __len__(self) -> int:
         return len(self.dataset)
-
-    @staticmethod
-    def _keep_last_supervised_run(seq: List[int], unsupervised_value: int) -> None:
-        """In place, keep only the final contiguous supervised run; mask the rest.
-
-        Supervised positions are those ``!= unsupervised_value`` (0 for ``loss_mask``,
-        -100 for ``labels``). Used for ``mask_history``: a multi-turn conversation has
-        one supervised run per assistant turn separated by unsupervised user turns;
-        this collapses it to the last turn so the supervised tokens form a single
-        suffix.
-        """
-        last = -1
-        for i in range(len(seq) - 1, -1, -1):
-            if seq[i] != unsupervised_value:
-                last = i
-                break
-        if last < 0:
-            return
-        start = last
-        while start - 1 >= 0 and seq[start - 1] != unsupervised_value:
-            start -= 1
-        for i in range(start):
-            seq[i] = unsupervised_value
 
     def __getitem__(self, idx: int) -> Dict[str, List[int]]:
         row = self.dataset[idx]
@@ -523,15 +557,12 @@ class ChatDataset(Dataset):
             truncation=self.truncation,
             tools=tools,
             mask_reasoning_content=self.mask_reasoning_content,
+            # Restrict to the final turn inside format_chat_template, before the reasoning
+            # hole is cut: a post-hoc last-run collapse would mistake that hole for a turn
+            # boundary and drop the start of the final turn.
+            train_on_last_turn_only=self.mask_history,
             unshifted=self.unshifted,
+            mask_generation_prompt=self.mask_generation_prompt,
+            chat_template_kwargs=self.chat_template_kwargs,
         )
-        if self.mask_history:
-            # Collapse multi-turn supervision to the final assistant turn so the
-            # supervised tokens are a single contiguous suffix (prior turns become
-            # clean prompt context) — required by the block-diffusion response window
-            # and matching Google's prompt+single-response data model.
-            if "loss_mask" in sample:
-                self._keep_last_supervised_run(sample["loss_mask"], 0)
-            if "labels" in sample:
-                self._keep_last_supervised_run(sample["labels"], -100)
         return sample
