@@ -4864,9 +4864,9 @@ def test_neat_flash_pp_rebuilds_offsets_for_each_microbatch(document_ids: list[l
         """
         assert not {"cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k"} & kwargs.keys()
         _, chunks = split_args_kwargs_into_chunks((), {"input_ids": input_ids, **kwargs}, chunks=2)
-        for sample, chunk in zip(samples, chunks):
+        for sample, chunk in zip(samples, chunks, strict=True):
             tokens, prepared = model(**chunk)
-            expected = neat_packed_collater([sample], packing=packing)
+            expected = packing.prepare_attention_inputs(torch.tensor([sample["attention_mask"]]))
             offsets = prepared["cu_seq_lens_q"]
             assert tokens.shape == (1, 5)
             assert offsets[0].item() == 0
@@ -4874,6 +4874,7 @@ def test_neat_flash_pp_rebuilds_offsets_for_each_microbatch(document_ids: list[l
             torch.testing.assert_close(offsets, expected["cu_seq_lens_q"])
             torch.testing.assert_close(prepared["cu_seq_lens_k"], expected["cu_seq_lens_k"])
             assert prepared["max_length_q"] == expected["max_length_q"]
+            assert prepared["max_length_k"] == expected["max_length_k"]
             seen.append(True)
 
     recipe = object.__new__(TrainFinetuneRecipeForNextTokenPrediction)
