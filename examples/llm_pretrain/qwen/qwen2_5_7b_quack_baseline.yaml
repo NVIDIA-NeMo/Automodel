@@ -43,6 +43,7 @@ checkpoint:
   enabled: false
 loss_fn:
   _target_: nemo_automodel.components.loss.linear_ce.FusedLinearCrossEntropy
+  tiled_cce_backward: true
 dataset:
   _target_: nemo_automodel.components.datasets.llm.mock_iterable_dataset.MockIterableDatasetConfig
   vocab_size: 152064

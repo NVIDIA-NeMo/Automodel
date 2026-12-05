@@ -402,3 +402,36 @@ def test_fused_cross_entropy_thd_layout_matches_batched_targets(
     torch.testing.assert_close(result, reference)
     for actual, expected in zip(actual_grads, expected_grads):
         torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA mixed-dtype GEMMs")
+@pytest.mark.parametrize("need_hidden,need_weight", [(True, True), (False, True), (True, False)])
+def test_tiled_cce_backward_accumulates_token_tiles(need_hidden, need_weight):
+    from nemo_automodel.components.loss.linear_ce import _TiledCCEVocabChunkKernel
+
+    device = torch.device("cuda")
+    rng = torch.Generator(device=device).manual_seed(17)
+    x = torch.randn(13, 16, device=device, generator=rng).bfloat16()
+    w = (torch.randn(19, 16, device=device, generator=rng) / 4).bfloat16()
+    targets = torch.arange(13, device=device) - 3
+    upstream = torch.randn(13, device=device, generator=rng)
+    xf = x.float().requires_grad_()
+    wf = w.float().requires_grad_()
+    softcap = 3.0
+    logits = softcap * ((xf @ wf.T) / softcap).tanh()
+    # Include finite normalization mass from other shards. Negative targets have
+    # their target logit on one of those shards and only contribute probabilities here.
+    lse = torch.logaddexp(logits.logsumexp(-1), torch.ones_like(upstream))
+    target_logit = logits.gather(1, targets.clamp_min(0)[:, None]).squeeze(1)
+    (lse - torch.where(targets >= 0, target_logit, 0.0)).backward(upstream)
+
+    kernel = _TiledCCEVocabChunkKernel(softcap)
+    kernel._logit_tile_bytes = 4 * 5 * w.shape[0]
+    dh, dw = kernel.backward(
+        x, w, targets, lse.detach(), torch.zeros_like(lse), upstream, need_hidden=need_hidden, need_weight=need_weight
+    )
+    for actual, expected, requested in ((dh, xf.grad, need_hidden), (dw, wf.grad, need_weight)):
+        if requested:
+            torch.testing.assert_close(actual.float(), expected, rtol=0.009, atol=0.002)
+        else:
+            assert actual is None

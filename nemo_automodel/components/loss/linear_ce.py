@@ -197,6 +197,80 @@ class _CCEVocabChunkKernel:
         return grad_hidden, grad_weight
 
 
+@torch.compile(dynamic=True)
+def _tile_logit_gradient(
+    logits: torch.Tensor,
+    lse: torch.Tensor,
+    targets: torch.Tensor,
+    grad: torch.Tensor,
+    softcap: float | None,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Compute the derivative for a token tile against the global vocabulary normalization.
+
+    Args:
+        logits: FP32 projection of shape [tokens, chunk_vocab].
+        lse: Full-vocabulary log-sum-exp of shape [tokens], including any softcapping.
+        targets: Row indices of shape [tokens], with -1 for targets outside this chunk.
+        grad: Upstream loss gradient of shape [tokens].
+        softcap: Optional logit softcapping value used in forward.
+        dtype: Projection operand dtype for the gradient GEMMs.
+
+    Returns:
+        Logit gradient of shape [tokens, chunk_vocab] in the projection dtype.
+    """
+    if softcap is not None:
+        tanh = (logits / softcap).tanh()
+        logits = tanh * softcap
+    probability = (logits - lse[:, None]).exp()
+    vocab_ids = torch.arange(logits.shape[1], device=logits.device)
+    derivative = probability - (targets[:, None] == vocab_ids).float()
+    if softcap is not None:
+        derivative = derivative * (1 - tanh.square())
+    return (derivative * grad[:, None]).to(dtype)
+
+
+class _TiledCCEVocabChunkKernel(_CCEVocabChunkKernel):
+    """Use the CCE forward and GEMMs over bounded tiles for its backward pass."""
+
+    _logit_tile_bytes = 64 * 1024**2
+
+    def backward(
+        self,
+        hidden: torch.Tensor,
+        weight: torch.Tensor,
+        targets: torch.Tensor,
+        shift: torch.Tensor,
+        log_sum_exp: torch.Tensor,
+        grad: torch.Tensor,
+        *,
+        need_hidden: bool,
+        need_weight: bool,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """See :meth:`VocabChunkKernel.backward` for the inputs and outputs.
+
+        Recompute FP32 logits for each token tile and accumulate its contribution
+        to the weight gradient in FP32 before casting to the projection dtype.
+        """
+        # Limit the FP32 logits to 64 MiB (or one vocabulary-chunk row).
+        rows = max(1, self._logit_tile_bytes // (4 * weight.shape[0]))
+        lse = shift + log_sum_exp
+        dh = torch.empty_like(hidden, dtype=torch.float32) if need_hidden else None
+        dw = torch.zeros_like(weight, dtype=torch.float32) if need_weight else None
+        with torch.autocast(hidden.device.type, enabled=False):
+            for start in range(0, hidden.shape[0], rows):
+                tile = slice(start, start + rows)
+                x = hidden[tile]
+                logits = torch.mm(x, weight.T, out_dtype=torch.float32)
+                dlogits = _tile_logit_gradient(logits, lse[tile], targets[tile], grad[tile], self.softcap, x.dtype)
+                del logits
+                if dh is not None:
+                    torch.mm(dlogits, weight, out_dtype=torch.float32, out=dh[tile])
+                if dw is not None:
+                    torch.addmm(dw, dlogits.T, x, out_dtype=torch.float32, out=dw)
+        return dh, dw.to(weight.dtype) if dw is not None else None
+
+
 class FusedLinearCrossEntropy(LinearCrossEntropy):
     """Fused linear-projection and cross-entropy loss module."""
 
@@ -206,6 +280,8 @@ class FusedLinearCrossEntropy(LinearCrossEntropy):
         logit_softcapping: float = 0,
         reduction: str = "sum",
         impl: Literal["cce", "torch_compile"] = "cce",
+        *,
+        tiled_cce_backward: bool = False,
     ):
         """
         Fused linear cross entropy loss.
@@ -215,10 +291,12 @@ class FusedLinearCrossEntropy(LinearCrossEntropy):
             logit_softcapping (float): Value for softcapping logits (0 means no capping). Defaults to 0.
             reduction (str): Type of reduction. Defaults to "sum".
             impl: cut_cross_entropy implementation. ``"cce"`` never materializes logits,
-                so memory stays flat in sequence length, but it is the slowest. ``"torch_compile"``
+                by default, so logit storage stays flat in sequence length. ``"torch_compile"``
                 compiles the projection and CE over the supervised tokens. Like
                 ``MaskedCrossEntropy``, it rounds their logits to BF16 before the fp32 CE, and memory
                 grows as tokens x vocab. It is several times faster than ``"cce"`` and deterministic.
+            tiled_cce_backward: For a sharded CCE head, recompute bounded FP32 logits tiles in
+                backward and use matrix multiplies for both gradients.
         """
         super().__init__()
         if impl not in ("cce", "torch_compile"):
@@ -227,6 +305,7 @@ class FusedLinearCrossEntropy(LinearCrossEntropy):
         self.logit_softcapping = logit_softcapping
         self.reduction = reduction
         self.impl = impl
+        self.tiled_cce_backward = tiled_cce_backward
 
     def forward(
         self,
@@ -361,7 +440,7 @@ class FusedLinearCrossEntropy(LinearCrossEntropy):
         """
         kernel: VocabChunkKernel
         if self.impl == "cce":
-            kernel = _CCEVocabChunkKernel(softcap)
+            kernel = _TiledCCEVocabChunkKernel(softcap) if self.tiled_cce_backward else _CCEVocabChunkKernel(softcap)
         else:
             # Like cut_cross_entropy's torch_compile path: logits for every token
             # at once, rounded to the weight dtype before the FP32 reduction.

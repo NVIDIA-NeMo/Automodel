@@ -170,8 +170,9 @@ def _worker() -> None:
         # 2 * 61 * 256 * 2 bytes: 61 rows per rank per chunk, so nine chunks with a short last one.
         nine_chunks = 2 * 61 * 256 * 2
         for softcap in (0.0, 30.0):
-            loss_fn = FusedLinearCrossEntropy(logit_softcapping=softcap)
-            _check_parity(rank, world, device, mesh, loss_fn=loss_fn, softcap=softcap, chunk_bytes=nine_chunks)
+            for tiled in (False, True):
+                loss_fn = FusedLinearCrossEntropy(logit_softcapping=softcap, tiled_cce_backward=tiled)
+                _check_parity(rank, world, device, mesh, loss_fn=loss_fn, softcap=softcap, chunk_bytes=nine_chunks)
         _check_parity(rank, world, device, mesh, loss_fn=FusedLinearCrossEntropy(), softcap=0.0, chunk_bytes=1 << 30)
         # The losses' default compiled PyTorch chunk kernel. The dense torch_compile path sits about 1.6e-5 from the
         # FP32 loss, where the streamed one sits within 4e-6, so the two differ by up to 2e-5.
