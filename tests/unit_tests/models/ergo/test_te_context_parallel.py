@@ -59,7 +59,7 @@ def test_te_hook_resolves_at_cp1_and_keeps_pipeline_tokens_aligned() -> None:
     )
     sharder = ContextParallelSharder(model, None, batch)
     _, local = sharder.shard(batch)
-    assert "ergo_te_local_indices" in local
+    assert "ergo_local_indices" in local
     assert local["input_ids"].shape == (1, 16)
     # Exercise the stage boundary with a disjoint partition, independent of TE kernels.
     model.model.layers.clear()
@@ -67,8 +67,8 @@ def test_te_hook_resolves_at_cp1_and_keeps_pipeline_tokens_aligned() -> None:
     indices = torch.tensor([[0, 1, 14, 15]])
     positions = torch.tensor([[0, 1, 14, 15]])
     expected = model.model.embed_tokens(ids.flatten()[indices.flatten()])
-    actual = model.model(ids, position_ids=positions, qkv_format="thd", ergo_te_local_indices=indices)
+    actual = model.model(ids, position_ids=positions, qkv_format="thd", ergo_local_indices=indices)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     model.model.embed_tokens = None
-    middle = model.model(actual.unsqueeze(0), position_ids=positions, qkv_format="thd", ergo_te_local_indices=indices)
+    middle = model.model(actual.unsqueeze(0), position_ids=positions, qkv_format="thd", ergo_local_indices=indices)
     torch.testing.assert_close(middle, expected, rtol=0, atol=0)
