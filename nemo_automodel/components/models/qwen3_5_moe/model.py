@@ -1769,6 +1769,19 @@ class Qwen3_5MoeForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5MoeForCo
             # MTP predicts from the same fused text/vision embedding stream as
             # the backbone. Re-embedding media placeholder IDs would silently
             # discard the continuous image/video features on the CP1 reference.
+            # Build the mRoPE positions first: input_ids and the grids are dropped
+            # below, so self.model takes its text-only path and cannot build them,
+            # and the backbone and the MTP head would get 1-D positions.
+            mm_token_type_ids = kwargs.get("mm_token_type_ids")
+            if position_ids is None and mm_token_type_ids is not None:
+                position_ids, rope_deltas = self.model.get_rope_index(
+                    input_ids,
+                    mm_token_type_ids=mm_token_type_ids,
+                    image_grid_thw=image_grid_thw,
+                    video_grid_thw=video_grid_thw,
+                    attention_mask=attention_mask,
+                )
+                self.model.rope_deltas = rope_deltas
             inputs_embeds = self._embed_and_splice_for_cp(
                 input_ids,
                 pixel_values=pixel_values,
