@@ -26,7 +26,10 @@ Run from the repository root:
     # pp2 x cp1: Qwen3.5-MoE, Qwen3.5 and Qwen3-VL-MoE, with an image per row,
     # of different sizes, and a padded row
     torchrun --standalone --nproc-per-node=2 tests/functional_tests/parallelism/run_mrope_pp_parity.py
-    # pp2 x cp2: Qwen3.5-MoE on text, because the model rejects media under pp>1 with cp>1
+    # pp2 x cp2: Qwen3.5-MoE on text, because the model rejects media under pp>1 with cp>1. On text the
+    # mRoPE positions equal 1-D ones, which the CP sharder also builds when a batch has none, so this run
+    # checks that the collate's [axes, batch, seq] positions reach every stage through CP sharding and the
+    # PP split; only pp2 x cp1 catches wrong positions.
     torchrun --standalone --nproc-per-node=4 tests/functional_tests/parallelism/run_mrope_pp_parity.py
 """
 
@@ -61,7 +64,11 @@ from nemo_automodel.components.moe.parallelizer import apply_cp
 from nemo_automodel.components.training.batch import move_batch_to_device
 from nemo_automodel.components.utils.model_utils import VLM_INPUT_KEYS
 
-SEQUENCE = 32
+# Tokens per row, by cp size. Under cp2, torch's load-balanced ring attention halves each rank's shard on some
+# steps, and fp32 SDPA's memory-efficient kernel pads its log-sum-exp to 32 rows, so each half needs 32 tokens:
+# 2 * cp * 32 = 128. cp1 stays at 32: with 128 tokens, fp32 rounding in the gradient sums reaches the 1e-5
+# tolerance on H100.
+SEQUENCE = {1: 32, 2: 128}
 IMAGE, VIDEO, VISION_START, VISION_END = 120, 121, 122, 123
 TOKEN_IDS = {
     "image_token_id": IMAGE,
@@ -159,21 +166,22 @@ def _model(build: Callable[[], nn.Module]) -> nn.Module:
     return model.train()
 
 
-def _batch(*, images: bool) -> dict[str, torch.Tensor]:
+def _batch(*, images: bool, sequence: int) -> dict[str, torch.Tensor]:
     """Build two rows as the VLM collate does, before the PP collate wrapper.
 
     Args:
         images: Whether each row holds an image (the rows get different grids,
             and the second row ends in padding); otherwise the rows are text.
+        sequence: Tokens per row.
 
     Returns:
         ``input_ids``, ``labels``, ``attention_mask`` and ``mm_token_type_ids`` of
-        shape [2, SEQUENCE]; with images also flat patch rows ``pixel_values`` of
+        shape [2, sequence]; with images also flat patch rows ``pixel_values`` of
         shape [patches, PATCH_FEATURES], ``image_grid_thw`` of shape [2, 3] and
         ``n_images_per_sample`` of shape [2].
     """
     generator = torch.Generator().manual_seed(1234)
-    input_ids = torch.randint(1, 100, (2, SEQUENCE), generator=generator)
+    input_ids = torch.randint(1, 100, (2, sequence), generator=generator)
     attention_mask = torch.ones_like(input_ids)
     batch = {}
     if images:
@@ -258,7 +266,8 @@ def _compare(name: str, build: Callable[[], nn.Module], mesh: DeviceMesh, device
     """Compare one model's pipeline loss and gradients with the whole model's."""
     cp_size = mesh["cp"].size()
     model = _model(build).to(device)
-    batch = _batch(images=cp_size == 1)
+    sequence = SEQUENCE[cp_size]
+    batch = _batch(images=cp_size == 1, sequence=sequence)
     reference = copy.deepcopy(model)
     reference_loss = _reference_loss(reference, move_batch_to_device(batch, device))
 
@@ -277,7 +286,7 @@ def _compare(name: str, build: Callable[[], nn.Module], mesh: DeviceMesh, device
         pp_batch_size=2,
         device=device,
         dtype=torch.float32,
-        pp_seq_len=SEQUENCE,
+        pp_seq_len=sequence,
     ).build(model, loss_fn=_loss, parallelize_fn=cp_only)
     loss = _pipeline_loss(pp, mesh, batch, device)
 
@@ -307,6 +316,10 @@ def _compare(name: str, build: Callable[[], nn.Module], mesh: DeviceMesh, device
 def main() -> None:
     """Compare each model's pipeline loss and gradients with the whole model's."""
     faulthandler.dump_traceback_later(600, exit=True)
+    # The tolerances are fp32's. NGC images default cuBLAS to TF32 (TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1), whose 10-bit
+    # mantissa turns the fp32 rounding differences between the pipeline and the whole model into ~1e-3 ones.
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
     world = int(os.environ["WORLD_SIZE"])
     if world not in (2, 4):
         raise RuntimeError(f"Run with 2 ranks (pp2 x cp1) or 4 ranks (pp2 x cp2), got {world}")
