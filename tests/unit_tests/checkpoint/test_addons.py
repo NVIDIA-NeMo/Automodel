@@ -425,6 +425,26 @@ class TestExtractTargetModules:
         assert "model.layers.0.self_attn.q_proj" in result
         assert all(".mlp.experts." not in m for m in result)
 
+    def test_adapter_target_module_split_applied(self):
+        """An adapter overriding map_peft_target_modules_to_hf replaces one entry with several.
+
+        An adapter that saves a fused projection's LoRA tensors under the projections it fuses
+        converts one native module to several saved ones, so target_modules lists those.
+        """
+
+        class _SplittingAdapter(_StubStateDictAdapter):
+            def map_peft_target_modules_to_hf(self, name: str, *, v4_compatible: bool = False) -> list[str]:
+                parent, _, leaf = name.rpartition(".")
+                return [f"{parent}.{part}" for part in ("first", "second")] if leaf == "fused" else [name]
+
+        model = _make_model_with_named_modules(["layers.0.attn.fused.lora_A", "layers.0.attn.out.lora_A"])
+        model.state_dict_adapter = _SplittingAdapter()
+        assert _extract_target_modules(model) == [
+            "layers.0.attn.first",
+            "layers.0.attn.out",
+            "layers.0.attn.second",
+        ]
+
     def test_adapter_without_override_keeps_target_modules_unchanged(self):
         """Adapters that don't rename modules inherit the identity default."""
         adapter = _StubStateDictAdapter()

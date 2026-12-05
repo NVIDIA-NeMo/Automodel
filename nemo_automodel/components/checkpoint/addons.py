@@ -664,11 +664,15 @@ def _extract_target_modules(
     # adapter_config.json's target_modules must get the same treatment or PEFT
     # can't resolve them against the real model.
     # The base method defaults to the identity; legacy adapters that don't
-    # subclass StateDictAdapter (e.g. kimivl) skip it, as before.
+    # subclass StateDictAdapter (e.g. kimivl) skip it, as before. One native
+    # module maps to several when to_hf saves a fused projection's adapter as
+    # the projections it fuses.
     adapter = getattr(model_parts[0], "state_dict_adapter", None)
     if isinstance(adapter, StateDictAdapter):
         final_target_modules = {
-            adapter.map_peft_target_module_to_hf(name, v4_compatible=v4_compatible) for name in final_target_modules
+            mapped
+            for name in final_target_modules
+            for mapped in adapter.map_peft_target_modules_to_hf(name, v4_compatible=v4_compatible)
         }
 
     # Under pipeline parallelism each rank only holds the local stage's layers,
