@@ -109,8 +109,11 @@ def test_patch_skips_fixed_upstream(monkeypatch, apply_patch, ops):
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("apply_patch,ops", PATCH_CASES)
 def test_patch_skips_diffusers_0_40_backward(monkeypatch, apply_patch, ops):
-    """The diffusers>=0.40 backward keeps the marker line but takes ``lse``; patch neither op."""
+    """On diffusers>=0.40 the rewritten backward keeps the marker line; patch neither op."""
+    import diffusers
     from diffusers.models import attention_dispatch
+
+    monkeypatch.setattr(diffusers, "__version__", "0.40.0")
 
     # Never called: stands in for the upstream signature and its leftover marker line.
     def upstream_backward(ctx, grad_out, *args, query=None, key=None, value=None, out=None, lse=None, **kwargs):
@@ -126,36 +129,6 @@ def test_patch_skips_diffusers_0_40_backward(monkeypatch, apply_patch, ops):
     assert apply_patch() is False
     for name in ops:
         assert getattr(attention_dispatch, name) is originals[name]
-    assert not patches._APPLIED_PATCHES
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize("apply_patch,ops", PATCH_CASES)
-@pytest.mark.parametrize("backward_state", ["missing", "unreadable_signature"])
-def test_patch_skips_unknown_backward(monkeypatch, apply_patch, ops, backward_state):
-    """A backward op that is missing or has an unreadable signature leaves its backend unpatched."""
-    from diffusers.models import attention_dispatch
-
-    # Never called: carries the marker line, but inspect.signature cannot read it.
-    def unreadable_backward(ctx, grad_out, key, **kwargs):
-        key = key.transpose(1, 2).contiguous()
-        return key
-
-    unreadable_backward.__signature__ = "unreadable"
-    assert patches._BUGGY_KV_TRANSPOSE_MARKER in inspect.getsource(unreadable_backward)
-
-    for name in ops:
-        if not name.endswith("_backward_op"):
-            continue
-        if backward_state == "missing":
-            monkeypatch.delattr(attention_dispatch, name)
-        else:
-            monkeypatch.setattr(attention_dispatch, name, unreadable_backward)
-    originals = {name: getattr(attention_dispatch, name, None) for name in ops}
-
-    assert apply_patch() is False
-    for name in ops:
-        assert getattr(attention_dispatch, name, None) is originals[name]
     assert not patches._APPLIED_PATCHES
 
 

@@ -35,8 +35,8 @@ unaffected:
 The patches below are feature-detected against the buggy source lines, so they
 automatically become no-ops once the upstream fixes land. diffusers 0.40 fixed
 both bugs, but its rewritten backward ops still contain the old key/value
-transpose line, so they are recognised by their new ``lse`` keyword parameter
-instead (see ``_skip_backend``).
+transpose line, so on diffusers>=0.40 the patches are skipped by version
+instead (see ``_cp_ops_fixed_upstream``).
 """
 
 import inspect
@@ -289,41 +289,25 @@ def _apply_op_patch(op_name: str, fixed_op, buggy_marker: str) -> bool:
     return True
 
 
-def _skip_backend(backward_op_name: str) -> bool:
-    """Whether to leave a backend's ops unpatched, judged by its backward op.
+def _cp_ops_fixed_upstream() -> bool:
+    """Whether the installed diffusers has fixed both context-parallel bugs.
 
-    diffusers 0.40 rewrote these ops: the forward saves query/key/value/out/lse
-    in model layout, and the backward transposes them itself and takes ``query``,
-    ``key``, ``value``, ``out`` and ``lse`` keyword overrides for ring attention.
-    That backward still contains ``_BUGGY_KV_TRANSPOSE_MARKER``, so the source
-    check alone would replace it with a backward that expects kernel layout.
-    The rewrite is recognised by its ``lse`` parameter rather than by
-    ``diffusers.__version__`` so that source installs are judged by the code
-    they contain. A backward op that is missing or whose signature cannot be
-    read is also left alone, because the layout it expects is unknown.
-
-    Args:
-        backward_op_name: Attribute name of the backward op on
-            ``diffusers.models.attention_dispatch``.
+    diffusers 0.40 rewrote the ``_native_flash`` and ``_native_cudnn`` ops: the
+    forward saves query/key/value/out/lse in model layout and the backward
+    transposes them itself. That backward still contains
+    ``_BUGGY_KV_TRANSPOSE_MARKER``, so the source check alone would replace it
+    with a backward that expects kernel layout.
 
     Returns:
-        True if neither op of the backend may be replaced.
+        True if the installed diffusers is 0.40.0 or newer.
     """
-    from diffusers.models import attention_dispatch
+    import diffusers
+    from packaging.version import Version
 
-    current = getattr(attention_dispatch, backward_op_name, None)
-    if current is None:
-        logger.info("[CP patch] diffusers has no %s; not patching its backend", backward_op_name)
-        return True
-    try:
-        parameters = inspect.signature(current).parameters
-    except (TypeError, ValueError):
-        logger.warning("[CP patch] Could not inspect %s signature; not patching its backend", backward_op_name)
-        return True
-    if "lse" in parameters:
-        logger.info("[CP patch] diffusers %s already fixed upstream; not patching its backend", backward_op_name)
-        return True
-    return False
+    if Version(diffusers.__version__) < Version("0.40.0"):
+        return False
+    logger.info("[CP patch] diffusers %s fixed the context-parallel ops upstream; not patching", diffusers.__version__)
+    return True
 
 
 def apply_native_flash_backward_patch() -> bool:
@@ -331,10 +315,9 @@ def apply_native_flash_backward_patch() -> bool:
 
     Returns:
         True if the patch was applied (now or by a previous call), False if the
-        installed diffusers does not need it or its backward op cannot be
-        classified.
+        installed diffusers does not need it.
     """
-    if _skip_backend("_native_flash_attention_backward_op"):
+    if _cp_ops_fixed_upstream():
         return False
 
     return _apply_op_patch(
@@ -353,12 +336,9 @@ def apply_cudnn_attention_patch() -> bool:
 
     Returns:
         True if either patch was applied (now or by a previous call), False if
-        the installed diffusers does not need them or its backward op cannot be
-        classified.
+        the installed diffusers does not need them.
     """
-    # The fixed forward saves tensors in the layout only the fixed backward reads,
-    # so when _skip_backend rules out the backward, the forward is left alone too.
-    if _skip_backend("_cudnn_attention_backward_op"):
+    if _cp_ops_fixed_upstream():
         return False
 
     forward_applied = _apply_op_patch(
