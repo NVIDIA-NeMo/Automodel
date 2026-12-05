@@ -148,20 +148,27 @@ class TestBeamMoEInstallation:
         keys = set(model.state_dict().keys())
         assert {"model.layers.1.mlp.gate.weight", "model.layers.1.mlp.gate.e_score_correction_bias"} <= keys
 
-    def test_load_balance_tracking_sees_beam_gates(self, beam_config, backend_config):
-        """The MoE load-balance metrics enable tracking via isinstance(Gate): every BeamGate records its expert load."""
-        from nemo_automodel.components.moe.load_balance_metrics import enable_load_balance_tracking
+    def test_router_metrics_see_beam_gates(self, beam_config, backend_config, tmp_path):
+        """The router metrics find gates via isinstance(Gate): every BeamGate records its expert load."""
+        from nemo_automodel.components.moe.router_metrics import MoEMetricsConfig
 
         model = BeamForCausalLM(beam_config, backend=backend_config)
-        enable_load_balance_tracking(model)
-        gates = [layer.mlp.gate for name, layer in model.model.layers.items() if name != "0"]
-        assert gates and all(isinstance(g, BeamGate) and g._track_load_balance for g in gates)
+        router_metrics = MoEMetricsConfig(enabled=True).build(
+            [model], dp_cp_group=None, pp_group=None, output_dir=str(tmp_path)
+        )
+        moe_layers = [name for name in model.model.layers if name != "0"]
+        assert router_metrics.layer_labels == moe_layers
+        gates = [model.model.layers[name].mlp.gate for name in moe_layers]
+        assert gates and all(isinstance(g, BeamGate) for g in gates)
         ids = torch.randint(0, beam_config.vocab_size, (2, 16), generator=torch.Generator().manual_seed(12))
-        with torch.no_grad():
-            model(ids)
+        router_metrics.start_step(0)
+        model.train()
+        model(ids)
         for g in gates:
-            assert g._last_expert_load is not None
-            assert int(g._last_expert_load.sum()) == 2 * 16 * beam_config.num_experts_per_tok
+            assert int(g.router_step_state.expert_load.sum()) == 2 * 16 * beam_config.num_experts_per_tok
+        metrics = router_metrics.finish_step(0)
+        assert "moe/cv_mean" in metrics.scalars
+        assert all(g.router_step_state is None for g in gates)
 
     def test_fake_balanced_gate_is_left_alone(self, beam_config, backend_config):
         from dataclasses import replace

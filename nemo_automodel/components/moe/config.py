@@ -34,6 +34,13 @@ class MoEConfig:
     train_gate: bool
     gate_bias_update_factor: float
     aux_loss_coeff: float
+    # Coefficients of the optional router balancing losses (0 disables each). The sequence loss
+    # balances every batch row, the global loss balances the expert load of all data-parallel and
+    # context-parallel ranks accumulated over the optimizer step, and the z-loss penalizes the
+    # squared log-sum-exp of the router logits. See ``nemo_automodel.components.moe.router_stats``.
+    seq_aux_loss_coeff: float = 0.0
+    global_aux_loss_coeff: float = 0.0
+    z_loss_coeff: float = 0.0
     score_func: str
     route_scale: float
     dim: int
@@ -95,31 +102,18 @@ class MoEConfig:
         return self.moe_latent_size if self.moe_latent_size is not None else self.dim
 
     def __post_init__(self):
+        coefficients = {
+            "seq_aux_loss_coeff": self.seq_aux_loss_coeff,
+            "global_aux_loss_coeff": self.global_aux_loss_coeff,
+            "z_loss_coeff": self.z_loss_coeff,
+        }
+        for name, value in coefficients.items():
+            if value < 0:
+                raise ValueError(f"MoEConfig.{name} must be non-negative, got {value}")
         if isinstance(self.dtype, str):
             self.dtype = dtype_from_str(self.dtype, default=torch.bfloat16)
         if isinstance(self.gate_dtype, str):
             self.gate_dtype = dtype_from_str(self.gate_dtype, default=torch.bfloat16)
-
-
-@dataclass
-class MoEMetricsConfig:
-    """Configuration for MoE load balance metrics logging.
-
-    Attributes:
-        enabled: Whether to enable load balance metric tracking.
-        mode: Logging mode - "brief" for scalar line charts only,
-            "detailed" adds per-layer breakdowns.
-        detailed_every_steps: How often to log detailed metrics (only used when mode="detailed").
-            None means every step.
-        top_k_experts: Number of top (highest) and bottom (lowest) utilization experts
-            to emit per layer. Reduces wandb key count for models with many experts.
-            Set to 0 to disable per-expert utilization logging entirely.
-    """
-
-    enabled: bool = False
-    mode: str = "brief"
-    detailed_every_steps: int | None = None
-    top_k_experts: int = 0
 
 
 @dataclass(kw_only=True, frozen=True)

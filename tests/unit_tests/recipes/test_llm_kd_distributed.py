@@ -26,6 +26,7 @@ from torch.distributed.tensor import DTensor, Replicate
 
 from nemo_automodel.components.loss.masked_ce import MaskedCrossEntropy
 from nemo_automodel.components.moe.megatron.moe_utils import MoEAuxLossAutoScaler
+from nemo_automodel.components.moe.router_metrics import MoEMetricsConfig
 from nemo_automodel.recipes.llm import kd as llm_kd
 
 
@@ -102,6 +103,9 @@ def _make_recipe(model, device_mesh, moe_mesh):
     recipe._dp_allreduce = lambda tensor, include_cp=False: tensor
     recipe._get_dp_group_size = lambda include_cp=False: 1
     recipe._get_cp_group_size = lambda: 1
+    recipe.moe_router_metrics = MoEMetricsConfig().build(
+        recipe.model_parts, dp_cp_group=None, pp_group=None, output_dir=""
+    )
     return recipe
 
 

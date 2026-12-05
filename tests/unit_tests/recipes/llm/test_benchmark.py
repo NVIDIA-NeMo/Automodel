@@ -21,6 +21,7 @@ import pytest
 import torch
 from transformers import LlamaConfig, PretrainedConfig
 
+from nemo_automodel.components.moe.router_metrics import MoEMetricsConfig
 from nemo_automodel.components.training.timers import Timers
 from nemo_automodel.components.utils.flops_utils import llama2_flops
 from nemo_automodel.recipes.llm.benchmark import BenchmarkingRecipeForNextTokenPrediction, _infer_vocab_size, main
@@ -159,6 +160,9 @@ def mock_recipe(mock_config, monkeypatch):
         recipe.step_scheduler = SimpleNamespace(step=0, gc_every_steps=None)
         recipe._dp_allreduce = MagicMock(side_effect=lambda x, include_cp=False: x)
         recipe.device_mesh = None
+        recipe.moe_router_metrics = MoEMetricsConfig().build(
+            recipe.model_parts, dp_cp_group=None, pp_group=None, output_dir=""
+        )
         return recipe
 
 

@@ -66,6 +66,7 @@ from nemo_automodel.components.loggers.metric_logger import MetricsSample
 from nemo_automodel.components.loss.linear_ce_base import LinearCrossEntropy
 from nemo_automodel.components.loss.utils import _count_label_tokens, _get_loss_ignore_index, _normalize_kd_labels
 from nemo_automodel.components.models.common.packing import PackingCapabilities
+from nemo_automodel.components.moe.router_metrics import moe_console_summary
 from nemo_automodel.components.training.model_output_utils import get_final_hidden_states
 from nemo_automodel.components.training.rng import ScopedRNG
 from nemo_automodel.components.training.signal_handler import DistributedSignalHandler
@@ -459,6 +460,7 @@ class KnowledgeDistillationRecipeForVLM(FinetuneRecipeForVLM):
 
         num_batches = len(batches)
         self._set_moe_aux_loss_backward_scale(num_batches=num_batches, num_label_tokens=num_label_tokens)
+        self.moe_router_metrics.start_step(self.step_scheduler.step)
 
         loss_buffer: list[torch.Tensor] = []
 
@@ -480,6 +482,7 @@ class KnowledgeDistillationRecipeForVLM(FinetuneRecipeForVLM):
 
             if i == 0:
                 prepare_after_first_microbatch()
+        moe_metrics = self.moe_router_metrics.finish_step(self.step_scheduler.step)
 
         synchronize_tp_replica_gradients(self.model_parts, self.device_mesh)
         grad_norm = scale_grads_and_clip_grad_norm(
@@ -548,7 +551,9 @@ class KnowledgeDistillationRecipeForVLM(FinetuneRecipeForVLM):
                 "num_label_tokens": num_label_tokens,
                 "kd_ratio": self.kd_ratio,
                 "temperature": getattr(self.kd_loss_fn, "temperature", float("nan")),
+                **moe_metrics.scalars,
             },
+            images=moe_metrics.images,
         )
 
     def run_train_validation_loop(self):
@@ -666,7 +671,10 @@ class KnowledgeDistillationRecipeForVLM(FinetuneRecipeForVLM):
 
         if self.step_scheduler.is_remote_logging_step:
             if _HAS_WANDB and wandb.run is not None:
-                wandb.log(log_data.to_dict(), step=log_data.step)
+                wandb.log(
+                    log_data.to_dict() | {name: wandb.Image(image) for name, image in log_data.images.items()},
+                    step=log_data.step,
+                )
             trackio_logger = getattr(self, "trackio_logger", None)
             if trackio_logger is not None:
                 trackio_logger.log_metrics(log_data.to_dict(), step=log_data.step)
@@ -706,6 +714,9 @@ class KnowledgeDistillationRecipeForVLM(FinetuneRecipeForVLM):
                     log_data.metrics["temperature"],
                 )
             )
+        moe_summary = moe_console_summary(log_data.metrics)
+        if moe_summary is not None:
+            logging.info("step {} | {}".format(log_data.step, moe_summary))
         torch.cuda.reset_peak_memory_stats()
 
 
