@@ -480,3 +480,13 @@ def test_shipped_gemma4_coderforge_template_keeps_text_with_its_own_call():
 
     prompt, _ = _render_gemma4_coderforge(messages[:3], add_generation_prompt=True, enable_thinking=False)
     assert text.startswith(prompt) and prompt.endswith("<tool_response|>")
+
+
+def test_named_chat_template_resolution_is_shared_and_preserves_tool_preference():
+    resolve = formatting_utils.resolve_chat_template_string
+    assert resolve(None) is None
+    assert resolve({}) is None
+    assert resolve("literal") == "literal"
+    assert resolve({"named": "first", "later": "second"}) == "first"
+    assert resolve({"named": "first", "default": "default"}) == "default"
+    assert resolve({"default": "default", "tool_use": "tools"}, tools=[]) == "tools"
