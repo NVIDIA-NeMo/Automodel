@@ -1,0 +1,98 @@
+---
+title: "LTX-2.5-Diffusers"
+description: "Fine-tune LTX-2.5-Diffusers for synchronized video and audio generation with NeMo AutoModel using full-parameter, LoRA, and generation recipes."
+slug: model-coverage/diffusion/lightricks/LTX-2.5-Diffusers
+---
+[LTX-2.5](https://huggingface.co/Lightricks/LTX-2.5) is a text-to-video diffusion model from Lightricks. Like [LTX-2.3](/model-coverage/diffusion/lightricks/LTX-2.3), its dual-stream transformer denoises video and audio latents together so generated clips can include synchronized sound. LTX-2.5 encodes prompts with a Gemma 4 text encoder instead of Gemma 3.
+
+## Model Reference
+
+### Model Architecture
+
+| Property | Value |
+|---|---|
+| **Task** | Text-to-Video with Audio |
+| **Architecture** | Dual-stream DiT (Flow Matching) |
+| **HF Org** | [Lightricks](https://huggingface.co/Lightricks) |
+
+## Available Models
+
+LTX-2.5 supports full-parameter and LoRA fine-tuning with synchronized video and audio. The [Lightricks/LTX-2.5-Diffusers](https://huggingface.co/Lightricks/LTX-2.5-Diffusers) checkpoint holds two transformers with the same config: `transformer/` is the distilled model that `model_index.json` loads by default, and `transformer_full/` is the full model. The recipes train and generate with `transformer_full/` by setting `model.transformer_subfolder: transformer_full`.
+
+## Example Recipes
+
+| Recipe | Description |
+|---|---|
+| [ltx2_5_t2v_flow.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/diffusion/finetune/ltx2_5_t2v_flow.yaml) | Full fine-tuning with flow matching |
+| [ltx2_5_t2v_flow_lora.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/diffusion/finetune/ltx2_5_t2v_flow_lora.yaml) | Parameter-efficient LoRA fine-tuning |
+| [generate_ltx2_5.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/diffusion/generate/configs/generate_ltx2_5.yaml) | Generate video with the full model and mux its audio into the output |
+
+The training hyperparameters are copied from the LTX-2.3 recipes and are not tuned for LTX-2.5.
+
+## Download the Checkpoint
+
+The checkpoint is gated. Accept the license on the [model page](https://huggingface.co/Lightricks/LTX-2.5-Diffusers) and log in with `hf auth login`. Then download it once, without the distilled transformer and distilled LoRA files the recipes don't use:
+
+```bash
+hf download Lightricks/LTX-2.5-Diffusers --local-dir /path/to/LTX-2.5-Diffusers \
+  --exclude "transformer/*" --exclude "ltx-2.5-22b-distilled-lora-*"
+```
+
+Pass this directory as `--model_name` when preprocessing and as `model.pretrained_model_name_or_path` in the recipes. Given the repository ID instead, preprocessing and training download the whole repository.
+
+## Prepare Video and Audio Data
+
+Install the diffusion and media dependencies, then preprocess clips with the `ltx2.5` processor and a fixed frame count. Like LTX-2.3, LTX-2.5 samples video at 24 FPS and trims or pads each audio track to the matching duration.
+
+```bash
+uv sync --extra diffusion --extra diffusion-media
+uv run python -m tools.diffusion.preprocessing_multiprocess video \
+  --video_dir /path/to/videos \
+  --output_dir /path/to/ltx2-5-cache \
+  --processor ltx2.5 \
+  --model_name /path/to/LTX-2.5-Diffusers \
+  --num_frames 121 \
+  --output_format pt \
+  --resolution_preset 512p \
+  --caption_format sidecar
+```
+
+The frame count must have the form `8n+1`, such as 9, 89, or 121. A cache made with `--processor ltx2` holds LTX-2.3's Gemma 3 text conditioning, so preprocess again for LTX-2.5. Each processor checks the checkpoint's text encoder and stops if it belongs to the other model version.
+
+## Fine-Tune LTX-2.5
+
+Set `model.pretrained_model_name_or_path`, `data.dataloader.cache_dir`, and `checkpoint.checkpoint_dir` in the selected recipe, then launch one process per GPU.
+
+```bash
+uv run torchrun --nproc-per-node=8 \
+  examples/diffusion/finetune/finetune.py \
+  -c examples/diffusion/finetune/ltx2_5_t2v_flow.yaml
+```
+
+For LoRA, use the LoRA recipe instead:
+
+```bash
+uv run torchrun --nproc-per-node=8 \
+  examples/diffusion/finetune/finetune.py \
+  -c examples/diffusion/finetune/ltx2_5_t2v_flow_lora.yaml
+```
+
+Both recipes infer `fsdp.dp_size` from the number of processes. The full-parameter recipe shards about 300 GB of weights, gradients, and optimizer state across them; on fewer than eight 80 GB GPUs, set `fsdp.cpu_offload: true`.
+
+## Generate Video with Audio
+
+Point `model.checkpoint` at a consolidated full-fine-tuning checkpoint, or set `model.lora_weights` for a LoRA checkpoint.
+
+```bash
+uv run python examples/diffusion/generate/generate.py \
+  -c examples/diffusion/generate/configs/generate_ltx2_5.yaml \
+  --model.pretrained_model_name_or_path /path/to/LTX-2.5-Diffusers \
+  --model.checkpoint /path/to/checkpoint
+```
+
+The checkpoint's `scheduler/` is configured for the distilled transformer. The generation config sets `model.scheduler_config_overrides` to `use_dynamic_shifting: true` and `shift_terminal: 0.1`, the settings the model card gives for `transformer_full/`, and writes out every guidance value. See the [Diffusion Fine-Tuning Guide](/recipes-e2e-examples/diffusion-fine-tuning) and [Diffusion Dataset Preparation](/datasets/diffusion-dataset) guide for shared training and dataset options.
+
+## Hugging Face Model Cards
+
+- [Lightricks/LTX-2.5](https://huggingface.co/Lightricks/LTX-2.5)
+- [Lightricks/LTX-2.5-Diffusers](https://huggingface.co/Lightricks/LTX-2.5-Diffusers)
