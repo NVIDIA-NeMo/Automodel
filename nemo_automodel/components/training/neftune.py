@@ -21,6 +21,7 @@ Implements the technique from "NEFTune: Noisy Embeddings Improve Instruction Fin
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any
 
 import torch
@@ -59,9 +60,10 @@ class NEFTune:
     ) -> torch.Tensor:
         """Forward hook that adds NEFTune noise to embedding output during training."""
         if module.training and self.noise_alpha > 0:
-            dims = torch.tensor(output.size(1) * output.size(2), dtype=output.dtype, device=output.device)
-            mag = self.noise_alpha / torch.sqrt(dims)
-            output = output + torch.zeros_like(output).uniform_(-mag.item(), mag.item())
+            # Embeddings are [batch, seq, hidden], or [tokens, hidden] when THD packing flattens the batch;
+            # the sequence is the second-to-last dimension in both layouts.
+            mag = self.noise_alpha / math.sqrt(output.size(-2) * output.size(-1))
+            output = output + torch.zeros_like(output).uniform_(-mag, mag)
         return output
 
     def activate(self, model: nn.Module) -> None:

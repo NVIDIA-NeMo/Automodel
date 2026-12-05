@@ -53,6 +53,26 @@ class TestNEFTune:
 
         neftune.deactivate(model)
 
+    @pytest.mark.parametrize("shape", [(2, 16), (32,)], ids=["batch_seq", "thd_tokens"])
+    def test_noise_magnitude_uses_sequence_and_hidden_dims(self, shape):
+        """Noise is bounded by alpha / sqrt(seq_len * hidden), including flattened THD token ids."""
+        model = SimpleModel(hidden_dim=32)
+        model.train()
+        input_ids = torch.randint(0, 100, shape)
+        clean = model.embed_tokens(input_ids)
+
+        neftune = NEFTune(noise_alpha=5.0)
+        neftune.activate(model)
+        torch.manual_seed(0)
+        noisy = model.embed_tokens(input_ids)
+        neftune.deactivate(model)
+
+        noise = (noisy - clean).abs()
+        bound = 5.0 / (shape[-1] * 32) ** 0.5
+        assert noisy.shape == clean.shape
+        assert noise.max() <= bound * (1 + 1e-5)
+        assert noise.max() > 0.9 * bound
+
     def test_no_noise_during_eval(self):
         model = SimpleModel()
         neftune = NEFTune(noise_alpha=5.0)
