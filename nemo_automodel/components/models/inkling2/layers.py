@@ -14,9 +14,10 @@
 
 """Differentiable Inkling2 primitives and the common MoE integration."""
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
 from functools import partial
-from typing import cast
+from typing import TypeAlias, cast
 
 import torch
 from torch import nn
@@ -27,7 +28,7 @@ from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.common.lm_head import LMHead
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.experts import GroupedExperts, GroupedExpertsDeepEP
-from nemo_automodel.components.moe.layers import MoE
+from nemo_automodel.components.moe.layers import Gate, MoE
 
 from .config import Inkling2TextConfig
 from .context_parallel import convolution_history
@@ -161,10 +162,78 @@ def capped_swiglu(
     return result.to(gate_up.dtype)
 
 
+MoEOverrideValue: TypeAlias = bool | int | float | str | torch.dtype | None
+
+
+def _validate_moe_config(config: Inkling2TextConfig, moe_config: MoEConfig) -> None:
+    """Reject MoE configurations incompatible with Inkling2's layout, checkpointing, or FP32 router contract."""
+    if (
+        moe_config.dim != config.hidden_size
+        or moe_config.moe_inter_dim != config.intermediate_size
+        or moe_config.n_routed_experts != config.n_routed_experts
+        or moe_config.n_activated_experts != config.num_experts_per_tok
+    ):
+        raise ValueError(
+            "Inkling2 MoEConfig dimensions must match text_config "
+            f"(dim={config.hidden_size}, moe_inter_dim={config.intermediate_size}, "
+            f"n_routed_experts={config.n_routed_experts}, n_activated_experts={config.num_experts_per_tok})"
+        )
+    if (
+        moe_config.n_shared_experts != 0
+        or moe_config.router_bias
+        or moe_config.expert_bias
+        or moe_config.moe_latent_size is not None
+        or moe_config.layer_configs is not None
+    ):
+        raise ValueError(
+            "Inkling2 MoE does not support shared experts, router/expert biases, latent projections, "
+            "or per-layer MoE configs"
+        )
+    if moe_config.dtype not in (torch.float32, torch.bfloat16) or moe_config.gate_dtype != torch.float32:
+        raise ValueError("Inkling2 MoE requires float32/bfloat16 compute dtype and float32 gate_dtype")
+    if (
+        moe_config.expert_activation != MoEConfig.expert_activation
+        or moe_config.activation_alpha != MoEConfig.activation_alpha
+        or moe_config.activation_limit != MoEConfig.activation_limit
+        or moe_config.swiglu_limit != MoEConfig.swiglu_limit
+        or moe_config.swiglu_clamp_after_activation != MoEConfig.swiglu_clamp_after_activation
+        or moe_config.shared_expert_gate != MoEConfig.shared_expert_gate
+        or moe_config.shared_expert_inter_dim != MoEConfig.shared_expert_inter_dim
+        or moe_config.shared_expert_activation != MoEConfig.shared_expert_activation
+        or moe_config.inter_dim != config.intermediate_size
+        or moe_config.force_e_score_correction_bias != config.use_gate_bias
+        or not moe_config.router_weights_fp32
+    ):
+        raise ValueError(
+            "Inkling2 experts always run the model's capped SwiGLU with FP32 routing weights, no shared "
+            "experts, inter_dim=intermediate_size and the gate bias of use_gate_bias; leave "
+            "expert_activation, activation_alpha, activation_limit, swiglu_limit, "
+            "swiglu_clamp_after_activation, shared_expert_*, inter_dim, force_e_score_correction_bias and "
+            "router_weights_fp32 at those values"
+        )
+
+
 class Inkling2MoE(MoE):
     """Common Gate/GroupedExperts with Inkling2's activation callable."""
 
-    def __init__(self, config: Inkling2TextConfig, backend: BackendConfig, *, dtype: torch.dtype) -> None:
+    @staticmethod
+    def default_moe_config(
+        config: Inkling2TextConfig,
+        *,
+        dtype: torch.dtype,
+        moe_overrides: Mapping[str, MoEOverrideValue] | None = None,
+    ) -> MoEConfig:
+        """Build Inkling2's default MoE configuration with optional field overrides.
+
+        Args:
+            config: Inkling2 text configuration supplying expert dimensions and router defaults.
+            dtype: Compute dtype for expert parameters (``torch.float32`` or ``torch.bfloat16``).
+            moe_overrides: Optional ``MoEConfig`` field overrides merged on top of Inkling2's
+                defaults (for example ``{"enable_routing_replay": True}``).
+
+        Returns:
+            A validated ``MoEConfig`` matching Inkling2's structural and precision contracts.
+        """
         moe_config = MoEConfig(
             dim=config.hidden_size,
             inter_dim=config.intermediate_size,
@@ -186,8 +255,23 @@ class Inkling2MoE(MoE):
             force_e_score_correction_bias=config.use_gate_bias,
             apply_router_weight_after_down=False,
         )
-        super().__init__(moe_config, backend)
-        self.moe_config = moe_config
+        if moe_overrides:
+            moe_config = replace(moe_config, **moe_overrides)
+        _validate_moe_config(config, moe_config)
+        return moe_config
+
+    def __init__(
+        self,
+        config: Inkling2TextConfig,
+        backend: BackendConfig,
+        *,
+        dtype: torch.dtype,
+        moe_config: MoEConfig | None = None,
+    ) -> None:
+        resolved_moe_config = self.default_moe_config(config, dtype=dtype) if moe_config is None else moe_config
+        _validate_moe_config(config, resolved_moe_config)
+        super().__init__(resolved_moe_config, backend)
+        self.moe_config = resolved_moe_config
         activation = partial(
             capped_swiglu,
             gate_softcap=config.mlp_gate_softcap,
@@ -199,6 +283,35 @@ class Inkling2MoE(MoE):
             self.experts.expert_activation = activation
         else:
             cast(GroupedExperts, self.experts).expert_activation_grouped = activation
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        padding_mask: torch.Tensor | None = None,
+        cp_mesh: DeviceMesh | None = None,
+        *,
+        visit: int = 0,
+    ) -> torch.Tensor:
+        """Route tokens through Inkling2's experts for the given loop visit.
+
+        Args:
+            x: Tensor of shape [..., hidden], with arbitrary leading dimensions.
+            padding_mask: Optional boolean tensor matching ``x.shape[:-1]`` where true
+                entries mark padded positions.
+            cp_mesh: Optional context-parallel mesh used by the router.
+            visit: Zero-based run index of this layer in the current forward pass (loop
+                pass index for a core layer). Stored on ``self.gate.router_replay`` inside
+                this call so submodule activation checkpointing repeats the assignment on
+                backward recomputation.
+
+        Returns:
+            Tensor of shape [..., hidden] with the same shape and dtype as ``x``.
+        """
+        if isinstance(self.gate, Gate) and self.gate.router_replay is not None:
+            # Bound to the MoE call so submodule checkpointing (wrapping layer.mlp)
+            # as well as whole-layer checkpointing sees the same visit on recompute.
+            self.gate.router_replay.visit = visit
+        return super().forward(x, padding_mask=padding_mask, cp_mesh=cp_mesh)
 
 
 class Inkling2LMHead(LMHead):

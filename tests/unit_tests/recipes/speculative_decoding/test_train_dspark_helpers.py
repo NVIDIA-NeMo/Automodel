@@ -697,7 +697,12 @@ def test_cached_dspark_manifest_accepts_bf16_cache_on_cuda_dtype():
     _validate_cached_manifest(manifest=_cached_manifest(dtype="bf16"), compute_dtype=torch.bfloat16)
 
 
-def test_recipe_cached_path_does_not_load_target_model(monkeypatch, tmp_path):
+class _NoConfidenceDefaultRecipe(TrainDSparkRecipe):
+    default_confidence_head_alpha = 0.0
+
+
+@pytest.mark.parametrize("recipe_cls", [TrainDSparkRecipe, _NoConfidenceDefaultRecipe])
+def test_recipe_cached_path_does_not_load_target_model(monkeypatch, tmp_path, recipe_cls):
     """The recipe-level offline path must skip building the live target wrapper."""
     import nemo_automodel.recipes.speculative_decoding.train_dspark as train_dspark_module
 
@@ -806,9 +811,10 @@ def test_recipe_cached_path_does_not_load_target_model(monkeypatch, tmp_path):
     monkeypatch.setattr(TrainDSparkRecipe, "_build_checkpointer", lambda self, _target_path: None)
     monkeypatch.setattr(TrainDSparkRecipe, "load_checkpoint", lambda self, restore_from=None: None)
 
-    recipe = TrainDSparkRecipe(cfg)
+    recipe = recipe_cls(cfg)
     recipe.setup()
 
+    assert recipe.trainer_module.confidence_head_alpha == recipe_cls.default_confidence_head_alpha
     assert recipe.target_model is None
     assert recipe.target_wrapper is None
     assert len(recipe.train_dataloader.dataset) == 1
