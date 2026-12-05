@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import json
+import shutil
 from pathlib import Path
 from unittest.mock import patch
 
@@ -90,16 +91,19 @@ def test_pipeline_loads_weights_from_requested_cached_revision(tmp_path: Path, m
     repo_id = "test/tiny-wan"
     cache_dir = tmp_path / "hub"
 
-    # External shared VAE repo with only its pinned revision cached.
+    # External standalone VAE repo (root subfolder, unpinned): guards against parent revision leakage and local pinning.
+    vae_cache = cache_dir / "models--external--tiny-vae"
+    (vae_cache / "refs").mkdir(parents=True)
+    (vae_cache / "refs/main").write_text("9" * 40)
     vae = vae_cls(base_dim=4, z_dim=2, dim_mult=[1], num_res_blocks=1, temperal_downsample=[])
     with torch.no_grad():
         vae.encoder.conv_in.weight.fill_(9)
-    vae.save_pretrained(cache_dir / "models--external--tiny-vae" / "snapshots" / ("9" * 40) / "vae")
+    vae.save_pretrained(vae_cache / "snapshots" / ("9" * 40))
 
     def _modular_index(transformer_revision: str | None = None) -> str:
         specs = {
             "transformer": (wan.__name__, repo_id, "transformer", transformer_revision),
-            "vae": (vae_cls.__name__, "external/tiny-vae", "vae", "9" * 40),
+            "vae": (vae_cls.__name__, "external/tiny-vae", "", None),
         }
         return json.dumps(
             {
@@ -171,9 +175,13 @@ def test_pipeline_loads_weights_from_requested_cached_revision(tmp_path: Path, m
     assert cached.transformer.patch_embedding.weight.dtype == torch.bfloat16
     assert cached.vae.encoder.conv_in.weight.dtype == torch.float32
 
-    # Pre-resolved snapshot directory (generate.py pattern) still pins same-repo components to 2.
+    # Pre-resolved snapshot directory and plain local copy both pin local components to 2.
     from_snapshot = NeMoAutoDiffusionPipeline.from_pretrained(str(repo_cache / "snapshots" / ("2" * 40)), **cache_opts)
     _assert_weights(from_snapshot, transformer=2)
+
+    local_copy = tmp_path / "local_copy"
+    shutil.copytree(repo_cache / "snapshots" / ("2" * 40), local_copy)
+    _assert_weights(NeMoAutoDiffusionPipeline.from_pretrained(str(local_copy), **cache_opts), transformer=2)
 
     # Explicit same-repo component revision pin is preserved instead of overridden with model_dir.
     pinned = NeMoAutoDiffusionPipeline.from_pretrained(repo_id, revision="4" * 40, **cache_opts)

@@ -205,53 +205,67 @@ def _load_modular_transformer(
     return NeMoAutoDiffusionPipeline(transformer=transformer)
 
 
-# External modular components inherit Hub access options, never the parent repo's revision.
-_HUB_COMPONENT_KWARGS = ("cache_dir", "local_files_only", "token", "force_download")
-_HUB_SNAPSHOT_KWARGS = ("revision", *_HUB_COMPONENT_KWARGS)
+_HUB_SNAPSHOT_KWARGS = ("revision", "cache_dir", "local_files_only", "token", "force_download")
 
 
 def _load_modular_pipeline(
-    pretrained_model_name_or_path: str,
     model_dir: str,
     torch_dtype: torch.dtype | str | None,
-    **kwargs,
+    *,
+    cache_dir: str | Path | None = None,
+    local_files_only: bool | None = None,
+    token: str | bool | None = None,
+    force_download: bool | None = None,
+    **kwargs: Any,
 ) -> "ModularPipeline":
-    """Load a modular pipeline, pinning unpinned same-repo components to ``model_dir``.
+    """Load a modular pipeline, pinning unpinned local components to ``model_dir`` on diffusers<0.41.
 
-    diffusers<=0.39 keeps the Hub repo ID with ``revision=None`` on component specs,
-    so ``load_components()`` resolves the default branch instead of the parent snapshot.
+    diffusers<0.41 keeps the Hub repo ID with ``revision=None`` on component specs, so
+    ``load_components()`` resolves the default branch instead of the local snapshot or copy.
+    External and pinned components inherit Hub access options, never the parent repo's revision.
     """
-    import diffusers.utils
+    import diffusers
     from diffusers import ModularPipeline
+    from packaging.version import Version
 
+    hub_access = {
+        key: value
+        for key, value in (
+            ("cache_dir", cache_dir),
+            ("local_files_only", local_files_only),
+            ("token", token),
+            ("force_download", force_download),
+        )
+        if value is not None
+    }
+    kwargs.update(hub_access)
     pipe = ModularPipeline.from_pretrained(model_dir, **kwargs)
-    model_path = Path(model_dir).resolve()
-    repo_dir = model_path.parent.parent.name if model_path.parent.name == "snapshots" else ""
-    repo_id = (
-        repo_dir.removeprefix("models--").replace("--", "/")
-        if repo_dir.startswith("models--")
-        else pretrained_model_name_or_path
-    )
-    local_paths: dict[str, str] = {}
-    for name in pipe.pretrained_component_names if repo_id != model_dir else ():
-        spec = pipe.get_component_spec(name)
-        if (
-            spec.revision is None
-            and spec.pretrained_model_name_or_path == repo_id
-            and (model_path / (spec.subfolder or "")).is_dir()
-        ):
-            local_paths[name] = model_dir
 
-    # diffusers<=0.39 only accepts torch_dtype; newer releases resolve dtype via _resolve_dtype.
-    # Remove this probe and the same-repo pinning above once pyproject.toml bumps past 0.39.
-    dtype_key = "dtype" if hasattr(diffusers.utils, "_resolve_dtype") else "torch_dtype"
+    # diffusers 0.40 added `dtype` and deprecated `torch_dtype` (removed in 1.0);
+    # diffusers 0.41 added local-component resolution in `ModularPipeline.__init__`.
+    # Remove both branches once pyproject.toml requires diffusers>=0.41.
+    diffusers_version = Version(diffusers.__version__)
+    local_paths: dict[str, str] = {}
+    if diffusers_version < Version("0.41.0"):
+        model_path = Path(model_dir)
+        for name in pipe.pretrained_component_names:
+            spec = pipe.get_component_spec(name)
+            if (
+                spec.revision is None
+                and spec.pretrained_model_name_or_path
+                and spec.subfolder
+                and (model_path / spec.subfolder).is_dir()
+            ):
+                local_paths[name] = model_dir
+
+    dtype_key = "dtype" if diffusers_version >= Version("0.40.0") else "torch_dtype"
     # The FLUX.3 image VAE was trained in FP32. Keep that precision
     # while loading the denoiser and text encoder in the requested dtype.
-    load_kwargs = {k: kwargs[k] for k in _HUB_COMPONENT_KWARGS if kwargs.get(k) is not None}
-    load_kwargs[dtype_key] = {"default": torch_dtype, "vae": torch.float32}
-    if local_paths:
-        load_kwargs["pretrained_model_name_or_path"] = local_paths
-    pipe.load_components(**load_kwargs)
+    pipe.load_components(
+        **hub_access,
+        **{dtype_key: {"default": torch_dtype, "vae": torch.float32}},
+        **({"pretrained_model_name_or_path": local_paths} if local_paths else {}),
+    )
     return pipe
 
 
@@ -890,7 +904,6 @@ class NeMoAutoDiffusionPipeline:
         )
         if load_modular_components:
             pipe = _load_modular_pipeline(
-                pretrained_model_name_or_path,
                 model_dir,
                 torch_dtype=torch_dtype,
                 **kwargs,
