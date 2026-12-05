@@ -621,37 +621,82 @@ def test_mla_moe_flops_accepts_alternate_ffn_field_names():
     assert flops_utils.mla_moe_flops(alternate, gbs=1, seq_len=1024) == standard
 
 
-def _registered_non_gated_configs():
-    """Small OPT, BLOOM and Falcon configs; each names its MLP width differently."""
-    from transformers import BloomConfig, FalconConfig, OPTConfig
-
-    return [
-        (OPTConfig(hidden_size=64, ffn_dim=192, num_hidden_layers=2, num_attention_heads=4, vocab_size=128), 192),
-        (BloomConfig(hidden_size=64, n_layer=2, n_head=4, vocab_size=128), 4 * 64),
-        (
-            FalconConfig(
-                hidden_size=64, ffn_hidden_size=160, num_hidden_layers=2, num_attention_heads=4, vocab_size=128
-            ),
-            160,
-        ),
-    ]
-
-
-@pytest.mark.parametrize("config, ffn_hidden_size", _registered_non_gated_configs())
-def test_transformer_flops_reads_family_specific_mlp_width(config, ffn_hidden_size):
-    """OPT (``ffn_dim``), BLOOM (``4 * hidden_size``) and Falcon (``ffn_hidden_size``) have no ``intermediate_size``."""
-    assert flops_utils.get_flops_formula_for_hf_config(config) is flops_utils.transformer_flops
-    equivalent = SimpleNamespace(
+def _dense_equivalent(config, ffn_hidden_size, kv_heads):
+    """Duck-typed ``transformer_flops`` config with the given MLP width and K/V head count."""
+    return SimpleNamespace(
         hidden_size=config.hidden_size,
         num_hidden_layers=config.num_hidden_layers,
         num_attention_heads=config.num_attention_heads,
-        num_key_value_heads=getattr(config, "num_key_value_heads", None),
+        num_key_value_heads=kv_heads,
         intermediate_size=ffn_hidden_size,
         vocab_size=config.vocab_size,
     )
 
-    assert flops_utils.transformer_flops(config, gbs=2, seq_len=32) == flops_utils.transformer_flops(
-        equivalent, gbs=2, seq_len=32
+
+def _registered_non_gated_configs():
+    """Small OPT, BLOOM and Falcon configs with their formula, MLP width and K/V head count."""
+    from transformers import BloomConfig, FalconConfig, OPTConfig
+
+    falcon = dict(hidden_size=64, ffn_hidden_size=160, num_hidden_layers=2, num_attention_heads=4, vocab_size=128)
+    return [
+        pytest.param(
+            OPTConfig(hidden_size=64, ffn_dim=192, num_hidden_layers=2, num_attention_heads=4, vocab_size=128),
+            flops_utils.opt_flops,
+            192,
+            4,
+            id="opt-ffn_dim",
+        ),
+        pytest.param(
+            BloomConfig(hidden_size=64, n_layer=2, n_head=4, vocab_size=128),
+            flops_utils.bloom_flops,
+            4 * 64,
+            4,
+            id="bloom-4x-hidden",
+        ),
+        pytest.param(
+            FalconConfig(**falcon, multi_query=True, new_decoder_architecture=False),
+            flops_utils.falcon_flops,
+            160,
+            1,
+            id="falcon-multi-query",
+        ),
+        pytest.param(
+            FalconConfig(**falcon, multi_query=False, new_decoder_architecture=False),
+            flops_utils.falcon_flops,
+            160,
+            4,
+            id="falcon-multi-head",
+        ),
+        pytest.param(
+            FalconConfig(**falcon, new_decoder_architecture=True, num_kv_heads=2),
+            flops_utils.falcon_flops,
+            160,
+            2,
+            id="falcon-new-decoder-gqa",
+        ),
+    ]
+
+
+@pytest.mark.parametrize("config, formula, ffn_hidden_size, kv_heads", _registered_non_gated_configs())
+def test_family_formula_reads_mlp_width_and_kv_heads(config, formula, ffn_hidden_size, kv_heads):
+    """OPT (``ffn_dim``), BLOOM (``4 * hidden_size``) and Falcon (``ffn_hidden_size``, K/V heads as
+    ``FalconAttention`` builds them) count like a dense config with that width and K/V head count."""
+    assert flops_utils.get_flops_formula_for_hf_config(config) is formula
+
+    expected = flops_utils.transformer_flops(_dense_equivalent(config, ffn_hidden_size, kv_heads), gbs=2, seq_len=32)
+    assert formula(config, gbs=2, seq_len=32) == expected
+
+
+def test_falcon_multi_query_counts_fewer_flops_than_multi_head():
+    """Multi-query Falcon builds one K/V head, so it must not be counted as multi-head attention."""
+    from transformers import FalconConfig
+
+    kwargs = dict(hidden_size=64, ffn_hidden_size=160, num_hidden_layers=2, num_attention_heads=4, vocab_size=128)
+    multi_query = FalconConfig(**kwargs, multi_query=True, new_decoder_architecture=False)
+    multi_head = FalconConfig(**kwargs, multi_query=False, new_decoder_architecture=False)
+
+    assert flops_utils.falcon_flops(multi_query, gbs=1, seq_len=32) < flops_utils.falcon_flops(
+        multi_head, gbs=1, seq_len=32
     )
 
 
@@ -666,11 +711,4 @@ def test_automfu_reports_flops_for_opt_config(monkeypatch):
 
     flops = calculator.get_flops((2, 32))
     assert flops is not None
-    assert flops == flops_utils.transformer_flops(config, gbs=2, seq_len=32)
-
-
-def test_transformer_flops_without_mlp_width_raises():
-    config = SimpleNamespace(hidden_size=64, num_hidden_layers=2, num_attention_heads=4, vocab_size=128)
-
-    with pytest.raises(AttributeError, match="intermediate_size, ffn_dim or ffn_hidden_size"):
-        flops_utils.transformer_flops(config, gbs=1, seq_len=32)
+    assert flops == flops_utils.opt_flops(config, gbs=2, seq_len=32)

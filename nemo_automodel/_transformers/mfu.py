@@ -35,7 +35,6 @@ from nemo_automodel.components.utils.flops_utils import (
     calculate_mfu,
     get_flops_formula_for_hf_config,
     transformer_flops,
-    transformer_mlp_width,
 )
 from nemo_automodel.shared.import_utils import safe_import_from
 
@@ -214,12 +213,9 @@ class AutoMFU:
             return
 
         self.flops_formula = flops_formula or get_flops_formula_for_hf_config(config)
-        if self.flops_formula is transformer_flops and not (
-            all(
-                hasattr(config, attr)
-                for attr in ("hidden_size", "num_hidden_layers", "num_attention_heads", "vocab_size")
-            )
-            and transformer_mlp_width(config) is not None
+        if self.flops_formula is transformer_flops and not all(
+            hasattr(config, attr)
+            for attr in ("hidden_size", "num_hidden_layers", "num_attention_heads", "intermediate_size", "vocab_size")
         ):
             self.flops_formula = None
         dtype = compute_dtype or getattr(config, "dtype", None)

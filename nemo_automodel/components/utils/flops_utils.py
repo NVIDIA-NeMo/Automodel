@@ -61,6 +61,21 @@ class _DenseConfig(_AttentionConfig, _MlpLayerConfig, Protocol):
     """Transformer model with multi-head attention and a dense MLP width."""
 
 
+class _OPTConfig(_AttentionConfig, Protocol):
+    """OPT: dense MLP width ``ffn_dim``."""
+
+    ffn_dim: int
+
+
+class _FalconConfig(_AttentionConfig, Protocol):
+    """Falcon: dense MLP width ``ffn_hidden_size`` and the K/V head layout its attention builds."""
+
+    ffn_hidden_size: int
+    num_kv_heads: int
+    multi_query: bool
+    new_decoder_architecture: bool
+
+
 class _GptOssConfig(_DenseConfig, Protocol):
     """GPT-OSS router fan-out."""
 
@@ -491,33 +506,38 @@ def bert_flops(config: _TransformerConfig, gbs: int = 1, seq_len: int | None = N
     return 72 * gbs * layers * seq_len * hs * hs * (1 + (seq_len / (6 * hs)) + (vocab_size / (12 * hs * layers)))
 
 
-def transformer_mlp_width(config: _AttentionConfig) -> int | None:
-    """Return the MLP width ``transformer_flops`` counts, or ``None`` when the config names none.
-
-    Families name this field differently: ``intermediate_size`` (most HF configs),
-    ``ffn_dim`` (OPT) and ``ffn_hidden_size`` (Falcon). BLOOM stores no width and
-    always builds ``4 * hidden_size`` MLPs.
-
-    Args:
-        config: Decoder config resolved to ``transformer_flops``.
-
-    Returns:
-        The MLP intermediate width, or ``None`` if none of these fields holds an int.
-    """
-    for name in ("intermediate_size", "ffn_dim", "ffn_hidden_size"):
-        value = _attr(config, name)
-        # Per-layer width lists (e.g. Gemma 3n) have no single width to count.
-        if isinstance(value, int) and not isinstance(value, bool):
-            return value
-    if _attr(config, "model_type") == "bloom":
-        return 4 * config.hidden_size
-    return None
-
-
-def transformer_flops(config: _AttentionConfig, gbs: int = 1, seq_len: int | None = None) -> float:
+def transformer_flops(config: _DenseConfig, gbs: int = 1, seq_len: int | None = None) -> float:
     """Calculate FLOPs for a standard Transformer model - accepts either AutoConfig or normalized config.
     Note: This does not cover encoder-decoder models.
     """
+    num_attention_heads = config.num_attention_heads
+    query_groups = _int_attr(config, "num_key_value_heads", num_attention_heads)
+    return _dense_transformer_flops(config, config.intermediate_size, query_groups, gbs, seq_len)
+
+
+def opt_flops(config: _OPTConfig, gbs: int = 1, seq_len: int | None = None) -> float:
+    """OPT: multi-head attention and a two-matrix MLP of width ``ffn_dim``."""
+    return _dense_transformer_flops(config, config.ffn_dim, config.num_attention_heads, gbs, seq_len)
+
+
+def bloom_flops(config: _AttentionConfig, gbs: int = 1, seq_len: int | None = None) -> float:
+    """BLOOM: multi-head attention and a two-matrix MLP of width ``4 * hidden_size`` (no width field)."""
+    return _dense_transformer_flops(config, 4 * config.hidden_size, config.num_attention_heads, gbs, seq_len)
+
+
+def falcon_flops(config: _FalconConfig, gbs: int = 1, seq_len: int | None = None) -> float:
+    """Falcon: a two-matrix MLP of width ``ffn_hidden_size`` and K/V heads as ``FalconAttention`` builds them.
+
+    One K/V head under multi-query attention; ``num_kv_heads`` otherwise or with the new decoder architecture.
+    """
+    kv_heads = config.num_kv_heads if config.new_decoder_architecture or not config.multi_query else 1
+    return _dense_transformer_flops(config, config.ffn_hidden_size, kv_heads, gbs, seq_len)
+
+
+def _dense_transformer_flops(
+    config: _AttentionConfig, ffn_hidden_size: int, query_groups: int, gbs: int = 1, seq_len: int | None = None
+) -> float:
+    """``transformer_flops`` body with the dense MLP width and K/V head count supplied by the caller."""
     batch_size = gbs
     if seq_len is None:
         seq_length = _int_attr(config, "max_position_embeddings", 2048)
@@ -527,15 +547,9 @@ def transformer_flops(config: _AttentionConfig, gbs: int = 1, seq_len: int | Non
     hidden_size = config.hidden_size
     num_layers = config.num_hidden_layers
     num_attention_heads = config.num_attention_heads
-    ffn_hidden_size = transformer_mlp_width(config)
-    if ffn_hidden_size is None:
-        raise AttributeError(
-            f"{type(config).__name__} has no intermediate_size, ffn_dim or ffn_hidden_size for transformer_flops"
-        )
     vocab_size = config.vocab_size
 
     # Handle optional parameters with reasonable defaults
-    query_groups = _int_attr(config, "num_key_value_heads", num_attention_heads)
     causal_self_attn = True  # Default to causal for decoder models
     moe_router_topk = _int_attr(config, "num_experts_per_tok", 0)
     kv_channels = hidden_size // num_attention_heads  # Standard dimension per head
@@ -2369,10 +2383,10 @@ def get_flops_formula_for_hf_config(config: Any) -> Callable | None:
         # Nemotron
         "NemotronConfig": nemotron_flops,
         "NemotronHConfig": nemotronh_flops,
-        # General transformer fallback
-        "OPTConfig": transformer_flops,
-        "BloomConfig": transformer_flops,
-        "FalconConfig": transformer_flops,
+        # Dense decoders whose MLP width (and Falcon K/V layout) need their own fields
+        "OPTConfig": opt_flops,
+        "BloomConfig": bloom_flops,
+        "FalconConfig": falcon_flops,
     }
 
     if config_class_name == "MiniMaxM3VLTextConfig":
