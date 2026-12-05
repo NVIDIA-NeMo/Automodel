@@ -28,10 +28,7 @@ def test_limit_legacy_secrets_to_existing_integrations() -> None:
     """Keep the human queue reviewer and external integrations out of build and test jobs."""
     permitted = {
         "PAT": set(),
-        "NVIDIA_MANAGEMENT_ORG_PAT": {
-            ("cicd-main.yml", "pre-flight"),
-            ("community-bot.yml", "community-bot"),
-        },
+        "NVIDIA_MANAGEMENT_ORG_PAT": {("cicd-main.yml", "pre-flight")},
         "NVSKILLS_CI_DISPATCH_TOKEN": {("request-nvskills-ci.yml", "request")},
     }
     for file in WORKFLOWS.glob("*.y*ml"):
@@ -51,18 +48,6 @@ def test_changelog_requires_successful_compare_of_requested_refs() -> None:
     assert step["with"]["failOnError"] == "true"
     assert step["with"]["fromTag"] == "${{ inputs.last-release-tag }}"
     assert step["with"]["toTag"] == "${{ inputs.release-branch }}"
-
-
-def test_community_label_caller_passes_only_the_roster_credential() -> None:
-    """Keep the audit credential separate from the repository token used for labels."""
-    workflow = yaml.safe_load((WORKFLOWS / "community-bot.yml").read_text())
-    job = workflow["jobs"]["community-bot"]
-    assert workflow["permissions"] == {}
-    assert job["permissions"] == {"issues": "write", "pull-requests": "write"}
-    assert job["secrets"] == {"NVIDIA_MANAGEMENT_ORG_PAT": "${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}"}
-    assert re.fullmatch(
-        r"NVIDIA-NeMo/FW-CI-templates/\.github/workflows/_community_label\.yml@[0-9a-f]{40}", job["uses"]
-    )
 
 
 @pytest.mark.parametrize("current_head", [True, False])
