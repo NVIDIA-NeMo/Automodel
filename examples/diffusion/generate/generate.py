@@ -110,8 +110,9 @@ def load_pipeline(cfg, dist_info):
     skipped automatically.
 
     Args:
-        cfg: Config node with `model.pretrained_model_name_or_path` and optional
-            `model.transformer_subfolder` (see `NeMoAutoDiffusionPipeline.from_pretrained`).
+        cfg: Config node with `model.pretrained_model_name_or_path`, and optional
+            `model.transformer_subfolder` (see `NeMoAutoDiffusionPipeline.from_pretrained`)
+            and `model.scheduler_config_overrides`.
         dist_info: DistInfo from maybe_init_distributed, or None.
 
     Returns:
@@ -156,6 +157,7 @@ def load_pipeline(cfg, dist_info):
     )
 
     _fix_text_encoder_weight_tying(pipe)
+    _apply_scheduler_config_overrides(pipe, cfg)
     logger.info("Loaded pipeline: %s (distributed=%s)", type(pipe).__name__, mesh_context is not None)
     load_checkpoint_into_pipeline(pipe, cfg)
     load_lora_weights_into_pipeline(pipe, cfg)
@@ -182,6 +184,35 @@ def _fix_text_encoder_weight_tying(pipe):
     ):
         text_encoder.encoder.embed_tokens.weight = text_encoder.shared.weight
         logger.info("Fixed UMT5 text encoder weight tying (shared.weight -> embed_tokens.weight)")
+
+
+def _apply_scheduler_config_overrides(pipe, cfg):
+    """Rebuild ``pipe.scheduler`` with ``model.scheduler_config_overrides`` applied.
+
+    A checkpoint's ``scheduler/`` can be configured for a different transformer than the one
+    loaded: LTX-2.5's targets the distilled ``transformer/``, and its full ``transformer_full/``
+    needs ``use_dynamic_shifting: true`` and ``shift_terminal: 0.1``. Every override must be a
+    field of the scheduler's config, so typos cannot pass silently.
+
+    Args:
+        pipe: The loaded diffusers pipeline.
+        cfg: Config node with an optional `model.scheduler_config_overrides` mapping.
+
+    Raises:
+        ValueError: If an override is not a field of the scheduler's config.
+    """
+    overrides = getattr(cfg.model, "scheduler_config_overrides", None)
+    if overrides is None:
+        return
+    overrides = overrides.to_dict()
+    scheduler_cls = type(pipe.scheduler)
+    unknown = sorted(set(overrides) - set(pipe.scheduler.config))
+    if unknown:
+        raise ValueError(
+            f"model.scheduler_config_overrides has fields that {scheduler_cls.__name__} does not define: {unknown}"
+        )
+    pipe.scheduler = scheduler_cls.from_config(pipe.scheduler.config, **overrides)
+    logger.info("Applied scheduler config overrides: %s", overrides)
 
 
 def _build_mesh_context(parallelism_cfg, dist_info):
