@@ -305,7 +305,8 @@ class DeepseekV41Processor(ProcessorMixin):
             raise ValueError("The tokenizer's DeepSeek image placeholder disagrees with config.image_token_id")
         if tokenizer.chat_template is None:
             tokenizer.chat_template = _LABEL_CHAT_TEMPLATE
-        super().__init__(tokenizer=tokenizer, chat_template=_LABEL_CHAT_TEMPLATE)
+        # No processor chat template, so save_pretrained keeps the tokenizer's chat_template.jinja.
+        super().__init__(tokenizer=tokenizer, chat_template=None)
 
     @classmethod
     def from_pretrained(cls, pretrained_model_name_or_path: str | Path, **kwargs: Any) -> DeepseekV41Processor:
