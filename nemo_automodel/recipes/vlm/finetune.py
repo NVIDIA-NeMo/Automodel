@@ -392,7 +392,8 @@ def build_dataloader(
             VLM neat packing computes mRoPE 3D position IDs per sample so packed
             mRoPE-aware models (Qwen2.5-VL, Qwen3-VL, ...) preserve multimodal
             position semantics across pack boundaries instead of falling back to
-            plain 1D positions.
+            plain 1D positions. Under PP, the collate also builds them for every
+            batch, because only the first stage receives the media.
         pp_n_microbatches: When set, wrap collate so VLM media tensors are
             pre-chunked for this many PP microbatches before entering the train loop.
         model: Built model supplying the structural packing contract.
@@ -679,7 +680,8 @@ class FinetuneRecipeForVLM(BaseRecipe):
             )
 
         # Extract mRoPE position-id builder from the model so VLM neat packing can
-        # produce 3D position_ids per sample. Without this, packed multimodal
+        # produce 3D position_ids per sample, and the PP collate for every batch
+        # (only the first stage gets the media). Without this, multimodal
         # training silently degrades mRoPE to plain 1D positions.
         get_rope_index = resolve_get_rope_index(self.model_parts[0])
         pp_n_microbatches = None

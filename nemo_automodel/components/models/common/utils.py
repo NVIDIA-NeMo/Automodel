@@ -1345,6 +1345,26 @@ def get_rope_config(config) -> tuple[float, dict, float]:
     return rope_theta, rope_parameters, partial_rotary_factor
 
 
+def mrope_position_ids_chunk_dims(kwargs: dict[str, Any]) -> dict[str, int]:
+    """Return the PP microbatch split dims of mRoPE position ids.
+
+    mRoPE models implement ``get_pipeline_kwargs_chunk_dims`` with this. Their
+    position ids arrive as ``[T/H/W, batch, seq]`` or ``[text/T/H/W, batch,
+    seq]``, so the PP schedule must split them on the batch axis, while every
+    batch-major kwarg keeps the framework default.
+
+    Args:
+        kwargs: Keyword inputs of the PP schedule step.
+
+    Returns:
+        ``{"position_ids": 1}`` for mRoPE position ids, otherwise ``{}``.
+    """
+    position_ids = kwargs.get("position_ids")
+    if isinstance(position_ids, torch.Tensor) and position_ids.ndim == 3 and position_ids.shape[0] in (3, 4):
+        return {"position_ids": 1}
+    return {}
+
+
 def cast_model_to_dtype(
     model: nn.Module,
     dtype: torch.dtype = torch.bfloat16,
@@ -1889,6 +1909,7 @@ __all__ = [
     "get_rope_config",
     "initialize_linear_module",
     "initialize_rms_norm_module",
+    "mrope_position_ids_chunk_dims",
     "prepare_frozen_parameters_for_sharding",
     "set_is_first_microbatch",
     "set_is_optim_step",
