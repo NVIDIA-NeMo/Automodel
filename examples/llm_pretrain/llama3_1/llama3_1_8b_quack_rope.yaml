@@ -76,3 +76,4 @@ ci:
   nproc_per_node: 8
   perf_testing:
     schedule: disabled
+    warmup_steps: 10

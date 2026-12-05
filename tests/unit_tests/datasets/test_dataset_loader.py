@@ -18,6 +18,8 @@ from pathlib import Path
 
 import pytest
 import torch
+from datasets import Dataset as HFDataset
+from torch.utils.data import Dataset as TorchDataset
 from torch.utils.data import IterableDataset
 
 from nemo_automodel.components.config.loader import ConfigNode
@@ -355,6 +357,42 @@ def test_dataloader_build_preserves_deprecated_attention_keyword(monkeypatch):
     assert loader.collate_fn.keywords["packing"].packed_mask_type == "flash_varlen"
 
 
+class _TokenizedRows(TorchDataset):
+    """Map-style tokenized samples, so packing may tokenize them in worker processes."""
+
+    def __len__(self) -> int:
+        return 3
+
+    def __getitem__(self, idx: int) -> dict:
+        if idx >= 3:
+            raise IndexError(idx)
+        return {"input_ids": [idx + 1], "labels": [idx + 1]}
+
+
+@pytest.mark.parametrize(
+    ("num_proc", "local_gpus", "expected"),
+    [(None, 4, 8), (None, 0, 1), (3, 8, 3), (1, 8, 1)],
+    ids=["unset-gpus", "unset-no-gpus", "explicit", "explicit-serial"],
+)
+def test_unset_num_proc_tokenizes_with_two_processes_per_local_gpu(monkeypatch, num_proc, local_gpus, expected):
+    used = []
+
+    def fake_neat_pack_dataset(dataset, **kwargs):
+        used.append(kwargs["num_proc"])
+        return HFDataset.from_dict(
+            {"input_ids": [[1]], "labels": [[1]], "attention_mask": [[1]], "position_ids": [[0]]}
+        )
+
+    monkeypatch.setattr("nemo_automodel.components.datasets.llm.neat_packing.neat_pack_dataset", fake_neat_pack_dataset)
+    packing = NeatPackingConfig(packed_sequence_size=8, num_proc=num_proc)
+    config = DataloaderConfig(dataset_config=StaticDatasetConfig(_TokenizedRows()), packing=packing, shuffle=False)
+
+    config.build(dp_rank=0, dp_world_size=1, local_gpus=local_gpus)
+
+    assert used == [expected]
+    assert packing.num_proc == num_proc  # the declarative config is not rewritten
+
+
 def test_megatron_loader_preserves_schedule_and_sampler_config():
     config = RecipeConfig(
         ConfigNode(
@@ -438,6 +476,7 @@ def test_rank_ordering_context_wraps_only_dataset_construction():
 
     class RecordingPackingConfig:
         prepacked = False
+        num_proc = 1
 
         def build(self, dataset, **_):
             events.append("packing")
