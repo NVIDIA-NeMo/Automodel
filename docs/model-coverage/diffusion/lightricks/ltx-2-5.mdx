@@ -77,7 +77,7 @@ uv run torchrun --nproc-per-node=8 \
   -c examples/diffusion/finetune/ltx2_5_t2v_flow_lora.yaml
 ```
 
-Both recipes infer `fsdp.dp_size` from the number of processes. The full-parameter recipe shards about 300 GB of weights, gradients, and optimizer state across them; on fewer than eight 80 GB GPUs, set `fsdp.cpu_offload: true`.
+Both recipes infer `fsdp.dp_size` from the number of processes. The full-parameter recipe needs 80 GB GPUs however many you use: each GPU receives the whole transformer in fp32, about 76 GB, before FSDP shards it, and `fsdp.cpu_offload` does not lower that peak. Once sharded, the weights, gradients, and optimizer state total about 300 GB across the GPUs; on fewer than eight, set `fsdp.cpu_offload: true`. Every process also loads the rest of the pipeline, including the text encoder, into host memory.
 
 ## Generate Video with Audio
 

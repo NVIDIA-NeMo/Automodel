@@ -39,8 +39,9 @@ peft:
 # Training settings below are copied from ltx2_3_t2v_flow_lora.yaml and are
 # not tuned for LTX-2.5.
 # Constant LR (no lr_scheduler block), grad clip 10.0: matches the LTX-2.3
-# reference SFT training setup. LoRA params are created in fp32 with fp32 Adam
-# state (param_dtype=None under PEFT), so no master-weight override is needed.
+# reference SFT training setup. LoRA params and their AdamW state are bf16: with
+# peft.lora_dtype unset, the loader creates LoRA weights in bf16 to match the
+# bf16 base weights, because FSDP2 cannot reduce-scatter mixed dtypes in one unit.
 optimizer:
   _target_: torch.optim.AdamW
   lr: 5e-5
@@ -52,7 +53,7 @@ clip_grad_norm:
 
 # FSDP2 with param_dtype=None when LoRA enabled:
 #   base weights (bf16): sharded, no grad comms
-#   LoRA weights (fp32): sharded, grad allreduced by FSDP2
+#   LoRA weights (bf16): sharded, grad allreduced by FSDP2
 # dp_size is inferred from the world size.
 fsdp:
   dp_replicate_size: 1

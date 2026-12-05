@@ -36,9 +36,11 @@ optimizer:
 clip_grad_norm:
   max_norm: 10.0  # reference SFT max grad-norm (recipe default is 1.0)
 
-# dp_size is inferred from the world size. The ~19B-parameter transformer's
-# full-finetune state (fp32 weights, grads, AdamW moments) is ~300 GB sharded
-# across ranks: run on 8x 80 GB GPUs, or set cpu_offload: true on fewer.
+# dp_size is inferred from the world size. Each GPU first receives the whole
+# ~19B-parameter transformer in fp32 (~76 GB) before FSDP shards it, so 80 GB
+# GPUs are needed whatever their number; cpu_offload does not lower that peak.
+# Once sharded, the full-finetune state (fp32 weights, grads, AdamW moments) is
+# ~300 GB across ranks: on fewer than 8 GPUs, set cpu_offload: true.
 fsdp:
   dp_replicate_size: 1
   tp_size: 1
