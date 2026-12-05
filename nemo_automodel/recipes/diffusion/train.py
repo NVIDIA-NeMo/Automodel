@@ -804,20 +804,19 @@ class TrainDiffusionRecipe(BaseRecipe):
                 self.model_dtype,
             )
 
-        self.cp_size = int((fsdp_cfg or {}).get("cp_size", 1) or 1)
-        if self.cp_size > 1:
-            # CP peers receive the same batch (dataloader shards by dp rank, cp
-            # excluded) but the flow-matching step samples noise, timesteps, and
-            # CFG dropout per rank. Re-seed by data rank so all CP peers draw
-            # identical values while DP ranks stay decorrelated; the initial
-            # ranked=True seeding above only covered pre-mesh setup. Seeds are
-            # reinitialized in place because self.rng is checkpoint-tracked and
-            # must not be reassigned.
-            init_all_rng(self.seed + self._get_dp_rank(), ranked=False)
+        self.cp_size = mesh_context.cp_size
+        if mesh_context.tp_size > 1 or self.cp_size > 1:
+            # TP and CP peers share a batch while flow-matching draws noise, timesteps,
+            # and CFG dropout per rank. Re-seed by dp_rank in place so peers match and
+            # DP replicas stay independent (self.rng is checkpoint-tracked and must not
+            # be reassigned); runs without TP/CP keep the post-init RNG stream.
+            dp_rank = self._get_dp_rank()
+            init_all_rng(self.seed + dp_rank, ranked=False)
             logging.info(
-                "[CP] Re-seeded RNG for context parallelism: seed=%d + dp_rank=%d (cp_size=%d)",
+                "Re-seeded RNG by data-parallel rank: seed=%d + dp_rank=%d (tp_size=%d, cp_size=%d)",
                 self.seed,
-                self._get_dp_rank(),
+                dp_rank,
+                mesh_context.tp_size,
                 self.cp_size,
             )
 
