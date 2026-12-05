@@ -415,6 +415,10 @@ class ModelParallelizer:
                     _has_kv_sharing,
                     enable_compile=enable_compile,
                 )
+            elif enable_compile and self._use_full_layer_activation_checkpointing(model):
+                # Models whose layers have no attention/MLP children to wrap opt into whole-layer
+                # checkpointing; it is NO_REENTRANT as well, so it composes with compile.
+                apply_full_layer_checkpointing_to_layers(model, ac_layers)
             elif enable_compile:
                 # NO_REENTRANT is required for compile: REENTRANT's first forward runs under
                 # no_grad, causing AOT autograd to trace a forward-only graph that drops LoRA
