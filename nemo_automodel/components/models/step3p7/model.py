@@ -29,14 +29,16 @@ from nemo_automodel.components.distributed.context_parallel.sharder import (
     shard_batch_aux_only,
     shard_sequence_for_cp_round_robin,
 )
+from nemo_automodel.components.distributed.pipelining.media import next_vlm_media_chunk
 from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
+from nemo_automodel.components.models.common.lm_head import LMHead, slice_logits_to_keep
 from nemo_automodel.components.models.common.mtp import roll_tensor
 from nemo_automodel.components.models.common.tie_word_embeddings import (
     TieSupport,
     reject_unsupported_tie_word_embeddings,
 )
-from nemo_automodel.components.models.common.utils import cast_model_to_dtype, compute_lm_head_logits
+from nemo_automodel.components.models.common.utils import cast_model_to_dtype
 from nemo_automodel.components.models.gpt_oss.rope_utils import position_ids_to_freqs_cis
 from nemo_automodel.components.models.step3p5.model import Step3p5Model
 from nemo_automodel.components.models.step3p7.configuration_step3p7 import Step3p7Config
@@ -366,25 +368,26 @@ class Step3p7ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPSy
         config: Step3p7Config,
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
-        **kwargs: Any,
+        *,
+        logits_dtype: torch.dtype | None = None,
+        moe_overrides: dict | None = None,
+        mtp_loss_scaling_factor: float = 0.1,
     ) -> None:
         super().__init__()
         self.config = config
         reject_unsupported_tie_word_embeddings(type(self), config)
         self.backend = backend or BackendConfig()
-        moe_overrides = kwargs.pop("moe_overrides", None)
-        mtp_loss_scaling_factor = kwargs.pop("mtp_loss_scaling_factor", 0.1)
         self.model = Step3p7Model(
             config,
             backend=self.backend,
             moe_config=moe_config,
             moe_overrides=moe_overrides,
         )
-        self.lm_head = initialize_linear_module(
-            self.backend.linear,
+        self.lm_head = LMHead(
             config.text_config.hidden_size,
             config.text_config.vocab_size,
-            bias=False,
+            dtype=torch.bfloat16,
+            logits_dtype=logits_dtype,
         )
         self.vocab_size = config.text_config.vocab_size
         self.pad_token_id = getattr(config.text_config, "pad_token_id", None)
@@ -480,7 +483,9 @@ class Step3p7ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPSy
 
         primary_shape = vocab_shape if self.lm_head is not None else hidden_shape
         mtp_shape = vocab_shape if self.lm_head is not None else hidden_shape
-        outputs_meta = (meta(primary_shape), *(meta(mtp_shape) for _ in range(mtp_depth)))
+        # Only the primary logits pass through the LMHead; the MTP heads' logits stay in the compute dtype.
+        out_dtype = (self.lm_head.logits_dtype or dtype) if self.lm_head is not None else dtype
+        outputs_meta = (meta(primary_shape).to(out_dtype), *(meta(mtp_shape) for _ in range(mtp_depth)))
         return inputs_meta, outputs_meta
 
     def _is_pipeline_parallel_stage(self) -> bool:
@@ -556,6 +561,36 @@ class Step3p7ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPSy
         output_hidden_states: bool | None = None,
         **kwargs: Any,
     ) -> torch.Tensor | Step3p7CausalLMOutput:
+        """Run one microbatch with direct or explicitly staged patch-based media.
+
+        Args:
+            input_ids: Token IDs [batch, sequence], or packed THD IDs [1, tokens] or [tokens], which this method
+                squeezes to [tokens]. Later pipeline stages pass hidden states [batch, sequence, hidden].
+            *mtp_embed_inputs: Optional MTP embeddings [batch, sequence, hidden]
+                propagated by a previous pipeline stage.
+            position_ids: Scalar positions matching the token axes.
+            attention_mask: Optional [batch, sequence] attention eligibility.
+            padding_mask: Optional boolean padding flags matching token axes.
+            inputs_embeds: Optional embeddings [batch, sequence, hidden].
+            cache_position: Optional cache positions [sequence].
+            logits_to_keep: Number of trailing logits, or indices [selected_tokens].
+            output_hidden_states: Include final hidden states in the model output.
+            **kwargs: Media pixels [images, channels, height, width], patch pixels
+                [patches, channels, height, width], patch counts [images], newline
+                flags [patches], and optional packed cumulative offsets [segments + 1].
+
+        Returns:
+            Without pipeline parallelism, the logits Tensor, or a Step3p7CausalLMOutput when hidden states are
+            requested or MTP runs (training with an MTP module). ``logits`` have shape [batch, kept, vocab], or
+            [1, kept, vocab] for THD input, in the head's ``logits_dtype`` when set and otherwise in its weight
+            dtype, which autocast may lower. ``hidden_states``, when requested, have shape [batch, sequence, hidden],
+            or [1, tokens, hidden] for THD input. ``mtp_per_depth_logits`` hold one Tensor per depth of shape
+            [batch, sequence, vocab], or [tokens, vocab] for THD input, in the compute dtype. A pipeline stage
+            returns the logits, or its hidden states [batch, sequence, hidden] when it has no head; with MTP
+            enabled it returns a tuple of those followed by one Tensor per depth: the MTP embeddings
+            [batch, sequence, hidden] from stages before the last, and the MTP logits from the last stage (empty
+            placeholders of the logits' shape outside MTP training).
+        """
         output_hidden_states = (
             output_hidden_states
             if output_hidden_states is not None
@@ -566,43 +601,22 @@ class Step3p7ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPSy
         pp_mtp_enabled = is_pp_stage and self.mtp_config.enabled
         use_mtp = self.mtp is not None and self.training
 
-        pixel_values = kwargs.get("pixel_values", None)
-        has_image_tokens = (
-            input_ids is not None
-            and isinstance(input_ids, torch.Tensor)
-            and input_ids.dtype not in (torch.float16, torch.bfloat16, torch.float32)
-            and (input_ids == self.config.image_token_id).any()
-        )
-
-        chunk_idx = getattr(self, "_vlm_chunk_idx", 0)
-        consumed_vlm_chunk = False
-        if pixel_values is None and has_image_tokens:
-            image_chunks = getattr(self, "_vlm_pixel_values_chunks", None)
-            if image_chunks is not None and chunk_idx < len(image_chunks):
-                kwargs["pixel_values"] = image_chunks[chunk_idx]
-                patch_chunks = getattr(self, "_vlm_patch_pixel_values_chunks", None)
-                if patch_chunks is not None and chunk_idx < len(patch_chunks):
-                    kwargs["patch_pixel_values"] = patch_chunks[chunk_idx]
-                num_patches_chunks = getattr(self, "_vlm_num_patches_chunks", None)
-                if num_patches_chunks is not None and chunk_idx < len(num_patches_chunks):
-                    kwargs["num_patches"] = num_patches_chunks[chunk_idx]
-                newline_chunks = getattr(self, "_vlm_patch_newline_mask_chunks", None)
-                if newline_chunks is not None and chunk_idx < len(newline_chunks):
-                    kwargs["patch_newline_mask"] = newline_chunks[chunk_idx]
-                consumed_vlm_chunk = True
+        if kwargs.get("pixel_values") is None:
+            media = next_vlm_media_chunk(self)
+            if media is not None:
+                kwargs.update(
+                    pixel_values=media.pixel_values,
+                    patch_pixel_values=media.patch_pixel_values,
+                    num_patches=media.num_patches,
+                    patch_newline_mask=media.patch_newline_mask,
+                )
                 if _debug_vision_enabled():
                     _debug_vision_log(
-                        "[step3p7][rank %s] PP consumed vision chunk=%s pixel_values=%s num_patches=%s",
+                        "[step3p7][rank %s] PP consumed vision chunk=%s pixel_values=%s",
                         _rank(),
-                        chunk_idx,
-                        tuple(image_chunks[chunk_idx].shape),
-                        None
-                        if kwargs.get("num_patches", None) is None
-                        else [int(x) for x in kwargs["num_patches"].detach().cpu().view(-1).tolist()],
+                        self._vlm_chunk_idx - 1,
+                        None if media.pixel_values is None else tuple(media.pixel_values.shape),
                     )
-
-        if consumed_vlm_chunk:
-            self._vlm_chunk_idx = chunk_idx + 1
 
         if (
             inputs_embeds is not None
@@ -691,7 +705,9 @@ class Step3p7ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPSy
             **kwargs,
         )
 
-        logits = compute_lm_head_logits(self.lm_head, hidden_states, logits_to_keep).logits
+        logits = (
+            hidden_states if self.lm_head is None else self.lm_head(slice_logits_to_keep(hidden_states, logits_to_keep))
+        )
 
         if pp_mtp_enabled and self.lm_head is None:
             return (logits, *mtp_embed_inputs)
@@ -709,7 +725,8 @@ class Step3p7ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPSy
                 cp_size=kwargs.get("cp_size", 1),
             )
             mtp_kwargs = {
-                "hidden_states": hidden_states,
+                # The MTP blocks embed the packed [tokens] ids, so they take packed [tokens, hidden] states.
+                "hidden_states": hidden_states.squeeze(0) if kwargs.get("qkv_format") == "thd" else hidden_states,
                 "freqs_cis": freqs_cis,
                 "position_ids": position_ids,
                 "attention_mask": attention_mask,
@@ -724,8 +741,10 @@ class Step3p7ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPSy
                 mtp_kwargs["embed_fn"] = self.model.language_model.embed_tokens
             mtp_per_depth_logits = self.mtp(**mtp_kwargs)
         elif pp_mtp_enabled and self.lm_head is not None:
+            # Placeholders for the MTP heads' logits, in their compute dtype like the stage metadata.
             mtp_per_depth_logits = [
-                logits.new_empty(logits.shape) for _ in range(int(getattr(self.mtp_config, "num_layers", 0) or 0))
+                hidden_states.new_empty(logits.shape)
+                for _ in range(int(getattr(self.mtp_config, "num_layers", 0) or 0))
             ]
 
         if is_pp_stage:

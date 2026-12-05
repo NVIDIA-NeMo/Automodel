@@ -504,7 +504,7 @@ def test_qsa_route_extents_follow_gathered_keys_under_packed_cp() -> None:
     from nemo_automodel.components.models.qwen3_8_flash_next.layers import _qsa_route_extents
 
     boundaries = torch.tensor([0, 3, 10])
-    cp_context = SimpleNamespace(global_sequence_length=16)
+    cp_context = SimpleNamespace(global_sequence_length=16, global_cu_seqlens_cpu=None)
     assert _qsa_route_extents(8, packed_cu_seqlens=boundaries, cp_context=cp_context) == (7, 16)
     assert _qsa_route_extents(16, packed_cu_seqlens=boundaries, cp_context=None) == (7, 16)
     assert _qsa_route_extents(8, packed_cu_seqlens=None, cp_context=cp_context) == (16, 16)
@@ -564,7 +564,7 @@ def test_packed_boundaries_from_seq_lens_matches_loader_contract() -> None:
         packed_boundaries_from_seq_lens(torch.tensor([5, 7]), total_tokens=10)
 
 
-@pytest.mark.parametrize("attn_backend", ["flex", "cute"])
+@pytest.mark.parametrize("attn_backend", ["flex", "fa4"])
 def test_model_advertises_packed_cp_for_sparse_backends(attn_backend: str) -> None:
     """The recipe capability gates admit both route-indexed CUDA backends."""
     from types import SimpleNamespace
@@ -574,7 +574,7 @@ def test_model_advertises_packed_cp_for_sparse_backends(attn_backend: str) -> No
         Qwen3_8_FlashNextForConditionalGeneration,
     )
 
-    assert Qwen3_8_FlashNextForConditionalGeneration._packed_cp_attn_backends == ("flex", "cute")
+    assert Qwen3_8_FlashNextForConditionalGeneration._packed_cp_attn_backends == ("flex", "fa4")
 
     class _FakeModel:
         __class__ = Qwen3_8_FlashNextForConditionalGeneration

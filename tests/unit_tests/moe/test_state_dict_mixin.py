@@ -23,6 +23,7 @@ from torch.distributed.device_mesh import DeviceMesh
 skip_if_no_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for GPU operations")
 
 from nemo_automodel.components.moe.state_dict_mixin import MoESplitExpertsStateDictMixin, get_world_size_safe
+from tests.utils.moe_config import make_moe_config
 
 # Over the default 5s budget on purpose: this module spawns worker processes; every child re-imports torch from scratch.
 # Shrink the work or the process count before raising this further.
@@ -43,14 +44,6 @@ def test_get_world_size_safe_uses_preinit_environment():
         patch.dict("os.environ", {"WORLD_SIZE": "8"}),
     ):
         assert get_world_size_safe() == 8
-
-
-class MockMoEConfig:
-    def __init__(self, n_routed_experts=8, moe_inter_dim=512, expert_activation="swiglu", expert_bias=False):
-        self.n_routed_experts = n_routed_experts
-        self.moe_inter_dim = moe_inter_dim
-        self.expert_activation = expert_activation
-        self.expert_bias = expert_bias
 
 
 class MockConfig:
@@ -75,7 +68,10 @@ class MockMoEStateDictMixin(MoESplitExpertsStateDictMixin):
         uses_model_prefix=True,
         expert_activation="swiglu",
     ):
-        self.moe_config = MockMoEConfig(n_experts, inter_dim, expert_activation)
+        # Most tests use a hidden size of 1024; the mixin reads ``dim`` only to tell ParamWrapper layouts apart.
+        self.moe_config = make_moe_config(
+            n_routed_experts=n_experts, dim=1024, moe_inter_dim=inter_dim, expert_activation=expert_activation
+        )
         self.config = MockConfig()
         self.backend = MockBackend()
         self.dtype = dtype
@@ -562,6 +558,27 @@ class TestToHfWSplitExperts:
 
 
 class TestFromHfWMergedExperts:
+    @pytest.mark.parametrize("gated", [False, True])
+    def test_merge_preserves_mixed_source_expert_precision(self, gated):
+        mixin = MockMoEStateDictMixin(
+            n_experts=2, inter_dim=2, dtype=torch.bfloat16, expert_activation="swiglu" if gated else "relu2"
+        )
+        source = {}
+        expected = torch.full((2, 3), 0.1234567, dtype=torch.float32)
+        for expert in range(2):
+            prefix = f"model.layers.0.mlp.experts.{expert}"
+            if gated:
+                source[f"{prefix}.gate_proj.weight"] = torch.ones((2, 3), dtype=torch.bfloat16)
+                source[f"{prefix}.up_proj.weight"] = expected.clone()
+            else:
+                source[f"{prefix}.up_proj.weight"] = expected.to(torch.bfloat16) if expert == 0 else expected.clone()
+        with patch.object(mixin, "_validate_expert_availability"):
+            converted = mixin._from_hf_w_merged_experts(source)
+        grouped = converted["model.layers.0.mlp.experts.gate_and_up_projs"]
+        assert grouped.dtype == torch.float32
+        actual = grouped[1, :, 2:] if gated else grouped[1]
+        torch.testing.assert_close(actual, expected.T, rtol=0, atol=0)
+
     def test_direct_fill_gated_experts_preserves_values_dtype_and_layout(self):
         mixin = MockMoEStateDictMixin(n_experts=2, inter_dim=2, dtype=torch.bfloat16)
         hf_state_dict = {}
@@ -587,10 +604,10 @@ class TestFromHfWMergedExperts:
                 [[0, 1, 10, 11], [2, 3, 12, 13], [4, 5, 14, 15]],
                 [[20, 21, 30, 31], [22, 23, 32, 33], [24, 25, 34, 35]],
             ],
-            dtype=torch.bfloat16,
+            dtype=torch.float32,
         )
         torch.testing.assert_close(grouped, expected, rtol=0, atol=0)
-        assert grouped.dtype == torch.bfloat16
+        assert grouped.dtype == torch.float32
         assert grouped.is_contiguous()
         collect.assert_called_once_with(0)
         empty_cache.assert_not_called()
@@ -621,14 +638,14 @@ class TestFromHfWMergedExperts:
                 [[0, 1], [2, 3], [4, 5]],
                 [[20, 21], [22, 23], [24, 25]],
             ],
-            dtype=torch.float32,
+            dtype=torch.float64,
         )
         expected_down = torch.tensor(
             [
                 [[10, 11, 12], [13, 14, 15]],
                 [[30, 31, 32], [33, 34, 35]],
             ],
-            dtype=torch.float32,
+            dtype=torch.float64,
         )
         torch.testing.assert_close(up, expected_up, rtol=0, atol=0)
         torch.testing.assert_close(down, expected_down, rtol=0, atol=0)
@@ -1295,6 +1312,22 @@ class TestInplaceLoadViews:
         assert "model.layers.0.mlp.experts.down_projs" not in out
         assert mixin._inplace_loaded_native_keys == set()
 
+    def test_inplace_loaded_keys_are_validated_with_the_expert_ids_of_their_own_layer(self):
+        # This rank holds the last expert of each layer: expert 1 of layer 0, expert 2 of layer 1.
+        mixin = _per_layer_mixin()
+        hf_state_dict = {}
+        for layer, expert_id, width in ((0, 1, 2), (1, 2, 4)):
+            mixin._last_expert_ids = [expert_id]
+            for projection in ("gate_and_up_projs", "down_projs"):
+                mixin._register_inplace_loaded_key(f"model.layers.{layer}.mlp.experts.{projection}", None)
+            prefix = f"model.layers.{layer}.mlp.experts.{expert_id}"
+            hf_state_dict[f"{prefix}.up_proj.weight"] = torch.randn(width, 3)
+            hf_state_dict[f"{prefix}.down_proj.weight"] = torch.randn(3, width)
+
+        # Validation must not look for expert 2 in layer 0, which has two experts.
+        assert mixin._from_hf_w_merged_experts(hf_state_dict) == {}
+        assert mixin._inplace_loaded_native_keys == set()
+
     def test_save_conversion_does_not_poison_later_from_hf(self):
         mixin = MockMoEStateDictMixin(n_experts=2, inter_dim=3)
         grouped_gate_up = torch.arange(2 * 4 * 6, dtype=torch.float32).reshape(2, 4, 6)
@@ -1565,3 +1598,101 @@ class TestInplaceLoadViews:
         down_ptr = down_storage.untyped_storage().data_ptr()
         assert all(value.untyped_storage().data_ptr() == down_ptr for _, value in down_result)
         assert "model.layers.3.mlp.experts.down_projs" in mixin._inplace_loaded_native_keys
+
+
+def _per_layer_mixin() -> MockMoEStateDictMixin:
+    """Mixin whose layer 0 has 2 experts of width 2 and layer 1 has 3 experts of width 4 (non-gated)."""
+    from dataclasses import replace
+
+    from nemo_automodel.components.moe.config import MoEConfig
+
+    base = MoEConfig(
+        n_routed_experts=2,
+        n_shared_experts=0,
+        n_activated_experts=1,
+        n_expert_groups=1,
+        n_limited_groups=1,
+        train_gate=True,
+        gate_bias_update_factor=0.0,
+        aux_loss_coeff=0.0,
+        score_func="sigmoid",
+        route_scale=1.0,
+        dim=3,
+        inter_dim=4,
+        moe_inter_dim=2,
+        norm_topk_prob=False,
+        expert_activation="relu2",
+        dtype=torch.float32,
+    )
+    base.layer_configs = {0: replace(base), 1: replace(base, n_routed_experts=3, moe_inter_dim=4)}
+    mixin = MockMoEStateDictMixin(dtype=torch.float32, expert_activation="relu2")
+    mixin.moe_config = base
+    return mixin
+
+
+def _per_layer_hf_state_dict(skip: tuple[int, int] | None = None) -> dict[str, torch.Tensor]:
+    hf_state_dict = {}
+    for layer, n_experts, width in ((0, 2, 2), (1, 3, 4)):
+        for expert in range(n_experts):
+            if skip == (layer, expert):
+                continue
+            prefix = f"model.layers.{layer}.mlp.experts.{expert}"
+            hf_state_dict[f"{prefix}.up_proj.weight"] = torch.randn(width, 3)
+            hf_state_dict[f"{prefix}.down_proj.weight"] = torch.randn(3, width)
+    return hf_state_dict
+
+
+class TestPerLayerMoEShapes:
+    def test_from_hf_groups_each_layer_with_its_own_expert_count_and_width(self):
+        mixin = _per_layer_mixin()
+        hf_state_dict = _per_layer_hf_state_dict()
+
+        native = mixin._from_hf_w_merged_experts(dict(hf_state_dict))
+
+        for layer, n_experts, width in ((0, 2, 2), (1, 3, 4)):
+            gate_and_up = native[f"model.layers.{layer}.mlp.experts.gate_and_up_projs"]
+            down = native[f"model.layers.{layer}.mlp.experts.down_projs"]
+            assert gate_and_up.shape == (n_experts, 3, width)
+            assert down.shape == (n_experts, width, 3)
+            for expert in range(n_experts):
+                prefix = f"model.layers.{layer}.mlp.experts.{expert}"
+                torch.testing.assert_close(gate_and_up[expert], hf_state_dict[f"{prefix}.up_proj.weight"].T)
+                torch.testing.assert_close(down[expert], hf_state_dict[f"{prefix}.down_proj.weight"].T)
+
+    def test_native_to_hf_round_trip_splits_each_layer_by_its_own_expert_count(self):
+        mixin = _per_layer_mixin()
+        hf_state_dict = _per_layer_hf_state_dict()
+        native = mixin._from_hf_w_merged_experts(dict(hf_state_dict))
+
+        exported = {}
+        for key, value in native.items():
+            exported.update(dict(mixin._convert_single_merged_expert_to_hf_split_experts(key, value)))
+
+        assert sorted(exported) == sorted(hf_state_dict)
+        for key, value in hf_state_dict.items():
+            torch.testing.assert_close(exported[key], value)
+
+    def test_validation_reports_an_expert_missing_from_the_larger_layer(self):
+        mixin = _per_layer_mixin()
+
+        with pytest.raises(RuntimeError, match=r"layers\.1\.mlp\.experts\.2\."):
+            mixin._from_hf_w_merged_experts(_per_layer_hf_state_dict(skip=(1, 2)))
+
+    def test_lora_recombine_uses_the_layer_expert_count(self):
+        mixin = _per_layer_mixin()
+        lora_state_dict = {
+            f"model.layers.1.mlp.experts.{expert}.down_proj.lora_A.weight": torch.randn(2, 4) for expert in range(3)
+        }
+
+        recombined = mixin._recombine_lora_expert_keys(lora_state_dict)
+
+        assert recombined["model.layers.1.mlp.experts.lora_down_A"].shape[0] == 3
+
+    def test_paramwrapper_lora_load_is_rejected(self):
+        mixin = _per_layer_mixin()
+        state_dict = {"model.layers.1.mlp.experts.lora_A.weight": torch.randn(6, 4)}
+
+        with pytest.raises(NotImplementedError, match="per-layer MoE shapes"):
+            mixin._convert_paramwrapper_to_native(state_dict)
+        untouched = {"model.norm.weight": torch.ones(3)}
+        assert mixin._convert_paramwrapper_to_native(untouched) is untouched

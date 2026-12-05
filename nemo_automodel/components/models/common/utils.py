@@ -16,24 +16,28 @@ import importlib.util
 import logging
 import math
 import os
+import types
 import warnings
+from abc import ABC, abstractmethod
 from collections.abc import Collection
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol
 
 import torch
 from torch import nn
-from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import Replicate, Shard
 from torch.distributed.tensor.experimental import register_sharding
 from transformers import PretrainedConfig
 from transformers.generation import GenerationConfig
-from transformers.modeling_outputs import CausalLMOutputWithPast
 
+from nemo_automodel.components.moe.config import NcclEpConfig
 from nemo_automodel.shared.import_utils import safe_import, safe_import_from
 from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
 from nemo_automodel.shared.utils import dtype_from_str
+
+if TYPE_CHECKING:
+    from transformer_engine.common.recipe import Recipe
 
 logger = logging.getLogger(__name__)
 
@@ -226,8 +230,109 @@ def is_tensor_unallocated(tensor: torch.Tensor) -> bool:
         return True
 
 
+_EXCLUDED_FORWARD_ATTR = "_te_fp8_excluded_forward"
+"""Instance attribute holding the forward a module had before :meth:`TEFp8Config.exclude_modules` wrapped it."""
+
+
+def _forward_outside_fp8(module: nn.Module, *args, **kwargs):
+    """Run ``module``'s forward with the Transformer Engine FP8 autocast disabled.
+
+    Bound per instance by :meth:`TEFp8Config.exclude_modules`. The forward the module had before the
+    exclusion (an instance-level one installed earlier by a tensor-parallel style, a pipeline wrapper or
+    CUDA-graph capture, else the class ``forward``) is looked up on the instance at call time, so the
+    binding stays valid after ``copy.deepcopy``.
+    """
+    from transformer_engine.pytorch.quantization import autocast as te_autocast
+
+    installed = vars(module).get(_EXCLUDED_FORWARD_ATTR)
+    with te_autocast(enabled=False):
+        if installed is not None:
+            return installed(*args, **kwargs)
+        return type(module).forward(module, *args, **kwargs)
+
+
 @dataclass(kw_only=True)
-class TEFp8Config:
+class TEQuantizationConfig(ABC):
+    """Base class of :class:`TEFp8Config` and :class:`TENvfp4Config`."""
+
+    name: ClassVar[str]
+    """``"te_fp8"`` or ``"te_nvfp4"``; used in log and error messages."""
+    exclude_fqns: tuple[str, ...] = ("lm_head",)
+    """Module names kept out of the Transformer Engine autocast (their GEMMs run in the model dtype).
+
+    Same matching as the torchao ``fp8.filter_fqns`` block: a module is excluded when any entry is a
+    substring of its qualified name, so ``"lm_head"`` covers ``lm_head`` and
+    ``model.language_model.lm_head``. The default keeps the output head in high precision, as the
+    FP8 checkpoints' ``modules_to_not_convert`` lists do. The train recipe applies the exclusions to
+    every model part once the parts exist (:meth:`exclude_modules`).
+    """
+
+    def __post_init__(self) -> None:
+        """Normalize ``exclude_fqns`` from YAML lists or a single string into a tuple of names."""
+        if isinstance(self.exclude_fqns, str):
+            self.exclude_fqns = (self.exclude_fqns,)
+        self.exclude_fqns = tuple(self.exclude_fqns)
+        if any(not isinstance(fqn, str) or not fqn for fqn in self.exclude_fqns):
+            raise ValueError(
+                f"{self.name}.exclude_fqns must be non-empty module-name strings, got {self.exclude_fqns!r}"
+            )
+
+    def module_excluded(self, name: str) -> bool:
+        """Whether the module with qualified name ``name`` stays out of the Transformer Engine autocast."""
+        return any(fqn in name for fqn in self.exclude_fqns)
+
+    def exclude_modules(self, model: nn.Module) -> list[str]:
+        """Keep the modules matching :attr:`exclude_fqns` out of the Transformer Engine autocast.
+
+        Each matching module gets an instance ``forward`` that runs the forward it had so far (an
+        instance-level forward installed earlier, e.g. by a tensor-parallel style, else the class
+        ``forward``) under ``te_autocast(enabled=False)``. Parameters, state-dict keys and FSDP/pipeline
+        wrapping are untouched; idempotent; the binding follows the instance through ``copy.deepcopy``.
+        Logs the excluded names.
+
+        Args:
+            model: Model (or pipeline stage) whose modules are inspected by qualified name.
+
+        Returns:
+            Qualified names of the modules now kept out of the autocast, in ``named_modules`` order; empty
+            without Transformer Engine or without exclusions.
+        """
+        if not HAVE_TE or not self.exclude_fqns:
+            return []
+        excluded: list[str] = []
+        for name, module in model.named_modules():
+            if not name or not self.module_excluded(name):
+                continue
+            installed = vars(module).get("forward")
+            if not (isinstance(installed, types.MethodType) and installed.__func__ is _forward_outside_fp8):
+                if installed is not None:
+                    setattr(module, _EXCLUDED_FORWARD_ATTR, installed)
+                module.forward = types.MethodType(_forward_outside_fp8, module)
+            excluded.append(name)
+        if excluded:
+            logger.info(
+                "%s: %d module(s) kept out of the Transformer Engine autocast: %s",
+                self.name,
+                len(excluded),
+                ", ".join(excluded),
+            )
+        return excluded
+
+    @abstractmethod
+    def build_recipe(self) -> "Recipe | None":
+        """Return the Transformer Engine recipe; ``None`` when Transformer Engine is not installed."""
+
+    def maybe_te_autocast(self):
+        """Return te_autocast context manager for the recipe."""
+        if not HAVE_TE:
+            return nullcontext()
+        from transformer_engine.pytorch.quantization import autocast as te_autocast
+
+        return te_autocast(enabled=True, recipe=self.build_recipe())
+
+
+@dataclass(kw_only=True)
+class TEFp8Config(TEQuantizationConfig):
     """Configuration for Transformer Engine FP8 quantization.
 
     When present (not None) in BackendConfig, FP8 is enabled.
@@ -240,6 +345,7 @@ class TEFp8Config:
     ``experts="te"`` path with this recipe instead of ``experts="torch_mm_mxfp8"``.
     """
 
+    name: ClassVar[str] = "te_fp8"
     recipe: Literal["current", "block", "mxfp8"] | Any = "current"
 
     def build_recipe(self):
@@ -272,13 +378,86 @@ class TEFp8Config:
             return Float8BlockScaling()
         return Float8CurrentScaling()
 
-    def maybe_te_autocast(self):
-        """Return te_autocast context manager for FP8."""
-        if not HAVE_TE:
-            return nullcontext()
-        from transformer_engine.pytorch.quantization import autocast as te_autocast
 
-        return te_autocast(enabled=True, recipe=self.build_recipe())
+@dataclass(kw_only=True)
+class TENvfp4Config(TEQuantizationConfig):
+    """Configuration for Transformer Engine NVFP4 quantization.
+
+    When present (not None) in BackendConfig, NVFP4 is enabled with TE's ``NVFP4BlockScaling`` recipe
+    (Blackwell GPUs only). Weights stay in the model dtype and are quantized for each GEMM unless
+    ``resident_weights`` is set. The defaults are the recipe's defaults.
+    """
+
+    name: ClassVar[str] = "te_nvfp4"
+    max_grouped_tensors: ClassVar[int] = 64
+    """``kMaxTensorsPerKernel`` of TE's NVFP4 grouped quantization kernels; caps the experts per rank."""
+    random_hadamard_transform: bool = True
+    """Rotate the operands of the weight-gradient GEMM with a 16x16 Hadamard matrix before quantizing."""
+    stochastic_rounding: bool = True
+    """Round gradients stochastically instead of to nearest."""
+    weight_blocks_2d: bool = True
+    """Share one block scale per 16x16 weight block instead of per 16 values of a row."""
+    row_scaled_activation: bool = False
+    """Scale forward activations per row (one FP32 scale per token) instead of per tensor."""
+    four_over_six: Literal["none", "weights", "activations", "all"] = "none"
+    """Tensors whose blocks map their maximum to 4 or to 6, whichever quantizes the block with less error."""
+    backward: Literal["quantized", "high_precision", "dequantized"] = "quantized"
+    """Operands of the backward GEMMs: quantized to NVFP4, the original floating-point operands, or the
+    dequantized forward operands. With ``"quantized"``, ``row_scaled_activation`` and ``four_over_six`` on
+    activations only work with frozen weights."""
+    resident_weights: bool = False
+    """Hold the expert weights as NVFP4 tensors: an NVFP4 checkpoint fills them unchanged and they are saved
+    in the same form. Training them needs Transformer Engine ``FusedAdam`` with ``master_weights=True``."""
+
+    def __post_init__(self) -> None:
+        """Normalize ``exclude_fqns`` and reject options that Transformer Engine does not implement."""
+        super().__post_init__()
+        if self.four_over_six not in ("none", "weights", "activations", "all"):
+            raise ValueError(
+                "te_nvfp4.four_over_six must be one of 'none', 'weights', 'activations' or 'all', "
+                f"got {self.four_over_six!r}"
+            )
+        if self.backward not in ("quantized", "high_precision", "dequantized"):
+            raise ValueError(
+                f"te_nvfp4.backward must be one of quantized, high_precision or dequantized, got {self.backward!r}"
+            )
+        if self.random_hadamard_transform and (
+            self.row_scaled_activation or self.four_over_six in ("activations", "all")
+        ):
+            raise ValueError(
+                "te_nvfp4.row_scaled_activation and te_nvfp4.four_over_six on activations require "
+                "te_nvfp4.random_hadamard_transform=False"
+            )
+
+    def recipe_kwargs(self) -> dict[str, bool | str]:
+        """Keyword arguments of ``NVFP4BlockScaling`` for the options that differ from its defaults."""
+        kwargs: dict[str, bool | str] = {}
+        if not self.random_hadamard_transform:
+            kwargs["disable_rht"] = True
+        if not self.stochastic_rounding:
+            kwargs["disable_stochastic_rounding"] = True
+        if not self.weight_blocks_2d:
+            kwargs["disable_2d_quantization"] = True
+        if self.row_scaled_activation:
+            kwargs["row_scaled_activation"] = True
+        if self.four_over_six != "none":
+            kwargs["nvfp4_4over6"] = self.four_over_six
+        if self.backward != "quantized":
+            kwargs["backward_override"] = self.backward
+        return kwargs
+
+    def build_recipe(self) -> "Recipe | None":
+        """Build the TE ``NVFP4BlockScaling`` recipe with these options; ``None`` without Transformer Engine."""
+        if not HAVE_TE:
+            return None
+        # Transformer Engine has NVFP4 since v2.7.
+        available, recipe_cls = safe_import_from("transformer_engine.common.recipe", "NVFP4BlockScaling")
+        if not available:
+            raise ImportError(
+                "te_nvfp4 requires transformer_engine.common.recipe.NVFP4BlockScaling "
+                "(TE >= 2.7). The installed TE does not provide it; rebuild on a newer TE image."
+            )
+        return recipe_cls(**self.recipe_kwargs())
 
 
 @dataclass(kw_only=True)
@@ -425,10 +604,17 @@ class BackendConfig:
             Inputs must use BSHD layout; pre-packed THD is unsupported. Packed
             Qwen3Next and DeepSeek V3.2 sparse attention do not support FA4.
             For DeepSeek V4, "tilelang" enables the TileLang sparse attention,
-            indexer, and Sinkhorn kernels together. For GLM DSA, "tilelang" and
+            indexer, and Sinkhorn kernels together; "cudnn" keeps the TileLang
+            indexer/Sinkhorn and selects FlashMLA forward with cuDNN backward.
+            For GLM DSA, "tilelang" and
             "cudnn" select their respective packed sparse-attention kernels.
             For Qwen3.8-Flash-Next, "flex" selects FlexAttention sparse GQA on
-            CUDA BF16; CPU execution retains the PyTorch numerical oracle.
+            CUDA BF16, "fa4" selects FlashAttention 4 sparse GQA (SM90 or SM100-family BF16), and "cudnn"
+            selects cuDNN Frontend indexed QSA on SM100/SM103 with compression ratio four
+            and CP=1, preserving the existing indexer. CPU execution retains the PyTorch
+            numerical oracle. For Kimi K3, "fa4" runs MLA through FlashAttention 4 (varlen,
+            with and without context parallelism). "fa4" requires the optional
+            flash_attn.cute package; models without an FA4 path reject it.
         sparse_attn: Sparse-attention backend. "generic" preserves each model's
             existing sparse mask plus ``attn`` path; "msa" selects the optional
             SM100 MSA kernels a model provides for its sparse layers only.
@@ -436,7 +622,7 @@ class BackendConfig:
         rms_norm: RMSNorm backend ("torch", "torch_fp32", "te", or "quack").
         rope: Rotary embedding backend ("torch", "quack" or "triton"). QuACK is currently
             integrated for Llama-family rotary embeddings; "triton" selects the fused
-            Triton rotation of DeepSeek-V4.1 (other models keep the torch path).
+            Triton rotation of DeepSeek V4 / V4.1 (other models keep the torch path).
         rope_fusion: Whether to use fused RoPE (requires TE).
         experts: MoE expert GEMM backend. "torch" uses per-expert loop,
             "te" uses TE GroupedLinear, "torch_mm" uses torch._grouped_mm,
@@ -450,10 +636,13 @@ class BackendConfig:
             Parameters and checkpoints retain their existing layouts.
         dispatcher: MoE token dispatcher. "torch" uses DTensor all-gather/reduce-scatter,
             "deepep" uses DeepEP, "hybridep" uses HybridEP, "uccl_ep" uses UCCL-EP,
+            "nccl_ep" uses Transformer Engine NCCL-EP,
             and "mok" uses Mixture-of-Kittens' fused communication and SwiGLU megakernel.
+        nccl_ep: NCCL-EP settings; ``max_tokens_per_rank`` is required when selecting
+            "nccl_ep". NCCL-EP sizes its own kernels and ignores ``dispatcher_num_sms``.
         mok: Mixture-of-Kittens tuning settings used when ``dispatcher="mok"``.
         dispatcher_share_token_dispatcher: Whether flex token dispatchers share a communication
-            manager instance across MoE layers.
+            manager instance across MoE layers. NCCL-EP always keeps routing state layer-local.
         dispatcher_async_dispatch: Whether DeepEP/UCCL-EP dispatch and combine should return
             asynchronously and allocate their outputs on the communication stream.
         dispatcher_hybridep_permute_fusion: Fuse HybridEP token permutation into dispatch and
@@ -467,6 +656,13 @@ class BackendConfig:
             blocks. ``None`` preserves HybridEP's default.
         dispatcher_hybridep_num_blocks_unpermute: Optional number of combine
             unpermutation blocks. ``None`` preserves HybridEP's default.
+        dispatcher_hybridep_max_tokens_per_rank: HybridEP only. Allocate the process-global
+            HybridEP buffer for this many tokens per rank on the first dispatch instead of the
+            first micro-batch's token count. HybridEP grows the buffer when a later micro-batch
+            is larger; in multi-node mode that reallocation re-creates the RDMA queue pairs, is
+            slow and has been seen to abort (``Failed to create ... QP``). Set it to the largest
+            micro-batch token count (e.g. the dynamic-batching token cap). The buffer is resident
+            GPU memory for the whole run, so do not pad it. ``None`` keeps the lazy behaviour.
         dispatcher_capacity_factor: HybridEP only, dynamic routing. Run HybridEP dispatch in its
             non-blocking mode with output buffers sized to the first microbatch's permuted row
             count times this factor (EP-group max, 4-token aligned) instead of letting every
@@ -476,11 +672,24 @@ class BackendConfig:
             run; with ``dispatcher_share_token_dispatcher=True`` (default) that is one calibration,
             taken on the first local MoE layer's first microbatch, for every layer, so choose a factor
             that covers the largest routing skew expected across layers and batches. Not supported
-            for experts with ``expert_bias`` (``GroupedExpertsDeepEP`` rejects the combination).
+            for experts with ``expert_bias`` (``GroupedExpertsDeepEP`` rejects the combination) or by
+            ``GroupedExpertsTE``, which HybridEP uses for every ``experts`` value other than
+            ``torch_mm``, ``gmm`` and ``torch_mm_mxfp8``.
         dispatcher_equal_token_counts: HybridEP only. Declare that every EP rank dispatches the
             same row count, so the per-dispatch EP-group max all-reduce (and its host sync)
-            that derives the pad size is skipped and the count is only aligned. Default False;
-            keep it False for variable-length or in-batch-packed inputs.
+            that derives the pad size is skipped and the count is only aligned. Under pipeline
+            parallelism the per-step EP-group max of the HybridEP buffer capacity is skipped too.
+            Default False; keep it False for variable-length or in-batch-packed inputs.
+        dispatcher_recompute_cache: HybridEP only; effective under full-block activation checkpointing (not
+            installed for ``checkpoint_moe_only`` regions, which end at the combine the recompute never re-runs).
+            ``"none"`` (default) recomputes the whole MoE layer in the backward. ``"combine"`` keeps
+            a clone of every MoE layer's combine output ([tokens, hidden] in the activation dtype)
+            from the checkpoint forward and returns it in the recompute instead of re-running the
+            unpermute, the EP-group barrier and the combine all-to-all. ``"moe_tail"`` additionally
+            builds the down projection's autograd node in the recompute without running its GEMM
+            (its output only fed the skipped combine; torch_mm experts without expert bias and with
+            the router weight applied inside the activation) (a post-expert callback that reads the output keeps the GEMM). Costs one [tokens, hidden] activation
+            per MoE layer per in-flight microbatch; gradients are unchanged.
         enable_deepep: Removed and ignored. Logs a warning if set; configure "dispatcher"
             and "experts" explicitly instead.
         fake_balanced_gate: If True, replace the learned Gate with FakeBalancedGate
@@ -497,6 +706,9 @@ class BackendConfig:
         compile_attn: torch.compile(fullgraph) the attention module's forward — both the
             DeepSeek-V3 MLA and standard GQA attention (e.g. Qwen3-MoE) honor it. Requires
             attn="sdpa", linear="torch", rms_norm="torch", rope_fusion=False.
+            Qwen3-MoE also supports attn="fa4": only the padded projections, Q/K
+            normalization and RoPE are compiled; packed varlen attention runs between
+            those fixed-shape graphs with its document metadata preserved.
         compile_situ: torch.compile the SiTU expert activation of models that opt in
             (currently Kimi K3): the weighted-SiTU forward and backward run as one fused
             whole-tensor kernel each (low-precision in/out, fp32 math inside, no chunk loop),
@@ -504,22 +716,29 @@ class BackendConfig:
             mixing chain is compiled as well. Compiled numerics are allclose to eager but
             not bitwise-identical.
         compile_norm: torch.compile the fp32 RMSNorm chain of models that opt in
-            (currently Kimi K3 and DeepSeek V4.1), fusing cast/pow/mean/rsqrt/mul into one kernel.
+            (currently Kimi K3, DeepSeek V4.1 and GLM-5.3-Flash decoder/final norms),
+            fusing cast/pow/mean/rsqrt/mul into one kernel.
             Same lazy once-per-process pattern as ``compile_situ``; numerics are
             allclose to eager but not bitwise-identical.
         compile_hc: torch.compile the mHC (hyper-connection) cores of models that opt in
-            (currently DeepSeek V4.1): coefficient projection, stream collapse and stream expand,
-            one fused kernel each, static shapes (a new sequence length compiles them again; past
+            (currently DeepSeek V4 / V4.1 and GLM-5.3-Flash): coefficient projection, stream collapse and stream
+            expand, fusing their elementwise chains with static shapes (a new sequence length compiles them again; past
             dynamo's recompile limit a core runs eager). Same lazy once-per-process pattern as
             ``compile_situ``; numerics are allclose to eager but not bitwise-identical.
         shared_expert_overlap: run the shared experts of MoE models (the shared ``MoE`` class, e.g. DeepSeek V4 / V4.1, and Kimi K3)
             on a side CUDA stream so their GEMMs overlap the expert-parallel dispatch / combine
             communication of the routed path; numerics unchanged. Default False.
         compile_router_weight: torch.compile the fp32 router-weight multiply applied to
-            expert outputs (``GroupedExperts`` / ``GroupedExpertsDeepEP``, all MoE models),
+            expert outputs (``GroupedExperts`` / ``GroupedExpertsDeepEP`` / ``GroupedExpertsTE``, all MoE models),
             so each pass is one fused kernel instead of the eager per-chunk cast/multiply/
             cast/slice-assign loop. Same lazy once-per-process pattern as ``compile_situ``;
             numerics are allclose to eager but not bitwise-identical.
+        cp_query_layout: Which global query positions each context-parallel rank owns for models
+            whose attention gathers K/V inside the model (GLM-5.x DSA). ``"contiguous"`` (default):
+            rank r keeps tokens ``[r * T/cp, (r + 1) * T/cp)``. ``"head_tail"``: the sequence is cut
+            into ``2 * cp`` chunks and rank r keeps chunks r and ``2 * cp - 1 - r``. This balances
+            causal indexer work for a single unpadded document. With packed documents or padding,
+            the split depends on the document boundaries. The padded length must be divisible by ``2 * cp``.
         benchmark_static_routing: Benchmark-only. Requires ``fake_balanced_gate=True``
             with ``fake_gate_noise=0.0``, where routing metadata (tokens per expert,
             permuted token counts) is identical for every microbatch. Skips the
@@ -540,13 +759,14 @@ class BackendConfig:
     experts: Literal["torch", "te", "gmm", "torch_mm", "torch_mm_mxfp8"] = (
         "torch_mm" if torch.cuda.is_available() else "torch"
     )
-    dispatcher: Literal["torch", "deepep", "hybridep", "uccl_ep", "mok"] = (
+    dispatcher: Literal["torch", "deepep", "hybridep", "uccl_ep", "nccl_ep", "mok"] = (
         "deepep"
         if HAVE_DEEP_EP and torch.cuda.is_available()
         else "uccl_ep"
         if HAVE_UCCL_EP and torch.cuda.is_available()
         else "torch"
     )
+    nccl_ep: NcclEpConfig = field(default_factory=NcclEpConfig)
     te_grouped_tensor: bool = False
     dispatcher_num_sms: int = 20
     dispatcher_share_token_dispatcher: bool = True
@@ -562,15 +782,21 @@ class BackendConfig:
     # HybridEP only: every EP rank dispatches the same number of rows (fixed-shape batches, which is
     # every batch that is not variable-length / in-batch packed), so the per-dispatch EP-group MAX
     # all-reduce + int() host sync that derives the pad size is skipped and the local count is only
-    # aligned. Leave False for variable-length inputs: with genuinely unequal aligned counts the
+    # aligned; under PP, so is the per-step EP-group max of the HybridEP buffer capacity (and its
+    # .item()). Leave False for variable-length inputs: with genuinely unequal aligned counts the
     # HybridEP collective hangs silently (no exception; the job sits until its time limit).
     dispatcher_equal_token_counts: bool = False
+    # HybridEP only, under block activation checkpointing: "none" | "combine" (serve each MoE layer's combine
+    # output from the checkpoint forward in the recompute) | "moe_tail" (also skip the down projection's GEMM
+    # in the recompute). One [tokens, hidden] activation per MoE layer per in-flight microbatch.
+    dispatcher_recompute_cache: str = "none"
     mok: MoKBackendConfig = field(default_factory=MoKBackendConfig)
     dispatcher_hybridep_permute_fusion: bool = False
     dispatcher_hybridep_compact_routing: bool = False
     dispatcher_hybridep_num_sms_preprocessing: int | None = None
     dispatcher_hybridep_num_blocks_permute: int | None = None
     dispatcher_hybridep_num_blocks_unpermute: int | None = None
+    dispatcher_hybridep_max_tokens_per_rank: int | None = None
     enable_deepep: bool | None = None  # Removed: ignored with a warning; set dispatcher/experts explicitly
     fake_balanced_gate: bool = False
     # Approximate max/mean load ratios (64 experts, top-8, 4096 tokens):
@@ -579,6 +805,7 @@ class BackendConfig:
     enable_hf_state_dict_adapter: bool = True
     enable_fsdp_optimizations: bool = False
     te_fp8: TEFp8Config | None = None
+    te_nvfp4: TENvfp4Config | None = None
     gate_precision: str | torch.dtype | None = None
     # When True, torch.compile(fullgraph=True) the attention module's forward to fuse its many
     # small ops (projections, RoPE, reshapes, SDPA). Applies to both the DeepSeek-V3 MLA and
@@ -591,12 +818,12 @@ class BackendConfig:
     # Kimi K3): fused whole-tensor weighted-SiTU forward/backward, the dense SituAndMul core
     # and the attn-res chain. Numerics are allclose to eager, not bitwise-identical. Default False.
     compile_situ: bool = False
-    # When True, torch.compile the fp32 RMSNorm chain of opted-in models (currently Kimi K3 and
-    # DeepSeek V4.1), same lazy once-per-process pattern as compile_situ. Numerics are allclose to eager,
-    # not bitwise-identical. Default False.
+    # When True, torch.compile the fp32 RMSNorm chain of opted-in models (currently Kimi K3,
+    # DeepSeek V4.1 and GLM-5.3-Flash decoder/final norms), same lazy once-per-process pattern as compile_situ.
+    # Numerics are allclose to eager, not bitwise-identical. Default False.
     compile_norm: bool = False
     # When True, torch.compile the mHC projection / collapse / expand cores of opted-in models
-    # (currently DeepSeek V4.1), static shapes, same lazy once-per-process pattern as compile_situ.
+    # (currently DeepSeek V4 / V4.1 and GLM-5.3-Flash), static shapes, same lazy once-per-process pattern as compile_situ.
     # Numerics are allclose to eager, not bitwise-identical. Default False.
     compile_hc: bool = False
     # When True, torch.compile DeepSeek V4.1's cache quantize/dequantize core (fp8 SWA KV, mxfp4 index
@@ -611,6 +838,9 @@ class BackendConfig:
     # all MoE expert modules), same lazy once-per-process pattern as compile_situ. Numerics
     # are allclose to eager, not bitwise-identical. Default False.
     compile_router_weight: bool = False
+    # Model-owned CP (GLM-5.x DSA): "contiguous" query shard per rank, or "head_tail" (rank r keeps
+    # chunks r and 2cp-1-r of 2cp) to balance the indexer's causal work. Default "contiguous".
+    cp_query_layout: Literal["contiguous", "head_tail"] = "contiguous"
     # Benchmark-only: cache per-microbatch routing metadata (tokens per expert, permuted
     # token counts) after the first microbatch to remove recurring device-to-host syncs.
     # Valid ONLY with fake_balanced_gate=True and fake_gate_noise=0.0 (enforced in
@@ -630,6 +860,10 @@ class BackendConfig:
 
         if self.sparse_attn not in ("generic", "msa"):
             raise ValueError(f"Unsupported sparse_attn={self.sparse_attn!r}; expected 'generic' or 'msa'.")
+        if self.cp_query_layout not in ("contiguous", "head_tail"):
+            raise ValueError(
+                f"Unsupported cp_query_layout={self.cp_query_layout!r}; expected 'contiguous' or 'head_tail'."
+            )
 
         # QuACK consumes position-gathered cosine/sine tables. TE's fused RoPE path
         # instead assumes contiguous [0, seq_len) positions, so combining the two
@@ -650,11 +884,26 @@ class BackendConfig:
         # Normalize te_fp8: dict -> TEFp8Config, None stays None
         if isinstance(self.te_fp8, dict):
             self.te_fp8 = TEFp8Config(**self.te_fp8)
+        # Normalize te_nvfp4: dict -> TENvfp4Config, None stays None
+        if isinstance(self.te_nvfp4, dict):
+            self.te_nvfp4 = TENvfp4Config(**self.te_nvfp4)
+        if self.te_fp8 is not None and self.te_nvfp4 is not None:
+            raise ValueError("te_fp8 and te_nvfp4 are mutually exclusive: Transformer Engine runs one recipe")
 
         if isinstance(self.cuda_graph, dict):
             self.cuda_graph = CudaGraphConfig(**self.cuda_graph)
         elif not isinstance(self.cuda_graph, CudaGraphConfig):
             raise TypeError("cuda_graph must be a CudaGraphConfig or mapping")
+
+        if isinstance(self.nccl_ep, dict):
+            self.nccl_ep = NcclEpConfig(**self.nccl_ep)
+        elif not isinstance(self.nccl_ep, NcclEpConfig):
+            raise TypeError("nccl_ep must be an NcclEpConfig or mapping")
+        if self.dispatcher == "nccl_ep":
+            if self.nccl_ep.max_tokens_per_rank is None:
+                raise ValueError("dispatcher='nccl_ep' requires nccl_ep.max_tokens_per_rank")
+            if self.dispatcher_async_dispatch:
+                raise ValueError("dispatcher_async_dispatch is not supported by NCCL-EP")
 
         if isinstance(self.mok, dict):
             self.mok = MoKBackendConfig(**self.mok)
@@ -695,7 +944,7 @@ class BackendConfig:
 
         # TE grouped experts require a flex dispatcher. Keep the existing standard-
         # dispatcher fallback for the deprecated gmm alias as well.
-        if self.experts in ("te", "gmm") and self.dispatcher not in ("deepep", "hybridep", "uccl_ep", "mok"):
+        if self.experts in ("te", "gmm") and self.dispatcher not in ("deepep", "hybridep", "uccl_ep", "nccl_ep", "mok"):
             if (
                 torch.distributed.is_initialized() and torch.distributed.get_rank() == 0
             ) or not torch.distributed.is_initialized():
@@ -728,10 +977,11 @@ class BackendConfig:
             raise ValueError("'moe_router' in cuda_graph.modules requires the learned Gate (fake_balanced_gate=False)")
         if "moe_preprocess" in graph_modules and self.dispatcher != "hybridep":
             raise ValueError("'moe_preprocess' in cuda_graph.modules requires dispatcher='hybridep'")
-        # FP8 requires at least one TE backend (applies to all TE modules: Linear, GroupedLinear, RMSNorm)
-        if self.te_fp8 is not None and self.linear != "te" and self.experts != "te":
+        # FP8 and NVFP4 require at least one TE backend (they apply to all TE modules: Linear, GroupedLinear, RMSNorm)
+        te_quantization = self.te_quantization
+        if te_quantization is not None and self.linear != "te" and self.experts != "te":
             raise ValueError(
-                "te_fp8 requires at least one TE backend "
+                f"{te_quantization.name} requires at least one TE backend "
                 f"(linear='te' or experts='te'), but got linear='{self.linear}', experts='{self.experts}'"
             )
         # The sync-free knobs only mean something to the HybridEP dispatcher; elsewhere the capacity factor
@@ -747,6 +997,21 @@ class BackendConfig:
                 f"dispatcher_capacity_factor must be >= 1.0 (a smaller buffer overflows on the first skewed batch), "
                 f"got {self.dispatcher_capacity_factor!r}"
             )
+        if self.dispatcher_recompute_cache not in ("none", "combine", "moe_tail"):
+            raise ValueError(
+                "dispatcher_recompute_cache must be one of 'none', 'combine', 'moe_tail', "
+                f"got {self.dispatcher_recompute_cache!r}"
+            )
+        if self.dispatcher_recompute_cache != "none" and self.dispatcher != "hybridep":
+            raise ValueError(
+                "dispatcher_recompute_cache requires dispatcher='hybridep' (the cache is served by the HybridEP "
+                f"combine), got dispatcher='{self.dispatcher}'"
+            )
+        if self.dispatcher_recompute_cache == "moe_tail" and self.experts not in ("torch_mm", "gmm"):
+            raise ValueError(
+                "dispatcher_recompute_cache='moe_tail' requires experts='torch_mm' (the deferred down projection "
+                f"is the torch grouped-GEMM path), got experts='{self.experts}'"
+            )
         if self.dispatcher_capacity_factor is not None and self.benchmark_static_routing:
             # Static routing already pins the dispatched count after the first dispatch, so the capacity
             # buffers would never be used; refuse instead of ignoring the factor at run time.
@@ -754,6 +1019,11 @@ class BackendConfig:
                 "dispatcher_capacity_factor has no effect under benchmark_static_routing (the pinned count already "
                 "keeps the dispatch non-blocking); unset one of them"
             )
+
+    @property
+    def te_quantization(self) -> TEQuantizationConfig | None:
+        """The ``te_fp8`` or ``te_nvfp4`` config, whichever is set."""
+        return self.te_fp8 if self.te_fp8 is not None else self.te_nvfp4
 
 
 # Keep the forward opaque so grad/no_grad compilation uses the same computation.
@@ -923,7 +1193,7 @@ def initialize_rms_norm_module(
         from transformer_engine.pytorch.module.rmsnorm import RMSNorm as TransformerEngineRMSNorm
 
         _patch_te_modules()
-        return TransformerEngineRMSNorm(normalized_shape=dim, eps=eps, device=device, params_dtype=dtype)
+        return TransformerEngineRMSNorm(normalized_shape=dim, eps=eps, device=_te_device(device), params_dtype=dtype)
     elif rms_norm_impl == "torch":
         return nn.RMSNorm(dim, eps=eps, device=device, dtype=dtype)
     elif rms_norm_impl == "torch_fp32":
@@ -939,6 +1209,17 @@ def initialize_rms_norm_module(
         return quack_rms_norm(dim, eps=eps, device=device, dtype=dtype)
     else:
         raise ValueError(f"Unsupported RMSNorm implementation: {rms_norm_impl}")
+
+
+def _te_device(device: torch.device | str | None) -> torch.device | str | None:
+    """Return the ``device`` argument for a Transformer Engine module constructor.
+
+    TE ``Linear`` defers parameter initialization only when ``device`` is the string ``"meta"``. Given ``None`` or
+    ``torch.device("meta")``, it allocates and initializes its weights on CUDA, even inside ``torch.device("meta")``.
+    TE ``RMSNorm`` maps ``None`` to the current CUDA device. Meta construction therefore passes ``"meta"``.
+    """
+    target = torch.get_default_device() if device is None else torch.device(device)
+    return "meta" if target.type == "meta" else device
 
 
 def initialize_linear_module(
@@ -971,9 +1252,8 @@ def initialize_linear_module(
         from transformer_engine.pytorch.module.linear import Linear as TransformerEngineLinear
 
         _patch_te_modules()
-        # Create TE module directly on meta device (same as GroupedExpertsTE)
         return TransformerEngineLinear(
-            in_features=in_features, out_features=out_features, bias=bias, device=device, params_dtype=dtype
+            in_features=in_features, out_features=out_features, bias=bias, device=_te_device(device), params_dtype=dtype
         )
     elif linear_impl == "quack":
         available, quack_linear = safe_import_from(
@@ -1399,103 +1679,12 @@ def _restore_fp32_buffers(model: nn.Module, fp32_keywords: list[str]) -> None:
             module._buffers[buffer_name] = buf.to(torch.float32)
 
 
-def compute_lm_head_logits(
-    lm_head: nn.Module | None,
-    hidden_states: torch.Tensor,
-    logits_to_keep: int | torch.Tensor = 0,
-    is_thd: bool = False,
-    fp32_lm_head: bool = False,
-    output_hidden_states: bool = False,
-) -> CausalLMOutputWithPast:
-    """Project hidden states through ``lm_head`` and wrap the result.
-
-    Centralizes the lm_head projection and output packaging shared by every
-    custom ``*ForCausalLM`` / ``*ForConditionalGeneration`` ``forward()``. The
-    returned ``CausalLMOutputWithPast`` carries the projected ``logits`` and,
-    when requested, the final ``hidden_states``; callers that also need ``loss``,
-    ``past_key_values``, etc. read ``.logits`` and build their own output.
-
-    - ``lm_head is None`` (e.g. a non-final pipeline-parallel stage that does not
-      own the head): ``hidden_states`` is passed through as ``logits`` so the
-      next stage receives it.
-    - ``logits_to_keep == 0`` (training default): every position is projected.
-      The full range is deliberately *not* sliced, because ``slice(0, None)`` on
-      a DTensor is unsupported (it raises on the ``aten.alias`` op under tensor
-      parallel with sequence parallelism).
-    - ``logits_to_keep`` as a positive int or a tensor of indices: only the
-      requested positions are projected. Both 2D ``[T, H]`` (THD/packed) and 3D
-      ``[B, S, H]`` (BSHD) hidden states are handled.
-    - ``is_thd``: THD/packed inputs yield 2D ``[T, V]`` logits; the leading batch
-      dim is restored (``unsqueeze(0)`` -> ``[1, T, V]``) so downstream code sees
-      a uniform ``[B, S, V]`` layout. The same restoration is applied to the
-      ``hidden_states`` field. Only applied while the tensor is still 2D, so an
-      ``inputs_embeds`` path that already produced ``[1, T, *]`` is left
-      untouched.
-    - ``fp32_lm_head``: run the projection in fp32 and cast the logits back to
-      the input dtype. Used by models whose ``lm_head.weight`` has been promoted
-      to fp32 (e.g. via the MoE ``lm_head_precision`` setting). The matmul goes
-      through ``lm_head`` (``nn.Linear``, DTensor-aware under FSDP2) rather than
-      ``F.linear`` so DTensor redistribution is preserved.
-    - Otherwise, cast the sliced input to the head's effective compute dtype.
-      For a standalone FSDP2 head this comes from its mixed-precision policy,
-      since its sharded weight may still expose the master-copy dtype before the
-      forward pre-hook runs. Other heads use their materialized weight dtype.
-    - ``output_hidden_states``: when set, the (full-sequence, THD-restored)
-      ``hidden_states`` are attached to the output so the fused cross-entropy
-      path can recompute logits over every position; otherwise the field is
-      ``None``.
-
-    Args:
-        lm_head: The language-model head module, or ``None`` on a pipeline stage
-            that does not own it.
-        hidden_states: Final hidden states, shaped ``[T, H]`` or ``[B, S, H]``.
-        logits_to_keep: ``0`` to project every position; a positive int to keep
-            the last ``N`` positions; or a tensor of position indices.
-        is_thd: Whether the inputs were THD/packed; if so, a 2D logits (and
-            hidden-states) result is unsqueezed back to a leading batch dim of 1.
-        fp32_lm_head: Project in fp32 and cast the result back to the input
-            dtype. Ignored when ``lm_head`` is ``None``.
-        output_hidden_states: Attach the final hidden states to the output.
-
-    Returns:
-        A ``CausalLMOutputWithPast`` whose ``logits`` are the projected logits
-        (or ``hidden_states`` unchanged when ``lm_head`` is ``None``) and whose
-        ``hidden_states`` are the final hidden states when ``output_hidden_states``
-        is set, else ``None``.
-    """
-    if lm_head is None:
-        logits = hidden_states
-    else:
-        if isinstance(logits_to_keep, int) and logits_to_keep == 0:
-            sliced = hidden_states
-        else:
-            slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
-            if hidden_states.dim() == 2:
-                sliced = hidden_states[slice_indices, :]
-            else:
-                sliced = hidden_states[:, slice_indices, :]
-        if fp32_lm_head:
-            logits = lm_head(sliced.float()).to(hidden_states.dtype)
-        else:
-            compute_dtype = None
-            if isinstance(lm_head, FSDPModule):
-                compute_dtype = lm_head._get_fsdp_state()._mp_policy.param_dtype
-            lm_head_weight = getattr(lm_head, "weight", None)
-            if compute_dtype is None and isinstance(lm_head_weight, torch.Tensor):
-                compute_dtype = lm_head_weight.dtype
-            projection_input = sliced.to(compute_dtype) if compute_dtype is not None else sliced
-            logits = lm_head(projection_input)
-    if is_thd and logits.dim() == 2:
-        logits = logits.unsqueeze(0)
-
-    hidden_out = None
-    if output_hidden_states:
-        hidden_out = hidden_states.unsqueeze(0) if is_thd and hidden_states.dim() == 2 else hidden_states
-
-    return CausalLMOutputWithPast(logits=logits, hidden_states=hidden_out)
-
-
-def prepare_frozen_parameters_for_sharding(model: nn.Module, compute_dtype: torch.dtype | None) -> None:
+def prepare_frozen_parameters_for_sharding(
+    model: nn.Module,
+    compute_dtype: torch.dtype | None,
+    *,
+    keep_storage: set[nn.Parameter] | None = None,
+) -> None:
     """Drop FP32 master storage for frozen parameters before distributed wrapping.
 
     Trainable parameters retain their configured storage. Model-declared FP32
@@ -1507,28 +1696,32 @@ def prepare_frozen_parameters_for_sharding(model: nn.Module, compute_dtype: torc
         model: Unsharded model after its final trainability policy is applied;
             parameters may be on the meta device. Call before optimizer creation.
         compute_dtype: Reduced compute dtype, or None to retain existing storage.
+        keep_storage: Frozen parameters whose storage dtype is part of their format, such as
+            packed expert codes and scales. They are never cast and their dtypes are always recorded.
     """
+    kept_ids = {id(parameter) for parameter in keep_storage or ()}
     has_frozen_parameters = any(not parameter.requires_grad for parameter in model.parameters())
     has_trainable_parameters = any(parameter.requires_grad for parameter in model.parameters())
 
     def preserve_trainable_storage() -> None:
-        """Retain adapter dtypes when a mixed-trainability model is not reduced."""
+        """Retain adapter and kept-storage dtypes when a mixed-trainability model is not reduced."""
         if not (has_frozen_parameters and has_trainable_parameters):
             return
         for module in model.modules():
-            trainable_dtypes = {
+            retained_dtypes = {
                 name: parameter.dtype
                 for name, parameter in module.named_parameters(recurse=False)
-                if parameter.requires_grad
+                if parameter.requires_grad or id(parameter) in kept_ids
             }
-            if trainable_dtypes:
-                module._preserve_parameter_dtypes = trainable_dtypes
+            if retained_dtypes:
+                module._preserve_parameter_dtypes = retained_dtypes
 
     if compute_dtype not in (torch.bfloat16, torch.float16):
         # A model-wide storage reduction may be unsafe when submodules use
         # different compute policies. Still retain configured trainable storage
-        # (for example FP32 LoRA adapters) across later model-wide initializer
-        # casts. Frozen parameters remain unrecorded and follow those casts.
+        # (for example FP32 LoRA adapters) and ``keep_storage`` across later
+        # model-wide initializer casts. Other frozen parameters remain unrecorded
+        # and follow those casts.
         preserve_trainable_storage()
         return
     fp32_keywords = _get_fp32_module_keywords(model)
@@ -1542,6 +1735,8 @@ def prepare_frozen_parameters_for_sharding(model: nn.Module, compute_dtype: torc
         if parameter.requires_grad or parameter.dtype not in (torch.float32, compute_dtype):
             continue
         if id(parameter) in pinned_ids or getattr(parameter, "_hf_compute_dtype", None) == torch.float32:
+            continue
+        if id(parameter) in kept_ids:
             continue
         # Initialization-only storage change: no autograd graph, optimizer, or
         # distributed wrapper owns these plain parameters yet. Preserve identity.
@@ -1558,7 +1753,12 @@ def prepare_frozen_parameters_for_sharding(model: nn.Module, compute_dtype: torc
         preserve_trainable_storage()
 
 
-def cast_frozen_modules_to_compute_dtype(model: nn.Module, compute_dtype: torch.dtype | None) -> None:
+def cast_frozen_modules_to_compute_dtype(
+    model: nn.Module,
+    compute_dtype: torch.dtype | None,
+    *,
+    keep_storage: set[nn.Parameter] | None = None,
+) -> None:
     """Cast frozen floating-point tensors to ``compute_dtype``.
 
     When parameters are stored in fp32 (the fp32-master-weights pattern) while compute runs
@@ -1586,6 +1786,8 @@ def cast_frozen_modules_to_compute_dtype(model: nn.Module, compute_dtype: torch.
     Args:
         model: The model, already materialized, checkpoint-loaded, and sharded.
         compute_dtype: The compute dtype (``mp_policy.param_dtype``); None disables the cast.
+        keep_storage: Frozen parameters whose storage dtype is part of their format, such as
+            packed expert codes and scales; never cast.
     """
     if compute_dtype is None:
         return
@@ -1596,6 +1798,7 @@ def cast_frozen_modules_to_compute_dtype(model: nn.Module, compute_dtype: torch.
         DTensor = ()
 
     fp32_keywords = _get_fp32_module_keywords(model)
+    kept_ids = {id(parameter) for parameter in keep_storage or ()}
 
     def _is_fp32_pinned(name: str) -> bool:
         return any(kw in name for kw in fp32_keywords)
@@ -1623,7 +1826,12 @@ def cast_frozen_modules_to_compute_dtype(model: nn.Module, compute_dtype: torch.
                 if not subtree:
                     break
                 subtree, _, _ = subtree.rpartition(".")
-        elif param.is_floating_point() and not _is_fp32_pinned(name) and not (DTensor and isinstance(param, DTensor)):
+        elif (
+            param.is_floating_point()
+            and not _is_fp32_pinned(name)
+            and id(param) not in kept_ids
+            and not (DTensor and isinstance(param, DTensor))
+        ):
             frozen_param_owners.add(owner_name)
 
     mixed_subtrees = frozen_param_owners & trainable_subtrees
@@ -1642,7 +1850,7 @@ def cast_frozen_modules_to_compute_dtype(model: nn.Module, compute_dtype: torch.
     for name, param in named_params:
         if (param.requires_grad and not _is_in_subtrees(name, mixed_subtrees)) or _is_fp32_pinned(name):
             continue
-        if DTensor and isinstance(param, DTensor):
+        if id(param) in kept_ids or (DTensor and isinstance(param, DTensor)):
             continue
         if param.is_floating_point() and param.dtype != compute_dtype:
             param.data = param.data.to(compute_dtype)
@@ -1672,9 +1880,10 @@ __all__ = [
     "BackendConfig",
     "Float32RMSNorm",
     "TEFp8Config",
+    "TENvfp4Config",
+    "TEQuantizationConfig",
     "cast_frozen_modules_to_compute_dtype",
     "cast_model_to_dtype",
-    "compute_lm_head_logits",
     "get_is_first_microbatch",
     "get_is_optim_step",
     "get_rope_config",

@@ -86,10 +86,16 @@ validation_dataloader:
   _target_: torchdata.stateful_dataloader.StatefulDataLoader
 
 optimizer:
-  _target_: torch.optim.AdamW
+  # FP32 master weights and Adam moments live in the optimizer; the model weights stay BF16.
+  _target_: transformer_engine.pytorch.optimizers.fused_adam.FusedAdam
   lr: 1e-5
   weight_decay: 0.01
   betas: [0.9, 0.95]
+  eps: 1e-8
+  master_weights: true
+  store_param_remainders: true
+  exp_avg_dtype: torch.float32
+  exp_avg_sq_dtype: torch.float32
 
 freeze_config:
   freeze_vision_tower: true
@@ -102,6 +108,8 @@ freeze_config:
 #   name: <your-run-name>
 
 ci:
+  nemo_ci_schedule: nightly,release
+  cluster_tag: h100
   recipe_owner: athitten
   nodes: 1
   time: "00:20:00"

@@ -34,7 +34,7 @@ from nemo_automodel.components.loss.utils import _normalize_kd_labels
 
 # Over the default 5s budget on purpose: this module spawns worker processes; every child re-imports torch from scratch.
 # Shrink the work or the process count before raising this further.
-pytestmark = pytest.mark.timeout(70)
+pytestmark = [pytest.mark.timeout(70), pytest.mark.cpu_only]
 
 # ---------------------------------------------------------------------------
 # Reference implementation
@@ -615,14 +615,14 @@ def test_infer_tp_group_plain_tensor_returns_none():
 # ---------------------------------------------------------------------------
 
 
-def _init_single_process_group() -> torch.distributed.ProcessGroup | None:
+def _init_single_process_group(rendezvous: str) -> torch.distributed.ProcessGroup | None:
     """Initialise (or reuse) a trivial gloo group for single-process TP tests."""
     if not torch.distributed.is_available():
         return None
     if not torch.distributed.is_initialized():
         torch.distributed.init_process_group(
             backend="gloo",
-            init_method="tcp://127.0.0.1:29501",
+            init_method=f"file://{rendezvous}",
             rank=0,
             world_size=1,
         )
@@ -630,10 +630,10 @@ def _init_single_process_group() -> torch.distributed.ProcessGroup | None:
 
 
 @pytest.fixture(scope="module")
-def trivial_pg():
+def trivial_pg(tmp_path_factory):
     """Module-scoped fixture that returns a single-process gloo ProcessGroup."""
     process_group_already_initialized = torch.distributed.is_initialized()
-    pg = _init_single_process_group()
+    pg = _init_single_process_group(str(tmp_path_factory.mktemp("trivial_pg") / "rendezvous"))
     if pg is None:
         pytest.skip("torch.distributed not available")
     try:

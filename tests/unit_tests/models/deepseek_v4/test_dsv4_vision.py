@@ -89,6 +89,7 @@ def _sparse_attention_torch_module_oracle(
     sm_scale: float,
     *,
     backend: str,
+    all_rows_nonempty: bool = False,
 ) -> torch.Tensor:
     """Run the Torch sparse-attention oracle behind the module's TileLang dispatch.
 
@@ -99,11 +100,12 @@ def _sparse_attention_torch_module_oracle(
         topk_indices: Sparse key indices of shape [batch, sequence, selected_keys].
         sm_scale: Attention score scaling factor.
         backend: Module-selected backend, ignored by this CPU oracle.
+        all_rows_nonempty: cuDNN empty-row hint, ignored by this CPU oracle.
 
     Returns:
         Attention output tensor of shape [batch, sequence, heads, head_dim].
     """
-    del backend
+    del backend, all_rows_nonempty
     return dsv4_sparse_attention(q, kv, sinks, topk_indices, sm_scale, backend="sparse_torch")
 
 
@@ -521,6 +523,37 @@ def test_processor_renders_released_vision_prompt_format():
         + EOS_TOKEN
     )
     assert len(images) == 1
+
+
+class _RecordingTokenizer:
+    """Tokenizes each text to fixed ids and records the keywords of each call."""
+
+    pad_token_id = 0
+    eos_token_id = 1
+    unk_token_id = 3
+
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+
+    def __call__(self, texts, *, add_special_tokens=True, **kwargs):
+        self.calls.append({"add_special_tokens": add_special_tokens, **kwargs})
+        return {"input_ids": [[5, 6] for _ in texts]}
+
+    def convert_tokens_to_ids(self, token):
+        return 2
+
+
+@pytest.mark.parametrize("passed, expected", [(None, False), (False, False), (True, True)])
+def test_processor_accepts_add_special_tokens_from_the_caller(passed, expected):
+    processor = object.__new__(DeepseekV4VisionProcessor)
+    processor.tokenizer = _RecordingTokenizer()
+    processor.config = _vision_config()
+    kwargs = {} if passed is None else {"add_special_tokens": passed}
+
+    batch = processor(text="hello", **kwargs)
+
+    assert batch["input_ids"].tolist() == [[5, 6]]
+    assert processor.tokenizer.calls == [{"add_special_tokens": expected, "padding": False}]
 
 
 def test_state_dict_adapter_maps_native_vision_keys_bidirectionally():

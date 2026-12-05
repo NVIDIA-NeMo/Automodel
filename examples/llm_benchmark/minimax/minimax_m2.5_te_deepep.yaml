@@ -24,7 +24,6 @@ seed: 1234
 
 benchmark:
   warmup_steps: 10
-  peak_tflops: 989  # H100 peak TFLOPs
   nsys_start: -1
   nsys_end: -1
   nsys_ranks: []
@@ -111,5 +110,7 @@ optimizer:
   weight_decay: 0
 
 ci:
+  nemo_ci_schedule: skipped
+  cluster_tag: h100
   time: "00:30:00"
   nodes: 8

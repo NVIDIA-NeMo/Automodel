@@ -17,11 +17,8 @@
 The torch implementations below are kept as the numerical reference.  Optional
 TileLang-backed paths are sourced from:
 
-* Sinkhorn: imported from DeepSeek TileKernels
-  ``tile_kernels.modeling.mhc.ops.sinkhorn_normalize``.  No TileKernels source
-  is vendored in AutoModel.  Upstream source:
-  https://github.com/deepseek-ai/TileKernels/blob/36d9e45d38e204ebb87e6f6e833821eee0482fe5/tile_kernels/modeling/mhc/ops/sinkhorn.py
-  Upstream license: MIT, copyright 2026 DeepSeek.
+* Sinkhorn: ``nemo_automodel.components.models.common.sinkhorn`` (DeepSeek
+  TileKernels, not vendored).
 * Sparse attention and indexer: vendored/adapted Miles DeepSeek V4 ops in
   ``nemo_automodel.components.models.deepseek_v4.kernels``.  Upstream source:
   https://github.com/yueming-yuan/miles/tree/e561465d0b9bbf06188b7a5e2020dc7fd691f732/miles_plugins/models/deepseek_v4/ops
@@ -35,10 +32,16 @@ TileLang still import the model and use the existing torch path.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Literal
 
 import torch
 
+from nemo_automodel.components.models.common.sinkhorn import (
+    is_tile_kernels_sinkhorn_available,
+    sinkhorn_normalize_tile_kernels,
+    sinkhorn_normalize_torch,
+)
 from nemo_automodel.components.models.deepseek_v4.kernels._tilelang import HAS_TILELANG
 from nemo_automodel.shared.import_utils import safe_import_from
 
@@ -46,21 +49,6 @@ Dsv4SparseAttentionBackend = Literal["torch", "sparse_torch", "tilelang", "cudnn
 Dsv4IndexerBackend = Literal["torch", "tilelang", "auto"]
 Dsv4SinkhornBackend = Literal["torch", "tilelang", "auto"]
 
-_HAS_TILE_KERNELS_SINKHORN, _tile_kernels_sinkhorn = safe_import_from(
-    "tile_kernels.modeling.mhc.ops",
-    "sinkhorn_normalize",
-    msg="TileKernels sinkhorn is unavailable. Install tile_kernels and tilelang to use backend.attn='tilelang'.",
-)
-_HAS_TILE_KERNELS_SINKHORN_FWD, _tile_kernels_sinkhorn_fwd = safe_import_from(
-    "tile_kernels.mhc.sinkhorn_kernel",
-    "_mhc_sinkhorn_fwd",
-    msg="TileKernels low-level sinkhorn forward kernel is unavailable.",
-)
-_HAS_TILE_KERNELS_SINKHORN_BWD, _tile_kernels_sinkhorn_bwd = safe_import_from(
-    "tile_kernels.mhc.sinkhorn_kernel",
-    "_mhc_sinkhorn_bwd",
-    msg="TileKernels low-level sinkhorn backward kernel is unavailable.",
-)
 _HAS_MILES_SPARSE_ATTN, _miles_sparse_attn_tilelang = safe_import_from(
     "nemo_automodel.components.models.deepseek_v4.kernels.sparse_attention",
     "sparse_attn_tilelang",
@@ -92,7 +80,7 @@ _HAS_MILES_INDEXER_AUTOGRAD, _miles_v4_lighting_indexer = safe_import_from(
 def is_dsv4_kernel_available(name: Literal["sinkhorn", "sparse_attn", "indexer"]) -> bool:
     """Return whether the optional TileLang kernel package for ``name`` is importable."""
     if name == "sinkhorn":
-        return _HAS_TILE_KERNELS_SINKHORN and _HAS_TILE_KERNELS_SINKHORN_FWD and _HAS_TILE_KERNELS_SINKHORN_BWD
+        return is_tile_kernels_sinkhorn_available()
     if name == "sparse_attn":
         return HAS_TILELANG and _HAS_MILES_SPARSE_ATTN
     if name == "indexer":
@@ -128,61 +116,6 @@ def _should_use_tilelang(
     return backend == "tilelang" or (backend == "auto" and can_run)
 
 
-def sinkhorn_normalize_torch(x: torch.Tensor, repeat: int, eps: float) -> torch.Tensor:
-    """Torch reference for TileKernels MHC Sinkhorn normalization."""
-    x = x.softmax(dim=-1) + eps
-    x = x / (x.sum(dim=-2, keepdim=True) + eps)
-    for _ in range(repeat - 1):
-        x = x / (x.sum(dim=-1, keepdim=True) + eps)
-        x = x / (x.sum(dim=-2, keepdim=True) + eps)
-    return x
-
-
-class _Dsv4TileKernelsSinkhorn(torch.autograd.Function):
-    """TileKernels Sinkhorn wrapper that accepts non-contiguous backward gradients.
-
-    The upstream high-level wrapper launches the backward kernel with
-    ``grad_output`` as-is. DSV4 consumes HC combinations through transposed
-    matmul sites, so autograd can provide a transposed gradient layout. The
-    low-level TileKernels backward kernel requires contiguous row-major inputs.
-    """
-
-    @staticmethod
-    def forward(
-        ctx: torch.autograd.function.FunctionCtx,
-        x: torch.Tensor,
-        repeat: int,
-        eps: float,
-    ) -> torch.Tensor:
-        flat_x = x.contiguous().view(-1, *x.shape[-2:])
-        hidden_size = flat_x.shape[1]
-        flat_output = torch.empty_like(flat_x)
-        fwd_kernel = _tile_kernels_sinkhorn_fwd(hidden_size, 1, repeat, eps)
-        bwd_kernel = _tile_kernels_sinkhorn_bwd(hidden_size, 32, repeat, eps)
-        fwd_kernel(flat_x, flat_output)
-        ctx.save_for_backward(flat_x)
-        ctx.bwd_kernel = bwd_kernel
-        ctx.input_shape = x.shape
-        return flat_output.view_as(x)
-
-    @staticmethod
-    def backward(
-        ctx: torch.autograd.function.FunctionCtx,
-        grad_output: torch.Tensor,
-    ) -> tuple[torch.Tensor, None, None]:
-        (flat_x,) = ctx.saved_tensors
-        flat_grad_output = grad_output.contiguous().view_as(flat_x)
-        flat_grad_input = torch.empty_like(flat_x)
-        ctx.bwd_kernel(flat_grad_output, flat_x, flat_grad_input)
-        return flat_grad_input.view(ctx.input_shape), None, None
-
-
-def _tile_kernels_sinkhorn_contiguous_grad(x: torch.Tensor, repeat: int, eps: float) -> torch.Tensor:
-    if _HAS_TILE_KERNELS_SINKHORN_FWD and _HAS_TILE_KERNELS_SINKHORN_BWD:
-        return _Dsv4TileKernelsSinkhorn.apply(x, repeat, eps)
-    return _tile_kernels_sinkhorn(x.contiguous(), repeat=repeat, eps=eps)
-
-
 def dsv4_sinkhorn_normalize(
     x: torch.Tensor,
     *,
@@ -197,7 +130,7 @@ def dsv4_sinkhorn_normalize(
         kernel_name="sinkhorn",
         tensors=(x,),
     ):
-        return _tile_kernels_sinkhorn_contiguous_grad(x, repeat=repeat, eps=eps)
+        return sinkhorn_normalize_tile_kernels(x, repeat=repeat, eps=eps)
     return sinkhorn_normalize_torch(x, repeat=repeat, eps=eps)
 
 
@@ -323,12 +256,14 @@ def sparse_attention_torch(
     batch_idx = torch.arange(batch, device=q.device).view(batch, 1, 1)
     kv_gathered = kv_float[batch_idx, safe_idxs]
 
-    scores = torch.einsum("bshd,bskd->bshk", q_float, kv_gathered) * sm_scale
+    with torch.autocast(device_type=q.device.type, enabled=False):
+        scores = torch.einsum("bshd,bskd->bshk", q_float, kv_gathered) * sm_scale
     scores = scores.masked_fill(~valid.unsqueeze(2), float("-inf"))
     scores_max = scores.max(dim=-1).values.clamp(min=-1e30)
     exp_scores = torch.exp(scores - scores_max.unsqueeze(-1))
 
-    numerator = torch.einsum("bshk,bskd->bshd", exp_scores, kv_gathered)
+    with torch.autocast(device_type=q.device.type, enabled=False):
+        numerator = torch.einsum("bshk,bskd->bshd", exp_scores, kv_gathered)
     denominator = exp_scores.sum(dim=-1) + torch.exp(sinks.float().view(1, 1, heads) - scores_max)
     return (numerator / denominator.unsqueeze(-1)).to(q.dtype)
 
@@ -340,7 +275,18 @@ def dense_attention_topk_torch(
     topk_idxs: torch.Tensor,
     sm_scale: float,
 ) -> torch.Tensor:
-    """Dense torch oracle for the Miles top-k sparse-attention contract."""
+    """Compute a dense FP32 oracle for top-k sparse attention.
+
+    Args:
+        q: Query tensor of shape [batch, sequence, heads, head_dim].
+        kv: Shared key/value tensor of shape [batch, keys, head_dim].
+        sinks: Attention-sink logits of shape [heads].
+        topk_idxs: Integer tensor [batch, sequence, topk]; -1 masks an entry.
+        sm_scale: Attention scaling factor.
+
+    Returns:
+        Tensor [batch, sequence, heads, head_dim] in q's dtype.
+    """
     batch, seq_len, heads, _ = q.shape
     key_len = kv.shape[1]
     topk_len = topk_idxs.shape[-1]
@@ -351,25 +297,91 @@ def dense_attention_topk_torch(
     seq_idx = torch.arange(seq_len, device=q.device).view(1, seq_len, 1).expand(batch, seq_len, topk_len)
     attn_mask[batch_idx[valid], seq_idx[valid], safe_topk[valid].long()] = True
 
-    scores = torch.einsum("bshd,bkd->bshk", q.float(), kv.float()) * sm_scale
+    with torch.autocast(device_type=q.device.type, enabled=False):
+        scores = torch.einsum("bshd,bkd->bshk", q.float(), kv.float()) * sm_scale
     scores = scores.masked_fill(~attn_mask.unsqueeze(2), float("-inf"))
     scores_max = scores.max(dim=-1).values.clamp(min=-1e30)
     exp_scores = torch.exp(scores - scores_max.unsqueeze(-1))
-    numerator = torch.einsum("bshk,bkd->bshd", exp_scores, kv.float())
+    with torch.autocast(device_type=q.device.type, enabled=False):
+        numerator = torch.einsum("bshk,bkd->bshd", exp_scores, kv.float())
     denominator = exp_scores.sum(dim=-1) + torch.exp(sinks.float().view(1, 1, heads) - scores_max)
     return (numerator / denominator.unsqueeze(-1)).to(q.dtype)
+
+
+@dataclass(frozen=True)
+class SparseIndexPlan:
+    """Sparse-attention indices prepared once for every layer that consumes the same selection.
+
+    Attributes:
+        backend: The sparse backend the layout is prepared for (``"cudnn"`` or ``"tilelang"``).
+        indices: ``"cudnn"``: contiguous int32 ``[batch * sequence, 1, padded_width]`` with global flat K/V
+            coordinates (per-batch offsets applied), an ascending valid prefix and a ``-1`` suffix.
+            ``"tilelang"``: contiguous int32 ``[batch, sequence, slots]`` with ``-1`` masked, the kernel layout.
+        topk_length: ``"cudnn"`` only: contiguous int32 ``[batch * sequence]`` valid-prefix lengths.
+        valid_rows: ``"cudnn"`` with padded inputs only: int64 indices of the nonempty query rows, so the
+            backward skips its empty-row scan; ``None`` when every row is nonempty.
+        kv_sequence: Number of K/V positions per batch row the coordinates refer to.
+    """
+
+    backend: Dsv4SparseAttentionBackend
+    indices: torch.Tensor
+    topk_length: torch.Tensor | None
+    valid_rows: torch.Tensor | None
+    kv_sequence: int
+
+
+def _flatten_sparse_indices(topk_idxs: torch.Tensor, kv_sequence: int) -> torch.Tensor:
+    """Turn per-batch ``[batch, sequence, slots]`` indices into int64 ``[batch * sequence, slots]`` global coordinates."""
+    batch, sequence, _ = topk_idxs.shape
+    offsets = (torch.arange(batch, device=topk_idxs.device, dtype=torch.int64) * kv_sequence).view(batch, 1, 1)
+    flat_idx = torch.where(
+        topk_idxs >= 0, topk_idxs.to(torch.int64) + offsets, torch.full_like(topk_idxs, -1, dtype=torch.int64)
+    )
+    return flat_idx.reshape(batch * sequence, -1)
+
+
+def plan_dsv4_sparse_indices(
+    topk_idxs: torch.Tensor,
+    kv_sequence: int,
+    *,
+    backend: Dsv4SparseAttentionBackend,
+    all_rows_nonempty: bool = False,
+) -> SparseIndexPlan:
+    """Prepare the per-call index work of :func:`dsv4_sparse_attention` once for a shared selection.
+
+    Args:
+        topk_idxs: Sparse indices ``[batch, sequence, slots]`` with ``-1`` masked.
+        kv_sequence: Number of K/V positions per batch row.
+        backend: Sparse execution backend the plan is for.
+        all_rows_nonempty: Whether every query has at least one valid slot (``"cudnn"``: when false the plan
+            also carries the nonempty rows, one host synchronisation per plan instead of one per layer backward).
+
+    Returns:
+        The plan to pass as ``plan=`` to :func:`dsv4_sparse_attention` together with the same ``kv``.
+    """
+    if backend == "cudnn":
+        from nemo_automodel.components.models.common.cudnn_sparse_attention import plan_sparse_indices
+
+        batch = topk_idxs.shape[0]
+        indices, topk_length = plan_sparse_indices(_flatten_sparse_indices(topk_idxs, kv_sequence), batch * kv_sequence)
+        valid_rows = None if all_rows_nonempty else torch.nonzero(topk_length > 0, as_tuple=False).flatten()
+        return SparseIndexPlan("cudnn", indices.unsqueeze(1), topk_length, valid_rows, kv_sequence)
+    return SparseIndexPlan(backend, topk_idxs.to(torch.int32).contiguous(), None, None, kv_sequence)
 
 
 def dsv4_sparse_attention(
     q: torch.Tensor,
     kv: torch.Tensor,
     sinks: torch.Tensor,
-    topk_idxs: torch.Tensor,
+    topk_idxs: torch.Tensor | None,
     sm_scale: float,
     *,
     backend: Dsv4SparseAttentionBackend,
     reference_rounding: bool = False,
+    backward_impl: str = "atomic",
+    backward_workspace_bytes: int = 2 * 1024**3,
     all_rows_nonempty: bool = False,
+    plan: SparseIndexPlan | None = None,
 ) -> torch.Tensor:
     """Run sparse attention with an optional original-inference rounding mode.
 
@@ -377,19 +389,38 @@ def dsv4_sparse_attention(
         q: BF16 queries [batch, sequence, heads, head_dim].
         kv: Shared keys/values [batch, kv_sequence, head_dim].
         sinks: FP32 denominator biases [heads].
-        topk_idxs: Sparse indices [batch, sequence, slots], with -1 masked.
+        topk_idxs: Sparse indices [batch, sequence, slots], with -1 masked; ``None`` only together
+            with ``plan``, which then carries the prepared indices.
         sm_scale: Query/key score multiplier.
         backend: Sparse execution backend.
+        backward_impl: Atomic or fixed-order deterministic backward (TileLang only).
+        backward_workspace_bytes: Partial-KV workspace cap; auxiliary buffers are extra.
         reference_rounding: Scale logits before max reduction and use the
             original inference exponent arithmetic. Requires TileLang.
+        all_rows_nonempty: Whether every query has at least one valid slot (``"cudnn"``).
+        plan: Optional :class:`SparseIndexPlan` from :func:`plan_dsv4_sparse_indices` for this ``backend``
+            and ``kv``; it replaces the per-call index preparation of ``topk_idxs``.
 
     Returns:
         Attention output [batch, sequence, heads, head_dim], with q's dtype.
     """
+    if backward_impl not in ("atomic", "deterministic") or backward_workspace_bytes <= 0:
+        raise ValueError("invalid sparse attention backward implementation or workspace")
+    if backward_impl == "deterministic" and backend != "tilelang":
+        raise ValueError("deterministic sparse attention backward requires TileLang")
+    if topk_idxs is None and plan is None:
+        raise ValueError("dsv4_sparse_attention needs topk_idxs or a prepared plan")
+    if plan is not None and (plan.backend != backend or plan.kv_sequence != kv.shape[1]):
+        raise ValueError(
+            f"The sparse-index plan was built for backend={plan.backend!r} and kv_sequence={plan.kv_sequence}, "
+            f"got backend={backend!r} and kv_sequence={kv.shape[1]}"
+        )
     if backend == "cudnn":
         # cuDNN Frontend DSA kernels (FlashMLA forward when installed): one flat token axis, global K/V coordinates.
         # The kernels have their own rounding, so ``reference_rounding`` does not apply here.
-        return _dsv4_sparse_attention_cudnn(q, kv, sinks, topk_idxs, sm_scale, all_rows_nonempty=all_rows_nonempty)
+        return _dsv4_sparse_attention_cudnn(
+            q, kv, sinks, topk_idxs, sm_scale, all_rows_nonempty=all_rows_nonempty, plan=plan
+        )
     use_tilelang = _should_use_tilelang(
         backend,
         available=_HAS_MILES_SPARSE_ATTN,
@@ -401,7 +432,7 @@ def dsv4_sparse_attention(
         q = q.contiguous()
         kv = kv.contiguous()
         sinks = sinks.float().contiguous()
-        topk_idxs = topk_idxs.to(torch.int32).contiguous()
+        topk_idxs = plan.indices if plan is not None else topk_idxs.to(torch.int32).contiguous()
         original_heads = q.shape[2]
         if original_heads < 16:
             head_pad = 16 - original_heads
@@ -419,16 +450,35 @@ def dsv4_sparse_attention(
         if q.shape[2] > max_heads_per_kernel:
             if not _HAS_MILES_SPARSE_ATTN_CHUNKED:
                 raise RuntimeError("Chunked Miles DeepSeek V4 sparse attention is unavailable")
-            kwargs = {"reference_rounding": True} if reference_rounding else {}
             output = _miles_sparse_attn_tilelang_head_chunked(
-                q, kv, sinks, topk_idxs, max_heads_per_kernel, sm_scale, **kwargs
+                q,
+                kv,
+                sinks,
+                topk_idxs,
+                max_heads_per_kernel,
+                sm_scale,
+                reference_rounding=reference_rounding,
+                backward_impl=backward_impl,
+                backward_workspace_bytes=backward_workspace_bytes,
             )
         else:
-            kwargs = {"reference_rounding": True} if reference_rounding else {}
-            output = _miles_sparse_attn_tilelang(q, kv, sinks, topk_idxs, sm_scale, **kwargs)
+            output = _miles_sparse_attn_tilelang(
+                q,
+                kv,
+                sinks,
+                topk_idxs,
+                sm_scale,
+                reference_rounding=reference_rounding,
+                backward_impl=backward_impl,
+                backward_workspace_bytes=backward_workspace_bytes,
+            )
         return output[:, :, :original_heads, :]
+    if backward_impl == "deterministic":
+        raise ValueError("deterministic sparse attention backward requires CUDA BF16 TileLang execution")
     if reference_rounding:
         raise ValueError("Original-inference sparse attention rounding requires the TileLang backend")
+    if plan is not None:
+        topk_idxs = plan.indices
     return sparse_attention_torch(q, kv, sinks, topk_idxs.long(), sm_scale)
 
 
@@ -436,9 +486,10 @@ def _dsv4_sparse_attention_cudnn(
     q: torch.Tensor,
     kv: torch.Tensor,
     sinks: torch.Tensor,
-    topk_idxs: torch.Tensor,
+    topk_idxs: torch.Tensor | None,
     sm_scale: float,
     all_rows_nonempty: bool = False,
+    plan: SparseIndexPlan | None = None,
 ) -> torch.Tensor:
     """Run the shared cuDNN sparse attention on batched DSV4 tensors.
 
@@ -446,8 +497,10 @@ def _dsv4_sparse_attention_cudnn(
         q: BF16 queries ``[batch, sequence, heads, head_dim]``.
         kv: BF16 shared keys/values ``[batch, kv_sequence, head_dim]``.
         sinks: FP32 per-head sink logits ``[heads]``.
-        topk_idxs: Per-batch sparse indices ``[batch, sequence, slots]`` with ``-1`` masked.
+        topk_idxs: Per-batch sparse indices ``[batch, sequence, slots]`` with ``-1`` masked; ``None`` with ``plan``.
         sm_scale: Softmax scale.
+        all_rows_nonempty: Whether every query has at least one valid slot.
+        plan: Optional prepared ``"cudnn"`` plan for this ``kv``, replacing ``topk_idxs``.
 
     Returns:
         BF16 output ``[batch, sequence, heads, head_dim]``.
@@ -465,17 +518,20 @@ def _dsv4_sparse_attention_cudnn(
         raise RuntimeError("dsv4 cuDNN sparse attention requires bfloat16 q and kv.")
     batch, sequence, heads, head_dim = q.shape
     kv_sequence = kv.shape[1]
-    offsets = (torch.arange(batch, device=topk_idxs.device, dtype=torch.int64) * kv_sequence).view(batch, 1, 1)
-    flat_idx = torch.where(
-        topk_idxs >= 0, topk_idxs.to(torch.int64) + offsets, torch.full_like(topk_idxs, -1, dtype=torch.int64)
-    )
-    flat_idx = flat_idx.reshape(batch * sequence, 1, -1).to(torch.int32).contiguous()
+    if plan is None:
+        flat_idx = _flatten_sparse_indices(topk_idxs, kv_sequence).unsqueeze(1).to(torch.int32).contiguous()
+        topk_length = valid_rows = None
+    else:
+        flat_idx, topk_length = plan.indices, plan.topk_length
+        valid_rows = None if all_rows_nonempty else plan.valid_rows
     output = cudnn_sparse_attention(
         q.reshape(batch * sequence, heads, head_dim).contiguous(),
         kv.reshape(batch * kv_sequence, 1, head_dim).contiguous(),
         flat_idx,
         softmax_scale=sm_scale,
+        topk_length=topk_length,
         all_rows_nonempty=all_rows_nonempty,
+        valid_row_indices=valid_rows,
         attn_sink=sinks.to(torch.float32).contiguous(),
     )
     return output.reshape(batch, sequence, heads, -1)
@@ -487,8 +543,19 @@ def indexer_scores_torch(
     weights: torch.Tensor,
     softmax_scale: float,
 ) -> torch.Tensor:
-    """Torch reference for the Miles DSV4 C4 indexer score kernel."""
-    scores = torch.matmul(q.float(), pooled_kv.transpose(-1, -2).float().unsqueeze(1))
+    """Compute FP32 indexer scores for compressed key selection.
+
+    Args:
+        q: Query tensor of shape [batch, sequence, heads, head_dim].
+        pooled_kv: Compressed keys of shape [batch, compressed, head_dim].
+        weights: Head weights of shape [batch, sequence, heads].
+        softmax_scale: Query/key scaling factor.
+
+    Returns:
+        FP32 scores of shape [batch, sequence, compressed].
+    """
+    with torch.autocast(device_type=q.device.type, enabled=False):
+        scores = torch.matmul(q.float(), pooled_kv.transpose(-1, -2).float().unsqueeze(1))
     scores = torch.relu(scores) * softmax_scale
     return (scores * weights.float().unsqueeze(-1)).sum(dim=2)
 

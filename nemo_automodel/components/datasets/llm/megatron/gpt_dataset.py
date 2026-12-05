@@ -30,6 +30,7 @@ from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
 from nemo_automodel.components.datasets.llm.formatting_utils import _get_right_trailing_pad_mask
 from nemo_automodel.components.datasets.llm.megatron.indexed_dataset import IndexedDataset, ObjectStorageConfig
+from nemo_automodel.components.datasets.mockable import MockableDataset
 
 # taken and modified from https://github.com/NVIDIA/Megatron-LM/blob/5e798111e60f45e82c336ef7b89d8d793c93208f/megatron/core/datasets/gpt_dataset.py
 logger = logging.getLogger(__name__)
@@ -243,8 +244,10 @@ def convert_split_vector_to_split_matrix(
     return matrix
 
 
-class GPTDataset(torch.utils.data.Dataset):
+class GPTDataset(MockableDataset[dict[str, torch.Tensor]]):
     """The base GPT dataset
+
+    Built with :meth:`mocked`, it reads no documents and serves :meth:`mock_getitem` samples (see MockableDataset).
 
     Args:
         indexed_dataset (IndexedDataset): The IndexedDataset around which to build the GPTDataset
@@ -379,6 +382,8 @@ class GPTDataset(torch.utils.data.Dataset):
         Returns:
             int: The effective length of the dataset, capped by num_samples when provided
         """
+        if self.is_mock:
+            return len(self.mock_samples)
         total = self.sample_index.shape[0] - 1
         if self.num_samples is None:
             return total
@@ -393,6 +398,8 @@ class GPTDataset(torch.utils.data.Dataset):
         Returns:
             dict[str, torch.Tensor]: The sample information wrapped in a dictionary
         """
+        if self.is_mock:
+            return self.mock_getitem(idx)
         if idx is None:
             # Batch padding sequence so the index does not matter
             text, _ = self._query_document_sample_shuffle_indices(0)
@@ -454,6 +461,21 @@ class GPTDataset(torch.utils.data.Dataset):
                 "loss_mask": loss_mask,
                 # "position_ids": position_ids,
             }
+
+    def mock_getitem(self, idx: int | None) -> dict[str, torch.Tensor]:
+        """Return mock sample ``idx``: the fields of a sample without attention mask, of mock token ids
+
+        Args:
+            idx (Optional[int]): The index into the dataset, or None for a batch padding sequence
+
+        Returns:
+            dict[str, torch.Tensor]: The sample information wrapped in a dictionary
+        """
+        # A writable copy of the mock token ids, sequence_length + 1 of them.
+        text = torch.from_numpy(self.mock_samples[0 if idx is None else idx].copy())
+        # Batch padding sequence so we mask the loss
+        loss_mask = torch.full((len(text) - 1,), 0.0 if idx is None else 1.0)
+        return {"input_ids": text[:-1], "labels": text[1:], "loss_mask": loss_mask}
 
     def _query_document_sample_shuffle_indices(self, idx: int) -> Tuple[numpy.ndarray, numpy.ndarray]:
         """Get the text (token ids) and document ids for a given index

@@ -45,6 +45,7 @@ model:
     rms_norm: torch_fp32
     experts: torch_mm
     dispatcher: hybridep
+    compile_router_weight: true
     gate_precision: float32
     enable_hf_state_dict_adapter: true
     enable_fsdp_optimizations: true
@@ -136,6 +137,7 @@ optimizer:
 #   dir: <your_wandb_save_dir>
 
 ci:
+  nemo_ci_schedule: release
   recipe_owner: HuiyingLi
   nodes: 2
   cluster_tag: gb200

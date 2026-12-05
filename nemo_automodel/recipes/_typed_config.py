@@ -21,7 +21,7 @@ recipe body only ever sees typed component configs and calls
 
 Known sections are exposed as cached, typed attributes that own a ``build()`` or
 ``apply()``: ``wandb``/``trackio``/``mlflow``/``step_scheduler``/``lr_scheduler``/``prewarm``/
-``embedding_row_repair``/``mfu``/``domain_mixture`` map to component config
+``embedding_row_repair``/``domain_mixture``/``benchmark_summary`` map to component config
 dataclasses; the ``optimizer`` and ``loss_fn`` blocks resolve to a component
 :class:`~nemo_automodel.components.optim.optimizer.OptimizerConfig` /
 :class:`~nemo_automodel.components.loss.loss.LossConfig` via
@@ -42,25 +42,27 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import Callable, Mapping
-from dataclasses import fields, is_dataclass
+from dataclasses import dataclass, fields, is_dataclass, replace
 from functools import cached_property
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeAlias, TypedDict, TypeVar, cast
+
+import torch
 
 from nemo_automodel.components.loggers.loggers import CometConfig, MLflowConfig, TrackioConfig, WandbConfig
 from nemo_automodel.components.optim.optimizer import LRSchedulerConfig
 from nemo_automodel.components.training.step_scheduler import StepSchedulerConfig
 
 if TYPE_CHECKING:
-    from nemo_automodel._transformers.mfu import MFUConfig
     from nemo_automodel.components.checkpoint.config import CheckpointingConfig
     from nemo_automodel.components.config.loader import ConfigNode
     from nemo_automodel.components.datasets.diffusion.loader import DiffusionDataloaderConfig
-    from nemo_automodel.components.datasets.loader import DataloaderConfig
+    from nemo_automodel.components.datasets.loader import DataloaderConfig, DatasetConfig
     from nemo_automodel.components.datasets.multimodal.loader import BagelDataloaderConfig
     from nemo_automodel.components.datasets.vlm.loader import VlmDataloaderConfig, VlmProcessorConfig
     from nemo_automodel.components.loss.loss import LossConfig
     from nemo_automodel.components.loss.mtp import MTPLossConfig
     from nemo_automodel.components.optim.optimizer import OptimizerConfig
+    from nemo_automodel.components.training.benchmark_summary import BenchmarkSummaryConfig
     from nemo_automodel.components.training.domain_mixture import DomainMixtureConfig
     from nemo_automodel.components.training.embedding_row_repair import EmbeddingRowRepairConfig
     from nemo_automodel.components.training.prewarm import PrewarmConfig
@@ -69,6 +71,29 @@ if TYPE_CHECKING:
 # Keys present in the YAML ``step_scheduler:`` block that are runtime args passed
 # to ``StepSchedulerConfig.build(...)`` separately (not config fields).
 _STEP_SCHEDULER_RUNTIME_KEYS = ("local_batch_size", "dp_size", "dataloader")
+_LoaderConfig = TypeVar("_LoaderConfig")
+
+
+def _loader_config_class(
+    target: str | type[_LoaderConfig] | None, base: type[_LoaderConfig], *, dataset_config: DatasetConfig
+) -> type[_LoaderConfig]:
+    """Resolve an explicit loader target or its dataset-owned default."""
+    from nemo_automodel.components.config.loader import ConfigNode
+    from nemo_automodel.components.datasets.loader import StreamDatasetConfig
+
+    if target is None:
+        if not isinstance(dataset_config, StreamDatasetConfig):
+            return base
+        target = dataset_config.dataloader_config_type
+        if target is None:
+            return base
+
+    # ConfigNode restores dotted targets serialized by to_dict() using the same
+    # resolution rules as the recipe's other _target_ sections.
+    resolved = ConfigNode({"_target_": target})._target_
+    if not isinstance(resolved, type) or not issubclass(resolved, base):
+        raise ValueError(f"Unsupported dataloader _target_ {target!r}; expected a {base.__name__} subclass")
+    return resolved
 
 
 def _section_kwargs(node: Any) -> dict[str, Any]:
@@ -130,11 +155,210 @@ def _model_name_from_cfg(cfg_model: Any) -> str | None:
     return None
 
 
+class SwanLabOptions(TypedDict, total=False):
+    """The ``wandb.swanlab:`` sub-block (see ``SwanLabConfig``)."""
+
+    mode: str
+    workspace: str
+    log_dir: str
+    upload_to_wandb: bool
+
+
+class WandbInitKwargs(TypedDict, total=False):
+    """Keyword set of ``wandb.init`` that a ``wandb:`` block can carry.
+
+    A TypedDict does not reject other keys at run time: every key of the block except ``enable`` is
+    forwarded to ``wandb.init`` as written.
+    """
+
+    project: str
+    entity: str
+    name: str
+    group: str
+    job_type: str
+    tags: list[str]
+    notes: str
+    mode: str
+    dir: str
+    id: str
+    resume: str | bool
+    swanlab: SwanLabOptions
+
+
+@dataclass(frozen=True)
+class DraftWandbSettings:
+    """Typed ``wandb:`` block of the speculative-decoding recipes.
+
+    Attributes:
+        init_kwargs: Keywords for ``wandb.init`` (the block without ``enable``).
+        run_config: The full resolved config recorded as the run's ``config``.
+    """
+
+    init_kwargs: WandbInitKwargs
+    run_config: dict[str, Any]
+
+    @classmethod
+    def from_config(cls, raw: "ConfigNode") -> "DraftWandbSettings | None":
+        """Parse the top-level ``wandb:`` block of ``raw``; ``None`` when it is absent or ``enable: false``.
+
+        ``enable`` is the examples' opt-in flag, not a ``wandb.init`` keyword, so it is dropped.
+        """
+        node = raw.get("wandb", None)
+        if node is None:
+            return None
+        kwargs = _as_dict(node)
+        if kwargs.pop("enable", True) is False:
+            return None
+        return cls(init_kwargs=cast(WandbInitKwargs, kwargs), run_config=raw.to_dict())
+
+
+@dataclass(frozen=True)
+class DraftCheckpointDefaults:
+    """Runtime values the draft recipes derive for the checkpointer; the YAML ``checkpoint:`` block overrides them.
+
+    Attributes:
+        checkpoint_dir: Directory the checkpoints go to.
+        model_repo_id: Repo id or path of the target the draft belongs to.
+        model_cache_dir: Hugging Face hub cache directory.
+        save_consolidated: Whether to export a consolidated HF checkpoint (``False`` for LoRA drafts).
+        is_peft: Whether the draft is trained with LoRA.
+        model_state_dict_keys: State-dict keys of the draft, used to diff the consolidated export.
+    """
+
+    checkpoint_dir: str
+    model_repo_id: str
+    model_cache_dir: str
+    save_consolidated: bool
+    is_peft: bool
+    model_state_dict_keys: list[str]
+
+    def resolve(self, node: "ConfigNode | None") -> "CheckpointingConfig":
+        """Build the :class:`CheckpointingConfig`: these defaults, then the user's block over them.
+
+        ``restore_from`` is read separately at load time, so it is not a config field. A key that
+        ``CheckpointingConfig`` does not have raises ``TypeError``. A ``model_state_dict_keys: null`` in
+        the block falls back to the draft's keys.
+        """
+        from nemo_automodel.components.checkpoint.config import CheckpointingConfig
+
+        kwargs = {
+            "enabled": True,
+            "checkpoint_dir": self.checkpoint_dir,
+            "model_save_format": "safetensors",
+            "model_repo_id": self.model_repo_id,
+            "model_cache_dir": self.model_cache_dir,
+            "save_consolidated": self.save_consolidated,
+            "is_peft": self.is_peft,
+            "model_state_dict_keys": self.model_state_dict_keys,
+        }
+        if node is not None:
+            user = _as_dict(node)
+            user.pop("restore_from", None)
+            kwargs.update(user)
+        if kwargs["model_state_dict_keys"] is None:
+            kwargs["model_state_dict_keys"] = self.model_state_dict_keys
+        return CheckpointingConfig(**kwargs)
+
+
+OptimizerOption: TypeAlias = (
+    float | int | bool | str | torch.dtype | list[float] | tuple[float, ...] | list[dict[str, str | float]] | None
+)
+
+# Optimizer options YAML writes as dtype names (``torch.float32``); the factory route needs real dtypes.
+_OPTIMIZER_DTYPE_KEYS = ("master_weight_dtype", "exp_avg_dtype", "exp_avg_sq_dtype")
+
+
+@dataclass(frozen=True)
+class DraftOptimizerSettings:
+    """Typed ``optimizer:`` block of the speculative-decoding recipes.
+
+    The draft recipes keep the LR-schedule keys in the same block as the optimizer, so the block is split
+    here: ``optimizer`` owns construction, and the schedule values go to the recipe's warmup + cosine
+    schedule.
+
+    Attributes:
+        optimizer: The constructed optimizer config; build it with ``.build(model, device_mesh=...)``.
+        peak_lr: The block's ``lr``, the peak of the schedule.
+        warmup_ratio: Fraction of the optimizer steps used for LR warmup.
+        min_lr_ratio: Final LR as a fraction of ``peak_lr``.
+    """
+
+    optimizer: "OptimizerConfig"
+    peak_lr: float
+    warmup_ratio: float
+    min_lr_ratio: float
+
+    @classmethod
+    def from_config(cls, node: "ConfigNode") -> "DraftOptimizerSettings":
+        """Parse an ``optimizer:`` block without modifying it.
+
+        The target and its options are resolved here: an ``OptimizerConfig`` subclass or a Dion class
+        is constructed from the options, and any other optimizer callable (``torch.optim.*``,
+        Transformer Engine ``FusedAdam``) becomes an ``OptimizerFromFactoryConfig`` that holds the
+        class itself and its options, with dtype names already turned into dtypes.
+
+        Without a ``_target_`` the optimizer is ``torch.optim.AdamW`` with ``betas=(0.9, 0.95)`` and
+        ``weight_decay=0.0`` unless the block sets them; with one, no AdamW defaults are added.
+
+        ``param_group_overrides`` is a no-op when empty. The draft recipes schedule with a warmup + cosine
+        ``LambdaLR``, which does not apply ``lr_mult`` / ``wd_mult``; only the Dion-family configs bake the
+        multipliers into the group's LR and weight decay, so a non-empty list with any other optimizer
+        raises ``ValueError``.
+        """
+        from nemo_automodel.components.optim.optimizer import (
+            Dion2Config,
+            DionConfig,
+            MuonConfig,
+            MuownConfig,
+            NorMuonConfig,
+            OptimizerConfig,
+            OptimizerFromFactoryConfig,
+            dion_config_class,
+        )
+        from nemo_automodel.shared.utils import dtype_from_str
+
+        options = _as_dict(node)
+        target = options.pop("_target_", None)
+        warmup_ratio = float(options.pop("warmup_ratio", 0.05))
+        min_lr_ratio = float(options.pop("min_lr_ratio", 0.1))
+        options["lr"] = float(options["lr"])
+        overrides = options.get("param_group_overrides")
+        if not overrides:
+            options.pop("param_group_overrides", None)
+        if target is None:
+            target = torch.optim.AdamW
+            options.setdefault("betas", (0.9, 0.95))
+            options.setdefault("weight_decay", 0.0)
+
+        if isinstance(target, type) and issubclass(target, OptimizerConfig):
+            optimizer = target(**options)
+        elif (dion_config := dion_config_class(target)) is not None:
+            optimizer = dion_config(**options)
+        else:
+            for key in _OPTIMIZER_DTYPE_KEYS:
+                if isinstance(options.get(key), str):
+                    options[key] = dtype_from_str(options[key])
+            optimizer = OptimizerFromFactoryConfig(factory=target, kwargs=options)
+
+        if overrides and not isinstance(optimizer, (DionConfig, Dion2Config, MuonConfig, MuownConfig, NorMuonConfig)):
+            raise ValueError(
+                "optimizer.param_group_overrides is not supported by the speculative-decoding recipes with this "
+                "optimizer: their warmup + cosine LambdaLR does not apply lr_mult / wd_mult (only the Dion-family "
+                "optimizers bake the multipliers into the group's LR and weight decay)."
+            )
+        return cls(
+            optimizer=optimizer,
+            peak_lr=options["lr"],
+            warmup_ratio=warmup_ratio,
+            min_lr_ratio=min_lr_ratio,
+        )
+
+
 class RecipeConfig:
     """Typed view over the YAML config consumed by recipes.
 
     ``wandb``, ``trackio``, ``mlflow``, ``step_scheduler``, ``lr_scheduler``, ``optimizer``,
-    ``loss_fn``, ``domain_mixture`` and ``checkpoint`` are exposed as typed objects (``optimizer`` is an
+    ``loss_fn``, ``domain_mixture``, ``benchmark_summary`` and ``checkpoint`` are exposed as typed objects (``optimizer`` is an
     :class:`~nemo_automodel.components.optim.optimizer.OptimizerConfig`,
     ``checkpoint`` a
     :class:`~nemo_automodel.components.checkpoint.config.CheckpointingConfig`);
@@ -143,6 +367,12 @@ class RecipeConfig:
 
     def __init__(self, raw: "ConfigNode"):
         self._raw = raw
+        if "mfu" in raw:
+            warnings.warn(
+                "The YAML mfu section is deprecated and ignored. MFU uses the detected device and training precision.",
+                FutureWarning,
+                stacklevel=2,
+            )
 
     @cached_property
     def freeze_config(self) -> FreezeConfig | None:
@@ -185,15 +415,25 @@ class RecipeConfig:
         node = self._raw.get("lr_scheduler", None)
         return LRSchedulerConfig(**_section_kwargs(node)) if node else None
 
-    @cached_property
-    def optimizer(self) -> "OptimizerConfig" | None:
+    def _optimizer_config(self, section: str) -> "OptimizerConfig" | None:
+        """Resolve one optimizer section through the shared typed boundary."""
         from nemo_automodel.components.optim.optimizer import build_optimizer_config
 
-        node = self._raw.get("optimizer", None)
+        node = self._raw.get(section, None)
         if node is None:
             return None
         factory, kwargs = _callable_and_kwargs(node)
         return build_optimizer_config(factory, kwargs)
+
+    @cached_property
+    def optimizer(self) -> "OptimizerConfig" | None:
+        """Return the primary model's configured optimizer policy."""
+        return self._optimizer_config("optimizer")
+
+    @cached_property
+    def head_optimizer(self) -> "OptimizerConfig" | None:
+        """Return the separately configured replicated decision-head optimizer."""
+        return self._optimizer_config("head_optimizer")
 
     @cached_property
     def dataloader(self) -> "DataloaderConfig" | None:
@@ -241,27 +481,41 @@ class RecipeConfig:
             DataloaderConfig,
             DatasetBuildSchedule,
             ScheduledDatasetConfig,
+            StreamDatasetConfig,
             make_collate_fn,
             make_dataset_config,
         )
+        from nemo_automodel.components.datasets.mockable import MockableDatasetConfig
 
         target, dataset_kwargs = _callable_and_kwargs(dataset_node)
         dataset_kwargs.pop("tokenizer", None)
         dataset_config = make_dataset_config(target, dataset_kwargs)
-
+        # Domain mixtures need real dataset IDs; other benchmark datasets mock unless explicitly configured.
+        if (
+            self._is_benchmark_run
+            and self._raw.get("domain_mixture", None) is None
+            and "mock" not in dataset_kwargs
+            and isinstance(dataset_config, MockableDatasetConfig)
+        ):
+            dataset_config = replace(dataset_config, mock=True)
         loader_kwargs = _as_dict(dataloader_node)
         loader_target = loader_kwargs.pop("_target_", None)
         supported_loader_targets = {
-            None,
             "torch.utils.data.DataLoader",
             "torchdata.stateful_dataloader.StatefulDataLoader",
             DataLoader,
             StatefulDataLoader,
         }
-        if loader_target not in supported_loader_targets:
-            raise ValueError(
-                f"Unsupported dataloader _target_ {loader_target!r}; typed recipes use ParallelAwareDataloader"
-            )
+        config_class = (
+            DataloaderConfig
+            if loader_target in supported_loader_targets
+            else _loader_config_class(loader_target, DataloaderConfig, dataset_config=dataset_config)
+        )
+        dataset_config = config_class.adapt_dataset_config(dataset_config)
+        # Validate the adapted config too: selecting a stream backend cannot
+        # silently replace native packing, even when it was explicitly disabled.
+        if isinstance(dataset_config, StreamDatasetConfig) and self._raw.get("packed_sequence", None) is not None:
+            raise ValueError("Stream datasets own packing; remove native packed_sequence configuration")
         collate = make_collate_fn(*_target_kwargs(loader_kwargs.pop("collate_fn", None)))
 
         schedule = DatasetBuildSchedule(
@@ -300,7 +554,7 @@ class RecipeConfig:
         if unknown:
             raise TypeError(f"Unexpected dataloader config field(s): {', '.join(unknown)}")
 
-        return DataloaderConfig(
+        return config_class(
             dataset_config=dataset_config,
             packing=self._packing_config(),
             batch_sampler_config=batch_sampler_config,
@@ -642,9 +896,14 @@ class RecipeConfig:
         # output / get_mtp_loss_scaling_factor; ignore_index comes from the loss)
         # and are not exposed via YAML. This typed accessor lets recipes build MTP through
         # the typed-config boundary like the other sections.
+        # distillation_mode is the one experimental exception: an opt-in YAML
+        # `mtp:` block lets a test config select the soft-distillation prototype
+        # without touching the model-driven fields.
         from nemo_automodel.components.loss.mtp import MTPLossConfig
 
-        return MTPLossConfig()
+        node = self._raw.get("mtp", None)
+        distillation_mode = _section_kwargs(node).get("distillation_mode", "hard") if node is not None else "hard"
+        return MTPLossConfig(distillation_mode=distillation_mode)
 
     @cached_property
     def prewarm(self) -> "PrewarmConfig | None":
@@ -652,13 +911,6 @@ class RecipeConfig:
 
         node = self._raw.get("prewarm", None)
         return PrewarmConfig(**_section_kwargs(node)) if node else None
-
-    @cached_property
-    def mfu(self) -> "MFUConfig":
-        from nemo_automodel._transformers.mfu import MFUConfig
-
-        node = self._raw.get("mfu", None)
-        return MFUConfig(**_section_kwargs(node)) if node else MFUConfig()
 
     @cached_property
     def embedding_row_repair(self) -> "EmbeddingRowRepairConfig | None":
@@ -699,6 +951,30 @@ class RecipeConfig:
             "is_peft": bool(self._raw.get("peft", None)),
         }
         return CheckpointingConfig(**kwargs)
+
+    @property
+    def _is_benchmark_run(self) -> bool:
+        """Whether ``benchmark: true`` (or ``--benchmark``) runs the recipe as its performance benchmark."""
+        return self._raw.get("benchmark") is True
+
+    @cached_property
+    def benchmark_summary(self) -> "BenchmarkSummaryConfig | None":
+        """The end-of-run summary of a benchmark run, or None for an ordinary run.
+
+        The config parser leaves ``benchmark: true`` in the config of a benchmark run (``--benchmark`` sets the same
+        key); a mapping under ``benchmark`` is the deprecated benchmarking recipe's own section. The window and the
+        JSON path come from ``ci.perf_testing``, and the batch sizes that the summary reports from ``step_scheduler``.
+        """
+        from nemo_automodel.components.training.benchmark_summary import BenchmarkSummaryConfig
+
+        if not self._is_benchmark_run:
+            return None
+        perf_testing = _as_dict(self._raw.get("ci.perf_testing"))
+        return BenchmarkSummaryConfig(
+            **{key: value for key, value in perf_testing.items() if key in ("warmup_steps", "json_output_path")},
+            global_batch_size=self._raw.get("step_scheduler.global_batch_size"),
+            local_batch_size=self._raw.get("step_scheduler.local_batch_size"),
+        )
 
     # everything else delegates to the raw ConfigNode
     def __getattr__(self, name: str) -> Any:

@@ -35,6 +35,8 @@ from transformers.utils import logging
 from nemo_automodel.components.models.pixtral.compat import apply_pixtral_forward_backport
 
 if TYPE_CHECKING:
+    from transformers import PreTrainedTokenizerBase, ProcessorMixin
+
     from .reranker_export import Mistral3RerankerMetadataExporter
 
 
@@ -45,6 +47,11 @@ class Ministral3BidirectionalConfig(Ministral3Config):
     """Configuration for Ministral3BidirectionalModel with pooling and temperature settings."""
 
     model_type = "ministral3_bidirec"
+
+    # Declared as dataclass fields so Transformers 5.22 keeps these model-owned
+    # values out of the generation-parameter rejection during save_pretrained.
+    pooling: str = "avg"
+    temperature: float = 1.0
 
     def __init__(
         self,
@@ -179,6 +186,11 @@ class Mistral3BidirectionalConfig(Mistral3Config):
     """Configuration for Mistral3BidirectionalModel with pooling and temperature settings."""
 
     model_type = "mistral3_bidirec"
+
+    # Declared as dataclass fields so Transformers 5.22 keeps these model-owned
+    # values out of the generation-parameter rejection during save_pretrained.
+    pooling: str = "avg"
+    temperature: float = 1.0
 
     @property
     def pooling(self) -> str:
@@ -602,7 +614,7 @@ class Mistral3VLBidirectionalForSequenceClassification(Mistral3PreTrainedModel):
         self.state_dict_adapter = Mistral3RerankerStateDictAdapter()
 
     def _get_consolidated_hf_metadata_exporter(
-        self, *, tokenizer: object, original_model_path: str | None
+        self, *, tokenizer: "PreTrainedTokenizerBase | ProcessorMixin | None", original_model_path: str | None
     ) -> "Mistral3RerankerMetadataExporter":
         """Select the portable reranker export for direct and distributed checkpoint saves."""
         from .reranker_export import Mistral3RerankerMetadataExporter

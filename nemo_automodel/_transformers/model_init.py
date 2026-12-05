@@ -30,13 +30,9 @@ from contextlib import contextmanager
 from typing import Any
 
 import torch
-from huggingface_hub import snapshot_download
+from huggingface_hub import is_offline_mode, snapshot_download
+from huggingface_hub.errors import IncompleteSnapshotError
 from transformers import PretrainedConfig
-
-try:
-    from huggingface_hub.errors import StrictDataclassClassValidationError
-except ImportError:
-    StrictDataclassClassValidationError = ValueError
 from transformers.modeling_utils import PreTrainedModel
 
 # For models that still accesses config.pad_token_id after v5 removes it in PretrainedConfig
@@ -69,6 +65,10 @@ from nemo_automodel.components.models.common.gated_delta_net_fp32 import (
     is_gated_delta_net_fp32_param_key,
 )
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
+from nemo_automodel.components.models.common.packing import (
+    AttentionBackendSelection,
+    get_model_attn_implementation,
+)
 from nemo_automodel.components.models.common.utils import (
     HUB_LOADING_KWARGS,
     BackendConfig,
@@ -342,7 +342,7 @@ def get_hf_config(pretrained_model_name_or_path, attn_implementation, **kwargs):
                 trust_remote_code=trust_remote_code,
                 attn_implementation=attn_implementation,
             )
-        except (ValueError, StrictDataclassClassValidationError) as e:
+        except ValueError as e:
             err = str(e)
             if "does not recognize this architecture" in err:
                 raise ValueError(
@@ -355,63 +355,8 @@ def get_hf_config(pretrained_model_name_or_path, attn_implementation, **kwargs):
                     f"or install from source:\n"
                     f"  pip install git+https://github.com/NVIDIA-NeMo/Automodel.git"
                 ) from e
-            # Some upstream configs (e.g. stepfun-ai/Step-3.5-Flash) ship
-            # layer_types longer than num_hidden_layers, which newer transformers
-            # versions reject during config instantiation. huggingface_hub wraps
-            # the validator's ValueError in StrictDataclassClassValidationError
-            # (not a ValueError subclass), so both exception types must be caught.
-            if "num_hidden_layers" in err and ("layer_types" in err or "layer types" in err):
-                hf_config = _load_config_with_layer_types_fix(
-                    pretrained_model_name_or_path,
-                    attn_implementation,
-                    trust_remote_code=trust_remote_code,
-                    **kwargs,
-                )
-            else:
-                raise
+            raise
     return hf_config
-
-
-def _load_config_with_layer_types_fix(pretrained_model_name_or_path, attn_implementation, trust_remote_code, **kwargs):
-    """Load an HF config after truncating ``layer_types`` to ``num_hidden_layers``.
-
-    Works around buggy upstream configs whose ``layer_types`` list is longer than
-    ``num_hidden_layers`` (e.g. stepfun-ai/Step-3.5-Flash).
-    """
-    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
-
-    config_dict, _ = AutoConfig.get_config_dict(pretrained_model_name_or_path, **kwargs)
-    n = config_dict.get("num_hidden_layers")
-    lt = config_dict.get("layer_types")
-    if isinstance(n, int) and isinstance(lt, list) and len(lt) > n:
-        logger.warning(
-            "Truncating layer_types (len=%d) to num_hidden_layers=%d for %s",
-            len(lt),
-            n,
-            pretrained_model_name_or_path,
-        )
-        config_dict["layer_types"] = lt[:n]
-
-    config_cls = None
-    auto_map = config_dict.get("auto_map") or {}
-    if trust_remote_code and "AutoConfig" in auto_map:
-        from transformers.dynamic_module_utils import get_class_from_dynamic_module
-
-        code_kwargs = {
-            key: kwargs[key]
-            for key in ("revision", "code_revision", "cache_dir", "token", "local_files_only", "force_download")
-            if key in kwargs
-        }
-        config_cls = get_class_from_dynamic_module(auto_map["AutoConfig"], pretrained_model_name_or_path, **code_kwargs)
-    if config_cls is None:
-        model_type = config_dict.get("model_type")
-        config_cls = CONFIG_MAPPING.get(model_type)
-    if config_cls is None:
-        raise ValueError(
-            f"Could not resolve config class for {pretrained_model_name_or_path} "
-            f"(model_type={config_dict.get('model_type')!r})"
-        )
-    return config_cls.from_dict(config_dict, attn_implementation=attn_implementation)
 
 
 def get_is_hf_model(config, force_hf):
@@ -429,9 +374,10 @@ def _download_model_weights(
 ) -> None:
     """Download weights at the config's resolved commit, retaining Hub options."""
     if not os.path.isdir(pretrained_model_name_or_path):
-        if os.environ.get("HF_HUB_OFFLINE", "0") == "1":
+        # is_offline_mode() covers every value the Hub honors (HF_HUB_OFFLINE=true, TRANSFORMERS_OFFLINE=1).
+        if is_offline_mode() or os.environ.get("HF_HUB_OFFLINE", "0") == "1":
             logger.info(
-                "HF_HUB_OFFLINE=1: skipping weight download for %s (using cached weights)",
+                "Hub offline mode: skipping weight download for %s (using cached weights)",
                 pretrained_model_name_or_path,
             )
             return
@@ -451,7 +397,16 @@ def _download_model_weights(
                 for key in ("cache_dir", "revision", "token", "local_files_only", "force_download")
                 if key in kwargs
             }
-            snapshot_download(pretrained_model_name_or_path, **download_kwargs)
+            if download_kwargs.get("local_files_only"):
+                # Nothing to download: check the cached snapshot like the later load does.
+                _resolve_model_dir(
+                    pretrained_model_name_or_path,
+                    revision=download_kwargs.get("revision"),
+                    cache_dir=download_kwargs.get("cache_dir"),
+                    subfolder=kwargs.get("subfolder", ""),
+                )
+            else:
+                snapshot_download(pretrained_model_name_or_path, **download_kwargs)
 
 
 def _prepopulate_remote_code_cache(hf_config, pretrained_model_name_or_path, kwargs, process_group=None):
@@ -794,6 +749,9 @@ def _check_fp8_dequantize_will_fit(
     )
 
 
+_DOCUMENTATION_FILES = ["README.md", "LICENSE", ".gitattributes"]
+
+
 def _resolve_model_dir(
     pretrained_model_name_or_path: str,
     *,
@@ -801,12 +759,27 @@ def _resolve_model_dir(
     cache_dir: str | None = None,
     subfolder: str = "",
 ) -> str:
-    """Resolve a HF repo id or local path to a local directory with model files."""
+    """Resolve a HF repo id or local path to a local directory with model files.
+
+    Raises:
+        LocalEntryNotFoundError: If the cache holds no snapshot folder for the revision.
+        IncompleteSnapshotError: If the cached snapshot lacks a listed file other than documentation.
+    """
     model_dir = pretrained_model_name_or_path
     if not os.path.isdir(model_dir):
-        model_dir = snapshot_download(
-            pretrained_model_name_or_path, revision=revision, cache_dir=cache_dir, local_files_only=True
-        )
+        try:
+            model_dir = snapshot_download(
+                pretrained_model_name_or_path, revision=revision, cache_dir=cache_dir, local_files_only=True
+            )
+        except IncompleteSnapshotError:
+            # Weight-only downloads (e.g. vLLM's) skip documentation files; every other listed file must be cached.
+            model_dir = snapshot_download(
+                pretrained_model_name_or_path,
+                revision=revision,
+                cache_dir=cache_dir,
+                local_files_only=True,
+                ignore_patterns=_DOCUMENTATION_FILES,
+            )
     return os.path.join(model_dir, subfolder) if subfolder else model_dir
 
 
@@ -1214,6 +1187,8 @@ def __init_model(
     # Default ``True`` keeps existing behavior for every recipe that doesn't set
     # it. Pop here so the flag never reaches HF's ``from_pretrained``.
     restore_loaded_dtype = kwargs.pop("_restore_loaded_dtype", True)
+    # A constructor argument of every repo model with an LM head; Hugging Face classes have no such argument.
+    logits_dtype = kwargs.pop("logits_dtype", None)
     process_group = kwargs.pop("_process_group", None)
     torch_dtype = dtype_from_str(torch_dtype) if torch_dtype != "auto" else torch_dtype
     is_pretrained_init = isinstance(pretrained_model_name_or_path_or_config, str)  # The caller is .from_pretrained
@@ -1359,12 +1334,15 @@ def __init_model(
             if pretrained_model_name_or_path:
                 _download_model_weights(hf_config, pretrained_model_name_or_path, process_group=process_group, **kwargs)
             logger.info(f"Using custom model implementation for {architectures[0]}")
-            kwargs.pop("trust_remote_code", None)
+            init_param_names = _get_init_param_names(model_cls)
+            # Explicit constructor parameters let model-owned remote components
+            # retain the caller's consent; **kwargs alone does not opt in.
+            if "trust_remote_code" not in init_param_names:
+                kwargs.pop("trust_remote_code", None)
             # Keep the hub loading options before the constructor-argument filter drops
             # them: the generation-config restore below has to read from the same
             # subfolder/revision the weights came from.
             loading_kwargs = {key: kwargs[key] for key in HUB_LOADING_KWARGS if key in kwargs}
-            init_param_names = _get_init_param_names(model_cls)
             for key in (*HUB_LOADING_KWARGS, "code_revision", "use_auth_token"):
                 # A model-owned tokenizer or adapter can explicitly request the
                 # resolved revision; **kwargs alone does not opt a model in.
@@ -1389,6 +1367,9 @@ def __init_model(
                 kwargs["backend"] = BackendConfig(attn="fa4")
             resolved_backend = kwargs.get("backend")
             kwargs = _filter_kwargs_for_init(model_cls, kwargs)
+            if logits_dtype is not None:
+                # Passed past the filter so a model without the argument fails; unset keeps the model's default.
+                kwargs["logits_dtype"] = dtype_from_str(logits_dtype)
             with local_torch_dtype(torch_dtype, model_cls.__name__):
                 model = model_cls(hf_config, *model_args, **kwargs)
             if is_pretrained_init:
@@ -1562,6 +1543,36 @@ def _apply_backend_module_overrides(model: torch.nn.Module, backend: BackendConf
                 pending.append(child)
 
 
+def _log_attention_selection(model: torch.nn.Module, *, requested_hf_attention: str, explicit_backend: bool) -> None:
+    """Report construction-time attention selection without claiming kernel coverage."""
+    attention = get_model_attn_implementation(model)
+    logger.info("Model construction attention: primary text/BSHD=%s", attention)
+    config = getattr(model, "config", None)
+    vision_config = getattr(config, "vision_config", None)
+    if vision_config is not None:
+        logger.info(
+            "Model construction attention: HF vision-config dispatch=%s (where HF vision attention is retained)",
+            getattr(vision_config, "_attn_implementation", None),
+        )
+    backend = getattr(model, "backend", None)
+    if (
+        explicit_backend
+        and isinstance(backend, AttentionBackendSelection)
+        and not getattr(model, "_uses_hf_attention", False)
+        and backend.attn == attention
+        and attention in ("sdpa", "eager")
+        and requested_hf_attention in ("flash_attention_2", "flash_attention_3", "flash_attention_4")
+    ):
+        logger.warning(
+            "backend.attn=%r controls this model's primary text/BSHD attention; "
+            "attn_implementation=%r does not override it and applies only to HF-dispatched attention. "
+            "To use native FlashAttention-4 on a supported model, set backend.attn='fa4'. "
+            "Mixed native/HF attention selections can be intentional.",
+            attention,
+            requested_hf_attention,
+        )
+
+
 def _init_model(
     cls,
     pretrained_model_name_or_path_or_config,
@@ -1582,6 +1593,8 @@ def _init_model(
         *model_args,
         **kwargs,
     )
+    if not is_custom_model and kwargs.get("logits_dtype") is not None:
+        logger.warning("logits_dtype is ignored: %s is a Hugging Face model class.", type(model).__name__)
     if is_custom_model and isinstance(resolved_backend, BackendConfig):
         model_backend = getattr(model, "backend", None)
         if isinstance(model_backend, BackendConfig):
@@ -1602,6 +1615,11 @@ def _init_model(
 
     if hasattr(model, "_nemo_tied_weights_keys"):
         _tie_weights_nemo(model)
+    _log_attention_selection(
+        model,
+        requested_hf_attention=attn_implementation,
+        explicit_backend=kwargs.get("backend") is not None,
+    )
     return is_custom_model, model
 
 
@@ -1708,7 +1726,7 @@ def _consume_config_overrides(config, kwargs: dict, *, init_param_names: set[str
 
 def _filter_kwargs_for_init(model_cls, kwargs: dict) -> dict:
     """
-    Filter kwargs down to what `model_cls.__init__` explicitly accepts.
+    Filter kwargs down to what `model_cls.__init__` explicitly accepts, warning about the rest.
 
     If the constructor has a `**kwargs` parameter (VAR_KEYWORD) or signature cannot be
     inspected, returns kwargs unchanged.
@@ -1724,6 +1742,8 @@ def _filter_kwargs_for_init(model_cls, kwargs: dict) -> dict:
     allowed.discard("self")
     # We pass `config` positionally.
     allowed.discard("config")
+    if ignored := sorted(kwargs.keys() - allowed):
+        logger.warning("%s does not take %s; ignoring them.", model_cls.__name__, ", ".join(ignored))
     return {k: v for k, v in kwargs.items() if k in allowed}
 
 

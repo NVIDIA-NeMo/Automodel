@@ -16,11 +16,15 @@ import inspect
 import logging
 from collections import deque
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
 from transformers import AutoConfig, PretrainedConfig
+
+if TYPE_CHECKING:
+    from nemo_automodel.components.distributed.pipelining.autopipeline import AutoPipeline
+    from nemo_automodel.shared.peft_config import PeftConfig
 
 logger = logging.getLogger(__name__)
 
@@ -93,13 +97,13 @@ def resolve_get_rope_index(model: nn.Module) -> Callable | None:
 
 def _should_load_before_shard(
     *,
-    autopipeline: object | None,
+    autopipeline: "AutoPipeline | None",
     tp_size: int,
     ep_size: int,
     dp_shard_size: int = 1,
     pretrained_model_name_or_path: str,
     load_base_model: bool,
-    peft_config: object | None,
+    peft_config: "PeftConfig | None",
 ) -> bool:
     """Decide whether to load the checkpoint before FSDP/TP/EP sharding.
 
@@ -505,6 +509,8 @@ def _patch_peft_prepare_inputs():
         if not getattr(Qwen3ForCausalLM.forward, "__nemo_dtensor_logits_to_keep_patched__", False):
             from transformers.modeling_outputs import CausalLMOutputWithPast
 
+            from nemo_automodel.components.models.common.lm_head import slice_logits_to_keep
+
             _orig_forward = Qwen3ForCausalLM.forward
 
             @functools.wraps(_orig_forward)
@@ -532,12 +538,7 @@ def _patch_peft_prepare_inputs():
                     **kwargs,
                 )
 
-                hidden_states = outputs.last_hidden_state
-                if isinstance(logits_to_keep, int) and logits_to_keep == 0:
-                    logits = self.lm_head(hidden_states)
-                else:
-                    slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
-                    logits = self.lm_head(hidden_states[:, slice_indices, :])
+                logits = self.lm_head(slice_logits_to_keep(outputs.last_hidden_state, logits_to_keep))
 
                 loss = None
                 if labels is not None:

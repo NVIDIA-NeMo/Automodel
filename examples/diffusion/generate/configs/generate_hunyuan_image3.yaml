@@ -45,3 +45,7 @@ distributed:
     ep_size: 8
 
 seed: 42
+
+ci:
+  nemo_ci_schedule: skipped
+  cluster_tag: h100

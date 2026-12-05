@@ -33,7 +33,6 @@ seed: 1234
 
 benchmark:
   warmup_steps: 2
-  peak_tflops: 5000  # GB200 MXFP8/FP8 dense peak TFLOPs
   nsys_start: -1
   nsys_end: -1
   nsys_ranks: []
@@ -111,6 +110,7 @@ optimizer:
 
 
 ci:
+  nemo_ci_schedule: skipped
   time: "01:00:00"
   nodes: 8
   cluster_tag: gb200

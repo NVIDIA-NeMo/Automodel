@@ -22,6 +22,7 @@ from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.qwen3_next.model import Block, Qwen3NextForCausalLM, Qwen3NextModel
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.layers import MLP, MoE
+from tests.unit_tests.models.passthrough_layers import run_with_passthrough_layers
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
 
@@ -37,6 +38,7 @@ class MockQwen3NextGatedDeltaNet(torch.nn.Module):
         self.in_proj_qkvz = torch.nn.Linear(config.hidden_size, config.hidden_size * 4, bias=False)
         self.in_proj_ba = torch.nn.Linear(config.hidden_size, config.hidden_size * 2, bias=False)
         self.out_proj = torch.nn.Linear(config.hidden_size, config.hidden_size, bias=False)
+        self.conv1d = torch.nn.Conv1d(config.hidden_size, config.hidden_size, 4, groups=config.hidden_size, bias=False)
         self.norm = torch.nn.LayerNorm(config.hidden_size, eps=config.rms_norm_eps)
 
     def forward(self, hidden_states, attention_mask=None):
@@ -279,6 +281,15 @@ class TestBlock:
         mock_post.assert_called_once()
         mock_mlp.assert_called_once()
 
+    def test_init_weights_initializes_linear_attention_conv1d(self, qwen_config, backend_config):
+        block = Block(layer_idx=1, config=qwen_config, moe_config=magic_moe_config(qwen_config), backend=backend_config)
+        assert block.layer_type == "linear_attention"
+        with torch.no_grad():
+            block.linear_attn.conv1d.weight.fill_(float("nan"))
+        with patch.object(block.mlp, "init_weights"):
+            block.init_weights(torch.device("cpu"))
+        assert torch.isfinite(block.linear_attn.conv1d.weight).all()
+
 
 class TestQwen3NextModel:
     def test_model_initialization_sets_components(self, qwen_config, backend_config):
@@ -428,22 +439,13 @@ class TestQwen3NextForCausalLM:
 
         batch, seq_len = 1, 5
         input_ids = torch.randint(0, qwen_config.vocab_size, (batch, seq_len), device=device)
+        position_ids = torch.arange(seq_len, device=device).unsqueeze(0)
 
-        with (
-            patch("nemo_automodel.components.models.qwen3_next.model.squeeze_input_for_thd") as mock_squeeze,
-            patch.object(
-                model.model,
-                "forward",
-                return_value=torch.randn(seq_len, qwen_config.hidden_size, device=device).to(torch.bfloat16),
-            ),
-        ):
-            mock_squeeze.return_value = (input_ids.squeeze(0), None, None, {"qkv_format": "thd"})
-            out = model(input_ids, qkv_format="thd")
+        out, layer_inputs = run_with_passthrough_layers(model, input_ids, position_ids=position_ids, qkv_format="thd")
 
-        mock_squeeze.assert_called_once()
-        # Output should be unsqueezed back to batch dimension
-        logits = getattr(out, "logits", out)
-        assert logits.shape == (batch, seq_len, qwen_config.vocab_size)
+        # The decoder squeezes the packed batch for its layers and restores it on the way out.
+        assert layer_inputs and all(shape == (seq_len, qwen_config.hidden_size) for shape in layer_inputs)
+        assert out.logits.shape == (batch, seq_len, qwen_config.vocab_size)
 
     def test_initialize_weights_invokes_submodules(self, qwen_config, backend_config):
         model = Qwen3NextForCausalLM(qwen_config, backend=backend_config)

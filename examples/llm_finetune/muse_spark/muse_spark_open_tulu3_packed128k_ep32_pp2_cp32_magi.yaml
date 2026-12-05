@@ -40,6 +40,7 @@ model:
     compile_norm: true
     experts: torch_mm
     dispatcher: hybridep
+    compile_router_weight: true
     rope_fusion: false
     gate_precision: float32
     fake_balanced_gate: false
@@ -147,6 +148,7 @@ wandb:
   - gloo-load-metadata
 
 ci:
+  nemo_ci_schedule: release
   recipe_owner: HuiyingLi
   nodes: 16
   nproc_per_node: 4

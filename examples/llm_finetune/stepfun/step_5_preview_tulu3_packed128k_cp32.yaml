@@ -48,6 +48,7 @@ model:
     rms_norm: torch_fp32
     experts: torch_mm
     dispatcher: hybridep
+    compile_router_weight: true
     gate_precision: float32
     enable_hf_state_dict_adapter: true
     enable_fsdp_optimizations: true
@@ -131,7 +132,10 @@ clip_grad_norm:
 #   dir: <your_wandb_save_dir>
 
 ci:
+  nemo_ci_schedule: release
   recipe_owner: HuiyingLi
   nodes: 16
   cluster_tag: h100
   time: "01:00:00"
+  release:
+    step_scheduler.max_steps: 5

@@ -96,3 +96,7 @@ distributed:
   cp_size: 1
   activation_checkpointing: true
   activation_checkpointing_scope: all
+
+ci:
+  nemo_ci_schedule: skipped
+  cluster_tag: h100

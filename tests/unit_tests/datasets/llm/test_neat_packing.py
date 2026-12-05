@@ -12,22 +12,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from types import SimpleNamespace
 
+import random
+
+import numpy as np
 import pytest
 import torch
-from datasets import Dataset
+from datasets import Dataset, DatasetDict
 
 from nemo_automodel.components.datasets.llm.neat_packing import (
     CROSS_ENTROPY_IGNORE_IDX,
-    _build_packed_sample,
     greedy_knapsack,
     neat_pack_dataset,
 )
-from nemo_automodel.components.datasets.utils import (
-    _indexed_mask_to_4d_block_causal,
-    neat_packed_collater,
-)
+from nemo_automodel.components.datasets.utils import neat_packed_collater
+from nemo_automodel.components.models.common.packed_seq import indexed_mask_to_4d_block_causal
+from nemo_automodel.components.models.common.packing import PackingCapabilities, get_packing_capabilities
+
+pytestmark = pytest.mark.cpu_only
 
 
 class TestGreedyKnapsack:
@@ -75,30 +77,148 @@ class TestGreedyKnapsack:
         assert bins == []
 
 
-class TestBuildPackedSample:
+class TestPackLayout:
     def test_basic(self):
-        samples = [
-            {"input_ids": [1, 2, 3], "labels": [-100, -100, 10]},
-            {"input_ids": [4, 5], "labels": [20, 30]},
-        ]
-        result = _build_packed_sample(samples, pack_size=8, padding_idx=0)
+        ds = Dataset.from_dict(
+            {"input_ids": [[1, 2, 3], [4, 5]], "labels": [[-100, -100, 10], [20, 30]]},
+        )
+        packed = neat_pack_dataset(ds, split="train", pack_size=8, padding_idx=0)
 
-        assert result["input_ids"].shape == (8,)
-        assert result["labels"].shape == (8,)
-        assert result["attention_mask"].shape == (8,)
-        assert result["position_ids"].shape == (8,)
+        assert len(packed) == 1
+        row = packed[0]
+        # Documents in knapsack order (longest first), then padding.
+        assert row["input_ids"] == [1, 2, 3, 4, 5, 0, 0, 0]
+        assert row["labels"] == [-100, -100, 10, 20, 30, -100, -100, -100]
+        # Indexed attention mask: 1-based document id, 0 for padding.
+        assert row["attention_mask"] == [1, 1, 1, 2, 2, 0, 0, 0]
+        # Positions restart at every document.
+        assert row["position_ids"] == [0, 1, 2, 0, 1, 0, 0, 0]
 
-        # Check input_ids: [1,2,3, 4,5, 0,0,0]
-        assert result["input_ids"].tolist() == [1, 2, 3, 4, 5, 0, 0, 0]
 
-        # Check labels: [-100,-100,10, 20,30, -100,-100,-100]
-        assert result["labels"].tolist() == [-100, -100, 10, 20, 30, -100, -100, -100]
+def _reference_packs(samples, pack_size, padding_idx, max_packs=None):
+    """Concatenate the samples of each knapsack bin, one pack at a time (the pre-Arrow algorithm)."""
+    kept = [s for s in samples if len(s["input_ids"]) <= pack_size]
+    bins = greedy_knapsack([len(s["input_ids"]) for s in kept], pack_size)[:max_packs]
+    packs = []
+    for bin_indices in bins:
+        pack = {"input_ids": [], "labels": [], "attention_mask": [], "position_ids": []}
+        for doc, i in enumerate(bin_indices, start=1):
+            sample = kept[i]
+            labels = sample["labels"]
+            if "loss_mask" in sample:
+                labels = [lab if keep else CROSS_ENTROPY_IGNORE_IDX for lab, keep in zip(labels, sample["loss_mask"])]
+            pack["input_ids"] += sample["input_ids"]
+            pack["labels"] += labels
+            pack["attention_mask"] += [doc] * len(sample["input_ids"])
+            pack["position_ids"] += list(range(len(sample["input_ids"])))
+        pad = pack_size - len(pack["input_ids"])
+        pack["input_ids"] += [padding_idx] * pad
+        pack["labels"] += [CROSS_ENTROPY_IGNORE_IDX] * pad
+        pack["attention_mask"] += [0] * pad
+        pack["position_ids"] += [0] * pad
+        packs.append(pack)
+    return packs
 
-        # Check indexed attention mask: [1,1,1, 2,2, 0,0,0]
-        assert result["attention_mask"].tolist() == [1, 1, 1, 2, 2, 0, 0, 0]
 
-        # Check position_ids reset: [0,1,2, 0,1, 0,0,0]
-        assert result["position_ids"].tolist() == [0, 1, 2, 0, 1, 0, 0, 0]
+class TestPackMatchesReference:
+    @staticmethod
+    def _samples(n, max_len, seed, loss_mask):
+        rng = random.Random(seed)
+        samples = []
+        for _ in range(n):
+            length = rng.randint(1, max_len)
+            ids = [rng.randint(3, 50_000) for _ in range(length)]
+            sample = {"input_ids": ids, "labels": [rng.choice([CROSS_ENTROPY_IGNORE_IDX, t]) for t in ids]}
+            if loss_mask:
+                sample["loss_mask"] = [rng.randint(0, 1) for _ in range(length)]
+            samples.append(sample)
+        return samples
+
+    @pytest.mark.parametrize("loss_mask", [False, True])
+    @pytest.mark.parametrize("max_packs", [None, 7])
+    def test_random_samples(self, loss_mask, max_packs):
+        samples = self._samples(n=300, max_len=40, seed=0, loss_mask=loss_mask)
+        ds = Dataset.from_list(samples)
+
+        packed = neat_pack_dataset(
+            ds, split="train", pack_size=32, padding_idx=2, max_packs=max_packs, drop_long_samples=True
+        )
+
+        expected = _reference_packs(samples, pack_size=32, padding_idx=2, max_packs=max_packs)
+        assert packed.to_list() == expected
+
+    def test_random_samples_across_pack_chunks(self) -> None:
+        """Compare every packed column with the reference across multiple layout chunks."""
+        samples = self._samples(n=5000, max_len=8, seed=1, loss_mask=True)
+
+        packed = neat_pack_dataset(Dataset.from_list(samples), split="train", pack_size=8, padding_idx=2)
+
+        assert len(packed) > 2 * 1024
+        assert packed.to_list() == _reference_packs(samples, pack_size=8, padding_idx=2)
+
+    @pytest.mark.parametrize(("documents", "dtype"), [(127, "int8"), (128, "int64")])
+    def test_attention_mask_narrowing_boundary(self, documents: int, dtype: str) -> None:
+        """Preserve positive document IDs at the int8 storage boundary."""
+        rows = {"input_ids": [[7]] * documents, "labels": [[7]] * documents}
+
+        packed = neat_pack_dataset(Dataset.from_dict(rows), split="train", pack_size=documents)
+
+        assert len(packed) == 1
+        assert packed.features["attention_mask"].feature.dtype == dtype
+        assert packed[0]["attention_mask"] == list(range(1, documents + 1))
+
+    def test_schema_matches_from_dict(self):
+        """Packs keep the column types Dataset.from_dict gave the per-pack tensors."""
+        few_docs = neat_pack_dataset(Dataset.from_list(self._samples(50, 6, 1, False)), split="train", pack_size=8)
+        many_docs = neat_pack_dataset(
+            Dataset.from_dict({"input_ids": [[7]] * 300, "labels": [[7]] * 300}), split="train", pack_size=256
+        )
+
+        assert few_docs.features["input_ids"].feature.dtype == "int32"
+        assert few_docs.features["attention_mask"].feature.dtype == "int8"
+        assert many_docs.features["attention_mask"].feature.dtype == "int64"  # 256 documents in one pack
+        for packed in (few_docs, many_docs):
+            assert packed.features["labels"].feature.dtype == "int64"
+            assert packed.features["position_ids"].feature.dtype == "int64"
+
+    @pytest.mark.parametrize("num_proc", [1, 2])
+    @pytest.mark.parametrize("masked_index", [0, 1, 1024])
+    def test_optional_masks_per_row(self, num_proc: int, masked_index: int) -> None:
+        samples = [{"input_ids": [i], "labels": [i]} for i in range(1025)]
+        samples[masked_index]["loss_mask"] = [0]
+
+        packed = neat_pack_dataset(samples, split="train", pack_size=8, num_proc=num_proc)
+
+        assert packed.to_list() == _reference_packs(samples, pack_size=8, padding_idx=0)
+
+    @pytest.mark.parametrize("num_proc", [1, 2])
+    @pytest.mark.parametrize("mask", [[True, False], torch.tensor([True, False]), np.array([True, False])])
+    def test_boolean_loss_mask(self, num_proc: int, mask: list[bool] | torch.Tensor | np.ndarray) -> None:
+        """Preserve boolean supervision masks.
+
+        Args:
+            num_proc: Tokenization workers.
+            mask: Boolean mask of shape [tokens], aligned with the two input tokens.
+        """
+        packed = neat_pack_dataset(
+            [{"input_ids": [1, 2], "labels": [11, 22], "loss_mask": mask}],
+            split="train",
+            pack_size=4,
+            num_proc=num_proc,
+        )
+
+        assert packed[0]["labels"] == [11, -100, -100, -100]
+
+    @pytest.mark.parametrize("num_proc", [1, 2])
+    def test_empty_document_is_padded(self, num_proc: int) -> None:
+        packed = neat_pack_dataset([{"input_ids": [], "labels": []}], split="train", pack_size=4, num_proc=num_proc)
+
+        assert packed[0] == {
+            "input_ids": [0] * 4,
+            "labels": [-100] * 4,
+            "attention_mask": [0] * 4,
+            "position_ids": [0] * 4,
+        }
 
 
 class TestNeatPackDataset:
@@ -236,12 +356,35 @@ class TestNeatPackDataset:
         assert labels[1] == 20
         assert labels[2] == 30
 
+    def test_split_mapping(self):
+        ds = DatasetDict({"train": Dataset.from_dict({"input_ids": [[1, 2]], "labels": [[1, 2]]})})
+
+        packed = neat_pack_dataset(ds, split="train", pack_size=4, padding_idx=0)
+
+        assert packed[0]["input_ids"] == [1, 2, 0, 0]
+
+    def test_max_packs_zero_returns_empty_dataset(self):
+        ds = Dataset.from_dict({"input_ids": [[1, 2]], "labels": [[1, 2]]})
+
+        packed = neat_pack_dataset(ds, split="train", pack_size=4, max_packs=0)
+
+        assert len(packed) == 0
+        assert packed.column_names == ["input_ids", "labels", "attention_mask", "position_ids"]
+
+    @pytest.mark.parametrize("column", ["labels", "loss_mask"])
+    def test_length_mismatch_raises(self, column):
+        rows = {"input_ids": [[1, 2, 3]], "labels": [[1, 2, 3]], "loss_mask": [[1, 1, 1]]}
+        rows[column] = [[1, 1]]
+
+        with pytest.raises(ValueError, match=f"as many {column} values as input_ids"):
+            neat_pack_dataset(Dataset.from_dict(rows), split="train", pack_size=4)
+
 
 class TestIndexedMaskTo4dBlockCausal:
     def test_single_sample(self):
         """Single sample, no padding."""
         mask = torch.tensor([[1, 1, 1]])  # [1, 3]
-        result = _indexed_mask_to_4d_block_causal(mask)
+        result = indexed_mask_to_4d_block_causal(mask)
         assert result.shape == (1, 1, 3, 3)
 
         expected = torch.tensor(
@@ -256,7 +399,7 @@ class TestIndexedMaskTo4dBlockCausal:
     def test_two_sequences_with_padding(self):
         """Two sub-sequences and padding."""
         mask = torch.tensor([[1, 1, 2, 2, 0]])  # [1, 5]
-        result = _indexed_mask_to_4d_block_causal(mask)
+        result = indexed_mask_to_4d_block_causal(mask)
         assert result.shape == (1, 1, 5, 5)
 
         r = result[0, 0]
@@ -286,14 +429,14 @@ class TestIndexedMaskTo4dBlockCausal:
                 [1, 1, 1, 1],
             ]
         )
-        result = _indexed_mask_to_4d_block_causal(mask)
+        result = indexed_mask_to_4d_block_causal(mask)
         assert result.shape == (2, 1, 4, 4)
 
     def test_cross_sample_fully_invisible(self):
         """Exhaustive check: no position in sample X can attend to any position in sample Y."""
         # 3 sub-sequences of lengths 3, 2, 1 + 2 padding
         mask = torch.tensor([[1, 1, 1, 2, 2, 3, 0, 0]])
-        result = _indexed_mask_to_4d_block_causal(mask)
+        result = indexed_mask_to_4d_block_causal(mask)
         r = result[0, 0]  # [8, 8]
 
         # Define sample boundaries
@@ -355,7 +498,7 @@ class TestIndexedMaskTo4dBlockCausal:
 
         # 4D mask: cross-sample invisible
         mask_t = torch.tensor([mask])
-        mask_4d = _indexed_mask_to_4d_block_causal(mask_t)[0, 0]
+        mask_4d = indexed_mask_to_4d_block_causal(mask_t)[0, 0]
 
         # Sample B (pos 3,4) cannot see Sample A (pos 0,1,2)
         assert mask_4d[3, 0] == False
@@ -384,7 +527,7 @@ class TestNeatPackedCollater:
                 "position_ids": torch.tensor([0, 1, 2, 3]),
             },
         ]
-        result = neat_packed_collater(batch)
+        result = neat_packed_collater(batch, packing=get_packing_capabilities("sdpa"))
 
         assert result["input_ids"].shape == (2, 4)
         assert result["labels"].shape == (2, 4)
@@ -392,6 +535,83 @@ class TestNeatPackedCollater:
         assert result["attention_mask"].shape == (2, 1, 4, 4)
         assert result["attention_mask"].dtype == torch.bool
         assert "packed_token_indices" not in result
+
+    @pytest.mark.parametrize("fake_balanced_gate", [False, True])
+    def test_sdpa_packed_qwen_routes_tokens_with_uneven_padding(self, fake_balanced_gate, monkeypatch):
+        """The real Qwen block must route B*S tokens, not B*S*S attention entries."""
+        from transformers import Qwen3MoeConfig
+
+        from nemo_automodel.components.models.common import BackendConfig
+        from nemo_automodel.components.models.qwen3_moe import model as qwen_model
+        from nemo_automodel.components.models.qwen3_moe.model import Qwen3MoeForCausalLM
+
+        rotary_embedding = qwen_model.RotaryEmbedding
+
+        def cpu_rotary_embedding(*args, **kwargs):
+            kwargs["device"] = torch.device("cpu")
+            return rotary_embedding(*args, **kwargs)
+
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+        monkeypatch.setattr(qwen_model, "RotaryEmbedding", cpu_rotary_embedding)
+        torch.manual_seed(17)
+        config = Qwen3MoeConfig(
+            vocab_size=32,
+            hidden_size=16,
+            intermediate_size=32,
+            moe_intermediate_size=8,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=8,
+            num_experts=2,
+            num_experts_per_tok=1,
+            max_position_embeddings=16,
+            torch_dtype=torch.float32,
+        )
+        backend = BackendConfig(
+            attn="sdpa",
+            linear="torch",
+            rms_norm="torch",
+            rope_fusion=False,
+            experts="torch",
+            dispatcher="torch",
+            fake_balanced_gate=fake_balanced_gate,
+        )
+        model = Qwen3MoeForCausalLM(config, backend=backend)
+        model.initialize_weights(buffer_device=torch.device("cpu"), dtype=torch.float32)
+        rows = [
+            {
+                "input_ids": [0, 2, 3, 4, 0, 0],
+                "labels": [0, 2, 3, 4, -100, -100],
+                "attention_mask": [1, 1, 2, 2, 0, 0],
+                "position_ids": [0, 1, 0, 1, 0, 0],
+            },
+            {
+                "input_ids": [5, 6, 7, 8, 9, 0],
+                "labels": [5, 6, 7, 8, 9, -100],
+                "attention_mask": [1, 1, 1, 2, 2, 0],
+                "position_ids": [0, 1, 2, 0, 1, 0],
+            },
+        ]
+        batch = neat_packed_collater(rows, packing=get_packing_capabilities("sdpa"))
+        captured_masks = []
+
+        def record_routing_mask(module, args):
+            captured_masks.append(args[1].detach().clone())
+
+        handle = model.model.layers["0"].mlp.experts.register_forward_pre_hook(record_routing_mask)
+        try:
+            logits = model(**batch).logits
+            logits[batch["labels"] != -100].square().mean().backward()
+        finally:
+            handle.remove()
+        expected = torch.tensor([[True, True, True, True, False, False], [True, True, True, True, True, False]])
+        assert len(captured_masks) == 1
+        torch.testing.assert_close(captured_masks[0], expected.flatten())
+        torch.testing.assert_close(batch["padding_mask"], ~expected)
+        assert batch["attention_mask"].shape == (2, 1, 6, 6)
+        assert torch.isfinite(logits).all()
+        assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
 
     def test_sdpa_preserves_indexed_packed_seq_ids(self):
         batch = [
@@ -404,9 +624,9 @@ class TestNeatPackedCollater:
         ]
         result = neat_packed_collater(
             batch,
-            packing=SimpleNamespace(
+            packing=PackingCapabilities(
                 packed_mask_type="block_causal",
-                requires_packed_sequence_metadata=False,
+                return_packed_sequence_metadata=False,
             ),
         )
 
@@ -430,7 +650,7 @@ class TestNeatPackedCollaterContracts:
 
     @pytest.mark.parametrize("impl", ["flash_attention_2", "flash_attention_3", "flash_attention_4"])
     def test_flash_versions_emit_varlen_kwargs_and_no_mask(self, impl):
-        out = neat_packed_collater(self._batch(), attn_implementation=impl)
+        out = neat_packed_collater(self._batch(), attn_implementation=impl, packing=get_packing_capabilities(impl))
         # No attention_mask so HF takes the varlen-kwargs branch (not _upad_input).
         assert "attention_mask" not in out
         # cu_seqlens spans the full flattened batch: doc1 (2) + doc2 (2) = 4 tokens.
@@ -441,9 +661,9 @@ class TestNeatPackedCollaterContracts:
         assert out["_packed_seq_ids"].tolist() == [[1, 1, 2, 2]]
 
     def test_document_ids_contract_keeps_indexed_2d_mask(self):
-        packing = SimpleNamespace(
+        packing = PackingCapabilities(
             packed_mask_type="document_ids",
-            requires_packed_sequence_metadata=False,
+            return_packed_sequence_metadata=False,
         )
 
         out = neat_packed_collater(self._batch(), packing=packing)
@@ -452,9 +672,9 @@ class TestNeatPackedCollaterContracts:
         assert out["attention_mask"].tolist() == [[1, 1, 2, 2]]
 
     def test_block_causal_contract_gets_4d_mask(self):
-        packing = SimpleNamespace(
+        packing = PackingCapabilities(
             packed_mask_type="block_causal",
-            requires_packed_sequence_metadata=False,
+            return_packed_sequence_metadata=False,
         )
 
         out = neat_packed_collater(self._batch(), packing=packing)
@@ -462,9 +682,9 @@ class TestNeatPackedCollaterContracts:
         assert out["attention_mask"].dim() == 4
 
     def test_metadata_contract_emits_backend_neutral_varlen_metadata(self):
-        packing = SimpleNamespace(
+        packing = PackingCapabilities(
             packed_mask_type="document_ids",
-            requires_packed_sequence_metadata=True,
+            return_packed_sequence_metadata=True,
         )
 
         out = neat_packed_collater(self._batch(), packing=packing)
@@ -475,9 +695,9 @@ class TestNeatPackedCollaterContracts:
         assert out["max_seqlen"] == 2
 
     def test_unknown_mask_type_is_rejected(self):
-        packing = SimpleNamespace(
+        packing = PackingCapabilities(
             packed_mask_type="unknown",
-            requires_packed_sequence_metadata=False,
+            return_packed_sequence_metadata=False,
         )
 
         with pytest.raises(ValueError, match="Unsupported packed_mask_type"):
@@ -488,6 +708,7 @@ class TestNeatPackedCollaterContracts:
             out = neat_packed_collater(
                 self._batch(),
                 attn_implementation="flash_attention_2",
+                packing=get_packing_capabilities("flash_attention_2"),
             )
 
         assert "attention_mask" not in out

@@ -24,6 +24,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
+from typing import TypedDict, Unpack
 
 import torch
 import torch.distributed as dist
@@ -36,6 +37,7 @@ from nemo_automodel.components.distributed.blockdiag_cp import BlockdiagCpModelS
 from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module
 from nemo_automodel.components.models.gpt_oss.rope_utils import apply_rotary_emb_qk
 from nemo_automodel.components.models.qwen3_5_moe.cp_linear_attn import CPAwareGatedDeltaNet
+from nemo_automodel.components.models.qwen3_8_flash_next.config import Qwen3_8_FlashNextTextConfig
 from nemo_automodel.components.models.qwen3_8_flash_next.cp import (
     Qwen3_8_FlashNextCPContext,
     qwen3_8_flash_next_cp_all_gather,
@@ -47,10 +49,32 @@ from nemo_automodel.components.models.qwen3_8_flash_next.qsa import (
     qsa_gqa_attention,
     qsa_route_replay,
     qsa_route_selection_region,
+    select_qsa_cuda_kernel,
 )
 from nemo_automodel.components.models.qwen3_next.layers import Qwen3NextAttention
+from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.layers import MoE
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
+
+
+class _AttentionKwargs(TypedDict, total=False):
+    """Packed attention metadata forwarded by the owning text model."""
+
+    cu_seqlens: torch.Tensor | None
+    cu_seqlens_q: torch.Tensor | None
+    cu_seqlens_kv: torch.Tensor | None
+    cu_seqlens_padded: torch.Tensor | None
+    cu_seqlens_q_padded: torch.Tensor | None
+    cu_seqlens_kv_padded: torch.Tensor | None
+    seq_lens: torch.Tensor | None
+    seq_lens_padded: torch.Tensor | None
+    packed_seq_ids: torch.Tensor | None
+    _packed_seq_ids: torch.Tensor | None
+    indices: torch.Tensor | None
+    max_seqlen: int | None
+    max_seqlen_q: int | None
+    max_seqlen_kv: int | None
+    qkv_format: str | None
 
 
 def _rms_norm_gated_fp32(
@@ -85,10 +109,57 @@ def _grouped_rms_norm_fp32(
     return (normalized * (1.0 + weight.float())).to(input_dtype)
 
 
+def _hc_read(gate_logits: torch.Tensor, normalized: torch.Tensor, hc_count: int) -> torch.Tensor:
+    """Gate every normalized HC stream and average the streams, as one fusable elementwise chain.
+
+    Args:
+        gate_logits: Read-gate logits of shape ``[..., hc_count * hidden]``.
+        normalized: Branch-normalized streams of shape ``[..., hc_count * hidden]``.
+        hc_count: Number of streams.
+
+    Returns:
+        Block input of shape ``[..., hidden]``.
+    """
+    gates = torch.sigmoid(gate_logits).unflatten(-1, (hc_count, -1))
+    return (gates * normalized.unflatten(-1, (hc_count, -1))).mean(dim=-2)
+
+
+def _hc_write(
+    streams: torch.Tensor,
+    block_output: torch.Tensor,
+    inject_logits: torch.Tensor,
+    hc_count: int,
+) -> torch.Tensor:
+    """Add one block output to every HC stream through its injection gate, as one fusable elementwise chain.
+
+    Args:
+        streams: Pre-block streams of shape ``[..., hc_count * hidden]``.
+        block_output: Attention or MoE output of shape ``[..., hidden]``.
+        inject_logits: Injection-gate logits of shape ``[..., hc_count]``.
+        hc_count: Number of streams.
+
+    Returns:
+        Updated streams of shape ``[..., hc_count * hidden]``.
+    """
+    injection_gate = 2.0 * torch.sigmoid(inject_logits / hc_count)
+    injection = block_output.unsqueeze(-2) * injection_gate.unsqueeze(-1)
+    return (streams.unflatten(-1, (hc_count, -1)) + injection).flatten(-2)
+
+
 # Compiled variants are used on CUDA only; CPU tests and the numerical oracle
 # keep the eager chain so they run without inductor warm-up.
 _rms_norm_gated_fp32_compiled = torch.compile(_rms_norm_gated_fp32, dynamic=True)
 _grouped_rms_norm_fp32_compiled = torch.compile(_grouped_rms_norm_fp32, dynamic=True)
+
+# ``BackendConfig.compile_hc``: static-shape specializations of the HyperConnection branch norm and of the read and
+# write chains, one per input shape, dtype and grad mode (past dynamo's recompile limit a chain runs eager), so the
+# knob is meant for fixed-length batches. With symbolic shapes inductor cannot prove that the branch view covers the
+# input and keeps the norm's reductions apart from its elementwise passes; with static shapes each is one kernel.
+# A process that already compiled a chain with symbolic shapes gets those slower kernels for its static variant as
+# well (PyTorch 2.14); every HyperConnection of a model shares one backend, so a model runs one variant or the other.
+_grouped_rms_norm_fp32_static = torch.compile(_grouped_rms_norm_fp32, dynamic=False)
+_hc_read_static = torch.compile(_hc_read, dynamic=False)
+_hc_write_static = torch.compile(_hc_write, dynamic=False)
 
 
 class Qwen3_8_FlashNextRMSNormGated(nn.Module):
@@ -140,10 +211,11 @@ class Qwen3_8_FlashNextRMSNormGated(nn.Module):
 class Qwen3_8_FlashNextGatedDeltaNet(CPAwareGatedDeltaNet):
     """CP-aware GatedDeltaNet with Qwen3.8-Flash-Next's sigmoid output gate."""
 
-    def __init__(self, config: object, layer_idx: int) -> None:
+    def __init__(self, config: Qwen3_8_FlashNextTextConfig, layer_idx: int) -> None:
         super().__init__(config, layer_idx)
         output_gate_type = str(getattr(config, "output_gate_type", "sigmoid"))
         self._packed_global_cu_seqlens: torch.Tensor | None = None
+        self._packed_global_cu_seqlens_cpu: torch.Tensor | None = None
         self.norm = Qwen3_8_FlashNextRMSNormGated(
             self.head_v_dim,
             eps=float(getattr(config, "rms_norm_eps")),
@@ -151,7 +223,9 @@ class Qwen3_8_FlashNextGatedDeltaNet(CPAwareGatedDeltaNet):
             dtype=get_dtype(getattr(config, "torch_dtype", None), torch.bfloat16),
         )
 
-    def forward(self, hidden_states: torch.Tensor, **kwargs: object) -> torch.Tensor:
+    def forward(
+        self, hidden_states: torch.Tensor, *, cu_seqlens_cpu: torch.Tensor | None = None, **kwargs: object
+    ) -> torch.Tensor:
         """Route packed boundaries around the inherited non-CP varlen path.
 
         Without CP, ``cu_seqlens`` flows to the inherited FLA varlen forward
@@ -162,6 +236,7 @@ class Qwen3_8_FlashNextGatedDeltaNet(CPAwareGatedDeltaNet):
         Args:
             hidden_states: Tensor of shape [batch, sequence, hidden]. Packed
                 non-CP inputs have one physical row; a padded tail must be its own segment.
+            cu_seqlens_cpu: Optional CPU copy of ``cu_seqlens`` of the same shape.
             **kwargs: Arguments with the tensor layouts documented by
                 :meth:`CPAwareGatedDeltaNet.forward`. ``cu_seqlens`` contains
                 document boundaries of shape [documents + 1], global under CP;
@@ -214,12 +289,14 @@ class Qwen3_8_FlashNextGatedDeltaNet(CPAwareGatedDeltaNet):
                 # window. Canonical IDs prevent reused labels joining disjoint documents.
                 kwargs["attention_mask"] = document_ids
                 kwargs["indices"] = torch.arange(hidden_states.shape[1], device=hidden_states.device)
-            return super().forward(hidden_states, cu_seqlens=cu_seqlens, **kwargs)
+            return super().forward(hidden_states, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, **kwargs)
         self._packed_global_cu_seqlens = cu_seqlens
+        self._packed_global_cu_seqlens_cpu = cu_seqlens_cpu
         try:
             return super().forward(hidden_states, **kwargs)
         finally:
             self._packed_global_cu_seqlens = None
+            self._packed_global_cu_seqlens_cpu = None
 
     def _forward_with_cp(
         self,
@@ -264,15 +341,22 @@ class Qwen3_8_FlashNextGatedDeltaNet(CPAwareGatedDeltaNet):
         packed_boundaries = getattr(self, "_packed_global_cu_seqlens", None)
         if packed_boundaries is None:
             # One contiguous document spanning the padded global sequence.
-            boundary_values = [0, global_sequence_length]
+            cu_seqlens_cpu = torch.tensor([0, global_sequence_length], dtype=torch.long, device="cpu")
+            cu_seqlens = cu_seqlens_cpu.to(hidden_states.device)
         else:
-            boundary_values = [int(value) for value in packed_boundaries.reshape(-1).tolist()]
-            if boundary_values[-1] < global_sequence_length:
+            # Every GDN layer of a step receives the same boundaries. With the
+            # CPU copy from the CP context, neither copy below needs a
+            # device-to-host read or a host-to-device transfer in this call.
+            cu_seqlens = packed_boundaries.reshape(-1).to(device=hidden_states.device, dtype=torch.long)
+            cu_seqlens_cpu = self._packed_global_cu_seqlens_cpu
+            if cu_seqlens_cpu is None:
+                cu_seqlens_cpu = cu_seqlens.cpu()
+            cu_seqlens_cpu = cu_seqlens_cpu.reshape(-1).to(dtype=torch.long)
+            if int(cu_seqlens_cpu[-1]) < global_sequence_length:
                 # The CP padding tail is its own segment so its recurrence
                 # cannot contaminate the final document.
-                boundary_values.append(global_sequence_length)
-        cu_seqlens_cpu = torch.tensor(boundary_values, dtype=torch.long, device="cpu")
-        cu_seqlens = cu_seqlens_cpu.to(hidden_states.device)
+                cu_seqlens = F.pad(cu_seqlens, (0, 1), value=global_sequence_length)
+                cu_seqlens_cpu = F.pad(cu_seqlens_cpu, (0, 1), value=global_sequence_length)
         contiguous_state = BlockdiagCpModelState(
             group=cp_group,
             packed_cu_seqlens=cu_seqlens,
@@ -295,13 +379,16 @@ class Qwen3_8_FlashNextGroupedRMSNorm(nn.Module):
             of shape ``[..., hidden_size]`` is viewed as
             ``[..., hidden_size // group_size, group_size]``.
         eps: Variance epsilon.
+        static_shapes: Run the chain compiled for static shapes on every device
+            (``BackendConfig.compile_hc``) instead of the default: compiled for
+            symbolic shapes on CUDA, eager on CPU.
 
     Tensor layout:
         Input and output have shape ``[..., hidden_size]``. The learned weight
         has shape ``[hidden_size]`` and is applied as ``1 + weight``.
     """
 
-    def __init__(self, hidden_size: int, group_size: int, eps: float = 1e-6) -> None:
+    def __init__(self, hidden_size: int, group_size: int, eps: float = 1e-6, static_shapes: bool = False) -> None:
         super().__init__()
         if hidden_size <= 0 or group_size <= 0 or hidden_size % group_size != 0:
             raise ValueError(
@@ -311,6 +398,7 @@ class Qwen3_8_FlashNextGroupedRMSNorm(nn.Module):
         self.hidden_size = hidden_size
         self.group_size = group_size
         self.eps = eps
+        self.static_shapes = static_shapes
         self.weight = nn.Parameter(torch.zeros(hidden_size))
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -325,7 +413,10 @@ class Qwen3_8_FlashNextGroupedRMSNorm(nn.Module):
         """
         if hidden_states.shape[-1] != self.hidden_size:
             raise ValueError(f"Expected hidden width {self.hidden_size}, got {hidden_states.shape[-1]}")
-        norm_fn = _grouped_rms_norm_fp32_compiled if hidden_states.is_cuda else _grouped_rms_norm_fp32
+        if self.static_shapes:
+            norm_fn = _grouped_rms_norm_fp32_static
+        else:
+            norm_fn = _grouped_rms_norm_fp32_compiled if hidden_states.is_cuda else _grouped_rms_norm_fp32
         return norm_fn(hidden_states, self.weight, self.group_size, self.eps)
 
     @torch.no_grad()
@@ -360,7 +451,10 @@ class Qwen3_8_FlashNextHyperConnection(nn.Module):
         hc_count: Number of streams.
         lowrank_size: Bottleneck width used to predict read gates.
         rms_norm_eps: Variance epsilon for branch normalization.
-        backend: Linear backend configuration.
+        backend: Linear backend configuration. ``backend.compile_hc`` runs the
+            branch norm and the read and write chains compiled for static
+            shapes; the results are close to the default path, not bitwise
+            identical.
         use_combine: Whether to instantiate the write-side injection weight.
         dtype: Parameter dtype override. If omitted, the backend model dtype is
             resolved by the caller and should be passed explicitly.
@@ -392,12 +486,14 @@ class Qwen3_8_FlashNextHyperConnection(nn.Module):
         self.flat_hidden_size = hidden_size * hc_count
         self.lowrank_size = lowrank_size
         self.use_combine = use_combine
+        self.compile_hc = backend.compile_hc
         parameter_dtype = get_dtype(dtype, torch.bfloat16)
 
         self.hc_norm = Qwen3_8_FlashNextGroupedRMSNorm(
             self.flat_hidden_size,
             group_size=hidden_size,
             eps=rms_norm_eps,
+            static_shapes=self.compile_hc,
         )
         self.input_mix_weight_down = initialize_linear_module(
             backend.linear,
@@ -446,11 +542,8 @@ class Qwen3_8_FlashNextHyperConnection(nn.Module):
         # normalized stream so the caller's residual dtype is preserved.
         projection_input = normalized.to(dtype=self.input_mix_weight_down.weight.dtype)
         gates = F.silu(self.input_mix_weight_down(projection_input) / self.hc_count)
-        gates = torch.sigmoid(self.input_mix_weight_up(gates))
-        mixed = (
-            gates.unflatten(-1, (self.hc_count, self.hidden_size))
-            * normalized.unflatten(-1, (self.hc_count, self.hidden_size))
-        ).mean(dim=-2)
+        read_fn = _hc_read_static if self.compile_hc else _hc_read
+        mixed = read_fn(self.input_mix_weight_up(gates), normalized, self.hc_count)
         residual = Qwen3_8_FlashNextHyperConnectionResidual(hidden_states, normalized)
         return mixed, residual
 
@@ -478,10 +571,8 @@ class Qwen3_8_FlashNextHyperConnection(nn.Module):
         if residual.hidden_states.shape[-1] != self.flat_hidden_size:
             raise ValueError(f"Expected residual width {self.flat_hidden_size}, got {residual.hidden_states.shape[-1]}")
         projection_input = residual.normalized_states.to(dtype=self.block_inject_weight.weight.dtype)
-        injection_gate = 2.0 * torch.sigmoid(self.block_inject_weight(projection_input) / self.hc_count)
-        streams = residual.hidden_states.unflatten(-1, (self.hc_count, self.hidden_size))
-        injection = block_output.unsqueeze(-2) * injection_gate.unsqueeze(-1)
-        return (streams + injection).flatten(-2)
+        write_fn = _hc_write_static if self.compile_hc else _hc_write
+        return write_fn(residual.hidden_states, block_output, self.block_inject_weight(projection_input), self.hc_count)
 
     @torch.no_grad()
     def init_weights(self, init_std: float = 0.02) -> None:
@@ -523,7 +614,12 @@ def _qsa_route_extents(
     """
     kv_length = cp_context.global_sequence_length if cp_context is not None else local_sequence_length
     if packed_cu_seqlens is not None:
-        max_visible_tokens = int(packed_cu_seqlens.diff().max())
+        # The CP context holds a CPU copy of its own boundaries, so the longest document is
+        # found without a device-to-host read in every QSA layer.
+        host_boundaries = None if cp_context is None else cp_context.global_cu_seqlens_cpu
+        if host_boundaries is None or packed_cu_seqlens is not cp_context.global_cu_seqlens:
+            host_boundaries = packed_cu_seqlens
+        max_visible_tokens = int(host_boundaries.diff().max())
     else:
         max_visible_tokens = kv_length
     return max_visible_tokens, kv_length
@@ -535,27 +631,32 @@ class Qwen3_8_FlashNextQSAAttention(Qwen3NextAttention):
     The main query/key/value, output gate, and output projection retain the
     Qwen3-Next equations.  A separate frozen indexer returns logical token IDs,
     then the model-owned QSA dispatcher evaluates only those IDs. CUDA BF16
-    training selects FlexAttention or SM90 CuTe through backend.attn; CPU and
+    training selects FlexAttention, SM90 CuTe, or Blackwell cuDNN through backend.attn; CPU and
     explicit reference backends use the PyTorch oracle. Main Q/K/V remain
     differentiable.
     """
 
-    def __init__(self, config: object, layer_idx: int, backend: BackendConfig) -> None:
+    def __init__(self, config: Qwen3_8_FlashNextTextConfig, layer_idx: int, backend: BackendConfig) -> None:
         # QSA owns its sparse-attention dispatch. The inherited constructor is
         # reused only for projections/norms, but its generic attention factory
-        # does not implement ``flex`` or ``cute``. Give it an isolated SDPA
+        # does not implement ``flex``, ``fa4`` or ``cudnn``. Give it an isolated SDPA
         # copy, then discard the unused callable and retain the real backend.
         parent_backend = replace(backend, attn="sdpa")
         super().__init__(config, layer_idx, parent_backend)
         self.backend = backend
         self.attn_module = None
         self.attn_func = None
+        self.qsa_cuda_kernel = select_qsa_cuda_kernel(backend.attn)
         self._cp_mesh: DeviceMesh | None = None
         self.indexer = Qwen3_8_FlashNextQSAIndexer(config, backend)
+        if backend.attn == "cudnn" and (self.indexer.compress_ratio != 4 or self.indexer.token_budget > 2048):
+            raise ValueError("cuDNN QSA requires indexer_compress_ratio=4 and indexer_budget<=2048")
         self.reuse_routes_on_recompute = bool(getattr(config, "qsa_reuse_routes_on_recompute", True))
 
     def setup_cp_attention(self, cp_mesh: DeviceMesh) -> None:
         """Install the contiguous CP mesh used for QSA K/V exchange."""
+        if self.backend.attn == "cudnn" and cp_mesh.size() > 1:
+            raise ValueError("cuDNN QSA does not support context parallelism; use backend.attn='flex' for CP")
         self._cp_mesh = cp_mesh
 
     def forward(
@@ -565,7 +666,7 @@ class Qwen3_8_FlashNextQSAAttention(Qwen3NextAttention):
         freqs_cis: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
         cp_context: Qwen3_8_FlashNextCPContext | None = None,
-        **attn_kwargs: object,
+        **attn_kwargs: Unpack[_AttentionKwargs],
     ) -> torch.Tensor:
         """Select compressed blocks and run model-owned sparse GQA.
 
@@ -653,15 +754,15 @@ class Qwen3_8_FlashNextQSAAttention(Qwen3NextAttention):
             key = qwen3_8_flash_next_cp_all_gather(key, cp_context, sequence_dim=1, differentiable=True)
             value = qwen3_8_flash_next_cp_all_gather(value, cp_context, sequence_dim=1, differentiable=True)
 
-        # One dispatcher serves dense, packed, and CP layouts: routes are
-        # global K/V coordinates and both CUDA backends accept S_q != S_kv, so
-        # packed rows need no dedicated kernel path. CPU keeps the oracle.
+        # Routes use global K/V coordinates for dense, packed, and CP layouts.
+        # Flex/FA4 support unequal Q/KV extents; cuDNN rejects CP at setup.
+        # Packed rows need no dedicated dispatcher. CPU keeps the oracle.
         attn_output = qsa_gqa_attention(
             query,
             key,
             value,
             selected_token_ids,
-            backend=self.backend.attn,
+            cuda_kernel=self.qsa_cuda_kernel,
             softmax_scale=self.scaling,
             flex_mask=flex_mask,
         )
@@ -752,8 +853,8 @@ class Qwen3_8_FlashNextDecoderLayer(nn.Module):
     def __init__(
         self,
         layer_idx: int,
-        config: object,
-        moe_config: object,
+        config: Qwen3_8_FlashNextTextConfig,
+        moe_config: MoEConfig,
         backend: BackendConfig,
         *,
         ple: nn.Module | None = None,
@@ -846,7 +947,7 @@ class Qwen3_8_FlashNextDecoderLayer(nn.Module):
         padding_mask: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
         cp_context: Qwen3_8_FlashNextCPContext | None = None,
-        **attn_kwargs: object,
+        **attn_kwargs: Unpack[_AttentionKwargs],
     ) -> torch.Tensor:
         """Run PLE, attention/GDN, and top-10 MoE updates.
 
@@ -886,8 +987,10 @@ class Qwen3_8_FlashNextDecoderLayer(nn.Module):
         attn_input, attn_residual = self.attn_hyper_connection.mix(hidden_states)
         if self.layer_type == "linear_attention":
             packed_cu_seqlens = attn_kwargs.get("cu_seqlens")
+            packed_cu_seqlens_cpu = None
             if packed_cu_seqlens is None and cp_context is not None:
                 packed_cu_seqlens = getattr(cp_context, "global_cu_seqlens", None)
+                packed_cu_seqlens_cpu = cp_context.global_cu_seqlens_cpu
             if isinstance(packed_cu_seqlens, torch.Tensor):
                 packed_cu_seqlens = packed_cu_seqlens.to(torch.long)
             attn_output = self.linear_attn(
@@ -895,6 +998,7 @@ class Qwen3_8_FlashNextDecoderLayer(nn.Module):
                 attention_mask=attention_mask,
                 position_ids=position_ids,
                 cu_seqlens=packed_cu_seqlens,
+                cu_seqlens_cpu=packed_cu_seqlens_cpu,
             )
         else:
             qsa_mask = attention_mask
@@ -959,6 +1063,8 @@ class Qwen3_8_FlashNextDecoderLayer(nn.Module):
         else:
             self.linear_attn.dt_bias.fill_(1.0)
             self.linear_attn.A_log.uniform_(0, 16).log_()
+            # Match HF's PreTrainedModel._init_weights for this nn.Conv1d (normal), not torch's default
+            nn.init.normal_(self.linear_attn.conv1d.weight, mean=0.0, std=init_std)
             for linear in (
                 self.linear_attn.in_proj_qkv,
                 self.linear_attn.in_proj_z,

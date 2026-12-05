@@ -68,6 +68,13 @@ navigation:
                 path: ../../model-coverage/llm/allenai/olmo2.mdx
               - page: "OLMoE-1B-7B-0924"
                 path: ../../model-coverage/llm/allenai/olmoe.mdx
+          - section: "Amazon"
+            icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRrABAABXRUJQVlA4TKMBAAAvE8AEAIfjIJIkReo5fvT1/lUw88902XAbgG3bgHQb/f8t/sfpvUcE4DaSJEXqYz7pHvw37lXmn+ma/8CUBUAhAgCkQpOF3/8Pw4IAy7Bgw5AKhFlmGZAALDTV6ofa2PeYX5oopMKbL//uTRm++Pq3HyJl//HVy0t30/5ozNF8Guk6ChTavhQoRJaaKDyeD9/2BeV0OcsWigEX7o8bSn78kfGvkBUEGJDQoPCvZBmAhWo/qWRJWDBsg6lCoEE4hErv34cMDIQSSOMrRjJMMCxF+7YvM0EAAQJhJ1CQbdGvtveT1/NjszSUlcalRo11bnoNxrE1anVbvwDLtm3T0cqObdsp27btlG30/9toQET/J4B/WEgSQkJCAhCAeF8gHK04/XYPTZZABI8HrwcNX40eXNQPO4/Wum+mN7YGzk5abFObx4vjE6tz86dtS5Njvbf9Kz3uy+3dmZGh2fP6zt513/768uBCF83tlVjcFw50RKtvtcYGWzDkAkovxSSQLb/meF8WQ+Hp7v7h8Tmf1vuACRKZTIovmswAJpPxU2A1Gq384wA="/></svg>'
+            slug: amazon
+            path: ../../model-coverage/llm/amazon/index.mdx
+            contents:
+              - page: "Ergo"
+                path: ../../model-coverage/llm/amazon/ergo.mdx
           - section: "BAAI"
             icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRkwCAABXRUJQVlA4TD8CAAAvE8AEAG8FoY0kSVLUrA7R4TjUR+j/eiozaECOJNlVVPNQV0zBb67YpXffFzPTDTuSJFdRzQIu4f8/vojTt2K65j+0MQQgDAEIpAHSEGFpiB6+mDFAuQ6aKITyP8SHQEtJAamtpJAqVKo1DftietixWJAAoYKRUira4bxRMCIr1tN1LnPE/6vFwXp1xTDH4Xf+OLP9vLekmpFC9tiMtlRQw9/yrwlqCEfXcpYtDYjfT2sjlqsMgCzpgpFscbCX7XaMKRDNvUAJARHK4QgCvdxjexNVkPhb/rx/P9kypALj7kPH9rF1KGk5oGK63Cz/c9Iqknb2BUNDoKSiivXxu/x7ez79zen18dDLREAaKlGIEOqoWlsZS6JJa8adhxE6UsF+NZSJMlGIcg38b8v3/49UC+3etq3j5KSxvT3f7h4xPF0BiLZtm272RVzbVmqbqW1bSW03qG3bxl+6/YGI/k8A/jXnnAKg/APOAXAAoPiUAASAt1xuAUosXRgAONgDAqfsrNx8R47kphBiDJuyYivYFsXFpjT6wamiKhNGiKmtiyZ2JYqk9GpfxJeG1bvDtDBRkQfbgrTUnBov64YElGcIw1ucPZtDDSsjI6I8YB60DLcA+AQCwa7wP3g/Mdu9Pl3bODo+x/7tJfYuDhdnJ18fp5ae7uYm+rbGOobfunS98xrt6sP0wv3NgK5TPNrWLesZV88MqVeUgyNnV/2qZ/327dYdpeplfdMAUrFQIpRAIhLCRA9fZ/iUMcY++W32owA="/></svg>'
             slug: baai
@@ -93,6 +100,8 @@ navigation:
                 path: ../../model-coverage/llm/baidu/ernie4-5.mdx
               - page: "ERNIE-4.5-21B-A3B-PT"
                 path: ../../model-coverage/llm/baidu/ernie-4-5-21b-a3b-pt.mdx
+              - page: "ERNIE-5.5-Flash-Base-BF16"
+                path: ../../model-coverage/llm/baidu/ernie-5-5-flash-base-bf16.mdx
           - section: "BigCode"
             icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRogDAABXRUJQVlA4THsDAAAvE8AEEA0obNu2TUHKbiP6HxF1K+BX/QcKMCCTtgm751/o7gkx2rZt0hqqioqmJpKkaMLj/8EFCMC/BeKLUdH/AMDjUQI8/BIlFoh/f/SYr6rI2wPb3m4dgBzZtlVbmWvf7y64u7tbB4jIiKifERFqZH2xDkAD3B0yd3d7cs89e3/phNza2hTJeV911U7XLDMzWcwospTC5qEImBWEYpAvS/76YpbHXDX1y5Ek2bWV7D73oSxMuf/1YWk47TiSJCdKNG5hEj9eGltxQJ8chW3bIKXhJYvytw6lD63GJCABAIEJhxAmQgQAAID8RV5RrCGDihQYZ4hU+KcwMFGDCgTAOIUypAmSjW8BGWFMi9fec//9vcTfC7WDayZX6WJcIEESmPFOIGj3fPpTdcXRz39tP2PhtevYj//2X/8ngYmJFgQAICpIhIEbx7b+WNIbqVEd/6g1SH85/vCTH44CAMTEl8OAmFJPgs8/58Aui3vjn6doUaiy42T+4U++uq2ycBAACINSsa+DLc3rd0d8TxX1ywBX8lG0KCC1eOJjRo6uHActepgsUGAgoswNGFmp//FotcmhvFQAgkSrKysV7ur8Ea1uGi4MxuxEG8jVv3BUbYf7x28dtVgtxM0fb73lUftXWTQSpeJ85zvfVQYwZlOKkf9s/VaN+kDHrY/XtWfTmupdfHylpjXqwuO4+eSh8PKv1B5mt6ZUCUJliofx+Dh6tIWXVB/f/x05X958uff7nYWjl8fyVF+/0Ag0I8P5Mc8HTLgKohXuwVTHhefXr3Bs23xvxeoHz+tJfmZ01ffBWXR5dp0eJfz4UGebnGpFITCAUPQQnzIX7xAcqUH//PEHUHR4YMwf+e/0d/L4UVw8o10lFQwAZNGh6F+GEM1CCqEqQuOUwBhTmJt2sWh2yowAACSqwmA8uiceHl6yJ1Eu8CVGeaSQwrgG4mPqGFU+RABAKMzF/3xdvXpduhLvnh7OQ9Xx6hXfPrDlkMzU3s3lU9piPXlW7W04ACAwJKpEqihTbO2P1f8+ejP33U2rutXyMutVf///dS4hUfiyCgzYF6QgAAlTZOiJMaWzXqV/cjlaiKZmuONhxI+/VwvjBgYIWKA8IgkAASMLt6hEq5VEKKxEcoHRIsIFBIyIYHe4tGCD7HAPqKhGViJCEW5UjqhGFBAalYALEqKHywQA"/></svg>'
             slug: bigcode
@@ -216,6 +225,13 @@ navigation:
             contents:
               - page: "EXAONE-3.0-7.8B-Instruct"
                 path: ../../model-coverage/llm/lgai-exaone/exaone.mdx
+          - section: "LiquidAI"
+            icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRjgCAABXRUJQVlA4TCwCAAAvE8AEEAfkppEkScrlD/a8+avSOg6M27aRpO2/2P3NbYtx2zaStP0Xu7+5bbmqbVtV5rm4BuAbQtC/gnsH93sSSCCBVAEJJJBAAi0ggAIEEEAf2AAVeAF/4AwkkMABWAB/4An8kgCa3/fNgRkwBbrABCgqoKqAokpS1QBC1TbPOdF2rF5UbSWx9041qlAqFZD33mhrjCGJJFR7b0m897SVhCqJtlSq9x5VEm2996jee9pSpbXmpNa2JQkVUNuGmmpRjTHceyWx1vL7f0kksdZy76VK4pxjrUWtqralrSTaakvVVlvvPfdeSaj+k4BEbdsLPXrbNG3e37aS2rbX7Nrs2qg10/lOvTqGiP4TCFCEA3ohImGJ5jJ1reuZXFTCIiKhsBSSJK9eIZksSDgkoYhkyUZH/8b/nvYGmZXImWnVyUfAE3YqfVopURtrR+8e+rvjgTWaRYkmjKLj5zdvgXU6KpOI5nm6S9i+seVj9bTMp4wKbN9vDw8ewv/VawNlUjEax2fwNgd6//l4SmcYa6ENJvc8rJE34e1OBJatJ/ADjr91Whd8OcY6T4jRXMEhLrPTcdk7wC3DWNqor/4Rpp21dgr4/lqZap7qOg5xja6Lc+/u3B9WzEdrRn2E92e2kyNr7/9+6ja1qBSpZ/aPgNtLG4A/plmUM9+/BF7d28MOHusLhAQ/n78Ampp/kJWTnbosJ12wsri4MD+ULJ+6PON8MJeJt7XFM7lBCYsI"/></svg>'
+            slug: liquidai
+            path: ../../model-coverage/llm/liquidai/index.mdx
+            contents:
+              - page: "LFM3-1.7B"
+                path: ../../model-coverage/llm/liquidai/lfm3-1-7b.mdx
           - section: "Meta"
             icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRjoCAABXRUJQVlA4TC4CAAAvE8AEEN/jqJEkR8qe9YbTAl4+B+C+9/WmO2k4iCRJkbJnn8G/xjfA0I5j25aNfe79PYYSEaE4pWCkjH5z73Fc29bx3D+2bVvDFJBhVopJCakvU9u29b4vgABD4IToAekX9A/fBAow4FOA4hFRlqusEAz8A0eKGykTgoHXQqgvYiACIiACEiCaIRaxBr+IJY6GNBoRorZsBQ5pIBVtiXwnGtj6gieJdkQEtvx9bhAH5IiJfEom9BV2IQzFrxHjWirwy2w/urU6drfHLRnGqhBCJCUxUWTG+u9t/Efwd+JrVLD9vetn6qYQG7GEtJ6XNkcLe+msPySmjeax/O9Xmb+13XczeYTes/e3j97+PPn3OvIdL+rGT9Og+ni4Rqji2JLxUbsmN7jHdFXYWoIoDd9x3UFMkrJd7ivP6P/A53vx5dv1Ffqfbsvtdtb207N6vS+SA8qb9xMQbds23eS8m9o8r6+2rdS2bdvGa9ffx/mCiP5PADEvHj+RUNQCFwwYCaJQCKoYL0gA5XxrY/MUhtPSR94tC1C5XFs/2Js9KUspb0utUvVjf/GMi+2F8RKYSuoEPrma++GWm6Xd7ziHpgYBm/uZOy2gYnLliHltzx0Aw9PrquBLLD38vYaenD74ZHRMXTurmq/lHXV78zrApjm7mMqkbuV4+gFfchcYBhNqGuNb+fiMe8x/rqsvAtTTkpkxhMs/by8Ttf0EdhwEEPgDCeCCwd9SUAKLENQSYhg="/></svg>'
             slug: meta
@@ -253,15 +269,15 @@ navigation:
                 path: ../../model-coverage/llm/microsoft/phi3.mdx
           - section: "MiniMax AI"
             icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRtwCAABXRUJQVlA4TNACAAAvE8AEAAEFbdswSvfHn/E0DhH9nwBFdyv0wx40UNQ2khMUW66GP7Z7HxYlkSQ5DQ++f1kRn4JHERJI2vj17/z+xwMwPhKUYSKhKA0ZzIdqdWp+EGJ3Zv/PpJClbZNpO39V9ep1bNs+J/YAsu9iOwM4g8hMNAXrKpe2bRsLvSqYRD1PILWRJEhyZN/z+FM8FDclt7ZtVcvWPp9kuGQUQAuWWkYdtEFKU/Ti7vxyvrt35NDfJYXLElyimrM0fEhNG+7FZdKSZZGGsDwcawD/oMDf+/rRN5Uf+/l+X2SwcDEOCRHAIAawgBg7drpxR2G95o62deYOFh5czAwHYEaVqF91axul9rq23bqN0g577Og5fy0rCQ4zBB04iNLJ3kLGA9dPu6+19Ljrp598Ti7hYiQQAIcGpZBrse/3akG8RdzcmxUlNvcSTtuP2avKT0GgIAAdRB/+v/qWTOqbOEm1BqCRoqNEqxdqfPULLCAkLYT1P/ufVT4XVZaAf6Dv/CUpADO6MH6lZdNKfFWONBmDABgRk4OZmU6mOITLq5NH1aJBSBAmCOPHAegXFTOzguJ0f9qP7CH09aiMU/yhOPlZLXqpPk4at6h8FABwIGnE1IC8JGXVZk9XpTeNUdb0lNkjnDl+Pv0UUoAh6IJDQzRt1F1Pv8nZsvf+Txo3X47c9Mn5ddBMBDEAh66QALch/usc1hV1VWNRvrLxaVWV3cRDAYAgAIRQIJ3rNDdQl9WUP89VT8z4RsQFyxUpAIRElGO2SVX+aETn5OWH1D5asqTq844lXFZdLf7fy/wjAHTRxFQDhm8Svu762U6XN1WFRZHfu12yowO7WN25LwmIQLqCuHS4PNzNCru5/vBe++Zg8bRFvszf/vvd1Fv/1vN7qiAFxEAhnRvxKvSXsx/a/6hFPLuX0B/JvuLl0oMPBYADME8yR8z5v6tF8+AlEhlcZPHQBBg="/></svg>'
-            slug: minimax
-            path: ../../model-coverage/llm/minimax/index.mdx
+            slug: MiniMaxAI
+            path: ../../model-coverage/llm/MiniMaxAI/index.mdx
             contents:
               - page: "MiniMax-M2.1"
-                path: ../../model-coverage/llm/minimax/minimax-m2.mdx
+                path: ../../model-coverage/llm/MiniMaxAI/minimax-m2-1.mdx
               - page: "MiniMax-M2.5"
-                path: ../../model-coverage/llm/minimax/minimax-m2-5.mdx
+                path: ../../model-coverage/llm/MiniMaxAI/minimax-m2-5.mdx
               - page: "MiniMax-M2.7"
-                path: ../../model-coverage/llm/minimax/minimax-m2-7.mdx
+                path: ../../model-coverage/llm/MiniMaxAI/minimax-m2-7.mdx
           - section: "Mistral AI"
             icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRp4CAABXRUJQVlA4TJECAAAvE8AEED/lNpJkV5m9Jz9aWbjknxi+hvc2DbeR7NbNAhRSh+4/dz2uw+GXBGBFki0ryr73PbZ/lOBfAjpWBzBzG25t26qqhbu7QwU0QSH0QxEMMgahQ0wFRO4u312uBMMABjAawAASdB1KAW/w9uENDoSbABsTRvAwXBySZqftGShAIIdvAQ0jQIMyT+Yc4RlWSofJu0M8aIqvGJ+DxmLUyjVc62v8t2BhUhyTl2PNstSR1zApcJkmUiWoHKPI8cxqNINMwiJbYIkQ8+9XYcXR17G27u+EUhnwH8tcuyMZy7fH8Y7hti+VPOMp/H3lHC/H9Z2ACgwYD2IKSgDGANDCIBCgTBT69jeg+ZxfMwRxNV99xAaCIDINQU0IvmqENyenxOC2mun5oFItnvSm9IUcDV8Zu+tztgpjYRRMXhp+YS/kMk/wkvhLAIaAR0eIt6t+kfGGCPBNK2t+TbDyEzhEwaTeWMd2/b4N+9vP7k5CMDBaZgWEvcLxVT/Dy9CgOyUMRi31vd3qetwVTxoQbds23cSq21i1bVuxjdq2bdt293++lzHyCRH9nwAEndXBCtDRESiozJPHO7L78wc6gYXTg+frzTWAsXnzdHgGJuH26PUKpJcvxxdkG/vbU7PzKtXczPTW3jo6CD0ry6s7k8DE7urS4gJZ93D/6MCYyTg+ONI31EvW2eawtts9bnu7zWI1B/C7XV630+nxuF0+kj9aUX2NxqCvrdYZtFV1xTQ1APyWVjahtay8GS0VJV0AkPqTkVeY853V2JD9lVuQn/mTAiRywsWCSG4sEMeOEIrCOAlAEk8pk8hD09Xq+BCFVKbkJQNR7598Pv8jGohJ++TzP9/fEGQK9Z9IASj/RCoFwQUA"/></svg>'
             slug: mistralai
@@ -292,10 +308,19 @@ navigation:
                 path: ../../model-coverage/llm/moonshotai/kimi-k2-base.mdx
               - page: "Kimi-K3"
                 path: ../../model-coverage/llm/moonshotai/kimi-k3.mdx
+              - page: "Kimi-K3.1-Pro"
+                path: ../../model-coverage/llm/moonshotai/kimi-k31-pro.mdx
               - page: "Kimi-Linear-48B-A3B-Instruct"
-                path: ../../model-coverage/llm/moonshotai/kimi-linear.mdx
+                path: ../../model-coverage/llm/moonshotai/kimi-linear-48b-a3b-instruct.mdx
               - page: "Moonlight-16B-A3B"
                 path: ../../model-coverage/llm/moonshotai/moonlight.mdx
+          - section: "Nanbeige"
+            icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRmICAABXRUJQVlA4TFYCAAAvE8AEAPflto0kR6pV1uXvfYyPN09N16sg3EaSJEU1EPhvBV6hn3ga70wX00aSHPUZ9MF/oA+fndnp+a+Dx0qAgSACMUEKAkSBFiXegkFEQpRAQ4GhELVCBiABAmQB1Ktb6/D8/6I0UAEqVXWYCCASIBQsSAdEbEyAKNQ25VwgIhqNKYIDtGpqgu9qSpUpMWpCcHdBOUqBSJARhoWGqKY6BCAVKqISSSFSVJS5ShDduYzO99ivReL8rv3err5IRGlTfezPdveV4PoOCUQihCgqE4JMUWhI00SpRiRSCZoQCVRGiUCIKARIgE2lqEAgBTSCJhoIQgkQlAQIAQjRADQCEQgkgAZCAI0IJAAJKKhAf8G2Prp67K/X72OAIACAwcR2Q7ZdQ27ZLds2ll3LdrNtZX/O9YK7iP4rcNtGGfMOfsH6Db78LzAoAFxACMAV42uKr72+f3wGAD5ca7gfgiHby3kvKK6oqa2uKspPajJQWPBcsOVvYW0JbQC0srQzSr05o4DrW2FPe3N9JbGktLyhtX3oSX/7ME6a3dk/PIInAJyeHB+Qp0ljoy5INwTK1d3TB0IvPzQKiUY4+wYGhUVEx2LwODwuARMTFR4aHBCy+yo5Z6sUQo1OLlIr6FTB5cbqZln24nAikV/31reekr42kNmhUUx52E70msdJ08y6Vpwc5rpN4nmMGW/byV7TSGmyceeyo/18tylWyFoqzFoYITRK2jL6t/NyyYOEFjGLd/sgVt4Z2Po7Be8W8pRAz2ZBGmQxKFeQQWEwKeDjCN/+GwfAPyEE"/></svg>'
+            slug: nanbeige
+            path: ../../model-coverage/llm/nanbeige/index.mdx
+            contents:
+              - page: "Nanbeige4.3-33B"
+                path: ../../model-coverage/llm/nanbeige/nanbeige4-3-33b.mdx
           - section: "NVIDIA"
             icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRiACAABXRUJQVlA4TBQCAAAvE8AEAJfkqI0kScqsnnueQ2QZLH9Ic1QGDceR5MbNLgSAsv10OA7C+Qeim8A6biRJkapheX/rypp9PpxBzHc9VPMfiAVCIJABEUgEAFGRTCEIOnlLIUJUS+dtd19/MxO62rPJDFRIVUaTDgjy/NDNd96lkr4+MjNAJmQWmT+gkRrUUIr+oTOR6IIGgYBChasQGgCpoousYIAhCiAUDZAgAqsBJJC6kgBRRGaVElbSs4iCir7zKg9hWR9PUfZtN+qiZXgKKfkeYAIFCL4L/D+Y3JliW0dl6njP1jEYiylT52chCgPaZrtnbavZ1f+3W8fg+m5MMUdncrdkrwhALNmbwwjKFNvo2czkrkimEM3sZore8Z4t2ZvcmWJyN7mb3JmiTJnCFEv2RPj50YhBuVgsw1Z9nACibdumm/1wYttOldpGUtupbdu29cuNvyCi/xOAVGckEblYGCnilwKmptZgdc2nG1wUGLzZLc39I0OjjZBE4DlXgz8nM9fR1jdYEYmDvddZ780oqrUMh8sjgZO1BwrTB4Jp3b7OUBQexo5AcX5eidXWVRcFAuizCkrLvnrCYyESR/pv/q36+/mu9ICJoJhf0upUa+rVZWiwIAcgxOTm0cH98+H53snVxcr6O0QQ4u12+nh/52P7dHzj7Hp3S8myhJmJuamXx8Wnm8vp14fZuwWwSDBLLJGQJaGQiEgYIVUB"/></svg>'
             slug: nvidia
@@ -376,6 +401,8 @@ navigation:
                 path: ../../model-coverage/llm/qwen/qwen2-moe.mdx
               - page: "Qwen2.5-0.5B"
                 path: ../../model-coverage/llm/qwen/qwen2-5-0-5b.mdx
+              - page: "Qwen2.5-1.5B"
+                path: ../../model-coverage/llm/qwen/qwen2-5-1-5b.mdx
               - page: "Qwen2.5-32B-Instruct"
                 path: ../../model-coverage/llm/qwen/qwen2-5-32b-instruct.mdx
               - page: "Qwen2.5-3B"
@@ -404,6 +431,13 @@ navigation:
                 path: ../../model-coverage/llm/qwen/qwen3-8-flash-next.mdx
               - page: "QwQ-32B"
                 path: ../../model-coverage/llm/qwen/qwq-32b.mdx
+          - section: "RecursiveSI"
+            icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRg4BAABXRUJQVlA4TAIBAAAvE8AEEHU4biRJkc5/d+97UhwNeVC9GAHHtrVjz2/bZmfbtm3/HWJOIaVtjiFtViagWaRN9edV4LaNkvEx/CJJQMEyll82TCpPNjdEqvp5CSsyvNrMyd1LIOLJO024tcgTsB6OAf9OsSBlFdA6yR7nFsDp19qNrSkA+Z3UOmdez9PXFSot+tY5BEzA7fkETh+0UDwGKKD1jzkWA4Rdf94oEDjtflKwf0wx2HGlOB8QZk0COsYWM8RNGJNcmwGWVxUZtFoniqokDEel2R1ihmRTDANPVRAqoA32LazvxIgS8ujdt3INmILzaPTf9Abl8+NWgnXw9qkg8P7+aP0vkwJPXwI="/></svg>'
+            slug: recursivesi
+            path: ../../model-coverage/llm/recursivesi/index.mdx
+            contents:
+              - page: "flint"
+                path: ../../model-coverage/llm/recursivesi/flint.mdx
           - section: "Reflection AI"
             icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRnABAABXRUJQVlA4TGMBAAAvE8AEAB/jppEkScrxlj+8A3Hn/dcdNNxGkqRIteL5b9e5QRrj/3Q5biRJkXLZf8/Wj9W+4LC7cv6DJk6LUAg66leFmmr34bCJ53LZKt/nbdMe82l+f//6I2797qhJFM2/adi0+QpD9A9CqhRpEHyvDwQBHKXaolCC8TreNo3YxPyLtCpGZBAhBhGDGEgjQkDiACgRgwwgEQIiCoBECIOIRAyARASVAEKhFBEDIMW4us1pEzgOAMBsrk1t27aN2LXt/ZeIXh0gov8K27ZtsnfSnkFR5F8iIZukBDi55GGSnOL0FJfzhm92TwT8OiKfLy7lbd0fC6bn97DV7GwvJcT1vd3bM1ItqoEG2A8iwNds7jlhhyk3MOoN2tIZESGTf4+ZYdKlEkBXvsAkSfI9z+D8iFYKEICAbS8JI5uaLx5IzG4hi8nRWssad0yjcyLh9270Xih8DLn6yf4KJRUQk//pfyIJAA=="/></svg>'
             slug: reflection
@@ -428,6 +462,9 @@ navigation:
               - page: "Step-5-Preview"
                 path: ../../model-coverage/llm/stepfun-ai/step-5-preview.mdx
                 slug: Step-5-Preview
+              - page: "Step-5-Preview-BF16"
+                path: ../../model-coverage/llm/stepfun-ai/step-5-preview-bf16.mdx
+                slug: Step-5-Preview-BF16
           - section: "Tencent"
             icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRkYBAABXRUJQVlA4TDoBAAAvE8AEAK/iOJIkR6kacfqHV3hPYIzWYASDRpIU9ewcw0t4/wpewNuiOGokyZEy2/Dntyz2Z+9q/skmbdYk7SF7jgIIAeiPgyQgRL8nFC8gIQKhECCAFF4KhACnBxd+dmcs/1AKReZWBfinKjoERQcqgTIDIpMw0gr/VCnhlhmpPwMvQWlohfgzpAMpKGMvASL9mZCWOfz/1Oqmpz7lNbQwSoTuXLZjdVrdJTjep8MVcCTbtul8+yc3uA+xbds25z+ctNKP6P8E+APwt32/IACg43I/B2ReCsgALS/E86ddQZA9hhQzHF1yjXTEG04sJ7NVbzPuzNvrxWA7fdXFkHY4Pz7P5vuZvN73t+7lGEUINlKjciVTavVzw+I3W6taBEAxJUO2VVFURUM1FQ18AAw5ZUg5o5xSZBT+OA=="/></svg>'
             slug: tencent
@@ -437,6 +474,8 @@ navigation:
                 path: ../../model-coverage/llm/tencent/hy-mt2.mdx
               - page: "Hy3-preview"
                 path: ../../model-coverage/llm/tencent/hy3.mdx
+              - page: "Hy4-flash"
+                path: ../../model-coverage/llm/tencent/hy4-flash.mdx
           - section: "TII"
             icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRqoBAABXRUJQVlA4TJ4BAAAvE8AEAH/jIJJkpxqyAjRiFyn8HO5214bjRpIUKQfsXP+/cHzVnQ7bSFKkquP8k4WHqfmP2ABEACIAwsAIGBgABAJRAxQUBRqAjTotUqNbLSI6wwJiVQU3fv8REIeFhE3VBhH0/f+FMNCFCIQb8Fe1MrEYkqo0Q16WrXHqetwqCKkCY6WxAm0b/9eryBA1kejOJ1IlLPBHrRgJFaRMUGGM4vMF5N2HmH/0zUENDVT0/GDnY5wYyGDO8xD0/W3+H7B+pnsB4h/9hCI5jgeg27ZtvFn3nvB+cVKbqW03dWrb9vv//vgIEf2fANwlH9YEGvYhtK+NVKOUJ03d+OrZgkF5cazYOC2IchF7Lq+Y3TXiYizLYMCwN0wYUKQvbq6vJh87xx6aG44Qh8zW2/v24u/A0k83x7VoAG3dviRmvntLn1263ILYVPruNTX93Vf6Kupyq5NO3H8kp/76l3+KnNSgHaz/S6vnuWP0qanxEMHZGDBg2B8k6iKC5PIwt2NC+KzcPMhGlAdN/cT6+byFwqPQtjJURSyO/zB+JR/WOAM="/></svg>'
             slug: tiiuae
@@ -537,6 +576,13 @@ navigation:
             contents:
               - page: "SmolVLM-Instruct"
                 path: ../../model-coverage/vlm/huggingfacetb/smolvlm.mdx
+          - section: "LiquidAI"
+            icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRjgCAABXRUJQVlA4TCwCAAAvE8AEEAfkppEkScrlD/a8+avSOg6M27aRpO2/2P3NbYtx2zaStP0Xu7+5bbmqbVtV5rm4BuAbQtC/gnsH93sSSCCBVAEJJJBAAi0ggAIEEEAf2AAVeAF/4AwkkMABWAB/4An8kgCa3/fNgRkwBbrABCgqoKqAokpS1QBC1TbPOdF2rF5UbSWx9041qlAqFZD33mhrjCGJJFR7b0m897SVhCqJtlSq9x5VEm2996jee9pSpbXmpNa2JQkVUNuGmmpRjTHceyWx1vL7f0kksdZy76VK4pxjrUWtqralrSTaakvVVlvvPfdeSaj+k4BEbdsLPXrbNG3e37aS2rbX7Nrs2qg10/lOvTqGiP4TCFCEA3ohImGJ5jJ1reuZXFTCIiKhsBSSJK9eIZksSDgkoYhkyUZH/8b/nvYGmZXImWnVyUfAE3YqfVopURtrR+8e+rvjgTWaRYkmjKLj5zdvgXU6KpOI5nm6S9i+seVj9bTMp4wKbN9vDw8ewv/VawNlUjEax2fwNgd6//l4SmcYa6ENJvc8rJE34e1OBJatJ/ADjr91Whd8OcY6T4jRXMEhLrPTcdk7wC3DWNqor/4Rpp21dgr4/lqZap7qOg5xja6Lc+/u3B9WzEdrRn2E92e2kyNr7/9+6ja1qBSpZ/aPgNtLG4A/plmUM9+/BF7d28MOHusLhAQ/n78Ampp/kJWTnbosJ12wsri4MD+ULJ+6PON8MJeJt7XFM7lBCYsI"/></svg>'
+            slug: liquidai
+            path: ../../model-coverage/vlm/liquidai/index.mdx
+            contents:
+              - page: "LFM3-VL-2B"
+                path: ../../model-coverage/vlm/liquidai/lfm3-vl-2b.mdx
           - section: "LLaVA HF"
             icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRqwDAABXRUJQVlA4TKADAAAvE8AEANVItrXt2Jsvtm07mdm2bae27X7/+7yxbbu220PoyT217c6eemRjIMe2bdO25tp4tm3bdgX8XsQKKHvftm3b9o9t27b/v95Lrq1txx7d9/08X+wcUGqfgVGmTe9U6W3bqcwxKtu2Z77/e/sfnMmNgB3YRMGdlL6Ts3botO0yE4h3AMbZPnwACK89BmPIDRnInaz5bhV2nlVte3/sdP96WWF1AAiJCJGzgI1D1GBRlUeqrPdb5Lo3s9aMDXa1zpp6vjEhqrcEiRA3RESiW8DGycAotTg4jP2tefi3zMVE6RaVTkvpUMpi4q8lQaoyBCYBBCARAluFkajMupwp/lb2N7KtD/IDIcLXCn9HrgkWnqUmGxmTEJE48w4jq3JF+QkqTHHdDNfZ9k/j0V/FKvOMT08s8cVBrHGSEX4jMugrAhuHuHFRc1WwzPdSYKh+/ifch8karg0hCK+0eM1vgdOYIAELbwHbrStY+19bwhk8k/L3gnAVgSNq+cEKuzakxCuqfzHfuNLqjMiZSHcQv4paDV98UamkPgSpZ8FvMtpfWlZ3UPkca3/7HnTk/s6SW9X2FCMRfkUkJlT3M0oa/UPalVjdeZY07tWa/ETv4T/Z33HG1m2vc5eSV1ytt/xlrjQgXPnKIeJGb2r+ePrEp0/nLhwrW7ig8SLIfYDhk08w0B11ZD9tydkO/z8TJT1dwZdFRxY3AQC6xWANf+PUZTddbt8+V1K6eFaf9H8avf6QsXVjd1M1G25L37hb0997Oqqlin6AcWC78pexvtb9TuY1v8vctno+uaRo1ZzOp6/mL96Enz3O2bF8vL6qu69Z0jVT+Vc7OAOBfZRsFByFRsmHRDRpM5/NsdXNx/PmTQaduGR38bHwTgYL/gSNvdXfU9dRtzNuyRwWGoFGwN2kXcD/GeIu5rSA2ehgPJCfNfrqSFv9cNINt+wsE4Ps4mK/yWdTWUO7nOmTgjPgDPBxEpgARgm7nKoMNaEBkr/RrIZfc7sWp6yJgzYtT7SDMj0ZYSkZR6yaIo2Df2YYk4QxwiBwe7GnK5PFE+PdXCsnM0JSS1FQiqbIKYBW7irWXqN0dQzYDU4D48Cfl04aZooOSiYSZhzeOEo6SSpJKSk9NPCUi0a7wAxhD7gLoH1AhZCfpKeWh6a7Dm6akVIisYKUS4qWTJNcLtguOE3YDewBbtzYBe4l7RbslWgQqFfqEfo5Do7D9sMOQofAo8SDwNOn"/></svg>'
             slug: llava-hf
@@ -568,14 +614,16 @@ navigation:
               - page: "Muse-Glimmer-30B"
                 path: ../../model-coverage/vlm/meta-models/muse_glimmer.mdx
               - page: "Muse-Spark-open-816B-A42B"
-                path: ../../model-coverage/vlm/meta-models/muse_spark_open.mdx
+                path: ../../model-coverage/vlm/meta-models/muse-spark-open-816b-a42b.mdx
           - section: "MiniMax AI"
             icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRtwCAABXRUJQVlA4TNACAAAvE8AEAAEFbdswSvfHn/E0DhH9nwBFdyv0wx40UNQ2khMUW66GP7Z7HxYlkSQ5DQ++f1kRn4JHERJI2vj17/z+xwMwPhKUYSKhKA0ZzIdqdWp+EGJ3Zv/PpJClbZNpO39V9ep1bNs+J/YAsu9iOwM4g8hMNAXrKpe2bRsLvSqYRD1PILWRJEhyZN/z+FM8FDclt7ZtVcvWPp9kuGQUQAuWWkYdtEFKU/Ti7vxyvrt35NDfJYXLElyimrM0fEhNG+7FZdKSZZGGsDwcawD/oMDf+/rRN5Uf+/l+X2SwcDEOCRHAIAawgBg7drpxR2G95o62deYOFh5czAwHYEaVqF91axul9rq23bqN0g577Og5fy0rCQ4zBB04iNLJ3kLGA9dPu6+19Ljrp598Ti7hYiQQAIcGpZBrse/3akG8RdzcmxUlNvcSTtuP2avKT0GgIAAdRB/+v/qWTOqbOEm1BqCRoqNEqxdqfPULLCAkLYT1P/ufVT4XVZaAf6Dv/CUpADO6MH6lZdNKfFWONBmDABgRk4OZmU6mOITLq5NH1aJBSBAmCOPHAegXFTOzguJ0f9qP7CH09aiMU/yhOPlZLXqpPk4at6h8FABwIGnE1IC8JGXVZk9XpTeNUdb0lNkjnDl+Pv0UUoAh6IJDQzRt1F1Pv8nZsvf+Txo3X47c9Mn5ddBMBDEAh66QALch/usc1hV1VWNRvrLxaVWV3cRDAYAgAIRQIJ3rNDdQl9WUP89VT8z4RsQFyxUpAIRElGO2SVX+aETn5OWH1D5asqTq844lXFZdLf7fy/wjAHTRxFQDhm8Svu762U6XN1WFRZHfu12yowO7WN25LwmIQLqCuHS4PNzNCru5/vBe++Zg8bRFvszf/vvd1Fv/1vN7qiAFxEAhnRvxKvSXsx/a/6hFPLuX0B/JvuLl0oMPBYADME8yR8z5v6tF8+AlEhlcZPHQBBg="/></svg>'
-            slug: minimax
-            path: ../../model-coverage/vlm/minimax/index.mdx
+            slug: MiniMaxAI
+            path: ../../model-coverage/vlm/MiniMaxAI/index.mdx
             contents:
               - page: "MiniMax-M3"
-                path: ../../model-coverage/vlm/minimax/minimax-m3.mdx
+                path: ../../model-coverage/vlm/MiniMaxAI/minimax-m3.mdx
+              - page: "MiniMax-M3.1-Flash"
+                path: ../../model-coverage/vlm/MiniMaxAI/minimax-m3-1-flash.mdx
           - section: "Mistral AI"
             icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRp4CAABXRUJQVlA4TJECAAAvE8AEED/lNpJkV5m9Jz9aWbjknxi+hvc2DbeR7NbNAhRSh+4/dz2uw+GXBGBFki0ryr73PbZ/lOBfAjpWBzBzG25t26qqhbu7QwU0QSH0QxEMMgahQ0wFRO4u312uBMMABjAawAASdB1KAW/w9uENDoSbABsTRvAwXBySZqftGShAIIdvAQ0jQIMyT+Yc4RlWSofJu0M8aIqvGJ+DxmLUyjVc62v8t2BhUhyTl2PNstSR1zApcJkmUiWoHKPI8cxqNINMwiJbYIkQ8+9XYcXR17G27u+EUhnwH8tcuyMZy7fH8Y7hti+VPOMp/H3lHC/H9Z2ACgwYD2IKSgDGANDCIBCgTBT69jeg+ZxfMwRxNV99xAaCIDINQU0IvmqENyenxOC2mun5oFItnvSm9IUcDV8Zu+tztgpjYRRMXhp+YS/kMk/wkvhLAIaAR0eIt6t+kfGGCPBNK2t+TbDyEzhEwaTeWMd2/b4N+9vP7k5CMDBaZgWEvcLxVT/Dy9CgOyUMRi31vd3qetwVTxoQbds23cSq21i1bVuxjdq2bdt293++lzHyCRH9nwAEndXBCtDRESiozJPHO7L78wc6gYXTg+frzTWAsXnzdHgGJuH26PUKpJcvxxdkG/vbU7PzKtXczPTW3jo6CD0ry6s7k8DE7urS4gJZ93D/6MCYyTg+ONI31EvW2eawtts9bnu7zWI1B/C7XV630+nxuF0+kj9aUX2NxqCvrdYZtFV1xTQ1APyWVjahtay8GS0VJV0AkPqTkVeY853V2JD9lVuQn/mTAiRywsWCSG4sEMeOEIrCOAlAEk8pk8hD09Xq+BCFVKbkJQNR7598Pv8jGohJ++TzP9/fEGQK9Z9IASj/RCoFwQUA"/></svg>'
             slug: mistralai
@@ -589,6 +637,8 @@ navigation:
                 path: ../../model-coverage/vlm/mistralai/ministral3-vl.mdx
               - page: "Ministral-3-8B-Reasoning-2512"
                 path: ../../model-coverage/vlm/mistralai/ministral-3-8b-reasoning-2512.mdx
+              - page: "Mistral-Large-4-1T-A52B"
+                path: ../../model-coverage/vlm/mistralai/mistral-large-4.mdx
               - page: "Mistral-Medium-3.5-128B"
                 path: ../../model-coverage/vlm/mistralai/mistral-medium-3-5-128b.mdx
               - page: "Mistral-Small-4-119B-2603"
@@ -602,6 +652,8 @@ navigation:
                 path: ../../model-coverage/vlm/moonshotai/kimi-k2-5.mdx
               - page: "Kimi-K3"
                 path: ../../model-coverage/vlm/moonshotai/kimi-k3.mdx
+              - page: "Kimi-K3.1-Pro"
+                path: ../../model-coverage/vlm/moonshotai/kimi-k31-pro.mdx
               - page: "Kimi-VL-A3B-Instruct"
                 path: ../../model-coverage/vlm/moonshotai/kimi-vl.mdx
           - section: "NVIDIA"
@@ -609,6 +661,12 @@ navigation:
             slug: nvidia
             path: ../../model-coverage/vlm/nvidia/index.mdx
             contents:
+              - page: "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16"
+                path: ../../model-coverage/vlm/nvidia/nvidia-nemotron-3-5-bolt-74b-a9b-bf16.mdx
+              - page: "NVIDIA-Nemotron-3.5-Bolt-E2B-BF16"
+                path: ../../model-coverage/vlm/nvidia/nvidia-nemotron-3-5-bolt-e2b-bf16.mdx
+              - page: "NVIDIA-Nemotron-3.5-Bolt-E4B-4GB-BF16"
+                path: ../../model-coverage/vlm/nvidia/nvidia-nemotron-3-5-bolt-e4b-4gb-bf16.mdx
               - page: "NVIDIA-Nemotron-Parse-v1.1"
                 path: ../../model-coverage/vlm/nvidia/nemotron-parse.mdx
           - section: "OpenGVLab"
@@ -651,6 +709,8 @@ navigation:
                 path: ../../model-coverage/vlm/qwen/qwen3-6-35b-a3b.mdx
               - page: "Qwen3.8-27B"
                 path: ../../model-coverage/vlm/qwen/qwen3-8-vl.mdx
+              - page: "Qwen4-35B-A3B"
+                path: ../../model-coverage/vlm/qwen/qwen4-35b-a3b.mdx
           - section: "StepFun AI"
             icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRrYDAABXRUJQVlA4TKkDAAAvE8AEEB4ptm0rklTzHwpjMytSzMyM8R98iLhFg7gyVamUPRTudkyOuUPlCpsSsmzbpp257zNi27Zt27btpGWrZdvs5QMDWwDYQtL+/+Pu2bZt2zZWTdK041kjcGzbWtasXyAZj1Y4VHGZDDoSdxgEXdx/LWMtWuf7/v8dtW3bMK7J7C9I4nvKIhADf23n+O7s1Q/dQTnpXpa94UVZnA3qydVu7tw9x3/CIBCLXOH8myzht+MRb93gdhgcjNAsTlJPzYGBDdB6RKk4oWQ83FnYfZ5gylrh9NBaw2s/uBilrA1LXpiOMLoGuvZA3SlNwSUx6QqEvQN/Bo4Bqs1V+ZOrLIddVVzNkNfGozw3E+XhRXLbJql6/8sLTjxPuXE97OnXPD+2Zpd2VZd3VMiBRCi5Kn8yb47nsLlAmZrTsX9ZYvMWsWw/Rs4dKf4pS7pBXZoOxhxFLCrkgCqKmyJW9+00PveOoT1iw3YUSw7x9HMs+jZGwB/m+lME+/bQVfomCE2H29jfHarwJ6hJgJ6B2Ll5+wQNR8SCo9hTLvHIB9znDbX/jmGwRI3aI01FJRHqkfzU4JKxOHzs2ZcDpL6IhTxG5vWJ2qZRXQ4RJQ6j4DwIjkX0SIRuK4GvSrApQh0BWgqtDR2DUEywb4GvYeP+i1j+i2gUAiAgAZCMg8INx1z+doVrkAhQAJQYOEwA4oKLCIZqyiyiShNAEYiu6wGfBBySAh7VeBKA/wDoV207UGgh0MIxtG0A9edV4MlDMuEfgoBe13VLEKGw3xuAIt/fgQiHar9/qwKNLA7tMvrPTagPCUVEx0FwI+RbQq4j5JsV6kvA25dBcCwC88EyAhCBSAzqBxUfm+JgKo+7KvRI3ldRr1JRiYzw3oqn138AxL6mo5faWJXreu1tY98+ztcO2LdvaPXsjtbevHhRQcVaPCqBeKkbIhR8fcxLZk4H6yZnrY1PICYvmM3kqtm7JO/rOesan3uKioMAFSAK6YaABGcIxOIBR66dcquw39V39rs4zkFnxz3kZLZHHczfaRvrnrU03mUTf90wGG5pkTsqFQXBCFQI5Mr8yZ/c7RXWDgQJ+wOFPb4ldnn77PWIOepa5LRjzDlbn3OWOrpsQFFDRFKH3EdV+JNc2mBNaFTYEFm7XxNdYXOUsCW0zA7/kN1eAQfcQs45lrhsHXLb5D/cMFFxecsVGvkXYyJJzseTqr3J2FIwGxEvNgfFi53eYXDILeqeswvORkgY/EkSAA=="/></svg>'
             slug: stepfun-ai
@@ -658,9 +718,16 @@ navigation:
             contents:
               - page: "Step-3.7-Flash"
                 path: ../../model-coverage/vlm/stepfun-ai/step-3-7-flash.mdx
-              - page: "Step-5-Preview"
-                path: ../../model-coverage/vlm/stepfun-ai/step-5-preview.mdx
+              - page: "Step-5-Preview-BF16"
+                path: ../../model-coverage/vlm/stepfun-ai/step-5-preview-bf16.mdx
                 slug: Step-5-Preview
+          - section: "Tencent"
+            icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRkYBAABXRUJQVlA4TDoBAAAvE8AEAK/iOJIkR6kacfqHV3hPYIzWYASDRpIU9ewcw0t4/wpewNuiOGokyZEy2/Dntyz2Z+9q/skmbdYk7SF7jgIIAeiPgyQgRL8nFC8gIQKhECCAFF4KhACnBxd+dmcs/1AKReZWBfinKjoERQcqgTIDIpMw0gr/VCnhlhmpPwMvQWlohfgzpAMpKGMvASL9mZCWOfz/1Oqmpz7lNbQwSoTuXLZjdVrdJTjep8MVcCTbtul8+yc3uA+xbds25z+ctNKP6P8E+APwt32/IACg43I/B2ReCsgALS/E86ddQZA9hhQzHF1yjXTEG04sJ7NVbzPuzNvrxWA7fdXFkHY4Pz7P5vuZvN73t+7lGEUINlKjciVTavVzw+I3W6taBEAxJUO2VVFURUM1FQ18AAw5ZUg5o5xSZBT+OA=="/></svg>'
+            slug: tencent
+            path: ../../model-coverage/vlm/tencent/index.mdx
+            contents:
+              - page: "Hy4-flash"
+                path: ../../model-coverage/vlm/tencent/hy4-flash.mdx
           - section: "Thinking Machines"
             icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRvIAAABXRUJQVlA4TOYAAAAvE8AEAHVAsm3btNPqX7Jt24xt15Kibdu22YA3st/OmIAJ6P8EPPAL3wMQeAGQeOVzt5nnDJ5zyj0X3CEccwmuWEAk/ziA83pKpElgohYHZVrRkSZHmAEeuOMerNBFI24CJLCjQgfKxJDuIEiBB24hrzjiDO5xjrDOFUdsc8Il4jAX8B7+XyMKB9wwxAYPHLPHEdesMMkxY/AB9qLCcBtqGuimES8eUkiIoiFHNQrWeIAj6IkQw4qfNhopkiJLeSN2MgyiZBzyCt5wBo+Z5QjilBtuOWCVQ4R7+Cr4iSAAEiQAvPa7Ag=="/></svg>'
             slug: thinkingmachines
@@ -668,6 +735,10 @@ navigation:
             contents:
               - page: "Inkling"
                 path: ../../model-coverage/vlm/thinkingmachines/inkling.mdx
+              - page: "Inkling-2-Mini"
+                path: ../../model-coverage/vlm/thinkingmachines/inkling-2-mini.mdx
+              - page: "Inkling-2-Small"
+                path: ../../model-coverage/vlm/thinkingmachines/inkling2.mdx
               - page: "Inkling-Small"
                 path: ../../model-coverage/vlm/thinkingmachines/inkling-small.mdx
           - section: "Z.ai"
@@ -723,6 +794,46 @@ navigation:
                 path: ../../model-coverage/omni/qwen/qwen2-5-omni-7b.mdx
               - page: "Qwen3-Omni-30B-A3B-Instruct"
                 path: ../../model-coverage/omni/qwen/qwen3-omni.mdx
+      - section: "World Action Models"
+        slug: wam
+        contents:
+          - page: "Overview"
+            path: ../../model-coverage/wam/index.mdx
+            slug: overview
+          - section: "Runway"
+            icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRiQBAABXRUJQVlA4IBgBAABQBwCdASoUABQAPjEWiUOiISEUBAAgAwS0gGJvTj/R3JBNJOYQOiCzs/Lvoh/5j8o+MADs5eAwkDXAus7SZA1yip7QAP7/aukTzGO9xUiRLf37hT589lVrdjIey+P3d0r+myG1v/7eSA0bf65+O//SDI/bwp9VKcjQHKfV/jss067/9Wdyk6/UCCRFMZmFTwn0g/T3aayqMdQnYJy/By/oWns66Ku1yLdHC1JcTKfOHt/P+tJdP8qt+zVj3lzQth/+Neb6XZPlzRjCTMRp+EL2X/7rFca1Poaj9f7egsQZu/8QAKYJZBZOKPhV5OEiO64Iabr5RHspdQpeHb/wh/zv1eMoTNZdw4X275OxGZW0UKlq1mjRQAAA"/></svg>'
+            slug: runwayml
+            path: ../../model-coverage/wam/runwayml/index.mdx
+            contents:
+              - page: "praxis-1-droid"
+                path: ../../model-coverage/wam/runwayml/praxis-1.mdx
+      - section: "Decision Models"
+        slug: decision-models
+        contents:
+          - page: "Overview"
+            path: ../../model-coverage/decision/index.mdx
+            slug: overview
+          - section: "Cloudflare"
+            icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRlICAABXRUJQVlA4TEUCAAAvE8AEEC/kOJJtVZlz//+4x8DO8k8EQmDlru+eNBxHkuQoOXNo7MNK7MEEzYvgdWrGbWzbqrLPe98ypCEKojSaIfPU3f29A8W2tmXV+V0a1pzIBJiFS2J0VLfEDMiWSO7u3Pv9f7iR4L/7vKDaHpTLFMXNVqnjKB7rnjh8lPt0+Z1HFML8/Si+lP5R+g/MP1+9zqa8V4e6PJvdvueo9vS36Zyk8KGQYpMoa064VPFENbff4eBgVWokEoQEUuBf+sPXcdrIqeS9a6n73+X76rv8zavkSBiYgYGBoSElzP8kEJZcABQY8GdoMIZD61+kCBINEGaJdpxItwzvQuxBRCOREQIs/4OAkik8o7hYdlHI7mxUu6AETTT4QdPPBsoogMIxC3fQCCE5ysDArWeknyotcyp+1fmfIoQCBERIpjAGMB94WlKwpRmKCaKvpY/nVIvtMHeCvIOwrvj+QRE792erNAfH+1xsv7hc4A/fWu+00He5DtjcBq4BwrZtx5N3tu0tL7u+zGXbrjmvL/v54xk/4H4j+j8B9PvFuxz7yisjAPxzjHA0vxAj9hF7OqP+3dX4/tYU3X8AILZ93NfF109m6VYkgNHh3PREslMAeprWHgkvYBc346fxpW7hbe+i1REgJtLmRmNrR1s7AOGqTB0q8hNmdppb6utqa6qrKirLFcpgSb5zMrXcMFBqMhsNep1WLpGqNIW+lcQBkM5kkcnGL22ygnAkr3hsiPPB4dERzvnetcV+7nF7XfStuYdPR5+jb+nfBQA="/></svg>'
+            slug: cloudflare
+            path: ../../model-coverage/decision/cloudflare/index.mdx
+            contents:
+              - page: "clef"
+                path: ../../model-coverage/decision/cloudflare/clef.mdx
+          - section: "Contrastive LM"
+            icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRgwCAABXRUJQVlA4TP8BAAAvE8AEAP/jIJIkReqeOWYd51/PKbhnhpm24Tq2bSfZ574Axi97sWFrsSMy3OM4kiRH6e45rfAC/50i+GvY3Zue/5AdBmEQAFImGIQJAAaDMBgkACYsbEzLM2Wm/9nIpgB1CBIFmSmcwidhmalZeoQoshCb4Hw9xHXKTM/l47sVnOzTKtme80f4pMsy03P+yEyyZSbZZIvrFMvpH41s37PSnP61+W7Fdy9kK1a5xcflWzSvCd6BAIOcUJTB1FaGFAQvoawdz45BrjDUVVF6fZm0dbK0C4rWdmUPoYQAIAj8EP4CFBCEmAABASK31f0wlhUBFwHy6LjJoldFAFJEKNUh4AhCCBhCUSmhqCmrvs72/932ufnXon0FQLRt23Sz3k1PT1zbts3UNtNX27Y/PvyEiP5PgMTTRKGqsagbIAYFb217MRqNktYc6Klvwi1qh3NTMthdUddaisfGCoa4HamBZiABG/L82EYUT3+vw+UBn7X+cXmxyI6y2dW3CywvkXxzcPh9u4ZZ+ft9fX95ezw5eno4+5rM/Z9CNkZ/RuZn56avr2YmTlez7vYWSISaoTIgvxCej8/373OMuPw0DGc6UiDJzh7/HCtgW0TctA+kU1Rl2YTaRkRUtS3Q2dFciye4FXRKWDWUN7a3VOOW6CGjEonRiBvEmBiMqIrEJiYKAA=="/></svg>'
+            slug: contrastive-lm
+            path: ../../model-coverage/decision/contrastive-lm/index.mdx
+            contents:
+              - page: "CLM-v0.1-8B"
+                path: ../../model-coverage/decision/contrastive-lm/clm-v0-1-8b.mdx
+          - section: "LiquidAI"
+            icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRjgCAABXRUJQVlA4TCwCAAAvE8AEEAfkppEkScrlD/a8+avSOg6M27aRpO2/2P3NbYtx2zaStP0Xu7+5bbmqbVtV5rm4BuAbQtC/gnsH93sSSCCBVAEJJJBAAi0ggAIEEEAf2AAVeAF/4AwkkMABWAB/4An8kgCa3/fNgRkwBbrABCgqoKqAokpS1QBC1TbPOdF2rF5UbSWx9041qlAqFZD33mhrjCGJJFR7b0m897SVhCqJtlSq9x5VEm2996jee9pSpbXmpNa2JQkVUNuGmmpRjTHceyWx1vL7f0kksdZy76VK4pxjrUWtqralrSTaakvVVlvvPfdeSaj+k4BEbdsLPXrbNG3e37aS2rbX7Nrs2qg10/lOvTqGiP4TCFCEA3ohImGJ5jJ1reuZXFTCIiKhsBSSJK9eIZksSDgkoYhkyUZH/8b/nvYGmZXImWnVyUfAE3YqfVopURtrR+8e+rvjgTWaRYkmjKLj5zdvgXU6KpOI5nm6S9i+seVj9bTMp4wKbN9vDw8ewv/VawNlUjEax2fwNgd6//l4SmcYa6ENJvc8rJE34e1OBJatJ/ADjr91Whd8OcY6T4jRXMEhLrPTcdk7wC3DWNqor/4Rpp21dgr4/lqZap7qOg5xja6Lc+/u3B9WzEdrRn2E92e2kyNr7/9+6ja1qBSpZ/aPgNtLG4A/plmUM9+/BF7d28MOHusLhAQ/n78Ampp/kJWTnbosJ12wsri4MD+ULJ+6PON8MJeJt7XFM7lBCYsI"/></svg>'
+            slug: liquidai
+            path: ../../model-coverage/decision/liquidai/index.mdx
+            contents:
+              - page: "d1-3B"
+                path: ../../model-coverage/decision/liquidai/d1-3b.mdx
       - section: "Diffusion Language Models"
         slug: dllm
         contents:
@@ -783,7 +894,7 @@ navigation:
             path: ../../model-coverage/diffusion/black-forest-labs/index.mdx
             contents:
               - page: "FLUX-3-Image-Klein-Base"
-                path: ../../model-coverage/diffusion/black-forest-labs/flux3-image-klein.mdx
+                path: ../../model-coverage/diffusion/black-forest-labs/flux-3-image-klein-base.mdx
               - page: "FLUX.1-dev"
                 path: ../../model-coverage/diffusion/black-forest-labs/flux.mdx
               - page: "FLUX.2-dev"
@@ -891,114 +1002,145 @@ navigation:
       - page: "Troubleshooting"
         path: ../../model-coverage/troubleshooting.mdx
         slug: troubleshooting
-  - section: "Recipes & E2E Examples"
+  # Keep published recipe URLs independent of the sidebar grouping.
+  - section: "Tutorials"
+    skip-slug: true
+    contents:
+      - page: "Overview"
+        path: ../../guides/tutorials.mdx
+        slug: tutorials/overview
+      - section: "Large Language Models"
+        skip-slug: true
+        contents:
+          - page: "Function Calling with FunctionGemma"
+            path: ../../guides/llm/toolcalling.mdx
+            slug: recipes-e2e-examples/function-calling
+          - page: "Multi-Turn Agent (Tool-Calling) SFT"
+            path: ../../guides/llm/agent-sft.mdx
+            slug: recipes-e2e-examples/agent-sft
+          - page: "NanoGPT Pretraining"
+            path: ../../guides/llm/nanogpt-pretraining.mdx
+            slug: recipes-e2e-examples/nanogpt-pretraining
+          - page: "DeepSeek-V4 Flash"
+            path: ../../guides/llm/dsv4-flash.mdx
+            slug: recipes-e2e-examples/deepseek-v4-flash
+          - page: "Hy3-preview"
+            path: ../../guides/llm/hy3.mdx
+            slug: recipes-e2e-examples/hy3-preview
+          - page: "Nemotron-3-Ultra-550B"
+            path: ../../guides/llm/nemotron-3-ultra.mdx
+            slug: recipes-e2e-examples/nemotron-3-ultra
+          - page: "Fine-Tuning DiffusionGemma"
+            path: ../../guides/dllm/diffusiongemma.mdx
+            slug: recipes-e2e-examples/diffusiongemma
+      - section: "Vision & Multimodal Models"
+        skip-slug: true
+        contents:
+          - page: "Gemma 3 / 3n"
+            path: ../../guides/omni/gemma3-3n.mdx
+            slug: recipes-e2e-examples/gemma-3-3n
+          - page: "Gemma 4 31B"
+            path: ../../guides/vlm/gemma4.mdx
+            slug: recipes-e2e-examples/gemma-4
+          - page: "Qwen3.5-VL"
+            path: ../../guides/vlm/qwen3-5.mdx
+            slug: recipes-e2e-examples/qwen3-5-vl
+          - page: "Fine-Tune Qwen3.8-27B"
+            path: ../../guides/vlm/qwen3-8.mdx
+            slug: recipes-e2e-examples/qwen3-8-27b
+          - page: "Nemotron-Omni"
+            path: ../../guides/vlm/nemotron-omni.mdx
+            slug: recipes-e2e-examples/nemotron-omni
+          - page: "NVIDIA Nemotron 3.5 Super VL"
+            path: ../../guides/vlm/nemotron-3-5-super-vl.mdx
+            slug: recipes-e2e-examples/nemotron-3-5-super-vl
+          - page: "NVIDIA Nemotron 3.5 Super VL: Text-to-SQL with LoRA"
+            path: ../../guides/vlm/nemotron-3-5-super-vl-text-to-sql.mdx
+            slug: recipes-e2e-examples/nemotron-3-5-super-vl-text-to-sql
+          - page: "NVIDIA Nemotron 3.5 Super VL: Continued Pretraining on FineWeb"
+            path: ../../guides/vlm/nemotron-3-5-super-vl-continued-pretraining.mdx
+            slug: recipes-e2e-examples/nemotron-3-5-super-vl-continued-pretraining
+          - page: "Mistral Medium 3.5 VL"
+            path: ../../guides/vlm/mistral-medium-3-5.mdx
+            slug: recipes-e2e-examples/mistral-medium-3-5
+          - page: "MiniMax-M3"
+            path: ../../guides/vlm/minimax-m3.mdx
+            slug: recipes-e2e-examples/minimax-m3
+          - page: "Fine-Tune Step-3.7-Flash"
+            path: ../../guides/vlm/step-3-7.mdx
+            slug: recipes-e2e-examples/step-3-7
+      - section: "Audio"
+        skip-slug: true
+        contents:
+          - page: "ASR with Qwen3-Omni"
+            path: ../../guides/audio/qwen3-omni-asr.mdx
+            slug: recipes-e2e-examples/qwen3-omni-asr
+      - section: "Decision Models"
+        skip-slug: true
+        contents:
+          - page: "NVIDIA Nemotron 3.5 Decision"
+            path: ../../guides/decision/nemotron-3-5-decision.mdx
+            slug: recipes-e2e-examples/nemotron-3-5-decision
+  - section: "Training Recipes"
     slug: recipes-e2e-examples
     contents:
-      - page: "Recipes and End-to-End Examples"
+      - page: "Overview"
         path: ../../guides/overview.mdx
         slug: overview
       - page: "SFT & PEFT"
         path: ../../guides/llm/finetune.mdx
         slug: sft-peft
-      - page: "Function Calling with FunctionGemma"
-        path: ../../guides/llm/toolcalling.mdx
-        slug: function-calling
-      - page: "Multi-Turn Agent (Tool-Calling) SFT"
-        path: ../../guides/llm/agent-sft.mdx
-        slug: agent-sft
-      - page: "Knowledge Distillation"
-        path: ../../guides/llm/knowledge-distillation.mdx
-        slug: knowledge-distillation
-      - page: "Fine-Tune Large MoE LLMs"
-        path: ../../guides/llm/large-moe-finetune.mdx
-        slug: large-moe-fine-tuning
-      - page: "DeepSeek-V4 Flash"
-        path: ../../guides/llm/dsv4-flash.mdx
-        slug: deepseek-v4-flash
-      - page: "Hy3-preview"
-        path: ../../guides/llm/hy3.mdx
-        slug: hy3-preview
-      - page: "Nemotron-3-Ultra-550B"
-        path: ../../guides/llm/nemotron-3-ultra.mdx
-        slug: nemotron-3-ultra
       - page: "Pretraining"
         path: ../../guides/llm/pretraining.mdx
         slug: pretraining
-      - page: "NanoGPT Pretraining"
-        path: ../../guides/llm/nanogpt-pretraining.mdx
-        slug: nanogpt-pretraining
+      - page: "Knowledge Distillation"
+        path: ../../guides/llm/knowledge-distillation.mdx
+        slug: knowledge-distillation
       - page: "Sequence Classification (SFT/PEFT)"
         path: ../../guides/llm/sequence-classification.mdx
         slug: sequence-classification
       - page: "Retrieval Fine-Tuning"
         path: ../../guides/llm/retrieval-finetune.mdx
         slug: retrieval-finetune
-      - page: "Gemma 3 / 3n"
-        path: ../../guides/omni/gemma3-3n.mdx
-        slug: gemma-3-3n
-      - page: "Gemma 4 31B"
-        path: ../../guides/vlm/gemma4.mdx
-        slug: gemma-4
-      - page: "Qwen3.5-VL"
-        path: ../../guides/vlm/qwen3-5.mdx
-        slug: qwen3-5-vl
-      - page: "Fine-Tune Qwen3.8-27B"
-        path: ../../guides/vlm/qwen3-8.mdx
-        slug: qwen3-8-27b
-      - page: "Nemotron-Omni"
-        path: ../../guides/vlm/nemotron-omni.mdx
-        slug: nemotron-omni
-      - page: "NVIDIA Nemotron 3.5 Super VL"
-        path: ../../guides/vlm/nemotron-3-5-super-vl.mdx
-        slug: nemotron-3-5-super-vl
-      - page: "NVIDIA Nemotron 3.5 Super VL: Text-to-SQL with LoRA"
-        path: ../../guides/vlm/nemotron-3-5-super-vl-text-to-sql.mdx
-        slug: nemotron-3-5-super-vl-text-to-sql
-      - page: "NVIDIA Nemotron 3.5 Super VL: Continued Pretraining on FineWeb"
-        path: ../../guides/vlm/nemotron-3-5-super-vl-continued-pretraining.mdx
-        slug: nemotron-3-5-super-vl-continued-pretraining
-      - page: "Mistral Medium 3.5 VL"
-        path: ../../guides/vlm/mistral-medium-3-5.mdx
-        slug: mistral-medium-3-5
-      - page: "MiniMax-M3"
-        path: ../../guides/vlm/minimax-m3.mdx
-        slug: minimax-m3
-      - page: "Fine-Tune Step-3.7-Flash"
-        path: ../../guides/vlm/step-3-7.mdx
-        slug: step-3-7
-      - page: "ASR with Qwen3-Omni"
-        path: ../../guides/audio/qwen3-omni-asr.mdx
-        slug: qwen3-omni-asr
-      - page: "Wan2.1-T2V Fine-Tuning"
+      - page: "Fine-Tune Large MoE LLMs"
+        path: ../../guides/llm/large-moe-finetune.mdx
+        slug: large-moe-fine-tuning
+      - page: "Diffusion Fine-Tuning"
         path: ../../guides/diffusion/finetune.mdx
         slug: diffusion-fine-tuning
-      - page: "Fine-Tuning DiffusionGemma"
-        path: ../../guides/dllm/diffusiongemma.mdx
-        slug: diffusiongemma
-      - page: "Train an EAGLE Drafter for Speculative Decoding"
-        path: ../../guides/speculative/eagle.mdx
-        slug: eagle-speculative-decoding
-      - page: "Train a DFlash Drafter for Speculative Decoding"
-        path: ../../guides/speculative/dflash.mdx
-        slug: dflash-speculative-decoding
-      - page: "Train a DSpark Drafter for Speculative Decoding"
-        path: ../../guides/speculative/dspark.mdx
-        slug: dspark-speculative-decoding
       - page: "dLLM Fine-Tuning"
         path: ../../guides/dllm/finetune.mdx
         slug: dllm-fine-tuning
       - page: "Quantization-Aware Training (QAT)"
         path: ../../guides/quantization-aware-training.mdx
         slug: qat
-      - page: "Model Training on Databricks"
-        path: ../../guides/llm/databricks.mdx
-        slug: databricks
+      - section: "Speculative Drafter Training"
+        skip-slug: true
+        contents:
+          - page: "Train an EAGLE Drafter for Speculative Decoding"
+            path: ../../guides/speculative/eagle.mdx
+            slug: eagle-speculative-decoding
+          - page: "Train a DFlash Drafter for Speculative Decoding"
+            path: ../../guides/speculative/dflash.mdx
+            slug: dflash-speculative-decoding
+          - page: "Train a DSpark Drafter for Speculative Decoding"
+            path: ../../guides/speculative/dspark.mdx
+            slug: dspark-speculative-decoding
+          - page: "Train a DFly2 Drafter for Speculative Decoding"
+            path: ../../guides/speculative/dfly2.mdx
+            slug: dfly2-speculative-decoding
+          - page: "Finetune a Model's Native MTP Head for Speculative Decoding"
+            path: ../../guides/speculative/mtp.mdx
+            slug: mtp-speculative-decoding
   - section: "Data"
     slug: datasets
     contents:
       - page: "Overview"
         path: ../../guides/dataset-overview.mdx
         slug: overview
+      - page: "Zephon"
+        path: ../../guides/zephon.mdx
+        slug: zephon
       - page: "Text Dataset"
         path: ../../guides/llm/dataset.mdx
         slug: text-dataset
@@ -1038,6 +1180,9 @@ navigation:
       - page: "k8s with SkyPilot"
         path: ../../launcher/skypilot-kubernetes.mdx
         slug: skypilot-k8s
+      - page: "Model Training on Databricks"
+        path: ../../guides/llm/databricks.mdx
+        slug: databricks
   - section: "Advanced Training"
     slug: development
     contents:
@@ -1047,6 +1192,9 @@ navigation:
       - page: "Gradient Checkpointing"
         path: ../../guides/gradient-checkpointing.mdx
         slug: gradient-checkpointing
+      - page: "Gradient Sketching"
+        path: ../../guides/gradient-sketch.mdx
+        slug: gradient-sketch
       - page: "Distributed Setup (Python API)"
         path: ../../guides/distributed-setup.mdx
         slug: distributed-setup

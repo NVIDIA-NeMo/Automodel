@@ -559,7 +559,7 @@ def test_make_cp_batch_for_te_basic(monkeypatch):
     # Mock at the module level where it's imported
     import sys
 
-    sys.modules["transformer_engine_torch"] = MockTex
+    monkeypatch.setitem(sys.modules, "transformer_engine_torch", MockTex)
 
     monkeypatch.setattr(torch.distributed, "get_rank", mock_get_rank)
 
@@ -608,7 +608,7 @@ def test_make_cp_batch_for_te_multi_chunk(monkeypatch):
 
     import sys
 
-    sys.modules["transformer_engine_torch"] = MockTex
+    monkeypatch.setitem(sys.modules, "transformer_engine_torch", MockTex)
     monkeypatch.setattr(torch.distributed, "get_rank", lambda group=None: 0)
 
     result = _cu.make_cp_batch_for_te(cp_mesh=cp_mesh, batch=batch, num_chunks=2)
@@ -634,7 +634,7 @@ def test_shard_thd_chunk_skips_missing_padding_mask(monkeypatch):
 
     import sys
 
-    sys.modules["transformer_engine_torch"] = MockTex
+    monkeypatch.setitem(sys.modules, "transformer_engine_torch", MockTex)
 
     monkeypatch.setattr(torch.distributed, "get_rank", mock_get_rank)
 
@@ -727,6 +727,24 @@ def test_synthesize_single_document_seq_ids_noop_when_present():
     batch = {"input_ids": torch.zeros(1, 6, dtype=torch.long), "_packed_seq_ids": existing}
     _cm._synthesize_single_document_seq_ids(batch, 6)
     assert torch.equal(batch["_packed_seq_ids"], existing)
+
+
+def test_synthesize_single_document_seq_ids_from_thd_seq_lens_padded():
+    # THD collates carry document boundaries only in `seq_lens_padded` (-1000 sentinels pad rows);
+    # each document must get its own id so the ring never attends across a boundary.
+    batch = {
+        "input_ids": torch.zeros(2, 6, dtype=torch.long),
+        "seq_lens": torch.tensor([[2, 3, 1], [5, -1000, -1000]]),
+        "seq_lens_padded": torch.tensor([[2, 3, 1], [6, -1000, -1000]]),
+    }
+    _cm._synthesize_single_document_seq_ids(batch, 6)
+    assert torch.equal(batch["_packed_seq_ids"], torch.tensor([[1, 1, 2, 2, 2, 3], [1, 1, 1, 1, 1, 1]]))
+
+
+def test_synthesize_single_document_seq_ids_rejects_thd_lengths_not_covering_sequence():
+    batch = {"input_ids": torch.zeros(1, 6, dtype=torch.long), "seq_lens_padded": torch.tensor([[2, 3]])}
+    with pytest.raises(ValueError, match="must cover exactly"):
+        _cm._synthesize_single_document_seq_ids(batch, 6)
 
 
 def test_sharder_constructor_derives_magi_and_thd_without_sharding(monkeypatch):

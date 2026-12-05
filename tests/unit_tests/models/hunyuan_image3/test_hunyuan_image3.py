@@ -38,6 +38,8 @@ from nemo_automodel.components.models.hunyuan_image3.rope import (
     text_positions,
 )
 
+pytestmark = pytest.mark.cpu_only
+
 IMAGE_ID = 290
 PAD_ID = 299
 TIMESTEP_ID = 280
@@ -288,6 +290,12 @@ def test_forward_shapes_and_text_logits(model):
     assert logits.shape == (2, 5, 300) and logits.dtype == torch.float32
     assert model.get_input_embeddings() is model.model.embed_tokens
     assert model.get_output_embeddings() is model.lm_head
+
+
+def test_forward_text_returns_the_requested_logits_dtype():
+    model = _model()
+    model.lm_head.logits_dtype = torch.bfloat16
+    assert model.forward_text(_sequence(5, 6)[None]).dtype == torch.bfloat16
 
 
 def test_forward_is_invariant_to_right_padding_and_batching(model):

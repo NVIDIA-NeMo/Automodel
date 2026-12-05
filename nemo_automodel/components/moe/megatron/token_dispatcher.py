@@ -17,11 +17,14 @@ import logging
 import math
 import os
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
-from typing import List, Literal, Tuple
+from dataclasses import dataclass, field
+from typing import Literal, Tuple
 
 import torch
 from torch import nn
+
+from nemo_automodel.components.moe.config import NcclEpConfig
+from nemo_automodel.components.moe.nccl_ep import NcclEpManager
 
 from .fused_a2a import (
     fused_combine,
@@ -65,6 +68,17 @@ class _DispatchManager(ABC):
     num_instances is the maximum number of tokens instances dispatched into a target rank, it
     can be the number of local experts, or the size of sub_group.
     """
+
+    @abstractmethod
+    def _release_dispatch_state(self) -> None:
+        """Initialize or release this manager's per-dispatch state.
+
+        Routing probabilities can retain recomputed activations through their
+        autograd graph. Dispatch and permutation must also release consumed
+        tensors early because checkpoint recomputation can stop before combine.
+        Persistent capacity and static-routing state must remain untouched.
+        """
+        raise NotImplementedError
 
     @abstractmethod
     def setup_metadata(self, routing_map: torch.Tensor, probs: torch.Tensor):
@@ -119,6 +133,28 @@ class _DeepepManager(_DispatchManager):
     separate permute+alltoall steps.
     """
 
+    handle: object | None
+    token_indices: torch.Tensor | None
+    token_probs: torch.Tensor | None
+    tokens_per_expert: torch.Tensor | None
+    dispatched_indices: torch.Tensor | None
+    dispatched_probs: torch.Tensor | None
+    dispatched_routing_map: torch.Tensor | None
+    reversed_mapping_for_combine: torch.Tensor | None
+    hidden_shape_before_permute: torch.Size | None
+
+    def _release_dispatch_state(self) -> None:
+        """Initialize or release state owned by one dispatch."""
+        self.handle = None
+        self.token_indices = None
+        self.token_probs = None
+        self.tokens_per_expert = None
+        self.dispatched_indices = None
+        self.dispatched_probs = None
+        self.dispatched_routing_map = None
+        self.reversed_mapping_for_combine = None
+        self.hidden_shape_before_permute = None
+
     def __init__(
         self,
         group: torch.distributed.ProcessGroup,
@@ -141,11 +177,9 @@ class _DeepepManager(_DispatchManager):
         self.router_dtype = router_dtype
         self.moe_router_expert_pad_multiple = moe_router_expert_pad_multiple
 
-        # Metadata
-        self.token_indices: torch.Tensor | None = None
-        self.token_probs: torch.Tensor | None = None
-        # Handle used for combine operation
-        self.handle = None
+        # Initialize per-dispatch state; dispatch and permutation fill it,
+        # and combine releases the remaining state.
+        self._release_dispatch_state()
 
         self._fused_dispatch = _dispatch_fn if _dispatch_fn is not None else fused_dispatch
         self._fused_combine = _combine_fn if _combine_fn is not None else fused_combine
@@ -204,6 +238,10 @@ class _DeepepManager(_DispatchManager):
         self.tokens_per_expert = num_tokens_per_expert
         self.dispatched_indices = dispatched_indices
         self.dispatched_probs = dispatched_probs
+        # The kernel consumed the routing inputs; drop them so the manager stops referencing
+        # the router's autograd graph as early as possible (see _release_dispatch_state()).
+        self.token_probs = None
+        self.token_indices = None
 
         return hidden_states
 
@@ -265,8 +303,7 @@ class _DeepepManager(_DispatchManager):
             async_finish=async_finish,
             allocate_on_comm_stream=allocate_on_comm_stream,
         )
-        # Release the handle after combine operation
-        self.handle = None
+        self._release_dispatch_state()
         return hidden_states
 
     def get_permuted_hidden_states_by_experts(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -309,6 +346,9 @@ class _DeepepManager(_DispatchManager):
         )
         if self.router_dtype == "fp64":
             permuted_probs = permuted_probs.to(torch.float64)
+        # permute() consumed the dispatched routing tensors; only the unpermute inputs stay.
+        self.dispatched_indices = None
+        self.dispatched_probs = None
         return hidden_states, permuted_probs
 
     def get_restored_hidden_states_by_experts(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -426,6 +466,26 @@ class _HybridEPManager(_DispatchManager):
         and unpermute tokens for attention in single step
     """
 
+    handle: object | None
+    num_permuted_tokens: int | torch.Tensor | None
+    num_unpadded_tokens: int | None
+    token_probs: torch.Tensor | None
+    token_indices: torch.Tensor | None
+    routing_map: torch.Tensor | None
+    tokens_per_expert: torch.Tensor | None
+    dispatched_probs: torch.Tensor | None
+
+    def _release_dispatch_state(self) -> None:
+        """Initialize or release state owned by one dispatch."""
+        self.handle = None
+        self.num_permuted_tokens = None
+        self.num_unpadded_tokens = None
+        self.token_probs = None
+        self.token_indices = None
+        self.routing_map = None
+        self.tokens_per_expert = None
+        self.dispatched_probs = None
+
     def __init__(
         self,
         group: torch.distributed.ProcessGroup,
@@ -439,12 +499,18 @@ class _HybridEPManager(_DispatchManager):
         moe_hybridep_num_sms_preprocessing: int | None = None,
         moe_hybridep_num_blocks_permute: int | None = None,
         moe_hybridep_num_blocks_unpermute: int | None = None,
+        moe_hybridep_max_tokens_per_rank: int | None = None,
         benchmark_static_routing: bool = False,
         moe_hybridep_capacity_factor: float | None = None,
         moe_hybridep_equal_token_counts: bool = False,
+        moe_hybridep_recompute_cache: str = "none",
+        max_num_local_experts: int | None = None,
     ) -> None:
         self.group = group
         self.num_local_experts = num_local_experts
+        # Per-rank expert count of the process-global buffer: the largest over every MoE layer of this
+        # process, so a later layer with more experts never reallocates the buffer (see HybridEPDispatch).
+        self.max_num_local_experts = max(num_local_experts, max_num_local_experts or 0)
         self.num_experts = num_experts
         self.router_topk = router_topk
         self.permute_fusion = permute_fusion
@@ -454,6 +520,11 @@ class _HybridEPManager(_DispatchManager):
         self.moe_hybridep_num_sms_preprocessing = moe_hybridep_num_sms_preprocessing
         self.moe_hybridep_num_blocks_permute = moe_hybridep_num_blocks_permute
         self.moe_hybridep_num_blocks_unpermute = moe_hybridep_num_blocks_unpermute
+        if moe_hybridep_max_tokens_per_rank is not None and moe_hybridep_max_tokens_per_rank <= 0:
+            raise ValueError(
+                f"moe_hybridep_max_tokens_per_rank must be positive, got {moe_hybridep_max_tokens_per_rank}"
+            )
+        self.moe_hybridep_max_tokens_per_rank = moe_hybridep_max_tokens_per_rank
         # Capacity mode (dynamic routing): after one blocking calibration dispatch, later dispatches
         # pass this many rows as num_permuted_tokens and run non-blocking (see dispatch()).
         if moe_hybridep_capacity_factor is not None and benchmark_static_routing:
@@ -465,25 +536,21 @@ class _HybridEPManager(_DispatchManager):
         self._hybridep_capacity: int | None = None
         # Equal row counts across the EP group: the pad size is the aligned local count, no collective.
         self.equal_token_counts = moe_hybridep_equal_token_counts
+        # BackendConfig.dispatcher_recompute_cache: serve the combine output of the checkpoint forward in the
+        # recompute ("combine" / "moe_tail"); the block's MoERecomputeCache holds it.
+        self.moe_hybridep_recompute_cache = moe_hybridep_recompute_cache
         # Benchmark-only (TokenDispatcherConfig.moe_benchmark_static_routing):
         # persist num_permuted_tokens across dispatches, see dispatch()/reset.
         self.benchmark_static_routing = benchmark_static_routing
-        self.num_permuted_tokens = None
         # Benchmark-only companion pin: the EP-group padded token count (see dispatch()). Under static
         # routing every dispatch pads to the same size, so the per-dispatch MAX all-reduce + host sync
         # that computes it runs once. NEMO_STATIC_ROUTING_PAD_PIN=0 keeps the per-dispatch path (A/B).
         self._static_target_tokens: int | None = None
 
-        # Metadata
-        self.token_probs: torch.Tensor | None = None
-        self.token_indices: torch.Tensor | None = None
-        self.routing_map: torch.Tensor | None = None
-        # Handle used for combine operation
-        self.handle = None
+        # Initialize per-dispatch state; setup_metadata and dispatch fill it,
+        # and combine releases the remaining state after removing any token padding.
+        self._release_dispatch_state()
         self.pad_multiple = None
-        # Set by dispatch() when this rank padded its tokens up to the EP-group
-        # maximum; combine() slices the padding back off.
-        self.num_unpadded_tokens: int | None = None
 
         if hybrid_ep_dispatch is None:
             raise ImportError(
@@ -627,16 +694,24 @@ class _HybridEPManager(_DispatchManager):
             num_sms_preprocessing_api=self.moe_hybridep_num_sms_preprocessing,
             num_blocks_permute=self.moe_hybridep_num_blocks_permute,
             num_blocks_unpermute=self.moe_hybridep_num_blocks_unpermute,
+            max_tokens_per_rank=self.moe_hybridep_max_tokens_per_rank,
+            max_local_experts=self.max_num_local_experts,
         )
 
         self.tokens_per_expert = tokens_per_expert
+        # The kernel consumed the routing inputs; drop them so the manager stops referencing
+        # the router's autograd graph as early as possible (see _release_dispatch_state()).
+        self.token_probs = None
+        self.token_indices = None
+        self.routing_map = None
         if capacity_mode:
             # num_permuted_tokens already holds the capacity for a non-blocking dispatch; only the
             # one blocking calibration dispatch and the overflow check happen after the call.
             if self._hybridep_capacity is None:
                 self._calibrate_hybridep_capacity(tokens_per_expert, dispatched_hidden.device)
-            else:
-                _assert_no_hybridep_overflow(self.handle, self._hybridep_capacity)
+            # Run the guard on calibration too: checkpoint recompute must see
+            # the same device-side validation ops as its original forward.
+            _assert_no_hybridep_overflow(self.handle, self._hybridep_capacity)
             return dispatched_hidden
         self.num_permuted_tokens = self.tokens_per_expert.sum()
         if self.benchmark_static_routing and getattr(self, "_static_num_permuted_tokens", None) is None:
@@ -689,19 +764,20 @@ class _HybridEPManager(_DispatchManager):
             num_permuted_tokens=self.num_permuted_tokens,
             pad_multiple=self.pad_multiple,
             fuse_permute=self.moe_hybridep_permute_fusion,
+            cache_output=self.moe_hybridep_recompute_cache != "none",
         )
-        self.handle = None
-        self.num_permuted_tokens = None
         if self.num_unpadded_tokens is not None:
             hidden_states = hidden_states[: self.num_unpadded_tokens]
-            self.num_unpadded_tokens = None
+        self._release_dispatch_state()
         return hidden_states
 
     def get_dispatched_metadata(self) -> torch.Tensor:
         return None, self.dispatched_probs
 
     def get_permuted_hidden_states_by_experts(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return hidden_states, self.dispatched_probs
+        # Hand the probabilities to the experts and stop holding them here.
+        dispatched_probs, self.dispatched_probs = self.dispatched_probs, None
+        return hidden_states, dispatched_probs
 
     def get_restored_hidden_states_by_experts(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return hidden_states
@@ -812,7 +888,7 @@ class HybridEPPipelineRuntimeInitializer:
         return (HybridEPPipelineRuntimeInitializer, "process_global_buffer")
 
     @property
-    def signature(self) -> tuple[object, ...]:
+    def signature(self) -> tuple[int | torch.dtype | None, ...]:
         """Return the immutable configuration served by the global buffer."""
         return (
             id(self.manager.group),
@@ -827,6 +903,7 @@ class HybridEPPipelineRuntimeInitializer:
             self.manager.moe_hybridep_num_sms_preprocessing,
             self.manager.moe_hybridep_num_blocks_permute,
             self.manager.moe_hybridep_num_blocks_unpermute,
+            self.manager.moe_hybridep_max_tokens_per_rank,
             self.manager.pad_multiple,
             int(os.environ.get("NUM_OF_TOKENS_PER_CHUNK_COMBINE_API", "64")),
         )
@@ -850,9 +927,19 @@ class HybridEPPipelineRuntimeInitializer:
         return capacity if combine_chunk <= 0 else -(-capacity // combine_chunk) * combine_chunk
 
     def _resolve_group_capacity(self, *, num_tokens: int, device: torch.device) -> int:
-        """Return the EP-group maximum JIT capacity for this batch."""
+        """Return the EP-group maximum JIT capacity for this batch.
+
+        ``prepare()`` runs before every pipeline step, so the group maximum costs an all-reduce and a
+        host read per step. With ``equal_token_counts`` every EP rank dispatches the same row count by
+        contract (fixed-shape batches), so the local capacity is the group maximum, as in ``dispatch()``.
+        Every rank reads the same setting, so either all ranks enter the all-reduce or none does.
+        """
         capacity = self.required_capacity(num_tokens)
-        if not torch.distributed.is_initialized() or torch.distributed.get_world_size(self.manager.group) == 1:
+        if (
+            self.manager.equal_token_counts
+            or not torch.distributed.is_initialized()
+            or torch.distributed.get_world_size(self.manager.group) == 1
+        ):
             return capacity
 
         group_capacity = torch.tensor(capacity, dtype=torch.int64, device=device)
@@ -939,8 +1026,10 @@ class TokenDispatcherConfig:
     improve stability especially when the number of experts is large (e.g. finegrained-moe).
     None means no changes for dtype."""
 
-    moe_flex_dispatcher_backend: Literal["deepep", "hybridep", "uccl_ep"] = "deepep"
-    """Backend for the flex token dispatcher. Options: 'deepep', 'hybridep', or 'uccl_ep'."""
+    moe_flex_dispatcher_backend: Literal["deepep", "hybridep", "uccl_ep", "nccl_ep"] = "deepep"
+    """Backend for the flex token dispatcher. Options: 'deepep', 'hybridep', 'uccl_ep', or 'nccl_ep'."""
+
+    nccl_ep: NcclEpConfig = field(default_factory=NcclEpConfig)
 
     moe_hybridep_capacity_factor: float | None = None
     """HybridEP capacity mode (mirrors BackendConfig.dispatcher_capacity_factor): after one blocking
@@ -971,6 +1060,13 @@ class TokenDispatcherConfig:
 
     moe_hybridep_num_blocks_unpermute: int | None = None
     """Optional number of HybridEP combine unpermutation blocks."""
+    moe_hybridep_recompute_cache: str = "none"
+    """HybridEP (mirrors BackendConfig.dispatcher_recompute_cache): under block activation checkpointing serve
+    each MoE layer's combine output of the checkpoint forward in the recompute ("combine"), and with
+    "moe_tail" also skip the down projection's GEMM there. "none" recomputes the whole layer."""
+
+    moe_hybridep_max_tokens_per_rank: int | None = None
+    """Pre-size the HybridEP buffer for this many tokens per rank on the first dispatch (None = first micro-batch)."""
 
     moe_share_token_dispatcher: bool = True
     """Share one communication manager instance across MoE layers for the configured backend."""
@@ -997,18 +1093,23 @@ class MoEFlexTokenDispatcher:
     def __init__(
         self,
         num_local_experts: int,
-        local_expert_indices: List[int],
+        local_expert_indices: list[int],
         config: TokenDispatcherConfig,
         ep_group: torch.distributed.ProcessGroup,
-    ):
+        hidden_dim: int | None = None,
+        max_num_local_experts: int | None = None,
+    ) -> None:
         """
         Initialize the Flex token dispatcher.
 
         Args:
             num_local_experts (int): Number of local experts on the current device.
-            local_expert_indices (List[int]): Indices of local experts on the current device.
+            local_expert_indices (list[int]): Indices of local experts on the current device.
             config (TokenDispatcherConfig): Configuration for the transformer model.
             ep_group (torch.distributed.ProcessGroup): Process group for MoE operations.
+            hidden_dim: Dispatched token width; required for NCCL-EP initialization.
+            max_num_local_experts: Largest per-rank expert count over every MoE layer of this process. HybridEP
+                sizes its process-global buffer for it; ``None`` means this layer's ``num_local_experts``.
         """
         self.config = config
         self.shared_experts = None
@@ -1025,7 +1126,21 @@ class MoEFlexTokenDispatcher:
 
         backend = self.config.moe_flex_dispatcher_backend
 
-        if backend == "uccl_ep":
+        if backend == "nccl_ep":
+            if hidden_dim is None:
+                raise ValueError("NCCL-EP requires the dispatched hidden dimension at initialization")
+            if self.config.moe_expert_capacity_factor is not None or self.config.moe_router_expert_pad_multiple:
+                raise ValueError("NCCL-EP currently supports eager dropless dispatch without expert padding")
+            if self.config.moe_deepep_async_dispatch:
+                raise ValueError("NCCL-EP does not support dispatcher_async_dispatch")
+            self._comm_manager = NcclEpManager(
+                self.config.nccl_ep,
+                group=ep_group,
+                hidden_dim=hidden_dim,
+                num_experts=self.config.num_moe_experts,
+                top_k=self.config.moe_router_topk,
+            )
+        elif backend == "uccl_ep":
             if set_uccl_num_sms is not None:
                 set_uccl_num_sms(self.config.moe_deepep_num_sms)
             dispatch_fn = uccl_fused_dispatch
@@ -1090,9 +1205,12 @@ class MoEFlexTokenDispatcher:
                         moe_hybridep_num_sms_preprocessing=self.config.moe_hybridep_num_sms_preprocessing,
                         moe_hybridep_num_blocks_permute=self.config.moe_hybridep_num_blocks_permute,
                         moe_hybridep_num_blocks_unpermute=self.config.moe_hybridep_num_blocks_unpermute,
+                        moe_hybridep_max_tokens_per_rank=self.config.moe_hybridep_max_tokens_per_rank,
                         benchmark_static_routing=self.config.moe_benchmark_static_routing,
                         moe_hybridep_capacity_factor=self.config.moe_hybridep_capacity_factor,
                         moe_hybridep_equal_token_counts=self.config.moe_hybridep_equal_token_counts,
+                        moe_hybridep_recompute_cache=self.config.moe_hybridep_recompute_cache,
+                        max_num_local_experts=max_num_local_experts,
                     )
                 self._comm_manager = MoEFlexTokenDispatcher.shared_hybridep_manager
                 if (
@@ -1101,20 +1219,33 @@ class MoEFlexTokenDispatcher:
                     self._comm_manager.moe_hybridep_num_sms_preprocessing,
                     self._comm_manager.moe_hybridep_num_blocks_permute,
                     self._comm_manager.moe_hybridep_num_blocks_unpermute,
+                    self._comm_manager.moe_hybridep_max_tokens_per_rank,
                     self._comm_manager.hybridep_capacity_factor,
                     self._comm_manager.equal_token_counts,
+                    self._comm_manager.moe_hybridep_recompute_cache,
                 ) != (
                     self.config.moe_hybridep_compact_routing,
                     self.config.moe_hybridep_permute_fusion,
                     self.config.moe_hybridep_num_sms_preprocessing,
                     self.config.moe_hybridep_num_blocks_permute,
                     self.config.moe_hybridep_num_blocks_unpermute,
+                    self.config.moe_hybridep_max_tokens_per_rank,
                     self.config.moe_hybridep_capacity_factor,
                     self.config.moe_hybridep_equal_token_counts,
+                    self.config.moe_hybridep_recompute_cache,
                 ):
                     raise ValueError(
                         "Shared HybridEP dispatchers must use identical routing, fusion, kernel tuning, and sync-free "
-                        "dispatch settings"
+                        "dispatch settings (and the same recompute-cache setting)"
+                    )
+                shared_counts = (self._comm_manager.num_experts, self._comm_manager.num_local_experts)
+                layer_counts = (self.tp_size * self.config.num_moe_experts, self.num_local_experts)
+                if shared_counts != layer_counts:
+                    raise ValueError(
+                        f"A shared HybridEP dispatcher was built for {shared_counts[0]} experts "
+                        f"({shared_counts[1]} per rank) and cannot serve a layer with {layer_counts[0]} experts "
+                        f"({layer_counts[1]} per rank). Set dispatcher_share_token_dispatcher=False for models "
+                        "whose MoE layers differ in expert count."
                     )
             else:
                 self._comm_manager = _HybridEPManager(
@@ -1129,9 +1260,12 @@ class MoEFlexTokenDispatcher:
                     moe_hybridep_num_sms_preprocessing=self.config.moe_hybridep_num_sms_preprocessing,
                     moe_hybridep_num_blocks_permute=self.config.moe_hybridep_num_blocks_permute,
                     moe_hybridep_num_blocks_unpermute=self.config.moe_hybridep_num_blocks_unpermute,
+                    moe_hybridep_max_tokens_per_rank=self.config.moe_hybridep_max_tokens_per_rank,
                     benchmark_static_routing=self.config.moe_benchmark_static_routing,
                     moe_hybridep_capacity_factor=self.config.moe_hybridep_capacity_factor,
                     moe_hybridep_equal_token_counts=self.config.moe_hybridep_equal_token_counts,
+                    moe_hybridep_recompute_cache=self.config.moe_hybridep_recompute_cache,
+                    max_num_local_experts=max_num_local_experts,
                 )
             self.hybridep_metadata_processor = _HybridEPMetadataProcessor(
                 num_experts=self.tp_size * self.config.num_moe_experts,
@@ -1140,7 +1274,7 @@ class MoEFlexTokenDispatcher:
             )
         else:
             raise ValueError(
-                f"Invalid backend: {backend}. Please set moe_flex_dispatcher_backend='deepep', 'hybridep', or 'uccl_ep'"
+                f"Invalid backend: {backend}. Please set moe_flex_dispatcher_backend='deepep', 'hybridep', 'uccl_ep', or 'nccl_ep'"
             )
 
     def get_pipeline_runtime_initializers(
