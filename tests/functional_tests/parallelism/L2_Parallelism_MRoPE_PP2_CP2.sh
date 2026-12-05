@@ -13,14 +13,14 @@
 # limitations under the License.
 
 #!/bin/bash
-# Qwen3.5-MoE mRoPE positions on every pipeline stage, pp2 x cp1 with images.
+# Qwen3.5-MoE mRoPE positions on every pipeline stage, pp2 x cp2 (text only).
 #
 # Builds its own tiny model, so it needs nothing staged in TEST_DATA_DIR.
 
 set -xeuo pipefail
 
 export PYTHONPATH=${PYTHONPATH:-}:$(pwd)
-export CUDA_VISIBLE_DEVICES="0,1"
+export CUDA_VISIBLE_DEVICES="0,1,2,3"
 
-TRANSFORMERS_OFFLINE=1 torchrun --nproc-per-node=2 --standalone \
-    tests/functional_tests/parallelism/run_qwen3_5_moe_mrope_pp_parity.py
+TRANSFORMERS_OFFLINE=1 torchrun --nproc-per-node=4 --standalone \
+    tests/functional_tests/parallelism/run_mrope_pp_parity.py

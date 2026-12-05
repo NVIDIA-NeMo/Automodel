@@ -20,6 +20,8 @@ from typing import Any
 
 import torch
 
+from nemo_automodel.components.datasets.vlm.mrope import compute_mrope_position_ids
+
 VLM_PP_MEDIA_KEY = "_vlm_pp_media_chunks"
 
 _VLM_MEDIA_KEYS = (
@@ -342,13 +344,34 @@ def wrap_vlm_collate_for_pp(
     collate_fn: Callable[[Any], MutableMapping[str, Any]],
     *,
     n_microbatches: int,
+    get_rope_index: Callable[..., tuple[torch.Tensor, torch.Tensor]] | None = None,
 ) -> Callable[[Any], MutableMapping[str, Any]]:
-    """Wrap a VLM collate function so it prepares media tensors for PP."""
+    """Wrap a VLM collate function so it prepares media tensors for PP.
+
+    Only the first pipeline stage receives the media, so a later stage cannot
+    build mRoPE positions in its forward. Given the model's ``get_rope_index``,
+    the wrapper builds them for the whole batch before the media is split into
+    microbatches, and the schedule passes them to every stage. A batch that
+    carries positions already, as a packed one does, keeps them.
+
+    Args:
+        collate_fn: VLM collate function.
+        n_microbatches: Pipeline microbatches per batch.
+        get_rope_index: The model's mRoPE position builder, or ``None`` for a
+            model without mRoPE.
+
+    Returns:
+        The wrapped collate function.
+    """
 
     def wrapper(examples):
         batch = collate_fn(examples)
         if not isinstance(batch, MutableMapping):
             return batch
+        if get_rope_index is not None and "position_ids" not in batch:
+            position_ids = compute_mrope_position_ids(batch, get_rope_index)
+            if position_ids is not None:
+                batch["position_ids"] = position_ids
         if not any(key in batch for key in _VLM_MEDIA_KEYS):
             return batch
         if "input_ids" not in batch:
@@ -360,57 +383,6 @@ def wrap_vlm_collate_for_pp(
         )
 
     return wrapper
-
-
-def prepare_vlm_mrope_positions_for_pp(
-    batch: dict[str, Any],
-    *,
-    get_rope_index: Callable[..., tuple[torch.Tensor, torch.Tensor]],
-) -> dict[str, Any]:
-    """Add the whole batch's mRoPE positions so that every pipeline stage receives them.
-
-    Only the first stage receives the staged media, so a later stage cannot build
-    the mRoPE positions in its forward and falls back to 1-D positions. The
-    positions are built here from the whole batch instead, and the schedule splits
-    them into microbatches on the batch axis that the model declares.
-
-    Args:
-        batch: Batch from a collate wrapped by :func:`wrap_vlm_collate_for_pp`, with
-            ``input_ids`` and ``mm_token_type_ids`` of shape [batch, sequence], an
-            optional ``attention_mask`` of shape [batch, sequence], and media chunks
-            under ``VLM_PP_MEDIA_KEY`` whose image grids are [images, 2 or 3] and
-            whose video grids are [videos, 3].
-        get_rope_index: The model's mRoPE builder. It takes ``input_ids`` and the
-            keywords ``mm_token_type_ids``, ``image_grid_thw``, ``video_grid_thw``
-            and ``attention_mask``, and returns positions of shape [3, batch,
-            sequence] and the per-sample position deltas.
-
-    Returns:
-        A new batch with ``position_ids`` of shape [3, batch, sequence], or
-        ``batch`` itself when it already has ``position_ids`` (as packed batches
-        do) or has no ``mm_token_type_ids``.
-    """
-    mm_token_type_ids = batch.get("mm_token_type_ids")
-    if "position_ids" in batch or mm_token_type_ids is None:
-        return batch
-    media = batch.get(VLM_PP_MEDIA_KEY, {})
-    image_grid = _concat_chunks(media.get("image_grid_hws"))
-    if image_grid is not None and image_grid.shape[-1] == 2:
-        # A (height, width) grid is a single-frame (time, height, width) grid.
-        image_grid = torch.nn.functional.pad(image_grid, (1, 0), value=1)
-    position_ids, _ = get_rope_index(
-        batch["input_ids"],
-        mm_token_type_ids=mm_token_type_ids,
-        image_grid_thw=image_grid,
-        video_grid_thw=_concat_chunks(media.get("video_grid_thw")),
-        attention_mask=batch.get("attention_mask"),
-    )
-    return {**batch, "position_ids": position_ids}
-
-
-def _concat_chunks(chunks: list[torch.Tensor] | None) -> torch.Tensor | None:
-    """Join per-microbatch grids of shape [media, coordinates] in batch order."""
-    return torch.cat(chunks) if chunks else None
 
 
 def _will_run_forward_metadata_inference(pp: Any) -> bool:
@@ -494,7 +466,6 @@ __all__ = [
     "VLM_PP_MEDIA_KEY",
     "chunk_vlm_media",
     "prepare_vlm_media_for_pp",
-    "prepare_vlm_mrope_positions_for_pp",
     "stage_vlm_media_for_pp",
     "wrap_vlm_collate_for_pp",
 ]

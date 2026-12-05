@@ -57,10 +57,7 @@ from nemo_automodel._transformers.utils import apply_cache_compatibility_patches
 from nemo_automodel.components.config._arg_parser import parse_args_and_load_config
 from nemo_automodel.components.datasets.loader import close_dataloader
 from nemo_automodel.components.datasets.packing import DEFAULT_PACKED_SEQUENCE_CONTRACT
-from nemo_automodel.components.datasets.vlm.pp_media import (
-    prepare_vlm_mrope_positions_for_pp,
-    stage_vlm_media_for_pp,
-)
+from nemo_automodel.components.datasets.vlm.pp_media import stage_vlm_media_for_pp
 from nemo_automodel.components.distributed.config import DistributedSetup, FSDP2Config, MegatronFSDPConfig
 from nemo_automodel.components.distributed.context_parallel import ContextParallelSharder
 from nemo_automodel.components.distributed.context_parallel.magi import MagiState, setup_magi
@@ -395,7 +392,8 @@ def build_dataloader(
             VLM neat packing computes mRoPE 3D position IDs per sample so packed
             mRoPE-aware models (Qwen2.5-VL, Qwen3-VL, ...) preserve multimodal
             position semantics across pack boundaries instead of falling back to
-            plain 1D positions.
+            plain 1D positions. Under PP, the collate also builds them for every
+            batch, because only the first stage receives the media.
         pp_n_microbatches: When set, wrap collate so VLM media tensors are
             pre-chunked for this many PP microbatches before entering the train loop.
         model: Built model supplying the structural packing contract.
@@ -682,7 +680,8 @@ class FinetuneRecipeForVLM(BaseRecipe):
             )
 
         # Extract mRoPE position-id builder from the model so VLM neat packing can
-        # produce 3D position_ids per sample. Without this, packed multimodal
+        # produce 3D position_ids per sample, and the PP collate for every batch
+        # (only the first stage gets the media). Without this, multimodal
         # training silently degrades mRoPE to plain 1D positions.
         get_rope_index = resolve_get_rope_index(self.model_parts[0])
         pp_n_microbatches = None
@@ -1005,12 +1004,6 @@ class FinetuneRecipeForVLM(BaseRecipe):
             prepare_host_metadata = getattr(self.model_parts[0], "prepare_host_batch_metadata", None)
             if prepare_host_metadata is not None:
                 batch = {**batch, **prepare_host_metadata(batch)}
-        if self.pp_enabled and self.model_parts[0].supports.supports_pp_mrope_position_ids:
-            # Only the first stage receives the media, so the later stages cannot
-            # build the mRoPE positions in their forward; build them for every stage.
-            batch = prepare_vlm_mrope_positions_for_pp(
-                batch, get_rope_index=resolve_get_rope_index(self.model_parts[0])
-            )
         batch = move_batch_to_device(batch, self.dist_env.device)
         if _cp_active and not _is_first_or_no_pp and hasattr(self.model_parts[0], "prepare_model_inputs_for_cp"):
             # Non-first PP stages don't embed; drop raw multimodal inputs so their

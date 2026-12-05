@@ -18,9 +18,9 @@ import pytest
 import torch
 
 from nemo_automodel.components.datasets.vlm.pp_media import (
+    VLM_PP_MEDIA_KEY,
     chunk_vlm_media,
-    prepare_vlm_media_for_pp,
-    prepare_vlm_mrope_positions_for_pp,
+    wrap_vlm_collate_for_pp,
 )
 
 
@@ -80,19 +80,26 @@ def test_four_dimensional_patches_follow_grid_products(counts):
 
 
 class _RopeIndexSpy:
-    """Record the keyword inputs of a model's mRoPE builder and return positions [3, batch, sequence]."""
+    """Record the inputs of an mRoPE builder with the Qwen3.5 signature; return positions [3, batch, seq]."""
 
     def __init__(self):
         self.calls = []
 
-    def __call__(self, input_ids, **kwargs):
-        self.calls.append(kwargs)
+    def __call__(self, input_ids, mm_token_type_ids, image_grid_thw=None, video_grid_thw=None, attention_mask=None):
+        self.calls.append(
+            {
+                "input_ids": input_ids,
+                "mm_token_type_ids": mm_token_type_ids,
+                "image_grid_thw": image_grid_thw,
+                "video_grid_thw": video_grid_thw,
+                "attention_mask": attention_mask,
+            }
+        )
         return torch.arange(3 * input_ids.numel()).reshape(3, *input_ids.shape), torch.zeros(input_ids.shape[0], 1)
 
 
-@pytest.mark.parametrize("grid_key", ["image_grid_thw", "image_grid_hws"])
-def test_mrope_positions_for_pp_come_from_the_whole_batch(grid_key):
-    """The positions are built once for the whole batch, from the grids that PP split into microbatches."""
+def test_pp_collate_builds_mrope_positions_from_the_whole_batch():
+    """Only the first stage gets the media, so the collate builds every row's positions before splitting it."""
     image_grids = torch.tensor([[1, 2, 2], [1, 2, 4], [1, 4, 2]])  # two images in row 0, one in row 1
     video_grids = torch.tensor([[2, 1, 3]])  # one video in row 1
     batch = {
@@ -100,55 +107,53 @@ def test_mrope_positions_for_pp_come_from_the_whole_batch(grid_key):
         "attention_mask": torch.ones(2, 6, dtype=torch.long),
         "mm_token_type_ids": torch.zeros(2, 6, dtype=torch.long),
         "pixel_values": torch.randn(int(image_grids.prod(dim=1).sum()), 5),
-        # Some processors give (height, width) grids for single-frame images.
-        grid_key: image_grids if grid_key == "image_grid_thw" else image_grids[:, 1:],
+        "image_grid_thw": image_grids,
         "n_images_per_sample": torch.tensor([2, 1]),
         "pixel_values_videos": torch.randn(int(video_grids.prod()), 5),
         "video_grid_thw": video_grids,
         "n_videos_per_sample": torch.tensor([0, 1]),
     }
-    batch = prepare_vlm_media_for_pp(batch, batch_size=2, n_microbatches=2)
     get_rope_index = _RopeIndexSpy()
 
-    prepared = prepare_vlm_mrope_positions_for_pp(batch, get_rope_index=get_rope_index)
+    prepared = wrap_vlm_collate_for_pp(lambda _: batch, n_microbatches=2, get_rope_index=get_rope_index)(None)
 
     (call,) = get_rope_index.calls
+    torch.testing.assert_close(call["input_ids"], torch.arange(12).reshape(2, 6))
     torch.testing.assert_close(call["image_grid_thw"], image_grids)
     torch.testing.assert_close(call["video_grid_thw"], video_grids)
-    assert call["mm_token_type_ids"] is batch["mm_token_type_ids"]
-    assert call["attention_mask"] is batch["attention_mask"]
+    assert call["mm_token_type_ids"] is prepared["mm_token_type_ids"]
+    assert call["attention_mask"] is prepared["attention_mask"]
     torch.testing.assert_close(prepared["position_ids"], torch.arange(36).reshape(3, 2, 6))
-    assert "position_ids" not in batch
+    # The media still moves to the first stage's per-microbatch chunks.
+    assert "image_grid_thw" not in prepared and VLM_PP_MEDIA_KEY in prepared
 
 
-def test_mrope_positions_for_pp_of_a_text_batch_need_no_grids():
-    """A text batch has no media chunks; its positions are built without grids."""
+def test_pp_collate_builds_mrope_positions_for_a_text_batch():
+    """A text batch has no media to split, but the later stages still need its positions."""
     batch = {"input_ids": torch.ones(2, 4, dtype=torch.long), "mm_token_type_ids": torch.zeros(2, 4, dtype=torch.long)}
     get_rope_index = _RopeIndexSpy()
 
-    prepared = prepare_vlm_mrope_positions_for_pp(batch, get_rope_index=get_rope_index)
+    prepared = wrap_vlm_collate_for_pp(lambda _: batch, n_microbatches=2, get_rope_index=get_rope_index)(None)
 
     (call,) = get_rope_index.calls
-    assert call["image_grid_thw"] is None
-    assert call["video_grid_thw"] is None
+    assert call["image_grid_thw"] is None and call["video_grid_thw"] is None
     assert prepared["position_ids"].shape == (3, 2, 4)
 
 
-@pytest.mark.parametrize(
-    "batch",
-    [
-        # Packed batches carry the positions the dataset built.
-        {
-            "input_ids": torch.ones(1, 4, dtype=torch.long),
-            "mm_token_type_ids": torch.zeros(1, 4, dtype=torch.long),
-            "position_ids": torch.zeros(3, 1, 4, dtype=torch.long),
-        },
-        # Without token types the model does not build mRoPE positions either.
-        {"input_ids": torch.ones(1, 4, dtype=torch.long)},
-    ],
-)
-def test_mrope_positions_for_pp_leave_the_batch_unchanged(batch):
+def test_pp_collate_keeps_the_positions_of_a_packed_batch():
+    positions = torch.zeros(3, 1, 4, dtype=torch.long)
+    batch = {"input_ids": torch.ones(1, 4, dtype=torch.long), "position_ids": positions}
     get_rope_index = _RopeIndexSpy()
 
-    assert prepare_vlm_mrope_positions_for_pp(batch, get_rope_index=get_rope_index) is batch
+    prepared = wrap_vlm_collate_for_pp(lambda _: batch, n_microbatches=1, get_rope_index=get_rope_index)(None)
+
+    assert prepared["position_ids"] is positions
     assert get_rope_index.calls == []
+
+
+def test_pp_collate_of_a_model_without_mrope_builds_no_positions():
+    batch = {"input_ids": torch.ones(1, 4, dtype=torch.long)}
+
+    prepared = wrap_vlm_collate_for_pp(lambda _: batch, n_microbatches=1)(None)
+
+    assert "position_ids" not in prepared

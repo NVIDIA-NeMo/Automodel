@@ -34,6 +34,7 @@ from nemo_automodel.components.models.common.utils import (
     initialize_linear_module,
     initialize_rms_norm_module,
     load_pretrained_generation_config,
+    mrope_position_ids_chunk_dims,
     restore_pretrained_generation_config,
     set_is_first_microbatch,
     set_is_optim_step,
@@ -478,6 +479,20 @@ class TestBackendConfigTeNvfp4:
     def test_te_nvfp4_rejects_unsupported_options(self):
         with pytest.raises(ValueError, match="te_nvfp4.backward"):
             BackendConfig(te_nvfp4={"backward": "float"}, experts="te", dispatcher="deepep")
+
+
+class TestMropePositionIdsChunkDims:
+    @pytest.mark.parametrize("axes", [3, 4])
+    def test_mrope_position_ids_split_on_the_batch_axis(self, axes):
+        assert mrope_position_ids_chunk_dims({"position_ids": torch.zeros(axes, 2, 8)}) == {"position_ids": 1}
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [{"position_ids": torch.zeros(2, 8)}, {"position_ids": torch.zeros(2, 2, 8)}, {}],
+        ids=["batch_major", "batch_major_3d", "no_positions"],
+    )
+    def test_other_kwargs_keep_the_default(self, kwargs):
+        assert mrope_position_ids_chunk_dims(kwargs) == {}
 
 
 class TestGetRopeConfig:

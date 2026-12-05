@@ -1714,8 +1714,6 @@ def _create_pp_recipe(model=None):
     """Helper to create a PP recipe bypassing BaseRecipe tracking."""
     if model is None:
         model = _TensorModel()
-    # The model loader attaches ``supports`` to every model it builds.
-    model.supports = SimpleNamespace(supports_pp_mrope_position_ids=False)
     recipe = object.__new__(FinetuneRecipeForVLM)
     # Initialize __dict__ directly to bypass BaseRecipe.__setattr__ tracking
     recipe.__dict__["__state_tracked"] = set()

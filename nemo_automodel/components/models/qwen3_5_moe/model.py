@@ -88,7 +88,7 @@ from nemo_automodel.components.models.common.tie_word_embeddings import (
     TieSupport,
     reject_unsupported_tie_word_embeddings,
 )
-from nemo_automodel.components.models.common.utils import cast_model_to_dtype
+from nemo_automodel.components.models.common.utils import cast_model_to_dtype, mrope_position_ids_chunk_dims
 from nemo_automodel.components.models.qwen3_5.packing import (
     GatedDeltaPackedMetadata,
     prepare_gated_delta_packed_metadata,
@@ -1248,9 +1248,6 @@ class Qwen3_5MoeForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5MoeForCo
         supports_thd: bool = False
         supports_mtp_cp: bool = True
         supports_cp_vision_frame_sharding: bool = True
-        # Only the first PP stage sees the media; the recipe builds the mRoPE
-        # positions for every stage, and get_pipeline_kwargs_chunk_dims splits them.
-        supports_pp_mrope_position_ids: bool = True
 
     @classmethod
     def from_config(
@@ -1416,17 +1413,8 @@ class Qwen3_5MoeForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5MoeForCo
         return torch.cat(outputs.pooler_output, dim=0)
 
     def get_pipeline_kwargs_chunk_dims(self, kwargs: dict[str, Any]) -> dict[str, int]:
-        """Return model-owned PP microbatch split dims for keyword inputs.
-
-        Qwen3.5-MoE mRoPE position ids can arrive as ``[T/H/W, batch, seq]`` or
-        ``[text/T/H/W, batch, seq]``. The PP schedule must split that tensor on
-        the batch axis, while all standard batch-major kwargs keep the framework
-        default.
-        """
-        position_ids = kwargs.get("position_ids")
-        if isinstance(position_ids, torch.Tensor) and position_ids.ndim == 3 and position_ids.shape[0] in (3, 4):
-            return {"position_ids": 1}
-        return {}
+        """Split the mRoPE position ids on their batch axis under PP; see :func:`mrope_position_ids_chunk_dims`."""
+        return mrope_position_ids_chunk_dims(kwargs)
 
     def prepare_model_inputs_for_cp(
         self,

@@ -40,9 +40,9 @@ PP_GRAD_ACCUM_PARITY_FILENAME = "L2_Parallelism_PP_Grad_Accum_Parity.sh"
 DEEPSEEK_V4_PP2_PARITY_FILENAME = "L2_Parallelism_DeepSeekV4_PP2_Parity.sh"
 DEEPSEEK_V4_EP2_PARITY_FILENAME = "L2_Parallelism_DeepSeekV4_EP2_Parity.sh"
 QWEN3_5_MOE_PP2_PARITY_FILENAME = "L2_Parallelism_Qwen3_5MoE_PP2_Parity.sh"
-QWEN3_5_MOE_MROPE_PP2_FILENAME = "L2_Parallelism_Qwen3_5MoE_MRoPE_PP2.sh"
-QWEN3_5_MOE_MROPE_PP2_CP2_FILENAME = "L2_Parallelism_Qwen3_5MoE_MRoPE_PP2_CP2.sh"
-QWEN3_5_MOE_MROPE_PP2_CP2_REQUIRED_GPUS = 4
+MROPE_PP2_FILENAME = "L2_Parallelism_MRoPE_PP2.sh"
+MROPE_PP2_CP2_FILENAME = "L2_Parallelism_MRoPE_PP2_CP2.sh"
+MROPE_PP2_CP2_REQUIRED_GPUS = 4
 
 PARITY_SCRIPTS = (
     GEMMA4_PP2_TP2_PARITY_FILENAME,
@@ -102,14 +102,14 @@ class TestParallelismParity:
     def test_gemma4_kv_shared_activation_checkpointing(self):
         run_test_script(TEST_FOLDER, GEMMA4_KV_SHARED_AC_FILENAME)
 
-    def test_qwen3_5_moe_mrope_pp2(self):
-        """Every pipeline stage gets the image rows' mRoPE positions, pp2 x cp1."""
-        run_test_script(TEST_FOLDER, QWEN3_5_MOE_MROPE_PP2_FILENAME)
+    def test_mrope_pp2(self):
+        """Every pipeline stage of Qwen3.5-MoE, Qwen3.5 and Qwen3-VL-MoE gets the image rows' mRoPE positions."""
+        run_test_script(TEST_FOLDER, MROPE_PP2_FILENAME)
 
     @pytest.mark.skipif(
-        torch.cuda.device_count() < QWEN3_5_MOE_MROPE_PP2_CP2_REQUIRED_GPUS,
+        torch.cuda.device_count() < MROPE_PP2_CP2_REQUIRED_GPUS,
         reason="requires 4 GPUs for PP=2 x CP=2; remove once parallelism CI runs on a 4-GPU runner",
     )
-    def test_qwen3_5_moe_mrope_pp2_cp2(self):
+    def test_mrope_pp2_cp2(self):
         """Every pipeline stage gets context-parallel shards of the mRoPE positions, pp2 x cp2."""
-        run_test_script(TEST_FOLDER, QWEN3_5_MOE_MROPE_PP2_CP2_FILENAME)
+        run_test_script(TEST_FOLDER, MROPE_PP2_CP2_FILENAME)
