@@ -979,6 +979,8 @@ class Qwen3_5MoeForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
             loss_scaling_factor=mtp_loss_scaling_factor,
             num_nextn_predict_layers=num_nextn_predict_layers,
         )
+        # qwen3_5_flops reads the MTP depth from the config: record the depth built here.
+        config.mtp_num_hidden_layers = self.mtp_config.num_layers
         self.mtp = (
             build_qwen3_5_moe_mtp(config, self.mtp_config, self.backend, self.model.moe_config, dtype=dtype)
             if self.mtp_config.enabled
@@ -1328,6 +1330,8 @@ class Qwen3_5MoeForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5MoeForCo
             loss_scaling_factor=mtp_loss_scaling_factor,
             num_nextn_predict_layers=num_nextn_predict_layers,
         )
+        # qwen3_5_flops reads the MTP depth from the config: record the depth built here.
+        text_config.mtp_num_hidden_layers = self.mtp_config.num_layers
         self.mtp = (
             build_qwen3_5_moe_mtp(
                 text_config,

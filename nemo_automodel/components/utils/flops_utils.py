@@ -12,15 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import copy
 import warnings
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, Callable, Protocol, TypeVar
+from typing import Any, Callable, Protocol, TypeVar
 
 from typing_extensions import TypeIs
-
-if TYPE_CHECKING:
-    import torch
 
 _ConfigT_co = TypeVar("_ConfigT_co", covariant=True)
 
@@ -1250,7 +1246,8 @@ def minimax_m2_flops(config: _DenseConfig, gbs: int = 1, seq_len: int | None = N
 
     Architecture: GQA attention (Q/K/V/O separate projections, head_dim may differ from
     hidden_size // num_heads) + MoE with SwiGLU (no shared experts by default).
-    Optionally includes MTP (Multi-Token Prediction) modules gated by use_mtp.
+    MiniMax-M2 models have no MTP head, so the checkpoint's ``use_mtp``, ``num_mtp_modules``
+    and ``mtp_transformer_layers`` add nothing.
     """
 
     if seq_len is None:
@@ -1268,11 +1265,6 @@ def minimax_m2_flops(config: _DenseConfig, gbs: int = 1, seq_len: int | None = N
     ffn_hs = config.intermediate_size
     moe_router_topk = _int_attr(config, "num_experts_per_tok", 8)
     shared_intermediate_size = _int_attr(config, "shared_intermediate_size", 0)
-
-    # MTP config (optional, gated by use_mtp)
-    use_mtp = _optional_bool_attr(config, "use_mtp") or False
-    num_mtp_modules = _int_attr(config, "num_mtp_modules", 0) if use_mtp else 0
-    mtp_transformer_layers = _int_attr(config, "mtp_transformer_layers", 1)
 
     causal_self_attn = True
     gated_linear_multiplier = 2  # SwiGLU: gate + up projections
@@ -1312,19 +1304,22 @@ def minimax_m2_flops(config: _DenseConfig, gbs: int = 1, seq_len: int | None = N
     # --- Vocab flops (lm_head) ---
     vocab_flops = 6 * gbs * seq_len * hs * vocab_size
 
-    # --- MTP module flops (optional) ---
-    mtp_flops = 0
-    if num_mtp_modules > 0:
-        total_mtp_layers = num_mtp_modules * mtp_transformer_layers
-        # Embedding projection per module: concat(hidden, next_embed) -> hidden  (2*hs -> hs)
-        mtp_flops += 6 * gbs * seq_len * hs * 2 * hs * num_mtp_modules
-        # Transformer layers (attention + MoE MLP)
-        mtp_flops += _attention_flops_per_layer() * total_mtp_layers
-        mtp_flops += _moe_mlp_flops_per_layer() * total_mtp_layers
-        # Vocab projection per module
-        mtp_flops += 6 * gbs * seq_len * hs * vocab_size * num_mtp_modules
+    # MTP is not counted: the model has no MTP head. Restore this block and add mtp_flops to the sum when it does.
+    # use_mtp = _optional_bool_attr(config, "use_mtp") or False
+    # num_mtp_modules = _int_attr(config, "num_mtp_modules", 0) if use_mtp else 0
+    # mtp_transformer_layers = _int_attr(config, "mtp_transformer_layers", 1)
+    # mtp_flops = 0
+    # if num_mtp_modules > 0:
+    #     total_mtp_layers = num_mtp_modules * mtp_transformer_layers
+    #     # Embedding projection per module: concat(hidden, next_embed) -> hidden  (2*hs -> hs)
+    #     mtp_flops += 6 * gbs * seq_len * hs * 2 * hs * num_mtp_modules
+    #     # Transformer layers (attention + MoE MLP)
+    #     mtp_flops += _attention_flops_per_layer() * total_mtp_layers
+    #     mtp_flops += _moe_mlp_flops_per_layer() * total_mtp_layers
+    #     # Vocab projection per module
+    #     mtp_flops += 6 * gbs * seq_len * hs * vocab_size * num_mtp_modules
 
-    return attention_flops + mlp_flops + vocab_flops + mtp_flops
+    return attention_flops + mlp_flops + vocab_flops
 
 
 def _gdn_attention_per_layer_flops(
@@ -1662,7 +1657,8 @@ def _build_moe_layer_pattern(config: _ModelConfig, layers: int) -> list[int]:
 def mla_moe_flops(config: _MLAConfig | _CompositeConfig[_MLAConfig], gbs: int = 1, seq_len: int | None = None) -> float:
     """Model FLOPs for MLA + MoE models (Kimi K2, GLM-5, Mistral Small 4, etc.).
 
-    Handles VL wrappers by extracting text_config if present.
+    Handles VL wrappers by extracting text_config if present. None of these models has an MTP
+    head, so the checkpoint's ``num_nextn_predict_layers`` adds nothing.
     """
     # Handle VL wrappers with nested text_config
     cfg = config.text_config if _is_mla_composite(config) else config
@@ -1696,10 +1692,10 @@ def mla_moe_flops(config: _MLAConfig | _CompositeConfig[_MLAConfig], gbs: int = 
 
     moe_layer_pattern = _build_moe_layer_pattern(cfg, layers)
 
-    # MTP: try multiple field names used by different models
-    mtp = _optional_int_attr(cfg, "num_nextn_predict_layers")
-    if mtp is None:
-        mtp = _int_attr(cfg, "mtp_num_layers", 0)
+    # MTP is not counted: none of these models has an MTP head. When one does, restore this and the argument below.
+    # mtp = _optional_int_attr(cfg, "num_nextn_predict_layers")
+    # if mtp is None:
+    #     mtp = _int_attr(cfg, "mtp_num_layers", 0)
 
     # DSA (Dynamic Sparse Attention) indexer fields
     idx_topk = _optional_int_attr(cfg, "index_topk")
@@ -1723,7 +1719,7 @@ def mla_moe_flops(config: _MLAConfig | _CompositeConfig[_MLAConfig], gbs: int = 
         moe_router_topk=moe_topk,
         moe_shared_expert_hs=moe_int_size * n_shared,
         moe_layer_pattern=moe_layer_pattern,
-        mtp_num_layers=mtp,
+        # mtp_num_layers=mtp,
         index_topk=idx_topk,
         index_n_heads=idx_n_heads,
         index_head_dim=idx_head_dim,
@@ -2160,6 +2156,8 @@ def step3_5_flash_flops(config: _DenseConfig, gbs: int = 1, seq_len: int | None 
 
     Architecture: hybrid full/SWA attention with different head counts per type,
     MoE with shared expert on most layers, first few layers dense, SwiGLU.
+    The Step-3.5-Flash model has no MTP head, so the checkpoint's
+    ``num_nextn_predict_layers`` adds nothing.
     """
     if seq_len is None:
         seq_len = _int_attr(config, "max_position_embeddings", 2048)
@@ -2202,9 +2200,6 @@ def step3_5_flash_flops(config: _DenseConfig, gbs: int = 1, seq_len: int | None 
 
     # Layer types (first `layers` entries; remaining are MTP layers)
     layer_types = _optional_str_list_attr(config, "layer_types")
-
-    # MTP
-    mtp_num_layers = _int_attr(config, "num_nextn_predict_layers", 0)
 
     # --- Per-layer FLOPs ---
     total_attn = 0
@@ -2254,113 +2249,39 @@ def step3_5_flash_flops(config: _DenseConfig, gbs: int = 1, seq_len: int | None 
     # Vocab
     total_vocab = loss_flops_calculator(seq_len, hs, vocab_size)
 
-    # MTP
-    mtp_total = 0
-    if mtp_num_layers > 0:
-        # Embedding projection per MTP module (2*hs -> hs)
-        mtp_total += 6 * seq_len * hs * 2 * hs * mtp_num_layers
-        # Each MTP module has one transformer layer (attention + MoE MLP)
-        mtp_total += (
-            attention_flops_calculator(
-                seq_len,
-                hs,
-                full_attn_heads,
-                num_query_groups,
-                head_dim,
-                is_swa=False,
-            )
-            * mtp_num_layers
-        )
-        mtp_total += (
-            moe_mlp_flops_calculator(
-                seq_len,
-                hs,
-                moe_ffn_hs,
-                moe_top_k,
-                gated_linear_unit=True,
-            )
-            * mtp_num_layers
-        )
-        mtp_total += 6 * seq_len * hs * share_expert_dim * 3 * mtp_num_layers
-        # Vocab per MTP module
-        mtp_total += loss_flops_calculator(seq_len, hs, vocab_size) * mtp_num_layers
+    # MTP is not counted: the model has no MTP head. Restore this block and add mtp_total to the sum when it does.
+    # mtp_num_layers = _int_attr(config, "num_nextn_predict_layers", 0)
+    # mtp_total = 0
+    # if mtp_num_layers > 0:
+    #     # Embedding projection per MTP module (2*hs -> hs)
+    #     mtp_total += 6 * seq_len * hs * 2 * hs * mtp_num_layers
+    #     # Each MTP module has one transformer layer (attention + MoE MLP)
+    #     mtp_total += (
+    #         attention_flops_calculator(
+    #             seq_len,
+    #             hs,
+    #             full_attn_heads,
+    #             num_query_groups,
+    #             head_dim,
+    #             is_swa=False,
+    #         )
+    #         * mtp_num_layers
+    #     )
+    #     mtp_total += (
+    #         moe_mlp_flops_calculator(
+    #             seq_len,
+    #             hs,
+    #             moe_ffn_hs,
+    #             moe_top_k,
+    #             gated_linear_unit=True,
+    #         )
+    #         * mtp_num_layers
+    #     )
+    #     mtp_total += 6 * seq_len * hs * share_expert_dim * 3 * mtp_num_layers
+    #     # Vocab per MTP module
+    #     mtp_total += loss_flops_calculator(seq_len, hs, vocab_size) * mtp_num_layers
 
-    return gbs * (total_attn + total_mlp + total_vocab + mtp_total)
-
-
-# Config fields the FLOPs formulas read for the number of Multi-Token-Prediction (MTP) modules.
-_MTP_DEPTH_FIELDS = (
-    "num_nextn_predict_layers",
-    "mtp_num_hidden_layers",
-    "mtp_num_layers",
-    "num_mtp_layers",
-    "num_mtp_modules",
-)
-
-
-def _zero_mtp_depth_fields(config: Any) -> Any:
-    """Return ``config``, or a shallow copy whose MTP depth fields are zero."""
-    fields = [name for name in _MTP_DEPTH_FIELDS if getattr(config, name, None)]
-    use_mtp = getattr(config, "use_mtp", None) is True
-    if not fields and not use_mtp:
-        return config
-    config = copy.copy(config)
-    for name in fields:
-        setattr(config, name, 0)
-    if use_mtp:
-        config.use_mtp = False
-    return config
-
-
-def _has_inner_mtp_head(model: "torch.nn.Module") -> bool:
-    """Return True when ``model`` has a submodule named ``mtp`` below the config owner.
-
-    Some models (for example MiniMax M3) keep the head at ``model.model.mtp`` and expose
-    neither ``mtp`` nor ``mtp_config`` on the class that owns the config.
-    """
-    named_modules = getattr(model, "named_modules", None)
-    if not callable(named_modules):
-        return False
-    return any(name.rsplit(".", 1)[-1] == "mtp" for name, _ in named_modules())
-
-
-def config_without_unbuilt_mtp(config: Any, model: "torch.nn.Module") -> Any:
-    """Drop MTP modules from ``config`` when the built ``model`` does not run an MTP head.
-
-    Released HF configs often declare MTP modules (``num_nextn_predict_layers``,
-    ``mtp_num_hidden_layers``, ``use_mtp`` + ``num_mtp_modules``) that the formulas count.
-    The model only runs them when it builds an MTP head: models without one ignore those
-    fields, and models with one can disable it (for example ``num_nextn_predict_layers: 0``
-    passed to the model). Counting the head in those cases overstates the FLOPs and MFU.
-
-    The model is taken to run an MTP head when it has an enabled ``mtp_config``. A model
-    with an ``mtp`` attribute or an ``mtp`` submodule but no ``mtp_config`` is left as is,
-    since its head depth is not known here. A model with none of these has no MTP head.
-
-    Args:
-        config: HF config (or composite config with ``text_config``) passed to the formula.
-        model: The built model (or pipeline stage) the config belongs to.
-
-    Returns:
-        ``config`` unchanged, or a shallow copy (with a copied ``text_config``) whose MTP
-        depth fields are zero. The input config is never modified.
-    """
-    mtp_config = getattr(model, "mtp_config", None)
-    if mtp_config is not None:
-        if getattr(mtp_config, "enabled", False):
-            return config
-    elif hasattr(model, "mtp") or _has_inner_mtp_head(model):
-        return config
-
-    result = _zero_mtp_depth_fields(config)
-    text_config = getattr(config, "text_config", None)
-    if text_config is not None and text_config is not config:
-        new_text_config = _zero_mtp_depth_fields(text_config)
-        if new_text_config is not text_config:
-            if result is config:
-                result = copy.copy(config)
-            result.text_config = new_text_config
-    return result
+    return gbs * (total_attn + total_mlp + total_vocab)
 
 
 def get_flops_formula_for_hf_config(config: Any) -> Callable | None:
