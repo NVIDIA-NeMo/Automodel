@@ -300,37 +300,33 @@ freeze_config:
 
 ### Serve a LoRA Adapter
 
-A LoRA run saves its adapter in the training layout, with one adapter on the
-fused `attn.qkvr` projection of each layer and one on `attn.wo_ud`. Runtimes
-that load adapters by the released checkpoint's names, such as vLLM, expect one
+A LoRA run saves its attention adapter under the released checkpoint's
+projection names, so runtimes that load adapters by those names, such as vLLM,
+read the step's `model` directory as written. Training adapts the fused
+`attn.qkvr` projection of each layer and `attn.wo_ud`. The save holds one
 adapter per released projection: `wq_du`, `wk_dv`, `wv_dv`, `wr_du`,
-`gate_attn`, `attn_sink_proj`, and `wo_ud`. `lora_export` writes the adapter
-that way. Each projection gets its rows of the fused `lora_B` and a copy of
-`lora_A`, `target_modules` lists the released names, and the rank and alpha are
-unchanged.
+`gate_attn`, `attn_sink_proj`, and `wo_ud`. Each of the six fused projections
+gets its rows of the fused `lora_B` and a copy of `lora_A`, `target_modules`
+lists the released modules, and the rank and alpha are unchanged.
 
-The export covers attention adapters only. The MedPix LoRA recipe also trains
-the routed experts, and the export rejects any adapter that includes expert
-tensors. The released checkpoint stores those experts in NVFP4 and MXFP8. To
-serve the adapter, train attention only:
+Only attention adapters take the released names. The MedPix LoRA recipe also
+trains the routed experts. Their adapters stay in the training layout, and vLLM
+rejects an adapter that includes them. The released checkpoint stores those
+experts in NVFP4 and MXFP8. To serve the adapter, train attention only:
 
 ```yaml
 peft:
   target_modules: ["*.attn.qkvr", "*.attn.wo_ud"]
 ```
 
-Then pass the checkpoint the run started from and the step's `model` directory:
-
-```bash
-uv run python -m nemo_automodel.components.models.inkling2.lora_export \
-  --released "${INKLING2_MODEL}" \
-  --adapters "${INKLING2_RUN_DIR}/checkpoints/epoch_0_step_99/model" \
-  --out "${INKLING2_RUN_DIR}/inkling2-medpix-attention-lora"
-```
-
-Load the output on the released checkpoint as a LoRA adapter, for example with
-vLLM's `--enable-lora --max-lora-rank 8`. Loading in vLLM was checked with
+Then load the step's `model` directory, for example
+`${INKLING2_RUN_DIR}/checkpoints/epoch_0_step_99/model`, on the released
+checkpoint as a LoRA adapter, for example with vLLM's
+`--enable-lora --max-lora-rank 8`. Loading in vLLM was checked with
 Inkling-2-Mini.
+
+A checkpoint that holds the fused `attn.qkvr` adapter, as earlier versions
+wrote it, still resumes. The next save uses the released names.
 
 ## Packed Context Parallelism
 

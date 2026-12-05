@@ -129,9 +129,9 @@ frozen by adding `- glob: "*.mlp.experts"` under `freeze_config.freeze_modules`.
 [Inkling-2-Small](/model-coverage/vision-language-models/thinkingmachines/Inkling-2-Small#export-for-serving)
 for details.
 
-To serve a LoRA adapter on the released Mini checkpoint instead, train the attention projections only
-and write the adapter under the released projection names with `lora_export`, passing the Mini
-checkpoint as `--released`. Refer to
+To serve a LoRA adapter on the released Mini checkpoint instead, train the attention projections only.
+The run saves that adapter under the released projection names, so a runtime such as vLLM loads the
+step's `model` directory as written. Refer to
 [Serve a LoRA Adapter](/model-coverage/vision-language-models/thinkingmachines/Inkling-2-Small#serve-a-lora-adapter).
 
 ## Model Reference
