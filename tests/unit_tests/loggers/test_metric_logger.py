@@ -15,6 +15,8 @@
 import json
 import threading
 
+import numpy as np
+
 import nemo_automodel.components.loggers.metric_logger as metric_logger_mod
 from nemo_automodel.components.loggers.metric_logger import MetricLogger, MetricLoggerDist
 
@@ -44,6 +46,22 @@ def test_metric_logger_basic_jsonl(tmp_path):
     assert "timestamp" in rows[1]
     assert rows[1]["accuracy"] == 0.9
     assert rows[1]["epoch"] == 0
+
+
+def test_metric_logger_writes_no_images_and_does_not_keep_them(tmp_path):
+    logfile = tmp_path / "metrics.jsonl"
+    logger = MetricLogger(str(logfile), append=False)
+    sample = metric_logger_mod.MetricsSample(
+        step=3, epoch=0, metrics={"loss": 1.5}, images={"moe/expert_load": np.zeros((2, 2, 3), dtype=np.uint8)}
+    )
+
+    logger.log(sample)
+
+    assert [record.images for record in logger.buffer] == [{}]
+    assert list(sample.images) == ["moe/expert_load"]
+    logger.close()
+    (row,) = _read_jsonl(logfile)
+    assert row == {"step": 3, "epoch": 0, "timestamp": sample.timestamp, "loss": 1.5}
 
 
 def test_append_vs_write_modes(tmp_path):

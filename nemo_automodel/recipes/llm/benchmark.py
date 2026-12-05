@@ -31,6 +31,11 @@ from nemo_automodel.components.training.utils import (
 )
 from nemo_automodel.components.utils.flops_utils import calculate_mfu, get_flops_formula_for_hf_config
 from nemo_automodel.recipes.llm.train_ft import TrainFinetuneRecipeForNextTokenPrediction
+from nemo_automodel.shared.import_utils import safe_import
+
+_, wandb = safe_import(
+    "wandb", msg="wandb is not installed. To enable W&B experiment tracking, run: uv add nemo-automodel[wandb]"
+)
 
 logger = logging.getLogger(__name__)
 
@@ -489,11 +494,12 @@ class BenchmarkingRecipeForNextTokenPrediction(TrainFinetuneRecipeForNextTokenPr
 
             # Reduce and log the MoE router metrics of this iteration (collective on every rank)
             moe_metrics = self.moe_router_metrics.finish_step(i)
-            if moe_metrics:
+            if moe_metrics.scalars:
                 if self._wandb_enabled and self.wandb_run is not None:
-                    self.wandb_run.log(moe_metrics, step=i)
+                    images = {name: wandb.Image(image) for name, image in moe_metrics.images.items()}
+                    self.wandb_run.log(moe_metrics.scalars | images, step=i)
                 if self.trackio_logger is not None:
-                    self.trackio_logger.log_metrics(moe_metrics, step=i)
+                    self.trackio_logger.log_metrics(moe_metrics.scalars, step=i)
 
             # Calculate and log MFU
             self._log_iteration_metrics(iter_timer, ga_steps, peak_tflops, rank, i)

@@ -988,6 +988,14 @@ class RecipeConfig:
         )
 
         kwargs = _as_dict(self._raw.get("moe_metrics", None))
+        if "top_k_experts" in kwargs:
+            del kwargs["top_k_experts"]
+            warnings.warn(
+                "moe_metrics.top_k_experts is deprecated and ignored; detailed steps log every expert's load "
+                "as the moe/expert_load heatmap.",
+                FutureWarning,
+                stacklevel=2,
+            )
         families = tuple(kwargs.pop("router_diagnostics", None) or ())
         tokens_per_expert = TokensPerExpertDumpConfig(**_as_dict(kwargs.pop("tokens_per_expert", None)))
         trace_kwargs = _as_dict(kwargs.pop("routing_trace", None))

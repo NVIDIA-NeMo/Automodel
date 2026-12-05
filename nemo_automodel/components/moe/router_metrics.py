@@ -28,15 +28,19 @@ step's metrics on every rank:
 - router loss values are means weighted by valid tokens, so a microbatch that holds
   only padding does not dilute them.
 
-Metric keys:
+Each statistic is logged once, as the mean over layers and, when it has a direction in which
+it gets worse, the value of the worst layer. Detailed mode adds every layer's value under a
+separate ``*_layers`` prefix, statistic first and then the layer, whose backbone index is
+zero-padded so layers sort in model order (``layer_07``). Metric keys:
 
-- ``moe/{loss}_mean`` and, in detailed mode, ``moe/layer_{label}/{loss}`` for the
-  enabled router losses (``aux_loss``, ``seq_aux_loss``, ``global_aux_loss``,
-  ``z_loss``), averaged over layers;
+- ``moe/{loss}_mean`` and ``moe/{loss}_max`` (worst layer) for the enabled router losses
+  (``aux_loss``, ``seq_aux_loss``, ``global_aux_loss``, ``z_loss``), weighted by valid
+  tokens over the step, and ``moe_layers/{loss}/layer_{label}`` in detailed mode;
 - the expert-load metrics of :mod:`nemo_automodel.components.moe.load_balance_metrics`;
-- ``moe_router/{family}/{statistic}`` for the configured router diagnostic families,
-  averaged over layers (``moe_router/health/{statistic}_worst`` holds the worst layer),
-  and ``moe_router/layer_{label}/{family}/{statistic}`` in detailed mode.
+- ``moe_router/{family}/{statistic}`` (mean) and ``moe_router/{family}/{statistic}_worst``
+  for the configured router diagnostic families, and
+  ``moe_router_layers/{family}/{statistic}/layer_{label}`` in detailed mode;
+- in detailed mode, the image ``moe/expert_load``: a heatmap of every layer's expert load.
 """
 
 from __future__ import annotations
@@ -46,10 +50,11 @@ import math
 import os
 import re
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import BinaryIO, Literal
 
+import numpy as np
 import torch
 import torch.distributed as dist
 import torch.nn as nn
@@ -60,6 +65,7 @@ from nemo_automodel.components.moe.load_balance_metrics import (
     ExpertLoadRecord,
     compute_brief_metrics,
     compute_detailed_metrics,
+    expert_load_heatmap,
 )
 from nemo_automodel.components.moe.router_stats import (
     DIAGNOSTIC_MAX_CHANNELS,
@@ -74,7 +80,6 @@ from nemo_automodel.components.moe.router_stats import (
 )
 
 RouterDiagnosticFamily = Literal[
-    "health",
     "seq_aux_decomposition",
     "routing_balance",
     "expert_bias",
@@ -82,7 +87,6 @@ RouterDiagnosticFamily = Literal[
     "decision_entropy",
 ]
 ROUTER_DIAGNOSTIC_FAMILIES: tuple[RouterDiagnosticFamily, ...] = (
-    "health",
     "seq_aux_decomposition",
     "routing_balance",
     "expert_bias",
@@ -157,9 +161,8 @@ class MoEMetricsConfig:
     Attributes:
         enabled: Log expert-load metrics and the router loss values every step.
         mode: ``"brief"`` logs aggregates over layers; ``"detailed"`` adds per-layer keys.
-        detailed_every_steps: Interval of the per-layer keys in detailed mode; ``None`` logs
-            them every step.
-        top_k_experts: Number of most and least utilized experts logged individually; 0 disables.
+        detailed_every_steps: Interval of the per-layer keys and the expert-load heatmap in
+            detailed mode; ``None`` logs them every step.
         router_diagnostics: Router diagnostic families to log (requires ``enabled``).
         diagnostics_every_steps: Interval, in optimizer steps, of the diagnostic families. Gates
             compute the per-sequence statistics only on these steps.
@@ -172,7 +175,6 @@ class MoEMetricsConfig:
     enabled: bool = False
     mode: Literal["brief", "detailed"] = "brief"
     detailed_every_steps: int | None = None
-    top_k_experts: int = 0
     router_diagnostics: tuple[RouterDiagnosticFamily, ...] = ()
     diagnostics_every_steps: int = 1
     logits_sample_stride: int = 100
@@ -185,8 +187,6 @@ class MoEMetricsConfig:
             raise ValueError(f"moe_metrics.mode must be 'brief' or 'detailed', got {self.mode!r}")
         if self.detailed_every_steps is not None and self.detailed_every_steps <= 0:
             raise ValueError(f"moe_metrics.detailed_every_steps must be positive, got {self.detailed_every_steps}")
-        if self.top_k_experts < 0:
-            raise ValueError(f"moe_metrics.top_k_experts must be >= 0, got {self.top_k_experts}")
         if self.diagnostics_every_steps <= 0:
             raise ValueError(
                 f"moe_metrics.diagnostics_every_steps must be positive, got {self.diagnostics_every_steps}"
@@ -229,23 +229,11 @@ class MoEMetricsConfig:
 
 
 FAMILY_STATISTICS: dict[RouterDiagnosticFamily, tuple[str, ...]] = {
-    "health": (
-        "seq_loss",
-        "seq_assignment_imbalance",
-        "seq_score_imbalance",
-        "global_batch_loss",
-        "seq_global_loss_gap",
-        "global_aux_max_over_mean",
-        "global_actual_imbalance",
-        "global_actual_max_over_mean",
-        "topk_boundary_relative_margin",
-    ),
     "seq_aux_decomposition": (
         "loss_mean",
         "loss_max",
         "assignment_imbalance_mean",
         "score_imbalance_mean",
-        "imbalance_coupling_mean",
         "imbalance_alignment_mean",
     ),
     "routing_balance": (
@@ -257,15 +245,14 @@ FAMILY_STATISTICS: dict[RouterDiagnosticFamily, tuple[str, ...]] = {
         "aux_max_over_mean",
         "actual_max_over_mean",
         "actual_inactive_fraction",
-        "global_actual_imbalance",
         "global_aux_actual_tv",
         "global_aux_max_over_mean",
-        "global_actual_max_over_mean",
+        "global_batch_loss",
+        "topk_boundary_relative_margin",
     ),
     "expert_bias": (
         "mean",
         "std",
-        "rms",
         "range",
         "abs_max",
         "score_correlation",
@@ -275,8 +262,33 @@ FAMILY_STATISTICS: dict[RouterDiagnosticFamily, tuple[str, ...]] = {
     "logits": ("l2", "max", "sampled_median"),
     "decision_entropy": ("mean",),
 }
-# Health statistics where a smaller value is worse; the worst layer of the others is the largest.
-_HEALTH_LOWER_IS_WORSE = frozenset({"topk_boundary_relative_margin"})
+# How to pick the worst layer of each statistic that has a direction in which it gets worse:
+# imbalance, the bias's departure from the unbiased top-k, bias size and logit size grow, and
+# top-k agreement and margin shrink. The others (alignment, bias mean and correlations, the
+# logit median, entropy) have no worse direction and are logged as the mean only.
+_WORST_LAYER: dict[str, Callable[[Iterable[float]], float]] = {
+    "seq_aux_decomposition/loss_mean": max,
+    "seq_aux_decomposition/loss_max": max,
+    "seq_aux_decomposition/assignment_imbalance_mean": max,
+    "seq_aux_decomposition/score_imbalance_mean": max,
+    "routing_balance/actual_imbalance_mean": max,
+    "routing_balance/actual_imbalance_max": max,
+    "routing_balance/aux_actual_tv_mean": max,
+    "routing_balance/topk_overlap_mean": min,
+    "routing_balance/topk_overlap_min": min,
+    "routing_balance/aux_max_over_mean": max,
+    "routing_balance/actual_max_over_mean": max,
+    "routing_balance/actual_inactive_fraction": max,
+    "routing_balance/global_aux_actual_tv": max,
+    "routing_balance/global_aux_max_over_mean": max,
+    "routing_balance/global_batch_loss": max,
+    "routing_balance/topk_boundary_relative_margin": min,
+    "expert_bias/std": max,
+    "expert_bias/range": max,
+    "expert_bias/abs_max": max,
+    "logits/l2": max,
+    "logits/max": max,
+}
 # Router-logit samples each rank contributes per layer to the sampled median.
 LOGITS_SAMPLES_PER_RANK = 1024
 _LAYER_INDEX = re.compile(r"(?:^|\.)layers\.(\d+)(?=\.|$)")
@@ -328,11 +340,34 @@ def layer_labels(gate_names: Sequence[str]) -> dict[str, str]:
 
 @dataclass(frozen=True)
 class _Layer:
-    """An MoE layer of the whole model (every pipeline stage)."""
+    """An MoE layer of the whole model (every pipeline stage).
+
+    Attributes:
+        name: Qualified module name of the layer's gate.
+        label: Layer label (see :func:`layer_labels`).
+        key: The label in metric keys: backbone indices zero-padded to a common width, so keys
+            sort in model order.
+        n_experts: Number of routed experts.
+    """
 
     name: str
     label: str
+    key: str
     n_experts: int
+
+
+@dataclass(frozen=True, kw_only=True)
+class MoEStepMetrics:
+    """Metrics of one optimizer step, identical on every rank.
+
+    Attributes:
+        scalars: Scalar metrics keyed by name; empty when metrics are disabled.
+        images: Images keyed by name, each a uint8 array of shape [height, width, 3] holding
+            RGB pixels: the expert-load heatmap ``moe/expert_load`` on detailed steps.
+    """
+
+    scalars: dict[str, float] = field(default_factory=dict)
+    images: dict[str, np.ndarray] = field(default_factory=dict)
 
 
 class MoERouterMetrics:
@@ -393,8 +428,11 @@ class MoERouterMetrics:
             experts_by_name = {name: count for stage in gathered if stage is not None for name, count in stage}
         else:
             experts_by_name = dict(local_layers)
+        labels = layer_labels(list(experts_by_name))
+        width = max((len(label) for label in labels.values() if label.isdigit()), default=0)
         self._layers = [
-            _Layer(name, label, experts_by_name[name]) for name, label in layer_labels(list(experts_by_name)).items()
+            _Layer(name, label, label.zfill(width) if label.isdigit() else label, experts_by_name[name])
+            for name, label in labels.items()
         ]
         self._row = {layer.name: row for row, layer in enumerate(self._layers)}
         self._label = {layer.name: layer.label for layer in self._layers}
@@ -462,7 +500,7 @@ class MoERouterMetrics:
                 )
             )
 
-    def finish_step(self, step: int) -> dict[str, float]:
+    def finish_step(self, step: int) -> MoEStepMetrics:
         """Reduce the step's records, write dumps and traces, and clear the gates' step state.
 
         Collective over ``dp_cp_group`` and ``pp_group`` when metrics are enabled, and over
@@ -477,7 +515,7 @@ class MoERouterMetrics:
         states = [gate.router_step_state for _, gate in self._gates]
         for _, gate in self._gates:
             gate.router_step_state = None
-        metrics = self._reduce_metrics(states, step) if self._config.enabled and self._layers else {}
+        metrics = self._reduce_metrics(states, step) if self._config.enabled and self._layers else MoEStepMetrics()
         if self._dump_step:
             self._write_tokens_per_expert(states, step)
         if self._trace_step:
@@ -489,7 +527,7 @@ class MoERouterMetrics:
             return self._gates[0][1].weight.device
         return torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
 
-    def _reduce_metrics(self, states: list[RouterStepState | None], step: int) -> dict[str, float]:
+    def _reduce_metrics(self, states: list[RouterStepState | None], step: int) -> MoEStepMetrics:
         """All-reduce the records and turn them into the step's metrics."""
         config = self._config
         device = self._device()
@@ -583,45 +621,44 @@ class MoERouterMetrics:
         )
         return self._metrics_from_rows(final.cpu().tolist(), detailed=detailed, diagnostics=diagnostics)
 
-    def _metrics_from_rows(self, rows: list[list[float]], *, detailed: bool, diagnostics: bool) -> dict[str, float]:
-        """Build the metric dictionary from the reduced per-layer rows."""
+    def _metrics_from_rows(self, rows: list[list[float]], *, detailed: bool, diagnostics: bool) -> MoEStepMetrics:
+        """Build the step's metrics from the reduced per-layer rows."""
         column = {name: index for index, name in enumerate(self._final_names)}
         present = [(layer, rows[index]) for index, layer in enumerate(self._layers) if rows[index][column["present"]]]
         if not present:
-            return {}
+            return MoEStepMetrics()
         loads: dict[str, ExpertLoadRecord] = {}
         for layer, row in present:
             start = len(self._final_names)
-            loads[layer.label] = ExpertLoadRecord(
+            loads[layer.key] = ExpertLoadRecord(
                 expert_load=torch.tensor(row[start : start + layer.n_experts]), n_experts=layer.n_experts
             )
-        top_k = self._config.top_k_experts
-        metrics = (
-            compute_detailed_metrics(loads, top_k=top_k) if detailed else compute_brief_metrics(loads, top_k=top_k)
-        )
+        metrics = compute_detailed_metrics(loads) if detailed else compute_brief_metrics(loads)
 
         for loss_name in ROUTER_LOSS_NAMES:
             per_layer = _finite_values(present, column[f"loss/{loss_name}"])
             if per_layer:
                 metrics[f"moe/{loss_name}_mean"] = sum(per_layer.values()) / len(per_layer)
+                metrics[f"moe/{loss_name}_max"] = max(per_layer.values())
                 if detailed:
-                    metrics.update({f"moe/layer_{label}/{loss_name}": value for label, value in per_layer.items()})
-        if not diagnostics:
-            return metrics
-        for family in self._config.router_diagnostics:
-            for statistic in FAMILY_STATISTICS[family]:
-                per_layer = _finite_values(present, column[f"{family}/{statistic}"])
-                if not per_layer:
-                    continue
-                metrics[f"moe_router/{family}/{statistic}"] = sum(per_layer.values()) / len(per_layer)
-                if family == "health":
-                    worst = min if statistic in _HEALTH_LOWER_IS_WORSE else max
-                    metrics[f"moe_router/health/{statistic}_worst"] = worst(per_layer.values())
-                if detailed:
-                    metrics.update(
-                        {f"moe_router/layer_{label}/{family}/{statistic}": value for label, value in per_layer.items()}
-                    )
-        return metrics
+                    metrics.update({f"moe_layers/{loss_name}/layer_{key}": value for key, value in per_layer.items()})
+        if diagnostics:
+            for family in self._config.router_diagnostics:
+                for statistic in FAMILY_STATISTICS[family]:
+                    name = f"{family}/{statistic}"
+                    per_layer = _finite_values(present, column[name])
+                    if not per_layer:
+                        continue
+                    metrics[f"moe_router/{name}"] = sum(per_layer.values()) / len(per_layer)
+                    worst = _WORST_LAYER.get(name)
+                    if worst is not None:
+                        metrics[f"moe_router/{name}_worst"] = worst(per_layer.values())
+                    if detailed:
+                        metrics.update(
+                            {f"moe_router_layers/{name}/layer_{key}": value for key, value in per_layer.items()}
+                        )
+        images = {"moe/expert_load": expert_load_heatmap(loads)} if detailed else {}
+        return MoEStepMetrics(scalars=metrics, images=images)
 
     def _write_tokens_per_expert(self, states: list[RouterStepState | None], step: int) -> None:
         """Append each local gate's per-microbatch expert loads to this rank's dump file."""
@@ -694,8 +731,8 @@ def _even_sample(values: torch.Tensor, count: int) -> torch.Tensor:
 
 
 def _finite_values(present: list[tuple[_Layer, list[float]]], column: int) -> dict[str, float]:
-    """Map each layer label to its value in ``column``, skipping unavailable (non-finite) values."""
-    return {layer.label: row[column] for layer, row in present if math.isfinite(row[column])}
+    """Map each layer's key label to its value in ``column``, skipping unavailable (non-finite) values."""
+    return {layer.key: row[column] for layer, row in present if math.isfinite(row[column])}
 
 
 def _append_tensor(sidecar: BinaryIO, tensor: torch.Tensor) -> dict[str, int | str | list[int]]:
@@ -733,6 +770,7 @@ __all__ = [
     "ROUTER_DIAGNOSTIC_FAMILIES",
     "MoEMetricsConfig",
     "MoERouterMetrics",
+    "MoEStepMetrics",
     "RouterDiagnosticFamily",
     "RoutingTraceConfig",
     "TokensPerExpertDumpConfig",

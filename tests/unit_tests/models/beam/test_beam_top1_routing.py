@@ -167,7 +167,7 @@ class TestBeamMoEInstallation:
         for g in gates:
             assert int(g.router_step_state.expert_load.sum()) == 2 * 16 * beam_config.num_experts_per_tok
         metrics = router_metrics.finish_step(0)
-        assert "moe/cv_mean" in metrics
+        assert "moe/cv_mean" in metrics.scalars
         assert all(g.router_step_state is None for g in gates)
 
     def test_fake_balanced_gate_is_left_alone(self, beam_config, backend_config):

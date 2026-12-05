@@ -14,6 +14,7 @@
 
 """Unit tests for MoE load balance metrics."""
 
+import numpy as np
 import pytest
 import torch
 
@@ -21,6 +22,7 @@ from nemo_automodel.components.moe.load_balance_metrics import (
     ExpertLoadRecord,
     compute_brief_metrics,
     compute_detailed_metrics,
+    expert_load_heatmap,
 )
 
 
@@ -37,7 +39,7 @@ class TestComputeBriefMetrics:
     def test_uniform_load(self):
         """Uniform load should give CV=0, utilization=1.0 for all experts."""
         layer_loads = _make_layer_loads([[100.0, 100.0, 100.0, 100.0]])
-        metrics = compute_brief_metrics(layer_loads, top_k=4)
+        metrics = compute_brief_metrics(layer_loads)
 
         assert metrics["moe/cv_mean"] == pytest.approx(0.0, abs=1e-6)
         assert metrics["moe/expert_utilization_p25"] == pytest.approx(1.0, abs=1e-4)
@@ -63,9 +65,7 @@ class TestComputeBriefMetrics:
         metrics = compute_brief_metrics(layer_loads)
 
         assert "moe/cv_mean" in metrics
-        assert "moe/layer_0/cv" not in metrics
-        assert "moe/layer_1/cv" not in metrics
-        assert "moe/layer_0/utilization_mean" not in metrics
+        assert not any(key.startswith("moe_layers/") for key in metrics)
 
     def test_cv_aggregate_stats(self):
         """Brief mode should produce mean, median, min, max for CV."""
@@ -95,48 +95,13 @@ class TestComputeBriefMetrics:
 
         assert "moe/expert_utilization_mean" not in metrics
 
-    def test_expert_utilization_top_k_global(self):
-        """Top-K filtering should emit top/bottom K experts globally across all layers."""
-        layer_loads = _make_layer_loads(
-            [
-                [100.0, 200.0, 300.0, 400.0, 500.0, 600.0, 700.0, 900.0],
-                [50.0, 200.0, 300.0, 400.0, 500.0, 600.0, 700.0, 800.0],
-            ]
-        )
-        metrics = compute_brief_metrics(layer_loads, top_k=2)
+    def test_key_count_does_not_grow_with_experts(self):
+        """Per-expert loads are drawn in the heatmap, so the scalar keys depend only on the layers."""
+        few = _make_layer_loads([[100.0, 300.0], [200.0, 200.0]])
+        many = _make_layer_loads([[float(expert) for expert in range(64)], [100.0] * 64])
 
-        util_keys = [k for k in metrics if k.startswith("moe_expert_utilization/layer_")]
-        assert len(util_keys) <= 4
-
-        # Global top and bottom should be present
-        assert "moe_expert_utilization/layer_0_expert_7" in metrics
-        assert "moe_expert_utilization/layer_1_expert_0" in metrics
-
-    def test_top_k_caps_total_keys(self):
-        """With many layers, total expert utilization keys should be at most 2*top_k."""
-        layer_loads = _make_layer_loads(
-            [
-                [100.0, 200.0, 300.0, 400.0, 500.0, 600.0, 700.0, 800.0],
-                [110.0, 210.0, 310.0, 410.0, 510.0, 610.0, 710.0, 810.0],
-                [120.0, 220.0, 320.0, 420.0, 520.0, 620.0, 720.0, 820.0],
-                [130.0, 230.0, 330.0, 430.0, 530.0, 630.0, 730.0, 830.0],
-            ]
-        )
-        metrics = compute_brief_metrics(layer_loads, top_k=3)
-
-        util_keys = [k for k in metrics if k.startswith("moe_expert_utilization/layer_")]
-        assert len(util_keys) <= 6
-
-    def test_top_k_zero_disables_expert_utilization(self):
-        """top_k=0 should produce no moe_expert_utilization/ keys."""
-        layer_loads = _make_layer_loads([[100.0, 200.0, 300.0, 400.0]])
-        metrics = compute_brief_metrics(layer_loads, top_k=0)
-
-        util_keys = [k for k in metrics if k.startswith("moe_expert_utilization/")]
-        assert len(util_keys) == 0
-        # Aggregate metrics should still be present
-        assert "moe/cv_mean" in metrics
-        assert "moe/expert_utilization_median" in metrics
+        assert compute_brief_metrics(few).keys() == compute_brief_metrics(many).keys()
+        assert compute_detailed_metrics(few).keys() == compute_detailed_metrics(many).keys()
 
     def test_emits_no_router_loss_keys(self):
         """Router loss values are reported by the router metrics, not by the expert-load metrics."""
@@ -171,8 +136,11 @@ class TestComputeDetailedMetrics:
         layer_loads = _make_layer_loads([[100.0, 200.0], [150.0, 150.0]])
         metrics = compute_detailed_metrics(layer_loads)
 
-        assert "moe/layer_0/cv" in metrics
-        assert "moe/layer_1/cv" in metrics
+        assert {key for key in metrics if key.startswith("moe_layers/")} == {
+            f"moe_layers/{metric}/layer_{label}"
+            for metric in ("cv", "utilization_max", "dead_expert_frac", "expert_diversity")
+            for label in ("0", "1")
+        }
 
     def test_no_per_layer_imbalance_or_entropy(self):
         """Detailed mode should NOT have imbalance or entropy keys."""
@@ -202,61 +170,34 @@ class TestComputeDetailedMetrics:
         assert "moe/expert_utilization_max" in metrics
         assert "moe/expert_utilization_mean" not in metrics
 
-    def test_includes_expert_utilization(self):
-        """Detailed mode should include top-K/bottom-K expert utilization."""
-        layer_loads = _make_layer_loads([[100.0, 200.0, 300.0, 800.0]])
-        metrics = compute_detailed_metrics(layer_loads, top_k=2)
-
-        util_keys = [k for k in metrics if k.startswith("moe_expert_utilization/layer_")]
-        assert len(util_keys) <= 4
-        assert "moe_expert_utilization/layer_0_expert_3" in metrics
-        assert "moe_expert_utilization/layer_0_expert_0" in metrics
-
-    def test_top_k_zero_disables_expert_utilization(self):
-        """top_k=0 should produce no moe_expert_utilization/ keys in detailed mode."""
-        layer_loads = _make_layer_loads([[100.0, 200.0, 300.0, 400.0]])
-        metrics = compute_detailed_metrics(layer_loads, top_k=0)
-
-        util_keys = [k for k in metrics if k.startswith("moe_expert_utilization/")]
-        assert len(util_keys) == 0
-        # Per-layer and aggregate metrics should still be present
-        assert "moe/layer_0/cv" in metrics
-        assert "moe/cv_mean" in metrics
-        assert "moe/expert_utilization_median" in metrics
-
     def test_per_layer_values_correct(self):
         """Per-layer CV should match expected values."""
         layer_loads = _make_layer_loads([[100.0, 100.0, 100.0, 100.0]])
         metrics = compute_detailed_metrics(layer_loads)
 
-        assert metrics["moe/layer_0/cv"] == pytest.approx(0.0, abs=1e-6)
-        assert "moe/layer_0/aux_loss" not in metrics
+        assert metrics["moe_layers/cv/layer_0"] == pytest.approx(0.0, abs=1e-6)
+        assert not any("aux_loss" in key for key in metrics)
 
     def test_keys_use_layer_labels_not_positions(self):
         """Layer 10 must not be reported as the second layer of a lexicographic name sort."""
         layer_loads = _make_layer_loads([[100.0, 100.0], [300.0, 100.0], [100.0, 400.0]], labels=["2", "10", "mtp_0"])
-        metrics = compute_detailed_metrics(layer_loads, top_k=2)
+        metrics = compute_detailed_metrics(layer_loads)
 
-        assert metrics["moe/layer_2/cv"] == pytest.approx(0.0, abs=1e-6)
-        assert metrics["moe/layer_mtp_0/cv"] > metrics["moe/layer_10/cv"] > 0.0
-        assert not any(key.startswith(("moe/layer_0/", "moe/layer_1/")) for key in metrics)
-        # The globally most and least utilized experts keep their layer's label.
-        assert metrics["moe_expert_utilization/layer_10_expert_0"] == pytest.approx(1.5)
-        assert metrics["moe_expert_utilization/layer_10_expert_1"] == pytest.approx(0.5)
-        assert metrics["moe_expert_utilization/layer_mtp_0_expert_0"] == pytest.approx(0.4)
-        assert metrics["moe_expert_utilization/layer_mtp_0_expert_1"] == pytest.approx(1.6)
+        assert metrics["moe_layers/cv/layer_2"] == pytest.approx(0.0, abs=1e-6)
+        assert metrics["moe_layers/cv/layer_mtp_0"] > metrics["moe_layers/cv/layer_10"] > 0.0
+        assert not any(key.endswith(("/layer_0", "/layer_1")) for key in metrics)
+        # The busiest expert of each layer, relative to the layer's balanced share.
+        assert metrics["moe_layers/utilization_max/layer_10"] == pytest.approx(1.5)
+        assert metrics["moe_layers/utilization_max/layer_mtp_0"] == pytest.approx(1.6)
 
-    def test_includes_per_layer_utilization_mean(self):
-        """Detailed mode should include per-layer utilization means."""
+    def test_per_layer_utilization_max_is_the_busiest_expert(self):
+        """A layer's mean utilization is 1 by construction; its busiest expert shows the imbalance."""
         layer_loads = _make_layer_loads([[100.0, 300.0], [200.0, 200.0]])
         metrics = compute_detailed_metrics(layer_loads)
 
-        # Layer 0: ideal=200, ratios=[0.5, 1.5] -> mean=1.0
-        assert "moe/layer_0/utilization_mean" in metrics
-        assert metrics["moe/layer_0/utilization_mean"] == pytest.approx(1.0, abs=1e-4)
-        # Layer 1: ideal=200, ratios=[1.0, 1.0] -> mean=1.0
-        assert "moe/layer_1/utilization_mean" in metrics
-        assert metrics["moe/layer_1/utilization_mean"] == pytest.approx(1.0, abs=1e-4)
+        # Balanced share 200 in both layers.
+        assert metrics["moe_layers/utilization_max/layer_0"] == pytest.approx(1.5)
+        assert metrics["moe_layers/utilization_max/layer_1"] == pytest.approx(1.0)
 
 
 class TestDiversityMetrics:
@@ -304,26 +245,83 @@ class TestDiversityMetrics:
         assert metrics["moe/expert_diversity_min"] == pytest.approx(0.5, abs=1e-4)
         assert metrics["moe/expert_diversity_mean"] == pytest.approx(0.75, abs=1e-4)
 
+    def test_dead_expert_frac_max_across_layers(self):
+        """Max should reflect the layer with the most dead experts."""
+        layer_loads = _make_layer_loads([[100.0, 100.0, 100.0, 100.0], [400.0, 0.0, 0.0, 0.0]])
+        metrics = compute_brief_metrics(layer_loads)
+
+        assert metrics["moe/dead_expert_frac_mean"] == pytest.approx(0.375, abs=1e-4)
+        assert metrics["moe/dead_expert_frac_max"] == pytest.approx(0.75, abs=1e-4)
+
     def test_detailed_includes_per_layer(self):
         """Detailed mode should include per-layer diversity keys."""
         layer_loads = _make_layer_loads([[100.0, 200.0], [150.0, 150.0]])
         metrics = compute_detailed_metrics(layer_loads)
 
-        assert "moe/layer_0/dead_expert_frac" in metrics
-        assert "moe/layer_0/expert_diversity" in metrics
-        assert "moe/layer_1/dead_expert_frac" in metrics
-        assert "moe/layer_1/expert_diversity" in metrics
+        assert "moe_layers/dead_expert_frac/layer_0" in metrics
+        assert "moe_layers/expert_diversity/layer_0" in metrics
+        assert "moe_layers/dead_expert_frac/layer_1" in metrics
+        assert "moe_layers/expert_diversity/layer_1" in metrics
 
     def test_brief_no_per_layer(self):
         """Brief mode should NOT include per-layer diversity keys."""
         layer_loads = _make_layer_loads([[100.0, 200.0], [150.0, 150.0]])
         metrics = compute_brief_metrics(layer_loads)
 
-        assert "moe/layer_0/dead_expert_frac" not in metrics
-        assert "moe/layer_0/expert_diversity" not in metrics
+        assert "moe_layers/dead_expert_frac/layer_0" not in metrics
+        assert "moe_layers/expert_diversity/layer_0" not in metrics
 
     def test_empty_input(self):
         """Empty input should produce empty metrics."""
         metrics = compute_brief_metrics({})
         assert "moe/dead_expert_frac_mean" not in metrics
         assert "moe/expert_diversity_mean" not in metrics
+
+
+class TestExpertLoadHeatmap:
+    def test_cells_show_each_experts_share_of_its_layer_in_model_order(self):
+        """Rows are layers and columns are experts; a cell's color encodes load over the balanced share."""
+        labels = ["2", "mtp_0"]
+        balanced = expert_load_heatmap(_make_layer_loads([[100.0] * 16, [100.0] * 16], labels=labels))
+        # A balanced share of 100 in both layers. Layer 2: 7 experts without tokens and expert 7 at 8x;
+        # layer mtp_0: 8 experts at 1/8x and expert 15 at 8x. The other experts stay balanced.
+        image = expert_load_heatmap(
+            _make_layer_loads([[0.0] * 7 + [800.0] + [100.0] * 8, [12.5] * 8 + [100.0] * 7 + [800.0]], labels=labels)
+        )
+
+        assert image.dtype == np.uint8 and image.ndim == 3 and image.shape == balanced.shape
+        # Labels, expert ticks and legend do not depend on the loads: only cells change.
+        changed = (image != balanced).any(axis=-1)
+        balanced_gray = balanced[changed]
+        assert (balanced_gray == balanced_gray[0]).all() and len(set(balanced_gray[0].tolist())) == 1
+        colors, counts = np.unique(image[changed], axis=0, return_counts=True)
+        cell = counts.min() // 2
+        assert sorted(counts.tolist()) == [2 * cell, 7 * cell, 8 * cell]
+        overloaded, no_tokens, underloaded = (colors[counts == cells * cell][0].astype(int) for cells in (2, 7, 8))
+        assert overloaded[0] > overloaded[2] and underloaded[2] > underloaded[0]
+        assert no_tokens.sum() < min(overloaded.sum(), underloaded.sum())
+
+        def pixels(color: np.ndarray) -> np.ndarray:
+            """Coordinates (y, x) of the changed pixels of ``color``, an int array of shape [3]."""
+            return np.argwhere(changed & (image == color).all(axis=-1))
+
+        overloaded_pixels = pixels(overloaded)
+        middle = overloaded_pixels[:, 0].mean()
+        layer_2, layer_mtp = (
+            overloaded_pixels[overloaded_pixels[:, 0] < middle],
+            overloaded_pixels[overloaded_pixels[:, 0] > middle],
+        )
+        assert layer_2[:, 1].max() < layer_mtp[:, 1].min()
+        for color, overloaded_cell in ((no_tokens, layer_2), (underloaded, layer_mtp)):
+            row_pixels = pixels(color)
+            assert set(row_pixels[:, 0].tolist()) == set(overloaded_cell[:, 0].tolist())
+            assert row_pixels[:, 1].max() < overloaded_cell[:, 1].min()
+
+    def test_layers_with_fewer_experts_leave_blank_cells(self):
+        """Columns run to the widest layer's expert count; a narrower layer's missing experts are blank."""
+        uniform = expert_load_heatmap(_make_layer_loads([[100.0] * 16, [100.0] * 16]))
+        image = expert_load_heatmap(_make_layer_loads([[100.0] * 8, [100.0] * 16]))
+
+        changed = (image != uniform).any(axis=-1)
+        assert changed.any()
+        assert (image[changed] == 255).all()

@@ -62,7 +62,6 @@ SEQUENCE_STATISTICS: tuple[str, ...] = (
     "seq_loss",
     "assignment_imbalance",
     "score_imbalance",
-    "imbalance_coupling",
     "imbalance_alignment",
     "actual_imbalance",
     "aux_actual_tv",
@@ -353,8 +352,8 @@ def routing_diagnostics(
     ``A_s`` the share of unbiased top-k slots and ``R_s`` the share of routed (actual) slots of
     every expert, all summing to one, and ``u = 1 / E``. Then ``seq_loss = E * <A_s, P_s>``,
     ``assignment_imbalance = E * |A_s - u|^2``, ``score_imbalance = E * |P_s - u|^2``,
-    ``imbalance_coupling = E * <A_s - u, P_s - u>`` (so ``seq_loss = 1 + imbalance_coupling``),
-    ``imbalance_alignment`` is the cosine of ``A_s - u`` and ``P_s - u``,
+    ``imbalance_alignment`` is the cosine of ``A_s - u`` and ``P_s - u`` (their coupling
+    ``E * <A_s - u, P_s - u>`` is ``seq_loss - 1``, so it is not recorded),
     ``actual_imbalance = E * |R_s - u|^2``, ``aux_actual_tv = |A_s - R_s|_1 / 2``,
     ``topk_overlap`` is the mean share of a token's routed experts that are in its unbiased
     top-k, ``*_max_over_mean = E * max``, ``actual_inactive_fraction`` the share of experts that
@@ -411,7 +410,6 @@ def routing_diagnostics(
             num_experts * (aux * score).sum(dim=1),
             num_experts * aux_delta.square().sum(dim=1),
             num_experts * score_delta.square().sum(dim=1),
-            num_experts * coupling,
             torch.where(norms > 0, coupling / norms.clamp(min=1e-30), torch.zeros_like(norms)),
             num_experts * actual_delta.square().sum(dim=1),
             0.5 * (aux - actual_share).abs().sum(dim=1),
@@ -503,7 +501,10 @@ def diagnostic_statistics(
 
     Returns:
         Float32 tensors of shape [] keyed by ``"<family>/<statistic>"``; the ``expert_bias``
-        statistics only when ``bias`` is given.
+        statistics only when ``bias`` is given. Each statistic appears once: the expert-load
+        metrics already cover the imbalance and busiest expert of the routed load, the
+        sequence loss is one plus the imbalance coupling, and the bias RMS follows from its
+        mean and standard deviation.
     """
     channel = {name: sums[index] for index, name in enumerate(DIAGNOSTIC_SUM_CHANNELS)}
     sequences = channel["sequences"].clamp(min=1)
@@ -518,29 +519,12 @@ def diagnostic_statistics(
         expert_totals[1] / (topk * tokens),
         expert_totals[2] / (topk * tokens),
     )
-    uniform = 1.0 / num_experts
-    global_batch_loss = num_experts * (aux * score).sum()
-    global_actual_imbalance = num_experts * (actual - uniform).square().sum()
-    global_aux_actual_tv = 0.5 * (aux - actual).abs().sum()
-    global_aux_max_over_mean = num_experts * aux.max()
-    global_actual_max_over_mean = num_experts * actual.max()
-    seq_loss = sequence_mean("seq_loss")
     seq_loss_max, actual_imbalance_max, logits_max = maxima.unbind()
     values = {
-        "health/seq_loss": seq_loss,
-        "health/seq_assignment_imbalance": sequence_mean("assignment_imbalance"),
-        "health/seq_score_imbalance": sequence_mean("score_imbalance"),
-        "health/global_batch_loss": global_batch_loss,
-        "health/seq_global_loss_gap": seq_loss - global_batch_loss,
-        "health/global_aux_max_over_mean": global_aux_max_over_mean,
-        "health/global_actual_imbalance": global_actual_imbalance,
-        "health/global_actual_max_over_mean": global_actual_max_over_mean,
-        "health/topk_boundary_relative_margin": sequence_mean("topk_boundary_relative_margin"),
-        "seq_aux_decomposition/loss_mean": seq_loss,
+        "seq_aux_decomposition/loss_mean": sequence_mean("seq_loss"),
         "seq_aux_decomposition/loss_max": seq_loss_max,
         "seq_aux_decomposition/assignment_imbalance_mean": sequence_mean("assignment_imbalance"),
         "seq_aux_decomposition/score_imbalance_mean": sequence_mean("score_imbalance"),
-        "seq_aux_decomposition/imbalance_coupling_mean": sequence_mean("imbalance_coupling"),
         "seq_aux_decomposition/imbalance_alignment_mean": sequence_mean("imbalance_alignment"),
         "routing_balance/actual_imbalance_mean": sequence_mean("actual_imbalance"),
         "routing_balance/actual_imbalance_max": actual_imbalance_max,
@@ -550,10 +534,10 @@ def diagnostic_statistics(
         "routing_balance/aux_max_over_mean": sequence_mean("aux_max_over_mean"),
         "routing_balance/actual_max_over_mean": sequence_mean("actual_max_over_mean"),
         "routing_balance/actual_inactive_fraction": sequence_mean("actual_inactive_fraction"),
-        "routing_balance/global_actual_imbalance": global_actual_imbalance,
-        "routing_balance/global_aux_actual_tv": global_aux_actual_tv,
-        "routing_balance/global_aux_max_over_mean": global_aux_max_over_mean,
-        "routing_balance/global_actual_max_over_mean": global_actual_max_over_mean,
+        "routing_balance/global_aux_actual_tv": 0.5 * (aux - actual).abs().sum(),
+        "routing_balance/global_aux_max_over_mean": num_experts * aux.max(),
+        "routing_balance/global_batch_loss": num_experts * (aux * score).sum(),
+        "routing_balance/topk_boundary_relative_margin": sequence_mean("topk_boundary_relative_margin"),
         "logits/l2": (channel["logits_square"] / tokens).sqrt(),
         "logits/max": logits_max,
         "logits/sampled_median": logits_median,
@@ -565,7 +549,6 @@ def diagnostic_statistics(
             {
                 "expert_bias/mean": bias.mean(),
                 "expert_bias/std": bias.std(unbiased=False),
-                "expert_bias/rms": bias.square().mean().sqrt(),
                 "expert_bias/range": bias.max() - bias.min(),
                 "expert_bias/abs_max": bias.abs().max(),
                 "expert_bias/score_correlation": _pearson(bias, score),

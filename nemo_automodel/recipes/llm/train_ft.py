@@ -1704,12 +1704,13 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             for name, count in zip(self.domain_mixture.names, domain_label_counts.tolist()):
                 metrics[f"domain_mixture/{name}_label_tokens"] = count
                 metrics[f"domain_mixture/{name}_label_fraction"] = count / total_domain_labels
-        metrics.update(moe_metrics)
+        metrics.update(moe_metrics.scalars)
 
         return MetricsSample(
             step=self.step_scheduler.step,
             epoch=self.step_scheduler.epoch,
             metrics=metrics,
+            images=moe_metrics.images,
         )
 
     @torch.no_grad()
@@ -1958,7 +1959,10 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         trackio_logger = getattr(self, "trackio_logger", None)
         if self.step_scheduler.is_remote_logging_step:
             if _HAS_WANDB and wandb.run is not None:
-                wandb.log(log_data.to_dict(), step=self.step_scheduler.step)
+                wandb.log(
+                    log_data.to_dict() | {name: wandb.Image(image) for name, image in log_data.images.items()},
+                    step=self.step_scheduler.step,
+                )
             if trackio_logger is not None:
                 trackio_logger.log_metrics(log_data.to_dict(), step=self.step_scheduler.step)
             if _HAS_MLFLOW and mlflow.active_run() is not None:

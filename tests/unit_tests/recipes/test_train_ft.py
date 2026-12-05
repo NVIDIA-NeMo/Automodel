@@ -22,6 +22,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 import torch
 import torch.nn as nn
@@ -51,6 +52,7 @@ from nemo_automodel.components.models.common.utils import (
     TENvfp4Config,
 )
 from nemo_automodel.components.models.deepseek_v4.cp import dsv4_cp_local_seq_multiple
+from nemo_automodel.components.moe.router_metrics import MoEStepMetrics
 from nemo_automodel.components.optim.optimizer import build_optimizer_config
 from nemo_automodel.recipes import base_recipe
 from nemo_automodel.recipes._typed_config import RecipeConfig, _as_dict, _callable_and_kwargs
@@ -511,8 +513,7 @@ def test_recipe_config_resolves_typed_moe_metrics():
         "enabled": True,
         "mode": "detailed",
         "detailed_every_steps": 10,
-        "top_k_experts": 3,
-        "router_diagnostics": ["health", "logits"],
+        "router_diagnostics": ["routing_balance", "logits"],
         "diagnostics_every_steps": 5,
         "logits_sample_stride": 50,
         "tokens_per_expert": {"every_steps": 100, "output_dir": "/data/tokens_per_expert"},
@@ -523,8 +524,7 @@ def test_recipe_config_resolves_typed_moe_metrics():
         enabled=True,
         mode="detailed",
         detailed_every_steps=10,
-        top_k_experts=3,
-        router_diagnostics=("health", "logits"),
+        router_diagnostics=("routing_balance", "logits"),
         diagnostics_every_steps=5,
         logits_sample_stride=50,
         tokens_per_expert=TokensPerExpertDumpConfig(every_steps=100, output_dir="/data/tokens_per_expert"),
@@ -533,11 +533,20 @@ def test_recipe_config_resolves_typed_moe_metrics():
     assert RecipeConfig(ConfigNode({})).moe_metrics == MoEMetricsConfig()
 
 
+def test_recipe_config_ignores_the_deprecated_moe_metrics_top_k_experts():
+    from nemo_automodel.components.moe.router_metrics import MoEMetricsConfig
+
+    cfg = RecipeConfig(ConfigNode({"moe_metrics": {"enabled": True, "top_k_experts": 3}}))
+
+    with pytest.warns(FutureWarning, match="top_k_experts is deprecated and ignored"):
+        assert cfg.moe_metrics == MoEMetricsConfig(enabled=True)
+
+
 @pytest.mark.parametrize(
     ("section", "match"),
     [
         ({"enabled": True, "router_diagnostics": ["bogus"]}, "Unknown moe_metrics.router_diagnostics"),
-        ({"router_diagnostics": ["health"]}, "requires moe_metrics.enabled"),
+        ({"router_diagnostics": ["routing_balance"]}, "requires moe_metrics.enabled"),
         ({"enabled": True, "mode": "verbose"}, "'brief' or 'detailed'"),
         ({"enabled": True, "diagnostics_every_steps": 0}, "diagnostics_every_steps"),
         ({"routing_trace": {"max_tokens": 0}}, "max_tokens"),
@@ -2380,6 +2389,29 @@ def test_log_train_metrics_sends_step_and_moe_metrics_to_every_sink(
     trainer.metric_logger_train.log.assert_called_once_with(log_data)
 
 
+def test_log_train_metrics_sends_images_to_wandb_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    """W&B receives the step's images next to its metrics; loggers of scalars receive the metrics."""
+    import nemo_automodel.recipes.llm.train_ft as train_ft
+    from nemo_automodel.components.loggers.metric_logger import MetricsSample
+
+    trainer = _make_trainer_for_trackio(monkeypatch)
+    fake_wandb = SimpleNamespace(run=object(), log=MagicMock(), Image=lambda image: ("image", image.shape))
+    monkeypatch.setattr(train_ft, "_HAS_WANDB", True)
+    monkeypatch.setattr(train_ft, "wandb", fake_wandb)
+    metrics = {"loss": 1.5, "grad_norm": 0.5, "lr": 1e-4, "mem": 1.0, "tps": 10.0, "tps_per_gpu": 10.0}
+    log_data = MetricsSample(
+        step=7,
+        epoch=0,
+        metrics=metrics | {"moe/cv_mean": 0.5, "num_label_tokens": 8, "num_tokens_per_step": 10, "mfu": 0.25},
+        images={"moe/expert_load": np.zeros((4, 6, 3), dtype=np.uint8)},
+    )
+
+    trainer.log_train_metrics(log_data)
+
+    fake_wandb.log.assert_called_once_with(log_data.to_dict() | {"moe/expert_load": ("image", (4, 6, 3))}, step=7)
+    trainer.trackio_logger.log_metrics.assert_called_once_with(log_data.to_dict(), step=7)
+
+
 def test_log_train_metrics_prints_no_moe_line_without_moe_metrics(monkeypatch, caplog):
     from nemo_automodel.components.loggers.metric_logger import MetricsSample
 
@@ -2556,13 +2588,17 @@ class TestRunTrainOptimStepSetsMoEScale:
         recipe = self._make_recipe(monkeypatch, pp_enabled=pp_enabled, dp_group_size=1)
         events: list[tuple[str, int] | str] = []
 
+        heatmap = np.zeros((2, 2, 3), dtype=np.uint8)
+
         class _RouterMetrics:
             def start_step(self, step: int) -> None:
                 events.append(("start", step))
 
-            def finish_step(self, step: int) -> dict[str, float]:
+            def finish_step(self, step: int) -> MoEStepMetrics:
                 events.append(("finish", step))
-                return {"moe/aux_loss_mean": 1.5, "moe/cv_mean": 0.25}
+                return MoEStepMetrics(
+                    scalars={"moe/aux_loss_mean": 1.5, "moe/cv_mean": 0.25}, images={"moe/expert_load": heatmap}
+                )
 
         def forward_backward_step(idx: int, batch: dict[str, torch.Tensor], *, loss_buffer, **kwargs) -> None:
             """Record the microbatch; ``batch`` maps names to tensors of shape [batch, sequence]."""
@@ -2582,6 +2618,7 @@ class TestRunTrainOptimStepSetsMoEScale:
         microbatches = [("microbatch", index) for index in range(3)]
         assert events == [("start", 1), *microbatches, ("finish", 1), "tp_sync"]
         assert sample.metrics["moe/aux_loss_mean"] == 1.5 and sample.metrics["moe/cv_mean"] == 0.25
+        assert sample.images == {"moe/expert_load": heatmap}
 
     @pytest.mark.parametrize("backend", [None, "triton", "te"])
     def test_grad_norm_backend_config(self, monkeypatch, backend):

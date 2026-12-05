@@ -231,8 +231,14 @@ def test_diagnostic_seq_loss_is_the_sequence_aux_loss_and_decomposes() -> None:
 
     seq_loss = _channel(diagnostics, "seq_loss") / sequences
     assert seq_loss == pytest.approx(sequence_aux_loss(probs, aux_map, valid, 3, TOPK, None).item(), rel=1e-6)
-    # seq_loss = 1 + imbalance_coupling for every sequence, so also for the means.
-    assert seq_loss == pytest.approx(1 + _channel(diagnostics, "imbalance_coupling") / sequences, rel=1e-6)
+    # Per sequence, seq_loss - 1 is the coupling E * <A - u, P - u>, which the recorded statistics
+    # determine: imbalance_alignment * sqrt(assignment_imbalance * score_imbalance).
+    single, *_ = _diagnostics(1, 5, actual_matches_aux=True)
+    assert _channel(single, "seq_loss") - 1 == pytest.approx(
+        _channel(single, "imbalance_alignment")
+        * math.sqrt(_channel(single, "assignment_imbalance") * _channel(single, "score_imbalance")),
+        abs=1e-6,
+    )
     # Routed experts are the unbiased top-k: full overlap, identical shares.
     assert _channel(diagnostics, "topk_overlap") / sequences == pytest.approx(1.0)
     assert _channel(diagnostics, "aux_actual_tv") == pytest.approx(0.0, abs=1e-6)
@@ -274,7 +280,7 @@ def test_uniform_routing_has_no_imbalance_and_full_entropy() -> None:
         probs, aux_map, torch.zeros(num_tokens), indices, torch.zeros(num_tokens, NUM_EXPERTS), valid, 1, None, 7
     )
 
-    for statistic in ("assignment_imbalance", "score_imbalance", "imbalance_coupling", "actual_imbalance"):
+    for statistic in ("assignment_imbalance", "score_imbalance", "actual_imbalance"):
         assert _channel(diagnostics, statistic) == pytest.approx(0.0, abs=1e-6), statistic
     for statistic in ("seq_loss", "aux_max_over_mean", "actual_max_over_mean"):
         assert _channel(diagnostics, statistic) == pytest.approx(1.0), statistic

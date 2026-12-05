@@ -19,6 +19,7 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 import torch
 import torch.nn as nn
@@ -37,7 +38,7 @@ from nemo_automodel.components.loss.masked_ce import MaskedCrossEntropy
 from nemo_automodel.components.models.common.packing import PackingCapabilities
 from nemo_automodel.components.models.qwen3_5.packing import HostTensor
 from nemo_automodel.components.moe.megatron.moe_utils import MoEAuxLossAutoScaler
-from nemo_automodel.components.moe.router_metrics import MoEMetricsConfig
+from nemo_automodel.components.moe.router_metrics import MoEMetricsConfig, MoEStepMetrics
 from nemo_automodel.components.optim.optimizer import LRSchedulerConfig, build_optimizer_config
 from nemo_automodel.components.training.step_scheduler import StepSchedulerConfig
 from nemo_automodel.recipes._typed_config import (
@@ -683,14 +684,17 @@ def test_run_train_step_brackets_the_microbatches_with_moe_router_metrics(monkey
     """The step's router records open before the first microbatch and close after the last backward."""
     recipe, batches = _build_pp_recipe_for_optim_step(num_label_tokens_in_batch=2)
     events = []
+    heatmap = np.zeros((2, 2, 3), dtype=np.uint8)
 
     class _RouterMetrics:
         def start_step(self, step: int) -> None:
             events.append(("start", step))
 
-        def finish_step(self, step: int) -> dict[str, float]:
+        def finish_step(self, step: int) -> MoEStepMetrics:
             events.append(("finish", step))
-            return {"moe/aux_loss_mean": 1.5, "moe/cv_mean": 0.25}
+            return MoEStepMetrics(
+                scalars={"moe/aux_loss_mean": 1.5, "moe/cv_mean": 0.25}, images={"moe/expert_load": heatmap}
+            )
 
     def fake_forward_backward_step(idx, batch, loss_buffer, num_label_tokens, num_batches):
         events.append(("microbatch", idx))
@@ -708,6 +712,7 @@ def test_run_train_step_brackets_the_microbatches_with_moe_router_metrics(monkey
 
     assert events == [("start", 0), ("microbatch", 0), ("microbatch", 1), ("finish", 0), "tp_sync"]
     assert sample.metrics["moe/aux_loss_mean"] == 1.5 and sample.metrics["moe/cv_mean"] == 0.25
+    assert sample.images == {"moe/expert_load": heatmap}
 
 
 @pytest.mark.cpu_only

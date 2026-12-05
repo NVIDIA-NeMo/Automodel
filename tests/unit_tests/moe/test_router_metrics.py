@@ -42,6 +42,7 @@ from nemo_automodel.components.moe.router_metrics import (
     ROUTER_DIAGNOSTIC_FAMILIES,
     MoEMetricsConfig,
     MoERouterMetrics,
+    MoEStepMetrics,
     RoutingTraceConfig,
     TokensPerExpertDumpConfig,
     layer_labels,
@@ -188,7 +189,7 @@ def _microbatches(count: int, seed: int = 0) -> list[tuple[torch.Tensor, torch.T
 
 def _train_step(
     model: nn.Module, collector: MoERouterMetrics, step: int, microbatches: list[tuple[torch.Tensor, torch.Tensor]]
-) -> dict[str, float]:
+) -> MoEStepMetrics:
     """Run one optimizer step's forwards and backwards and return the collector's metrics.
 
     Args:
@@ -254,50 +255,67 @@ def test_metrics_span_every_microbatch_and_report_layers_in_model_order(tmp_path
     )
     assert collector.layer_labels == ["2", "10", "mtp_0"]
 
-    metrics = _train_step(model, collector, 1, _microbatches(3))
+    step = _train_step(model, collector, 1, _microbatches(3))
+    metrics = step.scalars
 
-    labels = {"model.layers.2.gate": "2", "model.layers.10.gate": "10", "mtp.layers.0.gate": "mtp_0"}
+    # Backbone indices are zero-padded in metric keys, so that keys sort in model order.
+    keys = {"model.layers.2.gate": "02", "model.layers.10.gate": "10", "mtp.layers.0.gate": "mtp_0"}
     for name, gate in _gates(model).items():
-        label = labels[name]
+        key = keys[name]
         assert len(calls[name]) == 3
         # Every microbatch counts, not only the last one.
-        assert metrics[f"moe/layer_{label}/cv"] == pytest.approx(_cv(sum(call.load for call in calls[name])))
-        assert metrics[f"moe/layer_{label}/seq_aux_loss"] == pytest.approx(
+        assert metrics[f"moe_layers/cv/layer_{key}"] == pytest.approx(_cv(sum(call.load for call in calls[name])))
+        assert metrics[f"moe_layers/seq_aux_loss/layer_{key}"] == pytest.approx(
             _expected_sequence_aux_loss(gate, calls[name]), rel=1e-5
         )
         tokens = [call.token_mask.sum().item() for call in calls[name]]
         aux = sum(call.aux_loss.item() * count for call, count in zip(calls[name], tokens, strict=True)) / sum(tokens)
-        assert metrics[f"moe/layer_{label}/aux_loss"] == pytest.approx(aux, rel=1e-5)
+        assert metrics[f"moe_layers/aux_loss/layer_{key}"] == pytest.approx(aux, rel=1e-5)
         for family, statistics in FAMILY_STATISTICS.items():
             for statistic in statistics:
-                key = f"moe_router/layer_{label}/{family}/{statistic}"
-                assert math.isfinite(metrics[key]), key
+                layer_key = f"moe_router_layers/{family}/{statistic}/layer_{key}"
+                assert math.isfinite(metrics[layer_key]), layer_key
         assert gate.router_step_state is None
-    z_losses = [metrics[f"moe/layer_{label}/z_loss"] for label in collector.layer_labels]
+    z_losses = [metrics[f"moe_layers/z_loss/layer_{key}"] for key in keys.values()]
     assert metrics["moe/z_loss_mean"] == pytest.approx(sum(z_losses) / 3)
-    seq_losses = [metrics[f"moe_router/layer_{label}/health/seq_loss"] for label in collector.layer_labels]
-    assert metrics["moe_router/health/seq_loss_worst"] == pytest.approx(max(seq_losses))
-    assert {key.split("/")[1] for key in metrics if key.startswith("moe/layer_")} == {
-        "layer_2",
-        "layer_10",
-        "layer_mtp_0",
-    }
+    assert metrics["moe/z_loss_max"] == pytest.approx(max(z_losses))
+    # Each router statistic is averaged over layers; its worst layer is the largest or the smallest value.
+    seq_losses = [metrics[f"moe_router_layers/seq_aux_decomposition/loss_mean/layer_{key}"] for key in keys.values()]
+    assert metrics["moe_router/seq_aux_decomposition/loss_mean"] == pytest.approx(sum(seq_losses) / 3)
+    assert metrics["moe_router/seq_aux_decomposition/loss_mean_worst"] == pytest.approx(max(seq_losses))
+    overlaps = [metrics[f"moe_router_layers/routing_balance/topk_overlap_mean/layer_{key}"] for key in keys.values()]
+    assert metrics["moe_router/routing_balance/topk_overlap_mean_worst"] == pytest.approx(min(overlaps))
+    assert "moe_router/logits/sampled_median_worst" not in metrics
+    assert sorted({key.rpartition("/layer_")[2] for key in metrics if key.startswith("moe_layers/")}) == [
+        "02",
+        "10",
+        "mtp_0",
+    ]
     assert "moe/global_aux_loss_mean" not in metrics
+    # A detailed step also draws every layer's expert loads.
+    assert list(step.images) == ["moe/expert_load"]
 
 
 def test_detailed_and_diagnostic_intervals(tmp_path: Path) -> None:
     model = _model(_moe_config())
     collector = MoEMetricsConfig(
-        enabled=True, mode="detailed", detailed_every_steps=2, router_diagnostics=("health",), diagnostics_every_steps=3
+        enabled=True,
+        mode="detailed",
+        detailed_every_steps=2,
+        router_diagnostics=("routing_balance",),
+        diagnostics_every_steps=3,
     ).build([model], dp_cp_group=None, pp_group=None, output_dir=str(tmp_path))
 
     first, second, third = (_train_step(model, collector, step, _microbatches(1)) for step in (1, 2, 3))
 
-    assert "moe/cv_mean" in first and "moe/aux_loss_mean" in first and "moe/layer_2/cv" not in first
-    assert "moe/layer_2/cv" in second and "moe/layer_2/aux_loss" in second
-    assert not any(key.startswith("moe_router/") for key in (*first, *second))
-    assert "moe_router/health/seq_loss" in third and "moe_router/health/topk_boundary_relative_margin_worst" in third
-    assert not any(key.startswith("moe_router/layer_") for key in third)
+    assert "moe/cv_mean" in first.scalars and "moe/aux_loss_mean" in first.scalars
+    assert not any(key.startswith("moe_layers/") for key in first.scalars) and not first.images
+    assert "moe_layers/cv/layer_02" in second.scalars and "moe_layers/aux_loss/layer_02" in second.scalars
+    assert list(second.images) == ["moe/expert_load"]
+    assert not any(key.startswith("moe_router") for key in (*first.scalars, *second.scalars))
+    assert "moe_router/routing_balance/actual_imbalance_mean" in third.scalars
+    assert "moe_router/routing_balance/topk_boundary_relative_margin_worst" in third.scalars
+    assert not any(key.startswith("moe_router_layers/") for key in third.scalars) and not third.images
 
 
 def test_disabled_metrics_still_drive_the_global_aux_loss(tmp_path: Path) -> None:
@@ -305,7 +323,7 @@ def test_disabled_metrics_still_drive_the_global_aux_loss(tmp_path: Path) -> Non
     collector = MoEMetricsConfig().build([model], dp_cp_group=None, pp_group=None, output_dir=str(tmp_path))
     assert collector.layer_labels == []
 
-    assert _train_step(model, collector, 1, _microbatches(2)) == {}
+    assert _train_step(model, collector, 1, _microbatches(2)) == MoEStepMetrics()
 
     assert all(gate.router_step_state is None for gate in _gates(model).values())
     assert not any(tmp_path.iterdir())
@@ -321,7 +339,7 @@ def test_tokens_per_expert_dump_holds_every_microbatch_load(tmp_path: Path) -> N
         [model], dp_cp_group=None, pp_group=None, output_dir=str(tmp_path)
     )
 
-    assert _train_step(model, collector, 1, _microbatches(2)) == {}
+    assert _train_step(model, collector, 1, _microbatches(2)) == MoEStepMetrics()
     assert not (tmp_path / "tokens_per_expert_rank00000.jsonl").exists()
     for gate_calls in calls.values():
         gate_calls.clear()
@@ -406,7 +424,9 @@ def _gather(value: object) -> list[object]:
 def _check_data_parallel(rank: int) -> None:
     """Two data-parallel ranks with different tokens report identical metrics of all tokens."""
     model = _model(_moe_config(seq_aux_loss_coeff=1e-2, global_aux_loss_coeff=1e-2, z_loss_coeff=1e-3), mtp=False)
-    metrics_config = MoEMetricsConfig(enabled=True, mode="detailed", router_diagnostics=("health", "logits"))
+    metrics_config = MoEMetricsConfig(
+        enabled=True, mode="detailed", router_diagnostics=("seq_aux_decomposition", "logits")
+    )
     with pytest.raises(ValueError, match="data-parallel mesh"):
         metrics_config.build([model], dp_cp_group=dist.group.WORLD, pp_group=None, output_dir="")
     mesh = init_device_mesh("cpu", (2,), mesh_dim_names=("dp",))
@@ -415,16 +435,19 @@ def _check_data_parallel(rank: int) -> None:
     collector = metrics_config.build([model], dp_cp_group=dist.group.WORLD, pp_group=None, output_dir="")
     calls = _record_gate_calls(model)
 
-    metrics = _train_step(model, collector, 1, _microbatches(2, seed=100 + rank))
+    step = _train_step(model, collector, 1, _microbatches(2, seed=100 + rank))
+    metrics = step.scalars
 
     gathered_metrics = _gather(metrics)
     assert gathered_metrics[0] == gathered_metrics[1]
+    heatmaps = _gather(step.images["moe/expert_load"])
+    np.testing.assert_array_equal(heatmaps[0], heatmaps[1])
     all_calls = _gather(calls)
     for name, gate in _gates(model).items():
-        label = name.split(".")[2]
+        key = name.split(".")[2].zfill(2)
         rank_calls = [ranks_calls[name] for ranks_calls in all_calls]
         load = sum(call.load for calls_of_rank in rank_calls for call in calls_of_rank)
-        assert metrics[f"moe/layer_{label}/cv"] == pytest.approx(_cv(load))
+        assert metrics[f"moe_layers/cv/layer_{key}"] == pytest.approx(_cv(load))
         weighted = {"aux_loss": 0.0, "global_aux_loss": 0.0}
         tokens = 0.0
         counts = torch.zeros(NUM_EXPERTS)
@@ -445,8 +468,8 @@ def _check_data_parallel(rank: int) -> None:
                 weighted["global_aux_loss"] += global_aux_loss(probs, valid, fraction, None).item() * valid.sum().item()
                 tokens += valid.sum().item()
         for loss_name, total in weighted.items():
-            assert metrics[f"moe/layer_{label}/{loss_name}"] == pytest.approx(total / tokens, rel=1e-5), loss_name
-        assert math.isfinite(metrics[f"moe_router/layer_{label}/logits/sampled_median"])
+            assert metrics[f"moe_layers/{loss_name}/layer_{key}"] == pytest.approx(total / tokens, rel=1e-5), loss_name
+        assert math.isfinite(metrics[f"moe_router_layers/logits/sampled_median/layer_{key}"])
 
 
 def _check_pipeline_parallel(rank: int) -> None:
@@ -458,13 +481,13 @@ def _check_pipeline_parallel(rank: int) -> None:
     )
     assert collector.layer_labels == ["0", "1", "2", "3", "mtp_0"]
 
-    metrics = _train_step(model, collector, 1, _microbatches(2, seed=7))
+    metrics = _train_step(model, collector, 1, _microbatches(2, seed=7)).scalars
 
     gathered_metrics = _gather(metrics)
     assert gathered_metrics[0] == gathered_metrics[1]
     for name, gate_calls in calls.items():
         label = "mtp_0" if name.startswith("mtp.") else name.split(".")[2]
-        assert metrics[f"moe/layer_{label}/cv"] == pytest.approx(_cv(sum(call.load for call in gate_calls)))
+        assert metrics[f"moe_layers/cv/layer_{label}"] == pytest.approx(_cv(sum(call.load for call in gate_calls)))
 
 
 def _check_distributed(rank: int, rendezvous: str) -> None:

@@ -230,32 +230,40 @@ The `moe_metrics` section adds expert-load and router metrics to the training me
 ```yaml
 moe_metrics:
   enabled: true
-  mode: brief                 # detailed adds per-layer keys
-  detailed_every_steps: null  # in detailed mode, log the per-layer keys every N steps (null: every step)
-  top_k_experts: 0            # log the N most and least utilized experts individually
-  router_diagnostics: [health, seq_aux_decomposition, routing_balance, expert_bias, logits, decision_entropy]
+  mode: brief                 # detailed adds per-layer keys and the expert-load heatmap
+  detailed_every_steps: null  # in detailed mode, log them every N steps (null: every step)
+  router_diagnostics: [seq_aux_decomposition, routing_balance, expert_bias, logits, decision_entropy]
   diagnostics_every_steps: 1
   logits_sample_stride: 100
 ```
 
-The metrics cover every microbatch of the optimizer step and are reduced over the data-parallel, context-parallel, and pipeline-parallel ranks, so every rank reports the same values. Layers are labeled by their layer index (`moe/layer_3/cv`), or by stack and index for other layer stacks such as multi-token prediction (`moe/layer_mtp_0/cv`).
+The metrics cover every microbatch of the optimizer step and are reduced over the data-parallel, context-parallel, and pipeline-parallel ranks, so every rank reports the same values. Per-layer keys end in the layer's label: its layer index, zero-padded so that keys sort in model order (`moe_layers/cv/layer_03`), or the stack and index for other layer stacks such as multi-token prediction (`moe_layers/cv/layer_mtp_0`).
 
 | Keys | Content |
 |---|---|
-| `moe/{loss}_mean` | Router loss values (`aux_loss`, `seq_aux_loss`, `global_aux_loss`, `z_loss`), weighted by valid tokens over the step and averaged over layers. Detailed mode adds `moe/layer_{label}/{loss}`. |
-| `moe/cv_*`, `moe/expert_utilization_*`, `moe/dead_expert_frac_mean`, `moe/expert_diversity_*` | Balance of the routed expert load. |
-| `moe_router/{family}/{statistic}` | Router diagnostics averaged over layers. `moe_router/health/{statistic}_worst` holds the worst layer; detailed mode adds `moe_router/layer_{label}/{family}/{statistic}`. |
+| `moe/{loss}_mean`, `moe/{loss}_max` | Router loss values (`aux_loss`, `seq_aux_loss`, `global_aux_loss`, `z_loss`), weighted by valid tokens over the step: the mean over layers and the largest layer value. |
+| `moe/cv_*`, `moe/expert_utilization_*`, `moe/dead_expert_frac_*`, `moe/expert_diversity_*` | Balance of the routed expert load over layers and experts. |
+| `moe_router/{family}/{statistic}` | Router diagnostics averaged over layers. For statistics with a bad direction, `moe_router/{family}/{statistic}_worst` holds the worst layer: the largest value, or the smallest for top-k overlaps and margins. |
+| `moe_layers/{metric}/layer_{label}`, `moe_router_layers/{family}/{statistic}/layer_{label}` | Detailed mode: every layer's router losses, `cv`, `utilization_max` (its busiest expert), `dead_expert_frac`, `expert_diversity`, and router diagnostics. |
+| `moe/expert_load` | Detailed mode, W&B only: an image of every expert's load in every layer relative to a balanced share, on a log scale from 1/8x (blue) through 1x (gray) to 8x (red); near-black marks experts that received no tokens. |
 
 The diagnostic families are:
 
-- `health`: the sequence and global-batch balancing losses and their gap, the imbalance of the expert assignment and of the routing probabilities, the imbalance and max-over-mean of the global expert load, and the relative margin between the k-th and the next routing probability.
-- `seq_aux_decomposition`: the sequence balancing loss split into assignment imbalance, score imbalance, and their coupling (the loss equals 1 plus the coupling).
-- `routing_balance`: imbalance, max-over-mean, and inactive-expert share of the load tokens are actually routed to, and its total-variation distance and top-k overlap with the unbiased top-k.
+- `seq_aux_decomposition`: the sequence balancing loss (mean and largest over sequences), the imbalance of the expert assignment and of the routing probabilities, and the alignment of the two. For each sequence, the loss equals 1 plus the alignment times the square root of the product of the two imbalances.
+- `routing_balance`: imbalance, max-over-mean, and inactive-expert share of the load tokens are actually routed to, and its total-variation distance and top-k overlap with the unbiased top-k; the global-batch balancing loss and the max-over-mean and total-variation distance of the unbiased top-k load of the step; and the relative margin between the k-th and the next routing probability.
 - `expert_bias`: statistics of the score-correction bias and its correlation with expert scores and loads.
 - `logits`: root mean square over tokens of the router-logit L2 norm, the maximum logit, and the median of every `logits_sample_stride`-th logit.
 - `decision_entropy`: entropy of the routing probabilities divided by `log E`, averaged over tokens.
 
 The diagnostics add computation to every router; on large runs, compute them every few steps with `diagnostics_every_steps`.
+
+To lay out these keys in W&B, save a view of the project from a run that has logged a detailed step:
+
+```bash
+uv run --script tools/moe_metrics_wandb_view.py --entity <entity> --project <project> --run <run_id>
+```
+
+The view opens on an overview of the router losses, the expert-load balance, the expert bias, the router logits, and the expert-load heatmap, with each mean over layers next to its worst layer. Collapsed sections hold every router diagnostic and every per-layer metric, with one line per layer from light (first layer) to dark (last layer). Line titles and colors apply to the run given with `--run`.
 
 ### Dump Expert Loads and Trace Routing
 

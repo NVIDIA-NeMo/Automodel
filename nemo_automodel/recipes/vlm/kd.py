@@ -551,8 +551,9 @@ class KnowledgeDistillationRecipeForVLM(FinetuneRecipeForVLM):
                 "num_label_tokens": num_label_tokens,
                 "kd_ratio": self.kd_ratio,
                 "temperature": getattr(self.kd_loss_fn, "temperature", float("nan")),
-                **moe_metrics,
+                **moe_metrics.scalars,
             },
+            images=moe_metrics.images,
         )
 
     def run_train_validation_loop(self):
@@ -670,7 +671,10 @@ class KnowledgeDistillationRecipeForVLM(FinetuneRecipeForVLM):
 
         if self.step_scheduler.is_remote_logging_step:
             if _HAS_WANDB and wandb.run is not None:
-                wandb.log(log_data.to_dict(), step=log_data.step)
+                wandb.log(
+                    log_data.to_dict() | {name: wandb.Image(image) for name, image in log_data.images.items()},
+                    step=log_data.step,
+                )
             trackio_logger = getattr(self, "trackio_logger", None)
             if trackio_logger is not None:
                 trackio_logger.log_metrics(log_data.to_dict(), step=log_data.step)
