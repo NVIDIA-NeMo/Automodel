@@ -80,6 +80,9 @@ _DOC_ARCH_ALIASES = {
     # Legacy checkpoint architecture name for the renamed Qwen3.8-Flash-Next
     # implementation, documented under its current architecture name.
     "Qwen4ExpForConditionalGeneration": "Qwen3_8_FlashNextForConditionalGeneration",
+    # Qwen4 MoE checkpoints (Qwen4-35B-A3B) store this architecture
+    # name and use the same implementation; documented on the same page.
+    "Qwen4MoeForConditionalGeneration": "Qwen3_8_FlashNextForConditionalGeneration",
     # HF split Seed-OSS into its own arch; the Seed page (``seed.mdx``) covers
     # both Seed-Coder and Seed-OSS under the "Seed-OSS" name.
     "SeedOssForCausalLM": "Seed-OSS",

@@ -483,11 +483,12 @@ class BaseRecipe:
                     is_final_checkpoint=is_final_checkpoint,
                 )
 
-        # Sync before checkpointing for Dion
-        optimizers = optimizer if isinstance(optimizer, list) else [optimizer]
-        for opt in optimizers:
-            if hasattr(opt, "synchronize_for_checkpoint"):
-                opt.synchronize_for_checkpoint()
+        if self.checkpointer.config.save_optimizer:
+            # Sync before checkpointing for Dion
+            optimizers = optimizer if isinstance(optimizer, list) else [optimizer]
+            for opt in optimizers:
+                if hasattr(opt, "synchronize_for_checkpoint"):
+                    opt.synchronize_for_checkpoint()
         self.checkpointer.save_optimizer(
             optimizer,
             model,

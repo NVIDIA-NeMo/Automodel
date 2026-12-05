@@ -1,13 +1,29 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# HellaSwag 20-step qualification recipe: PP8 x EP8, 64 GB200 GPUs.
-# Full-checkpoint memory/throughput are not measured.
-# Uses the existing model-owned PP forward and FP32 residual metadata hook.
+# HellaSwag 20-step LoRA recipe on the MXFP4 release (Amazon-FMR/Ergo): EP8 / DP8 without pipeline
+# parallelism, 2 nodes / 8 GB200. It is ergo_hellaswag_lora_ep32.yaml on a quarter of the GPUs, with the routed
+# experts kept packed: the base load fills the 4-bit codes and block scales of the release as they are, and the
+# grouped GEMMs dequantize them on the fly. Every other tensor of the release is floating point and loads as in
+# the BF16 recipe. Only the LoRA adapters train; a checkpoint holds the adapters and optimizer state, never the
+# base. Packed experts need expert parallelism over all ranks (ep_size = GPUs, no pipeline stages) and torch_mm
+# experts.
+# Measured with the full 64-layer release on OCI HSG (GB200, 185 GiB per GPU):
+# - This recipe: the 626 GB release loads in 81 s; peak memory per GPU is 98.4 GiB logged and 109.8 GiB in
+#   nvidia-smi; 6.0 s per step; validation loss 3.0093 after 10 steps and 2.9301 after 20.
+# - With --distributed.ep_size 16 --step_scheduler.global_batch_size 32 on 4 nodes: 57.5 GiB logged, 65.4 GiB in
+#   nvidia-smi, 4.6 s per step.
+# - 100 steps at global batch 64 against ergo_hellaswag_lora_ep32.yaml on the BF16 release: see "LoRA on the
+#   MXFP4 Release" in docs/model-coverage/llm/amazon/ergo.mdx.
+# - One node does not hold the release: with --distributed.ep_size 4 --step_scheduler.global_batch_size 8, 133.9 GiB
+#   of packed experts per GPU, the base loads, the first step completes at 179.2 GiB logged, and the second step
+#   runs out of memory.
+# Not run: saving or resuming an adapter checkpoint with the full release.
 recipe: TrainFinetuneRecipeForNextTokenPrediction
 seed: 1234
 step_scheduler:
-  global_batch_size: 64
-  local_batch_size: 8
+  # 8 GPUs / (PP=1 * CP=1) = DP=8; GBS=16 gives GA=1.
+  global_batch_size: 16
+  local_batch_size: 2
   max_steps: 20
   num_epochs: null
   ckpt_every_steps: 1000
@@ -19,10 +35,12 @@ dist_env:
   timeout_minutes: 120
 model:
   _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_pretrained
-  pretrained_model_name_or_path: checkpoints/Ergo-bf16
+  pretrained_model_name_or_path: checkpoints/Ergo
   dtype: bfloat16
   config:
     compute_dtype: bfloat16
+    # One kernel per chain for the ReLU squared, RMSNorm and residual chains.
+    elementwise_backend: fused
   attn_implementation: sdpa
   use_liger_kernel: false
   use_sdpa_patching: false
@@ -37,7 +55,7 @@ distributed:
   strategy: fsdp2
   tp_size: 1
   cp_size: 1
-  pp_size: 8
+  pp_size: 1
   ep_size: 8
   activation_checkpointing: true
   reshard_after_forward: true
@@ -48,14 +66,6 @@ distributed:
     reduce_dtype: float32
     output_dtype: null
     cast_forward_inputs: false
-  pipeline:
-    pp_schedule: 1f1b
-    pp_microbatch_size: 1
-    layers_per_stage: 8
-    dtype: bfloat16
-    scale_grads_in_schedule: false
-    patch_inner_model: false
-    patch_causal_lm_model: false
   moe:
     reshard_after_forward: true
     wrap_outer_model: true
@@ -63,7 +73,7 @@ distributed:
 checkpoint:
   # Enable adapter and optimizer checkpoints after the smoke run.
   enabled: false
-  checkpoint_dir: checkpoints/ergo_hellaswag_lora_pp
+  checkpoint_dir: checkpoints/ergo_hellaswag_lora_mxfp4_ep8
   model_save_format: safetensors
   save_consolidated: false
   is_async: false
@@ -85,7 +95,7 @@ packed_sequence:
   packed_sequence_size: 0
 dataloader:
   _target_: torchdata.stateful_dataloader.StatefulDataLoader
-  batch_size: 8
+  batch_size: 2
   num_workers: 0
   shuffle: true
   drop_last: true
@@ -94,7 +104,7 @@ dataloader:
     pad_seq_len_divisible: 32
 validation_dataloader:
   _target_: torchdata.stateful_dataloader.StatefulDataLoader
-  batch_size: 8
+  batch_size: 2
   num_workers: 0
   shuffle: false
   drop_last: true
@@ -118,11 +128,15 @@ peft:
   target_modules: ["*.wqkv", "*.wo", "*.up", "*.down", "*.experts"]
   lora_dtype: float32
   use_triton: false
-  expert_weight_format: unquantized
+  # Keep the frozen routed experts packed as MXFP4; the adapters of the experts stay FP32.
+  expert_weight_format: mxfp4
 ci:
   nemo_ci_schedule: skipped
   cluster_tag: gb200
-  recipe_owner: snowmanwwg
-  nodes: 16
+  recipe_owner: HuiyingLi
+  nodes: 2
   nproc_per_node: 4
   time: "02:00:00"
+  env_vars:
+    # Keep the EP8 group within one NVLink domain: 2 nodes x 4 GPUs.
+    SBATCH_SEGMENT_SIZE: "2"
