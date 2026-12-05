@@ -2798,6 +2798,23 @@ class TestBuildLabelsFromTemplateGeneralPath:
         labels = collate_mod.build_labels_from_template(input_ids, [conv], _BrokenProc())
         assert labels.shape == input_ids.shape
 
+    def test_processor_markers_replace_template_markers(self, collate_mod):
+        """A processor reporting its own turn markers is labeled by them, not by its tokenizer's template."""
+
+        class _OwnFormatProc:
+            """Renders assistant turns as [MODEL, <content>, EOT], unlike its tokenizer's template."""
+
+            tokenizer = _Gemma4StyleTokenizer()
+
+            def assistant_turn_markers(self):
+                return [_MODEL_TK], _EOT
+
+        input_ids = torch.tensor([[_SOT, _USER_TK, _NL, _U_CONTENT, _EOT, _NL, _MODEL_TK, 42, 43, _EOT]])
+
+        labels = collate_mod.build_labels_from_template(input_ids, [[]], _OwnFormatProc())
+
+        assert labels[0].tolist() == [-100] * 7 + [42, 43, _EOT]
+
 
 # ---------------------------------------------------------------------------
 # Tests for _drop_overlong_samples / _estimate_media_tokens
