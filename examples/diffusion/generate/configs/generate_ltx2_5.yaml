@@ -7,10 +7,8 @@ model:
   scheduler_config_overrides:
     use_dynamic_shifting: true
     shift_terminal: 0.1
-  checkpoint: null
-  lora_weights: null              # set to: PATH_TO_CKPT/checkpoint-1000
-  lora_adapter_name: "default"    # must match adapter_name used at save time
-  lora_scale: 1.0                 # lora_alpha / rank; 1.0 = full contribution
+  checkpoint: null    # full fine-tune: a checkpoint step, PATH_TO_CKPT_DIR/epoch_<e>_step_<s>
+  lora_weights: null  # LoRA: that step's model/ directory, PATH_TO_CKPT_DIR/epoch_<e>_step_<s>/model
 
 
 # Step count and guidance values are the LTX2Pipeline defaults in diffusers>=0.40,
@@ -50,7 +48,11 @@ distributed: null
 vae:
   enable_slicing: true
   enable_tiling: true
-  enable_cpu_offload: false
+  # Keep each component on the CPU until it runs, as the model card does: the
+  # transformer alone is ~38 GB in bf16, and the text encoder and VAEs add more.
+  # Offloading moves modules without casting them, so the text encoder's fp32
+  # rotary buffers stay fp32, as in preprocessing.
+  enable_cpu_offload: true
 
 seed: 42
 

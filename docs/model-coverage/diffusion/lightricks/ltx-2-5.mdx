@@ -81,7 +81,7 @@ Both recipes infer `fsdp.dp_size` from the number of processes. The full-paramet
 
 ## Generate Video with Audio
 
-Point `model.checkpoint` at a consolidated full-fine-tuning checkpoint, or set `model.lora_weights` for a LoRA checkpoint.
+Point `model.checkpoint` at a full-fine-tuning checkpoint step, such as `<checkpoint_dir>/epoch_0_step_1000`, or set `model.lora_weights` to a LoRA step's `model/` directory, which holds `adapter_model.safetensors`. The config sets `vae.enable_cpu_offload: true`, as the model card does, so each component moves to the GPU only while it runs.
 
 ```bash
 uv run python examples/diffusion/generate/generate.py \
