@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import warnings
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -24,7 +25,7 @@ from tools.diffusion.processors._ltx2_audio import (
     LTX2MelSpectrogram,
     melscale_fbanks_slaney,
 )
-from tools.diffusion.processors.ltx2 import LTX2Processor
+from tools.diffusion.processors.ltx2 import LTX2Processor, _import_ltx2_classes
 from tools.diffusion.processors.registry import ProcessorRegistry
 
 
@@ -62,6 +63,16 @@ class TestLTX2Properties:
         assert processor.AUDIO_SAMPLE_RATE == 16000
         # 16000 / hop 160 / audio-VAE temporal compression 4
         assert processor.AUDIO_LATENT_FPS == 25.0
+
+
+class TestImportLTX2Classes:
+    def test_connectors_class_is_not_deprecated_alias(self):
+        # diffusers 0.43 keeps a deprecated LTX2TextConnectors alias whose __new__
+        # warns; the class the processor loads must not be that alias.
+        _, _, connectors_cls = _import_ltx2_classes()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            connectors_cls.__new__(connectors_cls)
 
 
 # ---------------------------------------------------------------------------

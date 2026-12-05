@@ -40,6 +40,7 @@ from typing import Any, Dict, List, Tuple
 
 import numpy as np
 import torch
+from packaging.version import Version
 
 from ._ltx2_audio import LTX2MelSpectrogram
 from .base_video import BaseVideoProcessor
@@ -57,8 +58,15 @@ _DIFFUSERS_VERSION_HINT = (
 def _import_ltx2_classes():
     """Import the diffusers LTX-2 model classes, raising a version hint on failure."""
     try:
+        import diffusers
         from diffusers.models.autoencoders import AutoencoderKLLTX2Audio, AutoencoderKLLTX2Video
-        from diffusers.pipelines.ltx2.connectors import LTX2TextConnectors
+
+        # diffusers 0.43 moved the connectors to the top-level package; the old
+        # pipelines.ltx2.connectors path is a deprecated alias there.
+        if Version(diffusers.__version__) >= Version("0.43.0"):
+            from diffusers import LTX2TextConnectors
+        else:
+            from diffusers.pipelines.ltx2.connectors import LTX2TextConnectors
     except ImportError as e:
         raise ImportError(_DIFFUSERS_VERSION_HINT) from e
     return AutoencoderKLLTX2Video, AutoencoderKLLTX2Audio, LTX2TextConnectors
