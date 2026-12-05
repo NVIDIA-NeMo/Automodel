@@ -110,7 +110,8 @@ def load_pipeline(cfg, dist_info):
     skipped automatically.
 
     Args:
-        cfg: Config node with `model.pretrained_model_name_or_path`.
+        cfg: Config node with `model.pretrained_model_name_or_path` and optional
+            `model.transformer_subfolder` (see `NeMoAutoDiffusionPipeline.from_pretrained`).
         dist_info: DistInfo from maybe_init_distributed, or None.
 
     Returns:
@@ -151,6 +152,7 @@ def load_pipeline(cfg, dist_info):
         # supports the requested model/context parallelism.
         components_to_parallelize=["transformer"],
         move_to_device=not cpu_offload,
+        transformer_subfolder=getattr(cfg.model, "transformer_subfolder", None),
     )
 
     _fix_text_encoder_weight_tying(pipe)

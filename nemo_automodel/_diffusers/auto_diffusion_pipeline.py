@@ -141,6 +141,37 @@ def _import_diffusers_class(class_name: str):
     return getattr(diffusers, class_name)
 
 
+def _index_transformer_class(index_path: str) -> type:
+    """Diffusers class named by the ``transformer`` entry of a pipeline index file.
+
+    Args:
+        index_path: Path to a ``model_index.json`` or ``modular_model_index.json``.
+
+    Returns:
+        The diffusers transformer class.
+
+    Raises:
+        ValueError: If the index has no valid ``transformer`` entry or the entry does not
+            name a diffusers class.
+    """
+    with open(index_path) as f:
+        index = json.load(f)
+
+    entry = index.get("transformer")
+    if not isinstance(entry, (list, tuple)) or len(entry) < 2:
+        raise ValueError(
+            f"Checkpoint index {index_path} has no valid 'transformer' entry; "
+            "cannot determine the transformer class to load."
+        )
+    library, class_name = entry[0], entry[1]
+    if library != "diffusers":
+        raise ValueError(
+            f"Checkpoint transformer entry points at library {library!r}; only diffusers "
+            "transformer classes are supported."
+        )
+    return _import_diffusers_class(class_name)
+
+
 def _load_modular_transformer(
     model_dir: str,
     torch_dtype: torch.dtype,
@@ -172,27 +203,8 @@ def _load_modular_transformer(
         ValueError: If the modular index has no ``transformer`` entry or the
             entry does not name a diffusers class.
     """
-    import json
-
-    index_path = os.path.join(model_dir, "modular_model_index.json")
-    with open(index_path) as f:
-        index = json.load(f)
-
-    entry = index.get("transformer")
-    if not isinstance(entry, (list, tuple)) or len(entry) < 2:
-        raise ValueError(
-            f"Modular checkpoint index {index_path} has no valid 'transformer' entry; "
-            "cannot determine the transformer class to load for training."
-        )
-    library, class_name = entry[0], entry[1]
-    if library != "diffusers":
-        raise ValueError(
-            f"Modular checkpoint transformer entry points at library {library!r}; only diffusers "
-            "transformer classes are supported for training."
-        )
-
-    transformer_cls = _import_diffusers_class(class_name)
-    logger.info("[INFO] Loading modular checkpoint transformer %s from %s", class_name, model_dir)
+    transformer_cls = _index_transformer_class(os.path.join(model_dir, "modular_model_index.json"))
+    logger.info("[INFO] Loading modular checkpoint transformer %s from %s", transformer_cls, model_dir)
     if config_overrides:
         logger.info("[INFO] Transformer config overrides: %s", config_overrides)
     transformer = transformer_cls.from_pretrained(
@@ -765,6 +777,7 @@ class NeMoAutoDiffusionPipeline:
         peft_cfg=None,
         model_type=None,
         active_transformer: str | None = None,
+        transformer_subfolder: str | None = None,
         transformer_engine_linear: bool = False,
         transformer_engine_fp8_safe_only: bool = False,
         transformer_engine_fp8_exclude: tuple[str, ...] = (),
@@ -814,6 +827,11 @@ class NeMoAutoDiffusionPipeline:
                 high-noise stage in Wan2.2) or ``"transformer_2"`` (low-noise stage).
                 The unused transformer is replaced with ``None`` and freed before
                 device placement so only one transformer occupies GPU memory.
+            transformer_subfolder: Checkpoint subfolder to load the transformer weights from
+                instead of the ``transformer`` folder that ``model_index.json`` names, e.g.
+                ``"transformer_full"`` for LTX-2.5, whose default ``transformer`` folder holds
+                the distilled model. The class still comes from ``model_index.json``. Requires a
+                ``model_index.json`` checkpoint.
             transformer_engine_linear: Whether to replace torch.nn.Linear modules in the transformer with TE Linear.
             transformer_engine_fp8_safe_only: Whether to skip TE Linear conversion for known FP8-incompatible modules.
             transformer_engine_fp8_exclude: Name fragments of Linear modules to keep in high precision when FP8 is enabled.
@@ -844,7 +862,14 @@ class NeMoAutoDiffusionPipeline:
         hub_kwargs = {k: kwargs[k] for k in _HUB_SNAPSHOT_KWARGS if kwargs.get(k) is not None}
         model_dir = resolve_diffusion_model_dir(pretrained_model_name_or_path, **hub_kwargs)
 
-        transformer_dir = _transformer_dir(model_dir)
+        model_index_path = os.path.join(model_dir, "model_index.json")
+        if transformer_subfolder is not None and not os.path.isfile(model_index_path):
+            raise ValueError(
+                f"transformer_subfolder={transformer_subfolder!r} requires a checkpoint with a "
+                f"model_index.json, and {model_dir} has none."
+            )
+
+        transformer_dir = _transformer_dir(model_dir, transformer_subfolder or "transformer")
         if _has_custom_model(transformer_dir):
             if components_to_load is not None and set(components_to_load) - {"transformer"}:
                 raise ValueError("Custom-model pipelines load only the `transformer` component.")
@@ -876,7 +901,7 @@ class NeMoAutoDiffusionPipeline:
                 "Install with: pip install nemo_automodel[diffusion]"
             )
 
-        is_modular_checkpoint = not os.path.isfile(os.path.join(model_dir, "model_index.json")) and os.path.isfile(
+        is_modular_checkpoint = not os.path.isfile(model_index_path) and os.path.isfile(
             os.path.join(model_dir, "modular_model_index.json")
         )
         if transformer_config_overrides and not is_modular_checkpoint:
@@ -908,11 +933,20 @@ class NeMoAutoDiffusionPipeline:
                 **kwargs,
             )
         else:
+            # A transformer passed to DiffusionPipeline.from_pretrained replaces the one model_index.json names.
+            replaced_components = {}
+            if transformer_subfolder is not None:
+                transformer_cls = _index_transformer_class(model_index_path)
+                logger.info("[INFO] Loading %s from subfolder %s", transformer_cls, transformer_subfolder)
+                replaced_components["transformer"] = transformer_cls.from_pretrained(
+                    model_dir, subfolder=transformer_subfolder, torch_dtype=torch_dtype
+                )
             # Use DiffusionPipeline.from_pretrained for auto-detection
             pipe = DiffusionPipeline.from_pretrained(
                 model_dir,
                 *model_args,
                 torch_dtype=torch_dtype,
+                **replaced_components,
                 **kwargs,
             )
 

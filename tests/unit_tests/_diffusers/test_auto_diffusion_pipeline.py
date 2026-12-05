@@ -1343,6 +1343,65 @@ def test_from_pretrained_classic_checkpoint_ignores_modular_path(tmp_path):
     mock_diffusion_pipeline.from_pretrained.assert_called_once()
 
 
+def test_from_pretrained_transformer_subfolder_loads_that_folder(tmp_path):
+    # LTX-2.5 layout: model_index.json names transformer/ (distilled) while
+    # transformer_full/ holds the model to train, with the same config.
+    import json
+
+    from diffusers import WanTransformer3DModel
+
+    from nemo_automodel._diffusers.auto_diffusion_pipeline import NeMoAutoDiffusionPipeline
+
+    for subfolder, marker in (("transformer", 1.0), ("transformer_full", 2.0)):
+        transformer = WanTransformer3DModel(
+            num_attention_heads=2,
+            attention_head_dim=16,
+            in_channels=4,
+            out_channels=4,
+            text_dim=32,
+            freq_dim=16,
+            ffn_dim=32,
+            num_layers=1,
+        )
+        with torch.no_grad():
+            transformer.patch_embedding.weight.fill_(marker)
+        transformer.save_pretrained(tmp_path / subfolder)
+    (tmp_path / "model_index.json").write_text(
+        json.dumps({"_class_name": "WanPipeline", "transformer": ["diffusers", "WanTransformer3DModel"]})
+    )
+
+    mock_diffusion_pipeline = MagicMock()
+    # Stand-in for pipeline assembly: keep the transformer the caller passed in, as diffusers does.
+    mock_diffusion_pipeline.from_pretrained.side_effect = lambda model_dir, transformer=None, **kwargs: DummyPipeline(
+        {"transformer": transformer}
+    )
+
+    with (
+        patch(f"{MODULE_PATH}.DIFFUSERS_AVAILABLE", True),
+        patch(f"{MODULE_PATH}.DiffusionPipeline", mock_diffusion_pipeline),
+    ):
+        pipe = NeMoAutoDiffusionPipeline.from_pretrained(
+            str(tmp_path),
+            torch_dtype=torch.float32,
+            move_to_device=False,
+            transformer_subfolder="transformer_full",
+        )
+
+    assert isinstance(pipe.transformer, WanTransformer3DModel)
+    assert torch.all(pipe.transformer.patch_embedding.weight == 2.0)
+
+
+def test_from_pretrained_transformer_subfolder_requires_model_index(tmp_path):
+    from nemo_automodel._diffusers.auto_diffusion_pipeline import NeMoAutoDiffusionPipeline
+
+    _write_modular_index(tmp_path)
+
+    with pytest.raises(ValueError, match="requires a checkpoint with a model_index.json"):
+        NeMoAutoDiffusionPipeline.from_pretrained(
+            str(tmp_path), move_to_device=False, transformer_subfolder="transformer_full"
+        )
+
+
 def test_load_modular_transformer_missing_entry_raises(tmp_path):
     import json
 

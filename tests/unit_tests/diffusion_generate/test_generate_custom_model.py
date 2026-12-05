@@ -110,6 +110,21 @@ def test_load_pipeline_loads_diffusers_checkpoint_and_lora(monkeypatch):
     assert events == ["/local/org/model", ("checkpoint", pipe, cfg), ("lora", pipe, cfg)]
 
 
+def test_load_pipeline_passes_transformer_subfolder(monkeypatch):
+    cfg = _patch_load_pipeline(monkeypatch, custom=False)
+    cfg.model.transformer_subfolder = "transformer_full"
+    calls = []
+    monkeypatch.setattr(
+        NeMoAutoDiffusionPipeline,
+        "from_pretrained",
+        classmethod(lambda cls, model_id, **kwargs: calls.append(kwargs) or SimpleNamespace()),
+    )
+    monkeypatch.setattr(gen, "load_checkpoint_into_pipeline", lambda p, c: None)
+    monkeypatch.setattr(gen, "load_lora_weights_into_pipeline", lambda p, c: None)
+    gen.load_pipeline(cfg, None)
+    assert calls[0]["transformer_subfolder"] == "transformer_full"
+
+
 def test_load_lora_weights_filters_hf_metadata_before_constructing_config(tmp_path, monkeypatch):
     """HF metadata must not become constructor kwargs or hide the recorded LoRA settings."""
     from safetensors.torch import load_file, save_file
