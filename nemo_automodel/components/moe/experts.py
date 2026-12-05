@@ -40,10 +40,12 @@ from nemo_automodel.components.moe.megatron.token_dispatcher import (
     TokenDispatcherConfig,
 )
 from nemo_automodel.components.moe.mxfp8 import select_grouped_mm
+from nemo_automodel.components.moe.nvfp4_size_limit import expert_mlp_in_chunks, nvfp4_chunks
 from nemo_automodel.components.moe.optimized_ops import _apply_router_weight_fp32, _compile_router_weight_cores
 from nemo_automodel.components.moe.state_dict_utils import create_dtensor_from_local
 from nemo_automodel.shared.import_utils import is_te_min_version, safe_import, safe_import_te
 from nemo_automodel.shared.matrix_layout import TransposedMatrixModule
+from nemo_automodel.shared.rng import ScopedRNG
 
 _HAVE_TE, transformer_engine = safe_import_te()
 _HAVE_TRITON, triton = safe_import("triton")
@@ -2084,6 +2086,9 @@ class GroupedExpertsTE(nn.Module):
         # first-microbatch copy, since forced-balanced routing makes it constant.
         self.static_routing = backend is not None and backend.benchmark_static_routing
         self._static_m_splits: list | None = None
+        # The same counts on the device, as the grouped-tensor GEMMs read them, by the split sizes they
+        # hold: a quantization recipe pads the sizes, so they change with the recipe.
+        self._static_grouped_m_splits: dict[tuple[int, ...], torch.Tensor] = {}
         if backend is not None and backend.compile_router_weight:
             _compile_router_weight_cores()
         self.nccl_ep = backend.nccl_ep if backend is not None else NcclEpConfig()
@@ -2555,6 +2560,7 @@ class GroupedExpertsTE(nn.Module):
                 self._grouped_tensor_signature = signature
         actual_m_splits = None
         unpadding = self.fp8_unpadding
+        row_align = 1
         if recipe is not None:
             actual_m_splits = m_splits
             padding = self.fp8_padding
@@ -2568,15 +2574,31 @@ class GroupedExpertsTE(nn.Module):
                 unpadding = self.native_fp8_unpadding
             permuted_local_hidden_states, m_splits = padding(permuted_local_hidden_states, m_splits)
             permuted_probs, _ = padding(permuted_probs, actual_m_splits)
+            row_align = padding.align_size
 
         if sum(m_splits) > 0:
+            # Under NVFP4, rows too many for one Transformer Engine quantization run in chunks.
+            chunks = nvfp4_chunks(
+                recipe,
+                m_splits,
+                width=max(self.config.expert_dim, self.config.moe_inter_dim * (2 if self.is_gated else 1)),
+                align=row_align,
+                grouped=self.use_grouped_tensor,
+            )
             # The native grouped-tensor API consumes device-side int64 split sizes.
             # Keep the host list for padding, unpadding, and the legacy TE path.
-            grouped_m_splits = (
-                torch.tensor(m_splits, device=permuted_local_hidden_states.device, dtype=torch.int64)
-                if self.use_grouped_tensor
-                else m_splits
-            )
+            if not self.use_grouped_tensor:
+                grouped_m_splits = m_splits
+            else:
+                # Static routing keeps the device tensor of each set of split sizes. Building it again from
+                # the cached host list would be a blocking host-to-device copy in every MoE layer.
+                grouped_m_splits = self._static_grouped_m_splits.get(tuple(m_splits)) if self.static_routing else None
+                if grouped_m_splits is None:
+                    grouped_m_splits = torch.tensor(
+                        m_splits, device=permuted_local_hidden_states.device, dtype=torch.int64
+                    )
+                    if self.static_routing:
+                        self._static_grouped_m_splits[tuple(m_splits)] = grouped_m_splits
             # No FSDP mixed-precision wrapper casts EP-local experts when ep_shard is 1, so
             # FP32 master weights meet BF16 dispatched tokens here. TE accepts parameters
             # in another dtype only under torch.autocast, which casts them per GEMM like
@@ -2587,11 +2609,25 @@ class GroupedExpertsTE(nn.Module):
                 and not torch.is_autocast_enabled("cuda")
                 else nullcontext()
             )
-            with cast_weights:
-                output1 = self.gate_up_linear(permuted_local_hidden_states, grouped_m_splits)
-            output1 = self.expert_activation(output1, permuted_probs)
-            with cast_weights:
-                output2 = self.down_linear(output1, grouped_m_splits)
+            if chunks is not None:
+                from nemo_automodel.components.models.common.utils import get_is_first_microbatch
+
+                output2 = expert_mlp_in_chunks(
+                    self.gate_up_linear,
+                    self.down_linear,
+                    self.expert_activation,
+                    permuted_local_hidden_states,
+                    permuted_probs,
+                    chunks,
+                    cast_weights,
+                    get_is_first_microbatch(),
+                )
+            else:
+                with cast_weights:
+                    output1 = self.gate_up_linear(permuted_local_hidden_states, grouped_m_splits)
+                output1 = self.expert_activation(output1, permuted_probs)
+                with cast_weights:
+                    output2 = self.down_linear(output1, grouped_m_splits)
             # The down-projection bias must be weighted by the per-token routing probability
             # (permuted_probs), matching GroupedExperts ("expert_out + down_bias * w") and
             # GroupedExpertsDeepEP ("_apply_bias(output2, down_bias, ..., permuted_probs)").
@@ -2650,9 +2686,26 @@ class GroupedExpertsTE(nn.Module):
         return y
 
     def init_weights(self, buffer_device: torch.device, init_std: float = 0.02) -> None:
-        """Initialize weights using reset_parameters()"""
-        self.gate_up_linear.reset_parameters()
-        self.down_linear.reset_parameters()
+        """Draw the weights of this rank's experts with Transformer Engine's ``reset_parameters()``.
+
+        The experts of an expert-parallel rank are local parameters, and the ranks hold one random state once
+        a sharded tensor has been drawn, so every rank would draw the same values for its own experts. The
+        draw therefore runs under a seed of its own per first expert of the rank: ranks with different experts
+        get independent values, ranks that hold the same experts get the same ones. Afterwards the generators
+        continue from the state they shared.
+
+        Args:
+            buffer_device: Unused; Transformer Engine keeps a parameter on its device and materializes a
+                meta parameter on the current CUDA device.
+            init_std: Unused; Transformer Engine draws from its default N(0, 0.023).
+        """
+        parameter = next(self.gate_up_linear.parameters())
+        device = torch.device("cuda", torch.cuda.current_device()) if parameter.is_meta else parameter.device
+        # One value that every rank draws alike, plus the number of this rank's first expert.
+        base = int(torch.randint(2**31, (1,), device=device).item())
+        with ScopedRNG(seed=base + self.ep_rank * self.num_local_experts):
+            self.gate_up_linear.reset_parameters()
+            self.down_linear.reset_parameters()
 
 
 def _init_weights(module, buffer_device: torch.device, init_std: float = 0.02):
