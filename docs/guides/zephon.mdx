@@ -16,10 +16,10 @@ concepts and APIs in more detail.
 Follow the [AutoModel installation guide](/get-started/installation). Zephon is
 included in the dependencies. Choose a recipe for your model and input:
 
-| Model | Text: Tokenize and Pack Online | Text: Already Packed |
-| --- | --- | --- |
-| Qwen3 0.6B | [Online](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_pretrain/qwen/zephon.yaml) | [Prepacked](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_pretrain/qwen/zephon_prepacked.yaml) |
-| Llama 3.2 1B | [Online](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_pretrain/llama3_2/zephon.yaml) | [Prepacked](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_pretrain/llama3_2/zephon_prepacked.yaml) |
+| Model | Text: Tokenize and Pack Online | Text: Already Packed | Instruction SFT |
+| --- | --- | --- | --- |
+| Qwen3 0.6B | [Online](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_pretrain/qwen/zephon.yaml) | [Prepacked](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_pretrain/qwen/zephon_prepacked.yaml) | [SFT](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/qwen/zephon.yaml) |
+| Llama 3.2 1B | [Online](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_pretrain/llama3_2/zephon.yaml) | [Prepacked](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_pretrain/llama3_2/zephon_prepacked.yaml) | [SFT](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/llama3_2/zephon.yaml) |
 
 For example, run from the repository root:
 
@@ -64,6 +64,8 @@ matching Zephon loader when you omit `dataloader._target_`.
 | Raw text | `ZephonTextDatasetConfig` | Tokenize, then optionally pack |
 | Pretokenized documents | `ZephonPretokenizedTextDatasetConfig` | Optionally pack; keep supplied token IDs |
 | Prepacked tokens | `ZephonPretokenizedTextDatasetConfig` | Set `packing.pack_algorithm: null` to preserve each pack |
+| Instructions | `ZephonInstructionDatasetConfig` | Tokenize conversations, then optionally pack |
+| Image conversations | `ZephonVlmDatasetConfig` | Apply the processor and pack whole documents |
 
 ### Raw Text and Source Mixtures
 
@@ -94,7 +96,7 @@ snippets does not give a 70/30 token mixture when sampling by document count.
 For multi-source text, AutoModel enables Zephon's token estimation by default:
 it measures a subset of each source with the training tokenizer and adjusts
 sampling to approximate your requested token proportions. This also applies to
-pretokenized text. Weights are relative and do not need to sum to one.
+instruction data and pretokenized text. Weights are relative and do not need to sum to one.
 Set `dataset.zephon.source.token_estimation: false` for document-count mixing.
 Dropping documents later can change the final token mixture. Estimation is
 not a guarantee of exact output proportions. See the
@@ -125,6 +127,63 @@ See [packing](https://docs.zephon.io/pipelines/packing.html) and
 [building training batches](https://docs.zephon.io/pipelines/building_training_batches.html)
 for the Zephon formats. The prepacked recipes above show the complete AutoModel
 configuration and local input paths.
+
+### Instruction Tuning
+
+Use `ZephonInstructionDatasetConfig` for instruction SFT. Map your columns and
+select the model's chat template:
+
+```yaml
+dataset:
+  _target_: nemo_automodel.components.datasets.zephon.ZephonInstructionDatasetConfig
+  path_or_dataset_id: yahma/alpaca-cleaned
+  column_mapping: {context: input, question: instruction, answer: output}
+  use_hf_chat_template: true
+```
+
+With `use_hf_chat_template: true`, the tokenizer must provide a chat template.
+The template defines conversation formatting and special tokens. For plain prompt
+and completion formatting, set `use_hf_chat_template` to `false`.
+`answer_only_loss_mask` defaults to `true`. Set it to `false` to supervise all
+tokens. Tokenization and loss masking use
+Zephon's built-in `tokenize_chat()`. The example recipes use `best_fit` to pack
+whole conversations. See [preparing samples](https://docs.zephon.io/pipelines/preparing_samples.html).
+
+To reuse an existing `ColumnMappedTextInstructionDatasetConfig`, set
+`dataloader._target_` to
+`nemo_automodel.components.datasets.zephon.ZephonDataloaderConfig`. Keep native
+padding, truncation, and sample limits disabled. Use
+`ZephonInstructionDatasetConfig` to set `dataset.zephon` options.
+
+### Image instruction tuning
+
+Use `ZephonVlmDatasetConfig` for image SFT. The image recipes read
+[MedPix-VQA](https://huggingface.co/datasets/mmoukouba/MedPix-VQA), mapping its
+`image_id` column to the image input:
+
+| Model | Recipe |
+| --- | --- |
+| Qwen3-VL-2B-Instruct | [Qwen](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/qwen3/zephon.yaml) |
+| Gemma4-31B-it | [Gemma](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/gemma4/zephon.yaml) |
+| Ministral3-3B-Instruct-BF16 | [Ministral](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/mistral/zephon.yaml) |
+
+All three recipes use eight processes and retain their model/backend settings.
+Gemma uses the supported dense 31B architecture.
+Configure the processor under `processor` and an optional template under
+`dataset.chat_template`.
+
+Supply self-contained Parquet or LitData records with conversations and
+embedded image bytes. Export path/URL-only data first so Zephon can own
+downloads, caching and eviction. See the
+[image data guide](/datasets/zephon-images) for schemas, per-source
+`input.column_mapping` and the offline export tool.
+
+Image conversations are prepared and packed online with `first_fit` (the
+default) or `best_fit`; wrapping, unpacked and prepacked image inputs are not
+supported. The packed length includes expanded image tokens. Assistant tokens
+are supervised. Image mixtures use document-count weights; media-aware token
+estimation is unsupported. Use batched output for VLM PP; THD image output
+also requires `dataset.zephon.inject_fake_images: false`. Video and audio are unsupported.
 
 ## Packing and Attention
 
@@ -207,7 +266,7 @@ AutoModel's native validation loaders remain available.
 The [config dataclasses](https://github.com/NVIDIA-NeMo/Automodel/blob/main/nemo_automodel/components/datasets/zephon/config.py)
 are the full reference for fields, defaults and validation. Pipeline options
 live under `dataset.zephon`; model and optimizer settings stay in their usual
-AutoModel sections.
+AutoModel sections. Image-specific settings are documented in [`vlm_config.py`](https://github.com/NVIDIA-NeMo/Automodel/blob/main/nemo_automodel/components/datasets/zephon/vlm_config.py).
 
 You can put the Zephon groups in a TOML file using `dataset.zephon.data_config`.
 Inline YAML overrides individual fields. Relative paths in TOML are resolved
@@ -233,6 +292,27 @@ After `to_training()`, the loader adapts the result to AutoModel's layout and
 attention interface. AutoModel supplies model-specific position requirements.
 Reading and caching stay inside Zephon's fetch path. All ranks participate in
 checkpointing, including TP/PP peers.
+
+For image SFT, the processor expands image placeholders before Zephon measures
+document length and selects packing bins. AutoModel's shared image preparation
+keeps pixels, image geometry and supervision aligned:
+
+```mermaid
+flowchart TD
+    W[StaticMixtureWorkSource] --> F[Fetch records through Zephon cache]
+    F --> N[Normalize conversations and decode embedded images]
+    N --> P[Processor: chat template and image token expansion]
+    P --> K[pack_sequences: whole-document bin packing]
+    K --> S[Shuffle and batch packed documents]
+    S --> T[to_training: shift, pad and collate]
+    T --> A[AutoModel layout, attention and PP media adaptation]
+    A --> M[Model]
+```
+
+Workers retain position configuration, without a live model. See
+[`vlm_config.py`](https://github.com/NVIDIA-NeMo/Automodel/blob/main/nemo_automodel/components/datasets/zephon/vlm_config.py)
+for construction and [`vlm.py`](https://github.com/NVIDIA-NeMo/Automodel/blob/main/nemo_automodel/components/datasets/zephon/vlm.py)
+for encoding and conversion.
 
 For the construction and delivery code, see
 [`config.py`](https://github.com/NVIDIA-NeMo/Automodel/blob/main/nemo_automodel/components/datasets/zephon/config.py),
