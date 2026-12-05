@@ -831,7 +831,9 @@ class NeMoAutoDiffusionPipeline:
                 instead of the ``transformer`` folder that ``model_index.json`` names, e.g.
                 ``"transformer_full"`` for LTX-2.5, whose default ``transformer`` folder holds
                 the distilled model. The class still comes from ``model_index.json``. Requires a
-                ``model_index.json`` checkpoint.
+                ``model_index.json`` checkpoint whose pipeline takes ``transformer`` as a required
+                argument, such as ``LTX2Pipeline``. Pipelines that declare it optional, such as
+                ``WanPipeline``, raise ``ValueError``: diffusers would load the default folder instead.
             transformer_engine_linear: Whether to replace torch.nn.Linear modules in the transformer with TE Linear.
             transformer_engine_fp8_safe_only: Whether to skip TE Linear conversion for known FP8-incompatible modules.
             transformer_engine_fp8_exclude: Name fragments of Linear modules to keep in high precision when FP8 is enabled.
@@ -949,6 +951,15 @@ class NeMoAutoDiffusionPipeline:
                 **replaced_components,
                 **kwargs,
             )
+            # diffusers replaces only components the pipeline's __init__ requires; one it declares
+            # optional (WanPipeline's transformer) is loaded from model_index.json's folder instead.
+            if transformer_subfolder is not None and pipe.transformer is not replaced_components["transformer"]:
+                raise ValueError(
+                    f"{type(pipe).__name__} did not use the transformer loaded from {transformer_subfolder!r} "
+                    "and loaded the folder model_index.json names instead, because it declares `transformer` "
+                    "optional. transformer_subfolder supports only pipelines that require a transformer, such "
+                    "as LTX2Pipeline."
+                )
 
         logger.info("[INFO] Loaded pipeline type: %s", type(pipe).__name__)
 
