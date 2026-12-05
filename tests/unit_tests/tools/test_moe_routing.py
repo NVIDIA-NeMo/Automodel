@@ -177,12 +177,18 @@ def _record(layer: str, hidden_states: np.ndarray, routed: np.ndarray, logits: n
     )
 
 
-def test_identical_router_inputs_make_routing_fully_predictable() -> None:
+@pytest.mark.parametrize("bias_scale", [0.0, 3.0], ids=["unbiased_gate", "expert_bias"])
+def test_identical_router_inputs_make_routing_fully_predictable(bias_scale: float) -> None:
     rng = np.random.default_rng(0)
     hidden_states = rng.standard_normal((16, DIM)).astype(np.float32)
     weight = rng.standard_normal((NUM_EXPERTS, DIM)).astype(np.float32)
     logits = hidden_states @ weight.T
-    routed = np.argsort(-logits, axis=1)[:, :TOPK]
+    # A gate with an expert bias routes on logits + bias: its routed experts leave the logits'
+    # top-k, and the exact prediction below must still score 1.
+    bias = bias_scale * rng.standard_normal(NUM_EXPERTS).astype(np.float32)
+    routed = np.argsort(-(logits + bias), axis=1)[:, :TOPK]
+    if bias_scale:
+        assert (np.sort(routed, axis=1) != np.sort(np.argsort(-logits, axis=1)[:, :TOPK], axis=1)).any()
     trace = RoutingTrace(
         routing=(
             _record("0", hidden_states, routed, None),

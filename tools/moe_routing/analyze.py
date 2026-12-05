@@ -29,10 +29,10 @@ Usage::
   hot_overlap): how well the router of backbone layer ``L``, applied to the router input of the
   previous backbone MoE layer, predicts the routing of ``L`` on the same tokens. ``cosine``,
   ``pearson`` and ``spearman`` compare predicted and actual router logits per token (Spearman
-  uses ordinal ranks); ``hot_overlap`` is the share of the routed experts of ``L`` that are
-  among the predicted top-k. It needs the traced hidden states of both layers and the router
-  weight of ``L`` (``save_hidden_states`` and ``save_router_weights``); pairs on different
-  pipeline stages are skipped.
+  uses ordinal ranks); ``hot_overlap`` is the share of the top-k experts of the actual logits
+  that are among the top-k of the predicted logits. It needs the traced hidden states of both
+  layers and the router weight of ``L`` (``save_hidden_states`` and ``save_router_weights``);
+  pairs on different pipeline stages are skipped.
 """
 
 from __future__ import annotations
@@ -83,7 +83,8 @@ class Predictability:
         cosine: Mean cosine similarity of predicted and actual router logits.
         pearson: Mean Pearson correlation of predicted and actual router logits.
         spearman: Mean Spearman (ordinal) rank correlation of predicted and actual router logits.
-        hot_overlap: Mean share of the routed experts of ``L`` among the predicted top-k.
+        hot_overlap: Mean share of the top-k experts of the actual router logits among the top-k of
+            the predicted ones.
     """
 
     step: int
@@ -143,11 +144,23 @@ def _top_indicator(indices: np.ndarray, num_experts: int) -> np.ndarray:
     return indicator
 
 
+def _top_overlap(predicted: np.ndarray, actual: np.ndarray, *, topk: int) -> np.ndarray:
+    """Float64 [n] share of the top-``topk`` experts of ``actual`` [n, E] among those of ``predicted`` [n, E]."""
+    num_experts = actual.shape[1]
+    predicted_hot, actual_hot = (
+        _top_indicator(np.argsort(-logits, axis=1)[:, :topk], num_experts) for logits in (predicted, actual)
+    )
+    return (predicted_hot * actual_hot).sum(axis=1) / topk
+
+
 def predictability(trace: RoutingTrace) -> list[Predictability]:
     """Predict each backbone MoE layer's routing from the previous one's router input.
 
     Records of the two layers must come from the same rank and microbatch (same tokens); the
     actual logits are the traced ones, or the layer's router applied to its own traced input.
+    ``hot_overlap`` ranks the actual logits rather than taking the routed experts: a gate with an
+    expert bias or group-limited routing selects experts away from the logits' top-k, which would
+    lower the score of even an exact prediction as the bias grows during training.
     """
     backbone = [label for label in layer_order(trace) if label.isdigit()]
     records: dict[tuple[int, int, int, str], RoutingRecord] = {
@@ -160,7 +173,7 @@ def predictability(trace: RoutingTrace) -> list[Predictability]:
             if router is None:
                 continue
             weight = np.asarray(router.weight, dtype=np.float64)
-            predicted_rows, actual_rows, routed_rows = [], [], []
+            predicted_rows, actual_rows, overlap_rows = [], [], []
             for (record_step, rank, microbatch, label), record in records.items():
                 previous = records.get((step, rank, microbatch, previous_layer))
                 if record_step != step or label != layer or previous is None or previous.hidden_states is None:
@@ -173,19 +186,17 @@ def predictability(trace: RoutingTrace) -> list[Predictability]:
                     continue
                 count = min(len(record.token_mask), len(previous.token_mask))
                 valid = record.token_mask[:count] & previous.token_mask[:count]
-                predicted_rows.append(np.asarray(previous.hidden_states[:count][valid], dtype=np.float64) @ weight.T)
-                actual_rows.append(actual[:count][valid])
-                routed_rows.append(record.top_indices[:count][valid])
+                predicted = np.asarray(previous.hidden_states[:count][valid], dtype=np.float64) @ weight.T
+                actual = actual[:count][valid]
+                predicted_rows.append(predicted)
+                actual_rows.append(actual)
+                overlap_rows.append(_top_overlap(predicted, actual, topk=record.top_indices.shape[1]))
             if not predicted_rows:
                 continue
             predicted = np.concatenate(predicted_rows)
             actual = np.concatenate(actual_rows)
-            routed = np.concatenate(routed_rows)
             if predicted.shape[0] == 0:
                 continue
-            num_experts, topk = predicted.shape[1], routed.shape[1]
-            predicted_hot = np.argsort(-predicted, axis=1)[:, :topk]
-            overlap = (_top_indicator(predicted_hot, num_experts) * _top_indicator(routed, num_experts)).sum(axis=1)
             results.append(
                 Predictability(
                     step=step,
@@ -195,7 +206,7 @@ def predictability(trace: RoutingTrace) -> list[Predictability]:
                     cosine=float(_row_cosine(predicted, actual).mean()),
                     pearson=float(_row_correlation(predicted, actual).mean()),
                     spearman=float(_row_correlation(_ordinal_ranks(predicted), _ordinal_ranks(actual)).mean()),
-                    hot_overlap=float(overlap.mean() / topk),
+                    hot_overlap=float(np.concatenate(overlap_rows).mean()),
                 )
             )
     return results
