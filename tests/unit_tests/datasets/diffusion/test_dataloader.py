@@ -36,6 +36,7 @@ from nemo_automodel.components.config.loader import ConfigNode
 from nemo_automodel.components.datasets.diffusion.collate_fns import (
     TextToVideoDataloaderConfig,
     _build_multiresolution_dataloader_core,
+    build_video_multiresolution_dataloader,
     collate_fn_production,
 )
 from nemo_automodel.components.datasets.diffusion.sampler import (
@@ -1425,3 +1426,50 @@ def test_validation_config_keeps_real_cache_bucket_tails(
         ]
 
     assert seen_indices == Counter(range(num_samples)) + Counter(repeated_indices)
+
+
+# ============================================================================
+# CPU Tests - cache processor check
+# ============================================================================
+
+
+def _write_video_cache(cache_dir: Path, processor: str) -> None:
+    """Write a one-sample video cache whose metadata.json records ``processor``."""
+    path = cache_dir / "sample.meta"
+    torch.save({"video_latents": torch.zeros(1, 1, 1, 2, 2), "text_embeddings": torch.zeros(1, 1, 2)}, path)
+    (cache_dir / "rows.json").write_text(json.dumps([{"cache_file": str(path), "bucket_resolution": [16, 16]}]))
+    (cache_dir / "metadata.json").write_text(json.dumps({"processor": processor, "shards": ["rows.json"]}))
+
+
+def test_video_loader_rejects_cache_from_another_processor(tmp_path: Path) -> None:
+    _write_video_cache(tmp_path, "ltx2")
+
+    with pytest.raises(ValueError, match="--processor 'ltx2', but this config requires --processor 'ltx2.5'"):
+        build_video_multiresolution_dataloader(
+            cache_dir=str(tmp_path), model_type="ltx2", processor="ltx2.5", num_workers=0, pin_memory=False
+        )
+
+
+@pytest.mark.parametrize("processor", ["ltx2.5", None])
+def test_video_loader_accepts_matching_or_unchecked_cache(tmp_path: Path, processor: str | None) -> None:
+    _write_video_cache(tmp_path, "ltx2.5")
+    config = TextToVideoDataloaderConfig(
+        cache_dir=str(tmp_path), model_type="ltx2", processor=processor, num_workers=0, pin_memory=False
+    )
+
+    assert len(config.build(dp_rank=0, dp_world_size=1, batch_size=1).dataloader.dataset) == 1
+
+
+@pytest.mark.parametrize("recipe_name", ["ltx2_5_t2v_flow", "ltx2_5_t2v_flow_lora"])
+def test_ltx2_5_recipes_refuse_an_ltx2_3_cache(tmp_path: Path, recipe_name: str) -> None:
+    # LTX-2.3 and LTX-2.5 caches share model_type and tensor shapes; only the recorded processor differs.
+    import yaml
+
+    recipe = Path(__file__).resolve().parents[4] / "examples/diffusion/finetune" / f"{recipe_name}.yaml"
+    node = yaml.safe_load(recipe.read_text())["data"]["dataloader"]
+    node.update(cache_dir=str(tmp_path), num_workers=0, pin_memory=False)
+    _write_video_cache(tmp_path, "ltx2")
+    cfg = RecipeConfig(ConfigNode({"data": {"dataloader": node}}))
+
+    with pytest.raises(ValueError, match="requires --processor 'ltx2.5'"):
+        cfg.diffusion_dataloader.build(dp_rank=0, dp_world_size=1, batch_size=1)
