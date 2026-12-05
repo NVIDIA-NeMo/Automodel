@@ -105,6 +105,7 @@ from nemo_automodel.components.models.common.packing import (
 )
 from nemo_automodel.components.quantization.fp8 import build_fp8_config
 from nemo_automodel.components.speculative.mtp import compute_mtp_prefix_hits, simulated_accept_length
+from nemo_automodel.components.training.benchmark_summary import BenchmarkSummary
 from nemo_automodel.components.training.domain_mixture import WEIGHTED_AGGREGATE_NAME
 from nemo_automodel.components.training.model_output_utils import get_final_hidden_states
 from nemo_automodel.components.training.rng import ScopedRNG, StatefulRNG
@@ -487,6 +488,8 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
     # Standard next-token training does not enter a recipe-level autocast context.
     _forward_autocast_dtype: torch.dtype | None = None
     domain_mixture = None
+    # Set by setup() for a benchmark run (`benchmark: true` or --benchmark); None is an ordinary run.
+    _benchmark_summary: BenchmarkSummary | None = None
     # Tokens per pack when sequence packing is on; setup() sets it.
     pack_size = None
 
@@ -533,6 +536,10 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         self.dist_env = initialize_distributed(
             backend=self.cfg.get("dist_env", {}).get("backend", "nccl"),
             timeout_minutes=self.cfg.get("dist_env", {}).get("timeout_minutes", 1),
+            # MoK's workspace setup calls dist.barrier(async_op=True).block_current_stream(),
+            # which deadlocks on torch's nccl2 backend (pytorch/pytorch#202500). Remove once
+            # every supported torch build contains the fix, pytorch/pytorch commit d6db56f599.
+            legacy_nccl=self.cfg.get("model.backend.dispatcher", None) == "mok",
         )
         # setups logging and adds the rankfilter to logging
         setup_logging()
@@ -863,6 +870,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                 ),
                 domain_mixture=self.cfg.get("domain_mixture", None),
                 is_training=is_training,
+                local_gpus=torch.cuda.device_count(),
             )
 
         self.dataloader = materialize_loader(dataloader_config)
@@ -976,6 +984,11 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         if self.partial_cuda_graph_manager is not None:
             self._partial_cuda_graph_capture_pending = True
         torch.cuda.empty_cache()
+
+        # `benchmark: true` (or --benchmark) runs this recipe as its performance benchmark, which ends with a
+        # summary of the steps after ci.perf_testing.warmup_steps.
+        if self.cfg.benchmark_summary is not None:
+            self._benchmark_summary = self.cfg.benchmark_summary.build()
 
         # Log step scheduler details
         self._log_step_scheduler_details(self.step_scheduler)
@@ -1158,6 +1171,14 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                     # If QAT delayed fake-quant is configured, enable after threshold
                     self._enable_qat_if_delayed(self.step_scheduler.step)
                     train_log_data = self._run_train_optim_step(batches, self.max_grad_norm)
+                    if self._benchmark_summary is not None:
+                        step_metrics = train_log_data.metrics
+                        self._benchmark_summary.record(
+                            train_log_data.step,
+                            step_metrics["num_tokens_per_step"],
+                            step_metrics["tps"],
+                            step_metrics["mfu"],
+                        )
                     # Capture outside the microbatch loop and only after the
                     # eager optimizer step has completed. This leaves no
                     # pending checkpoint recomputation or GA backward work.
@@ -1209,6 +1230,8 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         self.metric_logger_train.close()
         for v in self.metric_logger_valid.values():
             v.close()
+        if self._benchmark_summary is not None and self.dist_env.is_main:
+            self._benchmark_summary.report(self.dist_env.world_size)
 
         self._finalize_and_close_checkpointer()
 
@@ -1329,8 +1352,8 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
 
                 input_ids = batch.pop("input_ids")
 
-                # Update PP stage shapes for the current batch's seq_len.
-                # This is a no-op when the length hasn't changed.
+                # Update PP stage shapes for the current batch's seq_len (skipped when the length is
+                # unchanged) and prepare model-owned runtimes such as the HybridEP buffer.
                 self.pp.update_seq_len(input_ids.shape[1])
 
                 # Filter out None values and empty dicts from batch to avoid PP chunking errors
@@ -1369,7 +1392,9 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             if self.pp.info.has_last_stage:
                 local_loss = torch.sum(torch.stack(losses))
             else:
-                local_loss = torch.tensor(0.0, device=self.dist_env.device)
+                # Filled on the device: torch.tensor(0.0, device=...) copies a host scalar and synchronizes the
+                # stream, so the host would wait here for the whole backward of the step.
+                local_loss = torch.zeros((), device=self.dist_env.device)
 
             loss_buffer.append(local_loss.clone().detach())
         else:
@@ -2004,6 +2029,9 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         # JSONL training log (always log for detailed local records)
         self.metric_logger_train.log(log_data)
         pack_fill = log_data.metrics.get("pack_fill")
+        # Other tools parse this line: Core Models reads its fields for its performance metrics (automodel-ci
+        # tables.FINETUNE_METRICS and its steady-state summary; its drift check pins the format), and teams time
+        # their own runs from it. Keep the field names, order and formats, or tell those owners before changing them.
         logging.info(
             "step {} | epoch {} | loss {:.4f}{} | grad_norm {:.4f} | lr {:.2e} | mem {:.2f} GiB | tps {:.2f}({:.2f}/gpu) | num_label_tokens {} | num_tokens_per_step {} | mfu {}".format(
                 log_data.step,

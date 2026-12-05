@@ -34,6 +34,8 @@ from nemo_automodel._transformers.registry import _CUSTOM_CONFIG_REGISTRATIONS, 
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.hy_mt2.config import HyMT2Config
 
+pytestmark = pytest.mark.triton_autotune
+
 # Registered classes without a vocabulary head: embedding, decision and policy models.
 _NO_LM_HEAD = {
     "D1OmniModel",
@@ -113,6 +115,7 @@ _CONFIGS: dict[str, Callable[[], PretrainedConfig]] = {
         vision_config=None,
         canvas_length=4,
     ),
+    "Ernie5_5MTPForCausalLM": lambda: _helper("tests.unit_tests.models.ernie5_5.test_mtp_training_local:config")(),
     "Ernie5_5_MoeForCausalLM": lambda: _helper("tests.unit_tests.models.ernie5_5.test_model:_tiny_config")(),
     "Gemma4DrafterForCausalLM": lambda: importlib.import_module(
         "transformers.models.gemma4_assistant.configuration_gemma4_assistant"
@@ -147,9 +150,20 @@ _CONFIGS: dict[str, Callable[[], PretrainedConfig]] = {
 _BUILD_KWARGS: dict[str, Callable[[], dict[str, object]]] = {
     # ERNIE 5.5 implements the torch kernels only, and its default backend runs the DSA layers on cuDNN
     # kernels that need BF16 and the released dimensions.
+    "Ernie5_5MTPForCausalLM": lambda: {
+        "backend": BackendConfig(attn="eager", linear="torch", experts="torch", dispatcher="torch", rope_fusion=False)
+    },
     "Ernie5_5_MoeForCausalLM": lambda: {
         "backend": BackendConfig(attn="eager", linear="torch", experts="torch", dispatcher="torch", rope_fusion=False)
     },
+    # Ergo's experts run on the grouped GEMM kernels only; the default backend selects the per-expert loop.
+    "ErgoForCausalLM": lambda: {
+        "backend": BackendConfig(attn="sdpa", linear="torch", experts="torch_mm", dispatcher="torch", rope_fusion=False)
+    },
+    # TE linear initialization can allocate CUDA storage even inside torch.device("meta").
+    # These constructor-only checks must keep the released model sizes on meta.
+    "MiMoV2ForCausalLM": lambda: {"backend": BackendConfig(linear="torch")},
+    "MuseSpark1xOmniForCausalLM": lambda: {"backend": BackendConfig(linear="torch")},
     # The HF state-dict adapter expects the released checkpoint's single PLE layer.
     "Qwen3_8_FlashNextForConditionalGeneration": lambda: {"backend": BackendConfig(enable_hf_state_dict_adapter=False)},
 }

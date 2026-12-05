@@ -14,7 +14,7 @@
 
 """Native FP32/BF16 Inkling2 text reference with explicit accumulation precision."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from typing import Literal, cast
@@ -40,8 +40,8 @@ from nemo_automodel.components.models.common.tie_word_embeddings import (
     TieSupport,
     reject_unsupported_tie_word_embeddings,
 )
+from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
-from nemo_automodel.components.moe.layers import Gate
 from nemo_automodel.shared.utils import dtype_from_str
 
 from .attention import AttentionSources, Inkling2Attention
@@ -52,6 +52,7 @@ from .layers import (
     Inkling2MoE,
     MessageController,
     MessageQueries,
+    MoEOverrideValue,
     ResidualQuery,
     ResidualState,
     ShortConvolution,
@@ -77,6 +78,7 @@ class Inkling2DecoderLayer(nn.Module):
         backend: BackendConfig,
         *,
         dtype: torch.dtype,
+        moe_config: MoEConfig | None = None,
     ) -> None:
         super().__init__()
         self.is_local = layer_idx in config.local_layer_ids
@@ -109,7 +111,7 @@ class Inkling2DecoderLayer(nn.Module):
         self.attn = Inkling2Attention(
             config, layer_idx, dtype=dtype, backend=cast(Literal["eager", "flex", "triton"], backend.attn)
         )
-        self.mlp = Inkling2MoE(config, backend, dtype=dtype)
+        self.mlp = Inkling2MoE(config, backend, dtype=dtype, moe_config=moe_config)
         self.reuse_attention_on_recompute = config.reuse_attention_on_recompute and backend.attn == "triton"
         self.attn_sconv = ShortConvolution(config.hidden_size, config.sconv_kernel_size, dtype=dtype)
         self.mlp_sconv = ShortConvolution(config.hidden_size, config.sconv_kernel_size, dtype=dtype)
@@ -202,11 +204,7 @@ class Inkling2DecoderLayer(nn.Module):
                 assert self.controllers is not None
                 mlp_stream = self.controllers["mlp"](mlp_stream, messages[3])
             mlp_input = normalize(mlp_stream, mlp_norm)
-        gate = self.mlp.gate
-        if isinstance(gate, Gate) and gate.router_replay is not None:
-            # An argument, not loop state: the activation-checkpoint recompute repeats this call.
-            gate.router_replay.visit = visit
-        expert_output = self.mlp(mlp_input, padding_mask=~valid)
+        expert_output = self.mlp(mlp_input, padding_mask=~valid, visit=visit)
         with outside_dispatch_modes():
             mlp = self.mlp_sconv(expert_output, valid, positions=positions)
         return ResidualState(blocks, close_block(partial, mlp))
@@ -263,6 +261,8 @@ class Inkling2ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         config: Inkling2TextConfig | Inkling2Config,
         *,
         backend: BackendConfig | None = None,
+        moe_config: MoEConfig | None = None,
+        moe_overrides: Mapping[str, MoEOverrideValue] | None = None,
         revision: str | None = None,
         logits_dtype: torch.dtype = torch.float32,
     ) -> None:
@@ -273,11 +273,16 @@ class Inkling2ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
                 shared factory passes as is; its text configuration is used, the checkpoint
                 path carries over so the loader finds the weights, and no vision tower is built.
             backend: Kernel selection; None selects the eager Torch reference.
+            moe_config: Optional explicit MoE configuration; mutually exclusive with ``moe_overrides``.
+            moe_overrides: Optional field overrides merged into Inkling2's default ``MoEConfig``
+                (for example ``{"enable_routing_replay": True}``).
             revision: Resolved Hub revision of the checkpoint, for the sidecar read.
             logits_dtype: Dtype of the returned logits, FP32 by default; the projection, softcap and
                 padded-vocabulary mask run in FP32 before the cast.
         """
         super().__init__()
+        if moe_config is not None and moe_overrides is not None:
+            raise ValueError("Cannot pass both moe_config and moe_overrides; use one or the other.")
         reject_unsupported_tie_word_embeddings(type(self), config)
         if isinstance(config, Inkling2Config):
             resolve_quantization_config(config, revision=revision)
@@ -323,13 +328,17 @@ class Inkling2ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         self.embed_norm: nn.Module | None = initialize_rms_norm_module(
             "torch", config.hidden_size, eps=config.rms_norm_eps, dtype=dtype
         )
+        self.moe_config = (
+            moe_config
+            if moe_config is not None
+            else Inkling2MoE.default_moe_config(config, dtype=dtype, moe_overrides=moe_overrides)
+        )
         self.layers = nn.ModuleDict(
             {
-                str(i): Inkling2DecoderLayer(config, i, self.backend, dtype=dtype)
+                str(i): Inkling2DecoderLayer(config, i, self.backend, dtype=dtype, moe_config=self.moe_config)
                 for i in range(config.num_hidden_layers)
             }
         )
-        self.moe_config = cast(Inkling2DecoderLayer, self.layers["0"]).mlp.moe_config
         core_layers = len(config.loop_core_layers)
         self.message_queries: MessageQueries | None = (
             MessageQueries(config.hidden_size, core_layers) if core_layers else None
@@ -356,13 +365,18 @@ class Inkling2ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
 
     @classmethod
     def from_config(
-        cls, config: Inkling2TextConfig | Inkling2Config, *, backend: BackendConfig | None = None
+        cls,
+        config: Inkling2TextConfig | Inkling2Config,
+        *,
+        backend: BackendConfig | None = None,
+        moe_config: MoEConfig | None = None,
+        moe_overrides: Mapping[str, MoEOverrideValue] | None = None,
     ) -> "Inkling2ForCausalLM":
         """Construct the text model, from a text or a released image/text configuration.
 
         The constructor accepts both forms; this classmethod keeps the explicit entry point.
         """
-        return cls(config, backend=backend)
+        return cls(config, backend=backend, moe_config=moe_config, moe_overrides=moe_overrides)
 
     @torch.no_grad()
     def initialize_weights(self, buffer_device: torch.device | None = None) -> None:
