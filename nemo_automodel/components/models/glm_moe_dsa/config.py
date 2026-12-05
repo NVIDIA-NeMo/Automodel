@@ -40,8 +40,8 @@ class GlmMoeDsaConfig(PretrainedConfig):
     model_type = "glm_moe_dsa"
     keys_to_ignore_at_inference = ["past_key_values"]
     attribute_map = {"num_local_experts": "n_routed_experts"}
-    # Sparse MLA with a causal-capped top-k, a forward-only indexer on "full" layers only, and no MTP
-    # module: the generic MLA+MoE formula overcounts all three.
+    # Sparse MLA with a causal-capped top-k and a forward-only indexer on "full" layers only: the
+    # generic MLA+MoE formula overcounts both.
     flops_formula = staticmethod(model_flops)
 
     def __init__(

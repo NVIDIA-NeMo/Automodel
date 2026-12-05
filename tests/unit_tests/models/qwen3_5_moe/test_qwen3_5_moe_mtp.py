@@ -24,8 +24,10 @@ pytest.importorskip("transformers.models.qwen3_5_moe")
 
 from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeConfig, Qwen3_5MoeTextConfig
 
+from nemo_automodel._transformers.mfu import AutoMFU
 from nemo_automodel.components.models.common import BackendConfig
-from nemo_automodel.components.models.qwen3_5_moe.model import Qwen3_5MoeForConditionalGeneration
+from nemo_automodel.components.models.qwen3_5_moe.model import Qwen3_5MoeForCausalLM, Qwen3_5MoeForConditionalGeneration
+from nemo_automodel.components.utils.flops_utils import qwen3_5_flops
 from tests.unit_tests.models.passthrough_layers import passthrough_layers
 
 
@@ -230,3 +232,22 @@ class TestQwen3_5MoeMTP:
         )
 
         assert [output.dtype for output in outputs] == [logits_dtype or torch.bfloat16]
+
+
+class TestQwen3_5MoeMTPFlops:
+    """FLOPs count the MTP depth the model built, not the depth the checkpoint declares."""
+
+    def test_vlm_built_without_mtp_reports_no_mtp_flops(self):
+        model = Qwen3_5MoeForConditionalGeneration(
+            _tiny_vl_config(mtp_num_hidden_layers=1), backend=_backend(), num_nextn_predict_layers=0
+        )
+
+        expected = qwen3_5_flops(_tiny_vl_config(mtp_num_hidden_layers=0), gbs=2, seq_len=8)
+        assert AutoMFU.from_config(model).get_flops((2, 8)) == expected
+
+    def test_text_model_config_carries_the_built_mtp_depth(self):
+        text_config = _tiny_vl_config(mtp_num_hidden_layers=1).text_config
+        model = Qwen3_5MoeForCausalLM(text_config, backend=_backend(), num_nextn_predict_layers=0)
+
+        expected = qwen3_5_flops(_tiny_vl_config(mtp_num_hidden_layers=0).text_config, gbs=2, seq_len=8)
+        assert qwen3_5_flops(model.config, gbs=2, seq_len=8) == expected
