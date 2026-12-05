@@ -1,6 +1,6 @@
 ---
 title: "Inkling-2-Mini"
-description: "Fine-tune Inkling-2-Mini with NeMo AutoModel: MedPix full SFT, MedPix LoRA, and 128K packed Tulu 3 SFT with context parallelism on one node with 4 GB200 GPUs."
+description: "Fine-tune Inkling-2-Mini with NeMo AutoModel: MedPix full SFT, MedPix LoRA, and 128K packed Tulu 3 SFT with context parallelism on 1 node with 4 GB200 GPUs."
 slug: model-coverage/vision-language-models/thinkingmachines/Inkling-2-Mini
 ---
 
@@ -10,7 +10,7 @@ parameters. It accepts text and image inputs, generates text, and supports a con
 a looped Inkling 2 model: 12 of its 24 decoder layers run three times for every token, and the
 active-parameter count includes every pass.
 NeMo AutoModel provides two image-text recipes (`Inkling2ForConditionalGeneration`) and a text recipe
-(`Inkling2ForCausalLM`) for the released checkpoint. Each recipe runs on one node with 4 GPUs.
+(`Inkling2ForCausalLM`) for the released checkpoint. Each recipe runs on 1 node with 4 GPUs.
 
 <Note>
 The training loader dequantizes the NVFP4 and MXFP8 expert weights into floating-point storage, and the
@@ -42,12 +42,12 @@ automodel examples/vlm_finetune/inkling2/inkling2_mini_medpix_lora_ep4.yaml --np
 | Setting | MedPix SFT | MedPix LoRA | Tulu 3 128K SFT |
 | --- | --- | --- | --- |
 | Model | `Inkling2ForConditionalGeneration` | `Inkling2ForConditionalGeneration` | `Inkling2ForCausalLM`, text only |
-| GPUs | 4 GB200, one node | 4 GB200, one node | 4 GB200, one node |
-| Parallelism | EP4, TP1; FSDP2 | EP4, TP1; FSDP2 | EP4, CP4, TP1; FSDP2 |
+| GPUs | 4 GB200, 1 node | 4 GB200, 1 node | 4 GB200, 1 node |
+| Parallelism | EP4, TP1, FSDP2 | EP4, TP1, FSDP2 | EP4, CP4, TP1, FSDP2 |
 | Sequence | Nonpacked, up to 4,097 tokens | Nonpacked, up to 4,097 tokens | Packed THD, 131,072 tokens |
 | Batch | Global 16, local 4 | Global 16, local 4 | Global 1, local 1 |
 | Trained weights | Language model | LoRA rank 8, alpha 32, on attention projections and routed experts | Language model |
-| Weights and optimizer | BF16 weights; FusedAdam with FP32 master weights and BF16 moments | BF16 weights; FusedAdam with FP32 master weights and BF16 moments | BF16 weights; FusedAdam with FP32 master weights and BF16 moments |
+| Weights and optimizer | BF16 weights, FusedAdam with FP32 master weights and BF16 moments | BF16 weights, FusedAdam with FP32 master weights and BF16 moments | BF16 weights, FusedAdam with FP32 master weights and BF16 moments |
 | Learning rate | 5e-6, constant | 1e-4, constant | 5e-6, constant |
 | Steps | 100 | 100 | 100 |
 
@@ -62,7 +62,7 @@ The text recipe builds `Inkling2ForCausalLM` from the image-text checkpoint thro
 
 W&B is opt-in: set `wandb.enable: true` and configure your entity and project when launching.
 
-The following table shows measurements of the three recipes over 100 steps on one node with 4
+The following table shows measurements of the three recipes over 100 steps on 1 node with 4
 GB200 GPUs:
 
 | Recipe | First Loss | Mean Loss of the Last 10 Steps | Time per Step | Peak Memory per GPU |
@@ -71,7 +71,7 @@ GB200 GPUs:
 | MedPix LoRA | 1.93 | 1.43 | 4.5 s | 44 GiB |
 | Tulu 3 128K SFT | 0.67 | 0.62 | 18.9 s | 116 GiB |
 
-The checkpoint loads in under one minute. The first step takes 11 to 14 minutes while FlexAttention
+The checkpoint loads in under 1 minute. The first step takes 11 to 14 minutes while FlexAttention
 compiles.
 
 ## Packed Sequences and Context Parallelism
@@ -129,6 +129,11 @@ frozen by adding `- glob: "*.mlp.experts"` under `freeze_config.freeze_modules`.
 [Inkling-2-Small](/model-coverage/vision-language-models/thinkingmachines/Inkling-2-Small#export-for-serving)
 for details.
 
+To serve a LoRA adapter on the released Mini checkpoint instead, train the attention projections only.
+The run saves that adapter under the released projection names, so a runtime such as vLLM loads the
+step's `model` directory as written. Refer to
+[Serve a LoRA Adapter](/model-coverage/vision-language-models/thinkingmachines/Inkling-2-Small#serve-a-lora-adapter).
+
 ## Model Reference
 
 ### Model Architecture
@@ -137,20 +142,20 @@ for details.
 | --- | --- |
 | Checkpoint | [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) |
 | Architecture | `Inkling2LoopForConditionalGeneration` (`model_type: inkling2_loop`), loaded as `Inkling2ForConditionalGeneration`: a vision-language model with a routed Mixture-of-Experts decoder whose middle layers run three times |
-| Parameters | 26B total; 5B active per token, counting every pass through the looped layers |
+| Parameters | 26B total, 5B active per token, counting every pass through the looped layers |
 | Inputs | Text and images |
 | Context length | Up to 1M tokens |
-| Language backbone | 24 layers, hidden size 2,304; 48 layer visits per token |
-| Loop | Layers 6-17 run three times; layers 0-5 and 18-23 run once |
+| Language backbone | 24 layers, hidden size 2,304, and 48 layer visits per token |
+| Loop | Layers 6-17 run three times. Layers 0-5 and 18-23 run once |
 | Attention | 24 query heads, 8 KV heads, head dimension 128 |
 | Attention pattern | Five local layers followed by one full layer, repeated four times |
 | Local attention window | 1,024 tokens, causal |
 | Experts | 128 routed experts per layer, top-8 sigmoid routing, intermediate size 1,152 |
 | Routing scale | 8 |
-| Vocabulary | 201,024 embedding rows; 200,058 usable token IDs |
-| Output logits | Soft cap of 30; padded vocabulary rows excluded |
+| Vocabulary | 201,024 embedding rows, 200,058 usable token IDs |
+| Output logits | Soft cap of 30, padded vocabulary rows excluded |
 | Vision tower | 23 layers, hidden size 1,024, 16 attention heads |
-| Vision projection | Native 20-by-20 patches; neighboring 2-by-2 features merged before projection |
+| Vision projection | Native 20-by-20 patches, neighboring 2-by-2 features merged before projection |
 | Expert weights | NVFP4 in layers 0-19, MXFP8 in layers 20-23 |
 
 ### Looped Layers
