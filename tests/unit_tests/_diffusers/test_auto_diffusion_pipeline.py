@@ -43,7 +43,7 @@ def _no_hf_cache_resolution():
     (e.g. ``"dummy"``), so leaving this unmocked makes the helper hit the Hub.
     Pass the id through unchanged instead.
     """
-    with patch(f"{MODULE_PATH}.resolve_diffusion_model_dir", side_effect=lambda model_id: model_id):
+    with patch(f"{MODULE_PATH}.resolve_diffusion_model_dir", side_effect=lambda model_id, **_: model_id):
         yield
 
 
@@ -1382,7 +1382,11 @@ def test_modular_inference_loads_components_and_preserves_vae_precision(tmp_path
             str(tmp_path), device=torch.device("cpu"), torch_dtype=torch.bfloat16
         )
     assert pipe is modular
-    modular.load_components.assert_called_once_with(dtype={"default": torch.bfloat16, "vae": torch.float32})
+    modular.load_components.assert_called_once()
+    assert modular.load_components.call_args.kwargs in (
+        {"dtype": {"default": torch.bfloat16, "vae": torch.float32}},
+        {"torch_dtype": {"default": torch.bfloat16, "vae": torch.float32}},
+    )
     assert vae.weight.dtype == torch.float32
     assert torch.equal(vae.weight, original_vae)
     assert transformer.weight.dtype == torch.bfloat16

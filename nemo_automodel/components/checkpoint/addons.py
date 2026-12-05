@@ -40,7 +40,6 @@ from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
 from nemo_automodel.shared.peft_config import PeftConfig as _AutomodelPeftConfig
 
 if TYPE_CHECKING:
-    from peft import PeftConfig
     from torch.distributed import ProcessGroup
     from transformers import PreTrainedTokenizerBase, ProcessorMixin
 
@@ -112,13 +111,71 @@ def _save_generated_hf_assets(
 
 
 class CheckpointAddon(Protocol):
-    """
-    Optional hooks that run around backend IO (used for PEFT and consolidated HF metadata).
+    """Optional hooks that run around backend IO (used for PEFT and consolidated HF metadata).
+
+    ``Checkpointer.save_model`` calls every registered addon with the same keyword arguments, so each hook accepts
+    the full set and ignores the values it does not use. Every rank calls both hooks; implementations write files on
+    rank 0 of ``process_group`` and then synchronize that group.
     """
 
-    def pre_save(self, **kwargs) -> None: ...
+    def pre_save(
+        self,
+        *,
+        model_state: ModelState,
+        model_path: str,
+        consolidated_path: str | None,
+        hf_metadata_dir: str | None,
+        tokenizer: "PreTrainedTokenizerBase | ProcessorMixin | None",
+        peft_config: _AutomodelPeftConfig | None,
+        exported_tensor_names: Collection[str],
+        fqn_to_file_index_mapping: dict[str, int] | None,
+        fqn_to_dtype_mapping: dict[str, str] | None,
+        original_model_path: str | None,
+        v4_compatible: bool,
+        legacy_paramwrapper_layout: bool,
+        process_group: "ProcessGroup | None",
+    ) -> None:
+        """Write addon metadata before the model weights are saved.
 
-    def post_save(self, **kwargs) -> None: ...
+        Args:
+            model_state: Wrapper holding the local model parts being saved.
+            model_path: Directory that receives the sharded model or PEFT adapter weights.
+            consolidated_path: Directory for consolidated Hugging Face safetensors, or ``None`` when this save does
+                not consolidate.
+            hf_metadata_dir: Directory for Hugging Face metadata, or ``None`` when the checkpoint config does not
+                write it.
+            tokenizer: Optional tokenizer or processor saved beside the metadata.
+            peft_config: Adapter settings, or ``None`` for a full-model save.
+            exported_tensor_names: Keys of the state dict this save writes, after Hugging Face conversion.
+            fqn_to_file_index_mapping: Hugging Face tensor names mapped to their consolidated shard index, or
+                ``None`` when no consolidated index is built.
+            fqn_to_dtype_mapping: Hugging Face tensor names mapped to their original safetensors dtype names, or
+                ``None`` when the source dtypes are not preserved.
+            original_model_path: Local snapshot of the source checkpoint, or ``None`` when it is unknown.
+            v4_compatible: Whether to also keep the Transformers v4 config layout.
+            legacy_paramwrapper_layout: Whether fused expert LoRA uses the pre-0.19.1 PEFT ParamWrapper layout.
+            process_group: Group whose rank 0 writes files and which the hook synchronizes; ``None`` means the
+                default group.
+        """
+        ...
+
+    def post_save(
+        self,
+        *,
+        consolidated_path: str | None,
+        hf_metadata_path: str | None,
+        process_group: "ProcessGroup | None",
+    ) -> None:
+        """Finish addon output after the weight save has been started.
+
+        Args:
+            consolidated_path: Directory for consolidated Hugging Face safetensors, or ``None`` when this save does
+                not consolidate.
+            hf_metadata_path: Directory written by ``pre_save``, or ``None`` when no metadata directory exists.
+            process_group: Group whose rank 0 writes files and which the hook synchronizes; ``None`` means the
+                default group.
+        """
+        ...
 
 
 class _ConsolidatedHFMetadataExporter(Protocol):
@@ -151,26 +208,48 @@ class ConsolidatedHFAddon:
     the artifacts, then synchronizes ranks.
     """
 
-    def pre_save(self, **kwargs) -> None:
+    def pre_save(
+        self,
+        *,
+        model_state: ModelState,
+        hf_metadata_dir: str | None,
+        fqn_to_file_index_mapping: dict[str, int] | None,
+        original_model_path: str | None,
+        tokenizer: "PreTrainedTokenizerBase | ProcessorMixin | None" = None,
+        fqn_to_dtype_mapping: dict[str, str] | None = None,
+        v4_compatible: bool = False,
+        process_group: "ProcessGroup | None" = None,
+        model_path: str | None = None,
+        consolidated_path: str | None = None,
+        peft_config: _AutomodelPeftConfig | None = None,
+        legacy_paramwrapper_layout: bool = False,
+        exported_tensor_names: Collection[str] = (),
+    ) -> None:
         """
         Pre-save hook to emit consolidated HF artifacts.
 
-        Expected kwargs:
-            model_state (ModelState): Wrapper holding the model parts.
-            hf_metadata_dir (str): Target directory for HF metadata artifacts.
-            tokenizer (PreTrainedTokenizerBase | None): Optional tokenizer to save.
-            fqn_to_dtype_mapping (dict[str, str] | None): Original HF safetensors dtype map.
-            original_model_path (str | None): Authoritative source checkpoint snapshot.
-            v4_compatible (bool): Preserve the source config beside the generated v5 config when available.
+        Args:
+            model_state: Wrapper holding the model parts.
+            hf_metadata_dir: Target directory for HF metadata artifacts. Required; ``None`` raises ``ValueError``.
+            fqn_to_file_index_mapping: HF tensor names mapped to consolidated shard indices, written as the
+                internal index file (``null`` when ``None``).
+            original_model_path: Authoritative source checkpoint snapshot.
+            tokenizer: Optional tokenizer or processor to save.
+            fqn_to_dtype_mapping: Original HF safetensors dtype map; written only when non-empty.
+            v4_compatible: Preserve the source config beside the generated v5 config when available.
+            process_group: Group whose rank 0 writes the files and which is synchronized afterwards.
+            model_path: Accepted for the shared ``CheckpointAddon`` contract; unused.
+            consolidated_path: Accepted for the shared ``CheckpointAddon`` contract; unused.
+            peft_config: Accepted for the shared ``CheckpointAddon`` contract; unused.
+            legacy_paramwrapper_layout: Accepted for the shared ``CheckpointAddon`` contract; unused.
+            exported_tensor_names: Accepted for the shared ``CheckpointAddon`` contract; unused.
+
+        Raises:
+            ValueError: If ``hf_metadata_dir`` is ``None``.
         """
-        model_state = kwargs["model_state"]
-        hf_metadata_dir = kwargs["hf_metadata_dir"]
-        fqn_to_file_index_mapping = kwargs["fqn_to_file_index_mapping"]
-        fqn_to_dtype_mapping = kwargs.get("fqn_to_dtype_mapping", None)
-        tokenizer = kwargs.get("tokenizer", None)
+        if hf_metadata_dir is None:
+            raise ValueError("ConsolidatedHFAddon.pre_save requires hf_metadata_dir")
         model_part = model_state.model[0]  # ModelState already converts to list if needed
-        original_model_path = kwargs["original_model_path"]
-        process_group = kwargs.get("process_group")
 
         export_model = unwrap_ddp_model(model_part)
         get_metadata_exporter = getattr(export_model, "_get_consolidated_hf_metadata_exporter", None)
@@ -195,7 +274,7 @@ class ConsolidatedHFAddon:
                     hf_metadata_dir=hf_metadata_dir,
                     tokenizer=tokenizer,
                     original_model_path=original_model_path,
-                    v4_compatible=kwargs.get("v4_compatible", False),
+                    v4_compatible=v4_compatible,
                 )
             else:
                 _save_generated_hf_assets(
@@ -203,7 +282,7 @@ class ConsolidatedHFAddon:
                     original_model_path,
                     hf_metadata_dir,
                     tokenizer,
-                    v4_compatible=kwargs.get("v4_compatible", False),
+                    v4_compatible=v4_compatible,
                 )
 
             # save the fqn_to_file_index_mapping file
@@ -214,7 +293,13 @@ class ConsolidatedHFAddon:
                     json.dump(fqn_to_dtype_mapping, f, indent=2, sort_keys=True)
         _group_barrier(process_group)
 
-    def post_save(self, **kwargs) -> None:
+    def post_save(
+        self,
+        *,
+        consolidated_path: str | None,
+        hf_metadata_path: str | None,
+        process_group: "ProcessGroup | None" = None,
+    ) -> None:
         """
         Copy the saved HF metadata to the consolidated directory.
 
@@ -222,16 +307,20 @@ class ConsolidatedHFAddon:
         available for offline consolidation and re-export, otherwise any changes
         made to the config during training will be lost.
 
-        Expected kwargs:
-            consolidated_path (str): Target directory for consolidated artifacts.
-            hf_metadata_dir (str): Target directory for HF metadata artifacts.
+        Args:
+            consolidated_path: Target directory for consolidated artifacts. When empty or ``None``, only sharded HF
+                safetensors are saved and this hook does nothing.
+            hf_metadata_path: Directory written by ``pre_save``. Required when ``consolidated_path`` is set.
+            process_group: Group whose rank 0 copies the files and which is synchronized afterwards.
+
+        Raises:
+            ValueError: If ``consolidated_path`` is set and ``hf_metadata_path`` is ``None``.
         """
-        consolidated_path = kwargs["consolidated_path"]
-        hf_metadata_path = kwargs["hf_metadata_path"]
-        process_group = kwargs.get("process_group")
         if not consolidated_path:
             # in this case we are just saving the sharded HF safetensors
             return
+        if hf_metadata_path is None:
+            raise ValueError("ConsolidatedHFAddon.post_save requires hf_metadata_path when consolidating")
 
         if _is_group_rank_0(process_group):
             # Copy each public metadata item into consolidated_path while keeping
@@ -256,37 +345,55 @@ class PeftAddon:
     the tokenizer (if provided), and synchronizes all ranks afterward.
     """
 
-    def pre_save(self, **kwargs) -> None:
+    def pre_save(
+        self,
+        *,
+        model_path: str,
+        model_state: ModelState,
+        peft_config: _AutomodelPeftConfig | None,
+        original_model_path: str | None,
+        tokenizer: "PreTrainedTokenizerBase | ProcessorMixin | None" = None,
+        v4_compatible: bool = False,
+        legacy_paramwrapper_layout: bool = False,
+        process_group: "ProcessGroup | None" = None,
+        consolidated_path: str | None = None,
+        hf_metadata_dir: str | None = None,
+        fqn_to_file_index_mapping: dict[str, int] | None = None,
+        fqn_to_dtype_mapping: dict[str, str] | None = None,
+        exported_tensor_names: Collection[str] = (),
+    ) -> None:
         """
         Pre-save hook to emit PEFT artifacts.
 
-        Expected kwargs:
-            model_path (str): Directory in which to save PEFT files.
-            tokenizer (PreTrainedTokenizerBase | None): Optional tokenizer to save.
-            model_state (ModelState): Wrapper holding the model parts.
-            peft_config (PeftConfig): PEFT configuration for serialization.
-            exported_tensor_names (Collection[str]): Keys of the adapter state dict this
-                save writes, after Hugging Face conversion. Empty on ranks that do not hold
-                the materialized adapter.
+        Args:
+            model_path: Directory in which to save PEFT files.
+            model_state: Wrapper holding the model parts.
+            peft_config: Automodel adapter settings to serialize. Required; ``None`` raises ``ValueError``.
+            original_model_path: Source checkpoint snapshot used to copy custom model code.
+            tokenizer: Optional tokenizer or processor to save.
+            v4_compatible: Write target modules in the legacy Transformers v4 per-expert layout.
+            legacy_paramwrapper_layout: Stamp the pre-0.19.1 PEFT ParamWrapper layout for fused expert LoRA.
+            process_group: Group whose rank 0 writes the files and which is synchronized afterwards.
+            consolidated_path: Accepted for the shared ``CheckpointAddon`` contract; unused.
+            hf_metadata_dir: Accepted for the shared ``CheckpointAddon`` contract; unused.
+            fqn_to_file_index_mapping: Accepted for the shared ``CheckpointAddon`` contract; unused.
+            fqn_to_dtype_mapping: Accepted for the shared ``CheckpointAddon`` contract; unused.
+            exported_tensor_names: Keys of the adapter state dict this save writes, after Hugging Face
+                conversion. Empty on ranks that do not hold the materialized adapter.
+
+        Raises:
+            ValueError: If ``peft_config`` is ``None``.
         """
-        model_path = kwargs["model_path"]
-        tokenizer = kwargs.get("tokenizer", None)
-        model_state = kwargs["model_state"]
-        peft_config = kwargs["peft_config"]
-        original_model_path = kwargs["original_model_path"]
-        v4_compatible = kwargs.get("v4_compatible", False)
-        process_group = kwargs.get("process_group")
+        if peft_config is None:
+            raise ValueError("PeftAddon.pre_save requires peft_config")
         hf_peft_config = _get_hf_peft_config(peft_config, model_state, v4_compatible=v4_compatible)
         modules_to_save = hf_peft_config.get("modules_to_save")
-        exported_tensor_names = kwargs.get("exported_tensor_names", ())
         if modules_to_save and exported_tensor_names:
             # LoRA-only exports are unchanged; check the modules this save stores in full.
             _check_modules_to_save_cover_exported_tensors(modules_to_save, exported_tensor_names)
         automodel_peft_metadata = _get_automodel_peft_metadata(peft_config)
         adapter = getattr(unwrap_ddp_model(model_state.model[0]), "state_dict_adapter", None)
-        layout_stamp = _get_paramwrapper_layout_stamp(
-            adapter, v4_compatible, kwargs.get("legacy_paramwrapper_layout", False)
-        )
+        layout_stamp = _get_paramwrapper_layout_stamp(adapter, v4_compatible, legacy_paramwrapper_layout)
         if layout_stamp is not None:
             automodel_peft_metadata[_PARAMWRAPPER_LAYOUT_METADATA_KEY] = layout_stamp
         if _is_group_rank_0(process_group):
@@ -304,11 +411,25 @@ class PeftAddon:
                 json.dump(automodel_peft_metadata, f, indent=2, sort_keys=True)
         _group_barrier(process_group)
 
-    def post_save(self, **kwargs) -> None:
-        pass
+    def post_save(
+        self,
+        *,
+        consolidated_path: str | None = None,
+        hf_metadata_path: str | None = None,
+        process_group: "ProcessGroup | None" = None,
+    ) -> None:
+        """No-op: PEFT artifacts are complete after ``pre_save``.
+
+        Args:
+            consolidated_path: Accepted for the shared ``CheckpointAddon`` contract; unused.
+            hf_metadata_path: Accepted for the shared ``CheckpointAddon`` contract; unused.
+            process_group: Accepted for the shared ``CheckpointAddon`` contract; unused.
+        """
 
 
-def _get_hf_peft_config(peft_config: "PeftConfig", model_state: ModelState, v4_compatible: bool = False) -> dict:
+def _get_hf_peft_config(
+    peft_config: _AutomodelPeftConfig, model_state: ModelState, v4_compatible: bool = False
+) -> dict:
     """
     Get the minimal PEFT config in the format expected by Hugging Face.
 
@@ -664,11 +785,15 @@ def _extract_target_modules(
     # adapter_config.json's target_modules must get the same treatment or PEFT
     # can't resolve them against the real model.
     # The base method defaults to the identity; legacy adapters that don't
-    # subclass StateDictAdapter (e.g. kimivl) skip it, as before.
+    # subclass StateDictAdapter (e.g. kimivl) skip it, as before. One native
+    # module maps to several when to_hf saves a fused projection's adapter as
+    # the projections it fuses.
     adapter = getattr(model_parts[0], "state_dict_adapter", None)
     if isinstance(adapter, StateDictAdapter):
         final_target_modules = {
-            adapter.map_peft_target_module_to_hf(name, v4_compatible=v4_compatible) for name in final_target_modules
+            mapped
+            for name in final_target_modules
+            for mapped in adapter.map_peft_target_modules_to_hf(name, v4_compatible=v4_compatible)
         }
 
     # Under pipeline parallelism each rank only holds the local stage's layers,

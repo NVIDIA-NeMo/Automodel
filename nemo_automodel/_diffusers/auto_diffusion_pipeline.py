@@ -44,6 +44,7 @@ import json
 import logging
 import os
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Iterable
 
 import torch
@@ -202,6 +203,70 @@ def _load_modular_transformer(
         **kwargs,
     )
     return NeMoAutoDiffusionPipeline(transformer=transformer)
+
+
+_HUB_SNAPSHOT_KWARGS = ("revision", "cache_dir", "local_files_only", "token", "force_download")
+
+
+def _load_modular_pipeline(
+    model_dir: str,
+    torch_dtype: torch.dtype | str | None,
+    *,
+    cache_dir: str | Path | None = None,
+    local_files_only: bool | None = None,
+    token: str | bool | None = None,
+    force_download: bool | None = None,
+    **kwargs: Any,
+) -> "ModularPipeline":
+    """Load a modular pipeline, pinning unpinned local components to ``model_dir`` on diffusers<0.41.
+
+    diffusers<0.41 keeps the Hub repo ID with ``revision=None`` on component specs, so
+    ``load_components()`` resolves the default branch instead of the local snapshot or copy.
+    External and pinned components inherit Hub access options, never the parent repo's revision.
+    """
+    import diffusers
+    from diffusers import ModularPipeline
+    from packaging.version import Version
+
+    hub_access = {
+        key: value
+        for key, value in (
+            ("cache_dir", cache_dir),
+            ("local_files_only", local_files_only),
+            ("token", token),
+            ("force_download", force_download),
+        )
+        if value is not None
+    }
+    kwargs.update(hub_access)
+    pipe = ModularPipeline.from_pretrained(model_dir, **kwargs)
+
+    # diffusers 0.40 added `dtype` and deprecated `torch_dtype` (removed in 1.0);
+    # diffusers 0.41 added local-component resolution in `ModularPipeline.__init__`.
+    # Remove both branches once pyproject.toml requires diffusers>=0.41.
+    diffusers_version = Version(diffusers.__version__)
+    local_paths: dict[str, str] = {}
+    if diffusers_version < Version("0.41.0"):
+        model_path = Path(model_dir)
+        for name in pipe.pretrained_component_names:
+            spec = pipe.get_component_spec(name)
+            if (
+                spec.revision is None
+                and spec.pretrained_model_name_or_path
+                and spec.subfolder
+                and (model_path / spec.subfolder).is_dir()
+            ):
+                local_paths[name] = model_dir
+
+    dtype_key = "dtype" if diffusers_version >= Version("0.40.0") else "torch_dtype"
+    # The FLUX.3 image VAE was trained in FP32. Keep that precision
+    # while loading the denoiser and text encoder in the requested dtype.
+    pipe.load_components(
+        **hub_access,
+        **{dtype_key: {"default": torch_dtype, "vae": torch.float32}},
+        **({"pretrained_model_name_or_path": local_paths} if local_paths else {}),
+    )
+    return pipe
 
 
 def _choose_device(device: torch.device | None) -> torch.device:
@@ -773,8 +838,11 @@ class NeMoAutoDiffusionPipeline:
                 ``gen_type``/``cond_type`` mode selection for partial loading). Only
                 supported for modular checkpoints; classic model_index.json pipelines
                 cannot override per-component configs at load time.
-            **kwargs: Additional arguments passed to DiffusionPipeline.from_pretrained
-                (or, for modular checkpoints, to the transformer's from_pretrained)
+            **kwargs: Hub options such as revision, cache_dir, local_files_only, token, and
+                force_download apply to the initial snapshot lookup; access options other than
+                revision are also forwarded when loading modular inference components. Additional
+                arguments are passed to DiffusionPipeline.from_pretrained (or, for modular
+                checkpoints, to ModularPipeline.from_pretrained / the transformer's from_pretrained).
 
         Returns:
             The loaded diffusers pipeline with requested components replaced by their parallelized modules, or a
@@ -782,9 +850,8 @@ class NeMoAutoDiffusionPipeline:
         """
         logger.info("[INFO] Loading pipeline from pretrained: %s", pretrained_model_name_or_path)
 
-        # Resolve to a local snapshot dir so a warm HF cache is not re-validated
-        # (and potentially re-downloaded) over the network on every run.
-        model_dir = resolve_diffusion_model_dir(pretrained_model_name_or_path)
+        hub_kwargs = {k: kwargs[k] for k in _HUB_SNAPSHOT_KWARGS if kwargs.get(k) is not None}
+        model_dir = resolve_diffusion_model_dir(pretrained_model_name_or_path, **hub_kwargs)
 
         transformer_dir = _transformer_dir(model_dir)
         if _has_custom_model(transformer_dir):
@@ -836,12 +903,11 @@ class NeMoAutoDiffusionPipeline:
             and not transformer_config_overrides
         )
         if load_modular_components:
-            from diffusers import ModularPipeline
-
-            pipe = ModularPipeline.from_pretrained(model_dir, **kwargs)
-            # The FLUX.3 image VAE was trained in FP32. Keep that precision
-            # while loading the denoiser and text encoder in the requested dtype.
-            pipe.load_components(dtype={"default": torch_dtype, "vae": torch.float32})
+            pipe = _load_modular_pipeline(
+                model_dir,
+                torch_dtype=torch_dtype,
+                **kwargs,
+            )
         elif is_modular_checkpoint:
             # Training needs only the denoiser, without text/VAE residency.
             pipe = _load_modular_transformer(
@@ -1099,7 +1165,8 @@ class NeMoAutoDiffusionPipeline:
             backend: ``BackendConfig`` of a custom-model transformer.
             config_overrides: Fields set on the custom-model transformer's config before it is built; every key
                 must be a field of that config.
-            **kwargs: Additional arguments
+            **kwargs: Hub options for resolving the config snapshot, including revision, cache_dir,
+                local_files_only, token, and force_download.
 
         Returns:
             The initialized diffusers pipeline with requested components replaced by their parallelized modules, or
@@ -1107,7 +1174,9 @@ class NeMoAutoDiffusionPipeline:
         """
         # Parse and validate pipeline spec
         spec = PipelineSpec.from_dict(pipeline_spec)
-        transformer_dir = _transformer_dir(resolve_diffusion_model_dir(model_id), spec.subfolder)
+        hub_kwargs = {k: kwargs[k] for k in _HUB_SNAPSHOT_KWARGS if kwargs.get(k) is not None}
+        model_dir = resolve_diffusion_model_dir(model_id, **hub_kwargs)
+        transformer_dir = _transformer_dir(model_dir, spec.subfolder)
         if _has_custom_model(transformer_dir):
             _validate_custom_model_options(
                 mesh_context,
@@ -1135,16 +1204,12 @@ class NeMoAutoDiffusionPipeline:
         logger.info("[INFO] Model ID: %s", model_id)
         logger.info("[INFO] Transformer class: %s", spec.transformer_cls)
 
-        # Resolve to a local snapshot dir so config/pipeline loads reuse the
-        # warm HF cache instead of re-validating over the network.
-        model_id = resolve_diffusion_model_dir(model_id)
-
         # Dynamically import transformer class from diffusers
         TransformerCls = _import_diffusers_class(spec.transformer_cls)
 
-        # Load config from the model_id
-        logger.info("[INFO] Loading config from %s/%s", model_id, spec.subfolder)
-        config = TransformerCls.load_config(model_id, subfolder=spec.subfolder)
+        # Load config from the resolved snapshot
+        logger.info("[INFO] Loading config from %s/%s", model_dir, spec.subfolder)
+        config = TransformerCls.load_config(model_dir, subfolder=spec.subfolder)
 
         # Initialize transformer with random weights
         logger.info("[INFO] Creating %s with random weights", spec.transformer_cls)
@@ -1160,7 +1225,7 @@ class NeMoAutoDiffusionPipeline:
             PipelineCls = _import_diffusers_class(spec.pipeline_cls)
             logger.info("[INFO] Loading full pipeline %s with random transformer", spec.pipeline_cls)
             pipe = PipelineCls.from_pretrained(
-                model_id,
+                model_dir,
                 transformer=transformer,
                 torch_dtype=torch_dtype,
             )
