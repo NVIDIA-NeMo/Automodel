@@ -30,7 +30,6 @@ tokenization + media loading is distributed across ``num_workers``.
 
 from __future__ import annotations
 
-import inspect
 import io
 import logging
 import os
@@ -46,6 +45,7 @@ from PIL import Image
 
 from nemo_automodel.components.datasets.vlm.conversation import ConversationSample
 from nemo_automodel.components.datasets.vlm.media import pad_image_tensors
+from nemo_automodel.components.datasets.vlm.mrope import compute_mrope_position_ids
 
 if TYPE_CHECKING:
     from transformers import ProcessorMixin
@@ -379,56 +379,15 @@ def _compute_mrope_position_ids(
     Returns:
         Position ids of shape ``[3, seq_len]``, or ``None`` if not applicable.
     """
-    try:
-        sig = inspect.signature(get_rope_index)
-    except (ValueError, TypeError):
-        return None
-
-    if "input_ids" not in sig.parameters:
-        return None
-
-    input_ids = sample["input_ids"]
-    if isinstance(input_ids, torch.Tensor) and input_ids.ndim == 1:
-        input_ids = input_ids.unsqueeze(0)
-
-    all_kwargs = {
-        "input_ids": input_ids,
-        "image_grid_thw": sample.get("image_grid_thw"),
-        "video_grid_thw": sample.get("video_grid_thw"),
-        "second_per_grid_ts": sample.get("second_per_grid_ts"),
-        "attention_mask": sample.get("attention_mask"),
-    }
-    if all_kwargs["attention_mask"] is not None:
-        am = all_kwargs["attention_mask"]
-        if isinstance(am, torch.Tensor) and am.ndim == 1:
-            all_kwargs["attention_mask"] = am.unsqueeze(0)
-
-    if "mm_token_type_ids" in sig.parameters:
-        # Newer signatures (e.g. Qwen3-VL) take mm_token_type_ids as a required
-        # positional. Pass the processor-produced sample tensor when present;
-        # otherwise build it from the bound model's config token ids (0 = text,
-        # 1 = image, 2 = video), mirroring the pre-embed path in qwen3_5_moe.
-        mm_token_type_ids = sample.get("mm_token_type_ids")
-        if isinstance(mm_token_type_ids, torch.Tensor) and mm_token_type_ids.ndim == 1:
-            mm_token_type_ids = mm_token_type_ids.unsqueeze(0)
-        if mm_token_type_ids is None:
-            config = getattr(getattr(get_rope_index, "__self__", None), "config", None)
-            mm_token_type_ids = torch.zeros_like(input_ids)
-            image_token_id = getattr(config, "image_token_id", None)
-            video_token_id = getattr(config, "video_token_id", None)
-            if image_token_id is not None:
-                mm_token_type_ids = mm_token_type_ids.masked_fill(input_ids == image_token_id, 1)
-            if video_token_id is not None:
-                mm_token_type_ids = mm_token_type_ids.masked_fill(input_ids == video_token_id, 2)
-        all_kwargs["mm_token_type_ids"] = mm_token_type_ids
-
-    kwargs = {k: v for k, v in all_kwargs.items() if k in sig.parameters}
-
-    with torch.no_grad():
-        position_ids, _ = get_rope_index(**kwargs)
-        if position_ids.ndim == 3:
-            position_ids = position_ids[:, 0, :]
-        return position_ids
+    rows = dict(sample)
+    for key in ("input_ids", "attention_mask", "mm_token_type_ids"):
+        value = sample.get(key)
+        if isinstance(value, torch.Tensor) and value.ndim == 1:
+            rows[key] = value.unsqueeze(0)
+    position_ids = compute_mrope_position_ids(rows, get_rope_index)
+    if position_ids is not None and position_ids.ndim == 3:
+        position_ids = position_ids[:, 0, :]
+    return position_ids
 
 
 def _shift_sample(sample: dict, has_mrope: bool = False) -> dict:
