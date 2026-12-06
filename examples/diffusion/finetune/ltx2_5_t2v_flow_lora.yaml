@@ -21,7 +21,8 @@ model:
   mode: "finetune"
 
 # ── LoRA / PEFT configuration ─────────────────────────────────────────────────
-# Remove this section for full fine-tune (see ltx2_5_t2v_flow.yaml).
+# For full fine-tuning use ltx2_5_t2v_flow.yaml: deleting this section alone would
+# train bf16 weights with bf16 AdamW state at the LoRA learning rate.
 # The to_q/to_k/to_v/to_out globs cover LTX-2's video self-attention, audio
 # self-attention, text cross-attention, and the a2v/v2a cross-modal attention —
 # all use the shared LTX2Attention projection naming.
@@ -42,6 +43,9 @@ peft:
 # reference SFT training setup. LoRA params and their AdamW state are bf16: with
 # peft.lora_dtype unset, the loader creates LoRA weights in bf16 to match the
 # bf16 base weights, because FSDP2 cannot reduce-scatter mixed dtypes in one unit.
+# In bf16, many lr-sized updates and the weight decay round away; the effect on
+# LTX-2.5 is not measured. wan2_1_t2v_flow_lora.yaml instead uses Transformer
+# Engine FusedAdam with fp32 master weights and moments.
 optimizer:
   _target_: torch.optim.AdamW
   lr: 5e-5

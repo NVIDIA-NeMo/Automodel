@@ -77,7 +77,13 @@ uv run torchrun --nproc-per-node=8 \
   -c examples/diffusion/finetune/ltx2_5_t2v_flow_lora.yaml
 ```
 
-Both recipes infer `fsdp.dp_size` from the number of processes. The full-parameter recipe needs 80 GB GPUs however many you use: each GPU receives the whole transformer in fp32, about 76 GB, before FSDP shards it, and `fsdp.cpu_offload` does not lower that peak. Once sharded, the weights, gradients, and optimizer state total about 300 GB across the GPUs; on fewer than eight, set `fsdp.cpu_offload: true`. Every process also loads the rest of the pipeline, including the text encoder, into host memory.
+Both recipes infer `fsdp.dp_size` from the number of processes. The full-parameter recipe needs 80 GB GPUs however many you use: each GPU receives the whole transformer in fp32, about 76 GB, before FSDP shards it, and `fsdp.cpu_offload` does not lower that peak. Once sharded, the weights, gradients, and optimizer state total about 300 GB across the GPUs.
+
+On two to seven GPUs, set `fsdp.cpu_offload: true` and set `step_scheduler.global_batch_size` to the number of GPUs. A larger batch accumulates gradients, and then also needs `fsdp.defer_fsdp_grad_sync: false`, or each GPU keeps a full fp32 gradient of about 76 GB. A single GPU is not supported, because FSDP, and with it the CPU offload, is skipped when only one process runs.
+
+These settings were tested on two 96 GB GPUs: full fine-tuning with CPU offload and a global batch of 2, and LoRA fine-tuning. The eight-GPU commands above and 80 GB GPUs were not tested.
+
+The LoRA recipe keeps the LTX-2.3 LoRA optimizer, `torch.optim.AdamW` on bf16 LoRA weights with bf16 optimizer state. In bf16, many small updates and the weight decay round away; the effect on LTX-2.5 quality has not been measured.
 
 ## Generate Video with Audio
 

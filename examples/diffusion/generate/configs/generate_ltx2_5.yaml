@@ -13,7 +13,11 @@ model:
 
 # Step count and guidance values are the LTX2Pipeline defaults in diffusers>=0.40,
 # which the LTX-2.5 model card uses for the full model. They are written out so a
-# change to those defaults cannot silently change the output.
+# change to those defaults cannot silently change the output. Size, frame count
+# and the prompt follow generate_ltx2.yaml, not the card: the card generates
+# 544x960 with 121 frames and passes a negative prompt, and this config passes
+# none, so guidance runs against an empty prompt. To match the card, add
+# negative_prompt under pipeline_kwargs.
 inference:
   num_inference_steps: 30
   guidance_scale: 3.0

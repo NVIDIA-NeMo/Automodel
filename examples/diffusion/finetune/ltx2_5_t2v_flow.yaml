@@ -40,7 +40,11 @@ clip_grad_norm:
 # ~19B-parameter transformer in fp32 (~76 GB) before FSDP shards it, so 80 GB
 # GPUs are needed whatever their number; cpu_offload does not lower that peak.
 # Once sharded, the full-finetune state (fp32 weights, grads, AdamW moments) is
-# ~300 GB across ranks: on fewer than 8 GPUs, set cpu_offload: true.
+# ~300 GB across ranks. On 2 to 7 GPUs, set cpu_offload: true and
+# step_scheduler.global_batch_size to the number of GPUs (tested on 2 GPUs with
+# a global batch of 2). A larger batch accumulates gradients, which also needs
+# defer_fsdp_grad_sync: false, or each GPU holds a full fp32 gradient (~76 GB).
+# One GPU is not supported: FSDP, and with it cpu_offload, is skipped there.
 fsdp:
   dp_replicate_size: 1
   tp_size: 1
