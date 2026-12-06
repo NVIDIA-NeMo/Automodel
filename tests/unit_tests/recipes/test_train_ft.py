@@ -83,10 +83,11 @@ def _mock_gb200(monkeypatch):
 @pytest.mark.parametrize(
     "raw_config, strategy, sharded, moe_config, ep_size, param_dtype, dtype_kwargs, expected",
     [
-        # A one-rank CPU mesh only autocasts CPU operations. The LLM recipe adds no CUDA autocast.
-        ({}, FSDP2Config(), False, None, 1, torch.float32, {}, 80.0),
+        # Unsharded FSDP2 autocasts on the model's runtime device, even on a one-rank Gloo mesh.
+        ({}, FSDP2Config(), False, None, 1, torch.float32, {}, 2500.0),
+        ({}, FSDP2Config(autocast_dtype=torch.float32), False, None, 1, torch.float32, {}, 80.0),
         ({}, FSDP2Config(), False, None, 1, torch.bfloat16, {}, 2500.0),
-        ({}, FSDP2Config(autocast_dtype=torch.bfloat16), False, None, 1, torch.float32, {}, 80.0),
+        ({}, FSDP2Config(autocast_dtype=torch.bfloat16), False, None, 1, torch.float32, {}, 2500.0),
         # Sharded FSDP2 computes in the policy's param_dtype, not its reduce_dtype or the storage dtype.
         ({}, FSDP2Config(), True, None, 1, torch.float32, {}, 2500.0),
         ({}, FSDP2Config(mp_policy=_FP32_BF16_REDUCE), True, None, 1, torch.bfloat16, {}, 80.0),
@@ -153,7 +154,7 @@ def test_recipe_mfu_uses_compute_precision(
 
 @pytest.mark.parametrize(
     "mesh_device, sharded, expected_llm, expected_dllm",
-    [("cpu", False, 80.0, 2500.0), ("cuda", False, 2500.0, 2500.0), ("cuda", True, 80.0, 2500.0)],
+    [("cpu", False, 2500.0, 2500.0), ("cuda", False, 2500.0, 2500.0), ("cuda", True, 80.0, 2500.0)],
 )
 def test_recipe_mfu_tracks_forward_autocast(mesh_device, sharded, expected_llm, expected_dllm, monkeypatch):
     from nemo_automodel.recipes.dllm.train_ft import DiffusionLMSFTRecipe

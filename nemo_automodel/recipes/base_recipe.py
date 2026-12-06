@@ -97,10 +97,10 @@ def _strategy_compute_dtype(
     policy_dtype = strategy.mp_policy.param_dtype if strategy.mp_policy is not None else None
     if fsdp2_sharding_enabled(device_mesh):
         return policy_dtype
-    # Unsharded FSDP2 decorates the forward with autocast on the mesh's device.
-    # A one-rank Gloo mesh autocasts CPU ops even when the model is on CUDA.
+    # Unsharded FSDP2 wraps model.forward with autocast on the model's runtime device,
+    # so CUDA matmuls run under autocast even when a one-rank Gloo mesh reports cpu.
     autocast_dtype = strategy.autocast_dtype or policy_dtype
-    if device_mesh.device_type == "cuda" and autocast_dtype in (torch.bfloat16, torch.float16):
+    if autocast_dtype in (torch.bfloat16, torch.float16):
         return autocast_dtype
     return None
 

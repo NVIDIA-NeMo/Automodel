@@ -16,6 +16,7 @@
 
 import copy
 import inspect
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -167,3 +168,108 @@ def test_single_rank_autocast_restores_context_after_exception_and_deepcopy():
         next(cloned.parameters()).zero_()
     assert torch.count_nonzero(cloned(torch.ones(2, 4))) == 0
     assert torch.count_nonzero(model(torch.ones(2, 4))) > 0
+
+
+@pytest.mark.cpu_only
+def test_single_rank_gloo_mesh_autocasts_model_runtime_device(monkeypatch):
+    class _FakeCudaModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(torch.randn(2, 2))
+
+        def parameters(self, recurse: bool = True):
+            yield SimpleNamespace(device=torch.device("cuda", 0))
+
+        def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+            return inputs
+
+    seen = []
+
+    def _record_autocast(device_type, dtype=None, **kwargs):
+        seen.append((device_type, dtype))
+        return nullcontext()
+
+    monkeypatch.setattr(torch, "autocast", _record_autocast)
+    model = _parallelize(_FakeCudaModel(), dtype=torch.bfloat16)
+    x = torch.randn(2, 2)
+    assert model(x) is x
+    assert seen == [("cuda", torch.bfloat16)]
+
+
+@pytest.mark.cpu_only
+def test_single_rank_meta_model_resolves_device_after_materialization(monkeypatch):
+    with torch.device("meta"):
+        model = _Model()
+    _parallelize(model, dtype=torch.bfloat16)
+    model.to_empty(device="cpu")
+    with torch.no_grad():
+        for param in model.parameters():
+            param.fill_(0.5)
+    assert model(torch.ones(2, 4)).dtype == torch.bfloat16
+
+    seen = []
+
+    def _record_autocast(device_type, dtype=None, **kwargs):
+        seen.append((device_type, dtype))
+        return nullcontext()
+
+    monkeypatch.setattr(torch, "autocast", _record_autocast)
+    monkeypatch.setattr(
+        model, "parameters", lambda recurse=True: iter([SimpleNamespace(device=torch.device("cuda", 0))])
+    )
+    model(torch.ones(2, 4))
+    assert seen == [("cuda", torch.bfloat16)]
+
+
+@pytest.mark.cpu_only
+def test_single_rank_cpu_model_keeps_cpu_autocast_when_cuda_available(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    model = _parallelize(_Model(), dtype=torch.bfloat16)
+    output = model(torch.randn(2, 4))
+    assert output.dtype == torch.bfloat16
+    assert model.layers[0].mlp.autocast_states == [True]
+
+
+@pytest.mark.cpu_only
+def test_single_rank_stateless_and_buffer_only_models_resolve_runtime_device(monkeypatch):
+    class _Stateless(nn.Module):
+        def forward(self, x=None):
+            return x
+
+    class _BufferOnly(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("scale", torch.ones(2))
+
+        def forward(self):
+            return self.scale
+
+    seen = []
+
+    def _record_autocast(device_type, dtype=None, **kwargs):
+        seen.append((device_type, dtype))
+        return nullcontext()
+
+    monkeypatch.setattr(torch, "autocast", _record_autocast)
+    cuda_mesh_ctx = SimpleNamespace(
+        cp_size=1,
+        ep_size=1,
+        device_mesh=SimpleNamespace(size=lambda: 1, device_type="cuda"),
+        strategy_config=FSDP2Config(mp_policy=MixedPrecisionPolicy(param_dtype=torch.float16)),
+        activation_checkpointing=False,
+        reapply_trainability=None,
+    )
+    stateless = parallelize_model(_Stateless(), cuda_mesh_ctx)
+    buffer_only = parallelize_model(_BufferOnly(), cuda_mesh_ctx)
+
+    cpu_tensor = torch.ones(2)
+    assert stateless() is None
+    assert stateless(cpu_tensor) is cpu_tensor
+    assert stateless(x=cpu_tensor) is cpu_tensor
+    assert buffer_only() is buffer_only.scale
+    assert seen == [
+        ("cuda", torch.float16),
+        ("cpu", torch.float16),
+        ("cpu", torch.float16),
+        ("cpu", torch.float16),
+    ]
