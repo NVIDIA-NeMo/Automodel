@@ -23,6 +23,7 @@ GPU tests are skipped when CUDA is not available.
 """
 
 import json
+import re
 import tempfile
 from collections import Counter
 from pathlib import Path
@@ -1460,16 +1461,31 @@ def test_video_loader_accepts_matching_or_unchecked_cache(tmp_path: Path, proces
     assert len(config.build(dp_rank=0, dp_world_size=1, batch_size=1).dataloader.dataset) == 1
 
 
-@pytest.mark.parametrize("recipe_name", ["ltx2_5_t2v_flow", "ltx2_5_t2v_flow_lora"])
-def test_ltx2_5_recipes_refuse_an_ltx2_3_cache(tmp_path: Path, recipe_name: str) -> None:
+@pytest.mark.parametrize(
+    ("recipe_name", "own", "other"),
+    [
+        ("ltx2_5_t2v_flow", "ltx2.5", "ltx2"),
+        ("ltx2_5_t2v_flow_lora", "ltx2.5", "ltx2"),
+        ("ltx2_3_t2v_flow", "ltx2", "ltx2.5"),
+        ("ltx2_3_t2v_flow_lora", "ltx2", "ltx2.5"),
+    ],
+)
+def test_ltx2_recipes_accept_only_their_own_cache(tmp_path: Path, recipe_name: str, own: str, other: str) -> None:
     # LTX-2.3 and LTX-2.5 caches share model_type and tensor shapes; only the recorded processor differs.
     import yaml
 
     recipe = Path(__file__).resolve().parents[4] / "examples/diffusion/finetune" / f"{recipe_name}.yaml"
     node = yaml.safe_load(recipe.read_text())["data"]["dataloader"]
-    node.update(cache_dir=str(tmp_path), num_workers=0, pin_memory=False)
-    _write_video_cache(tmp_path, "ltx2")
-    cfg = RecipeConfig(ConfigNode({"data": {"dataloader": node}}))
 
-    with pytest.raises(ValueError, match="requires --processor 'ltx2.5'"):
-        cfg.diffusion_dataloader.build(dp_rank=0, dp_world_size=1, batch_size=1)
+    def build(processor: str):
+        cache_dir = tmp_path / processor
+        cache_dir.mkdir()
+        _write_video_cache(cache_dir, processor)
+        loader = {**node, "cache_dir": str(cache_dir), "num_workers": 0, "pin_memory": False}
+        return RecipeConfig(ConfigNode({"data": {"dataloader": loader}})).diffusion_dataloader.build(
+            dp_rank=0, dp_world_size=1, batch_size=1
+        )
+
+    assert len(build(own).dataloader.dataset) == 1
+    with pytest.raises(ValueError, match=re.escape(f"requires --processor '{own}'")):
+        build(other)
