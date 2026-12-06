@@ -134,6 +134,7 @@ optimizer:
 packed_sequence:
   packed_sequence_size: 8192
   packing_strategy: neat
+  num_proc: 8
 ci:
   nemo_ci_schedule: release
   recipe_owner: HuiyingLi
