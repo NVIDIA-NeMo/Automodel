@@ -392,6 +392,42 @@ def _is_fp8_training_safe_linear(name: str, linear: nn.Linear, fp8_exclude: tupl
     return True
 
 
+_FP8_ROW_MULTIPLE = 16
+
+
+def _row_padded_te_linear_cls(te_linear_cls: type[nn.Module]) -> type[nn.Module]:
+    """Return ``te_linear_cls`` extended to pad its input rows to a multiple of 16.
+
+    FP8 GEMMs need the product of all leading input dimensions to be divisible by 8 (16 for the block-scaling recipes).
+    A transformer that runs unpadded prompts feeds ``image_tokens + prompt_length`` rows, which usually is not. Padding
+    with zero rows is exact for a linear layer (rows are independent and zero rows add nothing to the weight gradient)
+    and the extra rows are sliced off the output.
+
+    Args:
+        te_linear_cls: The Transformer Engine ``Linear`` class.
+    """
+
+    class RowPaddedTELinear(te_linear_cls):
+        def forward(self, inp: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+            """Run the linear on ``inp`` padded to a multiple of 16 rows.
+
+            Args:
+                inp: Input of shape ``[..., in_features]``; all leading dimensions are flattened into rows.
+
+            Returns:
+                Output of shape ``[..., out_features]``, without the padding rows.
+            """
+            rows = inp.numel() // inp.shape[-1]
+            pad = -rows % _FP8_ROW_MULTIPLE
+            if pad == 0 or inp.ndim < 2:
+                return super().forward(inp, *args, **kwargs)
+            padded = torch.nn.functional.pad(inp.reshape(rows, inp.shape[-1]), (0, 0, 0, pad))
+            out = super().forward(padded, *args, **kwargs)[:rows]
+            return out.reshape(*inp.shape[:-1], out.shape[-1])
+
+    return RowPaddedTELinear
+
+
 def _replace_linear_with_transformer_engine(
     module: nn.Module,
     module_name: str,
@@ -405,6 +441,8 @@ def _replace_linear_with_transformer_engine(
         raise ImportError("model.transformer_engine_linear=true requires transformer_engine.pytorch to be importable")
 
     te_linear_cls = transformer_engine.pytorch.Linear
+    # Under FP8 the row count must be FP8-friendly; pad it inside each converted linear instead of in the model.
+    converted_linear_cls = _row_padded_te_linear_cls(te_linear_cls) if fp8_safe_only else te_linear_cls
     converted = 0
     skipped = 0
 
@@ -422,7 +460,7 @@ def _replace_linear_with_transformer_engine(
                         tuple(child.weight.shape),
                     )
                     continue
-                te_linear = te_linear_cls(
+                te_linear = converted_linear_cls(
                     child.in_features,
                     child.out_features,
                     bias=child.bias is not None,
