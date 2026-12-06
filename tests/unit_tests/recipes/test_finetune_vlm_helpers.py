@@ -24,6 +24,7 @@ import torch
 import torch.nn as nn
 
 from nemo_automodel.components.config.loader import ConfigNode
+from nemo_automodel.components.datasets.vlm.loader import VlmDataloaderBuild
 from nemo_automodel.components.datasets.vlm.pp_media import (
     VLM_PP_MEDIA_KEY,
     chunk_step3_media,
@@ -761,8 +762,11 @@ def test_run_train_step_pp_nonzero_label_tokens_divides(monkeypatch):
 
 
 @pytest.mark.cuda(False)
-@pytest.mark.parametrize(("pack_size", "expected"), [(8, pytest.approx((6 + 4) / (2 * 8))), (None, None)])
-def test_run_train_step_reports_pack_fill_against_pack_size(monkeypatch, pack_size, expected):
+@pytest.mark.parametrize(
+    ("pack_size", "use_padding_mask", "expected"),
+    [(8, False, (6 + 4) / 16), (8, True, (6 + 5) / 16), (None, False, None)],
+)
+def test_run_train_step_reports_pack_fill_against_pack_size(monkeypatch, pack_size, use_padding_mask, expected):
     """Packs are collated only to the longest pack, so pack_fill divides by pack_size, not the padded width."""
     recipe, _ = _build_pp_recipe_for_optim_step(num_label_tokens_in_batch=0)
     recipe.pack_size = pack_size
@@ -774,6 +778,10 @@ def test_run_train_step_reports_pack_fill_against_pack_size(monkeypatch, pack_si
             "input_ids": torch.ones(2, 6, dtype=torch.long),
         }
     ]
+    if use_padding_mask:
+        # Zephon provides an explicit mask. The last prompt token in row two
+        # has an ignored label and still occupies capacity.
+        batches[0]["padding_mask"] = torch.tensor([[False] * 6, [False] * 5 + [True]])
 
     def fake_forward_backward_step(idx, batch, loss_buffer, num_label_tokens, num_batches):
         loss_buffer.append(torch.tensor(1.0))
@@ -3238,7 +3246,7 @@ def _patch_vlm_setup_minimals(monkeypatch, cp_size):
         packing=None,
         is_packed=False,
         output_format="batched",
-        build=lambda **kwargs: SimpleNamespace(dataloader="dl", processor="proc"),
+        build=lambda **kwargs: VlmDataloaderBuild(dataloader=iter(()), processor=None),
     )
     monkeypatch.setattr(
         "nemo_automodel.recipes._typed_config.RecipeConfig.vlm_dataloader",
@@ -4010,6 +4018,62 @@ def test_build_dataloader_forwards_inject_fake_images_false():
 
     wrapper_mock = _run_build_dataloader_capturing_wrapper(cfg)
     assert wrapper_mock.call_args.kwargs["inject_fake_images"] is False
+
+
+@pytest.mark.parametrize("attention_backend", ["sdpa", "eager"])
+def test_zephon_setup_preserves_requested_attention_backend(monkeypatch, tmp_path, attention_backend):
+    """Zephon setup preserves the configured SDPA or eager attention backend."""
+    from nemo_automodel._transformers.kernel_patches import _apply_preload_overrides
+    from nemo_automodel.components.datasets.zephon.config import (
+        ZephonPackingOptions,
+        ZephonSource,
+    )
+    from nemo_automodel.components.datasets.zephon.vlm_config import (
+        ZephonVlmDataloaderConfig,
+        ZephonVlmDatasetConfig,
+        ZephonVlmOptions,
+    )
+    from nemo_automodel.recipes._typed_config import RecipeConfig
+
+    _patch_vlm_setup_minimals(monkeypatch, cp_size=1)
+    config = ZephonVlmDataloaderConfig(
+        dataset_config=ZephonVlmDatasetConfig(
+            zephon=ZephonVlmOptions(
+                sources=(ZephonSource(name="images", path=str(tmp_path)),),
+                packing=ZephonPackingOptions(pack_algorithm="first_fit", pack_num_bins=2),
+            )
+        )
+    )
+    monkeypatch.setattr(RecipeConfig, "vlm_dataloader", property(lambda self: config))
+    module = "nemo_automodel.recipes.vlm.finetune"
+    recipe_type = FinetuneRecipeForVLM
+    raw = _minimal_vlm_cfg(cp_size=1, rope_fusion=False)
+
+    class ModelBuildReached(Exception):
+        pass
+
+    def build(*args, **kwargs):
+        attention, _ = _apply_preload_overrides(
+            tp_size=1,
+            cp_size=1,
+            has_packed_sequence=kwargs.get("has_packed_sequence", False),
+            attn_implementation=attention_backend,
+            use_liger_kernel=False,
+        )
+        assert attention == attention_backend
+        raise ModelBuildReached
+
+    monkeypatch.setattr(f"{module}.build_model", build)
+    original = getattr(recipe_type, "_create_distributed_setup")
+
+    def setup(self):
+        result = original(self)
+        result.mesh_context.tp_size = 1
+        return result
+
+    monkeypatch.setattr(recipe_type, "_create_distributed_setup", setup)
+    with pytest.raises(ModelBuildReached):
+        recipe_type(raw).setup()
 
 
 @pytest.mark.parametrize("pixel_shape", [(2, 4, 6), (2, 3, 4, 4)])

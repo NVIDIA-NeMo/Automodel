@@ -29,6 +29,7 @@ import logging
 import pathlib
 import time
 from contextlib import contextmanager, nullcontext
+from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol
 
 from nemo_automodel.components.training.batch import move_batch_to_device
@@ -53,9 +54,10 @@ from nemo_automodel._transformers import (
     NeMoAutoModelForImageTextToText,
     NeMoAutoModelForMultimodalLM,
 )
+from nemo_automodel._transformers.registry import resolve_image_position_state
 from nemo_automodel._transformers.utils import apply_cache_compatibility_patches, resolve_get_rope_index
 from nemo_automodel.components.config._arg_parser import parse_args_and_load_config
-from nemo_automodel.components.datasets.loader import close_dataloader
+from nemo_automodel.components.datasets.loader import DatasetBuildSchedule, close_dataloader
 from nemo_automodel.components.datasets.packing import DEFAULT_PACKED_SEQUENCE_CONTRACT
 from nemo_automodel.components.datasets.vlm.pp_media import stage_vlm_media_for_pp
 from nemo_automodel.components.distributed.config import DistributedSetup, FSDP2Config, MegatronFSDPConfig
@@ -442,18 +444,18 @@ def build_dataloader(
             model=model,
         )
 
-    with ScopedRNG(seed=seed, ranked=True):
-        result = config.build(
-            pretrained_model_name_or_path=pretrained_model_name_or_path,
-            dp_rank=dp_rank,
-            dp_world_size=dp_world_size,
-            batch_size=local_batch_size,
-            dataset_build_context=FirstRankPerNode(),
-            get_rope_index=get_rope_index,
-            packing_contract=packing_contract,
-            pp_n_microbatches=pp_n_microbatches,
-            cp_size=cp_size,
-        )
+    result = config.build(
+        seed=seed,
+        pretrained_model_name_or_path=pretrained_model_name_or_path,
+        dp_rank=dp_rank,
+        dp_world_size=dp_world_size,
+        batch_size=local_batch_size,
+        dataset_build_context=FirstRankPerNode(),
+        get_rope_index=get_rope_index,
+        packing_contract=packing_contract,
+        pp_n_microbatches=pp_n_microbatches,
+        cp_size=cp_size,
+    )
     return result.dataloader, result.processor
 
 
@@ -705,39 +707,48 @@ class FinetuneRecipeForVLM(BaseRecipe):
             configure_packing_for_models(self.model_parts)
         process_group = getattr(self.mesh_context, "process_group", None)
         dataset_build_context = FirstRankPerNode(group=process_group)
-        with ScopedRNG(seed=self.cfg.get("seed", 42), ranked=True):
-            dataloader_build = dataloader_config.build(
-                pretrained_model_name_or_path=_get_model_name(self.cfg.model),
-                dp_rank=self._get_dp_rank(),
-                dp_world_size=self._get_dp_group_size(),
-                batch_size=self.cfg.get("step_scheduler.local_batch_size", 1),
-                dataset_build_context=dataset_build_context,
-                get_rope_index=get_rope_index,
-                packing_contract=packing_contract,
-                ignore_index=_get_loss_ignore_index(self.loss_fn),
-                pp_n_microbatches=pp_n_microbatches,
-                cp_size=self.mesh_context.cp_size,
-            )
+        dataloader_build = dataloader_config.build(
+            seed=self.cfg.get("seed", 42),
+            training_schedule=DatasetBuildSchedule(
+                local_batch_size=self.cfg.get("step_scheduler.local_batch_size", 1),
+                global_batch_size=self.cfg.step_scheduler.global_batch_size,
+                max_steps=self.cfg.get("step_scheduler.max_steps", None),
+                val_check_interval=self.cfg.get("step_scheduler.val_every_steps", None),
+            ),
+            domain_mixture=self.cfg.get("domain_mixture", None),
+            pretrained_model_name_or_path=_get_model_name(self.cfg.model),
+            dp_rank=self._get_dp_rank(),
+            dp_world_size=self._get_dp_group_size(),
+            batch_size=self.cfg.get("step_scheduler.local_batch_size", 1),
+            dataset_build_context=dataset_build_context,
+            get_rope_index=get_rope_index,
+            position_state_factory=partial(resolve_image_position_state, self.model_parts[0]),
+            packing_contract=packing_contract,
+            ignore_index=_get_loss_ignore_index(self.loss_fn),
+            pp_n_microbatches=pp_n_microbatches,
+            cp_size=self.mesh_context.cp_size,
+        )
         self.dataloader = dataloader_build.dataloader
         self.processor = dataloader_build.processor
-        self.pack_size = dataloader_config.packing.pack_size if dataloader_config.packing is not None else None
+        self.pack_size = dataloader_build.pack_size
 
         # Build validation dataloader if the config provides it
         self.val_dataloader = None
         validation_config = self.cfg.vlm_validation_dataloader
         if validation_config is not None:
             validation_build_context = FirstRankPerNode(group=process_group)
-            with ScopedRNG(seed=self.cfg.get("seed", 42), ranked=True):
-                validation_build = validation_config.build(
-                    pretrained_model_name_or_path=_get_model_name(self.cfg.model),
-                    dp_rank=self._get_dp_rank(),
-                    dp_world_size=self._get_dp_group_size(),
-                    batch_size=self.cfg.get("step_scheduler.local_batch_size", 1),
-                    dataset_build_context=validation_build_context,
-                    get_rope_index=get_rope_index,
-                    packing_contract=packing_contract,
-                    cp_size=self.mesh_context.cp_size,
-                )
+            validation_build = validation_config.build(
+                seed=self.cfg.get("seed", 42),
+                is_training=False,
+                pretrained_model_name_or_path=_get_model_name(self.cfg.model),
+                dp_rank=self._get_dp_rank(),
+                dp_world_size=self._get_dp_group_size(),
+                batch_size=self.cfg.get("step_scheduler.local_batch_size", 1),
+                dataset_build_context=validation_build_context,
+                get_rope_index=get_rope_index,
+                packing_contract=packing_contract,
+                cp_size=self.mesh_context.cp_size,
+            )
             self.val_dataloader = validation_build.dataloader
 
         self.best_metric_key = self.cfg.get("checkpoint.best_metric_key", "default")
@@ -1230,7 +1241,8 @@ class FinetuneRecipeForVLM(BaseRecipe):
 
         Args:
             batches: Microbatches of training data. Each holds ``labels``, a tensor of shape [batch, sequence]
-                right-padded with -100; with sequence packing each row is one pack.
+                right-padded with -100, and an optional boolean ``padding_mask`` of the same shape.
+                With sequence packing each row is one pack.
             max_grad_norm: Gradient clipping norm. Optional, if None will not clip gradients.
         """
         ignore_index = _get_loss_ignore_index(getattr(self, "loss_fn", None))
@@ -1239,7 +1251,15 @@ class FinetuneRecipeForVLM(BaseRecipe):
         token_counts = torch.tensor(
             [
                 sum(_count_label_tokens(batch["labels"], ignore_index) for batch in batches),
-                sum(batch["labels"].numel() - count_tail_padding(batch["labels"]) for batch in batches),
+                sum(
+                    batch["labels"].numel()
+                    - (
+                        int(batch["padding_mask"].sum().item())
+                        if "padding_mask" in batch
+                        else count_tail_padding(batch["labels"])
+                    )
+                    for batch in batches
+                ),
                 sum(batch["labels"].shape[0] for batch in batches) if self.pack_size else 0,
             ],
             dtype=torch.long,
