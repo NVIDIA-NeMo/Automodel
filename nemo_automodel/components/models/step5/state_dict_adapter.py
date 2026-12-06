@@ -28,6 +28,7 @@ from nemo_automodel.components.models.deepseek_v3.state_dict_adapter import dequ
 from nemo_automodel.components.models.step3p5.state_dict_adapter import Step3p5StateDictAdapter
 from nemo_automodel.components.models.step5.configuration import ConfigValue, Step5Config
 from nemo_automodel.components.moe.config import MoEConfig
+from nemo_automodel.components.moe.state_dict_mixin import expert_checkpoint_tensors_use_model_storage
 from nemo_automodel.components.moe.state_dict_utils import (
     create_dtensor_from_local,
     get_expert_range_for_rank_from_mesh,
@@ -54,6 +55,11 @@ class Step5StateDictAdapter(Step3p5StateDictAdapter):
     """
 
     _supports_low_memory_dcp_load = False
+
+    @property
+    def loads_unquantized_checkpoint_in_parts(self) -> bool:
+        """Whether the expert state-dict tensors alias the parameters, so BF16 parts fill them in place."""
+        return expert_checkpoint_tensors_use_model_storage(self.backend)
 
     def __init__(self, config: Step5Config, moe_config: MoEConfig, backend: BackendConfig, dtype: torch.dtype) -> None:
         super().__init__(config, moe_config, backend, dtype)
