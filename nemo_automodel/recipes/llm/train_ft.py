@@ -1298,6 +1298,10 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                 batch,
                 ignore_index=ignore_index,
             )
+        neftune = getattr(self, "neftune", None)
+        if neftune is not None:
+            # THD sharding flattens input_ids to [tokens]; NEFTune scales its noise by the row length.
+            neftune.row_length = batch["input_ids"].shape[-1]
         cp_sharder = ContextParallelSharder(
             model,
             self.device_mesh,
