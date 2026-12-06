@@ -66,6 +66,7 @@ from nemo_automodel.components.loggers.metric_logger import MetricsSample
 from nemo_automodel.components.loss.linear_ce_base import LinearCrossEntropy
 from nemo_automodel.components.loss.utils import _count_label_tokens, _get_loss_ignore_index, _normalize_kd_labels
 from nemo_automodel.components.models.common.packing import PackingCapabilities
+from nemo_automodel.components.training.batch import move_batch_to_device
 from nemo_automodel.components.training.model_output_utils import get_final_hidden_states
 from nemo_automodel.components.training.rng import ScopedRNG
 from nemo_automodel.components.training.signal_handler import DistributedSignalHandler
@@ -295,7 +296,7 @@ class KnowledgeDistillationRecipeForVLM(FinetuneRecipeForVLM):
             Detached tensor of shape ``[batch, sequence, vocab]`` containing
             full teacher logits with CP padding removed.
         """
-        batch = self.kd_mesh_bridge.move_to_device(batch)
+        batch = move_batch_to_device(batch, self.kd_mesh_bridge.device)
         sequence_length = batch["labels"].shape[1]
         model = self.teacher_model
         # Single CP dispatch: invokes the teacher's pre-embed hook (when CP is
@@ -353,14 +354,7 @@ class KnowledgeDistillationRecipeForVLM(FinetuneRecipeForVLM):
         separate_teacher_logits = (
             self._get_separate_teacher_logits(batch) if getattr(self, "separate_meshes", False) else None
         )
-        batch = {
-            k: (
-                {dk: dv.to(self.dist_env.device, non_blocking=True) if dv is not None else None for dk, dv in v.items()}
-                if isinstance(v, dict)
-                else (v.to(self.dist_env.device, non_blocking=True) if isinstance(v, torch.Tensor) else v)
-            )
-            for k, v in batch.items()
-        }
+        batch = move_batch_to_device(batch, self.dist_env.device)
         if separate_teacher_logits is not None:
             batch["teacher_logits"] = separate_teacher_logits
 
