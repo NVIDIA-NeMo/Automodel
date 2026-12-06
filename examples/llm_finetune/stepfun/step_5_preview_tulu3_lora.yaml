@@ -13,7 +13,7 @@
 # limitations under the License.
 
 # LoRA fine-tuning of the Step 5 Preview language backbone on Tulu3.
-# 2 GB200 nodes x 4 GPUs: EP8 / DP8, one 4,096-token sequence per GPU.
+# 8 GB200 nodes x 4 GPUs: EP32 / DP32, one 4,096-token sequence per GPU.
 # Rank-32 adapters cover attention, dense and shared-expert projections, and
 # the routed experts; the base weights stay frozen.
 #
@@ -24,7 +24,7 @@ recipe: TrainFinetuneRecipeForNextTokenPrediction
 seed: 42
 
 step_scheduler:
-  global_batch_size: 8
+  global_batch_size: 32
   local_batch_size: 1
   ckpt_every_steps: 1000
   val_every_steps: 1000
@@ -61,7 +61,7 @@ distributed:
   tp_size: 1
   cp_size: 1
   pp_size: 1
-  ep_size: 8
+  ep_size: 32
   sequence_parallel: false
   activation_checkpointing: true
   reshard_after_forward: true
@@ -139,6 +139,6 @@ optimizer:
 ci:
   nemo_ci_schedule: release
   recipe_owner: HuiyingLi
-  nodes: 2
+  nodes: 8
   cluster_tag: gb200
   time: "01:00:00"
