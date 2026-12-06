@@ -152,6 +152,21 @@ def test_load_pipeline_passes_transformer_subfolder(monkeypatch):
     assert calls[0]["transformer_subfolder"] == "transformer_full"
 
 
+def test_load_pipeline_applies_scheduler_config_overrides(monkeypatch):
+    from diffusers import FlowMatchEulerDiscreteScheduler
+
+    cfg = _patch_load_pipeline(monkeypatch, custom=False)
+    cfg.model.scheduler_config_overrides = _Node(use_dynamic_shifting=True, shift_terminal=0.1)
+    pipe = SimpleNamespace(scheduler=FlowMatchEulerDiscreteScheduler(use_dynamic_shifting=False))
+    monkeypatch.setattr(NeMoAutoDiffusionPipeline, "from_pretrained", classmethod(lambda cls, model_id, **kwargs: pipe))
+    monkeypatch.setattr(gen, "load_checkpoint_into_pipeline", lambda p, c: None)
+    monkeypatch.setattr(gen, "load_lora_weights_into_pipeline", lambda p, c: None)
+
+    assert gen.load_pipeline(cfg, None) is pipe
+    assert pipe.scheduler.config.use_dynamic_shifting is True
+    assert pipe.scheduler.config.shift_terminal == 0.1
+
+
 def test_load_lora_weights_filters_hf_metadata_before_constructing_config(tmp_path, monkeypatch):
     """HF metadata must not become constructor kwargs or hide the recorded LoRA settings."""
     from safetensors.torch import load_file, save_file
