@@ -107,6 +107,9 @@ jobs:
           path: FW-CI-templates
           persist-credentials: false
 
+      - name: Check installed tools and example resources
+        run: python -I .github/scripts/check-packaged-resources.py
+
       - name: Check imports for nemo_automodel
         uses: ./FW-CI-templates/.github/actions/check-imports
         env:
@@ -252,6 +255,9 @@ jobs:
           ref: f47f58bcf571d7dee8678e0fc5f6eec7800dadd4  # pragma: allowlist secret
           path: FW-CI-templates
           persist-credentials: false
+
+      - name: Check installed tools and example resources
+        run: ./venv/bin/python -I .github/scripts/check-packaged-resources.py
 
       - name: Check imports for nemo_automodel
         uses: ./FW-CI-templates/.github/actions/check-imports
@@ -539,6 +545,9 @@ jobs:
           path: FW-CI-templates
           persist-credentials: false
 
+      - name: Check installed tools and example resources
+        run: ./venv/bin/python -I .github/scripts/check-packaged-resources.py
+
       - name: Check imports for nemo_automodel
         uses: ./FW-CI-templates/.github/actions/check-imports
         with:
@@ -594,6 +603,9 @@ jobs:
           ref: f47f58bcf571d7dee8678e0fc5f6eec7800dadd4  # pragma: allowlist secret
           path: FW-CI-templates
           persist-credentials: false
+
+      - name: Check installed tools and example resources
+        run: ./venv/bin/python -I .github/scripts/check-packaged-resources.py
 
       - name: Check imports for nemo_automodel
         uses: ./FW-CI-templates/.github/actions/check-imports
