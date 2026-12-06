@@ -93,6 +93,7 @@ from nemo_automodel.components.models.common.packing import (
     configure_packing_for_models,
     validate_thd_packing_support,
 )
+from nemo_automodel.components.moe.router_metrics import moe_console_summary
 from nemo_automodel.components.quantization.fp8 import build_fp8_config
 from nemo_automodel.components.training.model_output_utils import get_final_hidden_states
 from nemo_automodel.components.training.rng import ScopedRNG, StatefulRNG
@@ -760,6 +761,14 @@ class FinetuneRecipeForVLM(BaseRecipe):
         # Log model, parameter counts, norms, optimizer and scheduler
         self._log_model_and_optimizer_details(self.model_parts, self.optimizer, self.lr_scheduler)
 
+        # Per-step MoE router state: metrics, expert-load dumps, routing traces and the global aux loss's counts.
+        self.moe_router_metrics = self.cfg.moe_metrics.build(
+            self.model_parts,
+            dp_cp_group=self._get_dp_group(include_cp=True),
+            pp_group=self._get_pp_group(),
+            output_dir=str(pathlib.Path(self.checkpointer.config.checkpoint_dir) / "moe_routing"),
+        )
+
         restore_from = self.cfg.get("checkpoint.restore_from", None)
 
         # Initialize JSONL loggers
@@ -1248,6 +1257,7 @@ class FinetuneRecipeForVLM(BaseRecipe):
 
         num_batches = len(batches)
         self._set_moe_aux_loss_backward_scale(num_batches=num_batches, num_label_tokens=num_label_tokens)
+        self.moe_router_metrics.start_step(self.step_scheduler.step)
 
         loss_buffer = []
 
@@ -1263,6 +1273,9 @@ class FinetuneRecipeForVLM(BaseRecipe):
 
             if i == 0:
                 prepare_after_first_microbatch()
+
+        # Collective on every rank; reads the routing bias this step's microbatches used.
+        moe_metrics = self.moe_router_metrics.finish_step(self.step_scheduler.step)
 
         synchronize_tp_replica_gradients(self.model_parts, self.device_mesh)
         grad_norm = scale_grads_and_clip_grad_norm(
@@ -1361,10 +1374,12 @@ class FinetuneRecipeForVLM(BaseRecipe):
             # Share of the step's pack capacity holding tokens. Packs are padded only to the longest pack
             # in the batch, so the capacity comes from pack_size rather than from the padded shape.
             metrics["pack_fill"] = num_tokens_in_batch / (num_packs * self.pack_size)
+        metrics.update(moe_metrics.scalars)
         return MetricsSample(
             step=self.step_scheduler.step,
             epoch=self.step_scheduler.epoch,
             metrics=metrics,
+            images=moe_metrics.images,
         )
 
     @torch.no_grad()
@@ -1493,7 +1508,10 @@ class FinetuneRecipeForVLM(BaseRecipe):
         # Log to remote services (WandB, MLflow) according to step_scheduler frequency
         if self.step_scheduler.is_remote_logging_step:
             if _HAS_WANDB and wandb.run is not None:
-                wandb.log(log_data.to_dict(), step=self.step_scheduler.step)
+                wandb.log(
+                    log_data.to_dict() | {name: wandb.Image(image) for name, image in log_data.images.items()},
+                    step=self.step_scheduler.step,
+                )
             trackio_logger = getattr(self, "trackio_logger", None)
             if trackio_logger is not None:
                 trackio_logger.log_metrics(log_data.to_dict(), step=self.step_scheduler.step)
@@ -1517,6 +1535,9 @@ class FinetuneRecipeForVLM(BaseRecipe):
                 log_data.metrics["num_label_tokens"],
             )
         )
+        moe_summary = moe_console_summary(log_data.metrics)
+        if moe_summary is not None:
+            logging.info("step {} | {}".format(log_data.step, moe_summary))
         torch.cuda.reset_peak_memory_stats()
 
 

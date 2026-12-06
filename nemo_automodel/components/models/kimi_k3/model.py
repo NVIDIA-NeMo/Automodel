@@ -82,7 +82,7 @@ from nemo_automodel.components.models.kimi_k3.state_dict_adapter import KimiK3St
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.experts import GroupedExperts, GroupedExpertsDeepEP
 from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
-from nemo_automodel.components.moe.layers import FakeBalancedGate, Gate, MoE
+from nemo_automodel.components.moe.layers import FakeBalancedGate, Gate, MoE, RoutedTokens, sequence_count
 from nemo_automodel.components.moe.router_replay import replay_selection
 from nemo_automodel.components.utils.model_utils import squeeze_input_for_thd
 from nemo_automodel.shared.embedding_padding import zero_embedding_row_
@@ -1592,23 +1592,26 @@ class KimiK3Gate(Gate):
         hidden_states: torch.Tensor,
         token_mask: torch.Tensor,
         cp_mesh: Any = None,
+        num_sequences: int = 1,
     ) -> tuple[torch.Tensor, torch.Tensor, None]:
         """Route local token states and return fp32 top-k weights.
 
         Args:
             hidden_states: Tensor of shape [tokens, hidden] containing this rank's
                 local token states.
-            token_mask: Boolean tensor of shape [tokens]. Kimi K3 currently routes
-                every supplied token, so this mask is unused.
-            cp_mesh: Optional context-parallel mesh. Kimi K3 currently operates on
-                already-local token states, so this mesh is unused.
+            token_mask: Boolean tensor of shape [tokens]. Kimi K3 routes every
+                supplied token; the mask only excludes padding from router statistics
+                and the optional router losses.
+            cp_mesh: Optional context-parallel mesh over which the optional router
+                losses reduce their per-sequence statistics.
+            num_sequences: Number of sequences in ``hidden_states``; each holds
+                ``tokens / num_sequences`` contiguous tokens.
 
         Returns:
             Tuple containing fp32 routing weights of shape
             [tokens, activated_experts], expert indices of shape
             [tokens, activated_experts], and ``None`` for auxiliary loss.
         """
-        del token_mask, cp_mesh
         with torch.autocast(device_type=hidden_states.device.type, enabled=False):
             logits = F.linear(hidden_states.float(), self.weight.float(), None)
         if self.score_func == "sigmoid_with_bias":
@@ -1635,7 +1638,14 @@ class KimiK3Gate(Gate):
         weights = scores.gather(1, indices)
         if self.topk > 1 and self.norm_topk_prob:
             weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
-        return weights * self.route_scale, indices, None
+        routed = RoutedTokens(
+            hidden_states=hidden_states,
+            logits=logits,
+            indices=indices,
+            token_mask=token_mask,
+            num_sequences=num_sequences,
+        )
+        return self._apply_step_terms(routed, weights * self.route_scale, None, None, cp_mesh), indices, None
 
 
 class KimiK3MoE(MoE):
@@ -1724,7 +1734,7 @@ class KimiK3MoE(MoE):
             else torch.ones(identity.shape[0], dtype=torch.bool, device=identity.device)
         )
         gate_cp_mesh = cp_mesh if cp_mesh is not None else self.cp_mesh
-        weights, indices, _ = self.gate(identity, token_mask, gate_cp_mesh)
+        weights, indices, _ = self.gate(identity, token_mask, gate_cp_mesh, num_sequences=sequence_count(shape))
         routed_input = self.routed_expert_down_proj(identity)
         # Shared-expert overlap (BackendConfig.shared_expert_overlap): the shared experts only
         # depend on ``identity``, so launch them on the side stream before the routed path and

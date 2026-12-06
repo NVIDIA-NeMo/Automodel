@@ -24,7 +24,7 @@ from nemo_automodel.components.attention.utils import (
 from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module
 from nemo_automodel.components.models.muse_spark.config import MuseSpark1xOmniConfig
 from nemo_automodel.components.moe.config import MoEConfig
-from nemo_automodel.components.moe.layers import FakeBalancedGate, Gate, MoE
+from nemo_automodel.components.moe.layers import FakeBalancedGate, Gate, MoE, RoutedTokens, sequence_count
 
 _NormArgs = ParamSpec("_NormArgs")
 _NormOutput = TypeVar("_NormOutput")
@@ -634,19 +634,22 @@ class MuseSparkGate(Gate):
         hidden_states: torch.Tensor,
         token_mask: torch.Tensor,
         cp_mesh: Any = None,
+        num_sequences: int = 1,
     ) -> tuple[torch.Tensor, torch.Tensor, None]:
         """Route local states with FP32 logits and selection arithmetic.
 
         Args:
             hidden_states: Tensor of shape [tokens, hidden].
-            token_mask: Boolean tensor of shape [tokens]; unused by this router.
-            cp_mesh: Optional context-parallel mesh; unused by this router.
+            token_mask: Boolean tensor of shape [tokens]; routing ignores it, router
+                statistics and the optional router losses skip padding tokens.
+            cp_mesh: Optional context-parallel mesh of the optional router losses.
+            num_sequences: Number of sequences in ``hidden_states``; each holds
+                ``tokens / num_sequences`` contiguous tokens.
 
         Returns:
             FP32 weights and integer indices of shape [tokens, topk], followed
             by None for auxiliary loss.
         """
-        del token_mask, cp_mesh
         with torch.autocast(device_type=hidden_states.device.type, enabled=False):
             logits = F.linear(hidden_states.float(), self.weight.float(), None)
         scores = torch.sigmoid(logits * self.router_output_multiplier)
@@ -657,7 +660,14 @@ class MuseSparkGate(Gate):
         indices = selection_scores.topk(self.topk, dim=-1, sorted=False).indices
         weights = scores.gather(1, indices)
         weights = weights / (weights.sum(dim=-1, keepdim=True) + self.division_eps)
-        return weights * self.route_scale, indices, None
+        routed = RoutedTokens(
+            hidden_states=hidden_states,
+            logits=logits * self.router_output_multiplier,
+            indices=indices,
+            token_mask=token_mask,
+            num_sequences=num_sequences,
+        )
+        return self._apply_step_terms(routed, weights * self.route_scale, None, None, cp_mesh), indices, None
 
 
 def build_muse_spark_moe_config(
@@ -752,7 +762,12 @@ class MuseSparkMoE(MoE):
             if padding_mask is not None
             else torch.ones(tokens.shape[0], dtype=torch.bool, device=tokens.device)
         )
-        weights, indices, _ = self.gate(tokens, token_mask, cp_mesh if cp_mesh is not None else self.cp_mesh)
+        weights, indices, _ = self.gate(
+            tokens,
+            token_mask,
+            cp_mesh if cp_mesh is not None else self.cp_mesh,
+            num_sequences=sequence_count(shape),
+        )
         if self.fc1_latent_proj is None or self.fc2_latent_proj is None:
             raise RuntimeError("Muse Spark Open requires latent pooler and unpooler projections")
         expert_input = self.pre_expert_norm(self.fc1_latent_proj(tokens))

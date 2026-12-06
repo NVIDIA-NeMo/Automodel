@@ -104,6 +104,7 @@ from nemo_automodel.components.models.common.packing import (
     configure_packing_for_models,
     validate_thd_packing_support,
 )
+from nemo_automodel.components.moe.router_metrics import moe_console_summary
 from nemo_automodel.components.quantization.fp8 import build_fp8_config
 from nemo_automodel.components.speculative.mtp import compute_mtp_prefix_hits, simulated_accept_length
 from nemo_automodel.components.training.benchmark_summary import BenchmarkSummary
@@ -938,13 +939,13 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         # Handle delayed fake-quant toggling for QAT if configured
         self._qat_disable_fn, self._qat_enable_fn, self._qat_enable_after = self._setup_qat(self.cfg, self.model_parts)
 
-        # Enable MoE load balance tracking if configured
-        moe_metrics_cfg = self.cfg.get("moe_metrics", None)
-        if moe_metrics_cfg and moe_metrics_cfg.get("enabled", False):
-            from nemo_automodel.components.moe.load_balance_metrics import enable_load_balance_tracking
-
-            for mp in self.model_parts:
-                enable_load_balance_tracking(mp)
+        # Per-step MoE router state: metrics, expert-load dumps, routing traces and the global aux loss's counts.
+        self.moe_router_metrics = self.cfg.moe_metrics.build(
+            self.model_parts,
+            dp_cp_group=self._get_dp_group(include_cp=True),
+            pp_group=self._get_pp_group(),
+            output_dir=str(pathlib.Path(self.checkpointer.config.checkpoint_dir) / "moe_routing"),
+        )
 
         self.mfu_calculator = self._setup_mfu(self.model_parts[0], recipe_autocast_dtype=self._forward_autocast_dtype)
 
@@ -995,55 +996,6 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
 
         # Log step scheduler details
         self._log_step_scheduler_details(self.step_scheduler)
-
-    def _collect_moe_load_balance(self):
-        """Collect MoE load balance metrics with DP all-reduce.
-
-        Must be called on ALL ranks (the all-reduce is collective).
-        Stores the result in ``self._moe_layer_loads`` for rank-0 logging.
-        """
-        moe_metrics_cfg = self.cfg.get("moe_metrics", None)
-        if not (moe_metrics_cfg and moe_metrics_cfg.get("enabled", False)):
-            self._moe_layer_loads = None
-            return
-
-        from nemo_automodel.components.moe.load_balance_metrics import collect_expert_loads
-
-        dp_group = self._get_dp_group(include_cp=True)
-        all_loads: dict = {}
-        for mp in self.model_parts:
-            all_loads.update(collect_expert_loads(mp, dp_group=dp_group))
-        self._moe_layer_loads = all_loads if all_loads else None
-
-    def _log_moe_metrics(self, step: int, wandb_log_fn) -> None:
-        """Log MoE load balance metrics to wandb.
-
-        Call after :meth:`_collect_moe_load_balance`.  Only logs when
-        ``_moe_layer_loads`` is populated and a wandb log function is provided.
-
-        Args:
-            step: Current training/benchmark step for wandb x-axis.
-            wandb_log_fn: Callable like ``wandb.log`` or ``wandb_run.log``.
-        """
-        if not getattr(self, "_moe_layer_loads", None):
-            return
-
-        from nemo_automodel.components.moe.load_balance_metrics import (
-            compute_brief_metrics,
-            compute_detailed_metrics,
-        )
-
-        moe_metrics_cfg = self.cfg.get("moe_metrics", None)
-        mode = moe_metrics_cfg.get("mode", "brief") if moe_metrics_cfg else "brief"
-        top_k = moe_metrics_cfg.get("top_k_experts", 0) if moe_metrics_cfg else 0
-        if mode == "detailed":
-            detailed_every = moe_metrics_cfg.get("detailed_every_steps", None) if moe_metrics_cfg else None
-            if detailed_every is None or step % detailed_every == 0:
-                wandb_log_fn(compute_detailed_metrics(self._moe_layer_loads, top_k=top_k), step=step)
-            else:
-                wandb_log_fn(compute_brief_metrics(self._moe_layer_loads, top_k=top_k), step=step)
-        else:
-            wandb_log_fn(compute_brief_metrics(self._moe_layer_loads, top_k=top_k), step=step)
 
     def _configure_pipeline_loss_fn(self):
         if self.pp is None or not self.pp.info.has_last_stage:
@@ -1188,8 +1140,6 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                     if self.partial_cuda_graph_manager is not None and self._partial_cuda_graph_capture_pending:
                         self.partial_cuda_graph_manager.capture()
                         self._partial_cuda_graph_capture_pending = False
-                    # Collect MoE load balance metrics (all ranks participate in all-reduce)
-                    self._collect_moe_load_balance()
                     # log
                     self.log_train_metrics(train_log_data)
                     self._update_progress_bar(pbar, train_log_data.metrics)
@@ -1648,6 +1598,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
 
         num_batches = len(batches)
         self._set_moe_aux_loss_backward_scale(num_batches=num_batches, num_label_tokens=num_label_tokens)
+        self.moe_router_metrics.start_step(self.step_scheduler.step)
 
         loss_buffer = []
 
@@ -1663,6 +1614,9 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
 
             if i == 0:
                 prepare_after_first_microbatch()
+
+        # Collective on every rank; reads the routing bias this step's microbatches used.
+        moe_metrics = self.moe_router_metrics.finish_step(self.step_scheduler.step)
 
         synchronize_tp_replica_gradients(self.model_parts, self.device_mesh)
         grad_norm = clip_grads_for_optimizers(
@@ -1753,11 +1707,13 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             for name, count in zip(self.domain_mixture.names, domain_label_counts.tolist()):
                 metrics[f"domain_mixture/{name}_label_tokens"] = count
                 metrics[f"domain_mixture/{name}_label_fraction"] = count / total_domain_labels
+        metrics.update(moe_metrics.scalars)
 
         return MetricsSample(
             step=self.step_scheduler.step,
             epoch=self.step_scheduler.epoch,
             metrics=metrics,
+            images=moe_metrics.images,
         )
 
     @torch.no_grad()
@@ -2006,28 +1962,16 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         trackio_logger = getattr(self, "trackio_logger", None)
         if self.step_scheduler.is_remote_logging_step:
             if _HAS_WANDB and wandb.run is not None:
-                wandb.log(log_data.to_dict(), step=self.step_scheduler.step)
+                wandb.log(
+                    log_data.to_dict() | {name: wandb.Image(image) for name, image in log_data.images.items()},
+                    step=self.step_scheduler.step,
+                )
             if trackio_logger is not None:
                 trackio_logger.log_metrics(log_data.to_dict(), step=self.step_scheduler.step)
             if _HAS_MLFLOW and mlflow.active_run() is not None:
                 mlflow.log_metrics(to_float_metrics(log_data.to_dict()), step=log_data.step)
             if self.comet_logger is not None:
                 self.comet_logger.log_metrics(log_data.to_dict(), step=log_data.step)
-
-        # Log MoE load balance metrics (already collected/reduced on all ranks)
-        if self.step_scheduler.is_remote_logging_step:
-            if _HAS_WANDB and wandb.run is not None:
-                self._log_moe_metrics(self.step_scheduler.step, wandb.log)
-            if trackio_logger is not None:
-                self._log_moe_metrics(self.step_scheduler.step, trackio_logger.log_metrics)
-            if self.comet_logger is not None:
-                self._log_moe_metrics(
-                    self.step_scheduler.step, lambda m, step: self.comet_logger.log_metrics(m, step=step)
-                )
-            if _HAS_MLFLOW and mlflow.active_run() is not None:
-                self._log_moe_metrics(
-                    self.step_scheduler.step, lambda m, step: mlflow.log_metrics(to_float_metrics(m), step=step)
-                )
 
         # JSONL training log (always log for detailed local records)
         self.metric_logger_train.log(log_data)
@@ -2051,6 +1995,9 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                 log_data.metrics["mfu"],
             )
         )
+        moe_summary = moe_console_summary(log_data.metrics)
+        if moe_summary is not None:
+            logging.info("step {} | {}".format(log_data.step, moe_summary))
         torch.cuda.reset_peak_memory_stats()
 
 

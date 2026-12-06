@@ -41,7 +41,7 @@ from nemo_automodel.components.models.ergo import kernels
 from nemo_automodel.components.models.ergo.config import ErgoConfig
 from nemo_automodel.components.models.ergo.rope import ErgoRotaryFrequencies
 from nemo_automodel.components.moe.config import MoEConfig
-from nemo_automodel.components.moe.layers import MoE
+from nemo_automodel.components.moe.layers import MoE, sequence_count
 from nemo_automodel.components.moe.state_dict_utils import get_expert_slice_for_rank
 
 # Registered names of the modules whose parameters keep FP32 storage and FP32 compute under a lower-precision
@@ -397,7 +397,7 @@ class ErgoMoE(MoE):
         valid = torch.ones(flat.shape[0], device=x.device, dtype=torch.bool)
         if padding_mask is not None and not self.route_padding:
             valid = ~padding_mask.reshape(-1).bool()
-        weights, indices, _ = self.gate(flat, valid, self.cp_mesh)
+        weights, indices, _ = self.gate(flat, valid, self.cp_mesh, num_sequences=sequence_count(x.shape))
         routed = self.experts(flat, valid, weights, indices, per_expert_output=self.experts.output_transform)
         # The shared expert remains defined for padding rows; the shared loss
         # mask excludes those rows and attention cannot consume padding keys.

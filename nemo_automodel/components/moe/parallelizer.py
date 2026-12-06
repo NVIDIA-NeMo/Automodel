@@ -182,40 +182,41 @@ def _preserve_gate_load_during_recompute(
     block: nn.Module,
     context_fn: Callable[[], tuple[AbstractContextManager, AbstractContextManager]] | None = None,
 ) -> Callable[[], tuple[AbstractContextManager, AbstractContextManager]] | None:
-    """Keep checkpoint recomputation from accumulating MoE gate load twice.
+    """Keep checkpoint recomputation from committing MoE gate step state twice.
 
-    Activation checkpointing replays the block during backward. The gate's
-    cumulative expert load is optimizer-step state, so the replay must start
-    from the same state as the original forward without committing its update.
+    Activation checkpointing replays the block during backward. The gate's cumulative
+    expert load, its router statistics and its global aux-loss counts are optimizer-step
+    state, so the replay must start from the state the original forward saw (the global
+    aux loss then recomputes the same value) and must not commit its own update. The gate
+    replaces that state on every forward instead of modifying it, so restoring the saved
+    objects is enough.
     """
     moe = _get_moe_module(block)
     gate = getattr(moe, "gate", None)
-    if not isinstance(gate, nn.Module) or not hasattr(gate, "_cumulative_expert_load"):
+    if not isinstance(gate, Gate):
         return context_fn
     gate_ref = weakref.ref(gate)
 
     def checkpoint_context_fn() -> tuple[AbstractContextManager, AbstractContextManager]:
         forward_context, recompute_context = context_fn() if context_fn is not None else (nullcontext(), nullcontext())
         gate = gate_ref()
-        preserve_load = gate is not None and gate.training and getattr(gate, "bias_update_factor", 0) > 0
-        current_load = gate._cumulative_expert_load if preserve_load else None
-        load_before_forward = current_load.clone() if current_load is not None else None
+        state_before_forward = gate.checkpoint_step_state() if gate is not None and gate.training else None
 
         @contextmanager
         def recompute():
             gate = gate_ref()
-            if not preserve_load or gate is None:
+            if state_before_forward is None or gate is None:
                 with recompute_context:
                     yield
                 return
 
-            load_after_forward = gate._cumulative_expert_load
-            gate._cumulative_expert_load = load_before_forward
+            state_after_forward = gate.checkpoint_step_state()
+            gate.restore_step_state(state_before_forward)
             try:
                 with recompute_context:
                     yield
             finally:
-                gate._cumulative_expert_load = load_after_forward
+                gate.restore_step_state(state_after_forward)
 
         return forward_context, recompute()
 
@@ -1129,6 +1130,9 @@ def apply_fsdp(
     for block in _iter_moe_blocks(model, _model):
         moe_module = _get_moe_module(block)
         gate = getattr(moe_module, "gate", None)
+        if isinstance(gate, Gate):
+            # The global aux loss sums expert load over every data- and context-parallel rank.
+            gate.dp_cp_mesh = fsdp_mesh
         if isinstance(gate, Gate) and gate.e_score_correction_bias is not None:
             # FSDP2 does not convert buffers to DTensors. Replicate the routing
             # bias over the full DP/CP mesh so its existing Partial-to-Replicate

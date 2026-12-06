@@ -60,7 +60,7 @@ from nemo_automodel.components.models.ernie5_5.layers import ernie_situ
 from nemo_automodel.components.models.ernie5_5.mtp_router import Ernie5_5MTPRouterState
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.experts import GroupedExperts, GroupedExpertsDeepEP
-from nemo_automodel.components.moe.layers import MLP, Gate, MoE
+from nemo_automodel.components.moe.layers import MLP, Gate, MoE, RoutedTokens, sequence_count
 
 # The supported pairs of ``BackendConfig.experts`` and ``BackendConfig.dispatcher``.
 _EXPERT_BACKENDS = (("torch", "torch"), ("torch_mm", "hybridep"))
@@ -130,6 +130,9 @@ class Ernie5_5Gate(Gate):
     mixed precision is the responsibility of the model that owns the gate.
     """
 
+    # The fused routing kernel does not return logits; only expert loads are recorded.
+    exposes_router_logits = False
+
     def __init__(self, config: MoEConfig) -> None:
         """Validate the configuration and create the second gate matrix and the per-expert scales.
 
@@ -139,8 +142,8 @@ class Ernie5_5Gate(Gate):
                 buffer.
 
         Raises:
-            ValueError: If ``config`` does not meet these requirements or enables the auxiliary loss, a gate bias
-                or routing replay.
+            ValueError: If ``config`` does not meet these requirements or enables an auxiliary or router loss, a
+                gate bias or routing replay.
         """
         if config.gate_dtype != torch.float32:
             raise ValueError("ERNIE 5.5 requires FP32 gate storage")
@@ -152,6 +155,8 @@ class Ernie5_5Gate(Gate):
             raise ValueError("ERNIE 5.5 requires FP32 routing weights")
         if config.aux_loss_coeff != 0 or config.router_bias or config.enable_routing_replay:
             raise ValueError("Auxiliary loss, gate bias and routing replay are not supported")
+        if config.seq_aux_loss_coeff or config.global_aux_loss_coeff or config.z_loss_coeff:
+            raise ValueError("ERNIE 5.5 routing does not expose router logits, so the router losses are not supported")
         if not (config.force_e_score_correction_bias or config.gate_bias_update_factor > 0):
             raise ValueError("ERNIE 5.5 requires the selection correction-bias buffer")
         super().__init__(config, gate_precision=torch.float32)
@@ -168,6 +173,7 @@ class Ernie5_5Gate(Gate):
         x: torch.Tensor,
         token_mask: torch.Tensor,
         cp_mesh: DeviceMesh | None,
+        num_sequences: int = 1,
         *,
         routing_state: Ernie5_5MTPRouterState | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, None]:
@@ -177,6 +183,8 @@ class Ernie5_5Gate(Gate):
             x: Local token states of shape [tokens, hidden].
             token_mask: Boolean valid-token mask of shape [tokens].
             cp_mesh: Context mesh; auxiliary loss is unsupported and it is unused.
+            num_sequences: Number of sequences in ``x``; each holds ``tokens / num_sequences``
+                contiguous tokens.
             routing_state: Optional independent MTP correction bias of shape [experts].
 
         Returns:
@@ -212,16 +220,17 @@ class Ernie5_5Gate(Gate):
         # Loads are accumulated for the bias update only in training with gradients enabled, so that a forward
         # under no_grad is not counted.
         accumulate = self.bias_update_factor > 0 and self.training and torch.is_grad_enabled()
-        if self._track_load_balance or accumulate:
+        expert_load = None
+        if accumulate:
             expert_load = self._compute_expert_load(indices, token_mask).detach()
-            if self._track_load_balance:
-                self._last_expert_load = expert_load
-            if accumulate:
-                if self._cumulative_expert_load is None:
-                    self._cumulative_expert_load = expert_load
-                else:
-                    self._cumulative_expert_load = self._cumulative_expert_load + expert_load
-        return weights, indices, None
+            if self._cumulative_expert_load is None:
+                self._cumulative_expert_load = expert_load
+            else:
+                self._cumulative_expert_load = self._cumulative_expert_load + expert_load
+        routed = RoutedTokens(
+            hidden_states=x, logits=None, indices=indices, token_mask=token_mask, num_sequences=num_sequences
+        )
+        return self._apply_step_terms(routed, weights, expert_load, None, None), indices, None
 
     def init_weights(self, buffer_device: torch.device, init_std: float = 0.02) -> None:
         """Initialize both gates and learned expert scales after meta materialization.
@@ -478,7 +487,7 @@ class Ernie5_5MoE(MoE):
             else torch.ones(x.shape[0], dtype=torch.bool, device=x.device)
         )
         if routing_state is None:
-            weights, indices, _ = self.gate(x, token_mask, None)
+            weights, indices, _ = self.gate(x, token_mask, None, sequence_count(shape))
         else:
             weights, indices, _ = self.gate(x, token_mask, None, routing_state=routing_state)
         latent = self.fc1_latent_proj(x)

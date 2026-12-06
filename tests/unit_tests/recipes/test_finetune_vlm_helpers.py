@@ -19,6 +19,7 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 import torch
 import torch.nn as nn
@@ -37,6 +38,7 @@ from nemo_automodel.components.loss.masked_ce import MaskedCrossEntropy
 from nemo_automodel.components.models.common.packing import PackingCapabilities
 from nemo_automodel.components.models.qwen3_5.packing import HostTensor
 from nemo_automodel.components.moe.megatron.moe_utils import MoEAuxLossAutoScaler
+from nemo_automodel.components.moe.router_metrics import MoEMetricsConfig, MoEStepMetrics
 from nemo_automodel.components.optim.optimizer import LRSchedulerConfig, build_optimizer_config
 from nemo_automodel.components.training.step_scheduler import StepSchedulerConfig
 from nemo_automodel.recipes._typed_config import (
@@ -448,6 +450,9 @@ def test_run_train_step_supports_tensor_outputs(monkeypatch: pytest.MonkeyPatch,
     recipe._dp_allreduce = lambda tensor, include_cp=False: tensor
     recipe._get_dp_group_size = lambda include_cp=True: 1
     recipe._get_cp_group_size = lambda: 1
+    recipe.moe_router_metrics = MoEMetricsConfig().build(
+        recipe.model_parts, dp_cp_group=None, pp_group=None, output_dir=""
+    )
 
     batches = [
         {
@@ -596,6 +601,9 @@ def _build_pp_recipe_for_optim_step(num_label_tokens_in_batch: int):
     recipe._dp_allreduce = lambda tensor, include_cp=False: tensor
     recipe._get_dp_group_size = lambda include_cp=True: 1
     recipe._get_cp_group_size = lambda: 1
+    recipe.moe_router_metrics = MoEMetricsConfig().build(
+        recipe.model_parts, dp_cp_group=None, pp_group=None, output_dir=""
+    )
 
     # Build a batch whose (labels != -100).sum() == num_label_tokens_in_batch.
     seq = [1] * num_label_tokens_in_batch + [-100] * (4 - num_label_tokens_in_batch)
@@ -669,6 +677,42 @@ def test_run_train_step_clears_first_microbatch_after_first_batch(monkeypatch):
 
     assert events == ["prepare", "forward_0", "after_first", "final", "forward_1"]
     assert MoEAuxLossAutoScaler.main_loss_backward_scale.item() == pytest.approx(1.0)
+
+
+@pytest.mark.cuda(False)
+def test_run_train_step_brackets_the_microbatches_with_moe_router_metrics(monkeypatch):
+    """The step's router records open before the first microbatch and close after the last backward."""
+    recipe, batches = _build_pp_recipe_for_optim_step(num_label_tokens_in_batch=2)
+    events = []
+    heatmap = np.zeros((2, 2, 3), dtype=np.uint8)
+
+    class _RouterMetrics:
+        def start_step(self, step: int) -> None:
+            events.append(("start", step))
+
+        def finish_step(self, step: int) -> MoEStepMetrics:
+            events.append(("finish", step))
+            return MoEStepMetrics(
+                scalars={"moe/aux_loss_mean": 1.5, "moe/cv_mean": 0.25}, images={"moe/expert_load": heatmap}
+            )
+
+    def fake_forward_backward_step(idx, batch, loss_buffer, num_label_tokens, num_batches):
+        events.append(("microbatch", idx))
+        loss_buffer.append(torch.tensor(1.0))
+
+    _patch_pp_optim_step_dependencies(monkeypatch)
+    monkeypatch.setattr(
+        "nemo_automodel.recipes.vlm.finetune.synchronize_tp_replica_gradients",
+        lambda model_parts, device_mesh: events.append("tp_sync"),
+    )
+    recipe._forward_backward_step = fake_forward_backward_step
+    recipe.moe_router_metrics = _RouterMetrics()
+
+    sample = recipe._run_train_optim_step(batches * 2, max_grad_norm=1.0)
+
+    assert events == [("start", 0), ("microbatch", 0), ("microbatch", 1), ("finish", 0), "tp_sync"]
+    assert sample.metrics["moe/aux_loss_mean"] == 1.5 and sample.metrics["moe/cv_mean"] == 0.25
+    assert sample.images == {"moe/expert_load": heatmap}
 
 
 @pytest.mark.cpu_only
@@ -805,6 +849,24 @@ def test_log_train_metrics_shows_pack_fill_next_to_loss(monkeypatch, caplog, pac
         recipe.log_train_metrics(MetricsSample(step=7, epoch=0, metrics=metrics | {"num_label_tokens": 8}))
 
     assert expected in caplog.text
+
+
+def test_log_train_metrics_prints_the_moe_summary(monkeypatch, caplog):
+    recipe = FinetuneRecipeForVLM.__new__(FinetuneRecipeForVLM)
+    recipe.dist_env = SimpleNamespace(is_main=True)
+    recipe.step_scheduler = SimpleNamespace(step=7, is_remote_logging_step=False)
+    logged = []
+    recipe.metric_logger_train = SimpleNamespace(log=logged.append)
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)  # CPU-only test
+    metrics = {"loss": 1.25, "grad_norm": 0.5, "lr": 1e-4, "mem": 1.0, "tps": 10.0, "tps_per_gpu": 10.0}
+    moe_metrics = {"moe/seq_aux_loss_mean": 1.125, "moe/expert_utilization_max": 1.75}
+    log_data = MetricsSample(step=7, epoch=0, metrics=metrics | moe_metrics | {"num_label_tokens": 8})
+
+    with caplog.at_level(logging.INFO):
+        recipe.log_train_metrics(log_data)
+
+    assert "step 7 | moe | seq_aux_loss 1.1250 | utilization_max 1.7500" in caplog.text
+    assert logged == [log_data]
 
 
 # -----------------------------------------------------------------------------

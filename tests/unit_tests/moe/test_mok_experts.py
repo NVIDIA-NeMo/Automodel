@@ -585,11 +585,22 @@ def test_mok_packed_thd_dispatches_padding_as_physical_tokens(monkeypatch: pytes
     original_gate_forward = moe.gate.forward
 
     def capture_gate(
-        x: torch.Tensor, token_mask: torch.Tensor, cp_mesh: object
+        x: torch.Tensor, token_mask: torch.Tensor, cp_mesh: object, num_sequences: int = 1
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Record the gate call, then route like the original gate.
+
+        Args:
+            x: Tensor of shape [tokens, hidden] of router inputs.
+            token_mask: Boolean tensor of shape [tokens]; true for valid tokens.
+            cp_mesh: Context-parallel mesh, passed to the original gate.
+            num_sequences: Sequences in ``x``, passed to the original gate.
+
+        Returns:
+            Routing weights and expert indices of shape [tokens, K], and the aux loss or ``None``.
+        """
         captured["gate_x"] = x
         captured["gate_token_mask"] = token_mask
-        weights, indices, aux_loss = original_gate_forward(x, token_mask, cp_mesh)
+        weights, indices, aux_loss = original_gate_forward(x, token_mask, cp_mesh, num_sequences)
         captured["gate_weights"] = weights
         captured["gate_indices"] = indices
         return weights, indices, aux_loss
@@ -634,10 +645,21 @@ def test_mok_packed_thd_accepts_padding_between_sequences(monkeypatch: pytest.Mo
     original_gate_forward = moe.gate.forward
 
     def capture_gate(
-        x: torch.Tensor, token_mask: torch.Tensor, cp_mesh: object
+        x: torch.Tensor, token_mask: torch.Tensor, cp_mesh: object, num_sequences: int = 1
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Record the gate call, then route like the original gate.
+
+        Args:
+            x: Tensor of shape [tokens, hidden] of router inputs.
+            token_mask: Boolean tensor of shape [tokens]; true for valid tokens.
+            cp_mesh: Context-parallel mesh, passed to the original gate.
+            num_sequences: Sequences in ``x``, passed to the original gate.
+
+        Returns:
+            Routing weights and expert indices of shape [tokens, K], and the aux loss or ``None``.
+        """
         captured["token_mask"] = token_mask
-        return original_gate_forward(x, token_mask, cp_mesh)
+        return original_gate_forward(x, token_mask, cp_mesh, num_sequences)
 
     def fake_experts(
         x: torch.Tensor,
@@ -670,10 +692,21 @@ def test_mok_all_padding_still_enters_collective_dispatch(monkeypatch: pytest.Mo
     original_gate_forward = moe.gate.forward
 
     def capture_gate(
-        x: torch.Tensor, token_mask: torch.Tensor, cp_mesh: object
+        x: torch.Tensor, token_mask: torch.Tensor, cp_mesh: object, num_sequences: int = 1
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Record the gate call, then route like the original gate.
+
+        Args:
+            x: Tensor of shape [tokens, hidden] of router inputs.
+            token_mask: Boolean tensor of shape [tokens]; true for valid tokens.
+            cp_mesh: Context-parallel mesh, passed to the original gate.
+            num_sequences: Sequences in ``x``, passed to the original gate.
+
+        Returns:
+            Routing weights and expert indices of shape [tokens, K], and the aux loss or ``None``.
+        """
         gate_calls.append((x, token_mask))
-        weights, indices, aux_loss = original_gate_forward(x, token_mask, cp_mesh)
+        weights, indices, aux_loss = original_gate_forward(x, token_mask, cp_mesh, num_sequences)
         gate_outputs.append((weights, indices))
         return weights, indices, aux_loss
 
