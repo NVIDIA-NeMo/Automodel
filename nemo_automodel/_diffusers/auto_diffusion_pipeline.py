@@ -837,9 +837,12 @@ class NeMoAutoDiffusionPipeline:
                 instead of the ``transformer`` folder that ``model_index.json`` names, e.g.
                 ``"transformer_full"`` for LTX-2.5, whose default ``transformer`` folder holds
                 the distilled model. The class still comes from ``model_index.json``. Requires a
-                ``model_index.json`` checkpoint whose pipeline takes ``transformer`` as a required
-                argument, such as ``LTX2Pipeline``. Pipelines that declare it optional, such as
-                ``WanPipeline``, raise ``ValueError``: diffusers would load the default folder instead.
+                ``model_index.json`` checkpoint. With ``load_for_training`` and
+                ``components_to_load=["transformer"]`` only that transformer is loaded, as for
+                modular checkpoints. Otherwise the pipeline is assembled around it, which needs a
+                pipeline that takes ``transformer`` as a required argument, such as
+                ``LTX2Pipeline``; one that declares it optional, such as ``WanPipeline``, raises
+                ``ValueError`` because diffusers would load the default folder instead.
                 ``variant``, ``use_safetensors`` and ``low_cpu_mem_usage`` apply to it as to every
                 other component; ``device_map``, ``max_memory``, ``offload_folder``,
                 ``offload_state_dict`` and ``quantization_config`` raise ``ValueError``.
@@ -956,14 +959,26 @@ class NeMoAutoDiffusionPipeline:
                 replaced_components["transformer"] = transformer_cls.from_pretrained(
                     model_dir, subfolder=transformer_subfolder, torch_dtype=torch_dtype, **model_load_kwargs
                 )
-            # Use DiffusionPipeline.from_pretrained for auto-detection
-            pipe = DiffusionPipeline.from_pretrained(
-                model_dir,
-                *model_args,
-                torch_dtype=torch_dtype,
-                **replaced_components,
-                **kwargs,
+            transformer_only = (
+                transformer_subfolder is not None
+                and load_for_training
+                and components_to_load is not None
+                and list(components_to_load) == ["transformer"]
+                and active_transformer is None
             )
+            if transformer_only:
+                # Training needs only the denoiser. Assembling the pipeline would also load the text
+                # encoder and the other components in torch_dtype into host memory on every rank.
+                pipe = NeMoAutoDiffusionPipeline(transformer=replaced_components["transformer"])
+            else:
+                # Use DiffusionPipeline.from_pretrained for auto-detection
+                pipe = DiffusionPipeline.from_pretrained(
+                    model_dir,
+                    *model_args,
+                    torch_dtype=torch_dtype,
+                    **replaced_components,
+                    **kwargs,
+                )
             # diffusers replaces only components the pipeline's __init__ requires; one it declares
             # optional (WanPipeline's transformer) is loaded from model_index.json's folder instead.
             if transformer_subfolder is not None and pipe.transformer is not replaced_components["transformer"]:

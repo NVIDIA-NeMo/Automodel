@@ -1486,6 +1486,44 @@ def test_from_pretrained_transformer_subfolder_rejects_pipeline_that_drops_it(tm
         )
 
 
+@pytest.mark.parametrize(
+    ("pipeline_cls_name", "transformer_cls_name", "make_transformer"),
+    [
+        ("LTX2Pipeline", "LTX2VideoTransformer3DModel", _tiny_ltx2_transformer),
+        # Assembling WanPipeline would drop the subfolder transformer; loading it alone does not.
+        ("WanPipeline", "WanTransformer3DModel", _tiny_wan_transformer),
+    ],
+)
+def test_from_pretrained_transformer_subfolder_for_training_loads_only_it(
+    tmp_path, monkeypatch, pipeline_cls_name, transformer_cls_name, make_transformer
+):
+    # The training recipe needs only the denoiser; assembling the pipeline would also load the
+    # text encoder and the other components into host memory on every rank.
+    import nemo_automodel._diffusers.auto_diffusion_pipeline as adp
+
+    _write_two_transformer_checkpoint(tmp_path, transformer_cls_name, make_transformer, pipeline_cls_name)
+
+    class _NoAssembly:
+        @staticmethod
+        def from_pretrained(*args, **kwargs):
+            raise AssertionError("the pipeline was assembled")
+
+    monkeypatch.setattr(adp, "DiffusionPipeline", _NoAssembly)
+
+    pipe = adp.NeMoAutoDiffusionPipeline.from_pretrained(
+        str(tmp_path),
+        torch_dtype=torch.float32,
+        move_to_device=False,
+        components_to_load=["transformer"],
+        load_for_training=True,
+        transformer_subfolder="transformer_full",
+    )
+
+    assert isinstance(pipe, adp.NeMoAutoDiffusionPipeline)
+    assert [name for name, _ in adp._iter_pipeline_modules(pipe)] == ["transformer"]
+    assert all(torch.all(param == 2.0) for param in pipe.transformer.parameters())
+
+
 def test_from_pretrained_transformer_subfolder_requires_model_index(tmp_path):
     from nemo_automodel._diffusers.auto_diffusion_pipeline import NeMoAutoDiffusionPipeline
 
