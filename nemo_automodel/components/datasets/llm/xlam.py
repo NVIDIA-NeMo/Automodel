@@ -63,7 +63,7 @@ def _split_top_level(text: str) -> List[str]:
     return [part.strip() for part in parts]
 
 
-def _parse_param_type(raw_type) -> tuple[str, bool]:
+def _parse_param_type(raw_type: str) -> tuple[str, bool]:
     """Map an xLAM parameter type to a JSON schema type.
 
     xLAM writes parameter types as Python annotations with docstring qualifiers, e.g. ``"int"``,
