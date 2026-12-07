@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Useful model FLOPs for DeepSeek V4 text training."""
+"""Useful model FLOPs for DeepSeek V4 decoder training."""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ def _compressed_pairs(length: int, ratio: int, cap: int) -> int:
 
 
 def model_flops(config: DeepseekV4Config, *, gbs: int = 1, seq_len: int | None = None) -> float:
-    """Count useful GEMM FLOPs for text-only full-parameter training without MTP.
+    """Count useful decoder GEMM FLOPs for full-parameter training without MTP.
 
     Projections, active routed/shared experts, hyper-connection coefficient and
     residual mixing, and causal attention count forward and backward (6 per
@@ -45,8 +45,13 @@ def model_flops(config: DeepseekV4Config, *, gbs: int = 1, seq_len: int | None =
     formulas. Compressor projections run at every token, but have no backward
     pass when the sequence is too short to produce a complete pooled window.
 
+    A vision checkpoint counts its decoder only, as the other vision-language
+    formulas do. The vision tower is not counted, image pseudo-tokens count as
+    decoder tokens, and the bidirectional attention inside an image span counts
+    as causal.
+
     Args:
-        config: DeepSeek V4 text configuration with MTP disabled.
+        config: DeepSeek V4 configuration with MTP disabled.
         gbs: Number of sequences in the global optimizer step.
         seq_len: Tokens per sequence; defaults to max_position_embeddings.
 
@@ -54,14 +59,14 @@ def model_flops(config: DeepseekV4Config, *, gbs: int = 1, seq_len: int | None =
         Model FLOPs across all devices for one optimizer step.
 
     Raises:
-        ValueError: Vision, MTP, or invalid sequence/compression settings prevent
-            this text-only accounting.
+        ValueError: MTP, or invalid sequence/compression settings prevent this
+            accounting.
     """
     length = config.max_position_embeddings if seq_len is None else seq_len
     if length <= 0 or gbs <= 0:
         raise ValueError("DeepSeek V4 FLOPs require positive seq_len and gbs")
-    if config.vision_n_layers or config.num_nextn_predict_layers:
-        raise ValueError("DeepSeek V4 FLOPs require vision_n_layers=0 and num_nextn_predict_layers=0")
+    if config.num_nextn_predict_layers:
+        raise ValueError("DeepSeek V4 FLOPs require num_nextn_predict_layers=0")
     layers = config.num_hidden_layers
     ratios = config.compress_ratios or [0] * layers
     if len(ratios) < layers or any(ratio < 0 for ratio in ratios[:layers]):
