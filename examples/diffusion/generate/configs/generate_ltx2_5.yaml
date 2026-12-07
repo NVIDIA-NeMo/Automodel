@@ -1,3 +1,10 @@
+# inference.pipeline_kwargs.negative_prompt is copied from DEFAULT_NEGATIVE_PROMPT in
+# diffusers v0.43.0 (https://github.com/huggingface/diffusers, commit
+# 423ab90580b2847998591669b8326f47b6d14d8b, src/diffusers/pipelines/ltx2/utils.py;
+# Copyright 2026 Lightricks and The HuggingFace Team, Apache-2.0), which takes it from
+# https://github.com/Lightricks/LTX-2 at commit ae855f8538843825f9015a419cf4ba5edaf5eec2,
+# packages/ltx-pipelines/src/ltx_pipelines/utils/constants.py (Apache-2.0).
+
 model:
   pretrained_model_name_or_path: "Lightricks/LTX-2.5-Diffusers"
   # Generate with the full model the finetune recipes train (transformer/ is the distilled one).
