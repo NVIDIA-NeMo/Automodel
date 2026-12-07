@@ -107,9 +107,6 @@ def _probe_conversation() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     return messages, tools
 
 
-_JSON_ENCODES_STRING_ARGUMENTS: dict[tuple[type, str], bool] = {}
-
-
 def template_json_encodes_string_arguments(tokenizer: PreTrainedTokenizerBase, chat_template: str) -> bool:
     """Return whether ``chat_template`` JSON-encodes a JSON-string ``function.arguments`` a second time.
 
@@ -117,7 +114,7 @@ def template_json_encodes_string_arguments(tokenizer: PreTrainedTokenizerBase, c
     that Automodel's chat datasets store, they render ``"arguments": "{\\"city\\": \\"Paris\\"}"`` instead of the
     object the model emits at inference. The answer comes from rendering one probe conversation through the class's
     own ``apply_chat_template`` (so an instance wrapped by :func:`wrap_tokenizer` still reports the template's
-    behavior) and is cached per tokenizer class and template.
+    behavior).
 
     Args:
         tokenizer: Tokenizer that renders ``chat_template``.
@@ -127,17 +124,14 @@ def template_json_encodes_string_arguments(tokenizer: PreTrainedTokenizerBase, c
         ``True`` when the probe's arguments come out as an escaped JSON string; ``False`` when they are rendered
         verbatim, as fields, or when the probe cannot be rendered at all.
     """
-    key = (type(tokenizer), chat_template)
-    if key not in _JSON_ENCODES_STRING_ARGUMENTS:
-        try:
-            messages, tools = _probe_conversation()
-            rendered = type(tokenizer).apply_chat_template(
-                tokenizer, messages, tools=tools, chat_template=chat_template, tokenize=False
-            )
-        except Exception:
-            rendered = None
-        _JSON_ENCODES_STRING_ARGUMENTS[key] = isinstance(rendered, str) and _DOUBLE_ENCODED_PROBE_KEY in rendered
-    return _JSON_ENCODES_STRING_ARGUMENTS[key]
+    try:
+        messages, tools = _probe_conversation()
+        rendered = type(tokenizer).apply_chat_template(
+            tokenizer, messages, tools=tools, chat_template=chat_template, tokenize=False
+        )
+    except Exception:
+        rendered = None
+    return isinstance(rendered, str) and _DOUBLE_ENCODED_PROBE_KEY in rendered
 
 
 def _apply_chat_template_with_dict_arguments(tokenizer, conversation, *args, **kwargs):
