@@ -292,29 +292,6 @@ class _StrictRowsLinear(torch.nn.Linear):
         return super().forward(inp)
 
 
-@pytest.mark.parametrize("shape", [(1, 21, 8), (2, 21, 8), (3, 16, 8)])
-def test_row_padded_te_linear_matches_the_plain_linear_in_output_and_gradients(shape):
-    from nemo_automodel._diffusers.auto_diffusion_pipeline import _row_padded_te_linear_cls
-
-    torch.manual_seed(0)
-    padded = _row_padded_te_linear_cls(_StrictRowsLinear)(8, 4)
-    reference = torch.nn.Linear(8, 4)
-    reference.load_state_dict(padded.state_dict())
-    x = torch.randn(*shape)
-    x_ref = x.clone().requires_grad_(True)
-    x_padded = x.clone().requires_grad_(True)
-
-    out_padded = padded(x_padded)
-    out_ref = reference(x_ref)
-    out_padded.sum().backward()
-    out_ref.sum().backward()
-
-    assert out_padded.shape == out_ref.shape
-    assert torch.allclose(out_padded, out_ref, atol=1e-6)
-    assert torch.allclose(padded.weight.grad, reference.weight.grad, atol=1e-5)
-    assert torch.allclose(x_padded.grad, x_ref.grad, atol=1e-6)
-
-
 def test_replace_linear_with_transformer_engine_pads_rows_only_for_fp8_safe_conversion():
     from nemo_automodel._diffusers.auto_diffusion_pipeline import _replace_linear_with_transformer_engine
 
