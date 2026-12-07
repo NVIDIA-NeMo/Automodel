@@ -52,6 +52,30 @@ def test_construction_moves_targets_out_of_native_and_shares_groups():
     assert opt.param_groups[0]["sketch_settings"]["rank"] == 3
 
 
+def test_frozen_targets_are_not_updated():
+    model = nn.ModuleDict({"q_proj": nn.Linear(2, 2, bias=False), "k_proj": nn.Linear(2, 2, bias=False)})
+    with torch.no_grad():
+        model["q_proj"].weight.fill_(1.0)
+        model["k_proj"].weight.fill_(1.0)
+    model["q_proj"].requires_grad_(False)
+
+    native = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=0.1, weight_decay=0.0)
+    opt = GradientSketchOptimizer(
+        model,
+        native,
+        SketchSettings(rank=2, target_modules=("q_proj", "k_proj"), optimizer="sgd"),
+    )
+    assert [layer.name for layer in opt.layers] == ["k_proj"]
+
+    x = torch.tensor([[1.0, 2.0]])
+    (model["q_proj"](x) + model["k_proj"](x)).sum().backward()
+    opt.synchronize_and_clip(None, None)
+    opt.step()
+
+    torch.testing.assert_close(model["q_proj"].weight, torch.ones_like(model["q_proj"].weight))
+    assert not torch.allclose(model["k_proj"].weight, torch.ones_like(model["k_proj"].weight))
+
+
 def test_requires_fresh_single_group_native():
     net = _mlp()
     native = torch.optim.AdamW([{"params": [net[0].weight]}, {"params": [net[2].weight]}])

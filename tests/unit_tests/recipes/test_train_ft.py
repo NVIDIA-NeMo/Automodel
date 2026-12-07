@@ -38,7 +38,12 @@ from nemo_automodel.components._peft.lora import PeftConfig
 from nemo_automodel.components.datasets.loader import (
     DataloaderConfig,
 )
-from nemo_automodel.components.distributed.config import DDPConfig, FSDP2Config, MoEParallelizerConfig
+from nemo_automodel.components.distributed.config import (
+    DDPConfig,
+    DistributedSetup,
+    FSDP2Config,
+    MoEParallelizerConfig,
+)
 from nemo_automodel.components.distributed.mesh import MeshContext
 from nemo_automodel.components.distributed.utils import dp_eval_sample_shard
 from nemo_automodel.components.eval.tool_call_evaluator import ToolCallAccuracyEvaluator
@@ -1141,6 +1146,47 @@ def test_build_model_passes_freeze_config(monkeypatch):
     )
 
     # ConfigNode is unwrapped at the recipe boundary; downstream receives a mapping.
+    assert captured_kwargs["freeze_config"] == {"unfreeze_modules": [{"path": "layer2"}]}
+
+
+@pytest.mark.parametrize("entrypoint", ["from_pretrained", "from_config"])
+def test_build_model_passes_infrastructure_kwargs_to_image_text_target(monkeypatch, entrypoint):
+    """An image-text target gets the recipe's infrastructure kwargs like a causal-LM target.
+
+    A vision checkpoint fine-tuned on text-only rows runs through this recipe with
+    ``NeMoAutoModelForImageTextToText`` as its target. The wrapper absorbs
+    ``distributed_setup``, ``peft_config`` and ``freeze_config`` itself; it must not
+    be instantiated bare and sharded afterwards.
+    """
+    from nemo_automodel._transformers import NeMoAutoModelForImageTextToText
+
+    captured_kwargs = {}
+
+    class CapturingModelConfig:
+        def __init__(self):
+            self._target_ = getattr(NeMoAutoModelForImageTextToText, entrypoint)
+
+        def instantiate(self, **kwargs):
+            captured_kwargs.update(kwargs)
+            return DummyModel()
+
+        def get(self, key, default=None):
+            return getattr(self, key, default)
+
+    distributed_setup = DistributedSetup(mesh_context=MeshContext())
+    peft_config = PeftConfig(dim=8, alpha=32, match_all_linear=True)
+    monkeypatch.setattr("nemo_automodel.recipes.llm.train_ft.ScopedRNG", lambda **kwargs: nullcontext())
+
+    build_model(
+        cfg_model=CapturingModelConfig(),
+        cfg_peft=peft_config,
+        cfg_freeze={"unfreeze_modules": [{"path": "layer2"}]},
+        seed=123,
+        distributed_setup=distributed_setup,
+    )
+
+    assert captured_kwargs["distributed_setup"] is distributed_setup
+    assert captured_kwargs["peft_config"] is peft_config
     assert captured_kwargs["freeze_config"] == {"unfreeze_modules": [{"path": "layer2"}]}
 
 

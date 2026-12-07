@@ -52,6 +52,7 @@ from torchao.float8 import precompute_float8_dynamic_scale_for_fsdp
 
 from nemo_automodel._transformers import (
     NeMoAutoModelForCausalLM,
+    NeMoAutoModelForImageTextToText,
     NeMoAutoModelForSeq2SeqLM,
     NeMoAutoModelForSequenceClassification,
 )
@@ -336,6 +337,8 @@ def build_model(
         is_nemo_auto_model = cfg_model.get("_target_", None) in (
             NeMoAutoModelForCausalLM.from_config,
             NeMoAutoModelForCausalLM.from_pretrained,
+            NeMoAutoModelForImageTextToText.from_config,
+            NeMoAutoModelForImageTextToText.from_pretrained,
             NeMoAutoModelForSeq2SeqLM.from_config,
             NeMoAutoModelForSeq2SeqLM.from_pretrained,
             NeMoAutoModelForSequenceClassification.from_config,
@@ -1295,6 +1298,10 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                 batch,
                 ignore_index=ignore_index,
             )
+        neftune = getattr(self, "neftune", None)
+        if neftune is not None:
+            # THD sharding flattens input_ids to [tokens]; NEFTune scales its noise by the row length.
+            neftune.row_length = batch["input_ids"].shape[-1]
         cp_sharder = ContextParallelSharder(
             model,
             self.device_mesh,
