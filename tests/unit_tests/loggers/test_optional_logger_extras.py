@@ -16,7 +16,7 @@
 
 Confirms:
 1. WandbConfig / MLflowConfig can be *instantiated* without the extras installed.
-2. WandbConfig.build() / MLflowConfig.build() raise when the extra is absent.
+2. MLflowConfig.build() raises and WandbConfig.build() returns None when the extra is absent.
 3. pyproject.toml declares [mlflow], [mlflow-full], [wandb], [tracking] extras
    and neither mlflow nor wandb appears in core dependencies.
 4. Recipe modules expose the _HAS_WANDB / _HAS_MLFLOW sentinels from safe_import,
@@ -48,12 +48,11 @@ class TestWandbConfigOptional:
         cfg = WandbConfig(project="test", entity="acme")
         assert cfg.project == "test"
 
-    def test_build_raises_when_wandb_absent(self, monkeypatch):
-        """build() propagates UnavailableError when wandb is not installed."""
+    def test_build_returns_none_when_wandb_absent(self, monkeypatch, caplog):
+        """build() warns with the install command and returns None when wandb is not installed."""
         monkeypatch.setitem(sys.modules, "wandb", None)
-        cfg = WandbConfig()
-        with pytest.raises(UnavailableError, match="wandb is not installed"):
-            cfg.build({})
+        assert WandbConfig().build({}) is None
+        assert "uv add nemo-automodel[wandb]" in caplog.text
 
     def test_build_succeeds_with_mocked_wandb(self, monkeypatch):
         captured = {}
@@ -65,7 +64,7 @@ class TestWandbConfigOptional:
 
         cfg = WandbConfig(project="p", entity="e")
         run = cfg.build(run_config={"lr": 0.001}, model_name="nvidia/llama-3")
-        assert run is expected_run
+        assert run.run is expected_run
         assert captured["project"] == "p"
 
 
@@ -175,13 +174,9 @@ class TestRecipeImportSentinels:
     @pytest.mark.parametrize(
         "module_path,expected_sentinels",
         [
-            ("nemo_automodel.recipes.llm.train_ft", ["_HAS_WANDB", "_HAS_MLFLOW"]),
-            ("nemo_automodel.recipes.llm.kd", ["_HAS_WANDB"]),
-            ("nemo_automodel.recipes.llm.train_seq_cls", ["_HAS_WANDB"]),
-            ("nemo_automodel.recipes.dllm.train_ft", ["_HAS_WANDB", "_HAS_MLFLOW"]),
-            ("nemo_automodel.recipes.diffusion.train", ["_HAS_WANDB"]),
-            ("nemo_automodel.recipes.vlm.finetune", ["_HAS_WANDB", "_HAS_MLFLOW"]),
-            ("nemo_automodel.recipes.vlm.kd", ["_HAS_WANDB"]),
+            ("nemo_automodel.recipes.llm.train_ft", ["_HAS_MLFLOW"]),
+            ("nemo_automodel.recipes.dllm.train_ft", ["_HAS_MLFLOW"]),
+            ("nemo_automodel.recipes.vlm.finetune", ["_HAS_MLFLOW"]),
             ("nemo_automodel.recipes.multimodal.finetune", ["_HAS_WANDB"]),
         ],
     )

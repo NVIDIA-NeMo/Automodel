@@ -2370,12 +2370,12 @@ def _make_trainer_for_trackio(monkeypatch):
     """Bare main-rank recipe with a mock Trackio logger and the other remote loggers disabled."""
     import nemo_automodel.recipes.llm.train_ft as train_ft
 
-    monkeypatch.setattr(train_ft, "_HAS_WANDB", False)
     monkeypatch.setattr(train_ft, "_HAS_MLFLOW", False)
     monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)  # CPU-only test
     trainer = _make_trainer_for_moe({"enabled": True, "mode": "brief"}, _make_moe_layer_loads([[100.0, 300.0]]))
     trainer.dist_env = SimpleNamespace(is_main=True)
     trainer.step_scheduler = SimpleNamespace(is_remote_logging_step=True, step=7)
+    trainer.wandb_run = None
     trainer.trackio_logger = MagicMock()
     trainer.comet_logger = None
     trainer.metric_logger_train = MagicMock()
@@ -2473,8 +2473,6 @@ def test_wandb_failure_preserves_recipe_jsonl(monkeypatch, tmp_path, caplog, rec
 
     run = MagicMock(url=None)
     sdk = SimpleNamespace(
-        run=None if write_key is None else run,
-        log=run.log,
         init=MagicMock(return_value=run),
         Settings=MagicMock(),
         errors=SimpleNamespace(CommError=CommError),
@@ -2482,15 +2480,13 @@ def test_wandb_failure_preserves_recipe_jsonl(monkeypatch, tmp_path, caplog, rec
     if write_key is None:
         sdk.init.side_effect = CommError("init failed")
 
-    def write(data, step=None, commit=None):
+    def write(data, step=None):
         assert step == 7
         if write_key in data:
-            raise CommError(f"write failed for {write_key}")
+            raise BrokenPipeError(f"write failed for {write_key}")
 
     run.log.side_effect = write
     monkeypatch.setitem(sys.modules, "wandb", sdk)
-    monkeypatch.setattr(module, "wandb", sdk)
-    monkeypatch.setattr(module, "_HAS_WANDB", True)
     monkeypatch.setattr(module, "suppress_wandb_log_messages", lambda: None)
     monkeypatch.setattr(module, "_HAS_MLFLOW", False)
     recipe = recipe_type(ConfigNode({**raw.to_dict(), "wandb": {"project": "training"}}))

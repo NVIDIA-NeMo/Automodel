@@ -57,6 +57,7 @@ def _ft_recipe(run, recipe_cls=None):
     recipe.dist_env = types.SimpleNamespace(is_main=True)
     recipe.step_scheduler = types.SimpleNamespace(step=7, is_remote_logging_step=True)
     recipe.metric_logger_train = types.SimpleNamespace(log=lambda x: None)
+    recipe.wandb_run = None
     recipe.comet_logger = None
     recipe._moe_layer_loads = None
     recipe.trackio_logger = TrackioLogger(run)
@@ -111,6 +112,7 @@ def test_log_train_metrics_without_trackio_logger_does_not_raise():
     recipe.dist_env = types.SimpleNamespace(is_main=True)
     recipe.step_scheduler = types.SimpleNamespace(step=7, is_remote_logging_step=True)
     recipe.metric_logger_train = types.SimpleNamespace(log=lambda x: None)
+    recipe.wandb_run = None
     recipe.comet_logger = None
     recipe._moe_layer_loads = None
 

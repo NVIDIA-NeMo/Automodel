@@ -191,11 +191,6 @@ class BenchmarkingRecipeForNextTokenPrediction(TrainFinetuneRecipeForNextTokenPr
             # Call parent setup
             super().setup()
 
-        # Store wandb run object if initialized by parent
-        import wandb
-
-        self.wandb_run = wandb.run
-
         # Clear validation dataloader (not needed for benchmarking)
         self.val_dataloader = None
 
@@ -652,10 +647,10 @@ class BenchmarkingRecipeForNextTokenPrediction(TrainFinetuneRecipeForNextTokenPr
                         ["Sequence Length", self._bench_seq_len],
                     ],
                 )
-                wandb.log({"benchmark_summary": summary_table})
+                self.wandb_run.log({"benchmark_summary": summary_table})
 
                 # Also log as scalar metrics for easy filtering
-                wandb.log(
+                self.wandb_run.log(
                     {
                         "summary/avg_iter_time_seconds": avg_iter_time,
                         "summary/avg_mfu_percent": mfu,
@@ -688,9 +683,7 @@ class BenchmarkingRecipeForNextTokenPrediction(TrainFinetuneRecipeForNextTokenPr
 
         # Finish wandb run
         if self.wandb_run is not None and rank == 0:
-            import wandb
-
-            wandb.finish()
+            self.wandb_run.finish()
         if self.trackio_logger is not None:
             self.trackio_logger.finish()
 

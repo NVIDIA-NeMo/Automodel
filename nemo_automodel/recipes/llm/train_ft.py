@@ -43,10 +43,6 @@ _HAS_MLFLOW, mlflow = safe_import(
 )
 import torch
 import torch.nn as nn
-
-_HAS_WANDB, wandb = safe_import(
-    "wandb", msg="wandb is not installed. To enable W&B experiment tracking, run: uv add nemo-automodel[wandb]"
-)
 from huggingface_hub import constants as hf_constants
 from torchao.float8 import precompute_float8_dynamic_scale_for_fsdp
 
@@ -88,7 +84,7 @@ from nemo_automodel.components.loggers.mlflow_utils import (
     end_mlflow_active_run_as_killed,
     to_float_metrics,
 )
-from nemo_automodel.components.loggers.wandb_utils import log_wandb_metrics, suppress_wandb_log_messages
+from nemo_automodel.components.loggers.wandb_utils import suppress_wandb_log_messages
 from nemo_automodel.components.loss.chunked_ce import ChunkedCrossEntropy
 from nemo_automodel.components.loss.linear_ce_base import LinearCrossEntropy
 from nemo_automodel.components.loss.masked_ce import MaskedCrossEntropy
@@ -578,9 +574,12 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         # model.attn_implementation="magi" (HF) or model.backend.attn="magi" (custom).
         self.magi = setup_magi(self.cfg, self.device_mesh)
 
+        self.wandb_run = None
         if self.dist_env.is_main and self.cfg.wandb is not None:
             suppress_wandb_log_messages()
-            self.cfg.wandb.build(run_config=self.cfg.to_dict(), model_name=_get_model_name(self.cfg.model))
+            self.wandb_run = self.cfg.wandb.build(
+                run_config=self.cfg.to_dict(), model_name=_get_model_name(self.cfg.model)
+            )
 
         self.trackio_logger = None
         if self.dist_env.is_main and self.cfg.trackio is not None:
@@ -1968,12 +1967,12 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         if not self.dist_env.is_main or log_data is None:
             return
 
-        if _HAS_WANDB and wandb.run is not None:
+        if self.wandb_run is not None:
             if val_name == "default":
-                log_wandb_metrics(log_data.metrics, step=log_data.step)
+                self.wandb_run.log(log_data.metrics, step=log_data.step)
             else:
                 metrics = {f"val_{val_name}/{k}": v for k, v in log_data.metrics.items()}
-                log_wandb_metrics(metrics, step=log_data.step)
+                self.wandb_run.log(metrics, step=log_data.step)
 
         trackio_logger = getattr(self, "trackio_logger", None)
         if trackio_logger is not None:
@@ -2038,8 +2037,8 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         # Log to remote services (WandB, Trackio, MLflow, Comet) according to step_scheduler frequency
         trackio_logger = getattr(self, "trackio_logger", None)
         if self.step_scheduler.is_remote_logging_step:
-            if _HAS_WANDB and wandb.run is not None:
-                log_wandb_metrics(log_data.to_dict(), step=self.step_scheduler.step)
+            if self.wandb_run is not None:
+                self.wandb_run.log(log_data.to_dict(), step=self.step_scheduler.step)
             if trackio_logger is not None:
                 trackio_logger.log_metrics(log_data.to_dict(), step=self.step_scheduler.step)
             if _HAS_MLFLOW and mlflow.active_run() is not None:
@@ -2049,8 +2048,8 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
 
         # Log MoE load balance metrics (already collected/reduced on all ranks)
         if self.step_scheduler.is_remote_logging_step:
-            if _HAS_WANDB and wandb.run is not None:
-                self._log_moe_metrics(self.step_scheduler.step, log_wandb_metrics)
+            if self.wandb_run is not None:
+                self._log_moe_metrics(self.step_scheduler.step, self.wandb_run.log)
             if trackio_logger is not None:
                 self._log_moe_metrics(self.step_scheduler.step, trackio_logger.log_metrics)
             if self.comet_logger is not None:
