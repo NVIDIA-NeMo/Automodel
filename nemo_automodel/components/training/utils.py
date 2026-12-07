@@ -141,15 +141,26 @@ def count_tail_padding(labels: torch.Tensor, ignore_label: int = -100) -> int:
     Returns:
         int: total number of ignored tokens in the `labels` input.
     """
-    # Flip along the last dimension (seq_len)
-    flipped = labels.flip(dims=[1])
-    tail_mask = flipped == ignore_label
+    return labels.numel() - int(unpadded_row_lengths(labels, ignore_label).sum().item())
 
-    # Compute cumulative product to "break" on first non ignore_label
-    prod_mask = torch.cumprod(tail_mask.int(), dim=1)
 
-    # Count tail -100s by summing cumprod mask along the sequence dimension
-    return int(prod_mask.view(-1).sum().item())
+@torch.no_grad()
+def unpadded_row_lengths(labels: torch.Tensor, ignore_label: int = -100) -> torch.Tensor:
+    """Count each row's tokens before its tail padding.
+
+    For the labels in the ``count_tail_padding`` example the lengths are ``[3, 5, 2]``.
+
+    Args:
+        labels: Tensor of shape [batch, sequence], right-padded with ``ignore_label``.
+        ignore_label: Label value that marks padding.
+
+    Returns:
+        Integer tensor of shape [batch] on the device of ``labels``: the sequence length minus the row's
+        trailing run of ``ignore_label``.
+    """
+    # The cumulative product along the flipped rows stays 1 until the first label that is not ignored.
+    tail_padding = torch.cumprod((labels.flip(dims=[1]) == ignore_label).int(), dim=1).sum(dim=1)
+    return labels.shape[1] - tail_padding
 
 
 def _use_fused_grad_norm(representative: torch.Tensor, norm_type: float) -> bool:

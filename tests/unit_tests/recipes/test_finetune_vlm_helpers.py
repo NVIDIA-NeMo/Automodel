@@ -716,10 +716,17 @@ def test_run_train_step_tps_per_gpu_counts_all_ranks(
 
 
 @pytest.mark.cpu_only
-def test_run_train_step_reports_mfu_over_dp_replicas(monkeypatch: pytest.MonkeyPatch) -> None:
-    """MFU sums the FLOPs of every DP replica's rows and divides by every GPU, as the LLM recipe does."""
+@pytest.mark.parametrize(
+    ("label_tokens", "expected_mfu"),
+    [pytest.param(4, 1.0, id="unpadded"), pytest.param(2, 0.5, id="tail-padded")],
+)
+def test_run_train_step_reports_mfu_over_dp_replicas(
+    monkeypatch: pytest.MonkeyPatch, label_tokens: int, expected_mfu: float
+) -> None:
+    """MFU sums every DP replica's rows at their unpadded lengths and divides by every GPU, as the LLM recipe does."""
     dp_size, pp_size = 2, 2
-    recipe, batches = _build_pp_recipe_for_optim_step(num_label_tokens_in_batch=4)
+    # One 4-position row whose labels end in 4 - label_tokens padding positions.
+    recipe, batches = _build_pp_recipe_for_optim_step(num_label_tokens_in_batch=label_tokens)
     recipe.dist_env.world_size = dp_size * pp_size
     recipe._dp_allreduce = lambda tensor, include_cp=False: tensor * dp_size
     # One TFLOP per token, against a 100 TFLOP/s peak.
@@ -736,8 +743,8 @@ def test_run_train_step_reports_mfu_over_dp_replicas(monkeypatch: pytest.MonkeyP
 
     metrics = recipe._run_train_optim_step(batches, max_grad_norm=1.0)
 
-    # Two replicas x one 4-token row = 8 TFLOPs, over 2 s on 4 GPUs.
-    assert metrics.metrics["mfu"] == pytest.approx(1.0)
+    # Two replicas x one row of label_tokens TFLOPs, over 2 s on 4 GPUs; padding adds nothing.
+    assert metrics.metrics["mfu"] == pytest.approx(expected_mfu)
 
 
 @pytest.mark.cuda(False)

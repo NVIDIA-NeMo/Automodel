@@ -23,6 +23,7 @@ import torch
 import torch.nn as nn
 import yaml
 
+from nemo_automodel._transformers.mfu import AutoMFU
 from nemo_automodel.components.checkpoint.checkpointing import save_losses
 from nemo_automodel.components.checkpoint.lifecycle import (
     _RESERVATION_STAGING_SUFFIX,
@@ -430,28 +431,87 @@ def test_dp_allreduce_uses_world_group_without_device_mesh(tmp_path, monkeypatch
     assert calls[0][1] is None
 
 
+def _throughput_recipe(flops_formula, *, world_size: int, dp_allreduce) -> BaseRecipe:
+    """A recipe whose step started at 10 s, with a 100 TFLOP/s peak per GPU."""
+    recipe = BaseRecipe.__new__(BaseRecipe)
+    recipe.__dict__["dist_env"] = SimpleNamespace(device=torch.device("cpu"), world_size=world_size)
+    recipe.__dict__["timestamp"] = 10.0
+    calculator = AutoMFU(SimpleNamespace(), flops_formula=flops_formula)
+    calculator.reference_mfu = 100.0
+    recipe.__dict__["mfu_calculator"] = calculator
+    recipe.__dict__["_dp_allreduce"] = dp_allreduce
+    return recipe
+
+
+def _positive_length_flops(config, *, gbs: int, seq_len: int) -> float:
+    """One TFLOP per pair of positions in a row: quadratic in the length, like attention."""
+    if seq_len <= 0:
+        # The model formulas reject a non-positive length the same way.
+        raise ValueError("FLOPs require a positive seq_len")
+    return 1e12 * gbs * seq_len**2
+
+
 def test_step_throughput_counts_context_parallel_flops_once(monkeypatch):
     """CP ranks hold their DP replica's unsharded batch, so its FLOPs count once, like its tokens."""
     dp_size, cp_size = 2, 2
-    recipe = BaseRecipe.__new__(BaseRecipe)
-    recipe.__dict__["dist_env"] = SimpleNamespace(device=torch.device("cpu"), world_size=dp_size * cp_size)
-    recipe.__dict__["timestamp"] = 10.0
-    recipe.__dict__["mfu_calculator"] = SimpleNamespace(
-        get_flops=lambda input_ids: 1e12 * input_ids.numel(), reference_mfu=100.0
-    )
 
     def dp_allreduce(tensor, op=torch.distributed.ReduceOp.SUM, include_cp=False):
         # Every rank of the reduced group holds the same per-rank value.
         return tensor * (dp_size * cp_size if include_cp else dp_size)
 
-    recipe.__dict__["_dp_allreduce"] = dp_allreduce
+    recipe = _throughput_recipe(
+        lambda config, *, gbs, seq_len: 1e12 * gbs * seq_len, world_size=dp_size * cp_size, dp_allreduce=dp_allreduce
+    )
     monkeypatch.setattr(time, "perf_counter", lambda: 12.0)
 
-    tps, mfu = recipe._step_throughput([{"input_ids": torch.ones(1, 8, dtype=torch.long)}], num_tokens_in_batch=16)
+    tps, mfu = recipe._step_throughput([8], num_tokens_in_batch=16)
 
     assert tps == pytest.approx(8.0)
     # 8 TFLOPs per DP replica x 2 replicas = 16 TFLOPs, over 2 s on 4 GPUs with a 100 TFLOP/s peak.
     assert mfu == pytest.approx(2.0)
+
+
+def test_step_throughput_counts_each_row_at_its_unpadded_length(monkeypatch):
+    """Padding adds no FLOPs: each row counts at its own length, and an empty row counts nothing."""
+    recipe = _throughput_recipe(
+        _positive_length_flops, world_size=1, dp_allreduce=lambda tensor, include_cp=False: tensor
+    )
+    monkeypatch.setattr(time, "perf_counter", lambda: 12.0)
+
+    _, mfu = recipe._step_throughput([3, 5, 0, 5], num_tokens_in_batch=13)
+
+    # 3^2 + 5^2 + 5^2 = 59 TFLOPs over 2 s on one GPU. Four rows padded to 5 tokens would count 100.
+    assert mfu == pytest.approx(29.5)
+
+
+@pytest.mark.parametrize(
+    ("local_rows", "peer_flops_and_rejections"),
+    [
+        pytest.param([8], [4e12, 0.0], id="local-row-rejected"),
+        pytest.param([2], [0.0, 1.0], id="peer-row-rejected"),
+    ],
+)
+def test_step_throughput_rejected_length_still_joins_the_reduction(monkeypatch, local_rows, peer_flops_and_rejections):
+    """A length the formula rejects on one rank reports no MFU on every rank, and no rank skips the collective."""
+    reductions = []
+
+    def dp_allreduce(tensor, include_cp=False):
+        reductions.append(tensor.tolist())
+        return tensor + torch.tensor(peer_flops_and_rejections, dtype=tensor.dtype)
+
+    def short_context_flops(config, *, gbs, seq_len):
+        if seq_len > 4:
+            raise ValueError("seq_len exceeds the context")
+        return 1e12 * gbs * seq_len
+
+    recipe = _throughput_recipe(short_context_flops, world_size=2, dp_allreduce=dp_allreduce)
+    monkeypatch.setattr(time, "perf_counter", lambda: 12.0)
+
+    tps, mfu = recipe._step_throughput(local_rows, num_tokens_in_batch=16)
+
+    assert tps == pytest.approx(8.0)
+    assert mfu is None
+    assert len(reductions) == 1
 
 
 def test_step_throughput_with_null_calculator_keeps_token_rate(monkeypatch):
@@ -459,7 +519,7 @@ def test_step_throughput_with_null_calculator_keeps_token_rate(monkeypatch):
     recipe.timestamp = 10.0
     monkeypatch.setattr(time, "perf_counter", lambda: 12.0)
 
-    tps, mfu = recipe._step_throughput([{"input_ids": torch.ones(1, 8, dtype=torch.long)}], num_tokens_in_batch=16)
+    tps, mfu = recipe._step_throughput([8], num_tokens_in_batch=16)
 
     assert tps == 8.0
     assert mfu is None

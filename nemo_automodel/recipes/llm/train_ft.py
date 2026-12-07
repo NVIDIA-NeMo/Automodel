@@ -114,11 +114,11 @@ from nemo_automodel.components.training.model_output_utils import get_final_hidd
 from nemo_automodel.components.training.rng import ScopedRNG, StatefulRNG
 from nemo_automodel.components.training.utils import (
     clip_grads_for_optimizers,
-    count_tail_padding,
     get_expert_tp_replication_factor,
     prepare_after_first_microbatch,
     prepare_for_final_backward,
     prepare_for_grad_accumulation,
+    unpadded_row_lengths,
 )
 from nemo_automodel.components.utils.compile_utils import (
     build_compile_config,
@@ -1613,10 +1613,11 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         # transfer so the later counts do not add more collectives and device syncs.
         # The second count is the number of tokens in the batch, excluding any tail padding,
         # and the third is the number of packs (one per row) when packing.
+        row_lengths = [length for batch in batches for length in unpadded_row_lengths(batch["labels"]).tolist()]
         token_counts = torch.tensor(
             [
                 sum(_count_label_tokens(batch["labels"], ignore_index) for batch in batches),
-                sum(batch["labels"].numel() - count_tail_padding(batch["labels"]) for batch in batches),
+                sum(row_lengths),
                 sum(batch["labels"].shape[0] for batch in batches) if self.pack_size else 0,
             ],
             dtype=torch.long,
@@ -1732,7 +1733,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         # self.model_parts[0].install_optimized_model_weights()
         # self.model_parts[0].zero_grad_buffer()
 
-        tps, mfu = self._step_throughput(batches, num_tokens_in_batch)
+        tps, mfu = self._step_throughput(row_lengths, num_tokens_in_batch)
 
         reporting_loss = torch.sum(torch.stack(loss_buffer))
         if self.pp_enabled:

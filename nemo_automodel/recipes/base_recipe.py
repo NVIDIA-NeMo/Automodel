@@ -17,7 +17,8 @@ import logging
 import os
 import socket
 import time
-from collections.abc import Mapping, Sequence
+from collections import Counter
+from collections.abc import Sequence
 from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
@@ -948,38 +949,47 @@ class BaseRecipe:
             tensor = tensor.cpu()
         return tensor
 
-    def _step_throughput(
-        self, batches: Sequence[Mapping[str, torch.Tensor]], num_tokens_in_batch: float
-    ) -> tuple[float, float | None]:
+    def _step_throughput(self, row_lengths: Sequence[int], num_tokens_in_batch: float) -> tuple[float, float | None]:
         """Advance the step timer and return the step's tokens/s and MFU.
 
-        MFU is ``None`` when the model has no FLOPs formula, there are no batches,
-        or a batch lacks ``input_ids``.
+        MFU counts the FLOPs of the tokens the throughput counts: each row at its own length, so padding
+        adds none. MFU is ``None`` when the model has no FLOPs formula, or when the formula rejects a row
+        length on any rank.
+
+        Args:
+            row_lengths: Tokens that each local row of the step, over all of its microbatches, adds to
+                ``num_tokens_in_batch``.
+            num_tokens_in_batch: Tokens in the step, summed over the DP group.
+
+        Returns:
+            Tokens per second over the DP group, and MFU in percent.
         """
         t = time.perf_counter()
         time_delta = t - self.timestamp
         self.timestamp = t
         tps = num_tokens_in_batch / time_delta
 
-        if not batches:
-            return tps, None
         mfu_calculator = self.mfu_calculator
-        step_flops = 0.0
-        for batch in batches:
-            input_ids = batch.get("input_ids")
-            if input_ids is None:
-                return tps, None
-            batch_flops = mfu_calculator.get_flops(input_ids)
-            if batch_flops is None:
-                return tps, None
-            step_flops += float(batch_flops)
+        if mfu_calculator.flops_formula is None:
+            return tps, None
+        # Rows of one length count together, and an empty row adds no FLOPs.
+        row_flops = [
+            mfu_calculator.get_flops((rows, length)) for length, rows in Counter(row_lengths).items() if length > 0
+        ]
 
         # Sum over DP ranks only, like the token count. Every CP rank of a DP replica holds
         # the same unsharded batches (CP shards a copy inside the step), so including CP
-        # would count each sequence's FLOPs cp_size times.
-        step_flops = self._dp_allreduce(
-            torch.tensor(step_flops, dtype=torch.float64, device=self.dist_env.device)
-        ).item()
+        # would count each sequence's FLOPs cp_size times. Row lengths differ between ranks,
+        # so a rejected length travels in the same reduction rather than skipping it on one rank.
+        step_flops, rejected = self._dp_allreduce(
+            torch.tensor(
+                [sum(flops for flops in row_flops if flops is not None), None in row_flops],
+                dtype=torch.float64,
+                device=self.dist_env.device,
+            )
+        ).tolist()
+        if rejected:
+            return tps, None
         mfu = calculate_mfu(
             step_flops / 1e12,
             self.dist_env.world_size,

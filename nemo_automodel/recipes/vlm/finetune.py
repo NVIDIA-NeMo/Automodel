@@ -97,12 +97,12 @@ from nemo_automodel.components.quantization.fp8 import build_fp8_config
 from nemo_automodel.components.training.model_output_utils import get_final_hidden_states
 from nemo_automodel.components.training.rng import ScopedRNG, StatefulRNG
 from nemo_automodel.components.training.utils import (
-    count_tail_padding,
     get_expert_tp_replication_factor,
     prepare_after_first_microbatch,
     prepare_for_final_backward,
     prepare_for_grad_accumulation,
     scale_grads_and_clip_grad_norm,
+    unpadded_row_lengths,
 )
 from nemo_automodel.components.utils.compile_utils import build_compile_config
 from nemo_automodel.components.utils.model_utils import VLM_INPUT_KEYS, _supports_logits_to_keep, filter_forward_kwargs
@@ -1244,10 +1244,11 @@ class FinetuneRecipeForVLM(BaseRecipe):
         ignore_index = _get_loss_ignore_index(getattr(self, "loss_fn", None))
         # The counts are needed as Python integers. Reduce and read them in one
         # transfer so each additional count does not introduce another device sync.
+        row_lengths = [length for batch in batches for length in unpadded_row_lengths(batch["labels"]).tolist()]
         token_counts = torch.tensor(
             [
                 sum(_count_label_tokens(batch["labels"], ignore_index) for batch in batches),
-                sum(batch["labels"].numel() - count_tail_padding(batch["labels"]) for batch in batches),
+                sum(row_lengths),
                 sum(batch["labels"].shape[0] for batch in batches) if self.pack_size else 0,
             ],
             dtype=torch.long,
@@ -1320,7 +1321,7 @@ class FinetuneRecipeForVLM(BaseRecipe):
         # self.model.install_optimized_model_weights()
         # self.model.zero_grad_buffer()
 
-        tps, mfu = self._step_throughput(batches, num_tokens_in_batch)
+        tps, mfu = self._step_throughput(row_lengths, num_tokens_in_batch)
         reporting_loss = torch.sum(torch.stack(loss_buffer))
         reporting_loss = self._dp_allreduce(reporting_loss, include_cp=True)
         if self.pp_enabled:
