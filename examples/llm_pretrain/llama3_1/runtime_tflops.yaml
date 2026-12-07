@@ -2,7 +2,7 @@
 # Licensed under the Apache License, Version 2.0 (the "License");
 #
 # Small, checkpoint-free demonstration of runtime model TFLOPs/s logging:
-#   automodel examples/llm_pretrain/runtime_tflops.yaml --nproc-per-node 2
+#   automodel examples/llm_pretrain/llama3_1/runtime_tflops.yaml --nproc-per-node 2
 #
 # Training logs and training.jsonl report tflops_per_sec and
 # tflops_per_sec_per_gpu automatically, alongside MFU. FLOPs come from the
