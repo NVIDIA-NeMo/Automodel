@@ -147,7 +147,7 @@ wandb:
 ci:
   nemo_ci_schedule: release
   cluster_tag: h100
-  recipe_owner: Simar-malhotra09
+  recipe_owner: HuiyingLi
   # pp_size(18) * ep_size(8) = 144 GPUs => 18 nodes (8 H100/node).
   nodes: 18
   time: "00:15:00"
