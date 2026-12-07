@@ -70,6 +70,7 @@ from nemo_automodel.components.loss.utils import (
     calculate_loss,
 )
 from nemo_automodel.components.models.common.packing import PackingCapabilities
+from nemo_automodel.components.training.batch import move_batch_to_device
 from nemo_automodel.components.training.model_output_utils import get_final_hidden_states
 from nemo_automodel.components.training.rng import ScopedRNG
 from nemo_automodel.components.training.signal_handler import DistributedSignalHandler
@@ -553,7 +554,7 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
             Detached tensor of shape ``[batch, sequence, vocab]`` on the teacher
             output rank, otherwise ``None`` for PP ranks without the final stage.
         """
-        batch = self.kd_mesh_bridge.move_to_device(batch)
+        batch = move_batch_to_device(batch, self.kd_mesh_bridge.device)
         sequence_length = batch["labels"].shape[1]
         cp_sharder = ContextParallelSharder(
             self.teacher_model,
@@ -657,10 +658,7 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
         separate_teacher_logits = (
             self._get_separate_teacher_logits(batch) if getattr(self, "separate_meshes", False) else None
         )
-        batch = {
-            k: v.to(self.dist_env.device, non_blocking=True) if isinstance(v, torch.Tensor) else v
-            for k, v in batch.items()
-        }
+        batch = move_batch_to_device(batch, self.dist_env.device)
         if separate_teacher_logits is not None:
             batch["teacher_logits"] = separate_teacher_logits
         labels = batch.pop("labels")
@@ -780,14 +778,15 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
         separate_teacher_logits = (
             self._get_separate_teacher_logits(batch) if getattr(self, "separate_meshes", False) else None
         )
-        batch = {
-            k: (
-                {dk: dv.to(self.dist_env.device, non_blocking=True) for dk, dv in v.items() if dv is not None}
-                if isinstance(v, dict)
-                else (v.to(self.dist_env.device, non_blocking=True) if isinstance(v, torch.Tensor) else v)
-            )
-            for k, v in batch.items()
-        }
+        batch = move_batch_to_device(
+            {
+                key: {name: tensor for name, tensor in value.items() if tensor is not None}
+                if isinstance(value, dict)
+                else value
+                for key, value in batch.items()
+            },
+            self.dist_env.device,
+        )
         if separate_teacher_logits is not None:
             batch["teacher_logits"] = separate_teacher_logits
         # KD has not wired model-owned CP; skip the pre-embed hook explicitly.
