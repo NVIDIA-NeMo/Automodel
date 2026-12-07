@@ -4,7 +4,7 @@ description: "Fine-tune Qwen-Image-2.1 text-to-image checkpoints with NeMo AutoM
 slug: model-coverage/diffusion/qwen/Qwen-Image-2.1
 ---
 
-[Qwen-Image-2.1](https://huggingface.co/Qwen/Qwen-Image-2.1) is Alibaba Cloud's flow-matching text-to-image model. NeMo AutoModel supports full-parameter and LoRA fine-tuning of Qwen-Image-2.1.
+NeMo AutoModel supports [Qwen-Image-2.1](https://huggingface.co/Qwen/Qwen-Image-2.1), Alibaba Cloud's flow-matching text-to-image model, with checked-in recipes for full-parameter and LoRA fine-tuning, an FP8 full fine-tune path on Hopper or newer GPUs, preprocessing that caches VAE latents and Qwen3-VL prompt embeddings, and image generation from a base or fine-tuned checkpoint.
 
 ## Model Reference
 
@@ -48,9 +48,9 @@ The recipe sets these `model:` keys:
 
 FP8 only pays off together with the settings marked "FP8-tuned" in the recipe:
 
-- **`flow_matching.adapter_kwargs.batched_prompts: true`.** The bf16 recipe runs one transformer call per sample, so a GEMM sees about 4,100 rows, too few for FP8 to beat bf16 (1.00x in our measurements). With `batched_prompts` a micro-batch goes through one call with right-padded prompts and an attention mask, so a micro-batch of 16 gives about 65,000 rows per GEMM. Padded prompts shift the target image's RoPE positions by the padding length compared with single-prompt inference; the adapter docstring describes the trade-off.
-- **Whole-block activation checkpointing.** The default policy uses torch's checkpoint, which fails under FP8 (its recompute runs outside the FP8 autocast). For models with Transformer Engine linears, Qwen-Image-2.1 checkpoints whole blocks with Transformer Engine's checkpoint instead. It also keeps about 10x less activation memory per sample, which is what makes a micro-batch of 16 fit on an 80 GB GPU. The bf16 recipe keeps the default policy.
-- **`local_batch_size: 16`, `global_batch_size: 128`, `lr: 1.6e-5`.** The global batch is 8x the bf16 recipe's, so the learning rate is scaled by 8x. At an unscaled learning rate the 8x fewer optimizer steps converge about 4x slower per sample.
+- `flow_matching.adapter_kwargs.batched_prompts: true`. The bf16 recipe runs one transformer call per sample, so a GEMM sees about 4,100 rows, too few for FP8 to beat bf16 (1.00x in the measurements below). With `batched_prompts` a micro-batch goes through one call with right-padded prompts and an attention mask, so a micro-batch of 16 gives about 65,000 rows per GEMM. Padded prompts shift the target image's RoPE positions by the padding length compared with single-prompt inference. The adapter docstring describes the trade-off.
+- Whole-block activation checkpointing. The default policy uses torch's checkpoint, which fails under FP8 (its recompute runs outside the FP8 autocast). For models with Transformer Engine linears, Qwen-Image-2.1 checkpoints whole blocks with Transformer Engine's checkpoint instead. It also keeps about 10x less activation memory per sample, which is what makes a micro-batch of 16 fit on an 80 GB GPU. The bf16 recipe keeps the default policy.
+- `local_batch_size: 16`, `global_batch_size: 128`, `lr: 1.6e-5`. The global batch is 8x the bf16 recipe's, so the learning rate is scaled by 8x. At an unscaled learning rate the 8x fewer optimizer steps converge about 4x slower per sample.
 
 ### Compare with bf16
 
