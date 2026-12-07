@@ -1750,7 +1750,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         reporting_loss = reporting_loss.cpu().item()
         # Like TorchTitan, time after the existing loss readback rather than
         # adding a device-wide synchronization for throughput measurement.
-        # Include data loading and metric reductions in the same step window.
+        # Include data loading and the optimizer step's loss and FLOP reductions.
         time_delta = time.perf_counter() - self.timestamp
         tps = num_tokens_in_batch / time_delta
         tflops_per_sec, mfu = self._model_flop_rates(step_flops, time_delta)
@@ -2041,7 +2041,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                     "mem": Memory allocated.
                     "tps": Tokens per second.
                     "tps_per_gpu": Tokens per second per GPU.
-                    "step_time": Training wall time including data loading and metric reductions.
+                    "step_time": Training wall time including data loading and the step's loss and FLOP reductions.
                     "tflops_per_sec": Estimated model TFLOPs/s across all GPUs.
                     "tflops_per_sec_per_gpu": Estimated model TFLOPs/s per GPU.
                     "num_label_tokens": Number of label tokens.

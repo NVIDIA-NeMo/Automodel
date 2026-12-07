@@ -3070,7 +3070,64 @@ class TestRunTrainOptimStepSetsMoEScale:
             assert sample.metrics["tflops_per_sec"] == pytest.approx(1.0)
             assert sample.metrics["tflops_per_sec_per_gpu"] == pytest.approx(1.0)
 
-    def test_inherited_kd_step_times_its_own_loss_readbacks(self, monkeypatch):
+    def test_pipeline_kd_excludes_between_step_metrics_and_checkpointing(self, monkeypatch):
+        from nemo_automodel.components.loggers.metric_logger import MetricsSample
+        from nemo_automodel.recipes.llm.kd import KnowledgeDistillationRecipeForNextTokenPrediction
+
+        recipe = self._make_recipe(monkeypatch, pp_enabled=True)
+        clock = 0.0
+
+        def advance(seconds):
+            nonlocal clock
+            clock += seconds
+
+        class Scheduler:
+            epochs = (0,)
+            is_val_step = False
+            is_ckpt_step = True
+
+            def set_epoch(self, epoch):
+                self.epoch = epoch
+                advance(4.0)
+
+            def __iter__(self):
+                for self.step in (1, 2):
+                    advance(1.0)  # Batch delivery is inside the timing window.
+                    yield []
+
+        def optimize(batches, max_grad_norm=None):
+            advance(5.0)
+            elapsed = clock - recipe.timestamp
+            recipe.timestamp = clock
+            return MetricsSample(step=recipe.step_scheduler.step, epoch=0, metrics={"loss": 1.0, "tps": 12.0 / elapsed})
+
+        rates = []
+
+        def log(sample):
+            rates.append(sample.metrics["tps"])
+            advance(3.0)
+
+        recipe.step_scheduler = Scheduler()
+        recipe.max_grad_norm = None
+        recipe.best_metric_key = "train"
+        recipe._make_progress_bar = lambda: None
+        recipe._enable_qat_if_delayed = MagicMock()
+        recipe._run_train_optim_step = optimize
+        recipe._collect_moe_load_balance = MagicMock()
+        recipe.log_train_metrics = log
+        recipe._update_progress_bar = MagicMock()
+        recipe.save_checkpoint = lambda *args, **kwargs: advance(12.0)
+        recipe.metric_logger_train = MagicMock()
+        recipe.metric_logger_valid = {}
+        recipe._finalize_and_close_checkpointer = MagicMock()
+        monkeypatch.setattr("nemo_automodel.recipes.llm.kd.time.perf_counter", lambda: clock)
+
+        KnowledgeDistillationRecipeForNextTokenPrediction._run_student_train_validation_loop(recipe)
+
+        assert rates == [2.0, 2.0]
+
+    @pytest.mark.parametrize("pp_enabled", [False, True])
+    def test_inherited_kd_step_times_its_own_loss_readbacks(self, monkeypatch, pp_enabled):
         """The KD override closes its step window after its CE/KD readbacks, as the base recipe does after its loss readback."""
         from nemo_automodel.recipes.llm.kd import KnowledgeDistillationRecipeForNextTokenPrediction
 
@@ -3079,13 +3136,13 @@ class TestRunTrainOptimStepSetsMoEScale:
         def advance(seconds):
             clock[0] += seconds
 
-        def reduce(value, include_cp=False):
+        def reduce(value, op=torch.distributed.ReduceOp.SUM, include_cp=False):
             if value.dtype.is_floating_point:
                 advance(1.0)  # Queued GPU work completes during each loss readback.
             return value
 
         recipe = object.__new__(KnowledgeDistillationRecipeForNextTokenPrediction)
-        recipe.pp_enabled = False
+        recipe.pp_enabled = pp_enabled
         recipe.loss_fn = SimpleNamespace(ignore_index=-100)
         recipe.kd_loss_fn = SimpleNamespace(temperature=1.0)
         recipe.kd_ratio = 0.5
@@ -3111,18 +3168,42 @@ class TestRunTrainOptimStepSetsMoEScale:
         recipe.cfg = SimpleNamespace(get=lambda key, default=None: default)
         recipe.step_scheduler = SimpleNamespace(step=1, epoch=0)
         recipe.timestamp = 0.0
+        receives = []
+        if pp_enabled:
+            recipe.dist_env.world_size = 2
+            recipe.device_mesh = SimpleNamespace(mesh=torch.tensor([0, 1]))
+            recipe._get_cp_group_size = lambda: 1
+
+            def forward_backward(index, batch, *, loss_buffer, **kwargs):
+                loss_buffer.append(torch.zeros(()))
+
+            def recv(tensor, src=None, group=None, tag=0, group_src=None):
+                receives.append(src)
+                advance(1.0)
+                tensor.fill_(0.25)
+                return src
+
+            recipe._forward_backward_step_pp = forward_backward
+            monkeypatch.setattr(torch.distributed, "recv", recv)
+            for name in (
+                "prepare_for_grad_accumulation",
+                "prepare_for_final_backward",
+                "prepare_after_first_microbatch",
+            ):
+                monkeypatch.setattr(f"nemo_automodel.recipes.llm.kd.{name}", MagicMock())
         monkeypatch.setattr("nemo_automodel.recipes.llm.kd.synchronize_tp_replica_gradients", lambda *a, **k: None)
         monkeypatch.setattr(
             "nemo_automodel.recipes.llm.kd.scale_grads_and_clip_grad_norm", lambda *a, **k: torch.tensor(1.0)
         )
         monkeypatch.setattr("nemo_automodel.recipes.llm.kd.get_expert_tp_replication_factor", lambda *a, **k: 1)
         monkeypatch.setattr("nemo_automodel.recipes.llm.kd.time.perf_counter", lambda: clock[0])
-        monkeypatch.setattr("torch.cuda.max_memory_allocated", lambda: 0)
+        monkeypatch.setattr("torch.cuda.max_memory_allocated", lambda device=None: 0)
 
         sample = recipe._run_train_optim_step([{"labels": torch.ones(1, 4, dtype=torch.long)}])
 
-        # 3 s optimizer step plus the reporting, CE and KD readbacks (1 s each) for 4 tokens.
-        assert sample.metrics["tps"] == pytest.approx(4 / 6.0)
+        # Optimizer and three loss readbacks take 6 s. PP receives the three final values on the logging rank.
+        assert receives == ([1, 1, 1] if pp_enabled else [])
+        assert sample.metrics["tps"] == pytest.approx(4 / (9.0 if pp_enabled else 6.0))
 
     def test_inherited_dllm_step_times_its_metric_reductions(self, monkeypatch):
         """The dLLM override reads the clock after its loss, FLOP and accuracy reductions and uses one interval."""

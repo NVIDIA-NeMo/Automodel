@@ -1121,11 +1121,11 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
         # PP path: same as parent but without the validation block.
         for mp in self.model_parts:
             mp.train()
-        self.timestamp = time.perf_counter()
         pbar = self._make_progress_bar()
         try:
             for epoch in self.step_scheduler.epochs:
                 self.step_scheduler.set_epoch(epoch)
+                self.timestamp = time.perf_counter()
                 for batches in self.step_scheduler:
                     self._enable_qat_if_delayed(self.step_scheduler.step)
                     train_log_data = self._run_train_optim_step(batches, self.max_grad_norm)
@@ -1143,6 +1143,8 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
                             val_losses,
                             best_metric_key=self.best_metric_key,
                         )
+                    # Match the inherited timer boundary after between-step reporting and checkpointing.
+                    self.timestamp = time.perf_counter()
         finally:
             if pbar is not None:
                 pbar.close()

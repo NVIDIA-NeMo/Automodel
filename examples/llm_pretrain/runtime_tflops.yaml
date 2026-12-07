@@ -7,14 +7,15 @@
 # Training logs and training.jsonl report tflops_per_sec and
 # tflops_per_sec_per_gpu automatically, alongside MFU. FLOPs come from the
 # existing model formula evaluated for every microbatch's actual input shape.
-# step_time includes data loading, forward/backward, optimizer work and metric
-# reductions, ending at the existing loss readback without extra CUDA syncs.
-# The window is one optimizer step, matching the console/JSONL logging cadence.
-# Host time spent logging, validating and checkpointing between steps is excluded;
-# pending asynchronous work may overlap the next step.
+# step_time includes data loading, forward/backward, optimizer work, and the
+# loss and FLOP reductions inside the optimizer step. It ends at the existing
+# loss readback without extra CUDA syncs. Between-step MoE reporting, logging,
+# validation, and checkpointing are outside the window. Pending asynchronous
+# work may overlap the next step.
 # These are full-parameter model FLOPs estimates; activation recomputation is
 # excluded. LoRA/frozen weights are not adjusted, and packed inputs retain the
-# estimator's dense-shape approximation. This Llama formula discounts causal
+# estimator's dense-shape approximation. Runtime loop counts are omitted when
+# the model formula does not account for them. This Llama formula discounts causal
 # attention like Megatron; TorchTitan counts the full attention square.
 # Unsupported formulas yield null metrics. TFLOPs/s needs no hardware-peak value;
 # the MFU peak is selected from the device and the training dtype.
