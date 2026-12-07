@@ -31,6 +31,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     rm -rf /var/lib/apt/lists/*
 
 FROM ${PYTORCH_IMAGE} AS pytorch
+# Use cuDNN 9.29.0.40 instead of the base image's 9.28.0.42 by upgrading the Debian packages the base image installs
+# it with, from NVIDIA's CUDA repository. Remove this layer once the base image ships cuDNN 9.29 or later.
+ENV CUDNN_VERSION=9.29.0.40
+RUN CUDA_REPO="https://developer.download.nvidia.com/compute/cuda/repos/ubuntu$(. /etc/lsb-release; echo "${DISTRIB_RELEASE}" | tr -d .)/$(uname -m | sed s/aarch64/sbsa/)" && \
+    curl -fsSL "${CUDA_REPO}/3bf863cc.pub" -o /usr/share/keyrings/nvidia-cuda.asc && \
+    echo "deb [signed-by=/usr/share/keyrings/nvidia-cuda.asc] ${CUDA_REPO}/ /" > /etc/apt/sources.list.d/nvidia-cuda.list && \
+    apt-get update && \
+    apt-get install -y --no-install-recommends "libcudnn9-cuda-13=${CUDNN_VERSION}-1" \
+        "libcudnn9-dev-cuda-13=${CUDNN_VERSION}-1" "libcudnn9-headers-cuda-13=${CUDNN_VERSION}-1" && \
+    rm -f /etc/apt/sources.list.d/nvidia-cuda.list /usr/share/keyrings/nvidia-cuda.asc && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/*
 
 FROM ${BASE_IMAGE} AS update_base_container
 
@@ -260,7 +272,9 @@ RUN git clone --filter=blob:none --no-checkout \
 # is a tensor (varlen/packed), so HF models recompiled each step. Also picks up #2745
 # (fwd dynamic-shape correctness) and #2819 (faster SM100 mask compile).
 # Includes #2888: native head_dim=192 SM90 GQA backward postprocessing.
-ARG FLASH_ATTN_REF=3c2c6b31e730fd13e7d6f0d384af22684b24c532
+# Includes #2962/#2968: head_dim=256 runs on the general SM100 kernels, which accept mask_mod and
+# block sparsity (Qwen3.8-Flash-Next FA4 QSA), and #3029: the sm_107 (VR200) SMEM descriptor fix.
+ARG FLASH_ATTN_REF=b038b4974f26ba3bc8ab3c8b840c60b0432ce39b
 ARG INSTALL_FA3=true
 ARG INSTALL_FA4=true
 ARG TARGETARCH
@@ -290,16 +304,25 @@ WORKDIR /opt/Automodel
 # torchao MXFP8 + FlashMLA + FA3/FA4: prebuilt wheels from the wheel_builder stage, installed into system site-packages
 # before uv sync — pip targets system deps, uv the venv (torchao/FA gated `never`, FlashMLA absent from the lock),
 # so uv sync won't prune or shadow them.
-COPY --from=wheel_builder /wheels /tmp/wheels/
+# The wheelhouse is bind-mounted for the duration of this RUN rather than COPYed in. A
+# COPY commits /tmp/wheels to its own layer, and the `rm -rf /tmp/wheels` that used to be
+# at the end of this RUN could only write a whiteout on top of it -- a layer that is
+# already committed cannot be removed by a later one. Both layers shipped, so the prebuilt
+# wheels were in the image twice: once installed into site-packages, and once as the
+# deleted-but-still-present copy under /tmp/wheels.
+#
+# A bind mount is never committed, so there is nothing left to remove -- and `rm` could not
+# remove it anyway, since the mount is read-only and still busy while the RUN is executing.
+# That is why the `rm -rf /tmp/wheels` that used to end this RUN is gone.
 ARG INSTALL_FA4=true
-RUN pip install --no-cache-dir --no-deps /tmp/wheels/*.whl && \
+RUN --mount=type=bind,from=wheel_builder,source=/wheels,target=/tmp/wheels \
+    pip install --no-cache-dir --no-deps /tmp/wheels/*.whl && \
     if [ "$INSTALL_FA4" = "true" ]; then \
         pip install --no-cache-dir "nvidia-cutlass-dsl[cu13]==4.8.0" && \
         FA2_DIR=$(python -c "import flash_attn, os; print(os.path.dirname(flash_attn.__file__))") && \
         VENV_CUTE=/opt/venv/lib/python3.12/site-packages/flash_attn/cute && \
         { [ -e "$FA2_DIR/cute" ] || ln -s "$VENV_CUTE" "$FA2_DIR/cute"; }; \
-    fi && \
-    rm -rf /tmp/wheels
+    fi
 
 # Address base image CVE
 RUN pip install "aiohttp>=3.14.3" \

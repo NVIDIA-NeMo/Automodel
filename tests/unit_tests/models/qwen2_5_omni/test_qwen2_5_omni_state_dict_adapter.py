@@ -65,12 +65,14 @@ class TestFromHF:
             "thinker.lm_head.weight": torch.randn(4, 4),
         }
         out = adapter.from_hf(hf_state)
-        # All thinker.* keys must be stripped of the prefix
-        assert "model.embed_tokens.weight" in out
-        assert "audio_tower.conv1.weight" in out
-        assert "visual.blocks.0.attn.q.weight" in out
-        assert "lm_head.weight" in out
-        assert all(not k.startswith("thinker.") for k in out)
+        # The published names lose the thinker prefix and move to the
+        # Transformers 5.22 module layout.
+        assert set(out) == {
+            "model.language_model.embed_tokens.weight",
+            "model.audio_tower.conv1.weight",
+            "model.visual.blocks.0.attn.q.weight",
+            "lm_head.weight",
+        }
         # Flag should remain True so to_hf re-adds the prefix
         assert adapter._uses_thinker_prefix is True
 
@@ -83,31 +85,44 @@ class TestFromHF:
             "token2wav.code2wav_dit_model.layers.0.weight": torch.randn(2, 2),
         }
         out = adapter.from_hf(hf_state)
-        assert "model.embed_tokens.weight" in out
-        for key in out:
-            assert not key.startswith("talker."), f"talker key leaked through: {key}"
-            assert not key.startswith("token2wav."), f"token2wav key leaked through: {key}"
+        assert list(out) == ["model.language_model.embed_tokens.weight"]
+
+    def test_drops_audio_bos_eos_token(self, adapter):
+        # The NeMo thinker deletes this unused embedding, so its published key must not load.
+        hf_state = {
+            "thinker.audio_tower.audio_bos_eos_token.weight": torch.randn(2, 4),
+            "thinker.audio_tower.proj.weight": torch.randn(4, 4),
+        }
+        out = adapter.from_hf(hf_state)
+        assert list(out) == ["model.audio_tower.proj.weight"]
 
     def test_handles_state_without_thinker_prefix(self, adapter):
-        # If a checkpoint already lacks the thinker prefix (e.g. a NeMo-saved one),
-        # keys pass through unchanged.
-        hf_state = {"model.embed_tokens.weight": torch.randn(2, 2)}
+        # A checkpoint without the thinker prefix loads in either name layout:
+        # published names move to the module layout, module names pass through.
+        hf_state = {
+            "model.embed_tokens.weight": torch.randn(2, 2),
+            "model.language_model.norm.weight": torch.randn(2),
+        }
         out = adapter.from_hf(hf_state)
-        assert "model.embed_tokens.weight" in out
+        assert set(out) == {"model.language_model.embed_tokens.weight", "model.language_model.norm.weight"}
 
 
 class TestToHF:
     def test_adds_thinker_prefix(self, adapter):
         nemo_state = {
-            "model.embed_tokens.weight": torch.randn(2, 2),
-            "audio_tower.conv1.weight": torch.randn(2, 2),
+            "model.language_model.embed_tokens.weight": torch.randn(2, 2),
+            "model.audio_tower.conv1.weight": torch.randn(2, 2),
+            "model.visual.blocks.0.attn.qkv.weight": torch.randn(2, 2),
             "lm_head.weight": torch.randn(2, 2),
         }
         out = adapter.to_hf(nemo_state)
-        assert all(k.startswith("thinker.") for k in out.keys())
-        assert "thinker.model.embed_tokens.weight" in out
-        assert "thinker.audio_tower.conv1.weight" in out
-        assert "thinker.lm_head.weight" in out
+        # Base weights are written under the published names.
+        assert set(out) == {
+            "thinker.model.embed_tokens.weight",
+            "thinker.audio_tower.conv1.weight",
+            "thinker.visual.blocks.0.attn.qkv.weight",
+            "thinker.lm_head.weight",
+        }
 
     def test_respects_exclude_regex(self, adapter):
         nemo_state = {"keep.me": torch.ones(1), "drop.me": torch.ones(1)}
@@ -117,9 +132,9 @@ class TestToHF:
 
     def test_round_trip(self, adapter):
         nemo_state = {
-            "model.embed_tokens.weight": torch.randn(4, 4),
-            "audio_tower.conv1.weight": torch.randn(2, 2),
-            "visual.blocks.0.attn.q.weight": torch.randn(2, 2),
+            "model.language_model.embed_tokens.weight": torch.randn(4, 4),
+            "model.audio_tower.conv1.weight": torch.randn(2, 2),
+            "model.visual.blocks.0.attn.q.weight": torch.randn(2, 2),
             "lm_head.weight": torch.randn(4, 4),
         }
         # nemo → hf
@@ -133,7 +148,7 @@ class TestToHF:
 
 class TestSingleTensorConversion:
     def test_prefixes_key(self, adapter):
-        out = adapter.convert_single_tensor_to_hf("model.embed_tokens.weight", torch.zeros(2, 2))
+        out = adapter.convert_single_tensor_to_hf("model.language_model.embed_tokens.weight", torch.zeros(2, 2))
         assert out == [("thinker.model.embed_tokens.weight", out[0][1])]
 
     def test_respects_exclude_regex(self, adapter):
