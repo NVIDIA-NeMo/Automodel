@@ -2324,7 +2324,7 @@ def _has_inner_mtp_head(model: "torch.nn.Module") -> bool:
     return any(name.rsplit(".", 1)[-1] == "mtp" for name, _ in named_modules())
 
 
-def _text_config_attributes(config: Any, text_config: Any) -> list[str]:
+def _text_config_attributes(config: _CompositeConfig[_ModelConfig], text_config: _ModelConfig) -> list[str]:
     """Return the attribute names to assign so that ``config.text_config`` changes.
 
     ``text_config`` is usually a plain attribute. Some composite configs expose it as a
