@@ -15,6 +15,7 @@
 import errno
 import importlib.metadata
 import importlib.resources
+import json
 import os
 import pickle
 import types
@@ -212,7 +213,6 @@ def test_key_follows_packing_settings_and_sample_content(tmp_path):
     "config_type,fields,build_args",
     [
         pytest.param(ThdPackingConfig, {"pad_to_multiple_of": 2}, {}, id="thd-pad_to_multiple_of"),
-        pytest.param(ThdPackingConfig, {"max_packs": 3}, {}, id="thd-max_packs"),
         pytest.param(ThdPackingConfig, {}, {"pad_token_id": 7}, id="thd-padding_idx"),
         pytest.param(ThdPackingConfig, {}, {"cp_size": 2}, id="thd-cp_size"),
         pytest.param(NeatPackingConfig, {"max_packs": 3}, {}, id="neat-max_packs"),
@@ -428,22 +428,51 @@ def test_streaming_dataset_with_cache_raises(tmp_path):
     assert _entries(tmp_path) == []
 
 
-def test_capped_thd_key_reads_only_samples_that_packing_reads(tmp_path: Path) -> None:
+def test_capped_thd_does_not_read_unused_suffix(tmp_path: Path) -> None:
     # One pack of four tokens: THD stops after reading samples 0 and 1, so sample 99 never fails it.
     config = ThdPackingConfig(packed_sequence_size=4, max_packs=1)
     uncached, _ = config.build(_MalformedSampleDataset(bad=99))
 
-    cached, _ = replace(config, cache_dir=str(tmp_path)).build(_MalformedSampleDataset(bad=99))
-    hit, _ = replace(config, cache_dir=str(tmp_path)).build(_MalformedSampleDataset(bad=99))
+    with_cache_dir, _ = replace(config, cache_dir=str(tmp_path)).build(_MalformedSampleDataset(bad=99))
 
-    assert cached.to_list() == hit.to_list() == uncached.to_list()
+    assert with_cache_dir.to_list() == uncached.to_list()
     assert len(uncached) == 1
-    assert hit.cache_files  # capped builds still reuse their entry
+    assert _entries(tmp_path) == []
+
+
+def test_capped_thd_rebuilds_when_contributing_file_rows_change(tmp_path: Path) -> None:
+    data_path = tmp_path / "records.json"
+    cache_dir = tmp_path / "cache"
+
+    class FileDataset(TorchDataset):
+        def __init__(self, path: Path) -> None:
+            self.rows = json.loads(path.read_text())
+
+        def __len__(self) -> int:
+            return len(self.rows)
+
+        def __getitem__(self, index: int) -> dict[str, list[int]]:
+            tokens = self.rows[index]
+            return {"input_ids": tokens, "labels": tokens}
+
+    config = ThdPackingConfig(packed_sequence_size=4, max_packs=1, cache_dir=str(cache_dir))
+    first_row = [1, 2, 3, 4, 5]
+    data_path.write_text(json.dumps([first_row, [11, 12, 13, 14], [15, 16], [17, 18], [19, 20], [21, 22]]))
+    first, _ = config.build(FileDataset(data_path))
+    assert first[0]["input_ids"] == [11, 12, 13, 14]
+
+    data_path.write_text(json.dumps([first_row, [91, 92, 93, 94], [95, 96], [97, 98], [99, 100], [101, 102]]))
+    second, _ = config.build(FileDataset(data_path))
+    uncached, _ = replace(config, cache_dir=None).build(FileDataset(data_path))
+
+    assert second[0]["input_ids"] == [91, 92, 93, 94]
+    assert second.to_list() == uncached.to_list()
+    assert not cache_dir.exists()
 
 
 @pytest.mark.parametrize("cache", [False, True])
 def test_capped_thd_raises_on_a_malformed_sample_it_reads(tmp_path: Path, cache: bool) -> None:
-    # THD reads sample 1 to close its one pack; the key samples only sample 0, so packing must raise.
+    # THD reads sample 1 to close its one pack, so packing must raise.
     config = ThdPackingConfig(packed_sequence_size=4, max_packs=1, cache_dir=str(tmp_path) if cache else None)
 
     with pytest.raises(ValueError, match="malformed sample 1"):
@@ -461,6 +490,32 @@ class _RecordingContext:
 
     def __exit__(self, *exc_info):
         self.entered = False
+
+
+def test_capped_thd_loader_packs_after_leaving_build_context(tmp_path: Path) -> None:
+    context = _RecordingContext()
+
+    class OutsideBuildContextDataset(_CountingDataset):
+        def __getitem__(self, idx: int) -> dict:
+            assert not context.entered
+            return super().__getitem__(idx)
+
+    @dataclass
+    class DatasetConfig:
+        factory: Callable[[int], OutsideBuildContextDataset]
+
+        def build(self) -> OutsideBuildContextDataset:
+            return self.factory(20)
+
+    config = DataloaderConfig(
+        dataset_config=DatasetConfig(lambda n: OutsideBuildContextDataset(n)),
+        packing=ThdPackingConfig(packed_sequence_size=8, max_packs=1, cache_dir=str(tmp_path)),
+        shuffle=False,
+    )
+    loader = config.build(dp_rank=0, dp_world_size=1, dataset_build_context=context)
+
+    assert len(loader.dataset) == 1
+    assert _entries(tmp_path) == []
 
 
 @pytest.mark.parametrize("cache", [False, True])

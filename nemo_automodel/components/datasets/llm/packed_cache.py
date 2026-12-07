@@ -123,7 +123,6 @@ def _code_digest() -> str:
 def packed_dataset_key(
     dataset: TokenizedSamples,
     settings: Mapping[str, str | int | bool | list[str] | None],
-    samples_read: int | None = None,
 ) -> str:
     """Return the cache key of packing ``dataset`` with ``settings``.
 
@@ -135,8 +134,6 @@ def packed_dataset_key(
     Args:
         dataset: The dataset that packing reads, after any shuffle.
         settings: Every packing setting and build argument that changes the packed output, as JSON values.
-        samples_read: How many leading samples packing surely reads when it can stop before the last one. Only
-            these are sampled, so the key reads no sample that packing skips. ``None`` samples the whole dataset.
 
     Returns:
         A 32-character hexadecimal key.
@@ -151,8 +148,7 @@ def packed_dataset_key(
         raise TypeError(
             "packed_sequence.cache_dir needs a map-style dataset to key; unset cache_dir to pack a streaming dataset"
         ) from error
-    sampled = n if samples_read is None else min(n, samples_read)
-    indices = sorted({round(i * (sampled - 1) / (_SAMPLED_ROWS - 1)) for i in range(_SAMPLED_ROWS)}) if sampled else []
+    indices = sorted({round(i * (n - 1) / (_SAMPLED_ROWS - 1)) for i in range(_SAMPLED_ROWS)}) if n else []
     # Only the fields that packing reads, so metadata that Arrow cannot store does not fail the key.
     rows = [
         {field: row[field] for field in ("input_ids", "labels", "loss_mask") if field in row}

@@ -255,8 +255,13 @@ class PackingConfig:
     :meth:`build` keeps them in this directory, so give each dataset configuration its own.
     :meth:`DataloaderConfig.build` does that with a subdirectory per configuration, and packs inside its
     rank-ordering build context: the first rank publishes an entry that the waiting ranks load memory-mapped.
-    Caching needs a map-style dataset; a streaming one raises ``TypeError``.
+    Caching needs a map-style dataset; a streaming one raises ``TypeError``. THD with ``max_packs`` bypasses the cache.
     """
+
+    @property
+    def _effective_cache_dir(self) -> str | None:
+        """Directory used to cache the packs, if this strategy can cache them."""
+        return self.cache_dir
 
     @property
     def _num_proc(self) -> int:
@@ -272,7 +277,6 @@ class PackingConfig:
         dataset: object,
         pack: Callable[[], HFDataset],
         build_args: Mapping[str, str | int | bool | list[str] | None],
-        samples_read: int | None = None,
     ) -> HFDataset:
         """Return ``pack()``, reusing the packed dataset saved under ``cache_dir`` for the same inputs when set.
 
@@ -283,18 +287,17 @@ class PackingConfig:
             dataset: The map-style dataset that ``pack`` packs, after any shuffle; its sampled rows key the entry.
             pack: Packs ``dataset``.
             build_args: The :meth:`build` arguments that reach the packer.
-            samples_read: How many leading samples ``pack`` surely reads when it can stop before the last one;
-                the key samples only these. ``None``: ``pack`` reads every sample.
 
         Returns:
             The packed dataset.
         """
-        if self.cache_dir is None:
+        cache_dir = self._effective_cache_dir
+        if cache_dir is None:
             return pack()
         from nemo_automodel.components.datasets.llm.packed_cache import load_or_pack, packed_dataset_key
 
         settings = {"packing": repr(replace(self, num_proc=None, cache_dir=None)), **build_args}
-        return load_or_pack(self.cache_dir, packed_dataset_key(dataset, settings, samples_read), pack)
+        return load_or_pack(cache_dir, packed_dataset_key(dataset, settings), pack)
 
     def _pretokenize(self, dataset: object) -> object:
         """Materialize lazy tokenization in parallel when packing can consume the full dataset."""
@@ -338,6 +341,11 @@ class ThdPackingConfig(PackingConfig):
     pad_to_multiple_of: int = 1
     """Align each document's physical span, counting padding within the pack budget."""
 
+    @property
+    def _effective_cache_dir(self) -> str | None:
+        """Bypass the cache when THD can stop before reading the full dataset."""
+        return self.cache_dir if self.max_packs is None else None
+
     def build(
         self,
         dataset: object,
@@ -372,9 +380,6 @@ class ThdPackingConfig(PackingConfig):
                 cp_size=cp_size,
             ),
             {"split": split, "seed": seed, "pad_token_id": pad_token_id, "cp_size": cp_size},
-            # With max_packs, THD packing stops reading once the packs are full. Every pack holds at least one
-            # sample, so it reads at least the first max_packs samples, and the key samples only those.
-            samples_read=self.max_packs,
         )
         return packed, packed_sequence_thd_collater
 
@@ -871,10 +876,11 @@ class DataloaderConfig:
                 logger.info(
                     "packed_sequence.num_proc unset: tokenizing with %d processes, 2 per local GPU", packing.num_proc
                 )
-        if packing.cache_dir is not None:
+        cache_dir = packing._effective_cache_dir
+        if cache_dir is not None:
             from nemo_automodel.components.datasets.llm.packed_cache import dataset_cache_dir
 
-            packing = replace(packing, cache_dir=dataset_cache_dir(packing.cache_dir, repr(self.dataset_config)))
+            packing = replace(packing, cache_dir=dataset_cache_dir(cache_dir, repr(self.dataset_config)))
         return packing
 
     def build(
@@ -904,7 +910,7 @@ class DataloaderConfig:
             pp_enabled: Whether pipeline parallelism requires dropping incomplete batches.
             tokenizer: Runtime tokenizer or multimodal processor for tokenizer-aware datasets and collators.
             dataset_build_context: Optional caller-owned rank-ordering context entered once for dataset construction.
-                With ``packed_sequence.cache_dir``, it also covers packing, so one rank publishes the entry that the
+                When caching packs, it also covers packing, so one rank publishes the entry that the
                 others load. Collective dataset builders should pass ``None``.
             supports_seq_lens: Whether the model forward contract accepts THD ``seq_lens`` metadata.
             cp_size: Actual context-parallel world size, including model-owned CP.
@@ -981,7 +987,7 @@ class DataloaderConfig:
                 )
 
             build_scope = dataset_build_context or nullcontext()
-            if packing is not None and packing.cache_dir is not None:
+            if packing is not None and packing._effective_cache_dir is not None:
                 # The first rank packs and publishes while the others wait, then they load its entry.
                 with build_scope:
                     dataset, collate_override = pack(self._build_dataset(tokenizer=tokenizer))

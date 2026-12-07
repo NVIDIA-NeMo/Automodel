@@ -32,6 +32,7 @@ from nemo_automodel.components.datasets.loader import (
     CollatorConfig,
     DataloaderConfig,
     NeatPackingConfig,
+    PackingConfig,
     ParallelAwareDataloader,
     StreamDatasetConfig,
     TextStreamBuildContext,
@@ -474,18 +475,14 @@ def test_rank_ordering_context_wraps_only_dataset_construction():
             events.append("dataset")
             return ["sample"]
 
-    class RecordingPackingConfig:
-        prepacked = False
-        num_proc = 1
-        cache_dir = None
-
+    class RecordingPackingConfig(PackingConfig):
         def build(self, dataset, **_):
             events.append("packing")
             return dataset, None
 
     config = DataloaderConfig(
         dataset_config=RecordingDatasetConfig(),
-        packing=RecordingPackingConfig(),
+        packing=RecordingPackingConfig(packed_sequence_size=8, num_proc=1),
         batch_size=1,
     )
 
