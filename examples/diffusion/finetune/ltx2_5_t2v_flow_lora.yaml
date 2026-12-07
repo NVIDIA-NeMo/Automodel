@@ -26,10 +26,12 @@ model:
 # The to_q/to_k/to_v/to_out globs cover LTX-2's video self-attention, audio
 # self-attention, text cross-attention, and the a2v/v2a cross-modal attention —
 # all use the shared LTX2Attention projection naming.
+# Rank, alpha, dropout, and targets follow t2v_lora.yaml in Lightricks' LTX-2
+# trainer (github.com/Lightricks/LTX-2, packages/ltx-trainer/configs).
 peft:
   _target_: nemo_automodel.components._peft.lora.PeftConfig
-  dim: 64
-  alpha: 64
+  dim: 32
+  alpha: 32
   dropout: 0.0
   target_modules:
     - "*.to_q"
@@ -37,17 +39,23 @@ peft:
     - "*.to_v"
     - "*.to_out.0"
 
-# Copied from ltx2_3_t2v_flow_lora.yaml and not tuned for LTX-2.5: constant LR,
-# grad clip 10.0. LoRA weights and their AdamW state are bf16, so small updates
-# can round away; see docs/model-coverage/diffusion/lightricks/ltx-2-5.mdx.
+# As in Lightricks' t2v_lora.yaml: AdamW with torch's default weight decay and
+# betas, LR 1e-4 decaying linearly to 1e-5 with no warmup, grad clip 1.0. Its
+# LoRA weights are fp32; here they and their AdamW state are bf16, so small
+# updates can round away; see docs/model-coverage/diffusion/lightricks/ltx-2-5.mdx.
 optimizer:
   _target_: torch.optim.AdamW
-  lr: 5e-5
+  lr: 1e-4
   weight_decay: 0.01
   betas: [0.9, 0.999]
 
+lr_scheduler:
+  lr_decay_style: linear
+  lr_warmup_steps: 0
+  min_lr: 1e-5
+
 clip_grad_norm:
-  max_norm: 10.0  # reference SFT max grad-norm (recipe default is 1.0)
+  max_norm: 1.0
 
 # FSDP2 with param_dtype=None when LoRA enabled:
 #   base weights (bf16): sharded, no grad comms
@@ -62,8 +70,10 @@ fsdp:
   activation_checkpointing: true
   use_hf_tp_plan: false
 
-# Matches the LTX-2.3 reference SFT recipe: plain uniform sigma in
-# [0.001, 0.999], no flow shift, no sigma loss weighting, no CFG dropout.
+# Uniform sigma in [0.001, 0.999], as in the LTX-2.3 recipes: no flow shift, no
+# sigma loss weighting, no CFG dropout. Lightricks' trainer instead samples a
+# logit-normal centred by the video token count and stretched to [0, 1], which
+# timestep_sampling has no option for.
 # The ltx2 adapter noises the audio latents with the same per-sample sigma
 # and adds the audio flow-matching MSE via the auxiliary-loss hook.
 flow_matching:

@@ -27,7 +27,7 @@ LTX-2.5 supports full-parameter and LoRA fine-tuning with synchronized video and
 | [ltx2_5_t2v_flow_lora.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/diffusion/finetune/ltx2_5_t2v_flow_lora.yaml) | Parameter-efficient LoRA fine-tuning |
 | [generate_ltx2_5.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/diffusion/generate/configs/generate_ltx2_5.yaml) | Generate video with the full model and mux its audio into the output |
 
-The training hyperparameters are copied from the LTX-2.3 recipes and are not tuned for LTX-2.5.
+The full fine-tuning hyperparameters are copied from the LTX-2.3 recipe. The LoRA recipe follows [`t2v_lora.yaml`](https://github.com/Lightricks/LTX-2/blob/main/packages/ltx-trainer/configs/t2v_lora.yaml) from Lightricks' LTX-2 trainer: rank and alpha 32, AdamW at a learning rate of 1e-4 decaying linearly to 1e-5, and gradient clipping at 1.0. Neither recipe has been tuned on LTX-2.5.
 
 ## Download the Checkpoint
 
@@ -85,7 +85,7 @@ With CPU offload, the sharded weights, gradients, and optimizer state are kept i
 
 These settings were tested on two 96 GB GPUs, with PyTorch's memory capped at 78 GiB to stand in for 80 GB GPUs: full fine-tuning with CPU offload and a global batch of 2, including saving and resuming with optimizer state, and LoRA fine-tuning. The eight-GPU commands above were not tested.
 
-The LoRA recipe keeps the LTX-2.3 LoRA optimizer, `torch.optim.AdamW` on bf16 LoRA weights with bf16 optimizer state. In bf16, many small updates and the weight decay round away; the effect on LTX-2.5 quality has not been measured.
+Two settings of Lightricks' trainer can't be set in the LoRA recipe. Lightricks trains the LoRA weights in fp32; here the LoRA weights and their AdamW state are bf16, as in the LTX-2.3 recipe, and in bf16 many small updates and the weight decay round away. Lightricks also samples noise levels from a logit-normal distribution that is stretched to cover 0 to 1 and centred by the number of video tokens; the recipe samples them uniformly, as the LTX-2.3 recipe does. The effect of either difference on LTX-2.5 quality has not been measured.
 
 ## Generate Video with Audio
 
