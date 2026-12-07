@@ -52,6 +52,47 @@ def test_convert_tools_maps_schema_and_required_fields():
     assert set(schema["required"]) == {"city", "units"}
 
 
+def test_convert_tools_parses_annotated_xlam_types():
+    # xLAM-60k writes types as Python annotations with docstring qualifiers.
+    raw_tools = [
+        {
+            "name": "stats",
+            "parameters": {
+                "nums": {"type": "List[int]", "description": "numbers"},
+                "pairs": {"type": "List[Union[int, float]]", "description": "pairs"},
+                "point": {"type": "Tuple[float, float]", "description": "point"},
+                "ids": {"type": "Set", "description": "ids"},
+                "opts": {"type": "Dict", "description": "options"},
+                "k": {"type": "int, optional", "description": "top k"},
+                "verbose": {"type": "bool, optional", "description": "verbose", "default": False},
+                "scale": {"type": "float, optional", "description": "scale"},
+                "limit": {"type": "int, optional, default=100", "description": "limit"},
+                "user": {"type": "str, default='elonmusk'", "description": "user"},
+                "fn": {"type": "Callable[[float], float]", "description": "function"},
+                "name": {"type": "str", "description": "name"},
+            },
+        }
+    ]
+
+    schema = xlam._convert_tools(raw_tools)[0]["function"]["parameters"]
+    types = {name: prop["type"] for name, prop in schema["properties"].items()}
+    assert types == {
+        "nums": "array",
+        "pairs": "array",
+        "point": "array",
+        "ids": "array",
+        "opts": "object",
+        "k": "integer",
+        "verbose": "boolean",
+        "scale": "number",
+        "limit": "integer",
+        "user": "string",
+        "fn": "string",
+        "name": "string",
+    }
+    assert schema["required"] == ["nums", "pairs", "point", "ids", "opts", "fn", "name"]
+
+
 def test_convert_tool_calls_preserves_arguments_and_ids():
     raw_calls = [
         {"name": "foo", "arguments": '{"x":1}'},

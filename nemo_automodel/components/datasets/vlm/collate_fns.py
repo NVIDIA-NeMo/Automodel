@@ -15,7 +15,7 @@ import logging
 import random
 from collections.abc import Callable
 from functools import partial
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Protocol, Sequence, Tuple, runtime_checkable
 from unittest.mock import MagicMock
 
 import torch
@@ -452,6 +452,22 @@ def _build_labels_from_markers(
     return torch.stack(labels_list)
 
 
+@runtime_checkable
+class SupportsAssistantTurnMarkers(Protocol):
+    """A processor that renders its own chat text and reports the tokens around its assistant replies.
+
+    Markers derived from the tokenizer's chat template only match text rendered with
+    that template. A processor whose ``apply_chat_template`` writes another format
+    implements this so its labels follow the text it actually produces. It does so
+    structurally, without importing this module. :func:`build_labels_from_template`
+    calls it for every batch and uses its markers instead of any other strategy.
+    """
+
+    def assistant_turn_markers(self) -> tuple[list[int], int]:
+        """Return the token IDs that open an assistant reply and the token ID that closes it."""
+        ...
+
+
 def build_labels_from_template(
     input_ids_batch: torch.Tensor,
     conversations: Sequence[Sequence[Dict[str, Any]]],
@@ -464,7 +480,8 @@ def build_labels_from_template(
     that the chat template inserts around each assistant turn and sets labels
     only for the content region.
 
-    Two strategies are attempted in order:
+    A processor that implements :class:`SupportsAssistantTurnMarkers` supplies
+    the markers itself. Otherwise, two strategies are attempted in order:
 
     1. **Fast path** (``_IMSTART_TEMPLATE_PROCESSORS``): for Qwen-family models
        whose tokenizers expose ``<|im_start|>`` / ``<|im_end|>`` via
@@ -482,6 +499,13 @@ def build_labels_from_template(
     it is sensitive to tokenisation context and may produce ``num_label_tokens=0``
     / nan loss on some samples.
     """
+    # Reflection is confined here: processors reach this builder as arbitrary Hugging Face objects with no API for
+    # their turn markers, and models and datasets may not import each other, so a processor that renders its own
+    # chat text opts in structurally. This is the only check for the protocol.
+    if isinstance(processor, SupportsAssistantTurnMarkers):
+        assistant_marker, stop_id = processor.assistant_turn_markers()
+        return _build_labels_from_markers(input_ids_batch, assistant_marker, stop_id)
+
     processor_type = type(processor).__name__
     tokenizer = getattr(processor, "tokenizer", processor)
 

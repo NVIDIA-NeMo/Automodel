@@ -75,7 +75,7 @@ class D1CausalShortConv(Lfm2ShortConv):
             Tensor of shape [batch, sequence, hidden] in the input dtype.
         """
         if past_key_values is not None or seq_idx is not None:
-            return super().forward(hidden_states, past_key_values, attention_mask, seq_idx)
+            return super().forward(hidden_states, past_key_values, attention_mask, seq_idx=seq_idx)
         states = apply_mask_to_padding_states(hidden_states, attention_mask)
         input_gate, output_gate, values = self.in_proj(states).transpose(1, 2).chunk(3, dim=1)
         mixed = F.conv1d(
