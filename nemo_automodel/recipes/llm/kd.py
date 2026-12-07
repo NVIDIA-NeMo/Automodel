@@ -633,6 +633,7 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
         num_label_tokens,
         num_batches,
         is_train: bool = True,
+        num_loops: int | None = None,
     ):
         """Run one non-PP student microbatch with KD.
 
@@ -644,6 +645,8 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
             num_label_tokens: Valid-label count across the optimizer step.
             num_batches: Number of accumulation microbatches in the step.
             is_train: Whether to run backward.
+            num_loops: The step's recurrent loop count for a looped student (:meth:`_draw_num_loops`), passed to its
+                forward; ``None`` passes none.
 
         Returns:
             Tuple of scalar tensors containing detached mixed, KL, and CE loss.
@@ -702,6 +705,8 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
             if self.kd_ratio < 1.0 and isinstance(self.loss_fn, LinearCrossEntropy):
                 student_batch["output_hidden_states"] = True
             student_batch = filter_forward_kwargs(model, student_batch)
+            if num_loops is not None:  # only looped LMs (LoopScheduled) take num_loops
+                student_batch["num_loops"] = num_loops
             student_out = model(**student_batch)
 
             student_logits = getattr(student_out, "logits", student_out)  # shape (B, S, V)
@@ -867,6 +872,7 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
         loss_buffer = []
         num_batches = len(batches)
         self._set_moe_aux_loss_backward_scale(num_batches=num_batches, num_label_tokens=num_label_tokens)
+        num_loops = self._draw_num_loops()
 
         # number of tokens in the batch, excluding any tail padding.
         num_tokens_in_batch = torch.tensor(
@@ -876,7 +882,7 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
         num_tokens_in_batch = self._dp_allreduce(num_tokens_in_batch).item()
         for i, batch in enumerate(batches):
             local_loss, kd_loss, ce_loss = self._forward_backward_step(
-                i, batch, num_label_tokens=num_label_tokens, num_batches=num_batches
+                i, batch, num_label_tokens=num_label_tokens, num_batches=num_batches, num_loops=num_loops
             )
             loss_buffer.append(local_loss)
             self._ce_loss_buffer.append(ce_loss)
@@ -949,6 +955,7 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
                 "num_label_tokens": num_label_tokens,
                 "kd_ratio": self.kd_ratio,
                 "temperature": getattr(self.kd_loss_fn, "temperature", float("nan")),
+                **({} if num_loops is None else {"num_loops": float(num_loops)}),
             },
         )
 
