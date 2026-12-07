@@ -32,13 +32,16 @@ import shutil
 import socket
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 from uuid import uuid4
 
 import pyarrow as pa
 from datasets import Dataset, DatasetDict
 
 from nemo_automodel.components.datasets.llm.packed_sequence import tokenize_dataset_parallel
+
+if TYPE_CHECKING:
+    from transformers import PreTrainedTokenizerBase, ProcessorMixin
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +104,32 @@ def dataset_cache_dir(cache_dir: str, dataset_settings: str) -> str:
     """
     _require_process_independent(dataset_settings)
     return os.path.join(cache_dir, hashlib.sha256(dataset_settings.encode()).hexdigest()[:16])
+
+
+def tokenizer_cache_key(tokenizer: "PreTrainedTokenizerBase | ProcessorMixin | None") -> str | None:
+    """Fingerprint text tokenizer settings that can change unsampled rows.
+
+    Args:
+        tokenizer: Runtime tokenizer or processor supplied to the loader.
+
+    Returns:
+        A digest of the Hugging Face text tokenizer's type, source, vocabulary, special tokens and chat template.
+        Other processors continue to be identified by sampled output.
+    """
+    from transformers import PreTrainedTokenizerBase
+
+    # The Transformers processor interface does not guarantee the text tokenizer's vocabulary API.
+    if not isinstance(tokenizer, PreTrainedTokenizerBase):
+        return None
+    tokenizer_type = type(tokenizer)
+    settings = {
+        "type": f"{tokenizer_type.__module__}.{tokenizer_type.__qualname__}",
+        "source": tokenizer.name_or_path,
+        "vocabulary": tokenizer.get_vocab(),
+        "special_tokens": tokenizer.special_tokens_map,
+        "chat_template": tokenizer.chat_template,
+    }
+    return hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
 
 
 def _table_digest(table: pa.Table) -> str:

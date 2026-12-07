@@ -283,6 +283,63 @@ def test_changed_typed_file_target_invalidates_cache(tmp_path: Path, monkeypatch
     assert len(_entries(cache_dir)) == 2
 
 
+@pytest.mark.parametrize("config_type", [NeatPackingConfig, ThdPackingConfig])
+@pytest.mark.parametrize("changed_setting", ["vocabulary", "chat_template"])
+def test_tokenizer_setting_outside_the_sampled_rows_misses(
+    tmp_path: Path, config_type: type[NeatPackingConfig | ThdPackingConfig], changed_setting: str
+) -> None:
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    from nemo_automodel.components.datasets.llm.chat_dataset import ChatDatasetConfig
+
+    data_path = tmp_path / "data.jsonl"
+    with data_path.open("w") as file:
+        for index in range(300):
+            # The key's 64 evenly spaced rows skip index 1.
+            messages = [
+                {"role": "user", "content": "question"},
+                {"role": "assistant", "content": "rare" if index == 1 else "ordinary"},
+            ]
+            file.write(json.dumps({"messages": messages}) + "\n")
+
+    template = (
+        "{% for message in messages %}{% if message.role == 'assistant' %}"
+        "{% generation %}{{ message.content }} {% endgeneration %}"
+        "{% else %}{{ message.content }} {% endif %}{% endfor %}"
+    )
+    cache_dir = tmp_path / "caches"
+
+    def build(*, changed: bool, cached: bool) -> list[dict]:
+        vocab = {"[UNK]": 0, "[PAD]": 1, "[EOS]": 2, "question": 3, "ordinary": 4, "rare": 5, "replacement": 6}
+        chat_template = template
+        if changed and changed_setting == "vocabulary":
+            vocab["rare"], vocab["replacement"] = vocab["replacement"], vocab["rare"]
+        if changed and changed_setting == "chat_template":
+            chat_template = template.replace(
+                "{% generation %}{{ message.content }}",
+                "{% generation %}{{ 'replacement' if message.content == 'rare' else message.content }}",
+            )
+        raw = Tokenizer(models.WordLevel(vocab, unk_token="[UNK]"))
+        raw.pre_tokenizer = pre_tokenizers.Whitespace()
+        tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=raw, unk_token="[UNK]", pad_token="[PAD]", eos_token="[EOS]", chat_template=chat_template
+        )
+        config = DataloaderConfig(
+            dataset_config=ChatDatasetConfig(path_or_dataset_id=str(data_path), split="train"),
+            packing=config_type(packed_sequence_size=16, cache_dir=str(cache_dir) if cached else None),
+            shuffle=False,
+        )
+        return config.build(dp_rank=0, dp_world_size=1, tokenizer=tokenizer).dataset.to_list()
+
+    first = build(changed=False, cached=True)
+    expected = build(changed=True, cached=False)
+    assert expected != first
+    assert build(changed=True, cached=True) == expected
+    assert build(changed=False, cached=True) == first
+    assert len(_entries(cache_dir)) == 2
+
+
 def test_key_follows_packing_settings_and_sample_content(tmp_path):
     for size, offset in ((8, 0), (16, 0), (8, 1)):
         NeatPackingConfig(packed_sequence_size=size, cache_dir=str(tmp_path)).build(_CountingDataset(300, offset))
