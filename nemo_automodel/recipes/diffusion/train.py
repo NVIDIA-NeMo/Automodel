@@ -541,9 +541,7 @@ class TrainDiffusionRecipe(BaseRecipe):
                 if current_name is not None and not str(current_name).endswith(f"_{stage_for_wandb}"):
                     self.cfg.wandb.name = f"{current_name}_{stage_for_wandb}"
             model_name = _model_name_from_cfg(self.cfg.model) if "model" in self.cfg else None
-            run = self.cfg.wandb.build(run_config=self.cfg.to_dict(), model_name=model_name)
-            if run is not None:
-                logging.info("🚀 View run at {}".format(run.url))
+            self.cfg.wandb.build(run_config=self.cfg.to_dict(), model_name=model_name)
 
         self.trackio_logger = None
         if self.dist_env.is_main and self.cfg.trackio is not None:

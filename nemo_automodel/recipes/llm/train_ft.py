@@ -580,9 +580,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
 
         if self.dist_env.is_main and self.cfg.wandb is not None:
             suppress_wandb_log_messages()
-            run = self.cfg.wandb.build(run_config=self.cfg.to_dict(), model_name=_get_model_name(self.cfg.model))
-            if run is not None:
-                logging.info("🚀 View run at {}".format(run.url))
+            self.cfg.wandb.build(run_config=self.cfg.to_dict(), model_name=_get_model_name(self.cfg.model))
 
         self.trackio_logger = None
         if self.dist_env.is_main and self.cfg.trackio is not None:

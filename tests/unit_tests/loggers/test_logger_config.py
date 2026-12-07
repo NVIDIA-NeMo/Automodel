@@ -54,16 +54,19 @@ class TestWandbConfig:
         assert (cfg.project, cfg.entity, cfg.tags, cfg.notes) == ("p", "e", ["a"], "n")
         assert cfg.extra == {}
 
-    def test_build_forwards_extra_to_wandb_init(self, monkeypatch):
+    def test_build_forwards_extra_to_wandb_init(self, monkeypatch, caplog):
+        caplog.set_level("INFO")
         captured = {}
         fake_wandb = types.ModuleType("wandb")
-        fake_wandb.init = lambda **kw: captured.update(kw) or "run"
+        expected_run = types.SimpleNamespace(url="https://wandb.test/runs/test")
+        fake_wandb.init = lambda **kw: captured.update(kw) or expected_run
         fake_wandb.Settings = lambda **kw: None
         monkeypatch.setitem(sys.modules, "wandb", fake_wandb)
 
         cfg = WandbConfig.from_kwargs(project="flux", mode="online", dir="/tmp/w")
         run = cfg.build()
-        assert run == "run"
+        assert run is expected_run
+        assert f"View run at {run.url}" in caplog.text
         assert captured["project"] == "flux"
         assert captured["mode"] == "online"
         assert captured["dir"] == "/tmp/w"
@@ -96,7 +99,8 @@ class TestWandbConfig:
     def test_build_forwards_environment_resolved_strings(self, monkeypatch):
         captured = {}
         fake_wandb = types.ModuleType("wandb")
-        fake_wandb.init = lambda **kw: captured.update(kw) or "run"
+        expected_run = types.SimpleNamespace(url="https://wandb.test/runs/test")
+        fake_wandb.init = lambda **kw: captured.update(kw) or expected_run
         fake_wandb.Settings = lambda **kw: None
         monkeypatch.setitem(sys.modules, "wandb", fake_wandb)
         monkeypatch.setenv("TEST_WANDB_PROJECT", "resolved-project")
@@ -110,7 +114,7 @@ class TestWandbConfig:
         )
         cfg = WandbConfig.from_kwargs(**wandb_node.to_dict())
 
-        assert cfg.build() == "run"
+        assert cfg.build() is expected_run
         assert captured["project"] == "resolved-project"
         assert captured["dir"] == "/tmp/resolved-wandb"
 

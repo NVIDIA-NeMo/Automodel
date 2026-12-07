@@ -56,7 +56,7 @@ def fake_swanlab(monkeypatch):
 def fake_wandb(monkeypatch):
     captured = {}
     module = types.ModuleType("wandb")
-    module.init = lambda **kw: captured.update(kw) or "run"
+    module.init = lambda **kw: captured.update(kw) or types.SimpleNamespace(url=None)
     module.Settings = lambda **kw: None
     monkeypatch.setitem(sys.modules, "wandb", module)
     return captured
@@ -105,7 +105,7 @@ def test_wandb_config_parses_swanlab_sub_block():
 
 def test_wandb_config_build_mirrors_before_init(fake_swanlab, fake_wandb):
     cfg = WandbConfig.from_kwargs(project="p", swanlab={"workspace": "team"})
-    assert cfg.build(run_config={"lr": 0.1}, model_name="org/model") == "run"
+    assert cfg.build(run_config={"lr": 0.1}, model_name="org/model") is not None
     assert fake_swanlab[0]["workspace"] == "team"
     # The sub-block configures the mirror; it is never forwarded to wandb.init.
     assert "swanlab" not in fake_wandb
@@ -119,7 +119,7 @@ def test_wandb_config_build_without_swanlab_does_not_mirror(fake_swanlab, fake_w
 
 
 def test_init_wandb_run_mirrors_and_strips_swanlab(fake_swanlab, fake_wandb):
-    assert init_wandb_run({"project": "p", "swanlab": {"mode": "local"}}, {"lr": 0.1}, default_name="d") == "run"
+    assert init_wandb_run({"project": "p", "swanlab": {"mode": "local"}}, {"lr": 0.1}, default_name="d") is not None
     assert fake_swanlab[0]["mode"] == "local"
     assert "swanlab" not in fake_wandb
     assert fake_wandb["name"] == "d"

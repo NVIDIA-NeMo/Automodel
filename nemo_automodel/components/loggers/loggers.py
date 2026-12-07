@@ -196,7 +196,7 @@ class WandbConfig:
             raise TypeError(f"wandb.swanlab must be a mapping of SwanLab options, got {swanlab!r}")
         return cls(**direct, extra=extra)
 
-    def build(self, run_config: Mapping[str, Any] | None = None, model_name: str | None = None) -> Any:
+    def build(self, run_config: Mapping[str, Any] | None = None, model_name: str | None = None) -> Run | None:
         """Initialise WandB and return the run.
 
         Args:
@@ -233,13 +233,13 @@ class WandbConfig:
             kwargs["name"] = "_".join(model_name.split("/")[-2:])
         settings = _WandbSettings(silent=True)
         try:
-            return wandb.init(
+            run = wandb.init(
                 **kwargs,
                 config=dict(run_config) if run_config is not None else None,
                 settings=settings,
             )
         except wandb.errors.CommError as exc:
-            logging.getLogger(__name__).warning(
+            logger.warning(
                 "W&B could not start run %r in project %r (entity %r). Continuing without W&B. %s",
                 kwargs.get("name"),
                 self.project,
@@ -247,6 +247,9 @@ class WandbConfig:
                 exc,
             )
             return None
+        if url := run.url:
+            logger.info("🚀 View run at %s", url)
+        return run
 
 
 @dataclass

@@ -58,13 +58,14 @@ class TestWandbConfigOptional:
     def test_build_succeeds_with_mocked_wandb(self, monkeypatch):
         captured = {}
         fake_wandb = types.ModuleType("wandb")
-        fake_wandb.init = lambda **kw: captured.update(kw) or "run"
+        expected_run = types.SimpleNamespace(url=None)
+        fake_wandb.init = lambda **kw: captured.update(kw) or expected_run
         fake_wandb.Settings = lambda **kw: None
         monkeypatch.setitem(sys.modules, "wandb", fake_wandb)
 
         cfg = WandbConfig(project="p", entity="e")
         run = cfg.build(run_config={"lr": 0.001}, model_name="nvidia/llama-3")
-        assert run == "run"
+        assert run is expected_run
         assert captured["project"] == "p"
 
 
