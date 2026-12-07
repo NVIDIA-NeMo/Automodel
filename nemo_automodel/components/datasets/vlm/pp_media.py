@@ -350,9 +350,12 @@ def wrap_vlm_collate_for_pp(
 
     Only the first pipeline stage receives the media, so a later stage cannot
     build mRoPE positions in its forward. Given the model's ``get_rope_index``,
-    the wrapper builds them for the whole batch before the media is split into
+    the wrapper builds every row's positions before the media is split into
     microbatches, and the schedule passes them to every stage. A batch that
-    carries positions already, as a packed one does, keeps them.
+    carries positions already, as a packed one does, keeps them. An audio batch
+    (Qwen-Omni, with ``feature_attention_mask``) gets none, as before, and the
+    model builds them itself: its builder takes each audio clip's length, and the
+    batch does not say which row owns which clip.
 
     Args:
         collate_fn: VLM collate function.
@@ -368,7 +371,7 @@ def wrap_vlm_collate_for_pp(
         batch = collate_fn(examples)
         if not isinstance(batch, MutableMapping):
             return batch
-        if get_rope_index is not None and "position_ids" not in batch:
+        if get_rope_index is not None and "position_ids" not in batch and "feature_attention_mask" not in batch:
             position_ids = compute_mrope_position_ids(batch, get_rope_index)
             if position_ids is not None:
                 batch["position_ids"] = position_ids
