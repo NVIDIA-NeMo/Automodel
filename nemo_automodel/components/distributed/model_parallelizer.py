@@ -16,9 +16,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from functools import wraps
 from types import MethodType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Concatenate, ParamSpec, TypeVar
 
 import torch
 from torch import nn
@@ -124,6 +125,10 @@ def _parallelize_fsdp2(
     )
 
 
+_ForwardArgs = ParamSpec("_ForwardArgs")
+_ForwardOutput = TypeVar("_ForwardOutput")
+
+
 def _resolve_autocast_device_type(
     model: nn.Module,
     args: tuple,
@@ -143,6 +148,41 @@ def _resolve_autocast_device_type(
     return fallback
 
 
+def _autocast_bound_forward(
+    forward_fn: Callable[Concatenate[nn.Module, _ForwardArgs], _ForwardOutput],
+    *,
+    compute_dtype: torch.dtype,
+    fallback_device_type: str,
+) -> Callable[Concatenate[nn.Module, _ForwardArgs], _ForwardOutput]:
+    """Wrap an unbound ``forward`` so each call autocasts on its module's runtime device."""
+
+    @wraps(forward_fn)
+    def _autocast_method(self: nn.Module, *args: _ForwardArgs.args, **kwargs: _ForwardArgs.kwargs) -> _ForwardOutput:
+        device_type = _resolve_autocast_device_type(self, args, kwargs, fallback_device_type)
+        with torch.autocast(device_type=device_type, dtype=compute_dtype):
+            return forward_fn(self, *args, **kwargs)
+
+    return _autocast_method
+
+
+def _autocast_forward_of(
+    model: nn.Module,
+    forward: Callable[_ForwardArgs, _ForwardOutput],
+    *,
+    compute_dtype: torch.dtype,
+    fallback_device_type: str,
+) -> Callable[_ForwardArgs, _ForwardOutput]:
+    """Wrap a replaced ``forward`` callable so each call autocasts on ``model``'s runtime device."""
+
+    @wraps(forward)
+    def _autocast_forward(*args: _ForwardArgs.args, **kwargs: _ForwardArgs.kwargs) -> _ForwardOutput:
+        device_type = _resolve_autocast_device_type(model, args, kwargs, fallback_device_type)
+        with torch.autocast(device_type=device_type, dtype=compute_dtype):
+            return forward(*args, **kwargs)
+
+    return _autocast_forward
+
+
 def _wrap_forward_with_autocast(
     model: nn.Module,
     *,
@@ -155,24 +195,14 @@ def _wrap_forward_with_autocast(
     # and resolve the device at call time so single-rank Gloo meshes still
     # enable CUDA autocast once meta/CPU weights are moved to CUDA.
     if isinstance(forward, MethodType) and forward.__self__ is model:
-        forward_fn = forward.__func__
-
-        @wraps(forward_fn)
-        def _autocast_method(self: nn.Module, *args, **kwargs):
-            device_type = _resolve_autocast_device_type(self, args, kwargs, fallback_device_type)
-            with torch.autocast(device_type=device_type, dtype=compute_dtype):
-                return forward_fn(self, *args, **kwargs)
-
-        model.forward = MethodType(_autocast_method, model)
+        bound = _autocast_bound_forward(
+            forward.__func__, compute_dtype=compute_dtype, fallback_device_type=fallback_device_type
+        )
+        model.forward = MethodType(bound, model)
     else:
-
-        @wraps(forward)
-        def _autocast_forward(*args, **kwargs):
-            device_type = _resolve_autocast_device_type(model, args, kwargs, fallback_device_type)
-            with torch.autocast(device_type=device_type, dtype=compute_dtype):
-                return forward(*args, **kwargs)
-
-        model.forward = _autocast_forward
+        model.forward = _autocast_forward_of(
+            model, forward, compute_dtype=compute_dtype, fallback_device_type=fallback_device_type
+        )
 
 
 def _parallelize_unsharded_fsdp2(
