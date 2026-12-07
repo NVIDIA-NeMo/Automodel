@@ -17,10 +17,14 @@
 import importlib.util
 import sys
 import types
+from unittest.mock import Mock
+
+import pytest
 
 from nemo_automodel.components.config.loader import ConfigNode
 from nemo_automodel.components.loggers.loggers import CometConfig, MLflowConfig, TrackioConfig, WandbConfig
 from nemo_automodel.components.loggers.trackio_utils import TrackioLogger
+from nemo_automodel.components.loggers.wandb_utils import log_wandb_metrics
 
 
 class TestWandbConfig:
@@ -63,6 +67,31 @@ class TestWandbConfig:
         assert captured["project"] == "flux"
         assert captured["mode"] == "online"
         assert captured["dir"] == "/tmp/w"
+
+    def test_communication_errors_warn_and_training_can_continue(self, monkeypatch, caplog):
+        class CommError(Exception):
+            pass
+
+        wandb = types.SimpleNamespace(
+            Settings=Mock(),
+            errors=types.SimpleNamespace(CommError=CommError),
+            init=Mock(side_effect=CommError("permission denied")),
+            log=Mock(side_effect=CommError("connection lost")),
+        )
+        monkeypatch.setitem(sys.modules, "wandb", wandb)
+
+        assert WandbConfig(project="convergence").build() is None
+        assert "convergence" in caplog.text
+        assert "permission denied" in caplog.text
+
+        log_wandb_metrics({"loss": 1.5}, step=7)
+        wandb.log.assert_called_once_with({"loss": 1.5}, step=7)
+        assert "step 7" in caplog.text
+        assert "connection lost" in caplog.text
+
+        wandb.log.side_effect = ValueError("invalid metric")
+        with pytest.raises(ValueError, match="invalid metric"):
+            log_wandb_metrics({}, step=8)
 
     def test_build_forwards_environment_resolved_strings(self, monkeypatch):
         captured = {}

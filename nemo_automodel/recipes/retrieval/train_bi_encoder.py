@@ -300,7 +300,8 @@ class TrainBiEncoderRecipe(BaseRecipe):
             run = self.cfg.wandb.build(
                 run_config=self.cfg.to_dict(), model_name=self.cfg.model.pretrained_model_name_or_path
             )
-            logging.info("🚀 View run at {}".format(run.url))
+            if run is not None:
+                logging.info("🚀 View run at {}".format(run.url))
 
         self.trackio_logger = None
         if self.dist_env.is_main and self.cfg.trackio is not None:

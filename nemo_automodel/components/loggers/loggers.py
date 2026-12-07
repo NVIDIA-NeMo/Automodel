@@ -205,7 +205,7 @@ class WandbConfig:
                 when ``name`` is empty.
 
         Returns:
-            Initialised ``wandb.Run``.
+            Initialised ``wandb.Run``, or ``None`` if W&B could not start the run.
         """
         _, wandb = safe_import(
             "wandb",
@@ -231,11 +231,22 @@ class WandbConfig:
         kwargs = {**self.extra, **named}
         if kwargs.get("name", "") == "" and model_name:
             kwargs["name"] = "_".join(model_name.split("/")[-2:])
-        return wandb.init(
-            **kwargs,
-            config=dict(run_config) if run_config is not None else None,
-            settings=_WandbSettings(silent=True),
-        )
+        settings = _WandbSettings(silent=True)
+        try:
+            return wandb.init(
+                **kwargs,
+                config=dict(run_config) if run_config is not None else None,
+                settings=settings,
+            )
+        except wandb.errors.CommError as exc:
+            logging.getLogger(__name__).warning(
+                "W&B could not start run %r in project %r (entity %r). Continuing without W&B. %s",
+                kwargs.get("name"),
+                self.project,
+                self.entity,
+                exc,
+            )
+            return None
 
 
 @dataclass

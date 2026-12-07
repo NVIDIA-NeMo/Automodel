@@ -90,10 +90,7 @@ fi
 export WANDB_API_KEY="${WANDB_AUTOMODEL_API_KEY}"
 # Enable wandb in CI: the recipes ship `wandb.enable: false` (example-yaml linter requirement), so
 # flip it on via `--wandb.enable true` on the training command below. Logs to each recipe's entity/
-# project (Nemo-automodel / automodel_convergence_runs). Requires WANDB_AUTOMODEL_API_KEY to have
-# write access to that entity -- otherwise wandb.init() raises `CommError: user does not have models
-# write access for this org` on rank0 and strands the other ranks at the checkpoint-consolidation
-# gloo barrier until the 1800s timeout.
+# project (Nemo-automodel / automodel_convergence_runs). Training continues if W&B is unavailable.
 
 # Entry script by recipe type. Convergence recipes live under examples/convergence/
 # (mixed LLM/VLM), so the path-based heuristic templates use does not apply -- pick the

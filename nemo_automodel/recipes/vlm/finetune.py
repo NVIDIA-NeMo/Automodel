@@ -76,7 +76,7 @@ from nemo_automodel.components.loggers.mlflow_utils import (
     end_mlflow_active_run_as_killed,
     to_float_metrics,
 )
-from nemo_automodel.components.loggers.wandb_utils import suppress_wandb_log_messages
+from nemo_automodel.components.loggers.wandb_utils import log_wandb_metrics, suppress_wandb_log_messages
 from nemo_automodel.components.loss.chunked_ce import ChunkedCrossEntropy
 from nemo_automodel.components.loss.linear_ce_base import LinearCrossEntropy
 from nemo_automodel.components.loss.masked_ce import MaskedCrossEntropy
@@ -550,7 +550,8 @@ class FinetuneRecipeForVLM(BaseRecipe):
         if self.dist_env.is_main and self.cfg.wandb is not None:
             suppress_wandb_log_messages()
             run = self.cfg.wandb.build(run_config=self.cfg.to_dict(), model_name=_get_model_name(self.cfg.model))
-            logging.info("🚀 View run at {}".format(run.url))
+            if run is not None:
+                logging.info("🚀 View run at {}".format(run.url))
 
         self.trackio_logger = None
         if self.dist_env.is_main and self.cfg.trackio is not None:
@@ -1465,7 +1466,7 @@ class FinetuneRecipeForVLM(BaseRecipe):
             return
 
         if _HAS_WANDB and wandb.run is not None:
-            wandb.log(log_data.to_dict(), step=log_data.step)
+            log_wandb_metrics(log_data.to_dict(), step=log_data.step)
         trackio_logger = getattr(self, "trackio_logger", None)
         if trackio_logger is not None:
             trackio_logger.log_metrics(log_data.to_dict(), step=log_data.step)
@@ -1501,7 +1502,7 @@ class FinetuneRecipeForVLM(BaseRecipe):
         # Log to remote services (WandB, MLflow) according to step_scheduler frequency
         if self.step_scheduler.is_remote_logging_step:
             if _HAS_WANDB and wandb.run is not None:
-                wandb.log(log_data.to_dict(), step=self.step_scheduler.step)
+                log_wandb_metrics(log_data.to_dict(), step=self.step_scheduler.step)
             trackio_logger = getattr(self, "trackio_logger", None)
             if trackio_logger is not None:
                 trackio_logger.log_metrics(log_data.to_dict(), step=self.step_scheduler.step)

@@ -58,6 +58,16 @@ def init_wandb_run(wandb_cfg: dict[str, Any], full_config: dict[str, Any], defau
     return wandb.init(**kwargs, config=full_config, settings=Settings(silent=True))
 
 
+def log_wandb_metrics(metrics: dict, step: int) -> None:
+    """Report a failed W&B write and let the remaining metric loggers run."""
+    import wandb
+
+    try:
+        wandb.log(metrics, step=step)
+    except wandb.errors.CommError as exc:
+        logging.getLogger(__name__).warning("W&B could not log metrics for step %d. %s", step, exc)
+
+
 def suppress_wandb_log_messages() -> None:
     """
     Patches wandb logger to suppress upload messages.
