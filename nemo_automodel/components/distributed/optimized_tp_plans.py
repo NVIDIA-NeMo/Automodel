@@ -20,6 +20,7 @@ including LLaMA, Qwen, Gemma3, and Ministral3 models.
 
 from __future__ import annotations
 
+from functools import partial
 from typing import TYPE_CHECKING, Callable, Dict, Union, cast
 
 import torch
@@ -742,19 +743,28 @@ def _get_class_qualname(cls: type) -> str:
     return f"{cls.__module__}.{cls.__qualname__}"
 
 
-def _parallelize_qwen3_5_vlm(
+def _parallelize_qwen3_5(
     model,
     sequence_parallel: bool = False,
-) -> Dict[str, ParallelStyle]:
-    """Parallelize Qwen3.5 VLM by reusing transformers' base_model_tp_plan.
+    *,
+    text_model_path: str,
+) -> dict[str, ParallelStyle]:
+    """Use the text decoder's projection plan and retain vocab-sharded logits."""
+    from nemo_automodel.components.distributed.parallelizer import translate_to_torch_parallel_style
 
-    Qwen3.5 has mixed attention: full self_attn (every 4th layer) + linear_attn
-    (GatedDeltaNet). The transformers-provided base_model_tp_plan covers only
-    self_attn + MLP — linear_attn is not TP-shardable with stock kernels.
-    """
-    from nemo_automodel.components.distributed.parallelizer import get_hf_tp_shard_plan
+    text_config = model.config.get_text_config()
+    plan = {
+        f"{text_model_path}.{name}": translate_to_torch_parallel_style(style)
+        for name, style in text_config.base_model_tp_plan.items()
+    }
+    # Use the same vocab-axis weight placement so TP can restore tied embeddings.
+    plan[f"{text_model_path}.embed_tokens"] = VocabParallelEmbedding(input_layouts=Replicate())
+    plan["lm_head"] = ColwiseParallel(output_layouts=Shard(-1), use_local_output=False)
+    return plan
 
-    return get_hf_tp_shard_plan(model)
+
+_parallelize_qwen3_5_vlm = partial(_parallelize_qwen3_5, text_model_path="model.language_model")
+_parallelize_qwen3_5_text = partial(_parallelize_qwen3_5, text_model_path="model")
 
 
 def _parallelize_falcon_h1(
@@ -806,10 +816,9 @@ PARALLELIZE_FUNCTIONS: Dict[str, Callable[..., Dict[str, ParallelStyle]]] = {
     "transformers.models.qwen3.modeling_qwen3.Qwen3ForSequenceClassification": _parallelize_qwen_classification,
     # Hard-coded qualname to avoid eagerly importing transformers.models.qwen3_5.
     "transformers.models.qwen3_5.modeling_qwen3_5.Qwen3_5ForConditionalGeneration": _parallelize_qwen3_5_vlm,
-    # NeMo-native Qwen3.5 dense (custom-model port): same plan — shard self_attn +
-    # MLP, leave the GatedDeltaNet (linear_attn) replicated.
+    # The native dense models use the same projection plan at their text decoder paths.
     "nemo_automodel.components.models.qwen3_5.model.Qwen3_5ForConditionalGeneration": _parallelize_qwen3_5_vlm,
-    "nemo_automodel.components.models.qwen3_5.model.Qwen3_5ForCausalLM": _parallelize_qwen3_5_vlm,
+    "nemo_automodel.components.models.qwen3_5.model.Qwen3_5ForCausalLM": _parallelize_qwen3_5_text,
     # Falcon-H1 (hybrid Transformer + Mamba2). HF ships only a minimal
     # _tp_plan ({"lm_head": "colwise_gather_output"}) and names its MLP
     # "feed_forward", so the generic fallback plan leaves feed_forward replicated
