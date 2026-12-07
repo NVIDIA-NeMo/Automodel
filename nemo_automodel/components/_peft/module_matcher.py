@@ -73,6 +73,18 @@ def wildcard_match(pattern: str, key: str | None) -> bool:
     return match is not None
 
 
+def _pattern_matches(pattern: str, name: str | None, full_name: str | None) -> bool:
+    """Return whether one ``target_modules`` / ``exclude_modules`` entry selects a module.
+
+    A pattern matches the module's own name or, as a wildcard pattern, its full dotted name. A pattern without
+    ``*`` also matches a trailing run of whole dotted segments of the full name, so ``"q_proj"`` selects
+    ``model.layers.0.self_attn.q_proj`` (the Hugging Face PEFT convention) while ``"proj"`` does not.
+    """
+    if name == pattern or wildcard_match(pattern, full_name):
+        return True
+    return "*" not in pattern and full_name is not None and full_name.endswith("." + pattern)
+
+
 @dataclass
 class ModuleMatcher:
     """
@@ -82,6 +94,8 @@ class ModuleMatcher:
         target_modules (list[str], optional): A list of module names to apply LoRA to.
             Defaults to an empty list.
             If empty and no other parameter is provided it will match to "*_proj".
+            A plain name without wildcards (e.g. "q_proj") matches the full module name or its trailing dotted
+                segments, as in Hugging Face PEFT.
             Target modules can also contain wildcards (e.g. "*.layers.0.*.linear_qkv"). For example, you can specify
                 target_modules=['*.layers.0.*.linear_qkv', '*.layers.1.*.linear_qkv'] to add LoRA to only linear_qkv
                 on the first two layers.
@@ -158,14 +172,9 @@ class ModuleMatcher:
         # 2. target_modules is the next most-specific rule set
         elif self.target_modules:
             assert not self.exclude_modules, "`exclude_modules` must be empty when `target_modules` is used."
-            for pattern in self.target_modules:
-                if name == pattern or wildcard_match(pattern, full_name):
-                    return True
-            return False
+            return any(_pattern_matches(pattern, name, full_name) for pattern in self.target_modules)
         # 3. Fallback: “all linear layers except those explicitly excluded”
         else:
-            return (
-                name not in self.exclude_modules
-                and not any(wildcard_match(pattern, full_name) for pattern in self.exclude_modules)
-                and _is_linear_module(m)
-            )
+            return not any(
+                _pattern_matches(pattern, name, full_name) for pattern in self.exclude_modules
+            ) and _is_linear_module(m)
