@@ -665,6 +665,8 @@ class FinetuneRecipeForVLM(BaseRecipe):
         if self.pp_enabled:
             self._configure_pipeline_loss_fn()
 
+        self.mfu_calculator = self._setup_mfu(self.model_parts[0])
+
         # Optional setup-time prewarms (cuBLAS workspaces, Triton autotune
         # caches, NCCL communicators) while the allocator pool is still small,
         # instead of lazily at step-1 peak memory.
@@ -1318,10 +1320,7 @@ class FinetuneRecipeForVLM(BaseRecipe):
         # self.model.install_optimized_model_weights()
         # self.model.zero_grad_buffer()
 
-        t = time.perf_counter()
-        time_delta = t - self.timestamp
-        self.timestamp = t
-        tps = num_tokens_in_batch / time_delta
+        tps, mfu = self._step_throughput(batches, num_tokens_in_batch)
         reporting_loss = torch.sum(torch.stack(loss_buffer))
         reporting_loss = self._dp_allreduce(reporting_loss, include_cp=True)
         if self.pp_enabled:
@@ -1360,6 +1359,7 @@ class FinetuneRecipeForVLM(BaseRecipe):
             # tps counts global tokens/sec. Include PP and TP ranks in the
             # per-GPU divisor, as in the LLM training recipe.
             "tps_per_gpu": tps / max(self.dist_env.world_size, 1),
+            "mfu": mfu,
             "num_tokens_per_step": num_tokens_in_batch,
             "num_label_tokens": num_label_tokens,
         }
@@ -1510,7 +1510,7 @@ class FinetuneRecipeForVLM(BaseRecipe):
         self.metric_logger_train.log(log_data)
         pack_fill = log_data.metrics.get("pack_fill")
         logging.info(
-            "step {} | epoch {} | loss {:.4f}{} | grad_norm {:.4f} | lr {:.2e} | mem {:.2f} GiB | tps {:.2f}({:.2f}/gpu) | num_label_tokens {}".format(
+            "step {} | epoch {} | loss {:.4f}{} | grad_norm {:.4f} | lr {:.2e} | mem {:.2f} GiB | tps {:.2f}({:.2f}/gpu) | num_label_tokens {} | mfu {}".format(
                 log_data.step,
                 log_data.epoch,
                 log_data.metrics["loss"],
@@ -1521,6 +1521,7 @@ class FinetuneRecipeForVLM(BaseRecipe):
                 log_data.metrics["tps"],
                 log_data.metrics["tps_per_gpu"],
                 log_data.metrics["num_label_tokens"],
+                log_data.metrics["mfu"],
             )
         )
         torch.cuda.reset_peak_memory_stats()

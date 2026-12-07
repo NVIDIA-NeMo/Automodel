@@ -23,6 +23,7 @@ import pytest
 import torch
 import torch.nn as nn
 
+from nemo_automodel._transformers.mfu import AutoMFU
 from nemo_automodel.components.config.loader import ConfigNode
 from nemo_automodel.components.datasets.vlm.pp_media import (
     VLM_PP_MEDIA_KEY,
@@ -714,6 +715,31 @@ def test_run_train_step_tps_per_gpu_counts_all_ranks(
     assert metrics.metrics["tps_per_gpu"] == pytest.approx(expected_tps_per_gpu)
 
 
+@pytest.mark.cpu_only
+def test_run_train_step_reports_mfu_over_dp_replicas(monkeypatch: pytest.MonkeyPatch) -> None:
+    """MFU sums the FLOPs of every DP replica's rows and divides by every GPU, as the LLM recipe does."""
+    dp_size, pp_size = 2, 2
+    recipe, batches = _build_pp_recipe_for_optim_step(num_label_tokens_in_batch=4)
+    recipe.dist_env.world_size = dp_size * pp_size
+    recipe._dp_allreduce = lambda tensor, include_cp=False: tensor * dp_size
+    # One TFLOP per token, against a 100 TFLOP/s peak.
+    recipe.mfu_calculator = AutoMFU(
+        SimpleNamespace(), flops_formula=lambda config, *, gbs, seq_len: 1e12 * gbs * seq_len
+    )
+    recipe.mfu_calculator.reference_mfu = 100.0
+    recipe._forward_backward_step = MagicMock(
+        side_effect=lambda *args, **kwargs: kwargs["loss_buffer"].append(torch.tensor(1.0))
+    )
+    _patch_pp_optim_step_dependencies(monkeypatch)
+    monkeypatch.setattr("nemo_automodel.recipes.vlm.finetune.time.perf_counter", lambda: 2.0)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 0)
+
+    metrics = recipe._run_train_optim_step(batches, max_grad_norm=1.0)
+
+    # Two replicas x one 4-token row = 8 TFLOPs, over 2 s on 4 GPUs.
+    assert metrics.metrics["mfu"] == pytest.approx(1.0)
+
+
 @pytest.mark.cuda(False)
 def test_run_train_step_pp_zero_label_tokens_no_nan(monkeypatch):
     """Regression for PR #1985: PP reporting loss must be 0.0 (not NaN) when num_label_tokens=0.
@@ -797,7 +823,7 @@ def test_log_train_metrics_shows_pack_fill_next_to_loss(monkeypatch, caplog, pac
     recipe.step_scheduler = SimpleNamespace(step=7, is_remote_logging_step=False)
     recipe.metric_logger_train = SimpleNamespace(log=lambda log_data: None)
     monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)  # CPU-only test
-    metrics = {"loss": 1.25, "grad_norm": 0.5, "lr": 1e-4, "mem": 1.0, "tps": 10.0, "tps_per_gpu": 10.0}
+    metrics = {"loss": 1.25, "grad_norm": 0.5, "lr": 1e-4, "mem": 1.0, "tps": 10.0, "tps_per_gpu": 10.0, "mfu": 12.5}
     if pack_fill is not None:
         metrics["pack_fill"] = pack_fill
 
@@ -805,6 +831,8 @@ def test_log_train_metrics_shows_pack_fill_next_to_loss(monkeypatch, caplog, pac
         recipe.log_train_metrics(MetricsSample(step=7, epoch=0, metrics=metrics | {"num_label_tokens": 8}))
 
     assert expected in caplog.text
+    # MFU closes the line, as on the LLM step line.
+    assert "| num_label_tokens 8 | mfu 12.5\n" in caplog.text
 
 
 # -----------------------------------------------------------------------------
