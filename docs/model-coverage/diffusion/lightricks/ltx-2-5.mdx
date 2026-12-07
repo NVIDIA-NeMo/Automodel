@@ -3,7 +3,7 @@ title: "LTX-2.5-Diffusers"
 description: "Fine-tune LTX-2.5-Diffusers for synchronized video and audio generation with NeMo AutoModel using full-parameter, LoRA, and generation recipes."
 slug: model-coverage/diffusion/lightricks/LTX-2.5-Diffusers
 ---
-[LTX-2.5](https://huggingface.co/Lightricks/LTX-2.5) is a text-to-video diffusion model from Lightricks. Like [LTX-2.3](/model-coverage/diffusion/lightricks/LTX-2.3), its dual-stream transformer denoises video and audio latents together so generated clips can include synchronized sound. LTX-2.5 encodes prompts with a Gemma 4 text encoder instead of Gemma 3.
+NeMo AutoModel supports fine-tuning and generation for [LTX-2.5](https://huggingface.co/Lightricks/LTX-2.5), a text-to-video diffusion model from Lightricks. Like [LTX-2.3](/model-coverage/diffusion/lightricks/LTX-2.3), its dual-stream transformer denoises video and audio latents together so generated clips can include synchronized sound. LTX-2.5 encodes prompts with a Gemma 4 text encoder instead of Gemma 3.
 
 ## Model Reference
 
@@ -31,7 +31,7 @@ The full fine-tuning hyperparameters are copied from the LTX-2.3 recipe. The LoR
 
 ## Download the Checkpoint
 
-The checkpoint is gated. Accept the license on the [model page](https://huggingface.co/Lightricks/LTX-2.5-Diffusers) and log in with `hf auth login`. Then download it once, without the distilled transformer and distilled LoRA files the recipes don't use:
+The checkpoint is gated. Accept the license on the [model page](https://huggingface.co/Lightricks/LTX-2.5-Diffusers) and log in with `hf auth login`. Then download the checkpoint to a local directory once, excluding the distilled `transformer/` weights and distilled LoRA files, which the recipes do not use:
 
 ```bash
 hf download Lightricks/LTX-2.5-Diffusers --local-dir /path/to/LTX-2.5-Diffusers \
@@ -77,19 +77,19 @@ uv run torchrun --nproc-per-node=8 \
   -c examples/diffusion/finetune/ltx2_5_t2v_flow_lora.yaml
 ```
 
-Both recipes infer `fsdp.dp_size` from the number of processes. The full-parameter recipe needs 80 GB GPUs however many you use: each GPU receives the whole transformer in fp32, about 71 GiB, before FSDP shards it, and `fsdp.cpu_offload` does not lower that peak. Once sharded, the weights, gradients, and optimizer state total about 283 GiB across the GPUs.
+Both recipes infer `fsdp.dp_size` from the number of processes. The full-parameter recipe needs 80 GB GPUs however many you use: each GPU receives the whole transformer in fp32, about 71 GiB, before FSDP shards it, and `fsdp.cpu_offload` does not lower that peak. After sharding, the weights, gradients, and optimizer state total about 283 GiB across the GPUs.
 
-On two to seven GPUs, set `fsdp.cpu_offload: true` and set `step_scheduler.global_batch_size` to the number of GPUs. A larger batch accumulates gradients, and then also needs `fsdp.defer_fsdp_grad_sync: false`, or each GPU keeps a full fp32 gradient of about 71 GiB. A single GPU is not supported, because FSDP, and with it the CPU offload, is skipped when only one process runs.
+On 2 to 7 GPUs, set `fsdp.cpu_offload: true` and set `step_scheduler.global_batch_size` to the number of GPUs. A larger batch accumulates gradients, and then also needs `fsdp.defer_fsdp_grad_sync: false`, or each GPU keeps a full fp32 gradient of about 71 GiB. A single GPU is not supported, because FSDP, and with it the CPU offload, is skipped when only one process runs.
 
-With CPU offload, the sharded weights, gradients, and optimizer state are kept in host memory: on two GPUs, training peaked at about 340 GiB of host memory, and resuming from a checkpoint at about 460 GiB. Each full-fine-tuning checkpoint holds about 212 GiB of fp32 weights and optimizer state, and the final one also holds a 71 GiB consolidated copy of the model.
+With CPU offload, the sharded weights, gradients, and optimizer state are kept in host memory: on 2 GPUs, training peaked at about 340 GiB of host memory, and resuming from a checkpoint at about 460 GiB. Each full fine-tuning checkpoint holds about 212 GiB of fp32 weights and optimizer state, and the final one also holds a 71 GiB consolidated copy of the model.
 
-These settings were tested on two 96 GB GPUs, with PyTorch's memory capped at 78 GiB to stand in for 80 GB GPUs: full fine-tuning with CPU offload and a global batch of 2, including saving and resuming with optimizer state. LoRA fine-tuning, including saving and resuming, was tested on two 48 GB GPUs with a global batch of 2 and clips preprocessed as above; it peaked at about 43 GiB per GPU. The eight-GPU commands above were not tested.
+These settings were tested on 2 GPUs with 96 GB of memory each, with PyTorch's memory capped at 78 GiB to stand in for 80 GB GPUs: full fine-tuning with CPU offload and a global batch of 2, including saving and resuming with optimizer state. LoRA fine-tuning, including saving and resuming, was tested on 2 GPUs with 48 GB of memory each, a global batch of 2, and clips preprocessed as above. It peaked at about 43 GiB per GPU. The 8-GPU commands above were not tested.
 
-Two settings differ from Lightricks' trainer. Lightricks keeps the LoRA weights in fp32. FSDP2 needs one dtype per sharded unit, so the recipe keeps them in bf16 like the base weights, and `FusedAdam` keeps fp32 master weights and fp32 optimizer state, as the Wan 2.1 LoRA recipe does, so small updates are not rounded away. Lightricks also samples noise levels from a logit-normal distribution that is stretched to cover 0 to 1, centered by the number of video tokens, and mixed with 10% uniform samples; the recipe samples them uniformly, as the LTX-2.3 recipe does, because `flow_matching` has no such option. The effect of either difference on LTX-2.5 quality has not been measured.
+Two settings differ from Lightricks' trainer. Lightricks keeps the LoRA weights in fp32. FSDP2 needs one dtype per sharded unit, so the recipe keeps them in bf16 like the base weights, and `FusedAdam` keeps fp32 master weights and fp32 optimizer state, as the Wan 2.1 LoRA recipe does, so small updates are not rounded away. Lightricks also samples noise levels from a logit-normal distribution that is stretched to cover 0 to 1, centered by the number of video tokens, and mixed with 10% uniform samples. The recipe samples them uniformly, as the LTX-2.3 recipe does, because `flow_matching` has no such option. The effect of either difference on LTX-2.5 quality has not been measured.
 
 ## Generate Video with Audio
 
-Point `model.checkpoint` at a full-fine-tuning checkpoint step, `<checkpoint_dir>/epoch_<e>_step_<s>` (steps count from 0, so the save every 1,000 steps is `step_999`, `step_1999`, and so on), or set `model.lora_weights` to a LoRA step's `model/` directory, which holds `adapter_model.safetensors`. The config sets `vae.enable_cpu_offload: true`, as the model card does, so each component moves to the GPU only while it runs.
+Point `model.checkpoint` at a full fine-tuning checkpoint step, `<checkpoint_dir>/epoch_<e>_step_<s>` (steps count from 0, so the save every 1,000 steps is `step_999`, `step_1999`, and so on), or set `model.lora_weights` to a LoRA step's `model/` directory, which holds `adapter_model.safetensors`. The config sets `vae.enable_cpu_offload: true`, as the model card does, so each component moves to the GPU only while it runs.
 
 ```bash
 uv run python examples/diffusion/generate/generate.py \
@@ -98,7 +98,7 @@ uv run python examples/diffusion/generate/generate.py \
   --model.checkpoint /path/to/checkpoint
 ```
 
-The checkpoint's `scheduler/` is configured for the distilled transformer. The generation config sets `model.scheduler_config_overrides` to `use_dynamic_shifting: true` and `shift_terminal: 0.1`, the settings the model card gives for `transformer_full/`. Like the model card, it generates 544x960 video with 121 frames and diffusers' default LTX-2 negative prompt, and it writes out every guidance value. See the [Diffusion Fine-Tuning Guide](/recipes-e2e-examples/diffusion-fine-tuning) and [Diffusion Dataset Preparation](/datasets/diffusion-dataset) guide for shared training and dataset options.
+The checkpoint's `scheduler/` is configured for the distilled transformer. The generation config sets `model.scheduler_config_overrides` to `use_dynamic_shifting: true` and `shift_terminal: 0.1`, the settings the model card gives for `transformer_full/`. Like the model card, it generates 544x960 video with 121 frames and diffusers' default LTX-2 negative prompt, and it writes out every guidance value. Refer to the [Diffusion Fine-Tuning Guide](/recipes-e2e-examples/diffusion-fine-tuning) and [Diffusion Dataset Preparation](/datasets/diffusion-dataset) guide for shared training and dataset options.
 
 ## Hugging Face Model Cards
 
