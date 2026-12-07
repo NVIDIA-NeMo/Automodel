@@ -36,6 +36,11 @@ class TestWandbConfig:
         assert cfg.tags == []
         assert cfg.extra == {}
 
+    @pytest.mark.parametrize("invalid", [None, [("lr", 0.1)]])
+    def test_build_requires_a_mapping(self, invalid):
+        with pytest.raises(TypeError, match="run_config must be a mapping"):
+            WandbConfig().build(invalid)
+
     def test_custom_values(self):
         cfg = WandbConfig(project="my-project", entity="my-team", name="run-1", tags=["exp", "v2"])
         assert cfg.project == "my-project"
@@ -65,7 +70,8 @@ class TestWandbConfig:
         monkeypatch.setitem(sys.modules, "wandb", fake_wandb)
 
         cfg = WandbConfig.from_kwargs(project="flux", mode="online", dir="/tmp/w")
-        run = cfg.build()
+        run = cfg.build(types.MappingProxyType({"lr": 0.1}))
+        assert captured["config"] == {"lr": 0.1}
         assert run is expected_run
         if url:
             assert f"View run at {url}" in caplog.text
@@ -80,35 +86,39 @@ class TestWandbConfig:
             pass
 
         wandb = types.SimpleNamespace(
+            run=None,
+            log=Mock(),
             Settings=Mock(),
             errors=types.SimpleNamespace(CommError=CommError),
             init=Mock(side_effect=CommError("permission denied")),
         )
         monkeypatch.setitem(sys.modules, "wandb", wandb)
-        monkeypatch.setattr(wandb_utils, "wandb", wandb)
 
-        assert WandbConfig(project="convergence").build() is None
+        assert WandbConfig(project="convergence").build({}) is None
         assert "convergence" in caplog.text
         assert "permission denied" in caplog.text
 
+        wandb.run = Mock()
+        with pytest.raises(CommError, match="permission denied"):
+            WandbConfig(project="convergence").build({})
+
         wandb.init.side_effect = ValueError("invalid project")
         with pytest.raises(ValueError, match="invalid project"):
-            WandbConfig(project="invalid").build()
+            WandbConfig(project="invalid").build({})
 
-        run = Mock()
-        run.log.side_effect = CommError("connection lost")
-        wandb_utils.log_wandb_metrics(run, {"loss": 1.5}, step=7)
-        run.log.assert_called_once_with({"loss": 1.5}, step=7)
+        wandb.log.side_effect = CommError("connection lost")
+        wandb_utils.log_wandb_metrics({"loss": 1.5}, step=7)
+        wandb.log.assert_called_once_with({"loss": 1.5}, step=7)
         assert "step 7" in caplog.text
         assert "connection lost" in caplog.text
 
-        run.log.side_effect = BrokenPipeError("service disconnected")
-        wandb_utils.log_wandb_metrics(run, {"loss": 2.0}, step=8)
+        wandb.log.side_effect = BrokenPipeError("service disconnected")
+        wandb_utils.log_wandb_metrics({"loss": 2.0}, step=8)
         assert "service disconnected" in caplog.text
 
-        run.log.side_effect = ValueError("invalid metric")
+        wandb.log.side_effect = ValueError("invalid metric")
         with pytest.raises(ValueError, match="invalid metric"):
-            wandb_utils.log_wandb_metrics(run, {}, step=8)
+            wandb_utils.log_wandb_metrics({}, step=8)
 
     def test_build_forwards_environment_resolved_strings(self, monkeypatch):
         captured = {}
@@ -128,7 +138,7 @@ class TestWandbConfig:
         )
         cfg = WandbConfig.from_kwargs(**wandb_node.to_dict())
 
-        assert cfg.build() is expected_run
+        assert cfg.build({}) is expected_run
         assert captured["project"] == "resolved-project"
         assert captured["dir"] == "/tmp/resolved-wandb"
 

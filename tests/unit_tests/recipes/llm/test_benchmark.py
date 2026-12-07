@@ -152,6 +152,7 @@ def mock_recipe(mock_config, monkeypatch):
         recipe._bench_seq_len = 2048
         recipe._bench_json_output_path = None
         recipe._wandb_enabled = False
+        recipe.wandb_run = None
         recipe.trackio_logger = None
         recipe.partial_cuda_graph_manager = None
         recipe._partial_cuda_graph_capture_pending = False
@@ -815,11 +816,12 @@ class TestBenchmarkingRecipeWandBIntegration:
             assert recipe._wandb_enabled is False
 
     @patch("nemo_automodel.recipes.llm.benchmark.get_flops_formula_for_hf_config")
-    def test_setup_logs_to_wandb_when_enabled(self, mock_get_flops, mock_recipe):
+    @patch("wandb.run")
+    def test_setup_logs_to_wandb_when_enabled(self, mock_wandb_run, mock_get_flops, mock_recipe):
         """Test that setup logs timers to wandb when enabled."""
         mock_recipe._wandb_enabled = True
-        mock_wandb_run = MagicMock(spec=["log", "finish"])
-        mock_recipe.wandb_run = mock_wandb_run
+        # Use __dict__ to bypass state tracking
+        mock_recipe.__dict__["wandb_run"] = mock_wandb_run
 
         mock_flops_formula = MagicMock(return_value=1e15)
         mock_get_flops.return_value = mock_flops_formula
@@ -836,27 +838,6 @@ class TestBenchmarkingRecipeWandBIntegration:
                 reset=False,
                 barrier=True,
             )
-
-    @pytest.mark.parametrize("is_main", [True, False])
-    def test_setup_keeps_the_ambient_run_used_for_timers(self, mock_recipe, monkeypatch, is_main):
-        import wandb
-
-        mock_recipe.dist_env.is_main = is_main
-        mock_recipe._wandb_enabled = True
-        ambient = MagicMock(spec=["log", "finish"])
-        monkeypatch.setattr(wandb, "run", ambient)
-        with (
-            patch("nemo_automodel.recipes.llm.benchmark.TrainFinetuneRecipeForNextTokenPrediction.setup"),
-            patch(
-                "nemo_automodel.recipes.llm.benchmark.get_flops_formula_for_hf_config",
-                return_value=lambda config, gbs, seq_len: 1e15,
-            ),
-        ):
-            mock_recipe.setup()
-
-        monkeypatch.setattr(wandb, "run", MagicMock())
-        assert mock_recipe.wandb_run is ambient
-        assert mock_recipe.timers.write_to_wandb.call_args.kwargs["writer"] is ambient
 
     @patch("nemo_automodel.recipes.llm.benchmark.get_flops_formula_for_hf_config")
     def test_setup_skips_wandb_when_disabled(self, mock_get_flops, mock_recipe):
@@ -1014,10 +995,12 @@ class TestBenchmarkingRecipeSummaryData:
     """Test benchmark summary data structure and WandB logging."""
 
     @pytest.mark.parametrize("scope", ["model", "text"])
+    @patch("wandb.log")
     @patch("wandb.Table")
     def test_summary_wandb_table_structure(
         self,
         mock_table_class: MagicMock,
+        mock_wandb_log: MagicMock,
         mock_recipe: BenchmarkingRecipeForNextTokenPrediction,
         scope: str,
     ) -> None:
@@ -1037,7 +1020,8 @@ class TestBenchmarkingRecipeSummaryData:
         }
 
         with patch("torch.distributed.barrier"):
-            mock_recipe._log_benchmark_summary(steps=30, warmup_steps=10, peak_tflops=989, rank=0)
+            with patch("wandb.finish"):
+                mock_recipe._log_benchmark_summary(steps=30, warmup_steps=10, peak_tflops=989, rank=0)
 
         # Verify Table was created with correct columns
         mock_table_class.assert_called_once()
@@ -1064,8 +1048,9 @@ class TestBenchmarkingRecipeSummaryData:
         assert metrics["TFLOPs/GPU/s"] == pytest.approx(per_gpu_tflops_per_second)
 
     @pytest.mark.parametrize("scope", ["model", "text"])
+    @patch("wandb.log")
     def test_summary_wandb_scalar_metrics(
-        self, mock_recipe: BenchmarkingRecipeForNextTokenPrediction, scope: str
+        self, mock_wandb_log: MagicMock, mock_recipe: BenchmarkingRecipeForNextTokenPrediction, scope: str
     ) -> None:
         """Test that scalar metrics retain their FLOPs scope in W&B."""
         mock_recipe._bench_flops_scope = scope
@@ -1080,11 +1065,13 @@ class TestBenchmarkingRecipeSummaryData:
             "iteration_warmup": mock_timer,
         }
 
-        with patch("torch.distributed.barrier"), patch("wandb.Table"):
-            mock_recipe._log_benchmark_summary(steps=30, warmup_steps=10, peak_tflops=989, rank=0)
+        with patch("torch.distributed.barrier"):
+            with patch("wandb.Table"):
+                with patch("wandb.finish"):
+                    mock_recipe._log_benchmark_summary(steps=30, warmup_steps=10, peak_tflops=989, rank=0)
 
         # Verify scalar metrics were logged
-        calls = mock_recipe.wandb_run.log.call_args_list
+        calls = mock_wandb_log.call_args_list
         # Find the call with scalar metrics
         scalar_call = None
         for call in calls:
@@ -1104,7 +1091,8 @@ class TestBenchmarkingRecipeSummaryData:
         assert scalar_metrics["summary/tflops_total"] == mock_recipe.tflops
         assert scalar_metrics["summary/tflops_per_gpu"] == mock_recipe.tflops / mock_recipe.dist_env.world_size
 
-    def test_wandb_finish_called(self, mock_recipe):
+    @patch("wandb.finish")
+    def test_wandb_finish_called(self, mock_wandb_finish, mock_recipe):
         """Test that wandb.finish() is called at the end."""
         mock_recipe.wandb_run = MagicMock()
 
@@ -1117,11 +1105,13 @@ class TestBenchmarkingRecipeSummaryData:
             "iteration_warmup": mock_timer,
         }
 
-        with patch("torch.distributed.barrier"), patch("wandb.Table"):
-            mock_recipe._log_benchmark_summary(steps=30, warmup_steps=10, peak_tflops=989, rank=0)
+        with patch("torch.distributed.barrier"):
+            with patch("wandb.log"):
+                with patch("wandb.Table"):
+                    mock_recipe._log_benchmark_summary(steps=30, warmup_steps=10, peak_tflops=989, rank=0)
 
         # Verify wandb.finish was called
-        mock_recipe.wandb_run.finish.assert_called_once_with()
+        mock_wandb_finish.assert_called_once()
 
 
 @pytest.mark.usefixtures("patch_torch_distributed_for_benchmark")

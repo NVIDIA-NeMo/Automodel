@@ -114,7 +114,7 @@ def test_wandb_config_build_mirrors_before_init(fake_swanlab, fake_wandb):
 
 
 def test_wandb_config_build_without_swanlab_does_not_mirror(fake_swanlab, fake_wandb):
-    WandbConfig(project="p").build()
+    WandbConfig(project="p").build({})
     assert fake_swanlab == []
 
 

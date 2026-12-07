@@ -196,17 +196,19 @@ class WandbConfig:
             raise TypeError(f"wandb.swanlab must be a mapping of SwanLab options, got {swanlab!r}")
         return cls(**direct, extra=extra)
 
-    def build(self, run_config: Mapping[str, Any] | None = None, model_name: str | None = None) -> Run | None:
+    def build(self, run_config: Mapping[str, Any], model_name: str | None = None) -> Run | None:
         """Initialise WandB and return the run.
 
         Args:
-            run_config: Full training config dict logged to the WandB run.
+            run_config: Full training config mapping logged to the WandB run.
             model_name: Optional model name used to derive the run name
                 when ``name`` is empty.
 
         Returns:
-            Initialised ``wandb.Run``, or ``None`` if W&B reports a communication error during startup.
+            Initialised ``wandb.Run``, or ``None`` after a communication error when no run is active.
         """
+        if not isinstance(run_config, Mapping):
+            raise TypeError("run_config must be a mapping")
         _, wandb = safe_import(
             "wandb",
             msg="wandb is not installed. To enable W&B experiment tracking, run: uv add nemo-automodel[wandb]",
@@ -235,10 +237,13 @@ class WandbConfig:
         try:
             run = wandb.init(
                 **kwargs,
-                config=dict(run_config) if run_config is not None else None,
+                config=dict(run_config),
                 settings=settings,
             )
         except wandb.errors.CommError as exc:
+            # Continuing with an active run would send this recipe's metrics to it.
+            if wandb.run is not None:
+                raise
             logger.warning(
                 "W&B could not start run %r in project %r (entity %r). Continuing without W&B. %s",
                 kwargs.get("name"),

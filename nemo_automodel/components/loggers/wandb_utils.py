@@ -16,31 +16,8 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any
 
-from nemo_automodel.shared.import_utils import safe_import
-
 if TYPE_CHECKING:
     from wandb.sdk.wandb_run import Run
-
-
-_HAS_WANDB, wandb = safe_import("wandb")
-
-
-class WandbRunOwner:
-    """Use the ambient run until the recipe selects a run (or explicitly disables W&B)."""
-
-    _use_ambient_wandb_run = True
-    _selected_wandb_run: Run | None
-
-    @property
-    def wandb_run(self) -> Run | None:
-        if self._use_ambient_wandb_run:
-            return wandb.run if _HAS_WANDB else None
-        return self._selected_wandb_run
-
-    @wandb_run.setter
-    def wandb_run(self, run: Run | None) -> None:
-        self._selected_wandb_run = run
-        self._use_ambient_wandb_run = False
 
 
 def init_wandb_run(wandb_cfg: dict[str, Any], full_config: dict[str, Any], default_name: str = "") -> Run | None:
@@ -81,10 +58,12 @@ def init_wandb_run(wandb_cfg: dict[str, Any], full_config: dict[str, Any], defau
     return wandb.init(**kwargs, config=full_config, settings=Settings(silent=True))
 
 
-def log_wandb_metrics(run: Run, metrics: dict[str, Any], step: int) -> None:
+def log_wandb_metrics(metrics: dict[str, Any], step: int) -> None:
     """Report a failed W&B write and let the remaining metric loggers run."""
+    import wandb
+
     try:
-        run.log(metrics, step=step)
+        wandb.log(metrics, step=step)
     except (wandb.errors.CommError, ConnectionError) as exc:
         logging.getLogger(__name__).warning("W&B could not log metrics for step %d. %s", step, exc)
 

@@ -2370,12 +2370,12 @@ def _make_trainer_for_trackio(monkeypatch):
     """Bare main-rank recipe with a mock Trackio logger and the other remote loggers disabled."""
     import nemo_automodel.recipes.llm.train_ft as train_ft
 
+    monkeypatch.setattr(train_ft, "_HAS_WANDB", False)
     monkeypatch.setattr(train_ft, "_HAS_MLFLOW", False)
     monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)  # CPU-only test
     trainer = _make_trainer_for_moe({"enabled": True, "mode": "brief"}, _make_moe_layer_loads([[100.0, 300.0]]))
     trainer.dist_env = SimpleNamespace(is_main=True)
     trainer.step_scheduler = SimpleNamespace(is_remote_logging_step=True, step=7)
-    trainer.wandb_run = None
     trainer.trackio_logger = MagicMock()
     trainer.comet_logger = None
     trainer.metric_logger_train = MagicMock()
@@ -2440,30 +2440,6 @@ def test_log_val_metrics_sends_metrics_to_trackio(monkeypatch, val_name, key):
 
 
 @pytest.mark.cpu_only
-def test_unconfigured_wandb_follows_the_external_run(monkeypatch):
-    from nemo_automodel.components.loggers import wandb_utils
-    from nemo_automodel.components.loggers.metric_logger import MetricsSample
-    from nemo_automodel.recipes.llm import train_ft
-
-    sdk = SimpleNamespace(run=None)
-    monkeypatch.setitem(sys.modules, "wandb", sdk)
-    monkeypatch.setattr(wandb_utils, "wandb", sdk)
-    monkeypatch.setattr(wandb_utils, "_HAS_WANDB", True)
-    monkeypatch.setattr(train_ft, "_HAS_MLFLOW", False)
-    recipe = TrainFinetuneRecipeForNextTokenPrediction(ConfigNode({}))
-    recipe.dist_env = SimpleNamespace(is_main=True)
-    recipe.comet_logger = None
-    sample = MetricsSample(step=3, epoch=1, metrics={"val_loss": 0.75, "lr": 1e-4, "num_label_tokens": 8})
-
-    first, second = MagicMock(), MagicMock()
-    for external_run in (first, second, None):
-        sdk.run = external_run
-        recipe.log_val_metrics("default", sample)
-    first.log.assert_called_once_with(sample.metrics, step=3)
-    second.log.assert_called_once_with(sample.metrics, step=3)
-
-
-@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("recipe_kind", "phase", "write_key"),
     [
@@ -2478,7 +2454,6 @@ def test_unconfigured_wandb_follows_the_external_run(monkeypatch):
     ],
 )
 def test_wandb_failure_preserves_recipe_jsonl(monkeypatch, tmp_path, caplog, recipe_kind, phase, write_key):
-    from nemo_automodel.components.loggers import wandb_utils
     from nemo_automodel.components.loggers.metric_logger import MetricLogger, MetricsSample
     from nemo_automodel.recipes.llm import train_ft
     from nemo_automodel.recipes.vlm import finetune
@@ -2496,12 +2471,11 @@ def test_wandb_failure_preserves_recipe_jsonl(monkeypatch, tmp_path, caplog, rec
     class CommError(Exception):
         pass
 
-    # With reinit=create_new the SDK's global run can differ from the run returned by init.
-    ambient, configured = MagicMock(), MagicMock(url=None)
+    run = MagicMock(url=None)
     sdk = SimpleNamespace(
-        run=ambient,
-        log=ambient.log,
-        init=MagicMock(return_value=configured),
+        run=None if write_key is None else run,
+        log=run.log,
+        init=MagicMock(return_value=run),
         Settings=MagicMock(),
         errors=SimpleNamespace(CommError=CommError),
     )
@@ -2513,13 +2487,13 @@ def test_wandb_failure_preserves_recipe_jsonl(monkeypatch, tmp_path, caplog, rec
         if write_key in data:
             raise CommError(f"write failed for {write_key}")
 
-    configured.log.side_effect = write
+    run.log.side_effect = write
     monkeypatch.setitem(sys.modules, "wandb", sdk)
-    monkeypatch.setattr(wandb_utils, "wandb", sdk)
-    monkeypatch.setattr(wandb_utils, "_HAS_WANDB", True)
+    monkeypatch.setattr(module, "wandb", sdk)
+    monkeypatch.setattr(module, "_HAS_WANDB", True)
     monkeypatch.setattr(module, "suppress_wandb_log_messages", lambda: None)
     monkeypatch.setattr(module, "_HAS_MLFLOW", False)
-    recipe = recipe_type(ConfigNode({**raw.to_dict(), "wandb": {"project": "training", "reinit": "create_new"}}))
+    recipe = recipe_type(ConfigNode({**raw.to_dict(), "wandb": {"project": "training"}}))
     recipe.setup()
     sdk.init.assert_called_once()
     recipe.step_scheduler = SimpleNamespace(step=7, is_remote_logging_step=True)
@@ -2541,9 +2515,8 @@ def test_wandb_failure_preserves_recipe_jsonl(monkeypatch, tmp_path, caplog, rec
             recipe.log_val_metrics(sample)
 
     assert json.loads(path.read_text()) == sample.to_dict()
-    ambient.log.assert_not_called()
     if write_key is None:
-        configured.log.assert_not_called()
+        run.log.assert_not_called()
         assert "init failed" in caplog.text
     else:
         assert f"write failed for {write_key}" in caplog.text
