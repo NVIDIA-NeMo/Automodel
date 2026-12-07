@@ -76,7 +76,7 @@ model:
     linear: torch
     rms_norm: torch_fp32
     rope_fusion: false
-    dispatcher: deepep
+    dispatcher: hybridep
     experts: torch_mm
     gate_precision: float32
     enable_hf_state_dict_adapter: true
@@ -153,5 +153,5 @@ ci:
   time: "00:15:00"
   perf_testing:
     schedule: nightly
-    # ci.time stops the 15-minute functional run near step 21; fifty steps need about 20 minutes.
+    # Fifty steps take about 13 minutes with the checkpoint load, which leaves ci.time no margin.
     time: "00:30:00"
