@@ -238,7 +238,6 @@ def test_default_fused_adam_config_steps_with_fp32_master_weights(monkeypatch):
 
     assert isinstance(optimizer, fused_adam.FusedAdam)
     master_weight = optimizer.state[model.weight]["master_param"]
-    # TE documents torch.float32 as the default master-weight dtype.
     assert master_weight.dtype == torch.float32
     assert torch.isfinite(master_weight).all()
     assert (master_weight < before).all()
