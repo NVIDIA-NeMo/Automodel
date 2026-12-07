@@ -161,6 +161,42 @@ def test_composite_config_drops_text_config_mtp_layers():
     assert config.text_config is text_config and text_config.mtp_num_hidden_layers == 1
 
 
+class _OmniConfig:
+    """Composite config whose ``text_config`` is a read-only view of ``llm_config`` (Nemotron-H Omni)."""
+
+    def __init__(self, llm_config):
+        self.llm_config = llm_config
+
+    @property
+    def text_config(self):
+        return self.llm_config
+
+
+class _DerivedTextConfig:
+    """Composite config that builds ``text_config`` on access, so no attribute holds it."""
+
+    @property
+    def text_config(self):
+        return SimpleNamespace(mtp_num_hidden_layers=1)
+
+
+def test_read_only_text_config_drops_mtp_layers_through_its_alias():
+    text_config = SimpleNamespace(mtp_num_hidden_layers=1)
+    config = _OmniConfig(text_config)
+    result = config_without_unbuilt_mtp(config, _Model(config))
+    assert result.text_config.mtp_num_hidden_layers == 0
+    assert result.llm_config is result.text_config
+    assert config.llm_config is text_config and text_config.mtp_num_hidden_layers == 1
+
+
+def test_read_only_text_config_without_alias_warns_and_keeps_config():
+    config = _DerivedTextConfig()
+    with pytest.warns(RuntimeWarning, match="_DerivedTextConfig.text_config is read-only"):
+        result = config_without_unbuilt_mtp(config, _Model(config))
+    assert result is config
+    assert result.text_config.mtp_num_hidden_layers == 1
+
+
 @pytest.mark.parametrize("wrap", [False, True])
 def test_auto_mfu_from_model_without_mtp_head(wrap):
     config = _minimax_m2_config()
