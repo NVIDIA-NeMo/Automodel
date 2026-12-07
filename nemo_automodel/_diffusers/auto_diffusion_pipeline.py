@@ -141,14 +141,14 @@ def _import_diffusers_class(class_name: str):
     return getattr(diffusers, class_name)
 
 
-def _index_transformer_class(index_path: str) -> type:
+def _index_transformer_class(index_path: str) -> tuple[str, type]:
     """Diffusers class named by the ``transformer`` entry of a pipeline index file.
 
     Args:
         index_path: Path to a ``model_index.json`` or ``modular_model_index.json``.
 
     Returns:
-        The diffusers transformer class.
+        The class name as the index gives it, and the diffusers transformer class.
 
     Raises:
         ValueError: If the index has no valid ``transformer`` entry or the entry does not
@@ -169,7 +169,7 @@ def _index_transformer_class(index_path: str) -> type:
             f"Checkpoint transformer entry points at library {library!r}; only diffusers "
             "transformer classes are supported."
         )
-    return _import_diffusers_class(class_name)
+    return class_name, _import_diffusers_class(class_name)
 
 
 def _load_modular_transformer(
@@ -203,8 +203,8 @@ def _load_modular_transformer(
         ValueError: If the modular index has no ``transformer`` entry or the
             entry does not name a diffusers class.
     """
-    transformer_cls = _index_transformer_class(os.path.join(model_dir, "modular_model_index.json"))
-    logger.info("[INFO] Loading modular checkpoint transformer %s from %s", transformer_cls, model_dir)
+    class_name, transformer_cls = _index_transformer_class(os.path.join(model_dir, "modular_model_index.json"))
+    logger.info("[INFO] Loading modular checkpoint transformer %s from %s", class_name, model_dir)
     if config_overrides:
         logger.info("[INFO] Transformer config overrides: %s", config_overrides)
     transformer = transformer_cls.from_pretrained(
@@ -953,8 +953,8 @@ class NeMoAutoDiffusionPipeline:
             # A transformer passed to DiffusionPipeline.from_pretrained replaces the one model_index.json names.
             replaced_components = {}
             if transformer_subfolder is not None:
-                transformer_cls = _index_transformer_class(model_index_path)
-                logger.info("[INFO] Loading %s from subfolder %s", transformer_cls, transformer_subfolder)
+                class_name, transformer_cls = _index_transformer_class(model_index_path)
+                logger.info("[INFO] Loading %s from subfolder %s", class_name, transformer_subfolder)
                 model_load_kwargs = {k: kwargs[k] for k in _MODEL_LOAD_KWARGS if k in kwargs}
                 replaced_components["transformer"] = transformer_cls.from_pretrained(
                     model_dir, subfolder=transformer_subfolder, torch_dtype=torch_dtype, **model_load_kwargs

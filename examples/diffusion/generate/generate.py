@@ -46,6 +46,7 @@ import logging
 import os
 from fractions import Fraction
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
@@ -54,6 +55,11 @@ import torch.distributed as dist
 from nemo_automodel.components.config._arg_parser import parse_args_and_load_config
 from nemo_automodel.components.loggers.log_utils import setup_logging
 from nemo_automodel.shared.transformers_patches import patch_t5_layer_norm
+
+if TYPE_CHECKING:
+    from diffusers import DiffusionPipeline
+
+    from nemo_automodel.components.config.loader import ConfigNode
 
 logger = logging.getLogger(__name__)
 
@@ -186,7 +192,7 @@ def _fix_text_encoder_weight_tying(pipe):
         logger.info("Fixed UMT5 text encoder weight tying (shared.weight -> embed_tokens.weight)")
 
 
-def _apply_scheduler_config_overrides(pipe, cfg):
+def _apply_scheduler_config_overrides(pipe: "DiffusionPipeline", cfg: "ConfigNode") -> None:
     """Rebuild ``pipe.scheduler`` with ``model.scheduler_config_overrides`` applied.
 
     A checkpoint's ``scheduler/`` can be configured for a different transformer than the one

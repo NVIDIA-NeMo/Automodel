@@ -11,13 +11,9 @@ model:
   lora_weights: null  # LoRA: that step's model/ directory, PATH_TO_CKPT_DIR/epoch_<e>_step_<s>/model
 
 
-# Step count and guidance values are the LTX2Pipeline defaults in diffusers>=0.40,
-# which the LTX-2.5 model card uses for the full model. They are written out so a
-# change to those defaults cannot silently change the output. Size, frame count
-# and the prompt follow generate_ltx2.yaml, not the card: the card generates
-# 544x960 with 121 frames and passes a negative prompt, and this config passes
-# none, so guidance runs against an empty prompt. To match the card, add
-# negative_prompt under pipeline_kwargs.
+# Steps and guidance are the model card's values for transformer_full/, written out
+# so a change to diffusers' defaults cannot change the output. Size, frames and prompt
+# follow generate_ltx2.yaml; the card uses 544x960, 121 frames and a negative prompt.
 inference:
   num_inference_steps: 30
   guidance_scale: 3.0
@@ -52,10 +48,8 @@ distributed: null
 vae:
   enable_slicing: true
   enable_tiling: true
-  # Keep each component on the CPU until it runs, as the model card does: the
-  # transformer alone is ~38 GB in bf16, and the text encoder and VAEs add more.
-  # Offloading moves modules without casting them, so the text encoder's fp32
-  # rotary buffers stay fp32, as in preprocessing.
+  # As in the model card, keep each component on the CPU until it runs: the
+  # transformer alone is ~38 GB in bf16. Offloading does not cast weights or buffers.
   enable_cpu_offload: true
 
 seed: 42

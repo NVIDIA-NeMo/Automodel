@@ -85,7 +85,7 @@ class TextToVideoDataset(BaseMultiresolutionDataset):
     Compatible with SequentialBucketSampler for multiresolution training.
     """
 
-    def __init__(self, cache_dir: str, model_type: str = "wan", device: str = "cpu", processor: str | None = None):
+    def __init__(self, cache_dir: str, model_type: str = "wan", device: str = "cpu", *, processor: str | None = None):
         """
         Args:
             cache_dir: Directory containing preprocessed cache (metadata.json + shards + WxH/*.meta)
