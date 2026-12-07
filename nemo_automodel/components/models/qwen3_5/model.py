@@ -1208,6 +1208,8 @@ class Qwen3_5ForCausalLM(HFCheckpointingMixin, nn.Module):
             loss_scaling_factor=mtp_loss_scaling_factor,
             num_nextn_predict_layers=num_nextn_predict_layers,
         )
+        # qwen3_5_flops reads the MTP depth from the config: record the depth built here.
+        config.mtp_num_hidden_layers = self.mtp_config.num_layers
         self.mtp = build_qwen3_5_dense_mtp(config, self.mtp_config, dtype=dtype) if self.mtp_config.enabled else None
 
         if self.backend.enable_hf_state_dict_adapter:
@@ -1483,6 +1485,8 @@ class Qwen3_5ForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5ForConditio
             loss_scaling_factor=mtp_loss_scaling_factor,
             num_nextn_predict_layers=num_nextn_predict_layers,
         )
+        # qwen3_5_flops reads the MTP depth from the config: record the depth built here.
+        text_config.mtp_num_hidden_layers = self.mtp_config.num_layers
         self.mtp = (
             build_qwen3_5_dense_mtp(text_config, self.mtp_config, dtype=dtype) if self.mtp_config.enabled else None
         )

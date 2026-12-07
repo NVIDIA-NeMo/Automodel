@@ -19,12 +19,14 @@ import torch
 from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5Config, Qwen3_5TextConfig, Qwen3_5VisionConfig
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForCausalLM as HFQwen3_5ForCausalLM
 
+from nemo_automodel._transformers.mfu import AutoMFU
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.qwen3_5.model import (
     Qwen3_5ForCausalLM,
     Qwen3_5ForConditionalGeneration,
     build_mtp_config_from_hf,
 )
+from nemo_automodel.components.utils.flops_utils import qwen3_5_flops
 from tests.unit_tests.models.passthrough_layers import passthrough_layers
 
 
@@ -326,3 +328,24 @@ class TestQwen3_5MTPFlashAttentionPaddedMask:
 
         assert model.model.config._attn_implementation == "flash_attention_2"
         assert captured["attention_mask"].shape == (2, 1, 6, 6)
+
+
+class TestQwen3_5MTPFlops:
+    """FLOPs count the MTP depth the model built, not the depth the checkpoint declares."""
+
+    @pytest.mark.parametrize(("override", "built_layers"), [(None, 1), (0, 0), (2, 2)])
+    def test_text_model_config_carries_the_built_mtp_depth(self, override, built_layers):
+        model = Qwen3_5ForCausalLM(
+            _tiny_config(mtp_num_hidden_layers=1), backend=_backend(), num_nextn_predict_layers=override
+        )
+
+        expected = qwen3_5_flops(_tiny_config(mtp_num_hidden_layers=built_layers), gbs=2, seq_len=8)
+        assert qwen3_5_flops(model.config, gbs=2, seq_len=8) == expected
+
+    def test_vlm_built_without_mtp_reports_no_mtp_flops(self):
+        model = Qwen3_5ForConditionalGeneration(
+            _tiny_vlm_config(mtp_num_hidden_layers=1), backend=_backend(), num_nextn_predict_layers=0
+        )
+
+        expected = qwen3_5_flops(_tiny_vlm_config(mtp_num_hidden_layers=0), gbs=2, seq_len=8)
+        assert AutoMFU.from_config(model).get_flops((2, 8)) == expected

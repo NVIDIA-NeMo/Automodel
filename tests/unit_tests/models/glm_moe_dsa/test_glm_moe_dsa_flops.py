@@ -136,8 +136,8 @@ def test_registry_selects_the_model_formula_and_generic_formula_overcounts():
     assert get_flops_formula_for_hf_config(registered) is model_flops
     assert "flops_formula" not in registered.to_dict()
     config = _config()
-    # The generic MLA+MoE formula counts an indexer on every layer (including MTP) at 6 FLOPs/MAC
-    # over a full square score matrix, an MTP layer the model does not run, and S x topk pairs.
+    # The generic MLA+MoE formula counts an indexer on every layer at 6 FLOPs/MAC over a full
+    # square score matrix, and S x topk pairs.
     assert mla_moe_flops(config, gbs=1, seq_len=12) > model_flops(config, gbs=1, seq_len=12)
 
 

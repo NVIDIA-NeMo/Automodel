@@ -1241,6 +1241,7 @@ class TestConditionalGenerationStateDictAdapterWiring:
 
         class DummyMTPConfig:
             enabled = False
+            num_layers = 0
 
         class DummyFp32SafeRotary:
             def __init__(self, config):

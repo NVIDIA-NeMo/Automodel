@@ -52,7 +52,7 @@ def _minimax_m2_cfg() -> SimpleNamespace:
 
 
 def _minimax_m2_with_mtp_cfg() -> SimpleNamespace:
-    """MiniMax-M2 config with MTP modules enabled."""
+    """MiniMax-M2 config that declares MTP modules, as the released checkpoints do."""
     cfg = _minimax_m2_cfg()
     cfg.use_mtp = True
     cfg.num_mtp_modules = 2
@@ -193,12 +193,11 @@ class TestMinimaxM2Flops:
         r2 = flops_utils.minimax_m2_flops(cfg, gbs=2, seq_len=1024)
         assert r2 == pytest.approx(2 * r1, rel=1e-6)
 
-    def test_mtp_increases_flops(self):
-        cfg_no_mtp = _minimax_m2_cfg()
-        cfg_mtp = _minimax_m2_with_mtp_cfg()
-        no_mtp = flops_utils.minimax_m2_flops(cfg_no_mtp, gbs=1, seq_len=1024)
-        with_mtp = flops_utils.minimax_m2_flops(cfg_mtp, gbs=1, seq_len=1024)
-        assert with_mtp > no_mtp
+    def test_checkpoint_mtp_metadata_adds_no_flops(self):
+        # The MiniMax-M2 model has no MTP head.
+        no_mtp = flops_utils.minimax_m2_flops(_minimax_m2_cfg(), gbs=1, seq_len=1024)
+        with_mtp = flops_utils.minimax_m2_flops(_minimax_m2_with_mtp_cfg(), gbs=1, seq_len=1024)
+        assert with_mtp == no_mtp
 
     def test_default_seq_len(self):
         cfg = _minimax_m2_cfg()
@@ -368,12 +367,13 @@ class TestStep35FlashFlops:
         r2 = flops_utils.step3_5_flash_flops(cfg, gbs=2, seq_len=1024)
         assert r2 == pytest.approx(2 * r1, rel=1e-6)
 
-    def test_mtp_increases_flops(self):
+    def test_checkpoint_mtp_metadata_adds_no_flops(self):
+        # The Step-3.5-Flash model has no MTP head.
         cfg = _step3_5_flash_cfg()
         base = flops_utils.step3_5_flash_flops(cfg, gbs=1, seq_len=1024)
-        cfg.num_nextn_predict_layers = 2
+        cfg.num_nextn_predict_layers = 3
         with_mtp = flops_utils.step3_5_flash_flops(cfg, gbs=1, seq_len=1024)
-        assert with_mtp > base
+        assert with_mtp == base
 
     def test_precomputed_value(self):
         cfg = _step3_5_flash_cfg()
