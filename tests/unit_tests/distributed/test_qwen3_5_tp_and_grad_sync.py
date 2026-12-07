@@ -89,10 +89,10 @@ class TestGetHfTpShardPlanReplicatedStyles:
 
         assert model.model.q_norm._nemo_tp_replica_grad_reduction == "sum"
 
-    def test_tied_embedding_rowwise_style_is_translated(self):
-        # transformers >= 5.18 adds "embed_tokens": "embedding_rowwise" to the base
-        # plan of tied-embedding models; it must translate instead of raising, which
-        # used to drop the whole HF plan and fall back to the default base plan.
+    def test_embedding_rowwise_style_is_translated(self):
+        # transformers adds "embed_tokens": "embedding_rowwise" to base plans; it must
+        # translate instead of raising, which used to drop the whole HF plan and fall
+        # back to the default base plan.
         model = self._build_model_with_inner_plan(
             {
                 "embed_tokens": "embedding_rowwise",
@@ -107,6 +107,15 @@ class TestGetHfTpShardPlanReplicatedStyles:
         assert embedding_style.input_layouts == (Replicate(),)
         assert embedding_style.output_layouts == (Replicate(),)
         assert isinstance(plan["model.layers.*.self_attn.q_proj"], ColwiseParallel)
+
+    def test_embedding_colwise_style_is_translated(self):
+        model = self._build_model_with_inner_plan({"layers.*.ngram_embedding": "embedding_colwise"})
+
+        embedding_style = parallelizer.get_hf_tp_shard_plan(model)["model.layers.*.ngram_embedding"]
+
+        assert isinstance(embedding_style, ColwiseParallel)
+        assert embedding_style.input_layouts == (Replicate(),)
+        assert embedding_style.output_layouts == (Replicate(),)
 
 
 class TestParallelizeQwen35VlmRegistered:
