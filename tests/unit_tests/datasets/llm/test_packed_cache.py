@@ -18,6 +18,7 @@ import importlib.resources
 import json
 import os
 import pickle
+import textwrap
 import types
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -33,6 +34,7 @@ from datasets import Dataset, DatasetDict
 from torch.utils.data import Dataset as TorchDataset
 from torch.utils.data import IterableDataset
 
+from nemo_automodel.components.config.loader import load_yaml_config
 from nemo_automodel.components.datasets.llm.packed_cache import dataset_cache_dir, load_or_pack, packed_dataset_key
 from nemo_automodel.components.datasets.loader import (
     DataloaderConfig,
@@ -40,6 +42,7 @@ from nemo_automodel.components.datasets.loader import (
     ThdPackingConfig,
     make_dataset_config,
 )
+from nemo_automodel.recipes._typed_config import RecipeConfig
 
 pytestmark = pytest.mark.cpu_only
 
@@ -245,6 +248,39 @@ def test_opaque_dataset_factory_does_not_need_a_repr_without_caching() -> None:
     loader = config.build(dp_rank=0, dp_world_size=1)
 
     assert len(loader.dataset) == 2
+
+
+def test_changed_typed_file_target_invalidates_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("nemo_automodel.components.config.loader.ENABLE_USER_MODULES", True)
+    cache_dir = tmp_path / "caches"
+    yaml_path = tmp_path / "recipe.yaml"
+
+    for token in (1000, 2000):
+        dataset_path = tmp_path / f"dataset_{token}.py"
+        dataset_path.write_text(
+            textwrap.dedent(f"""\
+            from dataclasses import dataclass
+
+            @dataclass
+            class CustomDatasetConfig:
+                count: int
+
+                def build(self):
+                    tokens = list(range(self.count))
+                    tokens[1] = {token}
+                    return [{{"input_ids": [item], "labels": [item]}} for item in tokens]
+            """)
+        )
+        yaml_path.write_text(
+            f"dataset:\n  _target_: {dataset_path}:CustomDatasetConfig\n  count: 300\n"
+            "dataloader:\n  shuffle: false\npacked_sequence:\n  packed_sequence_size: 300\n"
+            f"  cache_dir: {cache_dir}\n"
+        )
+        config = RecipeConfig(load_yaml_config(yaml_path)).dataloader
+        loader = config.build(dp_rank=0, dp_world_size=1)
+        assert loader.dataset[0]["input_ids"][:3] == [0, token, 2]
+
+    assert len(_entries(cache_dir)) == 2
 
 
 def test_key_follows_packing_settings_and_sample_content(tmp_path):

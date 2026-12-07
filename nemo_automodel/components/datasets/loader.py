@@ -859,7 +859,7 @@ class DataloaderConfig:
         """Return the packing this loader runs, with its runtime defaults resolved; ``None`` packs nothing.
 
         An unset ``num_proc`` becomes two processes per local GPU. A ``cache_dir`` becomes the subdirectory for this
-        dataset configuration, so a dataset setting that changes only samples the key does not sample still misses.
+        dataset configuration's type and settings, including settings that affect only unsampled records.
 
         Args:
             local_gpus: GPUs on this node.
@@ -886,7 +886,9 @@ class DataloaderConfig:
         if cache_dir is not None:
             from nemo_automodel.components.datasets.llm.packed_cache import dataset_cache_dir
 
-            packing = replace(packing, cache_dir=dataset_cache_dir(cache_dir, repr(self.dataset_config)))
+            config_type = type(self.dataset_config)
+            dataset_settings = f"{config_type.__module__}.{config_type.__qualname__}:{self.dataset_config!r}"
+            packing = replace(packing, cache_dir=dataset_cache_dir(cache_dir, dataset_settings))
         return packing
 
     def build(
