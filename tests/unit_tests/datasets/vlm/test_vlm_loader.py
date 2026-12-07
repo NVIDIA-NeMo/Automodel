@@ -27,7 +27,8 @@ from transformers import ProcessorMixin
 from nemo_automodel.components.checkpoint.checkpointing import Checkpointer
 from nemo_automodel.components.config.loader import ConfigNode
 from nemo_automodel.components.datasets.llm.chat_dataset import ChatDatasetConfig
-from nemo_automodel.components.datasets.packing import DEFAULT_PACKED_SEQUENCE_CONTRACT
+from nemo_automodel.components.datasets.loader import DatasetBuildSchedule, StreamDatasetConfig
+from nemo_automodel.components.datasets.packing import DEFAULT_PACKED_SEQUENCE_CONTRACT, BatchOutputFormat
 from nemo_automodel.components.datasets.vlm import loader as vlm_loader
 from nemo_automodel.components.datasets.vlm.collate_fns import (
     neat_packed_vlm_collater,
@@ -40,17 +41,36 @@ from nemo_automodel.components.datasets.vlm.datasets import (
 )
 from nemo_automodel.components.datasets.vlm.loader import (
     VlmCollatorConfig,
+    VlmDataloaderBuild,
     VlmDataloaderConfig,
     VlmProcessorConfig,
+    VlmStreamBuildContext,
     VlmVideoProcessorConfig,
 )
 from nemo_automodel.components.datasets.vlm.mock import MockVlmDatasetConfig
 from nemo_automodel.components.datasets.vlm.neat_packing_vlm import NeatPackConfig
 from nemo_automodel.components.distributed.thd_utils import process_input_for_thd
-from nemo_automodel.components.models.common.packing import PackingCapabilities
+from nemo_automodel.components.models.common.packing import PackingCapabilities, get_packing_capabilities
 from nemo_automodel.recipes._typed_config import RecipeConfig
 
 pytestmark = pytest.mark.cpu_only
+
+
+@dataclass
+class StreamVlmDataloaderConfig(VlmDataloaderConfig):
+    dataset_config: StreamDatasetConfig[VlmStreamBuildContext, VlmDataloaderBuild]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.dataset_config, StreamDatasetConfig):
+            raise TypeError("This loader requires a VLM stream dataset")
+
+    @property
+    def is_packed(self) -> bool:
+        return self.dataset_config.is_packed
+
+    @property
+    def output_format(self) -> BatchOutputFormat:
+        return self.dataset_config.output_format
 
 
 @pytest.fixture(autouse=True)
@@ -159,7 +179,7 @@ def test_recipe_config_accepts_cord_v2_sample_limit():
 
 @pytest.mark.parametrize("multiprocessing_context", [None, "spawn"])
 def test_vlm_dataloader_builds_processor_and_dataset_inside_context_then_iterates(monkeypatch, multiprocessing_context):
-    monkeypatch.setattr(vlm_loader.os, "sched_getaffinity", lambda _: {0, 1})
+    monkeypatch.setattr(vlm_loader.os, "sched_getaffinity", lambda _: {0, 1}, raising=False)
     events = []
     processor = DummyProcessor()
 
@@ -264,7 +284,7 @@ def test_zero_vlm_workers_caps_by_gpus_and_available_cpus_without_mutating_confi
 
 
 def test_positive_vlm_workers_is_preserved_without_auto_selection_warning(monkeypatch, caplog):
-    monkeypatch.setattr(vlm_loader.os, "sched_getaffinity", lambda _: set(range(8)))
+    monkeypatch.setattr(vlm_loader.os, "sched_getaffinity", lambda _: set(range(8)), raising=False)
     config = VlmDataloaderConfig(
         dataset_config=StaticDatasetConfig([]),
         processor_config=VlmProcessorConfig(factory=DummyProcessor),
@@ -360,7 +380,7 @@ def test_vlm_workers_resume_legacy_synchronous_checkpoint(
 ):
     from torchdata.stateful_dataloader import StatefulDataLoader
 
-    monkeypatch.setattr(vlm_loader.os, "sched_getaffinity", lambda _: {0, 1})
+    monkeypatch.setattr(vlm_loader.os, "sched_getaffinity", lambda _: {0, 1}, raising=False)
     config = VlmDataloaderConfig(
         dataset_config=_ResumeDatasetConfig(),
         processor_config=VlmProcessorConfig(factory=lambda: None),
@@ -415,7 +435,7 @@ def test_vlm_workers_roundtrip_native_checkpoint(
     monkeypatch, tmp_path, num_gpus, consumed, available_cpus, configured_workers
 ):
     monkeypatch.setattr(torch.cuda, "device_count", lambda: num_gpus)
-    monkeypatch.setattr(vlm_loader.os, "sched_getaffinity", lambda _: {0, 1})
+    monkeypatch.setattr(vlm_loader.os, "sched_getaffinity", lambda _: {0, 1}, raising=False)
     config = VlmDataloaderConfig(
         dataset_config=_ResumeDatasetConfig(_IndexDataset, offset=200),
         processor_config=VlmProcessorConfig(factory=lambda: None),
@@ -437,7 +457,7 @@ def test_vlm_workers_roundtrip_native_checkpoint(
     path = tmp_path / "dataloader" / "dataloader_dp_rank_0.pt"
     expected = list(iterator)
 
-    monkeypatch.setattr(vlm_loader.os, "sched_getaffinity", lambda _: set(range(available_cpus)))
+    monkeypatch.setattr(vlm_loader.os, "sched_getaffinity", lambda _: set(range(available_cpus)), raising=False)
     resumed_config = replace(config, num_workers=configured_workers)
     resumed = resumed_config.build(
         pretrained_model_name_or_path="unused", dp_rank=0, dp_world_size=1, batch_size=3
@@ -463,7 +483,7 @@ def test_vlm_workers_roundtrip_native_checkpoint(
 @pytest.mark.parametrize("configured_workers", [0, 3])
 @pytest.mark.parametrize("dataset_type", [_ResumeDataset, _WorkerLocalDataset])
 def test_vlm_worker_count_change_requires_stateless_datasets(monkeypatch, configured_workers, dataset_type):
-    monkeypatch.setattr(vlm_loader.os, "sched_getaffinity", lambda _: {0, 1})
+    monkeypatch.setattr(vlm_loader.os, "sched_getaffinity", lambda _: {0, 1}, raising=False)
     config = VlmDataloaderConfig(
         dataset_config=_ResumeDatasetConfig(dataset_type),
         processor_config=VlmProcessorConfig(factory=lambda: None),
@@ -474,7 +494,7 @@ def test_vlm_worker_count_change_requires_stateless_datasets(monkeypatch, config
     next(iterator)
     state = deepcopy(original.state_dict())
     list(iterator)
-    monkeypatch.setattr(vlm_loader.os, "sched_getaffinity", lambda _: {0})
+    monkeypatch.setattr(vlm_loader.os, "sched_getaffinity", lambda _: {0}, raising=False)
     resumed = (
         replace(config, num_workers=configured_workers)
         .build(pretrained_model_name_or_path="unused", dp_rank=0, dp_world_size=1, batch_size=2)
@@ -491,7 +511,7 @@ def test_vlm_worker_count_change_requires_stateless_datasets(monkeypatch, config
 @pytest.mark.timeout(60)
 @pytest.mark.parametrize("multiprocessing_context", [None, "spawn"])
 def test_native_stateful_vlm_checkpoint_restores_only_in_workers(monkeypatch, multiprocessing_context):
-    monkeypatch.setattr(vlm_loader.os, "sched_getaffinity", lambda _: {0, 1})
+    monkeypatch.setattr(vlm_loader.os, "sched_getaffinity", lambda _: {0, 1}, raising=False)
     config = VlmDataloaderConfig(
         dataset_config=_ResumeDatasetConfig(_WorkerOnlyRestoreDataset, offset=100),
         processor_config=VlmProcessorConfig(factory=lambda: None),
@@ -522,7 +542,7 @@ def test_migrated_vlm_checkpoint_can_be_saved_and_resumed_again(
 ):
     from torchdata.stateful_dataloader import StatefulDataLoader
 
-    monkeypatch.setattr(vlm_loader.os, "sched_getaffinity", lambda _: {0, 1})
+    monkeypatch.setattr(vlm_loader.os, "sched_getaffinity", lambda _: {0, 1}, raising=False)
     config = VlmDataloaderConfig(
         dataset_config=_ResumeDatasetConfig(),
         processor_config=VlmProcessorConfig(factory=lambda: None),
@@ -570,7 +590,7 @@ def test_migrated_vlm_checkpoint_can_be_saved_and_resumed_again(
 
 @pytest.mark.parametrize("validation", [False, True])
 def test_vlm_recipe_auto_workers_prefetch_and_iterate_in_workers(monkeypatch, validation):
-    monkeypatch.setattr(vlm_loader.os, "sched_getaffinity", lambda _: {0, 1})
+    monkeypatch.setattr(vlm_loader.os, "sched_getaffinity", lambda _: {0, 1}, raising=False)
     recipe = RecipeConfig(
         ConfigNode(
             {
@@ -757,6 +777,58 @@ def test_vlm_dataloader_neat_packing_uses_default_contract(monkeypatch):
     assert result.dataloader.collate_fn.keywords["packing"] is DEFAULT_PACKED_SEQUENCE_CONTRACT
 
 
+@pytest.mark.parametrize("pp_n_microbatches", [None, 2])
+def test_vlm_dataloader_invokes_native_packed_collator(
+    monkeypatch: pytest.MonkeyPatch, pp_n_microbatches: int | None
+) -> None:
+    """Invoke the configured collator, including optional PP media preparation."""
+    from nemo_automodel.components.datasets.vlm.pp_media import VLM_PP_MEDIA_KEY
+
+    processor = DummyProcessor()
+    monkeypatch.setattr(PreTokenizedDatasetWrapperConfig, "build", lambda self, dataset, processor: dataset)
+    monkeypatch.setattr(NeatPackConfig, "build", lambda self, dataset, **kwargs: dataset)
+    config = VlmDataloaderConfig(
+        dataset_config=StaticDatasetConfig([]),
+        processor_config=VlmProcessorConfig(factory=lambda: processor),
+        pretokenization=PreTokenizedDatasetWrapperConfig(),
+        packing=NeatPackConfig(),
+        num_workers=1,
+        shuffle=False,
+    )
+    result = config.build(
+        pretrained_model_name_or_path="unused",
+        dp_rank=0,
+        dp_world_size=1,
+        batch_size=2,
+        pp_n_microbatches=pp_n_microbatches,
+        packing_contract=get_packing_capabilities("sdpa"),
+    )
+    document = {
+        "input_ids": torch.tensor([1, 2, 3]),
+        "labels": torch.tensor([2, -100, 4]),
+        "attention_mask": torch.tensor([1, 1, 2]),
+        "position_ids": torch.tensor([0, 1, 0]),
+        "seq_lens": [2, 1],
+        "pixel_values": torch.ones(1, 3, 2, 2),
+        "image_sizes": torch.tensor([[2, 2]]),
+        "n_images": 1,
+    }
+
+    batch = result.dataloader.collate_fn([document, document])
+
+    torch.testing.assert_close(batch["input_ids"], document["input_ids"].repeat(2, 1))
+    torch.testing.assert_close(batch["labels"], document["labels"].repeat(2, 1))
+    torch.testing.assert_close(batch["position_ids"], document["position_ids"].repeat(2, 1))
+    assert batch["attention_mask"].shape == (2, 1, 3, 3)
+    if pp_n_microbatches is None:
+        assert batch["pixel_values"].shape == (2, 3, 2, 2)
+        assert batch["image_sizes"].tolist() == [[2, 2], [2, 2]]
+    else:
+        media = batch[VLM_PP_MEDIA_KEY]
+        assert [values.shape[0] for values in media["pixel_values"]] == [1, 1]
+        assert [sizes.tolist() for sizes in media["image_grid_hws"]] == [[[2, 2]], [[2, 2]]]
+
+
 def test_vlm_dataloader_preserves_deprecated_python_packing_backend(monkeypatch):
     processor = DummyProcessor()
     monkeypatch.setattr(PreTokenizedDatasetWrapperConfig, "build", lambda self, dataset, processor: dataset)
@@ -894,3 +966,129 @@ def test_build_source_forwards_bare_tokenizer_unchanged():
     config._build_source(pretrained_model_name_or_path="unused", dp_rank=0, dp_world_size=1, dataset_build_context=None)
 
     assert ds_cfg.received_tokenizer is bare_tokenizer
+
+
+def test_native_build_uses_its_collator_without_resolving_stream_position_state():
+    events = []
+
+    def position_factory():
+        raise AssertionError("Native VLM collation must retain its existing RoPE callback")
+
+    def build_processor():
+        events.append("processor")
+        return DummyProcessor()
+
+    config = VlmDataloaderConfig(
+        dataset_config=StaticDatasetConfig(events),
+        processor_config=VlmProcessorConfig(factory=build_processor),
+        collator=VlmCollatorConfig(factory=_collate_prefixed_examples, kwargs={"prefix": "item:"}),
+        shuffle=False,
+        num_workers=1,
+    )
+    result = config.build(
+        pretrained_model_name_or_path="unused",
+        dp_rank=0,
+        dp_world_size=1,
+        batch_size=2,
+        dataset_build_context=BuildContext(events),
+        position_state_factory=position_factory,
+        ignore_index=-321,
+    )
+    assert events == ["enter", "processor", "dataset", "exit"]
+    assert list(result.dataloader) == [(["item:one", "item:two"], 0)]
+
+
+@pytest.mark.parametrize("is_training", [True, False])
+def test_stream_build_delegates_runtime_context_and_restores_rng(is_training):
+    contexts = []
+    processor = DummyProcessor()
+    expected = VlmDataloaderBuild(dataloader=iter(()), processor=processor)
+
+    class StreamConfig(StreamDatasetConfig[VlmStreamBuildContext, VlmDataloaderBuild]):
+        is_packed = True
+        output_format = "thd"
+
+        def build(self, *, context: VlmStreamBuildContext) -> VlmDataloaderBuild:
+            contexts.append((context, torch.rand(1)))
+            return expected
+
+    def must_not_run():
+        raise AssertionError("The outer loader constructed a stream-owned processor or position state")
+
+    config = StreamVlmDataloaderConfig(
+        dataset_config=StreamConfig(),
+        processor_config=VlmProcessorConfig(factory=must_not_run),
+        chat_template="template text",
+    )
+    assert config.is_packed
+    assert config.output_format == "thd"
+    rng_state = torch.get_rng_state().clone()
+    schedule = DatasetBuildSchedule(2, 8, 4, None)
+    result = config.build(
+        pretrained_model_name_or_path="processor-path",
+        seed=17,
+        batch_size=2,
+        dp_rank=1,
+        dp_world_size=2,
+        cp_size=1,
+        training_schedule=schedule,
+        is_training=is_training,
+        position_state_factory=must_not_run,
+        ignore_index=-9,
+    )
+    assert result is expected
+    torch.testing.assert_close(torch.get_rng_state(), rng_state, atol=0, rtol=0)
+    context, random_value = contexts[0]
+    assert context.seed == 17
+    assert context.batch_size == 2
+    assert context.dp_rank == 1 and context.dp_world_size == 2
+    assert context.pretrained_model_name_or_path == "processor-path"
+    assert context.processor_config is config.processor_config
+    assert context.chat_template == "template text"
+    assert context.position_state_factory is must_not_run
+    assert context.training_schedule is schedule
+    assert context.ignore_index == -9
+    assert context.is_training is is_training
+    result = config.build(
+        pretrained_model_name_or_path="processor-path", seed=17, batch_size=2, dp_rank=1, dp_world_size=2
+    )
+    assert result is expected
+    torch.testing.assert_close(contexts[1][1], random_value, atol=0, rtol=0)
+    torch.testing.assert_close(torch.get_rng_state(), rng_state, atol=0, rtol=0)
+
+
+def test_stream_build_failure_restores_rng():
+    class FailingStream(StreamDatasetConfig[VlmStreamBuildContext, VlmDataloaderBuild]):
+        def build(self, *, context: VlmStreamBuildContext) -> VlmDataloaderBuild:
+            torch.rand(1)
+            raise ValueError("source construction failed")
+
+    config = StreamVlmDataloaderConfig(dataset_config=FailingStream())
+    rng_state = torch.get_rng_state().clone()
+    with pytest.raises(ValueError, match="source construction failed"):
+        config.build(pretrained_model_name_or_path="unused", batch_size=2, dp_rank=0, dp_world_size=1, seed=17)
+    torch.testing.assert_close(torch.get_rng_state(), rng_state, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "loader_settings",
+    [
+        {"packing": NeatPackConfig(pack_size=32)},
+        {"pretokenization": PreTokenizedDatasetWrapperConfig()},
+        {"collator": VlmCollatorConfig(factory=list)},
+        {"num_workers": 2},
+        {"shuffle": False},
+        {"pin_memory": True},
+        {"persistent_workers": True},
+        {"prefetch_factor": 2},
+        {"drop_last": True},
+    ],
+)
+def test_stream_rejects_ignored_native_settings_before_build(loader_settings):
+    class StreamConfig(StreamDatasetConfig[VlmStreamBuildContext, VlmDataloaderBuild]):
+        def build(self, *, context: VlmStreamBuildContext) -> VlmDataloaderBuild:
+            raise AssertionError("Invalid native settings reached stream construction")
+
+    config = StreamVlmDataloaderConfig(dataset_config=StreamConfig(), **loader_settings)
+    with pytest.raises(ValueError, match="Stream datasets"):
+        config.build(pretrained_model_name_or_path="unused", batch_size=2, dp_rank=0, dp_world_size=1)
