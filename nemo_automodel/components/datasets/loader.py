@@ -49,8 +49,10 @@ from nemo_automodel.shared.rng import ScopedRNG
 
 if TYPE_CHECKING:
     from datasets import Dataset as HFDataset
+    from datasets import DatasetDict
     from transformers import PreTrainedTokenizerBase, ProcessorMixin
 
+    from nemo_automodel.components.datasets.llm.packed_cache import TokenizedSamples
     from nemo_automodel.components.datasets.vlm.loader import VlmDataloaderConfig
 
 logger = logging.getLogger(__name__)
@@ -277,6 +279,8 @@ class PackingConfig:
         dataset: object,
         pack: Callable[[], HFDataset],
         build_args: Mapping[str, str | int | bool | list[str] | None],
+        *,
+        split: str | list[str] | None,
     ) -> HFDataset:
         """Return ``pack()``, reusing the packed dataset saved under ``cache_dir`` for the same inputs when set.
 
@@ -287,6 +291,7 @@ class PackingConfig:
             dataset: The map-style dataset that ``pack`` packs, after any shuffle; its sampled rows key the entry.
             pack: Packs ``dataset``.
             build_args: The :meth:`build` arguments that reach the packer.
+            split: The split used by the packer, when the dataset contains named splits.
 
         Returns:
             The packed dataset.
@@ -296,8 +301,9 @@ class PackingConfig:
             return pack()
         from nemo_automodel.components.datasets.llm.packed_cache import load_or_pack, packed_dataset_key
 
-        settings = {"packing": repr(replace(self, num_proc=None, cache_dir=None)), **build_args}
-        return load_or_pack(cache_dir, packed_dataset_key(dataset, settings), pack)
+        settings = {"packing": repr(replace(self, num_proc=None, cache_dir=None)), "split": split, **build_args}
+        samples = cast("TokenizedSamples | DatasetDict", dataset)
+        return load_or_pack(cache_dir, packed_dataset_key(samples, settings, split=split), pack)
 
     def _pretokenize(self, dataset: object) -> object:
         """Materialize lazy tokenization in parallel when packing can consume the full dataset."""
@@ -379,7 +385,8 @@ class ThdPackingConfig(PackingConfig):
                 padding_idx=pad_token_id,
                 cp_size=cp_size,
             ),
-            {"split": split, "seed": seed, "pad_token_id": pad_token_id, "cp_size": cp_size},
+            {"seed": seed, "pad_token_id": pad_token_id, "cp_size": cp_size},
+            split=split,
         )
         return packed, packed_sequence_thd_collater
 
@@ -430,7 +437,8 @@ class NeatPackingConfig(PackingConfig):
                 drop_long_samples=self.drop_long_samples,
                 num_proc=num_proc,
             ),
-            {"split": split, "seed": seed, "pad_token_id": pad_token_id},
+            {"seed": seed, "pad_token_id": pad_token_id},
+            split=split,
         )
         return packed, partial(neat_packed_collater, packing=packing_contract)
 
@@ -540,12 +548,11 @@ class _LegacyDatasetConfig:
     it satisfies the typed dataset build contract. Config resolution records whether the external target accepts
     a tokenizer, and :meth:`build` forwards only that explicit runtime dependency.
 
-    The repr names the target by its import path, ``target``, and leaves out the factory object, whose repr holds
-    an address that differs between processes. The packing cache names a dataset's directory after this repr, so
-    every rank and run must render it alike.
+    For an importable factory, the repr includes its import path instead of its process-local address. Otherwise,
+    it includes the factory's own repr when the packing cache needs to name the dataset directory.
     """
 
-    target: str
+    target: str | Callable[..., object]
     factory: Callable[..., object] = field(repr=False)
     kwargs: dict[str, object]
     accepts_tokenizer: bool = False
@@ -650,10 +657,9 @@ def make_dataset_config(target: object, kwargs: dict[str, object] | None = None)
         return cast(DatasetConfig, obj(**kwargs))
     parameters = inspect.signature(obj).parameters
     accepts_tokenizer = "tokenizer" in parameters
-    # A target without an import path is named by its own repr. That repr shows an address, so the packing cache
-    # refuses the dataset rather than give every process its own entries.
+    # Keep opaque factories usable when no cache needs their repr.
     return _LegacyDatasetConfig(
-        target=target_path or repr(obj), factory=obj, kwargs=kwargs, accepts_tokenizer=accepts_tokenizer
+        target=target_path or obj, factory=obj, kwargs=kwargs, accepts_tokenizer=accepts_tokenizer
     )
 
 

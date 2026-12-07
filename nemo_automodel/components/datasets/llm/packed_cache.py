@@ -27,14 +27,16 @@ import importlib.resources
 import json
 import logging
 import os
+import re
 import shutil
 import socket
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Protocol
+from uuid import uuid4
 
 import pyarrow as pa
-from datasets import Dataset
+from datasets import Dataset, DatasetDict
 
 from nemo_automodel.components.datasets.llm.packed_sequence import tokenize_dataset_parallel
 
@@ -50,7 +52,7 @@ _CODE_PACKAGES = ("nemo_automodel.components.datasets", "nemo_automodel.componen
 # Libraries that tokenize the samples or store the packs.
 _LIBRARIES = ("datasets", "pyarrow", "tokenizers", "transformers")
 # The default repr of a function, or of an object without its own repr, shows a memory address.
-_ADDRESS = " at 0x"
+_ADDRESS_REPR = re.compile(r"<(?:[^<>\r\n]|<locals>)+ at 0x[0-9a-fA-F]+>")
 
 
 class TokenizedSamples(Protocol):
@@ -71,11 +73,11 @@ def _require_process_independent(description: str) -> None:
         ValueError: If ``description`` holds the default repr of a function or object. Every process would get
             its own name for the same settings, so no other rank or run could reuse an entry.
     """
-    start = description.find(_ADDRESS)
-    if start >= 0:
+    match = _ADDRESS_REPR.search(description)
+    if match is not None:
         raise ValueError(
             "packed_sequence.cache_dir: the settings hold a function or object whose repr differs between processes "
-            f"({description[max(0, start - 60) : start + 20]}...), so no other rank or run could reuse the packs. "
+            f"({match[0]}), so no other rank or run could reuse the packs. "
             "Unset cache_dir for this dataset."
         )
 
@@ -121,8 +123,10 @@ def _code_digest() -> str:
 
 
 def packed_dataset_key(
-    dataset: TokenizedSamples,
+    dataset: TokenizedSamples | DatasetDict,
     settings: Mapping[str, str | int | bool | list[str] | None],
+    *,
+    split: str | list[str] | None = None,
 ) -> str:
     """Return the cache key of packing ``dataset`` with ``settings``.
 
@@ -134,14 +138,20 @@ def packed_dataset_key(
     Args:
         dataset: The dataset that packing reads, after any shuffle.
         settings: Every packing setting and build argument that changes the packed output, as JSON values.
+        split: The split the packer reads when given a Hugging Face dataset dictionary.
 
     Returns:
         A 32-character hexadecimal key.
 
     Raises:
         TypeError: If ``dataset`` has no length, as a streaming dataset does.
-        ValueError: If ``settings`` show a memory address.
+        ValueError: If ``settings`` show a memory address or a dataset dictionary has no selected split.
     """
+    # Hugging Face DatasetDict accepts names as keys. Only its selected Dataset supports row indices.
+    if isinstance(dataset, DatasetDict):
+        if not isinstance(split, str) or split not in dataset:
+            raise ValueError(f"packed_sequence.cache_dir needs a dataset split from {list(dataset)}, got {split!r}")
+        dataset = dataset[split]
     try:
         n = len(dataset)
     except TypeError as error:
@@ -190,7 +200,7 @@ def load_or_pack(cache_dir: str, key: str, pack: Callable[[], Dataset]) -> Datas
     """Load the packed dataset saved under ``key``, or pack it and save it there.
 
     A hit refreshes the entry's modification time, so external pruning can drop entries that no run has used for a
-    while. A miss calls ``pack``, saves the result as ``.<key>.<host>.<pid>.tmp`` and renames it to ``key``; when
+    while. A miss calls ``pack``, saves the result in a unique staging directory and renames it to ``key``; when
     another run publishes the same key first, its entry wins. When the directory cannot be searched or written, or
     the entry's files cannot be read, the run continues with ``pack()``'s in-memory result and logs a warning;
     ``pack`` runs once.
@@ -218,7 +228,7 @@ def load_or_pack(cache_dir: str, key: str, pack: Callable[[], Dataset]) -> Datas
     if len(packed) == 0:
         # datasets 5.1 saves an empty dataset without an Arrow file and cannot load it back.
         return packed
-    staging = entry.with_name(f".{key}.{socket.gethostname()}.{os.getpid()}.tmp")
+    staging = entry.with_name(f".{key}.{socket.gethostname()}.{os.getpid()}.{uuid4().hex}.tmp")
     try:
         entry.parent.mkdir(parents=True, exist_ok=True)
         packed.save_to_disk(str(staging))

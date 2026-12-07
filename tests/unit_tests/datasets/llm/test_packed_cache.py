@@ -20,17 +20,20 @@ import os
 import pickle
 import types
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from functools import wraps
 from pathlib import Path
+from threading import Barrier
 
 import datasets.config
 import pytest
-from datasets import Dataset
+from datasets import Dataset, DatasetDict
 from torch.utils.data import Dataset as TorchDataset
 from torch.utils.data import IterableDataset
 
-from nemo_automodel.components.datasets.llm.packed_cache import load_or_pack, packed_dataset_key
+from nemo_automodel.components.datasets.llm.packed_cache import dataset_cache_dir, load_or_pack, packed_dataset_key
 from nemo_automodel.components.datasets.loader import (
     DataloaderConfig,
     NeatPackingConfig,
@@ -200,6 +203,48 @@ def test_second_build_loads_the_saved_packs(tmp_path, config):
     assert dataset.calls <= 64  # only the samples the key reads, no repacking
     assert len(_entries(tmp_path)) == 1  # one entry and no staging directory left behind
     assert second.cache_files  # memory-mapped from the entry
+
+
+@pytest.mark.parametrize("config_type", [ThdPackingConfig, NeatPackingConfig])
+def test_cache_uses_the_selected_hf_dataset_split(
+    tmp_path: Path, config_type: type[ThdPackingConfig | NeatPackingConfig]
+) -> None:
+    dataset = DatasetDict(
+        train=Dataset.from_dict({"input_ids": [[1, 2]], "labels": [[11, 12]]}),
+        validation=Dataset.from_dict({"input_ids": [[3, 4]], "labels": [[13, 14]]}),
+    )
+    uncached = config_type(packed_sequence_size=4)
+    cached = replace(uncached, cache_dir=str(tmp_path))
+
+    for split in ("train", "validation"):
+        expected, _ = uncached.build(dataset, split=split)
+        packed, _ = cached.build(dataset, split=split)
+        assert packed.to_list() == expected.to_list()
+        assert packed.cache_files
+
+    assert len(_entries(tmp_path)) == 2
+
+
+def test_cache_directory_accepts_a_literal_address_prefix(tmp_path: Path) -> None:
+    settings = "DatasetConfig(path='corpus at 0x/archive.jsonl')"
+    first = dataset_cache_dir(str(tmp_path), settings)
+
+    assert Path(first).parent == tmp_path
+    assert first == dataset_cache_dir(str(tmp_path), settings)
+
+
+def test_opaque_dataset_factory_does_not_need_a_repr_without_caching() -> None:
+    class OpaqueFactory:
+        def __repr__(self) -> str:
+            raise RuntimeError("This factory has no usable repr")
+
+        def __call__(self) -> _ConstantDataset:
+            return _ConstantDataset(2)
+
+    config = DataloaderConfig(dataset_config=make_dataset_config(OpaqueFactory()), shuffle=False)
+    loader = config.build(dp_rank=0, dp_world_size=1)
+
+    assert len(loader.dataset) == 2
 
 
 def test_key_follows_packing_settings_and_sample_content(tmp_path):
@@ -394,6 +439,32 @@ def test_entry_published_by_another_run_wins(tmp_path):
 
     assert result.to_list() == theirs.to_list()
     assert _entries(tmp_path) == [key]
+
+
+def test_concurrent_saves_use_separate_staging_directories(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    save = Dataset.save_to_disk
+    saving = Barrier(2, timeout=15)
+    paths = []
+
+    @wraps(save)
+    def synchronized_save(self, dataset_path, *args, **kwargs):
+        paths.append(dataset_path)
+        saving.wait()
+        return save(self, dataset_path, *args, **kwargs)
+
+    monkeypatch.setattr(Dataset, "save_to_disk", synchronized_save)
+    rows = {"input_ids": [[1, 2], [3, 4]]}
+
+    def build() -> Dataset:
+        return load_or_pack(str(tmp_path), "key", lambda: Dataset.from_dict(rows))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(build)
+        second = pool.submit(build)
+        assert first.result()[:] == second.result()[:] == rows
+
+    assert len(set(paths)) == 2
+    assert _entries(tmp_path) == ["key"]
 
 
 def test_unusable_cache_dir_packs_without_saving(tmp_path):
