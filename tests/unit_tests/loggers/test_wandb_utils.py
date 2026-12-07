@@ -17,8 +17,10 @@ import types
 
 import pytest
 
+from nemo_automodel.components.loggers import wandb_utils
 
-def _build_fake_wandb_package() -> None:
+
+def _build_fake_wandb_package(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     Insert a minimal stub of the `wandb` package into `sys.modules`.
 
@@ -50,22 +52,15 @@ def _build_fake_wandb_package() -> None:
     wandb.sdk = sdk
 
     # Finally, register everything in sys.modules so that normal imports work
-    sys.modules.update(
-        {
-            "wandb": wandb,
-            "wandb.sdk": sdk,
-            "wandb.sdk.internal": internal,
-            "wandb.sdk.internal.file_pusher": file_pusher,
-            "wandb.sdk.internal.run": run_mod,
-        }
-    )
+    for module in (wandb, sdk, internal, file_pusher, run_mod):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
 
 
-def test_suppress_wandb_log_messages(monkeypatch):
+def test_suppress_wandb_log_messages(monkeypatch, caplog):
     """
     End-to-end test verifying that all documented side effects take place.
     """
-    _build_fake_wandb_package()
+    _build_fake_wandb_package(monkeypatch)
 
     # Import *after* fake package is installed so that module under test
     # uses the stub.
@@ -75,17 +70,15 @@ def test_suppress_wandb_log_messages(monkeypatch):
     import wandb.sdk.internal.file_pusher as fp
     import wandb.sdk.internal.run as run_mod
 
-    import nemo_automodel.components.loggers.wandb_utils as suppress_wandb
-
     assert fp._footer_alpha() == "alpha"
     assert fp._footer_bravo() == "bravo"
     assert run_mod._footer_single_run_status_info() == "charlie"
 
     # Explicitly set logger level to something other than CRITICAL
-    logging.getLogger("wandb").setLevel(logging.INFO)
+    caplog.set_level(logging.INFO, logger="wandb")
 
     # Suppresssss
-    suppress_wandb.suppress_wandb_log_messages()
+    wandb_utils.suppress_wandb_log_messages()
 
     # Assert
     # (1) Every patched footer now returns None
@@ -97,7 +90,7 @@ def test_suppress_wandb_log_messages(monkeypatch):
     assert logging.getLogger("wandb").level == logging.CRITICAL
 
 
-def _install_wandb_with_init(captured: dict) -> None:
+def _install_wandb_with_init(captured: dict, monkeypatch: pytest.MonkeyPatch) -> None:
     """Stub ``wandb`` with an ``init`` that records its kwargs and a ``Settings``."""
     wandb = types.ModuleType("wandb")
 
@@ -107,42 +100,22 @@ def _install_wandb_with_init(captured: dict) -> None:
 
     wandb.init = _init
     wandb.Settings = lambda **kw: ("settings", kw)
-    sys.modules["wandb"] = wandb
+    monkeypatch.setitem(sys.modules, "wandb", wandb)
 
 
-def test_init_wandb_run_uses_default_name_and_forwards_config():
+def test_init_wandb_run_uses_default_name_and_forwards_config(monkeypatch):
     captured: dict = {}
-    _install_wandb_with_init(captured)
+    _install_wandb_with_init(captured, monkeypatch)
 
-    from nemo_automodel.components.loggers.wandb_utils import init_wandb_run
-
-    init_wandb_run({"project": "p", "name": ""}, {"a": 1}, default_name="eagle1_model")
+    wandb_utils.init_wandb_run({"project": "p", "name": ""}, {"a": 1}, default_name="eagle1_model")
     assert captured["project"] == "p"
     assert captured["name"] == "eagle1_model"  # empty name -> default
     assert captured["config"] == {"a": 1}
 
 
-def test_init_wandb_run_keeps_explicit_name():
+def test_init_wandb_run_keeps_explicit_name(monkeypatch):
     captured: dict = {}
-    _install_wandb_with_init(captured)
+    _install_wandb_with_init(captured, monkeypatch)
 
-    from nemo_automodel.components.loggers.wandb_utils import init_wandb_run
-
-    init_wandb_run({"project": "p", "name": "myrun"}, {}, default_name="fallback")
+    wandb_utils.init_wandb_run({"project": "p", "name": "myrun"}, {}, default_name="fallback")
     assert captured["name"] == "myrun"
-
-
-@pytest.fixture(autouse=True)
-def _clean_sys_modules():
-    """
-    Automatically clean up any injected fake wandb modules after each test.
-    """
-    original_modules = set(sys.modules.keys())
-    yield
-    for name in list(sys.modules):
-        if name.startswith("wandb"):
-            del sys.modules[name]
-    # Remove any additional test artefacts
-    for name in list(sys.modules):
-        if name not in original_modules and name.startswith("wandb"):
-            del sys.modules[name]

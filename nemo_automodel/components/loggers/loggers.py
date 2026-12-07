@@ -205,7 +205,7 @@ class WandbConfig:
                 when ``name`` is empty.
 
         Returns:
-            Initialised ``wandb.Run``, or ``None`` if W&B could not start the run.
+            Initialised ``wandb.Run``, or ``None`` if W&B reports a communication error during startup.
         """
         _, wandb = safe_import(
             "wandb",

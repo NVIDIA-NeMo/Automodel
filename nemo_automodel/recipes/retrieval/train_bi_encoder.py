@@ -39,7 +39,7 @@ from nemo_automodel.components.loggers.metric_logger import (
     MetricsSample,
     build_metric_logger,
 )
-from nemo_automodel.components.loggers.wandb_utils import suppress_wandb_log_messages
+from nemo_automodel.components.loggers.wandb_utils import WandbRunOwner, suppress_wandb_log_messages
 from nemo_automodel.components.optim.precision_warnings import warn_if_torch_adam_with_bf16_params
 from nemo_automodel.components.training.rng import ScopedRNG, StatefulRNG
 from nemo_automodel.components.training.utils import scale_grads_and_clip_grad_norm
@@ -50,10 +50,7 @@ from nemo_automodel.recipes._dist_utils import (
 )
 from nemo_automodel.recipes._typed_config import RecipeConfig
 from nemo_automodel.recipes.base_recipe import BaseRecipe
-from nemo_automodel.shared.import_utils import safe_import
 from nemo_automodel.shared.te_patches import apply_te_patches
-
-_, wandb = safe_import("wandb")
 
 logger = logging.getLogger(__name__)
 
@@ -230,7 +227,7 @@ def _unpack_qp(inputs: dict[str, torch.Tensor]) -> tuple:
     return query_batch_dict, doc_batch_dict
 
 
-class TrainBiEncoderRecipe(BaseRecipe):
+class TrainBiEncoderRecipe(WandbRunOwner, BaseRecipe):
     """Recipe for training encoder models with contrastive learning."""
 
     def __init__(self, cfg):
@@ -297,7 +294,9 @@ class TrainBiEncoderRecipe(BaseRecipe):
 
         if self.dist_env.is_main and self.cfg.wandb is not None:
             suppress_wandb_log_messages()
-            self.cfg.wandb.build(run_config=self.cfg.to_dict(), model_name=self.cfg.model.pretrained_model_name_or_path)
+            self.wandb_run = self.cfg.wandb.build(
+                run_config=self.cfg.to_dict(), model_name=self.cfg.model.pretrained_model_name_or_path
+            )
 
         self.trackio_logger = None
         if self.dist_env.is_main and self.cfg.trackio is not None:
@@ -765,8 +764,8 @@ class TrainBiEncoderRecipe(BaseRecipe):
             return
 
         if self.step_scheduler.is_remote_logging_step:
-            if wandb.run is not None:
-                wandb.log(log_data.to_dict(), step=self.step_scheduler.step)
+            if (run := self.wandb_run) is not None:
+                run.log(log_data.to_dict(), step=self.step_scheduler.step)
             trackio_logger = getattr(self, "trackio_logger", None)
             if trackio_logger is not None:
                 trackio_logger.log_metrics(log_data.to_dict(), step=self.step_scheduler.step)
@@ -792,8 +791,8 @@ class TrainBiEncoderRecipe(BaseRecipe):
         if not self.dist_env.is_main:
             return
 
-        if wandb.run is not None:
-            wandb.log(log_data.to_dict(), step=self.step_scheduler.step)
+        if (run := self.wandb_run) is not None:
+            run.log(log_data.to_dict(), step=self.step_scheduler.step)
         trackio_logger = getattr(self, "trackio_logger", None)
         if trackio_logger is not None:
             trackio_logger.log_metrics(log_data.to_dict(), step=self.step_scheduler.step)

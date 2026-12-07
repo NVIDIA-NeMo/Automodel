@@ -868,10 +868,10 @@ def test_run_train_validation_loop_uses_hot_path_and_logs_perf_metrics(monkeypat
     sync_ctx_mock = MagicMock(wraps=diffusion_train.get_sync_ctx)
     monkeypatch.setattr(diffusion_train, "get_sync_ctx", sync_ctx_mock)
     monkeypatch.setattr(diffusion_train.torch.cuda, "is_available", lambda: False)
-    monkeypatch.setattr(diffusion_train.wandb, "run", None, raising=False)
 
     recipe.dist_env = SimpleNamespace(is_main=True)
     recipe.trackio_logger = None
+    recipe.wandb_run = None
     recipe.global_batch_size = 5
     recipe.local_batch_size = 2
     recipe.num_nodes = 1
@@ -1388,11 +1388,9 @@ def test_run_train_validation_loop_validates_only_with_a_val_dataloader(monkeypa
     monkeypatch.setattr(diffusion_train, "scale_grads_and_clip_grad_norm", MagicMock(return_value=torch.tensor(0.25)))
     monkeypatch.setattr(diffusion_train, "get_expert_tp_replication_factor", MagicMock(return_value=1))
     monkeypatch.setattr(diffusion_train.torch.cuda, "is_available", lambda: False)
-    wandb_log = MagicMock()
-    monkeypatch.setattr(diffusion_train.wandb, "run", MagicMock(), raising=False)
-    monkeypatch.setattr(diffusion_train.wandb, "log", wandb_log, raising=False)
-
     recipe = object.__new__(TrainDiffusionRecipe)
+    recipe.wandb_run = MagicMock()
+    wandb_log = recipe.wandb_run.log
     recipe.dist_env = SimpleNamespace(is_main=True)
     recipe.trackio_logger = None
     recipe.global_batch_size = 2

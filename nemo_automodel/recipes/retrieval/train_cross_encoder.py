@@ -25,9 +25,6 @@ from nemo_automodel.components.distributed.utils import get_sync_ctx
 from nemo_automodel.components.loggers.metric_logger import MetricsSample
 from nemo_automodel.components.training.rng import ScopedRNG
 from nemo_automodel.recipes.retrieval.train_bi_encoder import TrainBiEncoderRecipe, _get_autocast_ctx
-from nemo_automodel.shared.import_utils import safe_import
-
-_, wandb = safe_import("wandb")
 
 
 @torch.no_grad()
@@ -95,8 +92,8 @@ class TrainCrossEncoderRecipe(TrainBiEncoderRecipe):
             return
 
         if self.step_scheduler.is_remote_logging_step:
-            if wandb.run is not None:
-                wandb.log(log_data.to_dict(), step=self.step_scheduler.step)
+            if (run := self.wandb_run) is not None:
+                run.log(log_data.to_dict(), step=self.step_scheduler.step)
             trackio_logger = getattr(self, "trackio_logger", None)
             if trackio_logger is not None:
                 trackio_logger.log_metrics(log_data.to_dict(), step=self.step_scheduler.step)

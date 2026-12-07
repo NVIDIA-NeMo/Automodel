@@ -14,6 +14,7 @@
 
 import functools
 import inspect
+import json
 import logging
 import sys
 import types
@@ -2369,12 +2370,12 @@ def _make_trainer_for_trackio(monkeypatch):
     """Bare main-rank recipe with a mock Trackio logger and the other remote loggers disabled."""
     import nemo_automodel.recipes.llm.train_ft as train_ft
 
-    monkeypatch.setattr(train_ft, "_HAS_WANDB", False)
     monkeypatch.setattr(train_ft, "_HAS_MLFLOW", False)
     monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)  # CPU-only test
     trainer = _make_trainer_for_moe({"enabled": True, "mode": "brief"}, _make_moe_layer_loads([[100.0, 300.0]]))
     trainer.dist_env = SimpleNamespace(is_main=True)
     trainer.step_scheduler = SimpleNamespace(is_remote_logging_step=True, step=7)
+    trainer.wandb_run = None
     trainer.trackio_logger = MagicMock()
     trainer.comet_logger = None
     trainer.metric_logger_train = MagicMock()
@@ -2436,6 +2437,116 @@ def test_log_val_metrics_sends_metrics_to_trackio(monkeypatch, val_name, key):
     trainer.trackio_logger.log_metrics.assert_called_once()
     logged, kwargs = trainer.trackio_logger.log_metrics.call_args
     assert logged[0][key] == 2.0 and kwargs == {"step": 3}
+
+
+@pytest.mark.cpu_only
+def test_unconfigured_wandb_follows_the_external_run(monkeypatch):
+    from nemo_automodel.components.loggers import wandb_utils
+    from nemo_automodel.components.loggers.metric_logger import MetricsSample
+    from nemo_automodel.recipes.llm import train_ft
+
+    sdk = SimpleNamespace(run=None)
+    monkeypatch.setitem(sys.modules, "wandb", sdk)
+    monkeypatch.setattr(wandb_utils, "wandb", sdk)
+    monkeypatch.setattr(wandb_utils, "_HAS_WANDB", True)
+    monkeypatch.setattr(train_ft, "_HAS_MLFLOW", False)
+    recipe = TrainFinetuneRecipeForNextTokenPrediction(ConfigNode({}))
+    recipe.dist_env = SimpleNamespace(is_main=True)
+    recipe.comet_logger = None
+    sample = MetricsSample(step=3, epoch=1, metrics={"val_loss": 0.75, "lr": 1e-4, "num_label_tokens": 8})
+
+    first, second = MagicMock(), MagicMock()
+    for external_run in (first, second, None):
+        sdk.run = external_run
+        recipe.log_val_metrics("default", sample)
+    first.log.assert_called_once_with(sample.metrics, step=3)
+    second.log.assert_called_once_with(sample.metrics, step=3)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("recipe_kind", "phase", "write_key"),
+    [
+        ("llm", "train", "loss"),
+        ("llm", "train", "moe/cv_mean"),
+        ("llm", "default", "val_loss"),
+        ("llm", "squad", "val_squad/val_loss"),
+        ("vlm", "train", "loss"),
+        ("vlm", "default", "val_loss"),
+        ("llm", "train", None),
+        ("vlm", "train", None),
+    ],
+)
+def test_wandb_failure_preserves_recipe_jsonl(monkeypatch, tmp_path, caplog, recipe_kind, phase, write_key):
+    from nemo_automodel.components.loggers import wandb_utils
+    from nemo_automodel.components.loggers.metric_logger import MetricLogger, MetricsSample
+    from nemo_automodel.recipes.llm import train_ft
+    from nemo_automodel.recipes.vlm import finetune
+    from tests.unit_tests.recipes.test_finetune_vlm_helpers import _minimal_vlm_cfg, _patch_vlm_setup_minimals
+
+    if recipe_kind == "llm":
+        _patch_setup_minimals(monkeypatch, MagicMock())
+        module, recipe_type = train_ft, TrainFinetuneRecipeForNextTokenPrediction
+        raw = _minimal_cfg_with_nvtx(False)
+    else:
+        _patch_vlm_setup_minimals(monkeypatch, cp_size=1)
+        module, recipe_type = finetune, finetune.FinetuneRecipeForVLM
+        raw = _minimal_vlm_cfg(cp_size=1, rope_fusion=False)
+
+    class CommError(Exception):
+        pass
+
+    # With reinit=create_new the SDK's global run can differ from the run returned by init.
+    ambient, configured = MagicMock(), MagicMock(url=None)
+    sdk = SimpleNamespace(
+        run=ambient,
+        log=ambient.log,
+        init=MagicMock(return_value=configured),
+        Settings=MagicMock(),
+        errors=SimpleNamespace(CommError=CommError),
+    )
+    if write_key is None:
+        sdk.init.side_effect = CommError("init failed")
+
+    def write(data, step=None, commit=None):
+        assert step == 7
+        if write_key in data:
+            raise CommError(f"write failed for {write_key}")
+
+    configured.log.side_effect = write
+    monkeypatch.setitem(sys.modules, "wandb", sdk)
+    monkeypatch.setattr(wandb_utils, "wandb", sdk)
+    monkeypatch.setattr(wandb_utils, "_HAS_WANDB", True)
+    monkeypatch.setattr(module, "suppress_wandb_log_messages", lambda: None)
+    monkeypatch.setattr(module, "_HAS_MLFLOW", False)
+    recipe = recipe_type(ConfigNode({**raw.to_dict(), "wandb": {"project": "training", "reinit": "create_new"}}))
+    recipe.setup()
+    sdk.init.assert_called_once()
+    recipe.step_scheduler = SimpleNamespace(step=7, is_remote_logging_step=True)
+    sample = MetricsSample(step=7, epoch=1, metrics={"val_loss": 1.0, "lr": 1e-4, "num_label_tokens": 8})
+    path = tmp_path / "metrics.jsonl"
+    with MetricLogger(str(path)) as local:
+        if phase == "train":
+            sample.metrics.update(
+                loss=1.0, grad_norm=0.5, mem=1.0, tps=8.0, tps_per_gpu=8.0, num_tokens_per_step=8, mfu=0.5
+            )
+            if write_key == "moe/cv_mean":
+                recipe._moe_layer_loads = _make_moe_layer_loads([[2.0, 8.0]])
+            recipe.metric_logger_train = local
+            recipe.log_train_metrics(sample)
+        elif recipe_kind == "llm":
+            recipe.log_val_metrics(phase, sample, local)
+        else:
+            recipe.metric_logger_valid = local
+            recipe.log_val_metrics(sample)
+
+    assert json.loads(path.read_text()) == sample.to_dict()
+    ambient.log.assert_not_called()
+    if write_key is None:
+        configured.log.assert_not_called()
+        assert "init failed" in caplog.text
+    else:
+        assert f"write failed for {write_key}" in caplog.text
 
 
 def test_log_moe_metrics_skips_when_no_loads():

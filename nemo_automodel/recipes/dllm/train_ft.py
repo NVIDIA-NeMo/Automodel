@@ -44,10 +44,6 @@ _HAS_MLFLOW, mlflow = safe_import(
     msg="mlflow is not installed. To enable MLflow experiment tracking, run: uv add nemo-automodel[mlflow]. For the full MLflow stack: uv add nemo-automodel[mlflow-full]",
 )
 import torch
-
-_HAS_WANDB, wandb = safe_import(
-    "wandb", msg="wandb is not installed. To enable W&B experiment tracking, run: uv add nemo-automodel[wandb]"
-)
 from torchao.float8 import precompute_float8_dynamic_scale_for_fsdp
 
 from nemo_automodel.components.config._arg_parser import parse_args_and_load_config
@@ -738,8 +734,8 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
                 k: sum(d[k] for d in _win) / len(_win) for k in _win[0] if k not in ("step", "epoch", "timestamp")
             }
             self._remote_log_window = []
-            if _HAS_WANDB and wandb.run is not None:
-                wandb.log(remote_metrics, step=self.step_scheduler.step)
+            if (run := self.wandb_run) is not None:
+                run.log(remote_metrics, step=self.step_scheduler.step)
             trackio_logger = getattr(self, "trackio_logger", None)
             if trackio_logger is not None:
                 trackio_logger.log_metrics(remote_metrics, step=self.step_scheduler.step)

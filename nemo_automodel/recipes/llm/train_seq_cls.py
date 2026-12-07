@@ -21,12 +21,6 @@ from contextlib import nullcontext
 
 import torch
 
-from nemo_automodel.shared.import_utils import safe_import
-
-_HAS_WANDB, wandb = safe_import(
-    "wandb", msg="wandb is not installed. To enable W&B experiment tracking, run: uv add nemo-automodel[wandb]"
-)
-
 from nemo_automodel._transformers.mfu import AutoMFU
 from nemo_automodel._transformers.utils import apply_cache_compatibility_patches
 from nemo_automodel.components.config._arg_parser import parse_args_and_load_config
@@ -35,7 +29,7 @@ from nemo_automodel.components.distributed.tp_replicas import synchronize_tp_rep
 from nemo_automodel.components.distributed.utils import FirstRankPerNode
 from nemo_automodel.components.loggers.log_utils import setup_logging
 from nemo_automodel.components.loggers.metric_logger import MetricsSample, build_metric_logger
-from nemo_automodel.components.loggers.wandb_utils import suppress_wandb_log_messages
+from nemo_automodel.components.loggers.wandb_utils import WandbRunOwner, suppress_wandb_log_messages
 from nemo_automodel.components.training.rng import StatefulRNG
 from nemo_automodel.components.training.utils import clip_grad_norm
 from nemo_automodel.components.utils.model_utils import FreezeConfig, ModuleSelector, filter_forward_kwargs
@@ -51,7 +45,7 @@ from nemo_automodel.recipes.llm.train_ft import (
 logger = logging.getLogger(__name__)
 
 
-class TrainFinetuneRecipeForSequenceClassification(BaseRecipe):
+class TrainFinetuneRecipeForSequenceClassification(WandbRunOwner, BaseRecipe):
     """Recipe for fine-tuning a model for sequence classification."""
 
     def __init__(self, cfg):
@@ -83,7 +77,9 @@ class TrainFinetuneRecipeForSequenceClassification(BaseRecipe):
 
         if self.dist_env.is_main and self.cfg.wandb is not None:
             suppress_wandb_log_messages()
-            self.cfg.wandb.build(run_config=self.cfg.to_dict(), model_name=_get_model_name(self.cfg.model))
+            self.wandb_run = self.cfg.wandb.build(
+                run_config=self.cfg.to_dict(), model_name=_get_model_name(self.cfg.model)
+            )
 
         self.trackio_logger = None
         if self.dist_env.is_main and self.cfg.trackio is not None:
@@ -438,8 +434,8 @@ class TrainFinetuneRecipeForSequenceClassification(BaseRecipe):
         if not self.dist_env.is_main or log_data is None:
             return
 
-        if _HAS_WANDB and wandb.run is not None:
-            wandb.log(log_data.to_dict(), step=log_data.step)
+        if (run := self.wandb_run) is not None:
+            run.log(log_data.to_dict(), step=log_data.step)
         trackio_logger = getattr(self, "trackio_logger", None)
         if trackio_logger is not None:
             trackio_logger.log_metrics(log_data.to_dict(), step=log_data.step)
@@ -478,8 +474,8 @@ class TrainFinetuneRecipeForSequenceClassification(BaseRecipe):
 
         # Log to remote services (WandB, Trackio) according to step_scheduler frequency
         if self.step_scheduler.is_remote_logging_step:
-            if _HAS_WANDB and wandb.run is not None:
-                wandb.log(log_data.to_dict(), step=self.step_scheduler.step)
+            if (run := self.wandb_run) is not None:
+                run.log(log_data.to_dict(), step=self.step_scheduler.step)
             trackio_logger = getattr(self, "trackio_logger", None)
             if trackio_logger is not None:
                 trackio_logger.log_metrics(log_data.to_dict(), step=self.step_scheduler.step)

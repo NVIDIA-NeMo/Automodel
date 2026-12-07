@@ -87,10 +87,12 @@ else
   done
 fi
 
-export WANDB_API_KEY="${WANDB_AUTOMODEL_API_KEY}"
-# Enable wandb in CI: the recipes ship `wandb.enable: false` (example-yaml linter requirement), so
-# flip it on via `--wandb.enable true` on the training command below. Logs to each recipe's entity/
-# project (Nemo-automodel / automodel_convergence_runs). Training continues if W&B is unavailable.
+export WANDB_API_KEY="${WANDB_AUTOMODEL_API_KEY:-${WANDB_API_KEY:-}}"
+wandb_enabled=true
+if [[ -z "$WANDB_API_KEY" ]]; then
+  echo "[convergence] No W&B API key configured. W&B defaults to disabled."
+  wandb_enabled=false
+fi
 
 # Entry script by recipe type. Convergence recipes live under examples/convergence/
 # (mixed LLM/VLM), so the path-based heuristic templates use does not apply -- pick the
@@ -134,7 +136,7 @@ echo "============================================"
 echo "[convergence] Training ${TEST_NAME}..."
 echo "============================================"
 TRAIN_START=$SECONDS
-eval "${CMD} ${TEST_SCRIPT_PATH} --config ${RESOLVED_FINETUNE_CONFIG} --wandb.enable true ${FINETUNE_ARGS:-}"
+eval "${CMD} ${TEST_SCRIPT_PATH} --config ${RESOLVED_FINETUNE_CONFIG} --wandb.enable ${wandb_enabled} ${FINETUNE_ARGS:-}"
 TRAIN_EXIT_CODE=$?
 echo "{\"test\":\"${TEST_NAME}\",\"phase\":\"train\",\"seconds\":$((SECONDS - TRAIN_START))}" >> "$TEST_DIR/timing.jsonl"
 if [[ "$TRAIN_EXIT_CODE" -ne 0 ]]; then
