@@ -358,16 +358,18 @@ class FusedAdamConfig(OptimizerConfig):
         from transformer_engine.pytorch.optimizers import FusedAdam
 
         kwargs = self._constructor_kwargs()
-        master_weight_dtype = kwargs.pop("master_weight_dtype", None)
-        if master_weight_dtype is not None:
-            master_weight_dtype = dtype_from_str(master_weight_dtype)
+        # TE rejects ``master_weight_dtype=None``. Leave the keyword out so TE uses its own default.
+        if kwargs["master_weight_dtype"] is None:
+            del kwargs["master_weight_dtype"]
+        else:
+            kwargs["master_weight_dtype"] = dtype_from_str(kwargs["master_weight_dtype"])
         # Parameters whose local FSDP2 shard is empty stay in the optimizer, so every rank holds the
         # same parameter list. ``state_dict()`` keys optimizer state by parameter position, and a
         # checkpoint saved from those keys (PEFT with expert parallelism or quantized parameters)
         # merges position ``i`` across ranks. The patch keeps empty shards out of TE's native
         # multi-tensor kernel, which must not receive them.
         apply_fused_adam_empty_shard_patch()
-        return FusedAdam(params, **kwargs, master_weight_dtype=master_weight_dtype)
+        return FusedAdam(params, **kwargs)
 
 
 @dataclass
