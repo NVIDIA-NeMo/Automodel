@@ -98,7 +98,7 @@ uv run python examples/diffusion/generate/generate.py \
   --model.checkpoint /path/to/checkpoint
 ```
 
-The checkpoint's `scheduler/` is configured for the distilled transformer. The generation config sets `model.scheduler_config_overrides` to `use_dynamic_shifting: true` and `shift_terminal: 0.1`, the settings the model card gives for `transformer_full/`, and writes out every guidance value. See the [Diffusion Fine-Tuning Guide](/recipes-e2e-examples/diffusion-fine-tuning) and [Diffusion Dataset Preparation](/datasets/diffusion-dataset) guide for shared training and dataset options.
+The checkpoint's `scheduler/` is configured for the distilled transformer. The generation config sets `model.scheduler_config_overrides` to `use_dynamic_shifting: true` and `shift_terminal: 0.1`, the settings the model card gives for `transformer_full/`. Like the model card, it generates 544x960 video with 121 frames and diffusers' default LTX-2 negative prompt, and it writes out every guidance value. See the [Diffusion Fine-Tuning Guide](/recipes-e2e-examples/diffusion-fine-tuning) and [Diffusion Dataset Preparation](/datasets/diffusion-dataset) guide for shared training and dataset options.
 
 ## Hugging Face Model Cards
 

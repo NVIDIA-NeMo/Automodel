@@ -11,20 +11,20 @@ model:
   lora_weights: null  # LoRA: that step's model/ directory, PATH_TO_CKPT_DIR/epoch_<e>_step_<s>/model
 
 
-# Steps and guidance are the model card's values for transformer_full/, written out
-# so a change to diffusers' defaults cannot change the output. Size, frames and prompt
-# follow generate_ltx2.yaml; the card uses 544x960, 121 frames and a negative prompt.
+# Steps, guidance, size, frame count and negative prompt follow the model card for
+# transformer_full/, written out so a change to diffusers' defaults cannot change the
+# output. negative_prompt is diffusers' LTX-2 DEFAULT_NEGATIVE_PROMPT, which the card passes.
 inference:
   num_inference_steps: 30
   guidance_scale: 3.0
-  height: 384
-  width: 768
+  height: 544
+  width: 960
   dtype: "bfloat16"
   max_samples: 10
   prompts:
     - "A cat sitting on a windowsill watching the rain"
   pipeline_kwargs:
-    num_frames: 89
+    num_frames: 121
     frame_rate: 24.0
     stg_scale: 1.0
     spatio_temporal_guidance_blocks: [28]
@@ -35,6 +35,18 @@ inference:
     audio_modality_scale: 3.0
     audio_guidance_rescale: 0.7
     use_cross_timestep: true
+    negative_prompt: >-
+      blurry, out of focus, overexposed, underexposed, low contrast, washed out colors, excessive noise,
+      grainy texture, poor lighting, flickering, motion blur, distorted proportions, unnatural skin tones,
+      deformed facial features, asymmetrical face, missing facial features, extra limbs, disfigured hands,
+      wrong hand count, artifacts around text, inconsistent perspective, camera shake, incorrect depth of
+      field, background too sharp, background clutter, distracting reflections, harsh shadows, inconsistent
+      lighting direction, color banding, cartoonish rendering, 3D CGI look, unrealistic materials, uncanny
+      valley effect, incorrect ethnicity, wrong gender, exaggerated expressions, wrong gaze direction,
+      mismatched lip sync, silent or muted audio, distorted voice, robotic voice, echo, background noise,
+      off-sync audio, incorrect dialogue, added dialogue, repetitive speech, jittery movement, awkward
+      pauses, incorrect timing, unnatural transitions, inconsistent framing, tilted camera, flat lighting,
+      inconsistent tone, cinematic oversaturation, stylized filters, or AI artifacts.
 
 output:
   output_dir: "./inference_outputs"
