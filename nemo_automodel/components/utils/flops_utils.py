@@ -12,11 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import warnings
 from collections.abc import Sequence
-from typing import Any, Callable, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Protocol, TypeVar
 
 from typing_extensions import TypeIs
+
+if TYPE_CHECKING:
+    import torch
 
 _ConfigT_co = TypeVar("_ConfigT_co", covariant=True)
 
@@ -59,6 +63,21 @@ class _AttentionConfig(_TransformerConfig, _AttentionLayerConfig, Protocol):
 
 class _DenseConfig(_AttentionConfig, _MlpLayerConfig, Protocol):
     """Transformer model with multi-head attention and a dense MLP width."""
+
+
+class _OPTConfig(_AttentionConfig, Protocol):
+    """OPT: dense MLP width ``ffn_dim``."""
+
+    ffn_dim: int
+
+
+class _FalconConfig(_AttentionConfig, Protocol):
+    """Falcon: dense MLP width ``ffn_hidden_size`` and the K/V head layout its attention builds."""
+
+    ffn_hidden_size: int
+    num_kv_heads: int
+    multi_query: bool
+    new_decoder_architecture: bool
 
 
 class _GptOssConfig(_DenseConfig, Protocol):
@@ -495,6 +514,34 @@ def transformer_flops(config: _DenseConfig, gbs: int = 1, seq_len: int | None = 
     """Calculate FLOPs for a standard Transformer model - accepts either AutoConfig or normalized config.
     Note: This does not cover encoder-decoder models.
     """
+    num_attention_heads = config.num_attention_heads
+    query_groups = _int_attr(config, "num_key_value_heads", num_attention_heads)
+    return _dense_transformer_flops(config, config.intermediate_size, query_groups, gbs, seq_len)
+
+
+def opt_flops(config: _OPTConfig, gbs: int = 1, seq_len: int | None = None) -> float:
+    """OPT: multi-head attention and a two-matrix MLP of width ``ffn_dim``."""
+    return _dense_transformer_flops(config, config.ffn_dim, config.num_attention_heads, gbs, seq_len)
+
+
+def bloom_flops(config: _AttentionConfig, gbs: int = 1, seq_len: int | None = None) -> float:
+    """BLOOM: multi-head attention and a two-matrix MLP of width ``4 * hidden_size`` (no width field)."""
+    return _dense_transformer_flops(config, 4 * config.hidden_size, config.num_attention_heads, gbs, seq_len)
+
+
+def falcon_flops(config: _FalconConfig, gbs: int = 1, seq_len: int | None = None) -> float:
+    """Falcon: a two-matrix MLP of width ``ffn_hidden_size`` and K/V heads as ``FalconAttention`` builds them.
+
+    One K/V head under multi-query attention; ``num_kv_heads`` otherwise or with the new decoder architecture.
+    """
+    kv_heads = config.num_kv_heads if config.new_decoder_architecture or not config.multi_query else 1
+    return _dense_transformer_flops(config, config.ffn_hidden_size, kv_heads, gbs, seq_len)
+
+
+def _dense_transformer_flops(
+    config: _AttentionConfig, ffn_hidden_size: int, query_groups: int, gbs: int = 1, seq_len: int | None = None
+) -> float:
+    """``transformer_flops`` body with the dense MLP width and K/V head count supplied by the caller."""
     batch_size = gbs
     if seq_len is None:
         seq_length = _int_attr(config, "max_position_embeddings", 2048)
@@ -504,11 +551,9 @@ def transformer_flops(config: _DenseConfig, gbs: int = 1, seq_len: int | None = 
     hidden_size = config.hidden_size
     num_layers = config.num_hidden_layers
     num_attention_heads = config.num_attention_heads
-    ffn_hidden_size = config.intermediate_size
     vocab_size = config.vocab_size
 
     # Handle optional parameters with reasonable defaults
-    query_groups = _int_attr(config, "num_key_value_heads", num_attention_heads)
     causal_self_attn = True  # Default to causal for decoder models
     moe_router_topk = _int_attr(config, "num_experts_per_tok", 0)
     kv_channels = hidden_size // num_attention_heads  # Standard dimension per head
@@ -2243,6 +2288,81 @@ def step3_5_flash_flops(config: _DenseConfig, gbs: int = 1, seq_len: int | None 
     return gbs * (total_attn + total_mlp + total_vocab + mtp_total)
 
 
+# Config fields the FLOPs formulas read for the number of Multi-Token-Prediction (MTP) modules.
+_MTP_DEPTH_FIELDS = (
+    "num_nextn_predict_layers",
+    "mtp_num_hidden_layers",
+    "mtp_num_layers",
+    "num_mtp_layers",
+    "num_mtp_modules",
+)
+
+
+def _zero_mtp_depth_fields(config: Any) -> Any:
+    """Return ``config``, or a shallow copy whose MTP depth fields are zero."""
+    fields = [name for name in _MTP_DEPTH_FIELDS if getattr(config, name, None)]
+    use_mtp = getattr(config, "use_mtp", None) is True
+    if not fields and not use_mtp:
+        return config
+    config = copy.copy(config)
+    for name in fields:
+        setattr(config, name, 0)
+    if use_mtp:
+        config.use_mtp = False
+    return config
+
+
+def _has_inner_mtp_head(model: "torch.nn.Module") -> bool:
+    """Return True when ``model`` has a submodule named ``mtp`` below the config owner.
+
+    Some models (for example MiniMax M3) keep the head at ``model.model.mtp`` and expose
+    neither ``mtp`` nor ``mtp_config`` on the class that owns the config.
+    """
+    named_modules = getattr(model, "named_modules", None)
+    if not callable(named_modules):
+        return False
+    return any(name.rsplit(".", 1)[-1] == "mtp" for name, _ in named_modules())
+
+
+def config_without_unbuilt_mtp(config: Any, model: "torch.nn.Module") -> Any:
+    """Drop MTP modules from ``config`` when the built ``model`` does not run an MTP head.
+
+    Released HF configs often declare MTP modules (``num_nextn_predict_layers``,
+    ``mtp_num_hidden_layers``, ``use_mtp`` + ``num_mtp_modules``) that the formulas count.
+    The model only runs them when it builds an MTP head: models without one ignore those
+    fields, and models with one can disable it (for example ``num_nextn_predict_layers: 0``
+    passed to the model). Counting the head in those cases overstates the FLOPs and MFU.
+
+    The model is taken to run an MTP head when it has an enabled ``mtp_config``. A model
+    with an ``mtp`` attribute or an ``mtp`` submodule but no ``mtp_config`` is left as is,
+    since its head depth is not known here. A model with none of these has no MTP head.
+
+    Args:
+        config: HF config (or composite config with ``text_config``) passed to the formula.
+        model: The built model (or pipeline stage) the config belongs to.
+
+    Returns:
+        ``config`` unchanged, or a shallow copy (with a copied ``text_config``) whose MTP
+        depth fields are zero. The input config is never modified.
+    """
+    mtp_config = getattr(model, "mtp_config", None)
+    if mtp_config is not None:
+        if getattr(mtp_config, "enabled", False):
+            return config
+    elif hasattr(model, "mtp") or _has_inner_mtp_head(model):
+        return config
+
+    result = _zero_mtp_depth_fields(config)
+    text_config = getattr(config, "text_config", None)
+    if text_config is not None and text_config is not config:
+        new_text_config = _zero_mtp_depth_fields(text_config)
+        if new_text_config is not text_config:
+            if result is config:
+                result = copy.copy(config)
+            result.text_config = new_text_config
+    return result
+
+
 def get_flops_formula_for_hf_config(config: Any) -> Callable | None:
     """
     Get the appropriate FLOPs formula function for a given HuggingFace config.
@@ -2263,6 +2383,13 @@ def get_flops_formula_for_hf_config(config: Any) -> Callable | None:
 
     # Get config class name
     config_class_name = config.__class__.__name__
+    if config_class_name == "Mistral3Config":
+        # The Mistral3 VLM wrapper carries either an MLA + MoE text backbone
+        # (Mistral Small 4) or a dense GQA one (Ministral 3, Devstral 2 Small),
+        # which has no ``kv_lora_rank`` for ``mla_moe_flops`` to read.
+        text_config = getattr(config, "text_config", None)
+        if text_config is not None and getattr(text_config, "kv_lora_rank", None) is None:
+            return qwen3_flops
     if config_class_name == "Step5Config":
         from nemo_automodel.components.models.step5.flops import step5_flops
 
@@ -2277,6 +2404,9 @@ def get_flops_formula_for_hf_config(config: Any) -> Callable | None:
         "GPTJConfig": gpt3_flops,
         # Llama family
         "LlamaConfig": llama2_flops,  # Llama 1 and 2 use same formula
+        # Mistral dense (GQA + SwiGLU; head_dim may differ from hidden_size // num_heads)
+        "MistralConfig": qwen3_flops,
+        "Ministral3Config": qwen3_flops,
         # Mixtral (MoE)
         "MixtralConfig": mixtral_flops,
         # Qwen family
@@ -2292,6 +2422,7 @@ def get_flops_formula_for_hf_config(config: Any) -> Callable | None:
         "Qwen3_8_FlashNextTextConfig": qwen3_8_flash_next_flops,
         "Qwen3_8_FlashNextLegacyConfig": qwen3_8_flash_next_flops,
         "Qwen3_8_FlashNextLegacyTextConfig": qwen3_8_flash_next_flops,
+        "Qwen4MoeConfig": qwen3_8_flash_next_flops,
         "Qwen3VLMoeConfig": qwen3_flops,  # Qwen3 VL 235B text backbone
         "Qwen3VLMoeTextConfig": qwen3_flops,
         "Qwen3VLConfig": qwen3_flops,
@@ -2331,10 +2462,10 @@ def get_flops_formula_for_hf_config(config: Any) -> Callable | None:
         # Nemotron
         "NemotronConfig": nemotron_flops,
         "NemotronHConfig": nemotronh_flops,
-        # General transformer fallback
-        "OPTConfig": transformer_flops,
-        "BloomConfig": transformer_flops,
-        "FalconConfig": transformer_flops,
+        # Dense decoders whose MLP width (and Falcon K/V layout) need their own fields
+        "OPTConfig": opt_flops,
+        "BloomConfig": bloom_flops,
+        "FalconConfig": falcon_flops,
     }
 
     if config_class_name == "MiniMaxM3VLTextConfig":

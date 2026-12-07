@@ -34,6 +34,7 @@ from nemo_automodel.components.models.deepseek_v41.config import (
 )
 from nemo_automodel.components.models.deepseek_v41.model import DeepseekV41ForCausalLM
 from nemo_automodel.components.models.deepseek_v41.processing import (
+    _LABEL_CHAT_TEMPLATE,
     IMAGE,
     IMAGE_END,
     IMAGE_NEW_LINE,
@@ -288,6 +289,21 @@ def test_processor_save_reload_preserves_image_settings_and_outputs(tmp_path: Pa
     actual = restored(IMAGE_PLACEHOLDER, image, return_tensors="pt")
     for key in expected:
         torch.testing.assert_close(actual[key], expected[key], rtol=0, atol=0)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "chat_template",
+    ["{% for message in messages %}{{ message['content'] }}{% endfor %}", None],
+    ids=["own-template", "no-template"],
+)
+def test_processor_save_keeps_tokenizer_chat_template(tmp_path: Path, chat_template: str | None) -> None:
+    tokenizer = _tokenizer()
+    tokenizer.chat_template = chat_template
+    DeepseekV41Processor(tokenizer, _config()).save_pretrained(tmp_path)
+    # A tokenizer without a template gets the processor's chat-mode label template.
+    expected = _LABEL_CHAT_TEMPLATE if chat_template is None else chat_template
+    assert PreTrainedTokenizerFast.from_pretrained(tmp_path, local_files_only=True).chat_template == expected
 
 
 def test_full_model_text_and_image_forward_backward_reaches_vision_and_delimiters() -> None:

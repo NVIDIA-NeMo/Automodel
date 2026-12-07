@@ -119,6 +119,18 @@ class Qwen3_8_FlashNextTextConfig(PretrainedConfig):
             rope_scaling = dict(rope_scaling)
         if rope_parameters is None:
             rope_parameters = dict(rope_scaling)
+        # The rotary always interleaves the three position axes and reads mrope_section.
+        if rope_parameters.get("mrope_interleaved", True) is not True:
+            raise ValueError("Qwen3.8-Flash-Next supports only mrope_interleaved: true.")
+        if "mrope_section" in rope_parameters:
+            mrope_section = list(rope_parameters["mrope_section"])
+            # The rotary reads the factor from rope_parameters only.
+            rotary_pairs = int(head_dim * rope_parameters.get("partial_rotary_factor", 1.0)) // 2
+            if len(mrope_section) != 3 or sum(mrope_section) != rotary_pairs:
+                raise ValueError(
+                    f"Qwen3.8-Flash-Next mrope_section must have three entries summing to {rotary_pairs}, "
+                    f"got {mrope_section}."
+                )
 
         if layer_types is None:
             # Transformers' GatedDeltaNet reads layer_types directly during construction.
@@ -400,3 +412,18 @@ class Qwen3_8_FlashNextLegacyConfig(Qwen3_8_FlashNextConfig):
     def __init__(self, **kwargs: Any) -> None:
         """Pass through so transformers keeps the parent's sub-config conversion."""
         super().__init__(**kwargs)
+
+
+class Qwen4MoeConfig(Qwen3_8_FlashNextConfig):
+    """Config for Qwen4 MoE checkpoints such as Qwen4-35B-A3B.
+
+    They store ``model_type: qwen4_moe`` and architecture
+    ``Qwen4MoeForConditionalGeneration``. The architecture family and the
+    implementation are those of Qwen3.8-Flash-Next; only configured sizes differ.
+    """
+
+    model_type = "qwen4_moe"
+
+    # ``PreTrainedConfig.__init_subclass__`` generates a constructor for a subclass
+    # that defines none, and the generated one skips the parent's sub-config conversion.
+    __init__ = Qwen3_8_FlashNextConfig.__init__

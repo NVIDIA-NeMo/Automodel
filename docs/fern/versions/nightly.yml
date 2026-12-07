@@ -815,6 +815,13 @@ navigation:
           - page: "Overview"
             path: ../../model-coverage/decision/index.mdx
             slug: overview
+          - section: "BIGAI"
+            icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRpoBAABXRUJQVlA4TI4BAAAvE8AEEB4otW3bbqZ/2y9fB4tWQGhopQRdnj/u0VDiuJEkRRrPx4ljxq7smmO+15q2BJK20P1wbls7HsUu7aQy/0DGtm1PyTJT27Zt20Zr2zafCeicesgZFUqF0UPdjzjpMJoBigeqAw0W7awS3Jp9CmQMR9bYrnQjA9fAH8D6ve+eWxot+/MG8A+n5MkTkPTu7WXowFrrVZiRkgQbzTPUzH321cUKTwcjG3TyrAUsXGBPe1WoNfWCdlcgZXOt3Ex9d9yreCGyVxJD04OOVMoaWu22JRWcGDNZLVxCgU/3LJPEQ316qM38UVncizsg+tgsWQKXK8uBUFa5K76rR+AKYIVR7JDhXQMw4xyQXBbvIruVClVBxJV9s2OwNkUSklkUE8v6LpoATclNB1PrHhORU2fwKwEZFsyqhATJq5YDI7BjuHJkAf0/8O8LXAHsQSkk8uJhnlQJ1UIdSQIfAxQFom+EZ0chuZN0oZPMkm3YZ+vSOGuVMoj3vwKxnXZPO2fT3Bl6fdve15oO/W7bDQ=="/></svg>'
+            slug: bigai
+            path: ../../model-coverage/decision/bigai/index.mdx
+            contents:
+              - page: "GS1-0.8B"
+                path: ../../model-coverage/decision/bigai/gs1-0-8b.mdx
           - section: "Cloudflare"
             icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRlICAABXRUJQVlA4TEUCAAAvE8AEEC/kOJJtVZlz//+4x8DO8k8EQmDlru+eNBxHkuQoOXNo7MNK7MEEzYvgdWrGbWzbqrLPe98ypCEKojSaIfPU3f29A8W2tmXV+V0a1pzIBJiFS2J0VLfEDMiWSO7u3Pv9f7iR4L/7vKDaHpTLFMXNVqnjKB7rnjh8lPt0+Z1HFML8/Si+lP5R+g/MP1+9zqa8V4e6PJvdvueo9vS36Zyk8KGQYpMoa064VPFENbff4eBgVWokEoQEUuBf+sPXcdrIqeS9a6n73+X76rv8zavkSBiYgYGBoSElzP8kEJZcABQY8GdoMIZD61+kCBINEGaJdpxItwzvQuxBRCOREQIs/4OAkik8o7hYdlHI7mxUu6AETTT4QdPPBsoogMIxC3fQCCE5ysDArWeknyotcyp+1fmfIoQCBERIpjAGMB94WlKwpRmKCaKvpY/nVIvtMHeCvIOwrvj+QRE792erNAfH+1xsv7hc4A/fWu+00He5DtjcBq4BwrZtx5N3tu0tL7u+zGXbrjmvL/v54xk/4H4j+j8B9PvFuxz7yisjAPxzjHA0vxAj9hF7OqP+3dX4/tYU3X8AILZ93NfF109m6VYkgNHh3PREslMAeprWHgkvYBc346fxpW7hbe+i1REgJtLmRmNrR1s7AOGqTB0q8hNmdppb6utqa6qrKirLFcpgSb5zMrXcMFBqMhsNep1WLpGqNIW+lcQBkM5kkcnGL22ygnAkr3hsiPPB4dERzvnetcV+7nF7XfStuYdPR5+jb+nfBQA="/></svg>'
             slug: cloudflare
