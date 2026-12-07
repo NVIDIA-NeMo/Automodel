@@ -101,6 +101,8 @@ class ModuleMatcher:
                 on the first two layers.
         exclude_modules (list[str], optional): A list of module names to exclude from applying LoRA to.
             Defaults to an empty list.
+            A plain name without wildcards (e.g. "lm_head") matches the full module name or its trailing dotted
+                segments, the same rule as target_modules.
             Exclude modules can also contain wildcards (e.g. "*.lm_head"). For example, you can specify
                 exclude_modules=['*.lm_head'] to exclude the lm_head.
         match_all_linear (bool, optional): Whether to match all linear layers.
