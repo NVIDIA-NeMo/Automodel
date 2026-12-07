@@ -57,7 +57,7 @@ from nemo_automodel.components.distributed.model_parallelizer import (
     compile_parallelized_model,
     parallelize_model,
 )
-from nemo_automodel.components.quantization.te_linear import row_padded_te_linear_cls
+from nemo_automodel.components.models.common.utils import row_padded_te_linear_cls
 from nemo_automodel.shared.import_utils import safe_import_te
 from nemo_automodel.shared.utils import dtype_from_str
 
