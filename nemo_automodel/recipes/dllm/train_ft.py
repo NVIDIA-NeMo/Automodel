@@ -492,8 +492,9 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
 
         loss_buffer = []
 
-        # Count total tokens excluding tail padding
-        num_tokens_in_batch = torch.tensor(sum(batch["input_ids"].numel() for batch in batches), dtype=torch.long)
+        # Count every position of each row, padding included.
+        row_lengths = [row.numel() for batch in batches for row in batch["input_ids"]]
+        num_tokens_in_batch = torch.tensor(sum(row_lengths), dtype=torch.long)
         num_tokens_in_batch = self._dp_allreduce(num_tokens_in_batch).item()
 
         num_batches = len(batches)
@@ -588,7 +589,7 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
         ):
             precompute_float8_dynamic_scale_for_fsdp(self.model_parts[0])
 
-        tps, mfu = self._step_throughput(batches, num_tokens_in_batch)
+        tps, mfu = self._step_throughput(row_lengths, num_tokens_in_batch)
 
         total_loss = torch.sum(torch.stack(loss_buffer))
         total_loss = self._dp_allreduce(total_loss, include_cp=True).cpu().item()

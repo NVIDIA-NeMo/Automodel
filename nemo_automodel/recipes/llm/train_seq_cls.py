@@ -246,10 +246,8 @@ class TrainFinetuneRecipeForSequenceClassification(BaseRecipe):
         all_labels = []
 
         # Count input tokens for throughput calculation (excluding padding)
-        num_tokens_in_batch = torch.tensor(
-            sum(batch["attention_mask"].sum().item() for batch in batches),
-            dtype=torch.long,
-        )
+        row_lengths = [length for batch in batches for length in batch["attention_mask"].sum(dim=1).tolist()]
+        num_tokens_in_batch = torch.tensor(sum(row_lengths), dtype=torch.long)
         num_tokens_in_batch = self._dp_allreduce(num_tokens_in_batch).item()
 
         # Global number of labels over the whole accumulated batch and every DP
@@ -329,7 +327,7 @@ class TrainFinetuneRecipeForSequenceClassification(BaseRecipe):
                 scheduler.step(1)
 
         # Calculate throughput (tokens per second)
-        tps, mfu = self._step_throughput(batches, num_tokens_in_batch)
+        tps, mfu = self._step_throughput(row_lengths, num_tokens_in_batch)
 
         # Global summed loss over every micro-batch and DP rank, divided by the
         # same global label count as the gradient. Dividing by len(batches)

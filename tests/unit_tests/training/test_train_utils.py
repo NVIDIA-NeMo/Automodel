@@ -30,6 +30,7 @@ from nemo_automodel.components.training.utils import (
     get_expert_tp_replication_factor,
     move_to_device,
     scale_grads_and_clip_grad_norm,
+    unpadded_row_lengths,
 )
 
 # Over the default 5s budget on purpose: this module spawns worker processes; every child re-imports torch from scratch.
@@ -99,6 +100,19 @@ def test_random_shapes():
                 ref += (row[idx[-1] + 1 :] == -100).sum().item()
 
         assert count_tail_padding(batch) == ref
+
+
+def test_unpadded_row_lengths_trim_only_each_rows_tail():
+    labels = torch.tensor(
+        [
+            [-100, 1, 1, -100, -100],  # an inner -100 stays counted
+            [-100, -100, 2, 3, 4],
+            [5, 6, -100, -100, -100],
+            [-100, -100, -100, -100, -100],  # all padding
+        ]
+    )
+    assert unpadded_row_lengths(labels).tolist() == [3, 5, 2, 0]
+    assert unpadded_row_lengths(torch.tensor([[7, 0, 0]]), ignore_label=0).tolist() == [1]
 
 
 def test_clip_grad_norm_with_pp_and_tp():

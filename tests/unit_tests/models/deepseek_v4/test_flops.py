@@ -25,7 +25,7 @@ from nemo_automodel.components.models.deepseek_v4.flops import model_flops
 from nemo_automodel.components.utils.flops_utils import get_flops_formula_for_hf_config, transformer_flops
 
 
-def _config() -> DeepseekV4Config:
+def _config(*, vision_n_layers: int = 0) -> DeepseekV4Config:
     return DeepseekV4Config(
         hidden_size=8,
         num_hidden_layers=3,
@@ -47,6 +47,7 @@ def _config() -> DeepseekV4Config:
         index_topk=2,
         max_position_embeddings=9,
         num_nextn_predict_layers=0,
+        vision_n_layers=vision_n_layers,
     )
 
 
@@ -117,12 +118,17 @@ def test_invalid_batch_or_sequence_is_rejected(gbs: int, length: int) -> None:
         model_flops(_config(), gbs=gbs, seq_len=length)
 
 
-@pytest.mark.parametrize(
-    "config", [DeepseekV4Config(), DeepseekV4Config(num_nextn_predict_layers=0, vision_n_layers=1)]
-)
-def test_unsupported_mtp_and_vision_are_explicit(config: DeepseekV4Config) -> None:
-    with pytest.raises(ValueError, match="vision_n_layers=0 and num_nextn_predict_layers=0"):
-        model_flops(config, seq_len=9)
+def test_unsupported_mtp_is_explicit() -> None:
+    with pytest.raises(ValueError, match="num_nextn_predict_layers=0"):
+        model_flops(DeepseekV4Config(), seq_len=9)
+
+
+@pytest.mark.parametrize("length", [1, 9, 129])
+def test_vision_checkpoint_counts_its_decoder(length: int) -> None:
+    """The vision tower is not counted, so the decoder's matrix shapes and causal keys give the whole count."""
+    config = _config(vision_n_layers=2)
+    assert get_flops_formula_for_hf_config(config) is model_flops
+    assert model_flops(config, gbs=3, seq_len=length) == 3 * _oracle(length)
 
 
 @pytest.mark.parametrize(

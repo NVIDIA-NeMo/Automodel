@@ -97,12 +97,12 @@ from nemo_automodel.components.quantization.fp8 import build_fp8_config
 from nemo_automodel.components.training.model_output_utils import get_final_hidden_states
 from nemo_automodel.components.training.rng import ScopedRNG, StatefulRNG
 from nemo_automodel.components.training.utils import (
-    count_tail_padding,
     get_expert_tp_replication_factor,
     prepare_after_first_microbatch,
     prepare_for_final_backward,
     prepare_for_grad_accumulation,
     scale_grads_and_clip_grad_norm,
+    unpadded_row_lengths,
 )
 from nemo_automodel.components.utils.compile_utils import build_compile_config
 from nemo_automodel.components.utils.model_utils import VLM_INPUT_KEYS, _supports_logits_to_keep, filter_forward_kwargs
@@ -664,6 +664,8 @@ class FinetuneRecipeForVLM(BaseRecipe):
 
         if self.pp_enabled:
             self._configure_pipeline_loss_fn()
+
+        self.mfu_calculator = self._setup_mfu(self.model_parts[0])
 
         # Optional setup-time prewarms (cuBLAS workspaces, Triton autotune
         # caches, NCCL communicators) while the allocator pool is still small,
@@ -1242,10 +1244,11 @@ class FinetuneRecipeForVLM(BaseRecipe):
         ignore_index = _get_loss_ignore_index(getattr(self, "loss_fn", None))
         # The counts are needed as Python integers. Reduce and read them in one
         # transfer so each additional count does not introduce another device sync.
+        row_lengths = [length for batch in batches for length in unpadded_row_lengths(batch["labels"]).tolist()]
         token_counts = torch.tensor(
             [
                 sum(_count_label_tokens(batch["labels"], ignore_index) for batch in batches),
-                sum(batch["labels"].numel() - count_tail_padding(batch["labels"]) for batch in batches),
+                sum(row_lengths),
                 sum(batch["labels"].shape[0] for batch in batches) if self.pack_size else 0,
             ],
             dtype=torch.long,
@@ -1318,10 +1321,7 @@ class FinetuneRecipeForVLM(BaseRecipe):
         # self.model.install_optimized_model_weights()
         # self.model.zero_grad_buffer()
 
-        t = time.perf_counter()
-        time_delta = t - self.timestamp
-        self.timestamp = t
-        tps = num_tokens_in_batch / time_delta
+        tps, mfu = self._step_throughput(row_lengths, num_tokens_in_batch)
         reporting_loss = torch.sum(torch.stack(loss_buffer))
         reporting_loss = self._dp_allreduce(reporting_loss, include_cp=True)
         if self.pp_enabled:
@@ -1360,6 +1360,7 @@ class FinetuneRecipeForVLM(BaseRecipe):
             # tps counts global tokens/sec. Include PP and TP ranks in the
             # per-GPU divisor, as in the LLM training recipe.
             "tps_per_gpu": tps / max(self.dist_env.world_size, 1),
+            "mfu": mfu,
             "num_tokens_per_step": num_tokens_in_batch,
             "num_label_tokens": num_label_tokens,
         }
@@ -1510,7 +1511,7 @@ class FinetuneRecipeForVLM(BaseRecipe):
         self.metric_logger_train.log(log_data)
         pack_fill = log_data.metrics.get("pack_fill")
         logging.info(
-            "step {} | epoch {} | loss {:.4f}{} | grad_norm {:.4f} | lr {:.2e} | mem {:.2f} GiB | tps {:.2f}({:.2f}/gpu) | num_label_tokens {}".format(
+            "step {} | epoch {} | loss {:.4f}{} | grad_norm {:.4f} | lr {:.2e} | mem {:.2f} GiB | tps {:.2f}({:.2f}/gpu) | num_label_tokens {} | mfu {}".format(
                 log_data.step,
                 log_data.epoch,
                 log_data.metrics["loss"],
@@ -1521,6 +1522,7 @@ class FinetuneRecipeForVLM(BaseRecipe):
                 log_data.metrics["tps"],
                 log_data.metrics["tps_per_gpu"],
                 log_data.metrics["num_label_tokens"],
+                log_data.metrics["mfu"],
             )
         )
         torch.cuda.reset_peak_memory_stats()
