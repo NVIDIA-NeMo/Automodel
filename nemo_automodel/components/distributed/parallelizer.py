@@ -954,6 +954,13 @@ def translate_to_torch_parallel_style(style: str):
         return ColwiseParallel(output_layouts=Replicate())
     elif style == "rowwise_rep":
         return RowwiseParallel(input_layouts=Replicate())
+    elif style == "embedding_rowwise":
+        # HF's vocab-sharded nn.Embedding (replicated token ids, replicated output),
+        # which is what "rowwise_rep" above already gives an embedding.
+        return RowwiseParallel(input_layouts=Replicate())
+    elif style == "embedding_colwise":
+        # HF's hidden-dim-sharded nn.Embedding with the output gathered.
+        return ColwiseParallel(output_layouts=Replicate())
     elif style == "sequence_parallel":
         return SequenceParallel()
     elif style == "replicated_with_grad_allreduce":

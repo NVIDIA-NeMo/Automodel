@@ -24,7 +24,7 @@ import torch.multiprocessing as mp
 import torch.nn as nn
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor, Replicate, Shard
-from torch.distributed.tensor.parallel import ColwiseParallel, loss_parallel, parallelize_module
+from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel, loss_parallel, parallelize_module
 from torch.nn import functional as F
 from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5Config, Qwen3_5TextConfig
 
@@ -96,6 +96,34 @@ class TestGetHfTpShardPlanReplicatedStyles:
         plan["model.q_norm"]._apply(model.model.q_norm, device_mesh=object())
 
         assert model.model.q_norm._nemo_tp_replica_grad_reduction == "sum"
+
+    def test_embedding_rowwise_style_is_translated(self):
+        # transformers adds "embed_tokens": "embedding_rowwise" to base plans; it must
+        # translate instead of raising, which used to drop the whole HF plan and fall
+        # back to the default base plan.
+        model = self._build_model_with_inner_plan(
+            {
+                "embed_tokens": "embedding_rowwise",
+                "layers.*.self_attn.q_proj": "colwise",
+            }
+        )
+
+        plan = parallelizer.get_hf_tp_shard_plan(model)
+
+        embedding_style = plan["model.embed_tokens"]
+        assert isinstance(embedding_style, RowwiseParallel)
+        assert embedding_style.input_layouts == (Replicate(),)
+        assert embedding_style.output_layouts == (Replicate(),)
+        assert isinstance(plan["model.layers.*.self_attn.q_proj"], ColwiseParallel)
+
+    def test_embedding_colwise_style_is_translated(self):
+        model = self._build_model_with_inner_plan({"layers.*.ngram_embedding": "embedding_colwise"})
+
+        embedding_style = parallelizer.get_hf_tp_shard_plan(model)["model.layers.*.ngram_embedding"]
+
+        assert isinstance(embedding_style, ColwiseParallel)
+        assert embedding_style.input_layouts == (Replicate(),)
+        assert embedding_style.output_layouts == (Replicate(),)
 
 
 class TestParallelizeQwen35VlmRegistered:
