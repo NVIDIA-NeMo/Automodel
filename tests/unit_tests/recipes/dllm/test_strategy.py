@@ -623,10 +623,14 @@ class TestUnoStrategy:
 
         with torch.no_grad():
             adapted = model(noisy).logits
-            hidden = model.embed(clean)
-            base = model.head(torch.nn.functional.linear(hidden, model.q_proj.weight, model.q_proj.bias))
-        torch.testing.assert_close(seen["logits"][:, :seq_len], adapted)
-        torch.testing.assert_close(seen["logits"][:, seq_len:], base)
+            hidden_clean = model.embed(clean)
+            base_clean = model.head(torch.nn.functional.linear(hidden_clean, model.q_proj.weight, model.q_proj.bias))
+            hidden_noisy = model.embed(noisy)
+            base_noisy = model.head(torch.nn.functional.linear(hidden_noisy, model.q_proj.weight, model.q_proj.bias))
+        # Prompt tokens in x_t run with LoRA gated OFF (base projection); response tokens run with LoRA ON.
+        torch.testing.assert_close(seen["logits"][:, : seq_len // 2], base_noisy[:, : seq_len // 2])
+        torch.testing.assert_close(seen["logits"][:, seq_len // 2 : seq_len], adapted[:, seq_len // 2 :])
+        torch.testing.assert_close(seen["logits"][:, seq_len:], base_clean)
         assert model.q_proj._lora_token_gate is None
         assert len(loss_buffer) == 1 and torch.isfinite(loss_buffer[0])
         trained = {name for name, p in model.named_parameters() if p.grad is not None}
@@ -748,6 +752,107 @@ class TestUnoStrategy:
         recipe.mask_token_id = None
         strategy.setup_extra(recipe)
         assert recipe.mask_token_id == 0
+
+    def test_pre_step_uses_tokenizer_vocab_size_when_available(self, strategy):
+        """When tokenizer.vocab_size is present, uniform noise draws from [0, vocab_size) without host sync."""
+        strategy.create_loss_fn({"block_length": 2})
+        generator = torch.Generator().manual_seed(0)
+
+        def apply_corruption(input_ids, loss_mask, microbatch_idx=0):
+            return strategy.apply_corruption(
+                input_ids, loss_mask, 0, eps=1e-3, block_size=None, half_life_ratio=None, generator=generator
+            )
+
+        input_ids = torch.zeros(1, 64, dtype=torch.long)  # microbatch max is 0
+        loss_mask = torch.ones(1, 64, dtype=torch.long)
+        batch = {"input_ids": input_ids, "loss_mask": loss_mask}
+        recipe = types.SimpleNamespace(
+            tokenizer=types.SimpleNamespace(vocab_size=500),
+            _apply_corruption=apply_corruption,
+        )
+        strategy.pre_step(recipe, [batch])
+        assert int(batch["_noisy_input_ids"].max().item()) > 10
+        assert int(batch["_noisy_input_ids"].max().item()) < 500
+
+    def test_staged_and_balanced_block_schedules(self, strategy):
+        """Uno-Plus staged and balanced schedules choose block sizes deterministically per optimizer step."""
+        strategy.create_loss_fn({"block_curriculum": {"schedule": "staged", "choices": [2, 4, 8, 16]}})
+        seen_staged = []
+        for step in range(8):
+            recipe = types.SimpleNamespace(step_scheduler=types.SimpleNamespace(step=step, max_steps=8))
+            strategy.pre_step(recipe, [])
+            seen_staged.append(strategy.block_size)
+        assert seen_staged == [2, 2, 4, 4, 8, 8, 16, 16]
+
+        balanced = UnoStrategy()
+        balanced.create_loss_fn({"block_curriculum": {"schedule": "balanced", "choices": "2,4,8", "choice_seed": 123}})
+        cycle_0, cycle_1 = [], []
+        for step in range(6):
+            recipe = types.SimpleNamespace(step_scheduler=types.SimpleNamespace(step=step, max_steps=12))
+            balanced.pre_step(recipe, [])
+            (cycle_0 if step < 3 else cycle_1).append(balanced.block_size)
+        assert sorted(cycle_0) == [2, 4, 8]
+        assert sorted(cycle_1) == [2, 4, 8]
+
+    def test_stage_wise_optimizer_reset_clears_state_and_is_idempotent(self, strategy):
+        """Crossing a staged boundary rebuilds optimizer/scheduler once and tracks last_reset_step."""
+        from nemo_automodel.components.optim.optimizer import AdamWConfig, LRSchedulerConfig
+
+        strategy.create_loss_fn(
+            {
+                "block_curriculum": {
+                    "schedule": "staged",
+                    "choices": [2, 4],
+                    "reset_optimizer_each_stage": True,
+                }
+            }
+        )
+        param_model = torch.nn.Linear(4, 4)
+        param_model.config = types.SimpleNamespace(_attn_implementation="sdpa", vocab_size=32)
+        opt_cfg = AdamWConfig(lr=1e-3, weight_decay=0.0)
+        lr_cfg = LRSchedulerConfig(lr_decay_style="constant", init_lr=0.0, lr_warmup_steps=2)
+        step_sched = types.SimpleNamespace(step=0, max_steps=6, epoch_len=None, num_epochs=None)
+        init_opt = opt_cfg.build(param_model)
+        init_lr = lr_cfg.build(init_opt, step_sched)
+        recipe = types.SimpleNamespace(
+            cfg=types.SimpleNamespace(optimizer=opt_cfg, lr_scheduler=lr_cfg, get=lambda *a, **k: None),
+            step_scheduler=step_sched,
+            distributed_config=types.SimpleNamespace(cp_size=1, tp_size=1),
+            peft_config=types.SimpleNamespace(use_dora=False),
+            model_parts=[param_model],
+            device_mesh=None,
+            mask_token_id=None,
+            optimizer=init_opt,
+            lr_scheduler=init_lr,
+        )
+        strategy.setup_extra(recipe)
+        # Simulate non-empty Adam state on step 0..2.
+        recipe.optimizer[0].state[param_model.weight] = {"step": torch.tensor(3.0)}
+
+        # Step 2 is still in phase 0 -> no reset.
+        step_sched.step = 2
+        strategy.on_step_begin(recipe)
+        assert recipe.optimizer is init_opt
+
+        # Step 3 starts phase 1 -> optimizer rebuilt with empty state and LR reset to init_lr.
+        step_sched.step = 3
+        strategy.on_step_begin(recipe)
+        assert recipe.optimizer is not init_opt
+        assert len(recipe.optimizer[0].state) == 0
+        assert recipe.optimizer[0].param_groups[0]["lr"] == 0.0
+        assert recipe.uno_aux_state.last_reset_step == 3
+
+        # Re-entering step 3 (e.g. after resume) must not reset a second time.
+        post_reset_opt = recipe.optimizer
+        strategy.on_step_begin(recipe)
+        assert recipe.optimizer is post_reset_opt
+
+    def test_setup_extra_token_budget_without_dataset_seq_length(self, strategy):
+        """Missing dataset.seq_length must not crash setup_extra for token-budget curricula."""
+        strategy.create_loss_fn({"block_curriculum": self.UNO_QWEN3_8B_CURRICULUM})
+        recipe = self._curriculum_recipe(128, 4096, 28125)
+        recipe.cfg = ConfigNode({"step_scheduler": {"global_batch_size": 128}, "dataset": {}})
+        strategy.setup_extra(recipe)
 
 
 # ---------------------------------------------------------------------------

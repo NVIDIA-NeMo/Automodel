@@ -157,3 +157,151 @@ def test_uno_curriculum_switches_block_size_across_steps():
         _train_step(strategy, loss_fn, model, step=step, seed=step)
         seen.append(strategy.block_size)
     assert seen == [2, 2, 2, 4, 4, 4]
+
+
+def test_uno_plus_end_to_end_rectifier_confidence_skip_layers_and_export(tmp_path):
+    """End-to-end Uno-Plus CPU smoke: skip-layer LoRA, gated rectifier, confidence head, metrics, and SGLang export."""
+    import json
+
+    from safetensors.torch import load_file
+
+    from nemo_automodel.components.optim.optimizer import AdamWConfig, LRSchedulerConfig
+    from nemo_automodel.recipes.dllm.uno_config import UnoHeadsAddon
+
+    config = Qwen3Config(
+        vocab_size=VOCAB,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        max_position_embeddings=2 * SEQ_LEN,
+        attn_implementation="sdpa",
+    )
+    torch.manual_seed(0)
+    model = Qwen3ForCausalLM(config)
+    peft_cfg = PeftConfig(target_modules=["*_proj"], skip_layers="1", dim=4, alpha=64, use_triton=False)
+    apply_lora_to_linear_modules(model, peft_cfg)
+
+    # Layer 1 must be skipped; layer 0 must have LoRA adapters.
+    lora_names = [name for name, _ in model.named_parameters() if "lora_" in name]
+    assert lora_names
+    assert all("layers.0." in name for name in lora_names)
+    assert not any("layers.1." in name for name in lora_names)
+
+    uno_plus_cfg = {
+        "mode": "uno",
+        "block_length": 4,
+        "draft_window": 8,
+        "loss_chunk_size": 8,
+        "rectifier": {"head_type": "gated", "rank": 8, "seed": 42},
+        "confidence": {"enabled": True, "alpha": 0.2, "with_rectifier": True, "detach_features": True, "seed": 42},
+    }
+    strategy = get_dllm_strategy("uno")
+    loss_fn = strategy.create_loss_fn(uno_plus_cfg)
+
+    registered_addons = []
+
+    class _MockCheckpointer:
+        def add_addon(self, addon):
+            registered_addons.append(addon)
+
+    opt_cfg = AdamWConfig(lr=1e-2, weight_decay=0.0)
+    lr_cfg = LRSchedulerConfig(lr_decay_style="constant", init_lr=1e-2, lr_warmup_steps=0)
+    step_sched = types.SimpleNamespace(step=0, max_steps=10, epoch_len=None, num_epochs=None)
+
+    def apply_corruption(input_ids, loss_mask, microbatch_idx=0):
+        return strategy.apply_corruption(
+            input_ids,
+            loss_mask,
+            0,
+            eps=1e-3,
+            block_size=None,
+            half_life_ratio=None,
+            generator=torch.Generator().manual_seed(0),
+        )
+
+    recipe = types.SimpleNamespace(
+        dist_env=types.SimpleNamespace(device=torch.device("cpu")),
+        model_parts=[model],
+        distributed_config=types.SimpleNamespace(defer_fsdp_grad_sync=True, autocast_dtype=None, cp_size=1, tp_size=1),
+        peft_config=peft_cfg,
+        tokenizer=types.SimpleNamespace(vocab_size=VOCAB),
+        cfg=types.SimpleNamespace(optimizer=opt_cfg, lr_scheduler=lr_cfg, get=lambda *a, **k: None),
+        te_quantization=None,
+        device_mesh=None,
+        mask_token_id=None,
+        dllm_loss_fn=loss_fn,
+        _dllm_loss_buffer=[],
+        _get_dp_group_size=lambda include_cp=True: 1.0,
+        _dp_allreduce=lambda tensor, include_cp=True: tensor,
+        step_scheduler=step_sched,
+        _apply_corruption=apply_corruption,
+        checkpointer=_MockCheckpointer(),
+    )
+    strategy.setup_extra(recipe)
+    assert len(registered_addons) == 1 and isinstance(registered_addons[0], UnoHeadsAddon)
+    assert len(strategy.extra_model_parts()) == 1
+
+    base_weights = {name: p.detach().clone() for name, p in model.named_parameters() if "lora_" not in name}
+    lora_opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-2)
+
+    losses = []
+    for step in range(8):
+        step_sched.step = step
+        lora_opt.zero_grad()
+        batch = _batch()
+        num_noise, _ = strategy.pre_step(recipe, [batch])
+        loss_buffer = []
+        strategy.forward_backward(
+            recipe, 0, batch, loss_buffer=loss_buffer, num_diffusion_tokens=num_noise, num_batches=1
+        )
+        losses.append(loss_buffer[0].item())
+        lora_opt.step()
+        strategy.step_extra_optimizers()
+        step_metrics = strategy.collect_step_metrics(recipe)
+        assert "uno_accept_proxy_mean" in step_metrics
+        assert "uno_tau" in step_metrics and step_metrics["uno_tau"] >= 1.0
+        assert "uno_confidence_loss" in step_metrics
+        assert step_metrics["uno_block_size"] == 4.0
+
+    assert losses[-1] < losses[0], f"Uno-Plus loss did not decrease: {losses[0]:.4f} -> {losses[-1]:.4f}"
+    assert all(torch.equal(p, base_weights[name]) for name, p in model.named_parameters() if "lora_" not in name)
+
+    # Verify SGLang-compatible artifact export via UnoHeadsAddon.
+    export_dir = tmp_path / "model"
+    registered_addons[0].pre_save(
+        model_state=None,
+        model_path=str(export_dir),
+        consolidated_path=None,
+        hf_metadata_dir=None,
+        tokenizer=None,
+        peft_config=peft_cfg,
+        exported_tensor_names=(),
+        fqn_to_file_index_mapping=None,
+        fqn_to_dtype_mapping=None,
+        original_model_path=None,
+        v4_compatible=False,
+        legacy_paramwrapper_layout=False,
+        process_group=None,
+    )
+    rect_cfg = json.loads((export_dir / "rectifier_config.json").read_text())
+    assert rect_cfg == {"type": "gated", "rank": 8, "vocab_size": VOCAB, "hidden_size": 32}
+    rect_weights = load_file(str(export_dir / "rectifier_model.safetensors"))
+    assert set(rect_weights.keys()) == {"markov_w1.weight", "markov_w2.weight", "gate_proj.weight", "gate_proj.bias"}
+
+    conf_cfg = json.loads((export_dir / "confidence_config.json").read_text())
+    assert conf_cfg["input_dim"] == 40 and conf_cfg["with_rectifier"] is True
+    conf_weights = load_file(str(export_dir / "confidence_model.safetensors"))
+    assert set(conf_weights.keys()) == {"proj.weight", "proj.bias"}
+
+    # Verify UnoAuxTrainingState round-trip preserves exact weights and reset marker.
+    saved_state = recipe.uno_aux_state.state_dict()
+    with torch.no_grad():
+        for p in strategy.extra_model_parts()[0].parameters():
+            p.zero_()
+    recipe.uno_aux_state.load_state_dict(saved_state)
+    restored = recipe.uno_aux_state.state_dict()
+    for k, v in saved_state["aux_heads"].items():
+        assert torch.equal(restored["aux_heads"][k], v)

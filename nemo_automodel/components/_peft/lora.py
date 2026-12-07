@@ -749,7 +749,11 @@ def apply_lora_to_linear_modules(
     )
 
     matcher = ModuleMatcher(
-        peft_config.target_modules, peft_config.exclude_modules, peft_config.match_all_linear, is_causal_lm
+        peft_config.target_modules,
+        peft_config.exclude_modules,
+        peft_config.match_all_linear,
+        is_causal_lm,
+        skip_layers=peft_config.skip_layers,
     )
     num_modules_matched = 0
     for name, module in list(model.named_modules()):

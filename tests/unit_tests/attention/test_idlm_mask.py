@@ -22,12 +22,13 @@ import torch
 from nemo_automodel.components.attention.idlm_mask import create_idlm_block_mask, create_idlm_sdpa_mask
 
 
-def _reference_idlm_mask(seq_len, block_size, valid_mask):
+def _reference_idlm_mask(seq_len, block_size, valid_mask, *, draft_window: int = 0):
     """Element-level reference for block_diff_mask over the [x_t | x_0] concat.
 
     Mirrors the official ``block_diff_mask`` (paper Appendix E):
     - ``x_t`` token attends itself's block causally (M_BD) and clean ``x_0``
-      tokens in strictly earlier blocks (M_OBC).
+      tokens in strictly earlier blocks (M_OBC), optionally trimmed to
+      ``q_pos - kv_pos <= draft_window`` when ``draft_window > 0``.
     - ``x_0`` token is strict token-causal (M_BC).
     Padded keys (in either copy) are never attended.
     """
@@ -43,15 +44,24 @@ def _reference_idlm_mask(seq_len, block_size, valid_mask):
                 bkv = (k - seq_len) // block_size if x0_kv else k // block_size
                 m_bd = (bq == bkv) and (not x0_q) and (not x0_kv) and (q >= k)
                 m_obc = (bq > bkv) and x0_kv and (not x0_q)
+                if draft_window > 0:
+                    m_obc = m_obc and ((q - (k - seq_len)) <= draft_window)
                 m_bc = (q >= k) and x0_q and x0_kv
                 key_ok = bool(valid_mask[b, k % seq_len])
                 mask[b, 0, q, k] = (m_bd or m_obc or m_bc) and key_ok
     return mask
 
 
-def _check_matches(seq_len, block_size, valid_mask):
-    sdpa = create_idlm_sdpa_mask(seq_len, block_size, valid_mask, device=torch.device("cpu"), dtype=torch.float32)
-    ref = _reference_idlm_mask(seq_len, block_size, valid_mask)
+def _check_matches(seq_len, block_size, valid_mask, *, draft_window: int = 0):
+    sdpa = create_idlm_sdpa_mask(
+        seq_len,
+        block_size,
+        valid_mask,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        draft_window=draft_window,
+    )
+    ref = _reference_idlm_mask(seq_len, block_size, valid_mask, draft_window=draft_window)
     assert sdpa.shape == (valid_mask.shape[0], 1, 2 * seq_len, 2 * seq_len)
     assert torch.equal(sdpa == 0.0, ref)
     assert torch.equal(torch.isinf(sdpa) & (sdpa < 0), ~ref)
@@ -82,6 +92,45 @@ def test_block_mask_uncompiled_cpu_smoke():
     assert block_mask.shape == (1, 1, 8, 8)
 
 
+@pytest.mark.parametrize(("seq_len", "block_size", "draft_window"), [(8, 2, 2), (8, 2, 4), (10, 3, 3)])
+def test_sdpa_mask_draft_window_trims_only_m_obc(seq_len, block_size, draft_window):
+    valid_mask = torch.ones(2, seq_len, dtype=torch.long)
+    valid_mask[1, -1] = 0
+    _check_matches(seq_len, block_size, valid_mask, draft_window=draft_window)
+
+    # Clean x_0 half (M_BC) stays full causal even when draft_window is smaller than seq_len.
+    sdpa_trimmed = create_idlm_sdpa_mask(
+        seq_len,
+        block_size,
+        valid_mask,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        draft_window=draft_window,
+    )
+    sdpa_full = create_idlm_sdpa_mask(
+        seq_len,
+        block_size,
+        valid_mask,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        draft_window=0,
+    )
+    assert torch.equal(sdpa_trimmed[:, :, seq_len:, seq_len:], sdpa_full[:, :, seq_len:, seq_len:])
+    assert torch.equal(sdpa_trimmed[:, :, :seq_len, :seq_len], sdpa_full[:, :, :seq_len, :seq_len])
+    # At least one distant clean-prefix position in M_OBC is trimmed.
+    assert not torch.equal(sdpa_trimmed[:, :, :seq_len, seq_len:], sdpa_full[:, :, :seq_len, seq_len:])
+
+
+def test_block_mask_draft_window_cpu_smoke_and_validation():
+    valid_mask = torch.ones(1, 8, dtype=torch.long)
+    block_mask = create_idlm_block_mask(8, 2, valid_mask, device=torch.device("cpu"), use_compile=False, draft_window=3)
+    assert block_mask.shape == (1, 1, 16, 16)
+    with pytest.raises(ValueError, match="draft_window"):
+        create_idlm_sdpa_mask(8, 2, valid_mask, device=torch.device("cpu"), dtype=torch.float32, draft_window=-1)
+    with pytest.raises(ValueError, match="draft_window"):
+        create_idlm_block_mask(8, 2, valid_mask, device=torch.device("cpu"), use_compile=False, draft_window=-1)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="FlexAttention requires CUDA")
 @pytest.mark.parametrize("block_size", [1, 2])
 def test_flex_block_mask_matches_sdpa_outputs(block_size):
@@ -104,4 +153,6 @@ def test_flex_block_mask_matches_sdpa_outputs(block_size):
     # their outputs agree only up to kernel fp precision (~1e-3), not bit-exactly.
     # The mask *patterns* are identical (see the equality checks above); a real mask
     # bug would show O(0.1-1) diffs, so this tolerance still catches those.
-    assert torch.allclose(out_sdpa, out_flex, atol=2e-3, rtol=1e-2), f"max diff {(out_sdpa - out_flex).abs().max().item():.3e}"
+    assert torch.allclose(out_sdpa, out_flex, atol=2e-3, rtol=1e-2), (
+        f"max diff {(out_sdpa - out_flex).abs().max().item():.3e}"
+    )
