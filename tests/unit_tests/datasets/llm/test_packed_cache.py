@@ -284,7 +284,7 @@ def test_changed_typed_file_target_invalidates_cache(tmp_path: Path, monkeypatch
 
 
 @pytest.mark.parametrize("config_type", [NeatPackingConfig, ThdPackingConfig])
-@pytest.mark.parametrize("changed_setting", ["vocabulary", "chat_template"])
+@pytest.mark.parametrize("changed_setting", ["vocabulary", "chat_template", "dataset_template_file"])
 def test_tokenizer_setting_outside_the_sampled_rows_misses(
     tmp_path: Path, config_type: type[NeatPackingConfig | ThdPackingConfig], changed_setting: str
 ) -> None:
@@ -309,24 +309,32 @@ def test_tokenizer_setting_outside_the_sampled_rows_misses(
         "{% else %}{{ message.content }} {% endif %}{% endfor %}"
     )
     cache_dir = tmp_path / "caches"
+    template_path = tmp_path / "chat_template.jinja"
 
     def build(*, changed: bool, cached: bool) -> list[dict]:
         vocab = {"[UNK]": 0, "[PAD]": 1, "[EOS]": 2, "question": 3, "ordinary": 4, "rare": 5, "replacement": 6}
         chat_template = template
         if changed and changed_setting == "vocabulary":
             vocab["rare"], vocab["replacement"] = vocab["replacement"], vocab["rare"]
-        if changed and changed_setting == "chat_template":
+        if changed and changed_setting != "vocabulary":
             chat_template = template.replace(
                 "{% generation %}{{ message.content }}",
                 "{% generation %}{{ 'replacement' if message.content == 'rare' else message.content }}",
             )
         raw = Tokenizer(models.WordLevel(vocab, unk_token="[UNK]"))
         raw.pre_tokenizer = pre_tokenizers.Whitespace()
+        dataset_template = None
+        if changed_setting == "dataset_template_file":
+            template_path.write_text(chat_template)
+            dataset_template = str(template_path)
+            chat_template = template
         tokenizer = PreTrainedTokenizerFast(
             tokenizer_object=raw, unk_token="[UNK]", pad_token="[PAD]", eos_token="[EOS]", chat_template=chat_template
         )
         config = DataloaderConfig(
-            dataset_config=ChatDatasetConfig(path_or_dataset_id=str(data_path), split="train"),
+            dataset_config=ChatDatasetConfig(
+                path_or_dataset_id=str(data_path), split="train", chat_template=dataset_template
+            ),
             packing=config_type(packed_sequence_size=16, cache_dir=str(cache_dir) if cached else None),
             shuffle=False,
         )

@@ -855,17 +855,13 @@ class DataloaderConfig:
             return self.dataset_config.build(tokenizer=tokenizer)
         return self.dataset_config.build()
 
-    def _packing_for_build(
-        self, local_gpus: int, tokenizer: "PreTrainedTokenizerBase | ProcessorMixin | None"
-    ) -> PackingConfig | None:
+    def _packing_for_build(self, local_gpus: int) -> PackingConfig | None:
         """Return the packing this loader runs, with its runtime defaults resolved; ``None`` packs nothing.
 
-        An unset ``num_proc`` becomes two processes per local GPU. A ``cache_dir`` becomes the subdirectory for this
-        dataset configuration's type and settings and the runtime text tokenizer's identity.
+        An unset ``num_proc`` becomes two processes per local GPU.
 
         Args:
             local_gpus: GPUs on this node.
-            tokenizer: Runtime tokenizer or processor supplied to the dataset.
 
         Returns:
             The resolved packing config, or ``None`` without packing or for prepacked data.
@@ -885,14 +881,15 @@ class DataloaderConfig:
                 logger.info(
                     "packed_sequence.num_proc unset: tokenizing with %d processes, 2 per local GPU", packing.num_proc
                 )
-        cache_dir = packing._effective_cache_dir
-        if cache_dir is not None:
-            from nemo_automodel.components.datasets.llm.packed_cache import dataset_cache_dir, tokenizer_cache_key
-
-            config_type = type(self.dataset_config)
-            dataset_settings = f"{config_type.__module__}.{config_type.__qualname__}:{self.dataset_config!r}:{tokenizer_cache_key(tokenizer)}"
-            packing = replace(packing, cache_dir=dataset_cache_dir(cache_dir, dataset_settings))
         return packing
+
+    def _packing_cache_dir(self, cache_dir: str, tokenizer: "PreTrainedTokenizerBase | ProcessorMixin | None") -> str:
+        """Name the cache subdirectory for the dataset configuration and effective tokenizer settings."""
+        from nemo_automodel.components.datasets.llm.packed_cache import dataset_cache_dir, tokenizer_cache_key
+
+        config_type = type(self.dataset_config)
+        dataset_settings = f"{config_type.__module__}.{config_type.__qualname__}:{self.dataset_config!r}"
+        return dataset_cache_dir(cache_dir, f"{dataset_settings}:{tokenizer_cache_key(tokenizer)}")
 
     def build(
         self,
@@ -981,7 +978,7 @@ class DataloaderConfig:
                         ignore_index=ignore_index,
                     )
                 )
-            packing = self._packing_for_build(local_gpus, tokenizer)
+            packing = self._packing_for_build(local_gpus)
 
             def pack(dataset: object) -> tuple[object, CollateFn | None]:
                 """Pack ``dataset``; without packing, return it with no collator override."""
@@ -998,10 +995,13 @@ class DataloaderConfig:
                 )
 
             build_scope = dataset_build_context or nullcontext()
-            if packing is not None and packing._effective_cache_dir is not None:
+            if packing is not None and (cache_dir := packing._effective_cache_dir) is not None:
                 # The first rank packs and publishes while the others wait, then they load its entry.
                 with build_scope:
-                    dataset, collate_override = pack(self._build_dataset(tokenizer=tokenizer))
+                    dataset = self._build_dataset(tokenizer=tokenizer)
+                    # Dataset construction may apply a chat-template override to the tokenizer.
+                    packing = replace(packing, cache_dir=self._packing_cache_dir(cache_dir, tokenizer))
+                    dataset, collate_override = pack(dataset)
             else:
                 # Every rank packs for itself, so only dataset construction is ordered.
                 with build_scope:
