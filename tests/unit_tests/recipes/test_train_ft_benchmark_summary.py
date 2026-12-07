@@ -92,7 +92,6 @@ def _recipe_with_summary(config: BenchmarkSummaryConfig, *, is_main: bool) -> Tr
         ]
     )
     recipe._maybe_collect_garbage = MagicMock()
-    recipe._collect_moe_load_balance = MagicMock()
     recipe.log_train_metrics = MagicMock()
     recipe.save_checkpoint = MagicMock()
     recipe.val_dataloaders = {}

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import json
 import os
 import threading
@@ -19,6 +20,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List
 
+import numpy as np
 import torch
 import torch.distributed as dist
 
@@ -29,12 +31,22 @@ DEFAULT_BUFFER_SIZE = 100
 
 @dataclass
 class MetricsSample:
-    """Single timestamped metrics record."""
+    """Single timestamped metrics record.
+
+    Attributes:
+        step: Optimizer step.
+        epoch: Epoch.
+        metrics: Metric values keyed by name; :meth:`to_dict` returns them.
+        timestamp: UTC time of creation, set on construction.
+        images: Images keyed by name, each a uint8 array of shape [height, width, 3] holding
+            RGB pixels. Not part of :meth:`to_dict`: only loggers that accept images log them.
+    """
 
     step: int
     epoch: int
     metrics: Dict[str, Any] = field(default_factory=dict)
     timestamp: str | None = None
+    images: dict[str, np.ndarray] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -117,6 +129,9 @@ class MetricLogger:
         self._fp = open(self.filepath, mode, encoding="utf-8")
 
     def log(self, record: MetricsSample) -> None:
+        # The file holds no images: buffer a copy without them so they are not kept alive.
+        record = copy.copy(record)
+        record.images = {}
         self.buffer.append(record)
         if len(self.buffer) < self.buffer_size:
             return

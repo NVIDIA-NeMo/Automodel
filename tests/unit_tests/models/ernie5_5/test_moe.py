@@ -14,6 +14,8 @@
 
 """Unit tests for the ERNIE 5.5 gate and latent MoE block."""
 
+from dataclasses import replace
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -26,6 +28,7 @@ from nemo_automodel.components.moe import experts as shared_experts
 from nemo_automodel.components.moe import layers as shared_layers
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.experts import GroupedExperts, GroupedExpertsDeepEP
+from nemo_automodel.components.moe.router_stats import RouterRecording
 
 # No test of this file uses CUDA.
 pytestmark = pytest.mark.cpu_only
@@ -82,6 +85,24 @@ def test_gate_rejects_unsupported_aux_loss() -> None:
     config.aux_loss_coeff = 0.1
     with pytest.raises(ValueError, match="Auxiliary loss"):
         Ernie5_5Gate(config)
+
+
+@pytest.mark.parametrize("field", ["seq_aux_loss_coeff", "global_aux_loss_coeff", "z_loss_coeff"])
+def test_gate_rejects_router_losses(field: str) -> None:
+    with pytest.raises(ValueError, match="router losses"):
+        Ernie5_5Gate(replace(_gate_config(), **{field: 0.1}))
+
+
+def test_gate_records_expert_loads_without_router_logits() -> None:
+    gate = Ernie5_5Gate(_gate_config())
+    assert gate.exposes_router_logits is False
+    gate.start_router_step(RouterRecording(loads=True, microbatch_loads=True))
+    token_mask = torch.tensor([True, True, False, True])
+    _, indices, _ = gate(torch.randn(4, 2), token_mask, None)
+    expected = torch.bincount(indices[token_mask].flatten(), minlength=gate.n_experts)
+    torch.testing.assert_close(gate.router_step_state.expert_load, expected)
+    torch.testing.assert_close(gate.router_step_state.microbatch_loads[0], expected)
+    assert gate.router_step_state.valid_tokens.item() == 3
 
 
 def test_gate_rejects_incompatible_score_contract() -> None:

@@ -22,6 +22,7 @@ from torch import nn
 from nemo_automodel.components.loggers.metric_logger import MetricsSample
 from nemo_automodel.components.loss.masked_ce import MaskedCrossEntropy
 from nemo_automodel.components.moe.megatron.moe_utils import MoEAuxLossAutoScaler
+from nemo_automodel.components.moe.router_metrics import MoEMetricsConfig
 from nemo_automodel.recipes.vlm import kd as vlm_kd
 
 
@@ -122,6 +123,9 @@ def test_vlm_kd_train_step_uses_distributed_step_helpers(monkeypatch, pp_enabled
     recipe.loss_fn = MaskedCrossEntropy(ignore_index=0)
     recipe.kd_ratio = 0.5
     recipe.kd_loss_fn = SimpleNamespace(temperature=1.0)
+    recipe.moe_router_metrics = MoEMetricsConfig().build(
+        recipe.model_parts, dp_cp_group=None, pp_group=None, output_dir=""
+    )
     recipe._ce_loss_buffer = []
     recipe._kd_loss_buffer = []
     recipe._dp_allreduce = lambda tensor, include_cp=False: tensor

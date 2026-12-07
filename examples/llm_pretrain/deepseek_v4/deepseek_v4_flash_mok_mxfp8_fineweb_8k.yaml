@@ -123,7 +123,6 @@ lr_scheduler:
 moe_metrics:
   enabled: true
   mode: brief
-  top_k_experts: 0
 
 wandb:
   enable: false

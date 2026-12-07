@@ -100,7 +100,6 @@ def test_training_loop_captures_after_first_complete_step_and_closes():
     recipe._run_train_optim_step = lambda batches, _norm: (
         events.append(("train-step", tuple(batches))) or SimpleNamespace(metrics={"loss": 1.0})
     )
-    recipe._collect_moe_load_balance = lambda: None
     recipe.log_train_metrics = lambda _metrics: None
     recipe._update_progress_bar = lambda _pbar, _metrics: None
     recipe._make_progress_bar = lambda: SimpleNamespace(close=lambda: events.append("progress-close"))

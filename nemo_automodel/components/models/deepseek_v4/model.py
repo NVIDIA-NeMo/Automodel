@@ -456,6 +456,7 @@ class DeepseekV4HashGate(nn.Module):
         x: torch.Tensor,
         token_mask: torch.Tensor | None = None,
         cp_mesh: "DeviceMesh | None" = None,  # noqa: F821 — MoE passes it but we do not need it
+        num_sequences: int = 1,
     ) -> tuple[torch.Tensor, torch.Tensor, None]:
         """Route local states by the pending hash table or FP32 scores.
 
@@ -463,6 +464,7 @@ class DeepseekV4HashGate(nn.Module):
             x: Tensor of shape [tokens, hidden].
             token_mask: Optional boolean tensor [tokens]; unused by this router.
             cp_mesh: Optional context-parallel mesh; unused by this router.
+            num_sequences: Number of sequences in ``x``; unused by this router.
 
         Returns:
             Weights in the input dtype and integer expert indices, each shaped
@@ -470,6 +472,7 @@ class DeepseekV4HashGate(nn.Module):
         """
         import torch.nn.functional as F
 
+        del num_sequences
         input_ids = self._pending_input_ids
         # Clear immediately so a stale cached tensor cannot leak to a later
         # forward that forgets to set it.

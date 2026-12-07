@@ -69,7 +69,7 @@ NeMo AutoModel logs the same metrics to Trackio as to Weights & Biases:
 
 - Training metrics at every remote-logging step (`step_scheduler.log_remote_every_steps`): loss, gradient norm, learning rate, memory, throughput, and recipe-specific metrics such as the dLLM losses or draft acceptance.
 - Validation metrics. Named validation sets are prefixed with `val_<name>/`.
-- MoE load-balance metrics when `moe_metrics` is configured.
+- MoE expert-load and router metrics when `moe_metrics` is enabled. See [Balance and Monitor Expert Routing](/recipes-e2e-examples/large-moe-fine-tuning#balance-and-monitor-expert-routing).
 - The full resolved recipe configuration as the run config.
 
 Trackio records the step and timestamp of each row itself, so the `step` and `timestamp` fields of a metrics sample are not logged as metrics. Tensor values are logged as Python floats and non-numeric values are skipped.

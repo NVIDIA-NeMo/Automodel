@@ -11,8 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import math
 import warnings
+from dataclasses import dataclass
 from functools import partial
+from typing import NamedTuple
 
 import torch
 import torch.nn as nn
@@ -38,6 +41,19 @@ from nemo_automodel.components.moe.megatron.moe_utils import (
 from nemo_automodel.components.moe.mok_experts import GroupedExpertsMoK
 from nemo_automodel.components.moe.quantized_experts import GroupedExpertsTENVFP4
 from nemo_automodel.components.moe.router_replay import RouterReplay, replay_selection
+from nemo_automodel.components.moe.router_stats import (
+    RouterRecording,
+    RouterStepState,
+    RoutingCapture,
+    global_aux_loss,
+    normalized_router_probs,
+    router_z_loss,
+    routing_diagnostics,
+    sequence_aux_loss,
+    sum_over_mesh,
+    topk_indicator,
+    topk_relative_margin,
+)
 
 
 class MLP(nn.Module):
@@ -170,14 +186,16 @@ class FakeBalancedGate(nn.Module):
         x: torch.Tensor,
         token_mask: torch.Tensor,
         cp_mesh: DeviceMesh | None,
+        num_sequences: int = 1,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """
         Forward pass for the gating mechanism.
 
         Args:
-            x (torch.Tensor): Input tensor.
-            token_mask (torch.Tensor): Boolean mask indicating valid tokens.
+            x (torch.Tensor): Tensor of shape [tokens, hidden] of router inputs.
+            token_mask (torch.Tensor): Boolean tensor of shape [tokens]; true for valid tokens.
             cp_mesh (Optional[DeviceMesh]): Device mesh for context parallel computation.
+            num_sequences: Number of sequences in ``x``; unused by this gate.
 
         Returns:
             weights (torch.Tensor): Routing weights for the selected experts.
@@ -186,6 +204,7 @@ class FakeBalancedGate(nn.Module):
         """
         del token_mask
         del cp_mesh
+        del num_sequences
 
         n_tokens = x.size(0)
         n_exp = self.n_routed_experts
@@ -232,6 +251,54 @@ class FakeBalancedGate(nn.Module):
         self.apply(partial(_init_weights, buffer_device=buffer_device, init_std=init_std))
 
 
+def sequence_count(hidden_shape: torch.Size) -> int:
+    """Return the number of sequences of hidden states shaped ``[..., sequence, hidden]``.
+
+    The tokens of each sequence are contiguous after flattening the leading dimensions;
+    ``[tokens, hidden]`` inputs hold one sequence.
+    """
+    return math.prod(hidden_shape[:-2]) if len(hidden_shape) > 2 else 1
+
+
+@dataclass(frozen=True, kw_only=True)
+class RoutedTokens:
+    """Router inputs and decisions of one microbatch on this rank.
+
+    Attributes:
+        hidden_states: Tensor [T, hidden] of router inputs.
+        logits: Tensor [T, E] of router logits, or ``None`` when the router does not expose them.
+        indices: Integer tensor [T, K] of the routed experts.
+        token_mask: Tensor [T]; true (or 1) for valid tokens, false for padding.
+        num_sequences: Number of sequences; each holds ``T / num_sequences`` contiguous tokens.
+    """
+
+    hidden_states: torch.Tensor
+    logits: torch.Tensor | None
+    indices: torch.Tensor
+    token_mask: torch.Tensor
+    num_sequences: int
+
+
+class GateStepSnapshot(NamedTuple):
+    """Optimizer-step state of a gate, restored around activation-checkpoint recomputation."""
+
+    cumulative_expert_load: torch.Tensor | None
+    router_step_state: RouterStepState | None
+
+
+def _accumulate(total: torch.Tensor | None, value: torch.Tensor) -> torch.Tensor:
+    """Return ``total + value`` as a new tensor, or ``value`` when there is no total yet.
+
+    Args:
+        total: Tensor of any shape holding the running total, or ``None``.
+        value: Tensor of the same shape as ``total``.
+
+    Returns:
+        A tensor of that shape; neither input is mutated.
+    """
+    return value if total is None else total + value
+
+
 class _GateRoutingCore(nn.Module):
     """Parameterless, fixed-shape portion of a learned MoE router.
 
@@ -261,6 +328,10 @@ class Gate(nn.Module):
         bias (Optional[torch.nn.Parameter]): Optional bias term for the gate.
     """
 
+    # Whether forward hands its router logits to the step terms. Gates that route without
+    # exposing logits support only expert-load recording.
+    exposes_router_logits: bool = True
+
     def __init__(
         self,
         config: MoEConfig,
@@ -287,6 +358,9 @@ class Gate(nn.Module):
         self.train_gate = config.train_gate
         self.bias_update_factor = config.gate_bias_update_factor
         self.aux_loss_coeff = config.aux_loss_coeff
+        self.seq_aux_loss_coeff = config.seq_aux_loss_coeff
+        self.global_aux_loss_coeff = config.global_aux_loss_coeff
+        self.z_loss_coeff = config.z_loss_coeff
         self.norm_topk_prob = config.norm_topk_prob
         self.gate_precision = gate_precision
         # Score arithmetic always has a concrete dtype: an explicit
@@ -328,10 +402,12 @@ class Gate(nn.Module):
         # accumulation steps.
         self._cumulative_expert_load: torch.Tensor | None = None
 
-        # Load balance tracking (enabled externally via enable_load_balance_tracking)
-        self._track_load_balance: bool = False
-        self._last_expert_load: torch.Tensor | None = None
-        self._last_aux_loss: torch.Tensor | None = None
+        # Router statistics and global aux-loss counts of the current optimizer step; replaced
+        # (never modified in place) by every training forward. See start_router_step.
+        self.router_step_state: RouterStepState | None = None
+        # Data-parallel x context-parallel mesh over which the global aux loss counts expert load.
+        # The MoE parallelizer sets it; None means this rank is the whole data-parallel group.
+        self.dp_cp_mesh: DeviceMesh | None = None
 
         # Rollout Routing Replay (R3): owns a handle only when enabled so the
         # default routing path stays a no-op.
@@ -553,6 +629,7 @@ class Gate(nn.Module):
         x: torch.Tensor,
         token_mask: torch.Tensor,
         cp_mesh: DeviceMesh | None,
+        num_sequences: int = 1,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """
         Forward pass for the gating mechanism.
@@ -561,6 +638,8 @@ class Gate(nn.Module):
             x: Tensor of shape [tokens, hidden] containing local token states.
             token_mask: Boolean tensor of shape [tokens] indicating valid tokens.
             cp_mesh (Optional[DeviceMesh]): Device mesh for context parallel computation.
+            num_sequences: Number of sequences in ``x``; each holds ``tokens / num_sequences``
+                contiguous tokens. Used by the sequence aux loss and the router diagnostics.
 
         Returns:
             weights: Tensor of shape [tokens, topk] with selected routing weights.
@@ -590,11 +669,11 @@ class Gate(nn.Module):
             weights = weights.to(dtype=original_dtype)
             original_scores = original_scores.to(dtype=original_dtype)
 
-        if self.bias_update_factor > 0 or self.aux_loss_coeff > 0 or self._track_load_balance:
+        recording = self.router_step_state.recording if self.router_step_state is not None else None
+        records_load = recording is not None and (recording.loads or recording.microbatch_loads)
+        expert_load = None
+        if self.bias_update_factor > 0 or self.aux_loss_coeff > 0 or records_load:
             expert_load = self._compute_expert_load(indices, token_mask)
-
-        if self._track_load_balance:
-            self._last_expert_load = expert_load.detach()
 
         if self.bias_update_factor > 0 and self.training:
             if self._cumulative_expert_load is None:
@@ -614,12 +693,196 @@ class Gate(nn.Module):
             # To correct this scaling, we need to scale the aux_loss by number of tokens here.
             weights = MoEAuxLossAutoScaler.apply(weights, self.aux_loss_coeff * aux_loss)
 
-        if self._track_load_balance and aux_loss is not None:
-            self._last_aux_loss = aux_loss.detach()
+        routed = RoutedTokens(
+            hidden_states=x, logits=scores, indices=indices, token_mask=token_mask, num_sequences=num_sequences
+        )
+        weights = self._apply_step_terms(routed, weights, expert_load, aux_loss, cp_mesh)
 
         if self.router_weights_fp32:
             return weights.float(), indices, aux_loss
         return weights.type_as(x), indices, aux_loss
+
+    def start_router_step(self, recording: RouterRecording) -> None:
+        """Begin an optimizer step: drop the previous step's state and set what to record.
+
+        Args:
+            recording: What the training forwards of the step record. The gate keeps a step
+                state when the recording asks for anything or the global aux loss is enabled.
+        """
+        needs_state = recording.records_anything or self.global_aux_loss_coeff > 0
+        self.router_step_state = RouterStepState(recording=recording) if needs_state else None
+
+    def correction_bias(self) -> torch.Tensor | None:
+        """Return this rank's replica of the score-correction bias, fp32 [E], or ``None``."""
+        return self._local_score_correction_bias()
+
+    def checkpoint_step_state(self) -> GateStepSnapshot:
+        """Return the optimizer-step state; the returned objects are never modified in place."""
+        return GateStepSnapshot(self._cumulative_expert_load, self.router_step_state)
+
+    def restore_step_state(self, snapshot: GateStepSnapshot) -> None:
+        """Restore an optimizer-step state returned by :meth:`checkpoint_step_state`."""
+        self._cumulative_expert_load = snapshot.cumulative_expert_load
+        self.router_step_state = snapshot.router_step_state
+
+    def _apply_step_terms(
+        self,
+        routed: RoutedTokens,
+        weights: torch.Tensor,
+        expert_load: torch.Tensor | None,
+        aux_loss: torch.Tensor | None,
+        cp_mesh: DeviceMesh | None,
+    ) -> torch.Tensor:
+        """Attach the enabled router losses to ``weights`` and record this forward's statistics.
+
+        Acts only on training forwards with gradients enabled. A recomputed forward under
+        activation checkpointing runs the same operations as the original one, as selective
+        checkpointing requires; the parallelizer's checkpoint context then discards the step
+        state the recomputation stores.
+
+        Args:
+            routed: This microbatch's router inputs and decisions.
+            weights: Tensor [T, K] of routing weights.
+            expert_load: Int64 tensor [E] of this microbatch's routed load, or ``None`` when the
+                caller did not compute it.
+            aux_loss: Float32 tensor of shape [] holding the microbatch's aux loss already attached
+                to ``weights``, or ``None``.
+            cp_mesh: Context-parallel mesh, or ``None``.
+
+        Returns:
+            ``weights`` with the sequence, global and z losses attached for backward.
+
+        Raises:
+            ValueError: If ``routed`` cannot provide what the enabled losses or recording need.
+            RuntimeError: If the global aux loss is enabled outside a started router step.
+        """
+        state = self.router_step_state
+        losses_enabled = self.seq_aux_loss_coeff > 0 or self.global_aux_loss_coeff > 0 or self.z_loss_coeff > 0
+        if not (self.training and torch.is_grad_enabled()) or (state is None and not losses_enabled):
+            return weights
+        if state is None and self.global_aux_loss_coeff > 0:
+            raise RuntimeError(
+                "global_aux_loss_coeff > 0 accumulates expert load over an optimizer step; the training recipe "
+                "must call MoERouterMetrics.start_step before the microbatches of every step"
+            )
+        recording = state.recording if state is not None else RouterRecording()
+        logits = routed.logits
+        trace = recording.trace
+        if logits is None and (losses_enabled or recording.diagnostics or (trace is not None and trace.save_logits)):
+            raise ValueError(
+                f"{type(self).__name__} does not expose router logits, so it supports neither the sequence, global "
+                "and z losses nor the router diagnostics and logit traces"
+            )
+        num_tokens = routed.indices.shape[0]
+        if num_tokens % routed.num_sequences != 0:
+            raise ValueError(f"{num_tokens} tokens do not split into {routed.num_sequences} equal sequences")
+        valid = routed.token_mask.to(torch.float32)
+
+        probs = aux_map = sorted_probs = None
+        if self.seq_aux_loss_coeff > 0 or self.global_aux_loss_coeff > 0 or recording.diagnostics:
+            assert logits is not None
+            probs = normalized_router_probs(logits, self.score_func)
+            # Unbiased top-k of the routing probabilities; the diagnostics also need the next one.
+            width = min(self.topk + 1, self.n_experts) if recording.diagnostics else self.topk
+            sorted_probs, aux_indices = probs.detach().topk(width, dim=-1)
+            aux_map = topk_indicator(aux_indices[:, : self.topk], self.n_experts, valid)
+
+        losses: dict[str, torch.Tensor] = {}
+        if aux_loss is not None:
+            losses["aux_loss"] = aux_loss.detach()
+        if self.z_loss_coeff > 0:
+            assert logits is not None
+            z_loss = router_z_loss(logits, valid, cp_mesh)
+            weights = MoEAuxLossAutoScaler.apply(weights, self.z_loss_coeff * z_loss)
+            losses["z_loss"] = z_loss.detach()
+        if self.seq_aux_loss_coeff > 0:
+            assert probs is not None and aux_map is not None
+            seq_aux_loss = sequence_aux_loss(probs, aux_map, valid, routed.num_sequences, self.topk, cp_mesh)
+            weights = MoEAuxLossAutoScaler.apply(weights, self.seq_aux_loss_coeff * seq_aux_loss)
+            losses["seq_aux_loss"] = seq_aux_loss.detach()
+        if state is None:
+            return weights
+
+        global_aux_counts = state.global_aux_counts
+        global_aux_tokens = state.global_aux_tokens
+        if self.global_aux_loss_coeff > 0:
+            assert probs is not None and aux_map is not None
+            with torch.no_grad():
+                slots = sum_over_mesh(torch.cat([aux_map.sum(dim=0), valid.sum().view(1)]), self.dp_cp_mesh)
+            global_aux_counts = _accumulate(global_aux_counts, slots[:-1])
+            global_aux_tokens = _accumulate(global_aux_tokens, slots[-1])
+            fraction = global_aux_counts / (self.topk * global_aux_tokens.clamp(min=1))
+            global_loss = global_aux_loss(probs, valid, fraction, cp_mesh)
+            weights = MoEAuxLossAutoScaler.apply(weights, self.global_aux_loss_coeff * global_loss)
+            losses["global_aux_loss"] = global_loss.detach()
+
+        tokens = valid.sum()
+        expert_load_total = state.expert_load
+        loss_sums = state.loss_sums
+        microbatch_loads = state.microbatch_loads
+        if recording.loads or recording.microbatch_loads:
+            load = (
+                expert_load if expert_load is not None else self._compute_expert_load(routed.indices, routed.token_mask)
+            )
+            load = load.detach()
+            if recording.loads:
+                expert_load_total = _accumulate(expert_load_total, load)
+                loss_sums = {
+                    **loss_sums,
+                    **{name: _accumulate(loss_sums.get(name), value * tokens) for name, value in losses.items()},
+                }
+            if recording.microbatch_loads:
+                microbatch_loads = microbatch_loads + (load,)
+
+        diagnostics = state.diagnostics
+        if recording.diagnostics:
+            assert logits is not None and probs is not None and aux_map is not None and sorted_probs is not None
+            current = routing_diagnostics(
+                probs.detach(),
+                aux_map,
+                topk_relative_margin(sorted_probs, self.topk),
+                routed.indices,
+                logits.detach(),
+                valid,
+                routed.num_sequences,
+                cp_mesh,
+                recording.logits_sample_stride,
+            )
+            diagnostics = current if diagnostics is None else diagnostics.merge(current)
+
+        captures = state.captures
+        if trace is not None:
+            captured = min(trace.max_tokens, num_tokens)
+            captures = captures + (
+                RoutingCapture(
+                    num_tokens=num_tokens,
+                    token_mask=routed.token_mask.detach()[:captured].to("cpu", torch.bool),
+                    indices=routed.indices.detach()[:captured].to("cpu", torch.int64),
+                    logits=(
+                        logits.detach()[:captured].to("cpu", torch.float32)
+                        if trace.save_logits and logits is not None
+                        else None
+                    ),
+                    hidden_states=(
+                        routed.hidden_states.detach()[:captured].to("cpu", torch.float32)
+                        if trace.save_hidden_states
+                        else None
+                    ),
+                ),
+            )
+
+        self.router_step_state = RouterStepState(
+            recording=recording,
+            valid_tokens=_accumulate(state.valid_tokens, tokens.detach()),
+            expert_load=expert_load_total,
+            loss_sums=loss_sums,
+            global_aux_counts=global_aux_counts,
+            global_aux_tokens=global_aux_tokens,
+            diagnostics=diagnostics,
+            microbatch_loads=microbatch_loads,
+            captures=captures,
+        )
+        return weights
 
     def update_bias(self) -> None:
         """
@@ -968,6 +1231,7 @@ class MoE(nn.Module):
 
         # Reshape the inputs to 2-D since we are just distributing tokens.
         shape = x.size()
+        num_sequences = sequence_count(shape)
         x = x.view(-1, self.dim)
         if padding_mask is not None:
             token_mask = (~padding_mask).flatten()
@@ -985,7 +1249,7 @@ class MoE(nn.Module):
             # token extent (at least 512 and divisible by 256). Its runtime validates
             # the local extent. THD padding rows remain in dispatch, while token_mask
             # excludes them from router load statistics and auxiliary losses.
-            weights, indices, aux_loss = self.gate(x, token_mask, cp_mesh)
+            weights, indices, aux_loss = self.gate(x, token_mask, cp_mesh, num_sequences=num_sequences)
             y = self.experts(
                 x_latent,
                 weights,
@@ -996,7 +1260,7 @@ class MoE(nn.Module):
             )
             z = None
         else:
-            weights, indices, aux_loss = self.gate(x, token_mask, cp_mesh)
+            weights, indices, aux_loss = self.gate(x, token_mask, cp_mesh, num_sequences=num_sequences)
             # Shared-expert output (optionally gated). With BackendConfig.shared_expert_overlap the
             # shared experts run on a side stream: they only depend on ``x``, and under expert
             # parallelism the routed path spends most of its time in dispatch / combine

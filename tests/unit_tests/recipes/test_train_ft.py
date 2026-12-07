@@ -22,6 +22,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 import torch
 import torch.nn as nn
@@ -56,6 +57,7 @@ from nemo_automodel.components.models.common.utils import (
     TENvfp4Config,
 )
 from nemo_automodel.components.models.deepseek_v4.cp import dsv4_cp_local_seq_multiple
+from nemo_automodel.components.moe.router_metrics import MoEStepMetrics
 from nemo_automodel.components.optim.optimizer import build_optimizer_config
 from nemo_automodel.recipes import base_recipe
 from nemo_automodel.recipes._typed_config import RecipeConfig, _as_dict, _callable_and_kwargs
@@ -503,6 +505,62 @@ def test_recipe_config_resolves_typed_domain_mixture():
     assert mixture.names == ("web", "code")
     assert mixture.paths == ("/data/web", "/data/code")
     assert mixture.loss_multipliers == pytest.approx((2.0 / 3.0, 2.0))
+
+
+def test_recipe_config_resolves_typed_moe_metrics():
+    from nemo_automodel.components.moe.router_metrics import (
+        MoEMetricsConfig,
+        RoutingTraceConfig,
+        TokensPerExpertDumpConfig,
+    )
+
+    section = {
+        "enabled": True,
+        "mode": "detailed",
+        "detailed_every_steps": 10,
+        "router_diagnostics": ["routing_balance", "logits"],
+        "diagnostics_every_steps": 5,
+        "logits_sample_stride": 50,
+        "tokens_per_expert": {"every_steps": 100, "output_dir": "/data/tokens_per_expert"},
+        "routing_trace": {"every_steps": 1000, "layers": [3, "mtp_0"], "max_tokens": 128, "save_logits": True},
+    }
+
+    assert RecipeConfig(ConfigNode({"moe_metrics": section})).moe_metrics == MoEMetricsConfig(
+        enabled=True,
+        mode="detailed",
+        detailed_every_steps=10,
+        router_diagnostics=("routing_balance", "logits"),
+        diagnostics_every_steps=5,
+        logits_sample_stride=50,
+        tokens_per_expert=TokensPerExpertDumpConfig(every_steps=100, output_dir="/data/tokens_per_expert"),
+        routing_trace=RoutingTraceConfig(every_steps=1000, layers=(3, "mtp_0"), max_tokens=128, save_logits=True),
+    )
+    assert RecipeConfig(ConfigNode({})).moe_metrics == MoEMetricsConfig()
+
+
+def test_recipe_config_ignores_the_deprecated_moe_metrics_top_k_experts():
+    from nemo_automodel.components.moe.router_metrics import MoEMetricsConfig
+
+    cfg = RecipeConfig(ConfigNode({"moe_metrics": {"enabled": True, "top_k_experts": 3}}))
+
+    with pytest.warns(FutureWarning, match="top_k_experts is deprecated and ignored"):
+        assert cfg.moe_metrics == MoEMetricsConfig(enabled=True)
+
+
+@pytest.mark.parametrize(
+    ("section", "match"),
+    [
+        ({"enabled": True, "router_diagnostics": ["bogus"]}, "Unknown moe_metrics.router_diagnostics"),
+        ({"router_diagnostics": ["routing_balance"]}, "requires moe_metrics.enabled"),
+        ({"enabled": True, "mode": "verbose"}, "'brief' or 'detailed'"),
+        ({"enabled": True, "diagnostics_every_steps": 0}, "diagnostics_every_steps"),
+        ({"routing_trace": {"max_tokens": 0}}, "max_tokens"),
+        ({"tokens_per_expert": {"every_steps": -1}}, "tokens_per_expert.every_steps"),
+    ],
+)
+def test_recipe_config_rejects_invalid_moe_metrics(section, match):
+    with pytest.raises(ValueError, match=match):
+        _ = RecipeConfig(ConfigNode({"moe_metrics": section})).moe_metrics
 
 
 def test_domain_mixture_sampling_weights_match_megatron_blend():
@@ -1607,7 +1665,6 @@ def test_run_train_validation_loop_calls_gc_hook_once_per_step():
     trainer._enable_qat_if_delayed = MagicMock()
     trainer._run_train_optim_step = MagicMock(return_value=SimpleNamespace(metrics={"loss": 1.0}))
     trainer._maybe_collect_garbage = MagicMock()
-    trainer._collect_moe_load_balance = MagicMock()
     trainer.log_train_metrics = MagicMock()
     trainer.log_val_metrics = MagicMock()
     trainer.save_checkpoint = MagicMock()
@@ -1650,7 +1707,6 @@ def test_run_train_validation_loop_reports_weighted_domain_validation():
     trainer._enable_qat_if_delayed = MagicMock()
     trainer._run_train_optim_step = MagicMock(return_value=SimpleNamespace(metrics={"loss": 1.0}))
     trainer.optimizer = [SimpleNamespace(param_groups=[{"lr": 1.0e-4}])]
-    trainer._collect_moe_load_balance = MagicMock()
     trainer._maybe_collect_garbage = MagicMock()
     trainer.log_train_metrics = MagicMock()
     trainer.log_val_metrics = MagicMock()
@@ -2339,31 +2395,6 @@ def test_get_model_name_from_nested_config():
     assert result == "nested/model"
 
 
-# ---------------------------------------------------------------------------
-# _log_moe_metrics tests
-# ---------------------------------------------------------------------------
-
-
-def _make_moe_layer_loads(loads_list):
-    """Build a layer_loads dict from a list of 1-D lists (mirrors test_load_balance_metrics helper)."""
-    result = {}
-    for i, load in enumerate(loads_list):
-        result[f"layers.{i}.moe.gate"] = {
-            "expert_load": torch.tensor(load, dtype=torch.float32),
-            "aux_loss": None,
-            "n_experts": len(load),
-        }
-    return result
-
-
-def _make_trainer_for_moe(moe_cfg_dict, layer_loads=None):
-    """Create a bare recipe instance with cfg and _moe_layer_loads set."""
-    trainer = TrainFinetuneRecipeForNextTokenPrediction.__new__(TrainFinetuneRecipeForNextTokenPrediction)
-    trainer.cfg = ConfigNode({"moe_metrics": moe_cfg_dict})
-    trainer._moe_layer_loads = layer_loads
-    return trainer
-
-
 def _make_trainer_for_trackio(monkeypatch):
     """Bare main-rank recipe with a mock Trackio logger and the other remote loggers disabled."""
     import nemo_automodel.recipes.llm.train_ft as train_ft
@@ -2371,7 +2402,7 @@ def _make_trainer_for_trackio(monkeypatch):
     monkeypatch.setattr(train_ft, "_HAS_WANDB", False)
     monkeypatch.setattr(train_ft, "_HAS_MLFLOW", False)
     monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)  # CPU-only test
-    trainer = _make_trainer_for_moe({"enabled": True, "mode": "brief"}, _make_moe_layer_loads([[100.0, 300.0]]))
+    trainer = TrainFinetuneRecipeForNextTokenPrediction.__new__(TrainFinetuneRecipeForNextTokenPrediction)
     trainer.dist_env = SimpleNamespace(is_main=True)
     trainer.step_scheduler = SimpleNamespace(is_remote_logging_step=True, step=7)
     trainer.trackio_logger = MagicMock()
@@ -2380,25 +2411,67 @@ def _make_trainer_for_trackio(monkeypatch):
     return trainer
 
 
-def test_log_train_metrics_sends_metrics_and_moe_loads_to_trackio(
+def test_log_train_metrics_sends_step_and_moe_metrics_to_every_sink(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """MoE metrics travel with the step's metrics: remote loggers, the JSONL log and the console."""
     from nemo_automodel.components.loggers.metric_logger import MetricsSample
 
     trainer = _make_trainer_for_trackio(monkeypatch)
     metrics = {"loss": 1.5, "grad_norm": 0.5, "lr": 1e-4, "mem": 1.0, "tps": 10.0, "tps_per_gpu": 10.0}
+    moe_metrics = {"moe/aux_loss_mean": 1.25, "moe/z_loss_mean": 3.5, "moe/cv_mean": 0.5}
     log_data = MetricsSample(
-        step=7, epoch=0, metrics=metrics | {"num_label_tokens": 8, "num_tokens_per_step": 10, "mfu": 0.25}
+        step=7,
+        epoch=0,
+        metrics=metrics | moe_metrics | {"num_label_tokens": 8, "num_tokens_per_step": 10, "mfu": 0.25},
     )
 
     with caplog.at_level(logging.INFO):
         trainer.log_train_metrics(log_data)
     assert "num_tokens_per_step 10 | mfu 0.25" in caplog.text
+    assert "step 7 | moe | aux_loss 1.2500 | z_loss 3.5000 | cv_mean 0.5000" in caplog.text
 
-    first, second = trainer.trackio_logger.log_metrics.call_args_list
-    assert first.args[0] == log_data.to_dict() and first.kwargs == {"step": 7}
-    assert any(key.startswith("moe/") for key in second.args[0]) and second.kwargs == {"step": 7}
+    trainer.trackio_logger.log_metrics.assert_called_once_with(log_data.to_dict(), step=7)
     trainer.metric_logger_train.log.assert_called_once_with(log_data)
+
+
+def test_log_train_metrics_sends_images_to_wandb_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    """W&B receives the step's images next to its metrics; loggers of scalars receive the metrics."""
+    import nemo_automodel.recipes.llm.train_ft as train_ft
+    from nemo_automodel.components.loggers.metric_logger import MetricsSample
+
+    trainer = _make_trainer_for_trackio(monkeypatch)
+    fake_wandb = SimpleNamespace(run=object(), log=MagicMock(), Image=lambda image: ("image", image.shape))
+    monkeypatch.setattr(train_ft, "_HAS_WANDB", True)
+    monkeypatch.setattr(train_ft, "wandb", fake_wandb)
+    metrics = {"loss": 1.5, "grad_norm": 0.5, "lr": 1e-4, "mem": 1.0, "tps": 10.0, "tps_per_gpu": 10.0}
+    log_data = MetricsSample(
+        step=7,
+        epoch=0,
+        metrics=metrics | {"moe/cv_mean": 0.5, "num_label_tokens": 8, "num_tokens_per_step": 10, "mfu": 0.25},
+        images={"moe/expert_load": np.zeros((4, 6, 3), dtype=np.uint8)},
+    )
+
+    trainer.log_train_metrics(log_data)
+
+    fake_wandb.log.assert_called_once_with(log_data.to_dict() | {"moe/expert_load": ("image", (4, 6, 3))}, step=7)
+    trainer.trackio_logger.log_metrics.assert_called_once_with(log_data.to_dict(), step=7)
+
+
+def test_log_train_metrics_prints_no_moe_line_without_moe_metrics(monkeypatch, caplog):
+    from nemo_automodel.components.loggers.metric_logger import MetricsSample
+
+    trainer = _make_trainer_for_trackio(monkeypatch)
+    metrics = {"loss": 1.5, "grad_norm": 0.5, "lr": 1e-4, "mem": 1.0, "tps": 10.0, "tps_per_gpu": 10.0}
+
+    with caplog.at_level(logging.INFO):
+        trainer.log_train_metrics(
+            MetricsSample(
+                step=7, epoch=0, metrics=metrics | {"num_label_tokens": 8, "num_tokens_per_step": 10, "mfu": 0.25}
+            )
+        )
+
+    assert "moe |" not in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -2435,93 +2508,6 @@ def test_log_val_metrics_sends_metrics_to_trackio(monkeypatch, val_name, key):
     trainer.trackio_logger.log_metrics.assert_called_once()
     logged, kwargs = trainer.trackio_logger.log_metrics.call_args
     assert logged[0][key] == 2.0 and kwargs == {"step": 3}
-
-
-def test_log_moe_metrics_skips_when_no_loads():
-    """wandb_log_fn should not be called when _moe_layer_loads is None."""
-    trainer = _make_trainer_for_moe({"enabled": True, "mode": "brief"}, layer_loads=None)
-    log_fn = MagicMock()
-
-    trainer._log_moe_metrics(step=1, wandb_log_fn=log_fn)
-
-    log_fn.assert_not_called()
-
-
-def test_log_moe_metrics_brief_mode_default():
-    """Brief mode should call wandb_log_fn once with correct step."""
-    loads = _make_moe_layer_loads([[100.0, 200.0, 300.0, 400.0]])
-    trainer = _make_trainer_for_moe({"enabled": True, "mode": "brief", "top_k_experts": 2}, layer_loads=loads)
-    log_fn = MagicMock()
-
-    trainer._log_moe_metrics(step=42, wandb_log_fn=log_fn)
-
-    log_fn.assert_called_once()
-    _, kwargs = log_fn.call_args
-    assert kwargs["step"] == 42
-    metrics = log_fn.call_args[0][0]
-    assert "moe/cv_mean" in metrics
-
-
-def test_log_moe_metrics_passes_top_k_zero():
-    """top_k_experts=0 should produce no moe_expert_utilization/ keys."""
-    loads = _make_moe_layer_loads([[100.0, 200.0, 300.0, 400.0]])
-    trainer = _make_trainer_for_moe({"enabled": True, "mode": "brief", "top_k_experts": 0}, layer_loads=loads)
-    log_fn = MagicMock()
-
-    trainer._log_moe_metrics(step=1, wandb_log_fn=log_fn)
-
-    log_fn.assert_called_once()
-    metrics = log_fn.call_args[0][0]
-    util_keys = [k for k in metrics if k.startswith("moe_expert_utilization/")]
-    assert len(util_keys) == 0
-    assert "moe/cv_mean" in metrics
-
-
-def test_log_moe_metrics_passes_top_k_from_config():
-    """top_k_experts=3 should produce moe_expert_utilization/ keys."""
-    loads = _make_moe_layer_loads([[100.0, 200.0, 300.0, 400.0, 500.0, 600.0, 700.0, 800.0]])
-    trainer = _make_trainer_for_moe({"enabled": True, "mode": "brief", "top_k_experts": 3}, layer_loads=loads)
-    log_fn = MagicMock()
-
-    trainer._log_moe_metrics(step=1, wandb_log_fn=log_fn)
-
-    log_fn.assert_called_once()
-    metrics = log_fn.call_args[0][0]
-    util_keys = [k for k in metrics if k.startswith("moe_expert_utilization/")]
-    assert len(util_keys) > 0
-    assert len(util_keys) <= 6  # at most 2 * top_k
-
-
-def test_log_moe_metrics_detailed_mode():
-    """Detailed mode should call compute_detailed_metrics (includes per-layer keys)."""
-    loads = _make_moe_layer_loads([[100.0, 200.0], [300.0, 400.0]])
-    trainer = _make_trainer_for_moe({"enabled": True, "mode": "detailed", "top_k_experts": 2}, layer_loads=loads)
-    log_fn = MagicMock()
-
-    trainer._log_moe_metrics(step=10, wandb_log_fn=log_fn)
-
-    log_fn.assert_called_once()
-    metrics = log_fn.call_args[0][0]
-    assert "moe/layer_0/cv" in metrics
-    assert "moe/layer_1/cv" in metrics
-
-
-def test_log_moe_metrics_detailed_mode_non_detailed_step():
-    """On non-detailed steps, detailed mode should fall back to brief metrics."""
-    loads = _make_moe_layer_loads([[100.0, 200.0], [300.0, 400.0]])
-    trainer = _make_trainer_for_moe(
-        {"enabled": True, "mode": "detailed", "top_k_experts": 2, "detailed_every_steps": 10},
-        layer_loads=loads,
-    )
-    log_fn = MagicMock()
-
-    trainer._log_moe_metrics(step=5, wandb_log_fn=log_fn)
-
-    log_fn.assert_called_once()
-    metrics = log_fn.call_args[0][0]
-    # Brief metrics: no per-layer keys
-    assert "moe/layer_0/cv" not in metrics
-    assert "moe/cv_mean" in metrics
 
 
 class TestRunTrainOptimStepSetsMoEScale:
@@ -2589,6 +2575,11 @@ class TestRunTrainOptimStepSetsMoEScale:
         )
         object.__setattr__(recipe, "lr_schedulers", [])
         object.__setattr__(recipe, "step_scheduler", SimpleNamespace(step=1, epoch=0))
+        object.__setattr__(
+            recipe,
+            "moe_router_metrics",
+            recipe.cfg.moe_metrics.build(recipe.model_parts, dp_cp_group=None, pp_group=None, output_dir=""),
+        )
 
         if pp_enabled:
             pp_info = SimpleNamespace(
@@ -2634,6 +2625,46 @@ class TestRunTrainOptimStepSetsMoEScale:
         object.__setattr__(recipe, "lr_scheduler", None)
         object.__setattr__(recipe, "timestamp", 0.0)
         return recipe
+
+    @pytest.mark.parametrize("pp_enabled", [False, True])
+    def test_router_metrics_span_every_microbatch_and_join_the_step_metrics(
+        self, monkeypatch: pytest.MonkeyPatch, pp_enabled: bool
+    ) -> None:
+        """The step's router records open before the first microbatch and close after the last backward."""
+        recipe = self._make_recipe(monkeypatch, pp_enabled=pp_enabled, dp_group_size=1)
+        events: list[tuple[str, int] | str] = []
+
+        heatmap = np.zeros((2, 2, 3), dtype=np.uint8)
+
+        class _RouterMetrics:
+            def start_step(self, step: int) -> None:
+                events.append(("start", step))
+
+            def finish_step(self, step: int) -> MoEStepMetrics:
+                events.append(("finish", step))
+                return MoEStepMetrics(
+                    scalars={"moe/aux_loss_mean": 1.5, "moe/cv_mean": 0.25}, images={"moe/expert_load": heatmap}
+                )
+
+        def forward_backward_step(idx: int, batch: dict[str, torch.Tensor], *, loss_buffer, **kwargs) -> None:
+            """Record the microbatch; ``batch`` maps names to tensors of shape [batch, sequence]."""
+            events.append(("microbatch", idx))
+            loss_buffer.append(torch.tensor(0.5))
+
+        monkeypatch.setattr(recipe, "_forward_backward_step", forward_backward_step)
+        monkeypatch.setattr(
+            "nemo_automodel.recipes.llm.train_ft.synchronize_tp_replica_gradients",
+            lambda model_parts, device_mesh: events.append("tp_sync"),
+        )
+        object.__setattr__(recipe, "moe_router_metrics", _RouterMetrics())
+        batches = [{"labels": torch.tensor([[1, 2, -100]])} for _ in range(3)]
+
+        sample = recipe._run_train_optim_step(batches, max_grad_norm=None)
+
+        microbatches = [("microbatch", index) for index in range(3)]
+        assert events == [("start", 1), *microbatches, ("finish", 1), "tp_sync"]
+        assert sample.metrics["moe/aux_loss_mean"] == 1.5 and sample.metrics["moe/cv_mean"] == 0.25
+        assert sample.images == {"moe/expert_load": heatmap}
 
     @pytest.mark.parametrize("backend", [None, "triton", "te"])
     def test_grad_norm_backend_config(self, monkeypatch, backend):
@@ -4669,7 +4700,6 @@ def test_recipe_saves_terminal_state_at_closed_pass_frontier() -> None:
     recipe._make_progress_bar = MagicMock(return_value=None)
     recipe._enable_qat_if_delayed = MagicMock()
     recipe._run_train_optim_step = MagicMock(return_value=SimpleNamespace(metrics={"loss": 0.25}))
-    recipe._collect_moe_load_balance = MagicMock()
     recipe.log_train_metrics = MagicMock()
     recipe._update_progress_bar = MagicMock()
     recipe._maybe_collect_garbage = MagicMock()

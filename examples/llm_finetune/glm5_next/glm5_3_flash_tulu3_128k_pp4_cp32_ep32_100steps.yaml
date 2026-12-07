@@ -197,7 +197,6 @@ moe_metrics:
   enabled: true
   mode: detailed
   detailed_every_steps: 1
-  top_k_experts: 0
 clip_grad_norm:
   max_norm: 1.0
 lr_scheduler:
