@@ -61,11 +61,11 @@ dist_env:
   timeout_minutes: 30
 
 model:
-  _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_config
+  _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_pretrained
+  pretrained_model_name_or_path: XiaomiMiMo/MiMo-V2.5-Pro
   config:
     _target_: nemo_automodel.components.models.mimo_v25.config.MiMoV2Config.from_pretrained
     pretrained_model_name_or_path: XiaomiMiMo/MiMo-V2.5-Pro
-    name_or_path: XiaomiMiMo/MiMo-V2.5-Pro
     # Select this implementation without replacing the shared V2.6 registration.
     architectures: [MiMoV25ForCausalLM]
   trust_remote_code: false
