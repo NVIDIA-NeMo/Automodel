@@ -64,11 +64,13 @@ if TYPE_CHECKING:
     from transformers.models.phi3.modeling_phi3 import Phi3ForCausalLM
     from transformers.models.qwen2.modeling_qwen2 import Qwen2ForCausalLM
     from transformers.models.qwen3.modeling_qwen3 import Qwen3ForCausalLM, Qwen3ForSequenceClassification
+    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForConditionalGeneration
 
     # Same reason as above: these model modules import transformers' generation
     # stack, which reaches sklearn. Only the qualnames are needed at runtime.
     from nemo_automodel.components.models.baichuan.model import BaichuanForCausalLM
     from nemo_automodel.components.models.mistral3.model import Ministral3ForCausalLM
+    from nemo_automodel.components.models.qwen3_5.model import Qwen3_5ForCausalLM as NemoQwen3_5ForCausalLM
 
 
 def is_nemotron_flash_config(config) -> bool:
@@ -744,7 +746,7 @@ def _get_class_qualname(cls: type) -> str:
 
 
 def _parallelize_qwen3_5(
-    model,
+    model: Qwen3_5ForConditionalGeneration | NemoQwen3_5ForCausalLM,
     sequence_parallel: bool = False,
     *,
     text_model_path: str,
