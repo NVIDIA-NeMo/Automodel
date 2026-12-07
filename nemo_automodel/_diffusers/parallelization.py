@@ -236,38 +236,31 @@ def _apply_qwen_block_activation_checkpointing(
 
 
 class QwenImageEditModelParallelizer(ModelParallelizer):
-    """Shard Qwen image transformer blocks as complete FSDP2 units."""
+    """Shard Qwen image transformer blocks as complete FSDP2 units.
 
-    def _apply(self, model: nn.Module, *args, **kwargs) -> nn.Module:
-        _validate_qwen_transformer_blocks(model)
-        activation_checkpointing = kwargs.get("activation_checkpointing", False)
-        selective = (
-            isinstance(activation_checkpointing, str)
-            and activation_checkpointing.lower().replace("-", "_") == "selective"
-        )
-        if activation_checkpointing and not selective:
-            _apply_qwen_block_activation_checkpointing(model)
-            kwargs["activation_checkpointing"] = False
-        return super()._apply(model, *args, **kwargs)
-
-
-class QwenImage21ModelParallelizer(ModelParallelizer):
-    """Checkpoint whole Qwen-Image-2.1 blocks with Transformer Engine's checkpoint when the model holds TE linears.
-
-    The default sub-module policy uses torch's checkpoint, which fails under FP8 (its recompute runs outside the FP8
-    autocast), so FP8 training needs TE's checkpoint. Whole-block checkpointing also keeps about one hidden-sized tensor
-    per token and layer against about 23 for the default policy, which lets a batched micro-batch of 16 fit on an 80 GB
-    GPU. Models without TE linears (the bf16 recipe) keep the default policy unchanged.
+    Args:
+        block_modules: Submodules every transformer block must hold.
+        te_linears_only: Checkpoint whole blocks only when the model holds Transformer Engine linears (torch's
+            checkpoint fails under FP8, TE's works); without them the default sub-module policy applies.
     """
 
+    def __init__(
+        self, block_modules: tuple[str, ...] = _QWEN_DUAL_STREAM_BLOCK_MODULES, te_linears_only: bool = False
+    ) -> None:
+        super().__init__()
+        self._block_modules = block_modules
+        self._te_linears_only = te_linears_only
+
     def _apply(self, model: nn.Module, *args, **kwargs) -> nn.Module:
+        _validate_qwen_transformer_blocks(model, self._block_modules)
         activation_checkpointing = kwargs.get("activation_checkpointing", False)
         selective = (
             isinstance(activation_checkpointing, str)
             and activation_checkpointing.lower().replace("-", "_") == "selective"
         )
-        if activation_checkpointing and not selective and _te_checkpoint_fn(model) is not None:
-            _apply_qwen_block_activation_checkpointing(model, _QWEN_SINGLE_STREAM_BLOCK_MODULES)
+        whole_block = not self._te_linears_only or _te_checkpoint_fn(model) is not None
+        if activation_checkpointing and not selective and whole_block:
+            _apply_qwen_block_activation_checkpointing(model, self._block_modules)
             kwargs["activation_checkpointing"] = False
         return super()._apply(model, *args, **kwargs)
 
@@ -275,7 +268,9 @@ class QwenImage21ModelParallelizer(ModelParallelizer):
 _PARALLELIZERS: dict[str, ModelParallelizer] = {
     "HunyuanVideo15Transformer3DModel": HunyuanModelParallelizer(),
     "LTX2VideoTransformer3DModel": LTX2ModelParallelizer(),
-    "QwenImage21Transformer2DModel": QwenImage21ModelParallelizer(),
+    "QwenImage21Transformer2DModel": QwenImageEditModelParallelizer(
+        _QWEN_SINGLE_STREAM_BLOCK_MODULES, te_linears_only=True
+    ),
     "QwenImageTransformer2DModel": QwenImageEditModelParallelizer(),
     "WanTransformer3DModel": WanModelParallelizer(),
 }

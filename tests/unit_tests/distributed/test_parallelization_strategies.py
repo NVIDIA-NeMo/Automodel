@@ -1821,7 +1821,7 @@ class TestQwenImage21ModelParallelizer:
 
         diffusers_parallelization.attach_parallelizer(model)
 
-        assert isinstance(type(model).parallelizer, diffusers_parallelization.QwenImage21ModelParallelizer)
+        assert type(model).parallelizer is diffusers_parallelization._PARALLELIZERS["QwenImage21Transformer2DModel"]
 
     def test_single_stream_blocks_are_checkpointed_whole(self):
         model = self._tiny_transformer()
@@ -1859,7 +1859,7 @@ class TestQwenImage21ModelParallelizer:
         )
         model = self._tiny_transformer()
 
-        diffusers_parallelization.QwenImage21ModelParallelizer()._apply(
+        diffusers_parallelization._PARALLELIZERS["QwenImage21Transformer2DModel"]._apply(
             model, activation_checkpointing=activation_checkpointing
         )
 

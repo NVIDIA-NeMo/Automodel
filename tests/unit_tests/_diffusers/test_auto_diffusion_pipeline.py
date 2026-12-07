@@ -285,11 +285,11 @@ class _StrictRowsLinear(torch.nn.Linear):
     def __init__(self, in_features, out_features, bias=True, device=None, params_dtype=None):
         super().__init__(in_features, out_features, bias=bias, device=device, dtype=params_dtype)
 
-    def forward(self, inp, *args, **kwargs):
+    def forward(self, inp, is_first_microbatch=None, fp8_output=False, fp8_grad=False):
         rows = inp.numel() // inp.shape[-1]
         if rows % 16:
             raise ValueError(f"rows ({rows}) must be divisible by 16")
-        return super().forward(inp, *args, **kwargs)
+        return super().forward(inp)
 
 
 @pytest.mark.parametrize("shape", [(1, 21, 8), (2, 21, 8), (3, 16, 8)])

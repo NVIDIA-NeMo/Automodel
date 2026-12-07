@@ -62,7 +62,7 @@ class QwenImage21Adapter(ModelAdapter):
     ``micro_batch`` times larger, which is what FP8 needs to pay off.
     """
 
-    def __init__(self, batched_prompts: bool = False):
+    def __init__(self, batched_prompts: bool = False) -> None:
         """Create the adapter.
 
         Args:
