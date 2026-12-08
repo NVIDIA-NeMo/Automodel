@@ -123,5 +123,6 @@ ci:
   nemo_ci_schedule: release
   cluster_tag: h100
   recipe_owner: hemildesai
-  time: "00:20:00"
+  # Startup takes ~7 min and 50 steps ~13 min, so the job ended at step 49 under a 20-min limit.
+  time: "00:30:00"
   nodes: 8
