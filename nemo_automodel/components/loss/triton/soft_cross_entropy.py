@@ -295,11 +295,17 @@ class SoftCrossEntropyFunction(torch.autograd.Function):
         # Compiled autograd traces this code without real storage addresses.
         reuse_logits = ctx.inplace and not torch.compiler.is_compiling() and (n_rows <= 1 or logits_2d.stride(0) >= V)
         if reuse_logits:
-            logits_storage = logits_2d.untyped_storage().data_ptr()
-            reuse_logits = all(
-                operand.untyped_storage().data_ptr() != logits_storage
-                for operand in (target_probs_2d, mask_1d, grad_output)
-            )
+            # Zero-copy imports can expose overlapping bytes at different storage origins.
+            logits_storage = logits_2d.untyped_storage()
+            logits_start = logits_storage.data_ptr()
+            logits_end = logits_start + logits_storage.nbytes()
+            for operand in (target_probs_2d, mask_1d, grad_output):
+                storage = operand.untyped_storage()
+                start = storage.data_ptr()
+                end = start + storage.nbytes()
+                if start < logits_end and logits_start < end:
+                    reuse_logits = False
+                    break
         if reuse_logits:
             grad_logits = logits_2d
         else:
@@ -373,10 +379,11 @@ def fused_soft_cross_entropy(
         inplace: Allow the eager backward to write the gradient over the saved
             logits. It allocates a separate buffer for overlapping rows or
             storage shared with another backward operand, and when compiled.
-            If it overwrites a buffer, it bumps the autograd version so a tensor
-            saved before the write cannot be reloaded for backward. Fresh reads
-            can see the overwritten values. Pass True only when the original
-            values are no longer needed after backward.
+            If it overwrites the buffer, it bumps its autograd version so
+            backward rejects saved tensors that share that version counter.
+            Fresh reads can see the overwritten values. Pass True only when
+            no code needs the original values through logits or any alias
+            after backward.
 
     Returns:
         Float32 scalar tensor: the soft cross-entropy summed over supervised

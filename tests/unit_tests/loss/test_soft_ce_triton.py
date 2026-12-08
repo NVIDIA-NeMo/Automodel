@@ -405,3 +405,24 @@ def test_compiled_inplace_request_uses_separate_gradient() -> None:
     torch.testing.assert_close(loss, ref_loss)
     torch.testing.assert_close(grad, ref_grad)
     torch.testing.assert_close(logits, original, rtol=0, atol=0)
+
+
+def test_inplace_uses_separate_gradient_for_overlapping_dlpack_storage() -> None:
+    """A shifted DLPack view can share bytes while reporting a different storage address."""
+    rows, vocab = 1024, 32
+    backing = torch.linspace(0.25, 1.25, rows * vocab * 3 // 2, device="cuda")
+    target_probs = backing[: rows * vocab].view(1, rows, vocab)
+    logits = torch.from_dlpack(backing[rows * vocab // 2 :].view_as(target_probs)).requires_grad_()
+    mask = (torch.arange(rows, device="cuda") >= rows // 2).view(1, rows, 1)
+    assert logits.untyped_storage().data_ptr() != target_probs.untyped_storage().data_ptr()
+    original = backing.clone()
+    ref_logits = logits.detach().clone().requires_grad_()
+    ref_loss = _pytorch_reference(ref_logits, target_probs.clone(), mask)
+    (ref_grad,) = torch.autograd.grad(ref_loss, ref_logits)
+
+    loss = fused_soft_cross_entropy(logits, target_probs, mask, inplace=True)
+    (grad,) = torch.autograd.grad(loss, logits)
+
+    torch.testing.assert_close(backing, original, rtol=0, atol=0)
+    torch.testing.assert_close(loss, ref_loss)
+    torch.testing.assert_close(grad, ref_grad)

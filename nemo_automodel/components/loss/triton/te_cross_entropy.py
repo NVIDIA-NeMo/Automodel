@@ -310,7 +310,8 @@ def cross_entropy_forward(
         _input: Logits of shape [batch, sequence, local_vocab], any strides.
             With ``dist_process_group``, each rank holds an equal vocab shard.
         target: Integer token IDs, ``batch * sequence`` of them in the logits'
-            row order, for example of shape [batch, sequence]; any strides.
+            row order, for example of shape [batch, sequence], any strides.
+            Must use storage disjoint from the logits.
         label_smoothing: Label-smoothing factor; 0.0 disables smoothing.
         reduce_loss: Whether to return the mean over non-ignored tokens instead
             of the per-token loss.
@@ -322,8 +323,8 @@ def cross_entropy_forward(
         Tuple of the float32 loss, of shape [batch, sequence] or a scalar with
         ``reduce_loss``, and a tensor of shape [batch, sequence, local_vocab]
         holding the loss gradient with respect to ``_input``. The gradient
-        overwrites ``_input`` when its rows flatten to a view with unit vocab
-        stride, and goes to a copy otherwise.
+        may overwrite ``_input`` when it flattens to a view with disjoint,
+        individually contiguous rows. Overlapping rows use a copy.
     """
     if not HAVE_TRITON:
         raise ImportError(MISSING_TRITON_MSG)
@@ -343,9 +344,10 @@ def cross_entropy_forward(
 
     # The kernels address row i at i * row stride, so flatten to [rows, vocab]
     # and [rows]. reshape copies only views whose rows are not one stride apart,
-    # such as logits[:, :-1, :] with batch > 1; the vocab must also be unit-stride.
+    # such as logits[:, :-1, :] with batch > 1. The vocab must also be
+    # unit-stride, and rows must be disjoint for the in-place gradient writes.
     _input = _input.reshape(n_rows, V)
-    if _input.stride(-1) != 1:
+    if _input.stride(-1) != 1 or (n_rows > 1 and _input.stride(0) < V):
         _input = _input.contiguous()
     target = target.reshape(n_rows)
 

@@ -241,3 +241,64 @@ def test_te_parallel_cross_entropy_shifted_views_match_pytorch(sliced, reduction
         loss.backward()
         reference.backward()
     torch.testing.assert_close(backing.grad, reference_leaf.grad)
+
+
+@pytest.mark.skipif(not HAVE_TE_PARALLEL_CE, reason=MISSING_TE_PARALLEL_CE_MSG)
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.parametrize("layout", ["contiguous", "padded_rows", "strided_labels", "strided_vocab"])
+def test_te_parallel_cross_entropy_strides_and_buffer_reuse(layout: str) -> None:
+    """Use the declared row and label strides and reuse writable logits when possible."""
+    torch.manual_seed(37)
+    batch, seq, vocab = 2, 5, 7
+    backing = torch.randn(batch, seq, vocab, device="cuda")
+    logits = backing
+    labels = torch.randint(vocab, (batch, seq), device="cuda")
+    if layout == "padded_rows":
+        backing = F.pad(backing, (0, 3), value=0.37)
+        logits = backing[..., :vocab]
+    elif layout == "strided_labels":
+        labels = torch.stack((labels, (labels + 1) % vocab), dim=-1)[..., 0]
+    elif layout == "strided_vocab":
+        backing = torch.stack((backing, torch.zeros_like(backing)), dim=-1).flatten(-2)
+        logits = backing[..., ::2]
+
+    original = backing.clone()
+    ref_logits = logits.clone().requires_grad_()
+    logits.requires_grad_()
+    weights = torch.linspace(0.1, 0.9, batch * seq, device="cuda").view(batch, seq)
+    ref_loss = F.cross_entropy(ref_logits.flatten(0, 1), labels.flatten(), reduction="none").view_as(labels)
+    (ref_grad,) = torch.autograd.grad(ref_loss, ref_logits, grad_outputs=weights)
+
+    loss = TEParallelCrossEntropy(reduction="none")(logits, labels)
+    (grad,) = torch.autograd.grad(loss, logits, grad_outputs=weights)
+
+    torch.testing.assert_close(loss, ref_loss)
+    torch.testing.assert_close(grad, ref_grad)
+    if layout == "strided_vocab":
+        torch.testing.assert_close(backing, original, rtol=0, atol=0)
+    else:
+        torch.testing.assert_close(logits.detach(), ref_grad)
+        if layout == "padded_rows":
+            torch.testing.assert_close(backing[..., vocab:], original[..., vocab:], rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not HAVE_TE_PARALLEL_CE, reason=MISSING_TE_PARALLEL_CE_MSG)
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.parametrize("row_stride", [0, 1])
+def test_te_parallel_cross_entropy_copies_overlapping_logits_rows(row_stride: int) -> None:
+    """Overlapping token rows need separate gradient storage, even with unit vocabulary stride."""
+    backing = torch.tensor([2.0, 0.0, 1.0], device="cuda", requires_grad=True)
+    labels = torch.tensor([[0, 1]], device="cuda")
+    original = backing.detach().clone()
+    ref_backing = original.clone().requires_grad_()
+    ref_logits = ref_backing.as_strided((1, 2, 2), (3, row_stride, 1))
+    ref_loss = F.cross_entropy(ref_logits.reshape(2, 2), labels.reshape(2), reduction="sum")
+    (ref_grad,) = torch.autograd.grad(ref_loss, ref_backing)
+
+    logits = backing.as_strided((1, 2, 2), (3, row_stride, 1))
+    loss = TEParallelCrossEntropy(reduction="sum")(logits, labels)
+    (grad,) = torch.autograd.grad(loss, backing)
+
+    torch.testing.assert_close(backing, original, rtol=0, atol=0)
+    torch.testing.assert_close(loss, ref_loss)
+    torch.testing.assert_close(grad, ref_grad)
