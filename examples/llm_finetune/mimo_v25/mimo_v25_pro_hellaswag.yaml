@@ -69,7 +69,6 @@ model:
     # Select this implementation without replacing the shared V2.6 registration.
     architectures: [MiMoV25ForCausalLM]
   trust_remote_code: false
-  load_base_model: true
   backend:
     _target_: nemo_automodel.components.models.common.BackendConfig
     attn: sdpa
