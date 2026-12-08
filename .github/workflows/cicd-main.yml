@@ -121,6 +121,10 @@ jobs:
         run: |
           source ./venv/bin/activate
           uv run --active python tools/lint_test_rendezvous.py
+      - name: Require Transformers references to exist in the pinned release
+        run: |
+          source ./venv/bin/activate
+          uv run --active python tools/lint_transformers_pin.py
 
   import_linting:
     needs: [pre-flight]

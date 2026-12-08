@@ -68,11 +68,14 @@ symlinked into `.claude/skills/`.
   `ConfigNode`/`RecipeConfig` boundary. New config fields get
   backward-compatible defaults. Recipes stay thin orchestrators that compose
   `config.build(...)` results through public component APIs.
-- Register new models in `MODEL_ARCH_MAPPING` (`_transformers/registry.py`). If
-  the installed Transformers might lack the `model_type`, also add it to
-  `_CUSTOM_CONFIG_REGISTRATIONS` with a test that resolves a checkpoint-style
-  `config.json`. Layers take kernels from `BackendConfig`; never hard-code a
-  backend. Details: `nemo-automodel-model-onboarding`.
+- Register new models in `MODEL_ARCH_MAPPING` (`_transformers/registry.py`).
+  Model support must run on the pinned Transformers: do not raise the pin to
+  onboard a model. If the pinned release lacks the `model_type`, add a local
+  config to `_CUSTOM_CONFIG_REGISTRATIONS` with a test that resolves a
+  checkpoint-style `config.json`, and do not import or `importorskip` the
+  upstream model module (`tools/lint_transformers_pin.py` checks this). Layers
+  take kernels from `BackendConfig`; never hard-code a backend. Details:
+  `nemo-automodel-model-onboarding`.
 - Copied or adapted external code needs recorded provenance; see
   [code provenance](CODING_GUIDELINES.md#code-provenance).
 
