@@ -483,41 +483,28 @@ class FakeDionConfig:
 
 class TestBuildDionOptimizer:
     """``build_dion_optimizer`` reads its settings off the passed config and returns
-    ``(param_groups, mesh_kwargs)``; it does not instantiate the optimizer (the
-    typed config assembles its own kwargs, splatting ``mesh_kwargs``, and
-    instantiates)."""
+    ``(param_groups, mesh)``; it does not instantiate the optimizer (the typed
+    config passes ``mesh`` to its constructor by name and instantiates)."""
 
-    def _build(self, monkeypatch, config, model=None, mesh=None, mesh_kwarg="distributed_mesh"):
+    def _build(self, monkeypatch, config, model=None, mesh=None):
         from nemo_automodel.components.optim import dion as optim_dion
 
         monkeypatch.setattr(optim_dion, "_import_error", None, raising=False)
         if model is None:
             model = TinyModel()
-        return optim_dion.build_dion_optimizer(config, model, device_mesh=mesh, mesh_kwarg=mesh_kwarg)
+        return optim_dion.build_dion_optimizer(config, model, device_mesh=mesh)
 
-    def test_returns_param_groups_and_mesh_kwargs(self, monkeypatch):
-        param_groups, mesh_kwargs = self._build(monkeypatch, FakeDionConfig(lr=1e-3, weight_decay=0.05))
+    def test_returns_param_groups_and_mesh(self, monkeypatch):
+        param_groups, resolved = self._build(monkeypatch, FakeDionConfig(lr=1e-3, weight_decay=0.05))
         assert isinstance(param_groups, list)
         assert len(param_groups) >= 2
-        assert mesh_kwargs == {}
+        assert resolved is None
 
     def test_resolves_1d_mesh(self, monkeypatch):
-        """A 1-D device mesh is returned as-is, keyed under ``mesh_kwarg``."""
+        """A 1-D device mesh is returned as-is."""
         mesh = FakeMesh({"dp_replicate": object(), "dp_shard_cp": object()}, ndim=1)
-        _, mesh_kwargs = self._build(monkeypatch, FakeDionConfig(), mesh=mesh)
-        assert mesh_kwargs == {"distributed_mesh": mesh}
-
-    def test_mesh_kwarg_arg_controls_key(self, monkeypatch):
-        """The ``mesh_kwarg`` argument controls the key the mesh is returned under."""
-        mesh = FakeMesh({}, ndim=1)
-        _, mesh_kwargs = self._build(monkeypatch, FakeDionConfig(), mesh=mesh, mesh_kwarg="outer_shard_mesh")
-        assert mesh_kwargs == {"outer_shard_mesh": mesh}
-
-    def test_mesh_kwarg_none_omits_mesh(self, monkeypatch):
-        """``mesh_kwarg=None`` never includes the mesh, even when one is provided."""
-        mesh = FakeMesh({}, ndim=1)
-        _, mesh_kwargs = self._build(monkeypatch, FakeDionConfig(), mesh=mesh, mesh_kwarg=None)
-        assert mesh_kwargs == {}
+        _, resolved = self._build(monkeypatch, FakeDionConfig(), mesh=mesh)
+        assert resolved is mesh
 
     def test_resolves_native_dp_shard_from_cp1_multidim(self, monkeypatch):
         """A cp=1 multi-dim mesh is reduced to its native 1-D dp_shard submesh."""
@@ -531,13 +518,13 @@ class TestBuildDionOptimizer:
             ndim=5,
             mesh_dim_names=("dp_replicate", "dp_shard", "cp"),
         )
-        _, mesh_kwargs = self._build(monkeypatch, FakeDionConfig(), mesh=mesh)
-        assert mesh_kwargs == {"distributed_mesh": dp_shard}
+        _, resolved = self._build(monkeypatch, FakeDionConfig(), mesh=mesh)
+        assert resolved is dp_shard
 
-    def test_none_mesh_returns_empty(self, monkeypatch):
-        """device_mesh=None yields no mesh kwargs."""
-        _, mesh_kwargs = self._build(monkeypatch, FakeDionConfig(), mesh=None)
-        assert mesh_kwargs == {}
+    def test_none_mesh_returns_none(self, monkeypatch):
+        """device_mesh=None resolves to no mesh."""
+        _, resolved = self._build(monkeypatch, FakeDionConfig(), mesh=None)
+        assert resolved is None
 
     def test_import_error_raises(self, monkeypatch):
         from nemo_automodel.components.optim import dion as optim_dion

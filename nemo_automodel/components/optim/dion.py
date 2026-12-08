@@ -206,18 +206,17 @@ def build_dion_optimizer(
     model: nn.Module,
     *,
     device_mesh: Any | None = None,
-    mesh_kwarg: str | None = "distributed_mesh",
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], DeviceMesh | None]:
     """
     Build the parameter groups and resolve the device mesh for a Dion-family
     optimizer.
 
-    This does not instantiate the optimizer; it returns ``(param_groups,
-    mesh_kwargs)`` so the caller (a typed config in
-    :mod:`nemo_automodel.components.optim.optimizer`) can assemble its own
-    constructor kwargs and instantiate the optimizer itself.  ``mesh_kwargs`` is a
-    dict that maps ``mesh_kwarg`` to the resolved mesh (or is empty when there is
-    no mesh), ready to splat into the optimizer constructor.
+    This does not instantiate the optimizer; it returns ``(param_groups, mesh)``
+    so the caller (a typed config in
+    :mod:`nemo_automodel.components.optim.optimizer`) can instantiate the
+    optimizer itself, passing ``mesh`` to the constructor argument that takes it
+    (``distributed_mesh`` for Muon/Muown/Dion2/NorMuon, ``outer_shard_mesh`` for
+    legacy Dion).
 
     The parameter-grouping settings are read off ``config``: ``lr``,
     ``weight_decay``, ``scalar_opt``, ``scalar_betas``, ``scalar_eps``
@@ -229,14 +228,10 @@ def build_dion_optimizer(
         model: Model whose parameters are to be optimized.
         device_mesh: Optional DeviceMesh for FSDP/TP. When non-empty it is
             resolved to a 1-D Dion submesh.
-        mesh_kwarg: Name of the constructor argument that receives the resolved
-            mesh (``"distributed_mesh"`` for Muon/Dion2/NorMuon,
-            ``"outer_shard_mesh"`` for legacy Dion).  Set to ``None`` to never
-            include the mesh.
 
     Returns:
-        A ``(param_groups, mesh_kwargs)`` tuple: the per-group parameter dicts and
-        the mesh constructor kwargs (``{mesh_kwarg: mesh}`` or ``{}``).
+        A ``(param_groups, mesh)`` tuple: the per-group parameter dicts and the
+        resolved mesh (see :func:`get_dion_mesh`), or ``None`` without one.
     """
     if _import_error:
         raise RuntimeError("Failed to import Dion. Please install Dion.") from _import_error
@@ -269,9 +264,6 @@ def build_dion_optimizer(
     )
 
     dion_mesh = get_dion_mesh(device_mesh)
-    mesh_kwargs: dict[str, Any] = {}
-    if mesh_kwarg is not None and dion_mesh is not None:
-        mesh_kwargs[mesh_kwarg] = dion_mesh
 
     logger.info(f"[Dion] Built {len(param_groups)} param groups:")
     for i, pg in enumerate(param_groups):
@@ -281,4 +273,4 @@ def build_dion_optimizer(
         lr_override = pg.get("lr", "default")
         logger.info(f"  Group {i}: algo={algo}, params={n_params}, elements={n_elements:,}, lr={lr_override}")
 
-    return param_groups, mesh_kwargs
+    return param_groups, dion_mesh
