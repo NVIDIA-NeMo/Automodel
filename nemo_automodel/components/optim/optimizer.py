@@ -338,7 +338,7 @@ class FusedAdamConfig(OptimizerConfig):
     adam_w_mode: bool = True
     bias_correction: bool = True
     master_weights: bool = True
-    master_weight_dtype: str | None = None
+    master_weight_dtype: str = "torch.float32"
 
     def _build_optimizer(
         self, params: list[torch.Tensor] | list[dict[str, Any]], *, foreach: bool | None = None
@@ -358,9 +358,7 @@ class FusedAdamConfig(OptimizerConfig):
         from transformer_engine.pytorch.optimizers import FusedAdam
 
         kwargs = self._constructor_kwargs()
-        master_weight_dtype = kwargs.pop("master_weight_dtype", None)
-        if master_weight_dtype is not None:
-            master_weight_dtype = dtype_from_str(master_weight_dtype)
+        master_weight_dtype = dtype_from_str(kwargs.pop("master_weight_dtype"))
         # Parameters whose local FSDP2 shard is empty stay in the optimizer, so every rank holds the
         # same parameter list. ``state_dict()`` keys optimizer state by parameter position, and a
         # checkpoint saved from those keys (PEFT with expert parallelism or quantized parameters)
