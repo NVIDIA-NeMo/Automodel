@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import weakref
+
 import pytest
 import torch
 
@@ -261,6 +263,54 @@ def test_compiled_path_skips_chunk_loop_and_matches_eager(restore_rw_cores, monk
     torch.testing.assert_close(x_c.grad, x_e.grad, rtol=0.0, atol=5e-7)
     torch.testing.assert_close(p_c.grad, p_e.grad, rtol=1e-6, atol=5e-6)
     assert calls == {"fwd": 1, "bwd_x": 1, "bwd_p": 1}
+
+
+def test_compiled_backward_releases_expert_output_before_input_gradient(monkeypatch):
+    """A retained graph keeps the expert output for its second backward."""
+    torch.manual_seed(42)
+    x = torch.randn(64, 32, requires_grad=True)
+    probs = torch.rand(64, 1, requires_grad=True)
+    grad_out = torch.randn_like(x)
+    packed_expert_outputs = []
+    live_at_input_gradient = []
+
+    def pack(tensor):
+        packed = tensor.detach()
+        if tensor.shape == x.shape:
+            packed_expert_outputs.append(weakref.ref(packed))
+        return packed
+
+    def input_gradient(*args):
+        live_at_input_gradient.append(packed_expert_outputs[0]() is not None)
+        return _rw_bwd_x_core(*args)
+
+    monkeypatch.setattr(experts_mod, "_RW_CORES_COMPILED", True)
+    monkeypatch.setattr(experts_mod, "_rw_bwd_x_dispatch", input_gradient)
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+        output = _RouterWeightMulFunction.apply(x, probs, x.dtype, True)
+
+    expected = (grad_out * probs.detach(), (grad_out * x.detach()).sum(-1, keepdim=True))
+    for retain_graph in (True, False):
+        actual = torch.autograd.grad(output, (x, probs), grad_out, retain_graph=retain_graph)
+        torch.testing.assert_close(actual, expected)
+    assert live_at_input_gradient == [True, False]
+
+
+def test_router_backward_preserves_outer_graph_compilation(monkeypatch):
+    """AOTAutograd owns saved tensor lifetimes when it captures the outer graph."""
+    monkeypatch.setattr(experts_mod, "_RW_CORES_COMPILED", True)
+
+    @torch.compile(backend="aot_eager", fullgraph=True)
+    def weight(x, probs):
+        return _RouterWeightMulFunction.apply(x, probs, x.dtype, True)
+
+    x = torch.arange(12, dtype=torch.float32).reshape(4, 3).requires_grad_()
+    probs = torch.rand(4, 1, requires_grad=True)
+    out = weight(x, probs)
+    for retain in (True, False):
+        grad_x, grad_probs = torch.autograd.grad(out.sum(), (x, probs), retain_graph=retain)
+        torch.testing.assert_close(grad_x, probs.expand_as(x))
+        torch.testing.assert_close(grad_probs, x.sum(-1, keepdim=True))
 
 
 def test_compiled_path_zero_rows_fall_back_to_eager(restore_rw_cores):
