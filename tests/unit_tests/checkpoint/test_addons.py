@@ -25,6 +25,7 @@ from torch.nn.parallel import DistributedDataParallel
 from nemo_automodel.components._peft.lora import PeftConfig, apply_lora_to_linear_modules
 from nemo_automodel.components.checkpoint.addons import (
     ConsolidatedHFAddon,
+    PeftAddon,
     _check_modules_to_save_cover_exported_tensors,
     _extract_modules_to_save,
     _extract_target_modules,
@@ -196,6 +197,34 @@ def test_consolidated_hf_addon_uses_standard_metadata_when_exporter_declines_wit
     assert (metadata_dir / "config.json").is_file()
 
 
+def test_consolidated_hf_addon_pre_save_requires_metadata_dir():
+    with pytest.raises(ValueError, match="hf_metadata_dir"):
+        ConsolidatedHFAddon().pre_save(
+            model_state=ModelState(nn.Linear(2, 2)),
+            hf_metadata_dir=None,
+            fqn_to_file_index_mapping={},
+            original_model_path=None,
+        )
+
+
+def test_consolidated_hf_addon_post_save_requires_metadata_path_when_consolidating(tmp_path):
+    ConsolidatedHFAddon().post_save(consolidated_path=None, hf_metadata_path=None)
+    with pytest.raises(ValueError, match="hf_metadata_path"):
+        ConsolidatedHFAddon().post_save(consolidated_path=str(tmp_path), hf_metadata_path=None)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_peft_addon_pre_save_requires_peft_config(tmp_path):
+    with pytest.raises(ValueError, match="peft_config"):
+        PeftAddon().pre_save(
+            model_path=str(tmp_path),
+            model_state=ModelState(nn.Linear(2, 2)),
+            peft_config=None,
+            original_model_path=None,
+        )
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_model_state_keeps_lm_head_when_storage_not_shared():
     """Config-tied model with a separate lm_head keeps lm_head.weight on save.
 
@@ -324,33 +353,25 @@ class TestExtractTargetModules:
         assert "model.layers.0.self_attn.o_proj" in result
         assert "model.layers.0.mlp.down_proj" in result
 
-    def test_qkv_proj_expanded(self):
-        """qkv_proj is expanded to q_proj, k_proj, v_proj."""
+    def test_qkv_proj_kept_fused(self):
+        """qkv_proj keeps the fused name its LoRA tensors are exported under."""
         model = _make_model_with_named_modules(
             [
                 "model.layers.0.self_attn.qkv_proj.lora_A",
                 "model.layers.0.self_attn.qkv_proj.lora_B",
             ]
         )
-        result = _extract_target_modules(model)
-        assert "model.layers.0.self_attn.q_proj" in result
-        assert "model.layers.0.self_attn.k_proj" in result
-        assert "model.layers.0.self_attn.v_proj" in result
-        # Combined name should NOT appear
-        assert all("qkv_proj" not in m for m in result)
+        assert _extract_target_modules(model) == ["model.layers.0.self_attn.qkv_proj"]
 
-    def test_gate_up_proj_expanded(self):
-        """gate_up_proj is expanded to gate_proj, up_proj."""
+    def test_gate_up_proj_kept_fused(self):
+        """gate_up_proj keeps the fused name its LoRA tensors are exported under."""
         model = _make_model_with_named_modules(
             [
                 "model.layers.0.mlp.gate_up_proj.lora_A",
                 "model.layers.0.mlp.gate_up_proj.lora_B",
             ]
         )
-        result = _extract_target_modules(model)
-        assert "model.layers.0.mlp.gate_proj" in result
-        assert "model.layers.0.mlp.up_proj" in result
-        assert all("gate_up_proj" not in m for m in result)
+        assert _extract_target_modules(model) == ["model.layers.0.mlp.gate_up_proj"]
 
     def test_mixed_combined_and_regular(self):
         """Mixed combined and regular module names."""
@@ -364,28 +385,21 @@ class TestExtractTargetModules:
         )
         result = _extract_target_modules(model)
         expected = {
-            "model.layers.0.self_attn.q_proj",
-            "model.layers.0.self_attn.k_proj",
-            "model.layers.0.self_attn.v_proj",
+            "model.layers.0.self_attn.qkv_proj",
             "model.layers.0.self_attn.o_proj",
-            "model.layers.0.mlp.gate_proj",
-            "model.layers.0.mlp.up_proj",
+            "model.layers.0.mlp.gate_up_proj",
             "model.layers.0.mlp.down_proj",
         }
         assert set(result) == expected
 
     def test_torch_compile_prefix_stripped(self):
-        """_orig_mod. prefix from torch.compile is stripped before expansion."""
+        """_orig_mod. prefix from torch.compile is stripped."""
         model = _make_model_with_named_modules(
             [
                 "_orig_mod.model.layers.0.self_attn.qkv_proj.lora_A",
             ]
         )
-        result = _extract_target_modules(model)
-        assert "model.layers.0.self_attn.q_proj" in result
-        assert "model.layers.0.self_attn.k_proj" in result
-        assert "model.layers.0.self_attn.v_proj" in result
-        assert all("_orig_mod" not in m for m in result)
+        assert _extract_target_modules(model) == ["model.layers.0.self_attn.qkv_proj"]
 
     def test_result_is_sorted(self):
         """Return value is sorted."""
@@ -439,6 +453,26 @@ class TestExtractTargetModules:
         assert "model.layers.0.block_sparse_moe.experts.0.gate_proj" in result
         assert "model.layers.0.self_attn.q_proj" in result
         assert all(".mlp.experts." not in m for m in result)
+
+    def test_adapter_target_module_split_applied(self):
+        """An adapter overriding map_peft_target_modules_to_hf replaces one entry with several.
+
+        An adapter that saves a fused projection's LoRA tensors under the projections it fuses
+        converts one native module to several saved ones, so target_modules lists those.
+        """
+
+        class _SplittingAdapter(_StubStateDictAdapter):
+            def map_peft_target_modules_to_hf(self, name: str, *, v4_compatible: bool = False) -> list[str]:
+                parent, _, leaf = name.rpartition(".")
+                return [f"{parent}.{part}" for part in ("first", "second")] if leaf == "fused" else [name]
+
+        model = _make_model_with_named_modules(["layers.0.attn.fused.lora_A", "layers.0.attn.out.lora_A"])
+        model.state_dict_adapter = _SplittingAdapter()
+        assert _extract_target_modules(model) == [
+            "layers.0.attn.first",
+            "layers.0.attn.out",
+            "layers.0.attn.second",
+        ]
 
     def test_adapter_without_override_keeps_target_modules_unchanged(self):
         """Adapters that don't rename modules inherit the identity default."""

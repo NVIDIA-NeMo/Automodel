@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import collections
 import copy
 import gc
 
@@ -49,6 +50,30 @@ def test_construction_moves_targets_out_of_native_and_shares_groups():
     assert opt.state is opt.native.state
     assert opt.param_groups[0]["update_count"] == 0
     assert opt.param_groups[0]["sketch_settings"]["rank"] == 3
+
+
+def test_frozen_targets_are_not_updated():
+    model = nn.ModuleDict({"q_proj": nn.Linear(2, 2, bias=False), "k_proj": nn.Linear(2, 2, bias=False)})
+    with torch.no_grad():
+        model["q_proj"].weight.fill_(1.0)
+        model["k_proj"].weight.fill_(1.0)
+    model["q_proj"].requires_grad_(False)
+
+    native = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=0.1, weight_decay=0.0)
+    opt = GradientSketchOptimizer(
+        model,
+        native,
+        SketchSettings(rank=2, target_modules=("q_proj", "k_proj"), optimizer="sgd"),
+    )
+    assert [layer.name for layer in opt.layers] == ["k_proj"]
+
+    x = torch.tensor([[1.0, 2.0]])
+    (model["q_proj"](x) + model["k_proj"](x)).sum().backward()
+    opt.synchronize_and_clip(None, None)
+    opt.step()
+
+    torch.testing.assert_close(model["q_proj"].weight, torch.ones_like(model["q_proj"].weight))
+    assert not torch.allclose(model["k_proj"].weight, torch.ones_like(model["k_proj"].weight))
 
 
 def test_requires_fresh_single_group_native():
@@ -333,15 +358,24 @@ def test_bf16_fused_expert_master_is_stored_3d_and_updated_as_rows():
 def test_backward_leaves_no_cyclic_garbage():
     net, opt = _build()
     _backward(net)
-    gc.collect()
+    # Garbage left by earlier tests can take several collections to drain: a finalizer run by one
+    # collection may drop the last reference to another cycle (e.g. Dynamo tracing state of a
+    # torch.compile test on PyTorch 2.15). Measure only cycles this backward creates.
+    while gc.collect():
+        pass
     gc.disable()
+    # Keep what the collector finds so a failure names the leaked types.
+    gc.set_debug(gc.DEBUG_SAVEALL)
     try:
         for _ in range(3):
             _backward(net)
         unreachable = gc.collect()
+        leaked = collections.Counter(f"{type(obj).__module__}.{type(obj).__qualname__}" for obj in gc.garbage)
     finally:
+        gc.set_debug(0)
+        gc.garbage.clear()
         gc.enable()
-    assert unreachable == 0
+    assert unreachable == 0, leaked.most_common(20)
 
 
 @pytest.mark.parametrize("placements", ["replicate", "two_shards"])

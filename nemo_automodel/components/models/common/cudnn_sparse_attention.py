@@ -305,25 +305,34 @@ class _CudnnSparseAttention(torch.autograd.Function):
         lse_input = lse
         indices_kernel = indices
         topk_length_kernel = topk_length
-        used_dummy = False
         if valid_row_indices is not None:
             if valid_row_indices.numel() == 0:
-                used_dummy = True
-                q_input = torch.zeros_like(q[:1])
-                out_input = torch.zeros_like(out[:1])
-                # zeros_like preserves a head-major gradient's ambiguous size-one stride;
-                # cuDNN's CuTe conversion requires a canonical contiguous dummy layout.
-                grad_input = grad_output.new_zeros((1, *grad_output.shape[1:]))
-                lse_input = torch.zeros_like(lse[:1])
-                indices_kernel = torch.zeros_like(indices[:1])
-                topk_length_kernel = torch.ones_like(topk_length[:1])
-            else:
-                q_input = q.index_select(0, valid_row_indices)
-                out_input = out.index_select(0, valid_row_indices)
-                grad_input = grad_output.index_select(0, valid_row_indices)
-                lse_input = lse.index_select(0, valid_row_indices)
-                indices_kernel = indices.index_select(0, valid_row_indices)
-                topk_length_kernel = topk_length.index_select(0, valid_row_indices)
+                # No local query attends to any key (a context-parallel shard made of pack padding, for
+                # example): every gradient is zero and nothing runs. The SM100 backward rejects the
+                # size-1 dummy tensors this branch used to build ("stride_order is not consistent"), and the
+                # zero latent gradient still takes part in the CP reduce-scatter of the gathered K/V.
+                grad_sink = (
+                    torch.zeros(q.shape[1], dtype=torch.float32, device=q.device)
+                    if ctx.has_sink and ctx.needs_input_grad[8]
+                    else None
+                )
+                return (
+                    torch.zeros_like(q),
+                    torch.zeros_like(kv).unsqueeze(1),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    grad_sink,
+                )
+            q_input = q.index_select(0, valid_row_indices)
+            out_input = out.index_select(0, valid_row_indices)
+            grad_input = grad_output.index_select(0, valid_row_indices)
+            lse_input = lse.index_select(0, valid_row_indices)
+            indices_kernel = indices.index_select(0, valid_row_indices)
+            topk_length_kernel = topk_length.index_select(0, valid_row_indices)
 
         # cuDNN supports native H96 (including D576); only FlashMLA forward needs head padding.
         backward_heads = 96 if q.shape[1] == 96 else ctx.padded_heads
@@ -354,9 +363,8 @@ class _CudnnSparseAttention(torch.autograd.Function):
         if valid_row_indices is None:
             grad_q = result["dq"][:, : q.shape[1]].contiguous()
         else:
-            grad_q_valid = result["dq"][:0, : q.shape[1]] if used_dummy else result["dq"][:, : q.shape[1]]
             grad_q = torch.zeros_like(q)
-            grad_q.index_copy_(0, valid_row_indices, grad_q_valid)
+            grad_q.index_copy_(0, valid_row_indices, result["dq"][:, : q.shape[1]])
         grad_kv = result["dkv"].unsqueeze(1).contiguous()
         grad_sink = None
         if ctx.has_sink and ctx.needs_input_grad[8]:
@@ -365,6 +373,45 @@ class _CudnnSparseAttention(torch.autograd.Function):
                 raise RuntimeError("cuDNN sparse attention backward did not return d_sink for the attention sink.")
             grad_sink = d_sink[: q.shape[1]].to(torch.float32).contiguous()
         return grad_q, grad_kv, None, None, None, None, None, None, grad_sink
+
+
+def cudnn_indexer_scores(
+    queries: torch.Tensor,
+    pool_keys: torch.Tensor,
+    weights: torch.Tensor,
+    query_positions: torch.Tensor,
+    *,
+    pool_size: int,
+    scale: float,
+) -> torch.Tensor:
+    """Compute head-reduced index scores without the per-head score workspace.
+
+    Args:
+        queries: BF16 index queries [1, queries, index_heads, index_head_dim].
+        pool_keys: BF16 compressed keys [pools, index_head_dim].
+        weights: Unscaled BF16 head weights [1, queries, index_heads].
+        query_positions: Contiguous document-local positions [queries].
+        pool_size: Number of raw document tokens represented by one pool.
+        scale: Positive combined query-key and head-reduction scale.
+
+    Returns:
+        FP32 scores [1, queries, pools], with invisible pools masked to -inf.
+    """
+    if not _HAS_CUDNN_DSA:
+        raise RuntimeError("The cuDNN indexer requires nvidia-cudnn-frontend with DSA support.")
+    _require_cuda_tensors("cuDNN indexer", queries, pool_keys, weights, query_positions)
+    if any(tensor.dtype != torch.bfloat16 for tensor in (queries, pool_keys, weights)):
+        raise TypeError("cuDNN indexer queries, pool keys, and unscaled weights must be BF16.")
+    if queries.shape[1] == 0 or pool_keys.shape[0] == 0:
+        return queries.new_empty((1, queries.shape[1], pool_keys.shape[0]), dtype=torch.float32)
+    return _CUDNN_DSA.indexer_forward_wrapper(
+        queries.contiguous(),
+        pool_keys.unsqueeze(0).unsqueeze(2).contiguous(),
+        weights.contiguous(),
+        ratio=pool_size,
+        q_causal_offsets=query_positions[:1].to(torch.int32),
+        sm_scale=scale,
+    )["scores"]
 
 
 def cudnn_sparse_attention(
@@ -479,4 +526,9 @@ def cudnn_sparse_attention(
     )
 
 
-__all__ = ["cudnn_sparse_attention", "is_cudnn_sparse_attention_available", "plan_sparse_indices"]
+__all__ = [
+    "cudnn_indexer_scores",
+    "cudnn_sparse_attention",
+    "is_cudnn_sparse_attention_available",
+    "plan_sparse_indices",
+]

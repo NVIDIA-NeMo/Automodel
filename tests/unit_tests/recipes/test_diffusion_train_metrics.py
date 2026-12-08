@@ -16,6 +16,7 @@ import logging
 import os
 import sys
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
@@ -114,7 +115,12 @@ def test_build_transformer_engine_fp8_recipe_dispatches_recipe_names(monkeypatch
             self.amax_compute_algo = amax_compute_algo
 
     class Float8CurrentScaling:
-        pass
+        def __init__(self, *, fp8_gemm_fprop):
+            self.fp8_gemm_fprop = fp8_gemm_fprop
+
+    class MMParams:
+        def __init__(self, *, use_split_accumulator):
+            self.use_split_accumulator = use_split_accumulator
 
     class MXFP8BlockScaling:
         pass
@@ -122,6 +128,7 @@ def test_build_transformer_engine_fp8_recipe_dispatches_recipe_names(monkeypatch
     recipe_classes = {
         "DelayedScaling": DelayedScaling,
         "Float8CurrentScaling": Float8CurrentScaling,
+        "MMParams": MMParams,
         "MXFP8BlockScaling": MXFP8BlockScaling,
     }
 
@@ -142,6 +149,12 @@ def test_build_transformer_engine_fp8_recipe_dispatches_recipe_names(monkeypatch
         amax_history_len=32,
         amax_compute_algo="max",
     )
+    current_split = diffusion_train._build_transformer_engine_fp8_recipe(
+        "current",
+        amax_history_len=32,
+        amax_compute_algo="max",
+        fprop_split_accumulator=True,
+    )
     mxfp8 = diffusion_train._build_transformer_engine_fp8_recipe(
         "mx",
         amax_history_len=32,
@@ -152,6 +165,8 @@ def test_build_transformer_engine_fp8_recipe_dispatches_recipe_names(monkeypatch
     assert delayed.amax_history_len == 32
     assert delayed.amax_compute_algo == "max"
     assert isinstance(current, Float8CurrentScaling)
+    assert current.fp8_gemm_fprop.use_split_accumulator is False
+    assert current_split.fp8_gemm_fprop.use_split_accumulator is True
     assert isinstance(mxfp8, MXFP8BlockScaling)
 
 
@@ -337,15 +352,21 @@ def test_diffusion_recipe_enables_hunyuan_flash_varlen_mask_optimization_before_
     enable_optimization.assert_called_once_with()
 
 
-def test_diffusion_recipe_reseeds_rng_by_dp_rank_when_cp_enabled(monkeypatch):
-    """With cp_size > 1 all CP peers must draw identical noise/timesteps: the
-    recipe re-seeds every RNG with seed + dp_rank (unranked) after the mesh is
-    built, so CP peers match while DP ranks stay decorrelated."""
+@pytest.mark.parametrize(("tp_size", "cp_size"), [(1, 2), (2, 1)])
+def test_diffusion_recipe_reseeds_rng_by_dp_rank_for_tp_or_cp(monkeypatch, tp_size, cp_size):
+    """With tp_size > 1 or cp_size > 1, peers sharing a batch re-seed RNG by dp_rank."""
     _patch_lightweight_diffusion_recipe_setup(monkeypatch)
+    mesh_context = MagicMock(
+        spec=diffusion_train.MeshContext,
+        tp_size=tp_size,
+        cp_size=cp_size,
+        device_mesh=None,
+        moe_mesh=None,
+    )
     monkeypatch.setattr(
         diffusion_train,
         "build_diffusion_pipeline",
-        MagicMock(return_value=(SimpleNamespace(transformer=nn.Linear(1, 1)), diffusion_train.MeshContext())),
+        MagicMock(return_value=(SimpleNamespace(transformer=nn.Linear(1, 1)), mesh_context)),
     )
     init_all_rng = MagicMock()
     monkeypatch.setattr(diffusion_train, "init_all_rng", init_all_rng)
@@ -355,19 +376,18 @@ def test_diffusion_recipe_reseeds_rng_by_dp_rank_when_cp_enabled(monkeypatch):
             adapter_type="simple",
             attention_backend=None,
             optimize_hunyuan_flash_varlen_mask=False,
-            fsdp={"cp_size": 2},
         )
     )
+    monkeypatch.setattr(recipe, "_get_dp_rank", lambda: 3)
 
     with pytest.raises(ValueError, match="checkpoint config is required"):
         recipe.setup()
 
-    assert recipe.cp_size == 2
-    # dist is not initialized in the harness, so dp_rank resolves to 0.
-    init_all_rng.assert_called_once_with(recipe.seed + 0, ranked=False)
+    assert recipe.cp_size == cp_size
+    init_all_rng.assert_called_once_with(recipe.seed + 3, ranked=False)
 
 
-def test_diffusion_recipe_does_not_reseed_rng_without_cp(monkeypatch):
+def test_diffusion_recipe_does_not_reseed_rng_without_model_parallelism(monkeypatch):
     _patch_lightweight_diffusion_recipe_setup(monkeypatch)
     monkeypatch.setattr(
         diffusion_train,
@@ -390,6 +410,76 @@ def test_diffusion_recipe_does_not_reseed_rng_without_cp(monkeypatch):
 
     assert recipe.cp_size == 1
     init_all_rng.assert_not_called()
+
+
+def _tp_flow_inputs_worker(rank: int, tmp_path: Path) -> None:
+    os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
+    torch.distributed.init_process_group(
+        "gloo",
+        init_method=f"file://{tmp_path / 'rendezvous'}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        cfg = ConfigNode(
+            {
+                "dist_env": {"backend": "gloo"},
+                "model": {
+                    "pretrained_model_name_or_path": "dummy-model",
+                    "torch_dtype": "float32",
+                    "compute_dtype": "float32",
+                },
+                "fsdp": {"tp_size": 2, "dp_size": 1},
+                "optimizer": {"_target_": "torch.optim.AdamW", "lr": 1.0e-4},
+                "step_scheduler": {"num_epochs": 1, "local_batch_size": 1, "global_batch_size": 1},
+                "flow_matching": {"adapter_type": "simple"},
+                "data": {
+                    "dataloader": {
+                        "_target_": "nemo_automodel.components.datasets.diffusion.build_mock_dataloader",
+                        "length": 2,
+                    }
+                },
+                "checkpoint": {"enabled": False, "checkpoint_dir": str(tmp_path / "checkpoints")},
+            }
+        )
+        recipe = TrainDiffusionRecipe(cfg)
+        with patch.object(
+            diffusion_train.NeMoAutoDiffusionPipeline,
+            "from_pretrained",
+            staticmethod(lambda *_args, **_kwargs: SimpleNamespace(transformer=nn.Linear(1, 1))),
+        ):
+            recipe.setup()
+        latents = torch.ones(1, 2, 1, 2, 2)
+        batch = {"video_latents": latents, "text_embeddings": torch.ones(1, 2, 4)}
+        capture = MagicMock(return_value=(torch.zeros_like(latents),))
+        for step in range(2):
+            recipe.flow_matching_pipeline.step(
+                capture,
+                batch,
+                device=recipe.device,
+                dtype=torch.float32,
+                global_step=step,
+                collect_metrics=False,
+                check_loss=False,
+            )
+            for name in ("hidden_states", "timestep"):
+                value = capture.call_args.kwargs[name]
+                peers = [torch.empty_like(value) for _ in range(2)]
+                torch.distributed.all_gather(peers, value.contiguous())
+                torch.testing.assert_close(peers[0], peers[1], rtol=0, atol=0, msg=f"{name} differed on TP peers")
+        assert not torch.equal(
+            capture.call_args_list[0].kwargs["timestep"], capture.call_args_list[1].kwargs["timestep"]
+        )
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+@pytest.mark.runtime_budget(30, hard_timeout=60, reason="Spawn two CPU ranks and compare TP flow-matching inputs")
+@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="requires Gloo")
+def test_tp_peers_receive_identical_flow_matching_inputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    torch.multiprocessing.spawn(_tp_flow_inputs_worker, args=(tmp_path,), nprocs=2, join=True)
 
 
 def test_diffusion_recipe_broadcasts_tp_replicas_before_optimizer_setup(monkeypatch):
@@ -561,6 +651,7 @@ def test_build_diffusion_pipeline_forwards_perf_options(monkeypatch):
         attention_backend="flash",
         transformer_engine_linear=True,
         transformer_engine_fp8_safe_only=True,
+        transformer_engine_fp8_exclude=("txt_mlp",),
         fuse_qkv_projections=True,
         compact_fused_qkv_projections=True,
         backend={"attn": "sdpa"},
@@ -580,6 +671,7 @@ def test_build_diffusion_pipeline_forwards_perf_options(monkeypatch):
     assert strategy_config.mp_policy.reduce_dtype is torch.bfloat16
     assert calls["transformer_engine_linear"] is True
     assert calls["transformer_engine_fp8_safe_only"] is True
+    assert calls["transformer_engine_fp8_exclude"] == ("txt_mlp",)
     assert calls["fuse_qkv_projections"] is True
     assert calls["compact_fused_qkv_projections"] is True
     # attention_backend is forwarded to from_pretrained, which applies it via
@@ -622,6 +714,7 @@ def test_recipe_timing_and_global_sample_helpers_use_distributed_reductions(monk
     recipe = object.__new__(TrainDiffusionRecipe)
     recipe.device = torch.device("cpu")
     recipe._sync_device = MagicMock()
+    recipe._get_dp_group_size = MagicMock(return_value=2)
     recipe._get_dp_group = MagicMock(return_value="dp-group")
     all_reduce_calls = []
 
@@ -645,6 +738,41 @@ def test_recipe_timing_and_global_sample_helpers_use_distributed_reductions(monk
     assert global_samples == 23
     assert all_reduce_calls[0] == (diffusion_train.dist.ReduceOp.MAX, None)
     assert all_reduce_calls[1] == (diffusion_train.dist.ReduceOp.SUM, "dp-group")
+
+
+def _distributed_sample_count_worker(rank: int, rendezvous: str) -> None:
+    os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
+    torch.distributed.init_process_group(
+        "gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30)
+    )
+    try:
+        recipe = object.__new__(TrainDiffusionRecipe)
+        # CP ranks share the same three samples; distinct DP ranks can hold unequal batches.
+        for dp_size, cp_size, local_samples, expected in ((1, 2, 3, 3), (2, 1, 3 - rank, 5)):
+            mesh = _build_diffusion_mesh_context(
+                fsdp_cfg={"dp_size": dp_size, "cp_size": cp_size},
+                ddp_cfg=None,
+                world_size=2,
+                dtype=torch.float32,
+                lora_enabled=False,
+            )
+            recipe.device_mesh = mesh.device_mesh
+            observed = recipe._count_global_samples(local_samples)
+            assert observed == expected, f"DP={dp_size}, CP={cp_size}: counted {observed}, expected {expected}"
+        recipe.device_mesh = None
+        observed = recipe._count_global_samples(3 - rank)
+        assert observed == 5, f"meshless DP: counted {observed}, expected 5"
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+@pytest.mark.runtime_budget(30, hard_timeout=60, reason="Launch two CPU ranks and count samples on CP and DP meshes")
+@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="requires Gloo")
+def test_global_samples_count_each_data_parallel_batch_once(tmp_path: Path) -> None:
+    assert object.__new__(TrainDiffusionRecipe)._count_global_samples(3) == 3
+    torch.multiprocessing.spawn(
+        _distributed_sample_count_worker, args=(f"file://{tmp_path / 'rendezvous'}",), nprocs=2, join=True
+    )
 
 
 def test_recipe_cuda_helpers_can_be_exercised_without_cuda_runtime(monkeypatch):

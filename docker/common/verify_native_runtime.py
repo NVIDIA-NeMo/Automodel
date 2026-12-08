@@ -27,6 +27,29 @@ from packaging.version import Version
 from torch.utils.cpp_extension import load_inline
 
 
+def _verify_single_cudnn() -> None:
+    """Require PyTorch and Transformer Engine to share one cuDNN, at the version the image pins or later.
+
+    The pytorch stage of docker/Dockerfile upgrades the base image's cuDNN packages. A process maps a single
+    libcudnn.so.9, so a second copy on the loader path would let whichever library loads first choose the version
+    for every other consumer.
+    """
+    tex = importlib.import_module("transformer_engine_torch")
+    torch_cudnn = torch.backends.cudnn.version()
+    te_cudnn = tex.get_cudnn_version()
+    if torch_cudnn != te_cudnn:
+        raise RuntimeError(f"PyTorch loads cuDNN {torch_cudnn} but Transformer Engine loads cuDNN {te_cudnn}")
+    if te_cudnn < 92900:
+        raise RuntimeError(f"cuDNN 9.29 or later is required, found {te_cudnn}")
+    mapped = {
+        Path(line.split()[-1]).resolve()
+        for line in Path("/proc/self/maps").read_text().splitlines()
+        if "/libcudnn.so" in line
+    }
+    if len(mapped) != 1:
+        raise RuntimeError(f"Expected one mapped libcudnn.so, found {sorted(str(path) for path in mapped)}")
+
+
 def main() -> None:
     """Compile a C++20 PyTorch extension and load required native modules."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -63,7 +86,7 @@ def main() -> None:
     installed_te_version = Version(version("transformer-engine"))
     # The PyTorch image uses the upgraded native stack. The CUDA image keeps
     # the package minimum from pyproject.toml and its separate dependency lock.
-    minimum_te_version = Version("2.20.2" if args.base_image == "pytorch" else "2.19.0")
+    minimum_te_version = Version("2.21.0" if args.base_image == "pytorch" else "2.19.0")
     if installed_te_version < minimum_te_version:
         raise RuntimeError(
             f"Transformer Engine {minimum_te_version} or later is required, found {installed_te_version}"
@@ -80,6 +103,9 @@ def main() -> None:
     # Importing the framework binding eagerly catches stale extensions whose
     # PyTorch or CUDA symbols cannot be resolved by the final image runtime.
     importlib.import_module("transformer_engine.pytorch")
+
+    if args.base_image == "pytorch":
+        _verify_single_cudnn()
 
     if args.nccl_ep == "1":
         if torch.cuda.nccl.version() < (2, 30, 4):

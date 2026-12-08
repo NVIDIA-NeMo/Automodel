@@ -31,9 +31,9 @@ or no local expert routes. No DeepEP installation or transport mocks are used.
 from __future__ import annotations
 
 import os
-import socket
 import time
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 import torch
@@ -62,14 +62,6 @@ _LORA_PARAM_NAMES = (
     "lora_down_A",
     "lora_down_B",
 )
-
-
-def _free_port() -> int:
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.bind(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
-    sock.close()
-    return port
 
 
 def _tiny_moe_config() -> MoEConfig:
@@ -173,13 +165,11 @@ def _reference_forward_backward() -> tuple[torch.Tensor, torch.Tensor]:
     return y.detach(), weights.grad.detach()
 
 
-def _ep_router_grad_worker(rank: int, world_size: int, port: int) -> None:
+def _ep_router_grad_worker(rank: int, world_size: int, rendezvous: str) -> None:
     try:
-        os.environ["MASTER_ADDR"] = "127.0.0.1"
-        os.environ["MASTER_PORT"] = str(port)
         os.environ["RANK"] = str(rank)
         os.environ["WORLD_SIZE"] = str(world_size)
-        dist.init_process_group("gloo", rank=rank, world_size=world_size)
+        dist.init_process_group("gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=world_size)
 
         y_ref, weights_grad_ref = _reference_forward_backward()
 
@@ -209,16 +199,16 @@ def _ep_router_grad_worker(rank: int, world_size: int, port: int) -> None:
             dist.destroy_process_group()
 
 
-def _lora_ep_ragged_worker(rank: int, world_size: int, port: int) -> None:
+def _lora_ep_ragged_worker(rank: int, world_size: int, rendezvous: str) -> None:
     try:
-        os.environ["MASTER_ADDR"] = "127.0.0.1"
-        os.environ["MASTER_PORT"] = str(port)
         os.environ["RANK"] = str(rank)
         os.environ["LOCAL_RANK"] = str(rank)
         os.environ["WORLD_SIZE"] = str(world_size)
         torch.cuda.set_device(rank)
         device = torch.device("cuda", rank)
-        dist.init_process_group("nccl", rank=rank, world_size=world_size, timeout=timedelta(seconds=70))
+        dist.init_process_group(
+            "nccl", init_method=f"file://{rendezvous}", rank=rank, world_size=world_size, timeout=timedelta(seconds=70)
+        )
 
         y_ref, weights_grad_ref, lora_grads_ref = _lora_reference_forward_backward(device)
 
@@ -272,9 +262,12 @@ def _lora_ep_ragged_worker(rank: int, world_size: int, port: int) -> None:
 
 
 @pytest.mark.skipif(not dist.is_available(), reason="torch.distributed is not available")
-def test_ep_all_gather_propagates_router_weight_gradients():
+def test_ep_all_gather_propagates_router_weight_gradients(tmp_path):
     mp.spawn(
-        _ep_router_grad_worker, args=(len(_TOKENS_PER_RANK), _free_port()), nprocs=len(_TOKENS_PER_RANK), join=True
+        _ep_router_grad_worker,
+        args=(len(_TOKENS_PER_RANK), str(tmp_path / "rendezvous")),
+        nprocs=len(_TOKENS_PER_RANK),
+        join=True,
     )
 
 
@@ -282,9 +275,9 @@ def test_ep_all_gather_propagates_router_weight_gradients():
     not dist.is_nccl_available() or torch.cuda.device_count() < len(_TOKENS_PER_RANK),
     reason="requires two CUDA devices and NCCL",
 )
-def test_lora_ep_ragged_forward_backward_matches_reference():
+def test_lora_ep_ragged_forward_backward_matches_reference(tmp_path):
     world_size = len(_TOKENS_PER_RANK)
-    mp.spawn(_lora_ep_ragged_worker, args=(world_size, _free_port()), nprocs=world_size, join=True)
+    mp.spawn(_lora_ep_ragged_worker, args=(world_size, str(tmp_path / "rendezvous")), nprocs=world_size, join=True)
 
 
 def _dense_post_down_reference(
@@ -318,16 +311,16 @@ def _dense_post_down_reference(
     return (selected * weights.unsqueeze(-1)).sum(dim=1) * token_mask.unsqueeze(-1), weights
 
 
-def _lora_post_down_ep_worker(rank: int, port: int, backend_name: str, route_case: str) -> None:
+def _lora_post_down_ep_worker(rank: int, rendezvous: str, backend_name: str, route_case: str) -> None:
     try:
-        os.environ["MASTER_ADDR"] = "127.0.0.1"
-        os.environ["MASTER_PORT"] = str(port)
         os.environ["RANK"] = str(rank)
         os.environ["LOCAL_RANK"] = str(rank)
         os.environ["WORLD_SIZE"] = "2"
         torch.cuda.set_device(rank)
         device = torch.device("cuda", rank)
-        dist.init_process_group("nccl", rank=rank, world_size=2, timeout=timedelta(seconds=60))
+        dist.init_process_group(
+            "nccl", init_method=f"file://{rendezvous}", rank=rank, world_size=2, timeout=timedelta(seconds=60)
+        )
 
         dtype = torch.bfloat16 if backend_name == "torch_mm" else torch.float32
         config = _tiny_moe_config()
@@ -431,13 +424,17 @@ def _lora_post_down_ep_worker(rank: int, port: int, backend_name: str, route_cas
 )
 @pytest.mark.parametrize("backend_name", ["torch", "torch_mm"], ids=["loop-fp32", "native-grouped-mm-bf16"])
 @pytest.mark.parametrize("route_case", ["uneven_routes", "no_local_routes", "zero_token_rank", "fully_masked"])
-def test_lora_post_down_ep_forward_backward_matches_dense_reference(backend_name: str, route_case: str) -> None:
+def test_lora_post_down_ep_forward_backward_matches_dense_reference(
+    backend_name: str, route_case: str, tmp_path: Path
+) -> None:
     """Exercise post-down slot reduction with real two-rank NCCL transport."""
     if backend_name == "torch_mm" and (
         not hasattr(torch, "_grouped_mm") or any(torch.cuda.get_device_capability(rank)[0] < 9 for rank in range(2))
     ):
         pytest.skip("native CUDA torch._grouped_mm requires PyTorch support and two SM90+ GPUs")
-    context = mp.spawn(_lora_post_down_ep_worker, args=(_free_port(), backend_name, route_case), nprocs=2, join=False)
+    context = mp.spawn(
+        _lora_post_down_ep_worker, args=(str(tmp_path / "rendezvous"), backend_name, route_case), nprocs=2, join=False
+    )
     deadline = time.monotonic() + 180
     try:
         while not context.join(timeout=1):

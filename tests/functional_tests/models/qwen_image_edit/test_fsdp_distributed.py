@@ -19,7 +19,6 @@ from __future__ import annotations
 import copy
 import importlib.util
 import os
-import socket
 from pathlib import Path
 
 import pytest
@@ -28,30 +27,21 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 
-def _free_port() -> int:
-    """Reserve a free localhost TCP port for process-group rendezvous."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as rendezvous_socket:
-        rendezvous_socket.bind(("127.0.0.1", 0))
-        return int(rendezvous_socket.getsockname()[1])
-
-
 def _two_rank_worker(
     rank: int,
     world_size: int,
-    port: int,
+    rendezvous: str,
     result_dir: str,
     activation_checkpointing: bool,
 ) -> None:
     """Compare accumulated FSDP2 updates and DCP continuation with a reference."""
     try:
-        os.environ["MASTER_ADDR"] = "127.0.0.1"
-        os.environ["MASTER_PORT"] = str(port)
         os.environ["RANK"] = str(rank)
         os.environ["LOCAL_RANK"] = str(rank)
         os.environ["WORLD_SIZE"] = str(world_size)
         torch.cuda.set_device(rank)
         device = torch.device("cuda", rank)
-        dist.init_process_group("nccl", rank=rank, world_size=world_size)
+        dist.init_process_group("nccl", init_method=f"file://{rendezvous}", rank=rank, world_size=world_size)
 
         import torch.distributed.checkpoint as dcp
         from diffusers import QwenImageTransformer2DModel
@@ -327,7 +317,7 @@ def test_two_rank_fsdp2_matches_single_process_gradients(
     world_size = 2
     mp.spawn(
         _two_rank_worker,
-        args=(world_size, _free_port(), str(tmp_path), activation_checkpointing),
+        args=(world_size, str(tmp_path / "rendezvous"), str(tmp_path), activation_checkpointing),
         nprocs=world_size,
         join=True,
     )

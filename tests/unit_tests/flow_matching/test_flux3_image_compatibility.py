@@ -29,7 +29,7 @@ from nemo_automodel.components.models.flux3.text_encoding import encode_text_qwe
 def flux3_transformer_cls() -> type[torch.nn.Module]:
     """Load the upstream image model only for tests that require it."""
     diffusers = pytest.importorskip("diffusers")
-    # The supported Diffusers 0.39 floor does not ship FLUX3. Remove this
+    # The supported Diffusers 0.40 floor does not ship FLUX3. Remove this
     # guard when the minimum dependency includes Flux3Transformer2DModel.
     # Inspect the lazy export list so failures importing an available model
     # still fail the test instead of being treated as a missing dependency.

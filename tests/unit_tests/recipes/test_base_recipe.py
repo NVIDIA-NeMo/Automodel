@@ -15,6 +15,7 @@
 import json
 import logging
 import os
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -127,7 +128,7 @@ def _patch_checkpoint_ops(monkeypatch):
         def save_optimizer(self, optimizer, model, weights_path, scheduler=None, *, optimizer_part_ids=None):
             """Save optimizer state dict."""
             del model, optimizer_part_ids
-            if optimizer is None:
+            if optimizer is None or not self.config.save_optimizer:
                 return
             optim_dir = os.path.join(weights_path, "optim")
             os.makedirs(optim_dir, exist_ok=True)
@@ -429,6 +430,41 @@ def test_dp_allreduce_uses_world_group_without_device_mesh(tmp_path, monkeypatch
     assert calls[0][1] is None
 
 
+def test_step_throughput_counts_context_parallel_flops_once(monkeypatch):
+    """CP ranks hold their DP replica's unsharded batch, so its FLOPs count once, like its tokens."""
+    dp_size, cp_size = 2, 2
+    recipe = BaseRecipe.__new__(BaseRecipe)
+    recipe.__dict__["dist_env"] = SimpleNamespace(device=torch.device("cpu"), world_size=dp_size * cp_size)
+    recipe.__dict__["timestamp"] = 10.0
+    recipe.__dict__["mfu_calculator"] = SimpleNamespace(
+        get_flops=lambda input_ids: 1e12 * input_ids.numel(), reference_mfu=100.0
+    )
+
+    def dp_allreduce(tensor, op=torch.distributed.ReduceOp.SUM, include_cp=False):
+        # Every rank of the reduced group holds the same per-rank value.
+        return tensor * (dp_size * cp_size if include_cp else dp_size)
+
+    recipe.__dict__["_dp_allreduce"] = dp_allreduce
+    monkeypatch.setattr(time, "perf_counter", lambda: 12.0)
+
+    tps, mfu = recipe._step_throughput([{"input_ids": torch.ones(1, 8, dtype=torch.long)}], num_tokens_in_batch=16)
+
+    assert tps == pytest.approx(8.0)
+    # 8 TFLOPs per DP replica x 2 replicas = 16 TFLOPs, over 2 s on 4 GPUs with a 100 TFLOP/s peak.
+    assert mfu == pytest.approx(2.0)
+
+
+def test_step_throughput_with_null_calculator_keeps_token_rate(monkeypatch):
+    recipe = BaseRecipe()
+    recipe.timestamp = 10.0
+    monkeypatch.setattr(time, "perf_counter", lambda: 12.0)
+
+    tps, mfu = recipe._step_throughput([{"input_ids": torch.ones(1, 8, dtype=torch.long)}], num_tokens_in_batch=16)
+
+    assert tps == 8.0
+    assert mfu is None
+
+
 def test_optimizer_checkpoint_part_ids_use_global_pipeline_stage_indices(tmp_path):
     recipe_inst = _ToyRecipe(tmp_path)
     recipe_inst.pp = SimpleNamespace(
@@ -564,6 +600,27 @@ def test_save_checkpoint_optionally_waits_for_async_staging(tmp_path, wait_for_s
     recipe_inst.save_checkpoint(epoch=0, step=0, train_loss=1.0)
 
     assert recipe_inst.checkpointer.staging_waits == int(wait_for_staging)
+
+
+def test_save_checkpoint_skips_optimizer_when_disabled(tmp_path):
+    """checkpoint.save_optimizer=False must skip writing optimizer state entirely."""
+    recipe_inst = _ToyRecipe(tmp_path)
+    recipe_inst.checkpointer.config.save_optimizer = False
+
+    recipe_inst.save_checkpoint(epoch=0, step=0, train_loss=1.0)
+
+    assert not (tmp_path / "epoch_0_step_0" / "optim").exists()
+    # Model saving is unaffected.
+    assert (tmp_path / "epoch_0_step_0" / "model").exists()
+
+
+def test_save_checkpoint_writes_optimizer_by_default(tmp_path):
+    """Default behavior (save_optimizer=True) is unchanged: optim/ is still written."""
+    recipe_inst = _ToyRecipe(tmp_path)
+
+    recipe_inst.save_checkpoint(epoch=0, step=0, train_loss=1.0)
+
+    assert (tmp_path / "epoch_0_step_0" / "optim").exists()
 
 
 def test_untrack_state_removes_state_from_checkpoint_tracking(tmp_path):
@@ -2248,6 +2305,7 @@ def test_finite_recipe_publishes_periodic_and_terminal_checkpoints_with_validati
     recipe.domain_mixture = None
     recipe.partial_cuda_graph_manager = None
     recipe._partial_cuda_graph_capture_pending = False
+    recipe._benchmark_summary = None
     recipe._enable_qat_if_delayed = lambda step: None
     recipe._collect_moe_load_balance = lambda: None
     recipe._make_progress_bar = lambda: None

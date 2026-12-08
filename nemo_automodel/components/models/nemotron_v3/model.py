@@ -12,13 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Union
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers import AutoConfig
+from transformers import AutoConfig, NemotronHConfig
 from transformers.generation import GenerationMixin
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
@@ -26,9 +26,9 @@ from nemo_automodel._transformers.model_capabilities import ModelCapabilities
 from nemo_automodel.components.models.common import (
     BackendConfig,
     HFCheckpointingMixin,
-    initialize_linear_module,
     initialize_rms_norm_module,
 )
+from nemo_automodel.components.models.common.lm_head import LMHead, slice_logits_to_keep
 from nemo_automodel.components.models.common.mtp import (
     MTPContextParallelInputs,
     prepare_mtp_context_parallel_inputs,
@@ -39,7 +39,6 @@ from nemo_automodel.components.models.common.tie_word_embeddings import (
 )
 from nemo_automodel.components.models.common.utils import (
     cast_model_to_dtype,
-    compute_lm_head_logits,
     generation_config_from_model_config,
     restore_pretrained_generation_config,
 )
@@ -69,6 +68,31 @@ class NemotronHCausalLMOutputWithPast(CausalLMOutputWithPast):
 
     mtp_per_depth_h: list[torch.Tensor] | None = None
     mtp_loss_scaling_factor: float | None = None
+
+
+def _block_field(block: Any, key: str) -> Any:
+    """Read one field of a ``block_configs`` entry, which is a dict in config.json and may be an object."""
+    return block.get(key) if isinstance(block, dict) else getattr(block, key, None)
+
+
+def _per_layer_moe_fields(config: Any) -> dict[int, dict]:
+    """Read per-layer MoE shapes from a config's ``block_configs``.
+
+    Returns {layer_idx: {n_routed_experts, n_activated_experts, moe_inter_dim}} for MoE layers that
+    declare their own shape, or {} for configs with one global MoE shape.
+    """
+    out: dict[int, dict] = {}
+    for idx, block in enumerate(getattr(config, "block_configs", None) or []):
+        if _block_field(block, "block_type") != "moe":
+            continue
+        fields = {
+            "n_routed_experts": _block_field(block, "n_routed_experts"),
+            "n_activated_experts": _block_field(block, "num_experts_per_tok"),
+            "moe_inter_dim": _block_field(block, "moe_intermediate_size"),
+        }
+        if any(value is not None for value in fields.values()):
+            out[idx] = fields
+    return out
 
 
 class NemotronV3Model(nn.Module):
@@ -116,10 +140,21 @@ class NemotronV3Model(nn.Module):
         if not has_moe:
             self.moe_config = None
         else:
+            # Configs with ``block_configs`` carry MoE shapes per layer and have no global fields.
+            layer_moe = _per_layer_moe_fields(config) if moe_config is None else {}
+
+            def _global_or_first(attr: str, field: str):
+                value = getattr(config, attr, None)
+                if value is None and layer_moe:
+                    value = next(iter(layer_moe.values()))[field]
+                if value is None:
+                    raise AttributeError(f"config has neither a global {attr!r} nor per-layer block_configs")
+                return value
+
             moe_defaults = dict(
-                n_routed_experts=config.n_routed_experts,
+                n_routed_experts=_global_or_first("n_routed_experts", "n_routed_experts"),
                 n_shared_experts=1,  # NemotronV3 has 1 shared expert
-                n_activated_experts=config.num_experts_per_tok,
+                n_activated_experts=_global_or_first("num_experts_per_tok", "n_activated_experts"),
                 n_expert_groups=config.n_group,
                 n_limited_groups=config.topk_group,
                 train_gate=True,
@@ -129,7 +164,7 @@ class NemotronV3Model(nn.Module):
                 route_scale=config.routed_scaling_factor,
                 dim=config.hidden_size,
                 inter_dim=config.intermediate_size,  # For shared expert
-                moe_inter_dim=config.moe_intermediate_size,  # For routed experts
+                moe_inter_dim=_global_or_first("moe_intermediate_size", "moe_inter_dim"),  # For routed experts
                 norm_topk_prob=config.norm_topk_prob,
                 router_bias=False,
                 expert_bias=config.mlp_bias,
@@ -144,6 +179,12 @@ class NemotronV3Model(nn.Module):
             if moe_overrides:
                 moe_defaults.update(moe_overrides)
             self.moe_config = moe_config or MoEConfig(**moe_defaults)
+            if layer_moe:
+                base = self.moe_config
+                base.layer_configs = {
+                    idx: replace(base, layer_configs=None, **{k: v for k, v in fields.items() if v is not None})
+                    for idx, fields in layer_moe.items()
+                }
 
         # Embeddings
         dtype = get_dtype(config.torch_dtype, torch.bfloat16)
@@ -153,7 +194,15 @@ class NemotronV3Model(nn.Module):
         self.layers = nn.ModuleDict()
         for idx in range(config.num_hidden_layers):
             self.layers[str(idx)] = NemotronV3Block(
-                config, layer_idx=idx, moe_config=self.moe_config, backend=self.backend
+                config,
+                layer_idx=idx,
+                # MoE layers get their own shape when the config declares one per layer.
+                moe_config=(
+                    self.moe_config.for_layer(idx)
+                    if self.moe_config is not None and config.layers_block_type[idx] == "moe"
+                    else self.moe_config
+                ),
+                backend=self.backend,
             )
 
         # Final norm
@@ -395,19 +444,23 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
 
     def __init__(
         self,
-        config,
+        config: NemotronHConfig,
         backend: BackendConfig | None = None,
         *,
+        moe_config: MoEConfig | None = None,
+        moe_overrides: dict | None = None,
         mtp_loss_scaling_factor: float = 0.1,
         num_nextn_predict_layers: int | None = None,
         mtp_use_repeated_layer: bool = False,
-        **kwargs,
+        logits_dtype: torch.dtype | None = None,
     ):
         """Initialize NemotronV3ForCausalLM.
 
         Args:
             config: NemotronH config.
             backend: Backend configuration.
+            moe_config: MoE configuration (optional, will create default if None).
+            moe_overrides: Optional dict of overrides to apply to the default MoE config.
             mtp_loss_scaling_factor: Auxiliary-loss weight for the MTP head
                 (default ``0.1``). Programmatic override only — not exposed
                 as a YAML knob to keep recipe configs auto-detected.
@@ -420,8 +473,7 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
             mtp_use_repeated_layer: When ``True``, build a single physical
                 MTP depth and reuse it across all iterations. Mirrors
                 Megatron's ``--mtp-use-repeated-layer``. Defaults to ``False``.
-            **kwargs: Additional arguments. Recognized keys:
-                ``moe_config``, ``moe_overrides``.
+            logits_dtype: Dtype of the LM head's logits; None keeps the head's weight dtype.
         """
         super().__init__()
         self.config = config
@@ -429,8 +481,6 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
         self.backend = backend or BackendConfig()
 
         # Base model
-        moe_overrides = kwargs.pop("moe_overrides", None)
-        moe_config = kwargs.pop("moe_config", None)
         self.model = NemotronV3Model(
             config,
             backend=self.backend,
@@ -441,13 +491,7 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
 
         # LM head
         dtype = get_dtype(config.torch_dtype, torch.bfloat16)
-        self.lm_head = initialize_linear_module(
-            self.backend.linear,
-            config.hidden_size,
-            config.vocab_size,
-            bias=False,
-            dtype=dtype,
-        )
+        self.lm_head = LMHead(config.hidden_size, config.vocab_size, dtype=dtype, logits_dtype=logits_dtype)
 
         self.mtp_config = build_mtp_config_from_hf(
             config,
@@ -705,7 +749,7 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
             inputs_meta = append_mtp(meta(hidden_shape))
 
         if self.lm_head is not None:
-            primary_out = meta((microbatch_size, seq_len, self.config.vocab_size))
+            primary_out = meta((microbatch_size, seq_len, self.config.vocab_size), self.lm_head.logits_dtype or dtype)
         else:
             primary_out = meta(hidden_shape)
         outputs_meta = append_mtp(primary_out)
@@ -916,7 +960,11 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
             past_key_values.has_previous_state = True
 
         if compute_logits:
-            logits = compute_lm_head_logits(self.lm_head, hidden_states, logits_to_keep).logits
+            logits = (
+                hidden_states
+                if self.lm_head is None
+                else self.lm_head(slice_logits_to_keep(hidden_states, logits_to_keep))
+            )
         else:
             if labels is not None or is_pp_stage:
                 raise ValueError("compute_logits=False is only supported off-PP without labels.")
