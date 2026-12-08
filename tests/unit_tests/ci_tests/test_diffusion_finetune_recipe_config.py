@@ -17,10 +17,11 @@
 Regression failures: the single-GPU LoRA recipe inherits the full-training
 pixel budget; its configured process count is ignored by training or cache
 preparation; an unset/empty process override changes existing full-training
-defaults; or a scheduled FLUX.3 recipe has no launcher case, or prepares its
+defaults; or a scheduled FLUX.3 recipe has no launcher case, prepares its
 cache without the checkpoint, prompt limit, or resolution its encoder and
-dataloader require. The launcher tests record their actual uv arguments and
-stop before executing training.
+dataloader require, or saves a full fine-tune that the inference step cannot
+reload. The launcher tests record their actual uv arguments and stop before
+executing training.
 """
 
 import os
@@ -277,3 +278,12 @@ def test_flux3_edit_cache_matches_encoder_contract(tmp_path: Path) -> None:
     assert option_values(preprocess_args, "--max_sequence_length") == [str(MAX_SEQUENCE_LENGTH)]
     roles = {mapping.split("=", 1)[0] for mapping in option_values(preprocess_args, "--dataset_media_mapping")}
     assert roles == {"target", "context"}
+
+
+@pytest.mark.parametrize("recipe_name", ["flux3_t2i_flow", "flux3_i2i_flow"])
+def test_flux3_full_finetune_saves_diffusers_index(recipe_name: str) -> None:
+    # The inference step reloads the consolidated checkpoint with the diffusers
+    # transformer's from_pretrained, which finds sharded weights only through the
+    # diffusers index name; without the flag the index keeps the transformers name.
+    recipe = yaml.safe_load((REPO_ROOT / "examples/diffusion/finetune" / f"{recipe_name}.yaml").read_text())
+    assert recipe["checkpoint"]["diffusers_compatible"] is True
