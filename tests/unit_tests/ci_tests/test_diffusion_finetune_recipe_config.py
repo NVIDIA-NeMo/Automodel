@@ -16,9 +16,11 @@
 
 Regression failures: the single-GPU LoRA recipe inherits the full-training
 pixel budget; its configured process count is ignored by training or cache
-preparation; or an unset/empty process override changes existing full-training
-defaults. The launcher test records its actual uv arguments and stops before
-executing training.
+preparation; an unset/empty process override changes existing full-training
+defaults; or a scheduled FLUX.3 recipe has no launcher case, or prepares its
+cache without the checkpoint, prompt limit, or resolution its encoder and
+dataloader require. The launcher tests record their actual uv arguments and
+stop before executing training.
 """
 
 import os
@@ -27,10 +29,15 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
+
+from nemo_automodel.components.datasets.diffusion.multi_tier_bucketing import MultiTierBucketCalculator
+from nemo_automodel.components.models.flux3.text_encoding import MAX_SEQUENCE_LENGTH
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 CONFIG_SCRIPT = REPO_ROOT / "tests/ci_tests/scripts/diffusion_finetune_recipe_config.sh"
 LAUNCHER_SCRIPT = REPO_ROOT / "tests/ci_tests/scripts/diffusion_finetune_launcher.sh"
+PREPROCESS_MODULE = "tools.diffusion.preprocessing_multiprocess"
 
 
 def resolve_recipe(recipe_name: str) -> subprocess.CompletedProcess[str]:
@@ -113,18 +120,23 @@ def test_qwen_edit_cache_matches_recipe_resolution(
     assert other_option not in args, "resolution options are mutually exclusive"
 
 
-@pytest.mark.parametrize(
-    ("recipe_name", "process_override", "expected_processes", "strategy"),
-    [
-        ("qwen_image_edit_2511_flow", None, 8, "fsdp"),
-        ("qwen_image_edit_2511_flow", "", 8, "fsdp"),
-        ("qwen_image_edit_2511_flow_lora", "1", 1, "ddp"),
-    ],
-)
-def test_diffusion_launcher_uses_recipe_process_count(
-    tmp_path: Path, recipe_name: str, process_override: str | None, expected_processes: int, strategy: str
-) -> None:
-    """Run the real launcher with only the container mount and uv boundary replaced."""
+def run_launcher_until_training(
+    tmp_path: Path, recipe_name: str, strategy: str, process_override: str | None = None
+) -> list[list[str]]:
+    """Run the real launcher with only the container mount and uv boundary replaced.
+
+    The uv stub records its arguments and fails the torchrun call, so the
+    launcher stops before training.
+
+    Args:
+        tmp_path: Directory standing in for the /opt/Automodel checkout.
+        recipe_name: Recipe stem under examples/diffusion/finetune.
+        strategy: Top-level distributed section ("fsdp" or "ddp") of the fixture recipe.
+        process_override: CONFIG_NPROC_PER_NODE value; None leaves it unset.
+
+    Returns:
+        The argument vector of every uv call, in call order.
+    """
     config_path = Path("examples/diffusion/finetune") / f"{recipe_name}.yaml"
     fixture_config = tmp_path / config_path
     fixture_config.parent.mkdir(parents=True)
@@ -166,7 +178,7 @@ source "$1"
         "MASTER_PORT": "29500",
         "SLURM_JOB_ID": "test",
         "PIPELINE_DIR": str(tmp_path / "pipeline"),
-        "TEST_NAME": "qwen-lora-launcher",
+        "TEST_NAME": "diffusion-launcher",
     }
     env.pop("CONFIG_NPROC_PER_NODE", None)
     if process_override is not None:
@@ -181,13 +193,87 @@ source "$1"
     )
 
     assert result.returncode == 73, result.stdout + result.stderr
-    calls = [line.rstrip("\0").split("\0") for line in trace.read_text().splitlines()]
+    return [line.rstrip("\0").split("\0") for line in trace.read_text().splitlines()]
+
+
+@pytest.mark.parametrize(
+    ("recipe_name", "process_override", "expected_processes", "strategy"),
+    [
+        ("qwen_image_edit_2511_flow", None, 8, "fsdp"),
+        ("qwen_image_edit_2511_flow", "", 8, "fsdp"),
+        ("qwen_image_edit_2511_flow_lora", "1", 1, "ddp"),
+    ],
+)
+def test_diffusion_launcher_uses_recipe_process_count(
+    tmp_path: Path, recipe_name: str, process_override: str | None, expected_processes: int, strategy: str
+) -> None:
+    calls = run_launcher_until_training(tmp_path, recipe_name, strategy, process_override)
     train_args = next(args for args in calls if "torchrun" in args)
     assert f"--nproc-per-node={expected_processes}" in train_args
-    preprocess_args = next(args for args in calls if "tools.diffusion.preprocessing_multiprocess" in args)
+    preprocess_args = next(args for args in calls if PREPROCESS_MODULE in args)
     assert "--num_gpus" in preprocess_args, "cache preparation must respect the configured GPU count"
     assert preprocess_args[preprocess_args.index("--num_gpus") + 1] == str(expected_processes)
     if strategy == "ddp":
         assert "--fsdp.dp_size" not in train_args
     else:
         assert train_args[train_args.index("--fsdp.dp_size") + 1] == str(expected_processes)
+
+
+def option_values(args: list[str], option: str) -> list[str]:
+    """Return the value after every occurrence of ``option`` in an argument vector."""
+    return [args[index + 1] for index, arg in enumerate(args) if arg == option]
+
+
+def recipe_checkpoint_and_pixels(recipe_name: str) -> tuple[str, int]:
+    """Return a diffusion recipe's checkpoint id and its dataloader's base pixel count."""
+    recipe = yaml.safe_load((REPO_ROOT / "examples/diffusion/finetune" / f"{recipe_name}.yaml").read_text())
+    height, width = recipe["data"]["dataloader"]["base_resolution"]
+    return recipe["model"]["pretrained_model_name_or_path"], height * width
+
+
+@pytest.mark.parametrize(
+    ("recipe_name", "media_type", "processor"),
+    [
+        ("flux3_t2i_flow", "image", "flux3"),
+        ("flux3_t2i_flow_lora", "image", "flux3"),
+        ("flux3_i2i_flow", "image_edit", "flux3_image_edit"),
+    ],
+)
+def test_flux3_recipes_resolve_to_recipe_checkpoint(recipe_name: str, media_type: str, processor: str) -> None:
+    result = resolve_recipe(recipe_name)
+
+    assert result.returncode == 0, result.stderr
+    resolved_media, resolved_processor, generate_config, model_name, _, _ = result.stdout.split("|")
+    assert (resolved_media, resolved_processor) == (media_type, processor)
+    assert model_name == recipe_checkpoint_and_pixels(recipe_name)[0]
+    generate = yaml.safe_load((REPO_ROOT / generate_config).read_text())
+    assert generate["model"]["pretrained_model_name_or_path"] == model_name
+
+
+@pytest.mark.parametrize("recipe_name", ["flux3_t2i_flow", "flux3_t2i_flow_lora"])
+def test_flux3_t2i_cache_names_checkpoint_at_recipe_resolution(tmp_path: Path, recipe_name: str) -> None:
+    model_name, recipe_pixels = recipe_checkpoint_and_pixels(recipe_name)
+
+    calls = run_launcher_until_training(tmp_path, recipe_name, "fsdp")
+
+    preprocess_args = next(args for args in calls if PREPROCESS_MODULE in args)
+    assert preprocess_args[preprocess_args.index(PREPROCESS_MODULE) + 1] == "image"
+    # The flux3 processor has no default checkpoint to fall back on.
+    assert option_values(preprocess_args, "--model_name") == [model_name]
+    (preset,) = option_values(preprocess_args, "--resolution_preset")
+    assert MultiTierBucketCalculator.RESOLUTION_PRESETS[preset] == recipe_pixels
+
+
+def test_flux3_edit_cache_matches_encoder_contract(tmp_path: Path) -> None:
+    model_name, recipe_pixels = recipe_checkpoint_and_pixels("flux3_i2i_flow")
+
+    calls = run_launcher_until_training(tmp_path, "flux3_i2i_flow", "fsdp")
+
+    preprocess_args = next(args for args in calls if PREPROCESS_MODULE in args)
+    assert preprocess_args[preprocess_args.index(PREPROCESS_MODULE) + 1] == "image-edit"
+    assert option_values(preprocess_args, "--model_name") == [model_name]
+    assert option_values(preprocess_args, "--max_pixels") == [str(recipe_pixels)]
+    # The encoder rejects any other prompt limit and any role besides target and context.
+    assert option_values(preprocess_args, "--max_sequence_length") == [str(MAX_SEQUENCE_LENGTH)]
+    roles = {mapping.split("=", 1)[0] for mapping in option_values(preprocess_args, "--dataset_media_mapping")}
+    assert roles == {"target", "context"}

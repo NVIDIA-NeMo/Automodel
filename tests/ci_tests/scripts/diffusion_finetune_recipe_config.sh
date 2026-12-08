@@ -54,6 +54,29 @@ configure_diffusion_finetune_recipe() {
             MODEL_NAME="black-forest-labs/FLUX.2-dev"
             PREPROCESS_EXTRA_ARGS=""
             ;;
+        flux3_t2i_flow*)
+            # The flux3 processor has no default checkpoint, so the image
+            # preprocess must name one; 512p matches the recipes' base_resolution.
+            MEDIA_TYPE="image"
+            PROCESSOR="flux3"
+            GENERATE_CONFIG="examples/diffusion/generate/configs/generate_flux3.yaml"
+            MODEL_NAME="black-forest-labs/flux-3-image-klein-base"
+            PREPROCESS_EXTRA_ARGS="--model_name $MODEL_NAME --resolution_preset 512p"
+            ;;
+        flux3_i2i_flow*)
+            # MagicBrush source->target pairs, as for Qwen-Image-Edit. The FLUX.3
+            # edit encoder takes only target/context images and accepts only its
+            # 8192-token prompt limit.
+            MEDIA_TYPE="image_edit"
+            PROCESSOR="flux3_image_edit"
+            GENERATE_CONFIG="examples/diffusion/generate/configs/generate_flux3.yaml"
+            MODEL_NAME="black-forest-labs/flux-3-image-klein-base"
+            PREPROCESS_EXTRA_ARGS="--dataset_name osunlp/MagicBrush --dataset_split dev \
+                --dataset_media_mapping target=target_img \
+                --dataset_media_mapping context=source_img \
+                --dataset_caption_column instruction \
+                --max_items 64 --max_pixels 262144 --max_sequence_length 8192"
+            ;;
         qwen_image_edit_2511_flow*)
             # Image-edit training consumes source->target pairs, not the tuxemon
             # T2I set; MagicBrush is the dataset documented for this recipe
