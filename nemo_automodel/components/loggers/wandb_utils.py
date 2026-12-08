@@ -74,7 +74,7 @@ class WandbLogger:
     def __init__(self, run: Run) -> None:
         self.run = run
 
-    def log(self, data: dict[str, Any], step: int | None = None) -> None:
+    def log(self, data: dict[str, Any], step: int) -> None:
         """Log ``data`` at ``step``."""
         try:
             self.run.log(data, step=step)

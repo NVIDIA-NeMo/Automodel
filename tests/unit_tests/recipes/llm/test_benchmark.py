@@ -1066,6 +1066,7 @@ class TestBenchmarkingRecipeSummaryData:
 
         # Verify scalar metrics were logged
         calls = mock_recipe.wandb_run.log.call_args_list
+        assert [call.kwargs for call in calls] == [{"step": 30}, {"step": 30}]
         # Find the call with scalar metrics
         scalar_call = None
         for call in calls:

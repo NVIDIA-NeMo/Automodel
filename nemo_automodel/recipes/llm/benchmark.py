@@ -647,7 +647,7 @@ class BenchmarkingRecipeForNextTokenPrediction(TrainFinetuneRecipeForNextTokenPr
                         ["Sequence Length", self._bench_seq_len],
                     ],
                 )
-                self.wandb_run.log({"benchmark_summary": summary_table})
+                self.wandb_run.log({"benchmark_summary": summary_table}, step=steps)
 
                 # Also log as scalar metrics for easy filtering
                 self.wandb_run.log(
@@ -658,7 +658,8 @@ class BenchmarkingRecipeForNextTokenPrediction(TrainFinetuneRecipeForNextTokenPr
                         "summary/training_time_seconds": iter_time,
                         "summary/tflops_total": self.tflops,
                         "summary/tflops_per_gpu": self.tflops / self.dist_env.world_size,
-                    }
+                    },
+                    step=steps,
                 )
 
             if self.trackio_logger is not None:
