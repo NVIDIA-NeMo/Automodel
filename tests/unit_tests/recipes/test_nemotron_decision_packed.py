@@ -26,10 +26,9 @@ from nemo_automodel.components.datasets.decision.records import validate_record
 from nemo_automodel.components.loss.decision import DecisionLossConfig
 from nemo_automodel.components.loss.decision_batch import QuestionLogits, assemble_decision_batch
 from nemo_automodel.components.models.nemotron_decision.model import NemotronForDecision
-from nemo_automodel.components.models.nemotron_decision.scorer import gather_head_rows
-from nemo_automodel.components.models.nemotron_decision.serving_prompt import DecisionContract, readout_token_ids
+from nemo_automodel.components.models.nemotron_decision.reader import NemotronDecisionReaderConfig
 from nemo_automodel.recipes.decision.train_nemotron_decision import TrainNemotronDecisionRecipe, _PackedRow
-from tests.unit_tests.models.nemotron_decision.char_tokenizer import MASK, STATE_END, char_tokenizer, write_contract
+from tests.unit_tests.models.nemotron_decision.char_tokenizer import MASK, SEPARATOR, char_tokenizer, write_contract
 
 pytestmark = pytest.mark.cpu_only
 
@@ -57,15 +56,10 @@ def _records():
 @pytest.fixture
 def recipe(tmp_path):
     torch.manual_seed(0)
+    tokenizer = char_tokenizer()
     recipe = TrainNemotronDecisionRecipe.__new__(TrainNemotronDecisionRecipe)
-    recipe.tokenizer = char_tokenizer()
-    recipe.contract = DecisionContract.from_pretrained(write_contract(tmp_path / "ckpt"))
-    recipe.mask_token_id = recipe.tokenizer.convert_tokens_to_ids(MASK)
     recipe.max_tokens = 4096
     recipe.packed_read = True
-    recipe.prompt_format = "json-sep"
-    recipe.state_end_token = STATE_END
-    recipe.state_end_token_id = recipe.tokenizer.convert_tokens_to_ids(STATE_END)
     recipe.loss_config = DecisionLossConfig(
         mode="sft", label_smoothing=0.0, brier_weight=0.0, ordinal_weight=0.0, soft_label_kl_weight=0.0
     )
@@ -84,15 +78,21 @@ def recipe(tmp_path):
         num_key_value_heads=2,
         head_dim=8,
         max_position_embeddings=4096,
-        mask_token_id=recipe.mask_token_id,
+        mask_token_id=tokenizer.convert_tokens_to_ids(MASK),
         architectures=["NemotronForDecision"],
         attn_implementation="sdpa",
     )
     recipe.model = NemotronForDecision(config)
-    recipe.model.get_output_embeddings().weight.requires_grad_(False)
-    tokens = list(readout_token_ids(recipe.tokenizer, recipe.contract))
-    rows = gather_head_rows(recipe.model, tokens)
-    recipe.head_rows = {token: rows[i] for i, token in enumerate(tokens)}
+    # The default reader with json-sep prompts, as data.packed_read builds it; it freezes the embeddings and the head.
+    recipe.reader = NemotronDecisionReaderConfig(prompt_format="json-sep", state_end_token=SEPARATOR).build(
+        recipe.model,
+        tokenizer,
+        model_path=str(write_contract(tmp_path / "ckpt")),
+        revision=None,
+        max_tokens=recipe.max_tokens,
+        peft=False,
+        device=recipe.device,
+    )
     return recipe
 
 
@@ -115,12 +115,12 @@ def test_packed_rows_keep_a_records_supervised_questions_in_one_read(recipe):
     (row,), skipped = recipe._encode_packed_split([record], train=True)
     assert [p.question_id for p in row.prompts] == ["gold", "soft"] and skipped == 1
     assert all(t.option_ids == p.labels for p, t in zip(row.prompts, row.targets, strict=True))
-    read = recipe._pack(row.prompts)
-    assert len(read.slots) == 2 and read.input_ids[read.state_length - 1] == recipe.state_end_token_id
+    read = recipe.reader.pack(row.prompts)
+    assert len(read.slots) == 2 and read.input_ids[read.state_length - 1] == recipe.reader.state_end_token_id
     (row,), _ = recipe._encode_packed_split([record], train=False)
     assert [p.question_id for p in row.prompts] == ["gold", "reward"]
     # A read longer than data.max_tokens splits into reads of the same state; no question is lost.
-    recipe.max_tokens = len(row.prompts[0].input_ids) + 2
+    recipe.max_tokens = recipe.reader.max_tokens = len(row.prompts[0].input_ids) + 2
     rows, skipped = recipe._encode_packed_split([record], train=False)
     assert [[p.question_id for p in r.prompts] for r in rows] == [["gold"], ["reward"]] and skipped == 1
 
@@ -225,7 +225,7 @@ def test_option_shuffle_recodes_each_question_and_keeps_the_shared_state(recipe)
     shuffled = [recipe._train_prompts(rows[0], seed, 0.0) for seed in range(8)]
     assert any(p.labels != q.labels for prompts in shuffled for p, q in zip(prompts, rows[0].prompts, strict=True))
     for prompts in shuffled:
-        read = recipe._pack(prompts)
+        read = recipe.reader.pack(prompts)
         assert read.state_length == rows[0].prompts[0].state_length
         targets = [recipe._target(rows[0].record, p) for p in prompts]
         assert all(t.option_ids == p.labels for t, p in zip(targets, prompts, strict=True))
@@ -234,4 +234,5 @@ def test_option_shuffle_recodes_each_question_and_keeps_the_shared_state(recipe)
 
 def test_reads_default_to_one_question_per_read_with_json_prompts():
     recipe = TrainNemotronDecisionRecipe.__new__(TrainNemotronDecisionRecipe)
-    assert (recipe.packed_read, recipe.prompt_format, recipe.read_layout) == (False, "json", None)
+    assert (recipe.packed_read, recipe.read_layout) == (False, None)
+    assert NemotronDecisionReaderConfig().prompt_format == "json"

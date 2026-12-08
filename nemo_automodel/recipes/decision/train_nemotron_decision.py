@@ -14,7 +14,9 @@
 
 """Post-train Nemotron 3.5 Decision checkpoints on SystemOne records (LoRA or backbone fine-tuning).
 
-Every question of a record is its own read, rendered with the checkpoint's own decision contract
+Every question of a record is its own read. The model-specific part of a read is a ``DecisionReader`` chosen by the
+``reader:`` block (default: ``NemotronDecisionReaderConfig``; GS1 checkpoints use ``GS1ReaderConfig``). For Nemotron
+3.5 Decision, a read is rendered with the checkpoint's own decision contract
 (``decision_template.jinja`` and ``decision.json``: the question's option order and the checkpoint's codes), which
 ends in the mask token. The bidirectional Ministral 3 encoder reads it, and the frozen decision head's logits at the
 mask, restricted to the option codes, give the answer distribution. Supervision, the objective and the metrics are the shared decision
@@ -40,6 +42,7 @@ the state, and each question is read at its own mask (``packed.py``). A record w
 then counts packed rows (states) per step; a row's loss is the mean over its questions and a step averages its rows.
 Evaluation reads each record once and reports per-question metrics and per-state all-correct (``exact_match``). The
 same stage reads one question per sequence with ``data.packed_read: false``, so either read can serve it.
+``data.packed_read``, ``data.prompt_format`` and ``data.state_end_token`` configure the default reader.
 
 Run with::
 
@@ -50,7 +53,6 @@ from __future__ import annotations
 
 import copy
 import dataclasses
-import hashlib
 import json
 import logging
 import math
@@ -64,7 +66,11 @@ import torch
 import torch.distributed as dist
 from torch.distributed.tensor import DTensor
 
-from nemo_automodel.components.checkpoint.utils import is_checkpoint_incomplete, read_checkpoint_pointer
+from nemo_automodel.components.checkpoint.utils import (
+    is_checkpoint_incomplete,
+    read_checkpoint_pointer,
+    unwrap_ddp_model,
+)
 from nemo_automodel.components.config._arg_parser import parse_args_and_load_config
 from nemo_automodel.components.config.loader import ConfigNode
 from nemo_automodel.components.datasets.decision.records import (
@@ -79,29 +85,14 @@ from nemo_automodel.components.eval.decision.metrics import DecisionEvaluator, s
 from nemo_automodel.components.loggers.log_utils import setup_logging
 from nemo_automodel.components.loss.decision import DecisionLossConfig
 from nemo_automodel.components.loss.decision_batch import DecisionTargets, QuestionLogits, assemble_decision_batch
-from nemo_automodel.components.models.nemotron_decision.export import checkpoint_fingerprint, read_layout_block
-from nemo_automodel.components.models.nemotron_decision.packed import (
-    PackedRead,
-    pack_prompts,
-    packed_length,
-    shared_state_length,
-    split_into_reads,
+from nemo_automodel.components.models.common.decision_reader import DecisionRead, DecisionReader
+from nemo_automodel.components.models.nemotron_decision.export import checkpoint_fingerprint
+from nemo_automodel.components.models.nemotron_decision.packed import packed_length, split_into_reads
+from nemo_automodel.components.models.nemotron_decision.reader import (
+    NemotronDecisionReader,
+    NemotronDecisionReaderConfig,
 )
-from nemo_automodel.components.models.nemotron_decision.records import encode_question
-from nemo_automodel.components.models.nemotron_decision.scorer import (
-    full_finetune_trainable,
-    gather_head_rows,
-    option_logits,
-    packed_option_logits,
-    require_decision_config,
-)
-from nemo_automodel.components.models.nemotron_decision.serving_prompt import (
-    DEFAULT_STATE_END_TOKEN,
-    PROMPT_FORMATS,
-    DecisionContract,
-    PreparedQuestion,
-    readout_token_ids,
-)
+from nemo_automodel.components.models.nemotron_decision.serving_prompt import PreparedQuestion
 from nemo_automodel.components.training.step_scheduler import StepSchedulerConfig
 from nemo_automodel.components.training.utils import clip_grad_norm
 from nemo_automodel.recipes._dist_utils import create_distributed_setup_from_config
@@ -111,7 +102,6 @@ from nemo_automodel.recipes.base_recipe import BaseRecipe
 logger = logging.getLogger(__name__)
 
 MODES = ("eval", "train")
-STAGE_FORMAT = "nemotron-decision-stage-v1"
 
 
 def selection_value(correct: int, cross_entropy: float) -> float:
@@ -138,7 +128,7 @@ class _Decision:
     """
 
     record: dict[str, Any]
-    prompt: PreparedQuestion
+    prompt: DecisionRead
     target: QuestionTarget
 
 
@@ -160,12 +150,9 @@ class _PackedRow:
 class TrainNemotronDecisionRecipe(BaseRecipe):
     """LoRA or full post-training of Nemotron 3.5 Decision checkpoints (see module docstring)."""
 
-    # Read settings (``data.packed_read``, ``data.prompt_format``, ``data.state_end_token``); setup() sets them from
-    # the config. The defaults are one question per read with the plain JSON prompt.
+    # ``data.packed_read`` and the reader's read layout; setup() sets them. The defaults are one question per read
+    # with the plain JSON prompt, which has no read layout.
     packed_read: bool = False
-    prompt_format: str = "json"
-    state_end_token: str = DEFAULT_STATE_END_TOKEN
-    state_end_token_id: int | None = None
     read_layout: dict[str, Any] | None = None
 
     def __init__(self, cfg: RecipeConfig | ConfigNode) -> None:
@@ -198,32 +185,26 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
 
         model_path = self.cfg.get("model.pretrained_model_name_or_path")
         revision = self.cfg.get("model.revision", None)
-        from transformers import AutoConfig, AutoTokenizer
-
-        hf_config = AutoConfig.from_pretrained(model_path, revision=revision)
-        require_decision_config(hf_config)
-        self.contract = DecisionContract.from_pretrained(model_path, revision=revision)
         self.packed_read = bool(self.cfg.get("data.packed_read", False))
-        self.prompt_format = str(self.cfg.get("data.prompt_format", "json"))
-        if self.prompt_format not in PROMPT_FORMATS:
-            raise ValueError(f"data.prompt_format must be one of {PROMPT_FORMATS}, got {self.prompt_format!r}")
-        if self.packed_read and self.prompt_format != "json-sep":
+        if self.cfg.get("reader", None) is None:
+            reader_config = NemotronDecisionReaderConfig(
+                prompt_format=str(self.cfg.get("data.prompt_format", "json")),
+                state_end_token=self.cfg.get("data.state_end_token", None),
+            )
+            if self.packed_read and reader_config.prompt_format != "json-sep":
+                raise ValueError(
+                    "data.packed_read needs data.prompt_format: json-sep (the state-end token closes the state)"
+                )
+        elif self.packed_read or any(
+            self.cfg.get(f"data.{key}", None) is not None for key in ("prompt_format", "state_end_token")
+        ):
             raise ValueError(
-                "data.packed_read needs data.prompt_format: json-sep (the state-end token closes the state)"
+                "data.packed_read, data.prompt_format and data.state_end_token configure the default reader; "
+                "they cannot be combined with a reader: block"
             )
-        declared_layout = getattr(hf_config, "read_layout", None) or {}
-        self.state_end_token = str(
-            self.cfg.get("data.state_end_token", None)
-            or declared_layout.get("state_end_token")
-            or DEFAULT_STATE_END_TOKEN
-        )
-        declared_format = getattr(hf_config, "prompt_format", None)
-        if declared_format is not None and declared_format != self.prompt_format and self.dist_env.is_main:
-            logger.warning(
-                "the checkpoint declares prompt_format=%r but data.prompt_format=%r",
-                declared_format,
-                self.prompt_format,
-            )
+        else:
+            reader_config = self.cfg.reader.instantiate()
+        reader_config.prepare(model_path, revision)
 
         (
             self.distributed_setup,
@@ -243,29 +224,27 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
 
         self.peft_config = self.cfg.peft.instantiate() if self.cfg.get("peft", None) is not None else None
         self.model = self.cfg.model.instantiate(peft_config=self.peft_config, distributed_setup=self.distributed_setup)
-        require_decision_config(self.model.config)
-        self.mask_token_id = int(self.model.config.mask_token_id)
-        if self.peft_config is None:
-            for name, parameter in self.model.named_parameters():
-                parameter.requires_grad_(full_finetune_trainable(name))
-        head = self.model.get_output_embeddings()
-        if head is None or any(parameter.requires_grad for parameter in head.parameters()):
-            raise ValueError("the decision head must exist and stay frozen; exclude it from peft target modules")
-        if any(p.requires_grad for p in self.model.get_input_embeddings().parameters()):
-            raise ValueError("the input embeddings must stay frozen")
-        if self.packed_read and self.model.config._attn_implementation not in ("sdpa", "eager"):
-            raise ValueError("data.packed_read needs model.attn_implementation sdpa or eager (a dense attention mask)")
+        from transformers import AutoTokenizer
 
-        self.tokenizer = AutoTokenizer.from_pretrained(model_path, revision=revision)
-        self.state_end_token_id = None
-        if self.prompt_format == "json-sep":
-            if self.state_end_token not in self.tokenizer.added_tokens_encoder:
-                raise ValueError(f"the tokenizer has no {self.state_end_token!r} token for json-sep prompts")
-            self.state_end_token_id = int(self.tokenizer.convert_tokens_to_ids(self.state_end_token))
         self.max_tokens = int(self.cfg.get("data.max_tokens", 8192))
-        read_limit = min(self.contract.max_input_tokens, int(hf_config.max_position_embeddings))
-        if not 0 < self.max_tokens <= read_limit:
-            raise ValueError(f"data.max_tokens must be in [1, {read_limit}] (the checkpoint's read limit)")
+        self.canonical_fraction = float(self.cfg.get("train.canonical_fraction", 1.0))
+        self.reader: DecisionReader[Any] = reader_config.build(
+            self.model,
+            AutoTokenizer.from_pretrained(
+                model_path, revision=revision, trust_remote_code=self.cfg.get("model.trust_remote_code", None)
+            ),
+            model_path=model_path,
+            revision=revision,
+            max_tokens=self.max_tokens,
+            peft=self.peft_config is not None,
+            device=self.device,
+        )
+        if self.packed_read and unwrap_ddp_model(self.model).config._attn_implementation not in ("sdpa", "eager"):
+            raise ValueError("data.packed_read needs model.attn_implementation sdpa or eager (a dense attention mask)")
+        # The read layout a json-sep stage records for its export; the prompt format is part of the stage identity,
+        # the read (packed or single) is not, so a state-blind stage also loads for single-read evaluation.
+        if isinstance(self.reader, NemotronDecisionReader):
+            self.read_layout = self.reader.read_layout(packed_read=self.packed_read)
         self.slice_keys = list(self.cfg.get("data.slice_keys", []) or [])
         self.records: dict[str, list[dict[str, Any]]] = {}
         self.decisions: dict[str, list[_Decision]] | dict[str, list[_PackedRow]] = {}
@@ -295,9 +274,6 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
             raise ValueError("data.train is required for mode=train")
         if self.mode == "train" and "validation" in self.decisions and not self._labelled("validation"):
             raise ValueError("data.validation needs gold answers: stages are selected by validation accuracy")
-        token_ids = list(readout_token_ids(self.tokenizer, self.contract))
-        rows = gather_head_rows(self.model, token_ids).to(self.device)
-        self.head_rows = {token: rows[i] for i, token in enumerate(token_ids)}
 
         checkpoint_config = copy.copy(self.cfg.checkpoint)
         checkpoint_config.checkpoint_dir = str(self.output_dir)
@@ -309,30 +285,13 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
             process_group=self._get_dp_group(),
         )
         self.identity = {
-            "format": STAGE_FORMAT,
             "base": str(model_path),
             "revision": revision,
             "base_fingerprint": checkpoint_fingerprint(model_path) if Path(model_path).is_dir() else None,
             "method": "lora" if self.peft_config is not None else "full",
-            "mask_token_id": self.mask_token_id,
-            "readout_token_ids_sha256": hashlib.sha256(json.dumps(token_ids).encode()).hexdigest(),
-            "decision_contract_sha256": self.contract.sha256,
             "max_tokens": self.max_tokens,
+            **self.reader.identity(),
         }
-        # The prompt format is part of a stage's identity; the read (packed or single) is not, so a state-blind
-        # stage also loads for single-read evaluation. Defaults (json prompts, single reads) add no keys.
-        self.read_layout = None
-        if self.prompt_format != "json":
-            self.identity["prompt_format"] = self.prompt_format
-            self.identity["state_end_token_id"] = self.state_end_token_id
-            self.read_layout = read_layout_block(
-                packed_read=self.packed_read,
-                prompt_format=self.prompt_format,
-                state_end_token=self.state_end_token,
-                state_end_token_id=self.state_end_token_id,
-                mask_token=self.tokenizer.convert_ids_to_tokens(self.mask_token_id),
-                mask_token_id=self.mask_token_id,
-            )
         init_from = self.cfg.get("init_from", None)
         if init_from:
             self._load_stage(Path(init_from))
@@ -359,7 +318,7 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
         decisions, skipped = [], 0
         for record in records:
             for question_id in record["questions"]:
-                prompt = self._encode(record, question_id)
+                prompt = self.reader.encode(record, question_id)
                 if prompt is None:
                     skipped += 1
                     continue
@@ -386,11 +345,12 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
         Returns:
             The packed rows, and the number of questions this model cannot read.
         """
+        reader = self._packing_reader()
         rows, skipped = [], 0
         for record in records:
             kept: list[tuple[PreparedQuestion, QuestionTarget]] = []
             for question_id in record["questions"]:
-                prompt = self._encode(record, question_id)
+                prompt = reader.encode(record, question_id)
                 if prompt is None:
                     skipped += 1
                     continue
@@ -403,24 +363,18 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
                     kept.append((prompt, target))
             if not kept:
                 continue
-            state_length = shared_state_length([p.input_ids for p, _ in kept], self.state_end_token_id)
+            state_length = reader.state_length([prompt for prompt, _ in kept])
             for read in split_into_reads(state_length, [len(p.input_ids) for p, _ in kept], self.max_tokens):
                 rows.append(_PackedRow(record, tuple(kept[i][0] for i in read), tuple(kept[i][1] for i in read)))
         return rows, skipped
 
-    def _encode(self, record: dict[str, Any], question_id: str, shuffle_seed: int | None = None):
-        """``encode_question`` with this run's tokenizer, contract, mask, limit and prompt format."""
-        return encode_question(
-            self.tokenizer,
-            self.contract,
-            record,
-            question_id,
-            mask_token_id=self.mask_token_id,
-            max_tokens=self.max_tokens,
-            shuffle_seed=shuffle_seed,
-            prompt_format=self.prompt_format,
-            state_end_token=self.state_end_token,
-        )
+    def _packing_reader(self) -> NemotronDecisionReader:
+        """The Nemotron 3.5 Decision reader, which reads the questions of one state together (``data.packed_read``)."""
+        if not isinstance(self.reader, NemotronDecisionReader):
+            raise TypeError(
+                f"data.packed_read needs the Nemotron 3.5 Decision reader, not {type(self.reader).__name__}"
+            )
+        return self.reader
 
     def _labelled(self, split: str) -> int:
         """Number of questions of ``split`` with a gold answer."""
@@ -439,13 +393,8 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
             device=device,
         )
 
-    def _pack(self, prompts: tuple[PreparedQuestion, ...]) -> PackedRead:
-        """The packed read of prompts that share a state."""
-        state_length = shared_state_length([p.input_ids for p in prompts], self.state_end_token_id)
-        return pack_prompts([p.input_ids for p in prompts], state_length=state_length, mask_token_id=self.mask_token_id)
-
     @staticmethod
-    def _target(record: dict[str, Any], prompt: PreparedQuestion) -> QuestionTarget:
+    def _target(record: dict[str, Any], prompt: DecisionRead) -> QuestionTarget:
         """Supervision of ``prompt``'s question, aligned with the prompt's option order."""
         return question_targets(record, {prompt.question_id: prompt.labels})[0]
 
@@ -461,16 +410,10 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
         )
 
     # ------------------------------------------------------------------ scoring
-    def _logits(self, prompt: PreparedQuestion) -> torch.Tensor:
-        """Option logits of ``prompt``, fp32 tensor of shape ``[options]`` in prompt order."""
-        return option_logits(
-            self.model,
-            prompt.input_ids,
-            prompt.code_token_ids,
-            mask_token_id=self.mask_token_id,
-            rows=self.head_rows,
-            device=self.device,
-        )
+    def _logits(self, prompt: DecisionRead) -> torch.Tensor:
+        """Option logits of ``prompt``, fp32 tensor of shape ``[options]`` in ``prompt.labels`` order."""
+        with self._autocast_context():
+            return self.reader.logits(prompt)
 
     @torch.no_grad()
     def evaluate(self, split: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -513,15 +456,13 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
     def _packed_logits(
         self, row: _PackedRow, prompts: tuple[PreparedQuestion, ...] | None = None
     ) -> list[torch.Tensor]:
-        """Option logits of every question of a packed row (``prompts`` overrides the row's canonical prompts)."""
-        prompts = prompts or row.prompts
-        return packed_option_logits(
-            self.model,
-            self._pack(prompts),
-            [p.code_token_ids for p in prompts],
-            rows=self.head_rows,
-            device=self.device,
-        )
+        """Option logits of every question of a packed row (``prompts`` overrides the row's canonical prompts).
+
+        Returns:
+            One fp32 tensor of shape ``[options]`` per question, in row order, each in its prompt's option order.
+        """
+        with self._autocast_context():
+            return self._packing_reader().packed_logits(prompts or row.prompts)
 
     @torch.no_grad()
     def _evaluate_packed(self, split: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -560,7 +501,7 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
     def _save_stage(self, path: Path, validation: dict[str, Any] | None) -> None:
         """Publish the trainable weights (LoRA adapter or consolidated full weights) as an immutable stage."""
         self.checkpointer.lifecycle.reserve(str(path))
-        self.checkpointer.save_model(self.model, str(path), peft_config=self.peft_config)
+        self.checkpointer.save_model(unwrap_ddp_model(self.model), str(path), peft_config=self.peft_config)
         value = selection_value(validation["correct"], validation["nll"]) if validation else None
 
         def write_metadata() -> None:
@@ -669,7 +610,12 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
             decision = decisions[index]
             seed = index * 1000003 + self.seed + epoch
             shuffle = None if random.Random(seed).random() < canonical_fraction else seed
-            prompt = self._encode(decision.record, decision.prompt.question_id, shuffle) or decision.prompt
+            prompt = decision.prompt
+            if shuffle is not None:
+                prompt = (
+                    self.reader.encode(decision.record, decision.prompt.question_id, shuffle_seed=shuffle)
+                    or decision.prompt
+                )
             targets = self._targets(decision.record, self._target(decision.record, prompt), self.device)
             reads.append((decision, prompt, targets, self.loss_fn.normalization_weight(targets)))
         # Normalize over the eligible question weights of the whole window on every DP rank.
@@ -693,11 +639,14 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
         Falls back to the canonical prompts if a shuffled question cannot be encoded or the shuffled read no longer
         fits ``data.max_tokens``.
         """
+        reader = self._packing_reader()
         prompts = []
         for k, prompt in enumerate(row.prompts):
             question_seed = zlib.crc32(f"{seed}|{k}".encode())
             shuffle = None if random.Random(question_seed).random() < canonical_fraction else question_seed
-            prompts.append(prompt if shuffle is None else self._encode(row.record, prompt.question_id, shuffle))
+            prompts.append(
+                prompt if shuffle is None else reader.encode(row.record, prompt.question_id, shuffle_seed=shuffle)
+            )
         if any(p is None for p in prompts):
             return row.prompts
         lengths = [len(p.input_ids) for p in prompts]
@@ -756,7 +705,6 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
             1, int(steps_per_epoch * float(self.cfg.get("train.epochs", 1.0)))
         )
         warmup = max(1, int(float(self.cfg.get("train.warmup_fraction", 0.05)) * total))
-        canonical_fraction = float(self.cfg.get("train.canonical_fraction", 1.0))
         val_every = int(self.cfg.get("train.val_every_steps", 50))
         max_grad_norm = float(self.cfg.get("train.max_grad_norm", 1.0))
         is_lora = self.peft_config is not None
@@ -813,11 +761,11 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
             cursor += batch
             if self.packed_read:
                 window_loss = self._packed_window(
-                    decisions, window, rank=rank, world=world, epoch=epoch, canonical_fraction=canonical_fraction
+                    decisions, window, rank=rank, world=world, epoch=epoch, canonical_fraction=self.canonical_fraction
                 )
             else:
                 window_loss = self._single_window(
-                    decisions, window, rank=rank, world=world, epoch=epoch, canonical_fraction=canonical_fraction
+                    decisions, window, rank=rank, world=world, epoch=epoch, canonical_fraction=self.canonical_fraction
                 )
             grad_norm = clip_grad_norm(max_grad_norm, [self.model], device_mesh=self.device_mesh)
             for scheduler in schedulers:

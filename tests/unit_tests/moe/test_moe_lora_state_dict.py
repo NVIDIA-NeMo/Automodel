@@ -47,18 +47,11 @@ LORA_ALPHA = 32
 N_LAYERS = 2
 
 
-class _MockMoEConfig:
-    def __init__(self):
-        self.n_routed_experts = N_EXPERTS
-        self.moe_inter_dim = MOE_INTER_DIM
-        self.expert_activation = "swiglu"
-
-
 class _Adapter(MoESplitExpertsStateDictMixin):
     """Minimal adapter to test mixin methods."""
 
     def __init__(self, uses_model_prefix=True):
-        self.moe_config = _MockMoEConfig()
+        self.moe_config = _make_moe_config()
         self.dtype = torch.float32
         self._uses_model_prefix = uses_model_prefix
         self._last_expert_ids = []

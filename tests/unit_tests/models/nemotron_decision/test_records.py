@@ -181,7 +181,7 @@ def test_merge_by_state_keeps_a_states_questions_together_and_the_splits_unchang
 
 def test_json_sep_questions_of_a_record_share_the_state_prefix(tmp_path):
     from nemo_automodel.components.models.nemotron_decision.packed import shared_state_length
-    from tests.unit_tests.models.nemotron_decision.char_tokenizer import STATE_END
+    from tests.unit_tests.models.nemotron_decision.char_tokenizer import SEPARATOR
 
     tok = char_tokenizer()
     contract = DecisionContract.from_pretrained(write_contract(tmp_path / "ckpt"))
@@ -198,7 +198,7 @@ def test_json_sep_questions_of_a_record_share_the_state_prefix(tmp_path):
         encode_question(tok, contract, record, qid, mask_token_id=mask, max_tokens=4096, prompt_format="json-sep")
         for qid in record["questions"]
     ]
-    state_length = shared_state_length([p.input_ids for p in prompts], tok.convert_tokens_to_ids(STATE_END))
+    state_length = shared_state_length([p.input_ids for p in prompts], tok.convert_tokens_to_ids(SEPARATOR))
     assert all(p.state_length == state_length for p in prompts)
     plain = encode_question(tok, contract, record, "a", mask_token_id=mask, max_tokens=4096)
     assert len(prompts[0].input_ids) == len(plain.input_ids) + 1  # json-sep adds exactly the state-end token

@@ -20,6 +20,8 @@ from typing import Any
 
 import torch
 
+from nemo_automodel.components.datasets.vlm.mrope import compute_mrope_position_ids
+
 VLM_PP_MEDIA_KEY = "_vlm_pp_media_chunks"
 
 _VLM_MEDIA_KEYS = (
@@ -342,13 +344,37 @@ def wrap_vlm_collate_for_pp(
     collate_fn: Callable[[Any], MutableMapping[str, Any]],
     *,
     n_microbatches: int,
+    get_rope_index: Callable[..., tuple[torch.Tensor, torch.Tensor]] | None = None,
 ) -> Callable[[Any], MutableMapping[str, Any]]:
-    """Wrap a VLM collate function so it prepares media tensors for PP."""
+    """Wrap a VLM collate function so it prepares media tensors for PP.
+
+    Only the first pipeline stage receives the media, so a later stage cannot
+    build mRoPE positions in its forward. Given the model's ``get_rope_index``,
+    the wrapper builds every row's positions before the media is split into
+    microbatches, and the schedule passes them to every stage. A batch that
+    carries positions already, as a packed one does, keeps them. An audio batch
+    (Qwen-Omni, with ``feature_attention_mask``) gets none, as before, and the
+    model builds them itself: its builder takes each audio clip's length, and the
+    batch does not say which row owns which clip.
+
+    Args:
+        collate_fn: VLM collate function.
+        n_microbatches: Pipeline microbatches per batch.
+        get_rope_index: The model's mRoPE position builder, or ``None`` for a
+            model without mRoPE.
+
+    Returns:
+        The wrapped collate function.
+    """
 
     def wrapper(examples):
         batch = collate_fn(examples)
         if not isinstance(batch, MutableMapping):
             return batch
+        if get_rope_index is not None and "position_ids" not in batch and "feature_attention_mask" not in batch:
+            position_ids = compute_mrope_position_ids(batch, get_rope_index)
+            if position_ids is not None:
+                batch["position_ids"] = position_ids
         if not any(key in batch for key in _VLM_MEDIA_KEYS):
             return batch
         if "input_ids" not in batch:

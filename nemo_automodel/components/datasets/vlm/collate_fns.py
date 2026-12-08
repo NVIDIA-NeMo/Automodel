@@ -15,7 +15,7 @@ import logging
 import random
 from collections.abc import Callable
 from functools import partial
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Protocol, Sequence, Tuple, runtime_checkable
 from unittest.mock import MagicMock
 
 import torch
@@ -452,6 +452,22 @@ def _build_labels_from_markers(
     return torch.stack(labels_list)
 
 
+@runtime_checkable
+class SupportsAssistantTurnMarkers(Protocol):
+    """A processor that renders its own chat text and reports the tokens around its assistant replies.
+
+    Markers derived from the tokenizer's chat template only match text rendered with
+    that template. A processor whose ``apply_chat_template`` writes another format
+    implements this so its labels follow the text it actually produces. It does so
+    structurally, without importing this module. :func:`build_labels_from_template`
+    calls it for every batch and uses its markers instead of any other strategy.
+    """
+
+    def assistant_turn_markers(self) -> tuple[list[int], int]:
+        """Return the token IDs that open an assistant reply and the token ID that closes it."""
+        ...
+
+
 def build_labels_from_template(
     input_ids_batch: torch.Tensor,
     conversations: Sequence[Sequence[Dict[str, Any]]],
@@ -464,7 +480,8 @@ def build_labels_from_template(
     that the chat template inserts around each assistant turn and sets labels
     only for the content region.
 
-    Two strategies are attempted in order:
+    A processor that implements :class:`SupportsAssistantTurnMarkers` supplies
+    the markers itself. Otherwise, two strategies are attempted in order:
 
     1. **Fast path** (``_IMSTART_TEMPLATE_PROCESSORS``): for Qwen-family models
        whose tokenizers expose ``<|im_start|>`` / ``<|im_end|>`` via
@@ -482,6 +499,13 @@ def build_labels_from_template(
     it is sensitive to tokenisation context and may produce ``num_label_tokens=0``
     / nan loss on some samples.
     """
+    # Reflection is confined here: processors reach this builder as arbitrary Hugging Face objects with no API for
+    # their turn markers, and models and datasets may not import each other, so a processor that renders its own
+    # chat text opts in structurally. This is the only check for the protocol.
+    if isinstance(processor, SupportsAssistantTurnMarkers):
+        assistant_marker, stop_id = processor.assistant_turn_markers()
+        return _build_labels_from_markers(input_ids_batch, assistant_marker, stop_id)
+
     processor_type = type(processor).__name__
     tokenizer = getattr(processor, "tokenizer", processor)
 
@@ -1611,11 +1635,16 @@ def neat_packed_vlm_collater(
     1. Pads all text tensors to a common length.
     2. Converts the indexed ``attention_mask`` to the representation requested
        by ``packing``: a dense block-causal mask, compact document IDs, or
-       document IDs plus native metadata. ``flash_varlen`` emits HF varlen
-       kwargs without an attention mask.
+       document IDs plus native metadata. ``flash_varlen`` keeps CPU document
+       IDs; configured model-entry hooks build the text decoder's Flash offsets.
     3. Concatenates media tensors across the batch dimension.
 
     **No autoregressive shift** — it was already applied during packing.
+
+    Flash callers must use a model configured by ``configure_packing`` and keep
+    ``_packed_seq_ids`` on CPU until entry. Direct callers without those hooks
+    can convert the IDs with the model contract's ``prepare_attention_inputs``
+    and transfer the resulting public Flash kwargs explicitly.
 
     Args:
         batch: Packed sample mappings. ``input_ids``, ``labels``, indexed
@@ -1634,7 +1663,7 @@ def neat_packed_vlm_collater(
         attn_implementation: Deprecated attention-backend name retained in its
             original positional slot for Python-call compatibility.
         packing: Structural model contract selecting the packed mask representation.
-            Native mask/Flash collation requires a model-derived contract supplying
+            Native mask collation requires a model-derived contract supplying
             the attention conversion; recipes provide it automatically.
         materialize_4d_mask: Whether SDPA/eager packing should expand the
             indexed ``[B, S]`` document map into a dense
@@ -1646,10 +1675,9 @@ def neat_packed_vlm_collater(
         Mapping with text IDs, labels, and token types of shape [batch, sequence];
         positions of shape [batch, sequence] or [3, batch, sequence]; and an
         attention mask of shape [batch, sequence] or [batch, 1, sequence, sequence].
-        For ``flash_varlen``, the attention mask is omitted; ``cu_seq_lens_q``
-        and ``cu_seq_lens_k`` have shape [segments + 1] and include physical
-        padding runs. ``max_length_q`` and ``max_length_k`` are Python ints.
-        Optional ``_packed_seq_ids`` has shape [batch, sequence]. Media values,
+        For ``flash_varlen``, neither a mask nor flattened offsets are emitted.
+        ``_packed_seq_ids`` [batch, sequence] is always retained; model entry
+        constructs text offsets after any microbatch split. Media values,
         grids, image positions, and timestamps concatenate their leading axis
         while preserving their trailing axes; variable-resolution media remain
         a flattened list of per-image tensors. Pixel values are cast to bfloat16.
@@ -1734,7 +1762,8 @@ def neat_packed_vlm_collater(
     if packed_mask_type == "block_causal" and not materialize_4d_mask:
         # Native CP consumes compact IDs and constructs its local attention policy.
         result["attention_mask"] = attention_mask
-    else:
+    # Flat Flash offsets cannot be split along the batch axis; model entry builds them.
+    elif packed_mask_type != "flash_varlen":
         prepare_attention = packing.prepare_attention_inputs
         if prepare_attention is None:
             raise ValueError("Native packed collation requires a model-derived packing contract")
@@ -1746,9 +1775,7 @@ def neat_packed_vlm_collater(
     # boundaries (e.g. SqrtCrossEntropy).  The indexed mask [B, S] uses
     # values 1,2,3,... per original sample and 0 for padding.  For SDPA the
     # ``attention_mask`` is already converted to 4D, so keep a copy.
-    has_multiple_docs = attention_mask.numel() > 0 and bool(attention_mask.max().item() > 1)
-    if has_multiple_docs or not materialize_4d_mask or packing.return_packed_sequence_metadata:
-        result["_packed_seq_ids"] = attention_mask
+    result["_packed_seq_ids"] = attention_mask
 
     # Concatenate media tensors across batch (variable count, no padding needed)
     for key in ("pixel_values", "patch_pixel_values", "pixel_values_videos"):
@@ -2324,9 +2351,15 @@ def gemma4_inject_thinking_prefix(
     Gemma4 31B / 26B-A4B MoE instruction-tuned models always emit a thinking-
     channel prefix before the actual response.  When this prefix is absent from
     training sequences the model predicts ``<|channel>`` but the label says
-    answer text, inflating initial loss to ~9.  Injecting the prefix (masked
-    as -100 in labels) lets the model see its expected pattern and brings
-    initial loss down to ~3.
+    answer text, inflating initial loss to ~9.  Injecting the prefix lets the
+    model see its expected pattern and brings initial loss down to ~3.
+
+    The injected tokens are supervised when labels are built from the turn
+    markers: ``build_labels_from_template`` labels everything after
+    ``<|turn>model\\n``, so the four prefix tokens of every model turn count
+    toward the loss.  With a generation-keyword template they are not
+    supervised, because their ``assistant_masks`` entries are 0.  The generation
+    prompt at evaluation already ends with the prefix.
 
     Safe no-op for non-Gemma4 tokenizers.
     """
@@ -2391,10 +2424,9 @@ def gemma4_prefix_collate_fn(
     """Collate function for Gemma4 models with thinking-channel prefix.
 
     Wraps ``default_collate_fn`` and injects ``<|channel>thought\\n<channel|>``
-    after every ``<|turn>model\\n`` marker before labels are built.  The injected
-    tokens are automatically masked to -100 by ``build_labels_from_template``
-    (which only unmasks tokens inside assistant turns), so the model sees its
-    expected thinking prefix without being penalised for it.
+    after every ``<|turn>model\\n`` marker before labels are built.  The model
+    then sees its expected thinking prefix.  The injected tokens are supervised
+    like the answer that follows them; see :func:`gemma4_inject_thinking_prefix`.
     """
 
     def _inject(batch, proc):

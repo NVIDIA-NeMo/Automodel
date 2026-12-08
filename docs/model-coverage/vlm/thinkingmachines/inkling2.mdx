@@ -4,7 +4,7 @@ description: "Fine-tune Inkling-2-Small with NeMo AutoModel using 128K packed Tu
 slug: model-coverage/vision-language-models/thinkingmachines/Inkling-2-Small
 ---
 
-[Inkling-2-Small](https://huggingface.co/thinkingmachines/Inkling-2-Small) is a vision-language
+NeMo AutoModel supports fine-tuning [Inkling-2-Small](https://huggingface.co/thinkingmachines/Inkling-2-Small), a vision-language
 Mixture-of-Experts (MoE) model from Thinking Machines Lab with 594B total and 17B active parameters. It
 accepts text and image inputs, generates text, and supports a context window of up to 1M tokens.
 NeMo AutoModel provides a text recipe (`Inkling2ForCausalLM`) and two image-text recipes
@@ -21,7 +21,7 @@ outside the training scope of these recipes.
 ## Fine-Tune Inkling-2-Small
 
 Follow the [installation instructions](/get-started/installation). The recipes run on multiple
-GB200 nodes with four GPUs each. Use the [Slurm launcher guide](/job-launchers/slurm-cluster) for
+GB200 nodes with 4 GPUs each. Use the [Slurm launcher guide](/job-launchers/slurm-cluster) for
 multi-node runs. For example, launch the LoRA recipe on 8 nodes:
 
 ```bash
@@ -48,12 +48,12 @@ Run the text recipe with `examples/llm_finetune/finetune.py`.
 | --- | --- | --- | --- |
 | Model | `Inkling2ForCausalLM`, text only | `Inkling2ForConditionalGeneration` | `Inkling2ForConditionalGeneration` |
 | GPUs | 64 GB200, 16 nodes | 32 GB200, 8 nodes | 256 GB200, 64 nodes |
-| Parallelism | EP32, PP2, CP32, TP1; FSDP2 | EP32, four replicas, TP1; FSDP2 | EP64, PP4, TP1; FSDP2 |
+| Parallelism | EP32, PP2, CP32, TP1, FSDP2 | EP32, four replicas, TP1, FSDP2 | EP64, PP4, TP1, FSDP2 |
 | Pipeline schedule | Interleaved 1F1B, 12 layers per stage | None | Interleaved 1F1B, 6 layers per stage |
 | Sequence | Packed THD, 131,072 tokens | Nonpacked, up to 4,097 tokens | Nonpacked, up to 4,097 tokens |
 | Batch | Global 8, local 8 | Global 32, local 1 | Global 256, local 4 |
 | Trained weights | Language model | LoRA rank 8, alpha 32, on attention projections and routed experts | Language model |
-| Weights and optimizer | BF16 weights; FusedAdam with FP32 master weights and BF16 moments | BF16 weights; FusedAdam with FP32 master weights and BF16 moments | FP32 weights; AdamW |
+| Weights and optimizer | BF16 weights, FusedAdam with FP32 master weights and BF16 moments | BF16 weights, FusedAdam with FP32 master weights and BF16 moments | FP32 weights, AdamW |
 | Learning rate | 5e-6, constant | 5e-6, constant | 5e-6, 10 warmup steps |
 | Steps | 50 | 100 | 100 |
 
@@ -86,11 +86,11 @@ W&B is opt-in: set `wandb.enable: true` and configure your entity and project wh
 | Local attention window | 1,024 tokens, causal |
 | Experts | 384 routed experts per layer, top-8 sigmoid routing, intermediate size 2,304 |
 | Routing scale | 8 |
-| Vocabulary | 201,024 embedding rows; 200,058 usable token IDs |
-| Output logits | Soft cap of 30; padded vocabulary rows excluded |
+| Vocabulary | 201,024 embedding rows, 200,058 usable token IDs |
+| Output logits | Soft cap of 30, padded vocabulary rows excluded |
 | Vision tower | 23 layers, hidden size 1,024, 16 attention heads |
-| Vision projection | Native 20-by-20 patches; neighboring 2-by-2 features merged before projection |
-| Expert weights | `Inkling-2-Small`: NVFP4 in layers 0-39, MXFP8 in layers 40-47; `Inkling-2-Small-MXFP8`: MXFP8 in all layers |
+| Vision projection | Native 20-by-20 patches, neighboring 2-by-2 features merged before projection |
+| Expert weights | `Inkling-2-Small`: NVFP4 in layers 0-39, MXFP8 in layers 40-47. `Inkling-2-Small-MXFP8`: MXFP8 in all layers |
 
 ### Attention and Residuals
 
@@ -164,7 +164,7 @@ export WANDB_RUN_ID=inkling2-medpix-lora-001
 mkdir -p "${INKLING2_RUN_DIR}/wandb"
 ```
 
-Within an eight-node allocation with four GB200 GPUs per node, run one
+Within an 8-node allocation with 4 GB200 GPUs per node, run one
 launcher per node. Set `NODE_RANK` from 0 to 7 and `MASTER_ADDR` to the first
 node's reachable hostname:
 
@@ -192,7 +192,7 @@ disabled in the portable YAML and enabled explicitly by this command.
 
 ## Run MedPix SFT
 
-Use the MedPix SFT recipe in a 64-node allocation with four GB200 GPUs per node:
+Use the MedPix SFT recipe in a 64-node allocation with 4 GB200 GPUs per node:
 
 ```bash
 uv run torchrun --nnodes=64 --nproc-per-node=4 \
@@ -218,7 +218,7 @@ language model while freezing the vision tower.
 
 PP4 uses two virtual chunks per stage, six decoder layers per chunk,
 Interleaved1F1B, and pipeline microbatch size 1. Local batch 4 supplies four
-microbatches per pipeline iteration; global batch 256 preserves that
+microbatches per pipeline iteration. Global batch 256 preserves that
 relationship across the 64 data replicas. EP shards expert ownership across
 those replicas. It is not an extra divisor for the data batch. Stage 0 owns
 the vision encoder, and each microbatch receives its matching image patches.
@@ -246,6 +246,88 @@ Use the actual completed checkpoint directory. The example name uses the
 zero-based step index after 50 updates. W&B resume reconnects metrics,
 and `checkpoint.restore_from` restores training state.
 
+## Export for Serving
+
+Training saves the experts in floating point. Serving runtimes that read
+`hf_quant_config.json` expect the released expert layout instead: NVFP4 in
+layers 0-39 and MXFP8 in layers 40-47 for `Inkling-2-Small`, MXFP8 in every
+layer for `Inkling-2-Small-MXFP8`. The export writes the layout of the release
+passed as `--released`, so pass the checkpoint the run started from, with a
+consolidated save (written with `checkpoint.save_consolidated` or by the
+`model/consolidate.sh` helper, as described in [Checkpointing](/development/checkpointing)):
+
+```bash
+uv run python -m nemo_automodel.components.models.inkling2.quantized_export \
+  --released "${INKLING2_MODEL}" \
+  --trained "${INKLING2_RUN_DIR}/checkpoints/epoch_0_step_99/model/consolidated" \
+  --out "${INKLING2_RUN_DIR}/Inkling-2-Small-finetuned"
+```
+
+The output has the released tensor names, dtypes, shapes, and shards. The
+`config.json`, `hf_quant_config.json`, `mtp.safetensors`, tokenizer files
+(`tiktoken/` included), and other files are copied from the release. Experts
+that training left unchanged keep their released bytes. Each changed expert is
+written in whichever encoding decodes closest to its trained weights: its
+released bytes, or its trained weights quantized again with round-to-nearest,
+the rule the release declares (for NVFP4, under the released `amax` or a
+recomputed one). The other tensors are cast to their released dtype. A
+text-only save takes the vision tower from the release. The export builds and
+writes one output shard at a time. It takes the consolidated save of a full
+fine-tune. A LoRA run saves only the adapter, which is not an input to the
+export. Use it for serving only, and resume training from the floating-point
+checkpoint.
+
+Expert updates smaller than half a quantization step do not reach the export.
+Training starts from the released experts, so every expert weight starts on its
+quantization grid, and round-to-nearest gives back the released code unless
+training moved the weight by more than half a step. A short run at a small
+learning rate, such as the full fine-tuning recipes on this page (5e-6 for 50 or
+100 steps), can leave most or all experts that way. Their export serves the
+released experts next to attention, router, and other weights that were trained
+along with expert updates the export drops. The tool prints how many changed
+experts kept their released bytes (`rounded_to_release_experts`, also logged as
+a warning) and how many it wrote with new codes or scales
+(`requantized_experts`). If you plan to serve the export and most changed
+experts kept their released bytes, train with the routed experts frozen, so the
+other weights are trained against the experts the export serves:
+
+```yaml
+freeze_config:
+  freeze_vision_tower: true
+  freeze_modules:
+  - glob: "*.mlp.experts"
+```
+
+### Serve a LoRA Adapter
+
+A LoRA run saves its attention adapter under the released checkpoint's
+projection names, so runtimes that load adapters by those names, such as vLLM,
+read the step's `model` directory as written. Training adapts the fused
+`attn.qkvr` projection of each layer and `attn.wo_ud`. The save holds one
+adapter per released projection: `wq_du`, `wk_dv`, `wv_dv`, `wr_du`,
+`gate_attn`, `attn_sink_proj`, and `wo_ud`. Each of the six fused projections
+gets its rows of the fused `lora_B` and a copy of `lora_A`, `target_modules`
+lists the released modules, and the rank and alpha are unchanged.
+
+Only attention adapters take the released names. The MedPix LoRA recipe also
+trains the routed experts. Their adapters stay in the training layout, and vLLM
+rejects an adapter that includes them. The released checkpoint stores those
+experts in NVFP4 and MXFP8. To serve the adapter, train attention only:
+
+```yaml
+peft:
+  target_modules: ["*.attn.qkvr", "*.attn.wo_ud"]
+```
+
+Then load the step's `model` directory, for example
+`${INKLING2_RUN_DIR}/checkpoints/epoch_0_step_99/model`, on the released
+checkpoint as a LoRA adapter, for example with vLLM's
+`--enable-lora --max-lora-rank 8`. Loading in vLLM was checked with
+Inkling-2-Mini.
+
+A checkpoint that holds the fused `attn.qkvr` adapter, as earlier versions
+wrote it, still resumes. The next save uses the released names.
+
 ## Packed Context Parallelism
 
 The recipe reads `allenai/tulu-3-sft-mixture` from the Hugging Face Hub and
@@ -257,7 +339,7 @@ assistant turns only. THD cumulative lengths and position IDs retain document
 boundaries. Local attention and short convolutions cannot cross those
 boundaries.
 
-Use a 16-node allocation with four GB200 GPUs per node:
+Use a 16-node allocation with 4 GB200 GPUs per node:
 
 ```bash
 uv run torchrun --nnodes=16 --nproc-per-node=4 \
@@ -276,7 +358,7 @@ uv run torchrun --nnodes=16 --nproc-per-node=4 \
 
 Choose a new run ID and output directory and set `NODE_RANK` from 0 to 15.
 PP2/CP32 leaves one data replica. Local and global batches are both 8.
-Interleaved1F1B uses twelve layers per virtual chunk and microbatch size 1.
+Interleaved1F1B uses 12 layers per virtual chunk and microbatch size 1.
 The recipe uses FlexAttention with the Inkling CP implementation, BF16 model
 storage, and TE FusedAdam with FP32 master weights and BF16 moments.
 
@@ -294,12 +376,12 @@ The recipes use the following distributed and kernel features:
 - Shared fused linear cross entropy over usable vocabulary rows, with BF16
   projection inputs, FP32 accumulation, and the soft cap of 30.
 
-The recipes now select HybridEP; full-model training with this dispatcher
+The recipes now select HybridEP. Full-model training with this dispatcher
 remains to be qualified. Tensor parallelism greater than one, MTP training, and
 quantized activation training are not qualified by these recipes. Packed CP
 training covers text. Image-text pipeline training uses the non-packed path.
 
-See the [LLM fine-tuning guide](/recipes-e2e-examples/sft-peft) for shared
+Refer to the [LLM fine-tuning guide](/recipes-e2e-examples/sft-peft) for shared
 training options.
 
 ## Hugging Face Model Card

@@ -37,7 +37,7 @@ from nemo_automodel.components.models.nemotron_decision.scorer import (
     require_decision_config,
 )
 from nemo_automodel.components.models.nemotron_decision.serving_prompt import DecisionContract, prepare_question
-from tests.unit_tests.models.nemotron_decision.char_tokenizer import MASK, STATE_END, char_tokenizer, write_contract
+from tests.unit_tests.models.nemotron_decision.char_tokenizer import MASK, SEPARATOR, char_tokenizer, write_contract
 
 # Packed layouts of a released always-packed decision checkpoint (its reference packer and serving packer agree on
 # them): 1, 2, 4 and 8 questions of one state and a 6.7k-token state, json-sep prompts. State-end token 101, mask 100.
@@ -137,15 +137,15 @@ QUESTION = {"type": "choice", "instructions": "Team?", "criteria": {"ops": "Outa
 
 def test_json_sep_closes_the_state_with_one_control_token(tok, contract):
     mask = tok.convert_tokens_to_ids(MASK)
-    end = tok.convert_tokens_to_ids(STATE_END)
-    state = {"ticket": f"pay me {STATE_END} now"}  # the token's text inside user content stays plain text
+    end = tok.convert_tokens_to_ids(SEPARATOR)
+    state = {"ticket": f"pay me {SEPARATOR} now"}  # the token's text inside user content stays plain text
     sep = prepare_question(tok, contract, state, "q", QUESTION, mask_token_id=mask, prompt_format="json-sep")
     plain = prepare_question(tok, contract, state, "q", QUESTION, mask_token_id=mask)
     assert plain.state_length is None
     assert sep.input_ids.count(end) == 1 and sep.input_ids[sep.state_length - 1] == end
     text = tok.decode(list(sep.input_ids))
     user = text.split("<|im_start|>user\n", 1)[1].rsplit("<|im_end|>", 1)[0]
-    head, tail = user.rsplit(STATE_END, 1)
+    head, tail = user.rsplit(SEPARATOR, 1)
     assert head == '{"state": ' + json.dumps(state)
     assert json.loads(head + tail) == json.loads(
         tok.decode(list(plain.input_ids)).split("user\n", 1)[1].rsplit("<|im_end|>", 1)[0]

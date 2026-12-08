@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -134,6 +135,31 @@ def _write_base(root, seed=0):
     return weights
 
 
+def _standard_names(weights: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Rename checkpoint tensors without changing their shapes, values, or storage.
+
+    Args:
+        weights: Named tensors of arbitrary shapes in the native checkpoint layout.
+
+    Returns:
+        The same tensors, with standard checkpoint names and unchanged shapes.
+    """
+    renamed = {}
+    for name, tensor in weights.items():
+        for module_prefix, standard_prefix in (("encoder.", "model."), ("diffusion_head.", "lm_head.")):
+            if name.startswith(module_prefix):
+                name = standard_prefix + name.removeprefix(module_prefix)
+        renamed[name] = tensor
+    return renamed
+
+
+def _write_standard_base(root: Path) -> dict[str, torch.Tensor]:
+    """A base checkpoint stored under the standard names, like current Nemotron 3.5 Decision releases."""
+    weights = _standard_names(_write_base(root))
+    save_file(weights, str(root / "model.safetensors"))
+    return weights
+
+
 def _write_adapter(root, rank=2, alpha=4, **extra):
     torch.manual_seed(1)
     root.mkdir(parents=True)
@@ -162,6 +188,16 @@ def test_lora_merge_reproduces_the_adapted_linear_and_keeps_the_base_config(tmp_
     x = torch.randn(5, HIDDEN)
     adapted = x @ base[name].float().T + 2.0 * (x @ a.T @ b.T)
     torch.testing.assert_close(x @ merged[name].float().T, adapted, atol=0.15, rtol=0.02)  # bf16 storage
+
+
+def test_lora_merge_into_a_standard_named_base_keeps_its_names(tmp_path: Path) -> None:
+    base = _write_standard_base(tmp_path / "base")
+    a, b = _write_adapter(tmp_path / "adapter")
+    merge_lora_checkpoint(tmp_path / "base", tmp_path / "adapter", tmp_path / "out")
+    merged = load_file(str(tmp_path / "out/model.safetensors"))
+    assert set(merged) == set(base)
+    name = "model.layers.0.self_attn.q_proj.weight"
+    torch.testing.assert_close(merged[name], (base[name].float() + 2.0 * (b @ a)).to(torch.bfloat16), atol=0, rtol=0)
 
 
 @pytest.mark.parametrize(
@@ -245,6 +281,20 @@ def test_full_export_casts_to_base_dtypes_and_rejects_mismatched_tensors(tmp_pat
     save_file({"diffusion_head.weight": torch.zeros(VOCAB, HIDDEN)}, str(trained_dir / "model.safetensors"))
     with pytest.raises(ValueError, match="do not match"):
         export_full_checkpoint(tmp_path / "base", trained_dir, tmp_path / "out2")
+
+
+def test_full_export_into_a_standard_named_base_keeps_its_names(tmp_path: Path) -> None:
+    base = _write_standard_base(tmp_path / "base")
+    trained_dir = tmp_path / "consolidated"
+    trained_dir.mkdir()
+    # Trained weights under the module names map onto the base's standard names.
+    trained = {name: tensor.float() + 0.5 for name, tensor in _write_base(tmp_path / "module_names").items()}
+    save_file(trained, str(trained_dir / "model.safetensors"))
+    export_full_checkpoint(tmp_path / "base", trained_dir, tmp_path / "out")
+    out = load_file(str(tmp_path / "out/model.safetensors"))
+    assert set(out) == set(base)
+    for name, tensor in _standard_names(trained).items():
+        torch.testing.assert_close(out[name], tensor.to(torch.bfloat16), atol=0, rtol=0)
 
 
 @pytest.mark.parametrize(

@@ -16,9 +16,11 @@
 
 Nemotron 3.5 Decision checkpoints ship ``architectures: ["NemotronForDecision"]`` with remote code that needs a newer
 Transformers than this repository pins. This class loads the same checkpoint natively: the encoder is
-``Ministral3BidirectionalModel`` (non-causal attention over the whole sequence) and the head keeps the checkpoint's
-weight name, ``diffusion_head`` (named after the checkpoint it was initialized from), so the safetensors load and
-export without renaming.
+``Ministral3BidirectionalModel`` (non-causal attention over the whole sequence) under ``encoder`` and the head under
+``diffusion_head`` (named after the checkpoint it was initialized from).
+
+Current checkpoints store these weights under the standard Transformers names, ``model.*`` and ``lm_head.*``; earlier
+ones store them as ``encoder.*`` and ``diffusion_head.*``. Both load, and exports keep the base checkpoint's names.
 """
 
 from __future__ import annotations
@@ -47,6 +49,8 @@ class NemotronForDecision(PreTrainedModel):
     _no_split_modules = ["Ministral3DecoderLayer"]
     _supports_sdpa = True
     tie_word_embeddings_support: TieSupport = TieSupport.UNTIED_ONLY
+    # Standard checkpoint names to this module's; earlier checkpoints already use the module names.
+    _checkpoint_conversion_mapping = {r"^model\.": "encoder.", r"^lm_head\.": "diffusion_head."}
 
     @dataclass(frozen=True)
     class ModelCapabilities:
@@ -70,6 +74,12 @@ class NemotronForDecision(PreTrainedModel):
         self.encoder = Ministral3BidirectionalModel(config)
         self.diffusion_head = LMHead(config.hidden_size, config.vocab_size, logits_dtype=logits_dtype)
         self.post_init()
+
+    @classmethod
+    def from_pretrained(cls, *args: Any, **kwargs: Any) -> NemotronForDecision:
+        """Load a checkpoint with either weight layout (see ``_checkpoint_conversion_mapping``)."""
+        kwargs.setdefault("key_mapping", cls._checkpoint_conversion_mapping)
+        return super().from_pretrained(*args, **kwargs)
 
     @classmethod
     def supports_config(cls, config: Any) -> bool:

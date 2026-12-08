@@ -588,7 +588,7 @@ class MoKBackendConfig:
         )
 
 
-AttentionBackend = Literal["torch", "te", "sdpa", "flex", "eager", "tilelang", "cudnn", "fa4", "magi"]
+AttentionBackend = Literal["torch", "te", "sdpa", "flex", "eager", "tilelang", "cudnn", "fa4", "magi", "triton"]
 
 
 @dataclass(kw_only=True)
@@ -596,7 +596,10 @@ class BackendConfig:
     """Backend configuration for model components.
 
     Attributes:
-        attn: Attention backend ("torch", "te", "sdpa", "flex", "eager", "tilelang", "cudnn", "fa4", or "magi").
+        attn: Attention backend ("torch", "te", "sdpa", "flex", "eager", "tilelang", "cudnn", "fa4", "magi", or
+            "triton").
+            For Inkling 2, "triton" selects the Triton kernels of its learned-relative attention on
+            CUDA; CPU execution retains the PyTorch numerical oracle.
             "fa4" selects native FlashAttention-4 (CuTe) and requires an
             INSTALL_FA4=true image. HF-dispatched models use "flash_attention_4". A rank-2 binary
             padding mask is converted to varlen metadata, while dense/block masks and indexed
@@ -609,7 +612,7 @@ class BackendConfig:
             For GLM DSA, "tilelang" and
             "cudnn" select their respective packed sparse-attention kernels.
             For Qwen3.8-Flash-Next, "flex" selects FlexAttention sparse GQA on
-            CUDA BF16, "fa4" selects FlashAttention 4 sparse GQA (SM90 BF16), and "cudnn"
+            CUDA BF16, "fa4" selects FlashAttention 4 sparse GQA (SM90 or SM100-family BF16), and "cudnn"
             selects cuDNN Frontend indexed QSA on SM100/SM103 with compression ratio four
             and CP=1, preserving the existing indexer. CPU execution retains the PyTorch
             numerical oracle. For Kimi K3, "fa4" runs MLA through FlashAttention 4 (varlen,
@@ -677,8 +680,9 @@ class BackendConfig:
             ``torch_mm``, ``gmm`` and ``torch_mm_mxfp8``.
         dispatcher_equal_token_counts: HybridEP only. Declare that every EP rank dispatches the
             same row count, so the per-dispatch EP-group max all-reduce (and its host sync)
-            that derives the pad size is skipped and the count is only aligned. Default False;
-            keep it False for variable-length or in-batch-packed inputs.
+            that derives the pad size is skipped and the count is only aligned. Under pipeline
+            parallelism the per-step EP-group max of the HybridEP buffer capacity is skipped too.
+            Default False; keep it False for variable-length or in-batch-packed inputs.
         dispatcher_recompute_cache: HybridEP only; effective under full-block activation checkpointing (not
             installed for ``checkpoint_moe_only`` regions, which end at the combine the recompute never re-runs).
             ``"none"`` (default) recomputes the whole MoE layer in the backward. ``"combine"`` keeps
@@ -715,12 +719,15 @@ class BackendConfig:
             mixing chain is compiled as well. Compiled numerics are allclose to eager but
             not bitwise-identical.
         compile_norm: torch.compile the fp32 RMSNorm chain of models that opt in
-            (currently Kimi K3 and DeepSeek V4.1), fusing cast/pow/mean/rsqrt/mul into one kernel.
+            (currently Kimi K3, DeepSeek V4.1, GLM-5.3-Flash decoder/final norms and Inkling 2),
+            fusing cast/pow/mean/rsqrt/mul into one kernel.
+            Inkling 2 compiles its other FP32 chains with it as well (depth mixture, message
+            controllers, short convolutions, clipping and the expert activation).
             Same lazy once-per-process pattern as ``compile_situ``; numerics are
             allclose to eager but not bitwise-identical.
         compile_hc: torch.compile the mHC (hyper-connection) cores of models that opt in
-            (currently DeepSeek V4 / V4.1): coefficient projection, stream collapse and stream expand,
-            one fused kernel each, static shapes (a new sequence length compiles them again; past
+            (currently DeepSeek V4 / V4.1 and GLM-5.3-Flash): coefficient projection, stream collapse and stream
+            expand, fusing their elementwise chains with static shapes (a new sequence length compiles them again; past
             dynamo's recompile limit a core runs eager). Same lazy once-per-process pattern as
             ``compile_situ``; numerics are allclose to eager but not bitwise-identical.
         shared_expert_overlap: run the shared experts of MoE models (the shared ``MoE`` class, e.g. DeepSeek V4 / V4.1, and Kimi K3)
@@ -731,6 +738,12 @@ class BackendConfig:
             so each pass is one fused kernel instead of the eager per-chunk cast/multiply/
             cast/slice-assign loop. Same lazy once-per-process pattern as ``compile_situ``;
             numerics are allclose to eager but not bitwise-identical.
+        cp_query_layout: Which global query positions each context-parallel rank owns for models
+            whose attention gathers K/V inside the model (GLM-5.x DSA). ``"contiguous"`` (default):
+            rank r keeps tokens ``[r * T/cp, (r + 1) * T/cp)``. ``"head_tail"``: the sequence is cut
+            into ``2 * cp`` chunks and rank r keeps chunks r and ``2 * cp - 1 - r``. This balances
+            causal indexer work for a single unpadded document. With packed documents or padding,
+            the split depends on the document boundaries. The padded length must be divisible by ``2 * cp``.
         benchmark_static_routing: Benchmark-only. Requires ``fake_balanced_gate=True``
             with ``fake_gate_noise=0.0``, where routing metadata (tokens per expert,
             permuted token counts) is identical for every microbatch. Skips the
@@ -774,7 +787,8 @@ class BackendConfig:
     # HybridEP only: every EP rank dispatches the same number of rows (fixed-shape batches, which is
     # every batch that is not variable-length / in-batch packed), so the per-dispatch EP-group MAX
     # all-reduce + int() host sync that derives the pad size is skipped and the local count is only
-    # aligned. Leave False for variable-length inputs: with genuinely unequal aligned counts the
+    # aligned; under PP, so is the per-step EP-group max of the HybridEP buffer capacity (and its
+    # .item()). Leave False for variable-length inputs: with genuinely unequal aligned counts the
     # HybridEP collective hangs silently (no exception; the job sits until its time limit).
     dispatcher_equal_token_counts: bool = False
     # HybridEP only, under block activation checkpointing: "none" | "combine" (serve each MoE layer's combine
@@ -809,12 +823,12 @@ class BackendConfig:
     # Kimi K3): fused whole-tensor weighted-SiTU forward/backward, the dense SituAndMul core
     # and the attn-res chain. Numerics are allclose to eager, not bitwise-identical. Default False.
     compile_situ: bool = False
-    # When True, torch.compile the fp32 RMSNorm chain of opted-in models (currently Kimi K3 and
-    # DeepSeek V4.1), same lazy once-per-process pattern as compile_situ. Numerics are allclose to eager,
-    # not bitwise-identical. Default False.
+    # When True, torch.compile the fp32 RMSNorm chain of opted-in models (currently Kimi K3,
+    # DeepSeek V4.1 and GLM-5.3-Flash decoder/final norms), same lazy once-per-process pattern as compile_situ.
+    # Numerics are allclose to eager, not bitwise-identical. Default False.
     compile_norm: bool = False
     # When True, torch.compile the mHC projection / collapse / expand cores of opted-in models
-    # (currently DeepSeek V4 / V4.1), static shapes, same lazy once-per-process pattern as compile_situ.
+    # (currently DeepSeek V4 / V4.1 and GLM-5.3-Flash), static shapes, same lazy once-per-process pattern as compile_situ.
     # Numerics are allclose to eager, not bitwise-identical. Default False.
     compile_hc: bool = False
     # When True, torch.compile DeepSeek V4.1's cache quantize/dequantize core (fp8 SWA KV, mxfp4 index
@@ -829,6 +843,9 @@ class BackendConfig:
     # all MoE expert modules), same lazy once-per-process pattern as compile_situ. Numerics
     # are allclose to eager, not bitwise-identical. Default False.
     compile_router_weight: bool = False
+    # Model-owned CP (GLM-5.x DSA): "contiguous" query shard per rank, or "head_tail" (rank r keeps
+    # chunks r and 2cp-1-r of 2cp) to balance the indexer's causal work. Default "contiguous".
+    cp_query_layout: Literal["contiguous", "head_tail"] = "contiguous"
     # Benchmark-only: cache per-microbatch routing metadata (tokens per expert, permuted
     # token counts) after the first microbatch to remove recurring device-to-host syncs.
     # Valid ONLY with fake_balanced_gate=True and fake_gate_noise=0.0 (enforced in
@@ -848,6 +865,10 @@ class BackendConfig:
 
         if self.sparse_attn not in ("generic", "msa"):
             raise ValueError(f"Unsupported sparse_attn={self.sparse_attn!r}; expected 'generic' or 'msa'.")
+        if self.cp_query_layout not in ("contiguous", "head_tail"):
+            raise ValueError(
+                f"Unsupported cp_query_layout={self.cp_query_layout!r}; expected 'contiguous' or 'head_tail'."
+            )
 
         # QuACK consumes position-gathered cosine/sine tables. TE's fused RoPE path
         # instead assumes contiguous [0, seq_len) positions, so combining the two
@@ -1177,7 +1198,7 @@ def initialize_rms_norm_module(
         from transformer_engine.pytorch.module.rmsnorm import RMSNorm as TransformerEngineRMSNorm
 
         _patch_te_modules()
-        return TransformerEngineRMSNorm(normalized_shape=dim, eps=eps, device=device, params_dtype=dtype)
+        return TransformerEngineRMSNorm(normalized_shape=dim, eps=eps, device=_te_device(device), params_dtype=dtype)
     elif rms_norm_impl == "torch":
         return nn.RMSNorm(dim, eps=eps, device=device, dtype=dtype)
     elif rms_norm_impl == "torch_fp32":
@@ -1193,6 +1214,17 @@ def initialize_rms_norm_module(
         return quack_rms_norm(dim, eps=eps, device=device, dtype=dtype)
     else:
         raise ValueError(f"Unsupported RMSNorm implementation: {rms_norm_impl}")
+
+
+def _te_device(device: torch.device | str | None) -> torch.device | str | None:
+    """Return the ``device`` argument for a Transformer Engine module constructor.
+
+    TE ``Linear`` defers parameter initialization only when ``device`` is the string ``"meta"``. Given ``None`` or
+    ``torch.device("meta")``, it allocates and initializes its weights on CUDA, even inside ``torch.device("meta")``.
+    TE ``RMSNorm`` maps ``None`` to the current CUDA device. Meta construction therefore passes ``"meta"``.
+    """
+    target = torch.get_default_device() if device is None else torch.device(device)
+    return "meta" if target.type == "meta" else device
 
 
 def initialize_linear_module(
@@ -1225,9 +1257,8 @@ def initialize_linear_module(
         from transformer_engine.pytorch.module.linear import Linear as TransformerEngineLinear
 
         _patch_te_modules()
-        # Create TE module directly on meta device (same as GroupedExpertsTE)
         return TransformerEngineLinear(
-            in_features=in_features, out_features=out_features, bias=bias, device=device, params_dtype=dtype
+            in_features=in_features, out_features=out_features, bias=bias, device=_te_device(device), params_dtype=dtype
         )
     elif linear_impl == "quack":
         available, quack_linear = safe_import_from(
@@ -1317,6 +1348,26 @@ def get_rope_config(config) -> tuple[float, dict, float]:
     rope_theta = rope_parameters["rope_theta"]
     partial_rotary_factor = rope_parameters.get("partial_rotary_factor", 1.0)
     return rope_theta, rope_parameters, partial_rotary_factor
+
+
+def mrope_position_ids_chunk_dims(kwargs: dict[str, Any]) -> dict[str, int]:
+    """Return the PP microbatch split dims of mRoPE position ids.
+
+    mRoPE models implement ``get_pipeline_kwargs_chunk_dims`` with this. Their
+    position ids arrive as ``[T/H/W, batch, seq]`` or ``[text/T/H/W, batch,
+    seq]``, so the PP schedule must split them on the batch axis, while every
+    batch-major kwarg keeps the framework default.
+
+    Args:
+        kwargs: Keyword inputs of the PP schedule step.
+
+    Returns:
+        ``{"position_ids": 1}`` for mRoPE position ids, otherwise ``{}``.
+    """
+    position_ids = kwargs.get("position_ids")
+    if isinstance(position_ids, torch.Tensor) and position_ids.ndim == 3 and position_ids.shape[0] in (3, 4):
+        return {"position_ids": 1}
+    return {}
 
 
 def cast_model_to_dtype(
@@ -1863,6 +1914,7 @@ __all__ = [
     "get_rope_config",
     "initialize_linear_module",
     "initialize_rms_norm_module",
+    "mrope_position_ids_chunk_dims",
     "prepare_frozen_parameters_for_sharding",
     "set_is_first_microbatch",
     "set_is_optim_step",
