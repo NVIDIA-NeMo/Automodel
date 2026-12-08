@@ -28,6 +28,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from nemo_automodel.components.distributed.context_parallel import ContextParallelSharder
 from nemo_automodel.components.models.common.packing import configure_packing_for_models
+from nemo_automodel.components.models.minimax_m3_vl.model import MiniMaxM3SparseForConditionalGeneration
 
 
 def _check_attention_error_restores_ring(model, batch, native_sdpa):
@@ -51,11 +52,14 @@ def _check_attention_error_restores_ring(model, batch, native_sdpa):
     assert F.scaled_dot_product_attention.__code__ is ring_sdpa.__code__
 
 
-def _check_packed_stage(rank, init_file, model):
+def _check_packed_stage(rank, init_file, config, backend):
     torch.set_num_threads(1)
     dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=2)
     try:
         mesh = init_device_mesh("cpu", (2,), mesh_dim_names=("cp",))
+        torch.manual_seed(576)
+        model = MiniMaxM3SparseForConditionalGeneration(config, backend=backend).eval()
+        model.initialize_weights(dtype=torch.float32)
         # A first PP stage containing just dense attention; other stages own lm_head.
         del model.model.layers["1"], model.model.layers["2"]
         model.lm_head = None
@@ -115,10 +119,10 @@ def _check_packed_stage(rank, init_file, model):
 
 
 def test_packed_dense_cp_stage_preserves_documents_and_gradients(vlm_model, tmp_path):
-    mp.start_processes(
+    # Each rank needs a fresh autograd engine even when earlier tests have run backward.
+    mp.spawn(
         _check_packed_stage,
-        args=(str(tmp_path / "rendezvous"), vlm_model),
+        args=(str(tmp_path / "rendezvous"), vlm_model.config, vlm_model.backend),
         nprocs=2,
         join=True,
-        start_method="fork",
     )
