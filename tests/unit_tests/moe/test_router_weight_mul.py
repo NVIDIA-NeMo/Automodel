@@ -275,12 +275,22 @@ def test_compiled_backward_releases_expert_output_before_input_gradient(monkeypa
     live_at_input_gradient = []
 
     def pack(tensor):
+        """Detach the saved [routed_tokens, hidden] output or [routed_tokens, 1] probabilities, sharing its storage."""
         packed = tensor.detach()
         if tensor.shape == x.shape:
             packed_expert_outputs.append(weakref.ref(packed))
         return packed
 
     def input_gradient(*args):
+        """Record output lifetime before the input gradient is allocated.
+
+        Args:
+            *args: Upstream gradient [routed_tokens, hidden], probabilities
+                [routed_tokens, 1], and the expert input dtype.
+
+        Returns:
+            Input gradient [routed_tokens, hidden] in the expert input dtype.
+        """
         live_at_input_gradient.append(packed_expert_outputs[0]() is not None)
         return _rw_bwd_x_core(*args)
 
@@ -302,6 +312,15 @@ def test_router_backward_preserves_outer_graph_compilation(monkeypatch):
 
     @torch.compile(backend="aot_eager", fullgraph=True)
     def weight(x, probs):
+        """Multiply expert outputs by their routing probabilities.
+
+        Args:
+            x: Expert outputs of shape [routed_tokens, hidden].
+            probs: Routing probabilities of shape [routed_tokens, 1].
+
+        Returns:
+            Weighted outputs of shape [routed_tokens, hidden] in the dtype of x.
+        """
         return _RouterWeightMulFunction.apply(x, probs, x.dtype, True)
 
     x = torch.arange(12, dtype=torch.float32).reshape(4, 3).requires_grad_()
