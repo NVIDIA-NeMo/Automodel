@@ -286,6 +286,7 @@ def test_strided_inputs_match_pytorch(strided_input, inplace):
         # next to their complements.
         mask = torch.cat([mask, 1.0 - mask], dim=-1)[..., :1]
     logits.requires_grad_(True)
+    version = logits._version
 
     loss = fused_soft_cross_entropy(logits, target_probs, mask, inplace=inplace)
     loss.backward()
@@ -295,19 +296,24 @@ def test_strided_inputs_match_pytorch(strided_input, inplace):
     if strided_input == "logits_vocab_slice":
         # An in-place gradient stays inside each row's logits columns.
         assert (wide[..., -8:] == 7.0).all()
+        assert (logits._version > version) == inplace
+        expected = ref_logits.grad if inplace else ref_logits.detach()
+        torch.testing.assert_close(logits.detach(), expected, rtol=1e-4, atol=1e-9)
 
 
-def test_all_neg_inf_leading_vocab_block_matches_pytorch():
-    """A row whose first vocab block is all -inf gets the finite PyTorch gradient.
+@pytest.mark.parametrize("leading_blocks", [1, 2])
+def test_all_neg_inf_leading_vocab_blocks_match_pytorch(leading_blocks: int) -> None:
+    """Leading all -inf blocks leave the gradient finite, as in PyTorch.
 
     Regression for #5181: when vocab exceeds MAX_FUSED_SIZE the forward walks a
     row in blocks, and a first block of -inf logits made its online softmax
     compute exp(-inf - -inf) = NaN, turning the row's loss and its whole
     gradient into NaN.
     """
-    vocab = MAX_FUSED_SIZE + 1  # two vocab blocks; the second holds only the last column
+    leading_columns = leading_blocks * MAX_FUSED_SIZE
+    vocab = leading_columns + 1
     logits, target_probs, _ = _make_inputs(1, 2, vocab, dtype=torch.float32)
-    logits[0, 0, :MAX_FUSED_SIZE] = float("-inf")
+    logits[0, 0, :leading_columns] = float("-inf")
     mask = torch.ones(1, 2, 1, device="cuda")
     ref_logits = logits.clone().requires_grad_(True)
     ref_loss = _pytorch_reference(ref_logits, target_probs, mask)
@@ -329,7 +335,7 @@ def test_all_neg_inf_leading_vocab_block_matches_pytorch():
     [
         ((8, 16), (8, 16), (8, 1), "logits must have shape"),
         ((2, 4, 16), (4, 2, 16), (2, 4, 1), "target_probs must have"),
-        ((2, 4, 16), (2, 4, 16), (2, 4), "position_mask must have"),
+        ((2, 4, 16), (2, 4, 16), (4, 2), "position_mask must have"),
         ((2, 4, 16), (2, 4, 16), (4, 2, 1), "position_mask must have"),
     ],
 )
@@ -341,3 +347,61 @@ def test_rejects_mismatched_shapes(logits_shape, target_shape, mask_shape, match
 
     with pytest.raises(ValueError, match=match):
         fused_soft_cross_entropy(logits, target_probs, mask)
+
+
+@pytest.mark.parametrize("alias", ["expanded_rows", "overlapping_rows", "targets", "mask", "grad_output"])
+def test_inplace_uses_separate_gradient_for_shared_storage(alias: str) -> None:
+    """Both overlapping logits and shared read operands must keep their original data."""
+    rows, vocab = 4, 8
+    storage = torch.linspace(0.25, 1.25, (rows + 1) * vocab, device="cuda")
+    logits = storage[:-vocab].view(1, rows, vocab)
+    target_probs = torch.full_like(logits, 1.0 / vocab)
+    target_probs[0, 0].zero_()
+    target_probs[0, 0, 0] = 1.0
+    mask = torch.ones((1, rows, 1), device="cuda")
+    grad_output = torch.tensor(0.37, device="cuda")
+
+    if alias == "expanded_rows":
+        logits = logits[:, :1].expand_as(logits)
+    elif alias == "overlapping_rows":
+        logits = storage.as_strided((1, rows, vocab), (rows * vocab, vocab - 1, 1))
+    elif alias == "targets":
+        target_probs = storage[vocab:].view_as(logits)
+    elif alias == "mask":
+        mask = storage[:rows].view_as(mask)
+        mask.copy_(torch.tensor([[[1.0], [0.0], [1.0], [1.0]]], device="cuda"))
+    else:
+        grad_output = storage[0]
+
+    original = storage.clone()
+    logits = logits.detach().requires_grad_()
+    ref_logits = logits.detach().clone().requires_grad_()
+    ref_loss = _pytorch_reference(ref_logits, target_probs, mask)
+    (ref_grad,) = torch.autograd.grad(ref_loss, ref_logits, grad_outputs=grad_output)
+    version = logits._version
+
+    loss = fused_soft_cross_entropy(logits, target_probs, mask, inplace=True)
+    (grad,) = torch.autograd.grad(loss, logits, grad_outputs=grad_output)
+
+    torch.testing.assert_close(loss, ref_loss)
+    torch.testing.assert_close(grad, ref_grad)
+    torch.testing.assert_close(storage, original, rtol=0, atol=0)
+    assert logits._version == version
+
+
+def test_compiled_inplace_request_uses_separate_gradient() -> None:
+    """Full-graph tracing can compute gradients without accessing real storage addresses."""
+    logits, target_probs, mask = _make_inputs(1, 4, 16, dtype=torch.float32)
+    original = logits.clone()
+    ref_logits = original.clone().requires_grad_()
+    ref_loss = _pytorch_reference(ref_logits, target_probs, mask)
+    (ref_grad,) = torch.autograd.grad(ref_loss, ref_logits)
+    logits.requires_grad_()
+
+    compiled_loss = torch.compile(fused_soft_cross_entropy, backend="aot_eager", fullgraph=True)
+    loss = compiled_loss(logits, target_probs, mask, inplace=True)
+    (grad,) = torch.autograd.grad(loss, logits)
+
+    torch.testing.assert_close(loss, ref_loss)
+    torch.testing.assert_close(grad, ref_grad)
+    torch.testing.assert_close(logits, original, rtol=0, atol=0)
