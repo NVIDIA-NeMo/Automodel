@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import itertools
 import os
 import tempfile
 from pathlib import Path
@@ -409,6 +410,28 @@ def test_nanogpt_dataset_shard_follows_data_parallel_rank_not_global_rank(tmp_pa
     assert inputs[0] == inputs[1]
     assert inputs[2] == inputs[3]
     assert inputs[0] != inputs[2]
+
+
+def test_nanogpt_dataset_shuffled_peers_read_same_tokens_without_workers(tmp_path):
+    # With shuffle_files and no DataLoader workers, the tensor-parallel peers of one data-parallel rank run in
+    # separate processes; their shuffled file order must not depend on the process id.
+    for s in range(7):
+        _write_shard(tmp_path / f"shard_{s:02d}.bin", s * 1000 + np.arange(40))
+    pattern = str(tmp_path / "shard_*.bin")
+
+    def first_batches(rank: int, pid: int) -> list[list[int]]:
+        ds = NanogptDataset(pattern, seq_len=4, shuffle_files=True).shard(2, rank // 2)
+        with (
+            patch("os.getpid", return_value=pid),
+            patch("torch.distributed.is_initialized", return_value=True),
+            patch("torch.distributed.get_world_size", return_value=4),
+            patch("torch.distributed.get_rank", return_value=rank),
+        ):
+            # 4 shards x 8 samples per shard: more than one pass, so the per-pass reshuffle is covered too.
+            return [s["input_ids"] for s in itertools.islice(iter(ds), 40)]
+
+    assert first_batches(0, pid=101) == first_batches(1, pid=202)
+    assert first_batches(2, pid=303) == first_batches(3, pid=404)
 
 
 def test_nanogpt_dataset_without_shard_splits_across_all_ranks(tmp_path):

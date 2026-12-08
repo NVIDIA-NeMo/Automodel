@@ -66,6 +66,7 @@ from typing import ClassVar, Iterator, List, Sequence
 import numpy as np
 import torch
 from torch.utils.data import IterableDataset, get_worker_info
+from torch.utils.data._utils.worker import WorkerInfo
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
 from nemo_automodel.components.datasets.mockable import MockableDataset, MockableDatasetConfig
@@ -239,7 +240,7 @@ def _get_start_end_pos_single_file(total_tokens: int, total_workers: int, global
 
 
 def _get_worker_id_and_total_workers(
-    worker: get_worker_info, num_shards: int | None = None, shard_index: int = 0
+    worker: WorkerInfo | None, num_shards: int | None = None, shard_index: int = 0
 ) -> tuple[int, int]:
     """
     Get the global worker id and the total number of workers.
@@ -405,12 +406,10 @@ class NanogptDataset(MockableDataset[dict[str, list[int]]], IterableDataset):
         """
         # Worker-specific setup
         worker = get_worker_info()
-        rng = random.Random()
-        if worker is not None:
-            # Ensure each worker gets a *different* but deterministic view by seeding based on worker_id.
-            rng.seed(worker.id + 12345)
-        else:
-            rng.seed(os.getpid())
+        # Seed from the DataLoader worker id only (the main process acts as worker 0). Tensor-, pipeline- and
+        # context-parallel peers of one replica share the same shard list, so they must also share the seed or
+        # ``shuffle_files`` would order that list differently on each peer.
+        rng = random.Random(12345 + (worker.id if worker is not None else 0))
 
         global_worker_id, total_workers = _get_worker_id_and_total_workers(worker, self._num_shards, self._shard_index)
         # Slice the file list so that each global worker gets roughly equal number of shards.
