@@ -27,13 +27,10 @@ WORKFLOWS = Path(__file__).resolve().parents[3] / ".github/workflows"
 def test_limit_legacy_secrets_to_existing_integrations() -> None:
     """Keep the human queue reviewer and external integrations out of build and test jobs."""
     permitted = {
-        "PAT": {("cicd-approve-test-queue.yml", "approve-queue")},
-        "NVIDIA_MANAGEMENT_ORG_PAT": {
-            ("cicd-main.yml", "pre-flight"),
-            ("cicd-approve-test-queue.yml", "approve-queue"),
-            ("community-bot.yml", "community-bot"),
-        },
+        "PAT": set(),
+        "NVIDIA_MANAGEMENT_ORG_PAT": {("cicd-main.yml", "pre-flight")},
         "NVSKILLS_CI_DISPATCH_TOKEN": {("request-nvskills-ci.yml", "request")},
+        "CHERRYPICK_LABEL_PAT": {("cherrypick-label.yml", "cherrypick-command")},
     }
     for file in WORKFLOWS.glob("*.y*ml"):
         workflow = yaml.safe_load(file.read_text())
@@ -52,18 +49,6 @@ def test_changelog_requires_successful_compare_of_requested_refs() -> None:
     assert step["with"]["failOnError"] == "true"
     assert step["with"]["fromTag"] == "${{ inputs.last-release-tag }}"
     assert step["with"]["toTag"] == "${{ inputs.release-branch }}"
-
-
-def test_community_label_caller_passes_only_the_roster_credential() -> None:
-    """Keep the audit credential separate from the repository token used for labels."""
-    workflow = yaml.safe_load((WORKFLOWS / "community-bot.yml").read_text())
-    job = workflow["jobs"]["community-bot"]
-    assert workflow["permissions"] == {}
-    assert job["permissions"] == {"issues": "write", "pull-requests": "write"}
-    assert job["secrets"] == {"NVIDIA_MANAGEMENT_ORG_PAT": "${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}"}
-    assert re.fullmatch(
-        r"NVIDIA-NeMo/FW-CI-templates/\.github/workflows/_community_label\.yml@[0-9a-f]{40}", job["uses"]
-    )
 
 
 @pytest.mark.parametrize("current_head", [True, False])
@@ -96,7 +81,7 @@ def test_guardwords_uses_only_the_current_mirror(tmp_path: Path, current_head: b
     }
 
 
-@pytest.mark.parametrize("file", ["cicd-approve-test-queue.yml", "dependabot.yml"])
+@pytest.mark.parametrize("file", ["dependabot.yml"])
 @pytest.mark.parametrize("team", ["", "S123"])
 def test_failure_alert_routes_to_ci_channel(file: str, team: str, tmp_path: Path) -> None:
     """Report the failing workflow and run, mentioning the team only when configured."""

@@ -20,6 +20,7 @@ alone cannot see the rule but GitHub's test merge commit can. ``gh`` is replaced
 by a stub that replays canned ``pulls/<N>`` lookups.
 """
 
+import base64
 import json
 import os
 import shutil
@@ -101,7 +102,14 @@ class Result:
     gh_calls: list[str]
 
 
-def _run(tmp_path: Path, repo: Repo, responses: list[str], *, ref: str = f"refs/heads/pull-request/{PR}") -> Result:
+def _run(
+    tmp_path: Path,
+    repo: Repo,
+    responses: list[str],
+    *,
+    ref: str = f"refs/heads/pull-request/{PR}",
+    extra_env: dict[str, str] | None = None,
+) -> Result:
     """Clone the vetted head like actions/checkout, then run the script against it."""
     runner = tmp_path / "runner"
     _git(tmp_path, "clone", "-q", "--depth=1", "--branch", f"pull-request/{PR}", repo.origin.as_uri(), str(runner))
@@ -129,6 +137,7 @@ def _run(tmp_path: Path, repo: Repo, responses: list[str], *, ref: str = f"refs/
         "GITHUB_REPOSITORY": "NVIDIA-NeMo/Automodel",
         "MERGE_LOOKUP_ATTEMPTS": "3",
         "MERGE_LOOKUP_DELAY": "0",
+        **(extra_env or {}),
     }
     proc = subprocess.run(["bash", str(SCRIPT)], cwd=runner, env=env, capture_output=True, text=True)
     calls_file = fake / "calls"
@@ -205,6 +214,41 @@ def test_keeps_the_head_when_github_has_no_usable_merge(tmp_path, repo, response
     assert message in result.output
 
 
+def test_fetch_uses_the_job_token_without_persisting_it(tmp_path, repo):
+    """Only the merge fetch receives GH_TOKEN, through its environment, after clearing any persisted header."""
+    token = "ghs_example"
+    basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    wrapper = tmp_path / "git_wrapper"
+    wrapper.mkdir()
+    log = tmp_path / "fetch_env"
+    (wrapper / "git").write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = fetch ]; then\n'
+        '  printf "%s\\n" "${GIT_CONFIG_COUNT:-}" "${GIT_CONFIG_KEY_0:-}" "${GIT_CONFIG_VALUE_0-unset}" '
+        '"${GIT_CONFIG_KEY_1:-}" "${GIT_CONFIG_VALUE_1:-}" >> "$FETCH_LOG"\n'
+        "fi\n"
+        f'exec {shutil.which("git")} "$@"\n'
+    )
+    (wrapper / "git").chmod(0o755)
+    path = os.pathsep.join([str(wrapper), str(tmp_path / "fake_gh"), os.environ["PATH"]])
+
+    result = _run(
+        tmp_path,
+        repo,
+        [f"true|{repo.merge}|main"],
+        extra_env={"GH_TOKEN": token, "FETCH_LOG": str(log), "PATH": path},
+    )
+
+    assert result.returncode == 0, result.output
+    assert result.checked_out == repo.merge
+    header = "http.https://github.com/.extraheader"
+    assert log.read_text().splitlines() == ["2", header, "", header, f"AUTHORIZATION: basic {basic}"]
+    git_config = (result.runner / ".git/config").read_text()
+    assert token not in git_config
+    assert basic not in git_config
+    assert token not in result.output
+
+
 def test_ignores_refs_that_are_not_pull_request_mirrors(tmp_path, repo):
     result = _run(tmp_path, repo, [f"true|{repo.merge}|main"], ref="refs/heads/main")
 
@@ -219,6 +263,7 @@ def test_static_check_jobs_check_out_the_merge_before_running(job_name):
     steps = workflow["jobs"][job_name]["steps"]
 
     assert steps[0]["uses"].startswith("actions/checkout@")
+    assert steps[0]["with"]["persist-credentials"] is False
     merge_step = steps[1]
     assert merge_step["run"] == "bash .github/scripts/checkout-pr-merge.sh"
     assert merge_step["if"] == "startsWith(github.ref, 'refs/heads/pull-request/')"
@@ -229,10 +274,14 @@ def test_static_check_jobs_check_out_the_merge_before_running(job_name):
 @pytest.mark.parametrize(
     "case",
     [
-        "valid",
+        "outdated-base-snapshot",
+        "trailing-base",
         "stale-head",
-        "stale-base",
+        "diverged-base",
+        "rewound-base",
+        "unverifiable-base",
         "wrong-pr-parent",
+        "reversed-parents",
         "single-parent",
         "extra-parent",
         "closed",
@@ -266,30 +315,52 @@ def test_container_build_resolves_only_the_vetted_revision(tmp_path: Path, case:
     assert resolver["id"] == "revision"
 
     head, base, merge, other = (c * 40 for c in "abcd")
-    pr = {
-        "state": "closed" if case == "closed" else "open",
-        "head": {"sha": other if case == "stale-head" else head},
-        "base": {"sha": base},
-        "merge_commit_sha": None if case == "pending" else merge,
+    # The test merge sits on `other` while the live base branch is at `base`; the
+    # compare API reports how `base` relates to `other`.
+    older_base_cases = {
+        "trailing-base": {"status": "ahead", "ahead_by": 2, "behind_by": 0},
+        "diverged-base": {"status": "diverged", "ahead_by": 5, "behind_by": 8},
+        "rewound-base": {"status": "behind", "ahead_by": 0, "behind_by": 2},
+        "unverifiable-base": None,
     }
     parents = {
-        "stale-base": [other, head],
+        **{name: [other, head] for name in older_base_cases},
         "wrong-pr-parent": [base, other],
+        "reversed-parents": [head, base],
         "single-parent": [head],
         "extra-parent": [base, head, other],
     }.get(case, [base, head])
+    pr = {
+        "state": "CLOSED" if case == "closed" else "OPEN",
+        "headRefOid": other if case == "stale-head" else head,
+        "baseRefOid": other,
+        "baseRef": {"name": "main", "target": {"oid": base}},
+        "potentialMergeCommit": None
+        if case == "pending"
+        else {"oid": merge, "parents": {"nodes": [{"oid": parent} for parent in parents]}},
+    }
     ref = {"main": "main", "queue": "gh-readonly-queue/main/pr-7-test", "deployment": "deploy-release/test"}.get(
         case, "pull-request/7"
     )
     output = tmp_path / "outputs"
-    fixture = """
+    args_file = tmp_path / "graphql-args"
+    compare_calls = tmp_path / "compare-calls"
+    comparison = older_base_cases.get(case)
+    # An empty COMPARE_JSON makes the compare call fail, as an API error or unknown commit does.
+    fixture = r"""
 gh() {
-  [[ "$1" == api && "$3" == --jq && $# == 4 ]] || return 1
-  case "$2" in
-    repos/example/repo/pulls/7) jq -r "$4" <<< "$PR_JSON" ;;
-    "repos/example/repo/git/commits/$MERGE_SHA") jq -r "$4" <<< "$COMMIT_JSON" ;;
-    *) return 1 ;;
-  esac
+  if [[ "$1 $2" == "api graphql" ]]; then
+    printf '%s\0' "$@" >> "$GH_ARGS"
+    while [[ $# -gt 1 && "$1" != --jq ]]; do shift; done
+    [[ "$1" == --jq && $# == 2 ]] || return 1
+    jq -r "$2" <<< "$PR_JSON"
+  elif [[ $# == 4 && "$1" == api && "$2" == repos/*/compare/* && "$3" == --jq ]]; then
+    printf '%s\n' "$2" >> "$COMPARE_CALLS"
+    [[ -n "$COMPARE_JSON" ]] || return 1
+    jq -r "$4" <<< "$COMPARE_JSON"
+  else
+    return 1
+  fi
 }
 """
     env = {
@@ -298,21 +369,35 @@ gh() {
         "GITHUB_SHA": head,
         "GITHUB_REPOSITORY": "example/repo",
         "GITHUB_OUTPUT": str(output),
-        "MERGE_SHA": merge,
-        "PR_JSON": json.dumps(pr),
-        "COMMIT_JSON": json.dumps({"parents": [{"sha": parent} for parent in parents]}),
+        "GH_ARGS": str(args_file),
+        "PR_JSON": json.dumps({"data": {"repository": {"pullRequest": pr}}}),
+        "COMPARE_CALLS": str(compare_calls),
+        "COMPARE_JSON": json.dumps(comparison) if comparison else "",
     }
     result = subprocess.run(["bash"], input=fixture + resolver["run"], text=True, env=env, capture_output=True)
-    if case in {"valid", "main", "queue", "deployment"}:
+    if ref == "pull-request/7":
+        args = args_file.read_bytes().decode().split("\0")
+        assert args.count("graphql") == 1
+        assert {"owner=example", "repo=repo", "number=7"} <= set(args)
+        query = "".join(next(arg for arg in args if arg.startswith("query=")).split())
+        assert "baseRef{target{oid}}" in query and "parents(first:3){nodes{oid}}" in query
+    else:
+        assert not args_file.exists()
+    if case in older_base_cases:
+        assert compare_calls.read_text().splitlines() == [f"repos/example/repo/compare/{other}...{base}"]
+    else:
+        assert not compare_calls.exists()
+    if case in {"outdated-base-snapshot", "trailing-base", "main", "queue", "deployment"}:
         assert result.returncode == 0, result.stderr
-        assert output.read_text().splitlines() == (
-            [f"sha={merge}", "pr_number=7", f"base={base}"]
-            if case == "valid"
-            else [f"sha={head}", "pr_number=", "base="]
-        )
+        assert output.read_text().splitlines() == {
+            "outdated-base-snapshot": [f"sha={merge}", "pr_number=7", f"base={base}"],
+            "trailing-base": [f"sha={merge}", "pr_number=7", f"base={other}"],
+        }.get(case, [f"sha={head}", "pr_number=", "base="])
     else:
         assert result.returncode != 0
         assert not output.exists()
+    if case == "trailing-base":
+        assert f"::notice::Testing the merge on base {other}, 2 commit(s) behind {base};" in result.stdout
 
 
 def test_container_action_builds_without_caller_credentials() -> None:

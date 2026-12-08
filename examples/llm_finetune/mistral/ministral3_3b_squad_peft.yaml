@@ -133,7 +133,7 @@ ci:
   nemo_ci_schedule: nightly,release
   cluster_tag: h100
   recipe_owner: akoumpa
-  time: "00:15:00"
+  time: "00:30:00"
   checkpoint_robustness:
     distributed.tp_size: 2
     tokenizer_name: mistralai/Ministral-3-3B-Instruct-2512

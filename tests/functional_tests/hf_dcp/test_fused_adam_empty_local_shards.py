@@ -15,7 +15,6 @@
 """DCP round-trip coverage for optimizer parameters with an empty local shard."""
 
 import os
-import socket
 import sys
 from pathlib import Path
 
@@ -36,20 +35,10 @@ from tests.unit_tests.optim.test_fused_adam_empty_local_shards import (
 )
 
 
-def _free_port() -> int:
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.bind(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
-    sock.close()
-    return port
-
-
-def _init_gloo(rank: int, world_size: int, port: int) -> None:
-    os.environ["MASTER_ADDR"] = "127.0.0.1"
-    os.environ["MASTER_PORT"] = str(port)
+def _init_gloo(rank: int, world_size: int, rendezvous: str) -> None:
     os.environ["RANK"] = str(rank)
     os.environ["WORLD_SIZE"] = str(world_size)
-    dist.init_process_group("gloo", rank=rank, world_size=world_size)
+    dist.init_process_group("gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=world_size)
 
 
 class _ShardedTwoParamModel(nn.Module):
@@ -81,10 +70,10 @@ def _te_fused_adam_parameters(model: nn.Module) -> list[nn.Parameter]:
 
 
 def _empty_shard_roundtrip_worker(
-    rank: int, world_size: int, port: int, checkpoint_dir: str, tiny_first: bool, native: bool
+    rank: int, world_size: int, rendezvous: str, checkpoint_dir: str, tiny_first: bool, native: bool
 ) -> None:
     try:
-        _init_gloo(rank, world_size, port)
+        _init_gloo(rank, world_size, rendezvous)
         mesh = init_device_mesh("cpu", (world_size,))
 
         sys.modules.update(_te_stub_modules())
@@ -143,17 +132,17 @@ def test_two_rank_asymmetric_shards_optimizer_state_roundtrip(tmp_path: Path, ti
     """
     mp.spawn(
         _empty_shard_roundtrip_worker,
-        args=(2, _free_port(), str(tmp_path), tiny_first, native),
+        args=(2, str(tmp_path / "rendezvous"), str(tmp_path), tiny_first, native),
         nprocs=2,
         join=True,
     )
 
 
 def _name_keyed_checkpoint_without_empty_shard_worker(
-    rank: int, world_size: int, port: int, checkpoint_dir: str
+    rank: int, world_size: int, rendezvous: str, checkpoint_dir: str
 ) -> None:
     try:
-        _init_gloo(rank, world_size, port)
+        _init_gloo(rank, world_size, rendezvous)
         mesh = init_device_mesh("cpu", (world_size,))
 
         sys.modules.update(_te_stub_modules())
@@ -202,7 +191,7 @@ def test_two_rank_name_keyed_checkpoint_without_empty_shard_loads_into_full_list
     """A name-keyed checkpoint saved without rank 1's empty shard loads into optimizers that hold it."""
     mp.spawn(
         _name_keyed_checkpoint_without_empty_shard_worker,
-        args=(2, _free_port(), str(tmp_path)),
+        args=(2, str(tmp_path / "rendezvous"), str(tmp_path)),
         nprocs=2,
         join=True,
     )

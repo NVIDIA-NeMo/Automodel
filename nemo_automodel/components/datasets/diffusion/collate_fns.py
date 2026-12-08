@@ -210,6 +210,8 @@ def _build_multiresolution_dataloader_core(
         pin_memory=pin_memory,
         prefetch_factor=prefetch_factor if num_workers > 0 else None,
         persistent_workers=num_workers > 0,
+        # Starting a new iterator must not consume the global CPU RNG (e.g., on resume or validation).
+        generator=torch.Generator().manual_seed(sampler.seed + dp_rank),
     )
 
     return dataloader, sampler

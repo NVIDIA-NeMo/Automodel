@@ -72,7 +72,7 @@ from nemo_automodel.components.checkpoint._backports.hf_storage import (
     get_fqn_to_dtype_mapping,
     get_fqn_to_file_index_mapping,
 )
-from nemo_automodel.components.checkpoint.addons import ConsolidatedHFAddon, PeftAddon
+from nemo_automodel.components.checkpoint.addons import CheckpointAddon, ConsolidatedHFAddon, PeftAddon
 from nemo_automodel.components.checkpoint.conversion_mapping import (
     get_combined_key_mapping,
     requires_tensor_merging,
@@ -99,8 +99,9 @@ from nemo_automodel.shared.import_utils import get_torch_version
 from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
 
 if TYPE_CHECKING:
-    from peft import PeftConfig
     from transformers.tokenization_utils_base import PreTrainedTokenizerBase
+
+    from nemo_automodel.shared.peft_config import PeftConfig
 
 
 from nemo_automodel.components.checkpoint.config import CheckpointingConfig, SaveConsolidatedMode, _is_geq_torch_2_9
@@ -117,6 +118,9 @@ logger = logging.getLogger(__name__)
 _load_metadata_groups: WeakKeyDictionary[torch.distributed.ProcessGroup, torch.distributed.ProcessGroup] = (
     WeakKeyDictionary()
 )
+
+
+_OPTIMIZER_OMITTED_MARKER = "optimizer_omitted"
 
 
 class _DTensorInitCopyMode(TorchFunctionMode):
@@ -729,7 +733,7 @@ class Checkpointer:
         self._consolidation_thread: threading.Thread | None = None
         self._consolidation_error: BaseException | None = None
 
-        self._addons = []
+        self._addons: list[CheckpointAddon] = []
         if _should_write_hf_metadata(self.config):
             self._addons.append(ConsolidatedHFAddon())
         if self.config.is_peft:
@@ -918,6 +922,11 @@ class Checkpointer:
             optimizer_part_ids: Global pipeline-stage indices corresponding to
                 per-model-part optimizers.
         """
+        if not self.config.save_optimizer:
+            _record_optimizer_omission(weights_path)
+            return
+        # Clear before writing: if this save fails, a later load must error instead of skipping.
+        _clear_optimizer_omission(weights_path)
         optimizer_path = os.path.join(weights_path, "optim")
         _ensure_shared_dirs(optimizer_path, process_group=self.process_group)
         optimizer_state = OptimizerState(
@@ -944,6 +953,10 @@ class Checkpointer:
         """
         Load optimizer (and optional scheduler) state from `weights_path/optim` using DCP.
 
+        If `save_optimizer` recorded that it skipped this checkpoint's optimizer state, the
+        optimizer and scheduler are left at their freshly-constructed state and a warning is
+        logged. Otherwise missing optimizer state is an error.
+
         Args:
             optimizer: Optimizer or per-model-part optimizers to populate.
             model: Model or pipeline model parts providing partitioning context.
@@ -952,6 +965,15 @@ class Checkpointer:
             optimizer_part_ids: Global pipeline-stage indices corresponding to
                 per-model-part optimizers.
         """
+        optimizer_path = os.path.join(weights_path, "optim")
+        if _optimizer_was_omitted(weights_path):
+            logger.warning(
+                "No optimizer state at %s (checkpoint.save_optimizer was False when this "
+                "checkpoint was written). Resuming with a freshly-initialized optimizer/scheduler.",
+                optimizer_path,
+            )
+            return
+
         optimizer_state = OptimizerState(
             model,
             optimizer,
@@ -962,7 +984,7 @@ class Checkpointer:
             optimizer_part_ids=optimizer_part_ids,
         )
         state_dict = optimizer_state.state_dict()
-        self._do_load(state_dict, os.path.join(weights_path, "optim"))
+        self._do_load(state_dict, optimizer_path)
         optimizer_state.load_state_dict(state_dict)
 
     def _load_model_in_parts(
@@ -2623,6 +2645,47 @@ def to_empty_parameters_only(
         The same module instance
     """
     return _apply(model, lambda t: torch.empty_like(t, device=device, dtype=dtype), recurse=recurse)
+
+
+def _record_optimizer_omission(weights_path: str) -> None:
+    """Record in the checkpoint that ``Checkpointer.save_optimizer`` skipped optimizer state by configuration."""
+    marker = os.path.join(weights_path, _OPTIMIZER_OMITTED_MARKER)
+    if is_cloud_path(weights_path):
+        _ensure_msc_available()
+        opener = msc.open
+    else:
+        opener = open
+    with opener(marker, "w") as f:
+        f.write("save_optimizer=False\n")
+
+
+def _clear_optimizer_omission(weights_path: str) -> None:
+    """Remove an omission marker left by an earlier save into the same directory (possible on ``msc://``)."""
+    marker = os.path.join(weights_path, _OPTIMIZER_OMITTED_MARKER)
+    if is_cloud_path(weights_path):
+        _ensure_msc_available()
+        remove = msc.delete
+    else:
+        remove = os.remove
+    try:
+        remove(marker)
+    except FileNotFoundError:
+        pass
+
+
+def _optimizer_was_omitted(weights_path: str) -> bool:
+    """True if ``Checkpointer.save_optimizer`` recorded that it skipped this checkpoint's optimizer state."""
+    marker = os.path.join(weights_path, _OPTIMIZER_OMITTED_MARKER)
+    if is_cloud_path(weights_path):
+        _ensure_msc_available()
+        opener = msc.open
+    else:
+        opener = open
+    try:
+        with opener(marker, "r"):
+            return True
+    except FileNotFoundError:
+        return False
 
 
 def save_config(config: dict[str, Any], weights_path: str) -> None:
