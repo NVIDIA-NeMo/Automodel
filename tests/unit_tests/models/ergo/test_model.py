@@ -565,3 +565,31 @@ def test_router_bias_selects_but_does_not_weight_and_norm_is_per_expert() -> Non
         atol=2e-4,
         rtol=2e-3,
     )
+
+
+def test_moe_overrides_give_every_gate_a_router_replay_handle() -> None:
+    """``moe_overrides`` reaches every MoE block's gate, as NeMo RL's Router Replay needs."""
+    from nemo_automodel._transformers.model_init import _filter_kwargs_for_init
+
+    config = tiny_config()
+    num_moe_blocks = config.num_hidden_layers - config.num_dense_blocks
+
+    def replay_gates(model: ErgoForCausalLM) -> list:
+        return [
+            module
+            for name, module in model.named_modules()
+            if name.endswith(".gate") and hasattr(module, "router_replay")
+        ]
+
+    plain = ErgoForCausalLM(tiny_config(), backend())
+    assert len(replay_gates(plain)) == num_moe_blocks
+    assert all(gate.router_replay is None for gate in replay_gates(plain))
+
+    replayed = ErgoForCausalLM(tiny_config(), backend(), moe_overrides={"enable_routing_replay": True})
+    assert replayed.moe_config.enable_routing_replay
+    assert len(replay_gates(replayed)) == num_moe_blocks
+    assert all(gate.router_replay is not None for gate in replay_gates(replayed))
+
+    # The loader passes only constructor arguments through; moe_overrides must survive the filter.
+    kwargs = _filter_kwargs_for_init(ErgoForCausalLM, {"moe_overrides": {"enable_routing_replay": True}})
+    assert kwargs == {"moe_overrides": {"enable_routing_replay": True}}

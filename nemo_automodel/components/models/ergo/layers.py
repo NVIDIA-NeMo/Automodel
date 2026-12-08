@@ -586,6 +586,7 @@ class ErgoBlock(nn.Module):
         dtype: torch.dtype,
         *,
         rotary_frequencies: ErgoRotaryFrequencies | None = None,
+        moe_config: MoEConfig | None = None,
     ) -> None:
         super().__init__()
         self.layer_idx = layer_id
@@ -600,7 +601,7 @@ class ErgoBlock(nn.Module):
         self.feed_forward = (
             ErgoDenseFFN(config.hidden_size, config.first_dense_intermediate_size, backend, dtype, fused=fused)
             if layer_id < config.num_dense_blocks
-            else ErgoMoE(config, config.build_moe_config(dtype), backend)
+            else ErgoMoE(config, moe_config or config.build_moe_config(dtype), backend)
         )
         self.post_ffn_norm = ErgoBranchRMSNorm(config.hidden_size, config.rms_norm_eps, fused=fused)
         self.post_ffn_residual = ErgoResidual(config.hidden_size)
