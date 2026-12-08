@@ -278,6 +278,27 @@ def test_clip_grad_norm_actually_clips():
     assert abs(clipped_norm - max_norm) < 1e-3
 
 
+@pytest.mark.parametrize("foreach", [None, True, False])
+def test_clip_grad_norm_scales_each_gradient_in_its_own_dtype(foreach):
+    """Clipping keeps the CPU rounding: the FP32 product of gradient and coefficient, cast to the gradient dtype."""
+    torch.manual_seed(0)
+    model = torch.nn.Module()
+    model.bf16 = torch.nn.Parameter(torch.zeros(8, 4, dtype=torch.bfloat16))
+    model.fp32 = torch.nn.Parameter(torch.zeros(5))
+    grads = {name: torch.randn_like(param) for name, param in model.named_parameters()}
+    for name, param in model.named_parameters():
+        param.grad = grads[name].clone()
+    max_norm = 0.5
+
+    grad_norm = clip_grad_norm(max_grad_norm=max_norm, model_parts=[model], pp_enabled=False, foreach=foreach)
+
+    coefficient = torch.clamp(max_norm / (torch.as_tensor(grad_norm, dtype=torch.float64) + 1e-6), max=1.0)
+    assert coefficient < 1.0
+    for name, param in model.named_parameters():
+        assert param.grad.dtype == grads[name].dtype
+        assert torch.equal(param.grad, (grads[name].float() * coefficient.float()).to(grads[name].dtype))
+
+
 def test_clip_grad_norm_large_finite_gradients_do_not_overflow():
     """Finite rare-token embedding gradients can exceed fp32 squared-norm range."""
     model = torch.nn.Linear(2, 1, bias=False)
