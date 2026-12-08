@@ -149,3 +149,4 @@ ci:
   cluster_tag: gb200
   perf_testing:
     schedule: nightly
+    warmup_steps: 5

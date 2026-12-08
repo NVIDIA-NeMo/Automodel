@@ -352,6 +352,34 @@ def test_expert_empty_or_masked_gradients(quant_config, tokens, grouped_mm, afte
     assert layer.down_projs.grad is None
 
 
+@pytest.mark.parametrize("tokens", [0, 3])
+@pytest.mark.parametrize("grouped_mm", [False, True])
+def test_qat_empty_per_expert_transform(quant_config, tokens, grouped_mm):
+    layer = _make_experts(after_down=True)
+    layer.use_torch_mm = grouped_mm
+    layer.weight_fake_quantizer = quant_config.build()
+    transform = nn.Linear(32, 32)
+
+    def per_expert(values: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
+        """Transform grouped values [routed_tokens, hidden] with counts [local_experts]."""
+        assert counts.sum() == values.shape[0]
+        return transform(values)
+
+    x = torch.randn(tokens, 32, requires_grad=True)
+    weights = torch.rand(tokens, 2, requires_grad=True)
+    mask = torch.zeros(tokens, dtype=torch.bool)
+    indices = torch.zeros(tokens, 2, dtype=torch.long)
+    if not grouped_mm:
+        with pytest.raises(ValueError, match="requires the grouped GEMM"):
+            layer(x, mask, weights, indices, per_expert_output=per_expert)
+        return
+    output = layer(x, mask, weights, indices, per_expert_output=per_expert)
+    assert output.shape == x.shape and torch.count_nonzero(output) == 0
+    output.sum().backward()
+    for parameter in transform.parameters():
+        assert parameter.grad is not None and torch.count_nonzero(parameter.grad) == 0
+
+
 def _cpu_grouped_mm(x: torch.Tensor, operands: torch.Tensor, *, offs: torch.Tensor) -> torch.Tensor:
     """Differentiable CPU stand-in for GEMM plumbing, not a CUDA kernel test.
 
@@ -370,9 +398,11 @@ def _cpu_grouped_mm(x: torch.Tensor, operands: torch.Tensor, *, offs: torch.Tens
 
 @pytest.mark.parametrize("expert_bias", [False, True])
 @pytest.mark.parametrize("activation", ["swiglu", "relu2"])
-@pytest.mark.parametrize("grouped_mm", [False, True])
 @pytest.mark.parametrize("after_down", [False, True])
-@pytest.mark.parametrize("with_transform", [False, True])
+@pytest.mark.parametrize(
+    "grouped_mm,with_transform",
+    [(False, False), (False, True), (True, False), (True, True), (True, "per_expert")],
+)
 def test_expert_qat_exact_loaded_parent_outputs_and_gradients(
     quant_config, expert_bias, activation, grouped_mm, after_down, with_transform
 ):
@@ -406,14 +436,30 @@ def test_expert_qat_exact_loaded_parent_outputs_and_gradients(
     mask = torch.tensor([True, True, False, True, True])
     transform = nn.LayerNorm(32) if with_transform else None
     reference_transform = copy.deepcopy(transform)
+    actual_kwargs = {"post_expert_output": transform}
+    reference_kwargs = {"post_expert_output": reference_transform}
+    if with_transform == "per_expert":
+
+        def per_expert(values: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
+            """Transform grouped values [routed_tokens, hidden] with counts [local_experts]."""
+            assert counts.sum() == values.shape[0]
+            return transform(values)
+
+        def reference_per_expert(values: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
+            """Transform grouped values [routed_tokens, hidden] with counts [local_experts]."""
+            assert counts.sum() == values.shape[0]
+            return reference_transform(values)
+
+        actual_kwargs = {"per_expert_output": per_expert}
+        reference_kwargs = {"per_expert_output": reference_per_expert}
     with patch.object(torch, "_grouped_mm", side_effect=_cpu_grouped_mm, create=True):
-        expected = parent(ref_x, mask, ref_weights, indices, post_expert_output=reference_transform)
+        expected = parent(ref_x, mask, ref_weights, indices, **reference_kwargs)
         # QAT must bypass the overridden additive-LoRA kernels, not call module.forward.
         with (
             patch.object(layer, "_forward_loop", side_effect=AssertionError("legacy LoRA kernel")),
             patch.object(layer, "_forward_grouped_mm", side_effect=AssertionError("legacy LoRA kernel")),
         ):
-            actual = layer(x, mask, weights, indices, post_expert_output=transform)
+            actual = layer(x, mask, weights, indices, **actual_kwargs)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
     probe = torch.randn_like(actual)
     (actual * probe).sum().backward()

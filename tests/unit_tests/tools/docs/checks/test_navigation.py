@@ -128,3 +128,16 @@ def test_navigation_accepts_a_card_at_a_previously_shared_source_location(tmp_pa
     assert model.docs_page == "/model-coverage/diffusion/black-forest-labs/FLUX.1-dev"
     assert shared.read_bytes() == document
     assert not card.exists()
+
+
+def test_local_checkpoint_card_cannot_claim_a_different_provider(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[5]
+    shutil.copytree(repo_root / "docs/model-coverage", tmp_path / "docs/model-coverage")
+    for relative in ("docs/fern/docs.yml", "docs/fern/versions/nightly.yml"):
+        destination = tmp_path / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(repo_root / relative, destination)
+    card = tmp_path / "docs/model-coverage/llm/amazon/ergo.mdx"
+    card.write_text(card.read_text().replace("checkpoint_publisher: amazon", "checkpoint_publisher: nvidia"))
+    with pytest.raises(ValueError, match="does not match provider 'amazon'"):
+        _validate_provider_sections(tmp_path)

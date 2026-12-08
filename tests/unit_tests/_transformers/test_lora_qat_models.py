@@ -569,6 +569,7 @@ def test_tiny_deepseek_v4_production_initialization_and_hidden_output(dtype: tor
         output = model(input_ids, output_hidden_states=True)
     assert output.logits.shape == (2, 6, 64)
     assert output.hidden_states.shape == (2, 6, 128)
-    assert output.logits.dtype == output.hidden_states.dtype == dtype
+    assert output.logits.dtype == torch.float32
+    assert output.hidden_states.dtype == dtype
     assert torch.isfinite(output.logits).all()
     assert torch.isfinite(output.hidden_states).all()

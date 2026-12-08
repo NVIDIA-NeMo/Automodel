@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from typing import Literal
 
 import torch
 import torch.distributed.nn.functional as dist_nn_f
@@ -28,10 +29,13 @@ from nemo_automodel.components.moe.experts import (
     GroupedExperts,
     GroupedExpertsDeepEP,
     _apply_bias,
+    _apply_per_expert_output,
     _apply_router_weight_fp32,
     _permute_tokens_for_grouped_mm,
 )
 from nemo_automodel.shared.utils import dtype_from_str
+
+LoraAInitMethod = Literal["xavier", "kaiming"]
 
 
 def _to_local(proj: torch.Tensor) -> torch.Tensor:
@@ -102,7 +106,7 @@ def _pad_lora_rank_for_grouped_mm(lora_A: torch.Tensor, lora_B: torch.Tensor) ->
 
 
 @torch.no_grad
-def _init_stacked_lora_A(lora_A: torch.Tensor, init_method: str) -> None:
+def _init_stacked_lora_A(lora_A: torch.Tensor, init_method: LoraAInitMethod | str) -> None:
     """Initialize a stacked per-expert LoRA A tensor of shape ``[n_experts, in_features, rank]``.
 
     Every expert's ``[in_features, rank]`` slice is one LoRA A matrix and must be drawn
@@ -123,9 +127,11 @@ def _init_stacked_lora_A(lora_A: torch.Tensor, init_method: str) -> None:
     in_features, rank = lora_A.shape[1], lora_A.shape[2]
     if init_method == "xavier":
         lora_A.normal_(0.0, math.sqrt(2.0 / (in_features + rank)))
-    else:
+    elif init_method == "kaiming":
         bound = 1.0 / math.sqrt(in_features)
         lora_A.uniform_(-bound, bound)
+    else:
+        raise ValueError(f"expected init_method to be 'xavier' or 'kaiming', got {init_method!r}")
 
 
 class GroupedExpertsLoRA(GroupedExperts):
@@ -152,13 +158,19 @@ class GroupedExpertsLoRA(GroupedExperts):
     lora_gate_and_up_B: nn.Parameter
     lora_down_A: nn.Parameter
     lora_down_B: nn.Parameter
+    use_torch_mm: bool
+    expert_activation_grouped: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
+    gate_and_up_projs: nn.Parameter | DTensor
+    down_projs: nn.Parameter | DTensor
+    gate_up_proj_bias: nn.Parameter | DTensor | None
+    down_proj_bias: nn.Parameter | DTensor | None
 
     def __init__(
         self,
         orig_module: GroupedExperts,
         lora_dim: int = 8,
         alpha: int = 32,
-        lora_A_init_method: str = "xavier",
+        lora_A_init_method: LoraAInitMethod | str = "xavier",
         lora_dtype: torch.dtype | str | None = None,
     ) -> None:
         if orig_module.use_mxfp8:
@@ -194,7 +206,7 @@ class GroupedExpertsLoRA(GroupedExperts):
         obj: GroupedExpertsLoRA,
         lora_dim: int = 8,
         alpha: int = 32,
-        lora_A_init_method: str = "xavier",
+        lora_A_init_method: LoraAInitMethod | str = "xavier",
         lora_dtype: torch.dtype | str | None = None,
     ) -> None:
         obj.lora_dim = lora_dim
@@ -238,7 +250,7 @@ class GroupedExpertsLoRA(GroupedExperts):
         GroupedExpertsLoRA.init_lora_weights(obj, lora_A_init_method)
 
     @torch.no_grad
-    def init_lora_weights(self, init_method: str) -> None:
+    def init_lora_weights(self, init_method: LoraAInitMethod | str) -> None:
         """Initialize LoRA weights.
 
         IMPORTANT: This method is called by the PEFT framework's `_init_peft_adapters`
@@ -274,6 +286,7 @@ class GroupedExpertsLoRA(GroupedExperts):
         weights: torch.Tensor,
         indices: torch.Tensor,
         post_expert_output: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        per_expert_output: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Forward pass for GroupedExpertsLoRA with LoRA injection.
 
@@ -289,6 +302,8 @@ class GroupedExpertsLoRA(GroupedExperts):
             indices: Global expert IDs [local_tokens, topk].
             post_expert_output: Optional transform applied after each expert's
                 down projection and before after-down router weighting.
+            per_expert_output: Optional transform that differs per expert, applied at the same point
+                on the grouped GEMM path with the per-expert row counts [local_experts].
 
         Returns:
             Combined local activations [local_tokens, expert_dim], with x's dtype.
@@ -310,6 +325,8 @@ class GroupedExpertsLoRA(GroupedExperts):
                 ),
             )
         assert not isinstance(x, DTensor)
+        if per_expert_output is not None and not self.use_torch_mm:
+            raise ValueError("per_expert_output requires the grouped GEMM expert path")
         input_dtype = x.dtype
 
         if isinstance(self.gate_and_up_projs, DTensor):
@@ -385,8 +402,13 @@ class GroupedExpertsLoRA(GroupedExperts):
                     )
                     * 0.0
                 )
-                if post_expert_output is not None:
-                    y = y + post_expert_output(x.new_zeros((1, x.size(1)))).sum(dtype=torch.float32) * 0.0
+                if post_expert_output is not None or per_expert_output is not None:
+                    output2 = x.new_zeros((1, x.size(1)))
+                    if post_expert_output is not None:
+                        output2 = post_expert_output(output2)
+                    if per_expert_output is not None:
+                        output2 = _apply_per_expert_output(per_expert_output, output2, None)
+                    y = y + output2.sum(dtype=torch.float32) * 0.0
             elif self.use_torch_mm:
                 y = GroupedExperts._forward_grouped_mm(
                     self,
@@ -401,6 +423,7 @@ class GroupedExpertsLoRA(GroupedExperts):
                     n_local_experts,
                     experts_start_idx,
                     post_expert_output,
+                    per_expert_output,
                 )
             else:
                 y = GroupedExperts._forward_loop(
@@ -437,6 +460,7 @@ class GroupedExpertsLoRA(GroupedExperts):
                 n_local_experts,
                 experts_start_idx,
                 post_expert_output,
+                per_expert_output,
             )
         else:
             y = self._forward_loop_lora(
@@ -605,6 +629,7 @@ class GroupedExpertsLoRA(GroupedExperts):
         n_local_experts: int,
         experts_start_idx: int,
         post_expert_output: Callable[[torch.Tensor], torch.Tensor] | None,
+        per_expert_output: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None,
     ) -> torch.Tensor:
         """Apply additive LoRA using grouped GEMM.
 
@@ -625,6 +650,8 @@ class GroupedExpertsLoRA(GroupedExperts):
             experts_start_idx: First global expert ID on this rank.
             post_expert_output: Optional transform preserving [routed_tokens, hidden],
                 applied before post-down router weighting.
+            per_expert_output: Optional transform preserving [routed_tokens, hidden],
+                receiving the per-local-expert row counts [local_experts].
 
         Returns:
             FP32 tensor [tokens, top_k, hidden] for post-down routing, otherwise
@@ -686,6 +713,8 @@ class GroupedExpertsLoRA(GroupedExperts):
 
             if post_expert_output is not None:
                 output2 = post_expert_output(output2)
+            if per_expert_output is not None:
+                output2 = _apply_per_expert_output(per_expert_output, output2, tokens_per_expert)
 
             if apply_after_down:
                 output2 = _apply_router_weight_fp32(output2, permuted_probs, torch.float32)
@@ -707,8 +736,13 @@ class GroupedExpertsLoRA(GroupedExperts):
                 + lora_down_A.sum(dtype=torch.float32)
                 + lora_down_B.sum(dtype=torch.float32)
             )
-            if post_expert_output is not None:
-                y = y + post_expert_output(x.new_zeros((1, x.size(1)))).sum(dtype=torch.float32) * 0.0
+            if post_expert_output is not None or per_expert_output is not None:
+                output2 = x.new_zeros((1, x.size(1)))
+                if post_expert_output is not None:
+                    output2 = post_expert_output(output2)
+                if per_expert_output is not None:
+                    output2 = _apply_per_expert_output(per_expert_output, output2, None)
+                y = y + output2.sum(dtype=torch.float32) * 0.0
 
         return y
 
@@ -737,13 +771,32 @@ class GroupedExpertsDeepEPLoRA(GroupedExpertsDeepEP):
     lora_gate_and_up_B: nn.Parameter
     lora_down_A: nn.Parameter
     lora_down_B: nn.Parameter
+    dispatcher_hybridep_permute_fusion: bool
+    dispatcher_hybridep_compact_routing: bool
+    dispatcher_hybridep_num_sms_preprocessing: int | None
+    dispatcher_hybridep_num_blocks_permute: int | None
+    dispatcher_hybridep_num_blocks_unpermute: int | None
+    dispatcher_hybridep_max_tokens_per_rank: int | None
+    dispatcher_capacity_factor: float | None
+    dispatcher_equal_token_counts: bool
+    dispatch_rows_never_empty: bool
+    dispatcher_recompute_cache: str
+    n_routed_experts: int
+    ep_size: int
+    ep_rank: int
+    use_mxfp8: bool
+    expert_activation: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
+    gate_and_up_projs: nn.Parameter | DTensor
+    down_projs: nn.Parameter | DTensor
+    gate_up_proj_bias: nn.Parameter | DTensor | None
+    down_proj_bias: nn.Parameter | DTensor | None
 
     def __init__(
         self,
         orig_module: GroupedExpertsDeepEP,
         lora_dim: int = 8,
         alpha: int = 32,
-        lora_A_init_method: str = "xavier",
+        lora_A_init_method: LoraAInitMethod | str = "xavier",
         lora_dtype: torch.dtype | str | None = None,
     ) -> None:
         if orig_module.use_mxfp8:
@@ -802,7 +855,7 @@ class GroupedExpertsDeepEPLoRA(GroupedExpertsDeepEP):
         obj: GroupedExpertsDeepEPLoRA,
         lora_dim: int = 8,
         alpha: int = 32,
-        lora_A_init_method: str = "xavier",
+        lora_A_init_method: LoraAInitMethod | str = "xavier",
         lora_dtype: torch.dtype | str | None = None,
     ) -> None:
         obj.lora_dim = lora_dim
@@ -843,7 +896,7 @@ class GroupedExpertsDeepEPLoRA(GroupedExpertsDeepEP):
         GroupedExpertsDeepEPLoRA.init_lora_weights(obj, lora_A_init_method)
 
     @torch.no_grad
-    def init_lora_weights(self, init_method: str) -> None:
+    def init_lora_weights(self, init_method: LoraAInitMethod | str) -> None:
         """Initialize LoRA weights.
 
         IMPORTANT: This method is called by the PEFT framework's `_init_peft_adapters`
@@ -867,6 +920,7 @@ class GroupedExpertsDeepEPLoRA(GroupedExpertsDeepEP):
         weights: torch.Tensor,
         indices: torch.Tensor,
         post_expert_output: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        per_expert_output: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Forward pass for GroupedExpertsDeepEPLoRA with LoRA injection.
 
@@ -886,6 +940,8 @@ class GroupedExpertsDeepEPLoRA(GroupedExpertsDeepEP):
             post_expert_output: Optional transform from [routed_tokens, hidden] to the same layout,
                 applied after the down projection and before router weighting when
                 apply_router_weight_after_down is enabled.
+            per_expert_output: Optional transform that differs per expert, applied at the same point
+                with the per-expert row counts [local_experts].
 
         Returns:
             Combined expert output of shape [local_tokens, hidden], with x's dtype/device.
@@ -991,6 +1047,8 @@ class GroupedExpertsDeepEPLoRA(GroupedExpertsDeepEP):
 
         if post_expert_output is not None:
             output2 = post_expert_output(output2)
+        if per_expert_output is not None:
+            output2 = _apply_per_expert_output(per_expert_output, output2, tokens_per_expert)
         if apply_after_down:
             output2 = _apply_router_weight_fp32(output2, permuted_probs, compute_dtype)
         assert self.token_dispatcher is not None

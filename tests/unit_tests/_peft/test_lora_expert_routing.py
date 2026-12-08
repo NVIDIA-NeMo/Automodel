@@ -558,6 +558,41 @@ def test_empty_routes_preserve_shape_and_zero_gradients(backend, dtype, after_do
             assert torch.isfinite(parameter.grad).all() and torch.count_nonzero(parameter.grad) == 0
 
 
+@pytest.mark.parametrize("backend", ["grouped_mm", "deepep_torch"])
+@pytest.mark.parametrize("after_down", [False, True])
+@pytest.mark.parametrize("tokens", [0, 3])
+def test_empty_per_expert_transform_keeps_zero_gradients(backend: str, after_down: bool, tokens: int) -> None:
+    layer = _wrap(_source(backend=backend, after_down=after_down, bias=False, dtype=torch.float32))
+    transform = torch.nn.Linear(4, 4)
+    calls = []
+
+    def per_expert(values: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
+        """Transform grouped values [routed_tokens, hidden] with counts [local_experts]."""
+        assert counts.sum() == values.shape[0]
+        calls.append(True)
+        return transform(values)
+
+    x = torch.randn(tokens, 4, requires_grad=True)
+    weights = torch.randn(tokens, 2, requires_grad=True)
+    output = checkpoint(
+        layer,
+        x,
+        torch.zeros(tokens, dtype=torch.bool),
+        weights,
+        torch.zeros(tokens, 2, dtype=torch.long),
+        per_expert_output=per_expert,
+        use_reentrant=False,
+    )
+    assert output.shape == x.shape and torch.count_nonzero(output) == 0
+    output.sum().backward()
+    assert calls
+    for parameter in transform.parameters():
+        assert parameter.grad is not None and torch.count_nonzero(parameter.grad) == 0
+    for name in _ADAPTER_NAMES:
+        grad = layer.get_parameter(name).grad
+        assert grad is not None and torch.count_nonzero(grad) == 0
+
+
 @pytest.mark.parametrize("backend", _BACKENDS)
 @pytest.mark.parametrize("after_down", [False, True])
 def test_post_expert_transform_preserves_parent_output_and_gradients(backend: str, after_down: bool) -> None:

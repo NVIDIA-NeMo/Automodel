@@ -169,6 +169,7 @@ def test_kd_fused_loss_preserves_tensor_valued_hidden_states(monkeypatch, recipe
     recipe.kd_loss_fn = KDLoss()
     recipe.kd_ratio = 0.5
     recipe._offload_teacher_model = False
+    recipe.te_quantization = None
     recipe.separate_meshes = False
     recipe._get_dp_group = lambda include_cp=True: grad_reduce_group
     recipe._get_dp_group_size = lambda include_cp=True: 1
@@ -276,6 +277,7 @@ def test_kd_uses_main_loss_mask_and_denominator(
     recipe.kd_loss_fn = KDLoss()
     recipe.kd_ratio = 1.0
     recipe._offload_teacher_model = False
+    recipe.te_quantization = None
     recipe.separate_meshes = False
     recipe._get_dp_group_size = lambda include_cp=True: 1
 
@@ -483,7 +485,7 @@ def test_teacher_forward_separate_materializes_logits(monkeypatch, recipe_module
         lambda logits, *, device_mesh, sequence_length: materialized.append((device_mesh, sequence_length)) or logits,
     )
     recipe = object.__new__(recipe_cls)
-    recipe.kd_mesh_bridge = SimpleNamespace(move_to_device=lambda batch: batch)
+    recipe.kd_mesh_bridge = SimpleNamespace(device=torch.device("cpu"))
     recipe.device_mesh = None
     recipe.teacher_model = _Teacher()
     if recipe_module is llm_kd:
@@ -518,7 +520,7 @@ def test_llm_teacher_pp_updates_stage_shapes_for_variable_length_waves(monkeypat
         update_seq_len=lambda sequence_length: calls.append(("update", sequence_length)),
     )
     recipe = object.__new__(llm_kd.KnowledgeDistillationRecipeForNextTokenPrediction)
-    recipe.kd_mesh_bridge = SimpleNamespace(move_to_device=lambda batch: batch)
+    recipe.kd_mesh_bridge = SimpleNamespace(device=torch.device("cpu"))
     recipe.device_mesh = None
     recipe.teacher_model = teacher_model
     recipe.teacher_pp = teacher_pp
@@ -607,6 +609,7 @@ def test_chunked_kd_real_llama_loss_and_gradients(recipe_module, recipe_cls, _, 
         recipe.kd_loss_fn = KDLoss()
         recipe.kd_ratio = 0.5
         recipe._offload_teacher_model = False
+        recipe.te_quantization = None
         recipe.separate_meshes = False
         recipe._get_dp_group = lambda **kw: None
         recipe._get_dp_group_size = lambda **kw: 1
@@ -756,17 +759,17 @@ def test_kd_packing_contract_agreement_across_real_cpu_ranks(tmp_path):
 
 @pytest.mark.parametrize("recipe_module,recipe_cls,_", _RECIPE_CASES)
 @pytest.mark.parametrize("student_requires,teacher_requires", [(False, False), (False, True), (True, False)])
+@pytest.mark.parametrize("attn_implementation", ["sdpa", "flash_attention_2"])
 def test_kd_only_delivers_neat_offsets_to_consumers_that_require_them(
-    monkeypatch, recipe_module, recipe_cls, _, student_requires, teacher_requires
+    monkeypatch, recipe_module, recipe_cls, _, student_requires, teacher_requires, attn_implementation
 ):
     from nemo_automodel.components.datasets.utils import neat_packed_collater
-    from nemo_automodel.components.models.common import BackendConfig
     from nemo_automodel.components.models.common.packing import configure_packing_for_models
 
     class Model(nn.Module):
         def __init__(self, requires_metadata):
             super().__init__()
-            self.backend = BackendConfig(attn="sdpa")
+            self.config = SimpleNamespace(_attn_implementation=attn_implementation)
             self.requires_packed_sequence_metadata = requires_metadata
             self.scale = nn.Parameter(torch.tensor(1.0))
             self.calls = 0
@@ -789,6 +792,9 @@ def test_kd_only_delivers_neat_offsets_to_consumers_that_require_them(
                 assert kwargs["cu_seqlens"].shape == (2, 3)
             else:
                 assert not {"cu_seqlens", "packed_token_indices", "max_seqlen"}.intersection(kwargs)
+            if attn_implementation == "flash_attention_2":
+                assert kwargs["cu_seq_lens_q"].tolist() == kwargs["cu_seq_lens_k"].tolist() == [0, 2, 3, 4, 6, 7, 8]
+                assert kwargs["max_length_q"] == kwargs["max_length_k"] == 2
             return SimpleNamespace(logits=torch.nn.functional.one_hot(input_ids, num_classes=8).float() * self.scale)
 
     recipe = object.__new__(recipe_cls)
@@ -809,6 +815,7 @@ def test_kd_only_delivers_neat_offsets_to_consumers_that_require_them(
     recipe.kd_loss_fn = KDLoss()
     recipe.kd_ratio = 0.5
     recipe._offload_teacher_model = False
+    recipe.te_quantization = None
     recipe._get_dp_group = lambda **kwargs: None
     recipe._get_dp_group_size = lambda **kwargs: 1
     recipe._ce_loss_buffer = []
@@ -836,3 +843,75 @@ def test_kd_only_delivers_neat_offsets_to_consumers_that_require_them(
     assert recipe.model_parts[0].calls == recipe.teacher_model.calls == 1
     assert recipe.model_parts[0].scale.grad is not None
     assert "cu_seqlens" in batch  # A model-entry hook must not mutate the shared batch.
+
+
+@pytest.mark.parametrize(
+    ("recipe_module", "step"),
+    [
+        (llm_kd, "_forward_backward_step"),
+        (llm_kd, "_forward_backward_step_pp"),
+        (vlm_kd, "_forward_backward_step"),
+        (llm_kd, "_teacher_forward_separate"),
+        (vlm_kd, "_teacher_forward_separate"),
+    ],
+)
+def test_kd_transfers_compute_inputs_but_keeps_deferred_flash_ids_on_cpu(monkeypatch, recipe_module, step):
+    from nemo_automodel.components.datasets.utils import neat_packed_collater
+    from nemo_automodel.components.models.common.packing import PackingCapabilities
+    from nemo_automodel.recipes.kd_utils import KDMeshBridge
+
+    class ReachedSharder(Exception):
+        """Stop at the first model-input consumer so meta tensors avoid compute."""
+
+    device = torch.device("meta")
+    recipe_cls = (
+        llm_kd.KnowledgeDistillationRecipeForNextTokenPrediction
+        if recipe_module is llm_kd
+        else vlm_kd.KnowledgeDistillationRecipeForVLM
+    )
+    recipe = object.__new__(recipe_cls)
+    recipe.dist_env = SimpleNamespace(device=device)
+    recipe.device_mesh = None
+    recipe.model_parts = [nn.Module()]
+    recipe.teacher_model = nn.Module()
+    recipe.separate_meshes = step == "_teacher_forward_separate"
+    recipe.pp_enabled = step.endswith("_pp")
+    recipe.tokenizer = None
+    recipe.pp = SimpleNamespace(pp_batch_size=2, pp_microbatch_size=1)
+    recipe.kd_mesh_bridge = object.__new__(KDMeshBridge)
+    recipe.kd_mesh_bridge.device = device
+    batch = neat_packed_collater(
+        [
+            dict(
+                input_ids=[1, 2, 3, 0],
+                labels=[2, -100, -100, -100],
+                position_ids=[0, 1, 0, 0],
+                attention_mask=[1, 1, 2, 0],
+            )
+        ],
+        packing=PackingCapabilities(packed_mask_type="flash_varlen"),
+    )
+    host_ids = batch["_packed_seq_ids"]
+
+    def check_inputs(model, mesh, inputs, **kwargs):
+        assert inputs["input_ids"].device == device
+        labels = kwargs["loss_mask"] if "loss_mask" in kwargs else inputs["labels"]
+        assert labels.device == device
+        assert inputs["_packed_seq_ids"] is host_ids
+        raise ReachedSharder
+
+    monkeypatch.setattr(recipe_module, "ContextParallelSharder", check_inputs)
+    with pytest.raises(ReachedSharder):
+        if step == "_teacher_forward_separate":
+            # The bridge receives NCCL tensor payloads on its compute device.
+            # A meta stand-in models the device tensor and its host copy.
+            class ReceivedIds(torch.Tensor):
+                def cpu(self) -> torch.Tensor:
+                    return host_ids
+
+            batch = {key: value.to(device) for key, value in batch.items()}
+            batch["_packed_seq_ids"] = batch["_packed_seq_ids"].as_subclass(ReceivedIds)
+            recipe._teacher_forward_separate(batch)
+        else:
+            extra = {"loss_buffer": []} if recipe_module is vlm_kd or recipe.pp_enabled else {}
+            getattr(recipe, step)(0, batch, num_label_tokens=1, num_batches=1, is_train=False, **extra)

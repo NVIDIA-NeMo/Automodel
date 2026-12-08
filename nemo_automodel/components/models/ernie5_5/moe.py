@@ -38,8 +38,8 @@ Supported execution: the torch linear backend with one of two expert and dispatc
 The two pairs store the expert weights in the same parameters with the same placements. In a single process there
 is no placement requirement. With more than one process the expert weights must be ``DTensor`` objects on an
 ``("ep",)`` mesh with placements ``(Shard(0),)`` or on an ``("ep_shard", "ep")`` mesh with placements
-``(Shard(1), Shard(0))``; ``Ernie5_5MoE.forward`` raises ``RuntimeError`` for any other layout and for context
-parallelism.
+``(Shard(1), Shard(0))``; ``Ernie5_5MoE.forward`` raises ``RuntimeError`` for any other layout. Routing uses the
+local token states, so a context-parallel shard is routed like any other row.
 
 Provenance: the expert-selection and routing-weight contracts of ``route`` are those of the ERNIE 5.5 implementation
 in Megatron-Bridge (Apache License 2.0) at revision ``a38833622b88969564fe8bfa053c5e4e4989c6cd``:
@@ -57,6 +57,7 @@ from torch.distributed.tensor import DTensor, Shard
 from nemo_automodel.components.distributed.init_utils import get_world_size_safe
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.ernie5_5.layers import ernie_situ
+from nemo_automodel.components.models.ernie5_5.mtp_router import Ernie5_5MTPRouterState
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.experts import GroupedExperts, GroupedExpertsDeepEP
 from nemo_automodel.components.moe.layers import MLP, Gate, MoE
@@ -167,6 +168,8 @@ class Ernie5_5Gate(Gate):
         x: torch.Tensor,
         token_mask: torch.Tensor,
         cp_mesh: DeviceMesh | None,
+        *,
+        routing_state: Ernie5_5MTPRouterState | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, None]:
         """Route local token states and record valid-token loads.
 
@@ -174,6 +177,7 @@ class Ernie5_5Gate(Gate):
             x: Local token states of shape [tokens, hidden].
             token_mask: Boolean valid-token mask of shape [tokens].
             cp_mesh: Context mesh; auxiliary loss is unsupported and it is unused.
+            routing_state: Optional independent MTP correction bias of shape [experts].
 
         Returns:
             Tuple of FP32 routing weights [tokens, topk], integer expert IDs
@@ -187,7 +191,9 @@ class Ernie5_5Gate(Gate):
         del cp_mesh
         if token_mask.shape != (x.shape[0],):
             raise ValueError("token_mask must have one entry per token")
-        correction = self._local_score_correction_bias()
+        correction = (
+            self._local_score_correction_bias() if routing_state is None else routing_state.e_score_correction_bias
+        )
         if correction is None:
             raise RuntimeError("ERNIE 5.5 correction bias is missing")
         if correction.device != x.device:
@@ -201,6 +207,8 @@ class Ernie5_5Gate(Gate):
             self.topk,
             normalize=self.norm_topk_prob,
         )
+        if routing_state is not None:
+            return weights, indices, None
         # Loads are accumulated for the bias update only in training with gradients enabled, so that a forward
         # under no_grad is not counted.
         accumulate = self.bias_update_factor > 0 and self.training and torch.is_grad_enabled()
@@ -244,7 +252,12 @@ def _routed_situ(x: torch.Tensor, weights: torch.Tensor, *, beta: float, linear_
 
 
 class Ernie5_5SharedExpert(MLP):
-    """Preserve ERNIE shared-expert arithmetic at a callable FSDP boundary."""
+    """Preserve ERNIE shared-expert arithmetic at a callable FSDP boundary.
+
+    The module has the gate, up and down projections of the shared ``MLP`` and computes SiTU between them. Its
+    ``activation`` attribute is ``"situ"``: code that selects a kernel from that attribute, such as the fused LoRA
+    MLP path, finds no SwiGLU module here and leaves ``forward`` in place.
+    """
 
     def __init__(self, old: MLP, *, beta: float, linear_beta: float | None) -> None:
         """Wrap an existing shared-expert MLP.
@@ -272,6 +285,10 @@ class Ernie5_5SharedExpert(MLP):
             )
         self.gate_proj, self.up_proj, self.down_proj = old.gate_proj, old.up_proj, old.down_proj
         self.beta, self.linear_beta = beta, linear_beta
+        # The base class builds the gated layout for "swiglu" and records that name. This forward computes SiTU,
+        # so the recorded name is corrected: the fused LoRA MLP path replaces the forward of a module that
+        # reports "swiglu" with a SwiGLU kernel.
+        self.activation = "situ"
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Run SiTU and the output projection inside the FSDP-wrapped module.
@@ -332,7 +349,7 @@ class Ernie5_5MoE(MoE):
     The routed experts are the shared ``GroupedExperts`` (torch dispatcher, or one process) or the shared
     ``GroupedExpertsDeepEP`` (HybridEP dispatcher in a job of several processes), with SiTU installed as their
     activation. Distributed execution is restricted to the expert-parallel layouts that ``forward`` checks, and
-    with the HybridEP dispatcher to BF16 activations. Context parallelism is not supported.
+    with the HybridEP dispatcher to BF16 activations.
     """
 
     def __init__(
@@ -403,19 +420,22 @@ class Ernie5_5MoE(MoE):
         hidden: torch.Tensor,
         padding_mask: torch.Tensor | None = None,
         cp_mesh: DeviceMesh | None = None,
+        *,
+        routing_state: Ernie5_5MTPRouterState | None = None,
     ) -> torch.Tensor:
         """Run the MoE.
 
         Args:
             hidden: Tensor of shape [..., hidden] with arbitrary leading dimensions.
             padding_mask: Boolean tensor of shape [...] where true marks padding.
-            cp_mesh: Context-parallel mesh; only None is supported.
+            cp_mesh: Context-parallel mesh; unused, because the gate computes no auxiliary loss.
+            routing_state: Optional independent MTP correction bias of shape [experts].
 
         Returns:
             Output of shape [..., hidden].
 
         Raises:
-            RuntimeError: If a context-parallel mesh is passed or set on the module; if, with more than one
+            RuntimeError: If, with more than one
                 process, the expert weights are not ``DTensor`` objects with the same mesh and placements in a
                 supported layout (mesh ``("ep",)`` with placements ``(Shard(0),)``, or mesh ``("ep_shard", "ep")``
                 with placements ``(Shard(1), Shard(0))``, with more than one expert-parallel rank); if, with more
@@ -425,8 +445,7 @@ class Ernie5_5MoE(MoE):
             ValueError: If ``hidden`` is empty, has fewer than two dimensions or does not end in the configured
                 hidden size, or ``padding_mask`` does not have the shape of ``hidden`` without its final axis.
         """
-        if cp_mesh is not None or self.cp_mesh is not None:
-            raise RuntimeError("ERNIE 5.5 MoE does not support context parallelism")
+        del cp_mesh
         if get_world_size_safe() != 1:
             if self.backend.dispatcher == "hybridep" and not self._dispatches_through_hybridep:
                 raise RuntimeError(
@@ -458,7 +477,10 @@ class Ernie5_5MoE(MoE):
             if padding_mask is not None
             else torch.ones(x.shape[0], dtype=torch.bool, device=x.device)
         )
-        weights, indices, _ = self.gate(x, token_mask, None)
+        if routing_state is None:
+            weights, indices, _ = self.gate(x, token_mask, None)
+        else:
+            weights, indices, _ = self.gate(x, token_mask, None, routing_state=routing_state)
         latent = self.fc1_latent_proj(x)
         if self._dispatches_through_hybridep and latent.dtype != torch.bfloat16:
             # HybridEP exchanges 16-bit activations only. Its dispatch copies the tensor as 16-bit elements without

@@ -25,6 +25,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 import torch.nn as nn
+from torch.distributed.fsdp import MixedPrecisionPolicy
 
 from nemo_automodel.components.config.loader import ConfigNode, load_yaml_config
 
@@ -32,18 +33,32 @@ from nemo_automodel.components.config.loader import ConfigNode, load_yaml_config
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
 from torch.utils.data import IterableDataset
 
-from nemo_automodel._transformers.mfu import MFUConfig
 from nemo_automodel._transformers.model_init import resolve_sdpa_method
 from nemo_automodel.components._peft.lora import PeftConfig
 from nemo_automodel.components.datasets.loader import (
     DataloaderConfig,
 )
+from nemo_automodel.components.distributed.config import (
+    DDPConfig,
+    DistributedSetup,
+    FSDP2Config,
+    MoEParallelizerConfig,
+)
+from nemo_automodel.components.distributed.mesh import MeshContext
 from nemo_automodel.components.distributed.utils import dp_eval_sample_shard
 from nemo_automodel.components.eval.tool_call_evaluator import ToolCallAccuracyEvaluator
 from nemo_automodel.components.loss.masked_ce import MaskedCrossEntropy
 from nemo_automodel.components.loss.mtp import PipelineCausalLMLoss, calculate_mtp_loss
+from nemo_automodel.components.models.common.utils import (
+    BackendConfig,
+    MoKBackendConfig,
+    TEFp8Config,
+    TENvfp4Config,
+)
 from nemo_automodel.components.models.deepseek_v4.cp import dsv4_cp_local_seq_multiple
 from nemo_automodel.components.optim.optimizer import build_optimizer_config
+from nemo_automodel.components.training.loop_schedule import LoopScheduled
+from nemo_automodel.recipes import base_recipe
 from nemo_automodel.recipes._typed_config import RecipeConfig, _as_dict, _callable_and_kwargs
 from nemo_automodel.recipes.llm.train_ft import (
     TrainFinetuneRecipeForNextTokenPrediction,
@@ -54,15 +69,175 @@ from nemo_automodel.recipes.llm.train_ft import (
     compute_trust_remote_code_from_model,
 )
 
-
-def test_recipe_config_resolves_mfu_settings():
-    config = RecipeConfig(ConfigNode({"mfu": {"device": "h100", "peak_tflops": 1979.0}}))
-
-    assert config.mfu == MFUConfig(device="h100", peak_tflops=1979.0)
+_FP32_BF16_REDUCE = MixedPrecisionPolicy(param_dtype=torch.float32, reduce_dtype=torch.bfloat16)
+_FP32_BF16_OUTPUT = MixedPrecisionPolicy(param_dtype=torch.float32, output_dtype=torch.bfloat16)
 
 
-def test_recipe_config_defaults_mfu_settings():
-    assert RecipeConfig(ConfigNode({})).mfu == MFUConfig()
+def _mock_gb200(monkeypatch):
+    """GB200 has a distinct dense peak for every precision: FP32 80, BF16 2500, FP8 5000, FP4 10000."""
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda device=None: "NVIDIA GB200")
+    monkeypatch.setattr(torch.backends.cuda.matmul, "fp32_precision", "ieee")
+
+
+@pytest.mark.parametrize(
+    "raw_config, strategy, sharded, moe_config, ep_size, param_dtype, dtype_kwargs, expected",
+    [
+        # A one-rank CPU mesh only autocasts CPU operations. The LLM recipe adds no CUDA autocast.
+        ({}, FSDP2Config(), False, None, 1, torch.float32, {}, 80.0),
+        ({}, FSDP2Config(), False, None, 1, torch.bfloat16, {}, 2500.0),
+        ({}, FSDP2Config(autocast_dtype=torch.bfloat16), False, None, 1, torch.float32, {}, 80.0),
+        # Sharded FSDP2 computes in the policy's param_dtype, not its reduce_dtype or the storage dtype.
+        ({}, FSDP2Config(), True, None, 1, torch.float32, {}, 2500.0),
+        ({}, FSDP2Config(mp_policy=_FP32_BF16_REDUCE), True, None, 1, torch.bfloat16, {}, 80.0),
+        # DDP and no strategy compute in the storage dtype.
+        ({}, DDPConfig(), True, None, 1, torch.float32, {}, 80.0),
+        ({}, None, False, None, 1, torch.bfloat16, {}, 2500.0),
+        # Expert-parallel experts compute in the MoE policy's param_dtype.
+        ({}, FSDP2Config(), True, MoEParallelizerConfig(mp_policy=_FP32_BF16_OUTPUT), 2, torch.bfloat16, {}, 80.0),
+        ({}, FSDP2Config(), True, MoEParallelizerConfig(mp_policy=_FP32_BF16_OUTPUT), 1, torch.float32, {}, 2500.0),
+        (
+            {},
+            FSDP2Config(),
+            True,
+            MoEParallelizerConfig(mp_policy=MixedPrecisionPolicy(reduce_dtype=torch.bfloat16)),
+            2,
+            torch.float32,
+            {},
+            80.0,
+        ),
+        # Enabling TorchAO without converting any layer leaves the BF16 peak.
+        ({"fp8": {"enabled": True}}, FSDP2Config(), True, None, 1, torch.bfloat16, {}, 2500.0),
+        ({"fp8": {"enabled": True, "emulate": True}}, FSDP2Config(), True, None, 1, torch.bfloat16, {}, 2500.0),
+        # An explicit compute dtype bypasses the selection.
+        (
+            {"fp8": {"enabled": True}},
+            FSDP2Config(),
+            True,
+            None,
+            1,
+            torch.bfloat16,
+            {"compute_dtype": torch.float32},
+            80.0,
+        ),
+        # The deprecated mfu section is ignored.
+        ({"mfu": {"device": "A100", "peak_tflops": 1}}, FSDP2Config(), True, None, 1, torch.bfloat16, {}, 2500.0),
+    ],
+)
+def test_recipe_mfu_uses_compute_precision(
+    raw_config, strategy, sharded, moe_config, ep_size, param_dtype, dtype_kwargs, expected, monkeypatch
+):
+    _mock_gb200(monkeypatch)
+    monkeypatch.setattr(base_recipe, "fsdp2_sharding_enabled", lambda device_mesh: sharded)
+    model = nn.Linear(32, 32, dtype=param_dtype)
+    model.config = SimpleNamespace(model_type="llama")
+    warning = (
+        pytest.warns(FutureWarning, match="YAML mfu section is deprecated and ignored")
+        if "mfu" in raw_config
+        else nullcontext()
+    )
+    with warning:
+        cfg = RecipeConfig(ConfigNode(raw_config))
+    recipe = SimpleNamespace(
+        cfg=cfg,
+        distributed_config=strategy,
+        moe_parallel_config=moe_config,
+        mesh_context=SimpleNamespace(device_mesh=SimpleNamespace(device_type="cpu"), ep_size=ep_size),
+    )
+
+    calculator = TrainFinetuneRecipeForNextTokenPrediction._setup_mfu(recipe, model, **dtype_kwargs)
+
+    assert calculator.reference_mfu == expected
+    assert not hasattr(recipe, "mfu_calculator")
+
+
+@pytest.mark.parametrize(
+    "mesh_device, sharded, expected_llm, expected_dllm",
+    [("cpu", False, 80.0, 2500.0), ("cuda", False, 2500.0, 2500.0), ("cuda", True, 80.0, 2500.0)],
+)
+def test_recipe_mfu_tracks_forward_autocast(mesh_device, sharded, expected_llm, expected_dllm, monkeypatch):
+    from nemo_automodel.recipes.dllm.train_ft import DiffusionLMSFTRecipe
+
+    _mock_gb200(monkeypatch)
+    monkeypatch.setattr(base_recipe, "fsdp2_sharding_enabled", lambda device_mesh: sharded)
+    model = nn.Linear(16, 16, dtype=torch.float32)
+    model.config = SimpleNamespace(model_type="llama")
+
+    for recipe_type, expected in (
+        (TrainFinetuneRecipeForNextTokenPrediction, expected_llm),
+        (DiffusionLMSFTRecipe, expected_dllm),
+    ):
+        recipe = recipe_type.__new__(recipe_type)
+        recipe.cfg = {}
+        recipe.distributed_config = FSDP2Config(mp_policy=_FP32_BF16_REDUCE, autocast_dtype=torch.bfloat16)
+        recipe.mesh_context = SimpleNamespace(device_mesh=SimpleNamespace(device_type=mesh_device), ep_size=1)
+        recipe.moe_parallel_config = None
+        assert recipe._setup_mfu(model, recipe_autocast_dtype=recipe._forward_autocast_dtype).reference_mfu == expected
+
+
+def test_unsharded_cuda_mesh_uses_default_forward_policy(monkeypatch):
+    _mock_gb200(monkeypatch)
+    monkeypatch.setattr(base_recipe, "fsdp2_sharding_enabled", lambda device_mesh: False)
+    assert base_recipe._strategy_compute_dtype(FSDP2Config(), SimpleNamespace(device_type="cuda")) == torch.bfloat16
+
+
+@pytest.mark.parametrize("emulate, expected", [(False, 5000.0), (True, 2500.0)])
+def test_recipe_mfu_uses_converted_torchao_layers(monkeypatch, emulate, expected):
+    float8 = pytest.importorskip("torchao.float8")
+    model = nn.Sequential(nn.Linear(32, 32, dtype=torch.bfloat16))
+    model.config = SimpleNamespace(model_type="llama")
+    float8.convert_to_float8_training(model, config=float8.Float8LinearConfig(emulate=emulate))
+    _mock_gb200(monkeypatch)
+    recipe = SimpleNamespace(
+        cfg={"fp8": {"enabled": True, "emulate": emulate}},
+        distributed_config=None,
+        moe_parallel_config=None,
+        mesh_context=SimpleNamespace(device_mesh=None, ep_size=1),
+    )
+    assert TrainFinetuneRecipeForNextTokenPrediction._setup_mfu(recipe, model).reference_mfu == expected
+
+
+@pytest.mark.parametrize(
+    "backend_kwargs, expected",
+    [
+        ({"linear": "te", "te_nvfp4": TENvfp4Config()}, 10000.0),
+        ({"linear": "te", "te_fp8": TEFp8Config()}, 5000.0),
+        ({"linear": "te", "te_fp8": TEFp8Config(recipe="mxfp8")}, 5000.0),
+        # MoK runs the routed-expert GEMMs in MXFP8; its precision is unused with another dispatcher.
+        ({"dispatcher": "mok", "mok": MoKBackendConfig(precision="mxfp8")}, 5000.0),
+        ({"dispatcher": "mok", "mok": MoKBackendConfig(precision="bf16")}, 2500.0),
+        ({"dispatcher": "torch", "mok": MoKBackendConfig(precision="mxfp8")}, 2500.0),
+        (None, 2500.0),
+    ],
+)
+def test_recipe_mfu_uses_quantized_training_precision(backend_kwargs, expected, monkeypatch):
+    _mock_gb200(monkeypatch)
+    monkeypatch.setattr(base_recipe, "HAVE_TE", True)
+    monkeypatch.setattr(base_recipe, "fsdp2_sharding_enabled", lambda device_mesh: True)
+    model = nn.Linear(32, 32, dtype=torch.bfloat16)
+    model.config = SimpleNamespace(model_type="llama")
+    model.backend = BackendConfig(**backend_kwargs) if backend_kwargs is not None else None
+    recipe = SimpleNamespace(
+        cfg=RecipeConfig(ConfigNode({})),
+        distributed_config=FSDP2Config(),
+        moe_parallel_config=None,
+        mesh_context=SimpleNamespace(device_mesh=None, ep_size=1),
+    )
+
+    assert TrainFinetuneRecipeForNextTokenPrediction._setup_mfu(recipe, model).reference_mfu == expected
+
+
+def test_recipe_mfu_rejects_none_compute_dtype():
+    recipe = SimpleNamespace(
+        cfg=RecipeConfig(ConfigNode({})),
+        distributed_config=None,
+        moe_parallel_config=None,
+        mesh_context=MeshContext(),
+    )
+
+    with pytest.raises(TypeError, match='compute_dtype must be "auto" or a torch.dtype'):
+        TrainFinetuneRecipeForNextTokenPrediction._setup_mfu(recipe, nn.Linear(2, 2), compute_dtype=None)
 
 
 def _build_loader(
@@ -975,6 +1150,47 @@ def test_build_model_passes_freeze_config(monkeypatch):
     assert captured_kwargs["freeze_config"] == {"unfreeze_modules": [{"path": "layer2"}]}
 
 
+@pytest.mark.parametrize("entrypoint", ["from_pretrained", "from_config"])
+def test_build_model_passes_infrastructure_kwargs_to_image_text_target(monkeypatch, entrypoint):
+    """An image-text target gets the recipe's infrastructure kwargs like a causal-LM target.
+
+    A vision checkpoint fine-tuned on text-only rows runs through this recipe with
+    ``NeMoAutoModelForImageTextToText`` as its target. The wrapper absorbs
+    ``distributed_setup``, ``peft_config`` and ``freeze_config`` itself; it must not
+    be instantiated bare and sharded afterwards.
+    """
+    from nemo_automodel._transformers import NeMoAutoModelForImageTextToText
+
+    captured_kwargs = {}
+
+    class CapturingModelConfig:
+        def __init__(self):
+            self._target_ = getattr(NeMoAutoModelForImageTextToText, entrypoint)
+
+        def instantiate(self, **kwargs):
+            captured_kwargs.update(kwargs)
+            return DummyModel()
+
+        def get(self, key, default=None):
+            return getattr(self, key, default)
+
+    distributed_setup = DistributedSetup(mesh_context=MeshContext())
+    peft_config = PeftConfig(dim=8, alpha=32, match_all_linear=True)
+    monkeypatch.setattr("nemo_automodel.recipes.llm.train_ft.ScopedRNG", lambda **kwargs: nullcontext())
+
+    build_model(
+        cfg_model=CapturingModelConfig(),
+        cfg_peft=peft_config,
+        cfg_freeze={"unfreeze_modules": [{"path": "layer2"}]},
+        seed=123,
+        distributed_setup=distributed_setup,
+    )
+
+    assert captured_kwargs["distributed_setup"] is distributed_setup
+    assert captured_kwargs["peft_config"] is peft_config
+    assert captured_kwargs["freeze_config"] == {"unfreeze_modules": [{"path": "layer2"}]}
+
+
 @requires_cuda
 def test_force_hf_true_disables_meta_init(monkeypatch):
     """When cfg_model.force_hf=True, meta-device init (init_empty_weights) should not be used.
@@ -1577,7 +1793,7 @@ def _create_minimal_recipe_for_pp_test(monkeypatch, pp_info):
         ),
     )
     object.__setattr__(recipe, "tokenizer", SimpleNamespace(pad_token_id=0))
-    object.__setattr__(recipe, "te_fp8", None)
+    object.__setattr__(recipe, "te_quantization", None)
 
     return recipe
 
@@ -2365,7 +2581,7 @@ class TestRunTrainOptimStepSetsMoEScale:
         object.__setattr__(recipe, "device_mesh", None)
         object.__setattr__(recipe, "moe_mesh", None)
         object.__setattr__(recipe, "pp_enabled", pp_enabled)
-        object.__setattr__(recipe, "te_fp8", None)
+        object.__setattr__(recipe, "te_quantization", None)
         object.__setattr__(recipe, "model_parts", [nn.Linear(4, 4)])
         object.__setattr__(
             recipe,
@@ -2404,7 +2620,9 @@ class TestRunTrainOptimStepSetsMoEScale:
         monkeypatch.setattr(recipe, "_get_dp_group_size", lambda include_cp=False: dp_group_size)
         monkeypatch.setattr(recipe, "_get_cp_group_size", lambda: cp_group_size)
 
-        def mock_forward_backward_step(idx, batch, *, loss_buffer, num_label_tokens, num_batches, is_train=True):
+        def mock_forward_backward_step(
+            idx, batch, *, loss_buffer, num_label_tokens, num_batches, is_train=True, num_loops=None
+        ):
             loss_buffer.append(torch.tensor(0.5))
 
         monkeypatch.setattr(recipe, "_forward_backward_step", mock_forward_backward_step)
@@ -2419,6 +2637,60 @@ class TestRunTrainOptimStepSetsMoEScale:
         object.__setattr__(recipe, "lr_scheduler", None)
         object.__setattr__(recipe, "timestamp", 0.0)
         return recipe
+
+    @pytest.mark.parametrize("scheduled", [True, False])
+    def test_a_looped_models_loop_count_is_drawn_once_per_step(self, monkeypatch, scheduled):
+        """A LoopScheduled model's loop count: drawn once per step, passed to every micro-batch, logged."""
+        recipe = self._make_recipe(monkeypatch, pp_enabled=False)
+        draws = []
+
+        class LoopedModel(nn.Linear, LoopScheduled):
+            """Linear model standing in for a looped LM."""
+
+        def schedule(step: int, dp_rank: int, dp_size: int) -> int:
+            """Record the draw.
+
+            Args:
+                step: Training step passed by the recipe.
+                dp_rank: Data-parallel rank passed by the recipe.
+                dp_size: Data-parallel size passed by the recipe.
+
+            Returns:
+                3 loops.
+            """
+            draws.append((step, dp_rank, dp_size))
+            return 3
+
+        model = LoopedModel(4, 4)
+        model.loop_schedule = schedule if scheduled else None
+        object.__setattr__(recipe, "model_parts", [model])
+        forwards = []
+
+        def forward_backward_step(idx, batch, *, loss_buffer, num_loops, **kwargs):
+            """Stand-in for the recipe's forward/backward step that records the loop count it gets.
+
+            Args:
+                idx: Micro-batch index.
+                batch: Micro-batch dict; not modified.
+                loss_buffer: List of per-micro-batch scalar losses; appended to in place with a 0-d fp32 ``0.5``.
+                num_loops: The loop count passed by the recipe.
+                **kwargs: The recipe's other keyword arguments; ignored.
+            """
+            forwards.append(num_loops)
+            loss_buffer.append(torch.tensor(0.5))
+
+        monkeypatch.setattr(recipe, "_forward_backward_step", forward_backward_step)
+        batches = [{"input_ids": torch.tensor([[1, 2, 3]]), "labels": torch.tensor([[1, 2, 3]])}] * 2
+
+        sample = recipe._run_train_optim_step(batches)
+
+        if scheduled:
+            assert draws == [(1, 0, 1)]  # the recipe's step; one rank (no device mesh)
+            assert forwards == [3, 3]
+            assert sample.metrics["num_loops"] == 3.0
+        else:
+            assert forwards == [None, None]
+            assert "num_loops" not in sample.metrics
 
     @pytest.mark.parametrize("backend", [None, "triton", "te"])
     def test_grad_norm_backend_config(self, monkeypatch, backend):
@@ -2493,6 +2765,7 @@ class TestRunTrainOptimStepSetsMoEScale:
             num_label_tokens: int,
             num_batches: int,
             is_train: bool = True,
+            num_loops: int | None = None,
         ) -> None:
             """Accumulate one scalar loss in the tiny reference model.
 
@@ -2503,6 +2776,7 @@ class TestRunTrainOptimStepSetsMoEScale:
                 num_label_tokens: Total supervised tokens in the update.
                 num_batches: Number of accumulated microbatches.
                 is_train: Whether this is a training step.
+                num_loops: Loop count of a looped model; ``None`` here.
             """
             loss = model(torch.ones(1, 1)).sum()
             loss.backward()
@@ -2583,7 +2857,9 @@ class TestRunTrainOptimStepSetsMoEScale:
         recipe.loss_fn = MaskedCrossEntropy(ignore_index=0)
         seen_counts = []
 
-        def forward_backward_step(idx, batch, *, loss_buffer, num_label_tokens, num_batches, is_train=True):
+        def forward_backward_step(
+            idx, batch, *, loss_buffer, num_label_tokens, num_batches, is_train=True, num_loops=None
+        ):
             seen_counts.append(num_label_tokens)
             loss_buffer.append(torch.tensor(0.5))
 
@@ -3030,7 +3306,7 @@ def test_forward_backward_step_model_cp_hook(monkeypatch, cp_size, uses_thd, sup
     object.__setattr__(recipe, "pp_enabled", False)
     object.__setattr__(recipe, "magi", SimpleNamespace(enabled=False))
     object.__setattr__(recipe, "tokenizer", SimpleNamespace(pad_token_id=0))
-    object.__setattr__(recipe, "te_fp8", None)
+    object.__setattr__(recipe, "te_quantization", None)
     object.__setattr__(recipe, "model_parts", [model])
     object.__setattr__(recipe, "distributed_config", SimpleNamespace(defer_fsdp_grad_sync=True))
     object.__setattr__(recipe, "loss_fn", object())  # not FusedLinearCrossEntropy
@@ -3180,7 +3456,7 @@ def _make_mtp_forward_backward_recipe(model, monkeypatch, *, calculate_mtp_loss=
     object.__setattr__(recipe, "device_mesh", object())
     object.__setattr__(recipe, "pp_enabled", False)
     object.__setattr__(recipe, "tokenizer", SimpleNamespace(pad_token_id=0))
-    object.__setattr__(recipe, "te_fp8", None)
+    object.__setattr__(recipe, "te_quantization", None)
     object.__setattr__(recipe, "model_parts", [model])
     object.__setattr__(recipe, "distributed_config", SimpleNamespace(defer_fsdp_grad_sync=True))
     object.__setattr__(recipe, "loss_fn", object())
@@ -3206,6 +3482,34 @@ def _make_mtp_forward_backward_recipe(model, monkeypatch, *, calculate_mtp_loss=
     )
     monkeypatch.setattr("nemo_automodel.recipes.llm.train_ft.get_final_hidden_states", lambda out: None)
     return recipe
+
+
+@pytest.mark.parametrize("num_loops", [None, 3])
+def test_forward_backward_step_passes_the_loop_count_to_the_forward(monkeypatch, num_loops):
+    """The step's ``num_loops`` reaches the model's forward; without one the forward gets no such keyword."""
+    seen = []
+
+    class _LoopedModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.supports = SimpleNamespace(mtp_enabled=False, supports_mtp_cp=False)
+
+        def forward(self, input_ids, **kwargs):
+            seen.append(kwargs.get("num_loops", "absent"))
+            return SimpleNamespace(
+                logits=torch.zeros(*input_ids.shape, 6),
+                mtp_per_depth_h=None,
+                mtp_per_depth_logits=None,
+                mtp_loss_scaling_factor=1.0,
+            )
+
+    recipe = _make_mtp_forward_backward_recipe(_LoopedModel(), monkeypatch)
+    batch = {"input_ids": torch.tensor([[10, 11, 12]]), "labels": torch.tensor([[1, 1, 1]])}
+    recipe._forward_backward_step(
+        idx=0, batch=batch, loss_buffer=[], num_label_tokens=3, num_batches=1, is_train=False, num_loops=num_loops
+    )
+
+    assert seen == ["absent" if num_loops is None else num_loops]
 
 
 def test_forward_backward_step_eval_scores_mtp_against_verifier_not_label(monkeypatch):
@@ -3401,7 +3705,7 @@ def test_forward_backward_step_shards_global_mtp_inputs_and_targets(monkeypatch)
     object.__setattr__(recipe, "device_mesh", object())
     object.__setattr__(recipe, "pp_enabled", False)
     object.__setattr__(recipe, "tokenizer", SimpleNamespace(pad_token_id=0))
-    object.__setattr__(recipe, "te_fp8", None)
+    object.__setattr__(recipe, "te_quantization", None)
     object.__setattr__(recipe, "model_parts", [model])
     object.__setattr__(recipe, "distributed_config", SimpleNamespace(defer_fsdp_grad_sync=True))
     object.__setattr__(recipe, "loss_fn", object())
@@ -3789,7 +4093,7 @@ def test_recipe_profiles_model_and_loss_without_full_logits(tied):
         device_mesh=None,
         tokenizer=None,
         domain_mixture=None,
-        te_fp8=None,
+        te_quantization=None,
         distributed_config=SimpleNamespace(defer_fsdp_grad_sync=True),
         _get_cp_group_size=lambda: 1,
         _get_dp_group_size=lambda **kw: 1,
@@ -3899,7 +4203,7 @@ def test_qwen35_hidden_state_request_in_recipe(monkeypatch, loss_kind):
         device_mesh=None,
         tokenizer=None,
         domain_mixture=None,
-        te_fp8=None,
+        te_quantization=None,
         distributed_config=SimpleNamespace(defer_fsdp_grad_sync=True),
         _get_cp_group_size=lambda: 1,
         _get_dp_group_size=lambda **kw: 1,
@@ -3970,9 +4274,9 @@ def test_chunked_ce_gemma4_post_projection_contract(implementation, softcap):
     reference = deepcopy(model)
     loss_fn = ChunkedCrossEntropy(2, compile=False)
     if softcap is not None:
-        # A plain head is not sufficient: both setup and shared weight preparation
+        # The head does not apply the softcap itself: both setup and shared weight preparation
         # must inspect the owning model's nested text config before training.
-        assert type(model.lm_head) is torch.nn.Linear
+        assert getattr(model.lm_head, "logit_softcapping", None) is None
         with pytest.raises(ValueError, match="final_logit_softcapping.*MaskedCrossEntropy"):
             _maybe_downgrade_loss_fn(loss_fn, model, False)
         with pytest.raises(ValueError, match="final_logit_softcapping.*MaskedCrossEntropy"):
@@ -3990,7 +4294,7 @@ def test_chunked_ce_gemma4_post_projection_contract(implementation, softcap):
         device_mesh=None,
         tokenizer=None,
         domain_mixture=None,
-        te_fp8=None,
+        te_quantization=None,
         distributed_config=SimpleNamespace(defer_fsdp_grad_sync=True),
         _get_cp_group_size=lambda: 1,
         _get_dp_group_size=lambda **kw: 1,
@@ -4118,7 +4422,7 @@ def test_mtp_recipe_preserves_document_targets(recipe_kind, packing_format, batc
     recipe.mesh_context = SimpleNamespace(cp_size=1)
     recipe.pp_enabled = False
     recipe.tokenizer = None
-    recipe.te_fp8 = None
+    recipe.te_quantization = None
     recipe.domain_mixture = None
     recipe.distributed_config = None
     recipe.step_scheduler = SimpleNamespace(is_remote_logging_step=False)
@@ -4351,7 +4655,7 @@ def test_pp_mtp_recipe_uses_physical_boundaries(batched_cu, internal_padding, is
         info=SimpleNamespace(has_first_stage=True, has_last_stage=True, schedule=Schedule()),
     )
     recipe.tokenizer = None
-    recipe.te_fp8 = None
+    recipe.te_quantization = None
     recipe.domain_mixture = None
     recipe.model_parts = [model]
     recipe.loss_fn = base_loss
@@ -4477,6 +4781,125 @@ def test_recipe_saves_terminal_state_at_closed_pass_frontier() -> None:
     recipe._finalize_and_close_checkpointer.assert_called_once()
 
 
+@pytest.mark.parametrize("attention_backend", ["sdpa", "eager"])
+def test_zephon_setup_preserves_requested_attention_backend(monkeypatch, tmp_path, attention_backend):
+    """Zephon setup preserves the configured SDPA or eager attention backend."""
+    from nemo_automodel._transformers.kernel_patches import _apply_preload_overrides
+    from nemo_automodel.components.datasets.zephon.config import (
+        ZephonDataloaderConfig,
+        ZephonOptions,
+        ZephonSource,
+        ZephonTextDatasetConfig,
+    )
+
+    _patch_setup_minimals(monkeypatch, lambda *a, **k: None)
+    config = ZephonDataloaderConfig(
+        dataset_config=ZephonTextDatasetConfig(
+            zephon=ZephonOptions(sources=(ZephonSource(name="text", path=str(tmp_path)),))
+        )
+    )
+    monkeypatch.setattr(RecipeConfig, "dataloader", property(lambda self: config))
+    module = "nemo_automodel.recipes.llm.train_ft"
+    recipe_type = TrainFinetuneRecipeForNextTokenPrediction
+    raw = _minimal_cfg_with_nvtx(False)
+
+    class ModelBuildReached(Exception):
+        pass
+
+    def build(*args, **kwargs):
+        attention, _ = _apply_preload_overrides(
+            tp_size=1,
+            cp_size=1,
+            has_packed_sequence=kwargs.get("has_packed_sequence", False),
+            attn_implementation=attention_backend,
+            use_liger_kernel=False,
+        )
+        assert attention == attention_backend
+        raise ModelBuildReached
+
+    monkeypatch.setattr(f"{module}.build_model", build)
+    original = getattr(recipe_type, "_create_distributed_setup")
+
+    def setup(self):
+        result = original(self)
+        result.mesh_context.tp_size = 1
+        return result
+
+    monkeypatch.setattr(recipe_type, "_create_distributed_setup", setup)
+    with pytest.raises(ModelBuildReached):
+        recipe_type(raw).setup()
+
+
+@pytest.mark.parametrize("backend", ["native", "zephon"])
+def test_common_loader_build_keeps_rng_owned_by_loader_and_rank_order(monkeypatch, tmp_path, backend):
+    from contextlib import contextmanager
+
+    from nemo_automodel.components.datasets.loader import DataloaderConfig
+    from nemo_automodel.components.datasets.packing import DEFAULT_PACKED_SEQUENCE_CONTRACT
+    from nemo_automodel.components.datasets.zephon.config import (
+        ZephonDataloaderConfig,
+        ZephonOptions,
+        ZephonSource,
+        ZephonTextDatasetConfig,
+    )
+
+    _patch_setup_minimals(monkeypatch, lambda *args, **kwargs: None)
+    if backend == "native":
+        config = DataloaderConfig(dataset_config=SimpleNamespace(build=lambda: []), seed=123)
+    else:
+        config = ZephonDataloaderConfig(
+            dataset_config=ZephonTextDatasetConfig(
+                zephon=ZephonOptions(sources=(ZephonSource(name="text", path=str(tmp_path)),))
+            )
+        )
+    monkeypatch.setattr(RecipeConfig, "dataloader", property(lambda self: config))
+    recipe_type = TrainFinetuneRecipeForNextTokenPrediction
+    monkeypatch.setattr(recipe_type, "_packing_contract", property(lambda self: DEFAULT_PACKED_SEQUENCE_CONTRACT))
+    original_setup = recipe_type._create_distributed_setup
+
+    def setup(self):
+        result = original_setup(self)
+        result.mesh_context.tp_size = 1
+        return result
+
+    monkeypatch.setattr(recipe_type, "_create_distributed_setup", setup)
+    events = []
+
+    @contextmanager
+    def rng_context(*, seed, ranked):
+        events.append(("rng-enter", seed, ranked))
+        try:
+            yield
+        finally:
+            events.append(("rng-exit", seed, ranked))
+
+    @contextmanager
+    def rank_context(*, group):
+        events.append("rank-enter")
+        yield
+        events.append("rank-exit")
+
+    monkeypatch.setattr("nemo_automodel.components.datasets.loader.ScopedRNG", rng_context)
+    monkeypatch.setattr("nemo_automodel.recipes.llm.train_ft.FirstRankPerNode", rank_context)
+
+    class BuildReached(Exception):
+        pass
+
+    def build(self, **kwargs):
+        with kwargs["dataset_build_context"]:
+            events.append("build")
+        assert kwargs["cp_size"] == 1
+        assert kwargs["pp_enabled"] is False
+        assert kwargs["ignore_index"] == -100
+        raise BuildReached
+
+    monkeypatch.setattr(type(config), "build", build)
+    with pytest.raises(BuildReached):
+        recipe_type(_minimal_cfg_with_nvtx(False)).setup()
+    # build() is mocked above: its owned RNG context must not be duplicated by the recipe.
+    assert events == (["rank-enter", "build", "rank-exit"] if backend == "native" else ["build"])
+
+
 @pytest.mark.parametrize("recipe_kind", ["llm", "vlm"])
 @pytest.mark.parametrize("is_packed,output_format", [(False, "batched"), (True, "batched"), (True, "thd")])
 def test_setup_always_passes_return_contract_and_only_configures_packed_batched_inputs(
@@ -4576,9 +4999,9 @@ def test_neat_flash_pp_rebuilds_offsets_for_each_microbatch(document_ids: list[l
         """
         assert not {"cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k"} & kwargs.keys()
         _, chunks = split_args_kwargs_into_chunks((), {"input_ids": input_ids, **kwargs}, chunks=2)
-        for sample, chunk in zip(samples, chunks):
+        for sample, chunk in zip(samples, chunks, strict=True):
             tokens, prepared = model(**chunk)
-            expected = neat_packed_collater([sample], packing=packing)
+            expected = packing.prepare_attention_inputs(torch.tensor([sample["attention_mask"]]))
             offsets = prepared["cu_seq_lens_q"]
             assert tokens.shape == (1, 5)
             assert offsets[0].item() == 0
@@ -4586,6 +5009,7 @@ def test_neat_flash_pp_rebuilds_offsets_for_each_microbatch(document_ids: list[l
             torch.testing.assert_close(offsets, expected["cu_seq_lens_q"])
             torch.testing.assert_close(prepared["cu_seq_lens_k"], expected["cu_seq_lens_k"])
             assert prepared["max_length_q"] == expected["max_length_q"]
+            assert prepared["max_length_k"] == expected["max_length_k"]
             seen.append(True)
 
     recipe = object.__new__(TrainFinetuneRecipeForNextTokenPrediction)
@@ -4599,7 +5023,7 @@ def test_neat_flash_pp_rebuilds_offsets_for_each_microbatch(document_ids: list[l
         info=SimpleNamespace(has_first_stage=True, has_last_stage=False, schedule=SimpleNamespace(step=run_schedule)),
     )
     recipe.tokenizer = None
-    recipe.te_fp8 = None
+    recipe.te_quantization = None
     recipe.domain_mixture = None
     recipe.model_parts = [model]
     recipe.loss_fn = MaskedCrossEntropy()
@@ -4607,3 +5031,68 @@ def test_neat_flash_pp_rebuilds_offsets_for_each_microbatch(document_ids: list[l
     recipe._forward_backward_step(0, batch, loss_buffer=[], num_label_tokens=8, num_batches=1)
     assert len(seen) == 2
     assert set(batch) == original_keys
+
+
+class _StopAfterDistributedInit(Exception):
+    """Ends ``setup()`` right after the process-group arguments have been captured."""
+
+
+@pytest.mark.parametrize(
+    ("dispatcher", "expected_legacy_nccl"),
+    [("mok", True), ("hybridep", False), ("torch", False), (None, False)],
+)
+def test_setup_selects_legacy_nccl_only_for_mok(monkeypatch, dispatcher, expected_legacy_nccl):
+    import nemo_automodel.recipes.llm.train_ft as train_ft
+
+    received: dict[str, str | int | bool] = {}
+
+    def fake_initialize_distributed(**kwargs: str | int | bool) -> None:
+        received.update(kwargs)
+        raise _StopAfterDistributedInit
+
+    monkeypatch.setattr(train_ft, "initialize_distributed", fake_initialize_distributed)
+    monkeypatch.setattr(train_ft.torch.cuda, "reset_peak_memory_stats", lambda: None)
+    model_cfg = {} if dispatcher is None else {"backend": {"dispatcher": dispatcher}}
+    recipe = TrainFinetuneRecipeForNextTokenPrediction.__new__(TrainFinetuneRecipeForNextTokenPrediction)
+    recipe.cfg = ConfigNode({"model": model_cfg})
+
+    with pytest.raises(_StopAfterDistributedInit):
+        recipe.setup()
+
+    assert received["legacy_nccl"] is expected_legacy_nccl
+
+
+def test_non_last_pp_stage_buffers_a_zero_loss() -> None:
+    """A PP rank without the last stage buffers a 0-dim float32 zero on the recipe device after the schedule step.
+
+    On CUDA the zero must be made on the device: copying a host scalar synchronizes the stream. A CPU run cannot
+    see that; tests/functional_tests/distributed/pipelining/test_pp_step_host_syncs.py counts the syncs on GPUs.
+    """
+    stepped = []
+    recipe = object.__new__(TrainFinetuneRecipeForNextTokenPrediction)
+    recipe.dist_env = SimpleNamespace(device=torch.device("cpu"))
+    recipe.device_mesh = None
+    recipe.pp_enabled = True
+    recipe.pp = SimpleNamespace(
+        pp_batch_size=2,
+        pp_microbatch_size=1,
+        update_seq_len=lambda length: None,
+        info=SimpleNamespace(
+            has_first_stage=True,
+            has_last_stage=False,
+            schedule=SimpleNamespace(step=lambda input_ids, **kwargs: stepped.append(tuple(input_ids.shape))),
+        ),
+    )
+    recipe.tokenizer = None
+    recipe.te_quantization = None
+    recipe.domain_mixture = None
+    recipe.model_parts = [nn.Identity()]
+    recipe.loss_fn = MaskedCrossEntropy()
+    batch = {"input_ids": torch.ones(2, 4, dtype=torch.long), "labels": torch.ones(2, 4, dtype=torch.long)}
+    loss_buffer: list[torch.Tensor] = []
+
+    recipe._forward_backward_step(0, batch, loss_buffer=loss_buffer, num_label_tokens=8, num_batches=1)
+
+    assert stepped == [(2, 4)]
+    (loss,) = loss_buffer
+    assert loss.shape == () and loss.dtype == torch.float32 and loss.item() == 0.0

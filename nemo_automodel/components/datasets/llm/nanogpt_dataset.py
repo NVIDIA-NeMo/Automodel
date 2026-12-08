@@ -56,15 +56,19 @@ runtime dependency on the NanoGPT codebase.
 from __future__ import annotations
 
 import glob
+import itertools
 import os
 import random
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator, List, Sequence
+from typing import ClassVar, Iterator, List, Sequence
 
 import numpy as np
 import torch
 from torch.utils.data import IterableDataset, get_worker_info
+from transformers.tokenization_utils_base import PreTrainedTokenizerBase
+
+from nemo_automodel.components.datasets.mockable import MockableDataset, MockableDatasetConfig
 
 __all__ = ["NanogptDataset", "load_bin_shard"]
 
@@ -260,8 +264,14 @@ def _get_worker_id_and_total_workers(worker: get_worker_info) -> tuple[int, int]
 
 
 @dataclass
-class NanogptDatasetConfig:
-    """Construction-time configuration for :class:`NanogptDataset`."""
+class NanogptDatasetConfig(MockableDatasetConfig):
+    """Construction-time configuration for :class:`NanogptDataset`.
+
+    With ``mock: true`` the dataset serves mock token ids and reads no shard files.
+    """
+
+    # Only mock data uses the tokenizer, for its vocabulary.
+    accepts_tokenizer: ClassVar[bool] = True
 
     file_pattern: str | Sequence[str]
     """Glob pattern or explicit list of ``.bin`` shard file paths."""
@@ -274,8 +284,14 @@ class NanogptDatasetConfig:
     align_to_bos: bool = False
     """Ensure every returned slice starts at a ``bos_token`` boundary."""
 
-    def build(self) -> "NanogptDataset":
-        """Build a :class:`NanogptDataset` from this :class:`NanogptDatasetConfig`."""
+    def build(self, *, tokenizer: PreTrainedTokenizerBase | None = None) -> "NanogptDataset":
+        """Build a :class:`NanogptDataset` from this :class:`NanogptDatasetConfig`.
+
+        Args:
+            tokenizer: Runtime tokenizer of the recipe; only mock data uses it, for its vocabulary.
+        """
+        if self.mock:
+            return NanogptDataset.mocked(self.mock_samples(tokenizer, self.seq_len + 1))
         return NanogptDataset(
             file_pattern=self.file_pattern,
             seq_len=self.seq_len,
@@ -285,9 +301,11 @@ class NanogptDatasetConfig:
         )
 
 
-class NanogptDataset(IterableDataset):
+class NanogptDataset(MockableDataset[dict[str, list[int]]], IterableDataset):
     """
     Dataset class for NanoGPT Dataset.
+
+    Built with :meth:`mocked`, it reads no shard and yields :meth:`mock_iter` samples (see MockableDataset).
 
     A NanoGPT Dataset is a dataset that stores tokens in a binary file.
     The header contains:
@@ -363,8 +381,9 @@ class NanogptDataset(IterableDataset):
         if not worker_files:
             worker_files = files.copy()  # fallback-duplication acceptable for small shard counts
 
-        # Handle single file case: split the file among workers
-        split_single_file = len(worker_files) == 1 and total_workers > 1
+        # Split a file among workers only when the dataset is a single shard. A worker that merely ends
+        # up with one shard out of several (e.g. 3 shards over 2 workers) must read all of it.
+        split_single_file = len(files) == 1 and total_workers > 1
         file_start_pos = 0
         file_end_pos = None
 
@@ -479,11 +498,29 @@ class NanogptDataset(IterableDataset):
         Yields:
             Dictionary containing 'input_ids' and 'labels' for training
         """
+        if self.is_mock:
+            yield from self.mock_iter()
+            return
         worker_files, rng, split_single_file, file_start_pos, file_end_pos = self._setup_worker_context(
             self.files, self.shuffle_files
         )
 
         yield from self._get_file_iterator(worker_files, rng, split_single_file, file_start_pos, file_end_pos)
+
+    def mock_iter(self) -> Iterator[dict]:
+        """
+        Iterate over mock samples without end, in place of the shards' samples.
+
+        Dataloader workers take turns along the vocabulary walk, and so do ranks when the loader has no workers,
+        as with the real shards.
+
+        Yields:
+            Dictionary containing 'input_ids' and 'labels' for training
+        """
+        worker_id, num_workers = _get_worker_id_and_total_workers(get_worker_info())
+        for index in itertools.count(worker_id, num_workers):
+            ids = self.mock_samples[index]
+            yield dict(input_ids=ids[:-1].tolist(), labels=ids[1:].tolist())
 
     def __len__(self) -> int:  # type: ignore[override]
         raise NotImplementedError("__len__ is not implemented for NanogptDataset.")
