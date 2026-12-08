@@ -37,6 +37,7 @@ from typing import Any
 import torch
 import torch.distributed as dist
 from torch.autograd import Function
+from torch.distributed.device_mesh import DeviceMesh
 from torch.utils._python_dispatch import _disable_current_modes
 
 from nemo_automodel.components.models.gpt_oss.rope_utils import apply_rotary_emb_qk
@@ -273,6 +274,33 @@ def cp_load_balanced_global_slots(
     if rank is not None:
         return _slots_for(rank)
     return torch.cat([_slots_for(r) for r in range(cp_size)])
+
+
+def gather_packed_dense_kv(
+    k: torch.Tensor, v: torch.Tensor, document_ids: torch.Tensor, cp_mesh: DeviceMesh
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Gather keys and values and align the document mask to their rank-major order.
+
+    Args:
+        k: Tensor [batch, local_sequence, kv_heads, head_dim] in round-robin CP order.
+        v: Tensor with the same shape and layout as k.
+        document_ids: Integer [batch, global_sequence] in original sequence order,
+            including CP padding. Positive IDs identify documents and zero is padding.
+        cp_mesh: One-dimensional mesh sharding the sequence.
+
+    Returns:
+        Gathered k and v of shape [batch, global_sequence, kv_heads, head_dim] in
+        rank-major order and a boolean keep-mask [batch, 1, local_sequence, global_sequence].
+    """
+    local_length = k.size(1)
+    query_slots = cp_load_balanced_global_slots(cp_mesh.size(), local_length, k.device, rank=cp_mesh.get_local_rank())
+    key_slots = cp_load_balanced_global_slots(cp_mesh.size(), local_length, k.device)
+    query_ids = document_ids.index_select(1, query_slots)
+    key_ids = document_ids.index_select(1, key_slots)
+    keep = (key_slots <= query_slots[:, None]) & (query_ids[:, :, None] == key_ids[:, None, :])
+    keep &= query_ids[:, :, None] > 0
+    group = cp_mesh.get_group()
+    return _AllGatherConcatFn.apply(k, group, 1), _AllGatherConcatFn.apply(v, group, 1), keep[:, None]
 
 
 class MiniMaxM3CPSparseAttention(MiniMaxM3Attention):
@@ -527,7 +555,11 @@ class MiniMaxM3CPSparseAttention(MiniMaxM3Attention):
         position_ids = attn_kwargs.get("position_ids", None)
         doc_global = None  # [B, T_global] long: document id per global key slot
         q_doc = None  # [B, t_local] long: document id per local query
-        if position_ids is not None:
+        packed_ids = attn_kwargs.get("cp_document_ids")
+        if packed_ids is not None:
+            doc_global = packed_ids
+            q_doc = doc_global.index_select(1, q_slots)
+        elif position_ids is not None:
             # M3 text uses 1-D [B, S] position ids. The 3-D branch is defensive for an
             # mRoPE [3, B, S] layout (Qwen2-VL convention: axis 0 is the temporal/text
             # axis, which still resets to 0 per document), not expected for M3 today.

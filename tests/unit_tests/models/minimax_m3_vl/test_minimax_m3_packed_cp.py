@@ -1,0 +1,91 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+
+"""Packed MiniMax M3 VLM stage forward and backward on a real CPU CP group."""
+
+import copy
+
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+from torch.distributed.device_mesh import init_device_mesh
+from torch.nn.attention import SDPBackend, sdpa_kernel
+
+from nemo_automodel.components.distributed.context_parallel import ContextParallelSharder
+from nemo_automodel.components.models.common.packing import configure_packing_for_models
+
+
+def _check_packed_stage(rank, init_file, model):
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=2)
+    try:
+        mesh = init_device_mesh("cpu", (2,), mesh_dim_names=("cp",))
+        # A first PP stage containing just dense attention; other stages own lm_head.
+        del model.model.layers["1"], model.model.layers["2"]
+        model.lm_head = None
+        reference = copy.deepcopy(model)
+        model.cp_mesh = mesh
+        configure_packing_for_models([model])
+        # The 15 input slots pad to 16. Both documents cross a CP chunk boundary.
+        tokens = torch.arange(1, 16).unsqueeze(0)
+        documents = torch.tensor([[1] * 6 + [2] * 8 + [0]])
+        positions = torch.tensor([list(range(6)) + list(range(8)) + [0]])
+        slots = torch.tensor([0, 1, 2, 3, 12, 13, 14, 15] if rank == 0 else [4, 5, 6, 7, 8, 9, 10, 11])
+        # Independent reference: run each real document alone through the same stage.
+        second = reference(tokens[:, 6:14], position_ids=positions[:, 6:14])
+        first = reference(tokens[:, :6], position_ids=positions[:, :6])
+        expected = torch.cat((first, second), dim=1)
+        expected.square().sum().backward()
+        expected_local = expected[:, slots.clamp(max=13)].detach()
+
+        for perturb in (False, True):
+            ids = tokens.clone()
+            if perturb:
+                ids[:, :6] += 50
+            batch = dict(
+                input_ids=ids,
+                position_ids=positions.clone(),
+                labels=ids.clone(),
+                attention_mask=documents.clone(),
+                _packed_seq_ids=documents.clone(),
+            )
+            sharder = ContextParallelSharder(model, mesh, batch)
+            train_ctx, batch = sharder.shard(batch)
+            batch.pop("labels")
+            with train_ctx(), sdpa_kernel(SDPBackend.MATH):
+                local = model(**batch)
+                real = slots < 14
+                match = (slots >= 6) & real if perturb else real
+                torch.testing.assert_close(local[:, match], expected_local[:, match])
+                if not perturb:
+                    local[:, real].square().sum().backward()
+            if not perturb:
+                for name in ("q_proj", "k_proj", "v_proj"):
+                    actual = getattr(model.model.layers["0"].self_attn, name).weight.grad
+                    dist.all_reduce(actual)
+                    wanted = getattr(reference.model.layers["0"].self_attn, name).weight.grad
+                    torch.testing.assert_close(actual, wanted)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_packed_dense_cp_stage_preserves_documents_and_gradients(vlm_model, tmp_path):
+    mp.start_processes(
+        _check_packed_stage,
+        args=(str(tmp_path / "rendezvous"), vlm_model),
+        nprocs=2,
+        join=True,
+        start_method="fork",
+    )

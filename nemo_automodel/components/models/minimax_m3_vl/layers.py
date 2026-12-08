@@ -42,6 +42,7 @@ from nemo_automodel.components.attention.utils import (
     postprocess_output_for_attn,
     preprocess_args_and_kwargs_for_attn,
 )
+from nemo_automodel.components.distributed.context_parallel.utils import cp_dispatcher_suspended
 from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module
 from nemo_automodel.components.models.gpt_oss.rope_utils import apply_rotary_emb_qk
 from nemo_automodel.components.models.minimax_m3_vl.msa import MSAMicrobatch, require_msa_support, sparse_attention
@@ -596,10 +597,17 @@ class MiniMaxM3Attention(nn.Module):
             cp_rank=attn_kwargs.get("cp_rank", 0),
         )
 
+        packed_cp_mesh = attn_kwargs.get("packed_cp_mesh")
+        if packed_cp_mesh is not None:
+            # Only dense SDPA reaches this branch. Sparse CP has its own gathered-key forward.
+            from nemo_automodel.components.models.minimax_m3_vl.cp_sparse_attn import gather_packed_dense_kv
+
+            k, v, attention_mask = gather_packed_dense_kv(k, v, attn_kwargs["cp_document_ids"], packed_cp_mesh)
         q, k, v, _attn_kwargs = preprocess_args_and_kwargs_for_attn(
             q, k, v, attention_mask, self.backend.attn, **attn_kwargs
         )
-        out = self.attn_func(q, k, v, **_attn_kwargs)
+        with cp_dispatcher_suspended(packed_cp_mesh):
+            out = self.attn_func(q, k, v, **_attn_kwargs)
         out = postprocess_output_for_attn(out, self.backend.attn)
 
         flatten_dim = 2 if qkv_format == "bshd" else 1
