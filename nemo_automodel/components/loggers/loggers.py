@@ -25,6 +25,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from nemo_automodel.components.loggers.wandb_utils import WandbLogger
@@ -39,6 +40,8 @@ if TYPE_CHECKING:
     from nemo_automodel.components.loggers.trackio_utils import TrackioLogger
 
 logger = logging.getLogger(__name__)
+
+_EMPTY_RUN_CONFIG: Mapping[str, Any] = MappingProxyType({})
 
 # The SwanLabConfig whose mirror is installed in this process (it cannot be undone).
 _SWANLAB_MIRROR_INSTALLED: "SwanLabConfig | None" = None
@@ -197,11 +200,13 @@ class WandbConfig:
             raise TypeError(f"wandb.swanlab must be a mapping of SwanLab options, got {swanlab!r}")
         return cls(**direct, extra=extra)
 
-    def build(self, run_config: Mapping[str, Any], model_name: str | None = None) -> WandbLogger | None:
+    def build(
+        self, run_config: Mapping[str, Any] = _EMPTY_RUN_CONFIG, model_name: str | None = None
+    ) -> WandbLogger | None:
         """Initialise WandB and return the logger for the run.
 
         Args:
-            run_config: Full training config mapping logged to the WandB run.
+            run_config: Training config mapping logged to the WandB run. Defaults to an empty mapping.
             model_name: Optional model name used to derive the run name
                 when ``name`` is empty.
 

@@ -100,7 +100,7 @@ class TestWandbConfig:
         with pytest.raises(ValueError, match="invalid project"):
             WandbConfig(project="invalid").build({})
 
-    def test_build_forwards_environment_resolved_strings(self, monkeypatch):
+    def test_build_without_run_config_forwards_environment_resolved_strings(self, monkeypatch):
         captured = {}
         fake_wandb = types.ModuleType("wandb")
         expected_run = types.SimpleNamespace(url="https://wandb.test/runs/test")
@@ -118,7 +118,8 @@ class TestWandbConfig:
         )
         cfg = WandbConfig.from_kwargs(**wandb_node.to_dict())
 
-        assert cfg.build({}).run is expected_run
+        assert cfg.build().run is expected_run
+        assert captured["config"] == {}
         assert captured["project"] == "resolved-project"
         assert captured["dir"] == "/tmp/resolved-wandb"
 
