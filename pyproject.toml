@@ -98,7 +98,7 @@ dependencies = [
 
 [project.optional-dependencies]
 diffusion = [
-    "diffusers>=0.39.0",
+    "diffusers>=0.40.0",
     "ftfy",
     "imageio",
     "torchvision",
@@ -204,7 +204,7 @@ mlflow = [
 mlflow-full = [
     # Full mlflow stack: tracking server, UI, SQL backend, pyarrow, etc.
     # Use when you need the MLflow server or UI.
-    "mlflow>=3.17.2",
+    "mlflow>=3.18.0",
 ]
 wandb = ["wandb>=0.30.0"]
 trackio = ["trackio[gpu]>=0.40.0"]  # [gpu] adds nvidia-ml-py for automatic GPU metrics
@@ -345,7 +345,7 @@ constraint-dependencies = [
     "wandb>=0.30.0", # Address GO-2026-5970 in the golang.org/x/text bundled by wandb-core
     "wheel>=0.46.2", # Address CVE GHSA-8rrh-rw8j-w5fx
     "fonttools>=4.60.2", # Address CVE-2025-66034
-    "mlflow>=3.17.2", # Security floor requested by AUT-2465
+    "mlflow>=3.18.0", # Security floor requested by AUT-2465
     "mlflow-skinny>=3.16.1", # Keep the tracking-only extra on the same security floor
     "thrift>=0.25.0", # Security floor for patched Apache Thrift releases
     "tornado>=6.5.5",
@@ -361,7 +361,7 @@ constraint-dependencies = [
     "apache-tvm-ffi<=0.1.11",
     "brotli>=1.2.1",
     "certifi>=2026.10.18",
-    "filelock>=4.2.1",
+    "filelock>=4.3.0",
     "graphql-core>=3.2.12",
     "oauthlib>=4.0.1",
     "opentelemetry-api>=1.45.2",
