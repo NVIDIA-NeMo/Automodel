@@ -223,7 +223,7 @@ def test_check_cache_non_prefixed_tokenizer_asset_counts_as_cached(tmp_path, ass
 
 
 def test_check_cache_dataset_needs_prepared_builder(tmp_path):
-    # Raw Hub files alone do not load offline (the eos CI cache held exactly this for
+    # Raw Hub files alone do not load offline (a CI cache held exactly this for
     # glaive_toolcall_en, and offline load_dataset raised ConnectionError).
     hf_home = tmp_path / "hf_home"
     _seed_cache(hf_home, "Qwen/Qwen2.5-3B")
