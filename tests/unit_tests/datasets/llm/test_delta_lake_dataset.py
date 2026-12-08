@@ -223,6 +223,65 @@ class TestDeltaLakeDataset:
             assert ds._epoch == 5
 
 
+class TestDeltaLakeIteratorSharding:
+    """Tests for how DeltaLakeIterator splits rows across shards and DataLoader workers."""
+
+    @staticmethod
+    def _iterator(num_rows, shard_info=None):
+        from nemo_automodel.components.datasets.llm import delta_lake_dataset
+
+        def _rows(self):
+            for i in range(num_rows):
+                yield {"id": i}
+
+        with patch.object(delta_lake_dataset, "_check_delta_reader_available", return_value=True):
+            iterator = delta_lake_dataset.DeltaLakeIterator(table_path="/fake/table", shard_info=shard_info)
+        return iterator, patch.object(delta_lake_dataset.DeltaLakeIterator, "_iter_all_rows", _rows)
+
+    @pytest.mark.parametrize("shard_info", [None, (2, 1)])
+    def test_without_workers_yields_every_shard_row(self, shard_info):
+        iterator, rows_patch = self._iterator(10, shard_info)
+        with rows_patch:
+            ids = [row["id"] for row in iterator]
+        expected = list(range(10)) if shard_info is None else list(range(1, 10, 2))
+        assert ids == expected
+
+    @pytest.mark.parametrize("shard_info", [None, (2, 0), (2, 1)])
+    def test_dataloader_workers_split_shard_rows(self, shard_info):
+        from nemo_automodel.components.datasets.llm import delta_lake_dataset
+
+        num_rows, num_workers = 11, 3
+        iterator, rows_patch = self._iterator(num_rows, shard_info)
+        per_worker = []
+        with rows_patch:
+            for worker_id in range(num_workers):
+                info = types.SimpleNamespace(id=worker_id, num_workers=num_workers)
+                with patch.object(delta_lake_dataset, "get_worker_info", return_value=info):
+                    per_worker.append([row["id"] for row in iterator])
+
+        num_shards, shard_index = shard_info or (1, 0)
+        shard_rows = [i for i in range(num_rows) if i % num_shards == shard_index]
+        seen = [i for ids in per_worker for i in ids]
+        # Every shard row is read by exactly one worker.
+        assert sorted(seen) == shard_rows
+        assert all(per_worker)
+
+    def test_shuffled_dataset_with_workers_yields_each_row_once(self):
+        from nemo_automodel.components.datasets.llm import delta_lake_dataset
+
+        with patch.object(delta_lake_dataset, "_check_delta_reader_available", return_value=True):
+            ds = delta_lake_dataset.DeltaLakeDataset(table_path="/fake/table")
+        ds.shard(2, 0).shuffle(buffer_size=4, seed=0)
+        _, rows_patch = self._iterator(20)
+        seen = []
+        with rows_patch:
+            for worker_id in range(2):
+                info = types.SimpleNamespace(id=worker_id, num_workers=2)
+                with patch.object(delta_lake_dataset, "get_worker_info", return_value=info):
+                    seen.extend(row["id"] for row in ds)
+        assert sorted(seen) == list(range(0, 20, 2))
+
+
 class TestLimitedDeltaLakeDataset:
     """Tests for the _LimitedDeltaLakeDataset class."""
 
