@@ -95,6 +95,34 @@ def test_extract_repo_ids_skips_local_paths(tmp_path):
     assert hf_cache_check._extract_repo_ids(path) == ["meta-llama/Llama-3.2-1B"]
 
 
+DATASET_RECIPE = {
+    "dataset": {
+        "_target_": "nemo_automodel.components.datasets.vlm.datasets.make_spider_dataset",
+        "path_or_dataset": "xlangai/spider",
+        "schema_dataset": "richardr1126/spider-schema",
+    },
+    "validation_dataset": {"path_or_dataset": "xlangai/spider", "split": "validation"},
+    "kd_dataset": {"dataset_name": "julien-c/synthtraces", "revision": "refs/convert/parquet"},
+    "eval_dataset": {"path_or_dataset_id": "data/frozen_tulu3.jsonl"},
+    "packed_dataset": {"dataset_name": "squad"},
+}
+
+
+def test_extract_dataset_ids(tmp_path):
+    # Deduplicated across blocks; local data files and bare names are not Hub IDs.
+    path = _write_recipe(tmp_path, "datasets.yaml", DATASET_RECIPE)
+    assert hf_cache_check._extract_dataset_ids(path) == [
+        "xlangai/spider",
+        "richardr1126/spider-schema",
+        "julien-c/synthtraces",
+    ]
+
+
+def test_extract_repo_ids_ignores_datasets(tmp_path):
+    path = _write_recipe(tmp_path, "datasets.yaml", DATASET_RECIPE)
+    assert hf_cache_check._extract_repo_ids(path) == []
+
+
 @pytest.mark.parametrize(
     "value,expected",
     [
@@ -127,15 +155,21 @@ def _seed_cache(hf_home: Path, repo_id: str, with_file: bool = True) -> None:
         (rev_dir / "tokenizer_config.json").write_text("{}", encoding="utf-8")
 
 
+def _seed_dataset(hf_home: Path, folder: str) -> None:
+    """Create a prepared builder ``$HF_HOME/datasets/<folder>/<config>/<version>/<hash>/``."""
+    (hf_home / "datasets" / folder / "default" / "0.0.0" / "abc123").mkdir(parents=True)
+
+
 def test_check_cache_partitions_hits_and_misses(tmp_path):
     hf_home = tmp_path / "hf_home"
     _seed_cache(hf_home, "meta-llama/Llama-3.2-1B")
+    _seed_dataset(hf_home, "rowan___hellaswag")
     # 3B-Instruct is deliberately left un-seeded so it registers as missing.
 
     recipe = _write_recipe(tmp_path, "llm.yaml", LLM_RECIPE)
     cached, missing = hf_cache_check.check_cache(recipe, hf_home)
 
-    assert cached == ["meta-llama/Llama-3.2-1B"]
+    assert cached == ["meta-llama/Llama-3.2-1B", "datasets/rowan/hellaswag"]
     assert missing == ["meta-llama/Llama-3.2-3B-Instruct"]
 
 
@@ -143,11 +177,12 @@ def test_check_cache_empty_snapshot_dir_counts_as_missing(tmp_path):
     hf_home = tmp_path / "hf_home"
     _seed_cache(hf_home, "meta-llama/Llama-3.2-1B", with_file=False)
     _seed_cache(hf_home, "meta-llama/Llama-3.2-3B-Instruct", with_file=False)
+    _seed_dataset(hf_home, "rowan___hellaswag")
 
     recipe = _write_recipe(tmp_path, "llm.yaml", LLM_RECIPE)
     cached, missing = hf_cache_check.check_cache(recipe, hf_home)
 
-    assert cached == []
+    assert cached == ["datasets/rowan/hellaswag"]
     assert set(missing) == {
         "meta-llama/Llama-3.2-1B",
         "meta-llama/Llama-3.2-3B-Instruct",
@@ -161,11 +196,12 @@ def test_check_cache_snapshot_without_tokenizer_counts_as_missing(tmp_path):
     rev_dir = hf_home / "hub" / "models--meta-llama--Llama-3.2-3B-Instruct" / "snapshots" / "abc123"
     (rev_dir / "config.json").write_text("{}", encoding="utf-8")
     (rev_dir / "model.safetensors").write_bytes(b"")
+    _seed_dataset(hf_home, "rowan___hellaswag")
 
     recipe = _write_recipe(tmp_path, "llm.yaml", LLM_RECIPE)
     cached, missing = hf_cache_check.check_cache(recipe, hf_home)
 
-    assert cached == ["meta-llama/Llama-3.2-1B"]
+    assert cached == ["meta-llama/Llama-3.2-1B", "datasets/rowan/hellaswag"]
     assert missing == ["meta-llama/Llama-3.2-3B-Instruct"]
 
 
@@ -177,12 +213,64 @@ def test_check_cache_non_prefixed_tokenizer_asset_counts_as_cached(tmp_path, ass
     rev_dir = hf_home / "hub" / "models--meta-llama--Llama-3.2-3B-Instruct" / "snapshots" / "abc123"
     (rev_dir / "config.json").write_text("{}", encoding="utf-8")
     (rev_dir / asset).write_text("{}", encoding="utf-8")
+    _seed_dataset(hf_home, "rowan___hellaswag")
 
     recipe = _write_recipe(tmp_path, "llm.yaml", LLM_RECIPE)
     cached, missing = hf_cache_check.check_cache(recipe, hf_home)
 
-    assert sorted(cached) == ["meta-llama/Llama-3.2-1B", "meta-llama/Llama-3.2-3B-Instruct"]
+    assert cached == ["meta-llama/Llama-3.2-1B", "meta-llama/Llama-3.2-3B-Instruct", "datasets/rowan/hellaswag"]
     assert missing == []
+
+
+def test_check_cache_dataset_needs_prepared_builder(tmp_path):
+    # Raw Hub files alone do not load offline (the eos CI cache held exactly this for
+    # glaive_toolcall_en, and offline load_dataset raised ConnectionError).
+    hf_home = tmp_path / "hf_home"
+    _seed_cache(hf_home, "Qwen/Qwen2.5-3B")
+    raw = hf_home / "hub" / "datasets--llamafactory--glaive_toolcall_en" / "snapshots" / "8e31881f"
+    raw.mkdir(parents=True)
+    (raw / "glaive_toolcall_en_1k.json").write_text("[]", encoding="utf-8")
+    recipe = _write_recipe(
+        tmp_path,
+        "agent.yaml",
+        {
+            "model": {"pretrained_model_name_or_path": "Qwen/Qwen2.5-3B"},
+            "dataset": {"dataset_name": "llamafactory/glaive_toolcall_en", "split": "train"},
+        },
+    )
+
+    assert hf_cache_check.check_cache(recipe, hf_home) == (
+        ["Qwen/Qwen2.5-3B"],
+        ["datasets/llamafactory/glaive_toolcall_en"],
+    )
+    _seed_dataset(hf_home, "llamafactory___glaive_toolcall_en")
+    assert hf_cache_check.check_cache(recipe, hf_home) == (
+        ["Qwen/Qwen2.5-3B", "datasets/llamafactory/glaive_toolcall_en"],
+        [],
+    )
+
+
+@pytest.mark.parametrize(
+    "dataset_id,folder",
+    [
+        ("mmoukouba/MedPix-VQA", "mmoukouba___med_pix-vqa"),
+        ("google/IFEval", "google___if_eval"),
+        ("Rowan/hellaswag", "Rowan___hellaswag"),
+    ],
+)
+def test_dataset_folder_matches_offline_load_dataset(tmp_path, dataset_id, folder):
+    # The cache lookup must agree with the one offline load_dataset performs.
+    from datasets.load import CachedDatasetModuleFactory
+
+    datasets_dir = tmp_path / "datasets"
+    assert hf_cache_check._dataset_folder(dataset_id) == folder
+    with pytest.raises(FileNotFoundError):
+        CachedDatasetModuleFactory(dataset_id, cache_dir=str(datasets_dir)).get_module()
+    assert not hf_cache_check._has_prepared_dataset(datasets_dir / folder)
+
+    _seed_dataset(tmp_path, folder)
+    CachedDatasetModuleFactory(dataset_id, cache_dir=str(datasets_dir)).get_module()
+    assert hf_cache_check._has_prepared_dataset(datasets_dir / folder)
 
 
 # ---------------------------------------------------------------------------
@@ -205,11 +293,22 @@ def test_main_exits_zero_only_when_miss_detected(tmp_path, monkeypatch):
 def test_main_exits_nonzero_when_all_cached(tmp_path, monkeypatch):
     hf_home = tmp_path / "hf_home"
     _seed_cache(hf_home, "Qwen/Qwen3-VL-4B-Thinking")
+    _seed_dataset(hf_home, "mmoukouba___med_pix-vqa")
     monkeypatch.setenv("HF_HOME", str(hf_home))
     recipe = _write_recipe(tmp_path, "vlm.yaml", VLM_RECIPE)
 
     monkeypatch.setattr(sys, "argv", ["hf_cache_check.py", "--config", str(recipe)])
     assert hf_cache_check.main() == hf_cache_check.EXIT_DO_NOTHING
+
+
+def test_main_exits_zero_when_only_a_dataset_is_missing(tmp_path, monkeypatch):
+    hf_home = tmp_path / "hf_home"
+    _seed_cache(hf_home, "Qwen/Qwen3-VL-4B-Thinking")
+    monkeypatch.setenv("HF_HOME", str(hf_home))
+    recipe = _write_recipe(tmp_path, "vlm.yaml", VLM_RECIPE)
+
+    monkeypatch.setattr(sys, "argv", ["hf_cache_check.py", "--config", str(recipe)])
+    assert hf_cache_check.main() == hf_cache_check.EXIT_MISS_DETECTED
 
 
 def test_main_exits_nonzero_when_hf_home_unset(tmp_path, monkeypatch):
