@@ -238,21 +238,34 @@ def _get_start_end_pos_single_file(total_tokens: int, total_workers: int, global
     return file_start_pos, file_end_pos
 
 
-def _get_worker_id_and_total_workers(worker: get_worker_info) -> tuple[int, int]:
+def _get_worker_id_and_total_workers(
+    worker: get_worker_info, num_shards: int | None = None, shard_index: int = 0
+) -> tuple[int, int]:
     """
-    Get the total number of workers.
-    """
-    # Determine the *global* worker id taking both DDP rank and DataLoader
-    # worker id into account so that every worker processes a disjoint
-    # subset of shards.
-    try:
-        import torch.distributed as dist
+    Get the global worker id and the total number of workers.
 
-        dist_world_size = dist.get_world_size() if dist.is_initialized() else 1
-        dist_rank = dist.get_rank() if dist.is_initialized() else 0
-    except Exception:
-        dist_world_size = 1
-        dist_rank = 0
+    Args:
+        worker: DataLoader worker info, or None in the main process.
+        num_shards: Number of data-parallel shards set by :meth:`NanogptDataset.shard`, or None to split
+            across every rank of the default process group.
+        shard_index: This rank's shard index; used only when ``num_shards`` is set.
+
+    Returns:
+        Tuple of (global worker id, total workers).
+    """
+    # Determine the *global* worker id taking both the data-parallel rank and the DataLoader
+    # worker id into account so that every worker processes a disjoint subset of shards.
+    if num_shards is not None:
+        dist_world_size, dist_rank = num_shards, shard_index
+    else:
+        try:
+            import torch.distributed as dist
+
+            dist_world_size = dist.get_world_size() if dist.is_initialized() else 1
+            dist_rank = dist.get_rank() if dist.is_initialized() else 0
+        except Exception:
+            dist_world_size = 1
+            dist_rank = 0
 
     dl_num_workers = worker.num_workers if worker is not None else 1
     dl_worker_id = worker.id if worker is not None else 0
@@ -336,6 +349,11 @@ class NanogptDataset(MockableDataset[dict[str, list[int]]], IterableDataset):
             Token ID marking beginning-of-document.
     """
 
+    _num_shards: int | None = None
+    """Number of data-parallel shards set by :meth:`shard`; None splits across every rank."""
+    _shard_index: int = 0
+    """This rank's shard index, set by :meth:`shard`."""
+
     def __init__(
         self,
         file_pattern: str | Sequence[str],
@@ -359,6 +377,25 @@ class NanogptDataset(MockableDataset[dict[str, list[int]]], IterableDataset):
             raise ValueError("bos_token must be provided when align_to_bos is True")
         self.bos_token = bos_token
 
+    def shard(self, num_shards: int, index: int) -> "NanogptDataset":
+        """Split the shards across ``num_shards`` data-parallel ranks, of which this is rank ``index``.
+
+        Without it the dataset splits across every rank of the default process group, so tensor-, pipeline-
+        and context-parallel peers of one model replica would read different tokens.
+
+        Args:
+            num_shards: Size of the data-parallel group.
+            index: This rank's index in that group.
+
+        Returns:
+            This dataset, which now reads only the shards of data-parallel rank ``index``.
+        """
+        if num_shards < 1 or not 0 <= index < num_shards:
+            raise ValueError(f"Expected num_shards >= 1 and 0 <= index < num_shards, got {num_shards=}, {index=}")
+        self._num_shards = num_shards
+        self._shard_index = index
+        return self
+
     def _setup_worker_context(self, files, shuffle) -> tuple[List[str], random.Random, bool, int, int]:
         """
         Set up worker-specific context including file assignment and splitting parameters.
@@ -375,7 +412,7 @@ class NanogptDataset(MockableDataset[dict[str, list[int]]], IterableDataset):
         else:
             rng.seed(os.getpid())
 
-        global_worker_id, total_workers = _get_worker_id_and_total_workers(worker)
+        global_worker_id, total_workers = _get_worker_id_and_total_workers(worker, self._num_shards, self._shard_index)
         # Slice the file list so that each global worker gets roughly equal number of shards.
         worker_files = files[global_worker_id::total_workers].copy()
         if not worker_files:
@@ -517,7 +554,9 @@ class NanogptDataset(MockableDataset[dict[str, list[int]]], IterableDataset):
         Yields:
             Dictionary containing 'input_ids' and 'labels' for training
         """
-        worker_id, num_workers = _get_worker_id_and_total_workers(get_worker_info())
+        worker_id, num_workers = _get_worker_id_and_total_workers(
+            get_worker_info(), self._num_shards, self._shard_index
+        )
         for index in itertools.count(worker_id, num_workers):
             ids = self.mock_samples[index]
             yield dict(input_ids=ids[:-1].tolist(), labels=ids[1:].tolist())
