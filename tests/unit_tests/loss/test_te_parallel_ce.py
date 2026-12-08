@@ -195,3 +195,49 @@ def test_te_parallel_cross_entropy_does_not_mutate_labels():
     TEParallelCrossEntropy()(logits, labels, mask=mask)
 
     assert torch.equal(labels, before), f"labels were mutated in place: {before.tolist()} -> {labels.tolist()}"
+
+
+@pytest.mark.skipif(not HAVE_TE_PARALLEL_CE, reason=MISSING_TE_PARALLEL_CE_MSG)
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.parametrize("reduction", ["none", "mean", "sum"])
+@pytest.mark.parametrize("sliced", ["logits", "labels", "both"])
+def test_te_parallel_cross_entropy_shifted_views_match_pytorch(sliced, reduction):
+    """Shifted views with batch > 1 give PyTorch's loss and gradient.
+
+    Regression for #5182: ``logits[:, :-1, :]`` and ``labels[:, 1:]`` keep a unit
+    last stride, but their rows are not one stride apart across the batch
+    boundary. The kernels walked every row at one stride, so the second sample
+    read the wrong logits and labels, the forward wrote gradient values into the
+    first sample's excluded last position, and trailing rows kept their raw
+    logits as the gradient.
+    """
+    torch.manual_seed(0)
+    batch, seq, vocab = 2, 5, 16
+    full_logits = torch.randn(batch, seq, vocab, device="cuda")
+    full_labels = torch.randint(0, vocab, (batch, seq), device="cuda")
+    full_labels[1, 2] = -100  # an ignored token inside the shifted view
+
+    backing = full_logits.clone().requires_grad_(True)
+    logits = backing[:, :-1, :] if sliced in ("logits", "both") else backing[:, :-1, :].contiguous()
+    labels = full_labels[:, 1:] if sliced in ("labels", "both") else full_labels[:, 1:].contiguous()
+    loss = TEParallelCrossEntropy(reduction=reduction)(logits, labels)
+
+    reference_leaf = full_logits.clone().requires_grad_(True)
+    reference = F.cross_entropy(
+        reference_leaf[:, :-1, :].reshape(-1, vocab), full_labels[:, 1:].reshape(-1), reduction=reduction
+    )
+    if reduction == "none":
+        reference = reference.view(batch, seq - 1)
+
+    torch.testing.assert_close(loss, reference)
+    # Nothing may be written outside the view.
+    torch.testing.assert_close(backing.detach()[:, -1], full_logits[:, -1], rtol=0, atol=0)
+
+    if reduction == "none":
+        weights = torch.rand_like(reference)
+        (loss * weights).sum().backward()
+        (reference * weights).sum().backward()
+    else:
+        loss.backward()
+        reference.backward()
+    torch.testing.assert_close(backing.grad, reference_leaf.grad)
