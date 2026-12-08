@@ -1211,11 +1211,15 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
         if not self.dist_env.is_main or log_data is None:
             return
 
+        # Each validation set logs at the same step, and W&B keeps only the last value of a key at a step.
+        metrics = log_data.metrics
+        if val_name != "default":
+            metrics = {f"val_{val_name}/{k}": v for k, v in metrics.items()}
         if self.wandb_run is not None:
-            self.wandb_run.log(log_data.to_dict() | {"val_name": val_name}, step=log_data.step)
+            self.wandb_run.log(metrics, step=log_data.step)
         trackio_logger = getattr(self, "trackio_logger", None)
         if trackio_logger is not None:
-            trackio_logger.log_metrics(log_data.to_dict(), step=log_data.step)
+            trackio_logger.log_metrics(metrics, step=log_data.step)
 
         if not metric_logger is None:
             metric_logger.log(log_data)
