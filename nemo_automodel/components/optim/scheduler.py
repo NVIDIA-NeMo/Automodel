@@ -319,11 +319,14 @@ class OptimizerParamScheduler:
         Return the state dict.
         """
         state_dict = {
+            "init_lr": self.init_lr,
             "max_lr": self.max_lr,
             "lr_warmup_steps": self.lr_warmup_steps,
             "num_steps": self.num_steps,
             "lr_decay_style": self.lr_decay_style,
             "lr_decay_steps": self.lr_decay_steps,
+            "wsd_decay_steps": self.wsd_decay_steps,
+            "lr_wsd_decay_style": self.lr_wsd_decay_style,
             "min_lr": self.min_lr,
             "start_wd": self.start_wd,
             "end_wd": self.end_wd,
@@ -395,6 +398,17 @@ class OptimizerParamScheduler:
         else:
             lr_decay_style_ = state_dict["lr_decay_style"]
         self.lr_decay_style = self._check_and_set(self.lr_decay_style, lr_decay_style_, "learning rate decay style")
+
+        if "init_lr" in state_dict:
+            self.init_lr = self._check_and_set(self.init_lr, state_dict["init_lr"], "initial learning rate")
+        if "wsd_decay_steps" in state_dict:
+            self.wsd_decay_steps = self._check_and_set(
+                self.wsd_decay_steps, state_dict["wsd_decay_steps"], "WSD decay steps"
+            )
+        if "lr_wsd_decay_style" in state_dict:
+            self.lr_wsd_decay_style = self._check_and_set(
+                self.lr_wsd_decay_style, state_dict["lr_wsd_decay_style"], "WSD decay style"
+            )
 
         if "start_wd" in state_dict:
             self.start_wd = self._check_and_set(self.start_wd, state_dict["start_wd"], "start weight decay")

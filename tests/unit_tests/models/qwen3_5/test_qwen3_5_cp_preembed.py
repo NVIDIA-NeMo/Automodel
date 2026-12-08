@@ -669,3 +669,11 @@ class TestPipelineStageMetas:
         ins, outs = model.get_pipeline_stage_metas(is_first=True, microbatch_size=2, seq_len=5, dtype=torch.float32)
         assert ins[0].shape == (2, 5) and ins[0].dtype == torch.long
         assert outs[0].shape == (2, 5, 32)  # full length, no CP shard
+
+
+class TestPipelineKwargsChunkDims:
+    def test_mrope_position_ids_split_on_batch_axis(self):
+        model = _build_model()
+
+        assert model.get_pipeline_kwargs_chunk_dims({"position_ids": torch.zeros(3, 2, 8)}) == {"position_ids": 1}
+        assert model.get_pipeline_kwargs_chunk_dims({"position_ids": torch.zeros(2, 8)}) == {}
