@@ -205,7 +205,7 @@ def build_dion_optimizer(
     config: "_DionFamilyConfig",
     model: nn.Module,
     *,
-    device_mesh: Any | None = None,
+    device_mesh: DeviceMesh | None = None,
 ) -> tuple[list[dict[str, Any]], DeviceMesh | None]:
     """
     Build the parameter groups and resolve the device mesh for a Dion-family
