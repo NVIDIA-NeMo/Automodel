@@ -30,7 +30,6 @@ def test_limit_legacy_secrets_to_existing_integrations() -> None:
         "PAT": set(),
         "NVIDIA_MANAGEMENT_ORG_PAT": {("cicd-main.yml", "pre-flight")},
         "NVSKILLS_CI_DISPATCH_TOKEN": {("request-nvskills-ci.yml", "request")},
-        "CHERRYPICK_LABEL_PAT": {("cherrypick-label.yml", "cherrypick-command")},
     }
     for file in WORKFLOWS.glob("*.y*ml"):
         workflow = yaml.safe_load(file.read_text())
