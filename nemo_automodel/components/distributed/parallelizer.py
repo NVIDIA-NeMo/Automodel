@@ -304,12 +304,8 @@ class ModelParallelizer:
         validate_tp_mesh(model, tp_mesh)
 
     def _use_full_layer_activation_checkpointing(self, model: nn.Module) -> bool:
-        """Return whether this model safely opts into whole-layer checkpointing.
-
-        Models opt in through the ``supports_full_layer_activation_checkpointing`` capability, which
-        ``attach_capabilities_and_validate`` forwards onto the model; parallelizer subclasses may override.
-        """
-        return getattr(model, "supports_full_layer_activation_checkpointing", False) is True
+        """Return whether this model safely opts into whole-layer checkpointing."""
+        return False
 
     def _apply(
         self,
@@ -435,7 +431,7 @@ class ModelParallelizer:
                             setattr(layer, attr, checkpoint_wrapper(m, checkpoint_impl=CheckpointImpl.NO_REENTRANT))
             else:
                 use_full_layer_checkpointing = self._use_full_layer_activation_checkpointing(model) or (
-                    _should_use_hf_native_gradient_checkpointing(
+                    _layers_support_whole_layer_checkpointing(
                         model,
                         layer_groups,
                         ac_scopes,
@@ -1277,14 +1273,20 @@ def _filter_layer_groups_for_activation_checkpointing(
     return selected, scopes
 
 
-def _should_use_hf_native_gradient_checkpointing(
+def _layers_support_whole_layer_checkpointing(
     model: nn.Module,
     layer_groups: Dict[str, List[nn.Module]],
     scopes: Tuple[str, ...],
     *,
     enable_compile: bool = False,
 ) -> bool:
-    """Return whether HF-native gradient checkpointing can preserve AutoModel's AC scope."""
+    """Return whether every checkpointed decoder layer may be replayed whole.
+
+    Transformers' ``GradientCheckpointingLayer`` base class, in a model that declares
+    ``supports_gradient_checkpointing``, is the declaration that a decoder layer may be recomputed
+    whole. AutoModel's own implementations that subclass it make the same declaration, so this does
+    not depend on which package defines the layer.
+    """
     if enable_compile or scopes != ("all",):
         return False
     if set(layer_groups) != {"language"}:
@@ -1298,10 +1300,20 @@ def _should_use_hf_native_gradient_checkpointing(
         from transformers.modeling_layers import GradientCheckpointingLayer as _HFGradLayer
     except ImportError:
         return False
+    return isinstance(language_layers[0], _HFGradLayer) and getattr(model, "supports_gradient_checkpointing", False)
+
+
+def _should_use_hf_native_gradient_checkpointing(
+    model: nn.Module,
+    layer_groups: Dict[str, List[nn.Module]],
+    scopes: Tuple[str, ...],
+    *,
+    enable_compile: bool = False,
+) -> bool:
+    """Return whether HF-native gradient checkpointing can preserve AutoModel's AC scope."""
     return (
-        language_layers[0].__class__.__module__.startswith("transformers.")
-        and isinstance(language_layers[0], _HFGradLayer)
-        and getattr(model, "supports_gradient_checkpointing", False)
+        _layers_support_whole_layer_checkpointing(model, layer_groups, scopes, enable_compile=enable_compile)
+        and layer_groups["language"][0].__class__.__module__.startswith("transformers.")
         and hasattr(model, "gradient_checkpointing_enable")
     )
 

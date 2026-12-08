@@ -2437,7 +2437,12 @@ class TestActivationCheckpointingKVSharing:
     # ------------------------------------------------------------------ #
 
     @staticmethod
-    def _setup_hf_native_model(monkeypatch, num_kv_shared_layers, replay_safe_kv_sharing=False):
+    def _setup_hf_native_model(
+        monkeypatch,
+        num_kv_shared_layers,
+        replay_safe_kv_sharing=False,
+        layer_module="transformers.models.gemma4.modeling_gemma4",
+    ):
         """Helper: configure a model + fake transformers module for the HF native path.
 
         Args:
@@ -2446,13 +2451,14 @@ class TestActivationCheckpointingKVSharing:
                 model as KV-shared.
             replay_safe_kv_sharing: Whether the model declares its shared-K/V store
                 safe under whole-block checkpoint replay, as Gemma4 E2B/E4B do.
+            layer_module: Module that defines the decoder layer class.
         """
         import types
 
         class _FakeGradLayer(_FakeLayer):
             pass
 
-        _FakeGradLayer.__module__ = "transformers.models.gemma4.modeling_gemma4"
+        _FakeGradLayer.__module__ = layer_module
 
         fake_module = types.ModuleType("transformers.modeling_layers")
         fake_module.GradientCheckpointingLayer = _FakeGradLayer  # type: ignore[attr-defined]
@@ -2516,6 +2522,22 @@ class TestActivationCheckpointingKVSharing:
         assert all(not isinstance(layer, self._Wrapped) for layer in model.model.layers)
         assert all(isinstance(layer.mlp, self._Wrapped) for layer in model.model.layers)
         assert all(not isinstance(layer.self_attn, self._Wrapped) for layer in model.model.layers)
+
+    def test_automodel_gradient_checkpointing_layer_uses_full_layer_checkpointing(self, monkeypatch):
+        """A layer defined outside Transformers that subclasses its ``GradientCheckpointingLayer`` is replayed whole.
+
+        AutoModel's own decoders (Llama, Qwen2, Qwen3, ...) subclass the marker class, so they get
+        AutoModel's whole-layer wrapper; Hugging Face's own checkpointing API is never called for them.
+        """
+        model = self._setup_hf_native_model(
+            monkeypatch, num_kv_shared_layers=0, layer_module="nemo_automodel.components.models.llama.model"
+        )
+        self._run_parallelize(model)
+
+        model.gradient_checkpointing_enable.assert_not_called()
+        assert all(isinstance(layer, self._Wrapped) for layer in model.model.layers)
+        inner_layers = [layer._checkpoint_wrapped_module for layer in model.model.layers]
+        assert all(not isinstance(inner.mlp, self._Wrapped) for inner in inner_layers)
 
     def test_hf_native_candidate_uses_non_reentrant_full_layer_checkpointing(self, monkeypatch):
         """HF-native candidates use full-layer checkpoint wrappers instead of the HF API."""
@@ -3499,14 +3521,3 @@ class TestExtractModelLayers:
         assert len(result) == 5
         assert [id(r) for r in result[:2]] == [id(layer) for layer in language_layers]
         assert [id(r) for r in result[2:]] == [id(layer) for layer in vision_layers]
-
-
-@pytest.mark.parametrize("declared", [True, False, None])
-def test_base_parallelizer_full_layer_checkpointing_follows_model_capability(declared: bool | None) -> None:
-    """The base hook defers to the model's ``supports_full_layer_activation_checkpointing`` capability."""
-    from nemo_automodel.components.distributed.parallelizer import ModelParallelizer
-
-    model = nn.Linear(2, 2)
-    if declared is not None:
-        model.supports_full_layer_activation_checkpointing = declared
-    assert ModelParallelizer()._use_full_layer_activation_checkpointing(model) is bool(declared)
