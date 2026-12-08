@@ -29,7 +29,12 @@ from nemo_automodel.components.models.deepseek_v41.processing import IMAGE, IMAG
 from nemo_automodel.components.models.deepseek_v41.vision import DeepseekV41VisionAligner, DeepseekV41VisionTransformer
 from tests.unit_tests.models.deepseek_v41.test_engram import _tokenizer
 from tests.unit_tests.models.deepseek_v41.test_model import _backend, _tiny_config
-from tests.unit_tests.models.deepseek_v41.test_vision import _config, _reference_vision
+from tests.unit_tests.models.deepseek_v41.test_vision import (
+    _config,
+    _label_processor,
+    _reference_vision,
+    _replies_with_eos,
+)
 
 pytestmark = [pytest.mark.cpu_only, pytest.mark.timeout(120)]
 
@@ -423,3 +428,29 @@ def test_exact_pack_length_uses_headers_without_decoding(mode: str, size: tuple[
     assert pack["input_ids"].numel() == 2 * aligned_length
     assert int((pack["vision_token_types"] >= 0).sum()) == 2 * expected_media
     assert pack["image_grid_hws"].shape[0] == 2
+
+
+@pytest.mark.parametrize("source", ["thinking-template", "reloaded", "no-template"])
+def test_pretokenized_packs_supervise_exactly_the_assistant_replies(tmp_path, source: str) -> None:
+    from PIL import Image
+
+    from nemo_automodel.components.datasets.vlm.datasets import PreTokenizedDatasetWrapperConfig
+    from nemo_automodel.components.datasets.vlm.neat_packing_vlm import neat_pack_dataset_vlm
+
+    processor = _label_processor(source, tmp_path)
+    messages = [
+        {
+            "role": "user",
+            "content": [{"type": "image", "image": Image.new("RGB", (4, 6), "red")}, {"type": "text", "text": "Hue?"}],
+        },
+        {"role": "assistant", "content": [{"type": "text", "text": "Red."}]},
+        {"role": "user", "content": [{"type": "text", "text": "And the sky?"}]},
+        {"role": "assistant", "content": [{"type": "text", "text": "Blue."}]},
+    ]
+    raw = [{"conversation": messages}, {"conversation": messages}]
+    dataset = PreTokenizedDatasetWrapperConfig(inject_fake_images=False).build(dataset=raw, processor=processor)
+    length, _ = processor.estimate_packed_tokens(messages)
+    packed = neat_pack_dataset_vlm(dataset, ds_raw=raw, processor=processor, pack_size=2 * length)
+    assert len(packed) == 1
+    labels = packed[0]["labels"]
+    assert labels[labels != -100].tolist() == 2 * _replies_with_eos(processor.tokenizer, "Red.", "Blue.")

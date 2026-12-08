@@ -148,6 +148,90 @@ def test_load_on_global_ranks_falls_back_to_legacy_rng_state(tmp_path, caplog):
     assert (random.random(), np.random.rand(), torch.rand(1).item()) == expected
 
 
+def test_load_optimizer_skips_gracefully_when_optim_dir_missing(tmp_path, caplog):
+    """A checkpoint written with save_optimizer=False has no optim/ dir; loading it must
+    warn and leave the optimizer untouched instead of crashing on a missing DCP path."""
+    checkpointer = CheckpointingConfig(checkpoint_dir=tmp_path, save_consolidated=False).build(0, 0, 0)
+    model = torch.nn.Linear(2, 2, bias=False)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    optimizer_state_before = optimizer.state_dict()
+    CheckpointingConfig(checkpoint_dir=tmp_path, save_consolidated=False, save_optimizer=False).build(
+        0, 0, 0
+    ).save_optimizer(optimizer, model, str(tmp_path))
+
+    with caplog.at_level(logging.WARNING):
+        checkpointer.load_optimizer(optimizer, model, str(tmp_path))
+
+    assert "checkpoint.save_optimizer was False" in caplog.text
+    assert optimizer.state_dict() == optimizer_state_before
+
+
+def test_load_optimizer_fails_when_optim_missing_without_recorded_omission(tmp_path):
+    """A damaged default checkpoint must not resume with a silently reset optimizer."""
+    checkpointer = CheckpointingConfig(checkpoint_dir=tmp_path, save_consolidated=False).build(0, 0, 0)
+    model = torch.nn.Linear(2, 2, bias=False)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+
+    with pytest.raises(torch.distributed.checkpoint.CheckpointException):
+        checkpointer.load_optimizer(optimizer, model, str(tmp_path))
+
+
+def test_load_optimizer_reaches_dcp_for_msc_path(tmp_path):
+    """An msc:// path must not be probed on the local filesystem and skipped."""
+    checkpointer = CheckpointingConfig(checkpoint_dir=tmp_path, save_consolidated=False).build(0, 0, 0)
+    model = torch.nn.Linear(2, 2, bias=False)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+
+    with (
+        patch("nemo_automodel.components.checkpoint.checkpointing._optimizer_was_omitted", return_value=False),
+        patch.object(checkpointer, "_do_load", side_effect=RuntimeError("reached")) as do_load,
+        pytest.raises(RuntimeError, match="reached"),
+    ):
+        checkpointer.load_optimizer(optimizer, model, "msc://bucket/ckpt")
+
+    assert do_load.call_args.args[1] == "msc://bucket/ckpt/optim"
+
+
+def test_full_optimizer_save_clears_stale_omission_marker_on_msc_path(tmp_path):
+    """msc:// directories can be reused, so a full save must drop an earlier save's marker."""
+
+    def local(path):
+        return str(tmp_path / path.removeprefix("msc://bucket/"))
+
+    fake_msc = MagicMock()
+    fake_msc.open.side_effect = lambda path, mode: open(local(path), mode)
+    fake_msc.delete.side_effect = lambda path: os.remove(local(path))
+    model = torch.nn.Linear(2, 2, bias=False)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+
+    def build(save_optimizer):
+        return CheckpointingConfig(
+            checkpoint_dir=tmp_path, save_consolidated=False, save_optimizer=save_optimizer
+        ).build(0, 0, 0)
+
+    module = "nemo_automodel.components.checkpoint.checkpointing"
+    with patch(f"{module}.msc", fake_msc), patch(f"{module}._ensure_msc_available"):
+        build(False).save_optimizer(optimizer, model, "msc://bucket/")
+        assert (tmp_path / "optimizer_omitted").exists()
+
+        full = build(True)
+        with patch.object(full, "_do_save", return_value=None):
+            full.save_optimizer(optimizer, model, "msc://bucket/")
+        assert not (tmp_path / "optimizer_omitted").exists()
+
+
+def test_save_optimizer_writes_nothing_when_disabled(tmp_path):
+    """The flag is enforced in the shared saver, so recipes overriding save_checkpoint honor it."""
+    checkpointer = CheckpointingConfig(checkpoint_dir=tmp_path, save_consolidated=False, save_optimizer=False).build(
+        0, 0, 0
+    )
+    model = torch.nn.Linear(2, 2, bias=False)
+
+    checkpointer.save_optimizer(torch.optim.SGD(model.parameters(), lr=0.1), model, str(tmp_path))
+
+    assert not (tmp_path / "optim").exists()
+
+
 class TestConsolidationProcessGroup:
     """Tests for the process group that isolates inline consolidation from NCCL."""
 
