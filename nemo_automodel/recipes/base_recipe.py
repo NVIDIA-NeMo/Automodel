@@ -576,7 +576,8 @@ class BaseRecipe:
         - If restore_from is set to a path or "LATEST": resolve and load that checkpoint
         - If restore_from is None: auto-detect the latest checkpoint in checkpoint_dir
         - Before loading, check if the checkpoint is compatible with the current model config
-        - If incompatible: print a warning and proceed with the restore anyway
+        - If an explicitly requested checkpoint is incompatible: warn and proceed with the restore anyway
+        - If an auto-detected checkpoint is incompatible: raise before training starts
 
         Args:
             restore_from: Path to checkpoint directory to restore from. Options:
@@ -584,6 +585,11 @@ class BaseRecipe:
                          - "LATEST": Explicitly auto-detect latest checkpoint
                          - "epoch_0_step_100": Subdirectory name (relative to checkpoint_dir)
                          - "./path/to/checkpoint": Absolute or relative path
+
+        Raises:
+            FileExistsError: If restore_from is None and checkpoint_dir holds a checkpoint
+                saved for a different model configuration.
+            FileNotFoundError: If restore_from resolves to a checkpoint directory that does not exist.
         """
         if not self.checkpointer.config.enabled:
             if _is_rank_0() and restore_from is not None:
@@ -611,33 +617,24 @@ class BaseRecipe:
             ckpt_dir = str(ckpt_dir)
 
         # Check if the checkpoint is compatible with the current model configuration.
-        #  - Auto-detected checkpoints (restore_from=None) are SKIPPED when
-        #    incompatible, because they likely belong to a different training run
-        #    that happened to share the same checkpoint_dir.
+        #  - An incompatible auto-detected checkpoint (restore_from=None) belongs to
+        #    another run that shares checkpoint_dir. Raise before training: this run
+        #    would otherwise fail at its first save of a step that run already published.
         #  - Explicitly requested checkpoints still proceed (user's intent).
         cfg = getattr(self, "cfg", None)
         if cfg is not None:
             ok, reason = _is_checkpoint_model_config_compatible(cfg, ckpt_dir)
             if not ok:
                 if not restore_from:
-                    # Auto-detected: skip restore to avoid loading stale/incompatible checkpoints.
-                    # The return must happen on ALL ranks; restricting it to rank 0 would
-                    # cause non-rank-0 processes to continue into collective load operations
-                    # (e.g. set_model_state_dict with broadcast_from_rank0) while rank 0 has
-                    # already exited, leading to a deadlock.
-                    if is_rank_0:
-                        logging.warning(
-                            f"Auto-detected checkpoint at {ckpt_dir} is incompatible with current "
-                            f"model configuration: {reason}. Skipping restore."
-                        )
-                    return
-                else:
-                    # Explicit restore_from: warn but honour the user's request
-                    if is_rank_0:
-                        logging.warning(
-                            f"Checkpoint at {ckpt_dir} may be incompatible with current model "
-                            f"configuration: {reason}. Proceeding with restore anyway."
-                        )
+                    # Every rank reads the same config.yaml, so all ranks raise together
+                    # and none is left waiting in a collective load.
+                    raise _foreign_checkpoint_error(self.checkpointer.config.checkpoint_dir, ckpt_dir, reason)
+                # Explicit restore_from: warn but honour the user's request
+                if is_rank_0:
+                    logging.warning(
+                        f"Checkpoint at {ckpt_dir} may be incompatible with current model "
+                        f"configuration: {reason}. Proceeding with restore anyway."
+                    )
 
         if is_rank_0:
             print(f"Loading checkpoint from {ckpt_dir}", flush=True)
@@ -1151,3 +1148,28 @@ def _is_checkpoint_model_config_compatible(current_cfg, ckpt_dir: str) -> tuple[
     if not _signatures_match(cur_sig, ckpt_sig):
         return False, f"model signature mismatch (checkpoint={ckpt_sig}, current={cur_sig})"
     return True, "model signature matches"
+
+
+def _foreign_checkpoint_error(checkpoint_dir: str | Path, ckpt_dir: str, reason: str) -> FileExistsError:
+    """Build the error for an auto-detected checkpoint saved for a different model configuration.
+
+    The checkpoint lifecycle never overwrites a published checkpoint, so a run that trains into a
+    ``checkpoint_dir`` shared with another run fails at its first save of a step that run already
+    published, after training up to it. Raising this before training turns that late failure into
+    an immediate one.
+
+    Args:
+        checkpoint_dir: The run's ``checkpoint.checkpoint_dir``.
+        ckpt_dir: The auto-detected checkpoint inside ``checkpoint_dir``.
+        reason: Why ``_is_checkpoint_model_config_compatible`` rejected ``ckpt_dir``.
+
+    Returns:
+        The error to raise, naming both directories and the remedies.
+    """
+    return FileExistsError(
+        f"Checkpoint directory {os.fspath(checkpoint_dir)} holds {ckpt_dir}, which was saved for a different "
+        f"model configuration ({reason}). This run would save into the same directory and fail when it "
+        "reaches a step that the other run already saved. Point checkpoint.checkpoint_dir at a fresh "
+        "directory or remove the old checkpoints. To load this checkpoint anyway, set "
+        "checkpoint.restore_from explicitly."
+    )

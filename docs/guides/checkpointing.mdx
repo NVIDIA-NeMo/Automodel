@@ -383,6 +383,8 @@ automodel --nproc-per-node=2 examples/llm_finetune/llama3_2/llama3_2_1b_squad.ya
 ...
 ```
 
+Automatic detection restores a checkpoint only if it was saved for the same model as the current run (`model.pretrained_model_name_or_path` and any architecture fields the config sets), with PEFT enabled in both runs or in neither. If not, for example because a run for another model saved into the same `checkpoint_dir`, the run stops at startup with `FileExistsError` instead of training into that directory, where its first save of a step the other run already published would fail. Point `checkpoint.checkpoint_dir` at a fresh directory for the new run, or set `checkpoint.restore_from` to load the detected checkpoint anyway.
+
 ## Save Checkpoints When Using Docker
 
 When training inside a Docker container (refer to the [Installation Guide](/get-started/installation)), any files written to the container's filesystem are lost when the container exits, especially with `--rm`. To keep your checkpoints, bind-mount a host directory to the checkpoint path before starting the container:

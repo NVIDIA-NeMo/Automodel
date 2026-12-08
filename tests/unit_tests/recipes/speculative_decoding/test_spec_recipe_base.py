@@ -516,15 +516,14 @@ def test_load_checkpoint_explicit_incompatible_proceeds_with_global_rng(tmp_path
     assert "load_rng_global" in events
 
 
-def test_load_checkpoint_auto_incompatible_skips(tmp_path, monkeypatch, caplog):
+def test_load_checkpoint_auto_incompatible_raises(tmp_path, monkeypatch):
     obj, events = _make_recipe(_Recipe, tmp_path)
     monkeypatch.setattr(_spec_recipe_base, "find_latest_checkpoint", lambda root: tmp_path / "ckpt")
     monkeypatch.setattr(_spec_recipe_base, "_is_checkpoint_model_config_compatible", lambda cfg, d: (False, "x"))
 
-    with caplog.at_level(logging.WARNING):
+    with pytest.raises(FileExistsError, match="saved for a different model configuration"):
         obj.load_checkpoint()
 
-    assert "Skipping restore" in caplog.text
     assert events == []
 
 
@@ -592,7 +591,7 @@ def _save_peft_disabled_run(tmp_path, monkeypatch):
     return lora_argv, ckpt
 
 
-def test_cli_override_survives_config_snapshot_and_auto_resume(tmp_path, monkeypatch, caplog):
+def test_cli_override_survives_config_snapshot_and_auto_resume(tmp_path, monkeypatch):
     # A LoRA YAML launched with `--peft None`, preempted, and relaunched with the same command
     # must auto-resume from its own checkpoint instead of judging it incompatible.
     lora_argv, ckpt = _save_peft_disabled_run(tmp_path, monkeypatch)
@@ -601,27 +600,23 @@ def test_cli_override_survives_config_snapshot_and_auto_resume(tmp_path, monkeyp
     relaunch, events = _make_recipe(
         _Recipe, ckpt.parent, cfg=parse_args_and_load_config(argv=lora_argv + ["--peft", "None"])
     )
-    with caplog.at_level(logging.WARNING):
-        relaunch.load_checkpoint()
+    relaunch.load_checkpoint()
 
     assert saved["peft"] is None
     # The snapshot keeps env placeholders unresolved rather than baking in their values.
     assert saved["model"]["pretrained_model_name_or_path"] == "${oc.env:SPEC_RECIPE_TEST_MODEL}"
-    assert "Skipping restore" not in caplog.text
     assert events == ["load_model", "load_optimizer", "load_rng_dp", ("extra_load", str(ckpt))]
 
 
-def test_auto_resume_rejects_mismatched_peft_when_snapshot_has_tuple_option(tmp_path, monkeypatch, caplog):
+def test_auto_resume_rejects_mismatched_peft_when_snapshot_has_tuple_option(tmp_path, monkeypatch):
     # The tuple-valued option must not make the snapshot unreadable, which would let the
     # compatibility guard pass a checkpoint trained without LoRA into a LoRA run.
     lora_argv, ckpt = _save_peft_disabled_run(tmp_path, monkeypatch)
 
     relaunch, events = _make_recipe(_Recipe, ckpt.parent, cfg=parse_args_and_load_config(argv=lora_argv))
-    with caplog.at_level(logging.WARNING):
+    with pytest.raises(FileExistsError, match="model signature mismatch"):
         relaunch.load_checkpoint()
 
-    assert "model signature mismatch" in caplog.text
-    assert "Skipping restore" in caplog.text
     assert events == []
 
 

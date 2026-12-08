@@ -605,8 +605,8 @@ A run resumes from the checkpoint directory that `checkpoint.restore_from`
 names; the two runs below were started that way. Without
 `checkpoint.restore_from`, a run looks for the latest checkpoint in
 `checkpoint.checkpoint_dir` and resumes from it if the check of its model
-configuration against the run's accepts it; a checkpoint that this check
-reports as incompatible is skipped. A second run of the recipe in the same
+configuration against the run's accepts it; if this check reports the
+checkpoint as incompatible, the run stops at startup with `FileExistsError`. A second run of the recipe in the same
 directory is therefore normally a resume. That second way was not run with
 LoRA for this model.
 
