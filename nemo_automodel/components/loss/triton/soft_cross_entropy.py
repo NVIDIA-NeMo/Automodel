@@ -16,11 +16,12 @@
 
 from __future__ import annotations
 
+from typing import Protocol
 from unittest.mock import MagicMock
 
 import torch
 
-from nemo_automodel.components.loss.triton.te_cross_entropy import MAX_FUSED_SIZE, element_mul_kernel
+from nemo_automodel.components.loss.triton.te_cross_entropy import MAX_FUSED_SIZE
 from nemo_automodel.shared.import_utils import MISSING_TRITON_MSG, null_decorator
 
 try:
@@ -41,18 +42,25 @@ if not HAVE_TRITON:
 
 @triton.jit
 def _soft_ce_forward_kernel(
-    X_ptr,
-    X_stride,
-    P_ptr,
-    P_stride,
-    Loss_ptr,
-    LSE_ptr,
-    Sump_ptr,
-    Mask_ptr,
-    n_cols,
+    X_ptr: tl.tensor,
+    X_stride: tl.tensor,
+    P_ptr: tl.tensor,
+    P_stride: tl.tensor,
+    Loss_ptr: tl.tensor,
+    LSE_ptr: tl.tensor,
+    Sump_ptr: tl.tensor,
+    Mask_ptr: tl.tensor,
+    n_cols: tl.tensor,
     BLOCK_SIZE: tl.constexpr,
-):
+) -> None:
     """CE = -dot(p, x) + (max + log(sum_exp)) * sum(p), single-pass online softmax.
+
+    One program handles one row. ``X_ptr`` (logits) and ``P_ptr`` (target
+    probabilities) address ``[rows, vocab]`` buffers with unit vocab stride and
+    row strides ``X_stride`` / ``P_stride``. ``Mask_ptr`` addresses a contiguous
+    float ``[rows]`` mask, zero for unsupervised rows. ``Loss_ptr``, ``LSE_ptr``
+    and ``Sump_ptr`` address contiguous float32 ``[rows]`` outputs; masked rows
+    get zeros.
 
     ``sum(p)`` is saved per row so the backward can form the exact gradient
     ``sum(p) * softmax(x) - p`` for arbitrary (not necessarily normalized) targets.
@@ -73,17 +81,21 @@ def _soft_ce_forward_kernel(
     dot_px = 0.0
     sum_p = 0.0
 
-    for i in range(0, n_cols, BLOCK_SIZE):
+    for i in tl.range(0, n_cols, BLOCK_SIZE):
         offsets = i + tl.arange(0, BLOCK_SIZE)
         valid = offsets < n_cols
 
         x_block = tl.load(X_row_ptr + offsets, mask=valid, other=float("-inf")).to(tl.float32)
         p_block = tl.load(P_row_ptr + offsets, mask=valid, other=0.0).to(tl.float32)
 
-        # Online softmax: rescale running sum when max updates
+        # Online softmax: rescale running sum when max updates. While every logit
+        # seen so far is -inf, m_new is -inf too and exp(-inf - -inf) would make
+        # the sum NaN for good; shifting by 0 instead keeps d at 0 until a finite
+        # logit arrives.
         block_max = tl.max(x_block)
         m_new = tl.maximum(m, block_max)
-        d = d * tl.exp(m - m_new) + tl.sum(tl.exp(x_block - m_new))
+        shift = tl.where(m_new == float("-inf"), 0.0, m_new)
+        d = d * tl.exp(m - shift) + tl.sum(tl.exp(x_block - shift))
         m = m_new
 
         # tl.where avoids 0 * (-inf) = NaN at padding positions
@@ -98,48 +110,58 @@ def _soft_ce_forward_kernel(
 
 @triton.jit
 def _soft_ce_backward_kernel(
-    X_ptr,
-    X_stride,
-    P_ptr,
-    P_stride,
-    LSE_ptr,
-    Sump_ptr,
-    Mask_ptr,
-    InvCount_ptr,
-    n_cols,
+    X_ptr: tl.tensor,
+    X_stride: tl.tensor,
+    P_ptr: tl.tensor,
+    P_stride: tl.tensor,
+    Grad_ptr: tl.tensor,
+    Grad_stride: tl.tensor,
+    LSE_ptr: tl.tensor,
+    Sump_ptr: tl.tensor,
+    Mask_ptr: tl.tensor,
+    InvCount_ptr: tl.tensor,
+    GradOutput_ptr: tl.tensor,
+    n_cols: tl.tensor,
     BLOCK_SIZE: tl.constexpr,
-):
-    """grad = (sum_p * softmax(x) - p) / valid_count, single-pass using saved lse / sum_p.
+) -> None:
+    """grad = grad_output * (sum_p * softmax(x) - p) / valid_count, single-pass using saved lse / sum_p.
+
+    One program handles one row. ``X_ptr`` (logits) and ``P_ptr`` (target
+    probabilities) address read-only ``[rows, vocab]`` buffers with unit vocab
+    stride and row strides ``X_stride`` / ``P_stride``. The gradient goes to the
+    separate ``[rows, vocab]`` buffer at ``Grad_ptr`` (unit vocab stride, row
+    stride ``Grad_stride``) in that buffer's dtype; masked rows get zeros.
+    ``LSE_ptr``, ``Sump_ptr`` and ``Mask_ptr`` address contiguous ``[rows]``
+    float buffers from the forward. ``InvCount_ptr`` and ``GradOutput_ptr``
+    address scalars, read on device so the backward needs no host sync.
 
     ``sum_p`` (the per-row target mass, == 1 for a normalized distribution) is the
     derivative of the forward's ``lse * sum(p)`` term and keeps the gradient exact
     for arbitrary targets.
     """
     row_id = tl.program_id(0).to(tl.int64)
+    Grad_row_ptr = Grad_ptr + row_id * Grad_stride
 
     if tl.load(Mask_ptr + row_id) == 0.0:
-        X_row_ptr = X_ptr + row_id * X_stride
-        for i in range(0, n_cols, BLOCK_SIZE):
+        for i in tl.range(0, n_cols, BLOCK_SIZE):
             offsets = i + tl.arange(0, BLOCK_SIZE)
-            tl.store(X_row_ptr + offsets, 0.0, mask=offsets < n_cols)
+            tl.store(Grad_row_ptr + offsets, 0.0, mask=offsets < n_cols)
         return
 
     X_row_ptr = X_ptr + row_id * X_stride
     P_row_ptr = P_ptr + row_id * P_stride
     lse = tl.load(LSE_ptr + row_id).to(tl.float32)
     sum_p = tl.load(Sump_ptr + row_id).to(tl.float32)
-    inv_count = tl.load(InvCount_ptr).to(tl.float32)
+    scale = tl.load(GradOutput_ptr).to(tl.float32) * tl.load(InvCount_ptr).to(tl.float32)
 
-    for i in range(0, n_cols, BLOCK_SIZE):
+    for i in tl.range(0, n_cols, BLOCK_SIZE):
         offsets = i + tl.arange(0, BLOCK_SIZE)
         valid = offsets < n_cols
-        x_block = tl.load(X_row_ptr + offsets, mask=valid, other=float("-inf"))
-        out_dtype = x_block.dtype
-        x_block = x_block.to(tl.float32)
+        x_block = tl.load(X_row_ptr + offsets, mask=valid, other=float("-inf")).to(tl.float32)
         p_block = tl.load(P_row_ptr + offsets, mask=valid, other=0.0).to(tl.float32)
 
-        grad_block = (sum_p * tl.exp(x_block - lse) - p_block) * inv_count
-        tl.store(X_row_ptr + offsets, grad_block.to(out_dtype), mask=valid)
+        grad_block = (sum_p * tl.exp(x_block - lse) - p_block) * scale
+        tl.store(Grad_row_ptr + offsets, grad_block.to(Grad_ptr.dtype.element_ty), mask=valid)
 
 
 def _select_num_warps(V: int) -> int:
@@ -157,22 +179,69 @@ def _launch_config(V: int) -> tuple[int, int]:
     return min(MAX_FUSED_SIZE, triton.next_power_of_2(V)), _select_num_warps(V)
 
 
+class _SoftCrossEntropyContext(Protocol):
+    """The autograd context state that ``SoftCrossEntropyFunction`` keeps between its passes."""
+
+    shape: tuple[int, int, int]
+    inplace: bool
+
+    @property
+    def saved_tensors(self) -> tuple[torch.Tensor, ...]: ...
+
+    def save_for_backward(self, *tensors: torch.Tensor) -> None: ...
+
+
 class SoftCrossEntropyFunction(torch.autograd.Function):
-    """Autograd wrapper around the fused Triton soft cross-entropy kernels."""
+    """Autograd wrapper around the fused Triton soft cross-entropy kernels.
+
+    The forward saves ``logits`` and ``target_probs`` (aliases when their layout
+    allows, so the caller's tensors are not copied) and writes to neither. The
+    backward returns a newly allocated gradient, or with ``inplace`` writes it
+    over the saved logits and bumps their autograd version.
+    """
 
     @staticmethod
-    def forward(ctx, logits, target_probs, valid_mask, valid_count):
+    def forward(
+        ctx: _SoftCrossEntropyContext,
+        logits: torch.Tensor,
+        target_probs: torch.Tensor,
+        valid_mask: torch.Tensor,
+        valid_count: torch.Tensor,
+        inplace: bool,
+    ) -> torch.Tensor:
+        """Compute the masked mean soft cross-entropy.
+
+        Args:
+            ctx: Autograd context; saves the inputs, per-row ``lse`` and
+                ``sum(p)``, and ``1 / valid_count`` for the backward.
+            logits: Tensor of shape [batch, sequence, vocab], any strides. Read
+                only here; with ``inplace`` the backward overwrites it.
+            target_probs: Tensor of shape [batch, sequence, vocab], any strides.
+                Read only.
+            valid_mask: Float tensor of shape [batch, sequence], any strides,
+                with 1 for supervised positions and 0 elsewhere.
+            valid_count: Float32 scalar tensor, the number of supervised
+                positions clamped to at least 1.
+            inplace: Whether the backward writes the gradient over the saved
+                logits instead of a new tensor.
+
+        Returns:
+            Float32 scalar tensor: the per-position soft cross-entropy summed over
+            supervised positions and divided by ``valid_count``.
+        """
         B, S, V = logits.shape
         n_rows = B * S
 
-        logits_2d = logits.view(n_rows, V)
+        # reshape copies only when (batch, sequence) cannot be flattened as a
+        # view; the kernels also need unit vocab stride, and the mask unit stride.
+        logits_2d = logits.reshape(n_rows, V)
         if logits_2d.stride(-1) != 1:
             logits_2d = logits_2d.contiguous()
-        target_probs_2d = target_probs.view(n_rows, V)
+        target_probs_2d = target_probs.reshape(n_rows, V)
         if target_probs_2d.stride(-1) != 1:
             target_probs_2d = target_probs_2d.contiguous()
 
-        mask_1d = valid_mask.view(n_rows)
+        mask_1d = valid_mask.reshape(n_rows).contiguous()
         loss_1d = torch.empty(n_rows, dtype=torch.float32, device=logits.device)
         lse_1d = torch.empty(n_rows, dtype=torch.float32, device=logits.device)
         sump_1d = torch.empty(n_rows, dtype=torch.float32, device=logits.device)
@@ -198,13 +267,36 @@ class SoftCrossEntropyFunction(torch.autograd.Function):
 
         ctx.save_for_backward(logits_2d.detach(), target_probs_2d, mask_1d, lse_1d, sump_1d, inv_valid_count)
         ctx.shape = (B, S, V)
+        ctx.inplace = inplace
         return scalar_loss
 
     @staticmethod
-    def backward(ctx, grad_output):
+    def backward(
+        ctx: _SoftCrossEntropyContext, grad_output: torch.Tensor
+    ) -> tuple[torch.Tensor, None, None, None, None]:
+        """Compute the gradient with respect to ``logits``.
+
+        Args:
+            ctx: Autograd context holding the tensors saved by ``forward``.
+            grad_output: Float32 scalar tensor, the upstream gradient of the loss.
+
+        Returns:
+            Tuple of the ``logits`` gradient, a tensor of shape [batch, sequence,
+            vocab] in the logits dtype, and ``None`` for ``target_probs``,
+            ``valid_mask``, ``valid_count`` and ``inplace``. The gradient is a new
+            contiguous tensor, or with ``inplace`` the saved logits buffer.
+        """
         logits_2d, target_probs_2d, mask_1d, lse_1d, sump_1d, inv_valid_count = ctx.saved_tensors
         B, S, V = ctx.shape
         n_rows = B * S
+
+        # The saved logits can alias the caller's tensor, which another branch of
+        # the graph or a retained-graph backward may still read, so by default the
+        # gradient gets its own buffer instead of overwriting them.
+        if ctx.inplace:
+            grad_logits = logits_2d
+        else:
+            grad_logits = torch.empty((n_rows, V), dtype=logits_2d.dtype, device=logits_2d.device)
 
         BLOCK_SIZE, num_warps = _launch_config(V)
 
@@ -213,38 +305,73 @@ class SoftCrossEntropyFunction(torch.autograd.Function):
             logits_2d.stride(0),
             target_probs_2d,
             target_probs_2d.stride(0),
+            grad_logits,
+            grad_logits.stride(0),
             lse_1d,
             sump_1d,
             mask_1d,
             inv_valid_count,
-            V,
-            BLOCK_SIZE=BLOCK_SIZE,
-            num_warps=num_warps,
-        )
-
-        # Scale the in-place gradient by the incoming grad_output. Launched
-        # unconditionally: the elementwise multiply is cheap and reading
-        # grad_output on-device avoids a per-step ``.item()`` host sync.
-        element_mul_kernel[(n_rows,)](
-            logits_2d,
-            logits_2d.stride(0),
             grad_output,
             V,
             BLOCK_SIZE=BLOCK_SIZE,
             num_warps=num_warps,
         )
+        if ctx.inplace:
+            # The kernel wrote through a raw pointer; bump the version so any
+            # later autograd use of the overwritten logits raises instead of
+            # silently reading the gradient.
+            torch.autograd.graph.increment_version(logits_2d)
 
-        return logits_2d.view(B, S, V), None, None, None
+        return grad_logits.view(B, S, V), None, None, None, None
 
 
 def fused_soft_cross_entropy(
     logits: torch.Tensor,
     target_probs: torch.Tensor,
     position_mask: torch.Tensor,
+    *,
+    inplace: bool = False,
 ) -> torch.Tensor:
-    """Fused Triton soft cross-entropy, drop-in replacement for the PyTorch path."""
+    """Fused Triton soft cross-entropy, drop-in replacement for the PyTorch path.
+
+    Computes the same loss as ``masked_soft_cross_entropy``'s PyTorch path
+    without materializing the log-probabilities. By default the inputs are only
+    read and the backward returns a new gradient tensor.
+
+    Args:
+        logits: Tensor of shape [batch, sequence, vocab], any strides.
+        target_probs: Tensor of shape [batch, sequence, vocab], any strides; the
+            target distribution per position. Rows need not sum to 1. Receives
+            no gradient.
+        position_mask: Tensor of shape [batch, sequence, 1], any strides; bool
+            or 0/1 values, true or 1 where the position is supervised.
+        inplace: If True, the backward writes the gradient over ``logits``
+            instead of allocating a logits-sized buffer, and bumps their
+            autograd version: a later autograd use of the overwritten values
+            raises instead of reading the gradient, including a second
+            backward through a retained graph. When the layout of ``logits``
+            needs a copy for the kernel, the copy is overwritten instead.
+            Pass True only if nothing reads ``logits`` after the backward.
+
+    Returns:
+        Float32 scalar tensor: the soft cross-entropy summed over supervised
+        positions and divided by their count (at least 1).
+
+    Raises:
+        ImportError: If Triton is not installed.
+        ValueError: If the input shapes do not follow the layouts above.
+    """
     if not HAVE_TRITON:
         raise ImportError(MISSING_TRITON_MSG)
+    if logits.dim() != 3:
+        raise ValueError(f"logits must have shape [batch, sequence, vocab], got {tuple(logits.shape)}")
+    if target_probs.shape != logits.shape:
+        raise ValueError(
+            f"target_probs must have the logits shape {tuple(logits.shape)}, got {tuple(target_probs.shape)}"
+        )
+    mask_shape = (*logits.shape[:-1], 1)
+    if position_mask.shape != mask_shape:
+        raise ValueError(f"position_mask must have shape {mask_shape}, got {tuple(position_mask.shape)}")
     valid_mask = position_mask.squeeze(-1).float()
     valid_count = valid_mask.sum().clamp_min(1.0)
-    return SoftCrossEntropyFunction.apply(logits, target_probs, valid_mask, valid_count)
+    return SoftCrossEntropyFunction.apply(logits, target_probs, valid_mask, valid_count, inplace)

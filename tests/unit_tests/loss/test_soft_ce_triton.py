@@ -18,7 +18,9 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from nemo_automodel.components.loss.soft_ce import masked_soft_cross_entropy
 from nemo_automodel.components.loss.triton.soft_cross_entropy import HAVE_TRITON, fused_soft_cross_entropy
+from nemo_automodel.components.loss.triton.te_cross_entropy import MAX_FUSED_SIZE
 
 pytestmark = [
     pytest.mark.skipif(not HAVE_TRITON, reason="Triton not installed"),
@@ -35,6 +37,8 @@ _PARITY_SHAPES = [
     (1, 8192, 32000),
     (1, 16384, 32000),
     (1, 32768, 32000),
+    # vocab > MAX_FUSED_SIZE: the kernels walk each row in several vocab blocks.
+    (2, 128, 151936),
 ]
 
 
@@ -156,3 +160,184 @@ def test_unnormalized_target_forward_and_backward():
 
     torch.testing.assert_close(tri_loss, ref_loss, rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(logits_tri.grad, logits_ref.grad, rtol=1e-3, atol=1e-3)
+
+
+def _sequence_major(tensor):
+    """Return ``tensor`` with its values unchanged but stored sequence-major.
+
+    Args:
+        tensor: Tensor of shape [batch, sequence, vocab].
+
+    Returns:
+        Tensor of shape [batch, sequence, vocab] viewing a contiguous
+        [sequence, batch, vocab] buffer. With batch > 1 its batch and sequence
+        axes cannot be flattened into one without a copy.
+    """
+    return tensor.transpose(0, 1).contiguous().transpose(0, 1)
+
+
+def test_backward_leaves_logits_intact():
+    """By default the backward returns a new gradient tensor and leaves ``logits`` unchanged.
+
+    Regression for #5181: the backward used to overwrite ``logits`` with its
+    gradient without bumping the version counter. A graph branch that had saved
+    ``logits`` and a second backward through a retained graph then silently
+    computed from the gradient values.
+    """
+    logits, target_probs, mask = _make_inputs(2, 64, 1024, dtype=torch.float32)
+    original = logits.clone()
+    ref_logits = logits.clone().requires_grad_(True)
+    _pytorch_reference(ref_logits, target_probs, mask).backward()
+    logits.requires_grad_(True)
+
+    loss = fused_soft_cross_entropy(logits, target_probs, mask)
+    square_sum = (logits * logits).sum()  # saves logits for its own backward
+    loss.backward(retain_graph=True)
+
+    assert torch.equal(logits.detach(), original)
+    torch.testing.assert_close(logits.grad, ref_logits.grad, rtol=1e-4, atol=1e-9)
+
+    loss.backward()
+    torch.testing.assert_close(logits.grad, 2 * ref_logits.grad, rtol=1e-4, atol=1e-9)
+
+    logits.grad = None
+    square_sum.backward()
+    torch.testing.assert_close(logits.grad, 2 * original)
+
+
+def test_inplace_backward_overwrites_logits_and_bumps_version():
+    """With ``inplace=True`` the gradient replaces ``logits`` and autograd sees the write.
+
+    The version bump turns a later autograd read of the overwritten logits, by
+    another graph branch or by a second backward through a retained graph, into
+    an error instead of a silently wrong gradient.
+    """
+    logits, target_probs, mask = _make_inputs(2, 64, 1024, dtype=torch.float32)
+    ref_logits = logits.clone().requires_grad_(True)
+    _pytorch_reference(ref_logits, target_probs, mask).backward()
+    logits.requires_grad_(True)
+    version = logits._version
+
+    loss = fused_soft_cross_entropy(logits, target_probs, mask, inplace=True)
+    square_sum = (logits * logits).sum()  # saves logits for its own backward
+    loss.backward(retain_graph=True)
+
+    torch.testing.assert_close(logits.grad, ref_logits.grad, rtol=1e-4, atol=1e-9)
+    assert torch.equal(logits.detach(), logits.grad)
+    assert logits._version > version
+    with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+        square_sum.backward()
+    with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+        loss.backward()
+
+
+@pytest.mark.parametrize("inplace", [False, True])
+def test_masked_soft_cross_entropy_forwards_inplace(inplace):
+    """``masked_soft_cross_entropy`` hands ``inplace`` to the fused kernel on CUDA."""
+    logits, target_probs, mask = _make_inputs(1, 16, 256, dtype=torch.float32)
+    original = logits.clone()
+    logits.requires_grad_(True)
+
+    masked_soft_cross_entropy(logits, target_probs, mask, inplace=inplace).backward()
+
+    assert torch.equal(logits.detach(), logits.grad if inplace else original)
+
+
+@pytest.mark.parametrize("inplace", [False, True])
+def test_backward_scales_by_upstream_gradient(inplace):
+    """A weighted loss, as when EAGLE weights each TTT step, scales the gradient like PyTorch."""
+    logits, target_probs, mask = _make_inputs(1, 128, 4096, dtype=torch.float32)
+    ref_logits = logits.clone().requires_grad_(True)
+    (0.37 * _pytorch_reference(ref_logits, target_probs, mask)).backward()
+    logits.requires_grad_(True)
+
+    (0.37 * fused_soft_cross_entropy(logits, target_probs, mask, inplace=inplace)).backward()
+
+    torch.testing.assert_close(logits.grad, ref_logits.grad, rtol=1e-4, atol=1e-9)
+
+
+@pytest.mark.parametrize("inplace", [False, True])
+@pytest.mark.parametrize(
+    "strided_input", ["logits_sequence_major", "logits_vocab_slice", "target_probs", "position_mask"]
+)
+def test_strided_inputs_match_pytorch(strided_input, inplace):
+    """Each input gives the PyTorch loss and gradient in a non-contiguous layout.
+
+    Regression for #5181: the kernels read ``position_mask`` at unit stride, so a
+    float32 mask sliced with stride 2 supervised the wrong rows. ``logits`` and
+    ``target_probs`` whose batch and sequence axes could not be flattened as a
+    view raised instead.
+    """
+    logits, target_probs, mask = _make_inputs(2, 64, 1024, dtype=torch.float32)
+    ref_logits = logits.clone().requires_grad_(True)
+    ref_loss = _pytorch_reference(ref_logits, target_probs, mask)
+    ref_loss.backward()
+
+    if strided_input == "logits_sequence_major":
+        logits = _sequence_major(logits)
+    elif strided_input == "logits_vocab_slice":
+        # The leading columns of a wider buffer, read without a copy (row stride vocab + 8).
+        wide = torch.cat([logits, torch.full((2, 64, 8), 7.0, device="cuda")], dim=-1)
+        logits = wide[..., :-8]
+    elif strided_input == "target_probs":
+        target_probs = _sequence_major(target_probs)
+    else:
+        # Column 0 of a [batch, sequence, 2] table: the same values at stride 2,
+        # next to their complements.
+        mask = torch.cat([mask, 1.0 - mask], dim=-1)[..., :1]
+    logits.requires_grad_(True)
+
+    loss = fused_soft_cross_entropy(logits, target_probs, mask, inplace=inplace)
+    loss.backward()
+
+    torch.testing.assert_close(loss, ref_loss, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(logits.grad, ref_logits.grad, rtol=1e-4, atol=1e-9)
+    if strided_input == "logits_vocab_slice":
+        # An in-place gradient stays inside each row's logits columns.
+        assert (wide[..., -8:] == 7.0).all()
+
+
+def test_all_neg_inf_leading_vocab_block_matches_pytorch():
+    """A row whose first vocab block is all -inf gets the finite PyTorch gradient.
+
+    Regression for #5181: when vocab exceeds MAX_FUSED_SIZE the forward walks a
+    row in blocks, and a first block of -inf logits made its online softmax
+    compute exp(-inf - -inf) = NaN, turning the row's loss and its whole
+    gradient into NaN.
+    """
+    vocab = MAX_FUSED_SIZE + 1  # two vocab blocks; the second holds only the last column
+    logits, target_probs, _ = _make_inputs(1, 2, vocab, dtype=torch.float32)
+    logits[0, 0, :MAX_FUSED_SIZE] = float("-inf")
+    mask = torch.ones(1, 2, 1, device="cuda")
+    ref_logits = logits.clone().requires_grad_(True)
+    ref_loss = _pytorch_reference(ref_logits, target_probs, mask)
+    ref_loss.backward()
+    logits.requires_grad_(True)
+
+    loss = fused_soft_cross_entropy(logits, target_probs, mask)
+    loss.backward()
+
+    # Target mass on -inf logits makes the cross-entropy +inf, in PyTorch as well.
+    assert torch.isposinf(ref_loss)
+    assert torch.isposinf(loss)
+    assert torch.isfinite(logits.grad).all()
+    torch.testing.assert_close(logits.grad, ref_logits.grad, rtol=1e-4, atol=1e-9)
+
+
+@pytest.mark.parametrize(
+    "logits_shape,target_shape,mask_shape,match",
+    [
+        ((8, 16), (8, 16), (8, 1), "logits must have shape"),
+        ((2, 4, 16), (4, 2, 16), (2, 4, 1), "target_probs must have"),
+        ((2, 4, 16), (2, 4, 16), (2, 4), "position_mask must have"),
+        ((2, 4, 16), (2, 4, 16), (4, 2, 1), "position_mask must have"),
+    ],
+)
+def test_rejects_mismatched_shapes(logits_shape, target_shape, mask_shape, match):
+    """Inputs whose shapes the kernels would silently misalign are rejected."""
+    logits = torch.zeros(logits_shape, device="cuda")
+    target_probs = torch.zeros(target_shape, device="cuda")
+    mask = torch.ones(mask_shape, device="cuda")
+
+    with pytest.raises(ValueError, match=match):
+        fused_soft_cross_entropy(logits, target_probs, mask)

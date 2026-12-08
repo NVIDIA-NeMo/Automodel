@@ -29,6 +29,8 @@ def masked_soft_cross_entropy(
     logits: torch.Tensor,
     target_probs: torch.Tensor,
     position_mask: torch.Tensor,
+    *,
+    inplace: bool = False,
 ) -> torch.Tensor:
     """Compute masked soft-target cross entropy.
 
@@ -49,12 +51,17 @@ def masked_soft_cross_entropy(
         logits: Draft logits of shape ``[batch, seq_len, draft_vocab_size]``.
         target_probs: Target distributions aligned to the draft vocabulary.
         position_mask: Boolean/0-1 mask of shape ``[batch, seq_len, 1]``.
+        inplace: Let the fused CUDA kernel's backward write the gradient over
+            ``logits`` instead of allocating a logits-sized buffer; see
+            ``fused_soft_cross_entropy``. Pass True only if nothing reads
+            ``logits`` after the backward. The PyTorch path never writes to
+            ``logits``.
 
     Returns:
         Scalar loss normalized by the number of valid positions.
     """
     if HAVE_TRITON and logits.is_cuda:
-        return fused_soft_cross_entropy(logits, target_probs, position_mask)
+        return fused_soft_cross_entropy(logits, target_probs, position_mask, inplace=inplace)
 
     log_probs = F.log_softmax(logits.float(), dim=-1)
     per_token_loss = -(target_probs * log_probs).sum(dim=-1)
