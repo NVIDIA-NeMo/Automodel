@@ -233,6 +233,11 @@ class WandbConfig:
         kwargs = {**self.extra, **named}
         if kwargs.get("name", "") == "" and model_name:
             kwargs["name"] = "_".join(model_name.split("/")[-2:])
+        # A previously installed mirror also wraps this init, even without a swanlab config.
+        swanlab = None
+        if _SWANLAB_MIRROR_INSTALLED is not None:
+            _, swanlab = safe_import("swanlab")
+        had_swanlab_run = swanlab is not None and swanlab.has_run()
         try:
             run = wandb.init(
                 **kwargs,
@@ -240,6 +245,8 @@ class WandbConfig:
                 settings=wandb.Settings(silent=True),
             )
         except wandb.errors.CommError as exc:
+            if swanlab is not None and not had_swanlab_run and swanlab.has_run():
+                swanlab.finish(state="crashed", error=str(exc))
             logger.warning(
                 "W&B could not start run %r in project %r (entity %r). Continuing without W&B. %s",
                 kwargs.get("name"),

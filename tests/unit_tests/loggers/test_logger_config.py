@@ -70,6 +70,7 @@ class TestWandbConfig:
 
         cfg = WandbConfig.from_kwargs(project="flux", mode="online", dir="/tmp/w")
         run = cfg.build(types.MappingProxyType({"lr": 0.1}))
+        assert isinstance(captured["config"], dict)
         assert captured["config"] == {"lr": 0.1}
         assert run.run is expected_run
         if url:

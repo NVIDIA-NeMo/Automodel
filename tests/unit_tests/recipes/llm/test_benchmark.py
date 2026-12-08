@@ -1064,18 +1064,11 @@ class TestBenchmarkingRecipeSummaryData:
             with patch("wandb.Table"):
                 mock_recipe._log_benchmark_summary(steps=30, warmup_steps=10, peak_tflops=989, rank=0)
 
-        # Verify scalar metrics were logged
-        calls = mock_recipe.wandb_run.log.call_args_list
-        assert [call.kwargs for call in calls] == [{"step": 30}, {"step": 30}]
-        # Find the call with scalar metrics
-        scalar_call = None
-        for call in calls:
-            if "summary/avg_iter_time_seconds" in call[0][0]:
-                scalar_call = call
-                break
-
-        assert scalar_call is not None
-        scalar_metrics = scalar_call[0][0]
+        mock_recipe.wandb_run.log.assert_called_once()
+        args, kwargs = mock_recipe.wandb_run.log.call_args
+        assert kwargs == {"step": None}
+        scalar_metrics = args[0]
+        assert "benchmark_summary" in scalar_metrics
         avg_iter_time = 100.0 / 20
         assert scalar_metrics["summary/avg_iter_time_seconds"] == pytest.approx(avg_iter_time)
         assert scalar_metrics["summary/avg_mfu_percent"] == pytest.approx(
@@ -1086,9 +1079,13 @@ class TestBenchmarkingRecipeSummaryData:
         assert scalar_metrics["summary/tflops_total"] == mock_recipe.tflops
         assert scalar_metrics["summary/tflops_per_gpu"] == mock_recipe.tflops / mock_recipe.dist_env.world_size
 
-    def test_wandb_finish_called(self, mock_recipe):
-        """Test that the W&B run is finished at the end."""
-        mock_recipe.wandb_run = MagicMock()
+    def test_trackio_finishes_after_wandb_disconnects(self, mock_recipe):
+        from nemo_automodel.components.loggers.wandb_utils import WandbLogger
+
+        run = MagicMock()
+        run.finish.side_effect = ConnectionResetError("service disconnected")
+        mock_recipe.wandb_run = WandbLogger(run)
+        mock_recipe.trackio_logger = MagicMock()
 
         # Mock timers
         mock_timer = MagicMock()
@@ -1103,7 +1100,8 @@ class TestBenchmarkingRecipeSummaryData:
             with patch("wandb.Table"):
                 mock_recipe._log_benchmark_summary(steps=30, warmup_steps=10, peak_tflops=989, rank=0)
 
-        mock_recipe.wandb_run.finish.assert_called_once()
+        run.finish.assert_called_once_with()
+        mock_recipe.trackio_logger.finish.assert_called_once_with()
 
 
 @pytest.mark.usefixtures("patch_torch_distributed_for_benchmark")

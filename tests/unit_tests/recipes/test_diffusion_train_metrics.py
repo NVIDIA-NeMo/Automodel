@@ -1432,6 +1432,7 @@ def test_run_train_validation_loop_validates_only_with_a_val_dataloader(monkeypa
 
     recipe.run_train_validation_loop()
 
+    recipe.wandb_run.finish.assert_called_once_with()
     if with_val_dataloader:
         recipe._run_validation_epoch.assert_called_once_with(1)
         assert call({"val_loss": 1.25}, step=1) in recipe.wandb_run.log.call_args_list

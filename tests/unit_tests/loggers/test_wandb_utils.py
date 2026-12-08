@@ -151,7 +151,9 @@ def test_wandb_logger_keeps_training_when_the_service_is_gone(caplog, lost):
     with pytest.raises(ValueError, match="invalid metric"):
         wandb_logger.log({}, step=9)
 
+    run.finish.side_effect = lost
     wandb_logger.finish()
+    assert "W&B could not finish the run" in caplog.text
     run.finish.assert_called_once_with()
 
 

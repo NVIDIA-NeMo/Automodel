@@ -647,11 +647,10 @@ class BenchmarkingRecipeForNextTokenPrediction(TrainFinetuneRecipeForNextTokenPr
                         ["Sequence Length", self._bench_seq_len],
                     ],
                 )
-                self.wandb_run.log({"benchmark_summary": summary_table}, step=steps)
-
-                # Also log as scalar metrics for easy filtering
+                # Append one summary row even when a reused run is ahead of the benchmark.
                 self.wandb_run.log(
                     {
+                        "benchmark_summary": summary_table,
                         "summary/avg_iter_time_seconds": avg_iter_time,
                         "summary/avg_mfu_percent": mfu,
                         "summary/flops_scope": self._bench_flops_scope,
@@ -659,7 +658,7 @@ class BenchmarkingRecipeForNextTokenPrediction(TrainFinetuneRecipeForNextTokenPr
                         "summary/tflops_total": self.tflops,
                         "summary/tflops_per_gpu": self.tflops / self.dist_env.world_size,
                     },
-                    step=steps,
+                    step=None,
                 )
 
             if self.trackio_logger is not None:

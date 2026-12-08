@@ -20,6 +20,7 @@ import subprocess
 import sys
 import types
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -36,6 +37,7 @@ def fake_swanlab(monkeypatch):
     """Install a fake ``swanlab`` module and reset the once-per-process guard."""
     calls = []
     module = types.ModuleType("swanlab")
+    module.has_run = lambda: False
     module.sync_wandb = lambda **kw: calls.append(kw)
     module.log = lambda data, step=None: calls.append(("log", data, step))
     module.Text = lambda value: ("text", value)
@@ -111,6 +113,27 @@ def test_wandb_config_build_mirrors_before_init(fake_swanlab, fake_wandb):
     assert "swanlab" not in fake_wandb
     assert fake_wandb["project"] == "p"
     assert fake_wandb["config"] == {"lr": 0.1}
+
+
+@pytest.mark.parametrize("existing_run", [False, True])
+def test_failed_init_finishes_only_the_new_swanlab_run(fake_swanlab, fake_wandb, monkeypatch, existing_run):
+    class CommError(Exception):
+        pass
+
+    swanlab = sys.modules["swanlab"]
+    wandb = sys.modules["wandb"]
+    SwanLabConfig().mirror_wandb()
+    # The mirror remains installed when a later recipe omits its swanlab block.
+    monkeypatch.setattr(swanlab, "has_run", Mock(side_effect=[existing_run, True]))
+    swanlab.finish = Mock()
+    wandb.errors = types.SimpleNamespace(CommError=CommError)
+    wandb.init = Mock(side_effect=CommError("write denied"))
+
+    assert WandbConfig().build({}) is None
+    if existing_run:
+        swanlab.finish.assert_not_called()
+    else:
+        swanlab.finish.assert_called_once_with(state="crashed", error="write denied")
 
 
 def test_wandb_config_build_without_swanlab_does_not_mirror(fake_swanlab, fake_wandb):

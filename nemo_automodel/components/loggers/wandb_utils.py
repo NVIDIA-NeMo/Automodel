@@ -74,8 +74,8 @@ class WandbLogger:
     def __init__(self, run: Run) -> None:
         self.run = run
 
-    def log(self, data: dict[str, Any], step: int) -> None:
-        """Log ``data`` at ``step``."""
+    def log(self, data: dict[str, Any], step: int | None) -> None:
+        """Log at the supplied step, or at the current W&B history step when it is None."""
         try:
             self.run.log(data, step=step)
         except ConnectionError as exc:
@@ -83,7 +83,10 @@ class WandbLogger:
 
     def finish(self) -> None:
         """Finish the run and flush pending data."""
-        self.run.finish()
+        try:
+            self.run.finish()
+        except ConnectionError as exc:
+            logger.warning("W&B could not finish the run. %s", exc)
 
 
 def suppress_wandb_log_messages() -> None:
