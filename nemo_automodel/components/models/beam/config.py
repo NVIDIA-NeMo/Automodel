@@ -24,8 +24,7 @@ through ``AutoConfig``. Registering this class in ``_CUSTOM_CONFIG_REGISTRATIONS
 release load them, with the fields and defaults of the upstream class.
 """
 
-from __future__ import annotations
-
+# No `from __future__ import annotations` here: `@strict` validates field types only from evaluated annotations.
 from huggingface_hub.dataclasses import strict
 from transformers.configuration_utils import PreTrainedConfig
 from transformers.modeling_rope_utils import RopeParameters

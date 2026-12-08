@@ -17,7 +17,7 @@
 import json
 
 import pytest
-from huggingface_hub.errors import StrictDataclassClassValidationError
+from huggingface_hub.errors import StrictDataclassClassValidationError, StrictDataclassFieldValidationError
 from transformers import AutoConfig
 
 from nemo_automodel._transformers.model_init import get_hf_config
@@ -108,3 +108,29 @@ def test_rejects_query_heads_not_divisible_by_key_value_heads():
         StrictDataclassClassValidationError, match="num_attention_heads must be divisible by num_key_value_heads"
     ):
         BeamConfig(num_attention_heads=6, num_key_value_heads=4)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("hidden_size", "5120"),
+        ("num_hidden_layers", 4.0),
+        ("sliding_window", "x"),
+        ("eos_token_id", "a"),
+        ("routed_scaling_factor", "2.5"),
+        ("rope_parameters", [1, 2]),
+        ("layer_types", "sliding_attention"),
+    ],
+)
+def test_checkpoint_config_with_mistyped_field_is_rejected(tmp_path, field, value):
+    (tmp_path / "config.json").write_text(json.dumps(_checkpoint_config() | {field: value}))
+
+    with pytest.raises(StrictDataclassFieldValidationError, match=field):
+        get_hf_config(str(tmp_path), "sdpa")
+
+
+def test_assigning_mistyped_field_is_rejected():
+    config = BeamConfig()
+
+    with pytest.raises(StrictDataclassFieldValidationError, match="hidden_size"):
+        config.hidden_size = "64"
