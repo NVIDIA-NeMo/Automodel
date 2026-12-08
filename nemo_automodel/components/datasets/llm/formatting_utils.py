@@ -20,11 +20,6 @@ from typing import TYPE_CHECKING, Any, Dict, List, Union
 
 import torch
 
-from nemo_automodel._transformers.tokenization.tool_call_arguments import (
-    template_json_encodes_string_arguments,
-    tool_call_arguments_as_dicts,
-)
-
 logger = logging.getLogger(__name__)
 
 
@@ -1029,10 +1024,15 @@ def format_chat_template(
 
     # Datasets store tool-call arguments as JSON strings. A template that applies ``tojson`` to them would
     # train on an escaped string instead of the arguments object the model emits, so hand it dicts.
-    if _has_string_tool_call_arguments(formatted_text) and template_json_encodes_string_arguments(
-        tokenizer, chat_template_str
-    ):
-        formatted_text = tool_call_arguments_as_dicts(formatted_text)
+    if _has_string_tool_call_arguments(formatted_text):
+        # Imported here: the module imports ``transformers``, which this module must not load at import time.
+        from nemo_automodel._transformers.tokenization.tool_call_arguments import (
+            template_json_encodes_string_arguments,
+            tool_call_arguments_as_dicts,
+        )
+
+        if template_json_encodes_string_arguments(tokenizer, chat_template_str):
+            formatted_text = tool_call_arguments_as_dicts(formatted_text)
 
     template_has_generation_kwd = GENERATION_REGEX.search(chat_template_str) is not None
     template_mentions_reasoning_content = "reasoning_content" in chat_template_str
