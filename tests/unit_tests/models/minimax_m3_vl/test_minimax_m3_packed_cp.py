@@ -16,15 +16,39 @@
 """Packed MiniMax M3 VLM stage forward and backward on a real CPU CP group."""
 
 import copy
+from unittest.mock import patch
 
+import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+import torch.nn.functional as F
 from torch.distributed.device_mesh import init_device_mesh
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from nemo_automodel.components.distributed.context_parallel import ContextParallelSharder
 from nemo_automodel.components.models.common.packing import configure_packing_for_models
+
+
+def _check_attention_error_restores_ring(model, batch, native_sdpa):
+    ring_sdpa = F.scaled_dot_product_attention
+    assert ring_sdpa is not native_sdpa
+
+    def fail_on_local_attention(q, k, v, *, attn_mask, **kwargs):
+        assert F.scaled_dot_product_attention is native_sdpa
+        assert q.size(-2) == 8
+        assert k.size(-2) == v.size(-2) == 16
+        assert attn_mask.shape == (1, 1, 8, 16)
+        raise RuntimeError("injected local attention error")
+
+    attention = model.model.layers["0"].self_attn
+    with (
+        patch.object(attention, "attn_func", fail_on_local_attention),
+        pytest.raises(RuntimeError, match="injected local attention error"),
+    ):
+        model(**batch)
+    # Re-enabling the ring creates a fresh wrapper around SDPA.
+    assert F.scaled_dot_product_attention.__code__ is ring_sdpa.__code__
 
 
 def _check_packed_stage(rank, init_file, model):
@@ -47,8 +71,12 @@ def _check_packed_stage(rank, init_file, model):
         second = reference(tokens[:, 6:14], position_ids=positions[:, 6:14])
         first = reference(tokens[:, :6], position_ids=positions[:, :6])
         expected = torch.cat((first, second), dim=1)
-        expected.square().sum().backward()
+        # The squared norm of an RMS-normalized output is nearly constant. A
+        # different gradient per token and channel exercises the gathered K and V.
+        upstream = torch.randn(expected.shape, generator=torch.Generator().manual_seed(576), dtype=expected.dtype)
+        expected.backward(upstream)
         expected_local = expected[:, slots.clamp(max=13)].detach()
+        native_sdpa = F.scaled_dot_product_attention
 
         for perturb in (False, True):
             ids = tokens.clone()
@@ -65,18 +93,23 @@ def _check_packed_stage(rank, init_file, model):
             train_ctx, batch = sharder.shard(batch)
             batch.pop("labels")
             with train_ctx(), sdpa_kernel(SDPBackend.MATH):
+                if not perturb:
+                    _check_attention_error_restores_ring(model, batch, native_sdpa)
                 local = model(**batch)
+                assert local.shape == (1, len(slots), expected.size(-1))
                 real = slots < 14
                 match = (slots >= 6) & real if perturb else real
                 torch.testing.assert_close(local[:, match], expected_local[:, match])
                 if not perturb:
-                    local[:, real].square().sum().backward()
+                    local[:, real].backward(upstream[:, slots[real]])
             if not perturb:
                 for name in ("q_proj", "k_proj", "v_proj"):
                     actual = getattr(model.model.layers["0"].self_attn, name).weight.grad
                     dist.all_reduce(actual)
                     wanted = getattr(reference.model.layers["0"].self_attn, name).weight.grad
-                    torch.testing.assert_close(actual, wanted)
+                    # A completely dropped gradient must exceed assert_close's FP32 absolute tolerance.
+                    assert wanted.abs().max() > 1e-5, name
+                    torch.testing.assert_close(actual, wanted, msg=lambda message: f"{name} weight gradient\n{message}")
     finally:
         dist.destroy_process_group()
 

@@ -707,11 +707,9 @@ class MiniMaxM3SparseForConditionalGeneration(HFCheckpointingMixin, nn.Module, M
         # this embed+splice runs in-forward under an active CP ring context it must
         # suspend the ring dispatcher, or torch's load-balanced ring SDPA rejects
         # the non-causal attention. No-op when CP is inactive.
-        from nemo_automodel.components.distributed.context_parallel.utils import (
-            cp_dispatcher_suspended,  # noqa: PLC0415
-        )
+        from nemo_automodel.components.models.minimax_m3_vl.cp_sparse_attn import local_sdpa_context
 
-        with cp_dispatcher_suspended(self.cp_mesh):
+        with local_sdpa_context(self.cp_mesh):
             features = self.vision_tower(pixel_values, self._to_grid_list(grid_thw))
         mask = input_ids == token_index
         expected = int(mask.sum().item())

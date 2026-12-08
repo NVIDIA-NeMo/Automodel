@@ -32,6 +32,7 @@ on CPU without a process group.
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from typing import Any
 
 import torch
@@ -276,6 +277,20 @@ def cp_load_balanced_global_slots(
     return torch.cat([_slots_for(r) for r in range(cp_size)])
 
 
+def local_sdpa_context(cp_mesh: DeviceMesh | None) -> AbstractContextManager[None]:
+    """Suspend ring SDPA for MiniMax vision tokens or explicitly gathered text keys.
+
+    Args:
+        cp_mesh: The model's CP submesh, or None for unsharded execution.
+
+    Returns:
+        A context that restores the previous dispatcher on exit.
+    """
+    from nemo_automodel.components.distributed.context_parallel.utils import cp_dispatcher_suspended
+
+    return cp_dispatcher_suspended(cp_mesh)
+
+
 def gather_packed_dense_kv(
     k: torch.Tensor, v: torch.Tensor, document_ids: torch.Tensor, cp_mesh: DeviceMesh
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -330,7 +345,7 @@ class MiniMaxM3CPSparseAttention(MiniMaxM3Attention):
          gathered K/V (``enable_gqa=True``). FlexAttention has a real backward,
          so the gathered K/V gradients flow back to the local shards.
 
-    Dense layers (0-2) are untouched; they use the standard DTensor-SDPA CP path.
+    Dense layers use ring SDPA for unpacked inputs and gathered K/V for packed SDPA.
     """
 
     _cp_mesh: Any
