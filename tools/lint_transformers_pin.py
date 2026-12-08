@@ -70,6 +70,7 @@ ABSENT_BY_DESIGN = frozenset(
         "transformers.models.test_fsdp2",
     }
 )
+_REPO_ROOT = Path(__file__).resolve().parent.parent
 _PACKAGE = "transformers"
 _DOTTED_PATH = re.compile(rf"{_PACKAGE}(\.[A-Za-z_][A-Za-z0-9_]*)+")
 # Statements whose bodies run at module import time.
@@ -262,6 +263,12 @@ def lint_source(source: str | bytes, path: Path) -> list[str]:
     ]
 
 
+def _is_unchecked(path: Path) -> bool:
+    """Whether ``path``, however it was spelled on the command line, is one of ``UNCHECKED_FILES``."""
+    resolved = path.resolve()
+    return resolved.is_relative_to(_REPO_ROOT) and resolved.relative_to(_REPO_ROOT).as_posix() in UNCHECKED_FILES
+
+
 def main(argv: list[str] | None = None) -> int:
     """Lint Python paths; return 1 for violations and 2 for invalid input paths."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -282,7 +289,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     errors: list[str] = []
     for path in sorted(files):
-        if path.as_posix() in UNCHECKED_FILES:
+        if _is_unchecked(path):
             continue
         source = path.read_bytes()
         # Parsing dominates the run time, so a file that never mentions the package is not parsed.

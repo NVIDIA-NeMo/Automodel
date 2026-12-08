@@ -158,6 +158,13 @@ def test_unchecked_files_exist():
     assert all((_REPO_ROOT / file).is_file() for file in UNCHECKED_FILES)
 
 
+@pytest.mark.parametrize("unchecked", sorted(UNCHECKED_FILES))
+def test_unchecked_files_are_skipped_by_relative_and_absolute_path(unchecked, monkeypatch):
+    monkeypatch.chdir(_REPO_ROOT)
+    assert main([unchecked]) == 0
+    assert main([str(_REPO_ROOT / unchecked)]) == 0
+
+
 def test_repository_references_resolve_on_installed_release():
     """The CI lint step runs the same command; this keeps the check in local unit-test runs as well."""
     script = _REPO_ROOT / "tools" / "lint_transformers_pin.py"

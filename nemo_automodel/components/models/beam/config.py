@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Provenance: the field names, defaults, default layer schedules and RoPE handling follow the Beam configuration of
+# Provenance: the field names, defaults, parallel plans, default layer schedules and RoPE handling follow the Beam configuration of
 # Hugging Face Transformers, src/transformers/models/beam/configuration_beam.py at tag v5.22.2
 # (https://github.com/huggingface/transformers/blob/6d195c6262a0ac2ef44f7b9a308617562286ff45/src/transformers/models/beam/configuration_beam.py),
 # Apache License 2.0, Copyright 2026 Reflection AI and the HuggingFace Inc. team.
@@ -30,6 +30,9 @@ from huggingface_hub.dataclasses import strict
 from transformers.configuration_utils import PreTrainedConfig
 from transformers.modeling_rope_utils import RopeParameters
 
+# Extra `config.json` entries that Transformers forwards to `__post_init__`.
+_JsonValue = str | int | float | bool | list | dict | None
+
 
 @strict
 class BeamConfig(PreTrainedConfig):
@@ -41,6 +44,27 @@ class BeamConfig(PreTrainedConfig):
     """
 
     model_type = "beam"
+    keys_to_ignore_at_inference = ["past_key_values"]
+
+    # Read by the Hugging Face Beam model (``force_hf``); the native model takes its plans from the recipe.
+    base_model_tp_plan = {
+        "layers.*.mlp.experts.gate_up_proj": "packed_colwise",
+        "layers.*.mlp.experts.down_proj": "rowwise",
+        "layers.*.mlp.experts": "moe_tp_experts",
+        "layers.*.mlp.gate_proj": "colwise",
+        "layers.*.mlp.up_proj": "colwise",
+        "layers.*.mlp.down_proj": "rowwise",
+    }
+    base_model_ep_plan = {
+        "layers.*.mlp.experts.gate_up_proj": "grouped_gemm",
+        "layers.*.mlp.experts.down_proj": "grouped_gemm",
+        "layers.*.mlp.experts": "ep_dispatch_experts",
+    }
+    base_model_pp_plan = {
+        "embed_tokens": (["input_ids"], ["inputs_embeds"]),
+        "layers": (["hidden_states", "attention_mask"], ["hidden_states"]),
+        "norm": (["hidden_states"], ["hidden_states"]),
+    }
 
     vocab_size: int = 151936
     hidden_size: int = 5120
@@ -74,7 +98,7 @@ class BeamConfig(PreTrainedConfig):
     routed_scaling_factor: int | float = 2.5
     final_logit_softcapping: int | float | None = 30.0
 
-    def __post_init__(self, **kwargs: object) -> None:
+    def __post_init__(self, **kwargs: _JsonValue) -> None:
         """Fill the default layer schedules and RoPE table, then run the base initialization."""
         if self.layer_types is None:
             self.layer_types = [
@@ -93,7 +117,7 @@ class BeamConfig(PreTrainedConfig):
             }
         super().__post_init__(**kwargs)
 
-    def convert_rope_params_to_dict(self, **kwargs: object) -> dict[str, object]:
+    def convert_rope_params_to_dict(self, **kwargs: _JsonValue) -> dict[str, _JsonValue]:
         """Keep ``rope_parameters`` keyed by attention type.
 
         The base implementation standardizes one flat RoPE mapping and would add top-level RoPE keys next to the
