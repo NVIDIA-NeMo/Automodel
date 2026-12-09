@@ -82,7 +82,9 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
-class _StepThroughput:
+class StepThroughput:
+    """Throughput metrics measured over a shared step interval."""
+
     tps: float
     step_time: float
     mfu: float | None = None
@@ -960,7 +962,7 @@ class BaseRecipe:
 
     def _step_throughput(
         self, batches: Sequence[Mapping[str, torch.Tensor]], num_tokens_in_batch: float
-    ) -> _StepThroughput:
+    ) -> StepThroughput:
         """Advance the step timer and report token and model FLOP throughput.
 
         Args:
@@ -978,16 +980,16 @@ class BaseRecipe:
         tps = num_tokens_in_batch / time_delta
 
         if not batches:
-            return _StepThroughput(tps=tps, step_time=time_delta)
+            return StepThroughput(tps=tps, step_time=time_delta)
         mfu_calculator = self.mfu_calculator
         step_flops = 0.0
         for batch in batches:
             input_ids = batch.get("input_ids")
             if input_ids is None:
-                return _StepThroughput(tps=tps, step_time=time_delta)
+                return StepThroughput(tps=tps, step_time=time_delta)
             batch_flops = mfu_calculator.get_flops(input_ids)
             if batch_flops is None:
-                return _StepThroughput(tps=tps, step_time=time_delta)
+                return StepThroughput(tps=tps, step_time=time_delta)
             step_flops += float(batch_flops)
 
         # Sum over DP ranks only, like the token count. Every CP rank of a DP replica holds
@@ -999,7 +1001,7 @@ class BaseRecipe:
         step_tflops = step_flops / 1e12
         world_size = self.dist_env.world_size
         tflops_per_sec = step_tflops / time_delta
-        return _StepThroughput(
+        return StepThroughput(
             tps=tps,
             step_time=time_delta,
             mfu=calculate_mfu(step_tflops, world_size, time_delta, reference_mfu=mfu_calculator.reference_mfu),
