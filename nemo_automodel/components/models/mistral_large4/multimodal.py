@@ -232,6 +232,7 @@ class MistralLarge4ForConditionalGeneration(MistralLarge4ForCausalLM):
         input_ids: torch.Tensor | None = None,
         *pipeline_tensors: torch.Tensor,
         pixel_values: list[torch.Tensor] | torch.Tensor | None = None,
+        image_sizes: torch.Tensor | None = None,
         inputs_embeds: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
@@ -254,7 +255,10 @@ class MistralLarge4ForConditionalGeneration(MistralLarge4ForCausalLM):
             pipeline_tensors: Propagated state in ``_pipeline_boundary_metas``
                 layouts; non-first stages receive [batch, sequence, hidden]
                 residuals in input_ids and skip the image encoder.
-            pixel_values: Optional list of floating [channels, height, width] images in encounter order.
+            pixel_values: Optional list of floating [channels, height, width] images in encounter order,
+                or [images, channels, height, width] zero-padded at the bottom and right.
+            image_sizes: Optional integer [images, 2] processed (height, width) of each image.
+                Padded images are cropped to these sizes; PP stage zero reads its staged chunk.
             inputs_embeds: Optional floating [batch, sequence, hidden] or [tokens, hidden],
                 replacing the embedding lookup. IDs remain necessary for image alignment.
             position_ids: Optional nonnegative integers matching token axes;
@@ -312,12 +316,24 @@ class MistralLarge4ForConditionalGeneration(MistralLarge4ForCausalLM):
             if cursor >= len(chunks):
                 raise ValueError("Mistral Large 4 PP media cursor exceeds the prepared microbatches")
             pixel_values = chunks[cursor]
+            # PP media prep stages image_sizes in the image-grid slot when no other grid exists.
+            size_chunks = getattr(self, "_vlm_image_grid_hws_chunks", None)
+            image_sizes = None if size_chunks is None else size_chunks[cursor]
             self._vlm_chunk_idx = cursor + 1
         pixels = [] if pixel_values is None else pixel_values
         if isinstance(pixels, torch.Tensor) and pixels.ndim == 4:
             pixels = list(pixels.unbind(0))
         if not isinstance(pixels, list):
             raise ValueError("pixel_values must be a list of complete [channels, height, width] images")
+        if image_sizes is not None:
+            # Packing pads a pack's images to a common size; the grid comes from each image's shape.
+            sizes = image_sizes.tolist()
+            if len(sizes) != len(pixels) or any(
+                len(size) != 2 or not 0 < size[0] <= p.shape[-2] or not 0 < size[1] <= p.shape[-1]
+                for size, p in zip(sizes, pixels)
+            ):
+                raise ValueError("image_sizes must give one (height, width) within each padded image")
+            pixels = [p[..., :height, :width] for p, (height, width) in zip(pixels, sizes)]
         if input_ids is None and (inputs_embeds is None or pixels):
             raise ValueError("Provide input_ids for images, or inputs_embeds for text-only input")
         positions = None
