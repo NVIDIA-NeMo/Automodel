@@ -14,6 +14,8 @@
 
 """Tests for the Qwen3.8-Flash-Next FLOPs formula (GDN + compressed-block QSA + HyperConnections + Engram PLE + MoE)."""
 
+from types import SimpleNamespace
+
 import pytest
 
 from nemo_automodel.components.models.qwen3_8_flash_next.config import (
@@ -36,7 +38,8 @@ CHECKPOINT_OVERRIDES = dict(ple_layer_ids=[2])
 
 
 def _text_config(**overrides) -> Qwen3_8_FlashNextTextConfig:
-    return Qwen3_8_FlashNextTextConfig(**{**CHECKPOINT_OVERRIDES, **overrides})
+    # The decoder alone: the MTP head the released config declares is counted in its own test.
+    return Qwen3_8_FlashNextTextConfig(**{**CHECKPOINT_OVERRIDES, "mtp_num_hidden_layers": 0, **overrides})
 
 
 def _gemm_params_per_token(cfg) -> float:
@@ -131,6 +134,48 @@ def test_qsa_attention_and_indexer_follow_the_layer_pattern():
     )
     # Two layers switch from GDN to QSA; MoE / HyperConnection / PLE / LM-head terms are unchanged.
     assert delta == pytest.approx(2 * (attn_linear + attn_bmm + indexer - gdn), rel=1e-12)
+
+
+def test_mtp_head_adds_its_fusion_one_qsa_layer_its_mixer_and_a_second_lm_head():
+    """The declared MTP head is counted, and dropped for a model that does not build it."""
+    seq_len = 4096
+    decoder = _text_config()
+    with_head = _text_config(mtp_num_hidden_layers=1)
+    delta = flops_utils.qwen3_8_flash_next_flops(
+        with_head, gbs=1, seq_len=seq_len
+    ) - flops_utils.qwen3_8_flash_next_flops(decoder, gbs=1, seq_len=seq_len)
+
+    hs, hc, rank = decoder.hidden_size, decoder.hc_count, decoder.hc_lowrank
+    heads, kv_heads, head_dim = decoder.num_attention_heads, decoder.num_key_value_heads, decoder.head_dim
+    ratio, budget = decoder.indexer_compress_ratio, decoder.indexer_budget
+    fusion = hc * hs * hs + hs * hs  # fc_hidden on each stream, fc_embedding once
+    attention = hs * heads * head_dim * 2 + 2 * hs * kv_heads * head_dim + heads * head_dim * hs
+    experts = (
+        decoder.num_experts_per_tok * 3 * hs * decoder.moe_intermediate_size
+        + 3 * hs * decoder.shared_expert_intermediate_size
+    )
+    router = hs * decoder.num_experts + hs
+    layer_mixers = 2 * (2 * hc * hs * rank + hc * hs * hc)
+    read_mixer = 2 * hc * hs * rank
+    lm_head = hs * decoder.vocab_size
+    trainable = 6 * seq_len * (fusion + attention + experts + router + layer_mixers + read_mixer + lm_head)
+    routed_keys = sum(ratio * min(budget // ratio, j // ratio) + (j % ratio) for j in range(1, seq_len + 1))
+    attention_bmm = 6 * 2 * heads * head_dim * routed_keys
+    indexer = 2 * (
+        seq_len * hs * (decoder.indexer_n_heads + decoder.indexer_kv_heads) * decoder.indexer_head_dim
+        + decoder.indexer_n_heads * decoder.indexer_head_dim * sum(j // ratio for j in range(1, seq_len + 1))
+    )
+    assert delta == pytest.approx(trainable + attention_bmm + indexer, rel=1e-12)
+
+    # The released config declares the head; a model that does not build it has it removed from the count.
+    released = Qwen4MoeConfig(text_config=_text_config(mtp_num_hidden_layers=1))
+    for enabled, expected in ((False, decoder), (True, with_head)):
+        model = SimpleNamespace(mtp_config=SimpleNamespace(enabled=enabled))
+        counted = flops_utils.config_without_unbuilt_mtp(released, model)
+        assert flops_utils.qwen3_8_flash_next_flops(
+            counted, gbs=1, seq_len=seq_len
+        ) == flops_utils.qwen3_8_flash_next_flops(expected, gbs=1, seq_len=seq_len)
+    assert released.text_config.mtp_num_hidden_layers == 1
 
 
 def test_engram_ple_projection_is_counted_once_per_ple_layer():
