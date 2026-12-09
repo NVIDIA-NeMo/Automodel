@@ -51,6 +51,7 @@ from nemo_automodel.components.models.mistral_large4.context_parallel import (
 from nemo_automodel.components.models.mistral_large4.parallelization import MistralLarge4Parallelizer
 from nemo_automodel.components.models.mistral_large4.rope_utils import MistralLarge4RMSNorm, MistralLarge4Rotary, SSMax
 from nemo_automodel.components.models.mistral_large4.state_dict_adapter import MistralLarge4StateDictAdapter
+from nemo_automodel.components.models.mistral_large4.swiglu import rounded_swiglu
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.experts import GroupedExperts, GroupedExpertsDeepEP
 from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
@@ -288,8 +289,7 @@ def _mistral_swiglu(projections: torch.Tensor, weights: torch.Tensor) -> torch.T
         the released individual-expert MLP rather than a fused FP32 activation.
     """
     del weights
-    gate, up = projections.chunk(2, dim=-1)
-    return F.silu(gate) * up
+    return rounded_swiglu(projections)
 
 
 class MistralLarge4Block(nn.Module):
