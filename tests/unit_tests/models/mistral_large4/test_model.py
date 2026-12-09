@@ -281,6 +281,19 @@ def test_existing_loss_guard_and_padding_mask() -> None:
     torch.testing.assert_close(model(ids, padding_mask=padding).logits, expected, rtol=0, atol=0)
 
 
+def test_padding_rows_skip_routed_experts() -> None:
+    model = make_model()
+    token_masks = []
+    for block in model.model.layers:
+        if block.moe_config is not None:
+            block.mlp.experts.register_forward_pre_hook(lambda module, args: token_masks.append(args[1].clone()))
+    padding = torch.tensor([[True, False, False, False, True]])
+    model(torch.tensor([[0, 1, 3, 8, 0]]), padding_mask=padding)
+    assert len(token_masks) == model.config.num_hidden_layers - model.config.first_k_dense_replace
+    for token_mask in token_masks:
+        assert torch.equal(token_mask, ~padding.flatten())
+
+
 def test_indexer_lora_rejected_after_framework_initialization() -> None:
     from nemo_automodel.components._peft.lora import PeftConfig, apply_lora_to_linear_modules
     from nemo_automodel.components.checkpoint.checkpointing import Checkpointer

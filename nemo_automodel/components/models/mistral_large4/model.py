@@ -369,7 +369,11 @@ class MistralLarge4Block(nn.Module):
         """
         update, kv, selected = self.self_attn(self.input_layernorm(x), tables, layout, shared_kv, indices)
         x = x + update
-        return x + self.mlp(self.post_attention_layernorm(x)), kv, selected
+        hidden = self.post_attention_layernorm(x)
+        if self.moe_config is None:
+            return x + self.mlp(hidden), kv, selected
+        # Padding rows skip routed-expert dispatch: no valid token attends to them.
+        return x + self.mlp(hidden, ~layout.valid), kv, selected
 
 
 class MistralLarge4Model(nn.Module):
