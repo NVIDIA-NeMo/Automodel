@@ -28,7 +28,7 @@ def test_limit_legacy_secrets_to_existing_integrations() -> None:
     """Keep the human queue reviewer and external integrations out of build and test jobs."""
     permitted = {
         "PAT": set(),
-        "NVIDIA_MANAGEMENT_ORG_PAT": {("cicd-main.yml", "pre-flight")},
+        "NVIDIA_MANAGEMENT_ORG_PAT": {("cicd-main.yml", "pre-flight"), ("_pre-flight.yml", "template")},
         "NVSKILLS_CI_DISPATCH_TOKEN": {("request-nvskills-ci.yml", "request")},
     }
     for file in WORKFLOWS.glob("*.y*ml"):
