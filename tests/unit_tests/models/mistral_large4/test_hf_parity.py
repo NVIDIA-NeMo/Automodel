@@ -121,6 +121,13 @@ def text_pair(
     for layer in reference.layers:
         if isinstance(layer.mlp, modeling_mistral_large4.MistralLarge4TextMoE):
             layer.mlp.gate.float()
+            # The release stores expert weights as [experts, out, in] and the native grouped
+            # experts as [experts, in, out]. Give the reference the native memory layout (same
+            # values), so both hand the BLAS the same GEMM operands: CPU BLAS libraries may
+            # order the reduction by operand layout (NVPL on Arm does, MKL with several threads).
+            experts = layer.mlp.experts
+            for parameter in (experts.gate_up_proj, experts.down_proj):
+                parameter.data = parameter.data.transpose(1, 2).contiguous().transpose(1, 2)
         indexer = layer.self_attn.indexer
         if indexer is not None:
             # The native indexer computes its head weights and key norm in FP32, where the
