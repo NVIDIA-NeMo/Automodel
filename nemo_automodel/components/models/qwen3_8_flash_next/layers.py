@@ -288,6 +288,9 @@ class Qwen3_8_FlashNextGatedDeltaNet(CPAwareGatedDeltaNet):
                 # window. Canonical IDs prevent reused labels joining disjoint documents.
                 kwargs["attention_mask"] = document_ids
                 kwargs["indices"] = torch.arange(hidden_states.shape[1], device=hidden_states.device)
+                # FLA caches its boundary helpers by tensor identity. A fresh tensor per call makes a checkpointed
+                # forward and its recomputation run the same operations when another micro-batch ran in between.
+                cu_seqlens = cu_seqlens.clone()
             return super().forward(hidden_states, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, **kwargs)
         self._packed_global_cu_seqlens = cu_seqlens
         self._packed_global_cu_seqlens_cpu = cu_seqlens_cpu
