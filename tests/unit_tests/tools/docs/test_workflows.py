@@ -240,6 +240,18 @@ def test_preview_rejects_unsafe_navigation(tmp_path: Path, proposed: str) -> Non
     assert not (tmp_path / "injected").exists()
 
 
+def test_docs_check_runs_on_every_pr_mirror_regardless_of_the_code_ci_skip() -> None:
+    """A docs-only PR skips code CI, so the docs tool must run with no path filter, condition, or dependency."""
+    workflow = yaml.safe_load((_WORKFLOWS / "fern-docs-ci.yml").read_text())
+    # PyYAML reads the bare `on` key as a boolean.
+    assert workflow[True] == {"push": {"branches": ["pull-request/[0-9]+"]}}
+    job = workflow["jobs"]["check"]
+    assert "if" not in job
+    assert "needs" not in job
+    commands = [step["run"] for step in job["steps"] if "run" in step and "if" not in step]
+    assert "uv run --script tools/docs/check_docs.py" in commands
+
+
 @pytest.mark.parametrize("job", ["linting", "import_linting", "type_checking"])
 def test_code_lint_jobs_use_docs_only_preflight(job: str) -> None:
     """All code lint jobs honor the same docs-only decision as training CI."""

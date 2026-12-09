@@ -43,10 +43,6 @@ _HAS_MLFLOW, mlflow = safe_import(
 )
 import torch
 import torch.nn as nn
-
-_HAS_WANDB, wandb = safe_import(
-    "wandb", msg="wandb is not installed. To enable W&B experiment tracking, run: uv add nemo-automodel[wandb]"
-)
 from huggingface_hub import constants as hf_constants
 from torchao.float8 import precompute_float8_dynamic_scale_for_fsdp
 
@@ -578,10 +574,12 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         # model.attn_implementation="magi" (HF) or model.backend.attn="magi" (custom).
         self.magi = setup_magi(self.cfg, self.device_mesh)
 
+        self.wandb_run = None
         if self.dist_env.is_main and self.cfg.wandb is not None:
             suppress_wandb_log_messages()
-            run = self.cfg.wandb.build(run_config=self.cfg.to_dict(), model_name=_get_model_name(self.cfg.model))
-            logging.info("🚀 View run at {}".format(run.url))
+            self.wandb_run = self.cfg.wandb.build(
+                run_config=self.cfg.to_dict(), model_name=_get_model_name(self.cfg.model)
+            )
 
         self.trackio_logger = None
         if self.dist_env.is_main and self.cfg.trackio is not None:
@@ -1496,6 +1494,32 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                             logits_for_loss, head_logits, scaling_factor=soft_scaling_factor
                         )
                         del head_logits
+                if not is_train and (mtp_per_depth_h is not None or mtp_per_depth_logits is not None):
+                    # TE parallel CE can overwrite logits in forward. Score the verifier before calculate_loss.
+                    verifier_logits = getattr(out, "logits", None)
+                    if (
+                        mtp_per_depth_targets is None  # CP-sharded verifier targets not supported yet
+                        and isinstance(verifier_logits, torch.Tensor)
+                        # Full-sequence logits, not a LinearCrossEntropy logits_to_keep=1 slice.
+                        and verifier_logits.dim() >= 2
+                        and verifier_logits.shape[-2] == labels.shape[-1]
+                    ):
+                        self._mtp_accept_metrics.append(
+                            compute_mtp_prefix_hits(
+                                model,
+                                mtp_per_depth_h=mtp_per_depth_h,
+                                mtp_per_depth_logits=mtp_per_depth_logits,
+                                verifier_logits=verifier_logits,
+                                labels=labels,
+                                ignore_index=ignore_index,
+                                seq_idx=mtp_seq_idx,
+                                cu_seqlens=mtp_cu_seqlens,
+                            )
+                        )
+                    # Drop the alias explicitly: unlike `out`, it isn't in the del
+                    # list below, so it would otherwise keep full-vocab logits
+                    # alive past this point.
+                    del verifier_logits
                 local_loss = calculate_loss(
                     self.loss_fn,
                     logits=logits_for_loss,
@@ -1540,33 +1564,6 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                         lm_weight=shared_lm_weight,
                         **loss_distributed_kwargs,
                     )
-                elif not is_train and (mtp_per_depth_h is not None or mtp_per_depth_logits is not None):
-                    # Eval-only: score against the verifier, no loss term added, so val_loss
-                    # stays main-head CE only (matches pre-metric behavior).
-                    verifier_logits = getattr(out, "logits", None)
-                    if (
-                        mtp_per_depth_targets is None  # CP-sharded verifier targets not supported yet
-                        and isinstance(verifier_logits, torch.Tensor)
-                        # Full-sequence logits, not a LinearCrossEntropy logits_to_keep=1 slice.
-                        and verifier_logits.dim() >= 2
-                        and verifier_logits.shape[-2] == labels.shape[-1]
-                    ):
-                        self._mtp_accept_metrics.append(
-                            compute_mtp_prefix_hits(
-                                model,
-                                mtp_per_depth_h=mtp_per_depth_h,
-                                mtp_per_depth_logits=mtp_per_depth_logits,
-                                verifier_logits=verifier_logits,
-                                labels=labels,
-                                ignore_index=ignore_index,
-                                seq_idx=mtp_seq_idx,
-                                cu_seqlens=mtp_cu_seqlens,
-                            )
-                        )
-                    # Drop the alias explicitly: unlike `out`, it isn't in the del
-                    # list below, so it would otherwise keep full-vocab logits
-                    # alive past this point.
-                    del verifier_logits
                 # Autograd retains tensors needed by the losses. Release the
                 # output container and auxiliary aliases before backward so
                 # unused full-vocabulary logits do not overlap its allocations.
@@ -1969,12 +1966,12 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         if not self.dist_env.is_main or log_data is None:
             return
 
-        if _HAS_WANDB and wandb.run is not None:
+        if self.wandb_run is not None:
             if val_name == "default":
-                wandb.log(log_data.metrics, step=log_data.step)
+                self.wandb_run.log(log_data.metrics, step=log_data.step)
             else:
                 metrics = {f"val_{val_name}/{k}": v for k, v in log_data.metrics.items()}
-                wandb.log(metrics, step=log_data.step)
+                self.wandb_run.log(metrics, step=log_data.step)
 
         trackio_logger = getattr(self, "trackio_logger", None)
         if trackio_logger is not None:
@@ -2039,8 +2036,8 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         # Log to remote services (WandB, Trackio, MLflow, Comet) according to step_scheduler frequency
         trackio_logger = getattr(self, "trackio_logger", None)
         if self.step_scheduler.is_remote_logging_step:
-            if _HAS_WANDB and wandb.run is not None:
-                wandb.log(log_data.to_dict(), step=self.step_scheduler.step)
+            if self.wandb_run is not None:
+                self.wandb_run.log(log_data.to_dict(), step=self.step_scheduler.step)
             if trackio_logger is not None:
                 trackio_logger.log_metrics(log_data.to_dict(), step=self.step_scheduler.step)
             if _HAS_MLFLOW and mlflow.active_run() is not None:
@@ -2050,8 +2047,8 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
 
         # Log MoE load balance metrics (already collected/reduced on all ranks)
         if self.step_scheduler.is_remote_logging_step:
-            if _HAS_WANDB and wandb.run is not None:
-                self._log_moe_metrics(self.step_scheduler.step, wandb.log)
+            if self.wandb_run is not None:
+                self._log_moe_metrics(self.step_scheduler.step, self.wandb_run.log)
             if trackio_logger is not None:
                 self._log_moe_metrics(self.step_scheduler.step, trackio_logger.log_metrics)
             if self.comet_logger is not None:

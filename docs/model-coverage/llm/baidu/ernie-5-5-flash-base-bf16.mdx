@@ -606,9 +606,10 @@ names; the two runs below were started that way. Without
 `checkpoint.restore_from`, a run looks for the latest checkpoint in
 `checkpoint.checkpoint_dir` and resumes from it if the check of its model
 configuration against the run's accepts it; a checkpoint that this check
-reports as incompatible is skipped. A second run of the recipe in the same
-directory is therefore normally a resume. That second way was not run with
-LoRA for this model.
+reports as incompatible is skipped, and the run saves its own checkpoints in
+a subdirectory of `checkpoint.checkpoint_dir`. A second run of the recipe in
+the same directory is therefore normally a resume. That second way was not
+run with LoRA for this model.
 
 Both cases used the `torch` expert and dispatcher backends on the 43-layer
 model from the checkpoint written after 50 updates, each in a new process that

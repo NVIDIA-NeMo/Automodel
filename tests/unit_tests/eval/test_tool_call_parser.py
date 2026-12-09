@@ -82,6 +82,36 @@ def test_parse_mistral_tool_calls_array():
     assert calls[0].arguments == {"k": 1}
 
 
+def test_parse_mistral_v11_named_call():
+    # Ministral 3 / Devstral 2 chat templates render ``[TOOL_CALLS]NAME[ARGS]{...}``.
+    text = '[TOOL_CALLS]get_weather[ARGS]{"city": "Paris", "units": {"temp": "C"}}</s>'
+    calls = parse_tool_calls(text)
+    assert len(calls) == 1
+    assert calls[0].name == "get_weather"
+    assert calls[0].arguments == {"city": "Paris", "units": {"temp": "C"}}
+    assert calls[0].arguments_valid_json
+    assert calls[0].raw == '[TOOL_CALLS]get_weather[ARGS]{"city": "Paris", "units": {"temp": "C"}}'
+
+
+def test_parse_mistral_v11_parallel_calls_and_call_id():
+    text = '[TOOL_CALLS]a[ARGS]{"k": 1}[TOOL_CALLS]b[CALL_ID]abc123XYZ[ARGS]{}'
+    calls = parse_tool_calls(text)
+    assert [c.name for c in calls] == ["a", "b"]
+    assert calls[0].arguments == {"k": 1}
+    assert calls[1].arguments == {}
+    metrics = compute_sample_metrics(calls, [{"name": "a", "arguments": {"k": 1}}, {"name": "b", "arguments": {}}])
+    assert metrics["name_correct"] == 1.0
+    assert metrics["args_exact_match"] == 1.0
+
+
+def test_parse_mistral_v11_truncated_args_keeps_name():
+    calls = parse_tool_calls('[TOOL_CALLS]search[ARGS]{"q": "ca')
+    assert len(calls) == 1
+    assert calls[0].name == "search"
+    assert calls[0].arguments == {}
+    assert not calls[0].arguments_valid_json
+
+
 def test_parse_harmony_gpt_oss():
     text = '<|channel|>commentary to=functions.lookup <|message|>{"city": "Paris"}'
     calls = parse_tool_calls(text)

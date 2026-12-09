@@ -309,15 +309,13 @@ def packed_sequence_thd_collater(batch):
         Note: seq_lens and seq_lens_padded are padded with -1000 to handle variable number of
         packed sequences per example. These sentinel values should be filtered out before use.
     """
-    # Extract and remove padding token metadata if present
-    pad_token_ids = None
-    if len(batch) > 0 and "___PAD_TOKEN_IDS___" in batch[0]:
-        pad_token_ids = batch[0].get("___PAD_TOKEN_IDS___")
-        for item in batch:
-            item.pop("___PAD_TOKEN_IDS___", None)
-
     if len(batch) == 0:
         return {}
+
+    # Datasets such as LazyMappedDataset cache their samples and hand back the same dicts on
+    # every visit, so the collater reads the samples and never edits them: the next epoch
+    # groups them with other samples and must see the original fields.
+    pad_token_ids = batch[0].get("___PAD_TOKEN_IDS___")
 
     # If batch items lack packed-sequence metadata (e.g. from ChatDataset),
     # synthesize seq_lens, seq_lens_padded, and position_ids so that each
@@ -326,24 +324,27 @@ def packed_sequence_thd_collater(batch):
         input_ids_pad = get_pad_token_from_key("input_ids", pad_token_ids) or 0
         max_len = max(len(item["input_ids"]) for item in batch)
 
+        unpacked = []
         for item in batch:
             cur_len = len(item["input_ids"])
-            if "attention_mask" in item:
-                actual_len = sum(item["attention_mask"])
-                item.pop("attention_mask")
-            else:
-                actual_len = cur_len
-
+            actual_len = sum(item["attention_mask"]) if "attention_mask" in item else cur_len
             pad_amount = max_len - cur_len
-            item["seq_lens"] = [actual_len]
-            # seq_lens_padded must cover the full padded length so that
-            # cu_seqlens_padded[-1] == total_tokens in the downstream THD pipeline.
-            item["seq_lens_padded"] = [max_len]
-            item["position_ids"] = list(range(max_len))
-
+            input_ids, labels = item["input_ids"], item["labels"]
             if pad_amount > 0:
-                item["input_ids"] = list(item["input_ids"]) + [input_ids_pad] * pad_amount
-                item["labels"] = list(item["labels"]) + [-100] * pad_amount
+                input_ids = list(input_ids) + [input_ids_pad] * pad_amount
+                labels = list(labels) + [-100] * pad_amount
+            unpacked.append(
+                {
+                    "input_ids": input_ids,
+                    "labels": labels,
+                    # seq_lens_padded must cover the full padded length so that
+                    # cu_seqlens_padded[-1] == total_tokens in the downstream THD pipeline.
+                    "seq_lens": [actual_len],
+                    "seq_lens_padded": [max_len],
+                    "position_ids": list(range(max_len)),
+                }
+            )
+        batch = unpacked
 
     tokens = batchify(torch.stack([torch.tensor(x["input_ids"]) for x in batch]))
     labels = batchify(torch.stack([torch.tensor(x["labels"]) for x in batch]))

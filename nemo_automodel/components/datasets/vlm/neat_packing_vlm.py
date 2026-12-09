@@ -891,6 +891,8 @@ def neat_pack_dataset_vlm(
         logger.info("Neat packing VLM: using processor token counts without pixel decoding.")
     elif image_cfg is not None or video_cfg is not None:
         logger.info("Neat packing VLM: using processor configs for media token estimation.")
+    elif count_image_tokens is not None:
+        logger.info("Neat packing VLM: using the processor's per-image token count.")
     else:
         logger.warning(
             "Neat packing VLM: no processor provided — media tokens will use "
