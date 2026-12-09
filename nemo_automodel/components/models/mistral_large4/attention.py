@@ -22,7 +22,7 @@ from torch import nn
 from torch.distributed.device_mesh import DeviceMesh
 from torch.nn import functional as F
 
-from nemo_automodel.components.models.common import BackendConfig, initialize_rms_norm_module
+from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.glm_moe_dsa.optimized_kernels import (
     is_dsa_kernel_available,
     tilelang_sparse_attention,
@@ -30,7 +30,7 @@ from nemo_automodel.components.models.glm_moe_dsa.optimized_kernels import (
 from nemo_automodel.components.models.mistral_large4.config import MistralLarge4Config
 from nemo_automodel.components.models.mistral_large4.context_parallel import gather_tokens
 from nemo_automodel.components.models.mistral_large4.rope_utils import (
-    FP32LayerNorm,
+    MistralLarge4RMSNorm,
     SSMax,
     apply_interleaved_rope,
 )
@@ -128,7 +128,7 @@ class MistralLarge4Indexer(nn.Module):
         self.wq_b = nn.Linear(config.hidden_size, config.index_n_heads * config.index_head_dim, bias=False, dtype=dtype)
         self.wk = nn.Linear(config.hidden_size, config.index_head_dim, bias=False, dtype=dtype)
         self.weights_proj = nn.Linear(config.hidden_size, config.index_n_heads, bias=False, dtype=dtype)
-        self.k_norm = FP32LayerNorm(config.index_head_dim, eps=_INDEXER_NORM_EPS, dtype=torch.float32)
+        self.k_norm = nn.LayerNorm(config.index_head_dim, eps=_INDEXER_NORM_EPS, dtype=dtype)
         self.ssmax = SSMax(config.index_n_heads, dtype)
         self.requires_grad_(False)
 
@@ -161,14 +161,15 @@ class MistralLarge4Indexer(nn.Module):
             d = c.qk_rope_head_dim
             q = torch.cat((apply_interleaved_rope(q[..., :d], tables), q[..., d:]), -1)
             k = torch.cat((apply_interleaved_rope(k[..., :d], tables), k[..., d:]), -1)
-        weights = self.weights_proj(x).float() * (c.index_head_dim**-0.5 * c.index_n_heads**-0.5)
+        # The released implementation keeps this projection in FP32 and feeds it FP32 activations.
+        weights = F.linear(x.float(), self.weights_proj.weight.float()) * c.index_n_heads**-0.5
         k = gather_tokens(k, layout.cp_mesh, differentiable=False)
         selected = []
         # Query chunking bounds temporary scores; no persistent sequence-squared cache.
         for start in range(0, x.shape[0], 128):
             end = min(start + 128, x.shape[0])
-            scores = torch.einsum("thd,sd->ths", q[start:end].float(), k.float()).relu()
-            scores = (scores * weights[start:end, :, None]).sum(1)
+            scores = torch.einsum("thd,sd->ths", q[start:end].float(), k.float()) * c.index_head_dim**-0.5
+            scores = torch.einsum("th,ths->ts", weights[start:end], scores.relu())
             scores = scores.masked_fill(~layout.allowed(start, end), -torch.inf)
             values, indices = scores.sort(dim=-1, descending=True, stable=True)
             width = min(c.index_topk, k.shape[0])
@@ -199,12 +200,7 @@ class MistralLarge4Attention(nn.Module):
                 bias=False,
                 dtype=dtype,
             )
-            self.kv_a_layernorm = initialize_rms_norm_module(
-                backend.rms_norm,
-                config.kv_lora_rank,
-                eps=config.rms_norm_eps,
-                dtype=dtype,
-            )
+            self.kv_a_layernorm = MistralLarge4RMSNorm(config.kv_lora_rank, eps=config.rms_norm_eps, dtype=dtype)
         self.kv_b_proj = nn.Linear(
             config.kv_lora_rank,
             config.num_attention_heads * (self.nope_dim + config.v_head_dim),
@@ -278,24 +274,21 @@ class MistralLarge4Attention(nn.Module):
         # keys/values. Remote query gradients return to their producing CP rank.
         transported = gather_tokens(torch.cat((k, v), -1), layout.cp_mesh, differentiable=True)
         k, v = transported.split((c.head_dim, c.v_head_dim), -1)
-        outputs = []
-        for start in range(0, x.shape[0], 128):
-            end = min(start + 128, x.shape[0])
-            chosen = indices[start:end]
-            # scatter_add correctly handles multiple -1 slots clamped to zero.
-            mask = torch.zeros((end - start, k.shape[0]), device=x.device, dtype=torch.int32)
-            mask.scatter_add_(1, chosen.clamp_min(0), (chosen >= 0).to(torch.int32))
-            allowed = mask.bool() & layout.allowed(start, end)
-            out = F.scaled_dot_product_attention(
-                q[start:end].transpose(0, 1).float(),
-                k.transpose(0, 1).float(),
-                v.transpose(0, 1).float(),
-                attn_mask=allowed[None],
-                dropout_p=0.0,
-                scale=c.head_dim**-0.5,
-            )
-            outputs.append(out.transpose(0, 1).to(x.dtype))
-        return self.o_proj(torch.cat(outputs).flatten(-2)), (latent, k_pe), indices
+        # scatter_add correctly handles multiple -1 slots clamped to zero.
+        mask = torch.zeros((x.shape[0], k.shape[0]), device=x.device, dtype=torch.int32)
+        mask.scatter_add_(1, indices.clamp_min(0), (indices >= 0).to(torch.int32))
+        allowed = mask.bool() & layout.allowed(0, x.shape[0])
+        # One batched [1, heads, tokens, dim] call, as in the released implementation: the fused
+        # kernel accumulates key/value gradients over all queries before rounding them once.
+        out = F.scaled_dot_product_attention(
+            q[None].transpose(1, 2),
+            k[None].transpose(1, 2),
+            v[None].transpose(1, 2),
+            attn_mask=allowed[None, None],
+            dropout_p=0.0,
+            scale=c.head_dim**-0.5,
+        )
+        return self.o_proj(out[0].transpose(0, 1).flatten(-2)), (latent, k_pe), indices
 
     def _sparse_forward(
         self,

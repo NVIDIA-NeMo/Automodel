@@ -25,7 +25,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from nemo_automodel.components.models.common.utils import Float32RMSNorm
+from nemo_automodel.components.models.mistral_large4.rope_utils import MistralLarge4RMSNorm
 
 
 @dataclass(frozen=True)
@@ -95,19 +95,21 @@ class MistralLarge4VisionConfig:
 
 
 def _rotate(x: torch.Tensor, angles: torch.Tensor) -> torch.Tensor:
-    """Apply axial rotation without rounding trigonometric tables to BF16.
+    """Apply axial rotation in the activation dtype, as the released Pixtral implementation does.
 
     Args:
         x: Floating [tokens, heads, head_dim], adjacent real/imaginary channel pairs.
-        angles: FP32 [tokens, head_dim / 2], height frequencies followed by width frequencies.
+        angles: FP32 [tokens, head_dim / 2], height frequencies followed by width frequencies;
+            their cosine and sine are rounded to x.dtype.
 
     Returns:
-        Independent rotated tensor with x's shape and dtype.
+        Independent tensor with x's shape and dtype holding the rotated real channels followed
+        by the rotated imaginary channels, the reference layout of each head. Queries and keys
+        share it, so attention scores are unchanged by the layout.
     """
-    pairs = x.float().unflatten(-1, (-1, 2))
-    real, imag = pairs.unbind(-1)
-    cos, sin = angles.cos()[:, None], angles.sin()[:, None]
-    return torch.stack((real * cos - imag * sin, imag * cos + real * sin), -1).flatten(-2).to(x.dtype)
+    cos, sin = angles.cos().to(x.dtype)[:, None], angles.sin().to(x.dtype)[:, None]
+    real, imag = x[..., 0::2], x[..., 1::2]
+    return torch.cat((real * cos - imag * sin, imag * cos + real * sin), -1)
 
 
 class _VisionAttention(nn.Module):
@@ -134,8 +136,11 @@ class _VisionAttention(nn.Module):
         q = _rotate(self.wq(x).view(-1, self.heads, self.head_dim), angles)
         k = _rotate(self.wk(x).view(-1, self.heads, self.head_dim), angles)
         v = self.wv(x).view(-1, self.heads, self.head_dim)
-        out = F.scaled_dot_product_attention(q.transpose(0, 1), k.transpose(0, 1), v.transpose(0, 1), keep)
-        return self.wo(out.transpose(0, 1).reshape(x.shape))
+        # Batched [1, heads, tokens, head_dim] inputs select the fused SDPA kernels.
+        out = F.scaled_dot_product_attention(
+            q[None].transpose(1, 2), k[None].transpose(1, 2), v[None].transpose(1, 2), keep[None, None]
+        )
+        return self.wo(out[0].transpose(0, 1).reshape(x.shape))
 
 
 class _VisionMLP(nn.Module):
@@ -162,9 +167,9 @@ class MistralLarge4VisionBlock(nn.Module):
 
     def __init__(self, config: MistralLarge4VisionConfig, *, dtype: torch.dtype) -> None:
         super().__init__()
-        self.attention_norm = Float32RMSNorm(config.hidden_size, eps=1e-5, dtype=dtype)
+        self.attention_norm = MistralLarge4RMSNorm(config.hidden_size, eps=1e-5, dtype=dtype)
         self.attention = _VisionAttention(config, dtype=dtype)
-        self.ffn_norm = Float32RMSNorm(config.hidden_size, eps=1e-5, dtype=dtype)
+        self.ffn_norm = MistralLarge4RMSNorm(config.hidden_size, eps=1e-5, dtype=dtype)
         self.feed_forward = _VisionMLP(config, dtype=dtype)
 
     def forward(self, x: torch.Tensor, angles: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
@@ -196,7 +201,7 @@ class MistralLarge4VisionEncoder(nn.Module):
             bias=False,
             dtype=dtype,
         )
-        self.ln_pre = Float32RMSNorm(config.hidden_size, eps=1e-5, dtype=dtype)
+        self.ln_pre = MistralLarge4RMSNorm(config.hidden_size, eps=1e-5, dtype=dtype)
         self.transformer = nn.Module()
         self.transformer.layers = nn.ModuleList(
             [MistralLarge4VisionBlock(config, dtype=dtype) for _ in range(config.num_hidden_layers)]
@@ -223,7 +228,9 @@ class MistralLarge4VisionEncoder(nn.Module):
         sizes = [(p.shape[1] // self.config.patch_size, p.shape[2] // self.config.patch_size) for p in pixels]
         hidden = self.ln_pre(torch.cat([p[:, :h, :w].flatten(1).T for p, (h, w) in zip(patches, sizes)]))
         dim = self.config.hidden_size // self.config.num_attention_heads
-        freq = self.config.rope_theta ** (-torch.arange(0, dim, 2, device=hidden.device, dtype=torch.float32) / dim)
+        freq = 1.0 / self.config.rope_theta ** (
+            torch.arange(0, dim, 2, device=hidden.device, dtype=torch.float32) / dim
+        )
         angles, ids = [], []
         for i, (h, w) in enumerate(sizes):
             rows, cols = torch.meshgrid(

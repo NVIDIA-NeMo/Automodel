@@ -97,11 +97,10 @@ def test_registry_meta_initialization_and_precision() -> None:
     original = model.model.rotary_emb.alpha.detach().clone()
     cast_model_to_dtype(model, torch.bfloat16)
     torch.testing.assert_close(model.model.rotary_emb.alpha, original, rtol=0, atol=0)
-    assert all(
-        p.dtype == torch.float32
-        for name, p in model.named_parameters()
-        if "mlp.gate." in name or "indexer.k_norm." in name
-    )
+    dtypes = {name: p.dtype for name, p in model.named_parameters()}
+    assert all(dtype == torch.float32 for name, dtype in dtypes.items() if "mlp.gate." in name)
+    # The released checkpoint stores the indexer key norm in BF16, and it computes in that dtype.
+    assert all(dtype == torch.bfloat16 for name, dtype in dtypes.items() if "indexer.k_norm." in name)
     loss = model(torch.tensor([[1, 2, 3, 4]]), labels=torch.tensor([[1, 2, 3, 4]])).loss
     loss.backward()
     assert torch.isfinite(loss)

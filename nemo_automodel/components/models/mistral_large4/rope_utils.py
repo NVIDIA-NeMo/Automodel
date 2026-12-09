@@ -12,19 +12,28 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Mistral Large 4 differentiable rotary and SSMax floating-point numerics."""
+"""Mistral Large 4 rotary, SSMax and RMSNorm numerics.
+
+The operations follow the precision and operation order of the released Transformers 5.22.2
+implementation (``transformers.models.mistral_large4`` and its Pixtral vision tower):
+tables and normalization statistics are computed in FP32, while rotations, SSMax
+scaling and the RMSNorm weight product run in the activation dtype.
+"""
 
 import math
 
 import torch
 from torch import nn
-from torch.nn import functional as F
 
 from nemo_automodel.components.models.mistral_large4.config import MistralLarge4Config
 
 
 class MistralLarge4Rotary(nn.Module):
-    """Shared learnable LeRoPE frequencies; build angles in FP32 after dtype casts."""
+    """Shared learnable LeRoPE frequencies; build angles in FP32 after dtype casts.
+
+    The YaRN inverse frequencies are blended before the LeRoPE scale is applied,
+    as in the released implementation, so the FP32 angles round identically.
+    """
 
     def __init__(self, config: MistralLarge4Config) -> None:
         super().__init__()
@@ -59,29 +68,33 @@ class MistralLarge4Rotary(nn.Module):
             (torch.arange(dim // 2, device=positions.device, dtype=torch.float32) - low)
             / (high - low if high != low else 0.001)
         ).clamp(0, 1)
-        scale = self.alpha.float().exp()
-        extrapolated = scale / pos_freq
-        interpolated = scale / (c.yarn_factor * pos_freq)
-        freq = interpolated * ramp + extrapolated * (1 - ramp)
+        extrapolation_weight = 1 - ramp
+        inv_freq = (1.0 / (c.yarn_factor * pos_freq)) * (1 - extrapolation_weight) + (
+            1.0 / pos_freq
+        ) * extrapolation_weight
+        freq = inv_freq * self.alpha.float().exp()
         angles = positions.float()[:, None] * freq[None, :]
         return angles.cos(), angles.sin()
 
 
 def apply_interleaved_rope(x: torch.Tensor, tables: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
-    """Rotate adjacent channel pairs in FP32, then restore the activation dtype.
+    """Rotate adjacent channel pairs in the activation dtype, as the released implementation does.
 
     Args:
-        x: Tensor of shape [tokens, heads, rotary_dim] or [tokens, rotary_dim].
-        tables: FP32 cosine and sine tensors of shape [tokens, rotary_dim / 2].
+        x: Tensor of shape [tokens, heads, rotary_dim] or [tokens, rotary_dim], channel pairs
+            (2i, 2i + 1) rotated by angle i.
+        tables: FP32 cosine and sine tensors of shape [tokens, rotary_dim / 2], rounded to x.dtype.
 
     Returns:
-        Independent tensor with the same shape and dtype as x.
+        Independent tensor with x's shape and dtype holding the rotated even channels followed by
+        the rotated odd channels. Queries and keys share this layout, so their dot products are
+        unchanged by it; it also fixes the summation order of those dot products to the reference.
     """
-    cos, sin = tables
+    cos, sin = (table.to(x.dtype) for table in tables)
     if x.ndim == 3:
         cos, sin = cos[:, None], sin[:, None]
-    even, odd = x.float()[..., 0::2], x.float()[..., 1::2]
-    return torch.stack((even * cos - odd * sin, odd * cos + even * sin), -1).flatten(-2).to(x.dtype)
+    even, odd = x[..., 0::2], x[..., 1::2]
+    return torch.cat((even * cos - odd * sin, odd * cos + even * sin), -1)
 
 
 class SSMax(nn.Module):
@@ -106,16 +119,23 @@ class SSMax(nn.Module):
         return q * scale[..., None]
 
 
-class FP32LayerNorm(nn.LayerNorm):
-    """Normalize indexer keys with an FP32 parameter-owning module call."""
+class MistralLarge4RMSNorm(nn.Module):
+    """RMSNorm with FP32 statistics and the weight product in the activation dtype."""
+
+    def __init__(self, dim: int, *, eps: float, dtype: torch.dtype) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim, dtype=dtype))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Normalize in FP32 and restore the input activation dtype.
+        """Normalize in FP32, round to x.dtype, then scale by the weight.
 
         Args:
-            x: Tensor of shape [..., index_dim], with arbitrary leading dimensions.
+            x: Floating tensor of shape [..., dim], with arbitrary leading dimensions.
 
         Returns:
-            Independent tensor with the input shape/dtype. Parameters remain FP32.
+            Independent tensor with x's shape and the dtype of ``weight * x``.
         """
-        return F.layer_norm(x.float(), self.normalized_shape, self.weight, self.bias, self.eps).to(x.dtype)
+        hidden = x.float()
+        hidden = hidden * torch.rsqrt(hidden.pow(2).mean(-1, keepdim=True) + self.eps)
+        return self.weight * hidden.to(x.dtype)

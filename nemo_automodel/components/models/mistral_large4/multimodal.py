@@ -26,10 +26,10 @@ from nemo_automodel.components.distributed.context_parallel.sharder import (
     shard_sequence_for_cp_contiguous,
 )
 from nemo_automodel.components.models.common import BackendConfig
-from nemo_automodel.components.models.common.utils import Float32RMSNorm
 from nemo_automodel.components.models.mistral_large4.config import MistralLarge4Config
 from nemo_automodel.components.models.mistral_large4.context_parallel import CPBatch, prepare_cp_inputs
 from nemo_automodel.components.models.mistral_large4.model import MistralLarge4ForCausalLM
+from nemo_automodel.components.models.mistral_large4.rope_utils import MistralLarge4RMSNorm
 from nemo_automodel.components.models.mistral_large4.vision import (
     MistralLarge4PatchMerger,
     MistralLarge4VisionAdapter,
@@ -188,7 +188,7 @@ class MistralLarge4ForConditionalGeneration(MistralLarge4ForCausalLM):
         super().__init__(config, backend, logits_dtype=logits_dtype)
         dtype = self.model.embed_tokens.weight.dtype
         self.vision_encoder = self.vision_settings.build(dtype=dtype)
-        self.pre_mm_projector_norm = Float32RMSNorm(self.vision_settings.hidden_size, eps=1e-5, dtype=dtype)
+        self.pre_mm_projector_norm = MistralLarge4RMSNorm(self.vision_settings.hidden_size, eps=1e-5, dtype=dtype)
         self.patch_merger = MistralLarge4PatchMerger(self.vision_settings, dtype=dtype)
         self.vision_language_adapter = MistralLarge4VisionAdapter(self.vision_settings, config.hidden_size, dtype=dtype)
 

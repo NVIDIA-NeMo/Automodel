@@ -92,7 +92,7 @@ class MistralLarge4Parallelizer(ModelParallelizer):
             mesh,
             mp_policy,
             offload_policy,
-            fp32_compute_module_names=("rotary_emb", "indexer.k_norm", "mlp.gate.weight"),
+            fp32_compute_module_names=("rotary_emb", "mlp.gate.weight"),
             reshard_after_forward=reshard_after_forward,
             ignored_params=owned or None,
         )

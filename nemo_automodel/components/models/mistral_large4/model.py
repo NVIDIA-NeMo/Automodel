@@ -31,14 +31,13 @@ from nemo_automodel.components.models.common import (
     BackendConfig,
     HFCheckpointingMixin,
     LMHead,
-    initialize_rms_norm_module,
 )
 from nemo_automodel.components.models.common.lm_head import slice_logits_to_keep
 from nemo_automodel.components.models.common.tie_word_embeddings import (
     TieSupport,
     reject_unsupported_tie_word_embeddings,
 )
-from nemo_automodel.components.models.common.utils import Float32RMSNorm, cast_model_to_dtype
+from nemo_automodel.components.models.common.utils import cast_model_to_dtype
 from nemo_automodel.components.models.mistral_large4.attention import (
     MistralLarge4Attention,
     SequenceLayout,
@@ -51,7 +50,7 @@ from nemo_automodel.components.models.mistral_large4.context_parallel import (
     shifted_cp_loss,
 )
 from nemo_automodel.components.models.mistral_large4.parallelization import MistralLarge4Parallelizer
-from nemo_automodel.components.models.mistral_large4.rope_utils import MistralLarge4Rotary, SSMax
+from nemo_automodel.components.models.mistral_large4.rope_utils import MistralLarge4RMSNorm, MistralLarge4Rotary, SSMax
 from nemo_automodel.components.models.mistral_large4.state_dict_adapter import MistralLarge4StateDictAdapter
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.experts import GroupedExperts, GroupedExpertsDeepEP
@@ -324,12 +323,8 @@ class MistralLarge4Block(nn.Module):
     ) -> None:
         super().__init__()
         self.self_attn = MistralLarge4Attention(config, backend, layer_idx=layer_idx, dtype=dtype)
-        self.input_layernorm = initialize_rms_norm_module(
-            backend.rms_norm, config.hidden_size, eps=config.rms_norm_eps, dtype=dtype
-        )
-        self.post_attention_layernorm = initialize_rms_norm_module(
-            backend.rms_norm, config.hidden_size, eps=config.rms_norm_eps, dtype=dtype
-        )
+        self.input_layernorm = MistralLarge4RMSNorm(config.hidden_size, eps=config.rms_norm_eps, dtype=dtype)
+        self.post_attention_layernorm = MistralLarge4RMSNorm(config.hidden_size, eps=config.rms_norm_eps, dtype=dtype)
         is_moe = layer_idx >= config.first_k_dense_replace
         self.moe_config = (
             MoEConfig(
@@ -410,9 +405,7 @@ class MistralLarge4Model(nn.Module):
         self.layers = nn.ModuleList(
             [MistralLarge4Block(config, backend, layer_idx=i, dtype=dtype) for i in range(config.num_hidden_layers)]
         )
-        self.norm = initialize_rms_norm_module(
-            backend.rms_norm, config.hidden_size, eps=config.rms_norm_eps, dtype=dtype
-        )
+        self.norm = MistralLarge4RMSNorm(config.hidden_size, eps=config.rms_norm_eps, dtype=dtype)
         self._last_consumers = {
             source: max(i for i, s in enumerate(config.kv_source_layers) if s == source)
             for layer, source in enumerate(config.kv_source_layers)
@@ -472,7 +465,7 @@ class MistralLarge4ForCausalLM(MistralLarge4PipelineMixin, HFCheckpointingMixin,
     supports_thd = True
     _packed_cp_attn_backends = ("tilelang",)
     _no_split_modules = ["MistralLarge4Block"]
-    _keep_in_fp32_modules_strict = ["rotary_emb", "indexer.k_norm", "mlp.gate.weight"]
+    _keep_in_fp32_modules_strict = ["rotary_emb", "mlp.gate.weight"]
     tie_word_embeddings_support: TieSupport = TieSupport.UNTIED_ONLY
 
     @dataclass(frozen=True)
@@ -504,6 +497,9 @@ class MistralLarge4ForCausalLM(MistralLarge4PipelineMixin, HFCheckpointingMixin,
             experts="torch",
             dispatcher="torch",
         )
+        # RMSNorm is model-owned (FP32 statistics, then the weight product in the activation
+        # dtype, as released). Only torch_fp32 is accepted, so another requested kernel is
+        # rejected instead of silently ignored.
         if (
             self.backend.attn not in ("sdpa", "tilelang")
             or self.backend.linear != "torch"
@@ -574,7 +570,7 @@ class MistralLarge4ForCausalLM(MistralLarge4PipelineMixin, HFCheckpointingMixin,
                 nn.init.normal_(module.weight, std=0.02)
                 if isinstance(module, (nn.Linear, nn.Conv2d)) and module.bias is not None:
                     nn.init.zeros_(module.bias)
-            elif isinstance(module, (nn.LayerNorm, nn.RMSNorm, Float32RMSNorm)):
+            elif isinstance(module, (nn.LayerNorm, MistralLarge4RMSNorm)):
                 nn.init.ones_(module.weight)
                 if isinstance(module, nn.LayerNorm) and module.bias is not None:
                     nn.init.zeros_(module.bias)
@@ -584,7 +580,7 @@ class MistralLarge4ForCausalLM(MistralLarge4PipelineMixin, HFCheckpointingMixin,
                 nn.init.zeros_(module.s)
                 nn.init.ones_(module.b)
         if dtype is not None:
-            cast_model_to_dtype(self, dtype, skip_modules=("rotary_emb", "k_norm", "gate"))
+            cast_model_to_dtype(self, dtype, skip_modules=("rotary_emb", "gate"))
 
     def prepare_model_inputs_for_cp(self, batch: CPBatch, *, num_chunks: int = 1) -> dict[str, ContextParallelSharder]:
         """Prepare CP-local targets and positions with the model-owned sharder.
