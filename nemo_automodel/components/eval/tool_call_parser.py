@@ -18,7 +18,8 @@ Different chat templates wrap tool calls in different syntax:
 * Qwen / Hermes / FunctionGemma / Gemma 3 / GLM-4:
   ``<tool_call>{"name": ..., "arguments": ...}</tool_call>``
 * Llama 3.1+: ``<|python_tag|>{"name": ..., "parameters": ...}<|eom_id|>``
-* Mistral: ``[TOOL_CALLS][{...}, {...}]``
+* Mistral: ``[TOOL_CALLS][{...}, {...}]``, or one ``[TOOL_CALLS]NAME[ARGS]{...}``
+  per call on v11+ tokenizers (Ministral 3, Devstral 2)
 * Harmony / GPT-OSS: ``<|channel|>commentary to=functions.NAME<|message|>{...}``,
   or ``to=functions.NAME<|channel|>commentary<|message|>{...}`` with the recipient
   in the role section, optionally with ``<|constrain|>json`` before ``<|message|>``
@@ -35,10 +36,15 @@ indicators that average cleanly across a dataset.
 import json
 import logging
 import re
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Dict, Iterator, List, Tuple
+from typing import TypeAlias
 
 logger = logging.getLogger(__name__)
+
+
+# Values returned by the standard JSON decoder.
+JsonValue: TypeAlias = str | int | float | bool | None | list["JsonValue"] | dict[str, "JsonValue"]
 
 
 @dataclass
@@ -53,7 +59,7 @@ class ParsedToolCall:
     """
 
     name: str | None
-    arguments: Dict[str, Any]
+    arguments: dict[str, JsonValue]
     arguments_valid_json: bool
     raw: str
 
@@ -79,6 +85,10 @@ _LLAMA_ANCHOR_RE = re.compile(r"<\|python_tag\|>\s*")
 # Mistral: ``[TOOL_CALLS][{...}, {...}]``. Balanced-bracket scanner finds the
 # end of the array regardless of nesting.
 _MISTRAL_ANCHOR_RE = re.compile(r"\[TOOL_CALLS\]\s*")
+# Mistral v11+ tokenizers (Ministral 3, Devstral 2) drop the JSON array and
+# emit ``[TOOL_CALLS]NAME[ARGS]{...}`` for each call, with an optional
+# ``[CALL_ID]ID`` between the name and ``[ARGS]``.
+_MISTRAL_NAMED_CALL_RE = re.compile(r"(?P<name>[\w\-.]+)(?:\[CALL_ID\][^\[]*)?\[ARGS\]\s*")
 
 
 def _extract_balanced(text: str, start: int, opener: str, closer: str) -> str | None:
@@ -114,7 +124,7 @@ def _extract_balanced(text: str, start: int, opener: str, closer: str) -> str | 
     return None
 
 
-def _coerce_args(args_value: Any) -> Tuple[Dict[str, Any], bool]:
+def _coerce_args(args_value: JsonValue) -> tuple[dict[str, JsonValue], bool]:
     """Normalize an ``arguments`` field to a dict.
 
     Accepts a dict (passthrough) or a JSON-encoded string. Returns the
@@ -125,7 +135,7 @@ def _coerce_args(args_value: Any) -> Tuple[Dict[str, Any], bool]:
         return args_value, True
     if isinstance(args_value, str):
         try:
-            parsed = json.loads(args_value)
+            parsed: JsonValue = json.loads(args_value)
         except json.JSONDecodeError:
             return {}, False
         if isinstance(parsed, dict):
@@ -134,7 +144,7 @@ def _coerce_args(args_value: Any) -> Tuple[Dict[str, Any], bool]:
     return {}, False
 
 
-def _from_call_object(obj: Dict[str, Any], raw: str) -> ParsedToolCall | None:
+def _from_call_object(obj: dict[str, JsonValue], raw: str) -> ParsedToolCall | None:
     """Build a :class:`ParsedToolCall` from a ``{"name": ..., "arguments": ...}`` dict.
 
     Llama 3.1 emits ``parameters`` instead of ``arguments``; both are accepted.
@@ -183,12 +193,12 @@ def _iter_balanced_json_objects(text: str) -> Iterator[str]:
                 start = -1
 
 
-def _parse_qwen_style(text: str) -> List[ParsedToolCall]:
-    calls: List[ParsedToolCall] = []
+def _parse_qwen_style(text: str) -> list[ParsedToolCall]:
+    calls: list[ParsedToolCall] = []
     for m in _QWEN_RE.finditer(text):
         inner = m.group(1)
         try:
-            obj = json.loads(inner)
+            obj: JsonValue = json.loads(inner)
         except json.JSONDecodeError:
             calls.append(ParsedToolCall(name=None, arguments={}, arguments_valid_json=False, raw=m.group(0)))
             continue
@@ -205,15 +215,15 @@ def _parse_qwen_style(text: str) -> List[ParsedToolCall]:
     return calls
 
 
-def _parse_llama_style(text: str) -> List[ParsedToolCall]:
-    calls: List[ParsedToolCall] = []
+def _parse_llama_style(text: str) -> list[ParsedToolCall]:
+    calls: list[ParsedToolCall] = []
     for m in _LLAMA_ANCHOR_RE.finditer(text):
         body = _extract_balanced(text, m.end(), "{", "}")
         if body is None:
             continue
         raw_span = text[m.start() : m.end() + len(body)]
         try:
-            obj = json.loads(body)
+            obj: JsonValue = json.loads(body)
         except json.JSONDecodeError:
             calls.append(ParsedToolCall(name=None, arguments={}, arguments_valid_json=False, raw=raw_span))
             continue
@@ -224,14 +234,31 @@ def _parse_llama_style(text: str) -> List[ParsedToolCall]:
     return calls
 
 
-def _parse_mistral_style(text: str) -> List[ParsedToolCall]:
-    calls: List[ParsedToolCall] = []
+def _parse_mistral_style(text: str) -> list[ParsedToolCall]:
+    calls: list[ParsedToolCall] = []
     for m in _MISTRAL_ANCHOR_RE.finditer(text):
+        named = _MISTRAL_NAMED_CALL_RE.match(text, m.end())
+        if named is not None:
+            body = _extract_balanced(text, named.end(), "{", "}")
+            if body is None:
+                # The name was emitted but the arguments are not a complete object
+                # (e.g. generation hit max_new_tokens); keep the call so the name is scored.
+                raw_span = text[m.start() : named.end()]
+                calls.append(
+                    ParsedToolCall(name=named.group("name"), arguments={}, arguments_valid_json=False, raw=raw_span)
+                )
+                continue
+            args, valid = _coerce_args(body)
+            raw_span = text[m.start() : named.end() + len(body)]
+            calls.append(
+                ParsedToolCall(name=named.group("name"), arguments=args, arguments_valid_json=valid, raw=raw_span)
+            )
+            continue
         body = _extract_balanced(text, m.end(), "[", "]")
         if body is None:
             continue
         try:
-            arr = json.loads(body)
+            arr: JsonValue = json.loads(body)
         except json.JSONDecodeError:
             continue
         raw_span = text[m.start() : m.end() + len(body)]
@@ -244,8 +271,8 @@ def _parse_mistral_style(text: str) -> List[ParsedToolCall]:
     return calls
 
 
-def _parse_harmony_style(text: str) -> List[ParsedToolCall]:
-    calls: List[ParsedToolCall] = []
+def _parse_harmony_style(text: str) -> list[ParsedToolCall]:
+    calls: list[ParsedToolCall] = []
     for m in _HARMONY_ANCHOR_RE.finditer(text):
         body = _extract_balanced(text, m.end(), "{", "}")
         if body is None:
@@ -263,12 +290,12 @@ def _parse_harmony_style(text: str) -> List[ParsedToolCall]:
     return calls
 
 
-def _parse_generic_json(text: str) -> List[ParsedToolCall]:
+def _parse_generic_json(text: str) -> list[ParsedToolCall]:
     """Last-resort fallback: scan for any JSON object with a ``name`` field."""
-    calls: List[ParsedToolCall] = []
+    calls: list[ParsedToolCall] = []
     for raw_json in _iter_balanced_json_objects(text):
         try:
-            obj = json.loads(raw_json)
+            obj: JsonValue = json.loads(raw_json)
         except json.JSONDecodeError:
             continue
         if isinstance(obj, dict) and "name" in obj:
@@ -278,7 +305,7 @@ def _parse_generic_json(text: str) -> List[ParsedToolCall]:
     return calls
 
 
-def parse_tool_calls(text: str) -> List[ParsedToolCall]:
+def parse_tool_calls(text: str) -> list[ParsedToolCall]:
     """Extract every tool call from a generated model response.
 
     Wrappers are tried in order of specificity; the first wrapper that
@@ -308,20 +335,20 @@ def parse_tool_calls(text: str) -> List[ParsedToolCall]:
     return _parse_generic_json(text)
 
 
-def _coerce_gt_args(args_value: Any) -> Dict[str, Any]:
+def _coerce_gt_args(args_value: JsonValue) -> dict[str, JsonValue]:
     """Normalize a ground-truth ``arguments`` field to a dict."""
     if isinstance(args_value, dict):
         return args_value
     if isinstance(args_value, str):
         try:
-            parsed = json.loads(args_value)
+            parsed: JsonValue = json.loads(args_value)
         except json.JSONDecodeError:
             return {}
         return parsed if isinstance(parsed, dict) else {}
     return {}
 
 
-def _score_one_pair(pred: ParsedToolCall | None, gt: Dict[str, Any]) -> Dict[str, float]:
+def _score_one_pair(pred: ParsedToolCall | None, gt: Mapping[str, JsonValue]) -> dict[str, float]:
     """Score a single (pred, gt) tool-call pair. ``pred`` may be ``None``."""
     metrics = {
         "has_call": 0.0,
@@ -360,9 +387,9 @@ def _score_one_pair(pred: ParsedToolCall | None, gt: Dict[str, Any]) -> Dict[str
 
 
 def compute_sample_metrics(
-    pred_calls: List[ParsedToolCall],
-    gt_calls: List[Dict[str, Any]],
-) -> Dict[str, float]:
+    pred_calls: Sequence[ParsedToolCall],
+    gt_calls: Sequence[Mapping[str, JsonValue]],
+) -> dict[str, float]:
     """Compute per-sample tool-call metrics across all GT positions.
 
     Predicted calls are aligned **positionally** against the ground-truth

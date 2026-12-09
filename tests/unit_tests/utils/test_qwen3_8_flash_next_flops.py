@@ -21,6 +21,7 @@ from nemo_automodel.components.models.qwen3_8_flash_next.config import (
     Qwen3_8_FlashNextLegacyConfig,
     Qwen3_8_FlashNextLegacyTextConfig,
     Qwen3_8_FlashNextTextConfig,
+    Qwen4MoeConfig,
 )
 from nemo_automodel.components.utils import flops_utils
 
@@ -60,6 +61,7 @@ def test_registered_for_text_multimodal_and_legacy_configs():
         Qwen3_8_FlashNextConfig,
         Qwen3_8_FlashNextLegacyTextConfig,
         Qwen3_8_FlashNextLegacyConfig,
+        Qwen4MoeConfig,
     ):
         assert flops_utils.get_flops_formula_for_hf_config(config_cls()) is flops_utils.qwen3_8_flash_next_flops
 

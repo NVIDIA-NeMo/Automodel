@@ -22,7 +22,7 @@ export NCCL_TELEMETRY_MODE=0
 UNIT_TEST=false
 CPU=false
 TEST_NAME=""
-ADDITIONAL_ARGS=""
+ADDITIONAL_ARGS=()
 SHARD_ID=""
 NUM_SHARDS=""
 
@@ -41,9 +41,9 @@ done
 # Optionally split the unit suite across several parallel CI runners. Whole test
 # files are assigned to shards, balanced by tests/unit_tests/gpu_shard_durations.json.
 # Only takes effect when both a shard index and a shard count (>1) are provided.
-SHARD_ARGS=""
+SHARD_ARGS=()
 if [[ -n "$NUM_SHARDS" && "$NUM_SHARDS" -gt 1 && -n "$SHARD_ID" ]]; then
-    SHARD_ARGS="--file-shard-id=$SHARD_ID --file-num-shards=$NUM_SHARDS"
+    SHARD_ARGS=("--file-shard-id=$SHARD_ID" "--file-num-shards=$NUM_SHARDS")
 fi
 
 if [[ "$CPU" == "false" ]]; then
@@ -53,7 +53,7 @@ if [[ "$CPU" == "false" ]]; then
     # that created an NCCL communicator segfaults on exit after every test passed.
     export NCCL_PROFILER_PLUGIN=none
 else
-    export ADDITIONAL_ARGS="--cpu"
+    ADDITIONAL_ARGS=(--cpu)
 fi
 
 if [[ "$UNIT_TEST" == "true" ]]; then
@@ -79,7 +79,6 @@ fi
 # installed when building the CI image.
 
 # Default pytest capture reports module progress and includes stdout, stderr, and logs only for failed tests.
-TEST_COMMAND=(coverage run -m pytest)
 MARKER_EXPRESSION="not pleasefixme"
 if [[ "$UNIT_TEST" == "true" ]]; then
     # CPU/Gloo tests also run in the GPU shards. Bound their host thread pools
@@ -93,20 +92,20 @@ if [[ "$UNIT_TEST" == "true" && "$CPU" == "false" ]]; then
     # Tests marked cpu_only never use CUDA, and L0_Unit_Tests_CPU already runs them.
     MARKER_EXPRESSION="not pleasefixme and not cpu_only"
 fi
+PYTEST_ARGS=(--durations 32 --durations-min=0 -m "$MARKER_EXPRESSION" --tb=short -rfE "${SHARD_ARGS[@]}" "${ADDITIONAL_ARGS[@]}")
 if [[ "$UNIT_TEST" == "true" && "$CPU" == "true" ]]; then
-    # Keep one CI job, with bounded concurrency for tests that spawn CPU ranks.
-    # File scheduling keeps module fixtures and fixed-port tests on one worker.
-    # pytest-cov collects worker coverage; coverage run alone only traces the controller.
-    TEST_COMMAND=(python -m pytest -n 2 --dist loadfile --cov --cov-config=pyproject.toml --cov-report=)
+    CPU_PYTEST=(python -m pytest --cov --cov-config=pyproject.toml --cov-report=)
+    if (( ${#SHARD_ARGS[@]} )); then
+        exec "${CPU_PYTEST[@]}" -n 2 --dist loadfile "${PYTEST_ARGS[@]}" "${TEST_DIRS[@]}"
+    fi
+
+    # The three-rank checkpoint fixture can fail Gloo subgroup setup under load.
+    checkpoint_test=tests/unit_tests/checkpoint/test_dtype_mapping_across_ranks.py
+    status=0
+    "${CPU_PYTEST[@]}" -n 4 --dist loadfile --ignore="$checkpoint_test" "${PYTEST_ARGS[@]}" "${TEST_DIRS[@]}" || status=$?
+    "${CPU_PYTEST[@]}" --cov-append "${PYTEST_ARGS[@]}" "$checkpoint_test" || status=$?
+    exit "$status"
 fi
 
-"${TEST_COMMAND[@]}" \
-    --durations 32 \
-    --durations-min=0 \
-    "${TEST_DIRS[@]}" \
-    -m "$MARKER_EXPRESSION" --tb=short -rfE \
-    $SHARD_ARGS \
-    $ADDITIONAL_ARGS
-if [[ "$UNIT_TEST" != "true" || "$CPU" != "true" ]]; then
-    coverage combine -q
-fi
+coverage run -m pytest "${PYTEST_ARGS[@]}" "${TEST_DIRS[@]}"
+coverage combine -q

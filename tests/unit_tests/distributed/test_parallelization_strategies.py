@@ -44,6 +44,7 @@ from nemo_automodel.components.models.nemotron_v3.parallelization import (
 )
 from nemo_automodel.components.models.qwen3_5 import parallelization as qwen3_5_parallelization
 from nemo_automodel.components.models.qwen3_5.parallelization import Qwen3_5ModelParallelizer
+from tests.utils.moe_config import make_moe_config
 
 
 class MockModel(nn.Module):
@@ -963,7 +964,7 @@ class TestNemotronHModelParallelizer:
         for layer, block_type in zip(model.model.layers.values(), block_types):
             setattr(layer, "block_type", block_type)
         model.config = SimpleNamespace(hidden_size=8)
-        model.model.moe_config = SimpleNamespace(n_routed_experts=4)
+        model.model.moe_config = make_moe_config(n_routed_experts=4, dim=8, moe_inter_dim=16)
 
         strategy._apply(model=model, device_mesh=mesh, activation_checkpointing=True)
 

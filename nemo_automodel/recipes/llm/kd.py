@@ -70,6 +70,7 @@ from nemo_automodel.components.loss.utils import (
     calculate_loss,
 )
 from nemo_automodel.components.models.common.packing import PackingCapabilities
+from nemo_automodel.components.training.batch import move_batch_to_device
 from nemo_automodel.components.training.model_output_utils import get_final_hidden_states
 from nemo_automodel.components.training.rng import ScopedRNG
 from nemo_automodel.components.training.signal_handler import DistributedSignalHandler
@@ -553,7 +554,7 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
             Detached tensor of shape ``[batch, sequence, vocab]`` on the teacher
             output rank, otherwise ``None`` for PP ranks without the final stage.
         """
-        batch = self.kd_mesh_bridge.move_to_device(batch)
+        batch = move_batch_to_device(batch, self.kd_mesh_bridge.device)
         sequence_length = batch["labels"].shape[1]
         cp_sharder = ContextParallelSharder(
             self.teacher_model,
@@ -632,6 +633,7 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
         num_label_tokens,
         num_batches,
         is_train: bool = True,
+        num_loops: int | None = None,
     ):
         """Run one non-PP student microbatch with KD.
 
@@ -643,6 +645,8 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
             num_label_tokens: Valid-label count across the optimizer step.
             num_batches: Number of accumulation microbatches in the step.
             is_train: Whether to run backward.
+            num_loops: The step's recurrent loop count for a looped student (:meth:`_draw_num_loops`), passed to its
+                forward; ``None`` passes none.
 
         Returns:
             Tuple of scalar tensors containing detached mixed, KL, and CE loss.
@@ -654,10 +658,7 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
         separate_teacher_logits = (
             self._get_separate_teacher_logits(batch) if getattr(self, "separate_meshes", False) else None
         )
-        batch = {
-            k: v.to(self.dist_env.device, non_blocking=True) if isinstance(v, torch.Tensor) else v
-            for k, v in batch.items()
-        }
+        batch = move_batch_to_device(batch, self.dist_env.device)
         if separate_teacher_logits is not None:
             batch["teacher_logits"] = separate_teacher_logits
         labels = batch.pop("labels")
@@ -704,6 +705,8 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
             if self.kd_ratio < 1.0 and isinstance(self.loss_fn, LinearCrossEntropy):
                 student_batch["output_hidden_states"] = True
             student_batch = filter_forward_kwargs(model, student_batch)
+            if num_loops is not None:  # only looped LMs (LoopScheduled) take num_loops
+                student_batch["num_loops"] = num_loops
             student_out = model(**student_batch)
 
             student_logits = getattr(student_out, "logits", student_out)  # shape (B, S, V)
@@ -775,14 +778,15 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
         separate_teacher_logits = (
             self._get_separate_teacher_logits(batch) if getattr(self, "separate_meshes", False) else None
         )
-        batch = {
-            k: (
-                {dk: dv.to(self.dist_env.device, non_blocking=True) for dk, dv in v.items() if dv is not None}
-                if isinstance(v, dict)
-                else (v.to(self.dist_env.device, non_blocking=True) if isinstance(v, torch.Tensor) else v)
-            )
-            for k, v in batch.items()
-        }
+        batch = move_batch_to_device(
+            {
+                key: {name: tensor for name, tensor in value.items() if tensor is not None}
+                if isinstance(value, dict)
+                else value
+                for key, value in batch.items()
+            },
+            self.dist_env.device,
+        )
         if separate_teacher_logits is not None:
             batch["teacher_logits"] = separate_teacher_logits
         # KD has not wired model-owned CP; skip the pre-embed hook explicitly.
@@ -847,7 +851,8 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
             if self.pp.info.has_last_stage:
                 loss_buffer.append(torch.sum(torch.stack(student_losses)).detach().clone())
             else:
-                loss_buffer.append(torch.tensor(0.0, device=self.dist_env.device))
+                # Filled on the device; a host scalar would synchronize the stream after the schedule.
+                loss_buffer.append(torch.zeros((), device=self.dist_env.device))
 
     def _run_train_optim_step(self, batches, max_grad_norm: float | None = None):
         """Execute a single training step.
@@ -867,6 +872,7 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
         loss_buffer = []
         num_batches = len(batches)
         self._set_moe_aux_loss_backward_scale(num_batches=num_batches, num_label_tokens=num_label_tokens)
+        num_loops = self._draw_num_loops()
 
         # number of tokens in the batch, excluding any tail padding.
         num_tokens_in_batch = torch.tensor(
@@ -876,7 +882,7 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
         num_tokens_in_batch = self._dp_allreduce(num_tokens_in_batch).item()
         for i, batch in enumerate(batches):
             local_loss, kd_loss, ce_loss = self._forward_backward_step(
-                i, batch, num_label_tokens=num_label_tokens, num_batches=num_batches
+                i, batch, num_label_tokens=num_label_tokens, num_batches=num_batches, num_loops=num_loops
             )
             loss_buffer.append(local_loss)
             self._ce_loss_buffer.append(ce_loss)
@@ -949,6 +955,7 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
                 "num_label_tokens": num_label_tokens,
                 "kd_ratio": self.kd_ratio,
                 "temperature": getattr(self.kd_loss_fn, "temperature", float("nan")),
+                **({} if num_loops is None else {"num_loops": float(num_loops)}),
             },
         )
 

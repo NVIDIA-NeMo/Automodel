@@ -1,0 +1,118 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Full-parameter SFT of Dory1.0-4B, a looped nGPT decoder, on packed SQuAD sequences with context parallelism
+# (CP=2) and FSDP2.
+#
+# Dory's context parallelism runs packed (THD) sequences through Transformer Engine attention: every document is
+# split into 2 * cp_size chunks balanced across the CP ranks; full-attention layers exchange K/V ring-wise and
+# sliding-window layers all-gather K/V. Unpacked (BSHD) batches are rejected under CP.
+#
+# To run this recipe:
+#   automodel examples/llm_finetune/dory/dory1_0_4b_squad_packed_cp2.yaml --nproc-per-node 8
+# Adjust --nproc-per-node to the number of GPUs available on your machine.
+#
+# nGPT keeps its weights on the unit hypersphere: the optimizer projects them back onto it after every step. The
+# optimizer follows the nGPT recipe: Adam without weight decay, no warmup and a cosine decay to 0.
+
+recipe: TrainFinetuneRecipeForNextTokenPrediction
+
+seed: 1111
+
+step_scheduler:
+  global_batch_size: 16
+  local_batch_size: 1  # one pack per micro-batch
+  ckpt_every_steps: 50
+  val_every_steps: 50  # will run every x number of gradient steps
+  max_steps: 100
+
+dist_env:
+  backend: nccl
+  timeout_minutes: 1
+
+model:
+  _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_pretrained
+  pretrained_model_name_or_path: nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16
+  dtype: float32  # fp32 parameters and Adam moments; FSDP2 computes in bf16
+  backend:
+    _target_: nemo_automodel.components.models.common.BackendConfig
+    attn: te  # packed sequences and context parallelism need Transformer Engine attention
+    linear: torch
+
+checkpoint:
+  enabled: true
+  checkpoint_dir: checkpoints/
+  model_save_format: safetensors
+  save_consolidated: true
+
+distributed:
+  strategy: fsdp2
+  dp_size: none
+  tp_size: 1
+  cp_size: 2
+
+  sequence_parallel: false
+
+loss_fn:
+  _target_: nemo_automodel.components.loss.masked_ce.MaskedCrossEntropy
+
+dataset:
+  _target_: nemo_automodel.components.datasets.llm.squad.make_squad_dataset
+  dataset_name: rajpurkar/squad
+  split: train
+
+packed_sequence:
+  packed_sequence_size: 4096
+
+dataloader:
+  _target_: torchdata.stateful_dataloader.StatefulDataLoader
+  collate_fn: nemo_automodel.components.datasets.utils.packed_sequence_thd_collater
+  shuffle: false
+
+validation_dataset:
+  _target_: nemo_automodel.components.datasets.llm.squad.make_squad_dataset
+  dataset_name: rajpurkar/squad
+  split: validation
+  limit_dataset_samples: 64
+
+validation_dataloader:
+  _target_: torchdata.stateful_dataloader.StatefulDataLoader
+  collate_fn: nemo_automodel.components.datasets.utils.packed_sequence_thd_collater
+
+optimizer:
+  _target_: torch.optim.Adam
+  betas: [0.9, 0.95]
+  eps: 1e-8
+  lr: 1.0e-5
+  weight_decay: 0
+
+lr_scheduler:
+  lr_warmup_steps: 0
+  lr_decay_style: cosine
+  min_lr: 0.0
+
+clip_grad_norm:
+  max_norm: 1.0
+
+# Uncomment and configure for W&B logging
+# wandb:
+#   project: <your_wandb_project>
+#   entity: <your_wandb_entity>
+#   name: <your_wandb_exp_name>
+#   save_dir: <your_wandb_save_dir>
+
+ci:
+  nemo_ci_schedule: skipped
+  cluster_tag: h100
+  recipe_owner: pzelasko

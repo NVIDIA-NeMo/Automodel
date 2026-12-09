@@ -733,6 +733,29 @@ def _apply_bias(value, bias, tokens_per_expert, permuted_probs=None, reuse_input
     return (flat_value + expanded_bias).view(shape).to(value.dtype)
 
 
+def _apply_per_expert_output(
+    per_expert_output: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    values: torch.Tensor,
+    tokens_per_expert: torch.Tensor | None,
+) -> torch.Tensor:
+    """Call a ``per_expert_output`` callback of a grouped GEMM expert path.
+
+    Args:
+        per_expert_output: Callback from expert outputs and their per-expert row counts to a tensor of the same shape.
+        values: Expert outputs [routed_tokens, hidden] grouped by local expert in ascending order, or the
+            placeholder row [hidden] or [1, hidden] of a rank that received no tokens.
+        tokens_per_expert: Integer row counts [local_experts] of the segments of ``values``, or ``None`` for the
+            placeholder row, which is computed with the first local expert.
+
+    Returns:
+        The callback's result, with the shape of ``values``.
+    """
+    if tokens_per_expert is None:
+        one_row = torch.ones(1, dtype=torch.long, device=values.device)
+        return per_expert_output(values.reshape(1, -1), one_row).reshape(values.shape)
+    return per_expert_output(values, tokens_per_expert)
+
+
 class GroupedExperts(TransposedMatrixModule, nn.Module):
     """
     Sparse MoE implementation using all-gather/reduce-scatter primitives.
@@ -870,6 +893,7 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
         weights: torch.Tensor,
         indices: torch.Tensor,
         post_expert_output: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        per_expert_output: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """
         Forward pass for the grouped experts.
@@ -886,6 +910,10 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
                 routed expert output after its down projection and before the
                 routing-weighted top-k reduction. The input and output layout is
                 ``[routed_tokens, expert_dim]``.
+            per_expert_output: Optional operation that differs per expert, applied at the same
+                point on the grouped GEMM path. It receives the expert outputs
+                ``[routed_tokens, expert_dim]``, grouped by local expert in ascending order, and
+                the row counts of those groups ``[local_experts]``.
 
         Returns:
             torch.Tensor: Output tensor after expert computation.
@@ -965,8 +993,11 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
                 n_local_experts,
                 experts_start_idx,
                 post_expert_output,
+                per_expert_output,
             )
         else:
+            if per_expert_output is not None:
+                raise ValueError("per_expert_output requires the grouped GEMM expert path")
             y = self._forward_loop(
                 x,
                 weights,
@@ -1081,18 +1112,19 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
 
     def _forward_grouped_mm(
         self,
-        x,
-        token_mask,
-        weights,
-        indices,
-        gate_and_up_projs,
-        down_projs,
-        gate_up_proj_bias,
-        down_proj_bias,
-        n_local_experts,
-        experts_start_idx,
-        post_expert_output,
-    ):
+        x: torch.Tensor,
+        token_mask: torch.Tensor,
+        weights: torch.Tensor,
+        indices: torch.Tensor,
+        gate_and_up_projs: torch.Tensor,
+        down_projs: torch.Tensor,
+        gate_up_proj_bias: torch.Tensor | None,
+        down_proj_bias: torch.Tensor | None,
+        n_local_experts: int,
+        experts_start_idx: int,
+        post_expert_output: Callable[[torch.Tensor], torch.Tensor] | None,
+        per_expert_output: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None,
+    ) -> torch.Tensor:
         """Grouped GEMM forward path using torch._grouped_mm."""
         (
             sorted_token_ids,
@@ -1156,6 +1188,8 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
 
             if post_expert_output is not None:
                 output2 = post_expert_output(output2)
+            if per_expert_output is not None:
+                output2 = _apply_per_expert_output(per_expert_output, output2, tokens_per_expert)
 
             if self.config.apply_router_weight_after_down:
                 # Chunked custom-autograd multiply (saves the raw inputs only);
@@ -1173,6 +1207,8 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
             output2 = torch.matmul(output1_, down_projs[0])
             if post_expert_output is not None:
                 output2 = post_expert_output(output2)
+            if per_expert_output is not None:
+                output2 = _apply_per_expert_output(per_expert_output, output2, None)
             if self.config.apply_router_weight_after_down:
                 y[0, 0] += output2[0]
             else:
@@ -1589,7 +1625,7 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
         self.token_dispatcher = None
         self.expert_activation = get_expert_activation_for_deepep(config)
 
-    def init_token_dispatcher(self, ep_mesh: DeviceMesh):
+    def init_token_dispatcher(self, ep_mesh: DeviceMesh, max_num_local_experts: int | None = None) -> None:
         self.ep_size = ep_mesh.size()
         self.ep_rank = ep_mesh.get_local_rank()
         ep_group = ep_mesh.get_group()
@@ -1630,6 +1666,7 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
             config=config,
             ep_group=ep_group,
             hidden_dim=self.config.expert_dim,
+            max_num_local_experts=max_num_local_experts,
         )
         if self.dispatcher_backend == "deepep":
             self._init_deepep_buffer(ep_group)
@@ -1722,6 +1759,7 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
         weights: torch.Tensor,
         indices: torch.Tensor,
         post_expert_output: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        per_expert_output: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """
         Forward pass for the grouped experts.
@@ -1737,6 +1775,9 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
             post_expert_output: Optional operation applied to dispatched expert
                 outputs with shape ``[routed_tokens, expert_dim]`` after the
                 down projection and before token combine.
+            per_expert_output: Optional operation that differs per expert, applied at the same
+                point. It receives the dispatched expert outputs ``[routed_tokens, expert_dim]``,
+                grouped by local expert, and the row counts of those groups ``[local_experts]``.
 
         Returns:
             torch.Tensor: Output tensor after expert computation.
@@ -1779,7 +1820,9 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
             # Retain bounded MLP recomputation for biased experts. Bias-free
             # dispatches use whole grouped GEMMs: small row chunks introduce
             # expensive gradient copies and redundant activation recomputation.
-            chunk_applies_router_weight = self.config.apply_router_weight_after_down and post_expert_output is None
+            chunk_applies_router_weight = (
+                self.config.apply_router_weight_after_down and post_expert_output is None and per_expert_output is None
+            )
             if self.expert_bias and not self.use_mxfp8 and gate_up_output_bytes > _EXPERT_MLP_CHUNK_BYTES:
                 output2 = _checkpointed_chunked_expert_mlp(
                     permuted_local_hidden_states,
@@ -1788,7 +1831,7 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
                     self.gate_up_proj_bias.to_local(),
                     self.down_proj_bias.to_local(),
                     tokens_per_expert_gpu,
-                    permuted_probs if post_expert_output is None else activation_probs,
+                    permuted_probs if post_expert_output is None and per_expert_output is None else activation_probs,
                     self.expert_activation,
                     chunk_applies_router_weight,
                 )
@@ -1830,7 +1873,9 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
                     # moe_tail skips the down projection's GEMM in a recompute whose combine is cached — sound
                     # only while nothing reads that output. A post-expert callback does, and would save an
                     # uninitialised tensor for its own backward, so it keeps the GEMM (review of #4395).
-                    defer_down_proj=self.dispatcher_recompute_cache == "moe_tail" and post_expert_output is None,
+                    defer_down_proj=self.dispatcher_recompute_cache == "moe_tail"
+                    and post_expert_output is None
+                    and per_expert_output is None,
                 )
         else:
             # Preserve the dispatch autograd edge even when this rank receives no
@@ -1850,6 +1895,8 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
 
         if post_expert_output is not None:
             output2 = post_expert_output(output2)
+        if per_expert_output is not None:
+            output2 = _apply_per_expert_output(per_expert_output, output2, tokens_per_expert)
 
         if self.config.apply_router_weight_after_down and not router_weight_already_applied:
             # HybridEP/DeepEP combine expects the expert activation dtype. Keep
@@ -2354,7 +2401,9 @@ class GroupedExpertsTE(nn.Module):
             else:
                 missing_keys.append(down_bias_key)
 
-    def init_token_dispatcher(self, ep_mesh: DeviceMesh, moe_mesh: DeviceMesh | None = None):
+    def init_token_dispatcher(
+        self, ep_mesh: DeviceMesh, moe_mesh: DeviceMesh | None = None, max_num_local_experts: int | None = None
+    ) -> None:
         """
         Initialize the token dispatcher for expert parallelism.
 
@@ -2362,6 +2411,8 @@ class GroupedExpertsTE(nn.Module):
 
         Args:
             ep_mesh: Device mesh for expert parallelism.
+            moe_mesh: Full MoE mesh, when it differs from ``ep_mesh``.
+            max_num_local_experts: Largest per-rank expert count over the MoE layers of this process.
         """
         from nemo_automodel.components.models.common.utils import _patch_te_modules
 
@@ -2416,6 +2467,7 @@ class GroupedExpertsTE(nn.Module):
             config=token_dispatcher_config,
             ep_group=ep_mesh.get_group(),
             hidden_dim=self.config.expert_dim,
+            max_num_local_experts=max_num_local_experts,
         )
 
     def get_pipeline_runtime_initializers(self) -> tuple[HybridEPPipelineRuntimeInitializer, ...]:

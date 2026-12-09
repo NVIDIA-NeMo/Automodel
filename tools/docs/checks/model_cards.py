@@ -30,16 +30,34 @@ from tools.docs.cards import _model_card_aliases, _model_card_paths
 def _validate_model_card_recipe_identity(repo_root: Path, card: Path) -> None:
     document = card.read_text(encoding="utf-8")
     recipe_ids: set[str] = set()
+    recipe_count = 0
     for match in re.finditer(
         "https://github\\.com/NVIDIA-NeMo/Automodel/blob/(?:main|[0-9a-f]{40})/(examples/[A-Za-z0-9_./-]+\\.yaml)",
         document,
     ):
+        recipe_count += 1
         recipe = yaml.safe_load(_read_documented_recipe(repo_root, match[1], match[0]))
         if not isinstance(recipe, dict):
             raise ValueError(f"{match[1]}: recipe must be a YAML mapping")
         recipe_ids.update(_iter_pretrained_model_ids(recipe.get("model", {})))
     metadata = yaml.safe_load(document.split("---", 2)[1])
     title = metadata["title"]
+    checkpoint_source = metadata.get("checkpoint_source")
+    if checkpoint_source is not None:
+        if checkpoint_source != "local" or metadata.get("ngc_checkpoint") is not None:
+            raise ValueError(f"{card}: checkpoint_source must be local and cannot be combined with ngc_checkpoint")
+        if not recipe_count or recipe_ids:
+            raise ValueError(f"{card}: a local checkpoint card must link local-checkpoint recipes only")
+        publisher = metadata.get("checkpoint_publisher")
+        if not isinstance(publisher, str) or re.fullmatch(r"[A-Za-z0-9_-]+", publisher) is None:
+            raise ValueError(f"{card}: a local checkpoint card requires checkpoint_publisher")
+        slug = metadata.get("slug")
+        if not isinstance(slug, str) or slug.strip("/").casefold().rsplit("/", 2)[-2:] != [
+            publisher.casefold(),
+            title.casefold(),
+        ]:
+            raise ValueError(f"{card}: local checkpoint slug must end with its publisher and model name")
+        return
     if recipe_ids:
         names = {model_id.split("/", 1)[1] for model_id in recipe_ids}
         if title not in names:

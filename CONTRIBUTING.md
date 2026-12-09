@@ -425,3 +425,13 @@ If your contribution involves documentation changes, please refer to the [Fern d
       maintained indefinitely and may be redistributed consistent with
       this project or the open source license(s) involved.
   ```
+
+## Maintainer Edits to Your Pull Request
+
+Maintainers may push small commits to your PR to get it merged faster, such as
+formatting, merge-conflict fixes, lock file updates, or small fixes from review.
+We add commits on top of yours instead of rewriting your branch, and leave a
+comment saying what changed. Pull before you push again.
+
+If you open the PR from a fork, keep "Allow edits by maintainers" checked. If
+you'd rather we didn't push to your branch, say so in the PR description.

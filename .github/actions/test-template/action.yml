@@ -55,8 +55,9 @@ inputs:
     required: false
     default: "false"
   PAT:
-    description: "GitHub Personal Access Token"
-    required: true
+    description: "Deprecated legacy input"
+    deprecationMessage: "Remove the PAT input. Tests use the supplied container image."
+    required: false
   container-image:
     description: "Container image to use for test"
     required: true
@@ -90,11 +91,17 @@ runs:
 
     - name: Start container
       shell: bash
+      env:
+        CPU_ONLY: ${{ inputs.cpu-only }}
+        FULL_MOE_MATRIX: ${{ inputs.full-moe-matrix }}
+        TEST_DATA_PATH: ${{ inputs.test-data-path }}
+        CONTAINER_IMAGE: ${{ inputs.container-image }}
+        TIMEOUT_MINUTES: ${{ inputs.timeout }}
       run: |
         echo "::group::Start test container"
 
         ARG=("")
-        if [[ "${{ inputs.cpu-only }}" == "false" ]]; then
+        if [[ "$CPU_ONLY" == "false" ]]; then
           ARG=("--runtime=nvidia --gpus all")
         fi
         if [[ "${{ contains(inputs.test-folder, 'moe') }}" == "true" ]]; then
@@ -120,26 +127,32 @@ runs:
           --env HF_HOME=/home/TestData/HF_HOME \
           --env RUN_ID=${{ github.run_id }} \
           --env TEST_DATA_DIR=/home/TestData/automodel \
-          --env NEMO_MOE_TEST_FULL_MATRIX=${{ inputs.full-moe-matrix }} \
-          --volume ${{ inputs.test-data-path }}:/home/TestData \
-          ${{ inputs.container-image }} \
+          --env NEMO_MOE_TEST_FULL_MATRIX=${FULL_MOE_MATRIX} \
+          --volume ${TEST_DATA_PATH}:/home/TestData \
+          ${CONTAINER_IMAGE} \
           bash -c "sleep \${1:?container lifetime in seconds}"
         RUN_TEST_EOF
         )
 
         echo "$cmd" | tee "retry_job.sh"
-        bash retry_job.sh $(( ${{ inputs.timeout }} * 60 + 60 ))
+        bash retry_job.sh "$(( TIMEOUT_MINUTES * 60 + 60 ))"
         echo "::endgroup::"
 
     - name: Create run-script
       id: create
       shell: bash
+      env:
+        IS_UNIT_TEST: ${{ inputs.is-unit-test }}
+        CPU_ONLY: ${{ inputs.cpu-only }}
+        TEST_FOLDER: ${{ inputs.test-folder }}
+        SHARD_ID: ${{ inputs.shard-id }}
+        NUM_SHARDS: ${{ inputs.num-shards }}
       run: |
         echo "::group::Create run-script"
-        COVERAGE_PREFIX=$([[ "${{ inputs.is-unit-test }}" == "true" ]] && echo "unit-test" || echo "e2e")
+        COVERAGE_PREFIX=$([[ "$IS_UNIT_TEST" == "true" ]] && echo "unit-test" || echo "e2e")
         echo "coverage-prefix=$COVERAGE_PREFIX" | tee -a "$GITHUB_OUTPUT"
 
-        cmd=$(cat <<'RUN_TEST_EOF'
+        cmd=$(cat <<RUN_TEST_EOF
         #!/bin/bash
 
         docker exec -t nemo_container_${{ github.run_id }} bash -c '
@@ -153,7 +166,7 @@ runs:
             export NCCL_NET=Socket
           fi
 
-          bash tests/run_test.sh --UNIT_TEST=${{ inputs.is-unit-test }} --CPU=${{ inputs.cpu-only}} --TEST_NAME=${{ inputs.test-folder }} --SHARD_ID=${{ inputs.shard-id }} --NUM_SHARDS=${{ inputs.num-shards }}
+          bash tests/run_test.sh --UNIT_TEST=${IS_UNIT_TEST} --CPU=${CPU_ONLY} --TEST_NAME=${TEST_FOLDER} --SHARD_ID=${SHARD_ID} --NUM_SHARDS=${NUM_SHARDS}
 
         '
 
@@ -166,11 +179,15 @@ runs:
 
     - name: Display launch info
       shell: bash
+      env:
+        TEST_FOLDER: ${{ inputs.test-folder }}
+        TEST_RUNNER: ${{ inputs.runner }}
+        CONTAINER_IMAGE: ${{ inputs.container-image }}
       run: |
         echo -e "\033[1;34m┌─ launching test ─────────────────────────────────────────────────────────┐\033[0m"
-        echo -e "\033[1;34m│  test      : ${{ inputs.test-folder }}\033[0m"
-        echo -e "\033[1;34m│  runner    : ${{ inputs.runner }}\033[0m"
-        echo -e "\033[1;34m│  container : ${{ inputs.container-image }}\033[0m"
+        echo -e "\033[1;34m│  test      : ${TEST_FOLDER}\033[0m"
+        echo -e "\033[1;34m│  runner    : ${TEST_RUNNER}\033[0m"
+        echo -e "\033[1;34m│  container : ${CONTAINER_IMAGE}\033[0m"
         echo -e "\033[1;34m└──────────────────────────────────────────────────────────────────────────┘\033[0m"
 
     - name: Run main script
@@ -218,20 +235,25 @@ runs:
       id: check
       shell: bash -e -u -o pipefail {0}
       if: always()
+      env:
+        COVERAGE_PREFIX: ${{ steps.create.outputs.coverage-prefix }}
+        MAIN_EXIT_CODE: ${{ steps.run-main-script.outputs.exit_code }}
+        IS_OPTIONAL: ${{ inputs.is-optional }}
+        TEST_FOLDER: ${{ inputs.test-folder }}
       run: |
         docker exec nemo_container_${{ github.run_id }} /opt/venv/bin/coverage combine || true
         docker exec nemo_container_${{ github.run_id }} /opt/venv/bin/coverage xml || true
         docker cp nemo_container_${{ github.run_id }}:/opt/Automodel/.coverage .coverage || true
         docker cp nemo_container_${{ github.run_id }}:/opt/Automodel/coverage.xml coverage.xml || true
 
-        coverage_report=coverage-${{ steps.create.outputs.coverage-prefix }}-${{ github.run_id }}-$(uuidgen)
+        coverage_report="coverage-${COVERAGE_PREFIX}-${{ github.run_id }}-$(uuidgen)"
         echo "coverage_report=$coverage_report" | tee -a "$GITHUB_OUTPUT"
 
-        EXIT_CODE=${{ steps.run-main-script.outputs.exit_code }}
+        EXIT_CODE="$MAIN_EXIT_CODE"
         IS_SUCCESS=$([[ "$EXIT_CODE" -eq 0 ]] && echo "true" || echo "false")
         IS_ALLOWED_FAILURE=false
 
-        if [[ "$IS_SUCCESS" == "false" && "${{ inputs.is-optional }}" == "true" ]]; then
+        if [[ "$IS_SUCCESS" == "false" && "$IS_OPTIONAL" == "true" ]]; then
           IS_ALLOWED_FAILURE=true
         fi
 
@@ -243,28 +265,28 @@ runs:
           echo -e "\033[1;33m╔══════════════════════════════════════════════════════════════════════════╗\033[0m"
           echo -e "\033[1;33m║                                                                          ║\033[0m"
           echo -e "\033[1;33m║   ⚠️   ALLOWED FAILURE  (exit code: ${EXIT_CODE})                        ║\033[0m"
-          echo -e "\033[1;33m║   ${{ inputs.test-folder }}\033[0m"
+          echo -e "\033[1;33m║   ${TEST_FOLDER}\033[0m"
           echo -e "\033[1;33m║                                                                          ║\033[0m"
           echo -e "\033[1;33m╚══════════════════════════════════════════════════════════════════════════╝\033[0m"
-          echo "::warning title=Result::⚠️ ${{ inputs.test-folder }} — ALLOWED FAILURE (exit $EXIT_CODE)"
+          echo "::warning title=Result::⚠️ ${TEST_FOLDER} — ALLOWED FAILURE (exit $EXIT_CODE)"
           exit 0
         elif [[ "$IS_SUCCESS" == "true" ]]; then
           echo -e "\033[1;32m╔══════════════════════════════════════════════════════════════════════════╗\033[0m"
           echo -e "\033[1;32m║                                                                          ║\033[0m"
           echo -e "\033[1;32m║   ✅  PASSED                                                             ║\033[0m"
-          echo -e "\033[1;32m║   ${{ inputs.test-folder }}\033[0m"
+          echo -e "\033[1;32m║   ${TEST_FOLDER}\033[0m"
           echo -e "\033[1;32m║                                                                          ║\033[0m"
           echo -e "\033[1;32m╚══════════════════════════════════════════════════════════════════════════╝\033[0m"
-          echo "::notice title=Result::✅ ${{ inputs.test-folder }} — PASSED"
+          echo "::notice title=Result::✅ ${TEST_FOLDER} — PASSED"
           exit 0
         else
           echo -e "\033[1;31m╔══════════════════════════════════════════════════════════════════════════╗\033[0m"
           echo -e "\033[1;31m║                                                                          ║\033[0m"
           echo -e "\033[1;31m║   ❌  FAILED  (exit code: ${EXIT_CODE})                                  ║\033[0m"
-          echo -e "\033[1;31m║   ${{ inputs.test-folder }}\033[0m"
+          echo -e "\033[1;31m║   ${TEST_FOLDER}\033[0m"
           echo -e "\033[1;31m║                                                                          ║\033[0m"
           echo -e "\033[1;31m╚══════════════════════════════════════════════════════════════════════════╝\033[0m"
-          echo "::error title=Result::❌ ${{ inputs.test-folder }} — FAILED (exit $EXIT_CODE)"
+          echo "::error title=Result::❌ ${TEST_FOLDER} — FAILED (exit $EXIT_CODE)"
           exit 1
         fi
 
