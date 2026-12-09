@@ -40,7 +40,7 @@ from nemo_automodel.components.checkpoint.checkpointing import (
     save_config,
     save_losses,
 )
-from nemo_automodel.components.checkpoint.utils import find_latest_checkpoint, resolve_restore_from_to_checkpoint_dir
+from nemo_automodel.components.checkpoint.utils import resolve_restore_from_to_checkpoint_dir
 from nemo_automodel.components.loggers.wandb_utils import init_wandb_run, suppress_wandb_log_messages
 from nemo_automodel.components.optim.optimizer import OptimizerConfig
 from nemo_automodel.recipes._typed_config import DraftCheckpointDefaults, DraftOptimizerSettings, DraftWandbSettings
@@ -329,8 +329,7 @@ class SpecDecodeRecipeBase(BaseRecipe):
             if not os.path.isdir(ckpt_dir):
                 raise FileNotFoundError(f"Checkpoint directory does not exist: {ckpt_dir}")
         else:
-            self._resolve_checkpoint_dir(self.checkpoint_config)
-            auto = find_latest_checkpoint(self.checkpoint_config.checkpoint_dir)
+            auto = self._resolve_checkpoint_dir(self.checkpoint_config)
             if auto is None:
                 return
             ckpt_dir = str(auto)

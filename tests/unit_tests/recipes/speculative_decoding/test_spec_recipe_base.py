@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import importlib
 import logging
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -491,12 +492,10 @@ def test_default_hooks():
 # --------------------------------------------------------------------------- #
 # load_checkpoint
 # --------------------------------------------------------------------------- #
-def test_load_checkpoint_restores_dp_rng_and_meta(tmp_path, monkeypatch):
+def test_load_checkpoint_restores_dp_rng_and_meta(tmp_path):
     ckpt = tmp_path / "epoch_0_step_3"
     ckpt.mkdir()
     obj, events = _make_recipe(_Recipe, tmp_path)
-    monkeypatch.setattr(_spec_recipe_base, "find_latest_checkpoint", lambda root: ckpt)
-    monkeypatch.setattr(_spec_recipe_base, "_is_checkpoint_model_config_compatible", lambda cfg, d: (True, ""))
 
     obj.load_checkpoint()
 
@@ -534,9 +533,43 @@ def test_load_checkpoint_moves_off_another_models_checkpoints(tmp_path):
     assert events == []
 
 
+@pytest.mark.parametrize("changed_setting", ["target_model_name_or_path", "draft_num_hidden_layers"])
+def test_eagle1_auto_resume_separates_draft_checkpoints_in_shared_root(tmp_path, changed_setting):
+    examples = Path(__file__).resolve().parents[4] / "examples" / "speculative" / "eagle1"
+    llama = yaml.safe_load((examples / "llama_eagle1_perfectblend.yaml").read_text())
+    qwen = yaml.safe_load((examples / "qwen3_eagle1_perfectblend.yaml").read_text())
+    other = deepcopy(llama)
+    if changed_setting == "target_model_name_or_path":
+        other["recipe_args"][changed_setting] = qwen["recipe_args"][changed_setting]
+    else:
+        other["recipe_args"][changed_setting] = llama["recipe_args"][changed_setting] + 1
+
+    foreign = tmp_path / "epoch_0_step_1"
+    foreign.mkdir()
+    (foreign / "config.yaml").write_text("model:\n  pretrained_model_name_or_path: other/model\n")
+    first, _ = _make_recipe(_Recipe, tmp_path, cfg=ConfigNode(llama))
+    first.load_checkpoint()
+    first_dir = Path(first.checkpoint_config.checkpoint_dir)
+    saved = first_dir / "epoch_0_step_1"
+    saved.mkdir(parents=True)
+    first.save_checkpoint(epoch=0, step=1)
+    (tmp_path / "LATEST").symlink_to(saved.relative_to(tmp_path), target_is_directory=True)
+
+    second, events = _make_recipe(_Recipe, tmp_path, cfg=ConfigNode(other))
+    second.load_checkpoint()
+
+    assert events == []
+    assert Path(second.checkpoint_config.checkpoint_dir).parent == tmp_path
+    assert Path(second.checkpoint_config.checkpoint_dir) != first_dir
+
+    relaunched, events = _make_recipe(_Recipe, tmp_path, cfg=ConfigNode(llama))
+    relaunched.load_checkpoint()
+    assert events == ["load_model", "load_optimizer", "load_rng_dp", ("extra_load", str(saved))]
+
+
 def test_load_checkpoint_auto_incompatible_skips(tmp_path, monkeypatch, caplog):
     obj, events = _make_recipe(_Recipe, tmp_path)
-    monkeypatch.setattr(_spec_recipe_base, "find_latest_checkpoint", lambda root: tmp_path / "ckpt")
+    monkeypatch.setattr(obj, "_resolve_checkpoint_dir", lambda config: tmp_path / "ckpt")
     monkeypatch.setattr(_spec_recipe_base, "_is_checkpoint_model_config_compatible", lambda cfg, d: (False, "x"))
 
     with caplog.at_level(logging.WARNING):
@@ -555,8 +588,6 @@ def test_load_checkpoint_missing_rng_is_tolerated(tmp_path, monkeypatch, caplog)
         raise FileNotFoundError
 
     obj.checkpointer.load_on_dp_ranks = _missing
-    monkeypatch.setattr(_spec_recipe_base, "find_latest_checkpoint", lambda root: ckpt)
-    monkeypatch.setattr(_spec_recipe_base, "_is_checkpoint_model_config_compatible", lambda cfg, d: (True, ""))
 
     with caplog.at_level(logging.WARNING):
         obj.load_checkpoint()
@@ -571,7 +602,6 @@ def test_load_checkpoint_early_returns(tmp_path, monkeypatch):
     monkeypatch.setattr(_spec_recipe_base, "resolve_restore_from_to_checkpoint_dir", lambda root, r: None)
     obj.load_checkpoint("LATEST")
     # No auto-detected checkpoint.
-    monkeypatch.setattr(_spec_recipe_base, "find_latest_checkpoint", lambda root: None)
     obj.load_checkpoint()
     # Checkpointing disabled.
     obj.checkpointer.config.enabled = False

@@ -572,7 +572,7 @@ class BaseRecipe:
 
         return model, optimizer, scheduler
 
-    def _resolve_checkpoint_dir(self, checkpoint_config: "CheckpointingConfig") -> None:
+    def _resolve_checkpoint_dir(self, checkpoint_config: "CheckpointingConfig") -> str | Path | None:
         """Move this run to a directory of its own when ``checkpoint_dir`` holds another model's checkpoints.
 
         Without ``restore_from``, a run resumes from the latest checkpoint in ``checkpoint_dir``. A
@@ -588,18 +588,28 @@ class BaseRecipe:
 
         Args:
             checkpoint_config: The checkpointer's config. Its ``checkpoint_dir`` is updated in place.
+
+        Returns:
+            The latest checkpoint in the selected directory, if any.
         """
         checkpoint_dir = os.fspath(checkpoint_config.checkpoint_dir)
         own_dir = os.path.join(checkpoint_dir, _own_checkpoint_subdir(self.cfg))
-        if find_latest_checkpoint(own_dir) is not None:
+        own_latest = find_latest_checkpoint(own_dir)
+        if own_latest is not None:
             message = f"Saving checkpoints to {own_dir}, which holds this run's checkpoints from an earlier launch."
         else:
             latest = find_latest_checkpoint(checkpoint_dir)
             if latest is None:
-                return
+                return None
             ok, reason = _is_checkpoint_model_config_compatible(self.cfg, latest)
             if ok:
-                return
+                return latest
+            # A redirected run publishes its LATEST at the configured root too.
+            # The original run can still resume from a checkpoint directly in that root.
+            if Path(os.path.abspath(latest)).parent != Path(os.path.abspath(checkpoint_dir)):
+                direct = find_latest_checkpoint(checkpoint_dir, direct_only=True)
+                if direct is not None and _is_checkpoint_model_config_compatible(self.cfg, direct)[0]:
+                    return direct
             message = (
                 f"{checkpoint_dir} holds {latest}, saved for a different model configuration ({reason}). "
                 f"This run saves its checkpoints to {own_dir} instead; set checkpoint.checkpoint_dir to "
@@ -608,6 +618,7 @@ class BaseRecipe:
         if _is_rank_0():
             logging.warning(message)
         checkpoint_config.checkpoint_dir = own_dir
+        return own_latest
 
     def load_checkpoint(self, restore_from: str | None = None):
         """
@@ -648,8 +659,7 @@ class BaseRecipe:
             self.checkpointer.lifecycle.validate_checkpoint_dir_exists(ckpt_dir, restore_from)
         else:
             # Auto-detect latest checkpoint
-            self._resolve_checkpoint_dir(self.checkpointer.config)
-            ckpt_dir = find_latest_checkpoint(self.checkpointer.config.checkpoint_dir)
+            ckpt_dir = self._resolve_checkpoint_dir(self.checkpointer.config)
             if ckpt_dir is None:
                 return
             ckpt_dir = str(ckpt_dir)
@@ -1111,6 +1121,36 @@ def _extract_model_signature(cfg: dict) -> dict:
     peft_cfg = cfg.get("peft", None)
     sig["_has_peft"] = peft_cfg is not None and isinstance(peft_cfg, dict)
 
+    recipe_args = cfg.get("recipe_args")
+    if isinstance(recipe_args, dict) and "target_model_name_or_path" in recipe_args:
+        sig["target_model_name_or_path"] = recipe_args["target_model_name_or_path"]
+        sig["draft_recipe"] = cfg.get("recipe")
+        draft_keys = (
+            "aux_layer_ids",
+            "block_size",
+            "conv_group_size",
+            "conv_kernel_size",
+            "draft_sliding_window",
+            "draft_vocab_size",
+            "eagle4",
+            "emb_dim",
+            "fc_norm",
+            "markov_head_type",
+            "markov_rank",
+            "mtp_steps",
+            "num_depths",
+            "num_draft_layers",
+            "num_query_tokens",
+            "parallel_drafting",
+            "selected_token_ids_path",
+            "selector_rank",
+            "target_layer_ids",
+            "target_num_hidden_layers",
+        )
+        sig["draft_settings"] = {
+            k: v for k, v in recipe_args.items() if v is not None and (k.startswith("draft_num_") or k in draft_keys)
+        }
+
     return sig
 
 
@@ -1121,17 +1161,20 @@ def _normalize_signature_value(v):
     """
     if v is None:
         return None
-    if isinstance(v, bool):
-        return v
+    if isinstance(v, bool) or (isinstance(v, float) and v.is_integer()):
+        return int(v)
     if isinstance(v, (int, float)):
         return v
     if isinstance(v, str):
         # YAML may round-trip numbers as strings; normalize so 32 and "32" match
         try:
-            f = float(v)
-            return int(f) if f == int(f) else f
-        except (ValueError, TypeError):
-            return v
+            return int(v)
+        except ValueError:
+            try:
+                f = float(v)
+            except ValueError:
+                return v
+            return int(f) if f.is_integer() else f
     if isinstance(v, dict):
         return {k: _normalize_signature_value(x) for k, x in v.items()}
     if isinstance(v, list):
@@ -1142,16 +1185,13 @@ def _normalize_signature_value(v):
     return v
 
 
-def _signatures_match(cur_sig: dict, ckpt_sig: dict) -> bool:
-    """Compare two model signatures with normalization so YAML round-trip does not cause false mismatches."""
-    if set(cur_sig.keys()) != set(ckpt_sig.keys()):
-        return False
-    for k in cur_sig:
-        cur_v = _normalize_signature_value(cur_sig[k])
-        ckpt_v = _normalize_signature_value(ckpt_sig[k])
-        if cur_v != ckpt_v:
-            return False
-    return True
+def _normalize_model_signature(signature: dict) -> dict:
+    """Use the same canonical values for compatibility and directory naming."""
+    text_keys = {"pretrained_model_name_or_path", "target_model_name_or_path", "draft_recipe"}
+    return {
+        key: value if key in text_keys or key == "_has_peft" else _normalize_signature_value(value)
+        for key, value in signature.items()
+    }
 
 
 def _current_config_dict(current_cfg: ConfigNode | RecipeConfig) -> dict:
@@ -1192,13 +1232,16 @@ def _own_checkpoint_subdir(current_cfg: ConfigNode | RecipeConfig) -> str:
         A directory name such as ``Qwen3-8B-1a2b3c4d``.
     """
     signature = _extract_model_signature(_current_config_dict(current_cfg))
-    normalized = {key: _normalize_signature_value(value) for key, value in signature.items()}
+    normalized = _normalize_model_signature(signature)
     digest = hashlib.sha256(json.dumps(normalized, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:8]
-    model_name = os.path.basename(str(signature.get("pretrained_model_name_or_path") or "").rstrip("/"))
+    model_path = signature.get("target_model_name_or_path") or signature.get("pretrained_model_name_or_path")
+    model_name = os.path.basename(str(model_path or "").rstrip("/"))
     return f"{re.sub(r'[^A-Za-z0-9._-]+', '_', model_name) or 'model'}-{digest}"
 
 
-def _is_checkpoint_model_config_compatible(current_cfg, ckpt_dir: str) -> tuple[bool, str]:
+def _is_checkpoint_model_config_compatible(
+    current_cfg: ConfigNode | RecipeConfig, ckpt_dir: str | Path
+) -> tuple[bool, str]:
     """
     Compare the checkpoint's saved ``config.yaml`` model signature to the
     current run's model signature.
@@ -1223,6 +1266,6 @@ def _is_checkpoint_model_config_compatible(current_cfg, ckpt_dir: str) -> tuple[
     if not ckpt_sig or not cur_sig:
         return True, "could not extract model signature (cannot validate)"
 
-    if not _signatures_match(cur_sig, ckpt_sig):
+    if _normalize_model_signature(cur_sig) != _normalize_model_signature(ckpt_sig):
         return False, f"model signature mismatch (checkpoint={ckpt_sig}, current={cur_sig})"
     return True, "model signature matches"
