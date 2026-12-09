@@ -32,6 +32,7 @@ from mistral_common.tokens.tokenizers.base import SpecialTokenPolicy
 from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
 from mistral_common.tokens.tokenizers.tekken import Tekkenizer
 from mistral_common.tokens.tokenizers.utils import download_tokenizer_from_hf_hub, get_one_valid_tokenizer_file
+from PIL import Image
 from transformers.audio_utils import load_audio_as
 from transformers.image_utils import is_pil_image
 from transformers.tokenization_utils_base import (
@@ -1751,6 +1752,50 @@ class MistralCommonBackend(PreTrainedTokenizerBase):
                 " Please consider using `tokenize=True` instead and don't encode the output manually."
             )
             return outputs
+
+    def estimate_packed_tokens(self, conversation: list[dict[str, Any]]) -> tuple[int, int]:
+        """Count a chat's tokens exactly, reading local images' sizes from their headers only.
+
+        Each local image is encoded as a 1x1 stand-in and its grid comes from the vendor's
+        resize rule on the header size, so no pixels are decoded or resized. Images without
+        another source (URLs, base64) are encoded as given.
+
+        Args:
+            conversation: Chat messages as consumed by ``apply_chat_template``. Image blocks whose
+                ``image`` is a PIL image (lazily opened handles included) or a local path count
+                from the header size; other image forms are encoded as given.
+
+        Returns:
+            Unshifted sequence length and the image-span tokens within it, counting each
+            image's rows, row breaks and end token.
+        """
+        encoder = self.tokenizer.instruct_tokenizer.image_encoder
+        stand_in = Image.new("RGB", (1, 1))
+        extra = 0
+        messages = []
+        for message in conversation:
+            content = message.get("content")
+            if isinstance(content, list):
+                items = []
+                for item in content:
+                    image = item.get("image") if isinstance(item, dict) and item.get("type") == "image" else None
+                    local = isinstance(image, (str, Path)) and os.path.isfile(image)
+                    if isinstance(image, Image.Image) or local:
+                        if local:
+                            with Image.open(image) as opened:
+                                width, height = encoder._image_to_num_tokens(opened)
+                        else:
+                            width, height = encoder._image_to_num_tokens(image)
+                        # The 1x1 stand-in encodes as one image token and the end token.
+                        extra += height * (width + 1) - 2
+                        item = {**item, "image": stand_in}
+                    items.append(item)
+                message = {**message, "content": items}
+            messages.append(message)
+        ids = self.apply_chat_template([messages], tokenize=True, return_dict=False)[0]
+        special = encoder.special_ids
+        media = sum(token in (special.img, special.img_break, special.img_end) for token in ids)
+        return len(ids) + extra, media + extra
 
     @add_end_docstrings(ENCODE_KWARGS_DOCSTRING, ENCODE_PLUS_ADDITIONAL_KWARGS_DOCSTRING)
     def __call__(
