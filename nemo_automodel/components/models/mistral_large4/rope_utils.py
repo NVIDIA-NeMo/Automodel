@@ -133,9 +133,11 @@ class FP32LayerNorm(nn.LayerNorm):
             x: Tensor of shape [..., index_dim], with arbitrary leading dimensions.
 
         Returns:
-            Independent tensor with the input shape and dtype. Parameters remain FP32.
+            Independent tensor with the input shape and dtype. Parameters compute in
+            FP32 also when FSDP gathers them in the enclosing layer's BF16.
         """
-        return F.layer_norm(x.float(), self.normalized_shape, self.weight, self.bias, self.eps).to(x.dtype)
+        weight, bias = self.weight.float(), self.bias.float()
+        return F.layer_norm(x.float(), self.normalized_shape, weight, bias, self.eps).to(x.dtype)
 
 
 class MistralLarge4RMSNorm(nn.Module):

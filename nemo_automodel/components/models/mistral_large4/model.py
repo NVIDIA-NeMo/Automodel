@@ -448,7 +448,11 @@ class MistralLarge4ForCausalLM(MistralLarge4PipelineMixin, HFCheckpointingMixin,
     supports_thd = True
     _packed_cp_attn_backends = ("tilelang",)
     _no_split_modules = ["MistralLarge4Block"]
-    _keep_in_fp32_modules_strict = ["rotary_emb", "indexer.k_norm", "mlp.gate.weight"]
+    _keep_in_fp32_modules_strict = ["rotary_emb", "mlp.gate.weight"]
+    # Strict entries become their own FSDP units. The frozen indexer runs only for sparse
+    # selections, which differ across data-parallel ranks, so a unit for its key norm would
+    # diverge the collective order. FP32LayerNorm computes in FP32 from any storage dtype.
+    _keep_in_fp32_modules = ["indexer.k_norm"]
     tie_word_embeddings_support: TieSupport = TieSupport.UNTIED_ONLY
 
     @dataclass(frozen=True)
