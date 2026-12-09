@@ -552,6 +552,7 @@ class _DionConfigBase(OptimizerConfig):
             param_groups, mesh_kwargs = build_dion_optimizer(
                 self, part, device_mesh=device_mesh, mesh_kwarg=self._mesh_kwarg
             )
+            param_groups = self._layout_param_groups(part, param_groups)
             if self.adamw_param_patterns:
                 param_groups = self._apply_adamw_param_patterns(part, param_groups)
             if self.param_group_overrides or self.adamw_param_patterns:
@@ -564,6 +565,10 @@ class _DionConfigBase(OptimizerConfig):
             opt = self._make_optimizer(param_groups, {**ctor_kwargs, **mesh_kwargs})
             optimizers.append(_with_hypersphere_projection(part, opt))
         return optimizers
+
+    def _layout_param_groups(self, model: torch.nn.Module, groups: list[_DionParamGroup]) -> list[_DionParamGroup]:
+        """Regroup Dion's layout groups by what the model's modules declare; the base config keeps them as built."""
+        return groups
 
     def _apply_adamw_param_patterns(self, model: torch.nn.Module, groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Route matching trainable parameters to Dion's auxiliary AdamW.
@@ -593,7 +598,19 @@ class _DionConfigBase(OptimizerConfig):
         for index, pattern in enumerate(self.adamw_param_patterns):
             if index not in matched:
                 logger.warning("adamw_param_patterns pattern %r matched no parameters; skipping", pattern)
+        return self._route_to_adamw(groups, selected)
 
+    def _route_to_adamw(self, groups: list[_DionParamGroup], selected: set[int]) -> list[_DionParamGroup]:
+        """Move the parameters whose ``id`` is in ``selected`` from each group to an auxiliary AdamW copy of it.
+
+        Args:
+            groups: Dion parameter-group dictionaries; ``params`` holds parameters of arbitrary shape.
+            selected: ``id`` of every parameter to route to auxiliary AdamW.
+
+        Returns:
+            The groups with each source group split in two. Groups that are already auxiliary keep their LR/WD;
+            parameters taken from a matrix group use ``scalar_lr``.
+        """
         result = []
         for source in groups:
             remaining, adamw_params = [], []
@@ -669,6 +686,10 @@ class _DionConfigBase(OptimizerConfig):
         return result + overridden
 
 
+OptimizerArgument = float | int | bool | str | tuple[float, float] | torch.distributed.DeviceMesh | None
+OptimizerParamGroup = dict[str, list[torch.Tensor] | float | bool | str]
+
+
 class _DionParamGroup(TypedDict, total=False):
     """Parameter group handed to a Dion-family optimizer.
 
@@ -677,6 +698,7 @@ class _DionParamGroup(TypedDict, total=False):
     carry ``algorithm`` with their own ``lr``, ``weight_decay`` and Adam/Lion hyperparameters.
     :meth:`_DionConfigBase._apply_param_group_overrides` adds ``lr_mult`` / ``wd_mult`` and
     :meth:`MuonConfig._spectral_norm_groups` sets ``adjust_lr``.
+    :meth:`MuonHConfig._layout_param_groups` sets ``packed_matrices``.
     """
 
     params: Required[list[torch.Tensor]]
@@ -690,6 +712,7 @@ class _DionParamGroup(TypedDict, total=False):
     adjust_lr: str | None
     lr_mult: float
     wd_mult: float
+    packed_matrices: int
 
 
 @dataclass
@@ -836,6 +859,124 @@ class MuownConfig(_DionConfigBase):
         from nemo_automodel.components.optim.muown import Muown
 
         return Muown(param_groups, **ctor_kwargs)
+
+
+@dataclass
+class MuonHConfig(MuonConfig):
+    """MuonH on constrained matrices, with configured decay on auxiliary groups.
+
+    Attention, MLP and grouped-expert matrices stay on their initial Frobenius sphere. MoE routing matrices
+    (:class:`~nemo_automodel.shared.matrix_layout.RoutingMatrixModule`) join the auxiliary optimizer at
+    ``scalar_lr``, next to the normalization gains, the embedding and the head. Each matrix of a packed parameter
+    (:class:`~nemo_automodel.shared.matrix_layout.PackedMatrixModule`, the fused expert gate and up projections) is
+    orthogonalized and constrained on its own.
+    """
+
+    adjust_lr: str | None = None
+    weight_decay: float = 0.0
+
+    def _layout_param_groups(self, model: torch.nn.Module, groups: list[_DionParamGroup]) -> list[_DionParamGroup]:
+        """Route routing matrices to auxiliary AdamW and give packed matrices their own groups.
+
+        Args:
+            model: Model part that owns the parameters in ``groups``.
+            groups: Dion parameter-group dictionaries; ``params`` holds parameters of arbitrary shape.
+
+        Returns:
+            The groups without routing matrices in a Muon group, and with every packed parameter in a Muon group
+            that carries its ``packed_matrices`` count.
+        """
+        from nemo_automodel.components.optim.hyperball import hyperball_layout
+
+        layout = hyperball_layout(model)
+        result = []
+        for source in self._route_to_adamw(groups, layout.routing):
+            if "algorithm" in source:
+                result.append(source)
+                continue
+            by_count: dict[int, list[torch.Tensor]] = {}
+            for param in source["params"]:
+                by_count.setdefault(layout.packed.get(id(param), 1), []).append(param)
+            for count in sorted(by_count):
+                group = {**source, "params": by_count[count]}
+                if count > 1:
+                    group["packed_matrices"] = count
+                result.append(group)
+        return result
+
+    def _make_optimizer(
+        self, param_groups: list[_DionParamGroup], ctor_kwargs: dict[str, OptimizerArgument]
+    ) -> torch.optim.Optimizer:
+        from nemo_automodel.components.optim.hyperball import MuonH, materialize_hyperball_radii
+
+        if self.flatten or self.adjust_lr is not None:
+            raise ValueError("MuonH requires per-matrix updates with flatten=False and adjust_lr=None.")
+        groups = [group for group in param_groups if group["params"]]
+        optimizer = MuonH(groups, **ctor_kwargs)
+        optimizer.register_state_dict_pre_hook(materialize_hyperball_radii)
+        return optimizer
+
+
+@dataclass
+class AdamHConfig(AdamWConfig):
+    """Apply AdamH to hidden matrices and each individual grouped expert.
+
+    Attention, MLP and grouped-expert matrices stay on their initial Frobenius sphere; each matrix of a packed
+    parameter (:class:`~nemo_automodel.shared.matrix_layout.PackedMatrixModule`, the fused expert gate and up
+    projections) has its own sphere. Vectors, biases, the embedding, the head and MoE routing matrices
+    (:class:`~nemo_automodel.shared.matrix_layout.RoutingMatrixModule`) are auxiliary AdamW parameters with the
+    LR and weight decay of their ``param_group_overrides`` group.
+    """
+
+    supports_megatron_fsdp_sharding: ClassVar[bool] = False
+
+    def build(
+        self, model: torch.nn.Module, *, device_mesh: DeviceMesh | None = None, is_peft: bool = False
+    ) -> list[torch.optim.Optimizer]:
+        """Preserve existing LR/WD overrides and isolate embedding, head, bias and routing groups."""
+        from nemo_automodel.components.optim.hyperball import hyperball_layout
+
+        optimizers = super().build(model, device_mesh=device_mesh, is_peft=is_peft)
+        for part, optimizer in zip(getattr(model, "parts", [model]), optimizers, strict=True):
+            excluded = {
+                id(p)
+                for module in part.modules()
+                if isinstance(module, torch.nn.Embedding)
+                for p in module.parameters()
+            }
+            layout = hyperball_layout(part)
+            excluded |= layout.routing
+            # Number of matrices in each constrained parameter; auxiliary parameters are absent.
+            matrices = {
+                id(p): layout.packed.get(id(p), 1)
+                for name, p in part.named_parameters()
+                if p.ndim >= 2 and id(p) not in excluded and "lm_head" not in name and not name.endswith("bias")
+            }
+            expanded = []
+            for group in optimizer.param_groups:
+                by_count: dict[int, list[torch.Tensor]] = {}
+                for p in group["params"]:
+                    by_count.setdefault(matrices.get(id(p), 0), []).append(p)
+                for count in sorted(by_count, key=lambda count: (count == 0, count)):
+                    split = dict(group, params=by_count[count], hyperball=count > 0)
+                    if count > 0:
+                        # Constrained matrices never decay. A zero multiplier makes the LR scheduler report that;
+                        # ``weight_decay`` itself stays, because the scheduler reads its base decay from group 0.
+                        split["wd_mult"] = 0.0
+                    if count > 1:
+                        split["packed_matrices"] = count
+                    expanded.append(split)
+            optimizer.param_groups[:] = expanded
+        return optimizers
+
+    def _build_optimizer(
+        self, params: list[torch.Tensor] | list[OptimizerParamGroup], *, foreach: bool | None = None
+    ) -> torch.optim.Optimizer:
+        from nemo_automodel.components.optim.hyperball import AdamH, materialize_hyperball_radii
+
+        optimizer = AdamH(params, **self._constructor_kwargs())
+        optimizer.register_state_dict_pre_hook(materialize_hyperball_radii)
+        return optimizer
 
 
 @dataclass
@@ -1167,6 +1308,8 @@ def _factory_accepts_foreach(factory: Callable[..., Any]) -> bool:
 # Short names accepted by :func:`build_optimizer`, mapped to their typed configs.
 OPTIMIZER_CONFIG_REGISTRY: dict[str, type[OptimizerConfig]] = {
     "adam": AdamConfig,
+    "adamh": AdamHConfig,
+    "muonh": MuonHConfig,
     "adamw": AdamWConfig,
     "fused_adam": FusedAdamConfig,
     "flash_adamw": FlashAdamWConfig,
@@ -1340,6 +1483,7 @@ __all__ = [
     "OPTIMIZER_CONFIG_REGISTRY",
     "AdamConfig",
     "AdamWConfig",
+    "AdamHConfig",
     "Dion2Config",
     "DionConfig",
     "FlashAdamWConfig",
@@ -1347,6 +1491,7 @@ __all__ = [
     "GradientSketchConfig",
     "LRSchedulerConfig",
     "MuonConfig",
+    "MuonHConfig",
     "MuownConfig",
     "NorMuonConfig",
     "OptimizerConfig",

@@ -918,6 +918,53 @@ optimizer:
 
 Each parameter joins the group of the **first** override whose `pattern` matches its name; parameters matching no pattern keep the base learning rate. A pattern that matches nothing is skipped with a warning. Standard optimizers apply `lr_mult` and `wd_mult`. Dion-family configs (Muon, NorMuon, Dion, Dion2, Muown) now apply `lr_mult` and `wd_mult` as well; previously they ignored `param_group_overrides` with a warning. Their LR/WD multipliers apply to each group's base settings, including when no LR scheduler is configured; matrix layout groups remain separate. Dion-family configs separately expose `adamw_param_patterns` to select parameters for auxiliary AdamW before applying these multipliers.
 
+### Hyperball matrix updates
+
+Use `nemo_automodel.components.optim.optimizer.AdamHConfig` or `MuonHConfig` to train FP32 master weights with [Hyperball](https://arxiv.org/abs/2606.16899). Each constrained matrix keeps the Frobenius norm it had when the optimizer first saw it; the base direction comes from Adam (AdamH) or Muon (MuonH). Set `distributed.mp_policy` to select the forward and backward compute precision separately.
+
+Which parameters are constrained:
+
+- Every trainable parameter with two or more dimensions is constrained, except `nn.Embedding` weights, parameters whose name contains `lm_head`, and biases. The last two dimensions form one matrix and leading dimensions index separate matrices, so a grouped MoE parameter `[experts, in, out]` has one sphere per expert.
+- Vectors, biases, the embedding and the output head use the auxiliary optimizer: AdamW inside AdamH, and the `scalar_opt` groups inside MuonH.
+- MoE layers built from `Gate`, `GroupedExperts` or `GroupedExpertsDeepEP` (for example Qwen3 MoE) declare two exceptions. The router weight `mlp.gate.weight` is auxiliary. The gate and up projections of a gated activation, stored together as `gate_and_up_projs` with shape `[experts, in, 2 * intermediate]`, are two matrices per expert: each half has its own sphere, and MuonH orthogonalizes each half on its own.
+- Modules that do not declare a layout follow the first rule as is. This includes routers that do not derive from `Gate` and expert storage other than the two classes above. A constrained matrix must have a nonzero initial norm; the optimizer raises on the first step otherwise.
+
+```yaml
+optimizer:
+  _target_: nemo_automodel.components.optim.optimizer.MuonHConfig
+  lr: 0.01
+  weight_decay: 0.0
+  nesterov: true
+  scalar_lr: 0.0003
+  embed_lr: 0.0003
+  lm_head_lr: 0.0003
+```
+
+`lr` is the length of each trial step relative to the matrix norm, so it is not comparable to an AdamW or Muon learning rate; tune it separately. For reference, the paper's public modded-nanogpt Track 3 runs use 0.018 for both AdamH and MuonH with a linear decay to zero. In MuonH, `scalar_lr`, `embed_lr` and `lm_head_lr` set the auxiliary learning rates, and the MoE router uses `scalar_lr`. AdamH has one `lr`; give the auxiliary parameters their own learning rate and weight decay with `param_group_overrides`, and include the router in the pattern. The LR scheduler applies `lr_mult`, so AdamH needs an `lr_scheduler` section for the auxiliary learning rate to take effect:
+
+```yaml
+optimizer:
+  _target_: nemo_automodel.components.optim.optimizer.AdamHConfig
+  lr: 0.01
+  weight_decay: 0.0
+  param_group_overrides:
+    - pattern: norm|bias|embed_tokens|lm_head|mlp\.gate\.weight
+      lr_mult: 0.03
+      wd_mult: 0.0
+```
+
+Both optimizers apply weight decay only to auxiliary groups. The optimizer state holds an `initial_radius` for every constrained parameter, with shape `[..., 1, n]` for a parameter that packs `n` matrices, and resuming a run restores it from the checkpoint.
+
+How this differs from the reference implementations:
+
+| | AutoModel | Track 3 scripts | Marin (Levanter) |
+|---|---|---|---|
+| Output head | auxiliary | auxiliary | AdamH at the matrix learning rate |
+| MoE router | auxiliary | no router | auxiliary |
+| Grouped experts | one sphere per expert matrix | no experts | one sphere per expert, or one per layer over all experts |
+| Radius | norm at the first step, stored | current norm, every step | current norm, every step |
+| MuonH direction | Dion: 5 Newton–Schulz steps in BF16 | 12 Newton–Schulz steps in BF16 | 5 Newton–Schulz steps |
+
 ### Muown for Dense and MoE Weights
 
 [Muown](https://arxiv.org/abs/2605.10797) learns each output neuron's magnitude with Adam and its matrix direction with Muon. AutoModel implements these equations locally and uses the existing optional [Dion](https://github.com/microsoft/dion) dependency for parameter batching and asynchronous scheduling. FSDP2 matrix updates use all-to-all redistribution; AdamW scalar groups use the PyTorch fused implementation. The author's Muown repository is not a runtime dependency. Install Dion through `uv sync --extra dev`.
