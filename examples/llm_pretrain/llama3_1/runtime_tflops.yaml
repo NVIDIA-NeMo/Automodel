@@ -7,11 +7,8 @@
 # Training logs and training.jsonl report tflops_per_sec and
 # tflops_per_sec_per_gpu automatically, alongside MFU. FLOPs come from the
 # existing model formula evaluated for every microbatch's actual input shape.
-# step_time includes data loading, forward/backward, optimizer work, and the
-# loss and FLOP reductions inside the optimizer step. It ends at the existing
-# loss readback without extra CUDA syncs. Between-step MoE reporting, logging,
-# validation, and checkpointing are outside the window. Pending asynchronous
-# work may overlap the next step.
+# step_time is the existing TPS and MFU measurement interval. The shared
+# throughput helper uses that same interval for TFLOPs/s.
 # These are full-parameter model FLOPs estimates; activation recomputation is
 # excluded. LoRA/frozen weights are not adjusted, and packed inputs retain the
 # estimator's dense-shape approximation. Runtime loop counts are omitted when

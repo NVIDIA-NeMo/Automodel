@@ -329,7 +329,8 @@ class TrainFinetuneRecipeForSequenceClassification(BaseRecipe):
                 scheduler.step(1)
 
         # Calculate throughput (tokens per second)
-        tps, mfu = self._step_throughput(batches, num_tokens_in_batch)
+        throughput = self._step_throughput(batches, num_tokens_in_batch)
+        tps, mfu = throughput.tps, throughput.mfu
 
         # Global summed loss over every micro-batch and DP rank, divided by the
         # same global label count as the gradient. Dividing by len(batches)
