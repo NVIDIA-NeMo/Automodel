@@ -94,6 +94,24 @@ def sparse_mla(
 
 
 @dataclass(frozen=True)
+class ValidTokens:
+    """Valid tokens of a dense selection, so FlashAttention spends no work on padding.
+
+    Attributes:
+        keys: int64 [valid_keys] ascending global positions of the valid keys.
+        queries: int64 [valid_queries] ascending local positions of the valid queries.
+        documents: int64 [1, valid_keys] 1-based document IDs of the valid keys; built once
+            per forward, so FlashAttention lays out its segments once per forward.
+        query_start: Number of valid keys before the first local query.
+    """
+
+    keys: torch.Tensor
+    queries: torch.Tensor
+    documents: torch.Tensor
+    query_start: int
+
+
+@dataclass(frozen=True)
 class SequenceLayout:
     """Local token metadata plus optional CP-global keys, all flattened in rank order.
 
@@ -103,6 +121,7 @@ class SequenceLayout:
         dense_selection: Every document is one contiguous run of at most index_topk valid
             keys, so every query selects all of its allowed keys: attention is causal within
             each document and no backend runs the indexer.
+        valid_tokens: The valid keys and local queries of a dense selection, else None.
     """
 
     positions: torch.Tensor
@@ -113,6 +132,7 @@ class SequenceLayout:
     key_valid: torch.Tensor | None = None
     key_documents: torch.Tensor | None = None
     dense_selection: bool = False
+    valid_tokens: ValidTokens | None = None
 
     @classmethod
     def from_tokens(
@@ -144,9 +164,18 @@ class SequenceLayout:
         # splits a document into several runs would separate them into different segments.
         lengths = torch.bincount(documents, minlength=2)[1:]
         runs = (F.pad(documents[1:] != documents[:-1], (1, 0), value=True) & key_valid).sum()
-        longest, split = torch.stack((lengths.max(), runs - (lengths > 0).sum())).tolist()
+        start = 0 if cp_mesh is None else cp_mesh.get_local_rank() * valid.numel()
+        longest, split, key_count, query_start, query_count = torch.stack(
+            (lengths.max(), runs - (lengths > 0).sum(), key_valid.sum(), key_valid[:start].sum(), valid.sum())
+        ).tolist()
         dense = longest <= index_topk and split == 0
-        return cls(positions, sequence_ids, valid, cp_mesh, key_ids, key_valid, documents[None], dense)
+        tokens = None
+        if dense:
+            # Stable sorts list the valid positions in order, with the counts already on the host.
+            keys = torch.argsort(~key_valid, stable=True)[:key_count]
+            queries = torch.argsort(~valid, stable=True)[:query_count]
+            tokens = ValidTokens(keys, queries, documents[keys][None], query_start)
+        return cls(positions, sequence_ids, valid, cp_mesh, key_ids, key_valid, documents[None], dense, tokens)
 
     def allowed(self, start: int, end: int) -> torch.Tensor:
         """Return an independent bool [query_tokens, key_tokens] causal document mask."""
@@ -329,18 +358,26 @@ class MistralLarge4Attention(nn.Module):
         transported = gather_tokens(torch.cat((k, v), -1), layout.cp_mesh, differentiable=True)
         k, v = transported.split((c.head_dim, c.v_head_dim), -1)
         if layout.dense_selection and self.attn_backend in ("fa3", "fa4"):
-            # Causal attention within each document, as varlen segments; padding queries are zero.
-            flash = document_causal_fa3_attention if self.attn_backend == "fa3" else document_causal_fa4_attention
-            start = 0 if layout.cp_mesh is None else layout.cp_mesh.get_local_rank() * x.shape[0]
-            out = flash(
-                q[None].transpose(1, 2),
-                k[None].transpose(1, 2),
-                v[None].transpose(1, 2),
-                q_doc_ids=layout.key_documents[:, start : start + x.shape[0]],
-                kv_doc_ids=layout.key_documents,
-                q_global_start=start,
-                scale=c.head_dim**-0.5,
-            )
+            # Causal attention within each document as varlen segments of valid tokens only;
+            # padding queries are zero and padding takes no attention work.
+            tokens = layout.valid_tokens
+            out = q.new_zeros((x.shape[0], c.num_attention_heads, c.v_head_dim))
+            if tokens.queries.numel():
+                flash = document_causal_fa3_attention if self.attn_backend == "fa3" else document_causal_fa4_attention
+                valid = flash(
+                    q.index_select(0, tokens.queries)[None].transpose(1, 2),
+                    k.index_select(0, tokens.keys)[None].transpose(1, 2),
+                    v.index_select(0, tokens.keys)[None].transpose(1, 2),
+                    q_doc_ids=tokens.documents[:, tokens.query_start : tokens.query_start + tokens.queries.numel()],
+                    kv_doc_ids=tokens.documents,
+                    q_global_start=tokens.query_start,
+                    scale=c.head_dim**-0.5,
+                )
+                out = out.index_copy(0, tokens.queries, valid[0].transpose(0, 1))
+            else:
+                # A CP rank without valid queries keeps its query and key/value gradient
+                # paths, so every peer runs the same backward collectives.
+                out = out + (q.sum() + k.sum() + v.sum()) * 0.0
         else:
             allowed = layout.allowed(0, x.shape[0])
             if not layout.dense_selection:
@@ -357,8 +394,8 @@ class MistralLarge4Attention(nn.Module):
                 attn_mask=allowed[None, None],
                 dropout_p=0.0,
                 scale=c.head_dim**-0.5,
-            )
-        return self.o_proj(out[0].transpose(0, 1).flatten(-2)), (latent, k_pe), indices
+            )[0].transpose(0, 1)
+        return self.o_proj(out.flatten(-2)), (latent, k_pe), indices
 
     def _sparse_forward(
         self,

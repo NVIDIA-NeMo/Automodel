@@ -19,8 +19,13 @@ from dataclasses import replace
 
 import pytest
 import torch
+from torch.nn import functional as F
 
+from nemo_automodel.components.models.common import BackendConfig
+from nemo_automodel.components.models.mistral_large4 import attention
+from nemo_automodel.components.models.mistral_large4.attention import MistralLarge4Attention, SequenceLayout
 from nemo_automodel.components.models.mistral_large4.model import MistralLarge4ForCausalLM
+from nemo_automodel.components.models.mistral_large4.rope_utils import MistralLarge4Rotary
 from tests.unit_tests.models.mistral_large4.math_reference import tiny_config
 
 
@@ -44,9 +49,8 @@ BACKENDS = [
 CU_SEQLENS = torch.tensor([0, 37, 101, 128])
 
 
-def model_pair(backend: str, *, index_topk: int) -> tuple[MistralLarge4ForCausalLM, MistralLarge4ForCausalLM]:
-    """Build BF16 SDPA and FlashAttention models with identical weights and the released 64+64/128 head dims."""
-    config = tiny_config(
+def flash_config(index_topk: int):
+    return tiny_config(
         dtype="bfloat16",
         hidden_size=128,
         kv_lora_rank=32,
@@ -56,13 +60,94 @@ def model_pair(backend: str, *, index_topk: int) -> tuple[MistralLarge4ForCausal
         index_head_dim=64,
         index_topk=index_topk,
     )
+
+
+def build_pair(backend: str, *, index_topk: int) -> tuple[MistralLarge4ForCausalLM, MistralLarge4ForCausalLM]:
+    """Build BF16 SDPA and FlashAttention models with identical weights and the released 64+64/128 head dims."""
     torch.manual_seed(0)
-    sdpa = MistralLarge4ForCausalLM(config)
+    sdpa = MistralLarge4ForCausalLM(flash_config(index_topk))
     sdpa.initialize_weights()
     with torch.no_grad():
         sdpa.model.rotary_emb.alpha.copy_(torch.linspace(-0.07, 0.03, 32))
-    flash = MistralLarge4ForCausalLM(config, replace(sdpa.backend, attn=backend))
+    flash = MistralLarge4ForCausalLM(flash_config(index_topk), replace(sdpa.backend, attn=backend))
     flash.load_state_dict(sdpa.state_dict())
+    return sdpa, flash
+
+
+def document_causal_oracle(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    *,
+    q_doc_ids: torch.Tensor,
+    kv_doc_ids: torch.Tensor,
+    q_global_start: int,
+    scale: float,
+) -> torch.Tensor:
+    """CPU stand-in for the FlashAttention entry point: masked SDPA over the same pattern."""
+    queries = torch.arange(query.shape[2]) + q_global_start
+    allowed = (
+        (q_doc_ids[0, :, None] == kv_doc_ids[0, None, :])
+        & (torch.arange(key.shape[2])[None, :] <= queries[:, None])
+        & (q_doc_ids[0, :, None] > 0)
+    )
+    return F.scaled_dot_product_attention(query, key, value, attn_mask=allowed[None, None], scale=scale)
+
+
+def test_valid_token_layout_lists_valid_keys_and_queries() -> None:
+    documents = torch.tensor([0, 0, 0, 1, 1, 1, 2, 2])
+    valid = torch.tensor([1, 1, 0, 1, 1, 0, 1, 0], dtype=torch.bool)
+    layout = SequenceLayout.from_tokens(torch.zeros(8, dtype=torch.long), documents, valid, None, index_topk=2)
+    assert layout.dense_selection
+    assert layout.valid_tokens.keys.tolist() == [0, 1, 3, 4, 6]
+    assert layout.valid_tokens.queries.tolist() == [0, 1, 3, 4, 6]
+    assert layout.valid_tokens.documents.tolist() == [[1, 1, 2, 2, 3]]
+    assert layout.valid_tokens.query_start == 0
+
+
+@pytest.mark.parametrize(
+    "batch",
+    [
+        pytest.param(dict(attention_mask=[[1] * 9 + [0] * 7, [0] * 5 + [1] * 11]), id="bshd-padding"),
+        pytest.param(dict(attention_mask=[[1] * 6 + [0] * 2 + [2] * 5 + [0] * 3, [1] * 16]), id="bshd-documents"),
+    ],
+)
+def test_flash_path_runs_valid_tokens_and_matches_sdpa(monkeypatch: pytest.MonkeyPatch, batch: dict) -> None:
+    monkeypatch.setattr(attention, "document_causal_fa4_attention", document_causal_oracle)
+    sdpa, flash = build_pair("fa4", index_topk=16)
+    ids = torch.randint(sdpa.config.vocab_size, (2, 16), generator=torch.Generator().manual_seed(6))
+    mask = torch.tensor(batch["attention_mask"])
+    upstream = torch.randn(2, 16, sdpa.config.vocab_size, generator=torch.Generator().manual_seed(7))
+    logits = {}
+    for name, model in (("sdpa", sdpa), ("flash", flash)):
+        logits[name] = model(ids, attention_mask=mask).logits
+        (logits[name] * upstream * mask[..., None].bool()).sum().backward()
+    keep = mask.bool()
+    torch.testing.assert_close(logits["flash"][keep], logits["sdpa"][keep], atol=2e-2, rtol=2e-2)
+    # BF16 rounding differs between the two key sets; misplaced tokens would differ by O(1).
+    flash_parameters = dict(flash.named_parameters())
+    names = [name for name, parameter in sdpa.named_parameters() if parameter.grad is not None]
+    expected = torch.cat([sdpa.get_parameter(name).grad.flatten().float() for name in names])
+    actual = torch.cat([flash_parameters[name].grad.flatten().float() for name in names])
+    assert relative_l2(actual, expected) < 1e-2
+
+
+def test_flash_path_without_valid_queries_keeps_gradient_paths() -> None:
+    config = flash_config(16)
+    module = MistralLarge4Attention(config, replace(BackendConfig(), attn="fa4"), layer_idx=0, dtype=torch.bfloat16)
+    positions = torch.zeros(4, dtype=torch.long)
+    layout = SequenceLayout.from_tokens(positions, positions, torch.zeros(4, dtype=torch.bool), None, index_topk=16)
+    x = torch.randn(4, config.hidden_size, dtype=torch.bfloat16, requires_grad=True)
+    out, _, _ = module(x, MistralLarge4Rotary(config)(positions), layout, None, None)
+    out.float().sum().backward()
+    assert not out.any()
+    for name in ("q_proj.weight", "kv_a_proj_with_mqa.weight", "kv_b_proj.weight"):
+        assert module.get_parameter(name).grad is not None, name
+
+
+def model_pair(backend: str, *, index_topk: int) -> tuple[MistralLarge4ForCausalLM, MistralLarge4ForCausalLM]:
+    """Build the pair of :func:`build_pair` on the GPU."""
+    sdpa, flash = build_pair(backend, index_topk=index_topk)
     return sdpa.cuda(), flash.cuda()
 
 
