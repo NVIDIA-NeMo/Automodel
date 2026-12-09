@@ -87,11 +87,12 @@ def stable_reference_topk(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def text_pair(
-    *, dense_layers: int, device: str
+    *, dense_layers: int, device: str, index_topk: int = SHAPE["index_topk"]
 ) -> tuple[modeling_mistral_large4.MistralLarge4TextModel, torch.nn.Linear, MistralLarge4ForCausalLM]:
     """Build the reference text model, its head and the native model with identical BF16 weights."""
+    shape = {**SHAPE, "index_topk": index_topk}
     reference_config = configuration_mistral_large4.MistralLarge4TextConfig(
-        **SHAPE,
+        **shape,
         num_key_value_heads=4,
         first_k_dense_replace=dense_layers,
         no_rope_layers=[int(not nope) for nope in NOPE],
@@ -133,7 +134,7 @@ def text_pair(
 
     native = MistralLarge4ForCausalLM(
         MistralLarge4Config(
-            **SHAPE,
+            **shape,
             first_k_dense_replace=dense_layers,
             nope_layer_flags=NOPE,
             index_sharing=INDEXERS,
@@ -164,20 +165,23 @@ def released_logits(head: torch.nn.Linear, hidden: torch.Tensor, cap: float) -> 
     return torch.tanh(head(hidden) / cap) * cap
 
 
-LayerRecord = list[tuple[torch.Tensor, torch.Tensor]]
+LayerRecord = list[tuple[torch.Tensor, torch.Tensor | None]]
 
 
 @contextmanager
 def record_layers(
     reference: modeling_mistral_large4.MistralLarge4TextModel, native: MistralLarge4ForCausalLM
 ) -> Iterator[tuple[LayerRecord, LayerRecord]]:
-    """Collect (hidden [tokens, hidden], selected keys [tokens, top-k]) per decoder layer from both models."""
+    """Collect (hidden [tokens, hidden], selected keys [tokens, top-k] or None) per decoder layer from both models."""
     reference_outputs: LayerRecord = []
     native_outputs: LayerRecord = []
 
     def keep(outputs: LayerRecord, index: int) -> Callable[..., None]:
         def hook(module: torch.nn.Module, args: tuple, output: tuple) -> None:
-            outputs.append((output[0].detach().reshape(TOKENS, -1), output[index].detach().reshape(TOKENS, -1)))
+            keys = output[index]
+            outputs.append(
+                (output[0].detach().reshape(TOKENS, -1), None if keys is None else keys.detach().reshape(TOKENS, -1))
+            )
 
         return hook
 
@@ -190,10 +194,15 @@ def record_layers(
             handle.remove()
 
 
+# A budget of TOKENS keys keeps every allowed key, so the native model skips the indexer.
+SELECTIONS = [pytest.param(SHAPE["index_topk"], id="sparse"), pytest.param(TOKENS, id="dense")]
+
+
+@pytest.mark.parametrize("index_topk", SELECTIONS)
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.usefixtures("stable_reference_topk")
-def test_text_forward_matches_reference_bitwise(device: str) -> None:
-    reference, head, native = text_pair(dense_layers=1, device=device)
+def test_text_forward_matches_reference_bitwise(device: str, index_topk: int) -> None:
+    reference, head, native = text_pair(dense_layers=1, device=device, index_topk=index_topk)
     ids = torch.randint(SHAPE["vocab_size"], (1, TOKENS), generator=torch.Generator().manual_seed(1)).to(device)
     with torch.no_grad(), record_layers(reference, native) as (reference_layers, native_layers):
         hidden = reference(input_ids=ids, attention_mask=torch.ones_like(ids)).last_hidden_state
@@ -205,6 +214,9 @@ def test_text_forward_matches_reference_bitwise(device: str) -> None:
         zip(reference_layers, native_layers)
     ):
         assert torch.equal(native_hidden, reference_hidden), f"layer {layer} hidden states"
+        if index_topk >= TOKENS:
+            assert native_keys is None, f"layer {layer} ran the indexer for a dense selection"
+            continue
         for query in range(TOKENS):
             # The reference pads short rows with masked future keys; the native selector uses -1.
             expected_keys = {key for key in reference_keys[query].tolist() if key <= query}
@@ -213,12 +225,13 @@ def test_text_forward_matches_reference_bitwise(device: str) -> None:
     assert torch.equal(actual, expected)
 
 
+@pytest.mark.parametrize("index_topk", SELECTIONS)
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.usefixtures("stable_reference_topk")
-def test_text_gradients_match_reference_bitwise_without_routed_experts(device: str) -> None:
+def test_text_gradients_match_reference_bitwise_without_routed_experts(device: str, index_topk: int) -> None:
     # Routed experts are excluded: their weight-gradient GEMMs and token
     # scatter accumulate in kernel-dependent order in either implementation.
-    reference, head, native = text_pair(dense_layers=LAYERS, device=device)
+    reference, head, native = text_pair(dense_layers=LAYERS, device=device, index_topk=index_topk)
     ids = torch.randint(SHAPE["vocab_size"], (1, TOKENS), generator=torch.Generator().manual_seed(2)).to(device)
     upstream = torch.randn(1, TOKENS, SHAPE["vocab_size"], generator=torch.Generator().manual_seed(3)).to(device)
     hidden = reference(input_ids=ids, attention_mask=torch.ones_like(ids)).last_hidden_state

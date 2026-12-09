@@ -12,14 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""FlashAttention 4 (``flash_attn.cute``) helpers for models that support ``BackendConfig.attn = "fa4"``.
+"""FlashAttention 4 (``flash_attn.cute``) and 3 (``flash_attn_interface``) helpers for ``BackendConfig.attn``.
 
 * :func:`import_fa4_modules` imports the optional FA4/CuTe modules with one clear error when they are missing.
 * :func:`causal_fa4_attention` runs plain causal attention.
 * :func:`document_causal_fa4_attention` runs causal, per-document attention of a contiguous query shard against the
-  global keys (packed sequences, and context parallelism with contiguous shards). It is expressed as FA4 varlen
-  segments, so no mask is materialized or evaluated per element and unequal QK/V head dims (e.g. MLA's 192/128) run
-  without padding:
+  global keys (packed sequences, and context parallelism with contiguous shards), and
+  :func:`document_causal_fa3_attention` runs the same pattern with the Hopper FA3 kernels. Both are expressed as
+  varlen segments, so no mask is materialized or evaluated per element and unequal QK/V head dims (e.g. MLA's
+  192/128) run without padding:
 
   - Every document run of a row (padding runs included) is split at the end of the local query shard.
   - A piece that overlaps the shard contributes its overlapping queries and all of its keys; FA4's causal mask is
@@ -69,6 +70,17 @@ def _load_fa4() -> tuple[Callable, Callable]:
     """Import the FA4 dense and varlen entry points once."""
     (interface,) = import_fa4_modules("flash_attn.cute.interface")
     return interface.flash_attn_func, interface.flash_attn_varlen_func
+
+
+@functools.cache
+def _load_fa3_varlen() -> Callable:
+    """Import the FA3 varlen entry point once; it returns the output tensor alone."""
+    available, interface = safe_import("flash_attn_interface")
+    if not available:
+        raise ImportError(
+            "backend.attn='fa3' requires FlashAttention 3 (flash_attn_interface), which is built for Hopper (SM90)."
+        )
+    return interface.flash_attn_varlen_func
 
 
 def _varlen_segments(kv_doc_ids: torch.Tensor, q_length: int, q_global_start: int) -> tuple[list[int], list[int]]:
@@ -165,12 +177,68 @@ def document_causal_fa4_attention(
         Tensor of shape [batch, heads, query_sequence, v_head_dim]; padding queries are zero.
     """
     flash_attn_varlen_func = _load_fa4()[1]
+    return _document_causal_varlen_attention(
+        lambda *args, **kwargs: flash_attn_varlen_func(*args, **kwargs)[0],
+        query,
+        key,
+        value,
+        q_doc_ids=q_doc_ids,
+        kv_doc_ids=kv_doc_ids,
+        q_global_start=q_global_start,
+        scale=scale,
+    )
+
+
+def document_causal_fa3_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    *,
+    q_doc_ids: torch.Tensor,
+    kv_doc_ids: torch.Tensor,
+    q_global_start: int,
+    scale: float,
+) -> torch.Tensor:
+    """Run :func:`document_causal_fa4_attention`'s pattern, with the same contract, on FA3 (Hopper) kernels."""
+    return _document_causal_varlen_attention(
+        _load_fa3_varlen(),
+        query,
+        key,
+        value,
+        q_doc_ids=q_doc_ids,
+        kv_doc_ids=kv_doc_ids,
+        q_global_start=q_global_start,
+        scale=scale,
+    )
+
+
+def _document_causal_varlen_attention(
+    varlen_attention: Callable[..., torch.Tensor],
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    *,
+    q_doc_ids: torch.Tensor,
+    kv_doc_ids: torch.Tensor,
+    q_global_start: int,
+    scale: float,
+) -> torch.Tensor:
+    """Lay out document segments once per step and run one causal varlen call.
+
+    Args:
+        varlen_attention: FlashAttention varlen function returning the output [tokens, heads, v_head_dim].
+        query, key, value, q_doc_ids, kv_doc_ids, q_global_start, scale: As in
+            :func:`document_causal_fa4_attention`.
+
+    Returns:
+        Tensor of shape [batch, heads, query_sequence, v_head_dim]; padding queries are zero.
+    """
     cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k = _varlen_layout(
         q_doc_ids, kv_doc_ids, q_global_start=q_global_start
     )
     batch_size, heads, q_length, _ = query.shape
     k_length = key.shape[2]
-    output, _ = flash_attn_varlen_func(
+    output = varlen_attention(
         query.transpose(1, 2).reshape(batch_size * q_length, heads, -1),
         key.transpose(1, 2).reshape(batch_size * k_length, heads, -1),
         value.transpose(1, 2).reshape(batch_size * k_length, heads, -1),

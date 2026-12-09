@@ -418,6 +418,30 @@ def test_absorbed_sparse_algebra_matches_expanded_attention_all_gradients(
         assert len(nonzero_kvb_lora) == 8  # A and B in all four source/consumer layers.
 
 
+@pytest.mark.parametrize(
+    "docs",
+    [
+        # Document 1 has three valid keys, within index_topk=3, but padding splits it into two runs.
+        pytest.param([1, 1, 0, 1, 2, 2, 2, 0], id="padding-splits-a-document"),
+        # Document 1 has five valid keys, beyond index_topk=3.
+        pytest.param([1, 1, 1, 1, 1, 2, 2, 0], id="document-beyond-the-budget"),
+    ],
+)
+def test_absorbed_sparse_algebra_matches_expanded_attention_for_indexer_selections(
+    monkeypatch: pytest.MonkeyPatch, docs: list[int]
+) -> None:
+    torch.manual_seed(911)
+    reference = make_sparse_model(dtype=torch.float32, backend="sdpa")
+    model = copy.deepcopy(reference)
+    for block in model.model.layers:
+        block.self_attn.attn_backend = "tilelang"
+    monkeypatch.setattr(attention, "sparse_mla", dense_latent_oracle)
+    ids = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]])
+    kwargs = dict(attention_mask=torch.tensor([docs]))
+    expected = reference(ids, **kwargs).logits
+    torch.testing.assert_close(model(ids, **kwargs).logits, expected, atol=2e-6, rtol=2e-5)
+
+
 def test_sparse_backend_capability_and_dimension_rejection() -> None:
     from types import SimpleNamespace
 

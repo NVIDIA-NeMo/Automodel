@@ -45,7 +45,6 @@ from nemo_automodel.components.models.mistral_large4.attention import (
 from nemo_automodel.components.models.mistral_large4.config import MistralLarge4Config
 from nemo_automodel.components.models.mistral_large4.context_parallel import (
     CPBatch,
-    gather_tokens,
     prepare_cp_inputs,
     shifted_cp_loss,
 )
@@ -66,7 +65,8 @@ class MistralLarge4LayerState:
     Attributes:
         shared_kv: Source-layer IDs mapped to latent [tokens, latent_dim] and
             rotated key [tokens, rotary_dim] tensors; NoPE keys have width zero.
-        indices: Optional int64 [tokens, min(index_topk, tokens)] selected keys.
+        indices: Optional int64 [tokens, min(index_topk, tokens)] selected keys;
+            None when the selection is dense (every allowed key).
     """
 
     shared_kv: dict[int, tuple[torch.Tensor, torch.Tensor]]
@@ -214,20 +214,21 @@ class MistralLarge4PipelineMixin:
                     f"Mistral Large 4 PP state expected {meta.shape}/{meta.dtype}, got {tensor.shape}/{tensor.dtype}"
                 )
         positions, documents, valid = tensors[0].reshape(-1, 3).unbind(-1)
-        layout = SequenceLayout(
+        layout = SequenceLayout.from_tokens(
             positions,
             documents,
             valid.bool(),
             self.cp_mesh,
-            gather_tokens(documents, self.cp_mesh, differentiable=False),
-            gather_tokens(valid.bool(), self.cp_mesh, differentiable=False),
+            index_topk=self.config.index_topk,
         )
         sources = self._pipeline_live_sources(boundary)
         cache = {}
         for source, tensor in zip(sources, tensors[1 : 1 + len(sources)], strict=True):
             flat = tensor.flatten(0, 1)
             cache[source] = (flat[:, : self.config.kv_lora_rank], flat[:, self.config.kv_lora_rank :])
-        indices = tensors[-1].flatten(0, 1) if self.config.index_sharing[boundary] == "shared" else None
+        # A dense selection keeps every allowed key; its transported slot holds -1 placeholders.
+        shared = self.config.index_sharing[boundary] == "shared" and not layout.dense_selection
+        indices = tensors[-1].flatten(0, 1) if shared else None
         return layout, MistralLarge4LayerState(cache, indices)
 
     def _finish_pipeline_stage(
@@ -261,9 +262,14 @@ class MistralLarge4PipelineMixin:
         for source in self._pipeline_live_sources(boundary):
             tensors.append(torch.cat(state.shared_kv[source], -1).reshape(batch, sequence, -1))
         if self.config.index_sharing[boundary] == "shared":
-            if state.indices is None:
+            if state.indices is not None:
+                tensors.append(state.indices.reshape(batch, sequence, -1).clone())
+            elif layout.dense_selection:
+                # Dense selections are implicit; the fixed-shape slot carries -1 placeholders.
+                slot = self._pipeline_boundary_metas(boundary, batch=batch, sequence=sequence, dtype=hidden.dtype)[-1]
+                tensors.append(torch.full(slot.shape, -1, device=hidden.device, dtype=slot.dtype))
+            else:
                 raise ValueError("Mistral Large 4 PP cannot forward missing IndexShare selections")
-            tensors.append(state.indices.reshape(batch, sequence, -1).clone())
         return tuple(tensors)
 
 
@@ -345,7 +351,7 @@ class MistralLarge4Block(nn.Module):
         layout: SequenceLayout,
         shared_kv: tuple[torch.Tensor, torch.Tensor] | None,
         indices: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor], torch.Tensor | None]:
         """Run one block with immutable sharing inputs, safe for recomputation.
 
         Args:
@@ -357,7 +363,8 @@ class MistralLarge4Block(nn.Module):
             indices: Optional preceding int64 [tokens, min(topk, tokens)] selection.
 
         Returns:
-            Hidden [tokens, hidden], KV pair and selected indices in input layouts.
+            Hidden [tokens, hidden], KV pair and selected indices in input layouts
+            (None for a dense selection).
             Shared KV/indices may alias inputs and are never modified.
         """
         update, kv, selected = self.self_attn(self.input_layernorm(x), tables, layout, shared_kv, indices)
@@ -433,7 +440,7 @@ class MistralLarge4ForCausalLM(MistralLarge4PipelineMixin, HFCheckpointingMixin,
     config_class = MistralLarge4Config
     base_model_prefix = "model"
     _supports_sdpa = True
-    _owns_cp_attention = True  # Both supported backends own their CP KV transport.
+    _owns_cp_attention = True  # Every supported backend owns its CP KV transport.
     supports_thd = True
     _packed_cp_attn_backends = ("tilelang",)
     _no_split_modules = ["MistralLarge4Block"]
@@ -442,7 +449,7 @@ class MistralLarge4ForCausalLM(MistralLarge4PipelineMixin, HFCheckpointingMixin,
 
     @dataclass(frozen=True)
     class ModelCapabilities:
-        """SDPA and TileLang CP support BSHD; packed THD CP requires TileLang."""
+        """SDPA, FlashAttention and TileLang CP support BSHD; packed THD CP requires TileLang."""
 
         supports_tp: bool = False
         supports_cp: bool = True
@@ -473,7 +480,7 @@ class MistralLarge4ForCausalLM(MistralLarge4PipelineMixin, HFCheckpointingMixin,
         # dtype, as released). Only torch_fp32 is accepted, so another requested kernel is
         # rejected instead of silently ignored.
         if (
-            self.backend.attn not in ("sdpa", "tilelang")
+            self.backend.attn not in ("sdpa", "tilelang", "fa3", "fa4")
             or self.backend.linear != "torch"
             or self.backend.rms_norm != "torch_fp32"
             or self.backend.rope != "torch"
@@ -483,7 +490,7 @@ class MistralLarge4ForCausalLM(MistralLarge4PipelineMixin, HFCheckpointingMixin,
             or self.backend.te_fp8 is not None
         ):
             raise ValueError(
-                "Large 4 requires sdpa or tilelang, torch linear/rope, torch_fp32 RMSNorm, torch/torch or torch_mm with torch/hybridep experts/dispatcher, and no FP8 compute or RoPE fusion"
+                "Large 4 requires sdpa, tilelang, fa3 or fa4, torch linear/rope, torch_fp32 RMSNorm, torch/torch or torch_mm with torch/hybridep experts/dispatcher, and no FP8 compute or RoPE fusion"
             )
         dtype = dtype_from_str(config.dtype, torch.float32)
         if dtype not in (torch.float32, torch.bfloat16):
@@ -492,6 +499,8 @@ class MistralLarge4ForCausalLM(MistralLarge4PipelineMixin, HFCheckpointingMixin,
             dtype != torch.bfloat16 or config.kv_lora_rank != 512 or config.qk_rope_head_dim != 64
         ):
             raise ValueError("Mistral TileLang requires BF16, kv_lora_rank=512 and qk_rope_head_dim=64")
+        if self.backend.attn in ("fa3", "fa4") and dtype != torch.bfloat16:
+            raise ValueError("Mistral FlashAttention requires BF16")
         if self.backend.dispatcher == "hybridep" and dtype != torch.bfloat16:
             raise ValueError("Mistral HybridEP requires BF16 model storage and compute")
         self.backend = replace(self.backend, gate_precision=torch.float32)
@@ -737,13 +746,12 @@ class MistralLarge4ForCausalLM(MistralLarge4PipelineMixin, HFCheckpointingMixin,
             ):
                 raise ValueError("position_ids must be nonnegative integers matching input token axes")
             positions = position_ids.reshape(-1).to(device)
-        layout = SequenceLayout(
+        layout = SequenceLayout.from_tokens(
             positions,
             doc,
             valid,
             self.cp_mesh,
-            gather_tokens(doc, self.cp_mesh, differentiable=False),
-            gather_tokens(valid, self.cp_mesh, differentiable=False),
+            index_topk=self.config.index_topk,
         )
         hidden, state = self.model(hidden.reshape(count, -1), layout)
         hidden = hidden.reshape(batch, length, -1)

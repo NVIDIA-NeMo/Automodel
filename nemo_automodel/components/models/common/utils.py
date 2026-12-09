@@ -588,7 +588,7 @@ class MoKBackendConfig:
         )
 
 
-AttentionBackend = Literal["torch", "te", "sdpa", "flex", "eager", "tilelang", "cudnn", "fa4", "magi", "triton"]
+AttentionBackend = Literal["torch", "te", "sdpa", "flex", "eager", "tilelang", "cudnn", "fa3", "fa4", "magi", "triton"]
 
 
 @dataclass(kw_only=True)
@@ -596,8 +596,8 @@ class BackendConfig:
     """Backend configuration for model components.
 
     Attributes:
-        attn: Attention backend ("torch", "te", "sdpa", "flex", "eager", "tilelang", "cudnn", "fa4", "magi", or
-            "triton").
+        attn: Attention backend ("torch", "te", "sdpa", "flex", "eager", "tilelang", "cudnn", "fa3", "fa4", "magi",
+            or "triton").
             For Inkling 2, "triton" selects the Triton kernels of its learned-relative attention on
             CUDA; CPU execution retains the PyTorch numerical oracle.
             "fa4" selects native FlashAttention-4 (CuTe) and requires an
@@ -618,6 +618,9 @@ class BackendConfig:
             numerical oracle. For Kimi K3, "fa4" runs MLA through FlashAttention 4 (varlen,
             with and without context parallelism). "fa4" requires the optional
             flash_attn.cute package; models without an FA4 path reject it.
+            For Mistral Large 4, "fa3" (Hopper, flash_attn_interface) and "fa4" run
+            document-causal varlen attention whenever every document fits the DSA
+            top-k budget, and fall back to masked SDPA for longer documents.
         sparse_attn: Sparse-attention backend. "generic" preserves each model's
             existing sparse mask plus ``attn`` path; "msa" selects the optional
             SM100 MSA kernels a model provides for its sparse layers only.

@@ -22,6 +22,7 @@ from torch import nn
 from torch.distributed.device_mesh import DeviceMesh
 from torch.nn import functional as F
 
+from nemo_automodel.components.attention.fa4 import document_causal_fa3_attention, document_causal_fa4_attention
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.glm_moe_dsa.optimized_kernels import (
     is_dsa_kernel_available,
@@ -94,7 +95,15 @@ def sparse_mla(
 
 @dataclass(frozen=True)
 class SequenceLayout:
-    """Local token metadata plus optional CP-global keys, all flattened in rank order."""
+    """Local token metadata plus optional CP-global keys, all flattened in rank order.
+
+    Attributes:
+        key_documents: Optional int64 [1, key_tokens] 1-based key document IDs, 0 for
+            padding, built once per forward; their runs are the documents' key segments.
+        dense_selection: Every document is one contiguous run of at most index_topk valid
+            keys, so every query selects all of its allowed keys: attention is causal within
+            each document and no backend runs the indexer.
+    """
 
     positions: torch.Tensor
     sequence_ids: torch.Tensor
@@ -102,6 +111,42 @@ class SequenceLayout:
     cp_mesh: DeviceMesh | None = None
     key_sequence_ids: torch.Tensor | None = None
     key_valid: torch.Tensor | None = None
+    key_documents: torch.Tensor | None = None
+    dense_selection: bool = False
+
+    @classmethod
+    def from_tokens(
+        cls,
+        positions: torch.Tensor,
+        sequence_ids: torch.Tensor,
+        valid: torch.Tensor,
+        cp_mesh: DeviceMesh | None,
+        *,
+        index_topk: int,
+    ) -> "SequenceLayout":
+        """Gather CP key metadata and decide whether DSA selection is dense.
+
+        Args:
+            positions: Integer document-relative positions [tokens], CP-local.
+            sequence_ids: Nonnegative integer document IDs [tokens], CP-local.
+            valid: Bool validity [tokens], CP-local.
+            cp_mesh: Optional CP mesh whose ranks hold contiguous shards.
+            index_topk: DSA selection budget per query.
+
+        Returns:
+            Layout with CP-global key documents and validity [CP * tokens]. Every CP rank
+            derives the same dense flag from the same global keys, with one host sync.
+        """
+        key_ids = gather_tokens(sequence_ids, cp_mesh, differentiable=False)
+        key_valid = gather_tokens(valid, cp_mesh, differentiable=False)
+        documents = torch.where(key_valid, key_ids + 1, 0)
+        # A query's allowed keys are its document's valid keys up to itself. Padding that
+        # splits a document into several runs would separate them into different segments.
+        lengths = torch.bincount(documents, minlength=2)[1:]
+        runs = (F.pad(documents[1:] != documents[:-1], (1, 0), value=True) & key_valid).sum()
+        longest, split = torch.stack((lengths.max(), runs - (lengths > 0).sum())).tolist()
+        dense = longest <= index_topk and split == 0
+        return cls(positions, sequence_ids, valid, cp_mesh, key_ids, key_valid, documents[None], dense)
 
     def allowed(self, start: int, end: int) -> torch.Tensor:
         """Return an independent bool [query_tokens, key_tokens] causal document mask."""
@@ -152,8 +197,6 @@ class MistralLarge4Indexer(nn.Module):
             missing keys. Selection is discrete and carries no LM-loss gradient.
             This floating baseline does not round queries/keys to serving FP8.
         """
-        if any(p.requires_grad for p in self.parameters()):
-            raise ValueError("DSA indexer must remain frozen until its training objective is specified")
         c = self.config
         q = self.wq_b(self.q_input_norm(x)).unflatten(-1, (c.index_n_heads, c.index_head_dim))
         k = self.k_norm(self.wk(x))
@@ -228,8 +271,8 @@ class MistralLarge4Attention(nn.Module):
         layout: SequenceLayout,
         shared_kv: tuple[torch.Tensor, torch.Tensor] | None,
         indices: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
-        """Run selected sparse MLA or the expanded-KV SDPA reference (including LoRA).
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor], torch.Tensor | None]:
+        """Run selected sparse MLA, expanded-KV FlashAttention or the SDPA reference (including LoRA).
 
         Args:
             x: Floating tensor [tokens, hidden].
@@ -238,12 +281,13 @@ class MistralLarge4Attention(nn.Module):
             shared_kv: Optional source latent [tokens, latent_dim] and rotated
                 keys [tokens, rotary_dim], or [tokens, 0] for NoPE. Never detached.
             indices: Optional preceding full indexer's int64 selected keys
-                [tokens, min(topk, tokens)], with -1 padding.
+                [tokens, min(topk, tokens)], with -1 padding; None for a dense selection.
 
         Returns:
             Output [tokens, hidden], latent/rotary pair in shared_kv layouts,
-            and selected keys in indices layout. KV and indices may alias inputs;
-            none of the inputs are modified. KV sharing stays local to each CP shard.
+            and selected keys in indices layout, or None for a dense selection.
+            KV and indices may alias inputs; none of the inputs are modified.
+            KV sharing stays local to each CP shard.
         """
         c = self.config
         q = self.q_proj(x).unflatten(-1, (c.num_attention_heads, c.head_dim))
@@ -262,10 +306,16 @@ class MistralLarge4Attention(nn.Module):
         if self.use_rope:
             q = torch.cat((q[..., : self.nope_dim], apply_interleaved_rope(q[..., self.nope_dim :], tables)), -1)
         q = self.ssmax(q, (layout.positions.float() + 1).log())
-        if self.indexer is not None:
-            indices = self.indexer(x, tables, layout)
-        if indices is None:
-            raise ValueError("IndexShare requires preceding full-layer indices")
+        # Checked on every forward, also when a dense selection skips the indexer.
+        if self.indexer is not None and any(p.requires_grad for p in self.indexer.parameters()):
+            raise ValueError("DSA indexer must remain frozen until its training objective is specified")
+        if layout.dense_selection:
+            indices = None
+        else:
+            if self.indexer is not None:
+                indices = self.indexer(x, tables, layout)
+            if indices is None:
+                raise ValueError("IndexShare requires preceding full-layer indices")
         if self.attn_backend == "tilelang":
             out = self._sparse_forward(q, latent, k_pe, indices, layout)
             return self.o_proj(out.flatten(-2)), (latent, k_pe), indices
@@ -278,20 +328,36 @@ class MistralLarge4Attention(nn.Module):
         # keys/values. Remote query gradients return to their producing CP rank.
         transported = gather_tokens(torch.cat((k, v), -1), layout.cp_mesh, differentiable=True)
         k, v = transported.split((c.head_dim, c.v_head_dim), -1)
-        # scatter_add correctly handles multiple -1 slots clamped to zero.
-        mask = torch.zeros((x.shape[0], k.shape[0]), device=x.device, dtype=torch.int32)
-        mask.scatter_add_(1, indices.clamp_min(0), (indices >= 0).to(torch.int32))
-        allowed = mask.bool() & layout.allowed(0, x.shape[0])
-        # One batched [1, heads, tokens, dim] call, as in the released implementation: the fused
-        # kernel accumulates key/value gradients over all queries before rounding them once.
-        out = F.scaled_dot_product_attention(
-            q[None].transpose(1, 2),
-            k[None].transpose(1, 2),
-            v[None].transpose(1, 2),
-            attn_mask=allowed[None, None],
-            dropout_p=0.0,
-            scale=c.head_dim**-0.5,
-        )
+        if layout.dense_selection and self.attn_backend in ("fa3", "fa4"):
+            # Causal attention within each document, as varlen segments; padding queries are zero.
+            flash = document_causal_fa3_attention if self.attn_backend == "fa3" else document_causal_fa4_attention
+            start = 0 if layout.cp_mesh is None else layout.cp_mesh.get_local_rank() * x.shape[0]
+            out = flash(
+                q[None].transpose(1, 2),
+                k[None].transpose(1, 2),
+                v[None].transpose(1, 2),
+                q_doc_ids=layout.key_documents[:, start : start + x.shape[0]],
+                kv_doc_ids=layout.key_documents,
+                q_global_start=start,
+                scale=c.head_dim**-0.5,
+            )
+        else:
+            allowed = layout.allowed(0, x.shape[0])
+            if not layout.dense_selection:
+                # scatter_add correctly handles multiple -1 slots clamped to zero.
+                mask = torch.zeros((x.shape[0], k.shape[0]), device=x.device, dtype=torch.int32)
+                mask.scatter_add_(1, indices.clamp_min(0), (indices >= 0).to(torch.int32))
+                allowed = mask.bool() & allowed
+            # One batched [1, heads, tokens, dim] call, as in the released implementation: the fused
+            # kernel accumulates key/value gradients over all queries before rounding them once.
+            out = F.scaled_dot_product_attention(
+                q[None].transpose(1, 2),
+                k[None].transpose(1, 2),
+                v[None].transpose(1, 2),
+                attn_mask=allowed[None, None],
+                dropout_p=0.0,
+                scale=c.head_dim**-0.5,
+            )
         return self.o_proj(out[0].transpose(0, 1).flatten(-2)), (latent, k_pe), indices
 
     def _sparse_forward(
@@ -299,7 +365,7 @@ class MistralLarge4Attention(nn.Module):
         q: torch.Tensor,
         latent: torch.Tensor,
         k_pe: torch.Tensor,
-        indices: torch.Tensor,
+        indices: torch.Tensor | None,
         layout: SequenceLayout,
     ) -> torch.Tensor:
         """Absorb KV-B into queries/outputs and gather compressed KV for sparse MLA.
@@ -308,7 +374,8 @@ class MistralLarge4Attention(nn.Module):
             q: Local [tokens, heads, head_dim] rotated/scaled queries.
             latent: Local [tokens, 512] normalized KV, possibly shared from another layer.
             k_pe: Local [tokens, 64] rotated keys, or [tokens, 0] for NoPE.
-            indices: Integer [tokens, selected_keys] global KV indices with -1 padding.
+            indices: Integer [tokens, selected_keys] global KV indices with -1 padding, or
+                None for a dense selection of every allowed key.
             layout: Local/global document, position and validity metadata as documented
                 by SequenceLayout. Global keys use CP-rank concatenation order.
 
@@ -328,9 +395,17 @@ class MistralLarge4Attention(nn.Module):
         kv = gather_tokens(torch.cat((latent, key_tail), -1), layout.cp_mesh, differentiable=True)
         key_docs = layout.sequence_ids if layout.key_sequence_ids is None else layout.key_sequence_ids
         key_valid = layout.valid if layout.key_valid is None else layout.key_valid
-        safe = indices.clamp(0, kv.shape[0] - 1)
         offset = 0 if layout.cp_mesh is None else layout.cp_mesh.get_local_rank() * q.shape[0]
         query_indices = torch.arange(q.shape[0], device=q.device) + offset
+        if indices is None:
+            # Dense selection: candidates run from each query's document start, since every
+            # document is one contiguous run; the mask below drops keys outside the document.
+            documents = layout.key_documents[0]
+            keys = torch.arange(documents.numel(), device=documents.device)
+            first = F.pad(documents[1:] != documents[:-1], (1, 0), value=True)
+            starts = torch.where(first, keys, 0).cummax(0).values[query_indices]
+            indices = starts[:, None] + torch.arange(min(c.index_topk, kv.shape[0]), device=q.device)
+        safe = indices.clamp(0, kv.shape[0] - 1)
         allowed = (
             (indices >= 0)
             & (indices < kv.shape[0])

@@ -206,6 +206,15 @@ def test_stage_checkpoint_key_union_and_exact_roundtrip():
         torch.testing.assert_close(exported[name], expected[name], atol=0, rtol=0)
 
 
+def test_dense_selection_crosses_a_shared_index_boundary_as_placeholders():
+    model = make_pipeline_model()
+    first, last = partition_model(model, (0, 2, 4))  # Layer 2 reuses layer 1's selection.
+    ids = torch.tensor([[1, 2, 3], [4, 5, 6]])  # Three tokens fit index_topk=3: every key is selected.
+    value = first(ids)
+    assert value[-1].dtype == torch.long and bool((value[-1] == -1).all())
+    torch.testing.assert_close(last(*value), model(ids).logits, atol=0, rtol=0)
+
+
 def test_final_fused_loss_input_is_uncapped_hidden_state():
     model = make_pipeline_model()
     parts = partition_model(model, (0, 2, 4))
