@@ -4581,7 +4581,8 @@ def test_mtp_recipe_preserves_document_targets(recipe_kind, packing_format, batc
 
 @pytest.mark.parametrize("batch_size", [1, 2])
 @pytest.mark.parametrize("internal_padding", [False, True])
-def test_mtp_recipe_reads_documents_from_loader_seq_lens(batch_size, internal_padding):
+@pytest.mark.parametrize("qkv_format", ["thd", None])
+def test_mtp_recipe_reads_documents_from_loader_seq_lens(batch_size, internal_padding, qkv_format):
     """A model that consumes the loader's seq_lens keeps batch rows; MTP takes its boundaries from seq_lens_padded."""
     from nemo_automodel.recipes.llm import train_ft
 
@@ -4643,8 +4644,9 @@ def test_mtp_recipe_reads_documents_from_loader_seq_lens(batch_size, internal_pa
         "labels": labels[:batch_size],
         "seq_lens": seq_lens[:batch_size],
         "seq_lens_padded": torch.tensor([[4, 4], [5, 3]])[:batch_size],
-        "qkv_format": "thd",
     }
+    if qkv_format is not None:
+        batch["qkv_format"] = qkv_format
     labels = batch["labels"].clone()
     num_tokens = int((labels != -100).sum())
     # By hand: the MTP target of a slot is the label one slot later inside the same physical document.

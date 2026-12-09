@@ -1332,11 +1332,16 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         # loss needs these even when the forward does not accept packing metadata.
         mtp_seq_idx = batch.get("_packed_seq_ids") if mtp_per_depth_targets is None else None
         # Preserve packing metadata needed by the loss before model-kwarg filtering.
-        mtp_is_packed = "cu_seqlens" in batch or "cu_seqlens_padded" in batch or batch.get("qkv_format") == "thd"
-        mtp_cu_seqlens = batch.get("cu_seqlens_padded")
         # Models that consume the loader's seq_lens themselves keep batch rows; their physical
         # document boundaries exist only as per-row lengths [batch, num_sequences].
         mtp_seq_lens_padded = batch.get("seq_lens_padded")
+        mtp_is_packed = (
+            "cu_seqlens" in batch
+            or "cu_seqlens_padded" in batch
+            or batch.get("qkv_format") == "thd"
+            or mtp_seq_lens_padded is not None
+        )
+        mtp_cu_seqlens = batch.get("cu_seqlens_padded")
         labels = batch.pop("labels")
         dataset_ids = batch.pop("dataset_id", None)
         loss_weights = None
