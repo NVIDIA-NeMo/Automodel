@@ -76,6 +76,16 @@ symlinked into `.claude/skills/`.
   upstream model module (`tools/lint_transformers_pin.py` checks this). Layers
   take kernels from `BackendConfig`; never hard-code a backend. Details:
   `nemo-automodel-model-onboarding`.
+- With fused soft CE, pass `inplace=True` only when no later metric or backward
+  needs the original logits or a storage-sharing view. TE parallel CE can reuse
+  logits during **forward**. Compute verifier metrics before calling it.
+  `detach()` still shares storage, and ordinary metric reads can silently see
+  gradients after reuse.
+- Register new models in `MODEL_ARCH_MAPPING` (`_transformers/registry.py`). If
+  the installed Transformers might lack the `model_type`, also add it to
+  `_CUSTOM_CONFIG_REGISTRATIONS` with a test that resolves a checkpoint-style
+  `config.json`. Layers take kernels from `BackendConfig`; never hard-code a
+  backend. Details: `nemo-automodel-model-onboarding`.
 - Copied or adapted external code needs recorded provenance; see
   [code provenance](CODING_GUIDELINES.md#code-provenance).
 
