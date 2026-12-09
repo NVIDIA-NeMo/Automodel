@@ -67,7 +67,6 @@ class _AttentionKwargs(TypedDict, total=False):
     cu_seqlens_q_padded: torch.Tensor | None
     cu_seqlens_kv_padded: torch.Tensor | None
     seq_lens: torch.Tensor | None
-    _packed_seq_ids: torch.Tensor | None
     packed_seq_ids: torch.Tensor | None
     _packed_seq_ids: torch.Tensor | None
     indices: torch.Tensor | None

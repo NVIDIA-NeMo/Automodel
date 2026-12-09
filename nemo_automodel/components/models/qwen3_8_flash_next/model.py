@@ -383,12 +383,19 @@ class Qwen3_8_FlashNextTextModelBackend(nn.Module):
         if past_key_values is not None or use_cache:
             raise NotImplementedError("Qwen3.8-Flash-Next training does not support recurrent or KV caches")
         document_ids = attn_kwargs.pop("_packed_seq_ids", None)
-        if document_ids is not None and attn_kwargs.get("cu_seqlens") is None:
+        if document_ids is not None:
+            if attn_kwargs.get("cu_seqlens") is not None:
+                raise ValueError("Qwen3.8-Flash-Next takes packed documents as _packed_seq_ids or cu_seqlens, not both")
+            packed_reference = input_ids if input_ids is not None else inputs_embeds
+            if packed_reference is None:
+                raise ValueError("_packed_seq_ids require input_ids or inputs_embeds")
+            if document_ids.ndim == 2 and document_ids.shape != packed_reference.shape[:2]:
+                raise ValueError(
+                    f"_packed_seq_ids of shape {tuple(document_ids.shape)} do not match the batch "
+                    f"{tuple(packed_reference.shape[:2])}"
+                )
             packed_boundaries = packed_boundaries_from_document_ids(document_ids)
             if packed_boundaries is not None:
-                packed_reference = input_ids if input_ids is not None else inputs_embeds
-                if packed_reference is None:
-                    raise ValueError("_packed_seq_ids require input_ids or inputs_embeds")
                 attn_kwargs["cu_seqlens"] = packed_boundaries.to(packed_reference.device)
                 # The collater's masks restate the document IDs. A packed row takes its boundaries
                 # from the IDs alone, and its tail padding is a segment of its own.
@@ -631,6 +638,10 @@ class Qwen3_8_FlashNextModel(nn.Module):
             ValueError: If the number of placeholders differs from the number of
                 merged image features.
         """
+        if bool((image_grid_thw[:, 0] != 1).any()):
+            raise NotImplementedError(
+                f"Qwen3.8-Flash-Next image grids have one frame; got image_grid_thw={image_grid_thw.tolist()}"
+            )
         inputs_embeds = self.language_model.embed_tokens(input_ids)
         image_embeds = self.visual(pixel_values.type(self.visual.dtype), grid_thw=image_grid_thw).pooler_output
         image_embeds = image_embeds.to(device=inputs_embeds.device, dtype=inputs_embeds.dtype)
@@ -740,7 +751,8 @@ class Qwen3_8_FlashNextModel(nn.Module):
                     "Qwen3.8-Flash-Next image input requires input_ids and image_grid_thw, and no inputs_embeds"
                 )
             inputs_embeds = self.embed_image_text(input_ids, pixel_values, image_grid_thw)
-            if kwargs.get("_packed_seq_ids") is not None and (position_ids is None or position_ids.ndim != 3):
+            packed = kwargs.get("_packed_seq_ids") is not None or kwargs.get("cu_seqlens") is not None
+            if packed and (position_ids is None or position_ids.ndim != 3):
                 # Positions built here run over the whole row; a packed document needs its own.
                 raise ValueError(
                     "Qwen3.8-Flash-Next packed image rows require three-axis position_ids [3, batch, sequence] "

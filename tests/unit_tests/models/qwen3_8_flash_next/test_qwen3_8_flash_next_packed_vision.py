@@ -337,6 +337,18 @@ def test_packed_image_rows_reject_missing_positions_and_cut_images(
         with pytest.raises(ValueError, match="three-axis position_ids"):
             model(**{**row.inputs, "position_ids": position_ids})
 
+    # The same holds for a row whose boundaries arrive as cu_seqlens.
+    by_boundaries = {key: value for key, value in row.inputs.items() if key not in ("_packed_seq_ids", "position_ids")}
+    with pytest.raises(ValueError, match="three-axis position_ids"):
+        model(**by_boundaries, cu_seqlens=torch.tensor([0, row.inputs["input_ids"].shape[1]]))
+
+    # A multi-frame grid is a video, also when the positions are supplied.
+    video = dict(row.inputs)
+    video["image_grid_thw"] = row.inputs["image_grid_thw"].clone()
+    video["image_grid_thw"][0, 0] = 2
+    with pytest.raises(NotImplementedError, match="one frame"):
+        model(**video)
+
     # A document cut inside its image: one placeholder short of the grid.
     document = _make_batch([[3, (1, 4, 6), 2]])
     cut = int((document.input_ids[0] == _IMAGE).nonzero()[-1])

@@ -365,6 +365,14 @@ def test_packed_rows_in_a_multi_row_batch_are_rejected() -> None:
             position_ids=torch.arange(4).repeat(2, 1),
             _packed_seq_ids=document_ids,
         )
+    # Document IDs that do not cover the batch, or that come with boundaries of their own, are not guessed at.
+    one_row = {"input_ids": torch.ones(1, 4, dtype=torch.long), "position_ids": torch.arange(4).view(1, -1)}
+    with pytest.raises(ValueError, match="do not match the batch"):
+        Qwen3_8_FlashNextTextModelBackend(_qsa_config(), _backend())(**one_row, _packed_seq_ids=torch.ones(2, 4).long())
+    with pytest.raises(ValueError, match="not both"):
+        Qwen3_8_FlashNextTextModelBackend(_qsa_config(), _backend())(
+            **one_row, _packed_seq_ids=torch.tensor([[1, 1, 2, 2]]), cu_seqlens=torch.tensor([0, 1, 4])
+        )
 
 
 def test_gdn_override_synthesizes_one_contiguous_global_segment(monkeypatch: pytest.MonkeyPatch) -> None:

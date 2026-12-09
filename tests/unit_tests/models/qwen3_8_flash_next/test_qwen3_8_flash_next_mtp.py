@@ -162,7 +162,9 @@ def _backend() -> BackendConfig:
     )
 
 
-def _build_model(num_nextn_predict_layers: int = 1, **text_overrides) -> Qwen3_8_FlashNextForConditionalGeneration:
+def _build_model(
+    num_nextn_predict_layers: int = 1, mtp_loss_scaling_factor: float = 0.1, **text_overrides
+) -> Qwen3_8_FlashNextForConditionalGeneration:
     """Build a tiny FP32 model in training mode with random norm scales in the MTP head."""
     text = _text_config(**text_overrides)
     config = Qwen3_8_FlashNextConfig(text_config=text, language_model_only=True, tie_word_embeddings=False)
@@ -172,6 +174,7 @@ def _build_model(num_nextn_predict_layers: int = 1, **text_overrides) -> Qwen3_8
         moe_config=_moe_config(text),
         backend=_backend(),
         num_nextn_predict_layers=num_nextn_predict_layers,
+        mtp_loss_scaling_factor=mtp_loss_scaling_factor,
     )
     model.initialize_weights(buffer_device=torch.device("cpu"), dtype=torch.float32)
     if model.mtp is not None:
@@ -246,7 +249,7 @@ def _expected_mtp_states(
 
 
 def test_padded_rows_match_by_hand_fusion_and_leave_the_decoder_unchanged() -> None:
-    model = _build_model()
+    model = _build_model(mtp_loss_scaling_factor=0.3)
     # Row 0 fills the row and is long enough for QSA to drop keys (11 visible keys at the end, budget 8);
     # row 1 ends at slot 6, so slot 6 has no following token and slots 7.. are padding.
     input_ids = torch.randint(2, 64, (2, 12))
@@ -262,7 +265,7 @@ def test_padded_rows_match_by_hand_fusion_and_leave_the_decoder_unchanged() -> N
         expected = _expected_mtp_states(model, input_ids, has_next, position_ids, attention_mask=attention_mask)
 
         (states,) = output.mtp_per_depth_h
-        assert output.mtp_loss_scaling_factor == 0.1
+        assert output.mtp_loss_scaling_factor == 0.3
         valid = attention_mask.bool()
         torch.testing.assert_close(states[valid], expected[valid], rtol=1e-5, atol=1e-6)
 
@@ -359,6 +362,16 @@ def test_pipeline_stages_carry_the_next_token_embeddings_to_the_head() -> None:
         torch.testing.assert_close(logits, whole.logits, rtol=1e-5, atol=1e-6)
         torch.testing.assert_close(states, whole.mtp_per_depth_h[0], rtol=1e-5, atol=1e-6)
         assert document_ids.dtype == torch.int32 and not document_ids.any()
+
+        # A packed row: the last stage reports each slot's document, and the documents stay apart.
+        packed_ids = torch.tensor([[1] * 5 + [2] * 7])
+        packed_whole = model(input_ids=input_ids[:1], _packed_seq_ids=packed_ids)
+        _, states, document_ids = last(
+            first(input_ids=input_ids[:1], _packed_seq_ids=packed_ids).logits, _packed_seq_ids=packed_ids
+        )
+        torch.testing.assert_close(states, packed_whole.mtp_per_depth_h[0], rtol=1e-5, atol=1e-6)
+        assert document_ids.tolist() == [[0] * 5 + [1] * 7]
+        assert not torch.allclose(states, whole.mtp_per_depth_h[0][:1])
 
         # The MTP loss on the last stage reaches the embedding table on the first stage.
         embedding = first.get_input_embeddings().weight
