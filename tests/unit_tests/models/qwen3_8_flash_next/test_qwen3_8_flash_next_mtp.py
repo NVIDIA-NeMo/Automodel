@@ -22,12 +22,17 @@ the plain decoder-layer forward for the layer body.
 """
 
 import copy
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 import torch.nn.functional as F
+from torch.distributed.device_mesh import init_device_mesh
 
+from nemo_automodel.components.distributed.context_parallel import ContextParallelSharder
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.qwen3_8_flash_next.config import (
     Qwen3_8_FlashNextConfig,
@@ -38,6 +43,8 @@ from nemo_automodel.components.models.qwen3_8_flash_next.layers import Qwen3_8_F
 from nemo_automodel.components.models.qwen3_8_flash_next.model import Qwen3_8_FlashNextForConditionalGeneration
 from nemo_automodel.components.models.qwen3_8_flash_next.state_dict_adapter import Qwen3_8_FlashNextStateDictAdapter
 from nemo_automodel.components.moe.layers import MoEConfig
+from nemo_automodel.components.moe.parallelizer import apply_cp
+from nemo_automodel.components.utils.model_utils import filter_forward_kwargs
 
 # The 31 tensor names the released checkpoint stores for its MTP head.
 _CHECKPOINT_MTP_KEYS = {
@@ -437,3 +444,116 @@ def test_unsupported_mtp_settings_are_rejected(text_overrides: dict, message: st
 def test_only_one_mtp_depth_is_accepted() -> None:
     with pytest.raises(ValueError, match="num_nextn_predict_layers=0"):
         _build_model(num_nextn_predict_layers=2)
+
+
+def _cp_parity_losses(
+    model: Qwen3_8_FlashNextForConditionalGeneration,
+    logits: torch.Tensor,
+    mtp_states: torch.Tensor,
+    labels: torch.Tensor,
+    mtp_targets: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return the summed next-token and MTP cross-entropies of [batch, sequence] slots."""
+    main = F.cross_entropy(logits.flatten(0, 1), labels.flatten(), ignore_index=-100, reduction="sum")
+    mtp = F.cross_entropy(
+        model.lm_head(mtp_states).flatten(0, 1), mtp_targets.flatten(), ignore_index=-100, reduction="sum"
+    )
+    return main, mtp
+
+
+def _mtp_cp_parity_worker(rank: int, world_size: int, store_path: str) -> None:
+    """Run the recipe's CP steps on one of two ranks and compare with the same model at CP1."""
+    try:
+        torch.set_num_threads(1)
+        dist.init_process_group("gloo", init_method=f"file://{store_path}", rank=rank, world_size=world_size)
+        mesh = init_device_mesh("cpu", (world_size,), mesh_dim_names=("cp",))
+        with torch.compiler.set_stance("force_eager"):
+            # Rows longer than the QSA budget (8 tokens plus the open block), so most queries drop keys.
+            cases = (
+                # 22 tokens: CP pads to 24. Slot 11 (rank 0's last) takes the embedding of rank 1's first
+                # token; slot 21 is followed by CP padding.
+                (22, None),
+                # A document ends exactly at the rank boundary (12) and a short one starts there.
+                (24, (0, 12, 15, 24)),
+                # A document straddles the rank boundary.
+                (24, (0, 5, 24)),
+            )
+            for length, boundaries in cases:
+                reference = _build_model(
+                    num_hidden_layers=2, layer_types=["full_attention", "full_attention"], max_position_embeddings=64
+                )
+                cp_model = copy.deepcopy(reference)
+                apply_cp(cp_model, mesh["cp"])
+
+                input_ids = (torch.arange(length) * 7 % 61 + 2).view(1, length)
+                spans = list(zip(boundaries, boundaries[1:])) if boundaries else [(0, length)]
+                labels = torch.full((1, length), -100)
+                expected_targets = torch.full((1, length), -100)
+                for start, end in spans:
+                    labels[0, start : end - 1] = input_ids[0, start + 1 : end]
+                    expected_targets[0, start : end - 2] = input_ids[0, start + 2 : end]
+                batch = {"input_ids": input_ids.clone(), "labels": labels.clone()}
+                reference_kwargs = {}
+                if boundaries:
+                    position_ids = torch.cat([torch.arange(end - start) for start, end in spans]).view(1, length)
+                    cu_seqlens = torch.tensor(boundaries, dtype=torch.int32)
+                    batch.update(position_ids=position_ids.clone(), cu_seqlens=cu_seqlens.clone(), qkv_format="thd")
+                    reference_kwargs = {"position_ids": position_ids, "cu_seqlens": cu_seqlens}
+
+                reference_output = reference(input_ids=input_ids, **reference_kwargs)
+                (reference_states,) = reference_output.mtp_per_depth_h
+                reference_main, reference_mtp = _cp_parity_losses(
+                    reference, reference_output.logits, reference_states, labels, expected_targets
+                )
+                (reference_main + 0.1 * reference_mtp).backward()
+
+                # The recipe's order: global MTP targets, then the model-owned sharder.
+                mtp_inputs = cp_model.prepare_mtp_inputs_for_cp(batch, ignore_index=-100)
+                torch.testing.assert_close(mtp_inputs.targets[0], expected_targets, rtol=0, atol=0)
+                sharder = ContextParallelSharder(cp_model, mesh, batch, padding_token_id=0)
+                train_context, local_batch = sharder.shard(batch)
+                local_targets = sharder.shard_token_tensor(mtp_inputs.targets[0], seq_dim=1, fill=-100)
+                local_labels = local_batch.pop("labels")
+                with train_context():
+                    cp_output = cp_model(**filter_forward_kwargs(cp_model, local_batch))
+                (cp_states,) = cp_output.mtp_per_depth_h
+
+                local_length = cp_states.shape[1]
+                start = rank * local_length
+                real = max(0, min(length - start, local_length))
+                assert real > 0
+                torch.testing.assert_close(
+                    cp_states[:, :real], reference_states[:, start : start + real], rtol=1e-5, atol=1e-6
+                )
+                torch.testing.assert_close(
+                    cp_output.logits[:, :real], reference_output.logits[:, start : start + real], rtol=1e-5, atol=1e-6
+                )
+
+                cp_main, cp_mtp = _cp_parity_losses(cp_model, cp_output.logits, cp_states, local_labels, local_targets)
+                (cp_main + 0.1 * cp_mtp).backward()
+                losses = torch.stack((cp_main.detach(), cp_mtp.detach()))
+                dist.all_reduce(losses)
+                torch.testing.assert_close(losses[0], reference_main.detach(), rtol=1e-5, atol=1e-6)
+                torch.testing.assert_close(losses[1], reference_mtp.detach(), rtol=1e-5, atol=1e-6)
+
+                # Rank-local parameter gradients sum to the CP1 gradient, the MTP head and the embedding included.
+                reference_parameters = dict(reference.named_parameters())
+                compared_mtp_gradients = 0
+                for name, parameter in cp_model.named_parameters():
+                    gradient = torch.zeros_like(parameter) if parameter.grad is None else parameter.grad.clone()
+                    dist.all_reduce(gradient)
+                    reference_gradient = reference_parameters[name].grad
+                    if reference_gradient is None:
+                        assert gradient.abs().sum() == 0, name
+                        continue
+                    torch.testing.assert_close(gradient, reference_gradient, rtol=2e-4, atol=2e-6, msg=name)
+                    compared_mtp_gradients += int(name.startswith("mtp.") and bool(reference_gradient.abs().sum() > 0))
+                assert compared_mtp_gradients > 0
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+@pytest.mark.timeout(120)
+def test_two_rank_context_parallel_mtp_matches_cp1(tmp_path: Path) -> None:
+    mp.spawn(_mtp_cp_parity_worker, args=(2, str(tmp_path / "qwen3-8-flash-next-mtp-cp-gloo")), nprocs=2, join=True)
