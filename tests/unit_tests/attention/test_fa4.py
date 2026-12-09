@@ -22,7 +22,7 @@ from nemo_automodel.components.attention.fa4 import (
     VarlenSegments,
     _varlen_segments,
     document_causal_fa4_attention,
-    varlen_causal_fa3_attention,
+    varlen_fa3_attention,
 )
 
 
@@ -119,12 +119,13 @@ def test_document_causal_fa4_attention_matches_reference(layout, q_global_start,
 def _document_causal_fa3_attention(query, key, value, *, q_doc_ids, kv_doc_ids, q_global_start, scale):
     """:func:`document_causal_fa4_attention`'s contract, run with FA3 varlen over segments laid out up front."""
     batch, heads, q_length, _ = query.shape
-    output = varlen_causal_fa3_attention(
+    output = varlen_fa3_attention(
         query.transpose(1, 2).flatten(0, 1),
         key.transpose(1, 2).flatten(0, 1),
         value.transpose(1, 2).flatten(0, 1),
         VarlenSegments.from_documents(kv_doc_ids, q_length, q_global_start),
         scale=scale,
+        causal=True,
     )
     output = output.view(batch, q_length, heads, -1).transpose(1, 2)
     return output.masked_fill((q_doc_ids <= 0)[:, None, :, None], 0)
@@ -132,7 +133,7 @@ def _document_causal_fa3_attention(query, key, value, *, q_doc_ids, kv_doc_ids, 
 
 @pytest.mark.skipif(not _fa3_available(), reason="requires FlashAttention 3 (flash_attn_interface) on an SM90 GPU")
 @DOCUMENT_CASES
-def test_varlen_causal_fa3_attention_matches_reference(layout, q_global_start, local_len):
+def test_varlen_fa3_attention_matches_reference(layout, q_global_start, local_len):
     _check_document_causal_attention(_document_causal_fa3_attention, layout, q_global_start, local_len)
 
 

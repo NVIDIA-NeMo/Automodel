@@ -24,8 +24,8 @@ from torch.nn import functional as F
 
 from nemo_automodel.components.attention.fa4 import (
     VarlenSegments,
-    varlen_causal_fa3_attention,
-    varlen_causal_fa4_attention,
+    varlen_fa3_attention,
+    varlen_fa4_attention,
 )
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.glm_moe_dsa.optimized_kernels import (
@@ -376,8 +376,8 @@ class MistralLarge4Attention(nn.Module):
             k, v = k.index_select(0, tokens.keys), v.index_select(0, tokens.keys)
         if tokens is not None:
             if q.shape[0]:
-                flash = varlen_causal_fa3_attention if self.attn_backend == "fa3" else varlen_causal_fa4_attention
-                out = flash(q, k, v, tokens.segments, scale=c.head_dim**-0.5)
+                flash = varlen_fa3_attention if self.attn_backend == "fa3" else varlen_fa4_attention
+                out = flash(q, k, v, tokens.segments, scale=c.head_dim**-0.5, causal=True)
             else:
                 # Keep remote-key gradients connected when this CP rank has no queries.
                 out = q.new_empty((0, c.num_attention_heads, c.v_head_dim)) + (q.sum() + k.sum() + v.sum()) * 0.0

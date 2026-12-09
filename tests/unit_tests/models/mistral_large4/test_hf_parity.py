@@ -22,6 +22,7 @@ import torch
 from transformers.models.mistral_large4 import configuration_mistral_large4, modeling_mistral_large4
 from transformers.models.pixtral import PixtralVisionConfig, PixtralVisionModel
 
+from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.mistral_large4.config import MistralLarge4Config
 from nemo_automodel.components.models.mistral_large4.model import MistralLarge4ForCausalLM
 from nemo_automodel.components.models.mistral_large4.rope_utils import FP32LayerNorm, MistralLarge4RMSNorm
@@ -330,7 +331,7 @@ def test_vision_tower_and_projector_match_reference_bitwise(device: str) -> None
         image_size=224,
         spatial_merge_size=merge,
     )
-    encoder = MistralLarge4VisionEncoder(config, dtype=torch.bfloat16)
+    encoder = MistralLarge4VisionEncoder(config, backend=BackendConfig(attn="sdpa"), dtype=torch.bfloat16)
     norm = MistralLarge4RMSNorm(hidden, eps=1e-5, dtype=torch.bfloat16)
     merger = MistralLarge4PatchMerger(config, dtype=torch.bfloat16)
     adapter = MistralLarge4VisionAdapter(config, text_hidden, dtype=torch.bfloat16)

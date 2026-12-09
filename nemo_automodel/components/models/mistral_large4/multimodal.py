@@ -188,7 +188,7 @@ class MistralLarge4ForConditionalGeneration(MistralLarge4ForCausalLM):
         config.architectures = ["MistralLarge4ForConditionalGeneration"]
         super().__init__(config, backend, logits_dtype=logits_dtype)
         dtype = self.model.embed_tokens.weight.dtype
-        self.vision_encoder = self.vision_settings.build(dtype=dtype)
+        self.vision_encoder = self.vision_settings.build(backend=self.backend, dtype=dtype)
         self.pre_mm_projector_norm = MistralLarge4RMSNorm(self.vision_settings.hidden_size, eps=1e-5, dtype=dtype)
         self.patch_merger = MistralLarge4PatchMerger(self.vision_settings, dtype=dtype)
         self.vision_language_adapter = MistralLarge4VisionAdapter(self.vision_settings, config.hidden_size, dtype=dtype)

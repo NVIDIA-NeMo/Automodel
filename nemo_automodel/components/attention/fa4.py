@@ -28,9 +28,10 @@
   - Pieces without local queries (other ranks' later tokens, earlier documents) become zero-query segments, so the
     key segments tile the flattened ``[batch * key_sequence]`` tensor and no gather is needed.
 
-* :func:`varlen_causal_fa4_attention`, and :func:`varlen_causal_fa3_attention` on the Hopper FA3 kernels, run causal
-  attention within segments the caller lays out with :meth:`VarlenSegments.from_documents`. Laid out once per
-  forward, outside activation-checkpointed blocks, the segments keep layout work out of the blocks' recompute.
+* :func:`varlen_fa4_attention`, and :func:`varlen_fa3_attention` on the Hopper FA3 kernels, run causal or
+  bidirectional attention within segments the caller lays out with :meth:`VarlenSegments.from_documents` or
+  :meth:`VarlenSegments.from_lengths`. Laid out once per forward, outside activation-checkpointed blocks, the
+  segments keep layout work out of the blocks' recompute.
 
 Optional FA4/CuTe dependencies are imported on first use.
 """
@@ -115,7 +116,7 @@ def _varlen_segments(kv_doc_ids: torch.Tensor, q_length: int, q_global_start: in
 
 @dataclass(frozen=True)
 class VarlenSegments:
-    """FlashAttention varlen layout of the document-causal pattern of a contiguous query shard.
+    """FlashAttention varlen layout: concatenated query segments, each attending to its key segment.
 
     Attributes:
         cu_seqlens_q: int32 [segments + 1] cumulative query lengths of the segments.
@@ -130,8 +131,24 @@ class VarlenSegments:
     max_seqlen_k: int
 
     @classmethod
+    def from_lengths(cls, q_lengths: list[int], k_lengths: list[int], device: torch.device) -> VarlenSegments:
+        """Lay out segments of known lengths.
+
+        Args:
+            q_lengths: Query length of every segment.
+            k_lengths: Key length of every segment, one per query length.
+            device: Device of the cumulative lengths.
+
+        Returns:
+            Segments on ``device``. Without segments both maxima are zero.
+        """
+        lengths = torch.tensor([q_lengths, k_lengths], dtype=torch.int32)
+        cu_seqlens = torch.nn.functional.pad(lengths.cumsum(dim=1, dtype=torch.int32), (1, 0)).to(device)
+        return cls(cu_seqlens[0], cu_seqlens[1], max(q_lengths, default=0), max(k_lengths, default=0))
+
+    @classmethod
     def from_documents(cls, kv_doc_ids: torch.Tensor, q_length: int, q_global_start: int) -> VarlenSegments:
-        """Lay out the document runs of every row as segments, reading the document IDs on the host once.
+        """Lay out the document-causal pattern of a contiguous query shard, reading the document IDs on the host once.
 
         Args:
             kv_doc_ids: Integer tensor [batch, key_sequence] of document ids (0 = padding) for all keys.
@@ -142,9 +159,7 @@ class VarlenSegments:
             Segments on ``kv_doc_ids.device``. Without keys there are no segments and both maxima are zero.
         """
         q_lengths, k_lengths = _varlen_segments(kv_doc_ids.cpu(), q_length, q_global_start)
-        lengths = torch.tensor([q_lengths, k_lengths], dtype=torch.int32)
-        cu_seqlens = torch.nn.functional.pad(lengths.cumsum(dim=1, dtype=torch.int32), (1, 0)).to(kv_doc_ids.device)
-        return cls(cu_seqlens[0], cu_seqlens[1], max(q_lengths, default=0), max(k_lengths, default=0))
+        return cls.from_lengths(q_lengths, k_lengths, kv_doc_ids.device)
 
 
 _LAYOUT_CACHE: dict[tuple, Any] = {}
@@ -183,10 +198,16 @@ def _varlen_layout(q_doc_ids: torch.Tensor, kv_doc_ids: torch.Tensor, *, q_globa
     return cached
 
 
-def varlen_causal_fa4_attention(
-    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, segments: VarlenSegments, *, scale: float
+def varlen_fa4_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    segments: VarlenSegments,
+    *,
+    scale: float,
+    causal: bool,
 ) -> torch.Tensor:
-    """Run causal attention within every segment with FA4 varlen; the causal mask is bottom-right aligned.
+    """Run attention within every segment with FA4 varlen.
 
     Args:
         query: Tensor of shape [query_tokens, heads, qk_head_dim], the query segments concatenated.
@@ -194,6 +215,8 @@ def varlen_causal_fa4_attention(
         value: Tensor of shape [key_tokens, heads, v_head_dim].
         segments: Query and key segment layout.
         scale: Softmax scale applied to the query-key product.
+        causal: Mask keys after each query, aligning the mask to the bottom-right corner of each
+            segment; otherwise every query attends to its whole key segment.
 
     Returns:
         Tensor of shape [query_tokens, heads, v_head_dim].
@@ -207,15 +230,21 @@ def varlen_causal_fa4_attention(
         max_seqlen_q=segments.max_seqlen_q,
         max_seqlen_k=segments.max_seqlen_k,
         softmax_scale=scale,
-        causal=True,
+        causal=causal,
     )
     return output
 
 
-def varlen_causal_fa3_attention(
-    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, segments: VarlenSegments, *, scale: float
+def varlen_fa3_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    segments: VarlenSegments,
+    *,
+    scale: float,
+    causal: bool,
 ) -> torch.Tensor:
-    """Run :func:`varlen_causal_fa4_attention`, with the same contract, on FA3 (Hopper) kernels."""
+    """Run :func:`varlen_fa4_attention`, with the same contract, on FA3 (Hopper) kernels."""
     return _load_fa3_varlen()(
         query,
         key,
@@ -225,7 +254,7 @@ def varlen_causal_fa3_attention(
         max_seqlen_q=segments.max_seqlen_q,
         max_seqlen_k=segments.max_seqlen_k,
         softmax_scale=scale,
-        causal=True,
+        causal=causal,
     )
 
 
@@ -256,12 +285,13 @@ def document_causal_fa4_attention(
     segments = _varlen_layout(q_doc_ids, kv_doc_ids, q_global_start=q_global_start)
     batch_size, heads, q_length, _ = query.shape
     k_length = key.shape[2]
-    output = varlen_causal_fa4_attention(
+    output = varlen_fa4_attention(
         query.transpose(1, 2).reshape(batch_size * q_length, heads, -1),
         key.transpose(1, 2).reshape(batch_size * k_length, heads, -1),
         value.transpose(1, 2).reshape(batch_size * k_length, heads, -1),
         segments,
         scale=scale,
+        causal=True,
     )
     output = output.view(batch_size, q_length, heads, -1).transpose(1, 2)
     return output.masked_fill((q_doc_ids <= _PAD_DOC_ID)[:, None, :, None], 0)

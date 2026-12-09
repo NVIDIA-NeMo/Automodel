@@ -24,10 +24,11 @@ from torch.nn import functional as F
 
 from nemo_automodel.components.attention.fa4 import VarlenSegments
 from nemo_automodel.components.models.common import BackendConfig
-from nemo_automodel.components.models.mistral_large4 import attention
+from nemo_automodel.components.models.mistral_large4 import attention, vision
 from nemo_automodel.components.models.mistral_large4.attention import MistralLarge4Attention, SequenceLayout
 from nemo_automodel.components.models.mistral_large4.model import MistralLarge4ForCausalLM
 from nemo_automodel.components.models.mistral_large4.rope_utils import MistralLarge4Rotary
+from nemo_automodel.components.models.mistral_large4.vision import MistralLarge4VisionConfig, MistralLarge4VisionEncoder
 from nemo_automodel.components.moe.parallelizer import checkpoint_moe_block, router_save_checkpoint_policy
 from tests.unit_tests.models.mistral_large4.math_reference import tiny_config
 
@@ -50,6 +51,8 @@ BACKENDS = [
 ]
 # Packed documents of 37, 64 and 27 tokens.
 CU_SEQLENS = torch.tensor([0, 37, 101, 128])
+# Images of 160, 24 and 128 patches: segment edges fall inside the kernels' 128-token tiles.
+IMAGE_SIZES = [(32, 20), (8, 12), (16, 32)]
 
 
 def flash_config(index_topk: int):
@@ -77,8 +80,14 @@ def build_pair(backend: str, *, index_topk: int) -> tuple[MistralLarge4ForCausal
     return sdpa, flash
 
 
-def varlen_causal_oracle(
-    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, segments: VarlenSegments, *, scale: float
+def varlen_oracle(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    segments: VarlenSegments,
+    *,
+    scale: float,
+    causal: bool,
 ) -> torch.Tensor:
     """CPU stand-in for the FlashAttention varlen kernels: SDPA within each segment, causal from the bottom right."""
     output = query.new_zeros((query.shape[0], query.shape[1], value.shape[-1]))
@@ -86,11 +95,12 @@ def varlen_causal_oracle(
     for q_start, q_end, k_start, k_end in zip(q_bounds, q_bounds[1:], k_bounds, k_bounds[1:]):
         if q_end > q_start:
             rows = torch.arange(q_end - q_start)[:, None] + (k_end - k_start) - (q_end - q_start)
+            allowed = torch.arange(k_end - k_start)[None, :] <= rows
             output[q_start:q_end] = F.scaled_dot_product_attention(
                 query[q_start:q_end].transpose(0, 1),
                 key[k_start:k_end].transpose(0, 1),
                 value[k_start:k_end].transpose(0, 1),
-                attn_mask=torch.arange(k_end - k_start)[None, :] <= rows,
+                attn_mask=allowed if causal else None,
                 scale=scale,
             ).transpose(0, 1)
     return output
@@ -116,7 +126,7 @@ def test_valid_token_layout_lists_valid_keys_and_queries() -> None:
     ],
 )
 def test_flash_path_runs_valid_tokens_and_matches_sdpa(monkeypatch: pytest.MonkeyPatch, batch: dict) -> None:
-    monkeypatch.setattr(attention, "varlen_causal_fa4_attention", varlen_causal_oracle)
+    monkeypatch.setattr(attention, "varlen_fa4_attention", varlen_oracle)
     sdpa, flash = build_pair("fa4", index_topk=16)
     ids = torch.randint(sdpa.config.vocab_size, (2, 16), generator=torch.Generator().manual_seed(6))
     mask = torch.tensor(batch["attention_mask"])
@@ -136,7 +146,7 @@ def test_flash_path_runs_valid_tokens_and_matches_sdpa(monkeypatch: pytest.Monke
 
 
 def test_padded_flash_projections_process_only_valid_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(attention, "varlen_causal_fa4_attention", varlen_causal_oracle)
+    monkeypatch.setattr(attention, "varlen_fa4_attention", varlen_oracle)
     config = flash_config(16)
     module = MistralLarge4Attention(config, replace(BackendConfig(), attn="fa4"), layer_idx=0, dtype=torch.bfloat16)
     positions = torch.arange(16)
@@ -157,7 +167,7 @@ def test_flash_path_recomputes_interleaved_microbatches_under_selective_checkpoi
 ) -> None:
     # Pipeline schedules run later forwards before earlier backwards. Selective checkpointing then
     # requires each block's recompute to run exactly the operations of its own forward.
-    monkeypatch.setattr(attention, "varlen_causal_fa4_attention", varlen_causal_oracle)
+    monkeypatch.setattr(attention, "varlen_fa4_attention", varlen_oracle)
     _, flash = build_pair("fa4", index_topk=16)
     checkpointed = copy.deepcopy(flash)
     policy = router_save_checkpoint_policy(flash.config.hidden_size, flash.config.n_routed_experts)
@@ -253,3 +263,47 @@ def test_padding_inside_a_document_uses_the_exact_sdpa_path(backend: str) -> Non
         actual = flash(ids, attention_mask=mask).logits
     keep = mask.bool()
     assert torch.equal(actual[keep], expected[keep])
+
+
+def vision_pair(backend: str, dtype: torch.dtype) -> tuple[MistralLarge4VisionEncoder, MistralLarge4VisionEncoder]:
+    """Build SDPA and FlashAttention vision encoders with identical weights and the released head dim of 128."""
+    config = MistralLarge4VisionConfig(
+        hidden_size=256, intermediate_size=384, num_hidden_layers=2, num_attention_heads=2, patch_size=2, image_size=32
+    )
+    torch.manual_seed(0)
+    sdpa = config.build(backend=replace(BackendConfig(), attn="sdpa"), dtype=dtype)
+    flash = config.build(backend=replace(BackendConfig(), attn=backend), dtype=dtype)
+    flash.load_state_dict(sdpa.state_dict())
+    return sdpa, flash
+
+
+def vision_images(device: str = "cpu") -> list[torch.Tensor]:
+    generator = torch.Generator().manual_seed(9)
+    return [torch.randn(3, height, width, generator=generator).to(device) for height, width in IMAGE_SIZES]
+
+
+@pytest.mark.parametrize("backend", ["fa3", "fa4"])
+def test_vision_flash_path_attends_within_each_image(monkeypatch: pytest.MonkeyPatch, backend: str) -> None:
+    sdpa, flash = vision_pair(backend, torch.float32)
+    images = vision_images()
+    expected = sdpa(images)
+    # The oracle runs SDPA per segment with no mask; misplaced segments or a causal mask would differ by O(1).
+    monkeypatch.setattr(vision, f"varlen_{backend}_attention", varlen_oracle)
+    monkeypatch.setattr(vision, "_masked_image_attention", None)
+    for actual, reference in zip(flash(images), expected, strict=True):
+        torch.testing.assert_close(actual, reference)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_vision_flash_matches_sdpa_outputs_and_gradients(backend: str) -> None:
+    sdpa, flash = (encoder.cuda() for encoder in vision_pair(backend, torch.bfloat16))
+    images = vision_images("cuda")
+    outputs = {}
+    for name, encoder in (("sdpa", sdpa), ("flash", flash)):
+        outputs[name] = torch.cat(encoder(images))
+        upstream = torch.randn(outputs[name].shape, generator=torch.Generator().manual_seed(10)).cuda()
+        (outputs[name].float() * upstream).sum().backward()
+    assert relative_l2(outputs["flash"], outputs["sdpa"]) < 1e-2
+    flash_parameters = dict(flash.named_parameters())
+    for name, parameter in sdpa.named_parameters():
+        assert relative_l2(flash_parameters[name].grad, parameter.grad) < 2e-2, name

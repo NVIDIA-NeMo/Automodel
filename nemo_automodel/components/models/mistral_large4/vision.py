@@ -16,16 +16,26 @@
 
 The released tower uses FP32 interleaved axial rotation and BF16 source weights.
 Packing images once per forward keeps FSDP collective counts independent of the
-number of images on a rank. Attention remains isolated between images.
+number of images on a rank. Attention remains isolated between images: SDPA with an
+image-membership mask reproduces the released numerics, and the "fa3" and "fa4"
+backends run one FlashAttention varlen segment per image, so their cost grows with
+each image's size rather than with all packed tokens.
 """
 
+import functools
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
 from torch import nn
 from torch.nn import functional as F
 
+from nemo_automodel.components.attention.fa4 import VarlenSegments, varlen_fa3_attention, varlen_fa4_attention
+from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.mistral_large4.rope_utils import MistralLarge4RMSNorm
+
+# Attention of [tokens, heads, head_dim] queries, keys and values within each packed image.
+ImageAttention = Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
 
 
 @dataclass(frozen=True)
@@ -71,9 +81,17 @@ class MistralLarge4VisionConfig:
         ):
             raise ValueError("Image, break and end token IDs must be distinct nonnegative integers")
 
-    def build(self, *, dtype: torch.dtype) -> "MistralLarge4VisionEncoder":
-        """Construct the native-layout encoder without changing declarative settings."""
-        return MistralLarge4VisionEncoder(self, dtype=dtype)
+    def build(self, *, backend: BackendConfig, dtype: torch.dtype) -> "MistralLarge4VisionEncoder":
+        """Construct the native-layout encoder without changing declarative settings.
+
+        Args:
+            backend: Kernel selection; ``backend.attn`` picks the image attention kernel.
+            dtype: Parameter dtype.
+
+        Returns:
+            The encoder.
+        """
+        return MistralLarge4VisionEncoder(self, backend=backend, dtype=dtype)
 
     def grid(self, pixels: torch.Tensor) -> tuple[int, int]:
         """Validate a complete preprocessed image and return its merged grid.
@@ -112,6 +130,27 @@ def _rotate(x: torch.Tensor, angles: torch.Tensor) -> torch.Tensor:
     return torch.cat((real * cos - imag * sin, imag * cos + real * sin), -1)
 
 
+def _masked_image_attention(
+    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, *, keep: torch.Tensor
+) -> torch.Tensor:
+    """Attend within each image through one SDPA call over all packed tokens, as the released tower does.
+
+    Args:
+        query: Floating [tokens, heads, head_dim].
+        key: Floating [tokens, heads, head_dim].
+        value: Floating [tokens, heads, head_dim].
+        keep: Boolean [tokens, tokens] image membership mask, true permits attention.
+
+    Returns:
+        Attention output [tokens, heads, head_dim].
+    """
+    # Batched [1, heads, tokens, head_dim] inputs select the fused SDPA kernels.
+    out = F.scaled_dot_product_attention(
+        query[None].transpose(1, 2), key[None].transpose(1, 2), value[None].transpose(1, 2), keep[None, None]
+    )
+    return out[0].transpose(0, 1)
+
+
 class _VisionAttention(nn.Module):
     def __init__(self, config: MistralLarge4VisionConfig, *, dtype: torch.dtype) -> None:
         super().__init__()
@@ -122,13 +161,13 @@ class _VisionAttention(nn.Module):
         self.wv = nn.Linear(config.hidden_size, config.hidden_size, bias=False, dtype=dtype)
         self.wo = nn.Linear(config.hidden_size, config.hidden_size, bias=False, dtype=dtype)
 
-    def forward(self, x: torch.Tensor, angles: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, angles: torch.Tensor, attend: ImageAttention) -> torch.Tensor:
         """Attend bidirectionally within each image.
 
         Args:
             x: Floating packed [tokens, hidden] image features.
             angles: FP32 [tokens, head_dim / 2] axial angles.
-            keep: Boolean [tokens, tokens] image membership mask, true permits attention.
+            attend: Attention within each image, laid out once per forward.
 
         Returns:
             Independent projected features [tokens, hidden].
@@ -136,11 +175,7 @@ class _VisionAttention(nn.Module):
         q = _rotate(self.wq(x).view(-1, self.heads, self.head_dim), angles)
         k = _rotate(self.wk(x).view(-1, self.heads, self.head_dim), angles)
         v = self.wv(x).view(-1, self.heads, self.head_dim)
-        # Batched [1, heads, tokens, head_dim] inputs select the fused SDPA kernels.
-        out = F.scaled_dot_product_attention(
-            q[None].transpose(1, 2), k[None].transpose(1, 2), v[None].transpose(1, 2), keep[None, None]
-        )
-        return self.wo(out[0].transpose(0, 1).reshape(x.shape))
+        return self.wo(attend(q, k, v).reshape(x.shape))
 
 
 class _VisionMLP(nn.Module):
@@ -172,27 +207,28 @@ class MistralLarge4VisionBlock(nn.Module):
         self.ffn_norm = MistralLarge4RMSNorm(config.hidden_size, eps=1e-5, dtype=dtype)
         self.feed_forward = _VisionMLP(config, dtype=dtype)
 
-    def forward(self, x: torch.Tensor, angles: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, angles: torch.Tensor, attend: ImageAttention) -> torch.Tensor:
         """Apply attention and SwiGLU residuals without mutating inputs.
 
         Args:
             x: Floating packed [tokens, hidden] image features.
             angles: FP32 [tokens, head_dim / 2] axial angles.
-            keep: Boolean [tokens, tokens] image membership mask.
+            attend: Attention within each image, laid out once per forward.
 
         Returns:
             Independent features [tokens, hidden].
         """
-        x = x + self.attention(self.attention_norm(x), angles, keep)
+        x = x + self.attention(self.attention_norm(x), angles, attend)
         return x + self.feed_forward(self.ffn_norm(x))
 
 
 class MistralLarge4VisionEncoder(nn.Module):
     """Pack variable images into one set of per-layer calls with native weight names."""
 
-    def __init__(self, config: MistralLarge4VisionConfig, *, dtype: torch.dtype) -> None:
+    def __init__(self, config: MistralLarge4VisionConfig, *, backend: BackendConfig, dtype: torch.dtype) -> None:
         super().__init__()
         self.config = config
+        self.attn_backend = backend.attn
         self.patch_conv = nn.Conv2d(
             config.num_channels,
             config.hidden_size,
@@ -231,18 +267,36 @@ class MistralLarge4VisionEncoder(nn.Module):
         freq = 1.0 / self.config.rope_theta ** (
             torch.arange(0, dim, 2, device=hidden.device, dtype=torch.float32) / dim
         )
-        angles, ids = [], []
-        for i, (h, w) in enumerate(sizes):
+        angles = []
+        for h, w in sizes:
             rows, cols = torch.meshgrid(
                 torch.arange(h, device=hidden.device), torch.arange(w, device=hidden.device), indexing="ij"
             )
             angles.append(torch.cat((rows.reshape(-1, 1) * freq[::2], cols.reshape(-1, 1) * freq[1::2]), -1))
-            ids.append(torch.full((h * w,), i, device=hidden.device))
-        angle, image_ids = torch.cat(angles), torch.cat(ids)
-        keep = image_ids[:, None] == image_ids[None, :]
+        angle, lengths = torch.cat(angles), [h * w for h, w in sizes]
+        attend = self._image_attention(lengths, hidden.device)
         for layer in self.transformer.layers:
-            hidden = layer(hidden, angle, keep)
-        return hidden.split([h * w for h, w in sizes])
+            hidden = layer(hidden, angle, attend)
+        return hidden.split(lengths)
+
+    def _image_attention(self, lengths: list[int], device: torch.device) -> ImageAttention:
+        """Lay out attention within each image once per forward, before the checkpointed blocks.
+
+        Args:
+            lengths: Patch tokens of every packed image, in packing order.
+            device: Device of the packed tokens.
+
+        Returns:
+            On the "fa3" and "fa4" backends, FlashAttention varlen with one segment per image,
+            which forms no [tokens, tokens] mask; otherwise SDPA with the image membership mask.
+        """
+        if self.attn_backend in ("fa3", "fa4"):
+            flash = varlen_fa3_attention if self.attn_backend == "fa3" else varlen_fa4_attention
+            segments = VarlenSegments.from_lengths(lengths, lengths, device)
+            scale = (self.config.hidden_size // self.config.num_attention_heads) ** -0.5
+            return functools.partial(flash, segments=segments, scale=scale, causal=False)
+        image_ids = torch.cat([torch.full((length,), i, device=device) for i, length in enumerate(lengths)])
+        return functools.partial(_masked_image_attention, keep=image_ids[:, None] == image_ids[None, :])
 
 
 class MistralLarge4PatchMerger(nn.Module):
