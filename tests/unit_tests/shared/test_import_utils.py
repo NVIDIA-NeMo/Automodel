@@ -13,6 +13,7 @@
 # limitations under the License.
 from __future__ import annotations
 
+import logging
 import sys
 import types
 import uuid
@@ -89,6 +90,16 @@ def test_safe_import_from_fallback(dummy_module):
     ok, sym = si.safe_import_from(dummy_module.__name__, "sqrt", fallback_module="math")
     assert ok is True
     assert sym(16) == 4
+
+
+def test_missing_optional_symbol_logs_at_debug(dummy_module, caplog):
+    with caplog.at_level(logging.DEBUG, logger=si.__name__):
+        ok, placeholder = si.safe_import_from(dummy_module.__name__, "DSA", msg="DSA is unavailable")
+
+    assert not ok
+    with pytest.raises(si.UnavailableError, match="DSA is unavailable"):
+        placeholder()
+    assert [record.levelno for record in caplog.records if record.name == si.__name__] == [logging.DEBUG]
 
 
 def test_safe_import_from_placeholder():
