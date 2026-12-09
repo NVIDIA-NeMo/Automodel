@@ -135,6 +135,23 @@ def test_flash_path_runs_valid_tokens_and_matches_sdpa(monkeypatch: pytest.Monke
     assert relative_l2(actual, expected) < 1e-2
 
 
+def test_padded_flash_projections_process_only_valid_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(attention, "varlen_causal_fa4_attention", varlen_causal_oracle)
+    config = flash_config(16)
+    module = MistralLarge4Attention(config, replace(BackendConfig(), attn="fa4"), layer_idx=0, dtype=torch.bfloat16)
+    positions = torch.arange(16)
+    valid = positions < 5
+    layout = SequenceLayout.from_tokens(positions, torch.zeros_like(positions), valid, None, index_topk=16)
+    rows = []
+    for projection in (module.q_proj, module.kv_b_proj, module.o_proj):
+        projection.register_forward_pre_hook(lambda _, args: rows.append(args[0].shape[0]))
+    x = torch.randn(16, config.hidden_size, dtype=torch.bfloat16)
+    out, (latent, rotary), _ = module(x, MistralLarge4Rotary(config)(positions), layout, None, None)
+    assert rows == [5, 5, 5]
+    assert latent.shape[0] == rotary.shape[0] == 16
+    assert torch.count_nonzero(out[~valid]) == 0
+
+
 def test_flash_path_recomputes_interleaved_microbatches_under_selective_checkpointing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

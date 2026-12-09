@@ -39,7 +39,7 @@ uv run torchrun --nnodes=32 --nproc-per-node=4 \
 | Pipeline schedule | Interleaved 1F1B, four stages of 18 layers | 1F1B, two stages of 36 layers |
 | Sequence | Nonpacked, 4,096 tokens | Packed THD, 131,072 tokens |
 | Batch | Global 2,048, local 32 | Global 8, local 4 |
-| Attention | SDPA | TileLang sparse MLA |
+| Attention | FA4 on valid tokens, masked SDPA for sparse selections | TileLang sparse MLA |
 | Experts | `torch_mm`, HybridEP dispatcher | `torch_mm`, HybridEP dispatcher |
 | Optimizer | AdamW, LR 5e-6, betas 0.9/0.95, weight decay 0.1, clip 1.0 | FusedAdam, LR 5e-6, BF16 moments, FP32 master weights |
 

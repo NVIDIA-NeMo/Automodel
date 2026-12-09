@@ -323,7 +323,6 @@ class MistralLarge4Attention(nn.Module):
             KV sharing stays local to each CP shard.
         """
         c = self.config
-        q = self.q_proj(x).unflatten(-1, (c.num_attention_heads, c.head_dim))
         if self.shares_kv:
             if shared_kv is None:
                 raise ValueError(f"Layer {self.layer_idx} is missing source KV")
@@ -336,9 +335,16 @@ class MistralLarge4Attention(nn.Module):
                 if self.use_rope
                 else x.new_empty((x.shape[0], 0))
             )
+        tokens = layout.valid_tokens if self.attn_backend in ("fa3", "fa4") else None
+        query_input, query_tables, positions = x, tables, layout.positions
+        if tokens is not None:
+            query_input = x.index_select(0, tokens.queries)
+            query_tables = (tables[0][tokens.queries], tables[1][tokens.queries])
+            positions = positions[tokens.queries]
+        q = self.q_proj(query_input).unflatten(-1, (c.num_attention_heads, c.head_dim))
         if self.use_rope:
-            q = torch.cat((q[..., : self.nope_dim], apply_interleaved_rope(q[..., self.nope_dim :], tables)), -1)
-        q = self.ssmax(q, (layout.positions.float() + 1).log())
+            q = torch.cat((q[..., : self.nope_dim], apply_interleaved_rope(q[..., self.nope_dim :], query_tables)), -1)
+        q = self.ssmax(q, (positions.float() + 1).log())
         # Checked on every forward, also when a dense selection skips the indexer.
         if self.indexer is not None and any(p.requires_grad for p in self.indexer.parameters()):
             raise ValueError("DSA indexer must remain frozen until its training objective is specified")
@@ -352,51 +358,46 @@ class MistralLarge4Attention(nn.Module):
         if self.attn_backend == "tilelang":
             out = self._sparse_forward(q, latent, k_pe, indices, layout)
             return self.o_proj(out.flatten(-2)), (latent, k_pe), indices
-        # The SDPA reference invokes the projection module, including KV-B LoRA.
-        kv = self.kv_b_proj(latent).unflatten(-1, (c.num_attention_heads, self.nope_dim + c.v_head_dim))
+        # Preserve the full latent cache for shared layers and fixed-size pipeline boundaries.
+        # With CP disabled, the local valid keys can be selected before the KV up-projection.
+        key_input, key_tail = latent, k_pe
+        if tokens is not None and layout.cp_mesh is None:
+            key_input = latent.index_select(0, tokens.keys)
+            key_tail = k_pe.index_select(0, tokens.keys)
+        kv = self.kv_b_proj(key_input).unflatten(-1, (c.num_attention_heads, self.nope_dim + c.v_head_dim))
         k, v = kv.split((self.nope_dim, c.v_head_dim), -1)
         if self.use_rope:
-            k = torch.cat((k, k_pe[:, None].expand(-1, c.num_attention_heads, -1)), -1)
-        # Local KV stays in the sharing cache; transport only expanded attention
-        # keys/values. Remote query gradients return to their producing CP rank.
+            k = torch.cat((k, key_tail[:, None].expand(-1, c.num_attention_heads, -1)), -1)
+        # Transport equal-sized shards before selecting CP-global keys. Keep the
+        # reference SDPA operand layout, including when the gather is local.
         transported = gather_tokens(torch.cat((k, v), -1), layout.cp_mesh, differentiable=True)
         k, v = transported.split((c.head_dim, c.v_head_dim), -1)
-        if layout.dense_selection and self.attn_backend in ("fa3", "fa4"):
-            # Causal attention within each document as varlen segments of valid tokens only;
-            # padding queries are zero and padding takes no attention work.
-            tokens = layout.valid_tokens
-            out = q.new_zeros((x.shape[0], c.num_attention_heads, c.v_head_dim))
-            if tokens.queries.numel():
+        if tokens is not None and layout.cp_mesh is not None:
+            k, v = k.index_select(0, tokens.keys), v.index_select(0, tokens.keys)
+        if tokens is not None:
+            if q.shape[0]:
                 flash = varlen_causal_fa3_attention if self.attn_backend == "fa3" else varlen_causal_fa4_attention
-                valid = flash(
-                    q.index_select(0, tokens.queries),
-                    k.index_select(0, tokens.keys),
-                    v.index_select(0, tokens.keys),
-                    tokens.segments,
-                    scale=c.head_dim**-0.5,
-                )
-                out = out.index_copy(0, tokens.queries, valid)
+                out = flash(q, k, v, tokens.segments, scale=c.head_dim**-0.5)
             else:
-                # A CP rank without valid queries keeps its query and key/value gradient
-                # paths, so every peer runs the same backward collectives.
-                out = out + (q.sum() + k.sum() + v.sum()) * 0.0
-        else:
-            allowed = layout.allowed(0, x.shape[0])
-            if not layout.dense_selection:
-                # scatter_add correctly handles multiple -1 slots clamped to zero.
-                mask = torch.zeros((x.shape[0], k.shape[0]), device=x.device, dtype=torch.int32)
-                mask.scatter_add_(1, indices.clamp_min(0), (indices >= 0).to(torch.int32))
-                allowed = mask.bool() & allowed
-            # One batched [1, heads, tokens, dim] call, as in the released implementation: the fused
-            # kernel accumulates key/value gradients over all queries before rounding them once.
-            out = F.scaled_dot_product_attention(
-                q[None].transpose(1, 2),
-                k[None].transpose(1, 2),
-                v[None].transpose(1, 2),
-                attn_mask=allowed[None, None],
-                dropout_p=0.0,
-                scale=c.head_dim**-0.5,
-            )[0].transpose(0, 1)
+                # Keep remote-key gradients connected when this CP rank has no queries.
+                out = q.new_empty((0, c.num_attention_heads, c.v_head_dim)) + (q.sum() + k.sum() + v.sum()) * 0.0
+            projected = self.o_proj(out.flatten(-2))
+            return projected.new_zeros(x.shape).index_copy(0, tokens.queries, projected), (latent, k_pe), indices
+        allowed = layout.allowed(0, x.shape[0])
+        if not layout.dense_selection:
+            # scatter_add correctly handles multiple -1 slots clamped to zero.
+            mask = torch.zeros((x.shape[0], k.shape[0]), device=x.device, dtype=torch.int32)
+            mask.scatter_add_(1, indices.clamp_min(0), (indices >= 0).to(torch.int32))
+            allowed = mask.bool() & allowed
+        # One SDPA call over all queries avoids rounding separate chunks of K/V gradients.
+        out = F.scaled_dot_product_attention(
+            q[None].transpose(1, 2),
+            k[None].transpose(1, 2),
+            v[None].transpose(1, 2),
+            attn_mask=allowed[None, None],
+            dropout_p=0.0,
+            scale=c.head_dim**-0.5,
+        )[0].transpose(0, 1)
         return self.o_proj(out.flatten(-2)), (latent, k_pe), indices
 
     def _sparse_forward(
