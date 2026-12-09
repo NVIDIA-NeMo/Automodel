@@ -22,12 +22,6 @@ from typing import Any, Dict
 
 import torch
 import torch.distributed as dist
-
-from nemo_automodel.shared.import_utils import safe_import
-
-_HAS_WANDB, wandb = safe_import(
-    "wandb", msg="wandb is not installed. To enable W&B experiment tracking, run: uv add nemo-automodel[wandb]"
-)
 from torch.distributed.fsdp import CPUOffloadPolicy, MixedPrecisionPolicy
 from torch.nn.parallel import DistributedDataParallel
 
@@ -527,6 +521,7 @@ class TrainDiffusionRecipe(BaseRecipe):
         )
         setup_logging()
 
+        self.wandb_run = None
         if self.dist_env.is_main and self.cfg.wandb is not None:
             suppress_wandb_log_messages()
             # For two-stage Wan2.2 finetuning, suffix the wandb run name with the
@@ -541,9 +536,7 @@ class TrainDiffusionRecipe(BaseRecipe):
                 if current_name is not None and not str(current_name).endswith(f"_{stage_for_wandb}"):
                     self.cfg.wandb.name = f"{current_name}_{stage_for_wandb}"
             model_name = _model_name_from_cfg(self.cfg.model) if "model" in self.cfg else None
-            run = self.cfg.wandb.build(run_config=self.cfg.to_dict(), model_name=model_name)
-            if run is not None:
-                logging.info("🚀 View run at {}".format(run.url))
+            self.wandb_run = self.cfg.wandb.build(run_config=self.cfg.to_dict(), model_name=model_name)
 
         self.trackio_logger = None
         if self.dist_env.is_main and self.cfg.trackio is not None:
@@ -1242,8 +1235,8 @@ class TrainDiffusionRecipe(BaseRecipe):
                         **throughput_metrics,
                         **memory_metrics,
                     }
-                    if _HAS_WANDB and wandb.run is not None:
-                        wandb.log(log_dict, step=global_step)
+                    if self.wandb_run is not None:
+                        self.wandb_run.log(log_dict, step=global_step)
                     if self.trackio_logger is not None:
                         self.trackio_logger.log_metrics(log_dict, step=global_step)
                     logging.info(
@@ -1277,8 +1270,8 @@ class TrainDiffusionRecipe(BaseRecipe):
                 if self.val_dataloader is not None and self.step_scheduler.is_val_step:
                     val_loss = self._run_validation_epoch(global_step)
                     if self.dist_env.is_main:
-                        if _HAS_WANDB and wandb.run is not None:
-                            wandb.log({"val_loss": val_loss}, step=global_step)
+                        if self.wandb_run is not None:
+                            self.wandb_run.log({"val_loss": val_loss}, step=global_step)
                         if self.trackio_logger is not None:
                             self.trackio_logger.log_metrics({"val_loss": val_loss}, step=global_step)
                         logging.info(
@@ -1297,15 +1290,15 @@ class TrainDiffusionRecipe(BaseRecipe):
             avg_loss = epoch_loss / num_steps
             logging.info(f"[INFO] Epoch {epoch + 1} complete. avg_loss={avg_loss:.6f}")
 
-            if self.dist_env.is_main and _HAS_WANDB and wandb.run is not None:
-                wandb.log({"epoch/avg_loss": avg_loss, "epoch/num": epoch + 1}, step=global_step)
+            if self.dist_env.is_main and self.wandb_run is not None:
+                self.wandb_run.log({"epoch/avg_loss": avg_loss, "epoch/num": epoch + 1}, step=global_step)
             if self.dist_env.is_main and self.trackio_logger is not None:
                 self.trackio_logger.log_metrics({"epoch/avg_loss": avg_loss, "epoch/num": epoch + 1}, step=global_step)
 
         if self.dist_env.is_main:
             logging.info(f"[INFO] Saved final checkpoint at step {global_step}")
-            if _HAS_WANDB and wandb.run is not None:
-                wandb.finish()
+            if self.wandb_run is not None:
+                self.wandb_run.finish()
             if self.trackio_logger is not None:
                 self.trackio_logger.finish()
 
