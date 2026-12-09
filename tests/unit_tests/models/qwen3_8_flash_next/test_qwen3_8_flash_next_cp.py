@@ -345,8 +345,8 @@ def test_packs_with_padding_between_documents_are_rejected() -> None:
 
 @pytest.mark.parametrize(
     "thd_inputs",
-    [{"qkv_format": "thd"}, {"seq_lens": torch.tensor([[3, 5]])}],
-    ids=["qkv_format", "seq_lens"],
+    [{"qkv_format": "thd"}, {"seq_lens": torch.tensor([[3, 5]])}, {"cu_seqlens_padded": torch.tensor([0, 4, 8])}],
+    ids=["qkv_format", "seq_lens", "cu_seqlens_padded"],
 )
 def test_thd_packed_inputs_are_rejected(thd_inputs: dict[str, torch.Tensor | str]) -> None:
     with pytest.raises(NotImplementedError, match="packing_strategy to neat"):

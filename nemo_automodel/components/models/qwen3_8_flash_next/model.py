@@ -394,12 +394,17 @@ class Qwen3_8_FlashNextTextModelBackend(nn.Module):
                 # from the IDs alone, and its tail padding is a segment of its own.
                 attention_mask = None
                 padding_mask = None
-        if attn_kwargs.get("seq_lens") is not None or (
+        # Any other packing key would be dropped and its batch read as unpacked rows.
+        unsupported_packing_keys = [
+            key for key in _PACKED_SEQUENCE_KEYS if key != "cu_seqlens" and attn_kwargs.get(key) is not None
+        ]
+        if unsupported_packing_keys or (
             attn_kwargs.pop("qkv_format", None) == "thd" and attn_kwargs.get("cu_seqlens") is None
         ):
             raise NotImplementedError(
                 "Qwen3.8-Flash-Next takes packed documents as _packed_seq_ids [batch, sequence]; THD seq_lens "
-                "inputs are not supported. Set packed_sequence.packing_strategy to neat"
+                f"inputs are not supported (got {unsupported_packing_keys or 'qkv_format=thd'}). "
+                "Set packed_sequence.packing_strategy to neat"
             )
         if self._cp_enabled and _qwen3_8_flash_next_cp_context is None:
             raise RuntimeError(
@@ -582,6 +587,10 @@ class Qwen3_8_FlashNextModel(nn.Module):
     ) -> None:
         super().__init__()
         self.config = config
+        if not config.language_model_only and "mrope_section" not in config.text_config.rope_parameters:
+            # Image tokens have different positions per axis, so the axis each rotary slot reads
+            # must come from the checkpoint and not from a default.
+            raise ValueError("Qwen3.8-Flash-Next image input requires text_config.rope_parameters.mrope_section")
         self.visual = (
             None
             if config.language_model_only
@@ -740,12 +749,7 @@ class Qwen3_8_FlashNextModel(nn.Module):
             if position_ids is None:
                 if mm_token_type_ids is None:
                     mm_token_type_ids = (input_ids == self.config.image_token_id).long()
-                position_ids = qwen3_8_flash_next_image_position_ids(
-                    mm_token_type_ids,
-                    image_grid_thw,
-                    attention_mask,
-                    spatial_merge_size=self.config.vision_config.spatial_merge_size,
-                )
+                position_ids, _ = self.get_rope_index(input_ids, mm_token_type_ids, image_grid_thw, attention_mask)
         return self.language_model(
             input_ids=input_ids,
             inputs_embeds=inputs_embeds,

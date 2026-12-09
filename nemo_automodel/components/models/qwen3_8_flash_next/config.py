@@ -141,6 +141,10 @@ class Qwen3_8_FlashNextTextConfig(PretrainedConfig):
         # The rotary always interleaves the three position axes and reads mrope_section.
         if rope_parameters.get("mrope_interleaved", True) is not True:
             raise ValueError("Qwen3.8-Flash-Next supports only mrope_interleaved: true.")
+        if rope_parameters.get("rope_type", "default") != "default":
+            raise ValueError(
+                f"Qwen3.8-Flash-Next supports only rope_type: default, got {rope_parameters['rope_type']!r}."
+            )
         if "mrope_section" in rope_parameters:
             mrope_section = list(rope_parameters["mrope_section"])
             # The rotary reads the factor from rope_parameters only.
