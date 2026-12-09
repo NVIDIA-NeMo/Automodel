@@ -397,6 +397,9 @@ def cross_entropy_forward(
         num_warps=32,
     )
 
+    # Triton wrote the gradient into this buffer, which may alias the caller's logits.
+    torch.autograd.graph.increment_version(_input)
+
     loss = torch.reshape(loss_1d, (B, SQ)) if not reduce_loss else (torch.sum(loss_1d) / n_non_ignore)
 
     return loss, _input.view(B, SQ, V)
@@ -439,5 +442,6 @@ def cross_entropy_backward(_input: torch.Tensor, grad_output: torch.Tensor) -> t
             PER_ROW=grad_output.numel() != 1,
             num_warps=32,
         )
+        torch.autograd.graph.increment_version(grad_2d)
 
     return _input

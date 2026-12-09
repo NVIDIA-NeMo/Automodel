@@ -487,6 +487,19 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
                 teacher_logits = teacher_logits.pop(0)
             if getattr(recipe_ref, "separate_meshes", False):
                 teacher_logits = recipe_ref.kd_mesh_bridge.match_student_vocab_shard(logits, teacher_logits)
+            # Distill from the original student logits before TE parallel CE can overwrite them.
+            kd_labels = _normalize_kd_labels(
+                target,
+                loss_ignore_index=_get_loss_ignore_index(recipe_ref.loss_fn),
+                kd_ignore_index=_get_loss_ignore_index(recipe_ref.kd_loss_fn),
+            )
+            kd_loss = recipe_ref.kd_loss_fn(
+                logits,
+                teacher_logits,
+                kd_labels,
+                num_batch_labels=1,
+            )
+
             # num_label_tokens is None because
             # _run_train_optim_step_pp applies scale_grads_and_clip_grad_norm
             # (which divides grads by num_label_tokens/dp_group_size) and
@@ -500,17 +513,6 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
                     labels=target,
                     num_label_tokens=None,
                 )
-            kd_labels = _normalize_kd_labels(
-                target,
-                loss_ignore_index=_get_loss_ignore_index(recipe_ref.loss_fn),
-                kd_ignore_index=_get_loss_ignore_index(recipe_ref.kd_loss_fn),
-            )
-            kd_loss = recipe_ref.kd_loss_fn(
-                logits,
-                teacher_logits,
-                kd_labels,
-                num_batch_labels=1,
-            )
             recipe_ref._ce_loss_buffer.append(ce_loss.detach().clone())
             recipe_ref._kd_loss_buffer.append(kd_loss.detach().clone())
             return (1.0 - recipe_ref.kd_ratio) * ce_loss + recipe_ref.kd_ratio * kd_loss
@@ -713,20 +715,7 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
             if separate_teacher_logits is not None:
                 teacher_logits = self.kd_mesh_bridge.match_student_vocab_shard(student_logits, teacher_logits)
 
-            # Cross-entropy loss against true labels (skip when kd_ratio >= 1.0).
-            if self.kd_ratio >= 1.0:
-                ce_loss = student_logits.new_tensor(0.0, dtype=student_logits.dtype)
-            else:
-                ce_loss = calculate_loss(
-                    self.loss_fn,
-                    logits=student_logits,
-                    labels=labels,
-                    model=model,
-                    hidden_states=get_final_hidden_states(student_out),
-                    num_label_tokens=num_label_tokens,
-                    grad_reduce_group=self._get_dp_group(include_cp=True) if is_train else None,
-                )
-
+            # Distill from the original student logits before TE parallel CE can overwrite them.
             # Reminder: kd_loss is normalized by num_label_tokens, which is typically
             # larger than the number of labels in this batch alone because it covers all
             # batches in one optimizer step (grad_acc_steps = gbs / mbs).
@@ -741,6 +730,20 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
                 kd_labels,
                 num_batch_labels=num_label_tokens,
             )
+
+            # Cross-entropy loss against true labels (skip when kd_ratio >= 1.0).
+            if self.kd_ratio >= 1.0:
+                ce_loss = student_logits.new_tensor(0.0, dtype=student_logits.dtype)
+            else:
+                ce_loss = calculate_loss(
+                    self.loss_fn,
+                    logits=student_logits,
+                    labels=labels,
+                    model=model,
+                    hidden_states=get_final_hidden_states(student_out),
+                    num_label_tokens=num_label_tokens,
+                    grad_reduce_group=self._get_dp_group(include_cp=True) if is_train else None,
+                )
             local_loss = (1.0 - self.kd_ratio) * ce_loss + self.kd_ratio * kd_loss
             if is_train:
                 (local_loss * self._get_dp_group_size(include_cp=True)).backward()

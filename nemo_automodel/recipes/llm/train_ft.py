@@ -1496,6 +1496,32 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                             logits_for_loss, head_logits, scaling_factor=soft_scaling_factor
                         )
                         del head_logits
+                if not is_train and (mtp_per_depth_h is not None or mtp_per_depth_logits is not None):
+                    # TE parallel CE can overwrite logits in forward. Score the verifier before calculate_loss.
+                    verifier_logits = getattr(out, "logits", None)
+                    if (
+                        mtp_per_depth_targets is None  # CP-sharded verifier targets not supported yet
+                        and isinstance(verifier_logits, torch.Tensor)
+                        # Full-sequence logits, not a LinearCrossEntropy logits_to_keep=1 slice.
+                        and verifier_logits.dim() >= 2
+                        and verifier_logits.shape[-2] == labels.shape[-1]
+                    ):
+                        self._mtp_accept_metrics.append(
+                            compute_mtp_prefix_hits(
+                                model,
+                                mtp_per_depth_h=mtp_per_depth_h,
+                                mtp_per_depth_logits=mtp_per_depth_logits,
+                                verifier_logits=verifier_logits,
+                                labels=labels,
+                                ignore_index=ignore_index,
+                                seq_idx=mtp_seq_idx,
+                                cu_seqlens=mtp_cu_seqlens,
+                            )
+                        )
+                    # Drop the alias explicitly: unlike `out`, it isn't in the del
+                    # list below, so it would otherwise keep full-vocab logits
+                    # alive past this point.
+                    del verifier_logits
                 local_loss = calculate_loss(
                     self.loss_fn,
                     logits=logits_for_loss,
@@ -1540,33 +1566,6 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                         lm_weight=shared_lm_weight,
                         **loss_distributed_kwargs,
                     )
-                elif not is_train and (mtp_per_depth_h is not None or mtp_per_depth_logits is not None):
-                    # Eval-only: score against the verifier, no loss term added, so val_loss
-                    # stays main-head CE only (matches pre-metric behavior).
-                    verifier_logits = getattr(out, "logits", None)
-                    if (
-                        mtp_per_depth_targets is None  # CP-sharded verifier targets not supported yet
-                        and isinstance(verifier_logits, torch.Tensor)
-                        # Full-sequence logits, not a LinearCrossEntropy logits_to_keep=1 slice.
-                        and verifier_logits.dim() >= 2
-                        and verifier_logits.shape[-2] == labels.shape[-1]
-                    ):
-                        self._mtp_accept_metrics.append(
-                            compute_mtp_prefix_hits(
-                                model,
-                                mtp_per_depth_h=mtp_per_depth_h,
-                                mtp_per_depth_logits=mtp_per_depth_logits,
-                                verifier_logits=verifier_logits,
-                                labels=labels,
-                                ignore_index=ignore_index,
-                                seq_idx=mtp_seq_idx,
-                                cu_seqlens=mtp_cu_seqlens,
-                            )
-                        )
-                    # Drop the alias explicitly: unlike `out`, it isn't in the del
-                    # list below, so it would otherwise keep full-vocab logits
-                    # alive past this point.
-                    del verifier_logits
                 # Autograd retains tensors needed by the losses. Release the
                 # output container and auxiliary aliases before backward so
                 # unused full-vocabulary logits do not overlap its allocations.
