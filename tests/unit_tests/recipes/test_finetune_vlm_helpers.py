@@ -3198,7 +3198,9 @@ def _patch_vlm_setup_minimals(monkeypatch, cp_size):
     )
 
     def _stub_build_checkpoint_config(*a, **k):
-        cfg = SimpleNamespace(checkpoint_dir="ckpts", model_state_dict_keys=None, load_metadata_with_gloo=False)
+        cfg = SimpleNamespace(
+            enabled=False, checkpoint_dir="ckpts", model_state_dict_keys=None, load_metadata_with_gloo=False
+        )
         cfg.build = lambda **kw: SimpleNamespace(
             config=cfg,
             load_base_model=lambda *a, **k: None,
@@ -3391,7 +3393,7 @@ def test_vlm_setup_threads_pp_group_to_checkpointer(monkeypatch):
     pp_group = object()
     build_kwargs = {}
     checkpoint_config = SimpleNamespace(
-        checkpoint_dir="ckpts", model_state_dict_keys=None, load_metadata_with_gloo=False
+        enabled=False, checkpoint_dir="ckpts", model_state_dict_keys=None, load_metadata_with_gloo=False
     )
 
     def _build_checkpointer(**kwargs):

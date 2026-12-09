@@ -13,8 +13,11 @@
 # limitations under the License.
 
 import getpass
+import hashlib
+import json
 import logging
 import os
+import re
 import socket
 import time
 from collections.abc import Mapping, Sequence
@@ -72,6 +75,7 @@ if TYPE_CHECKING:
     from torch.distributed.device_mesh import DeviceMesh
     from torch.distributed.fsdp import MixedPrecisionPolicy
 
+    from nemo_automodel.components.checkpoint.config import CheckpointingConfig
     from nemo_automodel.components.distributed.config import DistributedStrategyConfig, MoEParallelizerConfig
     from nemo_automodel.components.distributed.init_utils import DistInfo
     from nemo_automodel.components.distributed.mesh import MeshContext
@@ -568,6 +572,48 @@ class BaseRecipe:
 
         return model, optimizer, scheduler
 
+    def _resolve_checkpoint_dir(self, checkpoint_config: "CheckpointingConfig", restore_from: str | None) -> None:
+        """Move this run to a directory of its own when ``checkpoint_dir`` holds another model's checkpoints.
+
+        Without ``restore_from``, a run resumes from the latest checkpoint in ``checkpoint_dir``. A
+        checkpoint saved for a different model configuration can be neither resumed nor saved next
+        to: the checkpoint lifecycle never overwrites a published checkpoint, so the run would fail
+        at the first step that the other run already saved. The run starts fresh in
+        ``<checkpoint_dir>/<model>-<signature hash>`` instead (see ``_own_checkpoint_subdir``), and
+        a relaunch picks the same subdirectory and resumes from it.
+
+        Call this before anything reads ``checkpoint_dir``: the checkpointer, the metric logs, and
+        MLflow, which keeps its run id there.
+
+        Args:
+            checkpoint_config: The config the checkpointer is built from. Its ``checkpoint_dir`` is
+                updated in place, and so is ``checkpoint.checkpoint_dir`` in ``self.cfg``, which
+                MLflow and the ``config.yaml`` saved with each checkpoint read.
+            restore_from: The run's ``checkpoint.restore_from``. When set, ``checkpoint_dir`` is kept.
+        """
+        if not checkpoint_config.enabled or restore_from:
+            return
+        checkpoint_dir = os.fspath(checkpoint_config.checkpoint_dir)
+        own_dir = os.path.join(checkpoint_dir, _own_checkpoint_subdir(self.cfg))
+        if find_latest_checkpoint(own_dir) is not None:
+            message = f"Saving checkpoints to {own_dir}, which holds this run's checkpoints from an earlier launch."
+        else:
+            latest = find_latest_checkpoint(checkpoint_dir)
+            if latest is None:
+                return
+            ok, reason = _is_checkpoint_model_config_compatible(self.cfg, latest)
+            if ok:
+                return
+            message = (
+                f"{checkpoint_dir} holds {latest}, saved for a different model configuration ({reason}). "
+                f"This run saves its checkpoints to {own_dir} instead; set checkpoint.checkpoint_dir to "
+                "choose another directory."
+            )
+        if _is_rank_0():
+            logging.warning(message)
+        checkpoint_config.checkpoint_dir = own_dir
+        self.cfg.set_by_dotted("checkpoint.checkpoint_dir", own_dir)
+
     def load_checkpoint(self, restore_from: str | None = None):
         """
         Loads checkpoint with automatic compatibility checking.
@@ -577,7 +623,8 @@ class BaseRecipe:
         - If restore_from is None: auto-detect the latest checkpoint in checkpoint_dir
         - Before loading, check if the checkpoint is compatible with the current model config
         - If an explicitly requested checkpoint is incompatible: warn and proceed with the restore anyway
-        - If an auto-detected checkpoint is incompatible: raise before training starts
+        - If an auto-detected checkpoint is incompatible: warn and skip the restore. Recipes call
+          ``_resolve_checkpoint_dir`` first, which moves such a run to a directory of its own.
 
         Args:
             restore_from: Path to checkpoint directory to restore from. Options:
@@ -585,11 +632,6 @@ class BaseRecipe:
                          - "LATEST": Explicitly auto-detect latest checkpoint
                          - "epoch_0_step_100": Subdirectory name (relative to checkpoint_dir)
                          - "./path/to/checkpoint": Absolute or relative path
-
-        Raises:
-            FileExistsError: If restore_from is None and checkpoint_dir holds a checkpoint
-                saved for a different model configuration.
-            FileNotFoundError: If restore_from resolves to a checkpoint directory that does not exist.
         """
         if not self.checkpointer.config.enabled:
             if _is_rank_0() and restore_from is not None:
@@ -617,24 +659,34 @@ class BaseRecipe:
             ckpt_dir = str(ckpt_dir)
 
         # Check if the checkpoint is compatible with the current model configuration.
-        #  - An incompatible auto-detected checkpoint (restore_from=None) belongs to
-        #    another run that shares checkpoint_dir. Raise before training: this run
-        #    would otherwise fail at its first save of a step that run already published.
+        #  - Auto-detected checkpoints (restore_from=None) are SKIPPED when
+        #    incompatible, because they likely belong to a different training run
+        #    that happened to share the same checkpoint_dir. Recipes call
+        #    _resolve_checkpoint_dir first, which moves such a run to a directory of its own.
         #  - Explicitly requested checkpoints still proceed (user's intent).
         cfg = getattr(self, "cfg", None)
         if cfg is not None:
             ok, reason = _is_checkpoint_model_config_compatible(cfg, ckpt_dir)
             if not ok:
                 if not restore_from:
-                    # Every rank reads the same config.yaml, so all ranks raise together
-                    # and none is left waiting in a collective load.
-                    raise _foreign_checkpoint_error(self.checkpointer.config.checkpoint_dir, ckpt_dir, reason)
-                # Explicit restore_from: warn but honour the user's request
-                if is_rank_0:
-                    logging.warning(
-                        f"Checkpoint at {ckpt_dir} may be incompatible with current model "
-                        f"configuration: {reason}. Proceeding with restore anyway."
-                    )
+                    # Auto-detected: skip restore to avoid loading stale/incompatible checkpoints.
+                    # The return must happen on ALL ranks; restricting it to rank 0 would
+                    # cause non-rank-0 processes to continue into collective load operations
+                    # (e.g. set_model_state_dict with broadcast_from_rank0) while rank 0 has
+                    # already exited, leading to a deadlock.
+                    if is_rank_0:
+                        logging.warning(
+                            f"Auto-detected checkpoint at {ckpt_dir} is incompatible with current "
+                            f"model configuration: {reason}. Skipping restore."
+                        )
+                    return
+                else:
+                    # Explicit restore_from: warn but honour the user's request
+                    if is_rank_0:
+                        logging.warning(
+                            f"Checkpoint at {ckpt_dir} may be incompatible with current model "
+                            f"configuration: {reason}. Proceeding with restore anyway."
+                        )
 
         if is_rank_0:
             print(f"Loading checkpoint from {ckpt_dir}", flush=True)
@@ -1106,6 +1158,50 @@ def _signatures_match(cur_sig: dict, ckpt_sig: dict) -> bool:
     return True
 
 
+def _current_config_dict(current_cfg: ConfigNode | RecipeConfig) -> dict:
+    """Return the run config in the form ``save_checkpoint`` writes to ``config.yaml``.
+
+    Prefers the effective YAML-ready representation, which carries runtime overrides and the
+    same value types as the saved file, so signatures computed from both sides compare equal.
+
+    Args:
+        current_cfg: The run config.
+
+    Returns:
+        The config as a plain dict, or an empty dict when it cannot be converted.
+    """
+    try:
+        if hasattr(current_cfg, "to_yaml_dict"):
+            return current_cfg.to_yaml_dict(use_orig_values=True)
+        if hasattr(current_cfg, "raw_config"):
+            return current_cfg.raw_config
+        if hasattr(current_cfg, "to_dict"):
+            return current_cfg.to_dict()
+        return dict(current_cfg)
+    except (AttributeError, TypeError, ValueError):
+        return {}
+
+
+def _own_checkpoint_subdir(current_cfg: ConfigNode | RecipeConfig) -> str:
+    """Name the subdirectory of ``checkpoint_dir`` that a run moves to when the directory holds another model's checkpoints.
+
+    The name is the model's base name followed by a hash of the run's model signature (see
+    ``_extract_model_signature``). Every launch of the same run gets the same name, and runs
+    whose checkpoints are incompatible get different names.
+
+    Args:
+        current_cfg: The run config.
+
+    Returns:
+        A directory name such as ``Qwen3-8B-1a2b3c4d``.
+    """
+    signature = _extract_model_signature(_current_config_dict(current_cfg))
+    normalized = {key: _normalize_signature_value(value) for key, value in signature.items()}
+    digest = hashlib.sha256(json.dumps(normalized, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:8]
+    model_name = os.path.basename(str(signature.get("pretrained_model_name_or_path") or "").rstrip("/"))
+    return f"{re.sub(r'[^A-Za-z0-9._-]+', '_', model_name) or 'model'}-{digest}"
+
+
 def _is_checkpoint_model_config_compatible(current_cfg, ckpt_dir: str) -> tuple[bool, str]:
     """
     Compare the checkpoint's saved ``config.yaml`` model signature to the
@@ -1126,50 +1222,11 @@ def _is_checkpoint_model_config_compatible(current_cfg, ckpt_dir: str) -> tuple[
     except (OSError, yaml.YAMLError) as e:
         return True, f"failed to read checkpoint config.yaml (cannot validate): {e}"
 
-    # Prefer the effective YAML-ready representation used by save_checkpoint
-    # to avoid stale pre-override values and type-coercion mismatches.
-    try:
-        if hasattr(current_cfg, "to_yaml_dict"):
-            cur_cfg = current_cfg.to_yaml_dict(use_orig_values=True)
-        elif hasattr(current_cfg, "raw_config"):
-            cur_cfg = current_cfg.raw_config
-        elif hasattr(current_cfg, "to_dict"):
-            cur_cfg = current_cfg.to_dict()
-        else:
-            cur_cfg = dict(current_cfg)
-    except (AttributeError, TypeError, ValueError):
-        cur_cfg = {}
-
     ckpt_sig = _extract_model_signature(ckpt_cfg)
-    cur_sig = _extract_model_signature(cur_cfg)
+    cur_sig = _extract_model_signature(_current_config_dict(current_cfg))
     if not ckpt_sig or not cur_sig:
         return True, "could not extract model signature (cannot validate)"
 
     if not _signatures_match(cur_sig, ckpt_sig):
         return False, f"model signature mismatch (checkpoint={ckpt_sig}, current={cur_sig})"
     return True, "model signature matches"
-
-
-def _foreign_checkpoint_error(checkpoint_dir: str | Path, ckpt_dir: str, reason: str) -> FileExistsError:
-    """Build the error for an auto-detected checkpoint saved for a different model configuration.
-
-    The checkpoint lifecycle never overwrites a published checkpoint, so a run that trains into a
-    ``checkpoint_dir`` shared with another run fails at its first save of a step that run already
-    published, after training up to it. Raising this before training turns that late failure into
-    an immediate one.
-
-    Args:
-        checkpoint_dir: The run's ``checkpoint.checkpoint_dir``.
-        ckpt_dir: The auto-detected checkpoint inside ``checkpoint_dir``.
-        reason: Why ``_is_checkpoint_model_config_compatible`` rejected ``ckpt_dir``.
-
-    Returns:
-        The error to raise, naming both directories and the remedies.
-    """
-    return FileExistsError(
-        f"Checkpoint directory {os.fspath(checkpoint_dir)} holds {ckpt_dir}, which was saved for a different "
-        f"model configuration ({reason}). This run would save into the same directory and fail when it "
-        "reaches a step that the other run already saved. Point checkpoint.checkpoint_dir at a fresh "
-        "directory or remove the old checkpoints. To load this checkpoint anyway, set "
-        "checkpoint.restore_from explicitly."
-    )

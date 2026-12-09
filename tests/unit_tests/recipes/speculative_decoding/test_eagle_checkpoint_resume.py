@@ -230,8 +230,8 @@ def test_eagle1_load_checkpoint_auto_detects_latest(tmp_path):
     recipe.checkpointer.load_optimizer.assert_called_once()
 
 
-def test_eagle1_load_checkpoint_rejects_incompatible_auto_detected_checkpoint(tmp_path):
-    """An auto-detected checkpoint whose config.yaml does not match the current run fails before training."""
+def test_eagle1_load_checkpoint_skips_incompatible_auto_detected_checkpoint(tmp_path):
+    """Auto-detected checkpoints should be skipped when config.yaml does not match the current run."""
     recipe = _bare_eagle1_recipe(tmp_path)
     recipe.cfg.raw_config = {"model": {"pretrained_model_name_or_path": "meta-llama/Llama-3.2-1B"}}
     ckpt_dir = recipe.checkpoint_config.checkpoint_dir
@@ -240,8 +240,7 @@ def test_eagle1_load_checkpoint_rejects_incompatible_auto_detected_checkpoint(tm
     with open(os.path.join(target, "config.yaml"), "w") as f:
         f.write("model:\n  pretrained_model_name_or_path: other/model\n")
 
-    with pytest.raises(FileExistsError, match="epoch_2_step_10"):
-        recipe.load_checkpoint(None)
+    recipe.load_checkpoint(None)
     assert recipe.runtime.global_step == 0
     assert recipe._resume_epoch == 0
     recipe.checkpointer.load_model.assert_not_called()
@@ -286,8 +285,7 @@ def test_auto_resume_rejects_peft_mismatch_with_tuple_cli_value(tmp_path, recipe
     resumed_cfg.set_by_dotted("optimizer.betas", translate_value("(0.9, 0.95)"))
     resumed = recipe_factory(tmp_path)
     resumed.cfg = resumed_cfg
-    with pytest.raises(FileExistsError, match="model signature mismatch"):
-        resumed.load_checkpoint(None)
+    resumed.load_checkpoint(None)
 
     assert resumed.runtime.global_step == 0
     resumed.checkpointer.load_model.assert_not_called()
@@ -864,12 +862,12 @@ def test_eagle3_load_checkpoint_auto_detects_latest(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Eagle-3 specific: rejects incompatible auto-detected checkpoint
+# Eagle-3 specific: skips incompatible auto-detected checkpoint
 # ---------------------------------------------------------------------------
 
 
-def test_eagle3_load_checkpoint_rejects_incompatible_auto_detected(tmp_path):
-    """Eagle-3: an auto-detected incompatible checkpoint fails before training."""
+def test_eagle3_load_checkpoint_skips_incompatible_auto_detected(tmp_path):
+    """Eagle-3: auto-detected incompatible checkpoint is skipped."""
     recipe = _bare_eagle3_recipe(tmp_path)
     recipe.cfg.raw_config = {"model": {"pretrained_model_name_or_path": "meta-llama/Llama-3.2-1B"}}
     ckpt_dir = recipe.checkpoint_config.checkpoint_dir
@@ -878,8 +876,7 @@ def test_eagle3_load_checkpoint_rejects_incompatible_auto_detected(tmp_path):
     with open(os.path.join(target, "config.yaml"), "w") as f:
         f.write("model:\n  pretrained_model_name_or_path: other/model\n")
 
-    with pytest.raises(FileExistsError, match="epoch_2_step_10"):
-        recipe.load_checkpoint(None)
+    recipe.load_checkpoint(None)
     assert recipe.runtime.global_step == 0
     recipe.checkpointer.load_model.assert_not_called()
 

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import importlib
 import logging
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -391,6 +392,31 @@ def test_build_checkpointer_marks_peft_drafts(tmp_path, monkeypatch):
     assert obj.checkpoint_config.save_consolidated.value == "false"
 
 
+def test_build_checkpointer_moves_off_another_models_checkpoints(tmp_path, monkeypatch):
+    # The default checkpoint_dir holds a checkpoint saved for another model: the draft
+    # checkpointer saves to a subdirectory of its own instead of colliding with it.
+    built = {}
+    monkeypatch.setattr(
+        "nemo_automodel.components.checkpoint.checkpointing.Checkpointer",
+        lambda **kw: built.update(kw) or SimpleNamespace(**kw),
+    )
+    foreign = tmp_path / "checkpoints" / "epoch_0_step_5"
+    foreign.mkdir(parents=True)
+    (foreign / "config.yaml").write_text("model:\n  pretrained_model_name_or_path: other/model\n")
+    obj = _Recipe.__new__(_Recipe)
+    obj.cfg = ConfigNode({"model": {"pretrained_model_name_or_path": "meta-llama/Llama-3.2-1B"}})
+    obj.output_dir = tmp_path
+    obj.draft_model = torch.nn.Linear(2, 2)
+    obj.peft_config = None
+    obj.dp_mesh = SimpleNamespace(get_local_rank=lambda: 0)
+
+    obj._build_checkpointer("target/path")
+
+    own_dir = Path(built["config"].checkpoint_dir)
+    assert own_dir.parent == tmp_path / "checkpoints"
+    assert own_dir.name.startswith("Llama-3.2-1B-")
+
+
 def test_module_unwraps_ddp(monkeypatch):
     class _FakeDDP:
         module = "inner"
@@ -516,14 +542,15 @@ def test_load_checkpoint_explicit_incompatible_proceeds_with_global_rng(tmp_path
     assert "load_rng_global" in events
 
 
-def test_load_checkpoint_auto_incompatible_raises(tmp_path, monkeypatch):
+def test_load_checkpoint_auto_incompatible_skips(tmp_path, monkeypatch, caplog):
     obj, events = _make_recipe(_Recipe, tmp_path)
     monkeypatch.setattr(_spec_recipe_base, "find_latest_checkpoint", lambda root: tmp_path / "ckpt")
     monkeypatch.setattr(_spec_recipe_base, "_is_checkpoint_model_config_compatible", lambda cfg, d: (False, "x"))
 
-    with pytest.raises(FileExistsError, match="saved for a different model configuration"):
+    with caplog.at_level(logging.WARNING):
         obj.load_checkpoint()
 
+    assert "Skipping restore" in caplog.text
     assert events == []
 
 
@@ -591,7 +618,7 @@ def _save_peft_disabled_run(tmp_path, monkeypatch):
     return lora_argv, ckpt
 
 
-def test_cli_override_survives_config_snapshot_and_auto_resume(tmp_path, monkeypatch):
+def test_cli_override_survives_config_snapshot_and_auto_resume(tmp_path, monkeypatch, caplog):
     # A LoRA YAML launched with `--peft None`, preempted, and relaunched with the same command
     # must auto-resume from its own checkpoint instead of judging it incompatible.
     lora_argv, ckpt = _save_peft_disabled_run(tmp_path, monkeypatch)
@@ -600,23 +627,27 @@ def test_cli_override_survives_config_snapshot_and_auto_resume(tmp_path, monkeyp
     relaunch, events = _make_recipe(
         _Recipe, ckpt.parent, cfg=parse_args_and_load_config(argv=lora_argv + ["--peft", "None"])
     )
-    relaunch.load_checkpoint()
+    with caplog.at_level(logging.WARNING):
+        relaunch.load_checkpoint()
 
     assert saved["peft"] is None
     # The snapshot keeps env placeholders unresolved rather than baking in their values.
     assert saved["model"]["pretrained_model_name_or_path"] == "${oc.env:SPEC_RECIPE_TEST_MODEL}"
+    assert "Skipping restore" not in caplog.text
     assert events == ["load_model", "load_optimizer", "load_rng_dp", ("extra_load", str(ckpt))]
 
 
-def test_auto_resume_rejects_mismatched_peft_when_snapshot_has_tuple_option(tmp_path, monkeypatch):
+def test_auto_resume_rejects_mismatched_peft_when_snapshot_has_tuple_option(tmp_path, monkeypatch, caplog):
     # The tuple-valued option must not make the snapshot unreadable, which would let the
     # compatibility guard pass a checkpoint trained without LoRA into a LoRA run.
     lora_argv, ckpt = _save_peft_disabled_run(tmp_path, monkeypatch)
 
     relaunch, events = _make_recipe(_Recipe, ckpt.parent, cfg=parse_args_and_load_config(argv=lora_argv))
-    with pytest.raises(FileExistsError, match="model signature mismatch"):
+    with caplog.at_level(logging.WARNING):
         relaunch.load_checkpoint()
 
+    assert "model signature mismatch" in caplog.text
+    assert "Skipping restore" in caplog.text
     assert events == []
 
 

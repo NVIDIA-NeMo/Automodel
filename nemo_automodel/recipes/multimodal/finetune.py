@@ -653,6 +653,10 @@ class FinetuneRecipeForMultimodal(BaseRecipe):
                 cfg_ckpt.pop("restore_from", None)
                 ckpt_kwargs |= cfg_ckpt
             checkpoint_config = CheckpointingConfig(**ckpt_kwargs)
+            self._resolve_checkpoint_dir(checkpoint_config, self.cfg.get("checkpoint.restore_from"))
+            # The metric logs below follow the checkpoints.
+            ckpt_dir = checkpoint_config.checkpoint_dir
+            self._ckpt_dir = ckpt_dir
             self.checkpointer = Checkpointer(
                 config=checkpoint_config,
                 dp_rank=self._get_dp_rank(include_cp=True),

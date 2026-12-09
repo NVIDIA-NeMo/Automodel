@@ -43,6 +43,7 @@ from nemo_automodel.components.training.rng import StatefulRNG
 from nemo_automodel.recipes.base_recipe import (
     BaseRecipe,
     _is_checkpoint_model_config_compatible,
+    _own_checkpoint_subdir,
     is_distributed_stateful,
 )
 
@@ -783,12 +784,11 @@ def test_load_checkpoint_explicit_restore_incompatible_warns_and_continues(tmp_p
     assert torch.allclose(recipe_b.model.weight, weight_after_step)
 
 
-def test_load_checkpoint_autodetect_rejects_incompatible(tmp_path):
+def test_load_checkpoint_autodetect_skips_incompatible(tmp_path):
     """
-    When restore_from is None (auto-detect), a checkpoint saved for a different
-    model belongs to another run that shares checkpoint_dir. Loading must fail
-    before training: training into that directory would fail later, at the first
-    save of a step the other run already published.
+    When restore_from is None (auto-detect), an incompatible checkpoint is
+    SKIPPED -- this prevents stale/leftover checkpoints from a different
+    training run (e.g. PEFT vs full fine-tune) from breaking training.
     """
     # Create a checkpoint with model-a
     recipe_a = _ToyRecipe(tmp_path, cfg_dict={"model": {"pretrained_model_name_or_path": "toy/model-a"}})
@@ -797,43 +797,95 @@ def test_load_checkpoint_autodetect_rejects_incompatible(tmp_path):
     loss = recipe_a.model(x).sum()
     loss.backward()
     recipe_a.optimizer.step()
+    weight_after_step = recipe_a.model.weight.clone()
     recipe_a.save_checkpoint(epoch=0, step=100, train_loss=float(loss.item()))
 
     # Create a new recipe with a DIFFERENT model signature and auto-detect (restore_from=None)
     recipe_b = _ToyRecipe(tmp_path, cfg_dict={"model": {"pretrained_model_name_or_path": "toy/model-b"}})
     weight_before_load = recipe_b.model.weight.clone()
 
-    with pytest.raises(FileExistsError, match="saved for a different model configuration") as excinfo:
-        recipe_b.load_checkpoint(restore_from=None)
+    # Auto-detect should skip the incompatible checkpoint
+    recipe_b.load_checkpoint(restore_from=None)
 
-    message = str(excinfo.value)
-    assert "epoch_0_step_100" in message
-    assert "toy/model-a" in message and "toy/model-b" in message
-    assert "checkpoint.checkpoint_dir" in message and "checkpoint.restore_from" in message
-    # Nothing was restored into the new run.
-    assert torch.equal(recipe_b.model.weight, weight_before_load)
+    # Weights should NOT have been restored (incompatible → skipped)
+    assert torch.allclose(recipe_b.model.weight, weight_before_load)
+    assert not torch.allclose(recipe_b.model.weight, weight_after_step)
 
 
-def test_load_checkpoint_autodetect_in_fresh_dir_starts_and_saves(tmp_path):
-    """The remedy the error names: a fresh checkpoint_dir lets the second model start and save."""
-    recipe_a = _ToyRecipe(tmp_path / "a", cfg_dict={"model": {"pretrained_model_name_or_path": "toy/model-a"}})
+def test_resolve_checkpoint_dir_moves_run_off_another_models_checkpoints(tmp_path):
+    """
+    A run whose checkpoint_dir holds another model's checkpoints trains in a
+    subdirectory of its own: it saves the step the other run already published,
+    leaves that run's checkpoint alone, and a relaunch resumes from the subdirectory.
+    """
+    model_b = {"model": {"pretrained_model_name_or_path": "toy/model-b"}}
+    recipe_a = _ToyRecipe(tmp_path, cfg_dict={"model": {"pretrained_model_name_or_path": "toy/model-a"}})
     recipe_a.save_checkpoint(epoch=0, step=100, train_loss=0.0)
 
-    recipe_b = _ToyRecipe(tmp_path / "b", cfg_dict={"model": {"pretrained_model_name_or_path": "toy/model-b"}})
+    recipe_b = _ToyRecipe(tmp_path, cfg_dict=model_b)
     weight_before_load = recipe_b.model.weight.clone()
+    recipe_b._resolve_checkpoint_dir(recipe_b.checkpointer.config, restore_from=None)
+
+    own_dir = recipe_b.checkpointer.config.checkpoint_dir
+    assert own_dir == os.path.join(str(tmp_path), _own_checkpoint_subdir(recipe_b.cfg))
+    assert recipe_b.cfg.get("checkpoint.checkpoint_dir") == own_dir
     recipe_b.load_checkpoint(restore_from=None)
+    assert torch.equal(recipe_b.model.weight, weight_before_load)
+    with torch.no_grad():
+        recipe_b.model.weight.fill_(0.5)
     recipe_b.save_checkpoint(epoch=0, step=100, train_loss=0.0)
 
-    assert torch.equal(recipe_b.model.weight, weight_before_load)
-    assert os.path.isdir(tmp_path / "a" / "epoch_0_step_100")
-    assert os.path.isdir(tmp_path / "b" / "epoch_0_step_100")
+    with open(tmp_path / "epoch_0_step_100" / "config.yaml") as f:
+        assert yaml.safe_load(f)["model"]["pretrained_model_name_or_path"] == "toy/model-a"
+    assert os.path.isdir(os.path.join(own_dir, "epoch_0_step_100"))
+
+    relaunch = _ToyRecipe(tmp_path, cfg_dict=model_b)
+    relaunch._resolve_checkpoint_dir(relaunch.checkpointer.config, restore_from=None)
+    assert relaunch.checkpointer.config.checkpoint_dir == own_dir
+    relaunch.load_checkpoint(restore_from=None)
+    assert torch.equal(relaunch.model.weight, torch.full_like(relaunch.model.weight, 0.5))
 
 
-def test_load_checkpoint_autodetect_rejects_peft_mismatch(tmp_path):
+def test_resolve_checkpoint_dir_keeps_directory_without_another_models_checkpoint(tmp_path):
+    """An empty directory, the run's own checkpoints, an explicit restore_from, or disabled checkpointing keep checkpoint_dir."""
+    model_a = {"model": {"pretrained_model_name_or_path": "toy/model-a"}}
+    first = _ToyRecipe(tmp_path, cfg_dict=model_a)
+    first._resolve_checkpoint_dir(first.checkpointer.config, restore_from=None)
+    assert first.checkpointer.config.checkpoint_dir == str(tmp_path)
+    first.save_checkpoint(epoch=0, step=100, train_loss=0.0)
+
+    same_model = _ToyRecipe(tmp_path, cfg_dict=model_a)
+    same_model._resolve_checkpoint_dir(same_model.checkpointer.config, restore_from=None)
+    assert same_model.checkpointer.config.checkpoint_dir == str(tmp_path)
+
+    other_model = _ToyRecipe(tmp_path, cfg_dict={"model": {"pretrained_model_name_or_path": "toy/model-b"}})
+    other_model._resolve_checkpoint_dir(other_model.checkpointer.config, restore_from="LATEST")
+    assert other_model.checkpointer.config.checkpoint_dir == str(tmp_path)
+    other_model.checkpointer.config.enabled = False
+    other_model._resolve_checkpoint_dir(other_model.checkpointer.config, restore_from=None)
+    assert other_model.checkpointer.config.checkpoint_dir == str(tmp_path)
+    assert other_model.cfg.get("checkpoint.checkpoint_dir") is None
+
+
+def test_own_checkpoint_subdir_is_stable_and_separates_incompatible_runs():
+    """The subdirectory name repeats on every launch of a run and differs between incompatible runs."""
+    lora = {"model": {"pretrained_model_name_or_path": "org/Model-7B"}, "peft": {"dim": 8}}
+    name = _own_checkpoint_subdir(ConfigNode(lora))
+
+    assert name.startswith("Model-7B-") and len(name) == len("Model-7B-") + 8
+    assert _own_checkpoint_subdir(ConfigNode(lora)) == name
+    assert _own_checkpoint_subdir(ConfigNode({"model": {"pretrained_model_name_or_path": "org/Model-7B"}})) != name
+    assert _own_checkpoint_subdir(
+        ConfigNode({"model": {"pretrained_model_name_or_path": "/data/my model:v2/"}})
+    ).startswith("my_model_v2-")
+    assert _own_checkpoint_subdir(ConfigNode({})).startswith("model-")
+
+
+def test_load_checkpoint_autodetect_skips_peft_mismatch(tmp_path):
     """
     A checkpoint saved with PEFT config is incompatible with a non-PEFT run
     (and vice-versa) because the checkpoint format differs (adapter-only vs
-    full model). Auto-detect must reject such checkpoints before training.
+    full model). Auto-detect should skip such checkpoints.
     """
     # Save a checkpoint WITH a peft section in config
     recipe_peft = _ToyRecipe(
@@ -858,12 +910,11 @@ def test_load_checkpoint_autodetect_rejects_peft_mismatch(tmp_path):
     )
     weight_before_load = recipe_no_peft.model.weight.clone()
 
-    # Auto-detect must reject the checkpoint because of the PEFT mismatch
-    with pytest.raises(FileExistsError, match="_has_peft"):
-        recipe_no_peft.load_checkpoint(restore_from=None)
+    # Auto-detect should skip because PEFT mismatch
+    recipe_no_peft.load_checkpoint(restore_from=None)
 
     # Weights should NOT have been restored
-    assert torch.equal(recipe_no_peft.model.weight, weight_before_load)
+    assert torch.allclose(recipe_no_peft.model.weight, weight_before_load)
 
 
 def test_load_checkpoint_with_latest_no_checkpoints_warns(tmp_path):

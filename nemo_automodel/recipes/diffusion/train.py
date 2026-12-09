@@ -888,6 +888,7 @@ class TrainDiffusionRecipe(BaseRecipe):
         # `_apply_parallelization` (_diffusers/auto_diffusion_pipeline.py).
         self.checkpoint_config = self.cfg.checkpoint
         self.restore_from = self.cfg.get("checkpoint.restore_from", None)
+        self._resolve_checkpoint_dir(self.checkpoint_config, self.restore_from)
         self.checkpointer = self.checkpoint_config.build(
             dp_rank=self._get_dp_rank(include_cp=True),
             tp_rank=self._get_tp_rank(),

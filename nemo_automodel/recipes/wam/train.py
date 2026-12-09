@@ -144,6 +144,7 @@ class TrainWAMFinetuneRecipe(BaseRecipe):
             )
         checkpoint_config = self.cfg.checkpoint
         checkpoint_config.is_peft = self.peft_config is not None
+        self._resolve_checkpoint_dir(checkpoint_config, self.cfg.get("checkpoint.restore_from"))
         self.checkpointer = checkpoint_config.build(
             dp_rank=dp_rank,
             tp_rank=self._get_tp_rank(),

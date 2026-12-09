@@ -1118,7 +1118,9 @@ def _patch_setup_dataloaders(monkeypatch, *, validation_batches=1, with_validati
     def _stop(self):
         raise _StopSetupAfterDataloaders
 
-    monkeypatch.setattr(RecipeConfig, "checkpoint", property(lambda self: SimpleNamespace(build=MagicMock())))
+    monkeypatch.setattr(
+        RecipeConfig, "checkpoint", property(lambda self: SimpleNamespace(enabled=False, build=MagicMock()))
+    )
     monkeypatch.setattr(
         RecipeConfig,
         "diffusion_dataloader",

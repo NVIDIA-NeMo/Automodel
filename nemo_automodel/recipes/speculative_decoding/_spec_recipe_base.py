@@ -44,11 +44,7 @@ from nemo_automodel.components.checkpoint.utils import find_latest_checkpoint, r
 from nemo_automodel.components.loggers.wandb_utils import init_wandb_run, suppress_wandb_log_messages
 from nemo_automodel.components.optim.optimizer import OptimizerConfig
 from nemo_automodel.recipes._typed_config import DraftCheckpointDefaults, DraftOptimizerSettings, DraftWandbSettings
-from nemo_automodel.recipes.base_recipe import (
-    BaseRecipe,
-    _foreign_checkpoint_error,
-    _is_checkpoint_model_config_compatible,
-)
+from nemo_automodel.recipes.base_recipe import BaseRecipe, _is_checkpoint_model_config_compatible
 from nemo_automodel.recipes.speculative_decoding._spec_train_utils import (
     make_warmup_cosine_schedule,
     optim_steps_per_epoch,
@@ -170,6 +166,7 @@ class SpecDecodeRecipeBase(BaseRecipe):
             model_state_dict_keys=draft_state_dict_keys,
         )
         self.checkpoint_config = defaults.resolve(self.cfg.get("checkpoint", None))
+        self._resolve_checkpoint_dir(self.checkpoint_config, self.cfg.get("checkpoint.restore_from"))
         # The draft is never tp- or cp-sharded (it is replicated, or FSDP2-sharded only
         # over dp), so key the checkpoint shard on the dp coordinate, which tp/cp peers
         # share, rather than the global rank. Without a mesh the global rank is used.
@@ -317,11 +314,6 @@ class SpecDecodeRecipeBase(BaseRecipe):
         Restores the draft model, optimizer, LR scheduler, RNG, and the recipe meta.
         Target weights are not restored: the target is frozen and is re-loaded from
         its source on each run.
-
-        Raises:
-            FileExistsError: If restore_from is None and checkpoint_dir holds a checkpoint
-                saved for a different model configuration.
-            FileNotFoundError: If restore_from resolves to a checkpoint directory that does not exist.
         """
         checkpointer = getattr(self, "checkpointer", None)
         if checkpointer is None or not checkpointer.config.enabled:
@@ -346,8 +338,14 @@ class SpecDecodeRecipeBase(BaseRecipe):
         ok, reason = _is_checkpoint_model_config_compatible(self.cfg, ckpt_dir)
         if not ok:
             if not restore_from:
-                # Same policy as BaseRecipe.load_checkpoint: fail before training, on every rank.
-                raise _foreign_checkpoint_error(ckpt_root, ckpt_dir, reason)
+                if is_rank_0:
+                    logger.warning(
+                        "Auto-detected checkpoint at %s is incompatible with current model configuration: %s. "
+                        "Skipping restore.",
+                        ckpt_dir,
+                        reason,
+                    )
+                return
             if is_rank_0:
                 logger.warning(
                     "Checkpoint at %s may be incompatible with current model configuration: %s. "
