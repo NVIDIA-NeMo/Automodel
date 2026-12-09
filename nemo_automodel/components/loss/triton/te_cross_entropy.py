@@ -11,6 +11,12 @@
 #   when using `ignore_idx` and `reduce_loss=True`.
 # - Added `n_rows` as a separate kernel argument to retain correct offset
 #   computation in the kernel, where `n_non_ignore` was previously used.
+#
+# Modifications made on 2026-12-08:
+# - `cross_entropy_forward` flattens the input to [rows, vocab] and the target
+#   to [rows] before launching the kernels, copying only views that cannot be
+#   flattened, so the kernels address every row with a single row stride.
+#   `cross_entropy_backward` scales the gradient in that same layout.
 
 
 """Efficient Cross Entropy kernels written with OpenAI Triton.
@@ -297,8 +303,29 @@ def cross_entropy_forward(
     reduce_loss: bool,
     dist_process_group: Union[dist.ProcessGroup, None],
     ignore_idx: int,
-):
-    """Forward implementation of Cross Entropy kernel"""
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute the cross-entropy loss and write the input gradient.
+
+    Args:
+        _input: Logits of shape [batch, sequence, local_vocab], any strides.
+            With ``dist_process_group``, each rank holds an equal vocab shard.
+        target: Integer token IDs, ``batch * sequence`` of them in the logits'
+            row order, for example of shape [batch, sequence], any strides.
+            Must use storage disjoint from the logits.
+        label_smoothing: Label-smoothing factor; 0.0 disables smoothing.
+        reduce_loss: Whether to return the mean over non-ignored tokens instead
+            of the per-token loss.
+        dist_process_group: Process group the vocab is sharded over, or None
+            on a single device.
+        ignore_idx: Target value whose tokens get zero loss and gradient.
+
+    Returns:
+        Tuple of the float32 loss, of shape [batch, sequence] or a scalar with
+        ``reduce_loss``, and a tensor of shape [batch, sequence, local_vocab]
+        holding the loss gradient with respect to ``_input``. The gradient
+        may overwrite ``_input`` when it flattens to a view with disjoint,
+        individually contiguous rows. Overlapping rows use a copy.
+    """
     if not HAVE_TRITON:
         raise ImportError(MISSING_TRITON_MSG)
 
@@ -315,19 +342,22 @@ def cross_entropy_forward(
     # tensor to hold this rank's m/d/X_y values
     m_d_X_y = torch.zeros(n_rows * 3, dtype=torch.float32, device=_input.device)
 
-    # ensure _input and target are contiguous in the last dimension
-    if _input.stride(-1) != 1:
+    # The kernels address row i at i * row stride, so flatten to [rows, vocab]
+    # and [rows]. reshape copies only views whose rows are not one stride apart,
+    # such as logits[:, :-1, :] with batch > 1. The vocab must also be
+    # unit-stride, and rows must be disjoint for the in-place gradient writes.
+    _input = _input.reshape(n_rows, V)
+    if _input.stride(-1) != 1 or (n_rows > 1 and _input.stride(0) < V):
         _input = _input.contiguous()
-    if target.stride(-1) != 1:
-        target = target.contiguous()
+    target = target.reshape(n_rows)
 
     rank = 0 if dist_process_group is None else dist.get_rank(dist_process_group)
 
     online_softmax_kernel[(n_rows,)](
         X_ptr=_input,
-        X_stride=_input.stride(-2),
+        X_stride=_input.stride(0),
         Y_ptr=target,
-        Y_stride=target.stride(-1),  # always 1
+        Y_stride=target.stride(0),
         m_d_X_y_ptr=m_d_X_y,
         m_d_X_y_stride=m_d_X_y.stride(-1),
         rank=rank,
@@ -348,9 +378,9 @@ def cross_entropy_forward(
 
     cross_entropy_kernel[(n_rows,)](
         X_ptr=_input,
-        X_stride=_input.stride(-2),
+        X_stride=_input.stride(0),
         Y_ptr=target,
-        Y_stride=target.stride(-1),
+        Y_stride=target.stride(0),
         loss_ptr=loss_1d,
         loss_stride=loss_1d.stride(-1),
         m_d_X_y_ptr=m_d_X_y_gathered,
@@ -367,17 +397,22 @@ def cross_entropy_forward(
         num_warps=32,
     )
 
+    # Triton wrote the gradient into this buffer, which may alias the caller's logits.
+    torch.autograd.graph.increment_version(_input)
+
     loss = torch.reshape(loss_1d, (B, SQ)) if not reduce_loss else (torch.sum(loss_1d) / n_non_ignore)
 
-    return loss, _input
+    return loss, _input.view(B, SQ, V)
 
 
-def cross_entropy_backward(_input: torch.Tensor, grad_output: torch.Tensor):
+def cross_entropy_backward(_input: torch.Tensor, grad_output: torch.Tensor) -> torch.Tensor:
     """Scale the saved CE gradient by its upstream gradient in place.
 
     Args:
         _input: Tensor of shape [batch, sequence, local_vocab] holding the saved
-            gradient; each row must be contiguous. Updated in place.
+            gradient, laid out as ``cross_entropy_forward`` returns it: each row
+            is contiguous and consecutive rows are one stride apart. Updated in
+            place.
         grad_output: Scalar tensor for reduced loss, or tensor of shape
             [batch, sequence] for unreduced loss. May be noncontiguous.
 
@@ -392,18 +427,21 @@ def cross_entropy_backward(_input: torch.Tensor, grad_output: torch.Tensor):
         pass
 
     else:
-        B, SQ, V = _input.shape
-        n_rows = B * SQ
+        V = _input.shape[-1]
+        # view, not reshape: rows that are not one stride apart raise here
+        # instead of being scaled at the wrong addresses.
+        grad_2d = _input.view(-1, V)
         BLOCK_SIZE = min(MAX_FUSED_SIZE, triton.next_power_of_2(V))
 
-        element_mul_kernel[(n_rows,)](
-            _input,
-            _input.stride(-2),
+        element_mul_kernel[(grad_2d.shape[0],)](
+            grad_2d,
+            grad_2d.stride(0),
             grad_output.contiguous(),
             V,
             BLOCK_SIZE=BLOCK_SIZE,
             PER_ROW=grad_output.numel() != 1,
             num_warps=32,
         )
+        torch.autograd.graph.increment_version(grad_2d)
 
     return _input
