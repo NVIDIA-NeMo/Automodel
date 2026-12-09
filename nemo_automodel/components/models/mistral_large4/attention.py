@@ -370,10 +370,12 @@ class MistralLarge4Attention(nn.Module):
             k = torch.cat((k, key_tail[:, None].expand(-1, c.num_attention_heads, -1)), -1)
         # Transport equal-sized shards before selecting CP-global keys. Keep the
         # reference SDPA operand layout, including when the gather is local.
-        transported = gather_tokens(torch.cat((k, v), -1), layout.cp_mesh, differentiable=True)
-        k, v = transported.split((c.head_dim, c.v_head_dim), -1)
-        if tokens is not None and layout.cp_mesh is not None:
-            k, v = k.index_select(0, tokens.keys), v.index_select(0, tokens.keys)
+        # FlashAttention without CP already holds the valid keys and reads strided K/V.
+        if tokens is None or layout.cp_mesh is not None:
+            transported = gather_tokens(torch.cat((k, v), -1), layout.cp_mesh, differentiable=True)
+            k, v = transported.split((c.head_dim, c.v_head_dim), -1)
+            if tokens is not None:
+                k, v = k.index_select(0, tokens.keys), v.index_select(0, tokens.keys)
         if tokens is not None:
             if q.shape[0]:
                 flash = varlen_fa3_attention if self.attn_backend == "fa3" else varlen_fa4_attention
