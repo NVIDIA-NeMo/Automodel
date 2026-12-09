@@ -195,6 +195,19 @@ def test_only_pr_mirrors_are_classified(tmp_path: Path, work: Path, ref: str) ->
     assert answer == "false"
 
 
+def test_recipe_checks_run_for_every_pr_that_skips_code_ci() -> None:
+    """A recipe-only PR skips code CI, so the recipe checks must cover the same paths on every target branch."""
+    workflow = yaml.safe_load((WORKFLOWS / "validate-recipe-configs.yml").read_text())
+    # PyYAML reads the bare `on` key as a boolean. Only `paths` may narrow the trigger.
+    (paths,) = workflow[True]["pull_request"].values()
+    assert {"examples/**/*.yaml", "examples/**/*.yml"} <= set(paths)
+    (job,) = workflow["jobs"].values()
+    assert "if" not in job
+    assert "needs" not in job
+    commands = [step["run"] for step in job["steps"] if "run" in step and "if" not in step]
+    assert any("tools/recipes/check_recipes.py" in command for command in commands)
+
+
 def test_every_docs_only_consumer_gets_the_widened_answer() -> None:
     """A workflow that skips code CI on ``docs_only`` must take it from the pre-flight that checks recipe YAML."""
     wrapper = yaml.safe_load((WORKFLOWS / "_pre-flight.yml").read_text())
