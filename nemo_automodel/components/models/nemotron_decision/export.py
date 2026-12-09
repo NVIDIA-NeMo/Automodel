@@ -25,6 +25,7 @@ import math
 import shutil
 from collections.abc import Container
 from pathlib import Path
+from typing import TypedDict
 
 import safetensors.torch as _st
 
@@ -80,6 +81,23 @@ def checkpoint_fingerprint(checkpoint_dir: str | Path, *, chunk_size: int = 1 <<
     return digest.hexdigest()
 
 
+class ReadLayout(TypedDict):
+    """Read layout metadata written by a Nemotron Decision checkpoint export."""
+
+    packed_read: bool
+    prompt_format: str
+    state_end_token: str
+    state_end_token_id: int
+    state_end: str
+    mask_token: str
+    mask_token_id: int
+    layout: str
+    attention: str
+    positions: str
+    read_slot: str
+    single_read: str
+
+
 def read_layout_block(
     *,
     packed_read: bool,
@@ -88,7 +106,7 @@ def read_layout_block(
     state_end_token_id: int,
     mask_token: str,
     mask_token_id: int,
-) -> dict:
+) -> ReadLayout:
     """The ``read_layout`` block an export writes into ``config.json`` (the keys of released packed checkpoints).
 
     Args:
@@ -119,7 +137,7 @@ def read_layout_block(
     }
 
 
-def _write_read_layout(output_dir: Path, read_layout: dict | None) -> None:
+def _write_read_layout(output_dir: Path, read_layout: ReadLayout | None) -> None:
     """Record the read layout in the exported ``config.json``: ``prompt_format``, ``packed_read`` and ``read_layout``.
 
     Keys of a ``read_layout`` the base already declares (for example a ``reference`` packer file it ships) are kept
@@ -150,7 +168,7 @@ def _base_name(name: str, base_names: Container[str]) -> str:
 
 
 def merge_lora_checkpoint(
-    base_dir: str | Path, adapter_dir: str | Path, output_dir: str | Path, *, read_layout: dict | None = None
+    base_dir: str | Path, adapter_dir: str | Path, output_dir: str | Path, *, read_layout: ReadLayout | None = None
 ) -> dict:
     """Merge a PEFT LoRA adapter into the base weights and write a complete checkpoint.
 
@@ -220,7 +238,7 @@ def merge_lora_checkpoint(
 
 
 def export_full_checkpoint(
-    base_dir: str | Path, weights_dir: str | Path, output_dir: str | Path, *, read_layout: dict | None = None
+    base_dir: str | Path, weights_dir: str | Path, output_dir: str | Path, *, read_layout: ReadLayout | None = None
 ) -> dict:
     """Write a complete checkpoint from consolidated backbone fine-tuning weights, cast to the base dtypes.
 

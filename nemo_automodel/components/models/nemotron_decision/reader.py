@@ -33,7 +33,7 @@ from transformers import AutoConfig, PreTrainedTokenizerBase
 
 from nemo_automodel.components.checkpoint.utils import unwrap_ddp_model
 from nemo_automodel.components.models.common.decision_reader import DecisionReader, DecisionReaderConfig
-from nemo_automodel.components.models.nemotron_decision.export import read_layout_block
+from nemo_automodel.components.models.nemotron_decision.export import ReadLayout, read_layout_block
 from nemo_automodel.components.models.nemotron_decision.packed import PackedRead, pack_prompts, shared_state_length
 from nemo_automodel.components.models.nemotron_decision.records import encode_question
 from nemo_automodel.components.models.nemotron_decision.scorer import (
@@ -156,7 +156,7 @@ class NemotronDecisionReader(DecisionReader[PreparedQuestion]):
             device=self.device,
         )
 
-    def read_layout(self, *, packed_read: bool) -> dict[str, Any] | None:
+    def read_layout(self, *, packed_read: bool) -> ReadLayout | None:
         """The ``read_layout`` block of ``json-sep`` stages and their exports; ``None`` for ``json`` prompts.
 
         Args:

@@ -86,7 +86,7 @@ from nemo_automodel.components.loggers.log_utils import setup_logging
 from nemo_automodel.components.loss.decision import DecisionLossConfig
 from nemo_automodel.components.loss.decision_batch import DecisionTargets, QuestionLogits, assemble_decision_batch
 from nemo_automodel.components.models.common.decision_reader import DecisionRead, DecisionReader
-from nemo_automodel.components.models.nemotron_decision.export import checkpoint_fingerprint
+from nemo_automodel.components.models.nemotron_decision.export import ReadLayout, checkpoint_fingerprint
 from nemo_automodel.components.models.nemotron_decision.packed import packed_length, split_into_reads
 from nemo_automodel.components.models.nemotron_decision.reader import (
     NemotronDecisionReader,
@@ -153,7 +153,7 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
     # ``data.packed_read`` and the reader's read layout; setup() sets them. The defaults are one question per read
     # with the plain JSON prompt, which has no read layout.
     packed_read: bool = False
-    read_layout: dict[str, Any] | None = None
+    read_layout: ReadLayout | None = None
 
     def __init__(self, cfg: RecipeConfig | ConfigNode) -> None:
         """Store the recipe configuration."""
@@ -243,8 +243,9 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
             raise ValueError("data.packed_read needs model.attn_implementation sdpa or eager (a dense attention mask)")
         # The read layout a json-sep stage records for its export; the prompt format is part of the stage identity,
         # the read (packed or single) is not, so a state-blind stage also loads for single-read evaluation.
-        if isinstance(self.reader, NemotronDecisionReader):
-            self.read_layout = self.reader.read_layout(packed_read=self.packed_read)
+        nemotron_reader = self._nemotron_reader()
+        if nemotron_reader is not None:
+            self.read_layout = nemotron_reader.read_layout(packed_read=self.packed_read)
         self.slice_keys = list(self.cfg.get("data.slice_keys", []) or [])
         self.records: dict[str, list[dict[str, Any]]] = {}
         self.decisions: dict[str, list[_Decision]] | dict[str, list[_PackedRow]] = {}
@@ -370,11 +371,17 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
 
     def _packing_reader(self) -> NemotronDecisionReader:
         """The Nemotron 3.5 Decision reader, which reads the questions of one state together (``data.packed_read``)."""
-        if not isinstance(self.reader, NemotronDecisionReader):
+        reader = self._nemotron_reader()
+        if reader is None:
             raise TypeError(
                 f"data.packed_read needs the Nemotron 3.5 Decision reader, not {type(self.reader).__name__}"
             )
-        return self.reader
+        return reader
+
+    def _nemotron_reader(self) -> NemotronDecisionReader | None:
+        """Narrow the reader built by the configured factory for Nemotron-specific operations."""
+        # The factory returns a DecisionReader. Packing and export metadata are only available on the Nemotron reader.
+        return self.reader if isinstance(self.reader, NemotronDecisionReader) else None
 
     def _labelled(self, split: str) -> int:
         """Number of questions of ``split`` with a gold answer."""

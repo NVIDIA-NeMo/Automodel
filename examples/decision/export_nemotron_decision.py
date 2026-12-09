@@ -31,6 +31,7 @@ from pathlib import Path
 
 from nemo_automodel.components.checkpoint.utils import read_checkpoint_pointer
 from nemo_automodel.components.models.nemotron_decision.export import (
+    ReadLayout,
     checkpoint_fingerprint,
     export_full_checkpoint,
     merge_lora_checkpoint,
@@ -60,7 +61,7 @@ def main() -> None:
     expected = manifest.get("base_fingerprint")
     if expected is None or checkpoint_fingerprint(args.base) != expected:
         raise SystemExit(f"{args.base} is not the base this stage was trained from (fingerprint mismatch)")
-    read_layout = manifest.get("read_layout")
+    read_layout: ReadLayout | None = manifest.get("read_layout")
     if args.packed_read != "stage":
         if read_layout is None or read_layout["prompt_format"] != "json-sep":
             raise SystemExit("--packed-read needs a stage trained with data.prompt_format: json-sep")
