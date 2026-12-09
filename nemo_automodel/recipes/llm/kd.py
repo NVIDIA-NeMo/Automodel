@@ -45,12 +45,6 @@ from dataclasses import replace
 from typing import Any, Dict
 
 import torch
-
-from nemo_automodel.shared.import_utils import safe_import
-
-_HAS_WANDB, wandb = safe_import(
-    "wandb", msg="wandb is not installed. To enable W&B experiment tracking, run: uv add nemo-automodel[wandb]"
-)
 from torchao.float8 import precompute_float8_dynamic_scale_for_fsdp
 
 from nemo_automodel._transformers.auto_tokenizer import NeMoAutoTokenizer
@@ -1217,11 +1211,15 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
         if not self.dist_env.is_main or log_data is None:
             return
 
-        if _HAS_WANDB and wandb.run is not None:
-            wandb.log(log_data.to_dict() | {"val_name": val_name}, step=log_data.step)
+        # Each validation set logs at the same step, and W&B keeps only the last value of a key at a step.
+        metrics = log_data.metrics
+        if val_name != "default":
+            metrics = {f"val_{val_name}/{k}": v for k, v in metrics.items()}
+        if self.wandb_run is not None:
+            self.wandb_run.log(metrics, step=log_data.step)
         trackio_logger = getattr(self, "trackio_logger", None)
         if trackio_logger is not None:
-            trackio_logger.log_metrics(log_data.to_dict(), step=log_data.step)
+            trackio_logger.log_metrics(metrics, step=log_data.step)
 
         if not metric_logger is None:
             metric_logger.log(log_data)
@@ -1273,8 +1271,8 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
 
         # Log to remote services (WandB) according to step_scheduler frequency.
         if self.step_scheduler.is_remote_logging_step:
-            if _HAS_WANDB and wandb.run is not None:
-                wandb.log(log_data.to_dict(), step=log_data.step)
+            if self.wandb_run is not None:
+                self.wandb_run.log(log_data.to_dict(), step=log_data.step)
             trackio_logger = getattr(self, "trackio_logger", None)
             if trackio_logger is not None:
                 trackio_logger.log_metrics(log_data.to_dict(), step=log_data.step)
