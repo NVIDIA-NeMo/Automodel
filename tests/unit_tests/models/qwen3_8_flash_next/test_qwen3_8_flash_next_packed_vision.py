@@ -312,15 +312,20 @@ def test_defective_packed_image_rows_differ_at_the_predicted_slots(
         assert not bool(states_changed[: second_end - 2].any())
         assert bool(states_changed[second_end - 2 : third_end].all())
 
-        # 3. Positions run over the whole row instead of restarting in every document.
+        # 3. Positions run over the whole row instead of restarting in every document. The position
+        # tensors are wrong from the second document on, by one constant per document on all three
+        # axes; rotary attention reads position differences only, so the outputs move by rounding only.
         valid = row.inputs["_packed_seq_ids"] > 0
         row_positions, _ = model.model.get_rope_index(
             row.inputs["input_ids"], row.inputs["mm_token_type_ids"], row.inputs["image_grid_thw"], valid
         )
-        logits_changed, states_changed = changed_slots({**row.inputs, "position_ids": row_positions})
-        assert not bool(logits_changed[:first].any()) and not bool(states_changed[:first].any())
-        assert bool(logits_changed[second_start:third_end].any())
-        assert bool(states_changed[second_start:third_end].any())
+        shift = (row_positions - row.inputs["position_ids"])[:, 0]
+        assert not bool(shift[:, :first].any())
+        for start, end in ((second_start, second_end), (third_start, third_end)):
+            assert int(shift[0, start]) > 0 and bool((shift[:, start:end] == shift[0, start]).all())
+        wrong_logits, wrong_states = _forward(model, {**row.inputs, "position_ids": row_positions})
+        torch.testing.assert_close(wrong_logits[:, :third_end], logits[:, :third_end], rtol=1e-5, atol=1e-6)
+        torch.testing.assert_close(wrong_states[:, :third_end], states[:, :third_end], rtol=1e-5, atol=1e-6)
 
 
 def test_packed_image_rows_reject_missing_positions_and_cut_images(
