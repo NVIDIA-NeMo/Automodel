@@ -941,7 +941,7 @@ class Qwen3_8_FlashNextDecoderLayer(nn.Module):
         self,
         hidden_states: torch.Tensor,
         *,
-        input_ids: torch.Tensor,
+        input_ids: torch.Tensor | None = None,
         freqs_cis: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
@@ -956,7 +956,7 @@ class Qwen3_8_FlashNextDecoderLayer(nn.Module):
                 the first layer, otherwise flattened HC streams
                 ``[batch, sequence, hc_count * hidden]``.
             input_ids: Raw tokenizer IDs of shape ``[batch, sequence]`` used by
-                the PLE hash path.
+                the PLE hash path; required when this layer holds a PLE module.
             freqs_cis: Composed rotary values ``[batch, sequence, rotary_dim]``
                 whose final axis stores concatenated cosine and sine values.
             attention_mask: Optional token mask of shape ``[batch, sequence]``
@@ -979,6 +979,8 @@ class Qwen3_8_FlashNextDecoderLayer(nn.Module):
 
         hidden_states = self._expand_initial_streams(hidden_states)
         if self.ple is not None:
+            if input_ids is None:
+                raise ValueError("input_ids are required because Qwen3.8-Flash-Next PLE hashes raw token IDs")
             sequence_ids = self._ple_sequence_ids(input_ids, cp_context, attn_kwargs.get("cu_seqlens"))
             hidden_states = hidden_states + self.ple(
                 hidden_states, input_ids, cp_context=cp_context, sequence_ids=sequence_ids
