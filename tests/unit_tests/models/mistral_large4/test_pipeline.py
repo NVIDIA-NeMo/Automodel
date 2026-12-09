@@ -68,7 +68,6 @@ def partition_model(
         part.model.layers = nn.ModuleDict({str(i): part.model.layers[i] for i in range(start, stop)})
         if start:
             part.model.embed_tokens = None
-            part.model.rotary_emb = None
             if isinstance(part, MistralLarge4ForConditionalGeneration):
                 for name in ("vision_encoder", "pre_mm_projector_norm", "patch_merger", "vision_language_adapter"):
                     setattr(part, name, None)
@@ -118,7 +117,7 @@ def test_partition_logits_every_gradient_norm_and_adamw_update(dtype, ac, cuts, 
     expected = reference(ids, **kwargs).logits
     actual = run_partition(parts, ids, **kwargs)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-    # Several live microbatches must own independent KV/index/rotary graphs.
+    # Several live microbatches must own independent KV/index graphs.
     later_expected = reference(ids, **kwargs).logits
     later_actual = run_partition(parts, ids, **kwargs)
     upstream = torch.randn_like(actual)
@@ -135,7 +134,10 @@ def test_partition_logits_every_gradient_norm_and_adamw_update(dtype, ac, cuts, 
             parameters[name] = parameter
     reference_parameters = dict(reference.named_parameters())
     assert parameters.keys() == reference_parameters.keys()
-    assert sum(name == "model.rotary_emb.alpha" for name in parameters) == 1
+    # LeRoPE scales are a fixed buffer that every stage holds, so no stage trains them.
+    assert not any(name.startswith("model.rotary_emb.") for name in parameters)
+    for part in parts:
+        torch.testing.assert_close(part.model.rotary_emb.alpha, reference.model.rotary_emb.alpha, atol=0, rtol=0)
     # BF16 shared-source gradient branches may combine in a different order.
     # Allow one-to-two BF16 rounding steps; FP32 checks remain strict.
     atol, rtol = (3e-6, 5e-5) if dtype == torch.float32 else (0.004, 0.02)
@@ -147,7 +149,6 @@ def test_partition_logits_every_gradient_norm_and_adamw_update(dtype, ac, cuts, 
             assert parameter.grad is not None and torch.isfinite(parameter.grad).all(), name
             torch.testing.assert_close(parameter.grad, ref.grad, atol=atol, rtol=rtol, msg=name)
     for name in (
-        "model.rotary_emb.alpha",
         "model.layers.0.self_attn.kv_a_proj_with_mqa.weight",
         "model.layers.1.self_attn.kv_a_proj_with_mqa.weight",
     ):
@@ -178,7 +179,8 @@ def test_stage_metadata_matches_native_mixed_dtypes_and_shared_kv():
         value = actual if isinstance(actual, tuple) else (actual,)
         assert [(t.shape, t.dtype) for t in value] == [(t.shape, t.dtype) for t in outputs]
         if index != len(parts) - 1:
-            assert value[1].dtype == torch.float32 and value[1].requires_grad
+            # Every stage rebuilds its FP32 rotary tables; only the residual and shared KV are floating.
+            assert all(t.dtype in (torch.bfloat16, torch.long) for t in value)
 
 
 def test_stage_checkpoint_key_union_and_exact_roundtrip():
@@ -186,12 +188,16 @@ def test_stage_checkpoint_key_union_and_exact_roundtrip():
     parts = partition_model(model, (0, 2, 4))
     state = {}
     exported = {}
+    # Only the fixed LeRoPE buffer is replicated, with equal values on every stage.
+    replicated, exported_replicated = {"model.rotary_emb.alpha"}, {"lerope.alpha"}
     for part in parts:
         local = part.state_dict()
-        assert not state.keys() & local.keys()
+        assert state.keys() & local.keys() <= replicated
+        for name in state.keys() & local.keys():
+            torch.testing.assert_close(local[name], state[name], atol=0, rtol=0)
         state.update(local)
         converted = part.state_dict_adapter.to_hf(local)
-        assert not exported.keys() & converted.keys()
+        assert exported.keys() & converted.keys() <= exported_replicated
         exported.update(converted)
     model.load_state_dict(state, strict=True)
     expected = model.state_dict_adapter.to_hf(model.state_dict())
@@ -231,20 +237,20 @@ def test_invalid_stage_ownership_missing_transport_and_packed_inputs_fail():
         first(ids, qkv_format="thd", cu_seqlens=torch.tensor([0, 4]))
     with pytest.raises(ValueError, match="labels in the pipeline loss"):
         first(ids, labels=ids)
-    last.model.rotary_emb = copy.deepcopy(first.model.rotary_emb)
-    with pytest.raises(ValueError, match="exclusively own learnable LeRoPE"):
+    last.model.rotary_emb = None
+    with pytest.raises(ValueError, match="must each own the fixed LeRoPE tables"):
         last.get_pipeline_stage_metas(is_first=False, microbatch_size=1, seq_len=4, dtype=torch.float32)
 
 
-def test_generated_stage_modules_own_rotary_and_vision_once():
+def test_generated_stage_modules_keep_rotary_everywhere_and_vision_once():
     model = make_pipeline_model(multimodal=True)
     proposed = [
         ["model.embed_tokens", "model.rotary_emb", "model.layers.0", "model.layers.1"],
         ["model.rotary_emb", "model.layers.2", "model.layers.3", "model.norm", "lm_head"],
     ]
     result = model.customize_pipeline_stage_modules(proposed, layers_prefix="model.")
-    assert "model.rotary_emb" in proposed[1]  # Input descriptions remain untouched.
-    assert "model.rotary_emb" in result[0] and "model.rotary_emb" not in result[1]
+    assert "vision_encoder" not in proposed[0]  # Input descriptions remain untouched.
+    assert all("model.rotary_emb" in names for names in result)
     for name in ("vision_encoder", "pre_mm_projector_norm", "patch_merger", "vision_language_adapter"):
         assert name in result[0] and name not in result[1]
 

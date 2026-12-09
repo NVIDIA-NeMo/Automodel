@@ -102,7 +102,7 @@ def test_pipeline_cp_metadata_uses_global_key_width_and_local_activations(multim
     assert first_in[0].shape == (1, 11)
     assert first_out[0].shape == (1, 6, model.config.hidden_size)
     assert first_out[-1].shape == (1, 6, 9)  # index_topk exceeds the local sequence
-    assert first_out[1].dtype == torch.float32
+    assert torch.float32 not in {v.dtype for v in first_out}  # Each stage rebuilds its rotary tables.
     assert [(v.shape, v.dtype) for v in first_out] == [(v.shape, v.dtype) for v in last_in]
     assert last_out[0].shape == (1, 6, model.config.vocab_size)
     ids = torch.ones(2, 11, dtype=torch.long)

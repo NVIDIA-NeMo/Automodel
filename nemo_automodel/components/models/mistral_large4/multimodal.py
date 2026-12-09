@@ -158,9 +158,10 @@ class MistralLarge4ForConditionalGeneration(MistralLarge4ForCausalLM):
         text_model: nn.Module | None = None,
     ) -> list[list[str]]:
         """Keep the native vision tower and all image projections on stage zero."""
-        stages = super().customize_pipeline_stage_modules(
-            module_names_per_stage, layers_prefix=layers_prefix, text_model=text_model
-        )
+        del text_model
+        if layers_prefix != "model.":
+            raise ValueError("Mistral Large 4 PP expects decoder layers under model.layers")
+        stages = [list(names) for names in module_names_per_stage]
         stages[0].extend(("vision_encoder", "pre_mm_projector_norm", "patch_merger", "vision_language_adapter"))
         return stages
 

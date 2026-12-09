@@ -227,7 +227,7 @@ def test_initialization_preserves_resident_body_storage(lora: bool, dtype: torch
         for parameter in model.parameters():
             parameter.fill_(float("nan"))
     Checkpointer.initialize_model_weights(model, torch.device("cpu"), peft_init_method="xavier" if lora else None)
-    protected = ("rotary_emb", "mlp.gate.weight")
+    protected = ("rotary_emb", "indexer.k_norm", "mlp.gate.weight")
     for name, parameter in model.named_parameters():
         original_dtype, pointer, trainable = before[name]
         assert parameter.dtype == original_dtype, name

@@ -30,6 +30,7 @@ from nemo_automodel.components.models.glm_moe_dsa.optimized_kernels import (
 from nemo_automodel.components.models.mistral_large4.config import MistralLarge4Config
 from nemo_automodel.components.models.mistral_large4.context_parallel import gather_tokens
 from nemo_automodel.components.models.mistral_large4.rope_utils import (
+    FP32LayerNorm,
     MistralLarge4RMSNorm,
     SSMax,
     apply_interleaved_rope,
@@ -128,7 +129,7 @@ class MistralLarge4Indexer(nn.Module):
         self.wq_b = nn.Linear(config.hidden_size, config.index_n_heads * config.index_head_dim, bias=False, dtype=dtype)
         self.wk = nn.Linear(config.hidden_size, config.index_head_dim, bias=False, dtype=dtype)
         self.weights_proj = nn.Linear(config.hidden_size, config.index_n_heads, bias=False, dtype=dtype)
-        self.k_norm = nn.LayerNorm(config.index_head_dim, eps=_INDEXER_NORM_EPS, dtype=dtype)
+        self.k_norm = FP32LayerNorm(config.index_head_dim, eps=_INDEXER_NORM_EPS, dtype=torch.float32)
         self.ssmax = SSMax(config.index_n_heads, dtype)
         self.requires_grad_(False)
 
@@ -161,19 +162,22 @@ class MistralLarge4Indexer(nn.Module):
             d = c.qk_rope_head_dim
             q = torch.cat((apply_interleaved_rope(q[..., :d], tables), q[..., d:]), -1)
             k = torch.cat((apply_interleaved_rope(k[..., :d], tables), k[..., d:]), -1)
-        # The released implementation keeps this projection in FP32 and feeds it FP32 activations.
-        weights = F.linear(x.float(), self.weights_proj.weight.float()) * c.index_n_heads**-0.5
         k = gather_tokens(k, layout.cp_mesh, differentiable=False)
         selected = []
-        # Query chunking bounds temporary scores; no persistent sequence-squared cache.
-        for start in range(0, x.shape[0], 128):
-            end = min(start + 128, x.shape[0])
-            scores = torch.einsum("thd,sd->ths", q[start:end].float(), k.float()) * c.index_head_dim**-0.5
-            scores = torch.einsum("th,ths->ts", weights[start:end], scores.relu())
-            scores = scores.masked_fill(~layout.allowed(start, end), -torch.inf)
-            values, indices = scores.sort(dim=-1, descending=True, stable=True)
-            width = min(c.index_topk, k.shape[0])
-            selected.append(indices[:, :width].masked_fill(~values[:, :width].isfinite(), -1))
+        # Head weights and scores stay FP32 inside an enclosing autocast region too. For a BF16
+        # checkpoint the released implementation runs this projection in BF16 (its keep-in-FP32
+        # entry applies to FP16 loads only); FP32 differs by at most half a BF16 ulp per weight.
+        with torch.autocast(x.device.type, enabled=False):
+            weights = F.linear(x.float(), self.weights_proj.weight.float()) * c.index_n_heads**-0.5
+            # Query chunking bounds temporary scores; no persistent sequence-squared cache.
+            for start in range(0, x.shape[0], 128):
+                end = min(start + 128, x.shape[0])
+                scores = torch.einsum("thd,sd->ths", q[start:end].float(), k.float()) * c.index_head_dim**-0.5
+                scores = torch.einsum("th,ths->ts", weights[start:end], scores.relu())
+                scores = scores.masked_fill(~layout.allowed(start, end), -torch.inf)
+                values, indices = scores.sort(dim=-1, descending=True, stable=True)
+                width = min(c.index_topk, k.shape[0])
+                selected.append(indices[:, :width].masked_fill(~values[:, :width].isfinite(), -1))
         return torch.cat(selected)
 
 

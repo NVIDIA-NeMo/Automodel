@@ -24,7 +24,7 @@ from transformers.models.pixtral import PixtralVisionConfig, PixtralVisionModel
 
 from nemo_automodel.components.models.mistral_large4.config import MistralLarge4Config
 from nemo_automodel.components.models.mistral_large4.model import MistralLarge4ForCausalLM
-from nemo_automodel.components.models.mistral_large4.rope_utils import MistralLarge4RMSNorm
+from nemo_automodel.components.models.mistral_large4.rope_utils import FP32LayerNorm, MistralLarge4RMSNorm
 from nemo_automodel.components.models.mistral_large4.vision import (
     MistralLarge4PatchMerger,
     MistralLarge4VisionAdapter,
@@ -111,8 +111,8 @@ def text_pair(
                 parameter.normal_(1.0, 0.1)
         reference.rotary_emb.alpha.normal_(0, 0.1)
         head.weight.normal_(0, 0.3)
-    # Load-time precision of the released checkpoint: BF16 tensors, with the
-    # rotary module, router and indexer weights projection kept in FP32.
+    # Load-time precision of the released BF16 checkpoint: BF16 tensors, with the rotary
+    # module (including the LeRoPE buffer) and the router kept in FP32.
     rotary = {name: buffer.clone() for name, buffer in reference.rotary_emb.named_buffers()}
     reference.to(torch.bfloat16)
     for name, buffer in rotary.items():
@@ -120,8 +120,15 @@ def text_pair(
     for layer in reference.layers:
         if isinstance(layer.mlp, modeling_mistral_large4.MistralLarge4TextMoE):
             layer.mlp.gate.float()
-        if layer.self_attn.indexer is not None:
-            layer.self_attn.indexer.weights_proj.float()
+        indexer = layer.self_attn.indexer
+        if indexer is not None:
+            # The native indexer computes its head weights and key norm in FP32, where the
+            # release uses BF16; run the reference modules in FP32 as well. The key norm
+            # difference is bounded by test_indexer_key_norm_matches_released_bf16_layer_norm.
+            indexer.weights_proj.float()
+            indexer.k_norm.float()
+            indexer.k_norm.register_forward_pre_hook(lambda module, args: (args[0].float(),))
+            indexer.k_norm.register_forward_hook(lambda module, args, output: output.to(torch.bfloat16))
     head.to(torch.bfloat16)
 
     native = MistralLarge4ForCausalLM(
@@ -222,8 +229,11 @@ def test_text_gradients_match_reference_bitwise_without_routed_experts(device: s
     (actual.float() * upstream).sum().backward()
 
     native_parameters = dict(native.named_parameters())
+    # Same trainable set: LeRoPE alpha is a fixed buffer in both implementations.
+    assert native_parameters.keys() == {native_name(name) for name, _ in reference.named_parameters()} | {
+        "lm_head.weight"
+    }
     assert torch.equal(native_parameters["lm_head.weight"].grad, head.weight.grad)
-    # The reference holds LeRoPE alpha as a buffer, so the native alpha gradient has no counterpart here.
     for name, parameter in reference.named_parameters():
         native_parameter = native_parameters[native_name(name)]
         if ".indexer." in name:
@@ -231,6 +241,29 @@ def test_text_gradients_match_reference_bitwise_without_routed_experts(device: s
             assert parameter.grad is None and native_parameter.grad is None, name
             continue
         assert torch.equal(native_parameter.grad, parameter.grad), name
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_indexer_key_norm_matches_released_bf16_layer_norm(device: str) -> None:
+    # The native key norm keeps FP32 parameters and arithmetic; the release normalizes in BF16.
+    generator = torch.Generator().manual_seed(4)
+    released = torch.nn.LayerNorm(128, eps=1e-6, dtype=torch.bfloat16)
+    with torch.no_grad():
+        released.weight.normal_(1.0, 0.1, generator=generator)
+        released.bias.normal_(0.0, 0.1, generator=generator)
+    native = FP32LayerNorm(128, eps=1e-6, dtype=torch.float32)
+    native.load_state_dict(released.state_dict())
+    keys = (torch.randn(4096, 128, generator=generator) * 3).to(torch.bfloat16).to(device)
+    with torch.no_grad():
+        expected = released.to(device)(keys)
+        actual = native.to(device)(keys)
+    assert actual.dtype == expected.dtype == torch.bfloat16
+    if device == "cuda":
+        # Both kernels accumulate in FP32 and round once.
+        assert torch.equal(actual, expected)
+    else:
+        # The CPU BF16 kernel can round differently, by at most one BF16 ulp.
+        torch.testing.assert_close(actual, expected, atol=0, rtol=2**-7)
 
 
 @pytest.mark.parametrize("device", DEVICES)

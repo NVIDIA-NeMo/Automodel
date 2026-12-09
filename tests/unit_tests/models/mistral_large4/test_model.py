@@ -40,7 +40,7 @@ def make_model(*, seed: int = 312, **overrides: ConfigValue | torch.dtype) -> Mi
     torch.manual_seed(seed)
     model = MistralLarge4ForCausalLM(tiny_config(**overrides))
     model.initialize_weights(torch.device("cpu"))
-    # Exercise learned frequencies/SSMax, including gradients into every shared alpha.
+    # Exercise nonzero LeRoPE frequency scales and SSMax.
     with torch.no_grad():
         model.model.rotary_emb.alpha.copy_(torch.tensor([0.1234567, -0.217891]))
         for name, p in model.named_parameters():
@@ -52,7 +52,8 @@ def make_model(*, seed: int = 312, **overrides: ConfigValue | torch.dtype) -> Mi
 def test_forward_backward_update_against_independent_oracle() -> None:
     dtype = torch.float32
     model = make_model(dtype=dtype)
-    source = model.state_dict_adapter.to_hf(dict(model.named_parameters()))
+    # keep_vars retains Parameters, so the frozen LeRoPE buffer joins the oracle without a gradient.
+    source = model.state_dict_adapter.to_hf(model.state_dict(keep_vars=True))
     oracle = {k: v.detach().clone().requires_grad_(v.requires_grad) for k, v in source.items()}
     ids = torch.tensor([1, 5, 7, 2, 9, 3, 8])
     expected = reference_logits(oracle, ids, model.config)
@@ -75,7 +76,7 @@ def test_forward_backward_update_against_independent_oracle() -> None:
             torch.testing.assert_close(gradients[key], reference_grad, atol=atol * 8, rtol=rtol * 2, msg=key)
     torch.optim.SGD(model.parameters(), lr=0.001).step()
     torch.optim.SGD(oracle.values(), lr=0.001).step()
-    source = model.state_dict_adapter.to_hf(dict(model.named_parameters()))
+    source = model.state_dict_adapter.to_hf(model.state_dict(keep_vars=True))
     for key, parameter in source.items():
         torch.testing.assert_close(parameter, oracle[key], atol=atol, rtol=rtol, msg=key)
 
@@ -97,10 +98,14 @@ def test_registry_meta_initialization_and_precision() -> None:
     original = model.model.rotary_emb.alpha.detach().clone()
     cast_model_to_dtype(model, torch.bfloat16)
     torch.testing.assert_close(model.model.rotary_emb.alpha, original, rtol=0, atol=0)
-    dtypes = {name: p.dtype for name, p in model.named_parameters()}
-    assert all(dtype == torch.float32 for name, dtype in dtypes.items() if "mlp.gate." in name)
-    # The released checkpoint stores the indexer key norm in BF16, and it computes in that dtype.
-    assert all(dtype == torch.bfloat16 for name, dtype in dtypes.items() if "indexer.k_norm." in name)
+    # LeRoPE scales are a fixed checkpoint buffer, as released, never a trainable parameter.
+    assert "model.rotary_emb.alpha" in model.state_dict()
+    assert all(not name.startswith("model.rotary_emb.") for name, _ in model.named_parameters())
+    assert all(
+        p.dtype == torch.float32
+        for name, p in model.named_parameters()
+        if "mlp.gate." in name or "indexer.k_norm." in name
+    )
     loss = model(torch.tensor([[1, 2, 3, 4]]), labels=torch.tensor([[1, 2, 3, 4]])).loss
     loss.backward()
     assert torch.isfinite(loss)
@@ -137,7 +142,7 @@ def test_late_kv_sharing_35_39_recompute_gradients() -> None:
     ids = torch.tensor([[1, 4, 7, 2, 9]])
     positions = torch.tensor([[2047, 2048, 2049, 4095, 4096]])
     out, out_ac = model(ids, position_ids=positions).logits, checked(ids, position_ids=positions).logits
-    source = model.state_dict_adapter.to_hf(dict(model.named_parameters()))
+    source = model.state_dict_adapter.to_hf(model.state_dict(keep_vars=True))
     oracle = {k: v.detach().clone().requires_grad_(v.requires_grad) for k, v in source.items()}
     expected = reference_logits(oracle, ids[0], model.config, positions[0])
     torch.testing.assert_close(out[0], expected, atol=2e-6, rtol=2e-5)
@@ -357,7 +362,8 @@ def compare_bf16_gradients(
     numerical check, not a substitute for distributed precision/lifecycle tests.
     """
     model = make_model(dtype=torch.bfloat16, seed=seed)
-    native = dict(model.named_parameters())
+    # keep_vars retains Parameters; the frozen LeRoPE buffer joins the oracle without a gradient.
+    native = model.state_dict(keep_vars=True)
     parameters = (
         {
             name: torch.nn.Parameter(value.detach().float().clone(), requires_grad=value.requires_grad)

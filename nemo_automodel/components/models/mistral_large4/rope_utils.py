@@ -12,43 +12,47 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Mistral Large 4 rotary, SSMax and RMSNorm numerics.
+"""Mistral Large 4 rotary, SSMax and normalization numerics.
 
 The operations follow the precision and operation order of the released Transformers 5.22.2
 implementation (``transformers.models.mistral_large4`` and its Pixtral vision tower):
 tables and normalization statistics are computed in FP32, while rotations, SSMax
-scaling and the RMSNorm weight product run in the activation dtype.
+scaling and the RMSNorm weight product run in the activation dtype. The indexer key
+LayerNorm alone runs entirely in FP32, with FP32 parameters; on CUDA it is bitwise equal
+to the released BF16 LayerNorm, and on CPU it differs by at most one BF16 ulp.
 """
 
 import math
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 from nemo_automodel.components.models.mistral_large4.config import MistralLarge4Config
 
 
 class MistralLarge4Rotary(nn.Module):
-    """Shared learnable LeRoPE frequencies; build angles in FP32 after dtype casts.
+    """Fixed LeRoPE frequency scales; build angles in FP32 after dtype casts.
 
-    The YaRN inverse frequencies are blended before the LeRoPE scale is applied,
-    as in the released implementation, so the FP32 angles round identically.
+    ``alpha`` is a persistent FP32 buffer loaded from the checkpoint and never trained,
+    as in the released implementation. The YaRN inverse frequencies are blended before
+    the LeRoPE scale is applied, so the FP32 angles round identically to the release.
     """
 
     def __init__(self, config: MistralLarge4Config) -> None:
         super().__init__()
         self.config = config
-        self.alpha = nn.Parameter(torch.zeros(config.qk_rope_head_dim // 2, dtype=torch.float32))
+        self.register_buffer("alpha", torch.zeros(config.qk_rope_head_dim // 2, dtype=torch.float32))
 
     def forward(self, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Build differentiable interleaved YaRN tables.
+        """Build interleaved YaRN tables.
 
         Args:
             positions: Integer tensor of shape [tokens] containing document-relative positions.
 
         Returns:
-            FP32 cosine and sine tensors, each of shape [tokens, rotary_dim / 2].
-            No low-precision frequency buffer is retained between calls.
+            FP32 cosine and sine tensors, each of shape [tokens, rotary_dim / 2], without
+            autograd history. No low-precision frequency buffer is retained between calls.
         """
         c = self.config
         dim = c.qk_rope_head_dim
@@ -117,6 +121,21 @@ class SSMax(nn.Module):
         """
         scale = log_positions.to(q.dtype)[:, None] * self.s.to(q.dtype)[None, :] + self.b.to(q.dtype)[None, :]
         return q * scale[..., None]
+
+
+class FP32LayerNorm(nn.LayerNorm):
+    """Normalize indexer keys with FP32 parameters and FP32 arithmetic."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Normalize in FP32 and restore the input activation dtype.
+
+        Args:
+            x: Tensor of shape [..., index_dim], with arbitrary leading dimensions.
+
+        Returns:
+            Independent tensor with the input shape and dtype. Parameters remain FP32.
+        """
+        return F.layer_norm(x.float(), self.normalized_shape, self.weight, self.bias, self.eps).to(x.dtype)
 
 
 class MistralLarge4RMSNorm(nn.Module):

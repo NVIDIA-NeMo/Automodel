@@ -91,7 +91,7 @@ These training measurements do not close the numerical gates listed below.
 | Language model | 72 layers, hidden size 6,144, vocabulary 204,800 |
 | Attention | MLA with sparse DSA selection (top-k 2,048) and IndexShare; 64 heads, 512-dimensional KV latent |
 | Experts | 128 routed (top-4) and one shared; the first layer uses a dense FFN |
-| Positions | Trainable LeRoPE/YaRN, periodic no-positional-embedding (NoPE) layers, SSMax, cross-layer KV sharing from layer 35 |
+| Positions | LeRoPE/YaRN with fixed checkpoint frequency scales, periodic no-positional-embedding (NoPE) layers, SSMax, cross-layer KV sharing from layer 35 |
 | Vision | 30 layers, hidden size 2,048, 16 heads, patch size 14, 2x2 patch merger |
 | Output | Logit soft cap 30 |
 | Checkpoint precision | FP8 linear and expert weights with FP32 scales; BF16 vision and projector |

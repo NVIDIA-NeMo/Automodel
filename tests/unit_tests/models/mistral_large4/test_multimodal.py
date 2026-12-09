@@ -70,7 +70,7 @@ def test_multimodal_outputs_all_gradients_and_update(seed):
     ids, images = image_batch()
     images = [x.requires_grad_() for x in images]
     oracle_pixels = [x.detach().clone().requires_grad_() for x in images]
-    source = model.state_dict_adapter.to_hf(dict(model.named_parameters()))
+    source = model.state_dict_adapter.to_hf(model.state_dict(keep_vars=True))
     oracle = {k: v.detach().clone().requires_grad_(v.requires_grad) for k, v in source.items()}
     image_features = reference_images(oracle, oracle_pixels, model.vision_settings)
     actual_features = model.get_image_features(images)
@@ -113,7 +113,7 @@ def test_multimodal_outputs_all_gradients_and_update(seed):
         assert a.grad.abs().sum() > 0
     torch.optim.SGD(model.parameters(), lr=0.001).step()
     torch.optim.SGD(oracle.values(), lr=0.001).step()
-    source = model.state_dict_adapter.to_hf(dict(model.named_parameters()))
+    source = model.state_dict_adapter.to_hf(model.state_dict(keep_vars=True))
     for key, parameter in source.items():
         torch.testing.assert_close(parameter, oracle[key], atol=2e-6, rtol=2e-5, msg=key)
 

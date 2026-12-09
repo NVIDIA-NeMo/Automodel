@@ -64,13 +64,11 @@ class MistralLarge4LayerState:
     """Per-forward state; never retained on a module or detached.
 
     Attributes:
-        tables: FP32 cosine/sine tensors, each [tokens, rotary_dim / 2].
         shared_kv: Source-layer IDs mapped to latent [tokens, latent_dim] and
             rotated key [tokens, rotary_dim] tensors; NoPE keys have width zero.
         indices: Optional int64 [tokens, min(index_topk, tokens)] selected keys.
     """
 
-    tables: tuple[torch.Tensor, torch.Tensor]
     shared_kv: dict[int, tuple[torch.Tensor, torch.Tensor]]
     indices: torch.Tensor | None = None
 
@@ -100,8 +98,8 @@ class MistralLarge4PipelineMixin:
             raise ValueError("Mistral Large 4 PP stage zero must exclusively own token embeddings")
         if (ids[-1] == self.config.num_hidden_layers - 1) != (self.lm_head is not None):
             raise ValueError("Mistral Large 4 PP final decoder stage must exclusively own lm_head")
-        if (ids[0] == 0) != (self.model.rotary_emb is not None):
-            raise ValueError("Mistral Large 4 PP stage zero must exclusively own learnable LeRoPE")
+        if self.model.rotary_emb is None:
+            raise ValueError("Mistral Large 4 PP stages must each own the fixed LeRoPE tables")
         if (self.lm_head is not None) != (self.model.norm is not None):
             raise ValueError("Mistral Large 4 PP final decoder stage must exclusively own the final norm")
         return ids
@@ -110,38 +108,15 @@ class MistralLarge4PipelineMixin:
         """Select produced KV sources still needed at or after a decoder boundary."""
         return sorted({source for source in self.config.kv_source_layers[boundary:] if source < boundary})
 
-    def customize_pipeline_stage_modules(
-        self,
-        module_names_per_stage: list[list[str]],
-        *,
-        layers_prefix: str,
-        text_model: nn.Module | None = None,
-    ) -> list[list[str]]:
-        """Assign the single learnable LeRoPE module to stage zero.
-
-        Args:
-            module_names_per_stage: Generated module FQNs in forward stage order.
-            layers_prefix: Decoder parent prefix, required to be ``model.``.
-            text_model: Resolved backbone supplied by the generic splitter.
-
-        Returns:
-            Independent FQN lists with LeRoPE exclusively on the first stage.
-        """
-        del text_model
-        if layers_prefix != "model.":
-            raise ValueError("Mistral Large 4 PP expects decoder layers under model.layers")
-        stages = [[name for name in names if name != "model.rotary_emb"] for names in module_names_per_stage]
-        stages[0].append("model.rotary_emb")
-        return stages
-
     def _pipeline_boundary_metas(
         self, boundary: int, *, batch: int, sequence: int, dtype: torch.dtype
     ) -> tuple[torch.Tensor, ...]:
-        """Describe residual, rotary, layout and live sharing tensors at one cut.
+        """Describe residual, layout and live sharing tensors at one cut.
+
+        Rotary tables are not transported: every stage rebuilds them from the positions.
 
         Returns:
             Meta tensors: residual [batch, sequence, hidden] in compute dtype;
-            FP32 tables [batch, sequence, rotary_dim / 2, 2] (cosine then sine);
             int64 layout [batch, sequence, 3] (position, document, validity);
             one [batch, sequence, latent_dim + rotary_width] compute-dtype tensor
             per live KV source, in increasing source order; and, only if the
@@ -153,7 +128,6 @@ class MistralLarge4PipelineMixin:
         c = self.config
         tensors = [
             torch.empty(batch, sequence, c.hidden_size, device="meta", dtype=dtype),
-            torch.empty(batch, sequence, c.qk_rope_head_dim // 2, 2, device="meta", dtype=torch.float32),
             torch.empty(batch, sequence, 3, device="meta", dtype=torch.long),
         ]
         for source in self._pipeline_live_sources(boundary):
@@ -177,7 +151,7 @@ class MistralLarge4PipelineMixin:
             is_first: Whether this is the first logical stage.
             microbatch_size: Number of documents in one pipeline microbatch.
             seq_len: Global nonpacked sequence length before CP padding.
-            dtype: Body compute dtype; rotary transport always remains FP32.
+            dtype: Body compute dtype.
 
         Returns:
             Input/output meta tuples using ``_pipeline_boundary_metas``' layouts.
@@ -220,9 +194,9 @@ class MistralLarge4PipelineMixin:
 
         Returns:
             Layout with flattened [tokens] position/document/validity fields,
-            and state with FP32 tables [tokens, rotary_dim / 2], source KV pairs
-            [tokens, latent_dim] / [tokens, rotary_width], and optional integer
-            selection [tokens, min(index_topk, CP * tokens)]. Tokens are CP-local;
+            and state with source KV pairs [tokens, latent_dim] /
+            [tokens, rotary_width] and optional integer selection
+            [tokens, min(index_topk, CP * tokens)]. Tokens are CP-local;
             key document/validity metadata is [CP * tokens] in CP-rank order.
             Views alias received tensors; gathered metadata owns new storage.
         """
@@ -233,14 +207,13 @@ class MistralLarge4PipelineMixin:
             boundary, batch=hidden.shape[0], sequence=hidden.shape[1], dtype=hidden.dtype
         )
         if len(tensors) != len(metas) - 1:
-            raise ValueError("Mistral Large 4 PP received an incomplete rotary/layout/KV/IndexShare state")
+            raise ValueError("Mistral Large 4 PP received an incomplete layout/KV/IndexShare state")
         for tensor, meta in zip(tensors, metas[1:], strict=True):
             if tensor.shape != meta.shape or tensor.dtype != meta.dtype:
                 raise ValueError(
                     f"Mistral Large 4 PP state expected {meta.shape}/{meta.dtype}, got {tensor.shape}/{tensor.dtype}"
                 )
-        tables = tensors[0].reshape(-1, self.config.qk_rope_head_dim // 2, 2).unbind(-1)
-        positions, documents, valid = tensors[1].reshape(-1, 3).unbind(-1)
+        positions, documents, valid = tensors[0].reshape(-1, 3).unbind(-1)
         layout = SequenceLayout(
             positions,
             documents,
@@ -251,11 +224,11 @@ class MistralLarge4PipelineMixin:
         )
         sources = self._pipeline_live_sources(boundary)
         cache = {}
-        for source, tensor in zip(sources, tensors[2 : 2 + len(sources)], strict=True):
+        for source, tensor in zip(sources, tensors[1 : 1 + len(sources)], strict=True):
             flat = tensor.flatten(0, 1)
             cache[source] = (flat[:, : self.config.kv_lora_rank], flat[:, self.config.kv_lora_rank :])
         indices = tensors[-1].flatten(0, 1) if self.config.index_sharing[boundary] == "shared" else None
-        return layout, MistralLarge4LayerState(tables, cache, indices)
+        return layout, MistralLarge4LayerState(cache, indices)
 
     def _finish_pipeline_stage(
         self, hidden: torch.Tensor, layout: SequenceLayout, state: MistralLarge4LayerState
@@ -265,9 +238,8 @@ class MistralLarge4PipelineMixin:
         Args:
             hidden: Compute-dtype residual [batch, sequence, hidden].
             layout: Flattened integer positions/documents and bool validity [tokens].
-            state: FP32 cosine/sine [tokens, rotary_dim / 2], live KV pairs
-                [tokens, latent_dim] / [tokens, rotary_width], and selected
-                int64 keys [tokens, min(index_topk, tokens)].
+            state: Live KV pairs [tokens, latent_dim] / [tokens, rotary_width]
+                and selected int64 keys [tokens, min(index_topk, tokens)].
 
         Returns:
             Final softcapped logits [batch, sequence, vocab] in the head's
@@ -284,7 +256,6 @@ class MistralLarge4PipelineMixin:
         batch, sequence = hidden.shape[:2]
         tensors = [
             hidden,
-            torch.stack(state.tables, -1).reshape(batch, sequence, -1, 2),
             torch.stack((layout.positions, layout.sequence_ids, layout.valid.long()), -1).reshape(batch, sequence, 3),
         ]
         for source in self._pipeline_live_sources(boundary):
@@ -420,16 +391,17 @@ class MistralLarge4Model(nn.Module):
         Args:
             hidden: Unsharded compute-dtype activations [tokens, hidden].
             layout: Positions, document IDs and validity, each [tokens].
-            state: Optional received FP32 tables [tokens, rotary_dim / 2], KV
-                pairs [tokens, latent_dim] / [tokens, rotary_width], and int64
-                selections [tokens, min(index_topk, tokens)]. Never mutated.
+            state: Optional received KV pairs [tokens, latent_dim] /
+                [tokens, rotary_width] and int64 selections
+                [tokens, min(index_topk, tokens)]. Never mutated.
 
         Returns:
             Activations [tokens, hidden], normalized only on the final stage,
-            and state with the same tensor layouts as the input. KV/tables may
-            alias received inputs; the returned cache mapping is independent.
+            and state with the same tensor layouts as the input. KV may alias
+            received inputs; the returned cache mapping is independent.
         """
-        tables = self.rotary_emb(layout.positions) if state is None else state.tables
+        # Fixed LeRoPE: every pipeline stage rebuilds identical FP32 tables from the positions.
+        tables = self.rotary_emb(layout.positions)
         cache = {} if state is None else dict(state.shared_kv)
         indices = None if state is None else state.indices
         blocks = self.layers.items() if isinstance(self.layers, nn.ModuleDict) else enumerate(self.layers)
@@ -443,7 +415,7 @@ class MistralLarge4Model(nn.Module):
                 del cache[source]
         if self.norm is not None:
             hidden = self.norm(hidden)
-        return hidden, MistralLarge4LayerState(tables, cache, indices)
+        return hidden, MistralLarge4LayerState(cache, indices)
 
 
 class MistralLarge4ForCausalLM(MistralLarge4PipelineMixin, HFCheckpointingMixin, PreTrainedModel, MoEFSDPSyncMixin):
@@ -465,7 +437,7 @@ class MistralLarge4ForCausalLM(MistralLarge4PipelineMixin, HFCheckpointingMixin,
     supports_thd = True
     _packed_cp_attn_backends = ("tilelang",)
     _no_split_modules = ["MistralLarge4Block"]
-    _keep_in_fp32_modules_strict = ["rotary_emb", "mlp.gate.weight"]
+    _keep_in_fp32_modules_strict = ["rotary_emb", "indexer.k_norm", "mlp.gate.weight"]
     tie_word_embeddings_support: TieSupport = TieSupport.UNTIED_ONLY
 
     @dataclass(frozen=True)
@@ -580,7 +552,7 @@ class MistralLarge4ForCausalLM(MistralLarge4PipelineMixin, HFCheckpointingMixin,
                 nn.init.zeros_(module.s)
                 nn.init.ones_(module.b)
         if dtype is not None:
-            cast_model_to_dtype(self, dtype, skip_modules=("rotary_emb", "gate"))
+            cast_model_to_dtype(self, dtype, skip_modules=("rotary_emb", "k_norm", "gate"))
 
     def prepare_model_inputs_for_cp(self, batch: CPBatch, *, num_chunks: int = 1) -> dict[str, ContextParallelSharder]:
         """Prepare CP-local targets and positions with the model-owned sharder.

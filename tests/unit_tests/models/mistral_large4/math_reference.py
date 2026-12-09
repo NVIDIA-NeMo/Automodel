@@ -226,9 +226,15 @@ def reference_logits(
                 )
                 iq = F.linear(iq, state[ip + "wq_b.weight"]).reshape(n, c.index_n_heads, c.index_head_dim)
                 ik = F.linear(y, state[ip + "wk.weight"])
-                # Released precision: the key norm runs in the activation dtype and
+                # Native precision: the key norm runs in FP32 with FP32 parameters, and
                 # the head weights are an FP32 projection of FP32 activations.
-                ik = F.layer_norm(ik, (c.index_head_dim,), state[ip + "k_norm.weight"], state[ip + "k_norm.bias"], 1e-6)
+                ik = F.layer_norm(
+                    ik.float(),
+                    (c.index_head_dim,),
+                    state[ip + "k_norm.weight"].float(),
+                    state[ip + "k_norm.bias"].float(),
+                    1e-6,
+                ).to(y.dtype)
                 iw = F.linear(y.float(), state[ip + "weights_proj.weight"].float()) / math.sqrt(
                     c.index_head_dim * c.index_n_heads
                 )
