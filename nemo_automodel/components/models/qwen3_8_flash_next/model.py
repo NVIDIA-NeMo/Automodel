@@ -634,6 +634,41 @@ class Qwen3_8_FlashNextModel(nn.Module):
             )
         return inputs_embeds.masked_scatter(image_mask.unsqueeze(-1), image_embeds)
 
+    def get_rope_index(
+        self,
+        input_ids: torch.Tensor,
+        mm_token_type_ids: torch.Tensor,
+        image_grid_thw: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Build the three-axis rotary positions of image-text rows.
+
+        The multimodal packer calls this for every document before packing, so each document of a
+        packed row keeps the positions it has alone.
+
+        Args:
+            input_ids: Raw token IDs of shape ``[batch, sequence]``.
+            mm_token_type_ids: Integer tensor ``[batch, sequence]``, 0 for text and 1 for image
+                placeholders.
+            image_grid_thw: Integer tensor ``[images, 3]`` with each image's unmerged (frames,
+                height, width) patch counts, or ``None`` for rows without images.
+            attention_mask: Optional tensor ``[batch, sequence]``; nonzero marks a real token.
+
+        Returns:
+            Long positions ``[3, batch, sequence]`` ordered (temporal, height, width), and long
+            ``[batch, 1]`` offsets between each row's next free position and its token count.
+        """
+        if image_grid_thw is None:
+            image_grid_thw = input_ids.new_zeros((0, 3))
+        position_ids = qwen3_8_flash_next_image_position_ids(
+            mm_token_type_ids,
+            image_grid_thw,
+            attention_mask,
+            spatial_merge_size=self.config.vision_config.spatial_merge_size,
+        )
+        tokens = input_ids.shape[1] if attention_mask is None else attention_mask.bool().sum(dim=1)
+        return position_ids, (position_ids.amax(dim=(0, 2)) + 1 - tokens).unsqueeze(1)
+
     def forward(
         self,
         input_ids: torch.Tensor | None = None,
@@ -696,6 +731,12 @@ class Qwen3_8_FlashNextModel(nn.Module):
                     "Qwen3.8-Flash-Next image input requires input_ids and image_grid_thw, and no inputs_embeds"
                 )
             inputs_embeds = self.embed_image_text(input_ids, pixel_values, image_grid_thw)
+            if kwargs.get("_packed_seq_ids") is not None and (position_ids is None or position_ids.ndim != 3):
+                # Positions built here run over the whole row; a packed document needs its own.
+                raise ValueError(
+                    "Qwen3.8-Flash-Next packed image rows require three-axis position_ids [3, batch, sequence] "
+                    "built per document by the packer (get_rope_index)"
+                )
             if position_ids is None:
                 if mm_token_type_ids is None:
                     mm_token_type_ids = (input_ids == self.config.image_token_id).long()
@@ -722,7 +763,7 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
 
     ``config.language_model_only`` builds the decoder alone; otherwise
     ``model.visual`` holds the vision tower and padded image-text batches are
-    accepted (no video, and no images under CP, PP, or sequence packing).
+    accepted, also as packed rows of documents (no video, and no images under CP or PP).
 
     ``num_nextn_predict_layers=1`` adds the checkpoint's MTP head as ``mtp`` and,
     in training, returns its states in ``mtp_per_depth_h`` for the auxiliary
@@ -1142,8 +1183,7 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
 
         Raises:
             NotImplementedError: For video input, and for image input combined
-                with context parallelism, pipeline parallelism, or packed
-                sequences.
+                with context parallelism or pipeline parallelism.
         """
         del labels, n_images_per_sample, mtp_per_depth_input_ids, mtp_per_depth_position_ids
         if use_cache:
@@ -1168,11 +1208,6 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
             if self.lm_head is None or self.model.language_model.embed_tokens is None:
                 raise NotImplementedError(
                     "Qwen3.8-Flash-Next image inputs are not supported with pipeline parallelism; use pp_size=1"
-                )
-            if kwargs.get("qkv_format") == "thd" or any(kwargs.get(key) is not None for key in _PACKED_SEQUENCE_KEYS):
-                raise NotImplementedError(
-                    "Qwen3.8-Flash-Next image inputs are not supported with packed sequences; "
-                    "use padded [batch, sequence] batches"
                 )
         language_model = self.model.language_model
         mtp_enabled = self.mtp_config.enabled

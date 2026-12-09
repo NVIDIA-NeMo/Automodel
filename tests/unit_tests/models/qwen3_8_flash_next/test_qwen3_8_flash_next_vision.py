@@ -741,7 +741,7 @@ def test_mtp_head_reads_merged_image_features_at_the_decoder_positions() -> None
     assert float(model.mtp.layers[0].fc_embedding.weight.grad.abs().sum()) > 0
 
 
-@pytest.mark.parametrize("combination", ["packed", "context_parallel", "pipeline"])
+@pytest.mark.parametrize("combination", ["context_parallel", "pipeline"])
 def test_image_inputs_with_mtp_keep_the_rejected_combinations(
     combination: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -753,10 +753,7 @@ def test_image_inputs_with_mtp_keep_the_rejected_combinations(
         "pixel_values": batch.pixel_values,
         "image_grid_thw": batch.image_grid_thw,
     }
-    if combination == "packed":
-        with pytest.raises(NotImplementedError, match="image inputs are not supported with packed sequences"):
-            model(**inputs, _packed_seq_ids=torch.tensor([[1] * 20 + [2] * 16]))
-    elif combination == "context_parallel":
+    if combination == "context_parallel":
         with pytest.raises(NotImplementedError, match="not supported with context parallelism"):
             model.prepare_model_inputs_for_cp(dict(inputs))
         monkeypatch.setattr(model, "_cp_enabled", True, raising=False)
@@ -815,17 +812,14 @@ def test_image_inputs_with_pipeline_parallelism_are_rejected(pair: _Pair, monkey
 
 @pytest.mark.parametrize(
     "packing",
-    [
-        {"qkv_format": "thd"},
-        {"seq_lens": torch.tensor([[20, 16]])},
-        {"cu_seqlens": torch.tensor([0, 20, 36])},
-        {"_packed_seq_ids": torch.ones(1, 36, dtype=torch.long)},
-    ],
-    ids=["thd", "seq_lens", "cu_seqlens", "packed_seq_ids"],
+    [{"qkv_format": "thd"}, {"seq_lens": torch.tensor([[20, 16]])}],
+    ids=["thd", "seq_lens"],
 )
-def test_image_inputs_with_packed_sequences_are_rejected(pair: _Pair, packing: dict[str, object]) -> None:
+def test_image_inputs_with_thd_packed_sequences_are_rejected(
+    pair: _Pair, packing: dict[str, torch.Tensor | str]
+) -> None:
     batch = _make_batch(_ROWS)
-    with pytest.raises(NotImplementedError, match="image inputs are not supported with packed sequences"):
+    with pytest.raises(NotImplementedError, match="THD seq_lens inputs are not supported"):
         pair.am(**_image_inputs(batch), **packing)
 
 
