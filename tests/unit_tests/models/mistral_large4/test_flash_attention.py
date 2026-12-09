@@ -14,6 +14,7 @@
 
 """FlashAttention 3/4 document-causal attention against the masked-SDPA path."""
 
+import copy
 import importlib.util
 from dataclasses import replace
 
@@ -21,11 +22,13 @@ import pytest
 import torch
 from torch.nn import functional as F
 
+from nemo_automodel.components.attention.fa4 import VarlenSegments
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.mistral_large4 import attention
 from nemo_automodel.components.models.mistral_large4.attention import MistralLarge4Attention, SequenceLayout
 from nemo_automodel.components.models.mistral_large4.model import MistralLarge4ForCausalLM
 from nemo_automodel.components.models.mistral_large4.rope_utils import MistralLarge4Rotary
+from nemo_automodel.components.moe.parallelizer import checkpoint_moe_block, router_save_checkpoint_policy
 from tests.unit_tests.models.mistral_large4.math_reference import tiny_config
 
 
@@ -74,24 +77,23 @@ def build_pair(backend: str, *, index_topk: int) -> tuple[MistralLarge4ForCausal
     return sdpa, flash
 
 
-def document_causal_oracle(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    *,
-    q_doc_ids: torch.Tensor,
-    kv_doc_ids: torch.Tensor,
-    q_global_start: int,
-    scale: float,
+def varlen_causal_oracle(
+    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, segments: VarlenSegments, *, scale: float
 ) -> torch.Tensor:
-    """CPU stand-in for the FlashAttention entry point: masked SDPA over the same pattern."""
-    queries = torch.arange(query.shape[2]) + q_global_start
-    allowed = (
-        (q_doc_ids[0, :, None] == kv_doc_ids[0, None, :])
-        & (torch.arange(key.shape[2])[None, :] <= queries[:, None])
-        & (q_doc_ids[0, :, None] > 0)
-    )
-    return F.scaled_dot_product_attention(query, key, value, attn_mask=allowed[None, None], scale=scale)
+    """CPU stand-in for the FlashAttention varlen kernels: SDPA within each segment, causal from the bottom right."""
+    output = query.new_zeros((query.shape[0], query.shape[1], value.shape[-1]))
+    q_bounds, k_bounds = segments.cu_seqlens_q.tolist(), segments.cu_seqlens_k.tolist()
+    for q_start, q_end, k_start, k_end in zip(q_bounds, q_bounds[1:], k_bounds, k_bounds[1:]):
+        if q_end > q_start:
+            rows = torch.arange(q_end - q_start)[:, None] + (k_end - k_start) - (q_end - q_start)
+            output[q_start:q_end] = F.scaled_dot_product_attention(
+                query[q_start:q_end].transpose(0, 1),
+                key[k_start:k_end].transpose(0, 1),
+                value[k_start:k_end].transpose(0, 1),
+                attn_mask=torch.arange(k_end - k_start)[None, :] <= rows,
+                scale=scale,
+            ).transpose(0, 1)
+    return output
 
 
 def test_valid_token_layout_lists_valid_keys_and_queries() -> None:
@@ -101,8 +103,9 @@ def test_valid_token_layout_lists_valid_keys_and_queries() -> None:
     assert layout.dense_selection
     assert layout.valid_tokens.keys.tolist() == [0, 1, 3, 4, 6]
     assert layout.valid_tokens.queries.tolist() == [0, 1, 3, 4, 6]
-    assert layout.valid_tokens.documents.tolist() == [[1, 1, 2, 2, 3]]
-    assert layout.valid_tokens.query_start == 0
+    segments = layout.valid_tokens.segments
+    assert segments.cu_seqlens_q.tolist() == segments.cu_seqlens_k.tolist() == [0, 2, 4, 5]
+    assert (segments.max_seqlen_q, segments.max_seqlen_k) == (2, 2)
 
 
 @pytest.mark.parametrize(
@@ -113,7 +116,7 @@ def test_valid_token_layout_lists_valid_keys_and_queries() -> None:
     ],
 )
 def test_flash_path_runs_valid_tokens_and_matches_sdpa(monkeypatch: pytest.MonkeyPatch, batch: dict) -> None:
-    monkeypatch.setattr(attention, "document_causal_fa4_attention", document_causal_oracle)
+    monkeypatch.setattr(attention, "varlen_causal_fa4_attention", varlen_causal_oracle)
     sdpa, flash = build_pair("fa4", index_topk=16)
     ids = torch.randint(sdpa.config.vocab_size, (2, 16), generator=torch.Generator().manual_seed(6))
     mask = torch.tensor(batch["attention_mask"])
@@ -130,6 +133,32 @@ def test_flash_path_runs_valid_tokens_and_matches_sdpa(monkeypatch: pytest.Monke
     expected = torch.cat([sdpa.get_parameter(name).grad.flatten().float() for name in names])
     actual = torch.cat([flash_parameters[name].grad.flatten().float() for name in names])
     assert relative_l2(actual, expected) < 1e-2
+
+
+def test_flash_path_recomputes_interleaved_microbatches_under_selective_checkpointing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Pipeline schedules run later forwards before earlier backwards. Selective checkpointing then
+    # requires each block's recompute to run exactly the operations of its own forward.
+    monkeypatch.setattr(attention, "varlen_causal_fa4_attention", varlen_causal_oracle)
+    _, flash = build_pair("fa4", index_topk=16)
+    checkpointed = copy.deepcopy(flash)
+    policy = router_save_checkpoint_policy(flash.config.hidden_size, flash.config.n_routed_experts)
+    for name, block in list(checkpointed.model.layers.named_children()):
+        checkpointed.model.layers.register_module(name, checkpoint_moe_block(block, router_policy=policy))
+    ids = torch.randint(flash.config.vocab_size, (2, 16), generator=torch.Generator().manual_seed(8))
+    mask = (torch.arange(16) < torch.tensor([[11], [7]])).long()
+    for model in (flash, checkpointed):
+        losses = [model(ids[i : i + 1], attention_mask=mask[i : i + 1]).logits.float().sum() for i in range(2)]
+        for loss in losses:
+            loss.backward()
+    gradients = {
+        name.replace("._checkpoint_wrapped_module", ""): parameter.grad
+        for name, parameter in checkpointed.named_parameters()
+    }
+    for name, parameter in flash.named_parameters():
+        if parameter.grad is not None:
+            torch.testing.assert_close(gradients[name], parameter.grad, rtol=0, atol=0, msg=name)
 
 
 def test_flash_path_without_valid_queries_keeps_gradient_paths() -> None:

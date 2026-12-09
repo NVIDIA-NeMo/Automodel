@@ -22,7 +22,11 @@ from torch import nn
 from torch.distributed.device_mesh import DeviceMesh
 from torch.nn import functional as F
 
-from nemo_automodel.components.attention.fa4 import document_causal_fa3_attention, document_causal_fa4_attention
+from nemo_automodel.components.attention.fa4 import (
+    VarlenSegments,
+    varlen_causal_fa3_attention,
+    varlen_causal_fa4_attention,
+)
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.glm_moe_dsa.optimized_kernels import (
     is_dsa_kernel_available,
@@ -100,15 +104,14 @@ class ValidTokens:
     Attributes:
         keys: int64 [valid_keys] ascending global positions of the valid keys.
         queries: int64 [valid_queries] ascending local positions of the valid queries.
-        documents: int64 [1, valid_keys] 1-based document IDs of the valid keys; built once
-            per forward, so FlashAttention lays out its segments once per forward.
-        query_start: Number of valid keys before the first local query.
+        segments: Document-causal varlen segments of the valid queries against the valid keys.
+            They are laid out once per forward, before the checkpointed blocks, so a block's
+            recompute runs the same operations as its forward.
     """
 
     keys: torch.Tensor
     queries: torch.Tensor
-    documents: torch.Tensor
-    query_start: int
+    segments: VarlenSegments
 
 
 @dataclass(frozen=True)
@@ -174,7 +177,8 @@ class SequenceLayout:
             # Stable sorts list the valid positions in order, with the counts already on the host.
             keys = torch.argsort(~key_valid, stable=True)[:key_count]
             queries = torch.argsort(~valid, stable=True)[:query_count]
-            tokens = ValidTokens(keys, queries, documents[keys][None], query_start)
+            segments = VarlenSegments.from_documents(documents[keys][None], query_count, query_start)
+            tokens = ValidTokens(keys, queries, segments)
         return cls(positions, sequence_ids, valid, cp_mesh, key_ids, key_valid, documents[None], dense, tokens)
 
     def allowed(self, start: int, end: int) -> torch.Tensor:
@@ -363,17 +367,15 @@ class MistralLarge4Attention(nn.Module):
             tokens = layout.valid_tokens
             out = q.new_zeros((x.shape[0], c.num_attention_heads, c.v_head_dim))
             if tokens.queries.numel():
-                flash = document_causal_fa3_attention if self.attn_backend == "fa3" else document_causal_fa4_attention
+                flash = varlen_causal_fa3_attention if self.attn_backend == "fa3" else varlen_causal_fa4_attention
                 valid = flash(
-                    q.index_select(0, tokens.queries)[None].transpose(1, 2),
-                    k.index_select(0, tokens.keys)[None].transpose(1, 2),
-                    v.index_select(0, tokens.keys)[None].transpose(1, 2),
-                    q_doc_ids=tokens.documents[:, tokens.query_start : tokens.query_start + tokens.queries.numel()],
-                    kv_doc_ids=tokens.documents,
-                    q_global_start=tokens.query_start,
+                    q.index_select(0, tokens.queries),
+                    k.index_select(0, tokens.keys),
+                    v.index_select(0, tokens.keys),
+                    tokens.segments,
                     scale=c.head_dim**-0.5,
                 )
-                out = out.index_copy(0, tokens.queries, valid[0].transpose(0, 1))
+                out = out.index_copy(0, tokens.queries, valid)
             else:
                 # A CP rank without valid queries keeps its query and key/value gradient
                 # paths, so every peer runs the same backward collectives.
