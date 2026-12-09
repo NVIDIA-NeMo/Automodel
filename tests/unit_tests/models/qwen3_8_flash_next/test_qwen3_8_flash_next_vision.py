@@ -755,7 +755,7 @@ def test_image_inputs_with_mtp_keep_the_rejected_combinations(
     }
     if combination == "packed":
         with pytest.raises(NotImplementedError, match="image inputs are not supported with packed sequences"):
-            model(**inputs, seq_lens=torch.tensor([[20, 16]]))
+            model(**inputs, _packed_seq_ids=torch.tensor([[1] * 20 + [2] * 16]))
     elif combination == "context_parallel":
         with pytest.raises(NotImplementedError, match="not supported with context parallelism"):
             model.prepare_model_inputs_for_cp(dict(inputs))

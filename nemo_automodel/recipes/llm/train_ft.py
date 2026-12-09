@@ -100,7 +100,6 @@ from nemo_automodel.components.loss.utils import (
     calculate_loss,
     prepare_lm_weight,
 )
-from nemo_automodel.components.models.common.mtp.mtp import _packed_seq_ids_from_padded_lengths
 from nemo_automodel.components.models.common.packing import (
     PackingCapabilities,
     configure_packing_for_models,
@@ -1332,15 +1331,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         # loss needs these even when the forward does not accept packing metadata.
         mtp_seq_idx = batch.get("_packed_seq_ids") if mtp_per_depth_targets is None else None
         # Preserve packing metadata needed by the loss before model-kwarg filtering.
-        # Models that consume the loader's seq_lens themselves keep batch rows; their physical
-        # document boundaries exist only as per-row lengths [batch, num_sequences].
-        mtp_seq_lens_padded = batch.get("seq_lens_padded")
-        mtp_is_packed = (
-            "cu_seqlens" in batch
-            or "cu_seqlens_padded" in batch
-            or batch.get("qkv_format") == "thd"
-            or mtp_seq_lens_padded is not None
-        )
+        mtp_is_packed = "cu_seqlens" in batch or "cu_seqlens_padded" in batch or batch.get("qkv_format") == "thd"
         mtp_cu_seqlens = batch.get("cu_seqlens_padded")
         labels = batch.pop("labels")
         dataset_ids = batch.pop("dataset_id", None)
@@ -1520,16 +1511,9 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                         # CP targets or NEAT document IDs already define the boundaries.
                         mtp_cu_seqlens = None
                     elif mtp_is_packed and mtp_cu_seqlens is None:
-                        if not isinstance(mtp_seq_lens_padded, torch.Tensor) or labels.dim() != 2:
-                            raise ValueError(
-                                "Packed MTP requires cu_seqlens_padded with physical token boundaries, "
-                                "including padding; cu_seqlens alone is insufficient."
-                            )
-                        mtp_seq_idx = _packed_seq_ids_from_padded_lengths(
-                            mtp_seq_lens_padded,
-                            batch_size=labels.shape[0],
-                            seq_len=labels.shape[1],
-                            device=labels.device,
+                        raise ValueError(
+                            "Packed MTP requires cu_seqlens_padded with physical token boundaries, "
+                            "including padding; cu_seqlens alone is insufficient."
                         )
                     mtp_cfg = self.cfg.mtp
                     if self._get_cp_group_size() > 1 and mtp_per_depth_targets is None:

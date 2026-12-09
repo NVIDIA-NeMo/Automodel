@@ -63,6 +63,7 @@ from nemo_automodel.components.models.common.mtp import (
     MTPContextParallelInputs,
     prepare_mtp_context_parallel_inputs,
 )
+from nemo_automodel.components.models.common.packing import PackedMaskType
 from nemo_automodel.components.models.common.tie_word_embeddings import (
     TieSupport,
     reject_unsupported_tie_word_embeddings,
@@ -81,7 +82,7 @@ from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 from .config import Qwen3_8_FlashNextConfig, Qwen3_8_FlashNextTextConfig
 from .cp import (
     Qwen3_8_FlashNextCPContext,
-    packed_boundaries_from_seq_lens,
+    packed_boundaries_from_document_ids,
     shard_batch_for_qwen3_8_flash_next_cp,
 )
 from .engram import (
@@ -381,18 +382,24 @@ class Qwen3_8_FlashNextTextModelBackend(nn.Module):
         """
         if past_key_values is not None or use_cache:
             raise NotImplementedError("Qwen3.8-Flash-Next training does not support recurrent or KV caches")
-        loader_seq_lens = attn_kwargs.pop("seq_lens", None)
-        loader_seq_lens_padded = attn_kwargs.pop("seq_lens_padded", None)
-        if attn_kwargs.get("qkv_format") in (None, "thd"):
-            attn_kwargs.pop("qkv_format", None)
-        if loader_seq_lens is not None and attn_kwargs.get("cu_seqlens") is None:
-            packed_reference = input_ids if input_ids is not None else inputs_embeds
-            if packed_reference is None:
-                raise ValueError("packed seq_lens require input_ids or inputs_embeds for the physical row length")
-            attn_kwargs["cu_seqlens"] = packed_boundaries_from_seq_lens(
-                loader_seq_lens,
-                seq_lens_padded=loader_seq_lens_padded,
-                total_tokens=packed_reference.shape[1],
+        document_ids = attn_kwargs.pop("_packed_seq_ids", None)
+        if document_ids is not None and attn_kwargs.get("cu_seqlens") is None:
+            packed_boundaries = packed_boundaries_from_document_ids(document_ids)
+            if packed_boundaries is not None:
+                packed_reference = input_ids if input_ids is not None else inputs_embeds
+                if packed_reference is None:
+                    raise ValueError("_packed_seq_ids require input_ids or inputs_embeds")
+                attn_kwargs["cu_seqlens"] = packed_boundaries.to(packed_reference.device)
+                # The collater's masks restate the document IDs. A packed row takes its boundaries
+                # from the IDs alone, and its tail padding is a segment of its own.
+                attention_mask = None
+                padding_mask = None
+        if attn_kwargs.get("seq_lens") is not None or (
+            attn_kwargs.pop("qkv_format", None) == "thd" and attn_kwargs.get("cu_seqlens") is None
+        ):
+            raise NotImplementedError(
+                "Qwen3.8-Flash-Next takes packed documents as _packed_seq_ids [batch, sequence]; THD seq_lens "
+                "inputs are not supported. Set packed_sequence.packing_strategy to neat"
             )
         if self._cp_enabled and _qwen3_8_flash_next_cp_context is None:
             raise RuntimeError(
@@ -730,7 +737,9 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
     # instead of their BF16 rounding.
     _keep_in_fp32_modules = ["rotary_emb", "rotary_pos_emb"]
     _owns_cp_attention = True
-    # Packed (THD) training and packed CP are owned by the model's
+    # The batched collaters hand packed documents over as document IDs.
+    packed_mask_type: PackedMaskType = "document_ids"
+    # Packed training and packed CP are owned by the model's
     # route-indexed QSA path for the listed CUDA backends.
     _packed_cp_attn_backends = ("flex", "fa4")
     # Pipeline stages run this forward unchanged: a later stage receives the
@@ -993,7 +1002,7 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
         Args:
             batch: Unsharded batch with ``input_ids`` and ``labels`` of shape ``[batch,
                 sequence]`` and, for a packed row, ``cu_seqlens`` ``[documents + 1]`` or the
-                loader's ``seq_lens`` (and ``seq_lens_padded``) ``[batch, documents]``. It is
+                batched collater's ``_packed_seq_ids`` ``[1, sequence]``. It is
                 not modified.
             ignore_index: Target fill value where token ``t + 2`` leaves the document or row.
 
@@ -1004,12 +1013,10 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
         """
         input_ids = batch["input_ids"]
         cu_seqlens = batch.get("cu_seqlens")
-        if cu_seqlens is None and batch.get("seq_lens") is not None:
-            cu_seqlens = packed_boundaries_from_seq_lens(
-                batch["seq_lens"],
-                seq_lens_padded=batch.get("seq_lens_padded"),
-                total_tokens=input_ids.shape[1],
-            )
+        if cu_seqlens is None and batch.get("_packed_seq_ids") is not None:
+            cu_seqlens = packed_boundaries_from_document_ids(batch["_packed_seq_ids"])
+            if cu_seqlens is not None:
+                cu_seqlens = cu_seqlens.to(input_ids.device)
         mtp_batch = {"input_ids": input_ids, "labels": batch["labels"]}
         if cu_seqlens is not None:
             mtp_batch["cu_seqlens"] = cu_seqlens

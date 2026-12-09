@@ -67,7 +67,7 @@ class _AttentionKwargs(TypedDict, total=False):
     cu_seqlens_q_padded: torch.Tensor | None
     cu_seqlens_kv_padded: torch.Tensor | None
     seq_lens: torch.Tensor | None
-    seq_lens_padded: torch.Tensor | None
+    _packed_seq_ids: torch.Tensor | None
     packed_seq_ids: torch.Tensor | None
     _packed_seq_ids: torch.Tensor | None
     indices: torch.Tensor | None
@@ -1035,7 +1035,7 @@ class Qwen3_8_FlashNextDecoderLayer(nn.Module):
             cp_context: Optional contiguous CP metadata. Its ``global_cu_seqlens``
                 bound the full, unsharded packed row.
             cu_seqlens: Non-CP boundaries ``[segments + 1]`` of the local packed row,
-                built from the loader ``seq_lens``, if any.
+                built from the batch's ``_packed_seq_ids``, if any.
 
         Returns:
             Segment IDs ``[1, sequence]``, or ``[1, global_sequence]`` under CP: one per

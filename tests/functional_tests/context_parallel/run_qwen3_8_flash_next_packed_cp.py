@@ -150,8 +150,9 @@ def _check_packed_cp_parity(attn: str, cp_mesh: DeviceMesh, device: torch.device
             "input_ids": input_ids.clone(),
             "labels": input_ids.clone(),
             "position_ids": document_positions.clone(),
-            "cu_seqlens": torch.tensor(boundaries, dtype=torch.int32),
-            "qkv_format": "thd",
+            "_packed_seq_ids": torch.repeat_interleave(
+                torch.arange(1, len(boundaries)), torch.tensor(boundaries).diff()
+            ).view(1, -1),
         },
         padding_token_id=0,
         pad_multiple=4,

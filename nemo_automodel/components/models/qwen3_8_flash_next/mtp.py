@@ -54,16 +54,14 @@ class Qwen3_8_FlashNextMTPBatch(TypedDict, total=False):
         input_ids: Token IDs ``[batch, sequence]`` in global order.
         labels: Next-token labels ``[batch, sequence]`` in global order.
         cu_seqlens: Cumulative packed-document boundaries ``[documents + 1]`` of a packed row.
-        seq_lens: Loader document lengths ``[batch, documents]`` of a packed row, used when
-            ``cu_seqlens`` is absent.
-        seq_lens_padded: Loader document lengths including in-pack padding, ``[batch, documents]``.
+        _packed_seq_ids: One-based document IDs ``[1, sequence]`` of a packed row, zero at padding,
+            used when ``cu_seqlens`` is absent.
     """
 
     input_ids: Required[torch.Tensor]
     labels: Required[torch.Tensor]
     cu_seqlens: torch.Tensor
-    seq_lens: torch.Tensor
-    seq_lens_padded: torch.Tensor
+    _packed_seq_ids: torch.Tensor
 
 
 _MTP_BLOCK_KEYS = ("hybrid", "layer_types", "mtp_use_hidden_state_from_layer", "num_hidden_layers", "rope_theta")

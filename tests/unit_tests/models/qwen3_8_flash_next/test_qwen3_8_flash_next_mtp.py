@@ -497,7 +497,11 @@ def _mtp_cp_parity_worker(rank: int, world_size: int, store_path: str) -> None:
                 if boundaries:
                     position_ids = torch.cat([torch.arange(end - start) for start, end in spans]).view(1, length)
                     cu_seqlens = torch.tensor(boundaries, dtype=torch.int32)
-                    batch.update(position_ids=position_ids.clone(), cu_seqlens=cu_seqlens.clone(), qkv_format="thd")
+                    # The CP batch carries the loader contract; the reference takes explicit boundaries.
+                    document_ids = torch.repeat_interleave(
+                        torch.arange(1, len(boundaries)), torch.tensor(boundaries).diff()
+                    ).view(1, length)
+                    batch.update(position_ids=position_ids.clone(), _packed_seq_ids=document_ids)
                     reference_kwargs = {"position_ids": position_ids, "cu_seqlens": cu_seqlens}
 
                 reference_output = reference(input_ids=input_ids, **reference_kwargs)
