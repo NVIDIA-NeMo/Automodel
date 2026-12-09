@@ -572,7 +572,7 @@ class BaseRecipe:
 
         return model, optimizer, scheduler
 
-    def _resolve_checkpoint_dir(self, checkpoint_config: "CheckpointingConfig", restore_from: str | None) -> None:
+    def _resolve_checkpoint_dir(self, checkpoint_config: "CheckpointingConfig") -> None:
         """Move this run to a directory of its own when ``checkpoint_dir`` holds another model's checkpoints.
 
         Without ``restore_from``, a run resumes from the latest checkpoint in ``checkpoint_dir``. A
@@ -582,17 +582,13 @@ class BaseRecipe:
         ``<checkpoint_dir>/<model>-<signature hash>`` instead (see ``_own_checkpoint_subdir``), and
         a relaunch picks the same subdirectory and resumes from it.
 
-        Call this before anything reads ``checkpoint_dir``: the checkpointer, the metric logs, and
-        MLflow, which keeps its run id there.
+        ``load_checkpoint`` calls this before it auto-detects a checkpoint. The checkpointer reads
+        ``checkpoint_dir`` at each save, so its checkpoints follow. Files that setup created earlier,
+        such as ``training.jsonl`` and ``validation.jsonl``, stay in ``checkpoint_dir``.
 
         Args:
-            checkpoint_config: The config the checkpointer is built from. Its ``checkpoint_dir`` is
-                updated in place, and so is ``checkpoint.checkpoint_dir`` in ``self.cfg``, which
-                MLflow and the ``config.yaml`` saved with each checkpoint read.
-            restore_from: The run's ``checkpoint.restore_from``. When set, ``checkpoint_dir`` is kept.
+            checkpoint_config: The checkpointer's config. Its ``checkpoint_dir`` is updated in place.
         """
-        if not checkpoint_config.enabled or restore_from:
-            return
         checkpoint_dir = os.fspath(checkpoint_config.checkpoint_dir)
         own_dir = os.path.join(checkpoint_dir, _own_checkpoint_subdir(self.cfg))
         if find_latest_checkpoint(own_dir) is not None:
@@ -612,7 +608,6 @@ class BaseRecipe:
         if _is_rank_0():
             logging.warning(message)
         checkpoint_config.checkpoint_dir = own_dir
-        self.cfg.set_by_dotted("checkpoint.checkpoint_dir", own_dir)
 
     def load_checkpoint(self, restore_from: str | None = None):
         """
@@ -620,11 +615,11 @@ class BaseRecipe:
 
         This method will:
         - If restore_from is set to a path or "LATEST": resolve and load that checkpoint
-        - If restore_from is None: auto-detect the latest checkpoint in checkpoint_dir
+        - If restore_from is None: auto-detect the latest checkpoint in checkpoint_dir, after moving the
+          run to a subdirectory of its own if checkpoint_dir holds another model's checkpoints (see
+          ``_resolve_checkpoint_dir``)
         - Before loading, check if the checkpoint is compatible with the current model config
         - If an explicitly requested checkpoint is incompatible: warn and proceed with the restore anyway
-        - If an auto-detected checkpoint is incompatible: warn and skip the restore. Recipes call
-          ``_resolve_checkpoint_dir`` first, which moves such a run to a directory of its own.
 
         Args:
             restore_from: Path to checkpoint directory to restore from. Options:
@@ -653,6 +648,7 @@ class BaseRecipe:
             self.checkpointer.lifecycle.validate_checkpoint_dir_exists(ckpt_dir, restore_from)
         else:
             # Auto-detect latest checkpoint
+            self._resolve_checkpoint_dir(self.checkpointer.config)
             ckpt_dir = find_latest_checkpoint(self.checkpointer.config.checkpoint_dir)
             if ckpt_dir is None:
                 return
@@ -661,8 +657,8 @@ class BaseRecipe:
         # Check if the checkpoint is compatible with the current model configuration.
         #  - Auto-detected checkpoints (restore_from=None) are SKIPPED when
         #    incompatible, because they likely belong to a different training run
-        #    that happened to share the same checkpoint_dir. Recipes call
-        #    _resolve_checkpoint_dir first, which moves such a run to a directory of its own.
+        #    that happened to share the same checkpoint_dir. _resolve_checkpoint_dir
+        #    above has already moved the run off such a directory.
         #  - Explicitly requested checkpoints still proceed (user's intent).
         cfg = getattr(self, "cfg", None)
         if cfg is not None:

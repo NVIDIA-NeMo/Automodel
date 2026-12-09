@@ -559,9 +559,6 @@ class FinetuneRecipeForVLM(BaseRecipe):
             )
             logging.info("Trackio experiment tracking enabled")
 
-        # Before MLflow, the checkpointer and the metric logs read checkpoint_dir.
-        self._resolve_checkpoint_dir(self.cfg.checkpoint, self.cfg.get("checkpoint.restore_from"))
-
         if self.dist_env.is_main and self.cfg.mlflow is not None:
             run_config = self.cfg.to_yaml_dict(use_orig_values=True)
             checkpoint_dir = self.cfg.get("checkpoint.checkpoint_dir", None)

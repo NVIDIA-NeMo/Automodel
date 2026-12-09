@@ -103,7 +103,6 @@ class TrainFinetuneRecipeForSequenceClassification(BaseRecipe):
         self.loss_fn = torch.nn.CrossEntropyLoss()
 
         checkpoint_config = self.cfg.checkpoint
-        self._resolve_checkpoint_dir(checkpoint_config, self.cfg.get("checkpoint.restore_from"))
 
         if self.cfg.get("clip_grad_norm.max_norm", None) is not None:
             self.max_grad_norm = float(self.cfg.clip_grad_norm.max_norm)

@@ -166,7 +166,6 @@ class SpecDecodeRecipeBase(BaseRecipe):
             model_state_dict_keys=draft_state_dict_keys,
         )
         self.checkpoint_config = defaults.resolve(self.cfg.get("checkpoint", None))
-        self._resolve_checkpoint_dir(self.checkpoint_config, self.cfg.get("checkpoint.restore_from"))
         # The draft is never tp- or cp-sharded (it is replicated, or FSDP2-sharded only
         # over dp), so key the checkpoint shard on the dp coordinate, which tp/cp peers
         # share, rather than the global rank. Without a mesh the global rank is used.
@@ -330,7 +329,8 @@ class SpecDecodeRecipeBase(BaseRecipe):
             if not os.path.isdir(ckpt_dir):
                 raise FileNotFoundError(f"Checkpoint directory does not exist: {ckpt_dir}")
         else:
-            auto = find_latest_checkpoint(ckpt_root)
+            self._resolve_checkpoint_dir(self.checkpoint_config)
+            auto = find_latest_checkpoint(self.checkpoint_config.checkpoint_dir)
             if auto is None:
                 return
             ckpt_dir = str(auto)

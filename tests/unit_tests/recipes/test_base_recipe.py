@@ -812,7 +812,7 @@ def test_load_checkpoint_autodetect_skips_incompatible(tmp_path):
     assert not torch.allclose(recipe_b.model.weight, weight_after_step)
 
 
-def test_resolve_checkpoint_dir_moves_run_off_another_models_checkpoints(tmp_path):
+def test_load_checkpoint_moves_run_off_another_models_checkpoints(tmp_path):
     """
     A run whose checkpoint_dir holds another model's checkpoints trains in a
     subdirectory of its own: it saves the step the other run already published,
@@ -824,12 +824,10 @@ def test_resolve_checkpoint_dir_moves_run_off_another_models_checkpoints(tmp_pat
 
     recipe_b = _ToyRecipe(tmp_path, cfg_dict=model_b)
     weight_before_load = recipe_b.model.weight.clone()
-    recipe_b._resolve_checkpoint_dir(recipe_b.checkpointer.config, restore_from=None)
+    recipe_b.load_checkpoint(restore_from=None)
 
     own_dir = recipe_b.checkpointer.config.checkpoint_dir
     assert own_dir == os.path.join(str(tmp_path), _own_checkpoint_subdir(recipe_b.cfg))
-    assert recipe_b.cfg.get("checkpoint.checkpoint_dir") == own_dir
-    recipe_b.load_checkpoint(restore_from=None)
     assert torch.equal(recipe_b.model.weight, weight_before_load)
     with torch.no_grad():
         recipe_b.model.weight.fill_(0.5)
@@ -840,31 +838,29 @@ def test_resolve_checkpoint_dir_moves_run_off_another_models_checkpoints(tmp_pat
     assert os.path.isdir(os.path.join(own_dir, "epoch_0_step_100"))
 
     relaunch = _ToyRecipe(tmp_path, cfg_dict=model_b)
-    relaunch._resolve_checkpoint_dir(relaunch.checkpointer.config, restore_from=None)
-    assert relaunch.checkpointer.config.checkpoint_dir == own_dir
     relaunch.load_checkpoint(restore_from=None)
+    assert relaunch.checkpointer.config.checkpoint_dir == own_dir
     assert torch.equal(relaunch.model.weight, torch.full_like(relaunch.model.weight, 0.5))
 
 
-def test_resolve_checkpoint_dir_keeps_directory_without_another_models_checkpoint(tmp_path):
+def test_load_checkpoint_keeps_directory_without_another_models_checkpoint(tmp_path):
     """An empty directory, the run's own checkpoints, an explicit restore_from, or disabled checkpointing keep checkpoint_dir."""
     model_a = {"model": {"pretrained_model_name_or_path": "toy/model-a"}}
     first = _ToyRecipe(tmp_path, cfg_dict=model_a)
-    first._resolve_checkpoint_dir(first.checkpointer.config, restore_from=None)
+    first.load_checkpoint(restore_from=None)
     assert first.checkpointer.config.checkpoint_dir == str(tmp_path)
     first.save_checkpoint(epoch=0, step=100, train_loss=0.0)
 
     same_model = _ToyRecipe(tmp_path, cfg_dict=model_a)
-    same_model._resolve_checkpoint_dir(same_model.checkpointer.config, restore_from=None)
+    same_model.load_checkpoint(restore_from=None)
     assert same_model.checkpointer.config.checkpoint_dir == str(tmp_path)
 
     other_model = _ToyRecipe(tmp_path, cfg_dict={"model": {"pretrained_model_name_or_path": "toy/model-b"}})
-    other_model._resolve_checkpoint_dir(other_model.checkpointer.config, restore_from="LATEST")
+    other_model.load_checkpoint(restore_from="LATEST")
     assert other_model.checkpointer.config.checkpoint_dir == str(tmp_path)
     other_model.checkpointer.config.enabled = False
-    other_model._resolve_checkpoint_dir(other_model.checkpointer.config, restore_from=None)
+    other_model.load_checkpoint(restore_from=None)
     assert other_model.checkpointer.config.checkpoint_dir == str(tmp_path)
-    assert other_model.cfg.get("checkpoint.checkpoint_dir") is None
 
 
 def test_own_checkpoint_subdir_is_stable_and_separates_incompatible_runs():

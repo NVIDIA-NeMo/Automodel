@@ -392,31 +392,6 @@ def test_build_checkpointer_marks_peft_drafts(tmp_path, monkeypatch):
     assert obj.checkpoint_config.save_consolidated.value == "false"
 
 
-def test_build_checkpointer_moves_off_another_models_checkpoints(tmp_path, monkeypatch):
-    # The default checkpoint_dir holds a checkpoint saved for another model: the draft
-    # checkpointer saves to a subdirectory of its own instead of colliding with it.
-    built = {}
-    monkeypatch.setattr(
-        "nemo_automodel.components.checkpoint.checkpointing.Checkpointer",
-        lambda **kw: built.update(kw) or SimpleNamespace(**kw),
-    )
-    foreign = tmp_path / "checkpoints" / "epoch_0_step_5"
-    foreign.mkdir(parents=True)
-    (foreign / "config.yaml").write_text("model:\n  pretrained_model_name_or_path: other/model\n")
-    obj = _Recipe.__new__(_Recipe)
-    obj.cfg = ConfigNode({"model": {"pretrained_model_name_or_path": "meta-llama/Llama-3.2-1B"}})
-    obj.output_dir = tmp_path
-    obj.draft_model = torch.nn.Linear(2, 2)
-    obj.peft_config = None
-    obj.dp_mesh = SimpleNamespace(get_local_rank=lambda: 0)
-
-    obj._build_checkpointer("target/path")
-
-    own_dir = Path(built["config"].checkpoint_dir)
-    assert own_dir.parent == tmp_path / "checkpoints"
-    assert own_dir.name.startswith("Llama-3.2-1B-")
-
-
 def test_module_unwraps_ddp(monkeypatch):
     class _FakeDDP:
         module = "inner"
@@ -542,6 +517,23 @@ def test_load_checkpoint_explicit_incompatible_proceeds_with_global_rng(tmp_path
     assert "load_rng_global" in events
 
 
+def test_load_checkpoint_moves_off_another_models_checkpoints(tmp_path):
+    # checkpoint_dir holds a checkpoint saved for another model: the draft run restores
+    # nothing and saves to a subdirectory of its own instead of colliding with it.
+    foreign = tmp_path / "epoch_0_step_5"
+    foreign.mkdir()
+    (foreign / "config.yaml").write_text("model:\n  pretrained_model_name_or_path: other/model\n")
+    cfg = ConfigNode({"model": {"pretrained_model_name_or_path": "meta-llama/Llama-3.2-1B"}})
+    obj, events = _make_recipe(_Recipe, tmp_path, cfg=cfg)
+
+    obj.load_checkpoint()
+
+    own_dir = Path(obj.checkpoint_config.checkpoint_dir)
+    assert own_dir.parent == tmp_path
+    assert own_dir.name.startswith("Llama-3.2-1B-")
+    assert events == []
+
+
 def test_load_checkpoint_auto_incompatible_skips(tmp_path, monkeypatch, caplog):
     obj, events = _make_recipe(_Recipe, tmp_path)
     monkeypatch.setattr(_spec_recipe_base, "find_latest_checkpoint", lambda root: tmp_path / "ckpt")
@@ -647,7 +639,7 @@ def test_auto_resume_rejects_mismatched_peft_when_snapshot_has_tuple_option(tmp_
         relaunch.load_checkpoint()
 
     assert "model signature mismatch" in caplog.text
-    assert "Skipping restore" in caplog.text
+    assert Path(relaunch.checkpoint_config.checkpoint_dir).parent == ckpt.parent
     assert events == []
 
 
