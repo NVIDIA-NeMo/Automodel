@@ -107,6 +107,27 @@ class BailingMoeV2StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapt
         """Whether Ling's DCP load needs only small fused-QKV temporary tensors."""
         return self.moe_config is not None and super().supports_low_memory_dcp_load
 
+    def map_peft_target_module_to_hf(self, name: str, *, v4_compatible: bool = False) -> str:
+        """Apply the checkpoint renames to a PEFT target-module name.
+
+        ``to_hf`` renames the adapter tensors of ``self_attn.o_proj`` to the
+        checkpoint's ``attention.dense``, so adapter_config.json has to name the
+        same module or PEFT never wraps ``attention.dense`` and drops its adapter.
+
+        Args:
+            name: Target-module path in native layout, e.g. ``model.layers.0.self_attn.o_proj``.
+            v4_compatible: Unused; both export formats use the same module names.
+
+        Returns:
+            The module path in checkpoint layout. Names without a checkpoint
+            rename, including the split ``q_proj`` / ``k_proj`` / ``v_proj``
+            whose adapter tensors keep their native names, are unchanged.
+        """
+        del v4_compatible
+        # The rename table matches whole path segments, so look the name up
+        # with a trailing separator.
+        return _rename_native_to_hf(f"{name}.")[:-1]
+
     # ---- HF -> native ----------------------------------------------------
 
     def from_hf(
