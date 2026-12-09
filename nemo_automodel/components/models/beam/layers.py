@@ -40,7 +40,7 @@ from nemo_automodel.components.moe.layers import MLP, Gate, MoE
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
 if TYPE_CHECKING:
-    from transformers.models.beam import BeamConfig
+    from nemo_automodel.components.models.beam.config import BeamConfig
 
 # Scalable-Softmax constants hard-coded by the HF model (``compute_attention_scaling``).
 SSMAX_REFERENCE_LENGTH = 2048
