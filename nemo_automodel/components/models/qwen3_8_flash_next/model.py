@@ -410,6 +410,7 @@ class Qwen3_8_FlashNextTextModelBackend(nn.Module):
                 raise NotImplementedError(
                     "Qwen3.8-Flash-Next context parallelism requires a non-packed [batch, local_sequence] attention mask"
                 )
+        mtp_following_embeds = None
         if input_ids is None:
             if any(layer.ple is not None for layer in self.layers.values()):
                 raise ValueError("input_ids are required because Qwen3.8-Flash-Next PLE hashes raw token IDs")
@@ -418,7 +419,21 @@ class Qwen3_8_FlashNextTextModelBackend(nn.Module):
         if inputs_embeds is None:
             if self.embed_tokens is None:
                 raise ValueError("inputs_embeds must be provided for pipeline stages without embed_tokens")
-            inputs_embeds = self.embed_tokens(input_ids)
+            if build_mtp_embed_input and _qwen3_8_flash_next_cp_context is not None:
+                # The token after this shard lives on the next rank; its raw ID is replicated. It joins
+                # this rank's lookup so that every rank calls the FSDP-sharded table once: a second call
+                # on all ranks but the last would leave their all-gathers unmatched. The last rank repeats
+                # its final token, whose slot is masked as the end of the row.
+                cp_context = _qwen3_8_flash_next_cp_context
+                following = min(
+                    cp_context.local_sequence_start + input_ids.shape[1], cp_context.global_sequence_length - 1
+                )
+                following_ids = cp_context.global_input_ids[:, following : following + 1].to(input_ids.dtype)
+                inputs_embeds, mtp_following_embeds = self.embed_tokens(
+                    torch.cat((input_ids, following_ids), dim=1)
+                ).split([input_ids.shape[1], 1], dim=1)
+            else:
+                inputs_embeds = self.embed_tokens(input_ids)
         elif build_mtp_embed_input and self.embed_tokens is None:
             raise ValueError("The MTP next-token embeddings are built on the stage that owns embed_tokens")
         if input_ids is None:
@@ -463,7 +478,7 @@ class Qwen3_8_FlashNextTextModelBackend(nn.Module):
         if build_mtp_embed_input:
             mtp_embed_input = next_token_embeddings(
                 inputs_embeds,
-                self.embed_tokens,
+                following_embeds=mtp_following_embeds,
                 padding_mask=padding_mask,
                 cu_seqlens=attn_kwargs.get("cu_seqlens"),
                 cp_context=_qwen3_8_flash_next_cp_context,

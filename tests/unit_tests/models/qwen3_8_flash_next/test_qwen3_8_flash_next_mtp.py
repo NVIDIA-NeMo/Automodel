@@ -514,8 +514,15 @@ def _mtp_cp_parity_worker(rank: int, world_size: int, store_path: str) -> None:
                 train_context, local_batch = sharder.shard(batch)
                 local_targets = sharder.shard_token_tensor(mtp_inputs.targets[0], seq_dim=1, fill=-100)
                 local_labels = local_batch.pop("labels")
+                # FSDP all-gathers a sharded table on every call, so the ranks must make the same lookups.
+                lookups = []
+                counter = cp_model.model.language_model.embed_tokens.register_forward_hook(
+                    lambda module, args, output: lookups.append(output.shape[1])
+                )
                 with train_context():
                     cp_output = cp_model(**filter_forward_kwargs(cp_model, local_batch))
+                counter.remove()
+                assert len(lookups) == 1, f"rank {rank} made {len(lookups)} embedding lookups"
                 (cp_states,) = cp_output.mtp_per_depth_h
 
                 local_length = cp_states.shape[1]

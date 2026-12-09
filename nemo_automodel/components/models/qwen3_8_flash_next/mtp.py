@@ -94,8 +94,8 @@ def validate_qwen3_8_flash_next_mtp_config(config: Qwen3_8_FlashNextTextConfig) 
 
 def next_token_embeddings(
     inputs_embeds: torch.Tensor,
-    embed_tokens: nn.Module,
     *,
+    following_embeds: torch.Tensor | None = None,
     padding_mask: torch.Tensor | None = None,
     cu_seqlens: torch.Tensor | None = None,
     cp_context: Qwen3_8_FlashNextCPContext | None = None,
@@ -111,9 +111,9 @@ def next_token_embeddings(
         inputs_embeds: Tensor of shape [batch, sequence, hidden] holding the decoder's input
             embeddings. Under context parallelism it is this rank's contiguous shard
             [batch, local_sequence, hidden].
-        embed_tokens: Token embedding module mapping [batch, tokens] IDs to
-            [batch, tokens, hidden]. Used under context parallelism only, for the one token
-            that follows this rank's shard.
+        following_embeds: Under context parallelism, tensor of shape [batch, 1, hidden] with the
+            embedding of the token after this rank's shard (any value on the last rank, whose
+            final slot is masked). ``None`` without context parallelism.
         padding_mask: Optional bool tensor of shape [batch, sequence], ``True`` on padding.
             Ignored under context parallelism, where the context carries the global mask.
         cu_seqlens: Optional packed-document boundaries of shape [documents + 1] for a
@@ -127,17 +127,15 @@ def next_token_embeddings(
         with independent storage, in the dtype of ``inputs_embeds``.
     """
     batch_size, sequence_length, hidden_size = inputs_embeds.shape
-    following = inputs_embeds.new_zeros(batch_size, 1, hidden_size)
     if cp_context is None:
         start, total_length = 0, sequence_length
+        following_embeds = inputs_embeds.new_zeros(batch_size, 1, hidden_size)
     else:
+        if following_embeds is None:
+            raise ValueError("Context-parallel MTP requires the embedding of the token after the local shard")
         start, total_length = cp_context.local_sequence_start, cp_context.global_sequence_length
         padding_mask, cu_seqlens = cp_context.global_padding_mask, cp_context.global_cu_seqlens
-        end = start + sequence_length
-        if end < total_length:
-            # The token after this shard lives on the next rank; its raw ID is replicated.
-            following = embed_tokens(cp_context.global_input_ids[:, end : end + 1]).to(inputs_embeds.dtype)
-    shifted = torch.cat((inputs_embeds[:, 1:], following), dim=1)
+    shifted = torch.cat((inputs_embeds[:, 1:], following_embeds.to(inputs_embeds.dtype)), dim=1)
 
     # no_following[:, p] is True when global position p cannot follow position p - 1.
     no_following = torch.zeros(batch_size, total_length + 1, dtype=torch.bool, device=inputs_embeds.device)
