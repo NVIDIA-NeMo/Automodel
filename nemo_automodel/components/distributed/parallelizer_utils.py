@@ -479,7 +479,9 @@ def fully_shard_by_dtype(
 
       * 1 compute dtype  -> shard the whole module once.
       * 2 compute dtypes -> shard the minority-dtype subtrees on their own, then shard
-        the parent with the majority dtype (keeps the bulk as one FSDP unit).
+        the parent with the majority dtype (keeps the bulk as one FSDP unit). On equal
+        tensor counts the group that computes in ``mp_policy.param_dtype`` stays with
+        the parent.
       * 3+ compute dtypes -> shard every maximal compute-dtype-uniform subtree on its own.
 
     Dtype-specific child units are internal to the enclosing module's forward, so they
@@ -568,7 +570,9 @@ def fully_shard_by_dtype(
             shard_module=shard_module,
         )
     else:
-        least_items_key = min(grouped_params.items(), key=lambda x: len(x[1]))[0]
+        # On equal counts the group that computes in the policy dtype stays with the parent unit.
+        policy_dtype = None if mp_policy is None else mp_policy.param_dtype
+        least_items_key = min(grouped_params.items(), key=lambda x: (len(x[1]), x[0][1] == policy_dtype))[0]
         uniform_subtrees = list(
             iter_maximal_uniform_dtype_subtrees(
                 module,
