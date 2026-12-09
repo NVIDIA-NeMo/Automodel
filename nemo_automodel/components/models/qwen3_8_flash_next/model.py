@@ -91,7 +91,7 @@ from .engram import (
     qwen3_8_flash_next_ngram_layout,
 )
 from .layers import Qwen3_8_FlashNextDecoderLayer, Qwen3_8_FlashNextHyperConnection
-from .mtp import Qwen3_8_FlashNextMTP, next_token_embeddings
+from .mtp import Qwen3_8_FlashNextMTP, Qwen3_8_FlashNextMTPBatch, next_token_embeddings
 from .state_dict_adapter import Qwen3_8_FlashNextStateDictAdapter
 from .vision import Qwen3_8_FlashNextVisionModel, qwen3_8_flash_next_image_position_ids
 
@@ -985,7 +985,9 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
             )
         return inputs_meta, outputs_meta
 
-    def prepare_mtp_inputs_for_cp(self, batch: dict[str, Any], *, ignore_index: int = -100) -> MTPContextParallelInputs:
+    def prepare_mtp_inputs_for_cp(
+        self, batch: Qwen3_8_FlashNextMTPBatch, *, ignore_index: int = -100
+    ) -> MTPContextParallelInputs:
         """Shift the MTP targets in global order before the batch is sharded for context parallelism.
 
         Args:

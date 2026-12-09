@@ -28,7 +28,7 @@ package's own layers.
 from __future__ import annotations
 
 import copy
-from typing import Unpack
+from typing import Required, TypedDict, Unpack
 
 import torch
 from torch import nn
@@ -45,6 +45,26 @@ from nemo_automodel.components.models.qwen3_8_flash_next.layers import (
     _AttentionKwargs,
 )
 from nemo_automodel.components.moe.config import MoEConfig
+
+
+class Qwen3_8_FlashNextMTPBatch(TypedDict, total=False):
+    """Batch fields the MTP target preparation reads before context-parallel sharding.
+
+    Attributes:
+        input_ids: Token IDs ``[batch, sequence]`` in global order.
+        labels: Next-token labels ``[batch, sequence]`` in global order.
+        cu_seqlens: Cumulative packed-document boundaries ``[documents + 1]`` of a packed row.
+        seq_lens: Loader document lengths ``[batch, documents]`` of a packed row, used when
+            ``cu_seqlens`` is absent.
+        seq_lens_padded: Loader document lengths including in-pack padding, ``[batch, documents]``.
+    """
+
+    input_ids: Required[torch.Tensor]
+    labels: Required[torch.Tensor]
+    cu_seqlens: torch.Tensor
+    seq_lens: torch.Tensor
+    seq_lens_padded: torch.Tensor
+
 
 _MTP_BLOCK_KEYS = ("hybrid", "layer_types", "mtp_use_hidden_state_from_layer", "num_hidden_layers", "rope_theta")
 
