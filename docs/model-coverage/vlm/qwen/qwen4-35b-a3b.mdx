@@ -141,6 +141,7 @@ measurement of learned routing.
 | [qwen4_35b_a3b_medpix_4k_ep16.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/qwen3_8_flash_next/qwen4_35b_a3b_medpix_4k_ep16.yaml) | Full-parameter SFT on MedPix-VQA with a frozen vision tower and 4,096-token samples; 2 nodes, 16 GPUs, EP16 |
 | [qwen4_35b_a3b_medpix_4k_ep4_lora.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/qwen3_8_flash_next/qwen4_35b_a3b_medpix_4k_ep4_lora.yaml) | LoRA on the QSA attention projections and the routed experts with 4,096-token samples; 4 GPUs, EP4 |
 | [qwen4_35b_a3b_tulu3_packed128k_cp16_ep16.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/qwen/qwen4_35b_a3b_tulu3_packed128k_cp16_ep16.yaml) | Full-parameter SFT on Tulu-3 with 131,072-token packed sequences; 2 nodes, 16 GPUs, EP16 and CP16 |
+| [qwen4_35b_a3b_hellaswag_ep8_mtp.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/qwen/qwen4_35b_a3b_hellaswag_ep8_mtp.yaml) | Full-parameter SFT on HellaSwag with the multi-token prediction head trained next to the decoder; 8 GPUs, EP8 |
 | [qwen4_35b_a3b_fa4_ep8.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_pretrain/qwen/qwen4_35b_a3b_fa4_ep8.yaml) | Pretraining from random initialization on mock tokens; 2 nodes, 16 GPUs, FSDP2 with two EP8 groups |
 
 ## Current Scope
@@ -148,9 +149,12 @@ measurement of learned routing.
 - Apart from image input, the feature scope and limits of the implementation
   are those listed on the
   [Qwen3.8-Flash-Next page](/model-coverage/large-language-models/qwen/Qwen3.8-Flash-Next#current-scope).
-- Image inputs are supported for padded `[batch, sequence]` batches. Video
-  inputs, and image inputs combined with context parallelism, pipeline
-  parallelism, or packed sequences, are rejected with an error.
+- Image inputs are supported for padded `[batch, sequence]` batches and for
+  packed rows (`packed_sequence.pack_size` in a VLM recipe): every document of
+  a pack keeps the rotary positions it has alone, and its image features and
+  attention stay inside the document. Video inputs, and image inputs combined
+  with context parallelism or pipeline parallelism, are rejected with an
+  error.
 - `model.backend.attn=fa4` builds a route byte mask of shape
   `[local queries, global keys]` that is limited to 2^31 entries per call. A
   131,072-token pack therefore needs at most 8,192 tokens per context-parallel

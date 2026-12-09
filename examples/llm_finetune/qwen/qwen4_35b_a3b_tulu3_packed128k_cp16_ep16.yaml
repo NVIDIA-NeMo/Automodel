@@ -15,7 +15,7 @@
 # Full-parameter, language-only Qwen4-35B-A3B SFT on Tulu-3 with 128K-token packed sequences.
 #
 # Hardware target: 2 nodes x 8 H100 80GB (16 GPUs); BF16; FSDP2 with EP16 and CP16, no PP/TP.  Each step trains
-# one 131072-token THD pack split over the 16 context-parallel ranks (8192 tokens per rank).  Weights,
+# one 131072-token pack split over the 16 context-parallel ranks (8192 tokens per rank).  Weights,
 # gradients and TE FusedAdam state for the 55.5B trainable parameters take about 32 GiB per GPU on 16 GPUs
 # (about 65 GiB on 8, which leaves no room for packed long-context activations on one node).  Measured
 # on this layout: 43 GiB peak PyTorch memory and 58 GiB peak GPU memory per GPU.
@@ -23,9 +23,10 @@
 # QSA uses FA4, whose route byte mask [local queries, global keys] is limited to 2^31 entries per call:
 # 8192 x 131072 fits, 16384 x 131072 (CP8) does not.
 #
-# Tulu-3 conversations are shuffled with a fixed seed (shuffle_seed) BEFORE packing and then packed
-# in order; the packs keep that order (dataloader shuffle: false), so other parallel layouts can
-# reuse the same packs.  Packed documents never attend to each other.
+# The whole Tulu-3 mixture is tokenized and bin-packed (longest conversations first, so a pack holds
+# conversations of similar length; none exceeds a pack).  The packer's own pack order is therefore
+# sorted by length: the dataloader shuffles the packs with the recipe seed, which gives every
+# parallel layout the same pack sequence.  Packed documents never attend to each other.
 #
 # Tulu-3 has no reasoning traces, so the chat template is rendered with thinking disabled.
 #
@@ -130,17 +131,14 @@ dataset:
 
 packed_sequence:
   packed_sequence_size: 131072
-  packing_strategy: thd
-  max_packs: 100  # max_steps * global_batch_size, without tokenizing the whole mixture up front
-  num_proc: 1
+  packing_strategy: neat
 
 dataloader:
   _target_: torchdata.stateful_dataloader.StatefulDataLoader
   batch_size: 1
   num_workers: 0
-  shuffle: false
+  shuffle: true  # pack order from the recipe seed; the packer emits packs sorted by conversation length
   drop_last: true
-  collate_fn: nemo_automodel.components.datasets.utils.packed_sequence_thd_collater
 
 validation_dataset: none
 validation_dataloader: none
