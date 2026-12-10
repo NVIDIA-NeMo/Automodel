@@ -372,12 +372,13 @@ class VlmDataloaderConfig:
             dp_world_size: Size of the data-parallel group.
             batch_size: Runtime local training batch size.
             dataset_build_context: Optional rank-ordering context used only for processor and source-dataset build.
-            get_rope_index: Optional model callback used to create packed multimodal position IDs.
+            get_rope_index: Optional model callback used to create mRoPE position IDs for packed
+                batches and, under PP, for every batch.
             packing_attn_implementation: Deprecated attention-backend name
                 retained for Python-call compatibility.
             packing_contract: Structural model contract used for packed-mask construction.
-                Native mask/Flash collation requires a model-derived contract supplying
-            the attention conversion; recipes provide it automatically.
+                Native mask collation requires a model-derived attention conversion;
+                recipes provide it automatically. Flash offsets are built at model entry.
             pp_n_microbatches: Optional pipeline microbatch count used to pre-chunk media tensors.
             cp_size: Runtime context-parallel world size. Neat-packed CP uses
                 compact document IDs instead of a dense quadratic attention mask;
@@ -464,7 +465,9 @@ class VlmDataloaderConfig:
         if hasattr(dataset, "robust_collate"):
             collate_fn = dataset.robust_collate(collate_fn)
         if pp_n_microbatches is not None:
-            collate_fn = wrap_vlm_collate_for_pp(collate_fn, n_microbatches=pp_n_microbatches)
+            collate_fn = wrap_vlm_collate_for_pp(
+                collate_fn, n_microbatches=pp_n_microbatches, get_rope_index=get_rope_index
+            )
 
         if not isinstance(dataset, Sized):
             raise TypeError(f"VLM dataloaders require a sized dataset, got {type(dataset).__name__}")

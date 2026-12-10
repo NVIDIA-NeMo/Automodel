@@ -125,3 +125,6 @@ ci:
   recipe_owner: HuiyingLi
   time: "00:10:00"
   nodes: 1
+  release:
+    # LR warmup must be shorter than the 50-step release run.
+    lr_scheduler.lr_warmup_steps: 5

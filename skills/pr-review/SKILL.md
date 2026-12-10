@@ -198,10 +198,17 @@ Focus ONLY on:
   values that are absent from the installed Transformers `CONFIG_MAPPING`
   or whose local Automodel config must override/augment the HF config.
   Do not accept relying on a newer Transformers release when Automodel owns
-  the model implementation or config contract. Require a focused test that
+  the model implementation or config contract, and do not accept raising the
+  Transformers pin in order to onboard a model. Require a focused test that
   proves the relevant `AutoConfig` / `get_hf_config` path resolves the
   local config class from a checkpoint-style `config.json`, including the
-  stale-Transformers case when that is the risk.
+  stale-Transformers case when that is the risk. A reference to a
+  `transformers` module or name that the pinned release lacks fails only
+  when its line runs: never under `TYPE_CHECKING`, and as silently skipped
+  tests under `pytest.importorskip`. `tools/lint_transformers_pin.py`
+  rejects such references in `nemo_automodel/` and `tests/`; flag an
+  addition to its `UNCHECKED_FILES` or `ABSENT_BY_DESIGN` lists whose only
+  purpose is to let one pass.
 - Checkpoint-free model initialization. When a PR adds or materially
   changes model parameters, persistent buffers, initialization methods,
   routing state, or a random-init recipe path, verify that construction
