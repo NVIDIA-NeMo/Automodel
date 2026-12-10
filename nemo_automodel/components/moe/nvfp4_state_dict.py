@@ -39,6 +39,7 @@ class ModelOptNVFP4StateDictMixin(MoESplitExpertsStateDictMixin):
     """Load ModelOpt per-expert tensors directly into grouped expert storage."""
 
     expert_storage_format = "bf16"
+    _inplace_loaded_native_keys: set[str] | None = None
 
     def _nvfp4_projections(self, base: str) -> tuple[str, ...]:
         if base == "gate_and_up_projs" and not self._is_gated_moe:
@@ -161,7 +162,7 @@ class ModelOptNVFP4StateDictMixin(MoESplitExpertsStateDictMixin):
         else:
             start_expert, end_expert, rank = 0, n_experts, None
         local_experts = range(start_expert, end_expert)
-        inplace_loaded: set[str] = getattr(self, "_inplace_loaded_native_keys", None) or set()
+        inplace_loaded = self._inplace_loaded_native_keys or set()
 
         # native grouped key -> expert id -> (projection, checkpoint suffix) -> tensor
         groups: dict[str, dict[int, dict[tuple[str, str], torch.Tensor]]] = {}

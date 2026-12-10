@@ -112,6 +112,19 @@ class TestNemotronV3StateDictAdapter:
             assert exported[key].dtype == checkpoint[key].dtype
             assert torch.equal(exported[key].float(), checkpoint[key].float())
 
+    def test_training_load_omits_inference_cache_scales(self, config, backend):
+        adapter = NemotronV3StateDictAdapter(config, None, backend)
+        weight = torch.randn(4, 4)
+        restored = adapter.from_hf(
+            {
+                "backbone.layers.0.mixer.k_proj.weight": weight,
+                "backbone.layers.0.mixer.k_proj.k_scale": torch.tensor([0.125]),
+                "backbone.layers.0.mixer.v_proj.v_scale": torch.tensor([0.25]),
+            }
+        )
+        assert list(restored) == ["model.layers.0.mixer.k_proj.weight"]
+        torch.testing.assert_close(restored["model.layers.0.mixer.k_proj.weight"], weight)
+
     def test_hf_prefix_property(self, config, moe_config, backend):
         """The output prefix tracks the namespace detected from the source checkpoint."""
         adapter = NemotronV3StateDictAdapter(config, moe_config, backend)

@@ -43,6 +43,7 @@ from nemo_automodel.components.models.common.utils import (
     restore_pretrained_generation_config,
 )
 from nemo_automodel.components.models.nemotron_v3.layers import NemotronV3Block
+from nemo_automodel.components.models.nemotron_v3.lightning_quantization import configure_lightning_quantization
 from nemo_automodel.components.models.nemotron_v3.mtp import (
     _resolve_block_types_per_sublayer,
     build_mtp_config_from_hf,
@@ -53,6 +54,7 @@ from nemo_automodel.components.models.nemotron_v3.state_dict_adapter import Nemo
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
 from nemo_automodel.components.utils.model_utils import squeeze_input_for_thd
+from nemo_automodel.shared.quantization import MixedNVFP4Checkpoint
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
 
@@ -355,7 +357,7 @@ class NemotronV3Model(nn.Module):
             block.init_weights(buffer_device=buffer_device)
 
 
-class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoEFSDPSyncMixin):
+class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoEFSDPSyncMixin, MixedNVFP4Checkpoint):
     """NemotronV3 model with language modeling head.
 
     Supports ``.generate()`` from ``transformers.generation.GenerationMixin`` with O(1)
@@ -511,6 +513,12 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
             )
         else:
             self.mtp = None
+
+        quantization = config.to_dict().get("quantization_config")
+        if quantization and quantization.get("quant_method") == "modelopt":
+            self.mixed_nvfp4_experts = configure_lightning_quantization(self, quantization)
+            self._skip_init_weights_on_load = True
+            self._keep_in_fp32_modules_strict = [*self._keep_in_fp32_modules_strict, "gate.weight"]
 
         # When True, the MTP heads also run under eval mode (``self.training``
         # False) so validation can measure per-head token acceptance. Defaults

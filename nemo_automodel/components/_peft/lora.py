@@ -46,6 +46,7 @@ from nemo_automodel.components.models.common.lm_head import LMHead
 from nemo_automodel.components.moe.layers import GroupedExperts, GroupedExpertsDeepEP, GroupedExpertsTE
 from nemo_automodel.components.moe.mok_experts import GroupedExpertsMoK
 from nemo_automodel.shared.import_utils import safe_import, safe_import_te
+from nemo_automodel.shared.quantization import PackedParameterProvider
 from nemo_automodel.shared.tp_linear import tp_linear_forward
 from nemo_automodel.shared.utils import dtype_from_str
 
@@ -591,6 +592,11 @@ def patch_linear_module(
         )
     assert not hasattr(orig_linear, "super_fwd"), orig_linear.super_fwd
 
+    packed_base = isinstance(orig_linear, PackedParameterProvider)
+    if packed_base and use_dora:
+        raise ValueError("DoRA requires a floating-point base weight")
+    if packed_base and lora_dtype is None:
+        lora_dtype = torch.bfloat16
     if use_dora:
         if HAS_TE and isinstance(orig_linear, transformer_engine.pytorch.Linear):
             raise ValueError("DoRA is not supported for transformer_engine.pytorch.Linear layers.")
@@ -632,9 +638,8 @@ def patch_linear_module(
                 "quant_state is not supported with transformer_engine.pytorch.Linear"
             )
         orig_linear.super_fwd = original_forward
-    elif HAS_TE and isinstance(orig_linear, transformer_engine.pytorch.Linear):
-        # Delegate base computation to TE's forward so TE kernels (including FP8)
-        # are used instead of falling back to F.linear().
+    elif packed_base or (HAS_TE and isinstance(orig_linear, transformer_engine.pytorch.Linear)):
+        # Preserve the base module's quantized forward under the LoRA branch.
         orig_linear.super_fwd = original_forward
 
     if layer_name is not None:

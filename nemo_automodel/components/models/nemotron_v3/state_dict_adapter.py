@@ -261,6 +261,9 @@ class NemotronV3StateDictAdapter(ModelOptNVFP4StateDictMixin, StateDictAdapter):
         backbone_state_dict: dict[str, Any] = {}
         for key in list(hf_state_dict.keys()):
             value = hf_state_dict.pop(key)
+            # ModelOpt cache scales belong to the inference runtime. Training attention has no cache.
+            if key.endswith((".mixer.k_proj.k_scale", ".mixer.v_proj.v_scale")):
+                continue
             if key.startswith("mtp."):
                 mtp_state_dict[key] = value
             else:

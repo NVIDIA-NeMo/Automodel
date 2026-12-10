@@ -65,6 +65,7 @@ from nemo_automodel.components.quantization.nvfp4 import (
     quantize_nvfp4,
 )
 from nemo_automodel.shared.import_utils import safe_import_from
+from nemo_automodel.shared.quantization import PackedParameterProvider
 
 if TYPE_CHECKING:
     from nemo_automodel.components.models.common.utils import BackendConfig
@@ -145,7 +146,7 @@ def _to_local(t):
     return t.to_local() if isinstance(t, DTensor) else t
 
 
-class MXFP4ExpertStorageMixin:
+class MXFP4ExpertStorageMixin(PackedParameterProvider):
     """Packed-mxfp4 base-weight storage and grouped GEMM for routed experts.
 
     Mixed into a ``GroupedExperts`` (or ``GroupedExpertsLoRA``) subclass. The base
@@ -626,7 +627,7 @@ def apply_mxfp4_to_moe_experts(model: nn.Module) -> nn.Module:
     return model
 
 
-class NVFP4ExpertStorageMixin:
+class NVFP4ExpertStorageMixin(PackedParameterProvider):
     """Packed-NVFP4 base-weight storage and grouped GEMM for routed experts (ModelOpt NVFP4 checkpoints).
 
     Mixed into a ``GroupedExperts`` (or ``GroupedExpertsLoRA``) subclass. The base
@@ -1405,7 +1406,7 @@ def apply_nvfp4_to_moe_experts(model: nn.Module) -> nn.Module:
 
 
 def packed_expert_parameters(model: nn.Module) -> set[nn.Parameter]:
-    """Return the packed codes and scales of every mxfp4 / nvfp4 expert module in ``model``.
+    """Return checkpoint-format operands of quantized experts and dense projections in ``model``.
 
     Their storage dtype is the weight format, not a master-weight dtype, so callers pass them to the
     frozen-parameter casts as ``keep_storage``.
@@ -1414,30 +1415,30 @@ def packed_expert_parameters(model: nn.Module) -> set[nn.Parameter]:
         model: Model or model part, before or after distributed wrapping.
 
     Returns:
-        The currently registered packed parameters; empty when ``model`` has no packed experts.
+        The currently registered packed parameters, or an empty set for a floating-point model.
     """
     return {
         module.get_parameter(name)
         for module in model.modules()
-        if isinstance(module, (MXFP4ExpertStorageMixin, NVFP4ExpertStorageMixin))
+        if isinstance(module, PackedParameterProvider)
         for name in module.packed_parameter_names()
     }
 
 
-def validate_nvfp4_checkpoint_config(checkpoint_dir: str) -> None:
+def validate_nvfp4_checkpoint_config(checkpoint_dir: str, *, mixed_experts: set[str] | None = None) -> None:
     """Check a checkpoint's quantization metadata and expert tensor layout before its packed experts are loaded.
 
     ModelOpt writes ``hf_quant_config.json`` (``quantization.quant_algo`` / ``group_size``) and mirrors it in
     ``config.json``'s ``quantization_config``. The packed storage implements NVFP4 with 16-column blocks and
-    experts-only quantization (the dense projections, attention, router, norms and embeddings must stay in
-    floating point: they are loaded by the ordinary base load). The safetensors headers of a local checkpoint are
+    experts-only quantization by default. A mixed-precision model supplies its routed projection names after
+    validating its own dense quantization layout. The safetensors headers of a local checkpoint are
     then checked against the per-expert layout the state-dict adapters map onto the packed parameters: every
     routed-expert projection must carry ``weight`` (``U8`` or ``I8`` codes, [out, in / 2]), ``weight_scale``
     (``F8_E4M3``, [out, in / NVFP4_BLOCK_SIZE]) and a scalar ``F32`` ``weight_scale_2``. The checkpoint load
     enforces shapes only and copies with dtype conversion, so a wrongly typed export would otherwise load silently.
-    A checkpoint that also quantized the dense layers fails later in the base load.
 
     Args:
+        mixed_experts: Packed routed projections identified by a model that consumes the full mixed-precision layout.
         checkpoint_dir: Local HF checkpoint directory (a snapshot holding only the JSON files skips the header
             check).
 
@@ -1465,6 +1466,15 @@ def validate_nvfp4_checkpoint_config(checkpoint_dir: str) -> None:
             checkpoint_dir,
         )
         return
+    if quant_algo == "MIXED_PRECISION" and mixed_experts is not None:
+        declared = q.get("quantized_layers", {})
+        if any(
+            declared.get(name) != {"quant_algo": "W4A16_NVFP4", "group_size": NVFP4_BLOCK_SIZE}
+            for name in mixed_experts
+        ):
+            raise ValueError("ModelOpt mixed-precision checkpoint has incompatible routed expert declarations")
+        _validate_nvfp4_expert_tensor_headers(checkpoint_dir, mixed_experts=mixed_experts)
+        return
     if str(quant_algo).upper() != "NVFP4":
         raise ValueError(
             f"{checkpoint_dir}: expert_weight_format='nvfp4' needs a ModelOpt NVFP4 checkpoint, found quant_algo="
@@ -1484,7 +1494,7 @@ _NVFP4_EXPERT_TENSOR = re.compile(
 _NVFP4_EXPERT_TENSOR_DTYPES = {"weight": ("U8", "I8"), "weight_scale": ("F8_E4M3",), "weight_scale_2": ("F32",)}
 
 
-def _validate_nvfp4_expert_tensor_headers(checkpoint_dir: str) -> None:
+def _validate_nvfp4_expert_tensor_headers(checkpoint_dir: str, *, mixed_experts: set[str] | None = None) -> None:
     """Check the dtype and shape of every routed-expert tensor in the checkpoint's safetensors headers."""
     files = sorted(glob.glob(os.path.join(checkpoint_dir, "*.safetensors")))
     if not files:
@@ -1500,6 +1510,9 @@ def _validate_nvfp4_expert_tensor_headers(checkpoint_dir: str) -> None:
             if match is None:
                 continue
             suffix = match.group(1)
+            projection = key[: -len(suffix) - 1]
+            if mixed_experts is not None and projection not in mixed_experts:
+                continue
             dtype = entry.get("dtype")
             if dtype not in _NVFP4_EXPERT_TENSOR_DTYPES[suffix]:
                 raise ValueError(
@@ -1507,6 +1520,8 @@ def _validate_nvfp4_expert_tensor_headers(checkpoint_dir: str) -> None:
                     f"expert {suffix}, found {dtype!r}; expert_weight_format='nvfp4' needs an experts-only NVFP4 export"
                 )
             projections.setdefault(key[: -len(suffix) - 1], {})[suffix] = list(entry.get("shape", []))
+    if mixed_experts is not None and mixed_experts != projections.keys():
+        raise ValueError("Some declared NVFP4 experts are missing from the checkpoint")
     if not projections:
         raise ValueError(
             f"{checkpoint_dir}: no routed-expert weight / weight_scale / weight_scale_2 tensors found; "
