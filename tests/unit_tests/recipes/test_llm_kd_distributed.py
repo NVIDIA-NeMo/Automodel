@@ -332,6 +332,7 @@ def _make_step_recipe():
     recipe.device_mesh = None
     recipe.pp_enabled = False
     recipe.separate_meshes = False
+    recipe.te_quantization = None
     recipe.distributed_config = SimpleNamespace(defer_fsdp_grad_sync=True)
     recipe.model_parts = [_TokenLogitsModel(_STUDENT_TABLE.clone(), trainable=True)]
     recipe.teacher_model = _TokenLogitsModel(_TEACHER_TABLE, trainable=False)
