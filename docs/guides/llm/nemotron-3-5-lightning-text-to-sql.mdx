@@ -25,12 +25,12 @@ out = Path("data/spider")
 out.mkdir(parents=True, exist_ok=True)
 schema = hf_hub_download(
     "richardr1126/spider-schema", "spider_schema_rows_v2.json",
-    repo_type="dataset", revision="e383e6f78716d2e50db5e80f084ece642ecb150f",
+    repo_type="dataset", revision="e383e6f78716d2e50db5e80f084ece642ecb150f",  # pragma: allowlist secret (public Spider dataset commit)
 )
 for split in ("train", "validation"):
     parquet = hf_hub_download(
         "xlangai/spider", f"spider/{split}-00000-of-00001.parquet",
-        repo_type="dataset", revision="0c350918f3f29ec754f1181c65cdce76cd6c133c",
+        repo_type="dataset", revision="0c350918f3f29ec754f1181c65cdce76cd6c133c",  # pragma: allowlist secret (public Spider dataset commit)
     )
     # A single local parquet file has one split named "train" in datasets.
     rows = make_spider_dataset(path_or_dataset=parquet, schema_dataset=schema, split="train")
