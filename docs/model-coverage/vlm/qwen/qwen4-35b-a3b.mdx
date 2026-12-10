@@ -10,7 +10,7 @@ Mixture-of-Experts (MoE) vision-language model of the
 architecture family: GatedDeltaNet and QSA sparse-attention layers, four
 persistent HyperConnection streams, and one Engram N-gram Embedding table,
 paired with a Qwen3-VL-style vision tower. Its configuration declares
-`Qwen4MoeForConditionalGeneration`; NeMo AutoModel loads it with the
+`Qwen4MoeForConditionalGeneration`. NeMo AutoModel loads it with the
 `Qwen3_8_FlashNextForConditionalGeneration` implementation, with every size and
 the Engram table layout taken from the checkpoint configuration.
 
@@ -20,14 +20,14 @@ fine-tuning on 128K-token packed sequences, and mock-token pretraining.
 ## Fine-Tune Qwen4-35B-A3B
 
 Follow the [installation instructions](/get-started/installation), then run the
-LoRA recipe on four GPUs from the repository root:
+LoRA recipe on 4 GPUs from the repository root:
 
 ```bash
 automodel examples/vlm_finetune/qwen3_8_flash_next/qwen4_35b_a3b_medpix_4k_ep4_lora.yaml --nproc-per-node 4
 ```
 
 The other three recipes each run on 2 nodes of 8 H100 GPUs. Use the
-[Slurm Launcher Guide](/job-launchers/slurm-cluster) for multi-node runs; each
+[Slurm Launcher Guide](/job-launchers/slurm-cluster) for multi-node runs. Each
 recipe header lists the environment variables it needs.
 
 ## Model Reference
@@ -87,7 +87,7 @@ recipe header lists the environment variables it needs.
 | Scale | 2 nodes / 16 H100 80GB (full-parameter SFT); 4 H100 80GB (LoRA) |
 | Duration | 100 optimizer steps |
 
-| Recipe | Batch per GPU | Training loss, first 10 to last 10 steps | Validation loss, step 49 to step 99 | Step time | Peak PyTorch memory |
+| Recipe | Batch per GPU | Training Loss, First 10 to Last 10 Steps | Validation Loss, Step 49 to Step 99 | Step Time | Peak PyTorch Memory |
 |---|---|---|---|---|---|
 | Full-parameter SFT, 16 GPUs | 1 sample, 4,096 tokens | 2.140 to 1.389 | 1.535 to 1.472 | 1.18 s | 43.8 GiB |
 | LoRA, 4 GPUs | 2 samples, 4,096 tokens | 2.096 to 1.568 | 1.611 to 1.571 | 1.21 s | 40.0 GiB |

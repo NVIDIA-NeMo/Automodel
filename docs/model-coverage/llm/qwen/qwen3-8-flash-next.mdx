@@ -31,7 +31,7 @@ straight-through gradient.
 - The decoder repeats three GatedDeltaNet layers followed by one QSA
   sparse-attention layer. QSA compresses index keys in groups of four, selects
   up to 512 causal groups (2,048 tokens), appends the incomplete causal tail,
-  and evaluates main GQA only on those selected token IDs. Every layer has
+  and evaluates main grouped-query attention (GQA) only on those selected token IDs. Every layer has
   separate learned HyperConnection reads and writes for attention and MoE.
 - The first decoder layer uses the normal Qwen3.8-Flash-Next GatedDeltaNet and MoE
   skeleton without Engram. The second decoder layer first adds Engram values derived
@@ -142,6 +142,7 @@ Set `model.num_nextn_predict_layers: 1` to build it from the checkpoint and
 train it next to the decoder. The training loss is the main cross-entropy plus
 `model.mtp_loss_scaling_factor` (default 0.1) times the MTP cross-entropy. The
 head runs in training only; validation reports the main loss.
+The head works with these features:
 
 - Packed sequences: a document's MTP outputs do not depend on the other
   documents of the pack. The last position of a document receives no next-token
@@ -166,7 +167,7 @@ head runs in training only; validation reports the main loss.
 The recipe loads [Qwen/Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)
 directly from the Hugging Face Hub. Allocate 8 nodes with 8 GPUs per node and
 launch the recipe through your cluster launcher.
-See the [Slurm Launcher Guide](/job-launchers/slurm-cluster) for multi-node
+Refer to the [Slurm Launcher Guide](/job-launchers/slurm-cluster) for multi-node
 setup.
 
 ## Current Scope
