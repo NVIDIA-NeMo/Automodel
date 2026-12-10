@@ -1370,7 +1370,9 @@ def _hf_source_load_kwargs(
     return hf_kwargs
 
 
-def _hf_model_load_context(*, trust_remote_code: bool, has_device_map: bool) -> AbstractContextManager[None]:
+def _hf_model_load_context(
+    *, trust_remote_code: bool, has_device_map: bool, hf_config: object
+) -> AbstractContextManager[None]:
     """Return the model-initialization context for a vanilla Hugging Face load.
 
     Hugging Face device-map dispatch relies on meta initialization to preserve
@@ -1379,7 +1381,7 @@ def _hf_model_load_context(*, trust_remote_code: bool, has_device_map: bool) -> 
     The real-device fallback is therefore limited to remote-code loads whose
     placement is not already owned by ``device_map``.
     """
-    if not trust_remote_code or has_device_map:
+    if not trust_remote_code or has_device_map or not getattr(hf_config, "auto_map", None):
         return nullcontext()
 
     from nemo_automodel._transformers.model_init import no_hf_meta_device
@@ -2135,6 +2137,7 @@ def _prepare_source_load_reference_rank0(
     model_load_context = _hf_model_load_context(
         trust_remote_code=trust_remote_code,
         has_device_map="device_map" in hf_kwargs,
+        hf_config=hf_config,
     )
 
     print(f"\n[Phase 0] Source-load reference: vanilla HF for {original_pretrained_path}")
@@ -2916,6 +2919,7 @@ def _run_vanilla_hf_reload(
         model_load_context = _hf_model_load_context(
             trust_remote_code=trust_remote_code,
             has_device_map="device_map" in hf_kwargs,
+            hf_config=hf_config,
         )
 
         diagnostic_failure = None
