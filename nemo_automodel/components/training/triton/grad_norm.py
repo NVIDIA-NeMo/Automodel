@@ -45,11 +45,6 @@ every subsequent optimizer step -- non-reproducible.
 Widening on load also makes the usual "divide by the max first, then square"
 overflow dance unnecessary, so the 2-norm needs a single pass over the
 gradients instead of two.
-
-**In-place scaling.** Clipping multiplies every gradient by one coefficient.
-``multi_tensor_mul_`` does that in one launch per device and dtype and
-reproduces the arithmetic of the per-tensor ``mul_`` it replaces bit for bit
-(see its docstring).
 """
 
 from __future__ import annotations
@@ -161,86 +156,6 @@ def _multi_tensor_reduce_kernel(
     else:
         acc = tl.where(nan_count > 0.0, float("nan"), acc)
     tl.store(partial_ptr + pid, acc)
-
-
-@(triton.jit if HAVE_TRITON else null_decorator)
-def _multi_tensor_mul_kernel(
-    ptrs_ptr: tl.tensor,  # int64[num_tensors]  -- data_ptr() of each tensor
-    numel_ptr: tl.tensor,  # int64[num_tensors]
-    chunk_end_ptr: tl.tensor,  # int64[num_tensors] -- exclusive prefix sum of chunk counts
-    factor_ptr: tl.tensor,  # float64[1] -- the scalar every element is multiplied by
-    DTYPE_ID: tl.constexpr,
-    NUM_TENSORS: tl.constexpr,
-    CHUNK: tl.constexpr,
-    BLOCK: tl.constexpr,
-) -> None:
-    """Multiply one chunk of one tensor by the factor, in place.
-
-    Args:
-        ptrs_ptr: int64 ``[NUM_TENSORS]``, the address of the first element of each tensor. The tensors are
-            contiguous and share no storage; a program writes only the elements of its own chunk.
-        numel_ptr: int64 ``[NUM_TENSORS]``, the element count of each tensor.
-        chunk_end_ptr: int64 ``[NUM_TENSORS]``, the number of chunks up to and including each tensor, which
-            maps a program to its tensor. Not read when ``NUM_TENSORS`` is 1.
-        factor_ptr: float64 ``[1]``, the factor.
-        DTYPE_ID: Storage dtype of the tensors, a value of ``_DTYPE_IDS``.
-        NUM_TENSORS: Number of tensors.
-        CHUNK: Elements one program multiplies.
-        BLOCK: Elements per load and store.
-    """
-    pid = tl.program_id(0)
-
-    if NUM_TENSORS == 1:
-        tensor_idx = 0
-        first_chunk = 0
-    else:
-        lo = 0
-        hi = NUM_TENSORS
-        while lo < hi:
-            mid = (lo + hi) // 2
-            go_right = pid >= tl.load(chunk_end_ptr + mid)
-            lo = tl.where(go_right, mid + 1, lo)
-            hi = tl.where(go_right, hi, mid)
-        tensor_idx = lo
-        first_chunk = tl.load(chunk_end_ptr + tensor_idx - 1, mask=tensor_idx > 0, other=0)
-    start = (pid.to(tl.int64) - first_chunk) * CHUNK
-    numel = tl.load(numel_ptr + tensor_idx)
-    base_addr = tl.load(ptrs_ptr + tensor_idx)
-    end = tl.minimum(start + CHUNK, numel)
-    factor = tl.load(factor_ptr)
-
-    # A multiply by exactly one leaves every value as it is, so the program touches no
-    # gradient memory. This is the clamped clip coefficient of every step whose norm is
-    # within the threshold; the test runs on the device, so the host never waits for it.
-    if factor != 1.0:
-        # One branch per storage dtype: the typed pointer, the arithmetic dtype (fp32 for
-        # BF16, FP16 and FP32 storage, fp64 for FP64 storage -- PyTorch's own choice for
-        # these dtypes) and the store dtype are compile-time choices.
-        if DTYPE_ID == 3:
-            base64 = base_addr.to(tl.pointer_type(tl.float64))
-            for tile in range(0, CHUNK, BLOCK):
-                offs = start + tile + tl.arange(0, BLOCK)
-                mask = offs < end
-                x64 = tl.load(base64 + offs, mask=mask, other=0.0)
-                tl.store(base64 + offs, x64 * factor, mask=mask)
-        else:
-            factor32 = factor.to(tl.float32)
-            if DTYPE_ID == 0:
-                base = base_addr.to(tl.pointer_type(tl.bfloat16))
-            elif DTYPE_ID == 1:
-                base = base_addr.to(tl.pointer_type(tl.float16))
-            else:
-                base = base_addr.to(tl.pointer_type(tl.float32))
-            for tile in range(0, CHUNK, BLOCK):
-                offs = start + tile + tl.arange(0, BLOCK)
-                mask = offs < end
-                y = tl.load(base + offs, mask=mask, other=0.0).to(tl.float32) * factor32
-                if DTYPE_ID == 0:
-                    tl.store(base + offs, y.to(tl.bfloat16), mask=mask)
-                elif DTYPE_ID == 1:
-                    tl.store(base + offs, y.to(tl.float16), mask=mask)
-                else:
-                    tl.store(base + offs, y, mask=mask)
 
 
 _DTYPE_IDS = {
@@ -368,73 +283,6 @@ def multi_tensor_sumsq(tensors: Sequence[torch.Tensor]) -> torch.Tensor:
 def multi_tensor_absmax(tensors: Sequence[torch.Tensor]) -> torch.Tensor:
     """Largest absolute value across every element, in fp64."""
     return _reduce(tensors, _REDUCE_ABSMAX)
-
-
-def _mul_by_dtype_(tensors: Sequence[torch.Tensor], factors: dict[torch.dtype, torch.Tensor]) -> None:
-    """Launch the multiply kernel once per device and dtype.
-
-    Args:
-        tensors: Kernel-eligible tensors of arbitrary shape; no two may share storage.
-        factors: For every dtype in ``tensors``, a float64 tensor holding the one factor
-            for that dtype, on any device. The kernel rounds it to fp32 for BF16, FP16
-            and FP32 storage and uses it as is for FP64 storage.
-    """
-    by_device_and_dtype: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = {}
-    for t in tensors:
-        by_device_and_dtype.setdefault((t.device, t.dtype), []).append(t)
-
-    for (device, dtype), group in by_device_and_dtype.items():
-        ptrs = _copy_metadata_to_device([t.data_ptr() for t in group], device)
-        numels = _copy_metadata_to_device([t.numel() for t in group], device)
-        if len(group) == 1:
-            chunk_ends = numels
-            num_chunks = (group[0].numel() + _CHUNK - 1) // _CHUNK
-        else:
-            chunk_ends, num_chunks = _build_chunk_ends(group, device)
-        factor = factors[dtype].to(device=device, dtype=torch.float64, non_blocking=True).reshape(1)
-        _multi_tensor_mul_kernel[(num_chunks,)](
-            ptrs,
-            numels,
-            chunk_ends,
-            factor,
-            DTYPE_ID=_DTYPE_IDS[dtype],
-            NUM_TENSORS=len(group),
-            CHUNK=_CHUNK,
-            BLOCK=_BLOCK,
-        )
-
-
-def multi_tensor_mul_(tensors: Sequence[torch.Tensor], factor: torch.Tensor) -> None:
-    """``t.mul_(factor)`` for every tensor, in one kernel launch per device and dtype.
-
-    The results are bit-identical to the per-tensor op with ``factor`` on the tensor's
-    device, whose arithmetic the kernel reproduces: ``factor`` is first rounded to the
-    tensor's dtype; BF16, FP16 and FP32 elements are then multiplied in fp32 and
-    rounded once to their dtype, FP64 elements are multiplied in fp64. A factor of
-    exactly one (after that rounding) is detected on the device and the tensors are
-    neither read nor written: every value keeps its bits, which for finite values and
-    infinities is also what the multiplication returns, and a NaN stays a NaN.
-    Tensors the kernel cannot address (non-CUDA, non-contiguous, other dtypes) take
-    the per-tensor op itself.
-
-    Args:
-        tensors: Plain local tensors of arbitrary shape, scaled in place. DTensor
-            gradients must already be unwrapped with ``to_local()``. No two entries
-            may share storage.
-        factor: 0-dim floating-point tensor on any device. It is never synchronized
-            to the host.
-    """
-    eligible: list[torch.Tensor] = []
-    for t in tensors:
-        if not t.numel():
-            continue
-        if _kernel_eligible(t):
-            eligible.append(t)
-        else:
-            t.mul_(factor.to(t.device))
-    if eligible:
-        factor64 = factor.detach().to(torch.float64)
-        _mul_by_dtype_(eligible, {dtype: factor64.to(dtype).to(torch.float64) for dtype in {t.dtype for t in eligible}})
 
 
 # Elements per slice in the fallback path. Bounds the widened temporary to a
