@@ -27,7 +27,13 @@ from transformers import AutoConfig, PreTrainedTokenizerBase
 
 from nemo_automodel.components.checkpoint.utils import unwrap_ddp_model
 from nemo_automodel.components.models.common.decision_reader import DecisionReader, DecisionReaderConfig
-from nemo_automodel.components.models.nemotron_decision.records import encode_question
+from nemo_automodel.components.models.nemotron_decision.packed_layout import (
+    PackedRead,
+    build_packed_read,
+    packed_option_logits,
+    state_prefix_ids,
+)
+from nemo_automodel.components.models.nemotron_decision.records import encode_question, has_media
 from nemo_automodel.components.models.nemotron_decision.scorer import (
     full_finetune_trainable,
     gather_head_rows,
@@ -106,6 +112,70 @@ class NemotronDecisionReader(DecisionReader[PreparedQuestion]):
             rows=self.head_rows,
             device=self.device,
         )
+
+    def encode_packed(self, record: dict[str, Any], *, shuffle_seed: int | None = None) -> PackedRead | None:
+        """Encode every readable question of a record as one packed read (state once, one mask per question).
+
+        Questions this model cannot read are left out of the pack, under the same rule as ``encode``; the
+        caller counts them as skipped by comparing against the record's question count. Packed reads need a
+        separator contract: a checkpoint without ``state_end_token_id`` cannot be read packed.
+
+        Args:
+            record: Validated SystemOne record.
+            shuffle_seed: Option-shuffle seed applied to every question, or ``None`` for the checkpoint's
+                option order.
+
+        Returns:
+            The packed read, or ``None`` when the record carries media, no question is readable, or the
+            packed read is longer than ``max_tokens``.
+
+        Raises:
+            ValueError: If the checkpoint's contract has no state separator.
+        """
+        if has_media(record):
+            return None
+        if self.contract.state_end_token_id is None:
+            raise ValueError("packed reads need a checkpoint with state_end_token_id (a separator contract)")
+        try:
+            prefix = state_prefix_ids(self.tokenizer, self.contract, record["state"], mask_token_id=self.mask_token_id)
+        except ValueError:
+            return None
+        questions = []
+        for question_id in record["questions"]:
+            prompt = encode_question(
+                self.tokenizer,
+                self.contract,
+                record,
+                question_id,
+                mask_token_id=self.mask_token_id,
+                max_tokens=self.max_tokens,
+                shuffle_seed=shuffle_seed,
+            )
+            if prompt is not None:
+                questions.append(prompt)
+        if not questions:
+            return None
+        try:
+            return build_packed_read(
+                questions,
+                state_prefix_length=len(prefix),
+                mask_token_id=self.mask_token_id,
+                max_tokens=self.max_tokens,
+            )
+        except ValueError:
+            return None
+
+    def packed_logits(self, read: PackedRead) -> list[torch.Tensor]:
+        """Option logits of every question of a packed read: one forward, the head read at every mask.
+
+        Args:
+            read: A packed read returned by ``encode_packed``.
+
+        Returns:
+            One fp32 tensor of shape ``[options]`` per question, in the read's question order, each in its
+            question's prompt order.
+        """
+        return packed_option_logits(self.model, read, rows=self.head_rows, device=self.device)
 
     def identity(self) -> dict[str, Any]:
         """Stage fields that pin the readout contract (unchanged from the recipe's original identity)."""
