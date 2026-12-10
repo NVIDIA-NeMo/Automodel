@@ -1,0 +1,134 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Uno-Plus diffusion-adapter training for K2-Horizon-0.9B (https://github.com/MBZUAI-IFM/uno-plus).
+#
+# Uno-Plus extends Uno (dllm.mode: uno) with a rectifier and a confidence head trained next to the LoRA
+# adapter. The adapter is gated on for the noisy response tokens of x_t only; the clean x_0 copy runs the frozen
+# model and is the teacher of the total-variation loss. The rectifier adds a low-rank correction W2 W1[x_0[i]]
+# to the draft logits, and the confidence head learns the per-token acceptance 1 - TV/2 for the sampler.
+#
+# Hyperparameters follow the released K2-Horizon-0.9B Uno-Plus recipe:
+#   LoRA r=128, alpha=2048 on all 7 projections; rectifier rank 256; confidence weight 1.0; AdamW lr 5e-5,
+#   betas (0.9, 0.95), 100 warmup steps from 1e-4 x lr, then constant; global batch 128 x 4096 tokens;
+#   9375 steps with block sizes 2 -> 4 -> 8 in equal thirds, restarting the optimizer and warmup each stage.
+#
+# The release trained on the base model's own completions of the OpenThoughts3 prompts; point `dataset` at
+# such rollouts to reproduce it. The checkpoint's model/ directory holds the PEFT adapter and the heads
+# (`uno_plus_heads.*`).
+#
+# Usage (4 nodes x 8 GPUs):
+#   python -m torch.distributed.run --nnodes=4 --nproc-per-node=8 ... \
+#       nemo_automodel/recipes/dllm/train_ft.py \
+#       -c examples/dllm_sft/k2_horizon_0p9b_uno_plus.yaml
+
+recipe: DiffusionLMSFTRecipe
+
+step_scheduler:
+  global_batch_size: 128    # per-device 4 x 32 GPUs
+  local_batch_size: 4
+  ckpt_every_steps: 3125    # one curriculum stage
+  val_every_steps: 100000
+  max_steps: 9375           # last curriculum stage end
+  num_epochs: 1
+
+dist_env:
+  backend: nccl
+  timeout_minutes: 30
+
+seed: 42
+
+model:
+  _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_pretrained
+  pretrained_model_name_or_path: IFM/K2-Horizon-0.9B
+  trust_remote_code: true
+  torch_dtype: float32      # fp32 master weights, bf16 compute via mp_policy
+  attn_implementation: sdpa
+
+peft:
+  _target_: nemo_automodel.components._peft.lora.PeftConfig
+  target_modules: ["*_proj"]   # q, k, v, o, gate, up, down
+  dim: 128
+  alpha: 2048
+  dropout: 0.0
+  lora_A_init: uniform         # kaiming-uniform A, zero B
+
+checkpoint:
+  enabled: true
+  checkpoint_dir: checkpoints/k2-horizon-0.9b-uno-plus
+  model_save_format: safetensors
+
+distributed:
+  strategy: fsdp2
+  dp_size: null
+  tp_size: 1
+  cp_size: 1                 # the block-diffusion mask rules out context parallelism
+  pp_size: 1
+  sequence_parallel: false
+  activation_checkpointing: true
+  mp_policy:
+    param_dtype: bfloat16
+    reduce_dtype: float32
+    output_dtype: float32
+  autocast_dtype: bfloat16   # bf16 matmuls, fp32 residual stream
+
+dllm:
+  mode: uno_plus
+  rectifier_rank: 256
+  confidence_weight: 1.0
+  block_curriculum:          # 3125 steps per stage
+    tokens_per_step: 524288  # global_batch_size * seq_length
+    stages:
+      - {block_size: 2, tokens: 1638400000}
+      - {block_size: 4, tokens: 1638400000}
+      - {block_size: 8, tokens: 1638400000}
+
+loss_fn:
+  _target_: nemo_automodel.components.loss.masked_ce.MaskedCrossEntropy
+
+optimizer:
+  _target_: torch.optim.AdamW
+  betas: [0.9, 0.95]
+  eps: 1.0e-8
+  lr: 5.0e-5
+  weight_decay: 0.0
+
+clip_grad_norm:
+  max_norm: 1.0
+
+lr_scheduler:
+  lr_decay_style: constant
+  init_lr: 5.0e-9
+  lr_warmup_steps: 100
+
+dataset:
+  _target_: nemo_automodel.components.datasets.llm.chat_dataset.ChatDataset
+  path_or_dataset_id: open-thoughts/OpenThoughts3-1.2M
+  split: train
+  shuffle_seed: 42
+  seq_length: 4096
+  padding: max_length
+  truncation: true
+  unshifted: true
+  tokenizer:
+    pretrained_model_name_or_path: IFM/K2-Horizon-0.9B
+    trust_remote_code: true
+
+dataloader:
+  _target_: torchdata.stateful_dataloader.StatefulDataLoader
+  collate_fn: nemo_automodel.components.datasets.utils.default_collater
+
+ci:
+  nemo_ci_schedule: skipped
+  cluster_tag: h100
