@@ -41,8 +41,43 @@ _TYPE_MAP = {
     "boolean": "boolean",
     "list": "array",
     "array": "array",
+    "tuple": "array",
+    "set": "array",
+    "dict": "object",
     "object": "object",
 }
+
+
+def _split_top_level(text: str) -> List[str]:
+    """Split ``text`` on the commas that are not inside ``[...]``."""
+    parts, depth, start = [], 0, 0
+    for i, ch in enumerate(text):
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append(text[start:i])
+            start = i + 1
+    parts.append(text[start:])
+    return [part.strip() for part in parts]
+
+
+def _parse_param_type(raw_type: str) -> tuple[str, bool]:
+    """Map an xLAM parameter type to a JSON schema type.
+
+    xLAM writes parameter types as Python annotations with docstring qualifiers, e.g. ``"int"``,
+    ``"str, optional"``, ``"List[int]"`` or ``"int, optional, default=100"``. The JSON schema type
+    comes from the annotation's outer name (``List[int]`` -> ``array``); unknown names map to ``string``.
+
+    Returns:
+        The JSON schema type, and whether a qualifier marks the parameter optional
+        (``optional`` or ``default...``).
+    """
+    annotation, *qualifiers = _split_top_level(str(raw_type).lower())
+    base = annotation.split("[", 1)[0].strip()
+    optional = any(q == "optional" or q.startswith("default") for q in qualifiers)
+    return _TYPE_MAP.get(base, "string"), optional
 
 
 def _json_load_if_str(value):
@@ -69,14 +104,13 @@ def _convert_tools(raw_tools: List[Dict]) -> List[Dict]:
         for param_name, param_def in params_raw.items():
             if param_def is None:
                 continue
-            param_type = str(param_def.get("type", "string")).lower()
-            mapped_type = _TYPE_MAP.get(param_type, "string")
+            mapped_type, optional = _parse_param_type(param_def.get("type", "string"))
             prop = {"type": mapped_type, "description": param_def.get("description", "")}
             if "enum" in param_def:
                 prop["enum"] = param_def["enum"]
             if "default" in param_def:
                 prop["default"] = param_def["default"]
-            else:
+            elif not optional:
                 required.append(param_name)
             properties[param_name] = prop
 

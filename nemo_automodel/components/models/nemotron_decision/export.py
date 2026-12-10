@@ -23,6 +23,7 @@ import hashlib
 import json
 import math
 import shutil
+from collections.abc import Container
 from pathlib import Path
 
 import safetensors.torch as _st
@@ -71,6 +72,20 @@ def checkpoint_fingerprint(checkpoint_dir: str | Path, *, chunk_size: int = 1 <<
     return digest.hexdigest()
 
 
+# Module names to the standard checkpoint names; see ``NemotronForDecision``.
+_STANDARD_NAMES = (("encoder.", "model."), ("diffusion_head.", "lm_head."))
+
+
+def _base_name(name: str, base_names: Container[str]) -> str:
+    """Name a trained tensor the way the base checkpoint does: standard names or the module's own."""
+    if name in base_names:
+        return name
+    for module_prefix, standard_prefix in _STANDARD_NAMES:
+        if name.startswith(module_prefix):
+            return standard_prefix + name.removeprefix(module_prefix)
+    return name
+
+
 def merge_lora_checkpoint(base_dir: str | Path, adapter_dir: str | Path, output_dir: str | Path) -> dict:
     """Merge a PEFT LoRA adapter into the base weights and write a complete checkpoint.
 
@@ -102,7 +117,7 @@ def merge_lora_checkpoint(base_dir: str | Path, adapter_dir: str | Path, output_
             continue
         module = key[: -len(".lora_A.weight")]
         lora_b = adapter[module + ".lora_B.weight"]
-        name = module.removeprefix("base_model.model.") + ".weight"
+        name = _base_name(module.removeprefix("base_model.model.") + ".weight", weights)
         if name not in weights:
             raise ValueError(f"{name} is not in the base checkpoint (adapter trained on a different base?)")
         delta = (lora_b.float() @ lora_a.float()) * scale
@@ -157,7 +172,7 @@ def export_full_checkpoint(base_dir: str | Path, weights_dir: str | Path, output
         base.update(_st.load_file(str(shard)))
     trained: dict = {}
     for shard in sorted(weights_dir.glob("*.safetensors")):
-        trained.update(_st.load_file(str(shard)))
+        trained.update({_base_name(k, base): v for k, v in _st.load_file(str(shard)).items()})
     if set(trained) != set(base):
         missing, extra = sorted(set(base) - set(trained))[:5], sorted(set(trained) - set(base))[:5]
         raise ValueError(f"trained weights do not match the base tensors (missing {missing}, unexpected {extra})")

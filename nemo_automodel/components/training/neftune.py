@@ -21,6 +21,7 @@ Implements the technique from "NEFTune: Noisy Embeddings Improve Instruction Fin
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any
 
 import torch
@@ -34,6 +35,11 @@ class NEFTune:
 
     NEFTune adds uniform random noise scaled by ``alpha / sqrt(seq_len * hidden_dim)``
     to the embedding output. The noise is only applied when the model is in training mode.
+
+    ``seq_len`` is the row length. For ``[batch, seq, hidden]`` embeddings it is ``seq``.
+    THD packing flattens the batch to ``[tokens, hidden]``, where the hook cannot see the
+    row length, so the training step sets ``row_length`` before flattening; without it a
+    2-D output is treated as a single row.
 
     Args:
         noise_alpha: Noise magnitude. Higher values add more noise. Typical values
@@ -53,15 +59,22 @@ class NEFTune:
         self.noise_alpha = noise_alpha
         self._hook_handle: torch.utils.hooks.RemovableHandle | None = None
         self._original_forward: Any = None
+        # Row length of the batch before THD flattening; set by the recipe for each step.
+        self.row_length: int | None = None
 
     def _neftune_forward_hook(
         self, module: nn.Module, input: tuple[torch.Tensor, ...], output: torch.Tensor
     ) -> torch.Tensor:
         """Forward hook that adds NEFTune noise to embedding output during training."""
         if module.training and self.noise_alpha > 0:
-            dims = torch.tensor(output.size(1) * output.size(2), dtype=output.dtype, device=output.device)
-            mag = self.noise_alpha / torch.sqrt(dims)
-            output = output + torch.zeros_like(output).uniform_(-mag.item(), mag.item())
+            # Embeddings are [batch, seq, hidden], or [tokens, hidden] when THD packing flattens the batch.
+            # Flattened tokens span every row of the microbatch, so scale by the row length set by the recipe.
+            if output.dim() > 2 or self.row_length is None:
+                seq_len = output.size(-2)
+            else:
+                seq_len = self.row_length
+            mag = self.noise_alpha / math.sqrt(seq_len * output.size(-1))
+            output = output + torch.zeros_like(output).uniform_(-mag, mag)
         return output
 
     def activate(self, model: nn.Module) -> None:

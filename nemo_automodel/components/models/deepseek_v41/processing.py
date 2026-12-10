@@ -305,7 +305,8 @@ class DeepseekV41Processor(ProcessorMixin):
             raise ValueError("The tokenizer's DeepSeek image placeholder disagrees with config.image_token_id")
         if tokenizer.chat_template is None:
             tokenizer.chat_template = _LABEL_CHAT_TEMPLATE
-        super().__init__(tokenizer=tokenizer, chat_template=_LABEL_CHAT_TEMPLATE)
+        # No processor chat template, so save_pretrained keeps the tokenizer's chat_template.jinja.
+        super().__init__(tokenizer=tokenizer, chat_template=None)
 
     @classmethod
     def from_pretrained(cls, pretrained_model_name_or_path: str | Path, **kwargs: Any) -> DeepseekV41Processor:
@@ -521,6 +522,20 @@ class DeepseekV41Processor(ProcessorMixin):
         options.update(kwargs.get("tokenizer_kwargs") or {})
         result = self(text=texts, images=images, return_tensors=return_tensors, **options)
         return result if return_dict else result["input_ids"]
+
+    def assistant_turn_markers(self) -> tuple[list[int], int]:
+        """Return the tokens that open and close each assistant reply in this processor's chat text.
+
+        The VLM label builder supervises each reply after its header, through the closing
+        end-of-sentence token. The markers come from what ``_render_chat`` writes, not from the
+        tokenizer's chat template: the released template defaults to thinking mode, so its
+        assistant header never occurs in this chat-mode text.
+
+        Returns:
+            The token IDs of the assistant header written before each reply, and the
+            end-of-sentence token ID written after it.
+        """
+        return self.tokenizer.encode(_ASSISTANT, add_special_tokens=False), self.tokenizer.convert_tokens_to_ids(_EOS)
 
     def _render_chat(
         self, messages: Sequence[dict[str, Any]], *, add_generation_prompt: bool

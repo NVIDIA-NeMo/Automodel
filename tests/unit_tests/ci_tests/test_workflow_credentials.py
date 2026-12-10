@@ -27,13 +27,9 @@ WORKFLOWS = Path(__file__).resolve().parents[3] / ".github/workflows"
 def test_limit_legacy_secrets_to_existing_integrations() -> None:
     """Keep the human queue reviewer and external integrations out of build and test jobs."""
     permitted = {
-        "PAT": {("cicd-approve-test-queue.yml", "approve-queue")},
-        "NVIDIA_MANAGEMENT_ORG_PAT": {
-            ("cicd-main.yml", "pre-flight"),
-            ("cicd-approve-test-queue.yml", "approve-queue"),
-            ("community-bot.yml", "community-bot"),
-        },
-        "NVSKILLS_CI_DISPATCH_TOKEN": {("request-nvskills-ci.yml", "request")},
+        "PAT": set(),
+        "NVIDIA_MANAGEMENT_ORG_PAT": set(),
+        "NVSKILLS_CI_DISPATCH_TOKEN": set(),
     }
     for file in WORKFLOWS.glob("*.y*ml"):
         workflow = yaml.safe_load(file.read_text())
@@ -54,49 +50,7 @@ def test_changelog_requires_successful_compare_of_requested_refs() -> None:
     assert step["with"]["toTag"] == "${{ inputs.release-branch }}"
 
 
-def test_community_label_caller_passes_only_the_roster_credential() -> None:
-    """Keep the audit credential separate from the repository token used for labels."""
-    workflow = yaml.safe_load((WORKFLOWS / "community-bot.yml").read_text())
-    job = workflow["jobs"]["community-bot"]
-    assert workflow["permissions"] == {}
-    assert job["permissions"] == {"issues": "write", "pull-requests": "write"}
-    assert job["secrets"] == {"NVIDIA_MANAGEMENT_ORG_PAT": "${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}"}
-    assert re.fullmatch(
-        r"NVIDIA-NeMo/FW-CI-templates/\.github/workflows/_community_label\.yml@[0-9a-f]{40}", job["uses"]
-    )
-
-
-@pytest.mark.parametrize("current_head", [True, False])
-def test_guardwords_uses_only_the_current_mirror(tmp_path: Path, current_head: bool) -> None:
-    """Only submit the reviewed PR's public metadata to the catalog-scanning job."""
-    workflow = yaml.safe_load((WORKFLOWS / "guardwords-check.yml").read_text())
-    step = workflow["jobs"]["pr-info"]["steps"][0]
-    base, pushed, other = "a" * 40, "b" * 40, "c" * 40
-    gh = tmp_path / "gh"
-    gh.write_text(f"#!/bin/sh\nprintf '%s\\t%s\\n' {base} {pushed if current_head else other}\n")
-    gh.chmod(0o755)
-    output = tmp_path / "output"
-    env = {
-        **os.environ,
-        "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
-        "GITHUB_OUTPUT": str(output),
-        "GITHUB_REF_NAME": "pull-request/17",
-        "GITHUB_REPOSITORY": "example/model",
-        "GITHUB_SHA": pushed,
-    }
-    result = subprocess.run(["bash", "-eu", "-o", "pipefail", "-c", step["run"]], env=env, check=False)
-    if current_head:
-        assert result.returncode == 0
-        assert output.read_text().splitlines() == ["number=17", f"base={base}"]
-    else:
-        assert result.returncode != 0
-        assert not output.exists()
-    assert workflow["jobs"]["guardwords-check"]["secrets"] == {
-        "GUARDWORDS_DEPLOY_KEY": "${{ secrets.GUARDWORDS_DEPLOY_KEY }}"
-    }
-
-
-@pytest.mark.parametrize("file", ["cicd-approve-test-queue.yml", "dependabot.yml"])
+@pytest.mark.parametrize("file", ["dependabot.yml"])
 @pytest.mark.parametrize("team", ["", "S123"])
 def test_failure_alert_routes_to_ci_channel(file: str, team: str, tmp_path: Path) -> None:
     """Report the failing workflow and run, mentioning the team only when configured."""

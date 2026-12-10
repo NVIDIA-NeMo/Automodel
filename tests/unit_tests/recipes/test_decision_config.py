@@ -16,8 +16,10 @@
 
 import importlib
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+import torch
 import yaml
 
 from nemo_automodel.recipes.base_recipe import BaseRecipe
@@ -31,6 +33,7 @@ from nemo_automodel.recipes.base_recipe import BaseRecipe
         "clef_soc_triage_heads.yaml",
         "nemotron_decision_soc_triage_lora.yaml",
         "nemotron_decision_support_routing_lora.yaml",
+        "gs1_distribution_sft.yaml",
     ],
 )
 def test_example_recipe_targets_resolve(filename):
@@ -396,15 +399,105 @@ def test_nemotron_decision_examples_keep_the_reference_training_contract():
         assert not any("head" in module or "embed" in module for module in config["peft"]["target_modules"])
 
 
+def test_gs1_example_trains_the_former_gs1_objective_on_the_shared_recipe():
+    from nemo_automodel.components.config.loader import ConfigNode
+    from nemo_automodel.components.loss.decision import DecisionLossConfig
+    from nemo_automodel.components.models.gs1.reader import GS1ReaderConfig
+
+    config = yaml.safe_load(
+        (Path(__file__).resolve().parents[3] / "examples/decision/gs1_distribution_sft.yaml").read_text()
+    )
+    assert config["recipe"] == "nemo_automodel.recipes.decision.train_nemotron_decision.TrainNemotronDecisionRecipe"
+    assert isinstance(ConfigNode(config["reader"]).instantiate(), GS1ReaderConfig)
+    assert config["peft"] is None and config["train"]["canonical_fraction"] == 1.0
+    assert config["model"]["revision"] == config["model"]["code_revision"]
+    assert config["checkpoint"]["save_consolidated"] == "every"
+    assert config["lr_scheduler"]["lr_decay_style"] == "constant" and config["train"]["warmup_fraction"] == 0.0
+    # Soft labels replace the gold target: distribution NLL + brier_weight * Brier (GS1DecisionObjective's gradients).
+    loss = ConfigNode(config["loss"]).instantiate()
+    assert isinstance(loss, DecisionLossConfig) and loss.mode == "sft"
+    assert (loss.label_smoothing, loss.brier_weight, loss.ordinal_weight) == (0.0, 1.0, 0.0)
+    assert loss.soft_label_kl_weight == 0.0 and not loss.soft_label_gold_mask
+
+
+class _TinyNemotronDecision(torch.nn.Module):
+    """The parameter layout and accessors ``NemotronDecisionReaderConfig`` reads; no forward."""
+
+    def __init__(self, vocab: int, mask_token_id: int, max_position_embeddings: int) -> None:
+        super().__init__()
+        self.config = SimpleNamespace(
+            architectures=["NemotronForDecision"],
+            model_type="ministral3",
+            is_causal=False,
+            mask_token_id=mask_token_id,
+            max_position_embeddings=max_position_embeddings,
+        )
+        self.encoder = torch.nn.Module()
+        self.encoder.embed_tokens = torch.nn.Embedding(vocab, 4)
+        self.encoder.layers = torch.nn.ModuleList([torch.nn.Linear(4, 4)])
+        self.encoder.norm = torch.nn.LayerNorm(4)
+        self.head = torch.nn.Linear(4, vocab, bias=False)
+
+    def get_input_embeddings(self) -> torch.nn.Module:
+        return self.encoder.embed_tokens
+
+    def get_output_embeddings(self) -> torch.nn.Module:
+        return self.head
+
+
+def _nemotron_reader(checkpoint: Path, *, max_tokens: int, max_position_embeddings: int = 8192):
+    from nemo_automodel.components.models.nemotron_decision.reader import NemotronDecisionReaderConfig
+    from tests.unit_tests.models.nemotron_decision.char_tokenizer import MASK, char_tokenizer
+
+    tokenizer = char_tokenizer()
+    model = _TinyNemotronDecision(len(tokenizer), tokenizer.convert_tokens_to_ids(MASK), max_position_embeddings)
+    reader = NemotronDecisionReaderConfig().build(
+        model,
+        tokenizer,
+        model_path=str(checkpoint),
+        revision=None,
+        max_tokens=max_tokens,
+        peft=False,
+        device=torch.device("cpu"),
+    )
+    return reader, model, tokenizer
+
+
+def test_nemotron_reader_keeps_the_trainable_scope_read_limit_and_stage_identity(tmp_path):
+    import hashlib
+    import json
+
+    from nemo_automodel.components.models.nemotron_decision.serving_prompt import DecisionContract, readout_token_ids
+    from tests.unit_tests.models.nemotron_decision.char_tokenizer import MASK, write_contract
+
+    checkpoint = write_contract(tmp_path / "ckpt")
+    reader, model, tokenizer = _nemotron_reader(checkpoint, max_tokens=64, max_position_embeddings=64)
+    trainable = {name for name, parameter in model.named_parameters() if parameter.requires_grad}
+    assert trainable == {"encoder.layers.0.weight", "encoder.layers.0.bias", "encoder.norm.weight", "encoder.norm.bias"}
+    contract = DecisionContract.from_pretrained(checkpoint)
+    token_ids = list(readout_token_ids(tokenizer, contract))
+    torch.testing.assert_close(torch.stack([reader.head_rows[t] for t in token_ids]), model.head.weight[token_ids])
+    # The values the recipe wrote to stage.json before the reader existed, so existing stages still load.
+    assert reader.identity() == {
+        "format": "nemotron-decision-stage-v1",
+        "mask_token_id": tokenizer.convert_tokens_to_ids(MASK),
+        "readout_token_ids_sha256": hashlib.sha256(json.dumps(token_ids).encode()).hexdigest(),
+        "decision_contract_sha256": contract.sha256,
+    }
+    # The read limit is min(decision.json max_input_tokens, max_position_embeddings).
+    assert reader.max_input_tokens == 64
+    with pytest.raises(ValueError, match=r"data.max_tokens must be in \[1, 64\]"):
+        _nemotron_reader(checkpoint, max_tokens=65, max_position_embeddings=64)
+
+
 @pytest.mark.parametrize("soft_label_kl_weight,trained", [(0.0, ["gold", "soft"]), (0.5, ["gold"])])
 def test_nemotron_decision_reads_each_supervised_question_and_counts_unreadable_ones(
     tmp_path, soft_label_kl_weight, trained
 ):
     from nemo_automodel.components.datasets.decision.records import validate_record
     from nemo_automodel.components.loss.decision import DecisionLossConfig
-    from nemo_automodel.components.models.nemotron_decision.serving_prompt import DecisionContract
     from nemo_automodel.recipes.decision.train_nemotron_decision import TrainNemotronDecisionRecipe
-    from tests.unit_tests.models.nemotron_decision.char_tokenizer import MASK, char_tokenizer, write_contract
+    from tests.unit_tests.models.nemotron_decision.char_tokenizer import write_contract
 
     record = {
         "id": "r1",
@@ -422,10 +515,7 @@ def test_nemotron_decision_reads_each_supervised_question_and_counts_unreadable_
     }
     validate_record(record)
     recipe = TrainNemotronDecisionRecipe.__new__(TrainNemotronDecisionRecipe)
-    recipe.tokenizer = char_tokenizer()
-    recipe.contract = DecisionContract.from_pretrained(write_contract(tmp_path / "ckpt"))
-    recipe.mask_token_id = recipe.tokenizer.convert_tokens_to_ids(MASK)
-    recipe.max_tokens = 4096
+    recipe.reader, _, _ = _nemotron_reader(write_contract(tmp_path / "ckpt"), max_tokens=4096)
     recipe.loss_config = DecisionLossConfig(mode="sft", soft_label_kl_weight=soft_label_kl_weight)
     recipe.loss_fn = recipe.loss_config.build()
 
@@ -440,3 +530,60 @@ def test_nemotron_decision_reads_each_supervised_question_and_counts_unreadable_
         )
     decisions, skipped = recipe._encode_split([record], train=False)
     assert [d.prompt.question_id for d in decisions] == ["gold", "reward"] and skipped == 1
+
+
+def test_nemotron_decision_setup_rejects_a_mismatched_readout(tmp_path: Path) -> None:
+    """Recipe setup rejects a checkpoint whose declared readout differs from its model mask."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import torch
+    from transformers.models.ministral3.configuration_ministral3 import Ministral3Config
+
+    from nemo_automodel.components.config.loader import ConfigNode
+    from nemo_automodel.components.models.nemotron_decision.model import NemotronForDecision
+    from nemo_automodel.recipes.decision.train_nemotron_decision import TrainNemotronDecisionRecipe
+    from tests.unit_tests.models.nemotron_decision.char_tokenizer import write_contract
+
+    config = Ministral3Config(
+        vocab_size=64,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        max_position_embeddings=128,
+        mask_token_id=3,
+        architectures=["NemotronForDecision"],
+        attn_implementation="sdpa",
+    )
+    model = NemotronForDecision(config)
+    checkpoint = write_contract(tmp_path / "checkpoint", readout_token_id=4)
+    model.config.save_pretrained(checkpoint)
+    recipe = TrainNemotronDecisionRecipe(
+        ConfigNode(
+            {
+                "mode": "eval",
+                "output_dir": str(tmp_path / "run"),
+                "model": {
+                    "_target_": "nemo_automodel.NeMoAutoModelForCausalLM.from_pretrained",
+                    "pretrained_model_name_or_path": str(checkpoint),
+                },
+            }
+        )
+    )
+    topology = (None, SimpleNamespace(tp_size=1, cp_size=1), None, None, None, False, None, None, False)
+    recipe_module = "nemo_automodel.recipes.decision.train_nemotron_decision"
+    with (
+        patch(
+            f"{recipe_module}.initialize_distributed",
+            return_value=SimpleNamespace(device=torch.device("cpu"), world_size=1),
+        ),
+        patch(f"{recipe_module}.setup_logging"),
+        patch(f"{recipe_module}.create_distributed_setup_from_config"),
+        patch.object(recipe, "_distributed_setup_attributes", return_value=topology),
+        patch.object(recipe.cfg.model, "instantiate", return_value=model),
+        pytest.raises(ValueError, match="readout_token_id 4 differs from the model config's mask_token_id 3"),
+    ):
+        recipe.setup()

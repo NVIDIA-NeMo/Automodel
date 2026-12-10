@@ -139,9 +139,11 @@ ci:
   recipe_owner: HuiyingLi
   nodes: 16  #PR4637: 11
   cluster_tag: h100  #PR4637: gb200
-  time: "01:00:00"
+  # Startup and step 0 take ~13 min and later steps ~70 s each, ~70 min in all; a 1-hour limit stopped the run at step 42.
+  time: "01:30:00"
   env_vars:
     PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
   perf_testing:
     fake_balanced_gate: true
     schedule: weekly
+    warmup_steps: 7
