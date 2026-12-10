@@ -13,15 +13,18 @@
 # limitations under the License.
 
 import getpass
+import hashlib
+import json
 import logging
 import os
+import re
 import socket
 import time
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import torch
 
@@ -35,14 +38,9 @@ from torch.nn.parallel import DistributedDataParallel
 from torch.optim import Optimizer
 from torchdata.stateful_dataloader import StatefulDataLoader
 from transformers.processing_utils import ProcessorMixin
+from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
-try:
-    # >= v5
-    from transformers.tokenization_utils_base import PreTrainedTokenizerBase
-except ImportError:
-    # < v5
-    from transformers.tokenization_utils import PreTrainedTokenizerBase
-
+from nemo_automodel._transformers.mfu import AutoMFU
 from nemo_automodel.components.checkpoint.checkpointing import (
     load_torch_ckpt,
     save_config,
@@ -53,9 +51,14 @@ from nemo_automodel.components.checkpoint.utils import (
     resolve_restore_from_to_checkpoint_dir,
 )
 from nemo_automodel.components.config.loader import ConfigNode, config_to_yaml_str
+from nemo_automodel.components.distributed.config import FSDP2Config
+from nemo_automodel.components.distributed.fsdp2 import fsdp2_sharding_enabled
 from nemo_automodel.components.distributed.mesh_utils import get_flat_mesh
+from nemo_automodel.components.models.common.utils import HAVE_TE, TEFp8Config, TENvfp4Config
 from nemo_automodel.components.moe.megatron.moe_utils import MoEAuxLossAutoScaler
+from nemo_automodel.components.moe.mxfp8 import uses_native_mxfp8_experts
 from nemo_automodel.components.optim.scheduler import OptimizerParamScheduler
+from nemo_automodel.components.quantization.fp8 import uses_hardware_fp8
 from nemo_automodel.components.training.garbage_collection import GarbageCollection
 from nemo_automodel.components.training.rng import StatefulRNG
 from nemo_automodel.components.training.step_scheduler import StepScheduler
@@ -63,10 +66,41 @@ from nemo_automodel.components.utils.flops_utils import calculate_mfu
 from nemo_automodel.recipes._typed_config import RecipeConfig
 
 if TYPE_CHECKING:
-    from nemo_automodel._transformers.mfu import AutoMFU
+    from torch.distributed.device_mesh import DeviceMesh
+    from torch.distributed.fsdp import MixedPrecisionPolicy
+
+    from nemo_automodel.components.checkpoint.config import CheckpointingConfig
+    from nemo_automodel.components.distributed.config import DistributedStrategyConfig, MoEParallelizerConfig
     from nemo_automodel.components.distributed.init_utils import DistInfo
+    from nemo_automodel.components.distributed.mesh import MeshContext
+    from nemo_automodel.components.models.common.utils import BackendConfig
 
 logger = logging.getLogger(__name__)
+
+
+def _strategy_compute_dtype(
+    strategy: "DistributedStrategyConfig | None",
+    device_mesh: "DeviceMesh | None",
+    *,
+    recipe_autocast_dtype: torch.dtype | None = None,
+    moe_policy: "MixedPrecisionPolicy | None" = None,
+) -> torch.dtype | None:
+    """Return the dtype used for CUDA matmuls, or None to infer it from the model."""
+    if recipe_autocast_dtype in (torch.bfloat16, torch.float16):
+        return recipe_autocast_dtype
+    if moe_policy is not None:
+        return moe_policy.param_dtype
+    if not isinstance(strategy, FSDP2Config) or device_mesh is None:
+        return None
+    policy_dtype = strategy.mp_policy.param_dtype if strategy.mp_policy is not None else None
+    if fsdp2_sharding_enabled(device_mesh):
+        return policy_dtype
+    # Unsharded FSDP2 decorates the forward with autocast on the mesh's device.
+    # A one-rank Gloo mesh autocasts CPU ops even when the model is on CUDA.
+    autocast_dtype = strategy.autocast_dtype or policy_dtype
+    if device_mesh.device_type == "cuda" and autocast_dtype in (torch.bfloat16, torch.float16):
+        return autocast_dtype
+    return None
 
 
 def has_load_restore_state(object):
@@ -173,7 +207,7 @@ class BaseRecipe:
     """
 
     dist_env: "DistInfo"
-    mfu_calculator: "AutoMFU | None" = None
+    mfu_calculator: AutoMFU = AutoMFU()
     timestamp: float
 
     @staticmethod
@@ -234,6 +268,62 @@ class BaseRecipe:
             return
         for key in keys:
             tracked.discard(key)
+
+    def _setup_mfu(
+        self,
+        model: torch.nn.Module,
+        *,
+        compute_dtype: torch.dtype | Literal["auto"] = "auto",
+        recipe_autocast_dtype: torch.dtype | None = None,
+    ) -> AutoMFU:
+        """Return the MFU calculator for the recipe's precision policy and model.
+
+        An explicit compute dtype bypasses automatic precision selection.
+        """
+
+        def infer_compute_dtype(
+            *,
+            compute_dtype: torch.dtype | Literal["auto"],
+            fp8_config: ConfigNode | None,
+            backend: "BackendConfig | None",
+            moe_config: "MoEParallelizerConfig | None",
+            mesh_context: "MeshContext",
+            strategy: "DistributedStrategyConfig | None",
+        ) -> torch.dtype | None:
+            if isinstance(compute_dtype, torch.dtype):
+                return compute_dtype
+            if compute_dtype != "auto":
+                raise TypeError('compute_dtype must be "auto" or a torch.dtype')
+
+            te_quantization = backend.te_quantization if backend is not None else None
+            if HAVE_TE and isinstance(te_quantization, TENvfp4Config):
+                return torch.float4_e2m1fn_x2
+            if (
+                (HAVE_TE and isinstance(te_quantization, TEFp8Config))
+                # MoK runs the routed-expert GEMMs in MXFP8: E4M3 data with E8M0 block scales.
+                or (backend is not None and backend.dispatcher == "mok" and backend.mok.precision == "mxfp8")
+                or uses_native_mxfp8_experts(model)
+                or (fp8_config and fp8_config.get("enabled", False) and uses_hardware_fp8(model))
+            ):
+                return torch.float8_e4m3fn
+            return _strategy_compute_dtype(
+                strategy,
+                mesh_context.device_mesh,
+                recipe_autocast_dtype=recipe_autocast_dtype,
+                moe_policy=moe_config.mp_policy if moe_config is not None and mesh_context.ep_size > 1 else None,
+            )
+
+        return AutoMFU.from_config(
+            model,
+            compute_dtype=infer_compute_dtype(
+                compute_dtype=compute_dtype,
+                fp8_config=self.cfg.get("fp8"),
+                backend=getattr(model, "backend", None),
+                moe_config=self.moe_parallel_config,
+                mesh_context=self.mesh_context,
+                strategy=self.distributed_config,
+            ),
+        )
 
     def _autocast_context(self):
         """Return the recipe-level autocast context configured by the strategy."""
@@ -391,11 +481,12 @@ class BaseRecipe:
                     is_final_checkpoint=is_final_checkpoint,
                 )
 
-        # Sync before checkpointing for Dion
-        optimizers = optimizer if isinstance(optimizer, list) else [optimizer]
-        for opt in optimizers:
-            if hasattr(opt, "synchronize_for_checkpoint"):
-                opt.synchronize_for_checkpoint()
+        if self.checkpointer.config.save_optimizer:
+            # Sync before checkpointing for Dion
+            optimizers = optimizer if isinstance(optimizer, list) else [optimizer]
+            for opt in optimizers:
+                if hasattr(opt, "synchronize_for_checkpoint"):
+                    opt.synchronize_for_checkpoint()
         self.checkpointer.save_optimizer(
             optimizer,
             model,
@@ -475,15 +566,65 @@ class BaseRecipe:
 
         return model, optimizer, scheduler
 
+    def _resolve_checkpoint_dir(self, checkpoint_config: "CheckpointingConfig") -> str | Path | None:
+        """Move this run to a directory of its own when ``checkpoint_dir`` holds another model's checkpoints.
+
+        Without ``restore_from``, a run resumes from the latest checkpoint in ``checkpoint_dir``. A
+        checkpoint saved for a different model configuration can be neither resumed nor saved next
+        to: the checkpoint lifecycle never overwrites a published checkpoint, so the run would fail
+        at the first step that the other run already saved. The run starts fresh in
+        ``<checkpoint_dir>/<model>-<signature hash>`` instead (see ``_own_checkpoint_subdir``), and
+        a relaunch picks the same subdirectory and resumes from it.
+
+        ``load_checkpoint`` calls this before it auto-detects a checkpoint. The checkpointer reads
+        ``checkpoint_dir`` at each save, so its checkpoints follow. Files that setup created earlier,
+        such as ``training.jsonl`` and ``validation.jsonl``, stay in ``checkpoint_dir``.
+
+        Args:
+            checkpoint_config: The checkpointer's config. Its ``checkpoint_dir`` is updated in place.
+
+        Returns:
+            The latest checkpoint in the selected directory, if any.
+        """
+        checkpoint_dir = os.fspath(checkpoint_config.checkpoint_dir)
+        own_dir = os.path.join(checkpoint_dir, _own_checkpoint_subdir(self.cfg))
+        own_latest = find_latest_checkpoint(own_dir)
+        if own_latest is not None:
+            message = f"Saving checkpoints to {own_dir}, which holds this run's checkpoints from an earlier launch."
+        else:
+            latest = find_latest_checkpoint(checkpoint_dir)
+            if latest is None:
+                return None
+            ok, reason = _is_checkpoint_model_config_compatible(self.cfg, latest)
+            if ok:
+                return latest
+            # A redirected run publishes its LATEST at the configured root too.
+            # The original run can still resume from a checkpoint directly in that root.
+            if Path(os.path.abspath(latest)).parent != Path(os.path.abspath(checkpoint_dir)):
+                direct = find_latest_checkpoint(checkpoint_dir, direct_only=True)
+                if direct is not None and _is_checkpoint_model_config_compatible(self.cfg, direct)[0]:
+                    return direct
+            message = (
+                f"{checkpoint_dir} holds {latest}, saved for a different model configuration ({reason}). "
+                f"This run saves its checkpoints to {own_dir} instead; set checkpoint.checkpoint_dir to "
+                "choose another directory."
+            )
+        if _is_rank_0():
+            logging.warning(message)
+        checkpoint_config.checkpoint_dir = own_dir
+        return own_latest
+
     def load_checkpoint(self, restore_from: str | None = None):
         """
         Loads checkpoint with automatic compatibility checking.
 
         This method will:
         - If restore_from is set to a path or "LATEST": resolve and load that checkpoint
-        - If restore_from is None: auto-detect the latest checkpoint in checkpoint_dir
+        - If restore_from is None: auto-detect the latest checkpoint in checkpoint_dir, after moving the
+          run to a subdirectory of its own if checkpoint_dir holds another model's checkpoints (see
+          ``_resolve_checkpoint_dir``)
         - Before loading, check if the checkpoint is compatible with the current model config
-        - If incompatible: print a warning and proceed with the restore anyway
+        - If an explicitly requested checkpoint is incompatible: warn and proceed with the restore anyway
 
         Args:
             restore_from: Path to checkpoint directory to restore from. Options:
@@ -512,7 +653,7 @@ class BaseRecipe:
             self.checkpointer.lifecycle.validate_checkpoint_dir_exists(ckpt_dir, restore_from)
         else:
             # Auto-detect latest checkpoint
-            ckpt_dir = find_latest_checkpoint(self.checkpointer.config.checkpoint_dir)
+            ckpt_dir = self._resolve_checkpoint_dir(self.checkpointer.config)
             if ckpt_dir is None:
                 return
             ckpt_dir = str(ckpt_dir)
@@ -520,7 +661,8 @@ class BaseRecipe:
         # Check if the checkpoint is compatible with the current model configuration.
         #  - Auto-detected checkpoints (restore_from=None) are SKIPPED when
         #    incompatible, because they likely belong to a different training run
-        #    that happened to share the same checkpoint_dir.
+        #    that happened to share the same checkpoint_dir. _resolve_checkpoint_dir
+        #    above has already moved the run off such a directory.
         #  - Explicitly requested checkpoints still proceed (user's intent).
         cfg = getattr(self, "cfg", None)
         if cfg is not None:
@@ -860,17 +1002,17 @@ class BaseRecipe:
     ) -> tuple[float, float | None]:
         """Advance the step timer and return the step's tokens/s and MFU.
 
-        MFU is ``None`` without an MFU calculator, without batches, or when any batch
-        lacks ``input_ids`` or has no FLOPs formula.
+        MFU is ``None`` when the model has no FLOPs formula, there are no batches,
+        or a batch lacks ``input_ids``.
         """
         t = time.perf_counter()
         time_delta = t - self.timestamp
         self.timestamp = t
         tps = num_tokens_in_batch / time_delta
 
-        mfu_calculator = self.mfu_calculator
-        if not batches or mfu_calculator is None:
+        if not batches:
             return tps, None
+        mfu_calculator = self.mfu_calculator
         step_flops = 0.0
         for batch in batches:
             input_ids = batch.get("input_ids")
@@ -973,6 +1115,36 @@ def _extract_model_signature(cfg: dict) -> dict:
     peft_cfg = cfg.get("peft", None)
     sig["_has_peft"] = peft_cfg is not None and isinstance(peft_cfg, dict)
 
+    recipe_args = cfg.get("recipe_args")
+    if isinstance(recipe_args, dict) and "target_model_name_or_path" in recipe_args:
+        sig["target_model_name_or_path"] = recipe_args["target_model_name_or_path"]
+        sig["draft_recipe"] = cfg.get("recipe")
+        draft_keys = (
+            "aux_layer_ids",
+            "block_size",
+            "conv_group_size",
+            "conv_kernel_size",
+            "draft_sliding_window",
+            "draft_vocab_size",
+            "eagle4",
+            "emb_dim",
+            "fc_norm",
+            "markov_head_type",
+            "markov_rank",
+            "mtp_steps",
+            "num_depths",
+            "num_draft_layers",
+            "num_query_tokens",
+            "parallel_drafting",
+            "selected_token_ids_path",
+            "selector_rank",
+            "target_layer_ids",
+            "target_num_hidden_layers",
+        )
+        sig["draft_settings"] = {
+            k: v for k, v in recipe_args.items() if v is not None and (k.startswith("draft_num_") or k in draft_keys)
+        }
+
     return sig
 
 
@@ -983,17 +1155,20 @@ def _normalize_signature_value(v):
     """
     if v is None:
         return None
-    if isinstance(v, bool):
-        return v
+    if isinstance(v, bool) or (isinstance(v, float) and v.is_integer()):
+        return int(v)
     if isinstance(v, (int, float)):
         return v
     if isinstance(v, str):
         # YAML may round-trip numbers as strings; normalize so 32 and "32" match
         try:
-            f = float(v)
-            return int(f) if f == int(f) else f
-        except (ValueError, TypeError):
-            return v
+            return int(v)
+        except ValueError:
+            try:
+                f = float(v)
+            except ValueError:
+                return v
+            return int(f) if f.is_integer() else f
     if isinstance(v, dict):
         return {k: _normalize_signature_value(x) for k, x in v.items()}
     if isinstance(v, list):
@@ -1004,19 +1179,63 @@ def _normalize_signature_value(v):
     return v
 
 
-def _signatures_match(cur_sig: dict, ckpt_sig: dict) -> bool:
-    """Compare two model signatures with normalization so YAML round-trip does not cause false mismatches."""
-    if set(cur_sig.keys()) != set(ckpt_sig.keys()):
-        return False
-    for k in cur_sig:
-        cur_v = _normalize_signature_value(cur_sig[k])
-        ckpt_v = _normalize_signature_value(ckpt_sig[k])
-        if cur_v != ckpt_v:
-            return False
-    return True
+def _normalize_model_signature(signature: dict) -> dict:
+    """Use the same canonical values for compatibility and directory naming."""
+    text_keys = {"pretrained_model_name_or_path", "target_model_name_or_path", "draft_recipe"}
+    return {
+        key: value if key in text_keys or key == "_has_peft" else _normalize_signature_value(value)
+        for key, value in signature.items()
+    }
 
 
-def _is_checkpoint_model_config_compatible(current_cfg, ckpt_dir: str) -> tuple[bool, str]:
+def _current_config_dict(current_cfg: ConfigNode | RecipeConfig) -> dict:
+    """Return the run config in the form ``save_checkpoint`` writes to ``config.yaml``.
+
+    Prefers the effective YAML-ready representation, which carries runtime overrides and the
+    same value types as the saved file, so signatures computed from both sides compare equal.
+
+    Args:
+        current_cfg: The run config.
+
+    Returns:
+        The config as a plain dict, or an empty dict when it cannot be converted.
+    """
+    try:
+        if hasattr(current_cfg, "to_yaml_dict"):
+            return current_cfg.to_yaml_dict(use_orig_values=True)
+        if hasattr(current_cfg, "raw_config"):
+            return current_cfg.raw_config
+        if hasattr(current_cfg, "to_dict"):
+            return current_cfg.to_dict()
+        return dict(current_cfg)
+    except (AttributeError, TypeError, ValueError):
+        return {}
+
+
+def _own_checkpoint_subdir(current_cfg: ConfigNode | RecipeConfig) -> str:
+    """Name the subdirectory of ``checkpoint_dir`` that a run moves to when the directory holds another model's checkpoints.
+
+    The name is the model's base name followed by a hash of the run's model signature (see
+    ``_extract_model_signature``). Every launch of the same run gets the same name, and runs
+    whose checkpoints are incompatible get different names.
+
+    Args:
+        current_cfg: The run config.
+
+    Returns:
+        A directory name such as ``Qwen3-8B-1a2b3c4d``.
+    """
+    signature = _extract_model_signature(_current_config_dict(current_cfg))
+    normalized = _normalize_model_signature(signature)
+    digest = hashlib.sha256(json.dumps(normalized, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:8]
+    model_path = signature.get("target_model_name_or_path") or signature.get("pretrained_model_name_or_path")
+    model_name = os.path.basename(str(model_path or "").rstrip("/"))
+    return f"{re.sub(r'[^A-Za-z0-9._-]+', '_', model_name) or 'model'}-{digest}"
+
+
+def _is_checkpoint_model_config_compatible(
+    current_cfg: ConfigNode | RecipeConfig, ckpt_dir: str | Path
+) -> tuple[bool, str]:
     """
     Compare the checkpoint's saved ``config.yaml`` model signature to the
     current run's model signature.
@@ -1036,25 +1255,11 @@ def _is_checkpoint_model_config_compatible(current_cfg, ckpt_dir: str) -> tuple[
     except (OSError, yaml.YAMLError) as e:
         return True, f"failed to read checkpoint config.yaml (cannot validate): {e}"
 
-    # Prefer the effective YAML-ready representation used by save_checkpoint
-    # to avoid stale pre-override values and type-coercion mismatches.
-    try:
-        if hasattr(current_cfg, "to_yaml_dict"):
-            cur_cfg = current_cfg.to_yaml_dict(use_orig_values=True)
-        elif hasattr(current_cfg, "raw_config"):
-            cur_cfg = current_cfg.raw_config
-        elif hasattr(current_cfg, "to_dict"):
-            cur_cfg = current_cfg.to_dict()
-        else:
-            cur_cfg = dict(current_cfg)
-    except (AttributeError, TypeError, ValueError):
-        cur_cfg = {}
-
     ckpt_sig = _extract_model_signature(ckpt_cfg)
-    cur_sig = _extract_model_signature(cur_cfg)
+    cur_sig = _extract_model_signature(_current_config_dict(current_cfg))
     if not ckpt_sig or not cur_sig:
         return True, "could not extract model signature (cannot validate)"
 
-    if not _signatures_match(cur_sig, ckpt_sig):
+    if _normalize_model_signature(cur_sig) != _normalize_model_signature(ckpt_sig):
         return False, f"model signature mismatch (checkpoint={ckpt_sig}, current={cur_sig})"
     return True, "model signature matches"

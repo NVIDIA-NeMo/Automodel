@@ -109,7 +109,7 @@ def _patch_setup_until_checkpointer(monkeypatch, mesh_context):
 
 def test_setup_keeps_moe_mesh_and_passes_it_to_the_checkpointer(monkeypatch):
     moe_mesh = SimpleNamespace(mesh_dim_names=("ep_shard", "ep"))
-    mesh_context = SimpleNamespace(device_mesh=None, moe_mesh=moe_mesh)
+    mesh_context = diffusion_train.MeshContext(moe_mesh=moe_mesh)
     build_pipeline, checkpointer_build = _patch_setup_until_checkpointer(monkeypatch, mesh_context)
 
     recipe = TrainDiffusionRecipe(
@@ -133,7 +133,7 @@ def test_setup_keeps_moe_mesh_and_passes_it_to_the_checkpointer(monkeypatch):
 
 
 def test_setup_without_custom_options_or_moe_mesh(monkeypatch):
-    mesh_context = SimpleNamespace(device_mesh=None, moe_mesh=None)
+    mesh_context = diffusion_train.MeshContext()
     build_pipeline, checkpointer_build = _patch_setup_until_checkpointer(monkeypatch, mesh_context)
 
     recipe = TrainDiffusionRecipe(_moe_recipe_cfg())
@@ -199,7 +199,6 @@ def _loop_recipe(monkeypatch, *, model, moe_mesh, microbatches_per_step=(2,)):
     monkeypatch.setattr(diffusion_train, "scale_grads_and_clip_grad_norm", MagicMock(return_value=torch.tensor(0.5)))
     monkeypatch.setattr(diffusion_train, "get_expert_tp_replication_factor", MagicMock(return_value=1))
     monkeypatch.setattr(diffusion_train.torch.cuda, "is_available", lambda: False)
-    monkeypatch.setattr(diffusion_train.wandb, "run", None, raising=False)
 
     recipe = object.__new__(TrainDiffusionRecipe)
     batch_groups = [[_microbatch() for _ in range(n)] for n in microbatches_per_step]

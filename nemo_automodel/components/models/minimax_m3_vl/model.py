@@ -37,9 +37,10 @@ from nemo_automodel.components.distributed.pipelining.media import next_vlm_medi
 from nemo_automodel.components.models.common import (
     BackendConfig,
     get_rope_config,
-    initialize_linear_module,
 )
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
+from nemo_automodel.components.models.common.lm_head import LMHead
+from nemo_automodel.components.models.common.packing import PackedMaskType
 from nemo_automodel.components.models.common.tie_word_embeddings import (
     TieSupport,
     reject_unsupported_tie_word_embeddings,
@@ -333,14 +334,15 @@ class MiniMaxM3SparseForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMix
         config: Any,
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
-        **kwargs,
+        *,
+        logits_dtype: torch.dtype | None = None,
     ):
         super().__init__()
         self.config = config
         reject_unsupported_tie_word_embeddings(type(self), config)
         self.backend = copy(backend) if backend is not None else BackendConfig()
         self.model = MiniMaxM3TextModel(config, backend=self.backend, moe_config=moe_config)
-        self.lm_head = initialize_linear_module(self.backend.linear, config.hidden_size, config.vocab_size, bias=False)
+        self.lm_head = LMHead(config.hidden_size, config.vocab_size, dtype=torch.bfloat16, logits_dtype=logits_dtype)
         if self.backend.enable_hf_state_dict_adapter:
             self.state_dict_adapter = MiniMaxM3StateDictAdapter(
                 self.config,
@@ -496,7 +498,8 @@ class MiniMaxM3SparseForConditionalGeneration(HFCheckpointingMixin, nn.Module, M
         config: Any,
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
-        **kwargs,
+        *,
+        logits_dtype: torch.dtype | None = None,
     ):
         super().__init__()
         self.config = config
@@ -504,8 +507,8 @@ class MiniMaxM3SparseForConditionalGeneration(HFCheckpointingMixin, nn.Module, M
         text_config = config.text_config
         self.backend = copy(backend) if backend is not None else BackendConfig()
         self.model = MiniMaxM3TextModel(text_config, backend=self.backend, moe_config=moe_config)
-        self.lm_head = initialize_linear_module(
-            self.backend.linear, text_config.hidden_size, text_config.vocab_size, bias=False
+        self.lm_head = LMHead(
+            text_config.hidden_size, text_config.vocab_size, dtype=torch.bfloat16, logits_dtype=logits_dtype
         )
         self.vision_tower = MiniMaxM3VisionModel(
             config.vision_config,
@@ -525,6 +528,13 @@ class MiniMaxM3SparseForConditionalGeneration(HFCheckpointingMixin, nn.Module, M
                 self.backend,
                 dtype=get_dtype(getattr(text_config, "torch_dtype", "bfloat16"), torch.bfloat16),
             )
+
+    @property
+    def packed_mask_type(self) -> PackedMaskType:
+        """Keep document IDs compact until each CP rank has its local queries."""
+        if self.backend.attn == "sdpa" and self.cp_mesh is not None and self.cp_mesh.size() > 1:
+            return "document_ids"
+        return "block_causal"
 
     @property
     def consumes_packed_seq_ids(self) -> bool:
@@ -673,7 +683,7 @@ class MiniMaxM3SparseForConditionalGeneration(HFCheckpointingMixin, nn.Module, M
             # Logits follow lm_head's own param dtype, which may diverge from the
             # model dtype if lm_head is ever kept in fp32 (_keep_in_fp32_modules);
             # deriving it here keeps the schedule's output buffer correctly sized.
-            head_dtype = getattr(getattr(self.lm_head, "weight", None), "dtype", dtype)
+            head_dtype = self.lm_head.logits_dtype or self.lm_head.weight.dtype
             outputs_meta = (torch.empty(microbatch_size, local_seq_len, vocab_size, device="meta", dtype=head_dtype),)
         else:
             outputs_meta = (meta(microbatch_size, local_seq_len, hidden_size),)
@@ -697,11 +707,9 @@ class MiniMaxM3SparseForConditionalGeneration(HFCheckpointingMixin, nn.Module, M
         # this embed+splice runs in-forward under an active CP ring context it must
         # suspend the ring dispatcher, or torch's load-balanced ring SDPA rejects
         # the non-causal attention. No-op when CP is inactive.
-        from nemo_automodel.components.distributed.context_parallel.utils import (
-            cp_dispatcher_suspended,  # noqa: PLC0415
-        )
+        from nemo_automodel.components.models.minimax_m3_vl.cp_sparse_attn import local_sdpa_context
 
-        with cp_dispatcher_suspended(self.cp_mesh):
+        with local_sdpa_context(self.cp_mesh):
             features = self.vision_tower(pixel_values, self._to_grid_list(grid_thw))
         mask = input_ids == token_index
         expected = int(mask.sum().item())
@@ -872,6 +880,20 @@ class MiniMaxM3SparseForConditionalGeneration(HFCheckpointingMixin, nn.Module, M
             # by shard_batch_aux_only). Differentiable: gradients reach embeddings/vision.
             if cp_size > 1:
                 inputs_embeds, _, _ = shard_sequence_for_cp_round_robin(self.cp_mesh, inputs_embeds, seq_dim=1)
+
+        packed_ids = kwargs.get("_packed_seq_ids")
+        if cp_size > 1 and self.backend.attn == "sdpa" and packed_ids is not None:
+            # Every PP stage receives the full document map and local hidden states.
+            # Match the embedding sharder's trailing padding, including for ragged packs.
+            packed_ids = packed_ids.to(inputs_embeds.device)
+            local_ids, _, padded_length = shard_sequence_for_cp_round_robin(self.cp_mesh, packed_ids, seq_dim=1)
+            if padded_length != packed_ids.size(1):
+                packed_ids = torch.nn.functional.pad(packed_ids, (0, padded_length - packed_ids.size(1)))
+            kwargs["cp_document_ids"] = packed_ids
+            kwargs["packed_cp_mesh"] = self.cp_mesh
+            local_padding = local_ids == 0
+            padding = kwargs.get("padding_mask")
+            kwargs["padding_mask"] = local_padding if padding is None else padding | local_padding
 
         hidden = self.model(
             None,

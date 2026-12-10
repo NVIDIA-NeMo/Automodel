@@ -19,10 +19,10 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
-from transformers import LlamaConfig, PretrainedConfig
+from transformers import LlamaConfig, MiniMaxM2Config, PretrainedConfig
 
 from nemo_automodel.components.training.timers import Timers
-from nemo_automodel.components.utils.flops_utils import llama2_flops
+from nemo_automodel.components.utils.flops_utils import llama2_flops, minimax_m2_flops
 from nemo_automodel.recipes.llm.benchmark import BenchmarkingRecipeForNextTokenPrediction, _infer_vocab_size, main
 
 
@@ -88,7 +88,6 @@ def mock_config(monkeypatch):
     config = ConfigNamespace(
         benchmark=SimpleNamespace(
             warmup_steps=10,
-            peak_tflops=989,
             nsys_start=-1,
             nsys_end=-1,
             nsys_ranks=[],
@@ -146,7 +145,7 @@ def mock_recipe(mock_config, monkeypatch):
         # Set benchmark-specific attributes
         recipe._bench_steps = 30
         recipe._bench_warmup_steps = 10
-        recipe._bench_peak_tflops = 989
+        recipe.mfu_calculator = SimpleNamespace(reference_mfu=989)
         recipe._bench_nsys_start = -1
         recipe._bench_nsys_end = -1
         recipe._bench_nsys_ranks = []
@@ -192,14 +191,20 @@ class TestBenchmarkingRecipeInitialization:
         ):
             assert instruction in notices[0]
 
-    def test_init_extracts_benchmark_params(self, mock_config):
+    @pytest.mark.parametrize("peak_tflops", [None, 989])
+    def test_init_extracts_benchmark_params(self, mock_config, peak_tflops):
         """Test that __init__ correctly extracts benchmarking parameters from benchmark section."""
+        if peak_tflops is not None:
+            mock_config.benchmark.peak_tflops = peak_tflops
         with patch("nemo_automodel.recipes.llm.benchmark.TrainFinetuneRecipeForNextTokenPrediction.__init__"):
-            recipe = BenchmarkingRecipeForNextTokenPrediction(mock_config)
+            if peak_tflops is None:
+                recipe = BenchmarkingRecipeForNextTokenPrediction(mock_config)
+            else:
+                with pytest.warns(FutureWarning, match=r"benchmark\.peak_tflops is deprecated"):
+                    recipe = BenchmarkingRecipeForNextTokenPrediction(mock_config)
 
             assert recipe._bench_steps == 30  # from step_scheduler.max_steps
             assert recipe._bench_warmup_steps == 10  # from benchmark.warmup_steps
-            assert recipe._bench_peak_tflops == 989  # from benchmark.peak_tflops
             assert recipe._bench_nsys_start == -1  # from benchmark.nsys_start
             assert recipe._bench_nsys_end == -1  # from benchmark.nsys_end
             assert recipe._bench_nsys_ranks == []  # from benchmark.nsys_ranks
@@ -425,6 +430,63 @@ class TestBenchmarkingRecipeSetup:
                 expected = llama2_flops(text, gbs=256, seq_len=2048) / 1e12
                 assert mock_recipe.tflops == pytest.approx(expected)
 
+    def test_setup_skips_mtp_modules_the_model_does_not_build(
+        self, mock_recipe: BenchmarkingRecipeForNextTokenPrediction
+    ) -> None:
+        # Released MiniMax-M2 configs declare three MTP modules; the built model has no MTP head.
+        def make_config(use_mtp: bool) -> MiniMaxM2Config:
+            return MiniMaxM2Config(
+                hidden_size=256,
+                num_hidden_layers=4,
+                num_attention_heads=8,
+                num_key_value_heads=2,
+                head_dim=32,
+                intermediate_size=128,
+                num_local_experts=16,
+                num_experts_per_tok=4,
+                vocab_size=1024,
+                use_mtp=use_mtp,
+                num_mtp_modules=3,
+            )
+
+        mock_recipe.model_parts = [SimpleNamespace(config=make_config(use_mtp=True))]
+        mock_recipe._bench_flops_scope = "model"
+        with (
+            patch("nemo_automodel.recipes.llm.benchmark.TrainFinetuneRecipeForNextTokenPrediction.setup"),
+            patch.object(mock_recipe, "_mtp_tflops", return_value=0.0),
+        ):
+            mock_recipe.setup()
+        expected = minimax_m2_flops(make_config(use_mtp=False), gbs=256, seq_len=2048) / 1e12
+        assert mock_recipe.tflops == pytest.approx(expected)
+        assert mock_recipe.model_parts[0].config.use_mtp is True
+
+    def test_setup_keeps_mtp_modules_the_model_builds(
+        self, mock_recipe: BenchmarkingRecipeForNextTokenPrediction
+    ) -> None:
+        # Same released config, but the built model has an enabled MTP head, so the count stays.
+        config = MiniMaxM2Config(
+            hidden_size=256,
+            num_hidden_layers=4,
+            num_attention_heads=8,
+            num_key_value_heads=2,
+            head_dim=32,
+            intermediate_size=128,
+            num_local_experts=16,
+            num_experts_per_tok=4,
+            vocab_size=1024,
+            use_mtp=True,
+            num_mtp_modules=3,
+        )
+        mock_recipe.model_parts = [SimpleNamespace(config=config, mtp_config=SimpleNamespace(enabled=True))]
+        mock_recipe._bench_flops_scope = "model"
+        with (
+            patch("nemo_automodel.recipes.llm.benchmark.TrainFinetuneRecipeForNextTokenPrediction.setup"),
+            patch.object(mock_recipe, "_mtp_tflops", return_value=0.0),
+        ):
+            mock_recipe.setup()
+        expected = minimax_m2_flops(config, gbs=256, seq_len=2048) / 1e12
+        assert mock_recipe.tflops == pytest.approx(expected)
+
     @patch("nemo_automodel.recipes.llm.benchmark.get_flops_formula_for_hf_config")
     def test_setup_clears_val_dataloader(self, mock_get_flops, mock_recipe):
         """Test that setup clears the validation dataloader."""
@@ -491,9 +553,14 @@ class TestBenchmarkingRecipeRunBenchmark:
             )
         )
 
-        with patch("torch.distributed.barrier"):
+        mock_recipe.cfg.benchmark.peak_tflops = 1
+        with (
+            patch("torch.distributed.barrier"),
+            patch.object(mock_recipe, "_log_benchmark_summary") as log_summary,
+        ):
             mock_recipe.run_benchmark()
 
+            log_summary.assert_called_once_with(30, 10, 989, 0)
             for model_part in mock_recipe.model_parts:
                 model_part.train.assert_called_once()
 
@@ -749,12 +816,11 @@ class TestBenchmarkingRecipeWandBIntegration:
             assert recipe._wandb_enabled is False
 
     @patch("nemo_automodel.recipes.llm.benchmark.get_flops_formula_for_hf_config")
-    @patch("wandb.run")
-    def test_setup_logs_to_wandb_when_enabled(self, mock_wandb_run, mock_get_flops, mock_recipe):
+    def test_setup_logs_to_wandb_when_enabled(self, mock_get_flops, mock_recipe):
         """Test that setup logs timers to wandb when enabled."""
         mock_recipe._wandb_enabled = True
-        # Use __dict__ to bypass state tracking
-        mock_recipe.__dict__["wandb_run"] = mock_wandb_run
+        # The parent setup stores the W&B logger; use __dict__ to bypass state tracking
+        mock_recipe.__dict__["wandb_run"] = mock_wandb_run = MagicMock()
 
         mock_flops_formula = MagicMock(return_value=1e15)
         mock_get_flops.return_value = mock_flops_formula
@@ -846,9 +912,14 @@ class TestBenchmarkingRecipeJSONOutput:
 
             assert recipe._bench_json_output_path is None
 
-    @pytest.mark.parametrize("scope", ["model", "text"])
+    @pytest.mark.parametrize("scope, peak_tflops", [("model", 989), ("text", 989), ("model", float("inf"))])
     def test_log_benchmark_summary_creates_json_file(
-        self, mock_recipe: BenchmarkingRecipeForNextTokenPrediction, tmp_path: Path, scope: str
+        self,
+        mock_recipe: BenchmarkingRecipeForNextTokenPrediction,
+        tmp_path: Path,
+        scope: str,
+        peak_tflops: float,
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
         """Test that benchmark summary is written to JSON file."""
         json_file = tmp_path / "benchmark_summary.json"
@@ -864,8 +935,14 @@ class TestBenchmarkingRecipeJSONOutput:
             "iteration_warmup": mock_timer,
         }
 
-        with patch("torch.distributed.barrier"):
-            mock_recipe._log_benchmark_summary(steps=30, warmup_steps=10, peak_tflops=989, rank=0)
+        with (
+            patch("torch.distributed.barrier"),
+            caplog.at_level("INFO", logger="nemo_automodel.recipes.llm.benchmark"),
+        ):
+            mock_recipe._log_benchmark_summary(steps=30, warmup_steps=10, peak_tflops=peak_tflops, rank=0)
+
+        # The CI artifact collector reads the peak from this line.
+        assert ("MFU peak: 989 TFLOPs/s per device" if peak_tflops == 989 else "MFU peak: unknown") in caplog.text
 
         # Verify JSON file was created
         assert json_file.exists()
@@ -880,7 +957,7 @@ class TestBenchmarkingRecipeJSONOutput:
         assert summary_data["total_steps"] == 30
         assert summary_data["warmup_steps"] == 10
         assert summary_data["training_steps"] == 20
-        assert summary_data["peak_tflops"] == 989
+        assert summary_data["peak_tflops"] == (989 if peak_tflops == 989 else None)
         assert summary_data["world_size"] == 8
         assert summary_data["tflops_total"] == mock_recipe.tflops
         assert summary_data["tflops_per_gpu"] == mock_recipe.tflops / 8
@@ -888,7 +965,9 @@ class TestBenchmarkingRecipeJSONOutput:
         assert summary_data["local_batch_size"] == 4
         assert summary_data["seq_len"] == 2048
         assert summary_data["avg_iter_time_seconds"] == pytest.approx(10.0 / 20)
-        assert summary_data["avg_mfu_percent"] == pytest.approx(mock_recipe.tflops / (8 * (10.0 / 20) * 989) * 100)
+        assert summary_data["avg_mfu_percent"] == pytest.approx(
+            mock_recipe.tflops / (8 * (10.0 / 20) * peak_tflops) * 100
+        )
 
     def test_log_benchmark_summary_skips_json_when_none(self, mock_recipe, tmp_path):
         """Test that JSON output is skipped when path is None."""
@@ -915,12 +994,10 @@ class TestBenchmarkingRecipeSummaryData:
     """Test benchmark summary data structure and WandB logging."""
 
     @pytest.mark.parametrize("scope", ["model", "text"])
-    @patch("wandb.log")
     @patch("wandb.Table")
     def test_summary_wandb_table_structure(
         self,
         mock_table_class: MagicMock,
-        mock_wandb_log: MagicMock,
         mock_recipe: BenchmarkingRecipeForNextTokenPrediction,
         scope: str,
     ) -> None:
@@ -940,8 +1017,7 @@ class TestBenchmarkingRecipeSummaryData:
         }
 
         with patch("torch.distributed.barrier"):
-            with patch("wandb.finish"):
-                mock_recipe._log_benchmark_summary(steps=30, warmup_steps=10, peak_tflops=989, rank=0)
+            mock_recipe._log_benchmark_summary(steps=30, warmup_steps=10, peak_tflops=989, rank=0)
 
         # Verify Table was created with correct columns
         mock_table_class.assert_called_once()
@@ -968,9 +1044,8 @@ class TestBenchmarkingRecipeSummaryData:
         assert metrics["TFLOPs/GPU/s"] == pytest.approx(per_gpu_tflops_per_second)
 
     @pytest.mark.parametrize("scope", ["model", "text"])
-    @patch("wandb.log")
     def test_summary_wandb_scalar_metrics(
-        self, mock_wandb_log: MagicMock, mock_recipe: BenchmarkingRecipeForNextTokenPrediction, scope: str
+        self, mock_recipe: BenchmarkingRecipeForNextTokenPrediction, scope: str
     ) -> None:
         """Test that scalar metrics retain their FLOPs scope in W&B."""
         mock_recipe._bench_flops_scope = scope
@@ -987,20 +1062,13 @@ class TestBenchmarkingRecipeSummaryData:
 
         with patch("torch.distributed.barrier"):
             with patch("wandb.Table"):
-                with patch("wandb.finish"):
-                    mock_recipe._log_benchmark_summary(steps=30, warmup_steps=10, peak_tflops=989, rank=0)
+                mock_recipe._log_benchmark_summary(steps=30, warmup_steps=10, peak_tflops=989, rank=0)
 
-        # Verify scalar metrics were logged
-        calls = mock_wandb_log.call_args_list
-        # Find the call with scalar metrics
-        scalar_call = None
-        for call in calls:
-            if "summary/avg_iter_time_seconds" in call[0][0]:
-                scalar_call = call
-                break
-
-        assert scalar_call is not None
-        scalar_metrics = scalar_call[0][0]
+        mock_recipe.wandb_run.log.assert_called_once()
+        args, kwargs = mock_recipe.wandb_run.log.call_args
+        assert kwargs == {"step": None}
+        scalar_metrics = args[0]
+        assert "benchmark_summary" in scalar_metrics
         avg_iter_time = 100.0 / 20
         assert scalar_metrics["summary/avg_iter_time_seconds"] == pytest.approx(avg_iter_time)
         assert scalar_metrics["summary/avg_mfu_percent"] == pytest.approx(
@@ -1011,10 +1079,13 @@ class TestBenchmarkingRecipeSummaryData:
         assert scalar_metrics["summary/tflops_total"] == mock_recipe.tflops
         assert scalar_metrics["summary/tflops_per_gpu"] == mock_recipe.tflops / mock_recipe.dist_env.world_size
 
-    @patch("wandb.finish")
-    def test_wandb_finish_called(self, mock_wandb_finish, mock_recipe):
-        """Test that wandb.finish() is called at the end."""
-        mock_recipe.wandb_run = MagicMock()
+    def test_trackio_finishes_after_wandb_disconnects(self, mock_recipe):
+        from nemo_automodel.components.loggers.wandb_utils import WandbLogger
+
+        run = MagicMock()
+        run.finish.side_effect = ConnectionResetError("service disconnected")
+        mock_recipe.wandb_run = WandbLogger(run)
+        mock_recipe.trackio_logger = MagicMock()
 
         # Mock timers
         mock_timer = MagicMock()
@@ -1026,12 +1097,11 @@ class TestBenchmarkingRecipeSummaryData:
         }
 
         with patch("torch.distributed.barrier"):
-            with patch("wandb.log"):
-                with patch("wandb.Table"):
-                    mock_recipe._log_benchmark_summary(steps=30, warmup_steps=10, peak_tflops=989, rank=0)
+            with patch("wandb.Table"):
+                mock_recipe._log_benchmark_summary(steps=30, warmup_steps=10, peak_tflops=989, rank=0)
 
-        # Verify wandb.finish was called
-        mock_wandb_finish.assert_called_once()
+        run.finish.assert_called_once_with()
+        mock_recipe.trackio_logger.finish.assert_called_once_with()
 
 
 @pytest.mark.usefixtures("patch_torch_distributed_for_benchmark")

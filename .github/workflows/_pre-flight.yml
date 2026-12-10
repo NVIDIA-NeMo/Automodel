@@ -1,0 +1,112 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Pre-flight shared by the push-triggered workflows.
+#
+# Runs the FW-CI-templates pre-flight and widens its `docs_only` answer: a PR
+# that only edits recipe YAML under examples/ also needs no code CI, without
+# anyone adding the `docs-only` label. Callers keep reading `docs_only`, so
+# such a PR skips exactly what a docs-only PR skips. Only the outputs the
+# callers consume are forwarded.
+name: Pre-flight
+
+on:
+  workflow_call:
+    inputs:
+      default_runner_prefix:
+        description: "The default runner prefix to use"
+        required: false
+        default: ""
+        type: string
+      non_nvidia_runner_prefix:
+        description: "The runner prefix to use for non-NVIDIA users"
+        required: false
+        default: ""
+        type: string
+      default_test_data_path:
+        description: "The default test data path to use"
+        required: false
+        default: ""
+        type: string
+      non_nvidia_test_data_path:
+        description: "The test data path to use for non-NVIDIA users"
+        required: false
+        default: ""
+        type: string
+      sso_users_filename:
+        description: "Filename of SSO users JSON"
+        required: false
+        # A reusable workflow cannot leave an input unset, so repeat the template's default.
+        default: "users_sso.json"
+        type: string
+    outputs:
+      is_ci_workload:
+        description: "Whether it is triggered by schedule event"
+        value: ${{ jobs.template.outputs.is_ci_workload }}
+      force_run_all:
+        description: "Whether label `force-run-all` is set"
+        value: ${{ jobs.template.outputs.force_run_all }}
+      docs_only:
+        description: "Whether code CI can be skipped: only docs changed, the PR has the `docs-only` label, or the PR only edits recipe YAML under examples/"
+        value: ${{ jobs.template.outputs.docs_only == 'true' || jobs.recipe-yaml-only.outputs.main == 'true' }}
+      is_deployment_workflow:
+        description: "Whether it is triggered by deployment workflow"
+        value: ${{ jobs.template.outputs.is_deployment_workflow }}
+      is_member:
+        description: "Whether the user is a member of NVIDIA SSO"
+        value: ${{ jobs.template.outputs.is_member }}
+      runner_prefix:
+        description: "The runner prefix to use"
+        value: ${{ jobs.template.outputs.runner_prefix }}
+      test_data_path:
+        description: "The test data path to use"
+        value: ${{ jobs.template.outputs.test_data_path }}
+    secrets:
+      NVIDIA_MANAGEMENT_ORG_PAT:
+        required: false
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  template:
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_cicd_preflight.yml@f47f58bcf571d7dee8678e0fc5f6eec7800dadd4
+    with:
+      workflow_ref: f47f58bcf571d7dee8678e0fc5f6eec7800dadd4  # pragma: allowlist secret
+      default_runner_prefix: ${{ inputs.default_runner_prefix }}
+      non_nvidia_runner_prefix: ${{ inputs.non_nvidia_runner_prefix }}
+      default_test_data_path: ${{ inputs.default_test_data_path }}
+      non_nvidia_test_data_path: ${{ inputs.non_nvidia_test_data_path }}
+      sso_users_filename: ${{ inputs.sso_users_filename }}
+    secrets:
+      NVIDIA_MANAGEMENT_ORG_PAT: ${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}
+
+  recipe-yaml-only:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      main: ${{ steps.classify.outputs.recipe_yaml_only }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          # The merge base with the target branch needs both histories.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check whether the PR only edits recipe YAML
+        id: classify
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/recipe-yaml-only.sh

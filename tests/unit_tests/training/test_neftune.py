@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch.nn as nn
@@ -52,6 +54,84 @@ class TestNEFTune:
         assert not torch.allclose(out_clean, out_noisy), "NEFTune should change output compared to clean forward"
 
         neftune.deactivate(model)
+
+    @pytest.mark.parametrize(
+        ("shape", "row_length", "seq_len"),
+        [((2, 16), None, 16), ((2, 16), 7, 16), ((32,), 16, 16), ((32,), None, 32)],
+        ids=["batch_seq", "batch_seq_ignores_row_length", "thd_rows", "thd_single_row"],
+    )
+    def test_noise_magnitude_uses_row_length_and_hidden_dims(self, shape, row_length, seq_len):
+        """Noise is bounded by alpha / sqrt(row_length * hidden), including flattened THD token ids."""
+        model = SimpleModel(hidden_dim=32)
+        model.train()
+        input_ids = torch.randint(0, 100, shape)
+        clean = model.embed_tokens(input_ids)
+
+        neftune = NEFTune(noise_alpha=5.0)
+        neftune.row_length = row_length
+        neftune.activate(model)
+        torch.manual_seed(0)
+        noisy = model.embed_tokens(input_ids)
+        neftune.deactivate(model)
+
+        noise = (noisy - clean).abs()
+        bound = 5.0 / (seq_len * 32) ** 0.5
+        assert noisy.shape == clean.shape
+        assert noise.max() <= bound * (1 + 1e-5)
+        assert noise.max() > 0.9 * bound
+
+    def test_thd_noise_matches_batched_rows(self):
+        """THD-flattened rows get the same noise as the [batch, seq, hidden] layout of the same rows."""
+        model = SimpleModel(hidden_dim=32)
+        model.train()
+        input_ids = torch.randint(0, 100, (2, 16))
+        neftune = NEFTune(noise_alpha=5.0)
+        neftune.activate(model)
+
+        torch.manual_seed(0)
+        batched = model.embed_tokens(input_ids)
+        neftune.row_length = input_ids.shape[1]
+        torch.manual_seed(0)
+        flattened = model.embed_tokens(input_ids.flatten())
+        neftune.deactivate(model)
+
+        torch.testing.assert_close(flattened, batched.flatten(0, 1), rtol=0, atol=0)
+
+    def test_train_ft_step_sets_row_length_before_thd_flattening(self, monkeypatch):
+        """The fine-tune step records the row length before the sharder flattens THD batches."""
+        from nemo_automodel.recipes.llm import train_ft
+
+        class _StopAtSharder(Exception):
+            pass
+
+        neftune = NEFTune(noise_alpha=5.0)
+        seen = {}
+
+        def _sharder(*args, **kwargs):
+            seen["row_length"] = neftune.row_length
+            raise _StopAtSharder
+
+        monkeypatch.setattr(train_ft, "ContextParallelSharder", _sharder)
+        recipe = SimpleNamespace(
+            model_parts=[SimpleModel()],
+            neftune=neftune,
+            loss_fn=None,
+            dist_env=SimpleNamespace(device=torch.device("cpu")),
+            pp_enabled=False,
+            device_mesh=None,
+            tokenizer=None,
+            _get_cp_group_size=lambda: 1,
+        )
+        with pytest.raises(_StopAtSharder):
+            train_ft.TrainFinetuneRecipeForNextTokenPrediction._forward_backward_step(
+                recipe,
+                0,
+                {"input_ids": torch.zeros(4, 24, dtype=torch.long), "labels": torch.zeros(4, 24, dtype=torch.long)},
+                loss_buffer=[],
+                num_label_tokens=1,
+                num_batches=1,
+            )
+        assert seen["row_length"] == 24
 
     def test_no_noise_during_eval(self):
         model = SimpleModel()

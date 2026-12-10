@@ -14,6 +14,8 @@
 
 """Native FP32/BF16 Inkling2 text reference with explicit accumulation precision."""
 
+from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from typing import Literal, cast
 
@@ -33,10 +35,12 @@ from nemo_automodel.components.models.common import (
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import (
     HFCheckpointingMixin,
 )
+from nemo_automodel.components.models.common.lm_head import slice_logits_to_keep
 from nemo_automodel.components.models.common.tie_word_embeddings import (
     TieSupport,
     reject_unsupported_tie_word_embeddings,
 )
+from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
 from nemo_automodel.shared.utils import dtype_from_str
 
@@ -48,13 +52,20 @@ from .layers import (
     Inkling2MoE,
     MessageController,
     MessageQueries,
+    MoEOverrideValue,
     ResidualQuery,
     ResidualState,
     ShortConvolution,
+    accumulate,
+    close_block,
+    compile_cores,
+    normalize,
+    outside_dispatch_modes,
     residual_mix,
 )
 from .parallelization import FP32_MODULES, Inkling2Parallelizer
 from .state_dict_adapter import Inkling2StateDictAdapter
+from .triton_attention import attention_replay
 
 
 class Inkling2DecoderLayer(nn.Module):
@@ -67,6 +78,7 @@ class Inkling2DecoderLayer(nn.Module):
         backend: BackendConfig,
         *,
         dtype: torch.dtype,
+        moe_config: MoEConfig | None = None,
     ) -> None:
         super().__init__()
         self.is_local = layer_idx in config.local_layer_ids
@@ -97,9 +109,10 @@ class Inkling2DecoderLayer(nn.Module):
             backend.rms_norm, config.hidden_size, eps=config.rms_norm_eps, dtype=dtype
         )
         self.attn = Inkling2Attention(
-            config, layer_idx, dtype=dtype, backend=cast(Literal["eager", "flex"], backend.attn)
+            config, layer_idx, dtype=dtype, backend=cast(Literal["eager", "flex", "triton"], backend.attn)
         )
-        self.mlp = Inkling2MoE(config, backend, dtype=dtype)
+        self.mlp = Inkling2MoE(config, backend, dtype=dtype, moe_config=moe_config)
+        self.reuse_attention_on_recompute = config.reuse_attention_on_recompute and backend.attn == "triton"
         self.attn_sconv = ShortConvolution(config.hidden_size, config.sconv_kernel_size, dtype=dtype)
         self.mlp_sconv = ShortConvolution(config.hidden_size, config.sconv_kernel_size, dtype=dtype)
         self.controllers = (
@@ -118,6 +131,23 @@ class Inkling2DecoderLayer(nn.Module):
         """Expose the shared MoE CP setup hook without another parameter owner."""
         return self.attn
 
+    def nemo_checkpoint_context_fn(
+        self,
+        context_fn: Callable[[], tuple[AbstractContextManager, AbstractContextManager]] | None,
+    ) -> Callable[[], tuple[AbstractContextManager, AbstractContextManager]] | None:
+        """Extend this layer's activation-checkpoint contexts with the attention output replay.
+
+        Args:
+            context_fn: The parallelizer's ``torch.utils.checkpoint`` context factory, or ``None``.
+
+        Returns:
+            The context factory, wrapped when ``reuse_attention_on_recompute`` is set and the layer
+            runs the Triton attention; unchanged otherwise.
+        """
+        if not self.reuse_attention_on_recompute:
+            return context_fn
+        return attention_replay.checkpoint_context_fn(context_fn)
+
     def forward(
         self,
         state: ResidualState,
@@ -125,6 +155,7 @@ class Inkling2DecoderLayer(nn.Module):
         positions: torch.Tensor,
         bank: ResidualState | None = None,
         message_queries: torch.Tensor | None = None,
+        visit: int = 0,
     ) -> ResidualState:
         """Advance a depth block, with a new block beginning after boundary attention.
 
@@ -136,38 +167,47 @@ class Inkling2DecoderLayer(nn.Module):
                 None in the first pass and outside the loop core.
             message_queries: FP32 tensor of shape [4, hidden] with this layer's queries for
                 the attention Q, K, V and MoE inputs; given together with ``bank``.
+            visit: Which run of this layer in the forward the call is: the loop pass for a core
+                layer. Routing replay uses it to pick the expert selection of that run.
 
         Returns:
             New state with tensors of shape [batch, sequence, hidden]; previous state is unchanged.
         """
-        dtype = self.attn.qkvr.weight.dtype
-        streams = (
-            (state.partial,) * len(self.attn_norms) if self.attn_query is None else self.attn_query(state).unbind(0)
-        )
-        norms = tuple(self.attn_norms)
+        norms = tuple(cast(nn.RMSNorm, norm) for norm in self.attn_norms)
         messages = None
-        if bank is not None:
-            assert self.controllers is not None and message_queries is not None
-            messages = residual_mix(bank, message_queries, normalize_values=True)
-            # In later passes a local layer also gets separate Q, K and V inputs, through its one norm.
-            streams, norms = (streams * 3, norms * 3) if self.is_local else (streams, norms)
-            streams = tuple(
-                self.controllers[name](stream.float(), message)
-                for name, stream, message in zip(("attn", "k", "v"), streams, messages)
-            )
-        normed = tuple(norm(stream.float()).to(dtype) for norm, stream in zip(norms, streams))
+        if bank is None and self.attn_query is not None:
+            normed = self.attn_query(state, norms)
+        else:
+            streams = (state.partial,) * len(norms) if self.attn_query is None else self.attn_query(state)
+            if bank is not None:
+                assert self.controllers is not None and message_queries is not None
+                messages = residual_mix(bank, message_queries, normalize_values=True)
+                # In later passes a local layer also gets separate Q, K and V inputs, through its one norm.
+                streams, norms = (streams * 3, norms * 3) if self.is_local else (streams, norms)
+                streams = tuple(
+                    self.controllers[name](stream.float(), message)
+                    for name, stream, message in zip(("attn", "k", "v"), streams, messages)
+                )
+            normed = tuple(normalize(stream, norm) for norm, stream in zip(norms, streams))
         sources = AttentionSources(normed[0], normed[0], normed[0]) if len(normed) == 1 else AttentionSources(*normed)
-        attention = self.attn_sconv(self.attn(sources, valid, positions), valid, positions=positions)
+        with outside_dispatch_modes():
+            attention = self.attn_sconv(self.attn(sources, valid, positions), valid, positions=positions)
         blocks = (*state.blocks, state.partial) if self.is_boundary else state.blocks
         # Mixture arithmetic sees the FP32 sum before the residual storage cast.
-        partial = attention.float() if self.is_boundary else state.partial.float() + attention.float()
-        mlp_stream = self.mlp_query(ResidualState(blocks, partial))[0]
-        if messages is not None:
-            assert self.controllers is not None
-            mlp_stream = self.controllers["mlp"](mlp_stream, messages[3])
-        mlp_input = self.mlp_norm(mlp_stream).to(dtype)
-        mlp = self.mlp_sconv(self.mlp(mlp_input, padding_mask=~valid), valid, positions=positions)
-        return ResidualState(blocks, (partial + mlp.float()).to(dtype))
+        partial = attention.float() if self.is_boundary else accumulate(state.partial, attention)
+        mlp_norm = cast(nn.RMSNorm, self.mlp_norm)
+        if messages is None:
+            mlp_input = self.mlp_query(ResidualState(blocks, partial), (mlp_norm,))[0]
+        else:
+            mlp_stream = self.mlp_query(ResidualState(blocks, partial))[0]
+            if messages is not None:
+                assert self.controllers is not None
+                mlp_stream = self.controllers["mlp"](mlp_stream, messages[3])
+            mlp_input = normalize(mlp_stream, mlp_norm)
+        expert_output = self.mlp(mlp_input, padding_mask=~valid, visit=visit)
+        with outside_dispatch_modes():
+            mlp = self.mlp_sconv(expert_output, valid, positions=positions)
+        return ResidualState(blocks, close_block(partial, mlp))
 
     @torch.no_grad()
     def reset_parameters(self, init_std: float, buffer_device: torch.device) -> None:
@@ -204,7 +244,7 @@ class Inkling2ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
     parallelizer = Inkling2Parallelizer()
     _owns_cp_attention = True
     supports_thd = True
-    _packed_cp_attn_backends = ("eager", "flex")
+    _packed_cp_attn_backends = ("eager", "flex", "triton")
 
     @dataclass(frozen=True)
     class ModelCapabilities:
@@ -221,7 +261,10 @@ class Inkling2ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         config: Inkling2TextConfig | Inkling2Config,
         *,
         backend: BackendConfig | None = None,
+        moe_config: MoEConfig | None = None,
+        moe_overrides: Mapping[str, MoEOverrideValue] | None = None,
         revision: str | None = None,
+        logits_dtype: torch.dtype = torch.float32,
     ) -> None:
         """Build the text decoder from a text or a released image/text configuration.
 
@@ -230,9 +273,16 @@ class Inkling2ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
                 shared factory passes as is; its text configuration is used, the checkpoint
                 path carries over so the loader finds the weights, and no vision tower is built.
             backend: Kernel selection; None selects the eager Torch reference.
+            moe_config: Optional explicit MoE configuration; mutually exclusive with ``moe_overrides``.
+            moe_overrides: Optional field overrides merged into Inkling2's default ``MoEConfig``
+                (for example ``{"enable_routing_replay": True}``).
             revision: Resolved Hub revision of the checkpoint, for the sidecar read.
+            logits_dtype: Dtype of the returned logits, FP32 by default; the projection, softcap and
+                padded-vocabulary mask run in FP32 before the cast.
         """
         super().__init__()
+        if moe_config is not None and moe_overrides is not None:
+            raise ValueError("Cannot pass both moe_config and moe_overrides; use one or the other.")
         reject_unsupported_tie_word_embeddings(type(self), config)
         if isinstance(config, Inkling2Config):
             resolve_quantization_config(config, revision=revision)
@@ -253,19 +303,17 @@ class Inkling2ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
                 backend.rms_norm,
             )
             != ("torch", "torch")
-            or backend.attn not in ("eager", "flex")
+            or backend.attn not in ("eager", "flex", "triton")
             or (backend.experts, backend.dispatcher)
             not in (("torch", "torch"), ("torch_mm", "torch"), ("torch_mm", "hybridep"))
         ):
             raise ValueError(
-                "Inkling2 requires eager/flex attention, Torch linear/norm, and torch or torch_mm experts "
+                "Inkling2 requires eager, flex or triton attention, Torch linear/norm, and torch or torch_mm experts "
                 "with the torch dispatcher, or torch_mm experts with the hybridep dispatcher"
             )
-        if backend.fake_balanced_gate or backend.gate_precision not in (
-            None,
-            torch.float32,
-        ):
-            raise ValueError("Inkling2 requires the real FP32 sigmoid router")
+        # fake_balanced_gate replaces the router for throughput runs: random weights route unevenly.
+        if backend.gate_precision not in (None, torch.float32):
+            raise ValueError("Inkling2 requires the FP32 sigmoid router")
         self.cp_mesh: DeviceMesh | None = None
         self.backend = replace(backend, gate_precision=torch.float32)
         self.config = config
@@ -280,13 +328,17 @@ class Inkling2ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         self.embed_norm: nn.Module | None = initialize_rms_norm_module(
             "torch", config.hidden_size, eps=config.rms_norm_eps, dtype=dtype
         )
+        self.moe_config = (
+            moe_config
+            if moe_config is not None
+            else Inkling2MoE.default_moe_config(config, dtype=dtype, moe_overrides=moe_overrides)
+        )
         self.layers = nn.ModuleDict(
             {
-                str(i): Inkling2DecoderLayer(config, i, self.backend, dtype=dtype)
+                str(i): Inkling2DecoderLayer(config, i, self.backend, dtype=dtype, moe_config=self.moe_config)
                 for i in range(config.num_hidden_layers)
             }
         )
-        self.moe_config = cast(Inkling2DecoderLayer, self.layers["0"]).mlp.moe_config
         core_layers = len(config.loop_core_layers)
         self.message_queries: MessageQueries | None = (
             MessageQueries(config.hidden_size, core_layers) if core_layers else None
@@ -300,11 +352,11 @@ class Inkling2ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         self.norm: nn.Module | None = initialize_rms_norm_module(
             "torch", config.hidden_size, eps=config.rms_norm_eps, dtype=dtype
         )
-        self.lm_head: Inkling2LMHead | None = Inkling2LMHead(
-            config.hidden_size, config.vocab_size, bias=False, dtype=dtype
-        )
+        self.lm_head: Inkling2LMHead | None = Inkling2LMHead(config, dtype=dtype, logits_dtype=logits_dtype)
         if self.backend.enable_hf_state_dict_adapter:
             self.state_dict_adapter = Inkling2StateDictAdapter(config)
+        if self.backend.compile_norm:
+            compile_cores()
         Inkling2ForCausalLM.initialize_weights(self)
 
     def prepare_model_inputs_for_cp(self, batch: CPBatch, *, num_chunks: int = 1) -> dict[str, ContextParallelSharder]:
@@ -313,13 +365,18 @@ class Inkling2ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
 
     @classmethod
     def from_config(
-        cls, config: Inkling2TextConfig | Inkling2Config, *, backend: BackendConfig | None = None
+        cls,
+        config: Inkling2TextConfig | Inkling2Config,
+        *,
+        backend: BackendConfig | None = None,
+        moe_config: MoEConfig | None = None,
+        moe_overrides: Mapping[str, MoEOverrideValue] | None = None,
     ) -> "Inkling2ForCausalLM":
         """Construct the text model, from a text or a released image/text configuration.
 
         The constructor accepts both forms; this classmethod keeps the explicit entry point.
         """
-        return cls(config, backend=backend)
+        return cls(config, backend=backend, moe_config=moe_config, moe_overrides=moe_overrides)
 
     @torch.no_grad()
     def initialize_weights(self, buffer_device: torch.device | None = None) -> None:
@@ -444,7 +501,7 @@ class Inkling2ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
                     seq_len,
                     width,
                     device="meta",
-                    dtype=dtype if self._pp_return_hidden_states else torch.float32,
+                    dtype=dtype if self._pp_return_hidden_states else self.lm_head.logits_dtype,
                 ),
             )
         return inputs, outputs
@@ -519,8 +576,8 @@ class Inkling2ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
                 are already aligned by the caller and are never shifted here.
 
         Returns:
-            FP32 logits of shape [batch, kept_sequence, vocab], softcapped before
-            unused vocabulary rows are set to negative infinity. When output_hidden_states
+            Logits of shape [batch, kept_sequence, vocab] in the head's logits_dtype, softcapped
+            before unused vocabulary rows are set to negative infinity. When output_hidden_states
             is true, return CausalLMOutputWithPast with these logits and full final
             hidden_states of shape [batch, sequence, hidden]. No input is mutated.
             Non-final pipeline stages return the residual history/layout tuple;
@@ -580,6 +637,10 @@ class Inkling2ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         ):
             raise ValueError("position_ids exceed the configured context range")
         validate_document_positions(valid, positions)
+        if position_ids is not None and self.backend.attn == "triton" and self.cp_mesh is None:
+            # The Triton key ranges are kept per layout tensor. A caller may rewrite its position
+            # buffer in place between calls, so this forward gives the layers a tensor of its own.
+            positions = positions.clone()
         # Storage selects projection precision. An outer autocast must not silently
         # downcast FP32 routing, residual mixing, attention reductions or output logits.
         with torch.autocast(device_type=input_ids.device.type, enabled=False):
@@ -600,13 +661,10 @@ class Inkling2ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
             if isinstance(logits_to_keep, int):
                 if logits_to_keep < 0:
                     raise ValueError("logits_to_keep must be nonnegative")
-                selected = hidden if logits_to_keep == 0 else hidden[:, -logits_to_keep:]
-            else:
-                if logits_to_keep.ndim != 1 or logits_to_keep.dtype != torch.int64:
-                    raise ValueError("logits_to_keep indices must be int64 [kept_sequence]")
-                selected = hidden[:, logits_to_keep]
-            # The common head helper casts logits to the head/input dtype; this
-            # model's projection and output remain FP32 even with BF16 weights.
+            elif logits_to_keep.ndim != 1 or logits_to_keep.dtype != torch.int64:
+                raise ValueError("logits_to_keep indices must be int64 [kept_sequence]")
+            selected = slice_logits_to_keep(hidden, logits_to_keep)
+            # The head projects in FP32 even with BF16 weights and returns its logits_dtype.
             logits = self._project_logits(selected)
             if output_hidden_states:
                 # Automodel's loss contract consumes the final tensor here; HF
@@ -628,8 +686,8 @@ class Inkling2ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
 
         Returns:
             Non-final stage history/layout as documented by _pipeline_boundary_metas;
-            otherwise hidden states [batch, sequence, hidden] or FP32 logits
-            [batch, sequence, vocab]. Packed history owns fresh storage and retains autograd.
+            otherwise hidden states [batch, sequence, hidden] or logits [batch, sequence,
+            vocab] in the head's logits_dtype. Packed history owns fresh storage and retains autograd.
         """
         state = self._run_layers(state, valid, positions)
         if self.lm_head is None:
@@ -637,7 +695,7 @@ class Inkling2ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
                 (positions.long(), valid.long()), dim=-1
             )
         assert self.norm is not None and self.output_query is not None
-        hidden = self.norm(self.output_query(state)[0]).to(state.partial.dtype)
+        hidden = self.output_query(state, (cast(nn.RMSNorm, self.norm),))[0]
         return hidden if return_hidden or self._pp_return_hidden_states else self._project_logits(hidden)
 
     def _run_layers(self, state: ResidualState, valid: torch.Tensor, positions: torch.Tensor) -> ResidualState:
@@ -675,25 +733,20 @@ class Inkling2ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
                     if bank is None
                     else torch.stack((queries[first], kv_queries[first], kv_queries[second], queries[second]))
                 )
-                state = self.layers[str(index)](state, valid, positions, bank, layer_queries)
+                state = self.layers[str(index)](state, valid, positions, bank, layer_queries, pass_index)
         for index in range(core.stop, self.text_config.num_hidden_layers):
             state = self.layers[str(index)](state, valid, positions)
         return state
 
     def _project_logits(self, hidden: torch.Tensor) -> torch.Tensor:
-        """Apply the callable head, logit softcap and unused-vocabulary mask.
+        """Call the head, which applies the logit softcap and unused-vocabulary mask.
 
         Args:
             hidden: Compute-dtype tensor of shape [batch, sequence, hidden].
 
         Returns:
-            FP32 logits [batch, sequence, vocab]; unused vocabulary rows are
-            negative infinity. The input is unchanged.
+            Logits [batch, sequence, vocab] in the head's logits_dtype; unused vocabulary
+            rows are negative infinity. The input is unchanged.
         """
         assert self.lm_head is not None
-        logits = self.lm_head(hidden)
-        cap = self.text_config.final_logit_softcapping
-        logits = cap * torch.tanh(logits / cap)
-        return logits.masked_fill(
-            torch.arange(self.vocab_size, device=logits.device) >= self.text_config.unpadded_vocab_size, float("-inf")
-        )
+        return self.lm_head(hidden)

@@ -205,10 +205,13 @@ class EagleTrainerModule(nn.Module):
         hidden_loss = hidden_loss[valid_mask].mean() if valid_mask.any() else hidden_loss.new_zeros(())
 
         target_probs = torch.softmax(target_logits.float(), dim=-1).detach()
+        # The rank loss reads a masked copy of predicted_logits and argmax runs
+        # in this forward, so the backward may write the gradient over them.
         token_loss = masked_soft_cross_entropy(
             logits=predicted_logits,
             target_probs=target_probs,
             position_mask=position_mask,
+            inplace=True,
         )
         loss = self.hidden_loss_weight * hidden_loss + self.token_loss_weight * token_loss
 

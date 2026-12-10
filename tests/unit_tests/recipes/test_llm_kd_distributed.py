@@ -27,6 +27,7 @@ from torch.distributed.tensor import DTensor, Replicate
 from nemo_automodel.components.loss.kd_loss import KDLoss
 from nemo_automodel.components.loss.masked_ce import MaskedCrossEntropy
 from nemo_automodel.components.moe.megatron.moe_utils import MoEAuxLossAutoScaler
+from nemo_automodel.components.training.loop_schedule import LoopScheduled
 from nemo_automodel.recipes.llm import kd as llm_kd
 
 
@@ -245,6 +246,52 @@ def test_llm_kd_validation_uses_loss_ignore_index(monkeypatch):
     assert seen_num_label_tokens == [2]
     assert metrics.metrics["num_label_tokens"] == 2
     assert metrics.metrics["val_loss"] == pytest.approx(1.0)
+
+
+class _LoopedModel(_MixedMeshModel, LoopScheduled):
+    """A looped student whose loop schedule draws 2 loops at every step."""
+
+    def __init__(self, expert_mesh: DeviceMesh, dense_mesh: DeviceMesh) -> None:
+        """Create the parameters (see :class:`_MixedMeshModel`) and the schedule.
+
+        Args:
+            expert_mesh: Mesh of the ``expert`` parameter.
+            dense_mesh: Mesh of the ``dense`` parameter.
+        """
+        super().__init__(expert_mesh, dense_mesh)
+        self.draws = []
+        self.loop_schedule = self._draw
+
+    def _draw(self, step: int, dp_rank: int, dp_size: int) -> int:
+        """Record the draw.
+
+        Args:
+            step: Training step passed by the recipe.
+            dp_rank: Data-parallel rank passed by the recipe.
+            dp_size: Data-parallel size passed by the recipe.
+
+        Returns:
+            2 loops.
+        """
+        self.draws.append((step, dp_rank, dp_size))
+        return 2
+
+
+def test_llm_kd_step_passes_the_students_drawn_loop_count(single_rank_gloo):
+    """KD draws a looped student's loop count once per step, passes it to every student forward and logs it."""
+    expert_mesh = DeviceMesh("cpu", torch.tensor([0]), mesh_dim_names=("ep",))
+    dense_mesh = DeviceMesh("cpu", torch.tensor([0]), mesh_dim_names=("dp_shard_cp",))
+    model = _LoopedModel(expert_mesh, dense_mesh)
+    _set_grads(model, expert_grad=0.0, dense_grad=1.0)
+    recipe = _make_recipe(model, DeviceMesh("cpu", torch.tensor([0]), mesh_dim_names=("tp",)), expert_mesh)
+    recipe._get_dp_process_group = lambda include_cp=False: None
+    recipe._forward_backward_step = Mock(return_value=(torch.tensor(1.0), torch.tensor(0.75), torch.tensor(0.25)))
+
+    metrics = recipe._run_train_optim_step([{"labels": torch.tensor([[1, 2]])}] * 2, max_grad_norm=None)
+
+    assert model.draws == [(1, 0, 1)]  # once per step: the recipe's step, one rank
+    assert [call.kwargs["num_loops"] for call in recipe._forward_backward_step.call_args_list] == [2, 2]
+    assert metrics.metrics["num_loops"] == 2.0
 
 
 class _TokenLogitsModel(nn.Module):
