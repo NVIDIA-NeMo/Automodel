@@ -136,6 +136,9 @@ _CONFIGS: dict[str, Callable[[], PretrainedConfig]] = {
     "Mistral3ForConditionalGeneration": lambda: Mistral3Config(text_config=_registry_config("mistral4").to_dict()),
     "Mistral4ForCausalLM": lambda: _registry_config("mistral4"),
     "MistralLarge4ForConditionalGeneration": _mistral_large4_vlm_config,
+    "Nemotron4ForConditionalGeneration": lambda: _registry_config(
+        "nemotron4", text_config=_helper("tests.unit_tests.models.nemotron4.test_nemotron4_model:tiny_text_config")()
+    ),
     "NemotronHForCausalLM": NemotronHConfig,
     "NemotronParseForConditionalGeneration": _nemotron_parse_config,
     "Qwen3_8_FlashNextForConditionalGeneration": lambda: _helper(
