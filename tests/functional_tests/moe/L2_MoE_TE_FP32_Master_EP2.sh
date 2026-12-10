@@ -38,17 +38,18 @@ COMMON_ARGS=(
     --model.backend.experts te
     --model.backend.dispatcher hybridep
     --optimizer.foreach false
-    --step_scheduler.max_steps 4
     --distributed.ep_size 2
 )
 
+source tests/functional_tests/parallelism/parity_legs.sh
 for AC in false true; do
-    TRANSFORMERS_OFFLINE=1 python -m torch.distributed.run --nproc_per_node=2 --nnodes=1 -m coverage run \
+    start_leg "ac_$AC" env TRANSFORMERS_OFFLINE=1 python -m torch.distributed.run --standalone --nproc_per_node=2 --nnodes=1 -m coverage run \
         examples/llm_finetune/finetune.py \
         "${COMMON_ARGS[@]}" \
         --distributed.activation_checkpointing "$AC" \
         --checkpoint.checkpoint_dir "$RUN_DIR/ac_$AC"
 done
+wait_legs
 
 python tests/functional_tests/parallelism/compare_parallel_parity.py \
     "$RUN_DIR/ac_false/training.jsonl" \

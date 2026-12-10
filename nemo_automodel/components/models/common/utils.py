@@ -28,8 +28,6 @@ import torch
 from torch import nn
 from torch.distributed.tensor import Replicate, Shard
 from torch.distributed.tensor.experimental import register_sharding
-from transformers import PretrainedConfig
-from transformers.generation import GenerationConfig
 
 from nemo_automodel.components.moe.config import NcclEpConfig
 from nemo_automodel.shared.import_utils import safe_import, safe_import_from
@@ -38,6 +36,8 @@ from nemo_automodel.shared.utils import dtype_from_str
 
 if TYPE_CHECKING:
     from transformer_engine.common.recipe import Recipe
+    from transformers import PretrainedConfig
+    from transformers.generation import GenerationConfig
 
 logger = logging.getLogger(__name__)
 
@@ -99,7 +99,7 @@ def get_is_first_microbatch() -> bool | None:
 HUB_LOADING_KWARGS = ("cache_dir", "force_download", "proxies", "local_files_only", "token", "revision", "subfolder")
 
 
-def generation_config_from_model_config(config: PretrainedConfig) -> GenerationConfig:
+def generation_config_from_model_config(config: "PretrainedConfig") -> "GenerationConfig":
     """Generation config a custom causal LM starts with, seeded the way transformers does it.
 
     ``PreTrainedModel.__init__`` derives ``generation_config`` from the model config so
@@ -109,6 +109,9 @@ def generation_config_from_model_config(config: PretrainedConfig) -> GenerationC
     beats ``config.json`` on reload), the exported model never stops generating either.
     Objects that are not ``PretrainedConfig`` instances (test doubles) get the defaults.
     """
+    from transformers import PretrainedConfig
+    from transformers.generation import GenerationConfig
+
     if not isinstance(config, PretrainedConfig):
         return GenerationConfig()
     try:
@@ -119,10 +122,10 @@ def generation_config_from_model_config(config: PretrainedConfig) -> GenerationC
 
 def load_pretrained_generation_config(
     pretrained_model_name_or_path: str | os.PathLike[str],
-    config: PretrainedConfig | None = None,
+    config: "PretrainedConfig | None" = None,
     config_overrides: Collection[str] | None = None,
     **loading_kwargs: Any,
-) -> GenerationConfig | None:
+) -> "GenerationConfig | None":
     """The generation config a checkpoint carries, or ``None`` when it carries none.
 
     Mirrors what ``PreTrainedModel.from_pretrained`` does once the weights are in:
@@ -142,6 +145,8 @@ def load_pretrained_generation_config(
         **loading_kwargs: The ``HUB_LOADING_KWARGS`` the caller was loading with, so the
             generation config is read from the same place as the weights.
     """
+    from transformers.generation import GenerationConfig
+
     subfolder = loading_kwargs.pop("subfolder", None) or ""
     if subfolder and os.path.isdir(pretrained_model_name_or_path):
         # GenerationConfig.from_pretrained joins ``subfolder`` in front of an absolute
@@ -199,6 +204,9 @@ def restore_pretrained_generation_config(
     model's config, and ``loading_kwargs`` are the ``HUB_LOADING_KWARGS`` the model was
     loaded with.
     """
+    from transformers import PretrainedConfig
+    from transformers.generation import GenerationConfig
+
     if not isinstance(getattr(model, "generation_config", None), GenerationConfig):
         return
     config = getattr(model, "config", None)
