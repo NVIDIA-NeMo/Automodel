@@ -40,6 +40,7 @@ from nemo_automodel._transformers.v4_patches.kv_sharing import (
 )
 from nemo_automodel._transformers.v4_patches.rotary import fix_rotary_embeddings, should_fix_rotary_embeddings
 from nemo_automodel.components._peft.lora import apply_lora_to_linear_modules
+from nemo_automodel.components._peft.multi_lora import MultiLoRAConfig
 from nemo_automodel.components.checkpoint.checkpointing import (
     Checkpointer,
     CheckpointingConfig,
@@ -186,7 +187,17 @@ def _validate_nvfp4_checkpoint(pretrained_model_name_or_path: str, cache_dir: st
 def _apply_peft_and_lower_precision(
     model, tp_size, autopipeline, peft_config, quantization_config, fp8_config, qat_quantizer
 ):
-    if peft_config is not None:
+    if isinstance(peft_config, MultiLoRAConfig):
+        unsupported = {
+            "tensor parallelism": tp_size > 1,
+            "pipeline parallelism": autopipeline is not None,
+            "a quantization config (QLoRA)": quantization_config is not None,
+        }
+        active = [name for name, is_active in unsupported.items() if is_active]
+        if active:
+            raise NotImplementedError(f"Multi-LoRA does not support {', '.join(active)}.")
+        peft_config.build(model)
+    elif peft_config is not None:
         if tp_size > 1:
             logger.info("Disabling Triton with TP ({})".format(tp_size))
             peft_config.use_triton = False
@@ -712,6 +723,8 @@ def apply_model_infrastructure(
             # The packed experts are filled by the base load through the state-dict adapter; only a ModelOpt
             # NVFP4 (16-column block) export has the layout the adapter maps onto them.
             _validate_nvfp4_checkpoint(pretrained_model_name_or_path, cache_dir)
+    if isinstance(peft_config, MultiLoRAConfig) and mesh.cp_size > 1:
+        raise NotImplementedError("Multi-LoRA does not support context parallelism.")
     peft_ctx = init_empty_weights() if is_meta_device else nullcontext()
     with peft_ctx:
         model = _apply_peft_and_lower_precision(
