@@ -4,6 +4,7 @@
 
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -15,29 +16,39 @@ LOCKS = ("uv.lock", "docker/common/uv-pytorch.lock")
 
 
 def test_dependency_update_uses_separate_git_and_pr_credentials() -> None:
-    """The scheduled resolver has read access; the signed PR uses separate native and App credentials."""
+    """The scheduled resolver has read access; the signed PR uses the native token and an exchanged App token."""
     caller = yaml.safe_load((WORKFLOWS / "dependabot.yml").read_text())["jobs"]
     assert caller["get-release-branch-names"]["permissions"] == {"contents": "read"}
     assert caller["get-release-branch-names"]["if"] == "github.ref == 'refs/heads/main'"
-    assert set(caller["bump-tags"]["secrets"]) == {"PR_APP_PRIVATE_KEY", "SSH_KEY", "SSH_PWD"}
+    assert caller["bump-tags"]["uses"] == "./.github/workflows/_update_dependencies.yml"
+    assert caller["bump-tags"]["permissions"] == {"contents": "write", "id-token": "write"}
+    assert caller["bump-tags"]["secrets"]["OIDC_EXCHANGE_URL"] == "${{ secrets.OIDC_EXCHANGE_URL }}"
+    callee = yaml.load((WORKFLOWS / "_update_dependencies.yml").read_text(), Loader=yaml.BaseLoader)
+    assert set(caller["bump-tags"]["secrets"]) == set(callee["on"]["workflow_call"]["secrets"])
+    assert set(caller["bump-tags"]["secrets"]) == {"OIDC_EXCHANGE_URL", "SSH_KEY", "SSH_PWD"}
     jobs = yaml.safe_load((WORKFLOWS / "_update_dependencies.yml").read_text())["jobs"]
     assert jobs["update-lockfile"]["permissions"] == {"contents": "read"}
     create = jobs["create-pr"]
     assert create["environment"] == "main"
-    assert create["permissions"] == {"contents": "write"}
+    assert create["permissions"] == {"contents": "write", "id-token": "write"}
     steps = {step["name"]: step for step in create["steps"]}
     assert steps["Import GPG key"]["with"]["git_commit_gpgsign"] is True
-    app = steps["Create token to manage the bump pull request"]["with"]
-    assert app == {
-        "app-id": "${{ vars.PR_APP_ID }}",
-        "private-key": "${{ secrets.PR_APP_PRIVATE_KEY }}",
-        "permission-pull-requests": "write",
-    }
+    exchange = steps["Create token to manage the bump pull request"]
+    assert exchange["id"] == "pr-token"
+    action, _, pin = exchange["uses"].partition("@")
+    assert action == "NVIDIA-NeMo/FW-CI-templates/.github/actions/oidc-exchange"
+    assert re.fullmatch(r"[0-9a-f]{40}", pin)
+    assert exchange["with"]["url"] == "${{ secrets.OIDC_EXCHANGE_URL }}"
+    assert json.loads(exchange["with"]["permissions"]) == {"pull_requests": "write"}
     pr = steps["Create Bump PR"]["with"]
     assert pr["token"] == "${{ steps.pr-token.outputs.token }}"
     assert pr["git-token"] == "${{ github.token }}"
     assert pr["signoff"] is True
     assert tuple(pr["add-paths"].splitlines()) == LOCKS
+    revoke = create["steps"][-1]
+    assert revoke["uses"] == f"{action}/revoke@{pin}"
+    assert revoke["if"] == "always() && steps.pr-token.outputs.token != ''"
+    assert revoke["with"] == {"token": "${{ steps.pr-token.outputs.token }}"}
 
 
 @pytest.mark.parametrize(

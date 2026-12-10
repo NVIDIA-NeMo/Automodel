@@ -34,6 +34,19 @@ from torch.distributed.tensor.placement_types import Replicate, Shard
 
 from nemo_automodel.components.distributed.parallel_styles import ReplicatedWithGradAllReduce
 
+__all__ = [
+    "LLAMA_NEMOTRON_SUPER_TP_PLAN_NAME",
+    "PARALLELIZE_FUNCTIONS",
+    "RotaryEmbedParallel",
+    "SequenceParallelAllGatherActivation",
+    "VocabParallelEmbedding",
+    "get_decilm_nemotron_tp_plan",
+    "get_llama_nemotron_super_tp_plan",
+    "is_nemotron_flash_config",
+    "validate_nemotron_nas_tp_mesh",
+    "validate_optimized_tp_mesh",
+]
+
 # These are needed only for annotations and for PARALLELIZE_FUNCTIONS keys. Importing
 # any one of them at module scope drags in the whole transformers model zoo --
 # transformers.models.gemma3 alone pulls sklearn -> pandas/scipy plus torchvision and

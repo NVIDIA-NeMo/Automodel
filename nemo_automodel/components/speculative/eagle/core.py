@@ -340,10 +340,13 @@ class Eagle3TrainerModule(nn.Module):
             return -log_acceptance
 
         acceptance = _masked_mean(accept, position_mask)
+        # softmax saved its output, not logits, and later reads of logits happen
+        # in this forward, so the backward may write the gradient over them.
         soft_ce = masked_soft_cross_entropy(
             logits=logits,
             target_probs=target_probs,
             position_mask=position_mask,
+            inplace=True,
         )
         supervised_count = position_mask.sum().detach().clone()
         if self.cp_group is not None:
@@ -475,10 +478,13 @@ class Eagle3TrainerModule(nn.Module):
                 chain_valid = chain_valid & in_doc
 
             if self.lk_loss_type is None:
+                # logits are read again only in this forward (argmax below), so
+                # the backward may write the gradient over them.
                 step_loss = masked_soft_cross_entropy(
                     logits=logits,
                     target_probs=cur_target_probs,
                     position_mask=step_position_mask,
+                    inplace=True,
                 )
                 # Under CP each rank sees only its sequence shard; renormalize the step
                 # loss over the full cp sequence so the value and gradient match the

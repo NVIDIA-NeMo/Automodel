@@ -72,14 +72,27 @@ runs:
               }
             }' --jq '.data.repository.pullRequest | [.state, .headRefOid, .baseRef.target.oid, .potentialMergeCommit.oid,
               ((.potentialMergeCommit.parents.nodes // []) | map(.oid) | join(" "))] | @tsv')
-          IFS=$'\t' read -r state head base sha parents <<< "$pr"
-          if [[ "$state" != OPEN || "$head" != "$GITHUB_SHA" || ! "$sha" =~ ^[0-9a-f]{40}$ || ! "$base" =~ ^[0-9a-f]{40}$ ]]; then
+          IFS=$'\t' read -r state head live_base sha parents <<< "$pr"
+          if [[ "$state" != OPEN || "$head" != "$GITHUB_SHA" || ! "$sha" =~ ^[0-9a-f]{40}$ || ! "$live_base" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::The PR mirror is stale or the current test merge is unavailable."
             exit 1
           fi
-          if [[ "$parents" != "$base $GITHUB_SHA" ]]; then
-            echo "::error::Test merge parents do not match the current base and vetted PR head."
+          read -r base pr_parent extra_parent <<< "$parents"
+          if [[ ! "$base" =~ ^[0-9a-f]{40}$ || "$pr_parent" != "$GITHUB_SHA" || -n "$extra_parent" ]]; then
+            echo "::error::Test merge parents must be a base branch commit and the vetted PR head."
             exit 1
+          fi
+          # GitHub rebuilds the test merge on every PR push, but not reliably when the base
+          # branch moves, so its first parent can trail the live base. Accept that parent
+          # only when the live base branch contains it.
+          if [[ "$base" != "$live_base" ]]; then
+            comparison=$(gh api "repos/$GITHUB_REPOSITORY/compare/$base...$live_base" --jq '[.status, .ahead_by] | @tsv')
+            IFS=$'\t' read -r status trailing <<< "$comparison"
+            if [[ "$status" != ahead ]]; then
+              echo "::error::Test merge base $base is not in the history of the base branch at $live_base."
+              exit 1
+            fi
+            echo "::notice::Testing the merge on base $base, $trailing commit(s) behind $live_base; GitHub has not rebuilt the test merge since the base branch moved."
           fi
         fi
         printf 'sha=%s\npr_number=%s\nbase=%s\n' "$sha" "$pr_number" "$base" | tee -a "$GITHUB_OUTPUT"

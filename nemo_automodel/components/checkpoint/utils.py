@@ -370,7 +370,7 @@ def format_missing_checkpoint_dir_error(checkpoint_dir: str, restore_from: str, 
     return "\n".join(error_msg)
 
 
-def find_latest_checkpoint(checkpoint_dir: str | Path) -> str | Path | None:
+def find_latest_checkpoint(checkpoint_dir: str | Path, *, direct_only: bool = False) -> str | Path | None:
     """
     Resolve the most recent checkpoint directory.
 
@@ -385,6 +385,10 @@ def find_latest_checkpoint(checkpoint_dir: str | Path) -> str | Path | None:
     directory that is being rewritten, so an interruption there would otherwise
     resume from a partially written checkpoint.
 
+    Args:
+        checkpoint_dir: Root to search.
+        direct_only: Ignore a LATEST pointer outside the immediate children of the root.
+
     Returns:
         Path (or str) of the latest checkpoint directory, or None.
     """
@@ -393,7 +397,7 @@ def find_latest_checkpoint(checkpoint_dir: str | Path) -> str | Path | None:
         return
 
     latest = read_checkpoint_pointer(root, "LATEST")
-    if latest is not None and latest.is_dir():
+    if latest is not None and latest.is_dir() and (not direct_only or latest.parent == Path(os.path.abspath(root))):
         if not is_checkpoint_incomplete(latest):
             return os.fspath(latest)
         logger.warning(

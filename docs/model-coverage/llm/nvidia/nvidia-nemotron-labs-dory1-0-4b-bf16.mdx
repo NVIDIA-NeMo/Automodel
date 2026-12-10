@@ -1,0 +1,110 @@
+---
+title: "NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16"
+description: "Fine-tune NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16, a looped nGPT language model, with NeMo AutoModel's native implementation and a checked-in SQuAD recipe."
+slug: model-coverage/large-language-models/nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16
+---
+
+NeMo AutoModel supports [NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16), a looped decoder.
+An input block, a recurrent block that runs several times (two loops by default), and an output block are built from nGPT layers.
+Their hidden states and canonical weights stay on the unit hypersphere.
+NeMo AutoModel runs its own `DoryForCausalLM` with fused projections and Triton nGPT kernels, so the checkpoint loads without remote code.
+
+## Fine-Tune Dory1.0-4B
+
+Follow the [installation instructions](/get-started/installation), then run the recipe from the repository root:
+
+```bash
+automodel examples/llm_finetune/dory/dory1_0_4b_squad.yaml --nproc-per-node 8
+```
+
+## Choose a Workflow
+
+| Goal | Start Here |
+| --- | --- |
+| Full-parameter SFT on SQuAD | Use the [recipe configuration](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/dory/dory1_0_4b_squad.yaml). |
+| Full-parameter SFT with tensor parallelism | Use the [TP2 recipe configuration](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/dory/dory1_0_4b_squad_tp2.yaml). |
+| Packed sequences with context parallelism | Use the [packed CP2 recipe configuration](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/dory/dory1_0_4b_squad_packed_cp2.yaml). |
+
+### Configuration
+
+| Setting | Configuration |
+| --- | --- |
+| Hardware | - |
+| Strategy | FSDP2; `tp_size=1`, `cp_size=1` (TP2 and packed CP2 variants available) |
+| Nodes | - |
+| Features | fp32 parameters and Adam moments, bf16 compute |
+| Advanced | - |
+
+<Note>
+nGPT weights must stay on the unit hypersphere. `DoryForCausalLM` is a `UnitHypersphereWeights` model (`nemo_automodel.components.optim.hypersphere`): every optimizer that AutoModel builds for it projects the weights listed by `weight_specs()` back onto the hypersphere after every step, whatever the optimizer (including Transformer Engine `FusedAdam` master weights), also for FSDP2 shards and CPU-offloaded parameters. A trainer that builds its own optimizer calls `register_hypersphere_projection(optimizer, model)` once.
+The optimizer follows the nGPT recipe: Adam without weight decay, no warmup, and a cosine decay to 0.
+
+</Note>
+
+On GPUs with less memory, keep the parameters, gradients, and Adam state in host memory:
+
+```bash
+automodel examples/llm_finetune/dory/dory1_0_4b_squad.yaml --nproc-per-node 2 \
+  --distributed.offload_policy._target_ torch.distributed.fsdp.CPUOffloadPolicy \
+  --distributed.activation_checkpointing true
+```
+
+## Tensor and Context Parallelism
+
+Set `distributed.tp_size` or `distributed.cp_size` to combine tensor or context parallelism with FSDP2:
+
+```bash
+automodel examples/llm_finetune/dory/dory1_0_4b_squad_tp2.yaml --nproc-per-node 8
+automodel examples/llm_finetune/dory/dory1_0_4b_squad_packed_cp2.yaml --nproc-per-node 8
+```
+
+| Parallelism | Supported Configuration | Limitations |
+| --- | --- | --- |
+| Tensor parallelism | Splits the attention heads (with the `sqk` and output-gate scales) and the MLP intermediate dimension (with the `suv` scales). Shards the embedding and `lm_head` (with its logit scale) by vocabulary. | Needs `tp_size` to divide both head counts (16 query, 4 KV heads: `tp_size` 2 or 4). Requires `backend.linear: torch` without FP8. No `sequence_parallel`. |
+| Context parallelism | Packed (THD) sequences with `model.backend.attn: te`. Each document is split into `2 * cp_size` load-balanced chunks. Full-attention layers exchange K/V ring-wise, and sliding-window layers all-gather it. | Unpacked batches raise an error. Sliding-window layers need Transformer Engine FusedAttention or FlashAttention 3 or 4. |
+
+The nGPT renormalization after each optimizer step stays correct for every TP and FSDP2 shard layout.
+
+## Looped Training Options
+
+`DoryForCausalLM` takes training-only constructor arguments, set under `model:` in the recipe. They do not change the saved `config.json`.
+
+| Argument | Effect |
+| --- | --- |
+| `loop_schedule` | A `LoopSchedule` that draws the number of recurrent loops per step, optionally one loop on a rotating group of data-parallel ranks. The recipe draws each step's count and passes it to the forward as `num_loops`. With more than one data-parallel rank, `fsdp_root_layers` must cover the recurrent block (otherwise FSDP2 parallelization raises an error), even when every rank draws the same count. |
+| `truncation_depth` | Backpropagates through the last loops only. |
+| `checkpoint_group_size`, `checkpoint_free_layers` | Grouped activation checkpointing. Replaces `distributed.activation_checkpointing`. |
+| `fsdp_root_layers` | Blocks kept in the root FSDP unit, for example `16-55` for the recurrent block. |
+
+`loop_schedule` is built from its own `_target_`:
+
+```yaml
+model:
+  _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_pretrained
+  pretrained_model_name_or_path: nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16
+  loop_schedule:
+    _target_: nemo_automodel.components.models.dory.LoopSchedule
+    max_loops: 3
+    sampler: hash
+  fsdp_root_layers: 16-55
+```
+
+Packed sequences need `model.backend.attn: te`. Unpacked batches use SDPA.
+
+## Model Reference
+
+### Model Architecture
+
+| Property | Value |
+| --- | --- |
+| Task | Text generation |
+| Architecture | `DoryForCausalLM` |
+| Parameters | 4B |
+
+### Available Models
+
+- [`nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16`](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16)
+
+## Related Resources
+
+- [LLM Fine-Tuning Guide](/recipes-e2e-examples/sft-peft)
