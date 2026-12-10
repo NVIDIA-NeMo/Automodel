@@ -11,7 +11,7 @@ if TYPE_CHECKING:
     from nemo_automodel.components.models.nemotron4.config import Nemotron4Config, Nemotron4TextConfig
 
 
-def model_flops(config: Nemotron4TextConfig | Nemotron4Config, gbs: int = 1, seq_len: int | None = None) -> float:
+def model_flops(text: Nemotron4TextConfig, gbs: int = 1, seq_len: int | None = None) -> float:
     """Count the model FLOPs of one optimizer step of full-parameter training of the text decoder.
 
     A multiply-accumulate is two FLOPs, and every counted product runs in the forward pass, in the gradient of
@@ -40,7 +40,7 @@ def model_flops(config: Nemotron4TextConfig | Nemotron4Config, gbs: int = 1, seq
     documents, because attention pairs do not cross a document boundary.
 
     Args:
-        config: Text decoder config, or the checkpoint config that nests it.
+        text: Text decoder config.
         gbs: Number of full-length rows in the global optimizer step.
         seq_len: Tokens in each row; defaults to ``max_position_embeddings``.
 
@@ -50,7 +50,6 @@ def model_flops(config: Nemotron4TextConfig | Nemotron4Config, gbs: int = 1, seq
     Raises:
         ValueError: If ``gbs`` or ``seq_len`` is not positive.
     """
-    text = getattr(config, "text_config", config)
     length = text.max_position_embeddings if seq_len is None else seq_len
     if length <= 0 or gbs <= 0:
         raise ValueError("Nemotron 4 FLOPs need a positive seq_len and gbs")
@@ -88,3 +87,8 @@ def model_flops(config: Nemotron4TextConfig | Nemotron4Config, gbs: int = 1, seq
     )
     pairs = (attention_layers + depths) * (length * (length + 1) // 2) * text.num_attention_heads * 2 * text.head_dim
     return float(6 * gbs * (length * per_token + pairs))
+
+
+def checkpoint_flops(config: Nemotron4Config, gbs: int = 1, seq_len: int | None = None) -> float:
+    """Count the model FLOPs of one optimizer step from the checkpoint config; see ``model_flops``."""
+    return model_flops(config.text_config, gbs, seq_len)

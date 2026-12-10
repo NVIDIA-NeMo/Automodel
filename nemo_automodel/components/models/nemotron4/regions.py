@@ -54,7 +54,9 @@ class InputOnlyRegion(torch.autograd.Function):
         return chain(*inputs)
 
     @staticmethod
-    def backward(ctx: torch.autograd.function.FunctionCtx, *grad_outputs: torch.Tensor) -> tuple:
+    def backward(
+        ctx: torch.autograd.function.FunctionCtx, *grad_outputs: torch.Tensor
+    ) -> tuple[torch.Tensor | None, ...]:
         """Recompute the chain from its inputs and pull the output gradients back.
 
         Args:
@@ -99,7 +101,9 @@ def chain_pullback(chain: Chain, differentiable: tuple[bool, ...]) -> Chain:
         inputs, in their order.
     """
 
-    def pullback(cotangents: torch.Tensor | tuple[torch.Tensor, ...], *inputs: torch.Tensor) -> tuple:
+    def pullback(
+        cotangents: torch.Tensor | tuple[torch.Tensor, ...], *inputs: torch.Tensor
+    ) -> tuple[torch.Tensor, ...]:
         def of_flagged(*flagged: torch.Tensor) -> torch.Tensor | tuple[torch.Tensor, ...]:
             values = iter(flagged)
             return chain(*(next(values) if needed else x for needed, x in zip(differentiable, inputs, strict=True)))
@@ -158,7 +162,9 @@ class OutputOnlyRegion(torch.autograd.Function):
         return output
 
     @staticmethod
-    def backward(ctx: torch.autograd.function.FunctionCtx, grad_output: torch.Tensor) -> tuple:
+    def backward(
+        ctx: torch.autograd.function.FunctionCtx, grad_output: torch.Tensor
+    ) -> tuple[torch.Tensor | None, ...]:
         """Pull the output gradient back through the derivative written in terms of the output.
 
         Args:

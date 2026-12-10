@@ -11,7 +11,7 @@ import torch
 from huggingface_hub.dataclasses import strict
 from transformers import PretrainedConfig
 
-from nemo_automodel.components.models.nemotron4.flops import model_flops
+from nemo_automodel.components.models.nemotron4.flops import checkpoint_flops, model_flops
 from nemo_automodel.components.moe.config import MoEConfig
 
 LayerType = Literal["linear_attention", "mlp", "shortcut_moe_attn", "shortcut_moe_gdp"]
@@ -328,7 +328,7 @@ class Nemotron4Config(PretrainedConfig):
     """
 
     model_type = "nemotron4"
-    flops_formula = staticmethod(model_flops)
+    flops_formula = staticmethod(checkpoint_flops)
     sub_configs = {"text_config": Nemotron4TextConfig}
 
     text_config: Nemotron4TextConfigDict | Nemotron4TextConfig | None = None

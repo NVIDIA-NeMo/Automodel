@@ -52,14 +52,16 @@ class _AllToAll(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, blocks: torch.Tensor, group: dist.ProcessGroup) -> torch.Tensor:  # noqa: D102
+    def forward(
+        ctx: torch.autograd.function.FunctionCtx, blocks: torch.Tensor, group: dist.ProcessGroup
+    ) -> torch.Tensor:  # noqa: D102
         ctx.group = group
         received = torch.empty_like(blocks)
         dist.all_to_all_single(received, blocks, group=group)
         return received
 
     @staticmethod
-    def backward(ctx, grad: torch.Tensor) -> tuple[torch.Tensor, None]:  # noqa: D102
+    def backward(ctx: torch.autograd.function.FunctionCtx, grad: torch.Tensor) -> tuple[torch.Tensor, None]:  # noqa: D102
         grad = grad.contiguous()
         returned = torch.empty_like(grad)
         dist.all_to_all_single(returned, grad, group=ctx.group)
