@@ -587,3 +587,48 @@ def test_nemotron_decision_setup_rejects_a_mismatched_readout(tmp_path: Path) ->
         pytest.raises(ValueError, match="readout_token_id 4 differs from the model config's mask_token_id 3"),
     ):
         recipe.setup()
+
+
+def test_nemotron_decision_packed_eval_reports_validation_and_test(tmp_path):
+    """Packed ``mode: eval`` writes metrics and predictions for both splits (they live in packed_decisions)."""
+    from nemo_automodel.recipes.decision.train_nemotron_decision import TrainNemotronDecisionRecipe
+
+    recipe = TrainNemotronDecisionRecipe.__new__(TrainNemotronDecisionRecipe)
+    recipe.mode = "eval"
+    recipe.packed_layout = True
+    recipe.decisions = {}
+    recipe.packed_decisions = {"validation": [object()], "test": [object()]}
+    recipe.skipped = {"validation": 0, "test": 0}
+    recipe.output_dir = tmp_path / "run"
+    recipe.dist_env = SimpleNamespace(is_main=True)
+    recipe.cfg = SimpleNamespace(get=lambda key, default=None: default)
+    recipe.checkpointer = SimpleNamespace(finalize=lambda: None)
+    recipe.evaluate = lambda split: ({"overall": {"accuracy": 1.0, "nll": 0.1}}, [{"split": split}])
+
+    recipe.run_train_validation_loop()
+
+    for split in ("validation", "test"):
+        assert (recipe.output_dir / f"metrics_{split}.json").exists()
+        assert (recipe.output_dir / f"predictions_{split}.jsonl").exists()
+
+
+@pytest.mark.parametrize(
+    "identity,stage",
+    [
+        ({"base": "ckpt"}, {"base": "ckpt", "layout": "packed", "validation": None}),
+        ({"base": "ckpt", "layout": "packed"}, {"base": "ckpt", "validation": None}),
+    ],
+)
+def test_nemotron_decision_stage_guard_refuses_layout_mismatch_both_ways(tmp_path, identity, stage):
+    """A packed stage refuses a single-question run and the other way round; neither loads silently."""
+    import json
+
+    from nemo_automodel.recipes.decision.train_nemotron_decision import TrainNemotronDecisionRecipe
+
+    stage_dir = tmp_path / "step_00000003"
+    stage_dir.mkdir()
+    (stage_dir / "stage.json").write_text(json.dumps(stage))
+    recipe = TrainNemotronDecisionRecipe.__new__(TrainNemotronDecisionRecipe)
+    recipe.identity = identity
+    with pytest.raises(ValueError, match=r"different \['layout'\]; refusing to load it"):
+        recipe._load_stage(stage_dir)
