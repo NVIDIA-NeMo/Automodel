@@ -18,12 +18,7 @@ import pytest
 import torch
 
 from nemo_automodel.components.attention import fa4
-from nemo_automodel.components.attention.fa4 import (
-    VarlenSegments,
-    _varlen_segments,
-    document_causal_fa4_attention,
-    varlen_fa3_attention,
-)
+from nemo_automodel.components.attention.fa4 import _varlen_segments, document_causal_fa4_attention
 
 
 def _fa4_available() -> bool:
@@ -33,12 +28,6 @@ def _fa4_available() -> bool:
         return importlib.util.find_spec("flash_attn.cute.interface") is not None
     except ModuleNotFoundError:
         return False
-
-
-def _fa3_available() -> bool:
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
-        return False
-    return importlib.util.find_spec("flash_attn_interface") is not None
 
 
 def _document_causal_mask(q_doc_ids: torch.Tensor, kv_doc_ids: torch.Tensor, q_global_start: int) -> torch.Tensor:
@@ -75,22 +64,13 @@ def test_varlen_segments_tile_every_row():
     assert q_lengths == k_lengths == [2, 2, 3, 1]
 
 
-def test_varlen_layout_accumulates_segment_lengths():
-    doc_ids = torch.tensor([[1, 1, 1, 2, 2, 2, 2, 0]])
-    segments = VarlenSegments.from_documents(doc_ids, q_length=2, q_global_start=4)
-    assert segments.cu_seqlens_q.dtype == segments.cu_seqlens_k.dtype == torch.int32
-    assert segments.cu_seqlens_q.tolist() == [0, 0, 2, 2, 2]
-    assert segments.cu_seqlens_k.tolist() == [0, 3, 6, 7, 8]
-    assert (segments.max_seqlen_q, segments.max_seqlen_k) == (2, 3)
-
-
-def test_varlen_layout_without_keys_has_no_segments():
-    segments = VarlenSegments.from_documents(torch.zeros(1, 0, dtype=torch.long), q_length=0, q_global_start=0)
-    assert segments.cu_seqlens_q.tolist() == segments.cu_seqlens_k.tolist() == [0]
-    assert (segments.max_seqlen_q, segments.max_seqlen_k) == (0, 0)
-
-
-DOCUMENT_CASES = pytest.mark.parametrize(
+@pytest.mark.skipif(not _fa4_available(), reason="requires FlashAttention 4 on an SM90 or SM100 GPU")
+@pytest.mark.runtime_budget(
+    30,
+    hard_timeout=60,
+    reason="the first case in a process JIT-compiles FA4's CuTe forward and backward kernels (~6 s on H100 CI)",
+)
+@pytest.mark.parametrize(
     ("layout", "q_global_start", "local_len"),
     [
         ("causal", 0, 512),
@@ -103,41 +83,7 @@ DOCUMENT_CASES = pytest.mark.parametrize(
         ("two_rows", 128, 256),
     ],
 )
-
-
-@pytest.mark.skipif(not _fa4_available(), reason="requires FlashAttention 4 on an SM90 or SM100 GPU")
-@pytest.mark.runtime_budget(
-    30,
-    hard_timeout=60,
-    reason="the first case in a process JIT-compiles FA4's CuTe forward and backward kernels (~6 s on H100 CI)",
-)
-@DOCUMENT_CASES
 def test_document_causal_fa4_attention_matches_reference(layout, q_global_start, local_len):
-    _check_document_causal_attention(document_causal_fa4_attention, layout, q_global_start, local_len)
-
-
-def _document_causal_fa3_attention(query, key, value, *, q_doc_ids, kv_doc_ids, q_global_start, scale):
-    """:func:`document_causal_fa4_attention`'s contract, run with FA3 varlen over segments laid out up front."""
-    batch, heads, q_length, _ = query.shape
-    output = varlen_fa3_attention(
-        query.transpose(1, 2).flatten(0, 1),
-        key.transpose(1, 2).flatten(0, 1),
-        value.transpose(1, 2).flatten(0, 1),
-        VarlenSegments.from_documents(kv_doc_ids, q_length, q_global_start),
-        scale=scale,
-        causal=True,
-    )
-    output = output.view(batch, q_length, heads, -1).transpose(1, 2)
-    return output.masked_fill((q_doc_ids <= 0)[:, None, :, None], 0)
-
-
-@pytest.mark.skipif(not _fa3_available(), reason="requires FlashAttention 3 (flash_attn_interface) on an SM90 GPU")
-@DOCUMENT_CASES
-def test_varlen_fa3_attention_matches_reference(layout, q_global_start, local_len):
-    _check_document_causal_attention(_document_causal_fa3_attention, layout, q_global_start, local_len)
-
-
-def _check_document_causal_attention(attention, layout, q_global_start, local_len):
     torch.manual_seed(0)
     global_len, heads = 512, 4
     batch = 2 if layout == "two_rows" else 1
@@ -163,7 +109,7 @@ def _check_document_causal_attention(attention, layout, q_global_start, local_le
     grad_output = grad_output.masked_fill((q_doc_ids <= 0)[:, None, :, None], 0)
     scale = 192**-0.5
 
-    output = attention(
+    output = document_causal_fa4_attention(
         query, key, value, q_doc_ids=q_doc_ids, kv_doc_ids=doc_ids, q_global_start=q_global_start, scale=scale
     )
     grads = torch.autograd.grad(output, (query, key, value), grad_output)

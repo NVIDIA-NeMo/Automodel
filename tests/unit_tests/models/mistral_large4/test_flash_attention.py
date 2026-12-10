@@ -15,17 +15,25 @@
 """FlashAttention 3/4 document-causal attention against the masked-SDPA path."""
 
 import copy
+import functools
 import importlib.util
+import itertools
+import warnings
 from dataclasses import replace
 
 import pytest
 import torch
 from torch.nn import functional as F
 
-from nemo_automodel.components.attention.fa4 import VarlenSegments
+from nemo_automodel.components.attention.fa4 import _varlen_segments
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.mistral_large4 import attention, vision
-from nemo_automodel.components.models.mistral_large4.attention import MistralLarge4Attention, SequenceLayout
+from nemo_automodel.components.models.mistral_large4.attention import (
+    MistralLarge4Attention,
+    SequenceLayout,
+    ValidTokens,
+    flash_varlen_attention,
+)
 from nemo_automodel.components.models.mistral_large4.model import MistralLarge4ForCausalLM
 from nemo_automodel.components.models.mistral_large4.rope_utils import MistralLarge4Rotary
 from nemo_automodel.components.models.mistral_large4.vision import MistralLarge4VisionConfig, MistralLarge4VisionEncoder
@@ -81,29 +89,63 @@ def build_pair(backend: str, *, index_topk: int) -> tuple[MistralLarge4ForCausal
 
 
 def varlen_oracle(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    segments: VarlenSegments,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
     *,
     scale: float,
     causal: bool,
+    backend: str,
+    expect: str,
 ) -> torch.Tensor:
-    """CPU stand-in for the FlashAttention varlen kernels: SDPA within each segment, causal from the bottom right."""
-    output = query.new_zeros((query.shape[0], query.shape[1], value.shape[-1]))
-    q_bounds, k_bounds = segments.cu_seqlens_q.tolist(), segments.cu_seqlens_k.tolist()
+    """Stand-in for :func:`flash_varlen_attention`: SDPA within each segment, causal from the bottom right.
+
+    It also checks the call: the kernels are those of the ``expect`` backend, and the maxima are exact.
+    """
+    assert backend == expect
+    q_bounds, k_bounds = cu_seqlens_q.tolist(), cu_seqlens_k.tolist()
+    assert max_seqlen_q == max((end - start for start, end in itertools.pairwise(q_bounds)), default=0)
+    assert max_seqlen_k == max((end - start for start, end in itertools.pairwise(k_bounds)), default=0)
+    output = q.new_zeros((q.shape[0], q.shape[1], v.shape[-1]))
     for q_start, q_end, k_start, k_end in zip(q_bounds, q_bounds[1:], k_bounds, k_bounds[1:]):
         if q_end > q_start:
-            rows = torch.arange(q_end - q_start)[:, None] + (k_end - k_start) - (q_end - q_start)
-            allowed = torch.arange(k_end - k_start)[None, :] <= rows
+            rows = torch.arange(q_end - q_start, device=q.device)[:, None] + (k_end - k_start) - (q_end - q_start)
+            allowed = torch.arange(k_end - k_start, device=q.device)[None, :] <= rows
             output[q_start:q_end] = F.scaled_dot_product_attention(
-                query[q_start:q_end].transpose(0, 1),
-                key[k_start:k_end].transpose(0, 1),
-                value[k_start:k_end].transpose(0, 1),
+                q[q_start:q_end].transpose(0, 1),
+                k[k_start:k_end].transpose(0, 1),
+                v[k_start:k_end].transpose(0, 1),
                 attn_mask=allowed if causal else None,
                 scale=scale,
             ).transpose(0, 1)
     return output
+
+
+def packed_documents(generator: torch.Generator, tokens: int, *, longest: int) -> torch.Tensor:
+    """Return int64 [tokens] 1-based document IDs in contiguous runs, with stretches of padding (0) between some."""
+    pieces, document = [], 0
+    while sum(piece.numel() for piece in pieces) < tokens:
+        document += 1
+        pieces.append(torch.full((int(torch.randint(1, longest + 1, (), generator=generator)),), document))
+        pieces.append(torch.zeros(int(torch.randint(0, 3, (), generator=generator)), dtype=torch.long))
+    return torch.cat(pieces)[:tokens]
+
+
+def synchronizing_calls(function) -> int:
+    """Count the calls PyTorch reports as waiting for the GPU while ``function`` runs."""
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("warn")
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            function()
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    return sum("synchronizing CUDA operation" in str(warning.message) for warning in caught)
 
 
 def test_valid_token_layout_lists_valid_keys_and_queries() -> None:
@@ -111,11 +153,97 @@ def test_valid_token_layout_lists_valid_keys_and_queries() -> None:
     valid = torch.tensor([1, 1, 0, 1, 1, 0, 1, 0], dtype=torch.bool)
     layout = SequenceLayout.from_tokens(torch.zeros(8, dtype=torch.long), documents, valid, None, index_topk=2)
     assert layout.dense_selection
-    assert layout.valid_tokens.keys.tolist() == [0, 1, 3, 4, 6]
-    assert layout.valid_tokens.queries.tolist() == [0, 1, 3, 4, 6]
-    segments = layout.valid_tokens.segments
-    assert segments.cu_seqlens_q.tolist() == segments.cu_seqlens_k.tolist() == [0, 2, 4, 5]
-    assert (segments.max_seqlen_q, segments.max_seqlen_k) == (2, 2)
+    tokens = layout.valid_tokens
+    assert tokens.keys.tolist() == tokens.queries.tolist() == [0, 1, 3, 4, 6]
+    assert tokens.cu_seqlens_q.dtype == tokens.cu_seqlens_k.dtype == torch.int32
+    assert tokens.cu_seqlens_q.tolist() == tokens.cu_seqlens_k.tolist() == [0, 2, 4, 5]
+    assert (tokens.max_seqlen_q, tokens.max_seqlen_k) == (2, 2)
+
+
+def test_segments_match_the_document_causal_layout_on_every_shard() -> None:
+    generator = torch.Generator().manual_seed(11)
+    for _ in range(40):
+        documents, shard = packed_documents(generator, 96, longest=11), 32
+        valid = documents > 0
+        for start in range(0, 96, shard):
+            tokens = ValidTokens.from_documents(documents, start, shard, index_topk=16)
+            query_start, query_count = int(valid[:start].sum()), int(valid[start : start + shard].sum())
+            q_lengths, k_lengths = _varlen_segments(documents[valid][None], query_count, query_start)
+            assert tokens.keys.tolist() == valid.nonzero().flatten().tolist()
+            assert tokens.queries.tolist() == valid[start : start + shard].nonzero().flatten().tolist()
+            assert tokens.cu_seqlens_q.tolist() == [0, *itertools.accumulate(q_lengths)]
+            assert tokens.cu_seqlens_k.tolist() == [0, *itertools.accumulate(k_lengths)]
+            assert (tokens.max_seqlen_q, tokens.max_seqlen_k) == (max(q_lengths, default=0), max(k_lengths, default=0))
+
+
+@pytest.mark.parametrize(
+    "documents",
+    [
+        pytest.param([1, 1, 1, 2], id="longer-than-the-budget"),
+        pytest.param([1, 1, 0, 1], id="split-by-padding"),
+        pytest.param([1, 2, 1, 0], id="split-by-a-document"),
+    ],
+)
+def test_selection_that_is_not_dense_has_no_valid_token_layout(documents: list[int]) -> None:
+    assert ValidTokens.from_documents(torch.tensor(documents), 0, 4, index_topk=2) is None
+
+
+def test_document_ids_need_not_be_small_or_consecutive() -> None:
+    tokens = ValidTokens.from_documents(torch.tensor([10**12, 10**12, 0, 7]), 0, 4, index_topk=2)
+    assert tokens.cu_seqlens_k.tolist() == [0, 2, 3]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_valid_token_layout_reads_the_gpu_once() -> None:
+    documents = packed_documents(torch.Generator().manual_seed(12), 4096, longest=11).cuda()
+    for index_topk in (16, 4):
+        layout = []
+        build = functools.partial(ValidTokens.from_documents, documents, 0, 4096, index_topk=index_topk)
+        assert synchronizing_calls(lambda: layout.append(build())) == 1
+        assert (layout[0] is None) == (index_topk == 4)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_vision_layout_does_not_wait_for_the_gpu() -> None:
+    _, flash = vision_pair("fa4", torch.bfloat16)
+    assert synchronizing_calls(lambda: flash._image_attention([160, 24, 128], torch.device("cuda"))) == 0
+
+
+@pytest.mark.parametrize("backend", ["oracle", *BACKENDS])
+def test_flash_segments_attend_within_documents_on_every_shard(backend: str) -> None:
+    device = "cpu" if backend == "oracle" else "cuda"
+    kernel = functools.partial(varlen_oracle, expect="oracle") if backend == "oracle" else flash_varlen_attention
+    generator = torch.Generator().manual_seed(13)
+    # Three shards of 256 tokens: documents cross the shard cuts and the kernels' 128-token tiles.
+    documents = packed_documents(generator, 768, longest=200)
+    valid = documents > 0
+    owner, count, heads, dim = documents[valid], int(valid.sum()), 2, 64
+    q, k, v = (torch.randn(count, heads, dim, generator=generator).to(device, torch.bfloat16) for _ in range(3))
+    order = torch.arange(count)
+    allowed = (owner[:, None] == owner[None, :]) & (order[None, :] <= order[:, None])
+    expected = F.scaled_dot_product_attention(
+        q.transpose(0, 1).float(),
+        k.transpose(0, 1).float(),
+        v.transpose(0, 1).float(),
+        attn_mask=allowed.to(device),
+        scale=dim**-0.5,
+    ).transpose(0, 1)
+    for start in range(0, 768, 256):
+        tokens = ValidTokens.from_documents(documents.to(device), start, 256, index_topk=200)
+        local = slice(int(valid[:start].sum()), int(valid[: start + 256].sum()))
+        actual = kernel(
+            q[local],
+            k,
+            v,
+            tokens.cu_seqlens_q,
+            tokens.cu_seqlens_k,
+            tokens.max_seqlen_q,
+            tokens.max_seqlen_k,
+            scale=dim**-0.5,
+            causal=True,
+            backend=backend,
+        )
+        assert relative_l2(actual, expected[local]) < 1e-2
 
 
 @pytest.mark.parametrize(
@@ -126,7 +254,7 @@ def test_valid_token_layout_lists_valid_keys_and_queries() -> None:
     ],
 )
 def test_flash_path_runs_valid_tokens_and_matches_sdpa(monkeypatch: pytest.MonkeyPatch, batch: dict) -> None:
-    monkeypatch.setattr(attention, "varlen_fa4_attention", varlen_oracle)
+    monkeypatch.setattr(attention, "flash_varlen_attention", functools.partial(varlen_oracle, expect="fa4"))
     sdpa, flash = build_pair("fa4", index_topk=16)
     ids = torch.randint(sdpa.config.vocab_size, (2, 16), generator=torch.Generator().manual_seed(6))
     mask = torch.tensor(batch["attention_mask"])
@@ -146,7 +274,7 @@ def test_flash_path_runs_valid_tokens_and_matches_sdpa(monkeypatch: pytest.Monke
 
 
 def test_padded_flash_projections_process_only_valid_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(attention, "varlen_fa4_attention", varlen_oracle)
+    monkeypatch.setattr(attention, "flash_varlen_attention", functools.partial(varlen_oracle, expect="fa4"))
     config = flash_config(16)
     module = MistralLarge4Attention(config, replace(BackendConfig(), attn="fa4"), layer_idx=0, dtype=torch.bfloat16)
     positions = torch.arange(16)
@@ -167,7 +295,7 @@ def test_flash_path_recomputes_interleaved_microbatches_under_selective_checkpoi
 ) -> None:
     # Pipeline schedules run later forwards before earlier backwards. Selective checkpointing then
     # requires each block's recompute to run exactly the operations of its own forward.
-    monkeypatch.setattr(attention, "varlen_fa4_attention", varlen_oracle)
+    monkeypatch.setattr(attention, "flash_varlen_attention", functools.partial(varlen_oracle, expect="fa4"))
     _, flash = build_pair("fa4", index_topk=16)
     checkpointed = copy.deepcopy(flash)
     policy = router_save_checkpoint_policy(flash.config.hidden_size, flash.config.n_routed_experts)
@@ -288,7 +416,7 @@ def test_vision_flash_path_attends_within_each_image(monkeypatch: pytest.MonkeyP
     images = vision_images()
     expected = sdpa(images)
     # The oracle runs SDPA per segment with no mask; misplaced segments or a causal mask would differ by O(1).
-    monkeypatch.setattr(vision, f"varlen_{backend}_attention", varlen_oracle)
+    monkeypatch.setattr(vision, "flash_varlen_attention", functools.partial(varlen_oracle, expect=backend))
     monkeypatch.setattr(vision, "_masked_image_attention", None)
     for actual, reference in zip(flash(images), expected, strict=True):
         torch.testing.assert_close(actual, reference)

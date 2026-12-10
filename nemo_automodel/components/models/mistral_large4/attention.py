@@ -14,6 +14,8 @@
 
 """Floating DSA/MLA baseline with explicit, differentiable per-forward KV sharing."""
 
+import functools
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -22,11 +24,7 @@ from torch import nn
 from torch.distributed.device_mesh import DeviceMesh
 from torch.nn import functional as F
 
-from nemo_automodel.components.attention.fa4 import (
-    VarlenSegments,
-    varlen_fa3_attention,
-    varlen_fa4_attention,
-)
+from nemo_automodel.components.attention.fa4 import import_fa4_modules
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.glm_moe_dsa.optimized_kernels import (
     is_dsa_kernel_available,
@@ -42,6 +40,7 @@ from nemo_automodel.components.models.mistral_large4.rope_utils import (
     apply_interleaved_rope,
     rotate_and_scale_query,
 )
+from nemo_automodel.shared.import_utils import safe_import
 
 _INDEXER_NORM_EPS = 1e-6
 
@@ -99,21 +98,152 @@ def sparse_mla(
     return output
 
 
+@functools.cache
+def _flash_varlen_kernel(backend: str) -> Callable:
+    """Import the FlashAttention 3 (Hopper) or FlashAttention 4 varlen entry point once."""
+    if backend == "fa3":
+        available, interface = safe_import("flash_attn_interface")
+        if not available:
+            raise ImportError(
+                "backend.attn='fa3' requires FlashAttention 3 (flash_attn_interface), which is built for Hopper (SM90)."
+            )
+    else:
+        (interface,) = import_fa4_modules("flash_attn.cute.interface")
+    return interface.flash_attn_varlen_func
+
+
+def flash_varlen_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    *,
+    scale: float,
+    causal: bool,
+    backend: str,
+) -> torch.Tensor:
+    """Run FlashAttention 3 or 4 within each segment of the concatenated queries and keys.
+
+    Args:
+        q: Queries [query_tokens, heads, qk_head_dim], the segments' queries concatenated.
+        k: Keys [key_tokens, heads, qk_head_dim], the segments' keys concatenated.
+        v: Values [key_tokens, heads, v_head_dim].
+        cu_seqlens_q: int32 [segments + 1] cumulative query counts of the segments.
+        cu_seqlens_k: int32 [segments + 1] cumulative key counts of the segments.
+        max_seqlen_q: Longest query segment.
+        max_seqlen_k: Longest key segment.
+        scale: Softmax scale applied to the query-key product.
+        causal: Mask keys after each query, aligning the mask to the bottom-right corner of each
+            segment; otherwise every query attends to its whole key segment.
+        backend: "fa3" or "fa4".
+
+    Returns:
+        Attention output [query_tokens, heads, v_head_dim].
+    """
+    output = _flash_varlen_kernel(backend)(
+        q,
+        k,
+        v,
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=max_seqlen_k,
+        softmax_scale=scale,
+        causal=causal,
+    )
+    # FlashAttention 4 also returns the log-sum-exp.
+    return output if backend == "fa3" else output[0]
+
+
+def _largest_group(starts: torch.Tensor, members: torch.Tensor) -> torch.Tensor:
+    """Count the members of the largest group, on the device.
+
+    Args:
+        starts: bool [tokens], true where a group starts; a group lasts until the next start.
+        members: bool [tokens], the tokens that count toward their group.
+
+    Returns:
+        int64 scalar, zero without members.
+    """
+    sizes = torch.zeros(starts.numel() + 1, dtype=torch.long, device=starts.device)
+    return sizes.scatter_add_(0, starts.cumsum(0), members.long()).max()
+
+
 @dataclass(frozen=True)
 class ValidTokens:
     """Valid tokens of a dense selection, so FlashAttention spends no work on padding.
 
+    Each document's valid keys form one varlen segment, cut where the local shard ends because
+    later keys are invisible to the local queries. The segments are laid out once per forward,
+    before the checkpointed blocks, so a block's recompute runs the same operations as its forward.
+
     Attributes:
         keys: int64 [valid_keys] ascending global positions of the valid keys.
         queries: int64 [valid_queries] ascending local positions of the valid queries.
-        segments: Document-causal varlen segments of the valid queries against the valid keys.
-            They are laid out once per forward, before the checkpointed blocks, so a block's
-            recompute runs the same operations as its forward.
+        cu_seqlens_q: int32 [segments + 1] cumulative counts of the segments' local queries.
+        cu_seqlens_k: int32 [segments + 1] cumulative counts of the segments' keys.
+        max_seqlen_q: Longest query segment.
+        max_seqlen_k: Longest key segment.
     """
 
     keys: torch.Tensor
     queries: torch.Tensor
-    segments: VarlenSegments
+    cu_seqlens_q: torch.Tensor
+    cu_seqlens_k: torch.Tensor
+    max_seqlen_q: int
+    max_seqlen_k: int
+
+    @classmethod
+    def from_documents(
+        cls, documents: torch.Tensor, start: int, count: int, *, index_topk: int
+    ) -> "ValidTokens | None":
+        """Lay out the valid tokens when every query selects all of its allowed keys.
+
+        Args:
+            documents: int64 [key_tokens] 1-based document IDs of the CP-global keys, 0 for padding.
+            start: Global position of the first local token.
+            count: Number of local tokens; the valid ones are the local queries.
+            index_topk: DSA selection budget per query.
+
+        Returns:
+            The valid tokens, or None when a document has more than ``index_topk`` valid keys or
+            is not one contiguous run of them. Both depend on the global keys only, so all CP
+            ranks agree. The host reads the device once; the layout itself stays on the device.
+        """
+        valid = documents > 0
+        position = torch.arange(documents.numel(), device=documents.device)
+        local = valid & (position >= start) & (position < start + count)
+        # A run is a maximal stretch of valid keys of one document.
+        first = F.pad(documents[1:] != documents[:-1], (1, 0), value=True) & valid
+        cut = first | (valid & (position == start + count))
+        # Sorted, the documents that own a run repeat exactly when one owns several.
+        owners = torch.where(first, documents, 0).sort().values
+        split = ((owners[1:] == owners[:-1]) & (owners[1:] > 0)).sum()
+        longest, split, segments, key_count, query_start, query_count, max_seqlen_q, max_seqlen_k = torch.stack(
+            (
+                _largest_group(first, valid),
+                split,
+                cut.sum(),
+                valid.sum(),
+                valid[:start].sum(),
+                local.sum(),
+                _largest_group(cut, local),
+                _largest_group(cut, valid),
+            )
+        ).tolist()
+        if longest > index_topk or split:
+            return None
+        # Stable sorts list the marked positions in order, with their counts already on the host.
+        keys = torch.argsort(~valid, stable=True)[:key_count]
+        queries = torch.argsort(~local[start : start + count], stable=True)[:query_count]
+        # Each segment starts at its first key's index among the valid keys.
+        starts = valid.cumsum(0)[torch.argsort(~cut, stable=True)[:segments]] - 1
+        cu_seqlens_k = F.pad(starts, (0, 1), value=key_count)
+        cu_seqlens_q = cu_seqlens_k.clamp(query_start, query_start + query_count) - query_start
+        return cls(keys, queries, cu_seqlens_q.int(), cu_seqlens_k.int(), max_seqlen_q, max_seqlen_k)
 
 
 @dataclass(frozen=True)
@@ -165,22 +295,11 @@ class SequenceLayout:
         key_ids = gather_tokens(sequence_ids, cp_mesh, differentiable=False)
         key_valid = gather_tokens(valid, cp_mesh, differentiable=False)
         documents = torch.where(key_valid, key_ids + 1, 0)
+        start = 0 if cp_mesh is None else cp_mesh.get_local_rank() * valid.numel()
         # A query's allowed keys are its document's valid keys up to itself. Padding that
         # splits a document into several runs would separate them into different segments.
-        lengths = torch.bincount(documents, minlength=2)[1:]
-        runs = (F.pad(documents[1:] != documents[:-1], (1, 0), value=True) & key_valid).sum()
-        start = 0 if cp_mesh is None else cp_mesh.get_local_rank() * valid.numel()
-        longest, split, key_count, query_start, query_count = torch.stack(
-            (lengths.max(), runs - (lengths > 0).sum(), key_valid.sum(), key_valid[:start].sum(), valid.sum())
-        ).tolist()
-        dense = longest <= index_topk and split == 0
-        tokens = None
-        if dense:
-            # Stable sorts list the valid positions in order, with the counts already on the host.
-            keys = torch.argsort(~key_valid, stable=True)[:key_count]
-            queries = torch.argsort(~valid, stable=True)[:query_count]
-            segments = VarlenSegments.from_documents(documents[keys][None], query_count, query_start)
-            tokens = ValidTokens(keys, queries, segments)
+        tokens = ValidTokens.from_documents(documents, start, valid.numel(), index_topk=index_topk)
+        dense = tokens is not None
         return cls(positions, sequence_ids, valid, cp_mesh, key_ids, key_valid, documents[None], dense, tokens)
 
     def allowed(self, start: int, end: int) -> torch.Tensor:
@@ -384,8 +503,18 @@ class MistralLarge4Attention(nn.Module):
                 k, v = k.index_select(0, tokens.keys), v.index_select(0, tokens.keys)
         if tokens is not None:
             if q.shape[0]:
-                flash = varlen_fa3_attention if self.attn_backend == "fa3" else varlen_fa4_attention
-                out = flash(q, k, v, tokens.segments, scale=c.head_dim**-0.5, causal=True)
+                out = flash_varlen_attention(
+                    q,
+                    k,
+                    v,
+                    tokens.cu_seqlens_q,
+                    tokens.cu_seqlens_k,
+                    tokens.max_seqlen_q,
+                    tokens.max_seqlen_k,
+                    scale=c.head_dim**-0.5,
+                    causal=True,
+                    backend=self.attn_backend,
+                )
             else:
                 # Keep remote-key gradients connected when this CP rank has no queries.
                 out = q.new_empty((0, c.num_attention_heads, c.v_head_dim)) + (q.sum() + k.sum() + v.sum()) * 0.0

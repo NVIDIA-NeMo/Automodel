@@ -30,8 +30,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from nemo_automodel.components.attention.fa4 import VarlenSegments, varlen_fa3_attention, varlen_fa4_attention
 from nemo_automodel.components.models.common import BackendConfig
+from nemo_automodel.components.models.mistral_large4.attention import flash_varlen_attention
 from nemo_automodel.components.models.mistral_large4.rope_utils import MistralLarge4RMSNorm
 
 # Attention of [tokens, heads, head_dim] queries, keys and values within each packed image.
@@ -294,10 +294,19 @@ class MistralLarge4VisionEncoder(nn.Module):
             which forms no [tokens, tokens] mask; otherwise SDPA with the image membership mask.
         """
         if self.attn_backend in ("fa3", "fa4"):
-            flash = varlen_fa3_attention if self.attn_backend == "fa3" else varlen_fa4_attention
-            segments = VarlenSegments.from_lengths(lengths, lengths, device)
-            scale = (self.config.hidden_size // self.config.num_attention_heads) ** -0.5
-            return functools.partial(flash, segments=segments, scale=scale, causal=False)
+            bounds = F.pad(torch.tensor(lengths, dtype=torch.int32).cumsum(0, dtype=torch.int32), (1, 0))
+            # A blocking copy would wait for the device to finish its queued work.
+            bounds = bounds.to(device, non_blocking=True)
+            return functools.partial(
+                flash_varlen_attention,
+                cu_seqlens_q=bounds,
+                cu_seqlens_k=bounds,
+                max_seqlen_q=max(lengths),
+                max_seqlen_k=max(lengths),
+                scale=(self.config.hidden_size // self.config.num_attention_heads) ** -0.5,
+                causal=False,
+                backend=self.attn_backend,
+            )
         image_ids = torch.cat([torch.full((length,), i, device=device) for i, length in enumerate(lengths)])
         return functools.partial(_masked_image_attention, keep=image_ids[:, None] == image_ids[None, :])
 
