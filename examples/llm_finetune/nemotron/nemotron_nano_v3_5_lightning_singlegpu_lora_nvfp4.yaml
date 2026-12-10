@@ -12,17 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Single-GPU LoRA on the frozen mixed-precision Lightning checkpoint.
-# Run: automodel examples/llm_finetune/nemotron/nemotron_nano_v3_5_lightning_singlegpu_lora_nvfp4.yaml --nproc-per-node 1
+# Train LoRA on attention, Mamba in_proj, and shared experts on one GPU.
+# Enable the three commented blocks below to train the routed experts as well.
 
 recipe: TrainFinetuneRecipeForNextTokenPrediction
 
 step_scheduler:
   global_batch_size: 8
-  local_batch_size: 1
-  ckpt_every_steps: 1000
-  val_every_steps: 1000
-  max_steps: 20
+  local_batch_size: 2
+  ckpt_every_steps: 100
+  val_every_steps: 100
+  max_steps: 100
 
 dist_env:
   backend: nccl
@@ -50,13 +50,16 @@ checkpoint:
   checkpoint_dir: checkpoints/nemotron_nano_v3_5_lightning_singlegpu_lora_nvfp4/
   model_save_format: safetensors
   save_consolidated: final
+  # Export routed expert adapters in the per-expert layout that vLLM loads.
+  # v4_compatible: true
 
 peft:
   _target_: nemo_automodel.components._peft.lora.PeftConfig
   expert_weight_format: nvfp4
-  # For routed experts, add "experts" here and set checkpoint.v4_compatible to true for per-expert export.
   target_modules: [q_proj, k_proj, v_proj, o_proj, in_proj, shared_experts.up_proj, shared_experts.down_proj]
-  dim: 8
+  # Replace the target_modules line above with this one to train routed experts.
+  # target_modules: [q_proj, k_proj, v_proj, o_proj, in_proj, shared_experts.up_proj, shared_experts.down_proj, experts]
+  dim: 16
   alpha: 32
   lora_dtype: bfloat16
   use_triton: false
@@ -97,16 +100,23 @@ dataloader:
   shuffle: true
 
 optimizer:
-  _target_: torch.optim.AdamW
+  _target_: transformer_engine.pytorch.optimizers.fused_adam.FusedAdam
   betas: [0.9, 0.95]
   eps: 1.0e-8
-  lr: 1.0e-4
-  weight_decay: 0.1
+  lr: 2.0e-4
+  weight_decay: 0.01
+  master_weights: true
+  store_param_remainders: true
+  exp_avg_dtype: torch.bfloat16
+  exp_avg_sq_dtype: torch.bfloat16
+  # Apply one tenth of the learning rate to the routed expert adapters.
+  # param_group_overrides:
+  #   - pattern: '\.experts\.lora_'
+  #     lr_mult: 0.1
 
 lr_scheduler:
-  lr_decay_style: cosine
-  lr_warmup_steps: 2
-  min_lr: 1.0e-5
+  lr_decay_style: constant
+  lr_warmup_steps: 0
 
 ci:
   nemo_ci_schedule: release
