@@ -37,7 +37,7 @@ from nemo_automodel.components.models.ergo.magi_cp import prepare_magi_inputs
 from nemo_automodel.components.models.ergo.parallelization import ErgoParallelizer
 from nemo_automodel.components.models.ergo.rope import ErgoRotaryFrequencies
 from nemo_automodel.components.models.ergo.state_dict_adapter import ErgoStateDictAdapter
-from nemo_automodel.components.moe.config import MoEConfig
+from nemo_automodel.components.moe.config import MoEConfig, MoEConfigOverrides
 from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
 from nemo_automodel.components.moe.quantized_experts import packed_expert_parameters
 from nemo_automodel.components.utils.model_utils import squeeze_input_for_thd
@@ -223,7 +223,7 @@ class ErgoForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         backend: BackendConfig | None = None,
         *,
         logits_dtype: torch.dtype | None = torch.float32,
-        moe_overrides: dict[str, Any] | None = None,
+        moe_overrides: MoEConfigOverrides | None = None,
     ) -> ErgoForCausalLM:
         """Construct from the config resolved by AutoModel's public loader."""
         return cls(config, backend, logits_dtype=logits_dtype, moe_overrides=moe_overrides)
@@ -234,7 +234,7 @@ class ErgoForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         backend: BackendConfig | None = None,
         *,
         logits_dtype: torch.dtype | None = torch.float32,
-        moe_overrides: dict[str, Any] | None = None,
+        moe_overrides: MoEConfigOverrides | None = None,
     ) -> None:
         """Build the model.
 

@@ -15,7 +15,7 @@
 """MoE model configuration."""
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, TypedDict
 
 import torch
 
@@ -99,6 +99,45 @@ class MoEConfig:
             self.dtype = dtype_from_str(self.dtype, default=torch.bfloat16)
         if isinstance(self.gate_dtype, str):
             self.gate_dtype = dtype_from_str(self.gate_dtype, default=torch.bfloat16)
+
+
+class MoEConfigOverrides(TypedDict, total=False):
+    """Optional ``MoEConfig`` fields, applied to an existing config with ``dataclasses.replace``."""
+
+    n_routed_experts: int
+    n_shared_experts: int
+    n_activated_experts: int
+    n_expert_groups: int
+    n_limited_groups: int
+    train_gate: bool
+    gate_bias_update_factor: float
+    aux_loss_coeff: float
+    score_func: str
+    route_scale: float
+    dim: int
+    inter_dim: int
+    moe_inter_dim: int
+    norm_topk_prob: bool
+    router_bias: bool
+    expert_bias: bool
+    expert_activation: Literal["swiglu", "swigluoai", "quick_geglu", "geglu", "relu2"]
+    apply_router_weight_after_down: bool
+    activation_alpha: float
+    activation_limit: float
+    swiglu_limit: float
+    swiglu_clamp_after_activation: bool
+    softmax_before_topk: bool
+    router_weights_fp32: bool
+    router_weight_uses_score_correction_bias: bool
+    dtype: str | torch.dtype
+    gate_dtype: str | torch.dtype | None
+    shared_expert_gate: bool
+    shared_expert_inter_dim: int | None
+    shared_expert_activation: str
+    force_e_score_correction_bias: bool
+    moe_latent_size: int | None
+    enable_routing_replay: bool
+    layer_configs: dict[int, MoEConfig] | None
 
 
 @dataclass
