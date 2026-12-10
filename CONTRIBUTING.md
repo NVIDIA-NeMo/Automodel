@@ -196,6 +196,17 @@ The check covers the same paths as Bandit (`app.py`, `nemo_automodel/`, `example
 python tools/lint_no_globals.py
 ```
 
+`tools/lint_transformers_pin.py` rejects references to a `transformers` module or name that
+the pinned Transformers release lacks, in `nemo_automodel/` and `tests/`: imports (including
+those under `TYPE_CHECKING` and inside functions) and dotted paths in string literals such as
+`pytest.importorskip` targets. Model support must run on the pinned release, so a model it
+does not ship needs a local config registered in `_CUSTOM_CONFIG_REGISTRATIONS` instead of a
+newer Transformers. Run it in the project environment with:
+
+```bash
+python tools/lint_transformers_pin.py
+```
+
 ## Python annotation coverage
 
 Every pull request, including documentation-only changes, runs the **Python type
