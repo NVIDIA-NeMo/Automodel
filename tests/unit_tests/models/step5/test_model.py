@@ -359,26 +359,6 @@ def test_checkpoint_parts_without_quantization_do_not_request_scales():
 
 
 @pytest.mark.parametrize(
-    ("experts", "dispatcher", "world_size", "expected"),
-    [
-        ("torch_mm", "hybridep", "2", True),
-        ("te", "deepep", "2", False),
-        ("torch", "hybridep", "2", False),
-        ("torch", "hybridep", "1", True),
-        ("torch", "torch", "2", True),
-        ("torch_mm", "mok", "2", False),
-    ],
-)
-def test_unquantized_part_loading_requires_aliased_expert_storage(
-    monkeypatch: pytest.MonkeyPatch, experts: str, dispatcher: str, world_size: str, expected: bool
-) -> None:
-    adapter = make_model().state_dict_adapter
-    monkeypatch.setenv("WORLD_SIZE", world_size)
-    adapter.backend = SimpleNamespace(experts=experts, dispatcher=dispatcher)
-    assert adapter.loads_unquantized_checkpoint_in_parts is expected
-
-
-@pytest.mark.parametrize(
     "weight_name",
     [
         "model.embed_tokens.weight",

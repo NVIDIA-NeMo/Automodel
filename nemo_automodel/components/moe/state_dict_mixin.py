@@ -16,7 +16,7 @@ import gc
 import os
 import re
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, Optional
+from typing import Any, Optional
 
 import torch
 from torch.distributed.device_mesh import DeviceMesh
@@ -31,9 +31,6 @@ from nemo_automodel.components.moe.state_dict_utils import (
     split_experts_weights_dtensor_aware,
 )
 
-if TYPE_CHECKING:
-    from nemo_automodel.components.models.common import BackendConfig
-
 # Native LoRA suffixes for grouped MoE expert tensors
 _LORA_EXPERT_SUFFIXES = ("lora_gate_and_up_A", "lora_gate_and_up_B", "lora_down_A", "lora_down_B")
 
@@ -47,22 +44,6 @@ def get_world_size_safe() -> int:
     if torch.distributed.is_initialized():
         return torch.distributed.get_world_size()
     return int(os.environ.get("WORLD_SIZE", "1"))
-
-
-def grouped_expert_storage_is_model_weight(backend: "BackendConfig") -> bool:
-    """Whether the expert implementation that ``MoE.__init__`` selects for ``backend`` uses parameter storage."""
-    if backend.dispatcher == "mok":
-        return backend.experts != "te"
-    if backend.dispatcher not in {"deepep", "hybridep", "uccl_ep", "nccl_ep"}:
-        return True
-    if get_world_size_safe() == 1:
-        return True
-    return backend.experts in {"gmm", "torch_mm", "torch_mm_mxfp8"}
-
-
-def expert_checkpoint_tensors_use_model_storage(backend: "BackendConfig") -> bool:
-    """Whether grouped expert checkpoint tensors use the model's weight memory."""
-    return grouped_expert_storage_is_model_weight(backend) and backend.dispatcher != "mok"
 
 
 # peft flipped the in/out interpretation of non-transposed 3-D expert
@@ -108,7 +89,7 @@ class MoESplitExpertsStateDictMixin:
         This covers only the shared expert conversion. A concrete adapter must also verify that its non-expert
         checkpoint tensors require at most small temporary tensors before enabling low-memory DCP loading.
         """
-        return expert_checkpoint_tensors_use_model_storage(self.backend)
+        return self._grouped_expert_storage_is_model_weight and self.backend.dispatcher != "mok"
 
     @property
     def _grouped_expert_storage_is_model_weight(self) -> bool:
@@ -118,7 +99,13 @@ class MoESplitExpertsStateDictMixin:
         ``GroupedExperts`` at world size one, ``GroupedExpertsDeepEP`` for the grouped backends at larger world sizes,
         and ``GroupedExpertsTE`` otherwise. Non-EP dispatchers construct ordinary grouped experts.
         """
-        return grouped_expert_storage_is_model_weight(self.backend)
+        if self.backend.dispatcher == "mok":
+            return self.backend.experts != "te"
+        if self.backend.dispatcher not in {"deepep", "hybridep", "uccl_ep", "nccl_ep"}:
+            return True
+        if get_world_size_safe() == 1:
+            return True
+        return self.backend.experts in {"gmm", "torch_mm", "torch_mm_mxfp8"}
 
     @property
     def _is_gated_moe(self) -> bool:

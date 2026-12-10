@@ -1196,8 +1196,8 @@ class Checkpointer:
         if (
             is_init_step
             and is_safetensors
+            and should_dequantize_base_checkpoint
             and isinstance(state_dict_adapter, StateDictAdapter)
-            and (should_dequantize_base_checkpoint or state_dict_adapter.loads_unquantized_checkpoint_in_parts is True)
             and len(model_state.model) == 1
             and not allow_checkpoint_key_subset
         ):

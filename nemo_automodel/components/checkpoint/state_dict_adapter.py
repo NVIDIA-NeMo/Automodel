@@ -60,11 +60,6 @@ class StateDictAdapter(ABC):
     _supports_low_memory_dcp_load: bool = False
 
     @property
-    def loads_unquantized_checkpoint_in_parts(self) -> bool:
-        """Whether iter_checkpoint_load_parts also serves unquantized checkpoints without full-size temporaries."""
-        return False
-
-    @property
     def checkpoint_key_aliases(self) -> dict[str, str]:
         """Current HF names mapped to legacy names accepted during strict checkpoint reads.
 
