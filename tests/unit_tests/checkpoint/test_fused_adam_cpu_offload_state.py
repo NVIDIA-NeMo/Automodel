@@ -31,6 +31,7 @@ pytest.importorskip("transformer_engine.pytorch")
 from transformer_engine.pytorch.optimizers import FusedAdam  # noqa: E402
 
 from nemo_automodel.components.checkpoint.stateful_wrappers import OptimizerState  # noqa: E402
+from nemo_automodel.components.optim.optimizer import build_optimizer_config  # noqa: E402
 
 pytestmark = [
     pytest.mark.run_only_on("GPU"),
@@ -62,12 +63,16 @@ def _local(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.to_local() if isinstance(tensor, DTensor) else tensor
 
 
-def _sharded_model_and_optimizer(mesh: DeviceMesh, *, step: bool) -> tuple[nn.Module, FusedAdam]:
+def _sharded_model_and_optimizer(
+    mesh: DeviceMesh, *, step: bool, legacy: bool = False, exp_avg_dtype: torch.dtype = torch.bfloat16
+) -> tuple[nn.Module, FusedAdam]:
     """Build a seeded FSDP2 bf16 MLP with the TE FusedAdam settings of bf16 full finetuning.
 
     Args:
         mesh: One-device CUDA mesh; every parameter becomes a DTensor of shape [HIDDEN, HIDDEN] on it.
         step: Whether to run one forward/backward pass and optimizer step on a seeded [4, HIDDEN] bf16 input.
+        legacy: Use stock TE to write a checkpoint in its original format.
+        exp_avg_dtype: Storage dtype for the first moment.
 
     Returns:
         The sharded model and its optimizer, with bf16 ``exp_avg``/``exp_avg_sq`` and int16 master remainders
@@ -80,15 +85,19 @@ def _sharded_model_and_optimizer(mesh: DeviceMesh, *, step: bool) -> tuple[nn.Mo
     for layer in model:
         fully_shard(layer, mesh=mesh)
     fully_shard(model, mesh=mesh)
-    optimizer = FusedAdam(
-        model.parameters(),
+    kwargs = dict(
         lr=1e-3,
         master_weights=True,
         master_weight_dtype=torch.float32,
         store_param_remainders=True,
-        exp_avg_dtype=torch.bfloat16,
+        exp_avg_dtype=exp_avg_dtype,
         exp_avg_sq_dtype=torch.bfloat16,
     )
+    if legacy:
+        optimizer = FusedAdam(model.parameters(), **kwargs)
+    else:
+        config = build_optimizer_config("transformer_engine.pytorch.optimizers.fused_adam.FusedAdam", kwargs)
+        optimizer = config.build(model)[0]
     if step:
         inputs = torch.randn(4, HIDDEN, device="cuda", dtype=torch.bfloat16)
         model(inputs).float().pow(2).mean().backward()
@@ -118,7 +127,7 @@ def test_cpu_offloaded_state_dict_does_not_upcast_moments_on_gpu(cuda_mesh):
 
 @pytest.mark.parametrize("legacy_writer", [False, True], ids=["bf16-checkpoint", "legacy-fp32-checkpoint"])
 def test_cpu_offloaded_moments_resume(cuda_mesh, tmp_path: Path, legacy_writer):
-    model, optimizer = _sharded_model_and_optimizer(cuda_mesh, step=True)
+    model, optimizer = _sharded_model_and_optimizer(cuda_mesh, step=True, legacy=legacy_writer)
     saved = OptimizerState(model, optimizer, cpu_offload=True).state_dict()
 
     for name, param in model.named_parameters():
@@ -126,10 +135,9 @@ def test_cpu_offloaded_moments_resume(cuda_mesh, tmp_path: Path, legacy_writer):
             value = saved["optim"][f"state.{name}.{field}"]
             expected = optimizer.state[param][field]
             assert _local(value).device.type == "cpu"
-            assert value.dtype == (torch.int16 if field == "master_param" else torch.bfloat16)
-            torch.testing.assert_close(_local(value), _local(expected).cpu(), rtol=0, atol=0)
-            if legacy_writer and field != "master_param":
-                saved["optim"][f"state.{name}.{field}"] = value.float()
+            moment_dtype = torch.float32 if legacy_writer else torch.bfloat16
+            assert value.dtype == (torch.int16 if field == "master_param" else moment_dtype)
+            torch.testing.assert_close(_local(value), _local(expected).cpu().to(value.dtype), rtol=0, atol=0)
 
     dcp.save(saved, checkpoint_id=tmp_path)
     fresh_model, fresh_optimizer = _sharded_model_and_optimizer(cuda_mesh, step=False)
@@ -166,3 +174,18 @@ def test_state_dict_without_cpu_offload_keeps_bf16_moments_on_gpu(cuda_mesh):
     for key, value in moments.items():
         assert value.dtype == torch.bfloat16, key
         assert _local(value).device.type == "cuda", key
+
+
+@pytest.mark.parametrize("scaled_dtype", [torch.float16, torch.uint8], ids=["fp16", "fp8"])
+def test_scaled_moment_uses_te_decoder(cuda_mesh, scaled_dtype):
+    _, optimizer = _sharded_model_and_optimizer(cuda_mesh, step=True, exp_avg_dtype=scaled_dtype)
+    live_moments = {param: state["exp_avg"] for param, state in optimizer.state.items()}
+    packed = optimizer.state_dict()
+    for param, index in zip(optimizer.param_groups[0]["params"], packed["param_groups"][0]["params"], strict=True):
+        state = packed["state"][index]
+        assert state["exp_avg_sq"] is optimizer.state[param]["exp_avg_sq"]
+        assert optimizer.state[param]["exp_avg"] is live_moments[param]
+        expected = optimizer.get_unscaled_state(param, "exp_avg")
+        assert isinstance(state["exp_avg"], DTensor)
+        assert state["exp_avg"].placements == param.placements
+        torch.testing.assert_close(_local(state["exp_avg"]), expected, rtol=0, atol=0)

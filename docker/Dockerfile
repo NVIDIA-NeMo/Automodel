@@ -400,10 +400,6 @@ RUN if [ "$BASE_IMAGE" = "pytorch" ]; then \
         bash docker/common/update_pyproject_pytorch.sh /opt/Automodel; \
     fi
 
-# Keep BF16 optimizer states compact in DCP, including when reusing a prebuilt TE wheel.
-RUN te_dir=$(python -c "from importlib.util import find_spec; from pathlib import Path; print(Path(find_spec('transformer_engine').origin).parents[1])") && \
-    git -C "$te_dir" apply /opt/Automodel/docker/common/te-fused-adam-bf16-checkpoint.patch
-
 # The optional NVGEMM probe must tolerate CUTLASS operators that cannot import against
 # the FA4/FFPA-compatible CuTe DSL version (PyTorch #198292, in the base since 26.11).
 # This preserves torch.compile's other GEMM backends and all compiled tests.

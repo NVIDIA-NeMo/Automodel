@@ -1256,6 +1256,13 @@ def build_optimizer_config(
     if dion_config is not None:
         return dion_config(**kwargs)
     if callable(target):
+        # Only the stock TE class uses AutoModel's checkpoint serializer. Custom
+        # subclasses and factories retain their own serialization behavior.
+        te_optimizers = sys.modules.get("transformer_engine.pytorch.optimizers")
+        if target is getattr(te_optimizers, "FusedAdam", None):
+            from nemo_automodel.components.optim.fused_adam import FusedAdam
+
+            target = FusedAdam
         return OptimizerFromFactoryConfig(factory=target, kwargs=kwargs)
     raise TypeError(
         f"Optimizer target resolved to {target!r}, which is not an OptimizerConfig instance/subclass or a callable."
