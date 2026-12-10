@@ -57,6 +57,7 @@ BACKENDS = [
     pytest.param(name, marks=pytest.mark.skipif(not _flash_available(name), reason=f"requires {name} on its GPUs"))
     for name in ("fa3", "fa4")
 ]
+CPU = torch.device("cpu")
 # Packed documents of 37, 64 and 27 tokens.
 CU_SEQLENS = torch.tensor([0, 37, 101, 128])
 # Images of 160, 24 and 128 patches: segment edges fall inside the kernels' 128-token tiles.
@@ -135,8 +136,8 @@ def packed_documents(generator: torch.Generator, tokens: int, *, longest: int) -
     return torch.cat(pieces)[:tokens]
 
 
-def synchronizing_calls(function) -> int:
-    """Count the calls PyTorch reports as waiting for the GPU while ``function`` runs."""
+def synchronizing_sites(function) -> list[str]:
+    """List the source file of every call PyTorch reports as waiting for the GPU while ``function`` runs."""
     torch.cuda.synchronize()
     torch.cuda.set_sync_debug_mode("warn")
     try:
@@ -145,7 +146,12 @@ def synchronizing_calls(function) -> int:
             function()
     finally:
         torch.cuda.set_sync_debug_mode("default")
-    return sum("synchronizing CUDA operation" in str(warning.message) for warning in caught)
+    return [warning.filename for warning in caught if "synchronizing CUDA operation" in str(warning.message)]
+
+
+def synchronizing_calls(function) -> int:
+    """Count the calls PyTorch reports as waiting for the GPU while ``function`` runs."""
+    return len(synchronizing_sites(function))
 
 
 def test_valid_token_layout_lists_valid_keys_and_queries() -> None:
@@ -166,7 +172,7 @@ def test_segments_match_the_document_causal_layout_on_every_shard() -> None:
         documents, shard = packed_documents(generator, 96, longest=11), 32
         valid = documents > 0
         for start in range(0, 96, shard):
-            tokens = ValidTokens.from_documents(documents, start, shard, index_topk=16)
+            tokens = ValidTokens.from_documents(documents, start, shard, index_topk=16, device=CPU)
             query_start, query_count = int(valid[:start].sum()), int(valid[start : start + shard].sum())
             q_lengths, k_lengths = _varlen_segments(documents[valid][None], query_count, query_start)
             assert tokens.keys.tolist() == valid.nonzero().flatten().tolist()
@@ -185,22 +191,46 @@ def test_segments_match_the_document_causal_layout_on_every_shard() -> None:
     ],
 )
 def test_selection_that_is_not_dense_has_no_valid_token_layout(documents: list[int]) -> None:
-    assert ValidTokens.from_documents(torch.tensor(documents), 0, 4, index_topk=2) is None
+    assert ValidTokens.from_documents(torch.tensor(documents), 0, 4, index_topk=2, device=CPU) is None
 
 
 def test_document_ids_need_not_be_small_or_consecutive() -> None:
-    tokens = ValidTokens.from_documents(torch.tensor([10**12, 10**12, 0, 7]), 0, 4, index_topk=2)
+    tokens = ValidTokens.from_documents(torch.tensor([10**12, 10**12, 0, 7]), 0, 4, index_topk=2, device=CPU)
     assert tokens.cu_seqlens_k.tolist() == [0, 2, 3]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_valid_token_layout_reads_the_gpu_once() -> None:
-    documents = packed_documents(torch.Generator().manual_seed(12), 4096, longest=11).cuda()
+def test_layout_from_a_host_copy_does_not_wait_for_the_gpu() -> None:
+    host = packed_documents(torch.Generator().manual_seed(12), 4096, longest=11)
+    ids, valid = (host - 1).clamp_min(0).cuda(), (host > 0).cuda()
+    positions = torch.zeros(4096, dtype=torch.long, device="cuda")
     for index_topk in (16, 4):
-        layout = []
-        build = functools.partial(ValidTokens.from_documents, documents, 0, 4096, index_topk=index_topk)
-        assert synchronizing_calls(lambda: layout.append(build())) == 1
-        assert (layout[0] is None) == (index_topk == 4)
+        layouts = {}
+        # Without a host copy the dense decision reads the device once.
+        for reads, copy in ((1, None), (0, host[None])):
+            build = functools.partial(
+                SequenceLayout.from_tokens, positions, ids, valid, None, index_topk=index_topk, host_documents=copy
+            )
+            assert synchronizing_calls(lambda: layouts.update({reads: build()})) == reads
+        assert layouts[0].dense_selection == layouts[1].dense_selection == (index_topk == 16)
+        if index_topk == 16:
+            for name in ("keys", "queries", "cu_seqlens_q", "cu_seqlens_k"):
+                actual = getattr(layouts[0].valid_tokens, name)
+                assert actual.device.type == "cuda"
+                torch.testing.assert_close(actual, getattr(layouts[1].valid_tokens, name))
+
+
+def test_host_copy_must_match_the_device_documents() -> None:
+    ids, valid = torch.tensor([0, 0, 1, 1]), torch.ones(4, dtype=torch.bool)
+    with pytest.raises(RuntimeError):
+        SequenceLayout.from_tokens(
+            torch.zeros(4, dtype=torch.long),
+            ids,
+            valid,
+            None,
+            index_topk=4,
+            host_documents=torch.tensor([[1, 1, 1, 2]]),
+        )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -229,7 +259,7 @@ def test_flash_segments_attend_within_documents_on_every_shard(backend: str) -> 
         scale=dim**-0.5,
     ).transpose(0, 1)
     for start in range(0, 768, 256):
-        tokens = ValidTokens.from_documents(documents.to(device), start, 256, index_topk=200)
+        tokens = ValidTokens.from_documents(documents.to(device), start, 256, index_topk=200, device=device)
         local = slice(int(valid[:start].sum()), int(valid[: start + 256].sum()))
         actual = kernel(
             q[local],

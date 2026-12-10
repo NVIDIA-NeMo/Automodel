@@ -247,6 +247,7 @@ class MistralLarge4ForConditionalGeneration(MistralLarge4ForCausalLM):
         qkv_format: str = "bshd",
         use_cache: bool = False,
         _mistral_packed_document_ids: torch.Tensor | None = None,
+        _mistral_host_document_ids: torch.Tensor | None = None,
     ) -> CausalLMOutputWithPast | torch.Tensor | tuple[torch.Tensor, ...]:
         """Replace complete image grids and run the existing causal training path.
 
@@ -281,6 +282,8 @@ class MistralLarge4ForConditionalGeneration(MistralLarge4ForCausalLM):
             use_cache: Must be false, as in the causal training path.
             _mistral_packed_document_ids: Prepared integer [batch, local_sequence]
                 document identity for prepared THD execution.
+            _mistral_host_document_ids: Prepared host copy, int64 [batch, sequence], of the
+                valid tokens' 1-based document IDs, 0 for padding.
 
         Returns:
             CausalLMOutputWithPast with FP32 [batch, kept_sequence, vocab] capped logits,
@@ -307,6 +310,7 @@ class MistralLarge4ForConditionalGeneration(MistralLarge4ForCausalLM):
                 qkv_format=qkv_format,
                 use_cache=use_cache,
                 _mistral_packed_document_ids=_mistral_packed_document_ids,
+                _mistral_host_document_ids=_mistral_host_document_ids,
             )
         if pipeline_tensors:
             raise ValueError("Mistral Large 4 PP stage zero does not accept propagated state")
@@ -395,4 +399,5 @@ class MistralLarge4ForConditionalGeneration(MistralLarge4ForCausalLM):
             qkv_format=qkv_format,
             use_cache=use_cache,
             _mistral_packed_document_ids=_mistral_packed_document_ids,
+            _mistral_host_document_ids=_mistral_host_document_ids,
         )

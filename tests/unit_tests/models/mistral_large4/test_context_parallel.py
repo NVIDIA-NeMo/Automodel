@@ -176,6 +176,57 @@ def test_packed_sharding_preserves_documents_padding_targets_and_microbatches(
     if not primary:
         assert local["attention_mask"].shape == ids.shape
     assert batch["input_ids"].shape == (chunks, 10)
+    assert "_mistral_host_document_ids" not in local
+
+
+def packed_batch() -> dict:
+    """Two packed rows of two padded documents each; every document fits the tiny index_topk of 3."""
+    ids = torch.arange(1, 17).reshape(2, 8)
+    return dict(
+        input_ids=ids,
+        labels=ids + 1,
+        seq_lens=torch.tensor([[3, 3], [2, 3]]),
+        seq_lens_padded=torch.tensor([[4, 4], [3, 5]]),
+        qkv_format="thd",
+    )
+
+
+def test_packed_sharding_without_cp_copies_the_valid_documents_to_the_host() -> None:
+    batch = packed_batch()
+    sharder = cp.prepare_packed_cp_inputs(batch, num_chunks=2, shard_primary=True)["cp_sharder"]
+    _, local, _ = sharder.shard_batch(None, None, batch)
+    assert local["_mistral_host_document_ids"].tolist() == [
+        [1, 1, 1, 0, 2, 2, 2, 0],
+        [1, 1, 0, 2, 2, 2, 0, 0],
+    ]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_packed_pipeline_stages_lay_out_attention_without_waiting_for_the_gpu() -> None:
+    from nemo_automodel.components.models.mistral_large4 import attention
+    from tests.unit_tests.models.mistral_large4.test_flash_attention import synchronizing_sites
+
+    parts = [part.cuda() for part in partition_model(make_pipeline_model(dtype=torch.bfloat16), (0, 2, 4))]
+    batch = {name: value.cuda() if isinstance(value, torch.Tensor) else value for name, value in packed_batch().items()}
+    sharder = parts[0].prepare_model_inputs_for_cp(batch, num_chunks=2)["cp_sharder"]
+    _, local, _ = sharder.shard_batch(None, None, batch)
+    local.pop("labels")
+    assert local["_mistral_host_document_ids"].device.type == "cpu"
+    dense = []
+
+    def run() -> None:
+        # The pipeline schedule splits every tensor input into microbatches along the batch dimension.
+        for row in range(2):
+            kwargs = {k: v[row : row + 1] if isinstance(v, torch.Tensor) else v for k, v in local.items()}
+            state = parts[0](**kwargs)
+            kwargs.pop("input_ids")
+            parts[1](*state, **kwargs)
+
+    hook = parts[1].model.register_forward_pre_hook(lambda _, args: dense.append(args[1].dense_selection))
+    run()
+    hook.remove()
+    assert dense == [True, True]
+    assert attention.__file__ not in synchronizing_sites(run)
 
 
 def test_packed_capabilities_and_constructor_rejections() -> None:

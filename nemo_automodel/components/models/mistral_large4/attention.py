@@ -198,20 +198,23 @@ class ValidTokens:
 
     @classmethod
     def from_documents(
-        cls, documents: torch.Tensor, start: int, count: int, *, index_topk: int
+        cls, documents: torch.Tensor, start: int, count: int, *, index_topk: int, device: torch.device
     ) -> "ValidTokens | None":
         """Lay out the valid tokens when every query selects all of its allowed keys.
 
         Args:
-            documents: int64 [key_tokens] 1-based document IDs of the CP-global keys, 0 for padding.
+            documents: int64 [key_tokens] 1-based document IDs of the CP-global keys, 0 for padding,
+                on the compute device or as a host copy.
             start: Global position of the first local token.
             count: Number of local tokens; the valid ones are the local queries.
             index_topk: DSA selection budget per query.
+            device: Compute device, which receives the layout.
 
         Returns:
             The valid tokens, or None when a document has more than ``index_topk`` valid keys or
             is not one contiguous run of them. Both depend on the global keys only, so all CP
-            ranks agree. The host reads the device once; the layout itself stays on the device.
+            ranks agree. The layout is built where ``documents`` live: from a host copy the host
+            never waits for the GPU, and from the compute device it reads the counts back once.
         """
         valid = documents > 0
         position = torch.arange(documents.numel(), device=documents.device)
@@ -243,7 +246,11 @@ class ValidTokens:
         starts = valid.cumsum(0)[torch.argsort(~cut, stable=True)[:segments]] - 1
         cu_seqlens_k = F.pad(starts, (0, 1), value=key_count)
         cu_seqlens_q = cu_seqlens_k.clamp(query_start, query_start + query_count) - query_start
-        return cls(keys, queries, cu_seqlens_q.int(), cu_seqlens_k.int(), max_seqlen_q, max_seqlen_k)
+        # A blocking copy would wait for the device to finish its queued work.
+        layout = (
+            tensor.to(device, non_blocking=True) for tensor in (keys, queries, cu_seqlens_q.int(), cu_seqlens_k.int())
+        )
+        return cls(*layout, max_seqlen_q, max_seqlen_k)
 
 
 @dataclass(frozen=True)
@@ -278,6 +285,7 @@ class SequenceLayout:
         cp_mesh: DeviceMesh | None,
         *,
         index_topk: int,
+        host_documents: torch.Tensor | None = None,
     ) -> "SequenceLayout":
         """Gather CP key metadata and decide whether DSA selection is dense.
 
@@ -287,18 +295,28 @@ class SequenceLayout:
             valid: Bool validity [tokens], CP-local.
             cp_mesh: Optional CP mesh whose ranks hold contiguous shards.
             index_topk: DSA selection budget per query.
+            host_documents: Optional host copy, int64 with CP * tokens elements, of the 1-based
+                key document IDs, 0 for padding.
 
         Returns:
             Layout with CP-global key documents and validity [CP * tokens]. Every CP rank
-            derives the same dense flag from the same global keys, with one host sync.
+            derives the same dense flag from the same global keys. With ``host_documents`` the
+            host decides without waiting for the GPU; otherwise it reads the device once.
         """
         key_ids = gather_tokens(sequence_ids, cp_mesh, differentiable=False)
         key_valid = gather_tokens(valid, cp_mesh, differentiable=False)
         documents = torch.where(key_valid, key_ids + 1, 0)
+        source = documents
+        if host_documents is not None:
+            source = host_documents.reshape(-1)
+            # The device checks the copy against its own keys; the host does not wait for the answer.
+            torch._assert_async((source.to(documents.device, non_blocking=True) == documents).all())
         start = 0 if cp_mesh is None else cp_mesh.get_local_rank() * valid.numel()
         # A query's allowed keys are its document's valid keys up to itself. Padding that
         # splits a document into several runs would separate them into different segments.
-        tokens = ValidTokens.from_documents(documents, start, valid.numel(), index_topk=index_topk)
+        tokens = ValidTokens.from_documents(
+            source, start, valid.numel(), index_topk=index_topk, device=documents.device
+        )
         dense = tokens is not None
         return cls(positions, sequence_ids, valid, cp_mesh, key_ids, key_valid, documents[None], dense, tokens)
 

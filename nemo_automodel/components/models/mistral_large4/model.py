@@ -184,7 +184,7 @@ class MistralLarge4PipelineMixin:
         return inputs, outputs
 
     def _receive_pipeline_state(
-        self, hidden: torch.Tensor, tensors: tuple[torch.Tensor, ...]
+        self, hidden: torch.Tensor, tensors: tuple[torch.Tensor, ...], host_documents: torch.Tensor | None
     ) -> tuple[SequenceLayout, MistralLarge4LayerState]:
         """Decode the prior stage's tensors without detaching differentiable state.
 
@@ -192,6 +192,8 @@ class MistralLarge4PipelineMixin:
             hidden: Compute-dtype residual [batch, sequence, hidden].
             tensors: Remaining boundary tensors in ``_pipeline_boundary_metas``
                 order; no tensor aliases are mutated.
+            host_documents: Optional host copy of the key document IDs, as
+                ``_mistral_host_document_ids`` of ``forward``.
 
         Returns:
             Layout with flattened [tokens] position/document/validity fields,
@@ -221,6 +223,7 @@ class MistralLarge4PipelineMixin:
             valid.bool(),
             self.cp_mesh,
             index_topk=self.config.index_topk,
+            host_documents=host_documents,
         )
         sources = self._pipeline_live_sources(boundary)
         cache = {}
@@ -619,6 +622,7 @@ class MistralLarge4ForCausalLM(MistralLarge4PipelineMixin, HFCheckpointingMixin,
         qkv_format: str = "bshd",
         use_cache: bool = False,
         _mistral_packed_document_ids: torch.Tensor | None = None,
+        _mistral_host_document_ids: torch.Tensor | None = None,
     ) -> CausalLMOutputWithPast | torch.Tensor | tuple[torch.Tensor, ...]:
         """Run causal or document-packed text with capped logits and optional shifted CE.
 
@@ -653,6 +657,9 @@ class MistralLarge4ForCausalLM(MistralLarge4PipelineMixin, HFCheckpointingMixin,
             use_cache: Must be false; incremental generation caches are not supported.
             _mistral_packed_document_ids: Model-prepared integer [batch, local_sequence]
                 document identity for prepared THD. Each microbatch contains one packed row.
+            _mistral_host_document_ids: Model-prepared host copy, int64 [batch, sequence], of
+                the valid tokens' 1-based document IDs, 0 for padding. With it the layout is
+                decided on the host, which then never waits for the GPU.
 
         Returns:
             CausalLMOutputWithPast with capped logits [batch, kept_sequence, vocab],
@@ -681,7 +688,7 @@ class MistralLarge4ForCausalLM(MistralLarge4PipelineMixin, HFCheckpointingMixin,
             if self.model.embed_tokens is None:
                 if input_ids is None or inputs_embeds is not None:
                     raise ValueError("Non-first Mistral Large 4 PP stages require positional residual and state")
-                layout, state = self._receive_pipeline_state(input_ids, pipeline_tensors)
+                layout, state = self._receive_pipeline_state(input_ids, pipeline_tensors, _mistral_host_document_ids)
                 batch, length = input_ids.shape[:2]
                 hidden, state = self.model(input_ids.flatten(0, 1), layout, state)
                 return self._finish_pipeline_stage(hidden.reshape(batch, length, -1), layout, state)
@@ -766,6 +773,7 @@ class MistralLarge4ForCausalLM(MistralLarge4PipelineMixin, HFCheckpointingMixin,
             valid,
             self.cp_mesh,
             index_topk=self.config.index_topk,
+            host_documents=_mistral_host_document_ids,
         )
         hidden, state = self.model(hidden.reshape(count, -1), layout)
         hidden = hidden.reshape(batch, length, -1)
