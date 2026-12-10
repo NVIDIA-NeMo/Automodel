@@ -1,0 +1,136 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Fine-tune attention, Mamba inputs, and shared experts on Spider. The three
+# commented blocks add routed experts. Prepare data/spider/ as shown in the tutorial.
+# Run: automodel examples/llm_finetune/nemotron/nemotron_nano_v3_5_lightning_spider_lora_nvfp4.yaml --nproc-per-node 1
+
+recipe: TrainFinetuneRecipeForNextTokenPrediction
+
+step_scheduler:
+  global_batch_size: 8
+  local_batch_size: 2
+  ckpt_every_steps: 100
+  val_every_steps: 25
+  max_steps: 100
+
+dist_env:
+  backend: nccl
+  timeout_minutes: 5
+
+seed: 42
+
+model:
+  _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_pretrained
+  pretrained_model_name_or_path: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4
+  num_nextn_predict_layers: 0
+  backend:
+    _target_: nemo_automodel.components.models.common.BackendConfig
+    attn: te
+    linear: torch
+    rms_norm: torch_fp32
+    experts: torch_mm
+    dispatcher: torch
+
+compile:
+  enabled: false
+
+checkpoint:
+  enabled: true
+  checkpoint_dir: checkpoints/lightning-spider
+  model_save_format: safetensors
+  save_consolidated: final
+  # Export separate up/down factors for each routed expert.
+  # v4_compatible: true
+
+peft:
+  _target_: nemo_automodel.components._peft.lora.PeftConfig
+  expert_weight_format: nvfp4
+  target_modules: [q_proj, k_proj, v_proj, o_proj, in_proj, shared_experts.up_proj, shared_experts.down_proj]
+  # Replace the line above to also train the routed experts.
+  # target_modules: [q_proj, k_proj, v_proj, o_proj, in_proj, shared_experts.up_proj, shared_experts.down_proj, experts]
+  dim: 16
+  alpha: 32
+  lora_dtype: bfloat16
+  use_triton: false
+  use_memory_efficient_lora: false
+
+distributed:
+  strategy: fsdp2
+  dp_size: 1
+  tp_size: 1
+  cp_size: 1
+  ep_size: 1
+  sequence_parallel: false
+  activation_checkpointing: false
+
+loss_fn:
+  _target_: nemo_automodel.components.loss.masked_ce.MaskedCrossEntropy
+
+dataset: &spider_dataset
+  _target_: nemo_automodel.components.datasets.llm.chat_dataset.ChatDataset
+  path_or_dataset_id: data/spider/train.jsonl
+  seq_length: 2048
+  padding: false
+  truncation: false
+  mask_generation_prompt: true
+  mask_reasoning_content: true
+  chat_template_kwargs:
+    enable_thinking: false
+    truncate_history_thinking: false
+
+validation_dataset:
+  <<: *spider_dataset
+  path_or_dataset_id: data/spider/validation.jsonl
+
+packed_sequence:
+  packed_sequence_size: 0
+
+dataloader: &spider_loader
+  _target_: torchdata.stateful_dataloader.StatefulDataLoader
+  collate_fn:
+    _target_: nemo_automodel.components.datasets.utils.default_collater
+    pad_seq_len_divisible: 128
+  # The preparation step shuffles the training questions once with a fixed seed.
+  shuffle: false
+  drop_last: false
+  num_workers: 0
+
+validation_dataloader:
+  <<: *spider_loader
+  batch_size: 8
+
+optimizer:
+  _target_: transformer_engine.pytorch.optimizers.fused_adam.FusedAdam
+  betas: [0.9, 0.95]
+  eps: 1.0e-8
+  lr: 2.0e-4
+  weight_decay: 0.01
+  master_weights: true
+  store_param_remainders: true
+  exp_avg_dtype: torch.bfloat16
+  exp_avg_sq_dtype: torch.bfloat16
+  # Use one tenth of the base learning rate for routed expert factors.
+  # param_group_overrides:
+  #   - pattern: '\.experts\.lora_'
+  #     lr_mult: 0.1
+
+lr_scheduler:
+  lr_decay_style: constant
+  lr_warmup_steps: 0
+
+ci:
+  # This tutorial reads the local JSONL files produced in the guide.
+  nemo_ci_schedule: skipped
+  cluster_tag: gb300
