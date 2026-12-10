@@ -300,8 +300,12 @@ class MistralLarge4Block(nn.Module):
     ) -> None:
         super().__init__()
         self.self_attn = MistralLarge4Attention(config, backend, layer_idx=layer_idx, dtype=dtype)
-        self.input_layernorm = MistralLarge4RMSNorm(config.hidden_size, eps=config.rms_norm_eps, dtype=dtype)
-        self.post_attention_layernorm = MistralLarge4RMSNorm(config.hidden_size, eps=config.rms_norm_eps, dtype=dtype)
+        self.input_layernorm = MistralLarge4RMSNorm(
+            config.hidden_size, eps=config.rms_norm_eps, dtype=dtype, compile_norm=backend.compile_norm
+        )
+        self.post_attention_layernorm = MistralLarge4RMSNorm(
+            config.hidden_size, eps=config.rms_norm_eps, dtype=dtype, compile_norm=backend.compile_norm
+        )
         is_moe = layer_idx >= config.first_k_dense_replace
         self.moe_config = (
             MoEConfig(
@@ -387,7 +391,9 @@ class MistralLarge4Model(nn.Module):
         self.layers = nn.ModuleList(
             [MistralLarge4Block(config, backend, layer_idx=i, dtype=dtype) for i in range(config.num_hidden_layers)]
         )
-        self.norm = MistralLarge4RMSNorm(config.hidden_size, eps=config.rms_norm_eps, dtype=dtype)
+        self.norm = MistralLarge4RMSNorm(
+            config.hidden_size, eps=config.rms_norm_eps, dtype=dtype, compile_norm=backend.compile_norm
+        )
         self._last_consumers = {
             source: max(i for i, s in enumerate(config.kv_source_layers) if s == source)
             for layer, source in enumerate(config.kv_source_layers)

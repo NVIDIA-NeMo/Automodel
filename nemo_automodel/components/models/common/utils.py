@@ -722,8 +722,8 @@ class BackendConfig:
             mixing chain is compiled as well. Compiled numerics are allclose to eager but
             not bitwise-identical.
         compile_norm: torch.compile the fp32 RMSNorm chain of models that opt in
-            (currently Kimi K3, DeepSeek V4.1, GLM-5.3-Flash decoder/final norms and Inkling 2),
-            fusing cast/pow/mean/rsqrt/mul into one kernel.
+            (currently Kimi K3, DeepSeek V4.1, GLM-5.3-Flash decoder/final norms, Inkling 2 and
+            Mistral Large 4), fusing cast/pow/mean/rsqrt/mul into one kernel.
             Inkling 2 compiles its other FP32 chains with it as well (depth mixture, message
             controllers, short convolutions, clipping and the expert activation).
             Same lazy once-per-process pattern as ``compile_situ``; numerics are

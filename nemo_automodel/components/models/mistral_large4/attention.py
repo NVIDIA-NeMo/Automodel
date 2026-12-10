@@ -38,7 +38,9 @@ from nemo_automodel.components.models.mistral_large4.rope_utils import (
     FP32LayerNorm,
     MistralLarge4RMSNorm,
     SSMax,
+    append_rotary_key,
     apply_interleaved_rope,
+    rotate_and_scale_query,
 )
 
 _INDEXER_NORM_EPS = 1e-6
@@ -280,7 +282,9 @@ class MistralLarge4Attention(nn.Module):
                 bias=False,
                 dtype=dtype,
             )
-            self.kv_a_layernorm = MistralLarge4RMSNorm(config.kv_lora_rank, eps=config.rms_norm_eps, dtype=dtype)
+            self.kv_a_layernorm = MistralLarge4RMSNorm(
+                config.kv_lora_rank, eps=config.rms_norm_eps, dtype=dtype, compile_norm=backend.compile_norm
+            )
         self.kv_b_proj = nn.Linear(
             config.kv_lora_rank,
             config.num_attention_heads * (self.nope_dim + config.v_head_dim),
@@ -342,9 +346,11 @@ class MistralLarge4Attention(nn.Module):
             query_tables = (tables[0][tokens.queries], tables[1][tokens.queries])
             positions = positions[tokens.queries]
         q = self.q_proj(query_input).unflatten(-1, (c.num_attention_heads, c.head_dim))
+        log_positions = (positions.float() + 1).log()
         if self.use_rope:
-            q = torch.cat((q[..., : self.nope_dim], apply_interleaved_rope(q[..., self.nope_dim :], query_tables)), -1)
-        q = self.ssmax(q, (positions.float() + 1).log())
+            q = rotate_and_scale_query(q, query_tables, self.ssmax.s, self.ssmax.b, log_positions)
+        else:
+            q = self.ssmax(q, log_positions)
         # Checked on every forward, also when a dense selection skips the indexer.
         if self.indexer is not None and any(p.requires_grad for p in self.indexer.parameters()):
             raise ValueError("DSA indexer must remain frozen until its training objective is specified")
@@ -367,7 +373,7 @@ class MistralLarge4Attention(nn.Module):
         kv = self.kv_b_proj(key_input).unflatten(-1, (c.num_attention_heads, self.nope_dim + c.v_head_dim))
         k, v = kv.split((self.nope_dim, c.v_head_dim), -1)
         if self.use_rope:
-            k = torch.cat((k, key_tail[:, None].expand(-1, c.num_attention_heads, -1)), -1)
+            k = append_rotary_key(k, key_tail)
         # Transport equal-sized shards before selecting CP-global keys. Keep the
         # reference SDPA operand layout, including when the gather is local.
         # FlashAttention without CP already holds the valid keys and reads strided K/V.

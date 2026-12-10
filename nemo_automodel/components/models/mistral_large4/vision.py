@@ -200,11 +200,11 @@ class _VisionMLP(nn.Module):
 class MistralLarge4VisionBlock(nn.Module):
     """A single native Pixtral block and FSDP/recomputation boundary."""
 
-    def __init__(self, config: MistralLarge4VisionConfig, *, dtype: torch.dtype) -> None:
+    def __init__(self, config: MistralLarge4VisionConfig, *, dtype: torch.dtype, compile_norm: bool) -> None:
         super().__init__()
-        self.attention_norm = MistralLarge4RMSNorm(config.hidden_size, eps=1e-5, dtype=dtype)
+        self.attention_norm = MistralLarge4RMSNorm(config.hidden_size, eps=1e-5, dtype=dtype, compile_norm=compile_norm)
         self.attention = _VisionAttention(config, dtype=dtype)
-        self.ffn_norm = MistralLarge4RMSNorm(config.hidden_size, eps=1e-5, dtype=dtype)
+        self.ffn_norm = MistralLarge4RMSNorm(config.hidden_size, eps=1e-5, dtype=dtype, compile_norm=compile_norm)
         self.feed_forward = _VisionMLP(config, dtype=dtype)
 
     def forward(self, x: torch.Tensor, angles: torch.Tensor, attend: ImageAttention) -> torch.Tensor:
@@ -237,10 +237,13 @@ class MistralLarge4VisionEncoder(nn.Module):
             bias=False,
             dtype=dtype,
         )
-        self.ln_pre = MistralLarge4RMSNorm(config.hidden_size, eps=1e-5, dtype=dtype)
+        self.ln_pre = MistralLarge4RMSNorm(config.hidden_size, eps=1e-5, dtype=dtype, compile_norm=backend.compile_norm)
         self.transformer = nn.Module()
         self.transformer.layers = nn.ModuleList(
-            [MistralLarge4VisionBlock(config, dtype=dtype) for _ in range(config.num_hidden_layers)]
+            [
+                MistralLarge4VisionBlock(config, dtype=dtype, compile_norm=backend.compile_norm)
+                for _ in range(config.num_hidden_layers)
+            ]
         )
 
     def forward(self, pixels: list[torch.Tensor]) -> tuple[torch.Tensor, ...]:
