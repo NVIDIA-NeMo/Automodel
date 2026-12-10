@@ -49,9 +49,9 @@ ranks that hold the most-used experts, so the MedPix recipe uses EP16, which spr
 tokens over more experts.
 Both SFT recipes use full activation checkpointing and keep the DSA indexer frozen.
 When every document in a batch is one contiguous run of at most 2,048 valid tokens, DSA selects
-every allowed key, so no backend runs the indexer. In that case `backend.attn: fa4`, or `fa3` on
-H100, runs FlashAttention on the valid tokens only. Batches with a longer document, or with padding
-inside a document, keep the indexer and masked SDPA.
+every allowed key, so no backend runs the indexer. In that case `backend.attn: fa4` runs
+FlashAttention on the valid tokens only. Batches with a longer document, or with padding inside a
+document, keep the indexer and masked SDPA.
 Both recipes freeze the vision tower.
 W&B is opt-in: set `wandb.enable: true` and configure your entity and project when launching.
 With TP1, the data-parallel degree for batch accounting is `world_size / (PP * CP)`.

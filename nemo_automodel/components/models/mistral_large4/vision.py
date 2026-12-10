@@ -17,9 +17,9 @@
 The released tower uses FP32 interleaved axial rotation and BF16 source weights.
 Packing images once per forward keeps FSDP collective counts independent of the
 number of images on a rank. Attention remains isolated between images: SDPA with an
-image-membership mask reproduces the released numerics, and the "fa3" and "fa4"
-backends run one FlashAttention varlen segment per image, so their cost grows with
-each image's size rather than with all packed tokens.
+image-membership mask reproduces the released numerics, and the "fa4" backend
+runs one FlashAttention varlen segment per image, so its cost grows with each
+image's size rather than with all packed tokens.
 """
 
 import functools
@@ -30,8 +30,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from nemo_automodel.components.attention.utils import initialize_attn_module_and_func
 from nemo_automodel.components.models.common import BackendConfig
-from nemo_automodel.components.models.mistral_large4.attention import flash_varlen_attention
 from nemo_automodel.components.models.mistral_large4.rope_utils import MistralLarge4RMSNorm
 
 # Attention of [tokens, heads, head_dim] queries, keys and values within each packed image.
@@ -228,7 +228,12 @@ class MistralLarge4VisionEncoder(nn.Module):
     def __init__(self, config: MistralLarge4VisionConfig, *, backend: BackendConfig, dtype: torch.dtype) -> None:
         super().__init__()
         self.config = config
-        self.attn_backend = backend.attn
+        self.flash_attention: Callable[..., torch.Tensor] | None = None
+        if backend.attn == "fa4":
+            head_dim = config.hidden_size // config.num_attention_heads
+            _, self.flash_attention = initialize_attn_module_and_func(
+                backend.attn, config.num_attention_heads, head_dim, head_dim, head_dim**-0.5
+            )
         self.patch_conv = nn.Conv2d(
             config.num_channels,
             config.hidden_size,
@@ -290,23 +295,14 @@ class MistralLarge4VisionEncoder(nn.Module):
             device: Device of the packed tokens.
 
         Returns:
-            On the "fa3" and "fa4" backends, FlashAttention varlen with one segment per image,
+            On the "fa4" backend, FlashAttention varlen with one segment per image,
             which forms no [tokens, tokens] mask; otherwise SDPA with the image membership mask.
         """
-        if self.attn_backend in ("fa3", "fa4"):
+        if self.flash_attention is not None:
             bounds = F.pad(torch.tensor(lengths, dtype=torch.int32).cumsum(0, dtype=torch.int32), (1, 0))
             # A blocking copy would wait for the device to finish its queued work.
             bounds = bounds.to(device, non_blocking=True)
-            return functools.partial(
-                flash_varlen_attention,
-                cu_seqlens_q=bounds,
-                cu_seqlens_k=bounds,
-                max_seqlen_q=max(lengths),
-                max_seqlen_k=max(lengths),
-                scale=(self.config.hidden_size // self.config.num_attention_heads) ** -0.5,
-                causal=False,
-                backend=self.attn_backend,
-            )
+            return functools.partial(self.flash_attention, causal=False, cu_seqlens_q=bounds, max_seqlen_q=max(lengths))
         image_ids = torch.cat([torch.full((length,), i, device=device) for i, length in enumerate(lengths)])
         return functools.partial(_masked_image_attention, keep=image_ids[:, None] == image_ids[None, :])
 

@@ -497,7 +497,7 @@ class MistralLarge4ForCausalLM(MistralLarge4PipelineMixin, HFCheckpointingMixin,
         # dtype, as released). Only torch_fp32 is accepted, so another requested kernel is
         # rejected instead of silently ignored.
         if (
-            self.backend.attn not in ("sdpa", "tilelang", "fa3", "fa4")
+            self.backend.attn not in ("sdpa", "tilelang", "fa4")
             or self.backend.linear != "torch"
             or self.backend.rms_norm != "torch_fp32"
             or self.backend.rope != "torch"
@@ -507,7 +507,7 @@ class MistralLarge4ForCausalLM(MistralLarge4PipelineMixin, HFCheckpointingMixin,
             or self.backend.te_fp8 is not None
         ):
             raise ValueError(
-                "Large 4 requires sdpa, tilelang, fa3 or fa4, torch linear/rope, torch_fp32 RMSNorm, torch/torch or torch_mm with torch/hybridep experts/dispatcher, and no FP8 compute or RoPE fusion"
+                "Large 4 requires sdpa, tilelang or fa4, torch linear/rope, torch_fp32 RMSNorm, torch/torch or torch_mm with torch/hybridep experts/dispatcher, and no FP8 compute or RoPE fusion"
             )
         dtype = dtype_from_str(config.dtype, torch.float32)
         if dtype not in (torch.float32, torch.bfloat16):
@@ -516,7 +516,7 @@ class MistralLarge4ForCausalLM(MistralLarge4PipelineMixin, HFCheckpointingMixin,
             dtype != torch.bfloat16 or config.kv_lora_rank != 512 or config.qk_rope_head_dim != 64
         ):
             raise ValueError("Mistral TileLang requires BF16, kv_lora_rank=512 and qk_rope_head_dim=64")
-        if self.backend.attn in ("fa3", "fa4") and dtype != torch.bfloat16:
+        if self.backend.attn == "fa4" and dtype != torch.bfloat16:
             raise ValueError("Mistral FlashAttention requires BF16")
         if self.backend.dispatcher == "hybridep" and dtype != torch.bfloat16:
             raise ValueError("Mistral HybridEP requires BF16 model storage and compute")
