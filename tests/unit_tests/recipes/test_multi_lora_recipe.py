@@ -32,6 +32,7 @@ from nemo_automodel.components.checkpoint.checkpointing import Checkpointer, Che
 from nemo_automodel.components.config.loader import ConfigNode
 from nemo_automodel.components.loss.masked_ce import MaskedCrossEntropy
 from nemo_automodel.components.optim.optimizer import build_optimizer_config
+from nemo_automodel.components.training.step_scheduler import StepScheduler
 from nemo_automodel.recipes.llm._multi_lora_config import (
     ADAPTER_ROWS_KEY,
     AdapterBatchLoader,
@@ -253,3 +254,52 @@ def test_saved_adapters_load_through_the_single_lora_path(tmp_path: Path, proces
         expected = recipe.adapter_slots.slot_state_dict(slot)
         torch.testing.assert_close(restored.q_proj.lora_A.weight, expected["q_proj.lora_A.weight"], rtol=0, atol=0)
         torch.testing.assert_close(restored.q_proj.lora_B.weight, expected["q_proj.lora_B.weight"], rtol=0, atol=0)
+
+
+def numbered_rows(num_rows: int, first: int) -> list[dict[str, torch.Tensor]]:
+    """A dataset of one-token rows whose token is the row's number, counted from ``first``."""
+    return [
+        {"input_ids": torch.tensor([first + row]), "labels": torch.tensor([first + row])} for row in range(num_rows)
+    ]
+
+
+def test_every_epoch_draws_a_new_order_of_every_adapter_dataset():
+    """The scheduler's epoch must reach every adapter's sampler, or every epoch replays the first one."""
+    sizes = {"long": (12, 100), "short": (8, 200)}
+    adapters = [
+        {
+            "name": name,
+            "rank": 4,
+            "alpha": 8,
+            "lr": 1e-4,
+            "dataset": {"_target_": f"{__name__}.numbered_rows", "num_rows": num_rows, "first": first},
+        }
+        for name, (num_rows, first) in sizes.items()
+    ]
+    config = MultiLoRAConfigView(
+        ConfigNode({"step_scheduler": {"local_batch_size": 4}, "adapters": adapters})
+    ).dataloader
+    loader = config.build(dp_rank=0, dp_world_size=1, tokenizer=SimpleNamespace(pad_token_id=PAD))
+    num_epochs = 4
+    scheduler = StepScheduler(
+        global_batch_size=4, local_batch_size=4, dp_size=1, dataloader=loader, num_epochs=num_epochs
+    )
+
+    # Rows each adapter contributes in each epoch, in order; the short dataset sets the epoch length.
+    orders: dict[str, list[list[int]]] = {name: [] for name in sizes}
+    for epoch in scheduler.epochs:
+        scheduler.set_epoch(epoch)
+        epoch_rows = {name: [] for name in sizes}
+        for batches in scheduler:
+            for batch in batches:
+                tokens = batch["input_ids"][:, 0].tolist()
+                epoch_rows["long"] += tokens[:2]
+                epoch_rows["short"] += tokens[2:]
+        for name, rows in epoch_rows.items():
+            orders[name].append(rows)
+
+    for name, (num_rows, first) in sizes.items():
+        assert len(orders[name]) == num_epochs
+        assert all(len(rows) == 8 for rows in orders[name])
+        assert all(rows != orders[name][0] for rows in orders[name][1:]), name
+        assert set().union(*orders[name]) == set(range(first, first + num_rows)), name

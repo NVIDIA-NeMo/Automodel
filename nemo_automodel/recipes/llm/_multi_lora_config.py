@@ -168,6 +168,16 @@ class AdapterBatchLoader:
         self._pad_token_id = pad_token_id
         self._ignore_index = ignore_index
 
+    @property
+    def sampler(self) -> AdapterBatchLoader:
+        """This loader: ``StepScheduler.set_epoch`` sets the epoch through ``dataloader.sampler.set_epoch``."""
+        return self
+
+    def set_epoch(self, epoch: int) -> None:
+        """Give every adapter's sampler the epoch, so that each epoch draws a new order of every dataset."""
+        for loader in self._loaders.values():
+            loader.sampler.set_epoch(epoch)  # type: ignore[attr-defined]
+
     def __len__(self) -> int:
         """Number of merged batches of one epoch."""
         return min(len(loader) for loader in self._loaders.values())  # type: ignore[arg-type]
