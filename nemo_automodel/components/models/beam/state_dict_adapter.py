@@ -38,7 +38,7 @@ _NVFP4_PARAM_SUFFIX = {ckpt: param for param, ckpt in _NVFP4_CHECKPOINT_SUFFIX.i
 _NVFP4_PROJECTIONS = {"gate_and_up_projs": ("gate_proj", "up_proj"), "down_projs": ("down_proj",)}
 
 if TYPE_CHECKING:
-    from transformers.models.beam import BeamConfig
+    from nemo_automodel.components.models.beam.config import BeamConfig
 
 
 class BeamStateDictAdapter(Qwen3MoeStateDictAdapter):

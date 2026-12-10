@@ -32,7 +32,10 @@ from transformers.cache_utils import Cache
 from transformers.modeling_outputs import MoeModelOutputWithPast
 
 from nemo_automodel.components.distributed.mesh import MeshContext
-from nemo_automodel.components.models.common.packing import flatten_packed_sequence_metadata
+from nemo_automodel.components.models.common.packing import (
+    flatten_packed_sequence_metadata,
+    root_packed_metadata_entry,
+)
 from nemo_automodel.shared.import_utils import safe_import_from
 
 if TYPE_CHECKING:
@@ -484,6 +487,8 @@ def apply_packing_adapters(model: nn.Module, *, mesh: MeshContext | None = None)
     model.validate_packed_attention_backend = MethodType(_validate_backend, model)
     model._nemo_unpacked_forward = model.forward
     model.forward = MethodType(_root_forward, model)
+    # The root translates packing metadata before the remote backbone runs.
+    model.packed_metadata_entry_module = MethodType(root_packed_metadata_entry, model)
     backbone = model.model
     backbone._nemo_unpacked_forward = backbone.forward
     backbone.forward = MethodType(_backbone_forward, backbone)

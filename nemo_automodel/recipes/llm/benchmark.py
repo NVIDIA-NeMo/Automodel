@@ -29,7 +29,11 @@ from nemo_automodel.components.training.utils import (
     prepare_for_final_backward,
     prepare_for_grad_accumulation,
 )
-from nemo_automodel.components.utils.flops_utils import calculate_mfu, get_flops_formula_for_hf_config
+from nemo_automodel.components.utils.flops_utils import (
+    calculate_mfu,
+    config_without_unbuilt_mtp,
+    get_flops_formula_for_hf_config,
+)
 from nemo_automodel.recipes.llm.train_ft import TrainFinetuneRecipeForNextTokenPrediction
 
 logger = logging.getLogger(__name__)
@@ -187,11 +191,6 @@ class BenchmarkingRecipeForNextTokenPrediction(TrainFinetuneRecipeForNextTokenPr
             # Call parent setup
             super().setup()
 
-        # Store wandb run object if initialized by parent
-        import wandb
-
-        self.wandb_run = wandb.run
-
         # Clear validation dataloader (not needed for benchmarking)
         self.val_dataloader = None
 
@@ -205,6 +204,8 @@ class BenchmarkingRecipeForNextTokenPrediction(TrainFinetuneRecipeForNextTokenPr
             get_text_config = getattr(flops_config, "get_text_config", None)
             if callable(get_text_config):
                 flops_config = get_text_config()
+        # Do not count MTP modules the config declares but the built model does not run.
+        flops_config = config_without_unbuilt_mtp(flops_config, self.model_parts[0])
         flops_formula = get_flops_formula_for_hf_config(flops_config)
         if flops_formula is None:
             raise ValueError(
@@ -646,18 +647,18 @@ class BenchmarkingRecipeForNextTokenPrediction(TrainFinetuneRecipeForNextTokenPr
                         ["Sequence Length", self._bench_seq_len],
                     ],
                 )
-                wandb.log({"benchmark_summary": summary_table})
-
-                # Also log as scalar metrics for easy filtering
-                wandb.log(
+                # Append one summary row even when a reused run is ahead of the benchmark.
+                self.wandb_run.log(
                     {
+                        "benchmark_summary": summary_table,
                         "summary/avg_iter_time_seconds": avg_iter_time,
                         "summary/avg_mfu_percent": mfu,
                         "summary/flops_scope": self._bench_flops_scope,
                         "summary/training_time_seconds": iter_time,
                         "summary/tflops_total": self.tflops,
                         "summary/tflops_per_gpu": self.tflops / self.dist_env.world_size,
-                    }
+                    },
+                    step=None,
                 )
 
             if self.trackio_logger is not None:
@@ -682,9 +683,7 @@ class BenchmarkingRecipeForNextTokenPrediction(TrainFinetuneRecipeForNextTokenPr
 
         # Finish wandb run
         if self.wandb_run is not None and rank == 0:
-            import wandb
-
-            wandb.finish()
+            self.wandb_run.finish()
         if self.trackio_logger is not None:
             self.trackio_logger.finish()
 

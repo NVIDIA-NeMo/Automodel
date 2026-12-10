@@ -90,9 +90,13 @@ def test_hellaswag_64layer_pp_loss_and_gradients(
     gradients use production implementations. This is not a multi-process test.
     """
     repo = Path(__file__).resolve().parents[4]
-    # The PP8 HellaSwag recipe this model ships is the LoRA one. The full-parameter case takes the same data,
-    # loader, loss and pipeline settings from it and leaves the adapter out.
-    recipe = load_yaml_config(repo / "examples/llm_finetune/ergo/ergo_hellaswag_lora_pp.yaml")
+    # The LoRA recipe supplies the data, loader, loss and adapter settings; it runs without pipeline stages,
+    # so the stage-patching flags come from the PP2 full-parameter recipe. The full-parameter case leaves the
+    # adapter out.
+    recipe = load_yaml_config(repo / "examples/llm_finetune/ergo/ergo_hellaswag_lora_ep32.yaml")
+    pipeline = load_yaml_config(
+        repo / "examples/llm_finetune/ergo/ergo_hellaswag_sft_pp2_ep64.yaml"
+    ).distributed.pipeline
     rows = Dataset.from_list(
         [
             {"ctx": "Hello world", "endings": ["one", "two", "three", "four"], "label": "1"},
@@ -148,8 +152,8 @@ def test_hellaswag_64layer_pp_loss_and_gradients(
             schedule,
             torch.device("cpu"),
             layers_per_stage=4 if schedule == "interleaved1f1b" else 8,
-            patch_inner_model=recipe.distributed.pipeline.patch_inner_model,
-            patch_causal_lm_model=recipe.distributed.pipeline.patch_causal_lm_model,
+            patch_inner_model=pipeline.patch_inner_model,
+            patch_causal_lm_model=pipeline.patch_causal_lm_model,
         )
         parts.extend(local)
     parts.sort(key=lambda part: int(next(iter(part.model.layers))))
