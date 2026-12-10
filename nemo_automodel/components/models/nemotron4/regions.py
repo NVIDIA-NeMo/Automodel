@@ -15,7 +15,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from functools import lru_cache, partial
-from itertools import count
 from types import FunctionType
 from typing import NamedTuple
 
@@ -23,8 +22,6 @@ import torch
 import torch.nn.functional as F
 
 Chain = Callable[..., torch.Tensor | tuple[torch.Tensor, ...]]
-
-_code_numbers = count()
 
 
 class InputOnlyRegion(torch.autograd.Function):
@@ -85,7 +82,7 @@ def _with_own_code(function: Chain) -> Chain:
     def call(*inputs: torch.Tensor | tuple[torch.Tensor, ...]) -> torch.Tensor | tuple[torch.Tensor, ...]:
         return function(*inputs)
 
-    code = call.__code__.replace(co_name=f"{call.__name__}_{next(_code_numbers)}")
+    code = call.__code__.replace(co_name=f"{call.__name__}_{id(function)}")
     return FunctionType(code, call.__globals__, code.co_name, None, call.__closure__)
 
 

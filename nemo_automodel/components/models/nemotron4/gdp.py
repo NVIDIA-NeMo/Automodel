@@ -10,6 +10,7 @@ values, and then reads ``S^T q``. Keys and queries are L2-normalized and the que
 
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass
 
 import torch
@@ -241,42 +242,41 @@ def _gated_delta_product_fla(
     return output.view(*query.shape[:3], -1)
 
 
-_cudnn_gdp_warm: set[tuple[torch.device, int, int, int, int, bool]] = set()
-
-
-def _warm_up_cudnn_gdp(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, with_backward: bool) -> None:
-    """Build both cuDNN GDP kernels of this head count before the first real call.
+@functools.cache
+def _warm_up_cudnn_gdp(
+    device: torch.device, heads: int, key_dim: int, value_dim: int, num_householder: int, with_backward: bool
+) -> None:
+    """Build both cuDNN GDP kernels of this head count before the first real call; runs once per argument set.
 
     The kernel has two strategies per direction, each compiled at its first use in the process for a head count
     (4 to 12 seconds each). It cuts the segments into pieces when ``SMs // (segments * heads)`` is at least 3
     (forward) or 2 (backward) and runs one item per segment and head otherwise, so which one a packed row takes
     depends on its number of documents. Without this the builds land in whichever training steps first meet each
-    kind of row. Two calls with the shapes of the first real call reach both: one segment, and more segments than
-    the device has SMs per head.
+    kind of row. Two calls of one token per segment reach both: one segment, and more segments than the device
+    has SMs per head.
 
     Args:
-        query: BF16 CUDA tensor of shape [batch, sequence, heads, key_dim]; only its shape and device are used.
-        key: BF16 CUDA tensor of shape [batch, sequence * num_householder, heads, key_dim]; shape only.
-        value: BF16 CUDA tensor of shape [batch, sequence * num_householder, heads, value_dim]; shape only.
+        device: CUDA device of the real call.
+        heads: Number of heads.
+        key_dim: Head dimension of the query and key.
+        value_dim: Head dimension of the value.
+        num_householder: Number of Householder updates per token.
         with_backward: Whether to build the backward kernels as well.
     """
-    tokens = query.shape[0] * query.shape[1]
-    heads = query.shape[2]
-    num_householder = key.shape[1] // query.shape[1]
-    scale = query.shape[-1] ** -0.5
-    many = min(torch.cuda.get_device_properties(query.device).multi_processor_count // heads + 1, tokens)
+    scale = key_dim**-0.5
+    many = torch.cuda.get_device_properties(device).multi_processor_count // heads + 1
     # The operators are called directly, without autograd: a backward pass here would run inside the
     # recomputation of a checkpointed block.
-    with torch.no_grad(), torch.cuda.device(query.device):
-        inputs = (
-            query.new_zeros(tokens, heads, query.shape[-1]),
-            key.new_zeros(tokens * num_householder, heads, key.shape[-1]),
-            value.new_zeros(tokens * num_householder, heads, value.shape[-1]),
-            query.new_zeros(tokens, heads, dtype=torch.float32),
-            key.new_zeros(tokens * num_householder, heads),
-        )
+    with torch.no_grad(), torch.cuda.device(device):
         for segments in (1, many):
-            offsets = (torch.arange(segments + 1, device=query.device) * tokens // segments).to(torch.int32)
+            inputs = (
+                torch.zeros(segments, heads, key_dim, dtype=torch.bfloat16, device=device),
+                torch.zeros(segments * num_householder, heads, key_dim, dtype=torch.bfloat16, device=device),
+                torch.zeros(segments * num_householder, heads, value_dim, dtype=torch.bfloat16, device=device),
+                torch.zeros(segments, heads, dtype=torch.float32, device=device),
+                torch.zeros(segments * num_householder, heads, dtype=torch.bfloat16, device=device),
+            )
+            offsets = torch.arange(segments + 1, dtype=torch.int32, device=device)
             arguments = (*inputs, offsets, num_householder, scale)
             output = torch.ops.cudnn.gated_delta_product_fwd(*arguments, use_qk_l2norm_in_kernel=True)[0]
             if with_backward:
@@ -395,10 +395,7 @@ def _gated_delta_product_cudnn(
     if offsets is None:
         offsets = torch.arange(0, (batch + 1) * sequence, sequence, device=query.device, dtype=torch.int32)
     with_backward = torch.is_grad_enabled()
-    warm = (query.device, heads, query.shape[-1], value.shape[-1], num_householder, with_backward)
-    if warm not in _cudnn_gdp_warm:
-        _cudnn_gdp_warm.add(warm)
-        _warm_up_cudnn_gdp(query, key, value, with_backward)
+    _warm_up_cudnn_gdp(query.device, heads, query.shape[-1], value.shape[-1], num_householder, with_backward)
     # cuDNN compiles its plan for the CUDA device that is current when the plan is built and launches it on the
     # tensors' device. Making the tensors' device current for the call keeps the two equal when the module is not
     # on the process's current device; it is a thread-local device switch, not a stream synchronization.
