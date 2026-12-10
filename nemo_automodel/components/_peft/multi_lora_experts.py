@@ -487,12 +487,12 @@ class MultiLoRAGroupedExpertsDeepEP(GroupedExpertsDeepEP):
             self.gate_up_proj_bias = base.gate_up_proj_bias
             self.down_proj_bias = base.down_proj_bias
 
-        # Copy DeepEP state from base (set by init_token_dispatcher, not __init__)
-        self.n_routed_experts = getattr(base, "n_routed_experts", self.config.n_routed_experts)
-        self.ep_size = getattr(base, "ep_size", 1)
-        self.ep_rank = getattr(base, "ep_rank", 0)
-        self.token_dispatcher = getattr(base, "token_dispatcher", None)
-        self.use_mxfp8 = getattr(base, "use_mxfp8", False)
+        # supported_multi_lora_experts admits only a base without a token dispatcher, so the expert-parallel
+        # state that init_token_dispatcher sets does not exist yet; it is set when the dispatcher is built.
+        self.n_routed_experts = self.config.n_routed_experts
+        self.ep_size = 1
+        self.ep_rank = 0
+        self.use_mxfp8 = base.use_mxfp8
 
         self.dispatch_ids_per_expert = len(state.specs)
         self._slot_state = state

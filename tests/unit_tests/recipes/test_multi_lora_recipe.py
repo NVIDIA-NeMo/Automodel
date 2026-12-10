@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -36,6 +37,7 @@ from nemo_automodel.components.training.step_scheduler import StepScheduler
 from nemo_automodel.recipes.llm._multi_lora_config import (
     ADAPTER_ROWS_KEY,
     AdapterBatchLoader,
+    AdapterConfig,
     MultiLoRAConfigView,
     merge_adapter_batches,
 )
@@ -79,11 +81,13 @@ def _batch(rows_per_adapter: list[int], seed: int) -> dict[str, torch.Tensor]:
     return merge_adapter_batches(parts, len(rows_per_adapter), pad_token_id=PAD, ignore_index=IGNORE)
 
 
-def _recipe(model: TinyLM, tmp_path: Path) -> MultiLoRARecipeForNextTokenPrediction:
+def _recipe(
+    model: TinyLM, tmp_path: Path, adapters: Sequence[SimpleNamespace | AdapterConfig] = ADAPTERS
+) -> MultiLoRARecipeForNextTokenPrediction:
     """A recipe around ``model`` with the attributes ``setup()`` would have built, and SGD as the optimizer."""
-    peft_config = MultiLoRAConfig(target_modules=["q_proj"], num_slots=len(ADAPTERS), max_rank=MAX_RANK)
+    peft_config = MultiLoRAConfig(target_modules=["q_proj"], num_slots=len(adapters), max_rank=MAX_RANK)
     slots = peft_config.build(model)
-    for slot, adapter in enumerate(ADAPTERS):
+    for slot, adapter in enumerate(adapters):
         slots.init_slot(slot, rank=adapter.rank, alpha=adapter.alpha, seed=adapter.seed)
         # B starts at zero, which would hide A's gradient.
         state = slots.slot_state_dict(slot)
@@ -92,7 +96,7 @@ def _recipe(model: TinyLM, tmp_path: Path) -> MultiLoRARecipeForNextTokenPredict
 
     recipe = object.__new__(MultiLoRARecipeForNextTokenPrediction)
     recipe.cfg = SimpleNamespace(
-        adapters=ADAPTERS,
+        adapters=adapters,
         optimizer=build_optimizer_config(torch.optim.SGD, {"lr": 123.0}),
         get=lambda key, default=None: default,
         to_yaml_dict=lambda **kwargs: {},
@@ -100,7 +104,7 @@ def _recipe(model: TinyLM, tmp_path: Path) -> MultiLoRARecipeForNextTokenPredict
     recipe.peft_config = peft_config
     recipe.model_parts = [model]
     recipe.adapter_slots = AdapterSlots(model)
-    recipe._slot_parameters = [nn.ParameterList(slots.slot_parameters(slot)) for slot in range(len(ADAPTERS))]
+    recipe._slot_parameters = [nn.ParameterList(slots.slot_parameters(slot)) for slot in range(len(adapters))]
     recipe.device_mesh = None
     recipe.optimizer = recipe._build_adapter_optimizers()
     recipe.lr_scheduler = None
@@ -303,3 +307,24 @@ def test_every_epoch_draws_a_new_order_of_every_adapter_dataset():
         assert all(len(rows) == 8 for rows in orders[name])
         assert all(rows != orders[name][0] for rows in orders[name][1:]), name
         assert set().union(*orders[name]) == set(range(first, first + num_rows)), name
+
+
+def test_fractional_alpha_is_kept_and_exported(tmp_path: Path, process_group):
+    dataset = {"_target_": "nemo_automodel.components.datasets.llm.squad.make_squad_dataset", "split": "train"}
+    nodes = [
+        {"name": name, "rank": 4, "alpha": alpha, "lr": 1e-4, "dataset": dataset}
+        for name, alpha in (("fractional", 0.5), ("whole", 8))
+    ]
+    adapters = MultiLoRAConfigView(ConfigNode({"step_scheduler": {"local_batch_size": 2}, "adapters": nodes})).adapters
+    assert [adapter.alpha for adapter in adapters] == [0.5, 8]
+
+    torch.manual_seed(0)
+    recipe = _recipe(TinyLM(), tmp_path, adapters)
+    assert recipe.adapter_slots.slot_spec(0).alpha / recipe.adapter_slots.slot_spec(0).rank == 0.125
+
+    recipe.save_checkpoint(epoch=0, step=1, train_loss=1.0, val_loss=None)
+    exported = [
+        json.loads((tmp_path / "checkpoints" / "epoch_0_step_1" / name / "model" / "adapter_config.json").read_text())
+        for name in ("fractional", "whole")
+    ]
+    assert [config["lora_alpha"] for config in exported] == [0.5, 8]

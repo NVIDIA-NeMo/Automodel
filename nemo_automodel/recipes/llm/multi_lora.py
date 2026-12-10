@@ -48,6 +48,7 @@ from nemo_automodel.components.loss.utils import (
     calculate_loss,
     prepare_lm_weight,
 )
+from nemo_automodel.components.moe.layers import Gate
 from nemo_automodel.components.training.batch import move_batch_to_device
 from nemo_automodel.components.training.model_output_utils import get_final_hidden_states
 from nemo_automodel.components.training.utils import (
@@ -154,7 +155,7 @@ class MultiLoRARecipeForNextTokenPrediction(TrainFinetuneRecipeForNextTokenPredi
         # The router's load-balancing loss depends on the routing statistics of the whole batch,
         # so it would let one adapter's data change another adapter's gradient.
         for module in model.modules():
-            if getattr(module, "aux_loss_coeff", 0) > 0:
+            if isinstance(module, Gate) and module.aux_loss_coeff > 0:
                 logger.warning("Multi-LoRA disables the router auxiliary loss of %s.", type(module).__name__)
                 module.aux_loss_coeff = 0.0
 

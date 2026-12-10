@@ -76,7 +76,7 @@ class AdapterConfig:
 
     name: str
     rank: int
-    alpha: int
+    alpha: float
     lr: float
     dataloader: DataloaderConfig
     validation_dataloader: DataloaderConfig | None = None
@@ -366,7 +366,7 @@ class MultiLoRAConfigView(RecipeConfig):
                 AdapterConfig(
                     name=str(node.name),
                     rank=int(node.rank),
-                    alpha=int(node.alpha),
+                    alpha=node.alpha,
                     lr=float(node.lr),
                     dataloader=dataloader,
                     validation_dataloader=(
