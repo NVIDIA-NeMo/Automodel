@@ -602,34 +602,6 @@ def _materialize_native_fused_adam_state(optimizer: torch.optim.Optimizer) -> No
                 optimizer.initialize_state(param, optimizer.store_param_remainders and param.dtype == torch.bfloat16)
 
 
-def _get_flat_optimizer_state_dict(
-    model: torch.nn.Module, optimizer: torch.optim.Optimizer, cpu_offload: bool
-) -> dict[str, Any]:
-    """Return the flattened DCP optimizer state dict, upcasting TE FusedAdam bf16 states only after CPU offload."""
-    options = StateDictOptions(flatten_optimizer_state_dict=True, cpu_offload=cpu_offload)
-    bf16_state_names = (
-        {name for name, dtype in optimizer.name_to_dtype_map.items() if dtype == torch.bfloat16}
-        if cpu_offload and HAS_FUSED_ADAM and isinstance(optimizer, FusedAdam)
-        else set()
-    )
-    if not bf16_state_names:
-        return get_optimizer_state_dict(model, optimizer, options=options)
-
-    optimizer.get_unscaled_state = partial(type(optimizer).get_unscaled_state, optimizer, skip_unscale=True)
-    try:
-        state_dict = get_optimizer_state_dict(model, optimizer, options=options)
-    finally:
-        del optimizer.get_unscaled_state
-    for key, value in state_dict.items():
-        if (
-            key.rsplit(".", 1)[-1] in bf16_state_names
-            and isinstance(value, torch.Tensor)
-            and value.dtype == torch.bfloat16
-        ):
-            state_dict[key] = value.float()
-    return state_dict
-
-
 def _get_peft_state_dict(model: torch.nn.Module) -> dict[str, Any]:
     """Extract only trainable PEFT adapter weights, bypassing DCP.
 
@@ -1280,7 +1252,10 @@ class OptimizerState:
         else:
             # this line automatically manages FSDP FQN's, as well as sets the default state dict type
             # to FSDP.SHARDED_STATE_DICT
-            func = partial(_get_flat_optimizer_state_dict, cpu_offload=self.cpu_offload)
+            func = partial(
+                get_optimizer_state_dict,
+                options=StateDictOptions(flatten_optimizer_state_dict=True, cpu_offload=self.cpu_offload),
+            )
             optimizer_state_dict = {k: v for sd in map(func, self.model, self.optimizer) for k, v in sd.items()}
 
         state_dict = {

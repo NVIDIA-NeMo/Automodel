@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CPU-offloaded flattened optimizer state of TE FusedAdam with bf16 moments keeps its format without fp32 GPU copies."""
+"""TE FusedAdam checkpoints keep BF16 moments compact and can resume from the previous FP32 format."""
 
 from collections.abc import Iterator
 from pathlib import Path
@@ -22,7 +22,6 @@ import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 from torch import nn
-from torch.distributed.checkpoint.state_dict import StateDictOptions, get_optimizer_state_dict
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.fsdp import fully_shard
 from torch.distributed.tensor import DTensor
@@ -117,38 +116,36 @@ def test_cpu_offloaded_state_dict_does_not_upcast_moments_on_gpu(cuda_mesh):
     )
 
 
-def test_cpu_offloaded_state_dict_keeps_format_and_round_trips(cuda_mesh, tmp_path: Path):
+@pytest.mark.parametrize("legacy_writer", [False, True], ids=["bf16-checkpoint", "legacy-fp32-checkpoint"])
+def test_cpu_offloaded_moments_resume(cuda_mesh, tmp_path: Path, legacy_writer):
     model, optimizer = _sharded_model_and_optimizer(cuda_mesh, step=True)
-    reference = get_optimizer_state_dict(
-        model, optimizer, options=StateDictOptions(flatten_optimizer_state_dict=True, cpu_offload=True)
-    )
-
     saved = OptimizerState(model, optimizer, cpu_offload=True).state_dict()
 
-    assert "get_unscaled_state" not in vars(optimizer)
-    assert saved["optim"].keys() == reference.keys()
-    for key, expected in reference.items():
-        actual = saved["optim"][key]
-        if not isinstance(expected, torch.Tensor):
-            assert actual == expected, key
-            continue
-        assert type(actual) is type(expected), key
-        assert _local(actual).device.type == "cpu", key
-        assert actual.dtype == expected.dtype, key
-        torch.testing.assert_close(_local(actual), _local(expected), rtol=0, atol=0, msg=key)
-    state_dtypes = {
-        key.rsplit(".", 1)[-1]: value.dtype for key, value in saved["optim"].items() if key.startswith("state.")
-    }
-    assert state_dtypes == {"exp_avg": torch.float32, "exp_avg_sq": torch.float32, "master_param": torch.int16}
+    for name, param in model.named_parameters():
+        for field in STATE_NAMES:
+            value = saved["optim"][f"state.{name}.{field}"]
+            expected = optimizer.state[param][field]
+            assert _local(value).device.type == "cpu"
+            assert value.dtype == (torch.int16 if field == "master_param" else torch.bfloat16)
+            torch.testing.assert_close(_local(value), _local(expected).cpu(), rtol=0, atol=0)
+            if legacy_writer and field != "master_param":
+                saved["optim"][f"state.{name}.{field}"] = value.float()
 
     dcp.save(saved, checkpoint_id=tmp_path)
     fresh_model, fresh_optimizer = _sharded_model_and_optimizer(cuda_mesh, step=False)
+    fresh_model.load_state_dict(model.state_dict())
     fresh_state = OptimizerState(fresh_model, fresh_optimizer, cpu_offload=True)
     skeleton = fresh_state.state_dict()
     dcp.load(skeleton, checkpoint_id=tmp_path)
     fresh_state.load_state_dict(skeleton)
 
+    inputs = torch.randn(4, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    for current_model, current_optimizer in ((model, optimizer), (fresh_model, fresh_optimizer)):
+        current_model(inputs).float().pow(2).mean().backward()
+        current_optimizer.step()
+
     for param, fresh_param in zip(model.parameters(), fresh_model.parameters(), strict=True):
+        torch.testing.assert_close(_local(param), _local(fresh_param), rtol=0, atol=0)
         for name in STATE_NAMES:
             expected = _local(optimizer.state[param][name])
             actual = _local(fresh_optimizer.state[fresh_param][name])
@@ -159,7 +156,7 @@ def test_cpu_offloaded_state_dict_keeps_format_and_round_trips(cuda_mesh, tmp_pa
     ]
 
 
-def test_state_dict_without_cpu_offload_keeps_fp32_moments_on_gpu(cuda_mesh):
+def test_state_dict_without_cpu_offload_keeps_bf16_moments_on_gpu(cuda_mesh):
     model, optimizer = _sharded_model_and_optimizer(cuda_mesh, step=True)
 
     optim_state = OptimizerState(model, optimizer, cpu_offload=False).state_dict()["optim"]
@@ -167,5 +164,5 @@ def test_state_dict_without_cpu_offload_keeps_fp32_moments_on_gpu(cuda_mesh):
     moments = {key: value for key, value in optim_state.items() if key.rsplit(".", 1)[-1] in ("exp_avg", "exp_avg_sq")}
     assert len(moments) == 2 * LAYERS
     for key, value in moments.items():
-        assert value.dtype == torch.float32, key
+        assert value.dtype == torch.bfloat16, key
         assert _local(value).device.type == "cuda", key
