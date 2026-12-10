@@ -22,7 +22,7 @@ import torch.distributed._functional_collectives as funcol
 from torch import nn
 from torch.distributed.device_mesh import DeviceMesh
 from torch.nn import functional as F
-from torch.utils.checkpoint import checkpoint, noop_context_fn
+from torch.utils.checkpoint import checkpoint
 
 from nemo_automodel.components.attention.utils import initialize_attn_module_and_func
 from nemo_automodel.components.distributed.activation_checkpointing import sdpa_backend_snapshot_context_fn
@@ -453,9 +453,11 @@ class MistralLarge4Attention(nn.Module):
             out = self._sdpa_chunk(q, k, v, layout, indices, 0)
         else:
             rows_per_chunk = max(1, _SDPA_MASK_MAX_ELEMENTS // k.shape[0])
-            # Eager recompute must use the forward's SDPA backend. Compiled graphs already
-            # capture the dispatched operator and require a TorchDispatchMode for custom contexts.
-            context_fn = noop_context_fn if torch.compiler.is_compiling() else sdpa_backend_snapshot_context_fn
+            # Compiled graphs capture the dispatched operator. In eager mode, restore
+            # the forward's SDPA backend explicitly during backward recomputation.
+            checkpoint_context = (
+                {} if torch.compiler.is_compiling() else {"context_fn": sdpa_backend_snapshot_context_fn}
+            )
             outputs = []
             for chunk, query in enumerate(q.split(rows_per_chunk)):
                 start = chunk * rows_per_chunk
@@ -472,7 +474,7 @@ class MistralLarge4Attention(nn.Module):
                         start,
                         use_reentrant=False,
                         preserve_rng_state=False,
-                        context_fn=context_fn,
+                        **checkpoint_context,
                     )
                 )
             out = torch.cat(outputs)
