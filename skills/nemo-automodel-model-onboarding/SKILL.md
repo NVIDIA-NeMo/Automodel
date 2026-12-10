@@ -127,7 +127,7 @@ Check whether the model needs:
 - **Custom RoPE**: Standard (Llama), YaRN scaling, NTK-aware, complex-number (DeepSeek)
 - **Custom normalization**: RMSNorm (standard), LayerNorm, different eps values
 - **Custom MLP**: SwiGLU (standard), GeGLU, ReLU-squared, MoE routing
-- **Custom config class**: Needed only if HF `AutoConfig` cannot parse the model's `config.json` (check `auto_map` field)
+- **Custom config class**: Needed when the pinned Transformers does not ship the checkpoint's `model_type`, so `AutoConfig` cannot parse its `config.json` without remote code (check the `auto_map` field), or when the model reads fields the upstream config lacks
 
 ### 1.5 Note dimensions for test config
 
@@ -315,7 +315,11 @@ MODEL_ARCH_MAPPING = OrderedDict([
 ])
 ```
 
-If the model has a custom config class with `auto_map` in its `config.json`, also register in `_CUSTOM_CONFIG_REGISTRATIONS`:
+Model support must run on the Transformers release that `pyproject.toml` pins. Do not raise the pin to onboard a
+model, and do not import a `transformers` module or name that the pinned release lacks, not even under
+`TYPE_CHECKING`: `python tools/lint_transformers_pin.py` rejects it.
+
+If the pinned Transformers does not ship the checkpoint's `model_type`, or the model has a custom config class with `auto_map` in its `config.json`, add a local config class and register it in `_CUSTOM_CONFIG_REGISTRATIONS`:
 
 ```python
 _CUSTOM_CONFIG_REGISTRATIONS: Dict[str, Tuple[str, str]] = {
@@ -432,6 +436,12 @@ Do not skip this phase. A model that passes unit tests can still diverge from HF
 due to subtle weight-conversion bugs, backend differences, or RoPE mismatches
 that only surface in a full parity comparison.
 
+If the pinned Transformers does not ship the reference implementation, do not
+guard the parity tests with `pytest.importorskip`: they would never run in CI.
+Generate the reference outputs once with a release that ships it, check them in
+next to the generator script as `tests/unit_tests/models/lfm3/fixtures/` does,
+and list the generator in `UNCHECKED_FILES` of `tools/lint_transformers_pin.py`.
+
 ---
 
 ## Key Files Reference
@@ -467,6 +477,7 @@ that only surface in a full parity comparison.
 - [ ] Implemented __init__.py with re-export
 - [ ] Registered in `MODEL_ARCH_MAPPING` in `_transformers/registry.py`
 - [ ] Registered custom config in `_CUSTOM_CONFIG_REGISTRATIONS` (if applicable)
+- [ ] Left the Transformers pin unchanged, and `python tools/lint_transformers_pin.py` passes
 - [ ] Declared `ModelCapabilities` nested dataclass (static) OR `get_capabilities(cls, config)` classmethod (variant dispatch, e.g. ERNIE-4.5 MoE vs dense) — never both, never neither
 - [ ] Declared `TieSupport` and called the constructor guard for every class with a causal `lm_head` (or added an explicit no-head exemption) -- see §2.3
 - [ ] Added explicit `_tied_weights_keys` and `tie_weights()` for `BOTH` / `TIED_ONLY`, plus policy-specific alias and rejection tests -- see §2.3

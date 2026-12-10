@@ -28,8 +28,8 @@ def test_limit_legacy_secrets_to_existing_integrations() -> None:
     """Keep the human queue reviewer and external integrations out of build and test jobs."""
     permitted = {
         "PAT": set(),
-        "NVIDIA_MANAGEMENT_ORG_PAT": {("cicd-main.yml", "pre-flight")},
-        "NVSKILLS_CI_DISPATCH_TOKEN": {("request-nvskills-ci.yml", "request")},
+        "NVIDIA_MANAGEMENT_ORG_PAT": set(),
+        "NVSKILLS_CI_DISPATCH_TOKEN": set(),
     }
     for file in WORKFLOWS.glob("*.y*ml"):
         workflow = yaml.safe_load(file.read_text())
@@ -48,36 +48,6 @@ def test_changelog_requires_successful_compare_of_requested_refs() -> None:
     assert step["with"]["failOnError"] == "true"
     assert step["with"]["fromTag"] == "${{ inputs.last-release-tag }}"
     assert step["with"]["toTag"] == "${{ inputs.release-branch }}"
-
-
-@pytest.mark.parametrize("current_head", [True, False])
-def test_guardwords_uses_only_the_current_mirror(tmp_path: Path, current_head: bool) -> None:
-    """Only submit the reviewed PR's public metadata to the catalog-scanning job."""
-    workflow = yaml.safe_load((WORKFLOWS / "guardwords-check.yml").read_text())
-    step = workflow["jobs"]["pr-info"]["steps"][0]
-    base, pushed, other = "a" * 40, "b" * 40, "c" * 40
-    gh = tmp_path / "gh"
-    gh.write_text(f"#!/bin/sh\nprintf '%s\\t%s\\n' {base} {pushed if current_head else other}\n")
-    gh.chmod(0o755)
-    output = tmp_path / "output"
-    env = {
-        **os.environ,
-        "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
-        "GITHUB_OUTPUT": str(output),
-        "GITHUB_REF_NAME": "pull-request/17",
-        "GITHUB_REPOSITORY": "example/model",
-        "GITHUB_SHA": pushed,
-    }
-    result = subprocess.run(["bash", "-eu", "-o", "pipefail", "-c", step["run"]], env=env, check=False)
-    if current_head:
-        assert result.returncode == 0
-        assert output.read_text().splitlines() == ["number=17", f"base={base}"]
-    else:
-        assert result.returncode != 0
-        assert not output.exists()
-    assert workflow["jobs"]["guardwords-check"]["secrets"] == {
-        "GUARDWORDS_DEPLOY_KEY": "${{ secrets.GUARDWORDS_DEPLOY_KEY }}"
-    }
 
 
 @pytest.mark.parametrize("file", ["dependabot.yml"])

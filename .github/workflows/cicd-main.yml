@@ -44,16 +44,19 @@ jobs:
 
   pre-flight:
     needs: [ephemeral-runner-routing]
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_cicd_preflight.yml@f47f58bcf571d7dee8678e0fc5f6eec7800dadd4
+    permissions:
+      contents: read
+      pull-requests: read
+      id-token: write
+    uses: ./.github/workflows/_pre-flight.yml
     with:
-      workflow_ref: f47f58bcf571d7dee8678e0fc5f6eec7800dadd4  # pragma: allowlist secret
       default_runner_prefix: ${{ vars.DEFAULT_RUNNER_PREFIX }}
       non_nvidia_runner_prefix: ${{ needs.ephemeral-runner-routing.outputs.runner_label_base }}
       default_test_data_path: ${{ vars.DEFAULT_TEST_DATA_PATH }}
       non_nvidia_test_data_path: ${{ vars.NON_NVIDIA_TEST_DATA_PATH }}
       sso_users_filename: ${{ vars.SSO_USERS_FILENAME }}
     secrets:
-      NVIDIA_MANAGEMENT_ORG_PAT: ${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}
+      OIDC_EXCHANGE_URL: ${{ secrets.OIDC_EXCHANGE_URL }}
 
   linting:
     needs: [pre-flight]
@@ -121,6 +124,10 @@ jobs:
         run: |
           source ./venv/bin/activate
           uv run --active python tools/lint_test_rendezvous.py
+      - name: Require Transformers references to exist in the pinned release
+        run: |
+          source ./venv/bin/activate
+          uv run --active python tools/lint_transformers_pin.py
 
   import_linting:
     needs: [pre-flight]
@@ -247,7 +254,7 @@ jobs:
             exit 1
           fi
           if [[ "$DOCS_ONLY" == "true" ]] && [[ "$LINTING" == "skipped" ]] && [[ "$IMPORT_LINTING" == "skipped" ]] && [[ "$TYPE_CHECKING" == "skipped" ]]; then
-            echo "Code linting skipped for docs-only changes."
+            echo "Code linting skipped: only docs or recipe YAML under examples/ changed."
             exit 0
           fi
 

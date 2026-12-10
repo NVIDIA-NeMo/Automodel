@@ -24,8 +24,8 @@ from typing import Any
 import torch
 import torch.nn as nn
 from transformers.modeling_outputs import CausalLMOutputWithPast
-from transformers.models.beam import BeamConfig
 
+from nemo_automodel.components.models.beam.config import BeamConfig
 from nemo_automodel.components.models.beam.layers import (
     Block,
     hf_rope_tables,
