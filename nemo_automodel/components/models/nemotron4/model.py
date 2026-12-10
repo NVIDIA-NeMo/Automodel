@@ -602,6 +602,7 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
         image_feature_index: torch.Tensor | None = None,
         mtp_per_depth_input_ids: tuple[torch.Tensor, ...] | None = None,
         mtp_per_depth_position_ids: tuple[torch.Tensor, ...] | None = None,
+        _packed_seq_ids: torch.Tensor | None = None,
     ) -> Nemotron4CausalLMOutput | torch.Tensor | tuple[torch.Tensor, ...]:
         """Produce next-token logits; the recipe owns the label shift and the loss.
 
@@ -644,6 +645,9 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
                 :meth:`prepare_mtp_inputs_for_cp` shifted on the whole rows. Not accepted otherwise: without
                 context parallelism the head shifts the row itself.
             mtp_per_depth_position_ids: Accepted with ``mtp_per_depth_input_ids`` and unused.
+            _packed_seq_ids: Accepted and unused: the document numbers of shape [batch, sequence] that
+                :meth:`_shard_batch_for_cp` adds for the recipe's loss without context parallelism, which a
+                pipeline schedule hands to every stage. The last stage numbers the documents from ``seq_lens``.
 
         Returns:
             Model output with FP32 ``logits`` of shape [batch, selected_sequence, vocab] and ``hidden_states``
@@ -664,13 +668,14 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
                 multi-token prediction head gets ``cp_context`` without ``mtp_per_depth_input_ids`` or the
                 reverse, the number of ``mtp_embed_inputs`` is not the number of depths a stage after the first
                 expects (none anywhere else), the fused loss is asked of a staged prediction head,
+                the last pipeline stage of a model that trains its prediction depths lacks the ``mtp`` block,
                 ``pixel_values`` reach a model
                 without the vision tower or come without the sharder's numbering under context parallelism, or
                 an image does not have its complete grid of image tokens inside one document.
         """
         if cp_context is not None and seq_lens is None:
             raise ValueError("Nemotron 4 context parallelism needs the seq_lens its batch sharder writes")
-        del output_hidden_states, position_ids, qkv_format, mtp_per_depth_position_ids
+        del output_hidden_states, position_ids, qkv_format, mtp_per_depth_position_ids, _packed_seq_ids
         if pixel_values is not None and self.model.vision_tower is None:
             raise ValueError("Nemotron 4 image inputs need a model built with build_vision_tower=True")
         for name, mask in (("attention_mask", attention_mask), ("padding_mask", padding_mask)):
@@ -767,6 +772,11 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
             if not self.training:
                 # Evaluation has no prediction-depth loss; the stage keeps the number of tensors it declares.
                 return (logits, *mtp_embed_inputs, documents)
+            if self.mtp is None:
+                raise ValueError(
+                    "The last pipeline stage holds the prediction depths: list 'mtp' in that stage's "
+                    "module_fqns_per_model_part"
+                )
             mtp_per_depth_h = self.mtp(
                 hidden,
                 embed_inputs=mtp_embed_inputs,

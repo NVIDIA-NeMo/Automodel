@@ -1174,6 +1174,43 @@ def test_prediction_depths_on_pipeline_stages_equal_one_process(
         assert len(evaluated) == len(received) and torch.equal(evaluated[-1], received[-1])
 
 
+def _packed_batch_for_pipeline(model: Nemotron4ForConditionalGeneration) -> dict[str, torch.Tensor]:
+    """Packed rows as the recipe's batch sharder returns them without context parallelism."""
+    batch = {
+        "input_ids": torch.randint(1, 97, (2, 16), generator=torch.Generator().manual_seed(8)),
+        "seq_lens": torch.tensor([[5, 4, 6, -1000], [7, 1, 2, 3]]),
+        "seq_lens_padded": torch.tensor([[5, 4, 6, -1000], [7, 3, 2, 3]]),
+    }
+    _, batch, _ = model._shard_batch_for_cp(None, None, batch)
+    assert "_packed_seq_ids" in batch
+    return batch
+
+
+def test_pipeline_stages_take_the_batch_of_the_recipe_with_prediction_depths() -> None:
+    """The schedule hands every stage the sharder's batch, document numbers included."""
+    model = make_model(num_nextn_predict_layers=2, moe_shortcut_disable_mtp=True).train()
+    stages = _pipeline_stages(model, 2)
+    batch = _packed_batch_for_pipeline(model)
+    input_ids = batch.pop("input_ids")
+    reference = model(input_ids, **batch)
+    received = stages[1](*stages[0](input_ids, **batch), **batch)
+    assert torch.equal(received[0], reference.logits)
+    assert all(
+        torch.equal(ours, theirs) for ours, theirs in zip(received[1:-1], reference.mtp_per_depth_h, strict=True)
+    )
+
+
+def test_last_pipeline_stage_without_the_prediction_block_names_the_stage_list() -> None:
+    model = make_model(num_nextn_predict_layers=2, moe_shortcut_disable_mtp=True).train()
+    stages = _pipeline_stages(model, 2)
+    # A stage list written without "mtp".
+    stages[1].mtp = None
+    batch = _packed_batch_for_pipeline(model)
+    input_ids = batch.pop("input_ids")
+    with pytest.raises(ValueError, match="list 'mtp' in that stage's module_fqns_per_model_part"):
+        stages[1](*stages[0](input_ids, **batch), **batch)
+
+
 @pytest.mark.parametrize("defect", [None, "lengths_not_handed_on", "targets_shifted_inside_the_shard"])
 def test_context_parallel_ranks_on_pipeline_stages_equal_one_process(
     defect: str | None, monkeypatch: pytest.MonkeyPatch
