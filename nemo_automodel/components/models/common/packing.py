@@ -665,7 +665,11 @@ def _prepare_packed_attention_at_model_entry(
         params = packed_seq_params_from_doc_ids(document_ids)
         metadata = to_flash_attention_kwargs(params)
         cu_seqlens = params.cu_seqlens.to(device=device, non_blocking=True)
-        metadata.update(cu_seq_lens_q=cu_seqlens, cu_seq_lens_k=cu_seqlens)
+        # Separate q and k tensors, as when each batch key was transferred on its own.
+        # Dynamo does not trace FlashAttention's varlen autograd.Function when one tensor
+        # is both inputs; that graph break inside checkpointed tensor-parallel attention
+        # made compiled training fail in backward.
+        metadata.update(cu_seq_lens_q=cu_seqlens, cu_seq_lens_k=cu_seqlens.clone())
         updated.update(metadata)
     elif packed_mask_type == "block_causal":
         if isinstance(module, DocumentAttentionMaskConsumer):
