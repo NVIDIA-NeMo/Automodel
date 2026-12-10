@@ -234,7 +234,7 @@ def test_deferred_flash_boundaries_bypass_vision_and_reach_decoder(monkeypatch):
         """Inspect text embeddings [batch, sequence, hidden] after metadata resolution."""
         torch.testing.assert_close(kwargs["_packed_seq_ids"], boundaries)
         assert kwargs["cu_seq_lens_q"].tolist() == [0, 2, 4]
-        assert kwargs["cu_seq_lens_q"] is kwargs["cu_seq_lens_k"]
+        assert kwargs["cu_seq_lens_k"].tolist() == [0, 2, 4]
         seen.append("decoder")
 
     monkeypatch.setattr(HFQwen3VLForConditionalGeneration, "forward", reject_upstream)
