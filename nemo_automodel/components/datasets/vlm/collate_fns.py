@@ -2110,8 +2110,25 @@ def nemotron_omni_collate_fn(
     sample_pixel_values_videos: Dict[int, Any] = {}
     sample_sound_clips: Dict[int, Any] = {}
 
+    def _row_tensor(value: Any) -> torch.Tensor:
+        """The single sequence as a 1-D long tensor, whether the processor returned it
+        batched ([1, seq]) or flat ([seq])."""
+        if isinstance(value, torch.Tensor):
+            return (value[0] if value.dim() > 1 else value).to(torch.long)
+        seq = value[0] if (len(value) and isinstance(value[0], (list, tuple))) else value
+        return torch.as_tensor(seq, dtype=torch.long)
+
+    def _pixel_tensors(value: Any) -> Any:
+        """Per-item pixel tensors without stacking, so one sample's images may differ in
+        size; _flatten_pv below (and the model's extract_feature) accept a list."""
+        if isinstance(value, torch.Tensor):
+            return value
+        if isinstance(value, (list, tuple)):
+            return [v if isinstance(v, torch.Tensor) else torch.as_tensor(np.asarray(v)) for v in value]
+        return torch.as_tensor(np.asarray(value))
+
     for i, (text, images, video) in enumerate(zip(texts, all_images, all_videos)):
-        kwargs: Dict[str, Any] = {"text": text, "return_tensors": "pt"}
+        kwargs: Dict[str, Any] = {"text": text}
         if images:
             kwargs["images"] = images
         if video is not None:
@@ -2122,14 +2139,21 @@ def nemotron_omni_collate_fn(
         if i in sample_audio:
             kwargs["audio"] = [sample_audio[i]]
 
-        batch_i = processor(**kwargs)
-        all_input_ids.append(batch_i["input_ids"][0])
-        all_attention_masks.append(batch_i["attention_mask"][0])
+        # A single sample can carry several images of different native resolutions (e.g. a
+        # multi-turn agent trajectory of differently sized screenshots). With
+        # return_tensors="pt" the processor's BatchFeature tries to torch.stack their
+        # pixel_values into one tensor and raises "stack expects each tensor to be equal
+        # size". Request return_tensors=None so BatchFeature leaves pixel_values as a list;
+        # we tensorise input_ids / attention_mask ourselves and keep the per-image tensors
+        # as a list, which _flatten_pv and the model's extract_feature already handle.
+        batch_i = processor(**kwargs, return_tensors=None)
+        all_input_ids.append(_row_tensor(batch_i["input_ids"]))
+        all_attention_masks.append(_row_tensor(batch_i["attention_mask"]))
 
         if batch_i.get("pixel_values") is not None:
-            sample_pixel_values[i] = batch_i["pixel_values"]
+            sample_pixel_values[i] = _pixel_tensors(batch_i["pixel_values"])
         if batch_i.get("pixel_values_videos") is not None:
-            sample_pixel_values_videos[i] = batch_i["pixel_values_videos"]
+            sample_pixel_values_videos[i] = _pixel_tensors(batch_i["pixel_values_videos"])
         if batch_i.get("sound_clips") is not None:
             sample_sound_clips[i] = batch_i["sound_clips"]
 
