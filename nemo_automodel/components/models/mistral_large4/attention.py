@@ -22,8 +22,10 @@ import torch.distributed._functional_collectives as funcol
 from torch import nn
 from torch.distributed.device_mesh import DeviceMesh
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint, noop_context_fn
 
 from nemo_automodel.components.attention.utils import initialize_attn_module_and_func
+from nemo_automodel.components.distributed.activation_checkpointing import sdpa_backend_snapshot_context_fn
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.glm_moe_dsa.optimized_kernels import (
     is_dsa_kernel_available,
@@ -41,6 +43,7 @@ from nemo_automodel.components.models.mistral_large4.rope_utils import (
 )
 
 _INDEXER_NORM_EPS = 1e-6
+_SDPA_MASK_MAX_ELEMENTS = 128 * 131_072  # 16 MiB per boolean mask at 128K keys.
 
 
 def sparse_mla(
@@ -445,22 +448,74 @@ class MistralLarge4Attention(nn.Module):
             )
             projected = self.o_proj(out.flatten(-2))
             return projected.new_zeros(x.shape).index_copy(0, tokens.queries, projected), (latent, k_pe), indices
-        allowed = layout.allowed(0, x.shape[0])
-        if not layout.dense_selection:
-            # scatter_add correctly handles multiple -1 slots clamped to zero.
-            mask = torch.zeros((x.shape[0], k.shape[0]), device=x.device, dtype=torch.int32)
-            mask.scatter_add_(1, indices.clamp_min(0), (indices >= 0).to(torch.int32))
-            allowed = mask.bool() & allowed
-        # One SDPA call over all queries avoids rounding separate chunks of K/V gradients.
-        out = F.scaled_dot_product_attention(
+        if q.shape[0] * k.shape[0] <= _SDPA_MASK_MAX_ELEMENTS:
+            # A single call avoids rounding separate chunks of K/V gradients.
+            out = self._sdpa_chunk(q, k, v, layout, indices, 0)
+        else:
+            rows_per_chunk = max(1, _SDPA_MASK_MAX_ELEMENTS // k.shape[0])
+            # Eager recompute must use the forward's SDPA backend. Compiled graphs already
+            # capture the dispatched operator and require a TorchDispatchMode for custom contexts.
+            context_fn = noop_context_fn if torch.compiler.is_compiling() else sdpa_backend_snapshot_context_fn
+            outputs = []
+            for chunk, query in enumerate(q.split(rows_per_chunk)):
+                start = chunk * rows_per_chunk
+                selected = None if indices is None else indices[start : start + query.shape[0]]
+                # Rebuild each chunk in backward so SDPA cannot retain every chunk's attention bias.
+                outputs.append(
+                    checkpoint(
+                        self._sdpa_chunk,
+                        query,
+                        k,
+                        v,
+                        layout,
+                        selected,
+                        start,
+                        use_reentrant=False,
+                        preserve_rng_state=False,
+                        context_fn=context_fn,
+                    )
+                )
+            out = torch.cat(outputs)
+        return self.o_proj(out.flatten(-2)), (latent, k_pe), indices
+
+    def _sdpa_chunk(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        layout: SequenceLayout,
+        indices: torch.Tensor | None,
+        start: int,
+    ) -> torch.Tensor:
+        """Attend over a contiguous block of local queries with a boolean mask.
+
+        Args:
+            q: Chunk of local queries [query_tokens, heads, head_dim].
+            k: Global keys [key_tokens, heads, head_dim] in CP-rank order.
+            v: Global values [key_tokens, heads, value_dim] in CP-rank order.
+            layout: Local/global document, position and validity metadata as documented by SequenceLayout.
+            indices: Selected global keys [query_tokens, selected_keys], with -1 padding.
+                None selects all valid causal keys in the same document.
+            start: Local token offset of the first query in the chunk.
+
+        Returns:
+            Attention output [query_tokens, heads, value_dim].
+        """
+        allowed = layout.allowed(start, start + q.shape[0])
+        if indices is not None:
+            # Shift key indices by one so all missing slots scatter into an unused column.
+            # Duplicate indices always write the same value.
+            selected = allowed.new_zeros((q.shape[0], k.shape[0] + 1))
+            selected.scatter_(1, indices.add(1).clamp_min_(0), True)
+            allowed.logical_and_(selected[:, 1:])
+        return F.scaled_dot_product_attention(
             q[None].transpose(1, 2),
             k[None].transpose(1, 2),
             v[None].transpose(1, 2),
             attn_mask=allowed[None, None],
             dropout_p=0.0,
-            scale=c.head_dim**-0.5,
+            scale=self.config.head_dim**-0.5,
         )[0].transpose(0, 1)
-        return self.o_proj(out.flatten(-2)), (latent, k_pe), indices
 
     def _sparse_forward(
         self,
