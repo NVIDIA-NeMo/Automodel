@@ -838,6 +838,24 @@ def test_patched_lora_restores_original_class_when_initialization_fails() -> Non
     assert type(base) is original_class
 
 
+def test_patched_lora_shares_class_per_base_class() -> None:
+    first = patch_linear_module(nn.Linear(4, 3), dim=2)
+    second = patch_linear_module(nn.Linear(4, 3), dim=2)
+    assert type(first) is type(second)
+    assert type(first).__name__ == "PatchedLinearLoRA"
+
+
+def test_patched_lora_class_differs_for_different_base_class() -> None:
+    class CustomLinear(nn.Linear):
+        pass
+
+    plain = patch_linear_module(nn.Linear(4, 3), dim=2)
+    custom = patch_linear_module(CustomLinear(4, 3), dim=2)
+    assert type(plain) is not type(custom)
+    assert isinstance(plain, LinearLoRA) and isinstance(custom, LinearLoRA)
+    assert isinstance(custom, CustomLinear) and not isinstance(plain, CustomLinear)
+
+
 def test_lora_kernel_launchers_report_missing_triton(monkeypatch: pytest.MonkeyPatch) -> None:
     """Python launchers must reject unavailable Triton before entering a JIT kernel."""
     from nemo_automodel.components._peft import lora_kernel
