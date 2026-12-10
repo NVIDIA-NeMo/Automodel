@@ -22,8 +22,8 @@ from torch import nn
 from torch.autograd.function import FunctionCtx
 from torch.utils.checkpoint import checkpoint
 
+from nemo_automodel.components.moe.quantized_experts import PackedParameterProvider
 from nemo_automodel.components.quantization.nvfp4 import E4M3_MAX, NVFP4_BLOCK_SIZE, dequantize_nvfp4
-from nemo_automodel.shared.quantization import PackedParameterProvider
 
 if TYPE_CHECKING:
     from nemo_automodel.components.models.nemotron_v3.model import NemotronHForCausalLM

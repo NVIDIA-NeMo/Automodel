@@ -75,6 +75,7 @@ from nemo_automodel.components.models.common.utils import (
 from nemo_automodel.components.models.kimi_k3.model import freeze_kimi_k3_indexer_params
 from nemo_automodel.components.moe.experts import GroupedExpertsTE
 from nemo_automodel.components.moe.quantized_experts import (
+    MixedNVFP4Checkpoint,
     apply_mxfp4_to_moe_experts,
     apply_nvfp4_to_moe_experts,
     packed_expert_parameters,
@@ -100,7 +101,6 @@ from nemo_automodel.components.utils.model_utils import (
     print_trainable_parameters,
 )
 from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
-from nemo_automodel.shared.quantization import MixedNVFP4Checkpoint
 from nemo_automodel.shared.tied_weights import ensure_tied_lm_head
 from nemo_automodel.shared.utils import dtype_from_str
 

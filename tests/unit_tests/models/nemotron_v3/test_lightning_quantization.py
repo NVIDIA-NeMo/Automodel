@@ -24,6 +24,17 @@ from nemo_automodel.components.models.nemotron_v3.lightning_quantization import 
 from nemo_automodel.components.moe.quantized_experts import packed_expert_parameters
 
 
+def test_w4a16_uses_each_blocks_own_scale() -> None:
+    linear = ModelOptLinear(nn.Linear(32, 2, bias=False), "W4A16_NVFP4")
+    linear.weight.fill_(0x22)  # Both E2M1 nibbles encode +1.
+    linear.weight_scale.copy_(torch.tensor([[1.0, 4.0], [2.0, 8.0]]))
+    linear.weight_scale_2.fill_(0.5)
+
+    # A basis vector selects one weight column from each output row.
+    expected = torch.tensor([[0.5, 1.0]] * 16 + [[2.0, 4.0]] * 16)
+    torch.testing.assert_close(linear(torch.eye(32)), expected, atol=0, rtol=0)
+
+
 def test_w4a16_lora_preserves_packed_base_forward_and_gradient():
     linear = ModelOptLinear(nn.Linear(16, 4, bias=False), "W4A16_NVFP4")
     linear.weight.fill_(0x52)  # low nibble 2 = +1, high nibble 5 = +3

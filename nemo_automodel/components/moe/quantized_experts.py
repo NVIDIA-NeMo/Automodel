@@ -30,6 +30,7 @@ import logging
 import math
 import os
 import re
+from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Callable
 
 import torch
@@ -65,13 +66,26 @@ from nemo_automodel.components.quantization.nvfp4 import (
     quantize_nvfp4,
 )
 from nemo_automodel.shared.import_utils import safe_import_from
-from nemo_automodel.shared.quantization import PackedParameterProvider
 
 if TYPE_CHECKING:
     from nemo_automodel.components.models.common.utils import BackendConfig
     from nemo_automodel.components.moe.experts import _ExpertGroupedLinear
 
 logger = logging.getLogger(__name__)
+
+
+class PackedParameterProvider(ABC):
+    """Identify registered parameters that must keep their checkpoint dtypes."""
+
+    @abstractmethod
+    def packed_parameter_names(self) -> tuple[str, ...]:
+        """Return the names of the packed weights and their scales."""
+
+
+class MixedNVFP4Checkpoint:
+    """Declare routed projections after validating a mixed-precision checkpoint."""
+
+    mixed_nvfp4_experts: set[str] | None = None
 
 
 def _pin_storage_dtype(param: nn.Parameter) -> nn.Parameter:
