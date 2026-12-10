@@ -29,6 +29,7 @@ from nemo_automodel.components.datasets.loader import DataloaderConfig, DatasetB
 from nemo_automodel.components.datasets.packing import BatchOutputFormat
 from nemo_automodel.components.datasets.zephon.config import ZephonPretokenizedTextDatasetConfig
 from nemo_automodel.components.datasets.zephon.llm import resolve_token_ids
+from nemo_automodel.components.datasets.zephon.pipeline import prepare_raw_text
 from nemo_automodel.components.models.common.packing import PackingCapabilities
 from tests.utils.zephon_text_fixtures import config as config
 from tests.utils.zephon_text_fixtures import tokenizer as tokenizer
@@ -51,9 +52,9 @@ def test_text_tokens_and_positions_stay_numpy_through_packing(config, tokenizer,
             source=replace(config.dataset_config.zephon.source, chunk_size=2),
         ),
     )
-    pipeline = dataset.tokenize(
+    pipeline = prepare_raw_text(
+        dataset,
         tokenizer=tokenizer,
-        options=dataset.zephon,
         ids=resolve_token_ids(tokenizer, pad_token_id=None),
         seed=42,
         dp_rank=0,

@@ -588,7 +588,7 @@ class MoKBackendConfig:
         )
 
 
-AttentionBackend = Literal["torch", "te", "sdpa", "flex", "eager", "tilelang", "cudnn", "fa4", "magi"]
+AttentionBackend = Literal["torch", "te", "sdpa", "flex", "eager", "tilelang", "cudnn", "fa4", "magi", "triton"]
 
 
 @dataclass(kw_only=True)
@@ -596,7 +596,10 @@ class BackendConfig:
     """Backend configuration for model components.
 
     Attributes:
-        attn: Attention backend ("torch", "te", "sdpa", "flex", "eager", "tilelang", "cudnn", "fa4", or "magi").
+        attn: Attention backend ("torch", "te", "sdpa", "flex", "eager", "tilelang", "cudnn", "fa4", "magi", or
+            "triton").
+            For Inkling 2, "triton" selects the Triton kernels of its learned-relative attention on
+            CUDA; CPU execution retains the PyTorch numerical oracle.
             "fa4" selects native FlashAttention-4 (CuTe) and requires an
             INSTALL_FA4=true image. HF-dispatched models use "flash_attention_4". A rank-2 binary
             padding mask is converted to varlen metadata, while dense/block masks and indexed
@@ -719,8 +722,10 @@ class BackendConfig:
             mixing chain is compiled as well. Compiled numerics are allclose to eager but
             not bitwise-identical.
         compile_norm: torch.compile the fp32 RMSNorm chain of models that opt in
-            (currently Kimi K3, DeepSeek V4.1 and GLM-5.3-Flash decoder/final norms),
+            (currently Kimi K3, DeepSeek V4.1, GLM-5.3-Flash decoder/final norms and Inkling 2),
             fusing cast/pow/mean/rsqrt/mul into one kernel.
+            Inkling 2 compiles its other FP32 chains with it as well (depth mixture, message
+            controllers, short convolutions, clipping and the expert activation).
             Same lazy once-per-process pattern as ``compile_situ``; numerics are
             allclose to eager but not bitwise-identical.
         compile_hc: torch.compile the mHC (hyper-connection) cores of models that opt in
@@ -1348,6 +1353,26 @@ def get_rope_config(config) -> tuple[float, dict, float]:
     return rope_theta, rope_parameters, partial_rotary_factor
 
 
+def mrope_position_ids_chunk_dims(kwargs: dict[str, Any]) -> dict[str, int]:
+    """Return the PP microbatch split dims of mRoPE position ids.
+
+    mRoPE models implement ``get_pipeline_kwargs_chunk_dims`` with this. Their
+    position ids arrive as ``[T/H/W, batch, seq]`` or ``[text/T/H/W, batch,
+    seq]``, so the PP schedule must split them on the batch axis, while every
+    batch-major kwarg keeps the framework default.
+
+    Args:
+        kwargs: Keyword inputs of the PP schedule step.
+
+    Returns:
+        ``{"position_ids": 1}`` for mRoPE position ids, otherwise ``{}``.
+    """
+    position_ids = kwargs.get("position_ids")
+    if isinstance(position_ids, torch.Tensor) and position_ids.ndim == 3 and position_ids.shape[0] in (3, 4):
+        return {"position_ids": 1}
+    return {}
+
+
 def cast_model_to_dtype(
     model: nn.Module,
     dtype: torch.dtype = torch.bfloat16,
@@ -1892,6 +1917,7 @@ __all__ = [
     "get_rope_config",
     "initialize_linear_module",
     "initialize_rms_norm_module",
+    "mrope_position_ids_chunk_dims",
     "prepare_frozen_parameters_for_sharding",
     "set_is_first_microbatch",
     "set_is_optim_step",

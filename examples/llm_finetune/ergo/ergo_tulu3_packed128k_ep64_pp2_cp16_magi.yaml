@@ -1,14 +1,23 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# Experimental adaptation of Muse-Spark-open's 50-step frozen Tulu3 recipe.
-# Full 64-layer CP32/EP32, 128K memory, TE FusedAdam and convergence are unqualified.
+# Packed 128K Tulu 3 SFT of the full model with MagiAttention context parallelism on 32 nodes / 128 GB200:
+# EP64 / PP2 / CP16 / DP4. Every 131,072-token pack is split over 16 ranks (8,192 tokens per rank), four
+# packs run side by side, and LBS 16 gives sixteen pipeline microbatches per step (GBS 64 packs): a
+# two-stage 1F1B schedule is busy M / (M + 1) of the time.
 # The dataset path must contain Tulu3 128K THD packs made with the Ergo tokenizer; Muse token IDs
-# cannot be reused. The model page describes how to prepare them (seed 1234, 64-token alignment).
+# cannot be reused. The model page describes how to prepare them (seed 1234). MagiAttention dispatches
+# fixed 512-token chunks, so the documents need no alignment: pack them with pad_to_multiple_of=1. The
+# 64-token alignment TE context parallelism needs leaves about 3.5% of every row as padding.
+#
+# Measured with --benchmark on OCI HSG (job 9536818, 2026-12-02; 16 nodes per NVLink domain, random
+# initialization, unaligned packs made with another tokenizer, 2 warmup and 8 measured steps): 40.86 s per
+# step, 1,576 real tokens/s/GPU, 116.6 GiB peak per GPU, 21.04% MFU summed over the documents of every pack.
 recipe: TrainFinetuneRecipeForNextTokenPrediction
 seed: 1234
 step_scheduler:
-  global_batch_size: 8
-  local_batch_size: 8
+  # 128 GPUs / (PP=2 * CP=16) = DP=4; GBS=64 gives GA=1.
+  global_batch_size: 64
+  local_batch_size: 16
   max_steps: 50
   num_epochs: null
   ckpt_every_steps: 1000
@@ -26,18 +35,26 @@ model:
   dtype: bfloat16
   config:
     compute_dtype: bfloat16
+    # One kernel per chain for the ReLU squared, RMSNorm and residual chains.
+    elementwise_backend: fused
   attn_implementation: sdpa
   use_liger_kernel: false
   use_sdpa_patching: false
   backend:
     _target_: nemo_automodel.components.models.common.BackendConfig
-    attn: te
+    # MagiAttention exchanges only the keys and values a rank's queries attend: a 512-token band in the
+    # local layers and the causal keys of each document in the global layers.
+    attn: magi
     linear: torch
+    rope: triton
     # Avoid the EP-wide dense top-k buffer; BF16 combine differs from the FP32 reference.
     experts: torch_mm
     dispatcher: hybridep
-    # One 128K microbatch split across CP32 gives 4096 tokens per rank.
-    dispatcher_hybridep_max_tokens_per_rank: 4096
+    # One 128K microbatch split across CP16 gives 8192 tokens per rank.
+    dispatcher_hybridep_max_tokens_per_rank: 8192
+    # Serve the combine output from the checkpoint forward in the backward recompute.
+    dispatcher_recompute_cache: combine
+    compile_router_weight: true
     gate_precision: float32
     fake_balanced_gate: false
     rope_fusion: false
@@ -45,9 +62,9 @@ distributed:
   strategy: fsdp2
   dp_size: none
   tp_size: 1
-  cp_size: 32
+  cp_size: 16
   pp_size: 2
-  ep_size: 32
+  ep_size: 64
   sequence_parallel: false
   activation_checkpointing: true
   reshard_after_forward: true
@@ -63,9 +80,9 @@ distributed:
     wrap_outer_model: true
     ignore_router_for_ac: true
   pipeline:
-    pp_schedule: interleaved1f1b
+    pp_schedule: 1f1b
     pp_microbatch_size: 1
-    layers_per_stage: 16
+    layers_per_stage: 32
     dtype: bfloat16
     pp_recv_buffer_pool: false
     scale_grads_in_schedule: false
@@ -73,15 +90,16 @@ distributed:
     patch_causal_lm_model: false
 checkpoint:
   enabled: false
-  checkpoint_dir: checkpoints/ergo_tulu3_packed128k_ep32_pp2_cp32_te
+  checkpoint_dir: checkpoints/ergo_tulu3_packed128k_ep64_pp2_cp16_magi
   model_save_format: safetensors
   save_consolidated: false
   is_async: false
   load_metadata_with_gloo: true
 loss_fn:
-  # Fused BF16 training path.
+  # Fused BF16 training path. The compiled projection materializes one microbatch of logits on the last
+  # pipeline stage (8192 tokens per rank) and is several times faster than the cce kernel.
   _target_: nemo_automodel.components.loss.linear_ce.FusedLinearCrossEntropy
-  impl: cce
+  impl: torch_compile
   logit_softcapping: 0.0
   reduction: sum
 dataset:
@@ -91,11 +109,14 @@ packed_sequence:
   packed_sequence_size: 131072
   packing_strategy: thd
   prepacked: true
-  pad_to_multiple_of: 64
+  # Not read for prepacked rows: the alignment is the one the packs on disk were built with.
+  pad_to_multiple_of: 1
 dataloader:
   _target_: torchdata.stateful_dataloader.StatefulDataLoader
-  batch_size: 8
-  num_workers: 0
+  batch_size: 16
+  # Sixteen 131,072-token rows take about two seconds to turn into tensors; workers do that during the
+  # previous step instead of on the training thread.
+  num_workers: 2
   pin_memory: true
   drop_last: true
   shuffle: false
@@ -120,8 +141,19 @@ clip_grad_norm:
 # W&B stays opt-in; enable online logging with explicit --wandb.* launch overrides.
 ci:
   nemo_ci_schedule: skipped
-  recipe_owner: snowmanwwg
+  recipe_owner: HuiyingLi
   cluster_tag: gb200
-  nodes: 16
+  nodes: 32
   nproc_per_node: 4
   time: "02:00:00"
+  env_vars:
+    # Keep each EP64 group within one NVLink domain: 16 nodes x 4 GPUs.
+    SBATCH_SEGMENT_SIZE: "16"
+  # --benchmark measures throughput with balanced routing. Every rank holds 8192 tokens of each pack, and
+  # static routing also dispatches the padded ones, so the dispatch needs no per-microbatch count exchange.
+  perf_testing:
+    schedule: disabled
+    fake_balanced_gate: true
+    benchmark_static_routing: true
+    dispatcher_equal_token_counts: true
+    warmup_steps: 2

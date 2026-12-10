@@ -19,6 +19,8 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from wandb.sdk.wandb_run import Run
 
+logger = logging.getLogger(__name__)
+
 
 def init_wandb_run(wandb_cfg: dict[str, Any], full_config: dict[str, Any], default_name: str = "") -> Run | None:
     """Initialize a W&B run from a config dict.
@@ -56,6 +58,35 @@ def init_wandb_run(wandb_cfg: dict[str, Any], full_config: dict[str, Any], defau
     if not kwargs.get("name"):
         kwargs["name"] = default_name
     return wandb.init(**kwargs, config=full_config, settings=Settings(silent=True))
+
+
+class WandbLogger:
+    """Log to a W&B run; losing the W&B service process does not stop training.
+
+    ``Run.log`` hands the data to the local W&B service, which retries network errors itself. When that process is
+    gone, ``Run.log`` raises ``ConnectionError``; the write is then reported and dropped so the recipe's other loggers
+    still run. Built by :meth:`nemo_automodel.components.loggers.loggers.WandbConfig.build`.
+
+    Args:
+        run: The ``wandb.Run`` to log to.
+    """
+
+    def __init__(self, run: Run) -> None:
+        self.run = run
+
+    def log(self, data: dict[str, Any], step: int | None) -> None:
+        """Log at the supplied step, or at the current W&B history step when it is None."""
+        try:
+            self.run.log(data, step=step)
+        except ConnectionError as exc:
+            logger.warning("W&B could not log metrics for step %s. %s", step, exc)
+
+    def finish(self) -> None:
+        """Finish the run and flush pending data."""
+        try:
+            self.run.finish()
+        except ConnectionError as exc:
+            logger.warning("W&B could not finish the run. %s", exc)
 
 
 def suppress_wandb_log_messages() -> None:

@@ -33,7 +33,7 @@ from torch import nn
 from nemo_automodel.components.models.common.lm_head import LMHead
 
 if TYPE_CHECKING:
-    from transformers.tokenization_utils import PreTrainedTokenizerBase
+    from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
     from nemo_automodel.components.checkpoint.checkpointing import Checkpointer
 
