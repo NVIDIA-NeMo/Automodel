@@ -618,6 +618,10 @@ class BackendConfig:
             numerical oracle. For Kimi K3, "fa4" runs MLA through FlashAttention 4 (varlen,
             with and without context parallelism). "fa4" requires the optional
             flash_attn.cute package; models without an FA4 path reject it.
+        gated_delta_product: Kernel of the gated delta product recurrence (Nemotron 4 GDP mixers). "torch" is
+            the FP32 token loop, the numerical reference and the only choice on CPU or in FP32; "fla" selects
+            flash-linear-attention's chunked Triton kernel and "cudnn" the cuDNN Frontend kernel, both for
+            BF16 CUDA tensors.
         sparse_attn: Sparse-attention backend. "generic" preserves each model's
             existing sparse mask plus ``attn`` path; "msa" selects the optional
             SM100 MSA kernels a model provides for its sparse layers only.
@@ -756,6 +760,7 @@ class BackendConfig:
     """
 
     attn: AttentionBackend = "te" if HAVE_TE and torch.cuda.is_available() else "sdpa"
+    gated_delta_product: Literal["torch", "fla", "cudnn"] = "torch"
     sparse_attn: Literal["generic", "msa"] = "generic"
     linear: Literal["torch", "te", "quack"] = "te" if HAVE_TE and torch.cuda.is_available() else "torch"
     rms_norm: Literal["torch", "torch_fp32", "te", "quack"] = "torch_fp32"
@@ -863,6 +868,10 @@ class BackendConfig:
                 "metadata would go stale and corrupt expert dispatch."
             )
 
+        if self.gated_delta_product not in ("torch", "fla", "cudnn"):
+            raise ValueError(
+                f"Unsupported gated_delta_product={self.gated_delta_product!r}; expected 'torch', 'fla' or 'cudnn'."
+            )
         if self.sparse_attn not in ("generic", "msa"):
             raise ValueError(f"Unsupported sparse_attn={self.sparse_attn!r}; expected 'generic' or 'msa'.")
         if self.cp_query_layout not in ("contiguous", "head_tail"):

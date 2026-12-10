@@ -1,0 +1,1522 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Nemotron 4 against an FP64 forward written here from the model definition.
+
+The FP64 forward reads the published weight layout and uses none of the model's modules or helpers, so it also
+checks the state-dict adapter: per-token loops for the gated delta product and for the routed experts, explicit
+sums for the wide residual, and plain softmax attention.
+"""
+
+import copy
+import json
+import math
+import threading
+import types
+from collections.abc import Callable, Iterator
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
+from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy
+from torch.distributed.tensor import DTensor, Replicate
+
+from nemo_automodel.components.distributed.context_parallel.sharder import ContextParallelSharder
+from nemo_automodel.components.distributed.pipelining.functional import generate_hf_model_fqn_per_model_part
+from nemo_automodel.components.loss.masked_ce import MaskedCrossEntropy
+from nemo_automodel.components.loss.mtp import PipelineCausalLMLoss, stack_pipeline_mtp_targets
+from nemo_automodel.components.models.common import BackendConfig
+from nemo_automodel.components.models.common.utils import cast_model_to_dtype
+from nemo_automodel.components.models.nemotron4 import cp as nemotron4_cp
+from nemo_automodel.components.models.nemotron4 import gdp as nemotron4_gdp
+from nemo_automodel.components.models.nemotron4 import parallelization
+from nemo_automodel.components.models.nemotron4.config import LayerType, Nemotron4Config, Nemotron4TextConfig
+from nemo_automodel.components.models.nemotron4.gdp import (
+    Nemotron4GDPMixer,
+    Nemotron4PackedRows,
+    gated_delta_product_loop,
+)
+from nemo_automodel.components.models.nemotron4.layers import Nemotron4Attention
+from nemo_automodel.components.models.nemotron4.model import Nemotron4ForConditionalGeneration
+from nemo_automodel.components.moe.parallelizer import apply_fsdp
+
+LAYER_TYPES: list[LayerType] = [
+    "linear_attention",
+    "mlp",
+    "shortcut_moe_attn",
+    "shortcut_moe_gdp",
+    "linear_attention",
+    "mlp",
+]
+FP32_STATE = ("e_score_correction_bias", "read_logit", "write_logit", "retention_logit", ".logit", "A_log", "dt_bias")
+
+
+ConfigValue = int | float | str | bool | list[str] | None
+
+
+def tiny_text_config(**overrides: ConfigValue) -> dict[str, ConfigValue]:
+    """Return a small ``text_config`` block with every block kind, two key groups per four GDP heads and GQA."""
+    values = dict(
+        vocab_size=97,
+        hidden_size=32,
+        layer_types=LAYER_TYPES,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        intermediate_size=48,
+        gdp_num_heads=4,
+        gdp_num_groups=2,
+        gdp_head_dim=4,
+        gdp_key_head_dim=8,
+        gdp_num_householder=3,
+        gdp_conv_kernel=4,
+        n_routed_experts=8,
+        num_experts_per_tok=3,
+        moe_intermediate_size=24,
+        moe_shared_expert_intermediate_size=20,
+        moe_latent_size=12,
+    )
+    values.update(overrides)
+    return values
+
+
+VISION_CONFIG = {
+    "model_type": "pixtral",
+    "hidden_size": 16,
+    "intermediate_size": 24,
+    "num_hidden_layers": 2,
+    "num_attention_heads": 2,
+    "head_dim": 8,
+    "num_channels": 3,
+    "image_size": 24,
+    "patch_size": 2,
+    "hidden_act": "silu",
+    "rope_parameters": {"rope_type": "axial", "rope_theta": 10000.0},
+}
+
+
+def make_model(
+    with_vision: bool = False, dtype: str = "float32", **overrides: ConfigValue
+) -> Nemotron4ForConditionalGeneration:
+    """Build a model on the plain PyTorch backends with non-trivial values in every parameter and buffer."""
+    backend = BackendConfig(
+        attn="sdpa",
+        linear="torch",
+        rms_norm="torch_fp32",
+        experts="torch",
+        dispatcher="torch",
+        gated_delta_product="torch",
+    )
+    vision_config = copy.deepcopy(VISION_CONFIG) if with_vision else None
+    config = Nemotron4Config(text_config=tiny_text_config(**overrides), vision_config=vision_config, dtype=dtype)
+    model = Nemotron4ForConditionalGeneration(config, backend, build_vision_tower=with_vision)
+    torch.manual_seed(0)
+    model.initialize_weights()
+    with torch.no_grad():
+        for name, tensor in list(model.named_parameters()) + list(model.named_buffers()):
+            if name.endswith("e_score_correction_bias"):
+                tensor.normal_(0.0, 0.5)
+            elif name.endswith("logit") or tensor.ndim == 1:
+                tensor.add_(torch.randn_like(tensor) * 0.3)
+            elif "embed_tokens" not in name:
+                # The initialization is far below unit scale; enlarge it so that every branch matters.
+                tensor.mul_(8.0)
+    return model.eval()
+
+
+def _rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    """RMSNorm over the last axis. x: [..., channels]; weight: [channels]."""
+    return x / torch.sqrt(x.pow(2).mean(-1, keepdim=True) + eps) * weight
+
+
+def _activation(x: torch.Tensor, clamp: float) -> torch.Tensor:
+    """Square of the positive part of the tanh soft clamp. x: [..., channels]."""
+    return torch.clamp(clamp * torch.tanh(x / clamp), min=0.0) ** 2
+
+
+def _unit(x: torch.Tensor) -> torch.Tensor:
+    """Scale a vector [channels] to unit length with the 1e-6 guard."""
+    return x / torch.sqrt(x.pow(2).sum() + 1e-6)
+
+
+def _oracle_gdp(sd: dict[str, torch.Tensor], prefix: str, cfg: Nemotron4TextConfig, x: torch.Tensor) -> torch.Tensor:
+    """GDP mixer in FP64. sd: published FP64 state; x: [batch, sequence, hidden]; returns the same shape."""
+    batch, seq, _ = x.shape
+    heads, groups, nh = cfg.gdp_num_heads, cfg.gdp_num_groups, cfg.gdp_num_householder
+    vdim, kdim = cfg.gdp_head_dim, cfg.gdp_key_head_dim
+    value_w, key_w = heads * vdim, groups * kdim
+    z = x @ sd[prefix + "in_proj.weight"].T
+    gate, mixed, beta, decay = z.split([value_w, nh * value_w + (nh + 1) * key_w, nh * heads, heads], dim=-1)
+    taps = sd[prefix + "conv1d.weight"][:, 0]  # [channels, kernel]
+    kernel = taps.shape[1]
+    padded = F.pad(mixed, (0, 0, kernel - 1, 0))
+    mixed = F.silu(sum(padded[:, j : j + seq] * taps[:, j] for j in range(kernel)))
+    value, key, query = mixed.split([nh * value_w, nh * key_w, key_w], dim=-1)
+    value = value.reshape(batch, seq, nh, heads, vdim)
+    key = key.reshape(batch, seq, nh, groups, kdim)
+    query = query.reshape(batch, seq, groups, kdim)
+    beta = torch.sigmoid(beta).reshape(batch, seq, nh, heads)
+    log_decay = -torch.exp(sd[prefix + "A_log"]) * F.softplus(decay + sd[prefix + "dt_bias"])
+    if cfg.gdp_g_clamp_value is not None:
+        log_decay = torch.clamp(log_decay, min=-cfg.gdp_g_clamp_value)
+    out = torch.zeros(batch, seq, heads, vdim, dtype=x.dtype)
+    for b in range(batch):
+        for h in range(heads):
+            group = h // (heads // groups)
+            state = torch.zeros(kdim, vdim, dtype=x.dtype)
+            for t in range(seq):
+                state = state * torch.exp(log_decay[b, t, h])
+                for j in range(nh):
+                    k = _unit(key[b, t, j, group])
+                    state = state + torch.outer(k, beta[b, t, j, h] * (value[b, t, j, h] - state.T @ k))
+                out[b, t, h] = state.T @ _unit(query[b, t, group]) / math.sqrt(kdim)
+    gated = out.reshape(batch, seq, value_w) * F.silu(gate)
+    grouped = gated.reshape(batch, seq, groups, value_w // groups)
+    grouped = grouped / torch.sqrt(grouped.pow(2).mean(-1, keepdim=True) + cfg.gdp_norm_eps)
+    return (grouped.reshape(batch, seq, value_w) * sd[prefix + "norm.weight"]) @ sd[prefix + "out_proj.weight"].T
+
+
+def _oracle_attention(
+    sd: dict[str, torch.Tensor], prefix: str, cfg: Nemotron4TextConfig, x: torch.Tensor
+) -> torch.Tensor:
+    """Causal grouped-query attention in FP64. x: [batch, sequence, hidden]; returns the same shape."""
+    batch, seq, _ = x.shape
+    heads, kv_heads, dim = cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim
+    q = (x @ sd[prefix + "q_proj.weight"].T).reshape(batch, seq, heads, dim)
+    k = (x @ sd[prefix + "k_proj.weight"].T).reshape(batch, seq, kv_heads, dim)
+    v = (x @ sd[prefix + "v_proj.weight"].T).reshape(batch, seq, kv_heads, dim)
+    causal = torch.ones(seq, seq, dtype=torch.bool).tril()
+    out = torch.zeros(batch, seq, heads, dim, dtype=x.dtype)
+    for h in range(heads):
+        g = h // (heads // kv_heads)
+        scores = torch.einsum("bqd,bkd->bqk", q[:, :, h], k[:, :, g]) / math.sqrt(dim)
+        weights = torch.softmax(scores.masked_fill(~causal, float("-inf")), dim=-1)
+        out[:, :, h] = torch.einsum("bqk,bkd->bqd", weights, v[:, :, g])
+    return out.reshape(batch, seq, heads * dim) @ sd[prefix + "o_proj.weight"].T
+
+
+def _oracle_moe(
+    sd: dict[str, torch.Tensor], prefix: str, cfg: Nemotron4TextConfig, routed: torch.Tensor, shared: torch.Tensor
+) -> torch.Tensor:
+    """Latent routed experts plus shared expert in FP64. routed, shared: [batch, sequence, hidden]."""
+    clamp, topk = cfg.activation_clamp_value, cfg.num_experts_per_tok
+    up, down = (
+        sd[prefix + "experts.up_proj"],
+        sd[prefix + "experts.down_proj"],
+    )  # [E, inter, latent], [E, latent, inter]
+    assert up.shape == (cfg.n_routed_experts, cfg.moe_intermediate_size, cfg.moe_latent_size)
+    logits = routed @ sd[prefix + "gate.weight"].T
+    scores = torch.sigmoid(logits)
+    selection = (logits if cfg.moe_router_bias_space == "logit" else scores) + sd[
+        prefix + "gate.e_score_correction_bias"
+    ]
+    latent = routed @ sd[prefix + "fc1_latent_proj.weight"].T
+    out = torch.zeros_like(latent)
+    for b in range(routed.shape[0]):
+        for t in range(routed.shape[1]):
+            chosen = torch.topk(selection[b, t], topk).indices
+            weights = scores[b, t, chosen] / scores[b, t, chosen].sum() * cfg.routed_scaling_factor
+            for weight, e in zip(weights, chosen):
+                out[b, t] += down[e] @ (weight * _activation(up[e] @ latent[b, t], clamp))
+    out = _rms_norm(out, sd[prefix + "fc2_norm.weight"], cfg.rms_norm_eps) @ sd[prefix + "fc2_latent_proj.weight"].T
+    hidden = _activation(shared @ sd[prefix + "shared_experts.up_proj.weight"].T, clamp)
+    return out + hidden @ sd[prefix + "shared_experts.down_proj.weight"].T
+
+
+def oracle_logits(model: Nemotron4ForConditionalGeneration, input_ids: torch.Tensor) -> torch.Tensor:
+    """FP64 logits [batch, sequence, vocab] from the published state dict. input_ids: [batch, sequence]."""
+    cfg = model.config.text_config
+    sd = {k: v.double() for k, v in model.state_dict_adapter.to_hf(model.state_dict()).items()}
+    n, max_forget, eps = cfg.wide_residual_num_streams, cfg.wide_residual_retention_max_forget, cfg.rms_norm_eps
+
+    def read(streams: torch.Tensor, logit: torch.Tensor) -> torch.Tensor:
+        """streams: [batch, sequence, streams, hidden]; logit: [streams]."""
+        return sum(torch.sigmoid(logit[i]) * streams[:, :, i] for i in range(n))
+
+    def write(streams: torch.Tensor, update: torch.Tensor, p: str) -> torch.Tensor:
+        """streams: [batch, sequence, streams, hidden]; update: [batch, sequence, hidden]."""
+        keep = 1.0 - max_forget * torch.sigmoid(-sd[p + "retention_logit"])
+        gain = 2.0 * torch.sigmoid(sd[p + "write_logit"])
+        return torch.stack([streams[:, :, i] * keep[i] + update * gain[i] for i in range(n)], dim=2)
+
+    streams = sd["model.language_model.embed_tokens.weight"][input_ids].unsqueeze(2).repeat(1, 1, n, 1)
+    for index, layer_type in enumerate(cfg.layer_types):
+        p = f"model.language_model.layers.{index}."
+        if layer_type in ("linear_attention", "mlp"):
+            x = _rms_norm(
+                read(streams, sd[p + "residual_connection.read_logit"]), sd[p + "input_layernorm.weight"], eps
+            )
+            if layer_type == "mlp":
+                hidden = _activation(x @ sd[p + "mlp.up_proj.weight"].T, cfg.activation_clamp_value)
+                update = hidden @ sd[p + "mlp.down_proj.weight"].T
+            else:
+                update = _oracle_gdp(sd, p + "mixer.", cfg, x)
+            streams = write(streams, update, p + "residual_connection.")
+            continue
+        # The routed experts read the residual as it enters the block, before the mixer writes to it.
+        routed = _rms_norm(read(streams, sd[p + "shortcut_read.logit"]), sd[p + "shortcut_input_layernorm.weight"], eps)
+        x = _rms_norm(
+            read(streams, sd[p + "mixer_residual_connection.read_logit"]), sd[p + "input_layernorm.weight"], eps
+        )
+        if layer_type == "shortcut_moe_attn":
+            update = _oracle_attention(sd, p + "self_attn.", cfg, x)
+        else:
+            update = _oracle_gdp(sd, p + "mixer.", cfg, x)
+        streams = write(streams, update, p + "mixer_residual_connection.")
+        shared = _rms_norm(
+            read(streams, sd[p + "moe_residual_connection.read_logit"]), sd[p + "pre_moe_layernorm.weight"], eps
+        )
+        streams = write(streams, _oracle_moe(sd, p + "moe.", cfg, routed, shared), p + "moe_residual_connection.")
+    hidden = read(streams, sd["model.language_model.residual_readout.logit"])
+    return _rms_norm(hidden, sd["model.language_model.norm.weight"], eps) @ sd["lm_head.weight"].T
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{}, {"moe_router_bias_space": "logit"}, {"gdp_g_clamp_value": 0.05}],
+    ids=["nano_fields", "router_bias_logit", "gdp_g_clamp"],
+)
+def test_forward_matches_fp64_oracle(overrides: dict[str, ConfigValue]) -> None:
+    model = make_model(**overrides)
+    input_ids = torch.randint(0, 97, (2, 11), generator=torch.Generator().manual_seed(1))
+    logits = model(input_ids).logits
+    expected = oracle_logits(model, input_ids)
+    assert logits.dtype == torch.float32
+    assert torch.allclose(logits.double(), expected, rtol=0.0, atol=2e-4 * expected.abs().max().item())
+
+
+def test_prediction_depths_match_fp64_oracle_and_keep_published_names() -> None:
+    model = make_model(num_nextn_predict_layers=2, moe_shortcut_disable_mtp=True).train()
+    cfg, eps = model.config.text_config, model.config.text_config.rms_norm_eps
+    input_ids = torch.randint(0, 97, (2, 11), generator=torch.Generator().manual_seed(1))
+    output = model(input_ids)
+    published = model.state_dict_adapter.to_hf(model.state_dict())
+    sd = {k: v.double() for k, v in published.items()}
+    # One layer serves both depths, stored below the text decoder with its attention and MoE in `block`.
+    p = "model.language_model.mtp.layers.0."
+    assert {key.split(".")[4] for key in sd if ".mtp." in key} == {"0"}
+    native = model.state_dict_adapter.from_hf(published)
+    assert native.keys() == model.state_dict().keys()
+
+    hidden, ids = output.hidden_states.double(), input_ids
+    assert len(output.mtp_per_depth_h) == 2 and output.mtp_loss_scaling_factor == 0.1
+    for actual in output.mtp_per_depth_h:
+        # Depth k reads token i + k; the positions past the end of the row read token 0.
+        ids = torch.nn.functional.pad(ids[:, 1:], (0, 1))
+        embeds = sd["model.language_model.embed_tokens.weight"][ids]
+        fused = torch.cat(
+            (_rms_norm(embeds, sd[p + "enorm.weight"], eps), _rms_norm(hidden, sd[p + "hnorm.weight"], eps)), dim=-1
+        )
+        state = fused @ sd[p + "eh_proj.weight"].T
+        attended = _rms_norm(state, sd[p + "block.input_layernorm.weight"], eps)
+        state = state + _oracle_attention(sd, p + "block.self_attn.", cfg, attended)
+        moe_input = _rms_norm(state, sd[p + "block.pre_moe_layernorm.weight"], eps)
+        state = state + _oracle_moe(sd, p + "block.moe.", cfg, moe_input, moe_input)
+        hidden = _rms_norm(state, sd[p + "final_layernorm.weight"], eps)
+        assert torch.allclose(actual.double(), hidden, rtol=0.0, atol=2e-4 * hidden.abs().max().item())
+    # Packed rows: the loss of the depths gets a document number per token; padding belongs to no document.
+    batch = {
+        "input_ids": input_ids[:1],
+        "seq_lens": torch.tensor([[3, 4, -1000]]),
+        "seq_lens_padded": torch.tensor([[4, 4, -1000]]),
+    }
+    _, batch, _ = model._shard_batch_for_cp(None, None, batch)
+    assert batch["_packed_seq_ids"].tolist() == [[1, 1, 1, 2, 3, 3, 3, 3, 6, 6, 6]]
+    # Evaluation runs no prediction depth, and a model built without the head drops its weights by name.
+    assert model.eval()(input_ids).mtp_per_depth_h is None
+    without = make_model()
+    assert without.mtp is None
+    assert without.state_dict_adapter.from_hf(published).keys() == without.state_dict().keys()
+
+
+def test_residual_in_fp32_keeps_the_streams_fp32_between_bf16_branches() -> None:
+    """With ``residual_in_fp32`` the blocks exchange FP32 streams and the branches still run in BF16."""
+    from nemo_automodel.components.models.nemotron4 import layers, regions
+
+    input_ids = torch.randint(0, 97, (2, 11), generator=torch.Generator().manual_seed(1))
+    errors = {}
+    for flag in (False, True):
+        model = make_model(dtype="bfloat16", residual_in_fp32=flag)
+        stream_dtypes, branch_dtypes = set(), set()
+        for block in model.model.language_model.layers.values():
+            block.register_forward_hook(lambda m, a, output: stream_dtypes.add(output.dtype))
+            block.input_layernorm.register_forward_hook(lambda m, a, output: branch_dtypes.add(output.dtype))
+        logits = model(input_ids).logits
+        assert stream_dtypes == {torch.float32 if flag else torch.bfloat16}
+        assert branch_dtypes == {torch.bfloat16}
+        # The oracle runs the same BF16 weights in FP64.
+        expected = oracle_logits(model, input_ids)
+        errors[flag] = ((logits.double() - expected).abs().max() / expected.abs().max()).item()
+    # Rounding every stream write to BF16 costs accuracy that FP32 streams keep.
+    assert errors[True] < errors[False]
+
+    # The compiled read chains hand the branch its parameter dtype as well.
+    streams = torch.randn(2, 5, 3 * 8, generator=torch.Generator().manual_seed(3))
+    logit, weight = torch.randn(3), torch.randn(8).to(torch.bfloat16)
+    read = regions.read_norm_chain(streams, logit, weight, 1e-5)
+    eager = layers.read_streams(streams, torch.sigmoid(logit)).float()
+    eager = (eager * torch.rsqrt(eager.square().mean(-1, keepdim=True) + 1e-5) * weight.float()).to(torch.bfloat16)
+    assert read.dtype == torch.bfloat16 and torch.equal(read, eager)
+    pair = regions.read_pair_norm_chain(streams, logit, logit, weight, weight, 1e-5)
+    assert pair[0].dtype == pair[1].dtype == torch.bfloat16
+    written, normed = regions.write_read_norm_chain(streams, streams[..., :8], logit, logit, logit, weight, 0.1, 1e-5)
+    assert written.dtype == torch.float32 and normed.dtype == torch.bfloat16
+
+
+def test_masks_keep_valid_tokens_skip_padded_routing_and_gradients_reach_router_and_decay() -> None:
+    model = make_model()
+    input_ids = torch.randint(0, 97, (2, 12), generator=torch.Generator().manual_seed(2))
+    mask = torch.ones(2, 12, dtype=torch.long)
+    mask[1, 7:] = 0
+    routed_rows = []
+    experts = model.model.language_model.layers["2"].moe.experts
+    hook = experts.register_forward_pre_hook(lambda module, args: routed_rows.append(args[1].clone()))
+    padded = model(input_ids, attention_mask=mask).logits
+    hook.remove()
+    # The MoE routes exactly the valid tokens.
+    assert torch.equal(routed_rows[0], mask.bool().reshape(-1))
+    assert torch.allclose(padded[1, :7], model(input_ids[1:, :7]).logits[0], atol=1e-5)
+    assert torch.allclose(padded[0], model(input_ids[:1]).logits[0], atol=1e-5)
+    # The three spellings of one mask agree, and an all-valid mask is the same as none.
+    assert torch.equal(model(input_ids, attention_mask=mask.bool()).logits, padded)
+    assert torch.equal(model(input_ids, padding_mask=mask == 0).logits, padded)
+    assert torch.allclose(model(input_ids, attention_mask=torch.ones_like(mask)).logits, model(input_ids).logits)
+    # Document ids of packed rows would run one GDP state across documents.
+    with pytest.raises(RuntimeError, match="document ids of packed rows"):
+        model(input_ids, attention_mask=torch.tensor([[1] * 6 + [2] * 6] * 2))
+
+    labels = input_ids.masked_fill(mask == 0, -100)
+    logits = model(input_ids, attention_mask=mask).logits
+    F.cross_entropy(logits[:, :-1].reshape(-1, 97), labels[:, 1:].reshape(-1), ignore_index=-100).backward()
+    for name, parameter in model.named_parameters():
+        assert parameter.grad is not None and torch.isfinite(parameter.grad).all(), name
+        if name.endswith(("moe.gate.weight", "A_log", "dt_bias", "read_logit", "write_logit", "retention_logit")):
+            assert parameter.grad.abs().max() > 0, name
+
+
+def test_recipe_fused_loss_call_returns_hidden_states_and_last_token_logits() -> None:
+    model = make_model()
+    input_ids = torch.randint(0, 97, (2, 9), generator=torch.Generator().manual_seed(3))
+    full = model(input_ids)
+    # The call of the recipe's fused linear cross-entropy path.
+    output = model(input_ids=input_ids, logits_to_keep=1, output_hidden_states=True)
+    assert "hidden_states" in output and torch.equal(output.hidden_states, full.hidden_states)
+    assert output.logits.shape == (2, 1, 97) and torch.allclose(output.logits[:, 0], full.logits[:, -1], atol=1e-5)
+
+
+@pytest.fixture
+def one_rank_mesh() -> Iterator[DeviceMesh]:
+    """A one-rank CPU process group and its mesh, torn down after the test."""
+    dist.init_process_group("gloo", rank=0, world_size=1, store=dist.HashStore())
+    try:
+        yield init_device_mesh("cpu", (1,), mesh_dim_names=("dp_shard",))
+    finally:
+        # The replicate mesh of the FP32 state is cached per mesh for the life of its process groups.
+        parallelization._replicate_mesh.cache_clear()
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("flow", ["expert_parallel", "expert_parallel_owns_experts", "large_blocks", "dense"])
+@pytest.mark.parametrize("storage", [torch.bfloat16, torch.float32], ids=["bf16_storage", "fp32_master_weights"])
+def test_fsdp_shards_every_dtype_island_and_runs_forward_and_backward(
+    one_rank_mesh: DeviceMesh, storage: torch.dtype, flow: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = make_model().train()
+    if flow == "large_blocks":
+        # Expert parallelism owns the experts and every block counts as large.
+        monkeypatch.setattr(parallelization, "OWN_UNIT_MIN_PARAMETERS", 1, raising=False)
+    input_ids = torch.randint(0, 97, (1, 6), generator=torch.Generator().manual_seed(4))
+    # Without FSDP: the same weights computed in BF16, with the FP32 state left in FP32.
+    reference = copy.deepcopy(model)
+    cast_model_to_dtype(reference, torch.bfloat16)
+    expected = reference(input_ids).logits
+    cast_model_to_dtype(model, storage)
+    policy = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
+    owns_experts = flow in ("expert_parallel_owns_experts", "large_blocks")
+    if flow != "dense":
+        apply_fsdp(
+            model,
+            one_rank_mesh,
+            ep_enabled=owns_experts,
+            ep_shard_enabled=False,
+            mp_policy=policy,
+            model_parallelizer=model.parallelizer,
+        )
+    else:
+        # Without expert parallelism (one rank per pipeline stage) FSDP gets whole blocks, then the whole model.
+        model.parallelizer._apply_fsdp_sharding(model, one_rank_mesh, policy)
+        model.parallelizer._fully_shard_module(model, mesh=one_rank_mesh, mp_policy=policy, reshard_after_forward=False)
+    logits = model(input_ids).logits
+    assert logits.dtype == torch.float32 and torch.equal(logits, expected)
+    logits.sum().backward()
+    blocks = model.model.language_model.layers.values()
+    # A small block with only model-dtype weights left has no unit: the text decoder's unit holds them. Without
+    # expert parallelism the routed experts stay in the unit of their block.
+    for block in blocks:
+        has_unit = flow in ("dense", "large_blocks") or (flow == "expert_parallel" and hasattr(block, "moe"))
+        assert isinstance(block, FSDPModule) == has_unit
+    for name, parameter in model.named_parameters():
+        assert parameter.grad is not None, name
+        fp32 = any(key in name for key in FP32_STATE)
+        if owns_experts and ".moe.experts." in name:
+            assert not isinstance(parameter, DTensor), name
+        if fp32 and (flow != "dense" or name.endswith("logit")):
+            # FSDP keeps the FP32 state as a full copy per rank: replicated over the mesh, sharded over one rank.
+            # Without expert parallelism that holds for the wide-residual logits.
+            assert parameter.device_mesh.shape == (1, 1) and parameter.placements[0] == Replicate(), name
+        gradient = parameter.grad.to_local() if isinstance(parameter.grad, DTensor) else parameter.grad
+        assert torch.isfinite(gradient).all(), name
+        assert parameter.dtype == (torch.float32 if fp32 else storage), name
+    # The compiled stream regions read the logits after their module has returned: its unit must not free them.
+    for block, source in zip(blocks, reference.model.language_model.layers.values(), strict=True):
+        for name, connection in block.named_children():
+            if name.endswith("residual_connection"):
+                handed_out = connection(logits=True)
+                kept = getattr(source, name)(logits=True)
+                assert all(torch.equal(ours, theirs) for ours, theirs in zip(handed_out, kept, strict=True)), name
+
+
+def _pipeline_stages(model: Nemotron4ForConditionalGeneration, count: int) -> list[Nemotron4ForConditionalGeneration]:
+    """Copies of ``model`` that each keep the modules of one pipeline stage, as the stage builder leaves them."""
+    prefix = "model.language_model."
+    names = generate_hf_model_fqn_per_model_part(
+        count, len(LAYER_TYPES), include_rotary_emb=False, include_multimodal_encoders=False, fqn_prefix=prefix
+    )
+    names = model.customize_pipeline_stage_modules(names, layers_prefix=prefix)
+    assert f"{prefix}residual_readout" in names[-1] and f"{prefix}residual_readout" not in names[0]
+    assert ("mtp" in names[-1]) == (model.mtp is not None) and "mtp" not in names[0]
+    stages = []
+    for kept in names:
+        stage = copy.deepcopy(model)
+        text = stage.model.language_model
+        for index in list(text.layers):
+            if f"{prefix}layers.{index}" not in kept:
+                del text.layers[index]
+        for attribute in ("embed_tokens", "residual_readout", "norm"):
+            if f"{prefix}{attribute}" not in kept:
+                setattr(text, attribute, None)
+        if "lm_head" not in kept:
+            stage.lm_head = None
+        if "mtp" not in kept:
+            stage.mtp = None
+        stages.append(stage)
+    return stages
+
+
+def test_pipeline_stages_hand_over_the_streams_and_the_last_stage_reads_them() -> None:
+    model = make_model()
+    stages = _pipeline_stages(model, 2)
+    input_ids = torch.randint(0, 97, (2, 9), generator=torch.Generator().manual_seed(5))
+    mask = torch.ones(2, 9, dtype=torch.long)
+    mask[1, 6:] = 0
+    with torch.no_grad():
+        expected = model(input_ids, attention_mask=mask).logits
+        streams = stages[0](input_ids, attention_mask=mask).logits
+        logits = stages[1](streams, attention_mask=mask).logits
+    (stream_meta,), (logits_meta,) = stages[1].get_pipeline_stage_metas(
+        is_first=False, microbatch_size=2, seq_len=9, dtype=torch.float32
+    )
+    assert (streams.shape, streams.dtype) == (stream_meta.shape, stream_meta.dtype)
+    assert (logits.shape, logits.dtype) == (logits_meta.shape, logits_meta.dtype)
+    assert torch.equal(logits, expected)
+
+
+def test_adapter_exchanges_published_layout_and_drops_only_vision_weights() -> None:
+    model = make_model()
+    state = model.state_dict()
+    published = model.state_dict_adapter.to_hf(state)
+    cfg = model.config.text_config
+    up = published["model.language_model.layers.2.moe.experts.up_proj"]
+    down = published["model.language_model.layers.2.moe.experts.down_proj"]
+    assert up.shape == (cfg.n_routed_experts, cfg.moe_intermediate_size, cfg.moe_latent_size)
+    assert down.shape == (cfg.n_routed_experts, cfg.moe_latent_size, cfg.moe_intermediate_size)
+    assert up.data_ptr() == state["model.language_model.layers.2.moe.experts.gate_and_up_projs"].data_ptr()
+    assert not any("gate_and_up_projs" in key or "down_projs" in key or "_fp32_params" in key for key in published)
+    assert (
+        published["model.language_model.layers.0.mixer.A_log"]
+        is state["model.language_model.layers.0.mixer._fp32_params.A_log"]
+    )
+
+    vision = {
+        "model.vision_tower.patch_conv.weight": torch.zeros(1),
+        "model.multi_modal_projector.linear_1.weight": torch.zeros(1),
+    }
+    native = model.state_dict_adapter.from_hf({**published, **vision})
+    assert native.keys() == state.keys()
+    assert all(torch.equal(native[key], state[key]) for key in state)
+    with pytest.raises(ValueError, match="Unexpected Nemotron 4 checkpoint tensor"):
+        model.state_dict_adapter.from_hf({"model.audio_tower.weight": torch.zeros(1)})
+    # A saved LoRA adapter comes back under the PEFT prefix and must reach the checkpoint code by its name.
+    adapter_key = "base_model.model.model.language_model.layers.0.mixer.in_proj.lora_A.weight"
+    adapter_tensor = torch.zeros(1)
+    assert model.state_dict_adapter.from_hf({adapter_key: adapter_tensor})[adapter_key] is adapter_tensor
+
+    # A checkpoint read writes into the published destinations; every one of them is the model's own storage.
+    assert model.state_dict_adapter.supports_low_memory_dcp_load
+    with torch.no_grad():
+        for destination in model.state_dict_adapter.to_hf(model.state_dict(), for_checkpoint_load=True).values():
+            destination.fill_(3.0)
+    assert all(bool((tensor == 3.0).all()) for tensor in model.state_dict().values())
+
+
+def test_fp32_state_survives_bf16_cast() -> None:
+    model = make_model()
+    before = {
+        name: tensor.clone()
+        for name, tensor in list(model.named_parameters()) + list(model.named_buffers())
+        if any(key in name for key in FP32_STATE)
+    }
+    # Two router biases, 4 x 3 single-branch and 2 x 7 shortcut-block logits, the readout, 3 x 2 decay parameters.
+    assert len(before) == 2 + 4 * 3 + 2 * 7 + 1 + 3 * 2
+    cast_model_to_dtype(model, torch.bfloat16)
+    after = dict(model.named_parameters()) | dict(model.named_buffers())
+    for name, tensor in before.items():
+        assert after[name].dtype == torch.float32 and torch.equal(after[name], tensor), name
+    assert model.lm_head.weight.dtype == torch.bfloat16
+    # The forward follows the cast weights and still returns FP32 logits.
+    logits = model(torch.randint(0, 97, (1, 5), generator=torch.Generator().manual_seed(5))).logits
+    assert logits.dtype == torch.float32 and torch.isfinite(logits).all()
+
+
+def test_checkpoint_config_resolves_and_unsupported_fields_are_rejected(tmp_path: Path) -> None:
+    from nemo_automodel import NeMoAutoModelForCausalLM
+    from nemo_automodel._transformers.model_init import _init_model, get_hf_config
+
+    released = {
+        "architectures": ["Nemotron4ForConditionalGeneration"],
+        "model_type": "nemotron4",
+        "dtype": "float32",
+        "tie_word_embeddings": False,
+        "text_config": {"model_type": "nemotron4_text", **tiny_text_config()},
+        "vision_config": {"model_type": "pixtral", "hidden_size": 16},
+    }
+    (tmp_path / "config.json").write_text(json.dumps(released))
+    resolved = get_hf_config(str(tmp_path), "sdpa", local_files_only=True)
+    assert isinstance(resolved, Nemotron4Config) and isinstance(resolved.text_config, Nemotron4TextConfig)
+    assert resolved.text_config.moe_router_bias_space == "score" and resolved.text_config.gdp_g_clamp_value is None
+    backend = BackendConfig(attn="sdpa", linear="torch", rms_norm="torch_fp32", experts="torch", dispatcher="torch")
+    is_custom, loaded = _init_model(
+        NeMoAutoModelForCausalLM,
+        str(tmp_path),
+        "sdpa",
+        torch.float32,
+        None,
+        False,
+        backend=backend,
+        local_files_only=True,
+    )
+    assert is_custom and isinstance(loaded, Nemotron4ForConditionalGeneration)
+    assert loaded.get_input_embeddings().weight is not loaded.get_output_embeddings().weight
+
+    for overrides, error, match in (
+        ({"index_topk": 4}, NotImplementedError, "index_topk"),
+        ({"num_nextn_predict_layers": 2}, NotImplementedError, "moe_shortcut_disable_mtp=False"),
+        ({"layer_types": None}, ValueError, "no default layout"),
+    ):
+        config = Nemotron4Config(text_config=tiny_text_config(**overrides), dtype="float32")
+        with pytest.raises(error, match=match):
+            Nemotron4ForConditionalGeneration(config, backend)
+    # A block kind of the larger models and a misspelt field are rejected by name; the config validators raise
+    # through the strict-dataclass wrapper of recent Transformers versions.
+    with pytest.raises(Exception, match="full_attention.*not implemented"):
+        Nemotron4ForConditionalGeneration(
+            Nemotron4Config(text_config=tiny_text_config(layer_types=["full_attention", "mlp"])), backend
+        )
+    with pytest.raises(ValueError, match="moe_router_bias_spce"):
+        Nemotron4Config(text_config=tiny_text_config(moe_router_bias_spce="logit"))
+    assert Nemotron4Config.from_dict(resolved.to_dict()).to_dict() == resolved.to_dict()
+    with pytest.raises(NotImplementedError, match="video_temporal_patch_size"):
+        Nemotron4ForConditionalGeneration(
+            Nemotron4Config(text_config=tiny_text_config(), video_temporal_patch_size=2), backend
+        )
+    tied = Nemotron4Config(text_config=tiny_text_config(tie_word_embeddings=True), tie_word_embeddings=True)
+    with pytest.raises(NotImplementedError, match="tie_word_embeddings"):
+        Nemotron4ForConditionalGeneration(tied, backend)
+    with pytest.raises(ValueError, match="build_vision_tower"):
+        loaded(torch.zeros(1, 2, dtype=torch.long), pixel_values=torch.zeros(1))
+    # Vision settings that the tower and projector do not implement.
+    for vision, top, match in (
+        ({"attention_dropout": 0.5}, {}, "without attention dropout"),
+        ({"model_type": "clip_vision_model"}, {}, "Pixtral encoder"),
+        ({}, {"vision_feature_layer": -2}, "last layer of the vision tower"),
+    ):
+        config = Nemotron4Config(text_config=tiny_text_config(), vision_config=VISION_CONFIG | vision, **top)
+        with pytest.raises(ValueError, match=match):
+            Nemotron4ForConditionalGeneration(config, backend, build_vision_tower=True)
+
+
+def _without_conv_reset(model: Nemotron4ForConditionalGeneration, monkeypatch: pytest.MonkeyPatch) -> None:
+    convolve = Nemotron4GDPMixer._convolve
+    monkeypatch.setattr(Nemotron4GDPMixer, "_convolve", lambda self, mixed, rows: convolve(self, mixed, None))
+
+
+def _without_state_reset(model: Nemotron4ForConditionalGeneration, monkeypatch: pytest.MonkeyPatch) -> None:
+    for module in model.modules():
+        if isinstance(module, Nemotron4GDPMixer):
+            monkeypatch.setattr(module, "kernel", lambda *args: gated_delta_product_loop(*args[:5]))
+
+
+def _with_row_causal_attention(model: Nemotron4ForConditionalGeneration, monkeypatch: pytest.MonkeyPatch) -> None:
+    forward = Nemotron4Attention.forward
+    monkeypatch.setattr(Nemotron4Attention, "forward", lambda self, hidden, mask=None, rows=None: forward(self, hidden))
+
+
+@pytest.mark.parametrize(
+    "defect",
+    [None, _without_conv_reset, _without_state_reset, _with_row_causal_attention],
+    ids=["model", "no_conv_reset", "no_state_reset", "row_causal_attention"],
+)
+def test_packed_documents_equal_the_documents_run_alone(
+    defect: Callable[[Nemotron4ForConditionalGeneration, pytest.MonkeyPatch], None] | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rows of ``runs/m3b/limits.json``; a ``defect`` removes one of the three per-document resets and must be seen."""
+    model = make_model()
+    documents = [[1, 2, 3, 4, 61, 70, 59], [64, 1, 63, 40]]
+    seq_lens = torch.tensor([documents[0], documents[1] + [-1000] * 3])
+    input_ids = torch.randint(0, 97, (2, 200), generator=torch.Generator().manual_seed(4))
+    alone = [
+        [model(input_ids[row : row + 1, start : start + length]).logits[0] for start, length in _spans(lengths)]
+        for row, lengths in enumerate(documents)
+    ]
+    tolerance = 2e-4 * max(logits.abs().max().item() for row in alone for logits in row)
+
+    embedded = []
+
+    def keep(module: torch.nn.Module, args: tuple[torch.Tensor, ...], output: torch.Tensor) -> None:
+        output.retain_grad()
+        embedded.append(output)
+
+    hook = model.model.language_model.embed_tokens.register_forward_hook(keep)
+    if defect is not None:
+        defect(model, monkeypatch)
+    packed = model(input_ids, seq_lens=seq_lens, seq_lens_padded=seq_lens, qkv_format="thd").logits
+    hook.remove()
+    for row, lengths in enumerate(documents):
+        for index, (start, length) in enumerate(_spans(lengths)):
+            error = (packed[row, start : start + length] - alone[row][index]).abs().max().item()
+            # Without a reset only the first document of a row is still right.
+            assert (error <= tolerance) == (defect is None or index == 0), (row, index, error, tolerance)
+    if defect is None:
+        # Document 4 of row 0 (tokens 10 to 70) depends on no token outside it.
+        packed[0, 10:71].sum().backward()
+        gradient = embedded[0].grad
+        assert gradient[0, 10:71].abs().max() > 0
+        assert gradient[0, :10].abs().max() == 0 and gradient[0, 71:].abs().max() == 0 and gradient[1].abs().max() == 0
+
+
+def _spans(lengths: list[int]) -> list[tuple[int, int]]:
+    """Return the (start, length) of documents that follow each other in a row."""
+    return [(sum(lengths[:index]), length) for index, length in enumerate(lengths)]
+
+
+def test_gdp_resets_do_not_carry_a_non_finite_document_into_the_next() -> None:
+    """A product with zero would turn a NaN state or tap of one document into NaN in the document after it."""
+    mixer = next(module for module in make_model().modules() if isinstance(module, Nemotron4GDPMixer))
+    rows, _ = Nemotron4PackedRows.from_lengths(torch.tensor([[5, 7]]), None, 12)
+    generator = torch.Generator().manual_seed(5)
+    mixed = torch.randn(1, 12, mixer.conv_dim, generator=generator)
+    query, key = torch.randn(1, 12, 4, 8, generator=generator), torch.randn(1, 36, 4, 8, generator=generator)
+    value, beta = torch.randn(1, 36, 4, 4, generator=generator), torch.rand(1, 36, 4, generator=generator)
+    log_decay = -torch.rand(1, 12, 4, generator=generator)
+    with torch.no_grad():
+        alone = torch.cat(mixer._convolve(mixed[:, 5:], None), dim=-1)
+        state_alone = gated_delta_product_loop(query[:, 5:], key[:, 15:], value[:, 15:], log_decay[:, 5:], beta[:, 15:])
+        for tensor in (mixed, query, key, value, beta, log_decay):
+            tensor[:, : 5 * tensor.shape[1] // 12] = float("nan")
+        assert torch.allclose(torch.cat(mixer._convolve(mixed, rows), dim=-1)[:, 5:], alone, atol=1e-6)
+        packed = gated_delta_product_loop(query, key, value, log_decay, beta, rows.offsets)
+    assert torch.equal(packed[:, 5:], state_alone)
+
+
+def test_packed_rows_reach_the_model_in_rows_with_te_attention() -> None:
+    """The shared batch preparation flattens packed rows for TE attention unless the model claims them.
+
+    The flattened batch has no ``seq_lens``, so the forward would read the rows as one document.
+    """
+    model = make_model()
+    model.backend = replace(model.backend, attn="te")
+    seq_lens = torch.tensor([[11, 11, 14, 12], [13, 13, 3, 1]])
+    batch = {
+        "input_ids": torch.zeros(2, 48, dtype=torch.long),
+        "labels": torch.zeros(2, 48, dtype=torch.long),
+        "position_ids": torch.arange(48).expand(2, 48),
+        "seq_lens": seq_lens,
+        "seq_lens_padded": seq_lens,
+        "qkv_format": "thd",
+    }
+    _, prepared = ContextParallelSharder(model, None, batch).shard(batch)
+    assert prepared["input_ids"].shape == (2, 48)
+    assert prepared["seq_lens"] is seq_lens
+
+
+class _RankThreads:
+    """Stands for the context-parallel process group: every rank is a thread, blocks meet at a barrier."""
+
+    def __init__(self, size: int) -> None:
+        self.ranks = size
+        self.rank = threading.local()
+        self.sent: list[torch.Tensor | None] = [None] * size
+        self.all_sent = threading.Barrier(size, timeout=60)
+        self.all_received = threading.Barrier(size, timeout=60)
+
+    def size(self) -> int:
+        return self.ranks
+
+    def get_group(self) -> "_RankThreads":
+        return self
+
+    def get_local_rank(self) -> int:
+        return self.rank.value
+
+    def all_to_all_single(self, received: torch.Tensor, blocks: torch.Tensor, group: "_RankThreads") -> None:
+        """Block ``j`` of rank ``i`` becomes block ``i`` of rank ``j``, as in ``torch.distributed``."""
+        rank = self.rank.value
+        self.sent[rank] = blocks.detach()
+        self.all_sent.wait()
+        with torch.no_grad():
+            for source in range(self.ranks):
+                received[source] = self.sent[source][rank]
+        self.all_received.wait()
+
+    def run(self, rank_body: Callable[[int], tuple[torch.Tensor, ...]]) -> list[tuple[torch.Tensor, ...]]:
+        """Run ``rank_body(rank)`` on every rank at once and return the results in rank order."""
+        results: list[tuple[torch.Tensor, ...] | None] = [None] * self.ranks
+        failures: list[BaseException] = []
+
+        def body(rank: int) -> None:
+            self.rank.value = rank
+            try:
+                results[rank] = rank_body(rank)
+            except threading.BrokenBarrierError:
+                pass
+            except BaseException as failure:  # noqa: BLE001
+                failures.append(failure)
+                self.all_sent.abort()
+                self.all_received.abort()
+
+        threads = [threading.Thread(target=body, args=(rank,)) for rank in range(self.ranks)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        if failures:
+            raise failures[0]
+        return results
+
+
+def _without_halo(monkeypatch: pytest.MonkeyPatch, model: Nemotron4ForConditionalGeneration) -> None:
+    monkeypatch.setattr(
+        nemotron4_gdp,
+        "left_halo",
+        lambda tensor, cp, history: tensor.new_zeros(tensor.shape[0], history, tensor.shape[2]),
+    )
+
+
+def _with_halo_across_a_document_start(
+    monkeypatch: pytest.MonkeyPatch, model: Nemotron4ForConditionalGeneration
+) -> None:
+    local_position = Nemotron4PackedRows.local_position
+
+    def continued(self: Nemotron4PackedRows, history: int) -> torch.Tensor:
+        position = local_position(self, history).clone()
+        if self.cp.rank:
+            position[:, : 2 * history] = torch.arange(2 * history)
+        return position
+
+    monkeypatch.setattr(Nemotron4PackedRows, "local_position", continued)
+
+
+def _with_the_convolution_kernel_contract(
+    monkeypatch: pytest.MonkeyPatch, model: Nemotron4ForConditionalGeneration
+) -> None:
+    """Convolve like ``causal_conv1d_fn``: a tap reaches the tokens before it that carry the same sequence id."""
+
+    def convolve(
+        x: torch.Tensor, weight: torch.Tensor, bias: None, seq_idx: torch.Tensor, activation: str
+    ) -> torch.Tensor:
+        # The CUDA kernel returns wrong values for tokens with a negative id.
+        assert bias is None and activation == "silu" and seq_idx.dtype == torch.int32 and (seq_idx >= 0).all()
+        sequence = x.shape[2]
+        convolved = x * weight[:, -1, None]
+        for lag in range(1, weight.shape[1]):
+            same = F.pad(seq_idx, (lag, 0), value=-1)[:, :sequence] == seq_idx
+            convolved = convolved + F.pad(x, (lag, 0))[..., :sequence] * same.unsqueeze(1) * weight[:, -1 - lag, None]
+        return F.silu(convolved)
+
+    for module in model.modules():
+        if isinstance(module, nemotron4_gdp.Nemotron4GDPMixer):
+            monkeypatch.setattr(module, "document_conv", convolve)
+
+
+@pytest.mark.parametrize("cp_size", [2, 4])
+@pytest.mark.parametrize(
+    ("setup", "is_defect"),
+    [
+        (None, False),
+        (_with_the_convolution_kernel_contract, False),
+        (_without_halo, True),
+        (_with_halo_across_a_document_start, True),
+    ],
+    ids=["model", "convolution_kernel_contract", "no_halo", "halo_across_a_document_start"],
+)
+def test_context_parallel_ranks_reproduce_the_packed_rows(
+    cp_size: int,
+    setup: Callable[[pytest.MonkeyPatch, Nemotron4ForConditionalGeneration], None] | None,
+    is_defect: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shards of 24 and 12 tokens; documents end on a shard edge and 1 and 2 tokens before and after one.
+
+    Row 1 has padding inside a shard, a one-token document in a shard's last slot and, with four ranks, a shard
+    of padding. A defect breaks the convolution's hand-over between ranks and must be seen where it acts.
+    """
+    model = make_model()
+    seq_lens = torch.tensor([[11, 11, 14, 12], [13, 13, 3, 1]])
+    seq_lens_padded = torch.tensor([[11, 11, 14, 12], [13, 13, 9, 1]])
+    input_ids = torch.randint(0, 97, (2, 48), generator=torch.Generator().manual_seed(6))
+    labels = torch.randint(0, 97, (2, 48), generator=torch.Generator().manual_seed(7))
+    labels[1, 26:] = -100
+    parameters = [parameter for parameter in model.parameters() if parameter.requires_grad]
+
+    def loss_of(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        return F.cross_entropy(logits.flatten(0, 1), targets.flatten(), ignore_index=-100, reduction="sum")
+
+    one = model(input_ids, seq_lens=seq_lens, seq_lens_padded=seq_lens_padded).logits
+    one_gradients = torch.autograd.grad(loss_of(one, labels), parameters, allow_unused=True)
+
+    ranks = _RankThreads(cp_size)
+    monkeypatch.setattr(
+        nemotron4_cp,
+        "dist",
+        types.SimpleNamespace(all_to_all_single=ranks.all_to_all_single, get_rank=lambda group: ranks.rank.value),
+    )
+    if setup is not None:
+        setup(monkeypatch, model)
+
+    def rank_body(rank: int) -> tuple[torch.Tensor, ...]:
+        batch = {
+            "input_ids": input_ids.clone(),
+            "labels": labels.clone(),
+            "seq_lens": seq_lens,
+            "seq_lens_padded": seq_lens_padded,
+            "qkv_format": "thd",
+        }
+        sharder = model.prepare_model_inputs_for_cp(batch)["cp_sharder"]
+        _, batch, _ = sharder.shard_batch(ranks, None, batch)
+        targets = batch.pop("labels")
+        assert batch["input_ids"].shape == (2, 48 // cp_size)
+        logits = model(**batch).logits
+        return logits.detach(), *torch.autograd.grad(loss_of(logits, targets), parameters, allow_unused=True)
+
+    results = ranks.run(rank_body)
+    logits = torch.cat([result[0] for result in results], dim=1)
+    tolerance = 2e-4 * one.abs().max().item()
+    error = (logits - one).abs().amax(-1)
+    # Row 0, tokens 0 to 10: no window of this document crosses a shard edge. Tokens 22 to 35: the document
+    # crosses the edge at 24 two tokens after its start.
+    assert error[0, :11].max() <= tolerance
+    assert (error[0, 22:36].max() <= tolerance) == (not is_defect)
+    if not is_defect:
+        valid = torch.zeros(2, 48, dtype=torch.bool)
+        valid[0], valid[1, :29], valid[1, 35] = True, True, True
+        assert error[valid].max() <= tolerance
+        for index, reference in enumerate(one_gradients):
+            if reference is None:
+                continue
+            summed = sum(result[1 + index] for result in results if result[1 + index] is not None)
+            assert (summed - reference).norm() <= 1e-4 * reference.norm(), index
+
+
+def test_context_parallelism_rejects_what_it_would_compute_wrongly(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Spans past the row end and document ids in a mask slipped through the sharder's padding and mask reading;
+    12 query heads over 3 key heads on 2 ranks paired query heads with the wrong key heads; a pipeline stage
+    under context parallelism has no defined hand-over."""
+    sharder = make_model().prepare_model_inputs_for_cp({})["cp_sharder"]
+    ids = torch.zeros(1, 29, dtype=torch.long)
+    with pytest.raises(ValueError, match="spans that fit the row"):
+        sharder.shard_batch(
+            _RankThreads(2), None, {"input_ids": ids, "labels": ids, "seq_lens": torch.tensor([[20, 12]])}
+        )
+    with pytest.raises(ValueError, match="document ids"):
+        mask = torch.cat((torch.ones(1, 15, dtype=torch.long), torch.full((1, 14), 2)), dim=1)
+        sharder.shard_batch(_RankThreads(2), None, {"input_ids": ids, "labels": ids, "attention_mask": mask})
+
+    model = make_model(num_attention_heads=12, num_key_value_heads=3, head_dim=8)
+    attention = next(module for module in model.modules() if isinstance(module, Nemotron4Attention))
+    ranks = _RankThreads(2)
+    monkeypatch.setattr(nemotron4_cp, "dist", types.SimpleNamespace(all_to_all_single=ranks.all_to_all_single))
+
+    def rank_body(rank: int) -> tuple[torch.Tensor, ...]:
+        rows, _ = Nemotron4PackedRows.from_lengths(torch.tensor([[16]]), None, 16)
+        rows = Nemotron4PackedRows(rows.offsets, rows.position, nemotron4_cp.Nemotron4CPContext(ranks, rank, 2))
+        return (attention(torch.zeros(1, 8, model.config.text_config.hidden_size), rows=rows),)
+
+    with pytest.raises(ValueError, match="must divide one another"):
+        ranks.run(rank_body)
+
+
+def _without_document_numbers(model: Nemotron4ForConditionalGeneration, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect: the tokens and targets of the prediction depths are shifted along the row, across documents."""
+
+    def one_document(seq_lens: torch.Tensor, seq_lens_padded: torch.Tensor | None, sequence: int) -> torch.Tensor:
+        return torch.zeros((seq_lens.shape[0], sequence), dtype=torch.long)
+
+    monkeypatch.setattr(type(model), "_document_ids", staticmethod(one_document))
+
+
+@pytest.mark.parametrize("cp_size", [2, 4, 8])
+@pytest.mark.parametrize("defect", [None, "shift_across_documents", "shift_inside_the_shard"])
+def test_prediction_depths_under_context_parallelism_equal_the_documents_run_alone(
+    cp_size: int, defect: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two prediction depths on packed rows of 48 tokens, on shards of 24, 12 and 8 tokens.
+
+    The expected hidden states, loss and gradients come from every document run alone in one process. Row 0 has
+    documents that cross shard edges and one that ends on an edge (36); row 1 has padding inside a span, a
+    one-token and a two-token document (shorter than the depth) and a padded tail.
+    """
+    # Eight ranks take one head each.
+    heads = {"num_attention_heads": 8, "num_key_value_heads": 8, "head_dim": 4, "gdp_num_heads": 8, "gdp_num_groups": 8}
+    model = make_model(num_nextn_predict_layers=2, moe_shortcut_disable_mtp=True, **heads).train()
+    seq_lens = torch.tensor([[11, 11, 14, 12, -1000], [13, 13, 3, 1, 2]])
+    seq_lens_padded = torch.tensor([[11, 11, 14, 12, -1000], [13, 13, 9, 1, 2]])
+    input_ids = torch.randint(1, 97, (2, 48), generator=torch.Generator().manual_seed(8))
+    labels = torch.randint(0, 97, (2, 48), generator=torch.Generator().manual_seed(9))
+    # As the loader writes them: no label in the padding of a span (29 to 34) and of the row (from 38).
+    labels[1, 29:35], labels[1, 38:] = -100, -100
+    parameters = [parameter for parameter in model.parameters() if parameter.requires_grad]
+    depths = model.mtp_config.num_layers
+
+    def loss_of(hidden: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        return F.cross_entropy(
+            model.lm_head(hidden).flatten(0, 1), targets.flatten(), ignore_index=-100, reduction="sum"
+        )
+
+    # Oracle: a document alone; depth k at token i is trained on label i + k while that token is in the document.
+    expected_hidden = [torch.zeros(2, 48, 32) for _ in range(depths)]
+    compared = [torch.zeros(2, 48, dtype=torch.bool) for _ in range(depths)]
+    expected_loss = torch.zeros(())
+    for row in range(2):
+        for length, span, start in zip(
+            seq_lens[row].tolist(),
+            seq_lens_padded[row].tolist(),
+            (seq_lens_padded[row].clamp_min(0).cumsum(0)).tolist(),
+        ):
+            if length <= 0:
+                continue
+            start -= span
+            alone = model(input_ids[row : row + 1, start : start + length]).mtp_per_depth_h
+            for depth, hidden in enumerate(alone, start=1):
+                if length > depth:
+                    expected_hidden[depth - 1][row, start : start + length - depth] = hidden[
+                        0, : length - depth
+                    ].detach()
+                    compared[depth - 1][row, start : start + length - depth] = True
+                    targets = labels[row : row + 1, start + depth : start + length]
+                    expected_loss = expected_loss + loss_of(hidden[:, : length - depth], targets)
+    expected_gradients = torch.autograd.grad(expected_loss, parameters, allow_unused=True)
+
+    ranks = _RankThreads(cp_size)
+    monkeypatch.setattr(
+        nemotron4_cp,
+        "dist",
+        types.SimpleNamespace(all_to_all_single=ranks.all_to_all_single, get_rank=lambda group: ranks.rank.value),
+    )
+    if defect == "shift_across_documents":
+        _without_document_numbers(model, monkeypatch)
+
+    def rank_body(rank: int) -> tuple[torch.Tensor, ...]:
+        batch = {
+            "input_ids": input_ids.clone(),
+            "labels": labels.clone(),
+            "seq_lens": seq_lens,
+            "seq_lens_padded": seq_lens_padded,
+            "qkv_format": "thd",
+        }
+        shifted = model.prepare_mtp_inputs_for_cp(batch)
+        sharder = model.prepare_model_inputs_for_cp(batch)["cp_sharder"]
+        _, batch, layout = sharder.shard_batch(ranks, None, batch)
+        local = layout.padded_seq_len // cp_size
+
+        def shard(tensor: torch.Tensor, fill: int) -> torch.Tensor:
+            padded = F.pad(tensor, (0, layout.padded_seq_len - tensor.shape[1]), value=fill)
+            return padded[:, rank * local : (rank + 1) * local]
+
+        token_ids = tuple(shard(ids, 0) for ids in shifted.input_ids)
+        targets = tuple(shard(target, -100) for target in shifted.targets)
+        if defect == "shift_inside_the_shard":
+            # Defect: every rank shifts its own slice and reads token 0 after its last token.
+            token_ids = tuple(F.pad(batch["input_ids"][:, depth:], (0, depth)) for depth in range(1, depths + 1))
+        del batch["labels"]
+        # The recipe hands the forward everything that is left in the batch.
+        assert "_packed_seq_ids" not in batch
+        hidden = model(**batch, mtp_per_depth_input_ids=token_ids).mtp_per_depth_h
+        loss = sum(loss_of(state, target) for state, target in zip(hidden, targets, strict=True))
+        gradients = torch.autograd.grad(loss, parameters, allow_unused=True)
+        return torch.stack([state.detach() for state in hidden]), loss.detach(), *gradients
+
+    results = ranks.run(rank_body)
+    hidden = torch.cat([result[0] for result in results], dim=2)[:, :, :48]
+    loss = sum(result[1] for result in results)
+    for depth in range(depths):
+        error = (hidden[depth] - expected_hidden[depth]).abs().amax(-1)[compared[depth]]
+        tolerance = 2e-4 * expected_hidden[depth].abs().max().item()
+        # A shift inside the shard gives the tokens before a shard edge the wrong token to read.
+        assert (error.max() <= tolerance) == (defect != "shift_inside_the_shard"), depth
+    # A shift across documents trains the last tokens of a document on the labels of the next one.
+    assert ((loss - expected_loss).abs() <= 1e-4 * expected_loss) == (defect is None)
+    if defect is None:
+        for index, reference in enumerate(expected_gradients):
+            if reference is None:
+                continue
+            summed = sum(result[2 + index] for result in results if result[2 + index] is not None)
+            assert (summed - reference).norm() <= 1e-4 * reference.norm(), index
+
+
+@pytest.mark.parametrize("defect", [None, "train_the_tokens_without_a_target"])
+def test_prediction_depths_of_a_document_ignore_the_tokens_of_the_next_document(defect: str | None) -> None:
+    """The last tokens of a document read tokens of the next document in a prediction depth and have no target.
+
+    Changing the first tokens of the next document changes those hidden states and nothing the document is
+    trained on: its loss and gradients move by FP32 rounding only (the routed experts multiply the tokens of both
+    documents in one group, so the comparison is not bitwise).
+    """
+    model = make_model(num_nextn_predict_layers=2, moe_shortcut_disable_mtp=True).train()
+    lengths = {"seq_lens": torch.tensor([[7, 9]]), "seq_lens_padded": torch.tensor([[7, 9]])}
+    input_ids = torch.randint(1, 97, (1, 16), generator=torch.Generator().manual_seed(8))
+    labels = torch.randint(0, 97, (9,), generator=torch.Generator().manual_seed(9))
+    changed = input_ids.clone()
+    changed[0, 7:9] = (changed[0, 7:9] + 40) % 96 + 1
+    parameters = [parameter for parameter in model.parameters() if parameter.requires_grad]
+
+    def document(ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, list[torch.Tensor]]:
+        output = model(ids, **lengths)
+        loss = F.cross_entropy(output.logits[0, :7], labels[:7], reduction="sum")
+        for depth, hidden in enumerate(output.mtp_per_depth_h, start=1):
+            # Depth k at token i is trained on label i + k while that token is in the document.
+            trained = 7 if defect == "train_the_tokens_without_a_target" else 7 - depth
+            loss = loss + F.cross_entropy(
+                model.lm_head(hidden[0, :trained]), labels[depth : depth + trained], reduction="sum"
+            )
+        tails = [hidden[0, 7 - depth : 7].detach() for depth, hidden in enumerate(output.mtp_per_depth_h, start=1)]
+        gradients = torch.autograd.grad(loss, parameters, allow_unused=True)
+        return loss.detach(), torch.cat([gradient.flatten() for gradient in gradients if gradient is not None]), tails
+
+    loss, gradient, tails = document(input_ids)
+    other_loss, other_gradient, other_tails = document(changed)
+    # The input reaches the depths: the tokens without a target read the changed tokens.
+    for ours, theirs in zip(tails, other_tails, strict=True):
+        assert (ours - theirs).norm() > 1e-2 * ours.norm()
+    same_loss = (loss - other_loss).abs() <= 1e-5 * loss.abs()
+    same_gradient = (gradient - other_gradient).norm() <= 1e-5 * gradient.norm()
+    assert same_loss == same_gradient == (defect is None)
+
+
+@pytest.mark.parametrize("defect", [None, "unshifted_tokens", "shift_across_documents"])
+def test_prediction_depths_on_pipeline_stages_equal_one_process(
+    defect: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two prediction depths on packed rows over three stages: the first embeds the shifted tokens, the last
+    holds the prediction head and numbers the documents for the loss of its microbatch."""
+    model = make_model(num_nextn_predict_layers=2, moe_shortcut_disable_mtp=True).train()
+    stages = _pipeline_stages(model, 3)
+    lengths = {"seq_lens": torch.tensor([[5, 4, 6, -1000], [7, 1, 2, 3]])}
+    lengths["seq_lens_padded"] = torch.tensor([[5, 4, 6, -1000], [7, 3, 2, 3]])
+    input_ids = torch.randint(1, 97, (2, 16), generator=torch.Generator().manual_seed(8))
+    labels = torch.randint(0, 97, (2, 16), generator=torch.Generator().manual_seed(9))
+    labels[0, 15], labels[1, 8:10], labels[1, 15] = -100, -100, -100
+    # Document numbers written out by hand; padding belongs to no document.
+    documents = torch.tensor(
+        [[1] * 5 + [2] * 4 + [3] * 6 + [0], [1] * 7 + [2] + [0] * 2 + [3] * 2 + [4] * 3 + [0]], dtype=torch.int32
+    )
+    reference = model(input_ids, **lengths)
+    expected_loss = PipelineCausalLMLoss(MaskedCrossEntropy(), model)(
+        (reference.logits, *reference.mtp_per_depth_h, documents), labels
+    )
+
+    if defect == "shift_across_documents":
+        _without_document_numbers(model, monkeypatch)
+    sent = stages[0](input_ids, **lengths)
+    if defect == "unshifted_tokens":
+        # Defect: every depth reads the embedding of its own token.
+        sent = (sent[0], *(model.model.language_model.embed_tokens(input_ids) for _ in sent[1:]))
+    middle = stages[1](*sent, **lengths)
+    received = stages[2](*middle, **lengths)
+    for stage, is_first, outputs in ((stages[0], True, sent), (stages[1], False, middle), (stages[2], False, received)):
+        _, metas = stage.get_pipeline_stage_metas(is_first=is_first, microbatch_size=2, seq_len=16, dtype=torch.float32)
+        assert [(meta.shape, meta.dtype) for meta in metas] == [(output.shape, output.dtype) for output in outputs]
+    input_metas, _ = stages[2].get_pipeline_stage_metas(
+        is_first=False, microbatch_size=2, seq_len=16, dtype=torch.float32
+    )
+    assert [(meta.shape, meta.dtype) for meta in input_metas] == [(tensor.shape, tensor.dtype) for tensor in middle]
+
+    assert torch.equal(received[0], reference.logits)
+    same_depths = all(
+        torch.equal(ours, theirs) for ours, theirs in zip(received[1:-1], reference.mtp_per_depth_h, strict=True)
+    )
+    assert same_depths == (defect != "unshifted_tokens")
+    loss = PipelineCausalLMLoss(MaskedCrossEntropy(), stages[2])(received, labels)
+    assert torch.equal(loss, expected_loss) == (defect is None)
+    if defect is None:
+        loss.backward()
+        expected_loss.backward()
+        assert torch.equal(
+            stages[0].model.language_model.embed_tokens.weight.grad, model.get_input_embeddings().weight.grad
+        )
+        with pytest.raises(ValueError, match="previous pipeline stage only, got 0"):
+            stages[2](middle[0], **lengths)
+        evaluated = stages[2].eval()(*middle, **lengths)
+        assert len(evaluated) == len(received) and torch.equal(evaluated[-1], received[-1])
+
+
+@pytest.mark.parametrize("defect", [None, "lengths_not_handed_on", "targets_shifted_inside_the_shard"])
+def test_context_parallel_ranks_on_pipeline_stages_equal_one_process(
+    defect: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two pipeline stages of two context-parallel ranks each, two prediction depths, packed rows of 48 tokens.
+
+    Rank ``r`` of the second stage receives the shard of rank ``r`` of the first. Row 0 has documents that cross
+    the shard edge at 24; row 1 has padding inside a span, a one-token and a two-token document.
+    """
+    model = make_model(num_nextn_predict_layers=2, moe_shortcut_disable_mtp=True).train()
+    stages = _pipeline_stages(model, 2)
+    lengths = {"seq_lens": torch.tensor([[11, 11, 14, 12, -1000], [13, 13, 3, 1, 2]])}
+    lengths["seq_lens_padded"] = torch.tensor([[11, 11, 14, 12, -1000], [13, 13, 9, 1, 2]])
+    input_ids = torch.randint(1, 97, (2, 48), generator=torch.Generator().manual_seed(8))
+    labels = torch.randint(0, 97, (2, 48), generator=torch.Generator().manual_seed(9))
+    labels[1, 29:35], labels[1, 38:] = -100, -100
+    documents = model._document_ids(lengths["seq_lens"], lengths["seq_lens_padded"], 48).to(torch.int32)
+    reference = model(input_ids, **lengths)
+    expected_loss = PipelineCausalLMLoss(MaskedCrossEntropy(), model)(
+        (reference.logits, *reference.mtp_per_depth_h, documents), labels
+    )
+    expected_gradients = torch.autograd.grad(expected_loss, [model.get_input_embeddings().weight, model.lm_head.weight])
+    watched = [stages[0].model.language_model.embed_tokens.weight, stages[1].lm_head.weight]
+
+    ranks = _RankThreads(2)
+    monkeypatch.setattr(
+        nemotron4_cp,
+        "dist",
+        types.SimpleNamespace(all_to_all_single=ranks.all_to_all_single, get_rank=lambda group: ranks.rank.value),
+    )
+
+    def rank_body(rank: int) -> tuple[torch.Tensor, ...]:
+        batch = {"input_ids": input_ids.clone(), "labels": labels.clone(), **lengths, "qkv_format": "thd"}
+        # A stage without the prediction block prepares the shifted tokens as well: the first one embeds them.
+        shifted = stages[0].prepare_mtp_inputs_for_cp(batch)
+        sharder = stages[0].prepare_model_inputs_for_cp(batch)["cp_sharder"]
+        _, batch, _ = sharder.shard_batch(ranks, None, batch)
+        batch["mtp_per_depth_input_ids"] = tuple(ids[:, rank * 24 : (rank + 1) * 24] for ids in shifted.input_ids)
+        targets = tuple(target[:, rank * 24 : (rank + 1) * 24] for target in shifted.targets)
+        local_labels, local_ids = batch.pop("labels"), batch.pop("input_ids")
+        sent = stages[0](local_ids, **batch)
+        assert sent[0].shape[:2] == (2, 24)
+        if defect == "lengths_not_handed_on":
+            # Defect: the second stage takes every row for one document.
+            batch = {**batch, "seq_lens": torch.tensor([[48], [48]]), "seq_lens_padded": None}
+        received = stages[1](*sent, **batch)
+        loss_fn = PipelineCausalLMLoss(MaskedCrossEntropy(), stages[1])
+        if defect == "targets_shifted_inside_the_shard":
+            # Defect: the loss shifts the labels of the shard; the targets past its last token are lost.
+            loss = loss_fn(received, local_labels)
+        else:
+            loss = loss_fn(received, stack_pipeline_mtp_targets(local_labels, targets))
+        return received[0].detach(), loss.detach(), *torch.autograd.grad(loss, watched)
+
+    results = ranks.run(rank_body)
+    logits = torch.cat([result[0] for result in results], dim=1)
+    valid = labels != -100
+    error = (logits - reference.logits).abs().amax(-1)[valid].max()
+    assert (error <= 2e-4 * reference.logits.abs().max()) == (defect != "lengths_not_handed_on")
+    loss = sum(result[1] for result in results)
+    assert ((loss - expected_loss).abs() <= 1e-5 * expected_loss) == (defect is None)
+    if defect is None:
+        for index, expected in enumerate(expected_gradients):
+            summed = sum(result[2 + index] for result in results)
+            assert (summed - expected).norm() <= 1e-4 * expected.norm(), index
+        # The stacked target is the contract of a model that declares the capability.
+        other = types.SimpleNamespace(training=True)
+        with pytest.raises(ValueError, match="supports_mtp_cp_pp"):
+            PipelineCausalLMLoss(MaskedCrossEntropy(), other)(reference.logits, torch.stack((labels, labels), dim=1))
+
+
+IMAGE, IMAGE_BREAK, IMAGE_END = 18, 19, 20
+
+
+def _image_tokens(rows: int, columns: int) -> list[int]:
+    """Tokens of one image: its merged patches row after row, a break after every row and an end after the last."""
+    tokens = []
+    for row in range(rows):
+        tokens += [IMAGE] * columns + [IMAGE_END if row == rows - 1 else IMAGE_BREAK]
+    return tokens
+
+
+def _image_batch() -> dict[str, torch.Tensor]:
+    """Two packed rows of 48 tokens with three images of different sizes; image 1 crosses the middle of row 0."""
+    text = iter(torch.randint(21, 97, (96,), generator=torch.Generator().manual_seed(8)).tolist())
+    # Merged grids 2 x 3, 3 x 2 and 1 x 4: 8 x 12, 12 x 8 and 4 x 16 pixels at 2 pixels per patch, 2 x 2 patches merged.
+    rows = [
+        [next(text) for _ in range(3)]
+        + _image_tokens(2, 3)
+        + [next(text) for _ in range(9)]  # document of 20
+        + _image_tokens(3, 2)
+        + [next(text) for _ in range(19)],  # document of 28, image tokens at 20 to 28
+        [next(text) for _ in range(13)]  # document of 13
+        + [next(text) for _ in range(4)]
+        + _image_tokens(1, 4)
+        + [next(text) for _ in range(6)],  # document of 15
+    ]
+    input_ids = torch.tensor([row + [0] * (48 - len(row)) for row in rows])
+    pixel_values = torch.randn(3, 3, 12, 16, generator=torch.Generator().manual_seed(9))
+    return {
+        "input_ids": input_ids,
+        "seq_lens": torch.tensor([[20, 28], [13, 15]]),
+        "seq_lens_padded": torch.tensor([[20, 28], [13, 35]]),
+        "pixel_values": pixel_values,
+        "image_sizes": torch.tensor([[8, 12], [12, 8], [4, 16]]),
+    }
+
+
+def _oracle_image_features(model: Nemotron4ForConditionalGeneration, batch: dict[str, torch.Tensor]) -> torch.Tensor:
+    """Features of all images from the Transformers Pixtral tower and a projector written out by hand."""
+    from transformers import PixtralVisionConfig, PixtralVisionModel
+
+    tower = PixtralVisionModel(PixtralVisionConfig(**VISION_CONFIG)).eval()
+    # The native tower uses the names of the checkpoint, which are the names of the Transformers tower.
+    tower.load_state_dict(model.model.vision_tower.state_dict(), strict=True)
+    sizes = batch["image_sizes"].tolist()
+    with torch.no_grad():
+        patches = tower(batch["pixel_values"], image_sizes=sizes).last_hidden_state[0]
+    projector = model.model.multi_modal_projector.state_dict()
+    patches = _rms_norm(patches, projector["norm.weight"], 1e-5)
+    merged = []
+    for (height, width), image in zip(sizes, patches.split([h * w // 4 for h, w in sizes])):
+        grid = image.view(height // 2, width // 2, -1)
+        for row in range(0, height // 2, 2):
+            for column in range(0, width // 2, 2):
+                window = grid[row : row + 2, column : column + 2].reshape(4, -1)
+                # Channel-major: the four patches of the window for channel 0, then for channel 1, ...
+                merged.append(window.T.reshape(-1))
+    hidden = torch.stack(merged) @ projector["patch_merger.merging_layer.weight"].T @ projector["linear_1.weight"].T
+    hidden = 0.5 * hidden * (1.0 + torch.tanh(hidden * 0.7978845608 * (1.0 + 0.044715 * hidden * hidden)))
+    return hidden @ projector["linear_2.weight"].T
+
+
+def test_image_features_match_pixtral_and_take_the_places_of_their_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every image is encoded on its own, and context-parallel ranks rebuild the embeddings of the whole rows."""
+    model = make_model(with_vision=True)
+    batch = _image_batch()
+    input_ids = batch["input_ids"]
+    # The rotary angles from their definition: channel pair j of a head turns with the row for the first half of
+    # the pairs and with the column for the second, at frequency theta ** (-2 k / head_dim), k even for rows.
+    cos, sin = model.model.vision_tower.rotary(3, 5, torch.float32)
+    for patch, pair in ((7, 0), (7, 1), (14, 2), (14, 3)):
+        row, column = divmod(patch, 5)
+        k = 2 * pair if pair < 2 else 2 * (pair - 2) + 1
+        angle = (row if pair < 2 else column) * 10000.0 ** (-2 * k / 8)
+        for channel in (pair, pair + 4):
+            assert cos[patch, channel].item() == pytest.approx(math.cos(angle), abs=1e-6)
+            assert sin[patch, channel].item() == pytest.approx(math.sin(angle), abs=1e-6)
+
+    with torch.no_grad():
+        features = _oracle_image_features(model, batch)
+        expected = model.get_input_embeddings()(input_ids).masked_scatter((input_ids == IMAGE).unsqueeze(-1), features)
+        index = model._image_feature_index(
+            input_ids, batch["image_sizes"], None, None, batch["seq_lens"], batch["seq_lens_padded"]
+        )
+        embeds = model._embed_with_images(input_ids, batch["pixel_values"], batch["image_sizes"], index)
+        one = model(**batch).logits
+    assert (embeds - expected).abs().max() <= 2e-5 * expected.abs().max()
+
+    ranks = _RankThreads(2)
+    monkeypatch.setattr(
+        nemotron4_cp,
+        "dist",
+        types.SimpleNamespace(all_to_all_single=ranks.all_to_all_single, get_rank=lambda group: ranks.rank.value),
+    )
+
+    def rank_body(rank: int) -> tuple[torch.Tensor, torch.Tensor]:
+        local = {name: value.clone() for name, value in batch.items()} | {"labels": input_ids.clone()}
+        sharder = model.prepare_model_inputs_for_cp(local)["cp_sharder"]
+        _, local, _ = sharder.shard_batch(ranks, None, local)
+        del local["labels"]
+        with torch.no_grad():
+            merged = model._embed_with_images(
+                local["input_ids"], local["pixel_values"], local["image_sizes"], local["image_feature_index"]
+            )
+            return merged, model(**local).logits
+
+    results = ranks.run(rank_body)
+    # Before any decoder block the ranks hold exactly the embeddings of one rank.
+    assert torch.equal(torch.cat([merged for merged, _ in results], dim=1), embeds)
+    valid = torch.zeros(2, 48, dtype=torch.bool)
+    valid[0], valid[1, :28] = True, True
+    logits = torch.cat([logits for _, logits in results], dim=1)
+    assert (logits - one)[valid].abs().max() <= 2e-4 * one.abs().max()
+
+    # A batch without images runs the tower on a blank image and leaves the embeddings alone.
+    with torch.no_grad():
+        assert torch.equal(
+            model._embed_with_images(input_ids, None, None, None), model.get_input_embeddings()(input_ids)
+        )
+
+
+def test_cut_or_misplaced_images_are_rejected_by_name() -> None:
+    model = make_model(with_vision=True)
+    batch = _image_batch()
+
+    def run(**changes: torch.Tensor) -> None:
+        model(**(batch | changes))
+
+    cut = batch["input_ids"].clone()
+    cut[0, 27] = 50  # the last image token of image 1
+    with pytest.raises(ValueError, match="image 1 of the batch needs its complete grid of 3 x 2"):
+        run(input_ids=cut)
+    # Image 0 (tokens 3 to 9 of row 0) with a document end inside it.
+    with pytest.raises(ValueError, match="image 0 of the batch"):
+        run(seq_lens=torch.tensor([[6, 42], [13, 15]]), seq_lens_padded=torch.tensor([[6, 42], [13, 35]]))
+    extra = batch["input_ids"].clone()
+    extra[1, 40] = IMAGE  # an image token in the padding, with no feature
+    with pytest.raises(ValueError, match="13 image tokens for 16 features|17 image tokens for 16 features"):
+        run(input_ids=extra)
+    with pytest.raises(ValueError, match="image 2 of the batch is 4 x 14 pixels"):
+        run(image_sizes=torch.tensor([[8, 12], [12, 8], [4, 14]]))
+    with pytest.raises(ValueError, match="build_vision_tower=True"):
+        make_model()(batch["input_ids"], pixel_values=batch["pixel_values"])
+    # Inputs that describe other images than the tokens, or none.
+    with pytest.raises(ValueError, match="image tokens need pixel_values"):
+        model(batch["input_ids"])
+    with pytest.raises(ValueError, match="describe 3 images of up to 12 x 16 pixels with 3 channels"):
+        run(pixel_values=batch["pixel_values"][[0, 1, 2, 2]])
+    with pytest.raises(ValueError, match="integer image_sizes of shape"):
+        run(image_sizes=batch["image_sizes"].float())
+    with pytest.raises(ValueError, match="image 0 of the batch is 28 x 4 pixels.*at most 24"):
+        run(image_sizes=torch.tensor([[28, 4], [12, 8], [4, 16]]))
+    with pytest.raises(ValueError, match="context-parallel sharder only"):
+        run(image_feature_index=torch.zeros_like(batch["input_ids"]))
+
+
+def test_region_chains_compute_the_eager_modules() -> None:
+    """The chains that ``compile_hc`` and ``compile_norm`` compile are the eager stream, norm and mixer arithmetic."""
+    from nemo_automodel.components.models.common import initialize_rms_norm_module
+    from nemo_automodel.components.models.nemotron4 import gdp, layers, moe, regions
+
+    generator = torch.Generator().manual_seed(3)
+    streams = torch.randn(2, 5, 3 * 8, generator=generator)
+    update = torch.randn(2, 5, 8, generator=generator)
+    connection = layers.Nemotron4WideResidualConnection(3, 0.1)
+    for parameter in connection.parameters():
+        torch.nn.init.normal_(parameter)
+    norm = initialize_rms_norm_module("torch_fp32", 8, eps=1e-5, dtype=torch.float32)
+    torch.nn.init.normal_(norm.weight)
+    read, write, retention = connection()
+    read_logit, write_logit, retention_logit = connection(logits=True)
+    expected_read = norm(layers.read_streams(streams, read))
+    expected_streams = layers.write_streams(streams, update, write, retention)
+    torch.testing.assert_close(regions.read_norm_chain(streams, read_logit, norm.weight, 1e-5), expected_read)
+    pair = regions.read_pair_norm_chain(streams, read_logit, write_logit, norm.weight, norm.weight, 1e-5)
+    torch.testing.assert_close(pair[0], expected_read)
+    torch.testing.assert_close(pair[1], norm(layers.read_streams(streams, torch.sigmoid(write_logit))))
+    torch.testing.assert_close(
+        regions.write_chain(streams, update, write_logit, retention_logit, 0.1), expected_streams
+    )
+    written, normed = regions.write_read_norm_chain(
+        streams, update, write_logit, retention_logit, read_logit, norm.weight, 0.1, 1e-5
+    )
+    torch.testing.assert_close(written, expected_streams)
+    torch.testing.assert_close(normed, norm(layers.read_streams(expected_streams, read)))
+
+    hidden = 5 * torch.randn(6, 8, generator=generator)
+    weights = torch.rand(6, 1, generator=generator)
+    torch.testing.assert_close(regions.clamped_relu2_chain(hidden, 2.0), moe.clamped_relu2(hidden, 2.0))
+    torch.testing.assert_close(
+        regions.routed_clamped_relu2_chain(hidden, weights, 2.0),
+        moe._routed_clamped_relu2(hidden, weights, clamp_value=2.0),
+    )
+    mixed = torch.randn(2, 7, 6, generator=generator)
+    conv = torch.nn.Conv1d(6, 6, kernel_size=4, padding=3, groups=6, bias=False)
+    expected = torch.nn.functional.silu(conv(mixed.transpose(1, 2))[..., :7]).transpose(1, 2)
+    torch.testing.assert_close(regions.causal_taps_silu_chain(mixed, conv.weight), expected, atol=1e-6, rtol=1e-5)
+    gated_norm = gdp.Nemotron4GatedRMSNorm(8, 4, 1e-5, torch.float32)
+    torch.nn.init.normal_(gated_norm.weight)
+    gate = torch.randn(6, 8, generator=generator)
+    grouped = regions.gated_group_norm_chain(
+        hidden.unflatten(-1, (-1, 4)), gate.unflatten(-1, (-1, 4)), gated_norm.weight.unflatten(-1, (-1, 4)), 1e-5
+    )
+    torch.testing.assert_close(grouped.flatten(-2), gated_norm(hidden, gate))
+
+
+def test_logits_handed_to_a_region_keep_output_hooks_off_the_parameters() -> None:
+    """FSDP hooks every module output for the backward pass; the hooks must not collect on the logit parameters."""
+    from nemo_automodel.components.models.nemotron4 import layers
+
+    connection = layers.Nemotron4WideResidualConnection(3, 0.1)
+    read = layers.Nemotron4WideResidualRead(3)
+    calls = 0
+
+    def count(_: torch.Tensor) -> None:
+        nonlocal calls
+        calls += 1
+
+    for _ in range(3):
+        outputs = (*connection(logits=True), read(logits=True))
+        for output in outputs:
+            output.register_hook(count)
+        sum((index + 1.0) * output.sum() for index, output in enumerate(outputs)).backward()
+    parameters = (connection.read_logit, connection.write_logit, connection.retention_logit, read.logit)
+    assert calls == 12
+    assert all(not parameter._backward_hooks for parameter in parameters)
+    for index, parameter in enumerate(parameters):
+        torch.testing.assert_close(parameter.grad, torch.full((3,), 3 * (index + 1.0)))
+
+
+def test_input_only_region_returns_the_gradients_of_its_chain() -> None:
+    """The region's backward recomputes the chain: gradients equal autograd's, and constants get none."""
+    from functools import partial
+
+    from nemo_automodel.components.models.nemotron4 import regions
+
+    generator = torch.Generator().manual_seed(5)
+    streams = torch.randn(2, 5, 3 * 8, generator=generator, requires_grad=True)
+    update = torch.randn(2, 5, 8, generator=generator)
+    logits = [torch.randn(3, generator=generator, requires_grad=True) for _ in range(3)]
+    weight = torch.randn(8, generator=generator, requires_grad=True)
+    chain = partial(regions.write_read_norm_chain, max_forget=0.1, eps=1e-5)
+    inputs = (streams, update, logits[0], logits[1], logits[2], weight)
+    cotangents = (torch.randn(2, 5, 24, generator=generator), torch.randn(2, 5, 8, generator=generator))
+    differentiable = [tensor for tensor in inputs if tensor.requires_grad]
+    expected = torch.autograd.grad(chain(*inputs), differentiable, cotangents)
+    outputs = regions.InputOnlyRegion.apply(chain, lambda flags: regions.chain_pullback(chain, flags), *inputs)
+    gradients = torch.autograd.grad(outputs, differentiable, cotangents)
+    for gradient, expected_gradient in zip(gradients, expected, strict=True):
+        torch.testing.assert_close(gradient, expected_gradient)
+    # The clamped ReLU² keeps its output: its derivative written in terms of the output equals autograd's,
+    # with closed ReLUs, values near the clamp and a row of weight zero.
+    hidden = torch.randn(6, 16, generator=generator, dtype=torch.float64) * 3
+    hidden[0, :4] = torch.tensor([-1.0, 0.0, 40.0, 1e-3], dtype=torch.float64)
+    weights = torch.rand(6, 1, generator=generator, dtype=torch.float64)
+    weights[5] = 0.0
+    hidden.requires_grad_(True)
+    weights.requires_grad_(True)
+    cotangent = torch.randn(6, 16, generator=generator, dtype=torch.float64)
+    plain = partial(regions.clamped_relu2_chain, clamp_value=2.0)
+    routed = partial(regions.routed_clamped_relu2_chain, clamp_value=2.0)
+    plain_pullback = partial(regions.clamped_relu2_output_pullback, clamp_value=2.0)
+    routed_pullback = partial(regions.routed_clamped_relu2_output_pullback, clamp_value=2.0)
+    (got,) = torch.autograd.grad(regions.OutputOnlyRegion.apply(plain, plain_pullback, hidden), hidden, cotangent)
+    torch.testing.assert_close(got, torch.autograd.grad(plain(hidden), hidden, cotangent)[0], atol=1e-5, rtol=1e-4)
+    got = torch.autograd.grad(
+        regions.OutputOnlyRegion.apply(routed, routed_pullback, hidden, weights), (hidden, weights), cotangent
+    )
+    expected = torch.autograd.grad(routed(hidden, weights), (hidden, weights), cotangent)
+    torch.testing.assert_close(got[0][:5], expected[0][:5], atol=1e-5, rtol=1e-4)
+    torch.testing.assert_close(got[1][:5], expected[1][:5], atol=1e-5, rtol=1e-4)
+    assert not got[0][5].any() and not got[1][5].any()
+    # Dynamo compiles a bounded number of entries per code object: pullbacks must not share theirs.
+    flags = tuple(tensor.requires_grad for tensor in inputs)
+    assert regions.chain_pullback(chain, flags).__code__ is not regions.chain_pullback(chain, flags).__code__

@@ -1,0 +1,219 @@
+---
+title: "Nemotron-4-Nano"
+subtitle: "Packed Tulu 3 SFT and LoRA, image-text LoRA, and a pretraining throughput recipe"
+description: "Fine-tune Nemotron-4-Nano with NeMo AutoModel using packed Tulu 3 full SFT and LoRA, packed image-text LoRA, and a GB300 throughput recipe with measured results."
+slug: model-coverage/large-language-models/nvidia/nemotron-4-nano
+checkpoint_source: local
+checkpoint_publisher: nvidia
+---
+
+NeMo AutoModel supports Nemotron 4 Nano, a Mixture-of-Experts model with 95.2 billion
+parameters, text and image input, and a native model implementation: checkpoint adapter,
+FSDP2 sharding, expert, context and pipeline parallelism, LoRA, and FLOPs accounting.
+
+The recipes load a local checkpoint directory in the Hugging Face layout
+(`config.json` with `model_type: nemotron4`, safetensors weights, tokenizer files).
+
+## Model Reference
+
+### Model Architecture
+
+| Property | Value |
+| --- | --- |
+| Architecture | `Nemotron4ForConditionalGeneration` |
+| Model type | `nemotron4` |
+| Task | Text generation; image-text to text with the vision tower |
+| Parameters | 95.2B: 90.2B in the routed experts, 5.0B elsewhere |
+| Language backbone | 44 layers (12 GDP, 4 MLP, 8 attention with MoE, 20 GDP with MoE), hidden size 3072, vocabulary 262,272 |
+| Residual | Three wide-residual streams (width 9216) with learned reads, writes and retention |
+| Sequence mixers | 32 gated delta product (GDP) mixers and 8 causal attention mixers |
+| Experts | 28 MoE layers, 512 routed experts, top-10 routing, latent size 768, plus a shared expert |
+| Feed-forward | 4 dense MLP layers, clamped ReLU squared activation |
+| Vision | Pixtral tower, 14-pixel patches, 2 by 2 spatial merge, image features placed on the image tokens |
+
+The layer sequence, sizes and expert counts come from the checkpoint configuration.
+
+## Choose a Workflow
+
+| Goal | Recipe | Layout |
+| --- | --- | --- |
+| LoRA on packed text | [Tulu 3 LoRA](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/nemotron4/nemotron4_nano_tulu3_packed_lora_gb300.yaml) | 4 GB300, EP4, 4,096-token packs |
+| Full SFT on packed text | [Tulu 3 SFT](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/nemotron4/nemotron4_nano_tulu3_packed_ep16_gb300.yaml) | 16 GB300, EP16, 8,192-token packs |
+| LoRA on packed image-text | [MedPix-VQA LoRA](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/nemotron4/nemotron4_nano_medpix_packed_lora_gb300.yaml) | 4 GB300, EP4, 4,096-token packs |
+| Throughput benchmark | [Mock-token full fine-tuning](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_pretrain/nemotron4/nemotron4_nano_ep16_gb300.yaml) | 16 GB300, EP16, 13,312 tokens per rank |
+
+All four recipes use FSDP2 over the expert-parallel ranks, HybridEP, `torch_mm` experts,
+FlashAttention 4, the cuDNN GDP kernel, the compiled stream and normalization regions, and
+Transformer Engine FusedAdam with FP32 master weights.
+
+## Prepare the Checkpoint
+
+Set up NeMo AutoModel with the [latest container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-automodel)
+or follow the [installation instructions](/get-started/installation). Place the checkpoint
+directory on storage that every node can read:
+
+```bash
+export NEMOTRON4_CHECKPOINT=/path/to/nemotron-4-nano
+```
+
+## Run LoRA on Tulu 3
+
+One node with four GB300 GPUs. The recipe shuffles the Tulu 3 training split with a recorded
+seed before packing, so every pack mixes the sources of the dataset.
+
+```bash
+automodel examples/llm_finetune/nemotron4/nemotron4_nano_tulu3_packed_lora_gb300.yaml \
+  --nproc-per-node 4 \
+  --model.pretrained_model_name_or_path "${NEMOTRON4_CHECKPOINT}"
+```
+
+Measured on four GB300 GPUs: 1,000 steps, mean training loss 0.73 over the first 100 steps and 0.67 over the last
+100, 0.60 s per step, 23,700 tokens/s (5,930 per GPU), 102 GiB allocated per GPU.
+
+## Run Full SFT on Tulu 3
+
+Four nodes with four GB300 GPUs each. Keep the 16 ranks in one NVLink domain. The recipe
+turns weight decay off for the GDP decay parameters and keeps FP32 master weights.
+
+```bash
+automodel examples/llm_finetune/nemotron4/nemotron4_nano_tulu3_packed_ep16_gb300.yaml \
+  --model.pretrained_model_name_or_path "${NEMOTRON4_CHECKPOINT}"
+```
+
+Measured on 16 GB300 GPUs: 1,000 steps, mean training loss 0.72 over the first 100 steps and 0.64 over the last
+100, 194 GiB allocated per GPU. Up to the first checkpoint the run takes 0.74 s per step, 152,300 tokens/s (9,520
+per GPU); after it, 0.83 s per step, 135,600 tokens/s (8,480 per GPU). Each checkpoint holds the weights (178 GB)
+and the optimizer state (1.1 TB); the recipe writes one every 500 steps.
+
+The embedding rows of a number of reserved tokens (for example `<unk>`, `<s>`, `<pad>` and `<img>`) are untrained
+in the checkpoint. The first batch that contains one of them as text shows a very large gradient norm before
+clipping for that step. With the recipe's clipping the step is spent on that row, and training continues.
+
+## Run Image-Text LoRA on MedPix-VQA
+
+One node with four GB300 GPUs. The vision tower stays frozen, LoRA adapts the language
+model, and several image-text documents share one 4,096-token pack. The recipe loads the
+processor of the checkpoint with `AutoProcessor`: the checkpoint directory must contain the processor files, and
+its chat template must accept image parts in a turn's content.
+
+```bash
+automodel examples/vlm_finetune/nemotron4/nemotron4_nano_medpix_packed_lora_gb300.yaml \
+  --nproc-per-node 4 \
+  --model.pretrained_model_name_or_path "${NEMOTRON4_CHECKPOINT}"
+```
+
+Measured on four GB300 GPUs: one epoch of 597 steps, mean training loss 1.78 over the first 100 steps and 1.38 over
+the last 100, 1.02 s per step, 13,200 tokens/s (3,300 per GPU), 110 GiB allocated per GPU.
+
+## Training Performance
+
+Full fine-tuning throughput of the pretrained model on 16 GB300 GPUs in one NVLink domain,
+with `--benchmark` (mock tokens, balanced gate, static routing):
+
+```bash
+automodel examples/llm_pretrain/nemotron4/nemotron4_nano_ep16_gb300.yaml --benchmark \
+  --model.pretrained_model_name_or_path "${NEMOTRON4_CHECKPOINT}"
+```
+
+| Recipe | Layout | Time per step (s) | Tokens/s per GPU | MFU | Allocated memory per GPU |
+| --- | --- | ---: | ---: | ---: | ---: |
+| [Mock-token full fine-tuning](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_pretrain/nemotron4/nemotron4_nano_ep16_gb300.yaml) | EP16, FSDP2 over 16 ranks, one 13,312-token row per rank | 0.702 | 18,972 | 29.2% | 230 GiB |
+
+MFU divides the achieved model FLOPs per GPU by the 2,500 TFLOPS dense BF16 peak of GB300.
+Activation checkpointing is off; the optimizer keeps FP32 master weights and FP32 moments.
+
+The measurement binds each rank to the CPUs of its GPU's NUMA node (`torchrun --numa-binding=node`; the recipes set
+`TORCHRUN_NUMA_BINDING: node` for the CI launcher). A GB300 node has two NUMA nodes, and a rank whose threads run on
+both, or move between them during a run, slows every rank of the job by several percent.
+
+## Nemotron 4 Super
+
+The same implementation loads Nemotron 4 Super: 433.8 billion parameters, 56 layers, hidden size 5632, FP32
+residual streams, the router correction bias applied to the logits, and two multi-token prediction depths whose
+loss is added to the training loss. The weights take 811 GiB in BF16.
+
+LoRA on Tulu 3 needs two nodes with four GB300 GPUs each, in one NVLink domain:
+
+```bash
+export NEMOTRON4_SUPER_CHECKPOINT=/path/to/nemotron-4-super
+automodel examples/llm_finetune/nemotron4/nemotron4_super_tulu3_packed_lora_gb300.yaml \
+  --model.pretrained_model_name_or_path "${NEMOTRON4_SUPER_CHECKPOINT}"
+```
+
+Measured on eight GB300 GPUs: 1,000 steps, mean training loss 0.77 over the first 100 steps and 0.72 over the last
+100, 0.74 s per step, 36,300 tokens/s (4,530 per GPU), 241 GiB allocated per GPU.
+
+Full fine-tuning keeps 16 bytes per routed-expert parameter (BF16 weight and gradient, FP32 master weight and two
+FP32 moments), 6.2 TiB for the 417 billion expert parameters. Sixteen nodes with four GB300 GPUs each, in one NVLink
+domain, hold it with 64 expert-parallel ranks:
+
+```bash
+automodel examples/llm_finetune/nemotron4/nemotron4_super_tulu3_packed_ep64_gb300.yaml \
+  --model.pretrained_model_name_or_path "${NEMOTRON4_SUPER_CHECKPOINT}"
+```
+
+Measured on 64 GB300 GPUs with one 3,072-token pack per rank: 200 steps, mean training loss 0.76 over the first 20
+steps and 0.68 over the last 20, 1.03 s per step, 151,900 tokens/s (2,370 per GPU), 206 GiB allocated per GPU. A
+checkpoint holds the weights (0.87 TB) and the optimizer state (5.2 TB); the recipe writes one at the end of its
+1,000 steps.
+
+Full fine-tuning throughput on the same 64 GPUs, with `--benchmark`:
+
+```bash
+automodel examples/llm_pretrain/nemotron4/nemotron4_super_ep64_gb300.yaml --benchmark \
+  --model.pretrained_model_name_or_path "${NEMOTRON4_SUPER_CHECKPOINT}"
+```
+
+| Recipe | Layout | Time per step (s) | Tokens/s per GPU | MFU | Allocated memory per GPU |
+| --- | --- | ---: | ---: | ---: | ---: |
+| [Mock-token full fine-tuning](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_pretrain/nemotron4/nemotron4_super_ep64_gb300.yaml) | EP64, FSDP2 over 64 ranks, one 4,096-token row per rank | 0.869 | 4,713 | 30.8% | 225 GiB |
+
+The two prediction depths train in this measurement and count in the model FLOPs. With blocks of this size FSDP2
+keeps one unit per block for the weights outside the routed experts, so each block's gradients are reduced and freed
+as soon as its backward pass is done.
+
+The multi-token prediction depths train with expert, context and pipeline parallelism, also combined. Under context
+parallelism every depth shifts its tokens and targets inside each document before the rows are sharded; on a pipeline
+the last stage holds the prediction block and the recipe needs `MaskedCrossEntropy`. Sparse attention (`index_topk`)
+and video tubelets (`video_temporal_patch_size` above 1) are not supported.
+
+Nemotron 4 Super with its prediction depths on a pipeline needs two nodes; one node does not hold it. It ran on
+eight GB300 GPUs as two pipelines of four stages with two expert-parallel ranks per stage (`pp_size: 4`,
+`ep_size: 2`) and the GPipe schedule, at up to 162 GiB allocated per GPU.
+
+## Distributed and Kernel Support
+
+| Feature | Support |
+| --- | --- |
+| Expert parallelism | HybridEP; EP4 on one node, EP16 on four nodes and EP64 on sixteen nodes in one NVLink domain |
+| FSDP2 | Dense and expert parameters sharded over the expert-parallel ranks |
+| Context parallelism | Packed and unpacked rows; GDP state and attention keys cross the rank boundaries, documents stay isolated |
+| Pipeline parallelism | Text model, the multi-token prediction block on the last stage; the vision tower is not supported on a pipeline stage |
+| Pipeline with context parallelism | Every stage is a context-parallel group that shares the stage's experts: PP2 x CP2 x EP2 on one node, PP2 x CP2 x EP4 with two pipelines on two nodes; packed rows, full fine-tuning and LoRA |
+| Packed sequences | Document boundaries isolate the GDP state, the convolution and attention, with and without context parallelism |
+| LoRA | Projection layers of the language model; adapters save and restore |
+| Tensor parallelism | Not supported |
+
+Set `compile_hc` and `compile_norm` in the model's `backend` block to run the stream reads
+and writes, the clamped activation and the gated normalization as compiled regions. The
+regions compile once and accept the changing row counts of real routing and of packed data.
+
+### Pipeline with Context Parallelism
+
+Two Tulu 3 recipes run every pipeline stage as a context-parallel group on 4,096-token packs, with two packs per
+pipeline and step:
+
+| Goal | Recipe | Layout |
+| --- | --- | --- |
+| LoRA | [Tulu 3 LoRA, PP2 x CP2](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/nemotron4/nemotron4_nano_tulu3_packed_lora_pp2_cp2_gb300.yaml) | 4 GB300, PP2 x CP2 x EP2 |
+| Full SFT | [Tulu 3 SFT, PP2 x CP2](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/nemotron4/nemotron4_nano_tulu3_packed_pp2_cp2_ep4_gb300.yaml) | 8 GB300 on two nodes, two pipelines, PP2 x CP2 x EP4 |
+
+Both recipes cut the pipeline after layer 21, so each stage holds 14 of the 28 MoE layers.
+
+The LoRA recipe measured on four GB300 GPUs: 1,000 steps, mean training loss 0.71 over the first 100 steps and 0.65
+over the last 100, 0.69 s per step, 9,900 tokens/s (2,480 per GPU), 70 GiB allocated per GPU.
+
+The full fine-tuning recipe measured on eight GB300 GPUs: 1,000 steps, mean training loss 0.74 over the first 100
+steps and 0.66 over the last 100, 204 GiB allocated per GPU on both stages.
+
+Refer to the [LLM fine-tuning guide](/recipes-e2e-examples/sft-peft) for shared training options.
