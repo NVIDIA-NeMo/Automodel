@@ -14,6 +14,7 @@ implementations.
 Follow the [installation instructions](/get-started/installation). The full-model recipes run on
 32 nodes x 4 GB200 (128 GPUs); use the [Slurm launcher guide](/job-launchers/slurm-cluster) for
 multi-node runs.
+The following command launches the MedPix recipe:
 
 ```bash
 uv run torchrun --nnodes=32 --nproc-per-node=4 \
@@ -82,10 +83,10 @@ These training measurements do not close the numerical gates listed below.
 
 | Check | Result |
 | --- | --- |
-| Four-layer logits vs. an independent FP32 reference (3 seeds) | Mean absolute error 6.1e-9 to 7.0e-9, p95 1.5e-8 to 2.1e-8, max 4.5e-8; top-1 agreement 100% |
-| CP2 image-text vs. CP1 (FP32) | Max absolute logit error 7.5e-8, parameter-gradient error 1.2e-7 |
+| Four-layer logits compared to an independent FP32 reference (3 seeds) | Mean absolute error 6.1e-9 to 7.0e-9, p95 1.5e-8 to 2.1e-8, max 4.5e-8; top-1 agreement 100% |
+| CP2 image-text compared to CP1 (FP32) | Max absolute logit error 7.5e-8, parameter-gradient error 1.2e-7 |
 | CP2/PP2/EP2 with HybridEP (BF16) | Identical logits; aggregate gradient relative L2 0.45% |
-| TileLang sparse MLA (CP1, CP2) vs. FP32 oracle | Output relative L2 0.24%; query/KV/value-weight gradients 0.31% / 0.28% / 0.24% |
+| TileLang sparse MLA (CP1, CP2) compared to FP32 oracle | Output relative L2 0.24%; query/KV/value-weight gradients 0.31% / 0.28% / 0.24% |
 
 ## Model Reference
 
