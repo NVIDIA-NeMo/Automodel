@@ -30,10 +30,11 @@ below 1, in which case the remaining share is shuffled and re-coded by position.
 * ``mode: eval`` scores the configured checkpoint (or ``init_from`` stage) on validation and test.
 * ``train.packed_layout: true``: the packed layout -- one read per record instead of one read per question. The
   state is rendered once, every question of the record follows with its own mask, and
-  ``train.global_batch_size`` counts states (records). Needs the Nemotron reader and a checkpoint with a state
-  separator (``state_end_token_id``). A stage trained packed records ``"layout": "packed"`` in its identity, and
-  evaluation scores the same per-question rows through the packed reads. Default false: every question is its
-  own read, exactly as above.
+  ``train.global_batch_size`` counts states (records). Needs the Nemotron reader, a checkpoint with a state
+  separator (``state_end_token_id``) and SDPA attention (``model.attn_implementation: sdpa``; the bool pair
+  mask is not applied by eager attention). A stage trained packed records ``"layout": "packed"`` in its
+  identity, and evaluation scores the same per-question rows through the packed reads. Default false: every
+  question is its own read, exactly as above.
 
 Validation selects the published stage (``LOWEST_VAL``): most correct validation decisions, then lowest NLL; for LoRA
 the starting checkpoint (step 0) is a saved, selectable stage; backbone fine-tuning selects among trained stages. Report
@@ -147,15 +148,15 @@ class _PreparedUnit:
 
     Attributes:
         record_id: ID of the unit's record.
-        read: The unit's read: a ``PackedRead`` in the packed layout, one question's read otherwise.
-        questions: The read's questions in target order (one for a single-question read).
+        questions: The unit's questions in target order (one in the single-question layout).
         targets: Loss targets of the unit, on the recipe device.
+        packed_read: The record's packed read in the packed layout; ``None`` otherwise.
     """
 
     record_id: str
-    read: DecisionRead | PackedRead
     questions: tuple[DecisionRead, ...]
     targets: DecisionTargets
+    packed_read: PackedRead | None = None
 
 
 class TrainNemotronDecisionRecipe(BaseRecipe):
@@ -242,6 +243,11 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
                 raise ValueError(
                     "train.packed_layout needs a checkpoint with state_end_token_id (a separator contract)"
                 )
+            # The pair mask is a bool 4D mask, which SDPA applies; eager attention adds a 4D mask to the scores,
+            # so a bool mask would mask nothing there.
+            attention = unwrap_ddp_model(self.model).config._attn_implementation
+            if attention != "sdpa":
+                raise ValueError(f"train.packed_layout needs model.attn_implementation: sdpa, got {attention!r}")
         self.slice_keys = list(self.cfg.get("data.slice_keys", []) or [])
         self.records: dict[str, list[dict[str, Any]]] = {}
         self.decisions: dict[str, list[_Decision]] = {}
@@ -433,48 +439,57 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
         with self._autocast_context():
             return self._nemotron_reader().packed_logits(read)
 
-    def _prepare_unit(self, unit: _Decision | _PackedDecision, *, shuffle_seed: int | None) -> _PreparedUnit:
-        """Encode one training unit and build its loss targets (no forward; scoring happens in the loss loop).
-
-        A unit is one question in the single-question layout, or one packed record (every kept question of
-        the record, one shared forward) in the packed layout.
+    def _prepare_question_unit(self, unit: _Decision, *, shuffle_seed: int | None) -> _PreparedUnit:
+        """Encode one question and build its loss targets (no forward; scoring happens in the loss loop).
 
         Args:
-            unit: The training unit to prepare.
-            shuffle_seed: When set, re-encode with shuffled, re-coded options; a packed re-encode that no
-                longer fits keeps the unit's original read.
+            unit: The question to prepare.
+            shuffle_seed: When set, re-encode with shuffled, re-coded options.
 
         Returns:
-            The unit's read, its questions in target order, and its loss targets on the recipe device.
+            The question in target order and its loss targets on the recipe device.
         """
         record = unit.record
-        record_id = str(record["id"])
-        if isinstance(unit, _PackedDecision):
-            read, targets = unit.read, unit.targets
-            if shuffle_seed is not None:
-                repacked = self._nemotron_reader().encode_packed(record, shuffle_seed=shuffle_seed)
-                if repacked is not None:
-                    read = repacked
-                    targets = tuple(question_targets(record, {q.question_id: q.labels for q in read.questions}))
-            return _PreparedUnit(record_id, read, read.questions, self._packed_targets(record, targets, self.device))
         prompt = unit.prompt
         if shuffle_seed is not None:
             prompt = self.reader.encode(record, unit.prompt.question_id, shuffle_seed=shuffle_seed) or unit.prompt
         targets = self._targets(record, self._target(record, prompt), self.device)
-        return _PreparedUnit(record_id, prompt, (prompt,), targets)
+        return _PreparedUnit(str(record["id"]), (prompt,), targets)
+
+    def _prepare_packed_unit(self, unit: _PackedDecision, *, shuffle_seed: int | None) -> _PreparedUnit:
+        """Encode one packed record and build its loss targets (no forward; scoring happens in the loss loop).
+
+        Args:
+            unit: The packed record to prepare (every kept question, one shared forward).
+            shuffle_seed: When set, re-encode with shuffled, re-coded options; a packed re-encode that no
+                longer fits keeps the unit's original read.
+
+        Returns:
+            The record's questions in target order, its loss targets on the recipe device, and the packed
+            read to score them with.
+        """
+        record = unit.record
+        read, targets = unit.read, unit.targets
+        if shuffle_seed is not None:
+            repacked = self._nemotron_reader().encode_packed(record, shuffle_seed=shuffle_seed)
+            if repacked is not None:
+                read = repacked
+                targets = tuple(question_targets(record, {q.question_id: q.labels for q in read.questions}))
+        packed_targets = self._packed_targets(record, targets, self.device)
+        return _PreparedUnit(str(record["id"]), read.questions, packed_targets, read)
 
     def _score_unit(self, prepared: _PreparedUnit) -> list[QuestionLogits]:
         """Option logits of a prepared unit, one ``QuestionLogits`` per question in target order.
 
         Args:
-            prepared: A unit returned by ``_prepare_unit``; its read is a ``PackedRead`` in the packed
-                layout and a single question's read otherwise. Each value is an fp32 tensor of shape
-                ``[options]`` in its question's prompt order.
+            prepared: A unit returned by ``_prepare_question_unit`` or ``_prepare_packed_unit``; a packed
+                unit carries its packed read, a single-question unit does not. Each value is an fp32 tensor
+                of shape ``[options]`` in its question's prompt order.
         """
-        if isinstance(prepared.read, PackedRead):
-            values = self._packed_logits(prepared.read)
+        if prepared.packed_read is not None:
+            values = self._packed_logits(prepared.packed_read)
         else:
-            values = [self._logits(prepared.read)]
+            values = [self._logits(prepared.questions[0])]
         return [
             QuestionLogits(prepared.record_id, question.question_id, question.labels, value)
             for question, value in zip(prepared.questions, values)
@@ -586,7 +601,9 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
         if is_checkpoint_incomplete(path) or not (path / "stage.json").exists():
             raise ValueError(f"{path} is not a complete decision stage")
         saved = json.loads((path / "stage.json").read_text())
-        mismatched = sorted(k for k in self.identity if saved.get(k) != self.identity[k])
+        # Compare both key sets: a key only the stage has (a packed stage's "layout") refuses a run without it.
+        stage_keys = set(saved) - {"validation"}
+        mismatched = sorted(k for k in set(self.identity) | stage_keys if saved.get(k) != self.identity.get(k))
         if mismatched:
             raise ValueError(f"stage {path} was trained with a different {mismatched}; refusing to load it")
         self.checkpointer.load_model(self.model, str(path / "model"))
@@ -599,8 +616,9 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
         self.output_dir.mkdir(parents=True, exist_ok=True)
         if self.mode == "train":
             self._load_stage(self._train())
+        decisions = self.packed_decisions if self.packed_layout else self.decisions
         for split in ("validation", "test"):
-            if split in self.decisions:
+            if split in decisions:
                 self._report(split)
         self.checkpointer.finalize()
         if dist.is_initialized():
@@ -663,14 +681,14 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
         if batch <= 0 or batch % world:
             raise ValueError(f"train.global_batch_size={batch} must be a positive multiple of the DP size {world}")
         # A batch counts training units: questions in the single-question layout, states (records) packed.
-        units: list[_Decision | _PackedDecision] = (
-            list(self.packed_decisions["train"]) if self.packed_layout else list(self.decisions["train"])
-        )
-        if len(units) < batch:
+        question_units = [] if self.packed_layout else self.decisions["train"]
+        packed_units = self.packed_decisions["train"] if self.packed_layout else []
+        unit_count = len(packed_units) if self.packed_layout else len(question_units)
+        if unit_count < batch:
             kind = "training states" if self.packed_layout else "training decisions"
-            raise ValueError(f"{len(units)} {kind} < train.global_batch_size {batch}")
+            raise ValueError(f"{unit_count} {kind} < train.global_batch_size {batch}")
         accum = batch // world
-        steps_per_epoch = len(units) // batch
+        steps_per_epoch = unit_count // batch
         total = int(self.cfg.get("train.max_steps", 0) or 0) or max(
             1, int(steps_per_epoch * float(self.cfg.get("train.epochs", 1.0)))
         )
@@ -699,9 +717,7 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
                 "warmup_steps": warmup,
                 "accumulation": accum,
                 "train_decisions": (
-                    sum(len(unit.targets) for unit in units if isinstance(unit, _PackedDecision))
-                    if self.packed_layout
-                    else len(units)
+                    sum(len(unit.targets) for unit in packed_units) if self.packed_layout else unit_count
                 ),
                 "train_records": len(self.records["train"]),
                 "packed_layout": self.packed_layout,
@@ -717,7 +733,7 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
         best: tuple[dict[str, Any] | None, int] = (start, 0) if is_lora else (None, 0)
         if is_lora:
             self._save_stage(self.output_dir / "step_00000000", start)
-        order = list(range(len(units)))
+        order = list(range(unit_count))
         random.Random(self.seed).shuffle(order)
         step, epoch, cursor = 0, 0, 0
         self.model.train()
@@ -726,7 +742,7 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
             if cursor + batch > len(order):
                 epoch += 1
                 cursor = 0
-                order = list(range(len(units)))
+                order = list(range(unit_count))
                 random.Random(self.seed + epoch).shuffle(order)
             window = order[cursor : cursor + batch]
             cursor += batch
@@ -735,7 +751,11 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
                 index = window[j * world + rank]
                 seed = index * 1000003 + self.seed + epoch
                 shuffle = None if random.Random(seed).random() < self.canonical_fraction else seed
-                prepared = self._prepare_unit(units[index], shuffle_seed=shuffle)
+                prepared = (
+                    self._prepare_packed_unit(packed_units[index], shuffle_seed=shuffle)
+                    if self.packed_layout
+                    else self._prepare_question_unit(question_units[index], shuffle_seed=shuffle)
+                )
                 reads.append((prepared, self.loss_fn.normalization_weight(prepared.targets)))
             # Normalize over the eligible question weights of the whole window on every DP rank.
             window_weight = torch.stack([weight for _, weight in reads]).sum()

@@ -33,16 +33,20 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Sequence
 
 import torch
 from torch import nn
 
 from nemo_automodel.components.models.nemotron_decision.serving_prompt import (
     DecisionContract,
+    JsonValue,
     PreparedQuestion,
     render_decision_ids,
 )
+
+if TYPE_CHECKING:
+    from transformers import PreTrainedTokenizerBase
 
 
 @dataclass(frozen=True)
@@ -67,7 +71,9 @@ class PackedRead:
     state_length: int
 
 
-def state_prefix_ids(tokenizer: Any, contract: DecisionContract, state: Any, *, mask_token_id: int) -> tuple[int, ...]:
+def state_prefix_ids(
+    tokenizer: PreTrainedTokenizerBase, contract: DecisionContract, state: JsonValue, *, mask_token_id: int
+) -> tuple[int, ...]:
     """Token ids of ``state_ids + [separator]`` for ``state`` under a separator contract.
 
     Raises:
@@ -160,9 +166,10 @@ def packed_option_logits(
 
     The block mask goes to the model as a prepared 4D ``attention_mask`` of shape
     ``[1, 1, sequence, sequence]`` (bool, True where a position may attend). The pinned Transformers'
-    ``create_bidirectional_mask`` returns a 4D mask unchanged, so the encoder applies this pair mask
-    instead of building one from a 2D padding mask; the single-question path, which passes no 4D mask,
-    is unaffected.
+    ``create_bidirectional_mask`` returns a 4D mask unchanged, and SDPA applies it as given, so the
+    encoder uses this pair mask instead of building one from a 2D padding mask; the single-question
+    path, which passes no 4D mask, is unaffected. Eager attention would add the bool mask to the
+    scores and mask nothing, so callers must run SDPA (the recipe refuses anything else at setup).
 
     Args:
         model: Backbone returning the last hidden state (``output_last_hidden_states_only=True``).
@@ -183,7 +190,7 @@ def packed_option_logits(
         output_last_hidden_states_only=True,
         use_cache=False,
     )
-    hidden = output.last_hidden_state if hasattr(output, "last_hidden_state") else output[0]
+    hidden = output.last_hidden_state
     logits = []
     for question, position in zip(read.questions, read.mask_positions):
         last = hidden[0, position]
