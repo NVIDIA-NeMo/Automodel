@@ -16,8 +16,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from functools import wraps
 from types import MethodType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Concatenate, ParamSpec, TypeVar
 
 import torch
 from torch import nn
@@ -123,6 +125,86 @@ def _parallelize_fsdp2(
     )
 
 
+_ForwardArgs = ParamSpec("_ForwardArgs")
+_ForwardOutput = TypeVar("_ForwardOutput")
+
+
+def _resolve_autocast_device_type(
+    model: nn.Module,
+    args: tuple,
+    kwargs: dict,
+    fallback: str,
+) -> str:
+    """Resolve the runtime autocast device type from materialized weights or tensor inputs."""
+    for tensor in model.parameters():
+        if tensor.device.type != "meta":
+            return tensor.device.type
+    for tensor in model.buffers():
+        if tensor.device.type != "meta":
+            return tensor.device.type
+    for value in (*args, *kwargs.values()):
+        if isinstance(value, torch.Tensor) and value.device.type != "meta":
+            return value.device.type
+    return fallback
+
+
+def _autocast_bound_forward(
+    forward_fn: Callable[Concatenate[nn.Module, _ForwardArgs], _ForwardOutput],
+    *,
+    compute_dtype: torch.dtype,
+    fallback_device_type: str,
+) -> Callable[Concatenate[nn.Module, _ForwardArgs], _ForwardOutput]:
+    """Wrap an unbound ``forward`` so each call autocasts on its module's runtime device."""
+
+    @wraps(forward_fn)
+    def _autocast_method(self: nn.Module, *args: _ForwardArgs.args, **kwargs: _ForwardArgs.kwargs) -> _ForwardOutput:
+        device_type = _resolve_autocast_device_type(self, args, kwargs, fallback_device_type)
+        with torch.autocast(device_type=device_type, dtype=compute_dtype):
+            return forward_fn(self, *args, **kwargs)
+
+    return _autocast_method
+
+
+def _autocast_forward_of(
+    model: nn.Module,
+    forward: Callable[_ForwardArgs, _ForwardOutput],
+    *,
+    compute_dtype: torch.dtype,
+    fallback_device_type: str,
+) -> Callable[_ForwardArgs, _ForwardOutput]:
+    """Wrap a replaced ``forward`` callable so each call autocasts on ``model``'s runtime device."""
+
+    @wraps(forward)
+    def _autocast_forward(*args: _ForwardArgs.args, **kwargs: _ForwardArgs.kwargs) -> _ForwardOutput:
+        device_type = _resolve_autocast_device_type(model, args, kwargs, fallback_device_type)
+        with torch.autocast(device_type=device_type, dtype=compute_dtype):
+            return forward(*args, **kwargs)
+
+    return _autocast_forward
+
+
+def _wrap_forward_with_autocast(
+    model: nn.Module,
+    *,
+    compute_dtype: torch.dtype,
+    fallback_device_type: str,
+) -> None:
+    """Wrap ``model.forward`` in autocast resolved against the model's runtime device."""
+    forward = model.forward
+    # Decorate the unbound method so deepcopy rebinds it to the copied model,
+    # and resolve the device at call time so single-rank Gloo meshes still
+    # enable CUDA autocast once meta/CPU weights are moved to CUDA.
+    if isinstance(forward, MethodType) and forward.__self__ is model:
+        bound = _autocast_bound_forward(
+            forward.__func__, compute_dtype=compute_dtype, fallback_device_type=fallback_device_type
+        )
+        model.forward = MethodType(bound, model)
+    else:
+        model.forward = _autocast_forward_of(
+            model, forward, compute_dtype=compute_dtype, fallback_device_type=fallback_device_type
+        )
+
+
 def _parallelize_unsharded_fsdp2(
     model: nn.Module,
     mesh_context: MeshContext,
@@ -191,14 +273,11 @@ def _parallelize_unsharded_fsdp2(
         compute_dtype = config.mp_policy.param_dtype
     if compute_dtype in (torch.bfloat16, torch.float16):
         assert mesh_context.device_mesh is not None
-        autocast = torch.autocast(device_type=mesh_context.device_mesh.device_type, dtype=compute_dtype)
-        forward = model.forward
-        # Decorate the unbound method so deepcopy rebinds it to the copied model.
-        # functools.wraps inside autocast preserves forward's inspected signature.
-        if isinstance(forward, MethodType):
-            model.forward = MethodType(autocast(forward.__func__), model)
-        else:
-            model.forward = autocast(forward)
+        _wrap_forward_with_autocast(
+            model,
+            compute_dtype=compute_dtype,
+            fallback_device_type=mesh_context.device_mesh.device_type,
+        )
     return model
 
 
