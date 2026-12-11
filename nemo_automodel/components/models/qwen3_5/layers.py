@@ -18,15 +18,15 @@ The reference Qwen3.5 decoder runs its norms, residual adds, SwiGLU activation a
 GatedDeltaNet decay gate as chains of eager elementwise kernels, each a full pass
 over the activation: about seven forward launches per zero-centered RMSNorm and
 nine per gated RMSNorm, with more in backward. On CUDA these modules compile the
-same math into fused Triton kernels for forward and backward. CPU and DTensor
-inputs keep the eager chain, so results match the reference modules.
+same math into fused Triton kernels for forward and backward. CPU inputs and tensor
+subclasses, such as DTensors and the outputs of tensor-parallel layers, keep the
+eager chain, so results match the reference modules.
 """
 
 from __future__ import annotations
 
 import torch
 import torch.nn.functional as F
-from torch.distributed.tensor import DTensor
 from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeRMSNormGated
 
 from nemo_automodel.components.models.qwen3_5_moe.cp_linear_attn import SSMGate
@@ -134,7 +134,22 @@ _silu_mul_compiled = torch.compile(_silu_mul, dynamic=True, options={"emulate_pr
 
 
 def _fusable(*tensors: torch.Tensor) -> bool:
-    return all(t.is_cuda and not isinstance(t, DTensor) for t in tensors)
+    """Return whether the compiled kernels may take ``tensors``.
+
+    Only plain CUDA tensors and parameters are compiled. Tensor subclasses keep the eager chain:
+    DTensors, and the ``AsyncCollectiveTensor`` a tensor-parallel layer returns while its
+    all-reduce or all-gather is in flight. Compiled over that output, the backward handed the
+    tensor-parallel layer's DTensor autograd a plain-tensor gradient, which it cannot take.
+
+    Args:
+        tensors: Activations and parameters of any shape.
+
+    Returns:
+        True when every tensor is a CUDA ``torch.Tensor`` or ``nn.Parameter`` and no subclass.
+    """
+    # Exact types, because every tensor subclass is an instance of torch.Tensor and torch has
+    # no public predicate for an unwrapped tensor.
+    return all(t.is_cuda and type(t) in (torch.Tensor, torch.nn.Parameter) for t in tensors)
 
 
 class Qwen3_5FusedRMSNorm(Qwen3NextRMSNorm):
