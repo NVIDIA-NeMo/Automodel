@@ -162,3 +162,7 @@ ci:
   nodes: 4
   time: "01:00:00"
   max_steps: 2
+  # The launch environment the header asks for. Without it, step 1 (the first step that holds
+  # the Adam state) failed to allocate 7.18 GiB while 12.07 GiB sat reserved but unallocated.
+  env_vars:
+    PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
