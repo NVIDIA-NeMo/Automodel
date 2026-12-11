@@ -14,7 +14,8 @@
 
 import logging
 import math
-from typing import Dict, Iterator, List, Tuple
+from collections.abc import Hashable, Iterator
+from typing import TypedDict
 
 import torch
 import torch.distributed as dist
@@ -25,7 +26,23 @@ from .base_dataset import BaseMultiresolutionDataset
 logger = logging.getLogger(__name__)
 
 
-class SequentialBucketSampler(Sampler[List[int]]):
+class BucketSamplerState(TypedDict):
+    """Epoch and yielded batch count saved in a sampler checkpoint."""
+
+    epoch: int
+    batches_yielded: int
+
+
+class BucketBatchInfo(TypedDict, total=False):
+    """Metadata for a batch's estimated resolution bucket, or no fields."""
+
+    bucket_key: Hashable
+    resolution: tuple[int, int]
+    batch_size: int
+    aspect_name: str
+
+
+class SequentialBucketSampler(Sampler[list[int]]):
     """
     Production-grade Sampler that:
     1. Supports Distributed Data Parallel (DDP) - splits data across GPUs
@@ -43,7 +60,7 @@ class SequentialBucketSampler(Sampler[List[int]]):
         self,
         dataset: BaseMultiresolutionDataset,
         base_batch_size: int = 32,
-        base_resolution: Tuple[int, int] = (512, 512),
+        base_resolution: tuple[int, int] = (512, 512),
         drop_last: bool = True,
         shuffle_buckets: bool = True,
         shuffle_within_bucket: bool = True,
@@ -51,7 +68,7 @@ class SequentialBucketSampler(Sampler[List[int]]):
         seed: int = 42,
         num_replicas: int | None = None,
         rank: int | None = None,
-    ):
+    ) -> None:
         """
         Args:
             dataset: BaseMultiresolutionDataset (or any subclass)
@@ -109,7 +126,7 @@ class SequentialBucketSampler(Sampler[List[int]]):
             f"  Base batch size: {base_batch_size}" + (f" @ {base_resolution}" if dynamic_batch_size else " (fixed)")
         )
 
-    def _get_batch_size(self, resolution: Tuple[int, int]) -> int:
+    def _get_batch_size(self, resolution: tuple[int, int]) -> int:
         """Get batch size for resolution (dynamic or fixed based on setting)."""
         if not self.dynamic_batch_size:
             return self.base_batch_size
@@ -141,23 +158,23 @@ class SequentialBucketSampler(Sampler[List[int]]):
 
         return count
 
-    def set_epoch(self, epoch: int):
+    def set_epoch(self, epoch: int) -> None:
         """Crucial for reproducibility and different shuffles per epoch."""
         self.epoch = epoch
 
-    def state_dict(self) -> Dict:
+    def state_dict(self) -> BucketSamplerState:
         """Return sampler state for mid-epoch checkpointing."""
         return {
             "epoch": self.epoch,
             "batches_yielded": self._batches_yielded,
         }
 
-    def load_state_dict(self, state_dict: Dict) -> None:
+    def load_state_dict(self, state_dict: BucketSamplerState) -> None:
         """Restore sampler state; the next __iter__ will skip already-yielded batches."""
         self.epoch = state_dict["epoch"]
         self._batches_to_skip = state_dict["batches_yielded"]
 
-    def __iter__(self) -> Iterator[List[int]]:
+    def __iter__(self) -> Iterator[list[int]]:
         # Deterministic generator - SAME seed across all ranks
         g = torch.Generator()
         g.manual_seed(self.seed + self.epoch)
@@ -218,11 +235,16 @@ class SequentialBucketSampler(Sampler[List[int]]):
     def __len__(self) -> int:
         return self._total_batches
 
-    def get_batch_info(self, batch_idx: int) -> Dict:
-        """Get information about a specific batch.
+    def get_batch_info(self, batch_idx: int) -> BucketBatchInfo:
+        """Estimate a batch's bucket using the dataset's stored bucket order.
 
-        Note: With lazy evaluation, we don't pre-compute batches,
-        so this returns bucket-level info for the estimated batch.
+        Args:
+            batch_idx: Zero-based batch index.
+
+        Returns:
+            Bucket metadata, or an empty dictionary when the index is at or beyond
+            the batch count. Use a key presence check or `get()` before reading
+            a field that may be absent.
         """
         # Estimate which bucket this batch belongs to
         running_count = 0

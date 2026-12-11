@@ -449,6 +449,20 @@ class TestSequentialBucketSamplerCPU:
         assert state["epoch"] == 0
         assert state["batches_yielded"] == 0
 
+    @pytest.mark.cpu_only
+    def test_state_and_batch_info_have_exact_keys(self, simple_dataset: TextToImageDataset) -> None:
+        """Pin the serialized state and the populated and empty batch info shapes."""
+        sampler = SequentialBucketSampler(simple_dataset, base_batch_size=4, num_replicas=1, rank=0)
+
+        assert sampler.state_dict() == {"epoch": 0, "batches_yielded": 0}
+        assert sampler.get_batch_info(0) == {
+            "bucket_key": ("square", (512, 512)),
+            "resolution": (512, 512),
+            "batch_size": 4,
+            "aspect_name": "square",
+        }
+        assert sampler.get_batch_info(len(sampler)) == {}
+
     def test_state_dict_tracks_batches_yielded(self, simple_dataset):
         """Test batches_yielded increments during iteration."""
         sampler = SequentialBucketSampler(
@@ -595,6 +609,24 @@ class TestSequentialBucketSamplerCPU:
             remaining = list(resume_sampler)
 
             assert remaining == full_batches[resume_point:]
+
+    @pytest.mark.cpu_only
+    def test_state_round_trip_resumes_at_next_batch_in_nonzero_epoch(self, large_dataset: TextToImageDataset) -> None:
+        """Restore the cursor and shuffle order from a nonzero epoch."""
+        sampler = SequentialBucketSampler(large_dataset, base_batch_size=8, num_replicas=1, rank=0)
+        sampler.set_epoch(7)
+        uninterrupted = iter(sampler)
+        for _ in range(3):
+            next(uninterrupted)
+
+        state = sampler.state_dict()
+        assert state == {"epoch": 7, "batches_yielded": 3}
+        resumed = SequentialBucketSampler(large_dataset, base_batch_size=8, num_replicas=1, rank=0)
+        resumed.load_state_dict(state)
+        resumed_batches = iter(resumed)
+
+        assert next(resumed_batches) == next(uninterrupted)
+        assert list(resumed_batches) == list(uninterrupted)
 
     def test_resume_with_distributed(self, large_dataset):
         """Test resume works correctly in simulated multi-rank setup."""
