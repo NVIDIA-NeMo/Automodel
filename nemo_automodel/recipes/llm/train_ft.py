@@ -1772,7 +1772,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         # self.model_parts[0].install_optimized_model_weights()
         # self.model_parts[0].zero_grad_buffer()
 
-        tps, mfu = self._step_throughput(batches, num_tokens_in_batch)
+        throughput = self._step_throughput(batches, num_tokens_in_batch)
 
         reporting_loss = torch.sum(torch.stack(loss_buffer))
         if self.pp_enabled:
@@ -1793,12 +1793,15 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             "grad_norm": grad_norm,
             "lr": self.optimizer[0].param_groups[0]["lr"],
             "mem": torch.cuda.max_memory_allocated() / 1024**3,
-            "tps": tps,
+            "tps": throughput.tps,
             # tps is global tokens/sec (num_tokens_in_batch is summed over
             # the DP group), so per-GPU must divide by the full world size.
             # Dividing by dp*cp alone inflates it by the pp (and tp) factor.
-            "tps_per_gpu": tps / max(self.dist_env.world_size, 1),
-            "mfu": mfu,
+            "tps_per_gpu": throughput.tps / max(self.dist_env.world_size, 1),
+            "step_time": throughput.step_time,
+            "tflops_per_sec": throughput.tflops_per_sec,
+            "tflops_per_sec_per_gpu": throughput.tflops_per_sec_per_gpu,
+            "mfu": throughput.mfu,
             "num_tokens_per_step": num_tokens_in_batch,
             "num_label_tokens": num_label_tokens,
         }
@@ -2070,6 +2073,9 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                     "mem": Memory allocated.
                     "tps": Tokens per second.
                     "tps_per_gpu": Tokens per second per GPU.
+                    "step_time": Elapsed time in the shared throughput measurement.
+                    "tflops_per_sec": Estimated model TFLOPs/s across all GPUs.
+                    "tflops_per_sec_per_gpu": Estimated model TFLOPs/s per GPU.
                     "num_label_tokens": Number of label tokens.
                     "pack_fill": Share of pack capacity holding tokens; present only with sequence packing.
         """
@@ -2125,6 +2131,13 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                 log_data.metrics["mfu"],
             )
         )
+        if log_data.metrics.get("tflops_per_sec") is not None:
+            logging.info(
+                "model TFLOPs/s %.2f(%.2f/gpu) | step %s",
+                log_data.metrics["tflops_per_sec"],
+                log_data.metrics["tflops_per_sec_per_gpu"],
+                log_data.step,
+            )
         torch.cuda.reset_peak_memory_stats()
 
 

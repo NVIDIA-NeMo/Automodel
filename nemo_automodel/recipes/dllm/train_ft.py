@@ -587,7 +587,8 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
         ):
             precompute_float8_dynamic_scale_for_fsdp(self.model_parts[0])
 
-        tps, mfu = self._step_throughput(batches, num_tokens_in_batch)
+        throughput = self._step_throughput(batches, num_tokens_in_batch)
+        tps, mfu = throughput.tps, throughput.mfu
 
         total_loss = torch.sum(torch.stack(loss_buffer))
         total_loss = self._dp_allreduce(total_loss, include_cp=True).cpu().item()
