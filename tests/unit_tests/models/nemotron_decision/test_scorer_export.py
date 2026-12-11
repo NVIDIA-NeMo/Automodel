@@ -359,8 +359,14 @@ def test_export_records_the_read_layout_in_config(tmp_path, method):
         save_file(load_file(str(tmp_path / "base/model.safetensors")), str(tmp_path / "trained/model.safetensors"))
         export_full_checkpoint(tmp_path / "base", tmp_path / "trained", tmp_path / "out", read_layout=_layout())
     config = json.loads((tmp_path / "out/config.json").read_text())
-    assert config == {**base_config, "prompt_format": "json-sep", "packed_read": True, "read_layout": _layout()}
-    assert list(config)[-3:] == ["prompt_format", "packed_read", "read_layout"]
+    assert config == {
+        **base_config,
+        "prompt_format": "json-sep",
+        "packed_read": True,
+        "read_layout": _layout(),
+        "decision_attention_layout": "state_sees_no_questions",
+    }
+    assert list(config)[-4:] == ["prompt_format", "packed_read", "read_layout", "decision_attention_layout"]
 
 
 def test_export_keeps_base_read_layout_keys_and_without_a_layout_copies_config_bytes(tmp_path):
@@ -377,4 +383,54 @@ def test_export_keeps_base_read_layout_keys_and_without_a_layout_copies_config_b
     exported = json.loads((tmp_path / "single/config.json").read_text())
     assert exported["packed_read"] is False and exported["read_layout"]["packed_read"] is False
     assert exported["read_layout"]["reference"] == "packed_layout.py"
-    assert list(exported) == list(config)  # existing keys keep their place
+    assert list(exported) == [*config, "decision_attention_layout"]  # existing keys keep their place
+    assert exported["decision_attention_layout"] == "state_sees_own_question"
+
+
+def _write_released_decision_json(base_dir: Path) -> dict:
+    # decision.json of a released single-read checkpoint (labels trimmed).
+    decision = {
+        "labels": {"choice": ["A", "B"]},
+        "state_end_token_id": 101,
+        "readout_token_id": 100,
+        "decision_attention_layout": "state_sees_paired_question",
+    }
+    (base_dir / "decision.json").write_text(json.dumps(decision, indent=2))
+    return decision
+
+
+@pytest.mark.parametrize(
+    "packed_read,expected",
+    [(True, "state_sees_no_questions"), (False, "state_sees_paired_question")],
+)
+def test_export_sets_the_serving_attention_layout_in_decision_json(tmp_path, packed_read, expected):
+    _write_base(tmp_path / "base")
+    decision = _write_released_decision_json(tmp_path / "base")
+    _write_adapter(tmp_path / "adapter")
+    merge_lora_checkpoint(tmp_path / "base", tmp_path / "adapter", tmp_path / "out", read_layout=_layout(packed_read))
+    exported = json.loads((tmp_path / "out/decision.json").read_text())
+    assert exported == {**decision, "decision_attention_layout": expected}
+    config = json.loads((tmp_path / "out/config.json").read_text())
+    single = "state_sees_own_question"
+    assert config["decision_attention_layout"] == ("state_sees_no_questions" if packed_read else single)
+    if not packed_read:  # the base's single-read value is kept as written
+        assert (tmp_path / "out/decision.json").read_bytes() == (tmp_path / "base/decision.json").read_bytes()
+
+
+def test_single_read_export_of_a_packed_base_resets_decision_json(tmp_path):
+    _write_base(tmp_path / "base")
+    decision = _write_released_decision_json(tmp_path / "base")
+    decision["decision_attention_layout"] = "state_sees_no_questions"
+    (tmp_path / "base/decision.json").write_text(json.dumps(decision))
+    _write_adapter(tmp_path / "adapter")
+    merge_lora_checkpoint(tmp_path / "base", tmp_path / "adapter", tmp_path / "out", read_layout=_layout(False))
+    exported = json.loads((tmp_path / "out/decision.json").read_text())
+    assert exported["decision_attention_layout"] == "state_sees_paired_question"
+
+
+def test_export_without_a_layout_keeps_decision_json_bytes(tmp_path):
+    _write_base(tmp_path / "base")
+    _write_released_decision_json(tmp_path / "base")
+    _write_adapter(tmp_path / "adapter")
+    merge_lora_checkpoint(tmp_path / "base", tmp_path / "adapter", tmp_path / "out")
+    assert (tmp_path / "out/decision.json").read_bytes() == (tmp_path / "base/decision.json").read_bytes()

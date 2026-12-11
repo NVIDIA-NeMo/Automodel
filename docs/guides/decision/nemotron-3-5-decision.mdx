@@ -645,9 +645,19 @@ is a control token.
 
 ### When to Use It
 
-Use packed reads for checkpoints trained for them (their `config.json` declares `"prompt_format": "json-sep"` and a
-`read_layout` block) and for tasks that ask several questions about the same state. One read scores every question of
-a state, so the state is encoded once instead of once per question. **Train state-blind (always packed), serve either
+Use packed reads for tasks that ask several questions about the same state. One read scores every question of a
+state, so the state is encoded once instead of once per question.
+
+Released Nemotron 3.5 Decision checkpoints (for example early-access v2.0) serve one question per read by default:
+their `decision.json` sets `"decision_attention_layout": "state_sees_paired_question"`. They still read packed when
+asked to, so a packed fine-tune can start from them. The serving container picks the read per request with
+`"read_kwargs": {"decision_attention_layout": "state_sees_no_questions"}`, or for every request with
+`--hf-overrides.decision_attention_layout state_sees_no_questions`; an exported packed stage makes packed its default
+(see [Export](#export)).
+
+On short states the two reads give nearly the same answers. As the state grows (roughly past 2k to 4k tokens, depending
+on how hard the questions are), single reads pull ahead, because a packed state cannot see the questions it will be
+asked. **Train state-blind (always packed), serve either
 way:** a LoRA trained on packed reads keeps its gain when served one question per read, while a LoRA trained one
 question per read loses most of its gain when served packed.
 
@@ -704,7 +714,8 @@ loads for packed evaluation.
 
 ### Export
 
-The export records how the stage reads in `config.json`, with the same keys as released always-packed checkpoints:
+The export records how the stage reads in `config.json` (`prompt_format`, `packed_read` and a `read_layout` block) and
+sets the serving default read, `decision_attention_layout`, in both `config.json` and `decision.json`:
 
 ```json
 {
@@ -723,9 +734,18 @@ The export records how the stage reads in `config.json`, with the same keys as r
     "positions": "state 0..|S|-1; each question restarts at |S|",
     "read_slot": "each question's mask token; softmax over its option-code tokens",
     "single_read": "packed_read false: one bidirectional sequence per question (prompt + mask), read at its mask"
-  }
+  },
+  "decision_attention_layout": "state_sees_no_questions"
 }
 ```
+
+| Default read | `config.json` | `decision.json` |
+|---|---|---|
+| packed (`packed_read: true`) | `state_sees_no_questions` | `state_sees_no_questions` |
+| single (`packed_read: false`) | `state_sees_own_question` | the base's single-read value, else `state_sees_paired_question` |
+
+The serving container takes its default read from `decision_attention_layout`, so a stage trained packed is served
+packed without `read_kwargs`. A request can still choose the other read per call.
 
 `packed_read` is the default read of the exported checkpoint; `--packed-read off` (or `on`) on
 `export_nemotron_decision.py` writes the other default without retraining. Keys the base `read_layout` already has

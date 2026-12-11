@@ -137,20 +137,60 @@ def read_layout_block(
     }
 
 
-def _write_read_layout(output_dir: Path, read_layout: ReadLayout | None) -> None:
-    """Record the read layout in the exported ``config.json``: ``prompt_format``, ``packed_read`` and ``read_layout``.
+# ``decision_attention_layout`` values the Nemotron Decision serving container reads (config.json or decision.json).
+# Packed read: one shared state that attends only to itself.
+ATTENTION_LAYOUT_PACKED = "state_sees_no_questions"
+# Single read: one state copy per question. ``config.json`` spelling, and the ``decision.json`` spelling of released
+# checkpoints for the same read.
+ATTENTION_LAYOUT_SINGLE = "state_sees_own_question"
+ATTENTION_LAYOUT_SINGLE_DECISION_JSON = "state_sees_paired_question"
+_SINGLE_READ_LAYOUTS = (ATTENTION_LAYOUT_SINGLE, ATTENTION_LAYOUT_SINGLE_DECISION_JSON)
 
+
+def attention_layout(packed_read: bool) -> str:
+    """The serving ``decision_attention_layout`` of a default read (``True``: packed; ``False``: single)."""
+    return ATTENTION_LAYOUT_PACKED if packed_read else ATTENTION_LAYOUT_SINGLE
+
+
+def _write_read_layout(output_dir: Path, read_layout: ReadLayout | None) -> None:
+    """Record the read layout in the exported ``config.json`` and ``decision.json``.
+
+    ``config.json`` gets ``prompt_format``, ``packed_read``, the ``read_layout`` block and ``decision_attention_layout``.
     Keys of a ``read_layout`` the base already declares (for example a ``reference`` packer file it ships) are kept
-    unless the new block sets them. ``None`` leaves the copied configuration byte-identical.
+    unless the new block sets them.
+
+    The serving container takes its default read from ``decision_attention_layout``, which released checkpoints set in
+    ``decision.json`` (single read). When the base ships a ``decision.json``, its ``decision_attention_layout`` is set
+    to the exported default read, so a stage trained packed is served packed without a per-request ``read_kwargs``. A
+    single-read value the base already has is kept as written.
+
+    ``None`` leaves the copied configuration and ``decision.json`` byte-identical.
     """
     if read_layout is None:
         return
+    packed = bool(read_layout["packed_read"])
     path = output_dir / "config.json"
     config = json.loads(path.read_text())
     config["prompt_format"] = read_layout["prompt_format"]
     config["packed_read"] = read_layout["packed_read"]
     config["read_layout"] = {**(config.get("read_layout") or {}), **read_layout}
+    config["decision_attention_layout"] = attention_layout(packed)
     path.write_text(json.dumps(config, indent=2) + "\n")
+
+    decision_path = output_dir / DECISION_CONFIG_FILE
+    if not decision_path.exists():
+        return
+    decision = json.loads(decision_path.read_text())
+    current = decision.get("decision_attention_layout")
+    if packed:
+        wanted = ATTENTION_LAYOUT_PACKED
+    elif current in _SINGLE_READ_LAYOUTS:
+        wanted = current
+    else:
+        wanted = ATTENTION_LAYOUT_SINGLE_DECISION_JSON
+    if current != wanted:
+        decision["decision_attention_layout"] = wanted
+        decision_path.write_text(json.dumps(decision, indent=2) + "\n")
 
 
 # Module names to the standard checkpoint names; see ``NemotronForDecision``.
