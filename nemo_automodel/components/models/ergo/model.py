@@ -37,6 +37,7 @@ from nemo_automodel.components.models.ergo.magi_cp import prepare_magi_inputs
 from nemo_automodel.components.models.ergo.parallelization import ErgoParallelizer
 from nemo_automodel.components.models.ergo.rope import ErgoRotaryFrequencies
 from nemo_automodel.components.models.ergo.state_dict_adapter import ErgoStateDictAdapter
+from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
 from nemo_automodel.components.moe.quantized_experts import packed_expert_parameters
 from nemo_automodel.components.utils.model_utils import squeeze_input_for_thd
@@ -46,7 +47,14 @@ from nemo_automodel.shared.utils import dtype_from_str
 class ErgoModel(nn.Module):
     """Embedding, globally numbered decoder blocks and final normalization."""
 
-    def __init__(self, config: ErgoConfig, backend: BackendConfig, dtype: torch.dtype) -> None:
+    def __init__(
+        self,
+        config: ErgoConfig,
+        backend: BackendConfig,
+        dtype: torch.dtype,
+        *,
+        moe_config: MoEConfig | None = None,
+    ) -> None:
         super().__init__()
         self.config = config
         self.backend = backend
@@ -55,7 +63,9 @@ class ErgoModel(nn.Module):
         rotary_frequencies = ErgoRotaryFrequencies(config)
         self.layers = nn.ModuleDict(
             {
-                str(i): ErgoBlock(config, i, backend, dtype, rotary_frequencies=rotary_frequencies)
+                str(i): ErgoBlock(
+                    config, i, backend, dtype, rotary_frequencies=rotary_frequencies, moe_config=moe_config
+                )
                 for i in range(config.num_hidden_layers)
             }
         )
@@ -213,9 +223,10 @@ class ErgoForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         backend: BackendConfig | None = None,
         *,
         logits_dtype: torch.dtype | None = torch.float32,
+        moe_overrides: dict[str, Any] | None = None,
     ) -> ErgoForCausalLM:
         """Construct from the config resolved by AutoModel's public loader."""
-        return cls(config, backend, logits_dtype=logits_dtype)
+        return cls(config, backend, logits_dtype=logits_dtype, moe_overrides=moe_overrides)
 
     def __init__(
         self,
@@ -223,7 +234,17 @@ class ErgoForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         backend: BackendConfig | None = None,
         *,
         logits_dtype: torch.dtype | None = torch.float32,
+        moe_overrides: dict[str, Any] | None = None,
     ) -> None:
+        """Build the model.
+
+        Args:
+            config: Ergo architecture configuration.
+            backend: Kernel and dispatcher selection.
+            logits_dtype: LM head output dtype.
+            moe_overrides: MoEConfig fields to replace in every MoE block, such as
+                ``{"enable_routing_replay": True}`` to give each gate a RouterReplay hook.
+        """
         super().__init__()
         config.validate_architecture()
         reject_unsupported_tie_word_embeddings(type(self), config)
@@ -231,7 +252,9 @@ class ErgoForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         self.backend = replace(backend or BackendConfig(), gate_precision=torch.float32)
         self.compute_dtype = dtype_from_str(config.compute_dtype or config.dtype, torch.bfloat16)
         self.moe_config = config.build_moe_config(self.compute_dtype)
-        self.model = ErgoModel(config, self.backend, self.compute_dtype)
+        if moe_overrides:
+            self.moe_config = replace(self.moe_config, **moe_overrides)
+        self.model = ErgoModel(config, self.backend, self.compute_dtype, moe_config=self.moe_config)
         self.lm_head = LMHead(
             config.hidden_size, config.vocab_size, dtype=self.compute_dtype, logits_dtype=logits_dtype
         )

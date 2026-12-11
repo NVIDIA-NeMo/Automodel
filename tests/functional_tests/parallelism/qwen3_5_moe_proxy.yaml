@@ -54,7 +54,7 @@ model:
     architectures: [Qwen3_5MoeForCausalLM]
     vocab_size: 32000
     hidden_size: 256
-    num_hidden_layers: 6
+    num_hidden_layers: 4
     num_attention_heads: 8
     num_key_value_heads: 2
     head_dim: 32
@@ -70,7 +70,7 @@ model:
     # model trains on uninitialized weights.
     # All full_attention: linear-attention layers keep two params in fp32, and
     # this class does not set up the separate FSDP group they need.
-    layer_types: [full_attention, full_attention, full_attention, full_attention, full_attention, full_attention]
+    layer_types: [full_attention, full_attention, full_attention, full_attention]
     dtype: bfloat16
   backend:
     _target_: nemo_automodel.components.models.common.BackendConfig
@@ -119,10 +119,10 @@ loss_fn:
 dataset:
   _target_: nemo_automodel.components.datasets.llm.mock.build_unpacked_dataset
   num_sentences: 64
-  mean_len: 127
+  mean_len: 63
   std_len: 0
   vocab_size: 32000
-  max_sentence_len: 128
+  max_sentence_len: 64
   seed: 42
 
 dataloader:
@@ -133,10 +133,10 @@ dataloader:
 validation_dataset:
   _target_: nemo_automodel.components.datasets.llm.mock.build_unpacked_dataset
   num_sentences: 8
-  mean_len: 127
+  mean_len: 63
   std_len: 0
   vocab_size: 32000
-  max_sentence_len: 128
+  max_sentence_len: 64
   seed: 7
 
 validation_dataloader:
