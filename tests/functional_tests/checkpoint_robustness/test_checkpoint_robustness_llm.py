@@ -181,6 +181,7 @@ def _extract_custom_args(argv: list[str]) -> tuple[dict[str, object], list[str]]
         "--hf_device_map_auto",
         "--hf_source_post_load_dequantize",
         "--capture_router_diagnostics",
+        "--deterministic_algorithms",
         "--skip_resume",
         "--skip_source_load_parity",
         "--skip_source_load_logit_parity",
@@ -3829,11 +3830,27 @@ def _run_process_isolated_checkpoint_phase(
         reference_trajectory,
         resumed_trajectory,
         resume_tolerance,
+        require_bitwise_gradients=bool(custom_args.get("deterministic_algorithms", False)),
     )
     local_failure = comparison_report["blocking_failure"]
     failure_message = _gather_rank_failures(local_failure, check="shared_trajectory")
     _raise_distributed_failure(failure_message)
     _report_phase("Isolated Phase 4 native resume: shared-trajectory checkpoint continuation verified; exiting phase")
+
+
+def _enable_deterministic_algorithms() -> None:
+    """Select deterministic kernels for every model this process builds.
+
+    Phase 4 compares a resumed continuation with the uninterrupted Phase 1 trajectory. Some default CUDA
+    backward kernels, such as SDPA memory-efficient attention, accumulate in a run-dependent order, so
+    identical parameters and batches can still produce different gradients, and the post-update losses
+    drift apart. Strict mode is required: with ``warn_only=True`` memory-efficient attention only warns
+    and keeps its nondeterministic backward. An op with no deterministic CUDA implementation raises
+    instead of drifting silently. PyTorch reads ``CUBLAS_WORKSPACE_CONFIG`` once per process, at its first
+    cuBLAS call, so call this before the first GEMM.
+    """
+    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    torch.use_deterministic_algorithms(True)
 
 
 def run_checkpoint_robustness(
@@ -3851,6 +3868,8 @@ def run_checkpoint_robustness(
     """
     custom_args, config_argv = _extract_custom_args(sys.argv[1:])
     sys.argv = [sys.argv[0]] + config_argv
+    if custom_args.get("deterministic_algorithms", False):
+        _enable_deterministic_algorithms()
     isolated_phase = custom_args.get("isolated_phase")
     if isolated_phase is not None:
         _run_process_isolated_checkpoint_phase(
@@ -4194,6 +4213,7 @@ def run_checkpoint_robustness(
             reference_trajectory,
             resumed_trajectory,
             resume_tolerance,
+            require_bitwise_gradients=bool(custom_args.get("deterministic_algorithms", False)),
         )
         local_failure = comparison_report["blocking_failure"]
         failure_message = _gather_rank_failures(local_failure, check="shared_trajectory")
