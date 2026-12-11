@@ -12,6 +12,52 @@ import torch.nn.functional as F
 from nemo_automodel.components.loss.dist_utils import all_gather_no_grad, all_gather_with_grad
 
 
+def _pad_hard_negatives_for_gather(
+    negatives: list[torch.Tensor | None],
+    hard_negatives_mask: torch.Tensor | None,
+    queries: list[torch.Tensor],
+) -> tuple[list[torch.Tensor | None], torch.Tensor | None]:
+    """Give hard negatives the same shape on every rank so they can be all-gathered.
+
+    Ranks agree on the largest negatives count with one all-reduce. Each rank pads
+    its negatives to that count, or sends all-zero negatives when it has none, and
+    the returned mask marks those columns 0, so they score ``-inf``.
+
+    Args:
+        negatives: Tensors of shape [batch, negatives, hidden_i] that share the
+            negatives axis and the mask. The first one decides whether this rank
+            has negatives; when it is None, every entry is replaced with zeros.
+        hard_negatives_mask: Optional Tensor of shape [batch, negatives], nonzero
+            for a real negative. None means every negative is real.
+        queries: Tensors of shape [batch, hidden_i], one per entry of
+            ``negatives``. A missing entry takes its batch size, hidden size,
+            dtype, device and ``requires_grad`` from it.
+
+    Returns:
+        Tuple of the negatives, each of shape [batch, max_negatives, hidden_i],
+        and an int64 mask of shape [batch, max_negatives] with 1 for a real
+        negative and 0 for padding. A None entry of ``negatives`` stays None while
+        the first one is set. When no rank has negatives, returns Nones and None.
+    """
+    local_k = 0 if negatives[0] is None else negatives[0].shape[1]
+    max_k = torch.tensor(local_k, device=queries[0].device)
+    dist.all_reduce(max_k, op=dist.ReduceOp.MAX)
+    global_k = int(max_k.item())
+    if global_k == 0:
+        return [None] * len(negatives), None
+
+    batch = queries[0].shape[0]
+    if negatives[0] is None:
+        # requires_grad keeps this rank in the all_reduce run by the gather's backward.
+        negatives = [q.new_zeros(batch, 0, q.shape[-1]).requires_grad_(q.requires_grad) for q in queries]
+        hard_negatives_mask = None
+    if hard_negatives_mask is None:
+        hard_negatives_mask = torch.ones(batch, local_k, dtype=torch.long, device=queries[0].device)
+    pad = global_k - local_k
+    negatives = [None if n is None else F.pad(n, (0, 0, 0, pad)) for n in negatives]
+    return negatives, F.pad(hard_negatives_mask.ne(0).long(), (0, pad))
+
+
 def infonce_loss(
     queries: torch.Tensor,
     documents: torch.Tensor,
@@ -393,6 +439,9 @@ class InfoNCELoss(nn.Module):
             and dist.is_initialized()
             and dist.get_world_size() > 1
         ):
+            [hard_negatives], hard_negatives_mask = _pad_hard_negatives_for_gather(
+                [hard_negatives], hard_negatives_mask, [queries]
+            )
             queries = all_gather_with_grad(queries)
             documents = all_gather_with_grad(documents)
             if hard_negatives is not None:
@@ -451,6 +500,11 @@ class InfoNCEDistillLoss(nn.Module):
             and dist.is_initialized()
             and dist.get_world_size() > 1
         ):
+            (student_hard_negatives, teacher_hard_negatives), hard_negatives_mask = _pad_hard_negatives_for_gather(
+                [student_hard_negatives, teacher_hard_negatives],
+                hard_negatives_mask,
+                [student_queries, teacher_queries],
+            )
             student_queries = all_gather_with_grad(student_queries)
             student_documents = all_gather_with_grad(student_documents)
             teacher_queries = all_gather_no_grad(teacher_queries)
