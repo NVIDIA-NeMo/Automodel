@@ -327,39 +327,40 @@ def test_forward_matches_fp64_oracle(overrides: dict[str, ConfigValue]) -> None:
 
 def _keeping_the_lowest_scores(monkeypatch: pytest.MonkeyPatch) -> None:
     topk = torch.Tensor.topk
-    monkeypatch.setattr(torch.Tensor, "topk", lambda scores, k, dim: topk(-scores.nan_to_num(neginf=1e30), k, dim))
+    # Hidden keys stay at -inf, so the lowest scores are taken among the keys the query may see.
+    monkeypatch.setattr(
+        torch.Tensor,
+        "topk",
+        lambda scores, k, dim: topk((-scores).masked_fill(scores == float("-inf"), -torch.inf), k, dim),
+    )
 
 
 def _scoring_hidden_keys(monkeypatch: pytest.MonkeyPatch) -> None:
     select = Nemotron4Indexer.forward
-    monkeypatch.setattr(
-        Nemotron4Indexer,
-        "forward",
-        lambda self, hidden, visible, cp=None: select(self, hidden, torch.ones_like(visible), cp) & visible,
-    )
+
+    def unmasked(self: Nemotron4Indexer, hidden: torch.Tensor, mask: None = None, rows: None = None) -> torch.Tensor:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(torch.Tensor, "masked_fill_", lambda tensor, mask, value: tensor)
+            kept = select(self, hidden)
+        # The attention still hides the keys after the query.
+        return kept.masked_fill(kept > torch.arange(kept.shape[1]).view(1, -1, 1), -1)
+
+    monkeypatch.setattr(Nemotron4Indexer, "forward", unmasked)
 
 
 def _selecting_for_one_head_only(monkeypatch: pytest.MonkeyPatch) -> None:
-    select = Nemotron4Indexer.forward
+    preprocess = nemotron4_layers.preprocess_args_and_kwargs_for_attn
 
-    def per_head(self: Nemotron4Indexer, hidden: torch.Tensor, visible: torch.Tensor, cp: None = None) -> torch.Tensor:
-        # [batch, sequence, heads, sequence]: head 0 gets the selection, the other heads every visible key. The
-        # attention inserts the head axis of a shared mask at 1, which the transpose below undoes.
-        masks = torch.stack([select(self, hidden, visible, cp)] + [visible.expand(hidden.shape[0], -1, -1)] * 3, 2)
-        return masks.transpose(1, 2).squeeze(1) if masks.shape[2] == 1 else _PerHeadMask(masks)
+    def per_head(
+        q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor | None, attn: str
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
+        if mask is not None and mask.ndim == 4:
+            # [batch, heads, sequence, sequence]: head 0 gets the selection, the other heads every earlier key.
+            causal = torch.ones_like(mask).tril()
+            mask = torch.cat([mask] + [causal] * (q.shape[2] - 1), dim=1)
+        return preprocess(q, k, v, mask, attn)
 
-    monkeypatch.setattr(Nemotron4Indexer, "forward", per_head)
-
-
-class _PerHeadMask:
-    """Stands for a selection that differs between heads: [batch, sequence, heads, sequence]."""
-
-    def __init__(self, masks: torch.Tensor) -> None:
-        self.masks = masks
-
-    def unsqueeze(self, dim: int) -> torch.Tensor:
-        assert dim == 1
-        return self.masks.transpose(1, 2)
+    monkeypatch.setattr(nemotron4_layers, "preprocess_args_and_kwargs_for_attn", per_head)
 
 
 @pytest.mark.parametrize(
@@ -802,11 +803,16 @@ def _with_row_causal_attention(model: Nemotron4ForConditionalGeneration, monkeyp
 def _with_row_causal_selection(model: Nemotron4ForConditionalGeneration, monkeypatch: pytest.MonkeyPatch) -> None:
     """Score the keys of the documents before the query's as well; the attention still masks them."""
     select = Nemotron4Indexer.forward
-    monkeypatch.setattr(
-        Nemotron4Indexer,
-        "forward",
-        lambda self, hidden, visible, cp=None: select(self, hidden, torch.ones_like(visible).tril(), cp) & visible,
-    )
+
+    def row_causal(
+        self: Nemotron4Indexer, hidden: torch.Tensor, mask: torch.Tensor | None, rows: Nemotron4PackedRows
+    ) -> torch.Tensor:
+        kept = select(self, hidden)
+        start = torch.arange(kept.shape[1]) - rows.position
+        key_start = start.unsqueeze(1).expand(-1, kept.shape[1], -1).gather(2, kept.clamp_min(0).long())
+        return kept.masked_fill(key_start != start.unsqueeze(-1), -1)
+
+    monkeypatch.setattr(Nemotron4Indexer, "forward", row_causal)
 
 
 @pytest.mark.parametrize(
@@ -868,7 +874,7 @@ def test_packed_documents_equal_the_documents_run_alone(
         assert gradient[0, :10].abs().max() == 0 and gradient[0, 71:].abs().max() == 0 and gradient[1].abs().max() == 0
 
 
-def test_segment_kernels_run_sparse_attention_for_short_documents_only(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_te_runs_sparse_attention_for_short_documents_only(monkeypatch: pytest.MonkeyPatch) -> None:
     """A kernel that takes segment offsets and no key set runs documents of at most ``index_topk`` tokens.
 
     There the selection keeps every key, so the result is that of the sparse path; a longer document is refused.
@@ -880,15 +886,15 @@ def test_segment_kernels_run_sparse_attention_for_short_documents_only(monkeypat
     expected = model(input_ids, seq_lens=short, seq_lens_padded=short).logits
 
     def segments(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, cu_seqlens: torch.Tensor) -> torch.Tensor:
-        # q: [batch, sequence, heads, head_dim]; k, v: [batch, sequence, key_heads, head_dim].
-        flat = [tensor.flatten(0, 1).transpose(0, 1) for tensor in (q, k, v)]
+        # q: [tokens, heads, head_dim]; k, v: [tokens, key_heads, head_dim].
+        flat = [tensor.transpose(0, 1) for tensor in (q, k, v)]
         bounds = cu_seqlens.tolist()
         attended = [
             F.scaled_dot_product_attention(*(t[:, a:b] for t in flat), is_causal=True, enable_gqa=True)
             for a, b in zip(bounds, bounds[1:])
             if b > a
         ]
-        return torch.cat(attended, dim=1).transpose(0, 1).reshape(q.shape)
+        return torch.cat(attended, dim=1).transpose(0, 1)
 
     def preprocess(
         q: torch.Tensor,
@@ -899,22 +905,77 @@ def test_segment_kernels_run_sparse_attention_for_short_documents_only(monkeypat
         cu_seqlens: torch.Tensor | None = None,
         max_seqlen: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
-        assert attn == "fa4" and mask is None
+        assert attn == "te" and mask is None
         return q, k, v, {"cu_seqlens": cu_seqlens}
 
     monkeypatch.setattr(nemotron4_layers, "preprocess_args_and_kwargs_for_attn", preprocess)
     for module in model.modules():
         if isinstance(module, Nemotron4Attention):
-            module.backend = replace(module.backend, attn="fa4")
+            module.backend = replace(module.backend, attn="te")
             module.attn_func = segments
     logits = model(input_ids, seq_lens=short, seq_lens_padded=short).logits
     assert torch.allclose(logits, expected, rtol=0.0, atol=2e-4 * expected.abs().max().item())
     # One token above the count, in a packed row (checked on the device) and in a row of one document.
     long = torch.tensor([[3, 5, 2, 4, 1], [4, 4, 4, 1, -1000]])
-    with pytest.raises(Exception, match="use attn: sdpa"):
+    with pytest.raises(Exception, match="use attn: fa4"):
         model(input_ids, seq_lens=long, seq_lens_padded=long)
-    with pytest.raises(ValueError, match="use attn: sdpa"):
+    with pytest.raises(ValueError, match="use attn: fa4"):
         model(input_ids[:, :5])
+
+
+@pytest.mark.parametrize("chunk", [1024, 5], ids=["one_chunk", "chunks_of_5_queries"])
+def test_fa4_gets_the_selected_key_positions_of_every_query(monkeypatch: pytest.MonkeyPatch, chunk: int) -> None:
+    """With ``attn='fa4'`` a row longer than ``index_topk`` goes to the route kernel with the indexer's key ids.
+
+    The kernel is stood for by attention over exactly the keys it is handed, with no causal or document mask of
+    its own: the ids alone must carry causality, documents and padding. The result must be that of the boolean
+    mask path, for a row of one document, a padded batch and packed rows, also when the queries are scored in
+    several chunks.
+    """
+    monkeypatch.setattr(nemotron4_layers, "_INDEXER_QUERY_CHUNK", chunk)
+    model = make_model(index_topk=4, index_head_dim=6)
+    input_ids = torch.randint(0, 97, (2, 16), generator=torch.Generator().manual_seed(8))
+    lengths = torch.tensor([[3, 7, 2, 4], [9, 4, -1000, -1000]])
+    padding = torch.ones(2, 16, dtype=torch.bool)
+    padding[1, 11:] = False
+    batches = ({}, {"attention_mask": padding}, {"seq_lens": lengths, "seq_lens_padded": lengths})
+    expected = [model(input_ids, **batch).logits for batch in batches]
+    routes = []
+
+    def route_kernel(
+        q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, selected: torch.Tensor, *, softmax_scale: float
+    ) -> torch.Tensor:
+        # q: [batch, sequence, heads, head_dim]; k, v: [batch, sequence, key_heads, head_dim];
+        # selected: [batch, sequence, index_topk].
+        routes.append(selected)
+        assert selected.dtype == torch.int32 and selected.shape == (2, 16, 4)
+        member = torch.zeros(2, 16, 17, dtype=torch.bool).scatter_(-1, selected.long() % 17, True)[..., :16]
+        q, k, v = (tensor.transpose(1, 2) for tensor in (q, k, v))
+        out = F.scaled_dot_product_attention(
+            q, k, v, attn_mask=member.unsqueeze(1), scale=softmax_scale, enable_gqa=True
+        )
+        return out.transpose(1, 2)
+
+    monkeypatch.setattr(nemotron4_layers, "fa4_sparse_gqa_attention", route_kernel)
+    for module in model.modules():
+        if isinstance(module, Nemotron4Attention):
+            module.backend = replace(module.backend, attn="fa4")
+    for batch, reference in zip(batches, expected):
+        logits = model(input_ids, **batch).logits
+        valid = batch.get("attention_mask", padding | True)
+        assert torch.allclose(logits[valid], reference[valid], rtol=0.0, atol=2e-4 * reference.abs().max().item())
+    # The 7-token and the 9-token document have queries that drop keys; the others keep every earlier key.
+    packed = routes[-1]
+    assert [(row >= 0).sum().item() for row in packed[0, 3:10]] == [1, 2, 3, 4, 4, 4, 4]
+    assert (packed[0, 3:10][packed[0, 3:10] >= 0] >= 3).all() and (packed[0, 10:12].amax(-1) >= 10).all()
+    # A row of at most ``index_topk`` tokens stays on the dense kernel.
+    routes.clear()
+    monkeypatch.setattr(
+        nemotron4_layers, "preprocess_args_and_kwargs_for_attn", lambda *args, **kwargs: pytest.fail("dense fa4 call")
+    )
+    with pytest.raises(pytest.fail.Exception, match="dense fa4 call"):
+        model(input_ids[:, :4])
+    assert not routes
 
 
 def _oracle_indexer_loss(
@@ -1140,8 +1201,12 @@ def test_indexer_is_frozen_keeps_its_published_names_and_gets_no_gradient_or_ada
     topk = torch.Tensor.topk
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(torch.Tensor, "topk", lambda s, k, dim: (scores.append(s), topk(s, k, dim))[1])
-        selection(torch.randn(1, 9, 32, dtype=torch.bfloat16), torch.ones(1, 9, 9, dtype=torch.bool).tril())
+        kept = selection(torch.randn(1, 9, 32, dtype=torch.bfloat16))
     assert scores[0].dtype == torch.float32
+    # Key ids per query, -1 where a query has fewer than ``index_topk`` keys before it.
+    assert kept.shape == (1, 9, 4) and kept.dtype == torch.int32
+    assert [(row >= 0).sum().item() for row in kept[0]] == [1, 2, 3, 4, 4, 4, 4, 4, 4]
+    assert (kept[0] <= torch.arange(9).unsqueeze(-1)).all()
 
 
 def _spans(lengths: list[int]) -> list[tuple[int, int]]:
@@ -1294,8 +1359,10 @@ def _with_selection_from_local_tokens(
     """Score this rank's tokens only: the indexer projections of the other ranks are not gathered."""
     select = Nemotron4Indexer.forward
 
-    def local(self: Nemotron4Indexer, hidden: torch.Tensor, visible: torch.Tensor, cp: object) -> torch.Tensor:
-        return select(self, hidden.repeat(1, visible.shape[-1] // hidden.shape[1], 1), visible)
+    def local(
+        self: Nemotron4Indexer, hidden: torch.Tensor, mask: torch.Tensor | None, rows: Nemotron4PackedRows
+    ) -> torch.Tensor:
+        return select(self, hidden.repeat(1, rows.cp.size, 1), None, replace(rows, cp=None))
 
     monkeypatch.setattr(Nemotron4Indexer, "forward", local)
 

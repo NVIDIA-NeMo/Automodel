@@ -26,7 +26,6 @@ from nemo_automodel.components.models.common import (
 )
 from nemo_automodel.components.models.nemotron4.config import LayerType, Nemotron4TextConfig
 from nemo_automodel.components.models.nemotron4.cp import (
-    Nemotron4CPContext,
     gather_sequence,
     heads_to_sequence,
     sequence_to_heads,
@@ -34,10 +33,13 @@ from nemo_automodel.components.models.nemotron4.cp import (
 from nemo_automodel.components.models.nemotron4.gdp import Nemotron4GDPMixer, Nemotron4PackedRows
 from nemo_automodel.components.models.nemotron4.moe import Nemotron4MLP, Nemotron4MoE
 from nemo_automodel.components.models.nemotron4.regions import StreamRegions, stream_regions
+from nemo_automodel.components.models.qwen3_8_flash_next.fa4_qsa import fa4_sparse_gqa_attention
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.megatron.moe_utils import MoEAuxLossAutoScaler
 
 _ATTENTION_BACKENDS = ("sdpa", "fa4", "te")
+# Queries the indexer scores at a time: the transient scores are [batch, chunk, sequence] in FP32.
+_INDEXER_QUERY_CHUNK = 1024
 # Floor inside the logarithms of the indexer loss.
 _INDEXER_LOSS_EPS = 1e-10
 # Attention heads whose scores the indexer loss holds at once: [batch, heads, sequence, sequence] in FP32.
@@ -204,31 +206,51 @@ class Nemotron4Indexer(nn.Module):
 
     @torch.no_grad()
     def forward(
-        self, hidden_states: torch.Tensor, visible: torch.Tensor, cp: Nemotron4CPContext | None = None
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        rows: Nemotron4PackedRows | None = None,
     ) -> torch.Tensor:
         """Select the keys of every query among the keys it may see.
 
+        A query may see itself and the tokens before it in its document (its segment of ``rows``, or the valid
+        tokens of its row). The queries are scored in chunks of ``_INDEXER_QUERY_CHUNK``, so the scores held at
+        any time are [batch, chunk, sequence] whatever the row length.
+
         Args:
             hidden_states: Tensor of shape [batch, local_sequence, hidden]: the input of the attention; with
-                ``cp`` this rank's tokens.
-            visible: Boolean tensor of shape [batch or 1, sequence, sequence], true where the query (second
-                axis) may attend the key (last axis); ``sequence`` is the whole row and exceeds ``index_topk``.
-            cp: Place of this process in the context-parallel group, or None on one device. Every rank scores
-                the whole rows from the gathered projections and so makes the same selection.
+                context parallelism this rank's tokens.
+            attention_mask: Optional boolean tensor of shape [batch, sequence], true for valid tokens; unused
+                with ``rows``.
+            rows: Optional layout of packed rows. With context parallelism every rank scores the whole rows
+                from the gathered projections and so makes the same selection.
 
         Returns:
-            Boolean tensor of shape [batch, sequence, sequence]: the visible keys of every query when it has
-            at most ``index_topk`` of them, otherwise its ``index_topk`` highest-scoring visible keys.
+            Int32 tensor of shape [batch, sequence, index_topk] with the positions in the row of the keys each
+            query keeps, in no particular order: all its visible keys when it has at most ``index_topk`` of
+            them, otherwise its ``index_topk`` highest-scoring visible keys. Unused entries are -1.
+            ``sequence`` is the whole row and exceeds ``index_topk``.
         """
         query, key = self.q_proj(hidden_states), self.k_proj(hidden_states)
-        if cp is not None:
-            query, key = gather_sequence(query, cp), gather_sequence(key, cp)
-        with torch.autocast(device_type=query.device.type, enabled=False):
-            scores = torch.matmul(query.float(), key.float().transpose(-1, -2))
-        scores = scores.masked_fill_(~visible, float("-inf"))
-        kept = scores.topk(self.index_topk, dim=-1).indices
-        # A query with fewer visible keys than ``index_topk`` also picked hidden ones; they are dropped here.
-        return torch.zeros_like(scores, dtype=torch.bool).scatter_(-1, kept, True) & visible
+        if rows is not None and rows.cp is not None:
+            query, key = gather_sequence(query, rows.cp), gather_sequence(key, rows.cp)
+        key = key.float().transpose(-1, -2)
+        position = torch.arange(query.shape[1], device=query.device)
+        # Two tokens share a segment when it starts at the same row index.
+        start = None if rows is None else position - rows.position
+        kept = []
+        for chunk in position.split(_INDEXER_QUERY_CHUNK):
+            with torch.autocast(device_type=query.device.type, enabled=False):
+                scores = torch.matmul(query[:, chunk].float(), key)
+            hidden = position > chunk.unsqueeze(-1)
+            if start is not None:
+                hidden = hidden | (start[:, chunk].unsqueeze(-1) != start.unsqueeze(-2))
+            elif attention_mask is not None:
+                hidden = hidden | ~attention_mask.bool().unsqueeze(-2)
+            top = scores.masked_fill_(hidden, float("-inf")).topk(self.index_topk, dim=-1)
+            # A query with fewer visible keys than ``index_topk`` also picked hidden ones.
+            kept.append(top.indices.to(torch.int32).masked_fill_(top.values == float("-inf"), -1))
+        return torch.cat(kept, dim=1)
 
     def enable_loss(self, coeff: float, use_sparse_loss: bool) -> None:
         """Make the projections trainable by ``loss``.
@@ -312,10 +334,12 @@ class Nemotron4Attention(nn.Module):
     With ``index_topk`` in the config the attention is sparse: in a row longer than ``index_topk`` every query
     attends only the keys that ``Nemotron4Indexer`` selects for it. A shorter row is dense attention.
 
-    Only ``attn='sdpa'`` takes a set of keys per query. The other kernels run a sparse-attention config while
-    no query can have more than ``index_topk`` visible keys, where the selection keeps every key: rows of one
-    document no longer than ``index_topk``, and packed rows whose documents are all that short. They refuse
-    anything else and never run a longer document densely.
+    ``attn='fa4'`` hands the selected key positions to the FlashAttention 4 route kernel, which holds one byte
+    per query and key for all heads and no score matrix: the path for training. ``attn='sdpa'`` turns them into
+    a boolean mask of shape [batch, sequence, sequence] and is the CPU and FP32 reference. ``attn='te'`` takes
+    no key set: it runs a sparse-attention config while no query can have more than ``index_topk`` visible
+    keys (rows of one document no longer than ``index_topk``, packed rows whose documents are all that short),
+    refuses anything else and never runs a longer document densely.
 
     With the indexer loss enabled (``Nemotron4Indexer.enable_loss``) a training forward attaches the loss to
     the output through ``MoEAuxLossAutoScaler``: the backward pass of the language-model loss then also runs
@@ -406,10 +430,10 @@ class Nemotron4Attention(nn.Module):
             value = gather_sequence(value, cp)[:, :, first:last]
             sequence = query.shape[1]
         sparse = self.indexer is not None and sequence > self.indexer.index_topk
-        if sparse and attn != "sdpa":
+        if sparse and attn == "te":
             refusal = (
-                f"Nemotron 4 sparse attention keeps {self.indexer.index_topk} keys per query, which attn={attn!r} "
-                "cannot do for a document longer than that; use attn: sdpa"
+                f"Nemotron 4 sparse attention keeps {self.indexer.index_topk} keys per query, which attn='te' "
+                "cannot do for a document longer than that; use attn: fa4"
             )
             if rows is None:
                 raise ValueError(refusal)
@@ -417,6 +441,7 @@ class Nemotron4Attention(nn.Module):
             # host synchronization.
             torch._assert_async((rows.offsets[1::2] - rows.offsets[:-1:2] <= self.indexer.index_topk).all(), refusal)
             sparse = False
+        selected = self.indexer(indexer_input, attention_mask, rows) if sparse else None
         indexer_loss = None
         if train_indexer or (attn == "sdpa" and (sparse or rows is not None)):
             if rows is not None:
@@ -427,22 +452,30 @@ class Nemotron4Attention(nn.Module):
                 visible = torch.ones(1, sequence, sequence, dtype=torch.bool, device=hidden_states.device).tril()
                 if attention_mask is not None:
                     visible = visible & attention_mask.bool().unsqueeze(1)
-            mask = self.indexer(indexer_input, visible, cp) if sparse else visible
+            mask = visible
+            if selected is not None:
+                # The unused entries (-1) land in a column past the row that is dropped.
+                mask = torch.zeros(batch, sequence, sequence + 1, dtype=torch.bool, device=selected.device)
+                mask = mask.scatter_(-1, selected.long() % (sequence + 1), True)[..., :sequence]
             if train_indexer:
                 indexer_loss = self.indexer.loss(indexer_input, loss_query, loss_key, visible, mask, attention_mask)
-        if rows is None and not sparse:
-            query, key, value, kwargs = preprocess_args_and_kwargs_for_attn(query, key, value, attention_mask, attn)
-        elif attn == "sdpa":
-            query, key, value, kwargs = preprocess_args_and_kwargs_for_attn(query, key, value, mask.unsqueeze(1), attn)
+        if sparse and attn == "fa4":
+            output = fa4_sparse_gqa_attention(query, key, value, selected, softmax_scale=self.head_dim**-0.5)
         else:
-            if attn == "te":
-                # Transformer Engine takes the segment offsets with token-major tensors.
-                query, key, value = query.flatten(0, 1), key.flatten(0, 1), value.flatten(0, 1)
-            # The row length bounds every segment, so no host value is read for the longest one.
-            query, key, value, kwargs = preprocess_args_and_kwargs_for_attn(
-                query, key, value, None, attn, cu_seqlens=rows.offsets, max_seqlen=sequence
-            )
-        output = postprocess_output_for_attn(self.attn_func(query, key, value, **kwargs), attn)
+            if rows is None and not sparse:
+                args = preprocess_args_and_kwargs_for_attn(query, key, value, attention_mask, attn)
+            elif attn == "sdpa":
+                args = preprocess_args_and_kwargs_for_attn(query, key, value, mask.unsqueeze(1), attn)
+            else:
+                if attn == "te":
+                    # Transformer Engine takes the segment offsets with token-major tensors.
+                    query, key, value = query.flatten(0, 1), key.flatten(0, 1), value.flatten(0, 1)
+                # The row length bounds every segment, so no host value is read for the longest one.
+                args = preprocess_args_and_kwargs_for_attn(
+                    query, key, value, None, attn, cu_seqlens=rows.offsets, max_seqlen=sequence
+                )
+            query, key, value, kwargs = args
+            output = postprocess_output_for_attn(self.attn_func(query, key, value, **kwargs), attn)
         if cp is not None:
             output = heads_to_sequence(output.reshape(batch, sequence, -1, self.head_dim), cp)
             sequence = output.shape[1]

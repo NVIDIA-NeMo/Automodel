@@ -183,19 +183,24 @@ A checkpoint with `index_topk` in its config runs sparse attention: in every att
 visible keys of each query and the query attends to the `index_topk` highest, the same keys for all heads. A
 document of at most `index_topk` tokens attends to all its earlier tokens, as without the indexer.
 
-- `attn: sdpa` runs documents of any length, in unpacked, padded and packed rows, on a pipeline and with context
-  parallelism.
-- With `attn: fa4` or `attn: te`, every document must be at most `index_topk` tokens. A longer document needs
-  `attn: sdpa`. An unpacked row that is too long raises an error that says so; a packed row with a document that is
-  too long stops with a CUDA device-side assertion that does not name the cause.
+- `attn: fa4` is the path for training. A row longer than `index_topk` goes to the FlashAttention 4 route kernel
+  with the key positions the indexer selected: one byte per query and key for all heads, and no score matrix. It
+  runs unpacked, padded and packed rows, on a pipeline and with context parallelism, in BF16 on Hopper and
+  Blackwell GPUs. The indexer scores the queries in chunks of 1,024, so its own scores do not grow with the square
+  of the row length either.
+- `attn: sdpa` turns the selected keys into a boolean mask of queries by keys. It is the CPU and FP32 reference
+  that the tests and the parity checks against the Hugging Face implementation use; no recipe uses it.
+- With `attn: te`, every document must be at most `index_topk` tokens; a longer document needs `attn: fa4`. An
+  unpacked row that is too long raises an error that says so; a packed row with a document that is too long stops
+  with a CUDA device-side assertion that does not name the cause.
 - The indexer weights are frozen unless `indexer_loss_coeff` is set on the model. With a positive coefficient the
   indexer trains on the KL divergence between its key distribution and the attention's own, summed over the
   attention layers and added to the language-model loss with that coefficient; `indexer_use_sparse_loss: true`
   takes the divergence over the selected keys only. No recipe sets a coefficient. A PEFT recipe freezes the indexer
   with the other base weights, and a coefficient there raises an error. The indexer loss is not implemented with
   context parallelism.
-- The sparse path and the indexer loss build a keys-by-queries table per row, so their memory grows with the square
-  of the row length.
+- The indexer loss builds score tables of queries by keys per row, so its memory grows with the square of the row
+  length.
 
 Nemotron 4 Super with its prediction depths on a pipeline needs 2 nodes; 1 node does not hold it. It ran on
 8 GB300 GPUs as two pipelines of four stages with two expert-parallel ranks per stage (`pp_size: 4`,
