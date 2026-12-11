@@ -63,6 +63,23 @@ Use the [Lightning Spider recipe](https://github.com/NVIDIA-NeMo/Automodel/blob/
 
 TE FusedAdam keeps FP32 master weights and BF16 optimizer moments for the trainable factors. With the fixed data order, 100 updates consume 800 training examples. To train longer, change `max_steps` and use the validation loss and generated SQL to select a checkpoint.
 
+To train the routed experts alongside the default targets, enable three commented blocks in a copy of the recipe.
+
+1. Replace `peft.target_modules` with the line that also lists `experts`.
+2. Enable `checkpoint.v4_compatible: true` to export a separate up/down LoRA pair for every routed expert.
+3. Enable `optimizer.param_group_overrides` to give routed factors 0.1 times the dense learning rate, or 0.00002.
+
+| Training scope | Adapter weights | Peak allocated GPU memory | First to last update | Exact, complete answer |
+| --- | ---: | ---: | ---: | ---: |
+| Default | 22.74 MB | 32.26 GiB | 7 min 40 s | 494 / 1,034 |
+| Default + routed experts | 880.67 MB | 41.09 GiB | 7 min 49 s | 490 / 1,034 |
+
+The first-to-last update interval includes three full validation passes, and each run took about 10 minutes end to end.
+
+The four-question difference in this comparison falls within the observed run-to-run variation. These runs do not establish a consistent advantage for either training scope.
+
+Activating only the routed factors from the jointly trained adapter lowered validation loss from 0.989 for the base to 0.588. With its dense factors active, adding back the routed factors lowered loss from 0.2204 to 0.2192, so the dense targets accounted for almost all of the loss reduction on Spider.
+
 ## 3. Train and export
 
 ```bash
@@ -89,9 +106,19 @@ The gray line shows individual training updates, the teal line shows their trail
 
 The final export is under `checkpoints/lightning-spider/LATEST/model/`. It contains `adapter_config.json` and `adapter_model.safetensors`. The default weights file is **22.74 MB** (22,744,432 bytes) and holds 11,359,232 trainable parameters. The training directory also contains `training.jsonl` and `validation.jsonl`, the sources for the figure.
 
+To train both the dense and routed factors, use a separate checkpoint directory for the second run.
+
+```bash
+cp examples/llm_finetune/nemotron/nemotron_nano_v3_5_lightning_spider_lora_nvfp4.yaml \
+   examples/llm_finetune/nemotron/nemotron_nano_v3_5_lightning_spider_lora_routed_nvfp4.yaml
+# Enable the three commented blocks in the copy before running this command.
+automodel examples/llm_finetune/nemotron/nemotron_nano_v3_5_lightning_spider_lora_routed_nvfp4.yaml \
+  --nproc-per-node 1 --checkpoint.checkpoint_dir checkpoints/lightning-spider-routed
+```
+
 ## 4. Serve the base and hot-load the adapter
 
-If you plan to evaluate both adapter scopes on one GPU, train the routed variant in section 6 before starting vLLM. Create the vLLM environment in a sibling directory so that `uv` resolves vLLM's dependencies separately from AutoModel's training dependencies. Keep the model and adapter paths visible to the server process. The startup command gives the base the API name `base` and reserves two LoRA slots at rank 16.
+If you plan to evaluate both adapters on one GPU, train both before starting vLLM. Create the vLLM environment in a sibling directory so that `uv` resolves vLLM's dependencies separately from AutoModel's training dependencies. Keep the model and adapter paths visible to the server process. The startup command gives the base the API name `base` and reserves two LoRA slots at rank 16.
 
 ```bash
 mkdir -p ../lightning-serving
@@ -117,6 +144,17 @@ curl --fail-with-body http://127.0.0.1:8000/v1/load_lora_adapter \
   -H 'Content-Type: application/json' \
   -d "{\"lora_name\":\"spider\",\"lora_path\":\"$ADAPTER\"}"
 ```
+
+If you also trained the routed experts, load the second adapter as `spider-routed`.
+
+```bash
+ADAPTER=$(realpath checkpoints/lightning-spider-routed/LATEST/model)
+curl --fail-with-body http://127.0.0.1:8000/v1/load_lora_adapter \
+  -H 'Content-Type: application/json' \
+  -d "{\"lora_name\":\"spider-routed\",\"lora_path\":\"$ADAPTER\"}"
+```
+
+The per-expert export contains 11,776 routed LoRA tensors. With the server command above, vLLM loaded all 23 routed MoE layers on the Marlin NVFP4 backend. Leave `--lora-target-modules` unset when serving this adapter. With the dense-only filter `--lora-target-modules qkv_proj o_proj in_proj up_proj down_proj`, vLLM 0.27.1 accepted the adapter and answered a request, but its weight-loading log listed only dense modules.
 
 Run this Python snippet from the root of your AutoModel checkout so it can read `data/spider/validation.jsonl`. It sends the first validation question and its schema to both model names. Only the `model` field changes.
 
@@ -199,8 +237,10 @@ for model in sys.argv[1:]:
           "at token limit", sum(row["finish_reason"] == "length" for row in results))
 ```
 
+Run the scorer with the model names you loaded. Omit `spider-routed` if you trained only the default adapter.
+
 ```bash
-python score_spider.py base spider
+python score_spider.py base spider spider-routed
 ```
 
 The base and both adapters received the same schema and question, the Lightning chat template with thinking disabled, temperature 0, seed 23, and a 256-token output limit. The scorer kept up to 16 requests in flight. Each row covers all 1,034 validation questions.
@@ -224,42 +264,3 @@ The singers example shows a format-only difference. Both answers match the refer
 | How many singers are there? | <code>&#96;&#96;&#96;sql<br />SELECT COUNT(&#42;) FROM singer;<br />&#96;&#96;&#96;</code> | <code>SELECT count(&#42;) FROM singer</code> | <code>SELECT count(&#42;) FROM singer</code> |
 | What are the citizenships that are shared by singers with a birth year before 1945 and after 1955? | <code>&#96;&#96;&#96;sql<br />SELECT Citizenship<br />FROM singer<br />WHERE Birth&#95;Year &lt; 1945 OR Birth&#95;Year &gt; 1955<br />GROUP BY Citizenship<br />HAVING COUNT(&#42;) &gt; 1;<br />&#96;&#96;&#96;</code> | <code>SELECT citizenship FROM singer WHERE birth&#95;year &lt; 1945 INTERSECT SELECT citizenship FROM singer WHERE birth&#95;year &gt; 1955</code> | <code>SELECT Citizenship FROM singer WHERE Birth&#95;Year &lt; 1945 INTERSECT SELECT Citizenship FROM singer WHERE Birth&#95;Year &gt; 1955</code> |
 | In which years cars were produced weighing no less than 3000 and no more than 4000 ? | <code>&#96;&#96;&#96;sql<br />SELECT DISTINCT Year<br />FROM cars&#95;data<br />WHERE Weight BETWEEN 3000 AND 4000;<br />&#96;&#96;&#96;</code> | <code>SELECT YEAR FROM cars&#95;data WHERE Weight &gt;= 3000 AND Weight &lt;= 4000</code> | <code>select distinct year from cars&#95;data where weight between 3000 and 4000;</code> |
-
-## 6. Also train the routed experts
-
-Use the same GPU and data for this second training run. If vLLM is already running, stop the server first. Copy the recipe and enable the three commented blocks in the copy.
-
-1. Replace `peft.target_modules` with the line that also lists `experts`.
-2. Enable `checkpoint.v4_compatible: true` to export a separate up/down LoRA pair for every routed expert.
-3. Enable `optimizer.param_group_overrides` to give routed factors 0.1 times the dense learning rate, or 0.00002.
-
-```bash
-cp examples/llm_finetune/nemotron/nemotron_nano_v3_5_lightning_spider_lora_nvfp4.yaml \
-   examples/llm_finetune/nemotron/nemotron_nano_v3_5_lightning_spider_lora_routed_nvfp4.yaml
-# Edit the copy as described above, then train it in the AutoModel environment.
-automodel examples/llm_finetune/nemotron/nemotron_nano_v3_5_lightning_spider_lora_routed_nvfp4.yaml \
-  --nproc-per-node 1 --checkpoint.checkpoint_dir checkpoints/lightning-spider-routed
-```
-
-Start vLLM with the command in section 4 if needed. Load the routed adapter and repeat the same evaluation.
-
-```bash
-ADAPTER=$(realpath checkpoints/lightning-spider-routed/LATEST/model)
-curl --fail-with-body http://127.0.0.1:8000/v1/load_lora_adapter \
-  -H 'Content-Type: application/json' \
-  -d "{\"lora_name\":\"spider-routed\",\"lora_path\":\"$ADAPTER\"}"
-python score_spider.py spider-routed
-```
-
-| Training scope | Adapter weights | Peak allocated GPU memory | First to last update | Exact, complete answer |
-| --- | ---: | ---: | ---: | ---: |
-| Default | 22.74 MB | 32.26 GiB | 7 min 40 s | 494 / 1,034 |
-| Default + routed experts | 880.67 MB | 41.09 GiB | 7 min 49 s | 490 / 1,034 |
-
-The first-to-last update interval includes three full validation passes, and each run took about 10 minutes end to end.
-
-The four-question difference in this comparison falls within the observed run-to-run variation. These runs do not establish a consistent advantage for either training scope.
-
-The per-expert export contains 11,776 routed LoRA tensors. The vLLM startup log reported the Marlin NVFP4 MoE backend. The server loaded weights for all 23 routed MoE layers when started with the command in section 4.
-
-**Serving limit.** Leave `--lora-target-modules` unset for the routed adapter. In a separate load test with the filter `--lora-target-modules qkv_proj o_proj in_proj up_proj down_proj`, vLLM 0.27.1 accepted the same per-expert adapter and answered a request, but its weight-loading log listed only dense modules.
