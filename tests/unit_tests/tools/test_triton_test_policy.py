@@ -16,6 +16,7 @@
 
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -50,6 +51,32 @@ def check_selection(benchmark: bool) -> None:
         assert kernel.cache == {}
 
 
+def check_unlaunchable_candidates() -> None:
+    import triton
+    from triton.runtime.autotuner import Autotuner
+    from triton.runtime.errors import OutOfResources
+
+    def launch(size: int, **config: int) -> int:
+        if config["TILE"] < 4:
+            # A kernel needing more shared memory than the GPU has fails when it loads.
+            raise OutOfResources(279552, 232448, "shared memory")
+        return config["TILE"]
+
+    def bench(kernel_call: Callable[[], None], quantiles: tuple[float, ...]) -> list[float]:
+        kernel_call()
+        return [1.0] * 3
+
+    def autotuner(tiles: tuple[int, ...]) -> Autotuner:
+        configs = [triton.Config({"TILE": tile}) for tile in tiles]
+        fn = SimpleNamespace(fn=lambda: None, run=launch)
+        return Autotuner(fn, ["size"], configs, ["size"], reset_to_zero=None, restore_value=None, do_bench=bench)
+
+    # Native benchmarking scores both small tiles as unusable; selection without it must skip them too.
+    assert autotuner((1, 2, 4)).run(8) == 4
+    with pytest.raises(OutOfResources):
+        autotuner((1, 2)).run(8)
+
+
 def check_parent_and_worker(benchmark: bool) -> None:
     pytest.importorskip("triton")
     check_selection(benchmark)
@@ -63,6 +90,11 @@ def test_marked_test_benchmarks_candidates() -> None:
 
 def test_unmarked_test_uses_invocation_default(pytestconfig: pytest.Config) -> None:
     check_parent_and_worker(pytestconfig.getoption("--triton-autotune"))
+
+
+def test_selection_skips_candidates_the_device_cannot_launch() -> None:
+    pytest.importorskip("triton")
+    check_unlaunchable_candidates()
 
 
 if __name__ == "__main__":
