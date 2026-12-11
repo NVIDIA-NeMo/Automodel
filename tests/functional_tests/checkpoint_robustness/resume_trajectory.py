@@ -753,8 +753,9 @@ def _gradient_sketches(model_parts: object) -> dict[str, list[float]]:
     A digest only says whether two gradients are bitwise equal. Each sketch holds the squared norm followed
     by ``_GRADIENT_SKETCH_PROJECTIONS`` inner products with fixed random +-1 vectors, all in float64. The
     projections are linear, so the mean squared difference of two runs' projections estimates the squared
-    norm of their gradient difference without either run storing the gradient. A missing gradient is
-    sketched as zeros.
+    norm of their gradient difference without either run storing the gradient. A parameter without a
+    gradient gets no sketch: an optimizer skips it but still updates a parameter whose gradient is zero,
+    so two runs that disagree on which parameters received a gradient must not compare as equal.
 
     Returns:
         Mapping from the gradient's digest key to ``[squared_norm, projection_1, ..., projection_k]``.
@@ -767,7 +768,6 @@ def _gradient_sketches(model_parts: object) -> dict[str, list[float]]:
             key = f"model_part_{part_index}.gradient.{name}"
             gradient = parameter.grad
             if gradient is None:
-                sketches[key] = [0.0] * (1 + _GRADIENT_SKETCH_PROJECTIONS)
                 continue
             if isinstance(gradient, DTensor):
                 gradient = gradient.to_local()
@@ -791,7 +791,10 @@ def _gradient_sketches(model_parts: object) -> dict[str, list[float]]:
 
 
 def _gradient_relative_difference(reference: dict[str, list[float]], resumed: dict[str, list[float]]) -> float:
-    """Estimate ``||resumed - reference|| / max(||reference||, ||resumed||)`` over all rank-local gradients."""
+    """Estimate ``||resumed - reference|| / max(||reference||, ||resumed||)`` over all rank-local gradients.
+
+    The estimate is infinite when the two runs did not sketch the same parameters.
+    """
     if set(reference) != set(resumed):
         return math.inf
     difference_sq = 0.0
@@ -1019,8 +1022,6 @@ def _trajectory_mismatch(
                     f"gradients differ at step {step} on identical weights and batches although deterministic "
                     f"kernels were requested: relative_diff={first_update.gradient_relative_difference:.6e}"
                 )
-        elif not later_losses_are_gated:
-            continue
         reference_loss = float(expected["loss"])
         resumed_loss = float(actual["loss"])
         difference = abs(reference_loss - resumed_loss)
@@ -1030,7 +1031,9 @@ def _trajectory_mismatch(
             reference_loss=reference_loss,
             resumed_loss=resumed_loss,
         )
-        if not math.isfinite(difference) or difference > allowed_difference:
+        loss_is_gated = step == first_step or later_losses_are_gated
+        # A loss that is no longer finite fails with or without its envelope.
+        if not math.isfinite(difference) or (loss_is_gated and difference > allowed_difference):
             scale = max(abs(reference_loss), abs(resumed_loss))
             relative_difference = 0.0 if scale == 0 and difference == 0 else difference / scale
             return (

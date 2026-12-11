@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import json
+import math
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -39,6 +40,7 @@ from tests.functional_tests.checkpoint_robustness.resume_trajectory import (
     _report_training_reproducibility,
     _resolve_resume_loss_tolerance,
     _restored_state_mismatch,
+    _resume_comparison_report,
     _resume_plan_from_config,
     _ResumePlan,
     _state_digest,
@@ -69,7 +71,15 @@ _GRADIENT = torch.linspace(-1.0, 1.0, 4096)
 
 
 def _model_with_gradients(*gradients: torch.Tensor | None) -> torch.nn.ParameterList:
-    """Return parameters whose ``.grad`` holds ``gradients``; ``None`` leaves a parameter without one."""
+    """Return one parameter per entry of ``gradients``, with that gradient installed.
+
+    Args:
+        gradients: Tensors of shape [elements], where elements is ``_GRADIENT.numel()``. ``None`` leaves the
+            parameter without a gradient.
+
+    Returns:
+        ParameterList of tensors of shape [elements]. Each ``.grad`` aliases its input tensor.
+    """
     model = torch.nn.ParameterList(torch.nn.Parameter(torch.zeros(_GRADIENT.shape)) for _ in gradients)
     for parameter, gradient in zip(model, gradients):
         parameter.grad = gradient
@@ -83,6 +93,18 @@ def _trajectory(
     first_batch: str = "batch-5",
     first_gradient: torch.Tensor | None = _GRADIENT,
 ) -> dict:
+    """Build a two-step trajectory whose first step carries the update diagnostics of one parameter.
+
+    Args:
+        first_loss: Loss of the first resumed step.
+        second_loss: Loss of the step after the first update.
+        first_batch: Batch digest of the first resumed step.
+        first_gradient: Tensor of shape [elements], where elements is ``_GRADIENT.numel()``, holding the
+            parameter's gradient at the first resumed step. ``None`` records a parameter without one.
+
+    Returns:
+        Trajectory in the layout ``_TrajectoryRecorder`` persists.
+    """
     model = _model_with_gradients(first_gradient)
     return {
         "boundary_step": 5,
@@ -541,6 +563,12 @@ def test_later_loss_drift_after_kernel_noise_in_the_first_gradients_is_not_a_res
     ids=["bitwise_equal", "halved", "ten_percent_off", "zeroed", "missing"],
 )
 def test_later_losses_stay_gated_unless_the_first_gradients_differ_only_by_kernel_noise(first_gradient):
+    """Keep the later-step envelope for every first gradient that kernel noise does not explain.
+
+    Args:
+        first_gradient: Tensor of shape [elements], where elements is ``_GRADIENT.numel()``, recorded by the
+            resumed run, or ``None`` when its parameter received no gradient.
+    """
     reference = _trajectory(first_loss=_NIGHTLY_FIRST_LOSS, second_loss=_NIGHTLY_UNINTERRUPTED_LATER_LOSS)
     resumed = _trajectory(
         first_loss=_NIGHTLY_FIRST_LOSS,
@@ -608,14 +636,54 @@ def test_gradient_sketches_measure_the_difference_between_two_runs(monkeypatch, 
     assert estimate == pytest.approx(float(exact), rel=0.3)
 
 
-def test_gradient_sketches_treat_a_missing_gradient_as_zero():
+def test_gradient_sketches_tell_a_missing_gradient_from_a_zero_gradient():
     missing = _gradient_sketches(_model_with_gradients(None, _GRADIENT))
     zeroed = _gradient_sketches(_model_with_gradients(torch.zeros_like(_GRADIENT), _GRADIENT))
     present = _gradient_sketches(_model_with_gradients(_GRADIENT, _GRADIENT))
 
-    assert _gradient_relative_difference(missing, zeroed) == 0.0
-    assert _gradient_relative_difference(missing, present) == pytest.approx(2**-0.5, rel=0.3)
-    assert _gradient_relative_difference(present, present) == 0.0
+    assert _gradient_relative_difference(missing, zeroed) == math.inf
+    assert _gradient_relative_difference(missing, present) == math.inf
+    assert _gradient_relative_difference(missing, missing) == 0.0
+    assert _gradient_relative_difference(zeroed, present) == pytest.approx(2**-0.5, rel=0.3)
+
+
+@pytest.mark.parametrize("missing_in", ["reference", "resumed"])
+def test_later_losses_stay_gated_when_one_run_has_no_gradient_where_the_other_has_zeros(missing_in):
+    # AdamW skips a parameter without a gradient, but decays the weights and moments of one whose gradient is zero.
+    gradients = {"reference": torch.zeros_like(_GRADIENT), "resumed": torch.zeros_like(_GRADIENT), missing_in: None}
+    reference = _trajectory(
+        first_loss=_NIGHTLY_FIRST_LOSS,
+        second_loss=_NIGHTLY_UNINTERRUPTED_LATER_LOSS,
+        first_gradient=gradients["reference"],
+    )
+    resumed = _trajectory(
+        first_loss=_NIGHTLY_FIRST_LOSS,
+        second_loss=_NIGHTLY_RESUMED_LATER_LOSS,
+        first_gradient=gradients["resumed"],
+    )
+    tolerance = _resolve_resume_loss_tolerance("standard")
+
+    assert "shared-trajectory loss mismatch at step 6" in _trajectory_mismatch(reference, resumed, tolerance=tolerance)
+    mismatch = _trajectory_mismatch(reference, resumed, tolerance=tolerance, require_bitwise_gradients=True)
+    assert "gradients differ at step 5" in mismatch
+
+
+@pytest.mark.parametrize("non_finite_in", ["reference", "resumed", "both"])
+@pytest.mark.parametrize("loss", [float("nan"), float("inf"), float("-inf")])
+def test_a_non_finite_later_loss_fails_after_kernel_noise_in_the_first_gradients(loss, non_finite_in):
+    reference = _trajectory(
+        first_loss=_NIGHTLY_FIRST_LOSS,
+        second_loss=_NIGHTLY_UNINTERRUPTED_LATER_LOSS if non_finite_in == "resumed" else loss,
+    )
+    resumed = _trajectory(
+        first_loss=_NIGHTLY_FIRST_LOSS,
+        second_loss=_NIGHTLY_RESUMED_LATER_LOSS if non_finite_in == "reference" else loss,
+        first_gradient=_GRADIENT + _kernel_noise(1e-4),
+    )
+    tolerance = _resolve_resume_loss_tolerance("standard")
+
+    assert "shared-trajectory loss mismatch at step 6" in _trajectory_mismatch(reference, resumed, tolerance=tolerance)
+    assert _resume_comparison_report(reference, resumed, tolerance)["status"] == "failed"
 
 
 def test_training_reproducibility_requires_matching_configuration_fingerprint():

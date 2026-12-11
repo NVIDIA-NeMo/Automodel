@@ -203,8 +203,9 @@ amplification of it rather than the checkpoint. The first-update check compares 
 - Bitwise equal: the updated parameters and optimizer tensors must be bitwise equal too, and later losses stay under
   the envelope.
 - Different by at most 5% of the rank's gradient norm: the difference is attributed to kernel accumulation order, and
-  later losses are reported without gating.
-- Different by more than that: later losses stay under the envelope.
+  later losses are reported without gating. A later loss that is not finite still fails.
+- Different by more than that, or the two runs disagree on which parameters received a gradient: later losses stay
+  under the envelope.
 
 Each rank estimates the relative difference from the squared norm and eight fixed random projections of every
 gradient tensor, which both processes record in float64. The `first_update` log line prints the measured value and the
