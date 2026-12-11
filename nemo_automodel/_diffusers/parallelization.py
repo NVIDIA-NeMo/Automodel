@@ -185,7 +185,13 @@ class LTX2ModelParallelizer(HunyuanModelParallelizer):
     """Apply Hunyuan-style whole-block checkpointing to LTX-2."""
 
 
-def _validate_qwen_transformer_blocks(model: nn.Module) -> nn.ModuleList:
+_QWEN_DUAL_STREAM_BLOCK_MODULES = ("attn", "img_mlp", "txt_mlp")
+_QWEN_SINGLE_STREAM_BLOCK_MODULES = ("attn", "img_mlp")
+
+
+def _validate_qwen_transformer_blocks(
+    model: nn.Module, block_modules: tuple[str, ...] = _QWEN_DUAL_STREAM_BLOCK_MODULES
+) -> nn.ModuleList:
     blocks = getattr(model, "transformer_blocks", None)
     if not isinstance(blocks, nn.ModuleList) or not blocks:
         raise TypeError("Qwen image FSDP2 requires a non-empty transformer_blocks nn.ModuleList")
@@ -193,13 +199,9 @@ def _validate_qwen_transformer_blocks(model: nn.Module) -> nn.ModuleList:
         block = (
             wrapped_block._checkpoint_wrapped_module if isinstance(wrapped_block, CheckpointWrapper) else wrapped_block
         )
-        missing = [
-            name for name in ("attn", "img_mlp", "txt_mlp") if not isinstance(getattr(block, name, None), nn.Module)
-        ]
+        missing = [name for name in block_modules if not isinstance(getattr(block, name, None), nn.Module)]
         if missing:
-            raise TypeError(
-                f"Qwen transformer_blocks[{index}] is missing required dual-stream modules: {', '.join(missing)}"
-            )
+            raise TypeError(f"Qwen transformer_blocks[{index}] is missing required modules: {', '.join(missing)}")
     return blocks
 
 
@@ -216,8 +218,10 @@ def _te_checkpoint_fn(model: nn.Module) -> Callable | None:
     return te.pytorch.distributed.checkpoint
 
 
-def _apply_qwen_block_activation_checkpointing(model: nn.Module) -> None:
-    blocks = _validate_qwen_transformer_blocks(model)
+def _apply_qwen_block_activation_checkpointing(
+    model: nn.Module, block_modules: tuple[str, ...] = _QWEN_DUAL_STREAM_BLOCK_MODULES
+) -> None:
+    blocks = _validate_qwen_transformer_blocks(model, block_modules)
     te_checkpoint = _te_checkpoint_fn(model)
     wrapped_count = 0
     for index, block in enumerate(blocks):
@@ -232,17 +236,31 @@ def _apply_qwen_block_activation_checkpointing(model: nn.Module) -> None:
 
 
 class QwenImageEditModelParallelizer(ModelParallelizer):
-    """Shard Qwen image transformer blocks as complete FSDP2 units."""
+    """Shard Qwen image transformer blocks as complete FSDP2 units.
+
+    Args:
+        block_modules: Submodules every transformer block must hold.
+        te_linears_only: Checkpoint whole blocks only when the model holds Transformer Engine linears (torch's
+            checkpoint fails under FP8, TE's works); without them the default sub-module policy applies.
+    """
+
+    def __init__(
+        self, block_modules: tuple[str, ...] = _QWEN_DUAL_STREAM_BLOCK_MODULES, te_linears_only: bool = False
+    ) -> None:
+        super().__init__()
+        self._block_modules = block_modules
+        self._te_linears_only = te_linears_only
 
     def _apply(self, model: nn.Module, *args, **kwargs) -> nn.Module:
-        _validate_qwen_transformer_blocks(model)
+        _validate_qwen_transformer_blocks(model, self._block_modules)
         activation_checkpointing = kwargs.get("activation_checkpointing", False)
         selective = (
             isinstance(activation_checkpointing, str)
             and activation_checkpointing.lower().replace("-", "_") == "selective"
         )
-        if activation_checkpointing and not selective:
-            _apply_qwen_block_activation_checkpointing(model)
+        whole_block = not self._te_linears_only or _te_checkpoint_fn(model) is not None
+        if activation_checkpointing and not selective and whole_block:
+            _apply_qwen_block_activation_checkpointing(model, self._block_modules)
             kwargs["activation_checkpointing"] = False
         return super()._apply(model, *args, **kwargs)
 
@@ -250,6 +268,9 @@ class QwenImageEditModelParallelizer(ModelParallelizer):
 _PARALLELIZERS: dict[str, ModelParallelizer] = {
     "HunyuanVideo15Transformer3DModel": HunyuanModelParallelizer(),
     "LTX2VideoTransformer3DModel": LTX2ModelParallelizer(),
+    "QwenImage21Transformer2DModel": QwenImageEditModelParallelizer(
+        _QWEN_SINGLE_STREAM_BLOCK_MODULES, te_linears_only=True
+    ),
     "QwenImageTransformer2DModel": QwenImageEditModelParallelizer(),
     "WanTransformer3DModel": WanModelParallelizer(),
 }
