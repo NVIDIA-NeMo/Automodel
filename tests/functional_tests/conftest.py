@@ -160,6 +160,7 @@ _BOOLEAN_OVERRIDES = [
     "hf_device_map_auto",
     "hf_source_post_load_dequantize",
     "capture_router_diagnostics",
+    "deterministic_algorithms",
     "skip_resume",
     "skip_source_load_parity",
     "skip_source_load_logit_parity",

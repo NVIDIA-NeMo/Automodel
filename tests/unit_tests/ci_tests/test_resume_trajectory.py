@@ -24,12 +24,16 @@ from torchdata.stateful_dataloader.sampler import StatefulDistributedSampler
 
 from nemo_automodel.components.training.rng import StatefulRNG
 from nemo_automodel.components.training.step_scheduler import StepScheduler
+from tests.functional_tests.checkpoint_robustness import resume_trajectory
 from tests.functional_tests.checkpoint_robustness.resume_trajectory import (
     _checkpoint_state_snapshot,
     _compare_training_reproducibility,
     _configure_resumed_run,
     _configure_uninterrupted_run,
     _disable_checkpoint_saves_after_restore,
+    _gradient_relative_difference,
+    _gradient_sketches,
+    _gradient_state_digests,
     _optimizer_step_summary,
     _report_resume_comparison,
     _report_training_reproducibility,
@@ -61,7 +65,25 @@ def _config(max_steps: int = 5) -> SimpleNamespace:
     )
 
 
-def _trajectory(*, first_loss: float, second_loss: float, first_batch: str = "batch-5") -> dict:
+_GRADIENT = torch.linspace(-1.0, 1.0, 4096)
+
+
+def _model_with_gradients(*gradients: torch.Tensor | None) -> torch.nn.ParameterList:
+    """Return parameters whose ``.grad`` holds ``gradients``; ``None`` leaves a parameter without one."""
+    model = torch.nn.ParameterList(torch.nn.Parameter(torch.zeros(_GRADIENT.shape)) for _ in gradients)
+    for parameter, gradient in zip(model, gradients):
+        parameter.grad = gradient
+    return model
+
+
+def _trajectory(
+    *,
+    first_loss: float,
+    second_loss: float,
+    first_batch: str = "batch-5",
+    first_gradient: torch.Tensor | None = _GRADIENT,
+) -> dict:
+    model = _model_with_gradients(first_gradient)
     return {
         "boundary_step": 5,
         "continuation_steps": 2,
@@ -74,6 +96,10 @@ def _trajectory(*, first_loss: float, second_loss: float, first_batch: str = "ba
                 "diagnostics": {
                     "pre_update_model_digests": {"model_part_0.parameter.weight": "model"},
                     "pre_update_optimizer_digests": {"optimizer_0.model_part_0.parameter.weight.step": "optimizer"},
+                    "gradient_digests": _gradient_state_digests(model),
+                    "gradient_sketches": _gradient_sketches(model),
+                    "post_step_model_digests": {"model_part_0.parameter.weight": "updated model"},
+                    "post_step_optimizer_digests": {"optimizer_0.model_part_0.parameter.weight.step": "updated"},
                 },
             },
             "6": {"batch_digest": "batch-6", "loss": second_loss, "lr": 5e-5},
@@ -378,6 +404,8 @@ def test_shared_trajectory_harness_runs_checkpoint_and_resume_locally(tmp_path):
         exact_tolerance,
     )
     assert comparison["status"] == "passed"
+    assert comparison["first_update"]["gradients_match"]
+    assert comparison["first_update"]["gradient_relative_difference"] == 0.0
     assert comparison["steps"][0]["absolute_difference"] == 0.0
     assert all(diagnostic["matches"] for diagnostic in comparison["first_step_diagnostics"].values())
     assert (plan.artifact_dir / "resumed_trajectory_rank_0.json").exists()
@@ -479,6 +507,115 @@ def test_scale_aware_profiles_classify_observed_49b_loss_drift():
         )
         is None
     )
+
+
+# Losses of a nightly run in which every restored-state gate and the first resumed loss matched bitwise, while
+# the first resumed gradients differed in their last bits and the next loss left the standard envelope.
+_NIGHTLY_FIRST_LOSS = 0.068359375
+_NIGHTLY_UNINTERRUPTED_LATER_LOSS = 0.196289062
+_NIGHTLY_RESUMED_LATER_LOSS = 0.210937500
+
+
+def _kernel_noise(scale: float) -> torch.Tensor:
+    return scale * torch.randn(_GRADIENT.shape, generator=torch.Generator().manual_seed(7))
+
+
+def test_later_loss_drift_after_kernel_noise_in_the_first_gradients_is_not_a_resume_failure():
+    reference = _trajectory(first_loss=_NIGHTLY_FIRST_LOSS, second_loss=_NIGHTLY_UNINTERRUPTED_LATER_LOSS)
+    resumed = _trajectory(
+        first_loss=_NIGHTLY_FIRST_LOSS,
+        second_loss=_NIGHTLY_RESUMED_LATER_LOSS,
+        first_gradient=_GRADIENT + _kernel_noise(1e-4),
+    )
+    tolerance = _resolve_resume_loss_tolerance("standard")
+
+    assert _trajectory_mismatch(reference, resumed, tolerance=tolerance) is None
+
+    resumed["steps"]["5"]["loss"] = _NIGHTLY_FIRST_LOSS + 1e-3
+    assert "loss mismatch at step 5" in _trajectory_mismatch(reference, resumed, tolerance=tolerance)
+
+
+@pytest.mark.parametrize(
+    "first_gradient",
+    [_GRADIENT, 0.5 * _GRADIENT, _GRADIENT + _kernel_noise(0.1), torch.zeros_like(_GRADIENT), None],
+    ids=["bitwise_equal", "halved", "ten_percent_off", "zeroed", "missing"],
+)
+def test_later_losses_stay_gated_unless_the_first_gradients_differ_only_by_kernel_noise(first_gradient):
+    reference = _trajectory(first_loss=_NIGHTLY_FIRST_LOSS, second_loss=_NIGHTLY_UNINTERRUPTED_LATER_LOSS)
+    resumed = _trajectory(
+        first_loss=_NIGHTLY_FIRST_LOSS,
+        second_loss=_NIGHTLY_RESUMED_LATER_LOSS,
+        first_gradient=first_gradient,
+    )
+
+    mismatch = _trajectory_mismatch(reference, resumed, tolerance=_resolve_resume_loss_tolerance("standard"))
+
+    assert "shared-trajectory loss mismatch at step 6" in mismatch
+
+
+@pytest.mark.parametrize(
+    ("digests", "label"),
+    [
+        ("post_step_model_digests", "post-update model parameters"),
+        ("post_step_optimizer_digests", "post-update optimizer tensor state"),
+    ],
+)
+def test_bitwise_equal_gradients_require_a_bitwise_equal_update(digests, label):
+    reference = _trajectory(first_loss=1.0, second_loss=0.9)
+    resumed = _trajectory(first_loss=1.0, second_loss=0.9)
+    changed_key = next(iter(resumed["steps"]["5"]["diagnostics"][digests]))
+    resumed["steps"]["5"]["diagnostics"][digests][changed_key] = "changed"
+
+    mismatch = _trajectory_mismatch(reference, resumed, tolerance=_resolve_resume_loss_tolerance("standard"))
+
+    assert "step 5 update differs although its gradients matched bitwise" in mismatch
+    assert label in mismatch
+    assert changed_key in mismatch
+
+    # After a gradient difference the two updates are expected to differ.
+    resumed = _trajectory(first_loss=1.0, second_loss=0.9, first_gradient=_GRADIENT + _kernel_noise(1e-4))
+    resumed["steps"]["5"]["diagnostics"][digests][changed_key] = "changed"
+    assert _trajectory_mismatch(reference, resumed, tolerance=_resolve_resume_loss_tolerance("standard")) is None
+
+
+def test_deterministic_kernels_reject_any_gradient_difference():
+    reference = _trajectory(first_loss=1.0, second_loss=0.9)
+    resumed = _trajectory(first_loss=1.0, second_loss=0.9, first_gradient=_GRADIENT + _kernel_noise(1e-4))
+    tolerance = _resolve_resume_loss_tolerance("standard")
+
+    assert _trajectory_mismatch(reference, resumed, tolerance=tolerance) is None
+    mismatch = _trajectory_mismatch(reference, resumed, tolerance=tolerance, require_bitwise_gradients=True)
+    assert "gradients differ at step 5" in mismatch
+    assert "deterministic kernels were requested" in mismatch
+
+
+@pytest.mark.parametrize("relative_difference", [1e-7, 1e-4, 1e-2, 0.5])
+def test_gradient_sketches_measure_the_difference_between_two_runs(monkeypatch, relative_difference):
+    # Sixteen tensors of 4096 elements, each sketched over five chunks.
+    monkeypatch.setattr(resume_trajectory, "_GRADIENT_SKETCH_CHUNK", 1000)
+    generator = torch.Generator().manual_seed(0)
+    reference = [torch.randn(_GRADIENT.shape, generator=generator) for _ in range(16)]
+    difference = [relative_difference * torch.randn(_GRADIENT.shape, generator=generator) for _ in range(16)]
+    resumed = [gradient + delta for gradient, delta in zip(reference, difference)]
+    norms = [torch.cat(tensors).double().norm() for tensors in (difference, reference, resumed)]
+    exact = norms[0] / max(norms[1], norms[2])
+
+    estimate = _gradient_relative_difference(
+        _gradient_sketches(_model_with_gradients(*reference)),
+        _gradient_sketches(_model_with_gradients(*resumed)),
+    )
+
+    assert estimate == pytest.approx(float(exact), rel=0.3)
+
+
+def test_gradient_sketches_treat_a_missing_gradient_as_zero():
+    missing = _gradient_sketches(_model_with_gradients(None, _GRADIENT))
+    zeroed = _gradient_sketches(_model_with_gradients(torch.zeros_like(_GRADIENT), _GRADIENT))
+    present = _gradient_sketches(_model_with_gradients(_GRADIENT, _GRADIENT))
+
+    assert _gradient_relative_difference(missing, zeroed) == 0.0
+    assert _gradient_relative_difference(missing, present) == pytest.approx(2**-0.5, rel=0.3)
+    assert _gradient_relative_difference(present, present) == 0.0
 
 
 def test_training_reproducibility_requires_matching_configuration_fingerprint():
