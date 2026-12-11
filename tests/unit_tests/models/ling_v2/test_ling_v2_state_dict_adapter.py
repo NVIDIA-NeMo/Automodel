@@ -227,6 +227,62 @@ class TestRoundTrip:
         torch.testing.assert_close(roundtripped["model.word_embeddings.weight"], hf_sd["model.word_embeddings.weight"])
 
 
+class TestPeftTargetModules:
+    def test_maps_o_proj_to_attention_dense(self, adapter):
+        assert (
+            adapter.map_peft_target_module_to_hf("model.layers.3.self_attn.o_proj") == "model.layers.3.attention.dense"
+        )
+        for v4_compatible in (False, True):
+            assert adapter.map_peft_target_modules_to_hf(
+                "model.layers.3.self_attn.o_proj", v4_compatible=v4_compatible
+            ) == ["model.layers.3.attention.dense"]
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "model.layers.0.self_attn.q_proj",
+            "model.layers.0.self_attn.k_proj",
+            "model.layers.0.self_attn.v_proj",
+            "model.layers.0.mlp.gate_proj",
+            "model.layers.1.mlp.shared_experts.down_proj",
+            "model.layers.1.mlp.experts.2.up_proj",
+            "lm_head",
+        ],
+    )
+    def test_leaves_names_without_a_checkpoint_rename(self, adapter, name):
+        assert adapter.map_peft_target_module_to_hf(name) == name
+
+    def test_adapter_config_names_the_saved_lora_modules(self, config, moe_config):
+        """adapter_config.json target_modules must name the modules the saved LoRA tensors live on."""
+        from nemo_automodel.components._peft.lora import PeftConfig, apply_lora_to_linear_modules
+        from nemo_automodel.components.checkpoint.addons import _extract_target_modules
+        from nemo_automodel.components.checkpoint.stateful_wrappers import ModelState
+        from nemo_automodel.components.models.ling_v2.model import BailingMoeV2ForCausalLM
+
+        backend = BackendConfig(
+            attn="sdpa",
+            linear="torch",
+            rms_norm="torch",
+            experts="torch",
+            dispatcher="torch",
+            enable_hf_state_dict_adapter=True,
+            rope_fusion=False,
+        )
+        moe_config.dtype = torch.float32
+        model = BailingMoeV2ForCausalLM(config, moe_config=moe_config, backend=backend)
+        apply_lora_to_linear_modules(model, PeftConfig(target_modules="*_proj", dim=4, alpha=8))
+
+        hf_sd = model.state_dict_adapter.to_hf(ModelState(model, is_peft=True).state_dict())
+        saved_modules = {
+            key.removeprefix("base_model.model.").rsplit(".lora_", 1)[0] for key in hf_sd if ".lora_" in key
+        }
+        target_modules = set(_extract_target_modules(model))
+
+        assert "model.layers.0.attention.dense" in saved_modules
+        assert saved_modules <= target_modules, sorted(saved_modules - target_modules)
+        assert not any(".self_attn.o_proj" in name for name in target_modules)
+
+
 class TestLowMemoryDcpLoad:
     def test_hf_reader_loads_qkv_and_experts_into_native_storage(self, adapter, config, moe_config, tmp_path):
         q_size = config.num_attention_heads * config.head_dim
