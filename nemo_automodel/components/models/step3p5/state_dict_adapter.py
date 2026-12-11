@@ -114,6 +114,35 @@ def _create_dtensor_from_local_or_reference(
         return local_tensor
 
 
+def _fuse_gate_up(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+    """Join expert gate and up projections into the native fused layout.
+
+    A checkpoint load fills ``gate`` and ``up`` through views of one native fused tensor (see
+    ``Step3p5StateDictAdapter._convert_native_to_hf``). That tensor is then their fused form, so it is returned as a
+    view instead of copying the loaded expert weights.
+
+    Args:
+        gate: Tensor of shape [experts, hidden, intermediate].
+        up: Tensor of shape [experts, hidden, intermediate], with the dtype and device of ``gate``.
+
+    Returns:
+        Tensor of shape [experts, hidden, 2 * intermediate] holding ``gate`` then ``up`` on its last axis. It aliases
+        the inputs' memory when ``up`` directly follows ``gate`` on the last axis of one buffer, and is newly
+        allocated otherwise.
+    """
+    adjacent_in_one_buffer = (
+        not gate.is_meta
+        and gate.untyped_storage().data_ptr() == up.untyped_storage().data_ptr()
+        and gate.dtype == up.dtype
+        and gate.shape == up.shape
+        and gate.stride() == up.stride()
+        and up.storage_offset() == gate.storage_offset() + gate.shape[-1] * gate.stride(-1)
+    )
+    if adjacent_in_one_buffer:
+        return gate.as_strided((*gate.shape[:-1], 2 * gate.shape[-1]), gate.stride(), gate.storage_offset())
+    return torch.cat([gate, up], dim=-1)
+
+
 class Step3p5StateDictAdapter(StateDictAdapter):
     """Converts between HF Step3p5 checkpoints and Automodel grouped-experts native format.
 
@@ -152,7 +181,18 @@ class Step3p5StateDictAdapter(StateDictAdapter):
         quantization: bool = False,
         **kwargs,
     ) -> dict[str, Any]:
-        """Convert from native model state dict to HuggingFace format."""
+        """Convert from native model state dict to HuggingFace format.
+
+        Args:
+            state_dict: Native state mapping; expert tensors have the layouts documented by ``_convert_native_to_hf``.
+            exclude_key_regex: Optional pattern selecting HF keys to omit.
+            quantization: Whether quantized export is requested; this adapter converts all tensors unquantized.
+            **kwargs: Checkpointer options. ``for_checkpoint_load=True`` requests DCP load destinations, whose expert
+                tensors are views of the native tensors (see ``_convert_native_to_hf``).
+
+        Returns:
+            HF state mapping with grouped expert tensors of shape [experts, out, in].
+        """
         hf_state_dict = {}
 
         for fqn, tensor in state_dict.items():
@@ -175,6 +215,22 @@ class Step3p5StateDictAdapter(StateDictAdapter):
         Handles Step3p5's grouped MoELinear format:
         - [n_exp, inter, dim] gate_proj/up_proj -> [n_exp, dim, 2*inter] gate_and_up_projs
         - [n_exp, dim, inter] down_proj -> [n_exp, inter, dim] down_projs
+
+        Args:
+            hf_state_dict: HF state mapping. Expert gate and up tensors have shape [experts, intermediate, hidden]
+                and down tensors [experts, hidden, intermediate]. DTensors carry their rank's experts, sharded on
+                the experts axis; plain tensors hold all experts and are sliced to this rank's experts when
+                ``device_mesh`` is given.
+            device_mesh: Optional expert mesh used to slice plain tensors and wrap native results as DTensors.
+            **kwargs: Checkpointer options, unused by this conversion.
+
+        Returns:
+            Native state mapping. Expert tensors have shape [experts, hidden, 2 * intermediate] for
+            gate_and_up_projs and [experts, intermediate, hidden] for down_projs, in the adapter's dtype; DTensor
+            inputs give DTensors on the input's mesh with Shard(1) and Shard(2) swapped to follow the transpose.
+            Inputs already in the adapter's dtype convert without copies when gate and up are the two halves of
+            one buffer, as the destinations ``to_hf`` returns for a checkpoint load are: the results then view the
+            whole native tensors those destinations were taken from. Otherwise gate_and_up_projs is newly allocated.
         """
         # Detect prefix
         for key in hf_state_dict.keys():
@@ -251,8 +307,9 @@ class Step3p5StateDictAdapter(StateDictAdapter):
                         gate_t = gate_local.transpose(1, 2)
                         up_t = up_local.transpose(1, 2)
 
-                        # Concatenate: [n_exp, dim, 2*inter]
-                        merged = torch.cat([gate_t, up_t], dim=-1).to(self.dtype)
+                        # Fuse: [n_exp, dim, 2*inter]. Load destinations are halves of the native tensor, so this
+                        # returns that tensor instead of a copy.
+                        merged = _fuse_gate_up(gate_t, up_t).to(self.dtype)
 
                         native_key = f"{prefix}layers.{layer_num}.moe.experts.gate_and_up_projs"
                         # Create DTensor using reference or device_mesh.
@@ -316,6 +373,8 @@ class Step3p5StateDictAdapter(StateDictAdapter):
         self,
         fqn: str,
         tensor: Any,
+        *,
+        for_checkpoint_load: bool = False,
         **kwargs,
     ) -> list[tuple[str, Any]]:
         """Convert a single tensor from native format to HuggingFace format.
@@ -323,6 +382,8 @@ class Step3p5StateDictAdapter(StateDictAdapter):
         Args:
             fqn: Fully qualified name of the tensor in native format
             tensor: The tensor to convert
+            for_checkpoint_load: Whether the results are DCP load destinations; expert results are then views of
+                ``tensor`` (see ``_convert_native_to_hf``).
             **kwargs: Additional arguments for conversion
 
         Returns:
@@ -330,7 +391,7 @@ class Step3p5StateDictAdapter(StateDictAdapter):
         """
         exclude_key_regex = kwargs.get("exclude_key_regex", None)
 
-        result = self._convert_native_to_hf(fqn, tensor)
+        result = self._convert_native_to_hf(fqn, tensor, for_checkpoint_load=for_checkpoint_load)
         if result is None:
             result = [(fqn, tensor)]
 
@@ -343,6 +404,8 @@ class Step3p5StateDictAdapter(StateDictAdapter):
         self,
         fqn: str,
         tensor: torch.Tensor,
+        *,
+        for_checkpoint_load: bool = False,
     ) -> list[tuple[str, torch.Tensor]] | None:
         """Convert native format expert tensors to HF Step3p5 format.
 
@@ -350,6 +413,20 @@ class Step3p5StateDictAdapter(StateDictAdapter):
         Native: down_projs [n_exp, inter, dim] -> HF: down_proj [n_exp, dim, inter]
 
         Preserves DTensor structure when input is a DTensor.
+
+        Args:
+            fqn: Native key of ``tensor``.
+            tensor: Native tensor. Expert tensors have shape [experts, hidden, 2 * intermediate] for
+                gate_and_up_projs and [experts, intermediate, hidden] for down_projs; DTensors shard the experts
+                axis over the expert mesh and may also shard the hidden or intermediate axis.
+            for_checkpoint_load: Whether the results are DCP load destinations. Expert results are then views of
+                ``tensor``, so the load writes the checkpoint into ``tensor`` and ``from_hf`` turns the results
+                back into ``tensor`` without copying. Otherwise they are contiguous copies that do not alias it.
+
+        Returns:
+            HF key/tensor pairs, or None when ``fqn`` keeps its native key. Expert results have shape [experts,
+            intermediate, hidden] for gate_proj and up_proj and [experts, hidden, intermediate] for down_proj;
+            DTensor inputs give DTensors on the input's mesh with Shard(1) and Shard(2) swapped.
         """
         from torch.distributed._tensor import DTensor
 
@@ -378,8 +455,11 @@ class Step3p5StateDictAdapter(StateDictAdapter):
             up_t = local_tensor[:, :, inter_dim:]  # [n_exp, dim, inter]
 
             # Transpose: [n_exp, dim, inter] -> [n_exp, inter, dim]
-            gate_weight = gate_t.transpose(1, 2).contiguous()
-            up_weight = up_t.transpose(1, 2).contiguous()
+            gate_weight = gate_t.transpose(1, 2)
+            up_weight = up_t.transpose(1, 2)
+            if not for_checkpoint_load:
+                gate_weight = gate_weight.contiguous()
+                up_weight = up_weight.contiguous()
 
             # Wrap in DTensor if original was DTensor.
             # Swap Shard(1)↔Shard(2) because we transposed dims 1 and 2.
@@ -411,7 +491,9 @@ class Step3p5StateDictAdapter(StateDictAdapter):
                 local_tensor = tensor
 
             # Transpose: [n_exp, inter, dim] -> [n_exp, dim, inter]
-            down_weight = local_tensor.transpose(1, 2).contiguous()
+            down_weight = local_tensor.transpose(1, 2)
+            if not for_checkpoint_load:
+                down_weight = down_weight.contiguous()
 
             # Wrap in DTensor if original was DTensor.
             # Swap Shard(1)↔Shard(2) because we transposed dims 1 and 2.

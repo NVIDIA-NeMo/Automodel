@@ -54,9 +54,9 @@ from nemo_automodel.components.moe.megatron.token_dispatcher import (
 )
 from nemo_automodel.components.moe.parallelizer import _replay_hybridep_dispatch_on_recompute
 
-# Match the MXFP4 EP fixture so both groups can reuse dispatch/combine kernels.
-HIDDEN = 512
-NUM_EXPERTS = 4
+# Match the ERNIE and MXFP4 fixtures so the suite can reuse HybridEP kernels.
+HIDDEN = 128
+NUM_EXPERTS = 8
 TOPK = 2
 FULL_TOKENS = int(os.environ.get("FULL_TOKENS", "5"))
 SHORT_TOKENS = int(os.environ.get("SHORT_TOKENS", "3"))  # rank 1 in the unequal run
@@ -156,6 +156,7 @@ def _run_variant(
         num_moe_experts=NUM_EXPERTS,
         moe_router_topk=TOPK,
         moe_share_token_dispatcher=False,
+        moe_hybridep_num_sms=20,
         moe_hybridep_compact_routing=compact_routing,
         moe_hybridep_permute_fusion=permute_fusion,
         moe_hybridep_capacity_factor=capacity_factor,
