@@ -36,7 +36,7 @@ import gc
 import os
 import sys
 import tempfile
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 
 import torch
 
@@ -46,6 +46,9 @@ PROMPTS = [
     "Explain quantum computing in simple terms:",
 ]
 MIN_MATCH_PREFIX = 5
+# Engines can split a near-tie between two tokens without any load error. HF's own log-probabilities
+# tell that apart from a broken load, which rates the other engine's token far below its pick.
+NEAR_TIE_LOGPROB_GAP = 0.5
 
 
 def _assert_greedy_token_match(
@@ -54,6 +57,7 @@ def _assert_greedy_token_match(
     prompt: str,
     prompt_index: int,
     eos_token_ids: int | Collection[int] | None,
+    hf_step_logprobs: Sequence[torch.Tensor] = (),
 ) -> int:
     """Verify enough leading greedy tokens match, including exact short outputs.
 
@@ -61,6 +65,11 @@ def _assert_greedy_token_match(
     engines emit the same EOS-terminated sequence.  In that case, require the
     complete short outputs to match so that an early stop by only one engine
     cannot hide a divergence.
+
+    A divergence inside the required prefix still passes when HF's
+    log-probabilities at that step (``hf_step_logprobs[k]`` for generated token
+    ``k``) rate vLLM's token within ``NEAR_TIE_LOGPROB_GAP`` of HF's own pick:
+    the engines then split a near-tie, which a correct load can do.
     """
     match_len = next(
         (j for j, (a, b) in enumerate(zip(hf_tokens, vllm_tokens)) if a != b),
@@ -84,11 +93,23 @@ def _assert_greedy_token_match(
         )
         return match_len
 
+    gap_note = ""
+    if match_len < min(MIN_MATCH_PREFIX, len(hf_step_logprobs)):
+        step_logprobs = hf_step_logprobs[match_len]
+        gap = float(step_logprobs[hf_tokens[match_len]] - step_logprobs[vllm_tokens[match_len]])
+        if gap <= NEAR_TIE_LOGPROB_GAP:
+            print(
+                f"Prompt {prompt_index}: HF and vLLM split a near-tie at token {match_len} (HF log-prob gap {gap:.4f})"
+            )
+            return match_len
+        gap_note = f"  HF log-prob gap between the two picks: {gap:.4f} (near-tie limit {NEAR_TIE_LOGPROB_GAP}).\n"
+
     assert match_len >= MIN_MATCH_PREFIX, (
         f"Token mismatch for prompt {prompt_index}: {prompt!r}\n"
         f"  HF and vLLM agree on only {match_len} leading token(s) (require >= {MIN_MATCH_PREFIX}).\n"
         f"  Divergence within the first tokens indicates a broken checkpoint load; "
         f"later divergence is expected fp nondeterminism between engines.\n"
+        f"{gap_note}"
         f"  HF:   {hf_tokens[:20]}...\n  vLLM: {vllm_tokens[:20]}..."
     )
     return match_len
@@ -287,12 +308,22 @@ def test_vllm_greedy_matches_hf():
         eos_token_ids = tokenizer.eos_token_id
 
     hf_outputs = []
+    hf_step_logprobs = []
     for idx, prompt in enumerate(PROMPTS):
         inputs = _tokenize_for_generation(tokenizer, prompt, device)
         with torch.no_grad():
-            output_ids = hf_model.generate(**inputs, do_sample=False, max_new_tokens=max_new_tokens)
-        generated = output_ids[0, inputs["input_ids"].shape[1] :]
+            output = hf_model.generate(
+                **inputs,
+                do_sample=False,
+                max_new_tokens=max_new_tokens,
+                output_logits=True,
+                return_dict_in_generate=True,
+            )
+        generated = output.sequences[0, inputs["input_ids"].shape[1] :]
         hf_outputs.append(generated.tolist())
+        hf_step_logprobs.append(
+            [torch.log_softmax(logits[0].float(), dim=-1).cpu() for logits in output.logits[:MIN_MATCH_PREFIX]]
+        )
         print(f"[HF] Prompt {idx}: generated {len(generated)} tokens")
 
     merged_dir = None
@@ -358,5 +389,5 @@ def test_vllm_greedy_matches_hf():
     for i, prompt in enumerate(PROMPTS):
         hf_tokens = hf_outputs[i]
         vllm_tokens = vllm_outputs[i]
-        match_len = _assert_greedy_token_match(hf_tokens, vllm_tokens, prompt, i, eos_token_ids)
+        match_len = _assert_greedy_token_match(hf_tokens, vllm_tokens, prompt, i, eos_token_ids, hf_step_logprobs[i])
         print(f"Prompt {i}: PASS ({match_len}/{min(len(hf_tokens), len(vllm_tokens))} leading tokens match)")

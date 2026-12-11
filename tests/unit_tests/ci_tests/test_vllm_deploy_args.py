@@ -156,7 +156,9 @@ def test_merged_adapter_saves_generation_config(tmp_path, monkeypatch, do_sample
     tokenizer = Mock(return_value=BatchEncoding({"input_ids": torch.tensor([[1]])}))
     monkeypatch.setattr(AutoTokenizer, "from_pretrained", Mock(return_value=tokenizer))
     # Stub inference and adapter loading; HF model/config serialization remains real.
-    peft_model.generate.return_value = torch.tensor([[1, 4, 5, 6, 7, 8]])
+    peft_model.generate.return_value = SimpleNamespace(
+        sequences=torch.tensor([[1, 4, 5, 6, 7, 8]]), logits=tuple(torch.zeros(1, 16) for _ in range(5))
+    )
     llm = Mock()
     llm.generate.return_value = [
         SimpleNamespace(outputs=[SimpleNamespace(token_ids=[4, 5, 6, 7, 8])]) for _ in harness.PROMPTS

@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import pytest
+import torch
 
 from tests.functional_tests.checkpoint_robustness.test_checkpoint_vllm_deploy import _assert_greedy_token_match
 
@@ -51,3 +52,27 @@ def test_long_outputs_may_diverge_after_required_prefix():
 def test_long_outputs_must_match_required_prefix():
     with pytest.raises(AssertionError, match="agree on only 4 leading token"):
         _assert_greedy_token_match([1, 2, 3, 4, 5], [1, 2, 3, 4, 6], "prompt", 0, None)
+
+
+def _logprob_rows(step: int, picks: dict[int, float]) -> list[torch.Tensor]:
+    """HF log-probability rows for the first steps, with ``picks`` set at ``step``."""
+    rows = [torch.full((10,), -20.0) for _ in range(5)]
+    for token, logprob in picks.items():
+        rows[step][token] = logprob
+    return rows
+
+
+def test_split_near_tie_inside_required_prefix_passes():
+    hf_tokens = [1, 2, 3, 4, 5, 6]
+    vllm_tokens = [1, 2, 3, 9, 4, 5]
+
+    rows = _logprob_rows(3, {4: -0.70, 9: -0.72})
+
+    assert _assert_greedy_token_match(hf_tokens, vllm_tokens, "prompt", 0, None, rows) == 3
+
+
+def test_divergence_far_below_hf_pick_still_fails():
+    rows = _logprob_rows(3, {4: -0.05, 9: -6.0})
+
+    with pytest.raises(AssertionError, match="HF log-prob gap between the two picks: 5.9500"):
+        _assert_greedy_token_match([1, 2, 3, 4, 5, 6], [1, 2, 3, 9, 5, 6], "prompt", 0, None, rows)
