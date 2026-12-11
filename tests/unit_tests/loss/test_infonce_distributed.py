@@ -1,0 +1,163 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Two-rank gloo checks that the InfoNCE losses gather hard negatives that differ across ranks."""
+
+from datetime import timedelta
+
+import pytest
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+import torch.nn.functional as F
+
+from nemo_automodel.components.loss.infonce import (
+    InfoNCEDistillLoss,
+    InfoNCELoss,
+    infonce_distill_loss,
+    infonce_loss,
+)
+
+pytestmark = pytest.mark.cpu_only
+
+_WORLD_SIZE = 2
+_BATCH = 2
+_STUDENT_HIDDEN = 4
+_TEACHER_HIDDEN = 6
+
+# Per rank: (negatives K, hard_negatives_mask or None), or None for a rank without negatives,
+# which is what the distillation recipe passes when its local batch has none.
+_SCENARIOS = {
+    "ragged_k": [(1, [[1], [1]]), (3, [[1, 1, 0], [0, 0, 0]])],
+    "none_on_one_rank": [(2, None), None],
+    "none_on_every_rank": [None, None],
+}
+
+
+def _rank_inputs(scenario: str, rank: int) -> dict[str, torch.Tensor | None]:
+    generator = torch.Generator().manual_seed(rank)
+    inputs = {
+        "s_q": torch.randn(_BATCH, _STUDENT_HIDDEN, generator=generator),
+        "s_d": torch.randn(_BATCH, _STUDENT_HIDDEN, generator=generator),
+        "t_q": torch.randn(_BATCH, _TEACHER_HIDDEN, generator=generator),
+        "t_d": torch.randn(_BATCH, _TEACHER_HIDDEN, generator=generator),
+    }
+    negatives = _SCENARIOS[scenario][rank]
+    if negatives is None:
+        return {**inputs, "s_n": None, "t_n": None, "mask": None}
+    k, mask = negatives
+    return {
+        **inputs,
+        "s_n": torch.randn(_BATCH, k, _STUDENT_HIDDEN, generator=generator),
+        "t_n": torch.randn(_BATCH, k, _TEACHER_HIDDEN, generator=generator),
+        "mask": None if mask is None else torch.tensor(mask),
+    }
+
+
+def _losses(
+    s_q: torch.Tensor,
+    s_d: torch.Tensor,
+    t_q: torch.Tensor,
+    t_d: torch.Tensor,
+    s_n: torch.Tensor | None,
+    t_n: torch.Tensor | None,
+    mask: torch.Tensor | None,
+    *,
+    modules: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return the InfoNCE and InfoNCE-distill losses with default settings.
+
+    Args:
+        s_q: Tensor of shape [batch, student_hidden].
+        s_d: Tensor of shape [batch, student_hidden].
+        t_q: Tensor of shape [batch, teacher_hidden].
+        t_d: Tensor of shape [batch, teacher_hidden].
+        s_n: Optional Tensor of shape [batch, negatives, student_hidden].
+        t_n: Optional Tensor of shape [batch, negatives, teacher_hidden].
+        mask: Optional Tensor of shape [batch, negatives], 1 for a real negative and 0 for padding.
+        modules: Use the modules, which gather across ranks, instead of the single-process functions.
+
+    Returns:
+        Tuple of two scalar Tensors: the InfoNCE loss and the InfoNCE-distill loss.
+    """
+    nce = InfoNCELoss() if modules else infonce_loss
+    kd = InfoNCEDistillLoss() if modules else infonce_distill_loss
+    return (
+        nce(s_q, s_d, hard_negatives=s_n, hard_negatives_mask=mask),
+        kd(s_q, s_d, t_q, t_d, student_hard_negatives=s_n, teacher_hard_negatives=t_n, hard_negatives_mask=mask),
+    )
+
+
+def _loss_step(rank: int, scenario: str, init_file: str, output_prefix: str) -> None:
+    dist.init_process_group(
+        "gloo", init_method=f"file://{init_file}", rank=rank, world_size=_WORLD_SIZE, timeout=timedelta(seconds=30)
+    )
+    try:
+        x = _rank_inputs(scenario, rank)
+        s_q, s_d = x["s_q"].requires_grad_(), x["s_d"].requires_grad_()
+        s_n = None if x["s_n"] is None else x["s_n"].requires_grad_()
+        nce, kd = _losses(s_q, s_d, x["t_q"], x["t_d"], s_n, x["t_n"], x["mask"], modules=True)
+        (nce + kd).backward()
+        result = {
+            "nce": nce.detach(),
+            "kd": kd.detach(),
+            "s_q_grad": s_q.grad,
+            "s_n_grad": None if s_n is None else s_n.grad,
+        }
+        torch.save(result, f"{output_prefix}.{rank}")
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("scenario", sorted(_SCENARIOS))
+def test_cross_device_negatives_match_single_process_on_padded_batch(tmp_path, scenario):
+    """Every rank's loss and gradients equal one process scoring all ranks' negatives padded to the largest K."""
+    mp.spawn(
+        _loss_step,
+        args=(scenario, str(tmp_path / "rendezvous"), str(tmp_path / "result")),
+        nprocs=_WORLD_SIZE,
+        join=True,
+    )
+
+    ranks = [_rank_inputs(scenario, rank) for rank in range(_WORLD_SIZE)]
+    k = max(0 if x["s_n"] is None else x["s_n"].shape[1] for x in ranks)
+    s_n, t_n, mask = [], [], []
+    for x in ranks:
+        if x["s_n"] is None:
+            s_n.append(torch.zeros(_BATCH, k, _STUDENT_HIDDEN))
+            t_n.append(torch.zeros(_BATCH, k, _TEACHER_HIDDEN))
+            mask.append(torch.zeros(_BATCH, k, dtype=torch.long))
+            continue
+        pad = k - x["s_n"].shape[1]
+        s_n.append(F.pad(x["s_n"], (0, 0, 0, pad)))
+        t_n.append(F.pad(x["t_n"], (0, 0, 0, pad)))
+        rank_mask = torch.ones(_BATCH, x["s_n"].shape[1], dtype=torch.long) if x["mask"] is None else x["mask"]
+        mask.append(F.pad(rank_mask, (0, pad)))
+
+    s_q = torch.cat([x["s_q"] for x in ranks]).requires_grad_()
+    s_d = torch.cat([x["s_d"] for x in ranks]).requires_grad_()
+    t_q, t_d = torch.cat([x["t_q"] for x in ranks]), torch.cat([x["t_d"] for x in ranks])
+    s_n = torch.cat(s_n).requires_grad_() if k else None
+    t_n, mask = (torch.cat(t_n), torch.cat(mask)) if k else (None, None)
+    nce, kd = _losses(s_q, s_d, t_q, t_d, s_n, t_n, mask, modules=False)
+    (nce + kd).backward()
+
+    for rank, x in enumerate(ranks):
+        result = torch.load(tmp_path / f"result.{rank}", weights_only=True)
+        rows = slice(rank * _BATCH, (rank + 1) * _BATCH)
+        torch.testing.assert_close(result["nce"], nce.detach())
+        torch.testing.assert_close(result["kd"], kd.detach())
+        # Every rank scores the full gathered batch, so the gather's backward sums world_size copies of the gradient.
+        torch.testing.assert_close(result["s_q_grad"], _WORLD_SIZE * s_q.grad[rows])
+        if x["s_n"] is not None:
+            torch.testing.assert_close(result["s_n_grad"], _WORLD_SIZE * s_n.grad[rows, : x["s_n"].shape[1]])
