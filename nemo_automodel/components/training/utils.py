@@ -152,6 +152,32 @@ def count_tail_padding(labels: torch.Tensor, ignore_label: int = -100) -> int:
     return int(prod_mask.view(-1).sum().item())
 
 
+def _local_gradient(gradient: torch.Tensor) -> torch.Tensor:
+    """Return the rank-local storage of a gradient.
+
+    Args:
+        gradient: Plain tensor or DTensor of arbitrary shape.
+
+    Returns:
+        The tensor itself, or a DTensor's local shard; both alias the gradient's storage.
+    """
+    return gradient.to_local() if isinstance(gradient, DTensor) else gradient
+
+
+def _foreach_div_by_device_and_dtype(gradients: list[torch.Tensor], divisor: float) -> None:
+    """Divide gradients in place with one ``torch._foreach_div_`` per device and dtype.
+
+    Args:
+        gradients: Rank-local gradient tensors of arbitrary shape; no two share storage.
+        divisor: Python scalar.
+    """
+    groups: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = {}
+    for gradient in gradients:
+        groups.setdefault((gradient.device, gradient.dtype), []).append(gradient)
+    for group in groups.values():
+        torch._foreach_div_(group, divisor)
+
+
 def _use_fused_grad_norm(representative: torch.Tensor, norm_type: float) -> bool:
     """Whether the fused multi-tensor reduction applies to this group.
 
@@ -759,14 +785,18 @@ def scale_grads_and_clip_grad_norm(
     # reduction inside clipping.
     ep_param_ids = _ep_local_expert_param_ids(model_parts, ep_axis_name) if moe_mesh is not None else None
 
-    # Single pass over parameters to apply both scalings where applicable
+    # Single pass over parameters to collect the gradients each scaling applies to. The
+    # divisions themselves run as one torch._foreach_div_ per device and dtype, not one
+    # op per gradient: TE grouped experts alone hold thousands of tensors.
     if pp_divisor is not None or ep_ratio is not None:
+        pp_scaled_gradients: list[torch.Tensor] = []
+        ep_scaled_gradients: list[torch.Tensor] = []
         for mp in model_parts:
             for p in mp.parameters():
                 if p.grad is None:
                     continue
                 if pp_divisor is not None:
-                    p.grad.div_(pp_divisor)
+                    pp_scaled_gradients.append(_local_gradient(p.grad))
                 if ep_ratio is not None:
                     # Scale expert gradients by the FSDP/EP ratio and by any
                     # identical TP token replicas that were gathered inside EP.
@@ -784,7 +814,11 @@ def scale_grads_and_clip_grad_norm(
                     )
                     is_expert_param = ep_param_ids is not None and id(p) in ep_param_ids
                     if is_ep_sharded_dtensor or is_expert_param:
-                        p.grad.div_(ep_ratio)
+                        ep_scaled_gradients.append(_local_gradient(p.grad))
+        if pp_divisor is not None:
+            _foreach_div_by_device_and_dtype(pp_scaled_gradients, pp_divisor)
+        if ep_ratio is not None:
+            _foreach_div_by_device_and_dtype(ep_scaled_gradients, ep_ratio)
 
     # Clip with the existing PP/EP-aware helper
     return clip_grad_norm(

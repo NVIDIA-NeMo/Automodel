@@ -22,6 +22,7 @@ from torch.distributed.tensor import DTensor, Partial, Replicate
 
 from nemo_automodel.components.distributed.init_utils import get_world_size_safe
 from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module
+from nemo_automodel.components.models.common.squared_relu import squared_relu
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.experts import (
     GroupedExperts,
@@ -130,7 +131,7 @@ class MLP(nn.Module):
             torch.Tensor: Output tensor after MLP computation.
         """
         if not self.is_gated:
-            return self.down_proj(F.relu(self.up_proj(x)).pow(2))
+            return self.down_proj(squared_relu(self.up_proj(x)))
         if self.swiglu_limit > 0.0:
             # Mirror DSV4 reference Expert.forward: fp32 SwiGLU with one-sided
             # gate clamp and symmetric up clamp; cast back before down_proj.
@@ -1101,20 +1102,22 @@ def _init_weights(module, buffer_device: torch.device, init_std: float = 0.02):
         elif isinstance(module, GroupedExpertsMoK):
             module.init_weights(buffer_device, init_std)
         elif isinstance(module, MLP):
-            to_local(module.down_proj.weight).normal_(mean=0.0, std=init_std)
-            to_local(module.up_proj.weight).normal_(mean=0.0, std=init_std)
+            # Drawn on the parameters, like the gate weight: a draw on a rank's local shard would repeat on
+            # every rank, because the ranks hold one random state once a sharded tensor has been drawn.
+            nn.init.normal_(module.down_proj.weight, mean=0.0, std=init_std)
+            nn.init.normal_(module.up_proj.weight, mean=0.0, std=init_std)
             if module.gate_proj is not None:
-                to_local(module.gate_proj.weight).normal_(mean=0.0, std=init_std)
+                nn.init.normal_(module.gate_proj.weight, mean=0.0, std=init_std)
         elif isinstance(module, MoE):
             if module.shared_expert_gate is not None:
-                to_local(module.shared_expert_gate.weight).normal_(mean=0.0, std=init_std)
+                nn.init.normal_(module.shared_expert_gate.weight, mean=0.0, std=init_std)
                 if module.shared_expert_gate.bias is not None:
                     to_local(module.shared_expert_gate.bias).zero_()
             if module.fc1_latent_proj is not None:
-                to_local(module.fc1_latent_proj.weight).normal_(mean=0.0, std=init_std)
+                nn.init.normal_(module.fc1_latent_proj.weight, mean=0.0, std=init_std)
                 if module.fc1_latent_proj.bias is not None:
                     to_local(module.fc1_latent_proj.bias).zero_()
             if module.fc2_latent_proj is not None:
-                to_local(module.fc2_latent_proj.weight).normal_(mean=0.0, std=init_std)
+                nn.init.normal_(module.fc2_latent_proj.weight, mean=0.0, std=init_std)
                 if module.fc2_latent_proj.bias is not None:
                     to_local(module.fc2_latent_proj.bias).zero_()
