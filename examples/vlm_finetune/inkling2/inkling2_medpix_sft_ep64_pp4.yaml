@@ -125,3 +125,6 @@ ci:
   cluster_tag: gb200
   time: 02:00:00
   max_steps: 2
+  env_vars:
+    # Keep each EP64 pipeline stage (16 nodes x 4 GPUs) inside one NVLink domain.
+    SBATCH_SEGMENT_SIZE: "16"
