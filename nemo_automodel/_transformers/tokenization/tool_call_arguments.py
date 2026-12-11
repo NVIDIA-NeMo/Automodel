@@ -72,6 +72,68 @@ def tool_call_arguments_as_dicts(conversation: Any) -> Any:
     return [_message_with_dict_arguments(m) for m in conversation]
 
 
+_PROBE_FUNCTION_NAME = "automodel_tool_argument_probe"
+_PROBE_ARGUMENTS = json.dumps({_PROBE_FUNCTION_NAME: 1})
+# How the probe key reads once the whole arguments string has been JSON-encoded a second time.
+_DOUBLE_ENCODED_PROBE_KEY = json.dumps(json.dumps(_PROBE_FUNCTION_NAME))[1:-1]
+
+
+def _probe_conversation() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return fresh probe messages and tool definitions with one JSON-string tool-call argument."""
+    messages = [
+        {"role": "user", "content": "probe"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_0",
+                    "type": "function",
+                    "function": {"name": _PROBE_FUNCTION_NAME, "arguments": _PROBE_ARGUMENTS},
+                }
+            ],
+        },
+    ]
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": _PROBE_FUNCTION_NAME,
+                "description": "probe",
+                "parameters": {"type": "object", "properties": {_PROBE_FUNCTION_NAME: {"type": "integer"}}},
+            },
+        }
+    ]
+    return messages, tools
+
+
+def template_json_encodes_string_arguments(tokenizer: PreTrainedTokenizerBase, chat_template: str) -> bool:
+    """Return whether ``chat_template`` JSON-encodes a JSON-string ``function.arguments`` a second time.
+
+    Templates such as Qwen2.5's and Llama 3.1's write ``{{ tool_call.arguments | tojson }}``. Given the JSON string
+    that Automodel's chat datasets store, they render ``"arguments": "{\\"city\\": \\"Paris\\"}"`` instead of the
+    object the model emits at inference. The answer comes from rendering one probe conversation through the class's
+    own ``apply_chat_template`` (so an instance wrapped by :func:`wrap_tokenizer` still reports the template's
+    behavior).
+
+    Args:
+        tokenizer: Tokenizer that renders ``chat_template``.
+        chat_template: The Jinja template string to inspect.
+
+    Returns:
+        ``True`` when the probe's arguments come out as an escaped JSON string; ``False`` when they are rendered
+        verbatim, as fields, or when the probe cannot be rendered at all.
+    """
+    try:
+        messages, tools = _probe_conversation()
+        rendered = type(tokenizer).apply_chat_template(
+            tokenizer, messages, tools=tools, chat_template=chat_template, tokenize=False
+        )
+    except Exception:
+        rendered = None
+    return isinstance(rendered, str) and _DOUBLE_ENCODED_PROBE_KEY in rendered
+
+
 def _apply_chat_template_with_dict_arguments(tokenizer, conversation, *args, **kwargs):
     # Call the class-level method: the instance attribute is this wrapper.
     return type(tokenizer).apply_chat_template(tokenizer, tool_call_arguments_as_dicts(conversation), *args, **kwargs)
