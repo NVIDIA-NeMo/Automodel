@@ -126,3 +126,8 @@ ci:
   # Startup takes ~7 min and 50 steps ~13 min, so the job ended at step 49 under a 20-min limit.
   time: "00:30:00"
   nodes: 8
+  env_vars:
+    # Use torch's legacy ProcessGroupNCCL. This recipe runs at the GPU memory limit, so the caching
+    # allocator frees and re-creates segments every step, and the nccl2 backend registers each new
+    # segment with every communicator. Torch builds without the legacy backend ignore the variable.
+    TORCH_DIST_USE_NCCL2: "0"
