@@ -147,7 +147,10 @@ def test_packed_isolation_padding_and_document_edge_loss() -> None:
     assert model(padded, attention_mask=torch.zeros_like(mask), labels=padded).loss.item() == 0
 
 
-def test_late_kv_sharing_35_39_recompute_gradients() -> None:
+@pytest.mark.parametrize("chunked", [False, True])
+def test_late_kv_sharing_35_39_recompute_gradients(chunked: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    if chunked:
+        monkeypatch.setattr(mistral_attention, "_SDPA_MASK_MAX_ELEMENTS", 10)
     depth = 40
     model = make_model(num_hidden_layers=depth, nope_layer_flags=None, kv_source_layers=None, index_sharing=None)
     checked = copy.deepcopy(model)

@@ -56,13 +56,18 @@ def _compile_for_cuda(fn: Callable[_P, torch.Tensor]) -> Callable[_P, torch.Tens
     return torch.compile(fn, dynamic=False, fullgraph=True, options={"emulate_precision_casts": True})
 
 
-def _mark_token_dims(*tensors: torch.Tensor) -> None:
-    """Let the leading token dimension of each tensor vary without recompiling."""
+def _mark_token_dims(*tensors: torch.Tensor, dimensions: int | list[int] = 0) -> None:
+    """Mark the token axes of [tokens, ...] or [..., channels] inputs as dynamic.
+
+    Args:
+        *tensors: Inputs whose specified axes may vary between calls.
+        dimensions: Token axis or axes to mark.
+    """
     if torch.compiler.is_compiling():
         # An enclosing torch.compile has already started tracing these inputs.
         return
     for tensor in tensors:
-        torch._dynamo.maybe_mark_dynamic(tensor, 0)
+        torch._dynamo.maybe_mark_dynamic(tensor, dimensions)
 
 
 class MistralLarge4Rotary(nn.Module):
@@ -159,6 +164,19 @@ def _rotate_and_scale_query(
     b: torch.Tensor,
     log_positions: torch.Tensor,
 ) -> torch.Tensor:
+    """Rotate and scale queries with the same layouts as rotate_and_scale_query.
+
+    Args:
+        q: Queries [tokens, heads, head_dim].
+        cos: FP32 rotary cosine table [tokens, rotary_dim / 2].
+        sin: Matching rotary sine table [tokens, rotary_dim / 2].
+        s: SSMax scale [heads].
+        b: SSMax bias [heads].
+        log_positions: FP32 log positions [tokens].
+
+    Returns:
+        Rotated and scaled queries [tokens, heads, head_dim].
+    """
     nope = q.shape[-1] - 2 * cos.shape[-1]
     rotated = torch.cat((q[..., :nope], apply_interleaved_rope(q[..., nope:], (cos, sin))), -1)
     return scale_query(rotated, log_positions, s, b)
@@ -196,6 +214,15 @@ def rotate_and_scale_query(
 
 
 def _append_rotary_key(k: torch.Tensor, rotary_key: torch.Tensor) -> torch.Tensor:
+    """Append the shared rotary key to each head.
+
+    Args:
+        k: Non-rotary keys [tokens, heads, nope_dim].
+        rotary_key: Shared rotary keys [tokens, rotary_dim].
+
+    Returns:
+        Complete keys [tokens, heads, nope_dim + rotary_dim].
+    """
     return torch.cat((k, rotary_key[:, None].expand(-1, k.shape[1], -1)), -1)
 
 
@@ -307,5 +334,5 @@ class MistralLarge4RMSNorm(nn.Module):
         """
         if not (self.compile_norm and x.is_cuda):
             return rms_norm(x, self.weight, self.eps)
-        torch._dynamo.maybe_mark_dynamic(x, list(range(x.dim() - 1)))
+        _mark_token_dims(x, dimensions=list(range(x.dim() - 1)))
         return _compiled_rms_norm(x, self.weight, self.eps)

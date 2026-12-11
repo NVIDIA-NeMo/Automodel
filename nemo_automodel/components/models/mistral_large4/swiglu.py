@@ -32,121 +32,107 @@ GPU. Eager autograd also keeps the SiLU output; this function saves only its inp
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock
-
 import torch
 import torch.nn.functional as F
 
-from nemo_automodel.shared.import_utils import null_decorator
+from nemo_automodel.shared.import_utils import safe_import
 
-try:
-    import triton
-    import triton.language as tl
-
-    try:
-        from triton.language.extra import libdevice as _libdevice
-    except ImportError:  # pragma: no cover - older Triton layout
-        from triton.language.extra.cuda import libdevice as _libdevice
-
-    HAVE_TRITON = True
-except ImportError:  # pragma: no cover - exercised only where Triton is absent
-    HAVE_TRITON = False
-
-if not HAVE_TRITON:  # pragma: no cover
-    triton = MagicMock()
-    triton.jit = null_decorator
-    tl = MagicMock()
-    _libdevice = MagicMock()
+_HAVE_TRITON, triton = safe_import("triton")
+_HAVE_TL, tl = safe_import("triton.language")
+_HAVE_LIBDEVICE, _libdevice = safe_import("triton.language.extra.libdevice")
+if not _HAVE_LIBDEVICE:
+    _HAVE_LIBDEVICE, _libdevice = safe_import("triton.language.extra.cuda.libdevice")
+HAVE_TRITON = _HAVE_TRITON and _HAVE_TL and _HAVE_LIBDEVICE
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _BLOCK_M = 8
 _BLOCK_N = 256
 
 
-@triton.jit
-def _silu(gate):  # pragma: no cover - Triton JIT executes on the GPU, outside Python tracing.
-    """ATen's CUDA SiLU on fp32 values: ``x / (1 + exp(-x))``."""
-    return tl.div_rn(gate, 1.0 + _libdevice.exp(-gate))
+if HAVE_TRITON:
 
+    @triton.jit
+    def _silu(gate):  # pragma: no cover - Triton JIT executes on the GPU, outside Python tracing.
+        """Apply ATen's CUDA SiLU to an FP32 tile [rows, intermediate]."""
+        return tl.div_rn(gate, 1.0 + _libdevice.exp(-gate))
 
-@triton.jit
-def _swiglu_fwd_kernel(
-    x_ptr,
-    y_ptr,
-    rows,
-    inter,
-    stride_x,
-    stride_y,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-):  # pragma: no cover - Triton JIT executes on the GPU, outside Python tracing.
-    """Write ``round(round(silu(gate)) * up)`` for a [BLOCK_M, BLOCK_N] tile.
+    @triton.jit
+    def _swiglu_fwd_kernel(
+        x_ptr,
+        y_ptr,
+        rows,
+        inter,
+        stride_x,
+        stride_y,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):  # pragma: no cover - Triton JIT executes on the GPU, outside Python tracing.
+        """Write ``round(round(silu(gate)) * up)`` for a [BLOCK_M, BLOCK_N] tile.
 
-    Args:
-        x_ptr: Input storage of shape [rows, 2 * inter], gate followed by up; unit column stride.
-        y_ptr: Output storage of shape [rows, inter] in the input dtype.
-        rows: Number of routed-token rows.
-        inter: Intermediate width per gate/up half.
-        stride_x: Input row stride in elements.
-        stride_y: Output row stride in elements.
-        BLOCK_M: Rows per program.
-        BLOCK_N: Columns per program.
-    """
-    # Expert routing can make rows * stride_x exceed 2**31.
-    row = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
-    col = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
-    mask = (row < rows)[:, None] & (col < inter)[None, :]
-    x_off = row[:, None] * stride_x + col[None, :]
-    gate = tl.load(x_ptr + x_off, mask=mask, other=0.0).to(tl.float32)
-    up = tl.load(x_ptr + x_off + inter, mask=mask, other=0.0).to(tl.float32)
-    dtype = y_ptr.dtype.element_ty
-    silu = _silu(gate).to(dtype).to(tl.float32)
-    tl.store(y_ptr + row[:, None] * stride_y + col[None, :], (silu * up).to(dtype), mask=mask)
+        Args:
+            x_ptr: Input storage of shape [rows, 2 * inter], gate followed by up; unit column stride.
+            y_ptr: Output storage of shape [rows, inter] in the input dtype.
+            rows: Number of routed-token rows.
+            inter: Intermediate width per gate/up half.
+            stride_x: Input row stride in elements.
+            stride_y: Output row stride in elements.
+            BLOCK_M: Rows per program.
+            BLOCK_N: Columns per program.
+        """
+        # Expert routing can make rows * stride_x exceed 2**31.
+        row = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+        col = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask = (row < rows)[:, None] & (col < inter)[None, :]
+        x_off = row[:, None] * stride_x + col[None, :]
+        gate = tl.load(x_ptr + x_off, mask=mask, other=0.0).to(tl.float32)
+        up = tl.load(x_ptr + x_off + inter, mask=mask, other=0.0).to(tl.float32)
+        dtype = y_ptr.dtype.element_ty
+        silu = _silu(gate).to(dtype).to(tl.float32)
+        tl.store(y_ptr + row[:, None] * stride_y + col[None, :], (silu * up).to(dtype), mask=mask)
 
+    @triton.jit
+    def _swiglu_bwd_kernel(
+        x_ptr,
+        grad_y_ptr,
+        grad_x_ptr,
+        rows,
+        inter,
+        stride_x,
+        stride_gy,
+        stride_gx,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):  # pragma: no cover - Triton JIT executes on the GPU, outside Python tracing.
+        """Write the eager mul and SiLU gradients for a [BLOCK_M, BLOCK_N] tile into both halves of ``grad_x``.
 
-@triton.jit
-def _swiglu_bwd_kernel(
-    x_ptr,
-    grad_y_ptr,
-    grad_x_ptr,
-    rows,
-    inter,
-    stride_x,
-    stride_gy,
-    stride_gx,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-):  # pragma: no cover - Triton JIT executes on the GPU, outside Python tracing.
-    """Write the eager mul and SiLU gradients for a [BLOCK_M, BLOCK_N] tile into both halves of ``grad_x``.
-
-    Args:
-        x_ptr: Input storage of shape [rows, 2 * inter], gate followed by up; unit column stride.
-        grad_y_ptr: Upstream-gradient storage of shape [rows, inter]; unit column stride.
-        grad_x_ptr: Output-gradient storage of shape [rows, 2 * inter] in the input dtype.
-        rows: Number of routed-token rows.
-        inter: Intermediate width per gate/up half.
-        stride_x: Input row stride in elements.
-        stride_gy: Upstream-gradient row stride in elements.
-        stride_gx: Output-gradient row stride in elements.
-        BLOCK_M: Rows per program.
-        BLOCK_N: Columns per program.
-    """
-    row = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
-    col = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
-    mask = (row < rows)[:, None] & (col < inter)[None, :]
-    x_off = row[:, None] * stride_x + col[None, :]
-    gate = tl.load(x_ptr + x_off, mask=mask, other=0.0).to(tl.float32)
-    up = tl.load(x_ptr + x_off + inter, mask=mask, other=0.0).to(tl.float32)
-    grad = tl.load(grad_y_ptr + row[:, None] * stride_gy + col[None, :], mask=mask, other=0.0).to(tl.float32)
-    dtype = grad_x_ptr.dtype.element_ty
-    silu = _silu(gate).to(dtype).to(tl.float32)
-    d_up = (grad * silu).to(dtype)
-    d_silu = (grad * up).to(dtype).to(tl.float32)
-    sig = tl.div_rn(1.0, 1.0 + _libdevice.exp(-gate))
-    d_gate = (d_silu * sig) * tl.fma(gate, 1.0 - sig, 1.0)
-    gx_off = row[:, None] * stride_gx + col[None, :]
-    tl.store(grad_x_ptr + gx_off, d_gate.to(dtype), mask=mask)
-    tl.store(grad_x_ptr + gx_off + inter, d_up, mask=mask)
+        Args:
+            x_ptr: Input storage of shape [rows, 2 * inter], gate followed by up; unit column stride.
+            grad_y_ptr: Upstream-gradient storage of shape [rows, inter]; unit column stride.
+            grad_x_ptr: Output-gradient storage of shape [rows, 2 * inter] in the input dtype.
+            rows: Number of routed-token rows.
+            inter: Intermediate width per gate/up half.
+            stride_x: Input row stride in elements.
+            stride_gy: Upstream-gradient row stride in elements.
+            stride_gx: Output-gradient row stride in elements.
+            BLOCK_M: Rows per program.
+            BLOCK_N: Columns per program.
+        """
+        row = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+        col = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask = (row < rows)[:, None] & (col < inter)[None, :]
+        x_off = row[:, None] * stride_x + col[None, :]
+        gate = tl.load(x_ptr + x_off, mask=mask, other=0.0).to(tl.float32)
+        up = tl.load(x_ptr + x_off + inter, mask=mask, other=0.0).to(tl.float32)
+        grad = tl.load(grad_y_ptr + row[:, None] * stride_gy + col[None, :], mask=mask, other=0.0).to(tl.float32)
+        dtype = grad_x_ptr.dtype.element_ty
+        silu = _silu(gate).to(dtype).to(tl.float32)
+        d_up = (grad * silu).to(dtype)
+        d_silu = (grad * up).to(dtype).to(tl.float32)
+        sig = tl.div_rn(1.0, 1.0 + _libdevice.exp(-gate))
+        d_gate = (d_silu * sig) * tl.fma(gate, 1.0 - sig, 1.0)
+        gx_off = row[:, None] * stride_gx + col[None, :]
+        tl.store(grad_x_ptr + gx_off, d_gate.to(dtype), mask=mask)
+        tl.store(grad_x_ptr + gx_off + inter, d_up, mask=mask)
 
 
 def _grid(rows: int, inter: int) -> tuple[int, int]:
@@ -158,6 +144,15 @@ class _RoundedSwiGLU(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, projections: torch.Tensor) -> torch.Tensor:
+        """Apply rounded SwiGLU to the concatenated expert projections.
+
+        Args:
+            ctx: Autograd context that saves the input for backward.
+            projections: Tensor [routed_tokens, 2 * intermediate], gate followed by up.
+
+        Returns:
+            SwiGLU output [routed_tokens, intermediate] in the input dtype.
+        """
         ctx.save_for_backward(projections)
         rows, inter = projections.shape[0], projections.shape[1] // 2
         out = projections.new_empty((rows, inter))
@@ -178,6 +173,15 @@ class _RoundedSwiGLU(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad: torch.Tensor) -> torch.Tensor:
+        """Compute gradients for the concatenated expert projections.
+
+        Args:
+            ctx: Autograd context with the saved projections.
+            grad: Output gradient [routed_tokens, intermediate].
+
+        Returns:
+            Gradient [routed_tokens, 2 * intermediate], gate followed by up.
+        """
         (projections,) = ctx.saved_tensors
         rows, inter = projections.shape[0], projections.shape[1] // 2
         grad = grad if grad.stride(-1) == 1 else grad.contiguous()

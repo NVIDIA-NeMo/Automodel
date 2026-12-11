@@ -102,6 +102,23 @@ def test_query_epilogue_can_be_compiled_by_caller() -> None:
 
 
 @requires_gpu
+def test_rms_norm_can_be_compiled_by_caller() -> None:
+    x, weight = norm_inputs(7, 32, "cuda")
+    norm = MistralLarge4RMSNorm(32, eps=1e-5, dtype=torch.bfloat16, compile_norm=True).cuda()
+    with torch.no_grad():
+        norm.weight.copy_(weight)
+    x.requires_grad_()
+    weight.requires_grad_()
+    actual = torch.compile(norm, backend="aot_eager", fullgraph=True)(x)
+    expected = rms_norm(x, weight, norm.eps)
+    gradient = torch.randn_like(expected)
+    actual_grads = torch.autograd.grad(actual, (x, norm.weight), gradient)
+    expected_grads = torch.autograd.grad(expected, (x, weight), gradient)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    torch.testing.assert_close(actual_grads, expected_grads, atol=0, rtol=0)
+
+
+@requires_gpu
 @pytest.mark.parametrize("tokens", [999, 1000])
 def test_rotary_key_copy_matches_eager_bitwise(tokens):
     inputs = key_inputs(tokens, "cuda")

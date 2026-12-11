@@ -20,11 +20,19 @@ import importlib.util
 import itertools
 import warnings
 from dataclasses import replace
+from datetime import timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+from torch.distributed.device_mesh import init_device_mesh
 from torch.nn import functional as F
 
+from nemo_automodel.components.attention import utils as attention_utils
 from nemo_automodel.components.attention.fa4 import _varlen_segments
 from nemo_automodel.components.attention.utils import initialize_attn_module_and_func
 from nemo_automodel.components.models.common import BackendConfig
@@ -97,9 +105,21 @@ def varlen_oracle(
     cu_seqlens_kv: torch.Tensor | None = None,
     max_seqlen_kv: int | None = None,
 ) -> torch.Tensor:
-    """Stand-in for the shared FA4 callable: SDPA within each segment, causal from the bottom right.
+    """Compute segment-wise SDPA with bottom-right causality and check the segment maxima.
 
-    It also checks that the maxima passed to the kernel are exact.
+    Args:
+        q: Query tensor [query_tokens, heads, qk_head_dim].
+        k: Key tensor [key_tokens, heads, qk_head_dim].
+        v: Value tensor [key_tokens, heads, value_head_dim].
+        scale: Query-key score scale.
+        causal: Apply bottom-right causal masking within each segment.
+        cu_seqlens_q: Cumulative query offsets [segments + 1].
+        max_seqlen_q: Maximum query segment length.
+        cu_seqlens_kv: Optional cumulative key/value offsets [segments + 1].
+        max_seqlen_kv: Optional maximum key/value segment length.
+
+    Returns:
+        Attention output [query_tokens, heads, value_head_dim].
     """
     q_bounds = cu_seqlens_q.tolist()
     k_bounds = q_bounds if cu_seqlens_kv is None else cu_seqlens_kv.tolist()
@@ -179,7 +199,7 @@ def test_segments_match_the_document_causal_layout_on_every_shard() -> None:
         documents, shard = packed_documents(generator, 96, longest=11), 32
         valid = documents > 0
         for start in range(0, 96, shard):
-            tokens = ValidTokens.from_documents(documents, start, shard, index_topk=16, device=CPU)
+            tokens = ValidTokens.from_documents(documents, start=start, count=shard, index_topk=16, device=CPU)
             query_start, query_count = int(valid[:start].sum()), int(valid[start : start + shard].sum())
             q_lengths, k_lengths = _varlen_segments(documents[valid][None], query_count, query_start)
             assert tokens.keys.tolist() == valid.nonzero().flatten().tolist()
@@ -198,11 +218,13 @@ def test_segments_match_the_document_causal_layout_on_every_shard() -> None:
     ],
 )
 def test_selection_that_is_not_dense_has_no_valid_token_layout(documents: list[int]) -> None:
-    assert ValidTokens.from_documents(torch.tensor(documents), 0, 4, index_topk=2, device=CPU) is None
+    assert ValidTokens.from_documents(torch.tensor(documents), start=0, count=4, index_topk=2, device=CPU) is None
 
 
 def test_document_ids_need_not_be_small_or_consecutive() -> None:
-    tokens = ValidTokens.from_documents(torch.tensor([10**12, 10**12, 0, 7]), 0, 4, index_topk=2, device=CPU)
+    tokens = ValidTokens.from_documents(
+        torch.tensor([10**12, 10**12, 0, 7]), start=0, count=4, index_topk=2, device=CPU
+    )
     assert tokens.cu_seqlens_k.tolist() == [0, 2, 3]
 
 
@@ -268,7 +290,9 @@ def test_flash_segments_attend_within_documents_on_every_shard(backend: str) -> 
         scale=dim**-0.5,
     ).transpose(0, 1)
     for start in range(0, 768, 256):
-        tokens = ValidTokens.from_documents(documents, start, 256, index_topk=200, device=torch.device(device))
+        tokens = ValidTokens.from_documents(
+            documents, start=start, count=256, index_topk=200, device=torch.device(device)
+        )
         local = slice(int(valid[:start].sum()), int(valid[: start + 256].sum()))
         actual = kernel(
             q[local],
@@ -360,6 +384,90 @@ def test_flash_path_without_valid_queries_keeps_gradient_paths() -> None:
     assert not out.any()
     for name in ("q_proj.weight", "kv_a_proj_with_mqa.weight", "kv_b_proj.weight"):
         assert module.get_parameter(name).grad is not None, name
+
+
+def _check_flash_cp(rank: int, rendezvous: str) -> None:
+    """Exercise real CP collectives with only the external FA4 kernel substituted."""
+    torch.set_num_threads(1)
+    dist.init_process_group(
+        "gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=2, timeout=timedelta(seconds=45)
+    )
+    try:
+
+        def run_kernel(
+            q: torch.Tensor,
+            k: torch.Tensor,
+            v: torch.Tensor,
+            *,
+            softmax_scale: float,
+            causal: bool,
+            cu_seqlens_q: torch.Tensor,
+            cu_seqlens_k: torch.Tensor,
+            max_seqlen_q: int | None = None,
+            max_seqlen_k: int | None = None,
+            **kernel_options: object,
+        ) -> tuple[torch.Tensor, None]:
+            """Run varlen_oracle with Q/K/V and boundary tensor layouts documented there."""
+            assert q.shape[0] > 0  # The real wrapper owns the zero-query backward path.
+            assert max_seqlen_q is not None
+            return varlen_oracle(
+                q,
+                k,
+                v,
+                scale=softmax_scale,
+                causal=causal,
+                cu_seqlens_q=cu_seqlens_q,
+                max_seqlen_q=max_seqlen_q,
+                cu_seqlens_kv=cu_seqlens_k,
+                max_seqlen_kv=max_seqlen_k,
+            ), None
+
+        original_import = attention_utils.safe_import
+        kernel = SimpleNamespace(flash_attn_func=None, flash_attn_varlen_func=run_kernel)
+
+        def import_kernel(name, *args, **kwargs):
+            return (True, kernel) if name == "flash_attn.cute" else original_import(name, *args, **kwargs)
+
+        with patch.object(attention_utils, "safe_import", import_kernel):
+            reference, flash = build_pair(16)
+        flash.cp_mesh = init_device_mesh("cpu", (2,))
+        local = slice(4 * rank, 4 * (rank + 1))
+        x = torch.randn(1, 8, reference.config.hidden_size, dtype=torch.bfloat16)
+        upstream = torch.randn(1, 8, reference.config.vocab_size)
+        for count in (7, 4):  # A document spans both ranks, or rank 1 has no valid queries.
+            valid = torch.arange(8)[None] < count
+            positions = (valid.long().cumsum(1) - 1).clamp_min(0)
+            full_input = x.clone().requires_grad_()
+            local_input = x[:, local].clone().requires_grad_()
+            expected = reference(inputs_embeds=full_input, position_ids=positions, padding_mask=~valid).logits
+            actual = flash(
+                inputs_embeds=local_input, position_ids=positions[:, local], padding_mask=~valid[:, local]
+            ).logits
+            keep = valid[:, local]
+            torch.testing.assert_close(actual[keep], expected[:, local][keep], rtol=2e-2, atol=1.5e-2)
+            (actual * upstream[:, local] * keep[..., None]).sum().backward()
+            (expected * upstream * valid[..., None]).sum().backward()
+            assert relative_l2(local_input.grad, full_input.grad[:, local]) < 2.5e-2
+            for name, param in flash.named_parameters():
+                if param.requires_grad:
+                    expected_grad = reference.get_parameter(name).grad
+                    grad = torch.zeros_like(param, dtype=torch.float32) if param.grad is None else param.grad.float()
+                    dist.all_reduce(grad)
+                    if expected_grad is None:
+                        assert not grad.any(), name
+                    else:
+                        peak = expected_grad.abs().max().item()
+                        torch.testing.assert_close(grad, expected_grad.float(), rtol=0, atol=peak * 0.04, msg=name)
+            reference.zero_grad(set_to_none=True)
+            flash.zero_grad(set_to_none=True)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.timeout(120)
+def test_flash_cp_preserves_remote_key_gradients_and_empty_query_ranks(tmp_path: Path) -> None:
+    mp.spawn(_check_flash_cp, args=(str(tmp_path / "rendezvous"),), nprocs=2, join=True)
 
 
 def model_pair(index_topk: int) -> tuple[MistralLarge4ForCausalLM, MistralLarge4ForCausalLM]:

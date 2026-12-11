@@ -125,7 +125,7 @@ class ValidTokens:
 
     @classmethod
     def from_documents(
-        cls, documents: torch.Tensor, start: int, count: int, *, index_topk: int, device: torch.device
+        cls, documents: torch.Tensor, *, start: int, count: int, index_topk: int, device: torch.device
     ) -> "ValidTokens | None":
         """Lay out the valid tokens on the host when every query selects all of its allowed keys.
 
@@ -225,7 +225,7 @@ class SequenceLayout:
         # A query's allowed keys are its document's valid keys up to itself. Padding that
         # splits a document into several runs would separate them into different segments.
         tokens = ValidTokens.from_documents(
-            host_documents, start, valid.numel(), index_topk=index_topk, device=documents.device
+            host_documents, start=start, count=valid.numel(), index_topk=index_topk, device=documents.device
         )
         dense = tokens is not None
         return cls(positions, sequence_ids, valid, cp_mesh, key_ids, key_valid, documents[None], dense, tokens)
