@@ -135,6 +135,9 @@ from nemo_automodel.shared.te_patches import apply_te_patches
 if TYPE_CHECKING:
     from torch.optim import Optimizer
 
+    from nemo_automodel.components._peft.multi_lora import MultiLoRAConfig
+    from nemo_automodel.shared.peft_config import PeftConfig
+
 
 logger = logging.getLogger(__name__)
 
@@ -529,6 +532,12 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         """Whether this rank owns the trainable model and its components."""
         return True
 
+    def _build_peft_config(self) -> PeftConfig | MultiLoRAConfig | None:
+        """Build the adapter config of the ``peft`` section, or ``None`` without one."""
+        if self.cfg.get("peft", None) is None:
+            return None
+        return self.cfg.peft.instantiate()
+
     @property
     def _packing_contract(self) -> PackingCapabilities:
         """Query loader requests; KD can include a teacher constructed later."""
@@ -710,9 +719,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                     self.pipeline_config.pp_seq_len = self.cfg.dataset.seq_len
 
         # Build components
-        self.peft_config = None
-        if self.cfg.get("peft", None) is not None:
-            self.peft_config = self.cfg.peft.instantiate()
+        self.peft_config = self._build_peft_config()
         self.osft_config = self._build_osft_config()
 
         # Checkpoint config (model-derived fields are filled in by RecipeConfig)

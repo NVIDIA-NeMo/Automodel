@@ -1510,6 +1510,9 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
     """
 
     token_dispatcher: MoEFlexTokenDispatcher | None
+    # Dispatcher ids per routed expert. A subclass that carries more routing state in the id it dispatches on
+    # (multi-LoRA: ``expert * num_slots + slot``) raises it, and the dispatcher is built over that many ids.
+    dispatch_ids_per_expert: int = 1
 
     def __init__(
         self,
@@ -1632,7 +1635,7 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
 
         config = TokenDispatcherConfig(
             moe_router_topk=self.config.n_activated_experts,
-            num_moe_experts=self.config.n_routed_experts,
+            num_moe_experts=self.config.n_routed_experts * self.dispatch_ids_per_expert,
             moe_permute_fusion=True,
             moe_enable_deepep=True,
             moe_flex_dispatcher_backend=self.dispatcher_backend,
@@ -1655,7 +1658,9 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
 
         self.n_routed_experts = self.config.n_routed_experts
 
-        num_local_experts = self.config.n_routed_experts // self.ep_size
+        num_local_experts = self.config.n_routed_experts // self.ep_size * self.dispatch_ids_per_expert
+        if max_num_local_experts is not None:
+            max_num_local_experts *= self.dispatch_ids_per_expert
 
         local_expert_indices_offset = self.ep_rank * num_local_experts
         local_expert_indices = [local_expert_indices_offset + i for i in range(num_local_experts)]
