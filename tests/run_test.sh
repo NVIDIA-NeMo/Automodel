@@ -84,8 +84,9 @@ if [[ "$UNIT_TEST" == "true" ]]; then
     # CPU/Gloo tests also run in the GPU shards. Bound their host thread pools
     # consistently so spawned ranks do not oversubscribe the runner.
     export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
-    # Measure line coverage with Python 3.12's sys.monitoring. The default settrace
-    # tracer made the unit suite about 40% slower; sys.monitoring adds about 1%.
+fi
+if [[ "$UNIT_TEST" == "true" || ",$TEST_NAME," == *,parallelism,* ]]; then
+    # Use Python 3.12 monitoring for line coverage, including torchrun workers.
     export COVERAGE_CORE=sysmon
 fi
 if [[ "$UNIT_TEST" == "true" && "$CPU" == "false" ]]; then

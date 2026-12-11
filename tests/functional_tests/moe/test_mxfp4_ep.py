@@ -55,9 +55,9 @@ from nemo_automodel.components.quantization.mxfp4 import dequantize_mxfp4, quant
 
 _VARIANTS = ("plain", "lora", "mxfp4", "mxfp4_lora")
 _CASES = ("balanced", "ragged", "ragged_checkpoint", "empty_rank_checkpoint")
-_HIDDEN = 512
+_HIDDEN = 128
 _INTER = 256
-_EXPERTS = 4
+_EXPERTS = 8
 # Preserve each distinct execution path in PR CI; the Cartesian product stays in nightly CI.
 _SMOKE_CASES = (
     ("plain", "ragged", 8),

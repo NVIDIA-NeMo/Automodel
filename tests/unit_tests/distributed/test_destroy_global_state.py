@@ -16,6 +16,8 @@
 
 import os
 
+import pytest
+
 import nemo_automodel.components.distributed.init_utils as init_utils
 import nemo_automodel.components.moe.megatron.fused_a2a as fused_a2a
 
@@ -129,3 +131,27 @@ def test_initialize_distributed_legacy_nccl_keeps_explicit_environment_value(mon
     init_utils.initialize_distributed(backend="nccl", legacy_nccl=True)
 
     assert seen == ["1"]
+
+
+def test_initialize_distributed_keeps_one_triton_cache_for_all_local_gpus(monkeypatch, tmp_path):
+    inductor_cache_dirs = pytest.importorskip("torch._inductor.runtime.cache_dir_utils")
+    monkeypatch.setenv("TRITON_HOME", str(tmp_path))
+    monkeypatch.setenv("TRITON_CACHE_DIR", "placeholder")
+    monkeypatch.delenv("TRITON_CACHE_DIR")
+    _capture_nccl2_env_at_process_group_creation(monkeypatch)
+
+    init_utils.initialize_distributed(backend="nccl")
+
+    triton_default = os.path.join(str(tmp_path), ".triton", "cache")
+    assert os.environ["TRITON_CACHE_DIR"] == triton_default
+    # Without the pinned value, torch.compile would give each GPU its own directory.
+    assert inductor_cache_dirs.triton_cache_dir(0) == inductor_cache_dirs.triton_cache_dir(5) == triton_default
+
+
+def test_initialize_distributed_keeps_explicit_triton_cache_dir(monkeypatch, tmp_path):
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "shared"))
+    _capture_nccl2_env_at_process_group_creation(monkeypatch)
+
+    init_utils.initialize_distributed(backend="nccl")
+
+    assert os.environ["TRITON_CACHE_DIR"] == str(tmp_path / "shared")

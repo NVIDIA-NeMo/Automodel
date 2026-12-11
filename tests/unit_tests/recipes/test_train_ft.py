@@ -21,6 +21,7 @@ import types
 from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Literal
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -5111,6 +5112,139 @@ def test_neat_flash_pp_rebuilds_offsets_for_each_microbatch(document_ids: list[l
     recipe._forward_backward_step(0, batch, loss_buffer=[], num_label_tokens=8, num_batches=1)
     assert len(seen) == 2
     assert set(batch) == original_keys
+
+
+class _StopAfterDistributedInit(Exception):
+    """Ends ``setup()`` right after the process-group arguments have been captured."""
+
+
+@pytest.mark.parametrize(
+    ("dispatcher", "expected_legacy_nccl"),
+    [("mok", True), ("hybridep", False), ("torch", False), (None, False)],
+)
+def test_setup_selects_legacy_nccl_only_for_mok(monkeypatch, dispatcher, expected_legacy_nccl):
+    import nemo_automodel.recipes.llm.train_ft as train_ft
+
+    received: dict[str, str | int | bool] = {}
+
+    def fake_initialize_distributed(**kwargs: str | int | bool) -> None:
+        received.update(kwargs)
+        raise _StopAfterDistributedInit
+
+    monkeypatch.setattr(train_ft, "initialize_distributed", fake_initialize_distributed)
+    monkeypatch.setattr(train_ft.torch.cuda, "reset_peak_memory_stats", lambda: None)
+    model_cfg = {} if dispatcher is None else {"backend": {"dispatcher": dispatcher}}
+    recipe = TrainFinetuneRecipeForNextTokenPrediction.__new__(TrainFinetuneRecipeForNextTokenPrediction)
+    recipe.cfg = ConfigNode({"model": model_cfg})
+
+    with pytest.raises(_StopAfterDistributedInit):
+        recipe.setup()
+
+    assert received["legacy_nccl"] is expected_legacy_nccl
+
+
+class TestRunTrainOptimStepOSFTProjection:
+    """OSFT projections run at the right points of the optimizer step."""
+
+    @pytest.mark.parametrize(
+        ("before_clip", "expected"),
+        [
+            (True, ["project_gradients", "clip", "step", "zero_grad", "project_parameters"]),
+            (False, ["clip", "project_gradients", "step", "zero_grad", "project_parameters"]),
+        ],
+    )
+    def test_projection_order(self, monkeypatch: pytest.MonkeyPatch, before_clip: bool, expected: list[str]) -> None:
+        from nemo_automodel.components._peft.osft import OSFTConfig
+
+        recipe = TestRunTrainOptimStepSetsMoEScale._make_recipe(self, monkeypatch, pp_enabled=False)
+        calls = []
+
+        def clip(*args: object, **kwargs: object) -> torch.Tensor:
+            calls.append("clip")
+            return torch.tensor(1.0)
+
+        monkeypatch.setattr("nemo_automodel.recipes.llm.train_ft.clip_grads_for_optimizers", clip)
+        object.__setattr__(
+            recipe,
+            "optimizer",
+            [
+                SimpleNamespace(
+                    step=lambda: calls.append("step"),
+                    zero_grad=lambda: calls.append("zero_grad"),
+                    param_groups=[{"lr": 0.01}],
+                )
+            ],
+        )
+        object.__setattr__(recipe, "osft_config", OSFTConfig(project_gradients_before_clipping=before_clip))
+        object.__setattr__(
+            recipe,
+            "osft_projector",
+            SimpleNamespace(
+                project_gradients=lambda: calls.append("project_gradients"),
+                project_parameters=lambda: calls.append("project_parameters"),
+            ),
+        )
+
+        recipe._run_train_optim_step([{"input_ids": torch.tensor([[1, 2, 3]]), "labels": torch.tensor([[1, 2, 3]])}])
+
+        assert calls == expected
+
+    def test_no_projection_without_osft(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        recipe = TestRunTrainOptimStepSetsMoEScale._make_recipe(self, monkeypatch, pp_enabled=False)
+        object.__setattr__(recipe, "osft_projector", None)
+        sample = recipe._run_train_optim_step(
+            [{"input_ids": torch.tensor([[1, 2, 3]]), "labels": torch.tensor([[1, 2, 3]])}]
+        )
+        assert sample.metrics["grad_norm"] == 1.0
+
+
+_OSFTRecipeName = Literal["finetune", "benchmark", "kd", "dllm", "dllm_gemma"]
+
+
+def _osft_recipe_class(name: _OSFTRecipeName) -> type[TrainFinetuneRecipeForNextTokenPrediction]:
+    if name == "benchmark":
+        from nemo_automodel.recipes.llm.benchmark import BenchmarkingRecipeForNextTokenPrediction
+
+        return BenchmarkingRecipeForNextTokenPrediction
+    if name == "kd":
+        from nemo_automodel.recipes.llm.kd import KnowledgeDistillationRecipeForNextTokenPrediction
+
+        return KnowledgeDistillationRecipeForNextTokenPrediction
+    if name == "dllm":
+        from nemo_automodel.recipes.dllm.train_ft import DiffusionLMSFTRecipe
+
+        return DiffusionLMSFTRecipe
+    if name == "dllm_gemma":
+        from nemo_automodel.recipes.dllm.train_ft import DiffusionGemmaSFTRecipe
+
+        return DiffusionGemmaSFTRecipe
+    return TrainFinetuneRecipeForNextTokenPrediction
+
+
+@pytest.mark.parametrize(
+    ("name", "supported"),
+    [("finetune", True), ("benchmark", True), ("kd", False), ("dllm", False), ("dllm_gemma", False)],
+)
+def test_osft_section_only_accepted_by_recipes_that_project(name: _OSFTRecipeName, supported: bool) -> None:
+    """Recipes whose optimizer step does not run the OSFT projections reject `osft:` at setup."""
+    from nemo_automodel.components._peft.osft import OSFTConfig
+
+    recipe_cls = _osft_recipe_class(name)
+    recipe = recipe_cls.__new__(recipe_cls)
+    recipe.cfg = ConfigNode(
+        {"osft": {"_target_": "nemo_automodel.components._peft.osft.OSFTConfig", "unfreeze_rank_ratio": 0.25}}
+    )
+    if supported:
+        assert isinstance(recipe._build_osft_config(), OSFTConfig)
+    else:
+        with pytest.raises(ValueError, match=f"{recipe_cls.__name__} does not run the OSFT projections"):
+            recipe._build_osft_config()
+
+
+def test_no_osft_section_builds_no_config() -> None:
+    recipe = TrainFinetuneRecipeForNextTokenPrediction.__new__(TrainFinetuneRecipeForNextTokenPrediction)
+    recipe.cfg = ConfigNode({})
+    assert recipe._build_osft_config() is None
 
 
 def test_non_last_pp_stage_buffers_a_zero_loss() -> None:

@@ -22,9 +22,12 @@ from dataclasses import dataclass
 import torch
 import torch.distributed
 
+from nemo_automodel.shared.import_utils import safe_import
+
 # Selects torch's NCCL process-group implementation: "0" is the legacy ProcessGroupNCCL,
 # anything else (or unset) is the nccl2 rewrite that became the default in torch 2.15.
 _NCCL2_ENV_VAR = "TORCH_DIST_USE_NCCL2"
+_TRITON_CACHE_ENV_VAR = "TRITON_CACHE_DIR"
 
 
 def get_rank_safe() -> int:
@@ -92,6 +95,23 @@ class DistInfo:
     is_main: bool
 
 
+def _share_triton_cache_across_local_ranks() -> None:
+    """Keep Triton's default kernel cache so that the ranks on a node share it.
+
+    Unless ``TRITON_CACHE_DIR`` is set, torch.compile sets it to a per-GPU directory
+    when it builds its first kernel. Every Triton kernel compiled or autotuned later
+    in the process, such as the flash-linear-attention and cut-cross-entropy
+    kernels, is then cached per GPU. Each rank recompiles every input-dependent
+    specialization on its own, and the other ranks wait for it at the next
+    collective. An explicit ``TRITON_CACHE_DIR`` takes precedence.
+    """
+    if _TRITON_CACHE_ENV_VAR in os.environ:
+        return
+    has_triton, triton = safe_import("triton")
+    if has_triton:
+        os.environ[_TRITON_CACHE_ENV_VAR] = triton.knobs.cache.dir
+
+
 def initialize_distributed(
     backend: str,
     timeout_minutes: int = 1,
@@ -103,6 +123,8 @@ def initialize_distributed(
     This function sets the device based on the local rank, configures the process group,
     and calls torch.distributed.init_process_group with the appropriate parameters.
     It also registers a cleanup function to properly destroy the process group at exit.
+    When ``TRITON_CACHE_DIR`` is unset, it is set to Triton's default cache directory
+    before torch.compile can replace it with a per-GPU one.
 
     Args:
         backend (str): The backend to use for torch.distributed (e.g., 'nccl').
@@ -119,6 +141,7 @@ def initialize_distributed(
     Returns:
         DistInfo: An instance containing the distributed environment configuration.
     """
+    _share_triton_cache_across_local_ranks()
     device_count = torch.cuda.device_count()
     device: torch.device
     if torch.distributed.is_initialized():
