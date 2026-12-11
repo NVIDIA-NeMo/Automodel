@@ -127,6 +127,7 @@ def test_fsdp2_dispatch_receives_model_parallelizer(monkeypatch):
 @pytest.mark.parametrize("reject", [False, True])
 def test_model_preparation_precedes_strategy_dispatch(monkeypatch, ep_size, reject):
     """Validation must fail before either executor can mutate parameter ownership."""
+
     class PreparedSidecar(ModelParallelizer):
         def _prepare_model(self, model, mesh_context):
             assert mesh_context is context
@@ -266,6 +267,19 @@ def test_model_parallelizer_dispatches_non_fsdp2_strategies(monkeypatch, strateg
 
     assert ModelParallelizer().parallelize(model, context) is model
     executor.assert_called_once_with(model, context)
+
+
+def test_ddp_applies_mesh_context_activation_checkpointing(monkeypatch):
+    """Recipes put activation checkpointing on the MeshContext; DDP must apply it like FSDP2 does."""
+    from nemo_automodel.components.distributed.model_parallelizer import _parallelize_ddp
+
+    model = nn.Linear(2, 2)
+    executor = Mock(return_value=model)
+    monkeypatch.setattr("nemo_automodel.components.distributed.ddp.parallelize_ddp", executor)
+
+    _parallelize_ddp(model, MeshContext(strategy_config=DDPConfig(), activation_checkpointing=True))
+
+    assert executor.call_args.args[1].activation_checkpointing is True
 
 
 @pytest.fixture(params=["default", "qwen35", "nemotron"])
