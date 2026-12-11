@@ -1170,7 +1170,12 @@ class Checkpointer:
         has_state_dict_adapter = hasattr(unwrap_ddp_model(model_state.model[0]), "state_dict_adapter")
 
         # For models that need tensor merging and don't have an adapter, try using transformers' conversion
-        if is_init_step and model_type and requires_tensor_merging(model_type) and not has_state_dict_adapter:
+        if (
+            is_init_step
+            and model_type
+            and requires_tensor_merging(model_type, unwrap_ddp_model(model_state.model[0]))
+            and not has_state_dict_adapter
+        ):
             if callable(key_mapping):
                 raise ValueError("Tensor-merging checkpoint loads require a regex key mapping, not a callable.")
             converted_state_dict = _convert_checkpoint_with_transformers(model_state.model[0], model_path, key_mapping)
@@ -1792,7 +1797,9 @@ class Checkpointer:
             # Adapters and tensor converters own their complete conversion. Standard
             # HF models also need the scoped renames declared by nested submodels.
             mapping_model = (
-                model if not hasattr(model, "state_dict_adapter") and not requires_tensor_merging(model_type) else None
+                model
+                if not hasattr(model, "state_dict_adapter") and not requires_tensor_merging(model_type, model)
+                else None
             )
             key_mapping = get_combined_key_mapping(model_type, model_key_mapping, model=mapping_model)
             # NemotronH remote code (trust_remote_code) uses backbone.* params matching checkpoint keys
@@ -2272,7 +2279,11 @@ fi
             if pre_shard_hf_state_dict_keys is None:
                 fallback_key_sizes = _collect_global_tensor_sizes(state_dict, self.pp_group)
                 pre_shard_hf_state_dict_keys = list(fallback_key_sizes)
-            if model_type and requires_tensor_merging(model_type) and not hasattr(model_part, "state_dict_adapter"):
+            if (
+                model_type
+                and requires_tensor_merging(model_type, model_part)
+                and not hasattr(model_part, "state_dict_adapter")
+            ):
                 # in this case, Transformers performed weight conversion so we will save the converted format in the checkpoint
                 num_shards = max(fqn_to_file_index_mapping.values()) if fqn_to_file_index_mapping else 1
                 fqn_to_file_index_mapping = _equally_divide_layers(num_shards, pre_shard_hf_state_dict_keys)
