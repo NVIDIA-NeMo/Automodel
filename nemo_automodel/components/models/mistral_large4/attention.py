@@ -230,10 +230,21 @@ class SequenceLayout:
         dense = tokens is not None
         return cls(positions, sequence_ids, valid, cp_mesh, key_ids, key_valid, documents[None], dense, tokens)
 
-    def allowed(self, start: int, end: int) -> torch.Tensor:
-        """Return an independent bool [query_tokens, key_tokens] causal document mask."""
+    def allowed(self, start: int, end: int, *, key_end: int | None = None) -> torch.Tensor:
+        """Return a causal document mask with shape [query_tokens, key_tokens].
+
+        Args:
+            start: First local query token.
+            end: Exclusive end of the local query range.
+            key_end: Optional exclusive global key position, limiting the mask to that prefix.
+
+        Returns:
+            Independent boolean mask over local queries and the requested global keys.
+        """
         key_doc = self.sequence_ids if self.key_sequence_ids is None else self.key_sequence_ids
         key_valid = self.valid if self.key_valid is None else self.key_valid
+        key_doc = key_doc[:key_end]
+        key_valid = key_valid[:key_end]
         rows = torch.arange(key_valid.numel(), device=self.valid.device)
         offset = 0 if self.cp_mesh is None else self.cp_mesh.get_local_rank() * self.valid.numel()
         queries = torch.arange(start, end, device=self.valid.device) + offset
@@ -453,6 +464,7 @@ class MistralLarge4Attention(nn.Module):
             out = self._sdpa_chunk(q, k, v, layout, indices, 0)
         else:
             rows_per_chunk = max(1, _SDPA_MASK_MAX_ELEMENTS // k.shape[0])
+            offset = 0 if layout.cp_mesh is None else layout.cp_mesh.get_local_rank() * q.shape[0]
             # Compiled graphs capture the dispatched operator. In eager mode, restore
             # the forward's SDPA backend explicitly during backward recomputation.
             checkpoint_context = (
@@ -461,14 +473,17 @@ class MistralLarge4Attention(nn.Module):
             outputs = []
             for chunk, query in enumerate(q.split(rows_per_chunk)):
                 start = chunk * rows_per_chunk
-                selected = None if indices is None else indices[start : start + query.shape[0]]
+                end = start + query.shape[0]
+                selected = None if indices is None else indices[start:end]
+                # Keys past the final query in this chunk are causal-masked for every row.
+                key_end = offset + end
                 # Rebuild each chunk in backward so SDPA cannot retain every chunk's attention bias.
                 outputs.append(
                     checkpoint(
                         self._sdpa_chunk,
                         query,
-                        k,
-                        v,
+                        k[:key_end],
+                        v[:key_end],
                         layout,
                         selected,
                         start,
@@ -493,8 +508,8 @@ class MistralLarge4Attention(nn.Module):
 
         Args:
             q: Chunk of local queries [query_tokens, heads, head_dim].
-            k: Global keys [key_tokens, heads, head_dim] in CP-rank order.
-            v: Global values [key_tokens, heads, value_dim] in CP-rank order.
+            k: Prefix of global keys [key_tokens, heads, head_dim] in CP-rank order.
+            v: Matching prefix of global values [key_tokens, heads, value_dim].
             layout: Local/global document, position and validity metadata as documented by SequenceLayout.
             indices: Selected global keys [query_tokens, selected_keys], with -1 padding.
                 None selects all valid causal keys in the same document.
@@ -503,13 +518,13 @@ class MistralLarge4Attention(nn.Module):
         Returns:
             Attention output [query_tokens, heads, value_dim].
         """
-        allowed = layout.allowed(start, start + q.shape[0])
+        allowed = layout.allowed(start, start + q.shape[0], key_end=k.shape[0])
         if indices is not None:
-            # Shift key indices by one so all missing slots scatter into an unused column.
+            # Reserve the first and last columns for missing slots and keys beyond the prefix.
             # Duplicate indices always write the same value.
-            selected = allowed.new_zeros((q.shape[0], k.shape[0] + 1))
-            selected.scatter_(1, indices.add(1).clamp_min_(0), True)
-            allowed.logical_and_(selected[:, 1:])
+            selected = allowed.new_zeros((q.shape[0], k.shape[0] + 2))
+            selected.scatter_(1, indices.add(1).clamp_(0, k.shape[0] + 1), True)
+            allowed.logical_and_(selected[:, 1:-1])
         return F.scaled_dot_product_attention(
             q[None].transpose(1, 2),
             k[None].transpose(1, 2),

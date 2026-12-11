@@ -283,7 +283,7 @@ def test_sparse_attention_excludes_unselected_keys_beyond_2048() -> None:
 @pytest.mark.parametrize("dense", [False, True])
 def test_long_sdpa_masks_have_bounded_storage(dense: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     length = 131_072
-    chunk_sizes: list[int] = []
+    processed = 0
 
     def check_mask(
         query: torch.Tensor,
@@ -311,10 +311,12 @@ def test_long_sdpa_masks_have_bounded_storage(dense: bool, monkeypatch: pytest.M
         Returns:
             Meta output [batch, heads, query_tokens, value_dim].
         """
+        nonlocal processed
+        processed += query.shape[-2]
+        assert key.shape[-2] == processed
         assert attn_mask is not None and attn_mask.dtype == torch.bool
         assert attn_mask.shape[-2:] == (query.shape[-2], key.shape[-2])
         assert attn_mask.untyped_storage().nbytes() <= 16 * 1024**2
-        chunk_sizes.append(query.shape[-2])
         return value.new_empty((*query.shape[:-1], value.shape[-1]))
 
     monkeypatch.setattr(F, "scaled_dot_product_attention", check_mask)
@@ -332,7 +334,7 @@ def test_long_sdpa_masks_have_bounded_storage(dense: bool, monkeypatch: pytest.M
         indices = None if dense else torch.empty(length, config.index_topk, dtype=torch.long)
         output, _, _ = attention(x, tables, layout, None, indices)
     assert output.shape == x.shape
-    assert sum(chunk_sizes) == length
+    assert processed == length
 
 
 def test_existing_loss_guard_and_padding_mask() -> None:
