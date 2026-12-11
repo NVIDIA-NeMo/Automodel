@@ -116,7 +116,7 @@ def initialize_distributed(
     backend: str,
     timeout_minutes: int = 1,
     *,
-    legacy_nccl: bool = False,
+    legacy_nccl: bool = True,
 ) -> DistInfo:
     """Initialize the torch.distributed environment and core model parallel infrastructure.
 
@@ -131,7 +131,12 @@ def initialize_distributed(
         timeout_minutes (int, optional): Timeout (in minutes) for distributed initialization. Defaults to 1.
         legacy_nccl (bool, optional): Make ``backend="nccl"`` resolve to torch's legacy
             ``ProcessGroupNCCL`` instead of the ``nccl2`` rewrite that torch 2.15 uses by
-            default. An explicit ``TORCH_DIST_USE_NCCL2`` in the environment takes precedence.
+            default. Defaults to True: MoK's workspace setup calls
+            ``dist.barrier(async_op=True).block_current_stream()``, which deadlocks on ``nccl2``
+            (pytorch/pytorch#202500, fixed by pytorch/pytorch commit d6db56f599), and ``nccl2``
+            registers every new caching-allocator segment with every communicator, which repeats
+            each step when a run near the memory limit re-creates segments. An explicit
+            ``TORCH_DIST_USE_NCCL2`` in the environment takes precedence.
 
     Returns:
         DistInfo: An instance containing the distributed environment configuration.
