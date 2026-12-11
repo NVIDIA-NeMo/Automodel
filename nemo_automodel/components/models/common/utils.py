@@ -626,6 +626,8 @@ class BackendConfig:
             numerical oracle. For Kimi K3, "fa4" runs MLA through FlashAttention 4 (varlen,
             with and without context parallelism). "fa4" requires the optional
             flash_attn.cute package; models without an FA4 path reject it.
+            For Mistral Large 4, "fa4" runs document-causal varlen attention whenever every
+            document fits the DSA top-k budget, and falls back to masked SDPA for longer documents.
         sparse_attn: Sparse-attention backend. "generic" preserves each model's
             existing sparse mask plus ``attn`` path; "msa" selects the optional
             SM100 MSA kernels a model provides for its sparse layers only.
@@ -727,8 +729,8 @@ class BackendConfig:
             mixing chain is compiled as well. Compiled numerics are allclose to eager but
             not bitwise-identical.
         compile_norm: torch.compile the fp32 RMSNorm chain of models that opt in
-            (currently Kimi K3, DeepSeek V4.1, GLM-5.3-Flash decoder/final norms and Inkling 2),
-            fusing cast/pow/mean/rsqrt/mul into one kernel.
+            (currently Kimi K3, DeepSeek V4.1, GLM-5.3-Flash decoder/final norms, Inkling 2 and
+            Mistral Large 4), fusing cast/pow/mean/rsqrt/mul into one kernel.
             Inkling 2 compiles its other FP32 chains with it as well (depth mixture, message
             controllers, short convolutions, clipping and the expert activation).
             Same lazy once-per-process pattern as ``compile_situ``; numerics are
