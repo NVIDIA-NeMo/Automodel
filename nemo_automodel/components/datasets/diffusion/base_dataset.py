@@ -16,13 +16,21 @@ import json
 import logging
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, TypedDict
 
 from torch.utils.data import Dataset
 
 from .multi_tier_bucketing import MultiTierBucketCalculator
 
 logger = logging.getLogger(__name__)
+
+
+class _BucketGroup(TypedDict):
+    indices: list[int]
+    aspect_name: str
+    aspect_ratio: float
+    resolution: tuple[int, int]
+    pixels: int
 
 
 class BaseMultiresolutionDataset(Dataset, ABC):
@@ -82,7 +90,7 @@ class BaseMultiresolutionDataset(Dataset, ABC):
         else:
             return "square"
 
-    def _group_by_bucket(self):
+    def _group_by_bucket(self) -> None:
         """Group samples by bucket (aspect_ratio + resolution)."""
         self.bucket_groups = {}
 
@@ -96,13 +104,14 @@ class BaseMultiresolutionDataset(Dataset, ABC):
             bucket_key = (aspect_name, resolution)
 
             if bucket_key not in self.bucket_groups:
-                self.bucket_groups[bucket_key] = {
+                group: _BucketGroup = {
                     "indices": [],
                     "aspect_name": aspect_name,
                     "aspect_ratio": aspect_ratio,
                     "resolution": resolution,
                     "pixels": resolution[0] * resolution[1],
                 }
+                self.bucket_groups[bucket_key] = group
 
             self.bucket_groups[bucket_key]["indices"].append(idx)
 
