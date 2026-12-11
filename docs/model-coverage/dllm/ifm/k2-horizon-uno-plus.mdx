@@ -1,0 +1,35 @@
+---
+title: "K2-Horizon-0.9B"
+description: "Train a Uno-Plus diffusion adapter, rectifier, and confidence head for K2-Horizon-0.9B with NeMo AutoModel using the checked-in recipe."
+slug: model-coverage/dllm/ifm/K2-Horizon-0.9B
+---
+
+The Uno-Plus recipe trains a diffusion LoRA adapter, a rectifier, and a confidence head on the frozen autoregressive [`IFM/K2-Horizon-0.9B`](https://huggingface.co/IFM/K2-Horizon-0.9B) checkpoint, so the same weights can draft a block of tokens in parallel and verify it losslessly.
+
+## Train K2-Horizon-0.9B Uno-Plus
+
+From the repository root, run:
+
+```bash
+uv run torchrun --nnodes=4 --nproc-per-node=8 nemo_automodel/recipes/dllm/train_ft.py \
+  -c examples/dllm_sft/k2_horizon_0p9b_uno_plus.yaml
+```
+
+## Model Reference
+
+### Model Architecture
+
+| Property | Value |
+|---|---|
+| **Task** | Diffusion Adapter Training |
+| **Architecture** | `K2HorizonForCausalLM` with Hugging Face `trust_remote_code` and the Uno-Plus objective |
+| **Parameters** | 0.9B |
+| **HF Org** | [IFM](https://huggingface.co/IFM) |
+
+## Example Model and Recipe
+
+| Model | Recipe |
+|---|---|
+| [`IFM/K2-Horizon-0.9B`](https://huggingface.co/IFM/K2-Horizon-0.9B) | [Uno-Plus LoRA](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/dllm_sft/k2_horizon_0p9b_uno_plus.yaml) |
+
+See the [dLLM Fine-Tuning Guide](/recipes-e2e-examples/dllm-fine-tuning).

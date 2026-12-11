@@ -863,6 +863,13 @@ navigation:
             contents:
               - page: "LLaDA-8B-Base"
                 path: ../../model-coverage/dllm/gsai-ml/llada.mdx
+          - section: "IFM"
+            icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRrgBAABXRUJQVlA4TKwBAAAvE8AEANXItW3r2J6v+212tm3bLplUdionlW3btu10tm0bv3kPcZfx1sk4V7BiazBs2zaMJKf7/+MZSNum2f1rfv8noJQql5BQ+ycExSRSC+GiMrPVQGqkPKY51r16Zezk5qBRbFWIwHNWx+7bcSNztL7bllskIlQp7LTtOqvOScoKOqr+McsoUUzIEzpDT+EaOWazsI1r7v9PY9NLmzwk4TmzzMvuE3dpvjXNajpGixN5iz0b6pItn7AU1XV6TAvVdIblrhRuQrVSihNm8M347ZRxWEaj/3aZ8Dwa34AjNIXaZW0ma6ct4hfZbuqU/bbcRtrompsFaTszdUhET8TDTlOdjAMZUVG9Ab9R+/aH4Am/0Wsa5PNSC6i+9oSe9zbLt5a3W/SIuiRljv69HjRdrYQ4ThaTe95SIop1Q5vtXc5cNRrG/XbXkKf/fd6aLIoJYEe0jvntnCT25v52VVJKwk16QCLCZrXJwJlsK61rcnLchljBlBAIQDFRf940GW6Zyc3txqT0MgAREA5av/n8mH5sz9hpQ2cJoeYKG5WnW6TURPkhoDz6o04FAA=="/></svg>'
+            slug: ifm
+            path: ../../model-coverage/dllm/ifm/index.mdx
+            contents:
+              - page: "K2-Horizon-0.9B"
+                path: ../../model-coverage/dllm/ifm/k2-horizon-uno-plus.mdx
           - section: "Inclusion AI"
             icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRpQCAABXRUJQVlA4TIcCAAAvE8AEAFflOLbdVnmSbP8Iq9wRHdMHw54CcgYbWWoDgm1LhqQf0cl299ja/1ps2/YkIuDItm3amuuc8/Rtq//R68hPf/wz24dr/gMgIAQBATCHMQIQAAMCqBBgEGGAzNW0NBA4GcgIAMzEIGJfQVZjDO/3xltfNA+OLv9nt9cPWuz+8SLnf4fjW/9anB5ePN4/XU+3hF15pwnTF0pdbCfHzz3PD6i7M5Z7X/smjiZp9EcX55q8Y7/6K/o7tfku+kQbv37vQ/mvqjTlF/XPotvSQkBZcHOkkmXVJl5LQRoTwcJQEQszHJmWaIAIQ1QSzBEpJz/AgUkfFn5NbxNUBBazE40AitaCUmdURI4CD0nm4NBWOGfBROAkGQjB5F80yF6sA7Qat1MYAQbNJE3xS9Ra5Bd4RvlFm2Ao6HcqFLQMDJAv8UiomlH8cx57h/l/2r+yXpG+NzP+YLu9VFzlR4F+Gn9LlYL/EvkN+B/I+FQrtvv9JzfFnQaiuYQ94BsdRa2x1LBkJRqIldqB2WY2fSptBIwD9nNqV/4d35YAWZJs01bfc+19zXefbdu2bdu2bdt+v3kwe/OI/k8A/n21SkATiERSKRuzCFwFYi+PJIFAjuRwn/0DBgEEDhJBKRGzdfi5t8sgRoLDORbCwNHpj6PJCSaVG/FG5tfK3Mz78dQ4TYw4onUP3RgKy9g8OZ0dowl4iXZi7V8PSPddeDubH6HxARdi/k6D//Li6/nSMAAZFEE2gyYKkqvegZeL1UFQFLLuayx6Egm/7o6+58u1HgoIKcqtNRmJZ8pPa1vX03VnO1LvqvIKcnaIU/xfc31Dy+NNU130b3VxfmH2ts41uLSsorzx4bayBAA="/></svg>'
             slug: inclusionai

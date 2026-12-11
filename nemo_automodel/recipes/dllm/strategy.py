@@ -32,11 +32,13 @@ from __future__ import annotations
 import bisect
 import logging
 from abc import ABC, abstractmethod
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, nullcontext
 from typing import Dict, Tuple
 
 import torch
 import torch.nn as nn
+from torch.distributed.fsdp import fully_shard
+from torch.distributed.tensor import DTensor
 
 from nemo_automodel.components._peft.lora import lora_token_gate
 from nemo_automodel.components.attention.idlm_mask import (
@@ -60,6 +62,8 @@ from nemo_automodel.components.loss.dllm_loss import (
     MDLMCrossEntropyLoss,
     SCDDLoss,
     UnoDistillLoss,
+    UnoPlusDistillLoss,
+    UnoPlusHeads,
     scdd_schedule,
 )
 
@@ -515,7 +519,7 @@ class IDLMStrategy(DLLMStrategy):
             mask_dtype = autocast_dtype or getattr(mp_policy, "param_dtype", None) or torch.float32
             block_mask = create_idlm_sdpa_mask(L, self.block_size, attn, device=device, dtype=mask_dtype)
 
-        with train_ctx(), sync_ctx, te_ctx, autocast_ctx, self._forward_context(model, noisy_input_ids):
+        with train_ctx(), sync_ctx, te_ctx, autocast_ctx, self._forward_context(model, noisy_input_ids, noise_mask):
             out = model(
                 input_ids=concat_input_ids,
                 attention_mask=block_mask,
@@ -529,16 +533,22 @@ class IDLMStrategy(DLLMStrategy):
             microbatch_loss = loss_result.total_loss
             loss_buffer.append(microbatch_loss.detach().clone())
             recipe._dllm_loss_buffer.append(loss_result.dllm_loss)
+            if loss_result.draft_correct_per_pos is not None:
+                recipe._dflash_correct_per_pos_buffer.append(loss_result.draft_correct_per_pos.detach())
+                recipe._dflash_count_per_pos_buffer.append(loss_result.draft_count_per_pos.detach())
 
             if is_train:
                 (microbatch_loss * recipe._get_dp_group_size(include_cp=True)).backward()
 
-    def _forward_context(self, model: nn.Module, noisy_input_ids: torch.Tensor) -> AbstractContextManager:
+    def _forward_context(
+        self, model: nn.Module, noisy_input_ids: torch.Tensor, noise_mask: torch.Tensor
+    ) -> AbstractContextManager:
         """Context entered around the ``[x_t | x_0]`` forward and backward; none for I-DLM.
 
         Args:
             model: The trained model part.
             noisy_input_ids: Tensor of shape [batch, sequence] holding the ``x_t`` copy.
+            noise_mask: Bool Tensor of shape [batch, sequence] marking the corrupted positions of ``x_t``.
 
         Returns:
             A context manager covering both the forward and the backward pass.
@@ -606,6 +616,15 @@ class UnoStrategy(IDLMStrategy):
         self._tokens_per_step: int | None = None
 
     def create_loss_fn(self, dllm_cfg: dict) -> nn.Module:
+        self._parse_block_config(dllm_cfg)
+        return UnoDistillLoss(
+            tv_weight=float(dllm_cfg.get("tv_weight", 1.0)),
+            kl_weight=float(dllm_cfg.get("kl_weight", 0.0)),
+            chunk_size=dllm_cfg.get("loss_chunk_size", 1024),
+        )
+
+    def _parse_block_config(self, dllm_cfg: dict) -> None:
+        """Read the fixed ``dllm.block_length`` or the ``dllm.block_curriculum``."""
         self.block_size = int(dllm_cfg.get("block_length", 1))
         curriculum = dllm_cfg.get("block_curriculum", None)
         if curriculum is not None:
@@ -613,11 +632,6 @@ class UnoStrategy(IDLMStrategy):
                 raise ValueError("Set either dllm.block_length or dllm.block_curriculum, not both.")
             self._parse_block_curriculum(curriculum)
             self.block_size = self._stage_block_sizes[0]
-        return UnoDistillLoss(
-            tv_weight=float(dllm_cfg.get("tv_weight", 1.0)),
-            kl_weight=float(dllm_cfg.get("kl_weight", 0.0)),
-            chunk_size=dllm_cfg.get("loss_chunk_size", 1024),
-        )
 
     def _parse_block_curriculum(self, curriculum) -> None:
         """Validate the curriculum and record each stage's end step.
@@ -702,8 +716,7 @@ class UnoStrategy(IDLMStrategy):
         num_noise = 0
         num_supervised = 0
         for microbatch_idx, batch in enumerate(batches):
-            # Replacement ids are drawn from [0, max(input_ids) + 1) over the whole microbatch.
-            self._noise_high = int(batch["input_ids"].max()) + 1
+            self._noise_high = self._noise_high_for(batch["input_ids"])
             noisy_input_ids, noise_mask, p_mask = recipe._apply_corruption(
                 batch["input_ids"], batch["loss_mask"], microbatch_idx=microbatch_idx
             )
@@ -714,6 +727,10 @@ class UnoStrategy(IDLMStrategy):
             num_noise += int(noise_mask.sum().item())
             num_supervised += int(batch["loss_mask"].sum().item())
         return num_noise, num_supervised
+
+    def _noise_high_for(self, input_ids: torch.Tensor) -> int:
+        """Exclusive upper bound of the replacement ids: ``max(input_ids) + 1`` over the microbatch."""
+        return int(input_ids.max()) + 1
 
     def apply_corruption(
         self, input_ids, loss_mask, mask_token_id, *, eps, block_size, half_life_ratio, generator=None
@@ -737,12 +754,15 @@ class UnoStrategy(IDLMStrategy):
             input_ids, loss_mask, self._noise_high, block_size=None, eps=1.0, generator=generator
         )
 
-    def _forward_context(self, model: nn.Module, noisy_input_ids: torch.Tensor) -> AbstractContextManager:
+    def _forward_context(
+        self, model: nn.Module, noisy_input_ids: torch.Tensor, noise_mask: torch.Tensor
+    ) -> AbstractContextManager:
         """Gate the LoRA adapter on for the ``x_t`` half of the ``[x_t | x_0]`` sequence.
 
         Args:
             model: The LoRA-patched model part.
             noisy_input_ids: Tensor of shape [batch, sequence] holding the ``x_t`` copy.
+            noise_mask: Unused; Uno gates the whole ``x_t`` copy.
 
         Returns:
             :func:`lora_token_gate` context with a bool gate of shape [batch, 2 * sequence].
@@ -764,6 +784,146 @@ class UnoStrategy(IDLMStrategy):
     ) -> DLLMLossOutput:
         return recipe.dllm_loss_fn(
             logits, noise_mask, valid_mask, seq_len=seq_len, num_diffusion_tokens=num_diffusion_tokens
+        )
+
+
+class UnoPlusStrategy(UnoStrategy):
+    """Strategy for Uno-Plus adapter training (https://github.com/MBZUAI-IFM/uno-plus).
+
+    Uno-Plus trains the Uno adapter together with a causal rectifier and a confidence head
+    (:class:`UnoPlusHeads`), following the Uno-Plus reference trainer (``xllm/training/dense.py``).
+    It differs from :class:`UnoStrategy` as follows:
+
+    - The adapter is gated on for the noisy response tokens only; prompt tokens in ``x_t`` run the base path.
+    - Replacement tokens are drawn uniformly from the full vocabulary.
+    - The rectifier correction is added to the draft logits at position ``i`` when token ``i + 1`` is supervised
+      and ``i`` is not the last position of its block. The confidence head learns ``1 - TV / 2`` on the rows whose
+      next token is supervised. See :class:`UnoPlusDistillLoss`.
+    - The optimizer state and the LR schedule, warmup included, restart at every block-curriculum stage.
+    - Losses are per-microbatch means, averaged over microbatches and data-parallel ranks.
+
+    The heads are attached to the model as ``uno_plus_heads`` (sharded like the model under FSDP2), so they are
+    trained, clipped and checkpointed with the adapter. ``draft_acc_k{k}`` logs the acceptance probability
+    ``1 - TV / 2`` at block offset ``k - 1``.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.heads: UnoPlusHeads | None = None
+        self._rectifier_rank = 256
+        self._num_microbatches = 1
+        self._last_restart_step: int | None = None
+        self._lm_head_input: torch.Tensor | None = None
+
+    def create_loss_fn(self, dllm_cfg: dict) -> nn.Module:
+        self._parse_block_config(dllm_cfg)
+        self._rectifier_rank = int(dllm_cfg.get("rectifier_rank", 256))
+        return UnoPlusDistillLoss(
+            confidence_weight=float(dllm_cfg.get("confidence_weight", 1.0)),
+            chunk_size=dllm_cfg.get("loss_chunk_size", 1024),
+        )
+
+    def setup_extra(self, recipe) -> None:
+        """Run the Uno checks, then attach the heads to the model and add them to the optimizer."""
+        super().setup_extra(recipe)
+        model = recipe.model_parts[0]
+        config = model.config
+        self.heads = UnoPlusHeads(
+            config.vocab_size, config.hidden_size, self._rectifier_rank, seed=int(recipe.cfg.get("seed", 42))
+        ).to(recipe.dist_env.device)
+        trained = next(p for p in model.parameters() if p.requires_grad)
+        if isinstance(trained, DTensor):
+            fully_shard(self.heads, mesh=trained.device_mesh, mp_policy=recipe.distributed_config.mp_policy)
+        model.uno_plus_heads = self.heads
+        recipe.optimizer[0].add_param_group({"params": list(self.heads.parameters())})
+        for scheduler in recipe.lr_scheduler or []:
+            scheduler.step(0)  # sets the scheduled LR on the new group too
+
+    def pre_step(self, recipe, batches) -> tuple[int, int]:
+        """Restart the optimizer at a curriculum stage boundary, then pick the block size and corrupt."""
+        step = int(recipe.step_scheduler.step)
+        if step in self._stage_end_steps[:-1] and step != self._last_restart_step:
+            logger.info("Uno-Plus: restarting the optimizer state and LR schedule at step %d", step)
+            for optimizer in recipe.optimizer:
+                optimizer.state.clear()
+            for scheduler in recipe.lr_scheduler or []:
+                scheduler.num_steps = 0
+                scheduler.step(0)
+            self._last_restart_step = step
+        self._num_microbatches = len(batches)
+        return super().pre_step(recipe, batches)
+
+    def _noise_high_for(self, input_ids: torch.Tensor) -> int:
+        """Exclusive upper bound of the replacement ids: the vocabulary size.
+
+        Args:
+            input_ids: Unused; Tensor of shape [batch, sequence].
+        """
+        return self.heads.markov_w1.num_embeddings
+
+    def _forward_context(
+        self, model: nn.Module, noisy_input_ids: torch.Tensor, noise_mask: torch.Tensor
+    ) -> AbstractContextManager:
+        """Gate the adapter on for the noisy response tokens and capture the LM-head input for the heads.
+
+        Args:
+            model: The LoRA-patched model part.
+            noisy_input_ids: Tensor of shape [batch, sequence] holding the ``x_t`` copy.
+            noise_mask: Bool Tensor of shape [batch, sequence] marking the corrupted response tokens of ``x_t``.
+
+        Returns:
+            A context covering the forward and backward that installs the gate of shape [batch, 2 * sequence]
+            and the LM-head input hook.
+        """
+        stack = ExitStack()
+        stack.enter_context(lora_token_gate(model, torch.cat([noise_mask, torch.zeros_like(noise_mask)], dim=1)))
+        handle = model.get_output_embeddings().register_forward_pre_hook(self._capture_lm_head_input)
+        stack.callback(handle.remove)
+        return stack
+
+    def _capture_lm_head_input(self, module: nn.Module, args: tuple[torch.Tensor, ...]) -> None:
+        """Forward pre-hook on the LM head.
+
+        Args:
+            module: The LM head.
+            args: Its positional inputs; ``args[0]`` is the final normalized hidden state, Tensor of shape
+                [batch, 2 * sequence, hidden].
+        """
+        self._lm_head_input = args[0]
+
+    def _compute_loss(
+        self,
+        recipe,
+        logits: torch.Tensor,
+        clean_input_ids: torch.Tensor,
+        noise_mask: torch.Tensor,
+        valid_mask: torch.Tensor,
+        *,
+        seq_len: int,
+        num_diffusion_tokens: int,
+    ) -> DLLMLossOutput:
+        """Select the response rows of both halves and score them with :class:`UnoPlusDistillLoss`.
+
+        Args and return value as in :meth:`IDLMStrategy._compute_loss`; ``num_diffusion_tokens`` is unused
+        because Uno-Plus averages over each microbatch's own response rows.
+        """
+        rows = noise_mask.bool() & valid_mask.bool()
+        next_supervised = torch.zeros_like(rows)
+        next_supervised[:, :-1] = rows[:, 1:]
+        next_supervised = next_supervised[rows]
+        block_positions = (torch.arange(seq_len, device=rows.device) % self.block_size).expand_as(rows)[rows]
+        correction, confidence_logits = self.heads(self._lm_head_input[:, :seq_len][rows], clean_input_ids[rows])
+        self._lm_head_input = None
+        return recipe.dllm_loss_fn(
+            logits[:, :seq_len][rows],
+            logits[:, seq_len:][rows].detach(),
+            correction,
+            next_supervised & (block_positions != self.block_size - 1),
+            confidence_logits,
+            next_supervised,
+            block_positions,
+            block_size=self.block_size,
+            loss_scale=1.0 / (self._num_microbatches * recipe._get_dp_group_size(include_cp=True)),
         )
 
 
@@ -1429,6 +1589,7 @@ DLLM_STRATEGIES: Dict[str, type] = {
     "hybrid": HybridStrategy,
     "idlm": IDLMStrategy,
     "uno": UnoStrategy,
+    "uno_plus": UnoPlusStrategy,
     "dflash": DFlashStrategy,
     "block_diffusion": BlockDiffusionStrategy,
 }
