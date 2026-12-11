@@ -223,6 +223,7 @@ def _load_modular_pipeline(
     diffusers<0.41 keeps the Hub repo ID with ``revision=None`` on component specs, so
     ``load_components()`` resolves the default branch instead of the local snapshot or copy.
     External and pinned components inherit Hub access options, never the parent repo's revision.
+    Components at a repo root load from the repo and revision the index names (see below).
     """
     import diffusers
     from diffusers import ModularPipeline
@@ -241,13 +242,28 @@ def _load_modular_pipeline(
     kwargs.update(hub_access)
     pipe = ModularPipeline.from_pretrained(model_dir, **kwargs)
 
+    # A pipeline keeps its own components in subfolders, so a component at a repo root (empty
+    # subfolder) comes from another repo, like FLUX.3's prompt upsampler from
+    # black-forest-labs/flux-3-image-klein-pup. diffusers>=0.41 still binds it to model_dir when
+    # that root holds any weight file (FLUX.3 klein-base keeps BFL-format model.safetensors there).
+    model_path = Path(model_dir)
+    index = json.loads((model_path / "modular_model_index.json").read_text())
+    root_specs = {
+        name: entry[2]
+        for name, entry in index.items()
+        if isinstance(entry, list)
+        and len(entry) == 3
+        and not entry[2].get("subfolder")
+        and entry[2].get("pretrained_model_name_or_path")
+    }
+    component_paths = {name: spec["pretrained_model_name_or_path"] for name, spec in root_specs.items()}
+    component_revisions = {name: spec.get("revision") for name, spec in root_specs.items()}
+
     # diffusers 0.40 added `dtype` and deprecated `torch_dtype` (removed in 1.0);
     # diffusers 0.41 added local-component resolution in `ModularPipeline.__init__`.
     # Remove both branches once pyproject.toml requires diffusers>=0.41.
     diffusers_version = Version(diffusers.__version__)
-    local_paths: dict[str, str] = {}
     if diffusers_version < Version("0.41.0"):
-        model_path = Path(model_dir)
         for name in pipe.pretrained_component_names:
             spec = pipe.get_component_spec(name)
             if (
@@ -256,7 +272,7 @@ def _load_modular_pipeline(
                 and spec.subfolder
                 and (model_path / spec.subfolder).is_dir()
             ):
-                local_paths[name] = model_dir
+                component_paths[name] = model_dir
 
     dtype_key = "dtype" if diffusers_version >= Version("0.40.0") else "torch_dtype"
     # The FLUX.3 image VAE was trained in FP32. Keep that precision
@@ -264,7 +280,8 @@ def _load_modular_pipeline(
     pipe.load_components(
         **hub_access,
         **{dtype_key: {"default": torch_dtype, "vae": torch.float32}},
-        **({"pretrained_model_name_or_path": local_paths} if local_paths else {}),
+        pretrained_model_name_or_path=component_paths,
+        revision=component_revisions,
     )
     return pipe
 
