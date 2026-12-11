@@ -32,9 +32,12 @@ RUN_DIR=$(mktemp -d)
 cleanup() { rm -rf "$RUN_DIR"; }
 trap cleanup EXIT
 
+# Four 32-wide heads match the HybridEP dispatch width of the ERNIE fixture.
 COMMON_ARGS=(
     --config tests/functional_tests/parallelism/qwen3_5_moe_proxy.yaml
     --model.dtype float32
+    --model.config.hidden_size 128
+    --model.config.num_attention_heads 4
     --model.backend.experts te
     --model.backend.dispatcher hybridep
     --optimizer.foreach false
