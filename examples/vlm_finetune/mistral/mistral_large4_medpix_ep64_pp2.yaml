@@ -138,6 +138,8 @@ ci:
   cluster_tag: gb200
   nodes: 32
   time: "04:00:00"
+  # A GBS-2048 step takes ~10.7 min, so the default 50 steps cannot finish in 4 h.
+  max_steps: 10
   env_vars:
     SBATCH_SEGMENT_SIZE: "16"
     PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
