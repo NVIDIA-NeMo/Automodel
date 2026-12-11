@@ -51,6 +51,7 @@ from nemo_automodel.components.models.nemotron4.cp import (
 from nemo_automodel.components.models.nemotron4.gdp import Nemotron4PackedRows
 from nemo_automodel.components.models.nemotron4.layers import (
     Nemotron4Block,
+    Nemotron4Indexer,
     Nemotron4ShortcutMoEBlock,
     Nemotron4WideResidualRead,
     block_stream_regions,
@@ -248,6 +249,8 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
         logits_dtype: torch.dtype | None = torch.float32,
         build_vision_tower: bool = False,
         mtp_loss_scaling_factor: float = 0.1,
+        indexer_loss_coeff: float | None = None,
+        indexer_use_sparse_loss: bool = False,
     ) -> Nemotron4ForConditionalGeneration:
         """Construct from the config resolved by AutoModel's public loader."""
         return cls(
@@ -256,6 +259,8 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
             logits_dtype=logits_dtype,
             build_vision_tower=build_vision_tower,
             mtp_loss_scaling_factor=mtp_loss_scaling_factor,
+            indexer_loss_coeff=indexer_loss_coeff,
+            indexer_use_sparse_loss=indexer_use_sparse_loss,
         )
 
     def __init__(
@@ -266,6 +271,8 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
         logits_dtype: torch.dtype | None = torch.float32,
         build_vision_tower: bool = False,
         mtp_loss_scaling_factor: float = 0.1,
+        indexer_loss_coeff: float | None = None,
+        indexer_use_sparse_loss: bool = False,
     ) -> None:
         """Build the text decoder and, on request, the vision tower and the multimodal projector.
 
@@ -278,9 +285,15 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
                 all ranks take part in the tower's FSDP exchanges.
             mtp_loss_scaling_factor: Weight of the summed losses of the multi-token prediction depths, each
                 depth weighted by this value divided by the number of depths.
+            indexer_loss_coeff: Weight of the loss that trains the indexer of sparse attention, in every
+                attention layer, to predict the attention weights. None or 0 disables the loss and freezes
+                the indexer.
+            indexer_use_sparse_loss: Compare the indexer and the attention over the selected keys of every
+                query instead of all the keys it may see.
 
         Raises:
-            ValueError: If ``build_vision_tower`` is set and the configuration has no ``vision_config``.
+            ValueError: If ``build_vision_tower`` is set and the configuration has no ``vision_config``, or
+                ``indexer_loss_coeff`` is negative or set without sparse attention (``index_topk``).
         """
         super().__init__()
         if build_vision_tower and not config.vision_config:
@@ -309,6 +322,14 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
         self.mtp = None
         if self.mtp_config.enabled:
             self.mtp = nemotron4_mtp(text_config, self.moe_config, backend, dtype, self.mtp_config)
+        if indexer_loss_coeff is not None and indexer_loss_coeff < 0:
+            raise ValueError(f"Nemotron 4 indexer_loss_coeff must not be negative, got {indexer_loss_coeff}")
+        if indexer_loss_coeff:
+            if text_config.index_topk is None:
+                raise ValueError("The Nemotron 4 indexer loss (indexer_loss_coeff) needs sparse attention (index_topk)")
+            for module in self.modules():
+                if isinstance(module, Nemotron4Indexer):
+                    module.enable_loss(indexer_loss_coeff, indexer_use_sparse_loss)
         if self.backend.enable_hf_state_dict_adapter:
             self.state_dict_adapter = Nemotron4StateDictAdapter(
                 keep_vision=build_vision_tower, keep_mtp=self.mtp is not None

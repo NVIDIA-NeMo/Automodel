@@ -35,8 +35,13 @@ from nemo_automodel.components.models.nemotron4.gdp import Nemotron4GDPMixer, Ne
 from nemo_automodel.components.models.nemotron4.moe import Nemotron4MLP, Nemotron4MoE
 from nemo_automodel.components.models.nemotron4.regions import StreamRegions, stream_regions
 from nemo_automodel.components.moe.config import MoEConfig
+from nemo_automodel.components.moe.megatron.moe_utils import MoEAuxLossAutoScaler
 
 _ATTENTION_BACKENDS = ("sdpa", "fa4", "te")
+# Floor inside the logarithms of the indexer loss.
+_INDEXER_LOSS_EPS = 1e-10
+# Attention heads whose scores the indexer loss holds at once: [batch, heads, sequence, sequence] in FP32.
+_INDEXER_LOSS_HEADS = 4
 
 
 class Nemotron4WideResidualRead(nn.Module):
@@ -158,10 +163,10 @@ def block_stream_regions(config: Nemotron4TextConfig, backend: BackendConfig) ->
 
 
 class Nemotron4IndexerProjection(nn.Module):
-    """Frozen weight of one indexer projection, under the checkpoint's name ``weight``.
+    """Weight of one indexer projection, under the checkpoint's name ``weight``.
 
-    Not an ``nn.Linear``, so that a LoRA pattern such as ``*_proj`` attaches no adapter to a projection that
-    no loss reaches.
+    Frozen unless the indexer loss is enabled. Not an ``nn.Linear``, so that a LoRA pattern such as ``*_proj``
+    attaches no adapter to a projection that the language-model loss does not reach.
     """
 
     def __init__(self, in_features: int, out_features: int, dtype: torch.dtype) -> None:
@@ -180,14 +185,20 @@ class Nemotron4Indexer(nn.Module):
     The score of a query and a key is the plain dot product of the two projections, accumulated in FP32 from
     projections computed in the model dtype. All attention heads share the selection.
 
-    The indexer is frozen in fine-tuning. The selection is a set of indices, so the language-model loss sends
-    no gradient into the projections, and the loss that trains them (the divergence between the indexer scores
-    and the attention weights) is not implemented.
+    The selection is a set of indices, so the language-model loss sends no gradient into the projections.
+    They are frozen unless ``enable_loss`` sets a coefficient; ``loss`` then trains them to predict the
+    attention weights.
     """
 
     def __init__(self, config: Nemotron4TextConfig, dtype: torch.dtype) -> None:
         super().__init__()
         self.index_topk = config.index_topk
+        self.score_scale = config.index_head_dim**-0.5
+        self.attention_scale = config.head_dim**-0.5
+        self.loss_coeff = 0.0
+        self.use_sparse_loss = False
+        # The divergence of the last training forward, before the coefficient; None until then.
+        self.last_loss: torch.Tensor | None = None
         self.q_proj = Nemotron4IndexerProjection(config.hidden_size, config.index_head_dim, dtype)
         self.k_proj = Nemotron4IndexerProjection(config.hidden_size, config.index_head_dim, dtype)
 
@@ -219,6 +230,81 @@ class Nemotron4Indexer(nn.Module):
         # A query with fewer visible keys than ``index_topk`` also picked hidden ones; they are dropped here.
         return torch.zeros_like(scores, dtype=torch.bool).scatter_(-1, kept, True) & visible
 
+    def enable_loss(self, coeff: float, use_sparse_loss: bool) -> None:
+        """Make the projections trainable by ``loss``.
+
+        Args:
+            coeff: Positive weight of the loss.
+            use_sparse_loss: Compare the two distributions over the selected keys instead of all visible keys.
+        """
+        self.loss_coeff = coeff
+        self.use_sparse_loss = use_sparse_loss
+        self.requires_grad_(True)
+
+    def loss(
+        self,
+        hidden_states: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        visible: torch.Tensor,
+        selected: torch.Tensor,
+        valid: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Divergence of the indexer's key distribution from the attention weights, times the coefficient.
+
+        For every query the target is the softmax of the attention scores, summed over the heads and
+        normalized; the prediction is the softmax of the indexer scores divided by ``sqrt(index_head_dim)``.
+        Inputs and target are detached: the gradient reaches the two projections only. The score tensors are
+        [batch, sequence, sequence], so the loss is for rows of a few thousand tokens.
+
+        Args:
+            hidden_states: Tensor of shape [batch, sequence, hidden]: the input of the attention.
+            query: Attention queries of shape [batch, sequence, heads, head_dim].
+            key: Attention keys of shape [batch, sequence, key_heads, head_dim].
+            visible: Boolean tensor of shape [batch or 1, sequence, sequence], true where the query (second
+                axis) may attend the key (last axis).
+            selected: Boolean tensor of the same shape: the keys the attention keeps. The sparse loss takes
+                both distributions over them, the dense loss over ``visible``.
+            valid: Optional boolean tensor of shape [batch, sequence], true for the queries that count.
+
+        Returns:
+            FP32 scalar: the Kullback-Leibler divergence summed over the keys and averaged over the valid
+            queries, times the coefficient.
+
+        Raises:
+            RuntimeError: If the projections are frozen, as under a PEFT method.
+        """
+        if not self.q_proj.weight.requires_grad:
+            raise RuntimeError(
+                "The Nemotron 4 indexer loss (indexer_loss_coeff) trains the indexer projections, but the base "
+                "weights, the indexer included, are frozen (a PEFT recipe freezes them)"
+            )
+        keys = selected if self.use_sparse_loss else visible
+        hidden_states = hidden_states.detach()
+        with torch.autocast(device_type=hidden_states.device.type, enabled=False):
+            scores = torch.matmul(
+                self.q_proj(hidden_states).float(), self.k_proj(hidden_states).float().transpose(-1, -2)
+            )
+            predicted = torch.softmax((scores * self.score_scale).masked_fill(~keys, float("-inf")), dim=-1)
+            with torch.no_grad():
+                target = torch.zeros_like(predicted)
+                groups = key.shape[2]
+                # [batch, key_heads, heads per key head, sequence, head_dim]
+                heads = query.unflatten(2, (groups, -1)).permute(0, 2, 3, 1, 4)
+                for group in range(groups):
+                    group_keys = key[:, :, group].float().transpose(-1, -2).unsqueeze(1)
+                    for chunk in heads[:, group].split(_INDEXER_LOSS_HEADS, dim=1):
+                        # [batch, heads of the chunk, sequence, sequence]
+                        attention = torch.matmul(chunk.float(), group_keys) * self.attention_scale
+                        attention = attention.masked_fill_(~keys.unsqueeze(1), float("-inf"))
+                        target += torch.softmax(attention, dim=-1).sum(dim=1)
+                target /= target.sum(dim=-1, keepdim=True)
+            divergence = target * (torch.log(target + _INDEXER_LOSS_EPS) - torch.log(predicted + _INDEXER_LOSS_EPS))
+            divergence = divergence.sum(dim=-1)
+            mean = divergence.mean() if valid is None else (divergence * valid).sum() / valid.sum().clamp_min(1)
+        self.last_loss = mean.detach()
+        return mean * self.loss_coeff
+
 
 class Nemotron4Attention(nn.Module):
     """Causal grouped-query attention without positional encoding.
@@ -230,6 +316,13 @@ class Nemotron4Attention(nn.Module):
     no query can have more than ``index_topk`` visible keys, where the selection keeps every key: rows of one
     document no longer than ``index_topk``, and packed rows whose documents are all that short. They refuse
     anything else and never run a longer document densely.
+
+    With the indexer loss enabled (``Nemotron4Indexer.enable_loss``) a training forward attaches the loss to
+    the output through ``MoEAuxLossAutoScaler``: the backward pass of the language-model loss then also runs
+    the backward pass of the indexer loss. That is the mechanism of the MoE balancing loss, another loss that
+    a layer computes from its own input and that no output of the model carries; the recipes set its scale
+    every step (``BaseRecipe._set_moe_aux_loss_backward_scale``), which makes the gradient that of the
+    indexer loss averaged over the model forwards of the optimizer step.
     """
 
     def __init__(self, config: Nemotron4TextConfig, backend: BackendConfig, dtype: torch.dtype) -> None:
@@ -279,11 +372,21 @@ class Nemotron4Attention(nn.Module):
         """
         batch, sequence, _ = hidden_states.shape
         indexer_input = hidden_states
+        train_indexer = (
+            self.indexer is not None and self.indexer.loss_coeff > 0 and self.training and torch.is_grad_enabled()
+        )
         query = self.q_proj(hidden_states).view(batch, sequence, self.num_heads, self.head_dim)
         key = self.k_proj(hidden_states).view(batch, sequence, self.num_kv_heads, self.head_dim)
         value = self.v_proj(hidden_states).view(batch, sequence, self.num_kv_heads, self.head_dim)
         attn = self.backend.attn
         cp = None if rows is None else rows.cp
+        if train_indexer:
+            if cp is not None:
+                raise NotImplementedError(
+                    "The Nemotron 4 indexer loss (indexer_loss_coeff) is not implemented with context "
+                    "parallelism: its target sums the attention weights of all heads, which the ranks share out"
+                )
+            loss_query, loss_key = query.detach(), key.detach()
         if cp is not None:
             # Every rank attends over the whole rows for its share of the query heads, with the keys and values
             # of the key heads they read.
@@ -314,19 +417,22 @@ class Nemotron4Attention(nn.Module):
             # host synchronization.
             torch._assert_async((rows.offsets[1::2] - rows.offsets[:-1:2] <= self.indexer.index_topk).all(), refusal)
             sparse = False
-        if rows is None and not sparse:
-            query, key, value, kwargs = preprocess_args_and_kwargs_for_attn(query, key, value, attention_mask, attn)
-        elif attn == "sdpa":
+        indexer_loss = None
+        if train_indexer or (attn == "sdpa" and (sparse or rows is not None)):
             if rows is not None:
                 # Two tokens share a segment when it starts at the same row index; the mask is causal inside it.
                 start = torch.arange(sequence, device=hidden_states.device) - rows.position
-                mask = (start.unsqueeze(-1) == start.unsqueeze(-2)).tril()
+                visible = (start.unsqueeze(-1) == start.unsqueeze(-2)).tril()
             else:
-                mask = torch.ones(1, sequence, sequence, dtype=torch.bool, device=hidden_states.device).tril()
+                visible = torch.ones(1, sequence, sequence, dtype=torch.bool, device=hidden_states.device).tril()
                 if attention_mask is not None:
-                    mask = mask & attention_mask.bool().unsqueeze(1)
-            if sparse:
-                mask = self.indexer(indexer_input, mask, cp)
+                    visible = visible & attention_mask.bool().unsqueeze(1)
+            mask = self.indexer(indexer_input, visible, cp) if sparse else visible
+            if train_indexer:
+                indexer_loss = self.indexer.loss(indexer_input, loss_query, loss_key, visible, mask, attention_mask)
+        if rows is None and not sparse:
+            query, key, value, kwargs = preprocess_args_and_kwargs_for_attn(query, key, value, attention_mask, attn)
+        elif attn == "sdpa":
             query, key, value, kwargs = preprocess_args_and_kwargs_for_attn(query, key, value, mask.unsqueeze(1), attn)
         else:
             if attn == "te":
@@ -340,7 +446,10 @@ class Nemotron4Attention(nn.Module):
         if cp is not None:
             output = heads_to_sequence(output.reshape(batch, sequence, -1, self.head_dim), cp)
             sequence = output.shape[1]
-        return self.o_proj(output.reshape(batch, sequence, self.num_heads * self.head_dim))
+        output = self.o_proj(output.reshape(batch, sequence, self.num_heads * self.head_dim))
+        if indexer_loss is not None:
+            output = MoEAuxLossAutoScaler.apply(output, indexer_loss)
+        return output
 
 
 # The expert parallelizer prepares context parallelism block by block: it wires the attention of the layer types

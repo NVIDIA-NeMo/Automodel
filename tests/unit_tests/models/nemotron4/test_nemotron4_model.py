@@ -44,7 +44,9 @@ from nemo_automodel.components.models.nemotron4.gdp import (
 )
 from nemo_automodel.components.models.nemotron4.layers import Nemotron4Attention, Nemotron4Indexer
 from nemo_automodel.components.models.nemotron4.model import Nemotron4ForConditionalGeneration
+from nemo_automodel.components.moe.megatron.moe_utils import MoEAuxLossAutoScaler
 from nemo_automodel.components.moe.parallelizer import apply_fsdp
+from nemo_automodel.recipes.base_recipe import BaseRecipe
 
 LAYER_TYPES: list[LayerType] = [
     "linear_attention",
@@ -913,6 +915,197 @@ def test_segment_kernels_run_sparse_attention_for_short_documents_only(monkeypat
         model(input_ids, seq_lens=long, seq_lens_padded=long)
     with pytest.raises(ValueError, match="use attn: sdpa"):
         model(input_ids[:, :5])
+
+
+def _oracle_indexer_loss(
+    sd: dict[str, torch.Tensor],
+    prefix: str,
+    cfg: Nemotron4TextConfig,
+    x: torch.Tensor,
+    index_q: torch.Tensor,
+    index_k: torch.Tensor,
+    documents: list[list[tuple[int, int]]],
+    sparse: bool,
+) -> torch.Tensor:
+    """Indexer loss of one attention layer before the coefficient, query by query in FP64.
+
+    x: [batch, sequence, hidden], the input of the attention; index_q, index_k: [index_head_dim, hidden];
+    documents: per row the (start, length) of its documents. Returns the mean over the document tokens of
+    KL(attention weights averaged over the heads || softmax of the indexer scores / sqrt(index_head_dim)), both
+    over the earlier keys of the query's document, or over its index_topk best-scored ones for the sparse loss.
+    """
+    heads, kv_heads, dim = cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim
+    terms = []
+    for row, spans in enumerate(documents):
+        q = (x[row] @ sd[prefix + "q_proj.weight"].T).reshape(-1, heads, dim)
+        k = (x[row] @ sd[prefix + "k_proj.weight"].T).reshape(-1, kv_heads, dim)
+        student_q, student_k = x[row] @ index_q.T, x[row] @ index_k.T
+        for start, length in spans:
+            for t in range(start, start + length):
+                keys = list(range(start, t + 1))
+                scores = torch.stack([student_q[t] @ student_k[key] for key in keys])
+                if sparse:
+                    order = sorted(range(len(keys)), key=lambda i: scores[i].item(), reverse=True)[: cfg.index_topk]
+                    keys, scores = [keys[i] for i in order], scores[order]
+                student = torch.softmax(scores / math.sqrt(cfg.index_head_dim), dim=0)
+                teacher = sum(
+                    torch.softmax(
+                        torch.stack([q[t, h] @ k[key, h // (heads // kv_heads)] for key in keys]) / dim**0.5, 0
+                    )
+                    for h in range(heads)
+                )
+                teacher = teacher / teacher.sum()
+                terms.append((teacher * (torch.log(teacher + 1e-10) - torch.log(student + 1e-10))).sum())
+    return torch.stack(terms).mean()
+
+
+def _loss_over_padding(monkeypatch: pytest.MonkeyPatch) -> None:
+    loss = Nemotron4Indexer.loss
+    monkeypatch.setattr(
+        Nemotron4Indexer, "loss", lambda self, h, q, k, vis, sel, valid: loss(self, h, q, k, vis, sel, None)
+    )
+
+
+def _loss_across_documents(monkeypatch: pytest.MonkeyPatch) -> None:
+    loss = Nemotron4Indexer.loss
+
+    def row_causal(self, h, q, k, vis, sel, valid):  # noqa: ANN001, ANN202
+        return loss(self, h, q, k, torch.ones_like(vis).tril(), torch.ones_like(sel).tril(), valid)
+
+    monkeypatch.setattr(Nemotron4Indexer, "loss", row_causal)
+
+
+def _loss_of_the_other_variant(monkeypatch: pytest.MonkeyPatch) -> None:
+    loss = Nemotron4Indexer.loss
+
+    def other(self, h, q, k, vis, sel, valid):  # noqa: ANN001, ANN202
+        self.use_sparse_loss = not self.use_sparse_loss
+        try:
+            return loss(self, h, q, k, vis, sel, valid)
+        finally:
+            self.use_sparse_loss = not self.use_sparse_loss
+
+    monkeypatch.setattr(Nemotron4Indexer, "loss", other)
+
+
+@pytest.mark.parametrize("sparse", [False, True], ids=["dense_loss", "sparse_loss"])
+@pytest.mark.parametrize(
+    "defect",
+    [None, _loss_over_padding, _loss_across_documents, _loss_of_the_other_variant],
+    ids=["model", "padding_counted", "document_mask_missing", "other_variant"],
+)
+def test_indexer_loss_matches_fp64_oracle_over_an_accumulated_step(
+    sparse: bool, defect: Callable[[pytest.MonkeyPatch], None] | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two microbatches of packed rows with padding; four keys per query, documents of up to 9 tokens.
+
+    The step is the recipe's: the scale of auxiliary losses set by ``BaseRecipe`` and a backward pass of every
+    microbatch's language-model loss, summed over its tokens and divided by the label tokens of the step. The
+    gradient of the indexer projections must be that of ``coefficient * mean over the microbatches of the
+    layer's divergence``, and the language-model loss must add nothing to it.
+    """
+    coeff = 0.7
+    model = make_model(index_topk=4, index_head_dim=6).train()
+    attention = model.model.language_model.layers["2"].self_attn
+    attention.indexer.enable_loss(coeff, sparse)
+    assert all(weight.requires_grad for weight in attention.indexer.parameters())
+    cfg = model.config.text_config
+    microbatches = [
+        (torch.tensor([[3, 9, 5], [6, 2, -1000]]), torch.tensor([[3, 11, 5], [6, 2, -1000]]), 21),
+        (torch.tensor([[7, 4]]), torch.tensor([[7, 4]]), 13),
+    ]
+    captured = []
+    hook = attention.register_forward_hook(lambda module, args, output: captured.append(args[0].detach().double()))
+    if defect is not None:
+        defect(monkeypatch)
+    recipe = types.SimpleNamespace(pp_enabled=False, _get_cp_group_size=lambda: 1)
+    BaseRecipe._set_moe_aux_loss_backward_scale(recipe, num_batches=len(microbatches), num_label_tokens=36)
+    values = []
+    for index, (seq_lens, spans, sequence) in enumerate(microbatches):
+        input_ids = torch.randint(0, 97, (seq_lens.shape[0], sequence), generator=torch.Generator().manual_seed(index))
+        logits = model(input_ids, seq_lens=seq_lens, seq_lens_padded=spans).logits
+        values.append(attention.indexer.last_loss)
+        (F.cross_entropy(logits.flatten(0, 1), input_ids.flatten(), reduction="sum") / 36).backward()
+    hook.remove()
+    monkeypatch.undo()
+    MoEAuxLossAutoScaler.main_loss_backward_scale = None
+
+    sd = {k: v.detach().double() for k, v in model.state_dict_adapter.to_hf(model.state_dict()).items()}
+    prefix = "model.language_model.layers.2.self_attn."
+    index_q = sd[prefix + "indexer.q_proj.weight"].clone().requires_grad_(True)
+    index_k = sd[prefix + "indexer.k_proj.weight"].clone().requires_grad_(True)
+    expected = []
+    for x, (seq_lens, spans, _sequence) in zip(captured, microbatches):
+        starts = (spans.clamp_min(0).cumsum(-1) - spans.clamp_min(0)).tolist()
+        documents = [
+            [(start, length) for start, length in zip(row_starts, row) if length > 0]
+            for row_starts, row in zip(starts, seq_lens.tolist())
+        ]
+        expected.append(_oracle_indexer_loss(sd, prefix, cfg, x, index_q, index_k, documents, sparse))
+    (coeff * torch.stack(expected).mean()).backward()
+    right = defect is None
+    for value, reference in zip(values, expected):
+        assert (abs(value.item() - reference.item()) <= 1e-5 * reference.item()) == right
+    for weight, reference in ((attention.indexer.q_proj.weight, index_q), (attention.indexer.k_proj.weight, index_k)):
+        assert ((weight.grad.double() - reference.grad).norm() <= 1e-4 * reference.grad.norm()) == right
+    if right:
+        # The sparse and the dense loss differ on these rows, and no other parameter gets the loss's gradient:
+        # without the language-model loss every other gradient is zero.
+        first_row = [[(0, 3), (3, 9)]]
+        variants = [
+            _oracle_indexer_loss(sd, prefix, cfg, captured[0], index_q, index_k, first_row, variant).item()
+            for variant in (False, True)
+        ]
+        assert abs(variants[0] - variants[1]) > 1e-3
+        input_ids = torch.randint(0, 97, (1, 9), generator=torch.Generator().manual_seed(3))
+        model.zero_grad()
+        (model(input_ids).logits.sum() * 0.0).backward()
+        gradients = {name: weight.grad for name, weight in model.named_parameters() if weight.grad is not None}
+        assert all((".indexer." in name) == bool(gradient.abs().max() > 0) for name, gradient in gradients.items())
+        assert sum(".indexer." in name for name in gradients) == 2
+        # A pipeline stage that holds the layer attaches the same loss to the streams it hands on.
+        stage = _pipeline_stages(model, 2)[0]
+        stage.zero_grad()
+        (stage(input_ids).logits.sum() * 0.0).backward()
+        staged = stage.model.language_model.layers["2"].self_attn.indexer
+        assert torch.equal(staged.q_proj.weight.grad, attention.indexer.q_proj.weight.grad)
+
+
+def test_indexer_loss_is_refused_where_it_cannot_train(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = Nemotron4Config(text_config=tiny_text_config(index_topk=4), dtype="float32")
+    backend = BackendConfig(attn="sdpa", linear="torch", rms_norm="torch_fp32", experts="torch", dispatcher="torch")
+    with pytest.raises(ValueError, match="needs sparse attention"):
+        Nemotron4ForConditionalGeneration(
+            Nemotron4Config(text_config=tiny_text_config()), backend, indexer_loss_coeff=0.1
+        )
+    with pytest.raises(ValueError, match="must not be negative"):
+        Nemotron4ForConditionalGeneration(config, backend, indexer_loss_coeff=-0.1)
+    # No coefficient, or zero: the indexer stays frozen and no forward computes the loss.
+    for coeff in (None, 0.0):
+        frozen = Nemotron4ForConditionalGeneration(
+            config, backend, indexer_loss_coeff=coeff, indexer_use_sparse_loss=True
+        )
+        assert not any(weight.requires_grad for name, weight in frozen.named_parameters() if ".indexer." in name)
+    model = Nemotron4ForConditionalGeneration(config, backend, indexer_loss_coeff=0.1, indexer_use_sparse_loss=True)
+    model.initialize_weights()
+    indexer = model.model.language_model.layers["2"].self_attn.indexer
+    assert (indexer.loss_coeff, indexer.use_sparse_loss) == (0.1, True) and indexer.q_proj.weight.requires_grad
+    input_ids = torch.zeros(1, 8, dtype=torch.long)
+    # Evaluation and a forward without gradients compute no loss.
+    model.eval()(input_ids)
+    with torch.no_grad():
+        model.train()(input_ids)
+    assert indexer.last_loss is None
+    # A PEFT recipe freezes the base weights, the indexer included.
+    indexer.requires_grad_(False)
+    with pytest.raises(RuntimeError, match="the indexer included, are frozen"):
+        model(input_ids)
+    indexer.requires_grad_(True)
+    # Context parallelism: the forward runs (see the context-parallel test), the loss does not.
+    rows, _ = Nemotron4PackedRows.from_lengths(torch.tensor([[8]]), None, 8)
+    rows = replace(rows, cp=nemotron4_cp.Nemotron4CPContext(None, 0, 2))
+    with pytest.raises(NotImplementedError, match="not implemented with context parallelism"):
+        model.model.language_model.layers["2"].self_attn(torch.zeros(1, 4, 32), None, rows)
 
 
 def test_indexer_is_frozen_keeps_its_published_names_and_gets_no_gradient_or_adapter() -> None:
