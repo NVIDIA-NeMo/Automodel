@@ -235,8 +235,13 @@ class Eagle4CandidateHeadTrainerModule(nn.Module):
             student_logits = draft.compute_candidate_logits(hidden_states)
 
             step_valid = cur_valid if doc_remaining is None else cur_valid & (step_idx < doc_remaining)
+            # student_logits are read again only in this forward (no_grad below),
+            # so the backward may write the gradient over them.
             step_cross_entropy = masked_soft_cross_entropy(
-                logits=student_logits, target_probs=teacher_probs, position_mask=step_valid.unsqueeze(-1)
+                logits=student_logits,
+                target_probs=teacher_probs,
+                position_mask=step_valid.unsqueeze(-1),
+                inplace=True,
             )
             with torch.no_grad():
                 # KL(p_full || q) = H(p_full, q) - H(p_full); the entropy term is

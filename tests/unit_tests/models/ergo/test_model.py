@@ -435,6 +435,42 @@ def test_fa4_adapter_receives_inclusive_past_distance() -> None:
     torch.testing.assert_close(fast(x, positions), reference_attention(x, positions), rtol=1e-5, atol=1e-5)
 
 
+class _RecordingLayer(torch.nn.Module):
+    """Stand-in block that records the attention mask the model hands to its layers."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.masks: list[torch.Tensor | None] = []
+
+    def forward(
+        self,
+        residual: torch.Tensor,
+        positions: torch.Tensor,
+        attention_mask: torch.Tensor | None,
+        padding_mask: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Record the mask and return the FP32 residual of shape [batch, sequence, hidden] unchanged."""
+        del positions, padding_mask
+        self.masks.append(attention_mask)
+        return residual
+
+
+@pytest.mark.parametrize(("attn", "masked"), [("fa4", False), ("sdpa", True)])
+def test_fa4_attends_unpadded_rows_without_a_mask(attn: str, masked: bool) -> None:
+    """FA4 converts masked rows to variable-length segments in every layer; rows without padding skip that."""
+    model = make_model()
+    model.backend.attn = attn
+    recorder = _RecordingLayer()
+    model.model.layers = torch.nn.ModuleDict({"0": recorder})
+    ids = torch.tensor([[3, 7, 1, 9]])
+
+    model.model(ids, padding_mask=torch.zeros(1, 4, dtype=torch.bool))
+    model.model(ids, padding_mask=torch.tensor([[False, False, False, True]]))
+
+    assert (recorder.masks[0] is not None) == masked
+    assert recorder.masks[1].tolist() == [[1, 1, 1, 0]]
+
+
 def test_te_rejects_document_ids_as_padding_mask() -> None:
     with patch(
         "nemo_automodel.components.models.ergo.layers.initialize_attn_module_and_func", return_value=(None, None)
@@ -529,3 +565,31 @@ def test_router_bias_selects_but_does_not_weight_and_norm_is_per_expert() -> Non
         atol=2e-4,
         rtol=2e-3,
     )
+
+
+def test_moe_overrides_give_every_gate_a_router_replay_handle() -> None:
+    """``moe_overrides`` reaches every MoE block's gate, as NeMo RL's Router Replay needs."""
+    from nemo_automodel._transformers.model_init import _filter_kwargs_for_init
+
+    config = tiny_config()
+    num_moe_blocks = config.num_hidden_layers - config.num_dense_blocks
+
+    def replay_gates(model: ErgoForCausalLM) -> list:
+        return [
+            module
+            for name, module in model.named_modules()
+            if name.endswith(".gate") and hasattr(module, "router_replay")
+        ]
+
+    plain = ErgoForCausalLM(tiny_config(), backend())
+    assert len(replay_gates(plain)) == num_moe_blocks
+    assert all(gate.router_replay is None for gate in replay_gates(plain))
+
+    replayed = ErgoForCausalLM(tiny_config(), backend(), moe_overrides={"enable_routing_replay": True})
+    assert replayed.moe_config.enable_routing_replay
+    assert len(replay_gates(replayed)) == num_moe_blocks
+    assert all(gate.router_replay is not None for gate in replay_gates(replayed))
+
+    # The loader passes only constructor arguments through; moe_overrides must survive the filter.
+    kwargs = _filter_kwargs_for_init(ErgoForCausalLM, {"moe_overrides": {"enable_routing_replay": True}})
+    assert kwargs == {"moe_overrides": {"enable_routing_replay": True}}

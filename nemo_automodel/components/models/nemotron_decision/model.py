@@ -16,9 +16,11 @@
 
 Nemotron 3.5 Decision checkpoints ship ``architectures: ["NemotronForDecision"]`` with remote code that needs a newer
 Transformers than this repository pins. This class loads the same checkpoint natively: the encoder is
-``Ministral3BidirectionalModel`` (non-causal attention over the whole sequence) and the head keeps the checkpoint's
-weight name, ``diffusion_head`` (named after the checkpoint it was initialized from), so the safetensors load and
-export without renaming.
+``Ministral3BidirectionalModel`` (non-causal attention over the whole sequence) under ``encoder`` and the head under
+``diffusion_head`` (named after the checkpoint it was initialized from).
+
+Current checkpoints store these weights under the standard Transformers names, ``model.*`` and ``lm_head.*``; earlier
+ones store them as ``encoder.*`` and ``diffusion_head.*``. Both load, and exports keep the base checkpoint's names.
 """
 
 from __future__ import annotations
@@ -47,6 +49,8 @@ class NemotronForDecision(PreTrainedModel):
     _no_split_modules = ["Ministral3DecoderLayer"]
     _supports_sdpa = True
     tie_word_embeddings_support: TieSupport = TieSupport.UNTIED_ONLY
+    # Standard checkpoint names to this module's; earlier checkpoints already use the module names.
+    _checkpoint_conversion_mapping = {r"^model\.": "encoder.", r"^lm_head\.": "diffusion_head."}
 
     @dataclass(frozen=True)
     class ModelCapabilities:
@@ -70,6 +74,12 @@ class NemotronForDecision(PreTrainedModel):
         self.encoder = Ministral3BidirectionalModel(config)
         self.diffusion_head = LMHead(config.hidden_size, config.vocab_size, logits_dtype=logits_dtype)
         self.post_init()
+
+    @classmethod
+    def from_pretrained(cls, *args: Any, **kwargs: Any) -> NemotronForDecision:
+        """Load a checkpoint with either weight layout (see ``_checkpoint_conversion_mapping``)."""
+        kwargs.setdefault("key_mapping", cls._checkpoint_conversion_mapping)
+        return super().from_pretrained(*args, **kwargs)
 
     @classmethod
     def supports_config(cls, config: Any) -> bool:
@@ -109,7 +119,9 @@ class NemotronForDecision(PreTrainedModel):
 
         Args:
             input_ids: Token ids ``[batch, sequence]``.
-            attention_mask: Optional padding mask ``[batch, sequence]``.
+            attention_mask: Optional padding mask ``[batch, sequence]``, or a dense boolean mask
+                ``[batch, 1, sequence, sequence]`` (``True`` = the query attends to the key) such as a packed read's
+                (see ``packed.py``). Eager attention gets the boolean mask as its additive equivalent.
             position_ids: Optional positions ``[batch, sequence]``; defaults to ``0..sequence-1``.
             inputs_embeds: Optional embeddings instead of ``input_ids``.
             output_last_hidden_states_only: Return the encoder's last hidden state without projecting the
@@ -120,6 +132,16 @@ class NemotronForDecision(PreTrainedModel):
             ``BaseModelOutput(last_hidden_state)`` or ``MaskedLMOutput(logits)``.
         """
         kwargs.pop("use_cache", None)
+        if (
+            attention_mask is not None
+            and attention_mask.dim() == 4
+            and attention_mask.dtype == torch.bool
+            and self.config._attn_implementation == "eager"
+        ):
+            dtype = self.encoder.embed_tokens.weight.dtype if inputs_embeds is None else inputs_embeds.dtype
+            attention_mask = torch.zeros(attention_mask.shape, dtype=dtype, device=attention_mask.device).masked_fill(
+                ~attention_mask, torch.finfo(dtype).min
+            )
         hidden = self.encoder(
             input_ids=input_ids,
             attention_mask=attention_mask,

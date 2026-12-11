@@ -14,6 +14,7 @@
 
 import sys
 import types
+from unittest.mock import Mock
 
 import pytest
 
@@ -130,6 +131,30 @@ def test_init_wandb_run_keeps_explicit_name():
 
     init_wandb_run({"project": "p", "name": "myrun"}, {}, default_name="fallback")
     assert captured["name"] == "myrun"
+
+
+@pytest.mark.parametrize("lost", [BrokenPipeError("service disconnected"), ConnectionResetError("service reset")])
+def test_wandb_logger_keeps_training_when_the_service_is_gone(caplog, lost):
+    from nemo_automodel.components.loggers.wandb_utils import WandbLogger
+
+    run = Mock()
+    wandb_logger = WandbLogger(run)
+    wandb_logger.log({"loss": 1.5}, step=7)
+    run.log.assert_called_once_with({"loss": 1.5}, step=7)
+
+    run.log.side_effect = lost
+    wandb_logger.log({"loss": 2.0}, step=8)
+    assert "step 8" in caplog.text
+    assert str(lost) in caplog.text
+
+    run.log.side_effect = ValueError("invalid metric")
+    with pytest.raises(ValueError, match="invalid metric"):
+        wandb_logger.log({}, step=9)
+
+    run.finish.side_effect = lost
+    wandb_logger.finish()
+    assert "W&B could not finish the run" in caplog.text
+    run.finish.assert_called_once_with()
 
 
 @pytest.fixture(autouse=True)

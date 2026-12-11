@@ -98,7 +98,7 @@ dependencies = [
 
 [project.optional-dependencies]
 diffusion = [
-    "diffusers>=0.39.0",
+    "diffusers>=0.40.0",
     "ftfy",
     "imageio",
     "torchvision",
@@ -204,9 +204,9 @@ mlflow = [
 mlflow-full = [
     # Full mlflow stack: tracking server, UI, SQL backend, pyarrow, etc.
     # Use when you need the MLflow server or UI.
-    "mlflow>=3.17.2",
+    "mlflow>=3.18.0",
 ]
-wandb = ["wandb>=0.30.0"]
+wandb = ["wandb>=0.31.3"]
 trackio = ["trackio[gpu]>=0.40.0"]  # [gpu] adds nvidia-ml-py for automatic GPU metrics
 # SwanLab mirrors the W&B run, so it needs the wandb extra as well.
 # Lower bound: swanlab<0.10.2 imports wandb.sdk.internal.datastore, which wandb>=0.30 removed.
@@ -278,7 +278,7 @@ test = [
     "sentence-transformers>=5.6.0",
     # Real-SDK check of the SwanLab mirror (tests/unit_tests/loggers/test_swanlab_logger.py).
     "swanlab>=0.10.2,<0.11",
-    "wandb>=0.30.0",
+    "wandb>=0.31.3",
 ]
 dev = [
     "cut-cross-entropy",
@@ -336,16 +336,16 @@ constraint-dependencies = [
     # PyArrow 26 requires NumPy 2; retain this cap while the build uses NumPy 1.26.
     "pyarrow>=23.0.1,<26", # Address CVE GHSA-rgxp-2hwp-jwgg
     "pyasn1>=0.6.5", # Address GHSA-hm4w-wwcw-mr6r and GHSA-8ppf-4f7h-5ppj
-    "ray>=2.56.0", # Address CVE-2026-57516
+    "ray>=2.57.0", # Address CVE-2026-57516
     "starlette>=1.3.1", # Address GHSA-wqp7-x3pw-xc5r and later Starlette security fixes
     "setuptools>=84.1.0", # Address CVE-2026-59890
-    "soupsieve>=2.8.4", # Address GHSA-836r-79rf-4m37 and GHSA-2wc2-fm75-p42x
+    "soupsieve>=4.0", # Address CVE-2026-126190 and the earlier Soup Sieve advisories
     "sqlparse>=0.6.0", # Security floor requested by AUT-2465
     "urllib3>=2.8.0", # Address CVE GHSA-gm62-xv2j-4w53
-    "wandb>=0.30.0", # Address GO-2026-5970 in the golang.org/x/text bundled by wandb-core
+    "wandb>=0.31.3", # Security floor requested by AUT-4358
     "wheel>=0.46.2", # Address CVE GHSA-8rrh-rw8j-w5fx
     "fonttools>=4.60.2", # Address CVE-2025-66034
-    "mlflow>=3.17.2", # Security floor requested by AUT-2465
+    "mlflow>=3.18.0", # Security floor requested by AUT-2465
     "mlflow-skinny>=3.16.1", # Keep the tracking-only extra on the same security floor
     "thrift>=0.25.0", # Security floor for patched Apache Thrift releases
     "tornado>=6.5.5",
@@ -361,7 +361,7 @@ constraint-dependencies = [
     "apache-tvm-ffi<=0.1.11",
     "brotli>=1.2.1",
     "certifi>=2026.10.18",
-    "filelock>=4.2.1",
+    "filelock>=4.3.0",
     "graphql-core>=3.2.12",
     "oauthlib>=4.0.1",
     "opentelemetry-api>=1.45.2",

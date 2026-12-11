@@ -309,15 +309,13 @@ def packed_sequence_thd_collater(batch):
         Note: seq_lens and seq_lens_padded are padded with -1000 to handle variable number of
         packed sequences per example. These sentinel values should be filtered out before use.
     """
-    # Extract and remove padding token metadata if present
-    pad_token_ids = None
-    if len(batch) > 0 and "___PAD_TOKEN_IDS___" in batch[0]:
-        pad_token_ids = batch[0].get("___PAD_TOKEN_IDS___")
-        for item in batch:
-            item.pop("___PAD_TOKEN_IDS___", None)
-
     if len(batch) == 0:
         return {}
+
+    # Datasets such as LazyMappedDataset cache their samples and hand back the same dicts on
+    # every visit, so the collater reads the samples and never edits them: the next epoch
+    # groups them with other samples and must see the original fields.
+    pad_token_ids = batch[0].get("___PAD_TOKEN_IDS___")
 
     # If batch items lack packed-sequence metadata (e.g. from ChatDataset),
     # synthesize seq_lens, seq_lens_padded, and position_ids so that each
@@ -326,24 +324,27 @@ def packed_sequence_thd_collater(batch):
         input_ids_pad = get_pad_token_from_key("input_ids", pad_token_ids) or 0
         max_len = max(len(item["input_ids"]) for item in batch)
 
+        unpacked = []
         for item in batch:
             cur_len = len(item["input_ids"])
-            if "attention_mask" in item:
-                actual_len = sum(item["attention_mask"])
-                item.pop("attention_mask")
-            else:
-                actual_len = cur_len
-
+            actual_len = sum(item["attention_mask"]) if "attention_mask" in item else cur_len
             pad_amount = max_len - cur_len
-            item["seq_lens"] = [actual_len]
-            # seq_lens_padded must cover the full padded length so that
-            # cu_seqlens_padded[-1] == total_tokens in the downstream THD pipeline.
-            item["seq_lens_padded"] = [max_len]
-            item["position_ids"] = list(range(max_len))
-
+            input_ids, labels = item["input_ids"], item["labels"]
             if pad_amount > 0:
-                item["input_ids"] = list(item["input_ids"]) + [input_ids_pad] * pad_amount
-                item["labels"] = list(item["labels"]) + [-100] * pad_amount
+                input_ids = list(input_ids) + [input_ids_pad] * pad_amount
+                labels = list(labels) + [-100] * pad_amount
+            unpacked.append(
+                {
+                    "input_ids": input_ids,
+                    "labels": labels,
+                    # seq_lens_padded must cover the full padded length so that
+                    # cu_seqlens_padded[-1] == total_tokens in the downstream THD pipeline.
+                    "seq_lens": [actual_len],
+                    "seq_lens_padded": [max_len],
+                    "position_ids": list(range(max_len)),
+                }
+            )
+        batch = unpacked
 
     tokens = batchify(torch.stack([torch.tensor(x["input_ids"]) for x in batch]))
     labels = batchify(torch.stack([torch.tensor(x["labels"]) for x in batch]))
@@ -445,7 +446,11 @@ def neat_packed_collater(
     ``document_ids`` keeps the indexed 2D mask ``[B, S]`` and
     ``block_causal`` converts the mask to ``[B, 1, S, S]``. Models may
     independently request flat-token metadata through the same contract.
-    ``flash_varlen`` emits HF varlen kwargs without an attention mask.
+    ``flash_varlen`` keeps CPU ``_packed_seq_ids`` for the hooks installed by
+    ``configure_packing`` to convert to HF varlen kwargs at model entry. This
+    applies with or without pipeline parallelism. Direct callers using a model
+    without those hooks must explicitly convert the IDs with the model contract's
+    ``prepare_attention_inputs`` and transfer the resulting public Flash kwargs.
 
     Args:
         batch: Sample mappings from ``neat_pack_dataset``. Each holds
@@ -454,18 +459,18 @@ def neat_packed_collater(
         attn_implementation: Deprecated attention-backend name retained for
             Python-call compatibility during the packing-contract migration.
         packing: Structural model contract selecting the packed mask representation.
-            Native mask/Flash collation requires a model-derived contract supplying
+            Native mask collation requires a model-derived contract supplying
             the attention conversion; recipes provide it automatically.
 
     Returns:
         Mapping with ``input_ids``, ``labels``, and ``position_ids`` of shape
         [batch, sequence], plus a boolean ``padding_mask`` of the same shape
-        where True marks padding for token routing. ``attention_mask`` has shape [batch, sequence] for
-        document IDs or [batch, 1, sequence, sequence] for block-causal masking.
-        For ``flash_varlen``, the attention mask is omitted; ``cu_seq_lens_q``
-        and ``cu_seq_lens_k`` have shape [segments + 1] and include physical
-        padding runs. ``max_length_q`` and ``max_length_k`` are Python ints.
-        Optional ``_packed_seq_ids`` retains the [batch, sequence] document map.
+        where True marks padding for token routing. ``attention_mask`` has shape
+        [batch, sequence] for document IDs or [batch, 1, sequence, sequence]
+        for block-causal masking.
+        For ``flash_varlen``, neither a mask nor flattened offsets are emitted.
+        ``_packed_seq_ids`` [batch, sequence] is always retained, so document
+        boundaries split with tokens before model-entry offset construction.
         A contract requiring native packed-sequence metadata additionally adds
         int64 ``packed_token_indices`` of shape [batch, sequence], containing
         row-local token positions and -1 padding; int32 ``cu_seqlens`` of shape
@@ -495,14 +500,16 @@ def neat_packed_collater(
         # attention backend's document mask or varlen representation.
         "padding_mask": attention_mask == 0,
     }
-    prepare_attention = packing.prepare_attention_inputs
-    if prepare_attention is None:
-        raise ValueError("Native packed collation requires a model-derived packing contract")
-    result.update(prepare_attention(attention_mask))
+    # Flat Flash offsets cannot be split along the batch axis; model entry builds them.
+    if packed_mask_type != "flash_varlen":
+        prepare_attention = packing.prepare_attention_inputs
+        if prepare_attention is None:
+            raise ValueError("Native packed collation requires a model-derived packing contract")
+        result.update(prepare_attention(attention_mask))
     if packing.return_packed_sequence_metadata:
         result.update(build_packed_sequence_metadata(attention_mask))
-    if packed_mask_type == "flash_varlen" or attention_mask.max() > 1 or packing.return_packed_sequence_metadata:
-        result["_packed_seq_ids"] = attention_mask
+    # Original boundaries are data, including when a pack contains one document.
+    result["_packed_seq_ids"] = attention_mask
     return result
 
 

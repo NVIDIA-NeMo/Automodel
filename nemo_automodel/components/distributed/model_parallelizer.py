@@ -138,6 +138,8 @@ def _parallelize_unsharded_fsdp2(
     from nemo_automodel.components.distributed.parallelizer import (
         _extract_model_layer_groups,
         _filter_layer_groups_for_activation_checkpointing,
+        _kv_sharing_survives_checkpoint_replay,
+        _layers_support_whole_layer_checkpointing,
         _should_use_hf_native_gradient_checkpointing,
         apply_selective_activation_checkpointing,
     )
@@ -169,7 +171,16 @@ def _parallelize_unsharded_fsdp2(
             elif parallelizer._use_full_layer_activation_checkpointing(model):
                 apply_full_layer_checkpointing_to_layers(model, layers)
             else:
-                apply_submodule_checkpointing(layers, detect_kv_sharing_and_maybe_disable_cache(model))
+                has_kv_sharing = detect_kv_sharing_and_maybe_disable_cache(model)
+                if _layers_support_whole_layer_checkpointing(
+                    model,
+                    layer_groups,
+                    ac_scopes,
+                    enable_compile=config.enable_compile,
+                ) and (not has_kv_sharing or _kv_sharing_survives_checkpoint_replay(model)):
+                    apply_full_layer_checkpointing_to_layers(model, layers)
+                else:
+                    apply_submodule_checkpointing(layers, has_kv_sharing)
     if mesh_context.reapply_trainability is not None:
         mesh_context.reapply_trainability(model)
     # No fully_shard hooks run on this path, so its mixed-precision policy

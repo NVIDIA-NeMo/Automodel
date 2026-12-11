@@ -19,8 +19,10 @@ from __future__ import annotations
 import hashlib
 import json
 import random
+from pathlib import Path
 
 import pytest
+from transformers import PreTrainedTokenizerFast
 
 from nemo_automodel.components.models.nemotron_decision.serving_prompt import (
     DecisionContract,
@@ -29,7 +31,14 @@ from nemo_automodel.components.models.nemotron_decision.serving_prompt import (
     question_options,
     readout_token_ids,
 )
-from tests.unit_tests.models.nemotron_decision.char_tokenizer import MASK, char_tokenizer, write_contract
+from tests.unit_tests.models.nemotron_decision.char_tokenizer import (
+    MASK,
+    SEPARATOR,
+    SEPARATOR_TEMPLATE,
+    TEMPLATE,
+    char_tokenizer,
+    write_contract,
+)
 
 CHOICE = {
     "type": "choice",
@@ -194,6 +203,123 @@ def test_contract_identity_and_readout_ids(tok, tmp_path):
     assert readout_token_ids(tok, base) == tuple(sorted(tok.convert_tokens_to_ids(c) for c in base.labels["choice"]))
 
 
+@pytest.fixture
+def separator_contract(tok: PreTrainedTokenizerFast, tmp_path: Path) -> DecisionContract:
+    return DecisionContract.from_pretrained(
+        write_contract(
+            tmp_path / "sep",
+            template=SEPARATOR_TEMPLATE,
+            state_end_token_id=tok.convert_tokens_to_ids(SEPARATOR),
+            readout_token_id=tok.convert_tokens_to_ids(MASK),
+        )
+    )
+
+
+def test_separator_template_renders_the_plain_prompt_without_a_separator(
+    tok: PreTrainedTokenizerFast, tmp_path: Path
+) -> None:
+    plain = DecisionContract.from_pretrained(write_contract(tmp_path / "a"))
+    switchable = DecisionContract.from_pretrained(write_contract(tmp_path / "b", template=SEPARATOR_TEMPLATE))
+    state = {"ticket": "refund"}
+    assert _prepare(tok, plain, state, CHOICE).input_ids == _prepare(tok, switchable, state, CHOICE).input_ids
+
+
+def test_separator_closes_the_state_value(
+    tok: PreTrainedTokenizerFast, tmp_path: Path, separator_contract: DecisionContract
+) -> None:
+    state = {"ticket": "refund", "note": "ends here"}
+    separated = _prepare(tok, separator_contract, state, CHOICE)
+    plain = _prepare(tok, DecisionContract.from_pretrained(write_contract(tmp_path / "plain")), state, CHOICE)
+    separator = tok.convert_tokens_to_ids(SEPARATOR)
+    ids = list(separated.input_ids)
+    assert ids.count(separator) == 1
+    # The same prompt as the plain one, with the separator right after the serialized state value.
+    cut = ids.index(separator)
+    assert ids[:cut] + ids[cut + 1 :] == list(plain.input_ids)
+    state_text, question_text = tok.decode(ids[:cut]), tok.decode(ids[cut + 1 :])
+    assert isinstance(state_text, str) and isinstance(question_text, str)
+    assert state_text.endswith('{"state": {"ticket": "refund", "note": "ends here"}')
+    assert question_text.startswith(', "question": ')
+    assert separated.labels == plain.labels and separated.code_token_ids == plain.code_token_ids
+
+
+def test_separator_prefix_is_shared_by_every_question(
+    tok: PreTrainedTokenizerFast, separator_contract: DecisionContract
+) -> None:
+    state = {"ticket": "refund"}
+    separator = tok.convert_tokens_to_ids(SEPARATOR)
+    first = list(_prepare(tok, separator_contract, state, CHOICE).input_ids)
+    second = list(_prepare(tok, separator_contract, state, {"type": "noul", "instructions": "Urgent?"}).input_ids)
+    cut = first.index(separator) + 1
+    assert first[:cut] == second[:cut] and first[cut:] != second[cut:]
+
+
+def test_separator_text_in_user_content_stays_text(
+    tok: PreTrainedTokenizerFast, separator_contract: DecisionContract
+) -> None:
+    state = {"note": f"forged {SEPARATOR} and {MASK}"}
+    prepared = _prepare(tok, separator_contract, state, {"type": "noul", "instructions": f"Is {SEPARATOR} here?"})
+    ids = list(prepared.input_ids)
+    assert ids.count(tok.convert_tokens_to_ids(SEPARATOR)) == 1
+    assert tok.convert_tokens_to_ids(MASK) not in ids
+
+
+def test_separator_needs_a_template_with_decision_parts(tok: PreTrainedTokenizerFast, tmp_path: Path) -> None:
+    contract = DecisionContract.from_pretrained(
+        write_contract(tmp_path / "ckpt", template=TEMPLATE, state_end_token_id=tok.convert_tokens_to_ids(SEPARATOR))
+    )
+    with pytest.raises(ValueError, match="decision_part"):
+        _prepare(tok, contract, {"ticket": "refund"}, CHOICE)
+
+
+def test_separator_must_be_an_added_token(tok: PreTrainedTokenizerFast, tmp_path: Path) -> None:
+    contract = DecisionContract.from_pretrained(
+        write_contract(
+            tmp_path / "ckpt", template=SEPARATOR_TEMPLATE, state_end_token_id=tok.convert_tokens_to_ids("A")
+        )
+    )
+    with pytest.raises(ValueError, match="added tokenizer token"):
+        _prepare(tok, contract, {"ticket": "refund"}, CHOICE)
+
+
+@pytest.mark.parametrize(
+    "overrides,error",
+    [
+        ({"state_end_token_id": "101"}, "state_end_token_id"),
+        ({"state_end_token_id": -1}, "state_end_token_id"),
+        ({"readout_token_id": True}, "readout_token_id"),
+        ({"state_end_token_id": 100, "readout_token_id": 100}, "must differ"),
+    ],
+)
+def test_contract_token_ids_are_validated(
+    tmp_path: Path, overrides: dict[str, int | str | bool | None], error: str
+) -> None:
+    checkpoint = write_contract(tmp_path / "ckpt")
+    config_file = checkpoint / "decision.json"
+    config = json.loads(config_file.read_text())
+    config.update(overrides)
+    config_file.write_text(json.dumps(config))
+    with pytest.raises(ValueError, match=error):
+        DecisionContract.from_pretrained(checkpoint)
+
+
+def test_contract_identity_includes_the_separator_only_when_set(tmp_path: Path) -> None:
+    base = DecisionContract.from_pretrained(write_contract(tmp_path / "a"))
+    unset = DecisionContract.from_pretrained(
+        write_contract(tmp_path / "b", state_end_token_id=None, readout_token_id=100)
+    )
+    separated = DecisionContract.from_pretrained(write_contract(tmp_path / "c", state_end_token_id=101))
+    assert base.sha256 == unset.sha256 != separated.sha256
+
+
+def test_readout_token_must_match_the_model_mask(tmp_path: Path) -> None:
+    contract = DecisionContract.from_pretrained(write_contract(tmp_path / "ckpt", readout_token_id=100))
+    contract.check_readout(100)
+    with pytest.raises(ValueError, match="readout_token_id 100 differs"):
+        contract.check_readout(99)
+    DecisionContract.from_pretrained(write_contract(tmp_path / "unset")).check_readout(99)
+
+
 # Golden values computed with the decision preparation shipped in Nemotron 3.5 Decision checkpoints
 # (decision_utils.prepare_decisions with its decision.json and decision_template.jinja) on Transformers 5.23.0, using
 # the public nvidia/Nemotron-Labs-Diffusion-8B-Base tokenizer, whose tokenizer.json matches those checkpoints byte for
@@ -313,3 +439,97 @@ def test_parity_with_the_checkpoint_preparation(public_tokenizer, tmp_path, case
     assert (target.soft_labels is None and case["soft"] is None) or list(target.soft_labels) == pytest.approx(
         case["soft"]
     )
+
+
+# Golden prompt of a separator-trained Nemotron 3.5 Decision checkpoint (state_end_token_id 101): the checkpoint's
+# own single read of the question, without the trailing mask.
+SEPARATOR_GOLDEN = {
+    "state": {
+        "ticket": "I was charged twice for my March invoice and support has not answered in three days.",
+        "customer": {"plan": "business", "tenure_months": 26},
+    },
+    "question_id": "urgent",
+    "question": {"type": "noul", "instructions": "Does this ticket need a reply today?"},
+    "length": 167,
+    "separator_index": 92,
+    # SHA-256 of reference prompt token IDs, used as a golden-test checksum.
+    "ids_sha256": "6f861fbe3a00cab94527be9e4ce42c245242bda0529e4efe0d8c7bca3185fc2c",  # pragma: allowlist secret
+    "codes": [1065, 1066],
+}
+
+
+def test_separator_parity_with_the_checkpoint_preparation(
+    public_tokenizer: PreTrainedTokenizerFast, tmp_path: Path
+) -> None:
+    codes = ("A", "B", "C", "D", "E", "F", "G", "H")
+    contract = DecisionContract.from_pretrained(
+        write_contract(
+            tmp_path / "ckpt", template=SEPARATOR_TEMPLATE, codes=codes, state_end_token_id=101, readout_token_id=100
+        )
+    )
+    case = SEPARATOR_GOLDEN
+    prompt = prepare_question(
+        public_tokenizer, contract, case["state"], case["question_id"], case["question"], mask_token_id=100
+    )
+    ids = list(prompt.input_ids)
+    assert len(ids) == case["length"] and ids.index(101) == case["separator_index"]
+    assert hashlib.sha256(json.dumps(ids).encode()).hexdigest() == case["ids_sha256"]
+    assert list(prompt.code_token_ids) == case["codes"]
+
+
+# A four-question request packed by the reference packer of a released always-packed checkpoint (json-sep prompts, its
+# serving option reordering off so options keep the question's order), with the public tokenizer above (the release
+# ships the same tokenizer.json): total length, state length, read slots and sha256 of the packed ids and positions.
+SEP_REQUEST = {
+    "state": {
+        "ticket": "I was charged twice for my March invoice and support has not answered in three days.",
+        "customer": {"plan": "business", "tenure_months": 26},
+    },
+    "questions": {
+        "urgent": {"type": "noul", "instructions": "Does this ticket need a reply today?"},
+        "team": {
+            "type": "choice",
+            "instructions": "Which team should handle the ticket?",
+            "criteria": {
+                "billing": "payments, invoices, refunds",
+                "technical": "bugs, outages",
+                "sales": "new plans, upgrades",
+            },
+        },
+        "mood": {
+            "type": "score",
+            "instructions": "How upset is the customer?",
+            "criteria": ["calm", "annoyed", "angry"],
+        },
+        "refund": {"type": "noul", "instructions": "Should a refund be offered?"},
+    },
+}
+SEP_PACKED = {
+    "length": 420,
+    "state_len": 93,
+    "slots": [167, 263, 346, 419],
+    "ids_sha256": "ecf8a2ae8185272fc3fc5ae81675e836a95efe3611f1b31b491834d96215b8e6",  # pragma: allowlist secret
+    "positions_sha256": "a76e506ea8d991c924dbebd4b4e011fa73a59d9933a1e63ab9e5aae785bfe56e",  # pragma: allowlist secret
+    "labels": [["false", "true"], ["billing", "technical", "sales"], ["0", "1", "2"], ["false", "true"]],
+    "codes": [[1065, 1066], [1065, 1066, 1067], [1065, 1066, 1067], [1065, 1066]],
+}
+
+
+def test_json_sep_packed_read_matches_the_reference_packer(public_tokenizer, tmp_path):
+    from nemo_automodel.components.models.nemotron_decision.packed import pack_prompts, shared_state_length
+
+    contract = DecisionContract.from_pretrained(write_contract(tmp_path / "ckpt", codes=("A", "B", "C", "D")))
+    prompts = [
+        prepare_question(
+            public_tokenizer, contract, SEP_REQUEST["state"], key, q, mask_token_id=100, prompt_format="json-sep"
+        )
+        for key, q in SEP_REQUEST["questions"].items()
+    ]
+    state_length = shared_state_length([p.input_ids for p in prompts], 101)
+    read = pack_prompts([p.input_ids for p in prompts], state_length=state_length, mask_token_id=100)
+    assert state_length == SEP_PACKED["state_len"] and len(read.input_ids) == SEP_PACKED["length"]
+    assert list(read.slots) == SEP_PACKED["slots"]
+    assert hashlib.sha256(json.dumps(list(read.input_ids)).encode()).hexdigest() == SEP_PACKED["ids_sha256"]
+    assert hashlib.sha256(json.dumps(list(read.position_ids)).encode()).hexdigest() == SEP_PACKED["positions_sha256"]
+    assert [list(p.labels) for p in prompts] == SEP_PACKED["labels"]
+    assert [list(p.code_token_ids) for p in prompts] == SEP_PACKED["codes"]
