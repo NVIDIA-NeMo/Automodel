@@ -25,6 +25,7 @@ from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy
 from torch.distributed.tensor import DTensor, Replicate
 
+from nemo_automodel.components._peft.module_matcher import ModuleMatcher
 from nemo_automodel.components.distributed.context_parallel.sharder import ContextParallelSharder
 from nemo_automodel.components.distributed.pipelining.functional import generate_hf_model_fqn_per_model_part
 from nemo_automodel.components.loss.masked_ce import MaskedCrossEntropy
@@ -33,6 +34,7 @@ from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.common.utils import cast_model_to_dtype
 from nemo_automodel.components.models.nemotron4 import cp as nemotron4_cp
 from nemo_automodel.components.models.nemotron4 import gdp as nemotron4_gdp
+from nemo_automodel.components.models.nemotron4 import layers as nemotron4_layers
 from nemo_automodel.components.models.nemotron4 import parallelization
 from nemo_automodel.components.models.nemotron4.config import LayerType, Nemotron4Config, Nemotron4TextConfig
 from nemo_automodel.components.models.nemotron4.gdp import (
@@ -40,7 +42,7 @@ from nemo_automodel.components.models.nemotron4.gdp import (
     Nemotron4PackedRows,
     gated_delta_product_loop,
 )
-from nemo_automodel.components.models.nemotron4.layers import Nemotron4Attention
+from nemo_automodel.components.models.nemotron4.layers import Nemotron4Attention, Nemotron4Indexer
 from nemo_automodel.components.models.nemotron4.model import Nemotron4ForConditionalGeneration
 from nemo_automodel.components.moe.parallelizer import apply_fsdp
 
@@ -180,21 +182,53 @@ def _oracle_gdp(sd: dict[str, torch.Tensor], prefix: str, cfg: Nemotron4TextConf
     return (grouped.reshape(batch, seq, value_w) * sd[prefix + "norm.weight"]) @ sd[prefix + "out_proj.weight"].T
 
 
+def _oracle_selection(
+    sd: dict[str, torch.Tensor], prefix: str, cfg: Nemotron4TextConfig, x: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Keys kept by sparse attention, query by query in FP64. x: [batch, sequence, hidden].
+
+    Returns the boolean selection [batch, sequence, sequence] and, per query [batch, sequence], the score gap
+    between the last key kept and the first key dropped (infinite when the query keeps every earlier key).
+    """
+    batch, seq, _ = x.shape
+    x = x.detach()
+    kept = torch.zeros(batch, seq, seq, dtype=torch.bool)
+    margin = torch.full((batch, seq), float("inf"), dtype=x.dtype)
+    for b in range(batch):
+        for t in range(seq):
+            query = sd[prefix + "q_proj.weight"] @ x[b, t]
+            ranked = sorted(
+                ((float(query @ (sd[prefix + "k_proj.weight"] @ x[b, key])), key) for key in range(t + 1)),
+                reverse=True,
+            )
+            for _score, key in ranked[: cfg.index_topk]:
+                kept[b, t, key] = True
+            if len(ranked) > cfg.index_topk:
+                margin[b, t] = ranked[cfg.index_topk - 1][0] - ranked[cfg.index_topk][0]
+    return kept, margin
+
+
 def _oracle_attention(
     sd: dict[str, torch.Tensor], prefix: str, cfg: Nemotron4TextConfig, x: torch.Tensor
 ) -> torch.Tensor:
-    """Causal grouped-query attention in FP64. x: [batch, sequence, hidden]; returns the same shape."""
+    """Causal grouped-query attention in FP64, sparse when the state has an indexer.
+
+    x: [batch, sequence, hidden]; returns the same shape.
+    """
     batch, seq, _ = x.shape
     heads, kv_heads, dim = cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim
     q = (x @ sd[prefix + "q_proj.weight"].T).reshape(batch, seq, heads, dim)
     k = (x @ sd[prefix + "k_proj.weight"].T).reshape(batch, seq, kv_heads, dim)
     v = (x @ sd[prefix + "v_proj.weight"].T).reshape(batch, seq, kv_heads, dim)
     causal = torch.ones(seq, seq, dtype=torch.bool).tril()
+    kept = causal.expand(batch, seq, seq)
+    if prefix + "indexer.q_proj.weight" in sd:
+        kept = _oracle_selection(sd, prefix + "indexer.", cfg, x)[0]
     out = torch.zeros(batch, seq, heads, dim, dtype=x.dtype)
     for h in range(heads):
         g = h // (heads // kv_heads)
         scores = torch.einsum("bqd,bkd->bqk", q[:, :, h], k[:, :, g]) / math.sqrt(dim)
-        weights = torch.softmax(scores.masked_fill(~causal, float("-inf")), dim=-1)
+        weights = torch.softmax(scores.masked_fill(~kept, float("-inf")), dim=-1)
         out[:, :, h] = torch.einsum("bqk,bkd->bqd", weights, v[:, :, g])
     return out.reshape(batch, seq, heads * dim) @ sd[prefix + "o_proj.weight"].T
 
@@ -289,8 +323,102 @@ def test_forward_matches_fp64_oracle(overrides: dict[str, ConfigValue]) -> None:
     assert torch.allclose(logits.double(), expected, rtol=0.0, atol=2e-4 * expected.abs().max().item())
 
 
-def test_prediction_depths_match_fp64_oracle_and_keep_published_names() -> None:
-    model = make_model(num_nextn_predict_layers=2, moe_shortcut_disable_mtp=True).train()
+def _keeping_the_lowest_scores(monkeypatch: pytest.MonkeyPatch) -> None:
+    topk = torch.Tensor.topk
+    monkeypatch.setattr(torch.Tensor, "topk", lambda scores, k, dim: topk(-scores.nan_to_num(neginf=1e30), k, dim))
+
+
+def _scoring_hidden_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    select = Nemotron4Indexer.forward
+    monkeypatch.setattr(
+        Nemotron4Indexer,
+        "forward",
+        lambda self, hidden, visible, cp=None: select(self, hidden, torch.ones_like(visible), cp) & visible,
+    )
+
+
+def _selecting_for_one_head_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    select = Nemotron4Indexer.forward
+
+    def per_head(self: Nemotron4Indexer, hidden: torch.Tensor, visible: torch.Tensor, cp: None = None) -> torch.Tensor:
+        # [batch, sequence, heads, sequence]: head 0 gets the selection, the other heads every visible key. The
+        # attention inserts the head axis of a shared mask at 1, which the transpose below undoes.
+        masks = torch.stack([select(self, hidden, visible, cp)] + [visible.expand(hidden.shape[0], -1, -1)] * 3, 2)
+        return masks.transpose(1, 2).squeeze(1) if masks.shape[2] == 1 else _PerHeadMask(masks)
+
+    monkeypatch.setattr(Nemotron4Indexer, "forward", per_head)
+
+
+class _PerHeadMask:
+    """Stands for a selection that differs between heads: [batch, sequence, heads, sequence]."""
+
+    def __init__(self, masks: torch.Tensor) -> None:
+        self.masks = masks
+
+    def unsqueeze(self, dim: int) -> torch.Tensor:
+        assert dim == 1
+        return self.masks.transpose(1, 2)
+
+
+@pytest.mark.parametrize(
+    "defect",
+    [None, _keeping_the_lowest_scores, _scoring_hidden_keys, _selecting_for_one_head_only],
+    ids=["model", "lowest_scores", "no_causal_mask_in_the_indexer", "selection_for_one_head"],
+)
+def test_sparse_attention_matches_fp64_oracle(
+    defect: Callable[[pytest.MonkeyPatch], None] | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Four keys per query in rows of 14 tokens: the queries from token 4 on drop keys they could see.
+
+    A ``defect`` breaks the selection inside the model and must be seen at those queries; only a selection
+    that counts hidden keys also loses keys of the queries before them.
+    """
+    model = make_model(index_topk=4, index_head_dim=6)
+    cfg = model.config.text_config
+    input_ids = torch.randint(0, 97, (2, 14), generator=torch.Generator().manual_seed(1))
+    expected = oracle_logits(model, input_ids)
+    # The same weights with as many keys per query as the row has: dense attention.
+    cfg.index_topk = 14
+    dense = oracle_logits(model, input_ids)
+    cfg.index_topk = 4
+    tolerance = 2e-4 * expected.abs().max().item()
+    # The oracle's own selection at the attention block (layer 2): 10 of 14 queries per row drop keys, and the
+    # smallest gap between the last key kept and the first dropped (9.5e-5) is far above FP32 resolution.
+    captured = []
+    attention = model.model.language_model.layers["2"].self_attn
+    hook = attention.register_forward_hook(lambda module, args, output: captured.append(args[0].detach().double()))
+    scores = []
+    topk = torch.Tensor.topk
+    monkeypatch.setattr(torch.Tensor, "topk", lambda s, k, dim: (scores.append(s.clone()), topk(s, k, dim))[1])
+    if defect is not None:
+        defect(monkeypatch)
+    logits = model(input_ids).logits.detach()
+    hook.remove()
+    sd = {k: v.double() for k, v in model.state_dict_adapter.to_hf(model.state_dict()).items()}
+    prefix = "model.language_model.layers.2.self_attn.indexer."
+    kept, margin = _oracle_selection(sd, prefix, cfg, captured[0])
+    dropping = kept.sum(-1) < torch.arange(1, 15)
+    assert dropping.sum() == 20 and dropping[:, 4:].all() and margin[dropping].min() > 5e-5
+    error = (logits.double() - expected).abs().amax(-1)
+    # Up to token 3 a query keeps every key: sparse and dense attention are the same function there.
+    assert (error[:, :4].max() <= tolerance) == (defect is not _scoring_hidden_keys)
+    assert (expected - dense).abs().amax(-1)[:, :4].max() <= tolerance
+    assert (expected - dense).abs().amax(-1)[:, 4:].min() > 10 * tolerance
+    assert (error[:, 4:].max() <= tolerance) == (defect is None)
+    if defect is None:
+        # FP32 indexer scores of the model against the oracle's, at the keys a query may see.
+        causal = torch.ones(14, 14, dtype=torch.bool).tril()
+        oracle_scores = (captured[0] @ sd[prefix + "q_proj.weight"].T) @ (
+            captured[0] @ sd[prefix + "k_proj.weight"].T
+        ).mT
+        assert scores[0].dtype == torch.float32
+        assert (scores[0].double() - oracle_scores)[:, causal].abs().max() <= 1e-5 * oracle_scores.abs().max()
+        assert torch.isinf(scores[0][:, ~causal]).all()
+
+
+@pytest.mark.parametrize("overrides", [{}, {"index_topk": 4, "index_head_dim": 6}], ids=["dense", "sparse"])
+def test_prediction_depths_match_fp64_oracle_and_keep_published_names(overrides: dict[str, ConfigValue]) -> None:
+    model = make_model(num_nextn_predict_layers=2, moe_shortcut_disable_mtp=True, **overrides).train()
     cfg, eps = model.config.text_config, model.config.text_config.rms_norm_eps
     input_ids = torch.randint(0, 97, (2, 11), generator=torch.Generator().manual_seed(1))
     output = model(input_ids)
@@ -328,7 +456,7 @@ def test_prediction_depths_match_fp64_oracle_and_keep_published_names() -> None:
     assert batch["_packed_seq_ids"].tolist() == [[1, 1, 1, 2, 3, 3, 3, 3, 6, 6, 6]]
     # Evaluation runs no prediction depth, and a model built without the head drops its weights by name.
     assert model.eval()(input_ids).mtp_per_depth_h is None
-    without = make_model()
+    without = make_model(**overrides)
     assert without.mtp is None
     assert without.state_dict_adapter.from_hf(published).keys() == without.state_dict().keys()
 
@@ -507,8 +635,9 @@ def _pipeline_stages(model: Nemotron4ForConditionalGeneration, count: int) -> li
     return stages
 
 
-def test_pipeline_stages_hand_over_the_streams_and_the_last_stage_reads_them() -> None:
-    model = make_model()
+@pytest.mark.parametrize("index_topk", [None, 4], ids=["dense", "sparse"])
+def test_pipeline_stages_hand_over_the_streams_and_the_last_stage_reads_them(index_topk: int | None) -> None:
+    model = make_model(index_topk=index_topk)
     stages = _pipeline_stages(model, 2)
     input_ids = torch.randint(0, 97, (2, 9), generator=torch.Generator().manual_seed(5))
     mask = torch.ones(2, 9, dtype=torch.long)
@@ -613,7 +742,6 @@ def test_checkpoint_config_resolves_and_unsupported_fields_are_rejected(tmp_path
     assert loaded.get_input_embeddings().weight is not loaded.get_output_embeddings().weight
 
     for overrides, error, match in (
-        ({"index_topk": 4}, NotImplementedError, "index_topk"),
         ({"num_nextn_predict_layers": 2}, NotImplementedError, "moe_shortcut_disable_mtp=False"),
         ({"layer_types": None}, ValueError, "no default layout"),
     ):
@@ -626,6 +754,10 @@ def test_checkpoint_config_resolves_and_unsupported_fields_are_rejected(tmp_path
         Nemotron4ForConditionalGeneration(
             Nemotron4Config(text_config=tiny_text_config(layer_types=["full_attention", "mlp"])), backend
         )
+    with pytest.raises(Exception, match="index_topk and index_head_dim must be positive"):
+        Nemotron4Config(text_config=tiny_text_config(index_topk=0))
+    with pytest.raises(Exception, match="index_topk and index_head_dim must be positive"):
+        Nemotron4Config(text_config=tiny_text_config(index_topk=4, index_head_dim=0))
     with pytest.raises(ValueError, match="moe_router_bias_spce"):
         Nemotron4Config(text_config=tiny_text_config(moe_router_bias_spce="logit"))
     assert Nemotron4Config.from_dict(resolved.to_dict()).to_dict() == resolved.to_dict()
@@ -665,17 +797,39 @@ def _with_row_causal_attention(model: Nemotron4ForConditionalGeneration, monkeyp
     monkeypatch.setattr(Nemotron4Attention, "forward", lambda self, hidden, mask=None, rows=None: forward(self, hidden))
 
 
+def _with_row_causal_selection(model: Nemotron4ForConditionalGeneration, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Score the keys of the documents before the query's as well; the attention still masks them."""
+    select = Nemotron4Indexer.forward
+    monkeypatch.setattr(
+        Nemotron4Indexer,
+        "forward",
+        lambda self, hidden, visible, cp=None: select(self, hidden, torch.ones_like(visible).tril(), cp) & visible,
+    )
+
+
 @pytest.mark.parametrize(
-    "defect",
-    [None, _without_conv_reset, _without_state_reset, _with_row_causal_attention],
-    ids=["model", "no_conv_reset", "no_state_reset", "row_causal_attention"],
+    ("defect", "index_topk"),
+    [
+        (None, None),
+        (_without_conv_reset, None),
+        (_without_state_reset, None),
+        (_with_row_causal_attention, None),
+        (None, 3),
+        (_with_row_causal_selection, 3),
+    ],
+    ids=["model", "no_conv_reset", "no_state_reset", "row_causal_attention", "sparse", "sparse_row_causal_selection"],
 )
 def test_packed_documents_equal_the_documents_run_alone(
     defect: Callable[[Nemotron4ForConditionalGeneration, pytest.MonkeyPatch], None] | None,
+    index_topk: int | None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Rows of ``runs/m3b/limits.json``; a ``defect`` removes one of the three per-document resets and must be seen."""
-    model = make_model()
+    """Rows of ``runs/m3b/limits.json``; a ``defect`` removes one of the per-document resets and must be seen.
+
+    With three keys per query the documents of 2, 3 and 4 tokens are one below, at and one above the count, and
+    a document run alone selects among its own keys only.
+    """
+    model = make_model(index_topk=index_topk)
     documents = [[1, 2, 3, 4, 61, 70, 59], [64, 1, 63, 40]]
     seq_lens = torch.tensor([documents[0], documents[1] + [-1000] * 3])
     input_ids = torch.randint(0, 97, (2, 200), generator=torch.Generator().manual_seed(4))
@@ -699,14 +853,102 @@ def test_packed_documents_equal_the_documents_run_alone(
     for row, lengths in enumerate(documents):
         for index, (start, length) in enumerate(_spans(lengths)):
             error = (packed[row, start : start + length] - alone[row][index]).abs().max().item()
-            # Without a reset only the first document of a row is still right.
-            assert (error <= tolerance) == (defect is None or index == 0), (row, index, error, tolerance)
+            # Without a reset only the first document of a row is still right. A selection that counts the
+            # keys of earlier documents also leaves the second document of row 0 right: its queries have at
+            # most three keys in the row.
+            spared = defect is _with_row_causal_selection and (row, index) == (0, 1)
+            assert (error <= tolerance) == (defect is None or index == 0 or spared), (row, index, error, tolerance)
     if defect is None:
         # Document 4 of row 0 (tokens 10 to 70) depends on no token outside it.
         packed[0, 10:71].sum().backward()
         gradient = embedded[0].grad
         assert gradient[0, 10:71].abs().max() > 0
         assert gradient[0, :10].abs().max() == 0 and gradient[0, 71:].abs().max() == 0 and gradient[1].abs().max() == 0
+
+
+def test_segment_kernels_run_sparse_attention_for_short_documents_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A kernel that takes segment offsets and no key set runs documents of at most ``index_topk`` tokens.
+
+    There the selection keeps every key, so the result is that of the sparse path; a longer document is refused.
+    The kernel is stood for by causal attention inside each segment of the offsets it is handed.
+    """
+    model = make_model(index_topk=4, index_head_dim=6)
+    input_ids = torch.randint(0, 97, (2, 16), generator=torch.Generator().manual_seed(8))
+    short = torch.tensor([[3, 4, 2, 4, 1], [4, 4, 4, 1, -1000]])
+    expected = model(input_ids, seq_lens=short, seq_lens_padded=short).logits
+
+    def segments(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, cu_seqlens: torch.Tensor) -> torch.Tensor:
+        # q: [batch, sequence, heads, head_dim]; k, v: [batch, sequence, key_heads, head_dim].
+        flat = [tensor.flatten(0, 1).transpose(0, 1) for tensor in (q, k, v)]
+        bounds = cu_seqlens.tolist()
+        attended = [
+            F.scaled_dot_product_attention(*(t[:, a:b] for t in flat), is_causal=True, enable_gqa=True)
+            for a, b in zip(bounds, bounds[1:])
+            if b > a
+        ]
+        return torch.cat(attended, dim=1).transpose(0, 1).reshape(q.shape)
+
+    def preprocess(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        mask: torch.Tensor | None,
+        attn: str,
+        cu_seqlens: torch.Tensor | None = None,
+        max_seqlen: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
+        assert attn == "fa4" and mask is None
+        return q, k, v, {"cu_seqlens": cu_seqlens}
+
+    monkeypatch.setattr(nemotron4_layers, "preprocess_args_and_kwargs_for_attn", preprocess)
+    for module in model.modules():
+        if isinstance(module, Nemotron4Attention):
+            module.backend = replace(module.backend, attn="fa4")
+            module.attn_func = segments
+    logits = model(input_ids, seq_lens=short, seq_lens_padded=short).logits
+    assert torch.allclose(logits, expected, rtol=0.0, atol=2e-4 * expected.abs().max().item())
+    # One token above the count, in a packed row (checked on the device) and in a row of one document.
+    long = torch.tensor([[3, 5, 2, 4, 1], [4, 4, 4, 1, -1000]])
+    with pytest.raises(Exception, match="use attn: sdpa"):
+        model(input_ids, seq_lens=long, seq_lens_padded=long)
+    with pytest.raises(ValueError, match="use attn: sdpa"):
+        model(input_ids[:, :5])
+
+
+def test_indexer_is_frozen_keeps_its_published_names_and_gets_no_gradient_or_adapter() -> None:
+    model = make_model(index_topk=4, index_head_dim=6, num_nextn_predict_layers=1, moe_shortcut_disable_mtp=True)
+    indexer = {name: weight for name, weight in model.named_parameters() if ".indexer." in name}
+    assert sorted(indexer) == [
+        f"{block}.self_attn.indexer.{projection}.weight"
+        for block in ("model.language_model.layers.2", "mtp.layers.0")
+        for projection in ("k_proj", "q_proj")
+    ]
+    assert all(weight.shape == (6, 32) and not weight.requires_grad for weight in indexer.values())
+    published = model.state_dict_adapter.to_hf(model.state_dict())
+    assert "model.language_model.mtp.layers.0.block.self_attn.indexer.q_proj.weight" in published
+    assert model.state_dict_adapter.from_hf(published).keys() == model.state_dict().keys()
+    # The recipes' LoRA pattern names the projections, but adapters go to linear modules only.
+    matcher = ModuleMatcher(target_modules=["*_proj"])
+    matched = [module for name, module in model.named_modules() if ".indexer." in name and matcher.match(module, name)]
+    assert len(matched) == 4 and not any(isinstance(module, torch.nn.Linear) for module in matched)
+    # Even with the weights marked trainable the loss has no path into them: the selection is a set of indices.
+    for weight in indexer.values():
+        weight.requires_grad_(True)
+    input_ids = torch.randint(0, 97, (1, 9), generator=torch.Generator().manual_seed(9))
+    output = model.train()(input_ids)
+    (output.logits.sum() + output.mtp_per_depth_h[0].sum()).backward()
+    assert all(weight.grad is None for weight in indexer.values())
+    assert model.model.language_model.layers["2"].self_attn.q_proj.weight.grad.abs().max() > 0
+    # The weights follow the model dtype and the scores stay FP32.
+    cast_model_to_dtype(model, torch.bfloat16)
+    assert all(weight.dtype == torch.bfloat16 for weight in indexer.values())
+    selection = model.model.language_model.layers["2"].self_attn.indexer
+    scores = []
+    topk = torch.Tensor.topk
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(torch.Tensor, "topk", lambda s, k, dim: (scores.append(s), topk(s, k, dim))[1])
+        selection(torch.randn(1, 9, 32, dtype=torch.bfloat16), torch.ones(1, 9, 9, dtype=torch.bool).tril())
+    assert scores[0].dtype == torch.float32
 
 
 def _spans(lengths: list[int]) -> list[tuple[int, int]]:
@@ -853,29 +1095,53 @@ def _with_the_convolution_kernel_contract(
             monkeypatch.setattr(module, "document_conv", convolve)
 
 
+def _with_selection_from_local_tokens(
+    monkeypatch: pytest.MonkeyPatch, model: Nemotron4ForConditionalGeneration
+) -> None:
+    """Score this rank's tokens only: the indexer projections of the other ranks are not gathered."""
+    select = Nemotron4Indexer.forward
+
+    def local(self: Nemotron4Indexer, hidden: torch.Tensor, visible: torch.Tensor, cp: object) -> torch.Tensor:
+        return select(self, hidden.repeat(1, visible.shape[-1] // hidden.shape[1], 1), visible)
+
+    monkeypatch.setattr(Nemotron4Indexer, "forward", local)
+
+
 @pytest.mark.parametrize("cp_size", [2, 4])
 @pytest.mark.parametrize(
-    ("setup", "is_defect"),
+    ("setup", "is_defect", "index_topk"),
     [
-        (None, False),
-        (_with_the_convolution_kernel_contract, False),
-        (_without_halo, True),
-        (_with_halo_across_a_document_start, True),
+        (None, False, None),
+        (_with_the_convolution_kernel_contract, False, None),
+        (_without_halo, True, None),
+        (_with_halo_across_a_document_start, True, None),
+        (None, False, 4),
+        (_with_selection_from_local_tokens, True, 4),
     ],
-    ids=["model", "convolution_kernel_contract", "no_halo", "halo_across_a_document_start"],
+    ids=[
+        "model",
+        "convolution_kernel_contract",
+        "no_halo",
+        "halo_across_a_document_start",
+        "sparse",
+        "sparse_selection_from_local_tokens",
+    ],
 )
 def test_context_parallel_ranks_reproduce_the_packed_rows(
     cp_size: int,
     setup: Callable[[pytest.MonkeyPatch, Nemotron4ForConditionalGeneration], None] | None,
     is_defect: bool,
+    index_topk: int | None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Shards of 24 and 12 tokens; documents end on a shard edge and 1 and 2 tokens before and after one.
 
     Row 1 has padding inside a shard, a one-token document in a shard's last slot and, with four ranks, a shard
-    of padding. A defect breaks the convolution's hand-over between ranks and must be seen where it acts.
+    of padding. A defect breaks the convolution's hand-over between ranks, or the gathering of the indexer
+    projections, and must be seen where it acts. With four keys per query every document but the last two of
+    row 1 drops keys.
     """
-    model = make_model()
+    model = make_model(index_topk=index_topk)
     seq_lens = torch.tensor([[11, 11, 14, 12], [13, 13, 3, 1]])
     seq_lens_padded = torch.tensor([[11, 11, 14, 12], [13, 13, 9, 1]])
     input_ids = torch.randint(0, 97, (2, 48), generator=torch.Generator().manual_seed(6))
@@ -918,8 +1184,9 @@ def test_context_parallel_ranks_reproduce_the_packed_rows(
     tolerance = 2e-4 * one.abs().max().item()
     error = (logits - one).abs().amax(-1)
     # Row 0, tokens 0 to 10: no window of this document crosses a shard edge. Tokens 22 to 35: the document
-    # crosses the edge at 24 two tokens after its start.
-    assert error[0, :11].max() <= tolerance
+    # crosses the edge at 24 two tokens after its start. A selection from the wrong projections is seen in
+    # every document from its fifth token on.
+    assert error[0, : 4 if setup is _with_selection_from_local_tokens else 11].max() <= tolerance
     assert (error[0, 22:36].max() <= tolerance) == (not is_defect)
     if not is_defect:
         valid = torch.zeros(2, 48, dtype=torch.bool)

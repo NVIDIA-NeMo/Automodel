@@ -25,7 +25,10 @@ def model_flops(text: Nemotron4TextConfig, gbs: int = 1, seq_len: int | None = N
       the query reads once: ``heads * key_head_dim * head_dim * (2 * householder + 1)``.
     * An attention mixer (``shortcut_moe_attn`` layers): the query and output projections
       ``2 * hidden * heads * head_dim``, the key and value projections ``2 * hidden * kv_heads * head_dim``, and
-      ``heads * 2 * head_dim`` per causal query-key pair (scores and the weighted sum of values).
+      ``heads * 2 * head_dim`` per causal query-key pair (scores and the weighted sum of values). With sparse
+      attention (``index_topk``) a query has at most ``index_topk`` pairs, and a row longer than ``index_topk``
+      adds the frozen indexer, which runs in the forward pass only (two FLOPs per multiply-accumulate): the
+      two projections ``2 * hidden * index_head_dim`` per token and ``index_head_dim`` per causal pair.
     * An ``mlp`` layer: ``2 * hidden * intermediate``.
     * The MoE of a shortcut layer: the router ``hidden * experts``, the projections into and out of the latent
       space ``2 * hidden * latent``, ``top-k`` routed experts of ``2 * latent * moe_intermediate`` each, and the
@@ -85,8 +88,17 @@ def model_flops(text: Nemotron4TextConfig, gbs: int = 1, seq_len: int | None = N
         + (1 + depths) * hidden * text.vocab_size
         + depths * 2 * hidden * hidden
     )
-    pairs = (attention_layers + depths) * (length * (length + 1) // 2) * text.num_attention_heads * 2 * text.head_dim
-    return float(6 * gbs * (length * per_token + pairs))
+    causal_pairs = length * (length + 1) // 2
+    attended_pairs, indexer = causal_pairs, 0
+    if text.index_topk is not None and length > text.index_topk:
+        # The first ``index_topk`` queries see every key before them, the others keep ``index_topk`` keys.
+        attended_pairs = text.index_topk * (text.index_topk + 1) // 2 + (length - text.index_topk) * text.index_topk
+        indexer = (length * 2 * hidden + causal_pairs) * text.index_head_dim
+    pairs = attended_pairs * text.num_attention_heads * 2 * text.head_dim
+    return float(
+        gbs
+        * (6 * (length * per_token + (attention_layers + depths) * pairs) + 2 * (attention_layers + depths) * indexer)
+    )
 
 
 def checkpoint_flops(config: Nemotron4Config, gbs: int = 1, seq_len: int | None = None) -> float:

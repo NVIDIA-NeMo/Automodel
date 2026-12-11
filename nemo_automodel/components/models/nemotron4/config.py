@@ -126,6 +126,9 @@ class Nemotron4TextConfig(PretrainedConfig):
     exported with: ``moe_router_bias_space="score"``, no ``gdp_g_clamp_value``, dense attention
     (``index_topk=None``) and no multi-token prediction. ``layer_types`` has no default layout;
     ``require_supported`` rejects a config without one.
+
+    With ``index_topk`` set, every attention keeps, for each query, the ``index_topk`` visible keys that a
+    one-head indexer of width ``index_head_dim`` scores highest; see ``Nemotron4Indexer``.
     """
 
     model_type = "nemotron4_text"
@@ -233,7 +236,8 @@ class Nemotron4TextConfig(PretrainedConfig):
         """Validate value ranges; recent Transformers versions also call this when a config is constructed.
 
         Raises:
-            ValueError: If a head count does not divide, or a routing, clamp or stream option is out of range.
+            ValueError: If a head count does not divide, or a routing, clamp, stream or sparse-attention option
+                is out of range.
         """
         self.validate_layer_type()
         if self.activation_clamp_value is not None and self.activation_clamp_value <= 0:
@@ -250,6 +254,8 @@ class Nemotron4TextConfig(PretrainedConfig):
             raise ValueError("moe_router_bias_space must be 'score' or 'logit'")
         if self.gdp_g_clamp_value is not None and not self.gdp_g_clamp_value > 0:
             raise ValueError("gdp_g_clamp_value must be positive when set")
+        if self.index_topk is not None and (self.index_topk <= 0 or self.index_head_dim <= 0):
+            raise ValueError("index_topk and index_head_dim must be positive when index_topk is set")
 
     def require_supported(self) -> None:
         """Reject what this implementation does not run; the model constructor calls it.
@@ -257,13 +263,11 @@ class Nemotron4TextConfig(PretrainedConfig):
         Raises:
             ValueError: If the config has no ``layer_types``.
             NotImplementedError: If the config asks for a feature of the larger Nemotron 4 models that is not
-                implemented: sparse attention (``index_topk``), multi-token prediction with the shortcut block,
+                implemented: multi-token prediction with the shortcut block,
                 or a non-default MoE, activation or residual variant.
         """
         if not self.layer_types:
             raise ValueError("Nemotron 4 needs layer_types from the checkpoint config; there is no default layout")
-        if self.index_topk is not None:
-            raise NotImplementedError("Nemotron 4 sparse attention (index_topk) is not implemented")
         if self.num_nextn_predict_layers != 0 and not self.moe_shortcut_disable_mtp:
             raise NotImplementedError(
                 "Nemotron 4 multi-token prediction with the shortcut block (moe_shortcut_disable_mtp=False) is "

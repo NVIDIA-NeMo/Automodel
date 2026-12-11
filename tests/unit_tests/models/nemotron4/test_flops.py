@@ -39,3 +39,24 @@ def test_flops_equal_a_count_over_the_built_weights() -> None:
 
     assert model_flops(text, gbs=ROWS, seq_len=SEQUENCE) == expected
     assert get_flops_formula_for_hf_config(model.config)(model.config, gbs=ROWS, seq_len=SEQUENCE) == expected
+
+
+def test_sparse_attention_counts_the_kept_pairs_and_a_forward_only_indexer() -> None:
+    """Three keys per query: the pairs beyond them are not attended, and the frozen indexer runs forward only."""
+    dense = make_model().config.text_config
+    model = make_model(index_topk=3, index_head_dim=6)
+    text = model.config.text_config
+    causal = sum(query + 1 for query in range(SEQUENCE))
+    kept = sum(min(query + 1, 3) for query in range(SEQUENCE))
+    pair_products = text.num_attention_heads * (text.head_dim + text.head_dim)
+    indexer_weights = sum(weight.numel() for name, weight in model.named_parameters() if ".indexer." in name)
+    # One attention block; every indexer score is one product per channel of the projections.
+    indexer_products = SEQUENCE * indexer_weights + causal * text.index_head_dim
+    expected = (
+        model_flops(dense, gbs=ROWS, seq_len=SEQUENCE)
+        - 6 * ROWS * (causal - kept) * pair_products
+        + 2 * ROWS * indexer_products
+    )
+    assert model_flops(text, gbs=ROWS, seq_len=SEQUENCE) == expected
+    # A row no longer than the key count is dense attention and skips the indexer.
+    assert model_flops(text, gbs=ROWS, seq_len=3) == model_flops(dense, gbs=ROWS, seq_len=3)

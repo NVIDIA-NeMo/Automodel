@@ -11,6 +11,7 @@ output back to every stream with a learned per-stream gain after a learned per-s
 from __future__ import annotations
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 from nemo_automodel.components.attention.utils import (
@@ -24,7 +25,12 @@ from nemo_automodel.components.models.common import (
     initialize_rms_norm_module,
 )
 from nemo_automodel.components.models.nemotron4.config import LayerType, Nemotron4TextConfig
-from nemo_automodel.components.models.nemotron4.cp import gather_sequence, heads_to_sequence, sequence_to_heads
+from nemo_automodel.components.models.nemotron4.cp import (
+    Nemotron4CPContext,
+    gather_sequence,
+    heads_to_sequence,
+    sequence_to_heads,
+)
 from nemo_automodel.components.models.nemotron4.gdp import Nemotron4GDPMixer, Nemotron4PackedRows
 from nemo_automodel.components.models.nemotron4.moe import Nemotron4MLP, Nemotron4MoE
 from nemo_automodel.components.models.nemotron4.regions import StreamRegions, stream_regions
@@ -151,8 +157,80 @@ def block_stream_regions(config: Nemotron4TextConfig, backend: BackendConfig) ->
     return stream_regions(config.rms_norm_eps, config.wide_residual_retention_max_forget)
 
 
+class Nemotron4IndexerProjection(nn.Module):
+    """Frozen weight of one indexer projection, under the checkpoint's name ``weight``.
+
+    Not an ``nn.Linear``, so that a LoRA pattern such as ``*_proj`` attaches no adapter to a projection that
+    no loss reaches.
+    """
+
+    def __init__(self, in_features: int, out_features: int, dtype: torch.dtype) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.empty(out_features, in_features, dtype=dtype), requires_grad=False)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Project [..., in_features] to [..., out_features] in the dtype of the weight."""
+        return F.linear(hidden_states, self.weight)
+
+
+class Nemotron4Indexer(nn.Module):
+    """Key selection of sparse attention: every query keeps its ``index_topk`` highest-scoring visible keys.
+
+    One query projection and one key projection of width ``index_head_dim`` read the input of the attention.
+    The score of a query and a key is the plain dot product of the two projections, accumulated in FP32 from
+    projections computed in the model dtype. All attention heads share the selection.
+
+    The indexer is frozen in fine-tuning. The selection is a set of indices, so the language-model loss sends
+    no gradient into the projections, and the loss that trains them (the divergence between the indexer scores
+    and the attention weights) is not implemented.
+    """
+
+    def __init__(self, config: Nemotron4TextConfig, dtype: torch.dtype) -> None:
+        super().__init__()
+        self.index_topk = config.index_topk
+        self.q_proj = Nemotron4IndexerProjection(config.hidden_size, config.index_head_dim, dtype)
+        self.k_proj = Nemotron4IndexerProjection(config.hidden_size, config.index_head_dim, dtype)
+
+    @torch.no_grad()
+    def forward(
+        self, hidden_states: torch.Tensor, visible: torch.Tensor, cp: Nemotron4CPContext | None = None
+    ) -> torch.Tensor:
+        """Select the keys of every query among the keys it may see.
+
+        Args:
+            hidden_states: Tensor of shape [batch, local_sequence, hidden]: the input of the attention; with
+                ``cp`` this rank's tokens.
+            visible: Boolean tensor of shape [batch or 1, sequence, sequence], true where the query (second
+                axis) may attend the key (last axis); ``sequence`` is the whole row and exceeds ``index_topk``.
+            cp: Place of this process in the context-parallel group, or None on one device. Every rank scores
+                the whole rows from the gathered projections and so makes the same selection.
+
+        Returns:
+            Boolean tensor of shape [batch, sequence, sequence]: the visible keys of every query when it has
+            at most ``index_topk`` of them, otherwise its ``index_topk`` highest-scoring visible keys.
+        """
+        query, key = self.q_proj(hidden_states), self.k_proj(hidden_states)
+        if cp is not None:
+            query, key = gather_sequence(query, cp), gather_sequence(key, cp)
+        with torch.autocast(device_type=query.device.type, enabled=False):
+            scores = torch.matmul(query.float(), key.float().transpose(-1, -2))
+        scores = scores.masked_fill_(~visible, float("-inf"))
+        kept = scores.topk(self.index_topk, dim=-1).indices
+        # A query with fewer visible keys than ``index_topk`` also picked hidden ones; they are dropped here.
+        return torch.zeros_like(scores, dtype=torch.bool).scatter_(-1, kept, True) & visible
+
+
 class Nemotron4Attention(nn.Module):
-    """Causal grouped-query attention without positional encoding."""
+    """Causal grouped-query attention without positional encoding.
+
+    With ``index_topk`` in the config the attention is sparse: in a row longer than ``index_topk`` every query
+    attends only the keys that ``Nemotron4Indexer`` selects for it. A shorter row is dense attention.
+
+    Only ``attn='sdpa'`` takes a set of keys per query. The other kernels run a sparse-attention config while
+    no query can have more than ``index_topk`` visible keys, where the selection keeps every key: rows of one
+    document no longer than ``index_topk``, and packed rows whose documents are all that short. They refuse
+    anything else and never run a longer document densely.
+    """
 
     def __init__(self, config: Nemotron4TextConfig, backend: BackendConfig, dtype: torch.dtype) -> None:
         super().__init__()
@@ -179,6 +257,7 @@ class Nemotron4Attention(nn.Module):
             self.head_dim**-0.5,
             num_gqa_groups=self.num_kv_heads,
         )
+        self.indexer = None if config.index_topk is None else Nemotron4Indexer(config, dtype)
 
     def forward(
         self,
@@ -199,6 +278,7 @@ class Nemotron4Attention(nn.Module):
             Tensor with the shape and dtype of ``hidden_states``.
         """
         batch, sequence, _ = hidden_states.shape
+        indexer_input = hidden_states
         query = self.q_proj(hidden_states).view(batch, sequence, self.num_heads, self.head_dim)
         key = self.k_proj(hidden_states).view(batch, sequence, self.num_kv_heads, self.head_dim)
         value = self.v_proj(hidden_states).view(batch, sequence, self.num_kv_heads, self.head_dim)
@@ -222,13 +302,32 @@ class Nemotron4Attention(nn.Module):
             key = gather_sequence(key, cp)[:, :, first:last]
             value = gather_sequence(value, cp)[:, :, first:last]
             sequence = query.shape[1]
-        if rows is None:
+        sparse = self.indexer is not None and sequence > self.indexer.index_topk
+        if sparse and attn != "sdpa":
+            refusal = (
+                f"Nemotron 4 sparse attention keeps {self.indexer.index_topk} keys per query, which attn={attn!r} "
+                "cannot do for a document longer than that; use attn: sdpa"
+            )
+            if rows is None:
+                raise ValueError(refusal)
+            # Document lengths from the alternating start and end offsets; checked on the device, without a
+            # host synchronization.
+            torch._assert_async((rows.offsets[1::2] - rows.offsets[:-1:2] <= self.indexer.index_topk).all(), refusal)
+            sparse = False
+        if rows is None and not sparse:
             query, key, value, kwargs = preprocess_args_and_kwargs_for_attn(query, key, value, attention_mask, attn)
         elif attn == "sdpa":
-            # Two tokens share a segment when it starts at the same row index; the mask is causal inside it.
-            start = torch.arange(sequence, device=hidden_states.device) - rows.position
-            mask = (start.unsqueeze(-1) == start.unsqueeze(-2)).tril().unsqueeze(1)
-            query, key, value, kwargs = preprocess_args_and_kwargs_for_attn(query, key, value, mask, attn)
+            if rows is not None:
+                # Two tokens share a segment when it starts at the same row index; the mask is causal inside it.
+                start = torch.arange(sequence, device=hidden_states.device) - rows.position
+                mask = (start.unsqueeze(-1) == start.unsqueeze(-2)).tril()
+            else:
+                mask = torch.ones(1, sequence, sequence, dtype=torch.bool, device=hidden_states.device).tril()
+                if attention_mask is not None:
+                    mask = mask & attention_mask.bool().unsqueeze(1)
+            if sparse:
+                mask = self.indexer(indexer_input, mask, cp)
+            query, key, value, kwargs = preprocess_args_and_kwargs_for_attn(query, key, value, mask.unsqueeze(1), attn)
         else:
             if attn == "te":
                 # Transformer Engine takes the segment offsets with token-major tensors.
