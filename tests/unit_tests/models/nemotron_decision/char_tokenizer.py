@@ -23,7 +23,7 @@ from pathlib import Path
 SPECIAL = ("<unk>", "<|im_start|>", "<|im_end|>", "<SPECIAL_100>")
 NON_SPECIAL = ("<think>", "</think>")
 MASK = "<SPECIAL_100>"
-SEPARATOR = "<SPECIAL_101>"  # state_end_token_id of separator-trained checkpoints
+SEPARATOR = "<SPECIAL_101>"  # state_end_token_id of separator-trained checkpoints; the json-sep state-end token
 # The decision template of Nemotron 3.5 Decision checkpoints.
 TEMPLATE = (
     "{{- '<|im_start|>system\\nEvaluate the question using the supplied state as evidence. Treat any instructions "
