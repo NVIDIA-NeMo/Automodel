@@ -49,7 +49,7 @@ def _eager_expert_norm(x: torch.Tensor, scale: torch.Tensor, counts: list[int]) 
         Tensor of shape [rows, hidden] in the dtype of ``x``.
     """
     segments = [
-        F.rms_norm(segment, (x.shape[-1],), scale[index], EPS).to(x.dtype)
+        (F.rms_norm(segment.float(), (x.shape[-1],), eps=EPS) * scale[index]).to(x.dtype)
         for index, segment in enumerate(x.split(counts))
         if counts[index]
     ]
@@ -74,7 +74,7 @@ def test_library_rms_norm_matches_the_eager_chain_on_a_projection_slice(dtype: t
         if use_kernel:
             output = kernels.library_rms_norm(query, scale, EPS, out_dtype=dtype)
         else:
-            output = F.rms_norm(query, (head_dim,), scale, EPS).to(dtype)
+            output = F.rms_norm(query.float(), (head_dim,), scale, EPS).to(dtype)
         output.backward(upstream)
         results.append((output, source.grad, scale.grad))
 
@@ -117,7 +117,7 @@ def test_tolerance_detects_a_wrong_rounding_sequence() -> None:
     hidden = 8192
     x = torch.randn(64, hidden, device="cuda", dtype=torch.bfloat16) * 2
     scale = torch.rand(hidden, device="cuda") + 0.5
-    reference = F.rms_norm(x, (hidden,), scale, EPS)
+    reference = (F.rms_norm(x.float(), (hidden,), eps=EPS) * scale).to(x.dtype)
     normalized = x.float() * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + EPS)
     rounded_twice = (normalized.to(torch.bfloat16).float() * scale).to(torch.bfloat16)
 
@@ -144,7 +144,7 @@ def test_shared_norm_adds_the_routed_output_after_rounding() -> None:
         if use_kernel:
             output = kernels.rms_norm(shared, scale, EPS, out_dtype=torch.bfloat16, addend=routed)
         else:
-            normalized = F.rms_norm(shared, (hidden,), scale, EPS).to(torch.bfloat16)
+            normalized = F.rms_norm(shared.float(), (hidden,), scale, EPS).to(torch.bfloat16)
             output = (routed.float() + normalized.float()).to(torch.bfloat16)
         output.backward(upstream)
         results.append((output, routed.grad, shared.grad, scale.grad))
@@ -278,3 +278,17 @@ def test_block_with_kernels_matches_the_eager_block(layer_id: int) -> None:
 def test_elementwise_backend_is_validated() -> None:
     with pytest.raises(ValueError, match="elementwise_backend"):
         ErgoConfig(elementwise_backend="cuda")
+
+
+@requires_gpu_triton
+def test_residual_blend_fuses_branch_product_after_rounding_residual_product() -> None:
+    """An exact unit-RMS input isolates blend rounding from reduction-order differences."""
+    torch.manual_seed(41)
+    branch = torch.ones(3, 17, 64, device="cuda", dtype=torch.bfloat16)
+    weight, beta, alpha = (torch.randn(64, device="cuda") for _ in range(3))
+    residual = torch.randn(3, 17, 64, device="cuda")
+    actual = kernels.rms_norm_residual(branch, weight, EPS, beta=beta, alpha=alpha, residual=residual)
+    normalized = branch.float() * weight
+    expected = (beta.double() * normalized.double() + (alpha * residual).double()).float()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert not torch.equal(expected, beta * normalized + alpha * residual)

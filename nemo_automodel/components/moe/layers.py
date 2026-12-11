@@ -569,6 +569,29 @@ class Gate(nn.Module):
         weights = weights * self.route_scale
         return weights, indices, original_scores
 
+    def _compute_router_logits(self, x: torch.Tensor) -> torch.Tensor:
+        """Project tokens using the gate's configured compute precision.
+
+        Args:
+            x: Local token states of shape [tokens, hidden].
+
+        Returns:
+            Router logits of shape [tokens, experts], in the configured gate
+            precision or the input dtype when no precision is configured.
+        """
+        if self.gate_precision is not None:
+            x_compute = x.to(dtype=self.gate_precision)
+            weight = self.weight.to(dtype=self.gate_precision)
+            bias = self.bias.to(dtype=self.gate_precision) if self.bias is not None else None
+        else:
+            x_compute = x
+            weight = self.weight.to(dtype=x.dtype)
+            bias = self.bias.to(dtype=x.dtype) if self.bias is not None else None
+
+        # Explicit gate precision must override an enclosing model autocast.
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            return F.linear(x_compute, weight, bias=bias)
+
     def forward(
         self,
         x: torch.Tensor,
@@ -590,18 +613,7 @@ class Gate(nn.Module):
         """
         original_dtype = x.dtype
 
-        if self.gate_precision is not None:
-            x_compute = x.to(dtype=self.gate_precision)
-            weight = self.weight.to(dtype=self.gate_precision)
-            bias = self.bias.to(dtype=self.gate_precision) if self.bias is not None else None
-        else:
-            x_compute = x
-            weight = self.weight.to(dtype=x.dtype)
-            bias = self.bias.to(dtype=x.dtype) if self.bias is not None else None
-
-        # Explicit gate precision must override an enclosing model autocast.
-        with torch.autocast(device_type=x.device.type, enabled=False):
-            scores = F.linear(x_compute, weight, bias=bias)
+        scores = self._compute_router_logits(x)
         if self.use_routing_core:
             weights, indices, original_scores = self.routing_core(scores, self)
         else:
