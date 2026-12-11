@@ -58,6 +58,9 @@ def _compile_for_cuda(fn: Callable[_P, torch.Tensor]) -> Callable[_P, torch.Tens
 
 def _mark_token_dims(*tensors: torch.Tensor) -> None:
     """Let the leading token dimension of each tensor vary without recompiling."""
+    if torch.compiler.is_compiling():
+        # An enclosing torch.compile has already started tracing these inputs.
+        return
     for tensor in tensors:
         torch._dynamo.maybe_mark_dynamic(tensor, 0)
 

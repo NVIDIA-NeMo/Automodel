@@ -16,6 +16,7 @@
 
 import base64
 import copy
+import json
 from io import BytesIO
 from pathlib import Path
 
@@ -182,6 +183,17 @@ def test_packed_token_estimate_matches_tokenization(tmp_path):
     media = torch.isin(ids, torch.tensor([special.img, special.img_break, special.img_end])).sum()
     assert tokenizer.estimate_packed_tokens(conversation) == (ids.numel(), int(media))
     assert conversation[0]["content"] == content
+
+
+def test_packed_token_estimate_without_image_encoder(tmp_path: Path) -> None:
+    config = json.loads(Path(__file__).with_name("tiny_tekken.json").read_text())
+    del config["image"]
+    path = tmp_path / "tekken.json"
+    path.write_text(json.dumps(config))
+    tokenizer = MistralCommonBackend(path, mode="finetuning")
+    conversation = [{"role": "user", "content": "What is two plus two?"}, {"role": "assistant", "content": "Four."}]
+    ids = tokenizer.apply_chat_template([conversation], tokenize=True, return_dict=False)[0]
+    assert tokenizer.estimate_packed_tokens(conversation) == (len(ids), 0)
 
 
 def test_pretokenized_text_matches_collator():

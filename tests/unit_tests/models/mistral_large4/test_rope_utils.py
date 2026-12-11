@@ -93,6 +93,15 @@ def test_query_epilogue_matches_eager_bitwise(tokens):
 
 
 @requires_gpu
+def test_query_epilogue_can_be_compiled_by_caller() -> None:
+    inputs = query_inputs(7, "cuda")
+    compiled = torch.compile(fused_query, backend="aot_eager", fullgraph=True)
+    actual = forward_backward(compiled, inputs, trainable=(0, 3, 4))
+    expected = forward_backward(eager_query, inputs, trainable=(0, 3, 4))
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@requires_gpu
 @pytest.mark.parametrize("tokens", [999, 1000])
 def test_rotary_key_copy_matches_eager_bitwise(tokens):
     inputs = key_inputs(tokens, "cuda")

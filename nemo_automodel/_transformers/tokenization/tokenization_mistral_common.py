@@ -1770,6 +1770,9 @@ class MistralCommonBackend(PreTrainedTokenizerBase):
             image's rows, row breaks and end token.
         """
         encoder = self.tokenizer.instruct_tokenizer.image_encoder
+        if encoder is None:
+            ids = self.apply_chat_template([conversation], tokenize=True, return_dict=False)[0]
+            return len(ids), 0
         stand_in = Image.new("RGB", (1, 1))
         extra = 0
         messages = []
