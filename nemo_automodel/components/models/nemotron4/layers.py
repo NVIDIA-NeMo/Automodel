@@ -13,6 +13,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 
 from nemo_automodel.components.attention.utils import (
     initialize_attn_module_and_func,
@@ -38,12 +39,11 @@ from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.megatron.moe_utils import MoEAuxLossAutoScaler
 
 _ATTENTION_BACKENDS = ("sdpa", "fa4", "te")
-# Queries the indexer scores at a time: the transient scores are [batch, chunk, sequence] in FP32.
+# Queries the indexer scores at a time: the transient scores are [batch, chunk, sequence] in FP32, and those of
+# the indexer loss [batch, heads, chunk, sequence].
 _INDEXER_QUERY_CHUNK = 1024
 # Floor inside the logarithms of the indexer loss.
 _INDEXER_LOSS_EPS = 1e-10
-# Attention heads whose scores the indexer loss holds at once: [batch, heads, sequence, sequence] in FP32.
-_INDEXER_LOSS_HEADS = 4
 
 
 class Nemotron4WideResidualRead(nn.Module):
@@ -236,17 +236,11 @@ class Nemotron4Indexer(nn.Module):
             query, key = gather_sequence(query, rows.cp), gather_sequence(key, rows.cp)
         key = key.float().transpose(-1, -2)
         position = torch.arange(query.shape[1], device=query.device)
-        # Two tokens share a segment when it starts at the same row index.
-        start = None if rows is None else position - rows.position
         kept = []
         for chunk in position.split(_INDEXER_QUERY_CHUNK):
             with torch.autocast(device_type=query.device.type, enabled=False):
                 scores = torch.matmul(query[:, chunk].float(), key)
-            hidden = position > chunk.unsqueeze(-1)
-            if start is not None:
-                hidden = hidden | (start[:, chunk].unsqueeze(-1) != start.unsqueeze(-2))
-            elif attention_mask is not None:
-                hidden = hidden | ~attention_mask.bool().unsqueeze(-2)
+            hidden = _hidden_keys(chunk, position, attention_mask, rows)
             top = scores.masked_fill_(hidden, float("-inf")).topk(self.index_topk, dim=-1)
             # A query with fewer visible keys than ``index_topk`` also picked hidden ones.
             kept.append(top.indices.to(torch.int32).masked_fill_(top.values == float("-inf"), -1))
@@ -268,30 +262,32 @@ class Nemotron4Indexer(nn.Module):
         hidden_states: torch.Tensor,
         query: torch.Tensor,
         key: torch.Tensor,
-        visible: torch.Tensor,
-        selected: torch.Tensor,
-        valid: torch.Tensor | None,
+        selected: torch.Tensor | None,
+        attention_mask: torch.Tensor | None,
+        rows: Nemotron4PackedRows | None,
     ) -> torch.Tensor:
         """Divergence of the indexer's key distribution from the attention weights, times the coefficient.
 
         For every query the target is the softmax of the attention scores, summed over the heads and
         normalized; the prediction is the softmax of the indexer scores divided by ``sqrt(index_head_dim)``.
-        Inputs and target are detached: the gradient reaches the two projections only. The score tensors are
-        [batch, sequence, sequence], so the loss is for rows of a few thousand tokens.
+        Inputs and target are detached: the gradient reaches the two projections only. The queries are taken
+        in chunks of ``_INDEXER_QUERY_CHUNK`` and every chunk is recomputed in the backward pass, so the
+        tensors held at any time are [batch, heads, chunk, sequence] whatever the row length.
 
         Args:
             hidden_states: Tensor of shape [batch, sequence, hidden]: the input of the attention.
             query: Attention queries of shape [batch, sequence, heads, head_dim].
             key: Attention keys of shape [batch, sequence, key_heads, head_dim].
-            visible: Boolean tensor of shape [batch or 1, sequence, sequence], true where the query (second
-                axis) may attend the key (last axis).
-            selected: Boolean tensor of the same shape: the keys the attention keeps. The sparse loss takes
-                both distributions over them, the dense loss over ``visible``.
-            valid: Optional boolean tensor of shape [batch, sequence], true for the queries that count.
+            selected: Key positions the attention keeps, as ``forward`` returns them, or None when the row is
+                at most ``index_topk`` tokens. The sparse loss takes both distributions over them, the dense
+                loss over the keys a query may see.
+            attention_mask: Optional boolean tensor of shape [batch, sequence], true for the queries that
+                count; without ``rows`` also the keys a query may see.
+            rows: Optional layout of packed rows.
 
         Returns:
-            FP32 scalar: the Kullback-Leibler divergence summed over the keys and averaged over the valid
-            queries, times the coefficient.
+            FP32 scalar: the Kullback-Leibler divergence summed over the keys and averaged over the queries
+            that count, times the coefficient.
 
         Raises:
             RuntimeError: If the projections are frozen, as under a PEFT method.
@@ -301,31 +297,96 @@ class Nemotron4Indexer(nn.Module):
                 "The Nemotron 4 indexer loss (indexer_loss_coeff) trains the indexer projections, but the base "
                 "weights, the indexer included, are frozen (a PEFT recipe freezes them)"
             )
-        keys = selected if self.use_sparse_loss else visible
         hidden_states = hidden_states.detach()
-        with torch.autocast(device_type=hidden_states.device.type, enabled=False):
-            scores = torch.matmul(
-                self.q_proj(hidden_states).float(), self.k_proj(hidden_states).float().transpose(-1, -2)
+        batch, sequence, _ = hidden_states.shape
+        index_key = self.k_proj(hidden_states).float().transpose(-1, -2)
+        position = torch.arange(sequence, device=hidden_states.device)
+        total = index_key.new_zeros(())
+        for chunk in position.split(_INDEXER_QUERY_CHUNK):
+            hidden = _hidden_keys(chunk, position, attention_mask, rows)
+            if self.use_sparse_loss and selected is not None:
+                # The unused entries (-1) land in a column past the row that is dropped.
+                kept = torch.zeros(batch, chunk.numel(), sequence + 1, dtype=torch.bool, device=selected.device)
+                hidden = ~kept.scatter_(-1, selected[:, chunk].long() % (sequence + 1), True)[..., :sequence]
+            divergence = checkpoint(
+                self._divergence,
+                self.q_proj(hidden_states[:, chunk]),
+                index_key,
+                query[:, chunk],
+                key,
+                hidden,
+                use_reentrant=False,
             )
-            predicted = torch.softmax((scores * self.score_scale).masked_fill(~keys, float("-inf")), dim=-1)
-            with torch.no_grad():
-                target = torch.zeros_like(predicted)
-                groups = key.shape[2]
-                # [batch, key_heads, heads per key head, sequence, head_dim]
-                heads = query.unflatten(2, (groups, -1)).permute(0, 2, 3, 1, 4)
-                for group in range(groups):
-                    group_keys = key[:, :, group].float().transpose(-1, -2).unsqueeze(1)
-                    for chunk in heads[:, group].split(_INDEXER_LOSS_HEADS, dim=1):
-                        # [batch, heads of the chunk, sequence, sequence]
-                        attention = torch.matmul(chunk.float(), group_keys) * self.attention_scale
-                        attention = attention.masked_fill_(~keys.unsqueeze(1), float("-inf"))
-                        target += torch.softmax(attention, dim=-1).sum(dim=1)
-                target /= target.sum(dim=-1, keepdim=True)
-            divergence = target * (torch.log(target + _INDEXER_LOSS_EPS) - torch.log(predicted + _INDEXER_LOSS_EPS))
-            divergence = divergence.sum(dim=-1)
-            mean = divergence.mean() if valid is None else (divergence * valid).sum() / valid.sum().clamp_min(1)
+            total = total + (divergence if attention_mask is None else divergence * attention_mask[:, chunk]).sum()
+        mean = total / (batch * sequence if attention_mask is None else attention_mask.sum().clamp_min(1))
         self.last_loss = mean.detach()
         return mean * self.loss_coeff
+
+    def _divergence(
+        self,
+        index_query: torch.Tensor,
+        index_key: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        hidden: torch.Tensor,
+    ) -> torch.Tensor:
+        """Divergence of one chunk of queries.
+
+        Args:
+            index_query: Indexer queries of shape [batch, chunk, index_head_dim].
+            index_key: FP32 indexer keys of shape [batch, index_head_dim, sequence].
+            query: Attention queries of shape [batch, chunk, heads, head_dim].
+            key: Attention keys of shape [batch, sequence, key_heads, head_dim].
+            hidden: Boolean tensor of shape [batch or 1, chunk, sequence], true for the keys left out.
+
+        Returns:
+            FP32 tensor of shape [batch, chunk].
+        """
+        with torch.autocast(device_type=index_query.device.type, enabled=False):
+            scores = torch.matmul(index_query.float(), index_key) * self.score_scale
+            predicted = torch.softmax(scores.masked_fill(hidden, float("-inf")), dim=-1)
+            with torch.no_grad():
+                target = torch.zeros_like(predicted)
+                # [batch, key_heads, heads per key head, chunk, head_dim]
+                heads = query.unflatten(2, (key.shape[2], -1)).permute(0, 2, 3, 1, 4)
+                for group in range(key.shape[2]):
+                    group_keys = key[:, :, group].float().transpose(-1, -2).unsqueeze(1)
+                    # [batch, heads per key head, chunk, sequence]
+                    attention = torch.matmul(heads[:, group].float(), group_keys) * self.attention_scale
+                    target += torch.softmax(attention.masked_fill_(hidden.unsqueeze(1), float("-inf")), dim=-1).sum(
+                        dim=1
+                    )
+                target /= target.sum(dim=-1, keepdim=True)
+            divergence = target * (torch.log(target + _INDEXER_LOSS_EPS) - torch.log(predicted + _INDEXER_LOSS_EPS))
+            return divergence.sum(dim=-1)
+
+
+def _hidden_keys(
+    chunk: torch.Tensor, position: torch.Tensor, attention_mask: torch.Tensor | None, rows: Nemotron4PackedRows | None
+) -> torch.Tensor:
+    """Mark the keys that a chunk of queries may not see.
+
+    A query sees itself and the tokens before it in its document: its segment of ``rows``, or the valid tokens
+    of its row.
+
+    Args:
+        chunk: Int64 tensor of shape [chunk] with the row positions of the queries.
+        position: Int64 tensor of shape [sequence] with the row positions of the keys.
+        attention_mask: Optional boolean tensor of shape [batch, sequence], true for valid tokens; unused with
+            ``rows``.
+        rows: Optional layout of packed rows.
+
+    Returns:
+        Boolean tensor of shape [batch or 1, chunk, sequence], true for the hidden keys.
+    """
+    hidden = (position > chunk.unsqueeze(-1)).unsqueeze(0)
+    if rows is not None:
+        # Two tokens share a segment when it starts at the same row index.
+        start = position - rows.position
+        hidden = hidden | (start[:, chunk].unsqueeze(-1) != start.unsqueeze(-2))
+    elif attention_mask is not None:
+        hidden = hidden | ~attention_mask.bool().unsqueeze(-2)
+    return hidden
 
 
 class Nemotron4Attention(nn.Module):
@@ -443,7 +504,9 @@ class Nemotron4Attention(nn.Module):
             sparse = False
         selected = self.indexer(indexer_input, attention_mask, rows) if sparse else None
         indexer_loss = None
-        if train_indexer or (attn == "sdpa" and (sparse or rows is not None)):
+        if train_indexer:
+            indexer_loss = self.indexer.loss(indexer_input, loss_query, loss_key, selected, attention_mask, rows)
+        if attn == "sdpa" and (sparse or rows is not None):
             if rows is not None:
                 # Two tokens share a segment when it starts at the same row index; the mask is causal inside it.
                 start = torch.arange(sequence, device=hidden_states.device) - rows.position
@@ -457,8 +520,6 @@ class Nemotron4Attention(nn.Module):
                 # The unused entries (-1) land in a column past the row that is dropped.
                 mask = torch.zeros(batch, sequence, sequence + 1, dtype=torch.bool, device=selected.device)
                 mask = mask.scatter_(-1, selected.long() % (sequence + 1), True)[..., :sequence]
-            if train_indexer:
-                indexer_loss = self.indexer.loss(indexer_input, loss_query, loss_key, visible, mask, attention_mask)
         if sparse and attn == "fa4":
             output = fa4_sparse_gqa_attention(query, key, value, selected, softmax_scale=self.head_dim**-0.5)
         else:

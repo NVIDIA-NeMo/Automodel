@@ -199,8 +199,6 @@ document of at most `index_topk` tokens attends to all its earlier tokens, as wi
   takes the divergence over the selected keys only. No recipe sets a coefficient. A PEFT recipe freezes the indexer
   with the other base weights, and a coefficient there raises an error. The indexer loss is not implemented with
   context parallelism.
-- The indexer loss builds score tables of queries by keys per row, so its memory grows with the square of the row
-  length.
 
 Nemotron 4 Super with its prediction depths on a pipeline needs 2 nodes; 1 node does not hold it. It ran on
 8 GB300 GPUs as two pipelines of four stages with two expert-parallel ranks per stage (`pp_size: 4`,

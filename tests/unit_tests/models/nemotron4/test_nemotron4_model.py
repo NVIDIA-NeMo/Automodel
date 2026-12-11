@@ -1023,15 +1023,18 @@ def _oracle_indexer_loss(
 def _loss_over_padding(monkeypatch: pytest.MonkeyPatch) -> None:
     loss = Nemotron4Indexer.loss
     monkeypatch.setattr(
-        Nemotron4Indexer, "loss", lambda self, h, q, k, vis, sel, valid: loss(self, h, q, k, vis, sel, None)
+        Nemotron4Indexer, "loss", lambda self, h, q, k, selected, valid, rows: loss(self, h, q, k, selected, None, rows)
     )
 
 
 def _loss_across_documents(monkeypatch: pytest.MonkeyPatch) -> None:
     loss = Nemotron4Indexer.loss
 
-    def row_causal(self, h, q, k, vis, sel, valid):  # noqa: ANN001, ANN202
-        return loss(self, h, q, k, torch.ones_like(vis).tril(), torch.ones_like(sel).tril(), valid)
+    def row_causal(self, h, q, k, selected, valid, rows):  # noqa: ANN001, ANN202
+        # Every earlier token of the row as the keys of a query, for both variants of the loss.
+        position = torch.arange(h.shape[1])
+        earlier = position.expand(h.shape[0], h.shape[1], -1).masked_fill(position > position.unsqueeze(-1), -1)
+        return loss(self, h, q, k, earlier, valid, None)
 
     monkeypatch.setattr(Nemotron4Indexer, "loss", row_causal)
 
@@ -1039,10 +1042,10 @@ def _loss_across_documents(monkeypatch: pytest.MonkeyPatch) -> None:
 def _loss_of_the_other_variant(monkeypatch: pytest.MonkeyPatch) -> None:
     loss = Nemotron4Indexer.loss
 
-    def other(self, h, q, k, vis, sel, valid):  # noqa: ANN001, ANN202
+    def other(self, h, q, k, selected, valid, rows):  # noqa: ANN001, ANN202
         self.use_sparse_loss = not self.use_sparse_loss
         try:
-            return loss(self, h, q, k, vis, sel, valid)
+            return loss(self, h, q, k, selected, valid, rows)
         finally:
             self.use_sparse_loss = not self.use_sparse_loss
 
@@ -1066,6 +1069,8 @@ def test_indexer_loss_matches_fp64_oracle_over_an_accumulated_step(
     layer's divergence``, and the language-model loss must add nothing to it.
     """
     coeff = 0.7
+    # Rows of 21 and 13 tokens in chunks of 5 queries.
+    monkeypatch.setattr(nemotron4_layers, "_INDEXER_QUERY_CHUNK", 5)
     model = make_model(index_topk=4, index_head_dim=6).train()
     attention = model.model.language_model.layers["2"].self_attn
     attention.indexer.enable_loss(coeff, sparse)
