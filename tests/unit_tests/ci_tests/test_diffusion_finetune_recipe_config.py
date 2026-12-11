@@ -17,11 +17,14 @@
 Regression failures: the single-GPU LoRA recipe inherits the full-training
 pixel budget; its configured process count is ignored by training or cache
 preparation; an unset/empty process override changes existing full-training
-defaults; or a scheduled FLUX.3 recipe has no launcher case, prepares its
-cache without the checkpoint, prompt limit, or resolution its encoder and
-dataloader require, or saves a full fine-tune that the inference step cannot
-reload. The launcher tests record their actual uv arguments and stop before
-executing training.
+defaults; a scheduled FLUX.3, HunyuanImage-3.0 or Qwen-Image-2.1 recipe has no
+launcher case, or prepares its cache without the checkpoint, prompt limit, or
+resolution its encoder and dataloader require; a FLUX.3 full fine-tune saves a
+checkpoint that the inference step cannot reload; a multi-node job sizes its
+data-parallel group to one node, has its nodes write the same cache files, or
+samples on every node; or sampling starts fewer ranks than the generate config
+shards the transformer over. The launcher tests record their actual uv
+arguments, and the uv stub stands in for training and sampling.
 """
 
 import os
@@ -39,6 +42,9 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 CONFIG_SCRIPT = REPO_ROOT / "tests/ci_tests/scripts/diffusion_finetune_recipe_config.sh"
 LAUNCHER_SCRIPT = REPO_ROOT / "tests/ci_tests/scripts/diffusion_finetune_launcher.sh"
 PREPROCESS_MODULE = "tools.diffusion.preprocessing_multiprocess"
+TRAIN_SCRIPT = "examples/diffusion/finetune/finetune.py"
+GENERATE_SCRIPT = "examples/diffusion/generate/generate.py"
+TEST_NAME = "diffusion-launcher"
 
 
 def resolve_recipe(recipe_name: str) -> subprocess.CompletedProcess[str]:
@@ -121,28 +127,42 @@ def test_qwen_edit_cache_matches_recipe_resolution(
     assert other_option not in args, "resolution options are mutually exclusive"
 
 
-def run_launcher_until_training(
-    tmp_path: Path, recipe_name: str, strategy: str, process_override: str | None = None
+def run_launcher(
+    tmp_path: Path,
+    recipe_name: str,
+    strategy: str,
+    *,
+    process_override: str | None = None,
+    node_id: int = 0,
+    node_count: int = 1,
+    through_inference: bool = False,
 ) -> list[list[str]]:
     """Run the real launcher with only the container mount and uv boundary replaced.
 
-    The uv stub records its arguments and fails the torchrun call, so the
-    launcher stops before training.
+    The uv stub records its arguments. By default it fails the training call,
+    so the launcher stops before training. With ``through_inference`` the
+    training call writes a checkpoint step directory and the sampling call
+    writes a sample image, so the launcher runs to completion.
 
     Args:
-        tmp_path: Directory standing in for the /opt/Automodel checkout.
+        tmp_path: Directory standing in for the /opt/Automodel checkout; the
+            pipeline directory is ``tmp_path / "pipeline"``. Calls for several
+            nodes of one job share it.
         recipe_name: Recipe stem under examples/diffusion/finetune.
         strategy: Top-level distributed section ("fsdp" or "ddp") of the fixture recipe.
         process_override: CONFIG_NPROC_PER_NODE value; None leaves it unset.
+        node_id: SLURM_NODEID of the node this call stands for.
+        node_count: TEST_NODE_COUNT of the job.
+        through_inference: Run training and sampling instead of stopping at training.
 
     Returns:
         The argument vector of every uv call, in call order.
     """
     config_path = Path("examples/diffusion/finetune") / f"{recipe_name}.yaml"
     fixture_config = tmp_path / config_path
-    fixture_config.parent.mkdir(parents=True)
+    fixture_config.parent.mkdir(parents=True, exist_ok=True)
     fixture_config.write_text(f"{strategy}: {{}}\n")
-    trace = tmp_path / "uv-arguments.bin"
+    trace = tmp_path / f"uv-arguments-node{node_id}.bin"
     command = r"""
 cd() {
     if [[ "$1" == /opt/Automodel ]]; then
@@ -162,9 +182,16 @@ grep() {
 uv() {
     printf '%s\0' "$@" >> "$CI_TEST_TRACE"
     printf '\n' >> "$CI_TEST_TRACE"
-    if [[ " $* " == *" torchrun "* ]]; then
-        return 73
-    fi
+    case " $* " in
+        *" examples/diffusion/finetune/finetune.py "*)
+            [[ -n "$CI_TEST_THROUGH_INFERENCE" ]] || return 73
+            mkdir -p "$PIPELINE_DIR/$TEST_NAME/checkpoint/epoch_0_step_100/model"
+            ;;
+        *" examples/diffusion/generate/generate.py "*)
+            mkdir -p "$PIPELINE_DIR/$TEST_NAME/inference_output"
+            : > "$PIPELINE_DIR/$TEST_NAME/inference_output/sample_0.png"
+            ;;
+    esac
 }
 source "$1"
 """
@@ -172,14 +199,16 @@ source "$1"
         **os.environ,
         "CI_TEST_REPO": str(tmp_path),
         "CI_TEST_TRACE": str(trace),
+        "CI_TEST_THROUGH_INFERENCE": "1" if through_inference else "",
         "CONFIG_PATH": str(config_path),
         "NPROC_PER_NODE": "8",
-        "TEST_NODE_COUNT": "1",
+        "TEST_NODE_COUNT": str(node_count),
+        "SLURM_NODEID": str(node_id),
         "MASTER_ADDR": "127.0.0.1",
         "MASTER_PORT": "29500",
         "SLURM_JOB_ID": "test",
         "PIPELINE_DIR": str(tmp_path / "pipeline"),
-        "TEST_NAME": "diffusion-launcher",
+        "TEST_NAME": TEST_NAME,
     }
     env.pop("CONFIG_NPROC_PER_NODE", None)
     if process_override is not None:
@@ -193,8 +222,9 @@ source "$1"
         timeout=30,
     )
 
-    assert result.returncode == 73, result.stdout + result.stderr
-    return [line.rstrip("\0").split("\0") for line in trace.read_text().splitlines()]
+    assert result.returncode == (0 if through_inference else 73), result.stdout + result.stderr
+    # Each call is its NUL-terminated arguments plus a newline; arguments may contain newlines.
+    return [call.split("\0") for call in trace.read_text().split("\0\n") if call]
 
 
 @pytest.mark.parametrize(
@@ -208,7 +238,7 @@ source "$1"
 def test_diffusion_launcher_uses_recipe_process_count(
     tmp_path: Path, recipe_name: str, process_override: str | None, expected_processes: int, strategy: str
 ) -> None:
-    calls = run_launcher_until_training(tmp_path, recipe_name, strategy, process_override)
+    calls = run_launcher(tmp_path, recipe_name, strategy, process_override=process_override)
     train_args = next(args for args in calls if "torchrun" in args)
     assert f"--nproc-per-node={expected_processes}" in train_args
     preprocess_args = next(args for args in calls if PREPROCESS_MODULE in args)
@@ -238,9 +268,13 @@ def recipe_checkpoint_and_pixels(recipe_name: str) -> tuple[str, int]:
         ("flux3_t2i_flow", "image", "flux3"),
         ("flux3_t2i_flow_lora", "image", "flux3"),
         ("flux3_i2i_flow", "image_edit", "flux3_image_edit"),
+        ("hunyuan_image3_t2i_flow", "image", "hunyuan_image3"),
+        ("hunyuan_image3_t2i_flow_lora", "image", "hunyuan_image3"),
+        ("qwen_image_21_t2i_flow", "image", "qwen_image_21"),
+        ("qwen_image_21_t2i_flow_lora", "image", "qwen_image_21"),
     ],
 )
-def test_flux3_recipes_resolve_to_recipe_checkpoint(recipe_name: str, media_type: str, processor: str) -> None:
+def test_image_recipes_resolve_to_recipe_checkpoint(recipe_name: str, media_type: str, processor: str) -> None:
     result = resolve_recipe(recipe_name)
 
     assert result.returncode == 0, result.stderr
@@ -251,15 +285,26 @@ def test_flux3_recipes_resolve_to_recipe_checkpoint(recipe_name: str, media_type
     assert generate["model"]["pretrained_model_name_or_path"] == model_name
 
 
-@pytest.mark.parametrize("recipe_name", ["flux3_t2i_flow", "flux3_t2i_flow_lora"])
-def test_flux3_t2i_cache_names_checkpoint_at_recipe_resolution(tmp_path: Path, recipe_name: str) -> None:
+@pytest.mark.parametrize(
+    ("recipe_name", "strategy"),
+    [
+        ("flux3_t2i_flow", "fsdp"),
+        ("flux3_t2i_flow_lora", "fsdp"),
+        ("hunyuan_image3_t2i_flow", "fsdp"),
+        ("hunyuan_image3_t2i_flow_lora", "fsdp"),
+        ("qwen_image_21_t2i_flow", "fsdp"),
+        ("qwen_image_21_t2i_flow_lora", "ddp"),
+    ],
+)
+def test_t2i_cache_names_checkpoint_at_recipe_resolution(tmp_path: Path, recipe_name: str, strategy: str) -> None:
     model_name, recipe_pixels = recipe_checkpoint_and_pixels(recipe_name)
 
-    calls = run_launcher_until_training(tmp_path, recipe_name, "fsdp")
+    calls = run_launcher(tmp_path, recipe_name, strategy)
 
     preprocess_args = next(args for args in calls if PREPROCESS_MODULE in args)
     assert preprocess_args[preprocess_args.index(PREPROCESS_MODULE) + 1] == "image"
-    # The flux3 processor has no default checkpoint to fall back on.
+    # The cache must come from the checkpoint the recipe trains (the flux3
+    # processor has no default checkpoint to fall back on).
     assert option_values(preprocess_args, "--model_name") == [model_name]
     (preset,) = option_values(preprocess_args, "--resolution_preset")
     assert MultiTierBucketCalculator.RESOLUTION_PRESETS[preset] == recipe_pixels
@@ -268,7 +313,7 @@ def test_flux3_t2i_cache_names_checkpoint_at_recipe_resolution(tmp_path: Path, r
 def test_flux3_edit_cache_matches_encoder_contract(tmp_path: Path) -> None:
     model_name, recipe_pixels = recipe_checkpoint_and_pixels("flux3_i2i_flow")
 
-    calls = run_launcher_until_training(tmp_path, "flux3_i2i_flow", "fsdp")
+    calls = run_launcher(tmp_path, "flux3_i2i_flow", "fsdp")
 
     preprocess_args = next(args for args in calls if PREPROCESS_MODULE in args)
     assert preprocess_args[preprocess_args.index(PREPROCESS_MODULE) + 1] == "image-edit"
@@ -287,3 +332,63 @@ def test_flux3_full_finetune_saves_diffusers_index(recipe_name: str) -> None:
     # diffusers index name; without the flag the index keeps the transformers name.
     recipe = yaml.safe_load((REPO_ROOT / "examples/diffusion/finetune" / f"{recipe_name}.yaml").read_text())
     assert recipe["checkpoint"]["diffusers_compatible"] is True
+
+
+def sampling_calls(calls: list[list[str]]) -> list[list[str]]:
+    """Return the uv calls that run the generate script."""
+    return [args for args in calls if GENERATE_SCRIPT in args]
+
+
+def test_multi_node_job_prepares_data_per_node_and_samples_once(tmp_path: Path) -> None:
+    # hunyuan_image3_t2i_flow trains on 4 nodes of 8 GPUs, and Slurm runs the launcher on every node.
+    node_count = 4
+    pipeline_dir = tmp_path / "pipeline" / TEST_NAME
+
+    calls_by_node = [
+        run_launcher(
+            tmp_path, "hunyuan_image3_t2i_flow", "fsdp", node_id=node_id, node_count=node_count, through_inference=True
+        )
+        for node_id in (0, 1)
+    ]
+
+    for node_id, calls in enumerate(calls_by_node):
+        node_data = pipeline_dir / "data" / f"node{node_id}"
+        preprocess_args = next(args for args in calls if PREPROCESS_MODULE in args)
+        assert option_values(preprocess_args, "--image_dir") == [str(node_data / "raw")]
+        assert option_values(preprocess_args, "--output_dir") == [str(node_data / "cache")]
+        train_args = next(args for args in calls if TRAIN_SCRIPT in args)
+        assert f"--nnodes={node_count}" in train_args
+        assert option_values(train_args, "--data.dataloader.cache_dir") == [str(node_data / "cache")]
+        # One data-parallel group spans the ranks of all nodes, which share the checkpoint.
+        assert option_values(train_args, "--fsdp.dp_size") == [str(8 * node_count)]
+        assert option_values(train_args, "--checkpoint.checkpoint_dir") == [str(pipeline_dir / "checkpoint")]
+    node_zero, node_one = calls_by_node
+    assert len(sampling_calls(node_zero)) == 1
+    assert sampling_calls(node_one) == []
+
+
+@pytest.mark.parametrize(
+    ("recipe_name", "node_count"),
+    [("hunyuan_image3_t2i_flow", 4), ("hunyuan_image3_t2i_flow_lora", 1)],
+)
+def test_hunyuan_image3_samples_with_a_process_per_rank(tmp_path: Path, recipe_name: str, node_count: int) -> None:
+    # The generate config shards the 80B MoE over its expert-parallel ranks, as training does.
+    generate = yaml.safe_load(
+        (REPO_ROOT / "examples/diffusion/generate/configs/generate_hunyuan_image3.yaml").read_text()
+    )
+    ranks = generate["distributed"]["parallelism"]["ep_size"]
+
+    calls = run_launcher(tmp_path, recipe_name, "fsdp", node_count=node_count, through_inference=True)
+
+    (sample_args,) = sampling_calls(calls)
+    runner = sample_args[: sample_args.index(GENERATE_SCRIPT)]
+    assert runner[-3:] == ["torchrun", "--standalone", f"--nproc-per-node={ranks}"]
+
+
+def test_unsharded_generate_config_samples_in_one_process(tmp_path: Path) -> None:
+    calls = run_launcher(tmp_path, "qwen_image_21_t2i_flow_lora", "ddp", through_inference=True)
+
+    (sample_args,) = sampling_calls(calls)
+    runner = sample_args[: sample_args.index(GENERATE_SCRIPT)]
+    assert runner[-1] == "python"
+    assert "torchrun" not in runner

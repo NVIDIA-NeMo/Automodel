@@ -32,6 +32,18 @@ configure_diffusion_finetune_recipe() {
             INFER_NUM_FRAMES=5
             PREPROCESS_EXTRA_ARGS="--target_frames 13"
             ;;
+        hunyuan_image3_t2i_flow*)
+            # 1024p matches the recipes' base_resolution; the processor snaps
+            # each image to the release's resolution group around it. The
+            # generate config shards the 80B MoE over ep_size 8 ranks, so
+            # sampling runs one rank per GPU.
+            MEDIA_TYPE="image"
+            PROCESSOR="hunyuan_image3"
+            GENERATE_CONFIG="examples/diffusion/generate/configs/generate_hunyuan_image3.yaml"
+            MODEL_NAME="tencent/HunyuanImage-3.0"
+            PREPROCESS_EXTRA_ARGS="--model_name $MODEL_NAME --resolution_preset 1024p"
+            GENERATE_NPROC=8
+            ;;
         ltx2_3_t2v_flow*)
             MEDIA_TYPE="video"
             PROCESSOR="ltx2"
@@ -102,6 +114,14 @@ configure_diffusion_finetune_recipe() {
             GENERATE_CONFIG="examples/diffusion/generate/configs/generate_qwen_image.yaml"
             MODEL_NAME="Qwen/Qwen-Image"
             PREPROCESS_EXTRA_ARGS=""
+            ;;
+        qwen_image_21_t2i_flow*)
+            # 1024p matches the recipes' base_resolution.
+            MEDIA_TYPE="image"
+            PROCESSOR="qwen_image_21"
+            GENERATE_CONFIG="examples/diffusion/generate/configs/generate_qwen_image_21.yaml"
+            MODEL_NAME="Qwen/Qwen-Image-2.1"
+            PREPROCESS_EXTRA_ARGS="--model_name $MODEL_NAME --resolution_preset 1024p"
             ;;
         wan2_2_t2v_flow*)
             MEDIA_TYPE="video"
