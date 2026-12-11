@@ -14,16 +14,24 @@
 
 """Unit tests for Qwen3.5 VLM TP plan additions and grad-sync knob plumbing."""
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 import torch.nn as nn
-from torch.distributed.tensor import Replicate
-from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor import DTensor, Replicate, Shard
+from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel, loss_parallel, parallelize_module
+from torch.nn import functional as F
+from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5Config, Qwen3_5TextConfig
 
 import nemo_automodel.components.distributed.parallelizer as parallelizer
 from nemo_automodel.components.distributed.optimized_tp_plans import (
     PARALLELIZE_FUNCTIONS,
+    VocabParallelEmbedding,
     _parallelize_qwen3_5_vlm,
 )
 from nemo_automodel.components.distributed.parallel_styles import ReplicatedWithGradAllReduce
@@ -119,9 +127,7 @@ class TestGetHfTpShardPlanReplicatedStyles:
 
 
 class TestParallelizeQwen35VlmRegistered:
-    """_parallelize_qwen3_5_vlm is registered in PARALLELIZE_FUNCTIONS and
-    delegates to get_hf_tp_shard_plan so transformers' native base_model_tp_plan
-    is reused."""
+    """The HF VLM uses the Qwen3.5 vocabulary-parallel plan."""
 
     def test_qwen3_5_vlm_entry_present_in_registry(self):
         # Use the hard-coded qualname string to avoid importing
@@ -131,19 +137,79 @@ class TestParallelizeQwen35VlmRegistered:
         assert key in PARALLELIZE_FUNCTIONS
         assert PARALLELIZE_FUNCTIONS[key] is _parallelize_qwen3_5_vlm
 
-    def test_delegates_to_get_hf_tp_shard_plan(self, monkeypatch):
-        sentinel_plan = {"probe": "value"}
-        calls = []
+    @pytest.mark.parametrize(
+        ("class_name", "config", "text_path"),
+        [
+            (
+                "transformers.models.qwen3_5.modeling_qwen3_5.Qwen3_5ForConditionalGeneration",
+                Qwen3_5Config(),
+                "model.language_model",
+            ),
+            (
+                "nemo_automodel.components.models.qwen3_5.model.Qwen3_5ForConditionalGeneration",
+                Qwen3_5Config(),
+                "model.language_model",
+            ),
+            (
+                "nemo_automodel.components.models.qwen3_5.model.Qwen3_5ForCausalLM",
+                Qwen3_5TextConfig(),
+                "model",
+            ),
+        ],
+    )
+    def test_vocab_parallel_plan(
+        self, class_name: str, config: Qwen3_5Config | Qwen3_5TextConfig, text_path: str
+    ) -> None:
+        plan = PARALLELIZE_FUNCTIONS[class_name](SimpleNamespace(config=config))
 
-        def fake_get_hf_tp_shard_plan(model):
-            calls.append(model)
-            return sentinel_plan
+        head = plan["lm_head"]
+        assert isinstance(head, ColwiseParallel)
+        assert head.output_layouts == (Shard(-1),)
+        assert not head.use_local_output
+        assert isinstance(plan[f"{text_path}.embed_tokens"], VocabParallelEmbedding)
+        assert isinstance(plan[f"{text_path}.layers.*.self_attn.q_proj"], ColwiseParallel)
+        assert plan[f"{text_path}.layers.*.linear_attn.in_proj_qkv"].output_layouts == (Replicate(),)
 
-        monkeypatch.setattr(parallelizer, "get_hf_tp_shard_plan", fake_get_hf_tp_shard_plan)
-        dummy = object()
-        result = _parallelize_qwen3_5_vlm(dummy, sequence_parallel=False)
-        assert result is sentinel_plan
-        assert calls == [dummy]
+
+def _qwen3_5_vocab_loss_worker(rank: int, rendezvous: str) -> None:
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
+    try:
+        mesh = init_device_mesh("cpu", (2,))
+        config = Qwen3_5Config()
+        plan = _parallelize_qwen3_5_vlm(SimpleNamespace(config=config))
+
+        torch.manual_seed(0)
+        dense_head = nn.Linear(4, 8, bias=False)
+        head = nn.Linear(4, 8, bias=False)
+        head.load_state_dict(dense_head.state_dict())
+        parallelize_module(head, mesh, plan["lm_head"])
+
+        hidden_states = torch.randn(3, 4)
+        labels = torch.tensor([1, 5, 7])
+        dense_logits = dense_head(hidden_states)
+        dense_loss = F.cross_entropy(dense_logits, labels)
+        dense_loss.backward()
+
+        with loss_parallel():
+            logits = head(hidden_states)
+            assert isinstance(logits, DTensor)
+            assert logits.shape == (3, 8)
+            assert logits.placements == (Shard(1),)
+            assert logits.to_local().shape == (3, 4)
+            torch.testing.assert_close(logits.full_tensor(), dense_logits)
+            loss = F.cross_entropy(logits, labels)
+            torch.testing.assert_close(loss.to_local(), dense_loss)
+            loss.backward()
+        torch.testing.assert_close(head.weight.grad.full_tensor(), dense_head.weight.grad)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.cpu_only
+def test_qwen3_5_vocab_parallel_loss_matches_dense(tmp_path: Path) -> None:
+    mp.spawn(_qwen3_5_vocab_loss_worker, args=((tmp_path / "rendezvous").as_uri(),), nprocs=2)
 
 
 class TestExtractModelLayersStringFallbackAndNoneSafe:
