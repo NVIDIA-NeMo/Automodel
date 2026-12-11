@@ -128,7 +128,9 @@ class Nemotron4TextConfig(PretrainedConfig):
     ``require_supported`` rejects a config without one.
 
     With ``index_topk`` set, every attention keeps, for each query, the ``index_topk`` visible keys that a
-    one-head indexer of width ``index_head_dim`` scores highest; see ``Nemotron4Indexer``.
+    one-head indexer of width ``index_head_dim`` scores highest; see ``Nemotron4Indexer``. With ``attn='fa4'`` or
+    ``attn='te'`` every document must be at most ``index_topk`` tokens; a longer document needs ``attn='sdpa'``,
+    and inside a packed row it stops the other two kernels with a device-side assertion.
     """
 
     model_type = "nemotron4_text"
