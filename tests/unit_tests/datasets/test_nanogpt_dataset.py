@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import itertools
 import os
 import tempfile
 from pathlib import Path
@@ -381,3 +382,80 @@ def test_nanogpt_dataset_ranks_read_every_token_of_uneven_shards(tmp_path, world
         s * 1000 + i for s in range(n_shards) for i in range(tokens_per_shard) if i % (seq_len + 1) != seq_len
     }
     assert expected - seen == set()
+
+
+def _first_inputs(ds: NanogptDataset, world_size: int, rank: int) -> list[int]:
+    with (
+        patch("torch.distributed.is_initialized", return_value=True),
+        patch("torch.distributed.get_world_size", return_value=world_size),
+        patch("torch.distributed.get_rank", return_value=rank),
+    ):
+        return next(iter(ds))["input_ids"]
+
+
+@pytest.mark.parametrize("n_shards", [1, 4])
+def test_nanogpt_dataset_shard_follows_data_parallel_rank_not_global_rank(tmp_path, n_shards):
+    # 4 global ranks = 2 data-parallel ranks x 2 tensor-parallel peers (global rank = dp_rank * 2 + tp_rank).
+    # The loader shards by data-parallel rank, so tensor-parallel peers must read the same tokens.
+    for s in range(n_shards):
+        _write_shard(tmp_path / f"shard_{s:02d}.bin", s * 1000 + np.arange(400))
+    pattern = str(tmp_path / "shard_*.bin")
+
+    inputs = {}
+    for rank in range(4):
+        dp_rank = rank // 2
+        ds = NanogptDataset(pattern, seq_len=4).shard(2, dp_rank)
+        inputs[rank] = _first_inputs(ds, world_size=4, rank=rank)
+
+    assert inputs[0] == inputs[1]
+    assert inputs[2] == inputs[3]
+    assert inputs[0] != inputs[2]
+
+
+def test_nanogpt_dataset_shuffled_peers_read_same_tokens_without_workers(tmp_path):
+    # With shuffle_files and no DataLoader workers, the tensor-parallel peers of one data-parallel rank run in
+    # separate processes; their shuffled file order must not depend on the process id.
+    for s in range(7):
+        _write_shard(tmp_path / f"shard_{s:02d}.bin", s * 1000 + np.arange(40))
+    pattern = str(tmp_path / "shard_*.bin")
+
+    def first_batches(rank: int, pid: int) -> list[list[int]]:
+        ds = NanogptDataset(pattern, seq_len=4, shuffle_files=True).shard(2, rank // 2)
+        with (
+            patch("os.getpid", return_value=pid),
+            patch("torch.distributed.is_initialized", return_value=True),
+            patch("torch.distributed.get_world_size", return_value=4),
+            patch("torch.distributed.get_rank", return_value=rank),
+        ):
+            # 4 shards x 8 samples per shard: more than one pass, so the per-pass reshuffle is covered too.
+            return [s["input_ids"] for s in itertools.islice(iter(ds), 40)]
+
+    assert first_batches(0, pid=101) == first_batches(1, pid=202)
+    assert first_batches(2, pid=303) == first_batches(3, pid=404)
+
+
+def test_nanogpt_dataset_without_shard_splits_across_all_ranks(tmp_path):
+    # Used without the data-parallel loader, the dataset keeps splitting across every rank.
+    for s in range(2):
+        _write_shard(tmp_path / f"shard_{s:02d}.bin", s * 1000 + np.arange(400))
+    pattern = str(tmp_path / "shard_*.bin")
+    assert _first_inputs(NanogptDataset(pattern, seq_len=4), 2, 0) != _first_inputs(
+        NanogptDataset(pattern, seq_len=4), 2, 1
+    )
+
+
+def test_nanogpt_dataset_mock_shard_follows_data_parallel_rank():
+    from nemo_automodel.components.datasets.mockable import MockSamples
+
+    samples = MockSamples(1000, 5)
+    first = [_first_inputs(NanogptDataset.mocked(samples).shard(2, rank // 2), 4, rank) for rank in range(4)]
+    assert first[0] == first[1]
+    assert first[2] == first[3]
+    assert first[0] != first[2]
+
+
+@pytest.mark.parametrize("num_shards, index", [(0, 0), (2, 2), (2, -1)])
+def test_nanogpt_dataset_shard_rejects_invalid_arguments(tmp_path, num_shards, index):
+    _write_shard(tmp_path / "shard.bin", np.arange(100))
+    with pytest.raises(ValueError, match="num_shards"):
+        NanogptDataset(str(tmp_path / "shard.bin"), seq_len=4).shard(num_shards, index)
