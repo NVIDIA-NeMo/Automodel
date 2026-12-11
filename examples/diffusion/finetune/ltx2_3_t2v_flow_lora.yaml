@@ -35,8 +35,8 @@ peft:
     - "*.to_out.0"
 
 # Constant LR (no lr_scheduler block), grad clip 10.0: matches the LTX-2.3
-# reference SFT training setup. LoRA params are created in fp32 with fp32 Adam
-# state (param_dtype=None under PEFT), so no master-weight override is needed.
+# reference SFT training setup. LoRA params are bf16 (from_pretrained sets
+# lora_dtype=bfloat16 when unset) and AdamW updates them in bf16.
 optimizer:
   _target_: torch.optim.AdamW
   lr: 5e-5

@@ -682,6 +682,9 @@ def test_build_diffusion_pipeline_forwards_perf_options(monkeypatch):
     assert calls["backend"] == {"attn": "sdpa"}
     assert calls["config_overrides"] == {"num_hidden_layers": 2}
     assert calls["transformer_subfolder"] == "transformer_full"
+    # With transformer_subfolder, from_pretrained loads only the transformer for these two arguments.
+    assert calls["components_to_load"] == ["transformer"]
+    assert calls["load_for_training"] is True
     assert built_pipe is pipe
     # The full MeshContext is returned so the recipe can read both device_mesh and moe_mesh.
     assert built_mesh_context is mesh_context

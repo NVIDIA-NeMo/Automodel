@@ -220,7 +220,7 @@ def _load_modular_transformer(
 _HUB_SNAPSHOT_KWARGS = ("revision", "cache_dir", "local_files_only", "token", "force_download")
 # Loading options DiffusionPipeline.from_pretrained passes unchanged to each model it loads; a
 # transformer loaded from transformer_subfolder receives them too.
-_MODEL_LOAD_KWARGS = ("variant", "use_safetensors", "low_cpu_mem_usage")
+_MODEL_LOAD_KWARGS = ("variant", "use_safetensors", "low_cpu_mem_usage", "disable_mmap", "use_flashpack")
 # Loading options DiffusionPipeline.from_pretrained resolves per component; not supported with
 # transformer_subfolder, rather than silently not applied to its transformer.
 _PER_COMPONENT_LOAD_KWARGS = ("device_map", "max_memory", "offload_folder", "offload_state_dict", "quantization_config")
@@ -837,15 +837,17 @@ class NeMoAutoDiffusionPipeline:
                 instead of the ``transformer`` folder that ``model_index.json`` names, e.g.
                 ``"transformer_full"`` for LTX-2.5, whose default ``transformer`` folder holds
                 the distilled model. The class still comes from ``model_index.json``. Requires a
-                ``model_index.json`` checkpoint. With ``load_for_training`` and
-                ``components_to_load=["transformer"]`` only that transformer is loaded, as for
-                modular checkpoints. Otherwise the pipeline is assembled around it, which needs a
+                ``model_index.json`` checkpoint. With ``load_for_training``,
+                ``components_to_load=["transformer"]`` and no ``active_transformer``, only that
+                transformer is loaded, as for modular checkpoints. Otherwise the pipeline is
+                assembled around it, which needs a
                 pipeline that takes ``transformer`` as a required argument, such as
                 ``LTX2Pipeline``; one that declares it optional, such as ``WanPipeline``, raises
                 ``ValueError`` because diffusers would load the default folder instead.
-                ``variant``, ``use_safetensors`` and ``low_cpu_mem_usage`` apply to it as to every
-                other component; ``device_map``, ``max_memory``, ``offload_folder``,
-                ``offload_state_dict`` and ``quantization_config`` raise ``ValueError``.
+                ``variant``, ``use_safetensors``, ``low_cpu_mem_usage``, ``disable_mmap`` and
+                ``use_flashpack`` apply to it as to every other component; ``device_map``,
+                ``max_memory``, ``offload_folder``, ``offload_state_dict`` and
+                ``quantization_config`` raise ``ValueError``.
             transformer_engine_linear: Whether to replace torch.nn.Linear modules in the transformer with TE Linear.
             transformer_engine_fp8_safe_only: Whether to skip TE Linear conversion for known FP8-incompatible modules.
             transformer_engine_fp8_exclude: Name fragments of Linear modules to keep in high precision when FP8 is enabled.
@@ -979,8 +981,9 @@ class NeMoAutoDiffusionPipeline:
                     **replaced_components,
                     **kwargs,
                 )
-            # diffusers replaces only components the pipeline's __init__ requires; one it declares
-            # optional (WanPipeline's transformer) is loaded from model_index.json's folder instead.
+            # DiffusionPipeline.from_pretrained drops a passed component that the resolved pipeline lists in
+            # _optional_components (WanPipeline's transformer) and loads model_index.json's folder instead:
+            # _get_signature_keys checks DiffusionPipeline._optional_components, not the pipeline's (diffusers 0.43).
             if transformer_subfolder is not None and pipe.transformer is not replaced_components["transformer"]:
                 raise ValueError(
                     f"{type(pipe).__name__} did not use the transformer loaded from {transformer_subfolder!r} "
