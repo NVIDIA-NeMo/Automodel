@@ -25,8 +25,6 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch import nn
 
-from nemo_automodel.components.datasets.llm.packed_sequence import pack_dataset
-from nemo_automodel.components.datasets.utils import packed_sequence_thd_collater
 from nemo_automodel.components.distributed.blockdiag_cp import BlockdiagCpModelState
 from nemo_automodel.components.distributed.context_parallel.sharder import (
     ContextParallelSharder,
@@ -268,9 +266,10 @@ def test_selector_uses_absolute_query_positions_for_a_local_cp_shard() -> None:
 @pytest.mark.parametrize(
     ("extra", "match"),
     [
-        ({"qkv_format": "thd"}, "supports only cu_seqlens document boundaries"),
-        ({"cu_seqlens_padded": torch.tensor([0, 4])}, "supports only cu_seqlens document boundaries"),
-        ({"_packed_seq_ids": torch.ones(1, 4)}, "supports only cu_seqlens document boundaries"),
+        ({"qkv_format": "thd"}, "takes document boundaries from _packed_seq_ids"),
+        ({"seq_lens": torch.tensor([[4]])}, "takes document boundaries from _packed_seq_ids"),
+        ({"cu_seqlens_padded": torch.tensor([0, 4])}, "takes document boundaries from _packed_seq_ids"),
+        ({"_packed_seq_ids": torch.ones(1, 4)}, "integer"),
         ({"attention_mask": torch.ones(1, 1, 4, 4)}, "non-packed"),
         ({"attention_mask": torch.tensor([[1, 0, 1, 0]])}, "right-tail padding"),
         ({"padding_mask": torch.tensor([[0, 0, 2, 1]])}, "binary"),
@@ -319,32 +318,61 @@ def test_cp_enabled_text_model_requires_model_owned_batch_context() -> None:
 
 
 def test_packs_with_padding_between_documents_are_rejected() -> None:
-    # Document boundaries follow the real lengths, so only the pack tail may hold padding.
-    documents = [{"input_ids": [7] * length, "labels": [7] * length} for length in (3, 5, 2)]
+    # Boundaries describe the physical row, so only the pack tail may hold padding.
+    def packed_batch(document_ids: list[int]) -> dict[str, torch.Tensor]:
+        ids = torch.tensor([document_ids])
+        return {
+            "input_ids": torch.full_like(ids, 7),
+            "labels": torch.full_like(ids, 7),
+            "position_ids": torch.arange(ids.shape[1]).view(1, -1),
+            "_packed_seq_ids": ids,
+        }
 
-    def loader_batch(pad_to_multiple_of: int) -> dict[str, torch.Tensor | str]:
-        packs = pack_dataset(
-            [dict(document) for document in documents],
-            split=None,
-            packed_sequence_size=16,
-            pad_to_multiple_of=pad_to_multiple_of,
-        )
-        return packed_sequence_thd_collater([packs[0]])
-
-    _, batch, _ = shard_batch_for_qwen3_8_flash_next_cp(_FakeMesh(1), None, loader_batch(1), pad_multiple=2)
+    tail_padded = packed_batch([1] * 3 + [2] * 5 + [3] * 2 + [0] * 6)
+    _, batch, _ = shard_batch_for_qwen3_8_flash_next_cp(_FakeMesh(1), None, tail_padded, pad_multiple=2)
     assert batch["_qwen3_8_flash_next_cp_context"].global_cu_seqlens.tolist() == [0, 3, 8, 10, 16]
 
-    padded = loader_batch(4)
-    assert padded["seq_lens_padded"].tolist() == [[4, 8, 4]]
-    with pytest.raises(NotImplementedError, match="pad_to_multiple_of"):
+    padded = packed_batch([1] * 3 + [0] + [2] * 5 + [0] * 3 + [3] * 2 + [0] * 2)
+    with pytest.raises(NotImplementedError, match="padding before a document"):
         Qwen3_8_FlashNextTextModelBackend(_qsa_config(), _backend())(
             input_ids=padded["input_ids"],
             position_ids=padded["position_ids"],
-            seq_lens=padded["seq_lens"],
-            seq_lens_padded=padded["seq_lens_padded"],
+            _packed_seq_ids=padded["_packed_seq_ids"],
         )
-    with pytest.raises(NotImplementedError, match="pad_to_multiple_of"):
+    with pytest.raises(NotImplementedError, match="padding before a document"):
         shard_batch_for_qwen3_8_flash_next_cp(_FakeMesh(1), None, padded, pad_multiple=2)
+
+
+@pytest.mark.parametrize(
+    "thd_inputs",
+    [{"qkv_format": "thd"}, {"seq_lens": torch.tensor([[3, 5]])}, {"cu_seqlens_padded": torch.tensor([0, 4, 8])}],
+    ids=["qkv_format", "seq_lens", "cu_seqlens_padded"],
+)
+def test_thd_packed_inputs_are_rejected(thd_inputs: dict[str, torch.Tensor | str]) -> None:
+    with pytest.raises(NotImplementedError, match="packing_strategy to neat"):
+        Qwen3_8_FlashNextTextModelBackend(_qsa_config(), _backend())(
+            input_ids=torch.ones(1, 8, dtype=torch.long),
+            position_ids=torch.arange(8).view(1, -1),
+            **thd_inputs,
+        )
+
+
+def test_packed_rows_in_a_multi_row_batch_are_rejected() -> None:
+    document_ids = torch.tensor([[1, 1, 2, 2], [1, 1, 1, 0]])
+    with pytest.raises(ValueError, match="one packed row per forward"):
+        Qwen3_8_FlashNextTextModelBackend(_qsa_config(), _backend())(
+            input_ids=torch.ones(2, 4, dtype=torch.long),
+            position_ids=torch.arange(4).repeat(2, 1),
+            _packed_seq_ids=document_ids,
+        )
+    # Document IDs that do not cover the batch, or that come with boundaries of their own, are not guessed at.
+    one_row = {"input_ids": torch.ones(1, 4, dtype=torch.long), "position_ids": torch.arange(4).view(1, -1)}
+    with pytest.raises(ValueError, match="do not match the batch"):
+        Qwen3_8_FlashNextTextModelBackend(_qsa_config(), _backend())(**one_row, _packed_seq_ids=torch.ones(2, 4).long())
+    with pytest.raises(ValueError, match="not both"):
+        Qwen3_8_FlashNextTextModelBackend(_qsa_config(), _backend())(
+            **one_row, _packed_seq_ids=torch.tensor([[1, 1, 2, 2]]), cu_seqlens=torch.tensor([0, 1, 4])
+        )
 
 
 def test_gdn_override_synthesizes_one_contiguous_global_segment(monkeypatch: pytest.MonkeyPatch) -> None:

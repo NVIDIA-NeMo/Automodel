@@ -374,8 +374,10 @@ def _packed_cp_parity_worker(rank: int, world_size: int, store_path: str) -> Non
                 "input_ids": input_ids.clone(),
                 "labels": input_ids.clone(),
                 "position_ids": document_positions.clone(),
-                "cu_seqlens": torch.tensor(boundaries, dtype=torch.int32),
-                "qkv_format": "thd",
+                # The batched collater's contract: one-based document IDs, with masks that restate them.
+                "_packed_seq_ids": torch.tensor([[1] * 3 + [2] * 7]),
+                "attention_mask": torch.tensor([[1] * 3 + [2] * 7]),
+                "padding_mask": torch.zeros(1, 10, dtype=torch.bool),
             },
             padding_token_id=0,
             pad_multiple=4,
@@ -383,6 +385,10 @@ def _packed_cp_parity_worker(rank: int, world_size: int, store_path: str) -> Non
         assert layout.padded_seq_len == 16
         local_length = 16 // world_size
         local_start = rank * local_length
+        # The collater's masks are dropped; only the slots the sharder appended are padding.
+        assert not {"_packed_seq_ids", "attention_mask"} & set(local_batch)
+        appended = (torch.arange(16) >= total_tokens).view(1, -1)
+        torch.testing.assert_close(local_batch["padding_mask"], appended[:, local_start : local_start + local_length])
         batch_context = local_batch["_qwen3_8_flash_next_cp_context"]
         assert isinstance(batch_context, Qwen3_8_FlashNextCPContext)
         assert batch_context.global_cu_seqlens is not None
@@ -543,25 +549,27 @@ def test_gdn_wrapper_synthesizes_document_ids_for_packed_conv(monkeypatch: pytes
     torch.testing.assert_close(captured["attention_mask"], explicit)
 
 
-def test_packed_boundaries_from_seq_lens_matches_loader_contract() -> None:
-    """Loader seq_lens metadata converts to physical slot boundaries."""
-    from nemo_automodel.components.models.qwen3_8_flash_next.cp import packed_boundaries_from_seq_lens
+def test_packed_boundaries_from_document_ids_follow_the_physical_row() -> None:
+    """Document IDs of the batched packing contract convert to physical slot boundaries."""
+    from nemo_automodel.components.models.qwen3_8_flash_next.cp import packed_boundaries_from_document_ids
 
-    # Physical layout is contiguous real lengths; trailing pack padding
-    # becomes its own segment so it never joins a real document.
-    boundaries = packed_boundaries_from_seq_lens(
-        torch.tensor([[3, 2, 6, -1000]]),
-        total_tokens=16,
-    )
-    assert boundaries.tolist() == [0, 3, 5, 11, 16]
+    # Tail padding (ID zero) becomes its own segment so it never joins a real document.
+    ids = torch.tensor([[1, 1, 1, 2, 2, 3, 3, 3, 3, 3, 3, 0, 0, 0, 0, 0]])
+    assert packed_boundaries_from_document_ids(ids).tolist() == [0, 3, 5, 11, 16]
+    assert packed_boundaries_from_document_ids(torch.tensor([1] * 5 + [2] * 7)).tolist() == [0, 5, 12]
+    assert packed_boundaries_from_document_ids(torch.ones(1, 6, dtype=torch.int32)).tolist() == [0, 6]
 
-    boundaries = packed_boundaries_from_seq_lens(torch.tensor([5, 7]), total_tokens=12)
-    assert boundaries.tolist() == [0, 5, 12]
+    # Several rows of one document each are an unpacked, padded batch.
+    assert packed_boundaries_from_document_ids(torch.tensor([[1, 1, 1], [1, 1, 0]])) is None
 
-    with pytest.raises(ValueError, match="positive document widths"):
-        packed_boundaries_from_seq_lens(torch.tensor([-1000]))
-    with pytest.raises(ValueError, match="exceeds the physical row length"):
-        packed_boundaries_from_seq_lens(torch.tensor([5, 7]), total_tokens=10)
+    with pytest.raises(ValueError, match="one packed row per forward"):
+        packed_boundaries_from_document_ids(torch.tensor([[1, 1, 2], [1, 2, 0]]))
+    with pytest.raises(NotImplementedError, match="padding before a document"):
+        packed_boundaries_from_document_ids(torch.tensor([[1, 1, 0, 2, 2, 0]]))
+    with pytest.raises(ValueError, match="integer"):
+        packed_boundaries_from_document_ids(torch.ones(1, 4))
+    with pytest.raises(ValueError, match="non-negative"):
+        packed_boundaries_from_document_ids(torch.tensor([[1, -1]]))
 
 
 @pytest.mark.parametrize("attn_backend", ["flex", "fa4"])

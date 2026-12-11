@@ -67,7 +67,6 @@ class _AttentionKwargs(TypedDict, total=False):
     cu_seqlens_q_padded: torch.Tensor | None
     cu_seqlens_kv_padded: torch.Tensor | None
     seq_lens: torch.Tensor | None
-    seq_lens_padded: torch.Tensor | None
     packed_seq_ids: torch.Tensor | None
     _packed_seq_ids: torch.Tensor | None
     indices: torch.Tensor | None
@@ -289,6 +288,9 @@ class Qwen3_8_FlashNextGatedDeltaNet(CPAwareGatedDeltaNet):
                 # window. Canonical IDs prevent reused labels joining disjoint documents.
                 kwargs["attention_mask"] = document_ids
                 kwargs["indices"] = torch.arange(hidden_states.shape[1], device=hidden_states.device)
+                # FLA caches its boundary helpers by tensor identity. A fresh tensor per call makes a checkpointed
+                # forward and its recomputation run the same operations when another micro-batch ran in between.
+                cu_seqlens = cu_seqlens.clone()
             return super().forward(hidden_states, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, **kwargs)
         self._packed_global_cu_seqlens = cu_seqlens
         self._packed_global_cu_seqlens_cpu = cu_seqlens_cpu
@@ -941,7 +943,7 @@ class Qwen3_8_FlashNextDecoderLayer(nn.Module):
         self,
         hidden_states: torch.Tensor,
         *,
-        input_ids: torch.Tensor,
+        input_ids: torch.Tensor | None = None,
         freqs_cis: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
@@ -956,7 +958,7 @@ class Qwen3_8_FlashNextDecoderLayer(nn.Module):
                 the first layer, otherwise flattened HC streams
                 ``[batch, sequence, hc_count * hidden]``.
             input_ids: Raw tokenizer IDs of shape ``[batch, sequence]`` used by
-                the PLE hash path.
+                the PLE hash path; required when this layer holds a PLE module.
             freqs_cis: Composed rotary values ``[batch, sequence, rotary_dim]``
                 whose final axis stores concatenated cosine and sine values.
             attention_mask: Optional token mask of shape ``[batch, sequence]``
@@ -979,6 +981,8 @@ class Qwen3_8_FlashNextDecoderLayer(nn.Module):
 
         hidden_states = self._expand_initial_streams(hidden_states)
         if self.ple is not None:
+            if input_ids is None:
+                raise ValueError("input_ids are required because Qwen3.8-Flash-Next PLE hashes raw token IDs")
             sequence_ids = self._ple_sequence_ids(input_ids, cp_context, attn_kwargs.get("cu_seqlens"))
             hidden_states = hidden_states + self.ple(
                 hidden_states, input_ids, cp_context=cp_context, sequence_ids=sequence_ids
@@ -1033,7 +1037,7 @@ class Qwen3_8_FlashNextDecoderLayer(nn.Module):
             cp_context: Optional contiguous CP metadata. Its ``global_cu_seqlens``
                 bound the full, unsharded packed row.
             cu_seqlens: Non-CP boundaries ``[segments + 1]`` of the local packed row,
-                built from the loader ``seq_lens``, if any.
+                built from the batch's ``_packed_seq_ids``, if any.
 
         Returns:
             Segment IDs ``[1, sequence]``, or ``[1, global_sequence]`` under CP: one per

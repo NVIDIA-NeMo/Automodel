@@ -224,7 +224,9 @@ def _am_config(*, language_model_only: bool = False) -> Qwen4MoeConfig:
     return Qwen4MoeConfig(**raw, language_model_only=language_model_only)
 
 
-def _build_am(*, language_model_only: bool = False) -> Qwen3_8_FlashNextForConditionalGeneration:
+def _build_am(
+    *, language_model_only: bool = False, num_nextn_predict_layers: int = 0
+) -> Qwen3_8_FlashNextForConditionalGeneration:
     config = _am_config(language_model_only=language_model_only)
     text = config.text_config
     ngram_heads = (text.ngram_size - 1) * text.heads_per_ngram
@@ -247,6 +249,7 @@ def _build_am(*, language_model_only: bool = False) -> Qwen3_8_FlashNextForCondi
             embedding_dim=text.ple_embed_dim // ngram_heads,
             initializer_range=text.initializer_range,
         ),
+        num_nextn_predict_layers=num_nextn_predict_layers,
     )
     model.initialize_weights(buffer_device=torch.device("cpu"), dtype=torch.float32)
     # The GatedDeltaNet layer prefers installed CUDA kernels; on CPU bind the pure-PyTorch operators.
@@ -676,6 +679,92 @@ def test_image_forward_backpropagates_into_language_model_and_vision_tower() -> 
         assert float(parameter.grad.abs().sum()) > 0
 
 
+def test_mtp_head_reads_merged_image_features_at_the_decoder_positions() -> None:
+    """Slot ``t`` of the MTP head takes what the decoder consumes at ``t + 1``, an image feature included."""
+    model = _build_am(num_nextn_predict_layers=1).train()
+    # Row 0 starts with an image, holds two adjacent images and ends with an image; row 1 is right-padded.
+    batch = _make_batch([[(1, 4, 6), (1, 6, 4), 5, (1, 4, 4)], [4, (1, 4, 4), 12]])
+    decoder = model.model.language_model
+    seen: dict[str, torch.Tensor] = {}
+    decoder.register_forward_pre_hook(
+        lambda module, args, kwargs: seen.update(decoder_embeds=kwargs["inputs_embeds"]), with_kwargs=True
+    )
+    decoder.layers[_QSA_LAYERS[-1]].register_forward_pre_hook(
+        lambda module, args, kwargs: seen.update(decoder_freqs=kwargs["freqs_cis"]), with_kwargs=True
+    )
+    model.mtp.register_forward_pre_hook(
+        lambda module, args, kwargs: seen.update(next_embeds=kwargs["embed_inputs"][0], mtp_freqs=kwargs["freqs_cis"]),
+        with_kwargs=True,
+    )
+    with torch.compiler.set_stance("force_eager"):
+        output = model(
+            input_ids=batch.input_ids,
+            attention_mask=batch.attention_mask,
+            pixel_values=batch.pixel_values,
+            image_grid_thw=batch.image_grid_thw,
+            mm_token_type_ids=batch.mm_token_type_ids,
+        )
+        features = model.model.visual(batch.pixel_values, grid_thw=batch.image_grid_thw).pooler_output
+    (states,) = output.mtp_per_depth_h
+    assert states.shape == (*batch.input_ids.shape, _TEXT["hidden_size"])
+
+    # By hand: shift the decoder's own input stream by one slot inside each row; nothing follows the
+    # last real token or padding.
+    decoder_embeds = seen["decoder_embeds"]
+    expected = torch.zeros_like(decoder_embeds)
+    for row, length in enumerate(batch.lengths):
+        expected[row, : length - 1] = decoder_embeds[row, 1:length]
+    assert torch.equal(seen["next_embeds"], expected)
+
+    # The slot before every placeholder (the image start token or the previous placeholder) receives
+    # that placeholder's own merged feature, in image order, not the placeholder token's embedding.
+    image_mask = batch.input_ids == _IMAGE
+    before_placeholder = torch.zeros_like(image_mask)
+    before_placeholder[:, :-1] = image_mask[:, 1:]
+    torch.testing.assert_close(seen["next_embeds"][before_placeholder], features.detach(), rtol=1e-6, atol=1e-7)
+    placeholder_embedding = decoder.embed_tokens.weight[_IMAGE]
+    assert not torch.isclose(seen["next_embeds"][before_placeholder], placeholder_embedding, atol=1e-4).all(-1).any()
+    # The last placeholder of an image is followed by the image end token.
+    last_placeholder = image_mask.clone()
+    last_placeholder[:, :-1] &= ~image_mask[:, 1:]
+    end_embedding = decoder.embed_tokens.weight[_VISION_END].expand(int(last_placeholder.sum()), -1)
+    assert torch.equal(seen["next_embeds"][last_placeholder], end_embedding)
+
+    # The head's layer rotates with the decoder's three-axis positions.
+    assert torch.equal(seen["mtp_freqs"], seen["decoder_freqs"])
+
+    # A loss on the MTP states alone reaches the vision tower through the shifted image features.
+    valid = batch.attention_mask.bool()
+    assert bool(torch.isfinite(states[valid]).all())
+    states[valid].square().sum().backward()
+    assert float(model.model.visual.merger.linear_fc2.weight.grad.abs().sum()) > 0
+    assert float(model.mtp.layers[0].fc_embedding.weight.grad.abs().sum()) > 0
+
+
+@pytest.mark.parametrize("combination", ["context_parallel", "pipeline"])
+def test_image_inputs_with_mtp_keep_the_rejected_combinations(
+    combination: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = _build_am(num_nextn_predict_layers=1).train()
+    batch = _make_batch(_ROWS)
+    inputs = {
+        "input_ids": batch.input_ids,
+        "attention_mask": batch.attention_mask,
+        "pixel_values": batch.pixel_values,
+        "image_grid_thw": batch.image_grid_thw,
+    }
+    if combination == "context_parallel":
+        with pytest.raises(NotImplementedError, match="not supported with context parallelism"):
+            model.prepare_model_inputs_for_cp(dict(inputs))
+        monkeypatch.setattr(model, "_cp_enabled", True, raising=False)
+        with pytest.raises(NotImplementedError, match="image inputs are not supported with context parallelism"):
+            model(**inputs)
+    else:
+        monkeypatch.setattr(model, "lm_head", None)
+        with pytest.raises(NotImplementedError, match="image inputs are not supported with pipeline parallelism"):
+            model(**inputs)
+
+
 # --- rejected input combinations -----------------------------------------------------------------------------
 
 
@@ -723,17 +812,14 @@ def test_image_inputs_with_pipeline_parallelism_are_rejected(pair: _Pair, monkey
 
 @pytest.mark.parametrize(
     "packing",
-    [
-        {"qkv_format": "thd"},
-        {"seq_lens": torch.tensor([[20, 16]])},
-        {"cu_seqlens": torch.tensor([0, 20, 36])},
-        {"_packed_seq_ids": torch.ones(1, 36, dtype=torch.long)},
-    ],
-    ids=["thd", "seq_lens", "cu_seqlens", "packed_seq_ids"],
+    [{"qkv_format": "thd"}, {"seq_lens": torch.tensor([[20, 16]])}],
+    ids=["thd", "seq_lens"],
 )
-def test_image_inputs_with_packed_sequences_are_rejected(pair: _Pair, packing: dict[str, object]) -> None:
+def test_image_inputs_with_thd_packed_sequences_are_rejected(
+    pair: _Pair, packing: dict[str, torch.Tensor | str]
+) -> None:
     batch = _make_batch(_ROWS)
-    with pytest.raises(NotImplementedError, match="image inputs are not supported with packed sequences"):
+    with pytest.raises(NotImplementedError, match="THD seq_lens inputs are not supported"):
         pair.am(**_image_inputs(batch), **packing)
 
 

@@ -10,7 +10,7 @@ Mixture-of-Experts (MoE) vision-language model of the
 architecture family: GatedDeltaNet and QSA sparse-attention layers, four
 persistent HyperConnection streams, and one Engram N-gram Embedding table,
 paired with a Qwen3-VL-style vision tower. Its configuration declares
-`Qwen4MoeForConditionalGeneration`; NeMo AutoModel loads it with the
+`Qwen4MoeForConditionalGeneration`. NeMo AutoModel loads it with the
 `Qwen3_8_FlashNextForConditionalGeneration` implementation, with every size and
 the Engram table layout taken from the checkpoint configuration.
 
@@ -20,14 +20,14 @@ fine-tuning on 128K-token packed sequences, and mock-token pretraining.
 ## Fine-Tune Qwen4-35B-A3B
 
 Follow the [installation instructions](/get-started/installation), then run the
-LoRA recipe on four GPUs from the repository root:
+LoRA recipe on 4 GPUs from the repository root:
 
 ```bash
 automodel examples/vlm_finetune/qwen3_8_flash_next/qwen4_35b_a3b_medpix_4k_ep4_lora.yaml --nproc-per-node 4
 ```
 
 The other three recipes each run on 2 nodes of 8 H100 GPUs. Use the
-[Slurm Launcher Guide](/job-launchers/slurm-cluster) for multi-node runs; each
+[Slurm Launcher Guide](/job-launchers/slurm-cluster) for multi-node runs. Each
 recipe header lists the environment variables it needs.
 
 ## Model Reference
@@ -87,7 +87,7 @@ recipe header lists the environment variables it needs.
 | Scale | 2 nodes / 16 H100 80GB (full-parameter SFT); 4 H100 80GB (LoRA) |
 | Duration | 100 optimizer steps |
 
-| Recipe | Batch per GPU | Training loss, first 10 to last 10 steps | Validation loss, step 49 to step 99 | Step time | Peak PyTorch memory |
+| Recipe | Batch per GPU | Training Loss, First 10 to Last 10 Steps | Validation Loss, Step 49 to Step 99 | Step Time | Peak PyTorch Memory |
 |---|---|---|---|---|---|
 | Full-parameter SFT, 16 GPUs | 1 sample, 4,096 tokens | 2.140 to 1.389 | 1.535 to 1.472 | 1.18 s | 43.8 GiB |
 | LoRA, 4 GPUs | 2 samples, 4,096 tokens | 2.096 to 1.568 | 1.611 to 1.571 | 1.21 s | 40.0 GiB |
@@ -141,6 +141,7 @@ measurement of learned routing.
 | [qwen4_35b_a3b_medpix_4k_ep16.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/qwen3_8_flash_next/qwen4_35b_a3b_medpix_4k_ep16.yaml) | Full-parameter SFT on MedPix-VQA with a frozen vision tower and 4,096-token samples; 2 nodes, 16 GPUs, EP16 |
 | [qwen4_35b_a3b_medpix_4k_ep4_lora.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/qwen3_8_flash_next/qwen4_35b_a3b_medpix_4k_ep4_lora.yaml) | LoRA on the QSA attention projections and the routed experts with 4,096-token samples; 4 GPUs, EP4 |
 | [qwen4_35b_a3b_tulu3_packed128k_cp16_ep16.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/qwen/qwen4_35b_a3b_tulu3_packed128k_cp16_ep16.yaml) | Full-parameter SFT on Tulu-3 with 131,072-token packed sequences; 2 nodes, 16 GPUs, EP16 and CP16 |
+| [qwen4_35b_a3b_hellaswag_ep8_mtp.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/qwen/qwen4_35b_a3b_hellaswag_ep8_mtp.yaml) | Full-parameter SFT on HellaSwag with the multi-token prediction head trained next to the decoder; 8 GPUs, EP8 |
 | [qwen4_35b_a3b_fa4_ep8.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_pretrain/qwen/qwen4_35b_a3b_fa4_ep8.yaml) | Pretraining from random initialization on mock tokens; 2 nodes, 16 GPUs, FSDP2 with two EP8 groups |
 
 ## Current Scope
@@ -148,9 +149,12 @@ measurement of learned routing.
 - Apart from image input, the feature scope and limits of the implementation
   are those listed on the
   [Qwen3.8-Flash-Next page](/model-coverage/large-language-models/qwen/Qwen3.8-Flash-Next#current-scope).
-- Image inputs are supported for padded `[batch, sequence]` batches. Video
-  inputs, and image inputs combined with context parallelism, pipeline
-  parallelism, or packed sequences, are rejected with an error.
+- Image inputs are supported for padded `[batch, sequence]` batches and for
+  packed rows (`packed_sequence.pack_size` in a VLM recipe): every document of
+  a pack keeps the rotary positions it has alone, and its image features and
+  attention stay inside the document. Video inputs, and image inputs combined
+  with context parallelism or pipeline parallelism, are rejected with an
+  error.
 - `model.backend.attn=fa4` builds a route byte mask of shape
   `[local queries, global keys]` that is limited to 2^31 entries per call. A
   131,072-token pack therefore needs at most 8,192 tokens per context-parallel

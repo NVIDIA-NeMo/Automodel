@@ -20,7 +20,7 @@ straight-through gradient.
 |---|---|
 | **Task** | Text generation (MoE, hybrid attention, Engram N-gram Embedding) |
 | **Architecture** | `Qwen3_8_FlashNextForConditionalGeneration` |
-| **Parameters** | 125B backbone with 6B activated per token, plus the 51.2B Engram table; the checkpoint's 4B Multi-Token Prediction (MTP) head is not loaded |
+| **Parameters** | 125B backbone with 6B activated per token, plus the 51.2B Engram table; the checkpoint's 4B Multi-Token Prediction (MTP) head is loaded only with `model.num_nextn_predict_layers: 1` |
 | **Decoder** | 48 layers: 36 GatedDeltaNet and 12 QSA sparse-attention layers |
 | **Experts** | 512 routed experts, top-10 routing, plus one shared expert per layer |
 | **Engram** | One 51.2B-parameter N-gram Embedding table in decoder layer 2 |
@@ -31,7 +31,7 @@ straight-through gradient.
 - The decoder repeats three GatedDeltaNet layers followed by one QSA
   sparse-attention layer. QSA compresses index keys in groups of four, selects
   up to 512 causal groups (2,048 tokens), appends the incomplete causal tail,
-  and evaluates main GQA only on those selected token IDs. Every layer has
+  and evaluates main grouped-query attention (GQA) only on those selected token IDs. Every layer has
   separate learned HyperConnection reads and writes for attention and MoE.
 - The first decoder layer uses the normal Qwen3.8-Flash-Next GatedDeltaNet and MoE
   skeleton without Engram. The second decoder layer first adds Engram values derived
@@ -128,6 +128,36 @@ after step 9 were 2.2206 and 2.2121. Rank-0 peak memory was 39.7 GiB without
 PP and 63.5 GiB on the first pipeline stage, which holds the 32-way Engram
 shard and twice the local batch.
 
+## Multi-Token Prediction
+
+The checkpoint ships a multi-token prediction (MTP) head: one QSA decoder layer
+without the Engram table, between its own fusion projections and its own
+HyperConnection read, sharing the token embedding and the language-model head
+with the decoder. At position `t` it predicts token `t + 2` from the four
+HyperConnection streams that leave the last decoder layer at `t` and the input
+embedding of token `t + 1`.
+
+The head is not built by default, and its `mtp.*` weights are then not loaded.
+Set `model.num_nextn_predict_layers: 1` to build it from the checkpoint and
+train it next to the decoder. The training loss is the main cross-entropy plus
+`model.mtp_loss_scaling_factor` (default 0.1) times the MTP cross-entropy. The
+head runs in training only; validation reports the main loss.
+The head works with these features:
+
+- Packed sequences: a document's MTP outputs do not depend on the other
+  documents of the pack. The last position of a document receives no next-token
+  embedding, and no MTP target crosses a document boundary.
+- Context parallelism: the embedding of token `t + 1` for the last position of
+  a rank's chunk comes from the next chunk, so MTP outputs and targets match a
+  run without context parallelism.
+- Pipeline parallelism: the next-token embeddings travel with the
+  HyperConnection state from the first stage to the last stage, which owns the
+  head.
+- Image inputs: at image placeholder positions the head reads the merged vision
+  features, as the decoder does, at the decoder's own three-axis rotary
+  positions. Supported for padded batches and packed rows, like image inputs
+  without the head.
+
 ## Example Recipe
 
 | Recipe | Description |
@@ -137,7 +167,7 @@ shard and twice the local batch.
 The recipe loads [Qwen/Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)
 directly from the Hugging Face Hub. Allocate 8 nodes with 8 GPUs per node and
 launch the recipe through your cluster launcher.
-See the [Slurm Launcher Guide](/job-launchers/slurm-cluster) for multi-node
+Refer to the [Slurm Launcher Guide](/job-launchers/slurm-cluster) for multi-node
 setup.
 
 ## Current Scope
@@ -201,11 +231,19 @@ setup.
   need one fixed sequence length (`pad_to_max_length`, packing to a fixed
   size, or a fixed-length loader).
 - CP is limited to language-only inputs with `TP=PP=1`. Non-packed
-  right-tail-padded batches and packed (THD) batches with `cu_seqlens` (or
-  loader `seq_lens`) are both supported; the same FlexAttention path serves
-  packed CUDA training, and packing is performed independently of topology.
-  Left padding, interior padding, TP, CP together with PP, MTP, and vision and
-  video training remain unsupported.
+  right-tail-padded batches and packed batches are both supported; the same
+  FlexAttention path serves packed CUDA training, and packing is performed
+  independently of topology.
+- Packed batches carry one row of documents and the document ID of every
+  position (`_packed_seq_ids` of shape `[batch, sequence]`, 0 for padding), as
+  produced by `packed_sequence.packing_strategy: neat`. Document boundaries are
+  derived from the IDs once per batch; every run of equal IDs is one document.
+  THD inputs (`seq_lens`), several packed
+  rows in one forward, and padding between two documents are rejected with an
+  error.
+- Left padding, interior padding, TP, CP together with PP, and video training
+  remain unsupported. Image inputs are described on the
+  [Qwen4-35B-A3B page](/model-coverage/vision-language-models/qwen/Qwen4-35B-A3B).
 
 ## References
 

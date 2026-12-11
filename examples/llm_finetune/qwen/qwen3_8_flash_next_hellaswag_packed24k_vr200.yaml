@@ -69,11 +69,10 @@ dataset:
 
 packed_sequence:
   packed_sequence_size: 24576
-  packing_strategy: thd
+  packing_strategy: neat
 
 dataloader:
   _target_: torchdata.stateful_dataloader.StatefulDataLoader
-  collate_fn: nemo_automodel.components.datasets.utils.packed_sequence_thd_collater
   shuffle: true
   num_workers: 4
 
