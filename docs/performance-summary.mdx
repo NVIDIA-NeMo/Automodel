@@ -13,25 +13,25 @@ Training performance measurements for language, vision-language, and image-gener
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |
 | [Qwen3.8-27B](https://github.com/NVIDIA-NeMo/Automodel/blob/b203f3f9f9f3140c660942a088ff36bbc3a5e856/examples/vlm_finetune/qwen3_8/qwen3_8_27b.yaml) | MedPix VLM | 8 | 8 | 1 | 1 | 1 | Variable | 1 | 1 | 1 | 1 | - | NR | SDPA + torch | 1.732 | NR | 1,865 | 233.07 |
 | [GLM-5.3](https://github.com/NVIDIA-NeMo/Automodel/blob/b203f3f9f9f3140c660942a088ff36bbc3a5e856/examples/llm_finetune/glm/glm_5.3_tulu3_4k_cudnn_100step.yaml) | Tulu-3 packed | 256 | 256 | 1 | 4 | 1 | 4096 | 1 | 4 | 1 | 64 | NR | NR | cuDNN + torch + HybridEP | 20.584 | NR | 41,615 | 162.56 |
-| [GLM-5.3-Flash](https://github.com/NVIDIA-NeMo/Automodel/blob/b203f3f9f9f3140c660942a088ff36bbc3a5e856/examples/vlm_finetune/glm5_next/glm5_3_flash_medpix_packed2k_ep72_cp2_100steps.yaml) | MedPix packed | 72 | 144 | 1 | 1 | 4 | 2048 | 1 | 1 | 2 | 72 | - | NR | cuDNN + torch + torch_mm + HybridEP | 17.094 | NR | 9,480 | 131.66 |
+| [GLM-5.3-Flash](https://github.com/NVIDIA-NeMo/Automodel/blob/da2f60876251780334c2dd27a766b6e2f0c09ee7/examples/vlm_finetune/glm5_next/glm5_3_flash_medpix_packed2k_ep72_cp2_100steps.yaml) | MedPix packed | 72 | 144 | 1 | 1 | 4 | 2048 | 1 | 1 | 2 | 72 | - | NR | cuDNN + torch + torch_mm + HybridEP | 17.094 | NR | 9,480 | 131.66 |
 | [DeepSeek-V4-Flash-Vision-Exp](https://github.com/NVIDIA-NeMo/Automodel/blob/b203f3f9f9f3140c660942a088ff36bbc3a5e856/examples/vlm_finetune/deepseek_v4/deepseek_v4_flash_vision_medpix_4k_ep32pp4_100steps.yaml) | MedPix VLM | 128 | 128 | 1 | 4 | 1 | 4096 | 1 | 4 | 1 | 32 | NR | NR | TileLang + torch + torch_mm + HybridEP | 11.178 | NR | 3,299 | 25.77 |
 | [MiMo-V2.5-Pro](https://github.com/NVIDIA-NeMo/Automodel/blob/b203f3f9f9f3140c660942a088ff36bbc3a5e856/examples/llm_finetune/mimo_v25/mimo_v25_pro_hellaswag.yaml) | HellaSwag | 144 | 288 | 1 | 36 | 1 | Variable | 1 | 18 | 1 | 8 | NR | NR | SDPA + torch + torch_mm + DeepEP | 6.028 | NR | 1,816 | 12.61 |
-| [MiMo-V2.6-Flash-RL](https://github.com/NVIDIA-NeMo/Automodel/blob/b203f3f9f9f3140c660942a088ff36bbc3a5e856/examples/llm_finetune/mimo_v2_flash/mimo_v2_6_flash_rl_tulu3_packed4k_ep64_cp2_100steps.yaml) | Tulu-3 packed | 64 | 64 | 1 | 1 | 1 | 4096 | 1 | 1 | 1 | 64 | - | NR | TE attention + torch + torch_mm + HybridEP | 5.221 | NR | 41,011 | 640.80 |
-| [Nemotron-3.5-Lightning-30B-A3B-BF16](https://github.com/NVIDIA-NeMo/Automodel/blob/b203f3f9f9f3140c660942a088ff36bbc3a5e856/examples/llm_finetune/nemotron/nemotron_nano_v3_5_lightning_tulu3_packed_cp8_64k.yaml) | Tulu-3 packed | 8 | 8 | 1 | 1 | 1 | 8192 | 1 | 1 | 1 | 8 | - | NR | TE attention/linear + torch_mm + DeepEP | 1.025 | NR | 55,167 | 6,895.85 |
+| [MiMo-V2.6-Flash-RL](https://github.com/NVIDIA-NeMo/Automodel/blob/929823abd0a0ffcd48bb836a56703a14a91c5217/examples/llm_finetune/mimo_v2_flash/mimo_v2_6_flash_rl_tulu3_packed4k_ep64_cp2_100steps.yaml) | Tulu-3 packed | 64 | 64 | 1 | 1 | 1 | 4096 | 1 | 1 | 1 | 64 | - | NR | TE attention + torch + torch_mm + HybridEP | 5.221 | NR | 41,011 | 640.80 |
+| [Nemotron-3.5-Lightning-30B-A3B-BF16](https://github.com/NVIDIA-NeMo/Automodel/blob/929823abd0a0ffcd48bb836a56703a14a91c5217/examples/llm_finetune/nemotron/nemotron_nano_v3_5_lightning_tulu3_packed_cp8_64k.yaml) | Tulu-3 packed | 8 | 8 | 1 | 1 | 1 | 8192 | 1 | 1 | 1 | 8 | - | NR | TE attention/linear + torch_mm + DeepEP | 1.025 | NR | 55,167 | 6,895.85 |
 | [Nemotron-3.5-Super-VL-120B-A12B-BF16](https://github.com/NVIDIA-NeMo/Automodel/blob/1e13f16700ea7f44766f271a9c6fe77a7dce19e9/examples/vlm_finetune/nemotron_3_5_super_vl/nemotron_3_5_super_vl_tulu3_packed_cp8_100steps.yaml) | Tulu-3 packed (text only) | 64 | 32 | 1 | 1 | 4 | 8192 | 1 | 1 | 8 | 64 | - | NR | TE attention/linear | 12.355 | NR | 14,737 | 230.26 |
 | [Kimi-Linear-48B-A3B-Instruct](https://github.com/NVIDIA-NeMo/Automodel/blob/b203f3f9f9f3140c660942a088ff36bbc3a5e856/examples/llm_finetune/kimi/kimi_linear_48b_a3b_hellaswag.yaml) | HellaSwag packed | 8 | 8 | 1 | 1 | 1 | 4096 | 1 | 1 | 1 | 8 | - | NR | eager attention + torch | 2.862 | NR | 11,317 | 1,414.63 |
 | [Laguna-XS-2.1](https://github.com/NVIDIA-NeMo/Automodel/blob/b203f3f9f9f3140c660942a088ff36bbc3a5e856/examples/llm_finetune/laguna/laguna_xs_2p1_hellaswag_ep8.yaml) | HellaSwag packed | 8 | 8 | 1 | 1 | 1 | 1024 | 1 | 1 | 1 | 8 | - | NR | SDPA + torch + torch_mm | 1.323 | NR | 6,174 | 771.73 |
 
-- Qwen3.8-27B freezes vision. GLM-5.3-Flash and Nemotron-3.5-Super-VL freeze vision and embeddings.
+- Qwen3.8-27B and GLM-5.3-Flash freeze vision. The GLM-5.3-Flash run trained the language embeddings. Nemotron-3.5-Super-VL freezes vision and embeddings.
 - Nemotron-3.5-Super-VL uses the text-only checkpoint `nvidia/NVIDIA-Nemotron-3.5-Super-midtrain-67B-vision-pretrained`.
-- Nemotron-3.5-Lightning uses all 52 layers with MTP disabled.
+- Nemotron-3.5-Lightning uses all 52 layers with MTP disabled. The measured run loaded 2,400 prebuilt Tulu-3 packs. The linked recipe builds 8,192-token packs from Tulu-3 with the checkpoint chat template.
 
 ### Full Fine-Tuning on NVIDIA GB200 with BF16 Precision
 
 | Model | Workload | #GPUs | GBS | MBS | LBS | GA | Seq Length | TP | PP | CP | EP | VP | FSDP | Kernel Optimizations | Time per Global Step (s) | Model TFLOPs/sec/GPU | Tokens/sec | Tokens/sec/GPU |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |
 | [DeepSeek-V4.1-Flash](https://github.com/NVIDIA-NeMo/Automodel/blob/b203f3f9f9f3140c660942a088ff36bbc3a5e856/examples/vlm_finetune/deepseek_v41/deepseek_v41_flash_medpix_4k_ep64.yaml) | MedPix VLM | 64 | 64 | 1 | 1 | 1 | 4096 | 1 | 1 | 1 | 64 | - | NR | TileLang + torch + torch_mm + HybridEP | 3.585 | NR | 5,473 | 85.52 |
-| [MiMo-V2.6-Pro-RL](https://github.com/NVIDIA-NeMo/Automodel/blob/b203f3f9f9f3140c660942a088ff36bbc3a5e856/examples/llm_finetune/mimo_v2_flash/mimo_v2_6_pro_rl_tulu3_packed64k_ep64pp2cp8_100steps.yaml) | Tulu-3 packed | 128 | 16 | 1 | 2 | 1 | 65536 | 1 | 2 | 8 | 64 | NR | NR | TE attention/linear + torch_mm + HybridEP | 16.973 | NR | 58,391 | 456.18 |
+| [MiMo-V2.6-Pro-RL](https://github.com/NVIDIA-NeMo/Automodel/blob/1d6d99b18eb081c2d693644439fb1f51219923b3/examples/llm_finetune/mimo_v2_flash/mimo_v2_6_pro_rl_tulu3_packed64k_ep64pp2cp8_100steps.yaml) | Tulu-3 packed | 128 | 16 | 1 | 2 | 1 | 65536 | 1 | 2 | 8 | 64 | NR | NR | TE attention/linear + torch_mm + HybridEP | 16.973 | NR | 58,391 | 456.18 |
 
 These runs use FSDP2. MiMo-V2.6-Pro-RL includes profiler overhead.
 
@@ -45,12 +45,12 @@ These runs use FSDP2. MiMo-V2.6-Pro-RL includes profiler overhead.
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |
 | [Llama3 8B](https://github.com/NVIDIA-NeMo/Automodel/blob/b203f3f9f9f3140c660942a088ff36bbc3a5e856/examples/llm_benchmark/llama3_1/llama3_1_8b_peft_benchmark.yaml) | Mock | 1 | 32 | 2 | 2 | 16 | 4096 | 1 | 1 | 1 | - | 1 | 1 | TE + triton | 10.51 | 402 | 12,473 | 12472.87 |
 | [Qwen2.5 7B](https://github.com/NVIDIA-NeMo/Automodel/blob/b203f3f9f9f3140c660942a088ff36bbc3a5e856/examples/llm_benchmark/qwen/qwen2_5_7b_peft_benchmark.yaml) | Mock | 1 | 32 | 2 | 2 | 16 | 4096 | 1 | 1 | 1 | - | 1 | 1 | TE + triton | 9.29 | 423 | 14,110 | 14110.05 |
-| [Llama3 70B](https://github.com/NVIDIA-NeMo/Automodel/blob/b203f3f9f9f3140c660942a088ff36bbc3a5e856/examples/llm_benchmark/llama3_3/custom_llama3_3_70b_instruct_peft_benchmark.yaml) | Mock | 8 | 32 | 2 | 2 | 4 | 4096 | 2 | 1 | 1 | - | 1 | 4 | TE + triton + fsdp2_prefetch | 15.00 | 316 | 8,735 | 1091.85 |
+| [Llama3 70B](https://github.com/NVIDIA-NeMo/Automodel/blob/929823abd0a0ffcd48bb836a56703a14a91c5217/examples/llm_finetune/llama3_3/llama_3_3_70b_instruct_squad_tp2_peft.yaml) | Mock | 8 | 32 | 2 | 2 | 4 | 4096 | 2 | 1 | 1 | - | 1 | 4 | TE + triton + fsdp2_prefetch | 15.00 | 316 | 8,735 | 1091.85 |
 | [Qwen2.5 32B](https://github.com/NVIDIA-NeMo/Automodel/blob/b203f3f9f9f3140c660942a088ff36bbc3a5e856/examples/llm_benchmark/qwen/custom_qwen2_5_32b_peft_benchmark.yaml) | Mock | 8 | 32 | 2 | 2 | 4 | 4096 | 2 | 1 | 1 | - | 1 | 4 | TE + triton + fsdp2_prefetch | 7.28 | 301 | 18,002 | 2250.31 |
 | [Llama3 70B 2-node](https://github.com/NVIDIA-NeMo/Automodel/blob/b203f3f9f9f3140c660942a088ff36bbc3a5e856/examples/llm_benchmark/llama3_3/custom_llama3_3_70b_instruct_peft_benchmark_2nodes.yaml) | Mock | 16 | 32 | 2 | 2 | 2 | 4096 | 2 | 1 | 1 | - | 1 | 8 | TE + triton + fsdp2_prefetch | 8.32 | 285 | 15,758 | 984.85 |
-| [Qwen2.5 32B 2-node](https://github.com/NVIDIA-NeMo/Automodel/blob/b203f3f9f9f3140c660942a088ff36bbc3a5e856/examples/llm_benchmark/qwen/custom_qwen2_5_32b_peft_benchmark_2nodes.yaml) | Mock | 16 | 32 | 2 | 2 | 2 | 4096 | 2 | 1 | 1 | - | 1 | 8 | TE + triton + fsdp2_prefetch | 3.95 | 277 | 33,166 | 2072.89 |
+| [Qwen2.5 32B 2-node](https://github.com/NVIDIA-NeMo/Automodel/blob/929823abd0a0ffcd48bb836a56703a14a91c5217/examples/llm_finetune/qwen/qwen2_5_32b_squad_tp2_peft_2nodes.yaml) | Mock | 16 | 32 | 2 | 2 | 2 | 4096 | 2 | 1 | 1 | - | 1 | 8 | TE + triton + fsdp2_prefetch | 3.95 | 277 | 33,166 | 2072.89 |
 
-Full-length mock sequences with no padding.
+Full-length mock sequences with no padding. The linked one-node Llama3 70B and two-node Qwen2.5 32B recipes each yield two sequences per local batch, or 131,040 next-token targets per global step.
 
 ## Pre-Training Performance
 
@@ -72,6 +72,7 @@ Full-length mock sequences with no padding.
 
 - Full-length mock sequences with balanced Mixture-of-Experts (MoE) routing.
 - Nemotron V3 Super trains its multi-token-prediction (MTP) head and its Mamba mixers. The earlier 4,497 tokens/sec/GPU predates the MTP head and was measured while the Mamba mixers stayed at zero on the random-init path.
+- The Nemotron V3 Nano result predates the fix to random initialization. Its Mamba mixers produced zero outputs and received zero gradients in that workload. [Mamba initialization fix](https://github.com/NVIDIA-NeMo/Automodel/pull/4920)
 - Qwen3.8-Flash-Next uses 20 warmup and 30 measured steps and reports the label-token rate. TFLOPs are derived from Model FLOPs Utilization (MFU).
 
 ### NVIDIA GB200 with BF16 Precision

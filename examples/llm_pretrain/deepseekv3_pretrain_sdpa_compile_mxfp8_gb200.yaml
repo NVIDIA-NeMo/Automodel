@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Synthetic pretraining counterpart of examples/llm_benchmark/deepseek/deepseek_v3_sdpa_compile_mxfp8_gb200.yaml
-# Fixed-length mock tokens; runtime tuning is canonical. GPU validation is pending.
+# Fixed-length mock tokens with 8,192 token rows per EP rank.
 
 recipe: TrainFinetuneRecipeForNextTokenPrediction
 step_scheduler:
@@ -39,6 +39,7 @@ model:
     compile_attn: true
     experts: te
     dispatcher: hybridep
+    dispatcher_equal_token_counts: true
     fake_balanced_gate: false
     enable_hf_state_dict_adapter: false
     enable_fsdp_optimizations: true

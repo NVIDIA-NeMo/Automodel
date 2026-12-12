@@ -13,11 +13,11 @@
 # limitations under the License.
 
 # Full 52-layer/full-parameter Nemotron 3.5 Lightning SFT on Tulu3, MTP disabled.
-# Single node with 8 H100 80GB GPUs: CP8, EP8, BF16 model weights, TE FusedAdam with FP32 master weights/moments,
-# BF16 compute and activation checkpointing. Each pack contains 65,536 tokens.
-# Global batch 8 counts packs: DP1, local batch 1, eight accumulation microbatches.
-# Document spans are padded to 2 * CP = 16 tokens for dual-chunk context parallelism.
-# The first 800 native packs provide 100 optimizer steps; weight checkpointing is disabled.
+# Single node with 8 H100 80GB GPUs: CP1, EP8, BF16 model weights, TE FusedAdam with FP32 master weights/moments,
+# BF16 compute and activation checkpointing. Each pack contains 8,192 tokens.
+# Global batch 8 counts packs: DP8, local batch 1, one optimizer step per microbatch.
+# Document spans are padded to a multiple of four tokens.
+# The first 2,400 native packs provide 300 optimizer steps; weight checkpointing is disabled.
 #
 # Run from the repository root:
 #   OMP_NUM_THREADS=2 automodel \
@@ -32,7 +32,7 @@ step_scheduler:
   local_batch_size: 1
   ckpt_every_steps: 1000
   val_every_steps: 1000
-  max_steps: 100
+  max_steps: 300
   num_epochs: 1
 dist_env:
   backend: nccl
@@ -57,12 +57,12 @@ model:
   output_hidden_states: true
 checkpoint:
   enabled: false
-  checkpoint_dir: checkpoints/nemotron_lightning_tulu3_packed_cp8_64k
+  checkpoint_dir: checkpoints/nemotron_lightning_tulu3_packed_cp1_8k
 distributed:
   strategy: fsdp2
   dp_size: none
   tp_size: 1
-  cp_size: 8
+  cp_size: 1
   ep_size: 8
   sequence_parallel: false
   activation_checkpointing: true
@@ -81,16 +81,16 @@ dataset:
   _target_: nemo_automodel.components.datasets.llm.chat_dataset.ChatDataset
   path_or_dataset_id: allenai/tulu-3-sft-mixture
   split: train
-  seq_length: 65536
+  seq_length: 8192
   truncation: true
   padding: do_not_pad
   shuffle_seed: 42
   # Use the checkpoint's original chat template; mask its generation-prompt tokens.
   mask_generation_prompt: true
 packed_sequence:
-  packed_sequence_size: 65536
-  pad_to_multiple_of: 16
-  max_packs: 800
+  packed_sequence_size: 8192
+  pad_to_multiple_of: 4
+  max_packs: 2400
 dataloader:
   _target_: torchdata.stateful_dataloader.StatefulDataLoader
   collate_fn: nemo_automodel.components.datasets.utils.packed_sequence_thd_collater
@@ -121,7 +121,7 @@ nvtx: false
 wandb:
   enable: false  # Set true to log training to W&B.
   project: nemotron-lightning-cp
-  name: lightning-tulu3-packed-cp8-64k-gbs8-bf16-te-original-template
+  name: lightning-tulu3-packed-cp1-8k-gbs8-bf16-te-original-template
   mode: online
   dir: wandb
 

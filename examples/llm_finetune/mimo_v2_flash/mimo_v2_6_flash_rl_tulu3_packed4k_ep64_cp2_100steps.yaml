@@ -15,15 +15,15 @@
 # Full-parameter MiMo-V2.6-Flash-RL fine-tuning on Tulu3 with packed 4096-token
 # THD sequences.
 #
-# Hardware target: 8 nodes x 8 H100 GPUs. EP64 spans the DP32 x CP2 mesh, and
-# LBS2 x DP32 gives GBS64 with one microstep per optimizer step.
+# Hardware target: 8 nodes x 8 H100 GPUs. EP64 spans the DP64 x CP1 mesh, and
+# LBS1 x DP64 gives GBS64 with one microstep per optimizer step.
 
 recipe: TrainFinetuneRecipeForNextTokenPrediction
 seed: 1234
 
 step_scheduler:
   global_batch_size: 64
-  local_batch_size: 2
+  local_batch_size: 1
   ckpt_every_steps: 1000
   save_checkpoint_every_epoch: false
   val_every_steps: 1000
@@ -70,7 +70,7 @@ model:
 
 checkpoint:
   enabled: false
-  checkpoint_dir: checkpoints/mimo_v2_6_flash_rl_tulu3_packed4k_ep64_cp2_100steps/
+  checkpoint_dir: checkpoints/mimo_v2_6_flash_rl_tulu3_packed4k_ep64_cp1_100steps/
   model_save_format: safetensors
   save_consolidated: false
   dequantize_base_checkpoint: true
@@ -79,15 +79,14 @@ distributed:
   strategy: fsdp2
   dp_size: none
   tp_size: 1
-  cp_size: 2
+  cp_size: 1
   pp_size: 1
   ep_size: 64
   sequence_parallel: false
   activation_checkpointing: true
-  reshard_after_forward: true
   defer_fsdp_grad_sync: false
   moe:
-    reshard_after_forward: true
+    reshard_after_forward: false
     wrap_outer_model: true
     ignore_router_for_ac: true
 
@@ -141,11 +140,11 @@ clip_grad_norm:
 #   enable: true
 #   entity: <your_wandb_entity>
 #   project: automodel-mimo-v2-6
-#   name: mimo_v2_6_flash_rl_tulu3_packed4k_ep64_cp2_100steps
+#   name: mimo_v2_6_flash_rl_tulu3_packed4k_ep64_cp1_100steps
 #   group: mimo_v2_6_flash_rl_tulu3_packed4k
-#   tags: [mimo-v2.6, llm, tulu3, packed4k, thd, ep64, cp2]
+#   tags: [mimo-v2.6, llm, tulu3, packed4k, thd, ep64, cp1]
 #   mode: online
-#   dir: logs/mimo_v2_6_flash_rl_tulu3_packed4k_ep64_cp2_100steps/wandb
+#   dir: logs/mimo_v2_6_flash_rl_tulu3_packed4k_ep64_cp1_100steps/wandb
 
 ci:
   nemo_ci_schedule: release

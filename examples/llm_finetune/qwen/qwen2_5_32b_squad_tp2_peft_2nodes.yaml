@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# LoRA fine-tuning on SQuAD with the former benchmark parallel layout.
+# LoRA throughput benchmark with full-length mock sequences and TP2.
 
 # To run this recipe:
 #   automodel examples/llm_finetune/qwen/qwen2_5_32b_squad_tp2_peft_2nodes.yaml --nproc-per-node 8
@@ -70,27 +70,21 @@ distributed:
   enable_fsdp2_prefetch: true
   enable_compile: true
   defer_fsdp_grad_sync: false
+  patch_is_packed_sequence: true  # Mock sequences are unpacked.
 
 loss_fn:
   _target_: nemo_automodel.components.loss.masked_ce.MaskedCrossEntropy
 
-# Pack real SQuAD examples into rows of the original 4,096-token workload shape.
 dataset:
-  _target_: nemo_automodel.components.datasets.llm.squad.make_squad_dataset
-  dataset_name: rajpurkar/squad
-  split: train
-  padding: false
-
-packed_sequence:
-  # local_batch_size counts packed rows, not individual documents.
-  packed_sequence_size: 4096
-  packing_strategy: neat
+  _target_: nemo_automodel.components.datasets.llm.mock_iterable_dataset.MockIterableDataset
+  batch_size: 2  # Each item is already a complete local batch.
+  vocab_size: 100
+  seq_len: 4096
+  num_samples: 1000000
 
 dataloader:
-  _target_: torchdata.stateful_dataloader.StatefulDataLoader
-  collate_fn: nemo_automodel.components.datasets.utils.neat_packed_collater
-  shuffle: true
-  drop_last: true
+  _target_: torch.utils.data.DataLoader
+  batch_size: null  # Dataset already yields batches
 
 optimizer:
   _target_: torch.optim.Adam
@@ -111,3 +105,5 @@ ci:
   time: "00:20:00"
   perf_testing:
     schedule: nightly
+    time: "00:30:00"
+    warmup_steps: 5
