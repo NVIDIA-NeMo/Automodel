@@ -1036,6 +1036,9 @@ navigation:
           - page: "Hy3-preview"
             path: ../../guides/llm/hy3.mdx
             slug: recipes-e2e-examples/hy3-preview
+          - page: "Nemotron 3.5 Lightning: Text-to-SQL"
+            path: ../../guides/llm/nemotron-3-5-lightning-text-to-sql.mdx
+            slug: recipes-e2e-examples/nemotron-3-5-lightning-text-to-sql
           - page: "Nemotron-3-Ultra-550B"
             path: ../../guides/llm/nemotron-3-ultra.mdx
             slug: recipes-e2e-examples/nemotron-3-ultra
