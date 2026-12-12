@@ -538,3 +538,56 @@ def test_layer_discovery_uses_decoder_stack_when_experts_outnumber_layers() -> N
         model = MistralLarge4ForCausalLM(tiny_config(n_routed_experts=128))
     assert get_model_layer_groups(model) == {"language": list(model.model.layers)}
     assert model.model.layers[1].mlp.experts.gate_and_up_projs.shape[0] == 128
+
+
+def _replay_gates(model: MistralLarge4ForCausalLM) -> list:
+    return [block.mlp.gate for block in model.model.layers if block.moe_config is not None]
+
+
+def test_moe_overrides_enable_routing_replay_on_every_moe_block() -> None:
+    """``moe_overrides`` reaches every MoE gate, so Router Replay (R3) can record and replay routing."""
+    from nemo_automodel._transformers.model_init import _filter_kwargs_for_init
+    from nemo_automodel.components.models.mistral_large4.multimodal import MistralLarge4ForConditionalGeneration
+    from nemo_automodel.components.moe.router_replay import RouterReplay
+
+    overrides = {"enable_routing_replay": True}
+    # The loader passes only declared constructor arguments; moe_overrides must survive the filter.
+    for model_cls in (MistralLarge4ForCausalLM, MistralLarge4ForConditionalGeneration):
+        assert _filter_kwargs_for_init(model_cls, {"moe_overrides": overrides}) == {"moe_overrides": overrides}
+
+    RouterReplay.clear_registry()
+    try:
+        plain = make_model()
+        assert all(gate.router_replay is None for gate in _replay_gates(plain))
+        assert RouterReplay.instances() == []
+
+        torch.manual_seed(5)
+        model = MistralLarge4ForCausalLM.from_config(tiny_config(), moe_overrides=overrides)
+        model.load_state_dict(plain.state_dict())
+        config = model.config
+        gates = _replay_gates(model)
+        assert len(gates) == config.num_hidden_layers - config.first_k_dense_replace
+        assert model.moe_config.enable_routing_replay
+        assert all(block.moe_config.enable_routing_replay for block in model.model.layers if block.moe_config)
+        assert RouterReplay.instances() == [gate.router_replay for gate in gates]
+
+        ids = torch.tensor([[1, 5, 7, 2, 9, 3, 8]])
+        with torch.no_grad(), sdpa_kernel(SDPBackend.MATH):
+            expected = plain(ids).logits
+            with RouterReplay.record():
+                recorded_logits = model(ids).logits
+            recorded = RouterReplay.collect()
+            assert [r.shape for r in recorded] == [(ids.numel(), config.num_experts_per_tok)] * len(gates)
+            torch.testing.assert_close(recorded_logits, expected, atol=0, rtol=0)
+
+            with RouterReplay.replay(recorded):
+                replayed_logits = model(ids).logits
+            torch.testing.assert_close(replayed_logits, expected, atol=0, rtol=0)
+
+            # Replaying experts the live router did not pick changes the routing.
+            swapped = [(r + 1) % config.n_routed_experts for r in recorded]
+            with RouterReplay.replay(swapped):
+                forced_logits = model(ids).logits
+            assert not torch.equal(forced_logits, expected)
+    finally:
+        RouterReplay.clear_registry()
