@@ -13,13 +13,15 @@
 # limitations under the License.
 
 # Train LoRA on attention, Mamba in_proj, and shared experts on one GPU.
+# Each optimizer step uses one 4,096-token pack of complete, shuffled Tulu3 documents.
+# Documents that exceed the pack budget are skipped.
 # Enable the three commented blocks below to train the routed experts as well.
 
 recipe: TrainFinetuneRecipeForNextTokenPrediction
 
 step_scheduler:
-  global_batch_size: 8
-  local_batch_size: 2
+  global_batch_size: 1
+  local_batch_size: 1
   ckpt_every_steps: 100
   val_every_steps: 100
   max_steps: 100
@@ -81,9 +83,9 @@ dataset:
   _target_: nemo_automodel.components.datasets.llm.chat_dataset.ChatDataset
   path_or_dataset_id: allenai/tulu-3-sft-mixture
   split: train
-  seq_length: 1024
-  padding: max_length
-  truncation: true
+  padding: do_not_pad
+  truncation: false
+  shuffle_seed: 42
   mask_generation_prompt: true
   mask_reasoning_content: true
   chat_template_kwargs:
@@ -92,12 +94,13 @@ dataset:
     truncate_history_thinking: false
 
 packed_sequence:
-  packed_sequence_size: 0
+  packed_sequence_size: 4096
+  max_packs: 100
 
 dataloader:
   _target_: torchdata.stateful_dataloader.StatefulDataLoader
-  collate_fn: nemo_automodel.components.datasets.utils.default_collater
-  shuffle: true
+  collate_fn: nemo_automodel.components.datasets.utils.packed_sequence_thd_collater
+  shuffle: false
 
 optimizer:
   _target_: transformer_engine.pytorch.optimizers.fused_adam.FusedAdam
