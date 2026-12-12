@@ -332,6 +332,8 @@ navigation:
                 path: ../../model-coverage/llm/nvidia/nemotron-super.mdx
               - page: "Minitron-8B-Base"
                 path: ../../model-coverage/llm/nvidia/nemotron.mdx
+              - page: "Nemotron-4-Nano"
+                path: ../../model-coverage/llm/nvidia/nemotron-4.mdx
               - page: "Nemotron-Flash-1B"
                 path: ../../model-coverage/llm/nvidia/nemotron-flash.mdx
               - page: "NVIDIA-Nemotron-3-Nano-30B-A3B-BF16"

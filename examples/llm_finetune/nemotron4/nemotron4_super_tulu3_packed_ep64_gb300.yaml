@@ -1,0 +1,152 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Nemotron 4 Super full fine-tuning on Tulu-3, 16 nodes / 64 GB300: EP64 / PP1 / CP1 / TP1, FSDP over the 64
+# ranks, one 3,072-token pack per rank. The loss of the two multi-token prediction depths is added to the
+# training loss. Tulu-3 is grouped by source: the whole split is shuffled with a fixed seed (dataset.shuffle_seed)
+# before packing, whole documents are packed in that order, and the loader keeps the pack order
+# (dataloader.shuffle: false), so every global batch mixes the sources. The optimizer keeps FP32 master weights
+# and FP32 moments.
+#
+# Measured on 64 GB300 in one NVLink domain: 200 steps, training loss 0.76 (mean of the first 20 steps) to 0.68
+# (last 20), 1.03 s per step, 151,900 tokens/s (2,370 per GPU), 206 GiB allocated per GPU.
+#
+#   automodel examples/llm_finetune/nemotron4/nemotron4_super_tulu3_packed_ep64_gb300.yaml \
+#     --model.pretrained_model_name_or_path <checkpoint directory>
+
+recipe: TrainFinetuneRecipeForNextTokenPrediction
+seed: 1234
+
+step_scheduler:
+  # 64 ranks, one pack per rank and step.
+  global_batch_size: 64
+  local_batch_size: 1
+  # One checkpoint, at the end: it holds the weights (0.87 TB) and the optimizer state (5.2 TB).
+  ckpt_every_steps: 1000
+  val_every_steps: null
+  gc_every_steps: 100
+  num_epochs: 1
+  max_steps: 1000
+
+dist_env:
+  backend: nccl
+  timeout_minutes: 30
+
+rng:
+  _target_: nemo_automodel.components.training.rng.StatefulRNG
+  seed: 1234
+  ranked: true
+
+model:
+  _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_pretrained
+  pretrained_model_name_or_path: checkpoints/nemotron-4-super
+  dtype: bfloat16
+  backend:
+    _target_: nemo_automodel.components.models.common.BackendConfig
+    attn: fa4
+    linear: torch
+    rms_norm: torch_fp32
+    gated_delta_product: cudnn
+    experts: torch_mm
+    dispatcher: hybridep
+    # One pack per rank.
+    dispatcher_hybridep_max_tokens_per_rank: 3072
+    # Compiled regions for the stream reads and writes, and for the activation, convolution and gated norm.
+    compile_hc: true
+    compile_norm: true
+
+checkpoint:
+  enabled: true
+  checkpoint_dir: checkpoints/nemotron4_super_tulu3
+  model_save_format: safetensors
+  save_consolidated: false
+  # The load plans of the ranks are exchanged over a CPU process group: on the GPU backend the first rank keeps
+  # receive buffers for every other rank on its device.
+  load_metadata_with_gloo: true
+
+distributed:
+  strategy: fsdp2
+  dp_size: none
+  tp_size: 1
+  cp_size: 1
+  pp_size: 1
+  ep_size: 64
+  sequence_parallel: false
+  activation_checkpointing: false
+  reshard_after_forward: false
+  moe:
+    reshard_after_forward: false
+    wrap_outer_model: true
+
+loss_fn:
+  _target_: nemo_automodel.components.loss.masked_ce.MaskedCrossEntropy
+
+dataset:
+  _target_: nemo_automodel.components.datasets.llm.chat_dataset.ChatDataset
+  path_or_dataset_id: allenai/tulu-3-sft-mixture
+  split: train
+  # Tulu-3 is grouped by source; shuffle all of it before anything is packed.
+  shuffle_seed: 1234
+  seq_length: 3072
+  truncation: true
+  padding: false
+  # Plain turns; only the assistant turns are supervised.
+  chat_template: |-
+    {%- for message in messages -%}{%- if message['role'] == 'system' -%}{%- if message['content'] | length > 0 -%}{{ message['content'] + '\n' }}{%- endif -%}{%- elif message['role'] == 'user' -%}{{ message['content'] + '\n' }}{%- elif message['role'] == 'assistant' -%}{%- generation -%}{{ message['content'] + '\n\n' }}{%- endgeneration -%}{%- endif -%}{%- endfor -%}
+
+packed_sequence:
+  packing_strategy: thd
+  packed_sequence_size: 3072
+  # One epoch of this run: 1,000 steps of 64 packs.
+  max_packs: 64000
+  num_proc: 8
+
+dataloader:
+  _target_: torchdata.stateful_dataloader.StatefulDataLoader
+  batch_size: 1
+  num_workers: 0
+  drop_last: true
+  # The packs are already a shuffle of the documents.
+  shuffle: false
+  collate_fn: nemo_automodel.components.datasets.utils.packed_sequence_thd_collater
+
+validation_dataset: none
+validation_dataloader: none
+
+optimizer:
+  _target_: transformer_engine.pytorch.optimizers.FusedAdam
+  lr: 5.0e-6
+  betas: [0.9, 0.95]
+  eps: 1.0e-8
+  weight_decay: 0.0
+  adam_w_mode: true
+  master_weights: true
+  master_weight_dtype: float32
+  store_param_remainders: false
+  exp_avg_dtype: float32
+  exp_avg_sq_dtype: float32
+  # The decay rates of the gated delta product are never weight-decayed, whatever weight_decay is set to.
+  param_group_overrides:
+    - pattern: '\.(A_log|dt_bias)$'
+      wd_mult: 0.0
+
+# Param-group multipliers are applied by the scheduler, so a scheduler is required.
+lr_scheduler:
+  lr_decay_style: constant
+
+clip_grad_norm:
+  max_norm: 1.0
+
+ci:
+  nemo_ci_schedule: skipped
+  cluster_tag: gb300
+  recipe_owner: HuiyingLi
+  nodes: 16
+  nproc_per_node: 4
+  time: "02:00:00"
+  env_vars:
+    # Keep the EP64 group within one NVLink domain.
+    SBATCH_SEGMENT_SIZE: "16"
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+    # Keep each rank on the CPUs of its GPU's NUMA node (torchrun --numa-binding).
+    TORCHRUN_NUMA_BINDING: node

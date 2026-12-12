@@ -89,7 +89,12 @@ from nemo_automodel.components.loggers.wandb_utils import suppress_wandb_log_mes
 from nemo_automodel.components.loss.chunked_ce import ChunkedCrossEntropy
 from nemo_automodel.components.loss.linear_ce_base import LinearCrossEntropy
 from nemo_automodel.components.loss.masked_ce import MaskedCrossEntropy
-from nemo_automodel.components.loss.mtp import PipelineCausalLMLoss, apply_mtp_kl_recovery, calculate_mtp_loss
+from nemo_automodel.components.loss.mtp import (
+    PipelineCausalLMLoss,
+    apply_mtp_kl_recovery,
+    calculate_mtp_loss,
+    stack_pipeline_mtp_targets,
+)
 from nemo_automodel.components.loss.utils import (
     _count_label_tokens,
     _get_lm_head_module,
@@ -1301,7 +1306,11 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         batch = move_batch_to_device(batch, self.dist_env.device)
         model = self.model_parts[0] if hasattr(self, "model_parts") else None
         ignore_index = _get_loss_ignore_index(getattr(self, "loss_fn", None))
-        mtp_cp_enabled = not self.pp_enabled and self._get_cp_group_size() > 1 and model.supports.mtp_enabled
+        mtp_cp_enabled = (
+            self._get_cp_group_size() > 1
+            and model.supports.mtp_enabled
+            and (not self.pp_enabled or model.supports.supports_mtp_cp_pp)
+        )
         mtp_cp_inputs = None
         if mtp_cp_enabled:
             if not model.supports.supports_mtp_cp:
@@ -1369,6 +1378,8 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                 if self.pp.info.has_last_stage:
                     masked_labels = labels.clone()
                     targets = masked_labels
+                    if mtp_per_depth_targets is not None:
+                        targets = stack_pipeline_mtp_targets(masked_labels, mtp_per_depth_targets)
                 else:
                     targets = None
 
