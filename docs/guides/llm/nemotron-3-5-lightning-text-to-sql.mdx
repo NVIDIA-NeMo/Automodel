@@ -47,7 +47,7 @@ for split in ("train", "validation"):
     print(split, len(rows))
 ```
 
-The resulting files contain 7,000 training conversations and 1,034 validation conversations. The Lightning chat template runs with thinking disabled. AutoModel masks the schema and question so that the assistant's SQL is the supervised text. The longest tokenized conversation in this run fit within the recipe's 2,048-token limit.
+The resulting files contain 7,000 training conversations and 1,034 validation conversations. The Lightning chat template runs with thinking disabled. AutoModel masks the schema and question so that the assistant's SQL is the supervised text. The longest tokenized conversation was 1,930 tokens, so all conversations fit within the 4,096-token pack size.
 
 ## 2. Configure the adapter
 
@@ -56,12 +56,13 @@ Use the [Lightning Spider recipe](https://github.com/NVIDIA-NeMo/Automodel/blob/
 | Setting | Value | What it controls |
 | --- | --- | --- |
 | `step_scheduler.max_steps` | 100 | Optimizer updates |
-| `global_batch_size` / `local_batch_size` | 8 / 2 | Four microbatches per optimizer update on one GPU |
+| `global_batch_size` / `local_batch_size` | 1 / 1 | One pack of complete conversations per optimizer update |
+| `packed_sequence.packed_sequence_size` / `max_packs` | 4,096 / 100 | Token capacity per pack and number of training packs |
 | `step_scheduler.val_every_steps` | 25 | One pass over the complete validation split |
 | `optimizer.lr` | 0.0002 | Constant learning rate for the dense adapters |
 | `checkpoint.checkpoint_dir` | `checkpoints/lightning-spider` | Destination for checkpoints and loss logs |
 
-TE FusedAdam keeps FP32 master weights and BF16 optimizer moments for the trainable factors. With the fixed data order, 100 updates consume 800 training examples. To train longer, change `max_steps` and use the validation loss and generated SQL to select a checkpoint.
+TE FusedAdam keeps FP32 master weights and BF16 optimizer moments for the trainable factors. The packer reads the seed-42 order written by `prepare_spider.py`. The 100 updates consume 941 conversations and 30,647 supervised SQL tokens. To train on more conversations, increase both `max_steps` and `max_packs`. Use validation loss and generated SQL to select a checkpoint.
 
 To train the routed experts alongside the default targets, enable three commented blocks in a copy of the recipe.
 
@@ -71,14 +72,14 @@ To train the routed experts alongside the default targets, enable three commente
 
 | Training scope | Adapter weights | Peak allocated GPU memory | First to last update | Exact, complete answer |
 | --- | ---: | ---: | ---: | ---: |
-| Default | 22.74 MB | 32.26 GiB | 7 min 40 s | 494 / 1,034 |
-| Default + routed experts | 880.67 MB | 41.09 GiB | 7 min 49 s | 490 / 1,034 |
+| Default | 22.74 MB | 32.25 GiB | 2 min 51 s | 498 / 1,034 |
+| Default + routed experts | 880.67 MB | 40.27 GiB | 2 min 54 s | 502 / 1,034 |
 
-The first-to-last update interval includes three full validation passes, and each run took about 10 minutes end to end.
+The first-to-last update interval includes three full validation passes. Including startup, all four validation passes and export, the default run took 6 min 45 s with a fresh kernel cache. The following run with routed experts took 4 min 12 s. A second default run took 4 min 03 s with the cache warm.
 
-The four-question difference in this comparison falls within the observed run-to-run variation. These runs do not establish a consistent advantage for either training scope.
+In this comparison, the adapter with routed experts matched 4 more answers. In an independent repeat, the default adapter matched 5 more answers.
 
-Activating only the routed factors from the jointly trained adapter lowered validation loss from 0.989 for the base to 0.588. With its dense factors active, adding back the routed factors lowered loss from 0.2204 to 0.2192, so the dense targets accounted for almost all of the loss reduction on Spider.
+Activating only the routed factors from the jointly trained adapter lowered validation loss from 0.988 for the base to 0.583. With its dense factors active, adding back the routed factors lowered loss from 0.2227 to 0.2220, so the dense targets accounted for almost all of the loss reduction on Spider.
 
 ## 3. Train and export
 
@@ -86,23 +87,23 @@ Activating only the routed factors from the jointly trained adapter lowered vali
 automodel examples/llm_finetune/nemotron/nemotron_nano_v3_5_lightning_spider_lora_nvfp4.yaml --nproc-per-node 1
 ```
 
-The default run took **about 10 minutes end to end** on one GB300, including model loading, four full validation passes and adapter export. Allocated GPU memory peaked at **32.26 GiB** during training update 53. The native log uses zero-based step numbers. Its final training and validation entries include these fields:
+The default run completed in **6 min 45 s** on one GB300. Training peaked at **32.25 GiB** of allocated GPU memory at zero-based step 99. Its final training and validation entries include these fields.
 
 ```text
-step 99 | epoch 0 | loss 0.1353 | grad_norm 0.7011 | lr 2.00e-04 | mem 23.81 GiB
-[val] name "default" | step 99 | epoch 0 | loss 0.2217 | lr 2.00e-04 | num_label_tokens 32592
+step 99 | epoch 0 | loss 0.1584 | pack_fill 0.909 | grad_norm 0.7682 | lr 2.00e-04 | mem 32.25 GiB
+[val] name "default" | step 99 | epoch 0 | loss 0.2196 | lr 2.00e-04 | num_label_tokens 32592
 ```
 
-![Training and validation SQL loss over 100 optimizer updates for default and routed LoRA on Lightning](./nemotron-3-5-lightning-spider-loss.png)
+![Spider loss over 100 packed updates for the default adapter and the adapter with routed experts, with their seven-update training means and four full validation passes](./nemotron-3-5-lightning-spider-loss.png)
 
-The gray line shows individual training updates, the teal line shows their trailing seven-update mean, and each diamond represents a full validation pass. Both runs use the same examples in the same order. Each validation point covers 32,592 supervised tokens. The final update had the lowest measured validation loss in each run.
+The gray line shows individual training updates, the blue line their trailing seven-update mean, and the orange diamonds validation loss. The panels share a logarithmic loss scale. Each validation pass covers 78 packs containing all 1,034 questions and 32,592 supervised tokens. In the plotted runs, the default and routed adapters reached their lowest measured validation losses at updates 75 and 50, respectively. In the independent repeats, both reached their lowest measured validation loss at update 75. The vLLM evaluation uses each final export at update 100.
 
 | Completed updates | Default train | Default validation | With routed experts, train | With routed experts, validation |
 | ---: | ---: | ---: | ---: | ---: |
-| 25 | 0.2933 | 0.2537 | 0.2935 | 0.2479 |
-| 50 | 0.2360 | 0.2337 | 0.2275 | 0.2317 |
-| 75 | 0.1332 | 0.2370 | 0.1563 | 0.2360 |
-| 100 | 0.1353 | 0.2217 | 0.1285 | 0.2192 |
+| 25 | 0.1828 | 0.2428 | 0.1784 | 0.2373 |
+| 50 | 0.2014 | 0.2216 | 0.2010 | 0.2193 |
+| 75 | 0.1429 | 0.2184 | 0.1359 | 0.2201 |
+| 100 | 0.1584 | 0.2196 | 0.1526 | 0.2220 |
 
 The final export is under `checkpoints/lightning-spider/LATEST/model/`. It contains `adapter_config.json` and `adapter_model.safetensors`. The default weights file is **22.74 MB** (22,744,432 bytes) and holds 11,359,232 trainable parameters. The training directory also contains `training.jsonl` and `validation.jsonl`, the sources for the figure.
 
@@ -247,20 +248,20 @@ The base and both adapters received the same schema and question, the Lightning 
 
 | Model | Exact, complete answer | Exact, after extracting one SQL fence | Mean similarity | Median similarity | Similarity > 0.9 | Hit 256 tokens |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| NVFP4 base | 1 | 90 | 0.5686 | 0.6534 | 96 | 87 |
-| Default LoRA | 494 | 494 | 0.8887 | 0.9872 | 701 | 0 |
-| LoRA with routed experts | 490 | 490 | 0.8874 | 0.9872 | 691 | 1 |
+| NVFP4 base | 1 | 87 | 0.5683 | 0.6531 | 95 | 75 |
+| Default LoRA | 498 | 498 | 0.8932 | 0.9879 | 704 | 0 |
+| LoRA with routed experts | 502 | 502 | 0.8947 | 0.9901 | 711 | 0 |
 
 Exact match compares normalized strings against the gold SQL. Normalization ignores case, repeated whitespace, and trailing semicolons. The second exact-match column extracts the SQL when the answer contains a single closed code fence. Similarity uses the complete normalized answer. These scores measure wording and formatting. Spider execution accuracy requires running the queries against the databases.
 
-The base matched only one complete answer because it usually wrapped SQL in Markdown fences (1,032 responses), sometimes added an explanation, and hit the output limit on 87 responses. Extracting one fence recovered 89 additional matches.
+The base wrapped SQL in Markdown fences in 1,032 responses and reached the output limit on 75. Extracting a single closed fence recovered 86 additional exact matches.
 
-**Run-to-run variation.** A second run with the same recipe and prompts gave 473 complete-answer matches for default LoRA and 481 with routed experts. Its default validation loss was 0.2207, and its base matched 1 complete answer and 92 after fence extraction. On the server used for the table, the second run’s default adapter matched 475 answers, compared with 494 for the adapter in the table. The two runs produced different adapter weights. Repeating the frozen base on that same server with 16 requests in flight changed 410 answers and gave 0 complete matches and 85 after fence extraction.
+**Run-to-run variation.** Repeating both training commands on the same packs gave 496 complete-answer matches for default LoRA and 491 with routed experts. The repeated default run finished at validation loss 0.2197. On its evaluation server, the frozen base matched one complete answer and 88 after fence extraction. On the server used for the table, the repeat’s default adapter matched 491 answers, compared with 498 for the first default adapter. The two runs produced different adapter weights. Repeating the frozen base on that server with 16 requests in flight changed 415 answers. It still matched one complete answer, and matched 90 after fence extraction.
 
-The singers example shows a format-only difference. Both answers match the reference after extracting the fenced SQL. For the citizenship question, the base counts singers from either birth-year group. Two singers from the same group can satisfy that condition. The adapter uses `INTERSECT` to require a match in both groups. The car question is an adapter miss. The base matches the reference after fence extraction, while the adapter omits `DISTINCT` and can return a year more than once.
+For the singer count, extracting the base model’s fenced SQL yields an exact match. The adapter returns the same count as bare SQL. For the citizenship question, the base counts singers from either birth-year group, so two singers from the same group can satisfy its condition. The adapter uses `INTERSECT` to require both groups. Its extra `DISTINCT` keywords leave the result of the intersection intact but cost it an exact string match. For the car question, the base matches the reference after fence extraction. The adapter omits `DISTINCT` and can return a year more than once.
 
 | Validation question | NVFP4 base response | Default LoRA response | Reference SQL |
 | --- | --- | --- | --- |
 | How many singers are there? | <code>&#96;&#96;&#96;sql<br />SELECT COUNT(&#42;) FROM singer;<br />&#96;&#96;&#96;</code> | <code>SELECT count(&#42;) FROM singer</code> | <code>SELECT count(&#42;) FROM singer</code> |
-| What are the citizenships that are shared by singers with a birth year before 1945 and after 1955? | <code>&#96;&#96;&#96;sql<br />SELECT Citizenship<br />FROM singer<br />WHERE Birth&#95;Year &lt; 1945 OR Birth&#95;Year &gt; 1955<br />GROUP BY Citizenship<br />HAVING COUNT(&#42;) &gt; 1;<br />&#96;&#96;&#96;</code> | <code>SELECT citizenship FROM singer WHERE birth&#95;year &lt; 1945 INTERSECT SELECT citizenship FROM singer WHERE birth&#95;year &gt; 1955</code> | <code>SELECT Citizenship FROM singer WHERE Birth&#95;Year &lt; 1945 INTERSECT SELECT Citizenship FROM singer WHERE Birth&#95;Year &gt; 1955</code> |
-| In which years cars were produced weighing no less than 3000 and no more than 4000 ? | <code>&#96;&#96;&#96;sql<br />SELECT DISTINCT Year<br />FROM cars&#95;data<br />WHERE Weight BETWEEN 3000 AND 4000;<br />&#96;&#96;&#96;</code> | <code>SELECT YEAR FROM cars&#95;data WHERE Weight &gt;= 3000 AND Weight &lt;= 4000</code> | <code>select distinct year from cars&#95;data where weight between 3000 and 4000;</code> |
+| What are the citizenships that are shared by singers with a birth year before 1945 and after 1955? | <code>&#96;&#96;&#96;sql<br />SELECT s.Citizenship<br />FROM singer s<br />WHERE s.Birth&#95;Year &lt; 1945<br />  OR s.Birth&#95;Year &gt; 1955<br />GROUP BY s.Citizenship<br />HAVING COUNT(DISTINCT s.Singer&#95;ID) &gt; 1;<br />&#96;&#96;&#96;</code> | <code>SELECT DISTINCT Citizenship FROM singer WHERE Birth&#95;Year &lt; 1945 INTERSECT SELECT DISTINCT Citizenship FROM singer WHERE Birth&#95;Year &gt; 1955</code> | <code>SELECT Citizenship FROM singer WHERE Birth&#95;Year &lt; 1945 INTERSECT SELECT Citizenship FROM singer WHERE Birth&#95;Year &gt; 1955</code> |
+| In which years cars were produced weighing no less than 3000 and no more than 4000 ? | <code>&#96;&#96;&#96;sql<br />SELECT DISTINCT Year<br />FROM cars&#95;data<br />WHERE Weight BETWEEN 3000 AND 4000;<br />&#96;&#96;&#96;</code> | <code>SELECT YEAR FROM cars&#95;data WHERE Weight BETWEEN 3000 AND 4000</code> | <code>select distinct year from cars&#95;data where weight between 3000 and 4000;</code> |

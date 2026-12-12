@@ -19,8 +19,8 @@
 recipe: TrainFinetuneRecipeForNextTokenPrediction
 
 step_scheduler:
-  global_batch_size: 8
-  local_batch_size: 2
+  global_batch_size: 1
+  local_batch_size: 1
   ckpt_every_steps: 100
   val_every_steps: 25
   max_steps: 100
@@ -81,8 +81,7 @@ loss_fn:
 dataset: &spider_dataset
   _target_: nemo_automodel.components.datasets.llm.chat_dataset.ChatDataset
   path_or_dataset_id: data/spider/train.jsonl
-  seq_length: 2048
-  padding: false
+  padding: do_not_pad
   truncation: false
   mask_generation_prompt: true
   mask_reasoning_content: true
@@ -95,13 +94,12 @@ validation_dataset:
   path_or_dataset_id: data/spider/validation.jsonl
 
 packed_sequence:
-  packed_sequence_size: 0
+  packed_sequence_size: 4096
+  max_packs: 100
 
 dataloader: &spider_loader
   _target_: torchdata.stateful_dataloader.StatefulDataLoader
-  collate_fn:
-    _target_: nemo_automodel.components.datasets.utils.default_collater
-    pad_seq_len_divisible: 128
+  collate_fn: nemo_automodel.components.datasets.utils.packed_sequence_thd_collater
   # The preparation step shuffles the training questions once with a fixed seed.
   shuffle: false
   drop_last: false
@@ -109,7 +107,7 @@ dataloader: &spider_loader
 
 validation_dataloader:
   <<: *spider_loader
-  batch_size: 8
+  batch_size: 1
 
 optimizer:
   _target_: transformer_engine.pytorch.optimizers.fused_adam.FusedAdam
