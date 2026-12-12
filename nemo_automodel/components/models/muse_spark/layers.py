@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import math
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -706,6 +707,8 @@ class MuseSparkMoE(MoE):
         moe_config: MoEConfig,
         backend: BackendConfig,
     ) -> None:
+        if layer_idx in config.float_expert_layers:
+            moe_config = dataclasses.replace(moe_config, keep_float_experts=True)
         super().__init__(moe_config, backend)
         # Expert activation is another pure compiled island. Keep the router,
         # dispatch/combine, and expert GEMMs under their existing AC policy.

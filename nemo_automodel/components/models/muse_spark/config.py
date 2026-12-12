@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from typing import Any
 
 from transformers import PretrainedConfig
@@ -96,6 +97,7 @@ class MuseSpark1xOmniConfig(PretrainedConfig):
         pad_token_id: int | None = None,
         bos_token_id: int = 200000,
         eos_token_id: int = 200001,
+        float_expert_layers: Sequence[int] = (),
         **kwargs: Any,
     ) -> None:
         if global_attn_cfg is None:
@@ -218,6 +220,8 @@ class MuseSpark1xOmniConfig(PretrainedConfig):
         self.initializer_range = initializer_range
         self.attention_dropout = attention_dropout
         self.attention_bias = attention_bias
+        # Decoder layers whose routed experts a quantized release stores in floating point.
+        self.float_expert_layers = list(float_expert_layers)
 
         expanded = expand_global_attention_schedule(
             self.global_attn_cfg,

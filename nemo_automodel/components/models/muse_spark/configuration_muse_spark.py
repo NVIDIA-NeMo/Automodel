@@ -7,11 +7,22 @@ from __future__ import annotations
 
 import copy
 import math
-from typing import Any
+import re
+from typing import Any, TypedDict
 
 from transformers import PretrainedConfig
 
 from nemo_automodel.components.models.muse_spark.config import MuseSpark1xOmniConfig
+
+
+class MuseSparkQuantizationConfig(TypedDict):
+    """``quantization_config`` block that the ModelOpt NVFP4 release adds to ``config.json``."""
+
+    quant_method: str
+    quant_algo: str
+    group_size: int
+    exclude_modules: list[str]
+    modules_to_not_convert: list[str]
 
 
 class MuseSparkConfig(MuseSpark1xOmniConfig):
@@ -165,6 +176,7 @@ class MuseSparkConfig(MuseSpark1xOmniConfig):
         self._output_multiplier = float(text["output_multiplier"])
         self._qk_scale_factor = float(text["qk_scale_factor"])
         native = MuseSpark1xOmniConfig()
+        quantization: MuseSparkQuantizationConfig | None = kwargs.get("quantization_config")
         moe = native.moe | {
             "topk": text["num_experts_per_tok"],
             "num_experts": text["num_local_experts"],
@@ -211,6 +223,12 @@ class MuseSparkConfig(MuseSpark1xOmniConfig):
                 "kernel_size": audio["conv_kernel_size"],
                 "patch_size": math.prod(audio["patch_sizes"]),
             },
+            # The NVFP4 release leaves the routed experts of its first and last decoder layer in bf16.
+            float_expert_layers=[
+                int(match[1])
+                for name in (quantization["modules_to_not_convert"] if quantization else [])
+                if (match := re.fullmatch(r"model\.language_model\.layers\.(\d+)\.mlp\.experts", name))
+            ],
             image_token_id=image_token_id,
             patch_token_id=image_token_id,
             video_token_id=video_token_id,

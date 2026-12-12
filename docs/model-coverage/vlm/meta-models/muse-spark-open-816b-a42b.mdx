@@ -46,6 +46,7 @@ Run the commands below from the AutoModel repository root on the `main` branch.
 | Image-text SFT, non-packed 4K | [MedPix SFT](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/muse_spark/muse_spark_open_medpix_nonpacked4k_ep64_pp4_100steps.yaml) | 256 H100 GPUs; EP64 / PP4 / CP1; 100 steps |
 | Image-text LoRA, non-packed 4K | [MedPix LoRA](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/muse_spark/muse_spark_open_medpix_nonpacked4k_lora_ep32.yaml) | 32 GB200 GPUs; EP32 / PP1 / CP1; rank 8 |
 | Text SFT, packed 128K | [Packed Tulu 3 with MagiAttention](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/muse_spark/muse_spark_open_tulu3_packed128k_ep32_pp2_cp32_magi.yaml) | 64 GB200 GPUs; EP32 / PP2 / CP32; 50 steps |
+| Text LoRA on the NVFP4 release | [HellaSwag LoRA with NVFP4 experts](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/muse_spark/muse_spark_open_hellaswag_lora_nvfp4_ep16_gb200.yaml) | 16 GB200 GPUs; EP16 / PP1 / CP1; rank 8 |
 
 These distributed recipes instantiate the complete 62-layer model. The
 non-packed recipes pad or truncate each source sample to 4096 model tokens and
@@ -94,6 +95,36 @@ accumulation step. It uses TE FusedAdam with FP32 master weights, parameter
 remainders, and BF16 optimizer moments. W&B and checkpoint writing are
 disabled by default; enable and configure them explicitly for runs whose
 metrics or checkpoints must be retained.
+
+## Run LoRA on the NVFP4 Release
+
+[`meta-models/Muse-Spark-Open-816B-A42B-NVFP4`](https://huggingface.co/meta-models/Muse-Spark-Open-816B-A42B-NVFP4)
+stores the routed experts of decoder layers 1 through 60 in the ModelOpt NVFP4
+format and keeps the experts of layers 0 and 61 and all other weights in
+floating point. The NVFP4 LoRA recipe sets `peft.expert_weight_format: nvfp4`,
+which loads the packed FP4 codes, their E4M3 block scales, and the
+per-projection scales as stored and dequantizes them inside the grouped expert
+GEMMs. The packed experts stay frozen and use 0.56 bytes per parameter instead
+of 2. LoRA adapters train on the attention projections and on every expert
+module.
+
+Within a 4-node allocation with 4 GB200 GPUs per node, run one
+`torchrun` launcher per node:
+
+```bash
+export MUSE_SPARK_NVFP4_MODEL=/path/to/Muse-Spark-Open-816B-A42B-NVFP4
+
+torchrun --nnodes=4 --nproc-per-node=4 \
+  --rdzv-id=muse-spark-open-nvfp4-lora \
+  --rdzv-backend=c10d --rdzv-endpoint="${MASTER_ADDR}:29500" \
+  -m nemo_automodel.cli.app \
+  examples/llm_finetune/muse_spark/muse_spark_open_hellaswag_lora_nvfp4_ep16_gb200.yaml \
+  --model.pretrained_model_name_or_path "${MUSE_SPARK_NVFP4_MODEL}"
+```
+
+Packed experts must be expert-parallel over every rank, so keep
+`distributed.ep_size` equal to the number of GPUs. The validation run of this
+recipe peaked at 44 GiB per GPU.
 
 ## Packed Context Parallelism
 
