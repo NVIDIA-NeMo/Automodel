@@ -108,7 +108,7 @@ GEMMs. The packed experts stay frozen and use 0.56 bytes per parameter instead
 of 2. LoRA adapters train on the attention projections and on every expert
 module.
 
-Within a four-node allocation with four GB200 GPUs per node, run one
+Within a 4-node allocation with 4 GB200 GPUs per node, run one
 `torchrun` launcher per node:
 
 ```bash
