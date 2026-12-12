@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List
@@ -64,6 +65,8 @@ class TextToVideoDatasetConfig:
     """Model type for model-specific fields (e.g. 'wan', 'hunyuan')."""
     device: str = "cpu"
     """Device to load tensors to."""
+    processor: str | None = None
+    """``--processor`` the cache must have been preprocessed with, as metadata.json records it. None skips the check."""
 
     def build(self) -> "TextToVideoDataset":
         """Build a :class:`TextToVideoDataset` from this :class:`TextToVideoDatasetConfig`."""
@@ -71,6 +74,7 @@ class TextToVideoDatasetConfig:
             cache_dir=self.cache_dir,
             model_type=self.model_type,
             device=self.device,
+            processor=self.processor,
         )
 
 
@@ -81,16 +85,31 @@ class TextToVideoDataset(BaseMultiresolutionDataset):
     Compatible with SequentialBucketSampler for multiresolution training.
     """
 
-    def __init__(self, cache_dir: str, model_type: str = "wan", device: str = "cpu"):
+    def __init__(self, cache_dir: str, model_type: str = "wan", device: str = "cpu", *, processor: str | None = None):
         """
         Args:
             cache_dir: Directory containing preprocessed cache (metadata.json + shards + WxH/*.meta)
             model_type: Model type for model-specific fields ("wan", "hunyuan", etc.)
             device: Device to load tensors to
+            processor: ``--processor`` the cache must have been preprocessed with, as metadata.json
+                records it. Caches of related models can share ``model_type`` and tensor shapes
+                (LTX-2.3's ``ltx2`` and LTX-2.5's ``ltx2.5``), so nothing else catches the wrong one.
+                None skips the check.
+
+        Raises:
+            ValueError: If ``processor`` is set and metadata.json records a different one.
         """
         self.model_type = model_type
         self.device = device
         super().__init__(cache_dir, quantization=8)
+        if processor is not None:
+            with open(self.cache_dir / "metadata.json") as f:
+                found = json.load(f).get("processor")
+            if found != processor:
+                raise ValueError(
+                    f"{self.cache_dir} was preprocessed with --processor {found!r}, but this config requires "
+                    f"--processor {processor!r}. Preprocess the videos again with --processor {processor}."
+                )
 
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
         """Load a single video sample from its .meta file."""

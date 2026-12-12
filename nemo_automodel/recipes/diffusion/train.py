@@ -336,6 +336,7 @@ def build_diffusion_pipeline(
     peft_cfg=None,
     model_type=None,
     active_transformer: str | None = None,
+    transformer_subfolder: str | None = None,
     backend: BackendConfig | None = None,
     config_overrides: dict[str, ConfigFieldValue] | None = None,
     transformer_config_overrides: dict[str, ConfigFieldValue] | None = None,
@@ -373,6 +374,9 @@ def build_diffusion_pipeline(
             transformer to finetune. ``"transformer"`` (default for Wan2.2 = high-noise)
             or ``"transformer_2"`` (low-noise). The unused transformer is dropped
             before device placement so only one transformer lives on GPU.
+        transformer_subfolder: Checkpoint subfolder to finetune instead of the ``transformer``
+            folder that ``model_index.json`` names (e.g. ``"transformer_full"`` for LTX-2.5).
+            Only supported in finetune mode.
         backend: ``BackendConfig`` for a transformer with a custom Automodel
             implementation (for example MoE diffusion transformers that need expert parallelism).
         config_overrides: Config attributes overridden before building a custom-model transformer.
@@ -430,6 +434,7 @@ def build_diffusion_pipeline(
             peft_cfg=peft_cfg,
             model_type=model_type,
             active_transformer=active_transformer,
+            transformer_subfolder=transformer_subfolder,
             transformer_engine_linear=transformer_engine_linear,
             transformer_engine_fp8_safe_only=transformer_engine_fp8_safe_only,
             transformer_engine_fp8_exclude=transformer_engine_fp8_exclude,
@@ -446,6 +451,11 @@ def build_diffusion_pipeline(
             raise ValueError(
                 "model.transformer_config_overrides is only supported in finetune mode; "
                 "for pretraining, set the desired config values via model.pipeline_spec."
+            )
+        if transformer_subfolder is not None:
+            raise ValueError(
+                "model.transformer_subfolder is only supported in finetune mode; "
+                "for pretraining, set the transformer folder via model.pipeline_spec.subfolder."
             )
         if pipeline_spec is None:
             raise ValueError(
@@ -767,6 +777,7 @@ class TrainDiffusionRecipe(BaseRecipe):
             peft_cfg=self.peft_cfg,
             model_type=self.model_type,
             active_transformer=self.active_transformer,
+            transformer_subfolder=self.cfg.get("model.transformer_subfolder", None),
             backend=backend,
             config_overrides=config_overrides,
             transformer_config_overrides=transformer_config_overrides,

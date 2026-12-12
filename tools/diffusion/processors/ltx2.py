@@ -13,19 +13,20 @@
 # limitations under the License.
 
 """
-LTX-2.3 video+audio processor for preprocessing.
+LTX-2.3 and LTX-2.5 video+audio processors for preprocessing.
 
-LTX-2.3 is a dual-stream model: the transformer jointly denoises video and
-audio latents. This processor therefore encodes three modalities per clip:
+LTX-2 is a dual-stream model: the transformer jointly denoises video and
+audio latents. These processors therefore encode three modalities per clip:
 
 - Video: ``AutoencoderKLLTX2Video`` latents ``[1, 128, F', H', W']``.
 - Audio: 16 kHz stereo waveform -> log-mel spectrogram ->
   ``AutoencoderKLLTX2Audio`` latents ``[1, 8, L, 16]``, where
   ``L = round(num_frames / 24 * 25)`` (audio runs at 25 latent frames/s).
-- Text: Gemma-3 stacked hidden states passed through the frozen
-  ``LTX2TextConnectors`` offline, caching the per-modality conditioning
-  streams the transformer cross-attends to. Connectors stay at pretrained
-  weights (they are NOT finetuned in this recipe).
+- Text: Gemma stacked hidden states (Gemma-3 for LTX-2.3, Gemma-4 for
+  LTX-2.5) passed through the frozen ``LTX2TextConnectors`` offline,
+  caching the per-modality conditioning streams the transformer
+  cross-attends to. Connectors stay at pretrained weights (they are NOT
+  finetuned in this recipe).
 
 A/V sync contract: video frames are sampled at 24 fps from t=0 and audio is
 trimmed/padded to exactly ``num_frames / 24`` seconds from t=0, so the audio
@@ -35,11 +36,14 @@ tokens (left padding) so cache tensors collate with ``torch.cat``.
 """
 
 import inspect
+import json
 import logging
+import os
 from typing import Any, Dict, List, Tuple
 
 import numpy as np
 import torch
+from packaging.version import Version
 
 from ._ltx2_audio import LTX2MelSpectrogram
 from .base_video import BaseVideoProcessor
@@ -57,8 +61,15 @@ _DIFFUSERS_VERSION_HINT = (
 def _import_ltx2_classes():
     """Import the diffusers LTX-2 model classes, raising a version hint on failure."""
     try:
+        import diffusers
         from diffusers.models.autoencoders import AutoencoderKLLTX2Audio, AutoencoderKLLTX2Video
-        from diffusers.pipelines.ltx2.connectors import LTX2TextConnectors
+
+        # diffusers 0.43 moved the connectors to the top-level package; the old
+        # pipelines.ltx2.connectors path is a deprecated alias there.
+        if Version(diffusers.__version__) >= Version("0.43.0"):
+            from diffusers import LTX2TextConnectors
+        else:
+            from diffusers.pipelines.ltx2.connectors import LTX2TextConnectors
     except ImportError as e:
         raise ImportError(_DIFFUSERS_VERSION_HINT) from e
     return AutoencoderKLLTX2Video, AutoencoderKLLTX2Audio, LTX2TextConnectors
@@ -110,9 +121,40 @@ class LTX2Processor(BaseVideoProcessor):
         # Video VAE downsamples spatially by 32; pixel dims must be divisible by 32.
         return 32
 
+    def _text_encoder_class(self) -> type:
+        """transformers class of the checkpoint's ``text_encoder/``."""
+        from transformers import Gemma3ForConditionalGeneration
+
+        return Gemma3ForConditionalGeneration
+
+    def _check_text_encoder(self, model_dir: str, text_encoder_cls: type) -> None:
+        """Refuse a checkpoint whose text encoder is not the one this processor loads.
+
+        transformers only warns when a config's ``model_type`` differs from the
+        class loading it, so an LTX-2.5 checkpoint run through the LTX-2.3
+        processor (or the reverse) would otherwise cache wrong text conditioning.
+
+        Args:
+            model_dir: Local checkpoint directory containing ``text_encoder/config.json``.
+            text_encoder_cls: transformers class this processor loads the text encoder with.
+
+        Raises:
+            ValueError: If the checkpoint's text encoder ``model_type`` does not match
+                ``text_encoder_cls``.
+        """
+        with open(os.path.join(model_dir, "text_encoder", "config.json")) as f:
+            found = json.load(f).get("model_type")
+        expected = text_encoder_cls.config_class.model_type
+        if found != expected:
+            raise ValueError(
+                f"{model_dir} has a {found!r} text encoder, but {type(self).__name__} loads "
+                f"{text_encoder_cls.__name__} ({expected!r}). Preprocess LTX-2.3 checkpoints with "
+                "--processor ltx2 and LTX-2.5 checkpoints with --processor ltx2.5."
+            )
+
     def load_models(self, model_name: str, device: str) -> Dict[str, Any]:
         """
-        Load LTX-2.3 encoding components (all frozen).
+        Load LTX-2 encoding components (all frozen).
 
         Args:
             model_name: HuggingFace model path (e.g., 'diffusers/LTX-2.3-Diffusers')
@@ -121,8 +163,11 @@ class LTX2Processor(BaseVideoProcessor):
         Returns:
             Dict containing vae, audio_vae, text_encoder, tokenizer, connectors,
             mel_transform, and dtype.
+
+        Raises:
+            ValueError: If the checkpoint's text encoder is not the one this processor loads.
         """
-        from transformers import Gemma3ForConditionalGeneration, GemmaTokenizerFast
+        from transformers import GemmaTokenizerFast
 
         from nemo_automodel._diffusers._hf_cache import resolve_diffusion_model_dir
 
@@ -132,6 +177,8 @@ class LTX2Processor(BaseVideoProcessor):
 
         logger.info("[LTX2] Loading models from %s...", model_name)
         model_name = resolve_diffusion_model_dir(model_name)
+        text_encoder_cls = self._text_encoder_class()
+        self._check_text_encoder(model_name, text_encoder_cls)
 
         logger.info("  Loading AutoencoderKLLTX2Video...")
         vae = AutoencoderKLLTX2Video.from_pretrained(model_name, subfolder="vae", torch_dtype=dtype)
@@ -141,12 +188,10 @@ class LTX2Processor(BaseVideoProcessor):
         audio_vae = AutoencoderKLLTX2Audio.from_pretrained(model_name, subfolder="audio_vae", torch_dtype=dtype)
         audio_vae.to(device).eval().requires_grad_(False)
 
-        logger.info("  Loading Gemma-3 text encoder...")
+        logger.info("  Loading %s text encoder...", text_encoder_cls.__name__)
         # bf16 cast is deliberate: the reference pipeline runs Gemma in bf16;
         # fp32 hidden states produce different conditioning.
-        text_encoder = Gemma3ForConditionalGeneration.from_pretrained(
-            model_name, subfolder="text_encoder", torch_dtype=dtype
-        )
+        text_encoder = text_encoder_cls.from_pretrained(model_name, subfolder="text_encoder", torch_dtype=dtype)
         text_encoder.to(device).eval().requires_grad_(False)
 
         logger.info("  Loading tokenizer...")
@@ -417,7 +462,7 @@ class LTX2Processor(BaseVideoProcessor):
         device: str,
     ) -> Dict[str, torch.Tensor]:
         """
-        Encode text through Gemma-3 and the frozen LTX2TextConnectors.
+        Encode text through the Gemma text encoder and the frozen LTX2TextConnectors.
 
         All Gemma hidden-state layers are stacked and flattened to
         [1, T, hidden * num_layers], then split by the connectors into the
@@ -555,3 +600,30 @@ class LTX2Processor(BaseVideoProcessor):
             "processing_mode": metadata.get("mode", "video"),
             "model_type": self.model_type,
         }
+
+
+@ProcessorRegistry.register("ltx2.5")
+class LTX25Processor(LTX2Processor):
+    """
+    Processor for LTX-2.5 T2V (video + audio) models.
+
+    LTX-2.5 uses the same diffusers classes as LTX-2.3 for the VAEs, connectors
+    and transformer, and replaces the Gemma-3 text encoder with
+    ``Gemma4UnifiedForConditionalGeneration``. Cache files record
+    ``model_version: "ltx2.5"`` and keep ``model_type: "ltx2"``, so they train
+    through the same ``ltx2`` dataset and adapter path.
+    """
+
+    @property
+    def model_version(self) -> str:
+        return "ltx2.5"
+
+    @property
+    def default_model_name(self) -> str:
+        return "Lightricks/LTX-2.5-Diffusers"
+
+    def _text_encoder_class(self) -> type:
+        """transformers class of the checkpoint's ``text_encoder/``."""
+        from transformers import Gemma4UnifiedForConditionalGeneration
+
+        return Gemma4UnifiedForConditionalGeneration
