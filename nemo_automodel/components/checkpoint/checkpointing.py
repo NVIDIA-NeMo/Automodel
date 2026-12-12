@@ -1769,6 +1769,9 @@ class Checkpointer:
 
         if peft_init_method is not None:
             _init_peft_adapters(model, peft_init_method)
+            if not skip_initialize_weights:
+                # For from_config there is no later base checkpoint load to set DoRA magnitudes.
+                _init_dora_magnitudes(model)
 
     def load_base_model(
         self,
