@@ -20,8 +20,47 @@ from torch import nn
 
 from nemo_automodel._transformers.infrastructure import apply_model_infrastructure
 from nemo_automodel.components._peft.lora import patch_linear_module
+from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.nemotron_v3.lightning_quantization import ModelOptLinear
+from nemo_automodel.components.models.nemotron_v3.model import NemotronHForCausalLM
+from nemo_automodel.components.moe.experts import GroupedExpertsDeepEP
 from nemo_automodel.components.moe.quantized_experts import packed_expert_parameters
+from tests.unit_tests.models.nemotron_v3.test_nemotron_v3_model import MockNemotronV3Config
+
+
+def test_mixed_checkpoint_resolves_deepep_experts_before_dispatcher_init(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("nemo_automodel.components.moe.layers.get_world_size_safe", lambda: 4)
+    routed = {f"backbone.layers.0.mixer.experts.{i}.{proj}" for i in range(4) for proj in ("up_proj", "down_proj")}
+    targets = sorted(
+        routed
+        | {
+            "backbone.layers.0.mixer.shared_experts.up_proj",
+            "backbone.layers.0.mixer.shared_experts.down_proj",
+            "lm_head",
+        }
+    )
+    manifest = {
+        "quant_method": "modelopt",
+        "quant_algo": "MIXED_PRECISION",
+        "quantized_layers": dict.fromkeys(targets, {"quant_algo": "W4A16_NVFP4", "group_size": 16}),
+        "kv_cache_scheme": {"dynamic": False, "num_bits": 8, "type": "float"},
+        "config_groups": {
+            "packed": {
+                "weights": {"dynamic": False, "num_bits": 4, "type": "float", "group_size": 16},
+                "targets": targets,
+            }
+        },
+    }
+    config = MockNemotronV3Config(
+        num_hidden_layers=1, layers_block_type=["moe"], n_routed_experts=4, quantization_config=manifest
+    )
+    backend = BackendConfig(attn="sdpa", linear="torch", rms_norm="torch", experts="torch_mm", dispatcher="hybridep")
+    with torch.device("meta"):
+        model = NemotronHForCausalLM(config, backend=backend)
+    experts = model.model.layers["0"].mixer.experts
+    assert isinstance(experts, GroupedExpertsDeepEP)
+    assert experts.token_dispatcher is None
+    assert model.mixed_nvfp4_experts == routed
 
 
 def test_w4a16_uses_each_blocks_own_scale() -> None:

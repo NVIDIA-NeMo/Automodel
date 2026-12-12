@@ -57,6 +57,7 @@ from nemo_automodel.components.moe.layers import (
     MoE,
 )
 from nemo_automodel.components.moe.mok_experts import GroupedExpertsMoK
+from nemo_automodel.components.moe.quantized_experts import packed_expert_parameters
 from nemo_automodel.components.moe.tp_plan_validation import _validate_moe_tp_plan
 from nemo_automodel.shared.model_utils import iter_transformer_and_mtp_blocks
 from nemo_automodel.shared.tied_weights import ensure_tied_lm_head
@@ -1066,6 +1067,21 @@ def apply_fsdp(
             len(externally_sharded_params),
         )
 
+    # Keep checkpoint-format dense operands replicated. Routed experts retain their EP ownership.
+    replicated_packed_params = packed_expert_parameters(model)
+    if replicated_packed_params:
+        for module in model.modules():
+            if isinstance(module, MoE):
+                replicated_packed_params.difference_update(module.experts.parameters())
+    trainable_packed_params = {param for param in replicated_packed_params if param.requires_grad}
+    if trainable_packed_params:
+        names = [name for name, param in model.named_parameters() if param in trainable_packed_params]
+        raise ValueError(
+            "Packed operands kept outside FSDP must be frozen because their gradients would not be synchronized "
+            f"across ranks. Trainable parameters: {', '.join(names[:5])}"
+        )
+    fsdp_excluded_params = externally_sharded_params | replicated_packed_params
+
     # fp32 parameter holders whose forward ignores its input (DeepSeek-V4 attention sinks) share one FSDP
     # unit across all blocks instead of one per block: FSDP2 can only run their post-backward in the root
     # callback after the whole backward, serially — see fully_shard_across_blocks.
@@ -1169,8 +1185,8 @@ def apply_fsdp(
         ignored_params: set[nn.Parameter] = set()
         if isinstance(moe_module, MoE) and ep_enabled:
             ignored_params.update(moe_module.experts.parameters())
-        if externally_sharded_params:
-            ignored_params.update(externally_sharded_params.intersection(block.parameters()))
+        if fsdp_excluded_params:
+            ignored_params.update(fsdp_excluded_params.intersection(block.parameters()))
         if cross_block_params:
             ignored_params.update(cross_block_params.intersection(block.parameters()))
 
@@ -1221,6 +1237,7 @@ def apply_fsdp(
         fully_shard_default(embed_norm)
 
     if lm_head is not None and not tied_input_output_embeddings:
+        head_ignored_params = ignored_params_for_root(lm_head, replicated_packed_params)
         # Use custom mixed precision policy for lm_head if lm_head_precision is specified
         if lm_head_precision == torch.float32:
             # No output_dtype: an LMHead returns logits in its own logits_dtype, FP32 when unset with FP32 weights.
@@ -1231,9 +1248,10 @@ def apply_fsdp(
                 reshard_after_forward=reshard_after_forward,
                 mp_policy=lm_head_mp_policy,
                 offload_policy=offload_policy,
+                ignored_params=head_ignored_params,
             )
         else:
-            fully_shard_default(lm_head)
+            fully_shard_default(lm_head, ignored_params=head_ignored_params)
     elif tied_input_output_embeddings and lm_head_precision is not None:
         logger.warning(
             "Skipping separate lm_head FSDP wrapping because lm_head.weight is tied to embed_tokens.weight; "
@@ -1280,12 +1298,12 @@ def apply_fsdp(
                 "wrap_outer_model=False cannot preserve that parameter in one FSDP root. "
                 "Use wrap_outer_model=True or untie the embeddings explicitly."
             )
-        inner_ignored_params = ignored_multimodal_params | externally_sharded_params
+        inner_ignored_params = ignored_multimodal_params | fsdp_excluded_params
         fully_shard_default(_model, ignored_params=ignored_params_for_root(_model, inner_ignored_params))
 
     # If model has a nested structure (outer model wrapping inner _model), wrap the outer model if requested.
     if wrap_outer_model and model is not _model:
-        outer_ignored_params = ignored_multimodal_params | externally_sharded_params
+        outer_ignored_params = ignored_multimodal_params | fsdp_excluded_params
         fully_shard_default(model, ignored_params=ignored_params_for_root(model, outer_ignored_params))
 
 
