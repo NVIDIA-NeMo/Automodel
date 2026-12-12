@@ -29,7 +29,7 @@ no MTP).  Mirrors the canonical sglang reference
 """
 
 from collections.abc import Callable
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, nullcontext
 from functools import lru_cache
 from typing import Any
 
@@ -553,16 +553,23 @@ class MiniMaxM3Attention(nn.Module):
         msa: MSAMicrobatch | None = None,
         **attn_kwargs: Any,
     ) -> torch.Tensor:
-        """Map x[batch, sequence, hidden] and freqs_cis[batch, sequence, rotary] to output[batch, sequence, hidden].
+        """Apply attention to this rank's hidden states.
 
         Args:
-            x: Hidden states; with ``msa`` they are packed to [tokens, hidden] here and unpacked before
-                returning, so padding rows come back as zero.
+            x: Hidden states [batch, local_sequence, hidden]. Under load-balanced CP, the rank's
+                head chunk precedes its tail chunk. MSA packs these states to [tokens, hidden].
             freqs_cis: Rotary table, packed alongside ``x``.
             attention_mask: [batch, sequence] or [batch, heads, sequence, sequence]; None with ``msa``,
                 whose documents travel as ``cu_seqlens`` in ``attn_kwargs`` instead.
             msa: The model-owned packed microbatch, given to every attention layer once MSA is on.
-            **attn_kwargs: Backend arguments.
+            **attn_kwargs: For packed CP, ``cp_document_ids`` is an integer tensor
+                [batch, global_sequence] in original token order, including CP padding.
+                Positive IDs identify documents and zero marks padding. ``packed_cp_mesh``
+                identifies the ranks holding the key and value chunks.
+
+        Returns:
+            Hidden states [batch, local_sequence, hidden] in the same order as x.
+            MSA fills unpacked padding rows with zeros.
         """
         # padding_mask / position_ids are only consumed by the CP-aware sparse
         # subclass; drop them here so they never reach the indexer or the attention
@@ -596,10 +603,22 @@ class MiniMaxM3Attention(nn.Module):
             cp_rank=attn_kwargs.get("cp_rank", 0),
         )
 
+        sdpa_context = nullcontext()
+        packed_cp_mesh = attn_kwargs.get("packed_cp_mesh")
+        if packed_cp_mesh is not None:
+            # Only dense SDPA reaches this branch. Sparse CP has its own gathered-key forward.
+            from nemo_automodel.components.models.minimax_m3_vl.cp_sparse_attn import (
+                gather_packed_dense_kv,
+                local_sdpa_context,
+            )
+
+            k, v, attention_mask = gather_packed_dense_kv(k, v, attn_kwargs["cp_document_ids"], packed_cp_mesh)
+            sdpa_context = local_sdpa_context(packed_cp_mesh)
         q, k, v, _attn_kwargs = preprocess_args_and_kwargs_for_attn(
             q, k, v, attention_mask, self.backend.attn, **attn_kwargs
         )
-        out = self.attn_func(q, k, v, **_attn_kwargs)
+        with sdpa_context:
+            out = self.attn_func(q, k, v, **_attn_kwargs)
         out = postprocess_output_for_attn(out, self.backend.attn)
 
         flatten_dim = 2 if qkv_format == "bshd" else 1

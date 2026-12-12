@@ -33,10 +33,13 @@ from nemo_automodel.components.models.common.utils import cast_model_to_dtype
 from nemo_automodel.components.models.ergo.config import ErgoConfig
 from nemo_automodel.components.models.ergo.context_parallel import shard_batch, shard_te_batch
 from nemo_automodel.components.models.ergo.layers import ErgoBlock, ErgoRMSNorm, ErgoTokenEmbedding
+from nemo_automodel.components.models.ergo.magi_cp import prepare_magi_inputs
 from nemo_automodel.components.models.ergo.parallelization import ErgoParallelizer
 from nemo_automodel.components.models.ergo.rope import ErgoRotaryFrequencies
 from nemo_automodel.components.models.ergo.state_dict_adapter import ErgoStateDictAdapter
+from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
+from nemo_automodel.components.moe.quantized_experts import packed_expert_parameters
 from nemo_automodel.components.utils.model_utils import squeeze_input_for_thd
 from nemo_automodel.shared.utils import dtype_from_str
 
@@ -44,7 +47,14 @@ from nemo_automodel.shared.utils import dtype_from_str
 class ErgoModel(nn.Module):
     """Embedding, globally numbered decoder blocks and final normalization."""
 
-    def __init__(self, config: ErgoConfig, backend: BackendConfig, dtype: torch.dtype) -> None:
+    def __init__(
+        self,
+        config: ErgoConfig,
+        backend: BackendConfig,
+        dtype: torch.dtype,
+        *,
+        moe_config: MoEConfig | None = None,
+    ) -> None:
         super().__init__()
         self.config = config
         self.backend = backend
@@ -53,7 +63,9 @@ class ErgoModel(nn.Module):
         rotary_frequencies = ErgoRotaryFrequencies(config)
         self.layers = nn.ModuleDict(
             {
-                str(i): ErgoBlock(config, i, backend, dtype, rotary_frequencies=rotary_frequencies)
+                str(i): ErgoBlock(
+                    config, i, backend, dtype, rotary_frequencies=rotary_frequencies, moe_config=moe_config
+                )
                 for i in range(config.num_hidden_layers)
             }
         )
@@ -79,13 +91,19 @@ class ErgoModel(nn.Module):
                 boolean allow-mask [batch, 1, sequence, sequence] without CP.
             padding_mask: Boolean padding indicators matching local token axes.
             **attn_kwargs: Backend-specific packed attention metadata. The
-                ergo_te_local_indices map selects stage-zero IDs exactly once.
+                ergo_local_indices map selects stage-zero IDs exactly once.
+                Magi adds the step's ergo_magi_plans and this microbatch's
+                index ergo_magi_microbatch [1], resolved here to ergo_magi_plan.
 
         Returns:
             FP32 states [batch, local_sequence, hidden] or [tokens, hidden].
         """
         packed = attn_kwargs.get("qkv_format") == "thd"
-        local_indices = attn_kwargs.pop("ergo_te_local_indices", None)
+        local_indices = attn_kwargs.pop("ergo_local_indices", None)
+        magi_microbatch = attn_kwargs.pop("ergo_magi_microbatch", None)
+        if magi_microbatch is not None:
+            # Resolve the plan once per stage, outside the checkpointed layers.
+            attn_kwargs["ergo_magi_plan"] = attn_kwargs.pop("ergo_magi_plans").select(magi_microbatch)
         if packed and local_indices is not None and self.embed_tokens is not None:
             input_ids = input_ids.reshape(-1).index_select(0, local_indices.reshape(-1))
         if packed:
@@ -127,6 +145,16 @@ class ErgoModel(nn.Module):
             and (self.cp_mesh is None or self.backend.attn == "sdpa")
         ):
             attention_mask = (~padding_mask.bool()).long()
+        if (
+            self.backend.attn == "fa4"
+            and not packed
+            and attention_mask is not None
+            and attention_mask.ndim == 2
+            and bool((attention_mask == 1).all())
+        ):
+            # Rows without padding take FA4's dense causal kernel. With a mask, every layer would convert the
+            # batch to variable-length segments and gather and scatter its queries, keys and values.
+            attention_mask = None
         for layer in self.layers.values():
             residual = layer(residual, position_ids, attention_mask, padding_mask, **attn_kwargs)
         return self.norm(residual) if self.norm is not None else residual
@@ -156,13 +184,13 @@ class ErgoForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         "feed_forward.gate.e_score_correction_bias",
         "model.norm",
     ]
-    _packed_cp_attn_backends = ("sdpa", "te")
+    _packed_cp_attn_backends = ("sdpa", "te", "magi")
     packed_mask_type = "document_ids"
 
     @property
     def supports_thd(self) -> bool:
-        """TE owns packed preparation at CP1 as well as CP>1, including PP."""
-        return self.backend.attn == "te"
+        """TE owns packed preparation at CP1 as well as CP>1, including PP; Magi owns it under CP."""
+        return self.backend.attn in ("te", "magi")
 
     @property
     def _owns_cp_attention(self) -> bool:
@@ -195,9 +223,10 @@ class ErgoForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         backend: BackendConfig | None = None,
         *,
         logits_dtype: torch.dtype | None = torch.float32,
+        moe_overrides: dict[str, Any] | None = None,
     ) -> ErgoForCausalLM:
         """Construct from the config resolved by AutoModel's public loader."""
-        return cls(config, backend, logits_dtype=logits_dtype)
+        return cls(config, backend, logits_dtype=logits_dtype, moe_overrides=moe_overrides)
 
     def __init__(
         self,
@@ -205,7 +234,17 @@ class ErgoForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         backend: BackendConfig | None = None,
         *,
         logits_dtype: torch.dtype | None = torch.float32,
+        moe_overrides: dict[str, Any] | None = None,
     ) -> None:
+        """Build the model.
+
+        Args:
+            config: Ergo architecture configuration.
+            backend: Kernel and dispatcher selection.
+            logits_dtype: LM head output dtype.
+            moe_overrides: MoEConfig fields to replace in every MoE block, such as
+                ``{"enable_routing_replay": True}`` to give each gate a RouterReplay hook.
+        """
         super().__init__()
         config.validate_architecture()
         reject_unsupported_tie_word_embeddings(type(self), config)
@@ -213,7 +252,9 @@ class ErgoForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         self.backend = replace(backend or BackendConfig(), gate_precision=torch.float32)
         self.compute_dtype = dtype_from_str(config.compute_dtype or config.dtype, torch.bfloat16)
         self.moe_config = config.build_moe_config(self.compute_dtype)
-        self.model = ErgoModel(config, self.backend, self.compute_dtype)
+        if moe_overrides:
+            self.moe_config = replace(self.moe_config, **moe_overrides)
+        self.model = ErgoModel(config, self.backend, self.compute_dtype, moe_config=self.moe_config)
         self.lm_head = LMHead(
             config.hidden_size, config.vocab_size, dtype=self.compute_dtype, logits_dtype=logits_dtype
         )
@@ -251,8 +292,10 @@ class ErgoForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
                     shard_batch=shard_batch, local_token_global_indices=contiguous_local_indices
                 )
             }
+        if self.backend.attn == "magi":
+            return prepare_magi_inputs(self.model, batch, num_chunks=num_chunks)
         if self.backend.attn != "te":
-            raise ValueError("Ergo context parallelism requires SDPA or TE attention")
+            raise ValueError("Ergo context parallelism requires SDPA, TE or Magi attention")
         if batch.get("qkv_format") == "thd":
             return {"cp_sharder": ContextParallelSharder(shard_batch=partial(shard_te_batch, num_chunks=num_chunks))}
         prepared = {
@@ -378,7 +421,8 @@ class ErgoForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         """Materialize and initialize every parameter and routing buffer.
 
         Storage and compute precision are the ones the constructor established from the configuration
-        (``dtype`` and ``compute_dtype``); this method changes neither.
+        (``dtype`` and ``compute_dtype``); this method changes neither. Packed MXFP4 expert codes and block
+        scales are materialized and left as they are: only the base checkpoint gives them values.
 
         Args:
             buffer_device: Device for parameters and buffers; None keeps the parameters' device.
@@ -394,7 +438,11 @@ class ErgoForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
             self.to_empty(device=device)
         # Names here are this family's checkpoint schema, not an inference of
         # another model's precision policy. All scale holders are initialized.
+        # Packed expert codes and block scales have no random initialization: the MXFP4 checkpoint fills them.
+        packed = packed_expert_parameters(self)
         for name, parameter in self.named_parameters():
+            if parameter in packed:
+                continue
             if name.endswith(".scale"):
                 parameter.fill_(0.0 if "residual.scale" in name else 1.0)
             elif parameter.ndim == 1:

@@ -28,8 +28,6 @@ import torch
 from torch import nn
 from torch.distributed.tensor import Replicate, Shard
 from torch.distributed.tensor.experimental import register_sharding
-from transformers import PretrainedConfig
-from transformers.generation import GenerationConfig
 
 from nemo_automodel.components.moe.config import NcclEpConfig
 from nemo_automodel.shared.import_utils import safe_import, safe_import_from
@@ -38,6 +36,8 @@ from nemo_automodel.shared.utils import dtype_from_str
 
 if TYPE_CHECKING:
     from transformer_engine.common.recipe import Recipe
+    from transformers import PretrainedConfig
+    from transformers.generation import GenerationConfig
 
 logger = logging.getLogger(__name__)
 
@@ -99,7 +99,7 @@ def get_is_first_microbatch() -> bool | None:
 HUB_LOADING_KWARGS = ("cache_dir", "force_download", "proxies", "local_files_only", "token", "revision", "subfolder")
 
 
-def generation_config_from_model_config(config: PretrainedConfig) -> GenerationConfig:
+def generation_config_from_model_config(config: "PretrainedConfig") -> "GenerationConfig":
     """Generation config a custom causal LM starts with, seeded the way transformers does it.
 
     ``PreTrainedModel.__init__`` derives ``generation_config`` from the model config so
@@ -109,6 +109,9 @@ def generation_config_from_model_config(config: PretrainedConfig) -> GenerationC
     beats ``config.json`` on reload), the exported model never stops generating either.
     Objects that are not ``PretrainedConfig`` instances (test doubles) get the defaults.
     """
+    from transformers import PretrainedConfig
+    from transformers.generation import GenerationConfig
+
     if not isinstance(config, PretrainedConfig):
         return GenerationConfig()
     try:
@@ -119,10 +122,10 @@ def generation_config_from_model_config(config: PretrainedConfig) -> GenerationC
 
 def load_pretrained_generation_config(
     pretrained_model_name_or_path: str | os.PathLike[str],
-    config: PretrainedConfig | None = None,
+    config: "PretrainedConfig | None" = None,
     config_overrides: Collection[str] | None = None,
     **loading_kwargs: Any,
-) -> GenerationConfig | None:
+) -> "GenerationConfig | None":
     """The generation config a checkpoint carries, or ``None`` when it carries none.
 
     Mirrors what ``PreTrainedModel.from_pretrained`` does once the weights are in:
@@ -142,6 +145,8 @@ def load_pretrained_generation_config(
         **loading_kwargs: The ``HUB_LOADING_KWARGS`` the caller was loading with, so the
             generation config is read from the same place as the weights.
     """
+    from transformers.generation import GenerationConfig
+
     subfolder = loading_kwargs.pop("subfolder", None) or ""
     if subfolder and os.path.isdir(pretrained_model_name_or_path):
         # GenerationConfig.from_pretrained joins ``subfolder`` in front of an absolute
@@ -199,6 +204,9 @@ def restore_pretrained_generation_config(
     model's config, and ``loading_kwargs`` are the ``HUB_LOADING_KWARGS`` the model was
     loaded with.
     """
+    from transformers import PretrainedConfig
+    from transformers.generation import GenerationConfig
+
     if not isinstance(getattr(model, "generation_config", None), GenerationConfig):
         return
     config = getattr(model, "config", None)
@@ -588,7 +596,7 @@ class MoKBackendConfig:
         )
 
 
-AttentionBackend = Literal["torch", "te", "sdpa", "flex", "eager", "tilelang", "cudnn", "fa4", "magi"]
+AttentionBackend = Literal["torch", "te", "sdpa", "flex", "eager", "tilelang", "cudnn", "fa4", "magi", "triton"]
 
 
 @dataclass(kw_only=True)
@@ -596,7 +604,10 @@ class BackendConfig:
     """Backend configuration for model components.
 
     Attributes:
-        attn: Attention backend ("torch", "te", "sdpa", "flex", "eager", "tilelang", "cudnn", "fa4", or "magi").
+        attn: Attention backend ("torch", "te", "sdpa", "flex", "eager", "tilelang", "cudnn", "fa4", "magi", or
+            "triton").
+            For Inkling 2, "triton" selects the Triton kernels of its learned-relative attention on
+            CUDA; CPU execution retains the PyTorch numerical oracle.
             "fa4" selects native FlashAttention-4 (CuTe) and requires an
             INSTALL_FA4=true image. HF-dispatched models use "flash_attention_4". A rank-2 binary
             padding mask is converted to varlen metadata, while dense/block masks and indexed
@@ -615,6 +626,8 @@ class BackendConfig:
             numerical oracle. For Kimi K3, "fa4" runs MLA through FlashAttention 4 (varlen,
             with and without context parallelism). "fa4" requires the optional
             flash_attn.cute package; models without an FA4 path reject it.
+            For Mistral Large 4, "fa4" runs document-causal varlen attention whenever every
+            document fits the DSA top-k budget, and falls back to masked SDPA for longer documents.
         sparse_attn: Sparse-attention backend. "generic" preserves each model's
             existing sparse mask plus ``attn`` path; "msa" selects the optional
             SM100 MSA kernels a model provides for its sparse layers only.
@@ -716,8 +729,10 @@ class BackendConfig:
             mixing chain is compiled as well. Compiled numerics are allclose to eager but
             not bitwise-identical.
         compile_norm: torch.compile the fp32 RMSNorm chain of models that opt in
-            (currently Kimi K3, DeepSeek V4.1 and GLM-5.3-Flash decoder/final norms),
-            fusing cast/pow/mean/rsqrt/mul into one kernel.
+            (currently Kimi K3, DeepSeek V4.1, GLM-5.3-Flash decoder/final norms, Inkling 2 and
+            Mistral Large 4), fusing cast/pow/mean/rsqrt/mul into one kernel.
+            Inkling 2 compiles its other FP32 chains with it as well (depth mixture, message
+            controllers, short convolutions, clipping and the expert activation).
             Same lazy once-per-process pattern as ``compile_situ``; numerics are
             allclose to eager but not bitwise-identical.
         compile_hc: torch.compile the mHC (hyper-connection) cores of models that opt in
@@ -1345,6 +1360,26 @@ def get_rope_config(config) -> tuple[float, dict, float]:
     return rope_theta, rope_parameters, partial_rotary_factor
 
 
+def mrope_position_ids_chunk_dims(kwargs: dict[str, Any]) -> dict[str, int]:
+    """Return the PP microbatch split dims of mRoPE position ids.
+
+    mRoPE models implement ``get_pipeline_kwargs_chunk_dims`` with this. Their
+    position ids arrive as ``[T/H/W, batch, seq]`` or ``[text/T/H/W, batch,
+    seq]``, so the PP schedule must split them on the batch axis, while every
+    batch-major kwarg keeps the framework default.
+
+    Args:
+        kwargs: Keyword inputs of the PP schedule step.
+
+    Returns:
+        ``{"position_ids": 1}`` for mRoPE position ids, otherwise ``{}``.
+    """
+    position_ids = kwargs.get("position_ids")
+    if isinstance(position_ids, torch.Tensor) and position_ids.ndim == 3 and position_ids.shape[0] in (3, 4):
+        return {"position_ids": 1}
+    return {}
+
+
 def cast_model_to_dtype(
     model: nn.Module,
     dtype: torch.dtype = torch.bfloat16,
@@ -1889,6 +1924,7 @@ __all__ = [
     "get_rope_config",
     "initialize_linear_module",
     "initialize_rms_norm_module",
+    "mrope_position_ids_chunk_dims",
     "prepare_frozen_parameters_for_sharding",
     "set_is_first_microbatch",
     "set_is_optim_step",

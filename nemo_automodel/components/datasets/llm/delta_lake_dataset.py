@@ -95,6 +95,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterator
 
+from torch.utils.data import get_worker_info
+
 from nemo_automodel.components.datasets.reservoir_sampler import ReservoirSampler
 
 logger = logging.getLogger(__name__)
@@ -669,6 +671,10 @@ class DeltaLakeIterator:
     def __iter__(self) -> Iterator[Dict[str, Any]]:
         """Iterate over rows in the Delta Lake table.
 
+        Rows are first split across shards (``row_idx % num_shards == shard_index``). Inside a
+        ``DataLoader`` worker, this shard's rows are split again across the loader's workers, so
+        every row of the shard is yielded by exactly one worker instead of by each of them.
+
         Yields:
             Dict containing column name to value mappings for each row.
         """
@@ -679,9 +685,17 @@ class DeltaLakeIterator:
         else:
             num_shards, shard_index = self._shard_info
 
+        worker_info = get_worker_info()
+        num_workers = 1 if worker_info is None else worker_info.num_workers
+        worker_id = 0 if worker_info is None else worker_info.id
+
+        shard_row_idx = 0
         for row_idx, row in enumerate(base_iter):
-            if row_idx % num_shards == shard_index:
+            if row_idx % num_shards != shard_index:
+                continue
+            if shard_row_idx % num_workers == worker_id:
                 yield row
+            shard_row_idx += 1
 
     def shard(self, num_shards: int, index: int) -> "DeltaLakeIterator":
         """Shard the iterator for distributed processing.

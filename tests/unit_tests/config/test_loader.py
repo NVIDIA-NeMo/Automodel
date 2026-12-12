@@ -14,6 +14,8 @@
 from __future__ import annotations
 
 import importlib
+import os
+import subprocess
 import sys
 import textwrap
 from copy import deepcopy
@@ -543,6 +545,32 @@ def test_load_module_from_file(tmp_path, monkeypatch):
     assert mod.__name__.endswith("plugin")  # dynamic name was created
     assert mod.FOO == 123
     assert mod.bar() == "bar"
+
+
+def test_load_module_from_file_names_the_module_alike_in_every_process(tmp_path):
+    """Every rank, and a later run, loads a file target under the same name, whatever its str hash salt."""
+    py_file = tmp_path / "plugin.py"
+    py_file.write_text("FOO = 123\n")
+    script = (
+        "import sys\n"
+        "from nemo_automodel.components.config.loader import load_module_from_file\n"
+        "print(load_module_from_file(sys.argv[1]).__name__)\n"
+    )
+    env = dict(os.environ, NEMO_ENABLE_USER_MODULES="1")
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[3]) + os.pathsep + env.get("PYTHONPATH", "")
+    names = set()
+    for seed in ("1", "2"):
+        result = subprocess.run(
+            [sys.executable, "-c", script, str(py_file)],
+            env=dict(env, PYTHONHASHSEED=seed),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert result.returncode == 0, result.stderr
+        names.add(result.stdout.strip())
+    assert len(names) == 1
+    assert names.pop().endswith("_plugin")
 
 
 def test_resolve_target_non_string_passthrough():

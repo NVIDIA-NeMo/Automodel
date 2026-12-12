@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
 import logging
 import math
 from collections.abc import Callable, Generator
@@ -536,6 +537,15 @@ class TritonLinearLoRA(LinearLoRA):
         return res + lora_res
 
 
+@functools.cache
+def _patched_linear_lora_class(linear_lora_cls: type[LinearLoRA], cls: type[nn.Module]) -> type[LinearLoRA]:
+    """Return the LoRA subclass shared by every linear patched with this (adapter, base) class pair.
+
+    Cached for the process lifetime and never invalidated; per-module adapter state must stay on the instance.
+    """
+    return type("PatchedLinearLoRA", (linear_lora_cls, cls), {})
+
+
 def patch_linear_module(
     orig_linear: nn.Linear | _TELinear,
     dim: int = 8,
@@ -601,7 +611,7 @@ def patch_linear_module(
     linear_lora_cls = TritonLinearLoRA if use_triton else LinearLoRA
     cls = orig_linear.__class__
     original_forward = orig_linear.forward
-    new_cls = type("PatchedLinearLoRA", (linear_lora_cls, cls), {})
+    new_cls = _patched_linear_lora_class(linear_lora_cls, cls)
     # Establish the actual adapter type before initializing its typed state.
     orig_linear.__class__ = new_cls
     if not isinstance(orig_linear, LinearLoRA):

@@ -15,6 +15,7 @@
 """Contiguous CP batch preparation and differentiable key transport for Large 4."""
 
 import contextlib
+import itertools
 from collections.abc import Callable
 from typing import TypeAlias
 
@@ -180,7 +181,9 @@ def prepare_packed_cp_inputs(
         Sharder yielding local IDs/labels/positions/padding/document IDs
         [chunks, padded_sequence / CP]. With shard_primary=False, IDs and the
         binary image-validation mask remain global. Packed boundaries remain
-        global [chunks, documents + 1] for image validation only.
+        global [chunks, documents + 1] for image validation only. Without CP
+        shards it also yields a host copy, int64 [chunks, sequence], of the valid
+        tokens' 1-based document IDs, 0 for padding.
     """
     if batch.get("qkv_format") != "thd":
         raise ValueError("Mistral packed CP requires packed THD inputs")
@@ -223,11 +226,13 @@ def prepare_packed_cp_inputs(
         documents = []
         for boundaries in cu:
             boundaries = boundaries[boundaries >= 0].to(device=ids.device, dtype=torch.long)
+            # One read of the boundaries instead of one per check.
+            bounds = boundaries.tolist()
             if (
-                boundaries.numel() < 2
-                or int(boundaries[0]) != 0
-                or int(boundaries[-1]) != ids.shape[1]
-                or bool((boundaries[1:] <= boundaries[:-1]).any())
+                len(bounds) < 2
+                or bounds[0] != 0
+                or bounds[-1] != ids.shape[1]
+                or any(end <= start for start, end in itertools.pairwise(bounds))
             ):
                 raise ValueError("Mistral packed CP padded boundaries must strictly span each complete pack")
             documents.append(torch.bucketize(torch.arange(ids.shape[1], device=ids.device), boundaries[1:], right=True))
@@ -248,6 +253,10 @@ def prepare_packed_cp_inputs(
         prepared["cu_seqlens"] = cu
         keep = ~prepared["padding_mask"]
         if cp_mesh is None or cp_mesh.size() == 1:
+            # Read once per batch, so that no microbatch waits for the GPU to lay out its attention.
+            prepared["_mistral_host_document_ids"] = torch.where(
+                keep, prepared["_mistral_packed_document_ids"] + 1, 0
+            ).cpu()
             if source_mask is not None:
                 prepared["loss_mask"] = source_mask
             if not shard_primary:
