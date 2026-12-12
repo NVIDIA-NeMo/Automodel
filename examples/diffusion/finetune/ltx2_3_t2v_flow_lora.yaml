@@ -48,7 +48,7 @@ clip_grad_norm:
 
 # FSDP2 with param_dtype=None when LoRA enabled:
 #   base weights (bf16): sharded, no grad comms
-#   LoRA weights (fp32): sharded, grad allreduced by FSDP2
+#   LoRA weights (bf16): sharded, grad allreduced by FSDP2
 fsdp:
   dp_size: 8
   dp_replicate_size: 1

@@ -1429,10 +1429,12 @@ def test_from_pretrained_transformer_subfolder_loads_that_folder(tmp_path):
     assert all(torch.all(param == 2.0) for param in pipe.transformer.parameters())
 
 
-def test_from_pretrained_transformer_subfolder_applies_variant(tmp_path):
-    # variant (like use_safetensors and low_cpu_mem_usage) must reach the subfolder transformer as it
-    # reaches every other component; the standard transformer_full/ weights hold 2.0, the fp16 variant 3.0.
-    # diffusers refuses a variant that no folder model_index.json names has, so transformer/ gets one (4.0).
+def test_from_pretrained_transformer_subfolder_applies_loading_options(tmp_path):
+    # The loading options must reach the subfolder transformer as they reach every other component.
+    # The standard transformer_full/ weights hold 2.0, the fp16 variant 3.0. diffusers refuses a variant
+    # that no folder model_index.json names has, so transformer/ gets one (4.0).
+    from diffusers import LTX2VideoTransformer3DModel
+
     from nemo_automodel._diffusers.auto_diffusion_pipeline import NeMoAutoDiffusionPipeline
 
     _write_two_transformer_checkpoint(tmp_path, "LTX2VideoTransformer3DModel", _tiny_ltx2_transformer, "LTX2Pipeline")
@@ -1444,16 +1446,29 @@ def test_from_pretrained_transformer_subfolder_applies_variant(tmp_path):
         variant.save_pretrained(tmp_path / subfolder, variant="fp16")
     unused = dict.fromkeys(("vae", "audio_vae", "text_encoder", "tokenizer", "connectors", "vocoder"))
 
-    pipe = NeMoAutoDiffusionPipeline.from_pretrained(
-        str(tmp_path),
-        torch_dtype=torch.float32,
-        move_to_device=False,
-        transformer_subfolder="transformer_full",
-        variant="fp16",
-        low_cpu_mem_usage=True,
-        **unused,
-    )
+    options = {
+        "variant": "fp16",
+        "use_safetensors": True,
+        "low_cpu_mem_usage": True,
+        "disable_mmap": True,
+        "use_flashpack": False,
+    }
 
+    with patch.object(
+        LTX2VideoTransformer3DModel, "from_pretrained", wraps=LTX2VideoTransformer3DModel.from_pretrained
+    ) as load:
+        pipe = NeMoAutoDiffusionPipeline.from_pretrained(
+            str(tmp_path),
+            torch_dtype=torch.float32,
+            move_to_device=False,
+            transformer_subfolder="transformer_full",
+            **options,
+            **unused,
+        )
+
+    load.assert_called_once()
+    assert load.call_args.kwargs["subfolder"] == "transformer_full"
+    assert {name: load.call_args.kwargs.get(name) for name in options} == options
     assert all(torch.all(param == 3.0) for param in pipe.transformer.parameters())
 
 
