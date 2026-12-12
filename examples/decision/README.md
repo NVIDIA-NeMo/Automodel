@@ -12,7 +12,7 @@
 | `nemotron_decision_soc_triage_lora.yaml` | `TrainNemotronDecisionRecipe` | Nemotron 3.5 Decision: LoRA (or backbone) post-training on fictional SOC triage, one question per read |
 | `nemotron_decision_support_routing_lora.yaml` | `TrainNemotronDecisionRecipe` | The same recipe on a synthetic support-routing dataset in one-decision JSONL (bring your own) |
 | `prepare_nemotron_decision_data.py` | — | Convert one-decision JSONL to single-question SystemOne records with group-disjoint splits |
-| `export_nemotron_decision.py` | — | Export a decision stage (merged LoRA or full weights) as a complete checkpoint |
+| `export_nemotron_decision.py` | — | Export a decision stage (merged LoRA, or a copy of a complete backbone stage) as a complete checkpoint |
 
 From the repository root, prepare fresh fictional data first (128 train, 32 validation, and 32 test records):
 
@@ -180,6 +180,7 @@ the starting checkpoint (step 0) is a saved, selectable stage; backbone fine-tun
 (score the base with `--mode eval` for the before number). Each run writes `training.jsonl`, `validation.jsonl`,
 `selected.json`, `metrics_{validation,test}.json`, and `predictions_{validation,test}.jsonl` (per-question
 probabilities). Stages record a fingerprint of the base checkpoint (its configuration, decision contract files and
-every weight byte), and `init_from` and the export refuse a stage trained from a different base. The export copies
-the base configuration, decision files, tokenizer and model code unchanged, so the result loads and scores like the
-base checkpoint.
+every weight byte), and `init_from` and the export refuse a stage trained from a different base. A backbone
+fine-tuning stage is a complete checkpoint as saved (`model/consolidated`); a LoRA stage is merged by the export. Both
+carry the base configuration, decision files, tokenizer and model code unchanged, so the result loads and scores like
+the base checkpoint.

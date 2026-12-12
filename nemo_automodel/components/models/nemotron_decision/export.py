@@ -15,7 +15,12 @@
 # Code provenance: the merge follows the reference fine-tuning merge script (W += (alpha / r) * B @ A in fp32,
 # complete standalone checkpoint). See serving_prompt.py for the provenance note.
 
-"""Export a trained Nemotron Decision stage (merged LoRA adapter or full weights) as a complete, servable checkpoint."""
+"""What makes a saved Nemotron Decision checkpoint complete and servable, and the merge of a LoRA stage.
+
+A checkpoint saved from ``NemotronForDecision`` (see ``DecisionCheckpointFiles``) carries the base checkpoint's files
+and the read layout of its stage, so a backbone fine-tuning stage is servable as saved; a LoRA stage is merged into the
+base weights first.
+"""
 
 from __future__ import annotations
 
@@ -25,7 +30,7 @@ import math
 import shutil
 from collections.abc import Container
 from pathlib import Path
-from typing import TypedDict
+from typing import TYPE_CHECKING, TypedDict
 
 import safetensors.torch as _st
 
@@ -41,6 +46,9 @@ from nemo_automodel.components.models.nemotron_decision.serving_prompt import (
     DECISION_CONFIG_FILE,
     DECISION_TEMPLATE_FILE,
 )
+
+if TYPE_CHECKING:
+    from transformers import PreTrainedTokenizerBase, ProcessorMixin
 
 # Base-checkpoint files replaced by the export (weights, their index, caches and receipts of an earlier export).
 _NOT_COPIED = ("*.safetensors", "*.safetensors.index.json", ".cache", "merge-receipt.json", "export-receipt.json")
@@ -152,8 +160,8 @@ def attention_layout(packed_read: bool) -> str:
     return ATTENTION_LAYOUT_PACKED if packed_read else ATTENTION_LAYOUT_SINGLE
 
 
-def _write_read_layout(output_dir: Path, read_layout: ReadLayout | None) -> None:
-    """Record the read layout in the exported ``config.json`` and ``decision.json``.
+def write_read_layout(output_dir: Path, read_layout: ReadLayout | None) -> None:
+    """Record the read layout in the ``config.json`` and ``decision.json`` of a checkpoint directory.
 
     ``config.json`` gets ``prompt_format``, ``packed_read``, the ``read_layout`` block and ``decision_attention_layout``.
     Keys of a ``read_layout`` the base already declares (for example a ``reference`` packer file it ships) are kept
@@ -193,17 +201,58 @@ def _write_read_layout(output_dir: Path, read_layout: ReadLayout | None) -> None
         decision_path.write_text(json.dumps(decision, indent=2) + "\n")
 
 
-# Module names to the standard checkpoint names; see ``NemotronForDecision``.
-_STANDARD_NAMES = (("encoder.", "model."), ("diffusion_head.", "lm_head."))
+class DecisionCheckpointFiles:
+    """Write the files that make saved weights a complete Nemotron Decision checkpoint.
+
+    The checkpointer's metadata hook (see ``NemotronForDecision``). The base checkpoint's files (configuration,
+    tokenizer, model code, ``decision.json`` and ``decision_template.jinja``; no weights) are copied unchanged, then
+    the stage's read layout is recorded (see :func:`write_read_layout`).
+    """
+
+    def __init__(self, base_dir: Path, read_layout: ReadLayout | None) -> None:
+        """Store the source of the files.
+
+        Args:
+            base_dir: Checkpoint the model was loaded from.
+            read_layout: The read layout of the stage being trained; ``None`` keeps the base's files unchanged.
+        """
+        self._base_dir = base_dir
+        self._read_layout = read_layout
+
+    def validate(
+        self, *, tokenizer: PreTrainedTokenizerBase | ProcessorMixin | None, original_model_path: str | None
+    ) -> None:
+        """Check that the base checkpoint is still there before any rank writes."""
+        if not (self._base_dir / "config.json").is_file():
+            raise FileNotFoundError(f"{self._base_dir / 'config.json'} is missing")
+
+    def save(
+        self,
+        *,
+        hf_metadata_dir: str,
+        tokenizer: PreTrainedTokenizerBase | ProcessorMixin | None,
+        original_model_path: str | None,
+        v4_compatible: bool,
+    ) -> None:
+        """Copy the base checkpoint's files into ``hf_metadata_dir`` and record the read layout there."""
+        shutil.copytree(
+            self._base_dir, hf_metadata_dir, ignore=shutil.ignore_patterns(*_NOT_COPIED), dirs_exist_ok=True
+        )
+        write_read_layout(Path(hf_metadata_dir), self._read_layout)
+
+
+# The standard weight names and those of earlier checkpoints and stages; see ``NemotronForDecision``.
+_WEIGHT_NAMES = (("model.", "encoder."), ("lm_head.", "diffusion_head."))
 
 
 def _base_name(name: str, base_names: Container[str]) -> str:
-    """Name a trained tensor the way the base checkpoint does: standard names or the module's own."""
+    """Name an adapted tensor the way the base checkpoint does: the standard names or the earlier ones."""
     if name in base_names:
         return name
-    for module_prefix, standard_prefix in _STANDARD_NAMES:
-        if name.startswith(module_prefix):
-            return standard_prefix + name.removeprefix(module_prefix)
+    for standard_prefix, earlier_prefix in _WEIGHT_NAMES:
+        for prefix, base_prefix in ((standard_prefix, earlier_prefix), (earlier_prefix, standard_prefix)):
+            if name.startswith(prefix):
+                return base_prefix + name.removeprefix(prefix)
     return name
 
 
@@ -273,55 +322,5 @@ def merge_lora_checkpoint(
         "scale": scale,
     }
     (output_dir / "merge-receipt.json").write_text(json.dumps(receipt))
-    _write_read_layout(output_dir, read_layout)
-    return receipt
-
-
-def export_full_checkpoint(
-    base_dir: str | Path, weights_dir: str | Path, output_dir: str | Path, *, read_layout: ReadLayout | None = None
-) -> dict:
-    """Write a complete checkpoint from consolidated backbone fine-tuning weights, cast to the base dtypes.
-
-    Args:
-        base_dir: Checkpoint the run started from (configuration, tokenizer and model code are copied from it).
-        weights_dir: Directory of consolidated ``*.safetensors`` weights of the trained model.
-        output_dir: New directory (must not exist).
-        read_layout: Optional :func:`read_layout_block` written into the exported ``config.json``; ``None`` copies
-            the base configuration unchanged.
-
-    Returns:
-        Receipt ``{"base", "weights", "tensors"}`` (also written as ``export-receipt.json``).
-
-    Raises:
-        ValueError: If the trained tensor names or shapes differ from the base.
-        FileExistsError: If ``output_dir`` exists.
-    """
-    base_dir, weights_dir, output_dir = Path(base_dir), Path(weights_dir), Path(output_dir)
-    base: dict = {}
-    for shard in sorted(base_dir.glob("*.safetensors")):
-        base.update(_st.load_file(str(shard)))
-    trained: dict = {}
-    for shard in sorted(weights_dir.glob("*.safetensors")):
-        trained.update({_base_name(k, base): v for k, v in _st.load_file(str(shard)).items()})
-    if set(trained) != set(base):
-        missing, extra = sorted(set(base) - set(trained))[:5], sorted(set(trained) - set(base))[:5]
-        raise ValueError(f"trained weights do not match the base tensors (missing {missing}, unexpected {extra})")
-    for name, tensor in trained.items():
-        if tensor.shape != base[name].shape:
-            raise ValueError(f"{name}: trained shape {tuple(tensor.shape)} != base {tuple(base[name].shape)}")
-    if output_dir.exists():
-        raise FileExistsError(output_dir)
-    shutil.copytree(
-        base_dir,
-        output_dir,
-        ignore=shutil.ignore_patterns(*_NOT_COPIED),
-    )
-    _st.save_file(
-        {k: v.to(base[k].dtype).contiguous() for k, v in trained.items()},
-        str(output_dir / "model.safetensors"),
-        metadata={"format": "pt"},
-    )
-    receipt = {"base": str(base_dir), "weights": str(weights_dir), "tensors": len(trained)}
-    (output_dir / "export-receipt.json").write_text(json.dumps(receipt))
-    _write_read_layout(output_dir, read_layout)
+    write_read_layout(output_dir, read_layout)
     return receipt

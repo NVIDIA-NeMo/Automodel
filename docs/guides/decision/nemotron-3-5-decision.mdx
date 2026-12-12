@@ -107,8 +107,8 @@ The recipe accepts Nemotron 3.5 Decision checkpoints as they ship: `config.json`
 `"architectures": ["NemotronForDecision"]` (`model_type: ministral3`), and the directory holds the checkpoint's
 decision contract, `decision.json` and `decision_template.jinja`. NeMo AutoModel loads the model natively, so its
 remote code is not needed. Weights can use the standard names (`model.*`, `lm_head.*`) or the earlier `encoder.*` and
-`diffusion_head.*`. Exports keep the base checkpoint's names. Vision and quantized (for example, NVFP4) variants stop
-at setup with an explicit error.
+`diffusion_head.*`. A merged LoRA export keeps the base checkpoint's names; a backbone fine-tuning stage is saved under
+the standard names. Vision and quantized (for example, NVFP4) variants stop at setup with an explicit error.
 Post-train the bf16 checkpoint and quantize afterwards.
 
 ---
@@ -426,8 +426,8 @@ runs/soc/lora/
   predictions_test.jsonl
 ```
 
-A backbone fine-tuning stage holds `model/consolidated/` (a Hugging Face export of the trained weights) instead of the
-adapter.
+A backbone fine-tuning stage holds `model/consolidated/` instead of the adapter: a complete checkpoint with the trained
+weights in the base dtypes and the base's configuration, tokenizer, model code, and decision contract.
 
 ---
 
@@ -458,10 +458,11 @@ Expected output:
 }
 ```
 
-The same command exports a backbone fine-tuning stage (`--stage runs/soc/backbone/LOWEST_VAL`), cast to the base dtypes. The
-export first checks the stage's base fingerprint and refuses a base the stage was not trained on. It copies the base
-configuration, tokenizer, and model code unchanged, so the output loads anywhere the base loads. Each export takes
-~45 s.
+A backbone fine-tuning stage needs no merge: its `model/consolidated/` directory is already a complete checkpoint in
+the base dtypes, and the same command (`--stage runs/soc/backbone/LOWEST_VAL`) copies it to `--output`. The export
+first checks the stage's base fingerprint and refuses a base the stage was not trained on. Both kinds of checkpoint
+carry the base configuration, tokenizer, and model code unchanged, so they load anywhere the base loads. Each export
+takes ~45 s.
 
 ### Score Decisions with the Checkpoint's Own Code
 
@@ -615,7 +616,7 @@ split.
 | Test accuracy | 100% (base 71.3%) | 100% (base 71.3%) |
 | Test cross-entropy | 0.001 | 0.024 |
 | Stage size | ~170 MB (adapter only) | ~48 GB (sharded and consolidated) |
-| Export | merged into a ~17 GB bf16 checkpoint | cast to the base dtypes, ~17 GB |
+| Export | merged into a ~17 GB bf16 checkpoint | a copy of the stage's `model/consolidated/`, ~17 GB |
 
 ---
 
@@ -714,8 +715,9 @@ loads for packed evaluation.
 
 ### Export
 
-The export records how the stage reads in `config.json` (`prompt_format`, `packed_read` and a `read_layout` block) and
-sets the serving default read, `decision_attention_layout`, in both `config.json` and `decision.json`:
+A merged LoRA export and a saved backbone fine-tuning stage (`model/consolidated/`) record how the stage reads in
+`config.json` (`prompt_format`, `packed_read` and a `read_layout` block) and set the serving default read,
+`decision_attention_layout`, in both `config.json` and `decision.json`:
 
 ```json
 {

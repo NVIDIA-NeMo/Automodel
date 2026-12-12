@@ -1144,7 +1144,7 @@ class Checkpointer:
             model_path: Path to the model checkpoint directory or HF snapshot.
             is_init_step: If True, treat load as initialization from a base checkpoint.
             use_checkpoint_id: Pass `checkpoint_id` to DCP if True; disable when using direct HF paths.
-            key_mapping: Optional regex mapping or callable renaming HF checkpoint keys.
+            key_mapping: Optional regex mapping or callable renaming checkpoint keys, adapter keys included.
                 Tensor-merging conversions require a regex mapping.
             allow_checkpoint_key_subset: If True, keep the model's current initialization for
                 parameters that are absent from the checkpoint instead of requiring an exact key match.
@@ -1526,6 +1526,12 @@ class Checkpointer:
                 )
 
         state_dict = self._do_load(state_dict, model_path, storage_reader, is_init_step=is_init_step)
+        if self.config.is_peft and not is_init_step and key_mapping:
+            # The adapter file is read whole, outside the storage reader. Its keys are the module names under
+            # the PEFT prefix, so they take the same renames as the base weights.
+            prefix = "base_model.model."
+            unprefixed = {key.removeprefix(prefix): tensor for key, tensor in state_dict.items()}
+            state_dict = {prefix + key: tensor for key, tensor in _apply_key_mapping(unprefixed, key_mapping).items()}
         storage_read_complete = time.monotonic()
 
         if compat_tied_lm_head_source_key is not None and isinstance(lm_head_param_name, str):

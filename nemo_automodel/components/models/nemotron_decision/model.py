@@ -16,17 +16,18 @@
 
 Nemotron 3.5 Decision checkpoints ship ``architectures: ["NemotronForDecision"]`` with remote code that needs a newer
 Transformers than this repository pins. This class loads the same checkpoint natively: the encoder is
-``Ministral3BidirectionalModel`` (non-causal attention over the whole sequence) under ``encoder`` and the head under
-``diffusion_head`` (named after the checkpoint it was initialized from).
+``Ministral3BidirectionalModel`` (non-causal attention over the whole sequence) under ``model`` and the head under
+``lm_head``, the standard Transformers names current checkpoints store their weights under.
 
-Current checkpoints store these weights under the standard Transformers names, ``model.*`` and ``lm_head.*``; earlier
-ones store them as ``encoder.*`` and ``diffusion_head.*``. Both load, and exports keep the base checkpoint's names.
+Earlier checkpoints, and stages saved before this class took the standard names, store the weights as ``encoder.*``
+and ``diffusion_head.*``. Both load (see ``EARLIER_WEIGHT_NAMES``); saved checkpoints use the standard names.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import nn
@@ -37,20 +38,27 @@ from transformers.models.ministral3.configuration_ministral3 import Ministral3Co
 from nemo_automodel.components.models.common.lm_head import LMHead
 from nemo_automodel.components.models.common.tie_word_embeddings import TieSupport
 from nemo_automodel.components.models.ministral_bidirectional.model import Ministral3BidirectionalModel
+from nemo_automodel.components.models.nemotron_decision.export import DecisionCheckpointFiles, ReadLayout
+
+if TYPE_CHECKING:
+    from transformers import PreTrainedTokenizerBase, ProcessorMixin
 
 ARCHITECTURE = "NemotronForDecision"
+# Weight names of earlier checkpoints and stages, mapped to this module's (the standard Transformers names).
+EARLIER_WEIGHT_NAMES = {r"^encoder\.": "model.", r"^diffusion_head\.": "lm_head."}
 
 
 class NemotronForDecision(PreTrainedModel):
     """Bidirectional Ministral 3 encoder plus a vocabulary head read at the decision mask token."""
 
     config_class = Ministral3Config
-    base_model_prefix = "encoder"
+    base_model_prefix = "model"
     _no_split_modules = ["Ministral3DecoderLayer"]
     _supports_sdpa = True
     tie_word_embeddings_support: TieSupport = TieSupport.UNTIED_ONLY
-    # Standard checkpoint names to this module's; earlier checkpoints already use the module names.
-    _checkpoint_conversion_mapping = {r"^model\.": "encoder.", r"^lm_head\.": "diffusion_head."}
+    _checkpoint_conversion_mapping = EARLIER_WEIGHT_NAMES
+    # The read layout of the stage being trained, set by the recipe; every saved checkpoint records it.
+    read_layout: ReadLayout | None = None
 
     @dataclass(frozen=True)
     class ModelCapabilities:
@@ -71,8 +79,8 @@ class NemotronForDecision(PreTrainedModel):
         """
         config.is_causal = False
         super().__init__(config)
-        self.encoder = Ministral3BidirectionalModel(config)
-        self.diffusion_head = LMHead(config.hidden_size, config.vocab_size, logits_dtype=logits_dtype)
+        self.model = Ministral3BidirectionalModel(config)
+        self.lm_head = LMHead(config.hidden_size, config.vocab_size, logits_dtype=logits_dtype)
         self.post_init()
 
     @classmethod
@@ -90,21 +98,33 @@ class NemotronForDecision(PreTrainedModel):
             and not getattr(config, "quantization_config", None)
         )
 
+    def _get_consolidated_hf_metadata_exporter(
+        self, *, tokenizer: PreTrainedTokenizerBase | ProcessorMixin | None, original_model_path: str | None
+    ) -> DecisionCheckpointFiles | None:
+        """The checkpointer's metadata hook: a saved checkpoint carries the base's files and this stage's read.
+
+        Returns ``None`` (the checkpointer's generated configuration) for a model that was not loaded from a
+        checkpoint.
+        """
+        if original_model_path is None:
+            return None
+        return DecisionCheckpointFiles(Path(original_model_path), self.read_layout)
+
     def get_input_embeddings(self) -> nn.Embedding:
         """Token embeddings of the encoder."""
-        return self.encoder.embed_tokens
+        return self.model.embed_tokens
 
     def set_input_embeddings(self, value: nn.Embedding) -> None:
         """Replace the encoder's token embeddings."""
-        self.encoder.embed_tokens = value
+        self.model.embed_tokens = value
 
     def get_output_embeddings(self) -> LMHead:
         """The decision readout head."""
-        return self.diffusion_head
+        return self.lm_head
 
     def set_output_embeddings(self, value: nn.Linear) -> None:
         """Replace the decision readout head."""
-        self.diffusion_head = value
+        self.lm_head = value
 
     def forward(
         self,
@@ -138,11 +158,11 @@ class NemotronForDecision(PreTrainedModel):
             and attention_mask.dtype == torch.bool
             and self.config._attn_implementation == "eager"
         ):
-            dtype = self.encoder.embed_tokens.weight.dtype if inputs_embeds is None else inputs_embeds.dtype
+            dtype = self.model.embed_tokens.weight.dtype if inputs_embeds is None else inputs_embeds.dtype
             attention_mask = torch.zeros(attention_mask.shape, dtype=dtype, device=attention_mask.device).masked_fill(
                 ~attention_mask, torch.finfo(dtype).min
             )
-        hidden = self.encoder(
+        hidden = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids,
@@ -152,4 +172,4 @@ class NemotronForDecision(PreTrainedModel):
         ).last_hidden_state
         if output_last_hidden_states_only:
             return BaseModelOutput(last_hidden_state=hidden)
-        return MaskedLMOutput(logits=self.diffusion_head(hidden))
+        return MaskedLMOutput(logits=self.lm_head(hidden))

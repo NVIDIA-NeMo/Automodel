@@ -31,8 +31,9 @@ below 1, in which case the remaining share is shuffled and re-coded by position.
 
 Validation selects the published stage (``LOWEST_VAL``): most correct validation decisions, then lowest NLL; for LoRA
 the starting checkpoint (step 0) is a saved, selectable stage; backbone fine-tuning selects among trained stages. Report
-the test split separately; the validation split is not an untouched test. Export a selected stage as a complete
-servable checkpoint with ``examples/decision/export_nemotron_decision.py``.
+the test split separately; the validation split is not an untouched test. A backbone fine-tuning stage is a complete
+servable checkpoint as saved (``<stage>/model/consolidated``); merge a LoRA stage into one with
+``examples/decision/export_nemotron_decision.py``.
 
 Packed (state-blind) reads, ``data.packed_read: true`` (needs ``data.prompt_format: json-sep``): all supervised
 questions of a record are read in one sequence, ``[state][question 1, mask][question 2, mask] ...``: the state attends
@@ -87,6 +88,7 @@ from nemo_automodel.components.loss.decision import DecisionLossConfig
 from nemo_automodel.components.loss.decision_batch import DecisionTargets, QuestionLogits, assemble_decision_batch
 from nemo_automodel.components.models.common.decision_reader import DecisionRead, DecisionReader
 from nemo_automodel.components.models.nemotron_decision.export import ReadLayout, checkpoint_fingerprint
+from nemo_automodel.components.models.nemotron_decision.model import EARLIER_WEIGHT_NAMES
 from nemo_automodel.components.models.nemotron_decision.packed import packed_length, split_into_reads
 from nemo_automodel.components.models.nemotron_decision.reader import (
     NemotronDecisionReader,
@@ -241,11 +243,12 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
         )
         if self.packed_read and unwrap_ddp_model(self.model).config._attn_implementation not in ("sdpa", "eager"):
             raise ValueError("data.packed_read needs model.attn_implementation sdpa or eager (a dense attention mask)")
-        # The read layout a json-sep stage records for its export; the prompt format is part of the stage identity,
-        # the read (packed or single) is not, so a state-blind stage also loads for single-read evaluation.
+        # The read layout a json-sep stage records in its saved checkpoints; the prompt format is part of the stage
+        # identity, the read (packed or single) is not, so a state-blind stage also loads for single-read evaluation.
         nemotron_reader = self._nemotron_reader()
         if nemotron_reader is not None:
             self.read_layout = nemotron_reader.read_layout(packed_read=self.packed_read)
+            unwrap_ddp_model(self.model).read_layout = self.read_layout
         self.slice_keys = list(self.cfg.get("data.slice_keys", []) or [])
         self.records: dict[str, list[dict[str, Any]]] = {}
         self.decisions: dict[str, list[_Decision]] | dict[str, list[_PackedRow]] = {}
@@ -536,7 +539,9 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
         mismatched = sorted(k for k in self.identity if saved.get(k) != self.identity[k])
         if mismatched:
             raise ValueError(f"stage {path} was trained with a different {mismatched}; refusing to load it")
-        self.checkpointer.load_model(self.model, str(path / "model"))
+        # Stages saved before the encoder and head took the standard names store the weights under the earlier ones.
+        key_mapping = EARLIER_WEIGHT_NAMES if self._nemotron_reader() is not None else None
+        self.checkpointer.load_model(self.model, str(path / "model"), key_mapping=key_mapping)
         if self.dist_env.is_main:
             logger.info("Initialized weights from stage %s; optimizer and schedule are fresh", path)
 

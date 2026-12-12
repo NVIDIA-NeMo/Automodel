@@ -17,9 +17,10 @@
   uv run python examples/decision/export_nemotron_decision.py --base /path/to/nemotron-3.5-decision-8b \
       --stage runs/support/lora/LOWEST_VAL --output exports/support_lora
 
-LoRA stages are merged into the base weights (W += alpha / r * B @ A, in fp32); backbone fine-tuning stages are written
-from their consolidated weights in the base dtypes. The stage must have been trained on this exact base. The base
-configuration is copied unchanged, except for a stage trained with ``data.prompt_format: json-sep`` or
+LoRA stages are merged into the base weights (W += alpha / r * B @ A, in fp32). A backbone fine-tuning stage is already
+a complete checkpoint (``<stage>/model/consolidated``, in the base dtypes) and is copied. The stage must have been
+trained on this exact base. The base configuration is kept unchanged, except for a stage trained with
+``data.prompt_format: json-sep`` or
 ``data.packed_read: true``: its ``config.json`` then records ``prompt_format``, ``packed_read`` (the default read;
 ``--packed-read on|off`` overrides it, since a state-blind stage also reads one question per sequence) and the
 ``read_layout`` block (state-end and mask tokens, attention, positions and read-slot rules), and ``config.json`` and
@@ -29,15 +30,17 @@ packed).
 
 import argparse
 import json
+import shutil
 from pathlib import Path
 
 from nemo_automodel.components.checkpoint.utils import read_checkpoint_pointer
 from nemo_automodel.components.models.nemotron_decision.export import (
     ReadLayout,
     checkpoint_fingerprint,
-    export_full_checkpoint,
     merge_lora_checkpoint,
+    write_read_layout,
 )
+from nemo_automodel.components.models.nemotron_decision.serving_prompt import DECISION_CONFIG_FILE
 
 
 def main() -> None:
@@ -71,9 +74,13 @@ def main() -> None:
     if manifest["method"] == "lora":
         receipt = merge_lora_checkpoint(args.base, stage / "model", args.output, read_layout=read_layout)
     else:
-        receipt = export_full_checkpoint(
-            args.base, stage / "model" / "consolidated", args.output, read_layout=read_layout
-        )
+        consolidated = stage / "model" / "consolidated"
+        if not (consolidated / DECISION_CONFIG_FILE).exists():
+            raise SystemExit(f"{consolidated} is not a complete checkpoint (a stage saved by an earlier version?)")
+        shutil.copytree(consolidated, args.output)
+        if args.packed_read != "stage":
+            write_read_layout(Path(args.output), read_layout)
+        receipt = {"base": args.base, "weights": str(consolidated)}
     print(json.dumps({"stage": str(stage), **receipt}, indent=2))
 
 

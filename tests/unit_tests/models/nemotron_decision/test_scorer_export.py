@@ -26,8 +26,8 @@ from safetensors.torch import load_file, save_file
 from torch import nn
 
 from nemo_automodel.components.models.nemotron_decision.export import (
+    DecisionCheckpointFiles,
     checkpoint_fingerprint,
-    export_full_checkpoint,
     merge_lora_checkpoint,
 )
 from nemo_automodel.components.models.nemotron_decision.scorer import (
@@ -47,10 +47,10 @@ class TinyDiffusion(nn.Module):
         super().__init__()
         self.embed = nn.Embedding(VOCAB, HIDDEN)
         self.q_proj = nn.Linear(HIDDEN, HIDDEN, bias=False)
-        self.diffusion_head = nn.Linear(HIDDEN, VOCAB, bias=False)
+        self.lm_head = nn.Linear(HIDDEN, VOCAB, bias=False)
 
     def get_output_embeddings(self) -> nn.Module:
-        return self.diffusion_head
+        return self.lm_head
 
     def forward(self, input_ids: torch.Tensor, output_last_hidden_states_only: bool = False, use_cache: bool = True):
         """Encode token ids.
@@ -100,22 +100,22 @@ def test_unsupported_variants_fail_clearly(overrides, error):
 def test_restricted_rows_equal_the_full_head_at_the_mask_and_train_only_the_backbone():
     torch.manual_seed(0)
     model = TinyDiffusion()
-    model.diffusion_head.weight.requires_grad_(False)
+    model.lm_head.weight.requires_grad_(False)
     codes = [7, 9, 11]
     rows = gather_head_rows(model, codes)
     lookup = {token: rows[i] for i, token in enumerate(codes)}
     prompt = [5, 6, 8, 10]
     logits = option_logits(model, prompt, codes, mask_token_id=3, rows=lookup, device=torch.device("cpu"))
-    full = model.diffusion_head(model(torch.tensor([[*prompt, 3]])).last_hidden_state[0, -1])[codes]
+    full = model.lm_head(model(torch.tensor([[*prompt, 3]])).last_hidden_state[0, -1])[codes]
     torch.testing.assert_close(logits, full)
     assert logits.dtype == torch.float32
     logits.logsumexp(-1).backward()
-    assert model.q_proj.weight.grad is not None and model.diffusion_head.weight.grad is None
+    assert model.q_proj.weight.grad is not None and model.lm_head.weight.grad is None
 
 
 def test_head_with_bias_is_rejected():
     model = TinyDiffusion()
-    model.diffusion_head = nn.Linear(HIDDEN, VOCAB, bias=True)
+    model.lm_head = nn.Linear(HIDDEN, VOCAB, bias=True)
     with pytest.raises(ValueError, match="bias"):
         gather_head_rows(model, [1])
 
@@ -124,8 +124,8 @@ def _write_base(root, seed=0):
     torch.manual_seed(seed)
     root.mkdir(parents=True)
     weights = {
-        "encoder.layers.0.self_attn.q_proj.weight": torch.randn(HIDDEN, HIDDEN).to(torch.bfloat16),
-        "diffusion_head.weight": torch.randn(VOCAB, HIDDEN).to(torch.bfloat16),
+        "model.layers.0.self_attn.q_proj.weight": torch.randn(HIDDEN, HIDDEN).to(torch.bfloat16),
+        "lm_head.weight": torch.randn(VOCAB, HIDDEN).to(torch.bfloat16),
     }
     save_file(weights, str(root / "model.safetensors"))
     config = {"architectures": ["NemotronForDecision"], "model_type": "ministral3", "mask_token_id": 3}
@@ -135,36 +135,26 @@ def _write_base(root, seed=0):
     return weights
 
 
-def _standard_names(weights: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-    """Rename checkpoint tensors without changing their shapes, values, or storage.
-
-    Args:
-        weights: Named tensors of arbitrary shapes in the native checkpoint layout.
-
-    Returns:
-        The same tensors, with standard checkpoint names and unchanged shapes.
-    """
-    renamed = {}
-    for name, tensor in weights.items():
-        for module_prefix, standard_prefix in (("encoder.", "model."), ("diffusion_head.", "lm_head.")):
-            if name.startswith(module_prefix):
-                name = standard_prefix + name.removeprefix(module_prefix)
-        renamed[name] = tensor
-    return renamed
+def _earlier_name(name: str) -> str:
+    """The name earlier checkpoints and stages store a tensor under."""
+    for standard_prefix, earlier_prefix in (("model.", "encoder."), ("lm_head.", "diffusion_head.")):
+        if name.startswith(standard_prefix):
+            return earlier_prefix + name.removeprefix(standard_prefix)
+    return name
 
 
-def _write_standard_base(root: Path) -> dict[str, torch.Tensor]:
-    """A base checkpoint stored under the standard names, like current Nemotron 3.5 Decision releases."""
-    weights = _standard_names(_write_base(root))
+def _write_earlier_base(root: Path) -> dict[str, torch.Tensor]:
+    """A base checkpoint stored under the earlier names (``encoder.*``, ``diffusion_head.*``)."""
+    weights = {_earlier_name(name): tensor for name, tensor in _write_base(root).items()}
     save_file(weights, str(root / "model.safetensors"))
     return weights
 
 
-def _write_adapter(root, rank=2, alpha=4, **extra):
+def _write_adapter(root, rank=2, alpha=4, backbone="model", **extra):
     torch.manual_seed(1)
     root.mkdir(parents=True)
     a, b = torch.randn(rank, HIDDEN), torch.randn(HIDDEN, rank)
-    prefix = "base_model.model.encoder.layers.0.self_attn.q_proj"
+    prefix = f"base_model.model.{backbone}.layers.0.self_attn.q_proj"
     save_file({f"{prefix}.lora_A.weight": a, f"{prefix}.lora_B.weight": b}, str(root / "adapter_model.safetensors"))
     (root / "adapter_config.json").write_text(json.dumps({"r": rank, "lora_alpha": alpha, **extra}))
     return a, b
@@ -175,10 +165,10 @@ def test_lora_merge_reproduces_the_adapted_linear_and_keeps_the_base_config(tmp_
     a, b = _write_adapter(tmp_path / "adapter")
     receipt = merge_lora_checkpoint(tmp_path / "base", tmp_path / "adapter", tmp_path / "out")
     merged = load_file(str(tmp_path / "out/model.safetensors"))
-    name = "encoder.layers.0.self_attn.q_proj.weight"
+    name = "model.layers.0.self_attn.q_proj.weight"
     expected = (base[name].float() + 2.0 * (b @ a)).to(torch.bfloat16)
     torch.testing.assert_close(merged[name], expected, atol=0, rtol=0)
-    torch.testing.assert_close(merged["diffusion_head.weight"], base["diffusion_head.weight"], atol=0, rtol=0)
+    torch.testing.assert_close(merged["lm_head.weight"], base["lm_head.weight"], atol=0, rtol=0)
     assert receipt["lora_modules"] == 1 and receipt["scale"] == 2.0
     assert json.loads((tmp_path / "out/config.json").read_text()) == json.loads(
         (tmp_path / "base/config.json").read_text()
@@ -190,13 +180,16 @@ def test_lora_merge_reproduces_the_adapted_linear_and_keeps_the_base_config(tmp_
     torch.testing.assert_close(x @ merged[name].float().T, adapted, atol=0.15, rtol=0.02)  # bf16 storage
 
 
-def test_lora_merge_into_a_standard_named_base_keeps_its_names(tmp_path: Path) -> None:
-    base = _write_standard_base(tmp_path / "base")
-    a, b = _write_adapter(tmp_path / "adapter")
+@pytest.mark.parametrize("earlier_base", [False, True], ids=["standard-base", "earlier-base"])
+@pytest.mark.parametrize("backbone", ["model", "encoder"], ids=["standard-adapter", "earlier-adapter"])
+def test_lora_merge_keeps_the_base_names_for_either_spelling(tmp_path: Path, earlier_base: bool, backbone: str) -> None:
+    """The base and the adapter may each use the standard names or the earlier ones (stages saved before the rename)."""
+    base = (_write_earlier_base if earlier_base else _write_base)(tmp_path / "base")
+    a, b = _write_adapter(tmp_path / "adapter", backbone=backbone)
     merge_lora_checkpoint(tmp_path / "base", tmp_path / "adapter", tmp_path / "out")
     merged = load_file(str(tmp_path / "out/model.safetensors"))
     assert set(merged) == set(base)
-    name = "model.layers.0.self_attn.q_proj.weight"
+    name = ("encoder" if earlier_base else "model") + ".layers.0.self_attn.q_proj.weight"
     torch.testing.assert_close(merged[name], (base[name].float() + 2.0 * (b @ a)).to(torch.bfloat16), atol=0, rtol=0)
 
 
@@ -216,7 +209,7 @@ def test_adapter_for_a_different_base_is_rejected(tmp_path):
     root = tmp_path / "base"
     root.mkdir()
     save_file(
-        {"encoder.layers.0.self_attn.q_proj.weight": torch.zeros(HIDDEN + 1, HIDDEN)}, str(root / "model.safetensors")
+        {"model.layers.0.self_attn.q_proj.weight": torch.zeros(HIDDEN + 1, HIDDEN)}, str(root / "model.safetensors")
     )
     (root / "config.json").write_text("{}")
     _write_adapter(tmp_path / "adapter")
@@ -224,7 +217,7 @@ def test_adapter_for_a_different_base_is_rejected(tmp_path):
         merge_lora_checkpoint(root, tmp_path / "adapter", tmp_path / "out")
     other = tmp_path / "other"
     other.mkdir()
-    save_file({"diffusion_head.weight": torch.zeros(VOCAB, HIDDEN)}, str(other / "model.safetensors"))
+    save_file({"lm_head.weight": torch.zeros(VOCAB, HIDDEN)}, str(other / "model.safetensors"))
     with pytest.raises(ValueError, match="different base"):
         merge_lora_checkpoint(other, tmp_path / "adapter", tmp_path / "out2")
 
@@ -248,9 +241,9 @@ def test_fingerprint_separates_same_shape_bases(tmp_path):
 
 def test_fingerprint_detects_interior_weight_changes(tmp_path):
     """A same-architecture base that differs only in the middle of a large shard (a fine-tuned projection)."""
-    base = {"encoder.layers.0.mlp.up_proj.weight": torch.zeros(1024, 1024)}  # 4 MiB shard
-    tuned = {"encoder.layers.0.mlp.up_proj.weight": torch.zeros(1024, 1024)}
-    tuned["encoder.layers.0.mlp.up_proj.weight"][512, 512] = 1.0  # ~2 MiB from both ends of the file
+    base = {"model.layers.0.mlp.up_proj.weight": torch.zeros(1024, 1024)}  # 4 MiB shard
+    tuned = {"model.layers.0.mlp.up_proj.weight": torch.zeros(1024, 1024)}
+    tuned["model.layers.0.mlp.up_proj.weight"][512, 512] = 1.0  # ~2 MiB from both ends of the file
     for name, weights in (("base", base), ("tuned", tuned)):
         (tmp_path / name).mkdir()
         save_file(weights, str(tmp_path / name / "model.safetensors"))
@@ -266,45 +259,14 @@ def test_fingerprint_covers_the_decision_contract(tmp_path):
     assert checkpoint_fingerprint(tmp_path / "a") != before
 
 
-def test_full_export_casts_to_base_dtypes_and_rejects_mismatched_tensors(tmp_path):
-    base = _write_base(tmp_path / "base")
-    trained_dir = tmp_path / "consolidated"
-    trained_dir.mkdir()
-    trained = {k: v.float() + 0.5 for k, v in base.items()}
-    save_file(trained, str(trained_dir / "model.safetensors"))
-    export_full_checkpoint(tmp_path / "base", trained_dir, tmp_path / "out")
-    out = load_file(str(tmp_path / "out/model.safetensors"))
-    for name, tensor in trained.items():
-        assert out[name].dtype == torch.bfloat16
-        torch.testing.assert_close(out[name], tensor.to(torch.bfloat16), atol=0, rtol=0)
-    assert (tmp_path / "out/decision.json").read_text() == (tmp_path / "base/decision.json").read_text()
-    save_file({"diffusion_head.weight": torch.zeros(VOCAB, HIDDEN)}, str(trained_dir / "model.safetensors"))
-    with pytest.raises(ValueError, match="do not match"):
-        export_full_checkpoint(tmp_path / "base", trained_dir, tmp_path / "out2")
-
-
-def test_full_export_into_a_standard_named_base_keeps_its_names(tmp_path: Path) -> None:
-    base = _write_standard_base(tmp_path / "base")
-    trained_dir = tmp_path / "consolidated"
-    trained_dir.mkdir()
-    # Trained weights under the module names map onto the base's standard names.
-    trained = {name: tensor.float() + 0.5 for name, tensor in _write_base(tmp_path / "module_names").items()}
-    save_file(trained, str(trained_dir / "model.safetensors"))
-    export_full_checkpoint(tmp_path / "base", trained_dir, tmp_path / "out")
-    out = load_file(str(tmp_path / "out/model.safetensors"))
-    assert set(out) == set(base)
-    for name, tensor in _standard_names(trained).items():
-        torch.testing.assert_close(out[name], tensor.to(torch.bfloat16), atol=0, rtol=0)
-
-
 @pytest.mark.parametrize(
     "name,trainable",
     [
-        ("encoder.layers.3.mlp.up_proj.weight", True),
-        ("encoder.layers.0._checkpoint_wrapped_module.self_attn.q_proj.weight", True),
-        ("encoder.norm.weight", True),
-        ("encoder.embed_tokens.weight", False),
-        ("diffusion_head.weight", False),
+        ("model.layers.3.mlp.up_proj.weight", True),
+        ("model.layers.0._checkpoint_wrapped_module.self_attn.q_proj.weight", True),
+        ("model.norm.weight", True),
+        ("model.embed_tokens.weight", False),
+        ("lm_head.weight", False),
     ],
 )
 def test_full_finetuning_scope(name, trainable):
@@ -347,6 +309,14 @@ def test_read_layout_block_has_the_released_keys_and_values():
     assert _layout(False) == {**RELEASED_READ_LAYOUT, "packed_read": False}
 
 
+def _save_checkpoint_files(base_dir: Path, output_dir: Path, read_layout=None) -> None:
+    """What the checkpointer's metadata hook writes beside the weights of a saved ``NemotronForDecision``."""
+    files = DecisionCheckpointFiles(base_dir, read_layout)
+    files.validate(tokenizer=None, original_model_path=str(base_dir))
+    output_dir.mkdir()
+    files.save(hf_metadata_dir=str(output_dir), tokenizer=None, original_model_path=str(base_dir), v4_compatible=False)
+
+
 @pytest.mark.parametrize("method", ["lora", "full"])
 def test_export_records_the_read_layout_in_config(tmp_path, method):
     _write_base(tmp_path / "base")
@@ -355,9 +325,7 @@ def test_export_records_the_read_layout_in_config(tmp_path, method):
         _write_adapter(tmp_path / "adapter")
         merge_lora_checkpoint(tmp_path / "base", tmp_path / "adapter", tmp_path / "out", read_layout=_layout())
     else:
-        (tmp_path / "trained").mkdir()
-        save_file(load_file(str(tmp_path / "base/model.safetensors")), str(tmp_path / "trained/model.safetensors"))
-        export_full_checkpoint(tmp_path / "base", tmp_path / "trained", tmp_path / "out", read_layout=_layout())
+        _save_checkpoint_files(tmp_path / "base", tmp_path / "out", _layout())
     config = json.loads((tmp_path / "out/config.json").read_text())
     assert config == {
         **base_config,
