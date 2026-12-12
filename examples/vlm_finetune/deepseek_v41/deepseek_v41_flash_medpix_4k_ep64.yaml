@@ -153,6 +153,8 @@ ci:
   recipe_owner: huiyingl
   nodes: 16
   cluster_tag: gb200
+  env_vars:
+    TORCHRUN_NUMA_BINDING: node
   time: "01:00:00"
   perf_testing:
     schedule: nightly
