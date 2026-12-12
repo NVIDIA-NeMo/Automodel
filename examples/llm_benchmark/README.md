@@ -287,13 +287,11 @@ Other recorded differences:
 | [qwen/qwen3_moe_30b_te_mxfp8_gb200.yaml](qwen/qwen3_moe_30b_te_mxfp8_gb200.yaml) | [qwen/qwen3_moe_30b_te_hybridep_mxfp8_gb200.yaml](../llm_finetune/qwen/qwen3_moe_30b_te_hybridep_mxfp8_gb200.yaml) |
 | [qwen/qwen3_moe_30b_torchmm_gb200.yaml](qwen/qwen3_moe_30b_torchmm_gb200.yaml) | [qwen/qwen3_moe_30b_squad_torchmm_gb200.yaml](../llm_finetune/qwen/qwen3_moe_30b_squad_torchmm_gb200.yaml) |
 
-The following legacy LoRA benchmarks were migrated to SQuAD fine-tuning.
-The replacements preserve TP2, local/global batch sizes, compilation settings,
-and one- or two-node topology. They pack real examples into 4,096-token rows,
-so local batches count packed rows; performance figures from the historical mock
-workloads do not measure these replacements.
-Run each replacement with `automodel <config.yaml> --benchmark` for its nightly
-performance workload.
+The following LoRA benchmarks use the existing fine-tuning paths. The one-node
+Llama 70B and two-node Qwen 32B recipes use full-length mock sequences with
+two sequences per local batch. The two-node Llama 70B recipe packs real SQuAD
+examples into 4,096-token rows. Run each with
+`automodel <config.yaml> --benchmark` for its nightly performance workload.
 
 | Removed benchmark | Fine-tuning replacement |
 |---|---|

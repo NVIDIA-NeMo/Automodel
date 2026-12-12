@@ -771,20 +771,18 @@ def test_end_to_end_dry_run_does_not_write(tmp_path, synthetic_recipe):
     assert resolved["step_scheduler"]["max_steps"] == 7
 
 
-_LIGHTNING_CP8_RECIPE = (
-    REPO_ROOT / "examples/llm_finetune/nemotron/nemotron_nano_v3_5_lightning_tulu3_packed_cp8_64k.yaml"
-)
+_LIGHTNING_RECIPE = REPO_ROOT / "examples/llm_finetune/nemotron/nemotron_nano_v3_5_lightning_tulu3_packed_cp8_64k.yaml"
 
 
-def test_lightning_cp8_release_warmup_is_shorter_than_decay(tmp_path: Path) -> None:
+def test_lightning_release_warmup_is_shorter_than_decay(tmp_path: Path) -> None:
     """The two-step release smoke run builds a scheduler whose warmup is shorter than its decay."""
     import torch
 
     from nemo_automodel.components.optim.optimizer import LRSchedulerConfig
 
     out = tmp_path / "resolved.yaml"
-    env = {"PIPELINE_DIR": str(tmp_path), "TEST_NAME": "lightning_cp8", "MAX_STEPS": "2"}
-    _run_resolver(["--base", str(_LIGHTNING_CP8_RECIPE), "--phase", "release", "--output", str(out)], env=env)
+    env = {"PIPELINE_DIR": str(tmp_path), "TEST_NAME": "lightning", "MAX_STEPS": "2"}
+    _run_resolver(["--base", str(_LIGHTNING_RECIPE), "--phase", "release", "--output", str(out)], env=env)
 
     resolved = yaml.load(out)
     max_steps = resolved["step_scheduler"]["max_steps"]
@@ -798,13 +796,13 @@ def test_lightning_cp8_release_warmup_is_shorter_than_decay(tmp_path: Path) -> N
     assert scheduler.lr_warmup_steps < scheduler.lr_decay_steps == 2
 
 
-def test_lightning_cp8_nonrelease_keeps_default_warmup(tmp_path: Path) -> None:
-    """Only the release phase shortens warmup; the recipe and other phases keep 10 warmup steps over 100 steps."""
-    base = yaml.load(_LIGHTNING_CP8_RECIPE)
-    assert base["step_scheduler"]["max_steps"] == 100
+def test_lightning_nonrelease_keeps_default_warmup(tmp_path: Path) -> None:
+    """Only the release phase shortens warmup; the recipe and other phases keep 10 warmup steps over 300 steps."""
+    base = yaml.load(_LIGHTNING_RECIPE)
+    assert base["step_scheduler"]["max_steps"] == 300
     assert base["lr_scheduler"]["lr_warmup_steps"] == 10
 
     out = tmp_path / "resolved.yaml"
-    env = {"PIPELINE_DIR": str(tmp_path), "TEST_NAME": "lightning_cp8"}
-    _run_resolver(["--base", str(_LIGHTNING_CP8_RECIPE), "--phase", "nightly", "--output", str(out)], env=env)
+    env = {"PIPELINE_DIR": str(tmp_path), "TEST_NAME": "lightning"}
+    _run_resolver(["--base", str(_LIGHTNING_RECIPE), "--phase", "nightly", "--output", str(out)], env=env)
     assert yaml.load(out)["lr_scheduler"]["lr_warmup_steps"] == 10
