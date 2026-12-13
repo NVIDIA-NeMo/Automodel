@@ -235,7 +235,7 @@ class PackingConfig:
     """Base config for sequence packing; ``None`` (no config) means no packing.
 
     Subclasses (:class:`ThdPackingConfig` / :class:`NeatPackingConfig`) pick the packing strategy and the
-    matching collater. :meth:`build` returns ``(dataset, collate_fn)`` — the packed dataset and the
+    collater for their output format. :meth:`build` returns ``(dataset, collate_fn)`` — the packed dataset and the
     packing-specific collater. Construction-time knobs are the fields; runtime / model-derived values
     (``split`` / ``seed`` / ``supports_seq_lens`` / ``pad_token_id`` / ``cp_size`` / ``packing_contract``)
     are :meth:`build` args.
@@ -339,13 +339,25 @@ class PackingConfig:
 
 @dataclass
 class ThdPackingConfig(PackingConfig):
-    """THD (flattened, ``seq_lens``-based) packing; pairs with ``packed_sequence_thd_collater``.
+    """THD packing: documents concatenated in order, with their lengths kept for each pack.
 
-    Requires a model whose forward accepts ``seq_lens``; unsupported inputs are rejected.
+    ``output_format: thd`` pairs with ``packed_sequence_thd_collater`` and requires a model whose forward
+    accepts ``seq_lens``; unsupported inputs are rejected. ``output_format: batched`` pairs with
+    ``thd_packs_batched_collater``, which emits the same packs with per-token document IDs.
     """
 
     pad_to_multiple_of: int = 1
     """Align each document's physical span, counting padding within the pack budget."""
+    output_format: BatchOutputFormat = "thd"
+    """Batch layout of the packs: ``thd`` (``seq_lens``) or ``batched`` (per-token document IDs).
+
+    Only the THD packer has this choice; NEAT packs are always batched.
+    """
+
+    def __post_init__(self) -> None:
+        """Reject an output format that neither collater emits."""
+        if self.output_format not in ("batched", "thd"):
+            raise ValueError("output_format must be batched or thd")
 
     @property
     def _effective_cache_dir(self) -> str | None:
@@ -364,12 +376,12 @@ class ThdPackingConfig(PackingConfig):
         attn_implementation: str | None = None,
         packing_contract: PackedSequenceContract = DEFAULT_PACKED_SEQUENCE_CONTRACT,
     ) -> tuple[object, CollateFn | None]:
-        """Pack with THD, rejecting models that cannot consume sequence lengths."""
-        resolve_packing_contract(packing_contract, attn_implementation)
-        if not supports_seq_lens:
+        """Pack with THD; the THD output format rejects models that cannot consume sequence lengths."""
+        packing_contract = resolve_packing_contract(packing_contract, attn_implementation)
+        if self.output_format == "thd" and not supports_seq_lens:
             raise ValueError("THD packing requires a model that consumes seq_lens; choose a supported input format")
         from nemo_automodel.components.datasets.llm.packed_sequence import pack_dataset
-        from nemo_automodel.components.datasets.utils import packed_sequence_thd_collater
+        from nemo_automodel.components.datasets.utils import packed_sequence_thd_collater, thd_packs_batched_collater
 
         logger.info(f"THD-packing dataset with size: {self.packed_sequence_size}")
         if hasattr(dataset, "shuffle"):
@@ -388,6 +400,8 @@ class ThdPackingConfig(PackingConfig):
             {"seed": seed, "pad_token_id": pad_token_id, "cp_size": cp_size},
             split=split,
         )
+        if self.output_format == "batched":
+            return packed, partial(thd_packs_batched_collater, packing=packing_contract)
         return packed, packed_sequence_thd_collater
 
 
@@ -828,11 +842,9 @@ class DataloaderConfig:
         """Selected native packing/collator format; stream subclasses supply their own."""
         from nemo_automodel.components.datasets.utils import packed_sequence_thd_collater
 
-        return (
-            "thd"
-            if isinstance(self.packing, ThdPackingConfig) or self.collate_fn is packed_sequence_thd_collater
-            else "batched"
-        )
+        if isinstance(self.packing, ThdPackingConfig):
+            return self.packing.output_format
+        return "thd" if self.collate_fn is packed_sequence_thd_collater else "batched"
 
     @property
     def emits_thd(self) -> bool:

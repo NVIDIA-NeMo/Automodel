@@ -202,6 +202,7 @@ The `packed_sequence` block accepts the following settings:
 |---|---|
 | `packed_sequence_size` | Defines the total token length of each packed sequence. Higher values require more GPU memory. |
 | `packing_strategy` | Selects `thd` (the default sequence-length-aware format) or `neat`. With `thd`, NeMo AutoModel rejects models that cannot consume `seq_lens`. It does not silently disable packing. |
+| `output_format` | For `thd`, selects the batch layout of the packs. `thd` (the default) passes `seq_lens` to the model. `batched` passes the same packs with per-token document IDs, the layout that `neat` emits, for models that take packed input in that form. |
 | `prepacked` | If `true`, treats the dataset as already packed and skips recipe-side packing. |
 | `max_packs` | Optionally caps the number of packed samples created. |
 | `drop_long_samples` | For `neat`, drops samples longer than `packed_sequence_size` when `true`. Otherwise, the packer raises an error. |

@@ -554,6 +554,39 @@ def test_thd_rejects_unsupported_model_instead_of_silently_disabling_packing():
         ThdPackingConfig(packed_sequence_size=8).build([], supports_seq_lens=False)
 
 
+@pytest.mark.parametrize("pad_to_multiple_of", [1, 4])
+def test_thd_packs_in_batched_format_carry_document_ids_on_real_tokens(pad_to_multiple_of):
+    from nemo_automodel.components.datasets.utils import packed_sequence_thd_collater
+    from nemo_automodel.components.models.common.packing import PackingCapabilities
+
+    lengths = [3, 5, 2, 6, 1]
+    documents = [{"input_ids": [10 * n + i for i in range(n)], "labels": [n] * n} for n in lengths]
+    config = ThdPackingConfig(packed_sequence_size=12, pad_to_multiple_of=pad_to_multiple_of, output_format="batched")
+    packed, collater = config.build(documents, packing_contract=PackingCapabilities("flash_varlen"))
+    batch = collater(list(packed))
+
+    # Written from the document lengths: with alignment 4 the spans are 4, 8 | 4, 8 | 4 tokens.
+    expected = {
+        1: [[1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 0, 0], [1, 1, 1, 1, 1, 1, 2, 0, 0, 0, 0, 0]],
+        4: [[1, 1, 1, 0, 2, 2, 2, 2, 2, 0, 0, 0], [1, 1, 0, 0, 2, 2, 2, 2, 2, 2, 0, 0], [1] + [0] * 11],
+    }[pad_to_multiple_of]
+    assert batch["_packed_seq_ids"].tolist() == expected
+    thd = packed_sequence_thd_collater(list(packed))
+    for key in ("input_ids", "labels", "position_ids"):
+        assert torch.equal(batch[key], thd[key])
+
+
+def test_thd_packing_output_format_selects_the_loader_format():
+    def loader_format(**packing):
+        packing_config = ThdPackingConfig(packed_sequence_size=8, **packing)
+        return DataloaderConfig(dataset_config=StaticDatasetConfig([]), packing=packing_config).output_format
+
+    assert loader_format() == "thd"
+    assert loader_format(output_format="batched") == "batched"
+    with pytest.raises(ValueError, match="output_format must be batched or thd"):
+        loader_format(output_format="neat")
+
+
 def test_prepacked_thd_is_reported_as_packed_without_online_packing():
     from nemo_automodel.components.datasets.utils import packed_sequence_thd_collater
 
