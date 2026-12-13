@@ -22,7 +22,9 @@ from their consolidated weights in the base dtypes. The stage must have been tra
 configuration is copied unchanged, except for a stage trained with ``data.prompt_format: json-sep`` or
 ``data.packed_read: true``: its ``config.json`` then records ``prompt_format``, ``packed_read`` (the default read;
 ``--packed-read on|off`` overrides it, since a state-blind stage also reads one question per sequence) and the
-``read_layout`` block (state-end and mask tokens, attention, positions and read-slot rules).
+``read_layout`` block (state-end and mask tokens, attention, positions and read-slot rules), and ``config.json`` and
+``decision.json`` record the serving default read as ``decision_attention_layout`` (``state_sees_no_questions`` when
+packed).
 """
 
 import argparse
