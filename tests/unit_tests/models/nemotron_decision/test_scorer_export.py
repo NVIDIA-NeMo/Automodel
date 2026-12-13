@@ -22,13 +22,12 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from safetensors.torch import load_file, save_file
+from safetensors.torch import save_file
 from torch import nn
 
 from nemo_automodel.components.models.nemotron_decision.export import (
     DecisionCheckpointFiles,
     checkpoint_fingerprint,
-    merge_lora_checkpoint,
 )
 from nemo_automodel.components.models.nemotron_decision.scorer import (
     full_finetune_trainable,
@@ -135,101 +134,6 @@ def _write_base(root, seed=0):
     return weights
 
 
-def _earlier_name(name: str) -> str:
-    """The name earlier checkpoints and stages store a tensor under."""
-    for standard_prefix, earlier_prefix in (("model.", "encoder."), ("lm_head.", "diffusion_head.")):
-        if name.startswith(standard_prefix):
-            return earlier_prefix + name.removeprefix(standard_prefix)
-    return name
-
-
-def _write_earlier_base(root: Path) -> dict[str, torch.Tensor]:
-    """A base checkpoint stored under the earlier names (``encoder.*``, ``diffusion_head.*``)."""
-    weights = {_earlier_name(name): tensor for name, tensor in _write_base(root).items()}
-    save_file(weights, str(root / "model.safetensors"))
-    return weights
-
-
-def _write_adapter(root, rank=2, alpha=4, backbone="model", **extra):
-    torch.manual_seed(1)
-    root.mkdir(parents=True)
-    a, b = torch.randn(rank, HIDDEN), torch.randn(HIDDEN, rank)
-    prefix = f"base_model.model.{backbone}.layers.0.self_attn.q_proj"
-    save_file({f"{prefix}.lora_A.weight": a, f"{prefix}.lora_B.weight": b}, str(root / "adapter_model.safetensors"))
-    (root / "adapter_config.json").write_text(json.dumps({"r": rank, "lora_alpha": alpha, **extra}))
-    return a, b
-
-
-def test_lora_merge_reproduces_the_adapted_linear_and_keeps_the_base_config(tmp_path):
-    base = _write_base(tmp_path / "base")
-    a, b = _write_adapter(tmp_path / "adapter")
-    receipt = merge_lora_checkpoint(tmp_path / "base", tmp_path / "adapter", tmp_path / "out")
-    merged = load_file(str(tmp_path / "out/model.safetensors"))
-    name = "model.layers.0.self_attn.q_proj.weight"
-    expected = (base[name].float() + 2.0 * (b @ a)).to(torch.bfloat16)
-    torch.testing.assert_close(merged[name], expected, atol=0, rtol=0)
-    torch.testing.assert_close(merged["lm_head.weight"], base["lm_head.weight"], atol=0, rtol=0)
-    assert receipt["lora_modules"] == 1 and receipt["scale"] == 2.0
-    assert json.loads((tmp_path / "out/config.json").read_text()) == json.loads(
-        (tmp_path / "base/config.json").read_text()
-    )
-    assert (tmp_path / "out/tokenizer.json").exists()
-    # The merged linear computes what the adapted linear computed: x W^T + scale * x A^T B^T.
-    x = torch.randn(5, HIDDEN)
-    adapted = x @ base[name].float().T + 2.0 * (x @ a.T @ b.T)
-    torch.testing.assert_close(x @ merged[name].float().T, adapted, atol=0.15, rtol=0.02)  # bf16 storage
-
-
-@pytest.mark.parametrize("earlier_base", [False, True], ids=["standard-base", "earlier-base"])
-@pytest.mark.parametrize("backbone", ["model", "encoder"], ids=["standard-adapter", "earlier-adapter"])
-def test_lora_merge_keeps_the_base_names_for_either_spelling(tmp_path: Path, earlier_base: bool, backbone: str) -> None:
-    """The base and the adapter may each use the standard names or the earlier ones (stages saved before the rename)."""
-    base = (_write_earlier_base if earlier_base else _write_base)(tmp_path / "base")
-    a, b = _write_adapter(tmp_path / "adapter", backbone=backbone)
-    merge_lora_checkpoint(tmp_path / "base", tmp_path / "adapter", tmp_path / "out")
-    merged = load_file(str(tmp_path / "out/model.safetensors"))
-    assert set(merged) == set(base)
-    name = ("encoder" if earlier_base else "model") + ".layers.0.self_attn.q_proj.weight"
-    torch.testing.assert_close(merged[name], (base[name].float() + 2.0 * (b @ a)).to(torch.bfloat16), atol=0, rtol=0)
-
-
-@pytest.mark.parametrize(
-    "extra,error",
-    [({"use_dora": True}, "DoRA"), ({"rank_pattern": {"q": 4}}, "rank_pattern")],
-)
-def test_unsupported_adapters_are_rejected(tmp_path, extra, error):
-    _write_base(tmp_path / "base")
-    _write_adapter(tmp_path / "adapter", **extra)
-    with pytest.raises(ValueError, match=error):
-        merge_lora_checkpoint(tmp_path / "base", tmp_path / "adapter", tmp_path / "out")
-    assert not (tmp_path / "out").exists()
-
-
-def test_adapter_for_a_different_base_is_rejected(tmp_path):
-    root = tmp_path / "base"
-    root.mkdir()
-    save_file(
-        {"model.layers.0.self_attn.q_proj.weight": torch.zeros(HIDDEN + 1, HIDDEN)}, str(root / "model.safetensors")
-    )
-    (root / "config.json").write_text("{}")
-    _write_adapter(tmp_path / "adapter")
-    with pytest.raises(ValueError, match="delta"):
-        merge_lora_checkpoint(root, tmp_path / "adapter", tmp_path / "out")
-    other = tmp_path / "other"
-    other.mkdir()
-    save_file({"lm_head.weight": torch.zeros(VOCAB, HIDDEN)}, str(other / "model.safetensors"))
-    with pytest.raises(ValueError, match="different base"):
-        merge_lora_checkpoint(other, tmp_path / "adapter", tmp_path / "out2")
-
-
-def test_existing_output_is_never_overwritten(tmp_path):
-    _write_base(tmp_path / "base")
-    _write_adapter(tmp_path / "adapter")
-    (tmp_path / "out").mkdir()
-    with pytest.raises(FileExistsError):
-        merge_lora_checkpoint(tmp_path / "base", tmp_path / "adapter", tmp_path / "out")
-
-
 def test_fingerprint_separates_same_shape_bases(tmp_path):
     _write_base(tmp_path / "a", seed=0)
     _write_base(tmp_path / "b", seed=1)
@@ -317,15 +221,10 @@ def _save_checkpoint_files(base_dir: Path, output_dir: Path, read_layout=None) -
     files.save(hf_metadata_dir=str(output_dir), tokenizer=None, original_model_path=str(base_dir), v4_compatible=False)
 
 
-@pytest.mark.parametrize("method", ["lora", "full"])
-def test_export_records_the_read_layout_in_config(tmp_path, method):
+def test_export_records_the_read_layout_in_config(tmp_path):
     _write_base(tmp_path / "base")
     base_config = json.loads((tmp_path / "base/config.json").read_text())
-    if method == "lora":
-        _write_adapter(tmp_path / "adapter")
-        merge_lora_checkpoint(tmp_path / "base", tmp_path / "adapter", tmp_path / "out", read_layout=_layout())
-    else:
-        _save_checkpoint_files(tmp_path / "base", tmp_path / "out", _layout())
+    _save_checkpoint_files(tmp_path / "base", tmp_path / "out", _layout())
     config = json.loads((tmp_path / "out/config.json").read_text())
     assert config == {
         **base_config,
@@ -344,10 +243,9 @@ def test_export_keeps_base_read_layout_keys_and_without_a_layout_copies_config_b
         prompt_format="json-sep", packed_read=True, read_layout={**_layout(), "reference": "packed_layout.py"}
     )
     (tmp_path / "base/config.json").write_text(json.dumps(config))
-    _write_adapter(tmp_path / "adapter")
-    merge_lora_checkpoint(tmp_path / "base", tmp_path / "adapter", tmp_path / "plain")
+    _save_checkpoint_files(tmp_path / "base", tmp_path / "plain")
     assert (tmp_path / "plain/config.json").read_bytes() == (tmp_path / "base/config.json").read_bytes()
-    merge_lora_checkpoint(tmp_path / "base", tmp_path / "adapter", tmp_path / "single", read_layout=_layout(False))
+    _save_checkpoint_files(tmp_path / "base", tmp_path / "single", _layout(False))
     exported = json.loads((tmp_path / "single/config.json").read_text())
     assert exported["packed_read"] is False and exported["read_layout"]["packed_read"] is False
     assert exported["read_layout"]["reference"] == "packed_layout.py"
@@ -374,8 +272,7 @@ def _write_released_decision_json(base_dir: Path) -> dict:
 def test_export_sets_the_serving_attention_layout_in_decision_json(tmp_path, packed_read, expected):
     _write_base(tmp_path / "base")
     decision = _write_released_decision_json(tmp_path / "base")
-    _write_adapter(tmp_path / "adapter")
-    merge_lora_checkpoint(tmp_path / "base", tmp_path / "adapter", tmp_path / "out", read_layout=_layout(packed_read))
+    _save_checkpoint_files(tmp_path / "base", tmp_path / "out", _layout(packed_read))
     exported = json.loads((tmp_path / "out/decision.json").read_text())
     assert exported == {**decision, "decision_attention_layout": expected}
     config = json.loads((tmp_path / "out/config.json").read_text())
@@ -390,8 +287,7 @@ def test_single_read_export_of_a_packed_base_resets_decision_json(tmp_path):
     decision = _write_released_decision_json(tmp_path / "base")
     decision["decision_attention_layout"] = "state_sees_no_questions"
     (tmp_path / "base/decision.json").write_text(json.dumps(decision))
-    _write_adapter(tmp_path / "adapter")
-    merge_lora_checkpoint(tmp_path / "base", tmp_path / "adapter", tmp_path / "out", read_layout=_layout(False))
+    _save_checkpoint_files(tmp_path / "base", tmp_path / "out", _layout(False))
     exported = json.loads((tmp_path / "out/decision.json").read_text())
     assert exported["decision_attention_layout"] == "state_sees_paired_question"
 
@@ -399,6 +295,5 @@ def test_single_read_export_of_a_packed_base_resets_decision_json(tmp_path):
 def test_export_without_a_layout_keeps_decision_json_bytes(tmp_path):
     _write_base(tmp_path / "base")
     _write_released_decision_json(tmp_path / "base")
-    _write_adapter(tmp_path / "adapter")
-    merge_lora_checkpoint(tmp_path / "base", tmp_path / "adapter", tmp_path / "out")
+    _save_checkpoint_files(tmp_path / "base", tmp_path / "out")
     assert (tmp_path / "out/decision.json").read_bytes() == (tmp_path / "base/decision.json").read_bytes()

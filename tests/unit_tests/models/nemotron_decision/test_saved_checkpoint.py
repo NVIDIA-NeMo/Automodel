@@ -12,11 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Checkpoints the checkpointer saves from ``NemotronForDecision``: complete as saved, and restorable."""
+"""Checkpoints saved from ``NemotronForDecision``: complete as saved or as merged, and restorable."""
 
 from __future__ import annotations
 
 import json
+import runpy
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
@@ -27,10 +29,11 @@ from transformers.models.ministral3.configuration_ministral3 import Ministral3Co
 
 from nemo_automodel.components._peft.lora import PeftConfig, apply_lora_to_linear_modules
 from nemo_automodel.components.checkpoint.checkpointing import Checkpointer, CheckpointingConfig
-from nemo_automodel.components.models.nemotron_decision.export import read_layout_block
+from nemo_automodel.components.models.nemotron_decision.export import checkpoint_fingerprint, read_layout_block
 from nemo_automodel.components.models.nemotron_decision.model import EARLIER_WEIGHT_NAMES, NemotronForDecision
 
 PEFT_PREFIX = "base_model.model."
+EXPORT_SCRIPT = Path(__file__).resolve().parents[4] / "examples/decision/export_nemotron_decision.py"
 
 
 def _config() -> Ministral3Config:
@@ -186,19 +189,31 @@ def test_a_backbone_stage_restores(tmp_path: Path, earlier_names: bool) -> None:
         torch.testing.assert_close(restored.state_dict()[name], tensor, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("earlier_names", [False, True], ids=["standard-stage", "earlier-stage"])
-def test_a_lora_stage_restores(tmp_path: Path, earlier_names: bool) -> None:
-    """An adapter stage restores into a fresh model, also one saved before the weights took the standard names."""
-    base = tmp_path / "base"
-    _write_base(base)
-    peft_config = PeftConfig(target_modules=["*.q_proj", "*.v_proj"], dim=2, alpha=4, match_all_linear=False)
+def _peft_config() -> PeftConfig:
+    return PeftConfig(target_modules=["*.q_proj", "*.v_proj"], dim=2, alpha=4, match_all_linear=False)
 
-    def adapted() -> NemotronForDecision:
-        model = NemotronForDecision.from_pretrained(base, torch_dtype=torch.float32).eval()
-        apply_lora_to_linear_modules(model, peft_config)
-        return model
 
-    model = adapted()
+def _adapted(base: Path, dtype: torch.dtype) -> NemotronForDecision:
+    """The base with untrained LoRA modules."""
+    model = NemotronForDecision.from_pretrained(base, torch_dtype=dtype).eval()
+    apply_lora_to_linear_modules(model, _peft_config())
+    return model
+
+
+def _save_lora_stage(base: Path, stage: Path, *, dtype: torch.dtype, earlier_names: bool) -> dict[str, torch.Tensor]:
+    """Save an adapter stage with random factors.
+
+    Args:
+        base: Base checkpoint directory.
+        stage: Stage directory to write; the adapter goes to ``stage / "model"``.
+        dtype: Dtype of the weights and of the factors during training.
+        earlier_names: Store the adapter under the names used before the weights took the standard ones.
+
+    Returns:
+        The factors by state-dict name: ``<module>.lora_A.weight`` of shape [rank, in_features] and
+        ``<module>.lora_B.weight`` of shape [out_features, rank].
+    """
+    model = _adapted(base, dtype)
     torch.manual_seed(1)
     with torch.no_grad():
         for name, parameter in model.named_parameters():
@@ -207,18 +222,87 @@ def test_a_lora_stage_restores(tmp_path: Path, earlier_names: bool) -> None:
     adapter = {name: tensor.clone() for name, tensor in model.state_dict().items() if "lora_" in name}
     assert adapter
 
-    checkpointer = _checkpointer(base, tmp_path / "stages", is_peft=True)
-    checkpointer.save_model(model, str(tmp_path / "stages/step_1"), peft_config=peft_config)
-    stage = tmp_path / "stages/step_1/model"
-    saved = load_file(str(stage / "adapter_model.safetensors"))
+    checkpointer = _checkpointer(base, stage.parent, is_peft=True)
+    checkpointer.save_model(model, str(stage), peft_config=_peft_config())
+    checkpointer.close()
+    saved = load_file(str(stage / "model" / "adapter_model.safetensors"))
     assert all(name.startswith(PEFT_PREFIX + "model.layers.") for name in saved)
     if earlier_names:
         _rename_tensors(
-            stage, "adapter_model.safetensors", lambda name: PEFT_PREFIX + _earlier_name(name.removeprefix(PEFT_PREFIX))
+            stage / "model",
+            "adapter_model.safetensors",
+            lambda name: PEFT_PREFIX + _earlier_name(name.removeprefix(PEFT_PREFIX)),
         )
+    return adapter
 
-    restored = adapted()
-    checkpointer.load_model(restored, str(stage), key_mapping=EARLIER_WEIGHT_NAMES)
+
+@pytest.mark.parametrize("earlier_names", [False, True], ids=["standard-stage", "earlier-stage"])
+def test_a_lora_stage_restores(tmp_path: Path, earlier_names: bool) -> None:
+    """An adapter stage restores into a fresh model, also one saved before the weights took the standard names."""
+    base = tmp_path / "base"
+    _write_base(base)
+    stage = tmp_path / "stages/step_1"
+    adapter = _save_lora_stage(base, stage, dtype=torch.float32, earlier_names=earlier_names)
+
+    restored = _adapted(base, torch.float32)
+    checkpointer = _checkpointer(base, tmp_path / "stages", is_peft=True)
+    checkpointer.load_model(restored, str(stage / "model"), key_mapping=EARLIER_WEIGHT_NAMES)
     checkpointer.close()
     for name, tensor in adapter.items():
         torch.testing.assert_close(restored.state_dict()[name], tensor, atol=0, rtol=0)
+
+
+def _run_export(monkeypatch: pytest.MonkeyPatch, base: Path, stage: Path, output: Path) -> None:
+    arguments = ["--base", str(base), "--stage", str(stage), "--output", str(output)]
+    monkeypatch.setattr(sys, "argv", [str(EXPORT_SCRIPT), *arguments])
+    runpy.run_path(str(EXPORT_SCRIPT), run_name="__main__")
+
+
+@pytest.mark.parametrize("earlier_base", [False, True], ids=["standard-base", "earlier-base"])
+@pytest.mark.parametrize("earlier_stage", [False, True], ids=["standard-stage", "earlier-stage"])
+def test_a_lora_stage_exports_as_a_complete_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, earlier_base: bool, earlier_stage: bool
+) -> None:
+    """The export merges a BF16 adapter stage in FP32 into the BF16 base, beside the base files and the read layout."""
+    base = tmp_path / "base"
+    _write_base(base, earlier_names=earlier_base)
+    stage = tmp_path / "stages/step_1"
+    adapter = _save_lora_stage(base, stage, dtype=torch.bfloat16, earlier_names=earlier_stage)
+    manifest = {"method": "lora", "base_fingerprint": checkpoint_fingerprint(base), "read_layout": _layout()}
+    (stage / "stage.json").write_text(json.dumps(manifest))
+
+    output = tmp_path / "export"
+    _run_export(monkeypatch, base, stage, output)
+
+    weights: dict[str, torch.Tensor] = {}
+    for shard in output.glob("*.safetensors"):
+        weights.update(load_file(str(shard)))
+    expected = NemotronForDecision.from_pretrained(base, torch_dtype=torch.bfloat16).state_dict()
+    assert set(weights) == set(expected)  # the standard names, whatever the base and the stage store
+    scale = _peft_config().alpha / _peft_config().dim
+    merged = 0
+    for name, tensor in expected.items():
+        module = name.removesuffix(".weight")
+        if f"{module}.lora_A.weight" in adapter:
+            update = scale * (adapter[f"{module}.lora_B.weight"].float() @ adapter[f"{module}.lora_A.weight"].float())
+            once = (tensor.float() + update).to(tensor.dtype)  # rounded once, after the addition
+            assert not torch.equal(once, tensor + update.to(tensor.dtype))  # a BF16 sum rounds the update first
+            tensor = once
+            merged += 1
+        assert weights[name].dtype == torch.bfloat16
+        torch.testing.assert_close(weights[name], tensor, atol=0, rtol=0)
+    assert merged == len(adapter) // 2
+
+    for name in ("tokenizer.json", "decision_template.jinja"):
+        assert (output / name).read_bytes() == (base / name).read_bytes()
+    assert json.loads((output / "config.json").read_text()) == {
+        **json.loads((base / "config.json").read_text()),
+        "prompt_format": "json-sep",
+        "packed_read": True,
+        "read_layout": _layout(),
+        "decision_attention_layout": "state_sees_no_questions",
+    }
+    assert json.loads((output / "decision.json").read_text())["decision_attention_layout"] == "state_sees_no_questions"
+
+    with pytest.raises(SystemExit, match="already exists"):
+        _run_export(monkeypatch, base, stage, output)

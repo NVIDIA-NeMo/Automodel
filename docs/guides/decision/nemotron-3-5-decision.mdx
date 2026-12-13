@@ -107,8 +107,8 @@ The recipe accepts Nemotron 3.5 Decision checkpoints as they ship: `config.json`
 `"architectures": ["NemotronForDecision"]` (`model_type: ministral3`), and the directory holds the checkpoint's
 decision contract, `decision.json` and `decision_template.jinja`. NeMo AutoModel loads the model natively, so its
 remote code is not needed. Weights can use the standard names (`model.*`, `lm_head.*`) or the earlier `encoder.*` and
-`diffusion_head.*`. A merged LoRA export keeps the base checkpoint's names; a backbone fine-tuning stage is saved under
-the standard names. Vision and quantized (for example, NVFP4) variants stop at setup with an explicit error.
+`diffusion_head.*`. A merged LoRA export and a saved backbone fine-tuning stage use the standard names. Vision and
+quantized (for example, NVFP4) variants stop at setup with an explicit error.
 Post-train the bf16 checkpoint and quantize afterwards.
 
 ---
@@ -435,8 +435,8 @@ weights in the base dtypes and the base's configuration, tokenizer, model code, 
 
 ### Export the Selected Stage
 
-Merge the selected LoRA stage into the base weights (`W += (alpha / r) * B @ A`, computed in fp32). The export writes
-a complete, standalone checkpoint:
+Merge the selected LoRA stage into the base weights (`W += (alpha / r) * B @ A`, computed in fp32 and stored in the
+base dtype). The export loads the base on the CPU and writes a complete, standalone checkpoint:
 
 ```bash
 uv run python examples/decision/export_nemotron_decision.py \
@@ -450,19 +450,14 @@ Expected output:
 {
   "stage": "runs/soc/lora/step_00000040",
   "base": "checkpoints/nemotron-3.5-decision-8b",
-  "adapter": "runs/soc/lora/step_00000040/model",
-  "lora_modules": 238,
-  "r": 32,
-  "alpha": 64,
-  "scale": 2.0
+  "adapter": "runs/soc/lora/step_00000040/model"
 }
 ```
 
 A backbone fine-tuning stage needs no merge: its `model/consolidated/` directory is already a complete checkpoint in
 the base dtypes, and the same command (`--stage runs/soc/backbone/LOWEST_VAL`) copies it to `--output`. The export
 first checks the stage's base fingerprint and refuses a base the stage was not trained on. Both kinds of checkpoint
-carry the base configuration, tokenizer, and model code unchanged, so they load anywhere the base loads. Each export
-takes ~45 s.
+carry the base configuration, tokenizer, and model code unchanged, so they load anywhere the base loads.
 
 ### Score Decisions with the Checkpoint's Own Code
 

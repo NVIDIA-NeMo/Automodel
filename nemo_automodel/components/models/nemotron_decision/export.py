@@ -12,27 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Code provenance: the merge follows the reference fine-tuning merge script (W += (alpha / r) * B @ A in fp32,
-# complete standalone checkpoint). See serving_prompt.py for the provenance note.
-
-"""What makes a saved Nemotron Decision checkpoint complete and servable, and the merge of a LoRA stage.
+"""What makes a saved Nemotron Decision checkpoint complete and servable.
 
 A checkpoint saved from ``NemotronForDecision`` (see ``DecisionCheckpointFiles``) carries the base checkpoint's files
-and the read layout of its stage, so a backbone fine-tuning stage is servable as saved; a LoRA stage is merged into the
-base weights first.
+and the read layout of its stage: a backbone fine-tuning stage as the checkpointer saves it, a LoRA stage once
+``export_merged_peft_checkpoint`` has merged it into the base weights.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
-import math
 import shutil
-from collections.abc import Container
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict
-
-import safetensors.torch as _st
 
 from nemo_automodel.components.models.nemotron_decision.packed import (
     READ_LAYOUT,
@@ -239,88 +232,3 @@ class DecisionCheckpointFiles:
             self._base_dir, hf_metadata_dir, ignore=shutil.ignore_patterns(*_NOT_COPIED), dirs_exist_ok=True
         )
         write_read_layout(Path(hf_metadata_dir), self._read_layout)
-
-
-# The standard weight names and those of earlier checkpoints and stages; see ``NemotronForDecision``.
-_WEIGHT_NAMES = (("model.", "encoder."), ("lm_head.", "diffusion_head."))
-
-
-def _base_name(name: str, base_names: Container[str]) -> str:
-    """Name an adapted tensor the way the base checkpoint does: the standard names or the earlier ones."""
-    if name in base_names:
-        return name
-    for standard_prefix, earlier_prefix in _WEIGHT_NAMES:
-        for prefix, base_prefix in ((standard_prefix, earlier_prefix), (earlier_prefix, standard_prefix)):
-            if name.startswith(prefix):
-                return base_prefix + name.removeprefix(prefix)
-    return name
-
-
-def merge_lora_checkpoint(
-    base_dir: str | Path, adapter_dir: str | Path, output_dir: str | Path, *, read_layout: ReadLayout | None = None
-) -> dict:
-    """Merge a PEFT LoRA adapter into the base weights and write a complete checkpoint.
-
-    Args:
-        base_dir: Checkpoint the adapter was trained on.
-        adapter_dir: Directory with ``adapter_config.json`` and ``adapter_model.safetensors``.
-        output_dir: New directory (must not exist).
-        read_layout: Optional :func:`read_layout_block` written into the exported ``config.json``; ``None`` copies
-            the base configuration unchanged.
-
-    Returns:
-        Receipt ``{"base", "adapter", "lora_modules", "r", "alpha", "scale"}`` (also written as ``merge-receipt.json``).
-
-    Raises:
-        ValueError: For DoRA/rank-pattern adapters, adapter weights missing from the base, or shape mismatch.
-        FileExistsError: If ``output_dir`` exists.
-    """
-    base_dir, adapter_dir, output_dir = Path(base_dir), Path(adapter_dir), Path(output_dir)
-    cfg = json.loads((adapter_dir / "adapter_config.json").read_text())
-    if cfg.get("use_dora") or cfg.get("rank_pattern") or cfg.get("alpha_pattern"):
-        raise ValueError("DoRA / rank_pattern / alpha_pattern adapters are not supported")
-    rank, alpha = cfg["r"], cfg["lora_alpha"]
-    scale = alpha / math.sqrt(rank) if cfg.get("use_rslora") else alpha / rank
-    adapter = _st.load_file(str(adapter_dir / "adapter_model.safetensors"))
-    weights: dict = {}
-    for shard in sorted(base_dir.glob("*.safetensors")):
-        weights.update(_st.load_file(str(shard)))
-    merged = 0
-    for key, lora_a in adapter.items():
-        if not key.endswith(".lora_A.weight"):
-            continue
-        module = key[: -len(".lora_A.weight")]
-        lora_b = adapter[module + ".lora_B.weight"]
-        name = _base_name(module.removeprefix("base_model.model.") + ".weight", weights)
-        if name not in weights:
-            raise ValueError(f"{name} is not in the base checkpoint (adapter trained on a different base?)")
-        delta = (lora_b.float() @ lora_a.float()) * scale
-        if delta.shape != weights[name].shape:
-            raise ValueError(f"{name}: adapter delta {tuple(delta.shape)} != base {tuple(weights[name].shape)}")
-        weights[name] = (weights[name].float() + delta).to(weights[name].dtype)
-        merged += 1
-    if merged == 0:
-        raise ValueError("the adapter contains no LoRA weights")
-    if output_dir.exists():
-        raise FileExistsError(output_dir)
-    shutil.copytree(
-        base_dir,
-        output_dir,
-        ignore=shutil.ignore_patterns(*_NOT_COPIED),
-    )
-    _st.save_file(
-        {k: v.contiguous() for k, v in weights.items()},
-        str(output_dir / "model.safetensors"),
-        metadata={"format": "pt"},
-    )
-    receipt = {
-        "base": str(base_dir),
-        "adapter": str(adapter_dir),
-        "lora_modules": merged,
-        "r": rank,
-        "alpha": alpha,
-        "scale": scale,
-    }
-    (output_dir / "merge-receipt.json").write_text(json.dumps(receipt))
-    write_read_layout(output_dir, read_layout)
-    return receipt
