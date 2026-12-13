@@ -568,6 +568,7 @@ def test_end_to_end_fixture_keys_not_applied_as_overrides(tmp_path):
         "    skip_hf_reload_logit_parity: true           # fixture arg, must NOT become top-level\n"
         "    hf_adapter_ignored_key_prefix: base_model.model.mtp.  # fixture arg, must NOT become top-level\n"
         "    capture_router_diagnostics: true           # fixture arg, must NOT become top-level\n"
+        "    deterministic_algorithms: true             # fixture arg, must NOT become top-level\n"
         "    shape_diagnostic:                          # fixture arg, must NOT become top-level\n"
         "      sweep_lengths: [128, 512]\n"
         "    parity_threshold_overrides:                 # fixture arg, must NOT become top-level\n"
@@ -602,6 +603,7 @@ def test_end_to_end_fixture_keys_not_applied_as_overrides(tmp_path):
     assert "skip_hf_reload_logit_parity" not in resolved
     assert "hf_adapter_ignored_key_prefix" not in resolved
     assert "capture_router_diagnostics" not in resolved
+    assert "deterministic_algorithms" not in resolved
     assert "shape_diagnostic" not in resolved
     assert "training_reproducibility_loss_threshold" not in resolved
     assert "resume_tolerance_profile" not in resolved
@@ -623,6 +625,7 @@ def test_end_to_end_fixture_keys_not_applied_as_overrides(tmp_path):
     assert resolved["ci"]["checkpoint_robustness"]["skip_hf_reload_logit_parity"] is True
     assert resolved["ci"]["checkpoint_robustness"]["hf_adapter_ignored_key_prefix"] == "base_model.model.mtp."
     assert resolved["ci"]["checkpoint_robustness"]["capture_router_diagnostics"] is True
+    assert resolved["ci"]["checkpoint_robustness"]["deterministic_algorithms"] is True
     assert resolved["ci"]["checkpoint_robustness"]["shape_diagnostic"] == {
         "sweep_lengths": [128, 512],
     }
