@@ -29,8 +29,9 @@ from transformers.models.ministral3.configuration_ministral3 import Ministral3Co
 
 from nemo_automodel.components._peft.lora import PeftConfig, apply_lora_to_linear_modules
 from nemo_automodel.components.checkpoint.checkpointing import Checkpointer, CheckpointingConfig
-from nemo_automodel.components.models.nemotron_decision.export import checkpoint_fingerprint, read_layout_block
 from nemo_automodel.components.models.nemotron_decision.model import EARLIER_WEIGHT_NAMES, NemotronForDecision
+from nemo_automodel.components.models.nemotron_decision.packed import read_layout_block
+from nemo_automodel.components.models.nemotron_decision.serving_prompt import checkpoint_fingerprint
 
 PEFT_PREFIX = "base_model.model."
 EXPORT_SCRIPT = Path(__file__).resolve().parents[4] / "examples/decision/export_nemotron_decision.py"

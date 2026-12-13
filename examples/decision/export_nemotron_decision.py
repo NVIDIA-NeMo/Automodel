@@ -38,13 +38,16 @@ from nemo_automodel import export_merged_peft_checkpoint
 from nemo_automodel.components._peft.lora import PeftConfig, apply_lora_to_linear_modules
 from nemo_automodel.components.checkpoint.addons import load_automodel_peft_config_dict
 from nemo_automodel.components.checkpoint.utils import read_checkpoint_pointer
-from nemo_automodel.components.models.nemotron_decision.export import (
-    ReadLayout,
-    checkpoint_fingerprint,
+from nemo_automodel.components.models.nemotron_decision.model import (
+    EARLIER_WEIGHT_NAMES,
+    NemotronForDecision,
     write_read_layout,
 )
-from nemo_automodel.components.models.nemotron_decision.model import EARLIER_WEIGHT_NAMES, NemotronForDecision
-from nemo_automodel.components.models.nemotron_decision.serving_prompt import DECISION_CONFIG_FILE
+from nemo_automodel.components.models.nemotron_decision.packed import ReadLayout
+from nemo_automodel.components.models.nemotron_decision.serving_prompt import (
+    DECISION_CONFIG_FILE,
+    checkpoint_fingerprint,
+)
 
 
 def main() -> None:

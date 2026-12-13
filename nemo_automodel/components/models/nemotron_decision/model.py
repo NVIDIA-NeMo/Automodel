@@ -21,10 +21,15 @@ Transformers than this repository pins. This class loads the same checkpoint nat
 
 Earlier checkpoints, and stages saved before this class took the standard names, store the weights as ``encoder.*``
 and ``diffusion_head.*``. Both load (see ``EARLIER_WEIGHT_NAMES``); saved checkpoints use the standard names.
+
+A checkpoint saved from this class carries the base checkpoint's files and the read layout of its stage (see
+``DecisionCheckpointFiles``), so it is servable as saved.
 """
 
 from __future__ import annotations
 
+import json
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -38,7 +43,8 @@ from transformers.models.ministral3.configuration_ministral3 import Ministral3Co
 from nemo_automodel.components.models.common.lm_head import LMHead
 from nemo_automodel.components.models.common.tie_word_embeddings import TieSupport
 from nemo_automodel.components.models.ministral_bidirectional.model import Ministral3BidirectionalModel
-from nemo_automodel.components.models.nemotron_decision.export import DecisionCheckpointFiles, ReadLayout
+from nemo_automodel.components.models.nemotron_decision.packed import ReadLayout
+from nemo_automodel.components.models.nemotron_decision.serving_prompt import DECISION_CONFIG_FILE
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase, ProcessorMixin
@@ -46,6 +52,97 @@ if TYPE_CHECKING:
 ARCHITECTURE = "NemotronForDecision"
 # Weight names of earlier checkpoints and stages, mapped to this module's (the standard Transformers names).
 EARLIER_WEIGHT_NAMES = {r"^encoder\.": "model.", r"^diffusion_head\.": "lm_head."}
+# Base-checkpoint files a saved checkpoint replaces (weights, their index, caches and receipts of earlier exports).
+_NOT_COPIED = ("*.safetensors", "*.safetensors.index.json", ".cache", "merge-receipt.json", "export-receipt.json")
+# ``decision_attention_layout`` values the Nemotron Decision serving container reads (config.json or decision.json).
+# Packed read: one shared state that attends only to itself.
+ATTENTION_LAYOUT_PACKED = "state_sees_no_questions"
+# Single read: one state copy per question. ``config.json`` spelling, and the ``decision.json`` spelling of released
+# checkpoints for the same read.
+ATTENTION_LAYOUT_SINGLE = "state_sees_own_question"
+ATTENTION_LAYOUT_SINGLE_DECISION_JSON = "state_sees_paired_question"
+_SINGLE_READ_LAYOUTS = (ATTENTION_LAYOUT_SINGLE, ATTENTION_LAYOUT_SINGLE_DECISION_JSON)
+
+
+def write_read_layout(output_dir: Path, read_layout: ReadLayout | None) -> None:
+    """Record the read layout in the ``config.json`` and ``decision.json`` of a checkpoint directory.
+
+    ``config.json`` gets ``prompt_format``, ``packed_read``, the ``read_layout`` block and ``decision_attention_layout``.
+    Keys of a ``read_layout`` the base already declares (for example a ``reference`` packer file it ships) are kept
+    unless the new block sets them.
+
+    The serving container takes its default read from ``decision_attention_layout``, which released checkpoints set in
+    ``decision.json`` (single read). When the base ships a ``decision.json``, its ``decision_attention_layout`` is set
+    to the checkpoint's default read, so a stage trained packed is served packed without a per-request ``read_kwargs``. A
+    single-read value the base already has is kept as written.
+
+    ``None`` leaves the copied configuration and ``decision.json`` byte-identical.
+    """
+    if read_layout is None:
+        return
+    packed = bool(read_layout["packed_read"])
+    path = output_dir / "config.json"
+    config = json.loads(path.read_text())
+    config["prompt_format"] = read_layout["prompt_format"]
+    config["packed_read"] = read_layout["packed_read"]
+    config["read_layout"] = {**(config.get("read_layout") or {}), **read_layout}
+    config["decision_attention_layout"] = ATTENTION_LAYOUT_PACKED if packed else ATTENTION_LAYOUT_SINGLE
+    path.write_text(json.dumps(config, indent=2) + "\n")
+
+    decision_path = output_dir / DECISION_CONFIG_FILE
+    if not decision_path.exists():
+        return
+    decision = json.loads(decision_path.read_text())
+    current = decision.get("decision_attention_layout")
+    if packed:
+        wanted = ATTENTION_LAYOUT_PACKED
+    elif current in _SINGLE_READ_LAYOUTS:
+        wanted = current
+    else:
+        wanted = ATTENTION_LAYOUT_SINGLE_DECISION_JSON
+    if current != wanted:
+        decision["decision_attention_layout"] = wanted
+        decision_path.write_text(json.dumps(decision, indent=2) + "\n")
+
+
+class DecisionCheckpointFiles:
+    """Write the files that make saved weights a complete Nemotron Decision checkpoint.
+
+    The checkpointer's metadata hook (see ``NemotronForDecision``). The base checkpoint's files (configuration,
+    tokenizer, model code, ``decision.json`` and ``decision_template.jinja``; no weights) are copied unchanged, then
+    the stage's read layout is recorded (see :func:`write_read_layout`).
+    """
+
+    def __init__(self, base_dir: Path, read_layout: ReadLayout | None) -> None:
+        """Store the source of the files.
+
+        Args:
+            base_dir: Checkpoint the model was loaded from.
+            read_layout: The read layout of the stage being trained; ``None`` keeps the base's files unchanged.
+        """
+        self._base_dir = base_dir
+        self._read_layout = read_layout
+
+    def validate(
+        self, *, tokenizer: PreTrainedTokenizerBase | ProcessorMixin | None, original_model_path: str | None
+    ) -> None:
+        """Check that the base checkpoint is still there before any rank writes."""
+        if not (self._base_dir / "config.json").is_file():
+            raise FileNotFoundError(f"{self._base_dir / 'config.json'} is missing")
+
+    def save(
+        self,
+        *,
+        hf_metadata_dir: str,
+        tokenizer: PreTrainedTokenizerBase | ProcessorMixin | None,
+        original_model_path: str | None,
+        v4_compatible: bool,
+    ) -> None:
+        """Copy the base checkpoint's files into ``hf_metadata_dir`` and record the read layout there."""
+        shutil.copytree(
+            self._base_dir, hf_metadata_dir, ignore=shutil.ignore_patterns(*_NOT_COPIED), dirs_exist_ok=True
+        )
+        write_read_layout(Path(hf_metadata_dir), self._read_layout)
 
 
 class NemotronForDecision(PreTrainedModel):

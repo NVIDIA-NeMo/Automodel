@@ -87,14 +87,13 @@ from nemo_automodel.components.loggers.log_utils import setup_logging
 from nemo_automodel.components.loss.decision import DecisionLossConfig
 from nemo_automodel.components.loss.decision_batch import DecisionTargets, QuestionLogits, assemble_decision_batch
 from nemo_automodel.components.models.common.decision_reader import DecisionRead, DecisionReader
-from nemo_automodel.components.models.nemotron_decision.export import ReadLayout, checkpoint_fingerprint
 from nemo_automodel.components.models.nemotron_decision.model import EARLIER_WEIGHT_NAMES
-from nemo_automodel.components.models.nemotron_decision.packed import packed_length, split_into_reads
+from nemo_automodel.components.models.nemotron_decision.packed import ReadLayout, packed_length, split_into_reads
 from nemo_automodel.components.models.nemotron_decision.reader import (
     NemotronDecisionReader,
     NemotronDecisionReaderConfig,
 )
-from nemo_automodel.components.models.nemotron_decision.serving_prompt import PreparedQuestion
+from nemo_automodel.components.models.nemotron_decision.serving_prompt import PreparedQuestion, checkpoint_fingerprint
 from nemo_automodel.components.training.step_scheduler import StepSchedulerConfig
 from nemo_automodel.components.training.utils import clip_grad_norm
 from nemo_automodel.recipes._dist_utils import create_distributed_setup_from_config

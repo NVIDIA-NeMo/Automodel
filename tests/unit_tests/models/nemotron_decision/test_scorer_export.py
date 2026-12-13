@@ -25,16 +25,14 @@ import torch
 from safetensors.torch import save_file
 from torch import nn
 
-from nemo_automodel.components.models.nemotron_decision.export import (
-    DecisionCheckpointFiles,
-    checkpoint_fingerprint,
-)
+from nemo_automodel.components.models.nemotron_decision.model import DecisionCheckpointFiles
 from nemo_automodel.components.models.nemotron_decision.scorer import (
     full_finetune_trainable,
     gather_head_rows,
     option_logits,
     require_decision_config,
 )
+from nemo_automodel.components.models.nemotron_decision.serving_prompt import checkpoint_fingerprint
 
 HIDDEN, VOCAB = 8, 32
 
@@ -195,7 +193,7 @@ RELEASED_READ_LAYOUT = {
 
 
 def _layout(packed_read=True):
-    from nemo_automodel.components.models.nemotron_decision.export import read_layout_block
+    from nemo_automodel.components.models.nemotron_decision.packed import read_layout_block
 
     return read_layout_block(
         packed_read=packed_read,
