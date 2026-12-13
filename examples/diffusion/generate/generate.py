@@ -124,6 +124,10 @@ def load_pipeline(cfg, dist_info):
     Returns:
         The pipeline with `model.checkpoint` and `model.lora_weights` loaded: a diffusers pipeline,
         or for a custom-model transformer its sampler from `_CUSTOM_MODEL_PIPELINES`.
+
+    Raises:
+        ValueError: If `model.transformer_subfolder` or `model.scheduler_config_overrides` is set for a
+            custom-model transformer.
     """
     from nemo_automodel._diffusers._hf_cache import resolve_diffusion_model_dir
     from nemo_automodel._diffusers.auto_diffusion_pipeline import NeMoAutoDiffusionPipeline, has_custom_transformer
@@ -143,7 +147,15 @@ def load_pipeline(cfg, dist_info):
     if dist_info is not None and hasattr(cfg.distributed, "parallelism"):
         mesh_context = _build_mesh_context(cfg.distributed.parallelism, dist_info)
 
-    if has_custom_transformer(model_id):
+    transformer_subfolder = getattr(cfg.model, "transformer_subfolder", None)
+    if has_custom_transformer(model_id, transformer_subfolder):
+        unsupported = [
+            f"model.{key}"
+            for key in ("transformer_subfolder", "scheduler_config_overrides")
+            if getattr(cfg.model, key, None) is not None
+        ]
+        if unsupported:
+            raise ValueError(f"{', '.join(unsupported)} is not supported for a custom-model transformer.")
         return _load_custom_model_pipeline(cfg, model_id, mesh_context, torch_dtype)
 
     # CPU offload requires modules to stay on CPU so enable_model_cpu_offload()
@@ -159,7 +171,7 @@ def load_pipeline(cfg, dist_info):
         # supports the requested model/context parallelism.
         components_to_parallelize=["transformer"],
         move_to_device=not cpu_offload,
-        transformer_subfolder=getattr(cfg.model, "transformer_subfolder", None),
+        transformer_subfolder=transformer_subfolder,
     )
 
     _fix_text_encoder_weight_tying(pipe)
