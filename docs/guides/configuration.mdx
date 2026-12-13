@@ -290,9 +290,9 @@ Otherwise, dLLM and sequence-classification recipes use their configured
 forward autocast dtype when running CUDA matmuls. Without recipe autocast,
 expert-parallel and sharded FSDP2 layers use their mixed-precision policy's
 `param_dtype`. A reduction-only policy leaves the compute dtype at the model
-default. On a single rank, FSDP2 wraps the forward with autocast on the mesh
-device. A CUDA mesh uses its configured FP16 or BF16 autocast or policy dtype;
-a CPU mesh leaves GPU matmuls in the model dtype. DDP also uses the model dtype
+default. On a single rank, FSDP2 wraps the forward with autocast on the model's
+runtime device and uses its configured FP16 or BF16 autocast or policy dtype.
+DDP also uses the model dtype
 unless the recipe enables autocast. For bitsandbytes 4-bit linears, the
 precision estimate uses the logical matrix size and compute dtype. Setting
 `NVIDIA_TF32_OVERRIDE=0` selects the FP32 peak for FP32 matmuls even when

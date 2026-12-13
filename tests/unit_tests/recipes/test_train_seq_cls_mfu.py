@@ -33,8 +33,9 @@ class _StopAfterMFU(Exception):
 @pytest.mark.parametrize(
     "strategy, sharded, param_dtype, expected",
     [
-        # A single process is not sharded: the classifier keeps its storage dtype unless it autocasts.
-        (FSDP2Config(), False, torch.float32, 80.0),
+        # A single process is not sharded: FSDP2 autocasts on the model's runtime device unless disabled.
+        (FSDP2Config(), False, torch.float32, 2500.0),
+        (FSDP2Config(autocast_dtype=torch.float32), False, torch.float32, 80.0),
         (FSDP2Config(autocast_dtype=torch.bfloat16), False, torch.float32, 2500.0),
         # Sharded FSDP2 computes in the policy's param_dtype, not its reduce_dtype.
         (FSDP2Config(), True, torch.float32, 2500.0),
