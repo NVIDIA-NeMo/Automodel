@@ -349,7 +349,7 @@ def test_packs_with_padding_between_documents_are_rejected() -> None:
     ids=["qkv_format", "seq_lens", "cu_seqlens_padded"],
 )
 def test_thd_packed_inputs_are_rejected(thd_inputs: dict[str, torch.Tensor | str]) -> None:
-    with pytest.raises(NotImplementedError, match="packing_strategy to neat"):
+    with pytest.raises(NotImplementedError, match="output_format to batched"):
         Qwen3_8_FlashNextTextModelBackend(_qsa_config(), _backend())(
             input_ids=torch.ones(1, 8, dtype=torch.long),
             position_ids=torch.arange(8).view(1, -1),

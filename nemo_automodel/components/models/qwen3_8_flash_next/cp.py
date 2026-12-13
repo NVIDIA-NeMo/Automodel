@@ -271,7 +271,7 @@ def shard_batch_for_qwen3_8_flash_next_cp(
     if unsupported_packed_keys or (batch.get("qkv_format") == "thd" and packed_cu_seqlens is None):
         raise NotImplementedError(
             "Qwen3.8-Flash-Next packed context parallelism takes document boundaries from _packed_seq_ids "
-            "(packed_sequence.packing_strategy: neat) or cu_seqlens; "
+            "(packed_sequence.output_format: batched, or packed_sequence.packing_strategy: neat) or cu_seqlens; "
             f"got unsupported keys {unsupported_packed_keys}"
         )
     batch.pop("qkv_format", None)

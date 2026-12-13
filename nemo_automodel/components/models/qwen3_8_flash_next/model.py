@@ -411,7 +411,7 @@ class Qwen3_8_FlashNextTextModelBackend(nn.Module):
             raise NotImplementedError(
                 "Qwen3.8-Flash-Next takes packed documents as _packed_seq_ids [batch, sequence]; THD seq_lens "
                 f"inputs are not supported (got {unsupported_packing_keys or 'qkv_format=thd'}). "
-                "Set packed_sequence.packing_strategy to neat"
+                "Set packed_sequence.output_format to batched (THD packs) or packed_sequence.packing_strategy to neat"
             )
         if self._cp_enabled and _qwen3_8_flash_next_cp_context is None:
             raise RuntimeError(

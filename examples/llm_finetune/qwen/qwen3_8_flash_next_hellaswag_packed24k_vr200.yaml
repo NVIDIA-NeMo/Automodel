@@ -69,7 +69,8 @@ dataset:
 
 packed_sequence:
   packed_sequence_size: 24576
-  packing_strategy: neat
+  packing_strategy: thd
+  output_format: batched  # the packs as per-token document IDs, the packed input this model takes
 
 dataloader:
   _target_: torchdata.stateful_dataloader.StatefulDataLoader
