@@ -573,7 +573,7 @@ class DummyNemotronOmniProcessor:
         return "chat:" + str(len(text_conversation))
 
     def __call__(self, *, text, return_tensors, **kwargs):
-        assert return_tensors == "pt"
+        assert return_tensors is None
         n = self.sample_lens[self._call_idx]
         self._call_idx += 1
         ids = torch.arange(1, n + 1, dtype=torch.long).unsqueeze(0)
@@ -621,7 +621,7 @@ class DummyNemotronOmniImageProcessor(DummyNemotronOmniProcessor):
         self.seen_kwargs: list = []
 
     def __call__(self, *, text, return_tensors, **kwargs):
-        assert return_tensors == "pt"
+        assert return_tensors is None
         self.seen_kwargs.append(kwargs)
         ids = torch.tensor([[1, 2, 3]], dtype=torch.long)
         out = {"input_ids": ids, "attention_mask": torch.ones_like(ids)}
@@ -680,7 +680,7 @@ class DummyNemotronOmniTruncationProcessor(DummyNemotronOmniProcessor):
         self.sample_ids = sample_ids
 
     def __call__(self, *, text, return_tensors, **kwargs):
-        assert return_tensors == "pt"
+        assert return_tensors is None
         idx = self._call_idx
         self._call_idx += 1
         ids = torch.tensor([self.sample_ids[idx]], dtype=torch.long)
@@ -755,6 +755,72 @@ def test_nemotron_omni_collate_keeps_images_when_truncation_spares_them(collate_
     assert batch["input_ids"].tolist() == [first_sample_ids[:5], second_sample_ids[:5]]
     assert isinstance(batch["pixel_values"], list)
     assert [tuple(pv.shape) for pv in batch["pixel_values"]] == [(3, 4, 4), (3, 5, 4)]
+    assert batch["image_flags"].shape == (2, 1)
+
+
+class DummyNemotronOmniMixedResProcessor(DummyNemotronOmniProcessor):
+    """return_tensors=None variant: a single sample with several images comes back as the real
+    NemotronOmni processor returns it -- input_ids / attention_mask as nested python lists and
+    pixel_values as a per-image list whose tiles may differ in native resolution."""
+
+    def __init__(self, pixel_shapes):
+        super().__init__()
+        self._pixel_shapes = pixel_shapes
+
+    def __call__(self, *, text, return_tensors, **kwargs):
+        assert return_tensors is None
+        n_img = len(kwargs.get("images", []))
+        ids = [[1, 7] + [self.IMAGE_TOKEN_ID] * n_img + [2]]
+        out = {"input_ids": ids, "attention_mask": [[1] * len(ids[0])]}
+        if n_img:
+            out["pixel_values"] = [torch.full((3, h, w), float(k + 1)) for k, (h, w) in enumerate(self._pixel_shapes)]
+        return out
+
+
+def _nemotron_omni_multi_image_example(n_images):
+    from PIL import Image as PILImage
+
+    content = [{"type": "image", "image": PILImage.new("RGB", (4, 4))} for _ in range(n_images)]
+    content.append({"type": "text", "text": "compare these"})
+    return [
+        {
+            "conversation": [
+                {"role": "user", "content": content},
+                {"role": "assistant", "content": "done"},
+            ]
+        }
+    ]
+
+
+def test_nemotron_omni_collate_mixed_resolution_images_in_one_sample(collate_mod, monkeypatch):
+    """A single sample carrying several images of different native resolutions must not crash.
+
+    With return_tensors=None the processor hands pixel_values back as a per-image list; the collate
+    keeps the ragged list (extract_feature accepts it) instead of stacking it, which previously
+    raised "stack expects each tensor to be equal size".
+    """
+    processor = DummyNemotronOmniMixedResProcessor([(8, 8), (4, 6)])
+    monkeypatch.setattr(collate_mod, "build_labels", lambda ids, conv, p: torch.zeros_like(ids), raising=True)
+
+    batch = collate_mod.nemotron_omni_collate_fn(_nemotron_omni_multi_image_example(2), processor=processor)
+
+    assert isinstance(batch["pixel_values"], list)
+    assert [tuple(pv.shape) for pv in batch["pixel_values"]] == [(3, 8, 8), (3, 4, 6)]
+    assert all(pv.dtype == torch.bfloat16 for pv in batch["pixel_values"])
+    assert batch["image_flags"].shape == (2, 1)
+
+
+def test_nemotron_omni_collate_equal_resolution_images_in_one_sample_still_stack(collate_mod, monkeypatch):
+    """Regression: when a sample's images share a resolution the collate still stacks them into one
+    tensor, so the equal-size common path is unchanged by the mixed-resolution fix."""
+    processor = DummyNemotronOmniMixedResProcessor([(4, 4), (4, 4)])
+    monkeypatch.setattr(collate_mod, "build_labels", lambda ids, conv, p: torch.zeros_like(ids), raising=True)
+
+    batch = collate_mod.nemotron_omni_collate_fn(_nemotron_omni_multi_image_example(2), processor=processor)
+
+    assert isinstance(batch["pixel_values"], torch.Tensor)
+    assert batch["pixel_values"].shape == (2, 3, 4, 4)
+    assert batch["pixel_values"].dtype == torch.bfloat16
     assert batch["image_flags"].shape == (2, 1)
 
 
