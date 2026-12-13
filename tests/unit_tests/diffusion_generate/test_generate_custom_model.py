@@ -80,7 +80,8 @@ def _patch_load_pipeline(monkeypatch, custom):
         "nemo_automodel._diffusers._hf_cache.resolve_diffusion_model_dir", lambda name: f"/local/{name}"
     )
     monkeypatch.setattr(
-        "nemo_automodel._diffusers.auto_diffusion_pipeline.has_custom_transformer", lambda model_dir: custom
+        "nemo_automodel._diffusers.auto_diffusion_pipeline.has_custom_transformer",
+        lambda model_dir, transformer_subfolder=None: custom,
     )
     monkeypatch.setattr(gen, "patch_t5_layer_norm", lambda: None)
     return SimpleNamespace(
