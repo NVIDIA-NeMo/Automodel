@@ -58,6 +58,7 @@ from nemo_automodel.components.distributed.model_parallelizer import (
     compile_parallelized_model,
     parallelize_model,
 )
+from nemo_automodel.components.models.common.utils import row_padded_te_linear_cls
 from nemo_automodel.shared.import_utils import safe_import_te
 from nemo_automodel.shared.utils import dtype_from_str
 
@@ -405,6 +406,8 @@ def _replace_linear_with_transformer_engine(
         raise ImportError("model.transformer_engine_linear=true requires transformer_engine.pytorch to be importable")
 
     te_linear_cls = transformer_engine.pytorch.Linear
+    # Under FP8 the row count must be FP8-friendly; pad it inside each converted linear instead of in the model.
+    converted_linear_cls = row_padded_te_linear_cls(te_linear_cls) if fp8_safe_only else te_linear_cls
     converted = 0
     skipped = 0
 
@@ -422,7 +425,7 @@ def _replace_linear_with_transformer_engine(
                         tuple(child.weight.shape),
                     )
                     continue
-                te_linear = te_linear_cls(
+                te_linear = converted_linear_cls(
                     child.in_features,
                     child.out_features,
                     bias=child.bias is not None,
