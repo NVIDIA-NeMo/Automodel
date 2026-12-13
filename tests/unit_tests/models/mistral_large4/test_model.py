@@ -23,13 +23,20 @@ import pytest
 import torch
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
 from torch.nn import functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from nemo_automodel._transformers.model_capabilities import query_capabilities
 from nemo_automodel._transformers.registry import ModelRegistry
 from nemo_automodel.components.distributed.parallelizer import get_model_layer_groups
+from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.common.lm_head import LMHead
 from nemo_automodel.components.models.common.utils import cast_model_to_dtype
-from nemo_automodel.components.models.mistral_large4.attention import MistralLarge4Indexer, SequenceLayout
+from nemo_automodel.components.models.mistral_large4 import attention as mistral_attention
+from nemo_automodel.components.models.mistral_large4.attention import (
+    MistralLarge4Attention,
+    MistralLarge4Indexer,
+    SequenceLayout,
+)
 from nemo_automodel.components.models.mistral_large4.config import ConfigValue
 from nemo_automodel.components.models.mistral_large4.model import MistralLarge4ForCausalLM
 from nemo_automodel.components.models.mistral_large4.rope_utils import MistralLarge4Rotary
@@ -40,7 +47,7 @@ def make_model(*, seed: int = 312, **overrides: ConfigValue | torch.dtype) -> Mi
     torch.manual_seed(seed)
     model = MistralLarge4ForCausalLM(tiny_config(**overrides))
     model.initialize_weights(torch.device("cpu"))
-    # Exercise learned frequencies/SSMax, including gradients into every shared alpha.
+    # Exercise nonzero LeRoPE frequency scales and SSMax.
     with torch.no_grad():
         model.model.rotary_emb.alpha.copy_(torch.tensor([0.1234567, -0.217891]))
         for name, p in model.named_parameters():
@@ -49,14 +56,22 @@ def make_model(*, seed: int = 312, **overrides: ConfigValue | torch.dtype) -> Mi
     return model
 
 
-def test_forward_backward_update_against_independent_oracle() -> None:
+@pytest.mark.parametrize("chunked", [False, True])
+def test_forward_backward_update_against_independent_oracle(chunked: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    if chunked:
+        # Seven keys and a three-query chunk leave a one-query tail to recompute.
+        monkeypatch.setattr(mistral_attention, "_SDPA_MASK_MAX_ELEMENTS", 21)
     dtype = torch.float32
-    model = make_model(dtype=dtype)
-    source = model.state_dict_adapter.to_hf(dict(model.named_parameters()))
+    model = make_model(dtype=dtype, v_head_dim=8)
+    # keep_vars retains Parameters, so the frozen LeRoPE buffer joins the oracle without a gradient.
+    source = model.state_dict_adapter.to_hf(model.state_dict(keep_vars=True))
     oracle = {k: v.detach().clone().requires_grad_(v.requires_grad) for k, v in source.items()}
     ids = torch.tensor([1, 5, 7, 2, 9, 3, 8])
     expected = reference_logits(oracle, ids, model.config)
-    actual = model(ids[None]).logits[0]
+    # The CPU default can select fused SDPA for equal query and value widths.
+    # Recompute must preserve the forward-only math backend choice.
+    with sdpa_kernel(SDPBackend.MATH):
+        actual = model(ids[None]).logits[0]
     # FP32 permits only floating reduction-order differences.
     atol, rtol = 2e-6, 2e-5
     torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
@@ -75,7 +90,7 @@ def test_forward_backward_update_against_independent_oracle() -> None:
             torch.testing.assert_close(gradients[key], reference_grad, atol=atol * 8, rtol=rtol * 2, msg=key)
     torch.optim.SGD(model.parameters(), lr=0.001).step()
     torch.optim.SGD(oracle.values(), lr=0.001).step()
-    source = model.state_dict_adapter.to_hf(dict(model.named_parameters()))
+    source = model.state_dict_adapter.to_hf(model.state_dict(keep_vars=True))
     for key, parameter in source.items():
         torch.testing.assert_close(parameter, oracle[key], atol=atol, rtol=rtol, msg=key)
 
@@ -97,6 +112,9 @@ def test_registry_meta_initialization_and_precision() -> None:
     original = model.model.rotary_emb.alpha.detach().clone()
     cast_model_to_dtype(model, torch.bfloat16)
     torch.testing.assert_close(model.model.rotary_emb.alpha, original, rtol=0, atol=0)
+    # LeRoPE scales are a fixed checkpoint buffer, as released, never a trainable parameter.
+    assert "model.rotary_emb.alpha" in model.state_dict()
+    assert all(not name.startswith("model.rotary_emb.") for name, _ in model.named_parameters())
     assert all(
         p.dtype == torch.float32
         for name, p in model.named_parameters()
@@ -129,7 +147,10 @@ def test_packed_isolation_padding_and_document_edge_loss() -> None:
     assert model(padded, attention_mask=torch.zeros_like(mask), labels=padded).loss.item() == 0
 
 
-def test_late_kv_sharing_35_39_recompute_gradients() -> None:
+@pytest.mark.parametrize("chunked", [False, True])
+def test_late_kv_sharing_35_39_recompute_gradients(chunked: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    if chunked:
+        monkeypatch.setattr(mistral_attention, "_SDPA_MASK_MAX_ELEMENTS", 10)
     depth = 40
     model = make_model(num_hidden_layers=depth, nope_layer_flags=None, kv_source_layers=None, index_sharing=None)
     checked = copy.deepcopy(model)
@@ -138,7 +159,7 @@ def test_late_kv_sharing_35_39_recompute_gradients() -> None:
     ids = torch.tensor([[1, 4, 7, 2, 9]])
     positions = torch.tensor([[2047, 2048, 2049, 4095, 4096]])
     out, out_ac = model(ids, position_ids=positions).logits, checked(ids, position_ids=positions).logits
-    source = model.state_dict_adapter.to_hf(dict(model.named_parameters()))
+    source = model.state_dict_adapter.to_hf(model.state_dict(keep_vars=True))
     oracle = {k: v.detach().clone().requires_grad_(v.requires_grad) for k, v in source.items()}
     expected = reference_logits(oracle, ids[0], model.config, positions[0])
     torch.testing.assert_close(out[0], expected, atol=2e-6, rtol=2e-5)
@@ -241,9 +262,6 @@ def test_bf16_forward_against_token_oracle() -> None:
 
 
 def test_sparse_attention_excludes_unselected_keys_beyond_2048() -> None:
-    from nemo_automodel.components.models.common import BackendConfig
-    from nemo_automodel.components.models.mistral_large4.attention import MistralLarge4Attention
-
     c = tiny_config(index_topk=2048)
     attention = MistralLarge4Attention(c, BackendConfig(), layer_idx=0, dtype=torch.float32)
     with torch.no_grad():
@@ -265,6 +283,63 @@ def test_sparse_attention_excludes_unselected_keys_beyond_2048() -> None:
     assert (output[-1] - expected[-1]).abs().max() > 1e-7
 
 
+@pytest.mark.parametrize("dense", [False, True])
+def test_long_sdpa_masks_have_bounded_storage(dense: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    length = 131_072
+    processed = 0
+
+    def check_mask(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_mask: torch.Tensor | None = None,
+        dropout_p: float = 0.0,
+        is_causal: bool = False,
+        *,
+        scale: float | None = None,
+        enable_gqa: bool = False,
+    ) -> torch.Tensor:
+        """Check a mask for Q/K [batch, heads, tokens, head_dim] and V with value_dim last.
+
+        Args:
+            query: [batch, heads, query_tokens, head_dim].
+            key: [batch, heads, key_tokens, head_dim].
+            value: [batch, heads, key_tokens, value_dim].
+            attn_mask: Broadcastable boolean [batch, heads, query_tokens, key_tokens].
+            dropout_p: Dropout probability.
+            is_causal: Whether SDPA supplies a causal mask internally.
+            scale: Query-key score scale.
+            enable_gqa: Whether to use grouped-query attention.
+
+        Returns:
+            Meta output [batch, heads, query_tokens, value_dim].
+        """
+        nonlocal processed
+        processed += query.shape[-2]
+        assert key.shape[-2] == processed
+        assert attn_mask is not None and attn_mask.dtype == torch.bool
+        assert attn_mask.shape[-2:] == (query.shape[-2], key.shape[-2])
+        assert attn_mask.untyped_storage().nbytes() <= 16 * 1024**2
+        return value.new_empty((*query.shape[:-1], value.shape[-1]))
+
+    monkeypatch.setattr(F, "scaled_dot_product_attention", check_mask)
+    with torch.device("meta"), torch.no_grad():
+        config = tiny_config()
+        # A shared index layer accepts selections without running the indexer at 128K.
+        attention = MistralLarge4Attention(config, BackendConfig(attn="sdpa"), layer_idx=2, dtype=torch.bfloat16)
+        positions = torch.arange(length)
+        documents = positions // 3 if dense else torch.zeros_like(positions)
+        layout = SequenceLayout(
+            positions, documents, torch.ones_like(positions, dtype=torch.bool), dense_selection=dense
+        )
+        tables = (torch.empty(length, config.qk_rope_head_dim // 2),) * 2
+        x = torch.empty(length, config.hidden_size, dtype=torch.bfloat16)
+        indices = None if dense else torch.empty(length, config.index_topk, dtype=torch.long)
+        output, _, _ = attention(x, tables, layout, None, indices)
+    assert output.shape == x.shape
+    assert processed == length
+
+
 def test_existing_loss_guard_and_padding_mask() -> None:
     from nemo_automodel.components.loss.chunked_ce import ChunkedCrossEntropy
 
@@ -275,6 +350,19 @@ def test_existing_loss_guard_and_padding_mask() -> None:
     padding = torch.tensor([[True, False, False, False, True]])
     expected = model(ids, attention_mask=(~padding).long()).logits
     torch.testing.assert_close(model(ids, padding_mask=padding).logits, expected, rtol=0, atol=0)
+
+
+def test_padding_rows_skip_routed_experts() -> None:
+    model = make_model()
+    token_masks = []
+    for block in model.model.layers:
+        if block.moe_config is not None:
+            block.mlp.experts.register_forward_pre_hook(lambda module, args: token_masks.append(args[1].clone()))
+    padding = torch.tensor([[True, False, False, False, True]])
+    model(torch.tensor([[0, 1, 3, 8, 0]]), padding_mask=padding)
+    assert len(token_masks) == model.config.num_hidden_layers - model.config.first_k_dense_replace
+    for token_mask in token_masks:
+        assert torch.equal(token_mask, ~padding.flatten())
 
 
 def test_indexer_lora_rejected_after_framework_initialization() -> None:
@@ -358,7 +446,8 @@ def compare_bf16_gradients(
     numerical check, not a substitute for distributed precision/lifecycle tests.
     """
     model = make_model(dtype=torch.bfloat16, seed=seed)
-    native = dict(model.named_parameters())
+    # keep_vars retains Parameters; the frozen LeRoPE buffer joins the oracle without a gradient.
+    native = model.state_dict(keep_vars=True)
     parameters = (
         {
             name: torch.nn.Parameter(value.detach().float().clone(), requires_grad=value.requires_grad)
