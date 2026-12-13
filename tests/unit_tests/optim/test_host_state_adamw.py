@@ -1,4 +1,4 @@
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -14,9 +14,15 @@
 
 """HostStateAdamW returns the update of torch.optim.AdamW(fused=True) on FP32 copies of the weights."""
 
+import sys
+from pathlib import Path
+
 import pytest
 import torch
+import torch.distributed.checkpoint as dcp
 
+from nemo_automodel.components.checkpoint.stateful_wrappers import OptimizerState
+from nemo_automodel.components.optim import host_state_adamw
 from nemo_automodel.components.optim.host_state_adamw import HostStateAdamW
 
 # Smaller and larger than a slice of 1,500 or 700 weights: a tensor is cut over slices and a slice holds several
@@ -217,16 +223,144 @@ def test_state_dict_carries_fp32_master_weights_and_moments() -> None:
 
 
 @pytest.mark.cpu_only
-def test_weight_changed_after_construction_is_rejected_at_the_first_step() -> None:
+@pytest.mark.parametrize("late", [False, True])
+def test_weights_loaded_after_construction_become_the_master_weights(late: bool) -> None:
+    # As a resume from a checkpoint without optimizer state: the weights are loaded after the optimizer is built.
     parameters = _parameters(torch.device("cpu"), seed=1)
     optimizer = _optimizer(parameters, CUT_SLICES[0], 0.0)
     with torch.no_grad():
-        parameters[1].add_(1.0)
+        for param in parameters:
+            param.add_(1.0)
+    # The reference is an optimizer built after the change.
+    twins = [torch.nn.Parameter(param.detach().clone()) for param in parameters]
+    reference = _optimizer(twins, CUT_SLICES[0], 0.0)
+
+    for step in range(3):
+        for index, (param, twin) in enumerate(zip(parameters, twins, strict=True)):
+            # With ``late`` the second tensor has no gradient at the first step and steps first at the second.
+            skipped = late and step == 0 and index == 1
+            param.grad = None if skipped else torch.full_like(param, 0.01 * (index + 1))
+            twin.grad = None if skipped else torch.full_like(twin, 0.01 * (index + 1))
+        optimizer.step()
+        reference.step()
+
+    for param, twin in zip(parameters, twins, strict=True):
+        assert torch.equal(param.detach(), twin.detach())
+        for key in ("master", "exp_avg", "exp_avg_sq", "step"):
+            assert torch.equal(optimizer.state[param][key], reference.state[twin][key])
+
+
+@pytest.mark.cpu_only
+def test_weight_changed_after_the_state_was_loaded_is_rejected_and_nothing_steps() -> None:
+    parameters = _parameters(torch.device("cpu"), seed=1)
+    optimizer = _optimizer(parameters, CUT_SLICES[0], 0.0)
+    optimizer.load_state_dict(optimizer.state_dict())
+    # The changed tensor lies in the later slices: the slices before it must not have stepped when it is found.
+    with torch.no_grad():
+        parameters[6].add_(1.0)
     for param in parameters:
-        param.grad = torch.zeros_like(param)
+        param.grad = torch.ones_like(param)
+    weights = [param.detach().clone() for param in parameters]
+    masters = [optimizer.state[param]["master"].clone() for param in parameters]
 
     with pytest.raises(RuntimeError, match="not the cast of its master weight"):
         optimizer.step()
+
+    for param, weight, master in zip(parameters, weights, masters, strict=True):
+        assert torch.equal(param.detach(), weight)
+        assert torch.equal(optimizer.state[param]["master"], master)
+        assert float(optimizer.state[param]["step"]) == 0.0
+
+
+def _write(directory: Path, files: dict[str, str]) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    for name, text in files.items():
+        (directory / name).write_text(text, encoding="ascii")
+
+
+@pytest.mark.cpu_only
+def test_cgroup_v2_limit_of_an_ancestor_is_read(tmp_path: Path) -> None:
+    membership = tmp_path / "cgroup"
+    membership.write_text("0::/job/step\n", encoding="ascii")
+    mount = tmp_path / "mount"
+    _write(mount / "job", {"memory.max": "1000000\n", "memory.current": "400000\n"})
+    _write(mount / "job", {"memory.stat": "anon 1\ninactive_file 100000\nactive_file 50000\n"})
+    _write(mount / "job" / "step", {"memory.max": "max\n", "memory.current": "1\n"})
+
+    # The limit less the use, plus the file cache the cgroup can drop.
+    assert host_state_adamw._cgroup_available_bytes(str(membership), str(mount)) == 750000
+
+
+@pytest.mark.cpu_only
+def test_cgroup_v1_limit_is_read(tmp_path: Path) -> None:
+    membership = tmp_path / "cgroup"
+    membership.write_text("3:cpu,cpuacct:/docker/abc\n7:memory:/docker/abc\n", encoding="ascii")
+    mount = tmp_path / "mount"
+    # Inside a container the cgroup is mounted at the root, not at the path the membership file names.
+    _write(mount / "memory", {"memory.limit_in_bytes": "2000000\n", "memory.usage_in_bytes": "500000\n"})
+
+    assert host_state_adamw._cgroup_available_bytes(str(membership), str(mount)) == 1500000
+
+
+@pytest.mark.cpu_only
+def test_cgroup_without_a_limit_reports_nothing(tmp_path: Path) -> None:
+    membership = tmp_path / "cgroup"
+    membership.write_text("0::/job\n", encoding="ascii")
+    mount = tmp_path / "mount"
+    _write(mount / "job", {"memory.max": "max\n", "memory.current": "400000\n"})
+
+    assert host_state_adamw._cgroup_available_bytes(str(membership), str(mount)) is None
+    assert host_state_adamw._cgroup_available_bytes(str(tmp_path / "absent"), str(mount)) is None
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(("machine", "cgroup", "expected"), [(900, 300, 300), (200, 300, 200), (900, None, 900)])
+def test_available_host_memory_is_the_smaller_of_the_machine_and_the_cgroup(
+    monkeypatch: pytest.MonkeyPatch, machine: int, cgroup: int | None, expected: int
+) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(host_state_adamw, "_machine_available_bytes", lambda numa_node: machine)
+    monkeypatch.setattr(host_state_adamw, "_cgroup_available_bytes", lambda: cgroup)
+
+    assert host_state_adamw._available_host_bytes(None) == expected
+
+
+@pytest.mark.cpu_only
+def test_add_param_group_after_construction_is_rejected() -> None:
+    optimizer = _optimizer(_parameters(torch.device("cpu"), seed=1), CUT_SLICES[0], 0.0)
+
+    with pytest.raises(ValueError, match="add_param_group"):
+        optimizer.add_param_group({"params": [torch.nn.Parameter(torch.zeros(4, dtype=torch.bfloat16))]})
+
+
+@pytest.mark.cpu_only
+def test_too_little_host_memory_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(host_state_adamw, "_available_host_bytes", lambda numa_node: 1024)
+
+    with pytest.raises(MemoryError, match="GiB of host memory"):
+        _optimizer(_parameters(torch.device("cpu"), seed=1), CUT_SLICES[0], 0.0)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the host state is a mapping on Linux only")
+def test_host_state_is_not_inherited_by_forked_processes() -> None:
+    parameter = torch.nn.Parameter(torch.zeros(1 << 20, dtype=torch.bfloat16))
+    optimizer = HostStateAdamW([parameter], lr=LR)
+    address = optimizer.state[parameter]["master"].data_ptr()
+
+    flags = None
+    inside = False
+    for line in Path("/proc/self/smaps").read_text(encoding="ascii").splitlines():
+        fields = line.split()
+        if fields and "-" in fields[0] and not fields[0].endswith(":"):
+            first, last = (int(bound, 16) for bound in fields[0].split("-"))
+            inside = first <= address < last
+        elif inside and fields and fields[0] == "VmFlags:":
+            flags = fields[1:]
+            break
+
+    # "dc" is the kernel's VM_DONTCOPY, set by MADV_DONTFORK.
+    assert flags is not None and "dc" in flags
 
 
 @pytest.mark.cpu_only
@@ -258,3 +392,70 @@ def test_state_with_another_number_of_groups_is_rejected() -> None:
 
     with pytest.raises(ValueError, match="parameter groups"):
         optimizer.load_state_dict(single_group.state_dict())
+
+
+@pytest.mark.cpu_only
+def test_state_with_other_group_sizes_is_rejected() -> None:
+    parameters = _parameters(torch.device("cpu"), seed=1)
+    optimizer = _optimizer(parameters, CUT_SLICES[0], 0.0)
+    others = _parameters(torch.device("cpu"), seed=1)
+    regrouped = HostStateAdamW([{"params": others[:5]}, {"params": others[5:]}], lr=LR)
+
+    with pytest.raises(ValueError, match="parameters"):
+        optimizer.load_state_dict(regrouped.state_dict())
+
+
+@pytest.mark.cpu_only
+def test_state_of_another_optimizer_is_rejected() -> None:
+    parameters = _parameters(torch.device("cpu"), seed=1)
+    optimizer = _optimizer(parameters, CUT_SLICES[0], 0.0)
+    others = [torch.nn.Parameter(param.detach().float().clone()) for param in parameters]
+    adamw = torch.optim.AdamW(_groups(others), lr=LR)
+    for param in others:
+        param.grad = torch.ones_like(param)
+    adamw.step()
+
+    with pytest.raises(ValueError, match="not written by HostStateAdamW"):
+        optimizer.load_state_dict(adamw.state_dict())
+
+
+class _TinyModel(torch.nn.Module):
+    """Three parameters: [40, 30] and [2500] in BF16 and [64] in FP32."""
+
+    def __init__(self, seed: int) -> None:
+        super().__init__()
+        generator = torch.Generator().manual_seed(seed)
+        self.matrix = torch.nn.Parameter((torch.randn(40, 30, generator=generator) * 0.05).to(torch.bfloat16))
+        self.vector = torch.nn.Parameter((torch.randn(2500, generator=generator) * 0.05).to(torch.bfloat16))
+        self.fp32 = torch.nn.Parameter(torch.randn(64, generator=generator) * 0.05)
+
+
+def _step_tiny(model: _TinyModel, optimizer: HostStateAdamW, seed: int) -> None:
+    generator = torch.Generator().manual_seed(seed)
+    for param in model.parameters():
+        param.grad = (torch.randn(param.shape, generator=generator) * 0.01).to(param.dtype)
+    optimizer.step()
+
+
+@pytest.mark.cpu_only
+def test_resumes_through_the_checkpoint_wrapper(tmp_path: Path) -> None:
+    model = _TinyModel(seed=1)
+    optimizer = HostStateAdamW(model.parameters(), lr=LR, betas=(0.9, 0.95), slice_elems=CUT_SLICES[0])
+    for seed in range(3):
+        _step_tiny(model, optimizer, seed)
+    dcp.save(OptimizerState(model, optimizer).state_dict(), checkpoint_id=tmp_path)
+
+    # The recipe's resume: DCP loads into the fresh optimizer's own state tensors, then the wrapper loads them.
+    fresh_model = _TinyModel(seed=99)
+    fresh_optimizer = HostStateAdamW(fresh_model.parameters(), lr=LR, betas=(0.9, 0.95), slice_elems=CUT_SLICES[0])
+    fresh_state = OptimizerState(fresh_model, fresh_optimizer)
+    skeleton = fresh_state.state_dict()
+    dcp.load(skeleton, checkpoint_id=tmp_path)
+    fresh_state.load_state_dict(skeleton)
+
+    for current_model, current_optimizer in ((model, optimizer), (fresh_model, fresh_optimizer)):
+        _step_tiny(current_model, current_optimizer, seed=3)
+    for param, fresh_param in zip(model.parameters(), fresh_model.parameters(), strict=True):
+        assert torch.equal(param, fresh_param)
+        for key in ("master", "exp_avg", "exp_avg_sq", "step"):
+            assert torch.equal(optimizer.state[param][key], fresh_optimizer.state[fresh_param][key]), key

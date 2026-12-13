@@ -8,6 +8,8 @@
 #   * no peft section                    -> all parameters are trainable
 #   * model.torch_dtype: bfloat16        -> the optimizer keeps the FP32 master weights itself
 #   * optimizer: HostStateAdamWConfig    -> optimizer state in host memory
+#   * packed_sequence_size: 4096 (thd)   -> local_batch_size counts packed rows of 4096 tokens; the rows
+#                                           are left unpadded and the dataloader uses the THD collater
 #
 # Needs a host with about 360 GiB of free memory beside the GPU. In a container, NUMA binding
 # (optimizer.numa_node) needs `--cap-add SYS_NICE` and pinned host memory needs `--ulimit memlock=-1`.
@@ -47,7 +49,8 @@ model:
 compile:
   enabled: false
 
-# A checkpoint carries the optimizer's state as well: about 412 GiB for this model.
+# A checkpoint carries the optimizer's state as well: about 412 GiB for this model. Leave is_async
+# off: asynchronous checkpointing stages a second copy of the 353 GiB of state in host memory.
 checkpoint:
   enabled: false
 
@@ -88,6 +91,8 @@ optimizer:
   # Weights per slice: 2^28 weights take 8 GiB of the GPU for the two staging sets.
   slice_elems: 268435456
   # Host NUMA node to bind the state to (the node of the CPU's memory); null leaves it to the kernel.
+  # Where the GPU's memory is a host NUMA node as well, as on a DGX Station, name the CPU's node
+  # (`--optimizer.numa_node=0` there): unbound state can be placed in the GPU's own memory.
   numa_node: null
   # GiB of state that may move to the GPU after the first step: 0 keeps all of it in host memory,
   # null moves as much as the GPU's free memory takes, less resident_margin_gib.

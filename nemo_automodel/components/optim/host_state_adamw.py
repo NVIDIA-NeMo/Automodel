@@ -1,4 +1,4 @@
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -51,7 +51,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import chain
-from typing import NamedTuple, overload
+from typing import Any, NamedTuple, overload
 
 import torch
 from torch.distributed.tensor import DTensor
@@ -64,6 +64,8 @@ _PARAM_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _FP32_BYTES = 4
 _STATE_BYTES_PER_WEIGHT = len(_STATE_KEYS) * _FP32_BYTES
 _GIB = 2**30
+_KIB = 2**10
+_NO_CGROUP_LIMIT = 2**60
 
 _MPOL_BIND = 2
 # mbind(2) has no glibc wrapper outside libnuma, so it is called by syscall number.
@@ -102,16 +104,134 @@ def _bind_to_numa_node(address: int, length: int, node: int) -> None:
         raise OSError(code, f"mbind to NUMA node {node} failed: {os.strerror(code)}{hint}")
 
 
+def _read_text(path: str) -> str | None:
+    """Read a small text file of the kernel; ``None`` if it cannot be read."""
+    try:
+        with open(path, encoding="ascii") as file:
+            return file.read()
+    except OSError:
+        return None
+
+
+def _cgroup_room_bytes(directory: str, limit_name: str, usage_name: str) -> int | None:
+    """Read what one cgroup still allows: its memory limit less its use, plus its file cache, which it can drop.
+
+    Args:
+        directory: Directory of the cgroup.
+        limit_name: Name of the limit file: ``memory.max`` (v2) or ``memory.limit_in_bytes`` (v1).
+        usage_name: Name of the usage file: ``memory.current`` (v2) or ``memory.usage_in_bytes`` (v1).
+
+    Returns:
+        Bytes left, or ``None`` when the cgroup sets no limit or its files cannot be read.
+    """
+    limit = (_read_text(os.path.join(directory, limit_name)) or "").strip()
+    usage = (_read_text(os.path.join(directory, usage_name)) or "").strip()
+    # v2 writes "max" for no limit; v1 writes a number near 2**63.
+    if not limit.isdigit() or not usage.isdigit() or int(limit) >= _NO_CGROUP_LIMIT:
+        return None
+    file_cache = 0
+    for line in (_read_text(os.path.join(directory, "memory.stat")) or "").splitlines():
+        fields = line.split()
+        if len(fields) == 2 and fields[0] in ("inactive_file", "active_file") and fields[1].isdigit():
+            file_cache += int(fields[1])
+    return max(0, int(limit) - int(usage) + file_cache)
+
+
+def _cgroup_available_bytes(membership: str = "/proc/self/cgroup", mount: str = "/sys/fs/cgroup") -> int | None:
+    """Read how much memory the process's cgroup and its ancestors still allow.
+
+    A container's or a batch job's memory limit is a cgroup limit; the machine's own figures do not show it.
+
+    Args:
+        membership: The process's cgroup membership file.
+        mount: Where the cgroup filesystem is mounted.
+
+    Returns:
+        Bytes the tightest limit leaves, or ``None`` when no limit is set or the files cannot be read.
+    """
+    # v2: "0::/path"; the v1 memory controller: "7:memory:/path".
+    found: tuple[str, str, str, str] | None = None
+    for line in (_read_text(membership) or "").splitlines():
+        fields = line.strip().split(":", 2)
+        if len(fields) != 3:
+            continue
+        if "memory" in fields[1].split(","):
+            found = (os.path.join(mount, "memory"), fields[2], "memory.limit_in_bytes", "memory.usage_in_bytes")
+            break
+        if fields[1] == "" and found is None:
+            found = (mount, fields[2], "memory.max", "memory.current")
+    if found is None:
+        return None
+    base, path, limit_name, usage_name = found
+    parts = [part for part in path.split("/") if part]
+    rooms = []
+    for depth in range(len(parts), -1, -1):
+        room = _cgroup_room_bytes(os.path.join(base, *parts[:depth]), limit_name, usage_name)
+        if room is not None:
+            rooms.append(room)
+    return min(rooms) if rooms else None
+
+
+def _available_host_bytes(numa_node: int | None) -> int | None:
+    """Read how much host memory the state can take.
+
+    The smaller of what the machine has (free memory plus the file cache the kernel can drop, of ``numa_node``
+    or of the whole host) and what the process's cgroup still allows.
+
+    Args:
+        numa_node: NUMA node to read, or ``None`` for the whole host.
+
+    Returns:
+        Bytes available, or ``None`` where the platform does not report them.
+    """
+    if not sys.platform.startswith("linux"):
+        return None
+    figures = [
+        figure for figure in (_machine_available_bytes(numa_node), _cgroup_available_bytes()) if figure is not None
+    ]
+    return min(figures) if figures else None
+
+
+def _machine_available_bytes(numa_node: int | None) -> int | None:
+    """Read the free memory, plus the file cache the kernel can drop, of a NUMA node or of the whole host.
+
+    Args:
+        numa_node: NUMA node to read, or ``None`` for the whole host.
+
+    Returns:
+        Bytes available, or ``None`` when the kernel's file cannot be read.
+    """
+    path = "/proc/meminfo" if numa_node is None else f"/sys/devices/system/node/node{numa_node}/meminfo"
+    text = _read_text(path)
+    if text is None:
+        return None
+    lines = text.splitlines()
+    # "MemFree:  123 kB" for the host, "Node 0 MemFree:  123 kB" for a node.
+    kib: dict[str, int] = {}
+    for line in lines:
+        name, _, value = line.partition(":")
+        fields = value.split()
+        if name and len(fields) == 2 and fields[1] == "kB" and fields[0].isdigit():
+            kib[name.split()[-1]] = int(fields[0])
+    if "MemAvailable" in kib:
+        return kib["MemAvailable"] * _KIB
+    if "MemFree" not in kib:
+        return None
+    return (kib["MemFree"] + kib.get("Active(file)", 0) + kib.get("Inactive(file)", 0)) * _KIB
+
+
 class _HostBuffer:
     """FP32 host storage of one state tensor of one parameter.
 
     On Linux the storage is an anonymous private mapping, which the kernel hands out zero-filled. It is bound to
     ``numa_node`` before any page is touched and, when ``pin`` is set, registered with CUDA in place, which pins it
-    without the size rounding of PyTorch's pinned allocator. On other platforms, and for an empty tensor, the
-    storage is an ordinary zero tensor.
+    without the size rounding of PyTorch's pinned allocator. The mapping is not inherited by forked processes
+    (``MADV_DONTFORK``): a data-loader worker would otherwise keep a copy of every page the optimizer rewrites.
+    On other platforms, and for an empty tensor, the storage is an ordinary zero tensor that is never pinned.
 
     Attributes:
         tensor: Tensor of shape [numel] in FP32 on the CPU that views the storage; ``None`` after ``release()``.
+        pinned: Whether the storage is registered with CUDA as pinned memory.
     """
 
     def __init__(self, numel: int, *, numa_node: int | None, pin: bool) -> None:
@@ -127,13 +247,14 @@ class _HostBuffer:
             RuntimeError: If CUDA refuses to register the storage.
         """
         self._mapping: mmap.mmap | None = None
-        self._registered = False
+        self.pinned = False
         self.tensor: torch.Tensor | None
         nbytes = numel * _FP32_BYTES
         if nbytes == 0 or not sys.platform.startswith("linux"):
             self.tensor = torch.zeros(numel, dtype=torch.float32)
             return
         self._mapping = mmap.mmap(-1, nbytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+        self._mapping.madvise(mmap.MADV_DONTFORK)
         # Transparent huge pages are a hint; a kernel without them serves ordinary pages.
         with contextlib.suppress(OSError):
             self._mapping.madvise(mmap.MADV_HUGEPAGE)
@@ -148,13 +269,13 @@ class _HostBuffer:
                     f"cudaHostRegister of {nbytes} bytes at {self.tensor.data_ptr():#x} failed with CUDA error "
                     f"{int(result)}"
                 )
-            self._registered = True
+            self.pinned = True
 
     def _unregister(self) -> None:
         """Remove the CUDA registration, which CUDA keeps by address until it is removed."""
-        if self._registered and self.tensor is not None:
+        if self.pinned and self.tensor is not None:
             torch.cuda.cudart().cudaHostUnregister(self.tensor.data_ptr())
-        self._registered = False
+        self.pinned = False
 
     def release(self) -> bool:
         """Unregister the storage and give its memory back.
@@ -233,11 +354,21 @@ class HostStateAdamW(torch.optim.Optimizer):
     """AdamW over FP32 master weights that are held in host memory together with the moments.
 
     The update is ``torch.optim.AdamW(fused=True)`` on FP32 master weights; see the module docstring. The optimizer
-    is for one process and one device. Build it after the weights are loaded and placed: at the first step every
-    weight must equal the cast of the master weight copied from it at construction.
+    is for one process and one device. The master weights are copied from the weights at construction. A weight
+    that changed before its first update, as when a checkpoint without optimizer state is loaded after the
+    optimizer is built, is taken as its master weight then. Once ``load_state_dict`` has run, a weight must stay
+    the cast of its loaded master weight until its first update. Parameter groups cannot be added after
+    construction.
+
+    The GPU holds two staging sets of 16 bytes per weight of the largest slice. A model of fewer than about three
+    slices therefore takes more GPU memory with this optimizer than with its state on the GPU.
 
     ``state_dict()`` carries, per parameter, ``master``, ``exp_avg`` and ``exp_avg_sq`` as FP32 tensors of shape
-    [numel] and the scalar ``step``, so a checkpoint grows by 12 bytes per weight.
+    [numel] and the scalar ``step``, so a checkpoint grows by 12 bytes per weight. A checkpoint writer that stages
+    the state before writing it, as asynchronous checkpointing does, copies it: the host must then hold the state
+    twice.
+
+    The host state is not mapped in forked processes, so a forked child must not read the optimizer's state.
     """
 
     def __init__(
@@ -274,6 +405,8 @@ class HostStateAdamW(torch.optim.Optimizer):
         Raises:
             ValueError: If an argument is out of range, or the parameters are on several devices, on the meta
                 device, sharded, non-contiguous or of an unsupported dtype.
+            MemoryError: If the host, ``numa_node`` or the process's cgroup has less memory available than the
+                state needs.
         """
         if slice_elems <= 0:
             raise ValueError(f"slice_elems must be positive, got {slice_elems}")
@@ -286,7 +419,9 @@ class HostStateAdamW(torch.optim.Optimizer):
                 raise ValueError("numa_node is supported on Linux only")
             if not 0 <= numa_node < _MBIND_NODE_BITS:
                 raise ValueError(f"numa_node must be in [0, {_MBIND_NODE_BITS}), got {numa_node}")
+        self._accepts_param_groups = True
         super().__init__(params, {"lr": lr, "betas": betas, "eps": eps, "weight_decay": weight_decay})
+        self._accepts_param_groups = False
 
         parameters = [param for group in self.param_groups for param in group["params"]]
         devices = {param.device for param in parameters}
@@ -303,6 +438,16 @@ class HostStateAdamW(torch.optim.Optimizer):
             if not param.is_contiguous():
                 raise ValueError(f"HostStateAdamW needs contiguous parameters, got shape {tuple(param.shape)}")
 
+        numel = sum(param.numel() for param in parameters)
+        needed = _STATE_BYTES_PER_WEIGHT * numel
+        available = _available_host_bytes(numa_node)
+        if available is not None and needed > available:
+            where = "the host" if numa_node is None else f"NUMA node {numa_node}"
+            raise MemoryError(
+                f"HostStateAdamW needs {needed / _GIB:.1f} GiB of host memory for its FP32 state, and {where} has "
+                f"{available / _GIB:.1f} GiB available to this process"
+            )
+
         self._slice_elems = slice_elems
         self._resident_limit_bytes = math.inf if resident_gib is None else resident_gib * _GIB
         self._resident_margin_bytes = resident_margin_gib * _GIB
@@ -312,6 +457,8 @@ class HostStateAdamW(torch.optim.Optimizer):
         started = time.perf_counter()
         self._buffers: dict[torch.Tensor, list[_HostBuffer]] = {}
         self._resident: set[torch.Tensor] = set()
+        # Parameters that have not stepped yet: their weights are compared with the master weights when they do.
+        self._unchecked: set[torch.Tensor] = set(parameters)
         for param in parameters:
             buffers = [_HostBuffer(param.numel(), numa_node=numa_node, pin=pin) for _ in _STATE_KEYS]
             self._buffers[param] = buffers
@@ -343,22 +490,47 @@ class HostStateAdamW(torch.optim.Optimizer):
                 free=(torch.cuda.Event(), torch.cuda.Event()),
             )
         self._first_step_done = False
+        self._state_loaded = False
 
-        numel = sum(param.numel() for param in parameters)
+        pinned = any(buffer.pinned for buffers in self._buffers.values() for buffer in buffers)
+        staging_bytes = 2 * 4 * _FP32_BYTES * capacity
         logger.info(
             "HostStateAdamW: %d tensors on %s, %d weights; %.1f GiB of FP32 state in host memory (NUMA node %s, %s) "
             "built in %.1f s; %d slices of up to %d weights, %.1f GiB of staging on the device",
             len(parameters),
             self._device,
             numel,
-            _STATE_BYTES_PER_WEIGHT * numel / _GIB,
+            needed / _GIB,
             numa_node,
-            "pinned" if pin else "not pinned",
+            "pinned" if pinned else "not pinned",
             time.perf_counter() - started,
             len(self._slices),
             capacity,
-            2 * 4 * _FP32_BYTES * capacity / _GIB,
+            staging_bytes / _GIB,
         )
+        if on_cuda and staging_bytes >= needed:
+            logger.warning(
+                "HostStateAdamW: the staging on %s (%.2f GiB) is not smaller than the state it keeps off it "
+                "(%.2f GiB); this model takes less GPU memory with its optimizer state on the GPU",
+                self._device,
+                staging_bytes / _GIB,
+                needed / _GIB,
+            )
+
+    def add_param_group(self, param_group: dict[str, Any]) -> None:
+        """Add a parameter group; only the constructor may.
+
+        The host state and the slices are laid out once, at construction, so a group added later would never step.
+
+        Args:
+            param_group: Parameter-group dict with a ``"params"`` entry.
+
+        Raises:
+            ValueError: If called after construction.
+        """
+        if not self._accepts_param_groups:
+            raise ValueError("HostStateAdamW does not support add_param_group after construction")
+        super().add_param_group(param_group)
 
     def _plan_slices(self) -> list[list[_Piece]]:
         """Cut the elements of every parameter, in group order, into slices of at most ``slice_elems`` elements.
@@ -403,8 +575,9 @@ class HostStateAdamW(torch.optim.Optimizer):
             The loss returned by ``closure``, or ``None``.
 
         Raises:
-            RuntimeError: At the first step, if a parameter left the optimizer's device or no longer equals the
-                cast of its master weight, which means the weights changed after the optimizer was built.
+            RuntimeError: At a parameter's first update, if it left the optimizer's device, or if it no longer
+                equals the cast of the master weight that ``load_state_dict`` gave it. The check runs before any
+                weight of the step is updated, so the error leaves the weights and the state as they were.
         """
         loss = None
         if closure is not None:
@@ -412,6 +585,14 @@ class HostStateAdamW(torch.optim.Optimizer):
                 loss = closure()
         started = time.perf_counter()
         first_step = not self._first_step_done
+        if self._unchecked:
+            unchecked = [
+                piece
+                for slice_pieces in self._slices
+                for piece in slice_pieces
+                if piece.param in self._unchecked and piece.param.grad is not None
+            ]
+            self._check_weights_match_masters(unchecked)
         stepped: dict[torch.Tensor, None] = {}
         moved_bytes = 0
         turn = 0
@@ -423,8 +604,6 @@ class HostStateAdamW(torch.optim.Optimizer):
             turn += 1
             stage = self._staging[which]
             self._copy_slice_to_device(pieces, stage, which)
-            if first_step:
-                self._check_weights_match_masters(pieces, stage["master"])
             moved_bytes += self._update_slice(slice_index, pieces, stage)
             self._copy_slice_to_host(pieces, stage, which)
             for _, piece in pieces:
@@ -434,6 +613,7 @@ class HostStateAdamW(torch.optim.Optimizer):
         self._first_step_done = True
         for param in stepped:
             self.state[param]["step"] += 1
+            self._unchecked.discard(param)
         elapsed = time.perf_counter() - started
         logger.debug(
             "HostStateAdamW step: %.2f s, %.1f GiB each way, %d tensors stepped, %d with their state on the device",
@@ -476,34 +656,54 @@ class HostStateAdamW(torch.optim.Optimizer):
         if streams is not None:
             torch.cuda.current_stream(self._device).wait_event(streams.loaded[which])
 
-    def _check_weights_match_masters(self, pieces: list[tuple[int, _Piece]], masters: torch.Tensor) -> None:
-        """Check that every weight about to step is on the optimizer's device and is the cast of its master weight.
+    def _check_weights_match_masters(self, pieces: list[_Piece]) -> None:
+        """Make every weight about to step for the first time the cast of its master weight.
 
-        A weight loaded or written after the optimizer was built would otherwise be overwritten from a stale
-        master weight.
+        A weight written after the optimizer was built would otherwise be overwritten from a stale master
+        weight. Without loaded state the weight is the newer of the two, and its master weight is copied from
+        it; after ``load_state_dict`` the master weight is, and a weight that differs is refused. The check runs
+        before the step updates anything; master weights held in host memory pass through the first staging set.
 
         Args:
-            pieces: The slice's pieces that step, with their index in the slice.
-            masters: Tensor of shape [capacity] in FP32 on the optimizer's device, holding each piece's master
-                weights at the piece's offset.
+            pieces: The pieces of the parameters that step for the first time.
 
         Raises:
-            RuntimeError: If a parameter is on another device or differs from the cast of its master weight.
+            RuntimeError: If a parameter is on another device, or differs from the cast of its loaded master
+                weight.
         """
-        for _, piece in pieces:
+        scratch = self._staging[0]["master"]
+        if self._streams is not None:
+            # The set's last slice of the previous step may still be on its way to the host.
+            torch.cuda.current_stream(self._device).wait_event(self._streams.free[0])
+        retaken: dict[torch.Tensor, None] = {}
+        for piece in pieces:
             param = piece.param
             if param.device != self._device:
                 raise RuntimeError(
                     f"HostStateAdamW was built with its parameters on {self._device}, and a parameter of shape "
                     f"{tuple(param.shape)} is now on {param.device}"
                 )
-            length = piece.end - piece.start
-            master = masters[piece.offset : piece.offset + length]
-            if not torch.equal(param.view(-1)[piece.start : piece.end], master.to(param.dtype)):
+            weight = param.view(-1)[piece.start : piece.end]
+            stored = self.state[param]["master"][piece.start : piece.end]
+            master = stored
+            if stored.device != self._device:
+                scratch[: piece.end - piece.start].copy_(stored)
+                master = scratch[: piece.end - piece.start]
+            if torch.equal(weight, master.to(param.dtype)):
+                continue
+            if self._state_loaded:
                 raise RuntimeError(
                     f"HostStateAdamW: a weight of shape {tuple(param.shape)} is not the cast of its master weight "
-                    "at the first step; the weights changed after the optimizer was built"
+                    "at its first update; the weights changed after the optimizer's state was loaded"
                 )
+            stored.copy_(weight)
+            retaken[param] = None
+        if retaken:
+            logger.info(
+                "HostStateAdamW: %d tensors changed after the optimizer was built; their master weights were "
+                "copied from them again",
+                len(retaken),
+            )
 
     def _update_slice(self, slice_index: int, pieces: list[tuple[int, _Piece]], stage: dict[str, torch.Tensor]) -> int:
         """Run fused AdamW on the master weights of a slice and write them back into the model's weights.
@@ -648,7 +848,8 @@ class HostStateAdamW(torch.optim.Optimizer):
                 ``step`` is a scalar.
 
         Raises:
-            ValueError: If the saved state has another number of parameter groups.
+            ValueError: If the saved state has another number of parameter groups or of parameters in a group, or
+                was not written by ``HostStateAdamW``.
         """
         saved_groups = state_dict["param_groups"]
         if len(saved_groups) != len(self.param_groups):
@@ -656,6 +857,21 @@ class HostStateAdamW(torch.optim.Optimizer):
                 f"HostStateAdamW.load_state_dict: the state has {len(saved_groups)} parameter groups, this optimizer "
                 f"has {len(self.param_groups)}"
             )
+        saved_sizes = [len(group["params"]) for group in saved_groups]
+        sizes = [len(group["params"]) for group in self.param_groups]
+        if saved_sizes != sizes:
+            raise ValueError(
+                f"HostStateAdamW.load_state_dict: the state's parameter groups hold {saved_sizes} parameters, this "
+                f"optimizer's hold {sizes}"
+            )
+        for saved in state_dict["state"].values():
+            missing = [key for key in (*_STATE_KEYS, "step") if key not in saved]
+            if missing:
+                raise ValueError(
+                    f"HostStateAdamW.load_state_dict: the state has no {missing} for a parameter; it was not "
+                    "written by HostStateAdamW"
+                )
+        self._state_loaded = True
         saved_ids = chain.from_iterable(group["params"] for group in saved_groups)
         parameters = chain.from_iterable(group["params"] for group in self.param_groups)
         param_of_id = dict(zip(saved_ids, parameters, strict=True))
