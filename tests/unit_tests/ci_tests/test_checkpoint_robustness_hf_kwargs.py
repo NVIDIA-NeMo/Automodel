@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import json
+import os
+import sys
 from contextlib import nullcontext
 from copy import deepcopy
 from pathlib import Path
@@ -75,6 +77,7 @@ from tests.functional_tests.checkpoint_robustness.test_checkpoint_robustness_llm
     _validate_router_diagnostic_config,
     _wait_for_hf_reload_rank0,
     _wait_for_source_load_artifacts,
+    run_checkpoint_robustness,
 )
 from tests.functional_tests.checkpoint_robustness.test_checkpoint_robustness_vlm import _get_vlm_input_ids
 from tests.functional_tests.checkpoint_robustness.test_checkpoint_vllm_deploy import _tokenize_for_generation
@@ -1056,6 +1059,60 @@ def test_extract_custom_args_parses_quoted_false_router_capture(tmp_path):
     custom, _remaining = _extract_custom_args(["--config", str(config_path)])
 
     assert custom["capture_router_diagnostics"] is False
+
+
+@pytest.fixture
+def restore_determinism_state():
+    """Restore the process-global determinism settings that run_checkpoint_robustness may change."""
+    enabled = torch.are_deterministic_algorithms_enabled()
+    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    with patch.dict(os.environ):
+        os.environ.pop("CUBLAS_WORKSPACE_CONFIG", None)
+        yield
+    torch.use_deterministic_algorithms(enabled, warn_only=warn_only)
+
+
+@pytest.mark.usefixtures("restore_determinism_state")
+@pytest.mark.parametrize(
+    ("robustness_yaml", "extra_argv", "expected_state"),
+    [
+        ("    deterministic_algorithms: true\n", [], (True, False, ":4096:8")),
+        ("", ["--deterministic_algorithms"], (True, False, ":4096:8")),
+        ("", [], (False, False, None)),
+    ],
+    ids=["recipe_fixture", "cli_flag", "default_off"],
+)
+def test_run_checkpoint_robustness_selects_deterministic_kernels_before_the_phase(
+    tmp_path, monkeypatch, robustness_yaml, extra_argv, expected_state
+):
+    """The phase starts in strict deterministic mode only when the recipe or the command line asks for it."""
+    config_path = tmp_path / "recipe.yaml"
+    config_path.write_text("ci:\n  checkpoint_robustness:\n" + robustness_yaml)
+    torch.use_deterministic_algorithms(False)
+    observed = []
+
+    def run_phase(phase, **_kwargs):
+        observed.append(
+            (
+                phase,
+                torch.are_deterministic_algorithms_enabled(),
+                torch.is_deterministic_algorithms_warn_only_enabled(),
+                os.environ.get("CUBLAS_WORKSPACE_CONFIG"),
+            )
+        )
+
+    monkeypatch.setattr(
+        "tests.functional_tests.checkpoint_robustness.test_checkpoint_robustness_llm"
+        "._run_process_isolated_checkpoint_phase",
+        run_phase,
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["harness", "--config", str(config_path), "--isolated_phase", "resume", *extra_argv]
+    )
+
+    run_checkpoint_robustness(recipe_cls=Mock(), hf_model_cls=Mock())
+
+    assert observed == [("resume", *expected_state)]
 
 
 def test_extract_custom_args_reads_shape_diagnostic_mapping(tmp_path):
