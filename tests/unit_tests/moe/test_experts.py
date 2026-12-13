@@ -1271,6 +1271,7 @@ class TestGroupedExpertsDeepEP:
             torch.testing.assert_close(actual.grad, reference.grad)
 
     def test_grouped_experts_provides_dispatcher_pipeline_runtime_initializers(self, moe_config):
+        moe_config.dtype = torch.float32
         experts = GroupedExpertsDeepEP(moe_config)
         initializer = object()
         experts.token_dispatcher = Mock()
@@ -1279,7 +1280,7 @@ class TestGroupedExpertsDeepEP:
         assert experts.get_pipeline_runtime_initializers() == (initializer,)
         experts.token_dispatcher.get_pipeline_runtime_initializers.assert_called_once_with(
             hidden_dim=moe_config.expert_dim,
-            dtype=moe_config.dtype,
+            dtype=torch.bfloat16,
         )
 
     @pytest.mark.parametrize("train_router", [False, True])

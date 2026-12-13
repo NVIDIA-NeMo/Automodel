@@ -1749,7 +1749,13 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
             return ()
         return token_dispatcher.get_pipeline_runtime_initializers(
             hidden_dim=self.config.expert_dim,
-            dtype=self.config.dtype,
+            # BF16, not self.config.dtype. Before the first pipeline step, the warm-up dispatches and combines a
+            # synthetic batch of this dtype through HybridEP, the only dispatcher that returns an initializer here.
+            # HybridEP's combine accepts only 2-byte tokens and reads them as BF16 (hybrid_ep.cu asserts
+            # elementSize(hidden) == 2), and fused_a2a.init_hybrid_ep_buffer keeps its FP8 dispatch off.
+            # self.config.dtype is the parameter storage dtype: FP32 when the model keeps FP32 master weights,
+            # which aborted every rank in that assert. Real batches reach HybridEP in the FSDP compute dtype, BF16.
+            dtype=torch.bfloat16,
         )
 
     def forward(
@@ -2480,7 +2486,13 @@ class GroupedExpertsTE(nn.Module):
             return ()
         return self.token_dispatcher.get_pipeline_runtime_initializers(
             hidden_dim=self.config.expert_dim,
-            dtype=self.config.dtype,
+            # BF16, not self.config.dtype. Before the first pipeline step, the warm-up dispatches and combines a
+            # synthetic batch of this dtype through HybridEP, the only dispatcher that returns an initializer here.
+            # HybridEP's combine accepts only 2-byte tokens and reads them as BF16 (hybrid_ep.cu asserts
+            # elementSize(hidden) == 2), and fused_a2a.init_hybrid_ep_buffer keeps its FP8 dispatch off.
+            # self.config.dtype is the parameter storage dtype: FP32 when the model keeps FP32 master weights,
+            # which aborted every rank in that assert. Real batches reach HybridEP in the FSDP compute dtype, BF16.
+            dtype=torch.bfloat16,
         )
 
     def forward(
