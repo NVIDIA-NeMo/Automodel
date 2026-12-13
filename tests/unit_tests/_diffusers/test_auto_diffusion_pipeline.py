@@ -279,6 +279,36 @@ def test_replace_linear_with_transformer_engine_keeps_excluded_modules_in_high_p
     assert not isinstance(module["add_q_proj"], FakeTransformerEngineLinear)
 
 
+class _StrictRowsLinear(torch.nn.Linear):
+    """Stand-in for a Transformer Engine linear that, like FP8 GEMMs, rejects row counts not divisible by 16."""
+
+    def __init__(self, in_features, out_features, bias=True, device=None, params_dtype=None):
+        super().__init__(in_features, out_features, bias=bias, device=device, dtype=params_dtype)
+
+    def forward(self, inp, is_first_microbatch=None, fp8_output=False, fp8_grad=False):
+        rows = inp.numel() // inp.shape[-1]
+        if rows % 16:
+            raise ValueError(f"rows ({rows}) must be divisible by 16")
+        return super().forward(inp)
+
+
+def test_replace_linear_with_transformer_engine_pads_rows_only_for_fp8_safe_conversion():
+    from nemo_automodel._diffusers.auto_diffusion_pipeline import _replace_linear_with_transformer_engine
+
+    fake_transformer_engine = SimpleNamespace(pytorch=SimpleNamespace(Linear=_StrictRowsLinear))
+    with patch(f"{MODULE_PATH}.safe_import_te", return_value=(True, fake_transformer_engine)):
+        fp8_module = torch.nn.ModuleDict({"proj": torch.nn.Linear(16, 16)})
+        _replace_linear_with_transformer_engine(fp8_module, "transformer", fp8_safe_only=True)
+        bf16_module = torch.nn.ModuleDict({"proj": torch.nn.Linear(16, 16)})
+        _replace_linear_with_transformer_engine(bf16_module, "transformer")
+
+    odd_rows = torch.randn(1, 21, 16)
+    assert fp8_module["proj"](odd_rows).shape == (1, 21, 16)
+    assert type(bf16_module["proj"]) is _StrictRowsLinear
+    with pytest.raises(ValueError, match="divisible by 16"):
+        bf16_module["proj"](odd_rows)
+
+
 def test_replace_linear_with_transformer_engine_requires_optional_dependency():
     from nemo_automodel._diffusers.auto_diffusion_pipeline import _replace_linear_with_transformer_engine
 
