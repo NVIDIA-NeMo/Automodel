@@ -96,6 +96,38 @@ def test_load_pipeline_routes_custom_transformers(monkeypatch):
     assert calls == [(cfg, "/local/org/model", None, torch.bfloat16)]
 
 
+def _fail(*args, **kwargs):
+    raise AssertionError("the pipeline was loaded")
+
+
+def test_load_pipeline_rejects_scheduler_overrides_for_custom_transformers(monkeypatch):
+    cfg = _patch_load_pipeline(monkeypatch, custom=True)
+    cfg.model.scheduler_config_overrides = _Node(use_dynamic_shifting=True)
+    monkeypatch.setattr(gen, "_load_custom_model_pipeline", _fail)
+
+    with pytest.raises(ValueError, match="scheduler_config_overrides"):
+        gen.load_pipeline(cfg, None)
+
+
+def test_load_pipeline_rejects_transformer_subfolder_holding_a_custom_transformer(tmp_path, monkeypatch):
+    # Only transformer_full/ holds the custom model, as the documented LTX-2.5 download leaves out transformer/.
+    (tmp_path / "model_index.json").write_text(json.dumps({"_class_name": "DummyPipeline"}))
+    (tmp_path / "transformer_full").mkdir()
+    (tmp_path / "transformer_full" / "config.json").write_text(
+        json.dumps({"model_type": "qwen3_moe", "architectures": ["Qwen3MoeForCausalLM"]})
+    )
+    monkeypatch.setattr(gen, "patch_t5_layer_norm", lambda: None)
+    monkeypatch.setattr(gen, "_load_custom_model_pipeline", _fail)
+    monkeypatch.setattr(NeMoAutoDiffusionPipeline, "from_pretrained", classmethod(_fail))
+    cfg = SimpleNamespace(
+        model=SimpleNamespace(pretrained_model_name_or_path=str(tmp_path), transformer_subfolder="transformer_full"),
+        inference=SimpleNamespace(),
+    )
+
+    with pytest.raises(ValueError, match="transformer_subfolder"):
+        gen.load_pipeline(cfg, None)
+
+
 def test_load_pipeline_loads_diffusers_checkpoint_and_lora(monkeypatch):
     cfg = _patch_load_pipeline(monkeypatch, custom=False)
     pipe, events = SimpleNamespace(), []
