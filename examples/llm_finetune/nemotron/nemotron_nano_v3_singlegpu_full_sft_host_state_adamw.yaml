@@ -1,0 +1,101 @@
+# Single-GPU full fine-tuning of NVIDIA-Nemotron-3-Nano-30B-A3B (bf16) with HostStateAdamW.
+#
+# Every weight is trained. The GPU holds the BF16 weights and their gradients; the optimizer's FP32
+# master weights and Adam moments (12 bytes per weight, about 353 GiB for this model) stay in host
+# memory and pass through the GPU one slice at a time.
+#
+# Key differences vs nemotron_nano_v3_singlegpu_lora.yaml:
+#   * no peft section                    -> all parameters are trainable
+#   * model.torch_dtype: bfloat16        -> the optimizer keeps the FP32 master weights itself
+#   * optimizer: HostStateAdamWConfig    -> optimizer state in host memory
+#
+# Needs a host with about 360 GiB of free memory beside the GPU. In a container, NUMA binding
+# (optimizer.numa_node) needs `--cap-add SYS_NICE` and pinned host memory needs `--ulimit memlock=-1`.
+#
+# Run (single GPU):
+#   OMP_NUM_THREADS=8 MKL_NUM_THREADS=8 automodel \
+#     examples/llm_finetune/nemotron/nemotron_nano_v3_singlegpu_full_sft_host_state_adamw.yaml --nproc-per-node 1
+
+recipe: TrainFinetuneRecipeForNextTokenPrediction
+
+step_scheduler:
+  global_batch_size: 8
+  local_batch_size: 1
+  ckpt_every_steps: 100000
+  val_every_steps: 100000
+  max_steps: 20
+
+dist_env:
+  backend: nccl
+  timeout_minutes: 5
+
+rng:
+  _target_: nemo_automodel.components.training.rng.StatefulRNG
+  seed: 1111
+  ranked: true
+
+model:
+  _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_pretrained
+  pretrained_model_name_or_path: nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16
+  torch_dtype: bfloat16
+  backend:
+    _target_: nemo_automodel.components.models.common.BackendConfig
+    rms_norm: torch_fp32
+    linear: torch
+    dispatcher: torch
+
+compile:
+  enabled: false
+
+# A checkpoint carries the optimizer's state as well: about 412 GiB for this model.
+checkpoint:
+  enabled: false
+
+distributed:
+  strategy: fsdp2
+  dp_size: 1
+  tp_size: 1
+  cp_size: 1
+  ep_size: 1
+  sequence_parallel: false
+  activation_checkpointing: true
+
+loss_fn:
+  _target_: nemo_automodel.components.loss.masked_ce.MaskedCrossEntropy
+
+dataset:
+  _target_: nemo_automodel.components.datasets.llm.hellaswag.HellaSwag
+  path_or_dataset: rowan/hellaswag
+  split: train
+
+packed_sequence:
+  packed_sequence_size: 0
+
+dataloader:
+  _target_: torchdata.stateful_dataloader.StatefulDataLoader
+  collate_fn: nemo_automodel.components.datasets.utils.default_collater
+  shuffle: True
+
+optimizer:
+  _target_: nemo_automodel.components.optim.optimizer.HostStateAdamWConfig
+  lr: 2.5e-6
+  betas: [0.9, 0.95]
+  eps: 1e-8
+  weight_decay: 0
+  # Weights per slice: 2^28 weights take 8 GiB of the GPU for the two staging sets.
+  slice_elems: 268435456
+  # Host NUMA node to bind the state to (the node of the CPU's memory); null leaves it to the kernel.
+  numa_node: null
+  # GiB of state that may move to the GPU after the first step: 0 keeps all of it in host memory,
+  # null moves as much as the GPU's free memory takes, less resident_margin_gib.
+  resident_gib: 0
+  resident_margin_gib: 8.0
+
+clip_grad_norm:
+  max_norm: 1.0
+
+ci:
+  # 118 GiB of weights and gradients on one GPU and 353 GiB of optimizer state in host memory
+  nemo_ci_schedule: skipped
+  cluster_tag: gb300
+  nproc_per_node: 1

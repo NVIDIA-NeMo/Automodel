@@ -25,12 +25,15 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor, Replicate, Shard
 
 from nemo_automodel.components.optim.gradient_sketch import GradientSketchOptimizer
+from nemo_automodel.components.optim.host_state_adamw import HostStateAdamW
+from nemo_automodel.components.optim.hypersphere import UnitHypersphereWeights
 from nemo_automodel.components.optim.optimizer import (
     OPTIMIZER_CONFIG_REGISTRY,
     AdamConfig,
     AdamWConfig,
     FusedAdamConfig,
     GradientSketchConfig,
+    HostStateAdamWConfig,
     LRSchedulerConfig,
     OptimizerConfig,
     OptimizerFromFactoryConfig,
@@ -790,6 +793,37 @@ class TestParamGroupOverrides:
         opt = cfg.build(_RouterModel())[0]
         assert len(opt.param_groups) == 2
         assert _groups_by_role(opt)["router"]["lr_mult"] == 0.1
+
+
+class TestHostStateAdamWConfig:
+    def _model(self):
+        return nn.Linear(4, 4).to(torch.bfloat16)
+
+    def test_registered(self):
+        assert OPTIMIZER_CONFIG_REGISTRY["host_state_adamw"] is HostStateAdamWConfig
+        assert HostStateAdamWConfig.supports_megatron_fsdp_sharding is False
+
+    def test_registry_name_builds_the_optimizer(self):
+        (opt,) = build_optimizer(self._model(), ("host_state_adamw", {"lr": 1e-3, "slice_elems": 8}))
+        assert isinstance(opt, HostStateAdamW)
+        assert opt.param_groups[0]["lr"] == 1e-3
+        assert opt.param_groups[0]["betas"] == (0.9, 0.999)
+
+    def test_built_optimizer_updates_the_weights(self):
+        model = self._model()
+        before = model.weight.detach().clone()
+        (opt,) = HostStateAdamWConfig(lr=1e-2, slice_elems=8).build(model)
+        model(torch.ones(2, 4, dtype=torch.bfloat16)).float().sum().backward()
+        opt.step()
+        assert not torch.equal(model.weight, before)
+
+    def test_unit_hypersphere_model_is_rejected(self):
+        class _Hypersphere(nn.Linear, UnitHypersphereWeights):
+            def weight_specs(self):
+                return [("weight", self.weight, 1)]
+
+        with pytest.raises(ValueError, match="unit-hypersphere projection"):
+            HostStateAdamWConfig().build(_Hypersphere(4, 4).to(torch.bfloat16))
 
 
 class TestGradientSketchConfig:
