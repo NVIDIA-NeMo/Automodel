@@ -293,9 +293,9 @@ SQuAD examples into 4,096-token rows.
 
 | Mock benchmark | Packed SQuAD recipe |
 |---|---|
-| [llama3_3/custom_llama3_3_70b_instruct_peft_benchmark.yaml](llama3_3/custom_llama3_3_70b_instruct_peft_benchmark.yaml) | [llama3_3/llama_3_3_70b_instruct_squad_tp2_peft.yaml](../llm_finetune/llama3_3/llama_3_3_70b_instruct_squad_tp2_peft.yaml) |
+| [llama3_3/llama_3_3_70b_instruct_mock_tp2_peft.yaml](../llm_finetune/llama3_3/llama_3_3_70b_instruct_mock_tp2_peft.yaml) | [llama3_3/llama_3_3_70b_instruct_squad_tp2_peft.yaml](../llm_finetune/llama3_3/llama_3_3_70b_instruct_squad_tp2_peft.yaml) |
 | Archived two-node Llama 70B benchmark | [llama3_3/llama_3_3_70b_instruct_squad_tp2_peft_2nodes.yaml](../llm_finetune/llama3_3/llama_3_3_70b_instruct_squad_tp2_peft_2nodes.yaml) |
-| [qwen/custom_qwen2_5_32b_peft_benchmark_2nodes.yaml](qwen/custom_qwen2_5_32b_peft_benchmark_2nodes.yaml) | [qwen/qwen2_5_32b_squad_tp2_peft_2nodes.yaml](../llm_finetune/qwen/qwen2_5_32b_squad_tp2_peft_2nodes.yaml) |
+| [qwen/qwen2_5_32b_mock_tp2_peft_2nodes.yaml](../llm_finetune/qwen/qwen2_5_32b_mock_tp2_peft_2nodes.yaml) | [qwen/qwen2_5_32b_squad_tp2_peft_2nodes.yaml](../llm_finetune/qwen/qwen2_5_32b_squad_tp2_peft_2nodes.yaml) |
 
 ## Interpreting throughput
 
