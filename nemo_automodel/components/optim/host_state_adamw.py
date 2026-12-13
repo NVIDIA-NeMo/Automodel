@@ -277,30 +277,25 @@ class _HostBuffer:
             torch.cuda.cudart().cudaHostUnregister(self.tensor.data_ptr())
         self.pinned = False
 
-    def release(self) -> bool:
-        """Unregister the storage and give its memory back.
+    def release(self) -> None:
+        """Unregister the storage and drop this buffer's references to it.
 
-        The caller must hold no other reference to ``tensor``.
-
-        Returns:
-            ``False`` if another reference still exports the mapping; the memory is then returned when that
-            reference goes.
+        ``torch.frombuffer`` keeps the mapping alive for every tensor that views it without exporting its
+        buffer, so closing the mapping here would unmap memory under such a tensor. The memory is given back
+        when the last tensor that views it is gone: at once if the caller holds no other reference.
         """
         self._unregister()
         self.tensor = None
-        if self._mapping is not None:
-            try:
-                self._mapping.close()
-            except BufferError:
-                return False
-            self._mapping = None
-        return True
+        self._mapping = None
 
     def __del__(self) -> None:
         # A new mapping at the same address would be refused while the old registration stands.
-        # At interpreter shutdown the CUDA runtime may already be gone.
-        with contextlib.suppress(Exception):
+        # At interpreter shutdown the CUDA runtime and this module's globals may already be gone, so nothing is
+        # looked up here but the method itself.
+        try:
             self._unregister()
+        except Exception:
+            pass
 
 
 @dataclass(frozen=True, eq=False)
@@ -403,8 +398,9 @@ class HostStateAdamW(torch.optim.Optimizer):
             resident_margin_gib: GiB of the GPU's free memory left untouched when state moves to the GPU.
 
         Raises:
-            ValueError: If an argument is out of range, or the parameters are on several devices, on the meta
-                device, sharded, non-contiguous or of an unsupported dtype.
+            ValueError: If an argument is out of range or is a value ``torch.optim.AdamW`` refuses, or the
+                parameters are on several devices, on the meta device, sharded, non-contiguous or of an
+                unsupported dtype.
             MemoryError: If the host, ``numa_node`` or the process's cgroup has less memory available than the
                 state needs.
         """
@@ -419,6 +415,9 @@ class HostStateAdamW(torch.optim.Optimizer):
                 raise ValueError("numa_node is supported on Linux only")
             if not 0 <= numa_node < _MBIND_NODE_BITS:
                 raise ValueError(f"numa_node must be in [0, {_MBIND_NODE_BITS}), got {numa_node}")
+        # torch.optim.AdamW's constructor is the judge of the hyperparameters each slice is stepped with: a value
+        # it refuses is refused here, before any host memory is mapped.
+        torch.optim.AdamW([torch.zeros(0)], lr=lr, betas=betas, eps=eps, weight_decay=weight_decay)
         self._accepts_param_groups = True
         super().__init__(params, {"lr": lr, "betas": betas, "eps": eps, "weight_decay": weight_decay})
         self._accepts_param_groups = False
@@ -491,6 +490,7 @@ class HostStateAdamW(torch.optim.Optimizer):
             )
         self._first_step_done = False
         self._state_loaded = False
+        self._step_incomplete = False
 
         pinned = any(buffer.pinned for buffers in self._buffers.values() for buffer in buffers)
         staging_bytes = 2 * 4 * _FP32_BYTES * capacity
@@ -575,14 +575,29 @@ class HostStateAdamW(torch.optim.Optimizer):
             The loss returned by ``closure``, or ``None``.
 
         Raises:
-            RuntimeError: At a parameter's first update, if it left the optimizer's device, or if it no longer
-                equals the cast of the master weight that ``load_state_dict`` gave it. The check runs before any
-                weight of the step is updated, so the error leaves the weights and the state as they were.
+            RuntimeError: If a gradient is not dense. At a parameter's first update, if it left the optimizer's
+                device, or if it no longer equals the cast of the master weight that ``load_state_dict`` gave it.
+                These checks run before any weight of the step is updated, so the error leaves the weights and
+                the state as they were. Also if an earlier ``step()`` failed after it had updated part of the
+                state: the optimizer then refuses every further step.
         """
         loss = None
         if closure is not None:
             with torch.enable_grad():
                 loss = closure()
+        if self._step_incomplete:
+            raise RuntimeError(
+                "HostStateAdamW: an earlier step() failed after it had updated part of the state, which is no "
+                "longer consistent; build a new optimizer and load a checkpoint into it"
+            )
+        # Checked for every parameter before the first slice is touched: an error here changes nothing.
+        for group in self.param_groups:
+            for param in group["params"]:
+                if param.grad is not None and param.grad.layout != torch.strided:
+                    raise RuntimeError(
+                        f"HostStateAdamW does not support a {param.grad.layout} gradient (parameter of shape "
+                        f"{tuple(param.shape)})"
+                    )
         started = time.perf_counter()
         first_step = not self._first_step_done
         if self._unchecked:
@@ -596,6 +611,9 @@ class HostStateAdamW(torch.optim.Optimizer):
         stepped: dict[torch.Tensor, None] = {}
         moved_bytes = 0
         turn = 0
+        # Set while the slices step: an error in between leaves part of the state updated, and the next step()
+        # must not continue on it.
+        self._step_incomplete = True
         for slice_index, slice_pieces in enumerate(self._slices):
             pieces = [(index, piece) for index, piece in enumerate(slice_pieces) if piece.param.grad is not None]
             if not pieces:
@@ -610,6 +628,7 @@ class HostStateAdamW(torch.optim.Optimizer):
                 stepped[piece.param] = None
         if self._streams is not None:
             self._streams.to_host.synchronize()
+        self._step_incomplete = False
         self._first_step_done = True
         for param in stepped:
             self.state[param]["step"] += 1
@@ -797,7 +816,7 @@ class HostStateAdamW(torch.optim.Optimizer):
 
         Called once, after the first step, when the forward and backward passes have reached their peak memory.
         The room is the free memory less what the allocator returned since its peak and less the margin, capped
-        by ``resident_gib``. The host memory of the moved tensors is given back.
+        by ``resident_gib``. The host memory of a moved tensor is given back once nothing else views it.
         """
         parameters = [param for group in self.param_groups for param in group["params"]]
         room = self._resident_limit_bytes
@@ -815,25 +834,23 @@ class HostStateAdamW(torch.optim.Optimizer):
             if need and used + need <= room:
                 moved.append(param)
                 used += need
-        still_held = 0
         for param in moved:
             state = self.state[param]
             for key in _STATE_KEYS:
                 state[key] = state[key].to(self._device, copy=True)
             for buffer in self._buffers.pop(param):
-                still_held += not buffer.release()
+                buffer.release()
             self._resident.add(param)
         if self._device.type == "cuda":
             torch.cuda.synchronize(self._device)
         left = sum(_STATE_BYTES_PER_WEIGHT * param.numel() for param in parameters if param not in self._resident)
         logger.info(
             "HostStateAdamW: after the first step the state of %d tensors (%.1f GiB) moved to %s; %.1f GiB stays "
-            "in host memory; %d host buffers are still referenced",
+            "in host memory",
             len(moved),
             used / _GIB,
             self._device,
             left / _GIB,
-            still_held,
         )
 
     def load_state_dict(self, state_dict: StateDict) -> None:
@@ -848,8 +865,9 @@ class HostStateAdamW(torch.optim.Optimizer):
                 ``step`` is a scalar.
 
         Raises:
-            ValueError: If the saved state has another number of parameter groups or of parameters in a group, or
-                was not written by ``HostStateAdamW``.
+            ValueError: If the saved state has another number of parameter groups or of parameters in a group,
+                names a parameter no group has, holds another number of elements for a parameter, or was not
+                written by ``HostStateAdamW``. Nothing is written before these checks pass.
         """
         saved_groups = state_dict["param_groups"]
         if len(saved_groups) != len(self.param_groups):
@@ -871,10 +889,24 @@ class HostStateAdamW(torch.optim.Optimizer):
                     f"HostStateAdamW.load_state_dict: the state has no {missing} for a parameter; it was not "
                     "written by HostStateAdamW"
                 )
-        self._state_loaded = True
         saved_ids = chain.from_iterable(group["params"] for group in saved_groups)
         parameters = chain.from_iterable(group["params"] for group in self.param_groups)
         param_of_id = dict(zip(saved_ids, parameters, strict=True))
+        # Nothing is written before every entry is known to fit, so a state that is refused leaves the weights
+        # and this optimizer's state as they were.
+        for saved_id, saved in state_dict["state"].items():
+            if saved_id not in param_of_id:
+                raise ValueError(
+                    f"HostStateAdamW.load_state_dict: the state has an entry {saved_id!r} that no parameter group names"
+                )
+            numel = param_of_id[saved_id].numel()
+            sizes = {key: saved[key].numel() for key in _STATE_KEYS}
+            if any(size != numel for size in sizes.values()):
+                raise ValueError(
+                    f"HostStateAdamW.load_state_dict: the state of parameter {saved_id} holds {sizes} elements, the "
+                    f"parameter has {numel}"
+                )
+        self._state_loaded = True
         for saved_id, saved in state_dict["state"].items():
             param = param_of_id[saved_id]
             state = self.state[param]

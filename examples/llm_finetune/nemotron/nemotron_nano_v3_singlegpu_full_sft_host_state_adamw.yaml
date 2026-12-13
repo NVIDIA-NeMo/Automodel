@@ -90,9 +90,10 @@ optimizer:
   weight_decay: 0
   # Weights per slice: 2^28 weights take 8 GiB of the GPU for the two staging sets.
   slice_elems: 268435456
-  # Host NUMA node to bind the state to (the node of the CPU's memory); null leaves it to the kernel.
-  # Where the GPU's memory is a host NUMA node as well, as on a DGX Station, name the CPU's node
-  # (`--optimizer.numa_node=0` there): unbound state can be placed in the GPU's own memory.
+  # Host NUMA node to bind the state to; null leaves it to the kernel.
+  # - A machine with several CPU nodes: name the node the GPU is attached to.
+  # - A machine whose GPU memory is a host NUMA node as well, as a DGX Station: name the CPU's node
+  #   (`--optimizer.numa_node=0` there), since unbound state can be placed in the GPU's own memory.
   numa_node: null
   # GiB of state that may move to the GPU after the first step: 0 keeps all of it in host memory,
   # null moves as much as the GPU's free memory takes, less resident_margin_gib.

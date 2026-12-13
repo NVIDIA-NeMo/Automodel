@@ -419,6 +419,158 @@ def test_state_of_another_optimizer_is_rejected() -> None:
         optimizer.load_state_dict(adamw.state_dict())
 
 
+def _snapshot(optimizer: HostStateAdamW, parameters: list[torch.nn.Parameter]) -> list[dict[str, torch.Tensor]]:
+    """Copy every weight and its state to the CPU.
+
+    Args:
+        optimizer: Optimizer under test.
+        parameters: Parameters of arbitrary shapes that ``optimizer`` updates.
+
+    Returns:
+        Per parameter: ``weight`` with the parameter's shape and dtype, ``master``, ``exp_avg`` and ``exp_avg_sq``
+        of shape [numel] in FP32, and ``step``, a scalar.
+    """
+    return [
+        {"weight": param.detach().cpu().clone()}
+        | {key: optimizer.state[param][key].cpu().clone() for key in ("master", "exp_avg", "exp_avg_sq", "step")}
+        for param in parameters
+    ]
+
+
+def _assert_same(before: list[dict[str, torch.Tensor]], after: list[dict[str, torch.Tensor]]) -> None:
+    for old, new in zip(before, after, strict=True):
+        for key, value in old.items():
+            assert torch.equal(value, new[key]), key
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_state_with_another_number_of_elements_is_rejected_and_nothing_is_written(device: str) -> None:
+    parameters = _parameters(torch.device(device), seed=1)
+    optimizer = _optimizer(parameters, CUT_SLICES[0], 0.0)
+    others = _parameters(torch.device(device), seed=2)
+    # The tensor before it fits, so a load that copied entry by entry would have written it.
+    others[1] = torch.nn.Parameter(torch.ones(1001, dtype=torch.bfloat16, device=device))
+    saved = _optimizer(others, CUT_SLICES[0], 0.0).state_dict()
+    before = _snapshot(optimizer, parameters)
+
+    with pytest.raises(ValueError, match="holds .* elements, the parameter has 1000"):
+        optimizer.load_state_dict(saved)
+
+    _assert_same(before, _snapshot(optimizer, parameters))
+    # No loaded state to check the weights against: the next step takes the weights as they are.
+    for param in parameters:
+        param.grad = torch.ones_like(param)
+    optimizer.step()
+
+
+@pytest.mark.cpu_only
+def test_state_entry_that_no_group_names_is_rejected_and_nothing_is_written() -> None:
+    parameters = _parameters(torch.device("cpu"), seed=1)
+    optimizer = _optimizer(parameters, CUT_SLICES[0], 0.0)
+    saved = _optimizer(_parameters(torch.device("cpu"), seed=2), CUT_SLICES[0], 0.0).state_dict()
+    saved["state"][len(parameters)] = saved["state"][0]
+    before = _snapshot(optimizer, parameters)
+
+    with pytest.raises(ValueError, match="no parameter group names"):
+        optimizer.load_state_dict(saved)
+
+    _assert_same(before, _snapshot(optimizer, parameters))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_sparse_gradient_is_rejected_before_any_slice_steps_and_the_step_can_be_retried(device: str) -> None:
+    parameters = _parameters(torch.device(device), seed=1)
+    twins = _parameters(torch.device(device), seed=1)
+    optimizer = _optimizer(parameters, CUT_SLICES[0], 0.0)
+    twin = _optimizer(twins, CUT_SLICES[0], 0.0)
+    for param in (*parameters, *twins):
+        param.grad = torch.ones_like(param)
+    optimizer.step()
+    twin.step()
+    before = _snapshot(optimizer, parameters)
+
+    # The sparse gradient lies in the later slices: the slices before it must not have stepped when it is found.
+    parameters[6].grad = torch.ones_like(parameters[6]).to_sparse()
+    with pytest.raises(RuntimeError, match="does not support a torch.sparse_coo gradient"):
+        optimizer.step()
+    _assert_same(before, _snapshot(optimizer, parameters))
+
+    parameters[6].grad = torch.ones_like(parameters[6])
+    optimizer.step()
+    twin.step()
+    _assert_same(_snapshot(twin, twins), _snapshot(optimizer, parameters))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_step_after_a_step_that_failed_part_way_is_refused(device: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    parameters = _parameters(torch.device(device), seed=1)
+    optimizer = _optimizer(parameters, CUT_SLICES[0], 0.0)
+    for param in parameters:
+        param.grad = torch.ones_like(param)
+    update_slice = optimizer._update_slice
+    calls = []
+
+    def fail_on_the_second_slice(*args: object) -> int:
+        calls.append(None)
+        if len(calls) == 2:
+            raise RuntimeError("the second slice failed")
+        return update_slice(*args)
+
+    monkeypatch.setattr(optimizer, "_update_slice", fail_on_the_second_slice)
+    with pytest.raises(RuntimeError, match="the second slice failed"):
+        optimizer.step()
+    monkeypatch.setattr(optimizer, "_update_slice", update_slice)
+
+    with pytest.raises(RuntimeError, match="an earlier step\\(\\) failed"):
+        optimizer.step()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize(
+    ("argument", "value", "message"),
+    [
+        ("lr", -1e-3, "Invalid learning rate"),
+        ("eps", -1e-8, "Invalid epsilon value"),
+        ("betas", (1.5, 0.9), "Invalid beta parameter at index 0"),
+        ("betas", (0.9, 1.0), "Invalid beta parameter at index 1"),
+        ("weight_decay", -0.1, "Invalid weight_decay value"),
+    ],
+)
+def test_hyperparameters_that_adamw_refuses_are_rejected_before_the_state_is_allocated(
+    device: str, argument: str, value: object, message: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    param = torch.nn.Parameter(torch.zeros(4, dtype=torch.bfloat16, device=device))
+
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise AssertionError("host state was allocated")
+
+    monkeypatch.setattr(host_state_adamw, "_HostBuffer", refuse)
+    with pytest.raises(ValueError, match=message):
+        HostStateAdamW([param], **{argument: value})
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("alias", ["state", "state_dict"])
+def test_state_tensor_held_by_the_caller_outlives_the_move_to_the_device(device: str, alias: str) -> None:
+    parameters = _parameters(torch.device(device), seed=1)
+    optimizer = _optimizer(parameters, CUT_SLICES[0], None)
+    # Either alias views the host storage that the move to the device releases.
+    if alias == "state":
+        held = optimizer.state[parameters[6]]["exp_avg"]
+    else:
+        held = optimizer.state_dict()["state"][6]["exp_avg"]
+    for param in parameters:
+        param.grad = torch.ones_like(param)
+
+    optimizer.step()
+
+    moved = optimizer.state[parameters[6]]["exp_avg"]
+    assert moved is not held
+    assert held.device.type == "cpu"
+    # The host storage held the state of the first step when it was copied to the device.
+    assert torch.equal(held, moved.cpu())
+
+
 class _TinyModel(torch.nn.Module):
     """Three parameters: [40, 30] and [2500] in BF16 and [64] in FP32."""
 
