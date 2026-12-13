@@ -188,6 +188,35 @@ def test_adapter_roundtrip_and_directly_loaded_model():
     torch.testing.assert_close(model(inputs).logits, other(inputs).logits, rtol=0, atol=0)
 
 
+def test_checkpoint_load_reads_experts_into_the_model_weights() -> None:
+    """Load destinations are the expert weights themselves, so a load holds no second copy of the experts."""
+    model = make_model()
+    adapter = model.state_dict_adapter
+    gate_and_up = model.get_parameter("model.layers.3.moe.experts.gate_and_up_projs")
+    down = model.get_parameter("model.layers.3.moe.experts.down_projs")
+    expected = {
+        "model.layers.3.moe.experts.gate_and_up_projs": gate_and_up.detach() + 1,
+        "model.layers.3.moe.experts.down_projs": down.detach() + 1,
+    }
+    checkpoint = adapter.to_hf(expected)
+
+    destinations = adapter.to_hf(model.state_dict(), for_checkpoint_load=True)
+    for name, weight in (
+        ("model.layers.3.moe.gate_proj.weight", gate_and_up),
+        ("model.layers.3.moe.up_proj.weight", gate_and_up),
+        ("model.layers.3.moe.down_proj.weight", down),
+    ):
+        assert destinations[name].untyped_storage().data_ptr() == weight.untyped_storage().data_ptr()
+        destinations[name].copy_(checkpoint[name])  # The write DCP makes into each destination.
+    restored = adapter.from_hf(destinations)
+    model.load_state_dict(restored, strict=True)
+
+    for name, weight in zip(expected, (gate_and_up, down)):
+        assert restored[name].data_ptr() == weight.data_ptr()
+        assert restored[name].stride() == weight.stride()
+        torch.testing.assert_close(weight.detach(), expected[name], rtol=0, atol=0)
+
+
 def test_sparse_selection_drops_history_and_breaks_ties():
     model = make_model()
     indexer = model.model.layers["3"].self_attn.indexer
