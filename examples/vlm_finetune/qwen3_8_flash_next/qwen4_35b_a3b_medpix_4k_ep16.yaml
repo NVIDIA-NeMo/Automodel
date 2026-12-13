@@ -15,7 +15,7 @@
 # Full-parameter image-text SFT of Qwen4-35B-A3B on MedPix-VQA; the vision tower is frozen.
 #
 # Hardware target: 2 nodes x 8 H100 80GB (16 GPUs), EP16, no PP/TP/CP.  Image
-# inputs are not implemented with CP, PP, or packed sequences.
+# inputs are not implemented with CP or PP; this recipe trains unpacked samples.
 #
 # Memory: weights, gradients and TE FusedAdam state for the 55.5B trainable
 # parameters take about 32 GiB per GPU on 16 GPUs (about 65 GiB on 8, which
