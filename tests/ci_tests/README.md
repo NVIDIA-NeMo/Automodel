@@ -166,7 +166,7 @@ source reference are implementation details of Phase 0, not separate phases.
 | 1. Train, save, reference | Yes | Train for the configured short trajectory, save the checkpoint, and capture finite reference logits from the trained model. | Training and checkpoint publication complete; reference logits are finite. When Phase 4 is enabled, boundary state and continuation artifacts are also captured. |
 | 2. AutoModel model reload | Yes | Reload the saved model payload through AutoModel. Dense models use the exported HF-format consolidated weights. PEFT models restore the AutoModel checkpoint payload. | Full-logit parity. PEFT additionally requires exact trainable-adapter fingerprints. |
 | 3. Vanilla-HF model reload | Yes | Load the same exported dense weights with `transformers`, or the exported adapter with `peft`, and run a forward pass. | Full-logit parity. PEFT additionally requires exact saved-adapter tensor fingerprints. |
-| 4. Native training resume | Yes | Restore the native distributed checkpoint at the Phase 1 boundary, including model, optimizer, scheduler, RNG, and data state, then replay identical batches. | Exact restored state and pre-update fingerprints, followed by the configured shared-trajectory loss envelope. This phase does not use KL. |
+| 4. Native training resume | Yes | Restore the native distributed checkpoint at the Phase 1 boundary, including model, optimizer, scheduler, RNG, and data state, then replay identical batches. | Exact restored state and pre-update fingerprints, the first-update check, and the configured shared-trajectory loss envelope. This phase does not use KL. |
 | 5. Cross-TP reload | No | Reload the exported dense weights with `cross_tp_size`. | Full-logit parity against the Phase 1 reference. |
 
 Phases 0–4 are the core lifecycle and are enabled by default. Phase 5 is an optional topology-portability test enabled
@@ -179,8 +179,8 @@ multimodal parity is a separate follow-up.
 The resume oracle is deliberately distinct from independent-run reproducibility. It checks scheduler position,
 complete optimizer parameter-group settings, LR and weight decay, RNG state, and per-rank batch identity. On the first
 shared step, after both branches have entered the same FSDP unshard/reshard lifecycle but before the optimizer update,
-it requires exact rank-local model parameters and optimizer tensors. Persistent buffers and gradients at that point,
-plus post-update model/optimizer fingerprints, are recorded diagnostically so a numerical divergence can be localized.
+it requires exact rank-local model parameters and optimizer tensors. Persistent buffers at that point are recorded
+diagnostically, and the gradients and post-update model/optimizer fingerprints feed the first-update check below.
 Exact loss deltas and diagnostic comparisons are written for successful and failed runs.
 
 After the native checkpoint has been restored, Phase 4 disables further checkpoint writes: the continuation is an
@@ -193,6 +193,29 @@ Select the Phase 4 shared scale-aware loss envelope with `resume_tolerance_profi
 only for demonstrated distributed or low-precision drift after the exact state gates pass. `resume_first_loss_threshold`
 and `resume_loss_threshold` remain authoritative absolute-only overrides for exceptional cases. Use
 `skip_resume: true` only for an explicitly documented restore blocker.
+
+Both runs enter the first resumed step with identical parameters, optimizer tensors, and batches, so the gradients
+they produce there decide what the later-step envelope can still measure. A backward kernel that accumulates in a
+run-dependent order, such as SDPA memory-efficient attention, gives the two runs gradients that differ in their last
+bits. Their parameters then differ from the first update on, and later losses measure that kernel and the optimizer's
+amplification of it rather than the checkpoint. The first-update check compares the gradients three ways:
+
+- Bitwise equal: the updated parameters and optimizer tensors must be bitwise equal too, and later losses stay under
+  the envelope.
+- Different by at most 5% of the rank's gradient norm: the difference is attributed to kernel accumulation order, and
+  later losses are reported without gating. A later loss that is not finite still fails.
+- Different by more than that, or the two runs disagree on which parameters received a gradient: later losses stay
+  under the envelope.
+
+Each rank estimates the relative difference from the squared norm and eight fixed random projections of every
+gradient tensor, which both processes record in float64. The `first_update` log line prints the measured value and the
+outcome for every rank, on passing runs as well. Do not widen the envelope for a recipe whose gradients differ.
+
+To hold a recipe to the first outcome, set `deterministic_algorithms: true`. Every phase then runs under strict
+`torch.use_deterministic_algorithms(True)`, `CUBLAS_WORKSPACE_CONFIG` defaults to `:4096:8` unless the environment
+already sets it, and Phase 4 fails on any gradient difference at the first resumed step. `warn_only` is not enough,
+because memory-efficient attention only warns and keeps its nondeterministic backward. An op with no deterministic
+CUDA implementation raises instead of drifting.
 
 CI also reuses the normal finetune that already precedes checkpoint robustness as a separate, non-blocking training-
 reproducibility metric; it does not launch another baseline. Normal finetune and checkpoint Phase 1 record per-rank
@@ -379,6 +402,7 @@ to embedding outputs. Retrieval profile and numeric override mappings therefore 
 | `skip_hf_reload: true` | Skip all of Phase 3, including its load and forward smoke. |
 | `skip_hf_reload_logit_parity: true` | Keep the Phase 3 load, forward smoke, and PEFT fingerprints, but make its logit metrics informational. |
 | `skip_resume: true` | Skip Phase 4. |
+| `deterministic_algorithms: true` | Run every LLM or VLM phase under strict `torch.use_deterministic_algorithms(True)` and require bitwise-equal gradients at the first resumed step of Phase 4. |
 | `cross_tp_size: N` | Enable Phase 5 with tensor-parallel size `N` for dense models. |
 | `process_isolation: false` | Use the legacy single-process lifecycle as a compatibility fallback. |
 
