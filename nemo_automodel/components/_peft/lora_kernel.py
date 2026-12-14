@@ -70,6 +70,10 @@ def get_pid_coords(
 ) -> tuple[tl.tensor, tl.tensor]:
     """
     Converts one-dimensional triton pids into two dimensions.
+
+    The coordinates are int64 because callers turn them into element offsets,
+    ``(pid_m * BLOCK_SIZE_M + i) * stride``, which int32 cannot hold from 2**31 on:
+    from row 74899 of a 28672-wide activation, for example.
     """
     pid = tl.program_id(axis=0)
 
@@ -81,7 +85,7 @@ def get_pid_coords(
     group_size_m = min(num_pid_m - first_pid_m, GROUP_SIZE_M)
     pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
     pid_n = (pid % num_pid_in_group) // group_size_m
-    return pid_m, pid_n
+    return pid_m.to(tl.int64), pid_n.to(tl.int64)
 
 
 @triton.jit

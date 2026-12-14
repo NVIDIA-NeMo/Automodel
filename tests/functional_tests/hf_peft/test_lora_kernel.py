@@ -16,9 +16,11 @@
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 from nemo_automodel.components._peft.lora import LoRATritonFunction
 from nemo_automodel.components._peft.lora_kernel import lora_da_dx_update_wrapper, lora_db_update_wrapper
+from nemo_automodel.components._peft.lora_mlp import _swiglu_bwd_inplace, _swiglu_fwd
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="LoRA Triton kernels require CUDA")
 
@@ -73,6 +75,92 @@ def test_db_kernel(lora_params):
     baseline_dlora_b = torch.matmul(dy.t(), torch.matmul(x, lora_a.t())) * scale
     triton_dlora_b = lora_db_update_wrapper(lora_a, x.t(), dy, scale, dtype=dtype)
     assert torch.allclose(baseline_dlora_b, triton_dlora_b, atol=6e-2, rtol=6e-2)
+
+
+_WIDE_FEATURES = 2**15
+# The element offset row * _WIDE_FEATURES first reaches 2**31, which int32 cannot hold, at this row.
+_FIRST_WRAPPED_ROW = 2**31 // _WIDE_FEATURES
+
+
+@pytest.mark.parametrize(
+    ("in_features", "out_features"),
+    [pytest.param(64, _WIDE_FEATURES, id="wide_output"), pytest.param(_WIDE_FEATURES, 64, id="wide_input")],
+)
+def test_lora_kernels_address_rows_past_int32_offsets(in_features: int, out_features: int) -> None:
+    """Rows past element 2**31 of an activation or gradient must be read and written at their own address.
+
+    The kernels used to compute ``row * row_stride`` in int32. From row 65536 of a 32768-wide operand that
+    product wrapped negative, so loads and stores went before the buffer: an illegal-address fault or silent
+    corruption (issue #5316). ``wide_output`` covers the forward output stores and the backward ``dy`` loads.
+    ``wide_input`` covers the forward ``x`` loads, the backward ``dx`` stores, and the ``dB`` kernel's
+    transposed ``x`` loads.
+
+    Activations and output gradients are zero outside 128 rows around the first wrapped row, so the
+    ``d_lora_A`` and ``d_lora_B`` reductions over all tokens depend only on rows next to it. The token count
+    ends at that window: each wide tensor is 4.3 GB in bfloat16, and a case peaks at about 8 GiB.
+    """
+    rank, scale, dtype = 16, 2.0, torch.bfloat16
+    window = slice(_FIRST_WRAPPED_ROW - 64, _FIRST_WRAPPED_ROW + 64)
+    torch.manual_seed(0)
+    x = torch.zeros(window.stop, in_features, dtype=dtype, device="cuda")
+    x[window] = torch.randn(128, in_features, dtype=dtype, device="cuda")
+    grad_out = torch.zeros(window.stop, out_features, dtype=dtype, device="cuda")
+    grad_out[window] = torch.randn(128, out_features, dtype=dtype, device="cuda")
+    lora_a = (torch.randn(rank, in_features, device="cuda") / in_features**0.5).to(dtype).requires_grad_()
+    lora_b = (torch.randn(out_features, rank, device="cuda") / rank**0.5).to(dtype).requires_grad_()
+    x.requires_grad_()
+
+    out = LoRATritonFunction.apply(x, lora_a, lora_b, scale, dtype)
+    out.backward(grad_out)
+
+    # FP32 autograd reference on the window, the only rows that reach the reductions over all tokens.
+    x_ref = x.detach()[window].float().requires_grad_()
+    a_ref = lora_a.detach().float().requires_grad_()
+    b_ref = lora_b.detach().float().requires_grad_()
+    out_ref = F.linear(F.linear(x_ref, a_ref) * scale, b_ref)
+    out_ref.backward(grad_out[window].float())
+    checks = {
+        "out": (out.detach()[window], out_ref.detach()),
+        "d_x": (x.grad[window], x_ref.grad),
+        "d_lora_A": (lora_a.grad, a_ref.grad),
+        "d_lora_B": (lora_b.grad, b_ref.grad),
+    }
+    for name, (actual, expected) in checks.items():
+        # bfloat16 rounding leaves about 0.25% relative error; a wrapped address returns unrelated memory.
+        error = ((actual.float() - expected).norm() / expected.norm()).item()
+        assert error < 1e-2, f"{name}: relative error {error:.3e} against the FP32 reference"
+
+
+def test_swiglu_kernels_address_elements_past_int32_offsets() -> None:
+    """The fused LoRA MLP's SwiGLU kernels must reach elements past offset 2**31 of their flat buffers.
+
+    They index the flattened [tokens, intermediate] activations with ``program_id * BLOCK`` up to
+    ``n_elements``. Both were int32: the offset wrapped negative at element 2**31, the start of row 65536 of
+    a 32768-wide activation, and Triton truncated the count, so the kernels either faulted or wrote nothing
+    (issue #5316). This checks the forward and the in-place backward on the two rows around that element.
+    The three [65600, 32768] bfloat16 buffers take 4.3 GB each, about 12 GiB in total.
+    """
+    rows = slice(_FIRST_WRAPPED_ROW - 1, _FIRST_WRAPPED_ROW + 1)
+    torch.manual_seed(0)
+    e = torch.zeros(_FIRST_WRAPPED_ROW + 64, _WIDE_FEATURES, dtype=torch.bfloat16, device="cuda")
+    g = torch.zeros_like(e)
+    e[rows] = torch.randn(2, _WIDE_FEATURES, dtype=torch.bfloat16, device="cuda")
+    g[rows] = torch.randn(2, _WIDE_FEATURES, dtype=torch.bfloat16, device="cuda")
+    # FP32 autograd reference on the checked rows.
+    e_ref = e[rows].float().requires_grad_()
+    g_ref = g[rows].float().requires_grad_()
+    h_ref = F.silu(e_ref) * g_ref
+
+    h = _swiglu_fwd(e, g)
+    torch.testing.assert_close(h[rows], h_ref.detach().to(torch.bfloat16))
+
+    # Reuse h as the incoming gradient d_h; the backward overwrites (d_h, e, g) with (h, d_g, d_e).
+    d_h = h
+    h_ref.backward(d_h[rows].float())
+    _swiglu_bwd_inplace(d_h, e, g)
+    torch.testing.assert_close(d_h[rows], h_ref.detach().to(torch.bfloat16))
+    torch.testing.assert_close(e[rows], g_ref.grad.to(torch.bfloat16))
+    torch.testing.assert_close(g[rows], e_ref.grad.to(torch.bfloat16))
 
 
 @pytest.mark.parametrize("lora_dtype", [torch.bfloat16, torch.float16])
