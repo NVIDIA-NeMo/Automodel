@@ -267,9 +267,11 @@ class PackingConfig:
     """
 
     def __post_init__(self) -> None:
-        """Reject an output format that no collater emits."""
+        """Reject an output format that no collater emits, or one set for data that is not packed here."""
         if self.output_format not in ("batched", "thd"):
             raise ValueError("output_format must be batched or thd")
+        if self.prepacked and self.output_format != type(self).output_format:
+            raise ValueError("output_format does not apply to prepacked data: its rows are collated by collate_fn")
 
     @property
     def _effective_cache_dir(self) -> str | None:

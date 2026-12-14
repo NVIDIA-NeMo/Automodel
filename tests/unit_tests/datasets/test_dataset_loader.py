@@ -650,6 +650,14 @@ def test_packing_rejects_an_unknown_output_format(strategy):
         make_packing_config(strategy, {"packed_sequence_size": 8, "output_format": "neat"})
 
 
+@pytest.mark.parametrize(("strategy", "output_format"), [("thd", "batched"), ("neat", "thd")])
+def test_prepacked_data_rejects_an_output_format(strategy, output_format):
+    settings = {"packed_sequence_size": 8, "prepacked": True}
+    assert make_packing_config(strategy, settings).prepacked
+    with pytest.raises(ValueError, match="output_format does not apply to prepacked data"):
+        make_packing_config(strategy, settings | {"output_format": output_format})
+
+
 def test_neat_packs_in_thd_format_reject_what_the_format_cannot_carry():
     packing = NeatPackingConfig(packed_sequence_size=8, output_format="thd")
     with pytest.raises(ValueError, match="THD packing requires a model that consumes seq_lens"):
