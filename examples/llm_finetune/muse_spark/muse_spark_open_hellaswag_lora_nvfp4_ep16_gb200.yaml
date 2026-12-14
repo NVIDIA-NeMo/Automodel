@@ -5,7 +5,7 @@
 # of 2) and dequantizes them inside the grouped GEMMs, so no FP4 tensor cores are needed. The release keeps
 # the experts of layers 0 and 61, attention, router, norms, embeddings and lm_head in floating point; those
 # load as usual. No expert format is set here: pointed at the unquantized release, this file runs it with
-# floating-point experts. Validated on 4 GB200 nodes x 4 GPUs (EP16): peak 44 GiB per GPU, about 3.8 s per step.
+# floating-point experts. Validated on 4 GB200 nodes x 4 GPUs (EP16): peak 44 GiB per GPU, about 3.0 s per step.
 # Packed experts must be expert-parallel over the whole mesh (ep_size == number of GPUs).
 recipe: TrainFinetuneRecipeForNextTokenPrediction
 seed: 1234
