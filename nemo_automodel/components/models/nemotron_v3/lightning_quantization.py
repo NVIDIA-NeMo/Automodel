@@ -111,12 +111,12 @@ class _StaticFP8Linear(torch.autograd.Function):
 
 
 class ModelOptLinear(nn.Linear, PackedParameterProvider):
-    """Bias-free Lightning projection with checkpoint-native weight and scale parameters."""
+    """Bias-free ModelOpt projection with checkpoint-native weight and scale parameters."""
 
     def __init__(self, linear: nn.Linear, scheme: Literal["W4A16_NVFP4", "FP8"]) -> None:
         nn.Module.__init__(self)
         if linear.bias is not None:
-            raise ValueError("Lightning ModelOpt projections must be bias-free")
+            raise ValueError("ModelOpt projections must be bias-free")
         self.in_features, self.out_features = linear.in_features, linear.out_features
         self.register_parameter("bias", None)
         self.scheme = scheme
@@ -189,13 +189,13 @@ def configure_lightning_quantization(model: "NemotronHForCausalLM", config: Ligh
         Public checkpoint projection names for the packed routed-expert header check.
     """
     if config["quant_method"] != "modelopt" or config["quant_algo"] != "MIXED_PRECISION":
-        raise ValueError("Lightning QLoRA requires a ModelOpt MIXED_PRECISION checkpoint")
+        raise ValueError("Mixed-precision QLoRA requires a ModelOpt MIXED_PRECISION checkpoint")
     if model.mtp is not None or model.lm_head.logits_dtype is not None:
-        raise ValueError("Lightning QLoRA requires num_nextn_predict_layers=0 and the default head dtype")
+        raise ValueError("Mixed-precision QLoRA requires num_nextn_predict_layers=0 and the default head dtype")
     fp8_spec = {"dynamic": False, "num_bits": 8, "type": "float"}
     fp4_spec = {"dynamic": False, "num_bits": 4, "type": "float", "group_size": NVFP4_BLOCK_SIZE}
     if config["kv_cache_scheme"] != fp8_spec:
-        raise ValueError("Lightning expects static per-tensor FP8 KV-cache scales")
+        raise ValueError("A mixed-precision checkpoint must declare static per-tensor FP8 KV-cache scales")
     routed: set[str] = set()
     candidates = ["lm_head"]
     for index, block in model.model.layers.items():
@@ -209,7 +209,7 @@ def configure_lightning_quantization(model: "NemotronHForCausalLM", config: Ligh
             block.mixer.gate.float()
             block.mixer.gate.gate_precision = torch.float32
         elif block.block_type != "attention":
-            raise ValueError(f"Unsupported mixed-precision Lightning layer {index}: {block.block_type}")
+            raise ValueError(f"Unsupported layer {index} in a mixed-precision checkpoint: {block.block_type}")
 
     declared = config["quantized_layers"]
     w4: _LayerQuantization = {"quant_algo": "W4A16_NVFP4", "group_size": NVFP4_BLOCK_SIZE}
@@ -218,8 +218,14 @@ def configure_lightning_quantization(model: "NemotronHForCausalLM", config: Ligh
     dense: dict[str, Literal["FP8", "W4A16_NVFP4"]] = {
         name: declared[name]["quant_algo"] for name in candidates if declared.get(name) in (w4, fp8)
     }
-    if declared.keys() != routed | dense.keys() or any(declared[name] not in (w4, w4a4) for name in routed):
-        raise ValueError("Lightning quantized_layers does not match its routed, shared, Mamba and LM head projections")
+    unmatched = sorted(declared.keys() - routed - dense.keys())
+    unmatched += sorted(name for name in routed if declared.get(name) not in (w4, w4a4))
+    if unmatched:
+        more = f" and {len(unmatched) - 4} more" if len(unmatched) > 4 else ""
+        raise ValueError(
+            "quantized_layers does not match the model's routed, shared, Mamba and LM head projections: "
+            f"{', '.join(unmatched[:4])}{more}"
+        )
     grouped: dict[str, _LayerQuantization] = {}
     for group in config["config_groups"].values():
         activations = group.get("input_activations")
@@ -233,7 +239,7 @@ def configure_lightning_quantization(model: "NemotronHForCausalLM", config: Ligh
             raise ValueError("Unsupported ModelOpt activation or weight scheme")
         grouped.update(dict.fromkeys(group["targets"], spec))
     if grouped != declared:
-        raise ValueError("Lightning config_groups disagrees with quantized_layers")
+        raise ValueError("config_groups disagrees with quantized_layers")
     if any(declared[name] == w4a4 for name in routed):
         logger.warning(
             "The routed experts are declared NVFP4 with 4-bit input activations. Their packed weights are used as "

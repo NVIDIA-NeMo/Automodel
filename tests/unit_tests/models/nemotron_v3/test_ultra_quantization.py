@@ -122,17 +122,17 @@ def test_lightning_layout_is_installed_as_before(caplog: pytest.LogCaptureFixtur
     [
         pytest.param(
             ((_FP8_LAYER, _FP8, _FP8, _MAMBA), (_W4A4_LAYER, _FP4, _FP4, [*_ROUTED, *_SHARED])),
-            "quantized_layers does not match",
+            "quantized_layers does not match .*: backbone.layers.1.mixer.shared_experts.down_proj, ",
             id="dense projection with 4-bit activations",
         ),
         pytest.param(
             ((_FP8_LAYER, _FP8, _FP8, [*_MAMBA, *_SHARED, *_ROUTED]),),
-            "quantized_layers does not match",
+            "quantized_layers does not match .*experts.0.down_proj, .* and 4 more$",
             id="routed experts in FP8",
         ),
         pytest.param(
             ((_FP8_LAYER, _FP8, _FP8, [*_MAMBA, *_SHARED]), (_W4A4_LAYER, _FP4, _FP4, _ROUTED[1:])),
-            "quantized_layers does not match",
+            "quantized_layers does not match .*: backbone.layers.1.mixer.experts.0.up_proj$",
             id="a routed projection left out",
         ),
         pytest.param(
