@@ -37,6 +37,7 @@ from nemo_automodel.components.moe.quantized_experts import (
     host_resident_packed_parameters,
     offload_packed_experts,
 )
+from nemo_automodel.components.moe.state_dict_utils import split_experts_weights_dtensor_aware
 
 NUM_TOKENS = 32
 
@@ -300,3 +301,17 @@ def test_offload_is_refused_when_more_modules_are_kept_than_the_model_has(moe_co
     with pytest.raises(ValueError, match="keep_on_device=4 exceeds the model's 3 modules"):
         offload_packed_experts(model, _policy(), keep_on_device=4)
     assert host_resident_packed_parameters(model) == set()
+
+
+def test_offloaded_packed_parameters_split_into_the_experts_a_checkpoint_names(one_rank, moe_config):
+    """The state dict adapters find the experts of a grouped tensor by the dimension names of its mesh."""
+    with torch.device("meta"):
+        model = _Model(moe_config)
+    offload_packed_experts(model, _policy(), keep_on_device=0)
+
+    in_host = host_resident_packed_parameters(model)
+    assert len(in_host) == 18
+    for parameter in in_host:
+        pieces, expert_ids = split_experts_weights_dtensor_aware(parameter, moe_config.n_routed_experts)
+        assert expert_ids == list(range(moe_config.n_routed_experts))
+        assert not any(isinstance(piece, DTensor) for piece in pieces)
