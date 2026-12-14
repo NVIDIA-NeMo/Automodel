@@ -29,6 +29,30 @@ from nemo_automodel.components.quantization.fp8 import (
 )
 
 
+class _GroupedLinear(nn.Linear):
+    """Block-diagonal linear: ``weight`` is [out_features, in_features_per_group], ``forward`` is a per-group bmm."""
+
+    def __init__(self, in_features_per_group: int, out_features: int, n_groups: int) -> None:
+        super().__init__(in_features_per_group, out_features, bias=False)
+        self.n_groups = n_groups
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Project each group with its own block of the weight.
+
+        Args:
+            x: Tensor of shape [batch, groups, in_features_per_group].
+
+        Returns:
+            Tensor of shape [batch, groups, out_features // groups].
+        """
+        w = self.weight.view(self.n_groups, -1, self.in_features)
+        return torch.bmm(x.transpose(0, 1), w.transpose(1, 2)).transpose(0, 1)
+
+
+class _PlainLinearSubclass(nn.Linear):
+    """``nn.Linear`` subclass that keeps ``nn.Linear.forward``."""
+
+
 class TestFP8Config:
     """Test FP8Config class."""
 
@@ -140,6 +164,12 @@ class TestModuleFilter:
         good_linear = nn.Linear(32, 64)  # Divisible by 16
         assert _module_filter_fn(good_linear, "test.good", []) is True
 
+    def test_filter_linear_subclass_with_own_forward(self):
+        """Subclasses that override forward are skipped; subclasses that keep nn.Linear.forward are not."""
+        assert _module_filter_fn(nn.Linear(32, 64), "test.linear", []) is True
+        assert _module_filter_fn(_GroupedLinear(32, 64, n_groups=2), "test.grouped", []) is False
+        assert _module_filter_fn(_PlainLinearSubclass(32, 64), "test.plain_subclass", []) is True
+
 
 class TestFP8Conversion:
     """Test FP8 model conversion."""
@@ -199,6 +229,26 @@ class TestFP8Conversion:
 
         assert verify_fp8_conversion(result)['fp8_count'] == 2
         assert result.linear1.config.emulate is True
+
+    @patch('nemo_automodel.components.quantization.fp8._has_cuda_capability')
+    def test_apply_fp8_keeps_linear_subclass_with_own_forward(self, mock_cuda_capability):
+        """A grouped linear keeps its class and output; a plain nn.Linear next to it is still converted."""
+        pytest.importorskip("torchao.float8", reason="torchao not available")
+        from torchao.float8.float8_linear import Float8Linear
+
+        mock_cuda_capability.return_value = False
+        torch.manual_seed(0)
+        model = nn.ModuleDict({"grouped": _GroupedLinear(32, 64, n_groups=2), "proj": nn.Linear(32, 64)})
+        x = torch.randn(4, 2, 32)
+        expected = model["grouped"](x)
+
+        apply_fp8_to_model(model, config=FP8Config(enabled=True, recipe_name="tensorwise", emulate=True))
+
+        assert type(model["grouped"]) is _GroupedLinear
+        assert isinstance(model["proj"], Float8Linear)
+        out = model["grouped"](x)
+        assert out.shape == (4, 2, 32)
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
     @pytest.mark.parametrize("recipe_name", ["rowwise", "rowwise_with_gw_hp"])
     @patch('nemo_automodel.components.quantization.fp8._has_cuda_capability')

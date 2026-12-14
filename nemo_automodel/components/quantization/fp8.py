@@ -101,6 +101,7 @@ class FP8Config:
     """
     List of fully qualified names of modules to skip applying float8 training to.
     nn.Linear modules with any dim size not divisible by 16 are always skipped due to hardware requirements.
+    nn.Linear subclasses that override ``forward`` are always skipped too: Float8Linear only runs a plain linear.
     Example: ["attention.wq", "attention.wk", "attention.wv", "lm_head"]
     """
 
@@ -169,6 +170,13 @@ def _module_filter_fn(module: nn.Module, name: str, filter_fqns: list[str] | Non
 
     # Always skip non-linear layers
     if not isinstance(module, nn.Linear):
+        return False
+
+    # torchao rebuilds the layer as a Float8Linear from its weight and bias only, and Float8Linear.forward is a
+    # plain linear. A subclass with its own forward (a grouped projection, a head with its own dtype or scale, a
+    # LoRA adapter) would lose that computation and any extra state, so leave it in high precision.
+    if type(module).forward is not nn.Linear.forward:
+        logger.info(f"Skipping fp8 for layer {name}: {type(module).__name__} overrides nn.Linear.forward")
         return False
 
     # Skip layers with dimensions not divisible by 16
