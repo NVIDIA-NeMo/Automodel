@@ -555,7 +555,7 @@ def neat_packs_thd_collater(batch: list[dict[str, list[int]]]) -> dict[str, torc
     rows = []
     for pack in batch:
         seq_lens = torch.bincount(torch.as_tensor(pack["attention_mask"]))[1:].tolist()
-        seq_lens_padded = [*seq_lens[:-1], seq_lens[-1] + len(pack["input_ids"]) - sum(seq_lens)]
+        seq_lens_padded = [*seq_lens[:-1], len(pack["input_ids"]) - sum(seq_lens[:-1])]
         rows.append({**pack, "seq_lens": seq_lens, "seq_lens_padded": seq_lens_padded})
     return packed_sequence_thd_collater(rows)
 

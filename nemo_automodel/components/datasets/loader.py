@@ -235,10 +235,10 @@ class PackingConfig:
     """Base config for sequence packing; ``None`` (no config) means no packing.
 
     Subclasses (:class:`ThdPackingConfig` / :class:`NeatPackingConfig`) pick the packing strategy, and
-    ``output_format`` picks the batch layout their packs are collated to. :meth:`build` returns ``(dataset, collate_fn)`` — the packed dataset and the
-    packing-specific collater. Construction-time knobs are the fields; runtime / model-derived values
-    (``split`` / ``seed`` / ``supports_seq_lens`` / ``pad_token_id`` / ``cp_size`` / ``packing_contract``)
-    are :meth:`build` args.
+    ``output_format`` picks the batch layout their packs are collated to. :meth:`build` returns
+    ``(dataset, collate_fn)`` — the packed dataset and the packing-specific collater. Construction-time
+    knobs are the fields; runtime / model-derived values (``split`` / ``seed`` / ``supports_seq_lens`` /
+    ``pad_token_id`` / ``cp_size`` / ``packing_contract``) are :meth:`build` args.
     """
 
     packed_sequence_size: int
@@ -857,11 +857,10 @@ class DataloaderConfig:
         """Selected native packing/collator format; stream subclasses supply their own."""
         from nemo_automodel.components.datasets.utils import packed_sequence_thd_collater
 
-        thd_collater = self.collate_fn is packed_sequence_thd_collater
-        # Next to the THD collater, a packing config other than THD has always been set up as THD.
-        if self.packing is None or (thd_collater and not isinstance(self.packing, ThdPackingConfig)):
-            return "thd" if thd_collater else "batched"
-        return self.packing.output_format
+        # Next to the THD collater, anything but a THD packing config has always been set up as THD.
+        if self.collate_fn is packed_sequence_thd_collater and not isinstance(self.packing, ThdPackingConfig):
+            return "thd"
+        return "batched" if self.packing is None else self.packing.output_format
 
     @property
     def emits_thd(self) -> bool:
