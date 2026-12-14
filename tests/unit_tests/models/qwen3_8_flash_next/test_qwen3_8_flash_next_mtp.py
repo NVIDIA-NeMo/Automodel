@@ -321,6 +321,33 @@ def test_packed_documents_do_not_see_each_other() -> None:
         assert gradient[30:32].abs().sum() == 0
 
 
+def test_seq_lens_and_document_ids_give_the_same_packed_forward() -> None:
+    model = _build_model()
+    # Documents of 11, 3 and 2 tokens and two slots of padding at the row tail.
+    input_ids = torch.cat([torch.arange(2, 13), torch.arange(20, 23), torch.arange(30, 32), torch.zeros(2).long()])
+    row = {
+        "input_ids": input_ids.unsqueeze(0),
+        "position_ids": torch.cat([torch.arange(length) for length in (11, 3, 2, 2)]).unsqueeze(0),
+    }
+
+    def lengths(*real: int) -> dict[str, torch.Tensor | str]:
+        # The THD collater's batch: the last document's padded length takes the row tail.
+        padded = [*real[:-1], 18 - sum(real[:-1])]
+        return {"seq_lens": torch.tensor([real]), "seq_lens_padded": torch.tensor([padded]), "qkv_format": "thd"}
+
+    with torch.compiler.set_stance("force_eager"):
+        from_ids = model(**row, _packed_seq_ids=torch.tensor([[1] * 11 + [2] * 3 + [3] * 2 + [0] * 2]))
+        from_lengths = model(**row, **lengths(11, 3, 2))
+        moved_start = model(**row, **lengths(10, 4, 2))
+    assert from_lengths.mtp_document_ids.tolist() == [[0] * 11 + [1] * 3 + [2] * 2 + [3] * 2]
+    for name in ("logits", "mtp_document_ids"):
+        assert torch.equal(getattr(from_lengths, name), getattr(from_ids, name))
+    assert torch.equal(from_lengths.mtp_per_depth_h[0], from_ids.mtp_per_depth_h[0])
+    # A document start moved by one slot is a different batch on this entry too.
+    assert not torch.equal(moved_start.logits, from_ids.logits)
+    assert not torch.equal(moved_start.mtp_per_depth_h[0], from_ids.mtp_per_depth_h[0])
+
+
 def test_pipeline_stages_carry_the_next_token_embeddings_to_the_head() -> None:
     model = _build_model(num_hidden_layers=2, layer_types=["full_attention", "full_attention"])
     text = model.config.text_config

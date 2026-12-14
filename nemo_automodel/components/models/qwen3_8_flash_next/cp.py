@@ -225,10 +225,11 @@ def shard_batch_for_qwen3_8_flash_next_cp(
         batch: Mutable full-sequence batch. ``input_ids``, ``labels``, and
             optional ``attention_mask``/``padding_mask`` have shape ``[batch,
             global_sequence]``; ``position_ids`` has shape ``[batch,
-            global_sequence]``. A packed row uses batch size one plus the
-            batched collater's ``_packed_seq_ids`` ``[1, global_sequence]``
-            (or ``cu_seqlens`` document boundaries); its ``attention_mask``
-            and ``padding_mask`` restate those IDs and are dropped.
+            global_sequence]``. A packed row uses batch size one plus
+            ``cu_seqlens``, loader ``seq_lens`` or the batched collater's
+            ``_packed_seq_ids`` ``[1, global_sequence]``; the
+            ``attention_mask`` and ``padding_mask`` next to the IDs restate
+            them and are dropped.
         loss_mask: Optional tensor of shape ``[batch, global_sequence]`` used
             by the shared sharder when labels are absent.
         padding_token_id: Raw token ID appended for CP divisibility.
@@ -256,7 +257,17 @@ def shard_batch_for_qwen3_8_flash_next_cp(
         "max_seqlen_kv",
     )
     packed_cu_seqlens = batch.pop("cu_seqlens", None)
+    loader_seq_lens = batch.pop("seq_lens", None)
+    loader_seq_lens_padded = batch.pop("seq_lens_padded", None)
     document_ids = batch.pop("_packed_seq_ids", None)
+    if loader_seq_lens is not None and document_ids is not None:
+        raise ValueError("Qwen3.8-Flash-Next takes packed documents as seq_lens or _packed_seq_ids, not both")
+    if packed_cu_seqlens is None and loader_seq_lens is not None:
+        packed_cu_seqlens = packed_boundaries_from_seq_lens(
+            loader_seq_lens,
+            seq_lens_padded=loader_seq_lens_padded,
+            total_tokens=batch["input_ids"].shape[1],
+        )
     if packed_cu_seqlens is None and document_ids is not None:
         packed_cu_seqlens = packed_boundaries_from_document_ids(document_ids)
         if packed_cu_seqlens is not None:
@@ -270,8 +281,8 @@ def shard_batch_for_qwen3_8_flash_next_cp(
     ]
     if unsupported_packed_keys or (batch.get("qkv_format") == "thd" and packed_cu_seqlens is None):
         raise NotImplementedError(
-            "Qwen3.8-Flash-Next packed context parallelism takes document boundaries from _packed_seq_ids "
-            "(packed_sequence.output_format: batched, or packed_sequence.packing_strategy: neat) or cu_seqlens; "
+            "Qwen3.8-Flash-Next packed context parallelism takes document boundaries from seq_lens, "
+            "_packed_seq_ids or cu_seqlens; "
             f"got unsupported keys {unsupported_packed_keys}"
         )
     batch.pop("qkv_format", None)
@@ -480,6 +491,57 @@ def qwen3_8_flash_next_cp_left_halo(
     return preceding + collective_anchor
 
 
+def packed_boundaries_from_seq_lens(
+    seq_lens: torch.Tensor,
+    *,
+    seq_lens_padded: torch.Tensor | None = None,
+    total_tokens: int | None = None,
+    sentinel: int = -1000,
+) -> torch.Tensor:
+    """Convert loader ``seq_lens`` metadata to physical document boundaries.
+
+    The pack must hold its documents contiguously, with padding only at the
+    pack tail, so physical boundaries follow the real lengths (``seq_lens``).
+    A pack whose documents are padded inside the pack
+    (``packed_sequence.pad_to_multiple_of`` above one) is rejected. When
+    ``total_tokens`` exceeds the packed length, the trailing pack padding
+    becomes its own segment so pad tokens never join a real document.
+
+    Args:
+        seq_lens: Real per-document lengths ``[num_docs]`` or ``[1, num_docs]``.
+        seq_lens_padded: Optional physical per-document spans of the same shape.
+            Only the last document of a row may be longer than its real length.
+        total_tokens: Physical row length including trailing pack padding.
+        sentinel: Filler value marking unused length slots.
+
+    Returns:
+        int64 boundaries ``[num_docs (+1 pad segment) + 1]`` starting at zero.
+    """
+    if seq_lens_padded is not None:
+        real = seq_lens.reshape(-1, seq_lens.shape[-1])
+        spans = seq_lens_padded.reshape(real.shape)
+        followed = real[:, 1:] != sentinel
+        padded_documents = int((spans[:, :-1] != real[:, :-1])[followed].sum())
+        if padded_documents:
+            raise NotImplementedError(
+                "Qwen3.8-Flash-Next packed sequences require contiguous documents, but seq_lens_padded pads "
+                f"{padded_documents} documents inside the pack; set packed_sequence.pad_to_multiple_of to 1"
+            )
+    widths = seq_lens.reshape(-1).to(dtype=torch.long)
+    widths = widths[widths != sentinel]
+    if widths.numel() == 0 or bool((widths <= 0).any()):
+        raise ValueError(f"packed seq_lens must contain positive document widths, got {widths.tolist()}")
+    boundaries = torch.zeros(widths.numel() + 1, dtype=torch.long, device=widths.device)
+    boundaries[1:] = torch.cumsum(widths, dim=0)
+    if total_tokens is not None:
+        packed_length = int(boundaries[-1])
+        if packed_length > total_tokens:
+            raise ValueError(f"packed seq_lens sum {packed_length} exceeds the physical row length {total_tokens}")
+        if packed_length < total_tokens:
+            boundaries = torch.cat([boundaries, boundaries.new_tensor([total_tokens])])
+    return boundaries
+
+
 def packed_boundaries_from_document_ids(document_ids: torch.Tensor) -> torch.Tensor | None:
     """Convert the batched packing contract's document IDs to physical document boundaries.
 
@@ -532,6 +594,7 @@ def packed_boundaries_from_document_ids(document_ids: torch.Tensor) -> torch.Ten
 __all__ = [
     "Qwen3_8_FlashNextCPContext",
     "packed_boundaries_from_document_ids",
+    "packed_boundaries_from_seq_lens",
     "qwen3_8_flash_next_cp_all_gather",
     "qwen3_8_flash_next_cp_left_halo",
     "shard_batch_for_qwen3_8_flash_next_cp",

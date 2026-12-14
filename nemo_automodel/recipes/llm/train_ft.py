@@ -1465,6 +1465,9 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                     loss_distributed_kwargs["loss_weights"] = loss_weights
                 mtp_per_depth_h = getattr(out, "mtp_per_depth_h", None)
                 mtp_per_depth_logits = getattr(out, "mtp_per_depth_logits", None)
+                if mtp_seq_idx is None and mtp_per_depth_targets is None and mtp_is_packed:
+                    # A packed batch without document IDs: the document index the model reports.
+                    mtp_seq_idx = getattr(out, "mtp_document_ids", None)
                 logits_for_loss = getattr(out, "logits", out)
                 hidden_states_for_loss = get_final_hidden_states(out)
                 if (

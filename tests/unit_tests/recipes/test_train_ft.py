@@ -4406,7 +4406,7 @@ def test_chunked_ce_gemma4_post_projection_contract(implementation, softcap):
     [(fmt, size, filtered) for fmt in ("neat", "neat_varlen") for size in (1, 2) for filtered in (False, True)]
     + [
         (fmt, 1, filtered)
-        for fmt in ("unpacked", "thd", "thd_padded", "thd_missing_padded", "thd_none_padded")
+        for fmt in ("unpacked", "thd", "thd_padded", "thd_missing_padded", "thd_none_padded", "thd_model_ids")
         for filtered in (False, True)
     ]
     + [
@@ -4453,7 +4453,11 @@ def test_mtp_recipe_preserves_document_targets(recipe_kind, packing_format, batc
             else:
                 assert input_ids.shape == self.logits.shape[1:3]
                 logits = self.logits
-            return SimpleNamespace(logits=logits[0], mtp_per_depth_logits=list(logits[1:]), mtp_loss_scaling_factor=0.3)
+            out = SimpleNamespace(logits=logits[0], mtp_per_depth_logits=list(logits[1:]), mtp_loss_scaling_factor=0.3)
+            if packing_format == "thd_model_ids":
+                # A model that keeps THD rows and reports the document index of every slot itself.
+                out.mtp_document_ids = torch.tensor([[0, 0, 0, 1, 1, 1, 2, 2]], dtype=torch.int32)
+            return out
 
     class MetadataModel(Model):
         def forward(self, input_ids: torch.Tensor, **kwargs: object) -> SimpleNamespace:
@@ -4557,6 +4561,12 @@ def test_mtp_recipe_preserves_document_targets(recipe_kind, packing_format, batc
         batch.pop("_packed_seq_ids")
         batch["cu_seqlens"] = torch.tensor([0, 3, 6, 8], dtype=torch.int32)
         batch["cu_seqlens_padded"] = batch["cu_seqlens"].clone()
+    if packing_format == "thd_model_ids":
+        # The THD loader's batch: lengths only, no document IDs and no physical offsets.
+        batch.pop("_packed_seq_ids")
+        batch["seq_lens"] = torch.tensor([[3, 3]])
+        batch["seq_lens_padded"] = torch.tensor([[3, 5]])
+        batch["qkv_format"] = "thd"
     if packing_format == "thd_missing_padded":
         batch.pop("cu_seqlens_padded")
     elif packing_format == "thd_none_padded":

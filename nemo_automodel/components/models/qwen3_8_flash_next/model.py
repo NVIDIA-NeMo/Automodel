@@ -83,6 +83,7 @@ from .config import Qwen3_8_FlashNextConfig, Qwen3_8_FlashNextTextConfig
 from .cp import (
     Qwen3_8_FlashNextCPContext,
     packed_boundaries_from_document_ids,
+    packed_boundaries_from_seq_lens,
     shard_batch_for_qwen3_8_flash_next_cp,
 )
 from .engram import (
@@ -121,10 +122,14 @@ class Qwen3_8_FlashNextCausalLMOutput(CausalLMOutputWithPast):
         mtp_per_depth_h: With the MTP head in training, a one-element list holding its
             ``[batch, sequence, hidden]`` states for ``lm_head``; slot ``t`` predicts token ``t + 2``.
         mtp_loss_scaling_factor: Weight of the MTP loss, set together with ``mtp_per_depth_h``.
+        mtp_document_ids: int32 ``[batch, sequence]`` packed-document index of every slot (zero for
+            an unpacked batch), set together with ``mtp_per_depth_h``; the MTP loss reads it when
+            the batch carries no document IDs.
     """
 
     mtp_per_depth_h: list[torch.Tensor] | None = None
     mtp_loss_scaling_factor: float | None = None
+    mtp_document_ids: torch.Tensor | None = None
 
 
 @dataclass
@@ -382,11 +387,23 @@ class Qwen3_8_FlashNextTextModelBackend(nn.Module):
         """
         if past_key_values is not None or use_cache:
             raise NotImplementedError("Qwen3.8-Flash-Next training does not support recurrent or KV caches")
+        loader_seq_lens = attn_kwargs.pop("seq_lens", None)
+        loader_seq_lens_padded = attn_kwargs.pop("seq_lens_padded", None)
         document_ids = attn_kwargs.pop("_packed_seq_ids", None)
+        packed_reference = input_ids if input_ids is not None else inputs_embeds
+        if loader_seq_lens is not None and document_ids is not None:
+            raise ValueError("Qwen3.8-Flash-Next takes packed documents as seq_lens or _packed_seq_ids, not both")
+        if loader_seq_lens is not None and attn_kwargs.get("cu_seqlens") is None:
+            if packed_reference is None:
+                raise ValueError("packed seq_lens require input_ids or inputs_embeds for the physical row length")
+            attn_kwargs["cu_seqlens"] = packed_boundaries_from_seq_lens(
+                loader_seq_lens,
+                seq_lens_padded=loader_seq_lens_padded,
+                total_tokens=packed_reference.shape[1],
+            )
         if document_ids is not None:
             if attn_kwargs.get("cu_seqlens") is not None:
                 raise ValueError("Qwen3.8-Flash-Next takes packed documents as _packed_seq_ids or cu_seqlens, not both")
-            packed_reference = input_ids if input_ids is not None else inputs_embeds
             if packed_reference is None:
                 raise ValueError("_packed_seq_ids require input_ids or inputs_embeds")
             if document_ids.ndim == 2 and document_ids.shape != packed_reference.shape[:2]:
@@ -409,9 +426,8 @@ class Qwen3_8_FlashNextTextModelBackend(nn.Module):
             attn_kwargs.pop("qkv_format", None) == "thd" and attn_kwargs.get("cu_seqlens") is None
         ):
             raise NotImplementedError(
-                "Qwen3.8-Flash-Next takes packed documents as _packed_seq_ids [batch, sequence]; THD seq_lens "
-                f"inputs are not supported (got {unsupported_packing_keys or 'qkv_format=thd'}). "
-                "Set packed_sequence.output_format to batched (THD packs) or packed_sequence.packing_strategy to neat"
+                "Qwen3.8-Flash-Next takes packed documents as seq_lens, _packed_seq_ids or cu_seqlens; "
+                f"got {unsupported_packing_keys or 'qkv_format=thd'} without them"
             )
         if self._cp_enabled and _qwen3_8_flash_next_cp_context is None:
             raise RuntimeError(
@@ -751,7 +767,7 @@ class Qwen3_8_FlashNextModel(nn.Module):
                     "Qwen3.8-Flash-Next image input requires input_ids and image_grid_thw, and no inputs_embeds"
                 )
             inputs_embeds = self.embed_image_text(input_ids, pixel_values, image_grid_thw)
-            packed = kwargs.get("_packed_seq_ids") is not None or kwargs.get("cu_seqlens") is not None
+            packed = any(kwargs.get(key) is not None for key in ("seq_lens", "_packed_seq_ids", "cu_seqlens"))
             if packed and (position_ids is None or position_ids.ndim != 3):
                 # Positions built here run over the whole row; a packed document needs its own.
                 raise ValueError(
@@ -1058,9 +1074,9 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
 
         Args:
             batch: Unsharded batch with ``input_ids`` and ``labels`` of shape ``[batch,
-                sequence]`` and, for a packed row, ``cu_seqlens`` ``[documents + 1]`` or the
-                batched collater's ``_packed_seq_ids`` ``[1, sequence]``. It is
-                not modified.
+                sequence]`` and, for a packed row, ``cu_seqlens`` ``[documents + 1]``, loader
+                ``seq_lens`` or the batched collater's ``_packed_seq_ids`` ``[1, sequence]``.
+                It is not modified.
             ignore_index: Target fill value where token ``t + 2`` leaves the document or row.
 
         Returns:
@@ -1070,7 +1086,11 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
         """
         input_ids = batch["input_ids"]
         cu_seqlens = batch.get("cu_seqlens")
-        if cu_seqlens is None and batch.get("_packed_seq_ids") is not None:
+        if cu_seqlens is None and batch.get("seq_lens") is not None:
+            cu_seqlens = packed_boundaries_from_seq_lens(
+                batch["seq_lens"], seq_lens_padded=batch.get("seq_lens_padded"), total_tokens=input_ids.shape[1]
+            )
+        elif cu_seqlens is None and batch.get("_packed_seq_ids") is not None:
             cu_seqlens = packed_boundaries_from_document_ids(batch["_packed_seq_ids"])
             if cu_seqlens is not None:
                 cu_seqlens = cu_seqlens.to(input_ids.device)
@@ -1292,6 +1312,7 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
             hidden_states=hidden_states,
             mtp_per_depth_h=None if outputs.mtp_hidden_states is None else [outputs.mtp_hidden_states],
             mtp_loss_scaling_factor=None if outputs.mtp_hidden_states is None else self.mtp_config.loss_scaling_factor,
+            mtp_document_ids=outputs.mtp_document_ids,
         )
 
     @torch.no_grad()

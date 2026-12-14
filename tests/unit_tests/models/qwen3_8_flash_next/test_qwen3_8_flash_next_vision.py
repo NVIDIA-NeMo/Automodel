@@ -810,17 +810,13 @@ def test_image_inputs_with_pipeline_parallelism_are_rejected(pair: _Pair, monkey
         pair.am(**_image_inputs(batch))
 
 
-@pytest.mark.parametrize(
-    "packing",
-    [{"qkv_format": "thd"}, {"seq_lens": torch.tensor([[20, 16]])}],
-    ids=["thd", "seq_lens"],
-)
-def test_image_inputs_with_thd_packed_sequences_are_rejected(
-    pair: _Pair, packing: dict[str, torch.Tensor | str]
-) -> None:
+def test_image_inputs_with_incomplete_packing_are_rejected(pair: _Pair) -> None:
     batch = _make_batch(_ROWS)
-    with pytest.raises(NotImplementedError, match="THD seq_lens inputs are not supported"):
-        pair.am(**_image_inputs(batch), **packing)
+    with pytest.raises(NotImplementedError, match="without them"):
+        pair.am(**_image_inputs(batch), qkv_format="thd")
+    # Positions built in the model run over the whole row; a packed document needs its own.
+    with pytest.raises(ValueError, match="three-axis position_ids"):
+        pair.am(**_image_inputs(batch), seq_lens=torch.tensor([[20, 16]]))
 
 
 def test_image_placeholder_count_mismatch_is_rejected(pair: _Pair) -> None:

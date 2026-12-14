@@ -234,15 +234,14 @@ setup.
   right-tail-padded batches and packed batches are both supported; the same
   FlexAttention path serves packed CUDA training, and packing is performed
   independently of topology.
-- Packed batches carry one row of documents and the document ID of every
-  position (`_packed_seq_ids` of shape `[batch, sequence]`, 0 for padding), as
-  produced by `packed_sequence.packing_strategy: thd` with
-  `packed_sequence.output_format: batched` (the packed recipes) or by
-  `packed_sequence.packing_strategy: neat`. Document boundaries are
-  derived from the IDs once per batch; every run of equal IDs is one document.
-  A THD-format batch (`seq_lens`, the default `output_format` of the THD
-  packer), several packed rows in one forward, and padding between two
-  documents are rejected with an error.
+- Packed batches carry one row of documents in either packed batch format:
+  the document lengths of the THD format (`seq_lens`, as produced by
+  `packed_sequence.packing_strategy: thd`, the packed recipes) or the document
+  ID of every position (`_packed_seq_ids` of shape `[batch, sequence]`, 0 for
+  padding, as produced by `packed_sequence.output_format: batched` or
+  `packed_sequence.packing_strategy: neat`). Either is converted to document
+  boundaries once per batch. Both in one batch, several packed rows in one
+  forward, and padding between two documents are rejected with an error.
 - Left padding, interior padding, TP, CP together with PP, and video training
   remain unsupported. Image inputs are described on the
   [Qwen4-35B-A3B page](/model-coverage/vision-language-models/qwen/Qwen4-35B-A3B).

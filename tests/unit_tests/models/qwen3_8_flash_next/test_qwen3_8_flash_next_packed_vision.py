@@ -29,6 +29,7 @@ import pytest
 import torch
 
 from nemo_automodel._transformers.utils import resolve_get_rope_index
+from nemo_automodel.components.datasets.vlm.collate_fns import packed_sequence_thd_vlm_collater
 from nemo_automodel.components.datasets.vlm.neat_packing_vlm import _compute_mrope_position_ids
 from nemo_automodel.components.models.qwen3_8_flash_next.model import Qwen3_8_FlashNextForConditionalGeneration
 from nemo_automodel.components.moe.layers import Gate
@@ -238,6 +239,31 @@ def test_packed_image_documents_match_each_document_alone(
             assert torch.equal(other_logits[:, start:end], logits[:, start:end])
             assert torch.equal(other_states[:, start:end], states[:, start:end])
             assert not torch.equal(other_logits, logits)
+
+
+@pytest.mark.parametrize("layout", list(_LAYOUTS))
+def test_thd_collated_image_rows_match_document_ids(
+    model: Qwen3_8_FlashNextForConditionalGeneration, layout: str
+) -> None:
+    row = _pack(model, _LAYOUTS[layout])
+    # The same pack through the multimodal THD collater: document lengths in place of IDs.
+    sample = {
+        "input_ids": row.inputs["input_ids"][0],
+        "labels": row.inputs["input_ids"][0],
+        "attention_mask": row.inputs["_packed_seq_ids"][0],
+        "position_ids": row.inputs["position_ids"][:, 0],
+        "pixel_values": row.inputs["pixel_values"],
+        "image_grid_thw": row.inputs["image_grid_thw"],
+    }
+    thd = packed_sequence_thd_vlm_collater([sample])
+    assert thd["qkv_format"] == "thd" and "_packed_seq_ids" not in thd
+    assert thd["seq_lens"].tolist() == [[end - start for start, end in row.spans]]
+    del thd["labels"]
+    # The collater hands the patches over in BF16; both rows read the same ones.
+    ids = row.inputs | {"pixel_values": thd["pixel_values"]}
+    with torch.no_grad():
+        for from_lengths, from_ids in zip(_forward(model, thd), _forward(model, ids)):
+            assert torch.equal(from_lengths, from_ids)
 
 
 def test_packed_image_gradients_stay_inside_the_document() -> None:

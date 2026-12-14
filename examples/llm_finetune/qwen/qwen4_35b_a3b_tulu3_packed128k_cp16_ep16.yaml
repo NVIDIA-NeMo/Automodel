@@ -131,7 +131,6 @@ dataset:
 packed_sequence:
   packed_sequence_size: 131072
   packing_strategy: thd
-  output_format: batched  # the packs as per-token document IDs, the packed input this model takes
   max_packs: 100  # max_steps * global_batch_size, without tokenizing the whole mixture up front
   num_proc: 1
 
@@ -141,6 +140,7 @@ dataloader:
   num_workers: 0
   shuffle: false
   drop_last: true
+  collate_fn: nemo_automodel.components.datasets.utils.packed_sequence_thd_collater
 
 validation_dataset: none
 validation_dataloader: none
