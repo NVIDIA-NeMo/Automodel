@@ -146,6 +146,12 @@ def test_pipeline_loads_weights_from_requested_cached_revision(tmp_path: Path, m
         transformer.save_pretrained(snapshot / "transformer")
         (snapshot / "modular_model_index.json").write_text(_modular_index())
 
+    # Root weight files of the parent (FLUX.3 klein-base keeps BFL-format ones there) must not capture
+    # the external root VAE: diffusers>=0.41 checks model_dir's root for a component with no subfolder.
+    from safetensors.torch import save_file
+
+    save_file({"weight": torch.zeros(1)}, repo_cache / "snapshots" / ("2" * 40) / "model.safetensors")
+
     # Snapshot 4 explicitly pins transformer back to revision 1 alongside an empty local dir.
     snapshot4 = repo_cache / "snapshots" / ("4" * 40)
     (snapshot4 / "transformer").mkdir(parents=True)
