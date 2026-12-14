@@ -746,6 +746,19 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
             if isinstance(pixel_values, (list, tuple)):
                 if not pixel_values:
                     return []
+                # A 5-D entry, shape (1, frames, C, H, W), is a video packed inline
+                # among the images at its placeholder position, so one sample can
+                # carry images AND a video. Both expand to `img_context_token_id`, so
+                # they travel in a single ordered `pixel_values` list rather than as
+                # separate `pixel_values` / `pixel_values_videos`. Route each video
+                # entry through the temporal video encoder and the images through the
+                # batched image path (one projector call), preserving list order.
+                if any(pv.dim() == 5 for pv in pixel_values):
+                    image_entries = [pv for pv in pixel_values if pv.dim() != 5]
+                    image_feats = iter(self.extract_feature(image_entries) if image_entries else [])
+                    return [
+                        self.extract_video_feature(pv[0]) if pv.dim() == 5 else next(image_feats) for pv in pixel_values
+                    ]
                 raw_features: list[torch.Tensor] = []
                 patch_grids: list[tuple[int, int]] = []
                 tile_counts: list[int] = []
