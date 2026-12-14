@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from types import MethodType
 from typing import TYPE_CHECKING
 
@@ -207,6 +208,11 @@ def _parallelize_ddp(model: nn.Module, mesh_context: MeshContext) -> nn.Module:
 
     config = mesh_context.strategy_config
     assert isinstance(config, DDPConfig)
+    # Recipes resolve activation checkpointing onto the MeshContext, which the FSDP2 path reads;
+    # the DDPConfig they build keeps its default (off).
+    config = replace(
+        config, activation_checkpointing=mesh_context.activation_checkpointing or config.activation_checkpointing
+    )
     return parallelize_ddp(
         model,
         config,

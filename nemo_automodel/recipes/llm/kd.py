@@ -336,10 +336,8 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
         side starts training. Metadata is always emitted by the KD dataloader,
         since the teacher is constructed after the student loader.
         """
-        if (
-            self.cfg.get("packed_sequence.packed_sequence_size", 0) <= 0
-            or self.cfg.get("packed_sequence.packing_strategy", "thd") != "neat"
-        ):
+        dataloader = self.cfg.dataloader
+        if dataloader is None or dataloader.packing is None or dataloader.output_format == "thd":
             return
         teacher_parts = []
         if self.teacher_model is not None:
