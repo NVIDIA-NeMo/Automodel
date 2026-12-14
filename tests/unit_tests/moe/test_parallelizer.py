@@ -19,6 +19,7 @@ from dataclasses import replace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from torch import nn
 
 from nemo_automodel.components.moe.config import MoEConfig
 from tests.utils.moe_config import make_moe_config
@@ -360,6 +361,11 @@ def _install_torch_and_layers_stubs(monkeypatch):
     experts_stub.GroupedExpertsDeepEP = GroupedExpertsDeepEP
     experts_stub.GroupedExpertsTE = GroupedExpertsTE
     monkeypatch.setitem(sys.modules, "nemo_automodel.components.moe.experts", experts_stub)
+
+    # The fake model trees contain no checkpoint-packed operands.
+    packed_stub = types.ModuleType("nemo_automodel.components.moe.quantized_experts")
+    packed_stub.packed_expert_parameters = lambda _model: set()
+    monkeypatch.setitem(sys.modules, "nemo_automodel.components.moe.quantized_experts", packed_stub)
 
     # Stub MoK experts to keep this import-isolation test independent of the
     # real DTensor stack, just like the TE and DeepEP expert implementations.
@@ -1163,6 +1169,50 @@ def test_apply_fsdp_calls_with_ignored_params_and_shard_for_experts(monkeypatch)
 
     model_call = _find_call_by_first_arg(fully_shard_mock, model)
     assert model_call is not None and model_call[1]["mesh"] is fsdp_mesh
+
+
+@pytest.fixture
+def packed_lora_fsdp(monkeypatch: pytest.MonkeyPatch) -> tuple[nn.ModuleDict, MagicMock]:
+    from nemo_automodel.components._peft.lora import patch_linear_module
+    from nemo_automodel.components.models.nemotron_v3.lightning_quantization import ModelOptLinear
+    from nemo_automodel.components.moe import parallelizer
+
+    linear = ModelOptLinear(nn.Linear(16, 16, bias=False), "W4A16_NVFP4")
+    projection = patch_linear_module(linear, dim=2, use_triton=False)
+    model = nn.ModuleDict({"layers": nn.ModuleList([projection])})
+    shard = MagicMock()
+    monkeypatch.setattr(parallelizer, "fully_shard", shard)
+    monkeypatch.setattr(parallelizer.parallelizer_utils, "fully_shard", shard)
+    return model, shard
+
+
+def test_apply_fsdp_replicates_packed_operands_but_shards_lora(
+    packed_lora_fsdp: tuple[nn.ModuleDict, MagicMock],
+) -> None:
+    from nemo_automodel.components.moe.parallelizer import apply_fsdp
+
+    model, shard = packed_lora_fsdp
+    projection = model.layers[0]
+    apply_fsdp(model, fsdp_mesh=MagicMock(), ep_enabled=True, ep_shard_enabled=False)
+
+    packed = {projection.weight, projection.weight_scale, projection.weight_scale_2}
+    for module in (projection, model):
+        (call,) = [call for call in shard.call_args_list if call.args[0] is module]
+        assert call.kwargs["ignored_params"] == packed
+    assert set(projection.parameters()) - packed == {projection.lora_A.weight, projection.lora_B.weight}
+
+
+def test_apply_fsdp_rejects_trainable_replicated_packed_operand(
+    packed_lora_fsdp: tuple[nn.ModuleDict, MagicMock],
+) -> None:
+    from nemo_automodel.components.moe.parallelizer import apply_fsdp
+
+    model, _ = packed_lora_fsdp
+    model.layers[0].weight_scale_2.requires_grad_(True)
+    with pytest.raises(
+        ValueError, match=r"must be frozen.*not be synchronized across ranks.*layers\.0\.weight_scale_2"
+    ):
+        apply_fsdp(model, fsdp_mesh=MagicMock(), ep_enabled=True, ep_shard_enabled=False)
 
 
 def test_apply_fsdp_installs_accumulated_grad_guard(monkeypatch):
