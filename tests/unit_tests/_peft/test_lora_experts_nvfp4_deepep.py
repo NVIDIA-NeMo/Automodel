@@ -28,7 +28,7 @@ from nemo_automodel.components._peft.lora import patch_moe_module
 from nemo_automodel.components._peft.lora_experts import GroupedExpertsDeepEPLoRA
 from nemo_automodel.components._peft.lora_experts_nvfp4 import GroupedExpertsDeepEPLoRANVFP4
 from nemo_automodel.components.models.common import BackendConfig
-from nemo_automodel.components.moe.config import MoEConfig
+from nemo_automodel.components.moe.config import MoEConfig, NcclEpConfig
 from nemo_automodel.components.moe.experts import GroupedExpertsDeepEP
 from nemo_automodel.components.moe.quantized_experts import (
     GroupedExpertsDeepEPNVFP4,
@@ -150,6 +150,17 @@ def test_lora_deepep_nvfp4_only_lora_trainable(moe_config, device):
     assert nv.gate_and_up_projs_nvfp4.dtype == torch.uint8
     trainable = {n for n, p in nv.named_parameters() if p.requires_grad}
     assert trainable == {"lora_gate_and_up_A", "lora_gate_and_up_B", "lora_down_A", "lora_down_B"}
+
+
+def test_packed_deepep_experts_keep_the_nccl_ep_settings(moe_config: MoEConfig, device: str) -> None:
+    """The frozen packed module, and the LoRA module built from it, carry the source module's NCCL-EP settings."""
+    orig = _make_deepep(moe_config, device)
+    orig.nccl_ep = NcclEpConfig(max_tokens_per_rank=4096)
+
+    frozen = GroupedExpertsDeepEPNVFP4(orig)
+    assert frozen.nccl_ep == NcclEpConfig(max_tokens_per_rank=4096)
+    lora = GroupedExpertsDeepEPLoRANVFP4(frozen, lora_dim=8, alpha=16)
+    assert lora.nccl_ep == NcclEpConfig(max_tokens_per_rank=4096)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
