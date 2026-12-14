@@ -182,6 +182,10 @@ _OTHER_VALUE = {
     "rank_multiple_of": 2,
     "power_iters": 2,
     "qr_method": "qr",
+    "slice_elems": 1024,
+    "numa_node": 0,
+    "resident_gib": 1.0,
+    "resident_margin_gib": 1.0,
 }
 
 
@@ -202,6 +206,7 @@ def recorded_optimizer_calls(monkeypatch):
     monkeypatch.setattr(torch.optim, "Adam", Recorder)
     monkeypatch.setattr(torch.optim, "AdamW", Recorder)
     monkeypatch.setattr(muown, "Muown", Recorder)
+    monkeypatch.setattr(optimizer_module, "HostStateAdamW", Recorder)
     for module_name, class_names in (
         ("transformer_engine.pytorch.optimizers", ("FusedAdam",)),
         ("flashoptim", ("FlashAdamW",)),

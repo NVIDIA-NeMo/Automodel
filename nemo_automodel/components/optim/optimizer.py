@@ -477,7 +477,18 @@ class HostStateAdamWConfig(OptimizerConfig):
         Returns:
             ``HostStateAdamW`` holding ``params`` in the given order and groups.
         """
-        return HostStateAdamW(params, **self._constructor_kwargs())
+        return HostStateAdamW(
+            params,
+            lr=self.lr,
+            weight_decay=self.weight_decay,
+            betas=self.betas,
+            eps=self.eps,
+            slice_elems=self.slice_elems,
+            numa_node=self.numa_node,
+            pin=self.pin,
+            resident_gib=self.resident_gib,
+            resident_margin_gib=self.resident_margin_gib,
+        )
 
 
 @dataclass
