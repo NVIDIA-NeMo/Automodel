@@ -27,6 +27,7 @@ from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoi
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor, Replicate, Shard
 
+from nemo_automodel.components._peft.osft import OSFTLinear
 from nemo_automodel.components.optim.gradient_sketch import GradientSketchOptimizer
 from nemo_automodel.components.optim.host_state_adamw import HostStateAdamW
 from nemo_automodel.components.optim.hypersphere import UnitHypersphereWeights
@@ -938,6 +939,11 @@ class TestHostStateAdamWConfig:
 
         with pytest.raises(ValueError, match="unit-hypersphere projection"):
             HostStateAdamWConfig().build(_Hypersphere(4, 4).to(torch.bfloat16))
+
+    def test_model_with_osft_layers_is_rejected(self):
+        model = nn.Sequential(nn.Linear(4, 4), OSFTLinear(4, 4, 2, bias=False))
+        with pytest.raises(ValueError, match="projection of the OSFT factors"):
+            HostStateAdamWConfig().build(model.to(torch.bfloat16))
 
 
 class TestGradientSketchConfig:

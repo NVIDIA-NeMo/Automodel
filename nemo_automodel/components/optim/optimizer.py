@@ -53,6 +53,7 @@ import torch
 from torch.distributed.tensor import DTensor, Shard
 from torch.nn.parallel import DistributedDataParallel
 
+from nemo_automodel.components._peft.osft import OSFTLinear
 from nemo_automodel.components.optim.dion import build_dion_optimizer, get_dion_mesh, is_dion_optimizer
 from nemo_automodel.components.optim.host_state_adamw import HostStateAdamW
 from nemo_automodel.components.optim.hypersphere import UnitHypersphereWeights, register_hypersphere_projection
@@ -452,13 +453,21 @@ class HostStateAdamWConfig(OptimizerConfig):
             ValueError: If a part is a
                 :class:`~nemo_automodel.components.optim.hypersphere.UnitHypersphereWeights` model: the
                 projection at the end of a step would change the weights but not the FP32 master weights in
-                host memory, and the next step would write the unprojected master weights back.
+                host memory, and the next step would write the unprojected master weights back. Also if a
+                part holds :class:`~nemo_automodel.components._peft.osft.OSFTLinear` layers, for the same
+                reason: the projection of the OSFT factors after a step does not reach the master weights,
+                and a resumed run would start from unprojected factors.
         """
         for part in getattr(model, "parts", [model]):
             module = part.module if isinstance(part, DistributedDataParallel) else part
             if isinstance(module, UnitHypersphereWeights):
                 raise ValueError(
                     f"HostStateAdamW does not support {type(module).__name__}: the unit-hypersphere projection "
+                    "does not reach the FP32 master weights it keeps in host memory"
+                )
+            if any(isinstance(layer, OSFTLinear) for layer in module.modules()):
+                raise ValueError(
+                    "HostStateAdamW does not support OSFT: the projection of the OSFT factors after a step "
                     "does not reach the FP32 master weights it keeps in host memory"
                 )
         return super().build(model, device_mesh=device_mesh, is_peft=is_peft)
