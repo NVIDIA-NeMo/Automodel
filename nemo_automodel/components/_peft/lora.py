@@ -46,7 +46,7 @@ from nemo_automodel.components._peft.module_matcher import ModuleMatcher
 from nemo_automodel.components.models.common.lm_head import LMHead
 from nemo_automodel.components.moe.layers import GroupedExperts, GroupedExpertsDeepEP, GroupedExpertsTE
 from nemo_automodel.components.moe.mok_experts import GroupedExpertsMoK
-from nemo_automodel.components.moe.quantized_experts import PackedParameterProvider
+from nemo_automodel.components.moe.quantized_experts import NVFP4ExpertStorageMixin, PackedParameterProvider
 from nemo_automodel.shared.import_utils import safe_import, safe_import_te
 from nemo_automodel.shared.tp_linear import tp_linear_forward
 from nemo_automodel.shared.utils import dtype_from_str
@@ -681,8 +681,12 @@ def patch_moe_module(
             packed placeholders for direct checkpoint loading; already materialized
             weights are quantized in place of the floating-point base. "nvfp4" keeps
             frozen bases in the ModelOpt NVFP4 checkpoint format (fp4-e2m1 + e4m3 block
-            scales + per-tensor scale), loaded as-is from an experts-only NVFP4 export
-            after sharding. Defaults to "unquantized".
+            scales + per-tensor scale): the packed storage is created empty and the base
+            checkpoint load fills it as-is from an experts-only NVFP4 export after
+            sharding; floating-point weights are not quantized. Experts that the model
+            installed packed (it read a quantized checkpoint) are wrapped as NVFP4
+            whatever this value is, except "mxfp4", which is refused. Defaults to
+            "unquantized".
 
     Returns:
         nn.Module: The LoRA-wrapped MoE module.
@@ -696,7 +700,12 @@ def patch_moe_module(
         lora_dim=dim, alpha=alpha, lora_A_init_method=lora_A_init_method, lora_dtype=lora_dtype
     )
     mxfp4 = expert_weight_format == "mxfp4"
-    nvfp4 = expert_weight_format == "nvfp4"
+    # Experts arrive here in floating point or already NVFP4-packed (a model that reads a quantized checkpoint
+    # installs packed experts itself); a packed module can only be wrapped by the NVFP4 LoRA classes.
+    already_nvfp4 = isinstance(orig_module, NVFP4ExpertStorageMixin)
+    if already_nvfp4 and mxfp4:
+        raise ValueError("expert_weight_format='mxfp4' cannot wrap experts that hold NVFP4 checkpoint weights.")
+    nvfp4 = expert_weight_format == "nvfp4" or already_nvfp4
     if isinstance(orig_module, GroupedExpertsMoK):
         raise NotImplementedError("LoRA is not supported for Mixture-of-Kittens expert modules.")
     if isinstance(orig_module, GroupedExpertsTE):
@@ -803,9 +812,7 @@ def apply_lora_to_linear_modules(
                     alpha=peft_config.alpha,
                     lora_A_init_method=peft_config.lora_A_init,
                     lora_dtype=lora_dtype,
-                    expert_weight_format=(
-                        "unquantized" if module.config.keep_float_experts else peft_config.expert_weight_format
-                    ),
+                    expert_weight_format=peft_config.expert_weight_format,
                 )
 
                 model.set_submodule(name, new_module)

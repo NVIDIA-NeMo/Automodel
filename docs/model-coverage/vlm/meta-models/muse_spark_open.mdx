@@ -93,20 +93,22 @@ torchrun --nnodes=8 --nproc-per-node=4 \
 The LoRA recipe uses local batch size 1, global batch size 32, and one gradient
 accumulation step. It uses TE FusedAdam with FP32 master weights, parameter
 remainders, and BF16 optimizer moments. W&B and checkpoint writing are
-disabled by default; enable and configure them explicitly for runs whose
-metrics or checkpoints must be retained.
+disabled by default. Enable and configure them explicitly if you need to
+retain metrics or checkpoints from a run.
 
 ## Run LoRA on the NVFP4 Release
 
 [`meta-models/Muse-Spark-Open-816B-A42B-NVFP4`](https://huggingface.co/meta-models/Muse-Spark-Open-816B-A42B-NVFP4)
 stores the routed experts of decoder layers 1 through 60 in the ModelOpt NVFP4
 format and keeps the experts of layers 0 and 61 and all other weights in
-floating point. The NVFP4 LoRA recipe sets `peft.expert_weight_format: nvfp4`,
-which loads the packed FP4 codes, their E4M3 block scales, and the
+floating point. The model reads this layout from the `quantization_config` of
+the checkpoint: it loads the packed FP4 codes, their E4M3 block scales, and the
 per-projection scales as stored and dequantizes them inside the grouped expert
-GEMMs. The packed experts stay frozen and use 0.56 bytes per parameter instead
+GEMMs. The recipe names no expert format, so the same YAML also runs the
+unquantized release when `model.pretrained_model_name_or_path` points to it.
+The packed experts stay frozen and use 0.56 bytes per parameter instead
 of 2. LoRA adapters train on the attention projections and on every expert
-module.
+module. Full fine-tuning needs the unquantized release.
 
 Within a 4-node allocation with 4 GB200 GPUs per node, run one
 `torchrun` launcher per node:

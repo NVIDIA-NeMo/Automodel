@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 import math
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -25,7 +24,9 @@ from nemo_automodel.components.attention.utils import (
 from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module
 from nemo_automodel.components.models.muse_spark.config import MuseSpark1xOmniConfig
 from nemo_automodel.components.moe.config import MoEConfig
+from nemo_automodel.components.moe.experts import GroupedExperts, GroupedExpertsDeepEP
 from nemo_automodel.components.moe.layers import FakeBalancedGate, Gate, MoE
+from nemo_automodel.components.moe.quantized_experts import GroupedExpertsDeepEPNVFP4, GroupedExpertsNVFP4
 
 _NormArgs = ParamSpec("_NormArgs")
 _NormOutput = TypeVar("_NormOutput")
@@ -697,6 +698,13 @@ def build_muse_spark_moe_config(
     return MoEConfig(**values)
 
 
+# Packed NVFP4 storage for each routed-expert class the torch_mm experts backend builds.
+_NVFP4_EXPERTS: dict[type[nn.Module], type[GroupedExpertsNVFP4] | type[GroupedExpertsDeepEPNVFP4]] = {
+    GroupedExperts: GroupedExpertsNVFP4,
+    GroupedExpertsDeepEP: GroupedExpertsDeepEPNVFP4,
+}
+
+
 class MuseSparkMoE(MoE):
     """Compressed Muse experts with per-expert norms and grouped-GEMM dispatch."""
 
@@ -707,9 +715,16 @@ class MuseSparkMoE(MoE):
         moe_config: MoEConfig,
         backend: BackendConfig,
     ) -> None:
-        if layer_idx in config.float_expert_layers:
-            moe_config = dataclasses.replace(moe_config, keep_float_experts=True)
         super().__init__(moe_config, backend)
+        if layer_idx in config.nvfp4_expert_layers:
+            # The checkpoint stores this layer's routed experts as NVFP4: hold them packed, as stored.
+            packed_experts = _NVFP4_EXPERTS.get(type(self.experts))
+            if packed_experts is None:
+                raise NotImplementedError(
+                    "The NVFP4 routed experts of this checkpoint need backend.experts='torch_mm'; "
+                    f"this setup builds {type(self.experts).__name__}."
+                )
+            self.experts = packed_experts(self.experts)
         # Expert activation is another pure compiled island. Keep the router,
         # dispatch/combine, and expert GEMMs under their existing AC policy.
         if hasattr(self.experts, "expert_activation"):

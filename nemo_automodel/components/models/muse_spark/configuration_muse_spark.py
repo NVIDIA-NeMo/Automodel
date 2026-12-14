@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import copy
 import math
-import re
 from typing import Any, TypedDict
 
 from transformers import PretrainedConfig
@@ -23,6 +22,32 @@ class MuseSparkQuantizationConfig(TypedDict):
     group_size: int
     exclude_modules: list[str]
     modules_to_not_convert: list[str]
+
+
+def _nvfp4_expert_layers(quantization: MuseSparkQuantizationConfig | None, num_hidden_layers: int) -> list[int]:
+    """Return the decoder layers whose routed experts the checkpoint stores as NVFP4.
+
+    The NVFP4 release quantizes the routed experts of every decoder layer that its ``quantization_config`` does
+    not list in ``modules_to_not_convert`` (it lists the first and the last layer). The unquantized release has
+    no ``quantization_config``.
+
+    Raises:
+        ValueError: If the block names another algorithm or block size than the packed experts implement.
+    """
+    if quantization is None:
+        return []
+    if quantization["quant_algo"].upper() != "NVFP4" or quantization["group_size"] != 16:
+        raise ValueError(
+            "Muse Spark Open reads NVFP4 routed experts with 16-element blocks; the checkpoint's "
+            f"quantization_config has quant_algo={quantization['quant_algo']!r}, "
+            f"group_size={quantization['group_size']!r}"
+        )
+    unquantized = set(quantization["modules_to_not_convert"])
+    return [
+        layer
+        for layer in range(num_hidden_layers)
+        if f"model.language_model.layers.{layer}.mlp.experts" not in unquantized
+    ]
 
 
 class MuseSparkConfig(MuseSpark1xOmniConfig):
@@ -176,7 +201,6 @@ class MuseSparkConfig(MuseSpark1xOmniConfig):
         self._output_multiplier = float(text["output_multiplier"])
         self._qk_scale_factor = float(text["qk_scale_factor"])
         native = MuseSpark1xOmniConfig()
-        quantization: MuseSparkQuantizationConfig | None = kwargs.get("quantization_config")
         moe = native.moe | {
             "topk": text["num_experts_per_tok"],
             "num_experts": text["num_local_experts"],
@@ -223,12 +247,9 @@ class MuseSparkConfig(MuseSpark1xOmniConfig):
                 "kernel_size": audio["conv_kernel_size"],
                 "patch_size": math.prod(audio["patch_sizes"]),
             },
-            # The NVFP4 release leaves the routed experts of its first and last decoder layer in bf16.
-            float_expert_layers=[
-                int(match[1])
-                for name in (quantization["modules_to_not_convert"] if quantization else [])
-                if (match := re.fullmatch(r"model\.language_model\.layers\.(\d+)\.mlp\.experts", name))
-            ],
+            nvfp4_expert_layers=_nvfp4_expert_layers(
+                kwargs.get("quantization_config"), kwargs.get("num_hidden_layers", layers)
+            ),
             image_token_id=image_token_id,
             patch_token_id=image_token_id,
             video_token_id=video_token_id,

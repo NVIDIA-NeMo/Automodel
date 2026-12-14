@@ -12,33 +12,27 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Router-weight order and post-expert transforms of the NVFP4-resident LoRA expert classes.
+"""Router-weight order and post-expert transforms of the NVFP4-resident expert classes, frozen and with LoRA.
 
-Both classes run their production forward on CPU in FP32 and are compared with an FP64 reference that is
-written out per routed slot. The reference weights come from the module's packed parameters through the
-decoder in this file (E2M1 code table, E4M3 bit fields, FP32 row scales), not through the production
-dequantizer. DeepEP/HybridEP transport is replaced by a single-rank dispatcher; the expert math after
+Every class runs its production forward on CPU in FP32 and is compared with an FP64 reference that is
+written out per routed slot. The packed parameters are random codes and scales written by this file, and the
+reference weights are decoded from them by the decoder in this file (E2M1 code table, E4M3 bit fields, FP32
+row scales): no production quantizer or dequantizer is involved. DeepEP/HybridEP transport is replaced by a single-rank dispatcher; the expert math after
 dispatch and the production ``_dispatch_tokens`` wrapper are the code under test.
 """
 
-import dataclasses
 from collections.abc import Callable
 
 import pytest
 import torch
 import torch.nn.functional as F
 
-from nemo_automodel.components._peft.lora import PeftConfig, apply_lora_to_linear_modules
-from nemo_automodel.components._peft.lora_experts import GroupedExpertsLoRA
+from nemo_automodel.components._peft.lora import patch_moe_module
 from nemo_automodel.components._peft.lora_experts_nvfp4 import GroupedExpertsDeepEPLoRANVFP4, GroupedExpertsLoRANVFP4
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.experts import GroupedExperts, GroupedExpertsDeepEP
-from nemo_automodel.components.moe.quantized_experts import (
-    GroupedExpertsDeepEPNVFP4,
-    GroupedExpertsNVFP4,
-    apply_nvfp4_to_moe_experts,
-)
+from nemo_automodel.components.moe.quantized_experts import GroupedExpertsDeepEPNVFP4, GroupedExpertsNVFP4
 
 pytestmark = pytest.mark.cpu_only
 
@@ -66,10 +60,19 @@ NEGATIVE_CONTROL_TOL = 1e-2
 
 _E2M1_MAGNITUDES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
-PackedExperts = GroupedExpertsLoRANVFP4 | GroupedExpertsDeepEPLoRANVFP4
+PackedExperts = (
+    GroupedExpertsNVFP4 | GroupedExpertsDeepEPNVFP4 | GroupedExpertsLoRANVFP4 | GroupedExpertsDeepEPLoRANVFP4
+)
+# "frozen": packed experts without adapters. "lora": LoRA over floating-point experts, which become packed.
+# "packed-lora": LoRA over experts that are already packed, as a model that reads a quantized checkpoint
+# builds them; this goes through ``patch_moe_module`` with the default expert_weight_format.
 PACKED_CLASSES: dict[str, type[PackedExperts]] = {
+    "frozen": GroupedExpertsNVFP4,
+    "deepep-frozen": GroupedExpertsDeepEPNVFP4,
     "lora": GroupedExpertsLoRANVFP4,
     "deepep-lora": GroupedExpertsDeepEPLoRANVFP4,
+    "packed-lora": GroupedExpertsLoRANVFP4,
+    "deepep-packed-lora": GroupedExpertsDeepEPLoRANVFP4,
 }
 
 
@@ -145,7 +148,7 @@ def _config(*, after_down: bool, expert_bias: bool = False) -> MoEConfig:
 
 def _base_experts(kind: str, config: MoEConfig) -> GroupedExperts | GroupedExpertsDeepEP:
     """Build the FP32 expert module that the packed class named ``kind`` replaces."""
-    base = (GroupedExpertsDeepEP if kind == "deepep-lora" else GroupedExperts)(
+    base = (GroupedExpertsDeepEP if kind.startswith("deepep") else GroupedExperts)(
         config, BackendConfig(experts="torch_mm")
     )
     with torch.no_grad():
@@ -154,13 +157,40 @@ def _base_experts(kind: str, config: MoEConfig) -> GroupedExperts | GroupedExper
     return base
 
 
-def _pack(kind: str, base: GroupedExperts | GroupedExpertsDeepEP) -> PackedExperts:
-    """Convert ``base`` to the packed class named ``kind``, with non-zero adapters and a one-rank dispatcher."""
-    module = PACKED_CLASSES[kind](base, lora_dim=LORA_RANK, alpha=LORA_ALPHA, lora_dtype=torch.float32)
+def fill_packed_nvfp4(module: torch.nn.Module, generator: torch.Generator) -> None:
+    """Write random NVFP4 codes and scales into the packed parameters of ``module``, in place.
+
+    Codes take every 4-bit value. Block scales are E4M3 bytes 16..31 (1/32 up to just under 1/8) and row
+    scales lie in [0.5, 1.5], so the decoded weights stay below 1.2 in magnitude.
+    """
     with torch.no_grad():
-        module.lora_gate_and_up_B.normal_(std=0.1)
-        module.lora_down_B.normal_(std=0.1)
-    if kind == "deepep-lora":
+        for name, parameter in module.named_parameters():
+            if name.endswith("_nvfp4"):
+                parameter.copy_(torch.randint(0, 256, parameter.shape, generator=generator, dtype=torch.uint8))
+            elif name.endswith("_scales"):
+                block_bytes = torch.randint(16, 32, parameter.shape, generator=generator, dtype=torch.uint8)
+                parameter.view(torch.uint8).copy_(block_bytes)
+            elif name.endswith("_global"):
+                parameter.copy_(torch.rand(parameter.shape, generator=generator) + 0.5)
+
+
+def _pack(kind: str, base: GroupedExperts | GroupedExpertsDeepEP) -> PackedExperts:
+    """Build the packed class named ``kind`` from ``base`` with random packed weights and a one-rank dispatcher."""
+    adapter = dict(lora_dim=LORA_RANK, alpha=LORA_ALPHA, lora_dtype=torch.float32)
+    if kind.endswith("packed-lora"):
+        frozen = (GroupedExpertsDeepEPNVFP4 if kind.startswith("deepep") else GroupedExpertsNVFP4)(base)
+        module = patch_moe_module(frozen, dim=LORA_RANK, alpha=LORA_ALPHA, lora_dtype=torch.float32)
+    elif kind.endswith("frozen"):
+        module = PACKED_CLASSES[kind](base)
+    else:
+        module = PACKED_CLASSES[kind](base, **adapter)
+    assert type(module) is PACKED_CLASSES[kind]
+    fill_packed_nvfp4(module, torch.Generator().manual_seed(7))
+    if not kind.endswith("frozen"):
+        with torch.no_grad():
+            module.lora_gate_and_up_B.normal_(std=0.1)
+            module.lora_down_B.normal_(std=0.1)
+    if kind.startswith("deepep"):
         # init_token_dispatcher sets these from a device mesh.
         module.n_routed_experts = EXPERTS
         module.ep_size = 1
@@ -337,11 +367,13 @@ def test_router_weight_order_and_post_transform_match_reference(
     weights_ref = weights.detach().double().requires_grad_()
     gate_up = _decoded_base(module, "gate_and_up_projs")
     down = _decoded_base(module, "down_projs")
-    adapters = [module.get_parameter(name) for name in LORA_NAMES]
+    lora_names = () if kind.endswith("frozen") else LORA_NAMES
+    adapters = [module.get_parameter(name) for name in lora_names]
     adapters_ref = [adapter.detach().double().requires_grad_() for adapter in adapters]
-    up_a, up_b, down_a, down_b = adapters_ref
-    gate_up = gate_up + module.scale * torch.bmm(up_a, up_b)
-    down = down + module.scale * torch.bmm(down_a, down_b)
+    if adapters_ref:
+        up_a, up_b, down_a, down_b = adapters_ref
+        gate_up = gate_up + module.scale * torch.bmm(up_a, up_b)
+        down = down + module.scale * torch.bmm(down_a, down_b)
     gate_up_bias = module.gate_up_proj_bias.double() if expert_bias else None
     down_bias = module.down_proj_bias.double() if expert_bias else None
     reference_args = (x_ref, token_mask, weights_ref, indices, gate_up, down, gate_up_bias, down_bias)
@@ -358,7 +390,7 @@ def test_router_weight_order_and_post_transform_match_reference(
         torch.testing.assert_close(gradient.double(), gradient_ref, rtol=RTOL, atol=ATOL)
     # The packed base and the biases stay frozen: only adapters may train.
     trainable = {name for name, parameter in module.named_parameters() if parameter.requires_grad}
-    assert trainable == set(LORA_NAMES)
+    assert trainable == set(lora_names)
 
     if transform is not None:
         # Negative control. An RMS norm cancels a per-row scale, so weighting before the norm drops the
@@ -369,34 +401,8 @@ def test_router_weight_order_and_post_transform_match_reference(
         assert not torch.allclose(output.double(), other_order, rtol=NEGATIVE_CONTROL_TOL, atol=NEGATIVE_CONTROL_TOL)
 
 
-@pytest.mark.parametrize("frozen_class", [GroupedExpertsNVFP4, GroupedExpertsDeepEPNVFP4])
-def test_frozen_packed_experts_reject_after_down_router_weight(
-    frozen_class: type[GroupedExpertsNVFP4] | type[GroupedExpertsDeepEPNVFP4],
-) -> None:
-    """Only the LoRA classes implement the after-down order; the frozen ones must refuse it."""
-    kind = "deepep-lora" if frozen_class is GroupedExpertsDeepEPNVFP4 else "lora"
-    with pytest.raises(NotImplementedError, match="apply_router_weight_after_down"):
-        frozen_class(_base_experts(kind, _config(after_down=True)))
-
-
-def test_keep_float_experts_exempts_a_layer_from_packed_storage() -> None:
-    """A layer whose checkpoint experts are unquantized keeps floating-point storage, with or without LoRA."""
-    packed_config = _config(after_down=False)
-    float_config = dataclasses.replace(packed_config, keep_float_experts=True)
-    model = torch.nn.ModuleDict(
-        {
-            "lora_packed": _base_experts("lora", packed_config),
-            "lora_float": _base_experts("lora", float_config),
-            "frozen_packed": _base_experts("lora", packed_config),
-            "frozen_float": _base_experts("lora", float_config),
-        }
-    )
-    peft = PeftConfig(target_modules=["lora_*"], dim=LORA_RANK, alpha=LORA_ALPHA, expert_weight_format="nvfp4")
-    apply_lora_to_linear_modules(model, peft, skip_freeze=True)
-    apply_nvfp4_to_moe_experts(model)
-    assert {name: type(module) for name, module in model.items()} == {
-        "lora_packed": GroupedExpertsLoRANVFP4,
-        "lora_float": GroupedExpertsLoRA,
-        "frozen_packed": GroupedExpertsNVFP4,
-        "frozen_float": GroupedExperts,
-    }
+def test_packed_experts_are_not_wrapped_as_mxfp4() -> None:
+    """Experts that hold NVFP4 checkpoint weights cannot become MXFP4 LoRA experts."""
+    frozen = GroupedExpertsNVFP4(_base_experts("frozen", _config(after_down=True)))
+    with pytest.raises(ValueError, match="mxfp4"):
+        patch_moe_module(frozen, dim=LORA_RANK, alpha=LORA_ALPHA, expert_weight_format="mxfp4")

@@ -3,7 +3,6 @@
 
 """NVFP4 release of Muse Spark Open: stacked ModelOpt expert tensors loaded into packed expert storage."""
 
-import json
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -17,10 +16,12 @@ from torch.distributed.tensor import DTensor
 from nemo_automodel.components._peft.lora import PeftConfig, apply_lora_to_linear_modules
 from nemo_automodel.components.models.muse_spark.configuration_muse_spark import MuseSparkConfig
 from nemo_automodel.components.models.muse_spark.model import MuseSpark1xOmniForCausalLM
+from nemo_automodel.components.models.muse_spark.nvfp4_checkpoint import validate_expert_tensors
+from nemo_automodel.components.moe.experts import GroupedExperts
 from nemo_automodel.components.moe.quantized_experts import (
+    GroupedExpertsNVFP4,
     NVFP4ExpertStorageMixin,
-    apply_nvfp4_to_moe_experts,
-    validate_nvfp4_checkpoint_config,
+    validate_model_built_nvfp4_experts,
 )
 from tests.unit_tests._peft.test_lora_experts_nvfp4_after_down import decode_nvfp4
 from tests.unit_tests.models.muse_spark.conftest import tiny_backend
@@ -39,13 +40,19 @@ NATIVE_LAYER = "model.layers.{}.feed_forward.experts."
 PROJECTIONS = (("gate_up_proj", "gate_and_up_projs"), ("down_proj", "down_projs"))
 
 
-def nvfp4_config() -> MuseSparkConfig:
-    """Tiny release config with the quantization block of the NVFP4 release."""
+def float_config() -> MuseSparkConfig:
+    """Tiny release config without a quantization block, as the unquantized release has it."""
     data = tiny_hf_config().to_dict()
     data["text_config"].update(moe_hidden_size=EXPERT_DIM, moe_intermediate_size=INTER)
+    return MuseSparkConfig(**data)
+
+
+def nvfp4_config(checkpoint_dir: str = "", quant_algo: str = "NVFP4") -> MuseSparkConfig:
+    """Tiny release config with the quantization block of the NVFP4 release."""
+    data = float_config().to_dict()
     data["quantization_config"] = {
         "quant_method": "modelopt",
-        "quant_algo": "NVFP4",
+        "quant_algo": quant_algo,
         "group_size": 16,
         "exclude_modules": ["layers.0.", "layers.3.", "self_attn", "lm_head"],
         "modules_to_not_convert": [
@@ -54,7 +61,8 @@ def nvfp4_config() -> MuseSparkConfig:
             *(f"model.language_model.layers.{layer}.self_attn.q_proj" for layer in range(LAYERS)),
         ],
     }
-    return MuseSparkConfig(**data)
+    # from_dict records the checkpoint directory the way the pretrained load does.
+    return MuseSparkConfig.from_dict(data, name_or_path=checkpoint_dir)
 
 
 def stacked_checkpoint(seed: int = 0) -> dict[str, torch.Tensor]:
@@ -105,17 +113,51 @@ def same_bytes(left: torch.Tensor, right: torch.Tensor) -> bool:
     return torch.equal(left, right)
 
 
-def test_quantization_block_selects_the_float_expert_layers() -> None:
+def test_quantization_block_decides_which_layers_hold_packed_experts() -> None:
     config = nvfp4_config()
-    assert config.float_expert_layers == FLOAT_LAYERS
-    assert tiny_hf_config().float_expert_layers == []
+    assert config.nvfp4_expert_layers == PACKED_LAYERS
+    assert float_config().nvfp4_expert_layers == []
     # The HF schema carries the quantization block only; it restores the layers on reload.
     serialized = config.to_dict()
-    assert "float_expert_layers" not in serialized
-    assert MuseSparkConfig(**serialized).float_expert_layers == FLOAT_LAYERS
-    model = MuseSpark1xOmniForCausalLM(config, backend=tiny_backend())
-    kept = [layer.feed_forward.experts.config.keep_float_experts for layer in model.model.layers]
-    assert kept == [True, False, False, True]
+    assert "nvfp4_expert_layers" not in serialized
+    assert MuseSparkConfig(**serialized).nvfp4_expert_layers == PACKED_LAYERS
+    with pytest.raises(ValueError, match="quant_algo='MXFP4'"):
+        nvfp4_config(quant_algo="MXFP4")
+
+    # The model builds the storage the checkpoint holds, layer by layer, without any PEFT setting.
+    experts = [
+        layer.feed_forward.experts for layer in MuseSpark1xOmniForCausalLM(config, backend=tiny_backend()).model.layers
+    ]
+    assert [type(module) for module in experts] == [
+        GroupedExperts,
+        GroupedExpertsNVFP4,
+        GroupedExpertsNVFP4,
+        GroupedExperts,
+    ]
+    unquantized = MuseSpark1xOmniForCausalLM(float_config(), backend=tiny_backend())
+    assert all(type(layer.feed_forward.experts) is GroupedExperts for layer in unquantized.model.layers)
+
+
+def test_packed_experts_need_peft_and_the_base_checkpoint() -> None:
+    packed = MuseSpark1xOmniForCausalLM(nvfp4_config(), backend=tiny_backend())
+    setup = dict(device_mesh=None, ep_size=1, pp_size=1)
+    validate_model_built_nvfp4_experts(packed, has_peft=True, loads_base_checkpoint=True, **setup)
+    with pytest.raises(ValueError, match="Train it with LoRA"):
+        validate_model_built_nvfp4_experts(packed, has_peft=False, loads_base_checkpoint=True, **setup)
+    with pytest.raises(ValueError, match="load_base_model=True"):
+        validate_model_built_nvfp4_experts(packed, has_peft=True, loads_base_checkpoint=False, **setup)
+    # A model without packed experts is not concerned.
+    unquantized = MuseSpark1xOmniForCausalLM(float_config(), backend=tiny_backend())
+    validate_model_built_nvfp4_experts(unquantized, has_peft=False, loads_base_checkpoint=False, **setup)
+
+
+def test_packed_experts_in_an_unquantized_layer_are_refused() -> None:
+    """``peft.expert_weight_format: nvfp4`` would pack layers whose checkpoint experts are unquantized."""
+    adapter = MuseSpark1xOmniForCausalLM(nvfp4_config(), backend=tiny_backend()).state_dict_adapter
+    codes = torch.zeros(EXPERTS, EXPERT_DIM, INTER // 2, dtype=torch.uint8)
+    name = NATIVE_LAYER.format(FLOAT_LAYERS[0]) + "down_projs_nvfp4"
+    with pytest.raises(ValueError, match="remove peft.expert_weight_format"):
+        adapter.to_hf({name: codes}, for_checkpoint_load=True)
 
 
 def test_from_hf_fills_packed_storage_and_keeps_float_layers() -> None:
@@ -210,69 +252,62 @@ def test_only_the_nvfp4_expert_format_is_accepted() -> None:
         adapter.set_expert_storage_format("mxfp4")
 
 
-def write_checkpoint(directory: Path, tensors: dict[str, torch.Tensor]) -> None:
-    (directory / "hf_quant_config.json").write_text(
-        json.dumps({"quant_method": "modelopt", "quantization": {"quant_algo": "NVFP4", "group_size": 16}})
-    )
-    save_file(tensors, str(directory / "model.safetensors"))
-
-
-def test_header_validation_accepts_the_stacked_release_layout(tmp_path: Path) -> None:
-    write_checkpoint(tmp_path, stacked_checkpoint())
-    validate_nvfp4_checkpoint_config(str(tmp_path))
+def test_checkpoint_check_accepts_the_release_layout(tmp_path: Path) -> None:
+    save_file(stacked_checkpoint(), str(tmp_path / "model.safetensors"))
+    config = nvfp4_config(str(tmp_path))
+    assert config.name_or_path == str(tmp_path)
+    validate_expert_tensors(config)
+    # The adapter runs the same check when the load into packed experts is prepared.
+    MuseSpark1xOmniForCausalLM(
+        nvfp4_config(str(tmp_path)), backend=tiny_backend()
+    ).state_dict_adapter.set_expert_storage_format("nvfp4")
 
 
 @pytest.mark.parametrize(
-    "suffix,replacement,match",
+    "layer,suffix,replacement,match",
     [
-        ("down_proj", torch.zeros(EXPERTS, EXPERT_DIM, INTER // 2, dtype=torch.int32), "expected dtype U8"),
-        ("down_proj_weight_scale", torch.zeros(EXPERTS, EXPERT_DIM, 2), "expected dtype F8_E4M3"),
-        (
-            "gate_up_proj_weight_scale",
-            torch.zeros(EXPERTS, 2 * INTER, 2, dtype=torch.float8_e4m3fn),
-            "does not match packed weight shape",
-        ),
-        ("gate_up_proj", torch.zeros(EXPERTS * 2 * INTER, EXPERT_DIM // 2, dtype=torch.uint8), "packed weight shape"),
-        (
-            "down_proj_weight_scale",
-            torch.zeros(EXPERTS + 1, EXPERT_DIM, INTER // 16, dtype=torch.float8_e4m3fn),
-            "does not match packed weight shape",
-        ),
-        ("gate_up_proj_weight_scale_2", torch.ones(EXPERTS), "must hold 8 value"),
-        ("down_proj_weight_scale_2", torch.ones(EXPERTS, 2), "must hold 4 value"),
-        ("down_proj_weight_scale_2", None, "missing \\['weight_scale_2'\\]"),
+        # The load copies with dtype conversion: these would otherwise load without an error.
+        (1, "down_proj", torch.zeros(EXPERTS, EXPERT_DIM, INTER // 2, dtype=torch.int32), "expected dtype U8"),
+        (1, "down_proj_weight_scale", torch.zeros(EXPERTS, EXPERT_DIM, INTER // 16), "expected dtype F8_E4M3"),
+        (1, "gate_up_proj_weight_scale_2", torch.ones(EXPERTS), "8 values"),
+        (1, "down_proj_weight_scale_2", None, "holds tensors with suffixes"),
+        # Packed codes where the quantization config leaves the experts unquantized, and the reverse.
+        (0, "down_proj", torch.zeros(EXPERTS, EXPERT_DIM, INTER // 2, dtype=torch.uint8), "expected dtype BF16"),
+        (2, "gate_up_proj", torch.zeros(EXPERTS, 2 * INTER, EXPERT_DIM, dtype=torch.bfloat16), "expected dtype U8"),
     ],
 )
-def test_header_validation_rejects_malformed_stacked_tensors(
-    tmp_path: Path, suffix: str, replacement: torch.Tensor | None, match: str
+def test_checkpoint_check_rejects_expert_tensors_the_model_does_not_expect(
+    tmp_path: Path, layer: int, suffix: str, replacement: torch.Tensor | None, match: str
 ) -> None:
     tensors = stacked_checkpoint()
     if replacement is None:
-        del tensors[HF_LAYER.format(1) + suffix]
+        del tensors[HF_LAYER.format(layer) + suffix]
     else:
-        tensors[HF_LAYER.format(1) + suffix] = replacement
-    write_checkpoint(tmp_path, tensors)
+        tensors[HF_LAYER.format(layer) + suffix] = replacement
+    save_file(tensors, str(tmp_path / "model.safetensors"))
     with pytest.raises(ValueError, match=match):
-        validate_nvfp4_checkpoint_config(str(tmp_path))
+        validate_expert_tensors(nvfp4_config(str(tmp_path)))
 
 
-def lora_model(expert_weight_format: str, base_state: dict[str, torch.Tensor]) -> MuseSpark1xOmniForCausalLM:
-    """Tiny model with LoRA applied the way the recipe applies it, optionally over packed experts."""
-    model = MuseSpark1xOmniForCausalLM(nvfp4_config(), backend=tiny_backend())
+def lora_model(
+    config: MuseSparkConfig, base_state: dict[str, torch.Tensor], targets: list[str]
+) -> MuseSpark1xOmniForCausalLM:
+    """Tiny model with LoRA applied the way the recipe applies it: no expert format is named."""
+    model = MuseSpark1xOmniForCausalLM(config, backend=tiny_backend())
     model.initialize_weights(torch.device("cpu"), dtype=torch.float32)
-    model.load_state_dict(base_state)
-    targets = ["*.self_attn.q_proj", "*.self_attn.v_proj", "*.feed_forward.experts"]
-    peft = PeftConfig(target_modules=targets, dim=2, alpha=4, expert_weight_format=expert_weight_format)
-    apply_lora_to_linear_modules(model, peft, skip_freeze=True)
-    if expert_weight_format == "nvfp4":
-        apply_nvfp4_to_moe_experts(model)
+    # The two configs differ only in the storage of the packed layers' experts.
+    model.load_state_dict(base_state, strict=False)
+    apply_lora_to_linear_modules(model, PeftConfig(target_modules=targets, dim=2, alpha=4), skip_freeze=True)
     return model
 
 
-def test_packed_model_matches_a_float_model_with_independently_decoded_experts() -> None:
+@pytest.mark.parametrize("expert_lora", [True, False], ids=["experts-lora", "attention-only-lora"])
+def test_packed_model_matches_a_float_model_with_independently_decoded_experts(expert_lora: bool) -> None:
+    """Without LoRA on the experts, the packed layers run the frozen packed classes."""
     torch.manual_seed(5)
     checkpoint = stacked_checkpoint()
-    base = MuseSpark1xOmniForCausalLM(nvfp4_config(), backend=tiny_backend())
+    targets = ["*.self_attn.q_proj", "*.self_attn.v_proj"] + (["*.feed_forward.experts"] if expert_lora else [])
+    base = MuseSpark1xOmniForCausalLM(float_config(), backend=tiny_backend())
     base.initialize_weights(torch.device("cpu"), dtype=torch.float32)
     with torch.no_grad():
         # The initializer zeroes the residual gates and the zero-centered norm gains, including the final
@@ -282,7 +317,7 @@ def test_packed_model_matches_a_float_model_with_independently_decoded_experts()
                 parameter.uniform_(0.4, 0.8)
     base_state = base.state_dict()
 
-    packed = lora_model("nvfp4", base_state)
+    packed = lora_model(nvfp4_config(), base_state, targets)
     experts = [layer.feed_forward.experts for layer in packed.model.layers]
     # Only the layers the release quantized hold packed storage.
     assert [isinstance(module, NVFP4ExpertStorageMixin) for module in experts] == [False, True, True, False]
@@ -302,7 +337,7 @@ def test_packed_model_matches_a_float_model_with_independently_decoded_experts()
                 if swap_gate_up and name == "gate_up_proj":
                     weights = weights.roll(INTER, dims=1)
                 decoded[HF_LAYER.format(layer) + name] = weights
-        model = lora_model("unquantized", base_state)
+        model = lora_model(float_config(), base_state, targets)
         assert not model.load_state_dict(model.state_dict_adapter.from_hf(decoded), strict=False).unexpected_keys
         factors = {key: value for key, value in packed.state_dict().items() if "lora_" in key}
         assert not model.load_state_dict(factors, strict=False).unexpected_keys
@@ -315,17 +350,12 @@ def test_packed_model_matches_a_float_model_with_independently_decoded_experts()
         logits = model(input_ids=input_ids).logits
         logits.square().mean().backward()
         outputs.append(logits.detach())
-        gradients.append(
-            {
-                name: parameter.grad
-                for name, parameter in model.named_parameters()
-                if "lora_" in name and "experts" in name
-            }
-        )
+        gradients.append({name: parameter.grad for name, parameter in model.named_parameters() if "lora_" in name})
     # fp32 model: the production decode rounds block scale times row scale once more than the fp64 decoder.
     assert outputs[0].abs().max() > 0.01
     torch.testing.assert_close(outputs[0], outputs[1], rtol=1e-4, atol=1e-5)
-    assert gradients[0].keys() == gradients[1].keys() and len(gradients[0]) == 4 * LAYERS
+    assert gradients[0].keys() == gradients[1].keys()
+    assert sum("experts" in name for name in gradients[0]) == (4 * LAYERS if expert_lora else 0)
     for name, gradient in gradients[0].items():
         assert gradient is not None and gradient.abs().max() > 0, name
         torch.testing.assert_close(gradient, gradients[1][name], rtol=1e-3, atol=1e-6)

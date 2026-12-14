@@ -127,8 +127,7 @@ class GroupedExpertsLoRA(GroupedExperts):
         with torch.device("meta"):
             super().__init__(orig_module.config)
 
-        self.gate_and_up_projs = orig_module.gate_and_up_projs
-        self.down_projs = orig_module.down_projs
+        self._share_base_projections(orig_module)
         self.expert_activation_grouped = orig_module.expert_activation_grouped
 
         if self.expert_bias:
@@ -145,6 +144,11 @@ class GroupedExpertsLoRA(GroupedExperts):
             lora_A_init_method=lora_A_init_method,
             lora_dtype=lora_dtype,
         )
+
+    def _share_base_projections(self, orig_module: GroupedExperts) -> None:
+        """Share the frozen base projections of ``orig_module``; subclasses with another base storage override this."""
+        self.gate_and_up_projs = orig_module.gate_and_up_projs
+        self.down_projs = orig_module.down_projs
 
     @staticmethod
     def _init_adapter(
@@ -641,8 +645,7 @@ class GroupedExpertsDeepEPLoRA(GroupedExpertsDeepEP):
         # well: the replacement must carry it, or the requested mode silently reverts to "none" (review of #4395).
         self.dispatcher_recompute_cache = orig_module.dispatcher_recompute_cache
 
-        self.gate_and_up_projs = orig_module.gate_and_up_projs
-        self.down_projs = orig_module.down_projs
+        self._share_base_projections(orig_module)
         self.expert_activation = orig_module.expert_activation
 
         if self.expert_bias:
@@ -663,6 +666,11 @@ class GroupedExpertsDeepEPLoRA(GroupedExpertsDeepEP):
             lora_A_init_method=lora_A_init_method,
             lora_dtype=lora_dtype,
         )
+
+    def _share_base_projections(self, orig_module: GroupedExpertsDeepEP) -> None:
+        """Share the frozen base projections of ``orig_module``; subclasses with another base storage override this."""
+        self.gate_and_up_projs = orig_module.gate_and_up_projs
+        self.down_projs = orig_module.down_projs
 
     @staticmethod
     def _init_adapter(

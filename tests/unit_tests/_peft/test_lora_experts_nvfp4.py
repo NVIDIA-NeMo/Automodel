@@ -31,9 +31,9 @@ from nemo_automodel.components.moe.quantized_experts import (
 from nemo_automodel.components.quantization.nvfp4 import (
     NVFP4_BLOCK_SIZE,
     dequantize_nvfp4,
-    quantize_nvfp4,
     quantize_nvfp4_modelopt,
 )
+from tests.unit_tests._peft.test_lora_experts_nvfp4_after_down import fill_packed_nvfp4
 
 BASE_NAMES = ("gate_and_up_projs", "down_projs")
 PACKED_NAMES = {
@@ -95,13 +95,18 @@ def _materialized_experts(moe_config, device) -> GroupedExperts:
     return orig
 
 
-def _make_representable_(experts: GroupedExperts) -> None:
-    """Replace expert weights in-place with their NVFP4 round-trip so the packed storage is exact."""
+def _mirror_packed_into_(packed_module, experts) -> None:
+    """Write random NVFP4 tensors into ``packed_module`` and the weights they decode to into ``experts``.
+
+    The packed tensors are generated directly; the floating-point reference then holds exactly the weights
+    the packed module computes with.
+    """
+    fill_packed_nvfp4(packed_module, torch.Generator().manual_seed(3))
     with torch.no_grad():
-        for name in BASE_NAMES:
+        for name in ("gate_and_up_projs", "down_projs"):
             param = getattr(experts, name)
-            packed, scales, global_scale = quantize_nvfp4(param.data.transpose(-2, -1).contiguous())
-            param.data.copy_(dequantize_nvfp4(packed, scales, global_scale, param.dtype).transpose(-2, -1))
+            codes, scales, rows = (packed_module.get_parameter(n) for n in packed_module.nvfp4_parameter_names(name))
+            param.copy_(dequantize_nvfp4(codes, scales, rows, param.dtype).transpose(-2, -1))
 
 
 def _routing_inputs(moe_config, num_tokens, device, dtype):
@@ -119,7 +124,7 @@ def _routing_inputs(moe_config, num_tokens, device, dtype):
     return x, token_mask, weights, indices
 
 
-def test_nvfp4_module_packs_base_weights(moe_config, device):
+def test_nvfp4_module_holds_empty_packed_storage(moe_config, device):
     lora = GroupedExpertsLoRANVFP4(_materialized_experts(moe_config, device), lora_dim=8, alpha=16)
 
     assert lora._nvfp4_resident
@@ -134,8 +139,10 @@ def test_nvfp4_module_packs_base_weights(moe_config, device):
     assert lora.gate_and_up_projs_global.shape == (4, 2 * moe_config.moe_inter_dim)
     assert lora.down_projs_nvfp4.shape == (4, moe_config.dim, moe_config.moe_inter_dim // 2)
     assert {n for n, p in lora.named_parameters() if p.requires_grad} == LORA_NAMES
-    # Materialized weights were quantized at construction: no placeholder is left for a checkpoint load.
-    assert not any(p.is_meta for p in lora.parameters())
+    # The storage sits on the device of the experts it replaces and is empty until a checkpoint load fills it:
+    # the floating-point weights are not quantized.
+    assert all(p.device == device for p in lora.parameters())
+    assert all(torch.count_nonzero(lora.get_parameter(name).view(torch.uint8)) == 0 for name in PACKED_NAMES)
 
 
 # On CPU, the grouped GEMM accumulates the packed path's transposed weight view in a different order than the
@@ -146,10 +153,10 @@ def test_nvfp4_forward_backward_matches_bf16(moe_config, device):
     if not _grouped_mm_available(device):
         pytest.skip("torch._grouped_mm is not available on this device")
     orig = _materialized_experts(moe_config, device)
-    _make_representable_(orig)
 
     ref = GroupedExpertsLoRA(orig, lora_dim=8, alpha=16).to(device)
     q = GroupedExpertsLoRANVFP4(orig, lora_dim=8, alpha=16).to(device)
+    _mirror_packed_into_(q, orig)
     with torch.no_grad():
         for name in LORA_NAMES:
             getattr(q, name).data.copy_(getattr(ref, name).data)
@@ -495,9 +502,9 @@ def test_forward_applies_post_expert_output_like_the_reference(moe_config, devic
     if not _grouped_mm_available(device):
         pytest.skip("torch._grouped_mm is not available on this device")
     orig = _materialized_experts(moe_config, device)
-    _make_representable_(orig)
     ref = GroupedExpertsLoRA(orig, lora_dim=8, alpha=16).to(device)
     q = GroupedExpertsLoRANVFP4(orig, lora_dim=8, alpha=16).to(device)
+    _mirror_packed_into_(q, orig)
     with torch.no_grad():
         for name in LORA_NAMES:
             getattr(q, name).data.copy_(getattr(ref, name).data)

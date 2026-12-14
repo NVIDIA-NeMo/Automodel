@@ -35,7 +35,11 @@ from nemo_automodel.components.moe.experts import (
     _apply_router_weight_fp32,
     _permute_tokens_for_grouped_mm,
 )
-from nemo_automodel.components.moe.quantized_experts import NVFP4ExpertStorageMixin
+from nemo_automodel.components.moe.quantized_experts import (
+    GroupedExpertsDeepEPNVFP4,
+    GroupedExpertsNVFP4,
+    NVFP4ExpertStorageMixin,
+)
 
 
 class GroupedExpertsLoRANVFP4(NVFP4ExpertStorageMixin, GroupedExpertsLoRA):
@@ -47,23 +51,24 @@ class GroupedExpertsLoRANVFP4(NVFP4ExpertStorageMixin, GroupedExpertsLoRA):
     and backward (see ``NVFP4ExpertStorageMixin``). Only the LoRA adapters (and
     optional expert biases) remain in floating point.
 
-    Meta base weights become packed placeholders that the standard base-checkpoint load fills from the
-    per-expert NVFP4 checkpoint through the model's state-dict adapter; materialized base weights are
-    quantized immediately.
+    The packed base weights are created empty and filled by the standard base-checkpoint load from the
+    NVFP4 checkpoint through the model's state-dict adapter; floating-point weights are not quantized.
     """
-
-    supports_router_weight_after_down = True
 
     def __init__(
         self,
-        orig_module: GroupedExperts,
+        orig_module: GroupedExperts | GroupedExpertsNVFP4,
         lora_dim: int = 8,
         alpha: int = 32,
         lora_A_init_method: str = "xavier",
         lora_dtype: torch.dtype | str | None = None,
     ) -> None:
-        """Initialize the parent's adapters, then replace the frozen base storage."""
-        with torch.device(orig_module.gate_and_up_projs.device):
+        """Initialize the parent's adapters, then replace the frozen base storage.
+
+        ``orig_module`` holds floating-point experts, or experts that are already packed: a model that reads a
+        quantized checkpoint installs those itself, and their packed parameters are taken over.
+        """
+        with torch.device(self._nvfp4_source_device(orig_module)):
             super().__init__(
                 orig_module,
                 lora_dim=lora_dim,
@@ -71,7 +76,7 @@ class GroupedExpertsLoRANVFP4(NVFP4ExpertStorageMixin, GroupedExpertsLoRA):
                 lora_A_init_method=lora_A_init_method,
                 lora_dtype=lora_dtype,
             )
-        self._init_nvfp4_storage()
+        self._init_nvfp4_storage(orig_module)
 
     def forward(
         self,
@@ -256,22 +261,24 @@ class GroupedExpertsDeepEPLoRANVFP4(NVFP4ExpertStorageMixin, GroupedExpertsDeepE
     are unchanged.
 
     The DeepEP parent always uses native grouped MM.
-    Meta bases become packed placeholders filled by the standard base-checkpoint load through the
-    model's state-dict adapter; materialized bases are quantized immediately.
+    The packed bases are created empty and filled by the standard base-checkpoint load through the
+    model's state-dict adapter; floating-point weights are not quantized.
     """
-
-    supports_router_weight_after_down = True
 
     def __init__(
         self,
-        orig_module: GroupedExpertsDeepEP,
+        orig_module: GroupedExpertsDeepEP | GroupedExpertsDeepEPNVFP4,
         lora_dim: int = 8,
         alpha: int = 32,
         lora_A_init_method: str = "xavier",
         lora_dtype: torch.dtype | str | None = None,
     ) -> None:
-        """Initialize the parent's adapters, then replace the frozen base storage."""
-        with torch.device(orig_module.gate_and_up_projs.device):
+        """Initialize the parent's adapters, then replace the frozen base storage.
+
+        ``orig_module`` holds floating-point experts, or experts that are already packed: a model that reads a
+        quantized checkpoint installs those itself, and their packed parameters are taken over.
+        """
+        with torch.device(self._nvfp4_source_device(orig_module)):
             super().__init__(
                 orig_module,
                 lora_dim=lora_dim,
@@ -279,7 +286,7 @@ class GroupedExpertsDeepEPLoRANVFP4(NVFP4ExpertStorageMixin, GroupedExpertsDeepE
                 lora_A_init_method=lora_A_init_method,
                 lora_dtype=lora_dtype,
             )
-        self._init_nvfp4_storage()
+        self._init_nvfp4_storage(orig_module)
 
     def forward(
         self,

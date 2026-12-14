@@ -97,7 +97,7 @@ class MuseSpark1xOmniConfig(PretrainedConfig):
         pad_token_id: int | None = None,
         bos_token_id: int = 200000,
         eos_token_id: int = 200001,
-        float_expert_layers: Sequence[int] = (),
+        nvfp4_expert_layers: Sequence[int] = (),
         **kwargs: Any,
     ) -> None:
         if global_attn_cfg is None:
@@ -220,8 +220,10 @@ class MuseSpark1xOmniConfig(PretrainedConfig):
         self.initializer_range = initializer_range
         self.attention_dropout = attention_dropout
         self.attention_bias = attention_bias
-        # Decoder layers whose routed experts a quantized release stores in floating point.
-        self.float_expert_layers = list(float_expert_layers)
+        # Decoder layers whose routed experts the checkpoint stores as NVFP4 (4-bit codes plus scales) instead
+        # of BF16. It comes from the checkpoint's quantization_config (see MuseSparkConfig) and is empty for
+        # the unquantized release. MuseSparkMoE builds packed expert storage for these layers.
+        self.nvfp4_expert_layers = list(nvfp4_expert_layers)
 
         expanded = expand_global_attention_schedule(
             self.global_attn_cfg,

@@ -11,6 +11,7 @@ import torch
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor, Partial, Replicate
 
+from nemo_automodel.components.models.muse_spark.nvfp4_checkpoint import validate_expert_tensors
 from nemo_automodel.components.models.muse_spark.state_dict_adapter import MuseSparkStateDictAdapter
 from nemo_automodel.components.moe import state_dict_utils
 
@@ -199,9 +200,14 @@ class MuseSparkHFStateDictAdapter(MuseSparkStateDictAdapter):
     """
 
     def set_expert_storage_format(self, storage_format: str) -> None:
-        """Accept packed NVFP4 experts; their tensors are recognized by name and dtype."""
+        """Prepare for a checkpoint load into packed NVFP4 experts.
+
+        The layers that hold them are ``config.nvfp4_expert_layers``; their checkpoint tensors are checked here,
+        before the load copies them.
+        """
         if storage_format != "nvfp4":
             raise NotImplementedError(f"Muse Spark Open has no {storage_format} expert checkpoint")
+        validate_expert_tensors(self.config)
 
     def _rows_per_scale(self, native_key: str) -> int:
         """Output rows sharing one NVFP4 projection scale: the gate or up half, or the whole down projection."""
@@ -248,6 +254,14 @@ class MuseSparkHFStateDictAdapter(MuseSparkStateDictAdapter):
             Q/K outputs own bounded temporary storage; load destinations are
             empty and must be filled before from_hf restores native row order.
         """
+        if fqn.endswith(("projs_nvfp4", "projs_scales", "projs_global")):
+            layer = int(fqn.split(".")[2])  # model.layers.{layer}.feed_forward.experts.{parameter}
+            if layer not in self.config.nvfp4_expert_layers:
+                raise ValueError(
+                    f"{fqn}: the model holds packed NVFP4 experts in decoder layer {layer}, but the checkpoint "
+                    "stores that layer's experts unquantized. Muse Spark Open takes the expert format from the "
+                    "checkpoint: remove peft.expert_weight_format from the recipe."
+                )
         key = _native_key_to_hf(fqn.removesuffix("_nvfp4"))
         exclude = kwargs.get("exclude_key_regex")
         if key is None or (exclude is not None and re.search(exclude, key)):
@@ -312,8 +326,12 @@ class MuseSparkHFStateDictAdapter(MuseSparkStateDictAdapter):
             if key.endswith("_input_scale"):
                 continue  # activation scales of the quantized inference graph
             native = _hf_key_to_native(key)
-            if value.dtype == torch.uint8:
-                native += "_nvfp4"  # packed fp4 codes under a bf16 expert name
+            if (
+                layer
+                and int(layer[1]) in self.config.nvfp4_expert_layers
+                and native.endswith((".experts.gate_and_up_projs", ".experts.down_projs"))
+            ):
+                native += "_nvfp4"  # the NVFP4 release stores the packed codes under the bf16 expert name
             head_dim = self._rope_head_dim(native)
             if head_dim is not None:
                 value = _permute_rope_rows(value, head_dim, to_hf=False)

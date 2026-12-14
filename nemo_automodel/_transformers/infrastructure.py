@@ -88,6 +88,7 @@ from nemo_automodel.components.moe.quantized_experts import (
     apply_nvfp4_to_moe_experts,
     packed_expert_parameters,
     select_nvfp4_expert_storage_format,
+    validate_model_built_nvfp4_experts,
     validate_nvfp4_checkpoint_config,
     validate_nvfp4_resident_experts,
     validate_packed_expert_topology,
@@ -768,6 +769,14 @@ def apply_model_infrastructure(
             # The packed experts are filled by the base load through the state-dict adapter; only a ModelOpt
             # NVFP4 (16-column block) export has the layout the adapter maps onto them.
             _validate_nvfp4_checkpoint(pretrained_model_name_or_path, cache_dir, mixed_experts=mixed_experts)
+    validate_model_built_nvfp4_experts(
+        model,
+        has_peft=peft_config is not None,
+        device_mesh=mesh.device_mesh,
+        ep_size=mesh.ep_size,
+        pp_size=mesh.pp_size,
+        loads_base_checkpoint=bool(pretrained_model_name_or_path and load_base_model),
+    )
     if osft_config is not None:
         _validate_osft_support(peft_config, quantization_config, fp8_config, qat_quantizer, mesh, autopipeline)
     peft_ctx = init_empty_weights() if is_meta_device else nullcontext()

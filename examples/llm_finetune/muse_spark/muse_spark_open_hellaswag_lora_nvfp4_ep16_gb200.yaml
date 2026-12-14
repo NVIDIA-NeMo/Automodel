@@ -1,10 +1,11 @@
 # Muse-Spark-open (822B) LoRA on HellaSwag with the frozen routed experts kept in the NVFP4 format of
-# Meta's ModelOpt-quantized release (hf_quant_config.json: quant_algo NVFP4, group_size 16).
-# peft.expert_weight_format: nvfp4 loads the packed fp4-e2m1 codes, e4m3 block scales and per-projection
+# Meta's ModelOpt-quantized release (quantization_config in config.json: quant_algo NVFP4, group_size 16).
+# The model reads that block and loads the packed fp4-e2m1 codes, e4m3 block scales and per-projection
 # scales of decoder layers 1-60 straight into packed storage (about 0.56 bytes per expert weight instead
 # of 2) and dequantizes them inside the grouped GEMMs, so no FP4 tensor cores are needed. The release keeps
 # the experts of layers 0 and 61, attention, router, norms, embeddings and lm_head in floating point; those
-# load as usual. Validated on 4 GB200 nodes x 4 GPUs (EP16): peak 44 GiB per GPU, about 3.8 s per step.
+# load as usual. No expert format is set here: pointed at the unquantized release, this file runs it with
+# floating-point experts. Validated on 4 GB200 nodes x 4 GPUs (EP16): peak 44 GiB per GPU, about 3.8 s per step.
 # Packed experts must be expert-parallel over the whole mesh (ep_size == number of GPUs).
 recipe: TrainFinetuneRecipeForNextTokenPrediction
 seed: 1234
@@ -36,7 +37,7 @@ model:
     linear: torch
     rms_norm: torch_fp32
     compile_norm: true
-    experts: torch_mm  # the experts backend that peft.expert_weight_format: nvfp4 packs
+    experts: torch_mm  # the experts backend that has packed NVFP4 storage
     dispatcher: hybridep
     compile_router_weight: true
     rope_fusion: false
@@ -57,7 +58,6 @@ peft:
   alpha: 32
   dropout: 0.0
   lora_dtype: bfloat16
-  expert_weight_format: nvfp4
 
 distributed:
   strategy: fsdp2
