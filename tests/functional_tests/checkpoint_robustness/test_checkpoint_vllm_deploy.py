@@ -38,7 +38,11 @@ import sys
 import tempfile
 from collections.abc import Collection
 
+import pytest
 import torch
+
+# Let Triton skip Mamba scan configurations that exceed the GPU's shared memory.
+pytestmark = pytest.mark.triton_autotune
 
 PROMPTS = [
     "The capital of France is",
