@@ -40,6 +40,7 @@ PP_GRAD_ACCUM_PARITY_FILENAME = "L2_Parallelism_PP_Grad_Accum_Parity.sh"
 DEEPSEEK_V4_PP2_PARITY_FILENAME = "L2_Parallelism_DeepSeekV4_PP2_Parity.sh"
 DEEPSEEK_V4_EP2_PARITY_FILENAME = "L2_Parallelism_DeepSeekV4_EP2_Parity.sh"
 QWEN3_5_MOE_PP2_PARITY_FILENAME = "L2_Parallelism_Qwen3_5MoE_PP2_Parity.sh"
+QWEN3_5_DENSE_TP2_PARITY_FILENAME = "L2_Parallelism_Qwen3_5_Dense_TP2_Parity.sh"
 MROPE_PP2_FILENAME = "L2_Parallelism_MRoPE_PP2.sh"
 MROPE_PP2_CP2_FILENAME = "L2_Parallelism_MRoPE_PP2_CP2.sh"
 MROPE_PP2_CP2_REQUIRED_GPUS = 4
@@ -49,6 +50,7 @@ PARITY_SCRIPTS = (
     DEEPSEEK_V4_PP2_PARITY_FILENAME,
     DEEPSEEK_V4_EP2_PARITY_FILENAME,
     QWEN3_5_MOE_PP2_PARITY_FILENAME,
+    QWEN3_5_DENSE_TP2_PARITY_FILENAME,
 )
 
 
@@ -95,6 +97,9 @@ class TestParallelismParity:
 
     def test_qwen3_5_moe_pp2_parity(self, parity_failures: dict[str, AssertionError | None]) -> None:
         _assert_parity_passed(parity_failures, QWEN3_5_MOE_PP2_PARITY_FILENAME)
+
+    def test_qwen3_5_dense_tp2_parity(self, parity_failures: dict[str, AssertionError | None]) -> None:
+        _assert_parity_passed(parity_failures, QWEN3_5_DENSE_TP2_PARITY_FILENAME)
 
     def test_gemma4_pp2_tp2_parity(self, parity_failures: dict[str, AssertionError | None]) -> None:
         _assert_parity_passed(parity_failures, GEMMA4_PP2_TP2_PARITY_FILENAME)
