@@ -17,13 +17,17 @@ set -euo pipefail
 # Environment variables expected from CI template:
 #   CONFIG_PATH, TEST_LEVEL, NPROC_PER_NODE, TEST_NODE_COUNT,
 #   MASTER_ADDR, MASTER_PORT, SLURM_JOB_ID, PIPELINE_DIR, TEST_NAME
+# Slurm runs this script once per node and sets SLURM_NODEID for each.
 # Optional recipe metadata overrides the node's default GPU rank count.
 NPROC_PER_NODE=${CONFIG_NPROC_PER_NODE:-$NPROC_PER_NODE}
+NODE_ID=${SLURM_NODEID:-0}
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/diffusion_finetune_recipe_config.sh"
 
-DATA_DIR="$PIPELINE_DIR/$TEST_NAME/data"
+# Every node prepares its own copy of the dataset and latent cache, so no two
+# nodes write the same files; the checkpoint directory is shared.
+DATA_DIR="$PIPELINE_DIR/$TEST_NAME/data/node$NODE_ID"
 CKPT_DIR="$PIPELINE_DIR/$TEST_NAME/checkpoint"
 INFER_DIR="$PIPELINE_DIR/$TEST_NAME/inference_output"
 
@@ -130,8 +134,9 @@ echo "[finetune] Running finetuning..."
 echo "============================================"
 # The recipe rejects configs that contain both 'fsdp' and 'ddp' sections, and
 # a --fsdp.* CLI override injects an 'fsdp' section. Only pass it for FSDP
-# recipes; DDP replicates across all ranks and needs no dp_size.
-DIST_OVERRIDE="--fsdp.dp_size ${NPROC_PER_NODE}"
+# recipes; DDP replicates across all ranks and needs no dp_size. FSDP's data
+# parallel group spans the ranks of every node.
+DIST_OVERRIDE="--fsdp.dp_size $((NPROC_PER_NODE * TEST_NODE_COUNT))"
 if grep -qE '^ddp:' "/opt/Automodel/${CONFIG_PATH}"; then
     DIST_OVERRIDE=""
 fi
@@ -158,10 +163,22 @@ eval $CMD examples/diffusion/finetune/finetune.py $CONFIG
 # ============================================
 # Stage 4: Inference smoke test
 # ============================================
+# Training has written the shared checkpoint; one node samples from it.
+if [[ "$NODE_ID" != "0" ]]; then
+    echo "[inference] Node $NODE_ID skips the inference smoke test; node 0 runs it."
+    exit 0
+fi
 echo "============================================"
 echo "[inference] Running inference smoke test..."
 echo "============================================"
 CKPT_STEP_DIR=$(ls -d $CKPT_DIR/epoch_*_step_* | sort -t_ -k4 -n | tail -1)
+
+# A generate config that shards the transformer across ranks needs one process
+# per rank; the recipe config sets GENERATE_NPROC for those.
+GENERATE_RUNNER="python"
+if [[ "${GENERATE_NPROC:-1}" -gt 1 ]]; then
+    GENERATE_RUNNER="torchrun --standalone --nproc-per-node=${GENERATE_NPROC}"
+fi
 
 # generate.py loads LoRA adapters from model.lora_weights and consolidated
 # full-finetune checkpoints from model.checkpoint — they are distinct code paths.
@@ -187,7 +204,7 @@ if [ "$MEDIA_TYPE" = "image" ] || [ "$MEDIA_TYPE" = "image_edit" ]; then
         SOURCE_IMAGE=$(find "$DATA_DIR/cache/_hf_dataset" \( -name '*.png' -o -name '*.jpg' \) -print -quit)
         INPUT_IMAGES_OVERRIDE="--inference.input_images [\"$SOURCE_IMAGE\"]"
     fi
-    uv run $DIFFUSION_EXTRAS python examples/diffusion/generate/generate.py \
+    uv run $DIFFUSION_EXTRAS $GENERATE_RUNNER examples/diffusion/generate/generate.py \
         --config "$GENERATE_CONFIG" \
         --model.pretrained_model_name_or_path "$MODEL_NAME" \
         $CKPT_FLAG "$CKPT_STEP_DIR" \
@@ -204,7 +221,7 @@ if [ "$MEDIA_TYPE" = "image" ] || [ "$MEDIA_TYPE" = "image_edit" ]; then
         exit 1
     fi
 else
-    uv run $DIFFUSION_EXTRAS python examples/diffusion/generate/generate.py \
+    uv run $DIFFUSION_EXTRAS $GENERATE_RUNNER examples/diffusion/generate/generate.py \
         --config "$GENERATE_CONFIG" \
         --model.pretrained_model_name_or_path "$MODEL_NAME" \
         $CKPT_FLAG "$CKPT_STEP_DIR" \
