@@ -15,10 +15,9 @@
 #!/bin/bash
 # Tensor-parallel parity for the dense Qwen3.5 recipes, which ship tp_size 4.
 #
-# The dense decoder runs its norms, SwiGLU and decay gate through compiled
-# kernels. Under tensor parallelism, attention and linear-attention outputs
-# arrive from row- and column-parallel projections whose all-reduce or
-# all-gather is still in flight; compiling over them broke backward with
+# The row-parallel o_proj can return an AsyncCollectiveTensor whose wrapper
+# carries the gradient edge back to DTensor. Compiling the residual-add norm
+# over that wrapper dropped the projection gradient and broke backward with
 # "'Tensor' object has no attribute '_local_tensor'".
 #
 # The proxy checkpoint is written at test time and the model trains on synthetic

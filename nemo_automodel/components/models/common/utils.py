@@ -26,6 +26,8 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol
 
 import torch
 from torch import nn
+from torch.autograd.function import FunctionCtx
+from torch.distributed._functional_collectives import AsyncCollectiveTensor
 from torch.distributed.tensor import Replicate, Shard
 from torch.distributed.tensor.experimental import register_sharding
 from transformers import PretrainedConfig
@@ -210,6 +212,52 @@ def restore_pretrained_generation_config(
     )
     if generation_config is not None:
         model.generation_config = generation_config
+
+
+class _WaitCollective(torch.autograd.Function):
+    """Identity that waits for an ``AsyncCollectiveTensor`` and returns the plain tensor it wraps."""
+
+    @staticmethod
+    def forward(ctx: FunctionCtx, x: AsyncCollectiveTensor) -> torch.Tensor:
+        """Wait for ``x`` and return the plain tensor it wraps.
+
+        Args:
+            ctx: Autograd context (unused).
+            x: ``AsyncCollectiveTensor`` of any shape, e.g. the output of a tensor-parallel module.
+
+        Returns:
+            The plain tensor with the shape and dtype of ``x``; the gradient passes through unchanged.
+        """
+        return x.wait()
+
+    @staticmethod
+    def backward(ctx: FunctionCtx, grad: torch.Tensor) -> torch.Tensor:
+        """Identity backward.
+
+        Args:
+            ctx: Autograd context (unused).
+            grad: Gradient of the output, shape of ``x``.
+
+        Returns:
+            ``grad`` itself (no copy).
+        """
+        return grad
+
+
+def wait_for_collective(x: torch.Tensor) -> torch.Tensor:
+    """Wait at the first kernel that needs a tensor-parallel projection's local data.
+
+    After DTensor.to_local(), the autograd edge belongs to the async wrapper.
+    Calling x.wait() directly or letting AOTAutograd flatten the wrapper can lose
+    that edge. The identity backward sends the gradient through to_local().
+
+    Args:
+        x: Local activation of any shape, possibly an in-flight collective.
+
+    Returns:
+        The ready tensor without a copy, or the original input for other tensors.
+    """
+    return _WaitCollective.apply(x) if isinstance(x, AsyncCollectiveTensor) else x
 
 
 def is_tensor_unallocated(tensor: torch.Tensor) -> bool:
