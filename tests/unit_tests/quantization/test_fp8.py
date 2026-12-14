@@ -170,6 +170,11 @@ class TestModuleFilter:
         assert _module_filter_fn(_GroupedLinear(32, 64, n_groups=2), "test.grouped", []) is False
         assert _module_filter_fn(_PlainLinearSubclass(32, 64), "test.plain_subclass", []) is True
 
+    def test_filter_quack_linear(self):
+        """quack's Linear (``backend.linear: quack``) overrides forward with the same projection, so it converts."""
+        quack_linear = pytest.importorskip("quack.linear", reason="quack-kernels is only installed on Linux")
+        assert _module_filter_fn(quack_linear.Linear(32, 64), "test.quack", []) is True
+
 
 class TestFP8Conversion:
     """Test FP8 model conversion."""
