@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
+from torch.distributed.fsdp import FSDPModule
 
 from nemo_automodel.components.distributed.config import (
     DDPConfig,
@@ -119,6 +120,13 @@ def _parallelize_fsdp2(
         assert config.offload_policy is not None
         # The model as on one GPU without an offload, and the packed experts alone brought from host memory.
         model = parallelizer._apply_unsharded(model, mesh_context)
+        if any(isinstance(module, FSDPModule) for module in model.modules()):
+            # A model that prepares one rank with FSDP units of its own gives them the offload policy, and
+            # they expect their parameters in host memory.
+            raise NotImplementedError(
+                "FSDP2Config.offload_packed_experts is not implemented for a model that "
+                f"{type(parallelizer).__name__} wraps in FSDP units on one rank."
+            )
         offload_packed_experts(
             model, config.offload_policy, keep_on_device=config.offload_packed_experts_keep_on_device
         )

@@ -20,6 +20,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
 from torch.distributed.fsdp import CPUOffloadPolicy, FSDPModule
 from torch.distributed.tensor import DTensor
 
@@ -38,6 +39,7 @@ from nemo_automodel.components.moe.quantized_experts import (
     offload_packed_experts,
 )
 from nemo_automodel.components.moe.state_dict_utils import split_experts_weights_dtensor_aware
+from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
 
 NUM_TOKENS = 32
 
@@ -242,6 +244,38 @@ def test_base_load_names_a_tensor_of_another_shape_than_its_offloaded_parameter(
 
     with pytest.raises(RuntimeError, match=f"Cannot load {name}"):
         _load_full_state_dict_into_model([model], checkpoint)
+
+
+def test_base_load_fills_offloaded_experts_under_activation_checkpoint_wrappers(one_rank, moe_config, device):
+    reference = _materialized_model(moe_config, device)
+    with torch.device("meta"):
+        model = _Model(moe_config)
+    # Activation checkpointing wraps the layers before the experts are offloaded. The wrapper is part of the
+    # names that named_parameters() gives and is absent from the names of a state dict.
+    for index, experts in enumerate(model.experts):
+        model.experts[index] = checkpoint_wrapper(experts)
+    offload_packed_experts(model, _policy(), keep_on_device=1)
+    in_host = host_resident_packed_parameters(model)
+    assert len(in_host) == 12
+    to_empty_parameters_only(model, device=device, host_parameters=in_host)
+
+    _load_full_state_dict_into_model([model], _checkpoint_of(reference))
+
+    loaded = {canonical_parameter_fqn(name): parameter for name, parameter in model.named_parameters()}
+    expected = dict(reference.named_parameters())
+    assert loaded.keys() == expected.keys()
+    for name, parameter in loaded.items():
+        assert _local(parameter).device == (torch.device("cpu") if parameter in in_host else device), name
+        torch.testing.assert_close(_local(parameter).to(device), expected[name], atol=0, rtol=0)
+    # The pass with its recomputation gives what the model on the device gives.
+    y, x_grad, gradients = _pass(model, moe_config, device)
+    y_ref, x_grad_ref, gradients_ref = _pass(reference, moe_config, device)
+    torch.testing.assert_close(y, y_ref, atol=0, rtol=0)
+    torch.testing.assert_close(x_grad, x_grad_ref, atol=0, rtol=0)
+    gradients = {canonical_parameter_fqn(name): gradient for name, gradient in gradients.items()}
+    assert gradients.keys() == gradients_ref.keys() and gradients
+    for name, gradient in gradients.items():
+        torch.testing.assert_close(gradient, gradients_ref[name], atol=0, rtol=0)
 
 
 def test_parts_without_one_rank_units_beside_unsharded_parameters_keep_the_usual_load(one_rank, moe_config):

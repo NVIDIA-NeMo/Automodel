@@ -287,7 +287,8 @@ class FSDP2Config:
             module of packed experts (``peft.expert_weight_format: nvfp4`` or ``mxfp4``) is kept in host
             memory and brought to the device for its own forward and backward pass. For a checkpoint
             whose packed experts do not fit one GPU beside the rest of the model. Requires
-            ``offload_policy``.
+            ``offload_policy``. Not implemented for a model that prepares one rank with FSDP units of
+            its own.
         offload_packed_experts_keep_on_device (int): With ``offload_packed_experts``, the number of expert
             modules, counted from the first layer, left on the device. They take no part in the
             offload, so the GPU memory left after the rest of the model can hold the experts of that

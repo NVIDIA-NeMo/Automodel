@@ -3065,8 +3065,8 @@ def _one_rank_units_beside_unsharded(part: nn.Module) -> dict[str, nn.Parameter]
         part: Model part.
 
     Returns:
-        The DTensor parameters by name; empty for a part with no DTensor, with DTensors alone, or with a
-        DTensor on a mesh of several ranks.
+        The DTensor parameters by the name a state dict gives them; empty for a part with no DTensor, with
+        DTensors alone, or with a DTensor on a mesh of several ranks.
     """
     try:
         from torch.distributed.tensor import DTensor
@@ -3079,7 +3079,8 @@ def _one_rank_units_beside_unsharded(part: nn.Module) -> dict[str, nn.Parameter]
         if not isinstance(parameter, DTensor):
             unsharded = True
         elif parameter.device_mesh.size() == 1:
-            units[name] = parameter
+            # A state dict names its tensors without the activation-checkpoint wrappers.
+            units[canonical_parameter_fqn(name)] = parameter
         else:
             return {}
     return units if unsharded else {}

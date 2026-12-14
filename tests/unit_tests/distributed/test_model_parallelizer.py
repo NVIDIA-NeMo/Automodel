@@ -25,7 +25,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.device_mesh import DeviceMesh
-from torch.distributed.fsdp import CPUOffloadPolicy
+from torch.distributed.fsdp import CPUOffloadPolicy, FSDPModule
 
 from nemo_automodel.components.distributed import (
     DDPConfig,
@@ -231,6 +231,25 @@ def test_offload_of_the_experts_alone_prepares_the_model_as_on_one_rank_and_offl
     assert parallelize_model(model, context) is prepared
     unsharded.assert_called_once_with(model, context, parallelizer=get_model_parallelizer(model))
     offload.assert_called_once_with(prepared, policy, keep_on_device=3)
+
+
+def test_offload_of_the_experts_alone_is_refused_for_a_model_prepared_with_fsdp_units_of_its_own(monkeypatch):
+    config = FSDP2Config(offload_policy=CPUOffloadPolicy(), offload_packed_experts=True)
+    model, prepared = nn.Linear(2, 2), nn.Sequential(nn.Linear(2, 2))
+    # What fully_shard does to the class of a module it makes a unit of.
+    prepared[0].__class__ = type("FSDPLinear", (FSDPModule, nn.Linear), {})
+    context = SimpleNamespace(cp_size=1, ep_size=1, device_mesh=object(), strategy_config=config)
+    offload = Mock()
+    monkeypatch.setattr(
+        "nemo_automodel.components.distributed.model_parallelizer._parallelize_unsharded_fsdp2",
+        Mock(return_value=prepared),
+    )
+    monkeypatch.setattr("nemo_automodel.components.distributed.fsdp2.fsdp2_sharding_enabled", lambda mesh: False)
+    monkeypatch.setattr("nemo_automodel.components.moe.quantized_experts.offload_packed_experts", offload)
+
+    with pytest.raises(NotImplementedError, match="ModelParallelizer wraps in FSDP units on one rank"):
+        parallelize_model(model, context)
+    offload.assert_not_called()
 
 
 def test_offload_of_the_experts_alone_is_refused_on_a_mesh_of_several_ranks(monkeypatch):
