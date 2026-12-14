@@ -95,6 +95,32 @@ _RESUME_LOSS_TOLERANCE_PROFILES = {
 }
 
 
+# Random +-1 projections kept per gradient tensor, and the elements projected per pass.
+_GRADIENT_SKETCH_PROJECTIONS = 8
+_GRADIENT_SKETCH_CHUNK = 1 << 20
+# Largest relative gradient difference attributed to kernel accumulation order rather than to resume.
+_GRADIENT_NOISE_RTOL = 5e-2
+
+
+@dataclass(frozen=True)
+class _FirstUpdateComparison:
+    """How the first resumed backward compares with the uninterrupted one on identical weights and batches."""
+
+    gradients_match: bool
+    gradient_relative_difference: float
+
+    @property
+    def later_losses_are_gated(self) -> bool:
+        """Return whether losses after the first update still compare runs on the same trajectory.
+
+        A backward kernel that accumulates in a run-dependent order gives two runs slightly different
+        gradients from identical inputs. Their weights then differ from the first update on, so later
+        losses measure that kernel and the optimizer's amplification of it, not the checkpoint. A larger
+        gradient difference is not that noise, and the loss envelope keeps applying.
+        """
+        return self.gradients_match or self.gradient_relative_difference > _GRADIENT_NOISE_RTOL
+
+
 def _resolve_resume_loss_tolerance(
     profile: str = "standard",
     *,
@@ -165,6 +191,7 @@ class _TrajectoryRecorder:
         first_step_pre_update_model_digests: dict[str, str] | None = None
         first_step_pre_update_optimizer_digests: dict[str, str] | None = None
         first_step_gradient_digests: dict[str, str] | None = None
+        first_step_gradient_sketches: dict[str, list[float]] | None = None
 
         if optimizers:
             original_optimizer_step = optimizers[0].step
@@ -172,6 +199,7 @@ class _TrajectoryRecorder:
             @wraps(original_optimizer_step)
             def recorded_optimizer_step(*args, **kwargs):
                 nonlocal first_step_gradient_digests
+                nonlocal first_step_gradient_sketches
                 nonlocal first_step_pre_update_model_digests
                 nonlocal first_step_pre_update_optimizer_digests
                 if int(trainer.step_scheduler.step) == first_comparison_step:
@@ -181,6 +209,7 @@ class _TrajectoryRecorder:
                         trainer.model_parts,
                     )
                     first_step_gradient_digests = _gradient_state_digests(trainer.model_parts)
+                    first_step_gradient_sketches = _gradient_sketches(trainer.model_parts)
                 return original_optimizer_step(*args, **kwargs)
 
             optimizers[0].step = recorded_optimizer_step
@@ -208,12 +237,14 @@ class _TrajectoryRecorder:
                         first_step_pre_update_model_digests is None
                         or first_step_pre_update_optimizer_digests is None
                         or first_step_gradient_digests is None
+                        or first_step_gradient_sketches is None
                     ):
                         raise AssertionError("first resume comparison step did not execute an optimizer update")
                     step_record["diagnostics"] = {
                         "pre_update_model_digests": first_step_pre_update_model_digests,
                         "pre_update_optimizer_digests": first_step_pre_update_optimizer_digests,
                         "gradient_digests": first_step_gradient_digests,
+                        "gradient_sketches": first_step_gradient_sketches,
                         "post_step_model_digests": _model_state_digests(trainer.model_parts),
                         "post_step_optimizer_digests": _optimizer_state_digests(
                             trainer.optimizer,
@@ -716,6 +747,85 @@ def _gradient_state_digests(model_parts: object) -> dict[str, str]:
     return dict(sorted(digests.items()))
 
 
+def _gradient_sketches(model_parts: object) -> dict[str, list[float]]:
+    """Summarize every rank-local parameter gradient so two processes can measure how far apart they are.
+
+    A digest only says whether two gradients are bitwise equal. Each sketch holds the squared norm followed
+    by ``_GRADIENT_SKETCH_PROJECTIONS`` inner products with fixed random +-1 vectors, all in float64. The
+    projections are linear, so the mean squared difference of two runs' projections estimates the squared
+    norm of their gradient difference without either run storing the gradient. A parameter without a
+    gradient gets no sketch: an optimizer skips it but still updates a parameter whose gradient is zero,
+    so two runs that disagree on which parameters received a gradient must not compare as equal.
+
+    Returns:
+        Mapping from the gradient's digest key to ``[squared_norm, projection_1, ..., projection_k]``.
+    """
+    if not isinstance(model_parts, (list, tuple)):
+        model_parts = [model_parts]
+    sketches: dict[str, list[float]] = {}
+    for part_index, model in enumerate(model_parts):
+        for name, parameter in model.named_parameters():
+            key = f"model_part_{part_index}.gradient.{name}"
+            gradient = parameter.grad
+            if gradient is None:
+                continue
+            if isinstance(gradient, DTensor):
+                gradient = gradient.to_local()
+            sketch = torch.zeros(1 + _GRADIENT_SKETCH_PROJECTIONS, dtype=torch.float64, device=gradient.device)
+            # The same seed in both processes draws the same signs for the same element positions.
+            generator = torch.Generator(device=gradient.device).manual_seed(0)
+            for chunk in gradient.detach().reshape(-1).split(_GRADIENT_SKETCH_CHUNK):
+                values = chunk.double()
+                signs = torch.randint(
+                    0,
+                    2,
+                    (_GRADIENT_SKETCH_PROJECTIONS, values.numel()),
+                    generator=generator,
+                    device=values.device,
+                    dtype=torch.int8,
+                )
+                sketch[0] += values.square().sum()
+                sketch[1:] += torch.where(signs.bool(), values, -values).sum(dim=1)
+            sketches[key] = sketch.tolist()
+    return dict(sorted(sketches.items()))
+
+
+def _gradient_relative_difference(reference: dict[str, list[float]], resumed: dict[str, list[float]]) -> float:
+    """Estimate ``||resumed - reference|| / max(||reference||, ||resumed||)`` over all rank-local gradients.
+
+    The estimate is infinite when the two runs did not sketch the same parameters.
+    """
+    if set(reference) != set(resumed):
+        return math.inf
+    difference_sq = 0.0
+    reference_sq = 0.0
+    resumed_sq = 0.0
+    for name, (reference_norm_sq, *reference_projections) in reference.items():
+        resumed_norm_sq, *resumed_projections = resumed[name]
+        reference_sq += reference_norm_sq
+        resumed_sq += resumed_norm_sq
+        difference_sq += sum(
+            (expected - actual) ** 2 for expected, actual in zip(reference_projections, resumed_projections)
+        ) / len(reference_projections)
+    scale_sq = max(reference_sq, resumed_sq)
+    if not math.isfinite(difference_sq) or not math.isfinite(scale_sq):
+        return math.inf
+    if scale_sq == 0:
+        return 0.0
+    return math.sqrt(difference_sq / scale_sq)
+
+
+def _compare_first_update(reference: dict[str, object], resumed: dict[str, object]) -> _FirstUpdateComparison:
+    """Compare the gradients both runs produced at the first resumed step from their step diagnostics."""
+    return _FirstUpdateComparison(
+        gradients_match=reference["gradient_digests"] == resumed["gradient_digests"],
+        gradient_relative_difference=_gradient_relative_difference(
+            reference["gradient_sketches"],
+            resumed["gradient_sketches"],
+        ),
+    )
+
+
 def _optimizer_state_digests(optimizers: object, model_parts: object) -> dict[str, str]:
     """Fingerprint every rank-local optimizer state value using stable parameter names."""
     if not isinstance(optimizers, (list, tuple)):
@@ -845,14 +955,27 @@ def _trajectory_mismatch(
     resumed: dict[str, object],
     *,
     tolerance: _ResumeLossTolerance,
+    require_bitwise_gradients: bool = False,
 ) -> str | None:
-    """Compare exact batches/LRs and bounded losses for the resumed continuation."""
+    """Compare exact batches/LRs, the first update, and bounded losses for the resumed continuation.
+
+    Args:
+        reference: Uninterrupted trajectory recorded by ``_TrajectoryRecorder``.
+        resumed: Trajectory of the run restored from the boundary checkpoint.
+        tolerance: Loss envelope for the first and the later steps.
+        require_bitwise_gradients: Fail when the first resumed gradients are not bitwise equal to the
+            uninterrupted ones. Set it for runs that select deterministic kernels.
+
+    Returns:
+        The first blocking mismatch, or ``None`` when the continuation matches.
+    """
     reference_steps = {int(step): values for step, values in reference["steps"].items()}
     resumed_steps = {int(step): values for step, values in resumed["steps"].items()}
     if set(reference_steps) != set(resumed_steps):
         return f"resumed step set {sorted(resumed_steps)} does not match uninterrupted steps {sorted(reference_steps)}"
 
     first_step = min(reference_steps)
+    later_losses_are_gated = True
     for step in sorted(reference_steps):
         expected = reference_steps[step]
         actual = resumed_steps[step]
@@ -879,6 +1002,26 @@ def _trajectory_mismatch(
                 mismatch = _digest_manifest_mismatch(reference_manifest, resumed_manifest, label=label)
                 if mismatch is not None:
                     return f"shared-trajectory state mismatch at step {step}: {mismatch}"
+            first_update = _compare_first_update(expected_diagnostics, actual_diagnostics)
+            later_losses_are_gated = first_update.later_losses_are_gated
+            if first_update.gradients_match:
+                # Identical weights, optimizer state and gradients leave the update nothing to differ on.
+                mismatch = _digest_manifest_mismatch(
+                    _parameter_digest_subset(expected_diagnostics["post_step_model_digests"]),
+                    _parameter_digest_subset(actual_diagnostics["post_step_model_digests"]),
+                    label="post-update model parameters",
+                ) or _digest_manifest_mismatch(
+                    expected_diagnostics["post_step_optimizer_digests"],
+                    actual_diagnostics["post_step_optimizer_digests"],
+                    label="post-update optimizer tensor state",
+                )
+                if mismatch is not None:
+                    return f"step {step} update differs although its gradients matched bitwise: {mismatch}"
+            elif require_bitwise_gradients:
+                return (
+                    f"gradients differ at step {step} on identical weights and batches although deterministic "
+                    f"kernels were requested: relative_diff={first_update.gradient_relative_difference:.6e}"
+                )
         reference_loss = float(expected["loss"])
         resumed_loss = float(actual["loss"])
         difference = abs(reference_loss - resumed_loss)
@@ -888,7 +1031,9 @@ def _trajectory_mismatch(
             reference_loss=reference_loss,
             resumed_loss=resumed_loss,
         )
-        if not math.isfinite(difference) or difference > allowed_difference:
+        loss_is_gated = step == first_step or later_losses_are_gated
+        # A loss that is no longer finite fails with or without its envelope.
+        if not math.isfinite(difference) or (loss_is_gated and difference > allowed_difference):
             scale = max(abs(reference_loss), abs(resumed_loss))
             relative_difference = 0.0 if scale == 0 and difference == 0 else difference / scale
             return (
@@ -927,6 +1072,8 @@ def _resume_comparison_report(
     reference: dict[str, object],
     resumed: dict[str, object],
     tolerance: _ResumeLossTolerance,
+    *,
+    require_bitwise_gradients: bool = False,
 ) -> dict[str, object]:
     """Build a structured loss and first-update diagnostic report for one rank."""
     reference_steps = {int(step): values for step, values in reference["steps"].items()}
@@ -975,6 +1122,7 @@ def _resume_comparison_report(
         )
 
     diagnostic_report: dict[str, object] = {}
+    first_update_report: dict[str, object] = {}
     if first_step in reference_steps and first_step in resumed_steps:
         reference_diagnostics = reference_steps[first_step].get("diagnostics", {})
         resumed_diagnostics = resumed_steps[first_step].get("diagnostics", {})
@@ -998,11 +1146,19 @@ def _resume_comparison_report(
                 reference_diagnostics.get(key),
                 resumed_diagnostics.get(key),
             )
+        first_update = _compare_first_update(reference_diagnostics, resumed_diagnostics)
+        first_update_report = {
+            "gradients_match": first_update.gradients_match,
+            "gradient_relative_difference": first_update.gradient_relative_difference,
+            "gradient_noise_rtol": _GRADIENT_NOISE_RTOL,
+            "later_losses_are_gated": first_update.later_losses_are_gated,
+        }
 
     failure = _trajectory_mismatch(
         reference,
         resumed,
         tolerance=tolerance,
+        require_bitwise_gradients=require_bitwise_gradients,
     )
     return {
         "status": "passed" if failure is None else "failed",
@@ -1015,6 +1171,7 @@ def _resume_comparison_report(
         },
         "steps": step_reports,
         "first_step_diagnostics": diagnostic_report,
+        "first_update": first_update_report,
         "blocking_failure": failure,
     }
 
@@ -1024,6 +1181,8 @@ def _report_resume_comparison(
     reference: dict[str, object],
     resumed: dict[str, object],
     tolerance: _ResumeLossTolerance,
+    *,
+    require_bitwise_gradients: bool = False,
 ) -> dict[str, object]:
     """Persist exact per-rank resume metrics and print a combined rank-0 summary."""
     resumed_path = plan.artifact_dir / f"resumed_trajectory_rank_{_rank()}.json"
@@ -1032,7 +1191,12 @@ def _report_resume_comparison(
     temporary_path.write_text(json.dumps(resumed, sort_keys=True))
     temporary_path.replace(resumed_path)
 
-    local_report = _resume_comparison_report(reference, resumed, tolerance)
+    local_report = _resume_comparison_report(
+        reference,
+        resumed,
+        tolerance,
+        require_bitwise_gradients=require_bitwise_gradients,
+    )
     report_path = plan.artifact_dir / f"resume_comparison_rank_{_rank()}.json"
     temporary_path = report_path.with_suffix(".tmp")
     temporary_path.write_text(json.dumps(local_report, indent=2, sort_keys=True))
@@ -1076,6 +1240,15 @@ def _report_resume_comparison(
                 f"mismatched_names={json.dumps(diagnostic.get('mismatched', [])[:5])} "
                 f"missing_names={json.dumps(diagnostic.get('missing', [])[:5])} "
                 f"unexpected_names={json.dumps(diagnostic.get('unexpected', [])[:5])}"
+            )
+        first_update = report["first_update"]
+        if first_update:
+            print(
+                f"[Resume correctness] rank={rank} first_update "
+                f"gradients_match={first_update['gradients_match']} "
+                f"gradient_relative_diff={first_update['gradient_relative_difference']:.9e} "
+                f"gradient_noise_rtol={first_update['gradient_noise_rtol']:.6e} "
+                f"later_losses_gated={first_update['later_losses_are_gated']}"
             )
     print(f"[Resume correctness] detailed comparison report={combined_path}")
     return local_report
