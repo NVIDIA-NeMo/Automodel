@@ -295,8 +295,8 @@ class PackingConfig:
     ) -> HFDataset:
         """Return ``pack()``, reusing the packed dataset saved under ``cache_dir`` for the same inputs when set.
 
-        The key covers this config and ``build_args``. It leaves out ``num_proc`` and ``cache_dir``, which do not
-        change the packs.
+        The key covers this config and ``build_args``. It leaves out ``num_proc``, ``cache_dir`` and
+        ``output_format``, which do not change the packs.
 
         Args:
             dataset: The map-style dataset that ``pack`` packs, after any shuffle; its sampled rows key the entry.
@@ -312,7 +312,8 @@ class PackingConfig:
             return pack()
         from nemo_automodel.components.datasets.llm.packed_cache import load_or_pack, packed_dataset_key
 
-        settings = {"packing": repr(replace(self, num_proc=None, cache_dir=None)), "split": split, **build_args}
+        keyed = replace(self, num_proc=None, cache_dir=None, output_format="batched")
+        settings = {"packing": repr(keyed), "split": split, **build_args}
         samples = cast("TokenizedSamples | DatasetDict", dataset)
         return load_or_pack(cache_dir, packed_dataset_key(samples, settings, split=split), pack)
 
@@ -856,9 +857,11 @@ class DataloaderConfig:
         """Selected native packing/collator format; stream subclasses supply their own."""
         from nemo_automodel.components.datasets.utils import packed_sequence_thd_collater
 
-        if self.packing is not None:
-            return self.packing.output_format
-        return "thd" if self.collate_fn is packed_sequence_thd_collater else "batched"
+        thd_collater = self.collate_fn is packed_sequence_thd_collater
+        # Next to the THD collater, a packing config other than THD has always been set up as THD.
+        if self.packing is None or (thd_collater and not isinstance(self.packing, ThdPackingConfig)):
+            return "thd" if thd_collater else "batched"
+        return self.packing.output_format
 
     @property
     def emits_thd(self) -> bool:
