@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import os
-import socket
 
 import pytest
 import torch
@@ -34,12 +33,6 @@ from nemo_automodel.components.models.ernie4_5.model import Ernie4_5_MoeForCausa
 from nemo_automodel.components.moe.parallelizer import parallelize_model
 
 _WORLD_SIZE = 2
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
 
 
 def _tiny_config() -> Ernie4_5_MoeConfig:
@@ -69,14 +62,12 @@ def _tiny_config() -> Ernie4_5_MoeConfig:
     )
 
 
-def _worker(rank: int, port: int) -> None:
+def _worker(rank: int, rendezvous: str) -> None:
     try:
-        os.environ["MASTER_ADDR"] = "127.0.0.1"
-        os.environ["MASTER_PORT"] = str(port)
         os.environ["RANK"] = str(rank)
         os.environ["WORLD_SIZE"] = str(_WORLD_SIZE)
         torch.cuda.set_device(rank)
-        dist.init_process_group("nccl", rank=rank, world_size=_WORLD_SIZE)
+        dist.init_process_group("nccl", init_method=f"file://{rendezvous}", rank=rank, world_size=_WORLD_SIZE)
 
         torch.manual_seed(1234)
         model = Ernie4_5_MoeForCausalLM(
@@ -195,5 +186,5 @@ def _worker(rank: int, port: int) -> None:
     not torch.cuda.is_available() or torch.cuda.device_count() < _WORLD_SIZE,
     reason="requires two CUDA devices",
 )
-def test_ernie_router_stays_fp32_through_ep_fsdp_forward_backward():
-    mp.spawn(_worker, args=(_free_port(),), nprocs=_WORLD_SIZE, join=True)
+def test_ernie_router_stays_fp32_through_ep_fsdp_forward_backward(tmp_path):
+    mp.spawn(_worker, args=(str(tmp_path / "rendezvous"),), nprocs=_WORLD_SIZE, join=True)

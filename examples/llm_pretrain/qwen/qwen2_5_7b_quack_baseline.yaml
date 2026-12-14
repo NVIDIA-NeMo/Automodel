@@ -75,3 +75,4 @@ ci:
   nproc_per_node: 8
   perf_testing:
     schedule: nightly
+    warmup_steps: 10

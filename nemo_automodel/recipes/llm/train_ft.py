@@ -43,16 +43,12 @@ _HAS_MLFLOW, mlflow = safe_import(
 )
 import torch
 import torch.nn as nn
-
-_HAS_WANDB, wandb = safe_import(
-    "wandb", msg="wandb is not installed. To enable W&B experiment tracking, run: uv add nemo-automodel[wandb]"
-)
 from huggingface_hub import constants as hf_constants
 from torchao.float8 import precompute_float8_dynamic_scale_for_fsdp
-from transformers import AutoConfig
 
 from nemo_automodel._transformers import (
     NeMoAutoModelForCausalLM,
+    NeMoAutoModelForImageTextToText,
     NeMoAutoModelForSeq2SeqLM,
     NeMoAutoModelForSequenceClassification,
 )
@@ -62,15 +58,24 @@ from nemo_automodel._transformers.infrastructure import (
     instantiate_infrastructure,
 )
 from nemo_automodel._transformers.utils import apply_cache_compatibility_patches
+from nemo_automodel.components._peft.osft import OSFTConfig, OSFTProjector
+from nemo_automodel.components.checkpoint.utils import unwrap_ddp_model
 from nemo_automodel.components.config._arg_parser import parse_args_and_load_config
 from nemo_automodel.components.config.loader import ConfigNode
 from nemo_automodel.components.cuda_graphs import PartialCudaGraphManager
-from nemo_automodel.components.datasets.loader import DataloaderConfig, DatasetBuildSchedule, close_dataloader
+from nemo_automodel.components.datasets.loader import (
+    DataloaderConfig,
+    DatasetBuildSchedule,
+    NeatPackingConfig,
+    close_dataloader,
+)
+from nemo_automodel.components.datasets.utils import neat_packed_collater
 from nemo_automodel.components.distributed.config import DistributedSetup, FSDP2Config, MegatronFSDPConfig
 from nemo_automodel.components.distributed.context_parallel import ContextParallelSharder
 from nemo_automodel.components.distributed.context_parallel.magi import MagiState, setup_magi
 from nemo_automodel.components.distributed.init_utils import initialize_distributed
 from nemo_automodel.components.distributed.mesh import MeshContext
+from nemo_automodel.components.distributed.mesh_utils import get_flat_mesh
 from nemo_automodel.components.distributed.pipelining import AutoPipeline
 from nemo_automodel.components.distributed.tp_replicas import synchronize_tp_replica_gradients
 from nemo_automodel.components.distributed.utils import FirstRankPerNode, dp_eval_sample_shard, get_sync_ctx
@@ -99,21 +104,22 @@ from nemo_automodel.components.models.common.packing import (
 )
 from nemo_automodel.components.quantization.fp8 import build_fp8_config
 from nemo_automodel.components.speculative.mtp import compute_mtp_prefix_hits, simulated_accept_length
+from nemo_automodel.components.training.benchmark_summary import BenchmarkSummary
 from nemo_automodel.components.training.domain_mixture import WEIGHTED_AGGREGATE_NAME
+from nemo_automodel.components.training.loop_schedule import LoopScheduled
 from nemo_automodel.components.training.model_output_utils import get_final_hidden_states
 from nemo_automodel.components.training.rng import ScopedRNG, StatefulRNG
 from nemo_automodel.components.training.utils import (
+    clip_grads_for_optimizers,
     count_tail_padding,
     get_expert_tp_replication_factor,
     prepare_after_first_microbatch,
     prepare_for_final_backward,
     prepare_for_grad_accumulation,
-    scale_grads_and_clip_grad_norm,
 )
 from nemo_automodel.components.utils.compile_utils import (
     build_compile_config,
 )
-from nemo_automodel.components.utils.flops_utils import calculate_mfu
 from nemo_automodel.components.utils.model_utils import (
     FreezeConfig,
     _supports_logits_to_keep,
@@ -157,6 +163,12 @@ def _should_pack_validation(
         return False
     if replace(validation_dataloader, packing=None).output_format == "thd":
         return True
+    # The NEAT collater consumes packed rows only; unpacked examples lack their position IDs.
+    if (
+        isinstance(validation_dataloader.packing, NeatPackingConfig)
+        and validation_dataloader.collate_fn is neat_packed_collater
+    ):
+        return True
     if training_dataloader is None or training_dataloader.output_format != "thd":
         return False
     model_requires_packing = bool(
@@ -172,12 +184,6 @@ def _should_pack_validation(
         or bool(getattr(model, "_te_attention_injected", False))
         or model_requires_packing
     )
-
-
-def _should_precompute_pp_causal_masks(model_config: Any) -> bool:
-    """Return whether the recipe should attach PP causal-mask precomputation."""
-    # TODO: Replace model-type exceptions with a shared mask-ownership capability.
-    return getattr(model_config, "model_type", None) not in ("deepseek_v4", "glm_moe_dsa")
 
 
 def _maybe_downgrade_loss_fn(loss_fn: nn.Module, probe_module: nn.Module, pp_enabled: bool) -> nn.Module:
@@ -269,6 +275,7 @@ def build_model(
     device_mesh=None,
     *,
     load_metadata_with_gloo: bool = False,
+    osft_config: OSFTConfig | None = None,
 ) -> tuple[nn.Module | AutoPipeline, list["Optimizer"]]:  # noqa: F821
     """Build and initialize a model.
 
@@ -289,6 +296,7 @@ def build_model(
             auto-select based on CP / activation checkpointing.
         load_metadata_with_gloo: Use Gloo for pretrained checkpoint load planning.
         device_mesh: Pre-created device mesh forwarded when ``distributed_setup`` is not provided.
+        osft_config: Optional OSFT configuration (Orthogonal Subspace Fine-Tuning).
     """
     with ScopedRNG(seed=seed, ranked=True):
         kwargs = {
@@ -299,6 +307,7 @@ def build_model(
             "freeze_config": cfg_freeze.to_dict() if isinstance(cfg_freeze, ConfigNode) else cfg_freeze,
             "sdpa_method": sdpa_method,
             "load_metadata_with_gloo": load_metadata_with_gloo,
+            "osft_config": osft_config,
         }
         if distributed_setup is not None:
             kwargs["distributed_setup"] = distributed_setup
@@ -330,6 +339,8 @@ def build_model(
         is_nemo_auto_model = cfg_model.get("_target_", None) in (
             NeMoAutoModelForCausalLM.from_config,
             NeMoAutoModelForCausalLM.from_pretrained,
+            NeMoAutoModelForImageTextToText.from_config,
+            NeMoAutoModelForImageTextToText.from_pretrained,
             NeMoAutoModelForSeq2SeqLM.from_config,
             NeMoAutoModelForSeq2SeqLM.from_pretrained,
             NeMoAutoModelForSequenceClassification.from_config,
@@ -380,6 +391,7 @@ def build_model(
                 compile_config=kwargs.get("compile_config"),
                 quantization_config=kwargs.get("quantization_config"),
                 freeze_config=kwargs.get("freeze_config"),
+                osft_config=osft_config,
                 pretrained_model_name_or_path=None,
                 load_base_model=False,
                 load_metadata_with_gloo=load_metadata_with_gloo,
@@ -434,55 +446,6 @@ def _build_tokenizer(cfg_model, cfg_ds):
     return kwargs, tokenizer
 
 
-def _build_pp_collate_wrapper(cfg_model, pp_enabled: bool):
-    """Return a collate-fn wrapper that precomputes pipeline-parallel causal masks, or ``None``.
-
-    ``None`` when PP is disabled, the model config can't be loaded, or the model
-    computes masks internally (e.g. ``deepseek_v4`` or ``glm_moe_dsa``).  Passed to
-    :meth:`DataloaderConfig.build` as ``collate_wrapper``.
-    """
-    if not pp_enabled:
-        return None
-    try:
-        hf_model_config = AutoConfig.from_pretrained(
-            _get_model_name(cfg_model), trust_remote_code=compute_trust_remote_code_from_model(cfg_model)
-        )
-    except Exception:
-        logger.warning(
-            "Failed to load model config for causal mask precomputation. "
-            "Pipeline parallel mask precomputation will be skipped."
-        )
-        return None
-    if not _should_precompute_pp_causal_masks(hf_model_config):
-        logger.info(
-            "Skipping pipeline parallel causal mask precomputation for model_type=%s.",
-            getattr(hf_model_config, "model_type", None),
-        )
-        return None
-
-    from nemo_automodel.components.datasets.utils import add_causal_masks_to_batch
-
-    def wrapper(base_collate_fn):
-        def chained_collate_fn(batch, base_fn=base_collate_fn, config=hf_model_config):
-            """Collate examples and attach pipeline-parallel causal masks.
-
-            Args:
-                batch: Raw examples accepted by ``base_fn``. Standard token-list fields have per-example shape
-                    ``[S_i]`` and pre-batched tensor fields have shape ``[B_i, ...]``, where ``S_i`` is an
-                    example sequence length and ``B_i`` is a source batch size.
-
-            Returns:
-                Collated mapping whose standard token tensors have shape ``[B, S]``, where ``B`` is local batch
-                size and ``S`` is padded sequence length, plus ``causal_mask_mapping`` entries covering the
-                same ``S`` token axis. Other tensor fields preserve the base collator's documented layout.
-            """
-            return add_causal_masks_to_batch(base_fn(batch), model_config=config)
-
-        return chained_collate_fn
-
-    return wrapper
-
-
 def _build_partial_cuda_graph_manager(
     model_parts: list[nn.Module],
     *,
@@ -528,7 +491,17 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
     # disabled default keeps _forward_backward_step working if setup() is skipped
     # (e.g. unit tests that exercise the step directly). It is read-only.
     magi = MagiState()
+    # Standard next-token training does not enter a recipe-level autocast context.
+    _forward_autocast_dtype: torch.dtype | None = None
     domain_mixture = None
+    # Set by setup() for a benchmark run (`benchmark: true` or --benchmark); None is an ordinary run.
+    _benchmark_summary: BenchmarkSummary | None = None
+    # OSFT: set in setup() when the config has an ``osft:`` section.
+    osft_config: OSFTConfig | None = None
+    osft_projector: OSFTProjector | None = None
+    # Whether this recipe's optimizer step runs the OSFT projections. Subclasses that replace
+    # ``_run_train_optim_step`` without calling them set this to False, so ``setup()`` rejects ``osft:``.
+    supports_osft: bool = True
     # Tokens per pack when sequence packing is on; setup() sets it.
     pack_size = None
 
@@ -608,10 +581,12 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         # model.attn_implementation="magi" (HF) or model.backend.attn="magi" (custom).
         self.magi = setup_magi(self.cfg, self.device_mesh)
 
+        self.wandb_run = None
         if self.dist_env.is_main and self.cfg.wandb is not None:
             suppress_wandb_log_messages()
-            run = self.cfg.wandb.build(run_config=self.cfg.to_dict(), model_name=_get_model_name(self.cfg.model))
-            logging.info("🚀 View run at {}".format(run.url))
+            self.wandb_run = self.cfg.wandb.build(
+                run_config=self.cfg.to_dict(), model_name=_get_model_name(self.cfg.model)
+            )
 
         self.trackio_logger = None
         if self.dist_env.is_main and self.cfg.trackio is not None:
@@ -734,6 +709,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         self.peft_config = None
         if self.cfg.get("peft", None) is not None:
             self.peft_config = self.cfg.peft.instantiate()
+        self.osft_config = self._build_osft_config()
 
         # Checkpoint config (model-derived fields are filled in by RecipeConfig)
         checkpoint_config = self.cfg.checkpoint
@@ -772,7 +748,11 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             cfg_freeze=self.cfg.get("freeze_config", None),
             sdpa_method=self.cfg.get("sdpa_method", None),
             load_metadata_with_gloo=checkpoint_config.load_metadata_with_gloo,
+            osft_config=self.osft_config,
         )
+        self.osft_projector = None
+        if self.osft_config is not None:
+            self.osft_projector = OSFTProjector(model.parts if isinstance(model, AutoPipeline) else model)
         self.embedding_row_repair_report = None
         embedding_row_repair = self.cfg.embedding_row_repair
         if embedding_row_repair is not None and embedding_row_repair.enabled:
@@ -804,18 +784,22 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             self.pp = None
 
         from nemo_automodel.components.moe.mok_experts import enable_mok_mxfp8_optimizer_step_cache
+        from nemo_automodel.components.optim.nvfp4_resident_adam import enable_nvfp4_fused_adam_step
 
         enable_mok_mxfp8_optimizer_step_cache(self.model_parts, self.optimizer)
+        enable_nvfp4_fused_adam_step(self.model_parts, self.optimizer)
 
         # Loss-function capability check
         self.loss_fn = _maybe_downgrade_loss_fn(self.loss_fn, self.model_parts[0], self.pp is not None)
 
-        # Extract TE FP8 config from model backend (set after model construction)
-        self.te_fp8 = self.model_parts[0].backend.te_fp8 if hasattr(self.model_parts[0], "backend") else None
-        if self.te_fp8 is not None:
-            # Modules named in te_fp8.exclude_fqns (lm_head by default) run outside the FP8 autocast.
+        # Extract the TE quantization config (te_fp8 or te_nvfp4) from model backend (set after model construction)
+        self.te_quantization = (
+            self.model_parts[0].backend.te_quantization if hasattr(self.model_parts[0], "backend") else None
+        )
+        if self.te_quantization is not None:
+            # Modules named in its exclude_fqns (lm_head by default) run outside the TE autocast.
             for part in self.model_parts:
-                self.te_fp8.exclude_modules(part)
+                self.te_quantization.exclude_modules(part)
 
         if self.pp_enabled:
             self._configure_pipeline_loss_fn()
@@ -867,7 +851,6 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             validate_thd_packing_support(self.model_parts)
         elif dataloader_config.is_packed:
             configure_packing_for_models(self.model_parts)
-        collate_wrapper = _build_pp_collate_wrapper(self.cfg.model, self.pp_enabled)
 
         def materialize_loader(config: DataloaderConfig, *, is_training: bool = True):
             process_group = getattr(self.mesh_context, "process_group", None)
@@ -893,7 +876,6 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                     else self.cfg.get("distributed.cp_size", 1)
                 ),
                 packing_contract=packing_contract,
-                collate_wrapper=collate_wrapper,
                 ignore_index=_get_loss_ignore_index(self.loss_fn),
                 training_schedule=DatasetBuildSchedule(
                     local_batch_size=self.cfg.get("step_scheduler.local_batch_size", 1),
@@ -903,6 +885,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                 ),
                 domain_mixture=self.cfg.get("domain_mixture", None),
                 is_training=is_training,
+                local_gpus=torch.cuda.device_count(),
             )
 
         self.dataloader = materialize_loader(dataloader_config)
@@ -975,7 +958,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             for mp in self.model_parts:
                 enable_load_balance_tracking(mp)
 
-        self.mfu_calculator = self.cfg.mfu.build(model=self.model_parts[0])
+        self.mfu_calculator = self._setup_mfu(self.model_parts[0], recipe_autocast_dtype=self._forward_autocast_dtype)
 
         # NEFTune: noisy embeddings for improved instruction fine-tuning
         neftune_cfg = self.cfg.get("neftune", None)
@@ -1016,6 +999,11 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         if self.partial_cuda_graph_manager is not None:
             self._partial_cuda_graph_capture_pending = True
         torch.cuda.empty_cache()
+
+        # `benchmark: true` (or --benchmark) runs this recipe as its performance benchmark, which ends with a
+        # summary of the steps after ci.perf_testing.warmup_steps.
+        if self.cfg.benchmark_summary is not None:
+            self._benchmark_summary = self.cfg.benchmark_summary.build()
 
         # Log step scheduler details
         self._log_step_scheduler_details(self.step_scheduler)
@@ -1198,6 +1186,14 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                     # If QAT delayed fake-quant is configured, enable after threshold
                     self._enable_qat_if_delayed(self.step_scheduler.step)
                     train_log_data = self._run_train_optim_step(batches, self.max_grad_norm)
+                    if self._benchmark_summary is not None:
+                        step_metrics = train_log_data.metrics
+                        self._benchmark_summary.record(
+                            train_log_data.step,
+                            step_metrics["num_tokens_per_step"],
+                            step_metrics["tps"],
+                            step_metrics["mfu"],
+                        )
                     # Capture outside the microbatch loop and only after the
                     # eager optimizer step has completed. This leaves no
                     # pending checkpoint recomputation or GA backward work.
@@ -1249,6 +1245,8 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         self.metric_logger_train.close()
         for v in self.metric_logger_valid.values():
             v.close()
+        if self._benchmark_summary is not None and self.dist_env.is_main:
+            self._benchmark_summary.report(self.dist_env.world_size)
 
         self._finalize_and_close_checkpointer()
 
@@ -1271,6 +1269,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         num_label_tokens,
         num_batches,
         is_train: bool = True,
+        num_loops: int | None = None,
     ):
         """Run one local batch and accumulate its loss and optional gradients.
 
@@ -1287,7 +1286,18 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             num_label_tokens: Global supervised-token count for loss normalization.
             num_batches: Number of microbatches in the accumulation window.
             is_train: Whether to backpropagate the combined main and MTP loss.
+            num_loops: The step's recurrent loop count for a looped LM (:meth:`_draw_num_loops`), passed to the
+                forward; ``None`` passes none.
         """
+        if self.pp_enabled and "_packed_seq_ids" in batch:
+            # Flat Flash offsets span the whole local batch and cannot be split
+            # into PP microbatches. Each model stage rebuilds them from its rows'
+            # document IDs after splitting; keep THD-only metadata unchanged.
+            batch = {
+                key: value
+                for key, value in batch.items()
+                if key not in ("cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k")
+            }
         batch = move_batch_to_device(batch, self.dist_env.device)
         model = self.model_parts[0] if hasattr(self, "model_parts") else None
         ignore_index = _get_loss_ignore_index(getattr(self, "loss_fn", None))
@@ -1303,6 +1313,10 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                 batch,
                 ignore_index=ignore_index,
             )
+        neftune = getattr(self, "neftune", None)
+        if neftune is not None:
+            # THD sharding flattens input_ids to [tokens]; NEFTune scales its noise by the row length.
+            neftune.row_length = batch["input_ids"].shape[-1]
         cp_sharder = ContextParallelSharder(
             model,
             self.device_mesh,
@@ -1347,10 +1361,10 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             # forward is enqueued and would cancel the batch's non_blocking prefetch
             # once per microbatch.
             loss_weights = self.domain_mixture.loss_weights(dataset_ids, labels, validate_range=False)
-        fp8_ctx = self.te_fp8.maybe_te_autocast() if self.te_fp8 is not None else nullcontext()
+        te_ctx = self.te_quantization.maybe_te_autocast() if self.te_quantization is not None else nullcontext()
 
         if self.pp_enabled:
-            with train_ctx(), fp8_ctx:
+            with train_ctx(), te_ctx:
                 losses = [] if self.pp.info.has_last_stage else None
                 if self.pp.info.has_last_stage:
                     masked_labels = labels.clone()
@@ -1360,8 +1374,8 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
 
                 input_ids = batch.pop("input_ids")
 
-                # Update PP stage shapes for the current batch's seq_len.
-                # This is a no-op when the length hasn't changed.
+                # Update PP stage shapes for the current batch's seq_len (skipped when the length is
+                # unchanged) and prepare model-owned runtimes such as the HybridEP buffer.
                 self.pp.update_seq_len(input_ids.shape[1])
 
                 # Filter out None values and empty dicts from batch to avoid PP chunking errors
@@ -1400,7 +1414,9 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             if self.pp.info.has_last_stage:
                 local_loss = torch.sum(torch.stack(losses))
             else:
-                local_loss = torch.tensor(0.0, device=self.dist_env.device)
+                # Filled on the device: torch.tensor(0.0, device=...) copies a host scalar and synchronizes the
+                # stream, so the host would wait here for the whole backward of the step.
+                local_loss = torch.zeros((), device=self.dist_env.device)
 
             loss_buffer.append(local_loss.clone().detach())
         else:
@@ -1414,8 +1430,10 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                 if is_train
                 else nullcontext()
             )
-            with train_ctx(), sync_ctx, fp8_ctx:
+            with train_ctx(), sync_ctx, te_ctx:
                 batch = filter_forward_kwargs(model, batch)
+                if num_loops is not None:  # only looped LMs (LoopScheduled) take num_loops
+                    batch["num_loops"] = num_loops
                 if isinstance(self.loss_fn, LinearCrossEntropy):
                     # use num_logits_to_keep to avoid full logits matrix in memory
                     out = model(**{**batch, "logits_to_keep": 1, "output_hidden_states": True})
@@ -1488,6 +1506,32 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                             logits_for_loss, head_logits, scaling_factor=soft_scaling_factor
                         )
                         del head_logits
+                if not is_train and (mtp_per_depth_h is not None or mtp_per_depth_logits is not None):
+                    # TE parallel CE can overwrite logits in forward. Score the verifier before calculate_loss.
+                    verifier_logits = getattr(out, "logits", None)
+                    if (
+                        mtp_per_depth_targets is None  # CP-sharded verifier targets not supported yet
+                        and isinstance(verifier_logits, torch.Tensor)
+                        # Full-sequence logits, not a LinearCrossEntropy logits_to_keep=1 slice.
+                        and verifier_logits.dim() >= 2
+                        and verifier_logits.shape[-2] == labels.shape[-1]
+                    ):
+                        self._mtp_accept_metrics.append(
+                            compute_mtp_prefix_hits(
+                                model,
+                                mtp_per_depth_h=mtp_per_depth_h,
+                                mtp_per_depth_logits=mtp_per_depth_logits,
+                                verifier_logits=verifier_logits,
+                                labels=labels,
+                                ignore_index=ignore_index,
+                                seq_idx=mtp_seq_idx,
+                                cu_seqlens=mtp_cu_seqlens,
+                            )
+                        )
+                    # Drop the alias explicitly: unlike `out`, it isn't in the del
+                    # list below, so it would otherwise keep full-vocab logits
+                    # alive past this point.
+                    del verifier_logits
                 local_loss = calculate_loss(
                     self.loss_fn,
                     logits=logits_for_loss,
@@ -1532,33 +1576,6 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                         lm_weight=shared_lm_weight,
                         **loss_distributed_kwargs,
                     )
-                elif not is_train and (mtp_per_depth_h is not None or mtp_per_depth_logits is not None):
-                    # Eval-only: score against the verifier, no loss term added, so val_loss
-                    # stays main-head CE only (matches pre-metric behavior).
-                    verifier_logits = getattr(out, "logits", None)
-                    if (
-                        mtp_per_depth_targets is None  # CP-sharded verifier targets not supported yet
-                        and isinstance(verifier_logits, torch.Tensor)
-                        # Full-sequence logits, not a LinearCrossEntropy logits_to_keep=1 slice.
-                        and verifier_logits.dim() >= 2
-                        and verifier_logits.shape[-2] == labels.shape[-1]
-                    ):
-                        self._mtp_accept_metrics.append(
-                            compute_mtp_prefix_hits(
-                                model,
-                                mtp_per_depth_h=mtp_per_depth_h,
-                                mtp_per_depth_logits=mtp_per_depth_logits,
-                                verifier_logits=verifier_logits,
-                                labels=labels,
-                                ignore_index=ignore_index,
-                                seq_idx=mtp_seq_idx,
-                                cu_seqlens=mtp_cu_seqlens,
-                            )
-                        )
-                    # Drop the alias explicitly: unlike `out`, it isn't in the del
-                    # list below, so it would otherwise keep full-vocab logits
-                    # alive past this point.
-                    del verifier_logits
                 # Autograd retains tensors needed by the losses. Release the
                 # output container and auxiliary aliases before backward so
                 # unused full-vocabulary logits do not overlap its allocations.
@@ -1577,6 +1594,35 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         torch.distributed.broadcast(tensor, src=pp_src_rank, group=pp_group)
         return tensor
 
+    def _get_dp_process_group(self, include_cp: bool = True):
+        """Process group over which ranks hold the same parameters (dp, plus cp when enabled).
+
+        Unlike ``_get_dp_group`` this returns the group even when its size is 1, so callers never
+        fall back to the default (world) group. Returns ``None`` only without a device mesh.
+        """
+        device_mesh = getattr(self, "device_mesh", None)
+        if not device_mesh:
+            return None
+        dp_mesh = get_flat_mesh(device_mesh, "dp")
+        if include_cp and device_mesh["cp"].size() > 1:
+            dp_mesh = get_flat_mesh(device_mesh, "dp_cp")
+        return dp_mesh.get_group()
+
+    def _build_osft_config(self) -> OSFTConfig | None:
+        """Instantiate the ``osft:`` section, or return ``None`` when the config has none.
+
+        Raises:
+            ValueError: If this recipe's optimizer step does not run the OSFT projections (``supports_osft``).
+        """
+        if self.cfg.get("osft", None) is None:
+            return None
+        if not self.supports_osft:
+            raise ValueError(
+                f"{type(self).__name__} does not run the OSFT projections in its optimizer step, so it cannot "
+                "train with an `osft:` section; remove the section or use TrainFinetuneRecipeForNextTokenPrediction"
+            )
+        return self.cfg.osft.instantiate()
+
     def _run_train_optim_step(self, batches, max_grad_norm: float | None = None):
         """Execute a single training step.
 
@@ -1587,10 +1633,19 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         """
 
         ignore_index = _get_loss_ignore_index(getattr(self, "loss_fn", None))
-        num_label_tokens = torch.tensor(
-            sum(_count_label_tokens(batch["labels"], ignore_index) for batch in batches), dtype=torch.long
+        # All three counts are needed as Python integers. Reduce and read them in one
+        # transfer so the later counts do not add more collectives and device syncs.
+        # The second count is the number of tokens in the batch, excluding any tail padding,
+        # and the third is the number of packs (one per row) when packing.
+        token_counts = torch.tensor(
+            [
+                sum(_count_label_tokens(batch["labels"], ignore_index) for batch in batches),
+                sum(batch["labels"].numel() - count_tail_padding(batch["labels"]) for batch in batches),
+                sum(batch["labels"].shape[0] for batch in batches) if self.pack_size else 0,
+            ],
+            dtype=torch.long,
         )
-        num_label_tokens = self._dp_allreduce(num_label_tokens).item()
+        num_label_tokens, num_tokens_in_batch, num_packs = self._dp_allreduce(token_counts).tolist()
 
         domain_label_counts = None
         if self.domain_mixture is not None:
@@ -1628,18 +1683,9 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
 
         num_batches = len(batches)
         self._set_moe_aux_loss_backward_scale(num_batches=num_batches, num_label_tokens=num_label_tokens)
+        num_loops = self._draw_num_loops()
 
         loss_buffer = []
-
-        # Number of tokens in the batch, excluding any tail padding, and of packs (one per row) when packing.
-        token_counts = torch.tensor(
-            [
-                sum(batch["labels"].numel() - count_tail_padding(batch["labels"]) for batch in batches),
-                sum(batch["labels"].shape[0] for batch in batches) if self.pack_size else 0,
-            ],
-            dtype=torch.long,
-        )
-        num_tokens_in_batch, num_packs = self._dp_allreduce(token_counts).tolist()
 
         prepare_for_grad_accumulation(self.model_parts, pp_enabled=self.pp_enabled)
 
@@ -1648,16 +1694,31 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                 prepare_for_final_backward(self.model_parts, pp_enabled=self.pp_enabled)
 
             self._forward_backward_step(
-                i, batch, loss_buffer=loss_buffer, num_label_tokens=num_label_tokens, num_batches=num_batches
+                i,
+                batch,
+                loss_buffer=loss_buffer,
+                num_label_tokens=num_label_tokens,
+                num_batches=num_batches,
+                num_loops=num_loops,
             )
 
             if i == 0:
                 prepare_after_first_microbatch()
 
         synchronize_tp_replica_gradients(self.model_parts, self.device_mesh)
-        grad_norm = scale_grads_and_clip_grad_norm(
+        osft_projector = self.osft_projector
+        project_before_clip = (
+            osft_projector is not None
+            and self.osft_config is not None
+            and self.osft_config.project_gradients_before_clipping
+        )
+        if osft_projector is not None and project_before_clip:
+            osft_projector.project_gradients()
+        grad_norm = clip_grads_for_optimizers(
+            self.optimizer,
             max_grad_norm,
             self.model_parts,
+            dp_group=self._get_dp_process_group(include_cp=True),
             norm_type=2.0,
             pp_enabled=self.pp_enabled,
             device_mesh=self.device_mesh,
@@ -1675,9 +1736,13 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         # self.model_parts[0].finish_grad_sync()
 
         self.checkpointer.maybe_wait_for_staging()
+        if osft_projector is not None and not project_before_clip:
+            osft_projector.project_gradients()
         for opt in self.optimizer:
             opt.step()
             opt.zero_grad()
+        if osft_projector is not None:
+            osft_projector.project_parameters()
 
         if hasattr(self.model_parts[0], "update_moe_gate_bias"):
             for mp in self.model_parts:
@@ -1703,37 +1768,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         # self.model_parts[0].install_optimized_model_weights()
         # self.model_parts[0].zero_grad_buffer()
 
-        t = time.perf_counter()
-        time_delta = t - self.timestamp
-        self.timestamp = t
-        tps = num_tokens_in_batch / time_delta
-
-        mfu = None
-        mfu_calculator = getattr(self, "mfu_calculator", None)
-        if batches and mfu_calculator is not None:
-            step_flops = 0.0
-            flops_supported = True
-            for batch in batches:
-                input_ids = batch.get("input_ids")
-                if input_ids is None:
-                    flops_supported = False
-                    break
-                batch_flops = mfu_calculator.get_flops(input_ids)
-                if batch_flops is None:
-                    flops_supported = False
-                    break
-                step_flops += float(batch_flops)
-
-            if flops_supported:
-                step_flops = self._dp_allreduce(
-                    torch.tensor(step_flops, dtype=torch.float64, device=self.dist_env.device), include_cp=True
-                ).item()
-                mfu = calculate_mfu(
-                    step_flops / 1e12,
-                    self.dist_env.world_size,
-                    time_delta,
-                    reference_mfu=mfu_calculator.reference_mfu,
-                )
+        tps, mfu = self._step_throughput(batches, num_tokens_in_batch)
 
         reporting_loss = torch.sum(torch.stack(loss_buffer))
         if self.pp_enabled:
@@ -1766,6 +1801,8 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         if self.pack_size:
             # Share of the step's pack capacity holding tokens rather than padding.
             metrics["pack_fill"] = num_tokens_in_batch / (num_packs * self.pack_size)
+        if num_loops is not None:
+            metrics["num_loops"] = float(num_loops)
         if domain_label_counts is not None:
             total_domain_labels = max(int(domain_label_counts.sum().item()), 1)
             for name, count in zip(self.domain_mixture.names, domain_label_counts.tolist()):
@@ -1777,6 +1814,21 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             epoch=self.step_scheduler.epoch,
             metrics=metrics,
         )
+
+    def _draw_num_loops(self) -> int | None:
+        """Draw this rank's recurrent loop count for the current step of a looped LM.
+
+        Returns:
+            ``None`` unless the model is a :class:`LoopScheduled` with a ``loop_schedule``. Otherwise the schedule's
+            count for the current step on this rank of the data-parallel group without context parallelism: every
+            training forward of the step runs it (``num_loops``) and the step logs it.
+        """
+        model = unwrap_ddp_model(self.model_parts[0])
+        if not isinstance(model, LoopScheduled) or model.loop_schedule is None:
+            return None
+        dp_group = self._get_dp_process_group(include_cp=False)
+        dp_rank, dp_size = (dp_group.rank(), dp_group.size()) if dp_group is not None else (0, 1)
+        return model.loop_schedule(self.step_scheduler.step, dp_rank, dp_size)
 
     @torch.no_grad()
     def _run_validation_epoch(self, val_dataloader):
@@ -1953,12 +2005,12 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         if not self.dist_env.is_main or log_data is None:
             return
 
-        if _HAS_WANDB and wandb.run is not None:
+        if self.wandb_run is not None:
             if val_name == "default":
-                wandb.log(log_data.metrics, step=log_data.step)
+                self.wandb_run.log(log_data.metrics, step=log_data.step)
             else:
                 metrics = {f"val_{val_name}/{k}": v for k, v in log_data.metrics.items()}
-                wandb.log(metrics, step=log_data.step)
+                self.wandb_run.log(metrics, step=log_data.step)
 
         trackio_logger = getattr(self, "trackio_logger", None)
         if trackio_logger is not None:
@@ -2023,8 +2075,8 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         # Log to remote services (WandB, Trackio, MLflow, Comet) according to step_scheduler frequency
         trackio_logger = getattr(self, "trackio_logger", None)
         if self.step_scheduler.is_remote_logging_step:
-            if _HAS_WANDB and wandb.run is not None:
-                wandb.log(log_data.to_dict(), step=self.step_scheduler.step)
+            if self.wandb_run is not None:
+                self.wandb_run.log(log_data.to_dict(), step=self.step_scheduler.step)
             if trackio_logger is not None:
                 trackio_logger.log_metrics(log_data.to_dict(), step=self.step_scheduler.step)
             if _HAS_MLFLOW and mlflow.active_run() is not None:
@@ -2034,8 +2086,8 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
 
         # Log MoE load balance metrics (already collected/reduced on all ranks)
         if self.step_scheduler.is_remote_logging_step:
-            if _HAS_WANDB and wandb.run is not None:
-                self._log_moe_metrics(self.step_scheduler.step, wandb.log)
+            if self.wandb_run is not None:
+                self._log_moe_metrics(self.step_scheduler.step, self.wandb_run.log)
             if trackio_logger is not None:
                 self._log_moe_metrics(self.step_scheduler.step, trackio_logger.log_metrics)
             if self.comet_logger is not None:
@@ -2050,6 +2102,9 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         # JSONL training log (always log for detailed local records)
         self.metric_logger_train.log(log_data)
         pack_fill = log_data.metrics.get("pack_fill")
+        # Other tools parse this line: Core Models reads its fields for its performance metrics (automodel-ci
+        # tables.FINETUNE_METRICS and its steady-state summary; its drift check pins the format), and teams time
+        # their own runs from it. Keep the field names, order and formats, or tell those owners before changing them.
         logging.info(
             "step {} | epoch {} | loss {:.4f}{} | grad_norm {:.4f} | lr {:.2e} | mem {:.2f} GiB | tps {:.2f}({:.2f}/gpu) | num_label_tokens {} | num_tokens_per_step {} | mfu {}".format(
                 log_data.step,

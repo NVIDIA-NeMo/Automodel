@@ -107,13 +107,17 @@ def _expert_amax_storage(template: torch.Tensor) -> torch.Tensor:
     )
 
 
+# Destination elements decoded per step: bounds the FP32 temporaries to a few hundred megabytes.
+_DECODE_ELEMENTS = 1 << 26
+
+
 @dataclass(frozen=True)
 class _QuantizedProjection:
     """Source [experts, output, input] tensors and a matching floating destination view.
 
     The destination aliases model storage, potentially a noncontiguous transpose.
     Packed FP4 has input/2 columns, scales have input/16 or input/32 columns.
-    Only one expert and at most 128 output rows are expanded at a time.
+    A bounded number of experts is expanded at a time.
     """
 
     destination: torch.Tensor
@@ -153,31 +157,35 @@ class _QuantizedProjection:
             ):
                 raise ValueError("NVFP4 outer scales must be finite, with nonnegative amax and positive denominator")
             outer = amax / denominator
+        # One packed byte holds two FP4 codes, low nibble first; bit 3 of a code is its sign.
+        codes = torch.arange(256, device=weight.device)
+        codes = torch.stack((codes & 15, codes >> 4), -1)
         magnitudes = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], device=weight.device, dtype=torch.float32)
-        for expert in range(destination.shape[0]):
-            for start in range(0, destination.shape[1], 128):
-                packed = weight[expert, start : start + 128]
-                scales = scale[expert, start : start + 128]
-                if fp4:
-                    codes = torch.stack((packed & 15, packed >> 4), -1).flatten(-2).long()
-                    decoded = magnitudes[codes & 7] * torch.where(codes < 8, 1, -1)
-                    multiplier = scales.float()
-                    if not torch.isfinite(multiplier).all() or torch.any(multiplier < 0):
-                        raise ValueError("NVFP4 block scales must be finite and nonnegative")
-                else:
-                    if torch.any(scales == 255):
-                        raise ValueError("MXFP8 scale byte 255 encodes NaN")
-                    decoded = packed.float()
-                    if not torch.isfinite(decoded).all():
-                        raise ValueError("MXFP8 weights must be finite")
-                    multiplier = torch.exp2(scales.float() - 127)
-                decoded = (decoded.reshape(*decoded.shape[:-1], -1, block) * multiplier.unsqueeze(-1)).flatten(-2)
-                if outer is not None:
-                    decoded = decoded * outer[expert]
-                converted = decoded.to(destination.dtype)
-                if not torch.isfinite(converted).all():
-                    raise ValueError("Decoded expert weights overflow the destination dtype")
-                destination[expert, start : start + 128].copy_(converted)
+        byte_values = magnitudes[codes & 7] * torch.where(codes < 8, 1, -1)
+        # Whole experts are decoded together, about _DECODE_ELEMENTS destination elements at a time.
+        step = max(1, _DECODE_ELEMENTS // (destination.shape[1] * destination.shape[2]))
+        for start in range(0, destination.shape[0], step):
+            packed = weight[start : start + step]
+            scales = scale[start : start + step]
+            if fp4:
+                decoded = byte_values[packed.int()].flatten(-2)
+                multiplier = scales.float()
+                if not torch.isfinite(multiplier).all() or torch.any(multiplier < 0):
+                    raise ValueError("NVFP4 block scales must be finite and nonnegative")
+            else:
+                if torch.any(scales == 255):
+                    raise ValueError("MXFP8 scale byte 255 encodes NaN")
+                decoded = packed.float()
+                if not torch.isfinite(decoded).all():
+                    raise ValueError("MXFP8 weights must be finite")
+                multiplier = torch.exp2(scales.float() - 127)
+            decoded = (decoded.reshape(*decoded.shape[:-1], -1, block) * multiplier.unsqueeze(-1)).flatten(-2)
+            if outer is not None:
+                decoded = decoded * outer[start : start + step, None, None]
+            converted = decoded.to(destination.dtype)
+            if not torch.isfinite(converted).all():
+                raise ValueError("Decoded expert weights overflow the destination dtype")
+            destination[start : start + step].copy_(converted)
 
 
 def _needs_layout_buffer(name: str, tensor: torch.Tensor) -> bool:
@@ -211,12 +219,37 @@ class _FloatingLayout:
         self.destination.copy_(self.buffer.redistribute(placements=self.destination.placements))
 
 
+_PEFT_PREFIX = "base_model.model."
 _PEFT_KEY = re.compile(
     r"base_model\.model\.layers\.(\d+)\.(?:"
     r"attn\.(?:qkvr|wo_ud)\.lora_[AB]\.weight|"
     r"mlp\.experts\.lora_(?:gate_and_up|down)_[AB])"
 )
+# Released projections fused in the native ``attn.qkvr``, in its row order.
+_QKVR_PROJECTIONS = ("wq_du", "wk_dv", "wv_dv", "wr_du", "gate_attn", "attn_sink_proj")
+# Attention adapters as saved: one LoRA pair per released projection.
+_RELEASED_PEFT_KEY = re.compile(
+    r"base_model\.model\.model\.llm\.layers\.(\d+)\.attn\."
+    r"(wq_du|wk_dv|wv_dv|wr_du|gate_attn|attn_sink_proj|wo_ud)\.(lora_[AB]\.weight)"
+)
 _EXPERT_KEY = re.compile(r"layers\.(\d+)\.mlp\.experts\.(?:gate_and_up_projs|down_projs)")
+
+
+def _fuse_qkvr_rows(parts: dict[int, torch.Tensor]) -> torch.Tensor:
+    """Concatenate the released projections of one layer into the native fused ``attn.qkvr`` rows.
+
+    Args:
+        parts: Index into ``_QKVR_PROJECTIONS`` -> that projection's Tensor of shape [projection_rows, ...]:
+            a weight [projection_rows, hidden], a bias [projection_rows] or a ``lora_B`` [projection_rows, rank].
+            All six are present and agree on the trailing axes.
+
+    Returns:
+        Tensor of shape [fused_rows, ...], the six projections in fused order followed by zero rows that pad
+        the row count to a multiple of 8. It shares no storage with ``parts``.
+    """
+    value = torch.cat([parts[i] for i in range(len(_QKVR_PROJECTIONS))], dim=0)
+    pad = -value.shape[0] % 8
+    return torch.cat((value, value.new_zeros((pad, *value.shape[1:]))), dim=0) if pad else value
 
 
 class Inkling2StateDictAdapter(StateDictAdapter):
@@ -244,7 +277,16 @@ class Inkling2StateDictAdapter(StateDictAdapter):
         self._pending: list[tuple[frozenset[str], _QuantizedProjection | _FloatingLayout]] = []
         self._view_loaded_native_keys: set[str] = set()
 
-    def _split_sizes(self, layer: int) -> tuple[int, ...]:
+    def qkvr_split_sizes(self, layer: int) -> tuple[int, ...]:
+        """Row counts of the released projections fused in ``layers.<layer>.attn.qkvr``.
+
+        Args:
+            layer: Decoder layer index; local and full-attention layers have their own head counts.
+
+        Returns:
+            Rows of ``wq_du``, ``wk_dv``, ``wv_dv``, ``wr_du``, ``gate_attn`` and ``attn_sink_proj``, in the fused
+            row order. The fused weight pads their sum to a multiple of 8 with rows no released tensor holds.
+        """
         cfg = self.config
         local = layer in cfg.local_layer_ids
         q = cfg.swa_num_attention_heads if local else cfg.num_attention_heads
@@ -260,8 +302,8 @@ class Inkling2StateDictAdapter(StateDictAdapter):
                 matrices [rank, input]/[output, rank] or grouped [experts, ..., rank].
 
         Returns:
-            Released base tensor names only. Adapter saves use the shared PEFT
-            prefix and retain their native layout through to_hf instead.
+            Released base tensor names only. Adapter saves carry the shared PEFT
+            prefix and go through to_hf on their own.
         """
         base = {
             key: value for key, value in state_dict.items() if _PEFT_KEY.fullmatch("base_model.model." + key) is None
@@ -293,8 +335,11 @@ class Inkling2StateDictAdapter(StateDictAdapter):
         """Return source-layout tensors, gathering row shards only when the layout requires it.
 
         Args:
-            fqn: Native text parameter or persistent-buffer name.
-            tensor: Native parameter layout; grouped experts are [experts, input, output].
+            fqn: Native text parameter or persistent-buffer name, or an adapter tensor of a PEFT save under
+                the ``base_model.model.`` prefix.
+            tensor: Native parameter layout; grouped experts are [experts, input, output]. Attention adapters
+                are ``lora_A`` [rank, input] and ``lora_B`` [output, rank]; for the fused ``attn.qkvr`` the
+                output axis is its [Q, K, V, R, gate, sink, padding] rows.
             for_checkpoint_load: Zero omitted fused-projection padding in destination storage before loading.
                 Floating export otherwise leaves the input unchanged.
 
@@ -302,17 +347,24 @@ class Inkling2StateDictAdapter(StateDictAdapter):
             Source names and tensors retaining dtype/device. Fused row splits and
             singleton query squeezes replicate Shard(0) axes for export; those
             outputs do not alias the original shards. Direct load views must alias.
+            An attention adapter goes under the released projection names: each ``attn.qkvr`` projection
+            gets its rows of ``lora_B`` [projection_rows, rank], without the padding rows, and its own copy
+            of ``lora_A`` [rank, hidden]; ``attn.wo_ud`` keeps both tensors. Grouped expert adapters keep
+            their native names and tensors.
         """
         # StateDictAdapter imposes an open keyword boundary; unknown modes are rejected.
         if kwargs:
             raise TypeError(f"Unsupported Inkling2 adapter options: {sorted(kwargs)}")
-        # Adapter checkpoints retain the native fused-projection/grouped-expert
-        # layout. Automodel's shared PEFT loader restores these names and owns
-        # EP slicing; no serving-format split or weight transpose applies.
         if match := _PEFT_KEY.fullmatch(fqn):
             if int(match[1]) >= self.config.num_hidden_layers:
                 raise ValueError(f"Inkling2 adapter layer is out of range: {fqn}")
-            return [(fqn, tensor)]
+            if ".mlp.experts." in fqn:
+                # Grouped expert adapters keep the native layout; the shared PEFT loader owns EP slicing.
+                return [(fqn, tensor)]
+            # Attention adapters take the released names of the base projections they adapt, so runtimes that
+            # load adapters by those names, such as vLLM, read the save as written.
+            released = self.convert_single_tensor_to_hf(fqn.removeprefix(_PEFT_PREFIX), tensor)
+            return [(_PEFT_PREFIX + name, value) for name, value in released]
         if _needs_layout_buffer(fqn, tensor):
             if for_checkpoint_load:
                 raise ValueError("Row-sharded Inkling2 layout destinations are allocated by to_hf, not per tensor")
@@ -327,6 +379,8 @@ class Inkling2StateDictAdapter(StateDictAdapter):
             "embed_norm.weight": "embed_norm.weight",
             "norm.weight": "norm.weight",
             "lm_head.weight": "unembed.weight",
+            "message_queries.weight": "middle_cycle_cross_pass_queries",
+            "message_kv_queries.weight": "middle_cycle_cross_pass_kv_queries",
         }
         if fqn in roots:
             return [("model.llm." + roots[fqn], tensor)]
@@ -342,15 +396,19 @@ class Inkling2StateDictAdapter(StateDictAdapter):
             index = layer - 1 if kind == "attn" else layer
             return [(f"model.llm.attn_res.{kind}_queries.{index}", tensor.squeeze(0))]
         if suffix.startswith("attn.qkvr."):
-            leaf = suffix.rsplit(".", 1)[1]
-            sizes = self._split_sizes(layer)
+            leaf = suffix.removeprefix("attn.qkvr.")
+            if leaf == "lora_A.weight":
+                # The fused adapter has one lora_A [rank, hidden]; every projection gets its own copy, since
+                # safetensors refuses one storage under several names.
+                return [(prefix + f"attn.{name}.{leaf}", tensor.clone()) for name in _QKVR_PROJECTIONS]
+            sizes = self.qkvr_split_sizes(layer)
             if for_checkpoint_load and tensor.shape[0] > sum(sizes):
                 # These native-only rows have no source tensor. Materialized meta models may contain garbage here.
                 with torch.no_grad():
                     tensor[sum(sizes) :].zero_()
+            # Weight, bias and lora_B [rows, rank] split by output rows; the padding rows are dropped.
             parts = tensor[: sum(sizes)].split(sizes, dim=0)
-            names = ("wq_du", "wk_dv", "wv_dv", "wr_du", "gate_attn", "attn_sink_proj")
-            return [(prefix + f"attn.{name}.{leaf}", value) for name, value in zip(names, parts)]
+            return [(prefix + f"attn.{name}.{leaf}", value) for name, value in zip(_QKVR_PROJECTIONS, parts)]
         match = re.fullmatch(r"attn_norms\.(\d+)\.weight", suffix)
         if match:
             names = (
@@ -366,12 +424,76 @@ class Inkling2StateDictAdapter(StateDictAdapter):
         suffix = suffix.replace(".weight_proj.weight", ".weight_proj")
         suffix = suffix.replace("mlp.gate.e_score_correction_bias", "mlp.gate.bias")
         allowed = re.fullmatch(
-            r"(attn\.(wo_ud\.(weight|bias)|q_l2_clip\.scale|rel_l2_clip\.scale|rel_logits_proj\.proj|[kv]_sconv\.(weight|static_w|weight_proj))|mlp\.gate\.(weight|bias)|mlp_norm\.weight|(?:attn|mlp)_sconv\.weight)",
+            r"(attn\.(wo_ud\.(weight|bias|lora_[AB]\.weight)|q_l2_clip\.scale|rel_l2_clip\.scale|rel_logits_proj\.proj|[kv]_sconv\.(weight|static_w|weight_proj))|mlp\.gate\.(weight|bias)|mlp_norm\.weight|(?:attn|mlp)_sconv\.weight|controllers\.(attn|k|v|mlp)\.(down|gain|forget)_weight)",
             suffix,
         )
         if allowed is None:
             raise ValueError(f"Unknown Inkling2 native tensor: {fqn}")
         return [(prefix + suffix, tensor)]
+
+    def map_peft_target_modules_to_hf(self, name: str, *, v4_compatible: bool = False) -> list[str]:
+        """Name the released modules that hold the saved adapter of one native target module.
+
+        Args:
+            name: Native target module: ``layers.N.attn.qkvr``, ``layers.N.attn.wo_ud`` or ``layers.N.mlp.experts``.
+            v4_compatible: Unused; Inkling2 has one export layout.
+
+        Returns:
+            The six released projections for the fused ``qkvr`` and the released ``wo_ud``, matching the
+            adapter tensors ``to_hf`` writes. Grouped experts keep their native name, as their tensors do.
+        """
+        match = re.fullmatch(r"layers\.(\d+)\.attn\.(qkvr|wo_ud)", name)
+        if match is None:
+            return [name]
+        leaves = _QKVR_PROJECTIONS if match[2] == "qkvr" else ("wo_ud",)
+        return [f"model.llm.layers.{match[1]}.attn.{leaf}" for leaf in leaves]
+
+    def _adapter_from_hf(self, tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        """Restore the native adapter layout from a PEFT save.
+
+        Args:
+            tensors: Adapter tensors keyed under ``base_model.model.``. Attention adapters hold one pair per
+                released projection: ``lora_A``, a Tensor of shape [rank, input], and ``lora_B``, a Tensor of
+                shape [projection_rows, rank]; the six ``attn.qkvr`` projections of a layer carry equal
+                ``lora_A``. Saves written before that layout hold the fused ``attn.qkvr`` pair under its native
+                name instead, with ``lora_B`` a Tensor of shape [fused_rows, rank]. Grouped expert adapters use
+                their native names and layouts.
+
+        Returns:
+            Native names under ``base_model.model.``. ``attn.qkvr.lora_B`` is a new Tensor of shape
+            [fused_rows, rank]: the six projections' rows in fused order, then zero rows padding the count to
+            a multiple of 8. ``attn.qkvr.lora_A`` is the ``wq_du`` tensor, [rank, hidden]. Every other entry is
+            the input tensor.
+
+        Raises:
+            ValueError: For an unknown tensor, a layer out of range, a layer missing one of the six ``attn.qkvr``
+                projections, or projections of one layer whose ``lora_A`` differ; the fused adapter has one.
+        """
+        output: dict[str, torch.Tensor] = {}
+        fused: dict[str, dict[int, torch.Tensor]] = {}
+        for key, value in tensors.items():
+            match = _PEFT_KEY.fullmatch(key) or _RELEASED_PEFT_KEY.fullmatch(key)
+            if match is None:
+                raise ValueError(f"Unknown Inkling2 adapter tensor: {key}")
+            if int(match[1]) >= self.config.num_hidden_layers:
+                raise ValueError(f"Inkling2 adapter layer is out of range: {key}")
+            if match.re is _PEFT_KEY:
+                output[key] = value
+            elif match[2] == "wo_ud":
+                output[f"{_PEFT_PREFIX}layers.{match[1]}.attn.wo_ud.{match[3]}"] = value
+            else:
+                native = f"{_PEFT_PREFIX}layers.{match[1]}.attn.qkvr.{match[3]}"
+                fused.setdefault(native, {})[_QKVR_PROJECTIONS.index(match[2])] = value
+        for key, parts in fused.items():
+            if set(parts) != set(range(len(_QKVR_PROJECTIONS))):
+                raise ValueError(f"Incomplete fused attention adapter: {key}")
+            if key.endswith("lora_A.weight"):
+                if any(not torch.equal(parts[0], piece) for piece in parts.values()):
+                    raise ValueError(f"{key}: the projections of one fused adapter must share lora_A")
+                output[key] = parts[0]
+            else:
+                output[key] = _fuse_qkvr_rows(parts)
+        return output
 
     def to_hf(
         self,
@@ -490,7 +612,8 @@ class Inkling2StateDictAdapter(StateDictAdapter):
                 ``to_hf(for_checkpoint_load=True)`` destinations, the staged quantized experts and replicated
                 layout temporaries are decoded or copied into model storage here and omitted from the result.
                 model.visual tensors are omitted intentionally by the text-only entry point. Quantized experts
-                read into a full CPU state dict use [E,output,packed_input] storage.
+                read into a full CPU state dict use [E,output,packed_input] storage. A mapping whose keys all
+                carry the ``base_model.model.`` prefix is a PEFT save; see ``_adapter_from_hf`` for its layout.
             device_mesh: Shared-loader context; DTensor values keep their own placements.
 
         Returns:
@@ -500,13 +623,8 @@ class Inkling2StateDictAdapter(StateDictAdapter):
         """
         if kwargs:
             raise TypeError(f"Unsupported Inkling2 adapter options: {sorted(kwargs)}")
-        if hf_state_dict and all(_PEFT_KEY.fullmatch(key) for key in hf_state_dict):
-            for key in hf_state_dict:
-                match = _PEFT_KEY.fullmatch(key)
-                assert match is not None
-                if int(match[1]) >= self.config.num_hidden_layers:
-                    raise ValueError(f"Inkling2 adapter layer is out of range: {key}")
-            return dict(hf_state_dict)
+        if hf_state_dict and all(key.startswith(_PEFT_PREFIX) for key in hf_state_dict):
+            return self._adapter_from_hf(hf_state_dict)
         staged: set[str] = set()
         for keys, conversion in self._pending:
             # Only staging that DCP filled in this load is completed; leftovers from an aborted load are dropped.
@@ -520,8 +638,9 @@ class Inkling2StateDictAdapter(StateDictAdapter):
             "embed_norm.weight": "embed_norm.weight",
             "norm.weight": "norm.weight",
             "unembed.weight": "lm_head.weight",
+            "middle_cycle_cross_pass_queries": "message_queries.weight",
+            "middle_cycle_cross_pass_kv_queries": "message_kv_queries.weight",
         }
-        projections = ("wq_du", "wk_dv", "wv_dv", "wr_du", "gate_attn", "attn_sink_proj")
         for key, value in hf_state_dict.items():
             if key in staged:
                 continue
@@ -546,7 +665,7 @@ class Inkling2StateDictAdapter(StateDictAdapter):
                 if sub := re.fullmatch(
                     r"attn\.(wq_du|wk_dv|wv_dv|wr_du|gate_attn|attn_sink_proj)\.(weight|bias)", leaf
                 ):
-                    fused.setdefault(prefix + "attn.qkvr." + sub[2], {})[projections.index(sub[1])] = value
+                    fused.setdefault(prefix + "attn.qkvr." + sub[2], {})[_QKVR_PROJECTIONS.index(sub[1])] = value
                 elif sub := re.fullmatch(r"(attn_norm|[qkv]_input_norm)\.weight", leaf):
                     index = (
                         0 if sub[1] == "attn_norm" else ("q_input_norm", "k_input_norm", "v_input_norm").index(sub[1])
@@ -596,9 +715,7 @@ class Inkling2StateDictAdapter(StateDictAdapter):
                     raise ValueError(f"Mixed local and distributed fused projection pieces: {key}")
                 self._view_loaded_native_keys.add(key)
                 continue
-            value = torch.cat([parts[i] for i in range(6)], dim=0)
-            pad = -value.shape[0] % 8
-            output[key] = torch.cat((value, value.new_zeros((pad, *value.shape[1:]))), dim=0) if pad else value
+            output[key] = _fuse_qkvr_rows(parts)
         unused = set(hf_state_dict) - consumed
         if unused:
             raise ValueError(f"Orphaned quantization metadata: {sorted(unused)}")

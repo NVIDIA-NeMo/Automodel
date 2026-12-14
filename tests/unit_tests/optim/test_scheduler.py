@@ -1203,3 +1203,167 @@ def test_restored_group_mults_win_over_the_resumed_config():
     assert [g["weight_decay"] for g in resumed.param_groups] == pytest.approx(
         [g["weight_decay"] for g in optimizer.param_groups]
     )
+
+
+def test_wsd_state_dict_roundtrip_onto_default_cosine_scheduler():
+    """Resuming a WSD checkpoint onto a default cosine scheduler restores WSD fields without crashing."""
+    opt_src = torch.optim.AdamW([torch.nn.Parameter(torch.zeros(2))], lr=1e-3, weight_decay=0.1)
+    src = OptimizerParamScheduler(
+        optimizer=opt_src,
+        init_lr=0.0,
+        max_lr=1e-3,
+        min_lr=1e-5,
+        lr_warmup_steps=100,
+        lr_decay_steps=1000,
+        lr_decay_style="WSD",
+        start_wd=0.1,
+        end_wd=0.1,
+        wd_incr_steps=1000,
+        wd_incr_style="constant",
+        wsd_decay_steps=300,
+        lr_wsd_decay_style="cosine",
+    )
+    src.step(800)
+    expected_lr = opt_src.param_groups[0]["lr"]
+    sd = src.state_dict()
+    assert sd["wsd_decay_steps"] == 300
+    assert sd["lr_wsd_decay_style"] == "cosine"
+    assert sd["init_lr"] == 0.0
+
+    opt_dst = torch.optim.AdamW([torch.nn.Parameter(torch.zeros(2))], lr=1e-3, weight_decay=0.1)
+    dst = OptimizerParamScheduler(
+        optimizer=opt_dst,
+        init_lr=0.0,
+        max_lr=1e-3,
+        min_lr=1e-5,
+        lr_warmup_steps=100,
+        lr_decay_steps=1000,
+        lr_decay_style="cosine",
+        start_wd=0.1,
+        end_wd=0.1,
+        wd_incr_steps=1000,
+        wd_incr_style="constant",
+        use_checkpoint_opt_param_scheduler=True,
+    )
+    dst.load_state_dict(sd)
+
+    assert dst.lr_decay_style == "WSD"
+    assert dst.wsd_decay_steps == 300
+    assert dst.lr_wsd_decay_style == "cosine"
+    assert opt_dst.param_groups[0]["lr"] == pytest.approx(expected_lr)
+
+
+def test_wsd_and_init_lr_checkpoint_values_win_on_resume():
+    """Checkpoint wsd_decay_steps, lr_wsd_decay_style, and init_lr win when use_checkpoint_opt_param_scheduler=True."""
+    opt_src = torch.optim.AdamW([torch.nn.Parameter(torch.zeros(2))], lr=1e-3, weight_decay=0.1)
+    src = OptimizerParamScheduler(
+        optimizer=opt_src,
+        init_lr=2e-4,
+        max_lr=1e-3,
+        min_lr=1e-5,
+        lr_warmup_steps=100,
+        lr_decay_steps=1000,
+        lr_decay_style="WSD",
+        start_wd=0.1,
+        end_wd=0.1,
+        wd_incr_steps=1000,
+        wd_incr_style="constant",
+        wsd_decay_steps=300,
+        lr_wsd_decay_style="cosine",
+    )
+    src.step(50)
+    warmup_lr = opt_src.param_groups[0]["lr"]
+    warmup_sd = src.state_dict()
+
+    src.step(750)  # step 800, inside the 300-step WSD decay window
+    anneal_lr = opt_src.param_groups[0]["lr"]
+    anneal_sd = src.state_dict()
+
+    for saved_sd, expected_lr in ((warmup_sd, warmup_lr), (anneal_sd, anneal_lr)):
+        opt_dst = torch.optim.AdamW([torch.nn.Parameter(torch.zeros(2))], lr=1e-3, weight_decay=0.1)
+        dst = OptimizerParamScheduler(
+            optimizer=opt_dst,
+            init_lr=0.0,
+            max_lr=1e-3,
+            min_lr=1e-5,
+            lr_warmup_steps=100,
+            lr_decay_steps=1000,
+            lr_decay_style="WSD",
+            start_wd=0.1,
+            end_wd=0.1,
+            wd_incr_steps=1000,
+            wd_incr_style="constant",
+            wsd_decay_steps=100,
+            lr_wsd_decay_style="linear",
+            use_checkpoint_opt_param_scheduler=True,
+        )
+        dst.load_state_dict(saved_sd)
+        assert dst.init_lr == pytest.approx(2e-4)
+        assert dst.wsd_decay_steps == 300
+        assert dst.lr_wsd_decay_style == "cosine"
+        assert opt_dst.param_groups[0]["lr"] == pytest.approx(expected_lr)
+
+
+@pytest.mark.parametrize("mismatch_field", ["init_lr", "wsd_decay_steps", "lr_wsd_decay_style"])
+def test_load_state_dict_checks_wsd_and_init_lr_mismatch(mismatch_field):
+    """When use_checkpoint_opt_param_scheduler=False, mismatched init_lr or WSD fields raise AssertionError."""
+    opt_src = torch.optim.AdamW([torch.nn.Parameter(torch.zeros(2))], lr=1e-3, weight_decay=0.1)
+    src = OptimizerParamScheduler(
+        optimizer=opt_src,
+        init_lr=2e-4,
+        max_lr=1e-3,
+        min_lr=1e-5,
+        lr_warmup_steps=100,
+        lr_decay_steps=1000,
+        lr_decay_style="WSD",
+        start_wd=0.1,
+        end_wd=0.1,
+        wd_incr_steps=1000,
+        wd_incr_style="constant",
+        wsd_decay_steps=300,
+        lr_wsd_decay_style="cosine",
+    )
+    sd = src.state_dict()
+
+    kwargs = dict(
+        init_lr=2e-4,
+        max_lr=1e-3,
+        min_lr=1e-5,
+        lr_warmup_steps=100,
+        lr_decay_steps=1000,
+        lr_decay_style="WSD",
+        start_wd=0.1,
+        end_wd=0.1,
+        wd_incr_steps=1000,
+        wd_incr_style="constant",
+        wsd_decay_steps=300,
+        lr_wsd_decay_style="cosine",
+        use_checkpoint_opt_param_scheduler=False,
+        override_opt_param_scheduler=False,
+    )
+    if mismatch_field == "init_lr":
+        kwargs["init_lr"] = 0.0
+    elif mismatch_field == "wsd_decay_steps":
+        kwargs["wsd_decay_steps"] = 100
+    else:
+        kwargs["lr_wsd_decay_style"] = "linear"
+
+    opt_dst = torch.optim.AdamW([torch.nn.Parameter(torch.zeros(2))], lr=1e-3, weight_decay=0.1)
+    dst = OptimizerParamScheduler(optimizer=opt_dst, **kwargs)
+    with pytest.raises(AssertionError):
+        dst.load_state_dict(sd)
+
+
+def test_load_state_dict_backward_compatible_without_wsd_or_init_lr_keys():
+    """Legacy checkpoints saved before init_lr / WSD keys were added still load cleanly."""
+    opt = torch.optim.AdamW([torch.nn.Parameter(torch.zeros(2))], lr=1e-3, weight_decay=0.1)
+    scheduler = _cosine_scheduler(opt)
+    scheduler.step(50)
+    legacy_sd = scheduler.state_dict()
+    for key in ("init_lr", "wsd_decay_steps", "lr_wsd_decay_style"):
+        legacy_sd.pop(key)
+
+    opt_resumed = torch.optim.AdamW([torch.nn.Parameter(torch.zeros(2))], lr=1e-3, weight_decay=0.1)
+    resumed = _cosine_scheduler(opt_resumed)
+    resumed.load_state_dict(legacy_sd)
+    assert opt_resumed.param_groups[0]["lr"] == pytest.approx(opt.param_groups[0]["lr"])

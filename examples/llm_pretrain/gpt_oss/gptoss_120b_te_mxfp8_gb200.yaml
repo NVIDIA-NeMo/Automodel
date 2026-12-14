@@ -77,7 +77,7 @@ optimizer:
   eps: 1e-8
   lr: 0.0001
   weight_decay: 0
-  foreach: false
+  foreach: true
 rng:
   _target_: nemo_automodel.components.training.rng.StatefulRNG
   seed: 1234
@@ -87,8 +87,11 @@ ci:
   time: 00:40:00
   nodes: 8
   cluster_tag: gb200
+  env_vars:
+    TORCHRUN_NUMA_BINDING: node
   recipe_owner: akoumpa
   nproc_per_node: 4
   perf_testing:
     schedule: nightly
     fake_balanced_gate: true
+    warmup_steps: 10

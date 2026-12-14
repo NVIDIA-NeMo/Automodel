@@ -158,6 +158,35 @@ def test_pipeline_input_limit_uses_smallest_declared_stage_limit():
 
 
 class TestConfigurePacking:
+    def test_flash_offsets_are_prepared_before_ddp_style_input_transfer(self):
+        from torch.utils._pytree import tree_map_only
+
+        class Decoder(torch.nn.Module):
+            def forward(self, input_ids: torch.Tensor, **kwargs):
+                """Return metadata for input IDs [batch, sequence]."""
+                return kwargs
+
+        class DeviceTransfer(torch.nn.Module):
+            def __init__(self, module):
+                super().__init__()
+                self.module = module
+
+            def forward(self, input_ids: torch.Tensor, **kwargs):
+                """Move IDs [batch, sequence] and nested metadata before the inner call."""
+                # DDP with device_ids transfers kwargs before the wrapped module's
+                # pre-hooks. Meta exercises that ordering without requiring CUDA.
+                transferred = tree_map_only(torch.Tensor, lambda tensor: tensor.to("meta"), kwargs)
+                return self.module(input_ids.to("meta"), **transferred)
+
+        wrapped = DeviceTransfer(Decoder())
+        configure_packing("flash_attention_2", model=wrapped)
+        configure_packing("flash_attention_2", model=wrapped)
+        output = wrapped(torch.ones(1, 5, dtype=torch.long), _packed_seq_ids=torch.tensor([[1, 1, 2, 2, 0]]))
+        assert output["cu_seq_lens_q"].device.type == "meta"
+        assert output["cu_seq_lens_q"].dtype == torch.int32
+        assert output["cu_seq_lens_q"].shape == output["cu_seq_lens_k"].shape == (4,)
+        assert output["max_length_q"] == output["max_length_k"] == 2
+
     def test_flash_metadata_precedes_root_input_transfer_inside_compiled_hf_model(self):
         from transformers import LlamaConfig, LlamaForCausalLM
 
@@ -191,6 +220,38 @@ class TestConfigurePacking:
         model(torch.ones(1, 4, dtype=torch.long), _packed_seq_ids=torch.tensor([[1, 1, 2, 2]]))
         assert seen == [[0, 2, 4]]
 
+    def test_flash_offsets_trace_through_a_varlen_autograd_function(self):
+        class VarlenAttention(torch.autograd.Function):
+            """Save both offset tensors, as FlashAttention's varlen function does."""
+
+            @staticmethod
+            def forward(ctx, query, cu_seq_lens_q, cu_seq_lens_k):
+                ctx.save_for_backward(cu_seq_lens_q, cu_seq_lens_k)
+                return query.clone()
+
+            @staticmethod
+            def backward(ctx, grad):
+                return grad, None, None
+
+        class Capture(torch.nn.Module):
+            def forward(self, input_ids, **kwargs):
+                return kwargs
+
+        model = Capture()
+        configure_packing("flash_attention_2", model=model)
+        output = model(torch.ones(1, 4, dtype=torch.long), _packed_seq_ids=torch.tensor([[1, 1, 2, 2]]))
+
+        def attend(query, cu_seq_lens_q, cu_seq_lens_k):
+            return VarlenAttention.apply(query, cu_seq_lens_q, cu_seq_lens_k)
+
+        # Dynamo does not trace autograd.Function.apply with a duplicate tensor input. One
+        # tensor as both offsets broke compiled decoder layers at the attention call; under
+        # activation checkpointing, tensor-parallel backward then failed.
+        query = torch.ones(4, 2, requires_grad=True)
+        compiled = torch.compile(attend, backend="eager", fullgraph=True)
+        compiled(query, output["cu_seq_lens_q"], output["cu_seq_lens_k"]).sum().backward()
+        assert output["cu_seq_lens_k"].tolist() == output["cu_seq_lens_q"].tolist() == [0, 2, 4]
+
     def test_flash_attention_map_is_resolved_after_microbatch_split(self):
         class Capture(torch.nn.Module):
             def forward(self, input_ids, **kwargs):
@@ -214,7 +275,7 @@ class TestConfigurePacking:
                 )
                 assert output["cu_seq_lens_q"].dtype == torch.int32
                 assert output["cu_seq_lens_q"].tolist() == expected[index]
-                assert output["cu_seq_lens_k"] is output["cu_seq_lens_q"]
+                assert output["cu_seq_lens_k"].tolist() == expected[index]
                 assert output["max_length_q"] == max(b - a for a, b in zip(expected[index], expected[index][1:]))
                 assert output["position_ids"] is rope
                 assert output["_packed_seq_ids"] is boundaries
@@ -292,7 +353,7 @@ class TestConfigurePacking:
         configure_packing("fa4", model=model)
         configure_packing("fa4", model=model)
         assert len(model._forward_pre_hooks) == 1
-        with pytest.raises(ValueError, match="pre-packed THD"):
+        with pytest.raises(ValueError, match="FA4 THD requires token IDs"):
             model(torch.ones(2, 4, dtype=torch.long), qkv_format="thd")
 
         output = model(
@@ -425,25 +486,36 @@ class TestValidateFlashPackingSupport:
         with pytest.raises(RuntimeError, match="_packed_seq_ids"):
             validate_flash_packing_support("flash_attention_2", model=_BlindModel())
 
-    def test_accepts_model_with_all_four_varlen_kwargs(self):
-        """A forward naming all four cumulative-length kwargs consumes the contract."""
+    def test_explicit_flash_kwargs_remain_supported_for_direct_calls(self):
+        """Public offsets work directly; compact-loader setup rejects incompatible signatures."""
 
-        class _VarlenModel:
+        class _VarlenModel(torch.nn.Module):
             def forward(self, input_ids, cu_seq_lens_q=None, cu_seq_lens_k=None, max_length_q=None, max_length_k=None):
-                """Names the full varlen kwarg set explicitly."""
+                """Return offsets [segments + 1] for tokens [batch, sequence]."""
+                return cu_seq_lens_q, cu_seq_lens_k, max_length_q, max_length_k
 
-        validate_flash_packing_support("flash_attention_2", model=_VarlenModel())  # must not raise
+        from nemo_automodel.components.utils.model_utils import filter_forward_kwargs
+
+        model = _VarlenModel()
+        ids = torch.tensor([[1, 1, 2, 2, 0]])
+        public_kwargs = get_packing_capabilities("flash_attention_2").prepare_attention_inputs(ids)
+        batch = {"input_ids": torch.ones_like(ids), "_packed_seq_ids": ids, **public_kwargs}
+        offsets_q, offsets_k, maximum_q, maximum_k = model(**filter_forward_kwargs(model, batch))
+        assert offsets_q.tolist() == [0, 2, 4, 5]
+        torch.testing.assert_close(offsets_q, offsets_k)
+        assert maximum_q == maximum_k == 2
+        with pytest.raises(RuntimeError, match="Native Flash collation requires compact document IDs"):
+            configure_packing("flash_attention_2", model=model)
+        assert not model._forward_pre_hooks
 
     def test_rejects_model_with_partial_varlen_kwargs(self):
-        """A forward exposing only some varlen kwargs must be rejected: HF needs all four,
-        and filter_forward_kwargs would drop the rest, so the packing would silently break.
-        """
+        """Explicit offsets without compact-ID support cannot receive native collation."""
 
         class _PartialModel:
             def forward(self, input_ids, cu_seq_lens_q=None):
                 """Names one of four varlen kwargs; the other three would be dropped."""
 
-        with pytest.raises(RuntimeError, match="all four varlen"):
+        with pytest.raises(RuntimeError, match="_packed_seq_ids"):
             validate_flash_packing_support("flash_attention_2", model=_PartialModel())
 
 
@@ -454,7 +526,6 @@ def test_compact_dense_mask_materializes_at_model_owned_entry(backend):
             super().__init__()
             self.weight = torch.nn.Parameter(torch.ones(1, dtype=torch.float64))
 
-        @property
         def packed_metadata_entry_module(self):
             return self
 
@@ -618,3 +689,138 @@ def test_stage_mask_agreement_is_validated_only_for_batched_setup():
     with pytest.raises(ValueError, match="agree on the batched packed mask layout"):
         configure_packing_for_models(stages)
     assert all(not stage._forward_pre_hooks for stage in stages)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "lengths,padded,expected_indices,expected_offsets",
+    [
+        ([2, 1], [4, 3], [0, 1, 4], [0, 2, 3]),
+        ([2, 1], [2, 4], [0, 1, 2], [0, 2, 3]),
+        ([2, 2], [2, 2], [0, 1, 2, 3], [0, 2, 4]),
+        ([0, 2], [2, 2], [2, 3], [0, 0, 2]),
+        ([0, 0], [2, 3], [], [0, 0, 0]),
+    ],
+)
+def test_fa4_thd_entry_uses_authoritative_layout(
+    lengths: list[int], padded: list[int], expected_indices: list[int], expected_offsets: list[int]
+) -> None:
+    """Real pad-token IDs, gaps, absorbed tails and empty documents retain their layout."""
+    from nemo_automodel.components.distributed.thd_utils import process_input_for_thd
+    from nemo_automodel.components.models.common.packing import prepare_packed_metadata
+
+    total = sum(padded)
+    batch = {
+        "input_ids": torch.zeros(1, total, dtype=torch.long),
+        "labels": torch.zeros(1, total, dtype=torch.long),
+        "position_ids": torch.arange(total)[None],
+        "seq_lens": torch.tensor([lengths]),
+        "seq_lens_padded": torch.tensor([padded]),
+    }
+    original = process_input_for_thd(batch)
+    original["qkv_format"] = "thd"
+    snapshots = {key: value.clone() for key, value in original.items() if isinstance(value, torch.Tensor)}
+    _, prepared = prepare_packed_metadata(None, (), original)
+    assert prepared["packed_token_indices"].tolist() == expected_indices
+    assert prepared["_fa4_cu_seqlens"].tolist() == expected_offsets
+    assert prepared["_fa4_cu_seqlens"].dtype == torch.int32
+    assert prepare_packed_metadata(None, (), prepared) is None
+    for key, value in snapshots.items():
+        assert prepared[key] is original[key]
+        torch.testing.assert_close(original[key], value, rtol=0, atol=0)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "tokens,mask,offsets",
+    [
+        (6, [False] * 5, [0, 5]),
+        (5, [False] * 6, [0, 5]),
+        (5, [True, True, True, False, False], [0, 3, 2, 5]),
+        (5, [False] * 5, [1, 5]),
+        (5, [False] * 5, [0, 6]),
+        (4, [False, False, True, False], [0, 2]),
+    ],
+)
+def test_fa4_thd_entry_rejects_malformed_physical_layout(tokens: int, mask: list[bool], offsets: list[int]) -> None:
+    """Invalid layouts fail instead of silently dropping real input tokens."""
+    from nemo_automodel.components.models.common.packing import prepare_packed_metadata
+
+    kwargs = {
+        "qkv_format": "thd",
+        "padding_mask": torch.tensor(mask),
+        "cu_seqlens": torch.tensor(offsets, dtype=torch.int32),
+    }
+    with pytest.raises(ValueError):
+        prepare_packed_metadata(None, (torch.zeros(tokens, dtype=torch.long),), kwargs)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("alias", [False, True])
+def test_fa4_thd_entry_preserves_boundary_alias_and_masked_trailing_storage(alias: bool) -> None:
+    """A masked trailing buffer is legal; existing boundary aliases remain intact."""
+    from nemo_automodel.components.models.common.packing import prepare_packed_metadata
+
+    offsets = torch.tensor([0, 2], dtype=torch.int32)
+    kwargs = {
+        "input_ids": torch.zeros(4, dtype=torch.long),
+        "qkv_format": "thd",
+        "padding_mask": torch.tensor([False, False, True, True]),
+        "cu_seqlens": offsets,
+        "cu_seqlens_padded": offsets if alias else None,
+    }
+    _, result = prepare_packed_metadata(None, (), kwargs)
+    assert result["packed_token_indices"].tolist() == [0, 1]
+    assert result["cu_seqlens"] is offsets
+    assert result["cu_seqlens_padded"] is kwargs["cu_seqlens_padded"]
+    assert result["_fa4_cu_seqlens"] is not offsets
+
+
+@pytest.mark.cpu_only
+def test_fa4_thd_entry_rejects_float_boundaries() -> None:
+    """Floating offsets must not be truncated into integer physical indices."""
+    from nemo_automodel.components.models.common.packing import prepare_packed_metadata
+
+    with pytest.raises(ValueError, match="flat sequence boundaries"):
+        prepare_packed_metadata(
+            None,
+            (torch.zeros(2, dtype=torch.long),),
+            {
+                "qkv_format": "thd",
+                "padding_mask": torch.zeros(2, dtype=torch.bool),
+                "cu_seqlens": torch.tensor([0.0, 2.0]),
+            },
+        )
+
+
+@pytest.mark.parametrize(
+    "physical,valid,expected",
+    [
+        ([0, 4, 4, 8], [True, True, False, False, True, False, False, False, False], [2, 0, 1]),
+        ([0, 4, 8], [True, False, True, False, True, False, False, False], None),
+        ([0, 4, 8], [False] * 8, None),
+    ],
+)
+def test_native_fa4_physical_prefix_metadata_preserves_public_inputs(
+    physical: list[int], valid: list[bool], expected: list[int] | None
+) -> None:
+    from nemo_automodel.components.models.common.packing import prepare_packed_metadata
+
+    boundaries = torch.tensor(physical, dtype=torch.int32)
+    mask = ~torch.tensor(valid)
+    inputs = torch.arange(len(valid))
+    original = dict(qkv_format="thd", cu_seqlens=boundaries, cu_seqlens_padded=boundaries, padding_mask=mask)
+    before = {name: value.clone() for name, value in original.items() if isinstance(value, torch.Tensor)}
+    args, prepared = prepare_packed_metadata(None, (inputs,), original)
+    assert args[0] is inputs and set(original) == {"qkv_format", "cu_seqlens", "cu_seqlens_padded", "padding_mask"}
+    for name, value in before.items():
+        assert prepared[name] is original[name]
+        assert torch.equal(original[name], value)
+    assert prepared["packed_token_indices"].tolist() == torch.where(torch.tensor(valid))[0].tolist()
+    if expected is None:
+        assert "_fa4_seqused" not in prepared and "_fa4_physical_cu_seqlens" not in prepared
+    else:
+        assert prepared["_fa4_seqused"].tolist() == expected
+        assert prepared["_fa4_physical_cu_seqlens"] is boundaries
+    # A second entry sees the already prepared contract and performs no metadata rebuild.
+    assert prepare_packed_metadata(None, (inputs,), prepared) is None

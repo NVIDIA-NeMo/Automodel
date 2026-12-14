@@ -40,12 +40,14 @@ model:
   trust_remote_code: true
   backend:
     _target_: nemo_automodel.components.models.common.BackendConfig
-    attn: te
+    attn: fa4
     linear: te
     rms_norm: te
     rope_fusion: true
     experts: te
     dispatcher: hybridep
+    dispatcher_num_sms: 48  # HybridEP dispatch/combine SMs (default 20)
+    dispatcher_equal_token_counts: true  # fixed-length mock batches: every EP rank dispatches the same rows
     fake_balanced_gate: false
     enable_hf_state_dict_adapter: true
     enable_fsdp_optimizations: true
@@ -88,3 +90,7 @@ ci:
   perf_testing:
     schedule: nightly
     fake_balanced_gate: true
+    benchmark_static_routing: true
+    # Fixed-shape mock batches give every EP rank the same token count, so HybridEP skips its pad-size all-reduce.
+    dispatcher_equal_token_counts: true
+    warmup_steps: 10

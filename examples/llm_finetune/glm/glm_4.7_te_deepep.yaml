@@ -136,3 +136,4 @@ ci:
   perf_testing:
     fake_balanced_gate: true
     schedule: weekly
+    warmup_steps: 10

@@ -48,7 +48,7 @@ model:
   use_sdpa_patching: false
   backend:
     _target_: nemo_automodel.components.models.common.BackendConfig
-    attn: eager
+    attn: fa4  # FA4 MLA (#4023) as in the 1K benchmark; packed rows take its document-causal path
     linear: torch
     rms_norm: torch_fp32
     experts: te  #PR4637: torch_mm
@@ -115,7 +115,10 @@ validation_dataset:
   _target_: nemo_automodel.components.datasets.llm.squad.make_squad_dataset  #PR4637: nemo_automodel.components.datasets.llm.hellaswag.HellaSwag
   dataset_name: rajpurkar/squad  #PR4637: path_or_dataset: Rowan/hellaswag
   split: validation
-  limit_dataset_samples: 256
+  # One full validation batch for each of the 32 data-parallel ranks
+  # (32 x local_batch_size 128). PP drops incomplete batches, so fewer
+  # samples skip validation on every rank.
+  limit_dataset_samples: 4096
   padding: false  #PR4637: pad_to_max_length: false
   tokenizer:
     _target_: nemo_automodel.NeMoAutoTokenizer.from_pretrained
@@ -124,8 +127,9 @@ validation_dataset:
 
 validation_dataloader:
   _target_: torchdata.stateful_dataloader.StatefulDataLoader
+  # Validation reuses the training PP schedule (64 microbatches of 2 rows), so
+  # batch_size is left unset and defaults to local_batch_size.
   collate_fn: nemo_automodel.components.datasets.utils.default_collater
-  batch_size: 8
 
 optimizer:
   _target_: torch.optim.AdamW
@@ -158,6 +162,7 @@ ci:
   perf_testing:
     fake_balanced_gate: true
     schedule: weekly
+    warmup_steps: 3
   env_vars:
     # Keep each EP32 group within one NVLink block: 8 nodes x 4 GPUs.
     SBATCH_SEGMENT_SIZE: "8"
