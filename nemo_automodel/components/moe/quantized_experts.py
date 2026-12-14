@@ -42,6 +42,7 @@ from torch.distributed.fsdp import CPUOffloadPolicy, MixedPrecisionPolicy, fully
 from torch.distributed.tensor import DTensor
 
 from nemo_automodel.components.distributed.init_utils import get_world_size_safe
+from nemo_automodel.components.distributed.mesh import MeshAxisName
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.experts import (
     GroupedExperts,
@@ -1518,7 +1519,11 @@ def offload_packed_experts(
             / 2**30
         )
 
-    mesh = init_device_mesh("cuda" if torch.cuda.is_available() else "cpu", (1,))
+    # The mesh is named as the library names its sharding dimension: the state dict adapters find the experts of
+    # a grouped tensor by the dimension names of its mesh.
+    mesh = init_device_mesh(
+        "cuda" if torch.cuda.is_available() else "cpu", (1,), mesh_dim_names=(MeshAxisName.DP_SHARD_CP,)
+    )
     mp_policy = MixedPrecisionPolicy(param_dtype=None, reduce_dtype=None, output_dtype=None, cast_forward_inputs=False)
     offloaded, kept = modules[keep_on_device:], modules[:keep_on_device]
     for module in offloaded:

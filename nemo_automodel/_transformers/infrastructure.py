@@ -1051,6 +1051,14 @@ def apply_model_infrastructure(
                     model.to_empty(device=device)
                 else:
                     raise
+        elif _offload_packed_experts:
+            # The model was materialized on the device, and model.to(device) would bring the experts kept in host
+            # memory there too. A buffer the model builds outside the meta device (NemotronH's routing bias) is
+            # still in host memory unless the base load has moved it: the buffers are moved alone.
+            for module in model.modules():
+                for name, buffer in module._buffers.items():
+                    if buffer is not None and buffer.device != device:
+                        module._buffers[name] = buffer.to(device)
 
     # Configure dense attention parallelism. Transformer Engine must know its
     # TP head partition even without CP; for CP, TE owns THD communication while

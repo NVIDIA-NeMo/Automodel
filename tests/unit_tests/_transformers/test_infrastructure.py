@@ -981,6 +981,7 @@ class TestApplyModelInfrastructurePostShardInit:
         model = _DummyModel()
         device = torch.device("meta")  # stands for the device: anything that is not host memory
         in_host = {model.linear.weight}
+        model.register_buffer("built_in_host", torch.zeros(2))
         config = FSDP2Config(offload_policy=CPUOffloadPolicy(), offload_packed_experts=experts_only)
 
         with (
@@ -1010,11 +1011,15 @@ class TestApplyModelInfrastructurePostShardInit:
             mock_ckpt.initialize_model_weights.assert_called_once_with(
                 model, device, peft_init_method=None, host_parameters=in_host
             )
+            # model.to(device) is not called for the experts in host memory; the buffers reach the device alone.
+            assert model.built_in_host.device == device
+            assert model.linear.weight.device == torch.device("cpu")
         else:
             host_parameters.assert_not_called()
             mock_ckpt.initialize_model_weights.assert_called_once_with(
                 model, torch.device("cpu"), peft_init_method=None, host_parameters=None
             )
+            assert model.built_in_host.device == torch.device("cpu")
 
     def test_offload_of_the_experts_alone_is_refused_for_a_model_that_is_not_materialized_here(self) -> None:
         """The weights are placed when they are materialized, so a model built on a real device is refused."""
