@@ -76,6 +76,11 @@ Deprecated recipes and recipes outside these test folders must use `skipped`. To
 out of the nightly and release runs only, set `skipped` rather than adding an `override_recipes.yml` exemption:
 exemptions also apply to performance runs from `ci.perf_testing`. The `ci.nightly` and `ci.release`
 mappings only override recipe settings when the recipe runs in that scope; they do not select it.
+The YAML linter allows only these dotted keys in `ci.release`:
+`step_scheduler.max_steps`, `step_scheduler.ckpt_every_steps`, `step_scheduler.val_every_steps`,
+`step_scheduler.global_batch_size`, `step_scheduler.local_batch_size`, and `lr_scheduler.lr_warmup_steps`.
+Declare datasets, packing, and dataloaders at the top level. Use a separate recipe if release CI
+needs a different workload.
 
 Newly added recipes that CI runs (a `ci.nemo_ci_schedule` other than `skipped`, a performance benchmark, or a
 convergence list entry) must also declare `recipe_owner`, `time`, and `nodes` (enforced by

@@ -120,10 +120,11 @@ def test_example_checkpoint_robustness_configs_do_not_use_removed_fields():
 def test_generate_deepseek_v4_pretrain_nightly_job():
     pipeline = generate_pipeline(".", "nightly", "llm_pretrain")
 
-    job = pipeline["deepseek_v4_flash_pretrain"]
+    assert "deepseek_v4_flash_pretrain" not in pipeline
+    job = pipeline["deepseek_v4_flash_pretrain_smoke"]
     assert job["extends"] == ".llm_pretrain_test"
     assert job["stage"] == "pretrain"
-    assert job["variables"]["CONFIG_PATH"] == ("examples/llm_pretrain/deepseek_v4/deepseek_v4_flash_pretrain.yaml")
+    assert job["variables"]["CONFIG_PATH"] == "examples/llm_pretrain/deepseek_v4/deepseek_v4_flash_pretrain_smoke.yaml"
     assert job["variables"]["REQUIRE_FINITE_METRICS"] == "true"
     assert job["variables"]["TEST_NODE_COUNT"] == 2
 
@@ -131,7 +132,8 @@ def test_generate_deepseek_v4_pretrain_nightly_job():
 def test_generate_deepseek_v4_pretrain_release_job():
     pipeline = generate_pipeline(".", "release", "llm_pretrain")
 
-    job = pipeline["deepseek_v4_flash_pretrain"]
+    assert "deepseek_v4_flash_pretrain" not in pipeline
+    job = pipeline["deepseek_v4_flash_pretrain_smoke"]
     assert job["extends"] == ".llm_pretrain_test"
     assert job["variables"]["TEST_LEVEL"] == "release"
 
@@ -406,7 +408,7 @@ ci:
 
 
 def test_generate_glm51_lora_includes_native_checkpoint_validation():
-    config = Path("examples/llm_finetune/glm/glm_5.1_lora.yaml")
+    config = Path("examples/llm_finetune/glm/glm_5.1_lora_smoke.yaml")
     job = dict(generate_job(config, {}, "release", "llm_finetune", "."))[""]
     variables = job["variables"]
 

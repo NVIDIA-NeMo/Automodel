@@ -111,6 +111,7 @@ def lint_yaml_text(text: str, path: Path, automodel_dir: Path) -> list[LintError
         errors.extend(_lint_ci_cluster_tag(path, data, key_lines))
         errors.extend(_lint_ci_perf_testing(path, data, document, key_lines))
         errors.extend(_lint_ci_nemo_ci_schedule(path, data, document, key_lines, automodel_dir))
+        errors.extend(_lint_ci_release(path, data, document))
     if _should_require_recipe(path, automodel_dir):
         errors.extend(_lint_recipe_target(path, data, key_lines, automodel_dir))
     return errors
@@ -208,6 +209,41 @@ def _lint_ci_nemo_ci_schedule(
             )
         ]
     return []
+
+
+RELEASE_OVERRIDE_KEYS = (
+    "step_scheduler.max_steps",
+    "step_scheduler.ckpt_every_steps",
+    "step_scheduler.val_every_steps",
+    "step_scheduler.global_batch_size",
+    "step_scheduler.local_batch_size",
+    "lr_scheduler.lr_warmup_steps",
+)
+
+
+def _lint_ci_release(path: Path, data: dict, document: yaml.MappingNode) -> list[LintError]:
+    """Allow only listed scheduler overrides in the release phase."""
+    ci = data.get("ci")
+    release = ci.get("release") if isinstance(ci, dict) else None
+    if release is None:
+        return []
+
+    ci_node = _child_node(document, "ci")
+    release_line = _mapping_key_lines(ci_node).get("release", _mapping_key_lines(document).get("ci", 1))
+    if not isinstance(release, dict):
+        return [LintError(path, release_line, "`ci.release` must be a mapping of allowed dotted keys.")]
+
+    release_lines = _mapping_key_lines(_child_node(ci_node, "release"))
+    allowed = ", ".join(f"`{key}`" for key in RELEASE_OVERRIDE_KEYS)
+    return [
+        LintError(
+            path,
+            release_lines.get(key, release_line),
+            f"`ci.release` cannot override `{key}`. Allowed keys: {allowed}.",
+        )
+        for key in release
+        if key not in RELEASE_OVERRIDE_KEYS
+    ]
 
 
 PERF_TESTING_KEYS = (

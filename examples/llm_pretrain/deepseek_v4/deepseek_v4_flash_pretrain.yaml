@@ -13,8 +13,7 @@
 # limitations under the License.
 
 # Random-initialized DeepSeek-V4-Flash pretraining. Replace the dataset paths
-# below for a production run. NeMo CI supplies its own dataset through the
-# ci.nightly/ci.release overrides without changing this user-facing recipe.
+# below for a production run.
 
 recipe: TrainFinetuneRecipeForNextTokenPrediction
 
@@ -130,41 +129,11 @@ lr_scheduler:
   min_lr: 0.0
 
 ci:
-  nemo_ci_schedule: nightly,release
+  # CI uses deepseek_v4_flash_pretrain_smoke.yaml.
+  nemo_ci_schedule: skipped
   recipe_owner: akoumpa
   nodes: 2
   time: "00:30:00"
   cluster_tag: h100
   env_vars:
     REQUIRE_FINITE_METRICS: "true"
-  nightly: &ci_smoke
-    step_scheduler.global_batch_size: 16
-    step_scheduler.local_batch_size: 2
-    step_scheduler.max_steps: 4
-    model.config.num_hidden_layers: 8
-    distributed.pp_size: 2
-    distributed.ep_size: 8
-    optimizer.lr: 1e-5
-    lr_scheduler.lr_warmup_steps: 0
-    checkpoint.enabled: false
-    dataset:
-      _target_: nemo_automodel.components.datasets.llm.mock_iterable_dataset.MockIterableDataset
-      vocab_size: 1024
-      seq_len: 1024
-      num_samples: 16
-      batch_size: 2
-    dataloader:
-      _target_: torch.utils.data.DataLoader
-      batch_size: null
-      num_workers: 0
-    validation_dataset:
-      _target_: nemo_automodel.components.datasets.llm.mock_iterable_dataset.MockIterableDataset
-      vocab_size: 1024
-      seq_len: 1024
-      num_samples: 4
-      batch_size: 2
-    validation_dataloader:
-      _target_: torch.utils.data.DataLoader
-      batch_size: null
-      num_workers: 0
-  release: *ci_smoke

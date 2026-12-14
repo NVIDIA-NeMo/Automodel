@@ -148,7 +148,8 @@ wandb:
   - gloo-load-metadata
 
 ci:
-  nemo_ci_schedule: release
+  # CI uses muse_spark_open_tulu3_packed128k_ep32_pp2_cp32_magi_smoke.yaml.
+  nemo_ci_schedule: skipped
   recipe_owner: HuiyingLi
   nodes: 16
   nproc_per_node: 4
@@ -156,24 +157,6 @@ ci:
   time: "02:00:00"
   # Two steps cover the steady-state memory point that follows the first update.
   max_steps: 2
-  # Release CI cannot access the frozen parity packs. Build a bounded public-data
-  # smoke set on the fly; this checks execution, not frozen-pack reproducibility.
-  release:
-    dataset:
-      _target_: nemo_automodel.components.datasets.llm.chat_dataset.ChatDataset
-      path_or_dataset_id: allenai/tulu-3-sft-mixture
-      split: train[:8192]
-      seq_length: 131072
-      truncation: true
-      padding: do_not_pad
-      shuffle_seed: 1234
-    packed_sequence:
-      packed_sequence_size: 131072
-      packing_strategy: thd
-      prepacked: false
-      pad_to_multiple_of: 64
-      max_packs: 16
-    dataloader.shuffle: true
   env_vars:
     SBATCH_SEGMENT_SIZE: "16"
     RDZV_TIMEOUT: "900"

@@ -41,6 +41,70 @@ def test_linter_accepts_valid_example_recipe():
     assert errors == []
 
 
+_RELEASE_RECIPE = """\
+recipe: TrainFinetuneRecipeForNextTokenPrediction
+dataset: {split: train}
+packed_sequence: {prepacked: true}
+dataloader: {shuffle: false}
+ci:
+  nemo_ci_schedule: nightly,release
+  cluster_tag: h100
+"""
+
+
+def test_linter_allows_release_scheduler_overrides() -> None:
+    text = (
+        _RELEASE_RECIPE
+        + """\
+  nightly:
+    dataset.split: train[:16]
+  release:
+    step_scheduler.max_steps: 2
+    step_scheduler.ckpt_every_steps: 2
+    step_scheduler.val_every_steps: 2
+    step_scheduler.global_batch_size: 8
+    step_scheduler.local_batch_size: 1
+    lr_scheduler.lr_warmup_steps: 0
+"""
+    )
+    assert lint_yaml_text(text, Path("examples/llm_finetune/release.yaml"), Path.cwd()) == []
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("dataset", "{split: validation}"),
+        ("dataset.split", "validation"),
+        ("validation_dataset.split", "test"),
+        ("packed_sequence.max_packs", "1"),
+        ("dataloader", "{shuffle: true}"),
+        ("dataloader.shuffle", "true"),
+        ("validation_dataloader.batch_size", "1"),
+        ("model.config.num_hidden_layers", "1"),
+        ("step_scheduler", "{max_steps: 2}"),
+    ],
+)
+def test_linter_rejects_unlisted_release_overrides(key: str, value: str) -> None:
+    text = _RELEASE_RECIPE + f"  release:\n    {key}: {value}\n"
+    [error] = lint_yaml_text(text, Path("examples/llm_finetune/release.yaml"), Path.cwd())
+    assert error.line == 9
+    assert f"`ci.release` cannot override `{key}`" in error.message
+
+
+@pytest.mark.parametrize("release", ["*smoke", "{<<: *smoke, step_scheduler.max_steps: 2}"])
+def test_linter_rejects_unlisted_release_overrides_in_yaml_aliases(release: str) -> None:
+    text = _RELEASE_RECIPE + f"  nightly: &smoke\n    dataset.split: validation\n  release: {release}\n"
+    [error] = lint_yaml_text(text, Path("examples/llm_finetune/release.yaml"), Path.cwd())
+    assert "`ci.release` cannot override `dataset.split`" in error.message
+
+
+def test_linter_rejects_non_mapping_release() -> None:
+    text = _RELEASE_RECIPE + "  release: [step_scheduler.max_steps]\n"
+    [error] = lint_yaml_text(text, Path("examples/llm_finetune/release.yaml"), Path.cwd())
+    assert error.line == 8
+    assert "`ci.release` must be a mapping" in error.message
+
+
 def test_linter_requires_recipe_target():
     errors = lint_yaml_text(
         "model: {}\nci:\n  cluster_tag: h100\n  nemo_ci_schedule: skipped\n",
