@@ -478,6 +478,8 @@ _CUSTOM_CONFIG_REGISTRATIONS: Dict[str, Tuple[str, str]] = {
     "bagel": ("nemo_automodel.components.models.bagel.configuration", "BagelConfig"),
     "baichuan": ("nemo_automodel.components.models.baichuan.configuration", "BaichuanConfig"),
     "bailing_moe": ("nemo_automodel.components.models.ling_v2.config", "BailingMoeV2Config"),
+    # Transformers ships a "beam" config only from 5.22.0.
+    "beam": ("nemo_automodel.components.models.beam.config", "BeamConfig"),
     # Transformers 5.24+ also ships a "dory" config, which pairs the blocks into decoder layers; ours keeps the
     # released block layout that DoryForCausalLM is built from.
     "dory": ("nemo_automodel.components.models.dory.config", "DoryConfig"),

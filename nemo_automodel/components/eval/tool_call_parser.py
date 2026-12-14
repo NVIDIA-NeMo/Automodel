@@ -18,7 +18,8 @@ Different chat templates wrap tool calls in different syntax:
 * Qwen / Hermes / FunctionGemma / Gemma 3 / GLM-4:
   ``<tool_call>{"name": ..., "arguments": ...}</tool_call>``
 * Llama 3.1+: ``<|python_tag|>{"name": ..., "parameters": ...}<|eom_id|>``
-* Mistral: ``[TOOL_CALLS][{...}, {...}]``
+* Mistral: ``[TOOL_CALLS][{...}, {...}]``, or one ``[TOOL_CALLS]NAME[ARGS]{...}``
+  per call on v11+ tokenizers (Ministral 3, Devstral 2)
 * Harmony / GPT-OSS: ``<|channel|>commentary to=functions.NAME<|message|>{...}``,
   or ``to=functions.NAME<|channel|>commentary<|message|>{...}`` with the recipient
   in the role section, optionally with ``<|constrain|>json`` before ``<|message|>``
@@ -84,6 +85,10 @@ _LLAMA_ANCHOR_RE = re.compile(r"<\|python_tag\|>\s*")
 # Mistral: ``[TOOL_CALLS][{...}, {...}]``. Balanced-bracket scanner finds the
 # end of the array regardless of nesting.
 _MISTRAL_ANCHOR_RE = re.compile(r"\[TOOL_CALLS\]\s*")
+# Mistral v11+ tokenizers (Ministral 3, Devstral 2) drop the JSON array and
+# emit ``[TOOL_CALLS]NAME[ARGS]{...}`` for each call, with an optional
+# ``[CALL_ID]ID`` between the name and ``[ARGS]``.
+_MISTRAL_NAMED_CALL_RE = re.compile(r"(?P<name>[\w\-.]+)(?:\[CALL_ID\][^\[]*)?\[ARGS\]\s*")
 
 
 def _extract_balanced(text: str, start: int, opener: str, closer: str) -> str | None:
@@ -232,6 +237,23 @@ def _parse_llama_style(text: str) -> list[ParsedToolCall]:
 def _parse_mistral_style(text: str) -> list[ParsedToolCall]:
     calls: list[ParsedToolCall] = []
     for m in _MISTRAL_ANCHOR_RE.finditer(text):
+        named = _MISTRAL_NAMED_CALL_RE.match(text, m.end())
+        if named is not None:
+            body = _extract_balanced(text, named.end(), "{", "}")
+            if body is None:
+                # The name was emitted but the arguments are not a complete object
+                # (e.g. generation hit max_new_tokens); keep the call so the name is scored.
+                raw_span = text[m.start() : named.end()]
+                calls.append(
+                    ParsedToolCall(name=named.group("name"), arguments={}, arguments_valid_json=False, raw=raw_span)
+                )
+                continue
+            args, valid = _coerce_args(body)
+            raw_span = text[m.start() : named.end() + len(body)]
+            calls.append(
+                ParsedToolCall(name=named.group("name"), arguments=args, arguments_valid_json=valid, raw=raw_span)
+            )
+            continue
         body = _extract_balanced(text, m.end(), "[", "]")
         if body is None:
             continue

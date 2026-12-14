@@ -169,6 +169,61 @@ def prepare_lm_weight(
     return loss_fn.materialize_lm_weight(_get_lm_head_weight(model), grad_reduce_group=grad_reduce_group)
 
 
+def _validate_output_logit_transform(loss_fn: nn.Module, model: nn.Module) -> None:
+    """Reject model logit transforms that a linear-projection loss would silently drop.
+
+    Linear-projection losses compute ``hidden_states @ lm_weight.T`` themselves, so a transform the model applies
+    to its logits after the head is not part of their loss. The meaning of such fields is model-specific (for
+    example, Granite divides its logits by ``logits_scaling`` while HyperCLOVAX multiplies them by it), so a shared
+    loss must not infer it from a field name:
+
+    * a non-unit ``logits_scaling`` or ``logit_scale`` is rejected; ``MaskedCrossEntropy`` goes through the model's
+      own head and stays correct;
+    * ``final_logit_softcapping`` must equal the loss's own ``logit_softcapping`` (``FusedLinearCrossEntropy``);
+      losses without one reject it. ``ChunkedCrossEntropy`` is exempt: it projects through the model's
+      ``LMHead``, which applies the softcap itself, and ``validate_lm_head`` already checks it.
+
+    Args:
+        loss_fn: The linear-projection loss.
+        model: The unwrapped model; its (text) config declares the output transform.
+
+    Raises:
+        ValueError: If the loss cannot reproduce the model's logit transform.
+    """
+    config = getattr(model, "config", None)
+    if config is None:
+        return
+    text_config = config.get_text_config() if hasattr(config, "get_text_config") else config
+
+    def numeric(name: str) -> float | None:
+        value = getattr(text_config, name, None)
+        return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+    for name in ("logits_scaling", "logit_scale"):
+        value = numeric(name)
+        if value is not None and value != 1.0:
+            raise ValueError(
+                f"{type(loss_fn).__name__} does not support the model's {name}={value}; use MaskedCrossEntropy to "
+                "preserve the model's post-projection logit transform"
+            )
+    if isinstance(loss_fn, ChunkedCrossEntropy):
+        return
+    model_softcap = numeric("final_logit_softcapping")
+    # Losses that implement softcapping themselves (FusedLinearCrossEntropy) must match the model's value.
+    loss_softcap = getattr(loss_fn, "logit_softcapping", None)
+    loss_softcap = float(loss_softcap) if isinstance(loss_softcap, (int, float)) and loss_softcap else None
+    if model_softcap != loss_softcap:
+        if not hasattr(loss_fn, "logit_softcapping"):
+            raise ValueError(
+                f"{type(loss_fn).__name__} does not support final_logit_softcapping; use MaskedCrossEntropy to "
+                "preserve the model's post-projection logit transform"
+            )
+        raise ValueError(
+            f"{type(loss_fn).__name__}.logit_softcapping={loss_softcap or 0} does not match the model's "
+            f"final_logit_softcapping={model_softcap}; set loss_fn.logit_softcapping={model_softcap or 0}"
+        )
+
+
 def calculate_loss(loss_fn: nn.Module, **kwargs: Any) -> torch.Tensor:
     """Calculate a logits-based or linear-projection cross-entropy loss.
 
@@ -193,6 +248,8 @@ def calculate_loss(loss_fn: nn.Module, **kwargs: Any) -> torch.Tensor:
         loss_fn_kwargs["loss_weights"] = loss_weights
     if isinstance(loss_fn, LinearCrossEntropy):
         model = kwargs.pop("model")
+        unwrapped = model.module if isinstance(model, nn.parallel.DistributedDataParallel) else model
+        _validate_output_logit_transform(loss_fn, unwrapped)
         # Reuse a caller-materialized LM head when provided so a single
         # full_tensor() all-gather is shared across the main loss and every MTP
         # depth (see calculate_mtp_loss). Re-gathering the (vocab x hidden) head
@@ -206,7 +263,6 @@ def calculate_loss(loss_fn: nn.Module, **kwargs: Any) -> torch.Tensor:
             loss_fn_kwargs["logits_dtype"] = kwargs.pop(
                 "logits_dtype", logits.dtype if isinstance(logits, torch.Tensor) else None
             )
-            unwrapped = model.module if isinstance(model, nn.parallel.DistributedDataParallel) else model
             head = _get_lm_head_module(unwrapped)
             loss_fn_kwargs["lm_head"] = head if isinstance(head, LMHead) else None
         loss_fn_kwargs.update(

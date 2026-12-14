@@ -43,6 +43,7 @@ from nemo_automodel.components.training.rng import StatefulRNG
 from nemo_automodel.recipes.base_recipe import (
     BaseRecipe,
     _is_checkpoint_model_config_compatible,
+    _own_checkpoint_subdir,
     is_distributed_stateful,
 )
 
@@ -809,6 +810,113 @@ def test_load_checkpoint_autodetect_skips_incompatible(tmp_path):
     # Weights should NOT have been restored (incompatible → skipped)
     assert torch.allclose(recipe_b.model.weight, weight_before_load)
     assert not torch.allclose(recipe_b.model.weight, weight_after_step)
+
+
+@pytest.mark.parametrize(("step", "is_async"), [(100, False), (200, False), (200, True)])
+def test_load_checkpoint_moves_run_off_another_models_checkpoints(tmp_path, step, is_async):
+    """
+    A run whose checkpoint_dir holds another model's checkpoints trains in a
+    subdirectory of its own. The configured LATEST follows publication, and
+    both runs can still resume from their own checkpoint.
+    """
+    model_b = {"model": {"pretrained_model_name_or_path": "toy/model-b"}}
+    model_a = {"model": {"pretrained_model_name_or_path": "toy/model-a"}}
+    recipe_a = _ToyRecipe(tmp_path, cfg_dict=model_a)
+    with torch.no_grad():
+        recipe_a.model.weight.fill_(0.25)
+    recipe_a.save_checkpoint(epoch=0, step=100, train_loss=0.0)
+
+    recipe_b = _ToyRecipe(tmp_path, cfg_dict=model_b)
+    weight_before_load = recipe_b.model.weight.clone()
+    recipe_b.load_checkpoint(restore_from=None)
+
+    own_dir = recipe_b.checkpointer.config.checkpoint_dir
+    assert own_dir == os.path.join(str(tmp_path), _own_checkpoint_subdir(recipe_b.cfg))
+    assert torch.equal(recipe_b.model.weight, weight_before_load)
+    with torch.no_grad():
+        recipe_b.model.weight.fill_(0.5)
+    recipe_b.checkpointer.config.is_async = is_async
+    recipe_b.save_checkpoint(epoch=0, step=step, train_loss=0.0)
+    if is_async:
+        assert (tmp_path / "LATEST").resolve() == tmp_path / "epoch_0_step_100"
+        recipe_b.checkpointer.lifecycle.complete_pending()
+
+    with open(tmp_path / "epoch_0_step_100" / "config.yaml") as f:
+        assert yaml.safe_load(f)["model"]["pretrained_model_name_or_path"] == "toy/model-a"
+    published = os.path.join(own_dir, f"epoch_0_step_{step}")
+    assert str((tmp_path / "LATEST").resolve()) == published
+    assert resolve_restore_from_to_checkpoint_dir(tmp_path, "LATEST") == published
+
+    original = _ToyRecipe(tmp_path, cfg_dict=model_a)
+    original.load_checkpoint()
+    assert original.checkpointer.config.checkpoint_dir == str(tmp_path)
+    assert torch.equal(original.model.weight, torch.full_like(original.model.weight, 0.25))
+
+    relaunch = _ToyRecipe(tmp_path, cfg_dict=model_b)
+    relaunch.load_checkpoint(restore_from=None)
+    assert relaunch.checkpointer.config.checkpoint_dir == own_dir
+    assert torch.equal(relaunch.model.weight, torch.full_like(relaunch.model.weight, 0.5))
+
+
+def test_load_checkpoint_resumes_redirected_run_with_equivalent_numeric_settings(tmp_path):
+    first = _ToyRecipe(tmp_path, cfg_dict={"model": {"pretrained_model_name_or_path": "toy/other"}})
+    first.save_checkpoint(epoch=0, step=100, train_loss=0.0)
+
+    def config(theta, factor, tied):
+        return {
+            "model": {
+                "pretrained_model_name_or_path": "toy/model",
+                "rope_theta": theta,
+                "rope_scaling": {"factor": [factor]},
+                "tie_word_embeddings": tied,
+            },
+        }
+
+    writer = _ToyRecipe(tmp_path, cfg_dict=config(10000, 2, True))
+    writer.load_checkpoint()
+    with torch.no_grad():
+        writer.model.weight.fill_(0.5)
+    writer.save_checkpoint(epoch=0, step=100, train_loss=0.0)
+
+    relaunch = _ToyRecipe(tmp_path, cfg_dict=config(10000.0, 2.0, 1))
+    relaunch.load_checkpoint()
+
+    assert relaunch.checkpointer.config.checkpoint_dir == writer.checkpointer.config.checkpoint_dir
+    assert torch.equal(relaunch.model.weight, torch.full_like(relaunch.model.weight, 0.5))
+
+
+def test_load_checkpoint_keeps_directory_without_another_models_checkpoint(tmp_path):
+    """An empty directory, the run's own checkpoints, an explicit restore_from, or disabled checkpointing keep checkpoint_dir."""
+    model_a = {"model": {"pretrained_model_name_or_path": "toy/model-a"}}
+    first = _ToyRecipe(tmp_path, cfg_dict=model_a)
+    first.load_checkpoint(restore_from=None)
+    assert first.checkpointer.config.checkpoint_dir == str(tmp_path)
+    first.save_checkpoint(epoch=0, step=100, train_loss=0.0)
+
+    same_model = _ToyRecipe(tmp_path, cfg_dict=model_a)
+    same_model.load_checkpoint(restore_from=None)
+    assert same_model.checkpointer.config.checkpoint_dir == str(tmp_path)
+
+    other_model = _ToyRecipe(tmp_path, cfg_dict={"model": {"pretrained_model_name_or_path": "toy/model-b"}})
+    other_model.load_checkpoint(restore_from="LATEST")
+    assert other_model.checkpointer.config.checkpoint_dir == str(tmp_path)
+    other_model.checkpointer.config.enabled = False
+    other_model.load_checkpoint(restore_from=None)
+    assert other_model.checkpointer.config.checkpoint_dir == str(tmp_path)
+
+
+def test_own_checkpoint_subdir_is_stable_and_separates_incompatible_runs():
+    """The subdirectory name repeats on every launch of a run and differs between incompatible runs."""
+    lora = {"model": {"pretrained_model_name_or_path": "org/Model-7B"}, "peft": {"dim": 8}}
+    name = _own_checkpoint_subdir(ConfigNode(lora))
+
+    assert name.startswith("Model-7B-") and len(name) == len("Model-7B-") + 8
+    assert _own_checkpoint_subdir(ConfigNode(lora)) == name
+    assert _own_checkpoint_subdir(ConfigNode({"model": {"pretrained_model_name_or_path": "org/Model-7B"}})) != name
+    assert _own_checkpoint_subdir(
+        ConfigNode({"model": {"pretrained_model_name_or_path": "/data/my model:v2/"}})
+    ).startswith("my_model_v2-")
+    assert _own_checkpoint_subdir(ConfigNode({})).startswith("model-")
 
 
 def test_load_checkpoint_autodetect_skips_peft_mismatch(tmp_path):

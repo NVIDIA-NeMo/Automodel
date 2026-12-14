@@ -50,10 +50,7 @@ from nemo_automodel.recipes._dist_utils import (
 )
 from nemo_automodel.recipes._typed_config import RecipeConfig
 from nemo_automodel.recipes.base_recipe import BaseRecipe
-from nemo_automodel.shared.import_utils import safe_import
 from nemo_automodel.shared.te_patches import apply_te_patches
-
-_, wandb = safe_import("wandb")
 
 logger = logging.getLogger(__name__)
 
@@ -295,12 +292,12 @@ class TrainBiEncoderRecipe(BaseRecipe):
         if self.pp_enabled:
             raise NotImplementedError("Encoder does not support pipeline parallelism")
 
+        self.wandb_run = None
         if self.dist_env.is_main and self.cfg.wandb is not None:
             suppress_wandb_log_messages()
-            run = self.cfg.wandb.build(
+            self.wandb_run = self.cfg.wandb.build(
                 run_config=self.cfg.to_dict(), model_name=self.cfg.model.pretrained_model_name_or_path
             )
-            logging.info("🚀 View run at {}".format(run.url))
 
         self.trackio_logger = None
         if self.dist_env.is_main and self.cfg.trackio is not None:
@@ -768,8 +765,8 @@ class TrainBiEncoderRecipe(BaseRecipe):
             return
 
         if self.step_scheduler.is_remote_logging_step:
-            if wandb.run is not None:
-                wandb.log(log_data.to_dict(), step=self.step_scheduler.step)
+            if self.wandb_run is not None:
+                self.wandb_run.log(log_data.to_dict(), step=self.step_scheduler.step)
             trackio_logger = getattr(self, "trackio_logger", None)
             if trackio_logger is not None:
                 trackio_logger.log_metrics(log_data.to_dict(), step=self.step_scheduler.step)
@@ -795,8 +792,8 @@ class TrainBiEncoderRecipe(BaseRecipe):
         if not self.dist_env.is_main:
             return
 
-        if wandb.run is not None:
-            wandb.log(log_data.to_dict(), step=self.step_scheduler.step)
+        if self.wandb_run is not None:
+            self.wandb_run.log(log_data.to_dict(), step=self.step_scheduler.step)
         trackio_logger = getattr(self, "trackio_logger", None)
         if trackio_logger is not None:
             trackio_logger.log_metrics(log_data.to_dict(), step=self.step_scheduler.step)

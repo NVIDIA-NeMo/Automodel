@@ -70,11 +70,11 @@ def rms(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     # independently and do not model an FP32 normalization backward.
     x_float = x.float()
     if x.dtype == torch.bfloat16:
-        # Preserve native FP32 reduction/rounding before the BF16 cast. PyTorch
-        # autograd remains independent of AutoModel's custom analytic backward.
-        # Explicit scalar equations remain the FP32 oracle; their different
-        # rounding can cross BF16 boundaries at the released hidden width.
-        return F.rms_norm(x_float, (x.shape[-1],), weight.float(), eps).to(x.dtype)
+        # Released BF16 contract: FP32 statistics, the normalized activation
+        # rounded to BF16, then the BF16 weight product. Explicit scalar
+        # equations remain the FP32 oracle; their different rounding can cross
+        # BF16 boundaries at the released hidden width.
+        return (x_float * torch.rsqrt(x_float.pow(2).mean(-1, keepdim=True) + eps)).to(x.dtype) * weight
     return (x_float / torch.sqrt((x_float**2).mean(-1, keepdim=True) + eps) * weight.float()).to(x.dtype)
 
 
@@ -86,16 +86,16 @@ def rotate(
     *,
     frequency_mode: Literal["scalar", "float32"] = "scalar",
 ) -> torch.Tensor:
-    """Complex-number rotary oracle with scalar frequency/ramp construction.
+    """Rotary oracle over interleaved channel pairs.
 
     Args:
         x: Floating [tokens, heads, rotary_dim] or [tokens, rotary_dim].
         positions: Integer [tokens].
         alpha: Optional FP32 [rotary_dim / 2] learned log-frequency scale.
         c: Architecture configuration.
-        frequency_mode: Scalar high-precision frequency oracle, or explicit
-            FP32 frequency operations for the vendor's BF16 rounding contract.
-            Rotation remains independent complex multiplication in both modes.
+        frequency_mode: Scalar high-precision frequencies with an FP32 complex
+            rotation, or the released BF16 contract: explicit FP32 frequency
+            operations and tables, then a rotation in x's dtype.
 
     Returns:
         Independent rotated tensor, same shape and dtype as x.
@@ -127,14 +127,24 @@ def rotate(
         if alpha is not None:
             frequency = frequency * alpha.exp()
     else:
-        # Match documented FP32 frequency rounding before BF16 rotations. At
-        # large positions a one-ULP frequency change crosses BF16 rounding bins
-        # and can strongly perturb a cancellation-sensitive LeRoPE gradient.
+        # Match the released FP32 frequency rounding: the YaRN blend goes
+        # through its extrapolation weight before LeRoPE scales it. At large
+        # positions a one-ULP frequency change crosses BF16 rounding bins and
+        # can strongly perturb a cancellation-sensitive LeRoPE gradient.
         channel = torch.arange(d // 2, device=x.device, dtype=torch.float32)
         ramp = ((channel - lo) / (hi - lo if hi != lo else 0.001)).clamp(0, 1)
         wavelength = torch.pow(c.rope_theta, 2 * channel / d)
-        scale = 1.0 if alpha is None else alpha.exp()
-        frequency = (1 / (c.yarn_factor * wavelength) * scale) * ramp + (1 / wavelength * scale) * (1 - ramp)
+        extrapolation = 1 - ramp
+        frequency = (1 / (c.yarn_factor * wavelength)) * (1 - extrapolation) + (1 / wavelength) * extrapolation
+        if alpha is not None:
+            frequency = frequency * alpha.exp()
+        # The released rotation rounds its FP32 tables to the activation dtype and rotates in it.
+        phase = positions.float()[:, None] * frequency
+        cos, sin = phase.cos().to(x.dtype), phase.sin().to(x.dtype)
+        if x.ndim == 3:
+            cos, sin = cos[:, None], sin[:, None]
+        real, imag = x[..., 0::2], x[..., 1::2]
+        return torch.stack((real * cos - imag * sin, imag * cos + real * sin), -1).flatten(-2)
     phase = positions.float()[:, None] * frequency
     multiplier = torch.polar(torch.ones_like(phase), phase)
     if x.ndim == 3:
@@ -216,6 +226,8 @@ def reference_logits(
                 )
                 iq = F.linear(iq, state[ip + "wq_b.weight"]).reshape(n, c.index_n_heads, c.index_head_dim)
                 ik = F.linear(y, state[ip + "wk.weight"])
+                # Native precision: the key norm runs in FP32 with FP32 parameters, and
+                # the head weights are an FP32 projection of FP32 activations.
                 ik = F.layer_norm(
                     ik.float(),
                     (c.index_head_dim,),
@@ -223,7 +235,7 @@ def reference_logits(
                     state[ip + "k_norm.bias"].float(),
                     1e-6,
                 ).to(y.dtype)
-                iw = F.linear(y, state[ip + "weights_proj.weight"]).float() / math.sqrt(
+                iw = F.linear(y.float(), state[ip + "weights_proj.weight"].float()) / math.sqrt(
                     c.index_head_dim * c.index_n_heads
                 )
                 iq = (

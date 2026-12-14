@@ -21,6 +21,7 @@ import pytest
 import torch
 from PIL import Image
 
+from nemo_automodel.components.datasets.vlm.collate_fns import _extract_image_config as collate_extract_image_config
 from nemo_automodel.components.datasets.vlm.collate_fns import neat_packed_vlm_collater
 from nemo_automodel.components.datasets.vlm.neat_packing_vlm import (
     NeatPackConfig,
@@ -730,6 +731,17 @@ def _gemma4_processor():
     return _processor(Gemma4Processor, gemma4_image_processing.Gemma4ImageProcessor())
 
 
+def _pixtral_processor():
+    from transformers.models.pixtral.image_processing_pixtral import PixtralImageProcessor
+    from transformers.models.pixtral.processing_pixtral import PixtralProcessor
+
+    processor = _processor(PixtralProcessor, PixtralImageProcessor())
+    # Pixtral geometry: 16px patches, no merging, one row-break token per patch row.
+    processor.patch_size = 16
+    processor.spatial_merge_size = 1
+    return processor
+
+
 def _png_bytes(height, width):
     buffer = io.BytesIO()
     Image.new("RGB", (width, height)).save(buffer, format="PNG")
@@ -826,6 +838,25 @@ class TestEstimateSampleLength:
         # Planning fallback must leave the rejection to tokenization, which replaces the sample.
         with pytest.raises(ValueError, match="aspect ratio must be smaller than 200"):
             processor.image_processor(images=rejected, return_tensors="pt")
+
+    @pytest.mark.parametrize(("budget", "bins"), [(None, [[0], [1]]), (500, [[0, 1]])])
+    def test_mapping_patch_size_uses_processor_token_count(self, budget, bins):
+        processor = _pixtral_processor()
+        # Pixtral stores a height / width mapping, which is not a smart-resize geometry.
+        assert processor.image_processor.patch_size == {"height": 16, "width": 16}
+        assert collate_extract_image_config(processor) is None
+        # 512x512 is 32 rows of 32 patches plus a row break: 1056 image tokens.
+        ds_raw = [_image_example(Image.new("RGB", (512, 512))) for _ in range(2)]
+
+        packed = NeatPackConfig(pack_size=2048, raw_image_token_budget=budget).build(
+            dataset=_FakeDataset([_make_vlm_sample(1058) for _ in range(2)]),
+            padding_idx=0,
+            ds_raw=ds_raw,
+            processor=processor,
+        )
+
+        # At 1056 tokens per image the planner needs two packs. The fixed budget fits both in one.
+        assert [sorted(bin_indices) for bin_indices in packed.bins] == bins
 
     @pytest.mark.parametrize("form", ["pil", "lazy_bytes", "decode_false_dict", "path"])
     def test_image_tokens_come_from_image_size(self, form, tmp_path):
