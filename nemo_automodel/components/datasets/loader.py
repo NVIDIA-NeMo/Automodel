@@ -234,8 +234,8 @@ def _shard_iterable_dataset(dataset: Any, *, dp_rank: int, dp_world_size: int) -
 class PackingConfig:
     """Base config for sequence packing; ``None`` (no config) means no packing.
 
-    Subclasses (:class:`ThdPackingConfig` / :class:`NeatPackingConfig`) pick the packing strategy and the
-    collater for their output format. :meth:`build` returns ``(dataset, collate_fn)`` — the packed dataset and the
+    Subclasses (:class:`ThdPackingConfig` / :class:`NeatPackingConfig`) pick the packing strategy, and
+    ``output_format`` picks the batch layout their packs are collated to. :meth:`build` returns ``(dataset, collate_fn)`` — the packed dataset and the
     packing-specific collater. Construction-time knobs are the fields; runtime / model-derived values
     (``split`` / ``seed`` / ``supports_seq_lens`` / ``pad_token_id`` / ``cp_size`` / ``packing_contract``)
     are :meth:`build` args.
@@ -259,6 +259,17 @@ class PackingConfig:
     rank-ordering build context: the first rank publishes an entry that the waiting ranks load memory-mapped.
     Caching needs a map-style dataset; a streaming one raises ``TypeError``. THD with ``max_packs`` bypasses the cache.
     """
+    output_format: BatchOutputFormat = field(default="batched", kw_only=True)
+    """Batch layout of the packs: ``thd`` (``seq_lens`` per pack) or ``batched`` (per-token document IDs).
+
+    Either strategy emits either layout; unset, THD packs are emitted as ``thd`` and NEAT packs as ``batched``.
+    ``thd`` requires a model whose forward accepts ``seq_lens``.
+    """
+
+    def __post_init__(self) -> None:
+        """Reject an output format that no collater emits."""
+        if self.output_format not in ("batched", "thd"):
+            raise ValueError("output_format must be batched or thd")
 
     @property
     def _effective_cache_dir(self) -> str | None:
@@ -341,23 +352,13 @@ class PackingConfig:
 class ThdPackingConfig(PackingConfig):
     """THD packing: documents concatenated in order, with their lengths kept for each pack.
 
-    ``output_format: thd`` pairs with ``packed_sequence_thd_collater`` and requires a model whose forward
-    accepts ``seq_lens``; unsupported inputs are rejected. ``output_format: batched`` pairs with
-    ``thd_packs_batched_collater``, which emits the same packs with per-token document IDs.
+    ``output_format: thd`` (the default) pairs with ``packed_sequence_thd_collater`` and
+    ``output_format: batched`` with ``thd_packs_batched_collater``.
     """
 
     pad_to_multiple_of: int = 1
     """Align each document's physical span, counting padding within the pack budget."""
-    output_format: BatchOutputFormat = "thd"
-    """Batch layout of the packs: ``thd`` (``seq_lens``) or ``batched`` (per-token document IDs).
-
-    Only the THD packer has this choice; NEAT packs are always batched.
-    """
-
-    def __post_init__(self) -> None:
-        """Reject an output format that neither collater emits."""
-        if self.output_format not in ("batched", "thd"):
-            raise ValueError("output_format must be batched or thd")
+    output_format: BatchOutputFormat = field(default="thd", kw_only=True)
 
     @property
     def _effective_cache_dir(self) -> str | None:
@@ -407,7 +408,12 @@ class ThdPackingConfig(PackingConfig):
 
 @dataclass
 class NeatPackingConfig(PackingConfig):
-    """NEAT (bin-packed) packing paired with ``neat_packed_collater``."""
+    """NEAT (bin-packed) packing.
+
+    ``output_format: batched`` (the default) pairs with ``neat_packed_collater`` and ``output_format: thd``
+    with ``neat_packs_thd_collater``. NEAT does not align documents for context parallelism, so the THD
+    format is rejected with a packing ``cp_size`` above one.
+    """
 
     drop_long_samples: bool = True
 
@@ -423,11 +429,17 @@ class NeatPackingConfig(PackingConfig):
         attn_implementation: str | None = None,
         packing_contract: PackedSequenceContract = DEFAULT_PACKED_SEQUENCE_CONTRACT,
     ) -> tuple[object, CollateFn]:
-        """Pack with NEAT and select the model input format."""
-        del supports_seq_lens, cp_size
+        """Pack with NEAT; the THD output format rejects models that cannot consume sequence lengths."""
         packing_contract = resolve_packing_contract(packing_contract, attn_implementation)
+        if self.output_format == "thd" and not supports_seq_lens:
+            raise ValueError("THD packing requires a model that consumes seq_lens; choose a supported input format")
+        if self.output_format == "thd" and cp_size > 1:
+            raise ValueError(
+                "NEAT packs are not aligned for context parallelism; with cp_size > 1 the THD output format "
+                "needs packing_strategy: thd"
+            )
         from nemo_automodel.components.datasets.llm.neat_packing import neat_pack_dataset
-        from nemo_automodel.components.datasets.utils import neat_packed_collater
+        from nemo_automodel.components.datasets.utils import neat_packed_collater, neat_packs_thd_collater
 
         logger.info(f"NEAT-packing dataset with size: {self.packed_sequence_size}")
         if hasattr(dataset, "shuffle"):
@@ -454,6 +466,8 @@ class NeatPackingConfig(PackingConfig):
             {"seed": seed, "pad_token_id": pad_token_id},
             split=split,
         )
+        if self.output_format == "thd":
+            return packed, neat_packs_thd_collater
         return packed, partial(neat_packed_collater, packing=packing_contract)
 
 
@@ -842,7 +856,7 @@ class DataloaderConfig:
         """Selected native packing/collator format; stream subclasses supply their own."""
         from nemo_automodel.components.datasets.utils import packed_sequence_thd_collater
 
-        if isinstance(self.packing, ThdPackingConfig):
+        if self.packing is not None:
             return self.packing.output_format
         return "thd" if self.collate_fn is packed_sequence_thd_collater else "batched"
 

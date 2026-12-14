@@ -540,6 +540,26 @@ def thd_packs_batched_collater(
     return neat_packed_collater(rows, packing=packing)
 
 
+def neat_packs_thd_collater(batch: list[dict[str, list[int]]]) -> dict[str, torch.Tensor | str]:
+    """Collate NEAT packs into the THD format of :func:`packed_sequence_thd_collater`.
+
+    Args:
+        batch: Packs from ``neat_pack_dataset``. Each holds ``input_ids``, ``labels``, ``position_ids`` and the
+            document IDs ``attention_mask`` of shape [sequence]: the documents in order, numbered from one,
+            then padding with ID zero.
+
+    Returns:
+        The mapping of :func:`packed_sequence_thd_collater`. ``seq_lens`` of shape [batch, documents] holds
+        the tokens of each document and ``seq_lens_padded`` adds the padding after the pack to its last document.
+    """
+    rows = []
+    for pack in batch:
+        seq_lens = torch.bincount(torch.as_tensor(pack["attention_mask"]))[1:].tolist()
+        seq_lens_padded = [*seq_lens[:-1], seq_lens[-1] + len(pack["input_ids"]) - sum(seq_lens)]
+        rows.append({**pack, "seq_lens": seq_lens, "seq_lens_padded": seq_lens_padded})
+    return packed_sequence_thd_collater(rows)
+
+
 class SFTSingleTurnPreprocessor:
     """
     Generic single-turn text-to-text SFT (supervised-fine-tuning) pre-processor.
