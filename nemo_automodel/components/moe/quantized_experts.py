@@ -30,14 +30,15 @@ import logging
 import math
 import os
 import re
-from abc import ABC, abstractmethod
+from abc import ABCMeta, abstractmethod
 from typing import TYPE_CHECKING, Callable
 
 import torch
 import torch.distributed as dist
 import torch.distributed.nn.functional as dist_nn_f
 import torch.nn as nn
-from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
+from torch.distributed.fsdp import CPUOffloadPolicy, MixedPrecisionPolicy, fully_shard
 from torch.distributed.tensor import DTensor
 
 from nemo_automodel.components.distributed.init_utils import get_world_size_safe
@@ -74,8 +75,16 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-class PackedParameterProvider(ABC):
-    """Identify registered parameters that must keep their checkpoint dtypes."""
+class PackedParameterProvider(metaclass=ABCMeta):
+    """Identify registered parameters that must keep their checkpoint dtypes.
+
+    Abstract by its metaclass and not by an ``abc.ABC`` base: the expert storage mixins come ahead of
+    ``nn.Module`` in a class's bases, and ``fully_shard`` reassigns the ``__class__`` of the module it wraps,
+    which Python refuses ("object layout differs") when that chain of bases does not start at ``object``.
+    """
+
+    host_resident: bool = False
+    """Whether an FSDP offload unit keeps this module's packed parameters in host memory (``offload_packed_experts``)."""
 
     @abstractmethod
     def packed_parameter_names(self) -> tuple[str, ...]:
@@ -1435,6 +1444,118 @@ def packed_expert_parameters(model: nn.Module) -> set[nn.Parameter]:
         module.get_parameter(name)
         for module in model.modules()
         if isinstance(module, PackedParameterProvider)
+        for name in module.packed_parameter_names()
+    }
+
+
+def offload_packed_experts(
+    model: nn.Module, offload_policy: CPUOffloadPolicy, *, keep_on_device: int = 0
+) -> tuple[int, int]:
+    """Keep the packed experts of a one-rank model in host memory, each module's brought to the device for its pass.
+
+    Every packed-expert module of ``model`` but the first ``keep_on_device`` becomes an FSDP unit of its own
+    with ``offload_policy``. The unit manages the module's packed parameters only: its other parameters (LoRA
+    adapters) and the rest of the model are not wrapped and stay where the caller puts them. Nothing is shared
+    between ranks; on one rank the unit is what copies the packed parameters to the device before the module's
+    forward and backward pass and releases the copy after each.
+
+    The unit casts nothing, so codes, block scales and row scales arrive in their storage dtypes.
+    ``reshard_after_forward`` is set and not left automatic: a unit with no FSDP unit above it is a root, and
+    FSDP keeps a root's parameters on the device after the forward pass, where the experts of every layer would
+    accumulate.
+
+    The units get a mesh of their own, one rank typed for the accelerator: FSDP takes a unit's device from its
+    mesh, and the library types its mesh by the backend of the process group, which may be Gloo on one rank.
+
+    The offloaded modules are marked (``PackedParameterProvider.host_resident``) for the materialization of a
+    model initialized on the meta device; see ``host_resident_packed_parameters``.
+
+    Args:
+        model: Model with packed experts, on the meta device or materialized.
+        offload_policy: Offload policy of the units.
+        keep_on_device: Number of packed-expert modules, counted from the first layer, left out of the offload.
+
+    Returns:
+        The numbers of modules kept in host memory and left on the device.
+
+    Raises:
+        ValueError: If the job has several ranks, the model has no packed experts, or ``keep_on_device``
+            exceeds their number.
+        NotImplementedError: If packed experts compute with Transformer Engine weights
+            (``GroupedExpertsTENVFP4``): those are built from the packed parameters and stay on the device.
+    """
+    world_size = get_world_size_safe()
+    if world_size != 1:
+        raise ValueError(
+            f"Offloading the packed experts alone is implemented for one rank, and this job has {world_size}: "
+            "with several ranks the packed experts need expert parallelism (distributed.ep_size)."
+        )
+    modules = [m for m in model.modules() if isinstance(m, (MXFP4ExpertStorageMixin, NVFP4ExpertStorageMixin))]
+    if not modules:
+        raise ValueError(
+            "Offloading the packed experts alone: the model has no packed experts "
+            "(peft.expert_weight_format is 'nvfp4' or 'mxfp4' for them)."
+        )
+    built_from_packed = [module for module in modules if isinstance(module, GroupedExpertsTENVFP4)]
+    if built_from_packed:
+        raise NotImplementedError(
+            f"{len(built_from_packed)} modules of packed experts compute with Transformer Engine weights built "
+            "from the packed parameters, which stay on the device: offloading the packed experts needs "
+            "backend.experts='torch_mm'."
+        )
+    if keep_on_device > len(modules):
+        raise ValueError(
+            f"keep_on_device={keep_on_device} exceeds the model's {len(modules)} modules of packed experts."
+        )
+
+    def gib(group: list[nn.Module]) -> float:
+        return (
+            sum(
+                m.get_parameter(name).numel() * m.get_parameter(name).element_size()
+                for m in group
+                for name in m.packed_parameter_names()
+            )
+            / 2**30
+        )
+
+    mesh = init_device_mesh("cuda" if torch.cuda.is_available() else "cpu", (1,))
+    mp_policy = MixedPrecisionPolicy(param_dtype=None, reduce_dtype=None, output_dtype=None, cast_forward_inputs=False)
+    offloaded, kept = modules[keep_on_device:], modules[:keep_on_device]
+    for module in offloaded:
+        packed = {module.get_parameter(name) for name in module.packed_parameter_names()}
+        fully_shard(
+            module,
+            mesh=mesh,
+            mp_policy=mp_policy,
+            offload_policy=offload_policy,
+            reshard_after_forward=True,
+            ignored_params={p for p in module.parameters() if p not in packed} or None,
+        )
+        module.host_resident = True
+    logger.info(
+        "Packed experts of %d modules (%.2f GiB) are kept in host memory and brought to the device for their "
+        "pass; of %d modules (%.2f GiB) left on the device",
+        len(offloaded),
+        gib(offloaded),
+        len(kept),
+        gib(kept),
+    )
+    return len(offloaded), len(kept)
+
+
+def host_resident_packed_parameters(model: nn.Module) -> set[nn.Parameter]:
+    """Return the packed parameters ``offload_packed_experts`` keeps in host memory.
+
+    Args:
+        model: Model or model part, on the meta device or materialized.
+
+    Returns:
+        The packed parameters of the offloaded modules, or an empty set when none is offloaded.
+    """
+    return {
+        module.get_parameter(name)
+        for module in model.modules()
+        if isinstance(module, PackedParameterProvider) and module.host_resident
         for name in module.packed_parameter_names()
     }
 

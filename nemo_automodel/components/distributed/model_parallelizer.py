@@ -71,6 +71,13 @@ def _apply_model_parallelizer(
         reject_unsupported_mtp_cp_pp(model, pp_size=mesh_context.pp_size)
         reject_unsupported_mtp_cp(model)
 
+    strategy_config = mesh_context.strategy_config
+    if isinstance(strategy_config, FSDP2Config) and strategy_config.offload_packed_experts and mesh_context.ep_size > 1:
+        # The expert-parallel path would apply offload_policy to the whole model and never read the setting.
+        raise ValueError(
+            "FSDP2Config.offload_packed_experts is implemented for one rank, without expert parallelism "
+            f"(distributed.ep_size={mesh_context.ep_size})."
+        )
     if mesh_context.ep_size > 1:
         return parallelizer._apply_moe(model, mesh_context)
     if isinstance(mesh_context.strategy_config, FSDP2Config):
@@ -101,6 +108,21 @@ def _parallelize_fsdp2(
 
     if config.patch_is_packed_sequence:
         _patch_is_packed_sequence_for_training()
+    if config.offload_packed_experts:
+        from nemo_automodel.components.moe.quantized_experts import offload_packed_experts
+
+        if fsdp2_sharding_enabled(mesh_context.device_mesh):
+            raise ValueError(
+                "FSDP2Config.offload_packed_experts is implemented for one rank, and this mesh has "
+                f"{mesh_context.device_mesh.size()}."
+            )
+        assert config.offload_policy is not None
+        # The model as on one GPU without an offload, and the packed experts alone brought from host memory.
+        model = parallelizer._apply_unsharded(model, mesh_context)
+        offload_packed_experts(
+            model, config.offload_policy, keep_on_device=config.offload_packed_experts_keep_on_device
+        )
+        return model
     if not fsdp2_sharding_enabled(mesh_context.device_mesh):
         return parallelizer._apply_unsharded(model, mesh_context)
 
