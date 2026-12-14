@@ -214,6 +214,16 @@ def restore_pretrained_generation_config(
         model.generation_config = generation_config
 
 
+# DTensor.to_local() attaches the gradient edge to the async wrapper. Both x.wait() and
+# PyTorch 2.13's AOTAutograd can lose it by unwrapping the buffer (https://github.com/pytorch/pytorch/issues/201700).
+# Older AOTAutograd versions can reject a plain tensor in backward (https://github.com/pytorch/pytorch/issues/184980).
+# Waiting inside this Function lets the identity backward return the gradient to the wrapper.
+#
+# PyTorch 2.11 added a backward for wait_tensor(x) (https://github.com/pytorch/pytorch/pull/168140).
+# Once our minimum is 2.11+, use torch.distributed._functional_collectives.wait_tensor(x) in place of
+# _WaitCollective.apply(x) and verify TP gradient parity. Drop Qwen's explicit wait only when compiled kernels
+# preserve gradients for async inputs on every supported version.
+# Dory's Triton kernels still need a plain tensor with a device pointer.
 class _WaitCollective(torch.autograd.Function):
     """Identity that waits for an ``AsyncCollectiveTensor`` and returns the plain tensor it wraps."""
 
