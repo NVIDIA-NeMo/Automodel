@@ -625,7 +625,7 @@ def test_packing_output_format_selects_the_loader_format(strategy, output_format
     assert DataloaderConfig(dataset_config=StaticDatasetConfig([]), packing=packing).output_format == expected
 
 
-def test_neat_packing_next_to_the_thd_collater_is_still_set_up_as_thd():
+def test_neat_packing_next_to_the_thd_collater_reports_the_batches_it_emits():
     # The shape of examples/llm_finetune/kimi/kimi_linear_48b_a3b_hellaswag.yaml.
     target = "nemo_automodel.components.datasets.utils.packed_sequence_thd_collater"
     config = RecipeConfig(
@@ -641,7 +641,7 @@ def test_neat_packing_next_to_the_thd_collater_is_still_set_up_as_thd():
         )
     ).dataloader
     assert isinstance(config.packing, NeatPackingConfig)
-    assert config.output_format == "thd"
+    assert config.output_format == "batched"
 
 
 @pytest.mark.parametrize("strategy", ["thd", "neat"])

@@ -859,10 +859,10 @@ class DataloaderConfig:
         """Selected native packing/collator format; stream subclasses supply their own."""
         from nemo_automodel.components.datasets.utils import packed_sequence_thd_collater
 
-        # Next to the THD collater, anything but a THD packing config has always been set up as THD.
-        if self.collate_fn is packed_sequence_thd_collater and not isinstance(self.packing, ThdPackingConfig):
-            return "thd"
-        return "batched" if self.packing is None else self.packing.output_format
+        # Packing that runs here collates its own packs; otherwise the rows go through collate_fn.
+        if self.packing is not None and not self.packing.prepacked:
+            return self.packing.output_format
+        return "thd" if self.collate_fn is packed_sequence_thd_collater else "batched"
 
     @property
     def emits_thd(self) -> bool:
