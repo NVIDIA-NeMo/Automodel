@@ -1482,10 +1482,8 @@ def validate_nvfp4_checkpoint_config(checkpoint_dir: str, *, mixed_experts: set[
         return
     if quant_algo == "MIXED_PRECISION" and mixed_experts is not None:
         declared = q.get("quantized_layers", {})
-        if any(
-            declared.get(name) != {"quant_algo": "W4A16_NVFP4", "group_size": NVFP4_BLOCK_SIZE}
-            for name in mixed_experts
-        ):
+        packed = [{"quant_algo": algo, "group_size": NVFP4_BLOCK_SIZE} for algo in ("W4A16_NVFP4", "NVFP4")]
+        if any(declared.get(name) not in packed for name in mixed_experts):
             raise ValueError("ModelOpt mixed-precision checkpoint has incompatible routed expert declarations")
         _validate_nvfp4_expert_tensor_headers(checkpoint_dir, mixed_experts=mixed_experts)
         return
