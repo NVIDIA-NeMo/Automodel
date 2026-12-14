@@ -62,17 +62,19 @@ def _logprob_rows(step: int, picks: dict[int, float]) -> list[torch.Tensor]:
     return rows
 
 
-def test_split_near_tie_inside_required_prefix_passes():
+@pytest.mark.parametrize("gap", [0.02, 0.5])
+def test_split_near_tie_inside_required_prefix_passes(gap):
     hf_tokens = [1, 2, 3, 4, 5, 6]
     vllm_tokens = [1, 2, 3, 9, 4, 5]
 
-    rows = _logprob_rows(3, {4: -0.70, 9: -0.72})
+    rows = _logprob_rows(3, {4: -1.0, 9: -1.0 - gap})
 
     assert _assert_greedy_token_match(hf_tokens, vllm_tokens, "prompt", 0, None, rows) == 3
 
 
-def test_divergence_far_below_hf_pick_still_fails():
-    rows = _logprob_rows(3, {4: -0.05, 9: -6.0})
+@pytest.mark.parametrize("gap", [0.51, 5.95])
+def test_divergence_outside_near_tie_limit_fails(gap):
+    rows = _logprob_rows(3, {4: -1.0, 9: -1.0 - gap})
 
-    with pytest.raises(AssertionError, match="HF log-prob gap between the two picks: 5.9500"):
+    with pytest.raises(AssertionError, match=f"HF log-prob gap between the two picks: {gap:.4f}"):
         _assert_greedy_token_match([1, 2, 3, 4, 5, 6], [1, 2, 3, 9, 5, 6], "prompt", 0, None, rows)

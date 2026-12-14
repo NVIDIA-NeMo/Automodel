@@ -157,7 +157,7 @@ def test_merged_adapter_saves_generation_config(tmp_path, monkeypatch, do_sample
     monkeypatch.setattr(AutoTokenizer, "from_pretrained", Mock(return_value=tokenizer))
     # Stub inference and adapter loading; HF model/config serialization remains real.
     peft_model.generate.return_value = SimpleNamespace(
-        sequences=torch.tensor([[1, 4, 5, 6, 7, 8]]), logits=tuple(torch.zeros(1, 16) for _ in range(5))
+        sequences=torch.tensor([[1, 4, 5, 6, 7, 8]]), scores=tuple(torch.zeros(1, 16) for _ in range(5))
     )
     llm = Mock()
     llm.generate.return_value = [
@@ -180,3 +180,24 @@ def test_merged_adapter_saves_generation_config(tmp_path, monkeypatch, do_sample
     assert saved_config.repetition_penalty == 1.2
     assert saved_config.max_length == 128
     assert peft_model.generate.call_args.kwargs["do_sample"] is False
+
+
+def test_greedy_deploy_uses_processed_hf_scores(tmp_path, monkeypatch):
+    """Only the unsuppressed alternative is tied with HF's greedy token."""
+    model = GPT2LMHeadModel(GPT2Config(vocab_size=16, n_embd=8, n_layer=1, n_head=1, bos_token_id=1, eos_token_id=2))
+    torch.nn.init.zeros_(model.lm_head.weight)
+    model.generation_config.suppress_tokens = [4]
+    model.save_pretrained(tmp_path)
+
+    monkeypatch.setattr(harness, "_custom_args", {"deploy_model_path": str(tmp_path), "max_new_tokens": 5})
+    monkeypatch.setattr(harness, "PROMPTS", ["tied", "suppressed"])
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    tokenizer = Mock(return_value=BatchEncoding({"input_ids": torch.tensor([[1]])}))
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", Mock(return_value=tokenizer))
+    llm = Mock()
+    # HF picks token 0. Token 3 ties it, while token 4 only ties before suppression.
+    llm.generate.return_value = [SimpleNamespace(outputs=[SimpleNamespace(token_ids=[token] * 5)]) for token in (3, 4)]
+    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(LLM=Mock(return_value=llm), SamplingParams=Mock()))
+
+    with pytest.raises(AssertionError, match="Token mismatch for prompt 1:"):
+        harness.test_vllm_greedy_matches_hf()

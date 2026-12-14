@@ -14,7 +14,7 @@
 
 """Test that a checkpoint can be loaded by vLLM and produces correct greedy outputs.
 
-Default mode: compare vLLM (model_impl="transformers") against HF token-for-token.
+Default mode: compare greedy prefixes from vLLM and HF, allowing near-ties.
 Smoke test mode (--vllm_smoke_test): verify the model loads into vLLM's native backend
 and produces non-empty output, without HF comparison.
 
@@ -46,8 +46,7 @@ PROMPTS = [
     "Explain quantum computing in simple terms:",
 ]
 MIN_MATCH_PREFIX = 5
-# Engines can split a near-tie between two tokens without any load error. HF's own log-probabilities
-# tell that apart from a broken load, which rates the other engine's token far below its pick.
+# Engines can split a near-tie between two tokens even when the checkpoint loaded correctly.
 NEAR_TIE_LOGPROB_GAP = 0.5
 
 
@@ -59,17 +58,22 @@ def _assert_greedy_token_match(
     eos_token_ids: int | Collection[int] | None,
     hf_step_logprobs: Sequence[torch.Tensor] = (),
 ) -> int:
-    """Verify enough leading greedy tokens match, including exact short outputs.
+    """Check the greedy prefix, allowing a near-tie at the first mismatch.
 
-    Generation may legitimately stop before ``MIN_MATCH_PREFIX`` when both
-    engines emit the same EOS-terminated sequence.  In that case, require the
-    complete short outputs to match so that an early stop by only one engine
-    cannot hide a divergence.
+    Outputs shorter than ``MIN_MATCH_PREFIX`` must match exactly and end in EOS.
 
-    A divergence inside the required prefix still passes when HF's
-    log-probabilities at that step (``hf_step_logprobs[k]`` for generated token
-    ``k``) rate vLLM's token within ``NEAR_TIE_LOGPROB_GAP`` of HF's own pick:
-    the engines then split a near-tie, which a correct load can do.
+    Args:
+        hf_tokens: Generated HF token IDs without the prompt.
+        vllm_tokens: Generated vLLM token IDs without the prompt.
+        prompt: Input text for diagnostics.
+        prompt_index: Prompt number for diagnostics.
+        eos_token_ids: Accepted end-of-sequence IDs for short outputs.
+        hf_step_logprobs: One tensor of shape [vocab] per generated prefix step,
+            computed from HF's processed greedy scores. An empty sequence
+            requires an exact prefix match.
+
+    Returns:
+        The number of identical leading tokens, excluding any near-tie.
     """
     match_len = next(
         (j for j, (a, b) in enumerate(zip(hf_tokens, vllm_tokens)) if a != b),
@@ -107,8 +111,7 @@ def _assert_greedy_token_match(
     assert match_len >= MIN_MATCH_PREFIX, (
         f"Token mismatch for prompt {prompt_index}: {prompt!r}\n"
         f"  HF and vLLM agree on only {match_len} leading token(s) (require >= {MIN_MATCH_PREFIX}).\n"
-        f"  Divergence within the first tokens indicates a broken checkpoint load; "
-        f"later divergence is expected fp nondeterminism between engines.\n"
+        f"  Early divergence can indicate a broken checkpoint load.\n"
         f"{gap_note}"
         f"  HF:   {hf_tokens[:20]}...\n  vLLM: {vllm_tokens[:20]}..."
     )
@@ -230,7 +233,7 @@ sys.argv = _remaining_argv
 
 
 def test_vllm_greedy_matches_hf():
-    """Load a checkpoint with HF and vLLM, then verify greedy outputs match token-for-token."""
+    """Check greedy prefixes against HF or run a vLLM-only smoke test."""
 
     args = _resolve_args(_custom_args)
     model_path = args["model_path"]
@@ -281,7 +284,6 @@ def test_vllm_greedy_matches_hf():
             print(f"Prompt {idx}: PASS ({len(tokens)} tokens generated)")
         return
 
-    # Default mode: compare vLLM (model_impl="transformers") against HF token-for-token.
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -316,14 +318,16 @@ def test_vllm_greedy_matches_hf():
                 **inputs,
                 do_sample=False,
                 max_new_tokens=max_new_tokens,
-                output_logits=True,
+                # Greedy decoding selects from scores after penalties and token suppression.
+                output_scores=True,
                 return_dict_in_generate=True,
             )
-        generated = output.sequences[0, inputs["input_ids"].shape[1] :]
-        hf_outputs.append(generated.tolist())
+        generated = output.sequences[0, inputs["input_ids"].shape[1] :].tolist()
+        hf_outputs.append(generated)
         hf_step_logprobs.append(
-            [torch.log_softmax(logits[0].float(), dim=-1).cpu() for logits in output.logits[:MIN_MATCH_PREFIX]]
+            [torch.log_softmax(scores[0].float(), dim=-1).cpu() for scores in output.scores[:MIN_MATCH_PREFIX]]
         )
+        del output  # Release the KV cache and full score history before the next generation or vLLM load.
         print(f"[HF] Prompt {idx}: generated {len(generated)} tokens")
 
     merged_dir = None

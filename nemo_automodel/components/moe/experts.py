@@ -58,6 +58,9 @@ _BIAS_CHUNK_THRESHOLD = 12288
 # row chunks during backward instead of retaining full expert-MLP activations.
 # Bias-free experts retain whole-dispatch GEMMs for throughput.
 _EXPERT_MLP_CHUNK_BYTES = 512 * 1024 * 1024
+# HybridEP combine reads BF16 tokens even when the expert parameters are stored in FP32.
+# Warm up with the activation dtype used by the pipeline. FP8 dispatch is disabled in init_hybrid_ep_buffer.
+_HYBRID_EP_WARMUP_DTYPE = torch.bfloat16
 
 
 if _HAVE_TRITON and _HAVE_TRITON_LANGUAGE:
@@ -1749,13 +1752,7 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
             return ()
         return token_dispatcher.get_pipeline_runtime_initializers(
             hidden_dim=self.config.expert_dim,
-            # BF16, not self.config.dtype. Before the first pipeline step, the warm-up dispatches and combines a
-            # synthetic batch of this dtype through HybridEP, the only dispatcher that returns an initializer here.
-            # HybridEP's combine accepts only 2-byte tokens and reads them as BF16 (hybrid_ep.cu asserts
-            # elementSize(hidden) == 2), and fused_a2a.init_hybrid_ep_buffer keeps its FP8 dispatch off.
-            # self.config.dtype is the parameter storage dtype: FP32 when the model keeps FP32 master weights,
-            # which aborted every rank in that assert. Real batches reach HybridEP in the FSDP compute dtype, BF16.
-            dtype=torch.bfloat16,
+            dtype=_HYBRID_EP_WARMUP_DTYPE,
         )
 
     def forward(
@@ -2486,13 +2483,7 @@ class GroupedExpertsTE(nn.Module):
             return ()
         return self.token_dispatcher.get_pipeline_runtime_initializers(
             hidden_dim=self.config.expert_dim,
-            # BF16, not self.config.dtype. Before the first pipeline step, the warm-up dispatches and combines a
-            # synthetic batch of this dtype through HybridEP, the only dispatcher that returns an initializer here.
-            # HybridEP's combine accepts only 2-byte tokens and reads them as BF16 (hybrid_ep.cu asserts
-            # elementSize(hidden) == 2), and fused_a2a.init_hybrid_ep_buffer keeps its FP8 dispatch off.
-            # self.config.dtype is the parameter storage dtype: FP32 when the model keeps FP32 master weights,
-            # which aborted every rank in that assert. Real batches reach HybridEP in the FSDP compute dtype, BF16.
-            dtype=torch.bfloat16,
+            dtype=_HYBRID_EP_WARMUP_DTYPE,
         )
 
     def forward(

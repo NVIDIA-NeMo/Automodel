@@ -269,17 +269,23 @@ def test_model_parallelizer_dispatches_non_fsdp2_strategies(monkeypatch, strateg
     executor.assert_called_once_with(model, context)
 
 
-def test_ddp_applies_mesh_context_activation_checkpointing(monkeypatch):
-    """Recipes put activation checkpointing on the MeshContext; DDP must apply it like FSDP2 does."""
+@pytest.mark.parametrize(
+    ("mesh_mode", "config_mode", "expected"),
+    [(False, False, False), (True, False, True), (False, "selective", "selective"), ("selective", True, "selective")],
+)
+def test_ddp_applies_mesh_context_activation_checkpointing(monkeypatch, mesh_mode, config_mode, expected):
+    """DDP uses the mesh mode when enabled and preserves config-only checkpointing."""
     from nemo_automodel.components.distributed.model_parallelizer import _parallelize_ddp
 
     model = nn.Linear(2, 2)
     executor = Mock(return_value=model)
     monkeypatch.setattr("nemo_automodel.components.distributed.ddp.parallelize_ddp", executor)
 
-    _parallelize_ddp(model, MeshContext(strategy_config=DDPConfig(), activation_checkpointing=True))
+    config = DDPConfig(activation_checkpointing=config_mode)
+    _parallelize_ddp(model, MeshContext(strategy_config=config, activation_checkpointing=mesh_mode))
 
-    assert executor.call_args.args[1].activation_checkpointing is True
+    assert executor.call_args.args[1].activation_checkpointing == expected
+    assert config.activation_checkpointing == config_mode
 
 
 @pytest.fixture(params=["default", "qwen35", "nemotron"])
