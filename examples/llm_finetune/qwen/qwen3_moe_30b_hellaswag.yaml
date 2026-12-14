@@ -113,12 +113,14 @@ ci:
   cluster_tag: h100
   recipe_owner: akoumpa  #PR4637: hemildesai
   time: "01:00:00"  #PR4637: "00:25:00"
-  known_issue_id: AM-648
   allow_failure: true
   checkpoint_robustness:
     tokenizer_name: Qwen/Qwen3-30B-A3B
     trust_remote_code: true
     hf_device_map_auto: true
+    # SDPA's default backward accumulates the query gradient in a run-dependent order. Deterministic
+    # kernels let Phase 4 require a bitwise-equal first resumed update instead of tolerating that noise.
+    deterministic_algorithms: true
     dataset.limit_dataset_samples: 500
     validation_dataset.limit_dataset_samples: 500
   perf_testing:
