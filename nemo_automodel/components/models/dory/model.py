@@ -52,8 +52,6 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
-from torch.autograd.function import FunctionCtx
-from torch.distributed._functional_collectives import AsyncCollectiveTensor
 from torch.distributed.tensor import DTensor
 from transformers.cache_utils import Cache, DynamicCache, DynamicLayer
 from transformers.generation import GenerationMixin
@@ -69,6 +67,7 @@ from nemo_automodel.components.models.common.tie_word_embeddings import (
     TieSupport,
     reject_unsupported_tie_word_embeddings,
 )
+from nemo_automodel.components.models.common.utils import wait_for_collective
 from nemo_automodel.components.models.dory import ngpt_kernels
 from nemo_automodel.components.models.dory.config import DoryConfig
 from nemo_automodel.components.models.dory.parallelization import PARALLELIZER
@@ -331,49 +330,6 @@ def _te_linears(x: torch.Tensor, *linears: nn.Module) -> tuple[torch.Tensor, ...
     return tuple(linear(x) for linear in linears)
 
 
-class _WaitCollective(torch.autograd.Function):
-    """Identity that waits for an ``AsyncCollectiveTensor`` and returns the plain tensor it wraps."""
-
-    @staticmethod
-    def forward(ctx: FunctionCtx, x: AsyncCollectiveTensor) -> torch.Tensor:
-        """Wait for ``x`` and return the plain tensor it wraps.
-
-        Args:
-            ctx: Autograd context (unused).
-            x: ``AsyncCollectiveTensor`` of any shape, e.g. the output of a tensor-parallel module.
-
-        Returns:
-            The plain tensor with the shape and dtype of ``x``; the gradient passes through unchanged.
-        """
-        return x.wait()
-
-    @staticmethod
-    def backward(ctx: FunctionCtx, grad: torch.Tensor) -> torch.Tensor:
-        """Identity backward.
-
-        Args:
-            ctx: Autograd context (unused).
-            grad: Gradient of the output, shape of ``x``.
-
-        Returns:
-            ``grad`` itself (no copy).
-        """
-        return grad
-
-
-def _wait(x: torch.Tensor) -> torch.Tensor:
-    """Materialize the output of a tensor-parallel module (an ``AsyncCollectiveTensor`` wrapping an in-flight
-    all-reduce): the Triton kernels read raw device pointers, which a tensor subclass does not carry.
-
-    Args:
-        x: Any tensor; ``AsyncCollectiveTensor`` outputs are waited for.
-
-    Returns:
-        A plain tensor with the shape and dtype of ``x`` (``x`` itself when it is not an ``AsyncCollectiveTensor``).
-    """
-    return _WaitCollective.apply(x) if isinstance(x, AsyncCollectiveTensor) else x
-
-
 def _fusable(*linears: nn.Module, tensor_parallel: bool = False) -> bool:
     """Whether projections can run as one GEMM over their concatenated (local) weights.
 
@@ -415,7 +371,7 @@ def _project(linear: nn.Module, x: torch.Tensor) -> torch.Tensor:
         full output for row-parallel ones.
     """
     if isinstance(linear, nn.Linear):
-        return _wait(linear(x))
+        return wait_for_collective(linear(x))
     return _te_linears(x, linear)[0]
 
 
@@ -1823,7 +1779,7 @@ class DoryForCausalLM(
         # Only the packed-sequence metadata reaches the blocks; other batch / generate keys are not used.
         packed: PackedSequenceKwargs = {}
         if inputs_embeds is None:
-            inputs_embeds = _wait(self.backbone.embeddings(input_ids))
+            inputs_embeds = wait_for_collective(self.backbone.embeddings(input_ids))
         if is_thd:
             use_cache = False
             if inputs_embeds.ndim == 3:
