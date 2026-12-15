@@ -55,6 +55,10 @@ def _train(recipe: DiffusionLMSFTRecipe) -> list[float]:
     original_train_step = recipe._run_train_optim_step
 
     def train_step(batches, *args, **kwargs):
+        if recipe.step_scheduler.step == 4 and torch.distributed.get_rank() == 1:
+            # Rank 1 has no supervised token at step 4; it must still join the heads' reduce-scatter.
+            for batch in batches:
+                batch["loss_mask"].zero_()
         log_data = original_train_step(batches, *args, **kwargs)
         losses.append(float(log_data.metrics["loss"]))
         return log_data
@@ -71,6 +75,7 @@ def test_uno_plus_smoke():
     - the Uno-Plus strategy and loss are wired up, and the heads are attached to the model, FSDP-sharded over
       the data-parallel mesh, and trained by the recipe optimizer
     - six steps through the 2 -> 4 -> 8 curriculum stay finite and reach the last stage
+    - a step in which one rank has no supervised token finishes
     - resuming from the step-3 checkpoint reproduces the trained adapter and heads of the uninterrupted run
     """
     cfg = parse_args_and_load_config(_get_cfg_path())

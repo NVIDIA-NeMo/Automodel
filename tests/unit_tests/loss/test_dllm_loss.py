@@ -1821,3 +1821,4 @@ class TestUnoPlusDistillLoss:
         out.total_loss.backward()
         assert out.total_loss.item() == 0.0
         assert inputs["student_logits"].grad is not None
+        assert inputs["correction"].grad is not None  # the heads still join the FSDP reduce-scatter

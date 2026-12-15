@@ -1664,9 +1664,10 @@ class UnoPlusDistillLoss(nn.Module):
             :class:`DLLMLossOutput` whose ``dllm_loss`` is the scaled TV and whose ``draft_correct_per_pos`` /
             ``draft_count_per_pos`` hold the summed acceptance probability and the row count per block offset.
         """
-        # The empty leading slice keeps a microbatch without response rows connected to the graph.
+        # The empty leading slice keeps a microbatch without response rows connected to the graph, the rectifier
+        # included, so every rank's FSDP reduce-scatter covers the same parameters.
         tv = torch.cat(
-            [student_logits[:0, 0]]
+            [student_logits[:0, 0] + correction[:0, 0]]
             + [
                 torch.utils.checkpoint.checkpoint(
                     _rectified_total_variation_rows,
