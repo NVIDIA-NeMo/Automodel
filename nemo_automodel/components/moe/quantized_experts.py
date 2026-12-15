@@ -672,17 +672,17 @@ class NVFP4ExpertStorageMixin(PackedParameterProvider):
         """Device of the packed codes of ``experts``."""
         return experts.get_parameter(cls.nvfp4_parameter_names(cls._NVFP4_BASE_NAMES[0])[0]).device
 
-    def _share_base_projections(self, orig_module: "NVFP4ExpertStorageMixin") -> None:
+    def _share_base_projections(self, orig_module: GroupedExperts | GroupedExpertsDeepEP) -> None:
         """Stand in empty unquantized bases for the LoRA parent's constructor.
 
         The parent constructor reads the dtype and device of the base projections for its adapters. Packed
-        experts have no unquantized base, so zero-size parameters on their device stand in until
-        ``_adopt_nvfp4_storage`` takes over the packed parameters.
+        experts have no unquantized base to share, so zero-size parameters stand in until
+        ``_adopt_nvfp4_storage`` takes over the packed parameters. They are created on the default device of
+        the calling context, which the LoRA constructors set to the device of the packed weights.
         """
-        device = self._packed_device(orig_module)
         for name in self._NVFP4_BASE_NAMES:
             dtype = self.get_parameter(name).dtype
-            setattr(self, name, nn.Parameter(torch.empty(0, dtype=dtype, device=device), requires_grad=False))
+            setattr(self, name, nn.Parameter(torch.empty(0, dtype=dtype), requires_grad=False))
 
     def _adopt_nvfp4_storage(self, orig_module: "NVFP4ExpertStorageMixin") -> None:
         """Replace the unquantized bases with the packed parameters of ``orig_module``."""

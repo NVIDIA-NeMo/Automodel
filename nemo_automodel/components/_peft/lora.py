@@ -46,7 +46,12 @@ from nemo_automodel.components._peft.module_matcher import ModuleMatcher
 from nemo_automodel.components.models.common.lm_head import LMHead
 from nemo_automodel.components.moe.layers import GroupedExperts, GroupedExpertsDeepEP, GroupedExpertsTE
 from nemo_automodel.components.moe.mok_experts import GroupedExpertsMoK
-from nemo_automodel.components.moe.quantized_experts import NVFP4ExpertStorageMixin, PackedParameterProvider
+from nemo_automodel.components.moe.quantized_experts import (
+    GroupedExpertsDeepEPNVFP4,
+    GroupedExpertsNVFP4,
+    NVFP4ExpertStorageMixin,
+    PackedParameterProvider,
+)
 from nemo_automodel.shared.import_utils import safe_import, safe_import_te
 from nemo_automodel.shared.tp_linear import tp_linear_forward
 from nemo_automodel.shared.utils import dtype_from_str
@@ -699,8 +704,7 @@ def patch_moe_module(
     mxfp4 = expert_weight_format == "mxfp4"
     # Experts arrive here unquantized or NVFP4-packed (a model builds packed experts for a checkpoint
     # that stores them as NVFP4); a packed module can only be wrapped by the NVFP4 LoRA classes.
-    nvfp4 = isinstance(orig_module, NVFP4ExpertStorageMixin)
-    if nvfp4 and mxfp4:
+    if mxfp4 and isinstance(orig_module, NVFP4ExpertStorageMixin):
         raise ValueError("expert_weight_format='mxfp4' cannot wrap experts that hold NVFP4 checkpoint weights.")
     if isinstance(orig_module, GroupedExpertsMoK):
         raise NotImplementedError("LoRA is not supported for Mixture-of-Kittens expert modules.")
@@ -709,14 +713,14 @@ def patch_moe_module(
     elif isinstance(orig_module, GroupedExpertsDeepEP):
         if mxfp4:
             new_module = GroupedExpertsDeepEPLoRAMXFP4(orig_module, **common)
-        elif nvfp4:
+        elif isinstance(orig_module, GroupedExpertsDeepEPNVFP4):
             new_module = GroupedExpertsDeepEPLoRANVFP4(orig_module, **common)
         else:
             new_module = GroupedExpertsDeepEPLoRA(orig_module, **common)
     elif isinstance(orig_module, GroupedExperts):
         if mxfp4:
             new_module = GroupedExpertsLoRAMXFP4(orig_module, **common)
-        elif nvfp4:
+        elif isinstance(orig_module, GroupedExpertsNVFP4):
             new_module = GroupedExpertsLoRANVFP4(orig_module, **common)
         else:
             new_module = GroupedExpertsLoRA(orig_module, **common)
