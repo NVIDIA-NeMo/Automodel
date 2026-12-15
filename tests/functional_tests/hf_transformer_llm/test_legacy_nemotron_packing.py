@@ -38,6 +38,7 @@ from nemo_automodel.components._peft.lora import PeftConfig, apply_lora_to_linea
 from nemo_automodel.components.datasets.utils import neat_packed_collater
 from nemo_automodel.components.distributed.pipelining.hf_utils import patch_hf_model_for_pp
 from nemo_automodel.components.models.common.packing import configure_packing
+from nemo_automodel.components.training.batch import move_batch_to_device
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
@@ -153,7 +154,7 @@ def _batch(model: torch.nn.Module) -> dict[str, torch.Tensor | int]:
         )
     batch = neat_packed_collater(rows, packing=contract)
     batch.pop("labels")
-    return {k: v.cuda() if isinstance(v, torch.Tensor) else v for k, v in batch.items()}
+    return move_batch_to_device(batch, torch.device("cuda"))
 
 
 class _HasLogits(Protocol):

@@ -111,3 +111,8 @@ passes but the recipe fails for a real user.
   group. Give a single in-process rank `store=dist.HashStore()`. Launch scripts
   with `torchrun --standalone`, not a fixed `--master_port`.
   `tools/lint_test_rendezvous.py` enforces this in CI.
+- Never `pytest.importorskip` a `transformers` module that the pinned release
+  lacks: the tests are skipped in every CI run and the model ships untested.
+  Compare with checked-in reference outputs instead (see
+  `tests/unit_tests/models/lfm3/fixtures/`). `tools/lint_transformers_pin.py`
+  enforces this in CI.

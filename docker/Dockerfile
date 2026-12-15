@@ -30,6 +30,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libopenmpi-dev && \
     rm -rf /var/lib/apt/lists/*
 
+# The CUDA base uses public PyTorch wheels, which may lack NCCL-EP build headers.
+ARG TE_WITH_NCCL_EP=0
+
 FROM ${PYTORCH_IMAGE} AS pytorch
 # Use cuDNN 9.29.0.40 instead of the base image's 9.28.0.42 by upgrading the Debian packages the base image installs
 # it with, from NVIDIA's CUDA repository. Remove this layer once the base image ships cuDNN 9.29 or later.
@@ -43,6 +46,9 @@ RUN CUDA_REPO="https://developer.download.nvidia.com/compute/cuda/repos/ubuntu$(
     rm -f /etc/apt/sources.list.d/nvidia-cuda.list /usr/share/keyrings/nvidia-cuda.asc && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
+
+# The NGC PyTorch base provides NCCL and the symmetric-memory headers for NCCL-EP.
+ARG TE_WITH_NCCL_EP=1
 
 FROM ${BASE_IMAGE} AS update_base_container
 
@@ -133,9 +139,6 @@ FROM update_base_container AS automodel_dep
 # Install TE
 ARG INSTALL_TE=True
 ARG TE_COMMIT=v2.21.0
-# CI enables NCCL-EP on the PyTorch image, which supplies NCCL >= 2.30.4
-# and the private symmetric-memory headers absent from public torch wheels.
-ARG TE_WITH_NCCL_EP=0
 # TE 2.19+ expands the 100 family target to 107a when CUDA 13.4+ is used.
 ARG TE_CUDA_ARCHS="80;90;100;120"
 ARG TE_BUILD_MAX_JOBS=8
@@ -389,7 +392,8 @@ RUN --mount=type=cache,target=/opt/uv_cache,sharing=locked \
 # dependency compilation. Ordinary Docker builds still build the stage above.
 FROM automodel_dependencies AS automodel_final
 ARG BASE_IMAGE=cuda
-ARG TE_WITH_NCCL_EP=0
+# A prebuilt dependency context needs the same explicit flag used to build it.
+ARG TE_WITH_NCCL_EP
 ARG RUNTIME_UID=65532
 ARG RUNTIME_GID=65532
 
@@ -451,7 +455,7 @@ RUN site_packages=$(python -c "import importlib.util, pathlib; spec = importlib.
 RUN mkdir -p /tmp/cuda-driver-stubs && \
     ln -s /usr/local/cuda/lib64/stubs/libcuda.so /tmp/cuda-driver-stubs/libcuda.so.1 && \
     LD_LIBRARY_PATH=/tmp/cuda-driver-stubs:${LD_LIBRARY_PATH} \
-        MAX_JOBS=2 python docker/common/verify_native_runtime.py --base-image "$BASE_IMAGE" --nccl-ep="$TE_WITH_NCCL_EP" && \
+        MAX_JOBS=2 python docker/common/verify_native_runtime.py --base-image "$BASE_IMAGE" --nccl-ep="${TE_WITH_NCCL_EP-0}" && \
     rm -rf /tmp/cuda-driver-stubs && \
     python -c "from _pytest.config import get_config; get_config().pluginmanager.load_setuptools_entrypoints('pytest11')"
 

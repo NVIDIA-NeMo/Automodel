@@ -93,3 +93,9 @@ repos:
         entry: python tools/lint_test_rendezvous.py
         files: '^tests/.*\.py$'
         types: [python]
+      - id: transformers-pin
+        name: "Require Transformers references to exist in the pinned release"
+        language: system
+        entry: python tools/lint_transformers_pin.py
+        files: '^(nemo_automodel|tests)/.*\.py$'
+        types: [python]

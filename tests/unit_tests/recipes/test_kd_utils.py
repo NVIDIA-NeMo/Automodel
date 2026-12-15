@@ -330,7 +330,7 @@ def test_tree_spec_round_trip_preserves_nested_tensor_leaves():
     assert rebuilt["count"] == 2
 
 
-def test_kd_mesh_bridge_builds_routes_and_moves_nested_values(monkeypatch):
+def test_kd_mesh_bridge_builds_routes(monkeypatch):
     student_replicas = [
         kd_utils._Replica((0,), 0, 0),
         kd_utils._Replica((1,), 1, 1),
@@ -350,8 +350,6 @@ def test_kd_mesh_bridge_builds_routes_and_moves_nested_values(monkeypatch):
     )
 
     bridge = kd_utils.KDMeshBridge(setups, device=torch.device("cpu"))
-    nested = {"tensor": torch.ones(2), "items": [torch.zeros(1), ("value",)]}
-    moved = bridge.move_to_device(nested)
 
     assert bridge.is_student
     assert not bridge.is_teacher
@@ -359,9 +357,6 @@ def test_kd_mesh_bridge_builds_routes_and_moves_nested_values(monkeypatch):
     assert [route.src for wave in bridge.input_routes for route in wave] == [0, 1]
     assert [route.src for wave in bridge.output_routes for route in wave] == [2, 2]
     assert groups == [(0, 1, 2, 3), (0, 1), (2, 3), (0, 2, 3), (2, 0), (1, 2, 3), (2, 1)]
-    assert moved is not nested
-    assert moved["tensor"].device.type == "cpu"
-    assert moved["items"][1] == ("value",)
 
 
 def test_kd_mesh_bridge_command_sync_and_non_dtensor_vocab(monkeypatch):

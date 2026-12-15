@@ -2324,6 +2324,20 @@ def _has_inner_mtp_head(model: "torch.nn.Module") -> bool:
     return any(name.rsplit(".", 1)[-1] == "mtp" for name, _ in named_modules())
 
 
+def _text_config_attributes(config: _CompositeConfig[_ModelConfig], text_config: _ModelConfig) -> list[str]:
+    """Return the attribute names to assign so that ``config.text_config`` changes.
+
+    ``text_config`` is usually a plain attribute. Some composite configs expose it as a
+    read-only property over another attribute (Nemotron-H Omni returns ``llm_config``);
+    then the attributes that hold ``text_config`` are assigned instead. Empty when no
+    attribute holds it.
+    """
+    prop = getattr(type(config), "text_config", None)
+    if not isinstance(prop, property) or prop.fset is not None:
+        return ["text_config"]
+    return [name for name, value in vars(config).items() if value is text_config]
+
+
 def config_without_unbuilt_mtp(config: Any, model: "torch.nn.Module") -> Any:
     """Drop MTP modules from ``config`` when the built ``model`` does not run an MTP head.
 
@@ -2343,7 +2357,8 @@ def config_without_unbuilt_mtp(config: Any, model: "torch.nn.Module") -> Any:
 
     Returns:
         ``config`` unchanged, or a shallow copy (with a copied ``text_config``) whose MTP
-        depth fields are zero. The input config is never modified.
+        depth fields are zero. The input config is never modified. When ``text_config`` is
+        a read-only property that no attribute backs, it is left as is and a warning says so.
     """
     mtp_config = getattr(model, "mtp_config", None)
     if mtp_config is not None:
@@ -2357,9 +2372,19 @@ def config_without_unbuilt_mtp(config: Any, model: "torch.nn.Module") -> Any:
     if text_config is not None and text_config is not config:
         new_text_config = _zero_mtp_depth_fields(text_config)
         if new_text_config is not text_config:
+            names = _text_config_attributes(config, text_config)
+            if not names:
+                warnings.warn(
+                    f"{type(config).__name__}.text_config is read-only and no attribute holds it, "
+                    "so the MTP modules it declares stay in the FLOPs count.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                return result
             if result is config:
                 result = copy.copy(config)
-            result.text_config = new_text_config
+            for name in names:
+                setattr(result, name, new_text_config)
     return result
 
 
