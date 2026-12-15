@@ -90,8 +90,29 @@ class Block(nn.Module):
         position_ids: torch.Tensor | None = None,
         **attn_kwargs: Any,
     ) -> torch.Tensor:
+        """Run one Qwen3-Next decoder block.
+
+        Args:
+            x: Hidden states of shape [batch, sequence, hidden] or [tokens, hidden].
+            freqs_cis: Rotary frequencies of shape [batch, sequence, rotary_dim] or [tokens, rotary_dim].
+            attention_mask: Optional validity/document mask of shape [batch, sequence] or
+                4D block-causal mask of shape [batch, 1, sequence, sequence].
+            padding_mask: Optional boolean padding mask of shape [batch, sequence].
+            position_ids: Optional token positions of shape [batch, sequence] or [axes, batch, sequence].
+            **attn_kwargs: Additional backend-specific attention arguments.
+
+        Returns:
+            Hidden states with the same shape and dtype as ``x``.
+        """
         if attention_mask is not None and padding_mask is None:
-            padding_mask = attention_mask.bool().logical_not()
+            if attention_mask.ndim <= 2:
+                # 1D/2D mask (standard or indexed packing mask): invert directly.
+                padding_mask = attention_mask.bool().logical_not()
+            else:
+                # 4D mask [B, 1, S, S] (e.g. from the sdpa packing collater):
+                # extract per-token padding from the diagonal (a token is padded
+                # if it cannot attend to itself).
+                padding_mask = attention_mask[:, 0].diagonal(dim1=-2, dim2=-1).bool().logical_not()
 
         if self.layer_type == "linear_attention":
             attn_out = self.linear_attn(
