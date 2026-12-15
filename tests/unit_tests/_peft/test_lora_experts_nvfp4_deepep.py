@@ -78,7 +78,7 @@ class MockDeepEPDispatcher:
 def _mirror_packed_into_(packed_module, experts) -> None:
     """Write random NVFP4 tensors into ``packed_module`` and the weights they decode to into ``experts``.
 
-    The packed tensors are generated directly; the floating-point reference then holds exactly the weights
+    The packed tensors are generated directly; the unquantized reference then holds exactly the weights
     the packed module computes with.
     """
     fill_packed_nvfp4(packed_module, torch.Generator().manual_seed(3))

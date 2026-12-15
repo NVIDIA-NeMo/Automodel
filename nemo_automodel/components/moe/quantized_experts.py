@@ -646,7 +646,7 @@ class NVFP4ExpertStorageMixin(PackedParameterProvider):
     (``GroupedExpertsNVFP4`` / ``GroupedExpertsDeepEPNVFP4``) for them. Their packed parameters are created
     empty, in the shapes and dtypes of a ModelOpt NVFP4 checkpoint; the standard base-checkpoint load fills them
     through the model's state-dict adapter (``set_expert_storage_format("nvfp4")`` maps the checkpoint's packed
-    expert tensors onto them). Floating-point weights are never quantized here. A LoRA module built from
+    expert tensors onto them). Unquantized weights are never quantized here. A LoRA module built from
     packed experts takes over their packed parameters.
     """
 
@@ -673,10 +673,10 @@ class NVFP4ExpertStorageMixin(PackedParameterProvider):
         return experts.get_parameter(cls.nvfp4_parameter_names(cls._NVFP4_BASE_NAMES[0])[0]).device
 
     def _share_base_projections(self, orig_module: "NVFP4ExpertStorageMixin") -> None:
-        """Stand in empty floating-point bases for the LoRA parent's constructor.
+        """Stand in empty unquantized bases for the LoRA parent's constructor.
 
         The parent constructor reads the dtype and device of the base projections for its adapters. Packed
-        experts have no floating-point base, so zero-size parameters on their device stand in until
+        experts have no unquantized base, so zero-size parameters on their device stand in until
         ``_adopt_nvfp4_storage`` takes over the packed parameters.
         """
         device = self._packed_device(orig_module)
@@ -685,7 +685,7 @@ class NVFP4ExpertStorageMixin(PackedParameterProvider):
             setattr(self, name, nn.Parameter(torch.empty(0, dtype=dtype, device=device), requires_grad=False))
 
     def _adopt_nvfp4_storage(self, orig_module: "NVFP4ExpertStorageMixin") -> None:
-        """Replace the floating-point bases with the packed parameters of ``orig_module``."""
+        """Replace the unquantized bases with the packed parameters of ``orig_module``."""
         self._validate_nvfp4_config()
         for name in self._NVFP4_BASE_NAMES:
             packed, scales, global_scale = (
@@ -697,7 +697,7 @@ class NVFP4ExpertStorageMixin(PackedParameterProvider):
 
     @torch.no_grad()
     def _create_nvfp4_storage(self) -> None:
-        """Replace the floating-point bases with empty packed parameters for the checkpoint load to fill.
+        """Replace the unquantized bases with empty packed parameters for the checkpoint load to fill.
 
         The parameters hold every routed expert in checkpoint orientation [experts, out, in] and are created on
         the default device of the calling context.
@@ -722,7 +722,7 @@ class NVFP4ExpertStorageMixin(PackedParameterProvider):
                 torch.zeros((experts, out_dim, in_dim // block), dtype=torch.float8_e4m3fn),
                 torch.zeros((experts, out_dim), dtype=torch.float32),
             )
-        # The shared expert initializer must skip the removed floating-point bases.
+        # The shared expert initializer must skip the removed unquantized bases.
         self._nvfp4_resident = True
 
     def _create_expert_biases(self) -> None:
@@ -792,13 +792,13 @@ class GroupedExpertsNVFP4(NVFP4ExpertStorageMixin, GroupedExperts):
     """
 
     def __init__(self, config: MoEConfig, backend: "BackendConfig | None" = None) -> None:
-        """Build the experts with empty packed storage in place of the floating-point base projections.
+        """Build the experts with empty packed storage in place of the unquantized base projections.
 
         Args:
             config: MoE configuration.
             backend: Backend configuration; ``backend.experts`` must be ``"torch_mm"``.
         """
-        # The parent allocates floating-point bases; on ``meta`` they cost nothing and are replaced below.
+        # The parent allocates unquantized bases; on ``meta`` they cost nothing and are replaced below.
         with torch.device("meta"):
             super().__init__(config, backend=backend)
         self._create_expert_biases()
@@ -980,11 +980,11 @@ class GroupedExpertsDeepEPNVFP4(NVFP4ExpertStorageMixin, GroupedExpertsDeepEP):
         dispatcher_share_token_dispatcher: bool = True,
         dispatcher_async_dispatch: bool = False,
     ) -> None:
-        """Build the experts with empty packed storage in place of the floating-point base projections.
+        """Build the experts with empty packed storage in place of the unquantized base projections.
 
         The arguments are those of ``GroupedExpertsDeepEP``.
         """
-        # The parent allocates floating-point bases; on ``meta`` they cost nothing and are replaced below.
+        # The parent allocates unquantized bases; on ``meta`` they cost nothing and are replaced below.
         with torch.device("meta"):
             super().__init__(
                 config,

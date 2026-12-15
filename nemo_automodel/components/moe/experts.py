@@ -2661,7 +2661,11 @@ class GroupedExpertsTE(nn.Module):
 
 @dataclass(frozen=True)
 class ExpertClasses:
-    """The classes ``MoE`` builds the routed experts of one layer from, one per backend."""
+    """The classes ``MoE`` builds the routed experts of one layer from, one per backend.
+
+    The default set, ``UNQUANTIZED_EXPERTS``, holds the weights as parameters in the model dtype (for example
+    BF16).
+    """
 
     local: type[GroupedExperts]
     """Torch experts without DeepEP-style dispatch."""
@@ -2671,7 +2675,7 @@ class ExpertClasses:
     """Transformer Engine experts."""
 
 
-FLOAT_EXPERTS = ExpertClasses(local=GroupedExperts, deepep=GroupedExpertsDeepEP, te=GroupedExpertsTE)
+UNQUANTIZED_EXPERTS = ExpertClasses(local=GroupedExperts, deepep=GroupedExpertsDeepEP, te=GroupedExpertsTE)
 
 
 def _init_weights(module, buffer_device: torch.device, init_std: float = 0.02):

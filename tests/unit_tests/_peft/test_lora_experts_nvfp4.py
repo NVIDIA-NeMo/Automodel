@@ -103,7 +103,7 @@ def _packed_experts(moe_config, device=None) -> GroupedExpertsNVFP4:
 def _mirror_packed_into_(packed_module, experts) -> None:
     """Write random NVFP4 tensors into ``packed_module`` and the weights they decode to into ``experts``.
 
-    The packed tensors are generated directly; the floating-point reference then holds exactly the weights
+    The packed tensors are generated directly; the unquantized reference then holds exactly the weights
     the packed module computes with.
     """
     fill_packed_nvfp4(packed_module, torch.Generator().manual_seed(3))
@@ -206,10 +206,10 @@ def test_patch_moe_module_wraps_packed_experts(moe_config, device):
         patched = patch_moe_module(packed, dim=8, alpha=16, expert_weight_format=expert_weight_format)
         assert isinstance(patched, GroupedExpertsLoRANVFP4)
         assert patched.gate_and_up_projs_nvfp4.data_ptr() == packed.gate_and_up_projs_nvfp4.data_ptr()
-    floating = patch_moe_module(
+    unquantized = patch_moe_module(
         _materialized_experts(moe_config, device), dim=8, alpha=16, expert_weight_format="nvfp4"
     )
-    assert type(floating) is GroupedExpertsLoRA
+    assert type(unquantized) is GroupedExpertsLoRA
     with pytest.raises(ValueError, match="cannot wrap experts that hold NVFP4"):
         patch_moe_module(packed, dim=8, alpha=16, expert_weight_format="mxfp4")
     with pytest.raises(ValueError, match="'nvfp4'"):
@@ -272,24 +272,24 @@ def test_adapter_reads_the_packed_layout_for_model_built_experts(moe_config, lor
     with torch.device("meta"):
         experts = _packed_experts(moe_config)
         model = _TinyModel(patch_moe_module(experts) if lora else experts)
-        floating = _TinyModel(GroupedExperts(moe_config))
+        unquantized = _TinyModel(GroupedExperts(moe_config))
     prepare_nvfp4_expert_load(model, None)
-    prepare_nvfp4_expert_load(floating, None)
+    prepare_nvfp4_expert_load(unquantized, None)
     assert model.state_dict_adapter.expert_storage_format == "nvfp4"
-    assert floating.state_dict_adapter.expert_storage_format == "bf16"
+    assert unquantized.state_dict_adapter.expert_storage_format == "bf16"
     with pytest.raises(NotImplementedError, match="ExpertCheckpointLayout"):
         prepare_nvfp4_expert_load(_TinyModel(experts, adapter=False), None)
 
 
 def test_deprecated_recipe_key_only_asserts_that_the_model_built_packed_experts(moe_config, caplog):
-    """``peft.expert_weight_format: nvfp4`` converts nothing: it is refused for a floating-point model."""
+    """``peft.expert_weight_format: nvfp4`` converts nothing: it is refused for an unquantized model."""
     kwargs = dict(has_peft=True, device_mesh=None, ep_size=1, pp_size=1, loads_base_checkpoint=True)
     with torch.device("meta"):
         packed = _TinyModel(_packed_experts(moe_config))
-        floating = _TinyModel(GroupedExperts(moe_config))
-    validate_packed_nvfp4_experts(floating, nvfp4_requested=False, **kwargs)
+        unquantized = _TinyModel(GroupedExperts(moe_config))
+    validate_packed_nvfp4_experts(unquantized, nvfp4_requested=False, **kwargs)
     with pytest.raises(ValueError, match="the model built no packed NVFP4 experts"):
-        validate_packed_nvfp4_experts(floating, nvfp4_requested=True, **kwargs)
+        validate_packed_nvfp4_experts(unquantized, nvfp4_requested=True, **kwargs)
     with caplog.at_level("WARNING"):
         validate_packed_nvfp4_experts(packed, nvfp4_requested=False, **kwargs)
     assert "deprecated" not in caplog.text

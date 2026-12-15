@@ -50,7 +50,7 @@ class GroupedExpertsLoRANVFP4(NVFP4ExpertStorageMixin, GroupedExpertsLoRA):
     optional expert biases) remain in floating point.
 
     The packed base weights are created empty and filled by the standard base-checkpoint load from the
-    NVFP4 checkpoint through the model's state-dict adapter; floating-point weights are not quantized.
+    NVFP4 checkpoint through the model's state-dict adapter; unquantized weights are not converted.
     """
 
     def __init__(
@@ -259,7 +259,7 @@ class GroupedExpertsDeepEPLoRANVFP4(NVFP4ExpertStorageMixin, GroupedExpertsDeepE
 
     The DeepEP parent always uses native grouped MM.
     The packed bases are created empty and filled by the standard base-checkpoint load through the
-    model's state-dict adapter; floating-point weights are not quantized.
+    model's state-dict adapter; unquantized weights are not converted.
     """
 
     def __init__(

@@ -515,7 +515,7 @@ def test_quantization_config_decides_which_layers_hold_packed_experts(beam_confi
     """The checkpoint's quantization block, not a recipe key, selects packed expert storage per layer."""
     assert nvfp4_expert_layers(beam_config) == []
     assert nvfp4_expert_layers(_nvfp4_config(beam_config)) == list(MOE_LAYERS)
-    # A layer whose experts the export leaves unquantized keeps floating-point experts.
+    # A layer whose experts the export leaves unquantized keeps unquantized experts.
     mixed = _nvfp4_config(beam_config, ignore=("model.layers.2.*",))
     assert nvfp4_expert_layers(mixed) == [1, 3]
     with torch.device("meta"):
@@ -527,7 +527,7 @@ def test_quantization_config_decides_which_layers_hold_packed_experts(beam_confi
         GroupedExpertsNVFP4,
     ]
     assert all(type(unquantized.model.layers[str(layer)].mlp.experts) is GroupedExperts for layer in MOE_LAYERS)
-    # No floating-point base projection exists in a packed layer, and the adapter expects its packed tensors.
+    # No unquantized base projection exists in a packed layer, and the adapter expects its packed tensors.
     assert not hasattr(model.model.layers["1"].mlp.experts, "gate_and_up_projs")
     expected = model.state_dict_adapter.expected_expert_tensors()
     assert "model.layers.1.mlp.experts.0.gate_proj.weight_scale" in expected

@@ -25,7 +25,7 @@ from nemo_automodel.components.models.common import BackendConfig, initialize_li
 from nemo_automodel.components.models.muse_spark.config import MuseSpark1xOmniConfig
 from nemo_automodel.components.models.muse_spark.quantization import nvfp4_expert_layers
 from nemo_automodel.components.moe.config import MoEConfig
-from nemo_automodel.components.moe.experts import FLOAT_EXPERTS
+from nemo_automodel.components.moe.experts import UNQUANTIZED_EXPERTS
 from nemo_automodel.components.moe.layers import FakeBalancedGate, Gate, MoE
 from nemo_automodel.components.moe.quantized_experts import NVFP4_EXPERTS
 
@@ -710,7 +710,7 @@ class MuseSparkMoE(MoE):
         backend: BackendConfig,
     ) -> None:
         # The checkpoint's quantization config says which layers store their routed experts as NVFP4.
-        expert_classes = NVFP4_EXPERTS if layer_idx in nvfp4_expert_layers(config) else FLOAT_EXPERTS
+        expert_classes = NVFP4_EXPERTS if layer_idx in nvfp4_expert_layers(config) else UNQUANTIZED_EXPERTS
         super().__init__(moe_config, backend, expert_classes=expert_classes)
         # Expert activation is another pure compiled island. Keep the router,
         # dispatch/combine, and expert GEMMs under their existing AC policy.

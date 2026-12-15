@@ -2048,18 +2048,18 @@ class TestExpertClasses:
         with patch("nemo_automodel.components.moe.layers.get_world_size_safe", return_value=4):
             with torch.device("meta"):
                 packed = MoE(moe_config, backend, expert_classes=NVFP4_EXPERTS)
-                floating = MoE(moe_config, backend)
+                unquantized = MoE(moe_config, backend)
         expected, default = (
             (GroupedExpertsNVFP4, GroupedExperts)
             if dispatcher == "torch"
             else (GroupedExpertsDeepEPNVFP4, GroupedExpertsDeepEP)
         )
         assert type(packed.experts) is expected
-        assert type(floating.experts) is default
+        assert type(unquantized.experts) is default
         assert not hasattr(packed.experts, "gate_and_up_projs")
 
     def test_a_dispatcher_that_builds_its_own_experts_is_refused(self, moe_config):
-        """MoK builds its own floating-point experts: a layer whose checkpoint stores them packed cannot use it."""
+        """MoK builds its own unquantized experts: a layer whose checkpoint stores them packed cannot use it."""
         from nemo_automodel.components.moe.quantized_experts import NVFP4_EXPERTS
 
         class OtherExperts(torch.nn.Module):

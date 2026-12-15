@@ -33,7 +33,7 @@ EXPERTS = 4
 EXPERT_DIM = 16  # pooled expert width: contraction dim of gate/up, output rows of down
 INTER = 32  # expert intermediate width: contraction dim of down, output rows of gate and of up
 LAYERS = 4
-# The release leaves the experts of its first and last decoder layer in floating point.
+# The release leaves the experts of its first and last decoder layer unquantized.
 FLOAT_LAYERS = [0, 3]
 PACKED_LAYERS = [1, 2]
 HF_LAYER = "model.language_model.layers.{}.mlp.experts."
@@ -272,7 +272,7 @@ def test_checkpoint_check_accepts_the_release_layout(tmp_path: Path) -> None:
         ),
         (1, "gate_up_proj_weight_scale_2", torch.ones(EXPERTS), "8 value"),
         (1, "down_proj_weight_scale_2", None, "are not in the checkpoint"),
-        # Floating-point experts in a layer the quantization config makes NVFP4.
+        # Unquantized experts in a layer the quantization config makes NVFP4.
         (2, "gate_up_proj", torch.zeros(EXPERTS, 2 * INTER, EXPERT_DIM, dtype=torch.bfloat16), "expects dtype U8"),
     ],
 )

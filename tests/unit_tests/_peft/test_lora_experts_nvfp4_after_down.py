@@ -62,7 +62,7 @@ _E2M1_MAGNITUDES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 PackedExperts = (
     GroupedExpertsNVFP4 | GroupedExpertsDeepEPNVFP4 | GroupedExpertsLoRANVFP4 | GroupedExpertsDeepEPLoRANVFP4
 )
-# "frozen": packed experts without adapters. "lora": LoRA over floating-point experts, which become packed.
+# "frozen": packed experts without adapters. "lora": LoRA over unquantized experts, which become packed.
 # "packed-lora": LoRA over experts that are already packed, as a model that reads a quantized checkpoint
 # builds them; this goes through ``patch_moe_module`` with the default expert_weight_format.
 PACKED_CLASSES: dict[str, type[PackedExperts]] = {

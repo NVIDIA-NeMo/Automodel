@@ -24,7 +24,7 @@ from nemo_automodel.components.distributed.init_utils import get_world_size_safe
 from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.experts import (
-    FLOAT_EXPERTS,
+    UNQUANTIZED_EXPERTS,
     ExpertClasses,
     GroupedExperts,
     GroupedExpertsDeepEP,
@@ -868,7 +868,9 @@ class MoE(nn.Module):
         shared_experts (nn.Module): Shared experts applied to all inputs.
     """
 
-    def __init__(self, config: MoEConfig, backend: BackendConfig, *, expert_classes: ExpertClasses = FLOAT_EXPERTS):
+    def __init__(
+        self, config: MoEConfig, backend: BackendConfig, *, expert_classes: ExpertClasses = UNQUANTIZED_EXPERTS
+    ):
         """
         Initializes the MoE module.
 
@@ -932,7 +934,7 @@ class MoE(nn.Module):
 
         classes = (expert_classes.local, expert_classes.deepep, expert_classes.te)
         # Avoid reflection: the MoK branch above builds its own experts, whatever set the layer was given.
-        if expert_classes != FLOAT_EXPERTS and not isinstance(self.experts, classes):
+        if expert_classes != UNQUANTIZED_EXPERTS and not isinstance(self.experts, classes):
             raise NotImplementedError(
                 f"This layer's routed experts are built as {', '.join(cls.__name__ for cls in classes)}; the "
                 f"'{backend.dispatcher}' dispatcher builds {type(self.experts).__name__}."

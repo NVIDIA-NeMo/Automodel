@@ -59,10 +59,10 @@ class ExpertTensorSpec:
 class ExpertCheckpointLayout(ABC):
     """State-dict adapter of a model that builds packed NVFP4 experts for the layers its checkpoint quantizes.
 
-    The base-checkpoint load converts dtypes on the way, so floating-point weights read into packed experts
+    The base-checkpoint load converts dtypes on the way, so unquantized weights read into packed experts
     could load without an error. The adapter states the packed tensors the model reads, and the safetensors
-    headers are compared with them before the load. Floating-point layers are not listed: codes have half the
-    columns of the floating-point weight, so the load itself refuses them.
+    headers are compared with them before the load. Unquantized layers are not listed: codes have half the
+    columns of the unquantized weight, so the load itself refuses them.
     """
 
     @abstractmethod

@@ -34,7 +34,7 @@ To train the same adapters against the frozen experts of an NVFP4 checkpoint ins
 uv run automodel --nproc-per-node=8 examples/llm_finetune/beam/beam_1_0_501b_a23b_tulu3_lora_nvfp4_ep8.yaml
 ```
 
-The model reads the checkpoint's `quantization_config` and builds packed storage for the routed experts it lists as quantized, so the packed FP4 expert weights, their E4M3 block scales, and per-tensor scales load as stored. No recipe key selects the format. The packed format uses 0.56 bytes per expert parameter instead of 2 bytes. The grouped expert GEMMs dequantize the weights, so no FP4 tensor cores are needed, and the adapters train against the same expert weights that an NVFP4 inference engine serves. The rest of the checkpoint (dense projections, attention, router, norms, and embeddings) stays in floating point and loads as usual.
+The model reads the checkpoint's `quantization_config` and builds packed storage for the routed experts it lists as quantized, so the packed FP4 expert weights, their E4M3 block scales, and per-tensor scales load as stored. No recipe key selects the format. The packed format uses 0.56 bytes per expert parameter instead of 2 bytes. The grouped expert GEMMs dequantize the weights, so no FP4 tensor cores are needed, and the adapters train against the same expert weights that an NVFP4 inference engine serves. The rest of the checkpoint (dense projections, attention, router, norms, and embeddings) stays unquantized and loads as usual.
 
 This format has the following requirements:
 

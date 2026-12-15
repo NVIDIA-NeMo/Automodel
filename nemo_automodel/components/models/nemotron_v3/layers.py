@@ -30,7 +30,7 @@ from nemo_automodel.components.models.common import (
     initialize_rms_norm_module,
 )
 from nemo_automodel.components.models.nemotron_v3.quantization import nvfp4_expert_layers
-from nemo_automodel.components.moe.experts import FLOAT_EXPERTS
+from nemo_automodel.components.moe.experts import UNQUANTIZED_EXPERTS
 from nemo_automodel.components.moe.layers import MoE
 from nemo_automodel.components.moe.quantized_experts import NVFP4_EXPERTS
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
@@ -768,7 +768,7 @@ class NemotronV3Block(nn.Module):
                 backend.gate_precision = torch.float32
 
             # The checkpoint's quantization config says which layers store their routed experts as NVFP4.
-            expert_classes = NVFP4_EXPERTS if layer_idx in nvfp4_expert_layers(config) else FLOAT_EXPERTS
+            expert_classes = NVFP4_EXPERTS if layer_idx in nvfp4_expert_layers(config) else UNQUANTIZED_EXPERTS
             self.mixer = MoE(moe_config, backend, expert_classes=expert_classes)
         else:
             raise ValueError(f"Invalid block_type: {self.block_type}")

@@ -1607,9 +1607,9 @@ def test_instantiate_pipeline_forwards_per_edge_p2p(config_kwargs, expected):
 
 
 def test_nvfp4_key_without_a_base_checkpoint_load_is_refused() -> None:
-    """``peft.expert_weight_format: nvfp4`` on real floating-point weights with ``load_base_model=False``.
+    """``peft.expert_weight_format: nvfp4`` on real unquantized weights with ``load_base_model=False``.
 
-    Nothing quantizes floating-point weights to NVFP4, so the experts must not be replaced by empty packed
+    Nothing quantizes unquantized weights to NVFP4, so the experts must not be replaced by empty packed
     storage that forward would read as zeros.
     """
     from transformers.models.qwen3_moe.configuration_qwen3_moe import Qwen3MoeConfig

@@ -679,7 +679,7 @@ def patch_moe_module(
             precision, including FP32. "mxfp4"
             stores frozen bases as fp4-e2m1 + e8m0 block scales. Meta experts receive
             packed placeholders for direct checkpoint loading; already materialized
-            weights are quantized in place of the floating-point base. Experts that
+            weights are quantized in place of the unquantized base. Experts that
             the model built packed for an NVFP4 checkpoint keep that storage whatever
             this value is, except "mxfp4", which is refused. "nvfp4" converts nothing:
             it is deprecated and only asserts, when the model is set up, that the model
@@ -697,7 +697,7 @@ def patch_moe_module(
         lora_dim=dim, alpha=alpha, lora_A_init_method=lora_A_init_method, lora_dtype=lora_dtype
     )
     mxfp4 = expert_weight_format == "mxfp4"
-    # Experts arrive here in floating point or NVFP4-packed (a model builds packed experts for a checkpoint
+    # Experts arrive here unquantized or NVFP4-packed (a model builds packed experts for a checkpoint
     # that stores them as NVFP4); a packed module can only be wrapped by the NVFP4 LoRA classes.
     nvfp4 = isinstance(orig_module, NVFP4ExpertStorageMixin)
     if nvfp4 and mxfp4:

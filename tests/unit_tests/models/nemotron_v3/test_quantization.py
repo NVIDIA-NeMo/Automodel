@@ -91,7 +91,7 @@ def test_mixed_checkpoint_builds_packed_experts_and_names_their_checkpoint_tenso
     assert expected[f"{prefix}.weight"] == ExpertTensorSpec(dtypes=("U8", "I8"), shape=(inter, hidden // 2))
     assert expected[f"{prefix}.weight_scale"] == ExpertTensorSpec(dtypes=("F8_E4M3",), shape=(inter, hidden // 16))
     assert expected[f"{prefix}.weight_scale_2"] == ExpertTensorSpec(dtypes=("F32",), num_values=1)
-    # A floating-point checkpoint: floating-point experts, and no tensor the load has to find packed.
+    # An unquantized checkpoint: unquantized experts, and no tensor the load has to find packed.
     unquantized = _model("torch", quantized=False)
     assert type(unquantized.model.layers["0"].mixer.experts) is GroupedExperts
     assert unquantized.state_dict_adapter.expected_expert_tensors() == {}
