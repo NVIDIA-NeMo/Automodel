@@ -14,24 +14,20 @@
 
 import logging
 import re
-from collections.abc import Iterator
-from functools import partial
 from typing import Any, Optional
 
 import torch
 from torch.distributed.device_mesh import DeviceMesh
 
-from nemo_automodel.components.checkpoint.state_dict_adapter import CheckpointLoadPart, StateDictAdapter
+from nemo_automodel.components.checkpoint.state_dict_adapter import StateDictAdapter
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.nvfp4_state_dict import ModelOptNVFP4StateDictMixin
-from nemo_automodel.components.moe.state_dict_utils import is_dtensor
 
 logger = logging.getLogger(__name__)
 
 _MAMBA_FP32_PARAMS_TO_BARE = re.compile(r"(\.mixer)\._fp32_params\.")
 _MAMBA_FP32_PARAM_NAMES = ("A_log", "dt_bias", "D")
-_BACKBONE_LAYER_KEY = re.compile(r"^model\.layers\.(\d+)\.")
 
 
 def _strip_mamba_fp32_holder_key(key: str) -> str:
@@ -62,48 +58,6 @@ def _upcast_mamba_fp32_state_tensor(key: str, value: Any) -> Any:
     if _is_mamba_fp32_state_key(key) and isinstance(value, torch.Tensor) and value.dtype.is_floating_point:
         return value.to(torch.float32)
     return value
-
-
-def _shares_storage(first: torch.Tensor, second: torch.Tensor) -> bool:
-    """Tell whether two tensors are backed by the same memory.
-
-    Args:
-        first: Tensor of arbitrary shape and dtype; a DTensor is compared through its local shard.
-        second: Tensor of arbitrary shape and dtype; a DTensor is compared through its local shard.
-
-    Returns:
-        ``True`` when both use one storage, as a view and its base do; ``False`` for an empty ``first``.
-    """
-    first = first.to_local() if is_dtensor(first) else first
-    second = second.to_local() if is_dtensor(second) else second
-    return first.numel() > 0 and first.untyped_storage().data_ptr() == second.untyped_storage().data_ptr()
-
-
-@torch.no_grad()
-def _finish_checkpoint_load_part(
-    adapter: "NemotronV3StateDictAdapter",
-    checkpoint_tensors: dict[str, torch.Tensor],
-    targets: dict[str, torch.Tensor],
-) -> None:
-    """Convert one loaded part with ``from_hf`` and install what DCP did not write into model storage.
-
-    Args:
-        adapter: Adapter whose ``from_hf`` maps the part back to native names and layouts.
-        checkpoint_tensors: Checkpoint names mapped to the destinations DCP has filled, in checkpoint layout. Per
-            routed expert and projection: ``weight`` ``uint8`` [out, in / 2], ``weight_scale`` ``float8_e4m3fn``
-            [out, in / 16] and ``weight_scale_2`` ``float32`` 0-dim. Every other tensor has the shape of its model
-            tensor. Destinations that are the model tensors or views of them alias ``targets``; the
-            ``weight_scale_2`` scalars have storage of their own. The mapping is not modified.
-        targets: Native names mapped to this part's final model tensors, which are mutated in place. Packed expert
-            tensors are ``*_nvfp4`` ``uint8`` [experts, out, in / 2], ``*_scales`` ``float8_e4m3fn``
-            [experts, out, in / 16] and ``*_global`` ``float32`` [experts, out]; a DTensor is written through its
-            local shard.
-    """
-    for model_key, value in adapter.from_hf(dict(checkpoint_tensors)).items():
-        target = targets[model_key]
-        if not _shares_storage(value, target):
-            target = target.to_local() if is_dtensor(target) else target
-            target.copy_(value.to_local() if is_dtensor(value) else value)
 
 
 class NemotronV3StateDictAdapter(ModelOptNVFP4StateDictMixin, StateDictAdapter):
@@ -243,96 +197,6 @@ class NemotronV3StateDictAdapter(ModelOptNVFP4StateDictMixin, StateDictAdapter):
             lambda match: f"{match.group('outer') or ''}model.",
             key,
         )
-
-    def iter_checkpoint_load_parts(
-        self,
-        model_state_dict: dict[str, torch.Tensor],
-        device_mesh: DeviceMesh | None = None,
-    ) -> Iterator[CheckpointLoadPart] | None:
-        """Load a single-GPU ModelOpt NVFP4 checkpoint one backbone layer at a time.
-
-        A model with NVFP4-resident experts stores the checkpoint's own values, so nothing is dequantized: DCP writes
-        the packed codes and block scales of the routed experts, the ModelOpt projections and the unquantized tensors
-        straight into model storage. Only the per-tensor expert scales are converted, from one scalar per expert and
-        projection to one value per output row, and a part holds its layer's scalars until ``from_hf`` has expanded
-        them. With the packed experts on a GPU or held as DTensors, the load therefore never holds a converted copy
-        of the checkpoint in host memory. Packed experts in plain CPU tensors are, one layer at a time, also
-        stacked by ``from_hf`` and copied back. Backend bookkeeping entries ending in ``_extra_state`` are not
-        checkpoint tensors and keep their initialized values.
-
-        Checkpoint tensors are named as this adapter exports them, as in the direct DCP load, and a checkpoint
-        without one of them fails the load. Distributed loads already use rank-local DCP destinations and keep
-        that path.
-
-        Args:
-            model_state_dict: Native names mapped to final model tensors on their final devices. Packed expert
-                tensors are ``*_nvfp4`` ``uint8`` [experts, out, in / 2], ``*_scales`` ``float8_e4m3fn``
-                [experts, out, in / 16] and ``*_global`` ``float32`` [experts, out]; they may be DTensors of one
-                rank. Every other tensor has the shape of its checkpoint tensor. The tensors are filled in place.
-            device_mesh: Optional expert-parallel mesh. A non-``None`` mesh disables this single-device path.
-
-        Returns:
-            One part for the tensors outside the backbone layers followed by one part per backbone layer, or ``None``
-            when the experts are not NVFP4-resident, the load is distributed, or the model has MTP layers.
-        """
-        if self.expert_storage_format != "nvfp4" or device_mesh is not None:
-            return None
-        if torch.distributed.is_initialized() and torch.distributed.get_world_size() != 1:
-            return None
-        if any(model_key.startswith("mtp.") for model_key in model_state_dict):
-            return None
-        return self._iter_checkpoint_load_parts(model_state_dict)
-
-    def _iter_checkpoint_load_parts(self, model_state_dict: dict[str, torch.Tensor]) -> Iterator[CheckpointLoadPart]:
-        """Build the load parts of a model with NVFP4-resident experts.
-
-        Args:
-            model_state_dict: Native names mapped to final model tensors. Packed expert tensors are ``*_nvfp4``
-                ``uint8`` [experts, out, in / 2], ``*_scales`` ``float8_e4m3fn`` [experts, out, in / 16] and
-                ``*_global`` ``float32`` [experts, out], plain or DTensors of one rank; every other tensor has
-                the shape of its checkpoint tensor. DCP writes into them through the yielded destinations.
-
-        Yields:
-            The part of the tensors outside the backbone layers, then one part per backbone layer. The destinations
-            come from ``convert_single_tensor_to_hf(..., for_checkpoint_load=True)``: per routed expert and
-            projection, views [out, in / 2] and [out, in / 16] into the packed tensors and a new 0-dim ``float32``
-            scale; for every other tensor, the model tensor itself. Destinations that do not use model storage are
-            reported as temporary and live until the part's finish callback returns.
-        """
-        grouped_model_keys: dict[int | None, list[str]] = {None: []}
-        for model_key in model_state_dict:
-            layer_match = _BACKBONE_LAYER_KEY.match(model_key)
-            layer_idx = None if layer_match is None else int(layer_match.group(1))
-            grouped_model_keys.setdefault(layer_idx, []).append(model_key)
-
-        for model_keys in grouped_model_keys.values():
-            if not model_keys:
-                continue
-            checkpoint_tensors: dict[str, torch.Tensor] = {}
-            temporary_checkpoint_keys: set[str] = set()
-            for model_key in model_keys:
-                if model_key.endswith("_extra_state"):
-                    continue
-                target = model_state_dict[model_key]
-                for checkpoint_key, destination in self.convert_single_tensor_to_hf(
-                    model_key, target, for_checkpoint_load=True
-                ):
-                    checkpoint_tensors[checkpoint_key] = destination
-                    if not _shares_storage(destination, target):
-                        temporary_checkpoint_keys.add(checkpoint_key)
-
-            yield CheckpointLoadPart(
-                checkpoint_tensors=checkpoint_tensors,
-                model_keys=frozenset(model_keys),
-                temporary_checkpoint_keys=frozenset(temporary_checkpoint_keys),
-                finish=partial(
-                    _finish_checkpoint_load_part,
-                    self,
-                    checkpoint_tensors,
-                    {model_key: model_state_dict[model_key] for model_key in model_keys},
-                ),
-            )
-            del checkpoint_tensors, temporary_checkpoint_keys
 
     def to_hf(self, state_dict: dict[str, Any], exclude_key_regex: str | None = None, **kwargs) -> dict[str, Any]:
         """Convert from internal model state dict to HuggingFace format.
