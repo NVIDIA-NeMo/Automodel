@@ -2056,8 +2056,20 @@ class TestNamedExpertClasses:
         assert not hasattr(packed.experts, "gate_and_up_projs")
 
     def test_backends_without_the_named_classes_are_refused(self, moe_config):
+        """Transformer Engine experts hold floating-point weights: a packed layer cannot use them."""
         from nemo_automodel.components.moe.quantized_experts import GroupedExpertsDeepEPNVFP4, GroupedExpertsNVFP4
 
-        backend = BackendConfig(linear="torch", rms_norm="torch", experts="mok", dispatcher="torch")
-        with torch.device("meta"), pytest.raises(NotImplementedError, match="backend.experts='torch_mm'"):
-            MoE(moe_config, backend, experts_cls=GroupedExpertsNVFP4, deepep_experts_cls=GroupedExpertsDeepEPNVFP4)
+        class OtherExperts(torch.nn.Module):
+            def __init__(self, config, **kwargs):
+                super().__init__()
+
+        backend = BackendConfig(linear="torch", rms_norm="torch", experts="te", dispatcher="hybridep")
+        named = dict(experts_cls=GroupedExpertsNVFP4, deepep_experts_cls=GroupedExpertsDeepEPNVFP4)
+        with (
+            patch("nemo_automodel.components.moe.layers.get_world_size_safe", return_value=4),
+            patch("nemo_automodel.components.moe.layers.GroupedExpertsTE", OtherExperts),
+            torch.device("meta"),
+        ):
+            assert type(MoE(moe_config, backend).experts) is OtherExperts
+            with pytest.raises(NotImplementedError, match="this setup builds OtherExperts"):
+                MoE(moe_config, backend, **named)
