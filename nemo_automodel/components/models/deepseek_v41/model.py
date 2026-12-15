@@ -70,7 +70,7 @@ from nemo_automodel.components.models.common.utils import (
     cast_model_to_dtype,
 )
 from nemo_automodel.components.models.deepseek_v4.config import DeepseekV4Config
-from nemo_automodel.components.models.deepseek_v4.model import DeepseekV4VisionGate
+from nemo_automodel.components.models.deepseek_v4.model import DeepseekV4VisionGate, replace_moe_gate
 from nemo_automodel.components.models.deepseek_v41.attention import (
     DeepseekV41Attention,
     DeepseekV41AttentionState,
@@ -139,11 +139,14 @@ class DeepseekV41Block(nn.Module):
         # As in DeepSeek-V4, BackendConfig.fake_balanced_gate keeps the
         # FakeBalancedGate that MoE built (benchmark forced balance).
         if not backend.fake_balanced_gate:
-            self.ffn.gate = DeepseekV4VisionGate(
-                DeepseekV4Config(vocab_size=config.vocab_size),
-                moe_config,
-                gate_precision=torch.float32,
-                hash_routing=False,
+            replace_moe_gate(
+                self.ffn,
+                DeepseekV4VisionGate(
+                    DeepseekV4Config(vocab_size=config.vocab_size),
+                    moe_config,
+                    gate_precision=torch.float32,
+                    hash_routing=False,
+                ),
             )
         norm = (
             partial(initialize_rms_norm_module, "te", device=self.attn.wq_a.weight.device)
