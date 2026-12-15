@@ -126,10 +126,7 @@ class TestCheckDeltalakeAvailable:
         assert isinstance(result, bool)
 
 
-@pytest.mark.skipif(
-    not _deltalake_available(),
-    reason="deltalake package not installed"
-)
+@pytest.mark.skipif(not _deltalake_available(), reason="deltalake package not installed")
 class TestDeltaLakeIterator:
     """Tests for the DeltaLakeIterator class (requires deltalake)."""
 
@@ -192,7 +189,7 @@ class TestDeltaLakeDataset:
             mock_iter.shard.assert_called_once_with(4, 1)
 
     def test_shuffle_returns_self(self):
-        """Test that shuffle() returns self and wraps iterator with ReservoirSampler."""
+        """Test that shuffle() returns self and iteration goes through a ReservoirSampler."""
         from nemo_automodel.components.datasets.llm.delta_lake_dataset import DeltaLakeDataset
 
         with patch("nemo_automodel.components.datasets.llm.delta_lake_dataset.DeltaLakeIterator") as MockIter:
@@ -201,15 +198,23 @@ class TestDeltaLakeDataset:
 
             # Important: patch the symbol used inside delta_lake_dataset (module alias), not the origin
             with patch("nemo_automodel.components.datasets.llm.delta_lake_dataset.ReservoirSampler") as MockRS:
-                sentinel = object()
-                MockRS.return_value = sentinel
+                MockRS.return_value = iter([{"id": 0}])
 
                 ds = DeltaLakeDataset("delta:///fake/table")
 
                 result = ds.shuffle(buffer_size=1000, seed=42)
                 assert result is ds
-                assert ds._data_iterator is sentinel
+                assert ds._data_iterator is mock_iter
+                assert [row for row in ds] == [{"id": 0}]
                 MockRS.assert_called_once_with(mock_iter, 1000, 42)
+
+    def test_shuffle_rejects_non_positive_buffer_size(self):
+        from nemo_automodel.components.datasets.llm.delta_lake_dataset import DeltaLakeDataset
+
+        with patch("nemo_automodel.components.datasets.llm.delta_lake_dataset.DeltaLakeIterator"):
+            ds = DeltaLakeDataset("delta:///fake/table")
+            with pytest.raises(ValueError, match="buffer_size"):
+                ds.shuffle(buffer_size=0, seed=0)
 
     def test_set_epoch(self):
         """Test that set_epoch() updates the epoch."""
@@ -281,6 +286,46 @@ class TestDeltaLakeIteratorSharding:
                     seen.extend(row["id"] for row in ds)
         assert sorted(seen) == list(range(0, 20, 2))
 
+    def _shuffled_dataset(self, seed=0):
+        from nemo_automodel.components.datasets.llm import delta_lake_dataset
+
+        with patch.object(delta_lake_dataset, "_check_delta_reader_available", return_value=True):
+            ds = delta_lake_dataset.DeltaLakeDataset(table_path="/fake/table")
+        return ds.shuffle(buffer_size=8, seed=seed)
+
+    def test_set_epoch_reshuffles(self):
+        # The iterable column-mapped dataset calls set_epoch before every repeated pass; each pass
+        # must see a new order, and the same epoch must reproduce the same order.
+        ds = self._shuffled_dataset()
+        _, rows_patch = self._iterator(32)
+        with rows_patch:
+            epoch0 = [row["id"] for row in ds]
+            ds.set_epoch(1)
+            epoch1 = [row["id"] for row in ds]
+            ds.set_epoch(0)
+            epoch0_again = [row["id"] for row in ds]
+        assert sorted(epoch0) == sorted(epoch1) == list(range(32))
+        assert epoch0 != epoch1
+        assert epoch0 == epoch0_again
+
+    def test_epoch_reshuffle_is_deterministic_across_instances(self):
+        orders = []
+        for _ in range(2):
+            ds = self._shuffled_dataset(seed=7)
+            ds.set_epoch(3)
+            _, rows_patch = self._iterator(32)
+            with rows_patch:
+                orders.append([row["id"] for row in ds])
+        assert orders[0] == orders[1]
+
+    def test_shard_after_shuffle(self):
+        ds = self._shuffled_dataset()
+        ds.shard(2, 1)
+        _, rows_patch = self._iterator(20)
+        with rows_patch:
+            ids = [row["id"] for row in ds]
+        assert sorted(ids) == list(range(1, 20, 2))
+
 
 class TestLimitedDeltaLakeDataset:
     """Tests for the _LimitedDeltaLakeDataset class."""
@@ -291,12 +336,16 @@ class TestLimitedDeltaLakeDataset:
 
         # Create a mock base dataset
         mock_base = MagicMock()
-        mock_base.__iter__ = MagicMock(return_value=iter([
-            {"col": "a"},
-            {"col": "b"},
-            {"col": "c"},
-            {"col": "d"},
-        ]))
+        mock_base.__iter__ = MagicMock(
+            return_value=iter(
+                [
+                    {"col": "a"},
+                    {"col": "b"},
+                    {"col": "c"},
+                    {"col": "d"},
+                ]
+            )
+        )
 
         limited = _LimitedDeltaLakeDataset(mock_base, 2)
         results = list(limited)
@@ -433,7 +482,11 @@ class TestDeltaLakeSqlQueryExecution:
         fake_databricks.sql = FakeSql()
 
         query = "SELECT 1 AS a, 2 AS b"
-        storage_opts = {"DATABRICKS_HOST": "https://workspace", "DATABRICKS_TOKEN": "dapi...", "DATABRICKS_HTTP_PATH": "/sql"}
+        storage_opts = {
+            "DATABRICKS_HOST": "https://workspace",
+            "DATABRICKS_TOKEN": "dapi...",
+            "DATABRICKS_HTTP_PATH": "/sql",
+        }
 
         with patch.dict(sys.modules, {"databricks": fake_databricks}):
             with patch.object(mod, "_check_databricks_sql_available", return_value=True):
@@ -493,7 +546,11 @@ class TestDeltaLakeSqlQueryExecution:
         fake_databricks.sql = FakeSql()
 
         base_query = "SELECT 1 AS a, 2 AS b"
-        storage_opts = {"DATABRICKS_HOST": "https://workspace", "DATABRICKS_TOKEN": "dapi...", "DATABRICKS_HTTP_PATH": "/sql"}
+        storage_opts = {
+            "DATABRICKS_HOST": "https://workspace",
+            "DATABRICKS_TOKEN": "dapi...",
+            "DATABRICKS_HTTP_PATH": "/sql",
+        }
 
         with patch.dict(sys.modules, {"databricks": fake_databricks}):
             with patch.object(mod, "_check_databricks_sql_available", return_value=True):

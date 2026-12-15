@@ -785,11 +785,20 @@ class DeltaLakeDataset:
         raise RuntimeError("__getitem__ is not supported in streaming mode.")
 
     def __iter__(self) -> Iterator[Dict[str, Any]]:
-        """Iterate over rows in the dataset."""
-        yield from self._data_iterator
+        """Iterate over rows in the dataset, through the shuffle buffer if one is configured."""
+        if self._shuffle_info is None:
+            yield from self._data_iterator
+            return
+        buffer_size, seed = self._shuffle_info
+        # Offset the seed by the epoch so every pass reshuffles, deterministically for a given seed.
+        if seed is not None:
+            seed += self._epoch
+        yield from ReservoirSampler(self._data_iterator, buffer_size, seed)
 
     def set_epoch(self, epoch: int) -> None:
         """Set the current epoch for deterministic shuffling.
+
+        The shuffle seed is offset by the epoch, so each epoch sees a different order.
 
         Args:
             epoch: The epoch number.
@@ -813,7 +822,8 @@ class DeltaLakeDataset:
         """Configure shuffling for the dataset.
 
         Note: For streaming Delta Lake datasets, shuffling is performed on-the-fly
-        using a shuffle buffer. The actual shuffling happens during iteration.
+        using a shuffle buffer. The actual shuffling happens during iteration, seeded
+        with ``seed`` plus the epoch from :meth:`set_epoch`.
 
         Args:
             buffer_size: Size of the shuffle buffer.
@@ -822,7 +832,9 @@ class DeltaLakeDataset:
         Returns:
             Self for method chaining.
         """
-        self._data_iterator = ReservoirSampler(self._data_iterator, buffer_size, seed)
+        if buffer_size <= 0:
+            raise ValueError(f"buffer_size must be > 0, got {buffer_size}")
+        self._shuffle_info = (buffer_size, seed)
         return self
 
     def take(self, n: int) -> "DeltaLakeDataset":
