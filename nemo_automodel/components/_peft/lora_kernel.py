@@ -78,7 +78,7 @@ def get_pid_coords(
 
     Cast before multiplying by the row stride. Signed int32 offsets overflow
     at element 2**31, for example at row 74899 of a 28672-wide activation.
-    Forward uses uint32 when all offsets fit. Backward uses int64.
+    The wrappers use uint32 when all operand offsets fit, otherwise int64.
     """
     pid = tl.program_id(axis=0)
 
@@ -387,6 +387,7 @@ def lora_da_dx_kernel(
     stride_dyb_m: tl.tensor,
     stride_dyb_n: tl.tensor,
     scale: tl.tensor,
+    INDEX_DTYPE: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
     GROUP_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
@@ -400,7 +401,7 @@ def lora_da_dx_kernel(
     N, the LoRA dimension must be less than or equal to than BLOCK_SIZE_N.
     The result returned by this kernel is reduced in the wrapper.
     """
-    pid_m, pid_n = get_pid_coords(M, N, BLOCK_SIZE_M, BLOCK_SIZE_N, GROUP_SIZE_M)
+    pid_m, pid_n = get_pid_coords(M, N, BLOCK_SIZE_M, BLOCK_SIZE_N, GROUP_SIZE_M, INDEX_DTYPE)
     dyb = inner_kernel(
         pid_m,
         pid_n,
@@ -486,6 +487,18 @@ def lora_da_dx_update_wrapper(
     def grid(meta: _GridMeta) -> tuple[int]:
         return (triton.cdiv(M, meta["BLOCK_SIZE_M"]) * triton.cdiv(N, meta["BLOCK_SIZE_N"]),)
 
+    dy_m, dy_k = dy.stride()
+    b_k, b_n = lora_B.stride()
+    a_n, a_l = lora_A.stride()
+    dx_m, dx_l = dx.stride()
+    dyb_m, dyb_n = dyb.stride()
+    max_offset = max(
+        (M - 1) * dy_m + (K - 1) * dy_k,
+        (K - 1) * b_k + (N - 1) * b_n,
+        (N - 1) * a_n + (L - 1) * a_l,
+        (M - 1) * dx_m + (L - 1) * dx_l,
+        (M - 1) * dyb_m + (N - 1) * dyb_n,
+    )
     lora_da_dx_kernel[grid](
         dy,
         lora_B,
@@ -496,17 +509,18 @@ def lora_da_dx_update_wrapper(
         K,
         N,
         L,
-        dy.stride(0),
-        dy.stride(1),  #
-        lora_B.stride(0),
-        lora_B.stride(1),
-        lora_A.stride(0),
-        lora_A.stride(1),
-        dx.stride(0),
-        dx.stride(1),
-        dyb.stride(0),
-        dyb.stride(1),
+        dy_m,
+        dy_k,
+        b_k,
+        b_n,
+        a_n,
+        a_l,
+        dx_m,
+        dx_l,
+        dyb_m,
+        dyb_n,
         scale,
+        INDEX_DTYPE=tl.uint32 if max_offset < 2**32 else tl.int64,
     )
     dlora_A = torch.matmul(xt, dyb)
     return dlora_A, dx
@@ -552,6 +566,7 @@ def lora_db_kernel(
     stride_cm: tl.tensor,
     stride_cn: tl.tensor,
     scale: tl.tensor,
+    INDEX_DTYPE: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
@@ -562,7 +577,7 @@ def lora_db_kernel(
 
     A has shape (M, K), X has shape (N, K).
     """
-    pid_m, pid_n = get_pid_coords(M, N, BLOCK_SIZE_M, BLOCK_SIZE_N, GROUP_SIZE_M)
+    pid_m, pid_n = get_pid_coords(M, N, BLOCK_SIZE_M, BLOCK_SIZE_N, GROUP_SIZE_M, INDEX_DTYPE)
     ab = inner_kernel(
         pid_m,
         pid_n,
@@ -618,6 +633,14 @@ def lora_db_update_wrapper(
     def grid(meta: _GridMeta) -> tuple[int]:
         return (triton.cdiv(M, meta["BLOCK_SIZE_M"]) * triton.cdiv(N, meta["BLOCK_SIZE_N"]),)
 
+    a_m, a_k = lora_A.stride()
+    xt_k, xt_n = xt.stride()
+    axt_m, axt_n = axt.stride()
+    max_offset = max(
+        (M - 1) * a_m + (K - 1) * a_k,
+        (K - 1) * xt_k + (N - 1) * xt_n,
+        (M - 1) * axt_m + (N - 1) * axt_n,
+    )
     lora_db_kernel[grid](
         lora_A,
         xt,
@@ -625,13 +648,14 @@ def lora_db_update_wrapper(
         M,
         K,
         N,
-        lora_A.stride(0),
-        lora_A.stride(1),
-        xt.stride(0),
-        xt.stride(1),
-        axt.stride(0),
-        axt.stride(1),
+        a_m,
+        a_k,
+        xt_k,
+        xt_n,
+        axt_m,
+        axt_n,
         scale,
+        INDEX_DTYPE=tl.uint32 if max_offset < 2**32 else tl.int64,
     )
 
     return torch.matmul(axt, dy).t()

@@ -151,6 +151,30 @@ def test_forward_strided_offsets_past_uint32() -> None:
     torch.testing.assert_close(view, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("tokens", [4, 5])
+def test_backward_strided_offsets_across_uint32(tokens: int) -> None:
+    """Backward must address sparse views on either side of the uint32 limit.
+
+    Four rows end at offset 3 * 2**30 and five at exactly 2**32. Reuse one
+    8 GiB allocation for the dA/dX kernel's dy and the dB kernel's transposed x.
+    """
+    dtype = torch.bfloat16
+    view = torch.empty_strided((tokens, 1), (2**30, 1), device="cuda", dtype=dtype)
+    expected = torch.arange(1, tokens + 1, device="cuda", dtype=dtype).reshape(tokens, 1)
+    view.copy_(expected)
+    a = torch.ones(16, 1, device="cuda", dtype=dtype)
+    b = torch.ones(1, 16, device="cuda", dtype=dtype)
+    x = torch.ones(tokens, 1, device="cuda", dtype=dtype)
+    scale = 2.0
+
+    da, dx = lora_da_dx_update_wrapper(x.t(), view, b, a, scale, dtype=dtype)
+    torch.testing.assert_close(da, (x.t() @ expected @ b) * scale, rtol=0, atol=0)
+    torch.testing.assert_close(dx, (expected @ b @ a) * scale, rtol=0, atol=0)
+
+    db = lora_db_update_wrapper(a, view.t(), x, scale, dtype=dtype)
+    torch.testing.assert_close(db, (a @ expected.t() @ x).t() * scale, rtol=0, atol=0)
+
+
 def test_swiglu_kernels_address_elements_past_int32_offsets() -> None:
     """The fused LoRA MLP's SwiGLU kernels must reach elements past offset 2**31 of their flat buffers.
 
