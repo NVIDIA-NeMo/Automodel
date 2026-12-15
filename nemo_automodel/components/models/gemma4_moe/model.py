@@ -1242,6 +1242,12 @@ class Gemma4ForConditionalGeneration(
                 if sub_cfg is not config and hasattr(sub_cfg, "torch_dtype"):
                     sub_cfg.torch_dtype = top_dtype
 
+        # Gemma's audio tower implements chunked local attention in eager mode only.
+        # An inherited SDPA request would otherwise trigger a model-wide eager retry,
+        # bypassing the text tower's SDPA-based context-parallel ring.
+        if config.audio_config is not None and config.audio_config._attn_implementation == "sdpa":
+            config.audio_config._attn_implementation = "eager"
+
         # Initialize the HF parent (creates self.model, self.lm_head, vision tower, etc.)
         super().__init__(config)
         self.lm_head = LMHead.from_linear(self.lm_head, logits_dtype=logits_dtype)

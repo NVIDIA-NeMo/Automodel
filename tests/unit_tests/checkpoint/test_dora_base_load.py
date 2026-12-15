@@ -39,6 +39,9 @@ class _Tiny(nn.Module):
         super().__init__()
         self.q_proj = nn.Linear(16, 8, bias=False)
 
+    def initialize_weights(self) -> None:
+        self.q_proj.reset_parameters()
+
 
 def _dora_config() -> PeftConfig:
     return PeftConfig(target_modules=["q_proj"], dim=4, alpha=8, use_dora=True, use_triton=False)
@@ -69,6 +72,22 @@ def _build_meta_dora_model() -> _Tiny:
         apply_lora_to_linear_modules(model, _dora_config(), skip_freeze=True)
     Checkpointer.initialize_model_weights(model, torch.device("cpu"), peft_init_method="xavier")
     return model
+
+
+def test_meta_dora_without_checkpoint_preserves_base_projection() -> None:
+    layer = _build_meta_dora_model().q_proj
+    x = torch.randn(2, 3, 16, requires_grad=True)
+
+    # With zero LoRA update, DoRA must preserve the freshly initialized base layer.
+    output = layer(x)
+    torch.testing.assert_close(output, F.linear(x, layer.weight))
+    torch.testing.assert_close(layer.lora_magnitude, torch.linalg.vector_norm(layer.weight, dim=1))
+
+    grad = torch.randn_like(output)
+    output.backward(grad)
+    torch.testing.assert_close(x.grad, grad @ layer.weight)
+    assert torch.isfinite(layer.lora_magnitude.grad).all()
+    assert torch.isfinite(layer.lora_B.weight.grad).all()
 
 
 def test_meta_path_base_load_sets_dora_magnitude_from_loaded_weight(tmp_path: Path) -> None:

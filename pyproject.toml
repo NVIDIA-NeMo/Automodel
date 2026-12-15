@@ -318,7 +318,7 @@ constraint-dependencies = [
     "multidict>=6.9.1", # Address CVE-2026-104874
     "python-dotenv>=1.2.2", # Address CVE-2026-28684
     "requests>=2.33.0", # Address CVE-2026-25645
-    "virtualenv>=21.14.13", # Address activation, seed-wheel, and directory-creation CVEs
+    "virtualenv>=21.17.3", # Address activation, seed-wheel, and directory-creation CVEs
     "werkzeug>=3.1.9", # Address Windows safe_join security fixes through CVE-2026-102598
     "accelerate>=1.15.0", # Security floor requested by AUT-2490
     "click>=8.3.3", # Security floor requested by AUT-2490
@@ -336,7 +336,7 @@ constraint-dependencies = [
     # PyArrow 26 requires NumPy 2; retain this cap while the build uses NumPy 1.26.
     "pyarrow>=23.0.1,<26", # Address CVE GHSA-rgxp-2hwp-jwgg
     "pyasn1>=0.6.5", # Address GHSA-hm4w-wwcw-mr6r and GHSA-8ppf-4f7h-5ppj
-    "ray>=2.57.0", # Address CVE-2026-57516
+    "ray>=2.59.1", # Address CVE-2026-57516
     "starlette>=1.3.1", # Address GHSA-wqp7-x3pw-xc5r and later Starlette security fixes
     "setuptools>=84.1.0", # Address CVE-2026-59890
     "soupsieve>=4.0", # Address CVE-2026-126190 and the earlier Soup Sieve advisories
@@ -365,6 +365,7 @@ constraint-dependencies = [
     "graphql-core>=3.2.12",
     "oauthlib>=4.0.1",
     "opentelemetry-api>=1.45.2",
+    "bracex>=3.0",
 ]
 override-dependencies = [
     # Override Trackio's Pillow<13 cap to enforce the security update.

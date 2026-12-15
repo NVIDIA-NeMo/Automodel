@@ -53,13 +53,14 @@ Run the text recipe with `examples/llm_finetune/finetune.py`.
 | Sequence | Packed THD, 131,072 tokens | Nonpacked, up to 4,097 tokens | Nonpacked, up to 4,097 tokens |
 | Batch | Global 8, local 8 | Global 32, local 1 | Global 256, local 4 |
 | Trained weights | Language model | LoRA rank 8, alpha 32, on attention projections and routed experts | Language model |
-| Weights and optimizer | BF16 weights, FusedAdam with FP32 master weights and BF16 moments | BF16 weights, FusedAdam with FP32 master weights and BF16 moments | FP32 weights, AdamW |
 | Learning rate | 5e-6, constant | 5e-6, constant | 5e-6, 10 warmup steps |
 | Steps | 50 | 100 | 100 |
 
 All three recipes load `thinkingmachines/Inkling-2-Small` and dequantize its NVFP4 and MXFP8 expert
 weights at load time (`checkpoint.dequantize_base_checkpoint: true`). They use flex attention,
-`torch_mm` experts with FP32 router gates, and full activation checkpointing. The output loss,
+`torch_mm` experts with FP32 router gates, and full activation checkpointing. All three store model
+weights in BF16 and use Transformer Engine's FusedAdam in AdamW mode with FP32 master weights
+and BF16 moments. The output loss,
 `Inkling2FusedLinearCrossEntropy`, applies the logit soft cap of 30 over the 200,058 usable
 vocabulary rows.
 
@@ -134,7 +135,7 @@ in `mtp.safetensors`.
 Follow the [installation instructions](/get-started/installation) and
 [Slurm cluster guide](/job-launchers/slurm-cluster). Use a CUDA environment
 with PyTorch FlexAttention, grouped matrix multiplication, Triton gradient
-clipping, and Transformer Engine's FusedAdam for the LoRA and Tulu 3 recipes.
+clipping, and Transformer Engine's FusedAdam.
 
 Each released checkpoint records quantization in `hf_quant_config.json`. The
 native model reads that sidecar directly and stages the packed expert tensors
@@ -212,9 +213,9 @@ uv run torchrun --nnodes=64 --nproc-per-node=4 \
 ```
 
 Before this launch, set a new `INKLING2_RUN_DIR` and `WANDB_RUN_ID` for SFT,
-create its W&B directory, and set `NODE_RANK` from 0 to 63. This recipe uses
-FP32 model storage with BF16 FSDP compute and PyTorch AdamW. It trains the
-language model while freezing the vision tower.
+create its W&B directory, and set `NODE_RANK` from 0 to 63. This recipe trains
+the language model with BF16 weights and TE FusedAdam while keeping the vision
+tower frozen.
 
 PP4 uses two virtual chunks per stage, six decoder layers per chunk,
 Interleaved1F1B, and pipeline microbatch size 1. Local batch 4 supplies four

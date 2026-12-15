@@ -36,7 +36,6 @@ from nemo_automodel.components.moe.megatron.moe_utils import (
     MoEAuxLossAutoScaler,
 )
 from nemo_automodel.components.moe.mok_experts import GroupedExpertsMoK
-from nemo_automodel.components.moe.quantized_experts import GroupedExpertsTENVFP4
 from nemo_automodel.components.moe.router_replay import RouterReplay, replay_selection
 
 
@@ -153,7 +152,9 @@ class MLP(nn.Module):
         self.apply(init_weights_fn)
 
 
-@torch.compile(fullgraph=True)
+# A cold Inductor autotune can zero a scratch tensor only during checkpoint replay.
+# Use the pointwise launch heuristic so selective checkpointing sees the same ops.
+@torch.compile(fullgraph=True, options={"triton.autotune_pointwise": False})
 def _clamped_swiglu_act(gate: torch.Tensor, up: torch.Tensor, limit: float) -> torch.Tensor:
     """fp32 clamped SwiGLU on separate gate / up projections, cast back to the input dtype.
 
@@ -878,6 +879,13 @@ class MoE(nn.Module):
         self.n_routed_experts = config.n_routed_experts
         self.n_activated_experts = config.n_activated_experts
 
+        resident = backend.te_nvfp4 is not None and backend.te_nvfp4.resident_weights
+        te_experts_cls = GroupedExpertsTE
+        if resident:
+            from nemo_automodel.components.moe.quantized_experts import GroupedExpertsTENVFP4
+
+            te_experts_cls = GroupedExpertsTENVFP4
+
         if backend.fake_balanced_gate:
             self.gate = FakeBalancedGate(config, noise=backend.fake_gate_noise)
         else:
@@ -909,9 +917,7 @@ class MoE(nn.Module):
             else:
                 # All other expert backends use the TE grouped implementation; with
                 # te_nvfp4.resident_weights its weights are NVFP4 tensors.
-                resident = backend.te_nvfp4 is not None and backend.te_nvfp4.resident_weights
-                experts_cls = GroupedExpertsTENVFP4 if resident else GroupedExpertsTE
-                self.experts = experts_cls(
+                self.experts = te_experts_cls(
                     config,
                     backend=backend,
                     dispatcher_backend=backend.dispatcher,
@@ -923,11 +929,7 @@ class MoE(nn.Module):
             # Default to torch experts
             self.experts = GroupedExperts(config, backend=backend)
 
-        if (
-            backend.te_nvfp4 is not None
-            and backend.te_nvfp4.resident_weights
-            and not isinstance(self.experts, GroupedExpertsTENVFP4)
-        ):
+        if resident and not isinstance(self.experts, te_experts_cls):
             raise ValueError(
                 "te_nvfp4.resident_weights needs Transformer Engine experts (backend.experts='te') with the deepep, "
                 f"hybridep or uccl_ep dispatcher on more than one rank; this setup builds {type(self.experts).__name__}."

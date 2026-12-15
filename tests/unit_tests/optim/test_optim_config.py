@@ -14,7 +14,10 @@
 
 """Tests for nemo_automodel.components.optim.optimizer — typed configs + builders."""
 
+import dataclasses
 import math
+import sys
+import types
 from unittest.mock import MagicMock
 
 import pytest
@@ -130,6 +133,117 @@ class TestOptimizerConfigBase:
         assert isinstance(opt, torch.optim.AdamW)
         assert opt.param_groups[0]["weight_decay"] == 0.1
         assert opt.param_groups[1]["weight_decay"] == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Every typed-config field reaches the optimizer it builds
+# ---------------------------------------------------------------------------
+
+
+class _FieldModel(nn.Module):
+    """An embedding, a matrix with a bias, and an ``lm_head``, so each Dion grouping field shapes some group."""
+
+    def __init__(self):
+        super().__init__()
+        self.embed = nn.Embedding(8, 4)
+        self.proj = nn.Linear(4, 4)
+        self.lm_head = nn.Linear(4, 8, bias=False)
+
+
+# A value for each non-bool field that differs from its default in every config declaring it; bools are negated.
+_OTHER_VALUE = {
+    "param_group_overrides": [ParamGroupOverride("proj", lr_mult=0.5)],
+    "lr": 0.25,
+    "weight_decay": 0.25,
+    "betas": (0.5, 0.75),
+    "eps": 1e-3,
+    "master_weight_dtype": "torch.float16",
+    "master_weight_bits": 32,
+    "scalar_opt": "lion",
+    "scalar_betas": (0.5, 0.75),
+    "scalar_eps": 1e-3,
+    "scalar_lr": 0.125,
+    "embed_lr": 0.125,
+    "lm_head_lr": 0.125,
+    "adamw_param_patterns": ["proj"],
+    "mu": 0.5,
+    "epsilon": 1e-3,
+    "adjust_lr": "rms_norm",
+    "ns_steps": 3,
+    "ns_epsilon": 1e-3,
+    "muon_update_scale": 0.5,
+    "muon_beta2": 0.5,
+    "fraction": 0.5,
+    "ef_decay": 0.5,
+    "rank_fraction": 0.5,
+    "rank_multiple_of": 2,
+    "power_iters": 2,
+    "qr_method": "qr",
+}
+
+
+@pytest.fixture
+def recorded_optimizer_calls(monkeypatch):
+    """Replace every optimizer constructor the typed configs call with a recorder of ``(params, kwargs)``."""
+    from nemo_automodel.components.optim import dion as optim_dion
+    from nemo_automodel.components.optim import muown
+    from nemo_automodel.components.optim import optimizer as optimizer_module
+
+    calls = []
+
+    class Recorder:
+        def __init__(self, params, **kwargs):
+            calls.append((params, kwargs))
+            self.param_groups = []  # all build() reads back (the bf16 Adam warning, Muon's mesh check)
+
+    monkeypatch.setattr(torch.optim, "Adam", Recorder)
+    monkeypatch.setattr(torch.optim, "AdamW", Recorder)
+    monkeypatch.setattr(muown, "Muown", Recorder)
+    for module_name, class_names in (
+        ("transformer_engine.pytorch.optimizers", ("FusedAdam",)),
+        ("flashoptim", ("FlashAdamW",)),
+        ("dion", ("Muon", "NorMuon", "Dion2", "Dion")),
+    ):
+        module = types.ModuleType(module_name)
+        for class_name in class_names:
+            setattr(module, class_name, Recorder)
+        monkeypatch.setitem(sys.modules, module_name, module)
+    monkeypatch.setattr(optim_dion, "_import_error", None)
+    monkeypatch.setattr(optimizer_module, "apply_fused_adam_empty_shard_patch", lambda: None)
+    return calls
+
+
+@pytest.mark.parametrize("registry_name", [name for name in OPTIMIZER_CONFIG_REGISTRY if name != "gradient_sketch"])
+def test_every_config_field_reaches_the_optimizer(registry_name, recorded_optimizer_calls):
+    # Each config names its constructor arguments, so a field it forgets to pass would be silently ignored:
+    # changing any field must change the constructor arguments or the parameter groups. gradient_sketch is
+    # skipped because it builds its native optimizer through one of the other configs.
+    model = _FieldModel()
+    param_names = {id(param): name for name, param in model.named_parameters()}
+
+    def built_with(config):
+        recorded_optimizer_calls.clear()
+        config.build(model)
+        ((params, kwargs),) = recorded_optimizer_calls
+        groups = [
+            {**group, "params": [param_names[id(p)] for p in group["params"]]}
+            if isinstance(group, dict)
+            else param_names[id(group)]
+            for group in params
+        ]
+        return groups, kwargs
+
+    default = OPTIMIZER_CONFIG_REGISTRY[registry_name]()
+    baseline = built_with(default)
+    for config_field in dataclasses.fields(default):
+        current = getattr(default, config_field.name)
+        if config_field.name in _OTHER_VALUE:
+            value = _OTHER_VALUE[config_field.name]
+        else:
+            assert isinstance(current, bool), f"add a non-default value for {config_field.name!r} to _OTHER_VALUE"
+            value = not current
+        changed = dataclasses.replace(default, **{config_field.name: value})
+        assert built_with(changed) != baseline, f"{config_field.name} does not reach the optimizer"
 
 
 # ---------------------------------------------------------------------------
@@ -357,7 +471,7 @@ class _TransposedExpertsModel(nn.Module):
 
 class TestDionFamilyConfigs:
     """The dion-family configs share a per-part Dion ``build`` (``_DionConfigBase``)
-    that runs ``build_dion_optimizer`` grouping and strips grouping-only kwargs before
+    that runs ``build_dion_optimizer`` grouping and passes only constructor fields to
     the dion constructor.  They resolve from the registry by name and from a resolved
     ``dion.*`` class via ``_target_``.  Construction tests ``importorskip`` ``dion``."""
 
@@ -424,7 +538,7 @@ class TestDionFamilyConfigs:
         assert opt.param_groups[0]["momentum"] == 0.8
 
     def test_build_groups_params_and_strips_grouping_kwargs(self):
-        # build() runs Dion grouping and must not splat scalar_*/*_lr into the dion ctor.
+        # build() runs Dion grouping; scalar_*/*_lr shape the groups and never reach the dion ctor.
         pytest.importorskip("dion")
         from nemo_automodel.components.optim.optimizer import MuonConfig
 
@@ -732,11 +846,6 @@ class TestParamGroupOverrides:
         by_mult = {g.get("lr_mult", 1.0): g for g in opt.param_groups}
         assert set(by_mult) == {0.1, 0.5}
         assert len(by_mult[0.1]["params"]) == 2  # router weight + bias only
-
-    def test_constructor_kwargs_excludes_overrides(self):
-        # param_group_overrides must not leak into the torch optimizer constructor.
-        cfg = AdamWConfig(param_group_overrides=[ParamGroupOverride("router")])
-        assert "param_group_overrides" not in cfg._constructor_kwargs()
 
     def test_scheduler_applies_lr_mult_and_wd_mult(self):
         cfg = AdamWConfig(lr=1e-3, weight_decay=0.1, param_group_overrides=[ParamGroupOverride("router", 0.1, 0.0)])
