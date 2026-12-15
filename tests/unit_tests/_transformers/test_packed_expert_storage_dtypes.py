@@ -16,10 +16,11 @@
 
 The infrastructure runs the generic frozen-parameter casts: FSDP2 storage preparation and the post-wrap frozen
 cast. The codes and scales of mxfp4 / nvfp4 experts are the weight format; casting the nvfp4 fp32 row scales to
-bf16 would change the frozen base weights. The experts start materialized, so the packed conversion quantizes them
-in place; one rank keeps plain parameters, so the post-wrap cast reaches them. Expert parallelism is left to the
-model tests: EP shards are loaded from a packed checkpoint through the model's state-dict adapter, and materialized
-e8m0 scales cannot be scattered over NCCL.
+bf16 would change the frozen base weights. The experts start materialized, so the mxfp4 conversion quantizes them
+in place; one rank keeps plain parameters, so the post-wrap cast reaches them. nvfp4 storage is only filled by the
+base checkpoint load, so without one the infrastructure refuses it. Expert parallelism is left to the model tests:
+EP shards are loaded from a packed checkpoint through the model's state-dict adapter, and materialized e8m0 scales
+cannot be scattered over NCCL.
 """
 
 from pathlib import Path
@@ -40,7 +41,6 @@ from nemo_automodel.components.models.qwen3_moe.model import Qwen3MoeForCausalLM
 # Storage format -> packed parameter suffix -> registered dtype.
 _PACKED_DTYPES = {
     "mxfp4": {"_packed": torch.int8, "_scales": torch.float8_e8m0fnu},
-    "nvfp4": {"_nvfp4": torch.uint8, "_scales": torch.float8_e4m3fn, "_global": torch.float32},
 }
 _NUM_LAYERS = 2
 _PROJECTIONS = ("gate_and_up_projs", "down_projs")
@@ -106,6 +106,9 @@ def _worker(rank: int, rendezvous: str) -> None:
             assert len(dtypes) == _NUM_LAYERS * len(packed_names), (storage_format, sorted(dtypes))
             for name, dtype in dtypes.items():
                 assert dtype == expected["_" + name.rsplit("_", 1)[1]], (storage_format, name, dtype)
+        # Packed nvfp4 storage starts empty and only the base checkpoint load fills it.
+        with pytest.raises(ValueError, match="needs a pretrained NVFP4 checkpoint"):
+            _build_model(setup, torch.device("cuda", rank), "nvfp4")
     finally:
         dist.destroy_process_group()
 

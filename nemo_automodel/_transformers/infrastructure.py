@@ -765,7 +765,14 @@ def apply_model_infrastructure(
             ep_size=mesh.ep_size,
             pp_size=mesh.pp_size,
         )
-        if expert_weight_format == "nvfp4" and pretrained_model_name_or_path and load_base_model:
+        if expert_weight_format == "nvfp4":
+            if not (pretrained_model_name_or_path and load_base_model):
+                # Packed NVFP4 storage is created empty; only the base checkpoint load fills it.
+                raise ValueError(
+                    "peft.expert_weight_format='nvfp4' keeps the routed experts of an NVFP4 checkpoint packed and "
+                    "never quantizes floating-point weights: it needs a pretrained NVFP4 checkpoint and "
+                    "load_base_model=True. Use 'unquantized' or 'mxfp4' for a model without a base checkpoint."
+                )
             # The packed experts are filled by the base load through the state-dict adapter; only a ModelOpt
             # NVFP4 (16-column block) export has the layout the adapter maps onto them.
             _validate_nvfp4_checkpoint(pretrained_model_name_or_path, cache_dir, mixed_experts=mixed_experts)
