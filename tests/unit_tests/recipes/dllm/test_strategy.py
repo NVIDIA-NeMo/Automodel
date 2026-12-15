@@ -625,16 +625,75 @@ class TestUnoStrategy:
             adapted = model(noisy).logits
             hidden_clean = model.embed(clean)
             base_clean = model.head(torch.nn.functional.linear(hidden_clean, model.q_proj.weight, model.q_proj.bias))
-            hidden_noisy = model.embed(noisy)
-            base_noisy = model.head(torch.nn.functional.linear(hidden_noisy, model.q_proj.weight, model.q_proj.bias))
-        # Prompt tokens in x_t run with LoRA gated OFF (base projection); response tokens run with LoRA ON.
-        torch.testing.assert_close(seen["logits"][:, : seq_len // 2], base_noisy[:, : seq_len // 2])
-        torch.testing.assert_close(seen["logits"][:, seq_len // 2 : seq_len], adapted[:, seq_len // 2 :])
+        # Plain Uno gates LoRA on the whole x_t copy and leaves x_0 on the frozen base weights.
+        torch.testing.assert_close(seen["logits"][:, :seq_len], adapted)
         torch.testing.assert_close(seen["logits"][:, seq_len:], base_clean)
         assert model.q_proj._lora_token_gate is None
         assert len(loss_buffer) == 1 and torch.isfinite(loss_buffer[0])
         trained = {name for name, p in model.named_parameters() if p.grad is not None}
         assert trained == {"q_proj.lora_A.weight", "q_proj.lora_B.weight"}
+
+    def test_forward_backward_uno_plus_gates_lora_to_supervised_tokens_only(self, strategy):
+        """With Uno-Plus enabled, prompt tokens in x_t run on base weights while response tokens use LoRA."""
+        torch.manual_seed(0)
+        vocab, seq_len = 32, 6
+        loss_fn = strategy.create_loss_fn(
+            {"block_length": 2, "loss_chunk_size": 4, "rectifier": {"head_type": "vanilla", "rank": 4}}
+        )
+
+        class _TinyModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.embed = torch.nn.Embedding(vocab, 8)
+                self.q_proj = torch.nn.Linear(8, 8)
+                self.head = torch.nn.Linear(8, vocab)
+                self.config = types.SimpleNamespace(_attn_implementation="sdpa")
+
+            def forward(self, input_ids, attention_mask=None, position_ids=None, use_cache=False):
+                return types.SimpleNamespace(logits=self.head(self.q_proj(self.embed(input_ids))))
+
+        model = _TinyModel()
+        apply_lora_to_linear_modules(model, PeftConfig(target_modules=["q_proj"], dim=4, alpha=8, use_triton=False))
+        torch.nn.init.normal_(model.q_proj.lora_B.weight, std=0.5)
+
+        seen = {}
+
+        def recording_loss(logits, *args, **kwargs):
+            seen["logits"] = logits.detach()
+            return loss_fn(logits, *args, **kwargs)
+
+        recipe = types.SimpleNamespace(
+            dist_env=types.SimpleNamespace(device=torch.device("cpu")),
+            model_parts=[model],
+            distributed_config=types.SimpleNamespace(defer_fsdp_grad_sync=True, autocast_dtype=None),
+            te_quantization=None,
+            device_mesh=None,
+            dllm_loss_fn=recording_loss,
+            _dllm_loss_buffer=[],
+            _get_dp_group_size=lambda include_cp=True: 1.0,
+        )
+        clean = torch.randint(0, vocab, (1, seq_len))
+        noise_mask = torch.zeros(1, seq_len, dtype=torch.bool)
+        noise_mask[:, seq_len // 2 :] = True
+        noisy = clean.clone()
+        noisy[noise_mask] = torch.randint(0, vocab, (int(noise_mask.sum()),))
+        batch = {"_clean_input_ids": clean, "_noisy_input_ids": noisy, "_noise_mask": noise_mask}
+        loss_buffer = []
+
+        strategy.forward_backward(
+            recipe, 0, batch, loss_buffer=loss_buffer, num_diffusion_tokens=int(noise_mask.sum()), num_batches=1
+        )
+
+        with torch.no_grad():
+            adapted = model(noisy).logits
+            hidden_clean = model.embed(clean)
+            base_clean = model.head(torch.nn.functional.linear(hidden_clean, model.q_proj.weight, model.q_proj.bias))
+            hidden_noisy = model.embed(noisy)
+            base_noisy = model.head(torch.nn.functional.linear(hidden_noisy, model.q_proj.weight, model.q_proj.bias))
+        torch.testing.assert_close(seen["logits"][:, : seq_len // 2], base_noisy[:, : seq_len // 2])
+        torch.testing.assert_close(seen["logits"][:, seq_len // 2 : seq_len], adapted[:, seq_len // 2 :])
+        torch.testing.assert_close(seen["logits"][:, seq_len:], base_clean)
+        assert model.q_proj._lora_token_gate is None
 
     # Uno-Qwen3-8B curriculum: global batch 128 x 4096 tokens, 6 stages over 3 epochs.
     UNO_QWEN3_8B_CURRICULUM = {
@@ -659,13 +718,20 @@ class TestUnoStrategy:
         strategy.create_loss_fn({"block_curriculum": self.UNO_QWEN3_8B_CURRICULUM})
         assert strategy.block_size == 2
         assert strategy._stage_end_steps == [4688, 9375, 14063, 18750, 23438, 28125]
-        recipe = types.SimpleNamespace(step_scheduler=types.SimpleNamespace(step=step))
+        recipe = types.SimpleNamespace(
+            step_scheduler=types.SimpleNamespace(step=step, max_steps=None, epoch_len=None, num_epochs=None)
+        )
         assert strategy.pre_step(recipe, []) == (0, 0)
         assert strategy.block_size == block_size
 
     def test_without_curriculum_block_length_stays_fixed(self, strategy):
         strategy.create_loss_fn({"block_length": 8})
-        strategy.pre_step(types.SimpleNamespace(step_scheduler=types.SimpleNamespace(step=10**6)), [])
+        strategy.pre_step(
+            types.SimpleNamespace(
+                step_scheduler=types.SimpleNamespace(step=10**6, max_steps=None, epoch_len=None, num_epochs=None)
+            ),
+            [],
+        )
         assert strategy.block_size == 8
 
     @pytest.mark.parametrize(
@@ -704,9 +770,10 @@ class TestUnoStrategy:
             cfg=ConfigNode(
                 {"step_scheduler": {"global_batch_size": global_batch_size}, "dataset": {"seq_length": seq_length}}
             ),
-            step_scheduler=types.SimpleNamespace(max_steps=max_steps),
+            step_scheduler=types.SimpleNamespace(max_steps=max_steps, epoch_len=None, num_epochs=None),
             distributed_config=types.SimpleNamespace(cp_size=1, tp_size=1),
             peft_config=types.SimpleNamespace(use_dora=False),
+            tokenizer=None,
             model_parts=[
                 types.SimpleNamespace(config=types.SimpleNamespace(_attn_implementation="sdpa", vocab_size=151936))
             ],
@@ -753,9 +820,15 @@ class TestUnoStrategy:
         strategy.setup_extra(recipe)
         assert recipe.mask_token_id == 0
 
-    def test_pre_step_uses_tokenizer_vocab_size_when_available(self, strategy):
-        """When tokenizer.vocab_size is present, uniform noise draws from [0, vocab_size) without host sync."""
-        strategy.create_loss_fn({"block_length": 2})
+    def test_pre_step_uno_plus_uses_len_tokenizer_and_plain_uno_uses_microbatch_max(self, strategy):
+        """Uno-Plus draws uniform noise from [0, len(tokenizer)); plain Uno keeps [0, max(input_ids) + 1)."""
+
+        class _FakeTokenizer:
+            vocab_size = 5
+
+            def __len__(self) -> int:
+                return 500
+
         generator = torch.Generator().manual_seed(0)
 
         def apply_corruption(input_ids, loss_mask, microbatch_idx=0):
@@ -765,21 +838,32 @@ class TestUnoStrategy:
 
         input_ids = torch.zeros(1, 64, dtype=torch.long)  # microbatch max is 0
         loss_mask = torch.ones(1, 64, dtype=torch.long)
-        batch = {"input_ids": input_ids, "loss_mask": loss_mask}
         recipe = types.SimpleNamespace(
-            tokenizer=types.SimpleNamespace(vocab_size=500),
+            tokenizer=_FakeTokenizer(),
             _apply_corruption=apply_corruption,
         )
-        strategy.pre_step(recipe, [batch])
-        assert int(batch["_noisy_input_ids"].max().item()) > 10
-        assert int(batch["_noisy_input_ids"].max().item()) < 500
+
+        # Plain Uno (rectifier & confidence disabled): stays within [0, max(input_ids) + 1) = [0, 1).
+        strategy.create_loss_fn({"block_length": 2})
+        plain_batch = {"input_ids": input_ids.clone(), "loss_mask": loss_mask}
+        strategy.pre_step(recipe, [plain_batch])
+        assert int(plain_batch["_noisy_input_ids"].max().item()) == 0
+
+        # Uno-Plus (rectifier enabled): uses len(tokenizer) = 500, exceeding vocab_size = 5.
+        strategy.create_loss_fn({"block_length": 2, "rectifier": {"head_type": "vanilla", "rank": 8}})
+        plus_batch = {"input_ids": input_ids.clone(), "loss_mask": loss_mask}
+        strategy.pre_step(recipe, [plus_batch])
+        assert int(plus_batch["_noisy_input_ids"].max().item()) > 10
+        assert int(plus_batch["_noisy_input_ids"].max().item()) < 500
 
     def test_staged_and_balanced_block_schedules(self, strategy):
         """Uno-Plus staged and balanced schedules choose block sizes deterministically per optimizer step."""
         strategy.create_loss_fn({"block_curriculum": {"schedule": "staged", "choices": [2, 4, 8, 16]}})
         seen_staged = []
         for step in range(8):
-            recipe = types.SimpleNamespace(step_scheduler=types.SimpleNamespace(step=step, max_steps=8))
+            recipe = types.SimpleNamespace(
+                step_scheduler=types.SimpleNamespace(step=step, max_steps=8, epoch_len=None, num_epochs=None)
+            )
             strategy.pre_step(recipe, [])
             seen_staged.append(strategy.block_size)
         assert seen_staged == [2, 2, 4, 4, 8, 8, 16, 16]
@@ -788,7 +872,9 @@ class TestUnoStrategy:
         balanced.create_loss_fn({"block_curriculum": {"schedule": "balanced", "choices": "2,4,8", "choice_seed": 123}})
         cycle_0, cycle_1 = [], []
         for step in range(6):
-            recipe = types.SimpleNamespace(step_scheduler=types.SimpleNamespace(step=step, max_steps=12))
+            recipe = types.SimpleNamespace(
+                step_scheduler=types.SimpleNamespace(step=step, max_steps=12, epoch_len=None, num_epochs=None)
+            )
             balanced.pre_step(recipe, [])
             (cycle_0 if step < 3 else cycle_1).append(balanced.block_size)
         assert sorted(cycle_0) == [2, 4, 8]
@@ -822,6 +908,8 @@ class TestUnoStrategy:
             model_parts=[param_model],
             device_mesh=None,
             mask_token_id=None,
+            tokenizer=None,
+            untrack_state=lambda *keys: None,
             optimizer=init_opt,
             lr_scheduler=init_lr,
         )

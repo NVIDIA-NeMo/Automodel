@@ -26,7 +26,6 @@ class PeftConfig:
 
     target_modules: list[str] | str | None = field(default_factory=list)
     exclude_modules: list[str] | str | None = field(default_factory=list)
-    skip_layers: list[int] | str | None = None
     match_all_linear: bool = False
     dim: int = 8
     alpha: int = 32

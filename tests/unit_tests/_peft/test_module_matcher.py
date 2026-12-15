@@ -19,12 +19,7 @@ import pytest
 import torch
 import torch.nn as nn
 
-from nemo_automodel.components._peft.module_matcher import (
-    ModuleMatcher,
-    _is_linear_module,
-    parse_skip_layers,
-    wildcard_match,
-)
+from nemo_automodel.components._peft.module_matcher import ModuleMatcher, _is_linear_module, wildcard_match
 
 
 @pytest.mark.parametrize(
@@ -289,58 +284,3 @@ def test_apply_lora_with_plain_target_module_names():
     patched = sorted(name for name, m in model.named_modules() if isinstance(m, LinearLoRA))
     assert n == 4
     assert patched == [f"model.layers.{i}.self_attn.{p}" for i in range(2) for p in ("q_proj", "v_proj")]
-
-
-class TestSkipLayers:
-    def test_out_of_bounds_fails_before_freezing(self):
-        from types import SimpleNamespace
-
-        from nemo_automodel.components._peft.lora import PeftConfig, apply_lora_to_linear_modules
-
-        model = nn.Sequential(nn.Linear(4, 4))
-        model.config = SimpleNamespace(num_hidden_layers=2)
-        with pytest.raises(ValueError, match="skip_layers.*outside"):
-            apply_lora_to_linear_modules(model, PeftConfig(skip_layers="1-2"))
-        assert all(param.requires_grad for param in model.parameters())
-
-    def test_parse_skip_layers_list_and_ranges(self):
-        assert parse_skip_layers(None) == frozenset()
-        assert parse_skip_layers("") == frozenset()
-        assert parse_skip_layers([1, 3, 5]) == frozenset({1, 3, 5})
-        assert parse_skip_layers("1, 3, 10-12") == frozenset({1, 3, 10, 11, 12})
-
-    @pytest.mark.parametrize(
-        ("spec", "exc_type"),
-        [
-            ("5-2", ValueError),
-            ("1,,3", ValueError),
-            ("-1", ValueError),
-            ("abc", ValueError),
-            ("1-2-3", ValueError),
-            ([-1], ValueError),
-            ([True], TypeError),
-            (123, TypeError),
-        ],
-    )
-    def test_parse_skip_layers_rejects_invalid_specs(self, spec, exc_type):
-        with pytest.raises(exc_type):
-            parse_skip_layers(spec)
-
-    def test_skip_layers_composes_with_target_modules_without_prefix_collision(self):
-        matcher = ModuleMatcher(target_modules=["*_proj"], skip_layers="1,3-4")
-        matched = [i for i in range(15) if matcher.match(nn.Linear(10, 10), name=f"model.layers.{i}.self_attn.q_proj")]
-        assert matched == [0, 2, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
-        assert not matcher.match(nn.Linear(10, 10), name="model.layers.1.mlp.down_proj")
-        assert matcher.match(nn.Linear(10, 10), name="model.layers.11.mlp.down_proj")
-        assert not matcher.match(nn.Linear(10, 10), name="transformer.h.3.attn.q_proj")
-
-    def test_skip_layers_composes_with_match_all_linear_and_exclude_modules(self):
-        m_all = ModuleMatcher(match_all_linear=True, skip_layers=[0, 2])
-        assert not m_all.match(nn.Linear(10, 10), name="model.layers.0.q_proj")
-        assert m_all.match(nn.Linear(10, 10), name="model.layers.1.q_proj")
-        assert not m_all.match(nn.Linear(10, 10), name="model.layers.2.q_proj")
-
-        m_excl = ModuleMatcher(exclude_modules=["*.lm_head"], skip_layers=[1])
-        assert not m_excl.match(nn.Linear(10, 10), name="lm_head")
-        assert not m_excl.match(nn.Linear(10, 10), name="model.layers.1.q_proj")
-        assert m_excl.match(nn.Linear(10, 10), name="model.layers.0.q_proj")

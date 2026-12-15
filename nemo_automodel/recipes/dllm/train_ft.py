@@ -143,6 +143,7 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
     # (absolute, non-attended fill) for full-sequence dLLMs (llada / nemotron); the
     # DiffusionGemma subclass overrides it to True.
     _response_window_collation: bool = False
+    _defer_checkpoint_restore: bool = False
 
     @property
     def _forward_autocast_dtype(self) -> torch.dtype | None:
@@ -251,7 +252,7 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
 
     def load_checkpoint(self, restore_from: str | None = None):
         """Defer parent checkpoint restoration during ``setup()`` until strategy state exists."""
-        if getattr(self, "_defer_checkpoint_restore", False):
+        if self._defer_checkpoint_restore:
             self._pending_restore_from = restore_from
             return
         return super().load_checkpoint(restore_from)

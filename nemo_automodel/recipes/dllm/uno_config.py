@@ -12,8 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# _init_seeded_parameter adapts the seeded initialization from
-# https://github.com/MBZUAI-IFM/uno-plus/blob/288b1b6d15f358a842d9ec6d7c056dbbf5165f18/xllm/modules/rectifier.py
+# Adapted in part from MBZUAI-IFM/uno-plus at commit 288b1b6d15f358a842d9ec6d7c056dbbf5165f18:
+# - _init_seeded_parameter from
+#   https://github.com/MBZUAI-IFM/uno-plus/blob/288b1b6d15f358a842d9ec6d7c056dbbf5165f18/xllm/modules/rectifier.py
+# - staged/balanced block-size selection and phase boundary math in UnoBlockScheduleConfig from
+#   https://github.com/MBZUAI-IFM/uno-plus/blob/288b1b6d15f358a842d9ec6d7c056dbbf5165f18/xllm/training/dense.py
 #
 # MIT License
 #
@@ -46,16 +49,18 @@ import hashlib
 import json
 import os
 import random
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Literal, TypedDict
 
 import torch
 import torch.nn as nn
 from safetensors.torch import save_file
+from torch.optim.optimizer import StateDict
 
 from nemo_automodel.components.checkpoint.addons import _group_barrier, _is_group_rank_0
+from nemo_automodel.components.config.loader import ConfigNode
 from nemo_automodel.components.speculative.dspark.common import AcceptRatePredictor
 from nemo_automodel.components.speculative.dspark.markov_head import VanillaMarkov, build_markov_head
 
@@ -97,7 +102,67 @@ def _init_seeded_parameter(parameter: nn.Parameter, *, seed: int, name: str) -> 
         parameter.copy_(values.to(device=parameter.device, dtype=parameter.dtype))
 
 
-def _parse_block_choices(raw_choices: Any) -> tuple[int, ...]:
+class UnoStageSection(TypedDict):
+    """One ``{block_size, tokens}`` entry under ``dllm.block_curriculum.stages``."""
+
+    block_size: int
+    tokens: int
+
+
+class UnoCurriculumSection(TypedDict, total=False):
+    """The ``dllm.block_curriculum`` YAML section."""
+
+    schedule: str
+    choices: Sequence[int] | str
+    choice_seed: int
+    reset_optimizer_each_stage: bool
+    tokens_per_step: int
+    stages: Sequence[UnoStageSection]
+
+
+class UnoRectifierSection(TypedDict, total=False):
+    """The ``dllm.rectifier`` YAML section."""
+
+    head_type: str
+    type: str
+    rank: int
+    seed: int
+
+
+class UnoConfidenceSection(TypedDict, total=False):
+    """The ``dllm.confidence`` YAML section."""
+
+    enabled: bool
+    alpha: float
+    with_rectifier: bool
+    detach_features: bool
+    seed: int
+
+
+class UnoDllmSection(TypedDict, total=False):
+    """The keys of the ``dllm:`` YAML section that ``uno`` mode reads."""
+
+    mode: str
+    block_length: int
+    block_curriculum: UnoCurriculumSection
+    rectifier: UnoRectifierSection
+    confidence: UnoConfidenceSection
+    tv_weight: float
+    kl_weight: float
+    loss_chunk_size: int | None
+    draft_window: int
+
+
+class UnoAuxStateDict(TypedDict, total=False):
+    """Contents of ``uno_aux_state.pt``; optimizer and scheduler entries are their own ``state_dict()``."""
+
+    last_reset_step: int | None
+    aux_heads: dict[str, torch.Tensor]
+    optimizers: list[StateDict]
+    lr_schedulers: list[StateDict]
+
+
+def _parse_block_choices(raw_choices: Sequence[int] | str | None) -> tuple[int, ...]:
     """Parse block-size choices from a comma-separated string or sequence of positive unique ints."""
     if raw_choices is None:
         return ()
@@ -107,7 +172,7 @@ def _parse_block_choices(raw_choices: Any) -> tuple[int, ...]:
             return ()
         items = [part.strip() for part in text.split(",")]
         choices = tuple(int(item) for item in items)
-    elif isinstance(raw_choices, (list, tuple)):
+    elif isinstance(raw_choices, Sequence):
         choices = tuple(int(item) for item in raw_choices)
     else:
         raise TypeError(f"block_curriculum.choices must be a list[int] or str, got {type(raw_choices).__name__}.")
@@ -300,20 +365,16 @@ class UnoConfig:
         if self.confidence.enabled and self.confidence.with_rectifier and not self.rectifier.enabled:
             raise ValueError("dllm.confidence.with_rectifier=true requires an enabled dllm.rectifier.")
 
-
-def _get_field(mapping: Any, key: str, default: Any = None) -> Any:
-    """Read a key from a dict or ConfigNode without mutating it."""
-    if mapping is None:
-        return default
-    if isinstance(mapping, Mapping):
-        return mapping.get(key, default)
-    return mapping.get(key, default) if hasattr(mapping, "get") else getattr(mapping, key, default)
+    @property
+    def uno_plus(self) -> bool:
+        """Whether an Uno-Plus auxiliary head (rectifier or confidence) is configured."""
+        return self.rectifier.enabled or self.confidence.enabled
 
 
-def parse_uno_config(dllm_cfg: Any) -> UnoConfig:
+def parse_uno_config(dllm_cfg: UnoDllmSection | ConfigNode) -> UnoConfig:
     """Parse the ``dllm`` YAML section into a validated :class:`UnoConfig`."""
-    block_length_raw = _get_field(dllm_cfg, "block_length", None)
-    curriculum = _get_field(dllm_cfg, "block_curriculum", None)
+    block_length_raw = dllm_cfg.get("block_length", None)
+    curriculum = dllm_cfg.get("block_curriculum", None)
     if curriculum is not None:
         if block_length_raw is not None:
             raise ValueError("Set either dllm.block_length or dllm.block_curriculum, not both.")
@@ -322,11 +383,11 @@ def parse_uno_config(dllm_cfg: Any) -> UnoConfig:
         block_length = 1 if block_length_raw is None else int(block_length_raw)
         block_schedule = UnoBlockScheduleConfig(schedule="fixed", block_length=block_length)
 
-    rectifier_raw = _get_field(dllm_cfg, "rectifier", None)
+    rectifier_raw = dllm_cfg.get("rectifier", None)
     if rectifier_raw is None:
         rectifier_cfg = UnoRectifierConfig()
     else:
-        head_type_raw = str(_get_field(rectifier_raw, "head_type", _get_field(rectifier_raw, "type", "none"))).lower()
+        head_type_raw = str(rectifier_raw.get("head_type", rectifier_raw.get("type", "none"))).lower()
         if head_type_raw == "none":
             head_type: Literal["none", "vanilla", "gated"] = "none"
         elif head_type_raw == "vanilla":
@@ -339,43 +400,43 @@ def parse_uno_config(dllm_cfg: Any) -> UnoConfig:
             )
         rectifier_cfg = UnoRectifierConfig(
             head_type=head_type,
-            rank=int(_get_field(rectifier_raw, "rank", 256)),
-            seed=int(_get_field(rectifier_raw, "seed", 42)),
+            rank=int(rectifier_raw.get("rank", 256)),
+            seed=int(rectifier_raw.get("seed", 42)),
         )
 
-    confidence_raw = _get_field(dllm_cfg, "confidence", None)
+    confidence_raw = dllm_cfg.get("confidence", None)
     if confidence_raw is None:
         confidence_cfg = UnoConfidenceConfig()
     else:
-        alpha = float(_get_field(confidence_raw, "alpha", 0.0))
-        enabled_raw = _get_field(confidence_raw, "enabled", None)
+        alpha = float(confidence_raw.get("alpha", 0.0))
+        enabled_raw = confidence_raw.get("enabled", None)
         enabled = bool(enabled_raw) if enabled_raw is not None else (alpha > 0.0)
         confidence_cfg = UnoConfidenceConfig(
             enabled=enabled,
             alpha=alpha,
-            with_rectifier=bool(_get_field(confidence_raw, "with_rectifier", rectifier_cfg.enabled)),
-            detach_features=bool(_get_field(confidence_raw, "detach_features", True)),
-            seed=int(_get_field(confidence_raw, "seed", 42)),
+            with_rectifier=bool(confidence_raw.get("with_rectifier", rectifier_cfg.enabled)),
+            detach_features=bool(confidence_raw.get("detach_features", True)),
+            seed=int(confidence_raw.get("seed", 42)),
         )
 
-    chunk_raw = _get_field(dllm_cfg, "loss_chunk_size", 1024)
+    chunk_raw = dllm_cfg.get("loss_chunk_size", 1024)
     return UnoConfig(
-        tv_weight=float(_get_field(dllm_cfg, "tv_weight", 1.0)),
-        kl_weight=float(_get_field(dllm_cfg, "kl_weight", 0.0)),
+        tv_weight=float(dllm_cfg.get("tv_weight", 1.0)),
+        kl_weight=float(dllm_cfg.get("kl_weight", 0.0)),
         loss_chunk_size=None if chunk_raw is None else int(chunk_raw),
-        draft_window=int(_get_field(dllm_cfg, "draft_window", 0)),
+        draft_window=int(dllm_cfg.get("draft_window", 0)),
         block_schedule=block_schedule,
         rectifier=rectifier_cfg,
         confidence=confidence_cfg,
     )
 
 
-def _parse_block_schedule(curriculum: Any) -> UnoBlockScheduleConfig:
+def _parse_block_schedule(curriculum: UnoCurriculumSection | ConfigNode) -> UnoBlockScheduleConfig:
     """Validate and parse a ``dllm.block_curriculum`` config section."""
-    schedule_raw = _get_field(curriculum, "schedule", None)
-    choices_raw = _get_field(curriculum, "choices", None)
-    reset_opt = bool(_get_field(curriculum, "reset_optimizer_each_stage", False))
-    choice_seed = int(_get_field(curriculum, "choice_seed", 42))
+    schedule_raw = curriculum.get("schedule", None)
+    choices_raw = curriculum.get("choices", None)
+    reset_opt = bool(curriculum.get("reset_optimizer_each_stage", False))
+    choice_seed = int(curriculum.get("choice_seed", 42))
 
     if schedule_raw is not None or choices_raw is not None:
         schedule_str = str(schedule_raw or "staged").lower()
@@ -394,18 +455,18 @@ def _parse_block_schedule(curriculum: Any) -> UnoBlockScheduleConfig:
         if schedule_str != "token_budget":
             raise ValueError(f"Unsupported dllm.block_curriculum.schedule {schedule_str!r}.")
 
-    tokens_per_step = int(_get_field(curriculum, "tokens_per_step", 0))
+    tokens_per_step = int(curriculum.get("tokens_per_step", 0))
     if tokens_per_step <= 0:
         raise ValueError("dllm.block_curriculum.tokens_per_step must be a positive integer.")
-    stages = _get_field(curriculum, "stages", None)
+    stages = curriculum.get("stages", None)
     if not stages:
         raise ValueError("dllm.block_curriculum.stages must be a non-empty list of {block_size, tokens}.")
     stage_end_steps: list[int] = []
     stage_block_sizes: list[int] = []
     cumulative_tokens, previous_end, previous_block = 0, 0, 0
     for stage in stages:
-        block_size = int(_get_field(stage, "block_size", 0))
-        tokens = int(_get_field(stage, "tokens", 0))
+        block_size = int(stage.get("block_size", 0))
+        tokens = int(stage.get("tokens", 0))
         if block_size <= 0 or tokens <= 0:
             raise ValueError(f"Curriculum stage {stage} needs positive block_size and tokens.")
         if block_size <= previous_block:
@@ -459,10 +520,6 @@ class UnoAuxHeads(nn.Module):
         """Return True if at least one auxiliary head parameter exists."""
         return any(True for _ in self.parameters())
 
-    def forward(self, *args: Any, **kwargs: Any) -> Any:
-        """Auxiliary heads are invoked via ``rectifier`` and ``confidence_head`` directly."""
-        raise NotImplementedError("Invoke UnoAuxHeads.rectifier and UnoAuxHeads.confidence_head directly.")
-
 
 class UnoAuxTrainingState:
     """Non-``nn.Module`` stateful wrapper tracked by :class:`BaseRecipe` for resume.
@@ -487,9 +544,9 @@ class UnoAuxTrainingState:
         )
         self.last_reset_step: int | None = last_reset_step
 
-    def state_dict(self) -> dict[str, Any]:
+    def state_dict(self) -> UnoAuxStateDict:
         """Serialize auxiliary heads, optimizers, LR schedulers, and stage-reset state."""
-        state: dict[str, Any] = {
+        state: UnoAuxStateDict = {
             "last_reset_step": self.last_reset_step,
         }
         if self.aux_heads is not None:
@@ -500,7 +557,7 @@ class UnoAuxTrainingState:
             state["lr_schedulers"] = [sched.state_dict() for sched in self.lr_schedulers]
         return state
 
-    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+    def load_state_dict(self, state_dict: UnoAuxStateDict) -> None:
         """Restore auxiliary heads, optimizers, LR schedulers, and stage-reset state."""
         self.last_reset_step = state_dict.get("last_reset_step", None)
         if self.aux_heads is not None and "aux_heads" in state_dict:
@@ -621,11 +678,17 @@ class UnoHeadsAddon:
 
 __all__ = [
     "UnoAuxHeads",
+    "UnoAuxStateDict",
     "UnoAuxTrainingState",
     "UnoBlockScheduleConfig",
     "UnoConfidenceConfig",
+    "UnoConfidenceSection",
     "UnoConfig",
+    "UnoCurriculumSection",
+    "UnoDllmSection",
     "UnoHeadsAddon",
     "UnoRectifierConfig",
+    "UnoRectifierSection",
+    "UnoStageSection",
     "parse_uno_config",
 ]

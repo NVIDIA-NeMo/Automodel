@@ -96,6 +96,8 @@ def _recipe(model, loss_fn, step: int, seed: int):
         step_scheduler=types.SimpleNamespace(step=step, max_steps=10, epoch_len=None, num_epochs=None),
         _dp_allreduce=lambda tensor, include_cp=True: tensor,
         _apply_corruption=apply_corruption,
+        tokenizer=None,
+        untrack_state=lambda *keys: None,
     )
     return recipe
 
@@ -168,16 +170,20 @@ def test_uno_curriculum_switches_block_size_across_steps():
 
 
 @pytest.mark.parametrize("head_type", ["vanilla", "gated"])
-def test_uno_plus_end_to_end_rectifier_confidence_skip_layers_and_export(tmp_path, head_type):
-    """End-to-end Uno-Plus CPU smoke: skip-layer LoRA, rectifier, confidence head, metrics, and export."""
-    peft_cfg = PeftConfig(target_modules=["*_proj"], skip_layers="1", dim=4, alpha=64, use_triton=False)
+def test_uno_plus_end_to_end_rectifier_confidence_even_layer_lora_and_export(tmp_path, head_type):
+    """End-to-end Uno-Plus CPU smoke: even-layer LoRA, rectifier, confidence head, metrics, and export."""
+    peft_cfg = PeftConfig(target_modules=["*.layers.0.*_proj"], dim=4, alpha=64, use_triton=False)
     model = _tiny_lora_model(peft_cfg)
 
-    # Layer 1 must be skipped; layer 0 must have LoRA adapters.
+    # Layer 1 must be excluded; layer 0 must have LoRA adapters.
     lora_names = [name for name, _ in model.named_parameters() if "lora_" in name]
     assert lora_names
     assert all("layers.0." in name for name in lora_names)
     assert not any("layers.1." in name for name in lora_names)
+
+    class _FakeTokenizer:
+        def __len__(self) -> int:
+            return VOCAB
 
     uno_plus_cfg = {
         "mode": "uno",
@@ -195,7 +201,7 @@ def test_uno_plus_end_to_end_rectifier_confidence_skip_layers_and_export(tmp_pat
     recipe.dllm_strategy = strategy
     recipe.peft_config = peft_cfg
     recipe.mask_token_id = None
-    recipe.tokenizer = types.SimpleNamespace(vocab_size=VOCAB)
+    recipe.tokenizer = _FakeTokenizer()
     recipe.checkpointer = types.SimpleNamespace(add_addon=registered_addons.append)
     recipe.cfg = types.SimpleNamespace(
         optimizer=AdamWConfig(lr=1e-2, weight_decay=0.0),

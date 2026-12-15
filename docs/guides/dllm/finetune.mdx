@@ -366,7 +366,7 @@ The mask is built for `sdpa` or `eager` (dense additive) or `flex_attention` (sp
 
 [Uno](https://arxiv.org/abs/2609.04010) (Sahoo et al., 2026) trains a LoRA adapter on a frozen autoregressive LM. At inference, the model drafts a block of tokens with the adapter enabled and verifies the draft with the adapter disabled.
 
-Training uses the I-DLM `[x_t | x_0]` forward pass. Uno replaces each supervised response token in `x_t` with a token sampled uniformly from the tokenizer vocabulary. It enables LoRA only at those positions. The prompt and the clean copy `x_0` use the frozen base model. The adapter learns to match the clean copy's next-token distribution.
+Training uses the I-DLM `[x_t | x_0]` forward pass. Plain Uno follows the released Uno-Qwen3-8B recipe: the adapter is gated on for the whole noisy `x_t` copy (prompt positions included) and off for the clean `x_0` copy, and replacement tokens are drawn uniformly from `[0, max(input_ids) + 1)` of each microbatch. The adapter learns to match the clean copy's next-token distribution.
 
 See [`qwen3_8b_uno.yaml`](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/dllm_sft/qwen3_8b_uno.yaml) for the full configuration. The following example shows the LoRA settings and token budgets for each stage.
 
@@ -407,7 +407,7 @@ Both Uno recipes have the following requirements.
 
 [Uno-Plus](https://github.com/MBZUAI-IFM/uno-plus) extends Uno with two auxiliary heads. The causal rectifier adjusts the draft distribution using the previous token in the block. The confidence head predicts how likely the verifier is to accept a draft token.
 
-Use the same `dllm.mode: uno` as [Uno](#configure-uno). The auxiliary heads require a model that exposes `lm_head` and accepts `logits_to_keep` and `output_hidden_states`. The following excerpt from [`qwen3_8b_uno_plus.yaml`](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/dllm_sft/qwen3_8b_uno_plus.yaml) enables both heads for Qwen3-8B and increases the block size in four stages.
+Use the same `dllm.mode: uno` as [Uno](#configure-uno). When a rectifier or confidence head is enabled, Uno-Plus gates LoRA on supervised response positions only and samples uniform noise from `[0, len(tokenizer))`. The auxiliary heads require a model that exposes `lm_head` and accepts `logits_to_keep` and `output_hidden_states`. The following excerpt from [`qwen3_8b_uno_plus.yaml`](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/dllm_sft/qwen3_8b_uno_plus.yaml) enables both heads for Qwen3-8B and increases the block size in four stages.
 
 ```yaml
 dllm:
@@ -428,7 +428,7 @@ dllm:
 
 The `staged` schedule divides the training steps evenly among the block sizes. With `reset_optimizer_each_stage: true`, each new stage clears the optimizer state and restarts learning rate warmup for the adapter and both heads. To cycle through the block sizes in a shuffled order, set `schedule: balanced` and disable the reset.
 
-The example uses `model.attn_implementation: flex_attention` and skips LoRA on odd-numbered transformer layers with `peft.skip_layers` (zero-based). Omit this field to apply LoRA to matching modules in every layer. To limit how far draft tokens can attend into the clean prefix, set `dllm.draft_window` to a positive number of tokens. The default (`0`) allows attention to all earlier clean blocks.
+The example uses `model.attn_implementation: flex_attention` and restricts LoRA to the even-numbered transformer layers using layer-qualified `peft.target_modules` patterns (`"*.layers.0.*_proj"`, `"*.layers.2.*_proj"`, ...). Use `target_modules: ["*_proj"]` to apply LoRA to every layer. To limit how far draft tokens can attend into the clean prefix, set `dllm.draft_window` to a positive number of tokens. The default (`0`) allows attention to all earlier clean blocks.
 
 The rectifier adjusts logits only when the next token is supervised and in the same block. Set `dllm.confidence.alpha` to weight the confidence loss. With `with_rectifier: true`, the confidence head also receives the rectifier's previous-token embedding. Set `detach_features: true` to train the confidence head without passing gradients from its loss to the adapter or rectifier.
 

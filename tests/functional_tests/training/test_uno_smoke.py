@@ -90,7 +90,6 @@ def test_uno_plus_resume():
     cfg.checkpoint.enabled = True
     cfg.step_scheduler.ckpt_every_steps = 3
     cfg.checkpoint.model_save_format = "safetensors"
-    cfg.model.attn_implementation = "flex_attention"
     cfg.dllm.block_curriculum.reset_optimizer_each_stage = True
     cfg.dllm.rectifier = {"head_type": "vanilla", "rank": 8}
     cfg.dllm.confidence = {"enabled": True, "alpha": 0.1, "with_rectifier": True}

@@ -54,9 +54,26 @@ model:
 
 peft:
   _target_: nemo_automodel.components._peft.lora.PeftConfig
-  target_modules: ["*_proj"]
-  # Skip LoRA on odd-numbered layers to reduce draft computation.
-  skip_layers: "1,3,5,7,9,11,13,15,17,19,21,23,25,27,29,31,33,35"
+  # LoRA on the even-numbered layers only, to reduce draft computation.
+  target_modules:
+    - "*.layers.0.*_proj"
+    - "*.layers.2.*_proj"
+    - "*.layers.4.*_proj"
+    - "*.layers.6.*_proj"
+    - "*.layers.8.*_proj"
+    - "*.layers.10.*_proj"
+    - "*.layers.12.*_proj"
+    - "*.layers.14.*_proj"
+    - "*.layers.16.*_proj"
+    - "*.layers.18.*_proj"
+    - "*.layers.20.*_proj"
+    - "*.layers.22.*_proj"
+    - "*.layers.24.*_proj"
+    - "*.layers.26.*_proj"
+    - "*.layers.28.*_proj"
+    - "*.layers.30.*_proj"
+    - "*.layers.32.*_proj"
+    - "*.layers.34.*_proj"
   dim: 128
   alpha: 2048
   dropout: 0.0
@@ -74,6 +91,7 @@ distributed:
   pp_size: 1
   sequence_parallel: false
   activation_checkpointing: true
+  autocast_dtype: bfloat16
   mp_policy:
     param_dtype: bfloat16
     reduce_dtype: float32

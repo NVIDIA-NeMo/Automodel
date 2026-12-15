@@ -12,6 +12,31 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# UnoStrategy.on_step_begin adapts the phase-boundary optimizer reset guard from
+# https://github.com/MBZUAI-IFM/uno-plus/blob/288b1b6d15f358a842d9ec6d7c056dbbf5165f18/xllm/training/dense.py
+#
+# MIT License
+#
+# Copyright (c) 2024 Max Ma
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 """Model-specific strategies for diffusion LLM (dLLM) training.
 
 Each strategy encapsulates the variation points that differ across dLLM
@@ -31,8 +56,9 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from contextlib import AbstractContextManager, nullcontext
-from typing import Dict, Tuple
+from typing import TYPE_CHECKING, Dict, Protocol, Tuple, TypedDict, cast
 
 import torch
 import torch.nn as nn
@@ -43,6 +69,7 @@ from nemo_automodel.components.attention.idlm_mask import (
     create_idlm_sdpa_mask,
 )
 from nemo_automodel.components.checkpoint.utils import unwrap_ddp_model
+from nemo_automodel.components.config.loader import ConfigNode
 from nemo_automodel.components.datasets.dllm.corruption import (
     corrupt_all_masked,
     corrupt_blockwise,
@@ -69,11 +96,28 @@ from nemo_automodel.recipes.dllm.uno_config import (
     UnoAuxHeads,
     UnoAuxTrainingState,
     UnoConfig,
+    UnoDllmSection,
     UnoHeadsAddon,
     parse_uno_config,
 )
 
+if TYPE_CHECKING:
+    from torch.nn.attention.flex_attention import BlockMask
+
 logger = logging.getLogger(__name__)
+
+
+class IDLMModelInputs(TypedDict):
+    """Forward kwargs passed to the causal LM for an I-DLM / Uno ``[x_t | x_0]`` step."""
+
+    input_ids: torch.Tensor
+    attention_mask: torch.Tensor | BlockMask
+    position_ids: torch.Tensor
+    use_cache: bool
+
+
+class _ConfigWithVocabSize(Protocol):
+    vocab_size: int | None
 
 
 def _build_target_layer_ids(num_target_layers: int, num_draft_layers: int) -> list[int]:
@@ -600,7 +644,7 @@ class IDLMStrategy(DLLMStrategy):
         self,
         recipe,
         *,
-        model_inputs: dict,
+        model_inputs: IDLMModelInputs,
         clean_input_ids: torch.Tensor,
         noise_mask: torch.Tensor,
         valid_mask: torch.Tensor,
@@ -620,12 +664,12 @@ class IDLMStrategy(DLLMStrategy):
 
 
 def _resolve_total_steps(step_scheduler) -> int | None:
-    """Resolve total optimizer steps from a StepScheduler (or minimal test stand-in)."""
+    """Resolve total optimizer steps from a StepScheduler."""
     if step_scheduler is None:
         return None
-    max_steps = getattr(step_scheduler, "max_steps", None)
-    epoch_len = getattr(step_scheduler, "epoch_len", None)
-    num_epochs = getattr(step_scheduler, "num_epochs", None)
+    max_steps = step_scheduler.max_steps
+    epoch_len = step_scheduler.epoch_len
+    num_epochs = step_scheduler.num_epochs
     if epoch_len is not None and num_epochs is not None:
         total = int(num_epochs) * int(epoch_len)
         return min(total, int(max_steps)) if max_steps is not None else total
@@ -650,12 +694,12 @@ class UnoStrategy(IDLMStrategy):
 
     Built on the I-DLM ``[x_t | x_0]`` layout and mask:
 
-    - Corruption: every supervised (response) token in ``x_t`` is replaced by a uniform random id
-      in ``[0, vocab_size)`` (resolved from the tokenizer or model config; falls back to the
-      microbatch range when neither is present).
-    - Forward: the LoRA adapter is gated on strictly for supervised response tokens in ``x_t``
-      (:func:`~nemo_automodel.components._peft.lora.lora_token_gate`), leaving prompt tokens and
-      the entire clean ``x_0`` half on the frozen AR base model.
+    - Corruption: plain Uno replaces every supervised response token in ``x_t`` with a uniform
+      random id in ``[0, max(input_ids) + 1)`` of each microbatch (following released Uno).
+      When Uno-Plus heads are enabled, ids are drawn from ``[0, len(tokenizer))``.
+    - Forward: plain Uno gates LoRA on for the whole ``x_t`` copy (following released Uno).
+      When Uno-Plus heads are enabled, LoRA is gated strictly on supervised response positions
+      (:func:`~nemo_automodel.components._peft.lora.lora_token_gate`).
     - Projection & Loss: uses selective chunked hidden-state projection via
       :meth:`UnoDistillLoss.forward_from_hidden` when the model supports ``logits_to_keep`` +
       ``output_hidden_states`` + ``lm_head``, avoiding ``[batch, 2 * sequence, vocab]`` logits
@@ -692,8 +736,8 @@ class UnoStrategy(IDLMStrategy):
     def _tokens_per_step(self) -> int | None:
         return self._uno_config.block_schedule.tokens_per_step
 
-    def create_loss_fn(self, dllm_cfg: dict) -> nn.Module:
-        self._uno_config = parse_uno_config(dllm_cfg)
+    def create_loss_fn(self, dllm_cfg: Mapping[str, object] | ConfigNode) -> nn.Module:
+        self._uno_config = parse_uno_config(cast(UnoDllmSection | ConfigNode, dllm_cfg))
         self.block_size = self._uno_config.block_schedule.initial_block_size
         self.draft_window = self._uno_config.draft_window
         return UnoDistillLoss(
@@ -715,18 +759,13 @@ class UnoStrategy(IDLMStrategy):
             raise ValueError("Uno does not support tensor parallelism (tp_size must be 1).")
 
         model = recipe.model_parts[0]
-        self._vocab_noise_high = self._resolve_vocab_noise_high(recipe)
+        if self._uno_config.uno_plus:
+            self._vocab_noise_high = self._resolve_vocab_noise_high(recipe)
 
         schedule = self._uno_config.block_schedule
         if schedule.schedule == "token_budget":
-            seq_length = (
-                recipe.cfg.get("dataset.seq_length", None) if getattr(recipe, "cfg", None) is not None else None
-            )
-            gbs = (
-                recipe.cfg.get("step_scheduler.global_batch_size", None)
-                if getattr(recipe, "cfg", None) is not None
-                else None
-            )
+            seq_length = recipe.cfg.get("dataset.seq_length", None)
+            gbs = recipe.cfg.get("step_scheduler.global_batch_size", None)
             if seq_length is not None and gbs is not None:
                 expected = int(gbs) * int(seq_length)
                 if schedule.tokens_per_step != expected:
@@ -734,7 +773,7 @@ class UnoStrategy(IDLMStrategy):
                         f"dllm.block_curriculum.tokens_per_step={schedule.tokens_per_step} must equal "
                         f"step_scheduler.global_batch_size * dataset.seq_length = {expected}."
                     )
-            max_steps = getattr(getattr(recipe, "step_scheduler", None), "max_steps", None)
+            max_steps = recipe.step_scheduler.max_steps
             if max_steps is not None and max_steps != schedule.stage_end_steps[-1]:
                 logger.warning(
                     "step_scheduler.max_steps=%d differs from the block curriculum's last stage end step %d.",
@@ -742,13 +781,13 @@ class UnoStrategy(IDLMStrategy):
                     schedule.stage_end_steps[-1],
                 )
         elif schedule.schedule == "staged":
-            total_steps = _resolve_total_steps(getattr(recipe, "step_scheduler", None))
+            total_steps = _resolve_total_steps(recipe.step_scheduler)
             if total_steps is None or total_steps <= 0:
                 raise ValueError(
                     "dllm.block_curriculum.schedule='staged' requires positive total steps (set step_scheduler.max_steps)."
                 )
 
-        if self._uno_config.rectifier.enabled or self._uno_config.confidence.enabled:
+        if self._uno_config.uno_plus:
             self._setup_aux_heads(recipe, model)
         elif schedule.reset_optimizer_each_stage:
             self._aux_state = UnoAuxTrainingState()
@@ -762,12 +801,9 @@ class UnoStrategy(IDLMStrategy):
                 "Uno-Plus rectifier and confidence heads require a causal LM exposing lm_head and "
                 "supporting logits_to_keep + output_hidden_states."
             )
-        lm_weight = getattr(lm_head, "weight", None)
-        if not isinstance(lm_weight, torch.Tensor):
-            raise ValueError("Uno-Plus auxiliary heads require a model with an accessible lm_head.weight.")
+        lm_weight = cast(torch.Tensor, lm_head.weight)
         vocab_size, hidden_size = int(lm_weight.shape[0]), int(lm_weight.shape[1])
-        dist_env = getattr(recipe, "dist_env", None)
-        device: torch.device = dist_env.device if dist_env is not None else lm_weight.device
+        device: torch.device = recipe.dist_env.device
         # Keep auxiliary head master weights in float32 (matching LoRA master weights).
         master_dtype = torch.float32
 
@@ -795,18 +831,15 @@ class UnoStrategy(IDLMStrategy):
 
         aux_optimizers: list[torch.optim.Optimizer] = []
         aux_lr_schedulers = None
-        cfg = getattr(recipe, "cfg", None)
-        opt_cfg = getattr(cfg, "optimizer", None) if cfg is not None else None
-        if opt_cfg is not None and hasattr(opt_cfg, "build") and self._aux_heads.has_parameters():
-            aux_optimizers = opt_cfg.build(
+        if self._aux_heads.has_parameters():
+            aux_optimizers = recipe.cfg.optimizer.build(
                 self._aux_heads,
-                device_mesh=getattr(recipe, "device_mesh", None),
+                device_mesh=recipe.device_mesh,
                 is_peft=False,
             )
-            lr_cfg = getattr(cfg, "lr_scheduler", None)
-            step_sched = getattr(recipe, "step_scheduler", None)
-            if lr_cfg is not None and hasattr(lr_cfg, "build") and step_sched is not None:
-                aux_lr_schedulers = lr_cfg.build(aux_optimizers, step_sched)
+            lr_cfg = recipe.cfg.lr_scheduler
+            if lr_cfg is not None:
+                aux_lr_schedulers = lr_cfg.build(aux_optimizers, recipe.step_scheduler)
 
         self._aux_state = UnoAuxTrainingState(
             aux_heads=self._aux_heads,
@@ -814,10 +847,7 @@ class UnoStrategy(IDLMStrategy):
             lr_schedulers=aux_lr_schedulers,
         )
         recipe.uno_aux_state = self._aux_state
-
-        checkpointer = getattr(recipe, "checkpointer", None)
-        if checkpointer is not None and hasattr(checkpointer, "add_addon"):
-            checkpointer.add_addon(UnoHeadsAddon(self._aux_heads))
+        recipe.checkpointer.add_addon(UnoHeadsAddon(self._aux_heads))
 
         logger.info(
             "Uno-Plus auxiliary heads initialized: rectifier=%s(rank=%d), confidence=%s(alpha=%.3g, with_rectifier=%s)",
@@ -831,16 +861,14 @@ class UnoStrategy(IDLMStrategy):
     @staticmethod
     def _resolve_vocab_noise_high(recipe) -> int | None:
         """Resolve uniform noise upper bound from tokenizer or model config without a device sync."""
-        tokenizer = getattr(recipe, "tokenizer", None)
-        vocab_size = getattr(tokenizer, "vocab_size", None)
-        if vocab_size is not None and int(vocab_size) > 0:
-            return int(vocab_size)
-        model_parts = getattr(recipe, "model_parts", None)
-        if model_parts:
-            model_cfg = getattr(unwrap_ddp_model(model_parts[0]), "config", None)
-            cfg_vocab = getattr(model_cfg, "vocab_size", None)
-            if cfg_vocab is not None and int(cfg_vocab) > 0:
-                return int(cfg_vocab)
+        tokenizer = recipe.tokenizer
+        # The Uno-Plus reference draws from the tokenizer's full length, added tokens included.
+        if tokenizer is not None and len(tokenizer) > 0:
+            return len(tokenizer)
+        if recipe.model_parts:
+            model_cfg = cast(_ConfigWithVocabSize | None, unwrap_ddp_model(recipe.model_parts[0]).config)
+            if model_cfg is not None and model_cfg.vocab_size is not None and int(model_cfg.vocab_size) > 0:
+                return int(model_cfg.vocab_size)
         return None
 
     def extra_model_parts(self) -> list[nn.Module]:
@@ -852,7 +880,7 @@ class UnoStrategy(IDLMStrategy):
         dp_size = int(recipe._get_dp_group_size(include_cp=True))
         if dp_size <= 1:
             return
-        dp_group = recipe._get_dp_group(include_cp=True) if hasattr(recipe, "_get_dp_group") else None
+        dp_group = recipe._get_dp_group(include_cp=True)
         self._aux_state.sync_gradients(dp_group, dp_size)
 
     def step_extra_optimizers(self) -> None:
@@ -870,7 +898,7 @@ class UnoStrategy(IDLMStrategy):
         schedule = self._uno_config.block_schedule
         if not schedule.reset_optimizer_each_stage:
             return
-        step_scheduler = getattr(recipe, "step_scheduler", None)
+        step_scheduler = recipe.step_scheduler
         if step_scheduler is None:
             return
         step = int(step_scheduler.step)
@@ -881,20 +909,15 @@ class UnoStrategy(IDLMStrategy):
         if self._aux_state is not None and self._aux_state.last_reset_step == step:
             return
 
-        cfg = getattr(recipe, "cfg", None)
-        opt_cfg = getattr(cfg, "optimizer", None) if cfg is not None else None
-        if opt_cfg is None or not hasattr(opt_cfg, "build"):
-            return
-
+        opt_cfg = recipe.cfg.optimizer
         new_optimizers = opt_cfg.build(
             recipe.model_parts[0],
-            device_mesh=getattr(recipe, "device_mesh", None),
-            is_peft=getattr(recipe, "peft_config", None) is not None,
+            device_mesh=recipe.device_mesh,
+            is_peft=recipe.peft_config is not None,
         )
-        lr_cfg = getattr(cfg, "lr_scheduler", None)
+        lr_cfg = recipe.cfg.lr_scheduler
         new_schedulers = lr_cfg.build(new_optimizers, step_scheduler) if lr_cfg is not None else None
-        if hasattr(recipe, "untrack_state"):
-            recipe.untrack_state("optimizer", "lr_scheduler")
+        recipe.untrack_state("optimizer", "lr_scheduler")
         recipe.optimizer = new_optimizers
         recipe.lr_scheduler = new_schedulers
 
@@ -902,7 +925,7 @@ class UnoStrategy(IDLMStrategy):
             if self._aux_heads is not None and self._aux_heads.has_parameters():
                 self._aux_state.optimizers = opt_cfg.build(
                     self._aux_heads,
-                    device_mesh=getattr(recipe, "device_mesh", None),
+                    device_mesh=recipe.device_mesh,
                     is_peft=False,
                 )
                 self._aux_state.lr_schedulers = (
@@ -926,8 +949,8 @@ class UnoStrategy(IDLMStrategy):
         """
         schedule = self._uno_config.block_schedule
         if schedule.schedule != "fixed":
-            step_scheduler = getattr(recipe, "step_scheduler", None)
-            step = int(step_scheduler.step) if step_scheduler is not None else 0
+            step_scheduler = recipe.step_scheduler
+            step = int(step_scheduler.step)
             total_steps = _resolve_total_steps(step_scheduler)
             block_size = schedule.select_block_size(step, total_steps=total_steps)
             if block_size != self.block_size:
@@ -936,9 +959,12 @@ class UnoStrategy(IDLMStrategy):
                 )
             self.block_size = block_size
 
-        resolved_vocab = self._vocab_noise_high
-        if resolved_vocab is None:
-            resolved_vocab = self._resolve_vocab_noise_high(recipe)
+        # Plain Uno follows the released Uno recipe: ids from [0, max(input_ids) + 1) of the microbatch.
+        resolved_vocab = None
+        if self._uno_config.uno_plus:
+            resolved_vocab = self._vocab_noise_high
+            if resolved_vocab is None:
+                resolved_vocab = self._resolve_vocab_noise_high(recipe)
 
         num_noise = 0
         num_supervised = 0
@@ -966,7 +992,7 @@ class UnoStrategy(IDLMStrategy):
     def apply_corruption(
         self, input_ids, loss_mask, mask_token_id, *, eps, block_size, half_life_ratio, generator=None
     ):
-        """Replace every supervised token with a uniform random id in ``[0, vocab_size)``.
+        """Replace every supervised token with a uniform random id in ``[0, _noise_high)``.
 
         ``mask_token_id``, ``eps``, ``block_size`` and ``half_life_ratio`` are unused: Uno noise has rate 1 and
         no mask token.
@@ -992,19 +1018,23 @@ class UnoStrategy(IDLMStrategy):
         *,
         noise_mask: torch.Tensor | None = None,
     ) -> AbstractContextManager:
-        """Gate the LoRA adapter on for supervised response tokens in the ``x_t`` half only.
+        """Gate the LoRA adapter on for ``x_t`` (whole copy in plain Uno, supervised tokens in Uno-Plus).
 
         Args:
             model: The LoRA-patched model part.
             noisy_input_ids: Tensor of shape [batch, sequence] holding the ``x_t`` copy.
             noise_mask: Optional bool Tensor of shape [batch, sequence] marking supervised response
-                tokens. When provided, prompt tokens in ``x_t`` run with LoRA gated off to match
-                base-model prefill at inference.
+                tokens. Used when Uno-Plus heads are enabled so prompt tokens in ``x_t`` run on the
+                frozen base model.
 
         Returns:
             :func:`lora_token_gate` context with a bool gate of shape [batch, 2 * sequence].
         """
-        noisy_half = noise_mask.bool() if noise_mask is not None else torch.ones_like(noisy_input_ids, dtype=torch.bool)
+        # Plain Uno follows the released Uno recipe: the adapter is on for the whole x_t copy.
+        if noise_mask is not None and self._uno_config.uno_plus:
+            noisy_half = noise_mask.bool()
+        else:
+            noisy_half = torch.ones_like(noisy_input_ids, dtype=torch.bool)
         gate = torch.cat([noisy_half, torch.zeros_like(noisy_half)], dim=1)
         return lora_token_gate(model, gate)
 
@@ -1012,7 +1042,7 @@ class UnoStrategy(IDLMStrategy):
         self,
         recipe,
         *,
-        model_inputs: dict,
+        model_inputs: IDLMModelInputs,
         clean_input_ids: torch.Tensor,
         noise_mask: torch.Tensor,
         valid_mask: torch.Tensor,
@@ -1021,7 +1051,7 @@ class UnoStrategy(IDLMStrategy):
         """Project supervised rows in chunks when the model exposes its final hidden states."""
         model = recipe.model_parts[0]
         seq_len = clean_input_ids.size(1)
-        lm_head = _selective_lm_head(model) if isinstance(recipe.dllm_loss_fn, UnoDistillLoss) else None
+        lm_head = _selective_lm_head(model)
         if lm_head is None:
             if self._aux_heads is not None:
                 raise RuntimeError(
@@ -1044,8 +1074,8 @@ class UnoStrategy(IDLMStrategy):
 
         # Materialize each FSDP2 parameter once for all projection chunks.
         lm_weight = _full_tensor(lm_head.weight)
-        bias = getattr(lm_head, "bias", None)
-        lm_bias = _full_tensor(bias) if isinstance(bias, torch.Tensor) else None
+        bias = cast(torch.Tensor | None, lm_head.bias)
+        lm_bias = _full_tensor(bias) if bias is not None else None
         hidden_out = recipe.dllm_loss_fn.forward_from_hidden(
             hidden_states,
             lm_weight=lm_weight,

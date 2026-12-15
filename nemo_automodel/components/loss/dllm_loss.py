@@ -12,6 +12,32 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# UnoDistillLoss.forward_from_hidden and _uno_metric_sums adapt the rectifier masking,
+# acceptance-proxy accumulation, and confidence-head loss/calibration formulations from
+# https://github.com/MBZUAI-IFM/uno-plus/blob/288b1b6d15f358a842d9ec6d7c056dbbf5165f18/xllm/training/dense.py
+#
+# MIT License
+#
+# Copyright (c) 2024 Max Ma
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 """Loss functions for diffusion LLM (dLLM) training.
 
 All loss classes return :class:`DLLMLossOutput` so the recipe can handle them
@@ -20,6 +46,7 @@ uniformly without branching on model type.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import NamedTuple, Protocol, Tuple
 
@@ -1519,6 +1546,10 @@ class UnoRectifierProtocol(Protocol):
         """
         ...
 
+    def parameters(self) -> Iterator[nn.Parameter]:
+        """Iterate over trainable rectifier parameters."""
+        ...
+
 
 class UnoConfidenceHeadProtocol(Protocol):
     """Structural contract for Uno-Plus acceptance-rate confidence heads.
@@ -1535,6 +1566,10 @@ class UnoConfidenceHeadProtocol(Protocol):
         Returns:
             Float Tensor of shape [rows] with unnormalized acceptance logits.
         """
+        ...
+
+    def parameters(self) -> Iterator[nn.Parameter]:
+        """Iterate over trainable confidence-head parameters."""
         ...
 
 
@@ -1762,10 +1797,10 @@ class UnoDistillLoss(nn.Module):
 
         if num_tokens == 0:
             zero = hidden_states.sum() * 0.0
-            if isinstance(rectifier, nn.Module):
+            if rectifier is not None:
                 for param in rectifier.parameters():
                     zero = zero + param.sum() * 0.0
-            if isinstance(confidence_head, nn.Module):
+            if confidence_head is not None:
                 for param in confidence_head.parameters():
                     zero = zero + param.sum() * 0.0
             conf_zero = zero.detach().clone() if confidence_head is not None else None
@@ -1784,12 +1819,12 @@ class UnoDistillLoss(nn.Module):
         use_conf = confidence_head is not None
 
         rectifier_dtype: torch.dtype | None = None
-        if isinstance(rectifier, nn.Module):
+        if rectifier is not None:
             rect_param = next(rectifier.parameters(), None)
             if rect_param is not None:
                 rectifier_dtype = rect_param.dtype
         conf_dtype: torch.dtype | None = None
-        if isinstance(confidence_head, nn.Module):
+        if confidence_head is not None:
             conf_param = next(confidence_head.parameters(), None)
             if conf_param is not None:
                 conf_dtype = conf_param.dtype

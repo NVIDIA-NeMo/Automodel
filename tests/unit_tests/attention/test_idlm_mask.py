@@ -131,6 +131,32 @@ def test_block_mask_draft_window_cpu_smoke_and_validation():
         create_idlm_block_mask(8, 2, valid_mask, device=torch.device("cpu"), use_compile=False, draft_window=-1)
 
 
+@pytest.mark.parametrize(
+    ("seq_len", "block_size", "draft_window"),
+    [(8, 2, 0), (8, 2, 1), (8, 2, 2), (8, 2, 3), (8, 2, 4), (10, 3, 3)],
+)
+def test_block_mask_mod_matches_reference_on_cpu(seq_len, block_size, draft_window):
+    """Evaluate BlockMask.mask_mod directly on CPU over the full [B, 1, 2*L, 2*L] grid.
+
+    Verifies exact element-level parity with the dense reference mask (including the
+    ``q_pos - kv_pos <= draft_window`` boundary) without requiring CUDA.
+    """
+    valid_mask = torch.ones(2, seq_len, dtype=torch.long)
+    valid_mask[1, -1] = 0
+    block_mask = create_idlm_block_mask(
+        seq_len, block_size, valid_mask, device=torch.device("cpu"), use_compile=False, draft_window=draft_window
+    )
+    assert block_mask.mask_mod is not None
+    two_l = 2 * seq_len
+    b_idx = torch.arange(2)[:, None, None, None]
+    h_idx = torch.zeros(1, 1, 1, 1, dtype=torch.long)
+    q_idx = torch.arange(two_l)[None, None, :, None]
+    kv_idx = torch.arange(two_l)[None, None, None, :]
+    actual = block_mask.mask_mod(b_idx, h_idx, q_idx, kv_idx)
+    expected = _reference_idlm_mask(seq_len, block_size, valid_mask, draft_window=draft_window)
+    assert torch.equal(actual, expected)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="FlexAttention requires CUDA")
 @pytest.mark.parametrize("block_size", [1, 2])
 def test_flex_block_mask_matches_sdpa_outputs(block_size):
