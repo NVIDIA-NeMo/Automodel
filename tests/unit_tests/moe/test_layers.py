@@ -2061,23 +2061,23 @@ class TestSubclassExpertClasses:
         assert type(floating.experts) is default
         assert not hasattr(packed.experts, "gate_and_up_projs")
 
-    def test_backends_without_the_subclass_expert_classes_are_refused(self, moe_config):
-        """Transformer Engine experts hold floating-point weights: a packed layer cannot use them."""
+    def test_a_dispatcher_that_builds_its_own_experts_is_refused(self, moe_config):
+        """MoK builds its own floating-point experts: a layer whose checkpoint stores them packed cannot use it."""
         from nemo_automodel.components.moe.quantized_experts import NVFP4RoutedExperts
 
         class PackedMoE(NVFP4RoutedExperts, MoE):
             pass
 
         class OtherExperts(torch.nn.Module):
-            def __init__(self, config, **kwargs):
+            def __init__(self, config, backend):
                 super().__init__()
 
-        backend = BackendConfig(linear="torch", rms_norm="torch", experts="te", dispatcher="hybridep")
+        backend = BackendConfig(linear="torch", rms_norm="torch", experts="torch_mm", dispatcher="mok")
         with (
             patch("nemo_automodel.components.moe.layers.get_world_size_safe", return_value=4),
-            patch("nemo_automodel.components.moe.layers.GroupedExpertsTE", OtherExperts),
+            patch("nemo_automodel.components.moe.layers.GroupedExpertsMoK", OtherExperts),
             torch.device("meta"),
         ):
             assert type(MoE(moe_config, backend).experts) is OtherExperts
-            with pytest.raises(NotImplementedError, match="this setup builds OtherExperts"):
+            with pytest.raises(NotImplementedError, match="the 'mok' dispatcher builds OtherExperts"):
                 PackedMoE(moe_config, backend)

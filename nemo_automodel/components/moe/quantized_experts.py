@@ -46,6 +46,7 @@ from nemo_automodel.components.moe.experts import (
     _apply_router_weight_fp32,
     _permute_tokens_for_grouped_mm,
 )
+from nemo_automodel.components.moe.layers import MoE
 from nemo_automodel.components.moe.nvfp4_state_dict import ExpertCheckpointLayout
 from nemo_automodel.components.quantization.mxfp4 import (
     MXFP4_BLOCK_SIZE,
@@ -1072,17 +1073,11 @@ class GroupedExpertsDeepEPNVFP4(NVFP4ExpertStorageMixin, GroupedExpertsDeepEP):
         return y
 
 
-class NVFP4RoutedExperts:
-    """For a model's MoE class: the routed experts are built with packed NVFP4 storage."""
-
-    experts_cls = GroupedExpertsNVFP4
-    deepep_experts_cls = GroupedExpertsDeepEPNVFP4
-
-
 class GroupedExpertsTENVFP4(NVFP4ExpertStorageMixin, GroupedExpertsTE):
     """Transformer Engine experts whose weights are NVFP4 tensors, loaded from an NVFP4 checkpoint as they are.
 
-    Selected by ``te_nvfp4.resident_weights``. The packed codes, E4M3 block scales and row scales of this
+    Built with the Transformer Engine experts backend by a model whose checkpoint stores these experts as NVFP4
+    (``NVFP4RoutedExperts``); needs ``backend.te_nvfp4``. The packed codes, E4M3 block scales and row scales of this
     rank's experts are parameters with the names and layout of ``NVFP4ExpertStorageMixin``, so the model's
     state-dict adapter fills them from an NVFP4 checkpoint without quantizing anything and saves them the same
     way. Once loaded, every expert weight is a Transformer Engine ``NVFP4Tensor`` parameter whose row-wise
@@ -1288,7 +1283,7 @@ class GroupedExpertsTENVFP4(NVFP4ExpertStorageMixin, GroupedExpertsTE):
         """Run ``GroupedExpertsTE.forward`` on the NVFP4 weights; the arguments and result are the same."""
         if not self._te_weights_built:
             raise RuntimeError(
-                "The NVFP4 expert weights were not loaded: te_nvfp4.resident_weights needs an NVFP4 checkpoint."
+                "The NVFP4 expert weights were not loaded: Transformer Engine NVFP4 experts need an NVFP4 checkpoint."
             )
         return super().forward(x, token_mask, weights, indices, post_expert_output)
 
@@ -1360,6 +1355,17 @@ class GroupedExpertsTENVFP4(NVFP4ExpertStorageMixin, GroupedExpertsTE):
             self._build_te_weights()
 
 
+class NVFP4RoutedExperts:
+    """For a model's MoE class: the routed experts hold the NVFP4 weights of the checkpoint.
+
+    The torch classes keep them frozen (LoRA trains on top); the Transformer Engine class trains them.
+    """
+
+    experts_cls = GroupedExpertsNVFP4
+    deepep_experts_cls = GroupedExpertsDeepEPNVFP4
+    te_experts_cls = GroupedExpertsTENVFP4
+
+
 def prepare_nvfp4_expert_load(model: nn.Module, checkpoint_dir: str | None) -> None:
     """Prepare the base checkpoint load of packed NVFP4 experts.
 
@@ -1401,7 +1407,11 @@ def prepare_nvfp4_expert_load(model: nn.Module, checkpoint_dir: str | None) -> N
 def validate_nvfp4_resident_experts(
     model: nn.Module, *, device_mesh: DeviceMesh | None, ep_size: int, pp_size: int, loads_base_checkpoint: bool
 ) -> None:
-    """Reject setups in which ``te_nvfp4.resident_weights`` experts cannot hold their checkpoint weights.
+    """Reject setups in which Transformer Engine NVFP4 experts cannot hold their checkpoint weights.
+
+    A model whose checkpoint stores routed experts as NVFP4 builds ``GroupedExpertsTENVFP4`` for them under the
+    Transformer Engine experts backend. ``te_nvfp4.resident_weights`` selects nothing: it states that the model
+    holds such experts.
 
     Args:
         model: Model before distributed sharding.
@@ -1412,29 +1422,38 @@ def validate_nvfp4_resident_experts(
         loads_base_checkpoint: Whether the base checkpoint is loaded into the model.
 
     Raises:
-        ValueError: If no base checkpoint fills the experts, the layout would shard their packed
-            parameters (see ``validate_packed_expert_topology``), or the model runs without expert parallelism.
+        ValueError: If ``te_nvfp4.resident_weights`` is set for a model without such experts, no base checkpoint
+            fills the experts, the layout would shard their packed parameters (see
+            ``validate_packed_expert_topology``), or the model runs without expert parallelism.
     """
     if not any(isinstance(module, GroupedExpertsTENVFP4) for module in model.modules()):
+        # Avoid reflection: the option is read from the backend of the model's MoE layers.
+        backends = [module.backend for module in model.modules() if isinstance(module, MoE)]
+        if any(backend.te_nvfp4 is not None and backend.te_nvfp4.resident_weights for backend in backends):
+            raise ValueError(
+                "te_nvfp4.resident_weights is set, but the model built no Transformer Engine NVFP4 experts: the "
+                "checkpoint's quantization config does not declare NVFP4 routed experts, or this model does not "
+                "read one. The expert format comes from the checkpoint; remove the option."
+            )
         return
     if not loads_base_checkpoint:
         raise ValueError(
-            "te_nvfp4.resident_weights holds the expert weights of an NVFP4 checkpoint: it needs a pretrained "
-            "checkpoint and load_base_model=True."
+            "Transformer Engine NVFP4 experts hold the expert weights of an NVFP4 checkpoint: they need a "
+            "pretrained checkpoint and load_base_model=True."
         )
     world_size = device_mesh.size() if device_mesh is not None else get_world_size_safe()
     try:
         validate_packed_expert_topology("nvfp4", world_size=world_size, ep_size=ep_size, pp_size=pp_size)
     except ValueError as error:
         raise ValueError(
-            f"te_nvfp4.resident_weights keeps the experts packed (expert_weight_format='nvfp4'). {error}"
+            f"Transformer Engine NVFP4 experts keep the experts packed (expert_weight_format='nvfp4'). {error}"
         ) from error
     if ep_size <= 1:
         # Transformer Engine experts route the tokens through their expert-parallel group; a model on one rank
         # of a larger job, as a student with its teacher on a separate mesh, builds no such group.
         raise ValueError(
-            "te_nvfp4.resident_weights needs expert parallelism: Transformer Engine experts route the tokens "
-            f"through their expert-parallel group, and this model runs on {world_size} rank(s) with ep_size={ep_size}."
+            "Transformer Engine NVFP4 experts need expert parallelism: they route the tokens through their "
+            f"expert-parallel group, and this model runs on {world_size} rank(s) with ep_size={ep_size}."
         )
 
 

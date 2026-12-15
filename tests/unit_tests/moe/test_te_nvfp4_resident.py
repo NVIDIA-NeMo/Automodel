@@ -25,7 +25,7 @@ from nemo_automodel.components.models.common.utils import BackendConfig  # noqa:
 from nemo_automodel.components.moe.config import MoEConfig  # noqa: E402
 from nemo_automodel.components.moe.experts import GroupedExpertsTE  # noqa: E402
 from nemo_automodel.components.moe.layers import MoE  # noqa: E402
-from nemo_automodel.components.moe.quantized_experts import GroupedExpertsTENVFP4  # noqa: E402
+from nemo_automodel.components.moe.quantized_experts import GroupedExpertsTENVFP4, NVFP4RoutedExperts  # noqa: E402
 from nemo_automodel.components.quantization.nvfp4 import dequantize_nvfp4, quantize_nvfp4  # noqa: E402
 
 pytestmark = pytest.mark.skipif(
@@ -162,12 +162,17 @@ def _operands(weight: torch.nn.Parameter) -> dict[str, torch.Tensor]:
     return operands
 
 
-def test_backend_option_selects_the_class(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_layer_class_selects_the_experts_class(monkeypatch: pytest.MonkeyPatch) -> None:
     # MoE falls back to the single-process experts unless the job has several ranks.
     monkeypatch.setattr("nemo_automodel.components.moe.layers.get_world_size_safe", lambda: 2)
 
-    assert isinstance(MoE(_config(), _backend()).experts, GroupedExpertsTENVFP4)
-    assert type(MoE(_config(), _backend(resident=False)).experts) is GroupedExpertsTE
+    class PackedMoE(NVFP4RoutedExperts, MoE):
+        """Layer of a model whose checkpoint stores these routed experts as NVFP4."""
+
+    # The checkpoint decides, with or without the option that states it.
+    for resident in (True, False):
+        assert type(PackedMoE(_config(), _backend(resident=resident)).experts) is GroupedExpertsTENVFP4
+        assert type(MoE(_config(), _backend(resident=resident)).experts) is GroupedExpertsTE
 
 
 @pytest.mark.parametrize(("dim", "inter"), SHAPES)

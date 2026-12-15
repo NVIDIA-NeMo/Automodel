@@ -494,7 +494,7 @@ _INFRA_MODULE = "nemo_automodel._transformers.infrastructure"
 
 
 def _nvfp4_resident_model() -> torch.nn.Module:
-    """A model with ``te_nvfp4.resident_weights`` experts, created without Transformer Engine."""
+    """A model with Transformer Engine NVFP4 experts, created without Transformer Engine."""
     from nemo_automodel.components.moe.quantized_experts import GroupedExpertsTENVFP4
 
     model = _DummyModel()
@@ -578,6 +578,26 @@ def test_nvfp4_resident_experts_need_the_base_checkpoint() -> None:
             _nvfp4_resident_model(), device_mesh=None, ep_size=1, pp_size=1, loads_base_checkpoint=False
         )
     validate_nvfp4_resident_experts(_DummyModel(), device_mesh=None, ep_size=1, pp_size=1, loads_base_checkpoint=False)
+
+
+def test_resident_weights_option_is_refused_for_a_model_without_nvfp4_experts() -> None:
+    """The option selects nothing: a model whose checkpoint declares no NVFP4 routed experts built none."""
+    from nemo_automodel.components.models.common.utils import BackendConfig
+    from nemo_automodel.components.moe.layers import MoE
+    from nemo_automodel.components.moe.quantized_experts import validate_nvfp4_resident_experts
+
+    def model(resident: bool) -> torch.nn.Module:
+        layer = object.__new__(MoE)
+        torch.nn.Module.__init__(layer)
+        layer.backend = BackendConfig(experts="te", dispatcher="deepep", te_nvfp4={"resident_weights": resident})
+        model = _DummyModel()
+        model.layer = layer
+        return model
+
+    kwargs = dict(device_mesh=None, ep_size=2, pp_size=1, loads_base_checkpoint=True)
+    validate_nvfp4_resident_experts(model(resident=False), **kwargs)
+    with pytest.raises(ValueError, match="built no Transformer Engine NVFP4 experts"):
+        validate_nvfp4_resident_experts(model(resident=True), **kwargs)
 
 
 @pytest.mark.parametrize(
