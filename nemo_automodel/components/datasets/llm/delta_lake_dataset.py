@@ -92,6 +92,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 from typing import Any, Dict, Iterator
 
@@ -786,14 +787,22 @@ class DeltaLakeDataset:
 
     def __iter__(self) -> Iterator[Dict[str, Any]]:
         """Iterate over rows in the dataset, through the shuffle buffer if one is configured."""
+        return self._iter_rows(None)
+
+    def _iter_rows(self, limit: int | None) -> Iterator[Dict[str, Any]]:
+        """Yield the first ``limit`` rows of this shard (all rows if None), shuffled if configured.
+
+        The limit is applied before the shuffle buffer, so every epoch reorders the same rows.
+        """
+        rows = self._data_iterator if limit is None else islice(self._data_iterator, limit)
         if self._shuffle_info is None:
-            yield from self._data_iterator
+            yield from rows
             return
         buffer_size, seed = self._shuffle_info
         # Offset the seed by the epoch so every pass reshuffles, deterministically for a given seed.
         if seed is not None:
             seed += self._epoch
-        yield from ReservoirSampler(self._data_iterator, buffer_size, seed)
+        yield from ReservoirSampler(rows, buffer_size, seed)
 
     def set_epoch(self, epoch: int) -> None:
         """Set the current epoch for deterministic shuffling.
@@ -859,12 +868,7 @@ class _LimitedDeltaLakeDataset:
         self._limit = limit
 
     def __iter__(self) -> Iterator[Dict[str, Any]]:
-        count = 0
-        for row in self._base:
-            if count >= self._limit:
-                break
-            yield row
-            count += 1
+        return self._base._iter_rows(self._limit)
 
     def set_epoch(self, epoch: int) -> None:
         self._base.set_epoch(epoch)

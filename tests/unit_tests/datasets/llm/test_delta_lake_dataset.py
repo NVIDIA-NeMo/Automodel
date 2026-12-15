@@ -326,29 +326,46 @@ class TestDeltaLakeIteratorSharding:
             ids = [row["id"] for row in ds]
         assert sorted(ids) == list(range(1, 20, 2))
 
+    def test_limit_with_shuffle_keeps_the_same_rows_every_epoch(self):
+        # The limit takes the first rows of the shard; every epoch reorders those rows.
+        limited = self._shuffled_dataset().take(8)
+        _, rows_patch = self._iterator(32)
+        epochs = []
+        with rows_patch:
+            for epoch in range(3):
+                limited.set_epoch(epoch)
+                epochs.append([row["id"] for row in limited])
+        assert all(sorted(ids) == list(range(8)) for ids in epochs)
+        assert len({tuple(ids) for ids in epochs}) == 3
+
+    def test_limit_and_shuffle_call_order_agree(self):
+        # take().shuffle() and shuffle().take() read the same rows in the same order per epoch.
+        from nemo_automodel.components.datasets.llm import delta_lake_dataset
+
+        with patch.object(delta_lake_dataset, "_check_delta_reader_available", return_value=True):
+            take_first = delta_lake_dataset.DeltaLakeDataset(table_path="/fake/table").take(8)
+        take_first.shuffle(buffer_size=8, seed=0)
+        shuffle_first = self._shuffled_dataset().take(8)
+        _, rows_patch = self._iterator(32)
+        with rows_patch:
+            for epoch in range(2):
+                take_first.set_epoch(epoch)
+                shuffle_first.set_epoch(epoch)
+                assert [row["id"] for row in take_first] == [row["id"] for row in shuffle_first]
+
 
 class TestLimitedDeltaLakeDataset:
     """Tests for the _LimitedDeltaLakeDataset class."""
 
     def test_limits_iteration(self):
         """Test that iteration is limited to n samples."""
-        from nemo_automodel.components.datasets.llm.delta_lake_dataset import _LimitedDeltaLakeDataset
+        from nemo_automodel.components.datasets.llm import delta_lake_dataset
 
-        # Create a mock base dataset
-        mock_base = MagicMock()
-        mock_base.__iter__ = MagicMock(
-            return_value=iter(
-                [
-                    {"col": "a"},
-                    {"col": "b"},
-                    {"col": "c"},
-                    {"col": "d"},
-                ]
-            )
-        )
-
-        limited = _LimitedDeltaLakeDataset(mock_base, 2)
-        results = list(limited)
+        rows = [{"col": "a"}, {"col": "b"}, {"col": "c"}, {"col": "d"}]
+        with patch.object(delta_lake_dataset, "_check_delta_reader_available", return_value=True):
+            ds = delta_lake_dataset.DeltaLakeDataset(table_path="/fake/table")
+        with patch.object(delta_lake_dataset.DeltaLakeIterator, "_iter_all_rows", lambda self: iter(rows)):
+            results = list(ds.take(2))
 
         assert len(results) == 2
         assert results[0] == {"col": "a"}
