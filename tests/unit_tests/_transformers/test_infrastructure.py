@@ -1635,7 +1635,9 @@ def test_nvfp4_key_without_a_base_checkpoint_load_is_refused() -> None:
     backend = BackendConfig(
         linear="torch", attn="sdpa", rms_norm="torch", experts="torch_mm", dispatcher="torch", fake_balanced_gate=False
     )
-    model = Qwen3MoeForCausalLM(config, backend=backend)
+    # The model's constructor names the current CUDA device for its rotary table, also on a CPU-only machine.
+    with patch("torch.cuda.current_device", return_value=0):
+        model = Qwen3MoeForCausalLM(config, backend=backend)
     with pytest.raises(ValueError, match="the model built no packed NVFP4 experts"):
         apply_model_infrastructure(
             model=model,
