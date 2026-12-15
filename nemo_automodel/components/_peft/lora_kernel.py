@@ -422,7 +422,9 @@ def lora_da_dx_kernel(
     dyb = dyb.to(a_ptr.dtype.element_ty)
 
     offs_la_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
-    offs_dx_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
+    # Widen the dX row offsets to limit register spills in large output tiles
+    # (for example BLOCK_SIZE_M=128, BLOCK_SIZE_L=256 on H100).
+    offs_dx_m = pid_m.to(tl.int64) * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
     offs_l = tl.arange(0, BLOCK_SIZE_L)
 
     dx_ptrs = dx_ptr + stride_dx_m * offs_dx_m[:, None] + stride_dx_l * offs_l[None, :]
