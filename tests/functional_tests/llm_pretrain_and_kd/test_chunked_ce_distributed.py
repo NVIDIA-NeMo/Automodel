@@ -16,6 +16,7 @@
 import os
 import subprocess
 import sys
+from itertools import product
 from pathlib import Path
 
 import pytest
@@ -110,7 +111,7 @@ def _worker():
         torch.cuda.set_device(rank)
         device = torch.device("cuda", rank)
         mesh = init_device_mesh("cuda", (2,), mesh_dim_names=("dp_cp",))
-        for empty_rank in (False, True):
+        for empty_rank, precompute_grads in product((False, True), repeat=2):
             torch.manual_seed(43)
             hidden = torch.randn(2, 11, 16, device=device)
             weight = torch.randn(32, 16, device=device)
@@ -121,7 +122,7 @@ def _worker():
             normalizer = (labels != -100).sum().item()
             sharded_weight = torch.nn.Parameter(distribute_tensor(weight, mesh, [Shard(0)]))
             local_hidden = hidden[rank].clone().requires_grad_()
-            loss = ChunkedCrossEntropy(4, compile=False)(
+            loss = ChunkedCrossEntropy(4, compile=False, precompute_grads=precompute_grads)(
                 local_hidden,
                 labels[rank],
                 sharded_weight,

@@ -901,6 +901,21 @@ The following table describes the config fields for the fine-tuning recipe:
 
 For the fine-tuning recipe itself, see [`train_ft.py`](https://github.com/NVIDIA-NeMo/Automodel/blob/main/nemo_automodel/recipes/llm/train_ft.py).
 
+### Chunked Cross-Entropy for Sparse Supervision
+
+When most tokens are masked, `ChunkedCrossEntropy` can skip their projection and compute gradients during the forward pass.
+
+```yaml
+loss_fn:
+  _target_: nemo_automodel.components.loss.chunked_ce.ChunkedCrossEntropy
+  reduction: sum
+  precompute_grads: true
+```
+
+This option saves a second projection in backward. It retains the supervised hidden-state gradients and, for a trainable head, a full projection-weight gradient accumulated in FP32. Check peak memory for large vocabularies. Selecting rows synchronizes CUDA and requires dynamic shapes.
+
+The default is `false`. Precomputation requires `reduction: sum`. Weighted losses and FP16 training keep the usual backward recomputation so token weights and loss scaling apply before gradients round.
+
 ### Per-Parameter-Group Learning Rate
 
 To give a subset of parameters a different learning rate or weight decay (for example, a smaller learning rate for MoE router parameters), add `param_group_overrides` to the `optimizer` block. Each entry matches parameters by name and applies a multiplier that the LR scheduler folds into that group every step:
