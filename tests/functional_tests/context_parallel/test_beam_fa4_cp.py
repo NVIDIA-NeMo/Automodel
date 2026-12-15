@@ -19,6 +19,13 @@ from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.moe.parallelizer import apply_cp
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _require_fa4() -> None:
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9:
+        pytest.skip("FlashAttention-4 requires Hopper or newer hardware")
+    pytest.importorskip("flash_attn.cute")
+
+
 def _attention(layer: int, rope: str = "torch") -> BeamAttention:
     config = BeamConfig(
         hidden_size=128,
@@ -34,10 +41,8 @@ def _attention(layer: int, rope: str = "torch") -> BeamAttention:
     return BeamAttention(config, layer, backend).cuda()
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA for FlashAttention-4")
 def test_beam_window_backpropagates_to_exactly_512_values() -> None:
     """An isolated gradient at query 1000 must reach keys 489 through 1000 exactly."""
-    pytest.importorskip("flash_attn.cute")
     attention = _attention(0)
     with torch.no_grad():
         for projection in (attention.q_proj, attention.k_proj, attention.gate_proj, attention.v_proj, attention.o_proj):
@@ -96,14 +101,11 @@ def test_beam_fa4_cp2_matches_unsharded_attention(tmp_path: Path, rope: str) -> 
     """Compare contiguous shards with an eager RoPE reference on two different absolute position ranges."""
     if rope == "quack":
         pytest.importorskip("quack.rotary")
-    pytest.importorskip("flash_attn.cute")
     mp.spawn(_compare_shards, args=(str(tmp_path / "rendezvous"), rope), nprocs=2, join=True)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA for QuACK")
 def test_quack_requires_full_width_tables() -> None:
     """Reject tables whose shape could merge adjacent tokens."""
-    pytest.importorskip("flash_attn.cute")
     pytest.importorskip("quack.rotary")
     attention = _attention(0, "quack")
     x = torch.zeros(1, 8, 128, device="cuda", dtype=torch.bfloat16)
@@ -173,5 +175,4 @@ def _packed_isolation(rank: int, rendezvous: str) -> None:
 def test_packed_beam_cp2_documents_are_isolated(tmp_path: Path) -> None:
     """Unused full-prefix and halo keys receive exactly zero gradient across documents."""
     pytest.importorskip("quack.rotary")
-    pytest.importorskip("flash_attn.cute")
     mp.spawn(_packed_isolation, args=(str(tmp_path / "packed"),), nprocs=2, join=True)
