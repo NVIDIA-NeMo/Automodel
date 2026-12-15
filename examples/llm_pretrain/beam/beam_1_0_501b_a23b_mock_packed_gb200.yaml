@@ -3,24 +3,24 @@
 
 # Beam-1.0-501B-A23B packed synthetic pretraining on 16 nodes of four GB200s in one NVLink domain.
 # Match reflection/Beam-1.0-501B-A23B configuration 26ffcbfd40e0167180348f80658bc36f33fe9b10.
-# Random initialization and balanced routing. Supply prepacked mock rows on a shared filesystem.
-# Save a Hugging Face Dataset with save_to_disk("data/beam_mock_8192") or override --dataset.dataset_path.
-# Each row needs input_ids, labels shifted for next-token prediction (-100 at each document end),
-# position_ids restarting at zero per document, and identical seq_lens and seq_lens_padded.
-# Use multiple documents per row, no padding, and at least 23 * global_batch_size rows in a fixed order.
+# Random initialization and balanced routing. Each GPT mock row yields 2 to 8 unpadded documents.
+# Weekly performance runs use --benchmark (50 steps). The shorter example below measures 20 after 3 warmups.
 # Launch on each node with the same MASTER_ADDR and a distinct NODE_RANK (0 to 15).
 # torchrun --nnodes=16 --nproc-per-node=4 --node-rank=$NODE_RANK --master-addr=$MASTER_ADDR \
 #   -m nemo_automodel.cli.app examples/llm_pretrain/beam/beam_1_0_501b_a23b_mock_packed_gb200.yaml --benchmark --step_scheduler.max_steps 23 \
 #   --ci.perf_testing.json_output_path summary.json
 # CP4 at 16K uses the same 4096 tokens per GPU. Append these options.
-# --distributed.cp_size 4 --dataset.dataset_path data/beam_mock_16384 --packed_sequence.packed_sequence_size 16384 --step_scheduler.global_batch_size 16
+# --distributed.cp_size 4 --dataset.seq_length 16384 --packed_sequence.packed_sequence_size 16384 --step_scheduler.global_batch_size 16
 # For the same 8K documents at CP4, use just these overrides on the default command.
 # --distributed.cp_size 4 --step_scheduler.local_batch_size 2
 # For 7K or 14K with four microbatches per update, append the corresponding overrides.
 # --distributed.cp_size 2 --distributed.defer_fsdp_grad_sync false --model.backend.dispatcher_hybridep_max_tokens_per_rank 3584 \
-#   --dataset.dataset_path data/beam_mock_7168 --packed_sequence.packed_sequence_size 7168 --step_scheduler.global_batch_size 128
+#   --dataset.seq_length 7168 --packed_sequence.packed_sequence_size 7168 --step_scheduler.global_batch_size 128
 # --distributed.cp_size 4 --distributed.defer_fsdp_grad_sync false --model.backend.dispatcher_hybridep_max_tokens_per_rank 3584 \
-#   --dataset.dataset_path data/beam_mock_14336 --packed_sequence.packed_sequence_size 14336 --step_scheduler.global_batch_size 64
+#   --dataset.seq_length 14336 --packed_sequence.packed_sequence_size 14336 --step_scheduler.global_batch_size 64
+# To read your own prepacked rows instead, replace the dataset and collater together.
+# --dataset '{"_target_":"datasets.load_from_disk","dataset_path":"data/beam_mock_8192"}' \
+#   --dataloader.collate_fn nemo_automodel.components.datasets.utils.packed_sequence_thd_collater
 # Native MFU treats each pack as one document. For packed MFU, sum Beam model_flops over
 # individual document lengths in all timed rows and divide by elapsed time and aggregate peak FLOP/s.
 recipe: TrainFinetuneRecipeForNextTokenPrediction
@@ -94,8 +94,12 @@ loss_fn:
   reduction: sum
 
 dataset:
-  _target_: datasets.load_from_disk
-  dataset_path: data/beam_mock_8192
+  _target_: nemo_automodel.components.datasets.llm.megatron_dataset.MegatronPretrainingConfig
+  paths: []
+  mock: true
+  mock_vocab_size: 151936
+  seq_length: 8192
+  splits_to_build: train
 
 packed_sequence:
   packed_sequence_size: 8192
@@ -104,7 +108,7 @@ packed_sequence:
 
 dataloader:
   _target_: torchdata.stateful_dataloader.StatefulDataLoader
-  collate_fn: nemo_automodel.components.datasets.utils.packed_sequence_thd_collater
+  collate_fn: nemo_automodel.components.datasets.llm.mock_packed.mock_packed_thd_collater
   shuffle: false
   num_workers: 0
   pin_memory: true
@@ -145,7 +149,7 @@ ci:
     SBATCH_SEGMENT_SIZE: "16"
     PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
   perf_testing:
-    schedule: disabled
+    schedule: weekly
     fake_balanced_gate: true
     benchmark_static_routing: true
     dispatcher_equal_token_counts: true

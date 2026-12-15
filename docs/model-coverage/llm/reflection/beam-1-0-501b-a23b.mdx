@@ -104,7 +104,9 @@ The NVFP4 LoRA recipe keeps this configuration and changes only the checkpoint (
 
 The [packed pretraining recipe](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_pretrain/beam/beam_1_0_501b_a23b_mock_packed_gb200.yaml) measures full-parameter training with random initialization, multiple mock documents per pack, and balanced expert routing. It uses EP64 and FA4 on 16 nodes of four GB200 GPUs in one NVLink domain. The default uses CP2 and 8,192 tokens per pack.
 
-Supply a prepacked Hugging Face Dataset saved with `save_to_disk` on a shared filesystem. The default path is `data/beam_mock_8192`. Override it with `--dataset.dataset_path`. Each row must fill the pack without padding and contain `input_ids`, next-token `labels` with `-100` at every document end, document-relative `position_ids`, and matching `seq_lens` and `seq_lens_padded`. Use the same ordered rows for the 8K CP2 and CP4 commands in the recipe.
+The recipe generates mock inputs in memory. Each row splits into two to eight documents with random lengths and no padding. Positions restart at zero and the final target of each document is masked. The same input row always yields the same boundaries, including when comparing CP2 and CP4 at 8K.
+
+To reuse a prepacked Hugging Face Dataset, follow the dataset and collater overrides in the recipe. Supply full rows with `input_ids`, shifted next-token `labels` ending in `-100` per document, document-relative `position_ids`, and matching `seq_lens` and `seq_lens_padded`.
 
 The native benchmark counts each pack as one document. For packed model FLOPs utilization (MFU), sum Beam's `model_flops` over individual documents in all timed rows. Divide by the measured training time and the combined peak FLOP/s of all GPUs, then multiply by 100.
 
