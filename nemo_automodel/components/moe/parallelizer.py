@@ -1142,6 +1142,8 @@ def apply_fsdp(
     if mtp_module is not None and hasattr(mtp_module, "layers"):
         mtp_block_ids = {id(b) for b in mtp_module.layers.children()}
 
+    backbone_block_units: list[nn.Module] = []
+    backbone_expert_units: list[nn.Module] = []
     for block in _iter_moe_blocks(model, _model):
         moe_module = _get_moe_module(block)
         gate = getattr(moe_module, "gate", None)
@@ -1202,6 +1204,31 @@ def apply_fsdp(
             ignored_params=ignored_params or None,
             model_parallelizer=model_parallelizer,
         )
+        # Keep tiny (<=64 KiB) internal FSDP sub-units such as 256-byte SSM fp32
+        # gates un-resharded between forward and backward/recompute so they do
+        # not trigger dozens of tiny per-layer AllGather barriers per step.
+        if reshard_after_forward is not False and hasattr(block, "modules"):
+            for sub in block.modules():
+                if sub is block or (isinstance(moe_module, MoE) and sub is moe_module.experts):
+                    continue
+                if hasattr(sub, "set_reshard_after_forward"):
+                    sub_bytes = sum(p.numel() * p.element_size() for p in sub.parameters())
+                    if 0 < sub_bytes <= 65536:
+                        sub.set_reshard_after_forward(False, recurse=False)
+        if id(block) not in mtp_block_ids:
+            backbone_block_units.append(block)
+            if isinstance(moe_module, MoE) and ep_shard_enabled:
+                backbone_expert_units.append(moe_module.experts)
+
+    # Set up explicit depth-1 forward/backward prefetch chains across resharded
+    # backbone blocks and EP-sharded expert units (mirrors dense FSDP2 prefetch).
+    if reshard_after_forward is not False:
+        for units in (backbone_block_units, backbone_expert_units):
+            if len(units) > 1 and hasattr(units[0], "set_modules_to_forward_prefetch"):
+                for i in range(len(units) - 1):
+                    units[i].set_modules_to_forward_prefetch([units[i + 1]])
+                for i in range(1, len(units)):
+                    units[i].set_modules_to_backward_prefetch([units[i - 1]])
 
     # Re-establish weight tying before detecting it: a device/dtype move during
     # from_pretrained (HF replaces param tensors) can silently break a tie set in
