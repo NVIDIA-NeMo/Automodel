@@ -73,7 +73,7 @@ on:
         description: "The test data path to use"
         value: ${{ jobs.template.outputs.test_data_path }}
     secrets:
-      NVIDIA_MANAGEMENT_ORG_PAT:
+      OIDC_EXCHANGE_URL:
         required: false
 
 permissions:
@@ -82,16 +82,20 @@ permissions:
 
 jobs:
   template:
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_cicd_preflight.yml@f47f58bcf571d7dee8678e0fc5f6eec7800dadd4
+    permissions:
+      contents: read
+      pull-requests: read
+      id-token: write
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_cicd_preflight.yml@8f1d0be4ca56756c0e8990fe0adce8e32bb5dba8
     with:
-      workflow_ref: f47f58bcf571d7dee8678e0fc5f6eec7800dadd4  # pragma: allowlist secret
+      workflow_ref: 8f1d0be4ca56756c0e8990fe0adce8e32bb5dba8  # pragma: allowlist secret
       default_runner_prefix: ${{ inputs.default_runner_prefix }}
       non_nvidia_runner_prefix: ${{ inputs.non_nvidia_runner_prefix }}
       default_test_data_path: ${{ inputs.default_test_data_path }}
       non_nvidia_test_data_path: ${{ inputs.non_nvidia_test_data_path }}
       sso_users_filename: ${{ inputs.sso_users_filename }}
     secrets:
-      NVIDIA_MANAGEMENT_ORG_PAT: ${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}
+      OIDC_EXCHANGE_URL: ${{ secrets.OIDC_EXCHANGE_URL }}
 
   recipe-yaml-only:
     runs-on: ubuntu-latest

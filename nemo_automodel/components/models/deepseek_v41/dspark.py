@@ -34,7 +34,7 @@ from torch.nn import functional as F
 
 from nemo_automodel.components.models.common import BackendConfig, initialize_rms_norm_module
 from nemo_automodel.components.models.deepseek_v4.config import DeepseekV4Config
-from nemo_automodel.components.models.deepseek_v4.model import DeepseekV4VisionGate
+from nemo_automodel.components.models.deepseek_v4.model import DeepseekV4VisionGate, replace_moe_gate
 from nemo_automodel.components.models.deepseek_v41.attention import DeepseekV41Attention, _apply_rope
 from nemo_automodel.components.models.deepseek_v41.config import DeepseekV41TextConfig
 from nemo_automodel.components.models.deepseek_v41.layers import DeepseekV41HyperConnection, DeepseekV41RMSNorm
@@ -230,11 +230,14 @@ class _DeepseekV41DSparkBlock(nn.Module):
         # As in the backbone block, BackendConfig.fake_balanced_gate keeps the
         # FakeBalancedGate that MoE built.
         if not backend.fake_balanced_gate:
-            self.ffn.gate = DeepseekV4VisionGate(
-                DeepseekV4Config(vocab_size=config.vocab_size),
-                moe_config,
-                gate_precision=torch.float32,
-                hash_routing=False,
+            replace_moe_gate(
+                self.ffn,
+                DeepseekV4VisionGate(
+                    DeepseekV4Config(vocab_size=config.vocab_size),
+                    moe_config,
+                    gate_precision=torch.float32,
+                    hash_routing=False,
+                ),
             )
         norm = (
             partial(initialize_rms_norm_module, "te", device=self.attn.wq_a.weight.device)

@@ -289,6 +289,7 @@ def _estimate_sample_length(
     image_cfg: dict | None = None,
     video_cfg: dict | None = None,
     count_image_tokens: Callable[[int, int], int | None] | None = None,
+    raw_image_token_budget: int | None = None,
 ) -> _SampleLengthEstimate:
     """Estimate token count from raw conversation without tokenization.
 
@@ -297,6 +298,7 @@ def _estimate_sample_length(
     estimated via ``smart_resize`` from ``mm_inputs_meta`` sizes when processor
     configs are provided. Without metadata, images are sized from their pixels
     and ``count_image_tokens(height, width)`` converts each size to tokens.
+    A fixed raw image token budget takes precedence over counting individual image sizes.
     Media whose size is unknown or that the counter returns ``None`` for, and all
     media without a counter, count as ``_FALLBACK_MEDIA_TOKENS``.
     """
@@ -343,6 +345,9 @@ def _estimate_sample_length(
     else:
         media_tokens = 0
         for item in media_items:
+            if item["type"] == "image" and raw_image_token_budget is not None:
+                media_tokens += raw_image_token_budget
+                continue
             image_tokens = None
             if item["type"] == "image" and count_image_tokens is not None:
                 size = _image_height_width(item.get("image"))
@@ -769,6 +774,9 @@ class NeatPackConfig:
     packing_format: Literal["neat", "thd"] = "neat"
     """Packed collator format. ``thd`` emits Transformer Engine sequence metadata."""
 
+    raw_image_token_budget: int | None = None
+    """Optional fixed planning cost for a raw image without precomputed media metadata."""
+
     def __post_init__(self) -> None:
         if self.packing_format not in ("neat", "thd"):
             raise ValueError(f"Unsupported VLM packing_format {self.packing_format!r}; expected 'neat' or 'thd'")
@@ -818,6 +826,7 @@ class NeatPackConfig:
             ds_raw=ds_raw,
             packing_ratio=self.packing_ratio,
             processor=processor,
+            raw_image_token_budget=self.raw_image_token_budget,
             balance_media_tokens=self.balance_media_tokens,
             sequence_alignment=sequence_alignment,
         )
@@ -835,6 +844,7 @@ def neat_pack_dataset_vlm(
     processor=None,
     balance_media_tokens: bool = True,
     sequence_alignment: int = 1,
+    raw_image_token_budget: int | None = None,
 ) -> PackedDatasetWrapper:
     """Create a lazily-packed VLM dataset.
 
@@ -867,12 +877,17 @@ def neat_pack_dataset_vlm(
         balance_media_tokens: If True (default), use VT-balanced knapsack
             that distributes visual tokens evenly across packs.  Falls back
             to standard knapsack if no media tokens are detected.
+        raw_image_token_budget: Optional fixed cost per image when estimating sample
+            lengths without media metadata. Defaults to counting from the image size.
+            Processor-provided full conversation token counts take precedence.
         sequence_alignment: Per-document token alignment included in both
             knapsack capacity and lazy materialization.
 
     Returns:
         A ``PackedDatasetWrapper`` (torch Dataset).
     """
+    if raw_image_token_budget is not None and raw_image_token_budget <= 0:
+        raise ValueError("raw_image_token_budget must be positive")
     if sequence_alignment < 1:
         raise ValueError(f"sequence_alignment must be at least 1, got {sequence_alignment}.")
     if get_rope_index is not None and sequence_alignment > 1:
@@ -889,6 +904,8 @@ def neat_pack_dataset_vlm(
     count_image_tokens = _image_token_counter(processor)
     if token_counter is not None:
         logger.info("Neat packing VLM: using processor token counts without pixel decoding.")
+    elif raw_image_token_budget is not None:
+        logger.info("Neat packing VLM: budgeting %d tokens per image without media metadata.", raw_image_token_budget)
     elif image_cfg is not None or video_cfg is not None:
         logger.info("Neat packing VLM: using processor configs for media token estimation.")
     elif count_image_tokens is not None:
@@ -930,7 +947,11 @@ def neat_pack_dataset_vlm(
                 estimate = _SampleLengthEstimate(total_tokens, media_tokens, 0)
             else:
                 estimate = _estimate_sample_length(
-                    example, image_cfg=image_cfg, video_cfg=video_cfg, count_image_tokens=count_image_tokens
+                    example,
+                    image_cfg=image_cfg,
+                    video_cfg=video_cfg,
+                    count_image_tokens=count_image_tokens,
+                    raw_image_token_budget=raw_image_token_budget,
                 )
             unsized_media += estimate.unsized_media
             est_len = _aligned_length(max(estimate.total_tokens - 1, 0), sequence_alignment)  # -1 for shift

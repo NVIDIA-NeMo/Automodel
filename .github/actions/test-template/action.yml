@@ -106,6 +106,8 @@ runs:
         fi
         if [[ "${{ contains(inputs.test-folder, 'moe') }}" == "true" ]]; then
           mkdir -p "${{ runner.temp }}/moe-jit-cache"
+          # HybridEP JIT builds SM90, SM100 and SM120 code for each kernel.
+          ARG+=("--env NVCC_APPEND_FLAGS=--threads=3")
           ARG+=("--env NEMO_HYBRIDEP_JIT_CACHE=/opt/moe-jit-cache/hybridep")
           ARG+=("--env TRITON_CACHE_DIR=/opt/moe-jit-cache/triton")
           ARG+=("--env TORCHINDUCTOR_CACHE_DIR=/opt/moe-jit-cache/inductor")

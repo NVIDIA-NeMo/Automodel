@@ -135,6 +135,9 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
     3. Using dLLM-specific loss functions via a pluggable strategy
     """
 
+    # Its optimizer step does not run the OSFT projections, so setup() rejects an ``osft:`` section.
+    supports_osft = False
+
     # Whether the collator uses DiffusionGemma response-window EOS-fill (response-relative,
     # attended) + the single-turn guard. False here = pre-response-window behavior
     # (absolute, non-attended fill) for full-sequence dLLMs (llada / nemotron); the

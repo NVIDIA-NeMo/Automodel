@@ -179,6 +179,7 @@ class AdamH(torch.optim.AdamW):
                     weight_decay=0.0 if constrained else group["weight_decay"],
                     eps=group["eps"],
                     maximize=False,
+                    foreach=group["foreach"],
                     fused=group["fused"],
                 )
                 if constrained:

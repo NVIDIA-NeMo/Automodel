@@ -287,19 +287,15 @@ Other recorded differences:
 | [qwen/qwen3_moe_30b_te_mxfp8_gb200.yaml](qwen/qwen3_moe_30b_te_mxfp8_gb200.yaml) | [qwen/qwen3_moe_30b_te_hybridep_mxfp8_gb200.yaml](../llm_finetune/qwen/qwen3_moe_30b_te_hybridep_mxfp8_gb200.yaml) |
 | [qwen/qwen3_moe_30b_torchmm_gb200.yaml](qwen/qwen3_moe_30b_torchmm_gb200.yaml) | [qwen/qwen3_moe_30b_squad_torchmm_gb200.yaml](../llm_finetune/qwen/qwen3_moe_30b_squad_torchmm_gb200.yaml) |
 
-The following legacy LoRA benchmarks were migrated to SQuAD fine-tuning.
-The replacements preserve TP2, local/global batch sizes, compilation settings,
-and one- or two-node topology. They pack real examples into 4,096-token rows,
-so local batches count packed rows; performance figures from the historical mock
-workloads do not measure these replacements.
-Run each replacement with `automodel <config.yaml> --benchmark` for its nightly
-performance workload.
+The one-node Llama 70B and two-node Qwen 32B mock benchmarks use two
+full-length sequences per local batch. Their fine-tuning counterparts pack
+SQuAD examples into 4,096-token rows.
 
-| Removed benchmark | Fine-tuning replacement |
+| Mock benchmark | Packed SQuAD recipe |
 |---|---|
-| `llama3_3/custom_llama3_3_70b_instruct_peft_benchmark.yaml` | [llama3_3/llama_3_3_70b_instruct_squad_tp2_peft.yaml](../llm_finetune/llama3_3/llama_3_3_70b_instruct_squad_tp2_peft.yaml) |
-| `llama3_3/custom_llama3_3_70b_instruct_peft_benchmark_2nodes.yaml` | [llama3_3/llama_3_3_70b_instruct_squad_tp2_peft_2nodes.yaml](../llm_finetune/llama3_3/llama_3_3_70b_instruct_squad_tp2_peft_2nodes.yaml) |
-| `qwen/custom_qwen2_5_32b_peft_benchmark_2nodes.yaml` | [qwen/qwen2_5_32b_squad_tp2_peft_2nodes.yaml](../llm_finetune/qwen/qwen2_5_32b_squad_tp2_peft_2nodes.yaml) |
+| [llama3_3/llama_3_3_70b_instruct_mock_tp2_peft.yaml](../llm_finetune/llama3_3/llama_3_3_70b_instruct_mock_tp2_peft.yaml) | [llama3_3/llama_3_3_70b_instruct_squad_tp2_peft.yaml](../llm_finetune/llama3_3/llama_3_3_70b_instruct_squad_tp2_peft.yaml) |
+| Archived two-node Llama 70B benchmark | [llama3_3/llama_3_3_70b_instruct_squad_tp2_peft_2nodes.yaml](../llm_finetune/llama3_3/llama_3_3_70b_instruct_squad_tp2_peft_2nodes.yaml) |
+| [qwen/qwen2_5_32b_mock_tp2_peft_2nodes.yaml](../llm_finetune/qwen/qwen2_5_32b_mock_tp2_peft_2nodes.yaml) | [qwen/qwen2_5_32b_squad_tp2_peft_2nodes.yaml](../llm_finetune/qwen/qwen2_5_32b_squad_tp2_peft_2nodes.yaml) |
 
 ## Interpreting throughput
 
