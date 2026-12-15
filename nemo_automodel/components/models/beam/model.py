@@ -33,7 +33,6 @@ from nemo_automodel.components.models.beam.layers import (
     reject_flex_attention_mask,
 )
 from nemo_automodel.components.models.beam.parallelization import PARALLELIZER
-from nemo_automodel.components.models.beam.quantization import nvfp4_expert_layers
 from nemo_automodel.components.models.beam.state_dict_adapter import BeamStateDictAdapter
 from nemo_automodel.components.models.common import (
     BackendConfig,
@@ -127,12 +126,8 @@ class BeamModel(nn.Module):
 
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, dtype=model_dtype)
         self.layers = torch.nn.ModuleDict()
-        # The checkpoint's quantization config says which layers store their routed experts as NVFP4.
-        packed_layers = nvfp4_expert_layers(config)
         for layer_id in range(config.num_hidden_layers):
-            self.layers[str(layer_id)] = Block(
-                layer_id, config, self.moe_config, backend, nvfp4_experts=layer_id in packed_layers
-            )
+            self.layers[str(layer_id)] = Block(layer_id, config, self.moe_config, backend)
         self.norm = initialize_rms_norm_module(
             backend.rms_norm, config.hidden_size, eps=config.rms_norm_eps, dtype=model_dtype
         )

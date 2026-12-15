@@ -1072,6 +1072,13 @@ class GroupedExpertsDeepEPNVFP4(NVFP4ExpertStorageMixin, GroupedExpertsDeepEP):
         return y
 
 
+class NVFP4RoutedExperts:
+    """For a model's MoE class: the routed experts are built with packed NVFP4 storage."""
+
+    experts_cls = GroupedExpertsNVFP4
+    deepep_experts_cls = GroupedExpertsDeepEPNVFP4
+
+
 class GroupedExpertsTENVFP4(NVFP4ExpertStorageMixin, GroupedExpertsTE):
     """Transformer Engine experts whose weights are NVFP4 tensors, loaded from an NVFP4 checkpoint as they are.
 

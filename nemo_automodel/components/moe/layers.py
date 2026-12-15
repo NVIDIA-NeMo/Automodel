@@ -866,27 +866,19 @@ class MoE(nn.Module):
         shared_experts (nn.Module): Shared experts applied to all inputs.
     """
 
-    def __init__(
-        self,
-        config: MoEConfig,
-        backend: BackendConfig,
-        *,
-        experts_cls: type[GroupedExperts] = GroupedExperts,
-        deepep_experts_cls: type[GroupedExpertsDeepEP] = GroupedExpertsDeepEP,
-    ):
+    # A subclass replaces both when the checkpoint stores the routed experts in another format.
+    experts_cls: type[GroupedExperts] = GroupedExperts
+    deepep_experts_cls: type[GroupedExpertsDeepEP] = GroupedExpertsDeepEP
+
+    def __init__(self, config: MoEConfig, backend: BackendConfig):
         """
         Initializes the MoE module.
 
         Args:
-            config: MoE configuration.
-            backend: Backend configuration; selects the dispatcher and the experts backend.
-            experts_cls: Class built for routed experts without DeepEP-style dispatch. A model whose checkpoint
-                stores these experts in another format passes the class that holds that format.
-            deepep_experts_cls: Class built for routed experts dispatched by DeepEP, HybridEP, UCCL-EP or NCCL-EP
-                with the ``torch_mm`` experts backend.
+            args (MoEArgs): Model arguments containing MoE parameters.
 
         Raises:
-            NotImplementedError: If the caller names expert classes and the backend builds another kind of
+            NotImplementedError: If a subclass replaced the expert classes and the backend builds another kind of
                 experts (Transformer Engine or MoK).
         """
         super().__init__()
@@ -919,10 +911,10 @@ class MoE(nn.Module):
                 category=UserWarning,
                 stacklevel=2,
             )
-            self.experts = experts_cls(config, backend=backend)
+            self.experts = self.experts_cls(config, backend=backend)
         elif backend.dispatcher in ("deepep", "hybridep", "uccl_ep", "nccl_ep"):
             if backend.experts in ("gmm", "torch_mm", "torch_mm_mxfp8"):
-                self.experts = deepep_experts_cls(
+                self.experts = self.deepep_experts_cls(
                     config,
                     backend=backend,
                     dispatcher_backend=backend.dispatcher,
@@ -943,15 +935,15 @@ class MoE(nn.Module):
                 )
         else:
             # Default to torch experts
-            self.experts = experts_cls(config, backend=backend)
+            self.experts = self.experts_cls(config, backend=backend)
 
-        named = experts_cls is not GroupedExperts or deepep_experts_cls is not GroupedExpertsDeepEP
+        replaced = self.experts_cls is not GroupedExperts or self.deepep_experts_cls is not GroupedExpertsDeepEP
         # Avoid reflection: the branches above build Transformer Engine or MoK experts for other backends.
-        if named and not isinstance(self.experts, (experts_cls, deepep_experts_cls)):
+        if replaced and not isinstance(self.experts, (self.experts_cls, self.deepep_experts_cls)):
             raise NotImplementedError(
-                f"This model builds its routed experts as {experts_cls.__name__} or {deepep_experts_cls.__name__}, "
-                "which need backend.experts='torch_mm' with the torch, deepep, hybridep, uccl_ep or nccl_ep "
-                f"dispatcher; this setup builds {type(self.experts).__name__}."
+                f"{type(self).__name__} builds its routed experts as {self.experts_cls.__name__} or "
+                f"{self.deepep_experts_cls.__name__}, which need backend.experts='torch_mm' with the torch, deepep, "
+                f"hybridep, uccl_ep or nccl_ep dispatcher; this setup builds {type(self.experts).__name__}."
             )
 
         if resident and not isinstance(self.experts, te_experts_cls):

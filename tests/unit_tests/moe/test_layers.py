@@ -2033,18 +2033,24 @@ class TestSigmoidGateScoringPrecision:
         assert torch.equal(weights, ref_weights.to(x.dtype))
 
 
-class TestNamedExpertClasses:
-    """A model names the expert classes of a layer whose checkpoint stores its experts packed."""
+class TestSubclassExpertClasses:
+    """A model's MoE subclass replaces the expert classes of a layer whose checkpoint stores its experts packed."""
 
     @pytest.mark.parametrize("dispatcher", ["torch", "hybridep"])
-    def test_moe_builds_the_named_classes(self, moe_config, dispatcher):
-        from nemo_automodel.components.moe.quantized_experts import GroupedExpertsDeepEPNVFP4, GroupedExpertsNVFP4
+    def test_subclass_builds_its_expert_classes(self, moe_config, dispatcher):
+        from nemo_automodel.components.moe.quantized_experts import (
+            GroupedExpertsDeepEPNVFP4,
+            GroupedExpertsNVFP4,
+            NVFP4RoutedExperts,
+        )
+
+        class PackedMoE(NVFP4RoutedExperts, MoE):
+            pass
 
         backend = BackendConfig(linear="torch", rms_norm="torch", experts="torch_mm", dispatcher=dispatcher)
-        named = dict(experts_cls=GroupedExpertsNVFP4, deepep_experts_cls=GroupedExpertsDeepEPNVFP4)
         with patch("nemo_automodel.components.moe.layers.get_world_size_safe", return_value=4):
             with torch.device("meta"):
-                packed = MoE(moe_config, backend, **named)
+                packed = PackedMoE(moe_config, backend)
                 floating = MoE(moe_config, backend)
         expected, default = (
             (GroupedExpertsNVFP4, GroupedExperts)
@@ -2055,16 +2061,18 @@ class TestNamedExpertClasses:
         assert type(floating.experts) is default
         assert not hasattr(packed.experts, "gate_and_up_projs")
 
-    def test_backends_without_the_named_classes_are_refused(self, moe_config):
+    def test_backends_without_the_subclass_expert_classes_are_refused(self, moe_config):
         """Transformer Engine experts hold floating-point weights: a packed layer cannot use them."""
-        from nemo_automodel.components.moe.quantized_experts import GroupedExpertsDeepEPNVFP4, GroupedExpertsNVFP4
+        from nemo_automodel.components.moe.quantized_experts import NVFP4RoutedExperts
+
+        class PackedMoE(NVFP4RoutedExperts, MoE):
+            pass
 
         class OtherExperts(torch.nn.Module):
             def __init__(self, config, **kwargs):
                 super().__init__()
 
         backend = BackendConfig(linear="torch", rms_norm="torch", experts="te", dispatcher="hybridep")
-        named = dict(experts_cls=GroupedExpertsNVFP4, deepep_experts_cls=GroupedExpertsDeepEPNVFP4)
         with (
             patch("nemo_automodel.components.moe.layers.get_world_size_safe", return_value=4),
             patch("nemo_automodel.components.moe.layers.GroupedExpertsTE", OtherExperts),
@@ -2072,4 +2080,4 @@ class TestNamedExpertClasses:
         ):
             assert type(MoE(moe_config, backend).experts) is OtherExperts
             with pytest.raises(NotImplementedError, match="this setup builds OtherExperts"):
-                MoE(moe_config, backend, **named)
+                PackedMoE(moe_config, backend)

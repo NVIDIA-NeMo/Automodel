@@ -29,6 +29,9 @@ from nemo_automodel.components.models.common import (
     initialize_linear_module,
     initialize_rms_norm_module,
 )
+from nemo_automodel.components.models.nemotron_v3.quantization import nvfp4_expert_layers
+from nemo_automodel.components.moe.layers import MoE
+from nemo_automodel.components.moe.quantized_experts import NVFP4RoutedExperts
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
 
@@ -696,6 +699,10 @@ class NemotronV3Mamba2Mixer(nn.Module):
                 self.out_proj.weight /= math.sqrt(num_hidden_layers)
 
 
+class NemotronNVFP4MoE(NVFP4RoutedExperts, MoE):
+    """MoE layer whose routed experts the checkpoint stores as NVFP4."""
+
+
 class NemotronV3Block(nn.Module):
     """NemotronV3 decoder block (training-only, simplified).
 
@@ -759,24 +766,13 @@ class NemotronV3Block(nn.Module):
                 bias=getattr(config, "mlp_bias", False),
             )
         elif self.block_type == "moe":
-            from nemo_automodel.components.models.nemotron_v3.quantization import nvfp4_expert_layers
-            from nemo_automodel.components.moe.layers import MoE
-            from nemo_automodel.components.moe.quantized_experts import GroupedExpertsDeepEPNVFP4, GroupedExpertsNVFP4
-
             # Use float32 for gate computation (numerical stability)
             if backend.gate_precision is None:
                 backend.gate_precision = torch.float32
 
-            if layer_idx in nvfp4_expert_layers(config):
-                # The checkpoint stores this layer's routed experts as NVFP4: build them packed, as stored.
-                self.mixer = MoE(
-                    moe_config,
-                    backend,
-                    experts_cls=GroupedExpertsNVFP4,
-                    deepep_experts_cls=GroupedExpertsDeepEPNVFP4,
-                )
-            else:
-                self.mixer = MoE(moe_config, backend)
+            # The checkpoint's quantization config says which layers store their routed experts as NVFP4.
+            moe_cls = NemotronNVFP4MoE if layer_idx in nvfp4_expert_layers(config) else MoE
+            self.mixer = moe_cls(moe_config, backend)
         else:
             raise ValueError(f"Invalid block_type: {self.block_type}")
 
