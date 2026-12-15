@@ -55,6 +55,7 @@ import torch
 import torch.nn as nn
 from safetensors.torch import save_file
 
+from nemo_automodel.components.checkpoint.addons import _group_barrier, _is_group_rank_0
 from nemo_automodel.components.speculative.dspark.common import AcceptRatePredictor
 from nemo_automodel.components.speculative.dspark.markov_head import VanillaMarkov, build_markov_head
 
@@ -570,9 +571,7 @@ class UnoHeadsAddon:
             v4_compatible,
             legacy_paramwrapper_layout,
         )
-        is_dist = torch.distributed.is_initialized()
-        is_rank_0 = not is_dist or torch.distributed.get_rank(group=process_group) == 0
-        if is_rank_0:
+        if _is_group_rank_0(process_group):
             os.makedirs(model_path, exist_ok=True)
             if self._aux_heads.rectifier is not None:
                 rectifier_cfg = {
@@ -607,8 +606,7 @@ class UnoHeadsAddon:
                 }
                 save_file(conf_tensors, os.path.join(model_path, _CONFIDENCE_WEIGHTS_FILE))
 
-        if is_dist:
-            torch.distributed.barrier(group=process_group)
+        _group_barrier(process_group)
 
     def post_save(
         self,

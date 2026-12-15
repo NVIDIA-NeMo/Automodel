@@ -36,7 +36,6 @@ from typing import Dict, Tuple
 
 import torch
 import torch.nn as nn
-from torch.distributed.tensor import DTensor
 
 from nemo_automodel.components._peft.lora import lora_token_gate
 from nemo_automodel.components.attention.idlm_mask import (
@@ -63,8 +62,9 @@ from nemo_automodel.components.loss.dllm_loss import (
     UnoDistillLoss,
     scdd_schedule,
 )
+from nemo_automodel.components.training.batch import move_batch_to_device
 from nemo_automodel.components.training.model_output_utils import get_final_hidden_states
-from nemo_automodel.components.utils.model_utils import filter_forward_kwargs, get_lm_head_module
+from nemo_automodel.components.utils.model_utils import _full_tensor, filter_forward_kwargs, get_lm_head_module
 from nemo_automodel.recipes.dllm.uno_config import (
     UnoAuxHeads,
     UnoAuxTrainingState,
@@ -503,9 +503,9 @@ class IDLMStrategy(DLLMStrategy):
         num_batches: int,
         is_train: bool = True,
     ) -> None:
-        """I-DLM microbatch: single ``[x_t | x_0]`` forward + two-CE loss."""
+        """Run a shared I-DLM or Uno microbatch with the token gate active through backward."""
         device = recipe.dist_env.device
-        batch = {k: v.to(device, non_blocking=True) if isinstance(v, torch.Tensor) else v for k, v in batch.items()}
+        batch = move_batch_to_device(batch, device)
 
         clean_input_ids = batch.pop("_clean_input_ids")
         noisy_input_ids = batch.pop("_noisy_input_ids")
@@ -556,15 +556,18 @@ class IDLMStrategy(DLLMStrategy):
             autocast_ctx,
             self._forward_context(model, noisy_input_ids, noise_mask=noise_mask),
         ):
-            out = model(
-                input_ids=concat_input_ids,
-                attention_mask=block_mask,
-                position_ids=concat_position_ids,
-                use_cache=False,
-            )
-            logits = out.logits if not torch.is_tensor(out) else out
-            loss_result = self._compute_loss(
-                recipe, logits, clean_input_ids, noise_mask, attn, seq_len=L, num_diffusion_tokens=num_diffusion_tokens
+            loss_result = self._forward_loss(
+                recipe,
+                model_inputs={
+                    "input_ids": concat_input_ids,
+                    "attention_mask": block_mask,
+                    "position_ids": concat_position_ids,
+                    "use_cache": False,
+                },
+                clean_input_ids=clean_input_ids,
+                noise_mask=noise_mask,
+                valid_mask=attn,
+                num_diffusion_tokens=num_diffusion_tokens,
             )
             microbatch_loss = loss_result.total_loss
             loss_buffer.append(microbatch_loss.detach().clone())
@@ -593,33 +596,26 @@ class IDLMStrategy(DLLMStrategy):
         del noise_mask
         return nullcontext()
 
-    def _compute_loss(
+    def _forward_loss(
         self,
         recipe,
-        logits: torch.Tensor,
+        *,
+        model_inputs: dict,
         clean_input_ids: torch.Tensor,
         noise_mask: torch.Tensor,
         valid_mask: torch.Tensor,
-        *,
-        seq_len: int,
         num_diffusion_tokens: int,
     ) -> DLLMLossOutput:
-        """Score the ``[x_t | x_0]`` logits with the configured loss.
-
-        Args:
-            recipe: The dLLM recipe owning ``dllm_loss_fn``.
-            logits: Tensor of shape [batch, 2 * sequence, vocab] ordered ``[x_t | x_0]``.
-            clean_input_ids: Tensor of shape [batch, sequence] with the clean ``x_0`` tokens.
-            noise_mask: Bool Tensor of shape [batch, sequence] marking corrupted (supervised) positions.
-            valid_mask: Tensor of shape [batch, sequence] marking non-padding positions.
-            seq_len: Length ``sequence`` of one copy.
-            num_diffusion_tokens: Global supervised-token count used as the loss denominator.
-
-        Returns:
-            The loss module's :class:`DLLMLossOutput`.
-        """
+        """Score the noisy and clean copies with the I-DLM cross-entropy loss."""
+        out = recipe.model_parts[0](**model_inputs)
+        logits = out if torch.is_tensor(out) else out.logits
         return recipe.dllm_loss_fn(
-            logits, clean_input_ids, noise_mask, valid_mask, seq_len=seq_len, num_diffusion_tokens=num_diffusion_tokens
+            logits,
+            clean_input_ids,
+            noise_mask,
+            valid_mask,
+            seq_len=clean_input_ids.size(1),
+            num_diffusion_tokens=num_diffusion_tokens,
         )
 
 
@@ -636,37 +632,13 @@ def _resolve_total_steps(step_scheduler) -> int | None:
     return int(max_steps) if max_steps is not None else None
 
 
-def _supports_selective_hidden_projection(model: nn.Module) -> bool:
-    """Return True when ``model`` exposes an LM head and supports ``logits_to_keep`` + ``output_hidden_states``."""
+def _selective_lm_head(model: nn.Module) -> nn.Module | None:
+    """Return the LM head when the forward can skip full logits and return hidden states."""
     unwrapped = unwrap_ddp_model(model)
-    if get_lm_head_module(unwrapped) is None:
-        return False
-    accepted = filter_forward_kwargs(model, {"logits_to_keep": 1, "output_hidden_states": True})
-    return "logits_to_keep" in accepted and "output_hidden_states" in accepted
-
-
-def _extract_lm_head_tensors(lm_head: nn.Module) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Extract (and gather if FSDP2 DTensor) LM-head weight and optional bias once per microbatch.
-
-    Returns:
-        Tuple ``(lm_weight, lm_bias)`` where ``lm_weight`` is a Tensor of shape [vocab, hidden]
-        and ``lm_bias`` is an optional Tensor of shape [vocab]. Frozen weights are detached so
-        chunked checkpointed projection builds no unnecessary weight-grad graph.
-    """
-    raw_weight = lm_head.weight
-    if not isinstance(raw_weight, torch.Tensor):
-        raise TypeError(f"Expected LM head weight to be a Tensor, got {type(raw_weight).__name__}.")
-    weight = raw_weight.full_tensor() if isinstance(raw_weight, DTensor) else raw_weight
-    if not raw_weight.requires_grad:
-        weight = weight.detach()
-
-    raw_bias = getattr(lm_head, "bias", None)
-    bias: torch.Tensor | None = None
-    if isinstance(raw_bias, torch.Tensor):
-        bias = raw_bias.full_tensor() if isinstance(raw_bias, DTensor) else raw_bias
-        if not raw_bias.requires_grad:
-            bias = bias.detach()
-    return weight, bias
+    accepted = filter_forward_kwargs(unwrapped, {"logits_to_keep": 1, "output_hidden_states": True})
+    if "logits_to_keep" in accepted and "output_hidden_states" in accepted:
+        return get_lm_head_module(unwrapped)
+    return None
 
 
 class UnoStrategy(IDLMStrategy):
@@ -784,14 +756,13 @@ class UnoStrategy(IDLMStrategy):
 
     def _setup_aux_heads(self, recipe, model: nn.Module) -> None:
         """Build Uno-Plus rectifier/confidence heads, optimizers, and checkpoint export addon."""
-        if not _supports_selective_hidden_projection(model):
+        lm_head = _selective_lm_head(model)
+        if lm_head is None:
             raise ValueError(
                 "Uno-Plus rectifier and confidence heads require a causal LM exposing lm_head and "
                 "supporting logits_to_keep + output_hidden_states."
             )
-        unwrapped = unwrap_ddp_model(model)
-        lm_head = get_lm_head_module(unwrapped)
-        lm_weight = getattr(lm_head, "weight", None) if lm_head is not None else None
+        lm_weight = getattr(lm_head, "weight", None)
         if not isinstance(lm_weight, torch.Tensor):
             raise ValueError("Uno-Plus auxiliary heads require a model with an accessible lm_head.weight.")
         vocab_size, hidden_size = int(lm_weight.shape[0]), int(lm_weight.shape[1])
@@ -1037,140 +1008,68 @@ class UnoStrategy(IDLMStrategy):
         gate = torch.cat([noisy_half, torch.zeros_like(noisy_half)], dim=1)
         return lora_token_gate(model, gate)
 
-    def forward_backward(
+    def _forward_loss(
         self,
         recipe,
-        idx: int,
-        batch: dict,
         *,
-        loss_buffer: list,
+        model_inputs: dict,
+        clean_input_ids: torch.Tensor,
+        noise_mask: torch.Tensor,
+        valid_mask: torch.Tensor,
         num_diffusion_tokens: int,
-        num_ar_tokens: int | None = None,
-        num_batches: int,
-        is_train: bool = True,
-    ) -> None:
-        """Uno / Uno-Plus microbatch using selective chunked hidden projection when supported."""
+    ) -> DLLMLossOutput:
+        """Project supervised rows in chunks when the model exposes its final hidden states."""
         model = recipe.model_parts[0]
-        use_hidden_path = isinstance(recipe.dllm_loss_fn, UnoDistillLoss) and _supports_selective_hidden_projection(
-            model
-        )
-        if not use_hidden_path:
+        seq_len = clean_input_ids.size(1)
+        lm_head = _selective_lm_head(model) if isinstance(recipe.dllm_loss_fn, UnoDistillLoss) else None
+        if lm_head is None:
             if self._aux_heads is not None:
                 raise RuntimeError(
                     "Uno-Plus auxiliary heads require selective hidden-state projection with UnoDistillLoss."
                 )
-            super().forward_backward(
-                recipe,
-                idx,
-                batch,
-                loss_buffer=loss_buffer,
-                num_diffusion_tokens=num_diffusion_tokens,
-                num_ar_tokens=num_ar_tokens,
-                num_batches=num_batches,
-                is_train=is_train,
+            out = model(**model_inputs)
+            logits = out if torch.is_tensor(out) else out.logits
+            return recipe.dllm_loss_fn(
+                logits, noise_mask, valid_mask, seq_len=seq_len, num_diffusion_tokens=num_diffusion_tokens
             )
-            return
-
-        device = recipe.dist_env.device
-        batch = {k: v.to(device, non_blocking=True) if isinstance(v, torch.Tensor) else v for k, v in batch.items()}
-
-        clean_input_ids = batch.pop("_clean_input_ids")
-        noisy_input_ids = batch.pop("_noisy_input_ids")
-        noise_mask = batch.pop("_noise_mask")
-        batch.pop("_p_mask", None)
-        batch.pop("loss_mask", None)
-        attn = batch.get("attention_mask")
-        if attn is None:
-            attn = torch.ones_like(noisy_input_ids)
-
-        sync_ctx = (
-            get_sync_ctx(
-                model,
-                idx == num_batches - 1,
-                defer_fsdp_grad_sync=getattr(recipe.distributed_config, "defer_fsdp_grad_sync", True),
-            )
-            if is_train
-            else nullcontext()
-        )
-        autocast_dtype = getattr(recipe.distributed_config, "autocast_dtype", None)
-        autocast_ctx = (
-            torch.autocast(device_type="cuda", dtype=autocast_dtype) if autocast_dtype is not None else nullcontext()
-        )
-        te_ctx = recipe.te_quantization.maybe_te_autocast() if recipe.te_quantization is not None else nullcontext()
-        cp_sharder = ContextParallelSharder(None, recipe.device_mesh, {})
-        train_ctx, _ = cp_sharder.shard({})
-
-        L = noisy_input_ids.size(1)
-        concat_input_ids = torch.cat([noisy_input_ids, clean_input_ids], dim=1)
-        pos = torch.arange(L, device=device)
-        concat_position_ids = torch.cat([pos, pos]).unsqueeze(0).expand(concat_input_ids.size(0), -1)
-        if getattr(getattr(model, "config", None), "_attn_implementation", None) == "flex_attention":
-            block_mask = create_idlm_block_mask(L, self.block_size, attn, device=device, draft_window=self.draft_window)
-        else:
-            mp_policy = getattr(recipe.distributed_config, "mp_policy", None)
-            mask_dtype = autocast_dtype or getattr(mp_policy, "param_dtype", None) or torch.float32
-            block_mask = create_idlm_sdpa_mask(
-                L, self.block_size, attn, device=device, dtype=mask_dtype, draft_window=self.draft_window
-            )
-
-        lm_head = get_lm_head_module(unwrap_ddp_model(model))
-        if lm_head is None:
-            raise RuntimeError("Uno selective hidden projection requires a model exposing lm_head.")
 
         rectifier = self._aux_heads.rectifier if self._aux_heads is not None else None
         confidence_head = self._aux_heads.confidence_head if self._aux_heads is not None else None
 
-        with (
-            train_ctx(),
-            sync_ctx,
-            te_ctx,
-            autocast_ctx,
-            self._forward_context(model, noisy_input_ids, noise_mask=noise_mask),
-        ):
-            out = model(
-                input_ids=concat_input_ids,
-                attention_mask=block_mask,
-                position_ids=concat_position_ids,
-                use_cache=False,
-                logits_to_keep=1,
-                output_hidden_states=True,
-            )
-            hidden_states = get_final_hidden_states(out)
-            del out
-            if hidden_states is None:
-                raise RuntimeError("Model forward with output_hidden_states=True returned no hidden_states.")
+        out = model(**model_inputs, logits_to_keep=1, output_hidden_states=True)
+        hidden_states = get_final_hidden_states(out)
+        del out
+        if hidden_states is None:
+            raise RuntimeError("Model forward with output_hidden_states=True returned no hidden_states.")
 
-            lm_weight, lm_bias = _extract_lm_head_tensors(lm_head)
-            hidden_out = recipe.dllm_loss_fn.forward_from_hidden(
-                hidden_states,
-                lm_weight=lm_weight,
-                lm_bias=lm_bias,
-                clean_input_ids=clean_input_ids,
-                answer_mask=noise_mask,
-                valid_mask=attn,
-                seq_len=L,
-                block_size=self.block_size,
-                num_diffusion_tokens=num_diffusion_tokens,
-                rectifier=rectifier,
-                confidence_head=confidence_head,
-                num_confidence_tokens=self._num_confidence_tokens,
-                confidence_alpha=self._uno_config.confidence.alpha,
-                confidence_with_rectifier=self._uno_config.confidence.with_rectifier,
-                confidence_detach_features=self._uno_config.confidence.detach_features,
-            )
-            loss_result = hidden_out.loss_output
-            microbatch_loss = loss_result.total_loss
-            loss_buffer.append(microbatch_loss.detach().clone())
-            recipe._dllm_loss_buffer.append(loss_result.dllm_loss)
-            self._accept_sum_buffer.append(hidden_out.accept_sum_per_pos)
-            self._accept_count_buffer.append(hidden_out.accept_count_per_pos)
-            totals = hidden_out.metric_sums.copy()
-            if hidden_out.confidence_loss is not None:
-                totals["confidence_loss"] = hidden_out.confidence_loss
-            self._metric_sums.append(totals)
-
-            if is_train:
-                (microbatch_loss * recipe._get_dp_group_size(include_cp=True)).backward()
+        # Materialize each FSDP2 parameter once for all projection chunks.
+        lm_weight = _full_tensor(lm_head.weight)
+        bias = getattr(lm_head, "bias", None)
+        lm_bias = _full_tensor(bias) if isinstance(bias, torch.Tensor) else None
+        hidden_out = recipe.dllm_loss_fn.forward_from_hidden(
+            hidden_states,
+            lm_weight=lm_weight,
+            lm_bias=lm_bias,
+            clean_input_ids=clean_input_ids,
+            answer_mask=noise_mask,
+            valid_mask=valid_mask,
+            seq_len=seq_len,
+            block_size=self.block_size,
+            num_diffusion_tokens=num_diffusion_tokens,
+            rectifier=rectifier,
+            confidence_head=confidence_head,
+            num_confidence_tokens=self._num_confidence_tokens,
+            confidence_alpha=self._uno_config.confidence.alpha,
+            confidence_with_rectifier=self._uno_config.confidence.with_rectifier,
+            confidence_detach_features=self._uno_config.confidence.detach_features,
+        )
+        self._accept_sum_buffer.append(hidden_out.accept_sum_per_pos)
+        self._accept_count_buffer.append(hidden_out.accept_count_per_pos)
+        totals = hidden_out.metric_sums.copy()
+        if hidden_out.confidence_loss is not None:
+            totals["confidence_loss"] = hidden_out.confidence_loss
+        self._metric_sums.append(totals)
+        return hidden_out.loss_output
 
     def collect_step_metrics(self, recipe) -> dict[str, float]:
         """Reduce per-position acceptance, sample-level recall and token-level confidence metrics."""
@@ -1205,21 +1104,6 @@ class UnoStrategy(IDLMStrategy):
         self._accept_sum_buffer.clear()
         self._accept_count_buffer.clear()
         self._metric_sums.clear()
-
-    def _compute_loss(
-        self,
-        recipe,
-        logits: torch.Tensor,
-        clean_input_ids: torch.Tensor,
-        noise_mask: torch.Tensor,
-        valid_mask: torch.Tensor,
-        *,
-        seq_len: int,
-        num_diffusion_tokens: int,
-    ) -> DLLMLossOutput:
-        return recipe.dllm_loss_fn(
-            logits, noise_mask, valid_mask, seq_len=seq_len, num_diffusion_tokens=num_diffusion_tokens
-        )
 
 
 class DFlashStrategy(DLLMStrategy):
