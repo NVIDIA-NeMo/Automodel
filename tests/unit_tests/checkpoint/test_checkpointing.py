@@ -60,6 +60,7 @@ from nemo_automodel.components.checkpoint.checkpointing import (
     _equally_divide_layers,
     _is_custom_model,
     _load_hf_bin_checkpoint,
+    _load_hf_checkpoint_preserving_dtype,
     _load_hf_safetensors_checkpoint,
     _model_has_dtensors,
     _new_gloo_process_group,
@@ -1715,6 +1716,50 @@ def test_load_hf_bin_checkpoint_rejects_pickled_module(tmp_path):
 
     with pytest.raises(RuntimeError, match="Refusing to load torch artifact"):
         _load_hf_bin_checkpoint(str(checkpoint_path))
+
+
+def _write_safetensors_dir_with_training_args(directory: Path, state_dict: dict[str, torch.Tensor]) -> None:
+    """Write safetensors weights plus the pickled training_args.bin that the HF Trainer saves next to them."""
+    save_file({key: value.detach().clone() for key, value in state_dict.items()}, directory / "model.safetensors")
+    torch.save(SimpleNamespace(learning_rate=1e-4), directory / "training_args.bin")
+
+
+def test_load_hf_checkpoint_preserving_dtype_prefers_safetensors_over_bin_files(tmp_path):
+    """Safetensors weights win over other .bin files in the same directory."""
+    expected = {"weight": torch.arange(4, dtype=torch.bfloat16)}
+    _write_safetensors_dir_with_training_args(tmp_path, expected)
+
+    actual = _load_hf_checkpoint_preserving_dtype(str(tmp_path))
+
+    assert actual is not None and actual.keys() == {"weight"}
+    assert actual["weight"].dtype == torch.bfloat16
+    torch.testing.assert_close(actual["weight"], expected["weight"])
+
+
+def test_load_model_init_step_ignores_bin_files_next_to_safetensors(tmp_path):
+    """A base checkpoint saved by the HF Trainer loads its safetensors weights despite training_args.bin."""
+    source = torch.nn.Linear(4, 4)
+    _write_safetensors_dir_with_training_args(tmp_path, source.state_dict())
+    config = CheckpointingConfig(
+        enabled=True,
+        checkpoint_dir=str(tmp_path / "checkpoints"),
+        model_save_format="safetensors",
+        model_cache_dir=str(tmp_path / "cache"),
+        model_repo_id="test/model",
+        save_consolidated=False,
+        is_peft=False,
+    )
+    with patch("torch.distributed.is_initialized", return_value=False):
+        checkpointer = Checkpointer(config, dp_rank=0, tp_rank=0, pp_rank=0, moe_mesh=None)
+    model = torch.nn.Linear(4, 4)
+    with torch.no_grad():
+        model.weight.zero_()
+        model.bias.zero_()
+
+    checkpointer.load_model(model, model_path=str(tmp_path), is_init_step=True)
+
+    torch.testing.assert_close(model.weight, source.weight)
+    torch.testing.assert_close(model.bias, source.bias)
 
 
 # =============================================================================

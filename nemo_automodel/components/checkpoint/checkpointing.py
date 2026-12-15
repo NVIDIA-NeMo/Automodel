@@ -1266,7 +1266,9 @@ class Checkpointer:
         if (
             is_init_step
             and len(model_state.model) == 1
-            and (_is_bin_checkpoint(model_path) or safetensors_requires_full_cpu)
+            # A directory with safetensors weights can also hold .bin files (training_args.bin from the HF Trainer,
+            # or pytorch_model.bin next to model.safetensors); the safetensors weights decide the path.
+            and ((not is_safetensors and _is_bin_checkpoint(model_path)) or safetensors_requires_full_cpu)
         ):
             t0 = time.monotonic()
             # Full-state safetensors remain mmap-backed. Prefault only when the
@@ -3439,10 +3441,10 @@ def _load_hf_checkpoint_preserving_dtype(
         model_path: Path to checkpoint file or directory.
     """
 
-    if _is_bin_checkpoint(model_path):
-        return _load_hf_bin_checkpoint(model_path)
-    elif _is_safetensors_checkpoint(model_path):
+    if _is_safetensors_checkpoint(model_path):
         return _load_hf_safetensors_checkpoint(model_path, prefault_mmap=prefault_safetensors)
+    elif _is_bin_checkpoint(model_path):
+        return _load_hf_bin_checkpoint(model_path)
     return None
 
 
