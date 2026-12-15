@@ -179,7 +179,9 @@ def configure_lightning_quantization(model: "NemotronHForCausalLM", config: Ligh
 
     The scheme of each projection is read from the checkpoint's declaration. Routed experts are packed NVFP4
     weights, declared ``W4A16_NVFP4`` (Lightning) or ``NVFP4`` with 4-bit input activations (Ultra). Each
-    shared-expert, Mamba and LM-head projection is ``W4A16_NVFP4``, ``FP8`` or, when not declared, left dense.
+    shared-expert, Mamba and LM-head projection is ``W4A16_NVFP4``, ``FP8`` or, when not declared, left dense;
+    ``validate_nvfp4_checkpoint_config`` refuses a checkpoint that stores quantized tensors for a projection
+    left dense.
 
     Args:
         model: Native Nemotron model before checkpoint loading and PEFT injection.

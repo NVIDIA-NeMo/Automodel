@@ -1450,6 +1450,9 @@ def validate_nvfp4_checkpoint_config(checkpoint_dir: str, *, mixed_experts: set[
     routed-expert projection must carry ``weight`` (``U8`` or ``I8`` codes, [out, in / 2]), ``weight_scale``
     (``F8_E4M3``, [out, in / NVFP4_BLOCK_SIZE]) and a scalar ``F32`` ``weight_scale_2``. The checkpoint load
     enforces shapes only and copies with dtype conversion, so a wrongly typed export would otherwise load silently.
+    For a mixed-precision checkpoint the headers are also checked against the declaration: a projection that
+    ``quantized_layers`` does not list is built dense, so a ``weight_scale`` stored for it is refused. FP8 codes
+    have the shape of a dense weight and would otherwise load as weights without their scales.
 
     Args:
         mixed_experts: Packed routed projections identified by a model that consumes the full mixed-precision layout.
@@ -1457,8 +1460,9 @@ def validate_nvfp4_checkpoint_config(checkpoint_dir: str, *, mixed_experts: set[
             check).
 
     Raises:
-        ValueError: If the metadata names another algorithm or block size, or an expert tensor has another dtype or
-            an inconsistent shape.
+        ValueError: If the metadata names another algorithm or block size, an expert tensor has another dtype or
+            an inconsistent shape, or a mixed-precision checkpoint stores quantized tensors for a projection its
+            declaration does not list.
     """
     quant_algo = group_size = None
     hf_quant = os.path.join(checkpoint_dir, "hf_quant_config.json")
@@ -1485,7 +1489,7 @@ def validate_nvfp4_checkpoint_config(checkpoint_dir: str, *, mixed_experts: set[
         packed = [{"quant_algo": algo, "group_size": NVFP4_BLOCK_SIZE} for algo in ("W4A16_NVFP4", "NVFP4")]
         if any(declared.get(name) not in packed for name in mixed_experts):
             raise ValueError("ModelOpt mixed-precision checkpoint has incompatible routed expert declarations")
-        _validate_nvfp4_expert_tensor_headers(checkpoint_dir, mixed_experts=mixed_experts)
+        _validate_nvfp4_expert_tensor_headers(checkpoint_dir, mixed_experts=mixed_experts, declared=set(declared))
         return
     if str(quant_algo).upper() != "NVFP4":
         raise ValueError(
@@ -1506,18 +1510,35 @@ _NVFP4_EXPERT_TENSOR = re.compile(
 _NVFP4_EXPERT_TENSOR_DTYPES = {"weight": ("U8", "I8"), "weight_scale": ("F8_E4M3",), "weight_scale_2": ("F32",)}
 
 
-def _validate_nvfp4_expert_tensor_headers(checkpoint_dir: str, *, mixed_experts: set[str] | None = None) -> None:
-    """Check the dtype and shape of every routed-expert tensor in the checkpoint's safetensors headers."""
+def _validate_nvfp4_expert_tensor_headers(
+    checkpoint_dir: str, *, mixed_experts: set[str] | None = None, declared: set[str] | None = None
+) -> None:
+    """Check the dtype and shape of every routed-expert tensor in the checkpoint's safetensors headers.
+
+    Args:
+        checkpoint_dir: Local HF checkpoint directory.
+        mixed_experts: Packed routed projections of a mixed-precision model; other expert tensors are skipped.
+        declared: Every projection the mixed-precision declaration lists. A ``weight_scale`` stored for any other
+            projection is refused.
+
+    Raises:
+        ValueError: If an expert tensor has another dtype or an inconsistent shape, a declared expert is missing,
+            or the checkpoint stores quantized tensors for a projection that is not declared.
+    """
     files = sorted(glob.glob(os.path.join(checkpoint_dir, "*.safetensors")))
     if not files:
         return
     # "<...>.experts.{E}.{proj}" -> {suffix: shape}
     projections: dict[str, dict[str, list[int]]] = {}
+    undeclared: set[str] = set()
     for file_name in files:
         with open(file_name, "rb") as stream:
             header_size = int.from_bytes(stream.read(8), "little")
             header = json.loads(stream.read(header_size))
         for key, entry in header.items():
+            name = key.removesuffix(".weight_scale")
+            if declared is not None and name != key and name not in declared:
+                undeclared.add(name)
             match = _NVFP4_EXPERT_TENSOR.search(key)
             if match is None:
                 continue
@@ -1532,6 +1553,11 @@ def _validate_nvfp4_expert_tensor_headers(checkpoint_dir: str, *, mixed_experts:
                     f"expert {suffix}, found {dtype!r}; expert_weight_format='nvfp4' needs an experts-only NVFP4 export"
                 )
             projections.setdefault(key[: -len(suffix) - 1], {})[suffix] = list(entry.get("shape", []))
+    if undeclared:
+        raise ValueError(
+            f"The checkpoint holds quantized tensors for {len(undeclared)} projection(s) that quantized_layers does "
+            f"not declare, the first: {min(undeclared)}.weight_scale"
+        )
     if mixed_experts is not None and mixed_experts != projections.keys():
         raise ValueError("Some declared NVFP4 experts are missing from the checkpoint")
     if not projections:

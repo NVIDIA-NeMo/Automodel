@@ -174,6 +174,20 @@ def test_checkpoint_check_rejects_routed_experts_declared_in_fp8(tmp_path: Path)
         validate_nvfp4_checkpoint_config(str(tmp_path), mixed_experts=set(_ROUTED))
 
 
+def test_checkpoint_check_rejects_quantized_tensors_of_an_undeclared_projection(tmp_path: Path) -> None:
+    # A projection left out of the declaration is built dense; FP8 codes have the shape of a dense weight.
+    _write_checkpoint(tmp_path, _W4A4_LAYER)
+    tensors = {}
+    for name in _MAMBA:
+        tensors[f"{name}.weight"] = torch.zeros(16, 16, dtype=torch.uint8).view(torch.float8_e4m3fn)
+        tensors[f"{name}.weight_scale"] = torch.tensor(1.0)
+        tensors[f"{name}.input_scale"] = torch.ones(1)
+    save_file(tensors, str(tmp_path / "model-00002.safetensors"))
+    message = "quantized tensors for 2 projection.s. that quantized_layers does not declare, the first: "
+    with pytest.raises(ValueError, match=message + "backbone.layers.0.mixer.in_proj.weight_scale$"):
+        validate_nvfp4_checkpoint_config(str(tmp_path), mixed_experts=set(_ROUTED))
+
+
 def _relu2_mlp_with_lora(fp8: bool) -> MLP:
     mlp = MLP(16, 32, "torch", activation="relu2")
     for name in ("up_proj", "down_proj"):
