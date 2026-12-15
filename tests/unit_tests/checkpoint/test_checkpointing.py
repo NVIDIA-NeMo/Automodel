@@ -1762,6 +1762,68 @@ def test_load_model_init_step_ignores_bin_files_next_to_safetensors(tmp_path):
     torch.testing.assert_close(model.bias, source.bias)
 
 
+class _IdentityStateDictAdapter(StateDictAdapter):
+    """A state dict adapter that renames nothing; a model that carries one takes the full-state CPU branch."""
+
+    def to_hf(self, state_dict, **kwargs):
+        return dict(state_dict)
+
+    def from_hf(self, hf_state_dict, device_mesh=None, **kwargs):
+        return dict(hf_state_dict)
+
+    def convert_single_tensor_to_hf(self, fqn, tensor, **kwargs):
+        return [(fqn, tensor)]
+
+
+def _write_bin_dir_with_adapter_safetensors(directory: Path, state_dict: dict[str, torch.Tensor]) -> None:
+    """Write .bin weights plus a safetensors file that is not the model weights (a PEFT adapter)."""
+    torch.save({key: value.detach().clone() for key, value in state_dict.items()}, directory / "pytorch_model.bin")
+    save_file(
+        {"lora_A.weight": torch.ones(2, 4), "lora_B.weight": torch.zeros(4, 2)},
+        directory / "adapter_model.safetensors",
+    )
+
+
+def test_load_hf_checkpoint_preserving_dtype_reads_bin_weights_next_to_other_safetensors(tmp_path):
+    """The .bin weights load when the only safetensors file in the directory is not the model weights."""
+    expected = {"weight": torch.arange(4, dtype=torch.bfloat16)}
+    _write_bin_dir_with_adapter_safetensors(tmp_path, expected)
+
+    actual = _load_hf_checkpoint_preserving_dtype(str(tmp_path))
+
+    assert actual is not None and actual.keys() == {"weight"}
+    torch.testing.assert_close(actual["weight"], expected["weight"])
+
+
+@pytest.mark.parametrize("with_state_dict_adapter", [False, True])
+def test_load_model_init_step_reads_bin_weights_next_to_other_safetensors(tmp_path, with_state_dict_adapter):
+    """A .bin base checkpoint loads its weights despite an adapter's safetensors file in the same directory."""
+    source = torch.nn.Linear(4, 4)
+    _write_bin_dir_with_adapter_safetensors(tmp_path, source.state_dict())
+    config = CheckpointingConfig(
+        enabled=True,
+        checkpoint_dir=str(tmp_path / "checkpoints"),
+        model_save_format="safetensors",
+        model_cache_dir=str(tmp_path / "cache"),
+        model_repo_id="test/model",
+        save_consolidated=False,
+        is_peft=False,
+    )
+    with patch("torch.distributed.is_initialized", return_value=False):
+        checkpointer = Checkpointer(config, dp_rank=0, tp_rank=0, pp_rank=0, moe_mesh=None)
+    model = torch.nn.Linear(4, 4)
+    with torch.no_grad():
+        model.weight.zero_()
+        model.bias.zero_()
+    if with_state_dict_adapter:
+        model.state_dict_adapter = _IdentityStateDictAdapter()
+
+    checkpointer.load_model(model, model_path=str(tmp_path), is_init_step=True)
+
+    torch.testing.assert_close(model.weight, source.weight)
+    torch.testing.assert_close(model.bias, source.bias)
+
+
 # =============================================================================
 # Tests for load_model: DDP-wrapped state dict adapters
 # =============================================================================
