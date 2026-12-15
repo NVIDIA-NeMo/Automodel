@@ -5,6 +5,7 @@
 # into the active overrides list and fix any new errors.
 [environment]
 python-version = "3.11"
+extra-paths = ["typings"]
 
 [src]
 include = ["nemo_automodel", "examples"]

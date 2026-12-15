@@ -29,6 +29,10 @@ from pathlib import Path
 
 def main() -> int:
     """Require complete signatures and consistent types in ty's opt-in scope."""
+    import torch.distributed as dist
+
+    if not dist.is_available():
+        raise RuntimeError("Type checking requires a PyTorch build with distributed support (USE_DISTRIBUTED=1)")
     config = tomllib.loads(Path("ty.toml").read_text())
     targets = sorted({pattern.removesuffix("/**") for entry in config["overrides"] for pattern in entry["include"]})
     if not targets or any(not Path(target).exists() or any(c in target for c in "*?[") for target in targets):

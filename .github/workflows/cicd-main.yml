@@ -226,6 +226,11 @@ jobs:
           source ./venv/bin/activate
           uv run --active python -m unittest discover -s tests/unit_tests/tools -p test_annotation_policy.py
 
+      - name: Test distributed typing contracts
+        run: |
+          source ./venv/bin/activate
+          uv run --active python -m unittest discover -s tests/unit_tests/tools -p test_distributed_typing.py
+
       - name: Run annotation policy, signature completeness, and ty
         run: |
           source ./venv/bin/activate
