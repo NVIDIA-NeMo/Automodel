@@ -49,6 +49,31 @@ from nemo_automodel.components.utils.model_utils import squeeze_input_for_thd
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
 
+def derive_padding_mask_from_attention_mask(attention_mask: torch.Tensor) -> torch.Tensor:
+    """Derive a boolean padding mask (``True`` = padded) from a 1D, 2D, or 4D mask.
+
+    Args:
+        attention_mask: Validity, indexed document, or 4D block-causal mask of
+            shape ``[sequence]``, ``[batch, sequence]``, or
+            ``[batch, heads, sequence, sequence]``.
+
+    Returns:
+        Boolean padding mask with ``True`` at padded positions, of shape
+        ``[sequence]`` or ``[batch, sequence]``.
+    """
+    if attention_mask.ndim <= 2:
+        # 1D/2D mask (standard or indexed packing mask): invert directly.
+        return attention_mask.bool().logical_not()
+    # 4D mask [B, 1, S, S] (e.g. from the sdpa packing collater):
+    # extract per-token padding from the diagonal (a token is padded
+    # if it cannot attend to itself). Float additive masks encode valid
+    # tokens as 0.0 and masked tokens as negative values (e.g. -inf).
+    diag = attention_mask[:, 0].diagonal(dim1=-2, dim2=-1)
+    if attention_mask.is_floating_point():
+        return diag < 0
+    return diag.bool().logical_not()
+
+
 class Block(nn.Module):
     def __init__(self, layer_idx: int, config: Qwen3NextConfig, moe_config: MoEConfig, backend: BackendConfig):
         super().__init__()
@@ -101,6 +126,7 @@ class Block(nn.Module):
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
+        derive_padding_mask: bool = True,
         **attn_kwargs: Any,
     ) -> torch.Tensor:
         """Run one Qwen3-Next decoder block.
@@ -112,20 +138,16 @@ class Block(nn.Module):
                 4D block-causal mask of shape [batch, 1, sequence, sequence].
             padding_mask: Optional boolean padding mask of shape [batch, sequence].
             position_ids: Optional token positions of shape [batch, sequence] or [axes, batch, sequence].
+            derive_padding_mask: Whether to derive ``padding_mask`` from ``attention_mask``
+                when ``padding_mask`` is ``None``. Callers that intentionally pass
+                ``padding_mask=None`` for unpadded packed inputs set this to ``False``.
             **attn_kwargs: Additional backend-specific attention arguments.
 
         Returns:
             Hidden states with the same shape and dtype as ``x``.
         """
-        if attention_mask is not None and padding_mask is None:
-            if attention_mask.ndim <= 2:
-                # 1D/2D mask (standard or indexed packing mask): invert directly.
-                padding_mask = attention_mask.bool().logical_not()
-            else:
-                # 4D mask [B, 1, S, S] (e.g. from the sdpa packing collater):
-                # extract per-token padding from the diagonal (a token is padded
-                # if it cannot attend to itself).
-                padding_mask = attention_mask[:, 0].diagonal(dim1=-2, dim2=-1).bool().logical_not()
+        if derive_padding_mask and attention_mask is not None and padding_mask is None:
+            padding_mask = derive_padding_mask_from_attention_mask(attention_mask)
 
         if self.layer_type == "linear_attention":
             attn_out = self.linear_attn(

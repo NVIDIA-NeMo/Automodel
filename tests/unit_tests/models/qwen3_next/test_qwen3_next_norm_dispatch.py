@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
+import pytest
 import torch
 from transformers.models.qwen3_next.configuration_qwen3_next import Qwen3NextConfig
 from transformers.models.qwen3_next.modeling_qwen3_next import Qwen3NextRMSNormGated
@@ -34,14 +35,40 @@ from nemo_automodel.components.moe.config import MoEConfig
 
 
 def _fp32_rms_norm_reference(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    """Compute fp32 Gemma-style RMSNorm reference ``(1 + weight) * rms_norm(x)``.
+
+    Args:
+        x: Input tensor of shape ``[..., dim]``.
+        weight: RMSNorm gain parameter of shape ``[dim]``.
+        eps: Variance epsilon for numerical stability.
+
+    Returns:
+        Normalized tensor of shape ``[..., dim]`` cast back to ``x.dtype``.
+    """
     out = x.float()
     out = out * torch.rsqrt(out.pow(2).mean(-1, keepdim=True) + eps)
     return (out * (1.0 + weight.float())).type_as(x)
 
 
 def _native_rms_norm_reference(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    """Compute native-dtype Gemma-style RMSNorm reference ``(1 + weight) * rms_norm(x)``.
+
+    Args:
+        x: Input tensor of shape ``[..., dim]``.
+        weight: RMSNorm gain parameter of shape ``[dim]``.
+        eps: Variance epsilon for numerical stability.
+
+    Returns:
+        Normalized tensor of shape ``[..., dim]`` in ``x.dtype``.
+    """
     out = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)
     return (out * (1.0 + weight)).type_as(x)
+
+
+class _FakeDTensor(torch.Tensor):
+    """Minimal ``torch.Tensor`` subclass used to exercise ``DTensor`` dispatch on CPU."""
+
+    pass
 
 
 def _small_gdn_config() -> Qwen3NextConfig:
@@ -121,6 +148,34 @@ class TestRMSNormDispatch:
             gated = Qwen3NextBackendRMSNormGated(16, eps=1e-6, rms_norm=impl)
             assert gated._core is layers._gated_norm_fp32_core
 
+    @pytest.mark.parametrize("dtensor_target", ["input", "weight"])
+    def test_compiled_rmsnorm_falls_back_to_eager_for_dtensor(self, monkeypatch, dtensor_target: str):
+        torch.manual_seed(0)
+        monkeypatch.setattr(layers, "DTensor", _FakeDTensor)
+        norm = Qwen3NextRMSNorm(dim=16, eps=1e-6, rms_norm="torch_fp32", compile_norm=True)
+        norm.reset_parameters()
+
+        x = torch.randn(4, 8, 16, dtype=torch.float32)
+        expected = _fp32_rms_norm_reference(x, norm.weight, norm.eps)
+
+        if dtensor_target == "input":
+            x_in = x.as_subclass(_FakeDTensor)
+        else:
+            x_in = x
+            weight_dt = norm.weight.detach().as_subclass(_FakeDTensor)
+            del norm._parameters["weight"]
+            norm.weight = weight_dt
+
+        with (
+            patch.object(norm, "_eager_core", wraps=norm._eager_core) as mock_eager,
+            patch.object(norm, "_core", wraps=norm._core) as mock_compiled,
+        ):
+            out = norm(x_in)
+
+        assert mock_eager.call_count == 1
+        assert mock_compiled.call_count == 0
+        assert torch.allclose(out.as_subclass(torch.Tensor), expected, atol=1e-6)
+
 
 class TestGatedNorm:
     def _gdn(self) -> Qwen3NextFp32GatedDeltaNet:
@@ -152,6 +207,50 @@ class TestGatedNorm:
         assert native_out.shape == fp32_out.shape
         assert native_out.dtype == fp32_out.dtype
         assert torch.allclose(native_out.float(), fp32_out.float(), rtol=0.05, atol=0.05)
+
+    @pytest.mark.parametrize("rms_norm", ["torch_fp32", "torch"])
+    def test_gdn_gated_norm_compile_norm_matches_eager(self, rms_norm: str):
+        torch.manual_seed(0)
+        eager = Qwen3NextBackendRMSNormGated(16, eps=1e-6, rms_norm=rms_norm, compile_norm=False)
+        compiled = Qwen3NextBackendRMSNormGated(16, eps=1e-6, rms_norm=rms_norm, compile_norm=True)
+        compiled.weight.data.copy_(eager.weight.data)
+
+        x = torch.randn(32, 16, dtype=torch.bfloat16)
+        gate = torch.randn(32, 16, dtype=torch.bfloat16)
+        assert compiled._compiled is True
+        eager_out = eager(x, gate)
+        compiled_out = compiled(x, gate)
+        assert compiled_out.dtype == eager_out.dtype
+        assert torch.allclose(compiled_out.float(), eager_out.float(), rtol=2e-2, atol=2e-2)
+
+    @pytest.mark.parametrize("dtensor_target", ["hidden_states", "gate", "weight"])
+    def test_compiled_gated_norm_falls_back_to_eager_for_dtensor(self, monkeypatch, dtensor_target: str):
+        torch.manual_seed(0)
+        monkeypatch.setattr(layers, "DTensor", _FakeDTensor)
+        gated = Qwen3NextBackendRMSNormGated(16, eps=1e-6, rms_norm="torch_fp32", compile_norm=True)
+        reference = Qwen3NextRMSNormGated(16, eps=1e-6)
+        reference.weight.data.copy_(gated.weight.data)
+
+        x = torch.randn(16, 16, dtype=torch.float32)
+        gate = torch.randn(16, 16, dtype=torch.float32)
+        expected = reference(x, gate)
+
+        x_in = x.as_subclass(_FakeDTensor) if dtensor_target == "hidden_states" else x
+        gate_in = gate.as_subclass(_FakeDTensor) if dtensor_target == "gate" else gate
+        if dtensor_target == "weight":
+            weight_dt = gated.weight.detach().as_subclass(_FakeDTensor)
+            del gated._parameters["weight"]
+            gated.weight = weight_dt
+
+        with (
+            patch.object(gated, "_eager_core", wraps=gated._eager_core) as mock_eager,
+            patch.object(gated, "_core", wraps=gated._core) as mock_compiled,
+        ):
+            out = gated(x_in, gate_in)
+
+        assert mock_eager.call_count == 1
+        assert mock_compiled.call_count == 0
+        assert torch.allclose(out.as_subclass(torch.Tensor), expected, atol=1e-6)
 
 
 class TestBlockAndAttentionPropagatesBackend:

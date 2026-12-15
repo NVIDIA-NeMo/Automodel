@@ -28,7 +28,10 @@ from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5Moe
 from nemo_automodel.components.datasets.packing import build_packed_sequence_metadata
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.common.packing import get_packing_capabilities
-from nemo_automodel.components.models.qwen3_5.packing import prepare_gated_delta_packed_metadata
+from nemo_automodel.components.models.qwen3_5.packing import (
+    prepare_gated_delta_packed_metadata,
+    resolve_te_packed_metadata,
+)
 from nemo_automodel.components.models.qwen3_5_moe.cp_linear_attn import CPAwareGatedDeltaNet
 from nemo_automodel.components.models.qwen3_5_moe.model import (
     Qwen3_5MoeBlock,
@@ -136,25 +139,75 @@ def test_prepare_gated_delta_packed_metadata_precomputes_conv_seq_idx():
     assert torch.equal(gdn_dense.conv_seq_idx, torch.tensor([[1, 1, 1, 2, 2, 2]], dtype=torch.int32))
 
 
-@pytest.mark.parametrize("padded", [True, False])
-def test_qwen3_5_moe_block_te_unpads_and_restores_shape(padded: bool):
+def _make_full_attn_block(attn_backend: str, captured: dict) -> Qwen3_5MoeBlock:
+    """Build a minimal full-attention ``Qwen3_5MoeBlock`` with stubbed submodules.
+
+    Args:
+        attn_backend: Attention backend name (e.g. ``"te"`` or ``"sdpa"``).
+        captured: Dictionary mutated in-place to record ``self_attn`` and
+            ``_mlp`` call inputs.
+
+    Returns:
+        Configured ``Qwen3_5MoeBlock`` instance suitable for CPU unit testing.
+    """
     block = Qwen3_5MoeBlock.__new__(Qwen3_5MoeBlock)
     torch.nn.Module.__init__(block)
     block.layer_type = "full_attention"
     block.input_layernorm = torch.nn.Identity()
     block.post_attention_layernorm = torch.nn.Identity()
-    captured: dict = {}
 
-    def _mock_self_attn(x, *, freqs_cis, attention_mask=None, **kwargs):
+    def _mock_self_attn(
+        x: torch.Tensor,
+        *,
+        freqs_cis: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        **kwargs: object,
+    ) -> torch.Tensor:
+        """Record attention inputs and echo ``x`` as the attention output.
+
+        Args:
+            x: Input hidden states of shape ``[tokens, hidden]`` (TE packed) or
+                ``[batch, sequence, hidden]`` (SDPA/FA4).
+            freqs_cis: Rotary embeddings of shape ``[tokens, rotary_dim]`` or
+                ``[batch, sequence, rotary_dim]``.
+            attention_mask: Optional attention mask passed to the backend.
+            **kwargs: Additional attention arguments such as ``cu_seqlens`` of
+                shape ``[documents + 1]``.
+
+        Returns:
+            Tensor matching ``x`` in shape and dtype.
+        """
         captured["x_shape"] = tuple(x.shape)
         captured["freqs_shape"] = tuple(freqs_cis.shape)
         captured["attention_mask"] = attention_mask
         captured["cu_seqlens"] = kwargs.get("cu_seqlens")
+        captured["packed_token_indices"] = kwargs.get("packed_token_indices")
         return x
 
+    def _mock_mlp(*, x: torch.Tensor, padding_mask: torch.Tensor | None = None) -> torch.Tensor:
+        """Record the MLP ``padding_mask`` and return zeros matching ``x``.
+
+        Args:
+            x: Post-attention hidden states of shape ``[tokens, hidden]`` or
+                ``[batch, sequence, hidden]``.
+            padding_mask: Optional boolean padding mask of shape ``[batch, sequence]``.
+
+        Returns:
+            Zero tensor matching ``x`` in shape and dtype.
+        """
+        captured["mlp_padding_mask"] = padding_mask
+        return torch.zeros_like(x)
+
     block.self_attn = _mock_self_attn
-    block.self_attn.backend = SimpleNamespace(attn="te")
-    block._mlp = lambda *, x, padding_mask=None: torch.zeros_like(x)
+    block.self_attn.backend = SimpleNamespace(attn=attn_backend)
+    block._mlp = _mock_mlp
+    return block
+
+
+@pytest.mark.parametrize("padded", [True, False])
+def test_qwen3_5_moe_block_te_unpads_and_restores_shape(padded: bool):
+    captured: dict = {}
+    block = _make_full_attn_block("te", captured)
 
     doc_mask = torch.tensor([[1, 1, 2, 2, 0, 0]]) if padded else torch.tensor([[1, 1, 1, 2, 2, 2]])
     meta = build_packed_sequence_metadata(doc_mask)
@@ -177,3 +230,151 @@ def test_qwen3_5_moe_block_te_unpads_and_restores_shape(padded: bool):
     torch.testing.assert_close(out[:, :expected_tokens], 2 * x[:, :expected_tokens])
     if padded:
         torch.testing.assert_close(out[:, 4:], x[:, 4:])
+
+
+def test_qwen3_5_moe_block_te_accepts_1d_int32_indices_and_reuses_gdn_metadata():
+    captured: dict = {}
+    block = _make_full_attn_block("te", captured)
+    x = torch.randn(1, 6, 8)
+    freqs_cis = torch.randn(1, 6, 4)
+
+    # Direct caller passing 1D int32 indices + 1D int64 cu_seqlens
+    indices_1d_i32 = torch.tensor([0, 1, 2, 3], dtype=torch.int32)
+    cu_seqlens_1d_i64 = torch.tensor([0, 2, 4], dtype=torch.int64)
+    out = block(
+        x,
+        freqs_cis=freqs_cis,
+        packed_token_indices=indices_1d_i32,
+        cu_seqlens=cu_seqlens_1d_i64,
+    )
+    assert captured["x_shape"] == (4, 8)
+    assert captured["packed_token_indices"].dtype == torch.long
+    assert captured["cu_seqlens"].dtype == torch.int32
+    torch.testing.assert_close(out[:, :4], 2 * x[:, :4])
+    torch.testing.assert_close(out[:, 4:], x[:, 4:])
+
+    # Model-forward path reusing precomputed packed_gdn_metadata tensors
+    doc_mask = torch.tensor([[1, 1, 2, 2, 0, 0]])
+    meta = build_packed_sequence_metadata(doc_mask)
+    gdn_meta = prepare_gated_delta_packed_metadata(
+        doc_mask,
+        None,
+        packed_token_indices=meta["packed_token_indices"],
+        cu_seqlens=meta["cu_seqlens"],
+    )
+    assert gdn_meta is not None
+    captured.clear()
+    block(
+        x,
+        freqs_cis=freqs_cis,
+        attention_mask=doc_mask,
+        packed_gdn_metadata=gdn_meta,
+        packed_token_indices=gdn_meta.indices,
+        cu_seqlens=gdn_meta.cu_seqlens_int32,
+    )
+    assert captured["packed_token_indices"] is gdn_meta.indices
+    assert captured["cu_seqlens"] is gdn_meta.cu_seqlens_int32
+
+
+def test_qwen3_5_moe_block_sdpa_dense_pack_skips_padding_mask_derivation():
+    captured: dict = {}
+    block = _make_full_attn_block("sdpa", captured)
+
+    doc_mask = torch.tensor([[1, 1, 1, 2, 2, 2]])
+    meta = build_packed_sequence_metadata(doc_mask)
+    gdn_meta = prepare_gated_delta_packed_metadata(
+        doc_mask,
+        None,
+        packed_token_indices=meta["packed_token_indices"],
+        cu_seqlens=meta["cu_seqlens"],
+    )
+    assert gdn_meta is not None and gdn_meta.has_padding is False
+
+    sdpa_mask = torch.tril(torch.ones(1, 1, 6, 6, dtype=torch.bool))
+    x = torch.randn(1, 6, 8)
+    freqs_cis = torch.randn(1, 6, 4)
+
+    out = block(
+        x,
+        freqs_cis=freqs_cis,
+        attention_mask=sdpa_mask,
+        padding_mask=None,
+        packed_gdn_metadata=gdn_meta,
+    )
+    assert out.shape == x.shape
+    assert captured["attention_mask"] is sdpa_mask
+    assert captured["mlp_padding_mask"] is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_resolve_te_packed_metadata_transfers_cpu_tensors_to_cuda():
+    doc_mask = torch.tensor([[1, 1, 2, 2, 0, 0]])
+    meta = build_packed_sequence_metadata(doc_mask)
+    cuda_dev = torch.device("cuda", torch.cuda.current_device())
+
+    indices, cu_seqlens = resolve_te_packed_metadata(
+        None,
+        packed_token_indices=meta["packed_token_indices"],
+        cu_seqlens=meta["cu_seqlens"],
+        batch_size=1,
+        sequence_length=6,
+        device=cuda_dev,
+    )
+    assert indices.device == cuda_dev and indices.dtype == torch.long
+    assert cu_seqlens.device == cuda_dev and cu_seqlens.dtype == torch.int32
+
+
+def test_qwen3_5_moe_text_backend_te_passes_gdn_packed_metadata():
+    cfg = _tiny_qwen3_5_text_config()
+    backend = BackendConfig(
+        linear="torch",
+        attn="sdpa",
+        rms_norm="torch",
+        compile_norm=False,
+        experts="torch",
+        dispatcher="torch",
+        fake_balanced_gate=False,
+        enable_hf_state_dict_adapter=False,
+    )
+    model = Qwen3_5MoeTextModelBackend(cfg, backend)
+    model.backend = BackendConfig(
+        linear="torch",
+        attn="te",
+        rms_norm="torch",
+        compile_norm=False,
+        experts="torch",
+        dispatcher="torch",
+        fake_balanced_gate=False,
+        enable_hf_state_dict_adapter=False,
+    )
+    captured_layer_kwargs: list[dict] = []
+    for layer_id in list(model.layers):
+        model.layers[layer_id].forward = lambda x, **kwargs: captured_layer_kwargs.append(kwargs) or x
+
+    doc_mask = torch.tensor([[1, 1, 2, 2, 0, 0]])
+    meta = build_packed_sequence_metadata(doc_mask)
+    embeds = torch.randn(1, 6, cfg.hidden_size)
+    model(
+        inputs_embeds=embeds,
+        attention_mask=doc_mask,
+        packed_token_indices=meta["packed_token_indices"],
+        cu_seqlens=meta["cu_seqlens"],
+    )
+    assert len(captured_layer_kwargs) == 2
+    gdn_meta = captured_layer_kwargs[0]["packed_gdn_metadata"]
+    assert gdn_meta is not None
+    assert captured_layer_kwargs[1]["packed_token_indices"] is gdn_meta.indices
+    assert captured_layer_kwargs[1]["cu_seqlens"] is gdn_meta.cu_seqlens_int32
+    assert captured_layer_kwargs[1]["padding_mask"] is not None
+
+    # Dense packed input (no padding) keeps padding_mask=None
+    captured_layer_kwargs.clear()
+    dense_mask = torch.tensor([[1, 1, 1, 2, 2, 2]])
+    dense_meta = build_packed_sequence_metadata(dense_mask)
+    model(
+        inputs_embeds=embeds,
+        attention_mask=dense_mask,
+        packed_token_indices=dense_meta["packed_token_indices"],
+        cu_seqlens=dense_meta["cu_seqlens"],
+    )
+    assert captured_layer_kwargs[1]["padding_mask"] is None

@@ -23,7 +23,13 @@ import torch
 from nemo_automodel.components.models.qwen3_next.model import Block
 
 
-def test_block_forward_derives_2d_padding_mask_from_4d_attention_mask():
+def _make_full_attention_block() -> tuple[Block, dict[str, torch.Tensor | None]]:
+    """Build a minimal full-attention ``Block`` that records MLP ``padding_mask``.
+
+    Returns:
+        Tuple ``(block, captured)`` where ``block`` stubs ``self_attn`` and norms,
+        and ``captured`` stores the ``padding_mask`` passed to ``_mlp``.
+    """
     block = Block.__new__(Block)
     torch.nn.Module.__init__(block)
     block.layer_type = "full_attention"
@@ -33,10 +39,24 @@ def test_block_forward_derives_2d_padding_mask_from_4d_attention_mask():
     captured: dict[str, torch.Tensor | None] = {}
 
     def _mock_mlp(*, x: torch.Tensor, padding_mask: torch.Tensor | None = None) -> torch.Tensor:
+        """Record the MLP ``padding_mask`` and return a zero residual tensor.
+
+        Args:
+            x: Post-attention hidden states of shape ``[batch, sequence, hidden]``.
+            padding_mask: Optional boolean padding mask of shape ``[batch, sequence]``.
+
+        Returns:
+            Zero tensor of shape ``[batch, sequence, hidden]`` matching ``x``.
+        """
         captured["padding_mask"] = padding_mask
         return torch.zeros_like(x)
 
     block._mlp = _mock_mlp
+    return block, captured
+
+
+def test_block_forward_derives_2d_padding_mask_from_4d_attention_mask():
+    block, captured = _make_full_attention_block()
 
     # [B=2, 1, S=4, S=4] block-causal mask: batch 0 has token 3 padded; batch 1 has tokens 2,3 padded.
     mask_4d = torch.zeros(2, 1, 4, 4, dtype=torch.bool)
@@ -52,3 +72,34 @@ def test_block_forward_derives_2d_padding_mask_from_4d_attention_mask():
     assert captured["padding_mask"] is not None
     assert captured["padding_mask"].shape == (2, 4)
     assert torch.equal(captured["padding_mask"], expected_padding)
+
+
+def test_block_forward_derives_2d_padding_mask_from_4d_float_additive_mask():
+    block, captured = _make_full_attention_block()
+
+    # [B=2, 1, S=4, S=4] additive float mask: 0.0 = attend, -inf = masked.
+    mask_4d = torch.full((2, 1, 4, 4), float("-inf"), dtype=torch.float32)
+    mask_4d[0, 0, :3, :3] = torch.triu(torch.full((3, 3), float("-inf")), diagonal=1)
+    mask_4d[1, 0, :2, :2] = torch.triu(torch.full((2, 2), float("-inf")), diagonal=1)
+
+    x = torch.randn(2, 4, 8)
+    freqs_cis = torch.randn(2, 4, 4)
+    out = block.forward(x, freqs_cis=freqs_cis, attention_mask=mask_4d)
+
+    assert out.shape == x.shape
+    expected_padding = torch.tensor([[False, False, False, True], [False, False, True, True]])
+    assert captured["padding_mask"] is not None
+    assert captured["padding_mask"].shape == (2, 4)
+    assert torch.equal(captured["padding_mask"], expected_padding)
+
+
+def test_block_forward_skips_padding_mask_derivation_when_disabled():
+    block, captured = _make_full_attention_block()
+    mask_4d = torch.tril(torch.ones(1, 1, 4, 4, dtype=torch.bool))
+    x = torch.randn(1, 4, 8)
+    freqs_cis = torch.randn(1, 4, 4)
+
+    out = block.forward(x, freqs_cis=freqs_cis, attention_mask=mask_4d, derive_padding_mask=False)
+
+    assert out.shape == x.shape
+    assert captured["padding_mask"] is None
