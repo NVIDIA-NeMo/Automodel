@@ -100,10 +100,14 @@ def _matrix_norm(value: Tensor, packed: int = 1) -> Tensor:
     if packed > 1:
         width = value.shape[-1] // packed
         return torch.cat([_matrix_norm(value.narrow(-1, i * width, width)) for i in range(packed)], dim=-1)
-    if isinstance(value, DTensor):
+    # On large CPU matrices FP32 vector_norm can lose more than a warmup step to reduction error.
+    # Use the same sum of squares as sharded weights, retaining the allocation-free local GPU norm.
+    if isinstance(value, DTensor) or value.device.type == "cpu":
         squares = value.float().square().sum(dim=(-2, -1), keepdim=True)
-        placements = [Replicate() if p.is_partial() else p for p in squares.placements]
-        return squares.redistribute(placements=placements).sqrt()
+        if isinstance(squares, DTensor):
+            placements = [Replicate() if p.is_partial() else p for p in squares.placements]
+            squares = squares.redistribute(placements=placements)
+        return squares.sqrt()
     return torch.linalg.vector_norm(value.float(), dim=(-2, -1), keepdim=True)
 
 

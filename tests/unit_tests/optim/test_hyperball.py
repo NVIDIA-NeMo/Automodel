@@ -20,7 +20,7 @@ import pytest
 import torch
 from torch import nn
 
-from nemo_automodel.components.optim.hyperball import MuonH
+from nemo_automodel.components.optim.hyperball import MuonH, _apply_step
 from nemo_automodel.components.optim.optimizer import AdamHConfig
 
 pytestmark = pytest.mark.cpu_only
@@ -31,6 +31,22 @@ def reference_step(weight, direction, radius, lr, decay):
         return weight
     trial = (1 - lr * decay) * weight + lr * radius * direction / direction.norm()
     return trial * (radius / trial.norm())
+
+
+def test_cpu_projection_preserves_a_restored_radius_at_small_lr():
+    """A large expert matrix can lose a substantial fraction of a warmup step to FP32 norm error."""
+    torch.manual_seed(1996)
+    weight = torch.randn(2048, 768) * 0.02
+    direction = torch.randn_like(weight)
+    lr = 0.0070710678 / 100
+    before = weight.double()
+    # A radius saved with the distributed weights can be more accurate than a local CPU norm.
+    radius = before.norm().float().reshape(1, 1)
+    expected = reference_step(before, direction.double(), radius.double(), lr, 0)
+    _apply_step(weight, direction, radius, lr)
+    # Compare the displacement: merely checking that the final weights are close can hide a radial error.
+    error = (weight.double() - expected).norm() / (expected - before).norm()
+    assert error < 0.005
 
 
 def test_adamh_checkpoint_before_first_gradient():
