@@ -16,6 +16,7 @@
 
 import base64
 import copy
+import json
 from io import BytesIO
 from pathlib import Path
 
@@ -157,6 +158,42 @@ def test_standard_image_forms_preserve_pixels_and_messages(tokenizer, tmp_path):
             torch.testing.assert_close(result["input_ids"], expected["input_ids"], atol=0, rtol=0)
             torch.testing.assert_close(result["pixel_values"], expected["pixel_values"], atol=0, rtol=0)
         expected = result
+
+
+def test_packed_token_estimate_matches_tokenization(tmp_path):
+    tokenizer = MistralCommonBackend(Path(__file__).parent / "tiny_tekken.json", mode="finetuning")
+    paths = []
+    for index, size in enumerate(((1, 1), (29, 55), (84, 28), (2000, 40), (40, 30))):
+        paths.append(tmp_path / f"{index}.png")
+        Image.new("RGB", size, (25, 70, 110)).save(paths[-1])
+    content = [
+        {"type": "image", "image": Image.open(paths[0])},
+        {"type": "text", "text": "Compare these images."},
+        {"type": "image", "image": str(paths[1])},
+        {"type": "image", "image": paths[2]},
+        {"type": "image", "image": Image.open(paths[3])},
+        {"type": "image", "url": paths[4].as_uri()},
+    ]
+    conversation = [
+        {"role": "user", "content": content},
+        {"role": "assistant", "content": [{"type": "text", "text": "Five images of one color."}]},
+    ]
+    ids = tokenizer.apply_chat_template([conversation], tokenize=True, return_tensors="pt")["input_ids"][0]
+    special = tokenizer.tokenizer.instruct_tokenizer.image_encoder.special_ids
+    media = torch.isin(ids, torch.tensor([special.img, special.img_break, special.img_end])).sum()
+    assert tokenizer.estimate_packed_tokens(conversation) == (ids.numel(), int(media))
+    assert conversation[0]["content"] == content
+
+
+def test_packed_token_estimate_without_image_encoder(tmp_path: Path) -> None:
+    config = json.loads(Path(__file__).with_name("tiny_tekken.json").read_text())
+    del config["image"]
+    path = tmp_path / "tekken.json"
+    path.write_text(json.dumps(config))
+    tokenizer = MistralCommonBackend(path, mode="finetuning")
+    conversation = [{"role": "user", "content": "What is two plus two?"}, {"role": "assistant", "content": "Four."}]
+    ids = tokenizer.apply_chat_template([conversation], tokenize=True, return_dict=False)[0]
+    assert tokenizer.estimate_packed_tokens(conversation) == (len(ids), 0)
 
 
 def test_pretokenized_text_matches_collator():

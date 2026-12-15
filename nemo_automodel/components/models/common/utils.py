@@ -26,6 +26,8 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol
 
 import torch
 from torch import nn
+from torch.autograd.function import FunctionCtx
+from torch.distributed._functional_collectives import AsyncCollectiveTensor
 from torch.distributed.tensor import Replicate, Shard
 from torch.distributed.tensor.experimental import register_sharding
 
@@ -218,6 +220,62 @@ def restore_pretrained_generation_config(
     )
     if generation_config is not None:
         model.generation_config = generation_config
+
+
+# DTensor.to_local() attaches the gradient edge to the async wrapper. Both x.wait() and
+# PyTorch 2.13's AOTAutograd can lose it by unwrapping the buffer (https://github.com/pytorch/pytorch/issues/201700).
+# Older AOTAutograd versions can reject a plain tensor in backward (https://github.com/pytorch/pytorch/issues/184980).
+# Waiting inside this Function lets the identity backward return the gradient to the wrapper.
+#
+# PyTorch 2.11 added a backward for wait_tensor(x) (https://github.com/pytorch/pytorch/pull/168140).
+# Once our minimum is 2.11+, use torch.distributed._functional_collectives.wait_tensor(x) in place of
+# _WaitCollective.apply(x) and verify TP gradient parity. Drop Qwen's explicit wait only when compiled kernels
+# preserve gradients for async inputs on every supported version.
+# Dory's Triton kernels still need a plain tensor with a device pointer.
+class _WaitCollective(torch.autograd.Function):
+    """Identity that waits for an ``AsyncCollectiveTensor`` and returns the plain tensor it wraps."""
+
+    @staticmethod
+    def forward(ctx: FunctionCtx, x: AsyncCollectiveTensor) -> torch.Tensor:
+        """Wait for ``x`` and return the plain tensor it wraps.
+
+        Args:
+            ctx: Autograd context (unused).
+            x: ``AsyncCollectiveTensor`` of any shape, e.g. the output of a tensor-parallel module.
+
+        Returns:
+            The plain tensor with the shape and dtype of ``x``; the gradient passes through unchanged.
+        """
+        return x.wait()
+
+    @staticmethod
+    def backward(ctx: FunctionCtx, grad: torch.Tensor) -> torch.Tensor:
+        """Identity backward.
+
+        Args:
+            ctx: Autograd context (unused).
+            grad: Gradient of the output, shape of ``x``.
+
+        Returns:
+            ``grad`` itself (no copy).
+        """
+        return grad
+
+
+def wait_for_collective(x: torch.Tensor) -> torch.Tensor:
+    """Wait at the first kernel that needs a tensor-parallel projection's local data.
+
+    After DTensor.to_local(), the autograd edge belongs to the async wrapper.
+    Calling x.wait() directly or letting AOTAutograd flatten the wrapper can lose
+    that edge. The identity backward sends the gradient through to_local().
+
+    Args:
+        x: Local activation of any shape, possibly an in-flight collective.
+
+    Returns:
+        The ready tensor without a copy, or the original input for other tensors.
+    """
+    return _WaitCollective.apply(x) if isinstance(x, AsyncCollectiveTensor) else x
 
 
 def is_tensor_unallocated(tensor: torch.Tensor) -> bool:
@@ -626,6 +684,8 @@ class BackendConfig:
             numerical oracle. For Kimi K3, "fa4" runs MLA through FlashAttention 4 (varlen,
             with and without context parallelism). "fa4" requires the optional
             flash_attn.cute package; models without an FA4 path reject it.
+            For Mistral Large 4, "fa4" runs document-causal varlen attention whenever every
+            document fits the DSA top-k budget, and falls back to masked SDPA for longer documents.
         sparse_attn: Sparse-attention backend. "generic" preserves each model's
             existing sparse mask plus ``attn`` path; "msa" selects the optional
             SM100 MSA kernels a model provides for its sparse layers only.
@@ -727,8 +787,8 @@ class BackendConfig:
             mixing chain is compiled as well. Compiled numerics are allclose to eager but
             not bitwise-identical.
         compile_norm: torch.compile the fp32 RMSNorm chain of models that opt in
-            (currently Kimi K3, DeepSeek V4.1, GLM-5.3-Flash decoder/final norms and Inkling 2),
-            fusing cast/pow/mean/rsqrt/mul into one kernel.
+            (currently Kimi K3, DeepSeek V4.1, GLM-5.3-Flash decoder/final norms, Inkling 2 and
+            Mistral Large 4), fusing cast/pow/mean/rsqrt/mul into one kernel.
             Inkling 2 compiles its other FP32 chains with it as well (depth mixture, message
             controllers, short convolutions, clipping and the expert activation).
             Same lazy once-per-process pattern as ``compile_situ``; numerics are
@@ -1233,6 +1293,58 @@ def _te_device(device: torch.device | str | None) -> torch.device | str | None:
     """
     target = torch.get_default_device() if device is None else torch.device(device)
     return "meta" if target.type == "meta" else device
+
+
+_FP8_ROW_MULTIPLE = 16
+
+
+def row_padded_te_linear_cls(te_linear_cls: type[nn.Module]) -> type[nn.Module]:
+    """Return ``te_linear_cls`` extended to pad its input rows to a multiple of 16.
+
+    FP8 GEMMs need the product of all leading input dimensions to be divisible by 8 (16 for the block-scaling recipes).
+    Zero-padding the input rows preserves the linear projection and its gradients for the original rows.
+    The extra rows are sliced off the output.
+
+    Args:
+        te_linear_cls: The Transformer Engine ``Linear`` class.
+
+    Returns:
+        A subclass of the supplied linear class that pads and unpads the rows.
+    """
+
+    # The caller supplies the runtime base so Transformer Engine remains optional.
+    class RowPaddedTELinear(te_linear_cls):  # ty: ignore[unsupported-base]
+        def forward(
+            self,
+            inp: torch.Tensor,
+            is_first_microbatch: bool | None = None,
+            fp8_output: bool | None = False,
+            fp8_grad: bool | None = False,
+        ) -> torch.Tensor:
+            """Run the linear on ``inp`` padded to a multiple of 16 rows.
+
+            Args:
+                inp: Input of shape ``[..., in_features]``; all leading dimensions are flattened into rows.
+                is_first_microbatch: Passed to Transformer Engine's ``Linear.forward``.
+                fp8_output: Passed to Transformer Engine's ``Linear.forward``.
+                fp8_grad: Passed to Transformer Engine's ``Linear.forward``.
+
+            Returns:
+                Output of shape ``[..., out_features]``, without the padding rows.
+            """
+            rows = inp.numel() // inp.shape[-1]
+            pad = -rows % _FP8_ROW_MULTIPLE
+            if pad == 0 or inp.ndim < 2:
+                return super().forward(
+                    inp, is_first_microbatch=is_first_microbatch, fp8_output=fp8_output, fp8_grad=fp8_grad
+                )
+            padded = torch.nn.functional.pad(inp.reshape(rows, inp.shape[-1]), (0, 0, 0, pad))
+            out = super().forward(
+                padded, is_first_microbatch=is_first_microbatch, fp8_output=fp8_output, fp8_grad=fp8_grad
+            )[:rows]
+            return out.reshape(*inp.shape[:-1], out.shape[-1])
+
+    return RowPaddedTELinear
 
 
 def initialize_linear_module(

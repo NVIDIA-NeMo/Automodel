@@ -22,6 +22,7 @@ from torch import nn
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from nemo_automodel.components.config.loader import ConfigNode
+from nemo_automodel.components.datasets.loader import DataloaderConfig, NeatPackingConfig, ThdPackingConfig
 from nemo_automodel.components.loss.kd_loss import KDLoss
 from nemo_automodel.components.loss.linear_ce import FusedLinearCrossEntropy
 from nemo_automodel.components.loss.masked_ce import MaskedCrossEntropy
@@ -663,6 +664,7 @@ def test_kd_packing_covers_teacher_metadata_and_hooks(teacher_backend, recipe_mo
     recipe = object.__new__(recipe_cls)
     recipe.cfg = _Cfg(**{"packed_sequence.packed_sequence_size": 6, "packed_sequence.packing_strategy": "neat"})
     recipe.cfg.vlm_dataloader = SimpleNamespace(packing=SimpleNamespace(packing_format="neat"))
+    recipe.cfg.dataloader = DataloaderConfig(dataset_config=None, packing=NeatPackingConfig(packed_sequence_size=6))
     recipe.model_parts = [Model("sdpa")]
     recipe.teacher_model = Model(teacher_backend)
     recipe.teacher_pp = None
@@ -697,6 +699,22 @@ def test_kd_packing_covers_teacher_metadata_and_hooks(teacher_backend, recipe_mo
         assert boundaries.shape == (2, 3)
 
 
+@pytest.mark.parametrize("output_format", ["thd", "batched"])
+def test_llm_kd_configures_the_teacher_for_what_the_loader_emits(monkeypatch, output_format):
+    configured = []
+    monkeypatch.setattr(llm_kd, "configure_kd_teacher_packing", lambda *args, **kwargs: configured.append(args))
+    recipe = object.__new__(llm_kd.KnowledgeDistillationRecipeForNextTokenPrediction)
+    recipe.cfg = _Cfg()
+    packing = ThdPackingConfig(packed_sequence_size=6, output_format=output_format)
+    recipe.cfg.dataloader = DataloaderConfig(dataset_config=None, packing=packing)
+    recipe.model_parts = [nn.Module()]
+    recipe.teacher_model = nn.Module()
+    recipe.teacher_pp = None
+    recipe.separate_meshes = False
+    recipe._configure_teacher_packing()
+    assert len(configured) == (output_format == "batched")
+
+
 @pytest.mark.parametrize("separate_meshes", [False, True])
 def test_llm_kd_packing_rejects_incompatible_mask_layouts(monkeypatch, separate_meshes):
     from nemo_automodel.components.models.common import BackendConfig
@@ -707,7 +725,8 @@ def test_llm_kd_packing_rejects_incompatible_mask_layouts(monkeypatch, separate_
     teacher.backend = BackendConfig(attn="fa4")
     teacher._uses_native_fa4 = True
     recipe = object.__new__(llm_kd.KnowledgeDistillationRecipeForNextTokenPrediction)
-    recipe.cfg = _Cfg(**{"packed_sequence.packed_sequence_size": 6, "packed_sequence.packing_strategy": "neat"})
+    recipe.cfg = _Cfg()
+    recipe.cfg.dataloader = DataloaderConfig(dataset_config=None, packing=NeatPackingConfig(packed_sequence_size=6))
     recipe.model_parts = [student]
     recipe.teacher_model = teacher if not separate_meshes else None
     recipe.teacher_pp = None
@@ -800,6 +819,7 @@ def test_kd_only_delivers_neat_offsets_to_consumers_that_require_them(
     recipe = object.__new__(recipe_cls)
     recipe.cfg = _Cfg(**{"packed_sequence.packed_sequence_size": 4, "packed_sequence.packing_strategy": "neat"})
     recipe.cfg.vlm_dataloader = SimpleNamespace(packing=SimpleNamespace(packing_format="neat"))
+    recipe.cfg.dataloader = DataloaderConfig(dataset_config=None, packing=NeatPackingConfig(packed_sequence_size=6))
     recipe.model_parts = [Model(student_requires)]
     recipe.teacher_model = Model(teacher_requires)
     recipe.teacher_pp = None

@@ -182,7 +182,7 @@ jobs:
               -regex "$CONTENT" ! -path '*/.*' ! -path '*/components/*' \
               -exec cp --parents -- '{}' "$RUNNER_TEMP/fern-preview/" \;)
           done
-          printf '%s\n' '{"organization":"nvidia","version":"5.139.0"}' \
+          printf '%s\n' '{"organization":"nvidia","version":"5.168.0"}' \
             > "$RUNNER_TEMP/fern-preview/docs/fern/fern.config.json"
 
       - name: Set up UV
@@ -320,12 +320,11 @@ jobs:
 
       - name: Install fixed Fern CLI
         working-directory: ${{ runner.temp }}
-        run: npm install --prefix "$RUNNER_TEMP/fern-cli" --ignore-scripts --no-audit --no-fund fern-api@5.139.0
+        run: npm install --prefix "$RUNNER_TEMP/fern-cli" --ignore-scripts --no-audit --no-fund fern-api@5.168.0
 
       - name: Generate library reference with trusted configuration
-        env:
-          FERN_TOKEN: ${{ secrets.DOCS_FERN_TOKEN }}
         working-directory: ${{ runner.temp }}/fern-preview/docs/fern
+        # Fern runs the library parser locally in Docker by default.
         run: '"$RUNNER_TEMP/fern-cli/node_modules/.bin/fern" docs md generate'
 
       - name: Style generated pages with trusted tooling
