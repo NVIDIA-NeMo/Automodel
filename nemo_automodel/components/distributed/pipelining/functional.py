@@ -44,6 +44,7 @@ from nemo_automodel.components.distributed.pipelining.hf_utils import (
     model_keeps_self_forward,
     patch_hf_model_for_pp,
 )
+from nemo_automodel.components.moe.router_replay import RouterReplay
 
 logger = logging.getLogger(__name__)
 
@@ -914,6 +915,7 @@ def split_model_into_stages(
         stages.append(stage)
         models.append(model_chunk)
 
+    RouterReplay.rebind_pipeline_stages(model, models)
     return stages, models
 
 

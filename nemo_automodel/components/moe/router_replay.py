@@ -155,6 +155,28 @@ class RouterReplay:
 
     # -- global control over every registered instance ---------------------
 
+    @classmethod
+    def rebind_pipeline_stages(cls, model: torch.nn.Module, stages: list[torch.nn.Module]) -> None:
+        """Transfer replay registration from the full model to this rank's retained stage gates.
+
+        Pipeline splitting deep-copies the model without calling handle constructors.
+        Only the local gates should participate, even while the original model is alive.
+        """
+        if not cls._registry:
+            return
+
+        def handles(module: torch.nn.Module) -> Iterator["RouterReplay"]:
+            for child in module.modules():
+                handle = getattr(child, "router_replay", None)
+                if isinstance(handle, cls):
+                    yield handle
+
+        for handle in handles(model):
+            cls._registry.pop(id(handle), None)
+        for stage in stages:
+            for handle in handles(stage):
+                cls._registry[id(handle)] = handle
+
     @staticmethod
     def instances() -> List["RouterReplay"]:
         """Return a snapshot of live handles in construction (layer) order."""
