@@ -14,6 +14,7 @@ from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.tensor import DTensor
 
 from nemo_automodel.components._peft.lora import PeftConfig, apply_lora_to_linear_modules
+from nemo_automodel.components.checkpoint import checkpointing
 from nemo_automodel.components.models.muse_spark.configuration_muse_spark import MuseSparkConfig
 from nemo_automodel.components.models.muse_spark.model import MuseSpark1xOmniForCausalLM
 from nemo_automodel.components.models.muse_spark.nvfp4_checkpoint import validate_expert_tensors
@@ -287,6 +288,21 @@ def test_checkpoint_check_rejects_expert_tensors_the_model_does_not_expect(
     save_file(tensors, str(tmp_path / "model.safetensors"))
     with pytest.raises(ValueError, match=match):
         validate_expert_tensors(nvfp4_config(str(tmp_path)))
+
+
+def test_checkpoint_check_resolves_a_hub_id_in_the_local_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The shipped recipe names the checkpoint by its Hub ID; the check reads the cached snapshot like the load."""
+    monkeypatch.setattr(checkpointing, "HF_HUB_CACHE", str(tmp_path))
+    snapshot = tmp_path / "models--org--muse-spark-tiny" / "snapshots" / "0123abc"
+    snapshot.mkdir(parents=True)
+    tensors = stacked_checkpoint()
+    # Right shape, wrong dtype: the load would convert these block scales without an error.
+    tensors[HF_LAYER.format(1) + "down_proj_weight_scale"] = torch.zeros(EXPERTS, EXPERT_DIM, INTER // 16)
+    save_file(tensors, str(snapshot / "model.safetensors"))
+    with pytest.raises(ValueError, match="expected dtype F8_E4M3"):
+        validate_expert_tensors(nvfp4_config("org/muse-spark-tiny"))
+    save_file(stacked_checkpoint(), str(snapshot / "model.safetensors"))
+    validate_expert_tensors(nvfp4_config("org/muse-spark-tiny"))
 
 
 def lora_model(

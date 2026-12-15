@@ -26,19 +26,24 @@ def validate_expert_tensors(config: MuseSpark1xOmniConfig) -> None:
 
     The checkpoint load copies each tensor into the model's storage and converts the dtype on the way, so
     4-bit codes read into BF16 experts, or the reverse, would load without an error. The safetensors headers
-    of the checkpoint directory ``config.name_or_path`` are compared with ``config.nvfp4_expert_layers``:
+    of the checkpoint ``config.name_or_path`` (a local directory, or a Hub ID resolved in the default local
+    Hugging Face cache) are compared with ``config.nvfp4_expert_layers``:
 
     - a layer listed there holds, per projection, ``U8`` codes [experts, out, in / 2], ``F8_E4M3`` block scales
       [experts, out, in / 16] and ``F32`` projection scales (two per expert for the fused gate/up projection,
       one for the down projection);
     - any other layer holds floating-point experts [experts, out, in] and no scales.
 
-    A checkpoint that is not a local directory is not checked.
+    A checkpoint found in neither place is not checked.
 
     Raises:
         ValueError: If an expert tensor is missing or has another dtype or shape.
     """
-    files = sorted(glob.glob(os.path.join(config.name_or_path, "*.safetensors")))
+    # The base load reads a Hub id from the local Hugging Face cache; resolve it the same way and check that directory.
+    from nemo_automodel.components.checkpoint.checkpointing import _get_hf_safetensors_reference_path
+
+    checkpoint_dir = _get_hf_safetensors_reference_path(None, config.name_or_path)
+    files = sorted(glob.glob(os.path.join(checkpoint_dir, "*.safetensors"))) if checkpoint_dir else []
     if not files:
         logger.warning("%r is not a local safetensors checkpoint: expert tensors not checked", config.name_or_path)
         return
