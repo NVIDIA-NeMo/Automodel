@@ -20,7 +20,7 @@ from typing import NotRequired, TypedDict
 
 import torch
 from torch import Tensor, nn
-from torch.distributed.tensor import DTensor, Replicate
+from torch.distributed.tensor import DTensor, Replicate, Shard
 from torch.optim.adamw import adamw
 
 from nemo_automodel.shared.import_utils import safe_import
@@ -50,6 +50,20 @@ class HyperballLayout:
     packed: dict[int, int] = field(default_factory=dict)
 
 
+def _check_packed_sharding(weight: Tensor) -> None:
+    # Narrowing a sharded column axis can produce a replicated copy instead of a writable view.
+    if isinstance(weight, DTensor) and any(
+        isinstance(placement, Shard)
+        and placement.dim % weight.ndim == weight.ndim - 1
+        and weight.device_mesh.size(axis) > 1
+        for axis, placement in enumerate(weight.placements)
+    ):
+        raise ValueError(
+            "Hyperball cannot update packed matrices sharded along their last axis. "
+            "Shard the experts or input rows instead."
+        )
+
+
 def hyperball_layout(model: nn.Module) -> HyperballLayout:
     """Collect the routing and packed matrix parameters that ``model``'s modules declare.
 
@@ -68,6 +82,7 @@ def hyperball_layout(model: nn.Module) -> HyperballLayout:
             if isinstance(module, RoutingMatrixModule):
                 layout.routing.add(id(param))
             elif counts.get(name, 1) > 1:
+                _check_packed_sharding(param)
                 layout.packed[id(param)] = counts[name]
     return layout
 
@@ -101,6 +116,9 @@ def _per_column(value: Tensor, width: int) -> Tensor:
 def _radius(weight: Tensor, packed: int = 1) -> Tensor:
     if weight.dtype != torch.float32:
         raise ValueError("Hyperball requires FP32 optimizer weights.")
+    if packed > 1:
+        # Directly constructed parameter groups bypass model layout discovery.
+        _check_packed_sharding(weight)
     if weight.shape[-1] % packed:
         raise ValueError(f"Cannot split the last axis of shape {tuple(weight.shape)} into {packed} packed matrices.")
     radius = _matrix_norm(weight, packed)
@@ -133,7 +151,12 @@ def materialize_hyperball_radii(optimizer: torch.optim.Optimizer) -> None:
                 if isinstance(optimizer, MuonH):
                     state = optimizer._get_or_initialize_state(p, "muon")
                 else:
-                    state = optimizer.state[p]
+                    # AutoModel's DCP wrapper initializes Adam's step and moments before requesting the
+                    # skeleton. A plain state_dict() must leave untouched parameters lazy: Adam cannot
+                    # restore a nonempty state containing only the radius.
+                    state = optimizer.state.get(p)
+                    if not state:
+                        continue
                 if "initial_radius" not in state:
                     state["initial_radius"] = _radius(p.detach(), group.get("packed_matrices", 1))
 

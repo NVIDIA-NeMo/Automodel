@@ -564,7 +564,10 @@ class _DionConfigBase(OptimizerConfig):
             param_groups = self._layout_param_groups(part, param_groups)
             if self.adamw_param_patterns:
                 param_groups = self._apply_adamw_param_patterns(part, param_groups)
-            if self.param_group_overrides or self.adamw_param_patterns:
+            # An auxiliary group can come first after routing. Preserve its ratio to the matrix base even
+            # without name overrides, since the scheduler otherwise infers multipliers relative to group 0.
+            auxiliary_first = bool(param_groups) and "algorithm" in param_groups[0]
+            if self.param_group_overrides or self.adamw_param_patterns or auxiliary_first:
                 param_groups = self._apply_param_group_overrides(part, param_groups)
             opt = self._make_optimizer(param_groups, mesh)
             optimizers.append(_with_hypersphere_projection(part, opt))
@@ -1400,6 +1403,7 @@ OPTIMIZER_CONFIG_REGISTRY: dict[str, type[OptimizerConfig]] = {
 # typed config that performs Dion's parameter grouping.  Keyed by ``cls.__name__``.
 _DION_CONFIG_FOR: dict[str, type[OptimizerConfig]] = {
     "Muon": MuonConfig,
+    "MuonH": MuonHConfig,
     "Muown": MuownConfig,
     "NorMuon": NorMuonConfig,
     "Dion2": Dion2Config,

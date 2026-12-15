@@ -136,6 +136,45 @@ def _build(kind: str, model: nn.Module) -> tuple[torch.optim.Optimizer, list]:
     return optimizer, schedulers
 
 
+@pytest.mark.parametrize("overridden", [False, True])
+def test_muonh_schedule_keeps_matrix_base_when_router_is_first(overridden):
+    """With only a router and grouped experts, the first nonempty group can be auxiliary."""
+    pytest.importorskip("dion")
+    model = _Model().mlp
+    overrides = [{"pattern": "experts", "lr_mult": 0.5}] if overridden else []
+    target = "muonh" if overridden else "nemo_automodel.components.optim.hyperball.MuonH"
+    config = build_optimizer_config(target, {"lr": LR, "scalar_lr": AUX_LR, "param_group_overrides": overrides})
+    (optimizer,) = config.build(model)
+    schedule = LRSchedulerConfig(lr_warmup_steps=2, lr_decay_style="linear", init_lr=0.0, min_lr=0.0)
+    (scheduler,) = schedule.build([optimizer], SimpleNamespace(max_steps=10, num_epochs=1, epoch_len=None))
+    for delta, factor in ((2, 1.0), (4, 0.5)):
+        scheduler.step(delta)
+        rates = {id(param): group["lr"] for group in optimizer.param_groups for param in group["params"]}
+        assert rates[id(model.gate.weight)] == pytest.approx(AUX_LR * factor)
+        for param in model.experts.parameters():
+            assert rates[id(param)] == pytest.approx(LR * factor * (0.5 if overridden else 1.0))
+
+
+@pytest.mark.parametrize("kind", ["adamh", "muonh"])
+def test_inactive_expert_and_gate_stay_fixed_during_an_up_update(kind, eager_dion):
+    """An empty expert and an inactive half must not inherit a neighbor's update."""
+    if kind == "muonh":
+        pytest.importorskip("dion")
+    model = _Model()
+    optimizer, _ = _build(kind, model)
+    packed = model.mlp.experts.gate_and_up_projs
+    before = packed.detach().clone()
+    packed.grad = torch.zeros_like(packed)
+    packed.grad[0, 0, INTER] = 1.0
+    optimizer.step()
+    torch.testing.assert_close(packed[1:], before[1:], rtol=0, atol=0)
+    torch.testing.assert_close(packed[0, :, :INTER], before[0, :, :INTER], rtol=0, atol=0)
+    # For this rank-one gradient both optimizers have the same normalized direction.
+    up = before[0, :, INTER:].double()
+    expected = _hyperball_step(up, packed.grad[0, :, INTER:].double(), up.norm(), LR)
+    torch.testing.assert_close(packed[0, :, INTER:].double(), expected, rtol=0, atol=2e-7)
+
+
 @pytest.mark.parametrize("kind", ["adamh", "muonh"])
 def test_router_is_auxiliary_and_gate_up_have_separate_spheres(kind, tmp_path, eager_dion):
     if kind == "muonh":

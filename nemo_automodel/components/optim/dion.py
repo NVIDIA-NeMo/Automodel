@@ -64,7 +64,7 @@ def is_dion_optimizer(optimizer_factory: Any) -> bool:
         return False
     name = getattr(optimizer_factory, "__name__", "")
     module = getattr(optimizer_factory, "__module__", "")
-    return module.startswith("dion") or name in {"Dion", "Dion2", "Muon", "NorMuon", "Muown"}
+    return module.startswith("dion") or name in {"Dion", "Dion2", "Muon", "MuonH", "NorMuon", "Muown"}
 
 
 def _separate_param_groups(

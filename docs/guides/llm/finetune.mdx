@@ -927,6 +927,7 @@ Which parameters are constrained:
 - Every trainable parameter with two or more dimensions is constrained, except `nn.Embedding` weights, parameters whose name contains `lm_head`, and biases. The last two dimensions form one matrix and leading dimensions index separate matrices, so a grouped MoE parameter `[experts, in, out]` has one sphere per expert.
 - Vectors, biases, the embedding and the output head use the auxiliary optimizer: AdamW inside AdamH, and the `scalar_opt` groups inside MuonH.
 - MoE layers built from `Gate`, `GroupedExperts` or `GroupedExpertsDeepEP` (for example Qwen3 MoE) declare two exceptions. The router weight `mlp.gate.weight` is auxiliary. The gate and up projections of a gated activation, stored together as `gate_and_up_projs` with shape `[experts, in, 2 * intermediate]`, are two matrices per expert: each half has its own sphere, and MuonH orthogonalizes each half on its own.
+- Shard packed gate and up weights along the expert or input axis. Both configs reject sharding the packed last axis because a slice may no longer share storage with the optimizer state. For MuonH, input rows must divide evenly across the Dion data-parallel group.
 - Modules that do not declare a layout follow the first rule as is. This includes routers that do not derive from `Gate` and expert storage other than the two classes above. A constrained matrix must have a nonzero initial norm; the optimizer raises on the first step otherwise.
 
 ```yaml
@@ -964,6 +965,8 @@ How this differs from the reference implementations:
 | Grouped experts | one sphere per expert matrix | no experts | one sphere per expert, or one per layer over all experts |
 | Radius | norm at the first step, stored | current norm, every step | current norm, every step |
 | MuonH direction | Dion: 5 Newton–Schulz steps in BF16 | 12 Newton–Schulz steps in BF16 | 5 Newton–Schulz steps |
+
+NVIDIA Emerging-Optimizers provides a [Hyperball hook](https://github.com/NVIDIA-NeMo/Emerging-Optimizers/blob/9734753e4a28d50e504020dd2d55745514d853dd/emerging_optimizers/weight_update_hooks/hyperball.py) and [MuonHyperball](https://github.com/NVIDIA-NeMo/Emerging-Optimizers/blob/9734753e4a28d50e504020dd2d55745514d853dd/emerging_optimizers/orthogonalized_optimizers/muon_hyperball.py). To compare projections, give each logical matrix its own hook initialized to that matrix's starting norm and supply the same update direction. Equal gradients alone can produce different directions because the Muon implementations use different orthogonalization kernels. The NVIDIA hook treats norms below `1e-15` as zero by default. AutoModel leaves the weight unchanged when the direction or trial point has zero norm.
 
 ### Muown for Dense and MoE Weights
 

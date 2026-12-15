@@ -25,6 +25,17 @@ from torch import nn
 from torch.distributed.tensor import DeviceMesh, Shard, distribute_tensor
 
 from nemo_automodel.components.optim.hyperball import AdamH, MuonH
+from nemo_automodel.components.optim.optimizer import AdamHConfig, MuonHConfig
+from nemo_automodel.shared.matrix_layout import PackedMatrixModule
+
+
+class _PackedExperts(PackedMatrixModule, nn.Module):
+    def __init__(self, weight: torch.Tensor) -> None:
+        super().__init__()
+        self.gate_and_up_projs = nn.Parameter(weight)
+
+    def packed_matrix_counts(self) -> dict[str, int]:
+        return {"gate_and_up_projs": 2}
 
 
 def _eager_dion() -> bool:
@@ -47,6 +58,15 @@ def _worker(rank: int, url: str) -> None:
     try:
         mesh = DeviceMesh("cpu", [0, 1])
         with torch.no_grad():
+            # A slice along a sharded packing dimension may be a replicated copy, so writing momentum
+            # through the slice would discard the update. Reject the placement before training begins.
+            model = _PackedExperts(distribute_tensor(torch.ones(4, 8, 10), mesh, [Shard(2)]))
+            configs = [AdamHConfig()]
+            if _eager_dion():
+                configs.append(MuonHConfig())
+            for config in configs:
+                with pytest.raises(ValueError, match="packed.*last axis"):
+                    config.build(model, device_mesh=mesh)
             for axis in (0, 1, 2):
                 torch.manual_seed(25)
                 orig = torch.randn(4, 8, 10)

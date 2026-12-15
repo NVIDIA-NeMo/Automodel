@@ -33,6 +33,28 @@ def reference_step(weight, direction, radius, lr, decay):
     return trial * (radius / trial.norm())
 
 
+def test_adamh_checkpoint_before_first_gradient():
+    """Saving a partially used model must preserve Adam's lazy initialization for an inactive expert."""
+    torch.manual_seed(36)
+    model = nn.ModuleList([nn.Linear(6, 4, bias=False) for _ in range(2)])
+    cfg = AdamHConfig(lr=0.01, amsgrad=True)
+    optimizer = cfg.build(model)[0]
+    model[0].weight.grad = torch.randn_like(model[0].weight)
+    optimizer.step()
+
+    restored = copy.deepcopy(model)
+    second = cfg.build(restored)[0]
+    second.load_state_dict(copy.deepcopy(optimizer.state_dict()))
+    assert model[1].weight not in optimizer.state
+    for original, loaded in zip(model.parameters(), restored.parameters(), strict=True):
+        original.grad = loaded.grad = torch.randn_like(original)
+    optimizer.step()
+    second.step()
+    for original, loaded in zip(model.parameters(), restored.parameters(), strict=True):
+        torch.testing.assert_close(loaded, original, atol=0, rtol=0)
+    assert second.state[restored[1].weight]["step"].item() == 1
+
+
 @pytest.mark.parametrize("shape", [(4, 7), (9, 3), (2, 4, 7)])
 def test_adamh_matches_separate_experts_and_auxiliary_adam(shape):
     torch.manual_seed(142)
