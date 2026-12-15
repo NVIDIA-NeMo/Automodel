@@ -43,6 +43,7 @@ from torch.distributed.tensor import DTensor
 
 from nemo_automodel.components.moe import fsdp_mixin
 from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin, patched_backward_maybe_with_nosync
+from nemo_automodel.components.moe.parallelizer import checkpoint_moe_block, router_save_checkpoint_policy
 
 # Over the default 5s budget on purpose: this module spawns worker processes; every child re-imports torch from scratch.
 pytestmark = [pytest.mark.timeout(120), pytest.mark.cpu_only]
@@ -265,3 +266,52 @@ def _worker(rank: int, world_size: int, init_file: str) -> None:
 def test_moe_stage_backward_matches_unsharded_reference(world_size: int, tmp_path: Path) -> None:
     """Full, split and mixed pipeline backwards, deferred and per-micro-batch, with and without AC, on real two-rank FSDP."""
     mp.spawn(_worker, args=(world_size, str(tmp_path / "process-group")), nprocs=world_size, join=True)
+
+
+def _shard_as_fsdp_unit_stage(model: _ToyMoEStage, mesh: DeviceMesh) -> None:
+    """Shard a stage whose outer module is an FSDP unit, with units inside the checkpointed blocks.
+
+    Each block is checkpointed the way ``apply_ac`` does and keeps two units of its own inside the
+    checkpointed region; the outer unit owns the rest. All stay gathered after forward, as pipeline
+    stages do.
+    """
+    policy = router_save_checkpoint_policy(_HIDDEN, 2 * _HIDDEN)
+    for index, block in enumerate(model.model.layers):
+        fully_shard(block.attn, mesh=mesh, reshard_after_forward=False)
+        fully_shard(block.mlp.experts, mesh=mesh, reshard_after_forward=False)
+        model.model.layers[index] = checkpoint_moe_block(block, router_policy=policy)
+    fully_shard(model, mesh=mesh, reshard_after_forward=False)
+
+
+def _two_in_flight_worker(rank: int, world_size: int, init_file: str) -> None:
+    dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=world_size)
+    fsdp_mixin.get_is_optim_step = lambda: True
+    try:
+        mesh = init_device_mesh("cpu", (world_size,), mesh_dim_names=("dp_shard",))
+        grads: dict[bool, dict[str, torch.Tensor]] = {}
+        for reduce_grad_per_microbatch in (True, False):
+            torch.manual_seed(2026)
+            model = _ToyMoEStage()
+            expected = _reference_grads(copy.deepcopy(model), world_size, 2)
+            _shard_as_fsdp_unit_stage(model, mesh)
+            _replay(
+                model,
+                reduce_grad_per_microbatch=reduce_grad_per_microbatch,
+                actions=["F0", "F1", "B0", "B1"],
+                rank=rank,
+            )
+            _assert_matches_reference(model, expected)
+            grads[reduce_grad_per_microbatch] = {name: _full(param.grad) for name, param in model.named_parameters()}
+        for name, grad in grads[True].items():
+            torch.testing.assert_close(grad, grads[False][name], rtol=1e-5, atol=1e-6)
+    finally:
+        dist.barrier()
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("world_size", [2])
+def test_fsdp_unit_stage_reduces_per_microbatch_with_two_checkpointed_microbatches_in_flight(
+    world_size: int, tmp_path: Path
+) -> None:
+    """1F1B keeps two micro-batches in flight; reducing after the first backward must not reshard the stage's units."""
+    mp.spawn(_two_in_flight_worker, args=(world_size, str(tmp_path / "process-group")), nprocs=world_size, join=True)
