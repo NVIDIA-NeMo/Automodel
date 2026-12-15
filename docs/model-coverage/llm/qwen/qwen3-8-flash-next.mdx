@@ -146,7 +146,9 @@ The head works with these features:
 
 - Packed sequences: a document's MTP outputs do not depend on the other
   documents of the pack. The last position of a document receives no next-token
-  embedding, and no MTP target crosses a document boundary.
+  embedding, and no MTP target crosses a document boundary. Without context
+  parallelism or pipeline parallelism, the MTP loss needs the document ID of
+  every position in the batch: set `packed_sequence.output_format: batched`.
 - Context parallelism: the embedding of token `t + 1` for the last position of
   a rank's chunk comes from the next chunk, so MTP outputs and targets match a
   run without context parallelism.

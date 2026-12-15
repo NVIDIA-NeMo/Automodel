@@ -1155,9 +1155,6 @@ class FinetuneRecipeForVLM(BaseRecipe):
                 # ``mtp_per_depth_h`` / ``mtp_per_depth_logits``.
                 mtp_per_depth_h = getattr(out, "mtp_per_depth_h", None)
                 mtp_per_depth_logits = getattr(out, "mtp_per_depth_logits", None)
-                if mtp_seq_idx is None and mtp_per_depth_targets is None and mtp_is_packed:
-                    # A packed batch without document IDs: the document index the model reports.
-                    mtp_seq_idx = getattr(out, "mtp_document_ids", None)
                 if mtp_per_depth_h is not None or mtp_per_depth_logits is not None:
                     if mtp_per_depth_targets is not None or mtp_seq_idx is not None:
                         # CP targets or NEAT document IDs already define the boundaries.

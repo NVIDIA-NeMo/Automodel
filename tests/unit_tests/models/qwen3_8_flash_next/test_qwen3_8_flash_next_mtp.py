@@ -339,9 +339,7 @@ def test_seq_lens_and_document_ids_give_the_same_packed_forward() -> None:
         from_ids = model(**row, _packed_seq_ids=torch.tensor([[1] * 11 + [2] * 3 + [3] * 2 + [0] * 2]))
         from_lengths = model(**row, **lengths(11, 3, 2))
         moved_start = model(**row, **lengths(10, 4, 2))
-    assert from_lengths.mtp_document_ids.tolist() == [[0] * 11 + [1] * 3 + [2] * 2 + [3] * 2]
-    for name in ("logits", "mtp_document_ids"):
-        assert torch.equal(getattr(from_lengths, name), getattr(from_ids, name))
+    assert torch.equal(from_lengths.logits, from_ids.logits)
     assert torch.equal(from_lengths.mtp_per_depth_h[0], from_ids.mtp_per_depth_h[0])
     # A document start moved by one slot is a different batch on this entry too.
     assert not torch.equal(moved_start.logits, from_ids.logits)

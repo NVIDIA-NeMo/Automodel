@@ -122,14 +122,10 @@ class Qwen3_8_FlashNextCausalLMOutput(CausalLMOutputWithPast):
         mtp_per_depth_h: With the MTP head in training, a one-element list holding its
             ``[batch, sequence, hidden]`` states for ``lm_head``; slot ``t`` predicts token ``t + 2``.
         mtp_loss_scaling_factor: Weight of the MTP loss, set together with ``mtp_per_depth_h``.
-        mtp_document_ids: int32 ``[batch, sequence]`` packed-document index of every slot (zero for
-            an unpacked batch), set together with ``mtp_per_depth_h``; the MTP loss reads it when
-            the batch carries no document IDs.
     """
 
     mtp_per_depth_h: list[torch.Tensor] | None = None
     mtp_loss_scaling_factor: float | None = None
-    mtp_document_ids: torch.Tensor | None = None
 
 
 @dataclass
@@ -1312,7 +1308,6 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
             hidden_states=hidden_states,
             mtp_per_depth_h=None if outputs.mtp_hidden_states is None else [outputs.mtp_hidden_states],
             mtp_loss_scaling_factor=None if outputs.mtp_hidden_states is None else self.mtp_config.loss_scaling_factor,
-            mtp_document_ids=outputs.mtp_document_ids,
         )
 
     @torch.no_grad()
