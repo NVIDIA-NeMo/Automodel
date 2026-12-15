@@ -81,18 +81,14 @@ from nemo_automodel.components.models.common.utils import (
     prepare_frozen_parameters_for_sharding,
 )
 from nemo_automodel.components.models.kimi_k3.model import freeze_kimi_k3_indexer_params
-from nemo_automodel.components.moe.expert_checkpoint_layout import (
-    ExpertCheckpointLayout,
-    validate_expert_checkpoint_tensors,
-)
 from nemo_automodel.components.moe.experts import GroupedExpertsTE
 from nemo_automodel.components.moe.quantized_experts import (
     apply_mxfp4_to_moe_experts,
     packed_expert_parameters,
-    select_nvfp4_expert_storage_format,
-    validate_model_built_nvfp4_experts,
+    prepare_nvfp4_expert_load,
     validate_nvfp4_resident_experts,
     validate_packed_expert_topology,
+    validate_packed_nvfp4_experts,
 )
 from nemo_automodel.components.quantization.fp8 import apply_fp8_to_model
 from nemo_automodel.components.quantization.qat import QATConfig
@@ -181,30 +177,6 @@ def _verify_safe_moe_tp_weights_loaded(model, *, checkpoint_loaded: bool) -> Non
 
 
 #  PEFT / quantization helpers
-def _validate_expert_checkpoint_tensors(
-    model: torch.nn.Module, pretrained_model_name_or_path: str, cache_dir: str | None
-) -> None:
-    """Compare the base checkpoint's routed-expert tensors with the storage the model built for them.
-
-    Applies to model parts whose state-dict adapter states the tensors it expects. The directory is the one
-    the base load reads: a local path, or the cached snapshot of a Hub repository.
-    """
-    model_parts = list(model.parts) if hasattr(model, "parts") else [model]
-    # Avoid reflection: only adapters of models with more than one expert checkpoint format state a layout.
-    layouts = [
-        part.state_dict_adapter
-        for part in model_parts
-        if isinstance(getattr(part, "state_dict_adapter", None), ExpertCheckpointLayout)
-    ]
-    if not layouts:
-        return
-    checkpoint_dir = _get_hf_safetensors_reference_path(cache_dir, pretrained_model_name_or_path)
-    if checkpoint_dir is None:
-        return
-    for layout in layouts:
-        validate_expert_checkpoint_tensors(checkpoint_dir, layout.expected_expert_tensors())
-
-
 def _validate_osft_support(
     peft_config: "PeftConfig | None",
     quantization_config: "BitsAndBytesConfig | None",
@@ -762,7 +734,7 @@ def apply_model_infrastructure(
             ep_size=mesh.ep_size,
             pp_size=mesh.pp_size,
         )
-    validate_model_built_nvfp4_experts(
+    validate_packed_nvfp4_experts(
         model,
         has_peft=peft_config is not None,
         nvfp4_requested=expert_weight_format == "nvfp4",
@@ -771,8 +743,6 @@ def apply_model_infrastructure(
         pp_size=mesh.pp_size,
         loads_base_checkpoint=bool(pretrained_model_name_or_path and load_base_model),
     )
-    if pretrained_model_name_or_path and load_base_model:
-        _validate_expert_checkpoint_tensors(model, pretrained_model_name_or_path, cache_dir)
     if osft_config is not None:
         _validate_osft_support(peft_config, quantization_config, fp8_config, qat_quantizer, mesh, autopipeline)
     peft_ctx = init_empty_weights() if is_meta_device else nullcontext()
@@ -790,8 +760,14 @@ def apply_model_infrastructure(
         loads_base_checkpoint=bool(pretrained_model_name_or_path and load_base_model),
     )
     # Experts that hold packed NVFP4 placeholders (te_nvfp4.resident_weights, or built by the model for an
-    # NVFP4 checkpoint) are filled by the base load with the checkpoint packed expert tensors, unchanged.
-    select_nvfp4_expert_storage_format(model)
+    # NVFP4 checkpoint) are filled by the base load with the checkpoint packed expert tensors, unchanged. The
+    # tensors are checked in the directory the load reads: a local path, or the cached snapshot of a Hub ID.
+    prepare_nvfp4_expert_load(
+        model,
+        _get_hf_safetensors_reference_path(cache_dir, pretrained_model_name_or_path)
+        if pretrained_model_name_or_path and load_base_model
+        else None,
+    )
 
     # Inject TE attention into HF models when requested.
     # Done after PEFT (so projection shapes are final) and before sharding

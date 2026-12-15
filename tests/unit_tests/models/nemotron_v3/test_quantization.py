@@ -20,10 +20,10 @@ from torch import nn
 
 from nemo_automodel.components._peft.lora import patch_linear_module
 from nemo_automodel.components.models.common import BackendConfig
-from nemo_automodel.components.models.nemotron_v3.lightning_quantization import ModelOptLinear
 from nemo_automodel.components.models.nemotron_v3.model import NemotronHForCausalLM
-from nemo_automodel.components.moe.expert_checkpoint_layout import ExpertTensorSpec
+from nemo_automodel.components.models.nemotron_v3.quantization import ModelOptLinear
 from nemo_automodel.components.moe.experts import GroupedExperts, GroupedExpertsDeepEP
+from nemo_automodel.components.moe.nvfp4_state_dict import ExpertTensorSpec
 from nemo_automodel.components.moe.quantized_experts import (
     GroupedExpertsDeepEPNVFP4,
     GroupedExpertsNVFP4,

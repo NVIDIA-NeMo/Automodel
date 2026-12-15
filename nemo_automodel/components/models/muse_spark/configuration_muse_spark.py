@@ -7,47 +7,11 @@ from __future__ import annotations
 
 import copy
 import math
-from typing import Any, TypedDict
+from typing import Any
 
 from transformers import PretrainedConfig
 
 from nemo_automodel.components.models.muse_spark.config import MuseSpark1xOmniConfig
-
-
-class MuseSparkQuantizationConfig(TypedDict):
-    """``quantization_config`` block that the ModelOpt NVFP4 release adds to ``config.json``."""
-
-    quant_method: str
-    quant_algo: str
-    group_size: int
-    exclude_modules: list[str]
-    modules_to_not_convert: list[str]
-
-
-def _nvfp4_expert_layers(quantization: MuseSparkQuantizationConfig | None, num_hidden_layers: int) -> list[int]:
-    """Return the decoder layers whose routed experts the checkpoint stores as NVFP4.
-
-    The NVFP4 release quantizes the routed experts of every decoder layer that its ``quantization_config`` does
-    not list in ``modules_to_not_convert`` (it lists the first and the last layer). The unquantized release has
-    no ``quantization_config``.
-
-    Raises:
-        ValueError: If the block names another algorithm or block size than the packed experts implement.
-    """
-    if quantization is None:
-        return []
-    if quantization["quant_algo"].upper() != "NVFP4" or quantization["group_size"] != 16:
-        raise ValueError(
-            "Muse Spark Open reads NVFP4 routed experts with 16-element blocks; the checkpoint's "
-            f"quantization_config has quant_algo={quantization['quant_algo']!r}, "
-            f"group_size={quantization['group_size']!r}"
-        )
-    unquantized = set(quantization["modules_to_not_convert"])
-    return [
-        layer
-        for layer in range(num_hidden_layers)
-        if f"model.language_model.layers.{layer}.mlp.experts" not in unquantized
-    ]
 
 
 class MuseSparkConfig(MuseSpark1xOmniConfig):
@@ -247,9 +211,6 @@ class MuseSparkConfig(MuseSpark1xOmniConfig):
                 "kernel_size": audio["conv_kernel_size"],
                 "patch_size": math.prod(audio["patch_sizes"]),
             },
-            nvfp4_expert_layers=_nvfp4_expert_layers(
-                kwargs.get("quantization_config"), kwargs.get("num_hidden_layers", layers)
-            ),
             image_token_id=image_token_id,
             patch_token_id=image_token_id,
             video_token_id=video_token_id,

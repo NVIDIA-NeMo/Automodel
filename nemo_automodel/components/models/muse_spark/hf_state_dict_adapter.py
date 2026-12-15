@@ -11,10 +11,11 @@ import torch
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor, Partial, Replicate
 
-from nemo_automodel.components.models.muse_spark.nvfp4_checkpoint import expected_expert_tensors
+from nemo_automodel.components.models.muse_spark.quantization import nvfp4_expert_layers
 from nemo_automodel.components.models.muse_spark.state_dict_adapter import MuseSparkStateDictAdapter
 from nemo_automodel.components.moe import state_dict_utils
-from nemo_automodel.components.moe.expert_checkpoint_layout import ExpertCheckpointLayout, ExpertTensorSpec
+from nemo_automodel.components.moe.nvfp4_state_dict import ExpertCheckpointLayout, ExpertTensorSpec
+from nemo_automodel.components.quantization.nvfp4 import NVFP4_BLOCK_SIZE
 
 _TEXT_SUFFIXES = {
     "self_attn.pre_qkv_proj_norm.weight": "input_layernorm.weight",
@@ -201,13 +202,30 @@ class MuseSparkHFStateDictAdapter(MuseSparkStateDictAdapter, ExpertCheckpointLay
     """
 
     def set_expert_storage_format(self, storage_format: str) -> None:
-        """Accept a checkpoint load into packed NVFP4 experts; ``config.nvfp4_expert_layers`` hold them."""
+        """Accept a checkpoint load into packed NVFP4 experts; ``nvfp4_expert_layers(config)`` hold them."""
         if storage_format != "nvfp4":
             raise NotImplementedError(f"Muse Spark Open has no {storage_format} expert checkpoint")
 
     def expected_expert_tensors(self) -> dict[str, ExpertTensorSpec]:
-        """Return the routed-expert tensors the checkpoint's quantization config announces."""
-        return expected_expert_tensors(self.config)
+        """Return the stacked packed tensors of the layers the checkpoint's quantization config makes NVFP4.
+
+        Per projection: ``U8`` codes [experts, out, in / 2], ``F8_E4M3`` block scales
+        [experts, out, in / NVFP4_BLOCK_SIZE] and ``F32`` projection scales (two per expert for the fused
+        gate/up projection, one for the down projection).
+        """
+        config = self.config
+        experts, inner, latent = config.num_local_experts, config.moe_intermediate_size, config.expert_hidden_size
+        dims = {"gate_up_proj": (2 * inner, latent, 2 * experts), "down_proj": (latent, inner, experts)}
+        expected: dict[str, ExpertTensorSpec] = {}
+        for layer in nvfp4_expert_layers(config):
+            for projection, (out_dim, in_dim, scale_count) in dims.items():
+                name = f"model.language_model.layers.{layer}.mlp.experts.{projection}"
+                expected[name] = ExpertTensorSpec(("U8",), (experts, out_dim, in_dim // 2))
+                expected[f"{name}_weight_scale"] = ExpertTensorSpec(
+                    ("F8_E4M3",), (experts, out_dim, in_dim // NVFP4_BLOCK_SIZE)
+                )
+                expected[f"{name}_weight_scale_2"] = ExpertTensorSpec(("F32",), num_values=scale_count)
+        return expected
 
     def _rows_per_scale(self, native_key: str) -> int:
         """Output rows sharing one NVFP4 projection scale: the gate or up half, or the whole down projection."""
@@ -300,6 +318,7 @@ class MuseSparkHFStateDictAdapter(MuseSparkStateDictAdapter, ExpertCheckpointLay
             row scales [experts, out] own storage.
         """
         del kwargs
+        packed_layers = nvfp4_expert_layers(self.config)
         start, end, rank = 0, self.moe_config.n_routed_experts, None
         if device_mesh is not None:
             start, end = state_dict_utils.get_expert_range_for_rank_from_mesh(
@@ -320,7 +339,7 @@ class MuseSparkHFStateDictAdapter(MuseSparkStateDictAdapter, ExpertCheckpointLay
             native = _hf_key_to_native(key)
             if (
                 layer
-                and int(layer[1]) in self.config.nvfp4_expert_layers
+                and int(layer[1]) in packed_layers
                 and native.endswith((".experts.gate_and_up_projs", ".experts.down_projs"))
             ):
                 native += "_nvfp4"  # the NVFP4 release stores the packed codes under the bf16 expert name

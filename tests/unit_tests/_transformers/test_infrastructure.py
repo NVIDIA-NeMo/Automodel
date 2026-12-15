@@ -624,18 +624,24 @@ def test_nvfp4_resident_experts_on_part_of_the_job_pass_the_topology_check() -> 
     with (
         patch(f"{_INFRA_MODULE}.get_world_size_safe", return_value=4),
         patch(f"{_INFRA_MODULE}.Checkpointer"),
+        patch(f"{_INFRA_MODULE}._get_hf_safetensors_reference_path", return_value="/cache/snapshot") as resolve,
         # The step that follows the topology check.
-        patch(f"{_INFRA_MODULE}.select_nvfp4_expert_storage_format", side_effect=RuntimeError("check passed")),
+        patch(f"{_INFRA_MODULE}.prepare_nvfp4_expert_load", side_effect=RuntimeError("check passed")) as prepare,
     ):
+        model = _nvfp4_resident_model()
         with pytest.raises(RuntimeError, match="check passed"):
             apply_model_infrastructure(
-                model=_nvfp4_resident_model(),
+                model=model,
                 is_meta_device=True,
                 device=torch.device("cpu"),
                 mesh=mesh,
                 load_base_model=True,
                 pretrained_model_name_or_path="test/model",
+                cache_dir="/cache",
             )
+    # The expert tensors are checked in the directory the base load reads: a Hub ID resolves to its snapshot.
+    resolve.assert_called_once_with("/cache", "test/model")
+    prepare.assert_called_once_with(model, "/cache/snapshot")
 
 
 def _run_apply_model_infrastructure(*, is_meta_device, load_base_model, model_wrapper=None):
@@ -1580,37 +1586,42 @@ def test_instantiate_pipeline_forwards_per_edge_p2p(config_kwargs, expected):
     assert pipeline.pp_p2p_per_edge is expected
 
 
-@pytest.mark.parametrize("source", ["local_dir", "hub_id"])
-def test_expert_checkpoint_tensors_are_checked_in_the_directory_the_load_reads(tmp_path: Path, source: str) -> None:
-    """A Hub repository id is checked in its cached snapshot, like a local checkpoint directory."""
-    from safetensors.torch import save_file
+def test_nvfp4_key_without_a_base_checkpoint_load_is_refused() -> None:
+    """``peft.expert_weight_format: nvfp4`` on real floating-point weights with ``load_base_model=False``.
 
-    from nemo_automodel._transformers.infrastructure import _validate_expert_checkpoint_tensors
-    from nemo_automodel.components.moe.expert_checkpoint_layout import ExpertCheckpointLayout, ExpertTensorSpec
+    Nothing quantizes floating-point weights to NVFP4, so the experts must not be replaced by empty packed
+    storage that forward would read as zeros.
+    """
+    from transformers.models.qwen3_moe.configuration_qwen3_moe import Qwen3MoeConfig
 
-    class Adapter(ExpertCheckpointLayout):
-        def expected_expert_tensors(self) -> dict[str, ExpertTensorSpec]:
-            return {"layers.0.experts.weight": ExpertTensorSpec(dtypes=("U8",), shape=(2, 4, 8))}
+    from nemo_automodel._transformers.infrastructure import apply_model_infrastructure
+    from nemo_automodel.components._peft.lora import PeftConfig
+    from nemo_automodel.components.models.common import BackendConfig
+    from nemo_automodel.components.models.qwen3_moe.model import Qwen3MoeForCausalLM
 
-    model = torch.nn.Linear(2, 2)
-    model.state_dict_adapter = Adapter()
-    cache_dir = tmp_path / "hub"
-    if source == "local_dir":
-        checkpoint_dir, name = tmp_path / "checkpoint", str(tmp_path / "checkpoint")
-    else:
-        checkpoint_dir, name = cache_dir / "models--org--tiny" / "snapshots" / "0123abcd", "org/tiny"
-    checkpoint_dir.mkdir(parents=True)
-
-    save_file(
-        {"layers.0.experts.weight": torch.zeros(2, 4, 8, dtype=torch.uint8)}, checkpoint_dir / "model.safetensors"
+    config = Qwen3MoeConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        moe_intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=16,
+        num_experts=4,
+        num_experts_per_tok=2,
+        use_cache=False,
     )
-    _validate_expert_checkpoint_tensors(model, name, str(cache_dir))
-    save_file(
-        {"layers.0.experts.weight": torch.zeros(2, 4, 16, dtype=torch.bfloat16)}, checkpoint_dir / "model.safetensors"
+    backend = BackendConfig(
+        linear="torch", attn="sdpa", rms_norm="torch", experts="torch_mm", dispatcher="torch", fake_balanced_gate=False
     )
-    with pytest.raises(
-        ValueError, match=r"expects dtype U8 and shape \[2, 4, 8\], the checkpoint holds BF16 \[2, 4, 16\]"
-    ):
-        _validate_expert_checkpoint_tensors(model, name, str(cache_dir))
-    # A model whose adapter states no expert layout is not checked.
-    _validate_expert_checkpoint_tensors(torch.nn.Linear(2, 2), name, str(cache_dir))
+    model = Qwen3MoeForCausalLM(config, backend=backend)
+    with pytest.raises(ValueError, match="the model built no packed NVFP4 experts"):
+        apply_model_infrastructure(
+            model=model,
+            is_meta_device=False,
+            device=torch.device("cpu"),
+            load_base_model=False,
+            peft_config=PeftConfig(target_modules=["*experts*"], dim=4, alpha=8, expert_weight_format="nvfp4"),
+        )
+    assert all(parameter.dtype.is_floating_point for parameter in model.parameters())

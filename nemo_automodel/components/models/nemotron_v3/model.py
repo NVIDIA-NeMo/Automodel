@@ -43,16 +43,13 @@ from nemo_automodel.components.models.common.utils import (
     restore_pretrained_generation_config,
 )
 from nemo_automodel.components.models.nemotron_v3.layers import NemotronV3Block
-from nemo_automodel.components.models.nemotron_v3.lightning_quantization import (
-    configure_lightning_quantization,
-    lightning_quantization_config,
-)
 from nemo_automodel.components.models.nemotron_v3.mtp import (
     _resolve_block_types_per_sublayer,
     build_mtp_config_from_hf,
     build_nemotron_v3_mtp,
 )
 from nemo_automodel.components.models.nemotron_v3.parallelization import PARALLELIZER
+from nemo_automodel.components.models.nemotron_v3.quantization import configure_quantization, quantization_config
 from nemo_automodel.components.models.nemotron_v3.state_dict_adapter import NemotronV3StateDictAdapter
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
@@ -516,10 +513,9 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
         else:
             self.mtp = None
 
-        quantization = lightning_quantization_config(config)
-        nvfp4_expert_layers: list[int] = []
+        quantization = quantization_config(config)
         if quantization is not None:
-            nvfp4_expert_layers = configure_lightning_quantization(self, quantization)
+            configure_quantization(self, quantization)
             self._skip_init_weights_on_load = True
             self._keep_in_fp32_modules_strict = [*self._keep_in_fp32_modules_strict, "gate.weight"]
 
@@ -535,7 +531,6 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
                 moe_config=self.model.moe_config,
                 backend=self.backend,
                 dtype=dtype,
-                nvfp4_expert_layers=nvfp4_expert_layers,
             )
 
         # Required by GenerationMixin.generate(). Seeded from the model config like

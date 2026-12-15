@@ -23,6 +23,7 @@ from nemo_automodel.components.attention.utils import (
 )
 from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module
 from nemo_automodel.components.models.muse_spark.config import MuseSpark1xOmniConfig
+from nemo_automodel.components.models.muse_spark.quantization import nvfp4_expert_layers
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.layers import FakeBalancedGate, Gate, MoE
 from nemo_automodel.components.moe.quantized_experts import GroupedExpertsDeepEPNVFP4, GroupedExpertsNVFP4
@@ -707,7 +708,7 @@ class MuseSparkMoE(MoE):
         moe_config: MoEConfig,
         backend: BackendConfig,
     ) -> None:
-        if layer_idx in config.nvfp4_expert_layers:
+        if layer_idx in nvfp4_expert_layers(config):
             # The checkpoint stores this layer's routed experts as NVFP4: build them packed, as stored.
             super().__init__(
                 moe_config, backend, experts_cls=GroupedExpertsNVFP4, deepep_experts_cls=GroupedExpertsDeepEPNVFP4

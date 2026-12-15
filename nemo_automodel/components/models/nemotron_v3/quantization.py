@@ -49,7 +49,7 @@ class _LayerQuantization(TypedDict):
     group_size: NotRequired[int]
 
 
-class LightningQuantizationConfig(TypedDict):
+class NemotronQuantizationConfig(TypedDict):
     """ModelOpt mixed-precision declaration carried by the released config.json."""
 
     quant_method: str
@@ -173,27 +173,31 @@ class ModelOptLinear(nn.Linear, PackedParameterProvider):
         return self._w4a16(x)
 
 
-def lightning_quantization_config(config: "PretrainedConfig") -> LightningQuantizationConfig | None:
-    """Return the ModelOpt declaration of a quantized Lightning checkpoint, or ``None`` for any other checkpoint.
-
-    A checkpoint with this declaration stores every routed expert as NVFP4 (``configure_lightning_quantization``
-    refuses any other assignment), so the MoE blocks build their routed experts with packed storage.
-    """
-    quantization: LightningQuantizationConfig | None = config.to_dict().get("quantization_config")
+def quantization_config(config: "PretrainedConfig") -> NemotronQuantizationConfig | None:
+    """Return the checkpoint's ModelOpt ``quantization_config`` block, or ``None`` for an unquantized checkpoint."""
+    quantization: NemotronQuantizationConfig | None = config.to_dict().get("quantization_config")
     if quantization and quantization.get("quant_method") == "modelopt":
         return quantization
     return None
 
 
-def configure_lightning_quantization(model: "NemotronHForCausalLM", config: LightningQuantizationConfig) -> list[int]:
+def nvfp4_expert_layers(config: "PretrainedConfig") -> list[int]:
+    """Return the layers whose routed experts the checkpoint stores as NVFP4.
+
+    A ModelOpt MIXED_PRECISION checkpoint stores the routed experts of every MoE layer as NVFP4
+    (``configure_quantization`` refuses any other assignment); an unquantized checkpoint stores none.
+    """
+    if quantization_config(config) is None:
+        return []
+    return [layer for layer, kind in enumerate(config.layers_block_type) if kind == "moe"]
+
+
+def configure_quantization(model: "NemotronHForCausalLM", config: NemotronQuantizationConfig) -> None:
     """Install checkpoint destinations and verify that every declared target has an implementation.
 
     Args:
         model: Native Lightning model before checkpoint loading and PEFT injection.
         config: ModelOpt declaration from the quantized checkpoint.
-
-    Returns:
-        Indices of the MoE layers, whose routed experts the checkpoint stores as NVFP4.
     """
     if config["quant_method"] != "modelopt" or config["quant_algo"] != "MIXED_PRECISION":
         raise ValueError("Lightning QLoRA requires a ModelOpt MIXED_PRECISION checkpoint")
@@ -240,4 +244,3 @@ def configure_lightning_quantization(model: "NemotronHForCausalLM", config: Ligh
     for name, scheme in dense.items():
         native = name.replace("backbone.", "model.", 1)
         model.set_submodule(native, ModelOptLinear(model.get_submodule(native), scheme))
-    return [int(index) for index, block in model.model.layers.items() if block.block_type == "moe"]

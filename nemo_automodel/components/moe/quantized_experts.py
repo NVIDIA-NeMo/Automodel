@@ -46,6 +46,7 @@ from nemo_automodel.components.moe.experts import (
     _apply_router_weight_fp32,
     _permute_tokens_for_grouped_mm,
 )
+from nemo_automodel.components.moe.nvfp4_state_dict import ExpertCheckpointLayout
 from nemo_automodel.components.quantization.mxfp4 import (
     MXFP4_BLOCK_SIZE,
     MXFP4GroupedMM,
@@ -1352,20 +1353,28 @@ class GroupedExpertsTENVFP4(NVFP4ExpertStorageMixin, GroupedExpertsTE):
             self._build_te_weights()
 
 
-def select_nvfp4_expert_storage_format(model: nn.Module) -> None:
-    """Make state-dict adapters load packed NVFP4 expert tensors as they are, wherever experts wait for them.
+def prepare_nvfp4_expert_load(model: nn.Module, checkpoint_dir: str | None) -> None:
+    """Prepare the base checkpoint load of packed NVFP4 experts.
 
-    A model part whose NVFP4-resident experts still hold meta placeholders is filled by the base checkpoint
-    load; its adapter must map the checkpoint's packed expert tensors onto the packed parameters.
+    The checkpoint's packed expert tensors are compared with the ones the model was built to read. A model
+    part whose packed experts still hold meta placeholders is filled by the load; its adapter is told to map
+    the checkpoint's packed expert tensors onto the packed parameters as they are.
 
     Args:
         model: Model, or pipeline wrapper exposing ``parts``, before distributed sharding.
+        checkpoint_dir: Local directory the base load reads, or ``None`` when there is none to check.
 
     Raises:
-        NotImplementedError: If the adapter of such a part cannot select the NVFP4 expert storage format.
+        NotImplementedError: If the adapter of a part with waiting experts states no expert checkpoint layout.
+        ValueError: If the checkpoint's packed expert tensors differ from what the model reads.
     """
     model_parts = list(model.parts) if hasattr(model, "parts") else [model]
     for model_part in model_parts:
+        adapter = getattr(model_part, "state_dict_adapter", None)
+        # Avoid reflection: only adapters of models that build packed experts state an expert checkpoint layout.
+        layout = adapter if isinstance(adapter, ExpertCheckpointLayout) else None
+        if layout is not None and checkpoint_dir is not None:
+            layout.validate_expert_tensors(checkpoint_dir)
         waiting = any(
             module.get_parameter(name).is_meta
             for module in model_part.modules()
@@ -1374,14 +1383,12 @@ def select_nvfp4_expert_storage_format(model: nn.Module) -> None:
         )
         if not waiting:
             continue
-        adapter = getattr(model_part, "state_dict_adapter", None)
-        set_storage_format = getattr(adapter, "set_expert_storage_format", None)
-        if not callable(set_storage_format):
+        if layout is None:
             raise NotImplementedError(
                 "Loading an NVFP4 expert checkpoint requires the model state-dict adapter to implement "
-                "set_expert_storage_format()."
+                "ExpertCheckpointLayout."
             )
-        set_storage_format("nvfp4")
+        layout.set_expert_storage_format("nvfp4")
 
 
 def validate_nvfp4_resident_experts(
@@ -1424,7 +1431,7 @@ def validate_nvfp4_resident_experts(
         )
 
 
-def validate_model_built_nvfp4_experts(
+def validate_packed_nvfp4_experts(
     model: nn.Module,
     *,
     has_peft: bool,

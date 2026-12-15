@@ -22,10 +22,11 @@ from nemo_automodel.components._peft.lora_experts_nvfp4 import GroupedExpertsLoR
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.layers import GroupedExperts
+from nemo_automodel.components.moe.nvfp4_state_dict import ExpertCheckpointLayout
 from nemo_automodel.components.moe.quantized_experts import (
     GroupedExpertsNVFP4,
-    select_nvfp4_expert_storage_format,
-    validate_model_built_nvfp4_experts,
+    prepare_nvfp4_expert_load,
+    validate_packed_nvfp4_experts,
 )
 from nemo_automodel.components.quantization.nvfp4 import NVFP4_BLOCK_SIZE, dequantize_nvfp4
 from tests.unit_tests._peft.test_lora_experts_nvfp4_after_down import fill_packed_nvfp4
@@ -247,12 +248,15 @@ def test_expert_dims_must_fill_whole_blocks(moe_config):
         _packed_experts(moe_config)
 
 
-class _Adapter:
+class _Adapter(ExpertCheckpointLayout):
     def __init__(self):
         self.expert_storage_format = "bf16"
 
     def set_expert_storage_format(self, storage_format):
         self.expert_storage_format = storage_format
+
+    def expected_expert_tensors(self):
+        return {}
 
 
 class _TinyModel(nn.Module):
@@ -269,12 +273,12 @@ def test_adapter_reads_the_packed_layout_for_model_built_experts(moe_config, lor
         experts = _packed_experts(moe_config)
         model = _TinyModel(patch_moe_module(experts) if lora else experts)
         floating = _TinyModel(GroupedExperts(moe_config))
-    select_nvfp4_expert_storage_format(model)
-    select_nvfp4_expert_storage_format(floating)
+    prepare_nvfp4_expert_load(model, None)
+    prepare_nvfp4_expert_load(floating, None)
     assert model.state_dict_adapter.expert_storage_format == "nvfp4"
     assert floating.state_dict_adapter.expert_storage_format == "bf16"
-    with pytest.raises(NotImplementedError, match="set_expert_storage_format"):
-        select_nvfp4_expert_storage_format(_TinyModel(experts, adapter=False))
+    with pytest.raises(NotImplementedError, match="ExpertCheckpointLayout"):
+        prepare_nvfp4_expert_load(_TinyModel(experts, adapter=False), None)
 
 
 def test_deprecated_recipe_key_only_asserts_that_the_model_built_packed_experts(moe_config, caplog):
@@ -283,14 +287,14 @@ def test_deprecated_recipe_key_only_asserts_that_the_model_built_packed_experts(
     with torch.device("meta"):
         packed = _TinyModel(_packed_experts(moe_config))
         floating = _TinyModel(GroupedExperts(moe_config))
-    validate_model_built_nvfp4_experts(floating, nvfp4_requested=False, **kwargs)
+    validate_packed_nvfp4_experts(floating, nvfp4_requested=False, **kwargs)
     with pytest.raises(ValueError, match="the model built no packed NVFP4 experts"):
-        validate_model_built_nvfp4_experts(floating, nvfp4_requested=True, **kwargs)
+        validate_packed_nvfp4_experts(floating, nvfp4_requested=True, **kwargs)
     with caplog.at_level("WARNING"):
-        validate_model_built_nvfp4_experts(packed, nvfp4_requested=False, **kwargs)
+        validate_packed_nvfp4_experts(packed, nvfp4_requested=False, **kwargs)
     assert "deprecated" not in caplog.text
     with caplog.at_level("WARNING"):
-        validate_model_built_nvfp4_experts(packed, nvfp4_requested=True, **kwargs)
+        validate_packed_nvfp4_experts(packed, nvfp4_requested=True, **kwargs)
     assert "deprecated and has no effect" in caplog.text
 
 
