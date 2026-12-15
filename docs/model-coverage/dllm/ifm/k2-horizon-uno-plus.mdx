@@ -4,7 +4,7 @@ description: "Train a Uno-Plus diffusion adapter, rectifier, and confidence head
 slug: model-coverage/dllm/ifm/K2-Horizon-0.9B
 ---
 
-The Uno-Plus recipe trains a diffusion LoRA adapter, a rectifier, and a confidence head on the frozen autoregressive [`IFM/K2-Horizon-0.9B`](https://huggingface.co/IFM/K2-Horizon-0.9B) checkpoint, so the same weights can draft a block of tokens in parallel and verify it losslessly.
+The NeMo AutoModel Uno-Plus recipe trains a diffusion LoRA adapter, a rectifier, and a confidence head on the frozen autoregressive [`IFM/K2-Horizon-0.9B`](https://huggingface.co/IFM/K2-Horizon-0.9B) checkpoint, so the same weights can draft a block of tokens in parallel and verify it losslessly.
 
 ## Train K2-Horizon-0.9B Uno-Plus
 
@@ -32,4 +32,4 @@ uv run torchrun --nnodes=4 --nproc-per-node=8 nemo_automodel/recipes/dllm/train_
 |---|---|
 | [`IFM/K2-Horizon-0.9B`](https://huggingface.co/IFM/K2-Horizon-0.9B) | [Uno-Plus LoRA](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/dllm_sft/k2_horizon_0p9b_uno_plus.yaml) |
 
-See the [dLLM Fine-Tuning Guide](/recipes-e2e-examples/dllm-fine-tuning).
+Refer to the [dLLM Fine-Tuning Guide](/recipes-e2e-examples/dllm-fine-tuning).

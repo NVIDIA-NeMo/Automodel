@@ -395,7 +395,7 @@ The implementation follows the released Uno-Qwen3-8B recipe where it differs fro
 
 [Uno-Plus](https://github.com/MBZUAI-IFM/uno-plus) extends Uno with two small heads trained next to the adapter. The rectifier adds a low-rank correction `W2 W1[x_0[i]]` to the draft logits at position `i`, conditioned on the clean token at that position, and the confidence head learns each draft token's acceptance probability `1 - TV/2` from the detached final hidden state and `W1[x_0[i]]`. The loss is the per-microbatch mean total variation over response tokens, plus `confidence_weight` times the binary cross-entropy of the confidence head.
 
-See [`k2_horizon_0p9b_uno_plus.yaml`](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/dllm_sft/k2_horizon_0p9b_uno_plus.yaml) for the full configuration of the released K2-Horizon-0.9B recipe. The following example shows the key Uno-Plus-specific sections:
+Refer to [`k2_horizon_0p9b_uno_plus.yaml`](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/dllm_sft/k2_horizon_0p9b_uno_plus.yaml) for the full configuration of the released K2-Horizon-0.9B recipe. The following example shows the key Uno-Plus-specific sections:
 
 ```yaml
 peft:
