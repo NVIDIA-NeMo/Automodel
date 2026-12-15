@@ -128,6 +128,10 @@ jobs:
         run: |
           source ./venv/bin/activate
           uv run --active python tools/lint_transformers_pin.py
+      - name: Require batch_invariant on torch.compile
+        run: |
+          source ./venv/bin/activate
+          uv run --active python tools/lint_torch_compile.py
 
   import_linting:
     needs: [pre-flight]

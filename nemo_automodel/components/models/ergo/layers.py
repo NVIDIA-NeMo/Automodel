@@ -193,7 +193,12 @@ def _expert_norm_core(values: torch.Tensor, scale: torch.Tensor, eps: float) -> 
 @lru_cache(maxsize=1)
 def _compiled_expert_norm() -> Callable[[torch.Tensor, torch.Tensor, float], torch.Tensor]:
     """Cache pure compiled math, without retaining parameters or activations."""
-    return torch.compile(_expert_norm_core, fullgraph=True, dynamic=True, options={"emulate_precision_casts": True})
+    return torch.compile(
+        _expert_norm_core,
+        fullgraph=True,
+        dynamic=True,
+        options={"emulate_precision_casts": True, "batch_invariant": True},
+    )
 
 
 class ErgoExpertOutputNorm(nn.Module):

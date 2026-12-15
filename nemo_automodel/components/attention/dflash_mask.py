@@ -61,7 +61,7 @@ def _get_compiled_create_block_mask() -> Callable[..., BlockMask]:
     """Lazy-initialise a compiled ``create_block_mask`` and cache it."""
     global _compiled_create_block_mask
     if _compiled_create_block_mask is None:
-        _compiled_create_block_mask = torch.compile(create_block_mask, dynamic=True)
+        _compiled_create_block_mask = torch.compile(create_block_mask, dynamic=True, options={"batch_invariant": True})
     return _compiled_create_block_mask
 
 

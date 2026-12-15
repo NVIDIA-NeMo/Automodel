@@ -657,7 +657,7 @@ def _apply_per_layer_compile(model: nn.Module) -> None:
             module_id = id(actual_layer)
             if module_id in compiled_modules:
                 continue
-            actual_layer.compile()
+            actual_layer.compile(options={"batch_invariant": True})
             compiled_modules.add(module_id)
             compiled_count += 1
 
@@ -681,7 +681,7 @@ def _apply_per_layer_compile(model: nn.Module) -> None:
             module_id = id(actual_layer)
             if module_id in compiled_modules:
                 continue
-            actual_layer.compile()
+            actual_layer.compile(options={"batch_invariant": True})
             compiled_modules.add(module_id)
             compiled_count += 1
 

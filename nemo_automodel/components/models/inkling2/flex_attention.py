@@ -46,8 +46,12 @@ class Inkling2FlexAttention(nn.Module):
             )
         self.scale = head_dim**-0.5
         self.window = window
-        self._attention = torch.compile(flex_attention, fullgraph=True, dynamic=False)
-        self._make_mask = torch.compile(create_block_mask, fullgraph=True, dynamic=False)
+        self._attention = torch.compile(
+            flex_attention, fullgraph=True, dynamic=False, options={"batch_invariant": True}
+        )
+        self._make_mask = torch.compile(
+            create_block_mask, fullgraph=True, dynamic=False, options={"batch_invariant": True}
+        )
 
     def forward(
         self,

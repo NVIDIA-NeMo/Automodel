@@ -141,7 +141,7 @@ def compile_engram_gate() -> None:
     global _engram_gate, _ENGRAM_GATE_COMPILED
     if _ENGRAM_GATE_COMPILED:
         return
-    compiled_gate = torch.compile(_engram_gate_core, dynamic=False)
+    compiled_gate = torch.compile(_engram_gate_core, dynamic=False, options={"batch_invariant": True})
 
     def checkpoint_safe_gate(
         hidden_states: torch.Tensor,

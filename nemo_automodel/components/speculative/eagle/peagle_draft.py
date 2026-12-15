@@ -31,6 +31,7 @@ plus the helpers in this module, so the dependency stays one-way
 import logging
 
 import torch
+import torch._inductor
 import torch.nn as nn
 from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 from torch.utils.checkpoint import checkpoint
@@ -53,7 +54,8 @@ logger = logging.getLogger(__name__)
 # lets every rank load the one cached dynamic kernel.
 _peagle_flex_attention_compiled = torch.compile(
     flex_attention,
-    mode="max-autotune-no-cudagraphs",
+    # torch.compile takes a mode or options, not both: pass the mode as its options.
+    options={**torch._inductor.list_mode_options("max-autotune-no-cudagraphs"), "batch_invariant": True},
     dynamic=True,
 )
 _peagle_flex_attention_compile_failed = False

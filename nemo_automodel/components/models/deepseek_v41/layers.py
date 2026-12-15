@@ -118,7 +118,7 @@ def compile_norm_core() -> None:
     global _rms_norm, _NORM_COMPILED
     if _NORM_COMPILED:
         return
-    _rms_norm = torch.compile(_rms_norm_core, dynamic=False)
+    _rms_norm = torch.compile(_rms_norm_core, dynamic=False, options={"batch_invariant": True})
     _NORM_COMPILED = True
 
 
@@ -134,9 +134,9 @@ def compile_hc_cores() -> None:
     global _hc_project, _hc_collapse, _hc_expand, _HC_COMPILED
     if _HC_COMPILED:
         return
-    _hc_project = torch.compile(_hc_project_core, dynamic=False)
-    _hc_collapse = torch.compile(_hc_collapse_core, dynamic=False)
-    _hc_expand = torch.compile(_hc_expand_core, dynamic=False)
+    _hc_project = torch.compile(_hc_project_core, dynamic=False, options={"batch_invariant": True})
+    _hc_collapse = torch.compile(_hc_collapse_core, dynamic=False, options={"batch_invariant": True})
+    _hc_expand = torch.compile(_hc_expand_core, dynamic=False, options={"batch_invariant": True})
     _HC_COMPILED = True
 
 

@@ -73,7 +73,9 @@ def _rms_norm_core(x: torch.Tensor, weight: torch.Tensor, eps: float, gemma: boo
 @lru_cache(maxsize=1)
 def _compiled_rms_norm() -> Callable[[torch.Tensor, torch.Tensor, float, bool], torch.Tensor]:
     """Share one lazily compiled stateless core while keeping eager instances eager."""
-    return torch.compile(_rms_norm_core, fullgraph=True, dynamic=True, options={"use_fast_math": False})
+    return torch.compile(
+        _rms_norm_core, fullgraph=True, dynamic=True, options={"use_fast_math": False, "batch_invariant": True}
+    )
 
 
 class MiniMaxM3RMSNorm(nn.Module):
