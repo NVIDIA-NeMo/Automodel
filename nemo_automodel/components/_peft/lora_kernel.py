@@ -209,7 +209,7 @@ def lora_forward_kernel(
     # scale factor
     scale: tl.tensor,
     # Meta-parameters
-    INDEX_DTYPE: tl.constexpr,
+    USE_INT64: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,  #
@@ -222,6 +222,7 @@ def lora_forward_kernel(
     A has shape (M, K), B has shape (K, N), C has shape (N, L), and D has shape (M, L)
     N, the LoRA dimension must be less than or equal to than BLOCK_SIZE_N.
     """
+    INDEX_DTYPE: tl.constexpr = tl.int64 if USE_INT64 else tl.uint32
     pid_m, pid_n = get_pid_coords(M, N, BLOCK_SIZE_M, BLOCK_SIZE_N, GROUP_SIZE_M, INDEX_DTYPE)
 
     ab_result = inner_kernel(
@@ -287,15 +288,14 @@ def lora_forward_wrapper(
     if not HAVE_TRITON:
         raise ImportError(MISSING_TRITON_MSG)
 
-    assert x.shape[1] == lora_A.shape[0], "Incompatible X and LoRA A dimensions"
-    assert lora_A.shape[1] == lora_B.shape[0], "Incompatible LoRA dimensions"
-    if res is not None:
-        assert x.shape[0] == res.shape[0], "Incompatible X and output dimensions"
-        assert lora_B.shape[1] == res.shape[1], "Incompatible LoRA B and output dimensions"
-
     M, K = x.shape
-    K, N = lora_A.shape
-    N, L = lora_B.shape
+    a_rows, N = lora_A.shape
+    b_rows, L = lora_B.shape
+    assert K == a_rows, "Incompatible X and LoRA A dimensions"
+    assert N == b_rows, "Incompatible LoRA dimensions"
+    if res is not None:
+        assert M == res.shape[0], "Incompatible X and output dimensions"
+        assert L == res.shape[1], "Incompatible LoRA B and output dimensions"
 
     if res is None:
         res = torch.empty((M, L), device=x.device, dtype=dtype)
@@ -333,7 +333,7 @@ def lora_forward_wrapper(
         res_m,
         res_l,
         scale,
-        INDEX_DTYPE=tl.uint32 if max_offset < 2**32 else tl.int64,
+        USE_INT64=max_offset >= 2**32,
     )
 
     return res
@@ -387,7 +387,7 @@ def lora_da_dx_kernel(
     stride_dyb_m: tl.tensor,
     stride_dyb_n: tl.tensor,
     scale: tl.tensor,
-    INDEX_DTYPE: tl.constexpr,
+    USE_INT64: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
     GROUP_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
@@ -401,6 +401,7 @@ def lora_da_dx_kernel(
     N, the LoRA dimension must be less than or equal to than BLOCK_SIZE_N.
     The result returned by this kernel is reduced in the wrapper.
     """
+    INDEX_DTYPE: tl.constexpr = tl.int64 if USE_INT64 else tl.uint32
     pid_m, pid_n = get_pid_coords(M, N, BLOCK_SIZE_M, BLOCK_SIZE_N, GROUP_SIZE_M, INDEX_DTYPE)
     dyb = inner_kernel(
         pid_m,
@@ -475,14 +476,12 @@ def lora_da_dx_update_wrapper(
     if not HAVE_TRITON:
         raise ImportError(MISSING_TRITON_MSG)
 
-    assert xt.shape[1] == dy.shape[0], "Incompatible X and dY dimensions"
-    assert dy.shape[1] == lora_B.shape[0], "Incompatible dY and B dimensions"
-    assert lora_B.shape[1] == lora_A.shape[0], "LoRA dimensions must match"
-
-    _, M = xt.shape
     M, K = dy.shape
-    K, N = lora_B.shape
-    N, L = lora_A.shape
+    b_rows, N = lora_B.shape
+    a_rows, L = lora_A.shape
+    assert xt.shape[1] == M, "Incompatible X and dY dimensions"
+    assert K == b_rows, "Incompatible dY and B dimensions"
+    assert N == a_rows, "LoRA dimensions must match"
 
     dx = torch.empty((M, L), device=xt.device, dtype=dtype)
     dyb = torch.empty((M, N), device=xt.device, dtype=dtype)
@@ -523,7 +522,7 @@ def lora_da_dx_update_wrapper(
         dyb_m,
         dyb_n,
         scale,
-        INDEX_DTYPE=tl.uint32 if max_offset < 2**32 else tl.int64,
+        USE_INT64=max_offset >= 2**32,
     )
     dlora_A = torch.matmul(xt, dyb)
     return dlora_A, dx
@@ -569,7 +568,7 @@ def lora_db_kernel(
     stride_cm: tl.tensor,
     stride_cn: tl.tensor,
     scale: tl.tensor,
-    INDEX_DTYPE: tl.constexpr,
+    USE_INT64: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
@@ -580,6 +579,7 @@ def lora_db_kernel(
 
     A has shape (M, K), X has shape (N, K).
     """
+    INDEX_DTYPE: tl.constexpr = tl.int64 if USE_INT64 else tl.uint32
     pid_m, pid_n = get_pid_coords(M, N, BLOCK_SIZE_M, BLOCK_SIZE_N, GROUP_SIZE_M, INDEX_DTYPE)
     ab = inner_kernel(
         pid_m,
@@ -624,12 +624,10 @@ def lora_db_update_wrapper(
     if not HAVE_TRITON:
         raise ImportError(MISSING_TRITON_MSG)
 
-    assert xt.shape[1] == dy.shape[0], "Incompatible X and dY dimensions"
-    assert lora_A.shape[1] == xt.shape[0], "Incompatible X and A dimensions"
-
     M, K = lora_A.shape
-    K, N = xt.shape
-    N, _ = dy.shape
+    x_rows, N = xt.shape
+    assert N == dy.shape[0], "Incompatible X and dY dimensions"
+    assert K == x_rows, "Incompatible X and A dimensions"
 
     axt = torch.empty((M, N), device=dy.device, dtype=dtype)
 
@@ -658,7 +656,7 @@ def lora_db_update_wrapper(
         axt_m,
         axt_n,
         scale,
-        INDEX_DTYPE=tl.uint32 if max_offset < 2**32 else tl.int64,
+        USE_INT64=max_offset >= 2**32,
     )
 
     return torch.matmul(axt, dy).t()
