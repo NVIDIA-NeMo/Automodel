@@ -57,6 +57,7 @@ allowed-unresolved-imports = [
 ]
 
 [rules]
+missing-argument = "error"
 unused-ignore-comment = "warn"
 possibly-missing-attribute = "ignore"
 
