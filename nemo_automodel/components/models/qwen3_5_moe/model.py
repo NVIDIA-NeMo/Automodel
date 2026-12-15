@@ -160,7 +160,7 @@ class Qwen3_5MoeBlock(Block):
         super().__init__(layer_idx, config, moe_config, backend)
         # Replace the Qwen3Next fused GatedDeltaNet with CP-aware variant
         if self.layer_type == "linear_attention":
-            self.linear_attn = CPAwareGatedDeltaNet(config, layer_idx)
+            self.linear_attn = CPAwareGatedDeltaNet(config, layer_idx, backend=backend)
         elif self.layer_type == "full_attention":
             self.self_attn = _Qwen3_5MoeAttention(config, layer_idx, backend)
 
@@ -413,8 +413,18 @@ class Qwen3_5MoeMTPSublayer(Qwen3_5MoeBlock):
         self.has_fusion = has_fusion
         self.has_final_norm = has_final_norm
         if has_fusion:
-            self.enorm = Qwen3NextRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-            self.hnorm = Qwen3NextRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+            self.enorm = Qwen3NextRMSNorm(
+                config.hidden_size,
+                eps=config.rms_norm_eps,
+                rms_norm=backend.rms_norm,
+                compile_norm=backend.compile_norm,
+            )
+            self.hnorm = Qwen3NextRMSNorm(
+                config.hidden_size,
+                eps=config.rms_norm_eps,
+                rms_norm=backend.rms_norm,
+                compile_norm=backend.compile_norm,
+            )
             self.eh_proj = initialize_linear_module(
                 backend.linear,
                 2 * config.hidden_size,
@@ -423,7 +433,12 @@ class Qwen3_5MoeMTPSublayer(Qwen3_5MoeBlock):
                 dtype=dtype,
             )
         if has_final_norm:
-            self.final_layernorm = Qwen3NextRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+            self.final_layernorm = Qwen3NextRMSNorm(
+                config.hidden_size,
+                eps=config.rms_norm_eps,
+                rms_norm=backend.rms_norm,
+                compile_norm=backend.compile_norm,
+            )
 
     def forward(
         self,
@@ -731,7 +746,12 @@ class Qwen3_5MoeTextModelBackend(nn.Module):
         )
 
         # Use Qwen3NextRMSNorm (1+weight formula)
-        self.norm = Qwen3NextRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.norm = Qwen3NextRMSNorm(
+            config.hidden_size,
+            eps=config.rms_norm_eps,
+            rms_norm=backend.rms_norm,
+            compile_norm=backend.compile_norm,
+        )
 
         # M-RoPE (interleaved) — use HF implementation, kept in fp32
         self.rotary_emb = Fp32SafeQwen3_5MoeTextRotaryEmbedding(config=config)

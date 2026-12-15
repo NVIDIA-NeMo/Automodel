@@ -37,6 +37,7 @@ from nemo_automodel.components.models.common.utils import cast_model_to_dtype
 from nemo_automodel.components.models.gpt_oss.rope_utils import RotaryEmbedding, position_ids_to_freqs_cis
 from nemo_automodel.components.models.qwen3_next.layers import (
     Qwen3NextAttention,
+    Qwen3NextBackendRMSNormGated,
     Qwen3NextFp32GatedDeltaNet,
     Qwen3NextRMSNorm,
 )
@@ -56,6 +57,8 @@ class Block(nn.Module):
             # fp32-aware GatedDeltaNet: keeps the intrinsically-fp32 A_log/dt_bias decay
             # gate in fp32 under FSDP mixed precision (see Qwen3NextFp32GatedDeltaNet).
             self.linear_attn = Qwen3NextFp32GatedDeltaNet(config, layer_idx)
+            if isinstance(getattr(self.linear_attn, "norm", None), Qwen3NextBackendRMSNormGated):
+                self.linear_attn.norm.configure(rms_norm=backend.rms_norm, compile_norm=backend.compile_norm)
         elif self.layer_type == "full_attention":
             self.self_attn = Qwen3NextAttention(config, layer_idx, backend)
 
@@ -76,8 +79,18 @@ class Block(nn.Module):
                 dtype=get_dtype(getattr(config, "torch_dtype", None), torch.bfloat16),
             )
 
-        self.input_layernorm = Qwen3NextRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.post_attention_layernorm = Qwen3NextRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.input_layernorm = Qwen3NextRMSNorm(
+            config.hidden_size,
+            eps=config.rms_norm_eps,
+            rms_norm=backend.rms_norm,
+            compile_norm=backend.compile_norm,
+        )
+        self.post_attention_layernorm = Qwen3NextRMSNorm(
+            config.hidden_size,
+            eps=config.rms_norm_eps,
+            rms_norm=backend.rms_norm,
+            compile_norm=backend.compile_norm,
+        )
         self.layer_idx = layer_idx
 
     def forward(

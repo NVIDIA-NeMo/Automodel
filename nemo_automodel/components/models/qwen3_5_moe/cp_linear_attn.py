@@ -47,11 +47,13 @@ from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
 )
 
 from nemo_automodel.components.models.common.packing import is_indexed_packed_mask
+from nemo_automodel.components.models.qwen3_next.layers import Qwen3NextBackendRMSNormGated
 from nemo_automodel.shared.import_utils import safe_import_from
 from nemo_automodel.shared.utils import dtype_from_str
 
 if TYPE_CHECKING:
     from nemo_automodel.components.distributed.blockdiag_cp import BlockdiagCpModelState
+    from nemo_automodel.components.models.common import BackendConfig
 
 
 class _AllGatherConcatFn(Function):
@@ -123,7 +125,7 @@ class CPAwareGatedDeltaNet(Qwen3_5MoeGatedDeltaNet):
     A_log = _SSMGateParam("A_log")
     dt_bias = _SSMGateParam("dt_bias")
 
-    def __init__(self, config, layer_idx: int):
+    def __init__(self, config, layer_idx: int, *, backend: BackendConfig | None = None):
         super().__init__(config, layer_idx)
         self._cp_mesh = None
         # Transformers 5.15 moved kernel callables from instance attributes to decorated
@@ -144,6 +146,16 @@ class CPAwareGatedDeltaNet(Qwen3_5MoeGatedDeltaNet):
         # HF created bare ``A_log``/``dt_bias`` in ``_parameters``; move them into a
         # native fp32 ``SSMGate`` submodule (built directly, not relocated at runtime).
         install_ssm_gate(self, fp32_dtype=_resolve_ssm_dtype(config))
+        # Route the gated output norm through the backend-configured core.
+        # Reuse the HF-constructed parameter object so state-dict keys are unchanged.
+        hf_norm = self.norm
+        self.norm = Qwen3NextBackendRMSNormGated(
+            hf_norm.weight.shape[0],
+            eps=hf_norm.variance_epsilon,
+            rms_norm=backend.rms_norm if backend is not None else "torch_fp32",
+            compile_norm=bool(backend.compile_norm) if backend is not None else False,
+        )
+        self.norm.weight = hf_norm.weight
 
     def _compute_gate(self, a: torch.Tensor) -> torch.Tensor:
         """Compute the gating value ``g`` via the fp32 ``SSMGate`` submodule.
