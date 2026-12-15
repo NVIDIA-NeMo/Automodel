@@ -1,0 +1,6 @@
+recipe: TrainFinetuneRecipeForNextTokenPrediction
+ci:
+  nemo_ci_schedule: nightly,release
+  cluster_tag: h100
+  release:
+    dataset.limit_dataset_samples: null  # error: cannot override `dataset.limit_dataset_samples`

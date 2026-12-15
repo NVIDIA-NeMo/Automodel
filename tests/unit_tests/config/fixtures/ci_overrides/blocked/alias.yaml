@@ -1,0 +1,7 @@
+recipe: TrainFinetuneRecipeForNextTokenPrediction
+dataset: &data {split: train}  # error: cannot override `split`
+dataloader: &loader {shuffle: false}
+ci:
+  nemo_ci_schedule: nightly,release
+  cluster_tag: h100
+  release: *data

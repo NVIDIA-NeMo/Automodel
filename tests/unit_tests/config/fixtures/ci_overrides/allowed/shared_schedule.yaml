@@ -1,0 +1,13 @@
+recipe: TrainFinetuneRecipeForNextTokenPrediction
+ci:
+  nemo_ci_schedule: nightly,release
+  cluster_tag: h100
+  nightly: &schedule
+    step_scheduler.max_steps: 10
+    step_scheduler.val_every_steps: 5
+  release: *schedule
+  checkpoint_robustness:
+    <<: *schedule
+    step_scheduler.ckpt_every_steps: 2
+    parity_threshold_overrides:
+      hf_reload: {mean_kl: 0.001}

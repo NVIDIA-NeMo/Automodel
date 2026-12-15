@@ -1,0 +1,11 @@
+recipe: TrainFinetuneRecipeForNextTokenPrediction
+ci:
+  nemo_ci_schedule: skipped
+  cluster_tag: h100
+  nightly:
+    step_scheduler.max_steps: 5
+    step_scheduler.global_batch_size: 8  # error: cannot override `step_scheduler.global_batch_size`
+    dataset.split: train[:100]  # error: cannot override `dataset.split`
+  checkpoint_robustness:
+    tokenizer_name: org/model
+    packed_sequence.prepacked: false  # error: cannot override `packed_sequence.prepacked`

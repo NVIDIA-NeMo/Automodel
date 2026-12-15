@@ -1,0 +1,9 @@
+recipe: TrainFinetuneRecipeForNextTokenPrediction
+dataset: &data {split: train}
+dataloader: &loader {shuffle: false}
+ci:
+  nemo_ci_schedule: nightly,release
+  cluster_tag: h100
+  release:  # error: cannot override `split`  # error: cannot override `shuffle`
+    <<: [*data, *loader]
+    step_scheduler.max_steps: 2

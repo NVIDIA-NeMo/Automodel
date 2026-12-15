@@ -1,0 +1,6 @@
+recipe: TrainFinetuneRecipeForNextTokenPrediction
+ci:
+  nemo_ci_schedule: nightly,release
+  cluster_tag: h100
+  release:
+    dataset.path_or_dataset_id: org/other  # error: cannot override `dataset.path_or_dataset_id`

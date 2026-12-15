@@ -1,0 +1,6 @@
+recipe: TrainFinetuneRecipeForNextTokenPrediction
+ci:
+  nemo_ci_schedule: nightly,release
+  cluster_tag: h100
+  release:
+    step_scheduler.max_steps.extra: 1  # error: cannot override `step_scheduler.max_steps.extra`

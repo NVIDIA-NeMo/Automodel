@@ -1,0 +1,6 @@
+recipe: TrainFinetuneRecipeForNextTokenPrediction
+ci:
+  nemo_ci_schedule: nightly,release
+  cluster_tag: h100
+  release:
+    dataset.split: validation  # error: cannot override `dataset.split`

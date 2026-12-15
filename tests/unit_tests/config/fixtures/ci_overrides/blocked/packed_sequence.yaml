@@ -1,0 +1,6 @@
+recipe: TrainFinetuneRecipeForNextTokenPrediction
+ci:
+  nemo_ci_schedule: nightly,release
+  cluster_tag: h100
+  release:
+    packed_sequence: {prepacked: false, packed_sequence_size: 1024}  # error: cannot override `packed_sequence`
