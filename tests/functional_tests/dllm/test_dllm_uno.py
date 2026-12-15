@@ -16,8 +16,12 @@ from tests.utils.test_utils import run_test_script
 
 TEST_FOLDER = "dllm"
 UNO_SMOKE_FILENAME = "L2_DLLM_Uno_Smoke.sh"
+UNO_PLUS_SMOKE_FILENAME = "L2_DLLM_Uno_Plus_Smoke.sh"
 
 
 class TestDLLMUno:
     def test_uno_smoke(self):
         run_test_script(TEST_FOLDER, UNO_SMOKE_FILENAME)
+
+    def test_uno_plus_smoke(self):
+        run_test_script(TEST_FOLDER, UNO_PLUS_SMOKE_FILENAME)

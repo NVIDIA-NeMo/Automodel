@@ -29,7 +29,7 @@ UNO_SMOKE_MODEL=${UNO_SMOKE_MODEL:-hf-internal-testing/tiny-random-LlamaForCausa
 
 python \
 -m coverage run \
--m pytest $PYTEST_S_FLAG tests/functional_tests/training/test_uno_smoke.py \
+-m pytest $PYTEST_S_FLAG tests/functional_tests/training/test_uno_smoke.py::test_uno_smoke \
     --config tests/functional_tests/dllm/uno_smoke.yaml \
     --model.pretrained_model_name_or_path "$UNO_SMOKE_MODEL" \
     --dataset.tokenizer.pretrained_model_name_or_path "$UNO_SMOKE_MODEL"

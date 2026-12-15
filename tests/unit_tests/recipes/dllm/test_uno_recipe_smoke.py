@@ -20,14 +20,18 @@ LoRA over the ``[x_t | x_0]`` forward, total-variation loss, backward) — again
 tiny Qwen3 with Automodel LoRA. The GPU counterpart is ``tests/functional_tests/dllm/L2_DLLM_Uno_Smoke.sh``.
 """
 
+import json
 import types
 
 import pytest
 import torch
+from safetensors.torch import load_file
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
 from nemo_automodel.components._peft.lora import PeftConfig, apply_lora_to_linear_modules
+from nemo_automodel.components.optim.optimizer import AdamWConfig, LRSchedulerConfig
 from nemo_automodel.recipes.dllm.strategy import get_dllm_strategy
+from nemo_automodel.recipes.dllm.uno_config import UnoHeadsAddon
 
 VOCAB = 128
 SEQ_LEN = 24
@@ -45,8 +49,8 @@ DLLM_CFG = {
 }
 
 
-def _tiny_lora_model() -> Qwen3ForCausalLM:
-    """Build a 2-layer randomly-initialised Qwen3 with LoRA on every projection, no network access."""
+def _tiny_lora_model(peft_cfg: PeftConfig | None = None) -> Qwen3ForCausalLM:
+    """Build a 2-layer randomly-initialised Qwen3 with LoRA, no network access."""
     config = Qwen3Config(
         vocab_size=VOCAB,
         hidden_size=32,
@@ -60,7 +64,9 @@ def _tiny_lora_model() -> Qwen3ForCausalLM:
     )
     torch.manual_seed(0)
     model = Qwen3ForCausalLM(config)
-    apply_lora_to_linear_modules(model, PeftConfig(target_modules=["*_proj"], dim=4, alpha=64, use_triton=False))
+    if peft_cfg is None:
+        peft_cfg = PeftConfig(target_modules=["*_proj"], dim=4, alpha=64, use_triton=False)
+    apply_lora_to_linear_modules(model, peft_cfg)
     return model
 
 
@@ -87,7 +93,8 @@ def _recipe(model, loss_fn, step: int, seed: int):
         dllm_loss_fn=loss_fn,
         _dllm_loss_buffer=[],
         _get_dp_group_size=lambda include_cp=True: 1.0,
-        step_scheduler=types.SimpleNamespace(step=step),
+        step_scheduler=types.SimpleNamespace(step=step, max_steps=10, epoch_len=None, num_epochs=None),
+        _dp_allreduce=lambda tensor, include_cp=True: tensor,
         _apply_corruption=apply_corruption,
     )
     return recipe
@@ -163,28 +170,8 @@ def test_uno_curriculum_switches_block_size_across_steps():
 @pytest.mark.parametrize("head_type", ["vanilla", "gated"])
 def test_uno_plus_end_to_end_rectifier_confidence_skip_layers_and_export(tmp_path, head_type):
     """End-to-end Uno-Plus CPU smoke: skip-layer LoRA, rectifier, confidence head, metrics, and export."""
-    import json
-
-    from safetensors.torch import load_file
-
-    from nemo_automodel.components.optim.optimizer import AdamWConfig, LRSchedulerConfig
-    from nemo_automodel.recipes.dllm.uno_config import UnoHeadsAddon
-
-    config = Qwen3Config(
-        vocab_size=VOCAB,
-        hidden_size=32,
-        intermediate_size=64,
-        num_hidden_layers=2,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        head_dim=8,
-        max_position_embeddings=2 * SEQ_LEN,
-        attn_implementation="sdpa",
-    )
-    torch.manual_seed(0)
-    model = Qwen3ForCausalLM(config)
     peft_cfg = PeftConfig(target_modules=["*_proj"], skip_layers="1", dim=4, alpha=64, use_triton=False)
-    apply_lora_to_linear_modules(model, peft_cfg)
+    model = _tiny_lora_model(peft_cfg)
 
     # Layer 1 must be skipped; layer 0 must have LoRA adapters.
     lora_names = [name for name, _ in model.named_parameters() if "lora_" in name]
@@ -204,43 +191,15 @@ def test_uno_plus_end_to_end_rectifier_confidence_skip_layers_and_export(tmp_pat
     loss_fn = strategy.create_loss_fn(uno_plus_cfg)
 
     registered_addons = []
-
-    class _MockCheckpointer:
-        def add_addon(self, addon):
-            registered_addons.append(addon)
-
-    opt_cfg = AdamWConfig(lr=1e-2, weight_decay=0.0)
-    lr_cfg = LRSchedulerConfig(lr_decay_style="constant", init_lr=1e-2, lr_warmup_steps=0)
-    step_sched = types.SimpleNamespace(step=0, max_steps=10, epoch_len=None, num_epochs=None)
-
-    def apply_corruption(input_ids, loss_mask, microbatch_idx=0):
-        return strategy.apply_corruption(
-            input_ids,
-            loss_mask,
-            0,
-            eps=1e-3,
-            block_size=None,
-            half_life_ratio=None,
-            generator=torch.Generator().manual_seed(0),
-        )
-
-    recipe = types.SimpleNamespace(
-        dist_env=types.SimpleNamespace(device=torch.device("cpu")),
-        model_parts=[model],
-        distributed_config=types.SimpleNamespace(defer_fsdp_grad_sync=True, autocast_dtype=None, cp_size=1, tp_size=1),
-        peft_config=peft_cfg,
-        tokenizer=types.SimpleNamespace(vocab_size=VOCAB),
-        cfg=types.SimpleNamespace(optimizer=opt_cfg, lr_scheduler=lr_cfg, get=lambda *a, **k: None),
-        te_quantization=None,
-        device_mesh=None,
-        mask_token_id=None,
-        dllm_loss_fn=loss_fn,
-        _dllm_loss_buffer=[],
-        _get_dp_group_size=lambda include_cp=True: 1.0,
-        _dp_allreduce=lambda tensor, include_cp=True: tensor,
-        step_scheduler=step_sched,
-        _apply_corruption=apply_corruption,
-        checkpointer=_MockCheckpointer(),
+    recipe = _recipe(model, loss_fn, step=0, seed=0)
+    recipe.dllm_strategy = strategy
+    recipe.peft_config = peft_cfg
+    recipe.mask_token_id = None
+    recipe.tokenizer = types.SimpleNamespace(vocab_size=VOCAB)
+    recipe.checkpointer = types.SimpleNamespace(add_addon=registered_addons.append)
+    recipe.cfg = types.SimpleNamespace(
+        optimizer=AdamWConfig(lr=1e-2, weight_decay=0.0),
+        lr_scheduler=LRSchedulerConfig(lr_decay_style="constant", init_lr=1e-2, lr_warmup_steps=0),
     )
     strategy.setup_extra(recipe)
     assert len(registered_addons) == 1 and isinstance(registered_addons[0], UnoHeadsAddon)
@@ -251,7 +210,7 @@ def test_uno_plus_end_to_end_rectifier_confidence_skip_layers_and_export(tmp_pat
 
     losses = []
     for step in range(8):
-        step_sched.step = step
+        recipe.step_scheduler.step = step
         lora_opt.zero_grad()
         batch = _batch()
         num_noise, _ = strategy.pre_step(recipe, [batch])
