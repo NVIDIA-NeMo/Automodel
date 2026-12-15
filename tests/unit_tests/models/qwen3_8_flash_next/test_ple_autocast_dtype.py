@@ -107,7 +107,18 @@ def _reference_delta(ple: Qwen3_8_FlashNextPLELayer, streams: torch.Tensor, inpu
     """
 
     def branches(tensor: torch.Tensor) -> torch.Tensor:
-        return tensor.unflatten(-1, (HC_COUNT, HIDDEN))
+        """Expose the HyperConnection branch axis.
+
+        Args:
+            tensor: Tensor of shape ``[batch, sequence, HC_COUNT * HIDDEN]``. ``HC_COUNT`` counts branches;
+                ``HIDDEN`` is each branch's feature width.
+
+        Returns:
+            Tensor of shape ``[batch, sequence, HC_COUNT, HIDDEN]``, a view that aliases ``tensor``.
+        """
+        branched = tensor.unflatten(-1, (HC_COUNT, HIDDEN))
+        assert branched.shape == (*tensor.shape[:-1], HC_COUNT, HIDDEN)
+        return branched
 
     embeddings = ple.ple_embedding(input_ids).to(streams.dtype)
     key = ple.norm_key(ple.key_proj(embeddings))
