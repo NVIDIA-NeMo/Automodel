@@ -575,13 +575,19 @@ class Qwen3_5DenseBlock(Block):
             attn_kwargs = dict(attn_kwargs)
             attn_kwargs.pop("seq_index", None)
             padded_x = None
+            unpadded_view = False
             indices = attn_kwargs.get("packed_token_indices")
             if self.self_attn.backend.attn == "te" and indices is not None:
                 # NEAT batches stay BSHD between blocks, but TE consumes the
                 # unpadded THD stream with one causal segment per document.
                 padded_x = x
-                x = x.flatten(0, 1)[indices]
-                freqs_cis = freqs_cis.flatten(0, 1)[indices]
+                if indices.numel() == x.shape[0] * x.shape[1]:
+                    unpadded_view = True
+                    x = x.reshape(-1, x.shape[-1])
+                    freqs_cis = freqs_cis.reshape(-1, freqs_cis.shape[-1])
+                else:
+                    x = x.flatten(0, 1).index_select(0, indices)
+                    freqs_cis = freqs_cis.flatten(0, 1).index_select(0, indices)
                 attention_mask = None
                 padding_mask = None
             # Mirrors the inherited ``Block.forward`` so the residual add can fuse into the MLP norm.
@@ -595,7 +601,10 @@ class Qwen3_5DenseBlock(Block):
             )
             output = self._post_attention(x, attn_out, padding_mask)
             if padded_x is not None:
-                output = padded_x.flatten(0, 1).index_copy(0, indices, output).view_as(padded_x)
+                if unpadded_view:
+                    output = output.reshape_as(padded_x)
+                else:
+                    output = padded_x.flatten(0, 1).index_copy(0, indices, output).view_as(padded_x)
             return output
 
         linear_attn_mask = attention_mask
@@ -616,7 +625,11 @@ class Qwen3_5DenseBlock(Block):
         if packed_gdn_metadata is not None:
             linear_attn_mask = packed_gdn_metadata.document_ids
 
-        if linear_attn_mask is not None and padding_mask is None:
+        if (
+            linear_attn_mask is not None
+            and padding_mask is None
+            and (packed_gdn_metadata is None or packed_gdn_metadata.has_padding)
+        ):
             padding_mask = linear_attn_mask.bool().logical_not()
 
         normed_x = self.input_layernorm(x)
@@ -628,6 +641,7 @@ class Qwen3_5DenseBlock(Block):
             cu_seqlens=packed_gdn_metadata.cu_seqlens if packed_gdn_metadata is not None else None,
             cu_seqlens_cpu=packed_gdn_metadata.cu_seqlens_cpu if packed_gdn_metadata is not None else None,
             indices=packed_gdn_metadata.indices if packed_gdn_metadata is not None else None,
+            conv_seq_idx=packed_gdn_metadata.conv_seq_idx if packed_gdn_metadata is not None else None,
         )
         return self._post_attention(x, attn_out, padding_mask)
 
@@ -809,6 +823,8 @@ class Qwen3_5DenseTextBackbone(nn.Module):
                 packed_token_indices=attn_kwargs.get("packed_token_indices"),
                 cu_seqlens=attn_kwargs.get("cu_seqlens"),
             )
+        if packed_gdn_metadata is not None and not packed_gdn_metadata.has_padding:
+            padding_mask = None
 
         for decoder_layer in self.layers.values():
             hidden_states = decoder_layer(

@@ -43,15 +43,24 @@ class GatedDeltaPackedMetadata:
         indices: Flattened valid-token indices of shape [tokens] on the compute
             device.
         cu_seqlens: Cumulative document lengths of shape [documents + 1] on the
-            compute device.
+            compute device (int64 for FLA chunk planning).
         cu_seqlens_cpu: CPU mirror of ``cu_seqlens`` with shape [documents + 1]
             for FLA host-side chunk planning.
+        cu_seqlens_int32: Cumulative document lengths of shape [documents + 1]
+            in int32 on the compute device for varlen attention kernels.
+        conv_seq_idx: Per-token segment IDs of shape [1, tokens] (when padded)
+            or [batch, sequence] (when dense) in int32 on the compute device
+            for ``causal_conv1d_fn``.
+        has_padding: Whether any token in ``[batch, sequence]`` is padded.
     """
 
     document_ids: torch.Tensor
     indices: torch.Tensor
     cu_seqlens: torch.Tensor
     cu_seqlens_cpu: torch.Tensor
+    cu_seqlens_int32: torch.Tensor
+    conv_seq_idx: torch.Tensor
+    has_padding: bool
 
 
 def prepare_gated_delta_packed_metadata(
@@ -123,9 +132,27 @@ def prepare_gated_delta_packed_metadata(
         if document_ids.device.type == "cpu" and compute_device.type == "cuda":
             document_ids = document_ids.pin_memory()
         document_ids = document_ids.to(device=compute_device, non_blocking=True)
+    target_device = document_ids.device
+    indices_dev = packed_token_indices.to(device=target_device, non_blocking=True)
+    cu_seqlens_dev = cu_seqlens.to(device=target_device, non_blocking=True)
+    cu_seqlens_int32 = cu_seqlens_dev.to(torch.int32)
+    batch_size, seq_len = document_ids.shape
+    has_padding = indices_dev.numel() != batch_size * seq_len
+    if has_padding:
+        lengths = cu_seqlens_dev[1:] - cu_seqlens_dev[:-1]
+        conv_seq_idx = torch.repeat_interleave(
+            torch.arange(lengths.numel(), device=target_device, dtype=torch.int32),
+            lengths,
+            output_size=indices_dev.numel(),
+        ).unsqueeze(0)
+    else:
+        conv_seq_idx = document_ids.to(torch.int32).contiguous()
     return GatedDeltaPackedMetadata(
         document_ids=document_ids,
-        indices=packed_token_indices.to(device=document_ids.device, non_blocking=True),
-        cu_seqlens=cu_seqlens.to(device=document_ids.device, non_blocking=True),
+        indices=indices_dev,
+        cu_seqlens=cu_seqlens_dev,
         cu_seqlens_cpu=cu_seqlens_cpu,
+        cu_seqlens_int32=cu_seqlens_int32,
+        conv_seq_idx=conv_seq_idx,
+        has_padding=has_padding,
     )

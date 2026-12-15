@@ -174,6 +174,7 @@ class CPAwareGatedDeltaNet(Qwen3_5MoeGatedDeltaNet):
         cu_seqlens: torch.Tensor | None = None,
         cu_seqlens_cpu: torch.Tensor | None = None,
         indices: torch.Tensor | None = None,
+        conv_seq_idx: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """HF GatedDeltaNet forward with FSDP-safe fp32 gate computation.
 
@@ -190,6 +191,9 @@ class CPAwareGatedDeltaNet(Qwen3_5MoeGatedDeltaNet):
                 [documents + 1] for FLA host-side chunk planning.
             indices: Optional flattened valid-token indices of shape [tokens] on
                 the compute device.
+            conv_seq_idx: Optional precomputed int32 segment IDs of shape
+                [1, tokens] (when padded) or [batch, sequence] (when dense)
+                for ``causal_conv1d_fn``.
 
         Returns:
             GatedDeltaNet output of shape [batch, sequence, hidden].
@@ -282,6 +286,8 @@ class CPAwareGatedDeltaNet(Qwen3_5MoeGatedDeltaNet):
                 # cumulative boundaries; document ids restart in every row.
                 if not is_packed:
                     seq_idx_for_conv = None
+                elif conv_seq_idx is not None:
+                    seq_idx_for_conv = conv_seq_idx
                 elif needs_unpad:
                     lengths = cu_seqlens[1:] - cu_seqlens[:-1]
                     seq_idx_for_conv = torch.repeat_interleave(
@@ -402,6 +408,7 @@ class CPAwareGatedDeltaNet(Qwen3_5MoeGatedDeltaNet):
         cu_seqlens: torch.Tensor | None = None,
         cu_seqlens_cpu: torch.Tensor | None = None,
         indices: torch.Tensor | None = None,
+        conv_seq_idx: torch.Tensor | None = None,
         seq_index: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run GatedDeltaNet with dense, round-robin CP, or packed contiguous CP.
@@ -422,6 +429,8 @@ class CPAwareGatedDeltaNet(Qwen3_5MoeGatedDeltaNet):
                 [documents + 1] for FLA host-side chunk planning.
             indices: Optional valid-token indices of shape ``[tokens]`` for the
                 non-CP packed path.
+            conv_seq_idx: Optional precomputed int32 segment IDs of shape
+                ``[1, tokens]`` or ``[batch, sequence]`` for ``causal_conv1d_fn``.
             seq_index: Optional global token positions of shape ``[sequence]``
                 or ``[batch, sequence]`` for round-robin CP restoration.
 
@@ -438,6 +447,7 @@ class CPAwareGatedDeltaNet(Qwen3_5MoeGatedDeltaNet):
                 cu_seqlens=cu_seqlens,
                 cu_seqlens_cpu=cu_seqlens_cpu,
                 indices=indices,
+                conv_seq_idx=conv_seq_idx,
             )
 
         from nemo_automodel.components.distributed.blockdiag_cp import current_blockdiag_cp_state
