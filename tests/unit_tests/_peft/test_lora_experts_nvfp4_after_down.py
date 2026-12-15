@@ -31,7 +31,6 @@ from nemo_automodel.components._peft.lora import patch_moe_module
 from nemo_automodel.components._peft.lora_experts_nvfp4 import GroupedExpertsDeepEPLoRANVFP4, GroupedExpertsLoRANVFP4
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.moe.config import MoEConfig
-from nemo_automodel.components.moe.experts import GroupedExperts, GroupedExpertsDeepEP
 from nemo_automodel.components.moe.quantized_experts import GroupedExpertsDeepEPNVFP4, GroupedExpertsNVFP4
 
 pytestmark = pytest.mark.cpu_only
@@ -146,17 +145,6 @@ def _config(*, after_down: bool, expert_bias: bool = False) -> MoEConfig:
     )
 
 
-def _base_experts(kind: str, config: MoEConfig) -> GroupedExperts | GroupedExpertsDeepEP:
-    """Build the FP32 expert module that the packed class named ``kind`` replaces."""
-    base = (GroupedExpertsDeepEP if kind.startswith("deepep") else GroupedExperts)(
-        config, BackendConfig(experts="torch_mm")
-    )
-    with torch.no_grad():
-        for parameter in base.parameters():
-            parameter.normal_(std=0.3)
-    return base
-
-
 def fill_packed_nvfp4(module: torch.nn.Module, generator: torch.Generator) -> None:
     """Write random NVFP4 codes and scales into the packed parameters of ``module``, in place.
 
@@ -174,18 +162,25 @@ def fill_packed_nvfp4(module: torch.nn.Module, generator: torch.Generator) -> No
                 parameter.copy_(torch.rand(parameter.shape, generator=generator) + 0.5)
 
 
-def _pack(kind: str, base: GroupedExperts | GroupedExpertsDeepEP) -> PackedExperts:
-    """Build the packed class named ``kind`` from ``base`` with random packed weights and a one-rank dispatcher."""
-    adapter = dict(lora_dim=LORA_RANK, alpha=LORA_ALPHA, lora_dtype=torch.float32)
+def _frozen(kind: str, config: MoEConfig) -> GroupedExpertsNVFP4 | GroupedExpertsDeepEPNVFP4:
+    """Build the frozen packed experts a model installs for an NVFP4 checkpoint."""
+    frozen_cls = GroupedExpertsDeepEPNVFP4 if kind.startswith("deepep") else GroupedExpertsNVFP4
+    return frozen_cls(config, BackendConfig(experts="torch_mm"))
+
+
+def _pack(kind: str, config: MoEConfig) -> PackedExperts:
+    """Build the packed class named ``kind`` with random packed weights, biases and a one-rank dispatcher."""
+    module = _frozen(kind, config)
     if kind.endswith("packed-lora"):
-        frozen = (GroupedExpertsDeepEPNVFP4 if kind.startswith("deepep") else GroupedExpertsNVFP4)(base)
-        module = patch_moe_module(frozen, dim=LORA_RANK, alpha=LORA_ALPHA, lora_dtype=torch.float32)
-    elif kind.endswith("frozen"):
-        module = PACKED_CLASSES[kind](base)
-    else:
-        module = PACKED_CLASSES[kind](base, **adapter)
+        module = patch_moe_module(module, dim=LORA_RANK, alpha=LORA_ALPHA, lora_dtype=torch.float32)
+    elif not kind.endswith("frozen"):
+        module = PACKED_CLASSES[kind](module, lora_dim=LORA_RANK, alpha=LORA_ALPHA, lora_dtype=torch.float32)
     assert type(module) is PACKED_CLASSES[kind]
     fill_packed_nvfp4(module, torch.Generator().manual_seed(7))
+    with torch.no_grad():
+        for name, parameter in module.named_parameters():
+            if name.endswith("_bias"):
+                parameter.normal_(std=0.3)
     if not kind.endswith("frozen"):
         with torch.no_grad():
             module.lora_gate_and_up_B.normal_(std=0.1)
@@ -353,7 +348,7 @@ def test_router_weight_order_and_post_transform_match_reference(
     """Outputs and gradients match the decoded-weight reference for both router-weight orders."""
     torch.manual_seed(41)
     config = _config(after_down=after_down, expert_bias=expert_bias)
-    module = _pack(kind, _base_experts(kind, config))
+    module = _pack(kind, config)
     x, token_mask, weights, indices = _routing()
     x.requires_grad_()
     weights.requires_grad_()
@@ -403,6 +398,6 @@ def test_router_weight_order_and_post_transform_match_reference(
 
 def test_packed_experts_are_not_wrapped_as_mxfp4() -> None:
     """Experts that hold NVFP4 checkpoint weights cannot become MXFP4 LoRA experts."""
-    frozen = GroupedExpertsNVFP4(_base_experts("frozen", _config(after_down=True)))
+    frozen = _frozen("frozen", _config(after_down=True))
     with pytest.raises(ValueError, match="mxfp4"):
         patch_moe_module(frozen, dim=LORA_RANK, alpha=LORA_ALPHA, expert_weight_format="mxfp4")

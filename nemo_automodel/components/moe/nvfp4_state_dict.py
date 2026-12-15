@@ -19,6 +19,7 @@ import re
 import torch
 from torch.distributed.device_mesh import DeviceMesh
 
+from nemo_automodel.components.moe.expert_checkpoint_layout import ExpertCheckpointLayout, ExpertTensorSpec
 from nemo_automodel.components.moe.state_dict_mixin import MoESplitExpertsStateDictMixin
 from nemo_automodel.components.moe.state_dict_utils import (
     create_dtensor_from_local,
@@ -35,7 +36,7 @@ _NVFP4_PARAM_SUFFIX = {ckpt: param for param, ckpt in _NVFP4_CHECKPOINT_SUFFIX.i
 _NVFP4_PROJECTIONS = {"gate_and_up_projs": ("gate_proj", "up_proj"), "down_projs": ("down_proj",)}
 
 
-class ModelOptNVFP4StateDictMixin(MoESplitExpertsStateDictMixin):
+class ModelOptNVFP4StateDictMixin(MoESplitExpertsStateDictMixin, ExpertCheckpointLayout):
     """Load ModelOpt per-expert tensors directly into grouped expert storage."""
 
     expert_storage_format = "bf16"
@@ -51,6 +52,27 @@ class ModelOptNVFP4StateDictMixin(MoESplitExpertsStateDictMixin):
         if storage_format not in ("bf16", "nvfp4"):
             raise ValueError(f"Unsupported expert storage format: {storage_format}")
         self.expert_storage_format = storage_format
+
+    def _modelopt_nvfp4_expert_tensors(self, experts_name: str) -> dict[str, ExpertTensorSpec]:
+        """Return the ModelOpt NVFP4 tensors of one layer's routed experts.
+
+        Args:
+            experts_name: Checkpoint name of the layer's expert list, such as ``model.layers.3.mlp.experts``.
+
+        Returns:
+            Per expert and projection: ``weight`` (4-bit codes, [out, in / 2]), ``weight_scale`` (E4M3,
+            [out, in / NVFP4_BLOCK_SIZE]) and ``weight_scale_2`` (one FP32 value).
+        """
+        projections = [name for base in _NVFP4_PROJECTIONS for name in self._nvfp4_projections(base)]
+        expected: dict[str, ExpertTensorSpec] = {}
+        for expert in range(self.moe_config.n_routed_experts):
+            for projection in projections:
+                out_dim, in_dim = self._nvfp4_expert_dims[projection]
+                name = f"{experts_name}.{expert}.{projection}"
+                expected[f"{name}.weight"] = ExpertTensorSpec(("U8", "I8"), (out_dim, in_dim // 2))
+                expected[f"{name}.weight_scale"] = ExpertTensorSpec(("F8_E4M3",), (out_dim, in_dim // NVFP4_BLOCK_SIZE))
+                expected[f"{name}.weight_scale_2"] = ExpertTensorSpec(("F32",), num_values=1)
+        return expected
 
     @property
     def _nvfp4_expert_dims(self) -> dict[str, tuple[int, int]]:

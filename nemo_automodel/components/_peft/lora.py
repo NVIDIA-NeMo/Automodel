@@ -679,14 +679,11 @@ def patch_moe_module(
             precision, including FP32. "mxfp4"
             stores frozen bases as fp4-e2m1 + e8m0 block scales. Meta experts receive
             packed placeholders for direct checkpoint loading; already materialized
-            weights are quantized in place of the floating-point base. "nvfp4" keeps
-            frozen bases in the ModelOpt NVFP4 checkpoint format (fp4-e2m1 + e4m3 block
-            scales + per-tensor scale): the packed storage is created empty and the base
-            checkpoint load fills it as-is from an experts-only NVFP4 export after
-            sharding; floating-point weights are not quantized. Experts that the model
-            installed packed (it read a quantized checkpoint) are wrapped as NVFP4
-            whatever this value is, except "mxfp4", which is refused. Defaults to
-            "unquantized".
+            weights are quantized in place of the floating-point base. Experts that
+            the model built packed for an NVFP4 checkpoint keep that storage whatever
+            this value is, except "mxfp4", which is refused. "nvfp4" converts nothing:
+            it is deprecated and only asserts, when the model is set up, that the model
+            built such experts. Defaults to "unquantized".
 
     Returns:
         nn.Module: The LoRA-wrapped MoE module.
@@ -700,12 +697,11 @@ def patch_moe_module(
         lora_dim=dim, alpha=alpha, lora_A_init_method=lora_A_init_method, lora_dtype=lora_dtype
     )
     mxfp4 = expert_weight_format == "mxfp4"
-    # Experts arrive here in floating point or already NVFP4-packed (a model that reads a quantized checkpoint
-    # installs packed experts itself); a packed module can only be wrapped by the NVFP4 LoRA classes.
-    already_nvfp4 = isinstance(orig_module, NVFP4ExpertStorageMixin)
-    if already_nvfp4 and mxfp4:
+    # Experts arrive here in floating point or NVFP4-packed (a model builds packed experts for a checkpoint
+    # that stores them as NVFP4); a packed module can only be wrapped by the NVFP4 LoRA classes.
+    nvfp4 = isinstance(orig_module, NVFP4ExpertStorageMixin)
+    if nvfp4 and mxfp4:
         raise ValueError("expert_weight_format='mxfp4' cannot wrap experts that hold NVFP4 checkpoint weights.")
-    nvfp4 = expert_weight_format == "nvfp4" or already_nvfp4
     if isinstance(orig_module, GroupedExpertsMoK):
         raise NotImplementedError("LoRA is not supported for Mixture-of-Kittens expert modules.")
     if isinstance(orig_module, GroupedExpertsTE):

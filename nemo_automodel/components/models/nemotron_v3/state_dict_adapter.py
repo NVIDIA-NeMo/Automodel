@@ -14,6 +14,7 @@
 
 import logging
 import re
+from collections.abc import Sequence
 from typing import Any, Optional
 
 import torch
@@ -22,6 +23,7 @@ from torch.distributed.device_mesh import DeviceMesh
 from nemo_automodel.components.checkpoint.state_dict_adapter import StateDictAdapter
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.moe.config import MoEConfig
+from nemo_automodel.components.moe.expert_checkpoint_layout import ExpertTensorSpec
 from nemo_automodel.components.moe.nvfp4_state_dict import ModelOptNVFP4StateDictMixin
 
 logger = logging.getLogger(__name__)
@@ -97,7 +99,19 @@ class NemotronV3StateDictAdapter(ModelOptNVFP4StateDictMixin, StateDictAdapter):
         moe_config: MoEConfig | None,
         backend: BackendConfig,
         dtype: torch.dtype = torch.bfloat16,
+        nvfp4_expert_layers: Sequence[int] = (),
     ):
+        """Build the adapter.
+
+        Args:
+            config: Nemotron-H config.
+            moe_config: MoE configuration; ``None`` for dense variants.
+            backend: Backend configuration.
+            dtype: Model dtype.
+            nvfp4_expert_layers: Layers whose routed experts the checkpoint stores as NVFP4 (the MoE layers of a
+                quantized Lightning checkpoint).
+        """
+        self.nvfp4_expert_layers = tuple(nvfp4_expert_layers)
         self.config = config
         # moe_config is None for dense Nemotron-H variants (no MoE layers); the
         # expert merge/split paths below are only reached for ``.mixer.experts.`` keys,
@@ -112,6 +126,13 @@ class NemotronV3StateDictAdapter(ModelOptNVFP4StateDictMixin, StateDictAdapter):
             "model.layers.{}.mixer.experts.{}.up_proj.weight": "model.layers.{}.mixer.experts.gate_and_up_projs",
             "model.layers.{}.mixer.experts.{}.down_proj.weight": "model.layers.{}.mixer.experts.down_projs",
         }
+
+    def expected_expert_tensors(self) -> dict[str, ExpertTensorSpec]:
+        """Return the packed expert tensors of the layers the quantized checkpoint stores as NVFP4."""
+        expected: dict[str, ExpertTensorSpec] = {}
+        for layer in self.nvfp4_expert_layers:
+            expected.update(self._modelopt_nvfp4_expert_tensors(f"backbone.layers.{layer}.mixer.experts"))
+        return expected
 
     @property
     def _hf_prefix(self) -> str:

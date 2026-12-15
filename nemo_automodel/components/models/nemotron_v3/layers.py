@@ -759,13 +759,26 @@ class NemotronV3Block(nn.Module):
                 bias=getattr(config, "mlp_bias", False),
             )
         elif self.block_type == "moe":
+            from nemo_automodel.components.models.nemotron_v3.lightning_quantization import (
+                lightning_quantization_config,
+            )
             from nemo_automodel.components.moe.layers import MoE
+            from nemo_automodel.components.moe.quantized_experts import GroupedExpertsDeepEPNVFP4, GroupedExpertsNVFP4
 
             # Use float32 for gate computation (numerical stability)
             if backend.gate_precision is None:
                 backend.gate_precision = torch.float32
 
-            self.mixer = MoE(moe_config, backend)
+            if lightning_quantization_config(config) is None:
+                self.mixer = MoE(moe_config, backend)
+            else:
+                # The quantized Lightning checkpoint stores every routed expert as NVFP4.
+                self.mixer = MoE(
+                    moe_config,
+                    backend,
+                    experts_cls=GroupedExpertsNVFP4,
+                    deepep_experts_cls=GroupedExpertsDeepEPNVFP4,
+                )
         else:
             raise ValueError(f"Invalid block_type: {self.block_type}")
 

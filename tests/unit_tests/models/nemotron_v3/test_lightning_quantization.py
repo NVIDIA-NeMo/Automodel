@@ -18,18 +18,22 @@ import pytest
 import torch
 from torch import nn
 
-from nemo_automodel._transformers.infrastructure import apply_model_infrastructure
 from nemo_automodel.components._peft.lora import patch_linear_module
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.nemotron_v3.lightning_quantization import ModelOptLinear
 from nemo_automodel.components.models.nemotron_v3.model import NemotronHForCausalLM
-from nemo_automodel.components.moe.experts import GroupedExpertsDeepEP
-from nemo_automodel.components.moe.quantized_experts import packed_expert_parameters
+from nemo_automodel.components.moe.expert_checkpoint_layout import ExpertTensorSpec
+from nemo_automodel.components.moe.experts import GroupedExperts, GroupedExpertsDeepEP
+from nemo_automodel.components.moe.quantized_experts import (
+    GroupedExpertsDeepEPNVFP4,
+    GroupedExpertsNVFP4,
+    packed_expert_parameters,
+)
 from tests.unit_tests.models.nemotron_v3.test_nemotron_v3_model import MockNemotronV3Config
 
 
-def test_mixed_checkpoint_resolves_deepep_experts_before_dispatcher_init(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("nemo_automodel.components.moe.layers.get_world_size_safe", lambda: 4)
+def _mixed_precision_manifest() -> dict:
+    """The quantization block of a Lightning export: packed routed and shared experts and a packed head."""
     routed = {f"backbone.layers.0.mixer.experts.{i}.{proj}" for i in range(4) for proj in ("up_proj", "down_proj")}
     targets = sorted(
         routed
@@ -39,7 +43,7 @@ def test_mixed_checkpoint_resolves_deepep_experts_before_dispatcher_init(monkeyp
             "lm_head",
         }
     )
-    manifest = {
+    return {
         "quant_method": "modelopt",
         "quant_algo": "MIXED_PRECISION",
         "quantized_layers": dict.fromkeys(targets, {"quant_algo": "W4A16_NVFP4", "group_size": 16}),
@@ -51,16 +55,46 @@ def test_mixed_checkpoint_resolves_deepep_experts_before_dispatcher_init(monkeyp
             }
         },
     }
+
+
+def _model(dispatcher: str, quantized: bool = True) -> NemotronHForCausalLM:
     config = MockNemotronV3Config(
-        num_hidden_layers=1, layers_block_type=["moe"], n_routed_experts=4, quantization_config=manifest
+        num_hidden_layers=1,
+        layers_block_type=["moe"],
+        n_routed_experts=4,
+        **({"quantization_config": _mixed_precision_manifest()} if quantized else {}),
     )
-    backend = BackendConfig(attn="sdpa", linear="torch", rms_norm="torch", experts="torch_mm", dispatcher="hybridep")
+    backend = BackendConfig(attn="sdpa", linear="torch", rms_norm="torch", experts="torch_mm", dispatcher=dispatcher)
     with torch.device("meta"):
-        model = NemotronHForCausalLM(config, backend=backend)
-    experts = model.model.layers["0"].mixer.experts
-    assert isinstance(experts, GroupedExpertsDeepEP)
+        return NemotronHForCausalLM(config, backend=backend)
+
+
+def test_mixed_checkpoint_builds_packed_deepep_experts_before_dispatcher_init(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("nemo_automodel.components.moe.layers.get_world_size_safe", lambda: 4)
+    experts = _model("hybridep").model.layers["0"].mixer.experts
+    assert type(experts) is GroupedExpertsDeepEPNVFP4
     assert experts.token_dispatcher is None
-    assert model.mixed_nvfp4_experts == routed
+    assert not hasattr(experts, "gate_and_up_projs")
+    assert type(_model("hybridep", quantized=False).model.layers["0"].mixer.experts) is GroupedExpertsDeepEP
+
+
+def test_mixed_checkpoint_builds_packed_experts_and_names_their_checkpoint_tensors() -> None:
+    """The model reads its quantization block: packed routed experts, and the tensors the checkpoint must hold."""
+    model = _model("torch")
+    experts = model.model.layers["0"].mixer.experts
+    assert type(experts) is GroupedExpertsNVFP4
+    assert not hasattr(experts, "gate_and_up_projs")
+    expected = model.state_dict_adapter.expected_expert_tensors()
+    hidden, inter = model.config.hidden_size, model.config.moe_intermediate_size
+    assert len(expected) == 4 * 2 * 3
+    prefix = "backbone.layers.0.mixer.experts.3.up_proj"
+    assert expected[f"{prefix}.weight"] == ExpertTensorSpec(dtypes=("U8", "I8"), shape=(inter, hidden // 2))
+    assert expected[f"{prefix}.weight_scale"] == ExpertTensorSpec(dtypes=("F8_E4M3",), shape=(inter, hidden // 16))
+    assert expected[f"{prefix}.weight_scale_2"] == ExpertTensorSpec(dtypes=("F32",), num_values=1)
+    # A floating-point checkpoint: floating-point experts, and no tensor the load has to find packed.
+    unquantized = _model("torch", quantized=False)
+    assert type(unquantized.model.layers["0"].mixer.experts) is GroupedExperts
+    assert unquantized.state_dict_adapter.expected_expert_tensors() == {}
 
 
 def test_w4a16_uses_each_blocks_own_scale() -> None:
@@ -121,11 +155,3 @@ def test_unrelated_linear_with_packed_parameter_names_remains_dense() -> None:
     assert not packed_expert_parameters(linear)
     patched = patch_linear_module(linear, dim=2, alpha=2, use_triton=False)
     torch.testing.assert_close(patched.materialize_effective_weight(), linear.weight)
-
-
-def test_unrelated_model_with_mixed_nvfp4_experts_uses_ordinary_loading() -> None:
-    class DenseModel(nn.Linear):
-        mixed_nvfp4_experts = {"example"}
-
-    model = DenseModel(4, 4)
-    assert apply_model_infrastructure(model, is_meta_device=False, device=torch.device("cpu")) is model

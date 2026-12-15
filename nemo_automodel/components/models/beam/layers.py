@@ -37,6 +37,7 @@ from nemo_automodel.components.models.common import (
 from nemo_automodel.components.models.gpt_oss.rope_utils import apply_rotary_emb_qk
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.layers import MLP, Gate, MoE
+from nemo_automodel.components.moe.quantized_experts import GroupedExpertsDeepEPNVFP4, GroupedExpertsNVFP4
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
 if TYPE_CHECKING:
@@ -532,8 +533,21 @@ class BeamMoE(MoE):
     fallback can lose it. Unlike HF, default expert routing weights apply before
     the down projection and expert outputs accumulate in FP32."""
 
-    def __init__(self, config: MoEConfig, backend: BackendConfig) -> None:
-        super().__init__(config, backend)
+    def __init__(self, config: MoEConfig, backend: BackendConfig, *, nvfp4_experts: bool = False) -> None:
+        """Build the MoE layer.
+
+        Args:
+            config: MoE configuration.
+            backend: Backend configuration.
+            nvfp4_experts: Whether the checkpoint stores this layer's routed experts as NVFP4; they are then
+                built with packed storage.
+        """
+        if nvfp4_experts:
+            super().__init__(
+                config, backend, experts_cls=GroupedExpertsNVFP4, deepep_experts_cls=GroupedExpertsDeepEPNVFP4
+            )
+        else:
+            super().__init__(config, backend)
         if not backend.fake_balanced_gate:
             gate = BeamGate(config, gate_precision=backend.gate_precision)
             gate.use_routing_core = self.gate.use_routing_core
@@ -556,7 +570,16 @@ def is_moe_layer(config: BeamConfig, layer_idx: int) -> bool:
 class Block(nn.Module):
     """One Beam decoder layer: sandwich norms + depth-scaled residual adds."""
 
-    def __init__(self, layer_idx: int, config: BeamConfig, moe_config: MoEConfig, backend: BackendConfig) -> None:
+    def __init__(
+        self,
+        layer_idx: int,
+        config: BeamConfig,
+        moe_config: MoEConfig,
+        backend: BackendConfig,
+        *,
+        nvfp4_experts: bool = False,
+    ) -> None:
+        """Build the layer; ``nvfp4_experts`` says whether the checkpoint stores its routed experts as NVFP4."""
         super().__init__()
         dtype = get_dtype(getattr(config, "torch_dtype", None), torch.bfloat16)
         self.layer_idx = layer_idx
@@ -569,7 +592,7 @@ class Block(nn.Module):
                 f"Beam: hidden_act {config.hidden_act!r} is not supported (SwiGLU with SiLU only)"
             )
         if is_moe_layer(config, layer_idx):
-            self.mlp = BeamMoE(moe_config, backend)
+            self.mlp = BeamMoE(moe_config, backend, nvfp4_experts=nvfp4_experts)
         else:
             self.mlp = BeamMLP(config.hidden_size, config.intermediate_size, backend.linear, dtype=dtype)
 

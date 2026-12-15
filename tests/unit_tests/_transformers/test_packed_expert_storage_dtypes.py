@@ -15,11 +15,12 @@
 """Packed expert storage keeps its registered dtypes through ``apply_model_infrastructure``.
 
 The infrastructure runs the generic frozen-parameter casts: FSDP2 storage preparation and the post-wrap frozen
-cast. The codes and scales of mxfp4 / nvfp4 experts are the weight format; casting the nvfp4 fp32 row scales to
-bf16 would change the frozen base weights. The experts start materialized, so the packed conversion quantizes them
-in place; one rank keeps plain parameters, so the post-wrap cast reaches them. Expert parallelism is left to the
-model tests: EP shards are loaded from a packed checkpoint through the model's state-dict adapter, and materialized
-e8m0 scales cannot be scattered over NCCL.
+cast. The codes and scales of mxfp4 experts are the weight format. The experts start materialized, so the packed
+conversion quantizes them in place; one rank keeps plain parameters, so the post-wrap cast reaches them. Expert
+parallelism is left to the model tests: EP shards are loaded from a packed checkpoint through the model's
+state-dict adapter, and materialized e8m0 scales cannot be scattered over NCCL. NVFP4 experts are built by the
+model for an NVFP4 checkpoint and need its base load; the casts on them are covered by
+``tests/unit_tests/_peft/test_lora_experts_nvfp4.py`` and the model tests.
 """
 
 from pathlib import Path
@@ -40,7 +41,6 @@ from nemo_automodel.components.models.qwen3_moe.model import Qwen3MoeForCausalLM
 # Storage format -> packed parameter suffix -> registered dtype.
 _PACKED_DTYPES = {
     "mxfp4": {"_packed": torch.int8, "_scales": torch.float8_e8m0fnu},
-    "nvfp4": {"_nvfp4": torch.uint8, "_scales": torch.float8_e4m3fn, "_global": torch.float32},
 }
 _NUM_LAYERS = 2
 _PROJECTIONS = ("gate_and_up_projs", "down_projs")

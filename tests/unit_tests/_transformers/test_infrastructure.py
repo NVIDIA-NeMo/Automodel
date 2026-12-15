@@ -1578,3 +1578,39 @@ def test_instantiate_pipeline_forwards_per_edge_p2p(config_kwargs, expected):
     pipeline = _instantiate_pipeline(PipelineConfig(**config_kwargs), mesh, device=torch.device("cpu"))
 
     assert pipeline.pp_p2p_per_edge is expected
+
+
+@pytest.mark.parametrize("source", ["local_dir", "hub_id"])
+def test_expert_checkpoint_tensors_are_checked_in_the_directory_the_load_reads(tmp_path: Path, source: str) -> None:
+    """A Hub repository id is checked in its cached snapshot, like a local checkpoint directory."""
+    from safetensors.torch import save_file
+
+    from nemo_automodel._transformers.infrastructure import _validate_expert_checkpoint_tensors
+    from nemo_automodel.components.moe.expert_checkpoint_layout import ExpertCheckpointLayout, ExpertTensorSpec
+
+    class Adapter(ExpertCheckpointLayout):
+        def expected_expert_tensors(self) -> dict[str, ExpertTensorSpec]:
+            return {"layers.0.experts.weight": ExpertTensorSpec(dtypes=("U8",), shape=(2, 4, 8))}
+
+    model = torch.nn.Linear(2, 2)
+    model.state_dict_adapter = Adapter()
+    cache_dir = tmp_path / "hub"
+    if source == "local_dir":
+        checkpoint_dir, name = tmp_path / "checkpoint", str(tmp_path / "checkpoint")
+    else:
+        checkpoint_dir, name = cache_dir / "models--org--tiny" / "snapshots" / "0123abcd", "org/tiny"
+    checkpoint_dir.mkdir(parents=True)
+
+    save_file(
+        {"layers.0.experts.weight": torch.zeros(2, 4, 8, dtype=torch.uint8)}, checkpoint_dir / "model.safetensors"
+    )
+    _validate_expert_checkpoint_tensors(model, name, str(cache_dir))
+    save_file(
+        {"layers.0.experts.weight": torch.zeros(2, 4, 16, dtype=torch.bfloat16)}, checkpoint_dir / "model.safetensors"
+    )
+    with pytest.raises(
+        ValueError, match=r"expects dtype U8 and shape \[2, 4, 8\], the checkpoint holds BF16 \[2, 4, 16\]"
+    ):
+        _validate_expert_checkpoint_tensors(model, name, str(cache_dir))
+    # A model whose adapter states no expert layout is not checked.
+    _validate_expert_checkpoint_tensors(torch.nn.Linear(2, 2), name, str(cache_dir))

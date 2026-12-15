@@ -11,9 +11,10 @@ import torch
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor, Partial, Replicate
 
-from nemo_automodel.components.models.muse_spark.nvfp4_checkpoint import validate_expert_tensors
+from nemo_automodel.components.models.muse_spark.nvfp4_checkpoint import expected_expert_tensors
 from nemo_automodel.components.models.muse_spark.state_dict_adapter import MuseSparkStateDictAdapter
 from nemo_automodel.components.moe import state_dict_utils
+from nemo_automodel.components.moe.expert_checkpoint_layout import ExpertCheckpointLayout, ExpertTensorSpec
 
 _TEXT_SUFFIXES = {
     "self_attn.pre_qkv_proj_norm.weight": "input_layernorm.weight",
@@ -190,7 +191,7 @@ def _permute_rope_rows(tensor: torch.Tensor, head_dim: int, *, to_hf: bool) -> t
     return converted
 
 
-class MuseSparkHFStateDictAdapter(MuseSparkStateDictAdapter):
+class MuseSparkHFStateDictAdapter(MuseSparkStateDictAdapter, ExpertCheckpointLayout):
     """Load the HF release through rank-local, predominantly direct DCP storage.
 
     Expert transposes are views into final native storage, including without EP.
@@ -200,14 +201,13 @@ class MuseSparkHFStateDictAdapter(MuseSparkStateDictAdapter):
     """
 
     def set_expert_storage_format(self, storage_format: str) -> None:
-        """Prepare for a checkpoint load into packed NVFP4 experts.
-
-        The layers that hold them are ``config.nvfp4_expert_layers``; their checkpoint tensors are checked here,
-        before the load copies them.
-        """
+        """Accept a checkpoint load into packed NVFP4 experts; ``config.nvfp4_expert_layers`` hold them."""
         if storage_format != "nvfp4":
             raise NotImplementedError(f"Muse Spark Open has no {storage_format} expert checkpoint")
-        validate_expert_tensors(self.config)
+
+    def expected_expert_tensors(self) -> dict[str, ExpertTensorSpec]:
+        """Return the routed-expert tensors the checkpoint's quantization config announces."""
+        return expected_expert_tensors(self.config)
 
     def _rows_per_scale(self, native_key: str) -> int:
         """Output rows sharing one NVFP4 projection scale: the gate or up half, or the whole down projection."""
@@ -254,14 +254,6 @@ class MuseSparkHFStateDictAdapter(MuseSparkStateDictAdapter):
             Q/K outputs own bounded temporary storage; load destinations are
             empty and must be filled before from_hf restores native row order.
         """
-        if fqn.endswith(("projs_nvfp4", "projs_scales", "projs_global")):
-            layer = int(fqn.split(".")[2])  # model.layers.{layer}.feed_forward.experts.{parameter}
-            if layer not in self.config.nvfp4_expert_layers:
-                raise ValueError(
-                    f"{fqn}: the model holds packed NVFP4 experts in decoder layer {layer}, but the checkpoint "
-                    "stores that layer's experts unquantized. Muse Spark Open takes the expert format from the "
-                    "checkpoint: remove peft.expert_weight_format from the recipe."
-                )
         key = _native_key_to_hf(fqn.removesuffix("_nvfp4"))
         exclude = kwargs.get("exclude_key_regex")
         if key is None or (exclude is not None and re.search(exclude, key)):

@@ -26,6 +26,8 @@ from nemo_automodel.components.moe.quantized_experts import PackedParameterProvi
 from nemo_automodel.components.quantization.nvfp4 import E4M3_MAX, NVFP4_BLOCK_SIZE, dequantize_nvfp4
 
 if TYPE_CHECKING:
+    from transformers import PretrainedConfig
+
     from nemo_automodel.components.models.nemotron_v3.model import NemotronHForCausalLM
 
 
@@ -171,7 +173,19 @@ class ModelOptLinear(nn.Linear, PackedParameterProvider):
         return self._w4a16(x)
 
 
-def configure_lightning_quantization(model: "NemotronHForCausalLM", config: LightningQuantizationConfig) -> set[str]:
+def lightning_quantization_config(config: "PretrainedConfig") -> LightningQuantizationConfig | None:
+    """Return the ModelOpt declaration of a quantized Lightning checkpoint, or ``None`` for any other checkpoint.
+
+    A checkpoint with this declaration stores every routed expert as NVFP4 (``configure_lightning_quantization``
+    refuses any other assignment), so the MoE blocks build their routed experts with packed storage.
+    """
+    quantization: LightningQuantizationConfig | None = config.to_dict().get("quantization_config")
+    if quantization and quantization.get("quant_method") == "modelopt":
+        return quantization
+    return None
+
+
+def configure_lightning_quantization(model: "NemotronHForCausalLM", config: LightningQuantizationConfig) -> list[int]:
     """Install checkpoint destinations and verify that every declared target has an implementation.
 
     Args:
@@ -179,7 +193,7 @@ def configure_lightning_quantization(model: "NemotronHForCausalLM", config: Ligh
         config: ModelOpt declaration from the quantized checkpoint.
 
     Returns:
-        Public checkpoint projection names for the packed routed-expert header check.
+        Indices of the MoE layers, whose routed experts the checkpoint stores as NVFP4.
     """
     if config["quant_method"] != "modelopt" or config["quant_algo"] != "MIXED_PRECISION":
         raise ValueError("Lightning QLoRA requires a ModelOpt MIXED_PRECISION checkpoint")
@@ -226,4 +240,4 @@ def configure_lightning_quantization(model: "NemotronHForCausalLM", config: Ligh
     for name, scheme in dense.items():
         native = name.replace("backbone.", "model.", 1)
         model.set_submodule(native, ModelOptLinear(model.get_submodule(native), scheme))
-    return routed
+    return [int(index) for index, block in model.model.layers.items() if block.block_type == "moe"]

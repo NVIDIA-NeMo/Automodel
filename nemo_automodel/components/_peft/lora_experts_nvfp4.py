@@ -29,8 +29,6 @@ from nemo_automodel.components._peft.lora_experts import (
     _to_local,
 )
 from nemo_automodel.components.moe.experts import (
-    GroupedExperts,
-    GroupedExpertsDeepEP,
     _apply_bias,
     _apply_router_weight_fp32,
     _permute_tokens_for_grouped_mm,
@@ -57,18 +55,17 @@ class GroupedExpertsLoRANVFP4(NVFP4ExpertStorageMixin, GroupedExpertsLoRA):
 
     def __init__(
         self,
-        orig_module: GroupedExperts | GroupedExpertsNVFP4,
+        orig_module: GroupedExpertsNVFP4,
         lora_dim: int = 8,
         alpha: int = 32,
         lora_A_init_method: str = "xavier",
         lora_dtype: torch.dtype | str | None = None,
     ) -> None:
-        """Initialize the parent's adapters, then replace the frozen base storage.
+        """Initialize the parent's adapters, then take over the packed base storage of ``orig_module``.
 
-        ``orig_module`` holds floating-point experts, or experts that are already packed: a model that reads a
-        quantized checkpoint installs those itself, and their packed parameters are taken over.
+        ``orig_module`` holds the packed experts that a model built for its NVFP4 checkpoint.
         """
-        with torch.device(self._nvfp4_source_device(orig_module)):
+        with torch.device(self._packed_device(orig_module)):
             super().__init__(
                 orig_module,
                 lora_dim=lora_dim,
@@ -76,7 +73,7 @@ class GroupedExpertsLoRANVFP4(NVFP4ExpertStorageMixin, GroupedExpertsLoRA):
                 lora_A_init_method=lora_A_init_method,
                 lora_dtype=lora_dtype,
             )
-        self._init_nvfp4_storage(orig_module)
+        self._adopt_nvfp4_storage(orig_module)
 
     def forward(
         self,
@@ -267,18 +264,17 @@ class GroupedExpertsDeepEPLoRANVFP4(NVFP4ExpertStorageMixin, GroupedExpertsDeepE
 
     def __init__(
         self,
-        orig_module: GroupedExpertsDeepEP | GroupedExpertsDeepEPNVFP4,
+        orig_module: GroupedExpertsDeepEPNVFP4,
         lora_dim: int = 8,
         alpha: int = 32,
         lora_A_init_method: str = "xavier",
         lora_dtype: torch.dtype | str | None = None,
     ) -> None:
-        """Initialize the parent's adapters, then replace the frozen base storage.
+        """Initialize the parent's adapters, then take over the packed base storage of ``orig_module``.
 
-        ``orig_module`` holds floating-point experts, or experts that are already packed: a model that reads a
-        quantized checkpoint installs those itself, and their packed parameters are taken over.
+        ``orig_module`` holds the packed experts that a model built for its NVFP4 checkpoint.
         """
-        with torch.device(self._nvfp4_source_device(orig_module)):
+        with torch.device(self._packed_device(orig_module)):
             super().__init__(
                 orig_module,
                 lora_dim=lora_dim,
@@ -286,7 +282,7 @@ class GroupedExpertsDeepEPLoRANVFP4(NVFP4ExpertStorageMixin, GroupedExpertsDeepE
                 lora_A_init_method=lora_A_init_method,
                 lora_dtype=lora_dtype,
             )
-        self._init_nvfp4_storage(orig_module)
+        self._adopt_nvfp4_storage(orig_module)
 
     def forward(
         self,

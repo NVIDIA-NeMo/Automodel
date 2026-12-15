@@ -14,25 +14,28 @@
 
 """NVFP4 passthrough load path for Beam: routed experts load packed through the state-dict adapter, never bf16."""
 
-import json
+import copy
 import re
 
 import pytest
 import torch
-from torch.distributed.checkpoint.api import CheckpointException
 
 from nemo_automodel.components._peft.lora import patch_moe_module
 from nemo_automodel.components._peft.lora_experts_nvfp4 import GroupedExpertsLoRANVFP4
 from nemo_automodel.components.checkpoint.checkpointing import Checkpointer, to_empty_parameters_only
 from nemo_automodel.components.checkpoint.config import CheckpointingConfig
+from nemo_automodel.components.models.beam.config import BeamConfig
 from nemo_automodel.components.models.beam.model import BeamForCausalLM, beam_moe_config
+from nemo_automodel.components.models.beam.quantization import nvfp4_expert_layers
 from nemo_automodel.components.models.beam.state_dict_adapter import BeamStateDictAdapter
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.common.utils import prepare_frozen_parameters_for_sharding
+from nemo_automodel.components.moe.expert_checkpoint_layout import validate_expert_checkpoint_tensors
+from nemo_automodel.components.moe.experts import GroupedExperts
 from nemo_automodel.components.moe.quantized_experts import (
     GroupedExpertsNVFP4,
-    apply_nvfp4_to_moe_experts,
     packed_expert_parameters,
+    select_nvfp4_expert_storage_format,
 )
 from nemo_automodel.components.quantization.nvfp4 import NVFP4_BLOCK_SIZE, dequantize_nvfp4, quantize_nvfp4_modelopt
 
@@ -260,17 +263,35 @@ def test_from_hf_reports_missing_and_malformed_expert_tensors(adapter, nvfp4_che
         adapter.from_hf(bad_scale)
 
 
+def _nvfp4_config(beam_config, ignore: tuple[str, ...] = ()) -> BeamConfig:
+    """The tiny config with the quantization block of the released NVFP4 export (plus extra ``ignore`` patterns)."""
+    config = copy.deepcopy(beam_config)
+    scheme = {"dynamic": False, "num_bits": 4, "type": "float", "group_size": NVFP4_BLOCK_SIZE}
+    config.quantization_config = {
+        "quant_method": "modelopt",
+        "quant_algo": "NVFP4",
+        "config_groups": {"group_0": {"input_activations": scheme, "weights": scheme, "targets": ["Linear"]}},
+        "ignore": [
+            "lm_head",
+            "model.embed_tokens",
+            "model.layers.0*",
+            *(f"model.layers.{layer}.{module}" for layer in MOE_LAYERS for module in ("mlp.gate", "self_attn*")),
+            *ignore,
+        ],
+        "producer": {"name": "modelopt", "version": "0.47.0"},
+    }
+    return config
+
+
 def _nvfp4_model(beam_config, lora: bool) -> BeamForCausalLM:
-    """Native Beam on meta with NVFP4-resident routed experts, as ``apply_model_infrastructure`` builds it."""
+    """Native Beam on meta for an NVFP4 checkpoint, as ``apply_model_infrastructure`` prepares it for the load."""
     with torch.device("meta"):
-        model = BeamForCausalLM(beam_config, backend=_nvfp4_backend())
+        model = BeamForCausalLM(_nvfp4_config(beam_config), backend=_nvfp4_backend())
         if lora:
             for layer in model.model.layers.values():
                 if hasattr(layer.mlp, "experts"):
-                    layer.mlp.experts = patch_moe_module(
-                        layer.mlp.experts, dim=8, alpha=16, expert_weight_format="nvfp4"
-                    )
-        apply_nvfp4_to_moe_experts(model)
+                    layer.mlp.experts = patch_moe_module(layer.mlp.experts, dim=8, alpha=16)
+        select_nvfp4_expert_storage_format(model)
     assert model.state_dict_adapter.expert_storage_format == "nvfp4"
     for layer in MOE_LAYERS:
         experts = model.model.layers[str(layer)].mlp.experts
@@ -395,15 +416,15 @@ def test_from_hf_skips_rebuild_of_destinations_loaded_in_place(beam_config, nvfp
             _assert_same_bytes(model.state_dict()[key], value, key)  # written through the views
 
 
-@pytest.mark.parametrize("route", ["dcp", "dcp_quantized_config", "full_cpu"])
+@pytest.mark.parametrize("route", ["dcp", "full_cpu"])
 @pytest.mark.parametrize("lora", [False, True])
 def test_checkpointer_loads_nvfp4_experts_through_the_base_load(
     beam_config, nvfp4_checkpoint, tmp_path, monkeypatch, route, lora
 ):
     """The standard base load fills the packed experts (and everything else) from a ModelOpt NVFP4 checkpoint.
 
-    ``dcp``: the low-memory DCP path. ``dcp_quantized_config``: the same path when the checkpoint's config
-    declares a quantization method (several ranks). ``full_cpu``: the one-rank full-state conversion.
+    The model's config declares the checkpoint's quantization. ``dcp``: the low-memory DCP path (several
+    ranks). ``full_cpu``: the one-rank full-state conversion.
     """
     from safetensors.torch import save_file
 
@@ -411,13 +432,10 @@ def test_checkpointer_loads_nvfp4_experts_through_the_base_load(
     checkpoint_dir = tmp_path / "nvfp4"
     checkpoint_dir.mkdir()
     save_file(checkpoint, str(checkpoint_dir / "model.safetensors"))
-    (checkpoint_dir / "hf_quant_config.json").write_text(
-        json.dumps({"quantization": {"quant_algo": "NVFP4", "group_size": NVFP4_BLOCK_SIZE}})
-    )
     model = _nvfp4_model(beam_config, lora=lora)
-    if route != "dcp":
-        model.config.quantization_config = {"quant_method": "modelopt", "quant_algo": "NVFP4"}
-    if route == "dcp_quantized_config":
+    # The loader compares the checkpoint's expert tensors with what the model built for them.
+    validate_expert_checkpoint_tensors(str(checkpoint_dir), model.state_dict_adapter.expected_expert_tensors())
+    if route == "dcp":
         monkeypatch.setenv("WORLD_SIZE", "8")
     _materialize(model)
     checkpointer = Checkpointer(
@@ -480,6 +498,75 @@ def test_base_load_refuses_a_floating_point_checkpoint(beam_config, tmp_path):
         pp_rank=0,
         moe_mesh=None,
     )
-    # DCP wraps the planner's shape check in a BaseException subclass.
-    with pytest.raises(CheckpointException, match=r"Size mismatch.*\.experts\.\d+\.(gate|up|down)_proj\.weight"):
+    # The check that runs before the load reports the block scales the config promises.
+    with pytest.raises(
+        ValueError, match="144 of 216 routed-expert tensors the model expects are not in the checkpoint"
+    ):
+        validate_expert_checkpoint_tensors(str(checkpoint_dir), model.state_dict_adapter.expected_expert_tensors())
+    # The load itself refuses as well: the block scales of the packed weights are not in the checkpoint.
+    with pytest.raises(RuntimeError, match="NVFP4 expert tensors missing from checkpoint"):
         checkpointer.load_model(model, model_path=str(checkpoint_dir), is_init_step=True)
+
+
+def test_quantization_config_decides_which_layers_hold_packed_experts(beam_config):
+    """The checkpoint's quantization block, not a recipe key, selects packed expert storage per layer."""
+    assert nvfp4_expert_layers(beam_config) == []
+    assert nvfp4_expert_layers(_nvfp4_config(beam_config)) == list(MOE_LAYERS)
+    # A layer whose experts the export leaves unquantized keeps floating-point experts.
+    mixed = _nvfp4_config(beam_config, ignore=("model.layers.2.*",))
+    assert nvfp4_expert_layers(mixed) == [1, 3]
+    with torch.device("meta"):
+        model = BeamForCausalLM(mixed, backend=_nvfp4_backend())
+        unquantized = BeamForCausalLM(beam_config, backend=_nvfp4_backend())
+    assert [type(model.model.layers[str(layer)].mlp.experts) for layer in MOE_LAYERS] == [
+        GroupedExpertsNVFP4,
+        GroupedExperts,
+        GroupedExpertsNVFP4,
+    ]
+    assert all(type(unquantized.model.layers[str(layer)].mlp.experts) is GroupedExperts for layer in MOE_LAYERS)
+    # No floating-point base projection exists in a packed layer, and the adapter expects its packed tensors.
+    assert not hasattr(model.model.layers["1"].mlp.experts, "gate_and_up_projs")
+    expected = model.state_dict_adapter.expected_expert_tensors()
+    assert "model.layers.1.mlp.experts.0.gate_proj.weight_scale" in expected
+    assert not any(name.startswith("model.layers.2.") for name in expected)
+
+
+def test_unsupported_quantization_configs_are_refused(beam_config):
+    wrong_algo = _nvfp4_config(beam_config)
+    wrong_algo.quantization_config["quant_algo"] = "FP8"
+    with pytest.raises(ValueError, match="quant_algo='FP8'"):
+        nvfp4_expert_layers(wrong_algo)
+    wrong_block = _nvfp4_config(beam_config)
+    wrong_block.quantization_config["config_groups"]["group_0"]["weights"]["group_size"] = 32
+    with pytest.raises(ValueError, match="blocks of 16"):
+        nvfp4_expert_layers(wrong_block)
+    with pytest.raises(ValueError, match="only some expert projections of layer 2"):
+        nvfp4_expert_layers(_nvfp4_config(beam_config, ignore=("model.layers.2.mlp.experts.0.*",)))
+
+
+@pytest.mark.parametrize(
+    "key,replacement,match",
+    [
+        # The load copies with dtype conversion: these would otherwise load without an error.
+        ("model.layers.1.mlp.experts.0.gate_proj.weight", torch.zeros(32, 64, dtype=torch.bfloat16), "U8 or I8"),
+        ("model.layers.2.mlp.experts.3.down_proj.weight_scale", torch.zeros(64, 2), "expects dtype F8_E4M3"),
+        ("model.layers.3.mlp.experts.7.up_proj.weight_scale_2", torch.ones(2), "1 value"),
+        ("model.layers.3.mlp.experts.7.up_proj.weight_scale", None, "are not in the checkpoint"),
+    ],
+)
+def test_checkpoint_tensors_that_contradict_the_config_are_refused(
+    beam_config, nvfp4_checkpoint, tmp_path, key, replacement, match
+):
+    from safetensors.torch import save_file
+
+    checkpoint = dict(nvfp4_checkpoint[1])
+    if replacement is None:
+        del checkpoint[key]
+    else:
+        checkpoint[key] = replacement
+    save_file(checkpoint, str(tmp_path / "model.safetensors"))
+    adapter = BeamStateDictAdapter(
+        _nvfp4_config(beam_config), beam_moe_config(beam_config, torch.float32), _nvfp4_backend()
+    )
+    with pytest.raises(ValueError, match=match):
+        validate_expert_checkpoint_tensors(str(tmp_path), adapter.expected_expert_tensors())

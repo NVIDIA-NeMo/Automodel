@@ -34,7 +34,7 @@ To train the same adapters against the frozen experts of an NVFP4 checkpoint ins
 uv run automodel --nproc-per-node=8 examples/llm_finetune/beam/beam_1_0_501b_a23b_tulu3_lora_nvfp4_ep8.yaml
 ```
 
-With `peft.expert_weight_format: nvfp4`, the packed FP4 expert weights, their E4M3 block scales, and per-tensor scales load as stored. The packed format uses 0.56 bytes per expert parameter instead of 2 bytes. The grouped expert GEMMs dequantize the weights, so no FP4 tensor cores are needed, and the adapters train against the same expert weights that an NVFP4 inference engine serves. The rest of the checkpoint (dense projections, attention, router, norms, and embeddings) stays in floating point and loads as usual.
+The model reads the checkpoint's `quantization_config` and builds packed storage for the routed experts it lists as quantized, so the packed FP4 expert weights, their E4M3 block scales, and per-tensor scales load as stored. No recipe key selects the format. The packed format uses 0.56 bytes per expert parameter instead of 2 bytes. The grouped expert GEMMs dequantize the weights, so no FP4 tensor cores are needed, and the adapters train against the same expert weights that an NVFP4 inference engine serves. The rest of the checkpoint (dense projections, attention, router, norms, and embeddings) stays in floating point and loads as usual.
 
 This format has the following requirements:
 
@@ -72,7 +72,7 @@ It trains all weights with EP64 on the same Tulu-3 data, using 4,096-token packi
 | Features | Checkpointing (enabled=true), Activation checkpointing (activation_checkpointing=true), LoRA, Packed sequences (packed_sequence_size=2048), Transformer Engine, HybridEP (dispatcher=hybridep) |
 | Advanced | bfloat16, attention=te, linear=torch, experts=torch_mm, dispatcher=hybridep |
 
-The NVFP4 LoRA recipe keeps this configuration and changes only the checkpoint (an experts-only NVFP4 export) and `peft.expert_weight_format: nvfp4`.
+The NVFP4 LoRA recipe keeps this configuration and changes only the checkpoint (an experts-only NVFP4 export).
 
 ## Model Reference
 
@@ -95,7 +95,7 @@ The NVFP4 LoRA recipe keeps this configuration and changes only the checkpoint (
 - `BeamStateDictAdapter` converts the per-expert `gate_proj`, `up_proj`, and `down_proj` weights of the Hugging Face checkpoint to the grouped expert layout and back, so exports keep the Hugging Face layout.
 - The router weight and `e_score_correction_bias` stay FP32 through the model cast, checkpoint load, FSDP2 sharding (their own FP32 unit), and export.
 - Parallelism: EP, FSDP2, PP, and CP are supported; TP is not. Context parallelism requires the TE attention backend. Full-attention layers use TE's `p2p` exchange; sliding-window layers use `all_gather`, or `a2a` for packed (THD) input, which needs the CP size to divide the 48 query and 8 KV heads (CP 2, 4, or 8).
-- NVFP4-resident experts (`peft.expert_weight_format: nvfp4`): the routed experts are kept in the ModelOpt NVFP4 checkpoint format (packed FP4 E2M1 codes, one `float8_e4m3fn` scale per 16 columns, one FP32 scale per tensor) as frozen packed parameters; the Beam state-dict adapter maps the per-expert ModelOpt tensors onto them, so the standard base-checkpoint load fills them in place, also on the expert-parallel sharded path, and the grouped GEMMs dequantize them on the fly in the forward and backward passes. The format needs `torch_mm` experts, expert parallelism over the whole non-pipeline mesh on several ranks, and adapter-only saves; merged PEFT export and consolidated saves refuse packed experts.
+- NVFP4-resident experts (selected by the checkpoint's `quantization_config`): the routed experts are kept in the ModelOpt NVFP4 checkpoint format (packed FP4 E2M1 codes, one `float8_e4m3fn` scale per 16 columns, one FP32 scale per tensor) as frozen packed parameters; the Beam state-dict adapter maps the per-expert ModelOpt tensors onto them, so the standard base-checkpoint load fills them in place, also on the expert-parallel sharded path, and the grouped GEMMs dequantize them on the fly in the forward and backward passes. The format needs `torch_mm` experts, expert parallelism over the whole non-pipeline mesh on several ranks, and adapter-only saves; merged PEFT export and consolidated saves refuse packed experts.
 - Backends: attention `te`, `sdpa`, or `flex`, linear `torch` or `te`, experts `torch` or `torch_mm`. `flex` handles only unpadded, unpacked batches: it rejects a padding `attention_mask` and packed (THD) input, so use `te` or `sdpa` for padded or packed data. FP8 uses the existing torchao and TE paths; the grouped experts stay BF16.
 
 ## Validated Configuration

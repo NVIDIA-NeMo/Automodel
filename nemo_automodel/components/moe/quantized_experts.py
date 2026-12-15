@@ -24,12 +24,7 @@ models, where the routed experts dominate parameter memory.
 frozen and LoRA experts, with Torch or DeepEP token dispatch.
 """
 
-import glob
-import json
 import logging
-import math
-import os
-import re
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Callable
 
@@ -79,12 +74,6 @@ class PackedParameterProvider(ABC):
     @abstractmethod
     def packed_parameter_names(self) -> tuple[str, ...]:
         """Return the names of the packed weights and their scales."""
-
-
-class MixedNVFP4Checkpoint:
-    """Declare routed projections after validating a mixed-precision checkpoint."""
-
-    mixed_nvfp4_experts: set[str] | None = None
 
 
 def _pin_storage_dtype(param: nn.Parameter) -> nn.Parameter:
@@ -650,11 +639,12 @@ class NVFP4ExpertStorageMixin(PackedParameterProvider):
     so the blocks run along the contraction dim: 0.5625 bytes per parameter plus 4 bytes per row.
     Floating-point base parameters are dropped once packed.
 
-    The packed parameters are created empty, in the shapes and dtypes of a ModelOpt NVFP4 checkpoint, on the
-    device of the module they replace; the standard base-checkpoint load fills them through the model's
-    state-dict adapter (``set_expert_storage_format("nvfp4")`` maps the checkpoint's packed expert tensors onto
-    them). Floating-point weights are never quantized here. A module built from experts that are already
-    packed takes over their packed parameters.
+    A model whose checkpoint stores routed experts as NVFP4 builds the frozen classes
+    (``GroupedExpertsNVFP4`` / ``GroupedExpertsDeepEPNVFP4``) for them. Their packed parameters are created
+    empty, in the shapes and dtypes of a ModelOpt NVFP4 checkpoint; the standard base-checkpoint load fills them
+    through the model's state-dict adapter (``set_expert_storage_format("nvfp4")`` maps the checkpoint's packed
+    expert tensors onto them). Floating-point weights are never quantized here. A LoRA module built from
+    packed experts takes over their packed parameters.
     """
 
     _NVFP4_BASE_NAMES: tuple[str, ...] = ("gate_and_up_projs", "down_projs")
@@ -675,81 +665,68 @@ class NVFP4ExpertStorageMixin(PackedParameterProvider):
             )
 
     @classmethod
-    def _nvfp4_source_device(cls, orig_module: nn.Module) -> torch.device:
-        """Device of ``orig_module``'s base projections, floating point or already packed."""
-        name = cls._NVFP4_BASE_NAMES[0]
-        # Experts arrive here either in floating point or already packed (a model that reads a quantized
-        # checkpoint installs packed experts itself); the two hold their base under different parameter names.
-        if isinstance(orig_module, NVFP4ExpertStorageMixin):
-            name = cls.nvfp4_parameter_names(name)[0]
-        return orig_module.get_parameter(name).device
+    def _packed_device(cls, experts: "NVFP4ExpertStorageMixin") -> torch.device:
+        """Device of the packed codes of ``experts``."""
+        return experts.get_parameter(cls.nvfp4_parameter_names(cls._NVFP4_BASE_NAMES[0])[0]).device
 
-    def _share_base_projections(self, orig_module: nn.Module) -> None:
-        """Share floating-point bases as the LoRA parent does; stand in empty ones for packed experts.
+    def _share_base_projections(self, orig_module: "NVFP4ExpertStorageMixin") -> None:
+        """Stand in empty floating-point bases for the LoRA parent's constructor.
 
         The parent constructor reads the dtype and device of the base projections for its adapters. Packed
         experts have no floating-point base, so zero-size parameters on their device stand in until
-        ``_init_nvfp4_storage`` takes over the packed parameters.
+        ``_adopt_nvfp4_storage`` takes over the packed parameters.
         """
-        # Same two kinds of ``orig_module`` as in ``_nvfp4_source_device``.
-        if not isinstance(orig_module, NVFP4ExpertStorageMixin):
-            super()._share_base_projections(orig_module)
-            return
-        device = self._nvfp4_source_device(orig_module)
+        device = self._packed_device(orig_module)
         for name in self._NVFP4_BASE_NAMES:
             dtype = self.get_parameter(name).dtype
             setattr(self, name, nn.Parameter(torch.empty(0, dtype=dtype, device=device), requires_grad=False))
 
-    def _init_nvfp4_storage(self, orig_module: nn.Module) -> None:
-        """Replace the floating-point bases with packed storage.
-
-        Args:
-            orig_module: The experts this module replaces. Already packed experts hand over their packed
-                parameters; floating-point experts give the device, local expert count and DTensor placement of
-                new, empty packed parameters that the base-checkpoint load fills.
-        """
+    def _adopt_nvfp4_storage(self, orig_module: "NVFP4ExpertStorageMixin") -> None:
+        """Replace the floating-point bases with the packed parameters of ``orig_module``."""
         self._validate_nvfp4_config()
-        # Same two kinds of ``orig_module`` as in ``_nvfp4_source_device``.
-        if isinstance(orig_module, NVFP4ExpertStorageMixin):
-            for name in self._NVFP4_BASE_NAMES:
-                packed, scales, global_scale = (
-                    orig_module.get_parameter(param) for param in self.nvfp4_parameter_names(name)
-                )
-                self._register_nvfp4_base_weight(name, packed, scales, global_scale)
-        else:
-            self._init_nvfp4_placeholders(orig_module)
+        for name in self._NVFP4_BASE_NAMES:
+            packed, scales, global_scale = (
+                orig_module.get_parameter(param) for param in self.nvfp4_parameter_names(name)
+            )
+            self._register_nvfp4_base_weight(name, packed, scales, global_scale)
         # The shared expert initializer must skip the removed floating-point bases.
         self._nvfp4_resident = True
 
     @torch.no_grad()
-    def _init_nvfp4_placeholders(self, orig_module: nn.Module) -> None:
-        """Register empty packed parameters in checkpoint orientation [experts, out, in].
+    def _create_nvfp4_storage(self) -> None:
+        """Replace the floating-point bases with empty packed parameters for the checkpoint load to fill.
 
-        They take the device, the local expert count and the DTensor placement of ``orig_module``'s
-        floating-point base projections.
+        The parameters hold every routed expert in checkpoint orientation [experts, out, in] and are created on
+        the default device of the calling context.
         """
+        self._validate_nvfp4_config()
         cfg = self.config
         block = NVFP4_BLOCK_SIZE
         up_proj_dim = cfg.moe_inter_dim * 2 if self.is_gated else cfg.moe_inter_dim
         expert_dim = cfg.expert_dim
         moe_inter = cfg.moe_inter_dim
-        assert expert_dim % block == 0 and moe_inter % block == 0, (
-            f"expert dims must be divisible by {block} for nvfp4 (expert_dim={expert_dim}, moe_inter={moe_inter})"
-        )
-        # Checkpoint orientation [E, out, in], packed along the contraction (in) dim; one row scale per output row.
+        if expert_dim % block or moe_inter % block:
+            raise ValueError(
+                f"expert dims must be divisible by {block} for nvfp4 (expert_dim={expert_dim}, moe_inter={moe_inter})"
+            )
+        experts = cfg.n_routed_experts
+        # Packed along the contraction (in) dim; one row scale per output row.
         dims = {"gate_and_up_projs": (up_proj_dim, expert_dim), "down_projs": (expert_dim, moe_inter)}
         for name, (out_dim, in_dim) in dims.items():
-            base = orig_module.get_parameter(name)
-            local = _to_local(base)
-            e = local.shape[0]
-            tensors = [
-                torch.zeros((e, out_dim, in_dim // 2), dtype=torch.uint8, device=local.device),
-                torch.zeros((e, out_dim, in_dim // block), dtype=torch.float8_e4m3fn, device=local.device),
-                torch.zeros((e, out_dim), dtype=torch.float32, device=local.device),
-            ]
-            if isinstance(base, DTensor):
-                tensors = [DTensor.from_local(tensor, base.device_mesh, base.placements) for tensor in tensors]
-            self._register_nvfp4_base_weight(name, *tensors)
+            self._register_nvfp4_base_weight(
+                name,
+                torch.zeros((experts, out_dim, in_dim // 2), dtype=torch.uint8),
+                torch.zeros((experts, out_dim, in_dim // block), dtype=torch.float8_e4m3fn),
+                torch.zeros((experts, out_dim), dtype=torch.float32),
+            )
+        # The shared expert initializer must skip the removed floating-point bases.
+        self._nvfp4_resident = True
+
+    def _create_expert_biases(self) -> None:
+        """Re-create the expert biases on the default device (the parent constructor ran on ``meta``)."""
+        if self.expert_bias:
+            self.gate_up_proj_bias = nn.Parameter(torch.empty(self.gate_up_proj_bias.shape, dtype=self.config.dtype))
+            self.down_proj_bias = nn.Parameter(torch.empty(self.down_proj_bias.shape, dtype=self.config.dtype))
 
     def _register_nvfp4_base_weight(
         self, name: str, packed: torch.Tensor, scales: torch.Tensor, global_scale: torch.Tensor
@@ -806,22 +783,24 @@ class NVFP4ExpertStorageMixin(PackedParameterProvider):
 class GroupedExpertsNVFP4(NVFP4ExpertStorageMixin, GroupedExperts):
     """Frozen routed experts with NVFP4-resident base weights and no adapter.
 
-    Drop-in replacement for ``GroupedExperts`` when the experts are frozen (e.g.
-    LoRA training that targets only attention). Forward mirrors
+    Built in place of ``GroupedExperts`` by a model whose checkpoint stores these experts as NVFP4. The
+    experts are frozen; LoRA wraps them with ``GroupedExpertsLoRANVFP4``. Forward mirrors
     ``GroupedExperts._forward_grouped_mm`` but reads the packed base weights.
     """
 
-    def __init__(self, orig_module: GroupedExperts) -> None:
-        """Take the settings and biases of floating-point experts and create empty packed storage for the bases."""
+    def __init__(self, config: MoEConfig, backend: "BackendConfig | None" = None) -> None:
+        """Build the experts with empty packed storage in place of the floating-point base projections.
+
+        Args:
+            config: MoE configuration.
+            backend: Backend configuration; ``backend.experts`` must be ``"torch_mm"``.
+        """
+        # The parent allocates floating-point bases; on ``meta`` they cost nothing and are replaced below.
         with torch.device("meta"):
-            super().__init__(orig_module.config, backend=None)
-        self.use_torch_mm = orig_module.use_torch_mm
-        if self.expert_bias:
-            # These fresh parameters have no autograd history or optimizer references.
-            self.gate_up_proj_bias = nn.Parameter(_to_local(orig_module.gate_up_proj_bias).clone())
-            self.down_proj_bias = nn.Parameter(_to_local(orig_module.down_proj_bias).clone())
+            super().__init__(config, backend=backend)
+        self._create_expert_biases()
+        self._create_nvfp4_storage()
         self.requires_grad_(False)
-        self._init_nvfp4_storage(orig_module)
 
     def forward(
         self,
@@ -981,47 +960,40 @@ class GroupedExpertsNVFP4(NVFP4ExpertStorageMixin, GroupedExperts):
 class GroupedExpertsDeepEPNVFP4(NVFP4ExpertStorageMixin, GroupedExpertsDeepEP):
     """Frozen routed experts with NVFP4-resident base weights under DeepEP dispatch.
 
-    Drop-in replacement for ``GroupedExpertsDeepEP`` when the experts are frozen
-    (e.g. LoRA on attention only). The DeepEP fused all-to-all token dispatch is reused
-    unchanged — NVFP4 only changes the two post-dispatch grouped GEMMs, which read the
+    Built in place of ``GroupedExpertsDeepEP`` by a model whose checkpoint stores these experts as NVFP4.
+    The experts are frozen; LoRA wraps them with ``GroupedExpertsDeepEPLoRANVFP4``. The DeepEP fused
+    all-to-all token dispatch is reused unchanged: NVFP4 only changes the two post-dispatch grouped GEMMs, which read the
     packed base weights via ``NVFP4GroupedMM`` instead of bf16 ``torch._grouped_mm``.
 
     The DeepEP parent always uses native grouped MM.
     """
 
-    def __init__(self, orig_module: GroupedExpertsDeepEP) -> None:
-        """Take the settings and biases of floating-point experts and create empty packed storage for the bases."""
+    def __init__(
+        self,
+        config: MoEConfig,
+        backend: "BackendConfig | None" = None,
+        dispatcher_backend: str = "deepep",
+        dispatcher_num_sms: int = 20,
+        dispatcher_share_token_dispatcher: bool = True,
+        dispatcher_async_dispatch: bool = False,
+    ) -> None:
+        """Build the experts with empty packed storage in place of the floating-point base projections.
+
+        The arguments are those of ``GroupedExpertsDeepEP``.
+        """
+        # The parent allocates floating-point bases; on ``meta`` they cost nothing and are replaced below.
         with torch.device("meta"):
             super().__init__(
-                orig_module.config,
-                backend=None,
-                dispatcher_backend=orig_module.dispatcher_backend,
-                dispatcher_num_sms=orig_module.dispatcher_num_sms,
-                dispatcher_share_token_dispatcher=orig_module.dispatcher_share_token_dispatcher,
-                dispatcher_async_dispatch=orig_module.dispatcher_async_dispatch,
+                config,
+                backend=backend,
+                dispatcher_backend=dispatcher_backend,
+                dispatcher_num_sms=dispatcher_num_sms,
+                dispatcher_share_token_dispatcher=dispatcher_share_token_dispatcher,
+                dispatcher_async_dispatch=dispatcher_async_dispatch,
             )
-        self.nccl_ep = orig_module.nccl_ep
-        self.dispatcher_hybridep_permute_fusion = orig_module.dispatcher_hybridep_permute_fusion
-        self.dispatcher_hybridep_compact_routing = orig_module.dispatcher_hybridep_compact_routing
-        self.dispatcher_hybridep_num_sms_preprocessing = orig_module.dispatcher_hybridep_num_sms_preprocessing
-        self.dispatcher_hybridep_num_blocks_permute = orig_module.dispatcher_hybridep_num_blocks_permute
-        self.dispatcher_hybridep_num_blocks_unpermute = orig_module.dispatcher_hybridep_num_blocks_unpermute
-        self.dispatcher_hybridep_max_tokens_per_rank = orig_module.dispatcher_hybridep_max_tokens_per_rank
-        # Sync-free dispatch knobs (BackendConfig.dispatcher_capacity_factor / dispatcher_equal_token_counts) travel
-        # with the other HybridEP settings: the shared dispatcher is built from the first (wrapped) layer.
-        self.dispatcher_capacity_factor = orig_module.dispatcher_capacity_factor
-        self.dispatcher_equal_token_counts = orig_module.dispatcher_equal_token_counts
-        self.dispatch_rows_never_empty = orig_module.dispatch_rows_never_empty
-        # The combine cache (BackendConfig.dispatcher_recompute_cache) is read by the shared dispatcher's config as
-        # well: a frozen layer next to a LoRA one must carry the same mode, or the shared-manager check rejects the
-        # pair and an all-frozen conversion silently loses the request (review of #4395).
-        self.dispatcher_recompute_cache = orig_module.dispatcher_recompute_cache
-        if self.expert_bias:
-            # These fresh parameters have no autograd history or optimizer references.
-            self.gate_up_proj_bias = nn.Parameter(_to_local(orig_module.gate_up_proj_bias).clone())
-            self.down_proj_bias = nn.Parameter(_to_local(orig_module.down_proj_bias).clone())
+        self._create_expert_biases()
+        self._create_nvfp4_storage()
         self.requires_grad_(False)
-        self._init_nvfp4_storage(orig_module)
 
     def forward(
         self,
@@ -1456,6 +1428,7 @@ def validate_model_built_nvfp4_experts(
     model: nn.Module,
     *,
     has_peft: bool,
+    nvfp4_requested: bool,
     device_mesh: DeviceMesh | None,
     ep_size: int,
     pp_size: int,
@@ -1463,13 +1436,14 @@ def validate_model_built_nvfp4_experts(
 ) -> None:
     """Reject setups that cannot train a model which built packed NVFP4 experts for its checkpoint.
 
-    A model whose checkpoint stores routed experts as NVFP4 can build ``GroupedExpertsNVFP4`` /
-    ``GroupedExpertsDeepEPNVFP4`` for them itself. Call this before PEFT is applied, when any such module in the
-    model was built by the model.
+    A model whose checkpoint stores routed experts as NVFP4 builds ``GroupedExpertsNVFP4`` /
+    ``GroupedExpertsDeepEPNVFP4`` for them. Call this before PEFT is applied.
 
     Args:
         model: Model before PEFT and distributed sharding.
         has_peft: Whether a PEFT config is applied to the model.
+        nvfp4_requested: Whether the recipe sets the deprecated ``peft.expert_weight_format: nvfp4``. It
+            converts nothing and is accepted only for a model that built packed experts.
         device_mesh: Mesh of the ranks that run this model; ``None`` when it runs on every rank.
         ep_size: Expert-parallel size.
         pp_size: Pipeline-parallel size.
@@ -1477,10 +1451,22 @@ def validate_model_built_nvfp4_experts(
 
     Raises:
         ValueError: If no base checkpoint fills the packed experts, no PEFT config is given (the packed
-            weights are frozen), or the layout would shard them (see ``validate_packed_expert_topology``).
+            weights are frozen), the layout would shard them (see ``validate_packed_expert_topology``), or
+            ``nvfp4_requested`` is set for a model without packed experts.
     """
     if not any(isinstance(module, (GroupedExpertsNVFP4, GroupedExpertsDeepEPNVFP4)) for module in model.modules()):
+        if nvfp4_requested:
+            raise ValueError(
+                "peft.expert_weight_format='nvfp4' is set, but the model built no packed NVFP4 experts: the "
+                "checkpoint's quantization config does not declare NVFP4 routed experts, or this model does not "
+                "read one. The expert format comes from the checkpoint; remove the key."
+            )
         return
+    if nvfp4_requested:
+        logger.warning(
+            "peft.expert_weight_format='nvfp4' is deprecated and has no effect: the model builds packed experts "
+            "from the checkpoint's quantization config. Remove the key from the recipe."
+        )
     if not loads_base_checkpoint:
         raise ValueError(
             "This model holds the routed experts of an NVFP4 checkpoint packed: it needs a pretrained checkpoint "
@@ -1493,78 +1479,6 @@ def validate_model_built_nvfp4_experts(
         )
     world_size = device_mesh.size() if device_mesh is not None else get_world_size_safe()
     validate_packed_expert_topology("nvfp4", world_size=world_size, ep_size=ep_size, pp_size=pp_size)
-
-
-def apply_nvfp4_to_moe_experts(model: nn.Module) -> nn.Module:
-    """Apply NVFP4-resident storage to the model's common routed-expert modules.
-
-    Call this after LoRA injection and before distributed sharding. LoRA-targeted
-    experts that are already NVFP4-resident are preserved; remaining plain
-    ``GroupedExperts`` and ``GroupedExpertsDeepEP`` modules are replaced in place.
-    Transformer Engine experts are rejected: this conversion implements the ``torch_mm`` experts
-    backend (torch, DeepEP or HybridEP dispatch) only. Transformer Engine experts hold NVFP4 weights
-    when the model is built with ``te_nvfp4.resident_weights``; those are left as they are.
-
-    The replaced experts receive empty packed storage that the base-checkpoint load fills, and
-    their model state-dict adapter must opt into the NVFP4 expert storage format.
-    Floating-point weights are not quantized. Model-specific adapters own checkpoint layouts.
-
-    Raises:
-        NotImplementedError: If a Transformer Engine expert module is present, or the
-            model state-dict adapter cannot select the NVFP4 expert storage format.
-    """
-    model_parts = list(model.parts) if hasattr(model, "parts") else [model]
-
-    unsupported = [
-        name
-        for model_part in model_parts
-        for name, module in model_part.named_modules()
-        if isinstance(module, GroupedExpertsTE) and not isinstance(module, GroupedExpertsTENVFP4)
-    ]
-    if unsupported:
-        raise NotImplementedError(
-            "expert_weight_format='nvfp4' does not convert Transformer Engine expert modules; use "
-            "backend.experts='torch_mm', or build the model with te_nvfp4.resident_weights=True "
-            f"(modules: {unsupported[:3]})."
-        )
-
-    for model_part in model_parts:
-        needs_checkpoint = any(
-            param.is_meta
-            for module in model_part.modules()
-            if isinstance(module, (GroupedExperts, GroupedExpertsDeepEP))
-            for param in module.parameters(recurse=False)
-        )
-        if needs_checkpoint:
-            adapter = getattr(model_part, "state_dict_adapter", None)
-            set_storage_format = getattr(adapter, "set_expert_storage_format", None)
-            if not callable(set_storage_format):
-                raise NotImplementedError(
-                    "Loading an NVFP4 expert checkpoint requires the model state-dict adapter to implement "
-                    "set_expert_storage_format()."
-                )
-            set_storage_format("nvfp4")
-
-    frozen_conversions = {
-        GroupedExperts: GroupedExpertsNVFP4,
-        GroupedExpertsDeepEP: GroupedExpertsDeepEPNVFP4,
-    }
-    num_converted = 0
-    for model_part in model_parts:
-        for name, module in list(model_part.named_modules()):
-            if isinstance(module, NVFP4ExpertStorageMixin):
-                continue
-            new_cls = frozen_conversions.get(type(module))
-            if new_cls is None:
-                continue
-            new_module = new_cls(module)
-            parent_name, _, child_name = name.rpartition(".")
-            parent = model_part.get_submodule(parent_name) if parent_name else model_part
-            setattr(parent, child_name, new_module)
-            num_converted += 1
-
-    logger.info("Applied NVFP4-resident storage to %d frozen expert module(s)", num_converted)
-    return model
 
 
 def packed_expert_parameters(model: nn.Module) -> set[nn.Parameter]:
@@ -1585,124 +1499,3 @@ def packed_expert_parameters(model: nn.Module) -> set[nn.Parameter]:
         if isinstance(module, PackedParameterProvider)
         for name in module.packed_parameter_names()
     }
-
-
-def validate_nvfp4_checkpoint_config(checkpoint_dir: str, *, mixed_experts: set[str] | None = None) -> None:
-    """Check a checkpoint's quantization metadata and expert tensor layout before its packed experts are loaded.
-
-    ModelOpt writes ``hf_quant_config.json`` (``quantization.quant_algo`` / ``group_size``) and mirrors it in
-    ``config.json``'s ``quantization_config``. The packed storage implements NVFP4 with 16-column blocks and
-    experts-only quantization by default. A mixed-precision model supplies its routed projection names after
-    validating its own dense quantization layout. The safetensors headers of a local checkpoint are
-    then checked against the per-expert layout the state-dict adapters map onto the packed parameters: every
-    routed-expert projection must carry ``weight`` (``U8`` or ``I8`` codes, [out, in / 2]), ``weight_scale``
-    (``F8_E4M3``, [out, in / NVFP4_BLOCK_SIZE]) and a scalar ``F32`` ``weight_scale_2``. The checkpoint load
-    enforces shapes only and copies with dtype conversion, so a wrongly typed export would otherwise load silently.
-
-    Args:
-        mixed_experts: Packed routed projections identified by a model that consumes the full mixed-precision layout.
-        checkpoint_dir: Local HF checkpoint directory (a snapshot holding only the JSON files skips the header
-            check).
-
-    Raises:
-        ValueError: If the metadata names another algorithm or block size, or an expert tensor has another dtype or
-            an inconsistent shape.
-    """
-    quant_algo = group_size = None
-    hf_quant = os.path.join(checkpoint_dir, "hf_quant_config.json")
-    config_json = os.path.join(checkpoint_dir, "config.json")
-    if os.path.exists(hf_quant):
-        with open(hf_quant) as f:
-            q = json.load(f).get("quantization", {})
-        quant_algo, group_size = q.get("quant_algo"), q.get("group_size")
-    elif os.path.exists(config_json):
-        with open(config_json) as f:
-            q = json.load(f).get("quantization_config") or {}
-        quant_algo = q.get("quant_algo")
-        groups = q.get("config_groups") or {}
-        sizes = {g.get("weights", {}).get("group_size") for g in groups.values() if isinstance(g, dict)}
-        group_size = sizes.pop() if len(sizes) == 1 else None
-    if quant_algo is None and group_size is None:
-        logger.warning(
-            "%s has no hf_quant_config.json / quantization_config: cannot verify it is an NVFP4 (group 16) export",
-            checkpoint_dir,
-        )
-        return
-    if quant_algo == "MIXED_PRECISION" and mixed_experts is not None:
-        declared = q.get("quantized_layers", {})
-        if any(
-            declared.get(name) != {"quant_algo": "W4A16_NVFP4", "group_size": NVFP4_BLOCK_SIZE}
-            for name in mixed_experts
-        ):
-            raise ValueError("ModelOpt mixed-precision checkpoint has incompatible routed expert declarations")
-        _validate_nvfp4_expert_tensor_headers(checkpoint_dir, mixed_experts=mixed_experts)
-        return
-    if str(quant_algo).upper() != "NVFP4":
-        raise ValueError(
-            f"{checkpoint_dir}: expert_weight_format='nvfp4' needs a ModelOpt NVFP4 checkpoint, found quant_algo="
-            f"{quant_algo!r}"
-        )
-    if group_size is not None and int(group_size) != NVFP4_BLOCK_SIZE:
-        raise ValueError(
-            f"{checkpoint_dir}: NVFP4 group_size={group_size} is not supported; the packed storage uses "
-            f"{NVFP4_BLOCK_SIZE}-column blocks"
-        )
-    _validate_nvfp4_expert_tensor_headers(checkpoint_dir)
-
-
-_NVFP4_EXPERT_TENSOR = re.compile(
-    r"\.experts\.\d+\.(?:gate_proj|up_proj|down_proj)\.(weight|weight_scale|weight_scale_2)$"
-)
-_NVFP4_EXPERT_TENSOR_DTYPES = {"weight": ("U8", "I8"), "weight_scale": ("F8_E4M3",), "weight_scale_2": ("F32",)}
-
-
-def _validate_nvfp4_expert_tensor_headers(checkpoint_dir: str, *, mixed_experts: set[str] | None = None) -> None:
-    """Check the dtype and shape of every routed-expert tensor in the checkpoint's safetensors headers."""
-    files = sorted(glob.glob(os.path.join(checkpoint_dir, "*.safetensors")))
-    if not files:
-        return
-    # "<...>.experts.{E}.{proj}" -> {suffix: shape}
-    projections: dict[str, dict[str, list[int]]] = {}
-    for file_name in files:
-        with open(file_name, "rb") as stream:
-            header_size = int.from_bytes(stream.read(8), "little")
-            header = json.loads(stream.read(header_size))
-        for key, entry in header.items():
-            match = _NVFP4_EXPERT_TENSOR.search(key)
-            if match is None:
-                continue
-            suffix = match.group(1)
-            projection = key[: -len(suffix) - 1]
-            if mixed_experts is not None and projection not in mixed_experts:
-                continue
-            dtype = entry.get("dtype")
-            if dtype not in _NVFP4_EXPERT_TENSOR_DTYPES[suffix]:
-                raise ValueError(
-                    f"{key}: expected dtype {' or '.join(_NVFP4_EXPERT_TENSOR_DTYPES[suffix])} for a ModelOpt NVFP4 "
-                    f"expert {suffix}, found {dtype!r}; expert_weight_format='nvfp4' needs an experts-only NVFP4 export"
-                )
-            projections.setdefault(key[: -len(suffix) - 1], {})[suffix] = list(entry.get("shape", []))
-    if mixed_experts is not None and mixed_experts != projections.keys():
-        raise ValueError("Some declared NVFP4 experts are missing from the checkpoint")
-    if not projections:
-        raise ValueError(
-            f"{checkpoint_dir}: no routed-expert weight / weight_scale / weight_scale_2 tensors found; "
-            "expert_weight_format='nvfp4' needs an experts-only ModelOpt NVFP4 export"
-        )
-    for name, shapes in projections.items():
-        missing = [suffix for suffix in _NVFP4_EXPERT_TENSOR_DTYPES if suffix not in shapes]
-        if missing:
-            raise ValueError(f"{name}: missing {missing} in the checkpoint (ModelOpt NVFP4 layout)")
-        weight, scales, tensor_scale = shapes["weight"], shapes["weight_scale"], shapes["weight_scale_2"]
-        if (
-            len(weight) != 2
-            or len(scales) != 2
-            or scales[0] != weight[0]
-            or scales[1] * NVFP4_BLOCK_SIZE != weight[1] * 2
-        ):
-            raise ValueError(
-                f"{name}: weight_scale shape {scales} does not match packed weight shape {weight} "
-                f"(one float8_e4m3fn scale per {NVFP4_BLOCK_SIZE} columns)"
-            )
-        if math.prod(tensor_scale) != 1:
-            raise ValueError(f"{name}: weight_scale_2 must be a scalar, found shape {tensor_scale}")
