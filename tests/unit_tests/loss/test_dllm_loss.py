@@ -1318,6 +1318,32 @@ class TestUnoDistillLossFromHidden:
             assert torch.isfinite(param.grad).all()
             assert param.grad.abs().sum().item() > 0
 
+    @pytest.mark.parametrize(("global_pairs", "expected_fraction"), [(None, 1.0), (4, 0.5)])
+    def test_confidence_uses_supervised_pairs(self, global_pairs, expected_fraction):
+        from nemo_automodel.components.loss.dllm_loss import UnoDistillLoss
+        from nemo_automodel.components.speculative.dspark.common import AcceptRatePredictor
+
+        head = AcceptRatePredictor(2)
+        torch.nn.init.zeros_(head.proj.weight)
+        torch.nn.init.zeros_(head.proj.bias)
+        # Two adjacent answer pairs, separated by a prompt and followed by padding.
+        out = UnoDistillLoss(chunk_size=2).forward_from_hidden(
+            torch.zeros(1, 12, 2),
+            lm_weight=torch.eye(2),
+            clean_input_ids=torch.zeros(1, 6, dtype=torch.long),
+            answer_mask=torch.tensor([[1, 1, 0, 1, 1, 0]]),
+            valid_mask=torch.tensor([[1, 1, 1, 1, 1, 0]]),
+            seq_len=6,
+            block_size=2,
+            confidence_head=head,
+            confidence_with_rectifier=False,
+            confidence_alpha=1.0,
+            num_confidence_tokens=global_pairs,
+        )
+        torch.testing.assert_close(out.confidence_loss, torch.tensor(2.0).log() * expected_fraction)
+        out.loss_output.total_loss.backward()
+        torch.testing.assert_close(head.proj.bias.grad, torch.tensor([-0.5 * expected_fraction]))
+
     @pytest.mark.parametrize("detach_features", [True, False])
     def test_confidence_head_detach_contract_and_gradients(self, detach_features):
         """Detached confidence features must not leak gradients into backbone or rectifier."""

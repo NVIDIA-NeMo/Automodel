@@ -1665,6 +1665,7 @@ class UnoDistillLoss(nn.Module):
         num_diffusion_tokens: int | None = None,
         rectifier: UnoRectifierProtocol | None = None,
         confidence_head: UnoConfidenceHeadProtocol | None = None,
+        num_confidence_tokens: int | None = None,
         confidence_alpha: float = 0.0,
         confidence_with_rectifier: bool = True,
         confidence_detach_features: bool = True,
@@ -1689,9 +1690,11 @@ class UnoDistillLoss(nn.Module):
             num_diffusion_tokens: Global, DP-all-reduced supervised-token count used as the loss
                 denominator. Falls back to the local supervised count when ``None``.
             rectifier: Optional causal Markov rectifier head applied to ``x_t`` logits on slots
-                ``block_pos < block_size - 1`` with a valid following token.
+                ``block_pos < block_size - 1`` with a supervised following token.
             confidence_head: Optional acceptance-rate predictor trained with BCE-with-logits
                 against ``clamp(1 - 0.5 * L1, 0, 1)``.
+            num_confidence_tokens: Global count of adjacent supervised pairs across the step.
+                Defaults to the local pair count for standalone calls.
             confidence_alpha: Weight applied to the confidence BCE loss term.
             confidence_with_rectifier: Whether to concatenate rectifier previous-token embeddings
                 onto ``hidden_states`` as input to ``confidence_head``.
@@ -1710,7 +1713,7 @@ class UnoDistillLoss(nn.Module):
         supervise = answer_mask.bool() & valid_mask.bool()
         has_next_valid = torch.zeros_like(supervise)
         if seq_len > 1:
-            has_next_valid[:, :-1] = valid_mask[:, 1:].bool()
+            has_next_valid[:, :-1] = supervise[:, 1:]
 
         pos = torch.arange(seq_len, device=hidden_states.device)
         block_pos_2d = (pos % block_size).unsqueeze(0).expand(supervise.size(0), -1)
@@ -1845,7 +1848,10 @@ class UnoDistillLoss(nn.Module):
             total_loss = total_loss + self.kl_weight * (torch.cat(kl_parts).sum() / denom)
         conf_loss_detached: torch.Tensor | None = None
         if use_conf:
-            conf_loss = torch.cat(conf_parts).sum() / denom
+            pair_count = (
+                next_valid.sum().clamp_min(1) if num_confidence_tokens is None else max(num_confidence_tokens, 1)
+            )
+            conf_loss = torch.cat(conf_parts).sum() / pair_count
             conf_loss_detached = conf_loss.detach().clone()
             if confidence_alpha > 0.0:
                 total_loss = total_loss + float(confidence_alpha) * conf_loss

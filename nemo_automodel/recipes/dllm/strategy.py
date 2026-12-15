@@ -705,6 +705,7 @@ class UnoStrategy(IDLMStrategy):
         self._aux_state: UnoAuxTrainingState | None = None
         self._accept_sum_buffer: list[torch.Tensor] = []
         self._accept_count_buffer: list[torch.Tensor] = []
+        self._num_confidence_tokens: int | None = None
         self._confidence_loss_buffer: list[torch.Tensor] = []
 
     @property
@@ -970,6 +971,7 @@ class UnoStrategy(IDLMStrategy):
 
         num_noise = 0
         num_supervised = 0
+        num_pairs = 0
         for microbatch_idx, batch in enumerate(batches):
             self._noise_high = resolved_vocab if resolved_vocab is not None else int(batch["input_ids"].max()) + 1
             noisy_input_ids, noise_mask, p_mask = recipe._apply_corruption(
@@ -981,6 +983,13 @@ class UnoStrategy(IDLMStrategy):
             batch["_clean_input_ids"] = batch["input_ids"].clone()
             num_noise += int(noise_mask.sum().item())
             num_supervised += int(batch["loss_mask"].sum().item())
+            if self._uno_config.confidence.enabled:
+                supervised = noise_mask.bool()
+                if "attention_mask" in batch:
+                    supervised = supervised & batch["attention_mask"].bool()
+                num_pairs += int((supervised[:, :-1] & supervised[:, 1:]).sum().item())
+        if self._uno_config.confidence.enabled:
+            self._num_confidence_tokens = int(recipe._dp_allreduce(torch.tensor(num_pairs)).item())
         return num_noise, num_supervised
 
     def apply_corruption(
@@ -1144,6 +1153,7 @@ class UnoStrategy(IDLMStrategy):
                 num_diffusion_tokens=num_diffusion_tokens,
                 rectifier=rectifier,
                 confidence_head=confidence_head,
+                num_confidence_tokens=self._num_confidence_tokens,
                 confidence_alpha=self._uno_config.confidence.alpha,
                 confidence_with_rectifier=self._uno_config.confidence.with_rectifier,
                 confidence_detach_features=self._uno_config.confidence.detach_features,

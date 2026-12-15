@@ -297,11 +297,21 @@ def test_uno_plus_end_to_end_rectifier_confidence_skip_layers_and_export(tmp_pat
     assert set(conf_weights.keys()) == {"proj.weight", "proj.bias"}
 
     # Verify UnoAuxTrainingState round-trip preserves exact weights and reset marker.
-    saved_state = recipe.uno_aux_state.state_dict()
+    state = recipe.uno_aux_state
+    state.last_reset_step = 4
+    path = tmp_path / "uno_aux_state.pt"
+    torch.save(state.state_dict(), path)
+    expected = torch.load(path, weights_only=True)
     with torch.no_grad():
-        for p in strategy.extra_model_parts()[0].parameters():
-            p.zero_()
-    recipe.uno_aux_state.load_state_dict(saved_state)
-    restored = recipe.uno_aux_state.state_dict()
-    for k, v in saved_state["aux_heads"].items():
-        assert torch.equal(restored["aux_heads"][k], v)
+        for param in strategy.extra_model_parts()[0].parameters():
+            param.zero_()
+    state.last_reset_step = None
+    state.optimizers[0].state.clear()
+    state.lr_schedulers[0].step(1)
+    state.load_state_dict(torch.load(path, weights_only=True))
+    assert state.last_reset_step == 4
+    assert expected["optimizers"][0]["state"]
+    restored = state.state_dict()
+    torch.testing.assert_close(restored["aux_heads"], expected["aux_heads"], rtol=0, atol=0)
+    torch.testing.assert_close(restored["optimizers"][0]["state"], expected["optimizers"][0]["state"], rtol=0, atol=0)
+    assert restored["lr_schedulers"] == expected["lr_schedulers"]
