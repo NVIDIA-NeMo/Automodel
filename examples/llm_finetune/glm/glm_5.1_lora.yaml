@@ -76,6 +76,7 @@ dataset:
   _target_: nemo_automodel.components.datasets.llm.hellaswag.HellaSwag
   path_or_dataset: rowan/hellaswag
   split: train
+  limit_dataset_samples: 4096
 
 packed_sequence:
   packed_sequence_size: 0
@@ -111,8 +112,7 @@ optimizer:
   weight_decay: 0.0
 
 ci:
-  # CI uses glm_5.1_lora_smoke.yaml.
-  nemo_ci_schedule: skipped
+  nemo_ci_schedule: release
   cluster_tag: h100
   # pp_size(4) * ep_size(32) = 128 GPUs => 16 nodes (8 H100/node).
   recipe_owner: hemildesai
@@ -120,6 +120,10 @@ ci:
   time: "00:35:00"
   env_vars:
     REQUIRE_FINITE_METRICS: 'true'
+  release:
+    step_scheduler.max_steps: 2
+    step_scheduler.ckpt_every_steps: 2
+    step_scheduler.val_every_steps: 1000
   checkpoint_robustness:
     # Native adapter/optimizer restart coverage; HF consumer coverage is tracked in #3867.
     skip_source_load_parity: true

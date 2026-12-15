@@ -119,6 +119,7 @@ validation_dataset:
 
 packed_sequence:
   packed_sequence_size: 4096
+  max_packs: 2560
 
 dataloader:
   _target_: torchdata.stateful_dataloader.StatefulDataLoader
@@ -157,10 +158,11 @@ lr_scheduler:
 #   dir: <your_wandb_save_dir>
 
 ci:
-  # CI uses glm_5.2_lora_smoke.yaml.
-  nemo_ci_schedule: skipped
+  nemo_ci_schedule: release
   cluster_tag: h100
   # cp_size(1) with ep_size(128) => 128 GPUs => 16 nodes (8 H100/node).
   recipe_owner: HuiyingLi
   nodes: 16
   time: "00:25:00"
+  release:
+    step_scheduler.max_steps: 20

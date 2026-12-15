@@ -79,7 +79,7 @@ validation_dataset:
   _target_: nemo_automodel.components.datasets.llm.hellaswag.HellaSwag
   path_or_dataset: rowan/hellaswag
   split: validation
-  limit_dataset_samples: 128
+  limit_dataset_samples: 32
 
 validation_dataloader:
   _target_: torchdata.stateful_dataloader.StatefulDataLoader
@@ -98,13 +98,18 @@ lr_scheduler:
   min_lr: 2.0e-6
 
 ci:
-  # CI uses ling_mini_2_0_sft_smoke.yaml.
-  nemo_ci_schedule: skipped
+  nemo_ci_schedule: release
   cluster_tag: h100
   recipe_owner: yuhez
   nodes: 1
   nproc_per_node: 8
   time: "00:30:00"
+  release:
+    step_scheduler.max_steps: 10
+    step_scheduler.ckpt_every_steps: 10
+    step_scheduler.val_every_steps: 10
+    step_scheduler.global_batch_size: 8
+    step_scheduler.local_batch_size: 1
   checkpoint_robustness:
     tokenizer_name: inclusionAI/Ling-mini-2.0
     trust_remote_code: true

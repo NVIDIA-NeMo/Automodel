@@ -1,11 +1,9 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# Validated on 16 HSG GB200 nodes (64 GPUs): full 62 layers, EP32/PP2/CP32/TP1,
-# DP1, interleaved 1F1B with VPP2, LBS8/GBS8/GA1, and 50 optimizer steps.
-# The dataset path must contain the frozen Tulu3 128K THD packs produced with
-# seed 1234: shuffle eligible documents before packing, then shuffle packed rows.
-# Override model and dataset paths explicitly on the CLI when using local copies.
+# Muse Spark Open 128K training on public Tulu3 packed at runtime.
+# Full 62 layers, EP32/PP2/CP32/TP1, DP1, interleaved 1F1B with VPP2.
+# Packing is bounded to 16 packs; increase max_packs for longer runs.
 
 recipe: TrainFinetuneRecipeForNextTokenPrediction
 seed: 1234
@@ -91,14 +89,20 @@ loss_fn:
   logit_softcapping: 20.0
 
 dataset:
-  _target_: datasets.load_from_disk
-  dataset_path: data/tulu3_128k_longdoc_shuffle_v2/train
+  _target_: nemo_automodel.components.datasets.llm.chat_dataset.ChatDataset
+  path_or_dataset_id: allenai/tulu-3-sft-mixture
+  split: train[:8192]
+  seq_length: 131072
+  truncation: true
+  padding: do_not_pad
+  shuffle_seed: 1234
 
 packed_sequence:
   packed_sequence_size: 131072
   packing_strategy: thd
-  prepacked: true
+  prepacked: false
   pad_to_multiple_of: 64
+  max_packs: 16
 
 dataloader:
   _target_: torchdata.stateful_dataloader.StatefulDataLoader
@@ -106,8 +110,7 @@ dataloader:
   num_workers: 0
   pin_memory: true
   drop_last: true
-  # Packed-row order is already frozen by the second deterministic shuffle.
-  shuffle: false
+  shuffle: true
   collate_fn: nemo_automodel.components.datasets.utils.packed_sequence_thd_collater
 
 optimizer:
@@ -148,8 +151,7 @@ wandb:
   - gloo-load-metadata
 
 ci:
-  # CI uses muse_spark_open_tulu3_packed128k_ep32_pp2_cp32_magi_smoke.yaml.
-  nemo_ci_schedule: skipped
+  nemo_ci_schedule: release
   recipe_owner: HuiyingLi
   nodes: 16
   nproc_per_node: 4
@@ -161,3 +163,7 @@ ci:
     SBATCH_SEGMENT_SIZE: "16"
     RDZV_TIMEOUT: "900"
     PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+    # MagiAttention's default ffa kernels run on SM90 only, and its fa4 backend needs flash_attn_cute,
+    # which the image does not ship. The CuTeDSL backend has SM100 kernels for the image's
+    # nvidia-cutlass-dsl 4.8.0 / quack-kernels 0.6.5 pair.
+    MAGI_ATTENTION_KERNEL_BACKEND: cutedsl

@@ -280,7 +280,7 @@ def test_end_to_end_robustness_ignores_max_steps_env(tmp_path, synthetic_recipe)
 
 @pytest.mark.parametrize("phase", ["release", "checkpoint_robustness"])
 def test_glm51_lora_saves_within_each_ci_run(tmp_path: Path, phase: str) -> None:
-    recipe = REPO_ROOT / "examples/llm_finetune/glm/glm_5.1_lora_smoke.yaml"
+    recipe = REPO_ROOT / "examples/llm_finetune/glm/glm_5.1_lora.yaml"
     out = tmp_path / "resolved.yaml"
     env = {"PIPELINE_DIR": str(tmp_path), "TEST_NAME": "glm_5.1_lora"}
     _run_resolver(["--base", str(recipe), "--phase", phase, "--output", str(out)], env=env)

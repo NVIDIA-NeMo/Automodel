@@ -112,18 +112,24 @@ def test_muse_spark_packed128k_magi_pp_recipe_contract() -> None:
     assert recipe["loss_fn"]["impl"] == "cce"
 
     assert recipe["dataset"] == {
-        "_target_": "datasets.load_from_disk",
-        "dataset_path": "data/tulu3_128k_longdoc_shuffle_v2/train",
+        "_target_": "nemo_automodel.components.datasets.llm.chat_dataset.ChatDataset",
+        "path_or_dataset_id": "allenai/tulu-3-sft-mixture",
+        "split": "train[:8192]",
+        "seq_length": 131072,
+        "truncation": True,
+        "padding": "do_not_pad",
+        "shuffle_seed": 1234,
     }
     packed = recipe["packed_sequence"]
     assert packed == {
         "packed_sequence_size": 131072,
         "packing_strategy": "thd",
-        "prepacked": True,
+        "prepacked": False,
+        "max_packs": 16,
         "pad_to_multiple_of": 64,
     }
     assert recipe["dataloader"]["batch_size"] == 8
-    assert recipe["dataloader"]["shuffle"] is False
+    assert recipe["dataloader"]["shuffle"] is True
 
     optimizer = recipe["optimizer"]
     assert optimizer["master_weights"] is True
@@ -138,17 +144,9 @@ def test_muse_spark_packed128k_magi_pp_recipe_contract() -> None:
     assert ci["cluster_tag"] == "gb200"
     assert ci["time"] == "02:00:00"
     assert ci["max_steps"] == 2
-    assert ci["nemo_ci_schedule"] == "skipped"
+    assert ci["nemo_ci_schedule"] == "release"
     assert ci["env_vars"]["SBATCH_SEGMENT_SIZE"] == "16"
     assert ci["env_vars"]["RDZV_TIMEOUT"] == "900"
-
-    smoke = _load_recipe(_PACKED_RECIPE.with_stem(f"{_PACKED_RECIPE.stem}_smoke"))
-    assert smoke["ci"]["nemo_ci_schedule"] == "release"
-    assert smoke["ci"]["max_steps"] == 2
-    assert smoke["dataset"]["path_or_dataset_id"] == "allenai/tulu-3-sft-mixture"
-    assert smoke["packed_sequence"]["prepacked"] is False
-    assert smoke["packed_sequence"]["max_packs"] == 16
-    assert smoke["dataloader"]["shuffle"] is True
 
 
 def test_muse_spark_synthetic_pretrain_recipe_contract() -> None:
