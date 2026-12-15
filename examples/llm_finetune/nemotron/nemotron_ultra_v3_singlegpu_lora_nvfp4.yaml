@@ -14,7 +14,7 @@
 
 # Train LoRA on attention, Mamba in_proj, and shared experts of the Ultra NVFP4 release on one GB300.
 # The packed routed experts stay in host memory and each module is brought to the GPU for its pass;
-# the rest of the model is on the GPU. The base checkpoint is loaded in parts.
+# the rest of the model is on the GPU.
 # Each optimizer step uses one 4,096-token pack of complete, shuffled Tulu3 documents.
 # Documents that exceed the pack budget are skipped.
 # Validation reads the last 64 documents of the same shuffled order, which training does not reach.
