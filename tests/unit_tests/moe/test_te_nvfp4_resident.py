@@ -340,7 +340,7 @@ def test_forward_needs_loaded_weights() -> None:
     weights = torch.ones(ROWS, 2, device="cuda", dtype=torch.bfloat16)
     indices = torch.zeros(ROWS, 2, dtype=torch.long, device="cuda")
 
-    with pytest.raises(RuntimeError, match="needs an NVFP4 checkpoint"):
+    with pytest.raises(RuntimeError, match="need an NVFP4 checkpoint"):
         experts(x, token_mask, weights, indices)
 
 
