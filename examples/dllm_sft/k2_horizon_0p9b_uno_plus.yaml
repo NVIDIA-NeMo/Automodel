@@ -53,7 +53,7 @@ model:
   _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_pretrained
   pretrained_model_name_or_path: IFM/K2-Horizon-0.9B
   # Pinned: later revisions' chat template requires a thinking field, which OpenThoughts3 rows do not carry.
-  revision: f7bbede7eb6240fe5159dfee50a3d7e487af2ddd
+  revision: f7bbede7eb6240fe5159dfee50a3d7e487af2ddd  # pragma: allowlist secret
   trust_remote_code: true
   torch_dtype: float32      # fp32 master weights, bf16 compute via mp_policy
   attn_implementation: sdpa
@@ -125,7 +125,7 @@ dataset:
   unshifted: true
   tokenizer:
     pretrained_model_name_or_path: IFM/K2-Horizon-0.9B
-    revision: f7bbede7eb6240fe5159dfee50a3d7e487af2ddd  # same pin as model
+    revision: f7bbede7eb6240fe5159dfee50a3d7e487af2ddd  # pragma: allowlist secret (same pin as model)
     trust_remote_code: true
 
 dataloader:
