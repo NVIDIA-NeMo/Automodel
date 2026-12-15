@@ -276,14 +276,13 @@ def test_multilayer_distribute_and_collect():
 
 
 def test_collect_before_record_raises():
-    make_gate()
+    _gate = make_gate()
     with pytest.raises(RuntimeError, match="no recorded selection"):
         RouterReplay.collect()
 
 
 def test_set_replay_indices_length_mismatch_raises():
-    make_gate()
-    make_gate()
+    _gates = [make_gate(), make_gate()]
     with pytest.raises(ValueError, match="replay tensors"):
         RouterReplay.set_replay_indices([torch.zeros(4, 2, dtype=torch.long)])
 
@@ -327,10 +326,17 @@ def test_context_managers_clear_state_on_exit():
     assert gate.router_replay.mode is None
 
 
+def test_registry_releases_discarded_handles_in_layer_order():
+    first, middle, last = make_gate(), make_gate(), make_gate()
+    assert RouterReplay.instances() == [first.router_replay, middle.router_replay, last.router_replay]
+    del middle
+    new = make_gate()
+    assert RouterReplay.instances() == [first.router_replay, last.router_replay, new.router_replay]
+
+
 def test_clear_registry_unregisters():
-    make_gate()
-    make_gate()
-    assert len(RouterReplay.instances()) == 2
+    gates = [make_gate(), make_gate()]
+    assert RouterReplay.instances() == [gate.router_replay for gate in gates]
     RouterReplay.clear_registry()
     assert RouterReplay.instances() == []
 
@@ -374,6 +380,15 @@ def _make_gemma4_gate(enable_routing_replay=True):
     with torch.no_grad():
         gate.proj.weight.normal_(0.0, 1.0)
     return gate
+
+
+def test_gemma4_moe_registers_only_the_installed_gate():
+    from nemo_automodel.components.models.common import BackendConfig
+    from nemo_automodel.components.models.gemma4_moe.model import Gemma4MoE
+
+    backend = BackendConfig(dispatcher="torch", experts="torch_mm")
+    moe = Gemma4MoE(make_config(), backend, _gemma4_text_config())
+    assert RouterReplay.instances() == [moe.gate.router_replay]
 
 
 def test_gemma4_gate_disabled_has_no_handle():
