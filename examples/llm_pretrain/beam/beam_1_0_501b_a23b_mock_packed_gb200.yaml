@@ -3,9 +3,11 @@
 
 # Beam-1.0-501B-A23B packed synthetic pretraining on 16 nodes of four GB200s in one NVLink domain.
 # Match reflection/Beam-1.0-501B-A23B configuration 26ffcbfd40e0167180348f80658bc36f33fe9b10.
-# Random initialization, four shuffled GPT mock documents per pack, benchmark-only uniform assignment (no learned router).
-# From the repository root, prepare the three frozen datasets once.
-# python -m examples.llm_pretrain.beam.prepare_packed_mock
+# Random initialization and balanced routing. Supply prepacked mock rows on a shared filesystem.
+# Save a Hugging Face Dataset with save_to_disk("data/beam_mock_8192") or override --dataset.dataset_path.
+# Each row needs input_ids, labels shifted for next-token prediction (-100 at each document end),
+# position_ids restarting at zero per document, and identical seq_lens and seq_lens_padded.
+# Use multiple documents per row, no padding, and at least 23 * global_batch_size rows in a fixed order.
 # Launch on each node with the same MASTER_ADDR and a distinct NODE_RANK (0 to 15).
 # torchrun --nnodes=16 --nproc-per-node=4 --node-rank=$NODE_RANK --master-addr=$MASTER_ADDR \
 #   -m nemo_automodel.cli.app examples/llm_pretrain/beam/beam_1_0_501b_a23b_mock_packed_gb200.yaml --benchmark --step_scheduler.max_steps 23 \
@@ -14,16 +16,13 @@
 # --distributed.cp_size 4 --dataset.dataset_path data/beam_mock_16384 --packed_sequence.packed_sequence_size 16384 --step_scheduler.global_batch_size 16
 # For the same 8K documents at CP4, use just these overrides on the default command.
 # --distributed.cp_size 4 --step_scheduler.local_batch_size 2
-# Alternatively prepare the 7K and 14K schedules, each with four microbatches per optimizer step.
-# python -m examples.llm_pretrain.beam.prepare_packed_mock --ga4
-# Append one of the following complete groups of overrides to the original command.
+# For 7K or 14K with four microbatches per update, append the corresponding overrides.
 # --distributed.cp_size 2 --distributed.defer_fsdp_grad_sync false --model.backend.dispatcher_hybridep_max_tokens_per_rank 3584 \
 #   --dataset.dataset_path data/beam_mock_7168 --packed_sequence.packed_sequence_size 7168 --step_scheduler.global_batch_size 128
 # --distributed.cp_size 4 --distributed.defer_fsdp_grad_sync false --model.backend.dispatcher_hybridep_max_tokens_per_rank 3584 \
 #   --dataset.dataset_path data/beam_mock_14336 --packed_sequence.packed_sequence_size 14336 --step_scheduler.global_batch_size 64
-# Compute useful MFU from the same dataset. Native MFU treats the pack as one long document.
-# python -m examples.llm_pretrain.beam.packed_mfu summary.json data/beam_mock_8192
-# Substitute the actual dataset path when computing MFU for another length.
+# Native MFU treats each pack as one document. For packed MFU, sum Beam model_flops over
+# individual document lengths in all timed rows and divide by elapsed time and aggregate peak FLOP/s.
 recipe: TrainFinetuneRecipeForNextTokenPrediction
 seed: 1234
 
@@ -94,7 +93,6 @@ loss_fn:
   _target_: nemo_automodel.components.loss.masked_ce.MaskedCrossEntropy
   reduction: sum
 
-# GPT mock rows contain four variable-length documents with independent shifted labels.
 dataset:
   _target_: datasets.load_from_disk
   dataset_path: data/beam_mock_8192

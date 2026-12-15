@@ -102,15 +102,11 @@ The NVFP4 LoRA recipe keeps this configuration and changes only the checkpoint (
 
 ## Benchmark Packed Pretraining
 
-The [packed pretraining recipe](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_pretrain/beam/beam_1_0_501b_a23b_mock_packed_gb200.yaml) measures full-parameter training with random initialization, four mock documents per pack, and balanced expert routing. It uses EP64 and FA4 on 16 nodes of four GB200 GPUs in one NVLink domain. The default uses CP2 and 8,192 tokens per pack.
+The [packed pretraining recipe](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_pretrain/beam/beam_1_0_501b_a23b_mock_packed_gb200.yaml) measures full-parameter training with random initialization, multiple mock documents per pack, and balanced expert routing. It uses EP64 and FA4 on 16 nodes of four GB200 GPUs in one NVLink domain. The default uses CP2 and 8,192 tokens per pack.
 
-From the repository root on a shared filesystem, prepare the inputs once with `uv run python -m examples.llm_pretrain.beam.prepare_packed_mock`. Run the launch command in the recipe on each node. To compare CP2 and CP4 on identical inputs, use the recipe's 8K CP4 overrides and save each run's summary separately.
+Supply a prepacked Hugging Face Dataset saved with `save_to_disk` on a shared filesystem. The default path is `data/beam_mock_8192`. Override it with `--dataset.dataset_path`. Each row must fill the pack without padding and contain `input_ids`, next-token `labels` with `-100` at every document end, document-relative `position_ids`, and matching `seq_lens` and `seq_lens_padded`. Use the same ordered rows for the 8K CP2 and CP4 commands in the recipe.
 
-The native benchmark counts each pack as a single document. To calculate model FLOPs utilization (MFU) with causal and sliding-window pairs counted within each document, run the following command with the matching summary and dataset.
-
-```bash
-uv run python -m examples.llm_pretrain.beam.packed_mfu summary.json data/beam_mock_8192
-```
+The native benchmark counts each pack as one document. For packed model FLOPs utilization (MFU), sum Beam's `model_flops` over individual documents in all timed rows. Divide by the measured training time and the combined peak FLOP/s of all GPUs, then multiply by 100.
 
 ## Validated Configuration
 

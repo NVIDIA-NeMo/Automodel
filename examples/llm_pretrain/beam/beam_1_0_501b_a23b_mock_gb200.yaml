@@ -9,7 +9,7 @@
 #   -m nemo_automodel.cli.app examples/llm_pretrain/beam/beam_1_0_501b_a23b_mock_gb200.yaml --benchmark --step_scheduler.max_steps 23
 # --benchmark otherwise overrides max_steps with 50. Discard the first three warmup steps.
 # This BSHD control uses one document per sequence. For packed CP measurements
-# use beam_1_0_501b_a23b_mock_packed_gb200.yaml and its frozen input preparation.
+# use beam_1_0_501b_a23b_mock_packed_gb200.yaml with prepacked mock data.
 recipe: TrainFinetuneRecipeForNextTokenPrediction
 seed: 1234
 
