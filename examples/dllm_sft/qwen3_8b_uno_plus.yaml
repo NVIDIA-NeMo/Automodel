@@ -14,8 +14,8 @@
 
 # Uno-Plus diffusion-adapter training for Qwen3-8B.
 #
-# Extends Uno with:
-#   - Sparse FlexAttention block-diffusion mask (scales to 16K context)
+# This example uses:
+#   - Sparse FlexAttention block-diffusion mask
 #   - Response-only LoRA token gating and full-vocabulary uniform noise
 #   - Selective chunked hidden-state projection (avoids [B, 2L, V] logit allocation)
 #   - Skip-layer LoRA to reduce draft overhead
@@ -55,7 +55,7 @@ model:
 peft:
   _target_: nemo_automodel.components._peft.lora.PeftConfig
   target_modules: ["*_proj"]
-  # Skip alternating layers to cut draft-pass LoRA overhead while preserving acceptance length.
+  # Skip LoRA on odd-numbered layers to reduce draft computation.
   skip_layers: "1,3,5,7,9,11,13,15,17,19,21,23,25,27,29,31,33,35"
   dim: 128
   alpha: 2048
