@@ -66,14 +66,19 @@ def forward_autotune_configs() -> list[triton.Config]:
 
 @triton.jit
 def get_pid_coords(
-    M: tl.tensor, N: tl.tensor, BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_N: tl.constexpr, GROUP_SIZE_M: tl.constexpr
+    M: tl.tensor,
+    N: tl.tensor,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    GROUP_SIZE_M: tl.constexpr,
+    INDEX_DTYPE: tl.constexpr = tl.int64,
 ) -> tuple[tl.tensor, tl.tensor]:
     """
     Converts one-dimensional triton pids into two dimensions.
 
-    The coordinates are int64 because callers turn them into element offsets,
-    ``(pid_m * BLOCK_SIZE_M + i) * stride``, which int32 cannot hold from 2**31 on:
-    from row 74899 of a 28672-wide activation, for example.
+    Cast before multiplying by the row stride. Signed int32 offsets overflow
+    at element 2**31, for example at row 74899 of a 28672-wide activation.
+    Forward uses uint32 when all offsets fit. Backward uses int64.
     """
     pid = tl.program_id(axis=0)
 
@@ -85,7 +90,7 @@ def get_pid_coords(
     group_size_m = min(num_pid_m - first_pid_m, GROUP_SIZE_M)
     pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
     pid_n = (pid % num_pid_in_group) // group_size_m
-    return pid_m.to(tl.int64), pid_n.to(tl.int64)
+    return pid_m.to(INDEX_DTYPE), pid_n.to(INDEX_DTYPE)
 
 
 @triton.jit
@@ -204,6 +209,7 @@ def lora_forward_kernel(
     # scale factor
     scale: tl.tensor,
     # Meta-parameters
+    INDEX_DTYPE: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,  #
@@ -216,7 +222,7 @@ def lora_forward_kernel(
     A has shape (M, K), B has shape (K, N), C has shape (N, L), and D has shape (M, L)
     N, the LoRA dimension must be less than or equal to than BLOCK_SIZE_N.
     """
-    pid_m, pid_n = get_pid_coords(M, N, BLOCK_SIZE_M, BLOCK_SIZE_N, GROUP_SIZE_M)
+    pid_m, pid_n = get_pid_coords(M, N, BLOCK_SIZE_M, BLOCK_SIZE_N, GROUP_SIZE_M, INDEX_DTYPE)
 
     ab_result = inner_kernel(
         pid_m,
@@ -297,6 +303,18 @@ def lora_forward_wrapper(
     def grid(meta: _GridMeta) -> tuple[int]:
         return (triton.cdiv(M, meta["BLOCK_SIZE_M"]) * triton.cdiv(N, meta["BLOCK_SIZE_N"]),)
 
+    # Keep forward indexing 32-bit on H100 when possible. A view's last element
+    # can be farther from its base pointer than numel() suggests.
+    x_m, x_k = x.stride()
+    a_k, a_n = lora_A.stride()
+    b_n, b_l = lora_B.stride()
+    res_m, res_l = res.stride()
+    max_offset = max(
+        (M - 1) * x_m + (K - 1) * x_k,
+        (K - 1) * a_k + (N - 1) * a_n,
+        (N - 1) * b_n + (L - 1) * b_l,
+        (M - 1) * res_m + (L - 1) * res_l,
+    )
     lora_forward_kernel[grid](
         x,
         lora_A,
@@ -306,15 +324,16 @@ def lora_forward_wrapper(
         N,
         K,
         L,
-        x.stride(0),
-        x.stride(1),
-        lora_A.stride(0),
-        lora_A.stride(1),
-        lora_B.stride(0),
-        lora_B.stride(1),
-        res.stride(0),
-        res.stride(1),
+        x_m,
+        x_k,
+        a_k,
+        a_n,
+        b_n,
+        b_l,
+        res_m,
+        res_l,
         scale,
+        INDEX_DTYPE=tl.uint32 if max_offset < 2**32 else tl.int64,
     )
 
     return res

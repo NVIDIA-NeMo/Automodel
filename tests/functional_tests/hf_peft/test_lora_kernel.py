@@ -19,7 +19,11 @@ import torch
 import torch.nn.functional as F
 
 from nemo_automodel.components._peft.lora import LoRATritonFunction
-from nemo_automodel.components._peft.lora_kernel import lora_da_dx_update_wrapper, lora_db_update_wrapper
+from nemo_automodel.components._peft.lora_kernel import (
+    lora_da_dx_update_wrapper,
+    lora_db_update_wrapper,
+    lora_forward_wrapper,
+)
 from nemo_automodel.components._peft.lora_mlp import _swiglu_bwd_inplace, _swiglu_fwd
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="LoRA Triton kernels require CUDA")
@@ -129,6 +133,22 @@ def test_lora_kernels_address_rows_past_int32_offsets(in_features: int, out_feat
         # bfloat16 rounding leaves about 0.25% relative error; a wrapped address returns unrelated memory.
         error = ((actual.float() - expected).norm() / expected.norm()).item()
         assert error < 1e-2, f"{name}: relative error {error:.3e} against the FP32 reference"
+
+
+def test_forward_strided_offsets_past_uint32() -> None:
+    """A five-row view can reach offset 2**32 even though its numel() is only 80."""
+    dtype = torch.bfloat16
+    identity = torch.eye(16, device="cuda", dtype=dtype)
+    expected = torch.arange(80, device="cuda", dtype=dtype).reshape(5, 16)
+    # Reuse one 8 GiB allocation to check both input and output addressing.
+    view = torch.empty_strided((5, 16), (2**30, 1), device="cuda", dtype=dtype)
+    view.copy_(expected)
+    out = lora_forward_wrapper(view, identity, identity, res=None, scale=1.0, dtype=dtype)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+    view.zero_()
+    lora_forward_wrapper(expected, identity, identity, res=view, scale=1.0, dtype=dtype)
+    torch.testing.assert_close(view, expected, rtol=0, atol=0)
 
 
 def test_swiglu_kernels_address_elements_past_int32_offsets() -> None:
