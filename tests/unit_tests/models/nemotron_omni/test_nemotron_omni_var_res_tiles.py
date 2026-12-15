@@ -332,20 +332,29 @@ def test_extract_feature_list_projects_once_with_output_and_gradient_parity() ->
 
 
 def test_extract_feature_routes_packed_video_entry_in_order():
-    """A 5-D entry among the images is a packed video: extract_feature routes it
-    through extract_video_feature and the images through the batched image path,
-    preserving the per-entry order so the forward scatter stays aligned."""
+    """A 5-D entry among the images is a packed video: its frame groups come from
+    the video patch embedder and join the images in the one projector call, so
+    the per-entry order is kept and ranks with different media stay in step."""
     model = _make_model_stub()
 
-    # The weight-heavy temporal encoder is covered on its own; stub it here and
-    # record what it receives so we can assert routing and ordering.
+    # The weight-heavy temporal encoder is covered on its own; stub its raw
+    # features here and record what it receives so we can assert routing.
     video_calls: list[tuple[int, ...]] = []
 
-    def fake_video(frames: torch.Tensor) -> torch.Tensor:
+    def fake_raw_video(frames: torch.Tensor) -> tuple[torch.Tensor, tuple[int, int]]:
+        """Stand-in for the video patch embedder; `frames` is [frames, C, H, W]."""
         video_calls.append(tuple(frames.shape))
-        return torch.full((2, 3, 64), 99.0, dtype=torch.bfloat16)  # (groups, tokens, hidden)
+        # (groups, patches, c_feat) on a (4, 8) patch grid, BF16 like the real encoder.
+        return torch.full((2, 4 * 8, 16), 99.0, dtype=torch.bfloat16), (4, 8)
 
-    model.extract_video_feature = fake_video
+    model._extract_raw_video_features = fake_raw_video
+    projector_calls: list[int] = []
+
+    def count_projector_call(module: nn.Module, args: tuple) -> None:
+        """Count projector forwards; `args[0]` is the packed features [1, patches, c_feat]."""
+        projector_calls.append(1)
+
+    model.vision_projector.register_forward_pre_hook(count_projector_call)
 
     img_a = torch.zeros(3, 8, 8)
     video = torch.zeros(1, 4, 3, 8, 16)  # (1, frames, C, H, W)
@@ -353,13 +362,21 @@ def test_extract_feature_routes_packed_video_entry_in_order():
     out = model.extract_feature([img_a, video, img_b])
 
     assert isinstance(out, list) and len(out) == 3
-    # The video entry was unwrapped to (frames, C, H, W) and sent to the video path.
+    # The video entry was unwrapped to (frames, C, H, W) and sent to the video embedder.
     assert video_calls == [(4, 3, 8, 16)]
-    assert tuple(out[1].shape) == (2, 3, 64)
+    assert tuple(out[1].shape) == (2, _num_tokens(8, 16), 64)
     # The images went through the real (stub) vision tower, in order; the video did not.
     assert model.vision_model.received_shapes == [(1, 8, 8), (1, 16, 8)]
     assert tuple(out[0].shape) == (1, _num_tokens(8, 8), 64)
     assert tuple(out[2].shape) == (1, _num_tokens(16, 8), 64)
+    assert projector_calls == [1], "Per-entry projector calls desynchronize FSDP when DP media counts differ"
+
+
+def test_extract_feature_rejects_a_video_entry_holding_several_videos():
+    """A 5-D entry is ONE video: a leading dimension above 1 would drop the other videos' frames."""
+    model = _make_model_stub()
+    with pytest.raises(ValueError, match=r"\[1, frames, C, H, W\]; got \(2, 4, 3, 8, 16\)"):
+        model.extract_feature([torch.zeros(3, 8, 8), torch.zeros(2, 4, 3, 8, 16)])
 
 
 def test_forward_mixed_image_video_scatters_in_placeholder_order():
@@ -369,12 +386,13 @@ def test_forward_mixed_image_video_scatters_in_placeholder_order():
     model = _make_model_stub(img_token_id=img, hidden=64)
 
     vid_marker = 99.0
-    n_video_tokens = 5
+    n_video_tokens = 2 * _num_tokens(8, 8)  # two frame groups on a (4, 4) patch grid
 
-    def fake_video(frames: torch.Tensor) -> torch.Tensor:
-        return torch.full((1, n_video_tokens, 64), vid_marker, dtype=torch.bfloat16)
+    def fake_raw_video(frames: torch.Tensor) -> tuple[torch.Tensor, tuple[int, int]]:
+        """Stand-in for the video patch embedder; `frames` is [frames, C, H, W]."""
+        return torch.full((2, 4 * 4, 16), vid_marker, dtype=torch.bfloat16), (4, 4)
 
-    model.extract_video_feature = fake_video
+    model._extract_raw_video_features = fake_raw_video
 
     img_a, img_b = (8, 8), (16, 8)
     na, nb = _num_tokens(*img_a), _num_tokens(*img_b)
