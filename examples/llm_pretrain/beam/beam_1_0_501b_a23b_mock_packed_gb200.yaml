@@ -1,0 +1,154 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Beam-1.0-501B-A23B packed synthetic pretraining on 16 nodes of four GB200s in one NVLink domain.
+# Match reflection/Beam-1.0-501B-A23B configuration 26ffcbfd40e0167180348f80658bc36f33fe9b10.
+# Random initialization, four shuffled GPT mock documents per pack, benchmark-only uniform assignment (no learned router).
+# From the repository root, prepare the three frozen datasets once.
+# python -m examples.llm_pretrain.beam.prepare_packed_mock
+# Launch on each node with the same MASTER_ADDR and a distinct NODE_RANK (0 to 15).
+# torchrun --nnodes=16 --nproc-per-node=4 --node-rank=$NODE_RANK --master-addr=$MASTER_ADDR \
+#   -m nemo_automodel.cli.app examples/llm_pretrain/beam/beam_1_0_501b_a23b_mock_packed_gb200.yaml --benchmark --step_scheduler.max_steps 23 \
+#   --ci.perf_testing.json_output_path summary.json
+# CP4 at 16K uses the same 4096 tokens per GPU. Append these options.
+# --distributed.cp_size 4 --dataset.dataset_path data/beam_mock_16384 --packed_sequence.packed_sequence_size 16384 --step_scheduler.global_batch_size 16
+# For the same 8K documents at CP4, use just these overrides on the default command.
+# --distributed.cp_size 4 --step_scheduler.local_batch_size 2
+# Alternatively prepare the 7K and 14K schedules, each with four microbatches per optimizer step.
+# python -m examples.llm_pretrain.beam.prepare_packed_mock --ga4
+# Append one of the following complete groups of overrides to the original command.
+# --distributed.cp_size 2 --distributed.defer_fsdp_grad_sync false --model.backend.dispatcher_hybridep_max_tokens_per_rank 3584 \
+#   --dataset.dataset_path data/beam_mock_7168 --packed_sequence.packed_sequence_size 7168 --step_scheduler.global_batch_size 128
+# --distributed.cp_size 4 --distributed.defer_fsdp_grad_sync false --model.backend.dispatcher_hybridep_max_tokens_per_rank 3584 \
+#   --dataset.dataset_path data/beam_mock_14336 --packed_sequence.packed_sequence_size 14336 --step_scheduler.global_batch_size 64
+# Compute useful MFU from the same dataset. Native MFU treats the pack as one long document.
+# python -m examples.llm_pretrain.beam.packed_mfu summary.json data/beam_mock_8192
+# Substitute the actual dataset path when computing MFU for another length.
+recipe: TrainFinetuneRecipeForNextTokenPrediction
+seed: 1234
+
+step_scheduler:
+  global_batch_size: 32
+  local_batch_size: 1
+  max_steps: 23
+  num_epochs: null
+  ckpt_every_steps: 1000
+  val_every_steps: null
+  log_remote_every_steps: 1
+  # Run Python GC at the same steps on all ranks to avoid staggered pauses.
+  gc_every_steps: 10
+
+dist_env:
+  backend: nccl
+  timeout_minutes: 30
+
+model:
+  _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_config
+  config:
+    _target_: nemo_automodel.components.models.beam.config.BeamConfig
+    architectures: [BeamForCausalLM]
+    dtype: bfloat16
+    max_position_embeddings: 1048576
+    use_cache: false
+    rope_parameters:
+      sliding_attention:
+        rope_type: default
+        rope_theta: 10000.0
+      full_attention: null
+  dtype: bfloat16
+  use_liger_kernel: false
+  backend:
+    _target_: nemo_automodel.components.models.common.BackendConfig
+    attn: fa4
+    linear: torch
+    rms_norm: torch
+    rope: quack
+    # TE registers only this EP rank's experts locally. The parameter summary counts that subset.
+    experts: te
+    dispatcher: hybridep
+    dispatcher_hybridep_max_tokens_per_rank: 4096
+    dispatcher_equal_token_counts: true
+    fake_balanced_gate: true
+    fake_gate_noise: 0.0
+    benchmark_static_routing: true
+    gate_precision: float32
+    rope_fusion: false
+
+distributed:
+  strategy: fsdp2
+  ep_size: 64
+  cp_size: 2
+  tp_size: 1
+  pp_size: 1
+  sequence_parallel: false
+  activation_checkpointing: false
+  reshard_after_forward: true
+  moe:
+    reshard_after_forward: true
+
+checkpoint:
+  enabled: false
+
+# Keep the native FP32 logits and its final softcap of 30 before cross entropy.
+loss_fn:
+  _target_: nemo_automodel.components.loss.masked_ce.MaskedCrossEntropy
+  reduction: sum
+
+# GPT mock rows contain four variable-length documents with independent shifted labels.
+dataset:
+  _target_: datasets.load_from_disk
+  dataset_path: data/beam_mock_8192
+
+packed_sequence:
+  packed_sequence_size: 8192
+  packing_strategy: thd
+  prepacked: true
+
+dataloader:
+  _target_: torchdata.stateful_dataloader.StatefulDataLoader
+  collate_fn: nemo_automodel.components.datasets.utils.packed_sequence_thd_collater
+  shuffle: false
+  num_workers: 0
+  pin_memory: true
+
+# Store the low 16 bits alongside BF16 weights to reconstruct the FP32 master. Keep both moments FP32.
+optimizer:
+  _target_: transformer_engine.pytorch.optimizers.FusedAdam
+  lr: 5.0e-6
+  betas: [0.9, 0.95]
+  eps: 1.0e-8
+  weight_decay: 0.1
+  adam_w_mode: true
+  master_weights: true
+  master_weight_dtype: float32
+  store_param_remainders: true
+  exp_avg_dtype: float32
+  exp_avg_sq_dtype: float32
+
+lr_scheduler:
+  lr_decay_style: constant
+
+clip_grad_norm:
+  max_norm: 1.0
+  backend: triton
+
+prewarm:
+  comm_groups: true
+  cublas_backward: true
+
+ci:
+  nemo_ci_schedule: skipped
+  cluster_tag: gb200
+  recipe_owner: HuiyingLi
+  nodes: 16
+  nproc_per_node: 4
+  time: "00:30:00"
+  env_vars:
+    SBATCH_SEGMENT_SIZE: "16"
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+  perf_testing:
+    schedule: disabled
+    fake_balanced_gate: true
+    benchmark_static_routing: true
+    dispatcher_equal_token_counts: true
+    warmup_steps: 3
