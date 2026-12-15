@@ -266,6 +266,7 @@ def _attention_forward(
 
 
 def _validate_backend(self: nn.Module, attn_implementation: str) -> None:
+    del self
     if attn_implementation != "flash_attention_2":
         raise ValueError("Packed DeciLM currently requires flash_attention_2")
 

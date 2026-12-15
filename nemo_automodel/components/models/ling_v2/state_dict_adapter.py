@@ -113,7 +113,7 @@ class BailingMoeV2StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapt
         self,
         hf_state_dict: dict[str, Any],
         device_mesh: Optional["DeviceMesh"] = None,
-        **kwargs,
+        **_kwargs,
     ) -> dict[str, Any]:
         for key in hf_state_dict.keys():
             if ".mlp.experts." in key and key.endswith(".weight"):

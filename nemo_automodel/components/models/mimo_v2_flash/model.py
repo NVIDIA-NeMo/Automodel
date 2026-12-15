@@ -252,6 +252,7 @@ class MiMoV2FlashRotaryEmbedding(nn.Module):
         partial_rotary_factor: float = 1.0,
         dtype: torch.dtype = torch.bfloat16,
     ):
+        del dtype
         super().__init__()
         rotary_dim = int(head_dim * partial_rotary_factor)
         rotary_dim = rotary_dim - (rotary_dim % 2)
@@ -772,6 +773,7 @@ class MiMoV2FlashModel(nn.Module):
         position_ids: torch.Tensor,
         cache_position: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
+        del cache_position
         batch_size, seq_len = inputs_embeds.shape[:2]
         if isinstance(attention_mask, dict):
             full = attention_mask.get("full_attention")

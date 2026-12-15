@@ -528,6 +528,7 @@ class HYV4FlashForCausalLM(HFCheckpointingMixin, PreTrainedModel, MoEFSDPSyncMix
         ``batch`` holds full tensors [batch, global_sequence]; the returned model-owned sharder yields local token
         tensors of shape [1, padded_global_sequence / cp_size]. ``num_chunks`` is unused: this model uses one chunk.
         """
+        del num_chunks, batch
         return {
             "cp_sharder": ContextParallelSharder(
                 shard_batch=partial(

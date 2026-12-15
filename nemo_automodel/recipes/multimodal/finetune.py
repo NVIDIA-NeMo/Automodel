@@ -724,6 +724,7 @@ class FinetuneRecipeForMultimodal(BaseRecipe):
         the model forward, then composes ``ce + mse`` reductions into one
         microbatch loss.
         """
+        del idx, num_batches
         data = self._prepare_batch(batch)
 
         # Stage 2: VAE encode raw images -> latents BEFORE model forward.

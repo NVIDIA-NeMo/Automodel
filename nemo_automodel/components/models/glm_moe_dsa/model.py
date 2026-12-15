@@ -513,6 +513,7 @@ class GlmMoeDsaForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
             batch: The batch dict.
             num_chunks: Number of chunks for load-balanced CP sharding.
         """
+        del batch
         from functools import partial  # noqa: PLC0415
 
         from nemo_automodel.components.distributed.context_parallel.sharder import (  # noqa: PLC0415

@@ -332,6 +332,7 @@ def _run_gemma4_flex_chunk(
         ):
 
             def cp_mask(batch_idx, head_idx, q_idx, kv_idx):
+                del head_idx
                 same_vision_group = None
                 if use_vision_bidirectional:
                     q_group = vision_group_ids_q[batch_idx, q_idx]
@@ -357,6 +358,7 @@ def _run_gemma4_flex_chunk(
         else:
 
             def cp_mask(batch_idx, head_idx, q_idx, kv_idx):
+                del head_idx, batch_idx
                 return _base_gemma4_cp_mask(attention_module, ctx, q_idx, kv_idx, kv_global_start)
 
             block_mask_batch = None
@@ -1340,6 +1342,7 @@ def _install_gemma4_cp_ring_sdpa(attention_module: torch.nn.Module, cp_mesh) -> 
         return args, kwargs
 
     def _post_hook(module, inputs, output):
+        del output, inputs
         module._cp_manual_metadata = {}
         F_module.scaled_dot_product_attention = original_sdpa
 

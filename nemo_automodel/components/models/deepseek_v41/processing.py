@@ -365,6 +365,7 @@ class DeepseekV41Processor(ProcessorMixin):
             pixel_values [all_patches, 3, patch_size, patch_size] and integer
             image_grid_hws [images, 2] when retained image spans are present.
         """
+        del do_sample_frames
         if videos:
             raise ValueError("DeepSeek V4.1 supports images, not video inputs")
         if return_tensors not in (None, "pt"):

@@ -1150,6 +1150,7 @@ class Checkpointer:
                 parameters that are absent from the checkpoint instead of requiring an exact key match.
         """
         # Validate checkpoint directory
+        del use_checkpoint_id
         if not os.path.exists(model_path) and not is_cloud_path(model_path):
             raise FileNotFoundError(f"Model path {model_path} does not exist")
         model_state = ModelState(

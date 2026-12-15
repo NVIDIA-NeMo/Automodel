@@ -438,6 +438,7 @@ class FlintForCausalLM(HFCheckpointingMixin, PreTrainedModel, MoEFSDPSyncMixin):
         Raises:
             ValueError: A vocabulary resize or padding operation is requested.
         """
+        del mean_resizing
         if new_num_tokens is not None or pad_to_multiple_of is not None:
             raise ValueError(
                 "Flint's baseline uses a fixed checkpoint vocabulary; token embedding resizing is unsupported"

@@ -90,7 +90,7 @@ class Qwen2_5OmniStateDictAdapter(StateDictAdapter):
         state_dict: dict[str, Any],
         exclude_key_regex: str | None = None,
         quantization: bool = False,
-        **kwargs,
+        **_kwargs,
     ) -> dict[str, Any]:
         """Rename native keys to the HF Qwen2.5-Omni checkpoint names.
 
@@ -102,6 +102,7 @@ class Qwen2_5OmniStateDictAdapter(StateDictAdapter):
         Returns:
             The same values under their HF checkpoint names.
         """
+        del quantization
         hf_state_dict = {self._to_hf_key(k): v for k, v in state_dict.items()}
 
         if exclude_key_regex:
@@ -113,7 +114,7 @@ class Qwen2_5OmniStateDictAdapter(StateDictAdapter):
         self,
         hf_state_dict: dict[str, Any],
         device_mesh: Any | None = None,
-        **kwargs,
+        **_kwargs,
     ) -> dict[str, Any]:
         """Rename HF Qwen2.5-Omni checkpoint keys to native keys.
 
@@ -124,6 +125,7 @@ class Qwen2_5OmniStateDictAdapter(StateDictAdapter):
         Returns:
             The thinker's values under native names, without talker, token2wav and deleted keys.
         """
+        del device_mesh
         out: dict[str, Any] = {}
         saw_thinker = False
         for key, value in hf_state_dict.items():
@@ -224,4 +226,5 @@ class Qwen2_5OmniStateDictAdapter(StateDictAdapter):
         Returns:
             Target-module name in the layout the exported tensors use.
         """
+        del v4_compatible
         return self._add_thinker_prefix(name) if self._uses_thinker_prefix else name

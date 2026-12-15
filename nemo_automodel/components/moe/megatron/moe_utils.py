@@ -595,6 +595,7 @@ def weighted_bias_quick_geglu_impl(
         linear_offset: float
         output: [num_selected_experts * seq_len, hidden_size]
     """
+    del alpha
     ori_shape = input.shape
     assert len(ori_shape) in [2, 3], f"Input shape must be of length 2 or 3, but got {ori_shape=}"
     if clamp_value is not None:

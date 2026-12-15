@@ -51,6 +51,7 @@ class RankFilter(logging.Filter):
             bool: True if the log record should be logged, False otherwise.
         """
         # TODO(@akoumparouli): make this PP aware.
+        del record
         if "RANK" in os.environ:
             rank = int(os.environ["RANK"])
             # permantly disable logging for rank != 0

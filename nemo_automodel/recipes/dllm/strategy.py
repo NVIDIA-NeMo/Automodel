@@ -194,14 +194,17 @@ class MDLMStrategy(DLLMStrategy):
     """
 
     def create_loss_fn(self, dllm_cfg: dict) -> nn.Module:
+        del dllm_cfg
         return MDLMCrossEntropyLoss()
 
     def apply_corruption(
         self, input_ids, loss_mask, mask_token_id, *, eps, block_size, half_life_ratio, generator=None
     ):
+        del half_life_ratio, block_size
         return corrupt_uniform(input_ids, loss_mask, mask_token_id, eps=eps, generator=generator)
 
     def prepare_batch(self, batch, noisy_input_ids, noise_mask, clean_input_ids):
+        del clean_input_ids, noise_mask
         batch["input_ids"] = noisy_input_ids
         batch.pop("attention_mask", None)  # MDLM models are bidirectional
         return batch
@@ -343,6 +346,7 @@ class SCDDStrategy(DLLMStrategy):
         return noisy_input_ids, noise_mask, p_mask
 
     def prepare_batch(self, batch, noisy_input_ids, noise_mask, clean_input_ids):
+        del clean_input_ids, noise_mask
         batch["input_ids"] = noisy_input_ids
         batch.pop("attention_mask", None)  # SCDD models are bidirectional
         return batch
@@ -382,6 +386,7 @@ class HybridStrategy(DLLMStrategy):
         )
 
     def prepare_batch(self, batch, noisy_input_ids, noise_mask, clean_input_ids):
+        del noisy_input_ids
         batch["input_ids"] = clean_input_ids
         batch["masked_indices"] = noise_mask
         batch.pop("attention_mask", None)
@@ -445,6 +450,7 @@ class IDLMStrategy(DLLMStrategy):
     ):
         # `generator` is accepted for interface compatibility but unused: all-masked
         # corruption is deterministic.
+        del generator, half_life_ratio, block_size, eps
         return corrupt_all_masked(input_ids, loss_mask, mask_token_id)
 
     def prepare_batch(self, batch, noisy_input_ids, noise_mask, clean_input_ids):
@@ -456,6 +462,7 @@ class IDLMStrategy(DLLMStrategy):
         :class:`DLLMStrategy`; assigning the noisy ids matches what the base
         MDLM path would do if a future edit re-enabled that route.
         """
+        del clean_input_ids, noise_mask
         batch["input_ids"] = noisy_input_ids
         return batch
 
@@ -472,6 +479,7 @@ class IDLMStrategy(DLLMStrategy):
         is_train: bool = True,
     ) -> None:
         """I-DLM microbatch: single ``[x_t | x_0]`` forward + two-CE loss."""
+        del num_ar_tokens
         device = recipe.dist_env.device
         batch = {k: v.to(device, non_blocking=True) if isinstance(v, torch.Tensor) else v for k, v in batch.items()}
 
@@ -543,6 +551,7 @@ class IDLMStrategy(DLLMStrategy):
         Returns:
             A context manager covering both the forward and the backward pass.
         """
+        del noisy_input_ids, model
         return nullcontext()
 
     def _compute_loss(
@@ -731,6 +740,7 @@ class UnoStrategy(IDLMStrategy):
         Returns:
             ``(noisy_input_ids, noise_mask, p_mask)``, each a Tensor of shape [batch, sequence].
         """
+        del half_life_ratio, block_size, eps, mask_token_id
         if self._noise_high is None:
             raise RuntimeError("UnoStrategy.apply_corruption must run inside pre_step, which sets the noise range.")
         return corrupt_uniform_random(
@@ -762,6 +772,7 @@ class UnoStrategy(IDLMStrategy):
         seq_len: int,
         num_diffusion_tokens: int,
     ) -> DLLMLossOutput:
+        del clean_input_ids
         return recipe.dllm_loss_fn(
             logits, noise_mask, valid_mask, seq_len=seq_len, num_diffusion_tokens=num_diffusion_tokens
         )
@@ -828,6 +839,7 @@ class DFlashStrategy(DLLMStrategy):
         return "dllm_loss"
 
     def create_loss_fn(self, dllm_cfg: dict) -> nn.Module:
+        del dllm_cfg
         return MDLMCrossEntropyLoss()  # placeholder; real loss is self.dflash_loss_fn
 
     # ------------------------------------------------------------------
@@ -840,9 +852,11 @@ class DFlashStrategy(DLLMStrategy):
     ):
         # generator is accepted for signature parity with the base/other strategies
         # (the recipe passes it unconditionally); DFlash draws from the global RNG.
+        del generator, half_life_ratio, block_size
         return corrupt_uniform(input_ids, loss_mask, mask_token_id, eps=eps)
 
     def prepare_batch(self, batch, noisy_input_ids, noise_mask, clean_input_ids):
+        del clean_input_ids, noise_mask, noisy_input_ids
         return batch
 
     # ------------------------------------------------------------------
@@ -1165,6 +1179,7 @@ class DFlashStrategy(DLLMStrategy):
         is_train: bool = True,
     ) -> None:
         """DFlash microbatch: draft forward + decay loss + (optional) backward."""
+        del num_ar_tokens
         device = recipe.dist_env.device
         batch = {k: v.to(device, non_blocking=True) if isinstance(v, torch.Tensor) else v for k, v in batch.items()}
 
@@ -1366,6 +1381,7 @@ class BlockDiffusionStrategy(DLLMStrategy):
     def apply_corruption(
         self, input_ids, loss_mask, mask_token_id, *, eps, block_size, half_life_ratio, generator=None
     ):
+        del half_life_ratio, block_size, mask_token_id
         if self._vocab_size is None:
             raise ValueError(
                 "BlockDiffusionStrategy requires dllm.vocab_size to be set in the config "
@@ -1416,6 +1432,7 @@ class BlockDiffusionStrategy(DLLMStrategy):
         # and builds the block-causal ``decoder_attention_mask`` — that slicing
         # lives in the recipe because it must also reshape the loss tensors,
         # which are not visible here.
+        del noise_mask
         batch["input_ids"] = clean_input_ids
         batch["canvas_ids"] = noisy_input_ids
         batch.pop("attention_mask", None)

@@ -426,6 +426,7 @@ class MiniMaxM3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter)
             One direct-load part followed by one part per quantized native
             parameter, or None for earlier BF16/MXFP8 checkpoints.
         """
+        del device_mesh
         if not self._nvfp4_experts:
             return None
         return self._iter_mixed_checkpoint_parts(model_state_dict)
@@ -587,7 +588,7 @@ class MiniMaxM3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter)
         self,
         hf_state_dict: dict[str, torch.Tensor],
         device_mesh: Optional["DeviceMesh"] = None,
-        **kwargs,
+        **_kwargs,
     ) -> dict[str, torch.Tensor]:
         """Convert an HF checkpoint to native format (operates in-place to limit peak memory)."""
         moe_detected = False
@@ -776,6 +777,7 @@ class MiniMaxM3VLStateDictAdapter(StateDictAdapter):
         Returns:
             Complete, bounded M3.1 load parts, or None for earlier checkpoints.
         """
+        del device_mesh
         if not self.text_adapter._nvfp4_experts:
             return None
         return self._iter_mixed_checkpoint_parts(model_state_dict)
@@ -921,7 +923,7 @@ class MiniMaxM3DSparkStateDictAdapter(StateDictAdapter):
         self,
         hf_state_dict: dict[str, Any],
         device_mesh: DeviceMesh | None = None,
-        **kwargs: Any,
+        **_kwargs: Any,
     ) -> dict[str, Any]:
         """Rename released draft tensors to native names.
 
@@ -941,6 +943,7 @@ class MiniMaxM3DSparkStateDictAdapter(StateDictAdapter):
         Raises:
             ValueError: A scale has no matching weight, or an FP8 weight has no scale.
         """
+        del device_mesh
         native: dict[str, Any] = {}
         for key in [key for key in hf_state_dict if not key.endswith("_scale_inv")]:
             value = hf_state_dict.pop(key)

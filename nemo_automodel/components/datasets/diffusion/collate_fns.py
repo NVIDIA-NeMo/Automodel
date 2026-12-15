@@ -328,6 +328,7 @@ def collate_fn_video(batch: List[Dict], model_type: str = "wan") -> Dict:
         Dict compatible with FlowMatchingPipeline.step()
     """
     # Verify all samples have the same bucket resolution
+    del model_type
     resolutions = [tuple(item["bucket_resolution"].tolist()) for item in batch]
     assert len(set(resolutions)) == 1, f"Mixed resolutions in batch: {set(resolutions)}"
 

@@ -263,6 +263,7 @@ class NemotronParseDecoder(MBartPreTrainedModel):
         output_hidden_states: bool | None = None,
         return_dict: bool | None = None,
     ) -> Union[Tuple, BaseModelOutputWithPastAndCrossAttentions]:
+        del past_key_values, use_cache
         output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
         output_hidden_states = (
             output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
@@ -416,7 +417,7 @@ class RadioWithNeck(nn.Module):
         make_external()
         self._radio_input_conditioner_externalized = True
 
-    def forward(self, pixel_values, output_attentions=False, output_hidden_states=False, return_dict=False, **kwargs):
+    def forward(self, pixel_values, output_attentions=False, output_hidden_states=False, return_dict=False, **_kwargs):
         """Encode document images into visual tokens.
 
         Args:
@@ -430,6 +431,7 @@ class RadioWithNeck(nn.Module):
         Returns:
             A DonutSwinModelOutput whose last_hidden_state has shape [batch, image_tokens, hidden].
         """
+        del return_dict, output_hidden_states, output_attentions
         self._externalize_radio_input_conditioner()
         if self.image_processor_normalizes:
             encoder_dtype = next(self.model_encoder.parameters()).dtype

@@ -65,6 +65,7 @@ class RicePatchEmbed(nn.Module):
         in_channels: int = 3,
         embed_dim: int = 1024,
     ) -> None:
+        del temporal_patch_size
         super().__init__()
         self.patch_size = patch_size
         # HF reference hard-codes temporal_patch_size=1; temporal stacking is done

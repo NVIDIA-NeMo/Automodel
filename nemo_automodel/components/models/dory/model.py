@@ -1769,6 +1769,7 @@ class DoryForCausalLM(
         Raises:
             ValueError: For packed (THD) input without ``backend.attn="te"``, or without ``position_ids``.
         """
+        del return_dict
         is_thd = kwargs.get("qkv_format") == "thd"
         if is_thd and self.backend.attn != "te":
             # Without TE attention the packs are not flattened and would fail later with a shape error.

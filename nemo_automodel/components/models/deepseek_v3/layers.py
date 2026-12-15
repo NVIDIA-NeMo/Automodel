@@ -246,6 +246,7 @@ class MLA(nn.Module):
         return x
 
     def init_weights(self, buffer_device: torch.device, init_std: float = 0.02):
+        del buffer_device
         linear_list = [
             self.kv_a_proj_with_mqa,
             self.kv_b_proj,

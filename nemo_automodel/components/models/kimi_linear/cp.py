@@ -325,6 +325,7 @@ def _document_causal_block_mask(
         return cached
 
     def mask_mod(batch_idx, head_idx, q_idx, kv_idx):
+        del head_idx
         q_doc = q_doc_ids[batch_idx, q_idx]
         kv_doc = kv_doc_ids[batch_idx, kv_idx]
         allowed = (kv_idx <= q_idx + q_global_start) & (q_doc == kv_doc) & (kv_doc > _PAD_DOC_ID)

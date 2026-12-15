@@ -182,6 +182,7 @@ class CPAwareGatedDeltaNet(Qwen3_5MoeGatedDeltaNet):
         Returns:
             GatedDeltaNet output of shape [batch, sequence, hidden].
         """
+        del cache_position
         from transformers.models.qwen3_5.modeling_qwen3_5 import apply_mask_to_padding_states
 
         batch_size, seq_len, hidden_dim = hidden_states.shape
@@ -419,6 +420,7 @@ class CPAwareGatedDeltaNet(Qwen3_5MoeGatedDeltaNet):
             local sequence layout as ``hidden_states``.
         """
         # Fast path: no CP → run HF forward with fp32-safe gate computation.
+        del cache_position, qkv_format
         if self._cp_mesh is None or self._cp_mesh.size() <= 1:
             return self._forward_no_cp(
                 hidden_states,
@@ -621,6 +623,7 @@ class CPAwareGatedDeltaNet(Qwen3_5MoeGatedDeltaNet):
             Local GatedDeltaNet output of shape ``[batch, local_sequence,
             hidden]`` in the same sequence layout as ``hidden_states``.
         """
+        del position_ids
         from fla.ops.cp import build_cp_context
         from fla.ops.gated_delta_rule import chunk_gated_delta_rule as fla_chunk_gated_delta_rule
 

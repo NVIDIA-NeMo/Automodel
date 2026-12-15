@@ -1144,6 +1144,7 @@ def _float32_rms_norm_sharding(x, weight, eps):
         Supported output/input placements on each mesh axis. Leading dimensions
         may be sharded; weight and the hidden dimension must be replicated.
     """
+    del eps, weight
     strategies = [([Replicate()], [Replicate(), Replicate(), None])]
     strategies.extend(([Shard(dim)], [Shard(dim), Replicate(), None]) for dim in range(x.ndim - 1))
     return strategies
@@ -1157,6 +1158,7 @@ def _float32_rms_norm_setup_context(ctx, inputs, output):
         inputs: Tuple containing x [..., hidden], weight [hidden], and eps.
         output: Tensor of shape [..., hidden] in x's dtype.
     """
+    del output
     x, weight, eps = inputs
     ctx.save_for_backward(x, weight)
     ctx.eps = eps

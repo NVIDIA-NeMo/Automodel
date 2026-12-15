@@ -98,6 +98,7 @@ def _wrap_logits_processors_for_eagle3(model) -> None:  # pragma: no cover - req
             aux_hidden_states: list | None = None,
             hidden_states_before_norm: torch.Tensor | None = None,
         ):
+            del input_ids
             lp = self.logits_processor
             # Force the extend forward down the decode branch so the patched
             # path below is taken for every position, matching SpecForge.

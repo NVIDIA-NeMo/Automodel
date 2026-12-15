@@ -54,6 +54,7 @@ def _inv32(Xb, i32, BC: tl.constexpr):
     s=4 (terms 0..31) is EXACT and a 5th step would multiply by I+X^32 = I.
     The 64x64 version needs terms 0..63, hence the 5 steps in the current code.
     Verified: s=4 -> err 1.6e-14 vs exact, s=3 -> 5.8e-5 (insufficient)."""
+    _ = BC
     P = Xb
     R = tl.where(i32[:, None] == i32[None, :], 1.0, 0.0) - P.to(tl.float32)
     for _s in tl.static_range(4):
@@ -97,6 +98,7 @@ def _prep(
     # i_h fastest a resident wave covers 3 chunks x ALL heads = full pages,
     # and the 96 sibling lanes of the [T,H] fp32 vectors (RQ/RK/BETA, stride
     # 384 B) now cover whole sectors instead of 4 useful bytes in 32.
+    _ = V
     i_h = tl.program_id(0)
     i_t = tl.program_id(1)
     t0 = tl.load(CS + i_t)

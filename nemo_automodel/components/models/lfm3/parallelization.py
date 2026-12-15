@@ -24,6 +24,7 @@ class Lfm3ModelParallelizer(ModelParallelizer):
 
     def _use_full_layer_activation_checkpointing(self, model: nn.Module) -> bool:
         """A decoder layer takes all its inputs as arguments and the model builds no cache in training."""
+        del model
         return True
 
 

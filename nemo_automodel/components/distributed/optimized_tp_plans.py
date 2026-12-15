@@ -364,6 +364,7 @@ def _parallelize_baichuan(
     would split it incorrectly) and NormHead (lm_head) is not nn.Linear
     (ColwiseParallel is unsupported).
     """
+    del model, sequence_parallel
     return cast(
         dict[str, ParallelStyle],
         {
@@ -379,6 +380,7 @@ def _parallelize_llama(
     sequence_parallel: bool = False,
 ) -> dict[str, ParallelStyle]:
     """Parallelizes a LlamaForCausalLM model across data and tensor parallel dimensions."""
+    del model
     base_model_tp_plan: dict[str, ParallelStyle] = {
         "model.embed_tokens": RowwiseParallel(input_layouts=Replicate()),
         "model.layers.*.self_attn.q_proj": ColwiseParallel(),
@@ -419,6 +421,7 @@ def _parallelize_ministral3(
     sequence_parallel: bool = False,
 ) -> dict[str, ParallelStyle]:
     """Parallelizes a Ministral3ForCausalLM model across data and tensor parallel dimensions."""
+    del model
     base_model_tp_plan: dict[str, ParallelStyle] = {
         "model.embed_tokens": VocabParallelEmbedding(input_layouts=Replicate()),
         "model.layers.*.self_attn.q_proj": ColwiseParallel(),
@@ -462,6 +465,7 @@ def _parallelize_nemotron_labs_diffusion(
     ``encoder.*`` (not ``model.*``) and the output head is ``diffusion_head``
     (not ``lm_head``).
     """
+    del model
     base_model_tp_plan: dict[str, ParallelStyle] = {
         "encoder.embed_tokens": VocabParallelEmbedding(input_layouts=Replicate()),
         "encoder.layers.*.self_attn.q_proj": ColwiseParallel(),
@@ -507,6 +511,7 @@ def _parallelize_mistral3_vlm(
     lives at ``model.language_model.{embed_tokens, layers.*}``; vision_tower
     and multi_modal_projector stay replicated across TP ranks.
     """
+    del model, sequence_parallel
     model_prefix = "model.language_model"
     base_model_tp_plan: dict[str, ParallelStyle] = {
         f"{model_prefix}.embed_tokens": VocabParallelEmbedding(input_layouts=Replicate()),
@@ -533,6 +538,7 @@ def _parallelize_muse_glimmer(
     MuseGlimmer has two KV heads, so the model strategy limits this complete
     Q/K/V-sharding plan to TP1 or TP2.
     """
+    del model
     if sequence_parallel:
         import warnings
 
@@ -563,6 +569,7 @@ def _parallelize_qwen(
 ) -> dict[str, ParallelStyle]:
     """Parallelizes a Qwen2/Qwen3 causal LM across data and tensor parallel dimensions."""
 
+    del model
     if sequence_parallel:
         base_model_tp_plan = {
             "lm_head": ColwiseParallel(
@@ -683,6 +690,7 @@ def _parallelize_phi3(
     model: Phi3ForCausalLM,
     sequence_parallel: bool = False,
 ) -> dict[str, ParallelStyle]:
+    del model, sequence_parallel
     base_model_tp_plan: dict[str, ParallelStyle] = {
         "model.embed_tokens": VocabParallelEmbedding(
             input_layouts=Replicate(),
@@ -752,6 +760,7 @@ def _parallelize_qwen3_5(
     text_model_path: str,
 ) -> dict[str, ParallelStyle]:
     """Use the text decoder's projection plan and retain vocab-sharded logits."""
+    del sequence_parallel
     from nemo_automodel.components.distributed.parallelizer import translate_to_torch_parallel_style
 
     text_config = model.config.get_text_config()
@@ -794,6 +803,7 @@ def _parallelize_falcon_h1(
     parallel Mamba2 branch emits non-sequence-parallel activations that cannot be
     combined with sequence-parallel attention outputs.
     """
+    del model, sequence_parallel
     return cast(
         Dict[str, ParallelStyle],
         {

@@ -353,6 +353,7 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
         Default is a no-op; ``block_diffusion`` overrides this to attach the
         block-causal attention masks and canvas position ids.
         """
+        del loss_mask, clean_input_ids
         return batch
 
     def _forward_backward_step(
@@ -464,6 +465,7 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
         masks — otherwise the losses are divided by tokens that cannot contribute and
         are silently under-scaled.
         """
+        del batches
         if self.dllm_strategy.normalization_mode == "noise":
             num_diffusion_tokens = num_noise_tokens
         else:
@@ -861,6 +863,7 @@ class DiffusionGemmaSFTRecipe(DiffusionLMSFTRecipe):
         microbatch's window once here (caching it on the batch so the forward reuses
         the *same* step-seeded block selection) and sum the actually-scored tokens.
         """
+        del num_supervised_tokens, num_noise_tokens
         device = self.dist_env.device
         num_diffusion = 0
         num_ar = 0

@@ -112,6 +112,7 @@ def _attn_res_fwd_kernel(
     C: tl.constexpr,
 ):
     """One token per program: scores, softmax and weighted sum over NB block entries + the prefix row."""
+    _ = T
     t = tl.program_id(0).to(tl.int64)
     offs_b = tl.arange(0, NB_PAD)
     valid = offs_b <= NB
@@ -198,6 +199,7 @@ def _attn_res_bwd_coef_kernel(
     coefficient on the score weight) and c_x_j = -ds_j * a_j * r_j^3 / H (the coefficient on x_j),
     so that dx_j = p_j * g + c_sw_j * sw + c_x_j * x_j.
     """
+    _ = T
     t = tl.program_id(0).to(tl.int64)
     offs_b = tl.arange(0, NB_PAD)
     valid = offs_b <= NB

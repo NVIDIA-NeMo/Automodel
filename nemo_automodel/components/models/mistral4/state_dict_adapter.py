@@ -233,8 +233,9 @@ class Mistral4StateDictAdapter(StateDictAdapter):
         self,
         hf_state_dict: dict[str, Any],
         device_mesh: DeviceMesh | None = None,
-        **kwargs,
+        **_kwargs,
     ) -> dict[str, Any]:
+        del device_mesh
         state_dict = self._strip_prefix(hf_state_dict)
         state_dict = _dequantize_state_dict(state_dict, self.dtype)
         state_dict = _convert_aggregated_experts(state_dict)
@@ -376,7 +377,7 @@ class Mistral4MultimodalStateDictAdapter(StateDictAdapter):
         self,
         hf_state_dict: dict[str, Any],
         device_mesh: DeviceMesh | None = None,
-        **kwargs,
+        **_kwargs,
     ) -> dict[str, Any]:
         """Convert HF checkpoint to native format.
 
@@ -385,6 +386,7 @@ class Mistral4MultimodalStateDictAdapter(StateDictAdapter):
         2. Dequantize FP8 weights (text model only; vision/projector are not quantized)
         3. Convert aggregated expert weights to native format
         """
+        del device_mesh
         state_dict = self._remap_keys_from_hf(hf_state_dict)
         state_dict = _dequantize_state_dict(state_dict, self.dtype)
         state_dict = _convert_aggregated_experts(state_dict)

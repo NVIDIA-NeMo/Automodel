@@ -717,6 +717,7 @@ class TrainDFlashRecipe(SpecDecodeRecipeBase):
         on the same device as ``metrics.loss`` so they can participate in the
         same ordered distributed SUM reductions.
         """
+        del metrics
         return {}
 
     def _empty_extra_eval_metric_sums(self) -> dict[str, list[torch.Tensor]]:

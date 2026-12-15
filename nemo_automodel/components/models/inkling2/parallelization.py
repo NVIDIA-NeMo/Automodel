@@ -168,6 +168,7 @@ class Inkling2Parallelizer(ModelParallelizer):
 
     def _use_full_layer_activation_checkpointing(self, model: nn.Module) -> bool:
         """Residual histories are explicit immutable inputs to each decoder layer."""
+        del model
         return True
 
     # Concretize the base hook's untyped **kwargs to its FSDP call contract.

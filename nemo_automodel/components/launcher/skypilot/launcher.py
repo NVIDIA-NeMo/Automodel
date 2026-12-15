@@ -91,6 +91,7 @@ class SkyPilotLauncher(Launcher):
         launcher_config: Dict[str, Any],
         extra_args: List[str] | None = None,
     ) -> int:
+        del config_path
         from nemo_automodel.components.launcher.skypilot.utils import submit_skypilot_job
 
         skypilot_cfg = dict(launcher_config)

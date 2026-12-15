@@ -108,7 +108,7 @@ def build_mock_vlm_dataset(
     responses: List[str] | None = None,
     max_length: int | None = None,
     seed: int = 0,
-    **kwargs,
+    **_kwargs,
 ) -> list:
     """Build a mock VLM dataset in Automodel conversation format.
 

@@ -298,6 +298,7 @@ class SketchState:
 
     def forward_hook(self, module: nn.Module, inputs: tuple[Tensor, ...], output: Tensor) -> Tensor | None:
         """Project the layer input and register the sketch accumulation for backward."""
+        del module
         if not torch.is_grad_enabled():
             return None
         if not output.requires_grad:
@@ -310,6 +311,7 @@ class SketchState:
 
     def expert_pre_hook(self, module: nn.Module, inputs: tuple[Tensor, ...]) -> None:
         """Swap the fused expert weight for a view whose gradient is projected."""
+        del inputs
         if not torch.is_grad_enabled():
             return
         if self.swapped_weight is not None:
@@ -332,6 +334,7 @@ class SketchState:
 
     def expert_post_hook(self, module: nn.Module, inputs: tuple[Tensor, ...], output: Any) -> None:
         """Restore the real parameter after the fused expert forward."""
+        del output, inputs
         if self.swapped_weight is not None:
             cast(dict[str, Tensor | None], module._parameters)[self.weight_name] = self.swapped_weight
             self.swapped_weight = None

@@ -310,7 +310,7 @@ class SiglipFlashAttention2(SiglipAttention):
         sin_h: torch.Tensor | None = None,
         cos_w: torch.Tensor | None = None,
         sin_w: torch.Tensor | None = None,
-        **kwargs,
+        **_kwargs,
     ) -> torch.Tensor:
         total_q_len, _ = hidden_states.size()
 

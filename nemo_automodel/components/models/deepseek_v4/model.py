@@ -493,6 +493,7 @@ class DeepseekV4HashGate(nn.Module):
             Weights in the input dtype and integer expert indices, each shaped
             [tokens, topk], followed by None for auxiliary loss.
         """
+        del token_mask, cp_mesh
         import torch.nn.functional as F
 
         input_ids = self._pending_input_ids
@@ -1453,6 +1454,7 @@ class DeepseekV4ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         embeds internally, so (unlike VLM models) this does not pre-embed --
         it leaves ``input_ids`` for the sharding callable.
         """
+        del batch, num_chunks
         from functools import partial  # noqa: PLC0415
 
         from nemo_automodel.components.distributed.context_parallel.sharder import (  # noqa: PLC0415

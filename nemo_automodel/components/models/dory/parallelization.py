@@ -218,6 +218,7 @@ class DoryModelParallelizer(ModelParallelizer):
         Returns:
             Always ``True``.
         """
+        del model
         return True
 
     def _validate_tp_mesh(self, model: nn.Module, tp_mesh: DeviceMesh) -> None:

@@ -47,17 +47,17 @@ _NEMO_TO_HF_RULES = [
 class LlavaOneVisionStateDictAdapter(StateDictAdapter):
     _supports_low_memory_dcp_load = True
 
-    def __init__(self, config: Any = None, **kwargs):
+    def __init__(self, config: Any = None, **_kwargs):
         self.config = config
 
-    def from_hf(self, hf_state_dict: dict[str, Any], **kwargs) -> dict[str, Any]:
+    def from_hf(self, hf_state_dict: dict[str, Any], **_kwargs) -> dict[str, Any]:
         return {_rename(k, _HF_TO_NEMO_RULES): v for k, v in hf_state_dict.items()}
 
     def to_hf(
         self,
         state_dict: dict[str, Any],
         exclude_key_regex: str | None = None,
-        **kwargs,
+        **_kwargs,
     ) -> dict[str, Any]:
         exclude = re.compile(exclude_key_regex) if exclude_key_regex else None
         out: dict[str, Any] = {}
@@ -67,7 +67,7 @@ class LlavaOneVisionStateDictAdapter(StateDictAdapter):
             out[_rename(fqn, _NEMO_TO_HF_RULES)] = tensor
         return out
 
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **_kwargs) -> list[tuple[str, Any]]:
         return [(_rename(fqn, _NEMO_TO_HF_RULES), tensor)]
 
 

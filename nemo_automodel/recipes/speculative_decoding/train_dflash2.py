@@ -106,6 +106,7 @@ class TrainDFlash2Recipe(TrainDFlashRecipe):
 
     def _log_extra_train_metrics(self, epoch_idx: int) -> None:
         """Log the DFlash 2 diagnostics for the most recent step (rank-0 local)."""
+        del epoch_idx
         m = getattr(self, "_last_dflash2_metrics", None)
         if m is None:
             return

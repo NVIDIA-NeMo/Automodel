@@ -186,6 +186,7 @@ class BaseVideoProcessor(BaseModelProcessor):
         Returns:
             True if verification passes, False otherwise
         """
+        del models, device
         try:
             # Basic sanity checks
             if torch.isnan(latent).any():

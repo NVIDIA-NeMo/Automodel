@@ -161,6 +161,7 @@ class BaseModelProcessor(ABC):
         The default is the resolution of ``bucket``, the calculator's best bucket for the image. Override for
         models trained on a fixed resolution set.
         """
+        del height, width
         return tuple(bucket["resolution"])
 
     def preprocess_image(self, image: Image.Image) -> torch.Tensor:

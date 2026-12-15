@@ -367,6 +367,7 @@ class GroupedExpertsLoRA(GroupedExperts):
         out_dim]; adapter A/B tensors are [experts, in_dim, rank] and
         [experts, rank, out_dim]. The optional callback preserves [tokens, hidden].
         """
+        del n_local_experts
         output_shape = (
             (x.shape[0], weights.shape[1], x.shape[1]) if self.config.apply_router_weight_after_down else x.shape
         )

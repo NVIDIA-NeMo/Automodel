@@ -108,7 +108,7 @@ class _InklingShortConvolutionFP32(nn.Module):
         hidden_states: torch.Tensor,
         past_key_values: Any | None = None,
         conv_mask: torch.Tensor | None = None,
-        **kwargs: Any,
+        **_kwargs: Any,
     ) -> torch.Tensor:
         """Apply the causal short convolution with a residual connection.
 
@@ -210,6 +210,7 @@ def build_inkling_moe_config(text_config, backend: BackendConfig) -> MoEConfig:
     Returns:
         MoEConfig: Configuration for the routed grouped experts.
     """
+    del backend
     model_dtype = get_dtype(getattr(text_config, "torch_dtype", None), torch.bfloat16)
     return MoEConfig(
         dim=text_config.hidden_size,

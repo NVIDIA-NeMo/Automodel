@@ -151,6 +151,7 @@ class MiniMaxM2Attention(nn.Module):
         return self.o_proj(out.flatten(flatten_dim))
 
     def init_weights(self, buffer_device: torch.device, init_std: float = 0.02):
+        del buffer_device
         linear_list = [self.q_proj, self.k_proj, self.v_proj, self.o_proj]
         for linear in linear_list:
             nn.init.trunc_normal_(linear.weight, mean=0.0, std=init_std)

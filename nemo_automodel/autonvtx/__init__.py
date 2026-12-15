@@ -35,7 +35,7 @@ def _add_nvtx_hooks(model, name, add_backward_hooks=True):
     if hasattr(model, "_nvtx_patched"):
         return
 
-    def push_fwd(module, *args, **kwargs):
+    def push_fwd(module, *_args, **_kwargs):
         if name in _get_active_ranges():
             module._nvtx_skipped = True
             return
@@ -43,7 +43,7 @@ def _add_nvtx_hooks(model, name, add_backward_hooks=True):
         _get_active_ranges().add(name)
         torch.cuda.nvtx.range_push(name)
 
-    def pop_fwd(module, *args, **kwargs):
+    def pop_fwd(module, *_args, **_kwargs):
         if getattr(module, "_nvtx_skipped", True) or name not in _get_active_ranges():
             return
         torch.cuda.nvtx.range_pop()
@@ -58,6 +58,7 @@ def _add_nvtx_hooks(model, name, add_backward_hooks=True):
     if add_backward_hooks:
 
         def push_bwd(module, grad_input):
+            del grad_input
             if name in _get_active_ranges():
                 module._nvtx_skipped = True
                 return
@@ -66,6 +67,7 @@ def _add_nvtx_hooks(model, name, add_backward_hooks=True):
             torch.cuda.nvtx.range_push(name)
 
         def pop_bwd(module, grad_input, grad_output):
+            del grad_output, grad_input
             if getattr(module, "_nvtx_skipped", False):
                 return
             torch.cuda.nvtx.range_pop()

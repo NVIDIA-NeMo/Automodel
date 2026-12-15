@@ -225,8 +225,9 @@ def vision_attention_flash(q, k, v, q_cu_seqlens, k_cu_seqlens, max_seqlen_q=Non
     return attn_out.flatten(start_dim=-2)
 
 
-def vision_attention_sdpa(q, k, v, q_cu_seqlens, k_cu_seqlens, **kwargs):
+def vision_attention_sdpa(q, k, v, q_cu_seqlens, k_cu_seqlens, **_kwargs):
     """SDPA attention for vision."""
+    del k_cu_seqlens
     seq_length = q.shape[0]
     attention_mask = torch.zeros([1, seq_length, seq_length], device=q.device, dtype=torch.bool)
     for i in range(1, len(q_cu_seqlens)):
@@ -549,6 +550,7 @@ class DeepSeekV3RotaryEmbeddingAdapter:
         return self._parent.freqs_cis
 
     def __call__(self, hidden_states: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
+        del hidden_states
         freqs = self.freqs_cis
         if freqs is None:
             raise RuntimeError("freqs_cis is None on parent module.")
@@ -1078,6 +1080,7 @@ class KimiK25VLForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
             carrying the optional scalar loss and, when requested, final hidden
             states [batch, post_expansion_sequence, hidden].
         """
+        del past_key_values, use_cache, output_attentions
         output_hidden_states = (
             output_hidden_states
             if output_hidden_states is not None
@@ -1145,6 +1148,7 @@ class KimiK25VLForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
 
     @torch.no_grad()
     def initialize_weights(self, buffer_device=None, dtype=torch.bfloat16):
+        del dtype
         self.model.language_model.init_weights(buffer_device=buffer_device)
 
 

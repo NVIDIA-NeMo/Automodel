@@ -93,6 +93,7 @@ class Buffer:
                 otherwise, the resources will be released by the destructor.
                 Note: Releasing resources in the destructor may cause Python's exception handling process to hang.
         """
+        del num_qps_per_rank, allow_nvlink_for_low_latency_mode, allow_mnnvl
         if "LOCAL_RANK" in os.environ:
             device_index = int(os.environ["LOCAL_RANK"])
         else:

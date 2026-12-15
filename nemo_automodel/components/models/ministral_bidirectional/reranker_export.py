@@ -41,7 +41,7 @@ class Mistral3RerankerStateDictAdapter(StateDictAdapter):
         """Map the current head name to the name used by older training checkpoints."""
         return {"language_model.score.weight": "score.weight"}
 
-    def to_hf(self, state_dict: dict[str, torch.Tensor], **kwargs: Any) -> dict[str, torch.Tensor]:
+    def to_hf(self, state_dict: dict[str, torch.Tensor], **_kwargs: Any) -> dict[str, torch.Tensor]:
         """Rename the native scoring head without changing tensor values.
 
         Args:
@@ -54,7 +54,7 @@ class Mistral3RerankerStateDictAdapter(StateDictAdapter):
         return {"language_model.score.weight" if k == "score.weight" else k: v for k, v in state_dict.items()}
 
     def from_hf(
-        self, hf_state_dict: dict[str, torch.Tensor], device_mesh: "DeviceMesh | None" = None, **kwargs: Any
+        self, hf_state_dict: dict[str, torch.Tensor], device_mesh: "DeviceMesh | None" = None, **_kwargs: Any
     ) -> dict[str, torch.Tensor]:
         """Restore the native head name, accepting legacy score.weight checkpoints too.
 
@@ -66,6 +66,7 @@ class Mistral3RerankerStateDictAdapter(StateDictAdapter):
         Returns:
             Native names mapped to the same tensors, preserving device, dtype and distributed placements.
         """
+        del device_mesh
         return {
             "score.weight" if k == "language_model.score.weight" else k: v
             for k, v in hf_state_dict.items()
@@ -88,7 +89,7 @@ class Mistral3RerankerStateDictAdapter(StateDictAdapter):
         return {"language_model.score.weight": dtype_names[weight.dtype]}
 
     def convert_single_tensor_to_hf(
-        self, fqn: str, tensor: torch.Tensor, **kwargs: Any
+        self, fqn: str, tensor: torch.Tensor, **_kwargs: Any
     ) -> list[tuple[str, torch.Tensor]]:
         """Rename one parameter without gathering or copying it.
 
@@ -117,6 +118,7 @@ class Mistral3RerankerMetadataExporter:
 
     def validate(self, *, tokenizer: PixtralProcessor, original_model_path: str | None) -> None:
         """Validate the export and collectively snapshot the small trained head before rank-zero I/O."""
+        del original_model_path
         if self.model.config.pooling != "avg":
             raise ValueError("Portable Mistral3 reranker export requires mean pooling (pooling=avg).")
         if not isinstance(tokenizer, PixtralProcessor) or not tokenizer.chat_template:
@@ -159,6 +161,7 @@ class Mistral3RerankerMetadataExporter:
         self, *, hf_metadata_dir: str, tokenizer: PixtralProcessor, original_model_path: str | None, v4_compatible: bool
     ) -> None:
         """Save a Transformer/Pooling/Dense chain using the snapshot from this checkpoint step."""
+        del v4_compatible, tokenizer
         if self.dense_weight is None or self.processor is None:
             raise RuntimeError("Reranker exporter must be validated on every rank before saving.")
         directory = Path(hf_metadata_dir)

@@ -141,7 +141,7 @@ else:
             supports_pp: bool = False
             supports_ep: bool = False
 
-        def __init__(self, *args, **kwargs):
+        def __init__(self, *_args, **_kwargs):
             raise UnavailableError(
                 "transformers.models.gemma4_assistant is not available. "
                 "Install transformers>=5.8.0.dev (e.g. from the cloned "

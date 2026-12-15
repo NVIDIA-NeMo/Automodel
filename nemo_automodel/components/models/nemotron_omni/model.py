@@ -1258,6 +1258,7 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
         Returns:
             CausalLMOutputWithPast with loss and logits
         """
+        del past_key_values, output_attentions
         return_dict = return_dict if return_dict is not None else True
         # Resolve from the text/decoder sub-config (the top-level NemotronOmni
         # config has no output_hidden_states; the recipe toggles it on llm_config).

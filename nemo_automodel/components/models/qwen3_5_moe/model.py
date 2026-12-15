@@ -1448,6 +1448,7 @@ class Qwen3_5MoeForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5MoeForCo
             ``mm_token_type_ids=None``, and any promoted ``image_grid_thw`` of
             shape ``[num_entries, 3]``.
         """
+        del num_chunks
         input_ids = batch.get("input_ids")
         if input_ids is None:
             raise ValueError("Qwen3.5-MoE CP pre-embedding requires input_ids.")

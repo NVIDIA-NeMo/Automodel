@@ -575,6 +575,7 @@ class NemotronOmniStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapt
 
     def map_peft_target_module_to_hf(self, name: str, *, v4_compatible: bool = False) -> str:
         """Map native PEFT target modules to the public HF namespace."""
+        del v4_compatible
         if name.startswith("language_model."):
             stripped = name[len("language_model.") :]
             mapped = self._llm_adapter.map_peft_target_module_to_hf(stripped, v4_compatible=True)

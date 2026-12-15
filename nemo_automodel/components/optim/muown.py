@@ -444,6 +444,7 @@ class Muown(_MuonBase):
         Yields:
             Async tasks that update parameters and their optimizer state.
         """
+        del algo_name
         for group in param_groups:
             # Dion's shape-based batching does not distinguish different meshes.
             # Separate topologies before using its batching and all-to-all code.

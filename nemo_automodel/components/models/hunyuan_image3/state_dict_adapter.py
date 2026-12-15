@@ -147,6 +147,7 @@ class HunyuanImage3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdap
         Returns:
             Released module path, with shared experts renamed and split QKV targets reunited.
         """
+        del v4_compatible
         name = _rename(name, _NATIVE_TO_HF_RENAMES)
         return re.sub(r"\.self_attn\.(?:q_proj|k_proj|v_proj)$", ".self_attn.qkv_proj", name)
 
@@ -209,7 +210,7 @@ class HunyuanImage3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdap
         return out
 
     def from_hf(
-        self, hf_state_dict: dict[str, Any], device_mesh: DeviceMesh | None = None, **kwargs: Any
+        self, hf_state_dict: dict[str, Any], device_mesh: DeviceMesh | None = None, **_kwargs: Any
     ) -> dict[str, Any]:
         """Convert released checkpoint entries to the native layout (local experts only under EP).
 

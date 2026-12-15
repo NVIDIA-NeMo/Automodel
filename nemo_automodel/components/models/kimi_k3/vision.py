@@ -95,8 +95,9 @@ def eager_attention(
     v: torch.Tensor,
     q_cu_seqlens: torch.Tensor | None = None,
     k_cu_seqlens: torch.Tensor | None = None,
-    **kwargs,
+    **_kwargs,
 ) -> torch.Tensor:
+    del k_cu_seqlens
     seq_length = q.shape[0]
     attention_mask = torch.zeros([1, seq_length, seq_length], device=q.device, dtype=torch.bool)
     for i in range(1, len(q_cu_seqlens)):
@@ -679,7 +680,7 @@ class IdentityMap(nn.Module):
     def __init__(self):
         super().__init__()
 
-    def forward(self, x, *args, **kwargs):
+    def forward(self, x, *_args, **_kwargs):
         return x
 
 
@@ -694,7 +695,7 @@ class MLP(nn.Module):
             nn.Linear(config.hidden_size, config.hidden_size),
         )
 
-    def forward(self, x, *args, **kwargs):
+    def forward(self, x, *_args, **_kwargs):
         assert isinstance(x, list | tuple), f"x is not a list or tuple: {type(x)}"
         lengths = [item.shape[0] for item in x]
         x = torch.cat(x, dim=0)
@@ -717,7 +718,7 @@ class PatchMergerMLP(nn.Module):
             nn.Linear(self.hidden_size, config.hidden_size),
         )
 
-    def forward(self, x, *args, **kwargs):
+    def forward(self, x, *_args, **_kwargs):
         if isinstance(x, list) or isinstance(x, tuple):
             x = [self.proj(self.pre_norm(item).view(item.shape[0], -1)) for item in x]
         else:
@@ -744,7 +745,7 @@ class PatchMergerMLPV2(nn.Module):
                 if m.bias is not None:
                     nn.init.zeros_(m.bias)
 
-    def forward(self, x, *args, **kwargs):
+    def forward(self, x, *_args, **_kwargs):
         if isinstance(x, list) or isinstance(x, tuple):
             lengths = [item.shape[0] for item in x]
             x = torch.concat([item.view(item.shape[0], -1) for item in x], dim=0)

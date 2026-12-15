@@ -66,6 +66,7 @@ class NEFTune:
         self, module: nn.Module, input: tuple[torch.Tensor, ...], output: torch.Tensor
     ) -> torch.Tensor:
         """Forward hook that adds NEFTune noise to embedding output during training."""
+        del input
         if module.training and self.noise_alpha > 0:
             # Embeddings are [batch, seq, hidden], or [tokens, hidden] when THD packing flattens the batch.
             # Flattened tokens span every row of the microbatch, so scale by the row length set by the recipe.
@@ -108,6 +109,7 @@ class NEFTune:
         Args:
             model: The model to deactivate NEFTune on.
         """
+        del model
         if self._hook_handle is not None:
             self._hook_handle.remove()
             self._hook_handle = None

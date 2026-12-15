@@ -165,6 +165,7 @@ class EncoderVisionAttention(nn.Module):
         rope_theta_rescale_factor: float = 1.0,
         rope_freqs_for: Literal["lang", "pixel", "constant"] = "lang",
     ):
+        del rope_freqs_for
         super().__init__()
         if hidden_size % num_heads != 0:
             raise ValueError(f"hidden_size ({hidden_size}) must be divisible by num_heads ({num_heads}).")

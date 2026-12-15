@@ -89,6 +89,7 @@ class NemotronParseLoss(nn.Module):
         Returns:
             torch.Tensor: Computed loss value as a scalar tensor.
         """
+        del decoder_inputs_embeds
         if logits.ndim != 3:
             raise ValueError(f"Expected logits shape [batch, seq_len, vocab_size], got {logits.shape}")
 

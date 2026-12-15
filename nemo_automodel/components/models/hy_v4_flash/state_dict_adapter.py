@@ -117,7 +117,7 @@ class HYV4FlashStateDictAdapter(StateDictAdapter):
 
     # ------------------------------------------------------------------ released -> native
     def from_hf(
-        self, hf_state_dict: dict[str, torch.Tensor], device_mesh: DeviceMesh | None = None, **kwargs: AdapterOption
+        self, hf_state_dict: dict[str, torch.Tensor], device_mesh: DeviceMesh | None = None, **_kwargs: AdapterOption
     ) -> dict[str, torch.Tensor]:
         """Convert released tensors to AutoModel names and layouts.
 

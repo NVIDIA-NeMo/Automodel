@@ -185,7 +185,7 @@ class WanProcessor(BaseVideoProcessor):
         num_frames: int | None = None,
         resize_mode: str = "bilinear",
         center_crop: bool = True,
-        **kwargs,
+        **_kwargs,
     ) -> Tuple[torch.Tensor, np.ndarray]:
         """
         Load video from file and preprocess.
@@ -225,7 +225,7 @@ class WanProcessor(BaseVideoProcessor):
         models: Dict[str, Any],
         device: str,
         deterministic: bool = True,
-        **kwargs,
+        **_kwargs,
     ) -> torch.Tensor:
         """
         Encode video tensor to latent space using Wan VAE.

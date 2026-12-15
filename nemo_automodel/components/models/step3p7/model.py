@@ -446,6 +446,7 @@ class Step3p7ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPSy
         layers_prefix: str,
         text_model: nn.Module | None = None,
     ) -> list[list[str]]:
+        del layers_prefix, text_model
         stage_modules = [list(modules) for modules in module_names_per_stage]
         if self.mtp is not None and "mtp" not in stage_modules[-1]:
             stage_modules[-1].append("mtp")
@@ -591,6 +592,7 @@ class Step3p7ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPSy
             [batch, sequence, hidden] from stages before the last, and the MTP logits from the last stage (empty
             placeholders of the logits' shape outside MTP training).
         """
+        del cache_position
         output_hidden_states = (
             output_hidden_states
             if output_hidden_states is not None

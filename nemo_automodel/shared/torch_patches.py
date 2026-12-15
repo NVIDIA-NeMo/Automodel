@@ -66,10 +66,12 @@ def apply_torch_patches() -> None:
 
             @functools.wraps(_original_pin_memory)
             def _patched_pin_memory(data, device=None):
+                del device
                 return _original_pin_memory(data)
 
             @functools.wraps(_original_pin_memory_loop)
             def _pin_memory_loop(in_queue, out_queue, device_id, done_event, device):
+                del device
                 legacy_loop = cast(Callable[..., None], _original_pin_memory_loop)
                 return legacy_loop(in_queue, out_queue, device_id, done_event)
 

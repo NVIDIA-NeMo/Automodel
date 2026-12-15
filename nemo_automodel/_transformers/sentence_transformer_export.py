@@ -663,6 +663,7 @@ class _CrossEncoderMetadataExporter:
         self, *, tokenizer: PreTrainedTokenizerBase | ProcessorMixin | None, original_model_path: str | None
     ) -> None:
         """Validate the processor contract before any rank writes checkpoint assets."""
+        del original_model_path
         if self.model_part._sentence_transformer_input_mode == "structured_multimodal":
             if not isinstance(tokenizer, ProcessorMixin) or not tokenizer.chat_template:
                 raise ValueError("Multimodal CrossEncoder export requires a processor with a chat template.")

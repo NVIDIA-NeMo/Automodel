@@ -1946,6 +1946,7 @@ class DeepseekV4Attention(nn.Module):
         return self.wo_b(self.wo_a(grouped).flatten(2)), attn_weights
 
     def init_weights(self, buffer_device: torch.device, init_std: float = 0.02) -> None:
+        del buffer_device
         for linear in (self.wq_a, self.wq_b, self.wkv, self.wo_b, self.wo_a):
             if hasattr(linear, "weight"):
                 nn.init.trunc_normal_(linear.weight, mean=0.0, std=init_std)

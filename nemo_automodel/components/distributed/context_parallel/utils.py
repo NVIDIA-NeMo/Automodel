@@ -300,10 +300,12 @@ def attach_cp_sdpa_hooks(model: torch.nn.Module, cp_mesh) -> None:
         return out.to_local() if isinstance(out, DTensor) else out
 
     def _pre_hook(module, args, kwargs):
+        del module
         F_module.scaled_dot_product_attention = _cp_sdpa
         return args, kwargs
 
     def _post_hook(module, inputs, output):
+        del output, inputs, module
         F_module.scaled_dot_product_attention = _original_sdpa
 
     from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import CheckpointWrapper
@@ -516,6 +518,7 @@ def _resolve_cp_sharder(
         # shard_batch installs the index map it just computed (magi's
         # get_position_ids) on the sharder for the token verbs.
         def _shard_batch_magi(cp_mesh, tp_mesh, batch, *, loss_mask=None, padding_token_id=0):
+            del loss_mask, tp_mesh
             input_ids = batch.get("input_ids")
             row_shape = tuple(input_ids.shape[:2]) if input_ids is not None and input_ids.dim() >= 2 else None
             prepped, local_indices = magi.make_cp_batch(
@@ -557,6 +560,7 @@ def _resolve_cp_sharder(
         # reshape, so the pre-flatten row shape is the caller's coordinate
         # system and the stream length is rows x cols.
         def _shard_batch_te(cp_mesh, tp_mesh, batch, *, loss_mask=None, padding_token_id=0):
+            del loss_mask, tp_mesh
             input_ids = batch.get("input_ids")
             row_shape = tuple(input_ids.shape[:2]) if input_ids is not None and input_ids.dim() >= 2 else None
             prepped, local_indices = make_cp_batch_for_te(

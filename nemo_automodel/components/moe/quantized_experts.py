@@ -1213,7 +1213,7 @@ class GroupedExpertsTENVFP4(NVFP4ExpertStorageMixin, GroupedExpertsTE):
     def init_weights(self, buffer_device: torch.device, init_std: float = 0.02) -> None:
         """Keep the checkpoint weights: there is nothing to initialize."""
 
-    def state_dict(self, *args, destination=None, prefix="", keep_vars=False, **kwargs) -> dict[str, torch.Tensor]:
+    def state_dict(self, *_args, destination=None, prefix="", keep_vars=False, **_kwargs) -> dict[str, torch.Tensor]:
         """Return the packed parameters of this rank's experts, as EP DTensors that alias the module storage."""
         if self._te_weights_built:
             self._sync_packed_parameters()
@@ -1257,6 +1257,7 @@ class GroupedExpertsTENVFP4(NVFP4ExpertStorageMixin, GroupedExpertsTE):
             unexpected_keys: Unused.
             error_msgs: Receives one message per tensor of another dtype or shape.
         """
+        del local_metadata, strict, unexpected_keys
         for name in self.packed_parameter_names():
             key = prefix + name
             if key not in state_dict:

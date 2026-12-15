@@ -109,6 +109,7 @@ def make_cp_blockdiag_batch_and_ctx(
         per-step context manager, the sharded batch, and its contiguous
         :class:`~nemo_automodel.components.distributed.context_parallel.sharder.ShardLayout`.
     """
+    del tp_mesh
     from contextlib import nullcontext
 
     from torch.nn.attention import SDPBackend, sdpa_kernel

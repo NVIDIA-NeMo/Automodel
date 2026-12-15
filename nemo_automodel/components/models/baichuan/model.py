@@ -183,6 +183,7 @@ class Attention(nn.Module):
         output_attentions: bool = False,
         use_cache: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor | None, Tuple[torch.Tensor] | None]:
+        del output_attentions
         bsz, q_len, _ = hidden_states.size()
 
         proj = self.W_pack(hidden_states)
@@ -259,6 +260,7 @@ class DecoderLayer(GradientCheckpointingLayer):
 
 class NormHead(nn.Module):
     def __init__(self, hidden_size: int, vocab_size: int, bias: bool = False, logits_dtype: torch.dtype | None = None):
+        del bias
         super().__init__()
         self.logits_dtype = logits_dtype
         self.weight = nn.Parameter(torch.empty((vocab_size, hidden_size)))
@@ -366,7 +368,7 @@ class BaichuanModel(BaichuanPreTrainedModel):
         output_attentions: bool | None = None,
         output_hidden_states: bool | None = None,
         return_dict: bool | None = None,
-        **kwargs,
+        **_kwargs,
     ) -> Union[Tuple, BaseModelOutputWithPast]:
         output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
         output_hidden_states = (
@@ -545,7 +547,7 @@ class BaichuanForCausalLM(HFCheckpointingMixin, BaichuanPreTrainedModel, Generat
         output_hidden_states: bool | None = None,
         return_dict: bool | None = None,
         logits_to_keep: Union[int, torch.Tensor] = 0,
-        **kwargs,
+        **_kwargs,
     ) -> Union[Tuple, CausalLMOutputWithPast]:
         """Run the backbone and project the kept positions to vocabulary logits.
 

@@ -247,6 +247,7 @@ def _default_rope_parameters(
     Returns:
         Float32 inverse frequencies of shape [rotary_dim / 2] and attention scale.
     """
+    del seq_len
     head_dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
     rope_parameters = getattr(config, "rope_parameters", None)
     if rope_parameters is not None:

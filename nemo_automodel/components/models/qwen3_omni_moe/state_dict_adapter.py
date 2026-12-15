@@ -67,7 +67,7 @@ class Qwen3OmniMoeStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapt
         self,
         hf_state_dict: dict[str, Any],
         device_mesh: Optional["DeviceMesh"] = None,
-        **kwargs,
+        **_kwargs,
     ) -> dict[str, Any]:
         # Detect the checkpoint's layout from its expert weight keys. PEFT
         # saves nest the thinker namespace inside the "base_model.model."

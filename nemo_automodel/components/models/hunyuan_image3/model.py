@@ -324,7 +324,7 @@ class HunyuanImage3ForCausalMM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin
         timestep: torch.Tensor,
         valid_lengths: torch.Tensor | None = None,
         return_dict: bool = False,
-        **kwargs: Any,
+        **_kwargs: Any,
     ) -> tuple[torch.Tensor] | dict[str, torch.Tensor]:
         """Predict the flow velocity of the noisy latents.
 

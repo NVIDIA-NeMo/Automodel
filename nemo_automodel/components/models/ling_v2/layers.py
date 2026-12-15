@@ -152,6 +152,7 @@ class BailingMoeV2Attention(nn.Module):
         return out
 
     def init_weights(self, buffer_device: torch.device, init_std: float = 0.02) -> None:
+        del buffer_device
         for linear in (self.q_proj, self.k_proj, self.v_proj, self.o_proj):
             nn.init.trunc_normal_(linear.weight, mean=0.0, std=init_std)
             if getattr(linear, "bias", None) is not None:

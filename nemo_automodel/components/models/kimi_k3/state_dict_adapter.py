@@ -214,6 +214,7 @@ class KimiK3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
         # Same segment renames as _native_moe_key_to_hf, but target-module paths
         # can END at the segment (e.g. ...mlp.routed_expert_up_proj), which the
         # key-oriented trailing-dot replace never matches.
+        del v4_compatible
         for segment in _MOE_CHILD_SEGMENTS:
             seg = re.escape(segment.rstrip("."))
             name = re.sub(rf"\.mlp\.{seg}(?=\.|$)", f".block_sparse_moe.{segment.rstrip('.')}", name)
@@ -314,7 +315,7 @@ class KimiK3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
         self,
         hf_state_dict: dict[str, Any],
         device_mesh: DeviceMesh | None = None,
-        **kwargs: Any,
+        **_kwargs: Any,
     ) -> dict[str, Any]:
         """Convert Kimi HF checkpoint keys to Automodel native keys.
 

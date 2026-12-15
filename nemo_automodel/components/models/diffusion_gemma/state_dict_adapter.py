@@ -91,7 +91,7 @@ class DiffusionGemmaStateDictAdapter(StateDictAdapter):
         self,
         hf_state_dict: dict[str, Any],
         device_mesh: DeviceMesh | None = None,
-        **kwargs,
+        **_kwargs,
     ) -> dict[str, Any]:
         n_experts = self.moe_config.n_routed_experts
         if device_mesh is not None:
@@ -258,6 +258,7 @@ class DiffusionGemmaStateDictAdapter(StateDictAdapter):
         quantization: bool = False,
         **kwargs,
     ) -> dict[str, Any]:
+        del quantization
         device_mesh: DeviceMesh | None = kwargs.get("device_mesh")
         n_experts = self.moe_config.n_routed_experts
         hf_state_dict: dict[str, Any] = {}

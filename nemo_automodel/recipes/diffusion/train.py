@@ -389,6 +389,7 @@ def build_diffusion_pipeline(
         ValueError: If both fsdp_cfg and ddp_cfg are provided.
         ValueError: If finetune_mode is False and pipeline_spec is not provided.
     """
+    del cpu_offload
     logging.info("[INFO] Building NeMoAutoDiffusionPipeline with a resolved mesh context...")
 
     if not dist.is_initialized():

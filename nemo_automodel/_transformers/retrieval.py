@@ -987,7 +987,7 @@ class BiEncoderModel(nn.Module):
     def forward(
         self,
         input_dict: Mapping[str, Any] | None = None,
-        **kwargs: Any,
+        **_kwargs: Any,
     ) -> torch.Tensor | None:
         """Encode tokenized inputs while preserving PyTorch module hook semantics.
 

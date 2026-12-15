@@ -168,6 +168,7 @@ def block_mask(rule: MaskRule, q_len: int, kv_len: int, device: torch.device, bl
     """Build a flex ``BlockMask`` over [q_len, kv_len] tiles of ``block_size`` from ``rule``."""
 
     def mask_mod(b: Tensor, h: Tensor, q: Tensor, k: Tensor) -> Tensor:
+        del h, b
         return rule(q, k)
 
     return create_block_mask(

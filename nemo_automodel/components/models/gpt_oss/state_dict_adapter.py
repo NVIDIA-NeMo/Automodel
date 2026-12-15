@@ -416,7 +416,7 @@ class GPTOSSStateDictAdapter(StateDictAdapter):
         self,
         hf_state_dict: dict[str, Any],
         device_mesh: Optional["DeviceMesh"] = None,
-        **kwargs,
+        **_kwargs,
     ) -> dict[str, Any]:
         """Convert HF checkpoint to native format in-place.
         - Apply key mappings from HF to internal format
@@ -426,6 +426,7 @@ class GPTOSSStateDictAdapter(StateDictAdapter):
         reducing peak memory from 2x to ~1x model size.
         """
         # Detect model prefix usage
+        del device_mesh
         for key in hf_state_dict.keys():
             if key.startswith("model."):
                 self._uses_model_prefix = True

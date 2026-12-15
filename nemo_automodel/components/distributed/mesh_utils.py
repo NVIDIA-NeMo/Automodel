@@ -258,6 +258,7 @@ def _register_flattened_axes_for_rank_subset(
     the same order, so construct each flattened subgroup explicitly and retain
     the subgroup local to the current rank.
     """
+    del timeout_minutes
     if not spec.flattened_axes:
         return
     if not hasattr(device_mesh, "_flatten_mapping"):

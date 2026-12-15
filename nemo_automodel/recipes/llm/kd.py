@@ -190,7 +190,7 @@ def _build_teacher_model_with_pp(
     # Mutable outer list so the closure and recipe can exchange a per-step list.
     teacher_logits_capture = [None]
 
-    def _teacher_capture_loss_fn(logits, target, **kwargs):
+    def _teacher_capture_loss_fn(logits, target, **_kwargs):
         """Capture one teacher PP microbatch.
 
         Args:
@@ -205,6 +205,7 @@ def _build_teacher_model_with_pp(
         Returns:
             Scalar zero tensor on the same dtype and device as ``logits``.
         """
+        del target
         if teacher_logits_capture[0] is None:
             teacher_logits_capture[0] = []
         teacher_logits_capture[0].append(logits.detach().clone())
@@ -453,7 +454,7 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
         """
         recipe_ref = self
 
-        def pp_kd_loss_fn(logits, target, **kwargs):
+        def pp_kd_loss_fn(logits, target, **_kwargs):
             """Combine CE and KD for one student PP microbatch.
 
             Args:
@@ -772,6 +773,7 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
         Transported teacher logits have shape ``[batch, sequence, vocab]`` and
         are split into ``[microbatch, sequence, vocab]`` pipeline tensors.
         """
+        del idx, num_batches
         separate_teacher_logits = (
             self._get_separate_teacher_logits(batch) if getattr(self, "separate_meshes", False) else None
         )

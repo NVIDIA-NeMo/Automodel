@@ -170,9 +170,10 @@ class InklingStateDictAdapter(StateDictAdapter):
         state_dict: dict[str, Any],
         exclude_key_regex: str | None = None,
         quantization: bool = False,
-        **kwargs,
+        **_kwargs,
     ) -> dict[str, Any]:
         """Expose raw Inkling checkpoint keys, using views for large matrices."""
+        del quantization
         checkpoint_state = {}
         for fqn, tensor in state_dict.items():
             for key, value in self.convert_single_tensor_to_hf(fqn, tensor, exclude_key_regex=exclude_key_regex):
@@ -192,7 +193,7 @@ class InklingStateDictAdapter(StateDictAdapter):
         self,
         hf_state_dict: dict[str, Any],
         device_mesh: DeviceMesh | None = None,
-        **kwargs,
+        **_kwargs,
     ) -> dict[str, Any]:
         """Load raw Inkling keys or an already-converted Transformers state dict."""
         n_experts = self.moe_config.n_routed_experts

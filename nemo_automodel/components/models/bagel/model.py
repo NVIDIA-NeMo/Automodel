@@ -444,6 +444,7 @@ class BagelForUnifiedMultimodal(HFCheckpointingMixin, nn.Module):
             when the pack has no samples of that loss type. Shape-stable with
             the BAGEL packed-training path.
         """
+        del ce_loss_weights
         mdl = self.model
         lm = mdl.language_model
 

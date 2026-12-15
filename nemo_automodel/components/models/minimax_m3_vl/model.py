@@ -606,6 +606,7 @@ class MiniMaxM3SparseForConditionalGeneration(HFCheckpointingMixin, nn.Module, M
         encoders. Map both back to M3's actual paths so per-stage module nulling
         keeps/drops the correct submodules.
         """
+        del text_model
         if getattr(self.model, "mtp", None) is not None:
             raise NotImplementedError(
                 "MiniMax M3 VL does not support MTP modules under pipeline parallelism yet; "

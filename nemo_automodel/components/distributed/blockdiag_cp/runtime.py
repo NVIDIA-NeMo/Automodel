@@ -223,7 +223,7 @@ def cp_blockdiag_sdpa(
     is_causal: bool = False,
     scale: float | None = None,
     enable_gqa: bool = False,
-    **kwargs,
+    **_kwargs,
 ) -> torch.Tensor:
     """Block-diagonal context-parallel SDPA.
 

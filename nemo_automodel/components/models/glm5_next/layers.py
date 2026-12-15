@@ -678,6 +678,7 @@ class Glm5NextKPoolIndexer(nn.Module):
             1, otherwise [1, queries, index_topk]. Unused slots and
             non-causal selections are -1.
         """
+        del key_length
         complete_pools = pool_keys.shape[0]
 
         if self.backend == "cudnn":

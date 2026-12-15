@@ -66,16 +66,19 @@ def create_sparse_mask(
     document_ids = _repeat_document_labels(document_lens, device=device)
 
     def causal_or_same_bidirectional_region(b, h, q_idx, kv_idx):
+        del h, b
         same_region = full_or_noise_ids[q_idx] == full_or_noise_ids[kv_idx]
         region_is_bidirectional = full_or_noise_ids[q_idx] >= 0
         return (q_idx >= kv_idx) | (same_region & region_is_bidirectional)
 
     def does_not_cross_noise_region(b, h, q_idx, kv_idx):
+        del h, b
         key_is_noise = noise_ids[kv_idx] >= 0
         query_and_key_share_noise_region = noise_ids[q_idx] == noise_ids[kv_idx]
         return (~key_is_noise) | query_and_key_share_noise_region
 
     def same_packed_sample(b, h, q_idx, kv_idx):
+        del h, b
         return document_ids[q_idx] == document_ids[kv_idx]
 
     return and_masks(causal_or_same_bidirectional_region, does_not_cross_noise_region, same_packed_sample)

@@ -69,6 +69,7 @@ def _load_fa4() -> tuple[Callable, type, Callable]:
         Returns:
             Scalar boolean SSA membership, false outside the logical sequences.
         """
+        _ = head
         membership = aux_tensors[0]
         qi = cutlass.min(query_idx[0], seqlen_info.seqlen_q - 1)
         ki = cutlass.min(key_idx[0], seqlen_info.seqlen_k - 1)

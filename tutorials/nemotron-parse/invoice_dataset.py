@@ -32,7 +32,7 @@ def json2token(obj, sort_json_key=True):
     return str(obj)
 
 
-def make_invoice_dataset(path_or_dataset="katanaml-org/invoices-donut-data-v1", split="train", **kwargs):
+def make_invoice_dataset(path_or_dataset="katanaml-org/invoices-donut-data-v1", split="train", **_kwargs):
     """Build invoice conversation samples from a Hugging Face dataset split."""
 
     ds = load_dataset(path_or_dataset, split=split)

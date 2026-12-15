@@ -70,6 +70,7 @@ class MockSequenceClassificationDataset(Dataset):
         seed: int = 0,
         tokenizer=None,
     ):
+        del tokenizer
         random.seed(seed)
         self.samples = []
         for _ in range(num_samples):

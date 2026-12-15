@@ -173,6 +173,7 @@ class Flux2Processor(BaseModelProcessor):
             Dict containing:
                 - prompt_embeds: Stacked Mistral3 hidden states [seq, 15360], FP16
         """
+        del device
         pipeline = models["pipeline"]
 
         with torch.no_grad():
@@ -209,6 +210,7 @@ class Flux2Processor(BaseModelProcessor):
         Returns:
             True if shape and numerical checks pass
         """
+        del models, device
         if latent.ndim != 3:
             logger.warning("[FLUX.2] verify_latent: expected 3D tensor, got %dD", latent.ndim)
             return False

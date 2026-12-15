@@ -37,14 +37,14 @@ class Ernie4_5StateDictAdapter(StateDictAdapter):
     def __init__(self, config: Any):
         self.config = config
 
-    def from_hf(self, hf_state_dict: dict[str, Any], **kwargs) -> dict[str, Any]:
+    def from_hf(self, hf_state_dict: dict[str, Any], **_kwargs) -> dict[str, Any]:
         return dict(hf_state_dict)
 
     def to_hf(
         self,
         state_dict: dict[str, Any],
         exclude_key_regex: str | None = None,
-        **kwargs,
+        **_kwargs,
     ) -> dict[str, Any]:
         if exclude_key_regex is None:
             return dict(state_dict)
@@ -85,7 +85,7 @@ class Ernie4_5_MoeStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapt
         self,
         hf_state_dict: dict[str, Any],
         device_mesh: "DeviceMesh" | None = None,
-        **kwargs,
+        **_kwargs,
     ) -> dict[str, Any]:
         # Detect the prefix from an expert key: lm_head.weight has no "model." prefix and may come last.
         for key in hf_state_dict:

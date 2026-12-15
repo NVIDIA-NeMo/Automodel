@@ -82,6 +82,7 @@ class _MissingModelFinder(importlib.abc.MetaPathFinder):
     """
 
     def find_spec(self, fullname, path, target=None):
+        del target, path
         if not fullname.startswith(_PACKAGE_PREFIX):
             return None
         child = fullname[len(_PACKAGE_PREFIX) :]

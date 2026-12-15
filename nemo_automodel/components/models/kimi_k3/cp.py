@@ -415,6 +415,7 @@ def _document_causal_block_mask(
         Returns:
             Scalar boolean tensor indicating a valid same-document causal pair.
         """
+        del head_idx
         q_doc = q_doc_ids[batch_idx, q_idx]
         kv_doc = kv_doc_ids[batch_idx, kv_idx]
         allowed = (kv_idx <= q_idx + q_global_start) & (q_doc == kv_doc) & (kv_doc > _PAD_DOC_ID)
@@ -455,6 +456,7 @@ def sparse_keep_block_mask(keep: torch.Tensor) -> BlockMask:
         Returns:
             Scalar boolean tensor, true where the query attends to the key.
         """
+        del head_idx
         return keep[batch_idx, q_idx, kv_idx]
 
     return create_block_mask(

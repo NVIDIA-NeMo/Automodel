@@ -305,6 +305,7 @@ class ModelParallelizer:
 
     def _use_full_layer_activation_checkpointing(self, model: nn.Module) -> bool:
         """Return whether this model safely opts into whole-layer checkpointing."""
+        del model
         return False
 
     def _apply(

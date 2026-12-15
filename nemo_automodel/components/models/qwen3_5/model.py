@@ -1648,6 +1648,7 @@ class Qwen3_5ForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5ForConditio
             ValueError: Packed batches with a full-attention backend other than SDPA.
             NotImplementedError: Packed batches with an MTP head.
         """
+        del num_chunks
         input_ids = batch.get("input_ids")
         if input_ids is None:
             raise ValueError("Qwen3.5 dense CP pre-embedding requires input_ids.")

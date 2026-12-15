@@ -168,7 +168,7 @@ class DeepseekV32Indexer(nn.Module):
         q_resid: torch.Tensor,
         freqs_cis: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,
+        **_attn_kwargs: Any,
     ) -> torch.Tensor:
         """Compute top-k indices for sparse attention.
 

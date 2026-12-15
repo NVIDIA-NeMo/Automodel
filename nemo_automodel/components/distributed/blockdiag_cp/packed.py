@@ -61,7 +61,7 @@ def _packed_varlen_sdpa(
     is_causal=False,
     scale=None,
     enable_gqa=False,
-    **kwargs,
+    **_kwargs,
 ):
     """SDPA replacement for cp1 packed runs: block-diagonal varlen from doc_ids.
 
@@ -175,10 +175,12 @@ def attach_cp1_packed_varlen_hooks(model: torch.nn.Module) -> None:
     from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import CheckpointWrapper
 
     def _pre_hook(module, args, kwargs):
+        del module
         F_module.scaled_dot_product_attention = _packed_varlen_sdpa
         return args, kwargs
 
     def _post_hook(module, inputs, output):
+        del output, inputs, module
         F_module.scaled_dot_product_attention = runtime._ORIGINAL_SDPA
 
     for name, module in model.named_modules():

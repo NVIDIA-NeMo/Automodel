@@ -80,7 +80,7 @@ class Qwen3_5DenseStateDictAdapter(StateDictAdapter):
     def __init__(self, *, route_linear_attn_fp32_params: bool = True) -> None:
         self.route_linear_attn_fp32_params = route_linear_attn_fp32_params
 
-    def to_hf(self, state_dict: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    def to_hf(self, state_dict: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
         hf_state_dict: dict[str, Any] = {}
         for key, value in state_dict.items():
             hf_key = map_qwen3_5_mtp_to_hf_key(_strip_fp32_prefix(key))
@@ -100,7 +100,7 @@ class Qwen3_5DenseStateDictAdapter(StateDictAdapter):
             native_state_dict[native_key] = upcast_gated_delta_net_fp32_state_tensor(native_key, value)
         return native_state_dict
 
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs: Any) -> list[tuple[str, Any]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **_kwargs: Any) -> list[tuple[str, Any]]:
         hf_key = map_qwen3_5_mtp_to_hf_key(_strip_fp32_prefix(fqn))
         return [(hf_key, upcast_gated_delta_net_fp32_state_tensor(hf_key, tensor))]
 

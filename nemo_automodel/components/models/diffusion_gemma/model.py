@@ -518,7 +518,7 @@ class DiffusionGemmaForBlockDiffusion(HFCheckpointingMixin, MoEFSDPSyncMixin, Pr
         decoder_attention_mask: dict | None = None,
         decoder_padding_mask: torch.Tensor | None = None,
         do_self_conditioning: torch.Tensor | bool | None = None,
-        **kwargs: Any,
+        **_kwargs: Any,
     ) -> "DiffusionGemmaOutput":
         """Training forward — single shared stack run twice + two-pass self-cond.
 

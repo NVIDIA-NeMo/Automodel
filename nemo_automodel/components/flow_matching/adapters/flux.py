@@ -114,6 +114,7 @@ class FluxAdapter(ModelAdapter):
 
         Returns tensor of shape [B, (H//2)*(W//2), 3] containing (batch_idx, y, x).
         """
+        del batch_size
         latent_image_ids = torch.zeros(height // 2, width // 2, 3)
         latent_image_ids[..., 1] = torch.arange(height // 2)[:, None]
         latent_image_ids[..., 2] = torch.arange(width // 2)[None, :]

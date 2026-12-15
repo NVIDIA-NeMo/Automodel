@@ -189,7 +189,7 @@ class Mistral3BidirectionalConfig(Mistral3Config):
 
     # Declared as dataclass fields so Transformers 5.22 keeps these model-owned
     # values out of the generation-parameter rejection during save_pretrained.
-    pooling: str = "avg"
+    pooling: str
     temperature: float = 1.0
 
     @property
@@ -617,6 +617,7 @@ class Mistral3VLBidirectionalForSequenceClassification(Mistral3PreTrainedModel):
         self, *, tokenizer: "PreTrainedTokenizerBase | ProcessorMixin | None", original_model_path: str | None
     ) -> "Mistral3RerankerMetadataExporter":
         """Select the portable reranker export for direct and distributed checkpoint saves."""
+        del original_model_path, tokenizer
         from .reranker_export import Mistral3RerankerMetadataExporter
 
         return Mistral3RerankerMetadataExporter(self)
@@ -713,6 +714,7 @@ class Mistral3VLBidirectionalForSequenceClassification(Mistral3PreTrainedModel):
             projected image features for real image inputs: a tensor of shape
             [image_tokens, hidden], flattened across all images.
         """
+        del labels
         if attention_mask is None:
             raise ValueError("attention_mask is required for sequence pooling.")
 

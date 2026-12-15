@@ -114,6 +114,7 @@ def _pack_bf16x2(lo: Float32, hi: Float32, *, loc=None, ip=None) -> cutlass.Uint
 @dsl_user_op
 def _l2_policy_evict_last(*, loc=None, ip=None) -> cutlass.Uint64:
     """64-bit L2 cache policy: keep the whole line set as evict-last (fraction 1.0)."""
+    del ip, loc
     return cutlass.Uint64(
         llvm.inline_asm(
             T.i64(),

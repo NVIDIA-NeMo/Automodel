@@ -76,6 +76,7 @@ def _rotary_reinit_self_hook(module, args, kwargs):
     (YaRN) and Pixtral (2D patch positions) produce the right values this
     way, since we defer to the class's authoritative init logic.
     """
+    del kwargs, args
     if getattr(module, "_mistral3_fp8_rotary_reinit_done", False):
         return
     # Pick a device that has real storage. Prefer a buffer with non-meta

@@ -445,7 +445,7 @@ class Lfm3ForCausalLM(HFCheckpointingMixin, Lfm3PreTrainedModel, GenerationMixin
         self.post_init()
         self.tie_weights()
 
-    def tie_weights(self, **kwargs: bool | set[str] | None) -> None:
+    def tie_weights(self, **_kwargs: bool | set[str] | None) -> None:
         """Share the vocabulary head with the token embeddings when the config asks for it."""
         if self.config.tie_word_embeddings:
             self.lm_head.weight = self.model.embed_tokens.weight

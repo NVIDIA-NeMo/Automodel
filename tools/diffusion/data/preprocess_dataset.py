@@ -235,6 +235,7 @@ class VideoPreprocessor:
             device: Device to use ('cuda' or 'cpu')
             dtype: Data type for encoding ('fp16' or 'bf16' or 'fp32')
         """
+        del transformer_version
         self.device = torch.device(device)
 
         # Set dtype for VAE encoding

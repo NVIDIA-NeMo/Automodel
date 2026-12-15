@@ -206,6 +206,7 @@ class _HuggingFaceStorageWriter(FsspecWriter):
         return super()._write_data(planner, file_queue)
 
     def finish(self, metadata: Metadata, results: list[list[WriteResult]]) -> None:
+        del metadata
         if self._save_sharded and not self._consolidated_output_path:
             return
         if self._save_sharded:

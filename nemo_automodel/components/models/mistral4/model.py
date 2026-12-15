@@ -642,6 +642,7 @@ if _HF_MISTRAL3_AVAILABLE:
             cache_position: torch.Tensor | None = None,
             **kwargs: Any,
         ) -> BaseModelOutputWithPast:
+            del past_key_values, use_cache, output_attentions, output_hidden_states, return_dict, cache_position
             h = self.model(
                 input_ids=input_ids,
                 inputs_embeds=inputs_embeds,

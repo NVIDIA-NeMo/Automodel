@@ -71,6 +71,7 @@ def logprob_probe(prompt, prompt_ids, tok, endpoint, model, topk):
     the binary emit/no-emit checks, this shows whether emission is *forming* (48 climbing the
     candidate list across checkpoints) even when it is not yet the greedy pick.
     """
+    del tok
     tail = list(prompt_ids[-len(DECISION_TAIL) :])
     tail_ok = tail == DECISION_TAIL
     try:

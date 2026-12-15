@@ -324,6 +324,7 @@ def _pool_stage_backward_recvs(stage: PipelineStage, slots: tuple[int, ...], cou
         # Autograd may retain an alias as an input/parameter gradient, and a
         # backward send can outlive this backward. Give those uses owned storage.
         # NCCL and the copy observe normal PyTorch current-stream dependencies.
+        del self
         return tuple(gradient.clone() if gradient is not None else None for gradient in original_retrieve(microbatch))
 
     stage._setup_backward_recv_info = MethodType(setup, stage)
@@ -348,6 +349,7 @@ def _pool_stage_forward_recvs(stage: PipelineStage, slots: tuple[int, ...], coun
         # Checkpoint recomputation and even parameter gradients may retain inputs.
         # Copy to independent leaves: backward must stop at this pipeline boundary,
         # without linking multiple microbatches through the pooled receive tensor.
+        del self
         return tuple(
             activation.detach().clone().requires_grad_(activation.requires_grad)
             for activation in original_retrieve(microbatch)

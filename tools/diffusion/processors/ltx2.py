@@ -179,7 +179,7 @@ class LTX2Processor(BaseVideoProcessor):
         num_frames: int | None = None,
         resize_mode: str = "bilinear",
         center_crop: bool = True,
-        **kwargs,
+        **_kwargs,
     ) -> Tuple[torch.Tensor, np.ndarray]:
         """
         Load video frames retimed to 24 fps from t=0.
@@ -321,7 +321,7 @@ class LTX2Processor(BaseVideoProcessor):
         models: Dict[str, Any],
         device: str,
         deterministic: bool = True,
-        **kwargs,
+        **_kwargs,
     ) -> torch.Tensor:
         """
         Encode video tensor to normalized LTX-2 latent space.
