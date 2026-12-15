@@ -14,6 +14,7 @@
 
 import re
 from contextlib import nullcontext
+from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
@@ -2656,6 +2657,21 @@ class GroupedExpertsTE(nn.Module):
         """Initialize weights using reset_parameters()"""
         self.gate_up_linear.reset_parameters()
         self.down_linear.reset_parameters()
+
+
+@dataclass(frozen=True)
+class ExpertClasses:
+    """The classes ``MoE`` builds the routed experts of one layer from, one per backend."""
+
+    local: type[GroupedExperts]
+    """Torch experts without DeepEP-style dispatch."""
+    deepep: type[GroupedExpertsDeepEP]
+    """Torch experts dispatched by DeepEP, HybridEP, UCCL-EP or NCCL-EP."""
+    te: type[GroupedExpertsTE]
+    """Transformer Engine experts."""
+
+
+FLOAT_EXPERTS = ExpertClasses(local=GroupedExperts, deepep=GroupedExpertsDeepEP, te=GroupedExpertsTE)
 
 
 def _init_weights(module, buffer_device: torch.device, init_std: float = 0.02):

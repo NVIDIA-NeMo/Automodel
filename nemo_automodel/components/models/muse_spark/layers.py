@@ -25,8 +25,9 @@ from nemo_automodel.components.models.common import BackendConfig, initialize_li
 from nemo_automodel.components.models.muse_spark.config import MuseSpark1xOmniConfig
 from nemo_automodel.components.models.muse_spark.quantization import nvfp4_expert_layers
 from nemo_automodel.components.moe.config import MoEConfig
+from nemo_automodel.components.moe.experts import FLOAT_EXPERTS
 from nemo_automodel.components.moe.layers import FakeBalancedGate, Gate, MoE
-from nemo_automodel.components.moe.quantized_experts import NVFP4RoutedExperts
+from nemo_automodel.components.moe.quantized_experts import NVFP4_EXPERTS
 
 _NormArgs = ParamSpec("_NormArgs")
 _NormOutput = TypeVar("_NormOutput")
@@ -708,7 +709,9 @@ class MuseSparkMoE(MoE):
         moe_config: MoEConfig,
         backend: BackendConfig,
     ) -> None:
-        super().__init__(moe_config, backend)
+        # The checkpoint's quantization config says which layers store their routed experts as NVFP4.
+        expert_classes = NVFP4_EXPERTS if layer_idx in nvfp4_expert_layers(config) else FLOAT_EXPERTS
+        super().__init__(moe_config, backend, expert_classes=expert_classes)
         # Expert activation is another pure compiled island. Keep the router,
         # dispatch/combine, and expert GEMMs under their existing AC policy.
         if hasattr(self.experts, "expert_activation"):
@@ -768,10 +771,6 @@ class MuseSparkMoE(MoE):
         return self.fc2_latent_proj(output).view(shape)
 
 
-class MuseSparkNVFP4MoE(NVFP4RoutedExperts, MuseSparkMoE):
-    """Muse Spark MoE layer whose routed experts the checkpoint stores as NVFP4."""
-
-
 class MuseSparkDecoderLayer(GradientCheckpointingLayer):
     """One FP32 residual-stream Muse Spark Open decoder layer."""
 
@@ -812,9 +811,7 @@ class MuseSparkDecoderLayer(GradientCheckpointingLayer):
             has_weight=config.norm_affine,
             zero_centered_gamma=config.norm_zero_centered_gamma,
         )
-        # The checkpoint's quantization config says which layers store their routed experts as NVFP4.
-        moe_cls = MuseSparkNVFP4MoE if layer_idx in nvfp4_expert_layers(config) else MuseSparkMoE
-        self.feed_forward = moe_cls(config, layer_idx, moe_config, backend)
+        self.feed_forward = MuseSparkMoE(config, layer_idx, moe_config, backend)
         self.post_ffn_norm = MuseSparkInputScaleRMSNorm(
             config.hidden_size,
             config.rms_post_norm_eps,

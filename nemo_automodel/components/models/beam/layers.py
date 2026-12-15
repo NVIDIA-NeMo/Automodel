@@ -37,8 +37,9 @@ from nemo_automodel.components.models.common import (
 )
 from nemo_automodel.components.models.gpt_oss.rope_utils import apply_rotary_emb_qk
 from nemo_automodel.components.moe.config import MoEConfig
+from nemo_automodel.components.moe.experts import FLOAT_EXPERTS, ExpertClasses
 from nemo_automodel.components.moe.layers import MLP, Gate, MoE
-from nemo_automodel.components.moe.quantized_experts import NVFP4RoutedExperts
+from nemo_automodel.components.moe.quantized_experts import NVFP4_EXPERTS
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
 if TYPE_CHECKING:
@@ -534,18 +535,16 @@ class BeamMoE(MoE):
     fallback can lose it. Unlike HF, default expert routing weights apply before
     the down projection and expert outputs accumulate in FP32."""
 
-    def __init__(self, config: MoEConfig, backend: BackendConfig) -> None:
-        super().__init__(config, backend)
+    def __init__(
+        self, config: MoEConfig, backend: BackendConfig, *, expert_classes: ExpertClasses = FLOAT_EXPERTS
+    ) -> None:
+        super().__init__(config, backend, expert_classes=expert_classes)
         if not backend.fake_balanced_gate:
             gate = BeamGate(config, gate_precision=backend.gate_precision)
             gate.use_routing_core = self.gate.use_routing_core
             self.gate = gate
         if config.expert_activation != "swiglu":
             raise NotImplementedError("Beam experts use SwiGLU")
-
-
-class BeamNVFP4MoE(NVFP4RoutedExperts, BeamMoE):
-    """Beam MoE layer whose routed experts the checkpoint stores as NVFP4."""
 
 
 def is_moe_layer(config: BeamConfig, layer_idx: int) -> bool:
@@ -576,8 +575,8 @@ class Block(nn.Module):
             )
         if is_moe_layer(config, layer_idx):
             # The checkpoint's quantization config says which layers store their routed experts as NVFP4.
-            moe_cls = BeamNVFP4MoE if layer_idx in nvfp4_expert_layers(config) else BeamMoE
-            self.mlp = moe_cls(moe_config, backend)
+            expert_classes = NVFP4_EXPERTS if layer_idx in nvfp4_expert_layers(config) else FLOAT_EXPERTS
+            self.mlp = BeamMoE(moe_config, backend, expert_classes=expert_classes)
         else:
             self.mlp = BeamMLP(config.hidden_size, config.intermediate_size, backend.linear, dtype=dtype)
 

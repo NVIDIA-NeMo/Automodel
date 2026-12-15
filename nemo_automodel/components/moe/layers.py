@@ -24,6 +24,8 @@ from nemo_automodel.components.distributed.init_utils import get_world_size_safe
 from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.experts import (
+    FLOAT_EXPERTS,
+    ExpertClasses,
     GroupedExperts,
     GroupedExpertsDeepEP,
     GroupedExpertsTE,
@@ -866,21 +868,18 @@ class MoE(nn.Module):
         shared_experts (nn.Module): Shared experts applied to all inputs.
     """
 
-    # Expert class per backend. A subclass replaces all three when the checkpoint stores the routed experts in
-    # another format.
-    experts_cls: type[GroupedExperts] = GroupedExperts
-    deepep_experts_cls: type[GroupedExpertsDeepEP] = GroupedExpertsDeepEP
-    te_experts_cls: type[GroupedExpertsTE] = GroupedExpertsTE
-
-    def __init__(self, config: MoEConfig, backend: BackendConfig):
+    def __init__(self, config: MoEConfig, backend: BackendConfig, *, expert_classes: ExpertClasses = FLOAT_EXPERTS):
         """
         Initializes the MoE module.
 
         Args:
-            args (MoEArgs): Model arguments containing MoE parameters.
+            config: MoE configuration.
+            backend: Backend configuration; selects the dispatcher and the experts backend.
+            expert_classes: The classes for this layer's routed experts. A model passes another set for a layer
+                whose checkpoint stores the experts in another format; it is not a recipe setting.
 
         Raises:
-            NotImplementedError: If a subclass replaced the expert classes and the backend builds MoK experts.
+            NotImplementedError: If ``expert_classes`` is not the default set and the backend builds MoK experts.
             ValueError: If ``te_nvfp4.resident_weights`` is set and the backend builds no Transformer Engine experts.
         """
         super().__init__()
@@ -906,10 +905,10 @@ class MoE(nn.Module):
                 category=UserWarning,
                 stacklevel=2,
             )
-            self.experts = self.experts_cls(config, backend=backend)
+            self.experts = expert_classes.local(config, backend=backend)
         elif backend.dispatcher in ("deepep", "hybridep", "uccl_ep", "nccl_ep"):
             if backend.experts in ("gmm", "torch_mm", "torch_mm_mxfp8"):
-                self.experts = self.deepep_experts_cls(
+                self.experts = expert_classes.deepep(
                     config,
                     backend=backend,
                     dispatcher_backend=backend.dispatcher,
@@ -919,7 +918,7 @@ class MoE(nn.Module):
                 )
             else:
                 # All other expert backends use the TE grouped implementation.
-                self.experts = self.te_experts_cls(
+                self.experts = expert_classes.te(
                     config,
                     backend=backend,
                     dispatcher_backend=backend.dispatcher,
@@ -929,21 +928,18 @@ class MoE(nn.Module):
                 )
         else:
             # Default to torch experts
-            self.experts = self.experts_cls(config, backend=backend)
+            self.experts = expert_classes.local(config, backend=backend)
 
-        expert_classes = (self.experts_cls, self.deepep_experts_cls, self.te_experts_cls)
-        # Avoid reflection: the MoK branch above builds its own experts, whatever classes the layer names.
-        if expert_classes != (GroupedExperts, GroupedExpertsDeepEP, GroupedExpertsTE) and not isinstance(
-            self.experts, expert_classes
-        ):
+        classes = (expert_classes.local, expert_classes.deepep, expert_classes.te)
+        # Avoid reflection: the MoK branch above builds its own experts, whatever set the layer was given.
+        if expert_classes != FLOAT_EXPERTS and not isinstance(self.experts, classes):
             raise NotImplementedError(
-                f"{type(self).__name__} builds its routed experts as "
-                f"{', '.join(cls.__name__ for cls in expert_classes)}; the '{backend.dispatcher}' dispatcher builds "
-                f"{type(self.experts).__name__}."
+                f"This layer's routed experts are built as {', '.join(cls.__name__ for cls in classes)}; the "
+                f"'{backend.dispatcher}' dispatcher builds {type(self.experts).__name__}."
             )
 
         resident = backend.te_nvfp4 is not None and backend.te_nvfp4.resident_weights
-        if resident and not isinstance(self.experts, self.te_experts_cls):
+        if resident and not isinstance(self.experts, expert_classes.te):
             raise ValueError(
                 "te_nvfp4.resident_weights needs Transformer Engine experts (backend.experts='te') with the deepep, "
                 f"hybridep or uccl_ep dispatcher on more than one rank; this setup builds {type(self.experts).__name__}."

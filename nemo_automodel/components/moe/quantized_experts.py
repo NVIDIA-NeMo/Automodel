@@ -38,6 +38,7 @@ from torch.distributed.tensor import DTensor
 from nemo_automodel.components.distributed.init_utils import get_world_size_safe
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.experts import (
+    ExpertClasses,
     GroupedExperts,
     GroupedExpertsDeepEP,
     GroupedExpertsTE,
@@ -1077,7 +1078,7 @@ class GroupedExpertsTENVFP4(NVFP4ExpertStorageMixin, GroupedExpertsTE):
     """Transformer Engine experts whose weights are NVFP4 tensors, loaded from an NVFP4 checkpoint as they are.
 
     Built with the Transformer Engine experts backend by a model whose checkpoint stores these experts as NVFP4
-    (``NVFP4RoutedExperts``); needs ``backend.te_nvfp4``. The packed codes, E4M3 block scales and row scales of this
+    (``NVFP4_EXPERTS``); needs ``backend.te_nvfp4``. The packed codes, E4M3 block scales and row scales of this
     rank's experts are parameters with the names and layout of ``NVFP4ExpertStorageMixin``, so the model's
     state-dict adapter fills them from an NVFP4 checkpoint without quantizing anything and saves them the same
     way. Once loaded, every expert weight is a Transformer Engine ``NVFP4Tensor`` parameter whose row-wise
@@ -1355,15 +1356,9 @@ class GroupedExpertsTENVFP4(NVFP4ExpertStorageMixin, GroupedExpertsTE):
             self._build_te_weights()
 
 
-class NVFP4RoutedExperts:
-    """For a model's MoE class: the routed experts hold the NVFP4 weights of the checkpoint.
-
-    The torch classes keep them frozen (LoRA trains on top); the Transformer Engine class trains them.
-    """
-
-    experts_cls = GroupedExpertsNVFP4
-    deepep_experts_cls = GroupedExpertsDeepEPNVFP4
-    te_experts_cls = GroupedExpertsTENVFP4
+NVFP4_EXPERTS = ExpertClasses(local=GroupedExpertsNVFP4, deepep=GroupedExpertsDeepEPNVFP4, te=GroupedExpertsTENVFP4)
+"""Expert classes of a layer whose checkpoint stores the routed experts as NVFP4. The torch classes keep them
+frozen (LoRA trains on top); the Transformer Engine class trains them."""
 
 
 def prepare_nvfp4_expert_load(model: nn.Module, checkpoint_dir: str | None) -> None:
