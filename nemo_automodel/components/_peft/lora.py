@@ -750,11 +750,6 @@ def apply_lora_to_linear_modules(
         falls back to the per-linear path under tensor/expert parallelism (DTensor), DoRA, or active
         dropout.
     """
-    # Freeze base model parameters
-    if not skip_freeze:
-        for w in model.parameters():
-            w.requires_grad_(False)
-
     architectures = getattr(getattr(model, "config", None), "architectures", None)
     is_causal_lm = (
         isinstance(architectures, (list, tuple))
@@ -770,6 +765,15 @@ def apply_lora_to_linear_modules(
         is_causal_lm,
         skip_layers=peft_config.skip_layers,
     )
+    num_layers = getattr(getattr(model, "config", None), "num_hidden_layers", None)
+    if peft_config.skip_layers and isinstance(num_layers, int):
+        matcher.validate_skip_layers(num_layers)
+
+    # Freeze base model parameters
+    if not skip_freeze:
+        for w in model.parameters():
+            w.requires_grad_(False)
+
     num_modules_matched = 0
     for name, module in list(model.named_modules()):
         if isinstance(module, (GroupedExperts, GroupedExpertsDeepEP, GroupedExpertsTE, GroupedExpertsMoK)):

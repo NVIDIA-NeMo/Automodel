@@ -20,7 +20,7 @@ uniformly without branching on model type.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import NamedTuple, Protocol, Tuple
 
 import torch
@@ -1548,12 +1548,41 @@ class UnoHiddenLossOutput:
             acceptance probability ``clamp(1 - 0.5 * L1, 0, 1)`` per block slot.
         accept_count_per_pos: Float32 Tensor of shape [block_size] holding unreduced token counts per block slot.
         confidence_loss: Optional detached scalar Tensor holding the normalized confidence BCE loss.
+        metric_sums: Detached recall and calibration totals for reduction across microbatches and ranks.
     """
 
     loss_output: DLLMLossOutput
     accept_sum_per_pos: torch.Tensor
     accept_count_per_pos: torch.Tensor
     confidence_loss: torch.Tensor | None = None
+    metric_sums: dict[str, torch.Tensor] = field(default_factory=dict)
+
+
+@torch.no_grad()
+def _uno_metric_sums(
+    supervise: torch.Tensor,
+    next_valid: torch.Tensor,
+    hits: torch.Tensor,
+    predictions: torch.Tensor | None,
+    targets: torch.Tensor,
+) -> dict[str, torch.Tensor]:
+    """Average recall within each sample, but weight calibration by eligible token pairs."""
+    counts = (supervise[:, :-1] & supervise[:, 1:]).sum(dim=1)
+    sample_hits = torch.zeros_like(supervise).masked_scatter_(supervise, hits & next_valid).sum(dim=1)
+    totals = {
+        "recall_sum": (sample_hits / counts.clamp_min(1)).sum(),
+        "sample_count": (counts > 0).sum(),
+    }
+    if predictions is not None:
+        errors = (predictions - targets) * next_valid
+        totals.update(
+            pair_count=counts.sum(),
+            confidence_abs_error=errors.abs().sum(),
+            confidence_bias=errors.sum(),
+            confidence_pred_mean=(predictions * next_valid).sum(),
+            confidence_target_mean=(targets * next_valid).sum(),
+        )
+    return totals
 
 
 class UnoDistillLoss(nn.Module):
@@ -1723,6 +1752,7 @@ class UnoDistillLoss(nn.Module):
         prev_ids = clean_input_ids[supervise]  # [tokens]
         block_pos = block_pos_2d[supervise]  # [tokens]
         next_valid = has_next_valid[supervise]  # [tokens]
+        next_ids = clean_input_ids.roll(-1, dims=1)[supervise]
         rectifier_active = (block_pos < (block_size - 1)) & next_valid  # [tokens]
 
         num_tokens = student_hidden.size(0)
@@ -1739,7 +1769,11 @@ class UnoDistillLoss(nn.Module):
                 for param in confidence_head.parameters():
                     zero = zero + param.sum() * 0.0
             conf_zero = zero.detach().clone() if confidence_head is not None else None
+            empty = accept_sum[:0]
             return UnoHiddenLossOutput(
+                metric_sums=_uno_metric_sums(
+                    supervise, next_valid, empty.bool(), empty if confidence_head is not None else None, empty
+                ),
                 loss_output=DLLMLossOutput(total_loss=zero, dllm_loss=zero.detach().clone()),
                 accept_sum_per_pos=accept_sum,
                 accept_count_per_pos=accept_count,
@@ -1766,7 +1800,8 @@ class UnoDistillLoss(nn.Module):
             p_ids: torch.Tensor,
             r_act: torch.Tensor,
             n_val: torch.Tensor,
-        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            target_ids: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
             """Project one supervised chunk through the LM head, rectifier, TV/KL, and confidence head.
 
             Args:
@@ -1774,10 +1809,11 @@ class UnoDistillLoss(nn.Module):
                 t_hid: Detached teacher post-norm hidden states, Tensor of shape [chunk, hidden].
                 p_ids: Previous clean token IDs, integer Tensor of shape [chunk].
                 r_act: Bool Tensor of shape [chunk] enabling rectifier bias.
-                n_val: Bool Tensor of shape [chunk] marking positions with a valid next token.
+                n_val: Mask of rows with a supervised successor.
+                target_ids: Clean successor token IDs for recall.
 
             Returns:
-                Tuple ``(tv_rows, kl_rows, conf_rows)``, each a float32 Tensor of shape [chunk].
+                Per-row losses, top-16 hits and optional detached confidence predictions.
             """
             w = lm_weight.to(dtype=s_hid.dtype)
             b = None if lm_bias is None else lm_bias.to(dtype=s_hid.dtype)
@@ -1804,17 +1840,24 @@ class UnoDistillLoss(nn.Module):
                 if conf_dtype is not None:
                     conf_features = conf_features.to(dtype=conf_dtype)
                 conf_logits = confidence_head(conf_features).float()
+                predictions = conf_logits.detach().sigmoid()
                 conf_rows = F.binary_cross_entropy_with_logits(conf_logits, accept_target, reduction="none") * n_val.to(
                     torch.float32
                 )
             else:
                 conf_rows = torch.zeros_like(tv_rows)
-            return tv_rows, kl_rows, conf_rows
+                predictions = None
+            with torch.no_grad():
+                candidates = student_logits.topk(min(16, student_logits.size(-1)), sorted=False).indices
+                hits = (candidates == target_ids[:, None]).any(dim=-1)
+            return tv_rows, kl_rows, conf_rows, hits, predictions
 
         chunk = num_tokens if self.chunk_size is None else self.chunk_size
         tv_parts: list[torch.Tensor] = []
         kl_parts: list[torch.Tensor] = []
         conf_parts: list[torch.Tensor] = []
+        hit_parts: list[torch.Tensor] = []
+        prediction_parts: list[torch.Tensor] = []
         for start in range(0, num_tokens, chunk):
             end = start + chunk
             args = (
@@ -1823,13 +1866,16 @@ class UnoDistillLoss(nn.Module):
                 prev_ids[start:end],
                 rectifier_active[start:end],
                 next_valid[start:end],
+                next_ids[start:end],
             )
             if self.chunk_size is None:
-                tv_chunk, kl_chunk, conf_chunk = _chunk_fn(*args)
+                result = _chunk_fn(*args)
             else:
-                tv_chunk, kl_chunk, conf_chunk = torch.utils.checkpoint.checkpoint(
-                    _chunk_fn, *args, use_reentrant=False
-                )
+                result = torch.utils.checkpoint.checkpoint(_chunk_fn, *args, use_reentrant=False)
+            tv_chunk, kl_chunk, conf_chunk, hits, predictions = result
+            hit_parts.append(hits)
+            if predictions is not None:
+                prediction_parts.append(predictions)
             tv_parts.append(tv_chunk)
             if use_kl:
                 kl_parts.append(kl_chunk)
@@ -1864,4 +1910,11 @@ class UnoDistillLoss(nn.Module):
             accept_sum_per_pos=accept_sum,
             accept_count_per_pos=accept_count,
             confidence_loss=conf_loss_detached,
+            metric_sums=_uno_metric_sums(
+                supervise,
+                next_valid,
+                torch.cat(hit_parts),
+                torch.cat(prediction_parts) if use_conf else None,
+                proxy,
+            ),
         )

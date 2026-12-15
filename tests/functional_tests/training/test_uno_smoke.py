@@ -25,6 +25,8 @@ import datasets
 import pytest
 import torch
 
+from safetensors.torch import load_file
+
 from nemo_automodel.components._peft.lora import LinearLoRA
 from nemo_automodel.components.config._arg_parser import parse_args_and_load_config
 from nemo_automodel.components.loss.dllm_loss import UnoDistillLoss
@@ -128,3 +130,7 @@ def test_uno_plus_resume():
         baseline = next((root / "baseline").rglob("epoch_*_step_5"))
         expected = torch.load(baseline / "uno_aux_state.pt", weights_only=True, map_location="cpu")
         torch.testing.assert_close(state.state_dict()["aux_heads"], expected["aux_heads"])
+        torch.testing.assert_close(
+            load_file(export / "adapter_model.safetensors"),
+            load_file(baseline / "model" / "adapter_model.safetensors"),
+        )

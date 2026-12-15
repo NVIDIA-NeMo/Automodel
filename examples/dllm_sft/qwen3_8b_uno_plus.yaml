@@ -20,7 +20,8 @@
 #   - Selective chunked hidden-state projection (avoids [B, 2L, V] logit allocation)
 #   - Skip-layer LoRA to reduce draft overhead
 #   - Causal Markov rectifier head (vanilla/gated) + acceptance-rate confidence head,
-#     exported directly alongside adapter_model.safetensors for SGLang serving
+#     exported alongside adapter_model.safetensors. The Uno-Plus SGLang loader
+#     supports the vanilla rectifier only.
 #   - Staged block-size schedule with per-stage optimizer & LR warmup reset
 #   - Optional draft_window context trimming
 #
@@ -89,7 +90,7 @@ dllm:
     choices: [2, 4, 8, 16]
     reset_optimizer_each_stage: true
   rectifier:
-    head_type: vanilla       # none | vanilla | gated
+    head_type: vanilla       # Use vanilla for Uno-Plus SGLang. Training also supports none and gated.
     rank: 256
     seed: 42
   confidence:

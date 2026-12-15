@@ -1318,6 +1318,25 @@ class TestUnoDistillLossFromHidden:
             assert torch.isfinite(param.grad).all()
             assert param.grad.abs().sum().item() > 0
 
+    def test_recall_at_16_weights_each_answer_equally(self):
+        from nemo_automodel.components.loss.dllm_loss import UnoDistillLoss
+
+        # Token zero always ranks last. The first answer has two hits in three pairs,
+        # the second has one miss, and the final answer has no eligible pairs.
+        hidden = torch.ones(3, 8, 1)
+        mask = torch.tensor([[1, 1, 1, 1], [1, 1, 0, 0], [1, 0, 0, 0]])
+        out = UnoDistillLoss(chunk_size=2).forward_from_hidden(
+            hidden,
+            lm_weight=torch.arange(17.0)[:, None],
+            clean_input_ids=torch.tensor([[0, 1, 0, 16], [1, 0, 2, 3], [2, 3, 4, 5]]),
+            answer_mask=mask,
+            valid_mask=torch.ones_like(mask),
+            seq_len=4,
+            block_size=2,
+        )
+        assert out.metric_sums["sample_count"] == 2
+        assert out.metric_sums["recall_sum"].item() == pytest.approx(2 / 3)
+
     @pytest.mark.parametrize(("global_pairs", "expected_fraction"), [(None, 1.0), (4, 0.5)])
     def test_confidence_uses_supervised_pairs(self, global_pairs, expected_fraction):
         from nemo_automodel.components.loss.dllm_loss import UnoDistillLoss
@@ -1341,6 +1360,13 @@ class TestUnoDistillLossFromHidden:
             num_confidence_tokens=global_pairs,
         )
         torch.testing.assert_close(out.confidence_loss, torch.tensor(2.0).log() * expected_fraction)
+        # Identical distributions give acceptance 1. Zero logits predict 0.5.
+        assert out.metric_sums["pair_count"] == 2
+        assert out.metric_sums["confidence_abs_error"] == 1
+        assert out.metric_sums["confidence_bias"] == -1
+        assert out.metric_sums["confidence_pred_mean"] == 1
+        assert out.metric_sums["confidence_target_mean"] == 2
+        assert all(not value.requires_grad for value in out.metric_sums.values())
         out.loss_output.total_loss.backward()
         torch.testing.assert_close(head.proj.bias.grad, torch.tensor([-0.5 * expected_fraction]))
 
@@ -1428,6 +1454,7 @@ class TestUnoDistillLossFromHidden:
         assert rectifier.markov_w1.weight.grad is not None
         assert conf_head.proj.weight.grad is not None
         assert out.accept_sum_per_pos.shape == (4,) and out.accept_count_per_pos.sum().item() == 0.0
+        assert all(value.item() == 0 for value in out.metric_sums.values())
 
 
 class TestDFlashNormalizeMean:

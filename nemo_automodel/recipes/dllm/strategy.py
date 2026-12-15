@@ -706,7 +706,7 @@ class UnoStrategy(IDLMStrategy):
         self._accept_sum_buffer: list[torch.Tensor] = []
         self._accept_count_buffer: list[torch.Tensor] = []
         self._num_confidence_tokens: int | None = None
-        self._confidence_loss_buffer: list[torch.Tensor] = []
+        self._metric_sums: list[dict[str, torch.Tensor]] = []
 
     @property
     def _stage_end_steps(self) -> list[int]:
@@ -1164,14 +1164,16 @@ class UnoStrategy(IDLMStrategy):
             recipe._dllm_loss_buffer.append(loss_result.dllm_loss)
             self._accept_sum_buffer.append(hidden_out.accept_sum_per_pos)
             self._accept_count_buffer.append(hidden_out.accept_count_per_pos)
+            totals = hidden_out.metric_sums.copy()
             if hidden_out.confidence_loss is not None:
-                self._confidence_loss_buffer.append(hidden_out.confidence_loss)
+                totals["confidence_loss"] = hidden_out.confidence_loss
+            self._metric_sums.append(totals)
 
             if is_train:
                 (microbatch_loss * recipe._get_dp_group_size(include_cp=True)).backward()
 
     def collect_step_metrics(self, recipe) -> dict[str, float]:
-        """Reduce per-position acceptance proxies, expected acceptance length ``tau``, and confidence loss."""
+        """Reduce per-position acceptance, sample-level recall and token-level confidence metrics."""
         metrics: dict[str, float] = {"uno_block_size": float(self.block_size)}
         if self._accept_sum_buffer:
             accept_sum = recipe._dp_allreduce(torch.stack(self._accept_sum_buffer).sum(dim=0), include_cp=True)
@@ -1186,16 +1188,23 @@ class UnoStrategy(IDLMStrategy):
                         metrics[f"uno_accept_proxy_pos_{k}"] = float(val)
                 if bool(valid_pos.all().item()):
                     metrics["uno_tau"] = float(1.0 + pos_means.cumprod(dim=0).sum().item())
-        if self._confidence_loss_buffer:
-            conf_loss = recipe._dp_allreduce(torch.stack(self._confidence_loss_buffer).sum(), include_cp=True).item()
-            metrics["uno_confidence_loss"] = float(conf_loss)
+        if self._metric_sums:
+            names = tuple(self._metric_sums[0])
+            local = torch.stack([torch.stack([row[name] for name in names]) for row in self._metric_sums]).sum(0)
+            totals = dict(zip(names, recipe._dp_allreduce(local, include_cp=True).tolist(), strict=True))
+            metrics["uno_recall_at_16"] = totals.pop("recall_sum") / max(totals.pop("sample_count"), 1)
+            if "confidence_loss" in totals:
+                # The loss already uses the step-wide denominator computed in pre_step.
+                metrics["uno_confidence_loss"] = totals.pop("confidence_loss")
+                pairs = max(totals.pop("pair_count"), 1)
+                metrics.update({f"uno_{name}": value / pairs for name, value in totals.items()})
         self.clear_step_metrics()
         return metrics
 
     def clear_step_metrics(self) -> None:
         self._accept_sum_buffer.clear()
         self._accept_count_buffer.clear()
-        self._confidence_loss_buffer.clear()
+        self._metric_sums.clear()
 
     def _compute_loss(
         self,

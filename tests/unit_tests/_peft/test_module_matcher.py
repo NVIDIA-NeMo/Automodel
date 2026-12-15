@@ -292,6 +292,17 @@ def test_apply_lora_with_plain_target_module_names():
 
 
 class TestSkipLayers:
+    def test_out_of_bounds_fails_before_freezing(self):
+        from types import SimpleNamespace
+
+        from nemo_automodel.components._peft.lora import PeftConfig, apply_lora_to_linear_modules
+
+        model = nn.Sequential(nn.Linear(4, 4))
+        model.config = SimpleNamespace(num_hidden_layers=2)
+        with pytest.raises(ValueError, match="skip_layers.*outside"):
+            apply_lora_to_linear_modules(model, PeftConfig(skip_layers="1-2"))
+        assert all(param.requires_grad for param in model.parameters())
+
     def test_parse_skip_layers_list_and_ranges(self):
         assert parse_skip_layers(None) == frozenset()
         assert parse_skip_layers("") == frozenset()

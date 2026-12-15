@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Typed configuration, auxiliary heads, and SGLang-compatible checkpoint export for Uno / Uno-Plus."""
+"""Typed configuration, auxiliary heads, and checkpoint export for Uno / Uno-Plus."""
 
 from __future__ import annotations
 
@@ -408,8 +408,7 @@ class UnoAuxHeads(nn.Module):
     prevents :class:`~nemo_automodel.components.checkpoint.addons.PeftAddon` from
     serializing them into ``adapter_config.json`` as ``modules_to_save``, which would
     break HF PEFT and SGLang ``LoRAManager``. Instead, :class:`UnoHeadsAddon` exports
-    them alongside the adapter in SGLang's expected ``rectifier_*`` / ``confidence_*``
-    artifact format.
+    them alongside the adapter as separate rectifier and confidence files.
     """
 
     def __init__(
@@ -506,11 +505,10 @@ class UnoAuxTrainingState:
 
 
 class UnoHeadsAddon:
-    """CheckpointAddon that writes SGLang-ready Uno-Plus rectifier & confidence artifacts.
+    """Export Uno-Plus rectifier and confidence weights alongside the PEFT adapter.
 
-    Writes directly into ``<checkpoint>/model/`` next to ``adapter_config.json`` and
-    ``adapter_model.safetensors`` so SGLang's ``load_uno_rectifier()`` and ``LoRAManager``
-    can serve the checkpoint directly without post-hoc conversion.
+    The Uno-Plus SGLang loader accepts the vanilla rectifier in ``<checkpoint>/model/``.
+    Gated rectifiers and confidence heads require a consumer that supports those heads.
     """
 
     def __init__(self, aux_heads: UnoAuxHeads) -> None:

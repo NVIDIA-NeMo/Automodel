@@ -22,6 +22,7 @@ tiny Qwen3 with Automodel LoRA. The GPU counterpart is ``tests/functional_tests/
 
 import types
 
+import pytest
 import torch
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
@@ -159,8 +160,9 @@ def test_uno_curriculum_switches_block_size_across_steps():
     assert seen == [2, 2, 2, 4, 4, 4]
 
 
-def test_uno_plus_end_to_end_rectifier_confidence_skip_layers_and_export(tmp_path):
-    """End-to-end Uno-Plus CPU smoke: skip-layer LoRA, gated rectifier, confidence head, metrics, and SGLang export."""
+@pytest.mark.parametrize("head_type", ["vanilla", "gated"])
+def test_uno_plus_end_to_end_rectifier_confidence_skip_layers_and_export(tmp_path, head_type):
+    """End-to-end Uno-Plus CPU smoke: skip-layer LoRA, rectifier, confidence head, metrics, and export."""
     import json
 
     from safetensors.torch import load_file
@@ -195,7 +197,7 @@ def test_uno_plus_end_to_end_rectifier_confidence_skip_layers_and_export(tmp_pat
         "block_length": 4,
         "draft_window": 8,
         "loss_chunk_size": 8,
-        "rectifier": {"head_type": "gated", "rank": 8, "seed": 42},
+        "rectifier": {"head_type": head_type, "rank": 8, "seed": 42},
         "confidence": {"enabled": True, "alpha": 0.2, "with_rectifier": True, "detach_features": True, "seed": 42},
     }
     strategy = get_dllm_strategy("uno")
@@ -264,12 +266,17 @@ def test_uno_plus_end_to_end_rectifier_confidence_skip_layers_and_export(tmp_pat
         assert "uno_accept_proxy_mean" in step_metrics
         assert "uno_tau" in step_metrics and step_metrics["uno_tau"] >= 1.0
         assert "uno_confidence_loss" in step_metrics
+        assert 0 <= step_metrics["uno_recall_at_16"] <= 1
+        assert 0 <= step_metrics["uno_confidence_abs_error"] <= 1
+        assert step_metrics["uno_confidence_bias"] == pytest.approx(
+            step_metrics["uno_confidence_pred_mean"] - step_metrics["uno_confidence_target_mean"], abs=1e-6
+        )
         assert step_metrics["uno_block_size"] == 4.0
 
     assert losses[-1] < losses[0], f"Uno-Plus loss did not decrease: {losses[0]:.4f} -> {losses[-1]:.4f}"
     assert all(torch.equal(p, base_weights[name]) for name, p in model.named_parameters() if "lora_" not in name)
 
-    # Verify SGLang-compatible artifact export via UnoHeadsAddon.
+    # Verify both training formats and the vanilla serving projection.
     export_dir = tmp_path / "model"
     registered_addons[0].pre_save(
         model_state=None,
@@ -287,9 +294,19 @@ def test_uno_plus_end_to_end_rectifier_confidence_skip_layers_and_export(tmp_pat
         process_group=None,
     )
     rect_cfg = json.loads((export_dir / "rectifier_config.json").read_text())
-    assert rect_cfg == {"type": "gated", "rank": 8, "vocab_size": VOCAB, "hidden_size": 32}
+    assert rect_cfg == {"type": head_type, "rank": 8, "vocab_size": VOCAB, "hidden_size": 32}
     rect_weights = load_file(str(export_dir / "rectifier_model.safetensors"))
-    assert set(rect_weights.keys()) == {"markov_w1.weight", "markov_w2.weight", "gate_proj.weight", "gate_proj.bias"}
+    expected_keys = {"markov_w1.weight", "markov_w2.weight"}
+    if head_type == "gated":
+        expected_keys.update({"gate_proj.weight", "gate_proj.bias"})
+    else:
+        # The UNO serving loader computes candidate biases from the two embedding tables.
+        previous = torch.tensor([1, 7])
+        candidates = torch.tensor([2, 5, 11])
+        bias = rect_weights["markov_w1.weight"][previous] @ rect_weights["markov_w2.weight"][candidates].T
+        trained = recipe.uno_aux_state.aux_heads.rectifier.compute_step_bias(previous, torch.zeros(2, 32))
+        torch.testing.assert_close(bias, trained[:, candidates])
+    assert set(rect_weights) == expected_keys
 
     conf_cfg = json.loads((export_dir / "confidence_config.json").read_text())
     assert conf_cfg["input_dim"] == 40 and conf_cfg["with_rectifier"] is True

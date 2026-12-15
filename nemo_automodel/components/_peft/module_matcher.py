@@ -230,6 +230,12 @@ class ModuleMatcher:
     # --------------------------------------------------------------------- #
     # Public API                                                            #
     # --------------------------------------------------------------------- #
+    def validate_skip_layers(self, num_layers: int) -> None:
+        """Reject layer IDs outside the full model before patching any modules."""
+        invalid = sorted(layer for layer in self._skip_layer_ids if layer >= num_layers)
+        if invalid:
+            raise ValueError(f"skip_layers contains layer IDs {invalid} outside [0, {num_layers}).")
+
     def match(self, m: nn.Module, name: str | None = None, prefix: str | None = None) -> bool:
         """
         Return whether the module matches the configured inclusion and exclusion rules.

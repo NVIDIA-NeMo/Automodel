@@ -787,6 +787,10 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
         uno_accept = log_data.metrics.get("uno_accept_proxy_mean")
         if uno_accept is not None:
             acc_str += " | accept_proxy {:.4f}".format(uno_accept)
+        if "uno_recall_at_16" in log_data.metrics:
+            acc_str += " | recall@16 {:.4f}".format(log_data.metrics["uno_recall_at_16"])
+        if "uno_confidence_abs_error" in log_data.metrics:
+            acc_str += " | confidence_abs_error {:.4f}".format(log_data.metrics["uno_confidence_abs_error"])
         logging.info(
             "step {} | epoch {} | loss {:.4f} | dllm_loss {:.4f} | grad_norm {:.4f} | "
             "lr {:.2e} | mem {:.2f} GiB | tps {:.2f}({:.2f}/gpu){} | mode {}".format(
