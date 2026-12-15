@@ -209,6 +209,17 @@ def test_second_build_loads_the_saved_packs(tmp_path, config):
 
 
 @pytest.mark.parametrize("config_type", [ThdPackingConfig, NeatPackingConfig])
+def test_output_formats_share_one_entry(
+    tmp_path: Path, config_type: type[NeatPackingConfig | ThdPackingConfig]
+) -> None:
+    for output_format in ("thd", "batched"):
+        config_type(packed_sequence_size=8, cache_dir=str(tmp_path), output_format=output_format).build(
+            _CountingDataset(50)
+        )
+    assert len(_entries(tmp_path)) == 1
+
+
+@pytest.mark.parametrize("config_type", [ThdPackingConfig, NeatPackingConfig])
 def test_cache_uses_the_selected_hf_dataset_split(
     tmp_path: Path, config_type: type[ThdPackingConfig | NeatPackingConfig]
 ) -> None:

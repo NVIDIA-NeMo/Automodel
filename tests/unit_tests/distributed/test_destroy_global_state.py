@@ -102,23 +102,23 @@ def _capture_nccl2_env_at_process_group_creation(monkeypatch) -> list[str | None
     return seen
 
 
-def test_initialize_distributed_legacy_nccl_selects_legacy_backend(monkeypatch):
+def test_initialize_distributed_selects_legacy_backend_by_default(monkeypatch):
     # setenv then delenv so monkeypatch restores the variable after the test.
     monkeypatch.setenv("TORCH_DIST_USE_NCCL2", "placeholder")
     monkeypatch.delenv("TORCH_DIST_USE_NCCL2")
     seen = _capture_nccl2_env_at_process_group_creation(monkeypatch)
 
-    init_utils.initialize_distributed(backend="nccl", legacy_nccl=True)
+    init_utils.initialize_distributed(backend="nccl")
 
     assert seen == ["0"]
 
 
-def test_initialize_distributed_keeps_default_backend_without_legacy_nccl(monkeypatch):
+def test_initialize_distributed_keeps_nccl2_when_legacy_nccl_is_false(monkeypatch):
     monkeypatch.setenv("TORCH_DIST_USE_NCCL2", "placeholder")
     monkeypatch.delenv("TORCH_DIST_USE_NCCL2")
     seen = _capture_nccl2_env_at_process_group_creation(monkeypatch)
 
-    init_utils.initialize_distributed(backend="nccl")
+    init_utils.initialize_distributed(backend="nccl", legacy_nccl=False)
 
     assert seen == [None]
     assert "TORCH_DIST_USE_NCCL2" not in os.environ

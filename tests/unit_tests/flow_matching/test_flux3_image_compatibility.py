@@ -14,6 +14,7 @@
 
 """Exercise the image-only upstream model and its conditioning contract."""
 
+import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -22,7 +23,7 @@ import torch
 
 from nemo_automodel.components.flow_matching.adapters.base import FlowMatchingContext
 from nemo_automodel.components.flow_matching.adapters.flux3 import Flux3Adapter
-from nemo_automodel.components.models.flux3.text_encoding import encode_text_qwen3vl
+from nemo_automodel.components.models.flux3.text_encoding import encode_text_qwen3vl, load_qwen3vl_text_stack
 
 
 @pytest.fixture
@@ -189,3 +190,32 @@ def test_t2i_recipe_lora_targets_only_active_streams(flux3_transformer_cls: type
         if parameter.requires_grad:
             assert parameter.grad is not None, name
             assert torch.isfinite(parameter.grad).all(), name
+
+
+def test_text_stack_loads_processor_from_text_encoder_folder(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Published FLUX.3 checkpoints have no tokenizer/ folder; the processor files live in text_encoder/."""
+    loads = []
+    encoder = MagicMock()
+    encoder.to.return_value = encoder
+    encoder.config.text_config.hidden_size = 4
+    encoder.config.text_config.num_hidden_layers = 6
+
+    def loader(component: str, result: object):
+        def from_pretrained(name: str, **kwargs: object) -> object:
+            loads.append((component, name, kwargs.get("subfolder")))
+            return result
+
+        return SimpleNamespace(from_pretrained=from_pretrained)
+
+    transformers = SimpleNamespace(
+        Qwen3VLForConditionalGeneration=loader("text_encoder", encoder),
+        AutoProcessor=loader("processor", MagicMock()),
+    )
+    transformer_cls = SimpleNamespace(load_config=lambda name, subfolder: {"joint_attention_dim": 12})
+    monkeypatch.setitem(sys.modules, "transformers", transformers)
+    monkeypatch.setitem(sys.modules, "diffusers", SimpleNamespace(Flux3Transformer2DModel=transformer_cls))
+
+    stack = load_qwen3vl_text_stack("/ckpt", "cpu")
+
+    assert loads == [("text_encoder", "/ckpt", "text_encoder"), ("processor", "/ckpt", "text_encoder")]
+    assert stack["text_encoder_out_layers"] == (2, 4, 6)

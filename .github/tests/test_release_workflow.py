@@ -192,18 +192,21 @@ gh() {
                 )
                 self.assertEqual(result.returncode == 0, accepts, result.stderr)
 
-    def test_release_jobs_use_only_the_environment_app_for_github_writes(self) -> None:
-        """Release and freeze use the protected App while PR rehearsals retain read access."""
+    def test_release_jobs_use_only_the_release_writer_for_github_writes(self) -> None:
+        """Release and freeze ask the release writer in the protected environment; no job holds a release key."""
         freeze = yaml.safe_load((ROOT / ".github/workflows/release-freeze.yml").read_text())["jobs"]["code-freeze"]
         self.assertEqual(freeze["with"]["freeze-source-branch"], "main")
         self.assertEqual(freeze["with"]["freeze-commit"], "${{ inputs.freeze-commit }}")
         for job in (freeze, JOBS["bump"], JOBS["finalize"]):
             self.assertEqual(job["with"]["release-environment"], "automodel-release")
             self.assertNotIn("app-id", job["with"])
-            self.assertEqual(job["secrets"]["RELEASE_APP_PRIVATE_KEY"], "${{ secrets.RELEASE_APP_PRIVATE_KEY }}")
-            self.assertTrue(set(job["secrets"]) <= {"RELEASE_APP_PRIVATE_KEY", "SLACK_WEBHOOK", "SLACK_WEBHOOK_ADMIN"})
-        self.assertEqual(JOBS["bump"]["permissions"], {"contents": "read"})
-        self.assertEqual(JOBS["finalize"]["permissions"], {"contents": "read", "pull-requests": "read"})
+            self.assertEqual(job["secrets"]["OIDC_EXCHANGE_URL"], "${{ secrets.OIDC_EXCHANGE_URL }}")
+            self.assertTrue(set(job["secrets"]) <= {"OIDC_EXCHANGE_URL", "SLACK_WEBHOOK", "SLACK_WEBHOOK_ADMIN"})
+        self.assertEqual(freeze["permissions"], {"contents": "read", "id-token": "write"})
+        self.assertEqual(JOBS["bump"]["permissions"], {"contents": "read", "id-token": "write"})
+        self.assertEqual(
+            JOBS["finalize"]["permissions"], {"contents": "read", "pull-requests": "read", "id-token": "write"}
+        )
 
     def test_fern_is_the_documentation_publisher(self) -> None:
         """Reject retired Sphinx dispatches before version and package publication."""
