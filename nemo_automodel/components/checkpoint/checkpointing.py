@@ -1236,6 +1236,9 @@ class Checkpointer:
             if candidate_parts is not None:
                 part_loaded_model_state_dict = candidate_state_dict
                 checkpoint_load_parts = candidate_parts
+            # The mapping holds the storage of every parameter. FSDP pins an offloaded parameter by a copy when the load
+            # installs it, and the first copy could not be freed while the mapping lives.
+            del candidate_state_dict
 
         safetensors_requires_full_cpu = (
             is_safetensors
@@ -1586,6 +1589,11 @@ class Checkpointer:
             )
         # Omitted module metadata stays local while strict installation still checks real weights.
         state_dict.update(preserved_extra_state)
+        if is_init_step:
+            # DCP wrote the packed codes of experts kept in host memory through their DTensors; the tensors that
+            # from_hf rebuilds are regular ones, which set_model_state_dict cannot copy into a DTensor.
+            for part in model_state.model:
+                state_dict = _fill_one_rank_units(_one_rank_units_beside_unsharded(part), state_dict)
         model_state.load_state_dict(
             state_dict,
             strict=not (
@@ -3089,14 +3097,15 @@ def _one_rank_units_beside_unsharded(part: nn.Module) -> dict[str, nn.Parameter]
 def _fill_one_rank_units(
     units: dict[str, nn.Parameter], state_dict: dict[str, torch.Tensor]
 ) -> dict[str, torch.Tensor]:
-    """Copy the checkpoint's tensors into DTensors of one rank and return the rest of the state dict.
+    """Copy the checkpoint's regular tensors into DTensors of one rank and return the rest of the state dict.
 
     A DTensor of one rank holds its whole tensor, so there is nothing to slice: the value is copied into the
     local tensor on the device where it lies.
 
     Args:
         units: DTensor parameters of one rank by name, from ``_one_rank_units_beside_unsharded``.
-        state_dict: Full state dict with regular tensors, by the same names.
+        state_dict: Full state dict by the same names. A DTensor in it is a destination that DCP has filled
+            in place and stays in the returned dict.
 
     Returns:
         ``state_dict`` without the entries copied.
@@ -3104,12 +3113,18 @@ def _fill_one_rank_units(
     Raises:
         RuntimeError: If a tensor of the state dict has another shape than its parameter.
     """
+    try:
+        from torch.distributed.tensor import DTensor
+    except ImportError:  # pragma: no cover - older torch
+        from torch.distributed._tensor import DTensor
+
     rest = dict(state_dict)
     with torch.no_grad():
         for name, parameter in units.items():
-            value = rest.pop(name, None)
-            if value is None:
+            value = rest.get(name)
+            if value is None or isinstance(value, DTensor):
                 continue
+            del rest[name]
             if value.shape != parameter.shape:
                 raise RuntimeError(
                     f"Cannot load {name}: the checkpoint tensor has shape {tuple(value.shape)}, "

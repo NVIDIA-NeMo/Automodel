@@ -20,27 +20,34 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+from safetensors.torch import save_file
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
 from torch.distributed.fsdp import CPUOffloadPolicy, FSDPModule
 from torch.distributed.tensor import DTensor
+from torch.multiprocessing.reductions import StorageWeakRef
 
 from nemo_automodel.components._peft.lora_experts_nvfp4 import GroupedExpertsLoRANVFP4
 from nemo_automodel.components.checkpoint.checkpointing import (
+    CheckpointingConfig,
     _load_full_state_dict_into_model,
     _one_rank_units_beside_unsharded,
     to_empty_parameters_only,
 )
 from nemo_automodel.components.checkpoint.stateful_wrappers import ModelState
+from nemo_automodel.components.models.common import BackendConfig
+from nemo_automodel.components.models.nemotron_v3.model import NemotronHForCausalLM
 from nemo_automodel.components.moe import quantized_experts
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.layers import GroupedExperts
 from nemo_automodel.components.moe.quantized_experts import (
     GroupedExpertsNVFP4,
+    apply_nvfp4_to_moe_experts,
     host_resident_packed_parameters,
     offload_packed_experts,
 )
 from nemo_automodel.components.moe.state_dict_utils import split_experts_weights_dtensor_aware
 from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
+from tests.unit_tests.models.nemotron_v3.test_nemotron_v3_model import MockNemotronV3Config
 
 NUM_TOKENS = 32
 
@@ -277,6 +284,96 @@ def test_base_load_fills_offloaded_experts_under_activation_checkpoint_wrappers(
     assert gradients.keys() == gradients_ref.keys() and gradients
     for name, gradient in gradients.items():
         torch.testing.assert_close(gradient, gradients_ref[name], atol=0, rtol=0)
+
+
+def _nemotron_model(device: torch.device, policy: CPUOffloadPolicy | None, declares_quantization: bool) -> nn.Module:
+    """A materialized two-layer Nemotron V3 with NVFP4 experts, in host memory when there is a policy."""
+    config = MockNemotronV3Config(layers_block_type=["mamba", "moe"], vocab_size=64)
+    backend = BackendConfig(attn="sdpa", linear="torch", rms_norm="torch", experts="torch_mm", dispatcher="torch")
+    with torch.device("meta"):
+        model = NemotronHForCausalLM(config, backend=backend)
+        apply_nvfp4_to_moe_experts(model)
+    if declares_quantization:
+        model.config.quantization_config = {"quant_method": "modelopt", "quant_algo": "NVFP4"}
+    if policy is not None:
+        offload_packed_experts(model, policy)
+    to_empty_parameters_only(model, device=device, host_parameters=host_resident_packed_parameters(model))
+    for module in model.modules():
+        for name, buffer in module.named_buffers(recurse=False):
+            setattr(module, name, torch.zeros_like(buffer, device=device))
+    return model
+
+
+def _write_base_checkpoint(model: nn.Module, directory) -> None:
+    """Write a checkpoint with the tensors that ``model`` reads, each with bytes of its own."""
+    generator = torch.Generator().manual_seed(0)
+    checkpoint = {}
+    for key, tensor in model.state_dict_adapter.to_hf(model.state_dict(), for_checkpoint_load=True).items():
+        if tensor.dtype in (torch.uint8, torch.float8_e4m3fn):
+            # The E4M3 codes below 100 are finite and not NaN.
+            codes = torch.randint(0, 100, tensor.shape, dtype=torch.uint8, generator=generator)
+            checkpoint[key] = codes.view(tensor.dtype)
+        else:
+            checkpoint[key] = torch.rand(tensor.shape, generator=generator).add(0.5).to(tensor.dtype)
+    save_file(checkpoint, directory / "model.safetensors")
+
+
+def _load_base(model: nn.Module, directory) -> None:
+    checkpointer = CheckpointingConfig(save_consolidated=False).build(0, 0, 0)
+    try:
+        checkpointer.load_model(model, str(directory), is_init_step=True)
+    finally:
+        checkpointer.close()
+
+
+# The loader picks its path, the whole checkpoint read into host memory or the direct one, by this declaration too.
+@pytest.mark.parametrize("declares_quantization", [True, False], ids=["quantization_declared", "not_declared"])
+def test_base_load_of_a_checkpoint_fills_offloaded_experts(
+    one_rank, tmp_path, monkeypatch, device, declares_quantization
+):
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    reference = _nemotron_model(device, None, declares_quantization)
+    _write_base_checkpoint(reference, tmp_path)
+    _load_base(reference, tmp_path)
+    model = _nemotron_model(device, _policy(), declares_quantization)
+
+    _load_base(model, tmp_path)
+
+    in_host = host_resident_packed_parameters(model)
+    assert len(in_host) == 6
+    for name, parameter in model.named_parameters():
+        assert _local(parameter).device == (torch.device("cpu") if parameter in in_host else device), name
+    loaded, expected = model.state_dict(), reference.state_dict()
+    assert loaded.keys() == expected.keys()
+    for key, tensor in expected.items():
+        assert loaded[key].dtype == tensor.dtype and loaded[key].shape == tensor.shape, key
+        # Compare bytes: E4M3 tensors have no equality operator.
+        actual = _local(loaded[key]).cpu().reshape(-1).view(torch.uint8)
+        assert torch.equal(actual, tensor.cpu().reshape(-1).view(torch.uint8)), key
+
+
+@pytest.mark.parametrize("declares_quantization", [True, False], ids=["quantization_declared", "not_declared"])
+def test_base_load_frees_each_host_copy_of_an_expert_once_it_is_pinned(
+    one_rank, tmp_path, monkeypatch, device, declares_quantization
+):
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    _write_base_checkpoint(_nemotron_model(device, None, declares_quantization), tmp_path)
+    model = _nemotron_model(device, CPUOffloadPolicy(pin_memory=True), declares_quantization)
+    first_copies = [
+        StorageWeakRef(_local(parameter).untyped_storage()) for parameter in host_resident_packed_parameters(model)
+    ]
+    alive_at_each_pin = []
+
+    def pin_memory(tensor: torch.Tensor) -> torch.Tensor:
+        alive_at_each_pin.append(sum(not copy.expired() for copy in first_copies))
+        return tensor.clone()
+
+    # Pinning needs an accelerator; what is tested is how long the tensor it copies from lives.
+    monkeypatch.setattr(torch.Tensor, "pin_memory", pin_memory)
+
+    _load_base(model, tmp_path)
+
+    assert alive_at_each_pin == [6, 5, 4, 3, 2, 1]
 
 
 def test_training_checkpoint_restores_adapters_beside_offloaded_experts(one_rank, moe_config, device):
