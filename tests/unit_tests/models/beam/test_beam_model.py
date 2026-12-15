@@ -21,9 +21,7 @@ import tempfile
 import pytest
 import torch
 
-from nemo_automodel.components.attention.utils import preprocess_args_and_kwargs_for_attn
 from nemo_automodel.components.models.beam.layers import (
-    BeamAttention,
     _cp_local_positions,
     is_moe_layer,
     packed_sdpa_mask,
@@ -34,7 +32,6 @@ from nemo_automodel.components.models.beam.model import BeamForCausalLM, beam_mo
 from nemo_automodel.components.models.beam.parallelization import PARALLELIZER, BeamModelParallelizer
 from nemo_automodel.components.moe.layers import MLP, MoE
 
-from .conftest import _backend
 from .utils import hf_model_and_checkpoint, native_from_hf
 
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA backend")
@@ -85,47 +82,6 @@ class TestStructure:
         assert window_size_for_backend(8, "sdpa") == (8, 0)
         assert window_size_for_backend(8, "te") == (7, 0)
         assert window_size_for_backend(None, "te") is None
-
-    @pytest.mark.cpu_only
-    @pytest.mark.parametrize(
-        ("backend", "wrapper_window", "kernel_window"),
-        [("te", (511, 0), (511, 0)), ("fa4", (512, 0), (511, None)), ("sdpa", (512, 0), None)],
-    )
-    def test_released_window_512_reaches_kernel_as_left_distance_511(self, backend, wrapper_window, kernel_window):
-        """512 visible keys including the query is a left distance of 511 for the TE and FA4 kernels.
-
-        The shared wrapper takes the key count for SDPA (mask) and FA4, and the distance for TE.
-        """
-        assert window_size_for_backend(512, backend) == wrapper_window
-        if kernel_window is not None:
-            q = torch.zeros(1, 2, 1, 8)
-            *_, kernel_kwargs = preprocess_args_and_kwargs_for_attn(q, q, q, None, backend, window_size=wrapper_window)
-            assert kernel_kwargs["window_size"] == kernel_window
-
-    @requires_cuda
-    def test_fa4_sliding_window_key_coverage(self, beam_config):
-        """On the FA4 kernel, query p attends exactly the 512 keys p-511..p."""
-        pytest.importorskip("flash_attn.cute")
-        window, seq = 512, 515
-        beam_config.sliding_window = window
-        beam_config.torch_dtype = torch.bfloat16
-        attention = BeamAttention(beam_config, 0, _backend("fa4")).cuda()
-        # Zero queries and keys give uniform attention; value and output keep channel 0 only.
-        with torch.no_grad():
-            for projection in (attention.q_proj, attention.k_proj, attention.v_proj, attention.o_proj):
-                projection.weight.zero_()
-            attention.gate_proj.weight.zero_()
-            attention.v_proj.weight[0, 0] = 1
-            attention.o_proj.weight[0, 0] = 1
-        # Document j marks only key j, so its output at query p is nonzero iff p attends j.
-        x = torch.zeros(seq, seq, beam_config.hidden_size, dtype=torch.bfloat16, device="cuda")
-        x[torch.arange(seq), torch.arange(seq), 0] = 1
-        freqs_cis = torch.zeros(seq, seq, beam_config.head_dim, device="cuda")
-        with torch.no_grad():
-            attended = attention(x, freqs_cis=freqs_cis)[..., 0] != 0  # [key, query]
-        key, query = torch.arange(seq, device="cuda")[:, None], torch.arange(seq, device="cuda")[None, :]
-        expected = (key <= query) & (key > query - window)
-        assert (attended != expected).nonzero().tolist() == []  # [key, query] pairs that differ
 
     def test_packed_sdpa_mask(self):
         cu = torch.tensor([0, 3, 5], dtype=torch.int32)

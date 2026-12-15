@@ -140,13 +140,12 @@ def depth_scaled_residual_coefs(layer_idx: int, is_attention: bool) -> tuple[flo
 
 
 def window_size_for_backend(sliding_window: int | None, attn_impl: str) -> tuple[int, int] | None:
-    """Translate the visible-token window W (keys including the query) into the shared wrapper's ``window_size``.
+    """Translate the visible-token window W: SDPA uses W, TE/FA use inclusive offsets (W-1, 0).
 
-    SDPA and FA4 take W: the wrapper builds the SDPA mask from W and converts W to FA4's left distance itself.
-    TE takes the left distance (W-1, 0), which the wrapper forwards unchanged. Flex takes sliding_window=W directly."""
+    Flex takes sliding_window=W directly."""
     if sliding_window is None:
         return None
-    if attn_impl in ("sdpa", "fa4"):
+    if attn_impl == "sdpa":
         return (int(sliding_window), 0)
     return (int(sliding_window) - 1, 0)
 
