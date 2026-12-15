@@ -1,5 +1,0 @@
-recipe: TrainFinetuneRecipeForNextTokenPrediction
-ci:
-  nemo_ci_schedule: nightly,release
-  cluster_tag: h100
-  dataloader: 1  # error: cannot override `dataloader`

@@ -16,6 +16,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+import yaml
 
 from tools.lint_example_yamls import lint_yaml_text
 
@@ -46,12 +47,12 @@ _CI_SAMPLES = Path(__file__).parent / "fixtures" / "ci_overrides"
 
 def _ci_cases():
     for category in ("allowed", "blocked"):
-        samples = sorted((_CI_SAMPLES / category).glob("*.yaml"))
+        samples = yaml.safe_load((_CI_SAMPLES / category / "cases.yaml").read_text(encoding="utf-8"))
         assert samples, f"No {category} CI samples found"
-        for sample in samples:
-            text = sample.read_text(encoding="utf-8")
+        for stem, text in samples.items():
+            sample = Path(category) / f"{stem}.yaml"
+            name = f"{category}/{stem}"
             # Reuse single-scope recipes across phases without duplicating YAML files.
-            name = f"{category}/{sample.stem}"
             yield pytest.param(sample, text, id=name)
             if "\n  release:" in text:
                 for phase in ("nightly", "convergence", "performance", "checkpoint_robustness"):

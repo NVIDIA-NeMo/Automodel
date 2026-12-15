@@ -1,6 +1,0 @@
-recipe: TrainFinetuneRecipeForNextTokenPrediction
-ci:
-  nemo_ci_schedule: nightly,release
-  cluster_tag: h100
-  release:
-    validation_dataloader.batch_size: 1  # error: cannot override `validation_dataloader.batch_size`
