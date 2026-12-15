@@ -908,9 +908,7 @@ class UnoPlusStrategy(UnoStrategy):
         because Uno-Plus averages over each microbatch's own response rows.
         """
         rows = noise_mask.bool() & valid_mask.bool()
-        next_supervised = torch.zeros_like(rows)
-        next_supervised[:, :-1] = rows[:, 1:]
-        next_supervised = next_supervised[rows]
+        next_supervised = torch.nn.functional.pad(rows[:, 1:], (0, 1))[rows]
         block_positions = (torch.arange(seq_len, device=rows.device) % self.block_size).expand_as(rows)[rows]
         correction, confidence_logits = self.heads(self._lm_head_input[:, :seq_len][rows], clean_input_ids[rows])
         self._lm_head_input = None
