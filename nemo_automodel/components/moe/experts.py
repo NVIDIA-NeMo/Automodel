@@ -971,9 +971,11 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
         )
 
         # EP variable-length all-gather
+        ep_group = None
+        gathered_lens = ()
+        local_num_tokens = x.size(0)
         if ep_size > 1:
             ep_group = ep_mesh.get_group()
-            local_num_tokens = x.size(0)
 
             x, weights, indices, token_mask, gathered_lens = self._gather_ep_inputs(
                 x, token_mask, weights, indices, ep_group=ep_group, ep_size=ep_size

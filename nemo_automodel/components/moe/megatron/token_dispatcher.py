@@ -1373,6 +1373,8 @@ class MoEFlexTokenDispatcher:
         # Initialize metadata
         probs = self._initialize_metadata(num_local_tokens=num_local_tokens, probs=probs)
 
+        if isinstance(self._comm_manager, _HybridEPManager):
+            raise ValueError("HybridEP requires routing metadata")
         self._comm_manager.setup_metadata(num_local_tokens=num_local_tokens, probs=probs)
         return hidden_states, self._comm_manager.token_probs
 

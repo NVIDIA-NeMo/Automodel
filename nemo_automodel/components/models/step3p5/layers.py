@@ -279,25 +279,15 @@ class Step3p5Attention(nn.Module):
         position_ids: torch.Tensor | None = None,
         **attn_kwargs: Any,
     ) -> torch.Tensor:
-        if len(x.shape) == 2:
-            qkv_format = "thd"
-            num_tokens = x.shape[0]
-        else:
-            qkv_format = "bshd"
-            bsz, seqlen, _ = x.size()
+        qkv_format = "thd" if len(x.shape) == 2 else "bshd"
 
         q = self.q_proj(x)
         k = self.k_proj(x)
         v = self.v_proj(x)
 
-        if qkv_format == "thd":
-            q = q.view(num_tokens, self.num_heads, self.head_dim)
-            k = k.view(num_tokens, self.num_kv_heads, self.head_dim)
-            v = v.view(num_tokens, self.num_kv_heads, self.head_dim)
-        else:
-            q = q.view(bsz, seqlen, self.num_heads, self.head_dim)
-            k = k.view(bsz, seqlen, self.num_kv_heads, self.head_dim)
-            v = v.view(bsz, seqlen, self.num_kv_heads, self.head_dim)
+        q = q.view(*x.shape[:-1], self.num_heads, self.head_dim)
+        k = k.view(*x.shape[:-1], self.num_kv_heads, self.head_dim)
+        v = v.view(*x.shape[:-1], self.num_kv_heads, self.head_dim)
 
         # Per-head RMSNorm
         q = self.q_norm(q)
@@ -323,8 +313,7 @@ class Step3p5Attention(nn.Module):
             )
 
         # Compute head-wise gate if enabled
-        if self.use_head_wise_attn_gate:
-            gate_states = self.g_proj(x)
+        gate_states = self.g_proj(x) if self.use_head_wise_attn_gate else None
 
         # Backend-specific attention
         window_size = (-1, 0) if self.sliding_window is None else (self.sliding_window, 0)
@@ -335,15 +324,10 @@ class Step3p5Attention(nn.Module):
         out = postprocess_output_for_attn(out, self.backend.attn)
 
         # Apply head-wise gate
-        if self.use_head_wise_attn_gate:
-            if qkv_format == "thd":
-                out = out.view(num_tokens, self.num_heads, self.head_dim)
-                out = out * gate_states.unsqueeze(-1).sigmoid()
-                out = out.view(num_tokens, -1)
-            else:
-                out = out.view(bsz, seqlen, self.num_heads, self.head_dim)
-                out = out * gate_states.unsqueeze(-1).sigmoid()
-                out = out.view(bsz, seqlen, -1)
+        if gate_states is not None:
+            out = out.view(*x.shape[:-1], self.num_heads, self.head_dim)
+            out = out * gate_states.unsqueeze(-1).sigmoid()
+            out = out.view(*x.shape[:-1], -1)
         else:
             flatten_dim = 2 if qkv_format == "bshd" else 1
             out = out.flatten(flatten_dim)

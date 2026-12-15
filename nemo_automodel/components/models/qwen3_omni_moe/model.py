@@ -675,6 +675,7 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
             inputs_embeds = inputs_embeds.masked_scatter(audio_mask, audio_features)
 
         # Images
+        image_mask = None
         if pixel_values is not None:
             image_features = self.get_image_features(pixel_values, image_grid_thw)
             # transformers >=5.15 returns one tensor per image; earlier versions
@@ -712,7 +713,7 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
             )
             inputs_embeds = inputs_embeds.masked_scatter(video_mask, video_embeds)
 
-            if visual_embeds_multiscale is None:
+            if image_mask is None:
                 visual_embeds_multiscale = video_embeds_multiscale
                 visual_pos_masks = video_mask
             else:

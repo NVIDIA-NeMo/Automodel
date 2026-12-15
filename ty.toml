@@ -1,5 +1,5 @@
 # ty: type checking (https://github.com/astral-sh/ty)
-# Default: permissive. Strict checks are opt-in per-file via overrides below.
+# The global rules apply across src. Full checks and required annotations use the overrides below.
 # Phase 1 modules: launcher, attention, config, optim, loggers
 # To advance to the next phase, move module paths from the "Phase 2" comment
 # into the active overrides list and fix any new errors.
@@ -59,7 +59,10 @@ allowed-unresolved-imports = [
 
 [rules]
 missing-argument = "error"
-unused-ignore-comment = "warn"
+possibly-missing-import = "error"
+possibly-missing-implicit-call = "error"
+possibly-unresolved-reference = "error"
+unused-ignore-comment = "error"
 possibly-missing-attribute = "error"
 
 # Phase 1: small, well-typed, leaf-dependency modules
@@ -93,7 +96,6 @@ include = [
 
 [overrides.rules]
 # Stricter checking for Phase 1 modules
-possibly-unresolved-reference = "error"
 unresolved-import = "error"
 
 # Phase 2 (uncomment when ready):
@@ -104,7 +106,6 @@ unresolved-import = "error"
 # ]
 #
 # [overrides.rules]
-# possibly-unresolved-reference = "error"
 # unresolved-import = "error"
 
 # Phase 3 (uncomment when ready):
@@ -116,5 +117,4 @@ unresolved-import = "error"
 # ]
 #
 # [overrides.rules]
-# possibly-unresolved-reference = "error"
 # unresolved-import = "error"

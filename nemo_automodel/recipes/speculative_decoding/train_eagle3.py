@@ -25,6 +25,7 @@ from collections import deque
 from contextlib import nullcontext
 from dataclasses import asdict
 from types import SimpleNamespace
+from typing import cast
 
 import torch
 import torch.distributed as dist
@@ -888,7 +889,8 @@ class TrainEagle3Recipe(PeagleRecipeMixin, SpecDecodeRecipeBase):
         # The reconsideration trainer uses BF16 autocast with FP32 optimizer
         # weights. The existing recipes keep their configured compute dtype.
         draft_dtype = torch.float32 if self.parallel_reconsideration is not None else self.compute_dtype
-        self.draft_model = draft_cls(draft_config_obj).to(device=self.device, dtype=draft_dtype)
+        draft_module = draft_cls(draft_config_obj)
+        self.draft_model = cast(torch.nn.Module, draft_module).to(device=self.device, dtype=draft_dtype)
         # Seed draft embeddings from the target: directly from the live target,
         # or from the embeddings stored alongside the offline cache.
         embed_source = (

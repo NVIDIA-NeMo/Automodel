@@ -685,6 +685,7 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
         te_ctx = self.te_quantization.maybe_te_autocast() if self.te_quantization is not None else nullcontext()
         with train_ctx(), sync_ctx, ExitStack() as student_ctx:
             # No grad for teacher forward.
+            teacher_logits = separate_teacher_logits
             if separate_teacher_logits is None:
                 with (
                     ScopedModuleOffloading(self.teacher_model, enabled=self._offload_teacher_model),
@@ -693,8 +694,6 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
                     teacher_batch = filter_forward_kwargs(self.teacher_model, batch)
                     teacher_logits = self.teacher_model(**teacher_batch)
                     teacher_logits = getattr(teacher_logits, "logits", teacher_logits).detach().clone()
-            else:
-                teacher_logits = separate_teacher_logits
 
             # The student runs under its TE quantization; the full-precision teacher above does not.
             student_ctx.enter_context(te_ctx)

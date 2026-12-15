@@ -812,6 +812,7 @@ class DeepseekV41Attention(nn.Module):
             if state.global_valid is not None
             else replace(state, global_valid=global_valid, global_seq_ids=global_seq_ids)
         )
+        width = 0
         if self.compress_ratio:
             width = global_sequence // self.compress_ratio
             local_width = sequence // self.compress_ratio

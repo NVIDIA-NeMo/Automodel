@@ -563,26 +563,23 @@ class GPTDataset(MockableDataset[dict[str, torch.Tensor]]):
         if path_to_cache is None and not self.config.mock:
             path_to_cache = os.path.join(self.dataset.path_prefix, "cache", f"{type(self).__name__}_indices")
 
-        if path_to_cache:
-            base = f"{self.unique_description_hash}-{type(self).__name__}-{self.index_split.name}"
-            get_path_to = lambda affix: os.path.join(path_to_cache, f"{base}-{affix}")
-            path_to_description = get_path_to("description.txt")
-            path_to_document_index = get_path_to("document_index.npy")
-            path_to_sample_index = get_path_to("sample_index.npy")
-            path_to_shuffle_index = get_path_to("shuffle_index.npy")
-            cache_hit = all(
-                map(
-                    os.path.isfile,
-                    [
-                        path_to_description,
-                        path_to_document_index,
-                        path_to_sample_index,
-                        path_to_shuffle_index,
-                    ],
-                )
+        base = f"{self.unique_description_hash}-{type(self).__name__}-{self.index_split.name}"
+        get_path_to = lambda affix: os.path.join(path_to_cache or "", f"{base}-{affix}")
+        path_to_description = get_path_to("description.txt")
+        path_to_document_index = get_path_to("document_index.npy")
+        path_to_sample_index = get_path_to("sample_index.npy")
+        path_to_shuffle_index = get_path_to("shuffle_index.npy")
+        cache_hit = bool(path_to_cache) and all(
+            map(
+                os.path.isfile,
+                [
+                    path_to_description,
+                    path_to_document_index,
+                    path_to_sample_index,
+                    path_to_shuffle_index,
+                ],
             )
-        else:
-            cache_hit = False
+        )
 
         if not path_to_cache or (
             not cache_hit and (not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0)
@@ -595,6 +592,7 @@ class GPTDataset(MockableDataset[dict[str, torch.Tensor]]):
             num_epochs = self._get_num_epochs(num_tokens_per_epoch)
 
             if num_epochs == 1:
+                num_samples_sans_final_epoch = 0
                 separate_final_epoch = False
             else:
                 # Get the number of samples for the last epoch

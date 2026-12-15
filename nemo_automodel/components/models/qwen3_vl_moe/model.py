@@ -176,6 +176,8 @@ class Qwen3VLMoeModel(HFQwen3VLMoeModel):
             # via fast integer comparison rather than the fragile bfloat16
             # embedding comparison path.
             image_mask = None
+            deepstack_image_embeds = []
+            deepstack_video_embeds = []
             video_mask = None
 
             has_images = pixel_values is not None

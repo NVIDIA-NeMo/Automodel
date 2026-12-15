@@ -126,6 +126,7 @@ class ImagePatcher:
         assert 1 >= img_rate_thr >= 0, "The `in_rate_thr` should lie in 0~1"
         windows = []
         # Sliding windows.
+        x_num = y_num = 0
         for size, step in zip(sizes, steps):
             size_w, size_h = size
             step_w, step_h = step

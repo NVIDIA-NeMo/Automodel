@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import cast
 
 import torch
 import torch.distributed as dist
@@ -61,7 +62,7 @@ class LlamaParallelReconsiderationDraftModel(LlamaEagle3DraftModel):
         self.post_init()
         # The inherited RMSNorms otherwise start in BF16 even when loading
         # FP32 optimizer weights through from_pretrained.
-        self.to(dtype=self.lm_head.weight.dtype)
+        cast(torch.nn.Module, self).to(dtype=self.lm_head.weight.dtype)
 
     def draft_step(
         self,

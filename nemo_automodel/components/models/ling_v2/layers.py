@@ -113,25 +113,15 @@ class BailingMoeV2Attention(nn.Module):
         attention_mask: torch.Tensor | None = None,
         **attn_kwargs: Any,
     ) -> torch.Tensor:
-        if len(x.shape) == 2:
-            qkv_format = "thd"
-            num_tokens = x.shape[0]
-        else:
-            qkv_format = "bshd"
-            bsz, seqlen, _ = x.size()
+        qkv_format = "thd" if len(x.shape) == 2 else "bshd"
 
         q = self.q_proj(x)
         k = self.k_proj(x)
         v = self.v_proj(x)
 
-        if qkv_format == "thd":
-            q = q.view(num_tokens, self.num_heads, self.head_dim)
-            k = k.view(num_tokens, self.num_kv_heads, self.head_dim)
-            v = v.view(num_tokens, self.num_kv_heads, self.head_dim)
-        else:
-            q = q.view(bsz, seqlen, self.num_heads, self.head_dim)
-            k = k.view(bsz, seqlen, self.num_kv_heads, self.head_dim)
-            v = v.view(bsz, seqlen, self.num_kv_heads, self.head_dim)
+        q = q.view(*x.shape[:-1], self.num_heads, self.head_dim)
+        k = k.view(*x.shape[:-1], self.num_kv_heads, self.head_dim)
+        v = v.view(*x.shape[:-1], self.num_kv_heads, self.head_dim)
 
         if self.use_qk_norm:
             q = self.q_norm(q)

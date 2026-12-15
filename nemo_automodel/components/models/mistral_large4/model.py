@@ -753,22 +753,22 @@ class MistralLarge4ForCausalLM(MistralLarge4PipelineMixin, HFCheckpointingMixin,
             doc = _mistral_packed_document_ids.reshape(-1).to(device=device, dtype=torch.long)
             if seq_lens is not None and bool((doc >= (seq_lens >= 0).sum()).any()):
                 raise ValueError("Mistral packed THD document IDs exceed the packed document count")
-        elif qkv_format == "thd":
-            if (
-                batch != 1
-                or cu_seqlens is None
-                or cu_seqlens.ndim != 1
-                or cu_seqlens.dtype not in (torch.int32, torch.int64)
-            ):
-                raise ValueError("THD requires batch=1 and one-dimensional integer cu_seqlens")
-            cu = cu_seqlens.to(device=device, dtype=torch.long)
-            if cu.numel() < 2 or int(cu[0]) != 0 or int(cu[-1]) != count or bool((cu[1:] <= cu[:-1]).any()):
-                raise ValueError("cu_seqlens must strictly partition token storage from zero to token count")
         else:
-            if cu_seqlens is not None:
-                raise ValueError("cu_seqlens requires thd format")
-            cu = torch.arange(0, count + 1, length, device=device)
-        if not prepared_packed:
+            if qkv_format == "thd":
+                if (
+                    batch != 1
+                    or cu_seqlens is None
+                    or cu_seqlens.ndim != 1
+                    or cu_seqlens.dtype not in (torch.int32, torch.int64)
+                ):
+                    raise ValueError("THD requires batch=1 and one-dimensional integer cu_seqlens")
+                cu = cu_seqlens.to(device=device, dtype=torch.long)
+                if cu.numel() < 2 or int(cu[0]) != 0 or int(cu[-1]) != count or bool((cu[1:] <= cu[:-1]).any()):
+                    raise ValueError("cu_seqlens must strictly partition token storage from zero to token count")
+            else:
+                if cu_seqlens is not None:
+                    raise ValueError("cu_seqlens requires thd format")
+                cu = torch.arange(0, count + 1, length, device=device)
             doc = torch.bucketize(rows, cu[1:], right=True)
         valid = torch.ones(count, dtype=torch.bool, device=device)
         if attention_mask is not None:

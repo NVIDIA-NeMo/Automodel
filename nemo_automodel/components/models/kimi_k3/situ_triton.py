@@ -56,8 +56,6 @@ try:
     HAVE_TRITON = True
 except ImportError:  # pragma: no cover - exercised only where Triton is absent
     HAVE_TRITON = False
-
-if not HAVE_TRITON:  # pragma: no cover
     triton = MagicMock()
     triton.jit = null_decorator
     triton.autotune = null_decorator
@@ -182,6 +180,7 @@ def _situ_bwd_kernel(
     rows = pid_r * BLOCK_R + tl.arange(0, BLOCK_R)
     rmask = rows < n_rows
     rows64 = rows.to(tl.int64)
+    w = tl.full([BLOCK_R], 1.0, tl.float32)
     if HAS_RW:
         w = tl.load(rw_ptr + rows, mask=rmask, other=0.0).to(tl.float32)
     acc = tl.zeros([BLOCK_R], dtype=tl.float32)

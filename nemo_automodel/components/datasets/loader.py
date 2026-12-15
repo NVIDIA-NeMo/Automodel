@@ -881,6 +881,8 @@ class DataloaderConfig:
             )
         if isinstance(self.dataset_config, TokenizerDatasetConfig):
             return self.dataset_config.build(tokenizer=tokenizer)
+        if isinstance(self.dataset_config, StreamDatasetConfig):
+            raise TypeError("Streaming datasets require a stream build context")
         return self.dataset_config.build()
 
     def _packing_for_build(self, local_gpus: int) -> PackingConfig | None:

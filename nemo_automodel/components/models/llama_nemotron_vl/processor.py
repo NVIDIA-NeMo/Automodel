@@ -11,13 +11,13 @@ from typing import Any, Dict, List, Literal, Tuple, Union
 import requests
 import torch
 from PIL import Image
+from PIL.Image import Resampling as PILImageResampling
 from transformers import BatchEncoding, PretrainedConfig, ProcessorMixin
 from transformers.image_processing_base import BatchFeature
 from transformers.image_processing_utils_fast import BaseImageProcessorFast, divide_to_patches
 from transformers.image_utils import (
     ChannelDimension,
     ImageInput,
-    PILImageResampling,
     SizeDict,
     get_image_size,
     make_list_of_images,

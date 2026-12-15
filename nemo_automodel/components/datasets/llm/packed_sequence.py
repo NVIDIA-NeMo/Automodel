@@ -119,6 +119,7 @@ def tokenize_dataset_parallel(dataset: "torch.utils.data.Dataset | Iterable[dict
         single-chunk Arrow table.
     """
     tables: list[pa.Table] = []
+    bounds = []
     if num_proc > 1:
         n = len(dataset)
         bounds = [(start, min(start + _TOKENIZE_CHUNK_ROWS, n)) for start in range(0, n, _TOKENIZE_CHUNK_ROWS)]

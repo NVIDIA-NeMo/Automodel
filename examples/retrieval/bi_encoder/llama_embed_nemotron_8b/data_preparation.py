@@ -139,8 +139,7 @@ def restore_dataset(ds_name: str, repo_id: str, local_base_path: str) -> None:
         with open(config_path, "r") as f:
             config = json.load(f)
 
-    # 3. Get Lookup Maps
-    if metadata["ids_only"]:
+        # 3. Get Lookup Maps
         source_loader = LOADER_REGISTRY[config["loader_config"]]
         query_lookup, doc_lookup = source_loader(config)
 

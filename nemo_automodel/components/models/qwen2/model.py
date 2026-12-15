@@ -29,7 +29,7 @@ model:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable, Union
+from typing import Callable, Union, cast
 
 import torch
 import torch.nn as nn
@@ -586,7 +586,7 @@ class Qwen2ForCausalLM(HFCheckpointingMixin, Qwen2PreTrainedModel):
 
         # Convert to configured dtype if specified
         if hasattr(config, "torch_dtype") and config.torch_dtype is not None:
-            self.to(dtype=config.torch_dtype)
+            cast(torch.nn.Module, self).to(dtype=config.torch_dtype)
 
         if torch.distributed.is_initialized() and torch.distributed.get_rank() == 0:
             print(f"[Qwen2ForCausalLM] Attention implementation: {self.config._attn_implementation}")

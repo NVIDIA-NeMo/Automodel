@@ -11,6 +11,8 @@ AutoModel's type-check environment requires a distributed-enabled PyTorch build;
 `tools/check_types.py` verifies this requirement before checking source files.
 The overlay reexports the underlying typed definitions without duplicating
 signatures or changing runtime imports. `HashStore` remains platform-dependent.
+The overlay also models the CUDA build used by NCCL-specific code. Distributed
+support alone does not guarantee NCCL availability at runtime.
 
 Remove this overlay when the minimum supported PyTorch version exposes these
 exports unconditionally to type checkers, or ty can infer their availability

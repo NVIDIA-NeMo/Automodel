@@ -1175,6 +1175,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
 
         pbar = self._make_progress_bar()
         train_log_data = None
+        val_losses = {}
         last_validation_step = None
         try:
             for epoch in self.step_scheduler.epochs:

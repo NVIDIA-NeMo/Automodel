@@ -35,6 +35,7 @@ from __future__ import annotations
 import copy
 import logging
 import pathlib
+from typing import cast
 
 import torch
 from torch.nn.parallel import DistributedDataParallel
@@ -261,7 +262,8 @@ class TrainVispecRecipe(TrainEagle1Recipe):
         draft_config.vispec_num_query_tokens = int(recipe_cfg.get("num_query_tokens", 2))
         apply_vispec_draft_architecture(draft_config)
         _seed_draft_initialization(recipe_cfg)
-        self.draft_model = draft_spec.draft_cls(draft_config).to(device=self.device, dtype=self.compute_dtype)
+        draft_module = draft_spec.draft_cls(draft_config)
+        self.draft_model = cast(torch.nn.Module, draft_module).to(device=self.device, dtype=self.compute_dtype)
         self.draft_model.copy_embeddings_from_target(self.target_wrapper.get_input_embeddings())
         if recipe_cfg.get("freeze_embeddings", True):
             self.draft_model.freeze_embeddings()
@@ -476,7 +478,8 @@ class TrainVispecStage1Recipe(TrainEagle1Recipe):
         # shape-mismatched key instead of restoring the pretrained draft.
         apply_vispec_draft_architecture(draft_config)
         _seed_draft_initialization(recipe_cfg)
-        self.draft_model = draft_spec.draft_cls(draft_config).to(device=self.device, dtype=self.compute_dtype)
+        draft_module = draft_spec.draft_cls(draft_config)
+        self.draft_model = cast(torch.nn.Module, draft_module).to(device=self.device, dtype=self.compute_dtype)
         self.draft_model.copy_embeddings_from_target(self.target_wrapper.get_input_embeddings())
         if recipe_cfg.get("freeze_embeddings", True):
             self.draft_model.freeze_embeddings()

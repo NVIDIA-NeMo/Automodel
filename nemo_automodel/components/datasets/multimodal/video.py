@@ -89,6 +89,7 @@ def read_frames_decord(video_path, num_frames, sample="rand", fix_start=None, cl
     video_reader = decord.VideoReader(video_path, num_threads=1)
     vlen = len(video_reader)
     fps = video_reader.get_avg_fps()
+    start_index = 0
     if clip:
         start, end = clip
         duration = end - start

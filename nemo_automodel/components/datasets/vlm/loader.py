@@ -34,7 +34,7 @@ from transformers import AutoProcessor, PreTrainedTokenizerBase, ProcessorMixin
 
 from nemo_automodel._transformers.tokenization.tool_call_arguments import wrap_tokenizer_for_model
 from nemo_automodel.components.datasets.llm.formatting_utils import _resolve_chat_template
-from nemo_automodel.components.datasets.loader import DatasetConfig, TokenizerDatasetConfig
+from nemo_automodel.components.datasets.loader import DatasetConfig, StreamDatasetConfig, TokenizerDatasetConfig
 from nemo_automodel.components.datasets.packing import (
     DEFAULT_PACKED_SEQUENCE_CONTRACT,
     BatchOutputFormat,
@@ -344,6 +344,8 @@ class VlmDataloaderConfig:
                 # wrapped tokenizer so both a genuine processor and a bare tokenizer work.
                 source_tokenizer = processor.tokenizer if isinstance(processor, ProcessorMixin) else processor
                 dataset = self.dataset_config.build(tokenizer=source_tokenizer)
+            elif isinstance(self.dataset_config, StreamDatasetConfig):
+                raise TypeError("Streaming datasets require a stream build context")
             else:
                 dataset = self.dataset_config.build()
         return dataset, processor

@@ -873,11 +873,11 @@ class TrainDFlashRecipe(SpecDecodeRecipeBase):
                         is_ddp=is_ddp,
                     )
                     sync_ctx = nullcontext() if sync_grads else self.trainer_module.no_sync()
+                    metrics = None
                     with sync_ctx:
                         local_has_valid = 1
                         try:
                             metrics = self._run_trainer_step(target_batch)
-                            loss = metrics.loss / self.grad_accumulation_steps
                         except NoValidAnchorsError:
                             # Every sample in this micro-batch is too short to form a
                             # block; nothing to learn from it on this rank.
@@ -887,10 +887,11 @@ class TrainDFlashRecipe(SpecDecodeRecipeBase):
                         # hang) or desyncs the accumulation windows: if ANY rank has no
                         # valid anchors, ALL ranks skip this micro-batch together.
                         all_have_valid = _all_ranks_have_valid(local_has_valid, is_ddp, self.device)
-                        if all_have_valid:
+                        if all_have_valid and metrics is not None:
+                            loss = metrics.loss / self.grad_accumulation_steps
                             loss.backward()
                             window_grads_synced = sync_grads
-                    if not all_have_valid:
+                    if not all_have_valid or metrics is None:
                         self._skipped_micro_batches += 1
                         continue
 

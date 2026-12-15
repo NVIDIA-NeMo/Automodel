@@ -332,9 +332,11 @@ class GroupedExpertsMXFP4(MXFP4ExpertStorageMixin, GroupedExperts):
 
         assert self.n_routed_experts % ep_size == 0
 
+        ep_group = None
+        gathered_lens = ()
+        local_num_tokens = x.size(0)
         if ep_size > 1:
             ep_group = ep_mesh.get_group()
-            local_num_tokens = x.size(0)
             x, weights, indices, token_mask, gathered_lens = self._gather_ep_inputs(
                 x, token_mask, weights, indices, ep_group=ep_group, ep_size=ep_size
             )
@@ -824,9 +826,11 @@ class GroupedExpertsNVFP4(NVFP4ExpertStorageMixin, GroupedExperts):
 
         assert self.n_routed_experts % ep_size == 0
 
+        ep_group = None
+        gathered_lens = ()
+        local_num_tokens = x.size(0)
         if ep_size > 1:
             ep_group = ep_mesh.get_group()
-            local_num_tokens = x.size(0)
             x, weights, indices, token_mask, gathered_lens = self._gather_ep_inputs(
                 x, token_mask, weights, indices, ep_group=ep_group, ep_size=ep_size
             )
@@ -1460,6 +1464,7 @@ def validate_nvfp4_checkpoint_config(checkpoint_dir: str, *, mixed_experts: set[
         ValueError: If the metadata names another algorithm or block size, or an expert tensor has another dtype or
             an inconsistent shape.
     """
+    q = {}
     quant_algo = group_size = None
     hf_quant = os.path.join(checkpoint_dir, "hf_quant_config.json")
     config_json = os.path.join(checkpoint_dir, "config.json")

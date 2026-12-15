@@ -25,7 +25,7 @@ from transformers.cache_utils import Cache, DynamicCache
 # Ministral3 configuration (vendored from transformers v5.0.0rc0)
 # -----------------------------------------------------------------------------
 from transformers.configuration_utils import PretrainedConfig
-from transformers.generation import GenerationMixin
+from transformers.generation.utils import GenerationMixin
 from transformers.masking_utils import create_causal_mask, create_sliding_window_causal_mask
 from transformers.modeling_flash_attention_utils import FlashAttentionKwargs
 from transformers.modeling_layers import GradientCheckpointingLayer

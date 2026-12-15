@@ -818,6 +818,7 @@ class FinetuneRecipeForVLM(BaseRecipe):
 
         pbar = self._make_progress_bar()
         log_data = None
+        val_loss = {}
         last_validation_step = None
         try:
             for epoch in self.step_scheduler.epochs:

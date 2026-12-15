@@ -151,6 +151,7 @@ def quantize_nvfp4_experts(
     if not torch.isfinite(denominator).all() or not (denominator > 0).all():
         raise ValueError("The NVFP4 outer-scale denominator must be finite and positive")
     experts, rows, width = weight.shape
+    given_amax = None
     if amax is not None:
         if amax.shape != (experts,) or amax.dtype != torch.float32:
             raise ValueError("A given NVFP4 amax must be an FP32 tensor of shape [experts]")
@@ -165,7 +166,7 @@ def quantize_nvfp4_experts(
     for start in range(0, experts, step):
         stop = min(experts, start + step)
         blocks = weight[start:stop].float().reshape(stop - start, rows, width // _NVFP4_BLOCK, _NVFP4_BLOCK)
-        expert_amax = blocks.abs().amax(dim=(1, 2, 3)) if amax is None else given_amax[start:stop]
+        expert_amax = blocks.abs().amax(dim=(1, 2, 3)) if given_amax is None else given_amax[start:stop]
         nonzero = expert_amax > 0
         encode = torch.where(nonzero, denominator / expert_amax, torch.zeros_like(expert_amax))
         block_amax = blocks.abs().amax(dim=-1)

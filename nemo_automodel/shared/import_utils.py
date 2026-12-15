@@ -19,6 +19,8 @@
 import importlib
 import logging
 import traceback
+from collections.abc import Callable
+from typing import cast
 
 import torch
 from packaging.version import Version as PkgVersion
@@ -546,7 +548,7 @@ def get_check_model_inputs_decorator():
         if is_transformers_min_version("4.57.3"):  # transformers >= 4.57.3
             try:
                 # 4.57.3 – 5.3.x API: check_model_inputs() is a factory
-                return check_model_inputs()
+                return cast(Callable[[], Callable], check_model_inputs)()
             except TypeError:
                 # >= 5.5.0 API: check_model_inputs is directly a decorator
                 return check_model_inputs

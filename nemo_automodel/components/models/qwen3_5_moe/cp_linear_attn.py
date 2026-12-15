@@ -233,6 +233,7 @@ class CPAwareGatedDeltaNet(Qwen3_5MoeGatedDeltaNet):
             if attention_mask is None or attention_mask.dim() == 2:
                 hidden_states = apply_mask_to_padding_states(hidden_states, attention_mask)
 
+        conv_state = recurrent_state = None
         if use_precomputed_states:
             conv_state = cache_params.layers[self.layer_idx].conv_states
             recurrent_state = cache_params.layers[self.layer_idx].recurrent_states

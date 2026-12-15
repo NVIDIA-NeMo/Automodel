@@ -255,6 +255,7 @@ class GPTOSSStateDictAdapter(StateDictAdapter):
                 checkpoint_tensors[scales_key] = scales
                 temporary_checkpoint_keys.update((blocks_key, scales_key))
                 conversions.append((target, blocks, scales))
+                del blocks, scales
 
             yield CheckpointLoadPart(
                 checkpoint_tensors=checkpoint_tensors,
@@ -262,7 +263,7 @@ class GPTOSSStateDictAdapter(StateDictAdapter):
                 temporary_checkpoint_keys=frozenset(temporary_checkpoint_keys),
                 finish=partial(_finish_mxfp4_loads, self, tuple(conversions)),
             )
-            del checkpoint_tensors, temporary_checkpoint_keys, conversions, blocks, scales
+            del checkpoint_tensors, temporary_checkpoint_keys, conversions
 
     def _dequantize_block_scale_tensors(self, state_dict: dict[str, Any]) -> dict[str, Any]:
         layer_name_to_quantized_weights = defaultdict(dict)

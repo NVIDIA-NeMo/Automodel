@@ -120,13 +120,6 @@ class BiEncoderCollator:
             for doc, passage_instruction in zip(doc_examples, passage_instruction_examples):
                 doc_examples_flat += doc
                 passage_instruction_examples_flat += [passage_instruction] * len(doc)
-        else:
-            # Flatten documents without instructions
-            for doc in doc_examples:
-                doc_examples_flat += doc
-
-        # Add prefixes
-        if self.use_dataset_instruction:
             query_examples = [
                 f"{query_instruction} {question}" if query_instruction else question
                 for query_instruction, question in zip(query_instruction_examples, query_examples)
@@ -136,6 +129,8 @@ class BiEncoderCollator:
                 for passage_instruction, passage in zip(passage_instruction_examples_flat, doc_examples_flat)
             ]
         else:
+            for doc in doc_examples:
+                doc_examples_flat += doc
             if self.query_prefix:
                 query_examples = [self.query_prefix + " " + question for question in query_examples]
             if self.passage_prefix:

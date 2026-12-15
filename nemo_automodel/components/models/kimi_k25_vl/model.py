@@ -769,6 +769,7 @@ class KimiK25VLModel(nn.Module):
         final_attention_mask = torch.zeros(
             batch_size, max_embed_dim, dtype=attention_mask.dtype, device=inputs_embeds.device
         )
+        final_labels = None
         if labels is not None:
             final_labels = torch.full(
                 (batch_size, max_embed_dim), ignore_index, dtype=input_ids.dtype, device=input_ids.device
@@ -783,7 +784,7 @@ class KimiK25VLModel(nn.Module):
         # Fill text embeddings
         final_embedding[batch_indices, text_to_overwrite] = inputs_embeds[batch_indices, non_image_indices]
         final_attention_mask[batch_indices, text_to_overwrite] = attention_mask[batch_indices, non_image_indices]
-        if labels is not None:
+        if final_labels is not None and labels is not None:
             final_labels[batch_indices, text_to_overwrite] = labels[batch_indices, non_image_indices]
 
         # Fill image embeddings

@@ -105,6 +105,8 @@ class Block(nn.Module):
                 freqs_cis=freqs_cis,
                 **attn_kwargs,
             )
+        else:
+            raise ValueError("Unsupported Qwen3 Next attention type")
         x = x + attn_out
 
         mlp_out = self._mlp(x=self.post_attention_layernorm(x), padding_mask=padding_mask)

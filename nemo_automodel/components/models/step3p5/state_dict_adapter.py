@@ -444,8 +444,6 @@ class Step3p5StateDictAdapter(StateDictAdapter):
             # Check if input is DTensor to preserve structure
             tensor_is_dtensor = is_dtensor(tensor)
             if tensor_is_dtensor:
-                device_mesh = tensor.device_mesh
-                placements = tensor.placements
                 local_tensor = tensor.to_local()
             else:
                 local_tensor = tensor
@@ -464,7 +462,8 @@ class Step3p5StateDictAdapter(StateDictAdapter):
             # Wrap in DTensor if original was DTensor.
             # Swap Shard(1)↔Shard(2) because we transposed dims 1 and 2.
             if tensor_is_dtensor:
-                swapped = _swap_shard_placements_1_2(placements)
+                device_mesh = tensor.device_mesh
+                swapped = _swap_shard_placements_1_2(tensor.placements)
                 gate_weight = DTensor.from_local(gate_weight, device_mesh, swapped)
                 up_weight = DTensor.from_local(up_weight, device_mesh, swapped)
 
@@ -484,8 +483,6 @@ class Step3p5StateDictAdapter(StateDictAdapter):
             # Check if input is DTensor to preserve structure
             tensor_is_dtensor = is_dtensor(tensor)
             if tensor_is_dtensor:
-                device_mesh = tensor.device_mesh
-                placements = tensor.placements
                 local_tensor = tensor.to_local()
             else:
                 local_tensor = tensor
@@ -498,7 +495,8 @@ class Step3p5StateDictAdapter(StateDictAdapter):
             # Wrap in DTensor if original was DTensor.
             # Swap Shard(1)↔Shard(2) because we transposed dims 1 and 2.
             if tensor_is_dtensor:
-                swapped = _swap_shard_placements_1_2(placements)
+                device_mesh = tensor.device_mesh
+                swapped = _swap_shard_placements_1_2(tensor.placements)
                 down_weight = DTensor.from_local(down_weight, device_mesh, swapped)
 
             return [
