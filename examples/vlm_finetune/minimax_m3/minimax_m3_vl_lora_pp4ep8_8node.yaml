@@ -10,8 +10,8 @@ seed: 1234
 step_scheduler:
   # PP4 on 64 GPUs -> dp_size = 64/4 = 16. global_batch_size must be divisible by
   # local_batch_size * dp_size. local_batch_size=8 -> global 128 = 8 * 16 dp * 1 grad-accum.
-  global_batch_size: 128
-  local_batch_size: 8
+  global_batch_size: 64
+  local_batch_size: 4
   ckpt_every_steps: 1000
   val_every_steps: 25
   log_remote_every_steps: 1
@@ -172,8 +172,6 @@ ci:
   checkpoint_robustness:
     # PP=4 with pp_microbatch_size=1 needs at least four pipeline microbatches;
     # dp = 64/4 = 16, so global = 4 * 16 with one grad-accum step.
-    step_scheduler.local_batch_size: 4
-    step_scheduler.global_batch_size: 64
     tokenizer_name: MiniMaxAI/MiniMax-M3
     # The 427B (854 GiB bf16) vanilla reference does not fit rank 0's eight
     # GPUs (uncapped device_map OOMs on the fused-expert concat; capped, it

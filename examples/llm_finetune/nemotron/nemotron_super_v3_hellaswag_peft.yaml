@@ -23,7 +23,7 @@ recipe: TrainFinetuneRecipeForNextTokenPrediction
 
 step_scheduler:
   num_epochs: 1
-  global_batch_size: 512  #PR4637: 256
+  global_batch_size: 128  #PR4637: 256
   local_batch_size: 2  #PR4637: 8
   ckpt_every_steps: 100
   val_every_steps: 100  # will run every x number of gradient steps
@@ -104,6 +104,7 @@ packed_sequence:
   packed_sequence_size: 4096  #PR4637: 0
 
   packing_strategy: thd
+  max_packs: 640
 dataloader:
   _target_: torchdata.stateful_dataloader.StatefulDataLoader
   collate_fn: nemo_automodel.components.datasets.utils.packed_sequence_thd_collater  #PR4637: nemo_automodel.components.datasets.utils.default_collater
@@ -114,7 +115,7 @@ validation_dataset:
   _target_: nemo_automodel.components.datasets.llm.squad.make_squad_dataset  #PR4637: nemo_automodel.components.datasets.llm.hellaswag.HellaSwag
   dataset_name: rajpurkar/squad  #PR4637: path_or_dataset: rowan/hellaswag
   split: validation
-  limit_dataset_samples: 64
+  limit_dataset_samples: 500
 
   padding: false
 validation_dataloader:
@@ -144,9 +145,6 @@ ci:
   time: "00:40:00"  #PR4637: "00:30:00"
   checkpoint_robustness:
     # DP64 x local batch 2: retain five complete global batches after packing.
-    step_scheduler.global_batch_size: 128  #PR4637: 32
-    step_scheduler.local_batch_size: 2
-    packed_sequence.max_packs: 640
     experts_implementation: grouped_mm
     trust_remote_code: true
     tokenizer_name: nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16
@@ -159,8 +157,6 @@ ci:
     # Exact-match every adapter tensor it can instantiate and allow only MTP keys.
     hf_adapter_ignored_key_prefix: "base_model.model.mtp."
     # Bound packed sequences rather than source examples, which shrink during packing.
-    dataset.limit_dataset_samples: null  #PR4637: 500
-    validation_dataset.limit_dataset_samples: 500
 
 # wandb:
 #   project: <your_wandb_project>

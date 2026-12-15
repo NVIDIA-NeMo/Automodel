@@ -60,7 +60,7 @@ compile:
 distributed:
   strategy: fsdp2
   dp_size: none
-  tp_size: 1
+  tp_size: 2
   cp_size: 1
 
   sequence_parallel: false
@@ -88,7 +88,7 @@ validation_dataset:
   _target_: nemo_automodel.components.datasets.llm.squad.make_squad_dataset
   dataset_name: rajpurkar/squad
   split: validation
-  limit_dataset_samples: 64
+  limit_dataset_samples: 500
   padding: false
 
 validation_dataloader:
@@ -114,12 +114,9 @@ ci:
   recipe_owner: adil-a
   time: "00:25:00"
   checkpoint_robustness:
-    distributed.tp_size: 2
     tokenizer_name: nvidia/Llama-3.1-Nemotron-Nano-8B-v1
     trust_remote_code: true
     hf_device_map_auto: true
     cross_tp_size: 2
-    dataset.limit_dataset_samples: 500
-    validation_dataset.limit_dataset_samples: 500
   perf_testing:
     schedule: nightly

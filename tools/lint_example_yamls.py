@@ -111,7 +111,7 @@ def lint_yaml_text(text: str, path: Path, automodel_dir: Path) -> list[LintError
         errors.extend(_lint_ci_cluster_tag(path, data, key_lines))
         errors.extend(_lint_ci_perf_testing(path, data, document, key_lines))
         errors.extend(_lint_ci_nemo_ci_schedule(path, data, document, key_lines, automodel_dir))
-        errors.extend(_lint_ci_release(path, data, document))
+        errors.extend(_lint_ci_overrides(path, data, document))
     if _should_require_recipe(path, automodel_dir):
         errors.extend(_lint_recipe_target(path, data, key_lines, automodel_dir))
     return errors
@@ -211,39 +211,81 @@ def _lint_ci_nemo_ci_schedule(
     return []
 
 
-RELEASE_OVERRIDE_KEYS = (
+CI_OVERRIDE_KEYS = (
     "step_scheduler.max_steps",
     "step_scheduler.ckpt_every_steps",
     "step_scheduler.val_every_steps",
-    "step_scheduler.global_batch_size",
-    "step_scheduler.local_batch_size",
     "lr_scheduler.lr_warmup_steps",
 )
+CI_PHASES = ("nightly", "release", "convergence", "performance", "checkpoint_robustness")
+CI_METADATA_KEYS = (
+    "allow_failure",
+    "cluster_tag",
+    "deprecated",
+    "downstream_eval",
+    "embed_eval",
+    "env_vars",
+    "known_issue_id",
+    "max_steps",
+    "nemo_ci_schedule",
+    "node_multiplier",
+    "nodes",
+    "nproc_per_node",
+    "perf_testing",
+    "recipe_owner",
+    "rerank_eval",
+    "time",
+    "vllm_deploy",
+    "vllm_deploy_gpus",
+    "vllm_deploy_known_issue_id",
+    "vllm_deploy_time",
+    "vllm_enable_expert_parallel",
+    "vllm_smoke_test",
+)
+# The resolver owns the distinction between harness controls and recipe overrides.
+CI_FIXTURE_KEYS = yaml.safe_load(
+    (REPO_ROOT / "tests/ci_tests/scripts/config_templates/ci_config.yaml").read_text(encoding="utf-8")
+)["fixture_keys"]
 
 
-def _lint_ci_release(path: Path, data: dict, document: yaml.MappingNode) -> list[LintError]:
-    """Allow only listed scheduler overrides in the release phase."""
+def _lint_ci_overrides(path: Path, data: dict, document: yaml.MappingNode) -> list[LintError]:
+    """Allow CI metadata, harness controls, and scheduling overrides in every scope."""
     ci = data.get("ci")
-    release = ci.get("release") if isinstance(ci, dict) else None
-    if release is None:
+    if not isinstance(ci, dict):
         return []
-
     ci_node = _child_node(document, "ci")
-    release_line = _mapping_key_lines(ci_node).get("release", _mapping_key_lines(document).get("ci", 1))
-    if not isinstance(release, dict):
-        return [LintError(path, release_line, "`ci.release` must be a mapping of allowed dotted keys.")]
-
-    release_lines = _mapping_key_lines(_child_node(ci_node, "release"))
-    allowed = ", ".join(f"`{key}`" for key in RELEASE_OVERRIDE_KEYS)
-    return [
+    ci_lines = _mapping_key_lines(ci_node)
+    ci_line = _mapping_key_lines(document).get("ci", 1)
+    errors = [
         LintError(
             path,
-            release_lines.get(key, release_line),
-            f"`ci.release` cannot override `{key}`. Allowed keys: {allowed}.",
+            ci_lines.get(key, ci_line),
+            f"`ci` cannot override `{key}`. Declare workload settings at the top level.",
         )
-        for key in release
-        if key not in RELEASE_OVERRIDE_KEYS
+        for key in ci
+        if key not in CI_METADATA_KEYS and key not in CI_PHASES
     ]
+    allowed = ", ".join(f"`{key}`" for key in CI_OVERRIDE_KEYS)
+    for phase in CI_PHASES:
+        overrides = ci.get(phase)
+        if overrides is None:
+            continue
+        phase_line = ci_lines.get(phase, ci_line)
+        if not isinstance(overrides, dict):
+            errors.append(LintError(path, phase_line, f"`ci.{phase}` must be a mapping of allowed dotted keys."))
+            continue
+        override_lines = _mapping_key_lines(_child_node(ci_node, phase))
+        fixture_keys = CI_FIXTURE_KEYS.get(phase, ())
+        errors.extend(
+            LintError(
+                path,
+                override_lines.get(key, phase_line),
+                f"`ci.{phase}` cannot override `{key}`. Allowed recipe overrides: {allowed}.",
+            )
+            for key in overrides
+            if key not in CI_OVERRIDE_KEYS and key not in fixture_keys
+        )
+    return errors
 
 
 PERF_TESTING_KEYS = (

@@ -132,7 +132,3 @@ ci:
     step_scheduler.max_steps: 2
     step_scheduler.ckpt_every_steps: 2
     step_scheduler.val_every_steps: 1000
-    step_scheduler.global_batch_size: 512
-    step_scheduler.local_batch_size: 8
-    dataset.limit_dataset_samples: 4096
-    peft.use_triton: true

@@ -126,7 +126,6 @@ ci:
   checkpoint_robustness:
     # The shared robustness batch of 2 exceeds this 26B MoE recipe's memory
     # envelope; 1 matches the recipe's validated per-rank image batch.
-    step_scheduler.local_batch_size: 1
     hf_device_map_auto: true
     tokenizer_name: google/gemma-4-26B-A4B-it
     # At 2K tokens the HF model is not self-repeatable, while AutoModel is bitwise

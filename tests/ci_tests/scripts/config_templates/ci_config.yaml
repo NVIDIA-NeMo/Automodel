@@ -48,8 +48,6 @@ phases:
     step_scheduler.max_steps: 5
     step_scheduler.ckpt_every_steps: 5
     step_scheduler.val_every_steps: 5
-    step_scheduler.global_batch_size: 32
-    step_scheduler.local_batch_size: 2
     checkpoint.enabled: true
     checkpoint.model_save_format: safetensors
     checkpoint.save_consolidated: true
@@ -71,23 +69,11 @@ conditional:
       dataset.path_or_dataset_id: "{NEMO_CI_PATH}/datasets/customizer/sample-datasets/chat/train.jsonl"
       validation_dataset.path_or_dataset_id: "{NEMO_CI_PATH}/datasets/customizer/sample-datasets/chat/validation.jsonl"
 
-  # peft/lora recipes disable triton in the robustness pytest harness.
-  - when_recipe_contains_any: [peft, lora]
-    phases: [checkpoint_robustness]
-    apply:
-      peft.use_triton: false
-
 # Env var -> { target, phases }. Applied iff env is set and phase matches.
 # Values coerced to int -> float -> str.
 env:
   MAX_STEPS:
     target: step_scheduler.max_steps
-    phases: [nightly, release, convergence, performance]
-  LOCAL_BATCH_SIZE:
-    target: step_scheduler.local_batch_size
-    phases: [nightly, release, convergence, performance]
-  EP_SIZE:
-    target: distributed.ep_size
     phases: [nightly, release, convergence, performance]
 
 # Computed dynamic overrides. `format` is str.format() over env vars + built-in `date`.
@@ -122,6 +108,7 @@ fixture_keys:
     - hf_device_map_auto
     - hf_device_map_cpu_max_memory_gib
     - hf_device_map_max_memory_gib
+    - hf_reference_compute_fp32
     - hf_reload_timeout_seconds
     - hf_source_post_load_dequantize
     # Optional routed-MoE evidence to determine whether parity outliers are
@@ -174,6 +161,7 @@ fixture_keys:
     - skip_hf_reload_logit_parity
     - tokenizer_name
     - trust_remote_code
+    - vllm_merge_lora
     # Removed positive check aliases and legacy max-KL fields are intentionally
     # unsupported. Use the default-on phases, semantic skip fields, and named
     # tolerance profiles above.

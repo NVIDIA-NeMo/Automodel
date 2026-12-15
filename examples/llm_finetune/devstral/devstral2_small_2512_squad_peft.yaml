@@ -28,7 +28,7 @@
 recipe: TrainFinetuneRecipeForNextTokenPrediction
 
 step_scheduler:
-  global_batch_size: 64
+  global_batch_size: 1
   local_batch_size: 1
   ckpt_every_steps: 200
   val_every_steps: 100  # will run every x number of gradient steps
@@ -127,6 +127,5 @@ ci:
   # Exercise FP8 checkpoint loading and LoRA training on unified memory.
   release:
     step_scheduler.max_steps: 5
-    step_scheduler.global_batch_size: 1
     step_scheduler.ckpt_every_steps: 5
     step_scheduler.val_every_steps: 5

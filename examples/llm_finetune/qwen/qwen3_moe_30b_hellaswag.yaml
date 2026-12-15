@@ -90,7 +90,7 @@ validation_dataset:
   _target_: nemo_automodel.components.datasets.llm.squad.make_squad_dataset  #PR4637: nemo_automodel.components.datasets.llm.hellaswag.HellaSwag
   dataset_name: rajpurkar/squad  #PR4637: path_or_dataset: rowan/hellaswag
   split: validation
-  limit_dataset_samples: 128
+  limit_dataset_samples: 500
 
   padding: false
 validation_dataloader:
@@ -121,8 +121,6 @@ ci:
     # SDPA's default backward accumulates the query gradient in a run-dependent order. Deterministic
     # kernels let Phase 4 require a bitwise-equal first resumed update instead of tolerating that noise.
     deterministic_algorithms: true
-    dataset.limit_dataset_samples: 500
-    validation_dataset.limit_dataset_samples: 500
   perf_testing:
     fake_balanced_gate: true
     schedule: nightly

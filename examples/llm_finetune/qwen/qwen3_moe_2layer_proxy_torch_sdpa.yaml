@@ -20,7 +20,7 @@ recipe: TrainFinetuneRecipeForNextTokenPrediction
 
 step_scheduler:
   global_batch_size: 16
-  local_batch_size: 4
+  local_batch_size: 2
   ckpt_every_steps: 1000
   val_every_steps: 2
   num_epochs: 1
@@ -140,5 +140,4 @@ ci:
   nemo_ci_schedule: release
   cluster_tag: h100
   recipe_owner: hemildesai
-  local_batch_size: 2
   time: "00:30:00"

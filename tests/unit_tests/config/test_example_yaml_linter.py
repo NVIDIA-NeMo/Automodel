@@ -41,7 +41,7 @@ def test_linter_accepts_valid_example_recipe():
     assert errors == []
 
 
-_RELEASE_RECIPE = """\
+_CI_RECIPE = """\
 recipe: TrainFinetuneRecipeForNextTokenPrediction
 dataset: {split: train}
 packed_sequence: {prepacked: true}
@@ -52,27 +52,27 @@ ci:
 """
 
 
-def test_linter_allows_release_scheduler_overrides() -> None:
+@pytest.mark.parametrize("phase", ["nightly", "release", "convergence", "performance", "checkpoint_robustness"])
+def test_linter_allows_ci_scheduler_overrides(phase: str) -> None:
     text = (
-        _RELEASE_RECIPE
+        _CI_RECIPE
+        + f"  {phase}:\n"
         + """\
-  nightly:
-    dataset.split: train[:16]
-  release:
     step_scheduler.max_steps: 2
     step_scheduler.ckpt_every_steps: 2
     step_scheduler.val_every_steps: 2
-    step_scheduler.global_batch_size: 8
-    step_scheduler.local_batch_size: 1
     lr_scheduler.lr_warmup_steps: 0
 """
     )
-    assert lint_yaml_text(text, Path("examples/llm_finetune/release.yaml"), Path.cwd()) == []
+    assert lint_yaml_text(text, Path("examples/llm_finetune/ci.yaml"), Path.cwd()) == []
 
 
+@pytest.mark.parametrize("phase", ["nightly", "release", "convergence", "performance", "checkpoint_robustness"])
 @pytest.mark.parametrize(
     ("key", "value"),
     [
+        ("step_scheduler.global_batch_size", "8"),
+        ("step_scheduler.local_batch_size", "1"),
         ("dataset", "{split: validation}"),
         ("dataset.split", "validation"),
         ("validation_dataset.split", "test"),
@@ -84,25 +84,65 @@ def test_linter_allows_release_scheduler_overrides() -> None:
         ("step_scheduler", "{max_steps: 2}"),
     ],
 )
-def test_linter_rejects_unlisted_release_overrides(key: str, value: str) -> None:
-    text = _RELEASE_RECIPE + f"  release:\n    {key}: {value}\n"
-    [error] = lint_yaml_text(text, Path("examples/llm_finetune/release.yaml"), Path.cwd())
+def test_linter_rejects_unlisted_ci_overrides(phase: str, key: str, value: str) -> None:
+    text = _CI_RECIPE + f"  {phase}:\n    {key}: {value}\n"
+    [error] = lint_yaml_text(text, Path("examples/llm_finetune/ci.yaml"), Path.cwd())
     assert error.line == 9
-    assert f"`ci.release` cannot override `{key}`" in error.message
+    assert f"`ci.{phase}` cannot override `{key}`" in error.message
 
 
-@pytest.mark.parametrize("release", ["*smoke", "{<<: *smoke, step_scheduler.max_steps: 2}"])
-def test_linter_rejects_unlisted_release_overrides_in_yaml_aliases(release: str) -> None:
-    text = _RELEASE_RECIPE + f"  nightly: &smoke\n    dataset.split: validation\n  release: {release}\n"
-    [error] = lint_yaml_text(text, Path("examples/llm_finetune/release.yaml"), Path.cwd())
-    assert "`ci.release` cannot override `dataset.split`" in error.message
+@pytest.mark.parametrize("phase", ["nightly", "release", "convergence", "performance", "checkpoint_robustness"])
+@pytest.mark.parametrize("overrides", ["*workload", "{<<: *workload, step_scheduler.max_steps: 2}"])
+def test_linter_rejects_ci_workload_aliases(phase: str, overrides: str) -> None:
+    text = _CI_RECIPE.replace("dataset: {split: train}", "dataset: &workload {split: train}")
+    text += f"  {phase}: {overrides}\n"
+    [error] = lint_yaml_text(text, Path("examples/llm_finetune/ci.yaml"), Path.cwd())
+    assert f"`ci.{phase}` cannot override `split`" in error.message
 
 
-def test_linter_rejects_non_mapping_release() -> None:
-    text = _RELEASE_RECIPE + "  release: [step_scheduler.max_steps]\n"
-    [error] = lint_yaml_text(text, Path("examples/llm_finetune/release.yaml"), Path.cwd())
+@pytest.mark.parametrize("phase", ["nightly", "release", "convergence", "performance", "checkpoint_robustness"])
+def test_linter_rejects_non_mapping_ci_phase(phase: str) -> None:
+    text = _CI_RECIPE + f"  {phase}: [step_scheduler.max_steps]\n"
+    [error] = lint_yaml_text(text, Path("examples/llm_finetune/ci.yaml"), Path.cwd())
     assert error.line == 8
-    assert "`ci.release` must be a mapping" in error.message
+    assert f"`ci.{phase}` must be a mapping" in error.message
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "global_batch_size",
+        "local_batch_size",
+        "ep_size",
+        "dataset",
+        "dataset.split",
+        "packed_sequence",
+        "dataloader",
+        "step_scheduler.global_batch_size",
+        "unknown_phase",
+    ],
+)
+def test_linter_rejects_ci_workload_shorthands_and_unknown_scopes(key: str) -> None:
+    text = _CI_RECIPE + f"  {key}: 1\n"
+    [error] = lint_yaml_text(text, Path("examples/llm_finetune/ci.yaml"), Path.cwd())
+    assert error.line == 8
+    assert f"`ci` cannot override `{key}`" in error.message
+
+
+def test_linter_allows_checkpoint_harness_controls() -> None:
+    text = (
+        _CI_RECIPE
+        + """\
+  checkpoint_robustness:
+    tokenizer_name: org/model
+    skip_hf_reload: true
+    parity_tolerance_profile: standard
+    hf_reference_compute_fp32: true
+    vllm_merge_lora: true
+    step_scheduler.max_steps: 2
+"""
+    )
+    assert lint_yaml_text(text, Path("examples/llm_finetune/ci.yaml"), Path.cwd()) == []
 
 
 def test_linter_requires_recipe_target():

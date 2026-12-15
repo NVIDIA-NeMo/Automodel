@@ -60,10 +60,11 @@ peft:
 distributed:
   strategy: fsdp2
   dp_size: none
-  tp_size: 1
+  tp_size: 2
   cp_size: 1
 
   sequence_parallel: false
+  activation_checkpointing: true
 
 checkpoint:
   enabled: true
@@ -94,7 +95,7 @@ validation_dataset:
   _target_: nemo_automodel.components.datasets.llm.squad.make_squad_dataset
   dataset_name: rajpurkar/squad
   split: validation
-  limit_dataset_samples: 64
+  limit_dataset_samples: 500
   padding: false
 
 validation_dataloader:
@@ -122,18 +123,14 @@ ci:
   vllm_deploy_known_issue_id: AM-176
   recipe_owner: HuiyingLi
   checkpoint_robustness:
-    distributed.activation_checkpointing: true
     # AMINT-401: CI runs intermittently pass/fail the standard resume loss tolerance
     # at steps 6 and 7, despite exact restored model/optimizer state. Step 7 reached
     # a 0.017941 loss gap vs 0.012678 allowed; use relaxed for this numerical drift.
     resume_tolerance_profile: relaxed
     training_reproducibility_loss_threshold: 5e-2
     trust_remote_code: true
-    distributed.tp_size: 2
     tokenizer_name: nvidia/Llama-3_3-Nemotron-Super-49B-v1_5
     check_fused_qkv_keys: true
     hf_device_map_auto: true
-    dataset.limit_dataset_samples: 500
-    validation_dataset.limit_dataset_samples: 500
   perf_testing:
     schedule: nightly

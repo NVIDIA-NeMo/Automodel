@@ -178,7 +178,6 @@ ci:
   cluster_tag: gb200
   time: "01:00:00"
   max_steps: 5
-  local_batch_size: 2
   env_vars:
     PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
     USE_MNNVL: "1"
