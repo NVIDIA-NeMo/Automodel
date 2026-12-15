@@ -30,6 +30,7 @@ from nemo_automodel.components.checkpoint.checkpointing import (
     _one_rank_units_beside_unsharded,
     to_empty_parameters_only,
 )
+from nemo_automodel.components.checkpoint.stateful_wrappers import ModelState
 from nemo_automodel.components.moe import quantized_experts
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.layers import GroupedExperts
@@ -276,6 +277,29 @@ def test_base_load_fills_offloaded_experts_under_activation_checkpoint_wrappers(
     assert gradients.keys() == gradients_ref.keys() and gradients
     for name, gradient in gradients.items():
         torch.testing.assert_close(gradient, gradients_ref[name], atol=0, rtol=0)
+
+
+def test_training_checkpoint_restores_adapters_beside_offloaded_experts(one_rank, moe_config, device):
+    reference = _materialized_model(moe_config, device)
+    with torch.device("meta"):
+        model = _Model(moe_config)
+    offload_packed_experts(model, _policy(), keep_on_device=1)
+    in_host = host_resident_packed_parameters(model)
+    to_empty_parameters_only(model, device=device, host_parameters=in_host)
+    _load_full_state_dict_into_model([model], _checkpoint_of(reference))
+    saved = {
+        name: torch.full_like(parameter, 0.25, device="cpu")
+        for name, parameter in reference.named_parameters()
+        if parameter.requires_grad
+    }
+    assert saved
+
+    ModelState(model, is_peft=True).load_state_dict(dict(saved), strict=False)
+
+    expected = {**dict(reference.named_parameters()), **saved}
+    for name, parameter in model.named_parameters():
+        assert _local(parameter).device == (torch.device("cpu") if parameter in in_host else device), name
+        torch.testing.assert_close(_local(parameter).cpu(), expected[name].cpu(), atol=0, rtol=0)
 
 
 def test_parts_without_one_rank_units_beside_unsharded_parameters_keep_the_usual_load(one_rank, moe_config):
