@@ -92,7 +92,7 @@ class Flux3Processor(BaseModelProcessor):
 
         Args:
             model_name: HuggingFace repo id or local path of the FLUX.3 modular
-                checkpoint (contains transformer/, vae/, text_encoder/, tokenizer/)
+                checkpoint (contains transformer/, vae/, text_encoder/)
             device: Device to load models on
 
         Returns:

@@ -41,7 +41,10 @@ permissions:
 
 jobs:
   code-freeze:
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_code_freeze.yml@f47f58bcf571d7dee8678e0fc5f6eec7800dadd4
+    permissions:
+      contents: read
+      id-token: write
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_code_freeze.yml@ef5bdc50a769fa69c86be05782f8c03233268d38
     with:
       release-environment: automodel-release
       freeze-source-branch: main
@@ -54,7 +57,7 @@ jobs:
     secrets:
       SLACK_WEBHOOK: ${{ secrets.SLACK_RELEASE_ENDPOINT }}
       SLACK_WEBHOOK_ADMIN: ${{ secrets.SLACK_WEBHOOK_ADMIN }}
-      RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+      OIDC_EXCHANGE_URL: ${{ secrets.OIDC_EXCHANGE_URL }}
 
   # bump-docs-versions: the Sphinx-era docs/versions1.json, docs/project.json,
   # and docs/conf.py no longer exist; Fern manages version metadata via

@@ -68,7 +68,7 @@ class MistralLarge4Parallelizer(ModelParallelizer):
             module: Parameter-owning module; its matrices have shape [output,
                 input], vectors [features]. Existing nested FSDP units retain ownership.
             mesh: One-dimensional DP shard mesh or [replicate, shard] HSDP mesh.
-            mp_policy: Requested compute policy; sensitive parameters always use FP32.
+            mp_policy: Requested compute policy; LeRoPE tables and router weights always use FP32.
             offload_policy: Existing FSDP storage policy.
             reshard_after_forward: Existing FSDP reshard setting.
             ignored_params: Optional parameter set with the module's tensor layouts;
@@ -92,7 +92,8 @@ class MistralLarge4Parallelizer(ModelParallelizer):
             mesh,
             mp_policy,
             offload_policy,
-            fp32_compute_module_names=("rotary_emb", "indexer.k_norm", "mlp.gate.weight"),
+            # The model's strict FP32 modules; its indexer key norm shares the layer's unit.
+            fp32_compute_module_names=("rotary_emb", "mlp.gate.weight"),
             reshard_after_forward=reshard_after_forward,
             ignored_params=owned or None,
         )

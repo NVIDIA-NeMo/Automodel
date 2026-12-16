@@ -28,7 +28,7 @@ from nemo_automodel.components.models.beam.model import BeamForCausalLM
 from nemo_automodel.components.models.common import BackendConfig
 
 if TYPE_CHECKING:
-    from transformers.models.beam import BeamConfig
+    from nemo_automodel.components.models.beam.config import BeamConfig
 
 
 def hf_model_and_checkpoint(cfg: BeamConfig, device: torch.device) -> tuple[nn.Module, dict[str, torch.Tensor]]:

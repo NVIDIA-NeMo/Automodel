@@ -50,7 +50,6 @@ _NO_LM_HEAD = {
 
 # Construction needs an optional module.
 _NEEDS_MODULE = {
-    "BeamForCausalLM": "transformers.models.beam",
     "KimiK31ForConditionalGeneration": "fla",
     "KimiK3ForCausalLM": "fla",
     "KimiK3ForConditionalGeneration": "fla",

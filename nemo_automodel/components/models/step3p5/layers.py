@@ -327,7 +327,13 @@ class Step3p5Attention(nn.Module):
             gate_states = self.g_proj(x)
 
         # Backend-specific attention
-        window_size = (-1, 0) if self.sliding_window is None else (self.sliding_window, 0)
+        if self.sliding_window is None:
+            window_size = (-1, 0)
+        elif self.backend.attn == "te":
+            # TE takes a left distance: sliding_window visible keys including the query is sliding_window - 1.
+            window_size = (self.sliding_window - 1, 0)
+        else:
+            window_size = (self.sliding_window, 0)
         q, k, v, _attn_kwargs = preprocess_args_and_kwargs_for_attn(
             q, k, v, attention_mask, self.backend.attn, window_size=window_size, **attn_kwargs
         )

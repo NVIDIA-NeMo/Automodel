@@ -85,6 +85,22 @@ lint-check
 CI test scripts live in `tests/ci_tests/`. These are executed in the CI
 pipeline and should not be run locally unless reproducing a CI failure.
 
+### Changes that skip code CI
+
+Pre-flight (`.github/workflows/_pre-flight.yml`) skips everything from
+`lint-check` down, plus the installation and release dry-run workflows, when a
+PR changes no code:
+
+- only docs changed (`**.md`, `docs/**`), or the PR has the `docs-only` label;
+- the PR only edits `.yaml`/`.yml` files under `examples/` and targets `main`
+  or a release branch. No label is needed.
+
+The check for the changed files still runs: `Fern docs (check)` runs
+`tools/docs/check_docs.py` on every `pull-request/<N>` push, and
+`Validate recipe configs` runs `tools/recipes/check_recipes.py` on every PR
+that touches a recipe. Unit tests that read an edited recipe do not run until
+the change reaches `main`, so run them locally.
+
 ## CI Failure Investigation
 
 ### Locating the PR from a CI Branch
