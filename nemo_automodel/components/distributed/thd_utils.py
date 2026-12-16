@@ -192,9 +192,9 @@ def process_input_for_thd(
     """
     input_ids: torch.Tensor = batch["input_ids"]
     labels: torch.Tensor = batch["labels"]
-    position_ids: torch.Tensor | None = batch.get("position_ids")
-    seq_lens: torch.Tensor | None = batch.get("seq_lens")
-    seq_lens_padded: torch.Tensor | None = batch.get("seq_lens_padded")
+    position_ids: torch.Tensor | None = batch["position_ids"]
+    seq_lens: torch.Tensor | None = batch["seq_lens"]
+    seq_lens_padded: torch.Tensor | None = batch["seq_lens_padded"]
 
     # Reshape to THD format: collapse batch dimension
     # Get total number of tokens from input_ids
