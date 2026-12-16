@@ -67,7 +67,11 @@ def test_uno_plus_smoke():
     - a step in which one rank has no supervised token finishes
     - resuming from the step-3 checkpoint reproduces the trained adapter and heads of the uninterrupted run
     """
-    cfg = parse_args_and_load_config("tests/functional_tests/dllm/uno_plus_smoke.yaml")
+    cfg = parse_args_and_load_config("tests/functional_tests/dllm/uno_smoke.yaml")
+    cfg.set_by_dotted("dllm.mode", "uno_plus")
+    cfg.set_by_dotted("dllm.rectifier_rank", 16)
+    cfg.set_by_dotted("checkpoint.enabled", True)
+    cfg.set_by_dotted("step_scheduler.ckpt_every_steps", 3)
     resume_cfg = copy.deepcopy(cfg)
     recipe = DiffusionLMSFTRecipe(cfg)
     recipe.setup()
