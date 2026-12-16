@@ -21,7 +21,6 @@ import pytest
 import torch
 from PIL import Image
 
-from nemo_automodel.components.datasets.vlm.collate_fns import _extract_image_config as collate_extract_image_config
 from nemo_automodel.components.datasets.vlm.collate_fns import neat_packed_vlm_collater
 from nemo_automodel.components.datasets.vlm.neat_packing_vlm import (
     NeatPackConfig,
@@ -29,10 +28,10 @@ from nemo_automodel.components.datasets.vlm.neat_packing_vlm import (
     _compute_mrope_position_ids,
     _estimate_sample_length,
     _estimate_video_tokens,
-    _image_token_counter,
     _shift_sample,
     neat_pack_dataset_vlm,
 )
+from nemo_automodel.components.datasets.vlm.samplers import _image_token_counter
 from nemo_automodel.components.models.common.packing import get_packing_capabilities
 
 
@@ -697,15 +696,6 @@ def test_image_sizes_and_ownership_survive_native_packing_and_collation():
 
 
 # Qwen2-VL-style processor geometry: 14px patches merged 2x2, i.e. 28px per token side.
-_QWEN_STYLE_IMAGE_CFG = {
-    "patch_size": 14,
-    "merge_size": 2,
-    "factor": 28,
-    "min_pixels": 56 * 56,
-    "max_pixels": 28 * 28 * 1280,
-}
-
-
 def _processor(processor_cls, image_processor):
     """A real ``processor_cls`` token-count contract over ``image_processor``, without loading a tokenizer."""
     processor = processor_cls.__new__(processor_cls)
@@ -806,7 +796,7 @@ class TestEstimateSampleLength:
             )
 
         assert packed.bins == [[0]]
-        assert "1 media items have no mm_inputs_meta and no readable image size" in caplog.text
+        assert "1 media items have no size the processor can count tokens for" in caplog.text
         # Planning fallback must leave Pillow's rejection in force for later decoding.
         with pytest.raises(Image.DecompressionBombError):
             Image.open(io.BytesIO(data))
@@ -834,7 +824,7 @@ class TestEstimateSampleLength:
             )
 
         assert [sorted(bin_indices) for bin_indices in packed.bins] == [[0, 1]]
-        assert "1 media items have no mm_inputs_meta and no readable image size" in caplog.text
+        assert "1 media items have no size the processor can count tokens for" in caplog.text
         # Planning fallback must leave the rejection to tokenization, which replaces the sample.
         with pytest.raises(ValueError, match="aspect ratio must be smaller than 200"):
             processor.image_processor(images=rejected, return_tensors="pt")
@@ -844,7 +834,6 @@ class TestEstimateSampleLength:
         processor = _pixtral_processor()
         # Pixtral stores a height / width mapping, which is not a smart-resize geometry.
         assert processor.image_processor.patch_size == {"height": 16, "width": 16}
-        assert collate_extract_image_config(processor) is None
         # 512x512 is 32 rows of 32 patches plus a row break: 1056 image tokens.
         ds_raw = [_image_example(Image.new("RGB", (512, 512))) for _ in range(2)]
 
@@ -913,22 +902,19 @@ class TestEstimateSampleLength:
         assert estimate.unsized_media == 1
 
     def test_missing_token_count_falls_back(self):
-        estimate = _estimate_sample_length(
-            _image_example(Image.new("RGB", (560, 280))), image_cfg=_QWEN_STYLE_IMAGE_CFG
-        )
+        estimate = _estimate_sample_length(_image_example(Image.new("RGB", (560, 280))))
 
         assert estimate.media_tokens == 500
         assert estimate.unsized_media == 1
 
     def test_mm_inputs_meta_takes_precedence(self):
         example = _image_example(Image.new("RGB", (560, 280)))
-        example["mm_inputs_meta"] = {"images_meta": [[560, 560]]}  # (40 * 40) / 4 = 400 tokens
+        # Qwen3.5 resizes 560x560 to 576x576: (576 / 16) * (576 / 16) / 2**2 = 324 tokens.
+        example["mm_inputs_meta"] = {"images_meta": [[560, 560]]}
 
-        estimate = _estimate_sample_length(
-            example, image_cfg=_QWEN_STYLE_IMAGE_CFG, count_image_tokens=_image_token_counter(_qwen3_5_processor())
-        )
+        estimate = _estimate_sample_length(example, count_image_tokens=_image_token_counter(_qwen3_5_processor()))
 
-        assert estimate.media_tokens == 400
+        assert estimate.media_tokens == 324
         assert estimate.unsized_media == 0
 
 
@@ -961,7 +947,7 @@ class TestNeatPackingFill:
         with caplog.at_level(logging.WARNING):
             neat_pack_dataset_vlm(dataset, pack_size=2048, ds_raw=ds_raw, processor=_qwen3_5_processor())
 
-        assert "2 media items have no mm_inputs_meta and no readable image size" in caplog.text
+        assert "2 media items have no size the processor can count tokens for" in caplog.text
 
     def test_warns_when_overflow_drops_samples(self, caplog):
         # Text-only estimates of 1 token put both samples in one bin, but each really
