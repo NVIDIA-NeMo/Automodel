@@ -763,7 +763,8 @@ class TestImageTokenCounter:
 
     def test_processor_without_token_count(self):
         assert _image_token_counter(None) is None
-        assert _image_token_counter(SimpleNamespace(image_processor=SimpleNamespace(patch_size=14))) is None
+        image_processor = SimpleNamespace(patch_size={"height": 14, "width": 14})
+        assert _image_token_counter(SimpleNamespace(image_processor=image_processor)) is None
 
 
 class TestEstimateSampleLength:

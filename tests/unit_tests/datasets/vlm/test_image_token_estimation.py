@@ -156,7 +156,7 @@ class TestEstimatesMatchProcessor:
 
     def test_drop_overlong(self, processor, height, width, expected):
         # The estimate excludes the placeholder that the tokenized chat template already holds.
-        assert _estimate_media_tokens(_conversation(height, width), processor) == expected - 1
+        assert _estimate_media_tokens(_conversation(height, width), _image_token_counter(processor)) == expected - 1
 
     def test_length_grouped_sampler(self, processor, height, width, expected):
         example = {"conversation": _conversation(height, width), "mm_inputs_meta": {"images_meta": [[height, width]]}}
@@ -199,21 +199,79 @@ class TestImageTokenCounterFallback:
         assert counts == [int(grid_thw.prod()) // 2**2] * 2
         assert caplog.text.count("_get_num_multimodal_tokens failed") == (processor_cls is _BrokenCountProcessor)
 
-    def test_broken_count_without_qwen_geometry_is_unknown(self):
-        processor = _BrokenCountProcessor()
-        # Nemotron Nano Omni's image processor: a patch size and none of Qwen's other resize settings.
-        processor.image_processor = SimpleNamespace(patch_size=16)
-
-        assert _image_token_counter(processor)(512, 512) is None
-
-    def test_max_pixels_alone_is_qwen_geometry(self):
+    def test_max_pixels_alone_bounds_the_area(self):
         # MiniMax-M3 image processor settings: 2048x2048 is resized to 672x672, (672 / 14) ** 2 / 2**2 = 576 tokens.
         processor = SimpleNamespace(image_processor=SimpleNamespace(patch_size=14, merge_size=2, max_pixels=451584))
 
         assert _image_token_counter(processor)(2048, 2048) == 576
 
-    def test_lone_longest_edge_is_not_qwen_geometry(self):
-        # A single edge length, as GLM and Pixtral image processors store, is not a pixel-area bound.
-        image_processor = SimpleNamespace(patch_size=14, merge_size=2, size={"longest_edge": 1540})
+    def test_merge_size_comes_from_image_processor(self):
+        # Without merging, 512x512 is resized to 518x518 (37 patches of 14 per side): 37 * 37 = 1369 tokens.
+        processor = SimpleNamespace(image_processor=SimpleNamespace(patch_size=14, merge_size=1))
 
-        assert _image_token_counter(SimpleNamespace(image_processor=image_processor)) is None
+        assert _image_token_counter(processor)(512, 512) == 1369
+
+    @pytest.mark.parametrize(
+        "processor",
+        [SimpleNamespace(), SimpleNamespace(image_processor=SimpleNamespace(patch_size={"height": 16, "width": 16}))],
+    )
+    def test_no_counter_without_count_and_integer_patch_size(self, processor):
+        assert _image_token_counter(processor) is None
+
+
+class _NemotronOmniStyleProcessor:
+    """A failing ``_get_num_multimodal_tokens`` over an image processor with only a patch size."""
+
+    image_processor = SimpleNamespace(patch_size=16)
+
+    def _get_num_multimodal_tokens(self, image_sizes):
+        return self.image_processor.merge_size
+
+
+# Qwen2-VL arithmetic with its default merge size 2 and area bounds 3136 and 1003520, by hand:
+# patch 16: 512x512 stays 512x512, (512 / 16) ** 2 / 4 = 256; 2048x2048 shrinks to 992x992, (992 / 16) ** 2 / 4 = 961.
+# patch 14: 512x512 becomes 504x504, (504 / 14) ** 2 / 4 = 324; 2048x2048 shrinks to 980x980, (980 / 14) ** 2 / 4 = 1225.
+@pytest.mark.parametrize(
+    "processor, height, width, expected",
+    [
+        (_NemotronOmniStyleProcessor(), 512, 512, 256),
+        (_NemotronOmniStyleProcessor(), 2048, 2048, 961),
+        (SimpleNamespace(image_processor=SimpleNamespace(patch_size=14)), 512, 512, 324),
+        (SimpleNamespace(image_processor=SimpleNamespace(patch_size=14)), 2048, 2048, 1225),
+    ],
+    ids=["nemotron-omni-512", "nemotron-omni-2048", "kimi-vl-512", "kimi-vl-2048"],
+)
+class TestProcessorWithoutCountKeepsQwenDefaultEstimate:
+    """Processors that cannot count their image tokens get one estimate at every call site."""
+
+    @pytest.mark.parametrize("with_metadata", [False, True])
+    def test_packing(self, processor, height, width, expected, with_metadata, monkeypatch):
+        example = {"conversation": _conversation(height, width)}
+        if with_metadata:
+            example["mm_inputs_meta"] = {"images_meta": [[height, width]]}
+
+        assert _packing_media_tokens(example, processor, monkeypatch) == expected
+
+    def test_drop_overlong(self, processor, height, width, expected):
+        assert _estimate_media_tokens(_conversation(height, width), _image_token_counter(processor)) == expected - 1
+
+    def test_length_grouped_sampler(self, processor, height, width, expected):
+        example = {"conversation": _conversation(height, width), "mm_inputs_meta": {"images_meta": [[height, width]]}}
+
+        assert LengthGroupedSampler([example], processor=processor).media_lengths == [expected]
+
+
+def test_drop_overlong_warns_once_per_batch(caplog):
+    from nemo_automodel.components.datasets.vlm.collate_fns import _drop_overlong_samples
+
+    processor = _NemotronOmniStyleProcessor()
+    processor.apply_chat_template = lambda conversations, tokenize: "abcdef"
+    processor.tokenizer = SimpleNamespace(encode=lambda text, add_special_tokens: [0] * 6)
+    conversations = [_conversation(512, 512) for _ in range(4)]
+
+    with caplog.at_level(logging.WARNING):
+        # Each conversation is 6 text tokens plus 255 extra image tokens.
+        _, kept = _drop_overlong_samples(conversations, processor, max_length=261)
+
+    assert kept == [0, 1, 2, 3]
+    assert caplog.text.count("_get_num_multimodal_tokens failed") == 1

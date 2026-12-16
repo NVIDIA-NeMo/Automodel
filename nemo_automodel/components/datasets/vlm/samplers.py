@@ -88,27 +88,26 @@ class _QwenImageGeometry(NamedTuple):
 
 
 def _qwen_image_geometry(processor: "ProcessorMixin | None") -> _QwenImageGeometry | None:
-    """Return the Qwen resize settings of ``processor.image_processor``, or ``None`` when it does not have them.
+    """Return the settings for Qwen's resize arithmetic read from ``processor.image_processor``.
 
-    A Qwen-style image processor has an integer ``patch_size`` and ``merge_size`` and bounds the resized
-    image by pixel area: ``max_pixels`` and optionally ``min_pixels``, or the ``shortest_edge`` /
-    ``longest_edge`` pair of ``size``. Patch size, merge size and the upper bound are never defaulted,
-    because a processor that lacks one resizes differently: Pixtral keeps an edge length in a lone
-    ``longest_edge`` and its merge factor on the processor, and Gemma 4 emits a fixed number of tokens
-    per image.
+    Qwen image processors keep the pixel-area bounds in ``min_pixels`` / ``max_pixels`` or in the
+    ``shortest_edge`` / ``longest_edge`` pair of ``size``. A missing ``patch_size``, ``merge_size`` or
+    bound takes Qwen2-VL's default, so an image processor that does not resize like Qwen still gets the
+    estimate this module has always given it. Returns ``None`` without an image processor and for a
+    ``patch_size`` that is not an integer.
     """
     ip = getattr(processor, "image_processor", None)
-    patch_size = getattr(ip, "patch_size", None)
-    merge_size = getattr(ip, "merge_size", None)
-    size = getattr(ip, "size", None) or {}
-    min_pixels = getattr(ip, "min_pixels", None) or size.get("min_pixels")
-    max_pixels = getattr(ip, "max_pixels", None) or size.get("max_pixels")
-    if max_pixels is None:
-        min_pixels, max_pixels = size.get("shortest_edge"), size.get("longest_edge")
-    elif min_pixels is None:
-        min_pixels = 56 * 56  # the default lower bound of ``smart_resize``
-    if not all(isinstance(value, int) for value in (patch_size, merge_size, min_pixels, max_pixels)):
+    if ip is None:
         return None
+    patch_size = getattr(ip, "patch_size", 14)
+    if not isinstance(patch_size, int):
+        return None
+    merge_size = getattr(ip, "merge_size", 2)
+    size = getattr(ip, "size", {}) or {}
+    min_pixels = getattr(ip, "min_pixels", None) or size.get("min_pixels") or size.get("shortest_edge") or 56 * 56
+    max_pixels = (
+        getattr(ip, "max_pixels", None) or size.get("max_pixels") or size.get("longest_edge") or 14 * 14 * 4 * 1280
+    )
     return _QwenImageGeometry(patch_size, merge_size, min_pixels, max_pixels)
 
 
@@ -118,9 +117,9 @@ def _image_token_counter(processor: "ProcessorMixin | None") -> Callable[[int, i
     The count comes from ``_get_num_multimodal_tokens``, the per-image token count that Hugging Face
     VLM processors expose for serving engines, so each processor applies its own resize, patching and
     token merging. A processor without that method, or whose method fails for a reason other than the
-    image size, is counted with Qwen's resize arithmetic when its image processor has Qwen's geometry
-    (:func:`_qwen_image_geometry`), as Qwen2.5-Omni does. Any other processor has no count, and callers
-    apply their own fallback instead of Qwen's arithmetic.
+    image size, is estimated with Qwen's resize arithmetic from :func:`_qwen_image_geometry`. That is
+    exact for image processors that resize like Qwen (Qwen2.5-Omni, MiniMax-M3) and approximate for the
+    others. Without that geometry either, there is no counter and callers apply their own fallback.
 
     The counter returns ``None`` for an image without pixels and for a size the processor rejects, such
     as an aspect ratio above Qwen's limit of 200. Processing that image fails again at tokenization,
@@ -142,11 +141,13 @@ def _image_token_counter(processor: "ProcessorMixin | None") -> Callable[[int, i
             except ValueError:
                 return None
             except (AttributeError, TypeError) as error:
-                # The method exists but cannot run on this processor: Nemotron Nano Omni's reads a
-                # ``merge_size`` its image processor does not have.
+                # A remote-code processor can define the method and still be unable to run it: Nemotron
+                # Nano Omni's reads a ``merge_size`` its image processor does not have. Transformers
+                # offers no way to ask beforehand, so the failed call is the only signal.
                 processor_count_failed = True
                 logger.warning(
-                    "%s._get_num_multimodal_tokens failed (%s: %s); not using it to count image tokens.",
+                    "%s._get_num_multimodal_tokens failed (%s: %s); estimating image tokens with Qwen's "
+                    "resize arithmetic instead.",
                     type(processor).__name__,
                     type(error).__name__,
                     error,

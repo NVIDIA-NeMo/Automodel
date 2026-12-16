@@ -1237,16 +1237,16 @@ def _ensure_rgb(conversations, preserve_alpha: bool = False):
     return conversations
 
 
-def _estimate_media_tokens(conversation, processor):
+def _estimate_media_tokens(conversation, count_image_tokens):
     """Estimate expanded media token count from image/video dimensions.
 
     Returns total extra tokens beyond the single-placeholder-per-media count
     that tokenization produces.  Only images with known dimensions (PIL Image
-    objects or loadable paths) that the processor can count tokens for (see
-    ``_image_token_counter``) are estimated; other media items contribute 0
-    extra tokens (the placeholder is still counted in the base tokenization).
+    objects or loadable paths) are estimated, with ``count_image_tokens`` from
+    ``_image_token_counter``; unknown media items, and every item when
+    ``count_image_tokens`` is ``None``, contribute 0 extra tokens (the
+    placeholder is still counted in the base tokenization).
     """
-    count_image_tokens = _image_token_counter(processor)
     if count_image_tokens is None:
         return 0
 
@@ -1290,6 +1290,7 @@ def _drop_overlong_samples(conversations, processor, max_length):
         return conversations, list(range(len(conversations)))
 
     tokenizer = getattr(processor, "tokenizer", processor)
+    count_image_tokens = _image_token_counter(processor)
     filtered = []
     kept_indices = []
 
@@ -1299,7 +1300,7 @@ def _drop_overlong_samples(conversations, processor, max_length):
             if isinstance(text, list):
                 text = text[0]
             base_tokens = len(tokenizer.encode(text, add_special_tokens=False))
-            extra_tokens = _estimate_media_tokens(conv, processor)
+            extra_tokens = _estimate_media_tokens(conv, count_image_tokens)
             total = base_tokens + extra_tokens
             if total > max_length:
                 logger.warning(
