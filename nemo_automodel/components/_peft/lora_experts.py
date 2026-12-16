@@ -43,6 +43,24 @@ def _to_local(proj: torch.Tensor) -> torch.Tensor:
     return proj.to_local() if isinstance(proj, DTensor) else proj
 
 
+def _empty_expert_output(output: torch.Tensor, *dependencies: torch.Tensor) -> torch.Tensor:
+    """Keep idle ranks in checkpoint replay and collective backward.
+
+    Args:
+        output: Zero accumulator [tokens, hidden] or [tokens, top_k, hidden],
+            or empty dispatched activations [0, hidden].
+        dependencies: Local inputs [tokens, hidden], routing weights [tokens, top_k]
+            or [routed_tokens, 1], and adapters [local_experts, in, out].
+
+    Returns:
+        Same shape and dtype as output, with zero gradients for all dependencies.
+    """
+    # Empty slices attach gradients without reading the tensors. Multiplication
+    # saves output for backward, forcing checkpoint to replay gather or dispatch.
+    zero = sum(t[:0].sum(dtype=torch.float32) for t in dependencies)
+    return output * (1 + zero).to(output.dtype)
+
+
 def _to_grouped_mm_operand(proj: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     """Make a projection [local_experts, in_dim, out_dim] contiguous in ``dtype``."""
     return _to_local(proj).to(dtype).contiguous()
@@ -395,8 +413,9 @@ class GroupedExpertsLoRA(GroupedExperts):
             [tokens, hidden], on x's device. Operands have x's dtype/device.
             Slots are reduced by forward after EP combine. No input is mutated.
         """
-        apply_after_down = self.config.apply_router_weight_after_down
-        output_shape = (x.shape[0], weights.shape[1], x.shape[1]) if apply_after_down else x.shape
+        output_shape = (
+            (x.shape[0], weights.shape[1], x.shape[1]) if self.config.apply_router_weight_after_down else x.shape
+        )
         y = torch.zeros(output_shape, dtype=torch.float32, device=x.device)
         gate_up_proj_bias: torch.Tensor | None = None
         down_proj_bias: torch.Tensor | None = None
@@ -429,9 +448,8 @@ class GroupedExpertsLoRA(GroupedExperts):
                 assert gate_up_proj_bias is not None
                 gate_and_up_out = gate_and_up_out + gate_up_proj_bias[local_idx]
 
-            # Preserve the parent's configured routing placement without merging LoRA.
             w = weights[idx, top, None]
-            activation_weight = torch.ones_like(w) if apply_after_down else w
+            activation_weight = torch.ones_like(w) if self.config.apply_router_weight_after_down else w
             activated = self.expert_activation_grouped(gate_and_up_out, activation_weight)
 
             # Down projection + LoRA
@@ -441,13 +459,15 @@ class GroupedExpertsLoRA(GroupedExperts):
             if self.expert_bias:
                 assert down_proj_bias is not None
                 expert_out = expert_out + (
-                    down_proj_bias[local_idx] if apply_after_down else down_proj_bias[local_idx] * w
+                    down_proj_bias[local_idx]
+                    if self.config.apply_router_weight_after_down
+                    else down_proj_bias[local_idx] * w
                 )
 
             if post_expert_output is not None:
                 expert_out = post_expert_output(expert_out)
 
-            if apply_after_down:
+            if self.config.apply_router_weight_after_down:
                 expert_out = _apply_router_weight_fp32(expert_out, w, torch.float32)
                 slot_ids = idx * weights.shape[1] + top
                 slot_ids_b = slot_ids[:, None].expand(-1, x.size(1))
@@ -457,18 +477,7 @@ class GroupedExpertsLoRA(GroupedExperts):
 
         # Keep empty/fully masked ranks attached without indexing nonexistent tokens.
         if active_local_experts == 0:
-            # Save the zero output for backward so checkpoint replays the EP gather
-            # before its backward collectives, even when this rank owns no routes.
-            y = y * (
-                x.sum(dtype=torch.float32)
-                + weights.sum(dtype=torch.float32)
-                + gate_and_up_projs.sum(dtype=torch.float32)
-                + down_projs.sum(dtype=torch.float32)
-                + lora_gate_and_up_A.sum(dtype=torch.float32)
-                + lora_gate_and_up_B.sum(dtype=torch.float32)
-                + lora_down_A.sum(dtype=torch.float32)
-                + lora_down_B.sum(dtype=torch.float32)
-            )
+            y = _empty_expert_output(y, x, weights, lora_gate_and_up_A, lora_gate_and_up_B, lora_down_A, lora_down_B)
             if post_expert_output is not None:
                 y = y + post_expert_output(x.new_zeros((1, x.size(1)))).sum(dtype=torch.float32) * 0.0
 
@@ -527,14 +536,17 @@ class GroupedExpertsLoRA(GroupedExperts):
             return_slot_ids=True,
         )
 
-        apply_after_down = self.config.apply_router_weight_after_down
-        output_shape = (x.shape[0], weights.shape[1], x.shape[1]) if apply_after_down else x.shape
+        output_shape = (
+            (x.shape[0], weights.shape[1], x.shape[1]) if self.config.apply_router_weight_after_down else x.shape
+        )
         y = torch.zeros(output_shape, dtype=torch.float32, device=x.device)
 
         if sorted_token_ids.numel() > 0:
             permuted_x = x[sorted_token_ids]
             permuted_probs = sorted_weights.unsqueeze(-1)
-            activation_probs = torch.ones_like(permuted_probs) if apply_after_down else permuted_probs
+            activation_probs = (
+                torch.ones_like(permuted_probs) if self.config.apply_router_weight_after_down else permuted_probs
+            )
 
             gate_up_proj_bias: torch.Tensor | None = None
             down_proj_bias: torch.Tensor | None = None
@@ -568,7 +580,7 @@ class GroupedExpertsLoRA(GroupedExperts):
                     output2,
                     down_proj_bias,
                     tokens_per_expert,
-                    None if apply_after_down else permuted_probs,
+                    None if self.config.apply_router_weight_after_down else permuted_probs,
                 )
 
             if post_expert_output is not None:
@@ -576,7 +588,7 @@ class GroupedExpertsLoRA(GroupedExperts):
             if per_expert_output is not None:
                 output2 = _apply_per_expert_output(per_expert_output, output2, tokens_per_expert)
 
-            if apply_after_down:
+            if self.config.apply_router_weight_after_down:
                 output2 = _apply_router_weight_fp32(output2, permuted_probs, torch.float32)
                 scatter_ids = sorted_slot_ids.unsqueeze(1).expand_as(output2)
                 y.view(-1, x.size(1)).scatter_add_(0, scatter_ids, output2)
@@ -584,18 +596,7 @@ class GroupedExpertsLoRA(GroupedExperts):
                 scatter_ids = sorted_token_ids.unsqueeze(1).expand_as(output2)
                 y.scatter_add_(0, scatter_ids, output2.float())
         else:
-            # Multiplication saves y even when empty, keeping checkpoint gather
-            # replay ordered with the ranks that executed the grouped GEMMs.
-            y = y * (
-                x.sum(dtype=torch.float32)
-                + weights.sum(dtype=torch.float32)
-                + gate_and_up_projs.sum(dtype=torch.float32)
-                + down_projs.sum(dtype=torch.float32)
-                + lora_gate_and_up_A.sum(dtype=torch.float32)
-                + lora_gate_and_up_B.sum(dtype=torch.float32)
-                + lora_down_A.sum(dtype=torch.float32)
-                + lora_down_B.sum(dtype=torch.float32)
-            )
+            y = _empty_expert_output(y, x, weights, lora_gate_and_up_A, lora_gate_and_up_B, lora_down_A, lora_down_B)
             if post_expert_output is not None or per_expert_output is not None:
                 output2 = x.new_zeros((1, x.size(1)))
                 if post_expert_output is not None:
@@ -780,10 +781,10 @@ class GroupedExpertsDeepEPLoRA(GroupedExpertsDeepEP):
         post_expert_output: Callable[[torch.Tensor], torch.Tensor] | None = None,
         per_expert_output: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """Apply additive LoRA without changing dispatch or combine.
+        """Apply LoRA while preserving the base expert transform and routing order.
 
         Args:
-            x: Tensor of shape [local_tokens, hidden], in the compute dtype.
+            x: Tensor of shape [local_tokens, hidden].
             token_mask: Boolean tensor of shape [local_tokens], marking valid tokens.
             weights: Routing probabilities of shape [local_tokens, top_k].
             indices: Global expert IDs of shape [local_tokens, top_k].
@@ -794,11 +795,7 @@ class GroupedExpertsDeepEPLoRA(GroupedExpertsDeepEP):
                 with the per-expert row counts [local_experts].
 
         Returns:
-            Combined expert output of shape [local_tokens, hidden], with x's dtype/device.
-            Post-down routing multiplies in FP32 then casts to the compute dtype
-            before combine. Base and adapter parameters may be DTensors sharded
-            on expert axis 0; local operands have layout [local_experts, in, out].
-            Inputs are not mutated.
+            Combined expert output of shape [local_tokens, hidden], with x's dtype.
         """
         assert not isinstance(x, DTensor)
         assert self.n_routed_experts % self.ep_size == 0
@@ -806,9 +803,10 @@ class GroupedExpertsDeepEPLoRA(GroupedExpertsDeepEP):
         permuted_local_hidden_states, tokens_per_expert, permuted_probs = self._dispatch_tokens(
             x, token_mask, weights, indices
         )
-        apply_after_down = self.config.apply_router_weight_after_down
-        activation_probs = torch.ones_like(permuted_probs) if apply_after_down else permuted_probs
 
+        activation_probs = (
+            torch.ones_like(permuted_probs) if self.config.apply_router_weight_after_down else permuted_probs
+        )
         compute_dtype = x.dtype
         gate_and_up_projs = _to_grouped_mm_operand(self.gate_and_up_projs, compute_dtype)
         down_projs = _to_grouped_mm_operand(self.down_projs, compute_dtype)
@@ -848,30 +846,26 @@ class GroupedExpertsDeepEPLoRA(GroupedExpertsDeepEP):
                 assert self.down_proj_bias is not None
                 down_bias = _to_local(self.down_proj_bias)
                 output2 = _apply_bias(
-                    output2, down_bias, tokens_per_expert, None if apply_after_down else permuted_probs
+                    output2,
+                    down_bias,
+                    tokens_per_expert,
+                    None if self.config.apply_router_weight_after_down else permuted_probs,
                 )
         else:
-            # Tensor multiplication saves an operand even for [0, hidden], forcing
-            # checkpoint backward to replay dispatch on idle expert ranks too.
-            output2 = permuted_local_hidden_states * (
-                1.0
-                + (
-                    gate_and_up_projs.sum(dtype=torch.float32)
-                    + down_projs.sum(dtype=torch.float32)
-                    + lora_gate_and_up_A.sum(dtype=torch.float32)
-                    + lora_gate_and_up_B.sum(dtype=torch.float32)
-                    + lora_down_A.sum(dtype=torch.float32)
-                    + lora_down_B.sum(dtype=torch.float32)
-                    + permuted_probs.sum(dtype=torch.float32)
-                )
-                * 0.0
-            ).to(compute_dtype)
+            output2 = _empty_expert_output(
+                permuted_local_hidden_states,
+                permuted_probs,
+                lora_gate_and_up_A,
+                lora_gate_and_up_B,
+                lora_down_A,
+                lora_down_B,
+            )
 
         if post_expert_output is not None:
             output2 = post_expert_output(output2)
         if per_expert_output is not None:
             output2 = _apply_per_expert_output(per_expert_output, output2, tokens_per_expert)
-        if apply_after_down:
+        if self.config.apply_router_weight_after_down:
             output2 = _apply_router_weight_fp32(output2, permuted_probs, compute_dtype)
         assert self.token_dispatcher is not None
         y = self.token_dispatcher.token_unpermutation(output2)
