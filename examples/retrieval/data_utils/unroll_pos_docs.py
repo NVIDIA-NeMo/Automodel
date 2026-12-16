@@ -57,31 +57,22 @@ import argparse
 import json
 import logging
 from pathlib import Path
-from typing import Any
 
 if __package__:
-    from .retrieval_json import write_training_json
+    from .retrieval_json import JSONObject, JSONValue, get_doc_id, write_training_json
 else:
-    from retrieval_json import write_training_json
+    from retrieval_json import JSONObject, JSONValue, get_doc_id, write_training_json
 
 logger = logging.getLogger(__name__)
 
 
-def _doc_id(doc: Any) -> str:
-    """Return a document ID from either a raw ID or a {"id": ...} mapping."""
-    raw_id = doc.get("id") if isinstance(doc, dict) else doc
-    if raw_id is None:
-        raise ValueError(f"Document entry is missing an id: {doc!r}")
-    return str(raw_id)
-
-
-def _drop_known_positives_from_negatives(neg_docs: list[Any], pos_docs: list[Any]) -> list[Any]:
+def _drop_known_positives_from_negatives(neg_docs: list[JSONValue], pos_docs: list[JSONValue]) -> list[JSONValue]:
     """Remove any negative whose ID is already known to be positive."""
-    pos_ids = {_doc_id(doc) for doc in pos_docs}
-    return [doc for doc in neg_docs if _doc_id(doc) not in pos_ids]
+    pos_ids = {get_doc_id(doc) for doc in pos_docs}
+    return [doc for doc in neg_docs if get_doc_id(doc) not in pos_ids]
 
 
-def unroll_training_data(data: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def unroll_training_data(data: list[JSONObject]) -> list[dict[str, JSONValue]]:
     """
     Unroll training records with multiple positive docs into individual records.
 
@@ -99,7 +90,10 @@ def unroll_training_data(data: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
     for record in data:
         pos_docs = record.get("pos_doc", [])
-        neg_docs = _drop_known_positives_from_negatives(record.get("neg_doc", []), pos_docs)
+        neg_docs = record.get("neg_doc", [])
+        if not isinstance(pos_docs, list) or not isinstance(neg_docs, list):
+            raise ValueError(f"Expected pos_doc and neg_doc lists for question {record['question_id']}")
+        neg_docs = _drop_known_positives_from_negatives(neg_docs, pos_docs)
 
         if len(pos_docs) <= 1:
             # Arrow requires the same ID type as the generated question_ids.
@@ -176,20 +170,23 @@ def main() -> int:
         training_data = json.load(f)
 
     # Extract corpus info and data
+    if not isinstance(training_data, dict):
+        parser.error("Retrieval JSON must be an object")
     corpus_info = training_data.get("corpus", {})
-    data = training_data.get("data", [])
+    data = training_data.get("data")
+    if not isinstance(data, list) or any(not isinstance(row, dict) for row in data):
+        parser.error("Retrieval JSON must contain a 'data' list of objects")
 
     original_count = len(data)
-    original_pos_doc_count = sum(len(r.get("pos_doc", [])) for r in data)
 
     logger.info("Original records: %s", original_count)
-    logger.info("Total pos_doc entries: %s", original_pos_doc_count)
 
     # Unroll the data
     unrolled_data = unroll_training_data(data)
 
     unrolled_count = len(unrolled_data)
 
+    logger.info("Total pos_doc entries: %s", sum(len(r.get("pos_doc", [])) for r in data))
     logger.info("Unrolled records: %s", unrolled_count)
     logger.info("Expansion ratio: %.2fx", unrolled_count / original_count if original_count else 0)
 

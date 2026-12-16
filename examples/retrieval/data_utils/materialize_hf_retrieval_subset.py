@@ -47,6 +47,8 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    if Path(args.subset).name != args.subset or args.subset in {"", ".", ".."}:
+        parser.error("subset must be a single directory name")
     logging.basicConfig(level=logging.INFO)
 
     output_dir = Path(args.output_dir)
@@ -59,11 +61,16 @@ def main() -> int:
         output_dir.mkdir(parents=True)
     data_list, corpus_info = load_hf_subset(args.repo_id, args.subset)
     corpus_dir = output_dir / f"{args.subset}_corpus"
-    tmp_corpus_dir = Path(tempfile.mkdtemp(prefix=f".{args.subset}_corpus.", dir=output_dir))
-    tmp_train_path = None
-    backup_corpus_dir = None
-    committed = False
+    if corpus_dir.is_symlink() or (corpus_dir.exists() and not corpus_dir.is_dir()):
+        parser.error(f"Expected a local corpus directory: {corpus_dir}")
+    train_path = output_dir / "train.json"
+    # Stage on the same filesystem. Only the staging directory is private.
+    staging = Path(tempfile.mkdtemp(dir=output_dir, prefix=f".{corpus_dir.name}."))
+    tmp_corpus_dir = staging / "corpus"
+    tmp_train_path = staging / ".train.json"
+    backup_corpus_dir = staging / "previous"
     try:
+        tmp_corpus_dir.mkdir()
         doc_rows = []
         for doc_id in corpus_info.get_all_ids():
             document = corpus_info.get_document_by_id(doc_id)
@@ -82,30 +89,35 @@ def main() -> int:
             "corpus": [{"path": f"./{corpus_dir.name}"}],
             "data": data_list,
         }
-        with tempfile.NamedTemporaryFile("w", dir=output_dir, prefix=".train.", suffix=".json", delete=False) as f:
-            tmp_train_path = Path(f.name)
+        with tmp_train_path.open("x") as f:
             json.dump(train_json, f, indent=2)
-
+        for previous, staged in (
+            (train_path, tmp_train_path),
+            (corpus_dir / "train.parquet", tmp_corpus_dir / "train.parquet"),
+            (corpus_dir / "merlin_metadata.json", tmp_corpus_dir / "merlin_metadata.json"),
+        ):
+            if previous.is_file() and not previous.is_symlink():
+                staged.chmod(previous.stat().st_mode & 0o777)
         if corpus_dir.exists():
-            backup_corpus_dir = Path(tempfile.mkdtemp(prefix=f".{corpus_dir.name}.backup.", dir=output_dir))
-            backup_corpus_dir.rmdir()
-            shutil.move(str(corpus_dir), str(backup_corpus_dir))
-        shutil.move(str(tmp_corpus_dir), str(corpus_dir))
-        tmp_corpus_dir = None
-        tmp_train_path.replace(output_dir / "train.json")
-        tmp_train_path = None
-        committed = True
-    finally:
-        if not committed and backup_corpus_dir is not None and backup_corpus_dir.exists():
+            tmp_corpus_dir.chmod(corpus_dir.stat().st_mode & 0o7777)
+
+        try:
+            # Only rename creates the backup. An interruption before the rename
+            # leaves the current corpus intact and no empty backup to restore.
             if corpus_dir.exists():
-                shutil.rmtree(corpus_dir)
-            shutil.move(str(backup_corpus_dir), str(corpus_dir))
-        if tmp_corpus_dir is not None and tmp_corpus_dir.exists():
-            shutil.rmtree(tmp_corpus_dir)
-        if tmp_train_path is not None and tmp_train_path.exists():
-            tmp_train_path.unlink()
-        if committed and backup_corpus_dir is not None and backup_corpus_dir.exists():
-            shutil.rmtree(backup_corpus_dir)
+                corpus_dir.rename(backup_corpus_dir)
+            tmp_corpus_dir.rename(corpus_dir)
+            tmp_train_path.replace(train_path)
+        finally:
+            if tmp_train_path.exists():
+                if not tmp_corpus_dir.exists():
+                    corpus_dir.rename(tmp_corpus_dir)
+                if backup_corpus_dir.exists():
+                    backup_corpus_dir.rename(corpus_dir)
+    finally:
+        # If restoration itself failed, retain the backup for recovery.
+        if not (backup_corpus_dir.exists() and tmp_train_path.exists()):
+            shutil.rmtree(staging)
 
     logger.info("Wrote %s records and %s corpus documents to %s", len(data_list), len(doc_rows), output_dir)
     return 0

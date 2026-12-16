@@ -14,10 +14,20 @@
 
 import json
 import sys
+from pathlib import Path
 
 import pytest
 
 from examples.retrieval.data_utils.unroll_pos_docs import main, unroll_training_data
+
+
+def test_guide_lists_retrieval_data_commands() -> None:
+    repo = Path(__file__).resolve().parents[4]
+    guide = (repo / "docs/guides/llm/retrieval-finetune.mdx").read_text()
+    for utility in ("materialize_hf_retrieval_subset", "unroll_pos_docs", "audit_mined_negatives"):
+        script = f"examples/retrieval/data_utils/{utility}.py"
+        assert (repo / script).is_file()
+        assert f"uv run python {script} " in guide
 
 
 def test_unroll_preserves_sibling_positives_and_filters_stringified_negatives():
@@ -105,6 +115,19 @@ def test_unroll_preserves_query_metadata_and_original_lineage():
     assert all(row["query_instruction"] == "Find evidence" for row in rows)
     assert all(row["source"] == "curated" and row["original_question_id"] == "root" for row in rows)
     assert record["question_id"] == "q0"
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("payload", [[], {}, {"data": ["bad"]}])
+def test_unroll_rejects_missing_or_malformed_records(payload, tmp_path, monkeypatch):
+    source = tmp_path / "train.json"
+    source.write_text(json.dumps(payload))
+    output = tmp_path / "expanded.json"
+    monkeypatch.setattr(sys, "argv", ["unroll", str(source), "--output", str(output)])
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 2
+    assert not output.exists()
 
 
 def test_unroll_rejects_expanded_id_collision_in_same_corpus():

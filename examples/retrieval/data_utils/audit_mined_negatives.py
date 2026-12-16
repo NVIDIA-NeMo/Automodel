@@ -18,40 +18,34 @@ import argparse
 import json
 import math
 from pathlib import Path
-from typing import Any
 
 if __package__:
-    from .retrieval_json import write_training_json
+    from .retrieval_json import JSONObject, JSONValue, get_doc_id, write_training_json
 else:
-    from retrieval_json import write_training_json
+    from retrieval_json import JSONObject, JSONValue, get_doc_id, write_training_json
 
 
-def _doc_id(doc: Any) -> str:
-    """Return a document ID from either a raw ID or a {"id": ...} mapping."""
-    raw_id = doc.get("id") if isinstance(doc, dict) else doc
-    if raw_id is None:
-        raise ValueError(f"Document entry is missing an id: {doc!r}")
-    return str(raw_id)
-
-
-def _score_state(doc: Any) -> str:
+def _score_state(doc: JSONValue) -> str:
     """Classify a mined document score as finite, missing, or non-finite."""
     if not isinstance(doc, dict) or "score" not in doc:
         return "missing"
+    raw_score = doc["score"]
+    if not isinstance(raw_score, (str, int, float)):
+        return "non_finite"
     try:
-        score = float(doc["score"])
-    except (TypeError, ValueError):
+        score = float(raw_score)
+    except (OverflowError, ValueError):
         return "non_finite"
     return "finite" if math.isfinite(score) else "non_finite"
 
 
 def _audit_records(
-    records: list[dict[str, Any]],
+    records: list[JSONValue],
     *,
     drop_invalid_negatives: bool = False,
     max_findings: int = 20,
     min_negatives: int = 0,
-) -> tuple[dict[str, int], list[dict[str, Any]], list[dict[str, Any]]]:
+) -> tuple[dict[str, int], list[dict[str, JSONValue]], list[dict[str, JSONValue]]]:
     """Audit retrieval records and optionally drop invalid mined negatives.
 
     Args:
@@ -82,14 +76,20 @@ def _audit_records(
     findings = []
 
     for row_idx, record in enumerate(records):
-        pos_ids = {_doc_id(doc) for doc in record.get("pos_doc", [])}
+        if not isinstance(record, dict):
+            raise ValueError(f"Record {row_idx} must be an object")
+        pos_docs = record.get("pos_doc", [])
+        neg_docs = record.get("neg_doc", [])
+        if not isinstance(pos_docs, list) or not isinstance(neg_docs, list):
+            raise ValueError(f"Record {row_idx} must have lists for pos_doc and neg_doc")
+        pos_ids = {get_doc_id(doc) for doc in pos_docs}
         seen_neg_ids = set()
         retained_neg_ids = set()
         cleaned_negatives = []
         row_has_findings = False
 
-        for pos_doc in record.get("pos_doc", []):
-            pos_id = _doc_id(pos_doc)
+        for pos_doc in pos_docs:
+            pos_id = get_doc_id(pos_doc)
             score_state = _score_state(pos_doc)
             if score_state == "missing":
                 summary["missing_positive_score"] += 1
@@ -104,9 +104,9 @@ def _audit_records(
                     findings, max_findings, row_idx, record, pos_id, "non_finite_positive_score", doc_role="positive"
                 )
 
-        for neg_doc in record.get("neg_doc", []):
+        for neg_doc in neg_docs:
             summary["negatives"] += 1
-            neg_id = _doc_id(neg_doc)
+            neg_id = get_doc_id(neg_doc)
             should_drop = False
 
             if neg_id in pos_ids:
@@ -164,10 +164,10 @@ def _audit_records(
 
 
 def _append_finding(
-    findings: list[dict[str, Any]],
+    findings: list[dict[str, JSONValue]],
     max_findings: int,
     row_idx: int,
-    record: dict[str, Any],
+    record: JSONObject,
     doc_id: str | None,
     issue: str,
     *,
@@ -189,14 +189,37 @@ def _append_finding(
 
 
 def audit_training_data(
-    training_data: dict[str, Any],
+    training_data: JSONObject,
     *,
     drop_invalid_negatives: bool = False,
     max_findings: int = 20,
     min_negatives: int = 0,
-) -> tuple[dict[str, int], dict[str, Any], list[dict[str, Any]]]:
-    """Audit a top-level retrieval JSON object."""
-    records = training_data.get("data", [])
+) -> tuple[dict[str, int], dict[str, JSONValue], list[dict[str, JSONValue]]]:
+    """Audit the scored documents in a retrieval dataset.
+
+    Args:
+        training_data: Retrieval JSON object with a list of records in ``data``.
+        drop_invalid_negatives: Remove known positives, repeated negatives and
+            negatives with missing or non-finite scores from the returned copy.
+        max_findings: Maximum number of example findings to return.
+        min_negatives: Required number of negatives per row after optional cleanup.
+
+    Returns:
+        A tuple of finding counts, a copy of the dataset with the processed
+        records and example findings. Counts include issues detected before cleanup.
+
+    Raises:
+        ValueError: The data or document lists are malformed or an ID is missing.
+
+    Example:
+        >>> data = {"data": [{"neg_doc": [{"id": "d1"}, {"id": "d2", "score": 0.4}]}]}
+        >>> summary, cleaned, findings = audit_training_data(data, drop_invalid_negatives=True)
+        >>> summary["dropped_negatives"], cleaned["data"][0]["neg_doc"]
+        (1, [{'id': 'd2', 'score': 0.4}])
+    """
+    records = training_data.get("data")
+    if not isinstance(records, list):
+        raise ValueError("Retrieval JSON must contain a 'data' list")
     summary, cleaned_records, findings = _audit_records(
         records,
         drop_invalid_negatives=drop_invalid_negatives,
@@ -248,6 +271,9 @@ def main() -> int:
         parser.error("--output must differ from input_file; write a separate cleaned copy")
     with open(input_path, "r") as f:
         training_data = json.load(f)
+
+    if not isinstance(training_data, dict) or not isinstance(training_data.get("data"), list):
+        parser.error("Retrieval JSON must contain a 'data' list")
 
     summary, cleaned_training_data, findings = audit_training_data(
         training_data,

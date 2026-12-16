@@ -21,7 +21,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
-from typing import Any, List, Tuple, Union
+from typing import Any, List, Tuple, TypedDict, Union, cast
 
 from datasets import Dataset, concatenate_datasets, load_dataset
 from huggingface_hub import HfApi, hf_hub_download
@@ -446,7 +446,24 @@ def _list_hf_subsets(repo_id: str) -> List[str]:
 # ---------------------------------------------------------------------------
 
 
-def load_hf_subset(repo_id: str, subset: str) -> tuple[list[dict[str, Any]], CorpusInfo]:
+class DocumentReference(TypedDict):
+    """Reference to a document in the associated retrieval corpus."""
+
+    id: str
+
+
+class RetrievalRecord(TypedDict):
+    """Normalized query and document references for one Hugging Face retrieval record."""
+
+    question_id: str
+    original_question_id: str
+    question: str
+    corpus_id: str
+    pos_doc: list[DocumentReference]
+    neg_doc: list[DocumentReference]
+
+
+def load_hf_subset(repo_id: str, subset: str) -> tuple[list[RetrievalRecord], CorpusInfo]:
     """Load a single HF subset and return ``(normalized_data_list, CorpusInfo)``.
 
     Args:
@@ -523,14 +540,16 @@ def load_hf_subset(repo_id: str, subset: str) -> tuple[list[dict[str, Any]], Cor
         )
 
     # 5. Normalize to the standard {question_id, original_question_id, question, corpus_id, pos_doc, neg_doc} shape
-    normalized_data = []
+    normalized_data: list[RetrievalRecord] = []
     for idx, item in enumerate(queries_hf):
         question_id = str(item.get("question_id", f"{subset}:{idx}"))
-        normalized_item = {
+        normalized_item: RetrievalRecord = {
             "question_id": question_id,
             "original_question_id": str(item.get("original_question_id", question_id)),
             "question": item["question"],
             "corpus_id": corpus_id,
+            "pos_doc": [],
+            "neg_doc": [],
         }
         # pos_doc
         pos_docs = item["pos_doc"]
@@ -538,7 +557,6 @@ def load_hf_subset(repo_id: str, subset: str) -> tuple[list[dict[str, Any]], Cor
             pos_docs = [pos_docs]
         if not pos_docs:
             raise ValueError(f"HF subset {repo_id}/{subset} record {idx} has empty pos_doc")
-        normalized_item["pos_doc"] = []
         for doc in pos_docs:
             if isinstance(doc, dict) and "id" in doc:
                 normalized_item["pos_doc"].append({"id": str(doc["id"])})
@@ -548,7 +566,6 @@ def load_hf_subset(repo_id: str, subset: str) -> tuple[list[dict[str, Any]], Cor
         neg_docs = item.get("neg_doc", [])
         if not isinstance(neg_docs, list):
             neg_docs = [neg_docs]
-        normalized_item["neg_doc"] = []
         for doc in neg_docs:
             if isinstance(doc, dict) and "id" in doc:
                 normalized_item["neg_doc"].append({"id": str(doc["id"])})
@@ -572,7 +589,9 @@ def _load_hf_sources(hf_entries: List[Tuple[int | None, str]], seed: int = 42):
         for sub in subsets:
             logging.info(f"Loading HF subset: {repo_id}/{sub}")
             data_list, corpus_info = load_hf_subset(repo_id, sub)
-            source_data.extend(data_list)
+            # TypedDict rows are dictionaries at runtime. The sampler and Dataset.from_list
+            # read these rows without mutating them, so avoid copying the entire subset.
+            source_data.extend(cast(list[dict[str, str | list[DocumentReference]]], data_list))
             if corpus_info.corpus_id in corpus_dict:
                 existing = corpus_dict[corpus_info.corpus_id]
                 if existing.path != corpus_info.path:

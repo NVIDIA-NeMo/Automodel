@@ -1357,6 +1357,7 @@ def test_load_hf_subset(tmp_path, monkeypatch):
     data_list, corpus_info = rd.load_hf_subset("org/repo", "SubsetA")
 
     assert len(data_list) == 1
+    assert set(data_list[0]) == rd.RetrievalRecord.__required_keys__
     assert data_list[0]["question"] == "What?"
     assert data_list[0]["corpus_id"] == "test_corpus"
     assert data_list[0]["pos_doc"] == [{"id": "p1"}]

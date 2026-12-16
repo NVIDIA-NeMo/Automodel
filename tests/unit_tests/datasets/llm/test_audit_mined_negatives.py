@@ -21,6 +21,29 @@ from examples.retrieval.data_utils.audit_mined_negatives import audit_training_d
 from examples.retrieval.data_utils.audit_mined_negatives import main as audit_main
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("payload", [{}, {"data": None}, {"data": {}}])
+def test_audit_rejects_missing_or_malformed_data(payload, tmp_path, monkeypatch):
+    with pytest.raises(ValueError, match="data"):
+        audit_training_data(payload)
+
+    source = tmp_path / "train.json"
+    source.write_text(json.dumps(payload))
+    output = tmp_path / "cleaned.json"
+    monkeypatch.setattr(sys, "argv", ["audit", str(source), "--output", str(output), "--allow-findings"])
+    with pytest.raises(SystemExit) as error:
+        audit_main()
+    assert error.value.code == 2
+    assert not output.exists()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("row", ["bad", {"pos_doc": "d"}, {"neg_doc": {}}])
+def test_audit_rejects_malformed_records(row):
+    with pytest.raises(ValueError, match="Record 0"):
+        audit_training_data({"data": [row]})
+
+
 def test_audit_mined_negatives_reports_and_cleans_invalid_rows():
     training_data = {
         "corpus": {"path": "/corpus"},

@@ -13,12 +13,14 @@
 # limitations under the License.
 
 import json
+import os
 import sys
 
 import pytest
 from datasets import config as datasets_config
 
 from examples.retrieval.data_utils import materialize_hf_retrieval_subset
+from examples.retrieval.data_utils.retrieval_json import write_training_json
 from nemo_automodel.components.datasets.llm.retrieval_dataset import load_datasets
 
 
@@ -163,7 +165,10 @@ def test_materialize_hf_retrieval_subset_overwrite_keeps_existing_output_when_lo
     assert (stale_corpus / "train.parquet").read_text() == "still valid"
 
 
-def test_materialize_hf_retrieval_subset_overwrite_restores_existing_corpus_on_interruption(tmp_path, monkeypatch):
+@pytest.mark.parametrize("interrupt_at", ["before_backup", "before_publish"])
+def test_materialize_hf_retrieval_subset_overwrite_restores_existing_corpus_on_interruption(
+    tmp_path, monkeypatch, interrupt_at
+):
     existing_train_json = tmp_path / "train.json"
     existing_train_json.write_text('{"corpus": [{"path": "./FEVER_corpus"}], "data": []}')
     stale_corpus = tmp_path / "FEVER_corpus"
@@ -183,10 +188,18 @@ def test_materialize_hf_retrieval_subset_overwrite_restores_existing_corpus_on_i
         "load_hf_subset",
         lambda repo_id, subset: (data_list, _FakeCorpusInfo()),
     )
+    original_rename = materialize_hf_retrieval_subset.Path.rename
     original_replace = materialize_hf_retrieval_subset.Path.replace
 
+    def interrupt_backup(self, target):
+        if interrupt_at == "before_backup" and self == stale_corpus:
+            raise KeyboardInterrupt("stop during commit")
+        return original_rename(self, target)
+
+    monkeypatch.setattr(materialize_hf_retrieval_subset.Path, "rename", interrupt_backup)
+
     def interrupt_train_replace(self, target):
-        if self.name.startswith(".train."):
+        if interrupt_at == "before_publish" and target == existing_train_json:
             raise KeyboardInterrupt("stop during commit")
         return original_replace(self, target)
 
@@ -208,4 +221,54 @@ def test_materialize_hf_retrieval_subset_overwrite_restores_existing_corpus_on_i
 
     assert existing_train_json.read_text() == '{"corpus": [{"path": "./FEVER_corpus"}], "data": []}'
     assert (stale_corpus / "train.parquet").read_text() == "still valid"
-    assert not list(tmp_path.glob(".FEVER_corpus.backup.*"))
+    assert not list(tmp_path.glob(".FEVER_corpus.*"))
+
+
+@pytest.mark.parametrize("mask", [0o022, 0o002])
+def test_shared_dataset_modes_on_create_and_overwrite(tmp_path, monkeypatch, mask):
+    monkeypatch.setattr(materialize_hf_retrieval_subset, "load_hf_subset", lambda *_: ([], _FakeCorpusInfo()))
+    monkeypatch.setattr(sys, "argv", ["materialize", "org/demo", "FEVER", str(tmp_path), "--overwrite"])
+    corpus = tmp_path / "FEVER_corpus"
+    train = tmp_path / "train.json"
+    cleaned = tmp_path / "cleaned.json"
+    files = [train, cleaned, corpus / "train.parquet", corpus / "merlin_metadata.json"]
+    original = os.umask(mask)
+    try:
+        assert materialize_hf_retrieval_subset.main() == 0
+        write_training_json({"data": []}, train, cleaned)
+        assert corpus.stat().st_mode & 0o777 == 0o777 & ~mask
+        for path in files:
+            assert path.stat().st_mode & 0o777 == 0o666 & ~mask
+            path.chmod(0o640)
+        corpus.chmod(0o750)
+        assert materialize_hf_retrieval_subset.main() == 0
+        write_training_json({"data": []}, train, cleaned)
+        assert corpus.stat().st_mode & 0o777 == 0o750
+        for path in files:
+            assert path.stat().st_mode & 0o777 == 0o640
+        assert not list(tmp_path.glob(".*"))
+    finally:
+        os.umask(original)
+
+
+@pytest.mark.parametrize("symlink_input", [True, False])
+def test_relocated_json_reloads_with_symlinked_directories(tmp_path, monkeypatch, symlink_input):
+    monkeypatch.setattr(datasets_config, "HF_DATASETS_CACHE", tmp_path / "hf_cache")
+    record = {"question_id": "q", "question": "query", "corpus_id": "demo", "pos_doc": ["d0"], "neg_doc": []}
+    monkeypatch.setattr(materialize_hf_retrieval_subset, "load_hf_subset", lambda *_: ([record], _FakeCorpusInfo()))
+    monkeypatch.setattr(sys, "argv", ["materialize", "org/demo", "FEVER", str(tmp_path), "--overwrite"])
+    assert materialize_hf_retrieval_subset.main() == 0
+    real = tmp_path / "deep/nested/real"
+    real.mkdir(parents=True)
+    alias = tmp_path / "view"
+    alias.symlink_to(real, target_is_directory=True)
+    other = tmp_path / "other"
+    other.mkdir()
+    source, target = (alias, other) if symlink_input else (other, alias)
+    data = {"corpus": [{"path": "../FEVER_corpus"}], "data": [record]}
+    source_file, target_file = source / "train.json", target / "cleaned.json"
+    source_file.write_text(json.dumps(data))
+    write_training_json(data, source_file, target_file)
+    for path in (source_file, target_file):
+        _, corpora = load_datasets(str(path))
+        assert corpora["demo"].get_document_by_id("d0")["text"] == "document d0"
