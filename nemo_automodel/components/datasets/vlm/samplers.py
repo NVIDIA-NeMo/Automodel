@@ -97,8 +97,12 @@ def _smart_resize_settings(processor: "ProcessorMixin | None") -> _SmartResizeSe
     Qwen image processors keep the pixel-area bounds in ``min_pixels`` / ``max_pixels`` or in the
     ``shortest_edge`` / ``longest_edge`` pair of ``size``. A missing ``patch_size``, ``merge_size`` or
     bound takes Qwen2-VL's default (14, 2, 56 * 56 and 14 * 14 * 4 * 1280), so an image processor that
-    does not resize like Qwen still gets the estimate this module has always given it. Returns ``None``
-    without an image processor and for a ``patch_size`` that is present and not an integer.
+    does not resize like Qwen still gets the estimate this module has always given it.
+
+    Returns ``None`` when there is no estimate: without an image processor, for a ``patch_size`` that is
+    present and not an integer, and for a ``size`` whose ``longest_edge`` comes without ``shortest_edge``
+    and without a ``max_pixels``. That ``longest_edge`` is an edge length in pixels (Pixtral: 1540), not
+    an area, so ``smart_resize`` would shrink every image to one token.
     """
     ip = getattr(processor, "image_processor", None)
     if ip is None:
@@ -108,10 +112,11 @@ def _smart_resize_settings(processor: "ProcessorMixin | None") -> _SmartResizeSe
         return None
     merge_size = getattr(ip, "merge_size", 2)
     size = getattr(ip, "size", {}) or {}
+    max_pixels = getattr(ip, "max_pixels", None) or size.get("max_pixels")
+    if not max_pixels and size.get("longest_edge") and not size.get("shortest_edge"):
+        return None
     min_pixels = getattr(ip, "min_pixels", None) or size.get("min_pixels") or size.get("shortest_edge") or 56 * 56
-    max_pixels = (
-        getattr(ip, "max_pixels", None) or size.get("max_pixels") or size.get("longest_edge") or 14 * 14 * 4 * 1280
-    )
+    max_pixels = max_pixels or size.get("longest_edge") or 14 * 14 * 4 * 1280
     return _SmartResizeSettings(patch_size, merge_size, min_pixels, max_pixels)
 
 

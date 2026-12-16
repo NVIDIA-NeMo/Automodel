@@ -205,12 +205,16 @@ class TestImageTokenCounterFallback:
 
         assert _image_token_counter(processor)(2048, 2048) == 576
 
-    def test_lone_longest_edge_bounds_the_area(self):
-        # As on main, the estimate reads ``size.longest_edge`` as an area even without ``shortest_edge``: a bound
-        # of 1540 pixels shrinks 512x512 to one 28x28 merge block, (28 / 14) ** 2 / 2**2 = 1 token (324 without it).
+    def test_lone_longest_edge_is_not_an_area(self, monkeypatch):
+        # Pixtral's ``size`` without Pixtral's count: 1540 is an edge length. Read as an area it would shrink
+        # 512x512 to one 28x28 merge block, 1 token, so there is no estimate and each site uses its fallback.
         processor = SimpleNamespace(image_processor=SimpleNamespace(patch_size=14, size={"longest_edge": 1540}))
+        example = {"conversation": _conversation(512, 512), "mm_inputs_meta": {"images_meta": [[512, 512]]}}
 
-        assert _image_token_counter(processor)(512, 512) == 1
+        assert _image_token_counter(processor) is None
+        assert _packing_media_tokens(example, processor, monkeypatch) == 500
+        assert LengthGroupedSampler([example], processor=processor).media_lengths == [500]
+        assert _estimate_media_tokens(_conversation(512, 512), _image_token_counter(processor)) == 0
 
     def test_merge_size_comes_from_image_processor(self):
         # Without merging, 512x512 is resized to 518x518 (37 patches of 14 per side): 37 * 37 = 1369 tokens.
