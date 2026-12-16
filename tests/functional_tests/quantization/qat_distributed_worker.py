@@ -64,12 +64,11 @@ from torch.distributed.tensor import DTensor, Shard, distribute_tensor
 # Direct script execution must work without an editable install/PYTHONPATH.
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from nemo_automodel._transformers.qat import QAT
 from nemo_automodel.components._peft.lora import LinearLoRA
 from nemo_automodel.components._peft.lora_experts import GroupedExpertsLoRA
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.experts import GroupedExperts
-from nemo_automodel.components.quantization.qat import QATConfig
+from nemo_automodel.components.quantization.qat import QAT, QATConfig
 from nemo_automodel.components.quantization.weight_qat import WeightFakeQuantizer, WeightQuantizationConfig
 
 
@@ -386,7 +385,14 @@ def _backward(model: nn.Module, case: _Case, step: int) -> tuple[torch.Tensor, t
         and local batch with gradients (layouts documented on _Batch).
     """
     batch = _batch(case, step, dist.get_rank(), next(model.parameters()).device)
-    output = model(batch.x) if case.mode == "fsdp" else model(batch.x, batch.mask, batch.weights, batch.indices)
+    if case.mode == "fsdp":
+        output = model(batch.x)
+    elif case.route == "empty-owner":
+        from torch.utils.checkpoint import checkpoint
+
+        output = checkpoint(model, batch.x, batch.mask, batch.weights, batch.indices, use_reentrant=False)
+    else:
+        output = model(batch.x, batch.mask, batch.weights, batch.indices)
     loss = (output.float() - batch.target).square().sum() / max(sum(case.counts), 1)
     # FSDP averages reduce-scattered gradients: mean_r(2 * sum_r / N)
     # = sum_all / N. EP combine's autograd all_reduce SUM assembles the

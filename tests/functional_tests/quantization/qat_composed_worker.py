@@ -59,14 +59,13 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from nemo_automodel._transformers.qat import QAT
 from nemo_automodel.components._peft.lora import PeftConfig, apply_lora_to_linear_modules
 from nemo_automodel.components._peft.lora_experts import GroupedExpertsLoRA
 from nemo_automodel.components.distributed.config import DistributedSetup, FSDP2Config
 from nemo_automodel.components.distributed.mesh import ParallelismSizes
 from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
 from nemo_automodel.components.moe.parallelizer import parallelize_model
-from nemo_automodel.components.quantization.qat import QATConfig
+from nemo_automodel.components.quantization.qat import QAT, QATConfig
 from nemo_automodel.components.quantization.weight_qat import WeightFakeQuantizer, WeightQuantizationConfig
 from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
 from tests.unit_tests._transformers.test_lora_qat_models import _tiny_model
@@ -349,7 +348,9 @@ def _run_case(
             "ep_parameters": ep_names,
             "fsdp_parameters": fsdp_names,
             "fsdp_units": [
-                canonical_parameter_fqn(name) for name, module in model.named_modules() if isinstance(module, FSDPModule)
+                canonical_parameter_fqn(name)
+                for name, module in model.named_modules()
+                if isinstance(module, FSDPModule)
             ],
             "trainable_parameters": adapter_names,
         }

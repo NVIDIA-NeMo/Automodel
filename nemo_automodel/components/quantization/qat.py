@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Callable, Literal, Protocol, TypedDict, Unpack
 
 import torch
@@ -281,6 +282,7 @@ def prepare_qat_model(model: nn.Module, quantizer: _QATQuantizer) -> tuple[nn.Mo
 
 
 __all__ = [
+    "QAT",
     "QATConfig",
     "QATRule",
     "get_quantizer_mode",
@@ -288,3 +290,70 @@ __all__ = [
     "get_enable_fake_quant_fn",
     "prepare_qat_model",
 ]
+
+
+class QAT:
+    """Compose a numerical QAT plan with model preparation and persistence.
+
+    Args:
+        config: Canonical QATConfig. Weight rules currently require LoRA modules;
+            legacy TorchAO preparation remains available without PEFT.
+    """
+
+    def __init__(self, config: QATConfig) -> None:
+        if not isinstance(config, QATConfig):
+            raise TypeError("config must be a QATConfig")
+        from nemo_automodel.components._peft.lora_qat import LoRAQAT
+
+        plan = config.build()
+        self._controller = LoRAQAT(plan) if isinstance(plan, tuple) else plan
+
+    def prepare(self, model: nn.Module) -> nn.Module:
+        """Prepare before sharding and optimizer construction.
+
+        Weight rules preserve the metadata-only preparation contract documented
+        on LoRAQAT.prepare, including meta tensors and parameter identity.
+        Legacy TorchAO configs use their quantizer's prepare contract.
+        """
+        from nemo_automodel.components._peft.lora_qat import LORA_TYPES, LoRAQAT
+
+        if not isinstance(self._controller, LoRAQAT) and any(isinstance(m, LORA_TYPES) for m in model.modules()):
+            raise ValueError("TorchAO INT4 QAT with PEFT is not currently supported")
+        return self._controller.prepare(model)
+
+    def export(self, model: nn.Module, directory: str | Path) -> None:
+        """Export a complete local eval model using LoRAQAT.export's contract.
+
+        Packed reference export is supported only for weight-rule plans, not
+        legacy TorchAO quantizers. Untargeted adapters export as merged floats.
+        """
+        from nemo_automodel.components._peft.lora_qat import LoRAQAT
+
+        if not isinstance(self._controller, LoRAQAT):
+            raise NotImplementedError("Packed reference export requires QAT weight/rules, not TorchAO INT4")
+        self._controller.export(model, directory)
+
+    @staticmethod
+    @torch.no_grad()
+    def load_quantized_checkpoint(model: nn.Module, directory: str | Path) -> None:
+        """Decode a packed checkpoint into the original, non-LoRA architecture.
+
+        Args:
+            model: Fresh materialized local model without LoRA adapters. Keys,
+                shapes and dtypes must match the exported original architecture.
+                Canonical [out, in] weights load directly; [experts, out, in]
+                weights transpose back to [experts, in, out]. Ordinary state
+                retains its original layout. Loading uses strict state-dict semantics.
+            directory: Directory containing the three fixed checkpoint filenames.
+
+        This is dequantized reference inference, not native packed GPU execution.
+        All metadata, files, keys and tensor contracts are checked before loading.
+        """
+        from nemo_automodel.components._peft.lora_qat import LORA_TYPES
+        from nemo_automodel.components.quantization.qat_checkpoint import HAS_SAFETENSORS, QATCheckpoint
+
+        if not HAS_SAFETENSORS:
+            raise ImportError("LoRA QAT loading requires safetensors")
+        if any(isinstance(module, LORA_TYPES) for module in model.modules()):
+            raise TypeError("load_quantized_checkpoint requires a fresh NON-LoRA model")
+        QATCheckpoint.load(model, directory)

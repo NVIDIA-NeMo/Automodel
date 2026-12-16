@@ -23,12 +23,16 @@ import pytest
 import torch
 from torch import nn
 
-from nemo_automodel._transformers.qat import QAT
-from nemo_automodel.components._peft.lora import LinearLoRA, PeftConfig
+from nemo_automodel.components._peft.lora import LinearLoRA, PeftConfig, apply_lora_to_linear_modules
 from nemo_automodel.components.config.loader import ConfigNode
-from nemo_automodel.components.distributed.config import DDPConfig, FSDP2Config, MegatronFSDPConfig, MoEParallelizerConfig
+from nemo_automodel.components.distributed.config import (
+    DDPConfig,
+    FSDP2Config,
+    MegatronFSDPConfig,
+    MoEParallelizerConfig,
+)
 from nemo_automodel.components.distributed.mesh import MeshContext
-from nemo_automodel.components.quantization.qat import QATConfig, QATRule
+from nemo_automodel.components.quantization.qat import QAT, QATConfig, QATRule
 from nemo_automodel.components.quantization.weight_qat import WeightFakeQuantizer, WeightQuantizationConfig
 
 
@@ -99,27 +103,42 @@ def test_recipe_rejects_qat_head_with_linear_loss(recipe, target: str, loss_kind
     """Validate the actual prepared output head before a loss can bypass its QDQ."""
     from transformers import Qwen3Config, Qwen3ForCausalLM
 
-    from nemo_automodel.components._peft.lora import apply_lora_to_linear_modules
     from nemo_automodel.components.loss.chunked_ce import ChunkedCrossEntropy
     from nemo_automodel.components.loss.linear_ce import FusedLinearCrossEntropy
     from nemo_automodel.components.loss.masked_ce import MaskedCrossEntropy
 
     torch.manual_seed(19)
-    model = Qwen3ForCausalLM(Qwen3Config(
-        vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=1,
-        num_attention_heads=4, num_key_value_heads=2, head_dim=8, tie_word_embeddings=False,
-        attention_dropout=0.0,
-    ))
+    model = Qwen3ForCausalLM(
+        Qwen3Config(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+            tie_word_embeddings=False,
+            attention_dropout=0.0,
+        )
+    )
     model.config._attn_implementation = "eager"
     apply_lora_to_linear_modules(
-        model, PeftConfig(target_modules=[target if target == "lm_head" else "*.q_proj"],
-                          dim=4, use_memory_efficient_lora=False)
+        model,
+        PeftConfig(
+            target_modules=[target if target == "lm_head" else "*.q_proj"], dim=4, use_memory_efficient_lora=False
+        ),
     )
-    qat = QAT(QATConfig(target_modules=(target if target == "lm_head" else "*.q_proj",),
-                        weight=WeightQuantizationConfig("mxfp4")))
+    qat = QAT(
+        QATConfig(
+            target_modules=(target if target == "lm_head" else "*.q_proj",), weight=WeightQuantizationConfig("mxfp4")
+        )
+    )
     qat.prepare(model)
-    loss = {"fused": FusedLinearCrossEntropy, "chunked": lambda: ChunkedCrossEntropy(compile=False),
-            "masked": MaskedCrossEntropy}[loss_kind]()
+    loss = {
+        "fused": FusedLinearCrossEntropy,
+        "chunked": lambda: ChunkedCrossEntropy(compile=False),
+        "masked": MaskedCrossEntropy,
+    }[loss_kind]()
     if target == "lm_head" and loss_kind != "masked":
         with pytest.raises(ValueError, match="QAT.*output head.*MaskedCrossEntropy"):
             recipe._maybe_downgrade_loss_fn(loss, model, pp_enabled=False)
@@ -139,7 +158,8 @@ def test_infrastructure_builds_independent_lora_controllers(infrastructure, form
     rule = _qat_config().rules[0]
     config = (
         QATConfig(target_modules=rule.target_modules, weight=rule.weight)
-        if form == "simple" else QATConfig(rules=(rule,))
+        if form == "simple"
+        else QATConfig(rules=(rule,))
     )
     with patch.object(QATConfig, "build", autospec=True, return_value=config.build()) as build:
         runtime = infrastructure._instantiate_qat(config)
@@ -296,6 +316,7 @@ def test_multi_rank_without_explicit_mesh_is_rejected(infrastructure):
 
 def _topology(world_size=2, ep_size=1, dp_replicate=1):
     """CPU-only topology doubles; these do not claim collective/parity coverage."""
+
     def named_mesh(axes):
         result = MagicMock()
         result.mesh_dim_names = tuple(axes)
@@ -304,9 +325,15 @@ def _topology(world_size=2, ep_size=1, dp_replicate=1):
         return result
 
     mesh = MeshContext(
-        device_mesh=named_mesh({
-            "pp": 1, "dp_replicate": dp_replicate, "dp_shard": world_size // dp_replicate, "cp": 1, "tp": 1,
-        }),
+        device_mesh=named_mesh(
+            {
+                "pp": 1,
+                "dp_replicate": dp_replicate,
+                "dp_shard": world_size // dp_replicate,
+                "cp": 1,
+                "tp": 1,
+            }
+        ),
         moe_mesh=named_mesh({"ep_shard": world_size // ep_size, "ep": ep_size}) if ep_size > 1 else None,
     )
     manager = replace(
@@ -321,12 +348,15 @@ def _topology(world_size=2, ep_size=1, dp_replicate=1):
 def test_supported_topologies_prepare_before_sharding(infrastructure, world_size, ep_size):
     mesh, _ = _topology(world_size, ep_size)
     manager, pipeline, parallelize_fn, quantizer = infrastructure.instantiate_infrastructure(
-        distributed_config=FSDP2Config(enable_compile=False), mesh=mesh, qat_config=_qat_config(),
+        distributed_config=FSDP2Config(enable_compile=False),
+        mesh=mesh,
+        qat_config=_qat_config(),
     )
     assert isinstance(manager, MeshContext)
     assert isinstance(manager.strategy_config, FSDP2Config)
     assert pipeline is None
     model = _model()
+
     # Stop at the sharding boundary: real 2-H100 parity is covered separately.
     class ReachedSharding(Exception):
         pass
@@ -344,24 +374,32 @@ def test_supported_topologies_prepare_before_sharding(infrastructure, world_size
         pytest.raises(ReachedSharding),
     ):
         infrastructure.apply_model_infrastructure(
-            model, is_meta_device=False, device=torch.device("cpu"), mesh=mesh, model_wrapper=manager,
+            model,
+            is_meta_device=False,
+            device=torch.device("cpu"),
+            mesh=mesh,
+            model_wrapper=manager,
             parallelize_fn=parallelize_fn,
-            peft_config=_peft_config(), qat_quantizer=quantizer,
+            peft_config=_peft_config(),
+            qat_quantizer=quantizer,
         )
 
 
-@pytest.mark.parametrize("case, message", [
-    ("hsdp", "dp_replicate_size must be 1"),
-    ("extra_expert_shard", "ep_size=world_size"),
-    ("missing_ep_parallelizer", "FSDP2 MoE parallelizer"),
-    ("custom_dense_parallelizer", "not a custom parallelize_fn"),
-    ("missing_manager", "FSDP2 strategy"),
-    ("mismatched_manager_mesh", "same meshes"),
-    ("mismatched_manager_moe_mesh", "same meshes"),
-    ("subset_mesh", "dp_shard_size=world_size"),
-    ("oversized_moe_mesh", "additional ep_shard"),
-    ("autopipeline", "no autopipeline"),
-])
+@pytest.mark.parametrize(
+    "case, message",
+    [
+        ("hsdp", "dp_replicate_size must be 1"),
+        ("extra_expert_shard", "ep_size=world_size"),
+        ("missing_ep_parallelizer", "FSDP2 MoE parallelizer"),
+        ("custom_dense_parallelizer", "not a custom parallelize_fn"),
+        ("missing_manager", "FSDP2 strategy"),
+        ("mismatched_manager_mesh", "same meshes"),
+        ("mismatched_manager_moe_mesh", "same meshes"),
+        ("subset_mesh", "dp_shard_size=world_size"),
+        ("oversized_moe_mesh", "additional ep_shard"),
+        ("autopipeline", "no autopipeline"),
+    ],
+)
 def test_unsupported_compositions_fail_before_preparation(infrastructure, case, message):
     world_size = 4 if case in ("hsdp", "extra_expert_shard") else 2
     ep_size = 2 if case in ("extra_expert_shard", "missing_ep_parallelizer", "oversized_moe_mesh") else 1
@@ -391,8 +429,12 @@ def test_unsupported_compositions_fail_before_preparation(infrastructure, case, 
         pytest.raises(ValueError, match=message),
     ):
         infrastructure.apply_model_infrastructure(
-            _model(), is_meta_device=False, device=torch.device("cpu"),
-            peft_config=_peft_config(), qat_quantizer=QAT(_qat_config()), **kwargs,
+            _model(),
+            is_meta_device=False,
+            device=torch.device("cpu"),
+            peft_config=_peft_config(),
+            qat_quantizer=QAT(_qat_config()),
+            **kwargs,
         )
     prepare.assert_not_called()
     shard.assert_not_called()
@@ -408,18 +450,33 @@ def test_ep_checks_actual_experts_before_sharding(infrastructure, expert_kind, b
     from nemo_automodel.components.moe.experts import GroupedExperts, GroupedExpertsDeepEP
 
     config = MoEConfig(
-        dim=32, inter_dim=32, moe_inter_dim=32, n_routed_experts=2, n_shared_experts=0,
-        n_activated_experts=2, n_expert_groups=1, n_limited_groups=1, train_gate=False,
-        gate_bias_update_factor=0.0, aux_loss_coeff=0.0, score_func="softmax", route_scale=1.0,
-        norm_topk_prob=True, dtype=torch.float32,
+        dim=32,
+        inter_dim=32,
+        moe_inter_dim=32,
+        n_routed_experts=2,
+        n_shared_experts=0,
+        n_activated_experts=2,
+        n_expert_groups=1,
+        n_limited_groups=1,
+        train_gate=False,
+        gate_bias_update_factor=0.0,
+        aux_loss_coeff=0.0,
+        score_func="softmax",
+        route_scale=1.0,
+        norm_topk_prob=True,
+        dtype=torch.float32,
     )
     if backend in ("deepep", "hybridep"):
         # No dispatcher initialization: rejection must happen before any collective.
         experts = GroupedExpertsDeepEP(config, dispatcher_backend=backend)
     else:
-        experts = GroupedExperts(config, BackendConfig(
-            experts="torch_mm_mxfp8" if backend == "mxfp8" else backend, dispatcher="torch",
-        ))
+        experts = GroupedExperts(
+            config,
+            BackendConfig(
+                experts="torch_mm_mxfp8" if backend == "mxfp8" else backend,
+                dispatcher="torch",
+            ),
+        )
     model = nn.ModuleDict({"projection": nn.Linear(32, 32), "experts": experts})
     targets = ["projection", "experts"] if expert_kind == "qat" else ["projection"]
     quantizer = QAT(QATConfig(target_modules=tuple(targets), weight=WeightQuantizationConfig("mxfp4")))
@@ -429,7 +486,10 @@ def test_ep_checks_actual_experts_before_sharding(infrastructure, expert_kind, b
         patch.object(infrastructure, "_shard_ep_fsdp", side_effect=lambda model, *args: model) as shard,
     ):
         kwargs = dict(
-            is_meta_device=False, device=torch.device("cpu"), mesh=mesh, model_wrapper=manager,
+            is_meta_device=False,
+            device=torch.device("cpu"),
+            mesh=mesh,
+            model_wrapper=manager,
             qat_quantizer=quantizer,
             peft_config=PeftConfig(target_modules=targets, dim=4, use_memory_efficient_lora=False),
         )
@@ -455,8 +515,13 @@ def test_unsharded_qat_rejects_autocast_before_model_mutation(infrastructure, ex
         pytest.raises(ValueError, match="autocast"),
     ):
         infrastructure.apply_model_infrastructure(
-            model, is_meta_device=False, device=torch.device("cpu"), mesh=mesh, model_wrapper=context,
-            peft_config=_peft_config(), qat_quantizer=QAT(_qat_config()),
+            model,
+            is_meta_device=False,
+            device=torch.device("cpu"),
+            mesh=mesh,
+            model_wrapper=context,
+            peft_config=_peft_config(),
+            qat_quantizer=QAT(_qat_config()),
         )
     checkpointer.assert_not_called()
     assert type(model[0]) is nn.Linear and model[0].weight.requires_grad
@@ -475,12 +540,18 @@ def test_unsharded_lora_preserves_precision_policy(infrastructure, tmp_path, qat
             device_mesh=init_device_mesh("cpu", (1,), mesh_dim_names=("dp_shard",)),
             strategy_config=(
                 FSDP2Config(mp_policy=MixedPrecisionPolicy(param_dtype=None), enable_compile=False)
-                if qat_enabled else FSDP2Config(enable_compile=False)
+                if qat_enabled
+                else FSDP2Config(enable_compile=False)
             ),
         )
         model = infrastructure.apply_model_infrastructure(
-            _model(), is_meta_device=False, device=torch.device("cpu"), mesh=mesh, model_wrapper=mesh,
-            peft_config=_peft_config(), qat_quantizer=QAT(_qat_config()) if qat_enabled else None,
+            _model(),
+            is_meta_device=False,
+            device=torch.device("cpu"),
+            mesh=mesh,
+            model_wrapper=mesh,
+            peft_config=_peft_config(),
+            qat_quantizer=QAT(_qat_config()) if qat_enabled else None,
         )
         output = model(torch.randn(2, 32))
         assert output.dtype == (torch.float32 if qat_enabled else torch.bfloat16)
@@ -526,10 +597,22 @@ def _trainability_model(kind, device="cpu"):
     from nemo_automodel.components.moe.experts import GroupedExperts, GroupedExpertsDeepEP
 
     config = MoEConfig(
-        dim=32, inter_dim=32, moe_inter_dim=32, n_routed_experts=2, n_shared_experts=0,
-        n_activated_experts=2, n_expert_groups=1, n_limited_groups=1, train_gate=False,
-        gate_bias_update_factor=0.0, aux_loss_coeff=0.0, score_func="softmax", route_scale=1.0,
-        norm_topk_prob=True, dtype=torch.float32, expert_bias=True,
+        dim=32,
+        inter_dim=32,
+        moe_inter_dim=32,
+        n_routed_experts=2,
+        n_shared_experts=0,
+        n_activated_experts=2,
+        n_expert_groups=1,
+        n_limited_groups=1,
+        train_gate=False,
+        gate_bias_update_factor=0.0,
+        aux_loss_coeff=0.0,
+        score_func="softmax",
+        route_scale=1.0,
+        norm_topk_prob=True,
+        dtype=torch.float32,
+        expert_bias=True,
     )
     with torch.device(device):
         if kind == "deepep":
@@ -551,7 +634,9 @@ def test_qat_unfreeze_rejected_before_sharding(infrastructure, kind, device):
         pytest.raises(ValueError, match="projection.*[Ff]ull-parameter.*QAT.*unsupported"),
     ):
         infrastructure.apply_model_infrastructure(
-            model, is_meta_device=device == "meta", device=torch.device("cpu"),
+            model,
+            is_meta_device=device == "meta",
+            device=torch.device("cpu"),
             peft_config=PeftConfig(target_modules=["projection"], dim=4, use_memory_efficient_lora=False),
             qat_quantizer=quantizer,
             freeze_config={
@@ -566,18 +651,30 @@ def test_qat_unfreeze_rejected_before_sharding(infrastructure, kind, device):
     assert all(p.device.type == device for p in model.parameters())
 
 
-@pytest.mark.parametrize("kind, parameter_name", [
-    ("linear", "weight"), ("linear", "bias"),
-    ("grouped", "gate_and_up_projs"), ("grouped", "down_projs"),
-    ("grouped", "gate_up_proj_bias"), ("grouped", "down_proj_bias"),
-    ("deepep", "gate_and_up_projs"), ("deepep", "down_projs"),
-    ("deepep", "gate_up_proj_bias"), ("deepep", "down_proj_bias"),
-])
+@pytest.mark.parametrize(
+    "kind, parameter_name",
+    [
+        ("linear", "weight"),
+        ("linear", "bias"),
+        ("grouped", "gate_and_up_projs"),
+        ("grouped", "down_projs"),
+        ("grouped", "gate_up_proj_bias"),
+        ("grouped", "down_proj_bias"),
+        ("deepep", "gate_and_up_projs"),
+        ("deepep", "down_projs"),
+        ("deepep", "gate_up_proj_bias"),
+        ("deepep", "down_proj_bias"),
+    ],
+)
 def test_qat_validates_each_direct_base_parameter(infrastructure, kind, parameter_name):
     model = infrastructure._apply_peft_and_lower_precision(
-        _trainability_model(kind), 1, None,
+        _trainability_model(kind),
+        1,
+        None,
         PeftConfig(target_modules=["projection"], dim=4, use_memory_efficient_lora=False),
-        None, None, QAT(_qat_config()),
+        None,
+        None,
+        QAT(_qat_config()),
     )
     model.get_parameter(f"projection.{parameter_name}").requires_grad_(True)
     # Preserve the rebound state: no PEFT reset or explicit freeze masks the violation.
@@ -609,11 +706,14 @@ def test_qat_revalidates_after_module_rebinding(infrastructure, stage):
         checkpointer.return_value.load_base_model.side_effect = lambda current, *a, **kw: rebind(current)
         with pytest.raises(ValueError, match="later.weight.*[Ff]ull-parameter.*QAT.*unsupported"):
             infrastructure.apply_model_infrastructure(
-                model, is_meta_device=False, device=torch.device("cpu"),
+                model,
+                is_meta_device=False,
+                device=torch.device("cpu"),
                 peft_config=PeftConfig(target_modules=["projection"], dim=4, use_memory_efficient_lora=False),
                 qat_quantizer=quantizer,
                 freeze_config={"unfreeze_modules": [{"path": "later"}]},
-                load_base_model=True, pretrained_model_name_or_path="unused-local-model",
+                load_base_model=True,
+                pretrained_model_name_or_path="unused-local-model",
             )
     prepare.assert_called_once()
     assert checkpointer.return_value.load_base_model.call_count == (stage == "checkpoint")
@@ -625,7 +725,9 @@ def test_qat_safe_trainability_policy_preserves_adapters(infrastructure, kind, f
     model = _trainability_model(kind)
     with patch.object(infrastructure, "Checkpointer"):
         result = infrastructure.apply_model_infrastructure(
-            model, is_meta_device=False, device=torch.device("cpu"),
+            model,
+            is_meta_device=False,
+            device=torch.device("cpu"),
             peft_config=PeftConfig(target_modules=["projection"], dim=4, use_memory_efficient_lora=False),
             qat_quantizer=QAT(_qat_config()),
             freeze_config={"freeze_modules": [{"path": "projection"}]} if freeze_target else None,
@@ -646,17 +748,22 @@ def test_unfreeze_untargeted_modules_and_adapter_only_remains_supported(
     targets = ["projection", "unquantized"] if adapt_unquantized else ["projection"]
     expected = (
         pytest.raises(ValueError, match="PEFT checkpoints cannot store trainable parameters.*LoRA adapters")
-        if adapt_unquantized else nullcontext()
+        if adapt_unquantized
+        else nullcontext()
     )
     with patch.object(infrastructure, "Checkpointer"), expected:
         infrastructure.apply_model_infrastructure(
-            model, is_meta_device=False, device=torch.device("cpu"),
+            model,
+            is_meta_device=False,
+            device=torch.device("cpu"),
             peft_config=PeftConfig(target_modules=targets, dim=4, alpha=8, use_memory_efficient_lora=False),
             qat_quantizer=QAT(_qat_config()) if qat_enabled else None,
             freeze_config={
                 "freeze_modules": [{"path": "projection"}],
                 "unfreeze_modules": [
-                    {"path": "projection.lora_B"}, {"path": "ordinary"}, {"path": "unquantized"},
+                    {"path": "projection.lora_B"},
+                    {"path": "ordinary"},
+                    {"path": "unquantized"},
                 ],
             },
         )
@@ -737,16 +844,14 @@ def test_recipe_rejects_lora_delay_before_model_build(recipe, delay):
     instantiate.assert_not_called()
 
 
-@pytest.mark.parametrize("delay", [0, 1, -1, None])
-def test_recipe_setup_does_not_silently_delay_lora_qat(recipe, delay):
-    cfg = ConfigNode({"qat": _qat_node(delay=delay)})
+def test_recipe_setup_does_not_rebuild_weight_qat(recipe):
+    cfg = ConfigNode({"qat": _qat_node()})
     setup = recipe.TrainFinetuneRecipeForNextTokenPrediction._setup_qat
-    # An empty parts list proves the new mode never reads old TorchAO markers.
-    if delay == 0:
-        assert setup(None, cfg, []) == (None, None, None)
-    else:
-        with pytest.raises(ValueError, match="fake_quant_after_n_steps=0"):
-            setup(None, cfg, [])
+    model = _model()
+    apply_lora_to_linear_modules(model, _peft_config())
+    QAT(_qat_config()).prepare(model)
+    with patch.object(ConfigNode, "instantiate", side_effect=AssertionError("QAT already constructed")):
+        assert setup(None, cfg, [model]) == (None, None, None)
 
 
 @pytest.mark.parametrize("invalid", ["missing", "unsupported", "legacy_peft"])

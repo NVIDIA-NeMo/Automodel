@@ -82,7 +82,11 @@ def test_dense_effective_qdq_forward_gradients_and_step(quant_config, implementa
     x = torch.randn(2, 3, 32, requires_grad=True)
     ref_x = x.detach().clone().requires_grad_()
     effective = frozen_weight + layer.scale * (b @ a)
-    expected = F.linear(ref_x, _reference_qdq(effective, quant_config.build()), frozen_bias)
+    expected_weight = _reference_qdq(effective, quant_config.build())
+    # Absorbed attention reads the projection directly without calling forward.
+    torch.testing.assert_close(layer.materialize_effective_weight(), expected_weight, rtol=0, atol=0)
+    torch.testing.assert_close(layer.materialize_merged_weight(), effective, rtol=0, atol=0)
+    expected = F.linear(ref_x, expected_weight, frozen_bias)
     # A nonzero adapter must be inside QDQ, not added to an already quantized base.
     wrong = F.linear(ref_x, quant_config.build()(frozen_weight), frozen_bias)
     wrong = wrong + F.linear(F.linear(ref_x, a), b) * layer.scale
@@ -138,7 +142,7 @@ def test_dense_dropout_guard_and_eval(quant_config, cls, position):
     with pytest.raises(RuntimeError, match="training dropout"):
         layer(x)
     layer.eval()
-    expected = F.linear(x, _reference_qdq(layer.materialize_effective_weight(), quant_config.build()), layer.bias)
+    expected = F.linear(x, _reference_qdq(layer.materialize_merged_weight(), quant_config.build()), layer.bias)
     torch.testing.assert_close(layer(x), expected)
 
 

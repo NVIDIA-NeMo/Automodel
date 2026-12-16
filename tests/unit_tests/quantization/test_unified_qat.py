@@ -14,10 +14,10 @@
 
 """Unified QAT configuration, independent selectors, and legacy compatibility."""
 
-from copy import deepcopy
-from dataclasses import FrozenInstanceError, asdict
 import importlib.util
 import sys
+from copy import deepcopy
+from dataclasses import FrozenInstanceError, asdict
 from unittest.mock import patch
 
 import pytest
@@ -25,10 +25,9 @@ import torch
 import yaml
 from torch import nn
 
-from nemo_automodel._transformers.qat import QAT
 from nemo_automodel.components._peft.lora import PeftConfig, apply_lora_to_linear_modules
 from nemo_automodel.components.config.loader import ConfigNode
-from nemo_automodel.components.quantization.qat import QATConfig, QATRule, get_quantizer_mode
+from nemo_automodel.components.quantization.qat import QAT, QATConfig, QATRule, get_quantizer_mode
 from nemo_automodel.components.quantization.weight_qat import WeightQuantizationConfig
 
 TARGET = "nemo_automodel.components.quantization.qat.QATConfig"
@@ -46,11 +45,13 @@ def test_numerical_plan_does_not_require_optional_torchao(monkeypatch):
         spec.loader.exec_module(isolated)
     config = isolated.QATConfig(target_modules=("projection",), weight=WeightQuantizationConfig("mxfp4"))
     assert config.build()[0].weight.block_size == (1, 32)
-    node = ConfigNode({
-        "_target_": isolated.QATConfig,
-        "target_modules": ["projection"],
-        "weight": {"format": "mxfp4"},
-    })
+    node = ConfigNode(
+        {
+            "_target_": isolated.QATConfig,
+            "target_modules": ["projection"],
+            "weight": {"format": "mxfp4"},
+        }
+    )
     assert node.instantiate() == config
     with pytest.raises(ImportError, match="TorchAO QAT is required"):
         isolated.QATConfig().create_quantizer()
@@ -61,9 +62,11 @@ def test_numerical_plan_does_not_require_optional_torchao(monkeypatch):
 @pytest.mark.parametrize("explicit_weight", [False, True])
 @pytest.mark.parametrize("scale_format", [None, "e8m0", "float32"])
 def test_plain_and_explicit_nested_yaml_share_typed_boundary(form, explicit_rule, explicit_weight, scale_format):
-    weight = {"format": "fp8", "block_size": [32, 32]} if scale_format == "float32" else {
-        "format": "mxfp4", "block_size": [1, 32]
-    }
+    weight = (
+        {"format": "fp8", "block_size": [32, 32]}
+        if scale_format == "float32"
+        else {"format": "mxfp4", "block_size": [1, 32]}
+    )
     if scale_format is not None:
         weight["scale_format"] = scale_format
     expected_weight = WeightQuantizationConfig(**weight)
@@ -91,17 +94,20 @@ def test_plain_and_explicit_nested_yaml_share_typed_boundary(form, explicit_rule
         plan[0].weight.block_size = (32, 32)
 
 
-@pytest.mark.parametrize("settings, expected", [
-    ({}, {"quantizer_type": "int8_dynact_int4weight"}),
-    (
-        {"quantizer_type": "int8_dynact_int4weight", "groupsize": 32},
-        {"quantizer_type": "int8_dynact_int4weight", "groupsize": 32},
-    ),
-    (
-        {"quantizer_type": "int4_weight_only", "padding_allowed": True, "precision": torch.float32},
-        {"quantizer_type": "int4_weight_only", "padding_allowed": True, "precision": torch.float32},
-    ),
-])
+@pytest.mark.parametrize(
+    "settings, expected",
+    [
+        ({}, {"quantizer_type": "int8_dynact_int4weight"}),
+        (
+            {"quantizer_type": "int8_dynact_int4weight", "groupsize": 32},
+            {"quantizer_type": "int8_dynact_int4weight", "groupsize": 32},
+        ),
+        (
+            {"quantizer_type": "int4_weight_only", "padding_allowed": True, "precision": torch.float32},
+            {"quantizer_type": "int4_weight_only", "padding_allowed": True, "precision": torch.float32},
+        ),
+    ],
+)
 def test_legacy_to_dict_preserves_exact_output(settings, expected):
     config = QATConfig(**settings)
     assert config.is_weight_qat is False
@@ -113,7 +119,8 @@ def test_legacy_to_dict_rejects_weight_rules(form):
     rule = QATRule(("*.q_proj",), WeightQuantizationConfig("mxfp4"))
     config = (
         QATConfig(target_modules=rule.target_modules, weight=rule.weight)
-        if form == "simple" else QATConfig(rules=(rule,))
+        if form == "simple"
+        else QATConfig(rules=(rule,))
     )
     assert config.is_weight_qat is True
     with pytest.raises(ValueError, match="legacy only; serialize via ConfigNode/shared boundary"):
@@ -147,7 +154,8 @@ def test_repeated_build_preserves_rule_plan_types_and_source_config(form, format
     rule = QATRule(("q_proj",), WeightQuantizationConfig(format))
     config = (
         QATConfig(target_modules=rule.target_modules, weight=rule.weight)
-        if form == "simple" else QATConfig(rules=(rule,))
+        if form == "simple"
+        else QATConfig(rules=(rule,))
     )
     snapshot = deepcopy(config)
     first, second = config.build(), config.build()
@@ -163,10 +171,12 @@ def test_repeated_build_preserves_rule_plan_types_and_source_config(form, format
 
 
 def test_default_blocks_resolve_without_mutating_declarative_config():
-    config = QATConfig(rules=(
-        QATRule(("q_proj",), WeightQuantizationConfig("fp8")),
-        QATRule(("v_proj",), WeightQuantizationConfig("mxfp4")),
-    ))
+    config = QATConfig(
+        rules=(
+            QATRule(("q_proj",), WeightQuantizationConfig("fp8")),
+            QATRule(("v_proj",), WeightQuantizationConfig("mxfp4")),
+        )
+    )
     first, second = config.build(), config.build()
     assert first == second and first is not second
     assert [rule.weight.block_size for rule in first] == [(128, 128), (1, 32)]
@@ -174,43 +184,56 @@ def test_default_blocks_resolve_without_mutating_declarative_config():
     assert all(a is not b for a, b in zip(first, second))
 
 
-@pytest.mark.parametrize("settings", [
-    {"rules": []},
-    {"rules": "projection"},
-    {"rules": [{"target_modules": ["projection"]}]},
-    {"target_modules": [], "weight": WeightQuantizationConfig()},
-    {"target_modules": "projection", "weight": WeightQuantizationConfig()},
-    {"target_modules": [1], "weight": WeightQuantizationConfig()},
-    {"target_modules": ["projection"]},
-    {"weight": WeightQuantizationConfig()},
-    {"target_modules": ["projection"], "weight": {"format": "fp8"}},
-])
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"rules": []},
+        {"rules": "projection"},
+        {"rules": [{"target_modules": ["projection"]}]},
+        {"target_modules": [], "weight": WeightQuantizationConfig()},
+        {"target_modules": "projection", "weight": WeightQuantizationConfig()},
+        {"target_modules": [1], "weight": WeightQuantizationConfig()},
+        {"target_modules": ["projection"]},
+        {"weight": WeightQuantizationConfig()},
+        {"target_modules": ["projection"], "weight": {"format": "fp8"}},
+    ],
+)
 def test_python_constructor_rejects_missing_empty_or_untyped_new_schema(settings):
     with pytest.raises(TypeError):
         QATConfig(**settings)
 
 
-@pytest.mark.parametrize("settings", [
-    {"rules": [], "target_modules": ["projection"]},
-    {"rules": [], "weight": WeightQuantizationConfig()},
-    {"rules": [], "quantizer_type": "int4_weight_only"},
-    {"rules": [], "groupsize": 32},
-    {"target_modules": ["projection"], "weight": WeightQuantizationConfig(), "quantizer_type": "int8_dynact_int4weight"},
-    {"target_modules": ["projection"], "weight": WeightQuantizationConfig(), "groupsize": 32},
-])
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"rules": [], "target_modules": ["projection"]},
+        {"rules": [], "weight": WeightQuantizationConfig()},
+        {"rules": [], "quantizer_type": "int4_weight_only"},
+        {"rules": [], "groupsize": 32},
+        {
+            "target_modules": ["projection"],
+            "weight": WeightQuantizationConfig(),
+            "quantizer_type": "int8_dynact_int4weight",
+        },
+        {"target_modules": ["projection"], "weight": WeightQuantizationConfig(), "groupsize": 32},
+    ],
+)
 def test_legacy_and_new_forms_cannot_silently_override_each_other(settings):
     with pytest.raises(ValueError, match="mutually exclusive"):
         QATConfig(**settings)
 
 
-@pytest.mark.parametrize("field,value", [
-    ("weight", {"format": "int4"}),
-    ("weight", {"format": "mxfp4", "block_size": [1, 64]}),
-    ("weight", {"format": "fp8", "unexpected": True}),
-    ("weight", {"format": "fp8", "scale_format": "fp32"}),
-    ("weight", {"format": "mxfp4", "scale_format": "float32"}),
-    ("target_modules", []),
-])
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("weight", {"format": "int4"}),
+        ("weight", {"format": "mxfp4", "block_size": [1, 64]}),
+        ("weight", {"format": "fp8", "unexpected": True}),
+        ("weight", {"format": "fp8", "scale_format": "fp32"}),
+        ("weight", {"format": "mxfp4", "scale_format": "float32"}),
+        ("target_modules", []),
+    ],
+)
 def test_plain_yaml_invalid_fields_fail_at_instantiation(field, value):
     raw = {"_target_": TARGET, "target_modules": ["projection"], "weight": {"format": "mxfp4"}}
     raw[field] = value
@@ -218,10 +241,13 @@ def test_plain_yaml_invalid_fields_fail_at_instantiation(field, value):
         ConfigNode(raw).instantiate()
 
 
-@pytest.mark.parametrize("kind,mode", [
-    ("int8_dynact_int4weight", "8da4w-qat"),
-    ("int4_weight_only", "4w-qat"),
-])
+@pytest.mark.parametrize(
+    "kind,mode",
+    [
+        ("int8_dynact_int4weight", "8da4w-qat"),
+        ("int4_weight_only", "4w-qat"),
+    ],
+)
 @pytest.mark.parametrize("entry", ["build", "create_quantizer"])
 def test_real_torchao_constructor_and_legacy_yaml_keep_defaults(kind, mode, entry):
     config = ConfigNode({"_target_": TARGET, "quantizer_type": kind, "groupsize": 32}).instantiate()
@@ -290,7 +316,9 @@ def test_recipe_rejects_full_parameter_weight_qat_before_model_build(form):
     from nemo_automodel.recipes.llm import train_ft
 
     rule = {"target_modules": ["projection"], "weight": {"format": "fp8", "block_size": [32, 32]}}
-    node = ConfigNode({"enabled": True, "qat_config": {"_target_": TARGET, **(rule if form == "simple" else {"rules": [rule]})}})
+    node = ConfigNode(
+        {"enabled": True, "qat_config": {"_target_": TARGET, **(rule if form == "simple" else {"rules": [rule]})}}
+    )
     model = ConfigNode({"_target_": train_ft.NeMoAutoModelForCausalLM.from_config})
     with patch.object(model, "instantiate") as instantiate:
         with pytest.raises(ValueError, match="Full-parameter FP8/MXFP4 QAT is unsupported"):
@@ -305,15 +333,11 @@ def test_recipe_rejects_full_parameter_weight_qat_before_model_build(form):
 def test_tiny_models_through_high_level_infrastructure(architecture, dtype, qat_enabled):
     """Real CPU construction/prepare/update, not distributed or pretrained parity.
 
-    V4 traverses the public recipe/AutoModel route, redirecting CUDA device
-    defaults to CPU. GLM starts from the production-initialized source model,
-    as in the composed worker: its separate from_config initialization failure
-    is outside this gate change. Neither path replaces PEFT or QAT preparation.
+    Both models use the recipe and AutoModel path with CPU initialization.
     Two-H100 FSDP2+EP2 numerical parity lives in the composed functional gate.
     """
     from torch.nn.attention import SDPBackend, sdpa_kernel
 
-    from nemo_automodel._transformers import infrastructure
     from nemo_automodel.components._peft.lora_experts import GroupedExpertsLoRA
     from nemo_automodel.components.quantization.weight_qat import WeightFakeQuantizer
     from nemo_automodel.recipes.llm import train_ft
@@ -326,23 +350,28 @@ def test_tiny_models_through_high_level_infrastructure(architecture, dtype, qat_
     expert_path = (
         "model.language_model.layers.0.mlp.experts" if architecture == "glm5_next" else "model.layers.0.mlp.experts"
     )
-    cfg_model = ConfigNode({
-        "_target_": train_ft.NeMoAutoModelForCausalLM.from_config,
-        "config": template.config,
-        "backend": template.backend,
-        "dtype": dtype,
-        "use_liger_kernel": False,
-        "use_sdpa_patching": False,
-    })
+    cfg_model = ConfigNode(
+        {
+            "_target_": train_ft.NeMoAutoModelForCausalLM.from_config,
+            "config": template.config,
+            "backend": template.backend,
+            "dtype": dtype,
+            "use_liger_kernel": False,
+            "use_sdpa_patching": False,
+        }
+    )
     weight = (
         {"format": "fp8", "block_size": [128, 128], "scale_format": "float32"}
-        if architecture == "glm5_next" else {"format": "mxfp4"}
+        if architecture == "glm5_next"
+        else {"format": "mxfp4"}
     )
-    qat_node = ConfigNode({
-        "enabled": qat_enabled,
-        "fake_quant_after_n_steps": 0,
-        "qat_config": {"_target_": TARGET, "target_modules": [expert_path], "weight": weight},
-    })
+    qat_node = ConfigNode(
+        {
+            "enabled": qat_enabled,
+            "fake_quant_after_n_steps": 0,
+            "qat_config": {"_target_": TARGET, "target_modules": [expert_path], "weight": weight},
+        }
+    )
     peft = PeftConfig(target_modules=[expert_path], dim=4, alpha=8, use_memory_efficient_lora=False)
     initialize = type(template).initialize_weights
 
@@ -359,16 +388,7 @@ def test_tiny_models_through_high_level_infrastructure(architecture, dtype, qat_
         patch("torch.cuda.current_device", return_value=torch.device("cpu")),
         patch.object(type(template), "initialize_weights", initialize_on_cpu),
     ):
-        if architecture == "deepseek_v4":
-            model = train_ft.build_model(cfg_model, peft, seed=19, cfg_qat=qat_node)
-        else:
-            _, _, _, quantizer = infrastructure.instantiate_infrastructure(
-                qat_config=qat_node.qat_config.instantiate() if qat_enabled else None,
-            )
-            model = infrastructure.apply_model_infrastructure(
-                template, is_meta_device=False, device=torch.device("cpu"),
-                peft_config=peft, qat_quantizer=quantizer,
-            )
+        model = train_ft.build_model(cfg_model, peft, seed=19, cfg_qat=qat_node)
         # AutoModel adds its infrastructure mixin as a subclass.
         assert isinstance(model, type(template))
         assert model.backend.dispatcher == model.backend.experts == "torch"

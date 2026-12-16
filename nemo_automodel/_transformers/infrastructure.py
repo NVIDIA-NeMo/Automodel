@@ -33,7 +33,6 @@ from typing import TYPE_CHECKING, Union
 
 import torch
 
-from nemo_automodel._transformers.qat import QAT
 from nemo_automodel._transformers.utils import _should_load_before_shard
 from nemo_automodel._transformers.v4_patches.kv_sharing import (
     install_kv_sharing_holder,
@@ -96,7 +95,7 @@ from nemo_automodel.components.moe.quantized_experts import (
     validate_packed_expert_topology,
 )
 from nemo_automodel.components.quantization.fp8 import apply_fp8_to_model
-from nemo_automodel.components.quantization.qat import QATConfig
+from nemo_automodel.components.quantization.qat import QAT, QATConfig
 from nemo_automodel.components.utils.compile_utils import compile_model
 from nemo_automodel.components.utils.model_utils import (
     FreezeConfig,
@@ -205,7 +204,7 @@ def _validate_osft_support(
     peft_config: "PeftConfig | None",
     quantization_config: "BitsAndBytesConfig | None",
     fp8_config: "FP8Config | None",
-    qat_quantizer: "Int4WeightOnlyQATQuantizer | Int8DynActInt4WeightQATQuantizer | None",
+    qat_quantizer: "QAT | Int4WeightOnlyQATQuantizer | Int8DynActInt4WeightQATQuantizer | None",
     mesh: MeshContext,
     autopipeline: AutoPipeline | None,
 ) -> None:

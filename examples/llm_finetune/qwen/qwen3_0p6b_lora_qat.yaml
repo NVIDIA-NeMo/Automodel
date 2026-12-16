@@ -93,11 +93,12 @@ dataset:
     truncation_side: left
 
 packed_sequence:
-  packed_sequence_size: 0
+  packed_sequence_size: 4096
+  packing_strategy: neat
 
 dataloader:
   _target_: torchdata.stateful_dataloader.StatefulDataLoader
-  collate_fn: nemo_automodel.components.datasets.utils.default_collater
+  collate_fn: nemo_automodel.components.datasets.utils.neat_packed_collater
   shuffle: false
   num_workers: 0
 

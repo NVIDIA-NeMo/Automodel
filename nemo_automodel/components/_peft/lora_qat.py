@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from itertools import chain
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import torch
 from torch import nn
@@ -34,10 +34,12 @@ from torch.distributed.tensor import DTensor
 
 from nemo_automodel.components._peft.lora import LinearLoRA
 from nemo_automodel.components._peft.lora_experts import GroupedExpertsDeepEPLoRA, GroupedExpertsLoRA
-from nemo_automodel.components.quantization.qat import QATConfig, QATRule
 from nemo_automodel.components.quantization.weight_qat import QuantizedWeight, WeightFakeQuantizer
 
-_LORA_TYPES = (LinearLoRA, GroupedExpertsLoRA, GroupedExpertsDeepEPLoRA)
+if TYPE_CHECKING:
+    from nemo_automodel.components.quantization.qat import QATRule
+
+LORA_TYPES = (LinearLoRA, GroupedExpertsLoRA, GroupedExpertsDeepEPLoRA)
 
 
 @dataclass(frozen=True)
@@ -101,7 +103,9 @@ def _reject_tied_lora_bases(model: nn.Module, names: list[str]) -> None:
     for path, parameter in model.named_parameters(remove_duplicate=False):
         aliases.setdefault(id(parameter), []).append(path)
     for name in names:
-        for proj in _projections(model.get_submodule(name)):
+        module = model.get_submodule(name)
+        assert isinstance(module, LORA_TYPES)
+        for proj in _projections(module):
             paths = aliases[id(proj.base)]
             if len(paths) > 1:
                 raise ValueError(f"{name}: tied base parameter is unsupported for LoRA QAT: {paths}")
@@ -173,7 +177,7 @@ def _validate_lora(
             rows, cols = block_size
             if proj.shape[-2] % rows or proj.shape[-1] % cols:
                 raise ValueError(f"{label}: canonical shape {proj.shape} is not divisible by block_size {(rows, cols)}")
-    if len(projections) == 2:
+    if not isinstance(module, LinearLoRA):
         gate, down = projections
         if gate.base.dtype != down.base.dtype or gate.base.device != down.base.device:
             raise TypeError(f"{name}: grouped gate/up and down dtype/device must match")
@@ -186,7 +190,7 @@ def _validate_lora(
             raise ValueError(f"{name}: incompatible grouped projection shapes")
 
 
-class _LoRAQAT:
+class LoRAQAT:
     """Own rule selection, stateless LoRA QAT attachment, and merged-weight extraction.
 
     Args:
@@ -208,7 +212,7 @@ class _LoRAQAT:
                 raise ValueError(f"rule {index}: no modules match {rule.target_modules}")
             for name in matches:
                 module = modules[name]
-                if not isinstance(module, _LORA_TYPES):
+                if not isinstance(module, LORA_TYPES):
                     raise TypeError(f"{name}: QAT target is not a supported LoRA module")
                 if id(module) in owners and owners[id(module)] != index:
                     raise ValueError(f"{name}: overlapping LoRA QAT rules")
@@ -233,6 +237,9 @@ class _LoRAQAT:
             hooks, forward wrappers, persistent buffers, or merged weights are made.
         """
         targets = self._targets(model)
+        for name, module in model.named_modules():
+            if isinstance(module, LORA_TYPES) and name not in targets and module.weight_fake_quantizer is not None:
+                raise ValueError(f"{name}: attached quantizer is outside this controller's rules")
         for name, quantizer in targets.items():
             module = model.get_submodule(name)
             quantizer.train(module.training)
@@ -256,22 +263,28 @@ class _LoRAQAT:
                 quantized.safetensors. Both tensor files exist even when empty.
         """
         # Keep checkpoint parsing and its optional dependency off the training import path.
-        from nemo_automodel._transformers.qat_checkpoint import HAS_SAFETENSORS, QATCheckpoint, QuantizedProjection
+        from nemo_automodel.components.quantization.qat_checkpoint import (
+            HAS_SAFETENSORS,
+            QATCheckpoint,
+            QuantizedProjection,
+        )
 
         if not HAS_SAFETENSORS:
             raise ImportError("LoRA QAT export requires safetensors")
+        if torch.is_autocast_enabled("cpu") or torch.is_autocast_enabled("cuda"):
+            raise ValueError("LoRA QAT export requires autocast to be disabled")
         if any(module.training for module in model.modules()):
             raise ValueError("LoRA QAT export requires model.eval() for every module")
         targets = self._targets(model)
         selected = {id(model.get_submodule(name)): quantizer for name, quantizer in targets.items()}
         _reject_tied_lora_bases(
             model,
-            [name for name, module in model.named_modules(remove_duplicate=False) if isinstance(module, _LORA_TYPES)],
+            [name for name, module in model.named_modules(remove_duplicate=False) if isinstance(module, LORA_TYPES)],
         )
         state = QATCheckpoint.model_state(model)
         quantized: list[QuantizedProjection] = []
         for name, module in model.named_modules(remove_duplicate=False):
-            if not isinstance(module, _LORA_TYPES):
+            if not isinstance(module, LORA_TYPES):
                 continue
             quantizer = selected.get(id(module))
             attached = module.weight_fake_quantizer
@@ -285,7 +298,7 @@ class _LoRAQAT:
             for proj in _projections(module):
                 key = prefix + proj.name
                 effective = (
-                    module.materialize_effective_weight()
+                    module.materialize_merged_weight()
                     if isinstance(module, LinearLoRA)
                     else (proj.base + module.scale * torch.bmm(proj.a, proj.b)).transpose(-2, -1)
                 )
@@ -318,63 +331,3 @@ class _LoRAQAT:
             for key in adapter_keys:
                 del state[key]
         QATCheckpoint.save(state, quantized, directory)
-
-
-class QAT:
-    """Compose a numerical QAT plan with model preparation and persistence.
-
-    Args:
-        config: Canonical QATConfig. Weight rules currently require LoRA modules;
-            legacy TorchAO preparation remains available without PEFT.
-    """
-
-    def __init__(self, config: QATConfig) -> None:
-        if not isinstance(config, QATConfig):
-            raise TypeError("config must be a QATConfig")
-        plan = config.build()
-        self._controller = _LoRAQAT(plan) if isinstance(plan, tuple) else plan
-
-    def prepare(self, model: nn.Module) -> nn.Module:
-        """Prepare before sharding and optimizer construction.
-
-        Weight rules preserve the metadata-only preparation contract documented
-        on _LoRAQAT.prepare, including meta tensors and parameter identity.
-        Legacy TorchAO configs use their quantizer's prepare contract.
-        """
-        if not isinstance(self._controller, _LoRAQAT) and any(isinstance(m, _LORA_TYPES) for m in model.modules()):
-            raise ValueError("TorchAO INT4 QAT with PEFT is not currently supported")
-        return self._controller.prepare(model)
-
-    def export(self, model: nn.Module, directory: str | Path) -> None:
-        """Export a complete local eval model using _LoRAQAT.export's contract.
-
-        Packed reference export is supported only for weight-rule plans, not
-        legacy TorchAO quantizers. Untargeted adapters export as merged floats.
-        """
-        if not isinstance(self._controller, _LoRAQAT):
-            raise NotImplementedError("Packed reference export requires QAT weight/rules, not TorchAO INT4")
-        self._controller.export(model, directory)
-
-    @staticmethod
-    @torch.no_grad()
-    def load_quantized_checkpoint(model: nn.Module, directory: str | Path) -> None:
-        """Decode a packed checkpoint into the original, non-LoRA architecture.
-
-        Args:
-            model: Fresh materialized local model without LoRA adapters. Keys,
-                shapes and dtypes must match the exported original architecture.
-                Canonical [out, in] weights load directly; [experts, out, in]
-                weights transpose back to [experts, in, out]. Ordinary state
-                retains its original layout. Loading uses strict state-dict semantics.
-            directory: Directory containing the three fixed checkpoint filenames.
-
-        This is dequantized reference inference, not native packed GPU execution.
-        All metadata, files, keys and tensor contracts are checked before loading.
-        """
-        from nemo_automodel._transformers.qat_checkpoint import HAS_SAFETENSORS, QATCheckpoint
-
-        if not HAS_SAFETENSORS:
-            raise ImportError("LoRA QAT loading requires safetensors")
-        if any(isinstance(module, _LORA_TYPES) for module in model.modules()):
-            raise TypeError("load_quantized_checkpoint requires a fresh NON-LoRA model")
-        QATCheckpoint.load(model, directory)

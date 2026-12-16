@@ -31,7 +31,6 @@ from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor, Replicate
 
-from nemo_automodel._transformers.qat import QAT
 from nemo_automodel.components._peft.lora import (
     LinearLoRA,
     PeftConfig,
@@ -42,7 +41,7 @@ from nemo_automodel.components._peft.lora import (
 )
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.experts import GroupedExperts, GroupedExpertsDeepEP
-from nemo_automodel.components.quantization.qat import QATConfig, QATRule
+from nemo_automodel.components.quantization.qat import QAT, QATConfig, QATRule
 from nemo_automodel.components.quantization.weight_qat import WeightFakeQuantizer, WeightQuantizationConfig
 
 
@@ -65,10 +64,14 @@ def _patched(*, dtype=torch.float32, device="cpu", bias=True):
 
 
 def _controller(*, scale_format="e8m0"):
-    return QAT(QATConfig(rules=[
-        QATRule(["0"], WeightQuantizationConfig("fp8", (32, 32), scale_format=scale_format)),
-        QATRule(["2"], WeightQuantizationConfig("mxfp4", (1, 32))),
-    ]))
+    return QAT(
+        QATConfig(
+            rules=[
+                QATRule(["0"], WeightQuantizationConfig("fp8", (32, 32), scale_format=scale_format)),
+                QATRule(["2"], WeightQuantizationConfig("mxfp4", (1, 32))),
+            ]
+        )
+    )
 
 
 def test_prepare_rejects_token_gate_without_installing_quantizers() -> None:
@@ -109,15 +112,18 @@ def test_config_owned_build_normalizes_lists_and_preserves_frozen_settings():
         rule.target_modules = ("2",)
 
 
-@pytest.mark.parametrize("factory", [
-    lambda: QATRule("0", WeightQuantizationConfig()),
-    lambda: QATRule([], WeightQuantizationConfig()),
-    lambda: QATRule([1], WeightQuantizationConfig()),
-    lambda: QATRule(["0"], {"format": "fp8"}),
-    lambda: QATConfig(rules=[{"target_modules": ["0"]}]),
-    lambda: QATConfig(rules="0"),
-    lambda: QAT({"rules": []}),
-])
+@pytest.mark.parametrize(
+    "factory",
+    [
+        lambda: QATRule("0", WeightQuantizationConfig()),
+        lambda: QATRule([], WeightQuantizationConfig()),
+        lambda: QATRule([1], WeightQuantizationConfig()),
+        lambda: QATRule(["0"], {"format": "fp8"}),
+        lambda: QATConfig(rules=[{"target_modules": ["0"]}]),
+        lambda: QATConfig(rules="0"),
+        lambda: QAT({"rules": []}),
+    ],
+)
 def test_configs_reject_uninstantiated_yaml_and_invalid_types(factory):
     with pytest.raises(TypeError):
         factory()
@@ -128,7 +134,7 @@ def test_prepare_meta_is_metadata_only_and_preserves_parameter_identity():
     before = dict(model.named_parameters())
     keys = set(model.state_dict())
     controller = _controller()
-    with patch.object(LinearLoRA, "materialize_effective_weight", side_effect=AssertionError("allocated weight")):
+    with patch.object(LinearLoRA, "materialize_merged_weight", side_effect=AssertionError("allocated weight")):
         with patch.object(WeightFakeQuantizer, "quantize", side_effect=AssertionError("read tensor contents")):
             assert controller.prepare(model) is model
     assert set(model.state_dict()) == keys
@@ -163,7 +169,7 @@ def test_repeated_prepare_preserves_parameters_state_and_training_modes(device):
 
 # Exercise a genuinely unloaded checkpoint module without disturbing other tests'
 # imports. Cold Torch/Transformers imports need more than the five-second default.
-@pytest.mark.timeout(60)
+@pytest.mark.timeout(150)
 def test_prepare_does_not_import_checkpoint_or_require_safetensors(tmp_path):
     code = """
 import importlib
@@ -177,7 +183,7 @@ from nemo_automodel.components._peft.lora_experts import GroupedExpertsLoRA
 from nemo_automodel.components.quantization.qat import QATConfig
 from nemo_automodel.components.quantization.weight_qat import WeightQuantizationConfig
 
-checkpoint_module = "nemo_automodel._transformers.qat_checkpoint"
+checkpoint_module = "nemo_automodel.components.quantization.qat_checkpoint"
 assert checkpoint_module not in sys.modules
 original_import = importlib.import_module
 attempts = []
@@ -189,7 +195,7 @@ def without_safetensors(name, package=None):
     return original_import(name, package)
 
 with patch("importlib.import_module", side_effect=without_safetensors):
-    from nemo_automodel._transformers.qat import QAT
+    from nemo_automodel.components.quantization.qat import QAT
 
     model = nn.Linear(32, 32)
     patch_linear_module(model, use_triton=False)
@@ -213,19 +219,25 @@ with patch("importlib.import_module", side_effect=without_safetensors):
 """
     result = subprocess.run(
         [sys.executable, "-c", code, str(tmp_path)],
-        cwd=Path(__file__).resolve().parents[3], capture_output=True, text=True, timeout=25,
+        cwd=Path(__file__).resolve().parents[3],
+        capture_output=True,
+        text=True,
+        timeout=120,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert not list(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize("patterns, error, message", [
-    (("missing.*",), ValueError, "no modules match"),
-    (("0.lora_A",), TypeError, "not a supported LoRA"),
-    (("0.lora_B",), TypeError, "not a supported LoRA"),
-    (("1",), TypeError, "not a supported LoRA"),
-    (("0.*",), TypeError, "not a supported LoRA"),
-])
+@pytest.mark.parametrize(
+    "patterns, error, message",
+    [
+        (("missing.*",), ValueError, "no modules match"),
+        (("0.lora_A",), TypeError, "not a supported LoRA"),
+        (("0.lora_B",), TypeError, "not a supported LoRA"),
+        (("1",), TypeError, "not a supported LoRA"),
+        (("0.*",), TypeError, "not a supported LoRA"),
+    ],
+)
 def test_bad_targets_do_not_attach_any_quantizers(patterns, error, message):
     model = _patched()
     with pytest.raises(error, match=message):
@@ -241,10 +253,12 @@ def test_full_name_case_sensitive_globs_and_overlap_atomicity():
     _one_rule("Upper.[02]").prepare(model)
     assert isinstance(model["Upper"][0].weight_fake_quantizer, WeightFakeQuantizer)
     model = _patched()
-    config = QATConfig(rules=(
-        QATRule(("[02]",), WeightQuantizationConfig("fp8", (32, 32))),
-        QATRule(("2",), WeightQuantizationConfig("mxfp4", (1, 32))),
-    ))
+    config = QATConfig(
+        rules=(
+            QATRule(("[02]",), WeightQuantizationConfig("fp8", (32, 32))),
+            QATRule(("2",), WeightQuantizationConfig("mxfp4", (1, 32))),
+        )
+    )
     with pytest.raises(ValueError, match="overlapping"):
         QAT(config).prepare(model)
     assert model[0].weight_fake_quantizer is model[2].weight_fake_quantizer is None
@@ -294,7 +308,7 @@ def test_prepare_rejects_tied_embedding_head_before_attaching_any_quantizers():
         patch_linear_module(model[name], use_triton=False)
     base = model["embedding"].weight
     before = base.detach().clone()
-    with patch.object(LinearLoRA, "materialize_effective_weight", side_effect=AssertionError("merged weight")):
+    with patch.object(LinearLoRA, "materialize_merged_weight", side_effect=AssertionError("merged weight")):
         with pytest.raises(ValueError, match="tied base parameter"):
             _one_rule("projection", "lm_head").prepare(model)
     assert model["projection"].weight_fake_quantizer is model["lm_head"].weight_fake_quantizer is None
@@ -313,11 +327,13 @@ def test_prepare_rejects_duplicate_lora_module_paths():
 
 @pytest.mark.parametrize("selected", [False, True])
 def test_export_rejects_tied_embedding_head_even_when_untargeted(tmp_path, selected):
-    model = nn.ModuleDict({
-        "embedding": nn.Embedding(32, 32),
-        "lm_head": nn.Linear(32, 32, bias=False),
-        "projection": nn.Linear(32, 32),
-    })
+    model = nn.ModuleDict(
+        {
+            "embedding": nn.Embedding(32, 32),
+            "lm_head": nn.Linear(32, 32, bias=False),
+            "projection": nn.Linear(32, 32),
+        }
+    )
     for name in ("lm_head", "projection"):
         patch_linear_module(model[name], use_triton=False)
     controller = _one_rule("lm_head" if selected else "projection")
@@ -328,7 +344,7 @@ def test_export_rejects_tied_embedding_head_even_when_untargeted(tmp_path, selec
         model["lm_head"].lora_B.weight.normal_()
     model.eval()
     before = {key: value.clone() for key, value in model.state_dict().items()}
-    with patch.object(LinearLoRA, "materialize_effective_weight", side_effect=AssertionError("merged weight")):
+    with patch.object(LinearLoRA, "materialize_merged_weight", side_effect=AssertionError("merged weight")):
         with pytest.raises(ValueError, match="tied base parameter"):
             controller.export(model, tmp_path)
     assert model["lm_head"].weight is model["embedding"].weight
@@ -350,7 +366,7 @@ def test_dense_qat_rejects_mixed_dtype_before_effective_matmul(target):
         layer.lora_A.bfloat16()
     else:
         layer.lora_B.bfloat16()
-    with patch.object(LinearLoRA, "materialize_effective_weight", side_effect=AssertionError("merged weight")):
+    with patch.object(LinearLoRA, "materialize_merged_weight", side_effect=AssertionError("merged weight")):
         with pytest.raises(ValueError, match="activation dtype"):
             layer(inputs)
 
@@ -363,7 +379,7 @@ def test_dense_qat_rejects_autocast_before_effective_matmul(device_type):
     # Enable the real CUDA autocast flag on CPU CI; no CUDA execution is claimed.
     with patch("torch.cuda.is_available", return_value=True), torch.autocast(device_type):
         assert torch.is_autocast_enabled(device_type)
-        with patch.object(LinearLoRA, "materialize_effective_weight", side_effect=AssertionError("merged weight")):
+        with patch.object(LinearLoRA, "materialize_merged_weight", side_effect=AssertionError("merged weight")):
             with pytest.raises(ValueError, match="autocast"):
                 model[0](inputs)
 
@@ -396,7 +412,13 @@ def test_optimizer_export_reload_exact_eval_and_byte_roundtrip(tmp_path, dtype, 
     controller.export(model, tmp_path)
     manifest = _manifest(tmp_path)
     assert set(manifest) == {
-        "schema_version", "format", "model_file", "quantized_file", "model_sha256", "quantized_sha256", "weights"
+        "schema_version",
+        "format",
+        "model_file",
+        "quantized_file",
+        "model_sha256",
+        "quantized_sha256",
+        "weights",
     }
     assert manifest["format"] == "nemo_automodel.lora_qat"
     assert manifest["model_file"] == "model.safetensors"
@@ -422,7 +444,7 @@ def test_optimizer_export_reload_exact_eval_and_byte_roundtrip(tmp_path, dtype, 
     assert packed["0.weight.scales"].shape == (1, 1)
     assert packed["2.weight.scales"].shape == (32, 1)
     for index in (0, 2):
-        encoded = model[index].weight_fake_quantizer.quantize(model[index].materialize_effective_weight())
+        encoded = model[index].weight_fake_quantizer.quantize(model[index].materialize_merged_weight())
         assert torch.equal(packed[f"{index}.weight.payload"], encoded.payload)
         assert torch.equal(packed[f"{index}.weight.scales"], encoded.scales)
     fresh = _architecture(dtype=dtype).eval()
@@ -444,7 +466,7 @@ def test_optimizer_export_reload_exact_eval_and_byte_roundtrip(tmp_path, dtype, 
 
 @pytest.mark.parametrize("scale_format", ["e8m0", "float32"])
 def test_export_snapshots_packed_storage_before_next_projection(tmp_path, scale_format):
-    from nemo_automodel._transformers.qat_checkpoint import QATCheckpoint
+    from nemo_automodel.components.quantization.qat_checkpoint import QATCheckpoint
 
     model = _patched().eval()
     controller = _controller(scale_format=scale_format)
@@ -515,7 +537,7 @@ def test_subset_merges_untargeted_lora_and_preserves_unrelated_state(tmp_path):
     controller.prepare(model)
     model.eval()
     inputs = torch.randn(3, 32)
-    merged = model[2].materialize_effective_weight().detach()
+    merged = model[2].materialize_merged_weight().detach()
     reference = F.linear(model[1](model[0](inputs)), merged, model[2].bias)
     controller.export(model, tmp_path)
     ordinary = load_file(str(tmp_path / "model.safetensors"))
@@ -530,7 +552,7 @@ def test_subset_merges_untargeted_lora_and_preserves_unrelated_state(tmp_path):
 
 # Cold Torch/Transformers imports exceed the suite's five-second default;
 # keep both the test and child process bounded, as in the resume tests.
-@pytest.mark.timeout(60)
+@pytest.mark.timeout(150)
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_float32_scale_checkpoint_loads_in_fresh_process(tmp_path, dtype):
     torch.manual_seed(53)
@@ -549,7 +571,7 @@ import sys
 import torch
 from torch import nn
 from safetensors.torch import save_file
-from nemo_automodel._transformers.qat import QAT
+from nemo_automodel.components.quantization.qat import QAT
 dtype = getattr(torch, sys.argv[2])
 model = nn.Linear(128, 256, bias=False, dtype=dtype).eval()
 QAT.load_quantized_checkpoint(model, sys.argv[1])
@@ -559,7 +581,10 @@ save_file({"output": model(inputs).detach()}, sys.argv[3])
     output_path = tmp_path / "fresh.safetensors"
     result = subprocess.run(
         [sys.executable, "-c", code, str(tmp_path), str(dtype).removeprefix("torch."), str(output_path)],
-        cwd=Path(__file__).resolve().parents[3], capture_output=True, text=True, timeout=25,
+        cwd=Path(__file__).resolve().parents[3],
+        capture_output=True,
+        text=True,
+        timeout=120,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     actual = load_file(str(output_path))["output"]
@@ -590,7 +615,7 @@ def test_independent_export_controller_merges_untargeted_weights(tmp_path):
     assert [entry["weight_key"] for entry in _manifest(tmp_path)["weights"]] == ["0.weight"]
     fresh = _architecture().eval()
     QAT.load_quantized_checkpoint(fresh, tmp_path)
-    assert torch.equal(fresh[2].weight, model[2].materialize_effective_weight())
+    assert torch.equal(fresh[2].weight, model[2].materialize_merged_weight())
     inputs = torch.randn(2, 32)
     torch.testing.assert_close(fresh(inputs), model(inputs), rtol=1e-6, atol=1e-7)
 
@@ -612,7 +637,7 @@ def test_tied_ordinary_parameters_are_cloned_for_safetensors(tmp_path):
 
 
 def test_checkpoint_owner_preserves_ordinary_state_with_empty_packed_file(tmp_path):
-    from nemo_automodel._transformers.qat_checkpoint import QATCheckpoint
+    from nemo_automodel.components.quantization.qat_checkpoint import QATCheckpoint
 
     model = nn.Linear(32, 32, bias=False)
     model.register_buffer("strided", torch.arange(12).reshape(3, 4).t())
@@ -762,7 +787,9 @@ def test_float32_checkpoint_rejects_corrupt_scales_before_loading(tmp_path, corr
     elif corruption in ("float16", "uint8"):
         packed["0.weight.scales"] = packed["0.weight.scales"].to(getattr(torch, corruption))
     else:
-        packed["0.weight.scales"].fill_({"zero": 0.0, "negative": -1.0, "nan": float("nan"), "inf": float("inf")}[corruption])
+        packed["0.weight.scales"].fill_(
+            {"zero": 0.0, "negative": -1.0, "nan": float("nan"), "inf": float("inf")}[corruption]
+        )
     save_file(packed, str(path))
     _refresh_hash(tmp_path, path.name)
     fresh = _architecture()
@@ -772,10 +799,23 @@ def test_float32_checkpoint_rejects_corrupt_scales_before_loading(tmp_path, corr
     assert all(torch.equal(value, snapshot[key]) for key, value in fresh.state_dict().items())
 
 
-@pytest.mark.parametrize("corruption", [
-    "missing_format", "missing_weight_format", "unknown_field", "version", "bool_version",
-    "traversal", "unsafe_dtype", "layout", "shape", "duplicate_weight", "payload_name", "weight_key",
-])
+@pytest.mark.parametrize(
+    "corruption",
+    [
+        "missing_format",
+        "missing_weight_format",
+        "unknown_field",
+        "version",
+        "bool_version",
+        "traversal",
+        "unsafe_dtype",
+        "layout",
+        "shape",
+        "duplicate_weight",
+        "payload_name",
+        "weight_key",
+    ],
+)
 def test_load_rejects_invalid_metadata_without_mutation(checkpoint, corruption):
     manifest = _manifest(checkpoint)
     if corruption == "missing_format":
@@ -887,11 +927,21 @@ def test_load_rejects_duplicate_json_fields_and_symlink_escape(checkpoint, tmp_p
 
 def _experts(*, deepep=False):
     config = MoEConfig(
-        n_routed_experts=2, n_shared_experts=0, n_activated_experts=1,
-        n_expert_groups=1, n_limited_groups=1, train_gate=False,
-        gate_bias_update_factor=0.0, aux_loss_coeff=0.0, score_func="softmax",
-        route_scale=1.0, dim=32, inter_dim=32, moe_inter_dim=64,
-        norm_topk_prob=True, dtype=torch.float32,
+        n_routed_experts=2,
+        n_shared_experts=0,
+        n_activated_experts=1,
+        n_expert_groups=1,
+        n_limited_groups=1,
+        train_gate=False,
+        gate_bias_update_factor=0.0,
+        aux_loss_coeff=0.0,
+        score_func="softmax",
+        route_scale=1.0,
+        dim=32,
+        inter_dim=32,
+        moe_inter_dim=64,
+        norm_topk_prob=True,
+        dtype=torch.float32,
     )
     module = GroupedExpertsDeepEP(config) if deepep else GroupedExperts(config)
     with torch.no_grad():
@@ -901,9 +951,14 @@ def _experts(*, deepep=False):
 
 
 @pytest.mark.parametrize("deepep", [False, True])
-@pytest.mark.parametrize("format, block, scale_format", [
-    ("fp8", (32, 32), "e8m0"), ("mxfp4", (1, 32), "e8m0"), ("fp8", (32, 32), "float32"),
-])
+@pytest.mark.parametrize(
+    "format, block, scale_format",
+    [
+        ("fp8", (32, 32), "e8m0"),
+        ("mxfp4", (1, 32), "e8m0"),
+        ("fp8", (32, 32), "float32"),
+    ],
+)
 def test_grouped_export_canonical_axes_and_reload_without_lora(tmp_path, deepep, format, block, scale_format):
     base = _experts(deepep=deepep)
     model = nn.ModuleDict({"experts": patch_moe_module(base, dim=4, alpha=8)})
@@ -912,9 +967,11 @@ def test_grouped_export_canonical_axes_and_reload_without_lora(tmp_path, deepep,
     with torch.no_grad():
         experts.lora_gate_and_up_B.normal_(std=0.1)
         experts.lora_down_B.normal_(std=0.1)
-    controller = QAT(QATConfig(
-        target_modules=("experts",), weight=WeightQuantizationConfig(format, block, scale_format=scale_format)
-    ))
+    controller = QAT(
+        QATConfig(
+            target_modules=("experts",), weight=WeightQuantizationConfig(format, block, scale_format=scale_format)
+        )
+    )
     controller.prepare(model)
     model.eval()
     before = {key: value.clone() for key, value in model.state_dict().items()}
@@ -925,9 +982,9 @@ def test_grouped_export_canonical_axes_and_reload_without_lora(tmp_path, deepep,
         ("gate_and_up_projs", "lora_gate_and_up_A", "lora_gate_and_up_B"),
         ("down_projs", "lora_down_A", "lora_down_B"),
     ):
-        canonical = (
-            getattr(experts, weight) + experts.scale * (getattr(experts, a) @ getattr(experts, b))
-        ).transpose(-2, -1)
+        canonical = (getattr(experts, weight) + experts.scale * (getattr(experts, a) @ getattr(experts, b))).transpose(
+            -2, -1
+        )
         expected = experts.weight_fake_quantizer(canonical).transpose(-2, -1)
         assert torch.equal(getattr(fresh["experts"], weight), expected)
     manifest = _manifest(tmp_path)
@@ -938,10 +995,12 @@ def test_grouped_export_canonical_axes_and_reload_without_lora(tmp_path, deepep,
 
 
 def test_untargeted_grouped_lora_is_merged_in_original_storage_order(tmp_path):
-    model = nn.ModuleDict({
-        "dense": _patched(),
-        "experts": patch_moe_module(_experts(), dim=4, alpha=8),
-    })
+    model = nn.ModuleDict(
+        {
+            "dense": _patched(),
+            "experts": patch_moe_module(_experts(), dim=4, alpha=8),
+        }
+    )
     experts = model["experts"]
     with torch.no_grad():
         experts.lora_gate_and_up_B.normal_(std=0.1)
@@ -995,3 +1054,30 @@ def test_existing_dtensor_is_rejected_for_prepare_export_and_load(tmp_path):
             QAT.load_quantized_checkpoint(fresh, tmp_path)
     finally:
         dist.destroy_process_group()
+
+
+def test_narrower_rules_reject_stale_quantizers_before_mutation():
+    model = _controller().prepare(_patched())
+    original = model[0].weight_fake_quantizer
+    with pytest.raises(ValueError, match="2: attached quantizer is outside"):
+        _one_rule("0").prepare(model)
+    assert model[0].weight_fake_quantizer is original
+
+
+def test_export_rejects_autocast_before_merging(tmp_path):
+    controller = _controller()
+    model = controller.prepare(_patched()).eval()
+    with torch.autocast("cpu", dtype=torch.bfloat16), pytest.raises(ValueError, match="autocast"):
+        controller.export(model, tmp_path)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("index", [0, 2])
+def test_export_rejects_reconstruction_overflow_before_writing(tmp_path, index):
+    controller = _controller()
+    model = controller.prepare(_patched()).eval()
+    with torch.no_grad():
+        model[index].weight.fill_(torch.finfo(torch.float32).max)
+    with pytest.raises(ValueError, match="overflow"):
+        controller.export(model, tmp_path)
+    assert not list(tmp_path.iterdir())

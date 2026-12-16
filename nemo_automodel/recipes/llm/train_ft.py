@@ -1103,16 +1103,6 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             return None, None, None
 
         qat_cfg = cfg.qat
-        qat_config = qat_cfg.get("qat_config", None)
-        if qat_config is None:
-            qat_config = qat_cfg.get("quantizer", None)
-        if isinstance(qat_config, ConfigNode):
-            qat_config = qat_config.instantiate()
-        if isinstance(qat_config, QATConfig) and qat_config.is_weight_qat:
-            if qat_cfg.get("fake_quant_after_n_steps", 0) != 0:
-                raise ValueError("LoRA QAT requires fake_quant_after_n_steps=0")
-            return None, None, None
-
         from nemo_automodel.components.quantization.qat import (
             get_disable_fake_quant_fn,
             get_enable_fake_quant_fn,

@@ -47,6 +47,9 @@ model:
       num_nextn_predict_layers: 0
       use_cache: false
   load_base_model: true
+  moe_overrides:
+    gate_bias_update_factor: 0.0
+    force_e_score_correction_bias: true
   dtype: bfloat16
   trust_remote_code: false
   use_liger_kernel: false
@@ -109,25 +112,24 @@ dataset:
   _target_: nemo_automodel.components.datasets.llm.hellaswag.HellaSwag
   path_or_dataset: rowan/hellaswag
   split: train
-  num_samples_limit: 64
+  limit_dataset_samples: 8192
   pad_to_max_length: false
-  # HellaSwag has no max_length/seq_length argument; 64 below is padding, not truncation.
   tokenizer:
     _target_: transformers.AutoTokenizer.from_pretrained
     pretrained_model_name_or_path: zai-org/GLM-5.3-Flash
     trust_remote_code: false
 
 packed_sequence:
-  packed_sequence_size: 0
+  packed_sequence_size: 4096
+  packing_strategy: thd
+  max_packs: 64
 
 dataloader:
   _target_: torchdata.stateful_dataloader.StatefulDataLoader
   num_workers: 0
   shuffle: true
   drop_last: true
-  collate_fn:
-    _target_: nemo_automodel.components.datasets.utils.default_collater
-    pad_seq_len_divisible: 64
+  collate_fn: nemo_automodel.components.datasets.utils.packed_sequence_thd_collater
 
 optimizer:
   _target_: torch.optim.AdamW

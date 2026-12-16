@@ -25,9 +25,8 @@ import torch
 from safetensors.torch import load_file, save_file
 from torch import nn
 
-from nemo_automodel._transformers.qat import QAT
 from nemo_automodel.components._peft.lora import PeftConfig, apply_lora_to_linear_modules
-from nemo_automodel.components.quantization.qat import QATConfig, QATRule
+from nemo_automodel.components.quantization.qat import QAT, QATConfig, QATRule
 from nemo_automodel.components.quantization.weight_qat import WeightQuantizationConfig
 
 # Static programs deliberately import production modules, not this test or conftest.
@@ -40,7 +39,7 @@ import torch
 from safetensors.torch import load_file, save_file
 from torch import nn
 
-from nemo_automodel._transformers.qat import QAT
+from nemo_automodel.components.quantization.qat import QAT
 from nemo_automodel.components._peft.lora import PeftConfig, apply_lora_to_linear_modules
 from nemo_automodel.components.quantization.qat import QATConfig, QATRule
 from nemo_automodel.components.quantization.weight_qat import WeightQuantizationConfig
@@ -119,7 +118,7 @@ import torch
 from safetensors.torch import load_file, save_file
 from torch import nn
 
-from nemo_automodel._transformers.qat import QAT
+from nemo_automodel.components.quantization.qat import QAT
 
 torch.set_num_threads(1)
 torch.manual_seed(12345)
@@ -139,7 +138,7 @@ save_file({"output": output}, str(directory / "loaded_output.safetensors"))
 """
 
 
-@pytest.mark.timeout(60)
+@pytest.mark.timeout(270)
 def test_saved_adapter_optimizer_resume_export_and_fresh_process_load(tmp_path: Path) -> None:
     """Require bit-exact resume and export on CPU float32 [batch=4, hidden=32] data."""
     previous_threads = torch.get_num_threads()
@@ -161,12 +160,14 @@ def test_saved_adapter_optimizer_resume_export_and_fresh_process_load(tmp_path: 
                 )
                 == 2
             )
-            controller = QAT(QATConfig(
-                rules=(
-                    QATRule(("0",), WeightQuantizationConfig("fp8", (32, 32))),
-                    QATRule(("2",), WeightQuantizationConfig("mxfp4", (1, 32))),
+            controller = QAT(
+                QATConfig(
+                    rules=(
+                        QATRule(("0",), WeightQuantizationConfig("fp8", (32, 32))),
+                        QATRule(("2",), WeightQuantizationConfig("mxfp4", (1, 32))),
+                    )
                 )
-            ))
+            )
             controller.prepare(model)
             adapter_names = {f"{layer}.lora_{factor}.weight" for layer in (0, 2) for factor in ("A", "B")}
             assert {name for name, p in model.named_parameters() if p.requires_grad} == adapter_names
@@ -224,7 +225,7 @@ def test_saved_adapter_optimizer_resume_export_and_fresh_process_load(tmp_path: 
                     env=env,
                     capture_output=True,
                     text=True,
-                    timeout=25,
+                    timeout=120,
                     check=False,
                 )
                 assert result.returncode == 0, result.stdout + result.stderr

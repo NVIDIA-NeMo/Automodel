@@ -33,11 +33,10 @@ from safetensors.torch import load_file
 from torch import nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
-from nemo_automodel._transformers.qat import QAT
 from nemo_automodel.components._peft.lora import LinearLoRA, PeftConfig, apply_lora_to_linear_modules
 from nemo_automodel.components._peft.lora_experts import GroupedExpertsLoRA
 from nemo_automodel.components.models.common import BackendConfig
-from nemo_automodel.components.quantization.qat import QATConfig, QATRule
+from nemo_automodel.components.quantization.qat import QAT, QATConfig, QATRule
 from nemo_automodel.components.quantization.weight_qat import WeightFakeQuantizer, WeightQuantizationConfig
 
 # Full-model initialization, two backwards and serialization exceed the 5s unit

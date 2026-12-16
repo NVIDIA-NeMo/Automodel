@@ -273,7 +273,19 @@ class LinearLoRA(nn.Linear):
         return weight_norm.detach()
 
     def materialize_effective_weight(self) -> torch.Tensor:
-        """Return the differentiable dense weight represented by this LoRA layer.
+        """Return the forward weight, including QAT for absorbed attention projections."""
+        if self.weight_fake_quantizer is None:
+            return self.materialize_merged_weight()
+        if self._lora_token_gate is not None:
+            raise ValueError("LoRA weight fake quantization does not support per-token adapter gating")
+        if any(isinstance(t, DTensor) for t in (self.weight, self.bias, self.lora_A.weight, self.lora_B.weight)):
+            raise NotImplementedError("LoRA weight fake quantization does not support DTensor inputs or weights")
+        if torch.is_autocast_enabled("cpu") or torch.is_autocast_enabled("cuda"):
+            raise ValueError("LoRA weight fake quantization does not support CPU or CUDA autocast")
+        return self.weight_fake_quantizer(self.materialize_merged_weight())
+
+    def materialize_merged_weight(self) -> torch.Tensor:
+        """Return the differentiable dense weight before fake quantization for export.
 
         Returns:
             Tensor of shape [out_features, in_features] containing the frozen base
@@ -358,21 +370,14 @@ class LinearLoRA(nn.Linear):
         if x is None:
             raise TypeError("LoRA forward requires an input tensor")
         if self.weight_fake_quantizer is not None:
-            if self._lora_token_gate is not None:
-                raise ValueError("LoRA weight fake quantization does not support per-token adapter gating")
-            if any(isinstance(t, DTensor) for t in (x, self.weight, self.bias, self.lora_A.weight, self.lora_B.weight)):
+            if isinstance(x, DTensor):
                 raise NotImplementedError("LoRA weight fake quantization does not support DTensor inputs or weights")
-            if torch.is_autocast_enabled("cpu") or torch.is_autocast_enabled("cuda"):
-                raise ValueError("LoRA weight fake quantization does not support CPU or CUDA autocast")
             if any(t.dtype != x.dtype for t in (self.weight, self.lora_A.weight, self.lora_B.weight)):
                 raise ValueError(
                     "LoRA weight fake quantization requires activation dtype to match base and LoRA A/B dtypes "
                     "so forward and exported effective weights use the same merge dtype"
                 )
-            effective_weight = self.materialize_effective_weight()
-            return tp_linear_forward(
-                x, self.weight_fake_quantizer(effective_weight), self.bias, mm_for_2d_compile=False
-            )
+            return tp_linear_forward(x, self.materialize_effective_weight(), self.bias, mm_for_2d_compile=False)
 
         # pylint: disable=C0115,C0116
         # If LinearLoRA is used to monkey-patch a nn.Linear module, we want to use nn.Linear's

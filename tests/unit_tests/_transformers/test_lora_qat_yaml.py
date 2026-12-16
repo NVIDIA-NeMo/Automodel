@@ -20,10 +20,9 @@ from pathlib import Path
 
 import pytest
 
-from nemo_automodel._transformers.qat import QAT
 from nemo_automodel.components._peft.lora import PeftConfig
 from nemo_automodel.components.config.loader import ConfigNode, load_yaml_config
-from nemo_automodel.components.quantization.qat import QATConfig, QATRule
+from nemo_automodel.components.quantization.qat import QAT, QATConfig, QATRule
 from nemo_automodel.components.quantization.weight_qat import WeightQuantizationConfig
 
 EXAMPLES = Path(__file__).resolve().parents[3] / "examples/llm_finetune"
@@ -176,7 +175,8 @@ def test_example_keeps_single_rank_bf16_smoke_test_settings() -> None:
     assert cfg.distributed.get("pp_size", 1) == cfg.distributed.get("ep_size", 1) == 1
     assert cfg.distributed.activation_checkpointing is False
     assert cfg.compile.enabled is False
-    assert cfg.packed_sequence.packed_sequence_size == 0
+    assert cfg.packed_sequence.packed_sequence_size == 4096
+    assert cfg.packed_sequence.packing_strategy == "neat"
     assert cfg.checkpoint.enabled is False
     assert cfg.get("fp8", None) is None
     assert cfg.get("quantization", None) is None
@@ -215,12 +215,14 @@ def test_full_model_recipe_snapshot(
     assert raw["model"]["config"]["_target_"] == config_target
     assert cfg.model.config.pretrained_model_name_or_path == cfg.model.config.name_or_path == model_id
     assert cfg.model.load_base_model is True
+    assert cfg.model.moe_overrides.gate_bias_update_factor == 0.0
+    assert cfg.model.moe_overrides.force_e_score_correction_bias is True
     assert cfg.model.dtype == "bfloat16"
     assert cfg.model.trust_remote_code is False
     assert cfg.model.use_liger_kernel is False
     assert cfg.model.attn_implementation == "sdpa"
     assert cfg.model.backend.dispatcher == cfg.model.backend.experts == "torch"
-    assert cfg.model.backend.attn == "sdpa"
+    assert cfg.model.backend.attn == ("tilelang" if model_id.startswith("deepseek-ai/") else "sdpa")
     assert cfg.model.backend.linear == "torch"
     assert cfg.model.backend.rms_norm == "torch_fp32"
     assert cfg.model.backend.rope_fusion is False
@@ -258,7 +260,9 @@ def test_full_model_recipe_snapshot(
     assert cfg.checkpoint.dequantize_base_checkpoint is True
     assert cfg.checkpoint.save_consolidated is False
     assert cfg.compile.enabled is False
-    assert cfg.packed_sequence.packed_sequence_size == 0
+    assert cfg.packed_sequence.packed_sequence_size == 4096
+    assert cfg.packed_sequence.packing_strategy == "thd"
+    assert cfg.packed_sequence.max_packs == world * cfg.step_scheduler.max_steps
     assert cfg.dist_env.backend == "nccl"
     assert cfg.dist_env.timeout_minutes == 10
     assert raw["dataset"]["_target_"] == "nemo_automodel.components.datasets.llm.hellaswag.HellaSwag"
@@ -273,12 +277,12 @@ def test_full_model_recipe_snapshot(
     dataset_config = HellaSwagConfig(**dataset_kwargs)
     assert dataset_config.path_or_dataset == "rowan/hellaswag"
     assert dataset_config.split == "train"
-    assert dataset_config.num_samples_limit == 64
+    assert dataset_config.limit_dataset_samples == 8192
     assert dataset_config.pad_to_max_length is False
     assert cfg.dataloader.num_workers == 0
     assert cfg.dataloader.shuffle is True
     assert cfg.dataloader.drop_last is True
-    assert cfg.dataloader.collate_fn.pad_seq_len_divisible == 64
+    assert raw["dataloader"]["collate_fn"] == "nemo_automodel.components.datasets.utils.packed_sequence_thd_collater"
     assert raw["optimizer"]["_target_"] == "torch.optim.AdamW"
     assert cfg.optimizer.lr == 1e-5
     assert cfg.optimizer.weight_decay == 0.0

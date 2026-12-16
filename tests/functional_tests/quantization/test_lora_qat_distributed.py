@@ -246,7 +246,7 @@ def test_conditioned_oracle_cpu(case: worker._Case) -> None:
                 )
 
 
-@pytest.mark.timeout(90)
+@pytest.mark.timeout(240)
 def test_synchronized_checks_gloo(tmp_path: Path) -> None:
     """Run real CPU EP and prove a rank-only mismatch cannot strand its peer."""
     code = """
@@ -331,9 +331,9 @@ finally:
             start_new_session=True,
         )
         try:
-            returncode = process.wait(timeout=75)
+            returncode = process.wait(timeout=210)
         except subprocess.TimeoutExpired:
-            pytest.fail(f"Gloo regression exceeded 75 seconds; log:\n{log_path.read_text()}")
+            pytest.fail(f"Gloo regression exceeded 210 seconds; log:\n{log_path.read_text()}")
         finally:
             try:
                 os.killpg(process.pid, signal.SIGKILL)

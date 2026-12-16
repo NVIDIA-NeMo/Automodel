@@ -167,7 +167,8 @@ CUDA_VISIBLE_DEVICES=0 uv run --no-sync automodel examples/llm_finetune/qwen/qwe
 ```
 
 Qwen needs access to `Qwen/Qwen3-0.6B` and `rajpurkar/squad`. It uses 64 samples,
-answer-only supervision, left truncation at 512 tokens, BF16, and HF SDPA.
+answer-only supervision, left truncation at 512 tokens, and BF16 HF SDPA.
+NEAT packing combines samples into 4096-token sequences.
 Keep this recipe at one process; its FSDP2 path skips sharding. `--no-sync` does
 not install missing dependencies. For local weights, update both
 `model.pretrained_model_name_or_path` and
@@ -191,11 +192,10 @@ Both recipes use rank-4/alpha-8 LoRA, BF16 base/adapters, zero dropout, QAT from
 step zero, and activation checkpointing. Keep DoRA, Triton/memory-efficient LoRA,
 compilation, TE FP8, and autocast off.
 
-They request 64 HellaSwag training examples, local batch 1/global batch 32, and
-two optimizer steps. Padding to a multiple of 64 **does not truncate to 64
-tokens**; HellaSwag has no `seq_length` / `max_length` argument. These are not
-native chat-format or quality benchmarks. Validation and checkpoint output are
-disabled.
+Both recipes pack up to 8192 HellaSwag examples into 64 THD sequences of
+4096 tokens for two optimizer steps at local batch 1 and global batch 32.
+DeepSeek uses TileLang attention for packed training. GLM uses SDPA.
+Validation and checkpoint output are disabled.
 
 ### Distributed Launch Requirements
 
@@ -236,7 +236,7 @@ distributed collectives, memory fit, or model quality.
 
 ## Reference Export Is Local-Only
 
-The runtime controller is `nemo_automodel._transformers.qat.QAT(config)`:
+The runtime controller is `nemo_automodel.components.quantization.qat.QAT(config)`:
 use `prepare(model)`, `export(model, directory)`, and
 `QAT.load_quantized_checkpoint(model, directory)`. `QATConfig.build()` resolves
 the configuration; it does not prepare or export a model.
@@ -265,7 +265,7 @@ from copy import deepcopy
 import torch.distributed as dist
 
 from nemo_automodel import NeMoAutoModelForCausalLM
-from nemo_automodel._transformers.qat import QAT
+from nemo_automodel.components.quantization.qat import QAT
 from nemo_automodel.components.config.loader import load_yaml_config
 from nemo_automodel.recipes.llm.train_ft import TrainFinetuneRecipeForNextTokenPrediction
 

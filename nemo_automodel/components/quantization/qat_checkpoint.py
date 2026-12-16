@@ -25,7 +25,7 @@ import json
 from dataclasses import asdict, dataclass, fields
 from itertools import chain
 from pathlib import Path
-from typing import Literal, TypeAlias
+from typing import Literal, TypeAlias, TypeGuard
 
 import torch
 from torch import nn
@@ -141,6 +141,16 @@ def _unique_json_object(pairs: list[tuple[str, _JSONValue]]) -> dict[str, _JSONV
     return result
 
 
+def _digest(value: _JSONValue, key: str) -> str:
+    if not isinstance(value, str) or len(value) != 64 or any(c not in "0123456789abcdef" for c in value):
+        raise ValueError(f"invalid {key}")
+    return value
+
+
+def _is_shape(value: _JSONValue) -> TypeGuard[list[int]]:
+    return isinstance(value, list) and all(type(size) is int and size > 0 for size in value)
+
+
 def _read_manifest(directory: Path) -> _Manifest:
     """Parse exact metadata fields, safe dtypes, canonical layouts, and fixed filenames."""
     raw = json.loads(_checkpoint_path(directory, _MANIFEST_FILE).read_text(), object_pairs_hook=_unique_json_object)
@@ -149,10 +159,8 @@ def _read_manifest(directory: Path) -> _Manifest:
         raise ValueError("unsupported checkpoint format or schema_version")
     if raw["model_file"] != _MODEL_FILE or raw["quantized_file"] != _QUANTIZED_FILE:
         raise ValueError("checkpoint filenames must be model.safetensors and quantized.safetensors")
-    for key in ("model_sha256", "quantized_sha256"):
-        digest = raw[key]
-        if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
-            raise ValueError(f"invalid {key}")
+    model_digest = _digest(raw["model_sha256"], "model_sha256")
+    quantized_digest = _digest(raw["quantized_sha256"], "quantized_sha256")
     if not isinstance(raw["weights"], list):
         raise ValueError("weights metadata must be a list")
     weights = []
@@ -173,14 +181,17 @@ def _read_manifest(directory: Path) -> _Manifest:
         if not isinstance(entry["dtype"], str) or entry["dtype"] not in _DTYPES:
             raise ValueError(f"{key}: unsupported dtype")
         shape = entry["shape"]
-        if not isinstance(shape, list) or any(type(size) is not int or size <= 0 for size in shape):
+        if not _is_shape(shape):
             raise ValueError(f"{key}: invalid canonical shape")
+        layout: Literal["out_in", "experts_in_out"]
         if entry["layout"] == "out_in":
+            layout = "out_in"
             valid = len(shape) == 2 and key.split(".")[-1] == "weight"
         elif entry["layout"] == "experts_in_out":
+            layout = "experts_in_out"
             valid = len(shape) == 3 and key.split(".")[-1] in ("gate_and_up_projs", "down_projs")
         else:
-            valid = False
+            raise ValueError(f"{key}: invalid shape/layout/weight key combination")
         if not valid:
             raise ValueError(f"{key}: invalid shape/layout/weight key combination")
         # Version 1 originally omitted scale_format; absence means E8M0.
@@ -189,27 +200,28 @@ def _read_manifest(directory: Path) -> _Manifest:
         if isinstance(entry["config"], dict) and "scale_format" in entry["config"]:
             config_fields.add("scale_format")
         config = _json_fields(entry["config"], config_fields, "weight config")
-        if not isinstance(config["block_size"], list):
+        block = config["block_size"]
+        if not _is_shape(block) or len(block) != 2:
             raise ValueError(f"{key}: block_size must be an explicit pair")
-        weight_config = WeightQuantizationConfig(
-            format=config["format"],
-            block_size=tuple(config["block_size"]),
-            scale_format=config.get("scale_format", "e8m0"),
-        )
+        fmt = config["format"]
+        scale_format = config.get("scale_format", "e8m0")
+        if not isinstance(fmt, str) or fmt not in ("fp8", "mxfp4"):
+            raise ValueError(f"{key}: unsupported format")
+        if not isinstance(scale_format, str) or scale_format not in ("e8m0", "float32"):
+            raise ValueError(f"{key}: unsupported scale_format")
+        weight_config = WeightQuantizationConfig(format=fmt, block_size=(block[0], block[1]), scale_format=scale_format)
         weights.append(
             _WeightMetadata(
                 weight_key=key,
                 dtype=entry["dtype"],
                 shape=tuple(shape),
-                layout=entry["layout"],
+                layout=layout,
                 config=weight_config,
-                payload=entry["payload"],
-                scales=entry["scales"],
+                payload=key + ".payload",
+                scales=key + ".scales",
             )
         )
-    return _Manifest(
-        1, _FORMAT, _MODEL_FILE, _QUANTIZED_FILE, raw["model_sha256"], raw["quantized_sha256"], tuple(weights)
-    )
+    return _Manifest(1, _FORMAT, _MODEL_FILE, _QUANTIZED_FILE, model_digest, quantized_digest, tuple(weights))
 
 
 class QATCheckpoint:
@@ -263,6 +275,8 @@ class QATCheckpoint:
         metadata = []
         for projection in quantized:
             key, encoded = projection.weight_key, projection.encoded
+            # A finite weight can round beyond the reconstruction dtype. Fail before writing any files.
+            encoded.dequantize(dtype=projection.dtype)
             payload, scales = key + ".payload", key + ".scales"
             packed[payload] = encoded.payload.detach().cpu().contiguous().clone()
             packed[scales] = encoded.scales.detach().cpu().contiguous().clone()

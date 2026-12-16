@@ -392,15 +392,13 @@ class GroupedExpertsLoRA(GroupedExperts):
                     if self.config.apply_router_weight_after_down
                     else x.shape
                 )
-                y = (
-                    torch.zeros(output_shape, dtype=torch.float32, device=x.device)
-                    + (
-                        x.sum(dtype=torch.float32)
-                        + weights.sum(dtype=torch.float32)
-                        + gate_and_up_projs.sum(dtype=torch.float32)
-                        + down_projs.sum(dtype=torch.float32)
-                    )
-                    * 0.0
+                # Multiplication saves the zero tensor for backward. This forces
+                # checkpoint replay of the EP gathers on idle ranks too.
+                y = torch.zeros(output_shape, dtype=torch.float32, device=x.device) * (
+                    x.sum(dtype=torch.float32)
+                    + weights.sum(dtype=torch.float32)
+                    + gate_and_up_projs.sum(dtype=torch.float32)
+                    + down_projs.sum(dtype=torch.float32)
                 )
                 if post_expert_output is not None or per_expert_output is not None:
                     output2 = x.new_zeros((1, x.size(1)))
