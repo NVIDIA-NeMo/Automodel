@@ -293,7 +293,7 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
 
         Raises:
             ValueError: If ``build_vision_tower`` is set and the configuration has no ``vision_config``, or
-                ``indexer_loss_coeff`` is negative or set without sparse attention (``index_topk``).
+                ``indexer_loss_coeff`` is negative.
         """
         super().__init__()
         if build_vision_tower and not config.vision_config:
@@ -325,8 +325,6 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
         if indexer_loss_coeff is not None and indexer_loss_coeff < 0:
             raise ValueError(f"Nemotron 4 indexer_loss_coeff must not be negative, got {indexer_loss_coeff}")
         if indexer_loss_coeff:
-            if text_config.index_topk is None:
-                raise ValueError("The Nemotron 4 indexer loss (indexer_loss_coeff) needs sparse attention (index_topk)")
             for module in self.modules():
                 if isinstance(module, Nemotron4Indexer):
                     module.enable_loss(indexer_loss_coeff, indexer_use_sparse_loss)

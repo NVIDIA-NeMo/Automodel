@@ -179,9 +179,10 @@ the last stage holds the prediction block and the recipe needs `MaskedCrossEntro
 
 ### Sparse attention
 
-A checkpoint with `index_topk` in its config runs sparse attention: in every attention, an indexer scores the
-visible keys of each query and the query attends to the `index_topk` highest, the same keys for all heads. A
-document of at most `index_topk` tokens attends to all its earlier tokens, as without the indexer.
+Every model of the family runs sparse attention: in every attention, an indexer scores the visible keys of each
+query and the query attends to the `index_topk` highest, the same keys for all heads. A document of at most
+`index_topk` tokens attends to all its earlier tokens. `index_topk` comes from the checkpoint config, and a config
+without it is rejected.
 
 - `attn: fa4` is the path for training. A row longer than `index_topk` goes to the FlashAttention 4 route kernel
   with the key positions the indexer selected: one byte per query and key for all heads, and no score matrix. It
@@ -190,9 +191,7 @@ document of at most `index_topk` tokens attends to all its earlier tokens, as wi
   of the row length either.
 - `attn: sdpa` turns the selected keys into a boolean mask of queries by keys. It is the CPU and FP32 reference
   that the tests and the parity checks against the Hugging Face implementation use; no recipe uses it.
-- With `attn: te`, every document must be at most `index_topk` tokens; a longer document needs `attn: fa4`. An
-  unpacked row that is too long raises an error that says so; a packed row with a document that is too long stops
-  with a CUDA device-side assertion that does not name the cause.
+- Any other `attn` value is rejected when the model is built.
 - The indexer weights are frozen unless `indexer_loss_coeff` is set on the model. With a positive coefficient the
   indexer trains on the KL divergence between its key distribution and the attention's own, summed over the
   attention layers and added to the language-model loss with that coefficient; `indexer_use_sparse_loss: true`

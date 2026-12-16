@@ -38,7 +38,7 @@ from nemo_automodel.components.models.qwen3_8_flash_next.fa4_qsa import fa4_spar
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.megatron.moe_utils import MoEAuxLossAutoScaler
 
-_ATTENTION_BACKENDS = ("sdpa", "fa4", "te")
+_ATTENTION_BACKENDS = ("sdpa", "fa4")
 # Queries the indexer scores at a time: the transient scores are [batch, chunk, sequence] in FP32, and those of
 # the indexer loss [batch, heads, chunk, sequence].
 _INDEXER_QUERY_CHUNK = 1024
@@ -392,15 +392,13 @@ def _hidden_keys(
 class Nemotron4Attention(nn.Module):
     """Causal grouped-query attention without positional encoding.
 
-    With ``index_topk`` in the config the attention is sparse: in a row longer than ``index_topk`` every query
-    attends only the keys that ``Nemotron4Indexer`` selects for it. A shorter row is dense attention.
+    The attention is sparse: in a row longer than ``index_topk`` every query attends only the keys that
+    ``Nemotron4Indexer`` selects for it. A row of at most ``index_topk`` tokens keeps every visible key and runs
+    the dense kernel call.
 
     ``attn='fa4'`` hands the selected key positions to the FlashAttention 4 route kernel, which holds one byte
     per query and key for all heads and no score matrix: the path for training. ``attn='sdpa'`` turns them into
-    a boolean mask of shape [batch, sequence, sequence] and is the CPU and FP32 reference. ``attn='te'`` takes
-    no key set: it runs a sparse-attention config while no query can have more than ``index_topk`` visible
-    keys (rows of one document no longer than ``index_topk``, packed rows whose documents are all that short),
-    refuses anything else and never runs a longer document densely.
+    a boolean mask of shape [batch, sequence, sequence] and is the CPU and FP32 reference.
 
     With the indexer loss enabled (``Nemotron4Indexer.enable_loss``) a training forward attaches the loss to
     the output through ``MoEAuxLossAutoScaler``: the backward pass of the language-model loss then also runs
@@ -435,7 +433,7 @@ class Nemotron4Attention(nn.Module):
             self.head_dim**-0.5,
             num_gqa_groups=self.num_kv_heads,
         )
-        self.indexer = None if config.index_topk is None else Nemotron4Indexer(config, dtype)
+        self.indexer = Nemotron4Indexer(config, dtype)
 
     def forward(
         self,
@@ -457,9 +455,7 @@ class Nemotron4Attention(nn.Module):
         """
         batch, sequence, _ = hidden_states.shape
         indexer_input = hidden_states
-        train_indexer = (
-            self.indexer is not None and self.indexer.loss_coeff > 0 and self.training and torch.is_grad_enabled()
-        )
+        train_indexer = self.indexer.loss_coeff > 0 and self.training and torch.is_grad_enabled()
         query = self.q_proj(hidden_states).view(batch, sequence, self.num_heads, self.head_dim)
         key = self.k_proj(hidden_states).view(batch, sequence, self.num_kv_heads, self.head_dim)
         value = self.v_proj(hidden_states).view(batch, sequence, self.num_kv_heads, self.head_dim)
@@ -490,18 +486,7 @@ class Nemotron4Attention(nn.Module):
             key = gather_sequence(key, cp)[:, :, first:last]
             value = gather_sequence(value, cp)[:, :, first:last]
             sequence = query.shape[1]
-        sparse = self.indexer is not None and sequence > self.indexer.index_topk
-        if sparse and attn == "te":
-            refusal = (
-                f"Nemotron 4 sparse attention keeps {self.indexer.index_topk} keys per query, which attn='te' "
-                "cannot do for a document longer than that; use attn: fa4"
-            )
-            if rows is None:
-                raise ValueError(refusal)
-            # Document lengths from the alternating start and end offsets; checked on the device, without a
-            # host synchronization.
-            torch._assert_async((rows.offsets[1::2] - rows.offsets[:-1:2] <= self.indexer.index_topk).all(), refusal)
-            sparse = False
+        sparse = sequence > self.indexer.index_topk
         selected = self.indexer(indexer_input, attention_mask, rows) if sparse else None
         indexer_loss = None
         if train_indexer:
@@ -528,9 +513,6 @@ class Nemotron4Attention(nn.Module):
             elif attn == "sdpa":
                 args = preprocess_args_and_kwargs_for_attn(query, key, value, mask.unsqueeze(1), attn)
             else:
-                if attn == "te":
-                    # Transformer Engine takes the segment offsets with token-major tensors.
-                    query, key, value = query.flatten(0, 1), key.flatten(0, 1), value.flatten(0, 1)
                 # The row length bounds every segment, so no host value is read for the longest one.
                 args = preprocess_args_and_kwargs_for_attn(
                     query, key, value, None, attn, cu_seqlens=rows.offsets, max_seqlen=sequence

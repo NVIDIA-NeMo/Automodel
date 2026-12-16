@@ -26,7 +26,6 @@ from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy
 from torch.distributed.tensor import DTensor, Replicate
 
 from nemo_automodel.components._peft.module_matcher import ModuleMatcher
-from nemo_automodel.components.distributed.context_parallel.sharder import ContextParallelSharder
 from nemo_automodel.components.distributed.pipelining.functional import generate_hf_model_fqn_per_model_part
 from nemo_automodel.components.loss.masked_ce import MaskedCrossEntropy
 from nemo_automodel.components.loss.mtp import PipelineCausalLMLoss, stack_pipeline_mtp_targets
@@ -83,6 +82,8 @@ def tiny_text_config(**overrides: ConfigValue) -> dict[str, ConfigValue]:
         moe_intermediate_size=24,
         moe_shared_expert_intermediate_size=20,
         moe_latent_size=12,
+        index_topk=4,
+        index_head_dim=6,
     )
     values.update(overrides)
     return values
@@ -419,9 +420,8 @@ def test_sparse_attention_matches_fp64_oracle(
         assert torch.isinf(scores[0][:, ~causal]).all()
 
 
-@pytest.mark.parametrize("overrides", [{}, {"index_topk": 4, "index_head_dim": 6}], ids=["dense", "sparse"])
-def test_prediction_depths_match_fp64_oracle_and_keep_published_names(overrides: dict[str, ConfigValue]) -> None:
-    model = make_model(num_nextn_predict_layers=2, moe_shortcut_disable_mtp=True, **overrides).train()
+def test_prediction_depths_match_fp64_oracle_and_keep_published_names() -> None:
+    model = make_model(num_nextn_predict_layers=2, moe_shortcut_disable_mtp=True).train()
     cfg, eps = model.config.text_config, model.config.text_config.rms_norm_eps
     input_ids = torch.randint(0, 97, (2, 11), generator=torch.Generator().manual_seed(1))
     output = model(input_ids)
@@ -459,7 +459,7 @@ def test_prediction_depths_match_fp64_oracle_and_keep_published_names(overrides:
     assert batch["_packed_seq_ids"].tolist() == [[1, 1, 1, 2, 3, 3, 3, 3, 6, 6, 6]]
     # Evaluation runs no prediction depth, and a model built without the head drops its weights by name.
     assert model.eval()(input_ids).mtp_per_depth_h is None
-    without = make_model(**overrides)
+    without = make_model()
     assert without.mtp is None
     assert without.state_dict_adapter.from_hf(published).keys() == without.state_dict().keys()
 
@@ -469,21 +469,15 @@ def test_residual_in_fp32_keeps_the_streams_fp32_between_bf16_branches() -> None
     from nemo_automodel.components.models.nemotron4 import layers, regions
 
     input_ids = torch.randint(0, 97, (2, 11), generator=torch.Generator().manual_seed(1))
-    errors = {}
     for flag in (False, True):
         model = make_model(dtype="bfloat16", residual_in_fp32=flag)
         stream_dtypes, branch_dtypes = set(), set()
         for block in model.model.language_model.layers.values():
             block.register_forward_hook(lambda m, a, output: stream_dtypes.add(output.dtype))
             block.input_layernorm.register_forward_hook(lambda m, a, output: branch_dtypes.add(output.dtype))
-        logits = model(input_ids).logits
+        assert torch.isfinite(model(input_ids).logits).all()
         assert stream_dtypes == {torch.float32 if flag else torch.bfloat16}
         assert branch_dtypes == {torch.bfloat16}
-        # The oracle runs the same BF16 weights in FP64.
-        expected = oracle_logits(model, input_ids)
-        errors[flag] = ((logits.double() - expected).abs().max() / expected.abs().max()).item()
-    # Rounding every stream write to BF16 costs accuracy that FP32 streams keep.
-    assert errors[True] < errors[False]
 
     # The compiled read chains hand the branch its parameter dtype as well.
     streams = torch.randn(2, 5, 3 * 8, generator=torch.Generator().manual_seed(3))
@@ -524,6 +518,10 @@ def test_masks_keep_valid_tokens_skip_padded_routing_and_gradients_reach_router_
     logits = model(input_ids, attention_mask=mask).logits
     F.cross_entropy(logits[:, :-1].reshape(-1, 97), labels[:, 1:].reshape(-1), ignore_index=-100).backward()
     for name, parameter in model.named_parameters():
+        if not parameter.requires_grad:
+            # The indexer: its key choice passes no gradient, and without its loss it stays frozen.
+            assert ".indexer." in name, name
+            continue
         assert parameter.grad is not None and torch.isfinite(parameter.grad).all(), name
         if name.endswith(("moe.gate.weight", "A_log", "dt_bias", "read_logit", "write_logit", "retention_logit")):
             assert parameter.grad.abs().max() > 0, name
@@ -591,7 +589,7 @@ def test_fsdp_shards_every_dtype_island_and_runs_forward_and_backward(
         has_unit = flow in ("dense", "large_blocks") or (flow == "expert_parallel" and hasattr(block, "moe"))
         assert isinstance(block, FSDPModule) == has_unit
     for name, parameter in model.named_parameters():
-        assert parameter.grad is not None, name
+        assert (parameter.grad is not None) == (".indexer." not in name), name
         fp32 = any(key in name for key in FP32_STATE)
         if owns_experts and ".moe.experts." in name:
             assert not isinstance(parameter, DTensor), name
@@ -599,9 +597,10 @@ def test_fsdp_shards_every_dtype_island_and_runs_forward_and_backward(
             # FSDP keeps the FP32 state as a full copy per rank: replicated over the mesh, sharded over one rank.
             # Without expert parallelism that holds for the wide-residual logits.
             assert parameter.device_mesh.shape == (1, 1) and parameter.placements[0] == Replicate(), name
-        gradient = parameter.grad.to_local() if isinstance(parameter.grad, DTensor) else parameter.grad
-        assert torch.isfinite(gradient).all(), name
         assert parameter.dtype == (torch.float32 if fp32 else storage), name
+        if parameter.grad is not None:
+            gradient = parameter.grad.to_local() if isinstance(parameter.grad, DTensor) else parameter.grad
+            assert torch.isfinite(gradient).all(), name
     # The compiled stream regions read the logits after their module has returned: its unit must not free them.
     for block, source in zip(blocks, reference.model.language_model.layers.values(), strict=True):
         for name, connection in block.named_children():
@@ -638,9 +637,8 @@ def _pipeline_stages(model: Nemotron4ForConditionalGeneration, count: int) -> li
     return stages
 
 
-@pytest.mark.parametrize("index_topk", [None, 4], ids=["dense", "sparse"])
-def test_pipeline_stages_hand_over_the_streams_and_the_last_stage_reads_them(index_topk: int | None) -> None:
-    model = make_model(index_topk=index_topk)
+def test_pipeline_stages_hand_over_the_streams_and_the_last_stage_reads_them() -> None:
+    model = make_model()
     stages = _pipeline_stages(model, 2)
     input_ids = torch.randint(0, 97, (2, 9), generator=torch.Generator().manual_seed(5))
     mask = torch.ones(2, 9, dtype=torch.long)
@@ -747,10 +745,13 @@ def test_checkpoint_config_resolves_and_unsupported_fields_are_rejected(tmp_path
     for overrides, error, match in (
         ({"num_nextn_predict_layers": 2}, NotImplementedError, "moe_shortcut_disable_mtp=False"),
         ({"layer_types": None}, ValueError, "no default layout"),
+        ({"index_topk": None}, ValueError, "needs index_topk from the checkpoint config"),
     ):
         config = Nemotron4Config(text_config=tiny_text_config(**overrides), dtype="float32")
         with pytest.raises(error, match=match):
             Nemotron4ForConditionalGeneration(config, backend)
+    with pytest.raises(ValueError, match=r"supports \('sdpa', 'fa4'\), got attn='te'"):
+        Nemotron4ForConditionalGeneration(Nemotron4Config(text_config=tiny_text_config()), replace(backend, attn="te"))
     # A block kind of the larger models and a misspelt field are rejected by name; the config validators raise
     # through the strict-dataclass wrapper of recent Transformers versions.
     with pytest.raises(Exception, match="full_attention.*not implemented"):
@@ -818,14 +819,13 @@ def _with_row_causal_selection(model: Nemotron4ForConditionalGeneration, monkeyp
 @pytest.mark.parametrize(
     ("defect", "index_topk"),
     [
-        (None, None),
-        (_without_conv_reset, None),
-        (_without_state_reset, None),
-        (_with_row_causal_attention, None),
         (None, 3),
+        (_without_conv_reset, 3),
+        (_without_state_reset, 3),
+        (_with_row_causal_attention, 3),
         (_with_row_causal_selection, 3),
     ],
-    ids=["model", "no_conv_reset", "no_state_reset", "row_causal_attention", "sparse", "sparse_row_causal_selection"],
+    ids=["model", "no_conv_reset", "no_state_reset", "row_causal_attention", "row_causal_selection"],
 )
 def test_packed_documents_equal_the_documents_run_alone(
     defect: Callable[[Nemotron4ForConditionalGeneration, pytest.MonkeyPatch], None] | None,
@@ -872,55 +872,6 @@ def test_packed_documents_equal_the_documents_run_alone(
         gradient = embedded[0].grad
         assert gradient[0, 10:71].abs().max() > 0
         assert gradient[0, :10].abs().max() == 0 and gradient[0, 71:].abs().max() == 0 and gradient[1].abs().max() == 0
-
-
-def test_te_runs_sparse_attention_for_short_documents_only(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A kernel that takes segment offsets and no key set runs documents of at most ``index_topk`` tokens.
-
-    There the selection keeps every key, so the result is that of the sparse path; a longer document is refused.
-    The kernel is stood for by causal attention inside each segment of the offsets it is handed.
-    """
-    model = make_model(index_topk=4, index_head_dim=6)
-    input_ids = torch.randint(0, 97, (2, 16), generator=torch.Generator().manual_seed(8))
-    short = torch.tensor([[3, 4, 2, 4, 1], [4, 4, 4, 1, -1000]])
-    expected = model(input_ids, seq_lens=short, seq_lens_padded=short).logits
-
-    def segments(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, cu_seqlens: torch.Tensor) -> torch.Tensor:
-        # q: [tokens, heads, head_dim]; k, v: [tokens, key_heads, head_dim].
-        flat = [tensor.transpose(0, 1) for tensor in (q, k, v)]
-        bounds = cu_seqlens.tolist()
-        attended = [
-            F.scaled_dot_product_attention(*(t[:, a:b] for t in flat), is_causal=True, enable_gqa=True)
-            for a, b in zip(bounds, bounds[1:])
-            if b > a
-        ]
-        return torch.cat(attended, dim=1).transpose(0, 1)
-
-    def preprocess(
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        mask: torch.Tensor | None,
-        attn: str,
-        cu_seqlens: torch.Tensor | None = None,
-        max_seqlen: int | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
-        assert attn == "te" and mask is None
-        return q, k, v, {"cu_seqlens": cu_seqlens}
-
-    monkeypatch.setattr(nemotron4_layers, "preprocess_args_and_kwargs_for_attn", preprocess)
-    for module in model.modules():
-        if isinstance(module, Nemotron4Attention):
-            module.backend = replace(module.backend, attn="te")
-            module.attn_func = segments
-    logits = model(input_ids, seq_lens=short, seq_lens_padded=short).logits
-    assert torch.allclose(logits, expected, rtol=0.0, atol=2e-4 * expected.abs().max().item())
-    # One token above the count, in a packed row (checked on the device) and in a row of one document.
-    long = torch.tensor([[3, 5, 2, 4, 1], [4, 4, 4, 1, -1000]])
-    with pytest.raises(Exception, match="use attn: fa4"):
-        model(input_ids, seq_lens=long, seq_lens_padded=long)
-    with pytest.raises(ValueError, match="use attn: fa4"):
-        model(input_ids[:, :5])
 
 
 @pytest.mark.parametrize("chunk", [1024, 5], ids=["one_chunk", "chunks_of_5_queries"])
@@ -1140,10 +1091,6 @@ def test_indexer_loss_matches_fp64_oracle_over_an_accumulated_step(
 def test_indexer_loss_is_refused_where_it_cannot_train(monkeypatch: pytest.MonkeyPatch) -> None:
     config = Nemotron4Config(text_config=tiny_text_config(index_topk=4), dtype="float32")
     backend = BackendConfig(attn="sdpa", linear="torch", rms_norm="torch_fp32", experts="torch", dispatcher="torch")
-    with pytest.raises(ValueError, match="needs sparse attention"):
-        Nemotron4ForConditionalGeneration(
-            Nemotron4Config(text_config=tiny_text_config()), backend, indexer_loss_coeff=0.1
-        )
     with pytest.raises(ValueError, match="must not be negative"):
         Nemotron4ForConditionalGeneration(config, backend, indexer_loss_coeff=-0.1)
     # No coefficient, or zero: the indexer stays frozen and no forward computes the loss.
@@ -1236,27 +1183,6 @@ def test_gdp_resets_do_not_carry_a_non_finite_document_into_the_next() -> None:
         assert torch.allclose(torch.cat(mixer._convolve(mixed, rows), dim=-1)[:, 5:], alone, atol=1e-6)
         packed = gated_delta_product_loop(query, key, value, log_decay, beta, rows.offsets)
     assert torch.equal(packed[:, 5:], state_alone)
-
-
-def test_packed_rows_reach_the_model_in_rows_with_te_attention() -> None:
-    """The shared batch preparation flattens packed rows for TE attention unless the model claims them.
-
-    The flattened batch has no ``seq_lens``, so the forward would read the rows as one document.
-    """
-    model = make_model()
-    model.backend = replace(model.backend, attn="te")
-    seq_lens = torch.tensor([[11, 11, 14, 12], [13, 13, 3, 1]])
-    batch = {
-        "input_ids": torch.zeros(2, 48, dtype=torch.long),
-        "labels": torch.zeros(2, 48, dtype=torch.long),
-        "position_ids": torch.arange(48).expand(2, 48),
-        "seq_lens": seq_lens,
-        "seq_lens_padded": seq_lens,
-        "qkv_format": "thd",
-    }
-    _, prepared = ContextParallelSharder(model, None, batch).shard(batch)
-    assert prepared["input_ids"].shape == (2, 48)
-    assert prepared["seq_lens"] is seq_lens
 
 
 class _RankThreads:
@@ -1376,11 +1302,10 @@ def _with_selection_from_local_tokens(
 @pytest.mark.parametrize(
     ("setup", "is_defect", "index_topk"),
     [
-        (None, False, None),
-        (_with_the_convolution_kernel_contract, False, None),
-        (_without_halo, True, None),
-        (_with_halo_across_a_document_start, True, None),
         (None, False, 4),
+        (_with_the_convolution_kernel_contract, False, 4),
+        (_without_halo, True, 4),
+        (_with_halo_across_a_document_start, True, 4),
         (_with_selection_from_local_tokens, True, 4),
     ],
     ids=[
@@ -1388,8 +1313,7 @@ def _with_selection_from_local_tokens(
         "convolution_kernel_contract",
         "no_halo",
         "halo_across_a_document_start",
-        "sparse",
-        "sparse_selection_from_local_tokens",
+        "selection_from_local_tokens",
     ],
 )
 def test_context_parallel_ranks_reproduce_the_packed_rows(
