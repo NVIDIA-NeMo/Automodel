@@ -1550,8 +1550,10 @@ def test_prediction_depths_under_context_parallelism_equal_the_documents_run_alo
         for index, reference in enumerate(expected_gradients):
             if reference is None:
                 continue
-            summed = sum(result[2 + index] for result in results if result[2 + index] is not None)
-            assert (summed - reference).norm() <= 1e-4 * reference.norm(), index
+            parts = [result[2 + index] for result in results if result[2 + index] is not None]
+            # The ranks' parts can cancel (a stream read weight: 0.007 from parts of 0.03), so the FP32 rounding of
+            # the sum is relative to the parts. The two defects above move a gradient by 0.2 to 1.0 of them.
+            assert (sum(parts) - reference).norm() <= 1e-4 * sum(part.norm() for part in parts), index
 
 
 @pytest.mark.parametrize("defect", [None, "train_the_tokens_without_a_target"])
