@@ -26,11 +26,9 @@ frozen and LoRA experts, with Torch or DeepEP token dispatch.
 
 import logging
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Callable, ClassVar
 
 import torch
-import torch.distributed as dist
-import torch.distributed.nn.functional as dist_nn_f
 import torch.nn as nn
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor
@@ -42,10 +40,8 @@ from nemo_automodel.components.moe.experts import (
     GroupedExperts,
     GroupedExpertsDeepEP,
     GroupedExpertsTE,
-    _apply_bias,
-    _apply_per_expert_output,
-    _apply_router_weight_fp32,
-    _permute_tokens_for_grouped_mm,
+    ProjectionName,
+    _to_local,
 )
 from nemo_automodel.components.moe.layers import MoE
 from nemo_automodel.components.moe.nvfp4_state_dict import ExpertCheckpointLayout
@@ -147,11 +143,6 @@ def validate_packed_expert_topology(
         )
 
 
-def _to_local(t):
-    """Return the local shard of a DTensor, or the tensor unchanged."""
-    return t.to_local() if isinstance(t, DTensor) else t
-
-
 class MXFP4ExpertStorageMixin(PackedParameterProvider):
     """Packed-mxfp4 base-weight storage and grouped GEMM for routed experts.
 
@@ -166,6 +157,9 @@ class MXFP4ExpertStorageMixin(PackedParameterProvider):
     """
 
     _MXFP4_BASE_NAMES: tuple[str, ...] = ("gate_and_up_projs", "down_projs")
+    _casts_bias_to_activation_dtype: ClassVar[bool] = False
+    _placeholder_weights_after_down: ClassVar[bool] = True
+    _placeholder_zeroes_callbacks: ClassVar[bool] = True
 
     def _validate_mxfp4_config(self) -> None:
         """Reject execution modes that the packed expert computation does not implement."""
@@ -239,11 +233,15 @@ class MXFP4ExpertStorageMixin(PackedParameterProvider):
                 scales = DTensor.from_local(scales, param.device_mesh, param.placements)
             self._register_packed_base_weight(name, packed, scales)
 
-    def _mxfp4_base_mm(self, x: torch.Tensor, name: str, offs: torch.Tensor) -> torch.Tensor:
+    def _ep_mesh_carrier(self) -> torch.Tensor:
+        """Return the packed parameter whose DTensor placement gives the expert-parallel mesh."""
+        return self.gate_and_up_projs_packed
+
+    def _base_mm(self, rows: torch.Tensor, name: ProjectionName, offs: torch.Tensor) -> torch.Tensor:
         """Multiply routed activations by a frozen packed base projection.
 
         Args:
-            x: Tensor of shape [tokens, in_dim], grouped contiguously by local expert.
+            rows: Tensor of shape [tokens, in_dim], grouped contiguously by local expert.
             name: Base projection parameter name.
             offs: Int32 tensor of shape [local_experts], holding cumulative token counts.
 
@@ -252,9 +250,9 @@ class MXFP4ExpertStorageMixin(PackedParameterProvider):
         """
         packed = _to_local(getattr(self, name + "_packed"))
         scales = _to_local(getattr(self, name + "_scales"))
-        return MXFP4GroupedMM.apply(x, packed, scales, offs)
+        return MXFP4GroupedMM.apply(rows, packed, scales, offs)
 
-    def _mxfp4_dequant_expert0(self, name: str, dtype: torch.dtype) -> torch.Tensor:
+    def _base_weight0(self, name: ProjectionName, dtype: torch.dtype) -> torch.Tensor:
         """Dequantize expert 0 of base weight ``name`` to compute layout ``[in, out]``."""
         packed = _to_local(getattr(self, name + "_packed"))[0]
         scales = _to_local(getattr(self, name + "_scales"))[0]
@@ -265,8 +263,8 @@ class GroupedExpertsMXFP4(MXFP4ExpertStorageMixin, GroupedExperts):
     """Frozen routed experts with mxfp4-resident base weights and no adapter.
 
     Drop-in replacement for ``GroupedExperts`` when the experts are frozen (e.g.
-    LoRA training that targets only attention). Forward mirrors
-    ``GroupedExperts._forward_grouped_mm`` but reads the packed base weights.
+    LoRA training that targets only attention). The forward is ``GroupedExperts.forward``
+    over the packed base weights.
     """
 
     def __init__(self, orig_module: GroupedExperts) -> None:
@@ -283,167 +281,6 @@ class GroupedExpertsMXFP4(MXFP4ExpertStorageMixin, GroupedExperts):
         self.requires_grad_(False)
         self._init_mxfp4_storage()
 
-    def forward(
-        self,
-        x: torch.Tensor,
-        token_mask: torch.Tensor,
-        weights: torch.Tensor,
-        indices: torch.Tensor,
-        post_expert_output: Callable[[torch.Tensor], torch.Tensor] | None = None,
-        per_expert_output: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
-    ) -> torch.Tensor:
-        """Compute packed experts with the tensor and EP contract of GroupedExperts.forward.
-
-        Args:
-            x: Tensor of shape [local_tokens, hidden].
-            token_mask: Boolean tensor of shape [local_tokens], marking valid tokens.
-            weights: Routing probabilities of shape [local_tokens, top_k].
-            indices: Global expert IDs of shape [local_tokens, top_k].
-            post_expert_output: Optional transform preserving [routed_tokens, hidden], applied after the down
-                projection, before the router weight of ``apply_router_weight_after_down`` and before the
-                top-k reduction.
-            per_expert_output: Optional transform that differs per expert, applied at the same point after
-                ``post_expert_output``. It receives the expert outputs [routed_tokens, hidden], grouped by
-                local expert in ascending order, and the row counts of those groups [local_experts].
-
-        Returns:
-            Combined expert output of shape [local_tokens, hidden], with x's dtype.
-        """
-        assert not isinstance(x, DTensor)
-        input_dtype = x.dtype
-
-        if isinstance(self.gate_and_up_projs_packed, DTensor):
-            ep_mesh = self.gate_and_up_projs_packed.device_mesh
-            assert ep_mesh is not None and ep_mesh.ndim == 1, "We only support 1D mesh for MoE"
-            ep_size = ep_mesh.size()
-            ep_rank = ep_mesh.get_local_rank()
-        else:
-            ep_mesh = None
-            ep_size = 1
-            ep_rank = 0
-
-        assert self.n_routed_experts % ep_size == 0
-
-        if ep_size > 1:
-            ep_group = ep_mesh.get_group()
-            local_num_tokens = x.size(0)
-            x, weights, indices, token_mask, gathered_lens = self._gather_ep_inputs(
-                x, token_mask, weights, indices, ep_group=ep_group, ep_size=ep_size
-            )
-
-        n_local_experts = self.n_routed_experts // ep_size
-        experts_start_idx = ep_rank * n_local_experts
-
-        y = self._forward_grouped_mm_mxfp4(
-            x, token_mask, weights, indices, n_local_experts, experts_start_idx, post_expert_output, per_expert_output
-        )
-
-        if ep_size > 1:
-            # Keep the differentiable all-gather path attached to x without materializing a full-size zero tensor.
-            y.add_(x.sum(dtype=torch.float32) * 0.0)
-
-            # Reduce and narrow to the original per-rank token boundaries.
-            y = dist_nn_f.all_reduce(y, op=dist.ReduceOp.SUM, group=ep_group)
-            start = sum(gathered_lens[:ep_rank])
-            y = y.narrow(0, start, local_num_tokens).contiguous()
-
-        if self.config.apply_router_weight_after_down:
-            y = y.sum(dim=1)
-        return y.to(input_dtype)
-
-    def _forward_grouped_mm_mxfp4(
-        self,
-        x: torch.Tensor,
-        token_mask: torch.Tensor,
-        weights: torch.Tensor,
-        indices: torch.Tensor,
-        n_local_experts: int,
-        experts_start_idx: int,
-        post_expert_output: Callable[[torch.Tensor], torch.Tensor] | None = None,
-        per_expert_output: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
-    ) -> torch.Tensor:
-        """Compute the frozen local experts' contribution before the EP reduction.
-
-        Args:
-            x: Tensor of shape [tokens, hidden], gathered across the EP group.
-            token_mask: Boolean tensor of shape [tokens] selecting valid tokens.
-            weights: Tensor of shape [tokens, top_k] with differentiable routing probabilities.
-            indices: Integer tensor of shape [tokens, top_k] with global expert IDs.
-            n_local_experts: Number of experts on this rank.
-            experts_start_idx: First global expert ID on this rank.
-            post_expert_output: Optional transform preserving [routed_tokens, hidden], applied after the down
-                projection and before the after-down router weight.
-            per_expert_output: Optional per-expert transform of [routed_tokens, hidden] and the row counts
-                [local_experts], applied after ``post_expert_output``.
-
-        Returns:
-            FP32 tensor before the EP reduction: [tokens, hidden], or [tokens, top_k, hidden] with one routed
-            expert output per slot when ``apply_router_weight_after_down`` is set. A rank without local routes
-            contributes zeros.
-        """
-        sorted_token_ids, sorted_slot_ids, sorted_weights, tokens_per_expert, offs = _permute_tokens_for_grouped_mm(
-            indices, weights, token_mask, n_local_experts, experts_start_idx, return_slot_ids=True
-        )
-        after_down = self.config.apply_router_weight_after_down
-        y = torch.zeros(
-            (x.shape[0], weights.shape[1], x.shape[1]) if after_down else x.shape, dtype=torch.float32, device=x.device
-        )
-
-        if tokens_per_expert.sum() > 0:
-            permuted_x = x[sorted_token_ids]
-            permuted_probs = sorted_weights.unsqueeze(-1)
-            activation_probs = torch.ones_like(permuted_probs) if after_down else permuted_probs
-
-            output1 = self._mxfp4_base_mm(permuted_x, "gate_and_up_projs", offs)
-            if self.expert_bias:
-                output1 = _apply_bias(output1, _to_local(self.gate_up_proj_bias), tokens_per_expert)
-            output1 = self.expert_activation_grouped(output1, activation_probs)
-
-            output2 = self._mxfp4_base_mm(output1, "down_projs", offs)
-            if self.expert_bias:
-                output2 = _apply_bias(
-                    output2,
-                    _to_local(self.down_proj_bias),
-                    tokens_per_expert,
-                    None if after_down else permuted_probs,
-                )
-
-            if post_expert_output is not None:
-                output2 = post_expert_output(output2)
-            if per_expert_output is not None:
-                output2 = _apply_per_expert_output(per_expert_output, output2, tokens_per_expert)
-
-            if after_down:
-                # One slot per routed expert output: the top-k sum runs after the EP reduction, in slot order.
-                output2 = _apply_router_weight_fp32(output2, permuted_probs, torch.float32)
-                scatter_ids = sorted_slot_ids.unsqueeze(1).expand_as(output2)
-                y.view(-1, x.size(1)).scatter_add_(0, scatter_ids, output2)
-            else:
-                scatter_ids = sorted_token_ids.unsqueeze(1).expand_as(output2)
-                y.scatter_add_(0, scatter_ids, output2.float())
-        else:
-            # Dummy computation for gradient flow when no tokens routed locally.
-            gate_up_w0 = self._mxfp4_dequant_expert0("gate_and_up_projs", x.dtype)
-            down_w0 = self._mxfp4_dequant_expert0("down_projs", x.dtype)
-            dummy_weight = weights[0, 0, None].unsqueeze(0)
-            output1 = torch.matmul(x[0] * 0, gate_up_w0)
-            output1_ = self.expert_activation_grouped(
-                output1, torch.ones_like(dummy_weight) if after_down else dummy_weight
-            )
-            output2 = torch.matmul(output1_, down_w0)
-            if post_expert_output is not None:
-                output2 = post_expert_output(output2) * 0
-            if per_expert_output is not None:
-                output2 = _apply_per_expert_output(per_expert_output, output2, None) * 0
-            if after_down:
-                # The weight stays in the graph, as on a rank with routes.
-                output2 = _apply_router_weight_fp32(output2, dummy_weight, torch.float32)
-                y[0, 0] += output2[0]
-            else:
-                y[0] += output2[0]
-
-        return y
-
 
 class GroupedExpertsDeepEPMXFP4(MXFP4ExpertStorageMixin, GroupedExpertsDeepEP):
     """Frozen routed experts with mxfp4-resident base weights under DeepEP dispatch.
@@ -455,6 +292,8 @@ class GroupedExpertsDeepEPMXFP4(MXFP4ExpertStorageMixin, GroupedExpertsDeepEP):
 
     The DeepEP parent always uses native grouped MM.
     """
+
+    _expert_mlp = GroupedExpertsDeepEP._projected_expert_mlp  # packed base weights: no dense fast path
 
     def __init__(self, orig_module: GroupedExpertsDeepEP) -> None:
         """Adopt frozen weights, or create packed placeholders when the original is meta."""
@@ -491,81 +330,6 @@ class GroupedExpertsDeepEPMXFP4(MXFP4ExpertStorageMixin, GroupedExpertsDeepEP):
             self.down_proj_bias.data = _to_local(orig_module.down_proj_bias).clone()
         self.requires_grad_(False)
         self._init_mxfp4_storage()
-
-    def forward(
-        self,
-        x: torch.Tensor,
-        token_mask: torch.Tensor,
-        weights: torch.Tensor,
-        indices: torch.Tensor,
-        post_expert_output: Callable[[torch.Tensor], torch.Tensor] | None = None,
-        per_expert_output: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
-    ) -> torch.Tensor:
-        """Forward over mxfp4 base weights with DeepEP dispatch.
-
-        Preserves the tensor and EP contract of ``GroupedExpertsDeepEP.forward``, replacing the two base
-        ``torch._grouped_mm`` calls with ``MXFP4GroupedMM`` over the packed weights.
-
-        Args:
-            x: Tensor of shape [local_tokens, hidden].
-            token_mask: Boolean tensor of shape [local_tokens], marking valid tokens.
-            weights: Routing probabilities of shape [local_tokens, top_k].
-            indices: Global expert IDs of shape [local_tokens, top_k].
-            post_expert_output: Optional transform preserving [routed_tokens, hidden], applied to the dispatched
-                expert outputs after the down projection, before the router weight of
-                ``apply_router_weight_after_down`` and before the token combine.
-            per_expert_output: Optional transform that differs per expert, applied at the same point after
-                ``post_expert_output``. It receives the dispatched expert outputs [routed_tokens, hidden],
-                grouped by local expert, and the row counts of those groups [local_experts].
-
-        Returns:
-            Combined expert output of shape [local_tokens, hidden].
-        """
-        assert not isinstance(x, DTensor)
-        assert self.n_routed_experts % self.ep_size == 0, (
-            f"Number of experts must be divisible by ep_size (ep_size={self.ep_size})"
-        )
-
-        permuted_local_hidden_states, tokens_per_expert, permuted_probs = self._dispatch_tokens(
-            x, token_mask, weights, indices
-        )
-        after_down = self.config.apply_router_weight_after_down
-        activation_probs = torch.ones_like(permuted_probs) if after_down else permuted_probs
-
-        if self._has_dispatched_rows(permuted_local_hidden_states, tokens_per_expert):
-            tokens_per_expert_gpu = tokens_per_expert.to(device=permuted_local_hidden_states.device, non_blocking=True)
-            offs = tokens_per_expert_gpu.cumsum(dim=0).to(torch.int32)
-
-            output1 = self._mxfp4_base_mm(permuted_local_hidden_states, "gate_and_up_projs", offs)
-            if self.expert_bias:
-                output1 = _apply_bias(output1, _to_local(self.gate_up_proj_bias), tokens_per_expert)
-            output1 = self.expert_activation(output1, activation_probs)
-            output2 = self._mxfp4_base_mm(output1, "down_projs", offs)
-            if self.expert_bias:
-                output2 = _apply_bias(
-                    output2,
-                    _to_local(self.down_proj_bias),
-                    tokens_per_expert,
-                    None if after_down else permuted_probs,
-                )
-        else:
-            # Preserve the dispatch backward edge on empty receiving ranks.
-            gate_up_w0 = self._mxfp4_dequant_expert0("gate_and_up_projs", x.dtype)
-            down_w0 = self._mxfp4_dequant_expert0("down_projs", x.dtype)
-            output1 = torch.matmul(permuted_local_hidden_states, gate_up_w0)
-            output1_ = self.expert_activation(output1, activation_probs)
-            output2 = torch.matmul(output1_, down_w0)
-
-        if post_expert_output is not None:
-            output2 = post_expert_output(output2)
-        if per_expert_output is not None:
-            output2 = _apply_per_expert_output(per_expert_output, output2, tokens_per_expert)
-        if after_down:
-            # The combine expects the activation dtype: multiply in FP32, then cast back.
-            output2 = _apply_router_weight_fp32(output2, permuted_probs, permuted_local_hidden_states.dtype)
-
-        y = self.token_dispatcher.token_unpermutation(output2)
-        return y
 
 
 def apply_mxfp4_to_moe_experts(model: nn.Module) -> nn.Module:
@@ -652,6 +416,11 @@ class NVFP4ExpertStorageMixin(PackedParameterProvider):
     """
 
     _NVFP4_BASE_NAMES: tuple[str, ...] = ("gate_and_up_projs", "down_projs")
+    _accepts_per_expert_output: ClassVar[bool] = False
+    _casts_bias_to_activation_dtype: ClassVar[bool] = False
+    _placeholder_weights_after_down: ClassVar[bool] = True
+    _placeholder_zeroes_callbacks: ClassVar[bool] = True
+    _empty_rank_runs_dispatched_rows: ClassVar[bool] = False
 
     @staticmethod
     def nvfp4_parameter_names(name: str) -> tuple[str, str, str]:
@@ -758,11 +527,15 @@ class NVFP4ExpertStorageMixin(PackedParameterProvider):
         """Names of the packed codes, block scales and row scales that replace the floating-point base projections."""
         return tuple(param for name in self._NVFP4_BASE_NAMES for param in self.nvfp4_parameter_names(name))
 
-    def _nvfp4_base_mm(self, x: torch.Tensor, name: str, offs: torch.Tensor) -> torch.Tensor:
+    def _ep_mesh_carrier(self) -> torch.Tensor:
+        """Return the packed parameter whose DTensor placement gives the expert-parallel mesh."""
+        return self.gate_and_up_projs_nvfp4
+
+    def _base_mm(self, rows: torch.Tensor, name: ProjectionName, offs: torch.Tensor) -> torch.Tensor:
         """Multiply routed activations by a frozen packed base projection.
 
         Args:
-            x: Tensor of shape [tokens, in_dim], grouped contiguously by local expert.
+            rows: Tensor of shape [tokens, in_dim], grouped contiguously by local expert.
             name: Base projection parameter name.
             offs: Int32 tensor of shape [local_experts], holding cumulative token counts.
 
@@ -773,9 +546,9 @@ class NVFP4ExpertStorageMixin(PackedParameterProvider):
         packed = _to_local(getattr(self, packed_name))
         scales = _to_local(getattr(self, scales_name))
         global_scale = _to_local(getattr(self, global_name))
-        return NVFP4GroupedMM.apply(x, packed, scales, global_scale, offs)
+        return NVFP4GroupedMM.apply(rows, packed, scales, global_scale, offs)
 
-    def _nvfp4_dequant_expert0(self, name: str, dtype: torch.dtype) -> torch.Tensor:
+    def _base_weight0(self, name: ProjectionName, dtype: torch.dtype) -> torch.Tensor:
         """Dequantize expert 0 of base weight ``name`` to compute layout ``[in, out]``."""
         packed_name, scales_name, global_name = self.nvfp4_parameter_names(name)
         packed = _to_local(getattr(self, packed_name))[0]
@@ -788,8 +561,8 @@ class GroupedExpertsNVFP4(NVFP4ExpertStorageMixin, GroupedExperts):
     """Frozen routed experts with NVFP4-resident base weights and no adapter.
 
     Built in place of ``GroupedExperts`` by a model whose checkpoint stores these experts as NVFP4. The
-    experts are frozen; LoRA wraps them with ``GroupedExpertsLoRANVFP4``. Forward mirrors
-    ``GroupedExperts._forward_grouped_mm`` but reads the packed base weights.
+    experts are frozen; LoRA wraps them with ``GroupedExpertsLoRANVFP4``. The forward is
+    ``GroupedExperts.forward`` over the packed base weights.
     """
 
     def __init__(self, config: MoEConfig, backend: "BackendConfig | None" = None) -> None:
@@ -806,160 +579,6 @@ class GroupedExpertsNVFP4(NVFP4ExpertStorageMixin, GroupedExperts):
         self._create_nvfp4_storage()
         self.requires_grad_(False)
 
-    def forward(
-        self,
-        x: torch.Tensor,
-        token_mask: torch.Tensor,
-        weights: torch.Tensor,
-        indices: torch.Tensor,
-        post_expert_output: Callable[[torch.Tensor], torch.Tensor] | None = None,
-        per_expert_output: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
-    ) -> torch.Tensor:
-        """Compute packed experts with the tensor and EP contract of GroupedExperts.forward.
-
-        Args:
-            x: Tensor of shape [local_tokens, hidden].
-            token_mask: Boolean tensor of shape [local_tokens], marking valid tokens.
-            weights: Routing probabilities of shape [local_tokens, top_k].
-            indices: Global expert IDs of shape [local_tokens, top_k].
-            post_expert_output: Optional transform preserving [routed_tokens, hidden], applied after the down
-                projection, before the router weight of ``apply_router_weight_after_down`` and before the
-                top-k reduction.
-            per_expert_output: Not supported with packed NVFP4 expert weights.
-
-        Returns:
-            Combined expert output of shape [local_tokens, hidden], with x's dtype.
-        """
-        if per_expert_output is not None:
-            raise NotImplementedError("per_expert_output is not supported with packed expert weights")
-        assert not isinstance(x, DTensor)
-        input_dtype = x.dtype
-
-        if isinstance(self.gate_and_up_projs_nvfp4, DTensor):
-            ep_mesh = self.gate_and_up_projs_nvfp4.device_mesh
-            assert ep_mesh is not None and ep_mesh.ndim == 1, "We only support 1D mesh for MoE"
-            ep_size = ep_mesh.size()
-            ep_rank = ep_mesh.get_local_rank()
-        else:
-            ep_mesh = None
-            ep_size = 1
-            ep_rank = 0
-
-        assert self.n_routed_experts % ep_size == 0
-
-        if ep_size > 1:
-            ep_group = ep_mesh.get_group()
-            local_num_tokens = x.size(0)
-            x, weights, indices, token_mask, gathered_lens = self._gather_ep_inputs(
-                x, token_mask, weights, indices, ep_group=ep_group, ep_size=ep_size
-            )
-
-        n_local_experts = self.n_routed_experts // ep_size
-        experts_start_idx = ep_rank * n_local_experts
-
-        y = self._forward_grouped_mm_nvfp4(
-            x, token_mask, weights, indices, n_local_experts, experts_start_idx, post_expert_output
-        )
-
-        if ep_size > 1:
-            # Keep the differentiable all-gather path attached to x without materializing a full-size zero tensor.
-            y.add_(x.sum(dtype=torch.float32) * 0.0)
-
-            # Reduce and narrow to the original per-rank token boundaries.
-            y = dist_nn_f.all_reduce(y, op=dist.ReduceOp.SUM, group=ep_group)
-            start = sum(gathered_lens[:ep_rank])
-            y = y.narrow(0, start, local_num_tokens).contiguous()
-
-        if self.config.apply_router_weight_after_down:
-            y = y.sum(dim=1)
-        return y.to(input_dtype)
-
-    def _forward_grouped_mm_nvfp4(
-        self,
-        x: torch.Tensor,
-        token_mask: torch.Tensor,
-        weights: torch.Tensor,
-        indices: torch.Tensor,
-        n_local_experts: int,
-        experts_start_idx: int,
-        post_expert_output: Callable[[torch.Tensor], torch.Tensor] | None = None,
-    ) -> torch.Tensor:
-        """Compute the frozen local experts' contribution before the EP reduction.
-
-        Args:
-            x: Tensor of shape [tokens, hidden], gathered across the EP group.
-            token_mask: Boolean tensor of shape [tokens] selecting valid tokens.
-            weights: Tensor of shape [tokens, top_k] with differentiable routing probabilities.
-            indices: Integer tensor of shape [tokens, top_k] with global expert IDs.
-            n_local_experts: Number of experts on this rank.
-            experts_start_idx: First global expert ID on this rank.
-            post_expert_output: Optional transform preserving [routed_tokens, hidden], applied after the down
-                projection and before the after-down router weight.
-
-        Returns:
-            FP32 tensor before the EP reduction: [tokens, hidden], or [tokens, top_k, hidden] with one routed
-            expert output per slot when ``apply_router_weight_after_down`` is set. A rank without local routes
-            contributes zeros.
-        """
-        sorted_token_ids, sorted_slot_ids, sorted_weights, tokens_per_expert, offs = _permute_tokens_for_grouped_mm(
-            indices, weights, token_mask, n_local_experts, experts_start_idx, return_slot_ids=True
-        )
-        after_down = self.config.apply_router_weight_after_down
-        y = torch.zeros(
-            (x.shape[0], weights.shape[1], x.shape[1]) if after_down else x.shape, dtype=torch.float32, device=x.device
-        )
-
-        if tokens_per_expert.sum() > 0:
-            permuted_x = x[sorted_token_ids]
-            permuted_probs = sorted_weights.unsqueeze(-1)
-            activation_probs = torch.ones_like(permuted_probs) if after_down else permuted_probs
-
-            output1 = self._nvfp4_base_mm(permuted_x, "gate_and_up_projs", offs)
-            if self.expert_bias:
-                output1 = _apply_bias(output1, _to_local(self.gate_up_proj_bias), tokens_per_expert)
-            output1 = self.expert_activation_grouped(output1, activation_probs)
-
-            output2 = self._nvfp4_base_mm(output1, "down_projs", offs)
-            if self.expert_bias:
-                output2 = _apply_bias(
-                    output2,
-                    _to_local(self.down_proj_bias),
-                    tokens_per_expert,
-                    None if after_down else permuted_probs,
-                )
-
-            if post_expert_output is not None:
-                output2 = post_expert_output(output2)
-
-            if after_down:
-                # One slot per routed expert output: the top-k sum runs after the EP reduction, in slot order.
-                output2 = _apply_router_weight_fp32(output2, permuted_probs, torch.float32)
-                scatter_ids = sorted_slot_ids.unsqueeze(1).expand_as(output2)
-                y.view(-1, x.size(1)).scatter_add_(0, scatter_ids, output2)
-            else:
-                scatter_ids = sorted_token_ids.unsqueeze(1).expand_as(output2)
-                y.scatter_add_(0, scatter_ids, output2.float())
-        else:
-            # Dummy computation for gradient flow when no tokens routed locally.
-            gate_up_w0 = self._nvfp4_dequant_expert0("gate_and_up_projs", x.dtype)
-            down_w0 = self._nvfp4_dequant_expert0("down_projs", x.dtype)
-            dummy_weight = weights[0, 0, None].unsqueeze(0)
-            output1 = torch.matmul(x[0] * 0, gate_up_w0)
-            output1_ = self.expert_activation_grouped(
-                output1, torch.ones_like(dummy_weight) if after_down else dummy_weight
-            )
-            output2 = torch.matmul(output1_, down_w0)
-            if post_expert_output is not None:
-                output2 = post_expert_output(output2) * 0
-            if after_down:
-                # The weight stays in the graph, as on a rank with routes.
-                output2 = _apply_router_weight_fp32(output2, dummy_weight, torch.float32)
-                y[0, 0] += output2[0]
-            else:
-                y[0] += output2[0]
-
-        return y
-
 
 class GroupedExpertsDeepEPNVFP4(NVFP4ExpertStorageMixin, GroupedExpertsDeepEP):
     """Frozen routed experts with NVFP4-resident base weights under DeepEP dispatch.
@@ -971,6 +590,8 @@ class GroupedExpertsDeepEPNVFP4(NVFP4ExpertStorageMixin, GroupedExpertsDeepEP):
 
     The DeepEP parent always uses native grouped MM.
     """
+
+    _expert_mlp = GroupedExpertsDeepEP._projected_expert_mlp  # packed base weights: no dense fast path
 
     def __init__(
         self,
@@ -998,81 +619,6 @@ class GroupedExpertsDeepEPNVFP4(NVFP4ExpertStorageMixin, GroupedExpertsDeepEP):
         self._create_expert_biases()
         self._create_nvfp4_storage()
         self.requires_grad_(False)
-
-    def forward(
-        self,
-        x: torch.Tensor,
-        token_mask: torch.Tensor,
-        weights: torch.Tensor,
-        indices: torch.Tensor,
-        post_expert_output: Callable[[torch.Tensor], torch.Tensor] | None = None,
-        per_expert_output: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
-    ) -> torch.Tensor:
-        """Forward over NVFP4 base weights with DeepEP dispatch.
-
-        Preserves the tensor and EP contract of ``GroupedExpertsDeepEP.forward``, replacing the two base
-        ``torch._grouped_mm`` calls with ``NVFP4GroupedMM`` over the packed weights.
-
-        Args:
-            x: Tensor of shape [local_tokens, hidden].
-            token_mask: Boolean tensor of shape [local_tokens], marking valid tokens.
-            weights: Routing probabilities of shape [local_tokens, top_k].
-            indices: Global expert IDs of shape [local_tokens, top_k].
-            post_expert_output: Optional transform preserving [routed_tokens, hidden], applied to the dispatched
-                expert outputs after the down projection, before the router weight of
-                ``apply_router_weight_after_down`` and before the token combine.
-            per_expert_output: Not supported with packed NVFP4 expert weights.
-
-        Returns:
-            Combined expert output of shape [local_tokens, hidden].
-        """
-        if per_expert_output is not None:
-            raise NotImplementedError("per_expert_output is not supported with packed expert weights")
-        assert not isinstance(x, DTensor)
-        assert self.n_routed_experts % self.ep_size == 0, (
-            f"Number of experts must be divisible by ep_size (ep_size={self.ep_size})"
-        )
-
-        permuted_local_hidden_states, tokens_per_expert, permuted_probs = self._dispatch_tokens(
-            x, token_mask, weights, indices
-        )
-        after_down = self.config.apply_router_weight_after_down
-        activation_probs = torch.ones_like(permuted_probs) if after_down else permuted_probs
-
-        # dispatch_rows_never_empty (static routing or capacity mode): skip the count_nonzero host read, as
-        # GroupedExpertsDeepEP.forward does.
-        if self.dispatch_rows_never_empty or torch.count_nonzero(tokens_per_expert) > 0:
-            tokens_per_expert_gpu = tokens_per_expert.to(device=permuted_local_hidden_states.device, non_blocking=True)
-            offs = tokens_per_expert_gpu.cumsum(dim=0).to(torch.int32)
-
-            output1 = self._nvfp4_base_mm(permuted_local_hidden_states, "gate_and_up_projs", offs)
-            if self.expert_bias:
-                output1 = _apply_bias(output1, _to_local(self.gate_up_proj_bias), tokens_per_expert)
-            output1 = self.expert_activation(output1, activation_probs)
-            output2 = self._nvfp4_base_mm(output1, "down_projs", offs)
-            if self.expert_bias:
-                output2 = _apply_bias(
-                    output2,
-                    _to_local(self.down_proj_bias),
-                    tokens_per_expert,
-                    None if after_down else permuted_probs,
-                )
-        else:
-            # Dummy computation for gradient flow when no tokens routed locally.
-            gate_up_w0 = self._nvfp4_dequant_expert0("gate_and_up_projs", x.dtype)
-            down_w0 = self._nvfp4_dequant_expert0("down_projs", x.dtype)
-            output1 = torch.matmul(x[0] * 0, gate_up_w0)
-            output1_ = self.expert_activation(output1, activation_probs)
-            output2 = torch.matmul(output1_, down_w0)
-
-        if post_expert_output is not None:
-            output2 = post_expert_output(output2)
-        if after_down:
-            # The combine expects the activation dtype: multiply in FP32, then cast back.
-            output2 = _apply_router_weight_fp32(output2, permuted_probs, permuted_local_hidden_states.dtype)
-
-        y = self.token_dispatcher.token_unpermutation(output2)
-        return y
 
 
 class GroupedExpertsTENVFP4(NVFP4ExpertStorageMixin, GroupedExpertsTE):
