@@ -21,7 +21,8 @@ registers one contiguous rank-local row range.  ``to_hf`` exposes the local
 range as narrow views of the native parameter, so the checkpoint reader writes
 directly into final model storage and the 51.2B-parameter global table is
 never materialized.  MTP checkpoint keys are ignored in both directions
-because the SFT target does not construct MTP.
+unless the model builds its MTP head (``load_mtp``); the head's fusion modules
+and stream mixer then map to the head's layer.
 """
 
 from __future__ import annotations
@@ -39,9 +40,37 @@ from nemo_automodel.components.models.qwen3_8_flash_next.config import Qwen3_8_F
 from nemo_automodel.components.models.qwen3_8_flash_next.engram import Qwen3_8_FlashNextOwnerShardedEmbedding
 from nemo_automodel.components.moe.layers import MoEConfig
 
+# Checkpoint prefixes of the MTP head's fusion projections and stream mixer and their native
+# location on the head's layer. The base adapter maps the two pre-fusion norms and the experts.
+_MTP_HF_TO_NATIVE_PREFIX = {
+    "mtp.fc_embedding.": "mtp.layers.0.fc_embedding.",
+    "mtp.fc_hidden.": "mtp.layers.0.fc_hidden.",
+    "mtp.hyper_connection_mixer.": "mtp.layers.0.hyper_connection_mixer.",
+}
+
+
+_MTP_NATIVE_TO_HF_PREFIX = {native: hf for hf, native in _MTP_HF_TO_NATIVE_PREFIX.items()}
+
+
+def _replace_prefix(key: str, prefixes: dict[str, str]) -> str:
+    for old, new in prefixes.items():
+        if key.startswith(old):
+            return new + key[len(old) :]
+    return key
+
 
 class Qwen3_8_FlashNextStateDictAdapter(Qwen3_5MoeStateDictAdapter):
-    """Convert Qwen3.8-Flash-Next checkpoints without gathering the global PLE table."""
+    """Convert Qwen3.8-Flash-Next checkpoints without gathering the global PLE table.
+
+    Args:
+        config: Text configuration of the checkpoint.
+        moe_config: MoE configuration of the decoder layers.
+        backend: Backend configuration of the model.
+        engram_table: The model's owner-sharded PLE table.
+        dtype: Parameter dtype.
+        pretrained_model_name_or_path: Checkpoint location, if known.
+        load_mtp: Convert the ``mtp.*`` entries instead of dropping them.
+    """
 
     _supports_low_memory_dcp_load = True
 
@@ -53,6 +82,8 @@ class Qwen3_8_FlashNextStateDictAdapter(Qwen3_5MoeStateDictAdapter):
         engram_table: Qwen3_8_FlashNextOwnerShardedEmbedding,
         dtype: torch.dtype = torch.bfloat16,
         pretrained_model_name_or_path: str | None = None,
+        *,
+        load_mtp: bool = False,
     ) -> None:
         super().__init__(
             config=config,
@@ -64,6 +95,7 @@ class Qwen3_8_FlashNextStateDictAdapter(Qwen3_5MoeStateDictAdapter):
             text_only=False,
         )
         self.engram_table = engram_table
+        self.load_mtp = load_mtp
         self.split_ngram_parts = int(config.split_ngram_parts)
         ple_layer_idx = int(config.ple_layer_ids[0]) - 1
         self._table_native_key = f"model.language_model.layers.{ple_layer_idx}.ple.ple_embedding.ngram_embedding.weight"
@@ -112,7 +144,7 @@ class Qwen3_8_FlashNextStateDictAdapter(Qwen3_5MoeStateDictAdapter):
         """
         keys: list[str] = []
         for fqn, tensor in state_dict.items():
-            if fqn.startswith("mtp.") or re.match(r".*_extra_state.*", fqn):
+            if (fqn.startswith("mtp.") and not self.load_mtp) or re.match(r".*_extra_state.*", fqn):
                 continue
             if fqn == self._table_native_key:
                 keys.extend(
@@ -133,7 +165,12 @@ class Qwen3_8_FlashNextStateDictAdapter(Qwen3_5MoeStateDictAdapter):
     def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs: Any) -> list[tuple[str, Any]]:
         """Convert one native tensor, specializing the PLE and MTP entries."""
         if fqn.startswith("mtp."):
-            return []
+            if not self.load_mtp:
+                return []
+            return [
+                (_replace_prefix(key, _MTP_NATIVE_TO_HF_PREFIX), value)
+                for key, value in super().convert_single_tensor_to_hf(fqn, tensor, **kwargs)
+            ]
         if fqn != self._table_native_key:
             return super().convert_single_tensor_to_hf(fqn, tensor, **kwargs)
 
@@ -157,7 +194,7 @@ class Qwen3_8_FlashNextStateDictAdapter(Qwen3_5MoeStateDictAdapter):
         device_mesh: DeviceMesh | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """Drop PLE and MTP checkpoint keys; the table was written through views.
+        """Drop PLE keys, and MTP keys unless the head is built; the table was written through views.
 
         The PLE entries returned by :meth:`to_hf` alias the native parameter,
         so by the time DCP hands them back the table is already populated.
@@ -167,7 +204,9 @@ class Qwen3_8_FlashNextStateDictAdapter(Qwen3_5MoeStateDictAdapter):
         filtered_state_dict: dict[str, Any] = {}
         for key, value in hf_state_dict.items():
             if key.startswith("mtp."):
-                continue
+                if not self.load_mtp:
+                    continue
+                key = _replace_prefix(key, _MTP_HF_TO_NATIVE_PREFIX)
             if self._table_hf_key_pattern.fullmatch(key):
                 self._view_loaded_native_keys.add(self._table_native_key)
                 continue
