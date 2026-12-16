@@ -40,17 +40,25 @@ HAVE_TRITON: bool = bool(_HAVE_TRITON and _HAVE_TRITON_LANGUAGE)
 _QUERY_BLOCK = 128
 # Keys each chunk-classification program reads per row (a 128 x 256-byte tile).
 _KEYS_PER_CHUNK_PROGRAM = 256
+# Keys per word of the bit-packed membership table: the lanes of FA4's vectorized mask_mod contract.
+_MASK_WORD_KEYS = 32
 
 
 @functools.cache
-def _load_fa4() -> tuple[Callable, type, Callable]:
-    """Cache optional FA4 entry points and the mask callback, never tensors."""
-    interface, sparsity, cutlass, cute, utils = import_fa4_modules(
+def _load_fa4() -> tuple[Callable, type, Callable, Callable | None]:
+    """Cache optional FA4 entry points and the mask callbacks, never tensors.
+
+    Returns:
+        FA4's attention function, its block-list type, the per-score mask callback, and the packed mask
+        callback, or None when this FA4 has no vectorized ``mask_mod`` contract.
+    """
+    interface, sparsity, cutlass, cute, utils, mask = import_fa4_modules(
         "flash_attn.cute.interface",
         "flash_attn.cute.block_sparsity",
         "cutlass",
         "cutlass.cute",
         "flash_attn.cute.utils",
+        "flash_attn.cute.mask",
     )
 
     @cute.jit
@@ -76,7 +84,53 @@ def _load_fa4() -> tuple[Callable, type, Callable]:
         valid = selected & (query_idx[0] < seqlen_info.seqlen_q) & (key_idx[0] < seqlen_info.seqlen_k)
         return utils.scalar_to_ssa(valid, cutlass.Boolean)
 
-    return interface.flash_attn_func, sparsity.BlockSparseTensorsTorch, mask_mod
+    @cute.jit
+    def packed_mask_mod(batch, head, query_idx, key_idx, seqlen_info, aux_tensors):
+        """Read bit-packed QSA membership inside FA4; this is not a standalone kernel.
+
+        FA4's SM100 forward masks a partial tile through its vectorized contract: one call per
+        ``_MASK_WORD_KEYS`` adjacent keys of a query row, answered with one keep word that FA4 applies like its
+        causal mask, instead of one membership load per score. Its backward calls the same callback once per
+        score; FA4 traces each kernel separately, so the lane count of ``key_idx`` selects the answer.
+
+        Args:
+            batch: SSA batch coordinate, one lane per key.
+            head: SSA query-head coordinate; membership is head-independent.
+            query_idx: SSA query position, one lane per key.
+            key_idx: SSA physical K/V positions: ``_MASK_WORD_KEYS`` adjacent keys starting at a multiple of
+                ``_MASK_WORD_KEYS`` (forward), or one key (backward).
+            seqlen_info: FA4 query/key sequence lengths.
+            aux_tensors: One int32 tensor [batch, queries, ceil(keys / _MASK_WORD_KEYS)] from
+                _pack_membership: bit ``i`` of word ``w`` is key ``_MASK_WORD_KEYS * w + i``.
+
+        Returns:
+            With ``_MASK_WORD_KEYS`` lanes, the keep word as a Uint32 SSA value; FA4 clears the bits past the
+            sequences. With one lane, scalar boolean SSA membership, false outside the logical sequences.
+        """
+        packed = aux_tensors[0]
+        qi = cutlass.min(query_idx[0], seqlen_info.seqlen_q - 1)
+        if cutlass.const_expr(key_idx.type.get_dim_size(0) == _MASK_WORD_KEYS):
+            result = utils.scalar_to_ssa(
+                cutlass.Uint32(packed[batch[0], qi, key_idx[0] // _MASK_WORD_KEYS]), cutlass.Uint32
+            )
+        else:
+            ki = cutlass.min(key_idx[0], seqlen_info.seqlen_k - 1)
+            word = cutlass.Uint32(packed[batch[0], qi, ki // _MASK_WORD_KEYS])
+            selected = (
+                utils.shr_u32(word, cutlass.Uint32(ki % _MASK_WORD_KEYS)) & cutlass.Uint32(1)
+            ) != cutlass.Uint32(0)
+            valid = selected & (query_idx[0] < seqlen_info.seqlen_q) & (key_idx[0] < seqlen_info.seqlen_k)
+            result = utils.scalar_to_ssa(valid, cutlass.Boolean)
+        return result
+
+    packed_mask_mod.__vec_size__ = _MASK_WORD_KEYS
+    has_vector_contract = hasattr(mask.AttentionMask, "apply_mask_mod_sm100_vector")
+    return (
+        interface.flash_attn_func,
+        sparsity.BlockSparseTensorsTorch,
+        mask_mod,
+        packed_mask_mod if has_vector_contract else None,
+    )
 
 
 if HAVE_TRITON:
@@ -234,6 +288,35 @@ if HAVE_TRITON:
         tl.store(partial_counts + program, partial_count)
         tl.store(full_counts + program, full_count)
 
+    @triton.jit
+    def _pack_membership_kernel(
+        membership,
+        packed,
+        membership_row_stride,
+        packed_row_stride,
+        words,
+        WORD_KEYS: tl.constexpr,
+        WORD_BLOCK: tl.constexpr,
+    ):  # pragma: no cover - Triton JIT executes on the GPU, outside Python tracing.
+        """Pack one query row of the membership table into words of WORD_KEYS bits.
+
+        Args:
+            membership: Uint8 tensor [batch * queries, membership_row_stride] of zeros and ones whose row
+                padding past the last key is zero and reaches the end of the last word.
+            packed: Int32 tensor [batch * queries, packed_row_stride], of which the first ``words`` of each row
+                are written; bit ``i`` of word ``w`` receives key
+                ``WORD_KEYS * w + i``.
+        """
+        row = tl.program_id(0).to(tl.int64)
+        source = membership + row * membership_row_stride
+        target = packed + row * packed_row_stride
+        bits = tl.arange(0, WORD_KEYS).to(tl.uint32)
+        for start in range(0, words, WORD_BLOCK):
+            word_ids = start + tl.arange(0, WORD_BLOCK)
+            keys = word_ids[:, None] * WORD_KEYS + tl.arange(0, WORD_KEYS)[None, :]
+            values = tl.load(source + keys, mask=(word_ids < words)[:, None], other=0).to(tl.uint32)
+            tl.store(target + word_ids, tl.sum(values << bits[None, :], axis=1).to(tl.int32), mask=word_ids < words)
+
 
 def _block_keys(device: torch.device) -> tuple[int, int]:
     """Return the forward and backward key-block widths of FA4's head_dim=256 QSA kernels.
@@ -364,6 +447,34 @@ def _preprocess(
     return storage[..., :kv_length], *block_lists
 
 
+def _pack_membership(membership: torch.Tensor) -> torch.Tensor:
+    """Pack the byte membership table of _preprocess into one bit per query and key.
+
+    Args:
+        membership: Uint8 CUDA tensor [batch, queries, kv_length] of zeros and ones from _preprocess, whose
+            rows are padded with zeros to a stride that is a multiple of ``_MASK_WORD_KEYS``.
+
+    Returns:
+        Int32 tensor [batch, queries, ceil(kv_length / _MASK_WORD_KEYS)]: bit ``i`` of word ``w`` is key
+        ``_MASK_WORD_KEYS * w + i``; the bits past the last key are zero. Each row is stored with one unused
+        word after it, as the byte table is with unused bytes: FA4 needs exactly one stride-1 dimension in an
+        auxiliary tensor, which a [1, 1, 1] table would not have.
+    """
+    batch, queries, kv_length = membership.shape
+    words = triton.cdiv(kv_length, _MASK_WORD_KEYS)
+    packed = torch.empty((batch, queries, words + 1), device=membership.device, dtype=torch.int32)[..., :words]
+    _pack_membership_kernel[(batch * queries,)](
+        membership,
+        packed,
+        membership.stride(1),
+        packed.stride(1),
+        words,
+        WORD_KEYS=_MASK_WORD_KEYS,
+        WORD_BLOCK=min(128, triton.next_power_of_2(words)),
+    )
+    return packed
+
+
 def fa4_sparse_gqa_attention(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -426,10 +537,14 @@ def fa4_sparse_gqa_attention(
     if torch.are_deterministic_algorithms_enabled():
         raise RuntimeError("FA4 QSA backward uses atomic reductions and does not support deterministic algorithms")
     with torch.cuda.device(query.device):
-        attention, block_lists, mask_mod = _load_fa4()
+        attention, block_lists, mask_mod, packed_mask_mod = _load_fa4()
         raw = _preprocess(selected_token_ids, key.shape[1], forward_keys, backward_keys)
         forward_blocks = block_lists(*raw[1:5], block_size=(128, forward_keys))
         backward_blocks = block_lists(*raw[5:9], block_size=(128, backward_keys))
+        membership = raw[0]
+        # Only FA4's SM100-family forward takes the packed callback; its SM90 forward rejects it.
+        if packed_mask_mod is not None and torch.cuda.get_device_capability(query.device)[0] in (10, 11):
+            mask_mod, membership = packed_mask_mod, _pack_membership(membership)
         # No tensor Python attributes: FA4 can also consume checkpoint-restored
         # auxiliary tensors, whose storage/layout survive without custom tags.
         output, _ = attention(
@@ -437,7 +552,7 @@ def fa4_sparse_gqa_attention(
             softmax_scale=scale,
             pack_gqa=False,
             mask_mod=mask_mod,
-            aux_tensors=[raw[0]],
+            aux_tensors=[membership],
             block_sparse_tensors=forward_blocks,
             block_sparse_tensors_bwd=backward_blocks,
         )
