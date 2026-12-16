@@ -101,7 +101,7 @@ def shard_te_batch(
     Returns:
         Null context, prepared mapping and single-chunk layout (None for multiple
         independent PP token spaces). IDs are [chunks, global_tokens_per_chunk];
-        labels, positions, padding, loss weights and ergo_te_local_indices are
+        labels, positions, padding, loss weights and ergo_local_indices are
         [chunks, local_tokens_per_chunk]. Shared TE cumulative offsets describe
         the global documents; each stage consumes only its local residual stream.
     """
@@ -139,7 +139,7 @@ def shard_te_batch(
             indices = torch.arange(global_ids.shape[1], device=ids.device).expand(num_chunks, -1)
     indices = indices.reshape(num_chunks, -1).long()
     prepared["input_ids"] = global_ids
-    prepared["ergo_te_local_indices"] = indices
+    prepared["ergo_local_indices"] = indices
     for key in ("labels", "position_ids", "padding_mask"):
         prepared[key] = prepared[key].reshape(num_chunks, -1)
     prepared["labels"] = prepared["labels"].masked_fill(prepared["padding_mask"], -100)

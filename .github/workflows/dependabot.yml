@@ -30,6 +30,7 @@ jobs:
     needs: [get-release-branch-names]
     permissions:
       contents: write
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -40,7 +41,7 @@ jobs:
     with:
       target-branch: ${{ matrix.target-branch }}
     secrets:
-      PR_APP_PRIVATE_KEY: ${{ secrets.PR_APP_PRIVATE_KEY }}
+      OIDC_EXCHANGE_URL: ${{ secrets.OIDC_EXCHANGE_URL }}
       SSH_KEY: ${{ secrets.SSH_KEY }}
       SSH_PWD: ${{ secrets.SSH_PWD }}
 

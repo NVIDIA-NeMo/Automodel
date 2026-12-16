@@ -438,7 +438,8 @@ class GPTDataset(MockableDataset[dict[str, torch.Tensor]]):
         tokens_pad_mask = _get_right_trailing_pad_mask(tokens, self._pad_token_id, self._eos_token_id)
         labels_pad_mask = _get_right_trailing_pad_mask(labels, self._pad_token_id, self._eos_token_id)
 
-        loss_mask[labels_pad_mask] = 0.0
+        # Apply sample-specific padding without modifying the cached loss mask.
+        loss_mask = loss_mask.masked_fill(labels_pad_mask, 0.0)
         tokens[tokens_pad_mask] = 0
         labels[labels_pad_mask] = 0
 

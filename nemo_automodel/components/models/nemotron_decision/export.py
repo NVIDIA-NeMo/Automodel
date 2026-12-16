@@ -23,10 +23,20 @@ import hashlib
 import json
 import math
 import shutil
+from collections.abc import Container
 from pathlib import Path
+from typing import TypedDict
 
 import safetensors.torch as _st
 
+from nemo_automodel.components.models.nemotron_decision.packed import (
+    READ_LAYOUT,
+    READ_LAYOUT_ATTENTION,
+    READ_LAYOUT_POSITIONS,
+    READ_LAYOUT_SINGLE,
+    READ_LAYOUT_SLOT,
+    READ_LAYOUT_STATE_END,
+)
 from nemo_automodel.components.models.nemotron_decision.serving_prompt import (
     DECISION_CONFIG_FILE,
     DECISION_TEMPLATE_FILE,
@@ -71,13 +81,143 @@ def checkpoint_fingerprint(checkpoint_dir: str | Path, *, chunk_size: int = 1 <<
     return digest.hexdigest()
 
 
-def merge_lora_checkpoint(base_dir: str | Path, adapter_dir: str | Path, output_dir: str | Path) -> dict:
+class ReadLayout(TypedDict):
+    """Read layout metadata written by a Nemotron Decision checkpoint export."""
+
+    packed_read: bool
+    prompt_format: str
+    state_end_token: str
+    state_end_token_id: int
+    state_end: str
+    mask_token: str
+    mask_token_id: int
+    layout: str
+    attention: str
+    positions: str
+    read_slot: str
+    single_read: str
+
+
+def read_layout_block(
+    *,
+    packed_read: bool,
+    prompt_format: str,
+    state_end_token: str,
+    state_end_token_id: int,
+    mask_token: str,
+    mask_token_id: int,
+) -> ReadLayout:
+    """The ``read_layout`` block an export writes into ``config.json`` (the keys of released packed checkpoints).
+
+    Args:
+        packed_read: The default read of the exported checkpoint (``True``: packed; ``False``: one question per read).
+        prompt_format: ``json`` or ``json-sep``.
+        state_end_token: The token that closes the state in ``json-sep`` prompts.
+        state_end_token_id: Its vocabulary id.
+        mask_token: The mask (read slot) token.
+        mask_token_id: Its vocabulary id.
+
+    Returns:
+        ``{"packed_read", "prompt_format", "state_end_token", "state_end_token_id", "state_end", "mask_token",
+        "mask_token_id", "layout", "attention", "positions", "read_slot", "single_read"}``.
+    """
+    return {
+        "packed_read": bool(packed_read),
+        "prompt_format": prompt_format,
+        "state_end_token": state_end_token,
+        "state_end_token_id": int(state_end_token_id),
+        "state_end": READ_LAYOUT_STATE_END,
+        "mask_token": mask_token,
+        "mask_token_id": int(mask_token_id),
+        "layout": READ_LAYOUT,
+        "attention": READ_LAYOUT_ATTENTION,
+        "positions": READ_LAYOUT_POSITIONS,
+        "read_slot": READ_LAYOUT_SLOT,
+        "single_read": READ_LAYOUT_SINGLE,
+    }
+
+
+# ``decision_attention_layout`` values the Nemotron Decision serving container reads (config.json or decision.json).
+# Packed read: one shared state that attends only to itself.
+ATTENTION_LAYOUT_PACKED = "state_sees_no_questions"
+# Single read: one state copy per question. ``config.json`` spelling, and the ``decision.json`` spelling of released
+# checkpoints for the same read.
+ATTENTION_LAYOUT_SINGLE = "state_sees_own_question"
+ATTENTION_LAYOUT_SINGLE_DECISION_JSON = "state_sees_paired_question"
+_SINGLE_READ_LAYOUTS = (ATTENTION_LAYOUT_SINGLE, ATTENTION_LAYOUT_SINGLE_DECISION_JSON)
+
+
+def attention_layout(packed_read: bool) -> str:
+    """The serving ``decision_attention_layout`` of a default read (``True``: packed; ``False``: single)."""
+    return ATTENTION_LAYOUT_PACKED if packed_read else ATTENTION_LAYOUT_SINGLE
+
+
+def _write_read_layout(output_dir: Path, read_layout: ReadLayout | None) -> None:
+    """Record the read layout in the exported ``config.json`` and ``decision.json``.
+
+    ``config.json`` gets ``prompt_format``, ``packed_read``, the ``read_layout`` block and ``decision_attention_layout``.
+    Keys of a ``read_layout`` the base already declares (for example a ``reference`` packer file it ships) are kept
+    unless the new block sets them.
+
+    The serving container takes its default read from ``decision_attention_layout``, which released checkpoints set in
+    ``decision.json`` (single read). When the base ships a ``decision.json``, its ``decision_attention_layout`` is set
+    to the exported default read, so a stage trained packed is served packed without a per-request ``read_kwargs``. A
+    single-read value the base already has is kept as written.
+
+    ``None`` leaves the copied configuration and ``decision.json`` byte-identical.
+    """
+    if read_layout is None:
+        return
+    packed = bool(read_layout["packed_read"])
+    path = output_dir / "config.json"
+    config = json.loads(path.read_text())
+    config["prompt_format"] = read_layout["prompt_format"]
+    config["packed_read"] = read_layout["packed_read"]
+    config["read_layout"] = {**(config.get("read_layout") or {}), **read_layout}
+    config["decision_attention_layout"] = attention_layout(packed)
+    path.write_text(json.dumps(config, indent=2) + "\n")
+
+    decision_path = output_dir / DECISION_CONFIG_FILE
+    if not decision_path.exists():
+        return
+    decision = json.loads(decision_path.read_text())
+    current = decision.get("decision_attention_layout")
+    if packed:
+        wanted = ATTENTION_LAYOUT_PACKED
+    elif current in _SINGLE_READ_LAYOUTS:
+        wanted = current
+    else:
+        wanted = ATTENTION_LAYOUT_SINGLE_DECISION_JSON
+    if current != wanted:
+        decision["decision_attention_layout"] = wanted
+        decision_path.write_text(json.dumps(decision, indent=2) + "\n")
+
+
+# Module names to the standard checkpoint names; see ``NemotronForDecision``.
+_STANDARD_NAMES = (("encoder.", "model."), ("diffusion_head.", "lm_head."))
+
+
+def _base_name(name: str, base_names: Container[str]) -> str:
+    """Name a trained tensor the way the base checkpoint does: standard names or the module's own."""
+    if name in base_names:
+        return name
+    for module_prefix, standard_prefix in _STANDARD_NAMES:
+        if name.startswith(module_prefix):
+            return standard_prefix + name.removeprefix(module_prefix)
+    return name
+
+
+def merge_lora_checkpoint(
+    base_dir: str | Path, adapter_dir: str | Path, output_dir: str | Path, *, read_layout: ReadLayout | None = None
+) -> dict:
     """Merge a PEFT LoRA adapter into the base weights and write a complete checkpoint.
 
     Args:
         base_dir: Checkpoint the adapter was trained on.
         adapter_dir: Directory with ``adapter_config.json`` and ``adapter_model.safetensors``.
         output_dir: New directory (must not exist).
+        read_layout: Optional :func:`read_layout_block` written into the exported ``config.json``; ``None`` copies
+            the base configuration unchanged.
 
     Returns:
         Receipt ``{"base", "adapter", "lora_modules", "r", "alpha", "scale"}`` (also written as ``merge-receipt.json``).
@@ -102,7 +242,7 @@ def merge_lora_checkpoint(base_dir: str | Path, adapter_dir: str | Path, output_
             continue
         module = key[: -len(".lora_A.weight")]
         lora_b = adapter[module + ".lora_B.weight"]
-        name = module.removeprefix("base_model.model.") + ".weight"
+        name = _base_name(module.removeprefix("base_model.model.") + ".weight", weights)
         if name not in weights:
             raise ValueError(f"{name} is not in the base checkpoint (adapter trained on a different base?)")
         delta = (lora_b.float() @ lora_a.float()) * scale
@@ -133,16 +273,21 @@ def merge_lora_checkpoint(base_dir: str | Path, adapter_dir: str | Path, output_
         "scale": scale,
     }
     (output_dir / "merge-receipt.json").write_text(json.dumps(receipt))
+    _write_read_layout(output_dir, read_layout)
     return receipt
 
 
-def export_full_checkpoint(base_dir: str | Path, weights_dir: str | Path, output_dir: str | Path) -> dict:
+def export_full_checkpoint(
+    base_dir: str | Path, weights_dir: str | Path, output_dir: str | Path, *, read_layout: ReadLayout | None = None
+) -> dict:
     """Write a complete checkpoint from consolidated backbone fine-tuning weights, cast to the base dtypes.
 
     Args:
         base_dir: Checkpoint the run started from (configuration, tokenizer and model code are copied from it).
         weights_dir: Directory of consolidated ``*.safetensors`` weights of the trained model.
         output_dir: New directory (must not exist).
+        read_layout: Optional :func:`read_layout_block` written into the exported ``config.json``; ``None`` copies
+            the base configuration unchanged.
 
     Returns:
         Receipt ``{"base", "weights", "tensors"}`` (also written as ``export-receipt.json``).
@@ -157,7 +302,7 @@ def export_full_checkpoint(base_dir: str | Path, weights_dir: str | Path, output
         base.update(_st.load_file(str(shard)))
     trained: dict = {}
     for shard in sorted(weights_dir.glob("*.safetensors")):
-        trained.update(_st.load_file(str(shard)))
+        trained.update({_base_name(k, base): v for k, v in _st.load_file(str(shard)).items()})
     if set(trained) != set(base):
         missing, extra = sorted(set(base) - set(trained))[:5], sorted(set(trained) - set(base))[:5]
         raise ValueError(f"trained weights do not match the base tensors (missing {missing}, unexpected {extra})")
@@ -178,4 +323,5 @@ def export_full_checkpoint(base_dir: str | Path, weights_dir: str | Path, output
     )
     receipt = {"base": str(base_dir), "weights": str(weights_dir), "tensors": len(trained)}
     (output_dir / "export-receipt.json").write_text(json.dumps(receipt))
+    _write_read_layout(output_dir, read_layout)
     return receipt

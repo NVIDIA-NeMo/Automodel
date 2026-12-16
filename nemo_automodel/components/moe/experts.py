@@ -58,6 +58,9 @@ _BIAS_CHUNK_THRESHOLD = 12288
 # row chunks during backward instead of retaining full expert-MLP activations.
 # Bias-free experts retain whole-dispatch GEMMs for throughput.
 _EXPERT_MLP_CHUNK_BYTES = 512 * 1024 * 1024
+# HybridEP combine reads BF16 tokens even when the expert parameters are stored in FP32.
+# Warm up with the activation dtype used by the pipeline. FP8 dispatch is disabled in init_hybrid_ep_buffer.
+_HYBRID_EP_WARMUP_DTYPE = torch.bfloat16
 
 
 if _HAVE_TRITON and _HAVE_TRITON_LANGUAGE:
@@ -1625,7 +1628,7 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
         self.token_dispatcher = None
         self.expert_activation = get_expert_activation_for_deepep(config)
 
-    def init_token_dispatcher(self, ep_mesh: DeviceMesh):
+    def init_token_dispatcher(self, ep_mesh: DeviceMesh, max_num_local_experts: int | None = None) -> None:
         self.ep_size = ep_mesh.size()
         self.ep_rank = ep_mesh.get_local_rank()
         ep_group = ep_mesh.get_group()
@@ -1666,6 +1669,7 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
             config=config,
             ep_group=ep_group,
             hidden_dim=self.config.expert_dim,
+            max_num_local_experts=max_num_local_experts,
         )
         if self.dispatcher_backend == "deepep":
             self._init_deepep_buffer(ep_group)
@@ -1748,7 +1752,7 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
             return ()
         return token_dispatcher.get_pipeline_runtime_initializers(
             hidden_dim=self.config.expert_dim,
-            dtype=self.config.dtype,
+            dtype=_HYBRID_EP_WARMUP_DTYPE,
         )
 
     def forward(
@@ -2400,7 +2404,9 @@ class GroupedExpertsTE(nn.Module):
             else:
                 missing_keys.append(down_bias_key)
 
-    def init_token_dispatcher(self, ep_mesh: DeviceMesh, moe_mesh: DeviceMesh | None = None):
+    def init_token_dispatcher(
+        self, ep_mesh: DeviceMesh, moe_mesh: DeviceMesh | None = None, max_num_local_experts: int | None = None
+    ) -> None:
         """
         Initialize the token dispatcher for expert parallelism.
 
@@ -2408,6 +2414,8 @@ class GroupedExpertsTE(nn.Module):
 
         Args:
             ep_mesh: Device mesh for expert parallelism.
+            moe_mesh: Full MoE mesh, when it differs from ``ep_mesh``.
+            max_num_local_experts: Largest per-rank expert count over the MoE layers of this process.
         """
         from nemo_automodel.components.models.common.utils import _patch_te_modules
 
@@ -2462,6 +2470,7 @@ class GroupedExpertsTE(nn.Module):
             config=token_dispatcher_config,
             ep_group=ep_mesh.get_group(),
             hidden_dim=self.config.expert_dim,
+            max_num_local_experts=max_num_local_experts,
         )
 
     def get_pipeline_runtime_initializers(self) -> tuple[HybridEPPipelineRuntimeInitializer, ...]:
@@ -2474,7 +2483,7 @@ class GroupedExpertsTE(nn.Module):
             return ()
         return self.token_dispatcher.get_pipeline_runtime_initializers(
             hidden_dim=self.config.expert_dim,
-            dtype=self.config.dtype,
+            dtype=_HYBRID_EP_WARMUP_DTYPE,
         )
 
     def forward(

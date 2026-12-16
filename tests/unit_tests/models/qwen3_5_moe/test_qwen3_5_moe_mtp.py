@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -153,6 +154,47 @@ class TestQwen3_5MoeMTP:
         assert out.mtp_per_depth_h is not None
         assert len(out.mtp_per_depth_h) == 1
         assert out.mtp_per_depth_h[0].shape == (1, 4, cfg.text_config.hidden_size)
+
+    def test_moe_vlm_mtp_train_forward_builds_mrope_positions(self):
+        """The MTP train forward splices the image itself and drops input_ids and the grids before the
+        backbone runs, so it must build the M-RoPE positions first; otherwise the backbone and the MTP
+        head get 1-D positions for the image tokens."""
+        cfg = _tiny_vl_config(mtp_num_hidden_layers=1)
+        cfg.image_token_id, cfg.video_token_id = 5, 6
+        cfg.vision_start_token_id, cfg.vision_end_token_id = 7, 8
+        model = Qwen3_5MoeForConditionalGeneration(cfg, backend=_backend())
+        model.train()
+
+        grid_h, grid_w = 3, 4  # spatial_merge_size=1: one image token per patch
+        input_ids = torch.tensor([[1, 7] + [5] * (grid_h * grid_w) + [8, 2, 3]])
+        vision = cfg.vision_config
+        patch_dim = vision.in_channels * vision.temporal_patch_size * vision.patch_size**2
+        # [T, H, W] positions: text at 0-1, the 3x4 image from 2, then text from 6.
+        expected = torch.tensor(
+            [
+                [0, 1] + [2] * 12 + [6, 7, 8],
+                [0, 1] + [2] * 4 + [3] * 4 + [4] * 4 + [6, 7, 8],
+                [0, 1] + [2, 3, 4, 5] * 3 + [6, 7, 8],
+            ]
+        ).unsqueeze(1)
+
+        backbone = model.model.language_model
+        with (
+            passthrough_layers([*backbone.layers.values(), *model.mtp.layers]),
+            patch.object(backbone, "forward", wraps=backbone.forward) as backbone_forward,
+            patch.object(model.mtp, "forward", wraps=model.mtp.forward) as mtp_forward,
+        ):
+            model(
+                input_ids=input_ids,
+                attention_mask=torch.ones_like(input_ids),
+                pixel_values=torch.randn(grid_h * grid_w, patch_dim),
+                image_grid_thw=torch.tensor([[1, grid_h, grid_w]]),
+                mm_token_type_ids=(input_ids == 5).long(),
+            )
+
+        mtp_forward.assert_called_once()
+        torch.testing.assert_close(backbone_forward.call_args.kwargs["position_ids"], expected)
+        torch.testing.assert_close(mtp_forward.call_args.kwargs["position_ids"], expected)
 
     def test_moe_vlm_packed_forward_keeps_a_batch_axis(self):
         cfg = _tiny_vl_config(mtp_num_hidden_layers=1)

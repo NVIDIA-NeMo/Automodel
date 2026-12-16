@@ -275,8 +275,11 @@ def test_static_check_jobs_check_out_the_merge_before_running(job_name):
     "case",
     [
         "outdated-base-snapshot",
+        "trailing-base",
         "stale-head",
-        "stale-base",
+        "diverged-base",
+        "rewound-base",
+        "unverifiable-base",
         "wrong-pr-parent",
         "reversed-parents",
         "single-parent",
@@ -312,8 +315,16 @@ def test_container_build_resolves_only_the_vetted_revision(tmp_path: Path, case:
     assert resolver["id"] == "revision"
 
     head, base, merge, other = (c * 40 for c in "abcd")
+    # The test merge sits on `other` while the live base branch is at `base`; the
+    # compare API reports how `base` relates to `other`.
+    older_base_cases = {
+        "trailing-base": {"status": "ahead", "ahead_by": 2, "behind_by": 0},
+        "diverged-base": {"status": "diverged", "ahead_by": 5, "behind_by": 8},
+        "rewound-base": {"status": "behind", "ahead_by": 0, "behind_by": 2},
+        "unverifiable-base": None,
+    }
     parents = {
-        "stale-base": [other, head],
+        **{name: [other, head] for name in older_base_cases},
         "wrong-pr-parent": [base, other],
         "reversed-parents": [head, base],
         "single-parent": [head],
@@ -333,13 +344,23 @@ def test_container_build_resolves_only_the_vetted_revision(tmp_path: Path, case:
     )
     output = tmp_path / "outputs"
     args_file = tmp_path / "graphql-args"
+    compare_calls = tmp_path / "compare-calls"
+    comparison = older_base_cases.get(case)
+    # An empty COMPARE_JSON makes the compare call fail, as an API error or unknown commit does.
     fixture = r"""
 gh() {
-  [[ "$1 $2" == "api graphql" ]] || return 1
-  printf '%s\0' "$@" >> "$GH_ARGS"
-  while [[ $# -gt 1 && "$1" != --jq ]]; do shift; done
-  [[ "$1" == --jq && $# == 2 ]] || return 1
-  jq -r "$2" <<< "$PR_JSON"
+  if [[ "$1 $2" == "api graphql" ]]; then
+    printf '%s\0' "$@" >> "$GH_ARGS"
+    while [[ $# -gt 1 && "$1" != --jq ]]; do shift; done
+    [[ "$1" == --jq && $# == 2 ]] || return 1
+    jq -r "$2" <<< "$PR_JSON"
+  elif [[ $# == 4 && "$1" == api && "$2" == repos/*/compare/* && "$3" == --jq ]]; then
+    printf '%s\n' "$2" >> "$COMPARE_CALLS"
+    [[ -n "$COMPARE_JSON" ]] || return 1
+    jq -r "$4" <<< "$COMPARE_JSON"
+  else
+    return 1
+  fi
 }
 """
     env = {
@@ -350,6 +371,8 @@ gh() {
         "GITHUB_OUTPUT": str(output),
         "GH_ARGS": str(args_file),
         "PR_JSON": json.dumps({"data": {"repository": {"pullRequest": pr}}}),
+        "COMPARE_CALLS": str(compare_calls),
+        "COMPARE_JSON": json.dumps(comparison) if comparison else "",
     }
     result = subprocess.run(["bash"], input=fixture + resolver["run"], text=True, env=env, capture_output=True)
     if ref == "pull-request/7":
@@ -360,16 +383,21 @@ gh() {
         assert "baseRef{target{oid}}" in query and "parents(first:3){nodes{oid}}" in query
     else:
         assert not args_file.exists()
-    if case in {"outdated-base-snapshot", "main", "queue", "deployment"}:
+    if case in older_base_cases:
+        assert compare_calls.read_text().splitlines() == [f"repos/example/repo/compare/{other}...{base}"]
+    else:
+        assert not compare_calls.exists()
+    if case in {"outdated-base-snapshot", "trailing-base", "main", "queue", "deployment"}:
         assert result.returncode == 0, result.stderr
-        assert output.read_text().splitlines() == (
-            [f"sha={merge}", "pr_number=7", f"base={base}"]
-            if case == "outdated-base-snapshot"
-            else [f"sha={head}", "pr_number=", "base="]
-        )
+        assert output.read_text().splitlines() == {
+            "outdated-base-snapshot": [f"sha={merge}", "pr_number=7", f"base={base}"],
+            "trailing-base": [f"sha={merge}", "pr_number=7", f"base={other}"],
+        }.get(case, [f"sha={head}", "pr_number=", "base="])
     else:
         assert result.returncode != 0
         assert not output.exists()
+    if case == "trailing-base":
+        assert f"::notice::Testing the merge on base {other}, 2 commit(s) behind {base};" in result.stdout
 
 
 def test_container_action_builds_without_caller_credentials() -> None:

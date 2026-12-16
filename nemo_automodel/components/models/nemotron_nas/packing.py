@@ -30,6 +30,7 @@ from transformers.cache_utils import Cache
 from transformers.models.llama.modeling_llama import apply_rotary_pos_emb
 
 from nemo_automodel.components.distributed.mesh import MeshContext
+from nemo_automodel.components.models.common.packing import root_packed_metadata_entry
 from nemo_automodel.shared.import_utils import safe_import_from
 
 
@@ -285,6 +286,8 @@ def apply_packing_adapters(model: nn.Module, *, mesh: MeshContext | None = None)
     model._nemo_unpacked_forward = model.forward
     model.forward = MethodType(_root_forward, model)
     model.validate_packed_attention_backend = MethodType(_validate_backend, model)
+    # The root translates Flash offsets before the remote backbone runs.
+    model.packed_metadata_entry_module = MethodType(root_packed_metadata_entry, model)
     backbone = model.model
     backbone._nemo_unpacked_causal_mask = backbone._update_causal_mask
     backbone._update_causal_mask = MethodType(_causal_mask, backbone)

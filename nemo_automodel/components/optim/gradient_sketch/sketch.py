@@ -338,7 +338,7 @@ class SketchState:
 
 
 def select_sketch_targets(model: nn.Module, settings: SketchSettings) -> list[tuple[str, nn.Module, str, bool]]:
-    """Return ``(name, module, parameter_name, is_fused_expert)`` for every sketch target."""
+    """Return ``(name, module, parameter_name, is_fused_expert)`` for every trainable sketch target."""
     targets: list[tuple[str, nn.Module, str, bool]] = []
     for name, module in model.named_modules():
         if settings.target_prefixes and not any(
@@ -348,16 +348,17 @@ def select_sketch_targets(model: nn.Module, settings: SketchSettings) -> list[tu
         if name.rsplit(".", 1)[-1] in settings.target_modules:
             if not isinstance(module, nn.Linear):
                 raise TypeError(f"gradient sketch requires nn.Linear targets, got {name}: {type(module)}")
-            targets.append((name, module, "weight", False))
+            if module.weight.requires_grad:
+                targets.append((name, module, "weight", False))
         for parameter_name in settings.target_parameters:
             parameter = module._parameters.get(parameter_name)
-            if parameter is None:
+            if parameter is None or not parameter.requires_grad:
                 continue
             if parameter.ndim != 3:
                 raise ValueError(f"Expected a 3-D fused expert weight: {name}.{parameter_name}")
             targets.append((f"{name}.{parameter_name}", module, parameter_name, True))
     if not targets:
-        raise ValueError("gradient sketch target_modules/target_parameters matched no modules or parameters")
+        raise ValueError("gradient sketch target_modules/target_parameters matched no trainable modules or parameters")
     return targets
 
 

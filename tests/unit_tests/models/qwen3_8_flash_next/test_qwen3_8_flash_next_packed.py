@@ -504,7 +504,7 @@ def test_qsa_route_extents_follow_gathered_keys_under_packed_cp() -> None:
     from nemo_automodel.components.models.qwen3_8_flash_next.layers import _qsa_route_extents
 
     boundaries = torch.tensor([0, 3, 10])
-    cp_context = SimpleNamespace(global_sequence_length=16)
+    cp_context = SimpleNamespace(global_sequence_length=16, global_cu_seqlens_cpu=None)
     assert _qsa_route_extents(8, packed_cu_seqlens=boundaries, cp_context=cp_context) == (7, 16)
     assert _qsa_route_extents(16, packed_cu_seqlens=boundaries, cp_context=None) == (7, 16)
     assert _qsa_route_extents(8, packed_cu_seqlens=None, cp_context=cp_context) == (16, 16)

@@ -278,6 +278,28 @@ Look for `HybridEP JIT cache: warm-started` and `stored` messages to confirm reu
 store-back. A populated cache reduces compilation work on later launches; it does not
 increase steady-state training throughput.
 
+### Reuse Triton Autotune Results Across Jobs
+
+The autotuned Triton kernels in AutoModel (the LoRA kernels and the Kimi-K3 SiTU and
+attention-residual kernels) store the measured time of each launch configuration in the
+Triton cache directory, next to the compiled kernels. A later process that finds the
+stored timings launches the fastest configuration without benchmarking the candidates
+again.
+
+The cache directory is `TRITON_CACHE_DIR`, by default `~/.triton/cache`. Reuse across
+jobs needs that directory to persist. If a container recreates the home directory for
+every job, set `TRITON_CACHE_DIR` to a persistent, writable directory before launching
+the training processes and mount it at that path inside the container:
+
+```bash
+export TRITON_CACHE_DIR=/mnt/shared/automodel/triton-cache
+```
+
+The first run with an empty cache still compiles and benchmarks every candidate. Triton
+keys the stored timings by its version, the GPU target, the kernel source, the kernel's
+autotune key, and the candidate list, so a changed kernel or a different GPU architecture
+is benchmarked again. Delete the directory to benchmark from scratch.
+
 ## Configure the MFU Reference Peak
 
 Training recipes detect the current CUDA device and look up its dense peak for

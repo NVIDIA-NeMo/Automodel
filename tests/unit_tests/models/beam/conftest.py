@@ -21,13 +21,13 @@ os.environ.setdefault("NVIDIA_TF32_OVERRIDE", "0")
 import pytest
 import torch
 
-from nemo_automodel.components.models.common import BackendConfig
+# The parity tests compare with the HF Beam model. Load it at collection time: the first import pays transformers'
+# package metadata scan (~5 s cold), which would otherwise count against the runtime budget of whichever test runs
+# first.
+import transformers.models.beam.modeling_beam  # noqa: F401
 
-transformers = pytest.importorskip("transformers")
-# Load the HF Beam config and modeling modules at collection time: the first import pays transformers' package metadata
-# scan (~5 s cold), which would otherwise count against the runtime budget of whichever test runs first.
-pytest.importorskip("transformers.models.beam.configuration_beam")
-pytest.importorskip("transformers.models.beam.modeling_beam")
+from nemo_automodel.components.models.beam.config import BeamConfig
+from nemo_automodel.components.models.common import BackendConfig
 
 
 @pytest.fixture(autouse=True)
@@ -61,8 +61,6 @@ def _eager_moe_swiglu(monkeypatch):
 @pytest.fixture
 def beam_config():
     """4 layers: dense+sliding+RoPE, MoE+full+NoPE(SSMax), MoE+sliding+RoPE, MoE+full+NoPE(SSMax)."""
-    from transformers.models.beam import BeamConfig
-
     cfg = BeamConfig(
         vocab_size=256,
         hidden_size=64,
