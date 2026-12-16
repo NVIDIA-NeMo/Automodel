@@ -14,7 +14,7 @@
 
 # EXPERIMENTAL full pretrained GLM-5.3-Flash (glm5_next), not glm_moe_dsa or a tiny model.
 # 4 nodes x 8 GPUs: WORLD_SIZE=32, FSDP2 DP-shard=32, EP=32, 9 experts/rank.
-# Two optimizer steps are requested; full-model/multi-node validation is pending.
+# Two optimizer steps with packed HellaSwag on 32 H100 GPUs.
 # Requires a multi-node launcher; --nproc-per-node 8 alone starts only one node.
 # See ../README_qat.md. No CPU full-model initialization or packed shard export.
 recipe: TrainFinetuneRecipeForNextTokenPrediction
@@ -98,7 +98,9 @@ distributed:
   sequence_parallel: false
   activation_checkpointing: true
   moe:
-    reshard_after_forward: false
+    reshard_after_forward: true
+    # Replay the full block because FLA caches packed sequence metadata across calls.
+    ignore_router_for_ac: false
     # FSDP must also own the frozen visual branch outside language_model.
     wrap_outer_model: true
 
@@ -120,7 +122,7 @@ dataset:
     trust_remote_code: false
 
 packed_sequence:
-  packed_sequence_size: 4096
+  packed_sequence_size: 2048
   packing_strategy: thd
   max_packs: 64
 

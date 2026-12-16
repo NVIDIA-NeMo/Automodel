@@ -19,9 +19,10 @@ QAT supports the following modes:
 | [DeepSeek-V4-Flash](deepseek_v4/deepseek_v4_flash_hellaswag_experts_qat.yaml) | Experimental full pretrained backbone, expert-only LoRA MXFP4 | 4 nodes × 8 GPUs, EP32 |
 | [GLM-5.3-Flash](glm/glm_5.3_flash_hellaswag_experts_qat.yaml) | Experimental full pretrained backbone, expert-only LoRA FP8/FP32 scales | 4 nodes × 8 GPUs, EP32 |
 
-V4 and GLM are **experimental reference configurations**. Earlier full-model smoke
-tests used synthetic overrides; they do not establish that these HellaSwag YAMLs
-ran unchanged, convergence, task-quality gains, or native serving parity.
+V4 and GLM are **experimental reference configurations**. Both completed two
+optimizer steps on packed HellaSwag with 32 H100 GPUs. These short runs check
+execution and finite losses only. Convergence, task quality, and native serving
+parity remain unverified.
 
 ## Reference Train-Inference Consistency Evidence
 

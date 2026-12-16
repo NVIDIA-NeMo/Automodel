@@ -14,7 +14,7 @@
 
 # EXPERIMENTAL full pretrained DeepSeek-V4-Flash backbone, not a tiny model.
 # 4 nodes x 8 GPUs: WORLD_SIZE=32, FSDP2 DP-shard=32, EP=32, 8 experts/rank.
-# Two optimizer steps are requested; full-model/multi-node validation is pending.
+# Two optimizer steps with packed HellaSwag on 32 H100 GPUs.
 # Requires a multi-node launcher; --nproc-per-node 8 alone starts only one node.
 # See ../README_qat.md. No CPU full-model initialization or packed shard export.
 recipe: TrainFinetuneRecipeForNextTokenPrediction

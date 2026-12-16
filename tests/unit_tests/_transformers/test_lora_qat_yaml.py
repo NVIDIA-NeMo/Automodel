@@ -183,13 +183,14 @@ def test_example_keeps_single_rank_bf16_smoke_test_settings() -> None:
 
 
 @pytest.mark.parametrize(
-    ("path", "model_id", "config_target", "expert_count", "wrap_outer_model"),
+    ("path", "model_id", "config_target", "expert_count", "wrap_outer_model", "reshard_after_forward"),
     [
         (
             V4_EXAMPLE,
             "deepseek-ai/DeepSeek-V4-Flash",
             "nemo_automodel.components.models.deepseek_v4.config.DeepseekV4Config.from_pretrained",
             256,
+            False,
             False,
         ),
         (
@@ -198,11 +199,17 @@ def test_example_keeps_single_rank_bf16_smoke_test_settings() -> None:
             "nemo_automodel.components.models.glm5_next.config.Glm5NextConfig.from_pretrained",
             288,
             True,
+            True,
         ),
     ],
 )
 def test_full_model_recipe_snapshot(
-    path: Path, model_id: str, config_target: str, expert_count: int, wrap_outer_model: bool
+    path: Path,
+    model_id: str,
+    config_target: str,
+    expert_count: int,
+    wrap_outer_model: bool,
+    reshard_after_forward: bool,
 ) -> None:
     """Check main-recipe contracts and parse topology without creating a mesh/model."""
     from nemo_automodel.components.datasets.llm.hellaswag import HellaSwagConfig
@@ -243,12 +250,13 @@ def test_full_model_recipe_snapshot(
     assert cfg.distributed.tp_size == cfg.distributed.cp_size == cfg.distributed.pp_size == 1
     assert cfg.distributed.sequence_parallel is False
     assert cfg.distributed.activation_checkpointing is True
-    assert cfg.distributed.moe.reshard_after_forward is False
     assert cfg.distributed.moe.wrap_outer_model is wrap_outer_model
     parsed = parse_distributed_section(raw["distributed"])
     assert parsed["ep_size"] == world
     assert parsed["dp_replicate_size"] == 1
     assert parsed["pipeline_config"] is None
+    assert parsed["moe_parallel_config"].reshard_after_forward is reshard_after_forward
+    assert parsed["moe_parallel_config"].ignore_router_for_ac is (path != GLM_EXAMPLE)
     assert parsed["moe_parallel_config"].wrap_outer_model is wrap_outer_model
 
     assert cfg.step_scheduler.local_batch_size == 1
@@ -260,7 +268,7 @@ def test_full_model_recipe_snapshot(
     assert cfg.checkpoint.dequantize_base_checkpoint is True
     assert cfg.checkpoint.save_consolidated is False
     assert cfg.compile.enabled is False
-    assert cfg.packed_sequence.packed_sequence_size == 4096
+    assert cfg.packed_sequence.packed_sequence_size == (2048 if path == GLM_EXAMPLE else 4096)
     assert cfg.packed_sequence.packing_strategy == "thd"
     assert cfg.packed_sequence.max_packs == world * cfg.step_scheduler.max_steps
     assert cfg.dist_env.backend == "nccl"

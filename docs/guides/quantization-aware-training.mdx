@@ -192,9 +192,10 @@ Both recipes use rank-4/alpha-8 LoRA, BF16 base/adapters, zero dropout, QAT from
 step zero, and activation checkpointing. Keep DoRA, Triton/memory-efficient LoRA,
 compilation, TE FP8, and autocast off.
 
-Both recipes pack up to 8192 HellaSwag examples into 64 THD sequences of
-4096 tokens for two optimizer steps at local batch 1 and global batch 32.
-DeepSeek uses TileLang attention for packed training. GLM uses SDPA.
+Both recipes pack up to 8192 HellaSwag examples into 64 THD sequences
+for two optimizer steps at local batch 1 and global batch 32.
+DeepSeek uses 4096-token packs with TileLang attention. GLM uses 2048-token
+packs with SDPA and reshards after forward to limit peak memory during backward.
 Validation and checkpoint output are disabled.
 
 ### Distributed Launch Requirements
