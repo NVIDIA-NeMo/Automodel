@@ -1527,8 +1527,9 @@ class Qwen3_8_FlashNextPLELayer(nn.Module):
 
         Returns:
             PLE delta of shape
-            ``[batch, sequence, hc_count * hidden_size]``. The output does not
-            alias or mutate ``hidden_states``.
+            ``[batch, sequence, hc_count * hidden_size]`` in the dtype of
+            ``hidden_states``, also under autocast. The output does not alias
+            or mutate ``hidden_states``.
         """
         if hidden_states.ndim != 3:
             raise ValueError(
@@ -1584,7 +1585,9 @@ class Qwen3_8_FlashNextPLELayer(nn.Module):
         normalized_gated_value = self._apply_branch_norm(self.norm_conv, gated_value)
         gated_value = gated_value.flatten(start_dim=-2)
         normalized_gated_value = normalized_gated_value.flatten(start_dim=-2)
-        return gated_value + self._causal_short_conv(normalized_gated_value, cp_context, sequence_ids)
+        delta = gated_value + self._causal_short_conv(normalized_gated_value, cp_context, sequence_ids)
+        # Under autocast the gate's sum runs in fp32; keep the streams in their own dtype.
+        return delta.to(hidden_states.dtype)
 
     @torch.no_grad()
     def init_weights(self, initializer_range: float = 0.02) -> None:
