@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Hashable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TypeAlias, TypedDict, cast
@@ -28,7 +28,7 @@ from torchdata.stateful_dataloader import StatefulDataLoader
 
 from nemo_automodel.components.datasets.diffusion.loader import DiffusionDataloaderBuild
 
-from .base_dataset import BaseMultiresolutionDataset
+from .base_dataset import BaseMultiresolutionDataset, BucketInfo, _BucketGroup
 from .sampler import SequentialBucketSampler
 
 # Metadata comes from JSON manifests or the equivalent torch-saved cache fields.
@@ -51,6 +51,10 @@ logger = logging.getLogger(__name__)
 class _CompoundBucketSignatureMetadata(TypedDict):
     target: list[int]
     contexts: list[list[int]]
+
+
+class _ImageEditBucketGroup(_BucketGroup):
+    compound_bucket_signature: _CompoundBucketSignatureMetadata
 
 
 class _ImageEditCacheMetadata(TypedDict, total=False):
@@ -288,7 +292,8 @@ class ImageEditDataset(BaseMultiresolutionDataset):
         return metadata
 
     def _group_by_bucket(self) -> None:
-        self.bucket_groups = {}
+        bucket_groups: dict[Hashable, _BucketGroup] = {}
+        signatures: list[_CompoundBucketSignature] = []
 
         for index, item in enumerate(self.metadata):
             signature = _parse_compound_bucket_signature(
@@ -302,8 +307,8 @@ class ImageEditDataset(BaseMultiresolutionDataset):
             latent_pixels = target_height * target_width + sum(
                 context_height * context_width for _, context_height, context_width in signature.contexts
             )
-            if signature not in self.bucket_groups:
-                self.bucket_groups[signature] = {
+            if signature not in bucket_groups:
+                group: _ImageEditBucketGroup = {
                     "indices": [],
                     "aspect_name": aspect_name,
                     "aspect_ratio": aspect_ratio,
@@ -311,15 +316,18 @@ class ImageEditDataset(BaseMultiresolutionDataset):
                     "pixels": latent_pixels,
                     "compound_bucket_signature": _signature_to_metadata(signature),
                 }
-            self.bucket_groups[signature]["indices"].append(index)
+                bucket_groups[signature] = group
+                signatures.append(signature)
+            bucket_groups[signature]["indices"].append(index)
 
-        self.sorted_bucket_keys = sorted(
-            self.bucket_groups,
-            key=lambda signature: (self.bucket_groups[signature]["pixels"], signature.target, signature.contexts),
+        signatures.sort(
+            key=lambda signature: (bucket_groups[signature]["pixels"], signature.target, signature.contexts)
         )
+        self.bucket_groups = bucket_groups
+        self.sorted_bucket_keys = signatures
         logger.info("Dataset organized into %d compound image-edit buckets", len(self.bucket_groups))
 
-    def get_bucket_info(self) -> dict[str, int | dict[str, int]]:
+    def get_bucket_info(self) -> BucketInfo:
         """Return target/context shape groups used by the bucket sampler.
 
         Returns:
@@ -328,6 +336,7 @@ class ImageEditDataset(BaseMultiresolutionDataset):
         """
         buckets: dict[str, int] = {}
         for signature, group in self.bucket_groups.items():
+            assert isinstance(signature, _CompoundBucketSignature)
             target = "x".join(str(dimension) for dimension in signature.target)
             contexts = ",".join("x".join(str(dimension) for dimension in shape) for shape in signature.contexts)
             buckets[f"target={target}/contexts=[{contexts}]"] = len(group["indices"])
