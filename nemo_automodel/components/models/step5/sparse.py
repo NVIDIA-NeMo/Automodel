@@ -66,7 +66,7 @@ if _HAVE_TRITON and _HAVE_TL:
         BLOCK_Q: tl.constexpr,
         BLOCK_K: tl.constexpr,
     ):
-        row = tl.program_id(0) * BLOCK_Q + tl.arange(0, BLOCK_Q)
+        row = tl.program_id(0).to(tl.int64) * BLOCK_Q + tl.arange(0, BLOCK_Q)
         col = tl.program_id(1) * BLOCK_K + tl.arange(0, BLOCK_K)
         batch, group = tl.program_id(2) // GROUPS, tl.program_id(2) % GROUPS
         dim = tl.arange(0, BLOCK_D)

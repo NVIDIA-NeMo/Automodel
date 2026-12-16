@@ -141,6 +141,26 @@ def test_cuda_indexer_scores_and_region_bitmap() -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_cuda_indexer_scores_past_int32_query_offset() -> None:
+    """Score a tile whose query offset passes 2**31 elements (issue #5325)."""
+    from nemo_automodel.components.models.step5.sparse import indexer_score_tile
+
+    queries, start, groups, heads, dim = 524320, 524288, 4, 4, 256
+    if torch.cuda.get_device_properties(0).total_memory < 12 * 2**30:
+        pytest.skip("needs about 4.3 GB for the query tensor")
+    torch.manual_seed(5325)
+    query = torch.zeros(1, queries, groups, heads, dim, device="cuda", dtype=torch.bfloat16)
+    query[:, start:] = torch.randn(1, queries - start, groups, heads, dim, device="cuda").to(torch.bfloat16)
+    weights = torch.zeros(1, queries, groups, heads, device="cuda")
+    weights[:, start:] = torch.randn(1, queries - start, groups, heads, device="cuda")
+    summary = torch.randn(1, 333, dim, device="cuda").to(torch.bfloat16)
+    actual = indexer_score_tile(query, weights, summary, start, queries)
+    expected = indexer_score_tile(query[:, start:].clone(), weights[:, start:].clone(), summary, 0, queries - start)
+    assert expected.abs().sum() > 0
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("region_count,expected_bitmap", [(16386, True), (16539, False), (33025, False)])
 def test_fa4_membership_crossover_preserves_native_192_outputs_and_gradients(
     monkeypatch: pytest.MonkeyPatch, region_count: int, expected_bitmap: bool
