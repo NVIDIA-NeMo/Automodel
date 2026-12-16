@@ -486,9 +486,19 @@ def test_residual_in_fp32_keeps_the_streams_fp32_between_bf16_branches() -> None
         for block in model.model.language_model.layers.values():
             block.register_forward_hook(lambda m, a, output: stream_dtypes.add(output.dtype))
             block.input_layernorm.register_forward_hook(lambda m, a, output: branch_dtypes.add(output.dtype))
+        # One stream write (the MLP block) against the same write done in FP32 here.
+        block, seen = model.model.language_model.layers["1"], {}
+        block.register_forward_hook(lambda m, a, output: seen.update(streams=a[0].clone(), written=output))
+        block.mlp.register_forward_hook(lambda m, a, output: seen.update(update=output))
         assert torch.isfinite(model(input_ids).logits).all()
         assert stream_dtypes == {torch.float32 if flag else torch.bfloat16}
         assert branch_dtypes == {torch.bfloat16}
+        _, write, retention = block.residual_connection()
+        streams = seen["streams"].float().unflatten(-1, (3, -1))
+        expected = streams * retention[:, None] + seen["update"].float().unsqueeze(-2) * write[:, None]
+        error = (seen["written"].float() - expected.flatten(-2)).abs().max() / expected.abs().max()
+        # FP32 streams keep the write to FP32 rounding; BF16 streams round it to BF16.
+        assert error < 1e-6 if flag else error > 1e-4
 
     # The compiled read chains hand the branch its parameter dtype as well.
     streams = torch.randn(2, 5, 3 * 8, generator=torch.Generator().manual_seed(3))
