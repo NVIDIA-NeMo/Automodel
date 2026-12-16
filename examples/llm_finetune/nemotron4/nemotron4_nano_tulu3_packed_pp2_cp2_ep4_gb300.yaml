@@ -134,6 +134,7 @@ distributed:
         - model.language_model.residual_readout
         - model.language_model.norm
         - lm_head
+        - mtp
 
 loss_fn:
   _target_: nemo_automodel.components.loss.masked_ce.MaskedCrossEntropy
