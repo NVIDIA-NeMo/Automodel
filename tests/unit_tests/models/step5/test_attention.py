@@ -1750,3 +1750,11 @@ def test_indexer_temporary_sentinel_width_boundary(monkeypatch: pytest.MonkeyPat
     assert concat_dtypes and set(concat_dtypes) == {dtype}
     assert (actual.region_ids[0, 0, 0] == sentinel).sum() == 2
     assert actual.region_ids[0, 0, -1].tolist() == [0, 1, 5]
+
+
+def test_indexer_tile_offset_width() -> None:
+    query = torch.empty((1, 2**20, 4, 4, 256), device="meta", dtype=torch.bfloat16)
+    assert not sparse._needs_wide_offsets(query[:, : 2**19])
+    assert sparse._needs_wide_offsets(query[:, : 2**19 + 1])
+    assert not sparse._needs_wide_offsets(query[:, -128:])
+    assert sparse._needs_wide_offsets(query[:, :: 2**19])

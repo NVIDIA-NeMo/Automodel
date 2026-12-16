@@ -44,7 +44,6 @@ if _HAVE_TRITON and _HAVE_TL:
         w,
         k,
         out,
-        query_start,
         queries,
         regions,
         q_batch,
@@ -63,13 +62,14 @@ if _HAVE_TRITON and _HAVE_TL:
         HEADS: tl.constexpr,
         DIM: tl.constexpr,
         BLOCK_D: tl.constexpr,
+        WIDE: tl.constexpr,
         BLOCK_Q: tl.constexpr,
         BLOCK_K: tl.constexpr,
     ):
-        # Scalar strides below 2**31 arrive as int32, so every index they multiply must be int64.
-        row = tl.program_id(0).to(tl.int64) * BLOCK_Q + tl.arange(0, BLOCK_Q)
-        col = tl.program_id(1).to(tl.int64) * BLOCK_K + tl.arange(0, BLOCK_K)
-        batch_group = tl.program_id(2).to(tl.int64)
+        dtype: tl.constexpr = tl.int64 if WIDE else tl.int32
+        row = tl.program_id(0).to(dtype) * BLOCK_Q + tl.arange(0, BLOCK_Q)
+        col = tl.program_id(1).to(dtype) * BLOCK_K + tl.arange(0, BLOCK_K)
+        batch_group = tl.program_id(2).to(dtype)
         batch, group = batch_group // GROUPS, batch_group % GROUPS
         dim = tl.arange(0, BLOCK_D)
         keys = tl.load(
@@ -80,18 +80,13 @@ if _HAVE_TRITON and _HAVE_TL:
         scores = tl.zeros((BLOCK_Q, BLOCK_K), tl.float32)
         for head in tl.static_range(HEADS):
             query = tl.load(
-                q
-                + batch * q_batch
-                + (query_start + row[:, None]) * q_token
-                + group * q_group
-                + head * q_head
-                + dim[None, :],
+                q + batch * q_batch + row[:, None] * q_token + group * q_group + head * q_head.to(dtype) + dim[None, :],
                 (row[:, None] < queries) & (dim[None, :] < DIM),
                 other=0,
             )
-            weight = tl.load(
-                w + batch * w_batch + (query_start + row) * w_token + group * w_group + head, row < queries, other=0
-            ).to(tl.float32)
+            weight = tl.load(w + batch * w_batch + row * w_token + group * w_group + head, row < queries, other=0).to(
+                tl.float32
+            )
             dot = tl.dot(query, keys, out_dtype=tl.float32)
             scores += tl.maximum(dot, 0) * weight[:, None]
         tl.store(
@@ -128,6 +123,13 @@ def pack_region_bitmap(ids: torch.Tensor, regions: int) -> torch.Tensor:
     return bitmap
 
 
+def _needs_wide_offsets(tensor: torch.Tensor) -> bool:
+    """Offsets are relative to the view's data pointer, in elements."""
+    if tensor.is_contiguous():
+        return tensor.numel() > 2**31
+    return sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride())) >= 2**31
+
+
 def indexer_score_tile(
     query: torch.Tensor, weights: torch.Tensor, summary: torch.Tensor, start: int, stop: int
 ) -> torch.Tensor:
@@ -150,18 +152,21 @@ def indexer_score_tile(
     if query.is_cuda:
         if not (_HAVE_TRITON and _HAVE_TL):
             raise ImportError("Step5 CUDA selection requires Triton")
+        # Rebase pointers so late tiles of long sequences still use narrow offsets.
+        query = query[:, start:stop]
+        weights = weights[:, start:stop]
         _score_regions[(triton.cdiv(count, 32), triton.cdiv(regions, 128), batch * groups)](
             query,
             weights,
             summary,
             scores,
-            start,
             count,
             regions,
             *query.stride()[:4],
             *weights.stride()[:3],
             *summary.stride()[:2],
             *scores.stride()[:3],
+            WIDE=any(_needs_wide_offsets(t) for t in (query, weights, summary, scores)),
             GROUPS=groups,
             HEADS=heads,
             DIM=dim,
