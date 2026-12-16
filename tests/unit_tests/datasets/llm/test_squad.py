@@ -247,7 +247,7 @@ def test_chat_template_path():
 
 
 def test_generation_prompt_masking():
-    """Keep the answer and EOS supervised when the template supplies an empty reasoning block."""
+    """Check that masking preserves the answer and end-of-turn token."""
     vocab = {"unk": 0, "assistant": 1, "<think></think>": 2, "round": 3, "eos": 4, "pad": 5}
     backend = Tokenizer(models.WordLevel(vocab, unk_token="unk"))
     backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
