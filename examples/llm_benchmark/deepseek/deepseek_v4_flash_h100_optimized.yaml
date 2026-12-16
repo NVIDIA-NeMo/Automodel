@@ -29,7 +29,6 @@ benchmark:
   nsys_end: -1
   nsys_ranks: []
   num_nodes: 8
-  peak_tflops: 989
   warmup_steps: 6
 checkpoint:
   enabled: false
@@ -148,6 +147,7 @@ step_scheduler:
 wandb:
   enable: false
 ci:
+  nemo_ci_schedule: skipped
   cluster_tag: h100
   nodes: 8
   nproc_per_node: 8

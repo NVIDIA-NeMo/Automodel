@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
 import logging
 import math
 from collections.abc import Callable, Generator
@@ -42,8 +43,10 @@ from nemo_automodel.components._peft.lora_kernel import (
     lora_forward_wrapper,
 )
 from nemo_automodel.components._peft.module_matcher import ModuleMatcher
+from nemo_automodel.components.models.common.lm_head import LMHead
 from nemo_automodel.components.moe.layers import GroupedExperts, GroupedExpertsDeepEP, GroupedExpertsTE
 from nemo_automodel.components.moe.mok_experts import GroupedExpertsMoK
+from nemo_automodel.components.moe.quantized_experts import PackedParameterProvider
 from nemo_automodel.shared.import_utils import safe_import, safe_import_te
 from nemo_automodel.shared.tp_linear import tp_linear_forward
 from nemo_automodel.shared.utils import dtype_from_str
@@ -231,10 +234,30 @@ class LinearLoRA(nn.Linear):
         obj.dropout_position = dropout_position
 
         if obj.use_dora:
-            # initialize DoRA magnitude vector to ||W|| (row-wise L2 norm).
-            with torch.no_grad():
-                weight_norm = torch.linalg.norm(obj.weight.data, dim=1).to(dtype=dtype, device=device)
-            obj.lora_magnitude = nn.Parameter(weight_norm, requires_grad=True)
+            obj.lora_magnitude = nn.Parameter(
+                torch.empty(out_features, dtype=dtype, device=device),
+                requires_grad=True,
+            )
+            LinearLoRA.init_dora_magnitude(obj)
+
+    @torch.no_grad
+    def init_dora_magnitude(self) -> None:
+        """Set the DoRA magnitude vector to the row-wise L2 norm of the current base weight.
+
+        ``self.weight`` is a Tensor of shape [out_features, in_features] and may be a DTensor
+        (for example ``Shard(0)`` under FSDP2, or ``Shard(0)``/``Shard(1)`` under TP).
+        ``self.lora_magnitude`` is a Tensor of shape [out_features], updated in place so the
+        parameter object is kept; when it is a DTensor, the norm is redistributed to its placements
+        first. The norm is computed in the weight's dtype and cast to the magnitude's dtype.
+
+        Called at adapter creation and again after the base checkpoint is loaded, because on
+        the meta-device path the weight only gets its real values after the adapter exists.
+        """
+        weight_norm = torch.linalg.norm(self.weight, dim=1)
+        magnitude = self.lora_magnitude
+        if isinstance(magnitude, DTensor):
+            weight_norm = weight_norm.redistribute(magnitude.device_mesh, magnitude.placements)
+        magnitude.copy_(weight_norm)
 
     def _dora_weight_norm(self) -> torch.Tensor:
         """
@@ -515,6 +538,15 @@ class TritonLinearLoRA(LinearLoRA):
         return res + lora_res
 
 
+@functools.cache
+def _patched_linear_lora_class(linear_lora_cls: type[LinearLoRA], cls: type[nn.Module]) -> type[LinearLoRA]:
+    """Return the LoRA subclass shared by every linear patched with this (adapter, base) class pair.
+
+    Cached for the process lifetime and never invalidated; per-module adapter state must stay on the instance.
+    """
+    return type("PatchedLinearLoRA", (linear_lora_cls, cls), {})
+
+
 def patch_linear_module(
     orig_linear: nn.Linear | _TELinear,
     dim: int = 8,
@@ -563,8 +595,18 @@ def patch_linear_module(
         use_triton = False
     if not isinstance(orig_linear, tuple(linear_types)):
         raise NotImplementedError("Expected isinstance(orig_linear, nn.Linear)")
+    if isinstance(orig_linear, LMHead) and orig_linear.logits_dtype is not None:
+        raise ValueError(
+            "LoRA replaces a linear's projection, which would drop this LM head's logits_dtype; "
+            "leave the head out, e.g. with exclude_modules=['*.lm_head']."
+        )
     assert not hasattr(orig_linear, "super_fwd"), orig_linear.super_fwd
 
+    packed_base = isinstance(orig_linear, PackedParameterProvider)
+    if packed_base and use_dora:
+        raise ValueError("DoRA requires a floating-point base weight")
+    if packed_base and lora_dtype is None:
+        lora_dtype = torch.bfloat16
     if use_dora:
         if HAS_TE and isinstance(orig_linear, transformer_engine.pytorch.Linear):
             raise ValueError("DoRA is not supported for transformer_engine.pytorch.Linear layers.")
@@ -575,7 +617,7 @@ def patch_linear_module(
     linear_lora_cls = TritonLinearLoRA if use_triton else LinearLoRA
     cls = orig_linear.__class__
     original_forward = orig_linear.forward
-    new_cls = type("PatchedLinearLoRA", (linear_lora_cls, cls), {})
+    new_cls = _patched_linear_lora_class(linear_lora_cls, cls)
     # Establish the actual adapter type before initializing its typed state.
     orig_linear.__class__ = new_cls
     if not isinstance(orig_linear, LinearLoRA):
@@ -606,9 +648,8 @@ def patch_linear_module(
                 "quant_state is not supported with transformer_engine.pytorch.Linear"
             )
         orig_linear.super_fwd = original_forward
-    elif HAS_TE and isinstance(orig_linear, transformer_engine.pytorch.Linear):
-        # Delegate base computation to TE's forward so TE kernels (including FP8)
-        # are used instead of falling back to F.linear().
+    elif packed_base or (HAS_TE and isinstance(orig_linear, transformer_engine.pytorch.Linear)):
+        # Preserve the base module's quantized forward under the LoRA branch.
         orig_linear.super_fwd = original_forward
 
     if layer_name is not None:

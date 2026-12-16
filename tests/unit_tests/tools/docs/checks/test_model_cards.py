@@ -244,3 +244,39 @@ def test_description_validator_accepts_a_valid_model_card(tmp_path: Path):
     card.write_text(f'---\ntitle: "Model-1B"\ndescription: "{description}"\n---\n')
 
     checks._validate_descriptions(tmp_path)
+
+
+@pytest.mark.parametrize("mutation", [None, "source", "publisher", "title", "slug", "recipe", "no_recipe", "ngc"])
+def test_local_checkpoint_card_requires_consistent_identity_and_local_recipes(
+    tmp_path: Path, mutation: str | None
+) -> None:
+    recipe = tmp_path / "examples/model.yaml"
+    recipe.parent.mkdir()
+    recipe.write_text(
+        "model:\n  pretrained_model_name_or_path: "
+        + ("another/checkpoint" if mutation == "recipe" else "${oc.env:CHECKPOINT}")
+        + "\n"
+    )
+    document = (
+        '---\ntitle: "Example"\n'
+        "slug: model-coverage/large-language-models/amazon/example\n"
+        "checkpoint_source: local\ncheckpoint_publisher: amazon\n---\n"
+    )
+    if mutation != "no_recipe":
+        document += "[Recipe](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/model.yaml)\n"
+    replacements = {
+        "source": ("checkpoint_source: local", "checkpoint_source: unknown"),
+        "publisher": ("checkpoint_publisher: amazon", "checkpoint_publisher: null"),
+        "title": ('title: "Example"', 'title: "Different"'),
+        "slug": ("/amazon/example", "/other/example"),
+        "ngc": ("checkpoint_source: local", "checkpoint_source: local\nngc_checkpoint: 123/team/Example:v1"),
+    }
+    if mutation in replacements:
+        document = document.replace(*replacements[mutation])
+    card = tmp_path / "example.mdx"
+    card.write_text(document)
+    if mutation is None:
+        _validate_model_card_recipe_identity(tmp_path, card)
+    else:
+        with pytest.raises(ValueError):
+            _validate_model_card_recipe_identity(tmp_path, card)

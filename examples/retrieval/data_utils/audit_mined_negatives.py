@@ -17,10 +17,13 @@
 import argparse
 import json
 import math
-import os
-import tempfile
 from pathlib import Path
 from typing import Any
+
+if __package__:
+    from .retrieval_json import write_training_json
+else:
+    from retrieval_json import write_training_json
 
 
 def _doc_id(doc: Any) -> str:
@@ -42,7 +45,7 @@ def _score_state(doc: Any) -> str:
     return "finite" if math.isfinite(score) else "non_finite"
 
 
-def audit_records(
+def _audit_records(
     records: list[dict[str, Any]],
     *,
     drop_invalid_negatives: bool = False,
@@ -81,6 +84,7 @@ def audit_records(
     for row_idx, record in enumerate(records):
         pos_ids = {_doc_id(doc) for doc in record.get("pos_doc", [])}
         seen_neg_ids = set()
+        retained_neg_ids = set()
         cleaned_negatives = []
         row_has_findings = False
 
@@ -113,7 +117,7 @@ def audit_records(
 
             if neg_id in seen_neg_ids:
                 summary["duplicate_negative"] += 1
-                should_drop = True
+                should_drop = should_drop or neg_id in retained_neg_ids
                 row_has_findings = True
                 _append_finding(findings, max_findings, row_idx, record, neg_id, "duplicate_negative")
             seen_neg_ids.add(neg_id)
@@ -133,6 +137,7 @@ def audit_records(
             if drop_invalid_negatives and should_drop:
                 summary["dropped_negatives"] += 1
                 continue
+            retained_neg_ids.add(neg_id)
             cleaned_negatives.append(neg_doc)
 
         if len(cleaned_negatives) < min_negatives:
@@ -192,7 +197,7 @@ def audit_training_data(
 ) -> tuple[dict[str, int], dict[str, Any], list[dict[str, Any]]]:
     """Audit a top-level retrieval JSON object."""
     records = training_data.get("data", [])
-    summary, cleaned_records, findings = audit_records(
+    summary, cleaned_records, findings = _audit_records(
         records,
         drop_invalid_negatives=drop_invalid_negatives,
         max_findings=max_findings,
@@ -255,30 +260,7 @@ def main() -> int:
     payload = {"summary": summary, "findings": findings}
     if args.output is not None:
         output_path = Path(args.output)
-        if output_path.resolve().parent != input_path.resolve().parent:
-            corpus = cleaned_training_data.get("corpus", [])
-            entries = [corpus] if isinstance(corpus, dict) else corpus
-            relocated_entries = []
-            for entry in entries:
-                relocated = dict(entry)
-                corpus_path = entry.get("path")
-                if corpus_path and not Path(corpus_path).is_absolute() and "://" not in corpus_path:
-                    target = (input_path.resolve().parent / corpus_path).resolve()
-                    relocated["path"] = os.path.relpath(target, output_path.resolve().parent)
-                relocated_entries.append(relocated)
-            if "corpus" in cleaned_training_data:
-                cleaned_training_data["corpus"] = (
-                    relocated_entries[0] if isinstance(corpus, dict) else relocated_entries
-                )
-        temporary_path = None
-        try:
-            with tempfile.NamedTemporaryFile("w", dir=output_path.parent, prefix=".audit.", delete=False) as f:
-                temporary_path = Path(f.name)
-                json.dump(cleaned_training_data, f, indent=2)
-            temporary_path.replace(output_path)
-        finally:
-            if temporary_path is not None:
-                temporary_path.unlink(missing_ok=True)
+        write_training_json(cleaned_training_data, input_path, output_path)
 
         if args.drop_invalid_negatives:
             remaining_summary, _, remaining_findings = audit_training_data(

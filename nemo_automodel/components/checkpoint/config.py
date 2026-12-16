@@ -86,6 +86,15 @@ def _normalize_save_consolidated(value: bool | str | SaveConsolidatedMode) -> Sa
     )
 
 
+def _normalize_model_save_format(value: str | SerializationFormat) -> SerializationFormat:
+    """Convert a raw string such as "safetensors" into the right Enum; Enum values pass through."""
+    if isinstance(value, SerializationFormat):
+        return value
+    formats = [v.value for v in SerializationFormat]
+    assert value in formats, f"Unsupported model save format: {value}. Supported formats: {formats}"
+    return SerializationFormat[value.upper()]
+
+
 @dataclass
 class CheckpointingConfig:
     """Configuration for checkpointing.
@@ -98,7 +107,7 @@ class CheckpointingConfig:
 
     enabled: bool = True
     checkpoint_dir: str | Path = "checkpoints/"
-    model_save_format: str = "safetensors"
+    model_save_format: str | SerializationFormat = "safetensors"
     model_cache_dir: str | Path | None = None
     model_repo_id: str | None = None
     save_consolidated: bool | str | SaveConsolidatedMode = "final"
@@ -109,6 +118,10 @@ class CheckpointingConfig:
     is_async: bool = False
     wait_for_staging: bool = False  # block on async staging before freeing memory; no effect unless is_async
     cpu_offload: bool = False  # If True, move DCP model and optimizer state dict tensors to CPU before saving.
+    # If False, skip writing optimizer and LR-scheduler state at every checkpoint (model weights are still
+    # saved). Cuts checkpoint time/IO for large optimizers, at the cost of being unable to resume training
+    # from that checkpoint with full fidelity.
+    save_optimizer: bool = True
     # Use a separate CPU group for DCP load planning; tensor shards are still read onto their destination devices.
     # The CPU group is shared by checkpointers with the same caller group until destroy_process_group()
     # tears down the distributed world. Checkpointer.close() releases only its reference to that load group.
@@ -153,16 +166,18 @@ class CheckpointingConfig:
         if self.model_cache_dir is None:
             self.model_cache_dir = hf_constants.HF_HUB_CACHE
 
+        self.model_save_format = _normalize_model_save_format(self.model_save_format)
+
         # PEFT checkpointing is not supported for `torch_save`; flip only the two
         # incompatible fields (format -> safetensors, save_consolidated -> FINAL).
         # All other user-set fields (is_async, cpu_offload, staging_dir, v4_compatible,
         # single_rank_consolidation, ...) are preserved.
-        if self.is_peft and self.model_save_format == "torch_save":
+        if self.is_peft and self.model_save_format == SerializationFormat.TORCH_SAVE:
             logging.warning(
                 "PEFT checkpointing is not supported for `torch_save` format; "
                 "falling back to `safetensors` (all other checkpoint settings are preserved)."
             )
-            self.model_save_format = "safetensors"
+            self.model_save_format = SerializationFormat.SAFETENSORS
             self.save_consolidated = SaveConsolidatedMode.FINAL
 
         if self.max_recent_checkpoints is not None:
@@ -177,13 +192,6 @@ class CheckpointingConfig:
                     "checkpoint.max_recent_checkpoints is only supported for local checkpoint directories; "
                     "unset it when checkpoint.checkpoint_dir uses msc:// storage"
                 )
-
-        # Convert a raw string such as "safetensors" into the right Enum.
-        formats = [v.value for v in SerializationFormat]
-        assert self.model_save_format in formats, (
-            f"Unsupported model save format: {self.model_save_format}. Supported formats: {formats}"
-        )
-        self.model_save_format = SerializationFormat[self.model_save_format.upper()]
 
         # Normalize legacy bools and string aliases to a consolidated export mode.
         self.save_consolidated = _normalize_save_consolidated(self.save_consolidated)

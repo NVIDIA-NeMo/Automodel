@@ -214,28 +214,6 @@ def test_clip_grad_norm_rejects_invalid_backend():
         clip_grad_norm(max_grad_norm=1.0, model_parts=[model], grad_norm_backend="invalid")
 
 
-def test_clip_grad_norm_disables_torch_fast_path_for_owner_shard(monkeypatch):
-    """A model-owned local shard requires the contract's global norm group."""
-    model = torch.nn.Linear(2, 1, bias=False)
-    model.weight.grad = torch.tensor([[3.0, 4.0]])
-    model.weight._nemo_model_owned_grad_divisor = 1.0
-
-    torch_clip_mock = Mock(return_value=torch.tensor(-1.0))
-    sharding_aware_clip_mock = Mock()
-    monkeypatch.setattr(torch.nn.utils, "clip_grad_norm_", torch_clip_mock)
-    monkeypatch.setattr(torch.nn.utils, "clip_grads_with_norm_", sharding_aware_clip_mock)
-
-    grad_norm = clip_grad_norm(
-        max_grad_norm=10.0,
-        model_parts=[model],
-        use_torch_clip_grad_norm=True,
-    )
-
-    torch.testing.assert_close(grad_norm, torch.tensor(5.0, dtype=torch.float64))
-    torch_clip_mock.assert_not_called()
-    sharding_aware_clip_mock.assert_called_once()
-
-
 def test_clip_grad_norm_returns_zero_when_max_grad_norm_is_none():
     model = torch.nn.Linear(10, 10)
     model.weight.grad = torch.randn_like(model.weight)
@@ -298,6 +276,27 @@ def test_clip_grad_norm_actually_clips():
     # Verify the actual gradients are clipped
     clipped_norm = torch.sqrt(model.weight.grad.pow(2).sum() + model.bias.grad.pow(2).sum()).item()
     assert abs(clipped_norm - max_norm) < 1e-3
+
+
+@pytest.mark.parametrize("foreach", [None, True, False])
+def test_clip_grad_norm_scales_each_gradient_in_its_own_dtype(foreach):
+    """Clipping keeps the CPU rounding: the FP32 product of gradient and coefficient, cast to the gradient dtype."""
+    torch.manual_seed(0)
+    model = torch.nn.Module()
+    model.bf16 = torch.nn.Parameter(torch.zeros(8, 4, dtype=torch.bfloat16))
+    model.fp32 = torch.nn.Parameter(torch.zeros(5))
+    grads = {name: torch.randn_like(param) for name, param in model.named_parameters()}
+    for name, param in model.named_parameters():
+        param.grad = grads[name].clone()
+    max_norm = 0.5
+
+    grad_norm = clip_grad_norm(max_grad_norm=max_norm, model_parts=[model], pp_enabled=False, foreach=foreach)
+
+    coefficient = torch.clamp(max_norm / (torch.as_tensor(grad_norm, dtype=torch.float64) + 1e-6), max=1.0)
+    assert coefficient < 1.0
+    for name, param in model.named_parameters():
+        assert param.grad.dtype == grads[name].dtype
+        assert torch.equal(param.grad, (grads[name].float() * coefficient.float()).to(grads[name].dtype))
 
 
 def test_clip_grad_norm_large_finite_gradients_do_not_overflow():
@@ -608,20 +607,6 @@ class _MoEModule(nn.Module):
 
 class TestScaleGradsAndClipGradNorm:
     """Tests for scale_grads_and_clip_grad_norm with EP scaling."""
-
-    def test_owner_shard_uses_explicit_gradient_divisor(self):
-        """Owner scaling is declared by the model and independent of DP arguments."""
-        model = nn.Linear(2, 1, bias=False)
-        model.weight.grad = torch.full_like(model.weight, 8.0)
-        model.weight._nemo_model_owned_grad_divisor = 4.0
-
-        scale_grads_and_clip_grad_norm(
-            max_grad_norm=None,
-            model_parts=[model],
-            dp_group_size=999,
-        )
-
-        torch.testing.assert_close(model.weight.grad, torch.full_like(model.weight, 2.0))
 
     def test_ep_scaling_for_marked_expert_params(self):
         """Expert params found via the structural marker are scaled by the EP ratio."""

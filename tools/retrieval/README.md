@@ -45,7 +45,8 @@ uv run python examples/retrieval/data_utils/unroll_pos_docs.py /path/to/fever/tr
 ```
 
 Each expanded row starts with a different positive, retains all sibling positives for mining exclusion, and records
-`original_question_id`. Leave `dataset.cycle_positive_docs: false` when training on the expanded records. Expansion
+`original_question_id`. The utility writes question IDs as strings, rejects generated IDs that collide within a corpus,
+and preserves relative corpus targets when `--output` points to a different directory. Leave `dataset.cycle_positive_docs: false` when training on the expanded records. Expansion
 is optional: the original dataset also supports rotating positives across epochs with `cycle_positive_docs: true`.
 
 After mining, audit positive collisions, duplicate negatives, finite scores, and the number of negatives per row:

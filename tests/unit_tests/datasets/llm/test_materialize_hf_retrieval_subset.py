@@ -46,7 +46,7 @@ def test_materialize_hf_retrieval_subset_writes_local_corpus_json(tmp_path, monk
     ]
     monkeypatch.setattr(
         materialize_hf_retrieval_subset,
-        "_load_hf_subset",
+        "load_hf_subset",
         lambda repo_id, subset: (data_list, _FakeCorpusInfo()),
     )
     monkeypatch.setattr(
@@ -112,7 +112,7 @@ def test_materialize_hf_retrieval_subset_overwrites_when_requested(tmp_path, mon
     ]
     monkeypatch.setattr(
         materialize_hf_retrieval_subset,
-        "_load_hf_subset",
+        "load_hf_subset",
         lambda repo_id, subset: (data_list, _FakeCorpusInfo()),
     )
     monkeypatch.setattr(
@@ -143,7 +143,7 @@ def test_materialize_hf_retrieval_subset_overwrite_keeps_existing_output_when_lo
     def raise_load_error(repo_id, subset):
         raise RuntimeError("temporary load failure")
 
-    monkeypatch.setattr(materialize_hf_retrieval_subset, "_load_hf_subset", raise_load_error)
+    monkeypatch.setattr(materialize_hf_retrieval_subset, "load_hf_subset", raise_load_error)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -180,7 +180,7 @@ def test_materialize_hf_retrieval_subset_overwrite_restores_existing_corpus_on_i
     ]
     monkeypatch.setattr(
         materialize_hf_retrieval_subset,
-        "_load_hf_subset",
+        "load_hf_subset",
         lambda repo_id, subset: (data_list, _FakeCorpusInfo()),
     )
     original_replace = materialize_hf_retrieval_subset.Path.replace

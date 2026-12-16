@@ -275,4 +275,14 @@ def test_audit_interrupted_write_preserves_existing_output(tmp_path, monkeypatch
     with pytest.raises(OSError, match="disk full"):
         audit_main()
     assert output_file.read_text() == "previous output"
-    assert not list(tmp_path.glob(".audit.*"))
+    assert not list(tmp_path.glob(".cleaned.json.*"))
+
+
+def test_cleanup_keeps_first_scored_copy_after_invalid_negative():
+    valid = {"id": "d1", "score": 0.5}
+    row = {"pos_doc": [{"id": "d0", "score": 0.9}], "neg_doc": [{"id": "d1"}, valid, {"id": "d1", "score": 0.3}]}
+    summary, cleaned, _ = audit_training_data({"data": [row]}, drop_invalid_negatives=True, min_negatives=1)
+    assert cleaned["data"][0]["neg_doc"] == [valid]
+    assert summary["duplicate_negative"] == 2
+    assert summary["dropped_negatives"] == 2
+    assert summary["rows_with_too_few_negatives"] == 0

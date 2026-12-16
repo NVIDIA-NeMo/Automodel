@@ -371,7 +371,7 @@ def load_datasets(
                 raise ValueError(f"Missing required fields: {missing} in train_data item: {item}")
             normalized_item = {
                 "question_id": item["question_id"],
-                "original_question_id": item.get("original_question_id", item["question_id"]),
+                "original_question_id": str(item.get("original_question_id", item["question_id"])),
                 "question": item["question"],
                 "corpus_id": item["corpus_id"],
             }
@@ -446,8 +446,15 @@ def _list_hf_subsets(repo_id: str) -> List[str]:
 # ---------------------------------------------------------------------------
 
 
-def _load_hf_subset(repo_id: str, subset: str):
+def load_hf_subset(repo_id: str, subset: str) -> tuple[list[dict[str, Any]], CorpusInfo]:
     """Load a single HF subset and return ``(normalized_data_list, CorpusInfo)``.
+
+    Args:
+        repo_id: Hugging Face dataset repository name.
+        subset: Query subset name paired with a corresponding corpus split.
+
+    Returns:
+        Normalized training records and the associated corpus with its metadata.
 
     Note:
         The direct ``hf://`` path currently expects the Automodel retrieval schema:
@@ -564,7 +571,7 @@ def _load_hf_sources(hf_entries: List[Tuple[int | None, str]], seed: int = 42):
 
         for sub in subsets:
             logging.info(f"Loading HF subset: {repo_id}/{sub}")
-            data_list, corpus_info = _load_hf_subset(repo_id, sub)
+            data_list, corpus_info = load_hf_subset(repo_id, sub)
             source_data.extend(data_list)
             if corpus_info.corpus_id in corpus_dict:
                 existing = corpus_dict[corpus_info.corpus_id]

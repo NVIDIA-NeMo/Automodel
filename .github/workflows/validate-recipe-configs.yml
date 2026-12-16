@@ -21,7 +21,7 @@ on:
       - 'examples/**/*.yaml'
       - 'examples/**/*.yml'
       - '.github/workflows/validate-recipe-configs.yml'
-      - 'tests/ci_tests/utils/validate_nightly_recipes.py'
+      - 'tests/ci_tests/utils/validate_recipe_lists.py'
       - 'tests/ci_tests/utils/validate_generate_ci.py'
       - 'tests/ci_tests/utils/validate_new_recipe_ci.py'
       - 'tests/ci_tests/utils/generate_ci_tests.py'
@@ -41,6 +41,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Set up UV
         uses: astral-sh/setup-uv@162b8acf397cb069dec09a3f5a9847cf71cfa46a # v1

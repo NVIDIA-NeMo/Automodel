@@ -23,7 +23,7 @@ from pathlib import Path
 
 from datasets import Dataset
 
-from nemo_automodel.components.datasets.llm.retrieval_dataset import _load_hf_subset
+from nemo_automodel.components.datasets.llm.retrieval_dataset import load_hf_subset
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +57,7 @@ def main() -> int:
             parser.error(f"output_dir is not empty: {output_dir}. Pass --overwrite to replace existing files.")
     else:
         output_dir.mkdir(parents=True)
-    data_list, corpus_info = _load_hf_subset(args.repo_id, args.subset)
+    data_list, corpus_info = load_hf_subset(args.repo_id, args.subset)
     corpus_dir = output_dir / f"{args.subset}_corpus"
     tmp_corpus_dir = Path(tempfile.mkdtemp(prefix=f".{args.subset}_corpus.", dir=output_dir))
     tmp_train_path = None

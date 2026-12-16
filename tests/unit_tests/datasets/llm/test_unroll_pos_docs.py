@@ -12,9 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
+import sys
+
 import pytest
 
-from examples.retrieval.data_utils.unroll_pos_docs import unroll_training_data
+from examples.retrieval.data_utils.unroll_pos_docs import main, unroll_training_data
 
 
 def test_unroll_preserves_sibling_positives_and_filters_stringified_negatives():
@@ -102,3 +105,41 @@ def test_unroll_preserves_query_metadata_and_original_lineage():
     assert all(row["query_instruction"] == "Find evidence" for row in rows)
     assert all(row["source"] == "curated" and row["original_question_id"] == "root" for row in rows)
     assert record["question_id"] == "q0"
+
+
+def test_unroll_rejects_expanded_id_collision_in_same_corpus():
+    record = {"question_id": "q", "question": "Which?", "corpus_id": "demo", "pos_doc": ["a", "b"]}
+    existing = {**record, "question_id": "q_0", "pos_doc": ["c"]}
+
+    with pytest.raises(ValueError, match="q_0.*collides"):
+        unroll_training_data([record, existing])
+    assert len(unroll_training_data([record, {**existing, "corpus_id": "other"}])) == 3
+
+
+def test_unroll_preserves_corpus_target_and_refuses_to_overwrite_input(tmp_path, monkeypatch):
+    source = tmp_path / "train.json"
+    destination = tmp_path / "other" / "expanded.json"
+    destination.parent.mkdir()
+    data = {"corpus": [{"path": "./FEVER_corpus"}], "data": []}
+    source.write_text(json.dumps(data))
+    monkeypatch.setattr(sys, "argv", ["unroll", str(source), "--output", str(destination)])
+    assert main() == 0
+    entry = json.loads(destination.read_text())["corpus"][0]
+    assert (destination.parent / entry["path"]).resolve() == tmp_path / "FEVER_corpus"
+    monkeypatch.setattr(sys, "argv", ["unroll", str(source), "--suffix", ""])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 2
+    assert json.loads(source.read_text()) == data
+
+
+def test_unroll_integer_ids_load_as_arrow_with_single_and_multi_positive_rows(tmp_path):
+    from nemo_automodel.components.datasets.llm.retrieval_dataset import load_datasets
+
+    record = {"question_id": 1, "question": "Which?", "corpus_id": "demo", "pos_doc": ["a"]}
+    records = unroll_training_data([record, {**record, "question_id": 2, "pos_doc": ["a", "b"]}])
+    source = tmp_path / "expanded.json"
+    source.write_text(json.dumps({"corpus": [], "data": records}))
+    dataset, _ = load_datasets(str(source))
+    assert list(dataset["question_id"]) == ["1", "2_0", "2_1"]
+    assert list(dataset["original_question_id"]) == ["1", "2", "2"]

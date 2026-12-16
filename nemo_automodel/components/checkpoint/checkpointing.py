@@ -14,6 +14,7 @@
 
 import gc
 import glob
+import hashlib
 import json
 import logging
 import os
@@ -21,7 +22,7 @@ import pickle
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -56,7 +57,6 @@ from torch.distributed.checkpoint.storage import StorageReader, StorageWriter
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor, Replicate, distribute_tensor
-from torch.nn.parallel import DistributedDataParallel
 from torch.overrides import TorchFunctionMode
 from torch.serialization import MAP_LOCATION, FileLike
 
@@ -72,7 +72,7 @@ from nemo_automodel.components.checkpoint._backports.hf_storage import (
     get_fqn_to_dtype_mapping,
     get_fqn_to_file_index_mapping,
 )
-from nemo_automodel.components.checkpoint.addons import ConsolidatedHFAddon, PeftAddon
+from nemo_automodel.components.checkpoint.addons import CheckpointAddon, ConsolidatedHFAddon, PeftAddon
 from nemo_automodel.components.checkpoint.conversion_mapping import (
     get_combined_key_mapping,
     requires_tensor_merging,
@@ -92,14 +92,16 @@ from nemo_automodel.components.checkpoint.utils import (
     is_cloud_path,
     is_rank_0,
     materialize_missing_tied_lm_head,
+    unwrap_ddp_model,
 )
 from nemo_automodel.shared.embedding_padding import zero_embedding_row_
 from nemo_automodel.shared.import_utils import get_torch_version
 from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
 
 if TYPE_CHECKING:
-    from peft import PeftConfig
     from transformers.tokenization_utils_base import PreTrainedTokenizerBase
+
+    from nemo_automodel.shared.peft_config import PeftConfig
 
 
 from nemo_automodel.components.checkpoint.config import CheckpointingConfig, SaveConsolidatedMode, _is_geq_torch_2_9
@@ -116,6 +118,9 @@ logger = logging.getLogger(__name__)
 _load_metadata_groups: WeakKeyDictionary[torch.distributed.ProcessGroup, torch.distributed.ProcessGroup] = (
     WeakKeyDictionary()
 )
+
+
+_OPTIMIZER_OMITTED_MARKER = "optimizer_omitted"
 
 
 class _DTensorInitCopyMode(TorchFunctionMode):
@@ -224,13 +229,6 @@ def load_torch_ckpt(
         raise RuntimeError(_format_restricted_load_error(f)) from err
 
 
-def _unwrap_ddp_model(model: nn.Module) -> nn.Module:
-    """Return the module that owns model metadata hidden by DDP."""
-    if isinstance(model, DistributedDataParallel):
-        return model.module
-    return model
-
-
 def _should_dequantize_base_checkpoint(model: nn.Module, requested: bool | None) -> bool:
     """Return whether this load requires checkpoint dequantization.
 
@@ -250,7 +248,7 @@ def _should_dequantize_base_checkpoint(model: nn.Module, requested: bool | None)
     if requested is False:
         return False
 
-    quantization_config = getattr(getattr(_unwrap_ddp_model(model), "config", None), "quantization_config", None)
+    quantization_config = getattr(getattr(unwrap_ddp_model(model), "config", None), "quantization_config", None)
     if isinstance(quantization_config, dict):
         quantization_method = quantization_config.get("quant_method")
     else:
@@ -275,9 +273,29 @@ def _get_shared_parameter_names(model_parts: list[nn.Module]) -> list[list[str]]
     """
     names_by_parameter: dict[int, list[str]] = {}
     for part in model_parts:
-        for name, parameter in _unwrap_ddp_model(part).named_parameters(remove_duplicate=False):
+        for name, parameter in unwrap_ddp_model(part).named_parameters(remove_duplicate=False):
             names_by_parameter.setdefault(id(parameter), []).append(canonical_parameter_fqn(name))
     return [names for names in names_by_parameter.values() if len(names) > 1]
+
+
+def _get_task_head_keys(model: nn.Module, state_dict_keys: Iterable[str]) -> list[str]:
+    """Return keys outside the backbone when the model's class differs from its checkpoint architecture.
+
+    E.g. ``score.*`` of ``Qwen2ForTokenClassification`` built on a ``Qwen2ForCausalLM`` checkpoint.
+    """
+    unwrapped = unwrap_ddp_model(model)
+    prefix = getattr(unwrapped, "base_model_prefix", "")
+    backbone = getattr(unwrapped, prefix, None) if prefix else None
+    # A model that is its own backbone (e.g. T5ForConditionalGeneration) has no task heads.
+    if not isinstance(backbone, nn.Module) or backbone is unwrapped:
+        return []
+    checkpoint_architectures = getattr(getattr(unwrapped, "config", None), "architectures", None) or []
+    # FSDP2 swaps in a generated subclass, so match any class in the MRO.
+    if not checkpoint_architectures or any(cls.__name__ in checkpoint_architectures for cls in type(unwrapped).__mro__):
+        return []
+    return sorted(
+        key for key in state_dict_keys if not key.startswith(f"{prefix}.") and not key.endswith("_extra_state")
+    )
 
 
 def _normalize_dtype_mapping_to_state_dict_keys(
@@ -307,7 +325,7 @@ def _apply_adapter_forced_dtype_mapping(
     fqn_to_dtype_mapping: dict[str, str],
 ) -> dict[str, str]:
     """Let model adapters override original HF dtype metadata for export-only keys."""
-    model = _unwrap_ddp_model(model)
+    model = unwrap_ddp_model(model)
     adapter = getattr(model, "state_dict_adapter", None)
     forced_dtype_mapping = getattr(adapter, "forced_hf_dtype_mapping", None)
     if not callable(forced_dtype_mapping):
@@ -323,6 +341,59 @@ def _apply_adapter_forced_dtype_mapping(
         if fqn in state_dict_key_set:
             normalized[fqn] = dtype_str
     return normalized
+
+
+def _collect_global_dtype_mapping(
+    fqn_to_dtype_mapping: dict[str, str],
+    process_group: torch.distributed.ProcessGroup | None,
+) -> dict[str, str]:
+    """Collect the export dtypes of all tensors across the ranks that save a model.
+
+    Each rank derives export dtypes only for the tensors it exports, and ranks can export different tensors, such as
+    the experts of one expert-parallel rank or the layers of one pipeline stage. Consolidation applies the mapping of
+    one rank to tensors of other ranks, so every rank needs the entries of all ranks. Every rank of a multi-rank group
+    must call this at the same point of the save.
+
+    Args:
+        fqn_to_dtype_mapping: This rank's mapping from exported tensor names to safetensors dtype strings.
+        process_group: Process group whose ranks save the model, or ``None`` for the default group.
+
+    Returns:
+        ``fqn_to_dtype_mapping`` when one rank saves the model or all ranks derived the same mapping. Otherwise the
+        union of the mappings of all ranks in ``process_group``; when ranks disagree on a tensor name, every rank uses
+        the entry of the lowest rank and rank 0 of the group logs a warning.
+    """
+    if not torch.distributed.is_available() or not torch.distributed.is_initialized():
+        return fqn_to_dtype_mapping
+    world_size = torch.distributed.get_world_size(group=process_group)
+    if world_size == 1:
+        return fqn_to_dtype_mapping
+
+    # Ranks that export the same tensors derive the same mapping, so digests are compared first and the mappings
+    # are exchanged only when they differ. Every rank sees the same digests and takes the same branch.
+    local_digest = hashlib.sha256(json.dumps(sorted(fqn_to_dtype_mapping.items())).encode()).hexdigest()
+    digests = [""] * world_size
+    torch.distributed.all_gather_object(digests, local_digest, group=process_group)
+    if len(set(digests)) == 1:
+        return fqn_to_dtype_mapping
+
+    gathered_mappings: list[dict[str, str]] = [{} for _ in range(world_size)]
+    torch.distributed.all_gather_object(gathered_mappings, fqn_to_dtype_mapping, group=process_group)
+    global_mapping: dict[str, str] = {}
+    conflicting_fqns: dict[str, None] = {}
+    for rank_mapping in gathered_mappings:
+        for fqn, dtype_str in rank_mapping.items():
+            if global_mapping.setdefault(fqn, dtype_str) != dtype_str:
+                conflicting_fqns[fqn] = None
+    if conflicting_fqns and torch.distributed.get_rank(group=process_group) == 0:
+        logger.warning(
+            "The %d ranks that save the model report different export dtypes for %d tensor(s), the first being %s; "
+            "every rank uses the dtype of the lowest rank that reports a tensor.",
+            world_size,
+            len(conflicting_fqns),
+            next(iter(conflicting_fqns)),
+        )
+    return global_mapping
 
 
 def _ensure_msc_available() -> None:
@@ -662,7 +733,7 @@ class Checkpointer:
         self._consolidation_thread: threading.Thread | None = None
         self._consolidation_error: BaseException | None = None
 
-        self._addons = []
+        self._addons: list[CheckpointAddon] = []
         if _should_write_hf_metadata(self.config):
             self._addons.append(ConsolidatedHFAddon())
         if self.config.is_peft:
@@ -753,6 +824,8 @@ class Checkpointer:
             v4_compatible=self.config.v4_compatible,
             legacy_paramwrapper_layout=self.config.legacy_paramwrapper_layout,
         )
+        if not self.config.is_peft:
+            state_dict.update(_adapter_tensors_outside_state_dict(model_state.model[0]))
         if self.config.model_save_format == SerializationFormat.SAFETENSORS:
             # Module metadata (e.g. Transformer Engine state) is not part of HF weights.
             state_dict = {key: value for key, value in state_dict.items() if not key.endswith("_extra_state")}
@@ -777,6 +850,7 @@ class Checkpointer:
                 hf_metadata_dir=hf_metadata_dir,
                 tokenizer=tokenizer,
                 peft_config=peft_config,
+                exported_tensor_names=tuple(state_dict),
                 fqn_to_file_index_mapping=fqn_to_file_index_mapping,
                 fqn_to_dtype_mapping=fqn_to_dtype_mapping,
                 original_model_path=self._get_original_model_path(model_state),
@@ -850,6 +924,11 @@ class Checkpointer:
             optimizer_part_ids: Global pipeline-stage indices corresponding to
                 per-model-part optimizers.
         """
+        if not self.config.save_optimizer:
+            _record_optimizer_omission(weights_path)
+            return
+        # Clear before writing: if this save fails, a later load must error instead of skipping.
+        _clear_optimizer_omission(weights_path)
         optimizer_path = os.path.join(weights_path, "optim")
         _ensure_shared_dirs(optimizer_path, process_group=self.process_group)
         optimizer_state = OptimizerState(
@@ -876,6 +955,10 @@ class Checkpointer:
         """
         Load optimizer (and optional scheduler) state from `weights_path/optim` using DCP.
 
+        If `save_optimizer` recorded that it skipped this checkpoint's optimizer state, the
+        optimizer and scheduler are left at their freshly-constructed state and a warning is
+        logged. Otherwise missing optimizer state is an error.
+
         Args:
             optimizer: Optimizer or per-model-part optimizers to populate.
             model: Model or pipeline model parts providing partitioning context.
@@ -884,6 +967,15 @@ class Checkpointer:
             optimizer_part_ids: Global pipeline-stage indices corresponding to
                 per-model-part optimizers.
         """
+        optimizer_path = os.path.join(weights_path, "optim")
+        if _optimizer_was_omitted(weights_path):
+            logger.warning(
+                "No optimizer state at %s (checkpoint.save_optimizer was False when this "
+                "checkpoint was written). Resuming with a freshly-initialized optimizer/scheduler.",
+                optimizer_path,
+            )
+            return
+
         optimizer_state = OptimizerState(
             model,
             optimizer,
@@ -894,7 +986,7 @@ class Checkpointer:
             optimizer_part_ids=optimizer_part_ids,
         )
         state_dict = optimizer_state.state_dict()
-        self._do_load(state_dict, os.path.join(weights_path, "optim"))
+        self._do_load(state_dict, optimizer_path)
         optimizer_state.load_state_dict(state_dict)
 
     def _load_model_in_parts(
@@ -1077,10 +1169,15 @@ class Checkpointer:
 
         # Check if this model requires tensor merging (e.g., Mixtral with grouped experts)
         model_type = getattr(getattr(model_state.model[0], "config", None), "model_type", None)
-        has_state_dict_adapter = hasattr(_unwrap_ddp_model(model_state.model[0]), "state_dict_adapter")
+        has_state_dict_adapter = hasattr(unwrap_ddp_model(model_state.model[0]), "state_dict_adapter")
 
         # For models that need tensor merging and don't have an adapter, try using transformers' conversion
-        if is_init_step and model_type and requires_tensor_merging(model_type) and not has_state_dict_adapter:
+        if (
+            is_init_step
+            and model_type
+            and requires_tensor_merging(model_type, unwrap_ddp_model(model_state.model[0]))
+            and not has_state_dict_adapter
+        ):
             if callable(key_mapping):
                 raise ValueError("Tensor-merging checkpoint loads require a regex key mapping, not a callable.")
             converted_state_dict = _convert_checkpoint_with_transformers(model_state.model[0], model_path, key_mapping)
@@ -1102,6 +1199,9 @@ class Checkpointer:
         # Keep a full-state CPU path for legacy .bin checkpoints and base-checkpoint conversions that cannot safely
         # expose DCP destinations. Standard HF safetensors and explicitly low-memory adapters use DCP below.
         is_safetensors = _is_safetensors_checkpoint(model_path)
+        # Full safetensors checkpoints include frozen adapter assets. PEFT resumes still use the base.
+        if is_init_step or (is_safetensors and not self.config.is_peft):
+            _set_adapter_base_checkpoint_dir(model_state.model[0], model_path)
         is_custom_model = _is_custom_model(model_state.model[0])
         # Models with standard HF state-dict keys need no conversion, so DCP can load their tensors directly. Custom
         # adapters may also opt in when most tensors load into model weight memory and any temporary tensors are small.
@@ -1114,7 +1214,7 @@ class Checkpointer:
             world_size = torch.distributed.get_world_size()
         else:
             world_size = int(os.environ.get("WORLD_SIZE", "1"))
-        state_dict_adapter = getattr(_unwrap_ddp_model(model_state.model[0]), "state_dict_adapter", None)
+        state_dict_adapter = getattr(unwrap_ddp_model(model_state.model[0]), "state_dict_adapter", None)
         uses_standard_hf_state_dict = state_dict_adapter is None
         can_use_low_memory_dcp = not should_dequantize_base_checkpoint and (
             uses_standard_hf_state_dict
@@ -1279,7 +1379,7 @@ class Checkpointer:
             and isinstance(lm_head_param_name, str)
             and lm_head_param_name in state_dict
         )
-        adapter = getattr(_unwrap_ddp_model(model_state.model[0]), "state_dict_adapter", None)
+        adapter = getattr(unwrap_ddp_model(model_state.model[0]), "state_dict_adapter", None)
         checkpoint_key_aliases = dict(getattr(adapter, "checkpoint_key_aliases", {}))
         applied_key_aliases: dict[str, str] = {}
         checkpoint_metadata = {}
@@ -1289,12 +1389,18 @@ class Checkpointer:
         shared_parameter_names = (
             _get_shared_parameter_names(model_state.model) if is_init_step and uses_standard_hf_state_dict else []
         )
+        task_head_keys = (
+            _get_task_head_keys(model_state.model[0], state_dict)
+            if is_init_step and uses_standard_hf_state_dict and not allow_checkpoint_key_subset
+            else []
+        )
         if (
             should_try_tied_lm_head_compat
             or allow_checkpoint_key_subset
             or extra_state_keys
             or shared_parameter_names
             or checkpoint_key_aliases
+            or task_head_keys
         ):
             checkpoint_metadata = _get_checkpoint_metadata(model_path, storage_reader).state_dict_metadata
             checkpoint_metadata_keys = set(checkpoint_metadata)
@@ -1369,6 +1475,21 @@ class Checkpointer:
                     state_dict.setdefault(source_name, state_dict.pop(name))
                     shared_alias_sources[name] = source_name
 
+        # Like HF from_pretrained, keep new task heads absent from a base checkpoint at their init.
+        new_task_head_keys = [
+            key for key in task_head_keys if key in state_dict and key not in checkpoint_metadata_keys
+        ]
+        if new_task_head_keys:
+            for key in new_task_head_keys:
+                state_dict.pop(key)
+            logging.warning(
+                "Checkpoint %s has no weights for %d task-head keys outside the model backbone. "
+                "Keeping their initialization (examples=%s).",
+                model_path,
+                len(new_task_head_keys),
+                new_task_head_keys[:10],
+            )
+
         if allow_checkpoint_key_subset:
             missing_checkpoint_keys = sorted(key for key in state_dict if key not in checkpoint_metadata_keys)
             # A subset load tolerates a few absent keys (e.g. heads excluded at save time);
@@ -1439,12 +1560,13 @@ class Checkpointer:
         # them), so they are absent from the returned state_dict but ARE loaded. The adapter
         # tracks them (reset + populated entirely inside from_hf); count them as loaded for the
         # diff to avoid false "missing" warnings while genuinely unloaded params are still flagged.
-        _adapter = getattr(_unwrap_ddp_model(model_state.model[0]), "state_dict_adapter", None)
+        _adapter = getattr(unwrap_ddp_model(model_state.model[0]), "state_dict_adapter", None)
         loaded_keys_for_diff |= getattr(_adapter, "view_loaded_native_keys", None) or set()
         if allow_checkpoint_key_subset:
             # Keys deliberately kept at init were already warned about above; keep
             # reporting unexpected keys, which nothing else surfaces.
             expected_keys_for_diff &= loaded_keys_for_diff
+        expected_keys_for_diff.difference_update(new_task_head_keys)
         key_diff = _summarize_state_dict_key_diff(expected_keys_for_diff, loaded_keys_for_diff)
         if key_diff["missing_count"] or key_diff["unexpected_count"]:
             safe_moe_tp_requires_complete_checkpoint = any(
@@ -1471,7 +1593,12 @@ class Checkpointer:
         state_dict.update(preserved_extra_state)
         model_state.load_state_dict(
             state_dict,
-            strict=not (len(model_state.model) > 1 or has_state_dict_adapter or allow_checkpoint_key_subset),
+            strict=not (
+                len(model_state.model) > 1
+                or has_state_dict_adapter
+                or allow_checkpoint_key_subset
+                or bool(new_task_head_keys)
+            ),
             broadcast_from_rank0=self.process_group is None and torch.distributed.is_initialized(),
         )
         install_complete = time.monotonic()
@@ -1647,6 +1774,9 @@ class Checkpointer:
 
         if peft_init_method is not None:
             _init_peft_adapters(model, peft_init_method)
+            if not skip_initialize_weights:
+                # For from_config there is no later base checkpoint load to set DoRA magnitudes.
+                _init_dora_magnitudes(model)
 
     def load_base_model(
         self,
@@ -1675,7 +1805,9 @@ class Checkpointer:
             # Adapters and tensor converters own their complete conversion. Standard
             # HF models also need the scoped renames declared by nested submodels.
             mapping_model = (
-                model if not hasattr(model, "state_dict_adapter") and not requires_tensor_merging(model_type) else None
+                model
+                if not hasattr(model, "state_dict_adapter") and not requires_tensor_merging(model_type, model)
+                else None
             )
             key_mapping = get_combined_key_mapping(model_type, model_key_mapping, model=mapping_model)
             # NemotronH remote code (trust_remote_code) uses backbone.* params matching checkpoint keys
@@ -1690,6 +1822,9 @@ class Checkpointer:
                 is_init_step=True,
                 key_mapping=key_mapping,
             )
+            # DoRA magnitudes are derived from the base weight, which only now holds checkpoint values.
+            # An adapter checkpoint restored later still overwrites them.
+            _init_dora_magnitudes(model)
 
         _reinit_non_persistent_buffers(model, device, model_type=model_type)
 
@@ -2152,7 +2287,11 @@ fi
             if pre_shard_hf_state_dict_keys is None:
                 fallback_key_sizes = _collect_global_tensor_sizes(state_dict, self.pp_group)
                 pre_shard_hf_state_dict_keys = list(fallback_key_sizes)
-            if model_type and requires_tensor_merging(model_type) and not hasattr(model_part, "state_dict_adapter"):
+            if (
+                model_type
+                and requires_tensor_merging(model_type, model_part)
+                and not hasattr(model_part, "state_dict_adapter")
+            ):
                 # in this case, Transformers performed weight conversion so we will save the converted format in the checkpoint
                 num_shards = max(fqn_to_file_index_mapping.values()) if fqn_to_file_index_mapping else 1
                 fqn_to_file_index_mapping = _equally_divide_layers(num_shards, pre_shard_hf_state_dict_keys)
@@ -2229,7 +2368,9 @@ fi
         for fqn in additional_keys:
             if fqn not in excluded_keys:
                 fqn_to_file_index_mapping[fqn] = fqn_to_file_index_mapping.get(fqn, default_index)
-        return fqn_to_file_index_mapping
+        # OSFT factors (``*.osft_*``, see _peft.osft.OSFT_KEY_MARKER) stay in the resumable checkpoint only;
+        # the HF export carries each OSFT layer's merged dense ``weight`` instead.
+        return {fqn: idx for fqn, idx in fqn_to_file_index_mapping.items() if ".osft_" not in fqn}
 
     def _maybe_build_original_dtype_mapping(
         self, model_state: ModelState, state_dict: dict[str, torch.Tensor]
@@ -2240,11 +2381,21 @@ fi
         Original HF safetensors headers provide the baseline mapping when available.
         Model-owned adapter overrides are applied even for config-only runs so
         intrinsically fp32 tensors retain their required export dtype.
+
+        Args:
+            model_state: Wrapper exposing the primary model part.
+            state_dict: This rank's subset of the exported state dict, such as one pipeline stage or the experts of
+                one expert-parallel rank. Each value is a tensor of arbitrary shape; only its name and, through the
+                adapter, its dtype are read.
+
+        Returns:
+            Mapping from FQN to safetensors dtype string for the tensors exported by all ranks that save the model,
+            or None when there is no entry or no HF metadata is written.
         """
         if not _should_write_hf_metadata(self.config):
             return None
 
-        model = _unwrap_ddp_model(model_state.model[0])
+        model = unwrap_ddp_model(model_state.model[0])
         normalized_dtype_mapping: dict[str, str] = {}
         reference_path = _get_hf_safetensors_reference_path(
             self.config.model_cache_dir,
@@ -2259,6 +2410,10 @@ fi
                     dtype_mapping, list(state_dict.keys()), getattr(model, "base_model_prefix", None)
                 )
         normalized_dtype_mapping = _apply_adapter_forced_dtype_mapping(model, state_dict, normalized_dtype_mapping)
+        # The entries so far cover only the tensors this rank exports. Rank 0 writes the mapping for offline
+        # consolidation and every rank consolidates shards that hold tensors of other ranks, so all ranks that save
+        # the model share one mapping. ``process_group=None`` saves across the default group, as in ``dcp.save``.
+        normalized_dtype_mapping = _collect_global_dtype_mapping(normalized_dtype_mapping, self.process_group)
         return normalized_dtype_mapping or None
 
     def _get_storage_writer(
@@ -2502,6 +2657,47 @@ def to_empty_parameters_only(
     return _apply(model, lambda t: torch.empty_like(t, device=device, dtype=dtype), recurse=recurse)
 
 
+def _record_optimizer_omission(weights_path: str) -> None:
+    """Record in the checkpoint that ``Checkpointer.save_optimizer`` skipped optimizer state by configuration."""
+    marker = os.path.join(weights_path, _OPTIMIZER_OMITTED_MARKER)
+    if is_cloud_path(weights_path):
+        _ensure_msc_available()
+        opener = msc.open
+    else:
+        opener = open
+    with opener(marker, "w") as f:
+        f.write("save_optimizer=False\n")
+
+
+def _clear_optimizer_omission(weights_path: str) -> None:
+    """Remove an omission marker left by an earlier save into the same directory (possible on ``msc://``)."""
+    marker = os.path.join(weights_path, _OPTIMIZER_OMITTED_MARKER)
+    if is_cloud_path(weights_path):
+        _ensure_msc_available()
+        remove = msc.delete
+    else:
+        remove = os.remove
+    try:
+        remove(marker)
+    except FileNotFoundError:
+        pass
+
+
+def _optimizer_was_omitted(weights_path: str) -> bool:
+    """True if ``Checkpointer.save_optimizer`` recorded that it skipped this checkpoint's optimizer state."""
+    marker = os.path.join(weights_path, _OPTIMIZER_OMITTED_MARKER)
+    if is_cloud_path(weights_path):
+        _ensure_msc_available()
+        opener = msc.open
+    else:
+        opener = open
+    try:
+        with opener(marker, "r"):
+            return True
+    except FileNotFoundError:
+        return False
+
+
 def save_config(config: dict[str, Any], weights_path: str) -> None:
     """
     Save a config to a weights path.
@@ -2604,8 +2800,22 @@ def _init_peft_adapters(model: nn.Module, peft_init_method: str) -> None:
         if hasattr(module, "init_lora_weights"):
             try:
                 module.init_lora_weights(peft_init_method)
+            except ValueError:
+                raise
             except Exception as e:
                 logging.warning(f"Failed to initialize weights for PEFT adapter `{module.__class__.__name__}`: {e}")
+
+
+def _init_dora_magnitudes(model: nn.Module) -> None:
+    """
+    Set every DoRA magnitude vector to the row-wise L2 norm of its module's current base weight.
+
+    Args:
+        model: Model whose DoRA modules (``use_dora=True`` with an ``init_dora_magnitude`` method) are updated.
+    """
+    for module in model.modules():
+        if getattr(module, "use_dora", False) and hasattr(module, "init_dora_magnitude"):
+            module.init_dora_magnitude()
 
 
 _MODELS_REQUIRING_BUFFER_REINIT: frozenset[str] = frozenset(
@@ -3050,10 +3260,36 @@ def _maybe_adapt_state_dict_to_hf(
     """
     Custom models use state dict adapters to convert the state dict to the Hugging Face format.
     """
-    adapter = getattr(_unwrap_ddp_model(model_part), "state_dict_adapter", None)
+    adapter = getattr(unwrap_ddp_model(model_part), "state_dict_adapter", None)
     if adapter:
         return adapter.to_hf(state_dict, exclude_key_regex=r".*_extra_state.*", quantization=quantization, **kwargs)
     return state_dict
+
+
+def _set_adapter_base_checkpoint_dir(model_part: nn.Module, model_path: str) -> None:
+    """Name the base checkpoint directory to a state-dict adapter that reads checkpoint files directly.
+
+    ``model_path`` is the snapshot the base weights load from. An adapter that
+    reads other checkpoint files itself (for example a frozen table kept
+    outside the state dict) must read them from this directory, never from its
+    own resolution of a Hub ID, which can select another revision.
+    """
+    adapter = getattr(unwrap_ddp_model(model_part), "state_dict_adapter", None)
+    set_base_checkpoint_dir = getattr(adapter, "set_base_checkpoint_dir", None)
+    if callable(set_base_checkpoint_dir):
+        set_base_checkpoint_dir(model_path)
+
+
+def _adapter_tensors_outside_state_dict(model_part: nn.Module) -> dict[str, torch.Tensor]:
+    """Return the HF-named tensors a state-dict adapter saves although the model's state dict lacks them.
+
+    A frozen tensor kept outside the state dict, the optimizer and FSDP must
+    still be in a saved checkpoint, so that the checkpoint and its consolidated
+    export load without the base checkpoint.
+    """
+    adapter = getattr(unwrap_ddp_model(model_part), "state_dict_adapter", None)
+    tensors_outside_state_dict = getattr(adapter, "hf_tensors_outside_state_dict", None)
+    return dict(tensors_outside_state_dict()) if callable(tensors_outside_state_dict) else {}
 
 
 def _materialize_to_hf_views_for_save(state_dict: dict[str, torch.Tensor]) -> None:
@@ -3245,6 +3481,7 @@ def _load_hf_safetensors_checkpoint(
     model_path: str,
     *,
     prefault_mmap: bool = False,
+    key_filter: Callable[[str], bool] | None = None,
 ) -> dict[str, torch.Tensor] | None:
     """
     Load a safetensors checkpoint into a state dict.
@@ -3252,6 +3489,9 @@ def _load_hf_safetensors_checkpoint(
     On integrated CUDA systems, ``prefault_mmap`` reads every file-backed tensor
     once before installation. This keeps the returned tensors mmap-backed and
     reclaimable while avoiding page-by-page migration during the later CUDA copy.
+
+    ``key_filter`` keeps only the tensors it accepts; an index-sharded directory
+    then opens only the shards that hold one.
     """
     from safetensors import safe_open
 
@@ -3264,13 +3504,16 @@ def _load_hf_safetensors_checkpoint(
             del prefaulted
         return tensor
 
+    def wanted(key: str) -> bool:
+        return key_filter is None or key_filter(key)
+
     out: dict[str, torch.Tensor] = {}
     if os.path.isfile(model_path):
-        if not prefault_mmap:
+        if not prefault_mmap and key_filter is None:
             return dict(load_file(model_path))
-        # load_file hides per-tensor access; safe_open lets us prefault each view.
+        # load_file hides per-tensor access; safe_open lets us prefault or skip each view.
         with safe_open(model_path, framework="pt", device="cpu") as f:
-            return {key: get_tensor(f, key) for key in f.keys()}
+            return {key: get_tensor(f, key) for key in f.keys() if wanted(key)}
     # Directory: try index first, then glob
     index_file = os.path.join(model_path, "model.safetensors.index.json")
     if os.path.isfile(index_file):
@@ -3280,7 +3523,8 @@ def _load_hf_safetensors_checkpoint(
             index = json.load(f)
         keys_by_filename: dict[str, list[str]] = {}
         for key, filename in index.get("weight_map", {}).items():
-            keys_by_filename.setdefault(filename, []).append(key)
+            if wanted(key):
+                keys_by_filename.setdefault(filename, []).append(key)
         for filename, keys in keys_by_filename.items():
             sf_path = os.path.join(model_path, filename)
             if not os.path.isfile(sf_path):
@@ -3294,7 +3538,8 @@ def _load_hf_safetensors_checkpoint(
         for sf_path in glob.glob(os.path.join(model_path, "*.safetensors")):
             with safe_open(sf_path, framework="pt", device="cpu") as f:
                 for key in f.keys():
-                    out[key] = get_tensor(f, key)
+                    if wanted(key):
+                        out[key] = get_tensor(f, key)
     return out if out else None
 
 
@@ -3379,7 +3624,7 @@ def _maybe_adapt_state_dict_from_hf(
     the checkpoint's automodel_peft_config.json (see _read_paramwrapper_layout_metadata),
     so the adapter resolves the peft ParamWrapper layout from metadata instead of shapes.
     """
-    adapter = getattr(_unwrap_ddp_model(model_part), "state_dict_adapter", None)
+    adapter = getattr(unwrap_ddp_model(model_part), "state_dict_adapter", None)
     if adapter:
         ep_mesh_dims = [dim for dim in moe_mesh.mesh_dim_names if dim != "pp"] if moe_mesh is not None else []
         ep_mesh = moe_mesh[tuple(ep_mesh_dims)] if ep_mesh_dims else moe_mesh

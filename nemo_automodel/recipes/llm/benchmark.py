@@ -14,7 +14,9 @@
 
 import json
 import logging
+import math
 import pathlib
+import warnings
 
 import torch
 
@@ -27,7 +29,11 @@ from nemo_automodel.components.training.utils import (
     prepare_for_final_backward,
     prepare_for_grad_accumulation,
 )
-from nemo_automodel.components.utils.flops_utils import calculate_mfu, get_flops_formula_for_hf_config
+from nemo_automodel.components.utils.flops_utils import (
+    calculate_mfu,
+    config_without_unbuilt_mtp,
+    get_flops_formula_for_hf_config,
+)
 from nemo_automodel.recipes.llm.train_ft import TrainFinetuneRecipeForNextTokenPrediction
 
 logger = logging.getLogger(__name__)
@@ -119,10 +125,24 @@ class BenchmarkingRecipeForNextTokenPrediction(TrainFinetuneRecipeForNextTokenPr
         Args:
             cfg: Configuration dictionary/object for benchmarking.
         """
+        logger.warning(
+            "BenchmarkingRecipeForNextTokenPrediction is deprecated. Use "
+            "TrainFinetuneRecipeForNextTokenPrediction with the corresponding YAML in "
+            "examples/llm_pretrain or examples/llm_finetune and launch it with "
+            "`automodel <canonical-config.yaml> --benchmark --nproc-per-node <gpus-per-node>`. "
+            "Keep runtime tuning in that canonical YAML; use ci.perf_testing for Core Models performance runs. "
+            "See examples/llm_benchmark/README.md for recipe mappings and "
+            "https://github.com/NVIDIA-NeMo/Automodel/pull/4637 for the migration."
+        )
         # Store benchmarking-specific parameters from benchmark section
         bench_cfg = cfg.benchmark
         self._bench_warmup_steps = bench_cfg.warmup_steps
-        self._bench_peak_tflops = bench_cfg.peak_tflops
+        if getattr(bench_cfg, "peak_tflops", None) is not None:
+            warnings.warn(
+                "benchmark.peak_tflops is deprecated and ignored. MFU uses the detected device and training precision.",
+                FutureWarning,
+                stacklevel=2,
+            )
         self._bench_nsys_start = bench_cfg.nsys_start
         self._bench_nsys_end = bench_cfg.nsys_end
         self._bench_nsys_ranks = bench_cfg.nsys_ranks
@@ -171,11 +191,6 @@ class BenchmarkingRecipeForNextTokenPrediction(TrainFinetuneRecipeForNextTokenPr
             # Call parent setup
             super().setup()
 
-        # Store wandb run object if initialized by parent
-        import wandb
-
-        self.wandb_run = wandb.run
-
         # Clear validation dataloader (not needed for benchmarking)
         self.val_dataloader = None
 
@@ -189,6 +204,8 @@ class BenchmarkingRecipeForNextTokenPrediction(TrainFinetuneRecipeForNextTokenPr
             get_text_config = getattr(flops_config, "get_text_config", None)
             if callable(get_text_config):
                 flops_config = get_text_config()
+        # Do not count MTP modules the config declares but the built model does not run.
+        flops_config = config_without_unbuilt_mtp(flops_config, self.model_parts[0])
         flops_formula = get_flops_formula_for_hf_config(flops_config)
         if flops_formula is None:
             raise ValueError(
@@ -287,6 +304,8 @@ class BenchmarkingRecipeForNextTokenPrediction(TrainFinetuneRecipeForNextTokenPr
         ``mtp_config.use_repeated_layer``, and the per-sublayer ``block_type`` from
         ``mtp.layers``. Returns 0.0 when the model has no enabled MTP head.
         """
+        from transformers import PretrainedConfig
+
         from nemo_automodel.components.utils.flops_utils import _nemotronh_mtp_flops
 
         for mp in self.model_parts:
@@ -296,9 +315,17 @@ class BenchmarkingRecipeForNextTokenPrediction(TrainFinetuneRecipeForNextTokenPr
             if mtp_cfg is None or not getattr(mtp_cfg, "enabled", False) or layers is None:
                 continue
             block_types = [getattr(s, "block_type", "moe") for s in layers]
+            config = mp.config
+            if not isinstance(config, PretrainedConfig):
+                if self.dist_env.is_main:
+                    logger.warning(
+                        "Skipping MTP head FLOPs for %s because it is not a transformers config",
+                        type(config).__name__,
+                    )
+                continue
             try:
                 flops = _nemotronh_mtp_flops(
-                    mp.config,
+                    config,
                     global_batch_size,
                     seq_len,
                     mtp_cfg.num_layers,
@@ -310,7 +337,7 @@ class BenchmarkingRecipeForNextTokenPrediction(TrainFinetuneRecipeForNextTokenPr
                     logger.warning(
                         "Skipping MTP head FLOPs for %s because the Nemotron-H FLOPs formula "
                         "does not support this config: %s",
-                        type(mp.config).__name__,
+                        type(config).__name__,
                         exc,
                     )
                 continue
@@ -341,7 +368,7 @@ class BenchmarkingRecipeForNextTokenPrediction(TrainFinetuneRecipeForNextTokenPr
         nsys_end = self._bench_nsys_end
         nsys_ranks = self._bench_nsys_ranks
 
-        peak_tflops = self._bench_peak_tflops
+        peak_tflops = self.mfu_calculator.reference_mfu
 
         # Set models to training mode
         for mp in self.model_parts:
@@ -570,6 +597,10 @@ class BenchmarkingRecipeForNextTokenPrediction(TrainFinetuneRecipeForNextTokenPr
                     else f" (all {steps} iterations)"
                 )
             )
+            reported_peak = peak_tflops if math.isfinite(peak_tflops) else None
+            logger.info(
+                f"MFU peak: {reported_peak:g} TFLOPs/s per device" if reported_peak is not None else "MFU peak: unknown"
+            )
             logger.info(f"{'=' * 60}\n")
 
             # Prepare summary data
@@ -585,7 +616,7 @@ class BenchmarkingRecipeForNextTokenPrediction(TrainFinetuneRecipeForNextTokenPr
                 "flops_scope": self._bench_flops_scope,
                 "tflops_total": self.tflops,
                 "tflops_per_gpu": self.tflops / self.dist_env.world_size,
-                "peak_tflops": peak_tflops,
+                "peak_tflops": reported_peak,
                 "world_size": self.dist_env.world_size,
                 "global_batch_size": self.cfg.step_scheduler.global_batch_size,
                 "local_batch_size": self.cfg.get("step_scheduler.local_batch_size"),
@@ -608,26 +639,26 @@ class BenchmarkingRecipeForNextTokenPrediction(TrainFinetuneRecipeForNextTokenPr
                         ["Training Time (s)", iter_time],
                         ["Avg Iteration Time (s)", avg_iter_time],
                         ["Avg MFU (%)" if self._bench_flops_scope == "model" else "Avg text-backbone MFU (%)", mfu],
-                        ["TFLOPs/GPU/s", peak_tflops * mfu / 100],
-                        ["Peak TFLOPs", peak_tflops],
+                        ["TFLOPs/GPU/s", self.tflops / (self.dist_env.world_size * avg_iter_time)],
+                        ["Peak TFLOPs", reported_peak],
                         ["World Size", self.dist_env.world_size],
                         ["Global Batch Size", self.cfg.step_scheduler.global_batch_size],
                         ["Local Batch Size", self.cfg.get("step_scheduler.local_batch_size")],
                         ["Sequence Length", self._bench_seq_len],
                     ],
                 )
-                wandb.log({"benchmark_summary": summary_table})
-
-                # Also log as scalar metrics for easy filtering
-                wandb.log(
+                # Append one summary row even when a reused run is ahead of the benchmark.
+                self.wandb_run.log(
                     {
+                        "benchmark_summary": summary_table,
                         "summary/avg_iter_time_seconds": avg_iter_time,
                         "summary/avg_mfu_percent": mfu,
                         "summary/flops_scope": self._bench_flops_scope,
                         "summary/training_time_seconds": iter_time,
                         "summary/tflops_total": self.tflops,
                         "summary/tflops_per_gpu": self.tflops / self.dist_env.world_size,
-                    }
+                    },
+                    step=None,
                 )
 
             if self.trackio_logger is not None:
@@ -652,9 +683,7 @@ class BenchmarkingRecipeForNextTokenPrediction(TrainFinetuneRecipeForNextTokenPr
 
         # Finish wandb run
         if self.wandb_run is not None and rank == 0:
-            import wandb
-
-            wandb.finish()
+            self.wandb_run.finish()
         if self.trackio_logger is not None:
             self.trackio_logger.finish()
 

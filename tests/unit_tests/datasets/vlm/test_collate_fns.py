@@ -573,7 +573,7 @@ class DummyNemotronOmniProcessor:
         return "chat:" + str(len(text_conversation))
 
     def __call__(self, *, text, return_tensors, **kwargs):
-        assert return_tensors == "pt"
+        assert return_tensors is None
         n = self.sample_lens[self._call_idx]
         self._call_idx += 1
         ids = torch.arange(1, n + 1, dtype=torch.long).unsqueeze(0)
@@ -621,7 +621,7 @@ class DummyNemotronOmniImageProcessor(DummyNemotronOmniProcessor):
         self.seen_kwargs: list = []
 
     def __call__(self, *, text, return_tensors, **kwargs):
-        assert return_tensors == "pt"
+        assert return_tensors is None
         self.seen_kwargs.append(kwargs)
         ids = torch.tensor([[1, 2, 3]], dtype=torch.long)
         out = {"input_ids": ids, "attention_mask": torch.ones_like(ids)}
@@ -680,7 +680,7 @@ class DummyNemotronOmniTruncationProcessor(DummyNemotronOmniProcessor):
         self.sample_ids = sample_ids
 
     def __call__(self, *, text, return_tensors, **kwargs):
-        assert return_tensors == "pt"
+        assert return_tensors is None
         idx = self._call_idx
         self._call_idx += 1
         ids = torch.tensor([self.sample_ids[idx]], dtype=torch.long)
@@ -755,6 +755,72 @@ def test_nemotron_omni_collate_keeps_images_when_truncation_spares_them(collate_
     assert batch["input_ids"].tolist() == [first_sample_ids[:5], second_sample_ids[:5]]
     assert isinstance(batch["pixel_values"], list)
     assert [tuple(pv.shape) for pv in batch["pixel_values"]] == [(3, 4, 4), (3, 5, 4)]
+    assert batch["image_flags"].shape == (2, 1)
+
+
+class DummyNemotronOmniMixedResProcessor(DummyNemotronOmniProcessor):
+    """return_tensors=None variant: a single sample with several images comes back as the real
+    NemotronOmni processor returns it -- input_ids / attention_mask as nested python lists and
+    pixel_values as a per-image list whose tiles may differ in native resolution."""
+
+    def __init__(self, pixel_shapes):
+        super().__init__()
+        self._pixel_shapes = pixel_shapes
+
+    def __call__(self, *, text, return_tensors, **kwargs):
+        assert return_tensors is None
+        n_img = len(kwargs.get("images", []))
+        ids = [[1, 7] + [self.IMAGE_TOKEN_ID] * n_img + [2]]
+        out = {"input_ids": ids, "attention_mask": [[1] * len(ids[0])]}
+        if n_img:
+            out["pixel_values"] = [torch.full((3, h, w), float(k + 1)) for k, (h, w) in enumerate(self._pixel_shapes)]
+        return out
+
+
+def _nemotron_omni_multi_image_example(n_images):
+    from PIL import Image as PILImage
+
+    content = [{"type": "image", "image": PILImage.new("RGB", (4, 4))} for _ in range(n_images)]
+    content.append({"type": "text", "text": "compare these"})
+    return [
+        {
+            "conversation": [
+                {"role": "user", "content": content},
+                {"role": "assistant", "content": "done"},
+            ]
+        }
+    ]
+
+
+def test_nemotron_omni_collate_mixed_resolution_images_in_one_sample(collate_mod, monkeypatch):
+    """A single sample carrying several images of different native resolutions must not crash.
+
+    With return_tensors=None the processor hands pixel_values back as a per-image list; the collate
+    keeps the ragged list (extract_feature accepts it) instead of stacking it, which previously
+    raised "stack expects each tensor to be equal size".
+    """
+    processor = DummyNemotronOmniMixedResProcessor([(8, 8), (4, 6)])
+    monkeypatch.setattr(collate_mod, "build_labels", lambda ids, conv, p: torch.zeros_like(ids), raising=True)
+
+    batch = collate_mod.nemotron_omni_collate_fn(_nemotron_omni_multi_image_example(2), processor=processor)
+
+    assert isinstance(batch["pixel_values"], list)
+    assert [tuple(pv.shape) for pv in batch["pixel_values"]] == [(3, 8, 8), (3, 4, 6)]
+    assert all(pv.dtype == torch.bfloat16 for pv in batch["pixel_values"])
+    assert batch["image_flags"].shape == (2, 1)
+
+
+def test_nemotron_omni_collate_equal_resolution_images_in_one_sample_still_stack(collate_mod, monkeypatch):
+    """Regression: when a sample's images share a resolution the collate still stacks them into one
+    tensor, so the equal-size common path is unchanged by the mixed-resolution fix."""
+    processor = DummyNemotronOmniMixedResProcessor([(4, 4), (4, 4)])
+    monkeypatch.setattr(collate_mod, "build_labels", lambda ids, conv, p: torch.zeros_like(ids), raising=True)
+
+    batch = collate_mod.nemotron_omni_collate_fn(_nemotron_omni_multi_image_example(2), processor=processor)
+
+    assert isinstance(batch["pixel_values"], torch.Tensor)
+    assert batch["pixel_values"].shape == (2, 3, 4, 4)
+    assert batch["pixel_values"].dtype == torch.bfloat16
     assert batch["image_flags"].shape == (2, 1)
 
 
@@ -2798,6 +2864,23 @@ class TestBuildLabelsFromTemplateGeneralPath:
         labels = collate_mod.build_labels_from_template(input_ids, [conv], _BrokenProc())
         assert labels.shape == input_ids.shape
 
+    def test_processor_markers_replace_template_markers(self, collate_mod):
+        """A processor reporting its own turn markers is labeled by them, not by its tokenizer's template."""
+
+        class _OwnFormatProc:
+            """Renders assistant turns as [MODEL, <content>, EOT], unlike its tokenizer's template."""
+
+            tokenizer = _Gemma4StyleTokenizer()
+
+            def assistant_turn_markers(self):
+                return [_MODEL_TK], _EOT
+
+        input_ids = torch.tensor([[_SOT, _USER_TK, _NL, _U_CONTENT, _EOT, _NL, _MODEL_TK, 42, 43, _EOT]])
+
+        labels = collate_mod.build_labels_from_template(input_ids, [[]], _OwnFormatProc())
+
+        assert labels[0].tolist() == [-100] * 7 + [42, 43, _EOT]
+
 
 # ---------------------------------------------------------------------------
 # Tests for _drop_overlong_samples / _estimate_media_tokens
@@ -3248,6 +3331,16 @@ class TestMakeRobustCollate:
         with pytest.raises(RuntimeError, match="Collate failed after 2 retries"):
             wrapped([{"x": 0}])
 
+    def test_wrapper_pickles_for_spawn_workers(self):
+        """spawn and forkserver DataLoader workers receive the collate function by pickle."""
+        import pickle
+
+        from nemo_automodel.components.datasets.vlm.collate_fns import make_robust_collate
+
+        dataset = [{"x": i} for i in range(3)]
+        wrapped = pickle.loads(pickle.dumps(make_robust_collate(dataset, len, max_retries=2)))  # noqa: S301
+        assert wrapped([{"x": 0}, {"x": 1}]) == 2
+
 
 # ---------------------------------------------------------------------------
 # neat_packed_vlm_collater — structural packing contracts
@@ -3280,17 +3373,18 @@ class TestNeatPackedVlmCollaterPackingContract:
             return_packed_sequence_metadata=requires_metadata,
         )
 
-    def test_flash_attention_2_emits_varlen_kwargs_instead_of_mask(self):
+    def test_flash_attention_2_keeps_ids_for_model_entry(self):
         from nemo_automodel.components.datasets.vlm.collate_fns import neat_packed_vlm_collater
 
         batch = [self._make_packed_sample(16, 0), self._make_packed_sample(12, 0)]
         result = neat_packed_vlm_collater(
             batch, attn_implementation="flash_attention_2", packing=get_packing_capabilities("flash_attention_2")
         )
-        # Dropping the mask is what routes HF to flash_attn_varlen_func; the cumulative
-        # boundaries themselves are checked in test_neat_packing_vlm.py.
+        # Model entry converts these IDs to Flash offsets after any batch split;
+        # the cumulative boundaries are checked in test_flash_pipeline_metadata.py.
         assert "attention_mask" not in result
-        assert "cu_seq_lens_q" in result
+        assert "cu_seq_lens_q" not in result
+        assert result["_packed_seq_ids"].shape == result["input_ids"].shape
 
     def test_document_ids_contract_returns_2d_mask(self):
         from nemo_automodel.components.datasets.vlm.collate_fns import neat_packed_vlm_collater
@@ -3313,7 +3407,8 @@ class TestNeatPackedVlmCollaterPackingContract:
             )
 
         assert "attention_mask" not in result
-        assert result["cu_seq_lens_q"].tolist() == [0, 8]
+        assert "cu_seq_lens_q" not in result
+        assert result["_packed_seq_ids"].tolist() == [[1] * 8]
 
     def test_block_causal_contract_returns_4d_mask(self):
         from nemo_automodel.components.datasets.vlm.collate_fns import neat_packed_vlm_collater
@@ -3338,15 +3433,13 @@ class TestNeatPackedVlmCollaterPackingContract:
         assert torch.equal(result["_packed_seq_ids"], result["attention_mask"])
         assert result["_packed_seq_ids"][0, 16:].eq(0).all()
 
-    def test_single_sequence_omits_packed_seq_ids(self):
-        """A single (unpacked) sequence carries no ``_packed_seq_ids``; the all-gather
-        CP path synthesizes the trivial one-document map downstream (see
-        ``context_parallel.utils._synthesize_single_document_seq_ids``)."""
+    def test_single_document_retains_original_boundaries(self):
+        """Original boundaries do not depend on document count or the consumer."""
         from nemo_automodel.components.datasets.vlm.collate_fns import neat_packed_vlm_collater
 
         batch = [self._make_packed_sample(4, 0)]
         result = neat_packed_vlm_collater(batch, max_length=6, packing=self._packing())
-        assert "_packed_seq_ids" not in result
+        assert result["_packed_seq_ids"].tolist() == [[1, 1, 1, 1, 0, 0]]
 
     def test_fixed_max_length_pads_to_max(self):
         from nemo_automodel.components.datasets.vlm.collate_fns import neat_packed_vlm_collater
@@ -3464,6 +3557,54 @@ def test_gemma4_inject_thinking_prefix_accepts_processor_or_tokenizer(collate_mo
     out_proc = collate_mod.gemma4_inject_thinking_prefix(batch_a, _Processor())
     out_tok = collate_mod.gemma4_inject_thinking_prefix(batch_b, _GemmaTokenizerStub())
     assert torch.equal(out_proc["input_ids"], out_tok["input_ids"])
+
+
+class _OverlapMarkerTokenizer:
+    """Marker [7, 7] overlaps itself; prefix is three tokens."""
+
+    pad_token_id = 0
+
+    def encode(self, text, add_special_tokens=False):
+        if text == "<|turn>model\n":
+            return [7, 7]
+        if text == "<|channel>thought\n<channel|>":
+            return [20, 21, 22]
+        return []
+
+
+def test_gemma4_inject_thinking_prefix_keeps_nonoverlapping_matches(collate_mod):
+    """A hit that starts inside an earlier marker is not a second insert."""
+    seq = torch.tensor([[7, 7, 7, 1]])
+    batch = {
+        "input_ids": seq,
+        "attention_mask": torch.ones_like(seq),
+        "assistant_masks": torch.zeros_like(seq),
+    }
+    out = collate_mod.gemma4_inject_thinking_prefix(batch, _OverlapMarkerTokenizer())
+    assert out["input_ids"].tolist() == [[7, 7, 20, 21, 22, 7, 1]]
+    assert out["assistant_masks"].tolist() == [[0, 0, 0, 0, 0, 0, 0]]
+
+    end = torch.tensor([[1, 7, 7]])
+    end_batch = {"input_ids": end, "attention_mask": torch.ones_like(end)}
+    end_out = collate_mod.gemma4_inject_thinking_prefix(end_batch, _OverlapMarkerTokenizer())
+    assert end_out["input_ids"].tolist() == [[1, 7, 7, 20, 21, 22]]
+
+    rows = torch.tensor([[7, 7, 3, 7, 7], [4, 5, 6, 8, 9]])
+    paired = {
+        "input_ids": rows,
+        "attention_mask": torch.ones_like(rows),
+        "mm_token_type_ids": torch.arange(rows.numel()).reshape(rows.shape),
+    }
+    paired_out = collate_mod.gemma4_inject_thinking_prefix(paired, _OverlapMarkerTokenizer())
+    assert paired_out["input_ids"].tolist() == [
+        [7, 7, 20, 21, 22, 3, 7, 7, 20, 21, 22],
+        [4, 5, 6, 8, 9, 0, 0, 0, 0, 0, 0],
+    ]
+    assert paired_out["attention_mask"].tolist()[1] == [1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0]
+    assert paired_out["mm_token_type_ids"].tolist() == [
+        [0, 1, 0, 0, 0, 2, 3, 4, 0, 0, 0],
+        [5, 6, 7, 8, 9, 0, 0, 0, 0, 0, 0],
+    ]
 
 
 def _thd_vlm_make_sample(doc_lens, n_img_patches=0):

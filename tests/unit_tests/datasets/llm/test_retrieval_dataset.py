@@ -189,6 +189,14 @@ def test_load_datasets_normalizes_and_errors(tmp_path, monkeypatch):
     assert row["neg_doc"][0]["id"] == "n1" and row["neg_doc"][1]["id"] == "n2"
     assert "corpusA" in corpus_dict
 
+    # Arrow requires a consistent lineage column even when only some rows supply numeric IDs.
+    data_ok["data"][0]["original_question_id"] = 42
+    data_ok["data"].append({**data_ok["data"][0], "question_id": "q2"})
+    del data_ok["data"][1]["original_question_id"]
+    f_ok.write_text(json.dumps(data_ok))
+    dataset, _ = rd.load_datasets(str(f_ok))
+    assert list(dataset["original_question_id"]) == ["42", "q2"]
+
     # Missing required field should raise
     bad = {
         "corpus": [{"path": str(corpus_dir)}],
@@ -1303,7 +1311,7 @@ def test_hf_corpus_dataset():
 
 
 def test_load_hf_subset(tmp_path, monkeypatch):
-    """Mock hf_hub_download and load_dataset to verify _load_hf_subset output."""
+    """Mock hf_hub_download and load_dataset to verify load_hf_subset output."""
     # Create metadata file (ids_only=false)
     meta_path = tmp_path / "dataset_metadata.json"
     meta_path.write_text(
@@ -1346,7 +1354,7 @@ def test_load_hf_subset(tmp_path, monkeypatch):
 
     monkeypatch.setattr(rd, "load_dataset", fake_load_dataset)
 
-    data_list, corpus_info = rd._load_hf_subset("org/repo", "SubsetA")
+    data_list, corpus_info = rd.load_hf_subset("org/repo", "SubsetA")
 
     assert len(data_list) == 1
     assert data_list[0]["question"] == "What?"
@@ -1427,7 +1435,7 @@ def test_load_hf_subset_rejects_ids_only(tmp_path, monkeypatch):
     monkeypatch.setattr(rd, "hf_hub_download", lambda **kw: str(meta_path))
 
     with pytest.raises(ValueError, match="ids_only=true.*not supported for direct HF loading"):
-        rd._load_hf_subset("org/repo", "SciFact")
+        rd.load_hf_subset("org/repo", "SciFact")
 
 
 def test_load_hf_subset_synthesizes_question_id(tmp_path, monkeypatch):
@@ -1444,7 +1452,7 @@ def test_load_hf_subset_synthesizes_question_id(tmp_path, monkeypatch):
 
     monkeypatch.setattr(rd, "load_dataset", fake_load_dataset)
 
-    data_list, _ = rd._load_hf_subset("org/repo", "MySub")
+    data_list, _ = rd.load_hf_subset("org/repo", "MySub")
     assert data_list[0]["question_id"] == "MySub:0"
     assert data_list[0]["original_question_id"] == "MySub:0"
 
@@ -1463,7 +1471,7 @@ def test_load_hf_subset_allows_empty_neg_doc(tmp_path, monkeypatch):
 
     monkeypatch.setattr(rd, "load_dataset", fake_load_dataset)
 
-    data_list, _ = rd._load_hf_subset("org/repo", "Sub")
+    data_list, _ = rd.load_hf_subset("org/repo", "Sub")
     assert data_list[0]["neg_doc"] == []
 
 

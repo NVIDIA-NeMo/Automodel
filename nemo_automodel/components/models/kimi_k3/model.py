@@ -30,15 +30,17 @@ from torch import nn
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from nemo_automodel.components._peft.lora import LinearLoRA
+from nemo_automodel.components.attention.fa4 import causal_fa4_attention, document_causal_fa4_attention
 from nemo_automodel.components.attention.utils import (
     initialize_attn_module_and_func,
     postprocess_output_for_attn,
     preprocess_args_and_kwargs_for_attn,
 )
 from nemo_automodel.components.distributed.init_utils import get_world_size_safe
-from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module
+from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.common.cudnn_sparse_attention import cudnn_sparse_attention
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
+from nemo_automodel.components.models.common.lm_head import LMHead, slice_logits_to_keep
 from nemo_automodel.components.models.common.packing import (
     flatten_packed_sequence_metadata,
     is_indexed_packed_mask,
@@ -47,7 +49,7 @@ from nemo_automodel.components.models.common.tie_word_embeddings import (
     TieSupport,
     reject_unsupported_tie_word_embeddings,
 )
-from nemo_automodel.components.models.common.utils import cast_model_to_dtype, compute_lm_head_logits
+from nemo_automodel.components.models.common.utils import cast_model_to_dtype
 from nemo_automodel.components.models.glm_moe_dsa.kernels.cudnn_dsa import (
     CudnnDsaPackedMetadata,
     cudnn_indexer_topk,
@@ -654,7 +656,7 @@ class KimiMLAAttention(nn.Module):
                 raise ValueError("Kimi cuDNN DSA requires index_head_dim=128 and index_num_heads in (32, 64).")
             if self.indexer.index_topk > 2048:
                 raise ValueError("Kimi cuDNN DSA supports index_topk <= 2048.")
-        elif backend.attn != "eager":
+        elif backend.attn not in ("eager", "fa4"):
             if backend.attn not in ("te", "sdpa"):
                 raise ValueError(f"Kimi K3 MLA does not support backend.attn={backend.attn!r}.")
             attention_kwargs = {"attention_dropout": self.attention_dropout} if backend.attn == "te" else {}
@@ -670,6 +672,20 @@ class KimiMLAAttention(nn.Module):
                 **attention_kwargs,
             )
         self._cp_mesh = None
+        # backend.attn="fa4" runs MLA through FlashAttention 4 on both the CP and non-CP paths (components/attention/fa4.py);
+        # the other backends keep FlexAttention under context parallelism.
+        self.use_fa4 = backend.attn == "fa4"
+        if self.use_fa4 and self.attention_dropout != 0.0:
+            raise ValueError(
+                f"Kimi K3 MLA with backend.attn='fa4' does not support attention dropout "
+                f"(attention_dropout={self.attention_dropout}); set attention_dropout to 0 or use backend.attn='te'."
+            )
+        if self.use_fa4 and self.indexer is not None:
+            raise ValueError(
+                "Kimi K3 MLA with backend.attn='fa4' does not support the DSA indexer (dsa_config); FA4 varlen "
+                "cannot apply the indexer's sparse key selection. Use backend.attn='cudnn' for the fused sparse "
+                "kernels, or 'eager', 'te' or 'sdpa'."
+            )
 
     def setup_cp_attention(self, cp_mesh) -> None:
         """Attach the context-parallel mesh used to gather full-sequence keys and values.
@@ -751,7 +767,26 @@ class KimiMLAAttention(nn.Module):
 
         key_states, value_states = self._expand_key_value_groups(key_states, value_states, seq_length)
 
-        if self.backend.attn == "eager":
+        if self.use_fa4:
+            if packed_context is None and padding_mask is not None:
+                # A standalone padding mask carries the same document map as a binary attention mask.
+                packed_context = KimiPackedContext(doc_ids=doc_ids_from_attention_mask(padding_mask.logical_not()))
+            if packed_context is not None:
+                # Any document map (packed rows, left or right padding) goes through the document-causal varlen path
+                # so valid queries never attend to padding keys; plain causal is only for unmasked batches.
+                attn_output = document_causal_fa4_attention(
+                    query_states,
+                    key_states,
+                    value_states,
+                    q_doc_ids=packed_context.doc_ids,
+                    kv_doc_ids=packed_context.doc_ids,
+                    q_global_start=0,
+                    scale=self.scaling,
+                )
+            else:
+                attn_output = causal_fa4_attention(query_states, key_states, value_states, scale=self.scaling)
+            attn_output = attn_output.transpose(1, 2).contiguous()
+        elif self.backend.attn == "eager":
             attn_weights = torch.matmul(query_states, key_states.transpose(2, 3)) * self.scaling
             if attention_mask is not None:
                 attn_weights = attn_weights + attention_mask[:, :, :, : key_states.shape[-2]]
@@ -948,8 +983,8 @@ class KimiMLAAttention(nn.Module):
         Queries stay local while the compressed KV latent -- ``kv_lora_rank +
         qk_rope_head_dim`` values per token, far smaller than the expanded per-head
         keys and values -- is all-gathered across the context-parallel group and
-        expanded locally. Attention then runs as FlexAttention with a causal,
-        per-document block mask over the full sequence.
+        expanded locally. Attention then runs as FlexAttention (or FA4 with
+        ``backend.attn="fa4"``) with a causal, per-document mask over the full sequence.
 
         Args:
             hidden_states: Tensor of shape [batch, local_sequence, hidden].
@@ -985,24 +1020,35 @@ class KimiMLAAttention(nn.Module):
         key_states = torch.cat((k_pass, k_rot), dim=-1)
         key_states, value_states = self._expand_key_value_groups(key_states, value_states, full_seq_length)
 
-        if self.indexer is None or full_seq_length <= self.indexer.index_topk:
-            block_mask = packed_context.mla_block_mask
-        else:
-            allowed = document_causal_allowed(
-                packed_context.local_doc_ids,
-                packed_context.doc_ids,
+        if self.use_fa4:
+            attn_output = document_causal_fa4_attention(
+                query_states,
+                key_states,
+                value_states,
+                q_doc_ids=packed_context.local_doc_ids,
+                kv_doc_ids=packed_context.doc_ids,
                 q_global_start=packed_context.seq_start,
+                scale=self.scaling,
             )
-            sparse_keep = self._select_sparse_keys(hidden_states, query_input, allowed, cp_group)
-            block_mask = sparse_keep_block_mask(sparse_keep)
-        attn_output = document_causal_flex_attention(
-            query_states,
-            key_states,
-            value_states,
-            q_doc_ids=packed_context.local_doc_ids,
-            block_mask=block_mask,
-            scale=self.scaling,
-        )
+        else:
+            if self.indexer is None or full_seq_length <= self.indexer.index_topk:
+                block_mask = packed_context.mla_block_mask
+            else:
+                allowed = document_causal_allowed(
+                    packed_context.local_doc_ids,
+                    packed_context.doc_ids,
+                    q_global_start=packed_context.seq_start,
+                )
+                sparse_keep = self._select_sparse_keys(hidden_states, query_input, allowed, cp_group)
+                block_mask = sparse_keep_block_mask(sparse_keep)
+            attn_output = document_causal_flex_attention(
+                query_states,
+                key_states,
+                value_states,
+                q_doc_ids=packed_context.local_doc_ids,
+                block_mask=block_mask,
+                scale=self.scaling,
+            )
         attn_output = attn_output.transpose(1, 2).contiguous().reshape(batch_size, local_seq_length, -1)
         if self.use_output_gate:
             attn_output = attn_output * self.g_proj(hidden_states).sigmoid()
@@ -1620,7 +1666,7 @@ class KimiK3MoE(MoE):
             beta=config.activation_situ_beta or 1.0,
             linear_beta=config.activation_situ_linear_beta,
         )
-        if backend.dispatcher in ("deepep", "hybridep", "uccl_ep") and get_world_size_safe() > 1:
+        if backend.dispatcher in ("deepep", "hybridep", "uccl_ep", "nccl_ep") and get_world_size_safe() > 1:
             self.experts = GroupedExpertsDeepEP(
                 moe_config,
                 backend=backend,
@@ -1698,7 +1744,7 @@ class KimiK3MoE(MoE):
             routed = self.routed_expert_norm(routed)
         output = self.routed_expert_up_proj(routed)
         if shared_output is not None:
-            self._join_shared_experts(shared_output, shared_stream)
+            shared_output = self._join_shared_experts(shared_output, shared_stream)
             output = output + shared_output
         elif self.shared_experts is not None:
             output = output + self.shared_experts(identity)
@@ -2344,7 +2390,9 @@ class KimiK3ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         backend: BackendConfig | None = None,
         num_hidden_layers: int | None = None,
         kda_mode: str | None = None,
-        **kwargs: Any,
+        *,
+        logits_dtype: torch.dtype | None = None,
+        moe_overrides: dict[str, Any] | None = None,
     ) -> None:
         super().__init__()
         text_config = getattr(config, "text_config", config)
@@ -2382,7 +2430,6 @@ class KimiK3ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         self.backend = copy.copy(backend) if backend is not None else BackendConfig()
         if self.backend.gate_precision is None:
             self.backend.gate_precision = torch.float32
-        moe_overrides = kwargs.pop("moe_overrides", None)
         self.model = KimiK3TextModel(
             text_config,
             self.backend,
@@ -2390,12 +2437,8 @@ class KimiK3ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
             moe_overrides=moe_overrides,
         )
         model_dtype = get_dtype(getattr(text_config, "torch_dtype", None), torch.bfloat16)
-        self.lm_head = initialize_linear_module(
-            self.backend.linear,
-            text_config.hidden_size,
-            text_config.vocab_size,
-            bias=False,
-            dtype=model_dtype,
+        self.lm_head = LMHead(
+            text_config.hidden_size, text_config.vocab_size, dtype=model_dtype, logits_dtype=logits_dtype
         )
         self.vocab_size = text_config.vocab_size
         if self.backend.enable_hf_state_dict_adapter:
@@ -2502,7 +2545,7 @@ class KimiK3ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
 
         emits_hidden_states = getattr(self, "_pp_return_hidden_states", False) is True
         if self.lm_head is not None and not emits_hidden_states:
-            head_dtype = getattr(getattr(self.lm_head, "weight", None), "dtype", dtype)
+            head_dtype = self.lm_head.logits_dtype or self.lm_head.weight.dtype
             outputs_meta = (meta(microbatch_size, seq_len, text_config.vocab_size, tensor_dtype=head_dtype),)
         elif self.model.norm is not None or block_size is None:
             outputs_meta = (meta(microbatch_size, seq_len, hidden_size),)
@@ -2566,8 +2609,8 @@ class KimiK3ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
             attention_mask = None
             # THD packing drops the placeholder batch axis, but every Kimi layer
             # works in [batch, sequence, ...]. Restore it and let ``cu_seqlens``
-            # carry the document boundaries; ``compute_lm_head_logits`` leaves the
-            # already-batched [1, tokens, hidden] result untouched.
+            # carry the document boundaries; the head then sees the
+            # already-batched [1, tokens, hidden] result.
             if input_ids is not None and input_ids.dim() == 1:
                 input_ids = input_ids.unsqueeze(0)
             if inputs_embeds is not None and inputs_embeds.dim() == 2:
@@ -2588,13 +2631,10 @@ class KimiK3ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
             return hidden_states
         if getattr(self, "_pp_return_hidden_states", False) is True:
             return hidden_states
-        return compute_lm_head_logits(
-            self.lm_head,
-            hidden_states,
-            logits_to_keep,
-            is_thd=is_thd,
-            output_hidden_states=output_hidden_states,
+        logits = (
+            hidden_states if self.lm_head is None else self.lm_head(slice_logits_to_keep(hidden_states, logits_to_keep))
         )
+        return CausalLMOutputWithPast(logits=logits, hidden_states=hidden_states if output_hidden_states else None)
 
     def prepare_model_inputs_for_cp(
         self,

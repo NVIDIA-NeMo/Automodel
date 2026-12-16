@@ -59,6 +59,11 @@ import logging
 from pathlib import Path
 from typing import Any
 
+if __package__:
+    from .retrieval_json import write_training_json
+else:
+    from retrieval_json import write_training_json
+
 logger = logging.getLogger(__name__)
 
 
@@ -90,14 +95,18 @@ def unroll_training_data(data: list[dict[str, Any]]) -> list[dict[str, Any]]:
         List of training records where each row has a different pos_doc[0]
     """
     unrolled = []
+    existing_ids = {(record["corpus_id"], str(record["question_id"])) for record in data}
 
     for record in data:
         pos_docs = record.get("pos_doc", [])
         neg_docs = _drop_known_positives_from_negatives(record.get("neg_doc", []), pos_docs)
 
         if len(pos_docs) <= 1:
-            # Already has single (or zero) pos_doc, keep as-is
+            # Arrow requires the same ID type as the generated question_ids.
             new_record = dict(record)
+            new_record["question_id"] = str(record["question_id"])
+            if "original_question_id" in record:
+                new_record["original_question_id"] = str(record["original_question_id"])
             new_record["neg_doc"] = neg_docs
             unrolled.append(new_record)
         else:
@@ -105,13 +114,16 @@ def unroll_training_data(data: list[dict[str, Any]]) -> list[dict[str, Any]]:
             base_question_id = record["question_id"]
 
             for idx, pos_doc in enumerate(pos_docs):
+                question_id = f"{base_question_id}_{idx}"
+                key = (record["corpus_id"], question_id)
+                if key in existing_ids:
+                    raise ValueError(f"Expanded question_id {question_id!r} collides in corpus {key[0]!r}")
+                existing_ids.add(key)
                 ordered_pos_docs = [pos_doc] + [other_pos_doc for j, other_pos_doc in enumerate(pos_docs) if j != idx]
                 new_record = {
                     **record,
-                    "question_id": f"{base_question_id}_{idx}",
-                    "original_question_id": record.get("original_question_id", base_question_id),
-                    "question": record["question"],
-                    "corpus_id": record["corpus_id"],
+                    "question_id": question_id,
+                    "original_question_id": str(record.get("original_question_id", base_question_id)),
                     "pos_doc": ordered_pos_docs,
                     "neg_doc": neg_docs,
                 }
@@ -155,6 +167,9 @@ def main() -> int:
     else:
         output_path = input_path.parent / f"{input_path.stem}{args.suffix}{input_path.suffix}"
 
+    if output_path.resolve() == input_path.resolve():
+        parser.error("Output must differ from input_file; write a separate expanded copy")
+
     logger.info("Reading input: %s", input_path)
 
     with open(input_path, "r") as f:
@@ -183,8 +198,7 @@ def main() -> int:
 
     logger.info("Writing output: %s", output_path)
 
-    with open(output_path, "w") as f:
-        json.dump(output_data, f, indent=2)
+    write_training_json(output_data, input_path, output_path)
 
     logger.info("Done!")
     return 0

@@ -25,7 +25,7 @@ from nemo_automodel.components.speculative.dspark.config import build_kimi_k3_dr
 from nemo_automodel.components.speculative.dspark.draft_kimi_k3 import KimiK3DSparkModel
 from nemo_automodel.components.speculative.dspark.loss import compute_dspark_loss
 from nemo_automodel.components.speculative.dspark.registry import resolve_dspark_draft_spec
-from nemo_automodel.recipes.llm import _dspark_target_build
+from nemo_automodel.recipes.speculative_decoding import _dspark_target_build
 
 VOCAB = 64
 HIDDEN = 32
@@ -203,6 +203,13 @@ def test_target_builder_uses_text_config_and_distributed_loader(monkeypatch, ena
         _dspark_target_build.NeMoAutoConfig,
         "from_pretrained",
         lambda *args, **kwargs: target_config,
+    )
+    # resolve_revision downloads the target config to pin its snapshot; stub it so the
+    # CPU test never reaches the Hub.
+    monkeypatch.setattr(
+        _dspark_target_build.NeMoAutoConfig,
+        "resolve_revision",
+        lambda *args, **kwargs: "main",
     )
     monkeypatch.setattr(
         _dspark_target_build,
