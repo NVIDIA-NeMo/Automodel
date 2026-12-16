@@ -1134,6 +1134,36 @@ def test_fully_shard_by_dtype_two_dtypes(monkeypatch):
     assert sub_calls[0][1].param_dtype == torch.float32
 
 
+def test_fully_shard_by_dtype_equal_counts_keep_policy_dtype_with_parent(monkeypatch):
+    fully_calls: list[tuple[nn.Module, MixedPrecisionPolicy]] = []
+    sub_calls: list[tuple[nn.Module, MixedPrecisionPolicy]] = []
+    monkeypatch.setattr(
+        "nemo_automodel.components.distributed.parallelizer_utils.fully_shard",
+        lambda mod, *, mesh, mp_policy, offload_policy, reshard_after_forward=None: fully_calls.append(
+            (mod, mp_policy)
+        ),
+        raising=True,
+    )
+    monkeypatch.setattr(
+        "nemo_automodel.components.distributed.parallelizer_utils._fully_shard",
+        lambda mod, *, mesh, mp_policy, offload_policy, reshard_after_forward=None, **_kwargs: sub_calls.append(
+            (mod, mp_policy)
+        ),
+        raising=True,
+    )
+    # One weight in the policy dtype, listed first, and one fp32 parameter.
+    model = nn.ModuleDict(
+        {"bulk": nn.Linear(4, 4, bias=False).to(torch.bfloat16), "state": nn.Linear(4, 4, bias=False).to(torch.float32)}
+    )
+    _tag_hf_compute_dtype(model)
+    fully_shard_by_dtype(model, mesh=object(), mp_policy=_make_mp_policy(), offload_policy=object())
+
+    assert [mod for mod, _ in sub_calls] == [model["state"]]
+    assert sub_calls[0][1].param_dtype == torch.float32
+    assert [mod for mod, _ in fully_calls] == [model]
+    assert fully_calls[0][1].param_dtype == torch.bfloat16
+
+
 def test_fully_shard_by_dtype_internal_child_preserves_natural_output_dtype(monkeypatch):
     fully_calls: list[tuple[nn.Module, MixedPrecisionPolicy]] = []
     sub_calls: list[tuple[nn.Module, MixedPrecisionPolicy]] = []

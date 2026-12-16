@@ -3,7 +3,6 @@
 
 """Real DCP conversion with expert shards and attention heads split across ranks."""
 
-import socket
 from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -25,11 +24,11 @@ from tests.unit_tests.models.muse_spark.conftest import tiny_backend
 from tests.unit_tests.models.muse_spark.test_hf_release import tiny_hf_config
 
 
-def _worker(rank: int, port: int, root: str) -> None:
+def _worker(rank: int, rendezvous: str, root: str) -> None:
     """Check loading, gradients and export against an unsharded native model."""
     torch.cuda.set_device(rank)
     dist.init_process_group(
-        "nccl", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2, timeout=timedelta(seconds=180)
+        "nccl", init_method=f"file://{rendezvous}", rank=rank, world_size=2, timeout=timedelta(seconds=180)
     )
     try:
         data = tiny_hf_config().to_dict()
@@ -119,7 +118,4 @@ def _worker(rank: int, port: int, root: str) -> None:
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA GPUs")
 def test_v2_dcp_with_fragmented_rope_heads(tmp_path: Path) -> None:
     """The DP64 K-projection case must work when each rank owns only part of a head."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_worker, args=(port, str(tmp_path)), nprocs=2, join=True)
+    mp.spawn(_worker, args=(str(tmp_path / "rendezvous"), str(tmp_path)), nprocs=2, join=True)

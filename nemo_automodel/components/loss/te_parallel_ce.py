@@ -141,9 +141,14 @@ class TEParallelCrossEntropy:
         Compute parallel cross entropy loss that matches PyTorch's cross_entropy behavior.
 
         Args:
-            logits: Input logits. Shape: [B, T, V]
-            labels: Target labels. Shape: [B, T]
-            mask: Mask to apply to the loss. Shape: [B, T]
+            logits: Input logits of shape [B, T, V]. Forward may overwrite
+                their storage (the local shard for a DTensor). Overlapping
+                rows use a copy.
+            labels: Target labels of shape [B, T], with storage disjoint from
+                the logits.
+            mask: Mask to apply to the loss. Shape: [B, T]. ``labels`` is not
+                modified in place -- for a DTensor this matters doubly, since the
+                local shard returned by ``to_local()`` aliases its storage.
             num_label_tokens (int): The number of non-padding tokens.
 
         Returns:
@@ -176,7 +181,7 @@ class TEParallelCrossEntropy:
             with torch.no_grad():
                 if mask.device != labels.device:
                     mask = mask.to(labels.device)
-                labels.masked_fill_(mask == 0, self.ignore_index)
+                labels = labels.masked_fill(mask == 0, self.ignore_index)
                 del mask
 
         reduce_loss = self.reduction == "mean"

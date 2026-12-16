@@ -34,6 +34,7 @@ from torchdata.stateful_dataloader import StatefulDataLoader
 
 from nemo_automodel.components.config.loader import ConfigNode
 from nemo_automodel.components.datasets.diffusion.collate_fns import (
+    TextToVideoDataloaderConfig,
     _build_multiresolution_dataloader_core,
     collate_fn_production,
 )
@@ -808,6 +809,38 @@ class TestCollateFnProductionCPU:
 
 class TestBuildMultiresolutionDataloaderCoreCPU:
     """CPU tests for _build_multiresolution_dataloader_core."""
+
+    @pytest.mark.cpu_only
+    def test_video_loader_resume_preserves_training_rng(self, tmp_path: Path) -> None:
+        """Starting and resuming the shared diffusion loader must not advance global CPU RNG."""
+        rows = []
+        for i in range(4):
+            path = tmp_path / f"sample-{i}.meta"
+            torch.save(
+                {"video_latents": torch.full((1, 1, 1, 2, 2), float(i)), "text_embeddings": torch.zeros(1, 1, 2)}, path
+            )
+            rows.append({"cache_file": str(path), "bucket_resolution": [16, 16]})
+        (tmp_path / "rows.json").write_text(json.dumps(rows))
+        (tmp_path / "metadata.json").write_text(json.dumps({"shards": ["rows.json"]}))
+        config = TextToVideoDataloaderConfig(cache_dir=str(tmp_path), num_workers=0, pin_memory=False)
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(0)
+            loader = config.build(dp_rank=0, dp_world_size=1, batch_size=1).dataloader
+            initial_rng = torch.get_rng_state()
+            iterator = iter(loader)
+            assert torch.equal(torch.get_rng_state(), initial_rng)
+            next(iterator)
+            checkpoint = loader.state_dict()
+            training_rng = torch.get_rng_state()
+            expected_latents = next(iterator)["video_latents"]
+            expected_noise = torch.randn_like(expected_latents)
+
+            resumed = config.build(dp_rank=0, dp_world_size=1, batch_size=1).dataloader
+            resumed.load_state_dict(checkpoint)
+            torch.set_rng_state(training_rng)
+            actual_latents = next(iter(resumed))["video_latents"]
+            assert torch.equal(actual_latents, expected_latents)
+            assert torch.equal(torch.randn_like(actual_latents), expected_noise)
 
     def test_build_dataloader_returns_tuple(self, simple_dataset):
         """Test function returns dataloader and sampler."""

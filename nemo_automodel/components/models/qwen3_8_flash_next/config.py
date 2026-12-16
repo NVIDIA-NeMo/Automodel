@@ -16,9 +16,28 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, TypedDict
 
 from transformers.configuration_utils import PretrainedConfig
+
+
+class Qwen3_8_FlashNextMTPBlockConfig(TypedDict, total=False):
+    """The ``mtp`` block of a Qwen3.8-Flash-Next text configuration.
+
+    Attributes:
+        hybrid: Released value ``True``.
+        layer_types: Mixer type of every MTP layer; released value ``["full_attention"]``.
+        mtp_use_hidden_state_from_layer: Decoder layer whose state feeds the MTP head; ``None`` selects the
+            HyperConnection streams after the last decoder layer.
+        num_hidden_layers: Number of MTP layers.
+        rope_theta: Rotary base of the MTP attention.
+    """
+
+    hybrid: bool
+    layer_types: list[str]
+    mtp_use_hidden_state_from_layer: int | None
+    num_hidden_layers: int
+    rope_theta: float
 
 
 class Qwen3_8_FlashNextTextConfig(PretrainedConfig):
@@ -90,7 +109,7 @@ class Qwen3_8_FlashNextTextConfig(PretrainedConfig):
         qsa_indexer_query_chunk_size: int | None = None,
         qsa_reuse_routes_on_recompute: bool = True,
         # Multi-token prediction.
-        mtp: dict[str, Any] | None = None,
+        mtp: Qwen3_8_FlashNextMTPBlockConfig | None = None,
         mtp_num_hidden_layers: int = 1,
         mtp_use_dedicated_embeddings: bool = False,
         pad_token_id: int | None = None,
@@ -119,6 +138,22 @@ class Qwen3_8_FlashNextTextConfig(PretrainedConfig):
             rope_scaling = dict(rope_scaling)
         if rope_parameters is None:
             rope_parameters = dict(rope_scaling)
+        # The rotary always interleaves the three position axes and reads mrope_section.
+        if rope_parameters.get("mrope_interleaved", True) is not True:
+            raise ValueError("Qwen3.8-Flash-Next supports only mrope_interleaved: true.")
+        if rope_parameters.get("rope_type", "default") != "default":
+            raise ValueError(
+                f"Qwen3.8-Flash-Next supports only rope_type: default, got {rope_parameters['rope_type']!r}."
+            )
+        if "mrope_section" in rope_parameters:
+            mrope_section = list(rope_parameters["mrope_section"])
+            # The rotary reads the factor from rope_parameters only.
+            rotary_pairs = int(head_dim * rope_parameters.get("partial_rotary_factor", 1.0)) // 2
+            if len(mrope_section) != 3 or sum(mrope_section) != rotary_pairs:
+                raise ValueError(
+                    f"Qwen3.8-Flash-Next mrope_section must have three entries summing to {rotary_pairs}, "
+                    f"got {mrope_section}."
+                )
 
         if layer_types is None:
             # Transformers' GatedDeltaNet reads layer_types directly during construction.
@@ -140,15 +175,15 @@ class Qwen3_8_FlashNextTextConfig(PretrainedConfig):
             mlp_only_layers = list(mlp_only_layers)
 
         if mtp is None:
-            mtp = {
-                "hybrid": True,
-                "layer_types": ["full_attention"] * mtp_num_hidden_layers,
-                "mtp_use_hidden_state_from_layer": None,
-                "num_hidden_layers": mtp_num_hidden_layers,
-                "rope_theta": rope_theta,
-            }
+            mtp = Qwen3_8_FlashNextMTPBlockConfig(
+                hybrid=True,
+                layer_types=["full_attention"] * mtp_num_hidden_layers,
+                mtp_use_hidden_state_from_layer=None,
+                num_hidden_layers=mtp_num_hidden_layers,
+                rope_theta=rope_theta,
+            )
         else:
-            mtp = dict(mtp)
+            mtp = Qwen3_8_FlashNextMTPBlockConfig(**mtp)
 
         # Match the SGLang reference ordering: initialize the generic config
         # before assigning Qwen3.8-Flash-Next's custom RoPE and hybrid-layer fields.
@@ -400,3 +435,18 @@ class Qwen3_8_FlashNextLegacyConfig(Qwen3_8_FlashNextConfig):
     def __init__(self, **kwargs: Any) -> None:
         """Pass through so transformers keeps the parent's sub-config conversion."""
         super().__init__(**kwargs)
+
+
+class Qwen4MoeConfig(Qwen3_8_FlashNextConfig):
+    """Config for Qwen4 MoE checkpoints such as Qwen4-35B-A3B.
+
+    They store ``model_type: qwen4_moe`` and architecture
+    ``Qwen4MoeForConditionalGeneration``. The architecture family and the
+    implementation are those of Qwen3.8-Flash-Next; only configured sizes differ.
+    """
+
+    model_type = "qwen4_moe"
+
+    # ``PreTrainedConfig.__init_subclass__`` generates a constructor for a subclass
+    # that defines none, and the generated one skips the parent's sub-config conversion.
+    __init__ = Qwen3_8_FlashNextConfig.__init__

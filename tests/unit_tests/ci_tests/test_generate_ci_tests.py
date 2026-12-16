@@ -34,7 +34,6 @@ pytestmark = pytest.mark.timeout(70)
 def test_llm_benchmark_configs_define_required_benchmark_fields():
     required_fields = {
         "warmup_steps",
-        "peak_tflops",
         "nsys_start",
         "nsys_end",
         "nsys_ranks",
@@ -266,6 +265,16 @@ ci:
 
     assert jobs[""]["variables"]["TIME"] == "00:25:00"
     assert jobs["_vllm_deploy"]["variables"]["TIME"] == "00:30:00"
+
+
+def test_benchmark_named_finetune_recipe_uses_finetune_template(tmp_path):
+    """A finetune recipe named *benchmark* runs with the finetune job template."""
+    config = Path("model_peft_benchmark.yaml")
+    (tmp_path / config).write_text('ci:\n  time: "00:40:00"\n', encoding="utf-8")
+
+    jobs = dict(generate_job(config, {}, "release", "llm_finetune", str(tmp_path)))
+
+    assert jobs[""]["extends"] == ".llm_finetune_test"
 
 
 @pytest.mark.parametrize(

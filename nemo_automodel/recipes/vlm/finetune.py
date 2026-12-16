@@ -40,10 +40,6 @@ _HAS_MLFLOW, mlflow = safe_import(
 )
 import torch
 import torch.nn as nn
-
-_HAS_WANDB, wandb = safe_import(
-    "wandb", msg="wandb is not installed. To enable W&B experiment tracking, run: uv add nemo-automodel[wandb]"
-)
 from torch.utils.data import DataLoader
 from torchao.float8 import precompute_float8_dynamic_scale_for_fsdp
 from transformers.processing_utils import ProcessorMixin
@@ -392,7 +388,8 @@ def build_dataloader(
             VLM neat packing computes mRoPE 3D position IDs per sample so packed
             mRoPE-aware models (Qwen2.5-VL, Qwen3-VL, ...) preserve multimodal
             position semantics across pack boundaries instead of falling back to
-            plain 1D positions.
+            plain 1D positions. Under PP, the collate also builds them for every
+            batch, because only the first stage receives the media.
         pp_n_microbatches: When set, wrap collate so VLM media tensors are
             pre-chunked for this many PP microbatches before entering the train loop.
         model: Built model supplying the structural packing contract.
@@ -539,16 +536,19 @@ class FinetuneRecipeForVLM(BaseRecipe):
         dataloader_config = self.cfg.vlm_dataloader
         if dataloader_config is None:
             raise ValueError("VLM training requires a dataset config")
+        validation_config = self.cfg.vlm_validation_dataloader
 
         # MagiAttention (FFA) backend for the language backbone; the vision tower
         # stays on SDPA. Enabled via model.attn_implementation="magi" (HF VLMs) or
         # model.backend.attn="magi" (custom VLMs, e.g. qwen3_vl_moe).
         self.magi = setup_magi(self.cfg, self.device_mesh, domain="vlm", label="VLM language backbone")
 
+        self.wandb_run = None
         if self.dist_env.is_main and self.cfg.wandb is not None:
             suppress_wandb_log_messages()
-            run = self.cfg.wandb.build(run_config=self.cfg.to_dict(), model_name=_get_model_name(self.cfg.model))
-            logging.info("🚀 View run at {}".format(run.url))
+            self.wandb_run = self.cfg.wandb.build(
+                run_config=self.cfg.to_dict(), model_name=_get_model_name(self.cfg.model)
+            )
 
         self.trackio_logger = None
         if self.dist_env.is_main and self.cfg.trackio is not None:
@@ -630,7 +630,8 @@ class FinetuneRecipeForVLM(BaseRecipe):
             distributed_setup=self.distributed_setup,
             cfg_quantization=self.cfg.get("quantization", None),
             load_metadata_with_gloo=checkpoint_config.load_metadata_with_gloo,
-            has_packed_sequence=dataloader_config.is_packed,
+            has_packed_sequence=dataloader_config.is_packed
+            or (validation_config is not None and validation_config.is_packed),
         )
         capability_model = model.parts[0] if isinstance(model, AutoPipeline) else model
         _validate_cp_vision_frame_sharding_support(capability_model, self.cp_vision_frame_sharding)
@@ -679,7 +680,8 @@ class FinetuneRecipeForVLM(BaseRecipe):
             )
 
         # Extract mRoPE position-id builder from the model so VLM neat packing can
-        # produce 3D position_ids per sample. Without this, packed multimodal
+        # produce 3D position_ids per sample, and the PP collate for every batch
+        # (only the first stage gets the media). Without this, multimodal
         # training silently degrades mRoPE to plain 1D positions.
         get_rope_index = resolve_get_rope_index(self.model_parts[0])
         pp_n_microbatches = None
@@ -691,18 +693,23 @@ class FinetuneRecipeForVLM(BaseRecipe):
         if self.pp_enabled:
             pp_n_microbatches = self.pp.pp_batch_size // self.pp.pp_microbatch_size
 
-        _validate_cp_packing_support(
-            self.model_parts[0],
-            packing_enabled=dataloader_config.is_packed,
-            cp_size=self.mesh_context.cp_size,
-        )
         # Every loader receives model return requests; only packed batched input
         # configures mask/Flash/gather adapters. THD owns its length-based route.
         packing_contract = self._packing_contract
-        if dataloader_config.output_format == "thd":
-            validate_thd_packing_support(self.model_parts)
-        elif dataloader_config.is_packed:
-            configure_packing_for_models(self.model_parts)
+        # Validation can be packed independently of training and needs the same
+        # model-entry adapters, even when the training loader is unpacked.
+        for loader_config in (dataloader_config, validation_config):
+            if loader_config is None:
+                continue
+            _validate_cp_packing_support(
+                self.model_parts[0],
+                packing_enabled=loader_config.is_packed,
+                cp_size=self.mesh_context.cp_size,
+            )
+            if loader_config.output_format == "thd":
+                validate_thd_packing_support(self.model_parts)
+            elif loader_config.is_packed:
+                configure_packing_for_models(self.model_parts)
         process_group = getattr(self.mesh_context, "process_group", None)
         dataset_build_context = FirstRankPerNode(group=process_group)
         with ScopedRNG(seed=self.cfg.get("seed", 42), ranked=True):
@@ -724,7 +731,6 @@ class FinetuneRecipeForVLM(BaseRecipe):
 
         # Build validation dataloader if the config provides it
         self.val_dataloader = None
-        validation_config = self.cfg.vlm_validation_dataloader
         if validation_config is not None:
             validation_build_context = FirstRankPerNode(group=process_group)
             with ScopedRNG(seed=self.cfg.get("seed", 42), ranked=True):
@@ -1097,7 +1103,8 @@ class FinetuneRecipeForVLM(BaseRecipe):
             if self.pp.info.has_last_stage:
                 local_loss = torch.sum(torch.stack(losses))
             else:
-                local_loss = torch.tensor(0.0, device=self.dist_env.device)
+                # Filled on the device; a host scalar would synchronize the stream after the schedule.
+                local_loss = torch.zeros((), device=self.dist_env.device)
 
             loss_buffer.append(local_loss.clone().detach())
         else:
@@ -1455,8 +1462,8 @@ class FinetuneRecipeForVLM(BaseRecipe):
         if not self.dist_env.is_main or log_data is None:
             return
 
-        if _HAS_WANDB and wandb.run is not None:
-            wandb.log(log_data.to_dict(), step=log_data.step)
+        if self.wandb_run is not None:
+            self.wandb_run.log(log_data.to_dict(), step=log_data.step)
         trackio_logger = getattr(self, "trackio_logger", None)
         if trackio_logger is not None:
             trackio_logger.log_metrics(log_data.to_dict(), step=log_data.step)
@@ -1491,8 +1498,8 @@ class FinetuneRecipeForVLM(BaseRecipe):
 
         # Log to remote services (WandB, MLflow) according to step_scheduler frequency
         if self.step_scheduler.is_remote_logging_step:
-            if _HAS_WANDB and wandb.run is not None:
-                wandb.log(log_data.to_dict(), step=self.step_scheduler.step)
+            if self.wandb_run is not None:
+                self.wandb_run.log(log_data.to_dict(), step=self.step_scheduler.step)
             trackio_logger = getattr(self, "trackio_logger", None)
             if trackio_logger is not None:
                 trackio_logger.log_metrics(log_data.to_dict(), step=self.step_scheduler.step)

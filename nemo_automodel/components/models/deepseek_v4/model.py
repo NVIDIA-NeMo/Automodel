@@ -55,10 +55,10 @@ from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from nemo_automodel.components.models.common import (
     BackendConfig,
-    initialize_linear_module,
     initialize_rms_norm_module,
 )
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
+from nemo_automodel.components.models.common.lm_head import LMHead, slice_logits_to_keep
 from nemo_automodel.components.models.common.tie_word_embeddings import (
     TieSupport,
     reject_unsupported_tie_word_embeddings,
@@ -66,7 +66,6 @@ from nemo_automodel.components.models.common.tie_word_embeddings import (
 from nemo_automodel.components.models.common.utils import (
     _has_dtensor_params,
     cast_model_to_dtype,
-    compute_lm_head_logits,
 )
 from nemo_automodel.components.models.deepseek_v4.config import DeepseekV4Config
 from nemo_automodel.components.models.deepseek_v4.cp import (
@@ -104,7 +103,8 @@ from nemo_automodel.components.models.deepseek_v4.vision import (
 )
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
-from nemo_automodel.components.moe.layers import Gate, MoE
+from nemo_automodel.components.moe.layers import Gate, MoE, sqrt_softplus_stable
+from nemo_automodel.components.moe.router_replay import RouterReplay, replay_selection
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
 
@@ -203,6 +203,24 @@ def apply_deepseek_v4_image_visibility(
     return attention_mask.masked_fill(visible.unsqueeze(1), 0.0)
 
 
+def replace_moe_gate(moe: nn.Module, gate: nn.Module) -> None:
+    """Install ``gate`` as ``moe.gate`` and unregister the replaced gate's routing-replay handle.
+
+    ``MoE`` builds a generic ``Gate`` that registers a ``RouterReplay`` handle when routing replay is
+    enabled. Without unregistering it, the swapped-out gate would leave an extra handle that never
+    records, so ``RouterReplay.collect()`` raises and the per-layer replay tensors no longer line up
+    with the MoE layers.
+
+    Args:
+        moe: MoE module whose ``gate`` is replaced.
+        gate: Replacement gate; it registers its own handle when routing replay is enabled.
+    """
+    replaced = getattr(moe.gate, "router_replay", None)
+    if replaced is not None and replaced in RouterReplay.instances():
+        RouterReplay.instances().remove(replaced)
+    moe.gate = gate
+
+
 class DeepseekV4Block(nn.Module):
     """Single transformer block for DeepSeek V4.
 
@@ -234,14 +252,17 @@ class DeepseekV4Block(nn.Module):
         self.is_hash_routing_layer = layer_idx < int(getattr(config, "num_hash_layers", 0) or 0)
         self.is_vision_routing = int(getattr(config, "vision_n_layers", 0) or 0) > 0
         if self.is_vision_routing and not backend.fake_balanced_gate:
-            self.mlp.gate = DeepseekV4VisionGate(
-                config,
-                moe_config,
-                gate_precision=backend.gate_precision,
-                hash_routing=self.is_hash_routing_layer,
+            replace_moe_gate(
+                self.mlp,
+                DeepseekV4VisionGate(
+                    config,
+                    moe_config,
+                    gate_precision=backend.gate_precision,
+                    hash_routing=self.is_hash_routing_layer,
+                ),
             )
         elif self.is_hash_routing_layer and not backend.fake_balanced_gate:
-            self.mlp.gate = DeepseekV4HashGate(config, moe_config)
+            replace_moe_gate(self.mlp, DeepseekV4HashGate(config, moe_config))
         self.input_layernorm = initialize_rms_norm_module(
             backend.rms_norm, config.hidden_size, eps=config.rms_norm_eps, dtype=model_dtype
         )
@@ -432,6 +453,9 @@ class DeepseekV4HashGate(nn.Module):
         # Ephemeral per-forward input_ids set by the Block (not a parameter /
         # buffer; cleared after each forward to avoid holding references).
         self._pending_input_ids: torch.Tensor | None = None
+        # Rollout Routing Replay (R3): one handle per MoE layer, as for the generic Gate,
+        # so replay tensors line up with the layers and the score fallback can be replayed.
+        self.router_replay: RouterReplay | None = RouterReplay() if moe_config.enable_routing_replay else None
 
     def set_input_ids(self, input_ids: torch.Tensor | None) -> None:
         """Stash the current batch's input_ids for the next ``forward`` call."""
@@ -479,7 +503,7 @@ class DeepseekV4HashGate(nn.Module):
         with torch.autocast(device_type=x.device.type, enabled=False):
             scores = F.linear(x.float(), self.weight.float())
         if self.score_func == "sqrtsoftplus":
-            scores = F.softplus(scores).sqrt()
+            scores = sqrt_softplus_stable(scores)
         elif self.score_func == "sigmoid":
             scores = scores.sigmoid()
         else:
@@ -491,6 +515,7 @@ class DeepseekV4HashGate(nn.Module):
             # Fallback to score-based topk — keeps the module usable in tests or
             # PP stages where input_ids is not threaded through.
             indices = scores.topk(self.topk, dim=-1)[1]
+        indices = replay_selection(self.router_replay, indices)
 
         weights = scores.gather(1, indices.long())
         if self.score_func != "softmax":
@@ -570,7 +595,7 @@ class DeepseekV4VisionGate(Gate):
         self._pending_input_ids = None
         self._pending_vision_token_types = None
 
-        original_scores = torch.sqrt(torch.nn.functional.softplus(scores.float()))
+        original_scores = sqrt_softplus_stable(scores)
         num_tokens = original_scores.shape[0]
         if vision_token_types is not None:
             vision_mask = vision_token_types.flatten() >= 0
@@ -602,6 +627,7 @@ class DeepseekV4VisionGate(Gate):
                 correction_bias = correction_bias.to(device=original_scores.device)
             selection_bias = torch.where(vision_mask.unsqueeze(-1), visual_bias, correction_bias)
             indices = (original_scores + selection_bias).topk(self.topk, dim=-1)[1]
+        indices = replay_selection(self.router_replay, indices)
 
         weights = original_scores.gather(1, indices.long())
         if self.norm_topk_prob and self.topk > 1:
@@ -950,8 +976,7 @@ class DeepseekV4Model(nn.Module):
             # Packed-sequence (THD) inputs arrive with the batch axis collapsed
             # (``process_input_for_thd`` flattens ids to ``[T]`` -> embeds ``[T, dim]``).
             # Restore the leading batch dim so the hc_mult expand below sees the
-            # expected ``[B, S, dim]`` rank, mirroring the output-side THD
-            # ``unsqueeze(0)`` in ``compute_lm_head_logits(is_thd=True)``.
+            # expected ``[B, S, dim]`` rank, so the head and every output stay batched.
             if inputs_embeds.dim() == 2:
                 inputs_embeds = inputs_embeds.unsqueeze(0)
             # Expand embeddings to hc_mult copies: [B,S,dim] -> [B,S,hc_mult,dim]
@@ -1247,7 +1272,10 @@ class DeepseekV4ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         config: DeepseekV4Config,
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
-        **kwargs,
+        *,
+        logits_dtype: torch.dtype | None = torch.float32,
+        moe_overrides: dict | None = None,
+        mtp_loss_scaling_factor: float = 0.1,
     ):
         super().__init__()
         self.config = config
@@ -1269,21 +1297,13 @@ class DeepseekV4ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
                 "self_attn.compressor.indexer.wgate",
                 "self_attn.compressor.indexer.ape_param",
             )
-        moe_overrides = kwargs.pop("moe_overrides", None)
-        mtp_loss_scaling_factor = kwargs.pop("mtp_loss_scaling_factor", 0.1)
         self.model = DeepseekV4Model(
             config,
             backend=self.backend,
             moe_config=moe_config,
             moe_overrides=moe_overrides,
         )
-        self.lm_head = initialize_linear_module(
-            self.backend.linear,
-            config.hidden_size,
-            config.vocab_size,
-            bias=False,
-            dtype=torch.float32,
-        )
+        self.lm_head = LMHead(config.hidden_size, config.vocab_size, dtype=torch.float32, logits_dtype=logits_dtype)
         if self.backend.enable_hf_state_dict_adapter:
             self.state_dict_adapter = DeepSeekV4StateDictAdapter(
                 self.config,
@@ -1383,7 +1403,10 @@ class DeepseekV4ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
             inputs_meta = append_mtp_metas(meta(hc_hidden_shape if self.config.hc_mult > 1 else hidden_shape))
 
         if self.lm_head is not None and not self._pp_return_hidden_states:
-            output_meta = meta((microbatch_size, seq_len, self.config.vocab_size))
+            # The head keeps FP32 weights, so its logits are FP32 unless logits_dtype says otherwise.
+            output_meta = meta((microbatch_size, seq_len, self.config.vocab_size)).to(
+                self.lm_head.logits_dtype or torch.float32
+            )
         elif getattr(self.model, "norm", None) is not None:
             output_meta = meta(hidden_shape)
         else:
@@ -1551,17 +1574,13 @@ class DeepseekV4ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         # path can recompute logits over every position.
         final_hidden_states = hidden_states
 
-        # deepseek runs the lm_head in fp32: project in fp32 and cast the logits
-        # back to the hidden dtype via the shared helper.
         # Linear CE owns the final projection in PP, avoiding a full logits
         # allocation for every in-flight microbatch. MTP still carries its
         # per-depth hidden states through the existing tuple contract.
-        if self._pp_return_hidden_states:
+        if self._pp_return_hidden_states or self.lm_head is None:
             logits = hidden_states
         else:
-            logits = compute_lm_head_logits(
-                self.lm_head, hidden_states, logits_to_keep, is_thd=thd_mode, fp32_lm_head=True
-            ).logits
+            logits = self.lm_head(slice_logits_to_keep(hidden_states, logits_to_keep))
 
         if pp_mtp_enabled and self.lm_head is None:
             if not mtp_embed_inputs:
