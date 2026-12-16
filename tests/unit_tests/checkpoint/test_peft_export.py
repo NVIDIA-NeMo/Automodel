@@ -23,13 +23,12 @@ from torch import nn
 from transformers import AutoModelForCausalLM, LlamaConfig, LlamaForCausalLM, PretrainedConfig
 
 from nemo_automodel import export_merged_peft_checkpoint
-from nemo_automodel._transformers.peft_export import (
+from nemo_automodel.components._peft.lora import LinearLoRA, merge_lora_state_dict
+from nemo_automodel.components._peft.lora_experts import GroupedExpertsDeepEPLoRA, GroupedExpertsLoRA
+from nemo_automodel.components.checkpoint.peft_export import (
     _copy_views_to_own_storage,
-    _merge_and_get_hf_state_dict,
     _to_host_preserving_sharing,
 )
-from nemo_automodel.components._peft.lora import LinearLoRA
-from nemo_automodel.components._peft.lora_experts import GroupedExpertsDeepEPLoRA, GroupedExpertsLoRA
 from nemo_automodel.components.checkpoint.stateful_wrappers import ModelState
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.nemotron_v3.state_dict_adapter import NemotronV3StateDictAdapter
@@ -362,7 +361,7 @@ def test_merge_rejects_mixed_supported_and_unsupported_lora_before_mutating_weig
     original_state = {key: tensor.clone() for key, tensor in model.state_dict().items()}
 
     with pytest.raises(RuntimeError, match="does not support.*mixer.experts.lora_"):
-        _merge_and_get_hf_state_dict(model)
+        merge_lora_state_dict(model)
 
     for key, tensor in model.state_dict().items():
         torch.testing.assert_close(tensor, original_state[key], rtol=0, atol=0)
@@ -403,9 +402,8 @@ def test_export_dequantized_weights_reload_without_stale_fp8_metadata(tmp_path):
         projection.lora_A.weight.zero_()
         projection.lora_B.weight.zero_()
 
-    output_dir = export_merged_peft_checkpoint(
-        model, adapter_path=adapter_dir, output_dir=tmp_path / "merged", max_shard_size=300
-    )
+    output_dir = export_merged_peft_checkpoint(model, adapter_path=adapter_dir, output_dir=tmp_path / "merged")
+    assert (output_dir / "model.safetensors").is_file()
 
     exported_config = json.loads((output_dir / "config.json").read_text(encoding="utf-8"))
     assert "quantization_config" not in exported_config
