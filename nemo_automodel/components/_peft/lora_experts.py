@@ -102,6 +102,7 @@ class GroupedExpertsLoRAMixin(GroupedExpertsBase):
 
     _casts_bias_to_activation_dtype: ClassVar[bool] = False
     _placeholder_weights_after_down: ClassVar[bool] = True
+    _placeholder_has_no_rows: ClassVar[bool] = True
 
     def _create_projections(self) -> None:
         """Allocate nothing: ``_init_adapter`` takes over the projections and biases of the wrapped experts."""

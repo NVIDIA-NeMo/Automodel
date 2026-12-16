@@ -800,7 +800,8 @@ class GroupedExpertsBase(TransposedMatrixModule, nn.Module):
 
     # Whether ``per_expert_output`` is implemented.
     _accepts_per_expert_output: ClassVar[bool] = True
-    # Local dispatch: whether the expert biases are cast to the activation dtype before they are added.
+    # Grouped GEMM path: whether the expert biases are cast to the activation dtype before they are added. The
+    # per-expert loop always casts them: an FP32 bias would promote a BF16 activation ahead of the down projection.
     _casts_bias_to_activation_dtype: ClassVar[bool] = False
     # Local dispatch with the router weight after the down projection: whether the top-k outputs of a token
     # keep one slot each and are summed after the EP reduction, or are summed while they are scattered.
@@ -810,6 +811,9 @@ class GroupedExpertsBase(TransposedMatrixModule, nn.Module):
     _placeholder_weights_after_down: ClassVar[bool] = True
     # Local dispatch, rank without routes: whether the results of the output callbacks are multiplied by zero.
     _placeholder_zeroes_callbacks: ClassVar[bool] = False
+    # Local dispatch, rank without routes: whether the placeholder runs no rows through an expert, or one zeroed
+    # row. No rows add nothing to the output whatever an output callback does, and work on an input without tokens.
+    _placeholder_has_no_rows: ClassVar[bool] = False
     # DeepEP dispatch, rank without rows: whether the placeholder runs the dispatched zero rows (which keeps
     # the dispatch backward) or a zeroed row of the local input.
     _empty_rank_runs_dispatched_rows: ClassVar[bool] = True
@@ -873,11 +877,14 @@ class GroupedExpertsBase(TransposedMatrixModule, nn.Module):
         weight = self.gate_and_up_projs if name == "gate_and_up_projs" else self.down_projs
         return _to_local(weight).to(dtype)
 
-    def _local_bias(self, bias: torch.Tensor | None, dtype: torch.dtype) -> torch.Tensor | None:
-        """Return the local shard of an expert bias [local_experts, features], or None without biases."""
+    def _local_bias(self, bias: torch.Tensor | None, dtype: torch.dtype | None) -> torch.Tensor | None:
+        """Return the local shard of an expert bias [local_experts, features], or None without biases.
+
+        The bias is cast to ``dtype``; it keeps its stored dtype when ``dtype`` is None.
+        """
         if bias is None:
             return None
-        return _to_local(bias).to(dtype) if self._casts_bias_to_activation_dtype else _to_local(bias)
+        return _to_local(bias) if dtype is None else _to_local(bias).to(dtype)
 
     def _multiply_base_weight(self, rows: torch.Tensor, name: ProjectionName, offs: torch.Tensor) -> torch.Tensor:
         """Multiply routed activations by the base projection ``name``.
@@ -970,13 +977,14 @@ class GroupedExpertsBase(TransposedMatrixModule, nn.Module):
         Returns:
             Tensor of shape [routed_tokens, hidden], before the after-down router weight.
         """
+        bias_dtype = rows.dtype if self._casts_bias_to_activation_dtype else None
         out = self._apply_projection(rows, "gate_and_up_projs", offs)
         # Selective checkpointing may retain either GEMM output; the bias add must not mutate it.
-        out = _apply_bias(out, self._local_bias(self.gate_up_proj_bias, rows.dtype), tokens_per_expert)
+        out = _apply_bias(out, self._local_bias(self.gate_up_proj_bias, bias_dtype), tokens_per_expert)
         out = activation(out, activation_probs)
         out = self._apply_projection(out, "down_projs", offs)
         bias_probs = None if self.config.apply_router_weight_after_down else probs
-        return _apply_bias(out, self._local_bias(self.down_proj_bias, rows.dtype), tokens_per_expert, bias_probs)
+        return _apply_bias(out, self._local_bias(self.down_proj_bias, bias_dtype), tokens_per_expert, bias_probs)
 
 
 class GroupedExperts(GroupedExpertsBase):
@@ -1193,7 +1201,9 @@ class GroupedExperts(GroupedExpertsBase):
         """Per-expert loop forward path using gather/scatter.
 
         ``GroupedExpertsLoRA`` runs this loop too: ``_expert_loop_weights`` and
-        ``_apply_projection_for_one_expert`` add its adapter term to both projections.
+        ``_apply_projection_for_one_expert`` add its adapter term to both projections. A rank without routes
+        runs a placeholder that adds zeros: its last expert on no rows (``_placeholder_has_no_rows``), or one
+        zeroed row through its first expert after the loop.
 
         Args:
             x: Tensor of shape [tokens, hidden], gathered across the EP group.
@@ -1219,11 +1229,15 @@ class GroupedExperts(GroupedExpertsBase):
         y = torch.zeros(output_shape, dtype=torch.float32, device=x.device)
 
         active_local_experts = 0
-        for i in range(experts_start_idx, experts_start_idx + n_local_experts):
+        last_expert = experts_start_idx + n_local_experts - 1
+        for i in range(experts_start_idx, last_expert + 1):
             indices_mask = torch.logical_and(indices == i, token_mask.unsqueeze(-1))
             idx, top = torch.where(indices_mask)
 
-            if idx.numel() == 0:
+            # A rank without routes runs its last expert on no rows (``_placeholder_has_no_rows``), so that
+            # autograd still reaches the input, the routing weights and the expert parameters.
+            runs_no_rows = self._placeholder_has_no_rows and i == last_expert and active_local_experts == 0
+            if idx.numel() == 0 and not runs_no_rows:
                 continue
             active_local_experts += 1
 
@@ -1257,7 +1271,7 @@ class GroupedExperts(GroupedExpertsBase):
             else:
                 y.scatter_add_(dim=0, index=idx_b, src=expert_out.float())
 
-        # Dummy computation for gradient flow when no tokens routed locally
+        # Dummy computation on one zeroed row for gradient flow when no tokens routed locally
         if active_local_experts == 0:
             dummy_x = torch.zeros_like(x[0]).unsqueeze(0)
             dummy_weight = weights[0, 0, None].unsqueeze(0)
@@ -1340,8 +1354,11 @@ class GroupedExperts(GroupedExpertsBase):
             else:
                 y.scatter_add_(0, token_ids.unsqueeze(1).expand_as(out), out.float())
         else:
-            out = self._output_without_routes(x, weights, post_expert_output, per_expert_output)
-            if per_slot:
+            out = self._output_without_routes(x, weights, tokens_per_expert, post_expert_output, per_expert_output)
+            if self._placeholder_has_no_rows:
+                # No rows: adds zero and keeps the output attached to the placeholder.
+                y.add_(out.sum(dtype=torch.float32))
+            elif per_slot:
                 y[0, 0] += out[0]
             else:
                 y[0] += out[0]
@@ -1352,26 +1369,32 @@ class GroupedExperts(GroupedExpertsBase):
         self,
         x: torch.Tensor,
         weights: torch.Tensor,
+        tokens_per_expert: torch.Tensor,
         post_expert_output: Callable[[torch.Tensor], torch.Tensor] | None,
         per_expert_output: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None,
     ) -> torch.Tensor:
-        """Run a zeroed row through the first local expert on a rank that received no routes.
+        """Run a placeholder through the first local expert on a rank that received no routes.
 
-        The result adds zeros to the output and keeps the autograd edges to ``x``, the routing weight and the
-        expert parameters: under EP their gradients feed collectives that every rank must enter.
+        The placeholder is one zeroed row or, with ``_placeholder_has_no_rows``, no rows. The result adds zeros
+        to the output and keeps the autograd edges to ``x``, the routing weight and the expert parameters: under
+        EP their gradients feed collectives that every rank must enter.
 
         Args:
             x: Tensor of shape [tokens, hidden], gathered across the EP group.
             weights: Tensor of shape [tokens, top_k] with routing probabilities.
+            tokens_per_expert: Integer tensor of shape [local_experts], all zeros here.
             post_expert_output: Optional transform preserving [routed_tokens, hidden].
             per_expert_output: Optional per-expert transform of [routed_tokens, hidden] and the row counts.
 
         Returns:
-            Tensor of shape [1, hidden].
+            Tensor of shape [1, hidden], or [0, hidden] for a placeholder without rows.
         """
-        weight = weights[0, 0, None].unsqueeze(0)
+        if self._placeholder_has_no_rows:
+            rows, weight, row_counts = x[:0], weights[:0, :1], tokens_per_expert
+        else:
+            rows, weight, row_counts = x[0] * 0, weights[0, 0, None].unsqueeze(0), None
         after_down = self.config.apply_router_weight_after_down and self._placeholder_weights_after_down
-        out = self._apply_projection_on_empty_rank(x[0] * 0, "gate_and_up_projs")
+        out = self._apply_projection_on_empty_rank(rows, "gate_and_up_projs")
         out = self.expert_activation_grouped(out, torch.ones_like(weight) if after_down else weight)
         out = self._apply_projection_on_empty_rank(out, "down_projs")
         if post_expert_output is not None:
@@ -1379,7 +1402,7 @@ class GroupedExperts(GroupedExpertsBase):
             if self._placeholder_zeroes_callbacks:
                 out = out * 0
         if per_expert_output is not None:
-            out = _apply_per_expert_output(per_expert_output, out, None)
+            out = _apply_per_expert_output(per_expert_output, out, row_counts)
             if self._placeholder_zeroes_callbacks:
                 out = out * 0
         if after_down:

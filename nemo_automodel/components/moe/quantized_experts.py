@@ -170,6 +170,7 @@ class MXFP4ExpertStorageMixin(PackedParameterProvider):
     _casts_bias_to_activation_dtype: ClassVar[bool] = False
     _placeholder_weights_after_down: ClassVar[bool] = True
     _placeholder_zeroes_callbacks: ClassVar[bool] = True
+    _placeholder_has_no_rows: ClassVar[bool] = False
 
     def _init_mxfp4_storage(self) -> None:
         """Replace floating-point bases with packed placeholders or quantized weights."""
@@ -424,6 +425,7 @@ class NVFP4ExpertStorageMixin(PackedParameterProvider):
     _casts_bias_to_activation_dtype: ClassVar[bool] = False
     _placeholder_weights_after_down: ClassVar[bool] = True
     _placeholder_zeroes_callbacks: ClassVar[bool] = True
+    _placeholder_has_no_rows: ClassVar[bool] = False
     _empty_rank_runs_dispatched_rows: ClassVar[bool] = False
 
     @staticmethod
