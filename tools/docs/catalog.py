@@ -176,6 +176,7 @@ PROVIDER_ORGS = {
     "hunyuanvideo-community": "hunyuanvideo-community",
     "ibm": "ibm-granite",
     "ibm-ai-platform": "ibm-ai-platform",
+    "ifm": "IFM",
     "inceptionai": "inceptionai",
     "inclusionai": "inclusionAI",
     "internlm": "internlm",
