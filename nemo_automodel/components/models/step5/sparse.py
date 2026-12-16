@@ -63,16 +63,13 @@ if _HAVE_TRITON and _HAVE_TL:
         HEADS: tl.constexpr,
         DIM: tl.constexpr,
         BLOCK_D: tl.constexpr,
-        WIDE_TILE: tl.constexpr,
         BLOCK_Q: tl.constexpr,
         BLOCK_K: tl.constexpr,
     ):
-        # Only the absolute query position grows with context in a normal model tile.
-        dtype: tl.constexpr = tl.int64 if WIDE_TILE else tl.int32
-        row = tl.program_id(0).to(dtype) * BLOCK_Q + tl.arange(0, BLOCK_Q)
-        query_row = query_start + row.to(tl.int64)
-        col = tl.program_id(1).to(dtype) * BLOCK_K + tl.arange(0, BLOCK_K)
-        batch_group = tl.program_id(2).to(dtype)
+        # Scalar strides below 2**31 arrive as int32, so every index they multiply must be int64.
+        row = tl.program_id(0).to(tl.int64) * BLOCK_Q + tl.arange(0, BLOCK_Q)
+        col = tl.program_id(1).to(tl.int64) * BLOCK_K + tl.arange(0, BLOCK_K)
+        batch_group = tl.program_id(2).to(tl.int64)
         batch, group = batch_group // GROUPS, batch_group % GROUPS
         dim = tl.arange(0, BLOCK_D)
         keys = tl.load(
@@ -85,15 +82,15 @@ if _HAVE_TRITON and _HAVE_TL:
             query = tl.load(
                 q
                 + batch * q_batch
-                + query_row[:, None] * q_token
+                + (query_start + row[:, None]) * q_token
                 + group * q_group
-                + head * q_head.to(dtype)
+                + head * tl.cast(q_head, tl.int64)
                 + dim[None, :],
                 (row[:, None] < queries) & (dim[None, :] < DIM),
                 other=0,
             )
             weight = tl.load(
-                w + batch * w_batch + query_row * w_token + group * w_group + head, row < queries, other=0
+                w + batch * w_batch + (query_start + row) * w_token + group * w_group + head, row < queries, other=0
             ).to(tl.float32)
             dot = tl.dot(query, keys, out_dtype=tl.float32)
             scores += tl.maximum(dot, 0) * weight[:, None]
@@ -153,15 +150,6 @@ def indexer_score_tile(
     if query.is_cuda:
         if not (_HAVE_TRITON and _HAVE_TL):
             raise ImportError("Step5 CUDA selection requires Triton")
-        q_stride, w_stride, k_stride = query.stride(), weights.stride(), summary.stride()
-        # Direct callers can pass multiple batches, oversized tiles or strided views.
-        wide_tile = (
-            batch > 1
-            or scores.numel() > 2**31
-            or (regions - 1) * k_stride[1] + dim > 2**31
-            or (groups - 1) * q_stride[2] + (heads - 1) * q_stride[3] + dim > 2**31
-            or (groups - 1) * w_stride[2] + heads > 2**31
-        )
         _score_regions[(triton.cdiv(count, 32), triton.cdiv(regions, 128), batch * groups)](
             query,
             weights,
@@ -170,11 +158,10 @@ def indexer_score_tile(
             start,
             count,
             regions,
-            *q_stride[:4],
-            *w_stride[:3],
-            *k_stride[:2],
+            *query.stride()[:4],
+            *weights.stride()[:3],
+            *summary.stride()[:2],
             *scores.stride()[:3],
-            WIDE_TILE=wide_tile,
             GROUPS=groups,
             HEADS=heads,
             DIM=dim,
