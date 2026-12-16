@@ -382,7 +382,7 @@ class NVFP4ExpertStorageMixin(PackedParameterProvider):
     (``uint8``, two per byte), one ``float8_e4m3fn`` scale per ``NVFP4_BLOCK_SIZE`` elements and
     one ``float32`` scale per output row, in checkpoint orientation ``[n_experts, out_dim, in_dim]``
     so the blocks run along the contraction dim: 0.5625 bytes per parameter plus 4 bytes per row.
-    Floating-point base parameters are dropped once packed.
+    The module holds no unquantized base projection.
 
     A model whose checkpoint stores routed experts as NVFP4 builds the frozen classes
     (``GroupedExpertsNVFP4`` / ``GroupedExpertsDeepEPNVFP4``) for them. Their packed parameters are created
@@ -404,42 +404,31 @@ class NVFP4ExpertStorageMixin(PackedParameterProvider):
         """Names of the packed codes, e4m3 block scales and fp32 row scales replacing base projection ``name``."""
         return name + "_nvfp4", name + "_scales", name + "_global"
 
-    @classmethod
-    def _packed_device(cls, experts: "NVFP4ExpertStorageMixin") -> torch.device:
-        """Device of the packed codes of ``experts``."""
-        return experts.get_parameter(cls.nvfp4_parameter_names(cls._NVFP4_BASE_NAMES[0])[0]).device
+    def _share_base_projections(
+        self, orig_module: GroupedExperts | GroupedExpertsDeepEP
+    ) -> tuple[torch.dtype, torch.device]:
+        """Take over the packed projections of ``orig_module``, the packed experts that a LoRA module wraps.
 
-    def _share_base_projections(self, orig_module: GroupedExperts | GroupedExpertsDeepEP) -> None:
-        """Stand in empty unquantized bases for the LoRA parent's constructor.
+        They replace the empty ones that the constructor of the LoRA module created on ``meta``.
 
-        The parent constructor reads the dtype and device of the base projections for its adapters. Packed
-        experts have no unquantized base to share, so zero-size parameters stand in until
-        ``_adopt_nvfp4_storage`` takes over the packed parameters. They are created on the default device of
-        the calling context, which the LoRA constructors set to the device of the packed weights.
+        Returns:
+            The dtype and the device that the adapters default to: ``config.dtype`` and the device of the
+            packed codes.
         """
-        for name in self._NVFP4_BASE_NAMES:
-            dtype = self.get_parameter(name).dtype
-            setattr(self, name, nn.Parameter(torch.empty(0, dtype=dtype), requires_grad=False))
-
-    def _adopt_nvfp4_storage(self, orig_module: "NVFP4ExpertStorageMixin") -> None:
-        """Replace the unquantized bases with the packed parameters of ``orig_module``."""
         _require_grouped_mm_backend(self, "nvfp4")
         for name in self._NVFP4_BASE_NAMES:
             packed, scales, global_scale = (
                 orig_module.get_parameter(param) for param in self.nvfp4_parameter_names(name)
             )
             self._register_nvfp4_base_weight(name, packed, scales, global_scale)
-        # The shared expert initializer must skip the removed floating-point bases.
-        self._nvfp4_resident = True
+        return self.config.dtype, self.gate_and_up_projs_nvfp4.device
 
-    @torch.no_grad()
-    def _create_nvfp4_storage(self) -> None:
-        """Replace the unquantized bases with empty packed parameters for the checkpoint load to fill.
+    def _create_projections(self) -> None:
+        """Create the expert biases and empty packed projections for the checkpoint load to fill.
 
-        The parameters hold every routed expert in checkpoint orientation [experts, out, in] and are created on
-        the default device of the calling context.
+        The packed parameters hold every routed expert in checkpoint orientation [experts, out, in]. Everything
+        is created on the default device of the calling context; no unquantized projection is allocated.
         """
-        _require_grouped_mm_backend(self, "nvfp4")
         cfg = self.config
         block = NVFP4_BLOCK_SIZE
         up_proj_dim = cfg.moe_inter_dim * 2 if self.is_gated else cfg.moe_inter_dim
@@ -450,6 +439,7 @@ class NVFP4ExpertStorageMixin(PackedParameterProvider):
                 f"expert dims must be divisible by {block} for nvfp4 (expert_dim={expert_dim}, moe_inter={moe_inter})"
             )
         experts = cfg.n_routed_experts
+        self._create_biases(up_proj_dim)
         # Packed along the contraction (in) dim; one row scale per output row.
         dims = {"gate_and_up_projs": (up_proj_dim, expert_dim), "down_projs": (expert_dim, moe_inter)}
         for name, (out_dim, in_dim) in dims.items():
@@ -459,19 +449,13 @@ class NVFP4ExpertStorageMixin(PackedParameterProvider):
                 torch.zeros((experts, out_dim, in_dim // block), dtype=torch.float8_e4m3fn),
                 torch.zeros((experts, out_dim), dtype=torch.float32),
             )
-        # The shared expert initializer must skip the removed unquantized bases.
+        # ``_init_weights`` skips these experts: the checkpoint load fills the packed projections.
         self._nvfp4_resident = True
-
-    def _create_expert_biases(self) -> None:
-        """Re-create the expert biases on the default device (the parent constructor ran on ``meta``)."""
-        if self.expert_bias:
-            self.gate_up_proj_bias = nn.Parameter(torch.empty(self.gate_up_proj_bias.shape, dtype=self.config.dtype))
-            self.down_proj_bias = nn.Parameter(torch.empty(self.down_proj_bias.shape, dtype=self.config.dtype))
 
     def _register_nvfp4_base_weight(
         self, name: str, packed: torch.Tensor, scales: torch.Tensor, global_scale: torch.Tensor
     ) -> None:
-        """Replace one floating-point base projection with frozen packed parameters.
+        """Register the frozen packed parameters of base projection ``name``.
 
         Args:
             name: Base projection parameter name.
@@ -481,7 +465,6 @@ class NVFP4ExpertStorageMixin(PackedParameterProvider):
                 DTensors must retain the base parameter's mesh and expert-axis placement.
         """
         packed_name, scales_name, global_name = self.nvfp4_parameter_names(name)
-        del self._parameters[name]
         self.register_parameter(packed_name, nn.Parameter(packed, requires_grad=False))
         self.register_parameter(scales_name, nn.Parameter(scales, requires_grad=False))
         self.register_parameter(global_name, nn.Parameter(global_scale, requires_grad=False))
@@ -533,17 +516,14 @@ class GroupedExpertsNVFP4(NVFP4ExpertStorageMixin, GroupedExperts):
     """
 
     def __init__(self, config: MoEConfig, backend: "BackendConfig | None" = None) -> None:
-        """Build the experts with empty packed storage in place of the unquantized base projections.
+        """Build the experts with empty packed projections, which the checkpoint load fills, and freeze them.
 
         Args:
             config: MoE configuration.
             backend: Backend configuration; ``backend.experts`` must be ``"torch_mm"``.
         """
-        # The parent allocates unquantized bases; on ``meta`` they cost nothing and are replaced below.
-        with torch.device("meta"):
-            super().__init__(config, backend=backend)
-        self._create_expert_biases()
-        self._create_nvfp4_storage()
+        super().__init__(config, backend=backend)
+        _require_grouped_mm_backend(self, "nvfp4")
         self.requires_grad_(False)
 
 
@@ -569,22 +549,18 @@ class GroupedExpertsDeepEPNVFP4(NVFP4ExpertStorageMixin, GroupedExpertsDeepEP):
         dispatcher_share_token_dispatcher: bool = True,
         dispatcher_async_dispatch: bool = False,
     ) -> None:
-        """Build the experts with empty packed storage in place of the unquantized base projections.
+        """Build the experts with empty packed projections, which the checkpoint load fills, and freeze them.
 
         The arguments are those of ``GroupedExpertsDeepEP``.
         """
-        # The parent allocates unquantized bases; on ``meta`` they cost nothing and are replaced below.
-        with torch.device("meta"):
-            super().__init__(
-                config,
-                backend=backend,
-                dispatcher_backend=dispatcher_backend,
-                dispatcher_num_sms=dispatcher_num_sms,
-                dispatcher_share_token_dispatcher=dispatcher_share_token_dispatcher,
-                dispatcher_async_dispatch=dispatcher_async_dispatch,
-            )
-        self._create_expert_biases()
-        self._create_nvfp4_storage()
+        super().__init__(
+            config,
+            backend=backend,
+            dispatcher_backend=dispatcher_backend,
+            dispatcher_num_sms=dispatcher_num_sms,
+            dispatcher_share_token_dispatcher=dispatcher_share_token_dispatcher,
+            dispatcher_async_dispatch=dispatcher_async_dispatch,
+        )
         self.requires_grad_(False)
 
 

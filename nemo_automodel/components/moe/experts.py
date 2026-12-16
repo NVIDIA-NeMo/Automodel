@@ -847,9 +847,14 @@ class GroupedExpertsBase(TransposedMatrixModule, nn.Module):
         up_proj_dim = inter_dim * 2 if self.is_gated else inter_dim
         self.gate_and_up_projs = nn.Parameter(torch.empty(experts, expert_dim, up_proj_dim, dtype=dtype))
         self.down_projs = nn.Parameter(torch.empty(experts, inter_dim, expert_dim, dtype=dtype))
+        self._create_biases(up_proj_dim)
+
+    def _create_biases(self, up_proj_dim: int) -> None:
+        """Allocate the biases of the two projections, uninitialised; ``None`` for experts without biases."""
+        experts, dtype = self.config.n_routed_experts, self.config.dtype
         if self.expert_bias:
             self.gate_up_proj_bias = nn.Parameter(torch.empty(experts, up_proj_dim, dtype=dtype))
-            self.down_proj_bias = nn.Parameter(torch.empty(experts, expert_dim, dtype=dtype))
+            self.down_proj_bias = nn.Parameter(torch.empty(experts, self.config.expert_dim, dtype=dtype))
         else:
             self.gate_up_proj_bias = None
             self.down_proj_bias = None

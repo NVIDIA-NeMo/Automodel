@@ -50,19 +50,13 @@ class GroupedExpertsLoRANVFP4(NVFP4ExpertStorageMixin, GroupedExpertsLoRA):
         lora_A_init_method: LoraAInitMethod | str = "xavier",
         lora_dtype: torch.dtype | str | None = None,
     ) -> None:
-        """Initialize the parent's adapters, then take over the packed base storage of ``orig_module``.
+        """Take over the packed base projections of ``orig_module`` and add the adapters on their device.
 
         ``orig_module`` holds the packed experts that a model built for its NVFP4 checkpoint.
         """
-        with torch.device(self._packed_device(orig_module)):
-            super().__init__(
-                orig_module,
-                lora_dim=lora_dim,
-                alpha=alpha,
-                lora_A_init_method=lora_A_init_method,
-                lora_dtype=lora_dtype,
-            )
-        self._adopt_nvfp4_storage(orig_module)
+        super().__init__(
+            orig_module, lora_dim=lora_dim, alpha=alpha, lora_A_init_method=lora_A_init_method, lora_dtype=lora_dtype
+        )
 
 
 class GroupedExpertsDeepEPLoRANVFP4(NVFP4ExpertStorageMixin, GroupedExpertsDeepEPLoRA):
@@ -87,16 +81,10 @@ class GroupedExpertsDeepEPLoRANVFP4(NVFP4ExpertStorageMixin, GroupedExpertsDeepE
         lora_A_init_method: LoraAInitMethod | str = "xavier",
         lora_dtype: torch.dtype | str | None = None,
     ) -> None:
-        """Initialize the parent's adapters, then take over the packed base storage of ``orig_module``.
+        """Take over the packed base projections of ``orig_module`` and add the adapters on their device.
 
         ``orig_module`` holds the packed experts that a model built for its NVFP4 checkpoint.
         """
-        with torch.device(self._packed_device(orig_module)):
-            super().__init__(
-                orig_module,
-                lora_dim=lora_dim,
-                alpha=alpha,
-                lora_A_init_method=lora_A_init_method,
-                lora_dtype=lora_dtype,
-            )
-        self._adopt_nvfp4_storage(orig_module)
+        super().__init__(
+            orig_module, lora_dim=lora_dim, alpha=alpha, lora_A_init_method=lora_A_init_method, lora_dtype=lora_dtype
+        )

@@ -122,27 +122,21 @@ class GroupedExpertsLoRAMixin(GroupedExpertsBase):
             lora_A_init_method: ``"xavier"`` or ``"kaiming"``.
             lora_dtype: Dtype of the adapters; the dtype of the base projections when None.
         """
-        self._share_base_projections(orig_module)
+        base_dtype, device = self._share_base_projections(orig_module)
         if self.expert_bias:
             self.gate_up_proj_bias = orig_module.gate_up_proj_bias
             self.down_proj_bias = orig_module.down_proj_bias
-
-        self.lora_dim = lora_dim
-        self.scale = alpha / lora_dim
-
-        # Freeze base weights
-        self.gate_and_up_projs.requires_grad = False
-        self.down_projs.requires_grad = False
-        if self.expert_bias:
             assert self.gate_up_proj_bias is not None
             assert self.down_proj_bias is not None
             self.gate_up_proj_bias.requires_grad = False
             self.down_proj_bias.requires_grad = False
 
+        self.lora_dim = lora_dim
+        self.scale = alpha / lora_dim
+
         if isinstance(lora_dtype, str):
             lora_dtype = dtype_from_str(lora_dtype)
-        dtype = lora_dtype or self.gate_and_up_projs.dtype
-        device = self.gate_and_up_projs.device
+        dtype = lora_dtype or base_dtype
 
         config = self.config
         experts, expert_dim, inter_dim = config.n_routed_experts, config.expert_dim, config.moe_inter_dim
@@ -155,10 +149,19 @@ class GroupedExpertsLoRAMixin(GroupedExpertsBase):
         self.lora_down_B = nn.Parameter(torch.empty(experts, lora_dim, expert_dim, dtype=dtype, device=device))
         self.init_lora_weights(lora_A_init_method)
 
-    def _share_base_projections(self, orig_module: GroupedExperts | GroupedExpertsDeepEP) -> None:
-        """Share the frozen base projections of ``orig_module``; a storage format with another base overrides this."""
+    def _share_base_projections(
+        self, orig_module: GroupedExperts | GroupedExpertsDeepEP
+    ) -> tuple[torch.dtype, torch.device]:
+        """Share and freeze the base projections of ``orig_module``; packed storage overrides this.
+
+        Returns:
+            The dtype and the device of the base projections, which the adapters default to.
+        """
         self.gate_and_up_projs = orig_module.gate_and_up_projs
         self.down_projs = orig_module.down_projs
+        self.gate_and_up_projs.requires_grad = False
+        self.down_projs.requires_grad = False
+        return self.gate_and_up_projs.dtype, self.gate_and_up_projs.device
 
     @torch.no_grad
     def init_lora_weights(self, init_method: LoraAInitMethod | str) -> None:
