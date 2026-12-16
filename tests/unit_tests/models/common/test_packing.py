@@ -220,6 +220,38 @@ class TestConfigurePacking:
         model(torch.ones(1, 4, dtype=torch.long), _packed_seq_ids=torch.tensor([[1, 1, 2, 2]]))
         assert seen == [[0, 2, 4]]
 
+    def test_flash_offsets_trace_through_a_varlen_autograd_function(self):
+        class VarlenAttention(torch.autograd.Function):
+            """Save both offset tensors, as FlashAttention's varlen function does."""
+
+            @staticmethod
+            def forward(ctx, query, cu_seq_lens_q, cu_seq_lens_k):
+                ctx.save_for_backward(cu_seq_lens_q, cu_seq_lens_k)
+                return query.clone()
+
+            @staticmethod
+            def backward(ctx, grad):
+                return grad, None, None
+
+        class Capture(torch.nn.Module):
+            def forward(self, input_ids, **kwargs):
+                return kwargs
+
+        model = Capture()
+        configure_packing("flash_attention_2", model=model)
+        output = model(torch.ones(1, 4, dtype=torch.long), _packed_seq_ids=torch.tensor([[1, 1, 2, 2]]))
+
+        def attend(query, cu_seq_lens_q, cu_seq_lens_k):
+            return VarlenAttention.apply(query, cu_seq_lens_q, cu_seq_lens_k)
+
+        # Dynamo does not trace autograd.Function.apply with a duplicate tensor input. One
+        # tensor as both offsets broke compiled decoder layers at the attention call; under
+        # activation checkpointing, tensor-parallel backward then failed.
+        query = torch.ones(4, 2, requires_grad=True)
+        compiled = torch.compile(attend, backend="eager", fullgraph=True)
+        compiled(query, output["cu_seq_lens_q"], output["cu_seq_lens_k"]).sum().backward()
+        assert output["cu_seq_lens_k"].tolist() == output["cu_seq_lens_q"].tolist() == [0, 2, 4]
+
     def test_flash_attention_map_is_resolved_after_microbatch_split(self):
         class Capture(torch.nn.Module):
             def forward(self, input_ids, **kwargs):
@@ -243,7 +275,7 @@ class TestConfigurePacking:
                 )
                 assert output["cu_seq_lens_q"].dtype == torch.int32
                 assert output["cu_seq_lens_q"].tolist() == expected[index]
-                assert output["cu_seq_lens_k"] is output["cu_seq_lens_q"]
+                assert output["cu_seq_lens_k"].tolist() == expected[index]
                 assert output["max_length_q"] == max(b - a for a, b in zip(expected[index], expected[index][1:]))
                 assert output["position_ids"] is rope
                 assert output["_packed_seq_ids"] is boundaries

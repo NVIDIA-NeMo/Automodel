@@ -199,7 +199,6 @@ def _loop_recipe(monkeypatch, *, model, moe_mesh, microbatches_per_step=(2,)):
     monkeypatch.setattr(diffusion_train, "scale_grads_and_clip_grad_norm", MagicMock(return_value=torch.tensor(0.5)))
     monkeypatch.setattr(diffusion_train, "get_expert_tp_replication_factor", MagicMock(return_value=1))
     monkeypatch.setattr(diffusion_train.torch.cuda, "is_available", lambda: False)
-    monkeypatch.setattr(diffusion_train.wandb, "run", None, raising=False)
 
     recipe = object.__new__(TrainDiffusionRecipe)
     batch_groups = [[_microbatch() for _ in range(n)] for n in microbatches_per_step]

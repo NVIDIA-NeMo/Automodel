@@ -47,12 +47,6 @@ from dataclasses import replace
 from typing import Any
 
 import torch
-
-from nemo_automodel.shared.import_utils import safe_import
-
-_HAS_WANDB, wandb = safe_import(
-    "wandb", msg="wandb is not installed. To enable W&B experiment tracking, run: uv add nemo-automodel[wandb]"
-)
 from torchao.float8 import precompute_float8_dynamic_scale_for_fsdp
 
 from nemo_automodel._transformers.auto_tokenizer import NeMoAutoTokenizer
@@ -408,6 +402,20 @@ class KnowledgeDistillationRecipeForVLM(FinetuneRecipeForVLM):
             hidden_states = get_final_hidden_states(student_out)
             del student_out
 
+            # Distill from the original student logits before TE parallel CE can overwrite them.
+            kd_labels = _normalize_kd_labels(
+                labels,
+                loss_ignore_index=_get_loss_ignore_index(self.loss_fn),
+                kd_ignore_index=_get_loss_ignore_index(self.kd_loss_fn),
+            )
+            kd_loss = self.kd_loss_fn(
+                student_logits,
+                teacher_logits,
+                kd_labels,
+                num_batch_labels=num_label_tokens,
+            )
+            del teacher_logits
+
             # CE loss (skip when kd_ratio >= 1.0).
             if self.kd_ratio >= 1.0:
                 ce_loss = student_logits.new_tensor(0.0, dtype=student_logits.dtype)
@@ -422,20 +430,6 @@ class KnowledgeDistillationRecipeForVLM(FinetuneRecipeForVLM):
                     grad_reduce_group=self._get_dp_group(include_cp=True) if is_train else None,
                 )
             del hidden_states
-
-            kd_labels = _normalize_kd_labels(
-                labels,
-                loss_ignore_index=_get_loss_ignore_index(self.loss_fn),
-                kd_ignore_index=_get_loss_ignore_index(self.kd_loss_fn),
-            )
-            kd_loss = self.kd_loss_fn(
-                student_logits,
-                teacher_logits,
-                kd_labels,
-                num_batch_labels=num_label_tokens,
-            )
-            del teacher_logits
-
             local_loss = (1.0 - self.kd_ratio) * ce_loss + self.kd_ratio * kd_loss
             loss_buffer.append(local_loss.detach().clone())
             self._ce_loss_buffer.append(ce_loss.detach().clone())
@@ -622,8 +616,8 @@ class KnowledgeDistillationRecipeForVLM(FinetuneRecipeForVLM):
         if not self.dist_env.is_main or log_data is None:
             return
 
-        if _HAS_WANDB and wandb.run is not None:
-            wandb.log(log_data.to_dict(), step=log_data.step)
+        if self.wandb_run is not None:
+            self.wandb_run.log(log_data.to_dict(), step=log_data.step)
         trackio_logger = getattr(self, "trackio_logger", None)
         if trackio_logger is not None:
             trackio_logger.log_metrics(log_data.to_dict(), step=log_data.step)
@@ -659,8 +653,8 @@ class KnowledgeDistillationRecipeForVLM(FinetuneRecipeForVLM):
             return
 
         if self.step_scheduler.is_remote_logging_step:
-            if _HAS_WANDB and wandb.run is not None:
-                wandb.log(log_data.to_dict(), step=log_data.step)
+            if self.wandb_run is not None:
+                self.wandb_run.log(log_data.to_dict(), step=log_data.step)
             trackio_logger = getattr(self, "trackio_logger", None)
             if trackio_logger is not None:
                 trackio_logger.log_metrics(log_data.to_dict(), step=log_data.step)

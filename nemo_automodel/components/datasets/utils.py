@@ -309,15 +309,13 @@ def packed_sequence_thd_collater(batch):
         Note: seq_lens and seq_lens_padded are padded with -1000 to handle variable number of
         packed sequences per example. These sentinel values should be filtered out before use.
     """
-    # Extract and remove padding token metadata if present
-    pad_token_ids = None
-    if len(batch) > 0 and "___PAD_TOKEN_IDS___" in batch[0]:
-        pad_token_ids = batch[0].get("___PAD_TOKEN_IDS___")
-        for item in batch:
-            item.pop("___PAD_TOKEN_IDS___", None)
-
     if len(batch) == 0:
         return {}
+
+    # Datasets such as LazyMappedDataset cache their samples and hand back the same dicts on
+    # every visit, so the collater reads the samples and never edits them: the next epoch
+    # groups them with other samples and must see the original fields.
+    pad_token_ids = batch[0].get("___PAD_TOKEN_IDS___")
 
     # If batch items lack packed-sequence metadata (e.g. from ChatDataset),
     # synthesize seq_lens, seq_lens_padded, and position_ids so that each
@@ -326,24 +324,27 @@ def packed_sequence_thd_collater(batch):
         input_ids_pad = get_pad_token_from_key("input_ids", pad_token_ids) or 0
         max_len = max(len(item["input_ids"]) for item in batch)
 
+        unpacked = []
         for item in batch:
             cur_len = len(item["input_ids"])
-            if "attention_mask" in item:
-                actual_len = sum(item["attention_mask"])
-                item.pop("attention_mask")
-            else:
-                actual_len = cur_len
-
+            actual_len = sum(item["attention_mask"]) if "attention_mask" in item else cur_len
             pad_amount = max_len - cur_len
-            item["seq_lens"] = [actual_len]
-            # seq_lens_padded must cover the full padded length so that
-            # cu_seqlens_padded[-1] == total_tokens in the downstream THD pipeline.
-            item["seq_lens_padded"] = [max_len]
-            item["position_ids"] = list(range(max_len))
-
+            input_ids, labels = item["input_ids"], item["labels"]
             if pad_amount > 0:
-                item["input_ids"] = list(item["input_ids"]) + [input_ids_pad] * pad_amount
-                item["labels"] = list(item["labels"]) + [-100] * pad_amount
+                input_ids = list(input_ids) + [input_ids_pad] * pad_amount
+                labels = list(labels) + [-100] * pad_amount
+            unpacked.append(
+                {
+                    "input_ids": input_ids,
+                    "labels": labels,
+                    # seq_lens_padded must cover the full padded length so that
+                    # cu_seqlens_padded[-1] == total_tokens in the downstream THD pipeline.
+                    "seq_lens": [actual_len],
+                    "seq_lens_padded": [max_len],
+                    "position_ids": list(range(max_len)),
+                }
+            )
+        batch = unpacked
 
     tokens = batchify(torch.stack([torch.tensor(x["input_ids"]) for x in batch]))
     labels = batchify(torch.stack([torch.tensor(x["labels"]) for x in batch]))
@@ -510,6 +511,53 @@ def neat_packed_collater(
     # Original boundaries are data, including when a pack contains one document.
     result["_packed_seq_ids"] = attention_mask
     return result
+
+
+def thd_packs_batched_collater(
+    batch: list[dict[str, list[int]]],
+    packing: PackedSequenceContract = DEFAULT_PACKED_SEQUENCE_CONTRACT,
+) -> dict[str, torch.Tensor | int]:
+    """Collate THD packs into the batched format of :func:`neat_packed_collater`.
+
+    Args:
+        batch: Packs from ``pack_dataset``. Each holds ``input_ids``, ``labels`` and ``position_ids`` of
+            shape [sequence], the real document lengths ``seq_lens`` [documents] and the physical spans
+            ``seq_lens_padded`` [documents], which include the padding after each document.
+        packing: Structural model contract selecting the packed mask representation.
+
+    Returns:
+        The mapping of :func:`neat_packed_collater`. Its document IDs of shape [batch, sequence] number the
+        documents of a pack from one on their real tokens and are zero on the padding inside and after the pack.
+    """
+    rows = []
+    for pack in batch:
+        document_ids = torch.zeros(len(pack["input_ids"]), dtype=torch.long)
+        start = 0
+        for document, (real, span) in enumerate(zip(pack["seq_lens"], pack["seq_lens_padded"], strict=True), start=1):
+            document_ids[start : start + real] = document
+            start += span
+        rows.append({**pack, "attention_mask": document_ids})
+    return neat_packed_collater(rows, packing=packing)
+
+
+def neat_packs_thd_collater(batch: list[dict[str, list[int]]]) -> dict[str, torch.Tensor | str]:
+    """Collate NEAT packs into the THD format of :func:`packed_sequence_thd_collater`.
+
+    Args:
+        batch: Packs from ``neat_pack_dataset``. Each holds ``input_ids``, ``labels``, ``position_ids`` and the
+            document IDs ``attention_mask`` of shape [sequence]: the documents in order, numbered from one,
+            then padding with ID zero.
+
+    Returns:
+        The mapping of :func:`packed_sequence_thd_collater`. ``seq_lens`` of shape [batch, documents] holds
+        the tokens of each document and ``seq_lens_padded`` adds the padding after the pack to its last document.
+    """
+    rows = []
+    for pack in batch:
+        seq_lens = torch.bincount(torch.as_tensor(pack["attention_mask"]))[1:].tolist()
+        seq_lens_padded = [*seq_lens[:-1], len(pack["input_ids"]) - sum(seq_lens[:-1])]
+        rows.append({**pack, "seq_lens": seq_lens, "seq_lens_padded": seq_lens_padded})
+    return packed_sequence_thd_collater(rows)
 
 
 class SFTSingleTurnPreprocessor:

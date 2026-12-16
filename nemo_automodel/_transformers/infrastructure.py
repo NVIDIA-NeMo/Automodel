@@ -42,6 +42,14 @@ from nemo_automodel._transformers.v4_patches.kv_sharing import (
 from nemo_automodel._transformers.v4_patches.rotary import fix_rotary_embeddings, should_fix_rotary_embeddings
 from nemo_automodel.components._peft.lora import LinearLoRA, apply_lora_to_linear_modules
 from nemo_automodel.components._peft.lora_experts import GroupedExpertsDeepEPLoRA, GroupedExpertsLoRA
+from nemo_automodel.components._peft.osft import (
+    OSFT_KEY_MARKER,
+    OSFTConfig,
+    apply_osft,
+    freeze_osft_frozen_factors,
+    initialize_osft,
+    osft_parameters,
+)
 from nemo_automodel.components.checkpoint.checkpointing import (
     Checkpointer,
     CheckpointingConfig,
@@ -78,6 +86,7 @@ from nemo_automodel.components.models.kimi_k3.model import freeze_kimi_k3_indexe
 from nemo_automodel.components.moe.experts import GroupedExperts, GroupedExpertsDeepEP, GroupedExpertsTE
 from nemo_automodel.components.moe.layers import MoE
 from nemo_automodel.components.moe.quantized_experts import (
+    MixedNVFP4Checkpoint,
     apply_mxfp4_to_moe_experts,
     apply_nvfp4_to_moe_experts,
     packed_expert_parameters,
@@ -108,6 +117,10 @@ from nemo_automodel.shared.utils import dtype_from_str
 
 if TYPE_CHECKING:
     from torchao.quantization.qat.linear import Int4WeightOnlyQATQuantizer, Int8DynActInt4WeightQATQuantizer
+    from transformers import BitsAndBytesConfig
+
+    from nemo_automodel.components._peft.config import PeftConfig
+    from nemo_automodel.components.quantization.fp8 import FP8Config
 
 logger = logging.getLogger(__name__)
 
@@ -169,7 +182,9 @@ def _verify_safe_moe_tp_weights_loaded(model, *, checkpoint_loaded: bool) -> Non
 
 
 #  PEFT / quantization helpers
-def _validate_nvfp4_checkpoint(pretrained_model_name_or_path: str, cache_dir: str | None) -> None:
+def _validate_nvfp4_checkpoint(
+    pretrained_model_name_or_path: str, cache_dir: str | None, *, mixed_experts: set[str] | None = None
+) -> None:
     """Check a pretrained checkpoint's quantization metadata before its NVFP4 experts are loaded packed.
 
     A local directory is read in place; a Hub repository contributes only its ``hf_quant_config.json`` /
@@ -183,7 +198,36 @@ def _validate_nvfp4_checkpoint(pretrained_model_name_or_path: str, cache_dir: st
         checkpoint_dir = snapshot_download(
             pretrained_model_name_or_path, cache_dir=cache_dir, allow_patterns=["hf_quant_config.json", "config.json"]
         )
-    validate_nvfp4_checkpoint_config(checkpoint_dir)
+    validate_nvfp4_checkpoint_config(checkpoint_dir, mixed_experts=mixed_experts)
+
+
+def _validate_osft_support(
+    peft_config: "PeftConfig | None",
+    quantization_config: "BitsAndBytesConfig | None",
+    fp8_config: "FP8Config | None",
+    qat_quantizer: "Int4WeightOnlyQATQuantizer | Int8DynActInt4WeightQATQuantizer | None",
+    mesh: MeshContext,
+    autopipeline: AutoPipeline | None,
+) -> None:
+    """Reject configurations OSFT does not support yet, before any model surgery or checkpoint load.
+
+    OSFT's factors and projections assume FSDP2 (or single-device) data parallelism over a 1-D mesh, so every
+    other parallelism and every module-replacing or precision-changing feature is rejected here instead of
+    failing later or training incorrectly. A disabled ``fp8`` section (``enabled: false``) is accepted.
+    """
+    unsupported = {
+        "peft": peft_config is not None,
+        "quantization": quantization_config is not None,
+        "fp8": fp8_config is not None and fp8_config.enabled,
+        "qat": qat_quantizer is not None,
+        "tensor parallelism": mesh.tp_size > 1,
+        "pipeline parallelism": autopipeline is not None,
+        "expert parallelism": mesh.ep_size > 1,
+        "hybrid sharding (HSDP)": (mesh.dp_replicate_size or 1) > 1,
+    }
+    enabled = [name for name, on in unsupported.items() if on]
+    if enabled:
+        raise NotImplementedError(f"OSFT does not support {', '.join(enabled)} yet")
 
 
 def _apply_peft_and_lower_precision(
@@ -558,6 +602,8 @@ def _apply_trainability_policy(
     freeze_deepseek_v4_indexer_params(model)
     freeze_minimax_m3_indexer_params(model)
     freeze_kimi_k3_indexer_params(model)
+    # OSFT's frozen subspace stays frozen whatever freeze_config unfreezes (no-op without OSFT layers).
+    freeze_osft_frozen_factors(model)
     # Validate the resulting policy on every rebind, before sharding/optimizer capture.
     _validate_qat_trainability(model)
 
@@ -578,7 +624,7 @@ def _prepare_trainability_before_sharding(
         and frozen_compute_dtype is not None
     ):
         prepare_frozen_parameters_for_sharding(
-            model, frozen_compute_dtype, keep_storage=packed_expert_parameters(model)
+            model, frozen_compute_dtype, keep_storage=packed_expert_parameters(model) | osft_parameters(model)
         )
 
 
@@ -662,6 +708,7 @@ def apply_model_infrastructure(
     weights_already_loaded=False,
     inject_te_attention: bool = False,
     load_metadata_with_gloo: bool = False,
+    osft_config: OSFTConfig | None = None,
     **_kwargs,
 ):
     """Apply sharding, PEFT, quantization, and checkpoint loading to a model.
@@ -706,6 +753,8 @@ def apply_model_infrastructure(
             into all ``self_attn`` modules of HF models (has no effect on custom
             models that already use TE via BackendConfig). Default: False.
         load_metadata_with_gloo: Use a CPU group for base-weight load planning. Default: False.
+        osft_config: OSFTConfig enabling Orthogonal Subspace Fine-Tuning. Targets are replaced on the
+            meta model before sharding and decomposed after the base checkpoint loads. Default: None
         **_kwargs: Additional keyword arguments (ignored, allows passing extra kwargs)
 
     Returns:
@@ -786,6 +835,13 @@ def apply_model_infrastructure(
     # Apply PEFT and lower precision if configured
     # When on meta device, wrap in init_empty_weights() so new LoRA modules are also on meta device
     # This allows copy operations between meta tensors to succeed (they're no-ops)
+    mixed_experts = model.mixed_nvfp4_experts if isinstance(model, MixedNVFP4Checkpoint) else None
+    if mixed_experts is not None and (
+        peft_config is None
+        or peft_config.expert_weight_format != "nvfp4"
+        or not (pretrained_model_name_or_path and load_base_model)
+    ):
+        raise ValueError("The mixed NVFP4 checkpoint requires pretrained loading with peft.expert_weight_format=nvfp4")
     if peft_config is not None:
         # Packed-expert storage (mxfp4 / nvfp4) is sharded along the expert axis only: refuse the layouts
         # FSDP would otherwise apply to the packed tensors before any module is replaced.
@@ -799,12 +855,16 @@ def apply_model_infrastructure(
         if expert_weight_format == "nvfp4" and pretrained_model_name_or_path and load_base_model:
             # The packed experts are filled by the base load through the state-dict adapter; only a ModelOpt
             # NVFP4 (16-column block) export has the layout the adapter maps onto them.
-            _validate_nvfp4_checkpoint(pretrained_model_name_or_path, cache_dir)
+            _validate_nvfp4_checkpoint(pretrained_model_name_or_path, cache_dir, mixed_experts=mixed_experts)
+    if osft_config is not None:
+        _validate_osft_support(peft_config, quantization_config, fp8_config, qat_quantizer, mesh, autopipeline)
     peft_ctx = init_empty_weights() if is_meta_device else nullcontext()
     with peft_ctx:
         model = _apply_peft_and_lower_precision(
             model, mesh.tp_size, autopipeline, peft_config, quantization_config, fp8_config, qat_quantizer
         )
+        if osft_config is not None:
+            apply_osft(model, osft_config)
     validate_nvfp4_resident_experts(
         model,
         device_mesh=mesh.device_mesh,
@@ -908,6 +968,10 @@ def apply_model_infrastructure(
         ]
 
     # Rebind trainability after model surgery and before DDP/FSDP capture.
+    if osft_config is not None:
+        # HF exports carry the merged dense ``weight`` of each OSFT layer, never its factors.
+        pre_shard_hf_state_dict_keys = [k for k in pre_shard_hf_state_dict_keys if OSFT_KEY_MARKER not in k]
+
     if isinstance(strategy_config, FSDP2Config) and peft_config is not None and quantization_config is None:
         prepare_frozen_parameters_for_sharding(
             model,
@@ -1019,6 +1083,10 @@ def apply_model_infrastructure(
         model,
         checkpoint_loaded=bool(checkpoint_already_loaded or weights_already_loaded or should_load_checkpoint),
     )
+
+    if osft_config is not None:
+        # Pipeline parallelism is rejected above, so there is a single model part (DDP-wrapped or not).
+        initialize_osft(getattr(model, "module", model))
 
     # Checkpoint loading can perform another round of parameter replacement, so
     # re-resolve once more on the final model parts before optimizer construction.
@@ -1137,7 +1205,10 @@ def apply_model_infrastructure(
         compute_dtype = None
     if compute_dtype is not None:
         for mp in model.parts if hasattr(model, "parts") else [model]:
-            cast_frozen_modules_to_compute_dtype(mp, compute_dtype, keep_storage=packed_expert_parameters(mp))
+            # OSFT layers own frozen and trainable factors; keep all of them in the master dtype.
+            cast_frozen_modules_to_compute_dtype(
+                mp, compute_dtype, keep_storage=packed_expert_parameters(mp) | osft_parameters(mp)
+            )
 
     # Re-apply the Megatron-FSDP per-parameter state dropped by the lm-head re-tie and
     # post-wrap checkpoint reload, so the deferred optimizer registration and first
