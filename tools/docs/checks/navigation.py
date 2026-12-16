@@ -17,7 +17,6 @@
 import base64
 import re
 from pathlib import Path
-from typing import TypedDict
 
 import yaml
 
@@ -27,49 +26,24 @@ from tools.docs.build.coverage_tables import (
     _load_model_releases,
     _resolve_model_card_routes,
 )
-from tools.docs.cards import _family_checkpoints, _frontmatter_slug, _model_card_aliases, _model_card_paths
+from tools.docs.cards import (
+    FernNavigationItem,
+    _frontmatter_slug,
+    _model_card_aliases,
+    _model_card_paths,
+    family_checkpoints,
+    fern_page_paths,
+)
 from tools.docs.catalog import (
     MAX_TOTAL_ENCODED_BYTES,
     PROVIDER_ORGS,
 )
 
-_NavigationItem = TypedDict(
-    "_NavigationItem",
-    {"page": str, "section": str, "path": str, "slug": str, "skip-slug": bool, "contents": list["_NavigationItem"]},
-    total=False,
-)
-
-
-def _fern_slug(value: str) -> str:
-    value = value.lower().replace("&", "and")
-    return re.sub("[^a-z0-9]+", "-", value).strip("-")
-
 
 def _collect_fern_routes(
-    items: list[_NavigationItem], parents: tuple[str, ...] = (), config_dir: Path | None = None
+    items: list[FernNavigationItem], parents: tuple[str, ...] = (), config_dir: Path | None = None
 ) -> set[str]:
-    routes = set()
-    for item in items:
-        if "section" in item:
-            slug = str(item.get("slug", _fern_slug(str(item["section"]))))
-            section_path = item.get("path")
-            if config_dir is not None and isinstance(section_path, str):
-                frontmatter_slug = _frontmatter_slug((config_dir / section_path).resolve())
-                if frontmatter_slug:
-                    routes.add("/" + frontmatter_slug)
-            child_parents = parents if item.get("skip-slug") else (*parents, slug)
-            routes.update(_collect_fern_routes(item.get("contents", []), child_parents, config_dir))
-        elif "page" in item:
-            page_path = item.get("path")
-            frontmatter_slug = None
-            if config_dir is not None and isinstance(page_path, str):
-                frontmatter_slug = _frontmatter_slug((config_dir / page_path).resolve())
-            if frontmatter_slug:
-                routes.add("/" + frontmatter_slug)
-            else:
-                slug = str(item.get("slug", _fern_slug(str(item["page"]))))
-                routes.add("/" + "/".join((*parents, slug)))
-    return routes
+    return set(fern_page_paths(items, parents=parents, config_dir=config_dir))
 
 
 def _model_size_key(hf_model_id: str) -> tuple[str, str]:
@@ -230,9 +204,14 @@ def _validate_provider_sections(repo_root: Path) -> None:
                     offenders.append(f"{path}: page title {title!r} does not match {model_id!r}")
                 hf_checkpoints = re.findall("https://huggingface\\.co/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)", document)
                 canonical_publishers = {owner for (owner, checkpoint) in hf_checkpoints if checkpoint == model_id}
-                family_ids = _family_checkpoints(model_path)
+                family_ids = family_checkpoints(model_path)
                 if family_ids:
                     canonical_publishers = {checkpoint.split("/", 1)[0] for checkpoint in family_ids}
+                metadata = yaml.safe_load(document[4:].partition("\n---\n")[0])
+                if metadata.get("checkpoint_source") == "local":
+                    publisher = metadata.get("checkpoint_publisher")
+                    if isinstance(publisher, str) and publisher:
+                        canonical_publishers.add(publisher)
                 if not canonical_publishers:
                     offenders.append(f"{path}: URL model ID {model_id!r} is not linked by the card")
                 expected_publisher = PROVIDER_ORGS.get(provider_slug)
@@ -304,7 +283,7 @@ def _validate_recipe_routes(repo_root: Path) -> None:
     family_routes = {
         f"/{_frontmatter_slug(path)}": checkpoints
         for path in _model_card_paths(repo_root)
-        if (checkpoints := _family_checkpoints(path))
+        if (checkpoints := family_checkpoints(path))
     }
     missing = []
     for release in releases:

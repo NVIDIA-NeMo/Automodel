@@ -44,6 +44,7 @@ from nemo_automodel.components.models.nemotron_v3.parallelization import (
 )
 from nemo_automodel.components.models.qwen3_5 import parallelization as qwen3_5_parallelization
 from nemo_automodel.components.models.qwen3_5.parallelization import Qwen3_5ModelParallelizer
+from tests.utils.moe_config import make_moe_config
 
 
 class MockModel(nn.Module):
@@ -963,7 +964,7 @@ class TestNemotronHModelParallelizer:
         for layer, block_type in zip(model.model.layers.values(), block_types):
             setattr(layer, "block_type", block_type)
         model.config = SimpleNamespace(hidden_size=8)
-        model.model.moe_config = SimpleNamespace(n_routed_experts=4)
+        model.model.moe_config = make_moe_config(n_routed_experts=4, dim=8, moe_inter_dim=16)
 
         strategy._apply(model=model, device_mesh=mesh, activation_checkpointing=True)
 
@@ -1792,3 +1793,75 @@ class TestQwenImageEditModelParallelizer:
 
         with pytest.raises(TypeError, match="txt_mlp"):
             diffusers_parallelization._validate_qwen_transformer_blocks(model)
+
+
+class TestQwenImage21ModelParallelizer:
+    """Tests for the single-stream Qwen-Image-2.1 whole-block checkpointing sidecar."""
+
+    @staticmethod
+    def _tiny_transformer():
+        """Build a two-block upstream Qwen-Image-2.1 transformer without downloading weights."""
+        diffusers = pytest.importorskip("diffusers")
+        if not hasattr(diffusers, "QwenImage21Transformer2DModel"):
+            pytest.skip("diffusers build does not ship QwenImage21Transformer2DModel")
+        return diffusers.QwenImage21Transformer2DModel(
+            in_channels=8,
+            out_channels=8,
+            num_layers=2,
+            attention_head_dim=16,
+            num_attention_heads=2,
+            context_in_dim=24,
+            mlp_ratio=2,
+            axes_dims_rope=(4, 6, 6),
+        )
+
+    def test_attached_to_the_transformer(self, monkeypatch):
+        model = self._tiny_transformer()
+        monkeypatch.setattr(type(model), "parallelizer", None, raising=False)
+
+        diffusers_parallelization.attach_parallelizer(model)
+
+        assert type(model).parallelizer is diffusers_parallelization._PARALLELIZERS["QwenImage21Transformer2DModel"]
+
+    def test_single_stream_blocks_are_checkpointed_whole(self):
+        model = self._tiny_transformer()
+
+        diffusers_parallelization._apply_qwen_block_activation_checkpointing(
+            model, diffusers_parallelization._QWEN_SINGLE_STREAM_BLOCK_MODULES
+        )
+
+        assert all(isinstance(block, CheckpointWrapper) for block in model.transformer_blocks)
+
+    def test_dual_stream_default_still_requires_the_text_stream(self):
+        with pytest.raises(TypeError, match="missing required modules: txt_mlp"):
+            diffusers_parallelization._apply_qwen_block_activation_checkpointing(self._tiny_transformer())
+
+    @pytest.mark.parametrize(
+        ("activation_checkpointing", "te_linears", "wraps_blocks", "forwarded"),
+        [
+            (True, True, True, False),
+            (True, False, False, True),
+            ("selective", True, False, "selective"),
+            (False, True, False, False),
+        ],
+    )
+    def test_checkpointing_policy(self, monkeypatch, activation_checkpointing, te_linears, wraps_blocks, forwarded):
+        """Whole-block wrapping only for plain checkpointing of a model with TE linears; otherwise the shared path decides."""
+        received = {}
+
+        def fake_apply(self, model, *args, **kwargs):
+            received.update(kwargs)
+            return model
+
+        monkeypatch.setattr(diffusers_parallelization.ModelParallelizer, "_apply", fake_apply)
+        monkeypatch.setattr(
+            diffusers_parallelization, "_te_checkpoint_fn", lambda model: (lambda *a, **k: None) if te_linears else None
+        )
+        model = self._tiny_transformer()
+
+        diffusers_parallelization._PARALLELIZERS["QwenImage21Transformer2DModel"]._apply(
+            model, activation_checkpointing=activation_checkpointing
+        )
+
+        assert all(isinstance(block, CheckpointWrapper) for block in model.transformer_blocks) is wraps_blocks
+        assert received["activation_checkpointing"] == forwarded

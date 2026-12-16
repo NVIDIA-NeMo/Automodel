@@ -24,23 +24,41 @@ from tools.docs.build.coverage_tables import (
     _iter_pretrained_model_ids,
     _read_documented_recipe,
 )
-from tools.docs.cards import _family_checkpoints, _model_card_aliases, _model_card_paths
+from tools.docs.cards import _model_card_aliases, _model_card_paths, family_checkpoints
 
 
 def _validate_model_card_recipe_identity(repo_root: Path, card: Path) -> None:
     document = card.read_text(encoding="utf-8")
     recipe_ids: set[str] = set()
+    recipe_count = 0
     for match in re.finditer(
         "https://github\\.com/NVIDIA-NeMo/Automodel/blob/(?:main|[0-9a-f]{40})/(examples/[A-Za-z0-9_./-]+\\.yaml)",
         document,
     ):
+        recipe_count += 1
         recipe = yaml.safe_load(_read_documented_recipe(repo_root, match[1], match[0]))
         if not isinstance(recipe, dict):
             raise ValueError(f"{match[1]}: recipe must be a YAML mapping")
         recipe_ids.update(_iter_pretrained_model_ids(recipe.get("model", {})))
-    metadata = yaml.safe_load(document.split("---", 2)[1])
+    metadata = yaml.safe_load(document[4:].partition("\n---\n")[0])
     title = metadata["title"]
-    family_ids = _family_checkpoints(card)
+    family_ids = family_checkpoints(card)
+    checkpoint_source = metadata.get("checkpoint_source")
+    if checkpoint_source is not None:
+        if checkpoint_source != "local" or metadata.get("ngc_checkpoint") is not None:
+            raise ValueError(f"{card}: checkpoint_source must be local and cannot be combined with ngc_checkpoint")
+        if not recipe_count or recipe_ids:
+            raise ValueError(f"{card}: a local checkpoint card must link local-checkpoint recipes only")
+        publisher = metadata.get("checkpoint_publisher")
+        if not isinstance(publisher, str) or re.fullmatch(r"[A-Za-z0-9_-]+", publisher) is None:
+            raise ValueError(f"{card}: a local checkpoint card requires checkpoint_publisher")
+        slug = metadata.get("slug")
+        if not isinstance(slug, str) or slug.strip("/").casefold().rsplit("/", 2)[-2:] != [
+            publisher.casefold(),
+            title.casefold(),
+        ]:
+            raise ValueError(f"{card}: local checkpoint slug must end with its publisher and model name")
+        return
     if family_ids:
         if not recipe_ids.issubset(family_ids):
             raise ValueError(
@@ -64,7 +82,9 @@ def _validate_model_card_recipe_identity(repo_root: Path, card: Path) -> None:
         raise ValueError(
             f"{card}: add an explicit frontmatter slug for checkpoint {title!r}; keep the existing MDX filename"
         )
-    matching_ids = family_ids or {model_id for model_id in recipe_ids if model_id.split("/", 1)[1] == title}
+    if family_ids:
+        return
+    matching_ids = {model_id for model_id in recipe_ids if model_id.split("/", 1)[1] == title}
     if not any((f"https://huggingface.co/{model_id}" in document for model_id in matching_ids)):
         raise ValueError(f"{card}: link the exact Hugging Face checkpoint from the recipe")
 

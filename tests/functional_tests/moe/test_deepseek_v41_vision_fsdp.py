@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import os
-import socket
+from pathlib import Path
 
 import pytest
 import torch
@@ -42,10 +42,10 @@ from nemo_automodel.components.models.deepseek_v41.config import (
 from nemo_automodel.components.models.deepseek_v41.model import DeepseekV41ForCausalLM
 
 
-def _worker(rank: int, port: int, activation_checkpointing: bool) -> None:
-    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), RANK=str(rank), WORLD_SIZE="2")
+def _worker(rank: int, rendezvous: str, activation_checkpointing: bool) -> None:
+    os.environ.update(RANK=str(rank), WORLD_SIZE="2")
     torch.cuda.set_device(rank)
-    dist.init_process_group("nccl", rank=rank, world_size=2)
+    dist.init_process_group("nccl", init_method=f"file://{rendezvous}", rank=rank, world_size=2)
     try:
         torch.manual_seed(39)
         config = DeepseekV41Config(
@@ -159,8 +159,5 @@ def _worker(rank: int, port: int, activation_checkpointing: bool) -> None:
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA devices")
 @pytest.mark.timeout(180)
 @pytest.mark.parametrize("activation_checkpointing", [False, True])
-def test_vision_fsdp_ep_matches_unsharded_forward_and_gradients(activation_checkpointing: bool) -> None:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_worker, args=(port, activation_checkpointing), nprocs=2, join=True)
+def test_vision_fsdp_ep_matches_unsharded_forward_and_gradients(tmp_path: Path, activation_checkpointing: bool) -> None:
+    mp.spawn(_worker, args=(str(tmp_path / "rendezvous"), activation_checkpointing), nprocs=2, join=True)

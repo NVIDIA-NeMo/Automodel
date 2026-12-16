@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Text tokenizer IDs and pretokenized-document validation."""
+"""Text tokenizer IDs, instruction preparation and pretokenized-document validation."""
 
 from __future__ import annotations
 
@@ -26,9 +26,7 @@ import numpy as np
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
 
-    from nemo_automodel.components.datasets.zephon.config import (
-        ZephonPretokenizedTextDatasetConfig,
-    )
+    from nemo_automodel.components.datasets.zephon.config import ZephonPretokenizedTextDatasetConfig
 
 
 @dataclass(frozen=True)
@@ -84,6 +82,44 @@ def resolve_token_ids(tokenizer: PreTrainedTokenizerBase, *, pad_token_id: int |
     if eos is not None:
         return TokenIds(bos, eos, eos)
     raise ValueError("No padding ID is available; set dataset.zephon.packing.pad_token_id to an existing vocabulary ID")
+
+
+def validate_insertion_token_ids(
+    tokenizer: PreTrainedTokenizerBase, *, bos_token_id: int | None, eos_token_id: int | None
+) -> None:
+    """Check that explicit insertion IDs exist in the resolved tokenizer."""
+    if bos_token_id is None and eos_token_id is None:
+        return
+    valid_ids = set(tokenizer.get_vocab().values())
+    for name, value in (("bos_token_id", bos_token_id), ("eos_token_id", eos_token_id)):
+        if value is not None and value not in valid_ids:
+            raise ValueError(f"{name}={value} is not an existing tokenizer vocabulary ID")
+
+
+def normalize_instruction_chat(
+    payload: Mapping[str, Any], *, column_mapping: Mapping[str, str], use_hf_chat_template: bool
+) -> dict[str, list[dict[str, str]]]:
+    """Normalize instruction columns into messages for Zephon's SFT tokenizer.
+
+    Chat inputs retain the native system/user/assistant order. Plain
+    prompt-completion inputs retain native prompt whitespace and carry the
+    complete prompt in one user message. No tokenization or masking occurs here.
+    """
+    # Raw-text and pretokenized workers do not need instruction formatting.
+    from nemo_automodel.components.datasets.llm.column_mapped_text_instruction_dataset import (
+        instruction_messages,
+        instruction_prompt_completion,
+    )
+
+    mapped = {role: payload[column] for role, column in column_mapping.items()}
+    if not all(isinstance(value, str) for value in mapped.values()):
+        raise ValueError("Instruction context/question/answer columns must contain strings")
+    if use_hf_chat_template:
+        messages = instruction_messages(mapped)
+    else:
+        prompt, answer = instruction_prompt_completion(mapped)
+        messages = [{"role": "user", "content": prompt}, {"role": "assistant", "content": answer}]
+    return {"messages": messages}
 
 
 def _validate_pretokenized_document(

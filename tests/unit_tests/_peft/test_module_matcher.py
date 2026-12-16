@@ -243,3 +243,44 @@ class TestModuleMatcherMatch:
         assert not matcher.match(nn.Linear(10, 10), name="lm_head")
         assert not matcher.match(nn.Linear(10, 10), name="model.lm_head")
         assert matcher.match(nn.Linear(10, 10), name="model.layers.0.q_proj")
+
+    def test_target_modules_plain_name_matches_nested_module(self):
+        # Documented usage (and the HF PEFT convention): plain leaf names such as "q_proj".
+        matcher = ModuleMatcher(target_modules=["q_proj", "v_proj"])
+        assert matcher.match(nn.Linear(10, 10), name="model.layers.0.self_attn.q_proj") is True
+        assert matcher.match(nn.Linear(10, 10), name="model.layers.3.self_attn.v_proj") is True
+        assert matcher.match(nn.Linear(10, 10), name="model.layers.0.self_attn.k_proj") is False
+
+    def test_target_modules_plain_suffix_matches_whole_segments_only(self):
+        matcher = ModuleMatcher(target_modules=["proj", "layers.1.mlp.up_proj"])
+        assert matcher.match(nn.Linear(10, 10), name="model.layers.0.self_attn.q_proj") is False
+        assert matcher.match(nn.Linear(10, 10), name="model.layers.1.mlp.up_proj") is True
+        assert matcher.match(nn.Linear(10, 10), name="model.layers.11.mlp.up_proj") is False
+
+    def test_exclude_modules_plain_name_excludes_nested_module(self):
+        matcher = ModuleMatcher(exclude_modules=["lm_head"])
+        assert not matcher.match(nn.Linear(10, 10), name="lm_head")
+        assert not matcher.match(nn.Linear(10, 10), name="model.language_model.lm_head")
+        assert matcher.match(nn.Linear(10, 10), name="model.layers.0.self_attn.q_proj") is True
+
+
+def test_apply_lora_with_plain_target_module_names():
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    from nemo_automodel.components._peft.lora import LinearLoRA, PeftConfig, apply_lora_to_linear_modules
+
+    cfg = LlamaConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+    )
+    model = LlamaForCausalLM(cfg)
+    n = apply_lora_to_linear_modules(
+        model, PeftConfig(target_modules=["q_proj", "v_proj"], dim=4, alpha=8, use_triton=False)
+    )
+    patched = sorted(name for name, m in model.named_modules() if isinstance(m, LinearLoRA))
+    assert n == 4
+    assert patched == [f"model.layers.{i}.self_attn.{p}" for i in range(2) for p in ("q_proj", "v_proj")]

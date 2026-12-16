@@ -15,8 +15,6 @@
 """Kimi K3 KDA context parallelism across masked fake-image spans on 2 GPUs."""
 
 import copy
-import os
-import socket
 
 import pytest
 import torch
@@ -27,19 +25,14 @@ from nemo_automodel.components.distributed.context_parallel.sharder import Conte
 from tests.unit_tests.models.kimi_k3.test_processing import _fake_and_real_batch, processor  # noqa: F401
 
 
-def _free_port() -> int:
-    """Return an unused local TCP port for the process group."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
-def _fake_image_cp_rank(rank: int, port: int, batch: dict[str, torch.Tensor], image_token_id: int, pad_id: int) -> None:
+def _fake_image_cp_rank(
+    rank: int, rendezvous: str, batch: dict[str, torch.Tensor], image_token_id: int, pad_id: int
+) -> None:
     """Compare CP2 against the native unsharded path on a fake-image batch.
 
     Args:
         rank: CP rank.
-        port: Rendezvous port.
+        rendezvous: FileStore path for the process group rendezvous.
         batch: Native fake/real batch; input_ids and attention_mask have shape
             [2, sequence], and row 0 holds a masked fake-image span.
         image_token_id: Media placeholder token ID.
@@ -51,11 +44,10 @@ def _fake_image_cp_rank(rank: int, port: int, batch: dict[str, torch.Tensor], im
     from nemo_automodel.components.models.kimi_k3.multimodal import KimiK3ForConditionalGeneration
     from tests.unit_tests.models.kimi_k3.test_multimodal import _tiny_vlm
 
-    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
     torch.cuda.set_device(rank)
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
-    dist.init_process_group("nccl", rank=rank, world_size=2)
+    dist.init_process_group("nccl", init_method=f"file://{rendezvous}", rank=rank, world_size=2)
     try:
         mesh = init_device_mesh("cuda", (2,), mesh_dim_names=("cp",))
         config = copy.deepcopy(
@@ -126,13 +118,13 @@ def _fake_image_cp_rank(rank: int, port: int, batch: dict[str, torch.Tensor], im
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="K3 KDA context parallelism needs 2 GPUs")
 @pytest.mark.parametrize("path", ["pretokenized", "default_collate"])
-def test_injected_fake_image_kda_cp2_matches_unsharded(processor, path):
+def test_injected_fake_image_kda_cp2_matches_unsharded(tmp_path, processor, path):
     """CP must keep KDA state continuous across a masked fake-image span, as the unsharded path does."""
     pytest.importorskip("fla")
     batch = _fake_and_real_batch(processor, path, "white")
     mp.spawn(
         _fake_image_cp_rank,
-        args=(_free_port(), batch, processor.image_token_id, processor.tokenizer.pad_token_id),
+        args=(str(tmp_path / "rendezvous"), batch, processor.image_token_id, processor.tokenizer.pad_token_id),
         nprocs=2,
         join=True,
     )

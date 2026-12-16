@@ -53,8 +53,23 @@ class QwenImage21Adapter(ModelAdapter):
 
     The transformer lays out RoPE from row 0 of ``img_mask`` for the whole batch, and every text position
     (padding included) advances the target image's frame index. Each sample is therefore run as its own
-    unpadded transformer call, so it sees exactly the positions of single-prompt inference.
+    unpadded transformer call by default, so it sees exactly the positions of single-prompt inference.
+
+    With ``batched_prompts=True`` the whole micro-batch goes through one transformer call instead: prompts stay
+    right-padded to the longest one in the batch and the padded positions are masked out of attention, as Diffusers'
+    pipeline and vLLM-Omni do at inference. The target image's RoPE positions then follow the padded prompt length, so a
+    shorter prompt sees shifted positions compared with single-prompt inference. In exchange the GEMMs are
+    ``micro_batch`` times larger, which is what FP8 needs to pay off.
     """
+
+    def __init__(self, batched_prompts: bool = False) -> None:
+        """Create the adapter.
+
+        Args:
+            batched_prompts: Run the micro-batch as one padded transformer call instead of one unpadded call per
+                sample.
+        """
+        self.batched_prompts = batched_prompts
 
     @staticmethod
     def _pack_latents(latents: torch.Tensor) -> torch.Tensor:
@@ -140,8 +155,8 @@ class QwenImage21Adapter(ModelAdapter):
         """
         Execute forward pass for Qwen-Image-2.1 model.
 
-        Runs one transformer call per sample, trimmed to that sample's prompt length, and returns the
-        target-image prediction in [B, C, H, W] format.
+        Runs one transformer call per sample, trimmed to that sample's prompt length (or a single padded call when
+        ``batched_prompts`` is set), and returns the target-image prediction in [B, C, H, W] format.
 
         The call count is always the local batch size, never the number of distinct prompt lengths: under FSDP
         every call issues collectives, so all ranks must make the same number of calls, and the diffusion
@@ -150,6 +165,26 @@ class QwenImage21Adapter(ModelAdapter):
         _, _, height, width = inputs["_original_shape"]
         image_tokens = height * width
         hidden_states = inputs["hidden_states"]
+
+        if self.batched_prompts:
+            text = inputs["encoder_hidden_states"]
+            batch_size, max_len = text.shape[0], text.shape[1]
+            text_lengths = inputs["_text_lengths"]
+            text_mask = None
+            # Without padding there is nothing to mask, and some attention backends reject a mask outright.
+            if any(length != max_len for length in text_lengths):
+                lengths = torch.tensor(text_lengths, device=text.device)
+                text_mask = torch.arange(max_len, device=text.device)[None] < lengths[:, None]
+            model_pred = model(
+                hidden_states=hidden_states,
+                encoder_hidden_states=text,
+                encoder_hidden_states_mask=text_mask,
+                timestep=inputs["timestep"],
+                img_shapes=inputs["img_shapes"],
+                img_mask=self._build_img_mask(batch_size, max_len, image_tokens, hidden_states.device),
+                return_dict=False,
+            )
+            return self._unpack_latents(self.post_process_prediction(model_pred)[:, -image_tokens:], height, width)
 
         preds = []
         for index, text_len in enumerate(inputs["_text_lengths"]):

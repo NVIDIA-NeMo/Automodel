@@ -17,7 +17,11 @@
 import pytest
 import torch
 
-from nemo_automodel.components.datasets.vlm.pp_media import chunk_vlm_media
+from nemo_automodel.components.datasets.vlm.pp_media import (
+    VLM_PP_MEDIA_KEY,
+    chunk_vlm_media,
+    wrap_vlm_collate_for_pp,
+)
 
 
 @pytest.mark.parametrize("pixel_shape", [(2, 4, 6), (2, 3, 4, 4)])
@@ -73,3 +77,197 @@ def test_four_dimensional_patches_follow_grid_products(counts):
     torch.testing.assert_close(chunks[1], pixels[first_patches:])
     torch.testing.assert_close(grid_chunks[0], grids[:first_images])
     torch.testing.assert_close(grid_chunks[1], grids[first_images:])
+
+
+class _RopeIndexSpy:
+    """Record the inputs of an mRoPE builder with the Qwen3.5 signature; return positions [3, batch, seq]."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, input_ids, mm_token_type_ids, image_grid_thw=None, video_grid_thw=None, attention_mask=None):
+        self.calls.append(
+            {
+                "input_ids": input_ids,
+                "mm_token_type_ids": mm_token_type_ids,
+                "image_grid_thw": image_grid_thw,
+                "video_grid_thw": video_grid_thw,
+                "attention_mask": attention_mask,
+            }
+        )
+        # Each row's ids on all three axes, so the positions show which row they came from.
+        return input_ids.expand(3, *input_ids.shape).clone(), torch.zeros(input_ids.shape[0], 1)
+
+
+def test_pp_collate_builds_each_rows_mrope_positions_from_its_own_media():
+    """Only the first stage gets the media, so the collate builds every row's positions before splitting it."""
+    image_grids = torch.tensor([[1, 2, 2], [1, 2, 4], [1, 4, 2]])  # two images in row 0, one in row 1
+    video_grids = torch.tensor([[2, 1, 3]])  # one video in row 1
+    attention_mask = torch.ones(2, 6, dtype=torch.long)
+    mm_token_type_ids = torch.zeros(2, 6, dtype=torch.long)
+    batch = {
+        "input_ids": torch.arange(12).reshape(2, 6),
+        "attention_mask": attention_mask,
+        "mm_token_type_ids": mm_token_type_ids,
+        "pixel_values": torch.randn(int(image_grids.prod(dim=1).sum()), 5),
+        "image_grid_thw": image_grids,
+        "n_images_per_sample": torch.tensor([2, 1]),
+        "pixel_values_videos": torch.randn(int(video_grids.prod()), 5),
+        "video_grid_thw": video_grids,
+        "n_videos_per_sample": torch.tensor([0, 1]),
+    }
+    get_rope_index = _RopeIndexSpy()
+
+    prepared = wrap_vlm_collate_for_pp(lambda _: batch, n_microbatches=2, get_rope_index=get_rope_index)(None)
+
+    first, second = get_rope_index.calls
+    torch.testing.assert_close(first["image_grid_thw"], image_grids[:2])
+    assert first["video_grid_thw"] is None
+    torch.testing.assert_close(second["image_grid_thw"], image_grids[2:])
+    torch.testing.assert_close(second["video_grid_thw"], video_grids)
+    for row, call in enumerate((first, second)):
+        torch.testing.assert_close(call["input_ids"], torch.arange(12).reshape(2, 6)[row : row + 1])
+        torch.testing.assert_close(call["attention_mask"], attention_mask[row : row + 1])
+        torch.testing.assert_close(call["mm_token_type_ids"], mm_token_type_ids[row : row + 1])
+    torch.testing.assert_close(prepared["position_ids"], torch.arange(12).reshape(2, 6).expand(3, 2, 6))
+    # The media still moves to the first stage's per-microbatch chunks.
+    assert "image_grid_thw" not in prepared and VLM_PP_MEDIA_KEY in prepared
+
+
+def test_pp_collate_builds_mrope_positions_for_a_text_batch():
+    """A text batch has no media to split, but the later stages still need its positions."""
+    batch = {"input_ids": torch.ones(2, 4, dtype=torch.long), "mm_token_type_ids": torch.zeros(2, 4, dtype=torch.long)}
+    get_rope_index = _RopeIndexSpy()
+
+    prepared = wrap_vlm_collate_for_pp(lambda _: batch, n_microbatches=2, get_rope_index=get_rope_index)(None)
+
+    assert len(get_rope_index.calls) == 2
+    assert all(call["image_grid_thw"] is None and call["video_grid_thw"] is None for call in get_rope_index.calls)
+    assert prepared["position_ids"].shape == (3, 2, 4)
+
+
+def test_pp_collate_keeps_a_masked_fake_image_grid_in_its_row():
+    """A text row's fake image must not lend its grid to the next row's image.
+
+    The default collate gives a text row a fake image and masks its vision tokens
+    (``mask_fake_vision_tokens_batch``). Qwen3.5's builder skips masked tokens but
+    takes the grids in order across rows, so in one call for the batch the next
+    row's image would get the fake image's grid: here a 2 x 2 grid for a 3 x 4
+    image, which fails, and with equal sizes it silently moves positions.
+    """
+    from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5Config
+    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5Model
+
+    image, vision_start, vision_end = 120, 122, 123
+    text = {
+        "vocab_size": 128,
+        "hidden_size": 16,
+        "num_hidden_layers": 1,
+        "layer_types": ["full_attention"],
+        "num_attention_heads": 2,
+        "num_key_value_heads": 2,
+        "head_dim": 8,
+        "intermediate_size": 32,
+    }
+    vision = {
+        "depth": 1,
+        "hidden_size": 16,
+        "intermediate_size": 32,
+        "num_heads": 2,
+        "patch_size": 2,
+        "spatial_merge_size": 1,
+        "temporal_patch_size": 1,
+        "out_hidden_size": 16,
+        "num_position_embeddings": 16,
+    }
+    config = Qwen3_5Config(
+        text_config=text,
+        vision_config=vision,
+        image_token_id=image,
+        video_token_id=121,
+        vision_start_token_id=vision_start,
+        vision_end_token_id=vision_end,
+    )
+    get_rope_index = Qwen3_5Model(config).get_rope_index
+    fake, real = (1, 2, 2), (1, 3, 4)
+    input_ids = torch.randint(1, 100, (2, 32), generator=torch.Generator().manual_seed(0))
+    for row, (grid, start) in enumerate(((fake, 3), (real, 5))):
+        tokens = grid[0] * grid[1] * grid[2]  # spatial_merge_size 1: one token per patch
+        input_ids[row, start] = vision_start
+        input_ids[row, start + 1 : start + 1 + tokens] = image
+        input_ids[row, start + 1 + tokens] = vision_end
+    attention_mask = torch.ones_like(input_ids)
+    attention_mask[0, torch.isin(input_ids[0], torch.tensor([image, vision_start, vision_end]))] = 0
+    mm_token_type_ids = (input_ids == image).long()
+    grids = torch.tensor([fake, real])
+    batch = {
+        "input_ids": input_ids,
+        "attention_mask": attention_mask,
+        "mm_token_type_ids": mm_token_type_ids,
+        "pixel_values": torch.randn(4 + 12, 12),
+        "image_grid_thw": grids,
+        "n_images_per_sample": torch.tensor([1, 1]),
+    }
+
+    prepared = wrap_vlm_collate_for_pp(lambda _: batch, n_microbatches=2, get_rope_index=get_rope_index)(None)
+
+    each_row_alone = [
+        get_rope_index(
+            input_ids[row : row + 1],
+            mm_token_type_ids=mm_token_type_ids[row : row + 1],
+            image_grid_thw=grids[row : row + 1],
+            attention_mask=attention_mask[row : row + 1],
+        )[0]
+        for row in range(2)
+    ]
+    torch.testing.assert_close(prepared["position_ids"], torch.cat(each_row_alone, dim=1))
+    image_positions = prepared["position_ids"][:, 1, input_ids[1] == image]
+    assert (image_positions[1].unique().numel(), image_positions[2].unique().numel()) == (3, 4)
+
+
+def test_pp_collate_rejects_media_it_cannot_share_out_among_the_rows():
+    """Without per-row counts, each of several rows owns one image."""
+    batch = {
+        "input_ids": torch.ones(2, 4, dtype=torch.long),
+        "mm_token_type_ids": torch.zeros(2, 4, dtype=torch.long),
+        "pixel_values": torch.randn(12, 5),
+        "image_grid_thw": torch.tensor([[1, 2, 2], [1, 2, 2], [1, 2, 2]]),
+    }
+
+    with pytest.raises(ValueError, match="Cannot share 3 media entries out among 2 rows"):
+        wrap_vlm_collate_for_pp(lambda _: batch, n_microbatches=2, get_rope_index=_RopeIndexSpy())(None)
+
+
+def test_pp_collate_leaves_an_audio_batchs_positions_to_the_model():
+    """The batch does not say which row owns each audio clip, so the Omni builder cannot take one row."""
+    batch = {
+        "input_ids": torch.ones(2, 4, dtype=torch.long),
+        "mm_token_type_ids": torch.zeros(2, 4, dtype=torch.long),
+        "input_features": torch.randn(3, 8, 10),
+        "feature_attention_mask": torch.ones(3, 10, dtype=torch.long),
+    }
+    get_rope_index = _RopeIndexSpy()
+
+    prepared = wrap_vlm_collate_for_pp(lambda _: batch, n_microbatches=2, get_rope_index=get_rope_index)(None)
+
+    assert "position_ids" not in prepared
+    assert get_rope_index.calls == []
+
+
+def test_pp_collate_keeps_the_positions_of_a_packed_batch():
+    positions = torch.zeros(3, 1, 4, dtype=torch.long)
+    batch = {"input_ids": torch.ones(1, 4, dtype=torch.long), "position_ids": positions}
+    get_rope_index = _RopeIndexSpy()
+
+    prepared = wrap_vlm_collate_for_pp(lambda _: batch, n_microbatches=1, get_rope_index=get_rope_index)(None)
+
+    assert prepared["position_ids"] is positions
+    assert get_rope_index.calls == []
+
+
+def test_pp_collate_of_a_model_without_mrope_builds_no_positions():
+    batch = {"input_ids": torch.ones(1, 4, dtype=torch.long)}
+
+    prepared = wrap_vlm_collate_for_pp(lambda _: batch, n_microbatches=1)(None)
+
+    assert "position_ids" not in prepared

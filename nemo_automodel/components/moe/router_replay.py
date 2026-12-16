@@ -88,11 +88,20 @@ class RouterReplay:
     def __init__(self) -> None:
         """Create a handle and register it in construction (i.e. layer) order."""
         self.mode: RouterReplayMode | None = None
-        self.recorded_indices: torch.Tensor | None = None
+        self._recorded_visits: dict[int, torch.Tensor] = {}
         self.target_indices: torch.Tensor | None = None
         # Which run of the layer comes next; a model that runs a layer several times per forward sets it.
         self.visit = 0
         RouterReplay._registry.append(self)
+
+    @property
+    def recorded_indices(self) -> torch.Tensor | None:
+        """Recorded top-k expert selections, shape ``[num_tokens, topk]`` or ``[visits, num_tokens, topk]``."""
+        if not self._recorded_visits:
+            return None
+        if len(self._recorded_visits) == 1 and 0 in self._recorded_visits:
+            return self._recorded_visits[0]
+        return torch.stack([self._recorded_visits[visit] for visit in sorted(self._recorded_visits)])
 
     def apply(self, indices: torch.Tensor) -> torch.Tensor:
         """Record or replay ``indices`` according to the current mode.
@@ -107,16 +116,13 @@ class RouterReplay:
         """
         if self.mode == RouterReplayMode.RECORD:
             # Indices are integer selection ids carrying no gradient; detach so the
-            # capture never pins the forward graph.
+            # capture never pins the forward graph. Store per-visit selections in a
+            # plain dict instead of concatenating during forward so selective
+            # activation checkpointing sees identical aten ops on forward and recompute.
             recorded = indices.detach()
-            previous = self.recorded_indices
-            if previous is not None and previous.shape[-recorded.dim() :] != recorded.shape:
-                previous = None  # a record of another batch
-            if previous is not None and (self.visit or previous.dim() > recorded.dim()):
-                # One slot per visit, so the activation-checkpoint recompute of a visit rewrites its own.
-                previous = previous.reshape(-1, *recorded.shape)
-                recorded = torch.cat((previous[: self.visit], recorded[None], previous[self.visit + 1 :]))
-            self.recorded_indices = recorded
+            if self._recorded_visits and next(iter(self._recorded_visits.values())).shape != recorded.shape:
+                self._recorded_visits.clear()  # a record of another batch
+            self._recorded_visits[self.visit] = recorded
             return indices
         if self.mode == RouterReplayMode.REPLAY:
             if self.target_indices is None:
@@ -143,7 +149,7 @@ class RouterReplay:
 
     def clear(self) -> None:
         """Drop both the recorded and the target selection for this layer."""
-        self.recorded_indices = None
+        self._recorded_visits.clear()
         self.target_indices = None
 
     # -- global control over every registered instance ---------------------
@@ -217,7 +223,7 @@ class RouterReplay:
     def record(cls) -> Iterator[None]:
         """Record the top-k selection of every gate for the duration of the block."""
         for inst in cls._registry:
-            inst.recorded_indices = None
+            inst._recorded_visits.clear()
         cls.set_mode(RouterReplayMode.RECORD)
         try:
             yield
