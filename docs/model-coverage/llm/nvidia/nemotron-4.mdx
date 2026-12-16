@@ -40,7 +40,7 @@ The layer sequence, sizes, and expert counts come from the checkpoint configurat
 | LoRA on packed text | [Tulu 3 LoRA](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/nemotron4/nemotron4_nano_tulu3_packed_lora_gb300.yaml) | 4 GB300, EP4, 4,096-token packs |
 | Full SFT on packed text | [Tulu 3 SFT](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/nemotron4/nemotron4_nano_tulu3_packed_ep16_gb300.yaml) | 16 GB300, EP16, 8,192-token packs |
 | LoRA on packed image-text | [MedPix-VQA LoRA](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/nemotron4/nemotron4_nano_medpix_packed_lora_gb300.yaml) | 4 GB300, EP4, 4,096-token packs |
-| Throughput benchmark | [Mock-token full fine-tuning](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_pretrain/nemotron4/nemotron4_nano_ep16_gb300.yaml) | 16 GB300, EP16, 13,312 tokens per rank |
+| Throughput benchmark | [Mock-token full fine-tuning](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_pretrain/nemotron4/nemotron4_nano_ep16_gb300.yaml) | 16 GB300, EP16, two 6,656-token rows per rank |
 
 All four recipes use FSDP2 over the expert-parallel ranks, HybridEP, `torch_mm` experts,
 FlashAttention 4, the cuDNN GDP kernel, the compiled stream and normalization regions, and
@@ -112,7 +112,7 @@ automodel examples/llm_pretrain/nemotron4/nemotron4_nano_ep16_gb300.yaml --bench
 
 | Recipe | Layout | Time per Step (s) | Tokens/s per GPU | MFU | Allocated Memory per GPU |
 | --- | --- | ---: | ---: | ---: | ---: |
-| [Mock-token full fine-tuning](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_pretrain/nemotron4/nemotron4_nano_ep16_gb300.yaml) | EP16, FSDP2 over 16 ranks, one 13,312-token row per rank | 0.824 | 16,150 | 27.0% | 248 GiB |
+| [Mock-token full fine-tuning](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_pretrain/nemotron4/nemotron4_nano_ep16_gb300.yaml) | EP16, FSDP2 over 16 ranks, two 6,656-token rows per rank | 0.781 | 17,037 | 28.5% | 247 GiB |
 
 Model FLOPs utilization (MFU) is the achieved model FLOPs per GPU divided by the 2,500 TFLOPS dense BF16 peak of GB300.
 The device peak is 266 GiB per GPU. Activation checkpointing is off; the optimizer keeps FP32 master weights and FP32 moments.

@@ -2,12 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Nemotron 4 Nano full fine-tuning throughput on 4 nodes / 16 GB300: EP16 / PP1 / CP1 / TP1, FSDP over the
-# 16 ranks, one fixed 13,312-token mock row per rank, pretrained weights, activation checkpointing off.
+# 16 ranks, two fixed 6,656-token mock rows per rank, pretrained weights, activation checkpointing off.
 # The optimizer keeps FP32 master weights and FP32 moments.
 #
 # Measured on 16 GB300 in one NVLink domain, each rank bound to the CPUs of its GPU's NUMA node
-# (torchrun --numa-binding=node), sparse-attention weights (index_topk 512), the indexer frozen: 0.824 s per step,
-# 258,396 tokens/s (16,150 per GPU), 27.0 % MFU, 248 GiB allocated per GPU, device peak 266 GiB.
+# (torchrun --numa-binding=node), sparse-attention weights (index_topk 512), the indexer frozen: 0.781 s per step,
+# 272,599 tokens/s (17,037 per GPU), 28.5 % MFU, 247 GiB allocated per GPU, device peak 266 GiB.
 #
 # Run with --benchmark (balanced gate and static routing from ci.perf_testing):
 #   automodel examples/llm_pretrain/nemotron4/nemotron4_nano_ep16_gb300.yaml --benchmark \
@@ -17,9 +17,9 @@ recipe: TrainFinetuneRecipeForNextTokenPrediction
 seed: 1234
 
 step_scheduler:
-  # 16 ranks, one row per rank and step.
-  global_batch_size: 16
-  local_batch_size: 1
+  # 16 ranks, two rows per rank and step.
+  global_batch_size: 32
+  local_batch_size: 2
   ckpt_every_steps: 1000
   val_every_steps: null
   gc_every_steps: 1000
@@ -79,8 +79,8 @@ loss_fn:
 dataset:
   _target_: nemo_automodel.components.datasets.llm.mock_iterable_dataset.MockIterableDatasetConfig
   vocab_size: 262272
-  seq_len: 13312
-  batch_size: 1
+  seq_len: 6656
+  batch_size: 2
   # The 2047 of the 262,272 embedding rows that the checkpoint never trained (row norm below 1e-3, against a
   # median of 3.1), padding id 0 among them. Rows of such tokens give gradient norms near 1e5.
   exclude_token_ids: [
