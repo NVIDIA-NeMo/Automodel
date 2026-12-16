@@ -404,7 +404,8 @@ class Qwen3_8_FlashNextStateDictAdapter(Qwen3_5MoeStateDictAdapter):
             **kwargs: Passed to the Qwen3.5-MoE conversion.
 
         Returns:
-            Native-named state dict without PLE table, scale, or MTP entries.
+            Native-named state dict without PLE table or scale entries. MTP
+            entries are kept only when ``load_mtp`` is enabled.
         """
         format_checked = self._check_and_load_checkpoint_table()
         self._check_supplied_table_tensors(hf_state_dict, format_checked=format_checked)

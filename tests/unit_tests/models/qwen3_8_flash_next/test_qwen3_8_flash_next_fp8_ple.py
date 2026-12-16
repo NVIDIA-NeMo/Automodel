@@ -199,6 +199,8 @@ def _adapter(
     checkpoint: Path | None,
     table: nn.Module | Qwen3_8_FlashNextHostNGramTable,
     ple_embedding_dtype: str | None,
+    *,
+    load_mtp: bool = False,
 ) -> Qwen3_8_FlashNextStateDictAdapter:
     return Qwen3_8_FlashNextStateDictAdapter(
         _text_config(ple_embedding_dtype),
@@ -207,7 +209,25 @@ def _adapter(
         table,
         dtype=torch.float32,
         pretrained_model_name_or_path=None if checkpoint is None else str(checkpoint),
+        load_mtp=load_mtp,
     )
+
+
+@pytest.mark.parametrize("load_mtp", [False, True])
+def test_fp8_scale_is_consumed_independently_of_mtp(
+    fp8_checkpoint: _Checkpoint, tmp_path: Path, load_mtp: bool
+) -> None:
+    table = _host_table(tmp_path / "shm")
+    adapter = _adapter(fp8_checkpoint.path, table, _FP8, load_mtp=load_mtp)
+    weight = torch.randn(3, 3)
+    restored = adapter.from_hf({_SCALE_KEY: fp8_checkpoint.scale, "mtp.fc_hidden.weight": weight})
+
+    assert torch.equal(table.scale, fp8_checkpoint.scale)
+    if load_mtp:
+        assert set(restored) == {"mtp.layers.0.fc_hidden.weight"}
+        assert torch.equal(restored["mtp.layers.0.fc_hidden.weight"], weight)
+    else:
+        assert restored == {}
 
 
 def _load_fp8(checkpoint: Path, host_dir: Path) -> Qwen3_8_FlashNextHostNGramTable:
