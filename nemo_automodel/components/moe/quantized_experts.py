@@ -26,7 +26,7 @@ frozen and LoRA experts, with Torch or DeepEP token dispatch.
 
 import logging
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Callable, ClassVar
+from typing import TYPE_CHECKING, Callable, ClassVar, Literal
 
 import torch
 import torch.nn as nn
@@ -143,6 +143,17 @@ def validate_packed_expert_topology(
         )
 
 
+def _require_grouped_mm_backend(experts: nn.Module, storage: Literal["mxfp4", "nvfp4"]) -> None:
+    """Reject the per-expert loop, which the packed expert computation does not implement."""
+    # DeepEP experts always use native grouped MM; only plain experts can select the loop backend.
+    if isinstance(experts, GroupedExperts) and not experts.use_torch_mm:
+        raise NotImplementedError(
+            f"{storage}-resident expert weights require the torch_mm experts backend (backend.experts='torch_mm'). "
+            "The per-expert loop has no packed variant; with DeepEP / HybridEP dispatch use "
+            "backend.dispatcher='deepep' or 'hybridep' together with backend.experts='torch_mm'."
+        )
+
+
 class MXFP4ExpertStorageMixin(PackedParameterProvider):
     """Packed-mxfp4 base-weight storage and grouped GEMM for routed experts.
 
@@ -161,25 +172,26 @@ class MXFP4ExpertStorageMixin(PackedParameterProvider):
     _placeholder_weights_after_down: ClassVar[bool] = True
     _placeholder_zeroes_callbacks: ClassVar[bool] = True
 
-    def _validate_mxfp4_config(self) -> None:
-        """Reject execution modes that the packed expert computation does not implement."""
-        # DeepEP experts always use native grouped MM; only plain experts can select the loop backend.
-        if isinstance(self, GroupedExperts) and not self.use_torch_mm:
-            raise NotImplementedError(
-                "mxfp4-resident expert weights require the torch_mm experts backend (backend.experts='torch_mm'). "
-                "The per-expert loop has no packed variant; with DeepEP dispatch use "
-                "backend.dispatcher='deepep' together with backend.experts='torch_mm'."
-            )
-
     def _init_mxfp4_storage(self) -> None:
         """Replace floating-point bases with packed placeholders or quantized weights."""
-        self._validate_mxfp4_config()
+        _require_grouped_mm_backend(self, "mxfp4")
         if _to_local(self.gate_and_up_projs).is_meta:
             self._init_packed_placeholders()
         else:
             self._pack_base_weights()
         # The shared expert initializer must skip the removed floating-point bases.
         self._mxfp4_resident = True
+
+    def _adopt_frozen_weights(self, orig_module: GroupedExperts | GroupedExpertsDeepEP) -> None:
+        """Copy the weights of ``orig_module`` into this module, freeze it and pack the base projections."""
+        # These fresh parameters have no autograd history or optimizer references.
+        for name in self._MXFP4_BASE_NAMES:
+            getattr(self, name).data = _to_local(getattr(orig_module, name)).clone()
+        if self.expert_bias:
+            self.gate_up_proj_bias.data = _to_local(orig_module.gate_up_proj_bias).clone()
+            self.down_proj_bias.data = _to_local(orig_module.down_proj_bias).clone()
+        self.requires_grad_(False)
+        self._init_mxfp4_storage()
 
     @torch.no_grad()
     def _init_packed_placeholders(self) -> None:
@@ -272,14 +284,7 @@ class GroupedExpertsMXFP4(MXFP4ExpertStorageMixin, GroupedExperts):
         with torch.device(orig_module.gate_and_up_projs.device):
             super().__init__(orig_module.config, backend=None)
         self.use_torch_mm = orig_module.use_torch_mm
-        # These fresh parameters have no autograd history or optimizer references.
-        for name in self._MXFP4_BASE_NAMES:
-            getattr(self, name).data = _to_local(getattr(orig_module, name)).clone()
-        if self.expert_bias:
-            self.gate_up_proj_bias.data = _to_local(orig_module.gate_up_proj_bias).clone()
-            self.down_proj_bias.data = _to_local(orig_module.down_proj_bias).clone()
-        self.requires_grad_(False)
-        self._init_mxfp4_storage()
+        self._adopt_frozen_weights(orig_module)
 
 
 class GroupedExpertsDeepEPMXFP4(MXFP4ExpertStorageMixin, GroupedExpertsDeepEP):
@@ -298,38 +303,11 @@ class GroupedExpertsDeepEPMXFP4(MXFP4ExpertStorageMixin, GroupedExpertsDeepEP):
     def __init__(self, orig_module: GroupedExpertsDeepEP) -> None:
         """Adopt frozen weights, or create packed placeholders when the original is meta."""
         with torch.device(orig_module.gate_and_up_projs.device):
-            super().__init__(
-                orig_module.config,
-                backend=None,
-                dispatcher_backend=orig_module.dispatcher_backend,
-                dispatcher_num_sms=orig_module.dispatcher_num_sms,
-                dispatcher_share_token_dispatcher=orig_module.dispatcher_share_token_dispatcher,
-                dispatcher_async_dispatch=orig_module.dispatcher_async_dispatch,
-            )
-        self.nccl_ep = orig_module.nccl_ep
-        self.dispatcher_hybridep_permute_fusion = orig_module.dispatcher_hybridep_permute_fusion
-        self.dispatcher_hybridep_compact_routing = orig_module.dispatcher_hybridep_compact_routing
-        self.dispatcher_hybridep_num_sms_preprocessing = orig_module.dispatcher_hybridep_num_sms_preprocessing
-        self.dispatcher_hybridep_num_blocks_permute = orig_module.dispatcher_hybridep_num_blocks_permute
-        self.dispatcher_hybridep_num_blocks_unpermute = orig_module.dispatcher_hybridep_num_blocks_unpermute
-        self.dispatcher_hybridep_max_tokens_per_rank = orig_module.dispatcher_hybridep_max_tokens_per_rank
-        # Sync-free dispatch knobs (BackendConfig.dispatcher_capacity_factor / dispatcher_equal_token_counts) travel
-        # with the other HybridEP settings: the shared dispatcher is built from the first (wrapped) layer.
-        self.dispatcher_capacity_factor = orig_module.dispatcher_capacity_factor
-        self.dispatcher_equal_token_counts = orig_module.dispatcher_equal_token_counts
-        self.dispatch_rows_never_empty = orig_module.dispatch_rows_never_empty
-        # The combine cache (BackendConfig.dispatcher_recompute_cache) is read by the shared dispatcher's config as
-        # well: a frozen layer next to a LoRA one must carry the same mode, or the shared-manager check rejects the
-        # pair and an all-frozen conversion silently loses the request (review of #4395).
-        self.dispatcher_recompute_cache = orig_module.dispatcher_recompute_cache
-        # These fresh parameters have no autograd history or optimizer references.
-        for name in self._MXFP4_BASE_NAMES:
-            getattr(self, name).data = _to_local(getattr(orig_module, name)).clone()
-        if self.expert_bias:
-            self.gate_up_proj_bias.data = _to_local(orig_module.gate_up_proj_bias).clone()
-            self.down_proj_bias.data = _to_local(orig_module.down_proj_bias).clone()
-        self.requires_grad_(False)
-        self._init_mxfp4_storage()
+            super().__init__(orig_module.config, backend=None)
+        # A frozen layer next to a LoRA one must carry the same dispatcher settings, or the shared-manager check
+        # rejects the pair.
+        self._copy_dispatcher_settings(orig_module)
+        self._adopt_frozen_weights(orig_module)
 
 
 def apply_mxfp4_to_moe_experts(model: nn.Module) -> nn.Module:
@@ -427,16 +405,6 @@ class NVFP4ExpertStorageMixin(PackedParameterProvider):
         """Names of the packed codes, e4m3 block scales and fp32 row scales replacing base projection ``name``."""
         return name + "_nvfp4", name + "_scales", name + "_global"
 
-    def _validate_nvfp4_config(self) -> None:
-        """Reject execution modes that the packed expert computation does not implement."""
-        # DeepEP experts always use native grouped MM; only plain experts can select the loop backend.
-        if isinstance(self, GroupedExperts) and not self.use_torch_mm:
-            raise NotImplementedError(
-                "nvfp4-resident expert weights require the torch_mm experts backend (backend.experts='torch_mm'). "
-                "The per-expert loop has no packed variant; with DeepEP / HybridEP dispatch use "
-                "backend.dispatcher='deepep' or 'hybridep' together with backend.experts='torch_mm'."
-            )
-
     @classmethod
     def _packed_device(cls, experts: "NVFP4ExpertStorageMixin") -> torch.device:
         """Device of the packed codes of ``experts``."""
@@ -456,7 +424,7 @@ class NVFP4ExpertStorageMixin(PackedParameterProvider):
 
     def _adopt_nvfp4_storage(self, orig_module: "NVFP4ExpertStorageMixin") -> None:
         """Replace the unquantized bases with the packed parameters of ``orig_module``."""
-        self._validate_nvfp4_config()
+        _require_grouped_mm_backend(self, "nvfp4")
         for name in self._NVFP4_BASE_NAMES:
             packed, scales, global_scale = (
                 orig_module.get_parameter(param) for param in self.nvfp4_parameter_names(name)
@@ -472,7 +440,7 @@ class NVFP4ExpertStorageMixin(PackedParameterProvider):
         The parameters hold every routed expert in checkpoint orientation [experts, out, in] and are created on
         the default device of the calling context.
         """
-        self._validate_nvfp4_config()
+        _require_grouped_mm_backend(self, "nvfp4")
         cfg = self.config
         block = NVFP4_BLOCK_SIZE
         up_proj_dim = cfg.moe_inter_dim * 2 if self.is_gated else cfg.moe_inter_dim

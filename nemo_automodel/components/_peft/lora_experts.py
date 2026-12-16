@@ -21,7 +21,6 @@ from typing import ClassVar, Literal
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.distributed.tensor import DTensor
 
 from nemo_automodel.components.moe.experts import (
     GroupedExperts,
@@ -81,8 +80,21 @@ def _init_stacked_lora_A(lora_A: torch.Tensor, init_method: LoraAInitMethod | st
 
 
 class _ExpertLoRAProjections(_ExpertProjections):
-    """Expert projections with a LoRA term per expert; the base product comes from ``_base_mm``."""
+    """LoRA adapters on the frozen projections of routed experts: parameters, initialization and projections.
 
+    ``GroupedExpertsLoRA`` and ``GroupedExpertsDeepEPLoRA`` differ in the dispatch class they extend; what
+    concerns the adapters is here. The base product comes from ``_base_mm``.
+
+    Attributes:
+        lora_dim (int): Rank of the LoRA adapter.
+        scale (float): Scaling factor for the LoRA adapter (alpha / dim).
+        lora_gate_and_up_A (nn.Parameter): LoRA A matrix for gate and up projections.
+        lora_gate_and_up_B (nn.Parameter): LoRA B matrix for gate and up projections.
+        lora_down_A (nn.Parameter): LoRA A matrix for down projection.
+        lora_down_B (nn.Parameter): LoRA B matrix for down projection.
+    """
+
+    lora_dim: int
     scale: float
     lora_gate_and_up_A: nn.Parameter
     lora_gate_and_up_B: nn.Parameter
@@ -91,6 +103,79 @@ class _ExpertLoRAProjections(_ExpertProjections):
 
     _casts_bias_to_activation_dtype: ClassVar[bool] = False
     _placeholder_weights_after_down: ClassVar[bool] = True
+
+    def _init_adapter(
+        self,
+        orig_module: GroupedExperts | GroupedExpertsDeepEP,
+        lora_dim: int,
+        alpha: int,
+        lora_A_init_method: LoraAInitMethod | str,
+        lora_dtype: torch.dtype | str | None,
+    ) -> None:
+        """Take over the frozen weights of ``orig_module`` and create the adapters next to them.
+
+        Args:
+            orig_module: The experts that this module replaces.
+            lora_dim: Rank of the adapters.
+            alpha: LoRA scaling numerator; the adapters are scaled by ``alpha / lora_dim``.
+            lora_A_init_method: ``"xavier"`` or ``"kaiming"``.
+            lora_dtype: Dtype of the adapters; the dtype of the base projections when None.
+        """
+        self._share_base_projections(orig_module)
+        if self.expert_bias:
+            self.gate_up_proj_bias = orig_module.gate_up_proj_bias
+            self.down_proj_bias = orig_module.down_proj_bias
+
+        self.lora_dim = lora_dim
+        self.scale = alpha / lora_dim
+
+        # Freeze base weights
+        self.gate_and_up_projs.requires_grad = False
+        self.down_projs.requires_grad = False
+        if self.expert_bias:
+            assert self.gate_up_proj_bias is not None
+            assert self.down_proj_bias is not None
+            self.gate_up_proj_bias.requires_grad = False
+            self.down_proj_bias.requires_grad = False
+
+        if isinstance(lora_dtype, str):
+            lora_dtype = dtype_from_str(lora_dtype)
+        dtype = lora_dtype or self.gate_and_up_projs.dtype
+        device = self.gate_and_up_projs.device
+
+        config = self.config
+        experts, expert_dim, inter_dim = config.n_routed_experts, config.expert_dim, config.moe_inter_dim
+        up_proj_dim = inter_dim * 2 if self.is_gated else inter_dim
+
+        # LoRA weights for gate+up (or just up if non-gated) and down projections
+        self.lora_gate_and_up_A = nn.Parameter(torch.empty(experts, expert_dim, lora_dim, dtype=dtype, device=device))
+        self.lora_gate_and_up_B = nn.Parameter(torch.empty(experts, lora_dim, up_proj_dim, dtype=dtype, device=device))
+        self.lora_down_A = nn.Parameter(torch.empty(experts, inter_dim, lora_dim, dtype=dtype, device=device))
+        self.lora_down_B = nn.Parameter(torch.empty(experts, lora_dim, expert_dim, dtype=dtype, device=device))
+        self.init_lora_weights(lora_A_init_method)
+
+    def _share_base_projections(self, orig_module: GroupedExperts | GroupedExpertsDeepEP) -> None:
+        """Share the frozen base projections of ``orig_module``; a storage format with another base overrides this."""
+        self.gate_and_up_projs = orig_module.gate_and_up_projs
+        self.down_projs = orig_module.down_projs
+
+    @torch.no_grad
+    def init_lora_weights(self, init_method: LoraAInitMethod | str) -> None:
+        """Initialize LoRA weights.
+
+        IMPORTANT: This method is called by the PEFT framework's `_init_peft_adapters`
+        after the model is materialized from meta device to the target device. The method
+        name is critical - it serves as a hook for the framework.
+        Do not rename or remove this method.
+
+        Args:
+            init_method (str): Initialization method ('xavier' or 'kaiming').
+        """
+        _init_stacked_lora_A(self.lora_gate_and_up_A, init_method)
+        _init_stacked_lora_A(self.lora_down_A, init_method)
+
+        nn.init.zeros_(self.lora_gate_and_up_B)
+        nn.init.zeros_(self.lora_down_B)
 
     def _lora_factors(self, name: ProjectionName, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
         """Return A [local_experts, in_dim, rank] and B [local_experts, rank, out_dim] of projection ``name``.
@@ -133,29 +218,9 @@ class GroupedExpertsLoRA(_ExpertLoRAProjections, GroupedExperts):
     """
     GroupedExperts + LoRA.
 
-    This class wraps `GroupedExperts` to apply LoRA to the expert weights.
-
-    Attributes:
-        lora_dim (int): Rank of the LoRA adapter.
-        scale (float): Scaling factor for the LoRA adapter (alpha / dim).
-        lora_gate_and_up_A (nn.Parameter): LoRA A matrix for gate and up projections.
-        lora_gate_and_up_B (nn.Parameter): LoRA B matrix for gate and up projections.
-        lora_down_A (nn.Parameter): LoRA A matrix for down projection.
-        lora_down_B (nn.Parameter): LoRA B matrix for down projection.
+    This class wraps `GroupedExperts` to apply LoRA to the expert weights. The adapter attributes are those of
+    ``_ExpertLoRAProjections``.
     """
-
-    lora_dim: int
-    scale: float
-    lora_gate_and_up_A: nn.Parameter
-    lora_gate_and_up_B: nn.Parameter
-    lora_down_A: nn.Parameter
-    lora_down_B: nn.Parameter
-    use_torch_mm: bool
-    expert_activation_grouped: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
-    gate_and_up_projs: nn.Parameter | DTensor
-    down_projs: nn.Parameter | DTensor
-    gate_up_proj_bias: nn.Parameter | DTensor | None
-    down_proj_bias: nn.Parameter | DTensor | None
 
     def __init__(
         self,
@@ -168,94 +233,10 @@ class GroupedExpertsLoRA(_ExpertLoRAProjections, GroupedExperts):
         # Build the wrapper without allocating another full set of expert weights.
         with torch.device("meta"):
             super().__init__(orig_module.config)
-
-        self._share_base_projections(orig_module)
         self.expert_activation_grouped = orig_module.expert_activation_grouped
-
-        if self.expert_bias:
-            self.gate_up_proj_bias = orig_module.gate_up_proj_bias
-            self.down_proj_bias = orig_module.down_proj_bias
-
         # Copy backend setting from original (super().__init__ defaults to False without backend)
         self.use_torch_mm = orig_module.use_torch_mm
-
-        GroupedExpertsLoRA._init_adapter(
-            self,
-            lora_dim=lora_dim,
-            alpha=alpha,
-            lora_A_init_method=lora_A_init_method,
-            lora_dtype=lora_dtype,
-        )
-
-    def _share_base_projections(self, orig_module: GroupedExperts) -> None:
-        """Share the frozen base projections of ``orig_module``; subclasses with another base storage override this."""
-        self.gate_and_up_projs = orig_module.gate_and_up_projs
-        self.down_projs = orig_module.down_projs
-
-    @staticmethod
-    def _init_adapter(
-        obj: GroupedExpertsLoRA,
-        lora_dim: int = 8,
-        alpha: int = 32,
-        lora_A_init_method: LoraAInitMethod | str = "xavier",
-        lora_dtype: torch.dtype | str | None = None,
-    ) -> None:
-        obj.lora_dim = lora_dim
-        obj.scale = alpha / lora_dim
-
-        # Freeze base weights
-        obj.gate_and_up_projs.requires_grad = False
-        obj.down_projs.requires_grad = False
-        if obj.expert_bias:
-            assert obj.gate_up_proj_bias is not None
-            assert obj.down_proj_bias is not None
-            obj.gate_up_proj_bias.requires_grad = False
-            obj.down_proj_bias.requires_grad = False
-
-        # Determine dtype
-        if isinstance(lora_dtype, str):
-            lora_dtype = dtype_from_str(lora_dtype)
-        dtype = lora_dtype or obj.gate_and_up_projs.dtype
-        device = obj.gate_and_up_projs.device
-
-        up_proj_dim = obj.config.moe_inter_dim * 2 if obj.is_gated else obj.config.moe_inter_dim
-        expert_dim = obj.config.expert_dim
-
-        # LoRA weights for gate+up (or just up if non-gated) and down projections
-        obj.lora_gate_and_up_A = nn.Parameter(
-            torch.empty(obj.n_routed_experts, expert_dim, lora_dim, dtype=dtype, device=device)
-        )
-        obj.lora_gate_and_up_B = nn.Parameter(
-            torch.empty(obj.n_routed_experts, lora_dim, up_proj_dim, dtype=dtype, device=device)
-        )
-
-        obj.lora_down_A = nn.Parameter(
-            torch.empty(obj.n_routed_experts, obj.config.moe_inter_dim, lora_dim, dtype=dtype, device=device)
-        )
-        obj.lora_down_B = nn.Parameter(
-            torch.empty(obj.n_routed_experts, lora_dim, expert_dim, dtype=dtype, device=device)
-        )
-
-        # Initialize LoRA weights
-        GroupedExpertsLoRA.init_lora_weights(obj, lora_A_init_method)
-
-    @torch.no_grad
-    def init_lora_weights(self, init_method: LoraAInitMethod | str) -> None:
-        """Initialize LoRA weights.
-
-        IMPORTANT: This method is called by the PEFT framework's `_init_peft_adapters`
-        after the model is materialized from meta device to the target device. The method
-        name is critical - it serves as a hook for the framework.
-        Do not rename or remove this method.
-
-        Args:
-            init_method (str): Initialization method ('xavier' or 'kaiming').
-        """
-        _init_stacked_lora_A(self.lora_gate_and_up_A, init_method)
-        _init_stacked_lora_A(self.lora_down_A, init_method)
-
-        nn.init.zeros_(self.lora_gate_and_up_B)
-        nn.init.zeros_(self.lora_down_B)
+        self._init_adapter(orig_module, lora_dim, alpha, lora_A_init_method, lora_dtype)
 
     def materialize_effective_weights(self) -> tuple[torch.Tensor, torch.Tensor]:
         """Return the grouped expert weights with the LoRA updates folded in.
@@ -375,44 +356,11 @@ class GroupedExpertsDeepEPLoRA(_ExpertLoRAProjections, GroupedExpertsDeepEP):
     """
     GroupedExpertsDeepEP + LoRA.
 
-    This class wraps `GroupedExpertsDeepEP` to apply LoRA to the expert weights using DeepEP kernels.
-
-    Attributes:
-        lora_dim (int): Rank of the LoRA adapter.
-        scale (float): Scaling factor for the LoRA adapter (alpha / dim).
-        lora_gate_and_up_A (nn.Parameter): LoRA A matrix for gate and up projections.
-        lora_gate_and_up_B (nn.Parameter): LoRA B matrix for gate and up projections.
-        lora_down_A (nn.Parameter): LoRA A matrix for down projection.
-        lora_down_B (nn.Parameter): LoRA B matrix for down projection.
+    This class wraps `GroupedExpertsDeepEP` to apply LoRA to the expert weights using DeepEP kernels. The adapter
+    attributes are those of ``_ExpertLoRAProjections``.
     """
 
-    lora_dim: int
-    scale: float
-    lora_gate_and_up_A: nn.Parameter
-    lora_gate_and_up_B: nn.Parameter
-    lora_down_A: nn.Parameter
-    lora_down_B: nn.Parameter
     _expert_mlp = GroupedExpertsDeepEP._projected_expert_mlp  # the adapter rules out the dense fast paths
-
-    dispatcher_hybridep_permute_fusion: bool
-    dispatcher_hybridep_compact_routing: bool
-    dispatcher_hybridep_num_sms_preprocessing: int | None
-    dispatcher_hybridep_num_blocks_permute: int | None
-    dispatcher_hybridep_num_blocks_unpermute: int | None
-    dispatcher_hybridep_max_tokens_per_rank: int | None
-    dispatcher_capacity_factor: float | None
-    dispatcher_equal_token_counts: bool
-    dispatch_rows_never_empty: bool
-    dispatcher_recompute_cache: str
-    n_routed_experts: int
-    ep_size: int
-    ep_rank: int
-    use_mxfp8: bool
-    expert_activation: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
-    gate_and_up_projs: nn.Parameter | DTensor
-    down_projs: nn.Parameter | DTensor
-    gate_up_proj_bias: nn.Parameter | DTensor | None
-    down_proj_bias: nn.Parameter | DTensor | None
 
     def __init__(
         self,
@@ -422,116 +370,15 @@ class GroupedExpertsDeepEPLoRA(_ExpertLoRAProjections, GroupedExpertsDeepEP):
         lora_A_init_method: LoraAInitMethod | str = "xavier",
         lora_dtype: torch.dtype | str | None = None,
     ) -> None:
-        # Preserve the existing base storage, including its dtype and device.
+        # Build the wrapper without allocating another full set of expert weights.
         with torch.device("meta"):
-            super().__init__(
-                orig_module.config,
-                dispatcher_backend=orig_module.dispatcher_backend,
-                dispatcher_num_sms=orig_module.dispatcher_num_sms,
-                dispatcher_share_token_dispatcher=orig_module.dispatcher_share_token_dispatcher,
-                dispatcher_async_dispatch=orig_module.dispatcher_async_dispatch,
-            )
-        self.nccl_ep = orig_module.nccl_ep
-        self.dispatcher_hybridep_permute_fusion = orig_module.dispatcher_hybridep_permute_fusion
-        self.dispatcher_hybridep_compact_routing = orig_module.dispatcher_hybridep_compact_routing
-        self.dispatcher_hybridep_num_sms_preprocessing = orig_module.dispatcher_hybridep_num_sms_preprocessing
-        self.dispatcher_hybridep_num_blocks_permute = orig_module.dispatcher_hybridep_num_blocks_permute
-        self.dispatcher_hybridep_num_blocks_unpermute = orig_module.dispatcher_hybridep_num_blocks_unpermute
-        self.dispatcher_hybridep_max_tokens_per_rank = orig_module.dispatcher_hybridep_max_tokens_per_rank
-        # Sync-free dispatch knobs (BackendConfig.dispatcher_capacity_factor / dispatcher_equal_token_counts) travel
-        # with the other HybridEP settings: the shared dispatcher is built from the first (wrapped) layer.
-        self.dispatcher_capacity_factor = orig_module.dispatcher_capacity_factor
-        self.dispatcher_equal_token_counts = orig_module.dispatcher_equal_token_counts
-        self.dispatch_rows_never_empty = orig_module.dispatch_rows_never_empty
-        # The combine cache (BackendConfig.dispatcher_recompute_cache) is read by the shared dispatcher's config as
-        # well: the replacement must carry it, or the requested mode silently reverts to "none" (review of #4395).
-        self.dispatcher_recompute_cache = orig_module.dispatcher_recompute_cache
-
-        self._share_base_projections(orig_module)
+            super().__init__(orig_module.config)
+        self._copy_dispatcher_settings(orig_module)
         self.expert_activation = orig_module.expert_activation
-
-        if self.expert_bias:
-            self.gate_up_proj_bias = orig_module.gate_up_proj_bias
-            self.down_proj_bias = orig_module.down_proj_bias
-
         # Copy DeepEP state from orig_module (set by init_token_dispatcher, not __init__)
         self.n_routed_experts = getattr(orig_module, "n_routed_experts", self.config.n_routed_experts)
         self.ep_size = getattr(orig_module, "ep_size", 1)
         self.ep_rank = getattr(orig_module, "ep_rank", 0)
         self.token_dispatcher = getattr(orig_module, "token_dispatcher", None)
         self.use_mxfp8 = getattr(orig_module, "use_mxfp8", False)
-
-        GroupedExpertsDeepEPLoRA._init_adapter(
-            self,
-            lora_dim=lora_dim,
-            alpha=alpha,
-            lora_A_init_method=lora_A_init_method,
-            lora_dtype=lora_dtype,
-        )
-
-    def _share_base_projections(self, orig_module: GroupedExpertsDeepEP) -> None:
-        """Share the frozen base projections of ``orig_module``; subclasses with another base storage override this."""
-        self.gate_and_up_projs = orig_module.gate_and_up_projs
-        self.down_projs = orig_module.down_projs
-
-    @staticmethod
-    def _init_adapter(
-        obj: GroupedExpertsDeepEPLoRA,
-        lora_dim: int = 8,
-        alpha: int = 32,
-        lora_A_init_method: LoraAInitMethod | str = "xavier",
-        lora_dtype: torch.dtype | str | None = None,
-    ) -> None:
-        obj.lora_dim = lora_dim
-        obj.scale = alpha / lora_dim
-
-        obj.gate_and_up_projs.requires_grad = False
-        obj.down_projs.requires_grad = False
-        if obj.expert_bias:
-            assert obj.gate_up_proj_bias is not None
-            assert obj.down_proj_bias is not None
-            obj.gate_up_proj_bias.requires_grad = False
-            obj.down_proj_bias.requires_grad = False
-
-        if isinstance(lora_dtype, str):
-            lora_dtype = dtype_from_str(lora_dtype)
-        dtype = lora_dtype or obj.gate_and_up_projs.dtype
-        device = obj.gate_and_up_projs.device
-
-        up_proj_dim = obj.config.moe_inter_dim * 2 if obj.is_gated else obj.config.moe_inter_dim
-        expert_dim = obj.config.expert_dim
-
-        # LoRA weights
-        obj.lora_gate_and_up_A = nn.Parameter(
-            torch.empty(obj.config.n_routed_experts, expert_dim, lora_dim, dtype=dtype, device=device)
-        )
-        obj.lora_gate_and_up_B = nn.Parameter(
-            torch.empty(obj.config.n_routed_experts, lora_dim, up_proj_dim, dtype=dtype, device=device)
-        )
-
-        obj.lora_down_A = nn.Parameter(
-            torch.empty(obj.config.n_routed_experts, obj.config.moe_inter_dim, lora_dim, dtype=dtype, device=device)
-        )
-        obj.lora_down_B = nn.Parameter(
-            torch.empty(obj.config.n_routed_experts, lora_dim, expert_dim, dtype=dtype, device=device)
-        )
-
-        GroupedExpertsDeepEPLoRA.init_lora_weights(obj, lora_A_init_method)
-
-    @torch.no_grad
-    def init_lora_weights(self, init_method: LoraAInitMethod | str) -> None:
-        """Initialize LoRA weights.
-
-        IMPORTANT: This method is called by the PEFT framework's `_init_peft_adapters`
-        after the model is materialized from meta device to the target device. The method
-        name is critical - it serves as a hook for the framework.
-        Do not rename or remove this method.
-
-        Args:
-            init_method (str): Initialization method ('xavier' or 'kaiming').
-        """
-        _init_stacked_lora_A(self.lora_gate_and_up_A, init_method)
-        _init_stacked_lora_A(self.lora_down_A, init_method)
-
-        nn.init.zeros_(self.lora_gate_and_up_B)
-        nn.init.zeros_(self.lora_down_B)
+        self._init_adapter(orig_module, lora_dim, alpha, lora_A_init_method, lora_dtype)

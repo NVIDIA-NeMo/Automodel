@@ -781,6 +781,8 @@ class _ExpertProjections:
 
     config: MoEConfig
     use_mxfp8: bool
+    expert_bias: bool
+    is_gated: bool
     gate_and_up_projs: nn.Parameter | DTensor
     down_projs: nn.Parameter | DTensor
     gate_up_proj_bias: nn.Parameter | DTensor | None
@@ -801,6 +803,30 @@ class _ExpertProjections:
     # DeepEP dispatch, rank without rows: whether the placeholder runs the dispatched zero rows (which keeps
     # the dispatch backward) or a zeroed row of the local input.
     _empty_rank_runs_dispatched_rows: ClassVar[bool] = True
+
+    def _create_projections(self) -> None:
+        """Allocate the unquantized projections and, with ``config.expert_bias``, their biases; all uninitialised.
+
+        The gate/up projection is [experts, expert_dim, 2 * inter_dim] for a gated activation (SwiGLU,
+        Quick-GEGLU) and [experts, expert_dim, inter_dim] otherwise (ReLU squared); the down projection is
+        [experts, inter_dim, expert_dim]; the biases are [experts, out_dim] of their projection.
+        """
+        config = self.config
+        experts, expert_dim, inter_dim, dtype = (
+            config.n_routed_experts,
+            config.expert_dim,
+            config.moe_inter_dim,
+            config.dtype,
+        )
+        up_proj_dim = inter_dim * 2 if self.is_gated else inter_dim
+        self.gate_and_up_projs = nn.Parameter(torch.empty(experts, expert_dim, up_proj_dim, dtype=dtype))
+        self.down_projs = nn.Parameter(torch.empty(experts, inter_dim, expert_dim, dtype=dtype))
+        if self.expert_bias:
+            self.gate_up_proj_bias = nn.Parameter(torch.empty(experts, up_proj_dim, dtype=dtype))
+            self.down_proj_bias = nn.Parameter(torch.empty(experts, expert_dim, dtype=dtype))
+        else:
+            self.gate_up_proj_bias = None
+            self.down_proj_bias = None
 
     def _ep_mesh_carrier(self) -> torch.Tensor:
         """Return the parameter whose DTensor placement gives the expert-parallel mesh of local dispatch."""
@@ -930,26 +956,7 @@ class GroupedExperts(_ExpertProjections, TransposedMatrixModule, nn.Module):
         if backend is not None and backend.compile_router_weight:
             _compile_router_weight_cores()
 
-        # Allocate projection tensor - size depends on whether activation is gated
-        # Gated (SwiGLU, Quick-GEGLU): [n_experts, dim, 2*inter_dim]
-        # Non-gated (ReLU²): [n_experts, dim, inter_dim]
-        up_proj_dim = config.moe_inter_dim * 2 if self.is_gated else config.moe_inter_dim
-        self.gate_and_up_projs = nn.Parameter(
-            torch.empty(config.n_routed_experts, config.expert_dim, up_proj_dim, dtype=config.dtype)
-        )
-
-        self.down_projs = nn.Parameter(
-            torch.empty(config.n_routed_experts, config.moe_inter_dim, config.expert_dim, dtype=config.dtype)
-        )
-
-        if self.expert_bias:
-            self.gate_up_proj_bias = nn.Parameter(torch.empty(config.n_routed_experts, up_proj_dim, dtype=config.dtype))
-            self.down_proj_bias = nn.Parameter(
-                torch.empty(config.n_routed_experts, config.expert_dim, dtype=config.dtype)
-            )
-        else:
-            self.gate_up_proj_bias = None
-            self.down_proj_bias = None
+        self._create_projections()
 
         self.expert_activation_grouped = get_expert_activation_for_deepep(config)
 
@@ -1713,29 +1720,35 @@ class GroupedExpertsDeepEP(_ExpertProjections, TransposedMatrixModule, nn.Module
                 "leave it at None (blocking HybridEP dispatch) for this model."
             )
 
-        # Allocate projection tensor - size depends on whether activation is gated
-        # Gated (SwiGLU, Quick-GEGLU): [n_experts, dim, 2*inter_dim]
-        # Non-gated (ReLU²): [n_experts, dim, inter_dim]
-        up_proj_dim = config.moe_inter_dim * 2 if self.is_gated else config.moe_inter_dim
-        self.gate_and_up_projs = nn.Parameter(
-            torch.empty(config.n_routed_experts, config.expert_dim, up_proj_dim, dtype=config.dtype)
-        )
-
-        self.down_projs = nn.Parameter(
-            torch.empty(config.n_routed_experts, config.moe_inter_dim, config.expert_dim, dtype=config.dtype)
-        )
-
-        if self.expert_bias:
-            self.gate_up_proj_bias = nn.Parameter(torch.empty(config.n_routed_experts, up_proj_dim, dtype=config.dtype))
-            self.down_proj_bias = nn.Parameter(
-                torch.empty(config.n_routed_experts, config.expert_dim, dtype=config.dtype)
-            )
-        else:
-            self.gate_up_proj_bias = None
-            self.down_proj_bias = None
+        self._create_projections()
 
         self.token_dispatcher = None
         self.expert_activation = get_expert_activation_for_deepep(config)
+
+    def _copy_dispatcher_settings(self, orig_module: "GroupedExpertsDeepEP") -> None:
+        """Take over the dispatcher settings of ``orig_module``, the experts that this module replaces.
+
+        A replacement (a LoRA wrapper, frozen packed experts) is constructed without a ``BackendConfig``. The
+        shared dispatcher is built from the first layer and checked against the others, so every setting has
+        to travel with the replacement, or the requested mode silently reverts to its default (review of #4395).
+        """
+        self.dispatcher_backend = orig_module.dispatcher_backend
+        self.dispatcher_num_sms = orig_module.dispatcher_num_sms
+        self.dispatcher_share_token_dispatcher = orig_module.dispatcher_share_token_dispatcher
+        self.dispatcher_async_dispatch = orig_module.dispatcher_async_dispatch
+        self.nccl_ep = orig_module.nccl_ep
+        self.dispatcher_hybridep_permute_fusion = orig_module.dispatcher_hybridep_permute_fusion
+        self.dispatcher_hybridep_compact_routing = orig_module.dispatcher_hybridep_compact_routing
+        self.dispatcher_hybridep_num_sms_preprocessing = orig_module.dispatcher_hybridep_num_sms_preprocessing
+        self.dispatcher_hybridep_num_blocks_permute = orig_module.dispatcher_hybridep_num_blocks_permute
+        self.dispatcher_hybridep_num_blocks_unpermute = orig_module.dispatcher_hybridep_num_blocks_unpermute
+        self.dispatcher_hybridep_max_tokens_per_rank = orig_module.dispatcher_hybridep_max_tokens_per_rank
+        # Sync-free dispatch knobs: BackendConfig.dispatcher_capacity_factor / dispatcher_equal_token_counts.
+        self.dispatcher_capacity_factor = orig_module.dispatcher_capacity_factor
+        self.dispatcher_equal_token_counts = orig_module.dispatcher_equal_token_counts
+        self.dispatch_rows_never_empty = orig_module.dispatch_rows_never_empty
+        # The combine cache: BackendConfig.dispatcher_recompute_cache.
+        self.dispatcher_recompute_cache = orig_module.dispatcher_recompute_cache
 
     def init_token_dispatcher(self, ep_mesh: DeviceMesh, max_num_local_experts: int | None = None) -> None:
         self.ep_size = ep_mesh.size()
