@@ -331,6 +331,16 @@ def collate_fn_video(batch: List[Dict], model_type: str = "wan") -> Dict:
     resolutions = [tuple(item["bucket_resolution"].tolist()) for item in batch]
     assert len(set(resolutions)) == 1, f"Mixed resolutions in batch: {set(resolutions)}"
 
+    # Latents are [B, C, T, H, W]; clips with different latent frame counts cannot share a batch.
+    # TextToVideoDataset buckets samples by the num_frames recorded in the cache, so this only fires on caches or
+    # samplers that do not.
+    latent_frames = sorted({item["video_latents"].shape[2] for item in batch})
+    if len(latent_frames) > 1:
+        raise ValueError(
+            f"Mixed latent frame counts in batch: {latent_frames}. Batch video samples by num_frames "
+            "(TextToVideoDataset buckets them by the num_frames recorded in the cache metadata)."
+        )
+
     video_latents = torch.cat([item["video_latents"] for item in batch], dim=0)
     text_embeddings = torch.cat([item["text_embeddings"] for item in batch], dim=0)
 

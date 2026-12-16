@@ -28,9 +28,9 @@ VIDEO_OPTIONAL_FIELDS = (
     "text_mask_2",
     "image_embeds",
     # LTX-2 dual-stream cache keys: audio latents [1, 8, L, 16] and the
-    # audio-stream text conditioning [1, T, D_a]. L is constant across a
-    # dataset preprocessed with a fixed num_frames, so torch.cat collation
-    # in collate_optional_video_fields stays valid.
+    # audio-stream text conditioning [1, T, D_a]. L follows the clip's
+    # num_frames, and the dataset buckets samples by num_frames, so torch.cat
+    # collation in collate_optional_video_fields stays valid.
     "audio_latents",
     "audio_text_embeddings",
 )
