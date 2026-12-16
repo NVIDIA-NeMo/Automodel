@@ -14,6 +14,8 @@
 
 import pytest
 from datasets import Dataset
+from tokenizers import Tokenizer, models, pre_tokenizers
+from transformers import PreTrainedTokenizerFast
 
 import nemo_automodel.components.datasets.llm.squad as mqd
 from nemo_automodel.components.datasets.lazy_mapped_dataset import LazyMappedDataset
@@ -242,6 +244,32 @@ def test_chat_template_path():
     if "loss_mask" in row:
         assert sum(row["loss_mask"][:response_start]) == 0
         assert sum(row["loss_mask"][response_start:]) == len(row["loss_mask"][response_start:])
+
+
+def test_generation_prompt_masking():
+    """Keep the answer and EOS supervised when the template supplies an empty reasoning block."""
+    vocab = {"unk": 0, "assistant": 1, "<think></think>": 2, "round": 3, "eos": 4, "pad": 5}
+    backend = Tokenizer(models.WordLevel(vocab, unk_token="unk"))
+    backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tok = PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="eos", pad_token="pad")
+    tok.chat_template = (
+        "{{ messages[0].content }} "
+        "{% if add_generation_prompt or messages|length > 1 %}assistant <think></think> {% endif %}"
+        "{% if messages|length > 1 %}{{ messages[1].content }} {{ eos_token }}{% endif %}"
+    )
+    default = make_squad_dataset(tok)[0]
+    legacy = mqd.SquadConfig(mask_generation_prompt=False).build(tokenizer=tok)[0]
+
+    assert default == mqd.SquadConfig().build(tokenizer=tok)[0]
+    assert legacy == make_squad_dataset(tok, mask_generation_prompt=False)[0]
+    assert default["input_ids"] == legacy["input_ids"]
+    assert [label for label in default["labels"] if label != -100] == [3, 4]
+    assert [label for label in legacy["labels"] if label != -100] == [1, 2, 3, 4]
+
+
+def test_plain_prompt_ignores_generation_prompt_mask():
+    tok = DummyTokenizer()
+    assert make_squad_dataset(tok)[0] == make_squad_dataset(tok, mask_generation_prompt=False)[0]
 
 
 def test_chat_template_override_path(tmp_path):
