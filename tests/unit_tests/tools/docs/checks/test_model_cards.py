@@ -328,6 +328,8 @@ def test_model_catalog_preserves_frontmatter_scalar_with_delimiter(tmp_path: Pat
 
     models, _, pages = _load_model_doc_catalog(tmp_path / "docs")
 
+    if family:
+        _validate_model_card_recipe_identity(tmp_path, card)
     assert set(models) == {"org/Embed-1B"}
     assert len(pages) == 1
     assert pages[0].docs_page == "/model-coverage/embedding-models/org/Embed"
@@ -367,7 +369,45 @@ def test_family_checkpoint_links_match_complete_decoded_segments(
     if accepted:
         assert checkpoint_links(document) == {"org/Embed-1B"}
         assert family_checkpoints(card) == {"org/Embed-1B"}
+        _validate_model_card_recipe_identity(tmp_path, card)
     else:
         assert "org/Embed-1B" not in checkpoint_links(document)
         with pytest.raises(ValueError, match="exact HF link"):
             family_checkpoints(card)
+
+
+@pytest.mark.parametrize("mutation", [None, "source", "publisher", "title", "slug", "recipe", "no_recipe", "ngc", "family"])
+def test_local_checkpoint_card_requires_consistent_identity_and_local_recipes(
+    tmp_path: Path, mutation: str | None
+) -> None:
+    recipe = tmp_path / "examples/model.yaml"
+    recipe.parent.mkdir()
+    recipe.write_text(
+        "model:\n  pretrained_model_name_or_path: "
+        + ("another/checkpoint" if mutation == "recipe" else "${oc.env:CHECKPOINT}")
+        + "\n"
+    )
+    document = (
+        '---\ntitle: "Example"\n'
+        "slug: model-coverage/large-language-models/amazon/example\n"
+        "checkpoint_source: local\ncheckpoint_publisher: amazon\n---\n"
+    )
+    if mutation != "no_recipe":
+        document += "[Recipe](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/model.yaml)\n"
+    replacements = {
+        "source": ("checkpoint_source: local", "checkpoint_source: unknown"),
+        "publisher": ("checkpoint_publisher: amazon", "checkpoint_publisher: null"),
+        "title": ('title: "Example"', 'title: "Different"'),
+        "slug": ("/amazon/example", "/other/example"),
+        "family": ("---\n[Recipe]", "checkpoints: [amazon/Example-1B]\n---\nhttps://huggingface.co/amazon/Example-1B\n[Recipe]"),
+        "ngc": ("checkpoint_source: local", "checkpoint_source: local\nngc_checkpoint: 123/team/Example:v1"),
+    }
+    if mutation in replacements:
+        document = document.replace(*replacements[mutation])
+    card = tmp_path / "example.mdx"
+    card.write_text(document)
+    if mutation is None:
+        _validate_model_card_recipe_identity(tmp_path, card)
+    else:
+        with pytest.raises(ValueError):
+            _validate_model_card_recipe_identity(tmp_path, card)

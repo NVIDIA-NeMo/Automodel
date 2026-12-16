@@ -424,6 +424,26 @@ def test_flex_qsa_empty_route_rows_have_zero_output_and_gradients() -> None:
         assert torch.count_nonzero(tensor.grad) == 0
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="FlexAttention requires CUDA")
+@pytest.mark.parametrize("query_length", [64, 127])
+def test_flex_qsa_handles_query_lengths_below_one_sparse_block(query_length: int) -> None:
+    # 16 query heads over 2 KV heads (Qwen4-35B-A3B): below 128 queries FlexAttention would pick its decode
+    # kernel, whose query tile does not divide the 128-row sparse block.
+    torch.manual_seed(47)
+    query = torch.randn(1, query_length, 16, 16, device="cuda", dtype=torch.bfloat16)
+    key = torch.randn(1, query_length, 2, 16, device="cuda", dtype=torch.bfloat16)
+    value = torch.randn(1, query_length, 2, 16, device="cuda", dtype=torch.bfloat16)
+    positions = torch.arange(query_length, device="cuda")
+    causal = positions.expand(query_length, query_length)
+    selected = torch.where(causal <= positions[:, None], causal, -1).to(torch.int32)[None]
+
+    output = flex_sparse_gqa_attention(query, key, value, selected)
+
+    expected = gathered_qsa_gqa_attention(query.float(), key.float(), value.float(), selected)
+    relative_l2 = torch.linalg.vector_norm(output.float() - expected) / torch.linalg.vector_norm(expected)
+    assert relative_l2 <= 0.02, f"relative_l2={relative_l2.item()}"
+
+
 @pytest.mark.parametrize("attn_backend", ["flex", "fa4"])
 def test_qsa_sparse_backend_bypasses_generic_parent_initializer(attn_backend: str) -> None:
     backend = BackendConfig(

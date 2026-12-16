@@ -559,7 +559,7 @@ def test_make_cp_batch_for_te_basic(monkeypatch):
     # Mock at the module level where it's imported
     import sys
 
-    sys.modules["transformer_engine_torch"] = MockTex
+    monkeypatch.setitem(sys.modules, "transformer_engine_torch", MockTex)
 
     monkeypatch.setattr(torch.distributed, "get_rank", mock_get_rank)
 
@@ -608,7 +608,7 @@ def test_make_cp_batch_for_te_multi_chunk(monkeypatch):
 
     import sys
 
-    sys.modules["transformer_engine_torch"] = MockTex
+    monkeypatch.setitem(sys.modules, "transformer_engine_torch", MockTex)
     monkeypatch.setattr(torch.distributed, "get_rank", lambda group=None: 0)
 
     result = _cu.make_cp_batch_for_te(cp_mesh=cp_mesh, batch=batch, num_chunks=2)
@@ -634,7 +634,7 @@ def test_shard_thd_chunk_skips_missing_padding_mask(monkeypatch):
 
     import sys
 
-    sys.modules["transformer_engine_torch"] = MockTex
+    monkeypatch.setitem(sys.modules, "transformer_engine_torch", MockTex)
 
     monkeypatch.setattr(torch.distributed, "get_rank", mock_get_rank)
 

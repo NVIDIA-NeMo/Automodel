@@ -798,9 +798,12 @@ checkpoint:
 `epoch_*_step_*` checkpoint directory if the pointer is not usable. An explicit restore target, including `LATEST`,
 is authoritative: NeMo AutoModel warns about an incompatibility but still restores the selected checkpoint. If
 `checkpoint.restore_from` is omitted, NeMo AutoModel selects the latest candidate and resumes only when that candidate is
-compatible. It does not continue scanning older checkpoints when the newest candidate is incompatible. Use a new or
-empty `checkpoint_dir` for fresh experiments, and rotate or clear `training.jsonl` and `validation.jsonl` if you do
-not want logs from multiple runs appended together.
+compatible. When the root's `LATEST` points to another model's subdirectory, the original run can still resume from a
+compatible checkpoint directly in the root. A run without a compatible checkpoint starts fresh in a subdirectory named
+after the model. A startup warning gives the path, and relaunching the run resumes from that subdirectory. Each published
+save updates `LATEST` in both directories. Its `training.jsonl` and `validation.jsonl` stay in
+`checkpoint_dir`. Use a new or empty `checkpoint_dir` for fresh experiments, and rotate or clear `training.jsonl` and
+`validation.jsonl` if you do not want logs from multiple runs appended together.
 
 When `checkpoint.is_async: true`, the `LATEST` symlink can lag the most recent write at job end. For final mining,
 export, or evaluation workflows, prefer the explicit `epoch_*_step_*` checkpoint directory or keep async checkpointing

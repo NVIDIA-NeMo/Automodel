@@ -68,6 +68,8 @@ def family_checkpoints(path: Path) -> set[str]:
     metadata = yaml.safe_load(document[4:closing]) or {}
     if "checkpoints" not in metadata:
         return set()
+    if metadata.get("checkpoint_source") is not None:
+        raise ValueError(f"{path}: checkpoint_source cannot be combined with a Hugging Face checkpoint family")
     checkpoints = metadata["checkpoints"]
     title = metadata.get("title", "")
     if (

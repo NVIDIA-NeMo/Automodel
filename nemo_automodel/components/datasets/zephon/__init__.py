@@ -20,12 +20,14 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from nemo_automodel.components.datasets.zephon.config import (
         ZephonDataloaderConfig,
+        ZephonInstructionDatasetConfig,
         ZephonPretokenizedTextDatasetConfig,
         ZephonTextDatasetConfig,
     )
 
 __all__ = [
     "ZephonDataloaderConfig",
+    "ZephonInstructionDatasetConfig",
     "ZephonPretokenizedTextDatasetConfig",
     "ZephonTextDatasetConfig",
 ]

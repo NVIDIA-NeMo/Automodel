@@ -207,6 +207,11 @@ def _validate_provider_sections(repo_root: Path) -> None:
                 family_ids = family_checkpoints(model_path)
                 if family_ids:
                     canonical_publishers = {checkpoint.split("/", 1)[0] for checkpoint in family_ids}
+                metadata = yaml.safe_load(document[4:].partition("\n---\n")[0])
+                if metadata.get("checkpoint_source") == "local":
+                    publisher = metadata.get("checkpoint_publisher")
+                    if isinstance(publisher, str) and publisher:
+                        canonical_publishers.add(publisher)
                 if not canonical_publishers:
                     offenders.append(f"{path}: URL model ID {model_id!r} is not linked by the card")
                 expected_publisher = PROVIDER_ORGS.get(provider_slug)

@@ -91,3 +91,4 @@ ci:
   perf_testing:
     schedule: disabled
     fake_balanced_gate: true
+    warmup_steps: 10

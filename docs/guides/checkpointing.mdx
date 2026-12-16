@@ -383,6 +383,10 @@ automodel --nproc-per-node=2 examples/llm_finetune/llama3_2/llama3_2_1b_squad.ya
 ...
 ```
 
+Automatic detection compares the model path and architecture settings in the config and checks whether both runs use PEFT. For speculative decoding, it also compares the target model, draft recipe, and draft architecture settings. If the latest checkpoint belongs to a different model, the new run starts fresh and saves its checkpoints in a subdirectory such as `checkpoints/Qwen3-8B-1a2b3c4d/`. A startup warning names the subdirectory, and relaunching the same run resumes from it. If the configured root's `LATEST` points to another model's subdirectory, the original run can still resume from a compatible checkpoint directly in the root.
+
+Each redirected save updates `LATEST` in both directories when the checkpoint is published. Use the subdirectory's `LATEST` or a specific checkpoint path to select that model after another run publishes to the same root. The run's `training.jsonl` and `validation.jsonl` are appended in the configured root. Set `checkpoint.checkpoint_dir` to give each experiment its own location, or set `checkpoint.restore_from` to select a checkpoint explicitly.
+
 ## Save Checkpoints When Using Docker
 
 When training inside a Docker container (refer to the [Installation Guide](/get-started/installation)), any files written to the container's filesystem are lost when the container exits, especially with `--rm`. To keep your checkpoints, bind-mount a host directory to the checkpoint path before starting the container:

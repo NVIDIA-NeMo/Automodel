@@ -104,6 +104,47 @@ def moe_config():
     )
 
 
+@pytest.mark.parametrize(
+    "expert_type, capable, installed, expected",
+    [
+        (GroupedExperts, True, True, 5000.0),
+        (GroupedExpertsDeepEP, True, True, 5000.0),
+        (GroupedExperts, False, True, 2500.0),
+        (GroupedExperts, True, False, 2500.0),
+        (None, True, True, 2500.0),
+        ("deepep_lora", True, True, 2500.0),
+    ],
+)
+def test_mfu_tracks_native_mxfp8_expert_dispatch(moe_config, monkeypatch, expert_type, capable, installed, expected):
+    from nemo_automodel.components.moe import mxfp8
+    from nemo_automodel.recipes.base_recipe import BaseRecipe
+
+    backend = BackendConfig(experts="torch_mm_mxfp8", dispatcher="torch")
+    model = torch.nn.Sequential(torch.nn.Linear(8, 8, dtype=torch.bfloat16))
+    model.config = SimpleNamespace(model_type="llama")
+    model.backend = backend
+    if expert_type == "deepep_lora":
+        from nemo_automodel.components._peft.lora_experts import GroupedExpertsDeepEPLoRA
+
+        experts = GroupedExpertsDeepEP(moe_config, backend=backend)
+        model.add_module("experts", GroupedExpertsDeepEPLoRA(experts))
+    elif expert_type is not None:
+        model.add_module("experts", expert_type(moe_config, backend=backend))
+
+    # Isolate the hardware and torchao availability probes used by expert dispatch.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10 if capable else 9, 0))
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda device=None: "NVIDIA GB200")
+    monkeypatch.setattr(mxfp8, "_resolve_mxfp8_grouped_mm", lambda: torch._grouped_mm if installed else None)
+    recipe = SimpleNamespace(
+        cfg={},
+        distributed_config=None,
+        moe_parallel_config=None,
+        mesh_context=SimpleNamespace(device_mesh=None, ep_size=1),
+    )
+    assert BaseRecipe._setup_mfu(recipe, model).reference_mfu == expected
+
+
 class TestActivationFunctions:
     """Test activation functions used in MoE layers."""
 
@@ -1230,6 +1271,7 @@ class TestGroupedExpertsDeepEP:
             torch.testing.assert_close(actual.grad, reference.grad)
 
     def test_grouped_experts_provides_dispatcher_pipeline_runtime_initializers(self, moe_config):
+        moe_config.dtype = torch.float32
         experts = GroupedExpertsDeepEP(moe_config)
         initializer = object()
         experts.token_dispatcher = Mock()
@@ -1238,7 +1280,7 @@ class TestGroupedExpertsDeepEP:
         assert experts.get_pipeline_runtime_initializers() == (initializer,)
         experts.token_dispatcher.get_pipeline_runtime_initializers.assert_called_once_with(
             hidden_dim=moe_config.expert_dim,
-            dtype=moe_config.dtype,
+            dtype=torch.bfloat16,
         )
 
     @pytest.mark.parametrize("train_router", [False, True])
@@ -2539,6 +2581,35 @@ def test_te_passes_equal_token_counts_to_the_hybridep_manager(
     experts.init_token_dispatcher(mesh)
 
     assert experts.token_dispatcher._comm_manager.equal_token_counts is bool(equal_token_counts)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("experts_backend", ["torch_mm", "te"])
+def test_hybridep_manager_capacity_and_pipeline_warmup_dtype(moe_config, fake_native_te, monkeypatch, experts_backend):
+    """Both expert classes size the shared buffer for the largest layer and warm it up with BF16 tokens."""
+    import nemo_automodel.components.moe.experts as experts_module
+    import nemo_automodel.components.moe.megatron.token_dispatcher as token_dispatcher
+
+    # The real dispatcher builds the manager; only the HybridEP kernel entry point is missing on CPU.
+    monkeypatch.setattr(experts_module, "MoEFlexTokenDispatcher", token_dispatcher.MoEFlexTokenDispatcher)
+    monkeypatch.setattr(token_dispatcher.MoEFlexTokenDispatcher, "shared_hybridep_manager", None)
+    monkeypatch.setattr(token_dispatcher, "hybrid_ep_dispatch", Mock())
+    experts_cls = experts_module.GroupedExpertsTE if experts_backend == "te" else GroupedExpertsDeepEP
+    moe_config.dtype = torch.float32
+    backend = BackendConfig(experts=experts_backend, dispatcher="hybridep")
+    experts = experts_cls(moe_config, backend=backend, dispatcher_backend="hybridep")
+    group = Mock()
+    group.size.return_value = 2
+    mesh = Mock()
+    mesh.size.return_value = 2
+    mesh.get_local_rank.return_value = 0
+    mesh.get_group.return_value = group
+    mesh.mesh_dim_names = ("ep",)
+    experts.init_token_dispatcher(mesh, max_num_local_experts=62)
+
+    assert experts.token_dispatcher._comm_manager.max_num_local_experts == 62
+    (initializer,) = experts.get_pipeline_runtime_initializers()
+    assert initializer.dtype == torch.bfloat16
 
 
 def test_te_rejects_the_hybridep_capacity_factor(moe_config, fake_native_te):

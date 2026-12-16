@@ -34,10 +34,43 @@ from nemo_automodel.components.models.common.utils import (
     initialize_linear_module,
     initialize_rms_norm_module,
     load_pretrained_generation_config,
+    mrope_position_ids_chunk_dims,
     restore_pretrained_generation_config,
+    row_padded_te_linear_cls,
     set_is_first_microbatch,
     set_is_optim_step,
 )
+
+
+class _StrictRowsLinear(torch.nn.Linear):
+    """Stand-in for a Transformer Engine linear that, like FP8 GEMMs, rejects row counts not divisible by 16."""
+
+    def forward(self, inp, is_first_microbatch=None, fp8_output=False, fp8_grad=False):
+        rows = inp.numel() // inp.shape[-1]
+        if rows % 16:
+            raise ValueError(f"rows ({rows}) must be divisible by 16")
+        return super().forward(inp)
+
+
+@pytest.mark.parametrize("shape", [(1, 21, 8), (2, 21, 8), (3, 16, 8)])
+def test_row_padded_te_linear_matches_the_plain_linear_in_output_and_gradients(shape):
+    torch.manual_seed(0)
+    padded = row_padded_te_linear_cls(_StrictRowsLinear)(8, 4)
+    reference = torch.nn.Linear(8, 4)
+    reference.load_state_dict(padded.state_dict())
+    x = torch.randn(*shape)
+    x_ref = x.clone().requires_grad_(True)
+    x_padded = x.clone().requires_grad_(True)
+
+    out_padded = padded(x_padded)
+    out_ref = reference(x_ref)
+    out_padded.sum().backward()
+    out_ref.sum().backward()
+
+    assert out_padded.shape == out_ref.shape
+    assert torch.allclose(out_padded, out_ref, atol=1e-6)
+    assert torch.allclose(padded.weight.grad, reference.weight.grad, atol=1e-5)
+    assert torch.allclose(x_padded.grad, x_ref.grad, atol=1e-6)
 
 
 class TestQuackBackend:
@@ -85,6 +118,78 @@ class TestQuackBackend:
             pytest.raises(ImportError, match=match),
         ):
             initializer(*args)
+
+
+@contextmanager
+def _fake_te_modules():
+    """Stand in for TE ``Linear`` and ``RMSNorm`` and record the ``device`` each constructor receives."""
+    devices: list[torch.device | str | None] = []
+
+    class Linear(nn.Module):
+        def __init__(self, in_features, out_features, bias, device, params_dtype):
+            super().__init__()
+            devices.append(device)
+
+    class RMSNorm(nn.Module):
+        def __init__(self, normalized_shape, eps, device, params_dtype):
+            super().__init__()
+            devices.append(device)
+
+    linear = types.ModuleType("transformer_engine.pytorch.module.linear")
+    linear.Linear = Linear
+    rmsnorm = types.ModuleType("transformer_engine.pytorch.module.rmsnorm")
+    rmsnorm.RMSNorm = RMSNorm
+    modules = {"transformer_engine.pytorch.module.linear": linear, "transformer_engine.pytorch.module.rmsnorm": rmsnorm}
+    with (
+        patch.dict("sys.modules", modules),
+        patch("nemo_automodel.components.models.common.utils._patch_te_modules"),
+    ):
+        yield devices
+
+
+class TestTEMetaDevice:
+    """TE modules built for the meta device keep their parameters there.
+
+    TE defers parameter initialization only for the string ``"meta"``; for ``None`` or ``torch.device("meta")``
+    it allocates and initializes the weights on CUDA, even inside ``torch.device("meta")``.
+    """
+
+    @pytest.mark.parametrize(
+        "build",
+        [
+            lambda device: initialize_linear_module("te", 8, 16, device=device),
+            lambda device: initialize_rms_norm_module("te", 8, device=device),
+        ],
+        ids=["linear", "rms_norm"],
+    )
+    def test_meta_construction_passes_te_the_meta_string(self, build):
+        with _fake_te_modules() as devices:
+            with torch.device("meta"):
+                build(None)
+            build(torch.device("meta"))
+            build(None)
+            build("cpu")
+
+        assert devices == ["meta", "meta", None, "cpu"]
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="Transformer Engine modules need CUDA")
+    def test_te_modules_built_on_meta_allocate_cuda_memory_only_when_materialized(self):
+        pytest.importorskip("transformer_engine.pytorch")
+        allocated = torch.cuda.memory_allocated()
+        with torch.device("meta"):
+            linear = initialize_linear_module("te", 256, 512)
+            norm = initialize_rms_norm_module("te", 256)
+
+        assert all(param.is_meta for module in (linear, norm) for param in module.parameters())
+        assert torch.cuda.memory_allocated() == allocated
+
+        for module in (linear, norm):
+            module.to_empty(device="cuda")
+            module.reset_parameters()
+        out = linear(norm(torch.randn(4, 256, device="cuda", dtype=torch.bfloat16)))
+
+        assert out.shape == (4, 512)
+        assert torch.isfinite(out).all()
 
 
 class TestIsOptimStep:
@@ -406,6 +511,20 @@ class TestBackendConfigTeNvfp4:
     def test_te_nvfp4_rejects_unsupported_options(self):
         with pytest.raises(ValueError, match="te_nvfp4.backward"):
             BackendConfig(te_nvfp4={"backward": "float"}, experts="te", dispatcher="deepep")
+
+
+class TestMropePositionIdsChunkDims:
+    @pytest.mark.parametrize("axes", [3, 4])
+    def test_mrope_position_ids_split_on_the_batch_axis(self, axes):
+        assert mrope_position_ids_chunk_dims({"position_ids": torch.zeros(axes, 2, 8)}) == {"position_ids": 1}
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [{"position_ids": torch.zeros(2, 8)}, {"position_ids": torch.zeros(2, 2, 8)}, {}],
+        ids=["batch_major", "batch_major_3d", "no_positions"],
+    )
+    def test_other_kwargs_keep_the_default(self, kwargs):
+        assert mrope_position_ids_chunk_dims(kwargs) == {}
 
 
 class TestGetRopeConfig:

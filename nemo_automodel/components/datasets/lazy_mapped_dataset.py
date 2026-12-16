@@ -18,11 +18,27 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any
+from typing import TYPE_CHECKING, Generic, Protocol, TypeVar
 
 from torch.utils.data import Dataset
 
+if TYPE_CHECKING:
+    # typeshed names for what ``lru_cache`` returns and what ``cache_info()`` reports.
+    from functools import _CacheInfo, _lru_cache_wrapper
+
 logger = logging.getLogger(__name__)
+
+InT = TypeVar("InT")
+OutT = TypeVar("OutT")
+_ItemT_co = TypeVar("_ItemT_co", covariant=True)
+
+
+class _IndexedSource(Protocol[_ItemT_co]):
+    """Map-style source with a length and integer indexing, e.g. a Hugging Face ``datasets.Dataset``."""
+
+    def __len__(self) -> int: ...
+
+    def __getitem__(self, index: int, /) -> _ItemT_co: ...
 
 
 @dataclass
@@ -36,7 +52,7 @@ class LazyMappedDatasetConfig:
     cache_size: int | None = 10000
     """Number of processed items to cache (``0`` disables caching, ``None`` caches all)."""
 
-    def build(self, *, dataset: Dataset, map_fn: Callable[[object], object]) -> "LazyMappedDataset":
+    def build(self, *, dataset: _IndexedSource[InT], map_fn: Callable[[InT], OutT]) -> LazyMappedDataset[InT, OutT]:
         """Build a lazy mapping wrapper around a runtime dataset and transform.
 
         Args:
@@ -49,7 +65,7 @@ class LazyMappedDatasetConfig:
         return LazyMappedDataset(dataset=dataset, map_fn=map_fn, cache_size=self.cache_size)
 
 
-class LazyMappedDataset(Dataset):
+class LazyMappedDataset(Dataset[OutT], Generic[InT, OutT]):
     """
     Dataset wrapper that applies a transform function on-the-fly instead of
     preprocessing the whole dataset upfront with .map(fn).
@@ -66,7 +82,12 @@ class LazyMappedDataset(Dataset):
         A map-style dataset that applies map_fn lazily on each item access.
     """
 
-    def __init__(self, dataset, map_fn, cache_size=10000):
+    _get_item: Callable[[int], OutT]
+    _cache: _lru_cache_wrapper[OutT] | None
+
+    def __init__(
+        self, dataset: _IndexedSource[InT], map_fn: Callable[[InT], OutT], cache_size: int | None = 10000
+    ) -> None:
         self._dataset = dataset
         self._map_fn = map_fn
 
@@ -81,19 +102,22 @@ class LazyMappedDataset(Dataset):
         if self._cache_size > 0:
 
             @lru_cache(maxsize=self._cache_size)
-            def _cached_transform(idx: int) -> Any:
+            def _cached_transform(idx: int) -> OutT:
                 return self._map_fn(self._dataset[idx])
 
+            self._cache = _cached_transform
             self._get_item = _cached_transform
             logger.debug("LazyMappedDataset: LRU cache enabled (maxsize=%d)", self._cache_size)
         else:
+            self._cache = None
             self._get_item = lambda idx: self._map_fn(self._dataset[idx])
             logger.debug("LazyMappedDataset: caching disabled")
 
     def __getstate__(self) -> dict:
-        """Returns pickable state by dropping the unpicklable _get_item function"""
+        """Returns pickable state by dropping the unpicklable _get_item and _cache functions"""
         state = self.__dict__.copy()
         state["_get_item"] = None
+        state["_cache"] = None
         return state
 
     def __setstate__(self, state: dict) -> None:
@@ -105,24 +129,19 @@ class LazyMappedDataset(Dataset):
         """Returns the number of items in the dataset"""
         return len(self._dataset)
 
-    def __getitem__(self, idx: int) -> Any:
+    def __getitem__(self, index: int) -> OutT:
         """Returns the transformed item at the given index"""
-        return self._get_item(idx)
+        return self._get_item(index)
 
     @property
-    def cache_info(self) -> Any | None:
+    def cache_info(self) -> _CacheInfo | None:
         """Return LRU cache statistics, or ``None`` if caching is disabled."""
-        fn = self._get_item
-        if hasattr(fn, "cache_info"):
-            return fn.cache_info()
+        if self._cache is not None:
+            return self._cache.cache_info()
         return None
 
     def __repr__(self) -> str:
         """returns a string representation of the dataset"""
-        cache = (
-            f", cache_size={self._get_item.cache_info().maxsize}"
-            if hasattr(self._get_item, "cache_info")
-            else ", cache_size=0"
-        )
+        cache = f", cache_size={self._cache.cache_info().maxsize}" if self._cache is not None else ", cache_size=0"
 
         return f"{self.__class__.__name__}(dataset={self._dataset!r}, map_fn={self._map_fn!r}{cache})"

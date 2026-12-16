@@ -159,6 +159,30 @@ def test_brier_and_ranked_probability_terms_use_the_soft_target():
     torch.testing.assert_close(loss, -(soft * soft.log()).sum())
 
 
+@pytest.mark.parametrize("weight", [0.0, 0.4, 1.0])
+def test_soft_label_brier_has_the_gradient_of_nll_plus_expected_brier(weight):
+    """The GS1 objective is distribution NLL + w * expected Brier, sum_k t_k ||p - e_k||^2.
+
+    The shared Brier term ||p - t||^2 differs from expected Brier by 1 - ||t||^2, which does not depend on the logits:
+    the gradients are equal and the shared loss is lower by w * mean(1 - ||t||^2).
+    """
+    soft = [(0.25, 0.75, 0.0), (0.2, 0.5, 0.3)]
+    targets = targets_for(*(QuestionTarget(f"q{i}", 1, ("a", "b", "c"), 1, None, t) for i, t in enumerate(soft)))
+    logits = torch.tensor([[1.0, -0.5, 2.0], [0.3, 0.1, -0.4]], requires_grad=True)
+    shared = loss_of(logits, targets, label_smoothing=0.0, brier_weight=weight, ordinal_weight=0.0)
+    shared.backward()
+
+    reference_logits = logits.detach().clone().requires_grad_()
+    target = torch.tensor(soft)
+    probs = reference_logits.softmax(-1)
+    nll = -(target * reference_logits.log_softmax(-1)).sum(-1)
+    expected_brier = (target * (probs[:, :, None] - torch.eye(3)).square().sum(1)).sum(-1)
+    reference = (nll + weight * expected_brier).mean()
+    reference.backward()
+    torch.testing.assert_close(logits.grad, reference_logits.grad)
+    torch.testing.assert_close(reference - shared.detach(), weight * (1 - target.square().sum(-1)).mean())
+
+
 def test_mixed_batches_average_soft_and_gold_questions_by_weight():
     soft = QuestionTarget("route", 1, ("a", "b", "c"), 1, None, (0.2, 0.8, 0.0))
     hard = QuestionTarget("page", 1, ("a", "b", "c"), 2, None)
