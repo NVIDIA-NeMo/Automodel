@@ -82,7 +82,7 @@ class GroupedExpertsLoRAMixin(GroupedExpertsBase):
 
     Mixed in front of a dispatch class: ``GroupedExpertsLoRA`` extends ``GroupedExperts`` and
     ``GroupedExpertsDeepEPLoRA`` extends ``GroupedExpertsDeepEP``; what concerns the adapters is here. Each
-    projection becomes the base product (``_base_mm``) plus the adapter term.
+    projection becomes the base product (``_multiply_base_weight``) plus the adapter term.
 
     Attributes:
         lora_dim (int): Rank of the LoRA adapter.
@@ -192,7 +192,7 @@ class GroupedExpertsLoRAMixin(GroupedExpertsBase):
             _to_grouped_mm_operand(lora_A, dtype), _to_grouped_mm_operand(lora_B, dtype)
         )
 
-    def _base_mm(self, rows: torch.Tensor, name: ProjectionName, offs: torch.Tensor) -> torch.Tensor:
+    def _multiply_base_weight(self, rows: torch.Tensor, name: ProjectionName, offs: torch.Tensor) -> torch.Tensor:
         """Multiply rows [routed_tokens, in_dim], grouped by expert, by the unquantized base projection.
 
         The plain kernel is used: LoRA experts do not run the MXFP8 one.
@@ -200,20 +200,20 @@ class GroupedExpertsLoRAMixin(GroupedExpertsBase):
         weight = self.gate_and_up_projs if name == "gate_and_up_projs" else self.down_projs
         return torch._grouped_mm(rows, _to_grouped_mm_operand(weight, rows.dtype), offs=offs)
 
-    def _project(self, rows: torch.Tensor, name: ProjectionName, offs: torch.Tensor) -> torch.Tensor:
-        """Apply projection ``name`` plus its LoRA term; the tensors are those of ``_base_mm``."""
+    def _apply_projection(self, rows: torch.Tensor, name: ProjectionName, offs: torch.Tensor) -> torch.Tensor:
+        """Apply projection ``name`` plus its LoRA term; the tensors are those of ``_multiply_base_weight``."""
         # Cast the factors before the base GEMM: backward then widens the adapter gradients to the factor dtype
         # after the base GEMM backward, during which the packed variants hold a dequantized weight.
         lora_A, lora_B = self._lora_factors(name, rows.dtype)
-        base = self._base_mm(rows, name, offs)
+        base = self._multiply_base_weight(rows, name, offs)
         return base + torch._grouped_mm(torch._grouped_mm(rows, lora_A, offs=offs), lora_B, offs=offs) * self.scale
 
-    def _placeholder_project(self, rows: torch.Tensor, name: ProjectionName) -> torch.Tensor:
+    def _apply_projection_on_empty_rank(self, rows: torch.Tensor, name: ProjectionName) -> torch.Tensor:
         """Apply the first local expert's projection to rows [..., in_dim] of a rank without rows.
 
         The LoRA term sees the rows multiplied by zero, which keeps the adapters in the graph.
         """
-        base = super()._placeholder_project(rows, name)
+        base = super()._apply_projection_on_empty_rank(rows, name)
         lora_A, lora_B = self._lora_factors(name, rows.dtype)
         return base + torch.matmul(torch.matmul(rows * 0, lora_A[0]), lora_B[0]) * self.scale
 
@@ -279,8 +279,6 @@ class GroupedExpertsDeepEPLoRA(GroupedExpertsLoRAMixin, GroupedExpertsDeepEP):
     attributes are those of ``GroupedExpertsLoRAMixin``.
     """
 
-    _expert_mlp = GroupedExpertsDeepEP._projected_expert_mlp  # the adapter rules out the dense fast paths
-
     def __init__(
         self,
         orig_module: GroupedExpertsDeepEP,
@@ -301,3 +299,17 @@ class GroupedExpertsDeepEPLoRA(GroupedExpertsLoRAMixin, GroupedExpertsDeepEP):
         self.token_dispatcher = orig_module.token_dispatcher
         self.use_mxfp8 = orig_module.use_mxfp8
         self._init_adapter(orig_module, lora_dim, alpha, lora_A_init_method, lora_dtype)
+
+    def _mlp_on_dispatched_rows(
+        self,
+        x: torch.Tensor,
+        rows: torch.Tensor,
+        tokens_per_expert: torch.Tensor,
+        activation_probs: torch.Tensor,
+        probs: torch.Tensor,
+        has_output_callback: bool,
+    ) -> tuple[torch.Tensor, bool]:
+        """Run the generic MLP: the fast paths of ``GroupedExpertsDeepEP`` have no adapter term."""
+        return self._generic_mlp_on_dispatched_rows(
+            x, rows, tokens_per_expert, activation_probs, probs, has_output_callback
+        )

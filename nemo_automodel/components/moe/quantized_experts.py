@@ -244,11 +244,11 @@ class MXFP4ExpertStorageMixin(PackedParameterProvider):
                 scales = DTensor.from_local(scales, param.device_mesh, param.placements)
             self._register_packed_base_weight(name, packed, scales)
 
-    def _ep_mesh_carrier(self) -> torch.Tensor:
+    def _ep_sharded_weight(self) -> torch.Tensor:
         """Return the packed parameter whose DTensor placement gives the expert-parallel mesh."""
         return self.gate_and_up_projs_packed
 
-    def _base_mm(self, rows: torch.Tensor, name: ProjectionName, offs: torch.Tensor) -> torch.Tensor:
+    def _multiply_base_weight(self, rows: torch.Tensor, name: ProjectionName, offs: torch.Tensor) -> torch.Tensor:
         """Multiply routed activations by a frozen packed base projection.
 
         Args:
@@ -263,7 +263,7 @@ class MXFP4ExpertStorageMixin(PackedParameterProvider):
         scales = _to_local(getattr(self, name + "_scales"))
         return MXFP4GroupedMM.apply(rows, packed, scales, offs)
 
-    def _base_weight0(self, name: ProjectionName, dtype: torch.dtype) -> torch.Tensor:
+    def _first_expert_weight(self, name: ProjectionName, dtype: torch.dtype) -> torch.Tensor:
         """Dequantize expert 0 of base weight ``name`` to compute layout ``[in, out]``."""
         packed = _to_local(getattr(self, name + "_packed"))[0]
         scales = _to_local(getattr(self, name + "_scales"))[0]
@@ -297,8 +297,6 @@ class GroupedExpertsDeepEPMXFP4(MXFP4ExpertStorageMixin, GroupedExpertsDeepEP):
     The DeepEP parent always uses native grouped MM.
     """
 
-    _expert_mlp = GroupedExpertsDeepEP._projected_expert_mlp  # packed base weights: no dense fast path
-
     def __init__(self, orig_module: GroupedExpertsDeepEP) -> None:
         """Adopt frozen weights, or create packed placeholders when the original is meta."""
         with torch.device(orig_module.gate_and_up_projs.device):
@@ -307,6 +305,20 @@ class GroupedExpertsDeepEPMXFP4(MXFP4ExpertStorageMixin, GroupedExpertsDeepEP):
         # rejects the pair.
         self._copy_dispatcher_settings(orig_module)
         self._adopt_frozen_weights(orig_module)
+
+    def _mlp_on_dispatched_rows(
+        self,
+        x: torch.Tensor,
+        rows: torch.Tensor,
+        tokens_per_expert: torch.Tensor,
+        activation_probs: torch.Tensor,
+        probs: torch.Tensor,
+        has_output_callback: bool,
+    ) -> tuple[torch.Tensor, bool]:
+        """Run the generic MLP: the fast paths of ``GroupedExpertsDeepEP`` multiply unquantized weights."""
+        return self._generic_mlp_on_dispatched_rows(
+            x, rows, tokens_per_expert, activation_probs, probs, has_output_callback
+        )
 
 
 def apply_mxfp4_to_moe_experts(model: nn.Module) -> nn.Module:
@@ -477,11 +489,11 @@ class NVFP4ExpertStorageMixin(PackedParameterProvider):
         """Names of the packed codes, block scales and row scales that replace the floating-point base projections."""
         return tuple(param for name in self._NVFP4_BASE_NAMES for param in self.nvfp4_parameter_names(name))
 
-    def _ep_mesh_carrier(self) -> torch.Tensor:
+    def _ep_sharded_weight(self) -> torch.Tensor:
         """Return the packed parameter whose DTensor placement gives the expert-parallel mesh."""
         return self.gate_and_up_projs_nvfp4
 
-    def _base_mm(self, rows: torch.Tensor, name: ProjectionName, offs: torch.Tensor) -> torch.Tensor:
+    def _multiply_base_weight(self, rows: torch.Tensor, name: ProjectionName, offs: torch.Tensor) -> torch.Tensor:
         """Multiply routed activations by a frozen packed base projection.
 
         Args:
@@ -498,7 +510,7 @@ class NVFP4ExpertStorageMixin(PackedParameterProvider):
         global_scale = _to_local(getattr(self, global_name))
         return NVFP4GroupedMM.apply(rows, packed, scales, global_scale, offs)
 
-    def _base_weight0(self, name: ProjectionName, dtype: torch.dtype) -> torch.Tensor:
+    def _first_expert_weight(self, name: ProjectionName, dtype: torch.dtype) -> torch.Tensor:
         """Dequantize expert 0 of base weight ``name`` to compute layout ``[in, out]``."""
         packed_name, scales_name, global_name = self.nvfp4_parameter_names(name)
         packed = _to_local(getattr(self, packed_name))[0]
@@ -538,8 +550,6 @@ class GroupedExpertsDeepEPNVFP4(NVFP4ExpertStorageMixin, GroupedExpertsDeepEP):
     The DeepEP parent always uses native grouped MM.
     """
 
-    _expert_mlp = GroupedExpertsDeepEP._projected_expert_mlp  # packed base weights: no dense fast path
-
     def __init__(
         self,
         config: MoEConfig,
@@ -562,6 +572,20 @@ class GroupedExpertsDeepEPNVFP4(NVFP4ExpertStorageMixin, GroupedExpertsDeepEP):
             dispatcher_async_dispatch=dispatcher_async_dispatch,
         )
         self.requires_grad_(False)
+
+    def _mlp_on_dispatched_rows(
+        self,
+        x: torch.Tensor,
+        rows: torch.Tensor,
+        tokens_per_expert: torch.Tensor,
+        activation_probs: torch.Tensor,
+        probs: torch.Tensor,
+        has_output_callback: bool,
+    ) -> tuple[torch.Tensor, bool]:
+        """Run the generic MLP: the fast paths of ``GroupedExpertsDeepEP`` multiply unquantized weights."""
+        return self._generic_mlp_on_dispatched_rows(
+            x, rows, tokens_per_expert, activation_probs, probs, has_output_callback
+        )
 
 
 class GroupedExpertsTENVFP4(NVFP4ExpertStorageMixin, GroupedExpertsTE):

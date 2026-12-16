@@ -778,9 +778,9 @@ class GroupedExpertsBase(TransposedMatrixModule, nn.Module):
 
     Two mixins replace one part each and leave the dispatch alone. A storage mixin
     (``MXFP4ExpertStorageMixin``, ``NVFP4ExpertStorageMixin``) keeps the weights packed and overrides how they
-    are multiplied: ``_base_mm``, ``_base_weight0`` and ``_ep_mesh_carrier``. ``GroupedExpertsLoRAMixin`` adds
-    the adapter term to each projection: ``_project``, ``_placeholder_project`` and, in the per-expert loop,
-    ``_apply_projection_for_one_expert``.
+    are multiplied: ``_multiply_base_weight``, ``_first_expert_weight`` and ``_ep_sharded_weight``.
+    ``GroupedExpertsLoRAMixin`` adds the adapter term to each projection: ``_apply_projection``,
+    ``_apply_projection_on_empty_rank`` and, in the per-expert loop, ``_apply_projection_for_one_expert``.
 
     The class attributes record where the expert classes behave differently. The shared forwards keep each
     class as it was; a class that deviates overrides the attribute.
@@ -860,11 +860,11 @@ class GroupedExpertsBase(TransposedMatrixModule, nn.Module):
             self.gate_up_proj_bias = None
             self.down_proj_bias = None
 
-    def _ep_mesh_carrier(self) -> torch.Tensor:
+    def _ep_sharded_weight(self) -> torch.Tensor:
         """Return the parameter whose DTensor placement gives the expert-parallel mesh of local dispatch."""
         return self.gate_and_up_projs
 
-    def _dense_weight(self, name: ProjectionName, dtype: torch.dtype) -> torch.Tensor:
+    def _unquantized_weight(self, name: ProjectionName, dtype: torch.dtype) -> torch.Tensor:
         """Return the local unquantized projection ``name`` [local_experts, in_dim, out_dim] in ``dtype``.
 
         The cast lets FP32-stored parameters (FP32 master weights) feed kernels that need the activation dtype;
@@ -873,13 +873,13 @@ class GroupedExpertsBase(TransposedMatrixModule, nn.Module):
         weight = self.gate_and_up_projs if name == "gate_and_up_projs" else self.down_projs
         return _to_local(weight).to(dtype)
 
-    def _bias(self, bias: torch.Tensor | None, dtype: torch.dtype) -> torch.Tensor | None:
+    def _local_bias(self, bias: torch.Tensor | None, dtype: torch.dtype) -> torch.Tensor | None:
         """Return the local shard of an expert bias [local_experts, features], or None without biases."""
         if bias is None:
             return None
         return _to_local(bias).to(dtype) if self._casts_bias_to_activation_dtype else _to_local(bias)
 
-    def _base_mm(self, rows: torch.Tensor, name: ProjectionName, offs: torch.Tensor) -> torch.Tensor:
+    def _multiply_base_weight(self, rows: torch.Tensor, name: ProjectionName, offs: torch.Tensor) -> torch.Tensor:
         """Multiply routed activations by the base projection ``name``.
 
         Args:
@@ -892,17 +892,17 @@ class GroupedExpertsBase(TransposedMatrixModule, nn.Module):
         """
         # torch._grouped_mm has no bias argument; select_grouped_mm routes through torchao MXFP8 (with the
         # contiguous-operand relayout and a clamped quantizer input) when use_mxfp8, else torch._grouped_mm.
-        return select_grouped_mm(self.use_mxfp8)(rows, self._dense_weight(name, rows.dtype), offs)
+        return select_grouped_mm(self.use_mxfp8)(rows, self._unquantized_weight(name, rows.dtype), offs)
 
-    def _base_weight0(self, name: ProjectionName, dtype: torch.dtype) -> torch.Tensor:
+    def _first_expert_weight(self, name: ProjectionName, dtype: torch.dtype) -> torch.Tensor:
         """Return the first local expert's base projection ``name`` as [in_dim, out_dim] in ``dtype``."""
-        return self._dense_weight(name, dtype)[0]
+        return self._unquantized_weight(name, dtype)[0]
 
-    def _project(self, rows: torch.Tensor, name: ProjectionName, offs: torch.Tensor) -> torch.Tensor:
-        """Apply projection ``name`` of each row's expert; the tensors are those of ``_base_mm``."""
-        return self._base_mm(rows, name, offs)
+    def _apply_projection(self, rows: torch.Tensor, name: ProjectionName, offs: torch.Tensor) -> torch.Tensor:
+        """Apply projection ``name`` of each row's expert; the tensors are those of ``_multiply_base_weight``."""
+        return self._multiply_base_weight(rows, name, offs)
 
-    def _placeholder_project(self, rows: torch.Tensor, name: ProjectionName) -> torch.Tensor:
+    def _apply_projection_on_empty_rank(self, rows: torch.Tensor, name: ProjectionName) -> torch.Tensor:
         """Apply projection ``name`` of the first local expert on a rank that received no rows.
 
         Args:
@@ -912,14 +912,14 @@ class GroupedExpertsBase(TransposedMatrixModule, nn.Module):
         Returns:
             Tensor of shape [..., out_dim].
         """
-        return torch.matmul(rows, self._base_weight0(name, rows.dtype))
+        return torch.matmul(rows, self._first_expert_weight(name, rows.dtype))
 
     def _expert_loop_weights(self, name: ProjectionName, dtype: torch.dtype) -> tuple[torch.Tensor, ...]:
         """Return what ``_apply_projection_for_one_expert`` multiplies by for projection ``name``.
 
         The per-expert loop fetches them once, before it visits the experts; each is [local_experts, ...].
         """
-        return (self._dense_weight(name, dtype),)
+        return (self._unquantized_weight(name, dtype),)
 
     def _apply_projection_for_one_expert(
         self, rows: torch.Tensor, loop_weights: tuple[torch.Tensor, ...], local_idx: int
@@ -928,7 +928,7 @@ class GroupedExpertsBase(TransposedMatrixModule, nn.Module):
         (weight,) = loop_weights
         return rows @ weight[local_idx]
 
-    def _projected_mlp(
+    def _mlp_on_grouped_rows(
         self,
         rows: torch.Tensor,
         tokens_per_expert: torch.Tensor,
@@ -953,13 +953,13 @@ class GroupedExpertsBase(TransposedMatrixModule, nn.Module):
         Returns:
             Tensor of shape [routed_tokens, hidden], before the after-down router weight.
         """
-        out = self._project(rows, "gate_and_up_projs", offs)
+        out = self._apply_projection(rows, "gate_and_up_projs", offs)
         # Selective checkpointing may retain either GEMM output; the bias add must not mutate it.
-        out = _apply_bias(out, self._bias(self.gate_up_proj_bias, rows.dtype), tokens_per_expert)
+        out = _apply_bias(out, self._local_bias(self.gate_up_proj_bias, rows.dtype), tokens_per_expert)
         out = activation(out, activation_probs)
-        out = self._project(out, "down_projs", offs)
+        out = self._apply_projection(out, "down_projs", offs)
         bias_probs = None if self.config.apply_router_weight_after_down else probs
-        return _apply_bias(out, self._bias(self.down_proj_bias, rows.dtype), tokens_per_expert, bias_probs)
+        return _apply_bias(out, self._local_bias(self.down_proj_bias, rows.dtype), tokens_per_expert, bias_probs)
 
 
 class GroupedExperts(GroupedExpertsBase):
@@ -1104,7 +1104,7 @@ class GroupedExperts(GroupedExpertsBase):
         assert not isinstance(x, DTensor)
         input_dtype = x.dtype
 
-        ep_mesh_carrier = self._ep_mesh_carrier()
+        ep_mesh_carrier = self._ep_sharded_weight()
         if isinstance(ep_mesh_carrier, DTensor):
             ep_mesh = ep_mesh_carrier.device_mesh
             assert ep_mesh is not None
@@ -1195,8 +1195,8 @@ class GroupedExperts(GroupedExpertsBase):
         after_down = self.config.apply_router_weight_after_down
         gate_and_up_projs = self._expert_loop_weights("gate_and_up_projs", x.dtype)
         down_projs = self._expert_loop_weights("down_projs", x.dtype)
-        gate_up_proj_bias = self._bias(self.gate_up_proj_bias, x.dtype)
-        down_proj_bias = self._bias(self.down_proj_bias, x.dtype)
+        gate_up_proj_bias = self._local_bias(self.gate_up_proj_bias, x.dtype)
+        down_proj_bias = self._local_bias(self.down_proj_bias, x.dtype)
 
         output_shape = (x.shape[0], weights.shape[1], x.shape[1]) if after_down else x.shape
         y = torch.zeros(output_shape, dtype=torch.float32, device=x.device)
@@ -1302,7 +1302,7 @@ class GroupedExperts(GroupedExpertsBase):
 
         if token_ids.numel() > 0:
             probs = sorted_weights.unsqueeze(-1)
-            out = self._projected_mlp(
+            out = self._mlp_on_grouped_rows(
                 x[token_ids],
                 tokens_per_expert,
                 offs,
@@ -1323,7 +1323,7 @@ class GroupedExperts(GroupedExpertsBase):
             else:
                 y.scatter_add_(0, token_ids.unsqueeze(1).expand_as(out), out.float())
         else:
-            out = self._no_route_placeholder(x, weights, post_expert_output, per_expert_output)
+            out = self._output_without_routes(x, weights, post_expert_output, per_expert_output)
             if per_slot:
                 y[0, 0] += out[0]
             else:
@@ -1331,7 +1331,7 @@ class GroupedExperts(GroupedExpertsBase):
 
         return y
 
-    def _no_route_placeholder(
+    def _output_without_routes(
         self,
         x: torch.Tensor,
         weights: torch.Tensor,
@@ -1354,9 +1354,9 @@ class GroupedExperts(GroupedExpertsBase):
         """
         weight = weights[0, 0, None].unsqueeze(0)
         after_down = self.config.apply_router_weight_after_down and self._placeholder_weights_after_down
-        out = self._placeholder_project(x[0] * 0, "gate_and_up_projs")
+        out = self._apply_projection_on_empty_rank(x[0] * 0, "gate_and_up_projs")
         out = self.expert_activation_grouped(out, torch.ones_like(weight) if after_down else weight)
-        out = self._placeholder_project(out, "down_projs")
+        out = self._apply_projection_on_empty_rank(out, "down_projs")
         if post_expert_output is not None:
             out = post_expert_output(out)
             if self._placeholder_zeroes_callbacks:
@@ -1948,7 +1948,7 @@ class GroupedExpertsDeepEP(GroupedExpertsBase):
         rows, tokens_per_expert, probs = self._dispatch_tokens(x, token_mask, weights, indices)
         after_down = self.config.apply_router_weight_after_down
         has_output_callback = post_expert_output is not None or per_expert_output is not None
-        out, router_weight_applied = self._expert_mlp(
+        out, router_weight_applied = self._mlp_on_dispatched_rows(
             x, rows, tokens_per_expert, torch.ones_like(probs) if after_down else probs, probs, has_output_callback
         )
 
@@ -1966,7 +1966,7 @@ class GroupedExpertsDeepEP(GroupedExpertsBase):
 
         return self.token_dispatcher.token_unpermutation(out)
 
-    def _expert_mlp(
+    def _mlp_on_dispatched_rows(
         self,
         x: torch.Tensor,
         rows: torch.Tensor,
@@ -2055,7 +2055,7 @@ class GroupedExpertsDeepEP(GroupedExpertsBase):
         out = grouped_mm(self.expert_activation(out, activation_probs), down_projs, offs)
         return _apply_bias(out, self.down_proj_bias.to_local(), tokens_per_expert, bias_probs), False
 
-    def _projected_expert_mlp(
+    def _generic_mlp_on_dispatched_rows(
         self,
         x: torch.Tensor,
         rows: torch.Tensor,
@@ -2064,18 +2064,21 @@ class GroupedExpertsDeepEP(GroupedExpertsBase):
         probs: torch.Tensor,
         has_output_callback: bool,
     ) -> tuple[torch.Tensor, bool]:
-        """Run the dispatched rows through the projection hooks: the ``_expert_mlp`` of every other class.
+        """Run the dispatched rows through the projection hooks: the ``_mlp_on_dispatched_rows`` of every other class.
 
-        The arguments and the result are those of ``_expert_mlp``; the router weight is never applied here.
+        The arguments and the result are those of ``_mlp_on_dispatched_rows``; the router weight is never applied
+        here.
         """
         if self._has_dispatched_rows(rows, tokens_per_expert):
             offs = tokens_per_expert.to(device=rows.device, non_blocking=True).cumsum(dim=0).to(torch.int32)
-            out = self._projected_mlp(rows, tokens_per_expert, offs, activation_probs, probs, self.expert_activation)
+            out = self._mlp_on_grouped_rows(
+                rows, tokens_per_expert, offs, activation_probs, probs, self.expert_activation
+            )
         else:
             # Preserve the dispatch backward edge on empty receiving ranks.
             placeholder = rows if self._empty_rank_runs_dispatched_rows else x[0] * 0
-            out = self._placeholder_project(placeholder, "gate_and_up_projs")
-            out = self._placeholder_project(self.expert_activation(out, activation_probs), "down_projs")
+            out = self._apply_projection_on_empty_rank(placeholder, "gate_and_up_projs")
+            out = self._apply_projection_on_empty_rank(self.expert_activation(out, activation_probs), "down_projs")
         return out, False
 
     def init_weights(self, buffer_device: torch.device, init_std: float = 0.02) -> None:
