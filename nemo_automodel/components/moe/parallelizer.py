@@ -27,7 +27,7 @@ from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
     checkpoint_wrapper as ptd_checkpoint_wrapper,
 )
 from torch.distributed.device_mesh import DeviceMesh
-from torch.distributed.fsdp import fully_shard
+from torch.distributed.fsdp import FSDPModule, fully_shard
 from torch.distributed.fsdp._fully_shard import MixedPrecisionPolicy, OffloadPolicy
 from torch.distributed.tensor import Replicate, Shard, distribute_module, distribute_tensor
 from torch.distributed.tensor.parallel import ParallelStyle, parallelize_module
@@ -1007,9 +1007,30 @@ def apply_fsdp(
     lm_head_precision: str | torch.dtype | None = None,
     wrap_outer_model: bool = True,
     frozen_multimodal_sharding: FrozenMultimodalSharding = "root",
+    enable_fsdp2_prefetch: bool = False,
     model_parallelizer: "ModelParallelizer | None" = None,
 ) -> None:
-    """Apply FSDP wrapping to MoE transformer blocks and model-level modules."""
+    """Apply FSDP wrapping to MoE transformer blocks and model-level modules.
+
+    Args:
+        model: Model to wrap with FSDP2.
+        fsdp_mesh: Device mesh used for backbone and root FSDP sharding.
+        ep_enabled: Whether routed experts are sharded across an EP mesh.
+        ep_shard_enabled: Whether routed experts are additionally FSDP-sharded.
+        ep_shard_mesh: Device mesh for expert FSDP sharding when enabled.
+        mp_policy: Mixed precision policy applied to FSDP units.
+        offload_policy: Optional CPU offload policy for FSDP units.
+        reshard_after_forward: Whether to reshard parameters after forward.
+        lm_head_precision: Optional dtype override for an untied ``lm_head``.
+        wrap_outer_model: Whether to wrap the outer model wrapper as an FSDP root.
+        frozen_multimodal_sharding: Policy for fully frozen multimodal towers.
+        enable_fsdp2_prefetch: Whether to wire explicit depth-1 forward/backward
+            prefetch chains across resharded backbone blocks and EP-sharded
+            expert units (mirrors ``FSDP2Config.enable_fsdp2_prefetch``; kept off
+            under pipeline parallelism).
+        model_parallelizer: Optional model-owned parallelizer overriding
+            ``fully_shard`` dispatch.
+    """
     frozen_multimodal_sharding = normalize_frozen_multimodal_sharding(frozen_multimodal_sharding)
     # MoE normally keeps fully frozen skipped towers with an always-run root,
     # but trainable multimodal towers still get standalone FSDP units. Install
@@ -1207,11 +1228,12 @@ def apply_fsdp(
         # Keep tiny (<=64 KiB) internal FSDP sub-units such as 256-byte SSM fp32
         # gates un-resharded between forward and backward/recompute so they do
         # not trigger dozens of tiny per-layer AllGather barriers per step.
-        if reshard_after_forward is not False and hasattr(block, "modules"):
+        if reshard_after_forward is not False:
             for sub in block.modules():
                 if sub is block or (isinstance(moe_module, MoE) and sub is moe_module.experts):
                     continue
-                if hasattr(sub, "set_reshard_after_forward"):
+                # torch gives no listing of a block's FSDP units: test its sub-modules against torch's unit class.
+                if isinstance(sub, FSDPModule):
                     sub_bytes = sum(p.numel() * p.element_size() for p in sub.parameters())
                     if 0 < sub_bytes <= 65536:
                         sub.set_reshard_after_forward(False, recurse=False)
@@ -1221,10 +1243,11 @@ def apply_fsdp(
                 backbone_expert_units.append(moe_module.experts)
 
     # Set up explicit depth-1 forward/backward prefetch chains across resharded
-    # backbone blocks and EP-sharded expert units (mirrors dense FSDP2 prefetch).
-    if reshard_after_forward is not False:
+    # backbone blocks and EP-sharded expert units, under the switch of the dense
+    # FSDP2 path (``FSDP2Config.enable_fsdp2_prefetch``; off under pipeline parallelism).
+    if enable_fsdp2_prefetch and reshard_after_forward is not False:
         for units in (backbone_block_units, backbone_expert_units):
-            if len(units) > 1 and hasattr(units[0], "set_modules_to_forward_prefetch"):
+            if len(units) > 1:
                 for i in range(len(units) - 1):
                     units[i].set_modules_to_forward_prefetch([units[i + 1]])
                 for i in range(1, len(units)):
@@ -1440,12 +1463,16 @@ def parallelize_model(
     sequence_parallel: bool = False,
     enable_async_tensor_parallel: bool = False,
     frozen_multimodal_sharding: FrozenMultimodalSharding = "root",
+    enable_fsdp2_prefetch: bool = False,
     reapply_trainability: Callable[[nn.Module], None] | None = None,
     model_parallelizer: "ModelParallelizer | None" = None,
 ) -> None:
     """Apply tensor, context, expert, activation-checkpointing, and FSDP parallelism.
 
     Args:
+        enable_fsdp2_prefetch: Whether to wire explicit depth-1 forward/backward
+            prefetch chains across resharded FSDP2 backbone blocks and EP-sharded
+            expert units.
         reapply_trainability: Optional callback that re-resolves parameter
             trainability after TP/EP/AC surgery and immediately before FSDP
             construction.
@@ -1545,6 +1572,7 @@ def parallelize_model(
             lm_head_precision=lm_head_precision,
             wrap_outer_model=wrap_outer_model,
             frozen_multimodal_sharding=frozen_multimodal_sharding,
+            enable_fsdp2_prefetch=enable_fsdp2_prefetch,
             model_parallelizer=model_parallelizer,
         )
         if cp_enabled:

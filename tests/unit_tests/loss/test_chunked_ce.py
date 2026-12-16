@@ -624,3 +624,63 @@ def test_zero_token_input_returns_zero_grad_weight(dtype):
     assert weight.grad.shape == weight.shape
     assert weight.grad.dtype == dtype
     assert torch.equal(weight.grad, torch.zeros_like(weight))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_multi_chunk_backward_clones_zero_stride_first_chunk_grad_weight(dtype):
+    """Multi-chunk accumulation must materialize an independent grad_weight when chunk 0 returns an expanded tensor."""
+    torch.manual_seed(83)
+    chunk_len = 4
+    hidden = torch.randn(8, 7, dtype=dtype, requires_grad=True)
+    weight = torch.randn(13, 7, dtype=dtype, requires_grad=True)
+    labels = torch.randint(0, 13, (8,))
+    labels[:chunk_len] = -100
+    first_chunk_hidden = hidden[:chunk_len].detach().clone()
+
+    class _ExpandedFirstChunkHead:
+        logits_dtype = None
+
+        def project(self, chunk_hidden: torch.Tensor, chunk_weight: torch.Tensor) -> torch.Tensor:
+            """Project chunk hidden states, returning a broadcast zero graph on chunk 0.
+
+            Args:
+                chunk_hidden: Tensor of shape [chunk_tokens, hidden].
+                chunk_weight: Tensor of shape [vocab, hidden].
+
+            Returns:
+                Tensor of shape [chunk_tokens, vocab].
+            """
+            if torch.equal(chunk_hidden.detach(), first_chunk_hidden):
+                # Differentiating weight.sum() yields a (0, 0)-stride expanded zero tensor for
+                # grad_weight; without copy=True when weight.dtype == accum_dtype, the next
+                # chunk's in-place grad_weight.add_(...) raises on overlapping memory locations.
+                return (chunk_hidden.sum(dim=-1, keepdim=True) * 0.0 + chunk_weight.sum() * 0.0).expand(
+                    chunk_hidden.shape[0], chunk_weight.shape[0]
+                )
+            return F.linear(chunk_hidden.to(chunk_weight.dtype), chunk_weight)
+
+    head = _ExpandedFirstChunkHead()
+
+    # Verify the precondition that chunk 0 genuinely produces a zero-stride weight gradient.
+    probe_hidden = hidden[:chunk_len].detach().requires_grad_(True)
+    probe_weight = weight.detach().requires_grad_(True)
+    probe_loss = F.cross_entropy(
+        head.project(probe_hidden, probe_weight).float(), labels[:chunk_len], ignore_index=-100, reduction="none"
+    )
+    (probe_grad_weight,) = torch.autograd.grad(probe_loss, (probe_weight,), torch.ones_like(probe_loss))
+    assert probe_grad_weight.dtype == dtype
+    assert 0 in probe_grad_weight.stride()
+
+    ref_hidden = hidden.detach().clone().requires_grad_(True)
+    ref_weight = weight.detach().clone().requires_grad_(True)
+    expected = F.cross_entropy(F.linear(ref_hidden, ref_weight).float(), labels, ignore_index=-100, reduction="sum")
+    expected.backward()
+
+    actual = ChunkedCrossEntropy(chunk_len, compile=False)(hidden, labels, weight, lm_head=head)
+    actual.backward()
+
+    torch.testing.assert_close(actual, expected)
+    assert hidden.grad is not None and hidden.grad.dtype == dtype
+    assert weight.grad is not None and weight.grad.dtype == dtype
+    torch.testing.assert_close(hidden.grad, ref_hidden.grad, rtol=2e-5, atol=2e-6)
+    torch.testing.assert_close(weight.grad, ref_weight.grad, rtol=2e-5, atol=2e-6)
