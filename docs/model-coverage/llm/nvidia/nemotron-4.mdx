@@ -23,7 +23,7 @@ The recipes load a local checkpoint directory in the Hugging Face layout
 | Architecture | `Nemotron4ForConditionalGeneration` |
 | Model type | `nemotron4` |
 | Task | Text generation; image-text to text with the vision tower |
-| Parameters | 95.2B: 90.2B in the routed experts, 5.0B elsewhere |
+| Parameters | 95.2B in the text model: 90.2B in the routed experts, 5.0B elsewhere. On top of it, 3.3B in the multi-token prediction block and 1.67B in the vision tower and projector |
 | Language backbone | 44 layers (12 GDP, 4 MLP, 8 attention with MoE, 20 GDP with MoE), hidden size 3,072, vocabulary 262,272 |
 | Residual | 3 wide-residual streams (width 9,216) with learned reads, writes, and retention |
 | Sequence mixers | 32 gated delta product (GDP) mixers and 8 causal attention mixers |
@@ -127,9 +127,11 @@ both, or move between them during a run, slows every rank of the job by several 
 
 ## Nemotron 4 Super
 
-The same implementation loads Nemotron 4 Super: 433.8 billion parameters, 56 layers, hidden size 5,632, FP32
-residual streams, the router correction bias applied to the logits, and two multi-token prediction depths whose
-loss is added to the training loss. The weights take 811 GiB in BF16.
+The same implementation loads Nemotron 4 Super: 422.2 billion parameters in the text model (405.9B in the routed
+experts, 16.3B elsewhere), 56 layers, hidden size 5,632, FP32 residual streams, the router correction bias applied
+to the logits, and two multi-token prediction depths whose loss is added to the training loss. The two depths share
+one prediction block of 11.5B parameters, and the vision tower and projector hold 1.70B. The checkpoint holds 435.4
+billion parameters in all and takes 811 GiB in BF16.
 
 LoRA on Tulu 3 needs 2 nodes with 4 GB300 GPUs each, in one NVLink domain:
 
@@ -143,7 +145,8 @@ Measured on 8 GB300 GPUs with sparse-attention weights (`index_topk` 2,048): 40 
 and 1.04 per step, 237 GiB allocated per GPU, device peak 245 GiB.
 
 Full fine-tuning keeps 16 bytes per routed-expert parameter (BF16 weight and gradient, FP32 master weight, and two
-FP32 moments), 6.2 TiB for the 417 billion expert parameters. A cluster of 16 nodes with 4 GB300 GPUs each, in one NVLink
+FP32 moments), 6.1 TiB for the 417.1 billion routed-expert parameters: 405.9B in the 36 MoE layers and 11.3B in the
+prediction block, which trains with them. A cluster of 16 nodes with 4 GB300 GPUs each, in one NVLink
 domain, holds it with 64 expert-parallel ranks:
 
 ```bash
