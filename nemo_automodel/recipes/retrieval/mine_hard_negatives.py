@@ -22,8 +22,9 @@ import logging
 import math
 import os
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, TypedDict
 
 import numpy as np
 import torch
@@ -88,6 +89,48 @@ MINING_DEFAULTS = {
 }
 MINING_PATH_FIELDS = {"train_qa_file_path", "train_file_output_path", "cache_embeddings_dir"}
 MINING_CONFIG_FIELDS = set(MINING_DEFAULTS) | MINING_PATH_FIELDS
+
+
+class _EmbeddingCacheFingerprint(TypedDict):
+    """Text encoder settings and input identities for one cache generation."""
+
+    model_name_or_path: str
+    tokenizer_name_or_path: str
+    train_qa_file_path: str
+    train_qa_file_hash: str | None
+    model_path_state_hash: str | None
+    tokenizer_path_state_hash: str | None
+    corpus_id: str
+    corpus_path: str
+    corpus_path_state_hash: str | None
+    query_prefix: str
+    passage_prefix: str
+    query_max_length: int
+    passage_max_length: int
+    corpus_chunk_size: int
+    add_bos_token: bool | None
+    add_eos_token: bool | None
+    attn_implementation: str | None
+    tokenizer_force_default: bool
+    trust_remote_code: bool
+    pooling: str | None
+    l2_normalize: bool | None
+    world_size: int
+    num_questions: int
+    num_documents: int
+    question_ids_hash: str
+    questions_hash: str
+    document_ids_hash: str
+    document_content_hash: str | None
+
+
+class _EmbeddingCacheMetadata(TypedDict):
+    """Metadata saved alongside the consolidated query and document arrays."""
+
+    version: int
+    fingerprint: _EmbeddingCacheFingerprint
+    query_shape: list[int]
+    document_shape: list[int]
 
 
 def build_distributed(cfg_dist: dict[str, Any]) -> DistInfo:
@@ -180,6 +223,12 @@ def _validate_shard_shape(shard_path: Path, expected_size: int, actual_size: int
         raise ValueError(f"Shard shape mismatch for {shard_path}: got {actual_size} items, expected {expected_size}")
 
 
+class _CorpusEntry(TypedDict, total=False):
+    """Corpus descriptor whose other fields pass through unchanged."""
+
+    path: str
+
+
 class MineHardNegativesRecipe:
     """Recipe for mining hard negatives for encoder training.
 
@@ -227,6 +276,8 @@ class MineHardNegativesRecipe:
 
         # Model and tokenizer (populated in setup)
         self.model = None
+        self._model_pooling: str | None = None
+        self._model_l2_normalize: bool | None = None
         self.tokenizer = None
         self.multimodal_encoder = None
         self.multimodal_encoder_config = None
@@ -479,7 +530,7 @@ class MineHardNegativesRecipe:
 
         self.corpus_id = list(corpus_dict.keys())[0]
         self.documents_dataset = corpus_dict[self.corpus_id]
-        self.corpus_path = getattr(self.documents_dataset, "path", self.corpus_id)
+        self.corpus_path = self.documents_dataset.path
         self.questions_dataset = dataset
 
         logger.info(f"Loaded {len(dataset)} questions from corpus: {self.corpus_id} ({self.corpus_path})")
@@ -779,7 +830,7 @@ class MineHardNegativesRecipe:
 
         return cached_shard
 
-    def _get_cached_embedding_width(self, shape_key: str) -> int | None:
+    def _get_cached_embedding_width(self, shape_key: Literal["query_shape", "document_shape"]) -> int | None:
         """Return expected embedding width from matching cache metadata when available."""
         if self.multimodal_encoder is not None or not self._reuse_partial_embedding_cache:
             return None
@@ -1008,7 +1059,7 @@ class MineHardNegativesRecipe:
             return _concatenate_embedding_shards(all_embeddings)
         return np.empty((0, 0), dtype=np.float32)
 
-    def _hash_cache_values(self, values: list[Any] | None) -> str:
+    def _hash_cache_values(self, values: Sequence[str | int] | None) -> str:
         """Build a stable digest for ordered cache identity values."""
         hasher = hashlib.sha256()
         for value in values or []:
@@ -1036,11 +1087,30 @@ class MineHardNegativesRecipe:
         path = Path(str(path_value))
         if not path.exists():
             return None
+        # Cache and mined JSON can be nested under a model, tokenizer or corpus.
+        # Ignore only generated artifacts so other files in those directories still count.
+        path = path.resolve()
+        generated_files: set[Path] = set()
+        generated_dirs: set[Path] = set()
+        if self.cache_embeddings_dir:
+            cache = Path(self.cache_embeddings_dir).resolve()
+            generated_files.update(
+                cache / name
+                for name in (QUERY_EMBEDDINGS_FNAME, DOCUMENT_EMBEDDINGS_FNAME, EMBEDDINGS_CACHE_METADATA_FNAME)
+            )
+            generated_dirs.update(
+                cache / name for name in (CORPUS_CHUNKS_DIR, QUERY_SHARDS_DIR, MULTIMODAL_SCRATCH_DIR)
+            )
+        if self.train_file_output_path:
+            output = Path(self.train_file_output_path)
+            generated_files.add(output.parent.resolve() / output.name)
         files = [path] if path.is_file() else sorted(file_path for file_path in path.rglob("*") if file_path.is_file())
         root = path if path.is_dir() else path.parent
         hasher = hashlib.sha256()
-        hasher.update(str(path.resolve()).encode("utf-8"))
+        hasher.update(str(path).encode("utf-8"))
         for file_path in files:
+            if file_path in generated_files or any(file_path.is_relative_to(directory) for directory in generated_dirs):
+                continue
             try:
                 stat = file_path.stat()
             except OSError:
@@ -1051,11 +1121,9 @@ class MineHardNegativesRecipe:
             hasher.update(str(stat.st_mtime_ns).encode("utf-8"))
         return hasher.hexdigest()
 
-    def _get_ordered_doc_ids(self) -> list[Any]:
+    def _get_ordered_doc_ids(self) -> list[str]:
         """Return document IDs in embedding row order."""
-        if isinstance(self.idx_to_doc, dict):
-            return [self.idx_to_doc[idx] for idx in sorted(self.idx_to_doc)]
-        return list(self.idx_to_doc or [])
+        return [self.idx_to_doc[idx] for idx in sorted(self.idx_to_doc)]
 
     def _hash_ordered_document_contents(self) -> str | None:
         """Hash ordered corpus document IDs and text used for passage embeddings."""
@@ -1066,28 +1134,19 @@ class MineHardNegativesRecipe:
             document = self.documents_dataset.get_document_by_id(doc_id)
             hasher.update(str(doc_id).encode("utf-8"))
             hasher.update(b"\0")
-            serialized_document = json.dumps(document, sort_keys=True, default=str, separators=(",", ":"))
-            hasher.update(serialized_document.encode("utf-8"))
+            hasher.update(self._get_document_text(document).encode("utf-8"))
             hasher.update(b"\0")
         return hasher.hexdigest()
 
-    def _get_model_pooling(self):
-        """Return pooling metadata from the live model or cached model metadata."""
-        if hasattr(self, "_model_pooling"):
-            return self._model_pooling
-        if self.model is None:
-            return None
-        return getattr(self.model, "pooling", None)
+    def _get_model_pooling(self) -> str | None:
+        """Read pooling from the live model or its saved metadata."""
+        return self.model.pooling if self.model is not None else self._model_pooling
 
-    def _get_model_l2_normalize(self):
-        """Return l2 metadata from the live model or cached model metadata."""
-        if hasattr(self, "_model_l2_normalize"):
-            return self._model_l2_normalize
-        if self.model is None:
-            return None
-        return getattr(self.model, "l2_normalize", None)
+    def _get_model_l2_normalize(self) -> bool | None:
+        """Read l2_normalize from the live model or its saved metadata."""
+        return self.model.l2_normalize if self.model is not None else self._model_l2_normalize
 
-    def _build_cache_fingerprint(self) -> dict[str, Any]:
+    def _build_cache_fingerprint(self) -> _EmbeddingCacheFingerprint:
         """Build the cache identity used to decide whether embeddings are reusable."""
         return {
             "model_name_or_path": str(self.model_name_or_path),
@@ -1111,7 +1170,7 @@ class MineHardNegativesRecipe:
             "trust_remote_code": self.trust_remote_code,
             "pooling": self._get_model_pooling(),
             "l2_normalize": self._get_model_l2_normalize(),
-            "world_size": getattr(self.dist_env, "world_size", 1),
+            "world_size": self.dist_env.world_size,
             "num_questions": len(self.questions or []),
             "num_documents": len(self.idx_to_doc or {}),
             "question_ids_hash": self._hash_cache_values(self.question_ids),
@@ -1126,7 +1185,7 @@ class MineHardNegativesRecipe:
             return None
         return Path(self.cache_embeddings_dir) / EMBEDDINGS_CACHE_METADATA_FNAME
 
-    def _load_cache_metadata(self) -> dict[str, Any] | None:
+    def _load_cache_metadata(self) -> _EmbeddingCacheMetadata | None:
         """Load embedding cache metadata if it exists and is valid JSON."""
         metadata_path = self._cache_metadata_path()
         if metadata_path is None or not metadata_path.exists():
@@ -1141,10 +1200,10 @@ class MineHardNegativesRecipe:
 
     def _cache_metadata_matches(
         self,
-        metadata: dict[str, Any] | None,
+        metadata: _EmbeddingCacheMetadata | None,
         query_shape: tuple[int, ...] | None = None,
         document_shape: tuple[int, ...] | None = None,
-        expected_fingerprint: dict[str, Any] | None = None,
+        expected_fingerprint: _EmbeddingCacheFingerprint | None = None,
     ) -> bool:
         """Check whether cache metadata matches the current mining run."""
         if metadata is None:
@@ -1188,7 +1247,7 @@ class MineHardNegativesRecipe:
         metadata_path = self._cache_metadata_path()
         if metadata_path is None:
             return
-        metadata = {
+        metadata: _EmbeddingCacheMetadata = {
             "version": EMBEDDINGS_CACHE_METADATA_VERSION,
             "fingerprint": self._build_cache_fingerprint(),
             "query_shape": list(query_embeddings.shape),
@@ -1208,7 +1267,7 @@ class MineHardNegativesRecipe:
 
     def _load_embeddings_from_cache(
         self,
-        expected_fingerprint: dict[str, Any] | None = None,
+        expected_fingerprint: _EmbeddingCacheFingerprint | None = None,
     ) -> tuple[np.ndarray | None, np.ndarray | None]:
         """Load query and document embeddings from cache.
 
@@ -1600,10 +1659,8 @@ class MineHardNegativesRecipe:
             "overwrite_output": self.overwrite_output,
             # Model info (loaded directly from path, not from config)
             "model_name_or_path": str(self.model_name_or_path),
-            "pooling": self._model_pooling if hasattr(self, "_model_pooling") else self.model.pooling,
-            "l2_normalize": self._model_l2_normalize
-            if hasattr(self, "_model_l2_normalize")
-            else self.model.l2_normalize,
+            "pooling": self._get_model_pooling(),
+            "l2_normalize": self._get_model_l2_normalize(),
         }
         if self.multimodal_encoder is None:
             metadata.update(
@@ -1652,20 +1709,18 @@ class MineHardNegativesRecipe:
         """
         return {question_id: scores for question_id, scores in zip(self.question_ids, self.pos_scores)}
 
-    def _rewrite_corpus_paths_for_output(self, corpus_config: Any, output_path: Path) -> Any:
-        """Rewrite relative corpus paths so they still point to the input corpus from the output JSON location."""
-        input_dir = Path(self.train_qa_file_path).expanduser().resolve(strict=False).parent
-        output_dir = output_path.expanduser().resolve(strict=False).parent
+    def _rewrite_corpus_paths_for_output(
+        self, corpus_config: _CorpusEntry | list[_CorpusEntry], output_path: Path
+    ) -> _CorpusEntry | list[_CorpusEntry]:
+        """Rebase paths using the same lexical JSON directories as load_datasets."""
+        input_dir = os.path.dirname(os.path.abspath(self.train_qa_file_path))
+        output_dir = os.path.dirname(os.path.abspath(output_path))
 
-        def rewrite_entry(entry: Any) -> Any:
-            if not isinstance(entry, dict):
+        def rewrite_entry(entry: _CorpusEntry) -> _CorpusEntry:
+            path = entry.get("path")
+            if not path or os.path.isabs(path):
                 return entry
-            rewritten = dict(entry)
-            corpus_path = rewritten.get("path")
-            if isinstance(corpus_path, str) and corpus_path and not os.path.isabs(corpus_path):
-                source_corpus_path = (input_dir / corpus_path).resolve(strict=False)
-                rewritten["path"] = os.path.relpath(source_corpus_path, output_dir)
-            return rewritten
+            return {**entry, "path": os.path.relpath(os.path.join(input_dir, path), output_dir)}
 
         if isinstance(corpus_config, list):
             return [rewrite_entry(entry) for entry in corpus_config]
@@ -1741,24 +1796,14 @@ class MineHardNegativesRecipe:
             )
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
-        # Write output file with formatting. Write through a same-directory temp file so overwrite runs keep the
-        # previous mined dataset intact if serialization or the filesystem fails mid-write.
-        tmp_output_path = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                "w",
-                dir=output_path.parent,
-                prefix=f".{output_path.name}.",
-                suffix=".tmp",
-                delete=False,
-            ) as f:
-                tmp_output_path = Path(f.name)
-                json.dump(output, f, indent=4, ensure_ascii=False)
+        # Stage privately but let the umask govern new files and retain sharing permissions on refresh.
+        with tempfile.TemporaryDirectory(dir=output_path.parent, prefix=f".{output_path.name}.") as staging:
+            tmp_output_path = Path(staging) / output_path.name
+            with tmp_output_path.open("x", encoding="utf-8") as stream:
+                json.dump(output, stream, indent=4, ensure_ascii=False)
+            if output_path.is_file() and not output_path.is_symlink():
+                tmp_output_path.chmod(output_path.stat().st_mode & 0o777)
             tmp_output_path.replace(output_path)
-            tmp_output_path = None
-        finally:
-            if tmp_output_path is not None and tmp_output_path.exists():
-                tmp_output_path.unlink()
 
         logger.info(f"Output written to {output_path}")
 
@@ -1851,8 +1896,8 @@ class MineHardNegativesRecipe:
         print(f"  model_name_or_path:     {self.model_name_or_path}")
         print(f"  tokenizer_name_or_path: {self.tokenizer_name_or_path}")
         # Use cached metadata if available, otherwise get from model
-        pooling = self._model_pooling if hasattr(self, "_model_pooling") else self.model.pooling
-        l2_normalize = self._model_l2_normalize if hasattr(self, "_model_l2_normalize") else self.model.l2_normalize
+        pooling = self._get_model_pooling()
+        l2_normalize = self._get_model_l2_normalize()
         print(f"  pooling:                {pooling}")
         print(f"  l2_normalize:           {l2_normalize}")
         print("\nData:")

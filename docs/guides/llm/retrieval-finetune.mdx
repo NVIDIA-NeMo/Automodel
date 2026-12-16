@@ -243,7 +243,7 @@ removed from `neg_doc` and audited out of mined negatives before training. For a
 `examples/retrieval/data_utils/unroll_pos_docs.py` emits only a suffixed `question_id` plus `question`, `corpus_id`,
 `pos_doc`, and `neg_doc`. It does not add `original_question_id`. Keep a separate mapping from each suffixed ID to its
 source question if you need that lineage. The current miner also normalizes rows to the required retrieval fields and
-does not preserve extra row metadata. Keep sibling-positive rows out of the same in-batch-negative training batch,
+retains `original_question_id` when present. Keep sibling-positive rows out of the same in-batch-negative training batch,
 disable distributed in-batch negatives, or add qrels-aware sampling or masking. Keep the original qrels for offline
 recall at K (Recall@K), mean reciprocal rank at K (MRR@K), and normalized discounted cumulative gain at K (nDCG@K)
 evaluation.
@@ -628,17 +628,12 @@ passages from a corpus. The miner accepts the corpus ID-based local JSON format 
 [Retrieval Dataset](/datasets/retrieval-dataset). It does not accept inline JSONL or `hf://` sources directly. Mine one
 corpus-backed JSON file at a time.
 
-The miner enforces that the input resolves to exactly one corpus, but it does not enforce every required data invariant.
-Validate these conditions before launch:
+The miner checks that the input references exactly one corpus, every row's `corpus_id` matches that corpus, and
+each `question_id` is unique. Choose a `train_file_output_path` different from `train_qa_file_path`. To replace an
+existing output, set `mining.overwrite_output: true` in the configuration or pass `--mining.overwrite_output true`.
 
-- Every row's `corpus_id` must match the declared corpus.
-- Every `question_id` must be unique. Duplicate IDs overwrite entries in the miner's result lookup.
-- Use an absolute corpus path, or keep the output beside the input. Relative `corpus` paths are copied without being
-  rewritten when the output moves.
-- Make `train_file_output_path` different from `train_qa_file_path`, and make sure the output does not already exist.
-  The miner opens the output in write mode and overwrites an existing file without confirmation.
-- Keep lineage or custom metadata in a separate table. Mined rows are rebuilt from normalized retrieval fields, so
-  arbitrary row-level fields are not preserved.
+The miner creates the output directory, preserves custom row fields and rewrites relative corpus paths for the
+output location. It replaces the negative list and updates the document scores.
 
 The bi-encoder and cross-encoder quickstarts use `hf://` sources. For `nvidia/embed-nemotron-dataset-v1`, restore the
 maintained local layout with:
@@ -698,8 +693,7 @@ uv run torchrun \
 ```
 
 The mining script loads a concrete Hugging Face model path. It does not resolve NeMo AutoModel's `LATEST` keyword or pointer
-files. It creates the output parent directory and overwrites `train_file_output_path` if that file already exists. The
-miner preserves the input's top-level `corpus` value without rewriting relative paths.
+files.
 
 Match these mining settings to training:
 
@@ -707,8 +701,8 @@ Match these mining settings to training:
   prefixes because the miner concatenates prefixes directly, while `BiEncoderCollator` inserts the space.
 - Match `query_max_length`, `passage_max_length`, `add_bos_token`, and `add_eos_token` to the training tokenizer and
   truncation behavior.
-- Set `use_negatives_from_file` when you want to keep existing negatives before appending mined negatives. Deduplicate
-  and audit the combined list.
+- Set `use_negatives_from_file: true` to keep supplied negatives first. The miner removes known positives and
+  duplicates. Supplied negatives receive their mined score when available and `-1` otherwise.
 
 The miner does not accept `pooling` or `l2_normalize` settings. It calls
 `NeMoAutoModelBiEncoder.from_pretrained` without those arguments. The loader restores pooling and normalization from
@@ -716,15 +710,18 @@ supported Sentence Transformers checkpoint metadata. If the metadata is unavaila
 configuration or `avg`, and L2 normalization is enabled. Confirm that these fallback settings match training before
 mining from a legacy or external checkpoint.
 
-Use a new, empty `cache_embeddings_dir` for every model, input, prefix, sequence length, `corpus_chunk_size`, and world
-size. The miner reuses expected shard files even when `load_embeddings_from_cache` is `false`, and it does not record
-a fingerprint for the model, data, or embedding settings. Set `load_embeddings_from_cache: true` only when rerunning an
-unchanged job with both consolidated embedding archives present.
+To reuse text embeddings, set `load_embeddings_from_cache: true`. The miner compares the current run with
+`embedding_cache_metadata.json` in `cache_embeddings_dir`. It checks the model and tokenizer paths, local file
+sizes and modification times, query and corpus content, embedding settings, chunk size and world size.
+If the fingerprint differs or cache reuse is disabled, the miner recomputes the embeddings.
 
-`hard_negatives_to_mine` sets the maximum number of mined negatives per query. The miner can return fewer when the
-corpus has too few non-positive candidates. Margin filtering can leave `-inf` entries in the top results when too few
-finite candidates remain. Inspect the scores and per-query counts before training. The checked-in
-`examples/retrieval/data_utils/mining_config.yaml` documents the remaining mining defaults.
+Use a fresh cache directory if a remote model or tokenizer revision changes, or if you replace local weights
+without changing file sizes or modification times. Multimodal mining uses temporary storage and requires
+`load_embeddings_from_cache: false`.
+
+`hard_negatives_to_mine` limits how many negatives the miner selects per query. It can return fewer, including
+none, after excluding positives, non-finite scores and candidates above the margin threshold. Check the counts
+before training. See `examples/retrieval/data_utils/mining_config.yaml` for the default settings.
 
 Hard-negative mining distributes embedding generation, but rank `0` assembles the cache, performs final exact scoring,
 and materializes the full document embedding matrix. Use a smaller mining slice or a custom ANN or blockwise workflow
@@ -732,8 +729,7 @@ for very large corpora.
 
 Use the mined output as a corpus-backed `data_dir_list` source for another bi-encoder pass or for cross-encoder
 training. If the previous run used multiple sources, list each mined source file. The miner excludes IDs in `pos_doc`,
-but it cannot read external qrels or identify semantic duplicates. It also drops extra row metadata such as
-`original_question_id`.
+but it cannot read external qrels or identify semantic duplicates. It preserves fields such as `original_question_id`.
 
 NeMo AutoModel does not provide a mined-negative audit or cleanup utility. Before training, verify the output:
 
@@ -742,7 +738,7 @@ NeMo AutoModel does not provide a mined-negative audit or cleanup utility. Befor
 3. Negative IDs are unique within each row.
 4. Positive and negative scores are present and finite. Remove entries with scores such as `-inf`.
 5. Each row has enough distinct negatives for the next run's `n_passages`.
-6. The corpus path resolves from the mined file, and required lineage metadata is joined back explicitly.
+6. The corpus path resolves from the mined file, and the query IDs match the expected source records.
 
 Do not mine from validation or test corpora. Retain the original qrels for full-corpus evaluation.
 

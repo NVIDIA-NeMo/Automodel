@@ -368,6 +368,14 @@ def test_mining_metadata_records_json_serializable_multimodal_config_and_disable
     json.dumps(metadata)
 
 
+def test_guide_documents_opt_in_overwrite() -> None:
+    repo_root = Path(__file__).resolve().parents[3]
+    cfg = load_yaml_config(repo_root / "examples/retrieval/data_utils/mining_config.yaml")
+    guide = (repo_root / "docs/guides/llm/retrieval-finetune.mdx").read_text()
+    assert cfg.mining.overwrite_output is False
+    assert "--mining.overwrite_output true" in guide
+
+
 def test_multimodal_mining_example_resolves_typed_encoder_without_downloads():
     repo_root = Path(__file__).resolve().parents[3]
     cfg = load_yaml_config(repo_root / "examples/retrieval/data_utils/mining_multimodal_config.yaml")
@@ -612,6 +620,75 @@ def test_write_output_rewrites_relative_corpus_path_for_new_output_dir(tmp_path)
     assert (output_dir / corpus_path).resolve() == (input_dir / "FEVER_corpus").resolve()
 
 
+@pytest.mark.parametrize("layout", ["input_link", "output_link", "output_dir_link"])
+def test_mined_corpus_reloads_through_symlinks(tmp_path, layout, monkeypatch):
+    from datasets import Dataset, config
+
+    from nemo_automodel.components.datasets.llm.retrieval_dataset import load_datasets
+
+    monkeypatch.setattr(config, "HF_DATASETS_CACHE", tmp_path / "hf_cache")
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    (corpus / "merlin_metadata.json").write_text(json.dumps({"class": "TextQADataset", "corpus_id": "demo"}))
+    Dataset.from_list([{"id": "p1", "text": "positive"}]).to_parquet(str(corpus / "train.parquet"))
+    source = tmp_path / "source"
+    source.mkdir()
+    real = tmp_path / "nested" / "other"
+    real.mkdir(parents=True)
+    input_path = source / "train.json"
+    output_path = source / "mined.json"
+    if layout == "input_link":
+        input_path.symlink_to(real / "train.json")
+    elif layout == "output_link":
+        (real / "old.json").write_text("old")
+        output_path.symlink_to(real / "old.json")
+    else:
+        (tmp_path / "view").symlink_to(real, target_is_directory=True)
+        output_path = tmp_path / "view" / "mined.json"
+    row = {"question_id": "q", "question": "?", "corpus_id": "demo", "pos_doc": ["p1"], "neg_doc": []}
+    input_path.write_text(json.dumps({"corpus": {"path": "../corpus"}, "data": [row]}))
+    recipe = _make_recipe()
+    recipe.train_qa_file_path = str(input_path)
+    recipe.train_file_output_path = str(output_path)
+    recipe.overwrite_output = True
+    recipe.question_ids = ["q"]
+    recipe.mined_neg_indices = [[]]
+    recipe.mined_neg_scores = [[]]
+    recipe.pos_scores = [[0.8]]
+    recipe._get_mining_args_dict = lambda: {}
+    recipe._write_output()
+
+    _, corpora = load_datasets(str(output_path))
+    assert corpora["demo"].get_document_by_id("p1")["text"] == "positive"
+    if layout == "output_link":
+        assert not output_path.is_symlink()
+        assert (real / "old.json").read_text() == "old"
+
+
+@pytest.mark.parametrize("mask,existing,expected", [(0o022, False, 0o644), (0o002, False, 0o664), (0o077, True, 0o664)])
+def test_mined_output_permissions(tmp_path, mask, existing, expected):
+    source = tmp_path / "input.json"
+    source.write_text('{"data": []}')
+    output = tmp_path / "output.json"
+    if existing:
+        output.touch()
+        output.chmod(0o664)
+    recipe = _make_recipe()
+    recipe.train_qa_file_path = str(source)
+    recipe.train_file_output_path = str(output)
+    recipe.overwrite_output = existing
+    recipe.questions_dataset = []
+    recipe.question_ids = []
+    recipe.pos_scores = []
+    recipe._get_mining_args_dict = lambda: {}
+    previous = os.umask(mask)
+    try:
+        recipe._write_output()
+    finally:
+        os.umask(previous)
+    assert output.stat().st_mode & 0o777 == expected
+
+
 def test_write_output_uses_atomic_replace_on_dump_failure(tmp_path, monkeypatch):
     input_file = tmp_path / "input.json"
     output_file = tmp_path / "output.json"
@@ -660,7 +737,7 @@ def test_write_output_uses_atomic_replace_on_dump_failure(tmp_path, monkeypatch)
         recipe._write_output()
 
     assert output_file.read_text() == "existing mined data"
-    assert not list(tmp_path.glob(".output.json.*.tmp"))
+    assert not list(tmp_path.glob(".output.json.*"))
 
 
 def test_write_output_removes_stale_positive_score_for_non_finite_current_score(tmp_path):
@@ -864,6 +941,50 @@ def test_full_embeddings_cache_requires_matching_metadata(tmp_path):
 
     recipe.query_prefix = "different query: "
     assert not recipe._has_full_embeddings_cache()
+    assert recipe._load_embeddings_from_cache() == (None, None)
+
+
+def test_text_cache_uses_encoded_text_only_for_image_backed_documents(tmp_path: Path) -> None:
+    from PIL import Image
+
+    recipe = _make_cache_ready_recipe(tmp_path)
+    image_path = tmp_path / "image.png"
+    Image.new("RGB", (2, 2)).save(image_path)
+    with Image.open(image_path) as image:
+        first, second = image.copy(), image.copy()
+    document = {"title": "Title", "text": "Passage"}
+    recipe.documents_dataset.get_document_by_id = MagicMock(
+        side_effect=[
+            {**document, "image": first},
+            {**document, "image": second},
+            {**document, "title": "New title", "image": second},
+        ]
+    )
+
+    fingerprint = recipe._build_cache_fingerprint()
+    assert recipe._build_cache_fingerprint() == fingerprint
+    assert recipe._build_cache_fingerprint() != fingerprint
+
+
+def test_nested_cache_and_output_do_not_invalidate_input_fingerprints(tmp_path: Path) -> None:
+    source = tmp_path / "corpus"
+    source.mkdir()
+    cache = source / "cache"
+    output = source / "mined.json"
+    recipe = _make_cache_ready_recipe(cache)
+    recipe.corpus_path = str(source)
+    recipe.train_file_output_path = str(output)
+    embeddings = np.ones((1, 2), dtype=np.float32)
+    recipe._save_embeddings_to_cache(embeddings, embeddings)
+
+    output.write_text("{}")
+    (cache / "corpus_chunks").mkdir()
+    np.savez(cache / "corpus_chunks/chunk_0000.npz", embeddings)
+    cached_queries, cached_documents = recipe._load_embeddings_from_cache()
+    np.testing.assert_array_equal(cached_queries, embeddings)
+    np.testing.assert_array_equal(cached_documents, embeddings)
+
+    (source / "input.parquet").write_bytes(b"new data")
     assert recipe._load_embeddings_from_cache() == (None, None)
 
 
@@ -1096,7 +1217,14 @@ def test_encode_documents_chunk_uses_broadcast_cache_hit_on_non_main_rank(tmp_pa
     recipe._encode_chunk_distributed = MagicMock(side_effect=AssertionError("non-main rank should follow cache hit"))
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
 
-    def broadcast_cache_hit(flag, src):
+    def broadcast_cache_hit(flag: torch.Tensor, src: int) -> None:
+        """Simulate rank zero reporting a cache hit.
+
+        Args:
+            flag: Int64 tensor of shape [1], mutated in place to report the hit.
+            src: Source rank of the broadcast.
+        """
+        assert src == 0
         flag.fill_(1)
 
     monkeypatch.setattr(torch.distributed, "broadcast", broadcast_cache_hit)
@@ -1200,6 +1328,37 @@ def test_mine_hard_negatives_rejects_token_level_embeddings():
             batch_size=1,
             num_negs=1,
         )
+
+
+def _chunk_cache_hit_worker(rank: int, cache_dir: Path) -> None:
+    from datetime import timedelta
+
+    torch.distributed.init_process_group(
+        "gloo", init_method=f"file://{cache_dir / 'init'}", rank=rank, world_size=2, timeout=timedelta(seconds=20)
+    )
+    try:
+        recipe = _make_cache_ready_recipe(cache_dir)
+        recipe.dist_env = SimpleNamespace(world_size=2, rank=rank, is_main=rank == 0, device=torch.device("cpu"))
+        recipe._reuse_partial_embedding_cache = True
+        with patch.object(recipe, "_encode_chunk_distributed", side_effect=AssertionError("unexpected encoding")):
+            chunk = recipe._encode_documents_chunk([0], cache_dir / "corpus_chunks/chunk_0000.npz")
+        if rank == 0:
+            np.testing.assert_array_equal(chunk, [[2.0, 3.0]])
+        else:
+            assert chunk.shape == (0, 0)
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+def test_assembled_chunk_cache_hit_reaches_both_real_gloo_ranks(tmp_path: Path) -> None:
+    recipe = _make_cache_ready_recipe(tmp_path)
+    recipe.dist_env.world_size = 2
+    (tmp_path / "corpus_chunks").mkdir()
+    chunk = np.array([[2.0, 3.0]], dtype=np.float32)
+    np.savez(tmp_path / "corpus_chunks/chunk_0000.npz", chunk)
+    recipe._write_cache_metadata(np.ones_like(chunk), chunk)
+
+    torch.multiprocessing.spawn(_chunk_cache_hit_worker, args=(tmp_path,), nprocs=2, join=True)
 
 
 def _cache_failure_worker(rank, init_file, result_dir):
