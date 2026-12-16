@@ -20,13 +20,13 @@ def _pad_hard_negatives_for_gather(
     """Give hard negatives the same shape on every rank so they can be all-gathered.
 
     Ranks agree on the largest negatives count with one all-reduce. Each rank pads
-    its negatives to that count, or sends all-zero negatives when it has none, and
-    the returned mask marks those columns 0, so they score ``-inf``.
+    its negatives to that count with ones, or sends all-ones negatives when it has
+    none, and the returned mask marks those columns 0, so they score ``-inf``.
 
     Args:
         negatives: Tensors of shape [batch, negatives, hidden_i] that share the
             negatives axis and the mask. The first one decides whether this rank
-            has negatives; when it is None, every entry is replaced with zeros.
+            has negatives; when it is None, every entry is replaced with ones.
         hard_negatives_mask: Optional Tensor of shape [batch, negatives], nonzero
             for a real negative. None means every negative is real.
         queries: Tensors of shape [batch, hidden_i], one per entry of
@@ -54,7 +54,8 @@ def _pad_hard_negatives_for_gather(
     if hard_negatives_mask is None:
         hard_negatives_mask = torch.ones(batch, local_k, dtype=torch.long, device=queries[0].device)
     pad = global_k - local_k
-    negatives = [None if n is None else F.pad(n, (0, 0, 0, pad)) for n in negatives]
+    # Pad with ones, not zeros: F.normalize of an all-zero row gives NaN gradients in fp16.
+    negatives = [None if n is None else F.pad(n, (0, 0, 0, pad), value=1.0) for n in negatives]
     return negatives, F.pad(hard_negatives_mask.ne(0).long(), (0, pad))
 
 

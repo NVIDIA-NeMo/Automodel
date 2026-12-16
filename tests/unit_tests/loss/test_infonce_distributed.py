@@ -161,3 +161,30 @@ def test_cross_device_negatives_match_single_process_on_padded_batch(tmp_path, s
         torch.testing.assert_close(result["s_q_grad"], _WORLD_SIZE * s_q.grad[rows])
         if x["s_n"] is not None:
             torch.testing.assert_close(result["s_n_grad"], _WORLD_SIZE * s_n.grad[rows, : x["s_n"].shape[1]])
+
+
+def _fp16_step(rank: int, init_file: str, output_prefix: str) -> None:
+    dist.init_process_group(
+        "gloo", init_method=f"file://{init_file}", rank=rank, world_size=_WORLD_SIZE, timeout=timedelta(seconds=30)
+    )
+    try:
+        x = _rank_inputs("ragged_k", rank)
+        s_q, s_d, s_n = (x[key].half().requires_grad_() for key in ("s_q", "s_d", "s_n"))
+        InfoNCELoss()(s_q, s_d, hard_negatives=s_n, hard_negatives_mask=x["mask"]).backward()
+        torch.save({"s_q_grad": s_q.grad, "s_n_grad": s_n.grad}, f"{output_prefix}.{rank}")
+    finally:
+        dist.destroy_process_group()
+
+
+def test_fp16_gather_padding_keeps_gradients_finite(tmp_path):
+    """The padding added for the gather must not make fp16 gradients NaN, as all-zero rows do through F.normalize."""
+    mp.spawn(
+        _fp16_step,
+        args=(str(tmp_path / "rendezvous"), str(tmp_path / "result")),
+        nprocs=_WORLD_SIZE,
+        join=True,
+    )
+    for rank in range(_WORLD_SIZE):
+        result = torch.load(tmp_path / f"result.{rank}", weights_only=True)
+        assert torch.isfinite(result["s_q_grad"]).all()
+        assert torch.isfinite(result["s_n_grad"]).all()
