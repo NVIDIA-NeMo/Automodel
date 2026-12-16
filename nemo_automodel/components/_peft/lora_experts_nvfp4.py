@@ -16,18 +16,14 @@
 
 from typing import ClassVar
 
-import torch
-
-from nemo_automodel.components._peft.lora_experts import GroupedExpertsDeepEPLoRA, GroupedExpertsLoRA, LoraAInitMethod
-from nemo_automodel.components.moe.quantized_experts import (
-    GroupedExpertsDeepEPNVFP4,
-    GroupedExpertsNVFP4,
-    NVFP4ExpertStorageMixin,
-)
+from nemo_automodel.components._peft.lora_experts import GroupedExpertsDeepEPLoRA, GroupedExpertsLoRA
+from nemo_automodel.components.moe.quantized_experts import NVFP4ExpertStorageMixin
 
 
 class GroupedExpertsLoRANVFP4(NVFP4ExpertStorageMixin, GroupedExpertsLoRA):
     """GroupedExperts + LoRA with the frozen base weights resident in packed NVFP4.
+
+    Wraps ``GroupedExpertsNVFP4``, the packed experts that a model built for its NVFP4 checkpoint.
 
     The base gate/up and down projections are stored in the ModelOpt NVFP4 checkpoint format: packed
     fp4-e2m1 uint8, ``float8_e4m3fn`` block scales and fp32 per-row tensor scales, in the checkpoint
@@ -42,25 +38,11 @@ class GroupedExpertsLoRANVFP4(NVFP4ExpertStorageMixin, GroupedExpertsLoRA):
     _sums_top_k_after_ep_reduce: ClassVar[bool] = False
     _placeholder_weights_after_down: ClassVar[bool] = False
 
-    def __init__(
-        self,
-        orig_module: GroupedExpertsNVFP4,
-        lora_dim: int = 8,
-        alpha: int = 32,
-        lora_A_init_method: LoraAInitMethod | str = "xavier",
-        lora_dtype: torch.dtype | str | None = None,
-    ) -> None:
-        """Take over the packed base projections of ``orig_module`` and add the adapters on their device.
-
-        ``orig_module`` holds the packed experts that a model built for its NVFP4 checkpoint.
-        """
-        super().__init__(
-            orig_module, lora_dim=lora_dim, alpha=alpha, lora_A_init_method=lora_A_init_method, lora_dtype=lora_dtype
-        )
-
 
 class GroupedExpertsDeepEPLoRANVFP4(NVFP4ExpertStorageMixin, GroupedExpertsDeepEPLoRA):
     """GroupedExpertsDeepEP + LoRA with the frozen base weights resident in packed NVFP4.
+
+    Wraps ``GroupedExpertsDeepEPNVFP4``, the packed experts that a model built for its NVFP4 checkpoint.
 
     The DeepEP fused all-to-all token dispatch is reused unchanged from
     ``GroupedExpertsDeepEPLoRA``; only the two frozen base grouped GEMMs read the packed
@@ -72,19 +54,3 @@ class GroupedExpertsDeepEPLoRANVFP4(NVFP4ExpertStorageMixin, GroupedExpertsDeepE
     The packed bases are created empty and filled by the standard base-checkpoint load through the
     model's state-dict adapter; unquantized weights are not converted.
     """
-
-    def __init__(
-        self,
-        orig_module: GroupedExpertsDeepEPNVFP4,
-        lora_dim: int = 8,
-        alpha: int = 32,
-        lora_A_init_method: LoraAInitMethod | str = "xavier",
-        lora_dtype: torch.dtype | str | None = None,
-    ) -> None:
-        """Take over the packed base projections of ``orig_module`` and add the adapters on their device.
-
-        ``orig_module`` holds the packed experts that a model built for its NVFP4 checkpoint.
-        """
-        super().__init__(
-            orig_module, lora_dim=lora_dim, alpha=alpha, lora_A_init_method=lora_A_init_method, lora_dtype=lora_dtype
-        )
