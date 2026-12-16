@@ -14,9 +14,8 @@ from torch.distributed.tensor import DTensor, Partial, Replicate
 from nemo_automodel.components.models.muse_spark.quantization import nvfp4_expert_layers
 from nemo_automodel.components.models.muse_spark.state_dict_adapter import MuseSparkStateDictAdapter
 from nemo_automodel.components.moe import state_dict_utils
-from nemo_automodel.components.moe.nvfp4_state_dict import ExpertCheckpointLayout
+from nemo_automodel.components.moe.nvfp4_state_dict import CheckpointTensorSpec, ExpertCheckpointLayout
 from nemo_automodel.components.quantization.nvfp4 import NVFP4_BLOCK_SIZE
-from nemo_automodel.shared.checkpoint_tensor_spec import CheckpointTensorSpec
 
 _TEXT_SUFFIXES = {
     "self_attn.pre_qkv_proj_norm.weight": "input_layernorm.weight",

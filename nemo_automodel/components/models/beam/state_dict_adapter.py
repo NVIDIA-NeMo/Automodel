@@ -24,8 +24,7 @@ from nemo_automodel.components.models.beam.quantization import nvfp4_expert_laye
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.qwen3_moe.state_dict_adapter import Qwen3MoeStateDictAdapter
 from nemo_automodel.components.moe.config import MoEConfig
-from nemo_automodel.components.moe.nvfp4_state_dict import ModelOptNVFP4StateDictMixin
-from nemo_automodel.shared.checkpoint_tensor_spec import CheckpointTensorSpec
+from nemo_automodel.components.moe.nvfp4_state_dict import CheckpointTensorSpec, ModelOptNVFP4StateDictMixin
 
 if TYPE_CHECKING:
     from nemo_automodel.components.models.beam.config import BeamConfig

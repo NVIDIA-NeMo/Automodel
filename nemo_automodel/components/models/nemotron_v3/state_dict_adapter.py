@@ -23,8 +23,7 @@ from nemo_automodel.components.checkpoint.state_dict_adapter import StateDictAda
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.nemotron_v3.quantization import nvfp4_expert_layers
 from nemo_automodel.components.moe.config import MoEConfig
-from nemo_automodel.components.moe.nvfp4_state_dict import ModelOptNVFP4StateDictMixin
-from nemo_automodel.shared.checkpoint_tensor_spec import CheckpointTensorSpec
+from nemo_automodel.components.moe.nvfp4_state_dict import CheckpointTensorSpec, ModelOptNVFP4StateDictMixin
 
 logger = logging.getLogger(__name__)
 

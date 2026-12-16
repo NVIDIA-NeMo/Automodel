@@ -44,7 +44,7 @@ from nemo_automodel.components.moe.experts import (
     _to_local,
 )
 from nemo_automodel.components.moe.layers import MoE
-from nemo_automodel.components.moe.nvfp4_state_dict import ExpertCheckpointLayout
+from nemo_automodel.components.moe.nvfp4_state_dict import CheckpointTensorSpec, ExpertCheckpointLayout
 from nemo_automodel.components.quantization.mxfp4 import (
     MXFP4_BLOCK_SIZE,
     MXFP4GroupedMM,
@@ -58,7 +58,6 @@ from nemo_automodel.components.quantization.nvfp4 import (
     NVFP4GroupedMM,
     dequantize_nvfp4,
 )
-from nemo_automodel.shared.checkpoint_tensor_spec import CheckpointTensorSpec
 from nemo_automodel.shared.import_utils import safe_import_from
 
 if TYPE_CHECKING:

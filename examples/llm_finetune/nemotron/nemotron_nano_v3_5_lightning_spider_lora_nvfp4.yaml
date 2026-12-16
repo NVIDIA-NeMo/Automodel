@@ -56,7 +56,6 @@ checkpoint:
 
 peft:
   _target_: nemo_automodel.components._peft.lora.PeftConfig
-  expert_weight_format: nvfp4
   target_modules: [q_proj, k_proj, v_proj, o_proj, in_proj, shared_experts.up_proj, shared_experts.down_proj]
   # Replace the line above to also train the routed experts.
   # target_modules: [q_proj, k_proj, v_proj, o_proj, in_proj, shared_experts.up_proj, shared_experts.down_proj, experts]
