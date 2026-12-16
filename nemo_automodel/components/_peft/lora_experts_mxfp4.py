@@ -43,14 +43,9 @@ class GroupedExpertsLoRAMXFP4(MXFP4ExpertStorageMixin, GroupedExpertsLoRA):
         lora_dtype: torch.dtype | str | None = None,
     ) -> None:
         """Initialize the parent's adapters, then replace the frozen base storage."""
-        with torch.device(orig_module.gate_and_up_projs.device):
-            super().__init__(
-                orig_module,
-                lora_dim=lora_dim,
-                alpha=alpha,
-                lora_A_init_method=lora_A_init_method,
-                lora_dtype=lora_dtype,
-            )
+        super().__init__(
+            orig_module, lora_dim=lora_dim, alpha=alpha, lora_A_init_method=lora_A_init_method, lora_dtype=lora_dtype
+        )
         self._init_mxfp4_storage()
 
 
@@ -77,12 +72,7 @@ class GroupedExpertsDeepEPLoRAMXFP4(MXFP4ExpertStorageMixin, GroupedExpertsDeepE
         lora_dtype: torch.dtype | str | None = None,
     ) -> None:
         """Initialize the parent's adapters, then replace the frozen base storage."""
-        with torch.device(orig_module.gate_and_up_projs.device):
-            super().__init__(
-                orig_module,
-                lora_dim=lora_dim,
-                alpha=alpha,
-                lora_A_init_method=lora_A_init_method,
-                lora_dtype=lora_dtype,
-            )
+        super().__init__(
+            orig_module, lora_dim=lora_dim, alpha=alpha, lora_A_init_method=lora_A_init_method, lora_dtype=lora_dtype
+        )
         self._init_mxfp4_storage()

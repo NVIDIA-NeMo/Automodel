@@ -405,6 +405,8 @@ class NVFP4ExpertStorageMixin(PackedParameterProvider):
     """
 
     _NVFP4_BASE_NAMES: tuple[str, ...] = ("gate_and_up_projs", "down_projs")
+    # ``_init_weights`` skips these experts: the checkpoint load fills the packed projections.
+    _nvfp4_resident: ClassVar[bool] = True
     _accepts_per_expert_output: ClassVar[bool] = False
     _casts_bias_to_activation_dtype: ClassVar[bool] = False
     _placeholder_weights_after_down: ClassVar[bool] = True
@@ -421,8 +423,6 @@ class NVFP4ExpertStorageMixin(PackedParameterProvider):
     ) -> tuple[torch.dtype, torch.device]:
         """Take over the packed projections of ``orig_module``, the packed experts that a LoRA module wraps.
 
-        They replace the empty ones that the constructor of the LoRA module created on ``meta``.
-
         Returns:
             The dtype and the device that the adapters default to: ``config.dtype`` and the device of the
             packed codes.
@@ -435,7 +435,7 @@ class NVFP4ExpertStorageMixin(PackedParameterProvider):
             self._register_nvfp4_base_weight(name, packed, scales, global_scale)
         return self.config.dtype, self.gate_and_up_projs_nvfp4.device
 
-    def _create_projections(self) -> None:
+    def _create_packed_projections(self) -> None:
         """Create the expert biases and empty packed projections for the checkpoint load to fill.
 
         The packed parameters hold every routed expert in checkpoint orientation [experts, out, in]. Everything
@@ -461,8 +461,6 @@ class NVFP4ExpertStorageMixin(PackedParameterProvider):
                 torch.zeros((experts, out_dim, in_dim // block), dtype=torch.float8_e4m3fn),
                 torch.zeros((experts, out_dim), dtype=torch.float32),
             )
-        # ``_init_weights`` skips these experts: the checkpoint load fills the packed projections.
-        self._nvfp4_resident = True
 
     def _register_nvfp4_base_weight(
         self, name: str, packed: torch.Tensor, scales: torch.Tensor, global_scale: torch.Tensor
@@ -538,6 +536,10 @@ class GroupedExpertsNVFP4(NVFP4ExpertStorageMixin, GroupedExperts):
         _require_grouped_mm_backend(self, "nvfp4")
         self.requires_grad_(False)
 
+    def _create_projections(self) -> None:
+        """Create the biases and the empty packed projections; no unquantized projection is allocated."""
+        self._create_packed_projections()
+
 
 class GroupedExpertsDeepEPNVFP4(NVFP4ExpertStorageMixin, GroupedExpertsDeepEP):
     """Frozen routed experts with NVFP4-resident base weights under DeepEP dispatch.
@@ -572,6 +574,10 @@ class GroupedExpertsDeepEPNVFP4(NVFP4ExpertStorageMixin, GroupedExpertsDeepEP):
             dispatcher_async_dispatch=dispatcher_async_dispatch,
         )
         self.requires_grad_(False)
+
+    def _create_projections(self) -> None:
+        """Create the biases and the empty packed projections; no unquantized projection is allocated."""
+        self._create_packed_projections()
 
     def _mlp_on_dispatched_rows(
         self,
@@ -636,8 +642,6 @@ class GroupedExpertsTENVFP4(NVFP4ExpertStorageMixin, GroupedExpertsTE):
             dispatcher_share_token_dispatcher=dispatcher_share_token_dispatcher,
             dispatcher_async_dispatch=dispatcher_async_dispatch,
         )
-        # The shared expert initializer skips modules whose weights come from the checkpoint.
-        self._nvfp4_resident = True
         self._weights_trainable = True
         self._te_weights_built = False
         # Outer scale every expert weight was built with, per projection: [local experts].

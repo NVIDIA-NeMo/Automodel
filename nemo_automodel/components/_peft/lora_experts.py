@@ -103,6 +103,9 @@ class GroupedExpertsLoRAMixin(GroupedExpertsBase):
     _casts_bias_to_activation_dtype: ClassVar[bool] = False
     _placeholder_weights_after_down: ClassVar[bool] = True
 
+    def _create_projections(self) -> None:
+        """Allocate nothing: ``_init_adapter`` takes over the projections and biases of the wrapped experts."""
+
     def _init_adapter(
         self,
         orig_module: GroupedExperts | GroupedExpertsDeepEP,
@@ -121,9 +124,9 @@ class GroupedExpertsLoRAMixin(GroupedExpertsBase):
             lora_dtype: Dtype of the adapters; the dtype of the base projections when None.
         """
         base_dtype, device = self._share_base_projections(orig_module)
+        self.gate_up_proj_bias = orig_module.gate_up_proj_bias
+        self.down_proj_bias = orig_module.down_proj_bias
         if self.expert_bias:
-            self.gate_up_proj_bias = orig_module.gate_up_proj_bias
-            self.down_proj_bias = orig_module.down_proj_bias
             assert self.gate_up_proj_bias is not None
             assert self.down_proj_bias is not None
             self.gate_up_proj_bias.requires_grad = False
@@ -250,9 +253,7 @@ class GroupedExpertsLoRA(GroupedExpertsLoRAMixin, GroupedExperts):
         lora_A_init_method: LoraAInitMethod | str = "xavier",
         lora_dtype: torch.dtype | str | None = None,
     ) -> None:
-        # Build the wrapper without allocating another full set of expert weights.
-        with torch.device("meta"):
-            super().__init__(orig_module.config)
+        super().__init__(orig_module.config)
         self.expert_activation_grouped = orig_module.expert_activation_grouped
         # Copy backend setting from original (super().__init__ defaults to False without backend)
         self.use_torch_mm = orig_module.use_torch_mm
@@ -287,9 +288,7 @@ class GroupedExpertsDeepEPLoRA(GroupedExpertsLoRAMixin, GroupedExpertsDeepEP):
         lora_A_init_method: LoraAInitMethod | str = "xavier",
         lora_dtype: torch.dtype | str | None = None,
     ) -> None:
-        # Build the wrapper without allocating another full set of expert weights.
-        with torch.device("meta"):
-            super().__init__(orig_module.config)
+        super().__init__(orig_module.config)
         self._copy_dispatcher_settings(orig_module)
         self.expert_activation = orig_module.expert_activation
         # The EP layout and the dispatcher of orig_module as they are now; init_token_dispatcher sets them.
