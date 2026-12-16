@@ -5,7 +5,7 @@ position: 17
 ---
 ## Introduction
 
-Diffusion language models (dLLMs) generate text by iteratively denoising a corrupted sequence rather than generating one token at a time from left to right, as autoregressive (AR) models do. Masked-diffusion families such as LLaDA start from `[MASK]` tokens and progressively unmask the most confident positions. DiffusionGemma instead corrupts the response canvas with uniform-random vocabulary tokens (no `[MASK]`) and denoises that canvas in blocks.
+NeMo AutoModel supports fine-tuning diffusion language models (dLLMs), which generate text by iteratively denoising a corrupted sequence rather than generating one token at a time from left to right, as autoregressive (AR) models do. Masked-diffusion families such as LLaDA start from `[MASK]` tokens and progressively unmask the most confident positions. DiffusionGemma instead corrupts the response canvas with uniform-random vocabulary tokens (no `[MASK]`) and denoises that canvas in blocks.
 
 This approach enables parallel token generation and bidirectional attention, giving the model more context for each prediction than AR models provide.
 
@@ -13,10 +13,11 @@ NeMo AutoModel currently supports the following dLLM model families:
 
 - **LLaDA or LLaDA2 (Masked Diffusion Language Model or MDLM)**: This bidirectional masked diffusion model receives corrupted tokens and predicts the clean token at each masked position. For details, refer to the [LLaDA2 paper](https://arxiv.org/abs/2602.08676).
 - **Nemotron-Labs-Diffusion (hybrid)**: This model combines diffusion with an autoregressive loss. During training, the model processes clean tokens and a `masked_indices` sidecar, learning both a diffusion objective and an autoregressive objective simultaneously.
-- **DiffusionGemma (block diffusion)**: A causal encoder reads the clean prompt and response; a bidirectional decoder denoises a response canvas corrupted with uniform-random vocabulary tokens. Training adds a co-trained encoder AR loss. See the [DiffusionGemma Fine-Tuning Guide](/recipes-e2e-examples/diffusiongemma).
-- **DFlash**: This speculative block diffusion model uses a small draft model that proposes tokens for a block conditioned on hidden states from a frozen target language model (LM). A decay-weighted loss trains the draft model to predict target tokens. See the [DFlash paper](https://arxiv.org/abs/2602.06036).
+- **DiffusionGemma (block diffusion)**: A causal encoder reads the clean prompt and response. A bidirectional decoder denoises a response canvas corrupted with uniform-random vocabulary tokens. Training adds a co-trained encoder AR loss. Refer to the [DiffusionGemma Fine-Tuning Guide](/recipes-e2e-examples/diffusiongemma).
+- **DFlash**: This speculative block diffusion model uses a small draft model that proposes tokens for a block conditioned on hidden states from a frozen target language model (LM). A decay-weighted loss trains the draft model to predict target tokens. Refer to the [DFlash paper](https://arxiv.org/abs/2602.06036).
 
 ### Workflow Overview
+The following diagram shows the four steps of the fine-tuning workflow:
 
 ```text
 ┌──────────────┐    ┌──────────────┐    ┌──────────────┐    ┌──────────────┐
@@ -44,7 +45,7 @@ The following table lists the supported models, their training modes, loss funct
 |---|---|---|---|---|
 | LLaDA | `mdlm` | MDLM cross-entropy | Standalone full-forward denoising without a key-value (KV) cache | [llada_sft.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/dllm_sft/llada_sft.yaml) |
 | LLaDA2 | `mdlm` | MDLM cross-entropy | Built-in block-refinement generation | [llada2_sft.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/dllm_sft/llada2_sft.yaml) |
-| SCDD (LLaDA backbone) | `scdd` | Self-correcting discrete-diffusion NELBO (denoise + correction terms) | Ancestral sampling over the whole canvas, with per-step self-correction | [llada_scdd.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/dllm_sft/llada_scdd.yaml) |
+| Self-Correcting Discrete Diffusion (SCDD) with LLaDA backbone | `scdd` | Self-correcting discrete-diffusion NELBO (denoise + correction terms) | Ancestral sampling over the whole canvas, with per-step self-correction | [llada_scdd.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/dllm_sft/llada_scdd.yaml) |
 | Nemotron-Labs-Diffusion | `hybrid` | Diffusion and AR (alpha-weighted) | Block diffusion with KV cache | [nemotron_labs_diffusion_sft.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/dllm_sft/nemotron_labs_diffusion_sft.yaml) |
 | DiffusionGemma | `block_diffusion` | Flat block-diffusion cross-entropy and encoder AR | Built-in Hugging Face diffusion sampler (entropy-bounded denoising) | [diffusion_gemma_sft.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/dllm_sft/diffusion_gemma_sft.yaml) |
 | DFlash | `dflash` | Decay-weighted cross-entropy (Equation 4) | Training only (decoding occurs in the speculative-decoding stack) | [dflash_sft.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/dllm_sft/dflash_sft.yaml) |
@@ -114,8 +115,8 @@ dataset:
 
 ### Configure SCDD
 
-SCDD (see the [SCDD paper](https://openreview.net/forum?id=zQKlzKB6I9)) trains self-correction into the model
-instead of bolting it on at inference. Its forward process mixes the usual absorbing `[MASK]` noise
+SCDD (refer to the [SCDD paper](https://openreview.net/forum?id=zQKlzKB6I9)) trains self-correction into the model
+instead of adding it at inference. Its forward process mixes the usual absorbing `[MASK]` noise
 with **uniform token transitions**, so the model is trained on contexts that contain
 wrong-but-plausible tokens and learns to overwrite them. The objective adds a correction term at
 every visible position on top of the familiar denoising term at `[MASK]` positions. That extra term
@@ -284,7 +285,7 @@ The following table describes the key configuration fields for DFlash fine-tunin
 
 <Note>
 The `dpace*` variants implement D-PACE (Dynamic Position-Aware Cross-Entropy),
-which reweights each position by detached cumulative draft confidence; see
+which reweights each position by detached cumulative draft confidence; refer to
 [arXiv:2605.18810](https://arxiv.org/abs/2605.18810). Their weighted sum is
 divided by the globally reduced batch size times `num_blocks_per_sample`. This
 is equivalent to the local mean used by the dedicated DFlash recipe
@@ -341,7 +342,7 @@ You can then point the recipe configuration `dataset.path_or_dataset_id` to the 
 
 I-DLM ([Introspective Diffusion LM](https://arxiv.org/abs/2604.11035), Yu et al., 2026) converts a pretrained autoregressive LM into a diffusion LM by all-masked fine-tuning. Each step concatenates a fully masked copy `x_t` and the clean copy `x_0` into a length-`2L` sequence run under a block-diffusion attention mask, with a Dream-style next-token logit shift. Two cross-entropy terms, both over the response tokens, are combined: `CE_noisy` (decode `q`, the masked copy conditioned on the clean ground-truth prefix) and `CE_clean` (verify `p`, the clean copy under strict causal attention).
 
-See [`qwen3_8b_idlm.yaml`](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/dllm_sft/qwen3_8b_idlm.yaml) for the full working configuration. The following example shows the key I-DLM-specific sections:
+Refer to [`qwen3_8b_idlm.yaml`](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/dllm_sft/qwen3_8b_idlm.yaml) for the full working configuration. The following example shows the key I-DLM-specific sections:
 
 ```yaml
 model:
@@ -367,7 +368,7 @@ The mask is built for `sdpa` or `eager` (dense additive) or `flex_attention` (sp
 
 [Uno](https://arxiv.org/abs/2609.04010) (Sahoo et al., 2026) adds diffusion weights to a frozen autoregressive LM as a LoRA adapter so that the model can draft a block of tokens in parallel and verify them losslessly with the same weights, without a separate draft model. Training uses the I-DLM `[x_t | x_0]` forward pass: every response token in `x_t` is replaced by a uniform random token, the adapter is applied to the `x_t` copy only, and the loss is the total variation between the adapter-on `x_t` and the frozen adapter-off `x_0` next-token distributions. The block size follows an increasing curriculum.
 
-See [`qwen3_8b_uno.yaml`](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/dllm_sft/qwen3_8b_uno.yaml) for the full configuration of the released Uno-Qwen3-8B recipe. The following example shows the key Uno-specific sections:
+Refer to [`qwen3_8b_uno.yaml`](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/dllm_sft/qwen3_8b_uno.yaml) for the full configuration of the released Uno-Qwen3-8B recipe. The following example shows the key Uno-specific sections:
 
 ```yaml
 peft:
@@ -387,7 +388,7 @@ dllm:
       - {block_size: 16, tokens: 2457337856}
 ```
 
-Uno requires a `peft:` LoRA config without DoRA and, like I-DLM, does not support FlashAttention-2 or context parallelism; tensor parallelism is also unsupported. Packed sequences are not supported because the I-DLM mask has no document boundaries; use `padding: max_length` as the example does.
+Uno requires a `peft:` LoRA config without DoRA and, like I-DLM, does not support FlashAttention-2 or context parallelism. Tensor parallelism is also unsupported. Packed sequences are not supported because the I-DLM mask has no document boundaries. Use `padding: max_length` as the example does.
 
 The implementation follows the released Uno-Qwen3-8B recipe where it differs from the paper text: the adapter is gated on for the whole noisy `x_t` copy, prompt positions included; replacement tokens are drawn uniformly from `[0, max(input_ids) + 1)` of each microbatch rather than the full vocabulary; and while the gate is installed every LoRA linear runs the plain per-layer path, so Uno training does not use the fused-MLP or memory-efficient LoRA kernels. The curriculum block size also applies to validation, so `val_loss` is not comparable across curriculum stages. The logged `dllm_loss` is the paper's `L_TV`, the full L1 distance between the two next-token distributions, which equals `2 × (1 − acceptance rate)`. The saved adapter (the checkpoint's `model/` directory) is a standard PEFT adapter for Uno's lossless speculative decoding.
 
@@ -441,7 +442,7 @@ uv run torchrun --nproc-per-node=8 \
 
 ### Fine-Tune DiffusionGemma
 
-Prepare the GSM8K chat JSONL once, then launch full SFT or LoRA. See the [DiffusionGemma Fine-Tuning Guide](/recipes-e2e-examples/diffusiongemma) for the training objective and LoRA target modules.
+Prepare the GSM8K chat JSONL once, then launch full SFT or LoRA. Refer to the [DiffusionGemma Fine-Tuning Guide](/recipes-e2e-examples/diffusiongemma) for the training objective and LoRA target modules.
 
 ```bash
 python examples/dllm_sft/prep_gsm8k.py
