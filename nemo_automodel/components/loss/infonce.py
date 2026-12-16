@@ -244,15 +244,18 @@ def infonce_distill_loss(
     s_d = student_documents.float()
     t_q = teacher_queries.float().detach()
     t_d = teacher_documents.float().detach()
-    s_n = student_hard_negatives.float() if has_hard_negs else None
-    t_n = teacher_hard_negatives.float().detach() if has_hard_negs else None
+    s_n: torch.Tensor | None = None
+    t_n: torch.Tensor | None = None
+    if student_hard_negatives is not None and teacher_hard_negatives is not None:
+        s_n = student_hard_negatives.float()
+        t_n = teacher_hard_negatives.float().detach()
 
     if normalize:
         s_q = F.normalize(s_q, dim=-1)
         s_d = F.normalize(s_d, dim=-1)
         t_q = F.normalize(t_q, dim=-1)
         t_d = F.normalize(t_d, dim=-1)
-        if has_hard_negs:
+        if s_n is not None and t_n is not None:
             s_n = F.normalize(s_n, dim=-1)
             t_n = F.normalize(t_n, dim=-1)
 
@@ -349,6 +352,8 @@ def infonce_distill_loss(
 class InfoNCELoss(nn.Module):
     """InfoNCE loss module with optional learnable temperature."""
 
+    tau: torch.Tensor
+
     def __init__(
         self,
         temperature: float = 0.05,
@@ -379,7 +384,7 @@ class InfoNCELoss(nn.Module):
             return torch.exp(-self.log_inv_tau)
         return self.tau
 
-    def forward(
+    def forward(  # ty: ignore[invalid-mutable-override]
         self,
         queries: torch.Tensor,
         documents: torch.Tensor,
@@ -434,7 +439,7 @@ class InfoNCEDistillLoss(nn.Module):
         self.divergence = divergence
         self.cross_device_negatives = cross_device_negatives
 
-    def forward(
+    def forward(  # ty: ignore[invalid-mutable-override]
         self,
         student_queries: torch.Tensor,
         student_documents: torch.Tensor,
