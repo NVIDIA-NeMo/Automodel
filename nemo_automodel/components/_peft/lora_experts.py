@@ -200,8 +200,10 @@ class _ExpertLoRAProjections(_ExpertProjections):
 
     def _project(self, rows: torch.Tensor, name: ProjectionName, offs: torch.Tensor) -> torch.Tensor:
         """Apply projection ``name`` plus its LoRA term; the tensors are those of ``_base_mm``."""
-        base = self._base_mm(rows, name, offs)
+        # Cast the factors before the base GEMM: backward then widens the adapter gradients to the factor dtype
+        # after the base GEMM backward, during which the packed variants hold a dequantized weight.
         lora_A, lora_B = self._lora_factors(name, rows.dtype)
+        base = self._base_mm(rows, name, offs)
         return base + torch._grouped_mm(torch._grouped_mm(rows, lora_A, offs=offs), lora_B, offs=offs) * self.scale
 
     def _placeholder_project(self, rows: torch.Tensor, name: ProjectionName) -> torch.Tensor:
