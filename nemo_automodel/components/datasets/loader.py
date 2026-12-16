@@ -267,9 +267,11 @@ class PackingConfig:
     """
 
     def __post_init__(self) -> None:
-        """Reject an output format that no collater emits."""
+        """Reject an output format that no collater emits, or one set for data that is not packed here."""
         if self.output_format not in ("batched", "thd"):
             raise ValueError("output_format must be batched or thd")
+        if self.prepacked and self.output_format != type(self).output_format:
+            raise ValueError("output_format does not apply to prepacked data: its rows are collated by collate_fn")
 
     @property
     def _effective_cache_dir(self) -> str | None:
@@ -857,8 +859,11 @@ class DataloaderConfig:
         """Selected native packing/collator format; stream subclasses supply their own."""
         from nemo_automodel.components.datasets.utils import packed_sequence_thd_collater
 
-        # Next to the THD collater, anything but a THD packing config has always been set up as THD.
-        if self.collate_fn is packed_sequence_thd_collater and not isinstance(self.packing, ThdPackingConfig):
+        # Packing that runs here collates its own packs. Other rows are THD through the THD collater and
+        # keep the format of their packing otherwise.
+        if self.packing is not None and not self.packing.prepacked:
+            return self.packing.output_format
+        if self.collate_fn is packed_sequence_thd_collater:
             return "thd"
         return "batched" if self.packing is None else self.packing.output_format
 
