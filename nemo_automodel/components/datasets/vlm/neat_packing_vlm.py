@@ -250,16 +250,18 @@ def _estimate_sample_length(
     video_cfg: dict | None = None,
     count_image_tokens: Callable[[int, int], int | None] | None = None,
     raw_image_token_budget: int | None = None,
+    count_meta_image_tokens: Callable[[int, int], int | None] | None = None,
 ) -> _SampleLengthEstimate:
     """Estimate token count from raw conversation without tokenization.
 
     Uses pre-computed ``_text_tokens`` (from ``precompute_tokens.py``) when
-    available, otherwise falls back to ``chars // 3``.  Image sizes come from
-    ``mm_inputs_meta`` when the sample has it, otherwise from the image's pixels,
-    and ``count_image_tokens(height, width)`` converts each size to tokens, so a
-    sample is counted the same with and without metadata. Videos with metadata
-    are estimated via ``smart_resize`` from ``video_cfg``.
-    Without metadata, a fixed raw image token budget takes precedence over counting individual image sizes.
+    available, otherwise falls back to ``chars // 3``.  A sample with
+    ``mm_inputs_meta`` takes its image sizes from there and
+    ``count_meta_image_tokens(height, width)`` converts each size to tokens;
+    its videos are estimated via ``smart_resize`` from ``video_cfg``. A sample
+    without metadata takes its image sizes from the images' pixels and
+    ``count_image_tokens(height, width)`` converts them; a fixed raw image
+    token budget takes precedence over that.
     Media whose size is unknown or that the counter returns ``None`` for, and all
     media without a counter, count as ``_FALLBACK_MEDIA_TOKENS``.
     """
@@ -290,14 +292,14 @@ def _estimate_sample_length(
 
     unsized_media = 0
     mm_meta = example.get("mm_inputs_meta")
-    if mm_meta is not None and (count_image_tokens is not None or video_cfg is not None):
+    if mm_meta is not None and (count_meta_image_tokens is not None or video_cfg is not None):
         media_tokens = 0
         for img_meta in mm_meta.get("images_meta") or ():
             if img_meta is None:
                 continue
             image_tokens = None
-            if count_image_tokens is not None:
-                image_tokens = count_image_tokens(int(img_meta[0]), int(img_meta[1]))
+            if count_meta_image_tokens is not None:
+                image_tokens = count_meta_image_tokens(int(img_meta[0]), int(img_meta[1]))
             if image_tokens is None:
                 media_tokens += _FALLBACK_MEDIA_TOKENS
                 unsized_media += 1
@@ -866,15 +868,16 @@ def neat_pack_dataset_vlm(
     # this runtime method lookup with an explicit interface.
     token_counter = getattr(processor, "estimate_packed_tokens", None)
     video_cfg = LengthGroupedSampler._extract_video_config(processor) if processor is not None else None
-    count_image_tokens = _image_token_counter(processor)
+    # Rows with mm_inputs_meta also get the smart_resize estimate when the processor has no count of its
+    # own; rows without metadata keep _FALLBACK_MEDIA_TOKENS for such a processor.
+    count_meta_image_tokens = _image_token_counter(processor)
+    count_image_tokens = _image_token_counter(processor, estimate_without_count=False)
     if token_counter is not None:
         logger.info("Neat packing VLM: using processor token counts without pixel decoding.")
     elif raw_image_token_budget is not None:
         logger.info("Neat packing VLM: budgeting %d tokens per image without media metadata.", raw_image_token_budget)
-    elif count_image_tokens is not None:
-        logger.info("Neat packing VLM: using the processor's per-image token count.")
-    elif video_cfg is not None:
-        logger.info("Neat packing VLM: using the processor's video config for media token estimation.")
+    elif count_meta_image_tokens is not None or video_cfg is not None:
+        logger.info("Neat packing VLM: using the processor for media token estimation.")
     else:
         logger.warning(
             "Neat packing VLM: no processor provided — media tokens will use "
@@ -916,6 +919,7 @@ def neat_pack_dataset_vlm(
                     video_cfg=video_cfg,
                     count_image_tokens=count_image_tokens,
                     raw_image_token_budget=raw_image_token_budget,
+                    count_meta_image_tokens=count_meta_image_tokens,
                 )
             unsized_media += estimate.unsized_media
             est_len = _aligned_length(max(estimate.total_tokens - 1, 0), sequence_alignment)  # -1 for shift

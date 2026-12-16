@@ -205,6 +205,13 @@ class TestImageTokenCounterFallback:
 
         assert _image_token_counter(processor)(2048, 2048) == 576
 
+    def test_lone_longest_edge_bounds_the_area(self):
+        # As on main, the estimate reads ``size.longest_edge`` as an area even without ``shortest_edge``: a bound
+        # of 1540 pixels shrinks 512x512 to one 28x28 merge block, (28 / 14) ** 2 / 2**2 = 1 token (324 without it).
+        processor = SimpleNamespace(image_processor=SimpleNamespace(patch_size=14, size={"longest_edge": 1540}))
+
+        assert _image_token_counter(processor)(512, 512) == 1
+
     def test_merge_size_comes_from_image_processor(self):
         # Without merging, 512x512 is resized to 518x518 (37 patches of 14 per side): 37 * 37 = 1369 tokens.
         processor = SimpleNamespace(image_processor=SimpleNamespace(patch_size=14, merge_size=1))
@@ -241,16 +248,18 @@ class _NemotronOmniStyleProcessor:
     ],
     ids=["nemotron-omni-512", "nemotron-omni-2048", "kimi-vl-512", "kimi-vl-2048"],
 )
-class TestProcessorWithoutCountKeepsQwenDefaultEstimate:
-    """Processors that cannot count their image tokens get one estimate at every call site."""
+class TestProcessorWithoutCountKeepsPreviousEstimate:
+    """Processors that cannot count their image tokens keep the estimate each call site gave them before."""
 
-    @pytest.mark.parametrize("with_metadata", [False, True])
-    def test_packing(self, processor, height, width, expected, with_metadata, monkeypatch):
-        example = {"conversation": _conversation(height, width)}
-        if with_metadata:
-            example["mm_inputs_meta"] = {"images_meta": [[height, width]]}
+    def test_packing_with_metadata(self, processor, height, width, expected, monkeypatch):
+        example = {"conversation": _conversation(height, width), "mm_inputs_meta": {"images_meta": [[height, width]]}}
 
         assert _packing_media_tokens(example, processor, monkeypatch) == expected
+
+    def test_packing_without_metadata_plans_the_flat_fallback(self, processor, height, width, expected, monkeypatch):
+        example = {"conversation": _conversation(height, width)}
+
+        assert _packing_media_tokens(example, processor, monkeypatch) == 500
 
     def test_drop_overlong(self, processor, height, width, expected):
         assert _estimate_media_tokens(_conversation(height, width), _image_token_counter(processor)) == expected - 1

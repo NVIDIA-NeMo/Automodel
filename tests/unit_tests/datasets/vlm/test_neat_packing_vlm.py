@@ -913,7 +913,8 @@ class TestEstimateSampleLength:
         # Qwen3.5 resizes 560x560 to 576x576: (576 / 16) * (576 / 16) / 2**2 = 324 tokens.
         example["mm_inputs_meta"] = {"images_meta": [[560, 560]]}
 
-        estimate = _estimate_sample_length(example, count_image_tokens=_image_token_counter(_qwen3_5_processor()))
+        count_image_tokens = _image_token_counter(_qwen3_5_processor())
+        estimate = _estimate_sample_length(example, count_meta_image_tokens=count_image_tokens)
 
         assert estimate.media_tokens == 324
         assert estimate.unsized_media == 0

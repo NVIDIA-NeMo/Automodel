@@ -29,6 +29,7 @@ from nemo_automodel.components.datasets.packing import (
     build_packed_sequence_metadata,
     resolve_packing_contract,
 )
+from nemo_automodel.components.datasets.vlm.conversation import ConversationMessage
 from nemo_automodel.components.datasets.vlm.media import pad_image_tensors
 
 try:
@@ -1237,7 +1238,9 @@ def _ensure_rgb(conversations, preserve_alpha: bool = False):
     return conversations
 
 
-def _estimate_media_tokens(conversation, count_image_tokens):
+def _estimate_media_tokens(
+    conversation: Sequence[ConversationMessage], count_image_tokens: Callable[[int, int], int | None] | None
+) -> int:
     """Estimate expanded media token count from image/video dimensions.
 
     Returns total extra tokens beyond the single-placeholder-per-media count

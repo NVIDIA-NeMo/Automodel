@@ -71,8 +71,12 @@ def _smart_resize_video(
     return h_bar, w_bar
 
 
-class _QwenImageGeometry(NamedTuple):
-    """Resize settings of an image processor that sizes images with Qwen's ``smart_resize``.
+class _SmartResizeSettings(NamedTuple):
+    """Inputs of the ``smart_resize`` image-token estimate for one image processor.
+
+    Each value is the image processor's own setting where it has one and Qwen2-VL's default where it
+    does not, so for an image processor that does not resize like Qwen they describe an approximation,
+    not its real resize.
 
     Attributes:
         patch_size: Patch edge in pixels.
@@ -87,14 +91,14 @@ class _QwenImageGeometry(NamedTuple):
     max_pixels: int
 
 
-def _qwen_image_geometry(processor: "ProcessorMixin | None") -> _QwenImageGeometry | None:
-    """Return the settings for Qwen's resize arithmetic read from ``processor.image_processor``.
+def _smart_resize_settings(processor: "ProcessorMixin | None") -> _SmartResizeSettings | None:
+    """Return the ``smart_resize`` estimate's settings, read from ``processor.image_processor``.
 
     Qwen image processors keep the pixel-area bounds in ``min_pixels`` / ``max_pixels`` or in the
     ``shortest_edge`` / ``longest_edge`` pair of ``size``. A missing ``patch_size``, ``merge_size`` or
-    bound takes Qwen2-VL's default, so an image processor that does not resize like Qwen still gets the
-    estimate this module has always given it. Returns ``None`` without an image processor and for a
-    ``patch_size`` that is not an integer.
+    bound takes Qwen2-VL's default (14, 2, 56 * 56 and 14 * 14 * 4 * 1280), so an image processor that
+    does not resize like Qwen still gets the estimate this module has always given it. Returns ``None``
+    without an image processor and for a ``patch_size`` that is present and not an integer.
     """
     ip = getattr(processor, "image_processor", None)
     if ip is None:
@@ -108,26 +112,35 @@ def _qwen_image_geometry(processor: "ProcessorMixin | None") -> _QwenImageGeomet
     max_pixels = (
         getattr(ip, "max_pixels", None) or size.get("max_pixels") or size.get("longest_edge") or 14 * 14 * 4 * 1280
     )
-    return _QwenImageGeometry(patch_size, merge_size, min_pixels, max_pixels)
+    return _SmartResizeSettings(patch_size, merge_size, min_pixels, max_pixels)
 
 
-def _image_token_counter(processor: "ProcessorMixin | None") -> Callable[[int, int], int | None] | None:
+def _image_token_counter(
+    processor: "ProcessorMixin | None", *, estimate_without_count: bool = True
+) -> Callable[[int, int], int | None] | None:
     """Return ``(height, width) -> image tokens`` for the processor, or ``None`` when it cannot count them.
 
     The count comes from ``_get_num_multimodal_tokens``, the per-image token count that Hugging Face
     VLM processors expose for serving engines, so each processor applies its own resize, patching and
     token merging. A processor without that method, or whose method fails for a reason other than the
-    image size, is estimated with Qwen's resize arithmetic from :func:`_qwen_image_geometry`. That is
-    exact for image processors that resize like Qwen (Qwen2.5-Omni, MiniMax-M3) and approximate for the
-    others. Without that geometry either, there is no counter and callers apply their own fallback.
+    image size, is estimated with the ``smart_resize`` arithmetic from :func:`_smart_resize_settings`.
+    That is exact for image processors that resize like Qwen (Qwen3-Omni, MiniMax-M3) and approximate
+    for the others. Without those settings either, there is no counter and callers apply their own
+    fallback.
 
     The counter returns ``None`` for an image without pixels and for a size the processor rejects, such
     as an aspect ratio above Qwen's limit of 200. Processing that image fails again at tokenization,
     where ``PreTokenizedDatasetWrapper`` replaces the sample.
+
+    Args:
+        processor: The Hugging Face processor, or ``None``.
+        estimate_without_count: Whether a processor without a working ``_get_num_multimodal_tokens``
+            gets the ``smart_resize`` estimate. With ``False`` only the processor's own count is used
+            and such a processor has no count.
     """
     get_num_multimodal_tokens = getattr(processor, "_get_num_multimodal_tokens", None)
-    geometry = _qwen_image_geometry(processor)
-    if get_num_multimodal_tokens is None and geometry is None:
+    settings = _smart_resize_settings(processor) if estimate_without_count else None
+    if get_num_multimodal_tokens is None and settings is None:
         return None
     processor_count_failed = False
 
@@ -146,22 +159,21 @@ def _image_token_counter(processor: "ProcessorMixin | None") -> Callable[[int, i
                 # offers no way to ask beforehand, so the failed call is the only signal.
                 processor_count_failed = True
                 logger.warning(
-                    "%s._get_num_multimodal_tokens failed (%s: %s); estimating image tokens with Qwen's "
-                    "resize arithmetic instead.",
+                    "%s._get_num_multimodal_tokens failed (%s: %s); image tokens are estimated without it.",
                     type(processor).__name__,
                     type(error).__name__,
                     error,
                 )
-        if geometry is None:
+        if settings is None:
             return None
         resized_h, resized_w = _smart_resize_image(
             height,
             width,
-            factor=geometry.patch_size * geometry.merge_size,
-            min_pixels=geometry.min_pixels,
-            max_pixels=geometry.max_pixels,
+            factor=settings.patch_size * settings.merge_size,
+            min_pixels=settings.min_pixels,
+            max_pixels=settings.max_pixels,
         )
-        return (resized_h // geometry.patch_size) * (resized_w // geometry.patch_size) // geometry.merge_size**2
+        return (resized_h // settings.patch_size) * (resized_w // settings.patch_size) // settings.merge_size**2
 
     return count_image_tokens
 
