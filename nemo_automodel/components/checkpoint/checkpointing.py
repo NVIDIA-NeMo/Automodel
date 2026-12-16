@@ -1162,8 +1162,6 @@ class Checkpointer:
             cpu_offload=self.config.cpu_offload,
             has_expert_parallelism=self.moe_mesh is not None,
         )
-        if is_init_step:
-            _set_adapter_base_checkpoint_dir(model_state.model[0], model_path)
         should_dequantize_base_checkpoint = bool(
             is_init_step
             and _should_dequantize_base_checkpoint(model_state.model[0], self.config.dequantize_base_checkpoint)
@@ -1201,6 +1199,9 @@ class Checkpointer:
         # Keep a full-state CPU path for legacy .bin checkpoints and base-checkpoint conversions that cannot safely
         # expose DCP destinations. Standard HF safetensors and explicitly low-memory adapters use DCP below.
         is_safetensors = _is_safetensors_checkpoint(model_path)
+        # Full safetensors checkpoints include frozen adapter assets. PEFT resumes still use the base.
+        if is_init_step or (is_safetensors and not self.config.is_peft):
+            _set_adapter_base_checkpoint_dir(model_state.model[0], model_path)
         is_custom_model = _is_custom_model(model_state.model[0])
         # Models with standard HF state-dict keys need no conversion, so DCP can load their tensors directly. Custom
         # adapters may also opt in when most tensors load into model weight memory and any temporary tensors are small.

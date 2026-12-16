@@ -232,7 +232,7 @@ class Qwen3_8_FlashNextStateDictAdapter(Qwen3_5MoeStateDictAdapter):
         return set(self._view_loaded_native_keys)
 
     def set_base_checkpoint_dir(self, checkpoint_dir: str | os.PathLike[str]) -> None:
-        """Record the directory that the checkpointer reads the base weights from.
+        """Record the source of base weights or a full safetensors resume.
 
         The checkpointer calls this before a base-checkpoint load with the
         snapshot it resolved (a Hub ID and revision, cache directory and
@@ -241,7 +241,7 @@ class Qwen3_8_FlashNextStateDictAdapter(Qwen3_5MoeStateDictAdapter):
         every other weight come from one snapshot.
 
         Args:
-            checkpoint_dir: Local directory of the base checkpoint.
+            checkpoint_dir: Local directory of the checkpoint being loaded.
         """
         self._base_checkpoint_dir = Path(checkpoint_dir)
 

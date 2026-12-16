@@ -145,6 +145,7 @@ class Qwen3_8_FlashNextTextModelBackend(nn.Module):
             Such a table is frozen and lives in host memory, one copy per node.
             The job chooses the directory and removes the 47.7 GiB file after
             its last reader ends; loading an FP8 checkpoint without it raises.
+            Async checkpoint staging can copy the full table per rank.
 
     Tensor layout:
         Token embeddings start as ``[batch, sequence, hidden_size]``. Decoder

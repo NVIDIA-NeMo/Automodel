@@ -81,7 +81,6 @@ class Qwen3_8_FlashNextTextConfig(PretrainedConfig):
         ngram_vocab_size_base: int = 20000000,
         make_ngram_vocab_size_divisible_by: int = 128,
         split_ngram_parts: int = 128,
-        ple_embedding_dtype: str | None = None,
         # QSA indexer.
         indexer_budget: int = 2048,
         indexer_compress_ratio: int = 4,
@@ -97,6 +96,7 @@ class Qwen3_8_FlashNextTextConfig(PretrainedConfig):
         pad_token_id: int | None = None,
         bos_token_id: int = 248044,
         eos_token_id: int = 248044,
+        ple_embedding_dtype: str | None = None,
         **kwargs: Any,
     ) -> None:
         if hc_count <= 1:

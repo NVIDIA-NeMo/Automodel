@@ -875,7 +875,10 @@ def test_consolidated_export_of_an_fp8_table_loads_on_its_own(fp8_checkpoint: _C
     try:
         checkpointer.load_base_model(target, torch.device("cpu"), None, str(export))
         assert torch.equal(target.ordinary.detach(), torch.tensor([11.0, 12.0, 13.0]))
-        # Resuming from the training checkpoint, which now holds the table too, keeps working.
+        assert torch.equal(target.table.rows, fp8_checkpoint.table.view(torch.uint8))
+        assert torch.equal(target.table.scale, fp8_checkpoint.scale)
+        # Resume into a fresh model without the original base or a preloaded table.
+        target = _TinyFP8CheckpointModel(str(base), tmp_path / "shm-resume")
         with torch.no_grad():
             target.ordinary.zero_()
         checkpointer.load_model(target, str(tmp_path / "out" / "step_1" / "model"))
