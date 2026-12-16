@@ -65,7 +65,7 @@ if _HAVE_TRITON and _HAVE_TL:
         BLOCK_D: tl.constexpr,
         BLOCK_Q: tl.constexpr,
         BLOCK_K: tl.constexpr,
-    ):
+    ):  # pragma: no cover - Triton JIT executes on the GPU, outside Python tracing.
         # Scalar strides below 2**31 arrive as int32, so every index they multiply must be int64.
         row = tl.program_id(0).to(tl.int64) * BLOCK_Q + tl.arange(0, BLOCK_Q)
         col = tl.program_id(1).to(tl.int64) * BLOCK_K + tl.arange(0, BLOCK_K)
