@@ -189,43 +189,53 @@ class TestDeltaLakeDataset:
             mock_iter.shard.assert_called_once_with(4, 1)
 
     def test_shuffle_returns_self(self):
-        """Test that shuffle() returns self and iteration goes through a ReservoirSampler."""
+        """Test that shuffle() returns self and configures the iterator's shuffle buffer."""
         from nemo_automodel.components.datasets.llm.delta_lake_dataset import DeltaLakeDataset
 
         with patch("nemo_automodel.components.datasets.llm.delta_lake_dataset.DeltaLakeIterator") as MockIter:
             mock_iter = MagicMock()
             MockIter.return_value = mock_iter
 
-            # Important: patch the symbol used inside delta_lake_dataset (module alias), not the origin
-            with patch("nemo_automodel.components.datasets.llm.delta_lake_dataset.ReservoirSampler") as MockRS:
-                MockRS.return_value = iter([{"id": 0}])
+            ds = DeltaLakeDataset("delta:///fake/table")
+            result = ds.shuffle(buffer_size=1000, seed=42)
+            assert result is ds
+            assert ds._data_iterator is mock_iter
+            mock_iter.shuffle.assert_called_once_with(1000, 42)
 
-                ds = DeltaLakeDataset("delta:///fake/table")
+    def test_shuffled_iteration_goes_through_reservoir_sampler(self):
+        from nemo_automodel.components.datasets.llm import delta_lake_dataset
 
-                result = ds.shuffle(buffer_size=1000, seed=42)
-                assert result is ds
-                assert ds._data_iterator is mock_iter
-                assert [row for row in ds] == [{"id": 0}]
-                MockRS.assert_called_once_with(mock_iter, 1000, 42)
+        with patch.object(delta_lake_dataset, "_check_delta_reader_available", return_value=True):
+            ds = delta_lake_dataset.DeltaLakeDataset(table_path="/fake/table")
+        ds.shuffle(buffer_size=1000, seed=42)
+        ds.set_epoch(2)
+        # Important: patch the symbol used inside delta_lake_dataset (module alias), not the origin
+        with patch.object(delta_lake_dataset, "ReservoirSampler", return_value=iter([{"id": 0}])) as MockRS:
+            assert [row for row in ds] == [{"id": 0}]
+        (rows, buffer_size, seed), _ = MockRS.call_args
+        assert (buffer_size, seed) == (1000, 44)
 
     def test_shuffle_rejects_non_positive_buffer_size(self):
-        from nemo_automodel.components.datasets.llm.delta_lake_dataset import DeltaLakeDataset
+        from nemo_automodel.components.datasets.llm import delta_lake_dataset
 
-        with patch("nemo_automodel.components.datasets.llm.delta_lake_dataset.DeltaLakeIterator"):
-            ds = DeltaLakeDataset("delta:///fake/table")
-            with pytest.raises(ValueError, match="buffer_size"):
-                ds.shuffle(buffer_size=0, seed=0)
+        with patch.object(delta_lake_dataset, "_check_delta_reader_available", return_value=True):
+            ds = delta_lake_dataset.DeltaLakeDataset(table_path="/fake/table")
+        with pytest.raises(ValueError, match="buffer_size"):
+            ds.shuffle(buffer_size=0, seed=0)
 
     def test_set_epoch(self):
-        """Test that set_epoch() updates the epoch."""
+        """Test that set_epoch() updates the epoch and passes it to the iterator."""
         from nemo_automodel.components.datasets.llm.delta_lake_dataset import DeltaLakeDataset
 
-        with patch("nemo_automodel.components.datasets.llm.delta_lake_dataset.DeltaLakeIterator"):
-            ds = DeltaLakeDataset.__new__(DeltaLakeDataset)
-            ds._epoch = 0
+        with patch("nemo_automodel.components.datasets.llm.delta_lake_dataset.DeltaLakeIterator") as MockIter:
+            mock_iter = MagicMock()
+            MockIter.return_value = mock_iter
 
+            ds = DeltaLakeDataset("delta:///fake/table")
+            assert ds._epoch == 0
             ds.set_epoch(5)
             assert ds._epoch == 5
+            mock_iter.set_epoch.assert_called_once_with(5)
 
 
 class TestDeltaLakeIteratorSharding:
@@ -370,6 +380,50 @@ class TestLimitedDeltaLakeDataset:
         assert len(results) == 2
         assert results[0] == {"col": "a"}
         assert results[1] == {"col": "b"}
+
+    def test_take_zero_reads_no_rows(self):
+        # 0 is a real limit, as with take(0) on a Hugging Face IterableDataset; only None means no limit.
+        from nemo_automodel.components.datasets.llm import delta_lake_dataset
+
+        with patch.object(delta_lake_dataset, "_check_delta_reader_available", return_value=True):
+            ds = delta_lake_dataset.DeltaLakeDataset(table_path="/fake/table")
+        read = []
+
+        def _rows(self):
+            for i in range(4):
+                read.append(i)
+                yield {"id": i}
+
+        with patch.object(delta_lake_dataset.DeltaLakeIterator, "_iter_all_rows", _rows):
+            assert list(ds.take(0)) == []
+            assert list(ds.shuffle(buffer_size=4, seed=0).take(0)) == []
+        assert read == []
+
+    def test_iter_rows_rejects_a_negative_limit(self):
+        from nemo_automodel.components.datasets.llm import delta_lake_dataset
+
+        with patch.object(delta_lake_dataset, "_check_delta_reader_available", return_value=True):
+            iterator = delta_lake_dataset.DeltaLakeIterator(table_path="/fake/table")
+        with pytest.raises(ValueError, match="limit"):
+            list(iterator.iter_rows(-1))
+
+    def test_limit_stops_reading_the_table(self):
+        # The limit is applied inside the iterator, so no row past it is read from the table.
+        from nemo_automodel.components.datasets.llm import delta_lake_dataset
+
+        with patch.object(delta_lake_dataset, "_check_delta_reader_available", return_value=True):
+            ds = delta_lake_dataset.DeltaLakeDataset(table_path="/fake/table")
+        read = []
+
+        def _rows(self):
+            for i in range(100):
+                read.append(i)
+                yield {"id": i}
+
+        with patch.object(delta_lake_dataset.DeltaLakeIterator, "_iter_all_rows", _rows):
+            ids = [row["id"] for row in ds.shuffle(buffer_size=16, seed=0).take(5)]
+        assert sorted(ids) == list(range(5))
+        assert read == list(range(5))
 
     def test_take_reduces_limit(self):
         """Test that take() further reduces the limit."""
