@@ -43,10 +43,6 @@ _HAS_MLFLOW, mlflow = safe_import(
 )
 import torch
 import torch.nn as nn
-
-_HAS_WANDB, wandb = safe_import(
-    "wandb", msg="wandb is not installed. To enable W&B experiment tracking, run: uv add nemo-automodel[wandb]"
-)
 from huggingface_hub import constants as hf_constants
 from torchao.float8 import precompute_float8_dynamic_scale_for_fsdp
 
@@ -62,6 +58,7 @@ from nemo_automodel._transformers.infrastructure import (
     instantiate_infrastructure,
 )
 from nemo_automodel._transformers.utils import apply_cache_compatibility_patches
+from nemo_automodel.components._peft.osft import OSFTConfig, OSFTProjector
 from nemo_automodel.components.checkpoint.utils import unwrap_ddp_model
 from nemo_automodel.components.config._arg_parser import parse_args_and_load_config
 from nemo_automodel.components.config.loader import ConfigNode
@@ -278,6 +275,7 @@ def build_model(
     device_mesh=None,
     *,
     load_metadata_with_gloo: bool = False,
+    osft_config: OSFTConfig | None = None,
 ) -> tuple[nn.Module | AutoPipeline, list["Optimizer"]]:  # noqa: F821
     """Build and initialize a model.
 
@@ -298,6 +296,7 @@ def build_model(
             auto-select based on CP / activation checkpointing.
         load_metadata_with_gloo: Use Gloo for pretrained checkpoint load planning.
         device_mesh: Pre-created device mesh forwarded when ``distributed_setup`` is not provided.
+        osft_config: Optional OSFT configuration (Orthogonal Subspace Fine-Tuning).
     """
     with ScopedRNG(seed=seed, ranked=True):
         kwargs = {
@@ -308,6 +307,7 @@ def build_model(
             "freeze_config": cfg_freeze.to_dict() if isinstance(cfg_freeze, ConfigNode) else cfg_freeze,
             "sdpa_method": sdpa_method,
             "load_metadata_with_gloo": load_metadata_with_gloo,
+            "osft_config": osft_config,
         }
         if distributed_setup is not None:
             kwargs["distributed_setup"] = distributed_setup
@@ -391,6 +391,7 @@ def build_model(
                 compile_config=kwargs.get("compile_config"),
                 quantization_config=kwargs.get("quantization_config"),
                 freeze_config=kwargs.get("freeze_config"),
+                osft_config=osft_config,
                 pretrained_model_name_or_path=None,
                 load_base_model=False,
                 load_metadata_with_gloo=load_metadata_with_gloo,
@@ -495,6 +496,12 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
     domain_mixture = None
     # Set by setup() for a benchmark run (`benchmark: true` or --benchmark); None is an ordinary run.
     _benchmark_summary: BenchmarkSummary | None = None
+    # OSFT: set in setup() when the config has an ``osft:`` section.
+    osft_config: OSFTConfig | None = None
+    osft_projector: OSFTProjector | None = None
+    # Whether this recipe's optimizer step runs the OSFT projections. Subclasses that replace
+    # ``_run_train_optim_step`` without calling them set this to False, so ``setup()`` rejects ``osft:``.
+    supports_osft: bool = True
     # Tokens per pack when sequence packing is on; setup() sets it.
     pack_size = None
 
@@ -541,10 +548,6 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         self.dist_env = initialize_distributed(
             backend=self.cfg.get("dist_env", {}).get("backend", "nccl"),
             timeout_minutes=self.cfg.get("dist_env", {}).get("timeout_minutes", 1),
-            # MoK's workspace setup calls dist.barrier(async_op=True).block_current_stream(),
-            # which deadlocks on torch's nccl2 backend (pytorch/pytorch#202500). Remove once
-            # every supported torch build contains the fix, pytorch/pytorch commit d6db56f599.
-            legacy_nccl=self.cfg.get("model.backend.dispatcher", None) == "mok",
         )
         # setups logging and adds the rankfilter to logging
         setup_logging()
@@ -578,10 +581,12 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         # model.attn_implementation="magi" (HF) or model.backend.attn="magi" (custom).
         self.magi = setup_magi(self.cfg, self.device_mesh)
 
+        self.wandb_run = None
         if self.dist_env.is_main and self.cfg.wandb is not None:
             suppress_wandb_log_messages()
-            run = self.cfg.wandb.build(run_config=self.cfg.to_dict(), model_name=_get_model_name(self.cfg.model))
-            logging.info("🚀 View run at {}".format(run.url))
+            self.wandb_run = self.cfg.wandb.build(
+                run_config=self.cfg.to_dict(), model_name=_get_model_name(self.cfg.model)
+            )
 
         self.trackio_logger = None
         if self.dist_env.is_main and self.cfg.trackio is not None:
@@ -704,6 +709,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         self.peft_config = None
         if self.cfg.get("peft", None) is not None:
             self.peft_config = self.cfg.peft.instantiate()
+        self.osft_config = self._build_osft_config()
 
         # Checkpoint config (model-derived fields are filled in by RecipeConfig)
         checkpoint_config = self.cfg.checkpoint
@@ -742,7 +748,11 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             cfg_freeze=self.cfg.get("freeze_config", None),
             sdpa_method=self.cfg.get("sdpa_method", None),
             load_metadata_with_gloo=checkpoint_config.load_metadata_with_gloo,
+            osft_config=self.osft_config,
         )
+        self.osft_projector = None
+        if self.osft_config is not None:
+            self.osft_projector = OSFTProjector(model.parts if isinstance(model, AutoPipeline) else model)
         self.embedding_row_repair_report = None
         embedding_row_repair = self.cfg.embedding_row_repair
         if embedding_row_repair is not None and embedding_row_repair.enabled:
@@ -1496,6 +1506,32 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                             logits_for_loss, head_logits, scaling_factor=soft_scaling_factor
                         )
                         del head_logits
+                if not is_train and (mtp_per_depth_h is not None or mtp_per_depth_logits is not None):
+                    # TE parallel CE can overwrite logits in forward. Score the verifier before calculate_loss.
+                    verifier_logits = getattr(out, "logits", None)
+                    if (
+                        mtp_per_depth_targets is None  # CP-sharded verifier targets not supported yet
+                        and isinstance(verifier_logits, torch.Tensor)
+                        # Full-sequence logits, not a LinearCrossEntropy logits_to_keep=1 slice.
+                        and verifier_logits.dim() >= 2
+                        and verifier_logits.shape[-2] == labels.shape[-1]
+                    ):
+                        self._mtp_accept_metrics.append(
+                            compute_mtp_prefix_hits(
+                                model,
+                                mtp_per_depth_h=mtp_per_depth_h,
+                                mtp_per_depth_logits=mtp_per_depth_logits,
+                                verifier_logits=verifier_logits,
+                                labels=labels,
+                                ignore_index=ignore_index,
+                                seq_idx=mtp_seq_idx,
+                                cu_seqlens=mtp_cu_seqlens,
+                            )
+                        )
+                    # Drop the alias explicitly: unlike `out`, it isn't in the del
+                    # list below, so it would otherwise keep full-vocab logits
+                    # alive past this point.
+                    del verifier_logits
                 local_loss = calculate_loss(
                     self.loss_fn,
                     logits=logits_for_loss,
@@ -1540,33 +1576,6 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                         lm_weight=shared_lm_weight,
                         **loss_distributed_kwargs,
                     )
-                elif not is_train and (mtp_per_depth_h is not None or mtp_per_depth_logits is not None):
-                    # Eval-only: score against the verifier, no loss term added, so val_loss
-                    # stays main-head CE only (matches pre-metric behavior).
-                    verifier_logits = getattr(out, "logits", None)
-                    if (
-                        mtp_per_depth_targets is None  # CP-sharded verifier targets not supported yet
-                        and isinstance(verifier_logits, torch.Tensor)
-                        # Full-sequence logits, not a LinearCrossEntropy logits_to_keep=1 slice.
-                        and verifier_logits.dim() >= 2
-                        and verifier_logits.shape[-2] == labels.shape[-1]
-                    ):
-                        self._mtp_accept_metrics.append(
-                            compute_mtp_prefix_hits(
-                                model,
-                                mtp_per_depth_h=mtp_per_depth_h,
-                                mtp_per_depth_logits=mtp_per_depth_logits,
-                                verifier_logits=verifier_logits,
-                                labels=labels,
-                                ignore_index=ignore_index,
-                                seq_idx=mtp_seq_idx,
-                                cu_seqlens=mtp_cu_seqlens,
-                            )
-                        )
-                    # Drop the alias explicitly: unlike `out`, it isn't in the del
-                    # list below, so it would otherwise keep full-vocab logits
-                    # alive past this point.
-                    del verifier_logits
                 # Autograd retains tensors needed by the losses. Release the
                 # output container and auxiliary aliases before backward so
                 # unused full-vocabulary logits do not overlap its allocations.
@@ -1598,6 +1607,21 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         if include_cp and device_mesh["cp"].size() > 1:
             dp_mesh = get_flat_mesh(device_mesh, "dp_cp")
         return dp_mesh.get_group()
+
+    def _build_osft_config(self) -> OSFTConfig | None:
+        """Instantiate the ``osft:`` section, or return ``None`` when the config has none.
+
+        Raises:
+            ValueError: If this recipe's optimizer step does not run the OSFT projections (``supports_osft``).
+        """
+        if self.cfg.get("osft", None) is None:
+            return None
+        if not self.supports_osft:
+            raise ValueError(
+                f"{type(self).__name__} does not run the OSFT projections in its optimizer step, so it cannot "
+                "train with an `osft:` section; remove the section or use TrainFinetuneRecipeForNextTokenPrediction"
+            )
+        return self.cfg.osft.instantiate()
 
     def _run_train_optim_step(self, batches, max_grad_norm: float | None = None):
         """Execute a single training step.
@@ -1682,6 +1706,14 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                 prepare_after_first_microbatch()
 
         synchronize_tp_replica_gradients(self.model_parts, self.device_mesh)
+        osft_projector = self.osft_projector
+        project_before_clip = (
+            osft_projector is not None
+            and self.osft_config is not None
+            and self.osft_config.project_gradients_before_clipping
+        )
+        if osft_projector is not None and project_before_clip:
+            osft_projector.project_gradients()
         grad_norm = clip_grads_for_optimizers(
             self.optimizer,
             max_grad_norm,
@@ -1704,9 +1736,13 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         # self.model_parts[0].finish_grad_sync()
 
         self.checkpointer.maybe_wait_for_staging()
+        if osft_projector is not None and not project_before_clip:
+            osft_projector.project_gradients()
         for opt in self.optimizer:
             opt.step()
             opt.zero_grad()
+        if osft_projector is not None:
+            osft_projector.project_parameters()
 
         if hasattr(self.model_parts[0], "update_moe_gate_bias"):
             for mp in self.model_parts:
@@ -1969,12 +2005,12 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         if not self.dist_env.is_main or log_data is None:
             return
 
-        if _HAS_WANDB and wandb.run is not None:
+        if self.wandb_run is not None:
             if val_name == "default":
-                wandb.log(log_data.metrics, step=log_data.step)
+                self.wandb_run.log(log_data.metrics, step=log_data.step)
             else:
                 metrics = {f"val_{val_name}/{k}": v for k, v in log_data.metrics.items()}
-                wandb.log(metrics, step=log_data.step)
+                self.wandb_run.log(metrics, step=log_data.step)
 
         trackio_logger = getattr(self, "trackio_logger", None)
         if trackio_logger is not None:
@@ -2039,8 +2075,8 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         # Log to remote services (WandB, Trackio, MLflow, Comet) according to step_scheduler frequency
         trackio_logger = getattr(self, "trackio_logger", None)
         if self.step_scheduler.is_remote_logging_step:
-            if _HAS_WANDB and wandb.run is not None:
-                wandb.log(log_data.to_dict(), step=self.step_scheduler.step)
+            if self.wandb_run is not None:
+                self.wandb_run.log(log_data.to_dict(), step=self.step_scheduler.step)
             if trackio_logger is not None:
                 trackio_logger.log_metrics(log_data.to_dict(), step=self.step_scheduler.step)
             if _HAS_MLFLOW and mlflow.active_run() is not None:
@@ -2050,8 +2086,8 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
 
         # Log MoE load balance metrics (already collected/reduced on all ranks)
         if self.step_scheduler.is_remote_logging_step:
-            if _HAS_WANDB and wandb.run is not None:
-                self._log_moe_metrics(self.step_scheduler.step, wandb.log)
+            if self.wandb_run is not None:
+                self._log_moe_metrics(self.step_scheduler.step, self.wandb_run.log)
             if trackio_logger is not None:
                 self._log_moe_metrics(self.step_scheduler.step, trackio_logger.log_metrics)
             if self.comet_logger is not None:

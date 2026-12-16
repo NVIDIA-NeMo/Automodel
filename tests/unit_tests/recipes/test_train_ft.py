@@ -14,12 +14,14 @@
 
 import functools
 import inspect
+import json
 import logging
 import sys
 import types
 from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Literal
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -2369,12 +2371,12 @@ def _make_trainer_for_trackio(monkeypatch):
     """Bare main-rank recipe with a mock Trackio logger and the other remote loggers disabled."""
     import nemo_automodel.recipes.llm.train_ft as train_ft
 
-    monkeypatch.setattr(train_ft, "_HAS_WANDB", False)
     monkeypatch.setattr(train_ft, "_HAS_MLFLOW", False)
     monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)  # CPU-only test
     trainer = _make_trainer_for_moe({"enabled": True, "mode": "brief"}, _make_moe_layer_loads([[100.0, 300.0]]))
     trainer.dist_env = SimpleNamespace(is_main=True)
     trainer.step_scheduler = SimpleNamespace(is_remote_logging_step=True, step=7)
+    trainer.wandb_run = None
     trainer.trackio_logger = MagicMock()
     trainer.comet_logger = None
     trainer.metric_logger_train = MagicMock()
@@ -2436,6 +2438,85 @@ def test_log_val_metrics_sends_metrics_to_trackio(monkeypatch, val_name, key):
     trainer.trackio_logger.log_metrics.assert_called_once()
     logged, kwargs = trainer.trackio_logger.log_metrics.call_args
     assert logged[0][key] == 2.0 and kwargs == {"step": 3}
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("recipe_kind", "phase", "write_key"),
+    [
+        ("llm", "train", "loss"),
+        ("llm", "train", "moe/cv_mean"),
+        ("llm", "default", "val_loss"),
+        ("llm", "squad", "val_squad/val_loss"),
+        ("vlm", "train", "loss"),
+        ("vlm", "default", "val_loss"),
+        ("llm", "train", None),
+        ("vlm", "train", None),
+    ],
+)
+def test_wandb_failure_preserves_recipe_jsonl(monkeypatch, tmp_path, caplog, recipe_kind, phase, write_key):
+    from nemo_automodel.components.loggers.metric_logger import MetricLogger, MetricsSample
+    from nemo_automodel.recipes.llm import train_ft
+    from nemo_automodel.recipes.vlm import finetune
+    from tests.unit_tests.recipes.test_finetune_vlm_helpers import _minimal_vlm_cfg, _patch_vlm_setup_minimals
+
+    if recipe_kind == "llm":
+        _patch_setup_minimals(monkeypatch, MagicMock())
+        module, recipe_type = train_ft, TrainFinetuneRecipeForNextTokenPrediction
+        raw = _minimal_cfg_with_nvtx(False)
+    else:
+        _patch_vlm_setup_minimals(monkeypatch, cp_size=1)
+        module, recipe_type = finetune, finetune.FinetuneRecipeForVLM
+        raw = _minimal_vlm_cfg(cp_size=1, rope_fusion=False)
+
+    class CommError(Exception):
+        pass
+
+    run = MagicMock(url=None)
+    sdk = SimpleNamespace(
+        init=MagicMock(return_value=run),
+        Settings=MagicMock(),
+        errors=SimpleNamespace(CommError=CommError),
+    )
+    if write_key is None:
+        sdk.init.side_effect = CommError("init failed")
+
+    def write(data, step=None):
+        assert step == 7
+        if write_key in data:
+            raise BrokenPipeError(f"write failed for {write_key}")
+
+    run.log.side_effect = write
+    monkeypatch.setitem(sys.modules, "wandb", sdk)
+    monkeypatch.setattr(module, "suppress_wandb_log_messages", lambda: None)
+    monkeypatch.setattr(module, "_HAS_MLFLOW", False)
+    recipe = recipe_type(ConfigNode({**raw.to_dict(), "wandb": {"project": "training"}}))
+    recipe.setup()
+    sdk.init.assert_called_once()
+    recipe.step_scheduler = SimpleNamespace(step=7, is_remote_logging_step=True)
+    sample = MetricsSample(step=7, epoch=1, metrics={"val_loss": 1.0, "lr": 1e-4, "num_label_tokens": 8})
+    path = tmp_path / "metrics.jsonl"
+    with MetricLogger(str(path)) as local:
+        if phase == "train":
+            sample.metrics.update(
+                loss=1.0, grad_norm=0.5, mem=1.0, tps=8.0, tps_per_gpu=8.0, num_tokens_per_step=8, mfu=0.5
+            )
+            if write_key == "moe/cv_mean":
+                recipe._moe_layer_loads = _make_moe_layer_loads([[2.0, 8.0]])
+            recipe.metric_logger_train = local
+            recipe.log_train_metrics(sample)
+        elif recipe_kind == "llm":
+            recipe.log_val_metrics(phase, sample, local)
+        else:
+            recipe.metric_logger_valid = local
+            recipe.log_val_metrics(sample)
+
+    assert json.loads(path.read_text()) == sample.to_dict()
+    if write_key is None:
+        run.log.assert_not_called()
+        assert "init failed" in caplog.text
+    else:
+        assert f"write failed for {write_key}" in caplog.text
 
 
 def test_log_moe_metrics_skips_when_no_loads():
@@ -5033,33 +5114,108 @@ def test_neat_flash_pp_rebuilds_offsets_for_each_microbatch(document_ids: list[l
     assert set(batch) == original_keys
 
 
-class _StopAfterDistributedInit(Exception):
-    """Ends ``setup()`` right after the process-group arguments have been captured."""
+class TestRunTrainOptimStepOSFTProjection:
+    """OSFT projections run at the right points of the optimizer step."""
+
+    @pytest.mark.parametrize(
+        ("before_clip", "expected"),
+        [
+            (True, ["project_gradients", "clip", "step", "zero_grad", "project_parameters"]),
+            (False, ["clip", "project_gradients", "step", "zero_grad", "project_parameters"]),
+        ],
+    )
+    def test_projection_order(self, monkeypatch: pytest.MonkeyPatch, before_clip: bool, expected: list[str]) -> None:
+        from nemo_automodel.components._peft.osft import OSFTConfig
+
+        recipe = TestRunTrainOptimStepSetsMoEScale._make_recipe(self, monkeypatch, pp_enabled=False)
+        calls = []
+
+        def clip(*args: object, **kwargs: object) -> torch.Tensor:
+            calls.append("clip")
+            return torch.tensor(1.0)
+
+        monkeypatch.setattr("nemo_automodel.recipes.llm.train_ft.clip_grads_for_optimizers", clip)
+        object.__setattr__(
+            recipe,
+            "optimizer",
+            [
+                SimpleNamespace(
+                    step=lambda: calls.append("step"),
+                    zero_grad=lambda: calls.append("zero_grad"),
+                    param_groups=[{"lr": 0.01}],
+                )
+            ],
+        )
+        object.__setattr__(recipe, "osft_config", OSFTConfig(project_gradients_before_clipping=before_clip))
+        object.__setattr__(
+            recipe,
+            "osft_projector",
+            SimpleNamespace(
+                project_gradients=lambda: calls.append("project_gradients"),
+                project_parameters=lambda: calls.append("project_parameters"),
+            ),
+        )
+
+        recipe._run_train_optim_step([{"input_ids": torch.tensor([[1, 2, 3]]), "labels": torch.tensor([[1, 2, 3]])}])
+
+        assert calls == expected
+
+    def test_no_projection_without_osft(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        recipe = TestRunTrainOptimStepSetsMoEScale._make_recipe(self, monkeypatch, pp_enabled=False)
+        object.__setattr__(recipe, "osft_projector", None)
+        sample = recipe._run_train_optim_step(
+            [{"input_ids": torch.tensor([[1, 2, 3]]), "labels": torch.tensor([[1, 2, 3]])}]
+        )
+        assert sample.metrics["grad_norm"] == 1.0
+
+
+_OSFTRecipeName = Literal["finetune", "benchmark", "kd", "dllm", "dllm_gemma"]
+
+
+def _osft_recipe_class(name: _OSFTRecipeName) -> type[TrainFinetuneRecipeForNextTokenPrediction]:
+    if name == "benchmark":
+        from nemo_automodel.recipes.llm.benchmark import BenchmarkingRecipeForNextTokenPrediction
+
+        return BenchmarkingRecipeForNextTokenPrediction
+    if name == "kd":
+        from nemo_automodel.recipes.llm.kd import KnowledgeDistillationRecipeForNextTokenPrediction
+
+        return KnowledgeDistillationRecipeForNextTokenPrediction
+    if name == "dllm":
+        from nemo_automodel.recipes.dllm.train_ft import DiffusionLMSFTRecipe
+
+        return DiffusionLMSFTRecipe
+    if name == "dllm_gemma":
+        from nemo_automodel.recipes.dllm.train_ft import DiffusionGemmaSFTRecipe
+
+        return DiffusionGemmaSFTRecipe
+    return TrainFinetuneRecipeForNextTokenPrediction
 
 
 @pytest.mark.parametrize(
-    ("dispatcher", "expected_legacy_nccl"),
-    [("mok", True), ("hybridep", False), ("torch", False), (None, False)],
+    ("name", "supported"),
+    [("finetune", True), ("benchmark", True), ("kd", False), ("dllm", False), ("dllm_gemma", False)],
 )
-def test_setup_selects_legacy_nccl_only_for_mok(monkeypatch, dispatcher, expected_legacy_nccl):
-    import nemo_automodel.recipes.llm.train_ft as train_ft
+def test_osft_section_only_accepted_by_recipes_that_project(name: _OSFTRecipeName, supported: bool) -> None:
+    """Recipes whose optimizer step does not run the OSFT projections reject `osft:` at setup."""
+    from nemo_automodel.components._peft.osft import OSFTConfig
 
-    received: dict[str, str | int | bool] = {}
+    recipe_cls = _osft_recipe_class(name)
+    recipe = recipe_cls.__new__(recipe_cls)
+    recipe.cfg = ConfigNode(
+        {"osft": {"_target_": "nemo_automodel.components._peft.osft.OSFTConfig", "unfreeze_rank_ratio": 0.25}}
+    )
+    if supported:
+        assert isinstance(recipe._build_osft_config(), OSFTConfig)
+    else:
+        with pytest.raises(ValueError, match=f"{recipe_cls.__name__} does not run the OSFT projections"):
+            recipe._build_osft_config()
 
-    def fake_initialize_distributed(**kwargs: str | int | bool) -> None:
-        received.update(kwargs)
-        raise _StopAfterDistributedInit
 
-    monkeypatch.setattr(train_ft, "initialize_distributed", fake_initialize_distributed)
-    monkeypatch.setattr(train_ft.torch.cuda, "reset_peak_memory_stats", lambda: None)
-    model_cfg = {} if dispatcher is None else {"backend": {"dispatcher": dispatcher}}
+def test_no_osft_section_builds_no_config() -> None:
     recipe = TrainFinetuneRecipeForNextTokenPrediction.__new__(TrainFinetuneRecipeForNextTokenPrediction)
-    recipe.cfg = ConfigNode({"model": model_cfg})
-
-    with pytest.raises(_StopAfterDistributedInit):
-        recipe.setup()
-
-    assert received["legacy_nccl"] is expected_legacy_nccl
+    recipe.cfg = ConfigNode({})
+    assert recipe._build_osft_config() is None
 
 
 def test_non_last_pp_stage_buffers_a_zero_loss() -> None:

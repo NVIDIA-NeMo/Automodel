@@ -144,3 +144,5 @@ ci:
   recipe_owner: adil-a
   cluster_tag: gb200
   nodes: 4
+  # Startup takes ~4.5 min and the one-epoch run (26 steps at ~12 s) ~5.5 min; the 10-min default ended a run 4 s after its final save.
+  time: "00:20:00"
