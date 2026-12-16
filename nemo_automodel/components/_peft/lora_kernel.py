@@ -176,6 +176,7 @@ def block_vector_mul(
 @triton.autotune(
     configs=forward_autotune_configs(),
     key=["N", "K", "L"],
+    cache_results=True,
 )
 # This optimization exploits that N is the LoRA dimension and thus we only need one block.
 @triton.heuristics(values={"BLOCK_SIZE_N": lambda args: max(triton.next_power_of_2(args["N"]), 16)})
@@ -340,6 +341,7 @@ def da_dx_autotune_configs() -> list[triton.Config]:
 @triton.autotune(
     configs=da_dx_autotune_configs() if HAVE_TRITON else list(),
     key=["N", "K", "L"],
+    cache_results=True,
 )
 @triton.heuristics(values={"BLOCK_SIZE_N": lambda args: max(triton.next_power_of_2(args["N"]), 16)})
 @triton.jit
@@ -513,6 +515,7 @@ def db_autotune_configs() -> list[triton.Config]:
 @triton.autotune(
     configs=db_autotune_configs() if HAVE_TRITON else list(),
     key=["M", "K"],
+    cache_results=True,
 )
 @triton.jit
 def lora_db_kernel(
