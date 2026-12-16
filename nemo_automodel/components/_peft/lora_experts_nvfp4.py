@@ -18,7 +18,7 @@ from typing import ClassVar
 
 import torch
 
-from nemo_automodel.components._peft.lora_experts import GroupedExpertsDeepEPLoRA, GroupedExpertsLoRA
+from nemo_automodel.components._peft.lora_experts import GroupedExpertsDeepEPLoRA, GroupedExpertsLoRA, LoraAInitMethod
 from nemo_automodel.components.moe.quantized_experts import (
     GroupedExpertsDeepEPNVFP4,
     GroupedExpertsNVFP4,
@@ -29,11 +29,11 @@ from nemo_automodel.components.moe.quantized_experts import (
 class GroupedExpertsLoRANVFP4(NVFP4ExpertStorageMixin, GroupedExpertsLoRA):
     """GroupedExperts + LoRA with the frozen base weights resident in packed NVFP4.
 
-    The base gate/up and down projections are stored as packed fp4-e2m1 uint8 plus ``float8_e4m3fn``
-    block scales and fp32 per-row tensor scales (the ModelOpt NVFP4 checkpoint format) (checkpoint orientation ``[n_experts, out_dim,
-    in_dim]``) and dequantized on the fly inside ``NVFP4GroupedMM`` during forward
-    and backward (see ``NVFP4ExpertStorageMixin``). Only the LoRA adapters (and
-    optional expert biases) remain in floating point.
+    The base gate/up and down projections are stored in the ModelOpt NVFP4 checkpoint format: packed
+    fp4-e2m1 uint8, ``float8_e4m3fn`` block scales and fp32 per-row tensor scales, in the checkpoint
+    orientation ``[n_experts, out_dim, in_dim]``. ``NVFP4GroupedMM`` dequantizes them on the fly during
+    forward and backward (see ``NVFP4ExpertStorageMixin``). Only the LoRA adapters (and optional expert
+    biases) remain in floating point.
 
     The packed base weights are created empty and filled by the standard base-checkpoint load from the
     NVFP4 checkpoint through the model's state-dict adapter; unquantized weights are not converted.
@@ -47,7 +47,7 @@ class GroupedExpertsLoRANVFP4(NVFP4ExpertStorageMixin, GroupedExpertsLoRA):
         orig_module: GroupedExpertsNVFP4,
         lora_dim: int = 8,
         alpha: int = 32,
-        lora_A_init_method: str = "xavier",
+        lora_A_init_method: LoraAInitMethod | str = "xavier",
         lora_dtype: torch.dtype | str | None = None,
     ) -> None:
         """Initialize the parent's adapters, then take over the packed base storage of ``orig_module``.
@@ -84,7 +84,7 @@ class GroupedExpertsDeepEPLoRANVFP4(NVFP4ExpertStorageMixin, GroupedExpertsDeepE
         orig_module: GroupedExpertsDeepEPNVFP4,
         lora_dim: int = 8,
         alpha: int = 32,
-        lora_A_init_method: str = "xavier",
+        lora_A_init_method: LoraAInitMethod | str = "xavier",
         lora_dtype: torch.dtype | str | None = None,
     ) -> None:
         """Initialize the parent's adapters, then take over the packed base storage of ``orig_module``.

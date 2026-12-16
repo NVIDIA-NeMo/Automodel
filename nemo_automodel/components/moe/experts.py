@@ -1655,7 +1655,9 @@ class GroupedExpertsDeepEP(GroupedExpertsBase):
         dispatcher_async_dispatch: bool = False,
     ):
         """
-        Initializes the GroupedExperts module.
+        Allocate the expert weights and record the dispatcher settings.
+
+        The token dispatcher itself is created by ``init_token_dispatcher``, once the EP mesh is known.
 
         Args:
             config: MoE configuration containing expert parameters.
@@ -1666,7 +1668,6 @@ class GroupedExpertsDeepEP(GroupedExpertsBase):
             dispatcher_share_token_dispatcher: Whether to share a flex dispatcher communication manager across layers.
             dispatcher_async_dispatch: Whether DeepEP/UCCL-EP dispatch and combine should run asynchronously.
         """
-        # This module is always a native grouped-MM implementation.
         super().__init__(config, backend)
         # Benchmark-only (BackendConfig.benchmark_static_routing, validated there): routing
         # metadata is identical per microbatch, so host copies of it can be cached.
@@ -1703,19 +1704,17 @@ class GroupedExpertsDeepEP(GroupedExpertsBase):
         # checkpointing the combine output of the checkpoint forward is served in the recompute ("combine");
         # "moe_tail" also skips the down projection's GEMM there (_DownProjGroupedMM), which is only sound when
         # nothing reads that output: the router weight must be applied inside the activation.
-        self.dispatcher_recompute_cache = (
-            str(getattr(backend, "dispatcher_recompute_cache", "none")) if backend is not None else "none"
-        )
+        self.dispatcher_recompute_cache = backend.dispatcher_recompute_cache if backend is not None else "none"
         if self.dispatcher_recompute_cache == "moe_tail" and config.apply_router_weight_after_down:
             raise ValueError(
                 "dispatcher_recompute_cache='moe_tail' requires apply_router_weight_after_down=False: the deferred "
                 "down projection's output is never materialised in the recompute"
             )
-        # One flag for the four expert classes' forward: with static routing (forced balance, no noise)
+        # Whether the dispatched buffer always has rows: with static routing (forced balance, no noise)
         # every expert receives tokens by construction, and capacity mode never dispatches an empty
-        # buffer, so the count_nonzero device-to-host read (one per microbatch, and again per
-        # activation-checkpoint recompute) can be skipped. The wrappers copy it with the other
-        # HybridEP settings.
+        # buffer. The forward then skips the count_nonzero device-to-host read (one per microbatch, and
+        # again per activation-checkpoint recompute). A replacement module copies it with the other
+        # dispatcher settings.
         self.dispatch_rows_never_empty = self.static_routing or self.dispatcher_capacity_factor is not None
         if self.dispatcher_capacity_factor is not None and self.expert_bias:
             # Capacity mode pads the dispatched buffer past the routed row count while tokens_per_expert
@@ -1726,6 +1725,10 @@ class GroupedExpertsDeepEP(GroupedExpertsBase):
                 "leave it at None (blocking HybridEP dispatch) for this model."
             )
 
+        # Until init_token_dispatcher gets the EP mesh: one rank that holds every expert, and no dispatcher.
+        self.n_routed_experts = config.n_routed_experts
+        self.ep_size = 1
+        self.ep_rank = 0
         self.token_dispatcher = None
         self.expert_activation = get_expert_activation_for_deepep(config)
 
@@ -1873,10 +1876,9 @@ class GroupedExpertsDeepEP(GroupedExpertsBase):
         Returns:
             HybridEP runtime initializers supplied by this expert module's token dispatcher.
         """
-        token_dispatcher = getattr(self, "token_dispatcher", None)
-        if token_dispatcher is None:
+        if self.token_dispatcher is None:
             return ()
-        return token_dispatcher.get_pipeline_runtime_initializers(
+        return self.token_dispatcher.get_pipeline_runtime_initializers(
             hidden_dim=self.config.expert_dim,
             dtype=_HYBRID_EP_WARMUP_DTYPE,
         )

@@ -378,10 +378,10 @@ class GroupedExpertsDeepEPLoRA(GroupedExpertsLoRAMixin, GroupedExpertsDeepEP):
             super().__init__(orig_module.config)
         self._copy_dispatcher_settings(orig_module)
         self.expert_activation = orig_module.expert_activation
-        # Copy DeepEP state from orig_module (set by init_token_dispatcher, not __init__)
-        self.n_routed_experts = getattr(orig_module, "n_routed_experts", self.config.n_routed_experts)
-        self.ep_size = getattr(orig_module, "ep_size", 1)
-        self.ep_rank = getattr(orig_module, "ep_rank", 0)
-        self.token_dispatcher = getattr(orig_module, "token_dispatcher", None)
-        self.use_mxfp8 = getattr(orig_module, "use_mxfp8", False)
+        # The EP layout and the dispatcher of orig_module as they are now; init_token_dispatcher sets them.
+        self.n_routed_experts = orig_module.n_routed_experts
+        self.ep_size = orig_module.ep_size
+        self.ep_rank = orig_module.ep_rank
+        self.token_dispatcher = orig_module.token_dispatcher
+        self.use_mxfp8 = orig_module.use_mxfp8
         self._init_adapter(orig_module, lora_dim, alpha, lora_A_init_method, lora_dtype)
