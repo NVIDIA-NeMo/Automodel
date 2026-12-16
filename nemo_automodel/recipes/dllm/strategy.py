@@ -56,7 +56,6 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
 from contextlib import AbstractContextManager, nullcontext
 from typing import TYPE_CHECKING, Dict, Protocol, Tuple, TypedDict, cast
 
@@ -736,7 +735,7 @@ class UnoStrategy(IDLMStrategy):
     def _tokens_per_step(self) -> int | None:
         return self._uno_config.block_schedule.tokens_per_step
 
-    def create_loss_fn(self, dllm_cfg: Mapping[str, object] | ConfigNode) -> nn.Module:
+    def create_loss_fn(self, dllm_cfg: dict) -> nn.Module:
         self._uno_config = parse_uno_config(cast(UnoDllmSection | ConfigNode, dllm_cfg))
         self.block_size = self._uno_config.block_schedule.initial_block_size
         self.draft_window = self._uno_config.draft_window
