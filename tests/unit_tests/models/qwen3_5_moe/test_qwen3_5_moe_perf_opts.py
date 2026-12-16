@@ -28,6 +28,7 @@ from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5Moe
 from nemo_automodel.components.datasets.packing import build_packed_sequence_metadata
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.common.packing import get_packing_capabilities
+from nemo_automodel.components.models.qwen3_5.layers import Qwen3_5FusedRMSNorm, Qwen3_5FusedRMSNormGated
 from nemo_automodel.components.models.qwen3_5.packing import (
     prepare_gated_delta_packed_metadata,
     resolve_te_packed_metadata,
@@ -36,9 +37,10 @@ from nemo_automodel.components.models.qwen3_5_moe.cp_linear_attn import CPAwareG
 from nemo_automodel.components.models.qwen3_5_moe.model import (
     Qwen3_5MoeBlock,
     Qwen3_5MoeForCausalLM,
+    Qwen3_5MoeMTPSublayer,
     Qwen3_5MoeTextModelBackend,
 )
-from nemo_automodel.components.models.qwen3_next.layers import Qwen3NextBackendRMSNormGated
+from nemo_automodel.components.models.qwen3_next.layers import Qwen3NextBackendRMSNormGated, Qwen3NextRMSNorm
 
 
 def _tiny_qwen3_5_text_config() -> Qwen3_5MoeTextConfig:
@@ -97,10 +99,104 @@ def test_qwen3_5_moe_text_backend_propagates_norm_settings():
         enable_hf_state_dict_adapter=False,
     )
     model = Qwen3_5MoeTextModelBackend(cfg, backend)
+    assert type(model.norm) is Qwen3NextRMSNorm
     assert model.norm._native is True
     assert model.layers["0"].input_layernorm._native is True
     assert model.layers["0"].linear_attn.norm._native is True
     assert model.layers["1"].self_attn.q_norm._native is True
+
+
+def test_qwen3_5_moe_compile_norm_installs_fused_norms_and_preserves_weights():
+    cfg = _tiny_qwen3_5_text_config()
+    eager_backend = BackendConfig(
+        linear="torch",
+        attn="sdpa",
+        rms_norm="torch_fp32",
+        compile_norm=False,
+        experts="torch",
+        dispatcher="torch",
+        fake_balanced_gate=False,
+        enable_hf_state_dict_adapter=False,
+    )
+    eager_model = Qwen3_5MoeTextModelBackend(cfg, eager_backend)
+    assert type(eager_model.norm) is Qwen3NextRMSNorm
+
+    # Verify Qwen3_5MoeBlock.install_fused_norms preserves weight identity for both layer types.
+    lin_block = eager_model.layers["0"]
+    lin_in_w = lin_block.input_layernorm.weight
+    lin_post_w = lin_block.post_attention_layernorm.weight
+    lin_gdn_w = lin_block.linear_attn.norm.weight
+    lin_block.install_fused_norms(cfg)
+    assert isinstance(lin_block.input_layernorm, Qwen3_5FusedRMSNorm)
+    assert isinstance(lin_block.post_attention_layernorm, Qwen3_5FusedRMSNorm)
+    assert isinstance(lin_block.linear_attn.norm, Qwen3_5FusedRMSNormGated)
+    assert lin_block.input_layernorm.weight is lin_in_w
+    assert lin_block.post_attention_layernorm.weight is lin_post_w
+    assert lin_block.linear_attn.norm.weight is lin_gdn_w
+
+    full_block = eager_model.layers["1"]
+    full_in_w = full_block.input_layernorm.weight
+    full_post_w = full_block.post_attention_layernorm.weight
+    full_q_w = full_block.self_attn.q_norm.weight
+    full_k_w = full_block.self_attn.k_norm.weight
+    full_block.install_fused_norms(cfg)
+    assert isinstance(full_block.input_layernorm, Qwen3_5FusedRMSNorm)
+    assert isinstance(full_block.post_attention_layernorm, Qwen3_5FusedRMSNorm)
+    assert isinstance(full_block.self_attn.q_norm, Qwen3_5FusedRMSNorm)
+    assert isinstance(full_block.self_attn.k_norm, Qwen3_5FusedRMSNorm)
+    assert full_block.input_layernorm.weight is full_in_w
+    assert full_block.post_attention_layernorm.weight is full_post_w
+    assert full_block.self_attn.q_norm.weight is full_q_w
+    assert full_block.self_attn.k_norm.weight is full_k_w
+
+    # Verify compile_norm=True installs fused norms across backbone, blocks, and MTP sublayer.
+    compiled_backend = BackendConfig(
+        linear="torch",
+        attn="sdpa",
+        rms_norm="torch_fp32",
+        compile_norm=True,
+        experts="torch",
+        dispatcher="torch",
+        fake_balanced_gate=False,
+        enable_hf_state_dict_adapter=False,
+    )
+    compiled_model = Qwen3_5MoeTextModelBackend(cfg, compiled_backend)
+    assert isinstance(compiled_model.norm, Qwen3_5FusedRMSNorm)
+    assert isinstance(compiled_model.layers["0"].input_layernorm, Qwen3_5FusedRMSNorm)
+    assert isinstance(compiled_model.layers["0"].post_attention_layernorm, Qwen3_5FusedRMSNorm)
+    assert isinstance(compiled_model.layers["0"].linear_attn.norm, Qwen3_5FusedRMSNormGated)
+    assert isinstance(compiled_model.layers["1"].input_layernorm, Qwen3_5FusedRMSNorm)
+    assert isinstance(compiled_model.layers["1"].post_attention_layernorm, Qwen3_5FusedRMSNorm)
+    assert isinstance(compiled_model.layers["1"].self_attn.q_norm, Qwen3_5FusedRMSNorm)
+    assert isinstance(compiled_model.layers["1"].self_attn.k_norm, Qwen3_5FusedRMSNorm)
+
+    mtp_compiled = Qwen3_5MoeMTPSublayer(
+        layer_idx=cfg.num_hidden_layers,
+        config=cfg,
+        moe_config=compiled_model.moe_config,
+        backend=compiled_backend,
+        has_fusion=True,
+        has_final_norm=True,
+    )
+    assert isinstance(mtp_compiled.input_layernorm, Qwen3_5FusedRMSNorm)
+    assert isinstance(mtp_compiled.post_attention_layernorm, Qwen3_5FusedRMSNorm)
+    assert isinstance(mtp_compiled.self_attn.q_norm, Qwen3_5FusedRMSNorm)
+    assert isinstance(mtp_compiled.self_attn.k_norm, Qwen3_5FusedRMSNorm)
+    assert isinstance(mtp_compiled.enorm, Qwen3_5FusedRMSNorm)
+    assert isinstance(mtp_compiled.hnorm, Qwen3_5FusedRMSNorm)
+    assert isinstance(mtp_compiled.final_layernorm, Qwen3_5FusedRMSNorm)
+
+    mtp_eager = Qwen3_5MoeMTPSublayer(
+        layer_idx=cfg.num_hidden_layers,
+        config=cfg,
+        moe_config=eager_model.moe_config,
+        backend=eager_backend,
+        has_fusion=True,
+        has_final_norm=True,
+    )
+    assert type(mtp_eager.enorm) is Qwen3NextRMSNorm
+    assert type(mtp_eager.hnorm) is Qwen3NextRMSNorm
+    assert type(mtp_eager.final_layernorm) is Qwen3NextRMSNorm
 
 
 def test_qwen3_5_moe_get_packing_capabilities_te():

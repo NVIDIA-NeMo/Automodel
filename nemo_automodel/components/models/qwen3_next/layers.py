@@ -12,13 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from functools import lru_cache
-from typing import Any
+from typing import Any, Literal
 
 import torch
 import torch.nn.functional as F
 from torch import nn
-from torch.distributed.tensor import DTensor
 from transformers.models.qwen3_next.configuration_qwen3_next import Qwen3NextConfig
 from transformers.models.qwen3_next.modeling_qwen3_next import (
     Qwen3NextGatedDeltaNet,
@@ -40,6 +38,8 @@ from nemo_automodel.components.models.gpt_oss.rope_utils import apply_rotary_emb
 from nemo_automodel.shared.import_utils import safe_import_from
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
+RMSNormBackend = Literal["torch", "torch_fp32", "te", "quack"]
+
 
 def _rms_norm_fp32_core(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     """Qwen3Next RMSNorm with fp32 math (default; matches HF numerics exactly).
@@ -58,7 +58,7 @@ def _rms_norm_fp32_core(x: torch.Tensor, weight: torch.Tensor, eps: float) -> to
 
 
 def _rms_norm_native_core(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
-    """Qwen3Next RMSNorm computed in the input dtype (``BackendConfig.rms_norm == "torch"``).
+    """Qwen3Next RMSNorm computed via PyTorch ``F.rms_norm`` (``BackendConfig.rms_norm == "torch"``).
 
     Args:
         x: Input tensor of shape ``[..., dim]``, with arbitrary leading dimensions.
@@ -68,7 +68,7 @@ def _rms_norm_native_core(x: torch.Tensor, weight: torch.Tensor, eps: float) -> 
     Returns:
         Normalized tensor of shape ``[..., dim]`` in ``x``'s dtype.
     """
-    out = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)
+    out = F.rms_norm(x, (x.shape[-1],), eps=eps)
     # ``type_as`` anchors the output to the activation dtype: the weight can be
     # fp32 (unit tests, fp32 master weights) and must not promote the output.
     return (out * (1.0 + weight)).type_as(x)
@@ -97,7 +97,7 @@ def _gated_norm_fp32_core(x: torch.Tensor, gate: torch.Tensor, weight: torch.Ten
 
 
 def _gated_norm_native_core(x: torch.Tensor, gate: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
-    """Gated output norm computed in the input dtype.
+    """Gated output norm computed via PyTorch ``F.rms_norm``.
 
     Args:
         x: Input tensor of shape ``[..., dim]``, with arbitrary leading dimensions.
@@ -108,27 +108,10 @@ def _gated_norm_native_core(x: torch.Tensor, gate: torch.Tensor, weight: torch.T
     Returns:
         Gated normalized tensor of shape ``[..., dim]`` in ``x``'s dtype.
     """
-    out = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)
+    out = F.rms_norm(x, (x.shape[-1],), eps=eps)
     # ``type_as`` anchors the output to the activation dtype; see
     # :func:`_rms_norm_native_core`.
     return (weight * out * F.silu(gate)).type_as(x)
-
-
-@lru_cache(maxsize=4)
-def _resolve_rms_norm_core(native: bool, compiled: bool):
-    core = _rms_norm_native_core if native else _rms_norm_fp32_core
-    if not compiled:
-        return core
-    return torch.compile(core, dynamic=True)
-
-
-@lru_cache(maxsize=4)
-def _resolve_gated_norm_core(native: bool, compiled: bool):
-    core = _gated_norm_native_core if native else _gated_norm_fp32_core
-    if not compiled:
-        return core
-    options = None if native else {"emulate_precision_casts": True}
-    return torch.compile(core, dynamic=True, options=options)
 
 
 class _SSMGateParam:
@@ -175,11 +158,11 @@ def _install_ssm_gate(mod: nn.Module, fp32_dtype: torch.dtype = torch.float32) -
 
 
 class Qwen3NextBackendRMSNormGated(Qwen3NextRMSNormGated):
-    """Gated output norm routed through backend-configured cores.
+    """Gated output norm routed through backend-configured eager cores.
 
     Same parameters and state-dict layout as HF ``Qwen3NextRMSNormGated``
-    (a single ``weight`` gain); ``BackendConfig.rms_norm`` selects native vs
-    fp32 math and ``BackendConfig.compile_norm`` enables ``torch.compile``.
+    (a single ``weight`` gain); ``BackendConfig.rms_norm`` selects ``F.rms_norm``
+    vs the fp32 reference chain.
     """
 
     def __init__(
@@ -187,18 +170,11 @@ class Qwen3NextBackendRMSNormGated(Qwen3NextRMSNormGated):
         hidden_size: int,
         eps: float = 1e-6,
         *,
-        rms_norm: str = "torch_fp32",
-        compile_norm: bool = False,
-    ):
+        rms_norm: RMSNormBackend = "torch_fp32",
+    ) -> None:
         super().__init__(hidden_size, eps=eps)
-        self.configure(rms_norm=rms_norm, compile_norm=compile_norm)
-
-    def configure(self, *, rms_norm: str = "torch_fp32", compile_norm: bool = False) -> None:
-        """Select the gated RMSNorm core from backend settings."""
         self._native = rms_norm == "torch"
-        self._compiled = bool(compile_norm)
-        self._eager_core = _gated_norm_native_core if self._native else _gated_norm_fp32_core
-        self._core = _resolve_gated_norm_core(self._native, self._compiled)
+        self._core = _gated_norm_native_core if self._native else _gated_norm_fp32_core
 
     def forward(self, hidden_states: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         """Normalize ``hidden_states`` along the last axis and multiply by ``silu(gate)``.
@@ -213,10 +189,6 @@ class Qwen3NextBackendRMSNormGated(Qwen3NextRMSNormGated):
             Gated normalized tensor of shape ``[..., dim]`` in
             ``hidden_states``'s dtype.
         """
-        if self._compiled and (
-            isinstance(hidden_states, DTensor) or isinstance(gate, DTensor) or isinstance(self.weight, DTensor)
-        ):
-            return self._eager_core(hidden_states, gate, self.weight, self.variance_epsilon)
         return self._core(hidden_states, gate, self.weight, self.variance_epsilon)
 
 
@@ -240,7 +212,13 @@ class Qwen3NextFp32GatedDeltaNet(Qwen3NextGatedDeltaNet):
     A_log = _SSMGateParam("A_log")
     dt_bias = _SSMGateParam("dt_bias")
 
-    def __init__(self, config: Qwen3NextConfig, layer_idx: int):
+    def __init__(
+        self,
+        config: Qwen3NextConfig,
+        layer_idx: int,
+        *,
+        rms_norm: RMSNormBackend = "torch_fp32",
+    ) -> None:
         super().__init__(config, layer_idx)
         _install_ssm_gate(self)
         self._bind_kernels()
@@ -248,7 +226,9 @@ class Qwen3NextFp32GatedDeltaNet(Qwen3NextGatedDeltaNet):
         # Reuse the HF-constructed parameter object and attribute name ("weight"),
         # so state-dict keys are unchanged.
         hf_norm = self.norm
-        self.norm = Qwen3NextBackendRMSNormGated(hf_norm.weight.shape[0], eps=hf_norm.variance_epsilon)
+        self.norm = Qwen3NextBackendRMSNormGated(
+            hf_norm.weight.shape[0], eps=hf_norm.variance_epsilon, rms_norm=rms_norm
+        )
         self.norm.weight = hf_norm.weight
 
     def _bind_kernels(self) -> None:
@@ -405,20 +385,13 @@ class Qwen3NextRMSNorm(nn.Module):
         dim: int,
         eps: float = 1e-6,
         *,
-        rms_norm: str = "torch_fp32",
-        compile_norm: bool = False,
-    ):
+        rms_norm: RMSNormBackend = "torch_fp32",
+    ) -> None:
         super().__init__()
         self.eps = eps
         self.weight = nn.Parameter(torch.zeros(dim))
-        self.configure(rms_norm=rms_norm, compile_norm=compile_norm)
-
-    def configure(self, *, rms_norm: str = "torch_fp32", compile_norm: bool = False) -> None:
-        """Select the RMSNorm core from backend settings."""
         self._native = rms_norm == "torch"
-        self._compiled = bool(compile_norm)
-        self._eager_core = _rms_norm_native_core if self._native else _rms_norm_fp32_core
-        self._core = _resolve_rms_norm_core(self._native, self._compiled)
+        self._core = _rms_norm_native_core if self._native else _rms_norm_fp32_core
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Normalize the last axis and scale by ``1 + weight``.
@@ -430,8 +403,6 @@ class Qwen3NextRMSNorm(nn.Module):
         Returns:
             Normalized tensor of shape ``[..., dim]`` in ``x``'s dtype.
         """
-        if self._compiled and (isinstance(x, DTensor) or isinstance(self.weight, DTensor)):
-            return self._eager_core(x, self.weight, self.eps)
         return self._core(x, self.weight, self.eps)
 
     def extra_repr(self):
@@ -476,13 +447,11 @@ class Qwen3NextAttention(nn.Module):
             self.head_dim,
             eps=config.rms_norm_eps,
             rms_norm=backend.rms_norm,
-            compile_norm=backend.compile_norm,
         )
         self.k_norm = Qwen3NextRMSNorm(
             self.head_dim,
             eps=config.rms_norm_eps,
             rms_norm=backend.rms_norm,
-            compile_norm=backend.compile_norm,
         )
 
         # Attention implementation

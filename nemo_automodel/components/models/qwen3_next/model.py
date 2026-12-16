@@ -35,9 +35,9 @@ from nemo_automodel.components.models.common.tie_word_embeddings import (
 )
 from nemo_automodel.components.models.common.utils import cast_model_to_dtype
 from nemo_automodel.components.models.gpt_oss.rope_utils import RotaryEmbedding, position_ids_to_freqs_cis
+from nemo_automodel.components.models.qwen3_5.layers import Qwen3_5FusedRMSNorm, Qwen3_5FusedRMSNormGated
 from nemo_automodel.components.models.qwen3_next.layers import (
     Qwen3NextAttention,
-    Qwen3NextBackendRMSNormGated,
     Qwen3NextFp32GatedDeltaNet,
     Qwen3NextRMSNorm,
 )
@@ -81,9 +81,7 @@ class Block(nn.Module):
         if self.layer_type == "linear_attention":
             # fp32-aware GatedDeltaNet: keeps the intrinsically-fp32 A_log/dt_bias decay
             # gate in fp32 under FSDP mixed precision (see Qwen3NextFp32GatedDeltaNet).
-            self.linear_attn = Qwen3NextFp32GatedDeltaNet(config, layer_idx)
-            if isinstance(getattr(self.linear_attn, "norm", None), Qwen3NextBackendRMSNormGated):
-                self.linear_attn.norm.configure(rms_norm=backend.rms_norm, compile_norm=backend.compile_norm)
+            self.linear_attn = Qwen3NextFp32GatedDeltaNet(config, layer_idx, rms_norm=backend.rms_norm)
         elif self.layer_type == "full_attention":
             self.self_attn = Qwen3NextAttention(config, layer_idx, backend)
 
@@ -108,15 +106,48 @@ class Block(nn.Module):
             config.hidden_size,
             eps=config.rms_norm_eps,
             rms_norm=backend.rms_norm,
-            compile_norm=backend.compile_norm,
         )
         self.post_attention_layernorm = Qwen3NextRMSNorm(
             config.hidden_size,
             eps=config.rms_norm_eps,
             rms_norm=backend.rms_norm,
-            compile_norm=backend.compile_norm,
         )
         self.layer_idx = layer_idx
+        if backend.compile_norm:
+            self.install_fused_norms(config)
+
+    def install_fused_norms(self, config: Qwen3NextConfig) -> None:
+        """Replace this block's norms by the fused norms of the dense Qwen3.5 block.
+
+        They hold the same parameters and compute the same fp32 chains, as one compiled kernel on
+        CUDA, and wait for an in-flight tensor-parallel collective before the kernel reads it.
+
+        Args:
+            config: Model config giving the hidden size and the norm epsilon.
+        """
+        input_norm = Qwen3_5FusedRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        input_norm.weight = self.input_layernorm.weight
+        self.input_layernorm = input_norm
+
+        post_norm = Qwen3_5FusedRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        post_norm.weight = self.post_attention_layernorm.weight
+        self.post_attention_layernorm = post_norm
+
+        if self.layer_type == "linear_attention":
+            gated = Qwen3_5FusedRMSNormGated(
+                self.linear_attn.norm.weight.shape[0],
+                eps=self.linear_attn.norm.variance_epsilon,
+            )
+            gated.weight = self.linear_attn.norm.weight
+            self.linear_attn.norm = gated
+        elif self.layer_type == "full_attention":
+            q_norm = Qwen3_5FusedRMSNorm(self.self_attn.head_dim, eps=config.rms_norm_eps)
+            q_norm.weight = self.self_attn.q_norm.weight
+            self.self_attn.q_norm = q_norm
+
+            k_norm = Qwen3_5FusedRMSNorm(self.self_attn.head_dim, eps=config.rms_norm_eps)
+            k_norm.weight = self.self_attn.k_norm.weight
+            self.self_attn.k_norm = k_norm
 
     def forward(
         self,

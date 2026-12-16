@@ -16,14 +16,14 @@
 
 from __future__ import annotations
 
-from unittest.mock import patch
-
 import pytest
 import torch
+import torch.nn.functional as F
 from transformers.models.qwen3_next.configuration_qwen3_next import Qwen3NextConfig
 from transformers.models.qwen3_next.modeling_qwen3_next import Qwen3NextRMSNormGated
 
 from nemo_automodel.components.models.common import BackendConfig
+from nemo_automodel.components.models.qwen3_5.layers import Qwen3_5FusedRMSNorm, Qwen3_5FusedRMSNormGated
 from nemo_automodel.components.models.qwen3_next import layers
 from nemo_automodel.components.models.qwen3_next.layers import (
     Qwen3NextBackendRMSNormGated,
@@ -51,7 +51,7 @@ def _fp32_rms_norm_reference(x: torch.Tensor, weight: torch.Tensor, eps: float) 
 
 
 def _native_rms_norm_reference(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
-    """Compute native-dtype Gemma-style RMSNorm reference ``(1 + weight) * rms_norm(x)``.
+    """Compute ``F.rms_norm``-based Gemma-style RMSNorm reference ``(1 + weight) * rms_norm(x)``.
 
     Args:
         x: Input tensor of shape ``[..., dim]``.
@@ -61,17 +61,11 @@ def _native_rms_norm_reference(x: torch.Tensor, weight: torch.Tensor, eps: float
     Returns:
         Normalized tensor of shape ``[..., dim]`` in ``x.dtype``.
     """
-    out = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)
+    out = F.rms_norm(x, (x.shape[-1],), eps=eps)
     return (out * (1.0 + weight)).type_as(x)
 
 
-class _FakeDTensor(torch.Tensor):
-    """Minimal ``torch.Tensor`` subclass used to exercise ``DTensor`` dispatch on CPU."""
-
-    pass
-
-
-def _small_gdn_config() -> Qwen3NextConfig:
+def _small_config(layer_type: str = "linear_attention") -> Qwen3NextConfig:
     return Qwen3NextConfig(
         vocab_size=128,
         hidden_size=32,
@@ -82,7 +76,26 @@ def _small_gdn_config() -> Qwen3NextConfig:
         head_dim=8,
         max_position_embeddings=16,
         rms_norm_eps=1e-6,
-        layer_types=["linear_attention"],
+        layer_types=[layer_type],
+    )
+
+
+def _small_moe_config(cfg: Qwen3NextConfig) -> MoEConfig:
+    return MoEConfig(
+        dim=cfg.hidden_size,
+        inter_dim=cfg.intermediate_size,
+        moe_inter_dim=16,
+        n_routed_experts=2,
+        n_shared_experts=0,
+        n_activated_experts=1,
+        n_expert_groups=0,
+        n_limited_groups=0,
+        train_gate=False,
+        gate_bias_update_factor=0.0,
+        score_func="softmax",
+        route_scale=1.0,
+        aux_loss_coeff=0.0,
+        norm_topk_prob=False,
     )
 
 
@@ -104,42 +117,42 @@ class TestRMSNormDispatch:
         expected = _fp32_rms_norm_reference(x, norm.weight, norm.eps)
         assert torch.allclose(out.float(), expected.float(), atol=1e-2)
 
-    def test_configure_native_dtype_matches_native_reference(self):
+    def test_native_dtype_matches_native_reference(self):
         torch.manual_seed(0)
         norm = Qwen3NextRMSNorm(dim=16, eps=1e-6, rms_norm="torch")
         norm.reset_parameters()
         x = torch.randn(4, 8, 16, dtype=torch.float32)
         assert norm._native is True
-        assert norm._compiled is False
         assert torch.allclose(norm(x), _native_rms_norm_reference(x, norm.weight, norm.eps), atol=1e-6)
 
-    def test_configure_compiled_allclose_to_eager_fp32(self):
+    def test_native_fp16_forward_and_backward_finite_and_matches_fp32_reference(self):
         torch.manual_seed(0)
-        eager_norm = Qwen3NextRMSNorm(dim=16, eps=1e-6)
-        eager_norm.reset_parameters()
-        x = torch.randn(4, 8, 16, dtype=torch.float32)
-        eager = eager_norm(x)
-        compiled_norm = Qwen3NextRMSNorm(dim=16, eps=1e-6, rms_norm="torch_fp32", compile_norm=True)
-        compiled_norm.reset_parameters()
-        assert compiled_norm._compiled is True
-        compiled = compiled_norm(x)
-        assert torch.allclose(compiled, eager, atol=1e-6)
+        # Scale inputs above sqrt(fp16_max) ~= 256 so squaring in fp16 would overflow to Inf/NaN.
+        x_base = torch.randn(4, 8, 16, dtype=torch.float16) * 300.0
+        grad_out = torch.randn(4, 8, 16, dtype=torch.float16)
 
-    def test_core_cache_compiles_once_per_setting(self):
-        layers._resolve_rms_norm_core.cache_clear()
-        layers._resolve_gated_norm_core.cache_clear()
-        try:
-            with patch.object(layers.torch, "compile", wraps=layers.torch.compile) as mock_compile:
-                layers._resolve_rms_norm_core(False, True)
-                layers._resolve_gated_norm_core(False, True)
-                first_calls = mock_compile.call_count
-                layers._resolve_rms_norm_core(False, True)
-                layers._resolve_gated_norm_core(False, True)
-            assert first_calls == 2
-            assert mock_compile.call_count == first_calls
-        finally:
-            layers._resolve_rms_norm_core.cache_clear()
-            layers._resolve_gated_norm_core.cache_clear()
+        norm_torch = Qwen3NextRMSNorm(dim=16, eps=1e-6, rms_norm="torch").to(torch.float16)
+        norm_fp32 = Qwen3NextRMSNorm(dim=16, eps=1e-6, rms_norm="torch_fp32").to(torch.float16)
+        with torch.no_grad():
+            init_weight = torch.randn(16, dtype=torch.float16) * 0.1
+            norm_torch.weight.copy_(init_weight)
+            norm_fp32.weight.copy_(init_weight)
+
+        x_torch = x_base.clone().requires_grad_(True)
+        out_torch = norm_torch(x_torch)
+        out_torch.backward(grad_out)
+
+        x_ref = x_base.clone().requires_grad_(True)
+        out_ref = norm_fp32(x_ref)
+        out_ref.backward(grad_out)
+
+        assert out_torch.dtype == torch.float16
+        assert torch.isfinite(out_torch).all()
+        assert x_torch.grad is not None and torch.isfinite(x_torch.grad).all()
+        assert norm_torch.weight.grad is not None and torch.isfinite(norm_torch.weight.grad).all()
+        torch.testing.assert_close(out_torch.float(), out_ref.float(), rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(x_torch.grad.float(), x_ref.grad.float(), rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(norm_torch.weight.grad.float(), norm_fp32.weight.grad.float(), rtol=2e-2, atol=2e-2)
 
     def test_unsupported_rms_norm_backends_keep_fp32_core(self):
         for impl in ("te", "quack"):
@@ -148,38 +161,10 @@ class TestRMSNormDispatch:
             gated = Qwen3NextBackendRMSNormGated(16, eps=1e-6, rms_norm=impl)
             assert gated._core is layers._gated_norm_fp32_core
 
-    @pytest.mark.parametrize("dtensor_target", ["input", "weight"])
-    def test_compiled_rmsnorm_falls_back_to_eager_for_dtensor(self, monkeypatch, dtensor_target: str):
-        torch.manual_seed(0)
-        monkeypatch.setattr(layers, "DTensor", _FakeDTensor)
-        norm = Qwen3NextRMSNorm(dim=16, eps=1e-6, rms_norm="torch_fp32", compile_norm=True)
-        norm.reset_parameters()
-
-        x = torch.randn(4, 8, 16, dtype=torch.float32)
-        expected = _fp32_rms_norm_reference(x, norm.weight, norm.eps)
-
-        if dtensor_target == "input":
-            x_in = x.as_subclass(_FakeDTensor)
-        else:
-            x_in = x
-            weight_dt = norm.weight.detach().as_subclass(_FakeDTensor)
-            del norm._parameters["weight"]
-            norm.weight = weight_dt
-
-        with (
-            patch.object(norm, "_eager_core", wraps=norm._eager_core) as mock_eager,
-            patch.object(norm, "_core", wraps=norm._core) as mock_compiled,
-        ):
-            out = norm(x_in)
-
-        assert mock_eager.call_count == 1
-        assert mock_compiled.call_count == 0
-        assert torch.allclose(out.as_subclass(torch.Tensor), expected, atol=1e-6)
-
 
 class TestGatedNorm:
-    def _gdn(self) -> Qwen3NextFp32GatedDeltaNet:
-        return Qwen3NextFp32GatedDeltaNet(_small_gdn_config(), layer_idx=0)
+    def _gdn(self, rms_norm: layers.RMSNormBackend = "torch_fp32") -> Qwen3NextFp32GatedDeltaNet:
+        return Qwen3NextFp32GatedDeltaNet(_small_config("linear_attention"), layer_idx=0, rms_norm=rms_norm)
 
     def test_gdn_norm_is_swapped_and_weight_shared(self):
         gdn = self._gdn()
@@ -198,80 +183,60 @@ class TestGatedNorm:
 
     def test_gdn_gated_norm_native_backend_matches_scale_and_dtype(self):
         torch.manual_seed(0)
-        gdn = self._gdn()
-        x = torch.randn(32, gdn.norm.weight.shape[0], dtype=torch.bfloat16)
-        gate = torch.randn(32, gdn.norm.weight.shape[0], dtype=torch.bfloat16)
-        fp32_out = gdn.norm(x, gate).clone()
-        gdn.norm.configure(rms_norm="torch", compile_norm=False)
-        native_out = gdn.norm(x, gate)
+        gdn_fp32 = self._gdn(rms_norm="torch_fp32")
+        gdn_native = self._gdn(rms_norm="torch")
+        gdn_native.norm.weight = gdn_fp32.norm.weight
+        x = torch.randn(32, gdn_fp32.norm.weight.shape[0], dtype=torch.bfloat16)
+        gate = torch.randn(32, gdn_fp32.norm.weight.shape[0], dtype=torch.bfloat16)
+        fp32_out = gdn_fp32.norm(x, gate)
+        native_out = gdn_native.norm(x, gate)
         assert native_out.shape == fp32_out.shape
         assert native_out.dtype == fp32_out.dtype
         assert torch.allclose(native_out.float(), fp32_out.float(), rtol=0.05, atol=0.05)
 
-    @pytest.mark.parametrize("rms_norm", ["torch_fp32", "torch"])
-    def test_gdn_gated_norm_compile_norm_matches_eager(self, rms_norm: str):
+    def test_gated_norm_native_fp16_forward_and_backward_finite_and_matches_fp32_reference(self):
         torch.manual_seed(0)
-        eager = Qwen3NextBackendRMSNormGated(16, eps=1e-6, rms_norm=rms_norm, compile_norm=False)
-        compiled = Qwen3NextBackendRMSNormGated(16, eps=1e-6, rms_norm=rms_norm, compile_norm=True)
-        compiled.weight.data.copy_(eager.weight.data)
+        # Scale hidden states above sqrt(fp16_max) ~= 256 so squaring in fp16 would overflow to Inf/NaN.
+        x_base = torch.randn(32, 16, dtype=torch.float16) * 300.0
+        gate_base = torch.randn(32, 16, dtype=torch.float16)
+        grad_out = torch.randn(32, 16, dtype=torch.float16)
 
-        x = torch.randn(32, 16, dtype=torch.bfloat16)
-        gate = torch.randn(32, 16, dtype=torch.bfloat16)
-        assert compiled._compiled is True
-        eager_out = eager(x, gate)
-        compiled_out = compiled(x, gate)
-        assert compiled_out.dtype == eager_out.dtype
-        assert torch.allclose(compiled_out.float(), eager_out.float(), rtol=2e-2, atol=2e-2)
+        norm_torch = Qwen3NextBackendRMSNormGated(16, eps=1e-6, rms_norm="torch").to(torch.float16)
+        norm_fp32 = Qwen3NextBackendRMSNormGated(16, eps=1e-6, rms_norm="torch_fp32").to(torch.float16)
+        with torch.no_grad():
+            init_weight = torch.ones(16, dtype=torch.float16) + torch.randn(16, dtype=torch.float16) * 0.1
+            norm_torch.weight.copy_(init_weight)
+            norm_fp32.weight.copy_(init_weight)
 
-    @pytest.mark.parametrize("dtensor_target", ["hidden_states", "gate", "weight"])
-    def test_compiled_gated_norm_falls_back_to_eager_for_dtensor(self, monkeypatch, dtensor_target: str):
-        torch.manual_seed(0)
-        monkeypatch.setattr(layers, "DTensor", _FakeDTensor)
-        gated = Qwen3NextBackendRMSNormGated(16, eps=1e-6, rms_norm="torch_fp32", compile_norm=True)
-        reference = Qwen3NextRMSNormGated(16, eps=1e-6)
-        reference.weight.data.copy_(gated.weight.data)
+        x_torch = x_base.clone().requires_grad_(True)
+        gate_torch = gate_base.clone().requires_grad_(True)
+        out_torch = norm_torch(x_torch, gate_torch)
+        out_torch.backward(grad_out)
 
-        x = torch.randn(16, 16, dtype=torch.float32)
-        gate = torch.randn(16, 16, dtype=torch.float32)
-        expected = reference(x, gate)
+        x_ref = x_base.clone().requires_grad_(True)
+        gate_ref = gate_base.clone().requires_grad_(True)
+        out_ref = norm_fp32(x_ref, gate_ref)
+        out_ref.backward(grad_out)
 
-        x_in = x.as_subclass(_FakeDTensor) if dtensor_target == "hidden_states" else x
-        gate_in = gate.as_subclass(_FakeDTensor) if dtensor_target == "gate" else gate
-        if dtensor_target == "weight":
-            weight_dt = gated.weight.detach().as_subclass(_FakeDTensor)
-            del gated._parameters["weight"]
-            gated.weight = weight_dt
-
-        with (
-            patch.object(gated, "_eager_core", wraps=gated._eager_core) as mock_eager,
-            patch.object(gated, "_core", wraps=gated._core) as mock_compiled,
-        ):
-            out = gated(x_in, gate_in)
-
-        assert mock_eager.call_count == 1
-        assert mock_compiled.call_count == 0
-        assert torch.allclose(out.as_subclass(torch.Tensor), expected, atol=1e-6)
+        assert out_torch.dtype == torch.float16
+        assert torch.isfinite(out_torch).all()
+        assert x_torch.grad is not None and torch.isfinite(x_torch.grad).all()
+        assert gate_torch.grad is not None and torch.isfinite(gate_torch.grad).all()
+        assert norm_torch.weight.grad is not None and torch.isfinite(norm_torch.weight.grad).all()
+        torch.testing.assert_close(out_torch.float(), out_ref.float(), rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(x_torch.grad.float(), x_ref.grad.float(), rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(gate_torch.grad.float(), gate_ref.grad.float(), rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(norm_torch.weight.grad.float(), norm_fp32.weight.grad.float(), rtol=2e-2, atol=2e-2)
 
 
 class TestBlockAndAttentionPropagatesBackend:
     def test_attention_constructor_propagates_backend(self):
-        cfg = Qwen3NextConfig(
-            vocab_size=128,
-            hidden_size=32,
-            intermediate_size=64,
-            num_hidden_layers=1,
-            num_attention_heads=4,
-            num_key_value_heads=2,
-            head_dim=8,
-            max_position_embeddings=16,
-            rms_norm_eps=1e-6,
-            layer_types=["full_attention"],
-        )
+        cfg = _small_config("full_attention")
         backend = BackendConfig(
             linear="torch",
             attn="sdpa",
             rms_norm="torch",
-            compile_norm=True,
+            compile_norm=False,
             experts="torch",
             dispatcher="torch",
             fake_balanced_gate=False,
@@ -279,28 +244,11 @@ class TestBlockAndAttentionPropagatesBackend:
         )
         attn = layers.Qwen3NextAttention(cfg, layer_idx=0, backend=backend)
         assert attn.q_norm._native is True
-        assert attn.q_norm._compiled is True
         assert attn.k_norm._native is True
-        assert attn.k_norm._compiled is True
 
     def test_block_propagates_backend_to_norms_and_gdn(self):
-        cfg = _small_gdn_config()
-        moe_cfg = MoEConfig(
-            dim=cfg.hidden_size,
-            inter_dim=cfg.intermediate_size,
-            moe_inter_dim=16,
-            n_routed_experts=2,
-            n_shared_experts=0,
-            n_activated_experts=1,
-            n_expert_groups=0,
-            n_limited_groups=0,
-            train_gate=False,
-            gate_bias_update_factor=0.0,
-            score_func="softmax",
-            route_scale=1.0,
-            aux_loss_coeff=0.0,
-            norm_topk_prob=False,
-        )
+        cfg = _small_config("linear_attention")
+        moe_cfg = _small_moe_config(cfg)
         backend = BackendConfig(
             linear="torch",
             attn="sdpa",
@@ -312,6 +260,67 @@ class TestBlockAndAttentionPropagatesBackend:
             enable_hf_state_dict_adapter=False,
         )
         block = Block(0, cfg, moe_cfg, backend)
+        assert type(block.input_layernorm) is Qwen3NextRMSNorm
+        assert type(block.post_attention_layernorm) is Qwen3NextRMSNorm
+        assert type(block.linear_attn.norm) is Qwen3NextBackendRMSNormGated
         assert block.input_layernorm._native is True
         assert block.post_attention_layernorm._native is True
         assert block.linear_attn.norm._native is True
+
+    @pytest.mark.parametrize("layer_type", ["linear_attention", "full_attention"])
+    def test_block_compile_norm_installs_fused_norms_and_preserves_weight_identity(self, layer_type: str):
+        cfg = _small_config(layer_type)
+        moe_cfg = _small_moe_config(cfg)
+
+        eager_backend = BackendConfig(
+            linear="torch",
+            attn="sdpa",
+            rms_norm="torch_fp32",
+            compile_norm=False,
+            experts="torch",
+            dispatcher="torch",
+            fake_balanced_gate=False,
+            enable_hf_state_dict_adapter=False,
+        )
+        block = Block(0, cfg, moe_cfg, eager_backend)
+        input_weight = block.input_layernorm.weight
+        post_weight = block.post_attention_layernorm.weight
+        if layer_type == "linear_attention":
+            gdn_weight = block.linear_attn.norm.weight
+        else:
+            q_weight = block.self_attn.q_norm.weight
+            k_weight = block.self_attn.k_norm.weight
+
+        block.install_fused_norms(cfg)
+
+        assert isinstance(block.input_layernorm, Qwen3_5FusedRMSNorm)
+        assert isinstance(block.post_attention_layernorm, Qwen3_5FusedRMSNorm)
+        assert block.input_layernorm.weight is input_weight
+        assert block.post_attention_layernorm.weight is post_weight
+        if layer_type == "linear_attention":
+            assert isinstance(block.linear_attn.norm, Qwen3_5FusedRMSNormGated)
+            assert block.linear_attn.norm.weight is gdn_weight
+        else:
+            assert isinstance(block.self_attn.q_norm, Qwen3_5FusedRMSNorm)
+            assert isinstance(block.self_attn.k_norm, Qwen3_5FusedRMSNorm)
+            assert block.self_attn.q_norm.weight is q_weight
+            assert block.self_attn.k_norm.weight is k_weight
+
+        compiled_backend = BackendConfig(
+            linear="torch",
+            attn="sdpa",
+            rms_norm="torch_fp32",
+            compile_norm=True,
+            experts="torch",
+            dispatcher="torch",
+            fake_balanced_gate=False,
+            enable_hf_state_dict_adapter=False,
+        )
+        compiled_block = Block(0, cfg, moe_cfg, compiled_backend)
+        assert isinstance(compiled_block.input_layernorm, Qwen3_5FusedRMSNorm)
+        assert isinstance(compiled_block.post_attention_layernorm, Qwen3_5FusedRMSNorm)
+        if layer_type == "linear_attention":
+            assert isinstance(compiled_block.linear_attn.norm, Qwen3_5FusedRMSNormGated)
+        else:
+            assert isinstance(compiled_block.self_attn.q_norm, Qwen3_5FusedRMSNorm)
+            assert isinstance(compiled_block.self_attn.k_norm, Qwen3_5FusedRMSNorm)

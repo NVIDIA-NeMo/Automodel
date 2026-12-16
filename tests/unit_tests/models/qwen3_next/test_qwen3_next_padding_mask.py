@@ -77,10 +77,12 @@ def test_block_forward_derives_2d_padding_mask_from_4d_attention_mask():
 def test_block_forward_derives_2d_padding_mask_from_4d_float_additive_mask():
     block, captured = _make_full_attention_block()
 
-    # [B=2, 1, S=4, S=4] additive float mask: 0.0 = attend, -inf = masked.
+    # [B=2, 1, S=4, S=4] additive float mask: >= 0.0 = attend (including positive bias), -inf = masked.
     mask_4d = torch.full((2, 1, 4, 4), float("-inf"), dtype=torch.float32)
     mask_4d[0, 0, :3, :3] = torch.triu(torch.full((3, 3), float("-inf")), diagonal=1)
     mask_4d[1, 0, :2, :2] = torch.triu(torch.full((2, 2), float("-inf")), diagonal=1)
+    # Include a positive diagonal value so ``diag < 0`` is distinguished from ``diag != 0``.
+    mask_4d[0, 0, 1, 1] = 1.0
 
     x = torch.randn(2, 4, 8)
     freqs_cis = torch.randn(2, 4, 4)

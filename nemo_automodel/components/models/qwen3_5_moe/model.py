@@ -90,6 +90,7 @@ from nemo_automodel.components.models.common.tie_word_embeddings import (
     reject_unsupported_tie_word_embeddings,
 )
 from nemo_automodel.components.models.common.utils import cast_model_to_dtype, mrope_position_ids_chunk_dims
+from nemo_automodel.components.models.qwen3_5.layers import Qwen3_5FusedRMSNorm
 from nemo_automodel.components.models.qwen3_5.packing import (
     GatedDeltaPackedMetadata,
     prepare_gated_delta_packed_metadata,
@@ -154,6 +155,13 @@ class _Qwen3_5MoeAttention(Qwen3NextAttention):
         return self._base_attn_func(query, key, value, **attn_kwargs)
 
 
+def _make_rms_norm(dim: int, *, eps: float, backend: BackendConfig) -> Qwen3NextRMSNorm:
+    """Build a Qwen3.5-MoE zero-centered RMSNorm respecting ``backend``."""
+    if backend.compile_norm:
+        return Qwen3_5FusedRMSNorm(dim, eps=eps)
+    return Qwen3NextRMSNorm(dim, eps=eps, rms_norm=backend.rms_norm)
+
+
 class Qwen3_5MoeBlock(Block):
     """Block that uses the Qwen3.5-MoE native GatedDeltaNet (separate in_proj_qkv,
     in_proj_z, in_proj_b, in_proj_a)"""
@@ -165,6 +173,8 @@ class Qwen3_5MoeBlock(Block):
             self.linear_attn = CPAwareGatedDeltaNet(config, layer_idx, backend=backend)
         elif self.layer_type == "full_attention":
             self.self_attn = _Qwen3_5MoeAttention(config, layer_idx, backend)
+        if backend.compile_norm:
+            self.install_fused_norms(config)
 
     def forward(
         self,
@@ -208,9 +218,7 @@ class Qwen3_5MoeBlock(Block):
             unpadded_view = False
             derive_padding_mask = True
             indices = attn_kwargs.get("packed_token_indices")
-            if getattr(getattr(self.self_attn, "backend", None), "attn", None) == "te" and (
-                indices is not None or packed_gdn_metadata is not None
-            ):
+            if self.self_attn.backend.attn == "te" and (indices is not None or packed_gdn_metadata is not None):
                 # NEAT batches stay BSHD between blocks, but TE consumes the
                 # unpadded THD stream with one causal segment per document.
                 indices, cu_seqlens = resolve_te_packed_metadata(
@@ -460,18 +468,8 @@ class Qwen3_5MoeMTPSublayer(Qwen3_5MoeBlock):
         self.has_fusion = has_fusion
         self.has_final_norm = has_final_norm
         if has_fusion:
-            self.enorm = Qwen3NextRMSNorm(
-                config.hidden_size,
-                eps=config.rms_norm_eps,
-                rms_norm=backend.rms_norm,
-                compile_norm=backend.compile_norm,
-            )
-            self.hnorm = Qwen3NextRMSNorm(
-                config.hidden_size,
-                eps=config.rms_norm_eps,
-                rms_norm=backend.rms_norm,
-                compile_norm=backend.compile_norm,
-            )
+            self.enorm = _make_rms_norm(config.hidden_size, eps=config.rms_norm_eps, backend=backend)
+            self.hnorm = _make_rms_norm(config.hidden_size, eps=config.rms_norm_eps, backend=backend)
             self.eh_proj = initialize_linear_module(
                 backend.linear,
                 2 * config.hidden_size,
@@ -480,12 +478,7 @@ class Qwen3_5MoeMTPSublayer(Qwen3_5MoeBlock):
                 dtype=dtype,
             )
         if has_final_norm:
-            self.final_layernorm = Qwen3NextRMSNorm(
-                config.hidden_size,
-                eps=config.rms_norm_eps,
-                rms_norm=backend.rms_norm,
-                compile_norm=backend.compile_norm,
-            )
+            self.final_layernorm = _make_rms_norm(config.hidden_size, eps=config.rms_norm_eps, backend=backend)
 
     def forward(
         self,
@@ -792,13 +785,8 @@ class Qwen3_5MoeTextModelBackend(nn.Module):
             }
         )
 
-        # Use Qwen3NextRMSNorm (1+weight formula)
-        self.norm = Qwen3NextRMSNorm(
-            config.hidden_size,
-            eps=config.rms_norm_eps,
-            rms_norm=backend.rms_norm,
-            compile_norm=backend.compile_norm,
-        )
+        # Use Qwen3NextRMSNorm (1+weight formula), or fused counterpart when compile_norm is enabled.
+        self.norm = _make_rms_norm(config.hidden_size, eps=config.rms_norm_eps, backend=backend)
 
         # M-RoPE (interleaved) — use HF implementation, kept in fp32
         self.rotary_emb = Fp32SafeQwen3_5MoeTextRotaryEmbedding(config=config)

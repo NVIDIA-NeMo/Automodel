@@ -52,6 +52,8 @@ from nemo_automodel.shared.import_utils import safe_import_from
 from nemo_automodel.shared.utils import dtype_from_str
 
 if TYPE_CHECKING:
+    from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeConfig
+
     from nemo_automodel.components.distributed.blockdiag_cp import BlockdiagCpModelState
     from nemo_automodel.components.models.common import BackendConfig
 
@@ -125,7 +127,13 @@ class CPAwareGatedDeltaNet(Qwen3_5MoeGatedDeltaNet):
     A_log = _SSMGateParam("A_log")
     dt_bias = _SSMGateParam("dt_bias")
 
-    def __init__(self, config, layer_idx: int, *, backend: BackendConfig | None = None):
+    def __init__(
+        self,
+        config: Qwen3_5MoeConfig,
+        layer_idx: int,
+        *,
+        backend: BackendConfig | None = None,
+    ) -> None:
         super().__init__(config, layer_idx)
         self._cp_mesh = None
         # Transformers 5.15 moved kernel callables from instance attributes to decorated
@@ -153,7 +161,6 @@ class CPAwareGatedDeltaNet(Qwen3_5MoeGatedDeltaNet):
             hf_norm.weight.shape[0],
             eps=hf_norm.variance_epsilon,
             rms_norm=backend.rms_norm if backend is not None else "torch_fp32",
-            compile_norm=bool(backend.compile_norm) if backend is not None else False,
         )
         self.norm.weight = hf_norm.weight
 

@@ -577,9 +577,7 @@ class Qwen3_5DenseBlock(Block):
             padded_x = None
             unpadded_view = False
             indices = attn_kwargs.get("packed_token_indices")
-            if getattr(getattr(self.self_attn, "backend", None), "attn", None) == "te" and (
-                indices is not None or packed_gdn_metadata is not None
-            ):
+            if self.self_attn.backend.attn == "te" and (indices is not None or packed_gdn_metadata is not None):
                 # NEAT batches stay BSHD between blocks, but TE consumes the
                 # unpadded THD stream with one causal segment per document.
                 indices, cu_seqlens = resolve_te_packed_metadata(
