@@ -1,0 +1,52 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Published modded-nanogpt Track 3 submission #5.
+recipe: Track3Recipe
+seed: 20261207
+dist_env:
+  backend: nccl
+  timeout_minutes: 30
+distributed:
+  strategy: ddp
+  gradient_as_bucket_view: true
+model:
+  _target_: nemo_automodel.components.models.track3.model.Track3GPT
+  variant: hyperball
+dataset: &fineweb
+  _target_: nemo_automodel.components.datasets.llm.track3_config.Track3DatasetConfig
+  data_dir: data/fineweb10B
+validation_dataset: *fineweb
+optimizer:
+  _target_: nemo_automodel.components.optim.track3.Track3OptimizerConfig
+  arm: muonh
+  ns_variant: hyperball_12
+loss_fn:
+  _target_: nemo_automodel.components.loss.masked_ce.MaskedCrossEntropy
+  reduction: sum
+step_scheduler:
+  max_steps: 3325
+  num_epochs: 1
+  global_batch_size: 512
+  local_batch_size: 64
+  val_every_steps: 125
+  validate_on_checkpoint: false
+  ckpt_every_steps: null
+checkpoint:
+  enabled: false
+  checkpoint_dir: runs/track3/muonh
+
+ci:
+  cluster_tag: h100
+  nemo_ci_schedule: skipped

@@ -153,6 +153,7 @@ class _FieldModel(nn.Module):
 
 # A value for each non-bool field that differs from its default in every config declaring it; bools are negated.
 _OTHER_VALUE = {
+    "ns_variant": "hyperball_12",
     "param_group_overrides": [ParamGroupOverride("proj", lr_mult=0.5)],
     "lr": 0.25,
     "weight_decay": 0.25,

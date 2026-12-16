@@ -16,7 +16,7 @@
 
 from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
-from typing import NotRequired, TypedDict
+from typing import NotRequired, TypedDict, overload
 
 import torch
 from torch import Tensor, nn
@@ -31,6 +31,31 @@ if _HAS_DION:
     from dion.opt_utils import AsyncTask, create_param_batches
 
 _MuonBase = _dion.Muon if _HAS_DION else torch.optim.Optimizer
+
+
+# Formula from Wen et al., arXiv:2606.16899v2, Figure 4, modded-nanogpt Track 3
+# result 5 at KellerJordan/modded-nanogpt@5b957bb4bc594be249c50a70e350e659b32075fb.
+@torch.compile(fullgraph=True)
+def track3_newton_schulz(update: Tensor, epsilon: Tensor | float) -> Tensor:
+    """Apply the Hyperball Track 3 twelve-step quintic to independent BF16 matrices.
+
+    Args:
+        update: Gathered direction, shaped ``[..., out, in]``.
+        epsilon: Dion callback argument. The published operator fixes its normalizer at 1e-7.
+
+    Returns:
+        Orthogonalized BF16 directions in the input's orientation.
+    """
+    short_rows = update.shape[-2] <= update.shape[-1]
+    matrix = update.bfloat16()
+    if not short_rows:
+        matrix = matrix.mT
+    matrix = matrix / (matrix.norm(dim=(-2, -1), keepdim=True) + 1e-7)
+    for _ in range(12):
+        gram = matrix @ matrix.mT
+        correction = (-1.5 * gram) + (0.5 * gram) @ gram
+        matrix = 2 * matrix + correction @ matrix
+    return matrix if short_rows else matrix.mT
 
 
 def _local(value: Tensor) -> Tensor:
@@ -168,8 +193,17 @@ def materialize_hyperball_radii(optimizer: torch.optim.Optimizer) -> None:
 class AdamH(torch.optim.AdamW):
     """Adam directions on a fixed Frobenius sphere, with ordinary auxiliary AdamW."""
 
+    @overload
+    def step(self, closure: None = None) -> None: ...
+
+    @overload
+    def step(self, closure: Callable[[], float]) -> float: ...
+
+    @overload
+    def step(self, closure: Callable[[], Tensor]) -> Tensor: ...
+
     @torch.no_grad()
-    def step(self, closure: Callable[[], Tensor] | None = None) -> Tensor | None:
+    def step(self, closure: Callable[[], float | Tensor] | None = None) -> float | Tensor | None:
         """Run native Adam on zeroed direction buffers for constrained FP32 matrices."""
         loss = None
         if closure is not None:
@@ -242,13 +276,15 @@ class MuonH(_MuonBase):
         directions, targets = [], []
         try:
             for p in params:
+                grad = p.grad
+                assert grad is not None  # _create_muon_tasks selects only parameters with gradients.
                 state = self._get_or_initialize_state(p, algo_name)
                 if "initial_radius" not in state:
                     state["initial_radius"] = _radius(p, packed)
                 direction = torch.zeros_like(p)
                 directions.append(direction)
                 if packed == 1:
-                    direction.grad = p.grad
+                    direction.grad = grad
                     self.state[direction] = state
                     targets.append(direction)
                     continue
@@ -257,7 +293,7 @@ class MuonH(_MuonBase):
                 width = p.shape[-1] // packed
                 for i in range(packed):
                     target = direction.narrow(-1, i * width, width)
-                    target.grad = p.grad.narrow(-1, i * width, width)
+                    target.grad = grad.narrow(-1, i * width, width)
                     self.state[target] = {"momentum": state["momentum"].narrow(-1, i * width, width)}
                     targets.append(target)
             unit_group = dict(group, params=targets, lr=1.0, adjust_lr=None, weight_decay=0.0)

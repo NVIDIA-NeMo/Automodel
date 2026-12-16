@@ -20,8 +20,8 @@ import pytest
 import torch
 from torch import nn
 
-from nemo_automodel.components.optim.hyperball import MuonH, _apply_step
-from nemo_automodel.components.optim.optimizer import AdamHConfig
+from nemo_automodel.components.optim.hyperball import MuonH, _apply_step, track3_newton_schulz
+from nemo_automodel.components.optim.optimizer import AdamHConfig, MuonConfig, MuonHConfig
 
 pytestmark = pytest.mark.cpu_only
 
@@ -213,3 +213,62 @@ def test_native_checkpoint_restores_initial_radius_and_next_step(kind, tmp_path,
     optimizer.step()
     second.step()
     torch.testing.assert_close(restored.weight, model.weight)
+
+
+@pytest.mark.parametrize("transpose", [False, True])
+def test_track3_uses_twelve_iterations_per_matrix(transpose: bool) -> None:
+    # At this singular value the cubic and quintic corrections disappear on BF16
+    # addition: twelve doublings, starting at 2^-21, must give exactly 2^-9.
+    wide = torch.tensor([[1.0, 0.0, 0.0], [0.0, 2.0**-21, 0.0]])
+    target = torch.tensor([[1.0, 0.0, 0.0], [0.0, 2.0**-9, 0.0]], dtype=torch.bfloat16)
+    inputs = torch.stack([wide, torch.zeros_like(wide), wide * 256])
+    expected = torch.stack([target, torch.zeros_like(target), target])
+    if transpose:
+        inputs, expected = inputs.mT, expected.mT
+    torch.testing.assert_close(track3_newton_schulz(inputs, epsilon=0.5), expected, rtol=0, atol=0)
+
+
+def test_track3_matches_pinned_submissions() -> None:
+    # H100 golden from result 5 and result 12 in modded-nanogpt at
+    # 5b957bb4bc594be249c50a70e350e659b32075fb. On this ill-conditioned
+    # matrix the recorded eager and compiled reference values agree exactly.
+    inputs = torch.diag(torch.tensor([1.0, 1 / 4096]))
+    expected = torch.diag(torch.tensor([1.0, 0.796875], dtype=torch.bfloat16))
+    torch.testing.assert_close(track3_newton_schulz(inputs, epsilon=1e-8), expected, rtol=0, atol=0)
+
+
+def test_track3_fixed_normalization_epsilon() -> None:
+    # In the small-signal regime each iteration doubles x, so the final result
+    # is 2^12 * (2^-40 / 1e-7) rounded at BF16 precision.
+    matrix = torch.diag(torch.tensor([2.0**-40, 0.0]))
+    expected = torch.diag(torch.tensor([2.0**-28 / 1e-7, 0.0], dtype=torch.bfloat16))
+    torch.testing.assert_close(track3_newton_schulz(matrix, epsilon=0.5), expected, atol=0, rtol=0.008)
+
+
+def test_track3_muon_weight_step_uses_unscaled_decay() -> None:
+    pytest.importorskip("dion")
+    params = nn.ParameterList([nn.Parameter(torch.ones(shape)) for shape in ((4, 1), (1, 4))])
+    optimizer = MuonConfig(
+        lr=0.125, weight_decay=0.5, ns_variant="hyperball_12", adjust_lr="track3", nesterov=True
+    ).build(params)[0]
+    for param in params:
+        param.grad = torch.zeros_like(param)
+        param.grad[0, 0] = 1
+    optimizer.step()
+    # Both decay at the same base LR. Only the tall matrix doubles its update.
+    for param, scale in zip(params, (2, 1), strict=True):
+        expected = torch.full_like(param, 1 - 0.125 * 0.5)
+        expected[0, 0] -= scale * 0.125
+        torch.testing.assert_close(param, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("config_type", [MuonConfig, MuonHConfig])
+def test_muon_newton_schulz_selection(config_type: type[MuonConfig]) -> None:
+    pytest.importorskip("dion")
+    from dion.muon import zeropower_via_newtonschulz5
+
+    model = nn.Linear(4, 3, bias=False)
+    assert config_type().build(model)[0]._newton_schulz_func is zeropower_via_newtonschulz5
+    assert config_type(ns_variant="hyperball_12").build(model)[0]._newton_schulz_func is track3_newton_schulz
+    with pytest.raises(ValueError, match="ns_variant"):
+        config_type(ns_variant="unknown").build(model)
