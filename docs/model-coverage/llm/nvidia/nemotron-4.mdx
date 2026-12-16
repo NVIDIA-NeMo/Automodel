@@ -67,8 +67,8 @@ automodel examples/llm_finetune/nemotron4/nemotron4_nano_tulu3_packed_lora_gb300
   --model.pretrained_model_name_or_path "${NEMOTRON4_CHECKPOINT}"
 ```
 
-Measured on 4 GB300 GPUs with sparse-attention weights (`index_topk` 512): 40 steps, training loss between 0.54 and
-1.13 per step.
+Measured on 4 GB300 GPUs with sparse-attention weights (`index_topk` 512): 40 steps, training loss between 0.34 and
+1.48 per step, 105 GiB allocated per GPU.
 
 ## Run Full SFT on Tulu 3
 
