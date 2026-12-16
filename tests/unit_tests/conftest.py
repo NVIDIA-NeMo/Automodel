@@ -13,7 +13,6 @@
 # limitations under the License.
 import ast
 import fnmatch
-import importlib
 import json
 import math
 import multiprocessing
@@ -22,7 +21,6 @@ import re
 import statistics
 import subprocess
 import sys
-import types
 import warnings
 from collections.abc import Iterator
 from pathlib import Path
@@ -36,23 +34,6 @@ from _pytest.runner import runtestprotocol
 
 os.environ.setdefault("HF_CACHE", "/home/TestData/lite/hf_cache")
 os.environ.setdefault("HF_HOME", "/home/TestData/HF_HOME")
-
-# ---------------------------------------------------------------------------
-# Shim: ``transformers.initialization`` was added in transformers >=4.48.
-# Older versions keep ``no_init_weights`` in ``transformers.modeling_utils``.
-# Provide a thin compatibility module so that
-# ``from transformers.initialization import no_init_weights`` works regardless
-# of the installed version.
-# ---------------------------------------------------------------------------
-if "transformers.initialization" not in sys.modules:
-    try:
-        importlib.import_module("transformers.initialization")
-    except ModuleNotFoundError:
-        from transformers.modeling_utils import no_init_weights
-
-        _compat = types.ModuleType("transformers.initialization")
-        _compat.no_init_weights = no_init_weights
-        sys.modules["transformers.initialization"] = _compat
 
 # Ensure tests import the in-repo sources (not an installed site-packages copy).
 # This is important when `nemo_automodel` is also installed in the environment.

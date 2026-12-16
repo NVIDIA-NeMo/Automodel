@@ -513,6 +513,53 @@ def neat_packed_collater(
     return result
 
 
+def thd_packs_batched_collater(
+    batch: list[dict[str, list[int]]],
+    packing: PackedSequenceContract = DEFAULT_PACKED_SEQUENCE_CONTRACT,
+) -> dict[str, torch.Tensor | int]:
+    """Collate THD packs into the batched format of :func:`neat_packed_collater`.
+
+    Args:
+        batch: Packs from ``pack_dataset``. Each holds ``input_ids``, ``labels`` and ``position_ids`` of
+            shape [sequence], the real document lengths ``seq_lens`` [documents] and the physical spans
+            ``seq_lens_padded`` [documents], which include the padding after each document.
+        packing: Structural model contract selecting the packed mask representation.
+
+    Returns:
+        The mapping of :func:`neat_packed_collater`. Its document IDs of shape [batch, sequence] number the
+        documents of a pack from one on their real tokens and are zero on the padding inside and after the pack.
+    """
+    rows = []
+    for pack in batch:
+        document_ids = torch.zeros(len(pack["input_ids"]), dtype=torch.long)
+        start = 0
+        for document, (real, span) in enumerate(zip(pack["seq_lens"], pack["seq_lens_padded"], strict=True), start=1):
+            document_ids[start : start + real] = document
+            start += span
+        rows.append({**pack, "attention_mask": document_ids})
+    return neat_packed_collater(rows, packing=packing)
+
+
+def neat_packs_thd_collater(batch: list[dict[str, list[int]]]) -> dict[str, torch.Tensor | str]:
+    """Collate NEAT packs into the THD format of :func:`packed_sequence_thd_collater`.
+
+    Args:
+        batch: Packs from ``neat_pack_dataset``. Each holds ``input_ids``, ``labels``, ``position_ids`` and the
+            document IDs ``attention_mask`` of shape [sequence]: the documents in order, numbered from one,
+            then padding with ID zero.
+
+    Returns:
+        The mapping of :func:`packed_sequence_thd_collater`. ``seq_lens`` of shape [batch, documents] holds
+        the tokens of each document and ``seq_lens_padded`` adds the padding after the pack to its last document.
+    """
+    rows = []
+    for pack in batch:
+        seq_lens = torch.bincount(torch.as_tensor(pack["attention_mask"]))[1:].tolist()
+        seq_lens_padded = [*seq_lens[:-1], len(pack["input_ids"]) - sum(seq_lens[:-1])]
+        rows.append({**pack, "seq_lens": seq_lens, "seq_lens_padded": seq_lens_padded})
+    return packed_sequence_thd_collater(rows)
+
+
 class SFTSingleTurnPreprocessor:
     """
     Generic single-turn text-to-text SFT (supervised-fine-tuning) pre-processor.
