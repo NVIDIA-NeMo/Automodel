@@ -16,6 +16,7 @@
 
 import re
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 
 import torch
 from torch.distributed.device_mesh import DeviceMesh
@@ -29,12 +30,26 @@ from nemo_automodel.components.moe.state_dict_utils import (
     validate_dtensor_expert_sharding,
 )
 from nemo_automodel.components.quantization.nvfp4 import NVFP4_BLOCK_SIZE
-from nemo_automodel.shared.checkpoint_tensor_spec import CheckpointTensorSpec
 
 # Native packed-parameter suffix (see ``NVFP4ExpertStorageMixin``) -> ModelOpt per-expert checkpoint tensor.
 _NVFP4_CHECKPOINT_SUFFIX = {"_nvfp4": "weight", "_scales": "weight_scale", "_global": "weight_scale_2"}
 _NVFP4_PARAM_SUFFIX = {ckpt: param for param, ckpt in _NVFP4_CHECKPOINT_SUFFIX.items()}
 _NVFP4_PROJECTIONS = {"gate_and_up_projs": ("gate_proj", "up_proj"), "down_projs": ("down_proj",)}
+
+
+@dataclass(frozen=True)
+class CheckpointTensorSpec:
+    """What one routed-expert tensor must look like in a checkpoint.
+
+    Attributes:
+        dtypes: Accepted stored dtypes.
+        shape: Required shape, or ``None`` when only the element count is fixed.
+        num_values: Required element count when ``shape`` is ``None`` (a scale stored 0-dim or as ``[1]``).
+    """
+
+    dtypes: tuple[torch.dtype, ...]
+    shape: tuple[int, ...] | None = None
+    num_values: int | None = None
 
 
 class ExpertCheckpointLayout(ABC):

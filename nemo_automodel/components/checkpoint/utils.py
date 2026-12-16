@@ -20,7 +20,7 @@ import re
 import stat
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 import torch
 import torch.nn as nn
@@ -28,7 +28,6 @@ from torch.nn.parallel import DistributedDataParallel
 from transformers.modeling_utils import _get_resolved_checkpoint_files, load_state_dict
 
 from nemo_automodel.components.checkpoint._backports.hf_utils import DTYPE_MAP, _get_safetensors_file_metadata
-from nemo_automodel.shared.checkpoint_tensor_spec import CheckpointTensorSpec
 from nemo_automodel.shared.tied_weights import (
     ensure_tied_lm_head as ensure_tied_lm_head,
 )
@@ -118,7 +117,23 @@ def get_safetensors_index_total_size(index_path: str | None) -> int | None:
     return total_size if isinstance(total_size, int) else None
 
 
-def validate_checkpoint_tensors(checkpoint_dir: str, expected: Mapping[str, CheckpointTensorSpec]) -> None:
+class StoredTensorSpec(Protocol):
+    """What a caller requires of one stored checkpoint tensor."""
+
+    @property
+    def dtypes(self) -> tuple[torch.dtype, ...]:
+        """Accepted stored dtypes."""
+
+    @property
+    def shape(self) -> tuple[int, ...] | None:
+        """Required shape, or ``None`` when only the element count is fixed."""
+
+    @property
+    def num_values(self) -> int | None:
+        """Required element count when ``shape`` is ``None``."""
+
+
+def validate_checkpoint_tensors(checkpoint_dir: str, expected: Mapping[str, StoredTensorSpec]) -> None:
     """Refuse a safetensors checkpoint whose stored tensors differ from the ones a model expects.
 
     Only the file headers are read. The base-checkpoint load converts dtypes while it copies, so a tensor of the

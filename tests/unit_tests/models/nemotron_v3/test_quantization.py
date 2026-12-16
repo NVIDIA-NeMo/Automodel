@@ -23,12 +23,12 @@ from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.nemotron_v3.model import NemotronHForCausalLM
 from nemo_automodel.components.models.nemotron_v3.quantization import ModelOptLinear
 from nemo_automodel.components.moe.experts import GroupedExperts, GroupedExpertsDeepEP
+from nemo_automodel.components.moe.nvfp4_state_dict import CheckpointTensorSpec
 from nemo_automodel.components.moe.quantized_experts import (
     GroupedExpertsDeepEPNVFP4,
     GroupedExpertsNVFP4,
     packed_expert_parameters,
 )
-from nemo_automodel.shared.checkpoint_tensor_spec import CheckpointTensorSpec
 from tests.unit_tests.models.nemotron_v3.test_nemotron_v3_model import MockNemotronV3Config
 
 
