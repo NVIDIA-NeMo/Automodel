@@ -100,6 +100,10 @@ automodel examples/vlm_finetune/nemotron4/nemotron4_nano_medpix_packed_lora_gb30
   --model.pretrained_model_name_or_path "${NEMOTRON4_CHECKPOINT}"
 ```
 
+Measured on 4 GB300 GPUs with sparse-attention weights (`index_topk` 512): 40 steps, training loss between 1.53 and
+3.01 per step, 113 GiB allocated per GPU, device peak 128 GiB. 15.8% of the token slots of the packs (padding slots
+counted) see more than `index_topk` keys and drop some; the longest sample is 2,038 tokens.
+
 ## Training Performance
 
 The following command measures full fine-tuning throughput of the pretrained model on 16 GB300 GPUs in one NVLink domain,
