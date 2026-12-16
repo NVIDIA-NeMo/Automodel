@@ -53,6 +53,7 @@ from nemo_automodel.components.checkpoint.checkpointing import (
     Checkpointer,
     CheckpointingConfig,
     SaveConsolidatedMode,
+    _base_weights_are_bin,
     _collect_global_tensor_sizes,
     _divide_keys_by_size,
     _ensure_dirs,
@@ -1800,6 +1801,94 @@ def test_load_model_init_step_reads_bin_weights_next_to_other_safetensors(tmp_pa
     """A .bin base checkpoint loads its weights despite an adapter's safetensors file in the same directory."""
     source = torch.nn.Linear(4, 4)
     _write_bin_dir_with_adapter_safetensors(tmp_path, source.state_dict())
+    config = CheckpointingConfig(
+        enabled=True,
+        checkpoint_dir=str(tmp_path / "checkpoints"),
+        model_save_format="safetensors",
+        model_cache_dir=str(tmp_path / "cache"),
+        model_repo_id="test/model",
+        save_consolidated=False,
+        is_peft=False,
+    )
+    with patch("torch.distributed.is_initialized", return_value=False):
+        checkpointer = Checkpointer(config, dp_rank=0, tp_rank=0, pp_rank=0, moe_mesh=None)
+    model = torch.nn.Linear(4, 4)
+    with torch.no_grad():
+        model.weight.zero_()
+        model.bias.zero_()
+    if with_state_dict_adapter:
+        model.state_dict_adapter = _IdentityStateDictAdapter()
+
+    checkpointer.load_model(model, model_path=str(tmp_path), is_init_step=True)
+
+    torch.testing.assert_close(model.weight, source.weight)
+    torch.testing.assert_close(model.bias, source.bias)
+
+
+def _write_layout(directory: Path, files: tuple[str, ...]) -> None:
+    """Write empty placeholder files; _base_weights_are_bin only looks at file names."""
+    for name in files:
+        (directory / name).write_bytes(b"")
+
+
+@pytest.mark.parametrize(
+    ("files", "expected"),
+    [
+        pytest.param((), False, id="empty"),
+        pytest.param(("pytorch_model.bin",), True, id="bin-only"),
+        pytest.param(("model.safetensors",), False, id="safetensors-only"),
+        pytest.param(("model.safetensors", "training_args.bin"), False, id="safetensors-and-training-args"),
+        pytest.param(("model.safetensors", "pytorch_model.bin"), False, id="both-weights"),
+        pytest.param(
+            ("model.safetensors.index.json", "model-00001-of-00001.safetensors", "pytorch_model.bin"),
+            False,
+            id="indexed-safetensors-and-bin",
+        ),
+        pytest.param(
+            ("model.safetensors", "pytorch_model.bin.index.json", "pytorch_model-00001-of-00001.bin"),
+            False,
+            id="safetensors-and-indexed-bin",
+        ),
+        pytest.param(("pytorch_model.bin", "adapter_model.safetensors"), True, id="bin-and-adapter"),
+        pytest.param(
+            ("pytorch_model.bin.index.json", "pytorch_model-00001-of-00001.bin", "adapter_model.safetensors"),
+            True,
+            id="indexed-bin-and-adapter",
+        ),
+    ],
+)
+def test_base_weights_are_bin_layouts(tmp_path, files, expected):
+    """Safetensors weights win whenever the directory names them; .bin weights load otherwise."""
+    _write_layout(tmp_path, files)
+    assert _base_weights_are_bin(str(tmp_path)) is expected
+
+
+def _write_safetensors_and_bin_weights(directory: Path, safetensors_state, bin_state) -> None:
+    """Write different weights as model.safetensors and pytorch_model.bin in the same directory."""
+    save_file(
+        {key: value.detach().clone() for key, value in safetensors_state.items()}, directory / "model.safetensors"
+    )
+    torch.save({key: value.detach().clone() for key, value in bin_state.items()}, directory / "pytorch_model.bin")
+
+
+def test_load_hf_checkpoint_preserving_dtype_prefers_model_safetensors_over_pytorch_model_bin(tmp_path):
+    """With both weight files present, the safetensors weights are the ones read."""
+    from_safetensors = {"weight": torch.arange(4, dtype=torch.bfloat16)}
+    from_bin = {"weight": torch.full((4,), -1.0, dtype=torch.bfloat16)}
+    _write_safetensors_and_bin_weights(tmp_path, from_safetensors, from_bin)
+
+    actual = _load_hf_checkpoint_preserving_dtype(str(tmp_path))
+
+    assert actual is not None and actual.keys() == {"weight"}
+    torch.testing.assert_close(actual["weight"], from_safetensors["weight"])
+
+
+@pytest.mark.parametrize("with_state_dict_adapter", [False, True])
+def test_load_model_init_step_prefers_model_safetensors_over_pytorch_model_bin(tmp_path, with_state_dict_adapter):
+    """A base directory holding both model.safetensors and pytorch_model.bin loads the safetensors weights."""
+    source = torch.nn.Linear(4, 4)
+    stale = {key: torch.full_like(value, -1.0) for key, value in source.state_dict().items()}
+    _write_safetensors_and_bin_weights(tmp_path, source.state_dict(), stale)
     config = CheckpointingConfig(
         enabled=True,
         checkpoint_dir=str(tmp_path / "checkpoints"),
