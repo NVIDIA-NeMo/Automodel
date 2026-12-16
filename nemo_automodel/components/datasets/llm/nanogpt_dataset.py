@@ -240,39 +240,26 @@ def _get_start_end_pos_single_file(total_tokens: int, total_workers: int, global
 
 
 def _get_worker_id_and_total_workers(
-    worker: WorkerInfo | None, num_shards: int | None = None, shard_index: int = 0
+    worker: WorkerInfo | None, dp_world_size: int = 1, dp_rank: int = 0
 ) -> tuple[int, int]:
     """
     Get the global worker id and the total number of workers.
 
     Args:
         worker: DataLoader worker info, or None in the main process.
-        num_shards: Number of data-parallel shards set by :meth:`NanogptDataset.shard`, or None to split
-            across every rank of the default process group.
-        shard_index: This rank's shard index; used only when ``num_shards`` is set.
+        dp_world_size: Number of data-parallel shards, as set by :meth:`NanogptDataset.shard`.
+        dp_rank: This rank's shard index in ``[0, dp_world_size)``.
 
     Returns:
         Tuple of (global worker id, total workers).
     """
     # Determine the *global* worker id taking both the data-parallel rank and the DataLoader
     # worker id into account so that every worker processes a disjoint subset of shards.
-    if num_shards is not None:
-        dist_world_size, dist_rank = num_shards, shard_index
-    else:
-        try:
-            import torch.distributed as dist
-
-            dist_world_size = dist.get_world_size() if dist.is_initialized() else 1
-            dist_rank = dist.get_rank() if dist.is_initialized() else 0
-        except Exception:
-            dist_world_size = 1
-            dist_rank = 0
-
     dl_num_workers = worker.num_workers if worker is not None else 1
     dl_worker_id = worker.id if worker is not None else 0
 
-    total_workers = dist_world_size * dl_num_workers
-    global_worker_id = dist_rank * dl_num_workers + dl_worker_id
+    total_workers = dp_world_size * dl_num_workers
+    global_worker_id = dp_rank * dl_num_workers + dl_worker_id
 
     return global_worker_id, total_workers
 
@@ -350,8 +337,8 @@ class NanogptDataset(MockableDataset[dict[str, list[int]]], IterableDataset):
             Token ID marking beginning-of-document.
     """
 
-    _num_shards: int | None = None
-    """Number of data-parallel shards set by :meth:`shard`; None splits across every rank."""
+    _num_shards: int = 1
+    """Number of data-parallel shards set by :meth:`shard`; 1 (every rank reads every shard) until it is called."""
     _shard_index: int = 0
     """This rank's shard index, set by :meth:`shard`."""
 
@@ -381,8 +368,9 @@ class NanogptDataset(MockableDataset[dict[str, list[int]]], IterableDataset):
     def shard(self, num_shards: int, index: int) -> "NanogptDataset":
         """Split the shards across ``num_shards`` data-parallel ranks, of which this is rank ``index``.
 
-        Without it the dataset splits across every rank of the default process group, so tensor-, pipeline-
-        and context-parallel peers of one model replica would read different tokens.
+        ``ParallelAwareDataloader`` calls this with the data-parallel group, so tensor-, pipeline- and
+        context-parallel peers of one model replica read the same tokens. Without it every rank reads every
+        shard; the dataset does not query ``torch.distributed`` itself.
 
         Args:
             num_shards: Size of the data-parallel group.
@@ -547,8 +535,8 @@ class NanogptDataset(MockableDataset[dict[str, list[int]]], IterableDataset):
         """
         Iterate over mock samples without end, in place of the shards' samples.
 
-        Dataloader workers take turns along the vocabulary walk, and so do ranks when the loader has no workers,
-        as with the real shards.
+        Dataloader workers take turns along the vocabulary walk, and so do data-parallel ranks once :meth:`shard`
+        has been called, as with the real shards.
 
         Yields:
             Dictionary containing 'input_ids' and 'labels' for training

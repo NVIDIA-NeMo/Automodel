@@ -254,76 +254,30 @@ def test_get_next_bos_position():
 def test_get_worker_id_and_total_workers():
     """Test _get_worker_id_and_total_workers function."""
 
-    # Test case 1: No DataLoader worker, no distributed training
+    # No DataLoader worker info (single-process loader), no data-parallel split
+    assert _get_worker_id_and_total_workers(None) == (0, 1)
+
     mock_worker = Mock()
-    mock_worker.num_workers = 1
-    mock_worker.id = 0
+    # DataLoader workers but no data-parallel split
+    mock_worker.num_workers, mock_worker.id = 4, 2
+    assert _get_worker_id_and_total_workers(mock_worker) == (2, 4)
 
-    with patch('torch.distributed.is_initialized', return_value=False):
-        worker_id, total_workers = _get_worker_id_and_total_workers(mock_worker)
-        assert worker_id == 0
-        assert total_workers == 1
+    # Data-parallel split, one DataLoader worker: rank 1 * 1 worker + worker 0, 3 ranks * 1 worker
+    mock_worker.num_workers, mock_worker.id = 1, 0
+    assert _get_worker_id_and_total_workers(mock_worker, 3, 1) == (1, 3)
 
-    # Test case 2: DataLoader workers but no distributed training
-    mock_worker.num_workers = 4
-    mock_worker.id = 2
+    # Both: rank 2 * 2 workers + worker 1 = 5, 3 ranks * 2 workers = 6
+    mock_worker.num_workers, mock_worker.id = 2, 1
+    assert _get_worker_id_and_total_workers(mock_worker, 3, 2) == (5, 6)
 
-    with patch('torch.distributed.is_initialized', return_value=False):
-        worker_id, total_workers = _get_worker_id_and_total_workers(mock_worker)
-        assert worker_id == 2
-        assert total_workers == 4
-
-    # Test case 3: Distributed training but no DataLoader workers
-    mock_worker.num_workers = 1
-    mock_worker.id = 0
-
-    with patch('torch.distributed.is_initialized', return_value=True), \
-         patch('torch.distributed.get_world_size', return_value=3), \
-         patch('torch.distributed.get_rank', return_value=1):
-        worker_id, total_workers = _get_worker_id_and_total_workers(mock_worker)
-        assert worker_id == 1  # rank 1 * 1 DL worker + 0 DL worker id
-        assert total_workers == 3  # 3 ranks * 1 DL worker each
-
-    # Test case 4: Both distributed training and DataLoader workers
-    mock_worker.num_workers = 2
-    mock_worker.id = 1
-
-    with patch('torch.distributed.is_initialized', return_value=True), \
-         patch('torch.distributed.get_world_size', return_value=3), \
-         patch('torch.distributed.get_rank', return_value=2):
-        worker_id, total_workers = _get_worker_id_and_total_workers(mock_worker)
-        assert worker_id == 5  # rank 2 * 2 DL workers + 1 DL worker id = 5
-        assert total_workers == 6  # 3 ranks * 2 DL workers each = 6
-
-    # Test case 5: No worker info (single-threaded DataLoader)
-    with patch('torch.distributed.is_initialized', return_value=False):
-        worker_id, total_workers = _get_worker_id_and_total_workers(None)
-        assert worker_id == 0
-        assert total_workers == 1
-
-    # Test case 6: Exception handling when import fails
-    mock_worker.num_workers = 2
-    mock_worker.id = 1
-
-    # Mock the import to raise an exception
-    def mock_import(name, *args, **kwargs):
-        if name == 'torch.distributed':
-            raise ImportError("No module named 'torch.distributed'")
-        return __builtins__['__import__'](name, *args, **kwargs)
-
-    with patch('builtins.__import__', side_effect=mock_import):
-        worker_id, total_workers = _get_worker_id_and_total_workers(mock_worker)
-        assert worker_id == 1  # Should fall back to DL worker id
-        assert total_workers == 2  # Should fall back to DL num workers
-
-    # Test case 7: Distributed available but not initialized
-    mock_worker.num_workers = 3
-    mock_worker.id = 2
-
-    with patch('torch.distributed.is_initialized', return_value=False):
-        worker_id, total_workers = _get_worker_id_and_total_workers(mock_worker)
-        assert worker_id == 2
-        assert total_workers == 3
+    # The split comes only from the arguments; torch.distributed is never queried.
+    with (
+        patch("torch.distributed.is_initialized", side_effect=AssertionError("queried torch.distributed")),
+        patch("torch.distributed.get_world_size", side_effect=AssertionError("queried torch.distributed")),
+        patch("torch.distributed.get_rank", side_effect=AssertionError("queried torch.distributed")),
+    ):
+        assert _get_worker_id_and_total_workers(mock_worker) == (1, 2)
+        assert _get_worker_id_and_total_workers(None, 4, 3) == (3, 4)
 
 
 def test_nanogpt_dataset_raises_when_no_sample_possible():
@@ -365,16 +319,11 @@ def test_nanogpt_dataset_ranks_read_every_token_of_uneven_shards(tmp_path, world
 
     seen = set()
     for rank in range(world_size):
-        ds = NanogptDataset(str(tmp_path / "shard_*.bin"), seq_len=seq_len)
-        with (
-            patch("torch.distributed.is_initialized", return_value=True),
-            patch("torch.distributed.get_world_size", return_value=world_size),
-            patch("torch.distributed.get_rank", return_value=rank),
-        ):
-            it = iter(ds)
-            # One pass over this rank's shards (the iterator is infinite, so take exactly that many samples).
-            for _ in range(len(range(rank, n_shards, world_size)) * samples_per_shard):
-                seen.update(next(it)["input_ids"])
+        ds = NanogptDataset(str(tmp_path / "shard_*.bin"), seq_len=seq_len).shard(world_size, rank)
+        it = iter(ds)
+        # One pass over this rank's shards (the iterator is infinite, so take exactly that many samples).
+        for _ in range(len(range(rank, n_shards, world_size)) * samples_per_shard):
+            seen.update(next(it)["input_ids"])
 
     # Each sample reads seq_len inputs and then skips one token, so the inputs of a shard are every
     # token except the last of each (seq_len + 1)-token window.
@@ -434,12 +383,13 @@ def test_nanogpt_dataset_shuffled_peers_read_same_tokens_without_workers(tmp_pat
     assert first_batches(2, pid=303) == first_batches(3, pid=404)
 
 
-def test_nanogpt_dataset_without_shard_splits_across_all_ranks(tmp_path):
-    # Used without the data-parallel loader, the dataset keeps splitting across every rank.
+def test_nanogpt_dataset_without_shard_reads_every_shard_on_each_rank(tmp_path):
+    # Used without the data-parallel loader, the dataset does not split by the global rank: every rank reads
+    # every shard, and the caller shards it with shard() if it wants a split.
     for s in range(2):
         _write_shard(tmp_path / f"shard_{s:02d}.bin", s * 1000 + np.arange(400))
     pattern = str(tmp_path / "shard_*.bin")
-    assert _first_inputs(NanogptDataset(pattern, seq_len=4), 2, 0) != _first_inputs(
+    assert _first_inputs(NanogptDataset(pattern, seq_len=4), 2, 0) == _first_inputs(
         NanogptDataset(pattern, seq_len=4), 2, 1
     )
 
