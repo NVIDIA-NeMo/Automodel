@@ -18,10 +18,10 @@ from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
 import torch
-import torch.distributed as dist
 from torch.distributed.device_mesh import DeviceMesh
 
 from nemo_automodel.components.distributed.context_parallel.sharder import ShardLayout
+from nemo_automodel.components.models.common.utils import all_gather_sequence as all_gather_sequence
 from nemo_automodel.shared.import_utils import safe_import_from
 
 _PAD_DOC_ID = 0
@@ -205,57 +205,6 @@ def build_fla_cp_context(
     )
 
 
-class _AllGatherSequence(torch.autograd.Function):
-    """Autograd-aware all-gather of equal contiguous sequence shards."""
-
-    @staticmethod
-    def forward(ctx, local_tensor: torch.Tensor, group: Any, dim: int) -> torch.Tensor:
-        """Concatenate every rank's sequence shard in rank order.
-
-        Args:
-            ctx: Autograd context; stores the group, dimension, rank and
-                local shard length for backward.
-            local_tensor: Tensor of arbitrary rank whose ``dim`` axis is this
-                rank's local_sequence shard. Every rank must pass the same
-                shape and dtype.
-            group: Context-parallel process group of size cp_size.
-            dim: Sequence axis; negative values count from the end.
-
-        Returns:
-            Contiguous tensor with ``local_tensor``'s shape except that axis
-            ``dim`` has length cp_size * local_sequence. It owns new storage
-            and does not alias ``local_tensor``.
-        """
-        dim = dim if dim >= 0 else local_tensor.ndim + dim
-        gathered = local_tensor.new_empty((dist.get_world_size(group), *local_tensor.shape))
-        dist.all_gather_into_tensor(gathered.flatten(0, 1), local_tensor.contiguous(), group=group)
-        ctx.group = group
-        ctx.dim = dim
-        ctx.rank = dist.get_rank(group)
-        ctx.local_size = local_tensor.shape[dim]
-        return gathered.movedim(0, dim).flatten(dim, dim + 1).contiguous()
-
-    @staticmethod
-    def backward(ctx, grad_output: torch.Tensor):
-        """Reduce a private copy of the full-sequence gradient.
-
-        Args:
-            ctx: Autograd context saved by forward.
-            grad_output: Tensor with the forward output's shape, global
-                sequence on ctx.dim. Its dtype matches the forward input, and its storage
-                may still be owned by the caller or another autograd branch.
-
-        Returns:
-            Local sequence-gradient tensor, followed by two None entries for
-            the process group and dimension. The gradient aliases a private
-            reduction buffer, never the caller's upstream-gradient storage.
-        """
-        grad_output = grad_output.clone(memory_format=torch.contiguous_format)
-        dist.all_reduce(grad_output, op=dist.ReduceOp.SUM, group=ctx.group)
-        start = ctx.rank * ctx.local_size
-        return grad_output.narrow(ctx.dim, start, ctx.local_size).contiguous(), None, None
-
-
 class _AllGatherBackwardAnchor(torch.autograd.Function):
     """Return zero while retaining a backward edge to a gathered tensor."""
 
@@ -288,11 +237,6 @@ class _AllGatherBackwardAnchor(torch.autograd.Function):
             global_sequence, hidden], so the gather backward still runs.
         """
         return grad_output.new_zeros(ctx.input_shape)
-
-
-def all_gather_sequence(tensor: torch.Tensor, cp_group: Any, *, dim: int = 1) -> torch.Tensor:
-    """Gather a sequence-sharded tensor while preserving K/V gradient flow."""
-    return _AllGatherSequence.apply(tensor, cp_group, dim)
 
 
 def all_gather_backward_anchor(gathered: torch.Tensor) -> torch.Tensor:
