@@ -82,7 +82,7 @@ distributed:
     scale_grads_in_schedule: false
     # One receive buffer set per microbatch in flight instead of one per microbatch of the step.
     pp_recv_buffer_pool: true
-    # Stages of equal compute: 14, 13, 12, 13, 12, 13, 13 and 6 blocks; the last also holds the readout, the head
+    # Stages of equal compute: 15, 12, 12, 13, 12, 13, 13 and 6 blocks; the last also holds the readout, the head
     # (used by the model and by both prediction depths) and the prediction block.
     module_fqns_per_model_part:
       - - model.language_model.embed_tokens
@@ -100,8 +100,8 @@ distributed:
         - model.language_model.layers.11
         - model.language_model.layers.12
         - model.language_model.layers.13
-      - - model.language_model.layers.14
-        - model.language_model.layers.15
+        - model.language_model.layers.14
+      - - model.language_model.layers.15
         - model.language_model.layers.16
         - model.language_model.layers.17
         - model.language_model.layers.18
