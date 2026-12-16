@@ -64,6 +64,8 @@ class TextToVideoDatasetConfig:
     """Model type for model-specific fields (e.g. 'wan', 'hunyuan')."""
     device: str = "cpu"
     """Device to load tensors to."""
+    bucket_by_num_frames: bool = True
+    """Give each clip length its own bucket (False: one bucket per resolution)."""
 
     def build(self) -> "TextToVideoDataset":
         """Build a :class:`TextToVideoDataset` from this :class:`TextToVideoDatasetConfig`."""
@@ -71,6 +73,7 @@ class TextToVideoDatasetConfig:
             cache_dir=self.cache_dir,
             model_type=self.model_type,
             device=self.device,
+            bucket_by_num_frames=self.bucket_by_num_frames,
         )
 
 
@@ -81,16 +84,17 @@ class TextToVideoDataset(BaseMultiresolutionDataset):
     Compatible with SequentialBucketSampler for multiresolution training.
     """
 
-    def __init__(self, cache_dir: str, model_type: str = "wan", device: str = "cpu"):
+    def __init__(self, cache_dir: str, model_type: str = "wan", device: str = "cpu", bucket_by_num_frames: bool = True):
         """
         Args:
             cache_dir: Directory containing preprocessed cache (metadata.json + shards + WxH/*.meta)
             model_type: Model type for model-specific fields ("wan", "hunyuan", etc.)
             device: Device to load tensors to
+            bucket_by_num_frames: Give each ``num_frames`` value its own bucket (False: one bucket per resolution)
         """
         self.model_type = model_type
         self.device = device
-        super().__init__(cache_dir, quantization=8)
+        super().__init__(cache_dir, quantization=8, bucket_by_num_frames=bucket_by_num_frames)
 
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
         """Load a single video sample from its .meta file."""

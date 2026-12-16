@@ -131,6 +131,62 @@ class TestDurationBuckets:
         assert latent_frames == [_latent_frames(33)] * 3 + [_latent_frames(81)] * 2
         assert len(sampler) == 5
 
+    def test_bucket_by_num_frames_false_keeps_one_bucket_per_resolution(self, tmp_path):
+        _write_cache(tmp_path, MIXED_DURATIONS)
+        dataset = TextToVideoDataset(str(tmp_path), bucket_by_num_frames=False)
+
+        assert dataset.sorted_bucket_keys == [("square", (64, 64), None), ("wide", (96, 64), None)]
+        assert dataset.get_bucket_info()["buckets"] == {"square/64x64": 8, "wide/96x64": 2}
+
+
+# Three clip lengths at one resolution, one clip each: split by length, every clip is its own bucket.
+ONE_CLIP_PER_LENGTH = [((64, 64), 33), ((64, 64), 49), ((64, 64), 81)]
+
+
+class TestBuilderFrameSplit:
+    @pytest.mark.parametrize("rank", [0, 1])
+    def test_batch_of_one_keeps_one_bucket_per_resolution(self, tmp_path, rank):
+        # A batch of one sample cannot mix clip lengths, so the builder does not split by length there. Split,
+        # each single-clip bucket would be padded to every rank: 3 steps per rank instead of 2.
+        _write_cache(tmp_path, ONE_CLIP_PER_LENGTH)
+        dataloader, sampler = build_video_multiresolution_dataloader(
+            cache_dir=str(tmp_path),
+            batch_size=1,
+            dp_rank=rank,
+            dp_world_size=2,
+            drop_last=False,
+            num_workers=0,
+            pin_memory=False,
+        )
+
+        assert dataloader.dataset.sorted_bucket_keys == [("square", (64, 64), None)]
+        assert len(sampler) == 2
+        assert [batch["video_latents"].shape[0] for batch in dataloader] == [1, 1]
+
+    @pytest.mark.parametrize(
+        ("batch_size", "dynamic_batch_size"),
+        [(2, False), (1, True)],
+        ids=["batch_2", "dynamic_batch_size"],
+    )
+    def test_batches_above_one_split_by_length(self, tmp_path, batch_size, dynamic_batch_size):
+        _write_cache(tmp_path, ONE_CLIP_PER_LENGTH)
+        dataloader, _ = build_video_multiresolution_dataloader(
+            cache_dir=str(tmp_path),
+            batch_size=batch_size,
+            dynamic_batch_size=dynamic_batch_size,
+            drop_last=False,
+            num_workers=0,
+            pin_memory=False,
+        )
+
+        assert dataloader.dataset.sorted_bucket_keys == [
+            ("square", (64, 64), 33),
+            ("square", (64, 64), 49),
+            ("square", (64, 64), 81),
+        ]
+        latent_frames = sorted(batch["video_latents"].shape[2] for batch in dataloader)
+        assert latent_frames == [_latent_frames(n) for n in (33, 49, 81)]
+
 
 class TestCollateFrameGuard:
     def test_mixed_latent_frames_raise_clear_error(self):

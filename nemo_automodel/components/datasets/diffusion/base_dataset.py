@@ -16,7 +16,7 @@ import json
 import logging
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List
 
 from torch.utils.data import Dataset
 
@@ -28,13 +28,16 @@ logger = logging.getLogger(__name__)
 class BaseMultiresolutionDataset(Dataset, ABC):
     """Abstract base class for multiresolution datasets with bucket-based sampling."""
 
-    def __init__(self, cache_dir: str, quantization: int = 64):
+    def __init__(self, cache_dir: str, quantization: int = 64, bucket_by_num_frames: bool = True):
         """
         Args:
             cache_dir: Directory containing preprocessed cache (metadata.json + shards)
             quantization: Resolution quantization factor (64 for images, 8 for video)
+            bucket_by_num_frames: Give each ``num_frames`` value its own bucket. False keeps one bucket per
+                resolution, which is enough when every batch holds a single sample.
         """
         self.cache_dir = Path(cache_dir)
+        self.bucket_by_num_frames = bucket_by_num_frames
 
         # Load metadata
         self.metadata = self._load_metadata()
@@ -98,7 +101,7 @@ class BaseMultiresolutionDataset(Dataset, ABC):
             aspect_ratio = item.get("aspect_ratio", 1.0)
             aspect_name = self._aspect_ratio_to_name(aspect_ratio)
             resolution = tuple(item[resolution_key])
-            num_frames = item.get("num_frames")
+            num_frames = item.get("num_frames") if self.bucket_by_num_frames else None
             if num_frames is not None:
                 num_frames = int(num_frames)
             bucket_key = (aspect_name, resolution, num_frames)
@@ -124,14 +127,14 @@ class BaseMultiresolutionDataset(Dataset, ABC):
             bucket = self.bucket_groups[key]
             logger.info(f"  {self._bucket_label(key)}: {len(bucket['indices']):5d} samples")
 
-    def _bucket_sort_key(self, key: Tuple) -> int:
+    def _bucket_sort_key(self, key: tuple[str, tuple[int, int], int | None]) -> int:
         """Return the sort key of a bucket: its pixel count times its frame count."""
         bucket = self.bucket_groups[key]
         frames = bucket["num_frames"] if bucket["num_frames"] is not None else 1
         return bucket["pixels"] * frames
 
     @staticmethod
-    def _bucket_label(key: Tuple) -> str:
+    def _bucket_label(key: tuple[str, tuple[int, int], int | None]) -> str:
         """Return a readable bucket name such as ``wide/832x480`` or ``wide/832x480/33f``."""
         aspect_name, resolution, num_frames = key
         label = f"{aspect_name}/{resolution[0]}x{resolution[1]}"

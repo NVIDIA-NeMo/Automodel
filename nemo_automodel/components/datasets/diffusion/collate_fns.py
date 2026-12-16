@@ -377,6 +377,8 @@ class TextToVideoDataloaderConfig:
             cache_dir=self.cache_dir,
             model_type=self.model_type,
             device=self.device,
+            # A batch of one sample cannot mix clip lengths: one bucket per resolution is enough there.
+            bucket_by_num_frames=batch_size > 1 or self.dynamic_batch_size,
         ).build()
         collate = functools.partial(collate_fn_video, model_type=self.model_type)
         dataloader, sampler = _build_multiresolution_dataloader_core(
