@@ -44,6 +44,7 @@ if _HAVE_TRITON and _HAVE_TL:
         w,
         k,
         out,
+        query_start,
         queries,
         regions,
         q_batch,
@@ -62,12 +63,14 @@ if _HAVE_TRITON and _HAVE_TL:
         HEADS: tl.constexpr,
         DIM: tl.constexpr,
         BLOCK_D: tl.constexpr,
-        WIDE: tl.constexpr,
+        WIDE_TILE: tl.constexpr,
         BLOCK_Q: tl.constexpr,
         BLOCK_K: tl.constexpr,
     ):
-        dtype: tl.constexpr = tl.int64 if WIDE else tl.int32
+        # Only the absolute query position grows with context in a normal model tile.
+        dtype: tl.constexpr = tl.int64 if WIDE_TILE else tl.int32
         row = tl.program_id(0).to(dtype) * BLOCK_Q + tl.arange(0, BLOCK_Q)
+        query_row = query_start + row.to(tl.int64)
         col = tl.program_id(1).to(dtype) * BLOCK_K + tl.arange(0, BLOCK_K)
         batch_group = tl.program_id(2).to(dtype)
         batch, group = batch_group // GROUPS, batch_group % GROUPS
@@ -80,13 +83,18 @@ if _HAVE_TRITON and _HAVE_TL:
         scores = tl.zeros((BLOCK_Q, BLOCK_K), tl.float32)
         for head in tl.static_range(HEADS):
             query = tl.load(
-                q + batch * q_batch + row[:, None] * q_token + group * q_group + head * q_head.to(dtype) + dim[None, :],
+                q
+                + batch * q_batch
+                + query_row[:, None] * q_token
+                + group * q_group
+                + head * q_head.to(dtype)
+                + dim[None, :],
                 (row[:, None] < queries) & (dim[None, :] < DIM),
                 other=0,
             )
-            weight = tl.load(w + batch * w_batch + row * w_token + group * w_group + head, row < queries, other=0).to(
-                tl.float32
-            )
+            weight = tl.load(
+                w + batch * w_batch + query_row * w_token + group * w_group + head, row < queries, other=0
+            ).to(tl.float32)
             dot = tl.dot(query, keys, out_dtype=tl.float32)
             scores += tl.maximum(dot, 0) * weight[:, None]
         tl.store(
@@ -123,13 +131,6 @@ def pack_region_bitmap(ids: torch.Tensor, regions: int) -> torch.Tensor:
     return bitmap
 
 
-def _needs_wide_offsets(tensor: torch.Tensor) -> bool:
-    """Offsets are relative to the view's data pointer, in elements."""
-    if tensor.is_contiguous():
-        return tensor.numel() > 2**31
-    return sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride())) >= 2**31
-
-
 def indexer_score_tile(
     query: torch.Tensor, weights: torch.Tensor, summary: torch.Tensor, start: int, stop: int
 ) -> torch.Tensor:
@@ -152,21 +153,28 @@ def indexer_score_tile(
     if query.is_cuda:
         if not (_HAVE_TRITON and _HAVE_TL):
             raise ImportError("Step5 CUDA selection requires Triton")
-        # Rebase pointers so late tiles of long sequences still use narrow offsets.
-        query = query[:, start:stop]
-        weights = weights[:, start:stop]
+        q_stride, w_stride, k_stride = query.stride(), weights.stride(), summary.stride()
+        # Direct callers can pass multiple batches, oversized tiles or strided views.
+        wide_tile = (
+            batch > 1
+            or scores.numel() > 2**31
+            or (regions - 1) * k_stride[1] + dim > 2**31
+            or (groups - 1) * q_stride[2] + (heads - 1) * q_stride[3] + dim > 2**31
+            or (groups - 1) * w_stride[2] + heads > 2**31
+        )
         _score_regions[(triton.cdiv(count, 32), triton.cdiv(regions, 128), batch * groups)](
             query,
             weights,
             summary,
             scores,
+            start,
             count,
             regions,
-            *query.stride()[:4],
-            *weights.stride()[:3],
-            *summary.stride()[:2],
+            *q_stride[:4],
+            *w_stride[:3],
+            *k_stride[:2],
             *scores.stride()[:3],
-            WIDE=any(_needs_wide_offsets(t) for t in (query, weights, summary, scores)),
+            WIDE_TILE=wide_tile,
             GROUPS=groups,
             HEADS=heads,
             DIM=dim,
