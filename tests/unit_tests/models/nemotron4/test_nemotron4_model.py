@@ -44,7 +44,7 @@ from nemo_automodel.components.models.nemotron4.gdp import (
 from nemo_automodel.components.models.nemotron4.layers import Nemotron4Attention, Nemotron4Indexer
 from nemo_automodel.components.models.nemotron4.model import Nemotron4ForConditionalGeneration
 from nemo_automodel.components.moe.megatron.moe_utils import MoEAuxLossAutoScaler
-from nemo_automodel.components.moe.parallelizer import apply_fsdp
+from nemo_automodel.components.moe.parallelizer import apply_fsdp, checkpoint_moe_block, router_save_checkpoint_policy
 from nemo_automodel.recipes.base_recipe import BaseRecipe
 
 LAYER_TYPES: list[LayerType] = [
@@ -1023,11 +1023,23 @@ def _loss_of_the_other_variant(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(Nemotron4Indexer, "loss", other)
 
 
+def _target_of_the_previous_chunk(monkeypatch: pytest.MonkeyPatch) -> None:
+    target = Nemotron4Indexer._target
+    targets = []
+
+    def previous(self, query, key, hidden):  # noqa: ANN001, ANN202
+        targets.append(target(self, query, key, hidden))
+        same_row = len(targets) > 1 and targets[-2].shape == targets[-1].shape
+        return targets[-2] if same_row else targets[-1]
+
+    monkeypatch.setattr(Nemotron4Indexer, "_target", previous)
+
+
 @pytest.mark.parametrize("sparse", [False, True], ids=["dense_loss", "sparse_loss"])
 @pytest.mark.parametrize(
     "defect",
-    [None, _loss_over_padding, _loss_across_documents, _loss_of_the_other_variant],
-    ids=["model", "padding_counted", "document_mask_missing", "other_variant"],
+    [None, _loss_over_padding, _loss_across_documents, _loss_of_the_other_variant, _target_of_the_previous_chunk],
+    ids=["model", "padding_counted", "document_mask_missing", "other_variant", "target_of_another_chunk"],
 )
 def test_indexer_loss_matches_fp64_oracle_over_an_accumulated_step(
     sparse: bool, defect: Callable[[pytest.MonkeyPatch], None] | None, monkeypatch: pytest.MonkeyPatch
@@ -1106,6 +1118,46 @@ def test_indexer_loss_matches_fp64_oracle_over_an_accumulated_step(
         (stage(input_ids).logits.sum() * 0.0).backward()
         staged = stage.model.language_model.layers["2"].self_attn.indexer
         assert torch.equal(staged.q_proj.weight.grad, attention.indexer.q_proj.weight.grad)
+
+
+@pytest.mark.parametrize("router_saved", [False, True], ids=["block_recomputed", "router_saved"])
+def test_indexer_loss_in_a_checkpointed_block_computes_every_target_once_per_pass(
+    router_saved: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A row of 21 tokens in chunks of 5 queries, with and without activation checkpointing of the block.
+
+    The forward computes the target of every chunk once, and the recompute of a checkpointed block once more;
+    the backward pass of a chunk takes its target as it is. With the router outputs saved, the recipes' way,
+    the recompute may only run the operations of the forward. Loss and gradients are those of the block
+    without checkpointing.
+    """
+    monkeypatch.setattr(nemotron4_layers, "_INDEXER_QUERY_CHUNK", 5)
+    target = Nemotron4Indexer._target
+    chunks = []
+    monkeypatch.setattr(
+        Nemotron4Indexer, "_target", lambda self, q, k, hidden: chunks.append(q.shape[1]) or target(self, q, k, hidden)
+    )
+    input_ids = torch.randint(0, 97, (2, 21), generator=torch.Generator().manual_seed(0))
+    results = []
+    for checkpointed in (False, True):
+        model = make_model(index_topk=4, index_head_dim=6).train()
+        cfg = model.config.text_config
+        layers = model.model.language_model.layers
+        indexer = layers["2"].self_attn.indexer
+        indexer.enable_loss(0.7, False)
+        if checkpointed:
+            policy = router_save_checkpoint_policy(cfg.hidden_size, cfg.n_routed_experts) if router_saved else None
+            layers["2"] = checkpoint_moe_block(layers["2"], router_policy=policy)
+        chunks.clear()
+        logits = model(input_ids).logits
+        assert chunks == [5, 5, 5, 5, 1]
+        reported = indexer.last_loss
+        F.cross_entropy(logits.flatten(0, 1), input_ids.flatten()).backward()
+        assert chunks == [5, 5, 5, 5, 1] * (2 if checkpointed else 1)
+        assert torch.equal(indexer.last_loss, reported)
+        results.append((reported, indexer.q_proj.weight.grad, indexer.k_proj.weight.grad))
+    assert results[0][0] > 0 and results[0][1].abs().max() > 0
+    assert all(torch.equal(plain, checkpointed) for plain, checkpointed in zip(*results))
 
 
 def test_indexer_loss_is_refused_where_it_cannot_train(monkeypatch: pytest.MonkeyPatch) -> None:

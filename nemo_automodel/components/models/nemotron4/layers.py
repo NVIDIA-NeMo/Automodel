@@ -271,8 +271,14 @@ class Nemotron4Indexer(nn.Module):
         For every query the target is the softmax of the attention scores, summed over the heads and
         normalized; the prediction is the softmax of the indexer scores divided by ``sqrt(index_head_dim)``.
         Inputs and target are detached: the gradient reaches the two projections only. The queries are taken
-        in chunks of ``_INDEXER_QUERY_CHUNK`` and every chunk is recomputed in the backward pass, so the
-        tensors held at any time are [batch, heads, chunk, sequence] whatever the row length.
+        in chunks of ``_INDEXER_QUERY_CHUNK``. The target of a chunk is computed once and kept for the backward
+        pass ([batch, chunk, sequence] in FP32); the prediction is recomputed there, so the other tensors held
+        at any time are [batch, heads, chunk, sequence] whatever the row length.
+
+        Without activation checkpointing of the block, the targets of all chunks stay until the backward pass:
+        batch x sequence x sequence FP32 values per attention block. Measured on the Nano model with EP16 on
+        GB300 (276.6 GiB per GPU): a device peak of 270.2 GiB with two rows of 6,656 tokens per rank and of
+        274.4 GiB with one row of 13,312 tokens.
 
         Args:
             hidden_states: Tensor of shape [batch, sequence, hidden]: the input of the attention.
@@ -312,8 +318,7 @@ class Nemotron4Indexer(nn.Module):
                 self._divergence,
                 self.q_proj(hidden_states[:, chunk]),
                 index_key,
-                query[:, chunk],
-                key,
+                self._target(query[:, chunk], key, hidden),
                 hidden,
                 use_reentrant=False,
             )
@@ -322,21 +327,38 @@ class Nemotron4Indexer(nn.Module):
         self.last_loss = mean.detach()
         return mean * self.loss_coeff
 
+    @torch.no_grad()
+    def _target(self, query: torch.Tensor, key: torch.Tensor, hidden: torch.Tensor) -> torch.Tensor:
+        """Attention weights of one chunk of queries, summed over the heads and normalized.
+
+        Args:
+            query: Attention queries of shape [batch, chunk, heads, head_dim].
+            key: Attention keys of shape [batch, sequence, key_heads, head_dim].
+            hidden: Boolean tensor of shape [batch or 1, chunk, sequence], true for the keys left out.
+
+        Returns:
+            FP32 tensor of shape [batch, chunk, sequence].
+        """
+        with torch.autocast(device_type=query.device.type, enabled=False):
+            target = query.new_zeros(query.shape[0], query.shape[1], key.shape[1], dtype=torch.float32)
+            # [batch, key_heads, heads per key head, chunk, head_dim]
+            heads = query.unflatten(2, (key.shape[2], -1)).permute(0, 2, 3, 1, 4)
+            for group in range(key.shape[2]):
+                group_keys = key[:, :, group].float().transpose(-1, -2).unsqueeze(1)
+                # [batch, heads per key head, chunk, sequence]
+                attention = torch.matmul(heads[:, group].float(), group_keys) * self.attention_scale
+                target += torch.softmax(attention.masked_fill_(hidden.unsqueeze(1), float("-inf")), dim=-1).sum(dim=1)
+            return target.div_(target.sum(dim=-1, keepdim=True))
+
     def _divergence(
-        self,
-        index_query: torch.Tensor,
-        index_key: torch.Tensor,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        hidden: torch.Tensor,
+        self, index_query: torch.Tensor, index_key: torch.Tensor, target: torch.Tensor, hidden: torch.Tensor
     ) -> torch.Tensor:
         """Divergence of one chunk of queries.
 
         Args:
             index_query: Indexer queries of shape [batch, chunk, index_head_dim].
             index_key: FP32 indexer keys of shape [batch, index_head_dim, sequence].
-            query: Attention queries of shape [batch, chunk, heads, head_dim].
-            key: Attention keys of shape [batch, sequence, key_heads, head_dim].
+            target: FP32 attention weights of shape [batch, chunk, sequence], as ``_target`` returns them.
             hidden: Boolean tensor of shape [batch or 1, chunk, sequence], true for the keys left out.
 
         Returns:
@@ -345,18 +367,6 @@ class Nemotron4Indexer(nn.Module):
         with torch.autocast(device_type=index_query.device.type, enabled=False):
             scores = torch.matmul(index_query.float(), index_key) * self.score_scale
             predicted = torch.softmax(scores.masked_fill(hidden, float("-inf")), dim=-1)
-            with torch.no_grad():
-                target = torch.zeros_like(predicted)
-                # [batch, key_heads, heads per key head, chunk, head_dim]
-                heads = query.unflatten(2, (key.shape[2], -1)).permute(0, 2, 3, 1, 4)
-                for group in range(key.shape[2]):
-                    group_keys = key[:, :, group].float().transpose(-1, -2).unsqueeze(1)
-                    # [batch, heads per key head, chunk, sequence]
-                    attention = torch.matmul(heads[:, group].float(), group_keys) * self.attention_scale
-                    target += torch.softmax(attention.masked_fill_(hidden.unsqueeze(1), float("-inf")), dim=-1).sum(
-                        dim=1
-                    )
-                target /= target.sum(dim=-1, keepdim=True)
             divergence = target * (torch.log(target + _INDEXER_LOSS_EPS) - torch.log(predicted + _INDEXER_LOSS_EPS))
             return divergence.sum(dim=-1)
 
