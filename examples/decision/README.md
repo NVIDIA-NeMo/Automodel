@@ -155,7 +155,8 @@ For a step-by-step walkthrough with training logs and results, see the
   question is read at its own mask. `train.global_batch_size` then counts records; a record's loss is the mean over
   its questions. Evaluation reports per-question metrics and per-state all-correct (`exact_match`), and
   `data.packed_read: false` evaluates the same stage one question per read. The export writes `prompt_format`,
-  `packed_read` and the `read_layout` block into `config.json`. `prepare_nemotron_decision_data.py --packed-read`
+  `packed_read` and the `read_layout` block into `config.json`, and the serving default read
+  (`decision_attention_layout`) into `config.json` and `decision.json`. `prepare_nemotron_decision_data.py --packed-read`
   merges one-decision lines that share a state and group into multi-question records.
 
 ```bash

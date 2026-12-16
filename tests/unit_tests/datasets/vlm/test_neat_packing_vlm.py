@@ -839,7 +839,8 @@ class TestEstimateSampleLength:
         with pytest.raises(ValueError, match="aspect ratio must be smaller than 200"):
             processor.image_processor(images=rejected, return_tensors="pt")
 
-    def test_mapping_patch_size_uses_processor_token_count(self):
+    @pytest.mark.parametrize(("budget", "bins"), [(None, [[0], [1]]), (500, [[0, 1]])])
+    def test_mapping_patch_size_uses_processor_token_count(self, budget, bins):
         processor = _pixtral_processor()
         # Pixtral stores a height / width mapping, which is not a smart-resize geometry.
         assert processor.image_processor.patch_size == {"height": 16, "width": 16}
@@ -847,15 +848,15 @@ class TestEstimateSampleLength:
         # 512x512 is 32 rows of 32 patches plus a row break: 1056 image tokens.
         ds_raw = [_image_example(Image.new("RGB", (512, 512))) for _ in range(2)]
 
-        packed = NeatPackConfig(pack_size=2048).build(
+        packed = NeatPackConfig(pack_size=2048, raw_image_token_budget=budget).build(
             dataset=_FakeDataset([_make_vlm_sample(1058) for _ in range(2)]),
             padding_idx=0,
             ds_raw=ds_raw,
             processor=processor,
         )
 
-        # Two 1056-token images do not share a 2048-token pack; the 500-token fallback would pack them together.
-        assert [sorted(bin_indices) for bin_indices in packed.bins] == [[0], [1]]
+        # At 1056 tokens per image the planner needs two packs. The fixed budget fits both in one.
+        assert [sorted(bin_indices) for bin_indices in packed.bins] == bins
 
     @pytest.mark.parametrize("form", ["pil", "lazy_bytes", "decode_false_dict", "path"])
     def test_image_tokens_come_from_image_size(self, form, tmp_path):

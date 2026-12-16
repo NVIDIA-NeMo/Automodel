@@ -824,6 +824,8 @@ class Checkpointer:
             v4_compatible=self.config.v4_compatible,
             legacy_paramwrapper_layout=self.config.legacy_paramwrapper_layout,
         )
+        if not self.config.is_peft:
+            state_dict.update(_adapter_tensors_outside_state_dict(model_state.model[0]))
         if self.config.model_save_format == SerializationFormat.SAFETENSORS:
             # Module metadata (e.g. Transformer Engine state) is not part of HF weights.
             state_dict = {key: value for key, value in state_dict.items() if not key.endswith("_extra_state")}
@@ -1170,7 +1172,12 @@ class Checkpointer:
         has_state_dict_adapter = hasattr(unwrap_ddp_model(model_state.model[0]), "state_dict_adapter")
 
         # For models that need tensor merging and don't have an adapter, try using transformers' conversion
-        if is_init_step and model_type and requires_tensor_merging(model_type) and not has_state_dict_adapter:
+        if (
+            is_init_step
+            and model_type
+            and requires_tensor_merging(model_type, unwrap_ddp_model(model_state.model[0]))
+            and not has_state_dict_adapter
+        ):
             if callable(key_mapping):
                 raise ValueError("Tensor-merging checkpoint loads require a regex key mapping, not a callable.")
             converted_state_dict = _convert_checkpoint_with_transformers(model_state.model[0], model_path, key_mapping)
@@ -1192,6 +1199,9 @@ class Checkpointer:
         # Keep a full-state CPU path for legacy .bin checkpoints and base-checkpoint conversions that cannot safely
         # expose DCP destinations. Standard HF safetensors and explicitly low-memory adapters use DCP below.
         is_safetensors = _is_safetensors_checkpoint(model_path)
+        # Full safetensors checkpoints include frozen adapter assets. PEFT resumes still use the base.
+        if is_init_step or (is_safetensors and not self.config.is_peft):
+            _set_adapter_base_checkpoint_dir(model_state.model[0], model_path)
         is_custom_model = _is_custom_model(model_state.model[0])
         # Models with standard HF state-dict keys need no conversion, so DCP can load their tensors directly. Custom
         # adapters may also opt in when most tensors load into model weight memory and any temporary tensors are small.
@@ -1764,6 +1774,9 @@ class Checkpointer:
 
         if peft_init_method is not None:
             _init_peft_adapters(model, peft_init_method)
+            if not skip_initialize_weights:
+                # For from_config there is no later base checkpoint load to set DoRA magnitudes.
+                _init_dora_magnitudes(model)
 
     def load_base_model(
         self,
@@ -1792,7 +1805,9 @@ class Checkpointer:
             # Adapters and tensor converters own their complete conversion. Standard
             # HF models also need the scoped renames declared by nested submodels.
             mapping_model = (
-                model if not hasattr(model, "state_dict_adapter") and not requires_tensor_merging(model_type) else None
+                model
+                if not hasattr(model, "state_dict_adapter") and not requires_tensor_merging(model_type, model)
+                else None
             )
             key_mapping = get_combined_key_mapping(model_type, model_key_mapping, model=mapping_model)
             # NemotronH remote code (trust_remote_code) uses backbone.* params matching checkpoint keys
@@ -2272,7 +2287,11 @@ fi
             if pre_shard_hf_state_dict_keys is None:
                 fallback_key_sizes = _collect_global_tensor_sizes(state_dict, self.pp_group)
                 pre_shard_hf_state_dict_keys = list(fallback_key_sizes)
-            if model_type and requires_tensor_merging(model_type) and not hasattr(model_part, "state_dict_adapter"):
+            if (
+                model_type
+                and requires_tensor_merging(model_type, model_part)
+                and not hasattr(model_part, "state_dict_adapter")
+            ):
                 # in this case, Transformers performed weight conversion so we will save the converted format in the checkpoint
                 num_shards = max(fqn_to_file_index_mapping.values()) if fqn_to_file_index_mapping else 1
                 fqn_to_file_index_mapping = _equally_divide_layers(num_shards, pre_shard_hf_state_dict_keys)
@@ -2349,7 +2368,9 @@ fi
         for fqn in additional_keys:
             if fqn not in excluded_keys:
                 fqn_to_file_index_mapping[fqn] = fqn_to_file_index_mapping.get(fqn, default_index)
-        return fqn_to_file_index_mapping
+        # OSFT factors (``*.osft_*``, see _peft.osft.OSFT_KEY_MARKER) stay in the resumable checkpoint only;
+        # the HF export carries each OSFT layer's merged dense ``weight`` instead.
+        return {fqn: idx for fqn, idx in fqn_to_file_index_mapping.items() if ".osft_" not in fqn}
 
     def _maybe_build_original_dtype_mapping(
         self, model_state: ModelState, state_dict: dict[str, torch.Tensor]
@@ -3243,6 +3264,32 @@ def _maybe_adapt_state_dict_to_hf(
     if adapter:
         return adapter.to_hf(state_dict, exclude_key_regex=r".*_extra_state.*", quantization=quantization, **kwargs)
     return state_dict
+
+
+def _set_adapter_base_checkpoint_dir(model_part: nn.Module, model_path: str) -> None:
+    """Name the base checkpoint directory to a state-dict adapter that reads checkpoint files directly.
+
+    ``model_path`` is the snapshot the base weights load from. An adapter that
+    reads other checkpoint files itself (for example a frozen table kept
+    outside the state dict) must read them from this directory, never from its
+    own resolution of a Hub ID, which can select another revision.
+    """
+    adapter = getattr(unwrap_ddp_model(model_part), "state_dict_adapter", None)
+    set_base_checkpoint_dir = getattr(adapter, "set_base_checkpoint_dir", None)
+    if callable(set_base_checkpoint_dir):
+        set_base_checkpoint_dir(model_path)
+
+
+def _adapter_tensors_outside_state_dict(model_part: nn.Module) -> dict[str, torch.Tensor]:
+    """Return the HF-named tensors a state-dict adapter saves although the model's state dict lacks them.
+
+    A frozen tensor kept outside the state dict, the optimizer and FSDP must
+    still be in a saved checkpoint, so that the checkpoint and its consolidated
+    export load without the base checkpoint.
+    """
+    adapter = getattr(unwrap_ddp_model(model_part), "state_dict_adapter", None)
+    tensors_outside_state_dict = getattr(adapter, "hf_tensors_outside_state_dict", None)
+    return dict(tensors_outside_state_dict()) if callable(tensors_outside_state_dict) else {}
 
 
 def _materialize_to_hf_views_for_save(state_dict: dict[str, torch.Tensor]) -> None:

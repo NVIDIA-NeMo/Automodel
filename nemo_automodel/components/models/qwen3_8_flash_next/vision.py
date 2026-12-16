@@ -114,7 +114,8 @@ def qwen3_8_flash_next_image_position_ids(
     Raises:
         ValueError: If an image placeholder run does not have the token count of
             its grid, or the number of runs differs from the number of grids.
-        NotImplementedError: If a token type other than text or image appears.
+        NotImplementedError: If a token type other than text or image appears, or
+            a grid has more than one frame.
     """
     token_types = mm_token_type_ids.detach().cpu()
     valid = None if attention_mask is None else attention_mask.detach().bool().cpu()
@@ -135,6 +136,9 @@ def qwen3_8_flash_next_image_position_ids(
                     raise ValueError(f"image_grid_thw has {len(grids)} grids but the batch has more image runs")
                 frames, height, width = grids[next_grid]
                 next_grid += 1
+                if frames != 1:
+                    # A multi-frame grid is a video: its text continues after the last temporal position.
+                    raise NotImplementedError(f"Qwen3.8-Flash-Next image grids have one frame; got frames={frames}")
                 rows, cols = height // spatial_merge_size, width // spatial_merge_size
                 if frames * rows * cols != count:
                     raise ValueError(

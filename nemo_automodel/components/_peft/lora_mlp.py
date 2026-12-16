@@ -58,12 +58,15 @@ except ImportError:  # pragma: no cover
     tl = MagicMock()
 
 
+# The SwiGLU kernels index flattened [tokens, intermediate] buffers, which can exceed 2**31 elements.
+# Their offsets are int64, and n_elements is typed tl.tensor: Triton compiles an ``int`` annotation as
+# int32 and truncates larger counts.
 @triton.jit
 def _swiglu_fwd_kernel(
-    e_ptr: tl.tensor, g_ptr: tl.tensor, h_ptr: tl.tensor, n_elements: int, BLOCK: tl.constexpr
+    e_ptr: tl.tensor, g_ptr: tl.tensor, h_ptr: tl.tensor, n_elements: tl.tensor, BLOCK: tl.constexpr
 ) -> None:
     """h = silu(e) * g, elementwise. Avoids a separate silu activation buffer."""
-    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n_elements
     e = tl.load(e_ptr + offs, mask=mask, other=0.0).to(tl.float32)
     g = tl.load(g_ptr + offs, mask=mask, other=0.0).to(tl.float32)
@@ -73,12 +76,12 @@ def _swiglu_fwd_kernel(
 
 @triton.jit
 def _swiglu_bwd_kernel(
-    dh_ptr: tl.tensor, e_ptr: tl.tensor, g_ptr: tl.tensor, n_elements: int, BLOCK: tl.constexpr
+    dh_ptr: tl.tensor, e_ptr: tl.tensor, g_ptr: tl.tensor, n_elements: tl.tensor, BLOCK: tl.constexpr
 ) -> None:
     """In-place SwiGLU backward (h = silu(e)*g). Reads (d_h, e, g) and overwrites the SAME three
     buffers with (h, d_g, d_e) — zero new allocations. Safe for a single backward: the saved
     ``e``/``g`` are dead afterward (no double-backward in LoRA SFT)."""
-    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n_elements
     dh = tl.load(dh_ptr + offs, mask=mask, other=0.0).to(tl.float32)
     e = tl.load(e_ptr + offs, mask=mask, other=0.0).to(tl.float32)

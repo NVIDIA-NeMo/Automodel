@@ -213,8 +213,10 @@ class GptOssAttention(nn.Module):
                 updated_attn_kwargs = {**updated_attn_kwargs, "qkv_format": "thd"}
                 attention_mask = None
             if self.sliding_window is not None:
-                # FA4 preprocessing converts this inclusive-current width to a left distance.
-                updated_attn_kwargs["window_size"] = (self.sliding_window, 0)
+                # sliding_window counts visible keys including the query. FA4 preprocessing converts that
+                # to a left distance; the TE branch forwards the value unchanged, so TE gets the distance.
+                left_window = self.sliding_window - 1 if self.backend.attn == "te" else self.sliding_window
+                updated_attn_kwargs["window_size"] = (left_window, 0)
 
         if self.backend.attn == "fa4" and qkv_format == "thd":
             updated_attn_kwargs["fa4_physical_layout"] = _use_physical_fa4_layout(q, k, v, updated_attn_kwargs)

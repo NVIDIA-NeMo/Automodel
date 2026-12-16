@@ -280,6 +280,9 @@ def _verify_tokenizer_compatibility(student_cfg, teacher_cfg, trust_remote_code=
 class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNextTokenPrediction):
     """Fine-tune a student model via knowledge distillation."""
 
+    # Its optimizer step does not run the OSFT projections, so setup() rejects an ``osft:`` section.
+    supports_osft = False
+
     def _create_distributed_setup(self) -> DistributedSetup:
         self.kd_distributed_setups = create_kd_distributed_setups(self.cfg, world_size=self.dist_env.world_size)
         self.separate_meshes = self.kd_distributed_setups.separate
@@ -333,10 +336,8 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
         side starts training. Metadata is always emitted by the KD dataloader,
         since the teacher is constructed after the student loader.
         """
-        if (
-            self.cfg.get("packed_sequence.packed_sequence_size", 0) <= 0
-            or self.cfg.get("packed_sequence.packing_strategy", "thd") != "neat"
-        ):
+        dataloader = self.cfg.dataloader
+        if dataloader is None or dataloader.packing is None or dataloader.output_format == "thd":
             return
         teacher_parts = []
         if self.teacher_model is not None:
