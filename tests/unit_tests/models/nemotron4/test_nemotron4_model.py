@@ -53,6 +53,7 @@ LAYER_TYPES: list[LayerType] = [
     "shortcut_moe_attn",
     "shortcut_moe_gdp",
     "linear_attention",
+    "full_attention",
     "mlp",
 ]
 FP32_STATE = ("e_score_correction_bias", "read_logit", "write_logit", "retention_logit", ".logit", "A_log", "dt_bias")
@@ -283,13 +284,15 @@ def oracle_logits(model: Nemotron4ForConditionalGeneration, input_ids: torch.Ten
     streams = sd["model.language_model.embed_tokens.weight"][input_ids].unsqueeze(2).repeat(1, 1, n, 1)
     for index, layer_type in enumerate(cfg.layer_types):
         p = f"model.language_model.layers.{index}."
-        if layer_type in ("linear_attention", "mlp"):
+        if layer_type in ("linear_attention", "full_attention", "mlp"):
             x = _rms_norm(
                 read(streams, sd[p + "residual_connection.read_logit"]), sd[p + "input_layernorm.weight"], eps
             )
             if layer_type == "mlp":
                 hidden = _activation(x @ sd[p + "mlp.up_proj.weight"].T, cfg.activation_clamp_value)
                 update = hidden @ sd[p + "mlp.down_proj.weight"].T
+            elif layer_type == "full_attention":
+                update = _oracle_attention(sd, p + "self_attn.", cfg, x)
             else:
                 update = _oracle_gdp(sd, p + "mixer.", cfg, x)
             streams = write(streams, update, p + "residual_connection.")
@@ -314,7 +317,11 @@ def oracle_logits(model: Nemotron4ForConditionalGeneration, input_ids: torch.Ten
 
 @pytest.mark.parametrize(
     "overrides",
-    [{}, {"moe_router_bias_space": "logit"}, {"gdp_g_clamp_value": 0.05}],
+    [
+        {},
+        {"moe_router_bias_space": "logit"},
+        {"gdp_g_clamp_value": 0.05},
+    ],
     ids=["nano_fields", "router_bias_logit", "gdp_g_clamp"],
 )
 def test_forward_matches_fp64_oracle(overrides: dict[str, ConfigValue]) -> None:
@@ -420,8 +427,9 @@ def test_sparse_attention_matches_fp64_oracle(
         assert torch.isinf(scores[0][:, ~causal]).all()
 
 
-def test_prediction_depths_match_fp64_oracle_and_keep_published_names() -> None:
-    model = make_model(num_nextn_predict_layers=2, moe_shortcut_disable_mtp=True).train()
+@pytest.mark.parametrize("disable_shortcut", [False, True], ids=["shortcut_block", "attention_then_moe"])
+def test_prediction_depths_match_fp64_oracle_and_keep_published_names(disable_shortcut: bool) -> None:
+    model = make_model(num_nextn_predict_layers=2, moe_shortcut_disable_mtp=disable_shortcut).train()
     cfg, eps = model.config.text_config, model.config.text_config.rms_norm_eps
     input_ids = torch.randint(0, 97, (2, 11), generator=torch.Generator().manual_seed(1))
     output = model(input_ids)
@@ -443,10 +451,13 @@ def test_prediction_depths_match_fp64_oracle_and_keep_published_names() -> None:
             (_rms_norm(embeds, sd[p + "enorm.weight"], eps), _rms_norm(hidden, sd[p + "hnorm.weight"], eps)), dim=-1
         )
         state = fused @ sd[p + "eh_proj.weight"].T
+        # The shortcut block routes on the normed block input; without it the checkpoint has no such norm.
+        assert (p + "block.shortcut_input_layernorm.weight" in sd) != disable_shortcut
+        routed = None if disable_shortcut else _rms_norm(state, sd[p + "block.shortcut_input_layernorm.weight"], eps)
         attended = _rms_norm(state, sd[p + "block.input_layernorm.weight"], eps)
         state = state + _oracle_attention(sd, p + "block.self_attn.", cfg, attended)
-        moe_input = _rms_norm(state, sd[p + "block.pre_moe_layernorm.weight"], eps)
-        state = state + _oracle_moe(sd, p + "block.moe.", cfg, moe_input, moe_input)
+        shared = _rms_norm(state, sd[p + "block.pre_moe_layernorm.weight"], eps)
+        state = state + _oracle_moe(sd, p + "block.moe.", cfg, shared if routed is None else routed, shared)
         hidden = _rms_norm(state, sd[p + "final_layernorm.weight"], eps)
         assert torch.allclose(actual.double(), hidden, rtol=0.0, atol=2e-4 * hidden.abs().max().item())
     # Packed rows: the loss of the depths gets a document number per token; padding belongs to no document.
@@ -700,8 +711,8 @@ def test_fp32_state_survives_bf16_cast() -> None:
         for name, tensor in list(model.named_parameters()) + list(model.named_buffers())
         if any(key in name for key in FP32_STATE)
     }
-    # Two router biases, 4 x 3 single-branch and 2 x 7 shortcut-block logits, the readout, 3 x 2 decay parameters.
-    assert len(before) == 2 + 4 * 3 + 2 * 7 + 1 + 3 * 2
+    # Two router biases, 5 x 3 single-branch and 2 x 7 shortcut-block logits, the readout, 3 x 2 decay parameters.
+    assert len(before) == 2 + 5 * 3 + 2 * 7 + 1 + 3 * 2
     cast_model_to_dtype(model, torch.bfloat16)
     after = dict(model.named_parameters()) | dict(model.named_buffers())
     for name, tensor in before.items():
@@ -743,7 +754,6 @@ def test_checkpoint_config_resolves_and_unsupported_fields_are_rejected(tmp_path
     assert loaded.get_input_embeddings().weight is not loaded.get_output_embeddings().weight
 
     for overrides, error, match in (
-        ({"num_nextn_predict_layers": 2}, NotImplementedError, "moe_shortcut_disable_mtp=False"),
         ({"layer_types": None}, ValueError, "no default layout"),
         ({"index_topk": None}, ValueError, "needs index_topk from the checkpoint config"),
     ):
@@ -754,9 +764,9 @@ def test_checkpoint_config_resolves_and_unsupported_fields_are_rejected(tmp_path
         Nemotron4ForConditionalGeneration(Nemotron4Config(text_config=tiny_text_config()), replace(backend, attn="te"))
     # A block kind of the larger models and a misspelt field are rejected by name; the config validators raise
     # through the strict-dataclass wrapper of recent Transformers versions.
-    with pytest.raises(Exception, match="full_attention.*not implemented"):
+    with pytest.raises(Exception, match="moe.*not implemented"):
         Nemotron4ForConditionalGeneration(
-            Nemotron4Config(text_config=tiny_text_config(layer_types=["full_attention", "mlp"])), backend
+            Nemotron4Config(text_config=tiny_text_config(layer_types=["linear_attention", "moe"])), backend
         )
     with pytest.raises(Exception, match="index_topk and index_head_dim must be positive"):
         Nemotron4Config(text_config=tiny_text_config(index_topk=0))
@@ -1122,11 +1132,11 @@ def test_indexer_loss_is_refused_where_it_cannot_train(monkeypatch: pytest.Monke
 
 
 def test_indexer_is_frozen_keeps_its_published_names_and_gets_no_gradient_or_adapter() -> None:
-    model = make_model(index_topk=4, index_head_dim=6, num_nextn_predict_layers=1, moe_shortcut_disable_mtp=True)
+    model = make_model(index_topk=4, index_head_dim=6, num_nextn_predict_layers=1)
     indexer = {name: weight for name, weight in model.named_parameters() if ".indexer." in name}
     assert sorted(indexer) == [
         f"{block}.self_attn.indexer.{projection}.weight"
-        for block in ("model.language_model.layers.2", "mtp.layers.0")
+        for block in ("model.language_model.layers.2", "model.language_model.layers.5", "mtp.layers.0")
         for projection in ("k_proj", "q_proj")
     ]
     assert all(weight.shape == (6, 32) and not weight.requires_grad for weight in indexer.values())
@@ -1136,7 +1146,7 @@ def test_indexer_is_frozen_keeps_its_published_names_and_gets_no_gradient_or_ada
     # The recipes' LoRA pattern names the projections, but adapters go to linear modules only.
     matcher = ModuleMatcher(target_modules=["*_proj"])
     matched = [module for name, module in model.named_modules() if ".indexer." in name and matcher.match(module, name)]
-    assert len(matched) == 4 and not any(isinstance(module, torch.nn.Linear) for module in matched)
+    assert len(matched) == 6 and not any(isinstance(module, torch.nn.Linear) for module in matched)
     # Even with the weights marked trainable the loss has no path into them: the selection is a set of indices.
     for weight in indexer.values():
         weight.requires_grad_(True)

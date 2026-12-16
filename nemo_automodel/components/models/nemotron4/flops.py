@@ -23,7 +23,7 @@ def model_flops(text: Nemotron4TextConfig, gbs: int = 1, seq_len: int | None = N
       convolution ``conv * kernel``; the output projection ``value * hidden``; and the recurrence, one state of
       ``key_head_dim x head_dim`` per head, which each of the ``householder`` updates reads and writes once and
       the query reads once: ``heads * key_head_dim * head_dim * (2 * householder + 1)``.
-    * An attention mixer (``shortcut_moe_attn`` layers): the query and output projections
+    * An attention mixer (``shortcut_moe_attn`` and ``full_attention`` layers): the query and output projections
       ``2 * hidden * heads * head_dim``, the key and value projections ``2 * hidden * kv_heads * head_dim``, and
       ``heads * 2 * head_dim`` per causal query-key pair (scores and the weighted sum of values). With sparse
       attention (``index_topk``) a query has at most ``index_topk`` pairs, and a row longer than ``index_topk``
@@ -59,8 +59,8 @@ def model_flops(text: Nemotron4TextConfig, gbs: int = 1, seq_len: int | None = N
     hidden = text.hidden_size
     kinds = text.layer_types or []
     gdp_layers = sum(kind in ("linear_attention", "shortcut_moe_gdp") for kind in kinds)
-    attention_layers = kinds.count("shortcut_moe_attn")
-    moe_layers = gdp_layers - kinds.count("linear_attention") + attention_layers
+    attention_layers = kinds.count("shortcut_moe_attn") + kinds.count("full_attention")
+    moe_layers = kinds.count("shortcut_moe_gdp") + kinds.count("shortcut_moe_attn")
 
     householder = text.gdp_num_householder
     value = text.gdp_num_heads * text.gdp_head_dim

@@ -27,7 +27,7 @@ def _count(model: Nemotron4ForConditionalGeneration, sequence: int) -> int:
         else:
             # Linear weights, and the depthwise convolution [channels, 1, kernel].
             products += weight.numel()
-    attention_layers = text.layer_types.count("shortcut_moe_attn")
+    attention_layers = text.layer_types.count("shortcut_moe_attn") + text.layer_types.count("full_attention")
     gdp_layers = len(text.layer_types) - attention_layers - text.layer_types.count("mlp")
     # The recurrence: per head a [key_head_dim, head_dim] state, read and written by each update, read by the query.
     products += gdp_layers * sum(

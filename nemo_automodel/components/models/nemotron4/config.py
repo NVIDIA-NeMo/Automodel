@@ -14,10 +14,16 @@ from transformers import PretrainedConfig
 from nemo_automodel.components.models.nemotron4.flops import checkpoint_flops, model_flops
 from nemo_automodel.components.moe.config import MoEConfig
 
-LayerType = Literal["linear_attention", "mlp", "shortcut_moe_attn", "shortcut_moe_gdp"]
+LayerType = Literal["linear_attention", "full_attention", "mlp", "shortcut_moe_attn", "shortcut_moe_gdp"]
 RouterBiasSpace = Literal["score", "logit"]
 
-LAYER_TYPES: tuple[LayerType, ...] = ("linear_attention", "mlp", "shortcut_moe_attn", "shortcut_moe_gdp")
+LAYER_TYPES: tuple[LayerType, ...] = (
+    "linear_attention",
+    "full_attention",
+    "mlp",
+    "shortcut_moe_attn",
+    "shortcut_moe_gdp",
+)
 SHORTCUT_LAYER_TYPES: tuple[LayerType, ...] = ("shortcut_moe_attn", "shortcut_moe_gdp")
 
 
@@ -223,8 +229,7 @@ class Nemotron4TextConfig(PretrainedConfig):
         method only knows the generic layer vocabulary.
 
         Raises:
-            ValueError: If an entry is not an implemented block name, such as the standalone ``full_attention``
-                blocks of the larger models.
+            ValueError: If an entry is not a block name of the checkpoints.
         """
         unknown = sorted(set(self.layer_types or ()) - set(LAYER_TYPES))
         if unknown:
@@ -262,9 +267,7 @@ class Nemotron4TextConfig(PretrainedConfig):
 
         Raises:
             ValueError: If the config has no ``layer_types`` or no ``index_topk``.
-            NotImplementedError: If the config asks for a feature of the larger Nemotron 4 models that is not
-                implemented: multi-token prediction with the shortcut block,
-                or a non-default MoE, activation or residual variant.
+            NotImplementedError: If the config asks for a non-default MoE, activation or residual variant.
         """
         if not self.layer_types:
             raise ValueError("Nemotron 4 needs layer_types from the checkpoint config; there is no default layout")
@@ -272,11 +275,6 @@ class Nemotron4TextConfig(PretrainedConfig):
             raise ValueError(
                 "Nemotron 4 needs index_topk from the checkpoint config: every model of the family runs sparse "
                 "attention, and a config without it is not supported"
-            )
-        if self.num_nextn_predict_layers != 0 and not self.moe_shortcut_disable_mtp:
-            raise NotImplementedError(
-                "Nemotron 4 multi-token prediction with the shortcut block (moe_shortcut_disable_mtp=False) is "
-                "not implemented"
             )
         if self.moe_shortcut_post_norm:
             raise NotImplementedError("Nemotron 4 moe_shortcut_post_norm=True is not implemented")

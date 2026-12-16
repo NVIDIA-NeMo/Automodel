@@ -30,9 +30,10 @@ from nemo_automodel.components.moe.config import MoEConfig
 class Nemotron4MTPLayer(nn.Module):
     """One prediction depth: fusion, then attention and MoE on an ordinary residual, then the final norm.
 
-    The block is the one the checkpoints build with ``moe_shortcut_disable_mtp``: the router, the routed
-    experts and the shared expert all read the state after attention, and there are no wide residual streams.
-    The checkpoint keeps the attention and MoE weights under ``block``; the state-dict adapter adds and removes
+    There are no wide residual streams. The block is the shortcut block of the decoder: the router and the
+    routed experts read the normed block input (``shortcut_input_layernorm``), from before attention, and the
+    shared expert reads the state after attention. With ``moe_shortcut_disable_mtp`` the checkpoint has no
+    ``shortcut_input_layernorm`` and all three read the state after attention. The checkpoint keeps the attention and MoE weights under ``block``; the state-dict adapter adds and removes
     that name, so the MoE is a direct child here like in every decoder block.
     """
 
@@ -50,6 +51,7 @@ class Nemotron4MTPLayer(nn.Module):
         self.enorm = norm()
         self.hnorm = norm()
         self.eh_proj = initialize_linear_module(backend.linear, 2 * config.hidden_size, config.hidden_size, dtype=dtype)
+        self.shortcut_input_layernorm = None if config.moe_shortcut_disable_mtp else norm()
         self.input_layernorm = norm()
         self.self_attn = Nemotron4Attention(config, backend, dtype)
         self.pre_moe_layernorm = norm()
@@ -81,9 +83,11 @@ class Nemotron4MTPLayer(nn.Module):
             Tensor with the shape and dtype of ``hidden_states``.
         """
         hidden = self.eh_proj(torch.cat((self.enorm(embed_input), self.hnorm(hidden_states)), dim=-1))
+        routed_input = None if self.shortcut_input_layernorm is None else self.shortcut_input_layernorm(hidden)
         hidden = hidden + self.self_attn(self.input_layernorm(hidden), attention_mask, rows)
-        moe_input = self.pre_moe_layernorm(hidden)
-        hidden = hidden + self.moe(moe_input, padding_mask) + self.moe.shared_experts(moe_input)
+        shared_input = self.pre_moe_layernorm(hidden)
+        routed = self.moe(shared_input if routed_input is None else routed_input, padding_mask)
+        hidden = hidden + routed + self.moe.shared_experts(shared_input)
         return self.final_layernorm(hidden)
 
 

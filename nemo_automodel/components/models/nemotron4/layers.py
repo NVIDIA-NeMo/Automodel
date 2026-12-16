@@ -535,9 +535,9 @@ CP_LAYER_TYPE = "nemotron4"
 
 
 class Nemotron4Block(nn.Module):
-    """Single-branch block: a GDP mixer (``linear_attention``) or a dense MLP (``mlp``).
+    """Single-branch block: a GDP mixer (``linear_attention``), attention (``full_attention``) or an MLP (``mlp``).
 
-    The branch module is registered as ``mixer`` or ``mlp``, the names of the checkpoint.
+    The branch module is registered as ``mixer``, ``self_attn`` or ``mlp``, the names of the checkpoint.
     """
 
     def __init__(
@@ -550,10 +550,12 @@ class Nemotron4Block(nn.Module):
         self.input_layernorm = initialize_rms_norm_module(
             backend.rms_norm, config.hidden_size, eps=config.rms_norm_eps, dtype=dtype
         )
+        # The same setup reads `moe` or `mlp` of every block.
+        self.mlp = None
         if self.is_mixer:
             self.mixer = Nemotron4GDPMixer(config, backend, dtype)
-            # The same setup reads `moe` or `mlp` of every block.
-            self.mlp = None
+        elif layer_type == "full_attention":
+            self.self_attn = Nemotron4Attention(config, backend, dtype)
         else:
             self.mlp = Nemotron4MLP(
                 config.hidden_size,
@@ -594,7 +596,11 @@ class Nemotron4Block(nn.Module):
         else:
             read, write, retention = self.residual_connection()
             branch_input = norm(read_streams(streams, read).to(norm.weight.dtype))
-        update = self.mixer(branch_input, attention_mask, rows) if self.is_mixer else self.mlp(branch_input)
+        if self.mlp is not None:
+            update = self.mlp(branch_input)
+        else:
+            sequence_mixer = self.mixer if self.is_mixer else self.self_attn
+            update = sequence_mixer(branch_input, attention_mask, rows)
         if self.regions is not None:
             return self.regions.write(streams, update, write, retention)
         return write_streams(streams, update, write, retention)
