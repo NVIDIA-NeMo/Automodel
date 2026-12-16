@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
 from typing import ClassVar, Literal
 
 import torch
@@ -27,7 +26,6 @@ from nemo_automodel.components.moe.experts import (
     GroupedExpertsBase,
     GroupedExpertsDeepEP,
     ProjectionName,
-    _apply_router_weight_fp32,
     _to_local,
 )
 from nemo_automodel.shared.utils import dtype_from_str
@@ -219,6 +217,22 @@ class GroupedExpertsLoRAMixin(GroupedExpertsBase):
         lora_A, lora_B = self._lora_factors(name, rows.dtype)
         return base + torch.matmul(torch.matmul(rows * 0, lora_A[0]), lora_B[0]) * self.scale
 
+    def _expert_loop_weights(self, name: ProjectionName, dtype: torch.dtype) -> tuple[torch.Tensor, ...]:
+        """Return the base projection ``name`` and its LoRA factors A and B, whose rank is not padded."""
+        if name == "gate_and_up_projs":
+            lora_A, lora_B = self.lora_gate_and_up_A, self.lora_gate_and_up_B
+        else:
+            lora_A, lora_B = self.lora_down_A, self.lora_down_B
+        (weight,) = super()._expert_loop_weights(name, dtype)
+        return weight, _to_grouped_mm_operand(lora_A, dtype), _to_grouped_mm_operand(lora_B, dtype)
+
+    def _apply_projection_for_one_expert(
+        self, rows: torch.Tensor, loop_weights: tuple[torch.Tensor, ...], local_idx: int
+    ) -> torch.Tensor:
+        """Apply a projection of local expert ``local_idx`` plus its LoRA term to rows [expert_tokens, in_dim]."""
+        weight, lora_A, lora_B = loop_weights
+        return rows @ weight[local_idx] + (rows @ lora_A[local_idx] @ lora_B[local_idx]) * self.scale
+
 
 class GroupedExpertsLoRA(GroupedExpertsLoRAMixin, GroupedExperts):
     """
@@ -255,107 +269,6 @@ class GroupedExpertsLoRA(GroupedExpertsLoRAMixin, GroupedExperts):
         gate_and_up_delta = torch.bmm(self.lora_gate_and_up_A, self.lora_gate_and_up_B) * self.scale
         down_delta = torch.bmm(self.lora_down_A, self.lora_down_B) * self.scale
         return self.gate_and_up_projs + gate_and_up_delta, self.down_projs + down_delta
-
-    def _forward_loop(
-        self,
-        x: torch.Tensor,
-        weights: torch.Tensor,
-        indices: torch.Tensor,
-        token_mask: torch.Tensor,
-        n_local_experts: int,
-        experts_start_idx: int,
-        post_expert_output: Callable[[torch.Tensor], torch.Tensor] | None,
-    ) -> torch.Tensor:
-        """Apply local expert weights and LoRA to routed tokens, one expert at a time.
-
-        The tensors are those of ``GroupedExperts._forward_loop``.
-        """
-        gate_and_up_projs = _to_grouped_mm_operand(self.gate_and_up_projs, x.dtype)
-        down_projs = _to_grouped_mm_operand(self.down_projs, x.dtype)
-        lora_gate_and_up_A = _to_grouped_mm_operand(self.lora_gate_and_up_A, x.dtype)
-        lora_gate_and_up_B = _to_grouped_mm_operand(self.lora_gate_and_up_B, x.dtype)
-        lora_down_A = _to_grouped_mm_operand(self.lora_down_A, x.dtype)
-        lora_down_B = _to_grouped_mm_operand(self.lora_down_B, x.dtype)
-
-        output_shape = (
-            (x.shape[0], weights.shape[1], x.shape[1]) if self.config.apply_router_weight_after_down else x.shape
-        )
-        y = torch.zeros(output_shape, dtype=torch.float32, device=x.device)
-
-        active_local_experts = 0
-        for i in range(experts_start_idx, experts_start_idx + n_local_experts):
-            indices_mask = torch.logical_and(indices == i, token_mask.unsqueeze(-1))
-            idx, top = torch.where(indices_mask)
-
-            if idx.numel() == 0:
-                continue
-            active_local_experts += 1
-
-            local_idx = i - experts_start_idx
-            idx_b = idx[:, None].expand(-1, x.size(1))
-            x_idx = x.gather(dim=0, index=idx_b)
-
-            # Up projection + LoRA
-            gate_and_up_out = x_idx @ gate_and_up_projs[local_idx]
-            gate_and_up_out = (
-                gate_and_up_out + (x_idx @ lora_gate_and_up_A[local_idx] @ lora_gate_and_up_B[local_idx]) * self.scale
-            )
-
-            if self.expert_bias:
-                assert self.gate_up_proj_bias is not None
-                gate_and_up_out = gate_and_up_out + self.gate_up_proj_bias[local_idx]
-
-            w = weights[idx, top, None]
-            activation_weight = torch.ones_like(w) if self.config.apply_router_weight_after_down else w
-            activated = self.expert_activation_grouped(gate_and_up_out, activation_weight)
-
-            # Down projection + LoRA
-            expert_out = activated @ down_projs[local_idx]
-            expert_out = expert_out + (activated @ lora_down_A[local_idx] @ lora_down_B[local_idx]) * self.scale
-
-            if self.expert_bias:
-                assert self.down_proj_bias is not None
-                expert_out = expert_out + (
-                    self.down_proj_bias[local_idx]
-                    if self.config.apply_router_weight_after_down
-                    else self.down_proj_bias[local_idx] * w
-                )
-
-            if post_expert_output is not None:
-                expert_out = post_expert_output(expert_out)
-
-            if self.config.apply_router_weight_after_down:
-                expert_out = _apply_router_weight_fp32(expert_out, w, torch.float32)
-                slot_ids = idx * weights.shape[1] + top
-                slot_ids_b = slot_ids[:, None].expand(-1, x.size(1))
-                y.view(-1, x.size(1)).scatter_add_(dim=0, index=slot_ids_b, src=expert_out)
-            else:
-                y.scatter_add_(dim=0, index=idx_b, src=expert_out.float())
-
-        # Dummy computation for gradient flow when no tokens routed locally
-        if active_local_experts == 0:
-            dummy_x = torch.zeros_like(x[0]).unsqueeze(0)
-            gate_and_up_out = dummy_x @ gate_and_up_projs[0]
-            gate_and_up_out = gate_and_up_out + (dummy_x @ lora_gate_and_up_A[0] @ lora_gate_and_up_B[0]) * self.scale
-            dummy_weight = weights[0, 0, None].unsqueeze(0)
-            activation_weight = (
-                torch.ones_like(dummy_weight) if self.config.apply_router_weight_after_down else dummy_weight
-            )
-            activated = self.expert_activation_grouped(gate_and_up_out, activation_weight)
-            expert_out = activated @ down_projs[0]
-            expert_out = expert_out + (activated @ lora_down_A[0] @ lora_down_B[0]) * self.scale
-            if post_expert_output is not None:
-                expert_out = post_expert_output(expert_out)
-            if self.config.apply_router_weight_after_down:
-                # Apply the routing weight after the down projection, as the token path and
-                # GroupedExpertsDeepEPLoRA do. This keeps the weights attached: under EP their
-                # all-gather backward is a collective that every rank must enter.
-                expert_out = _apply_router_weight_fp32(expert_out, dummy_weight, torch.float32)
-                y[0, 0] += expert_out[0]
-            else:
-                y[0] += expert_out[0]
-
-        return y
 
 
 class GroupedExpertsDeepEPLoRA(GroupedExpertsLoRAMixin, GroupedExpertsDeepEP):
