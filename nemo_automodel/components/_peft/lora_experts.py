@@ -196,9 +196,17 @@ class GroupedExpertsLoRAMixin(GroupedExpertsBase):
         )
 
     def _multiply_base_weight(self, rows: torch.Tensor, name: ProjectionName, offs: torch.Tensor) -> torch.Tensor:
-        """Multiply rows [routed_tokens, in_dim], grouped by expert, by the unquantized base projection.
+        """Multiply routed activations by the unquantized base projection ``name``.
 
         The plain kernel is used: LoRA experts do not run the MXFP8 one.
+
+        Args:
+            rows: Tensor of shape [routed_tokens, in_dim], grouped contiguously by local expert.
+            name: Base projection parameter name.
+            offs: Int32 tensor of shape [local_experts], holding cumulative row counts.
+
+        Returns:
+            Tensor of shape [routed_tokens, out_dim] with the activation dtype and device.
         """
         weight = self.gate_and_up_projs if name == "gate_and_up_projs" else self.down_projs
         return torch._grouped_mm(rows, _to_grouped_mm_operand(weight, rows.dtype), offs=offs)
@@ -212,16 +220,32 @@ class GroupedExpertsLoRAMixin(GroupedExpertsBase):
         return base + torch._grouped_mm(torch._grouped_mm(rows, lora_A, offs=offs), lora_B, offs=offs) * self.scale
 
     def _apply_projection_on_empty_rank(self, rows: torch.Tensor, name: ProjectionName) -> torch.Tensor:
-        """Apply the first local expert's projection to rows [..., in_dim] of a rank without rows.
+        """Apply projection ``name`` of the first local expert, plus its LoRA term, on a rank without rows.
 
         The LoRA term sees the rows multiplied by zero, which keeps the adapters in the graph.
+
+        Args:
+            rows: Tensor of shape [..., in_dim], holding zeros or no rows.
+            name: Base projection parameter name.
+
+        Returns:
+            Tensor of shape [..., out_dim].
         """
         base = super()._apply_projection_on_empty_rank(rows, name)
         lora_A, lora_B = self._lora_factors(name, rows.dtype)
         return base + torch.matmul(torch.matmul(rows * 0, lora_A[0]), lora_B[0]) * self.scale
 
     def _expert_loop_weights(self, name: ProjectionName, dtype: torch.dtype) -> tuple[torch.Tensor, ...]:
-        """Return the base projection ``name`` and its LoRA factors A and B, whose rank is not padded."""
+        """Return the base projection ``name`` and its LoRA factors, whose rank is not padded.
+
+        Args:
+            name: Base projection parameter name.
+            dtype: Dtype of the activations, which the returned tensors are cast to.
+
+        Returns:
+            Tuple of the local base projection [local_experts, in_dim, out_dim], LoRA A
+            [local_experts, in_dim, rank] and LoRA B [local_experts, rank, out_dim].
+        """
         if name == "gate_and_up_projs":
             lora_A, lora_B = self.lora_gate_and_up_A, self.lora_gate_and_up_B
         else:
@@ -232,7 +256,18 @@ class GroupedExpertsLoRAMixin(GroupedExpertsBase):
     def _apply_projection_for_one_expert(
         self, rows: torch.Tensor, loop_weights: tuple[torch.Tensor, ...], local_idx: int
     ) -> torch.Tensor:
-        """Apply a projection of local expert ``local_idx`` plus its LoRA term to rows [expert_tokens, in_dim]."""
+        """Apply a projection of one local expert, plus its LoRA term, to the rows routed to it.
+
+        Args:
+            rows: Tensor of shape [expert_tokens, in_dim].
+            loop_weights: Result of ``_expert_loop_weights``: base projections
+                [local_experts, in_dim, out_dim], LoRA A [local_experts, in_dim, rank] and LoRA B
+                [local_experts, rank, out_dim].
+            local_idx: Index of the expert among the local experts.
+
+        Returns:
+            Tensor of shape [expert_tokens, out_dim].
+        """
         weight, lora_A, lora_B = loop_weights
         return rows @ weight[local_idx] + (rows @ lora_A[local_idx] @ lora_B[local_idx]) * self.scale
 

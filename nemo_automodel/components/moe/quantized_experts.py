@@ -245,7 +245,12 @@ class MXFP4ExpertStorageMixin(PackedParameterProvider):
             self._register_packed_base_weight(name, packed, scales)
 
     def _ep_sharded_weight(self) -> torch.Tensor:
-        """Return the packed parameter whose DTensor placement gives the expert-parallel mesh."""
+        """Return the packed parameter whose DTensor placement gives the expert-parallel mesh.
+
+        Returns:
+            Int8 codes of the gate/up projection, of shape [experts, out_dim, in_dim // 2] and sharded over the
+            experts under expert parallelism.
+        """
         return self.gate_and_up_projs_packed
 
     def _multiply_base_weight(self, rows: torch.Tensor, name: ProjectionName, offs: torch.Tensor) -> torch.Tensor:
@@ -264,7 +269,15 @@ class MXFP4ExpertStorageMixin(PackedParameterProvider):
         return MXFP4GroupedMM.apply(rows, packed, scales, offs)
 
     def _first_expert_weight(self, name: ProjectionName, dtype: torch.dtype) -> torch.Tensor:
-        """Dequantize expert 0 of base weight ``name`` to compute layout ``[in, out]``."""
+        """Dequantize the first local expert of base projection ``name``.
+
+        Args:
+            name: Base projection parameter name.
+            dtype: Dtype of the result.
+
+        Returns:
+            Tensor of shape [in_dim, out_dim], the layout the projection is multiplied in.
+        """
         packed = _to_local(getattr(self, name + "_packed"))[0]
         scales = _to_local(getattr(self, name + "_scales"))[0]
         return dequantize_mxfp4(packed, scales, dtype).transpose(-2, -1)
@@ -488,7 +501,12 @@ class NVFP4ExpertStorageMixin(PackedParameterProvider):
         return tuple(param for name in self._NVFP4_BASE_NAMES for param in self.nvfp4_parameter_names(name))
 
     def _ep_sharded_weight(self) -> torch.Tensor:
-        """Return the packed parameter whose DTensor placement gives the expert-parallel mesh."""
+        """Return the packed parameter whose DTensor placement gives the expert-parallel mesh.
+
+        Returns:
+            Uint8 codes of the gate/up projection, of shape [experts, out_dim, in_dim // 2] and sharded over the
+            experts under expert parallelism.
+        """
         return self.gate_and_up_projs_nvfp4
 
     def _multiply_base_weight(self, rows: torch.Tensor, name: ProjectionName, offs: torch.Tensor) -> torch.Tensor:
@@ -509,7 +527,15 @@ class NVFP4ExpertStorageMixin(PackedParameterProvider):
         return NVFP4GroupedMM.apply(rows, packed, scales, global_scale, offs)
 
     def _first_expert_weight(self, name: ProjectionName, dtype: torch.dtype) -> torch.Tensor:
-        """Dequantize expert 0 of base weight ``name`` to compute layout ``[in, out]``."""
+        """Dequantize the first local expert of base projection ``name``.
+
+        Args:
+            name: Base projection parameter name.
+            dtype: Dtype of the result.
+
+        Returns:
+            Tensor of shape [in_dim, out_dim], the layout the projection is multiplied in.
+        """
         packed_name, scales_name, global_name = self.nvfp4_parameter_names(name)
         packed = _to_local(getattr(self, packed_name))[0]
         scales = _to_local(getattr(self, scales_name))[0]

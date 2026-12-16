@@ -917,14 +917,31 @@ class GroupedExpertsBase(TransposedMatrixModule, nn.Module):
     def _expert_loop_weights(self, name: ProjectionName, dtype: torch.dtype) -> tuple[torch.Tensor, ...]:
         """Return what ``_apply_projection_for_one_expert`` multiplies by for projection ``name``.
 
-        The per-expert loop fetches them once, before it visits the experts; each is [local_experts, ...].
+        The per-expert loop fetches them once, before it visits the experts.
+
+        Args:
+            name: Base projection parameter name.
+            dtype: Dtype of the activations, which the returned tensors are cast to.
+
+        Returns:
+            One-element tuple: the local base projection of shape [local_experts, in_dim, out_dim].
         """
         return (self._unquantized_weight(name, dtype),)
 
     def _apply_projection_for_one_expert(
         self, rows: torch.Tensor, loop_weights: tuple[torch.Tensor, ...], local_idx: int
     ) -> torch.Tensor:
-        """Apply a projection of local expert ``local_idx`` to its rows [expert_tokens, in_dim]."""
+        """Apply a projection of one local expert to the rows routed to it.
+
+        Args:
+            rows: Tensor of shape [expert_tokens, in_dim].
+            loop_weights: Result of ``_expert_loop_weights``: one tensor, the base projections of shape
+                [local_experts, in_dim, out_dim].
+            local_idx: Index of the expert among the local experts.
+
+        Returns:
+            Tensor of shape [expert_tokens, out_dim].
+        """
         (weight,) = loop_weights
         return rows @ weight[local_idx]
 
