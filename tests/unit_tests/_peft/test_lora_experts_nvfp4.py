@@ -273,12 +273,12 @@ def test_adapter_reads_the_packed_layout_for_model_built_experts(moe_config, lor
         experts = _packed_experts(moe_config)
         model = _TinyModel(patch_moe_module(experts) if lora else experts)
         unquantized = _TinyModel(GroupedExperts(moe_config))
-    prepare_nvfp4_expert_load(model, None)
-    prepare_nvfp4_expert_load(unquantized, None)
+    prepare_nvfp4_expert_load(model)
+    prepare_nvfp4_expert_load(unquantized)
     assert model.state_dict_adapter.expert_storage_format == "nvfp4"
     assert unquantized.state_dict_adapter.expert_storage_format == "bf16"
     with pytest.raises(NotImplementedError, match="ExpertCheckpointLayout"):
-        prepare_nvfp4_expert_load(_TinyModel(experts, adapter=False), None)
+        prepare_nvfp4_expert_load(_TinyModel(experts, adapter=False))
 
 
 def test_deprecated_recipe_key_only_asserts_that_the_model_built_packed_experts(moe_config, caplog):

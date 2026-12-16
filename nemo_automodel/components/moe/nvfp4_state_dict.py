@@ -14,13 +14,8 @@
 
 """ModelOpt split expert checkpoint mapping for NVFP4-resident grouped experts."""
 
-import glob
-import json
-import math
-import os
 import re
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
 
 import torch
 from torch.distributed.device_mesh import DeviceMesh
@@ -34,6 +29,7 @@ from nemo_automodel.components.moe.state_dict_utils import (
     validate_dtensor_expert_sharding,
 )
 from nemo_automodel.components.quantization.nvfp4 import NVFP4_BLOCK_SIZE
+from nemo_automodel.shared.checkpoint_tensor_spec import CheckpointTensorSpec
 
 # Native packed-parameter suffix (see ``NVFP4ExpertStorageMixin``) -> ModelOpt per-expert checkpoint tensor.
 _NVFP4_CHECKPOINT_SUFFIX = {"_nvfp4": "weight", "_scales": "weight_scale", "_global": "weight_scale_2"}
@@ -41,27 +37,12 @@ _NVFP4_PARAM_SUFFIX = {ckpt: param for param, ckpt in _NVFP4_CHECKPOINT_SUFFIX.i
 _NVFP4_PROJECTIONS = {"gate_and_up_projs": ("gate_proj", "up_proj"), "down_projs": ("down_proj",)}
 
 
-@dataclass(frozen=True)
-class ExpertTensorSpec:
-    """What one routed-expert checkpoint tensor must look like in the safetensors header.
-
-    Attributes:
-        dtypes: Accepted safetensors dtype names, such as ``"U8"`` or ``"F8_E4M3"``.
-        shape: Required shape, or ``None`` when only the element count is fixed.
-        num_values: Required element count when ``shape`` is ``None`` (a scale stored 0-dim or as ``[1]``).
-    """
-
-    dtypes: tuple[str, ...]
-    shape: tuple[int, ...] | None = None
-    num_values: int | None = None
-
-
 class ExpertCheckpointLayout(ABC):
     """State-dict adapter of a model that builds packed NVFP4 experts for the layers its checkpoint quantizes.
 
     The base-checkpoint load converts dtypes on the way, so unquantized weights read into packed experts
-    could load without an error. The adapter states the packed tensors the model reads, and the safetensors
-    headers are compared with them before the load. Unquantized layers are not listed: codes have half the
+    could load without an error. The adapter states the packed tensors the model reads, and the checkpoint
+    files are compared with them before the load. Unquantized layers are not listed: codes have half the
     columns of the unquantized weight, so the load itself refuses them.
     """
 
@@ -70,46 +51,8 @@ class ExpertCheckpointLayout(ABC):
         """Select the routed-expert storage the checkpoint load emits; ``"nvfp4"`` keeps the tensors packed."""
 
     @abstractmethod
-    def expected_expert_tensors(self) -> dict[str, ExpertTensorSpec]:
+    def expected_expert_tensors(self) -> dict[str, CheckpointTensorSpec]:
         """Return the packed routed-expert tensors the built model reads, by checkpoint tensor name."""
-
-    def validate_expert_tensors(self, checkpoint_dir: str) -> None:
-        """Refuse a checkpoint whose packed routed-expert tensors differ from ``expected_expert_tensors()``.
-
-        Args:
-            checkpoint_dir: Local directory with the checkpoint's ``*.safetensors`` files. A directory without
-                safetensors files is not checked.
-
-        Raises:
-            ValueError: If an expected tensor is missing or has another dtype, shape or element count.
-        """
-        files = glob.glob(os.path.join(checkpoint_dir, "*.safetensors"))
-        if not files:
-            return
-        expected = self.expected_expert_tensors()
-        found: dict[str, tuple[str, tuple[int, ...]]] = {}
-        for file_name in files:
-            with open(file_name, "rb") as stream:
-                header = json.loads(stream.read(int.from_bytes(stream.read(8), "little")))
-            for key, entry in header.items():
-                if key in expected:
-                    found[key] = (entry["dtype"], tuple(entry["shape"]))
-        missing = [key for key in expected if key not in found]
-        if missing:
-            raise ValueError(
-                f"{checkpoint_dir}: {len(missing)} of {len(expected)} routed-expert tensors the model expects are "
-                f"not in the checkpoint; first: {missing[:3]}. The checkpoint's expert format does not match its "
-                "config."
-            )
-        for key, spec in expected.items():
-            dtype, shape = found[key]
-            shape_ok = shape == spec.shape if spec.shape is not None else math.prod(shape) == spec.num_values
-            if dtype not in spec.dtypes or not shape_ok:
-                wanted = f"shape {list(spec.shape)}" if spec.shape is not None else f"{spec.num_values} value(s)"
-                raise ValueError(
-                    f"{key}: the model expects dtype {' or '.join(spec.dtypes)} and {wanted}, the checkpoint holds "
-                    f"{dtype} {list(shape)}. The checkpoint's expert format does not match its config."
-                )
 
 
 class ModelOptNVFP4StateDictMixin(MoESplitExpertsStateDictMixin, ExpertCheckpointLayout):
@@ -129,7 +72,7 @@ class ModelOptNVFP4StateDictMixin(MoESplitExpertsStateDictMixin, ExpertCheckpoin
             raise ValueError(f"Unsupported expert storage format: {storage_format}")
         self.expert_storage_format = storage_format
 
-    def _modelopt_nvfp4_expert_tensors(self, experts_name: str) -> dict[str, ExpertTensorSpec]:
+    def _modelopt_nvfp4_expert_tensors(self, experts_name: str) -> dict[str, CheckpointTensorSpec]:
         """Return the ModelOpt NVFP4 tensors of one layer's routed experts.
 
         Args:
@@ -140,14 +83,16 @@ class ModelOptNVFP4StateDictMixin(MoESplitExpertsStateDictMixin, ExpertCheckpoin
             [out, in / NVFP4_BLOCK_SIZE]) and ``weight_scale_2`` (one FP32 value).
         """
         projections = [name for base in _NVFP4_PROJECTIONS for name in self._nvfp4_projections(base)]
-        expected: dict[str, ExpertTensorSpec] = {}
+        expected: dict[str, CheckpointTensorSpec] = {}
         for expert in range(self.moe_config.n_routed_experts):
             for projection in projections:
                 out_dim, in_dim = self._nvfp4_expert_dims[projection]
                 name = f"{experts_name}.{expert}.{projection}"
-                expected[f"{name}.weight"] = ExpertTensorSpec(("U8", "I8"), (out_dim, in_dim // 2))
-                expected[f"{name}.weight_scale"] = ExpertTensorSpec(("F8_E4M3",), (out_dim, in_dim // NVFP4_BLOCK_SIZE))
-                expected[f"{name}.weight_scale_2"] = ExpertTensorSpec(("F32",), num_values=1)
+                expected[f"{name}.weight"] = CheckpointTensorSpec((torch.uint8, torch.int8), (out_dim, in_dim // 2))
+                expected[f"{name}.weight_scale"] = CheckpointTensorSpec(
+                    (torch.float8_e4m3fn,), (out_dim, in_dim // NVFP4_BLOCK_SIZE)
+                )
+                expected[f"{name}.weight_scale_2"] = CheckpointTensorSpec((torch.float32,), num_values=1)
         return expected
 
     @property

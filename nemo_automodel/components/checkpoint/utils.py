@@ -27,6 +27,8 @@ import torch.nn as nn
 from torch.nn.parallel import DistributedDataParallel
 from transformers.modeling_utils import _get_resolved_checkpoint_files, load_state_dict
 
+from nemo_automodel.components.checkpoint._backports.hf_utils import DTYPE_MAP, _get_safetensors_file_metadata
+from nemo_automodel.shared.checkpoint_tensor_spec import CheckpointTensorSpec
 from nemo_automodel.shared.tied_weights import (
     ensure_tied_lm_head as ensure_tied_lm_head,
 )
@@ -114,6 +116,47 @@ def get_safetensors_index_total_size(index_path: str | None) -> int | None:
 
     total_size = index.get("metadata", {}).get("total_size")
     return total_size if isinstance(total_size, int) else None
+
+
+def validate_checkpoint_tensors(checkpoint_dir: str, expected: Mapping[str, CheckpointTensorSpec]) -> None:
+    """Refuse a safetensors checkpoint whose stored tensors differ from the ones a model expects.
+
+    Only the file headers are read. The base-checkpoint load converts dtypes while it copies, so a tensor of the
+    right shape and another dtype would load without an error.
+
+    Args:
+        checkpoint_dir: Local directory with the checkpoint's ``*.safetensors`` files. A directory without
+            safetensors files is not checked.
+        expected: Required stored dtype and shape by checkpoint tensor name. Other tensors are not checked.
+
+    Raises:
+        ValueError: If an expected tensor is missing or has another dtype, shape or element count.
+    """
+    files = sorted(Path(checkpoint_dir).glob("*.safetensors"))
+    if not expected or not files:
+        return
+    found: dict[str, tuple[str, tuple[int, ...]]] = {}
+    for file_name in files:
+        with open(file_name, "rb") as stream:
+            header, _ = _get_safetensors_file_metadata(stream)
+        for key, entry in header.items():
+            if key in expected:
+                found[key] = (entry["dtype"], tuple(entry["shape"]))
+    missing = [key for key in expected if key not in found]
+    if missing:
+        raise ValueError(
+            f"{checkpoint_dir}: {len(missing)} of {len(expected)} tensors the model expects are not in the "
+            f"checkpoint; first: {missing[:3]}."
+        )
+    for key, spec in expected.items():
+        stored, shape = found[key]
+        shape_ok = shape == spec.shape if spec.shape is not None else math.prod(shape) == spec.num_values
+        if DTYPE_MAP.get(stored) not in spec.dtypes or not shape_ok:
+            dtypes = " or ".join(str(dtype) for dtype in spec.dtypes)
+            wanted = f"shape {list(spec.shape)}" if spec.shape is not None else f"{spec.num_values} value(s)"
+            raise ValueError(
+                f"{key}: the model expects dtype {dtypes} and {wanted}, the checkpoint holds {stored} {list(shape)}."
+            )
 
 
 def format_bytes(num_bytes: int) -> str:

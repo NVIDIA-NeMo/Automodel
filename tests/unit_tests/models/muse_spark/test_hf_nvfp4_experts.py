@@ -15,6 +15,7 @@ from torch.distributed.tensor import DTensor
 
 from nemo_automodel.components._peft.lora import PeftConfig, apply_lora_to_linear_modules
 from nemo_automodel.components.checkpoint.checkpointing import _get_hf_safetensors_reference_path
+from nemo_automodel.components.checkpoint.utils import validate_checkpoint_tensors
 from nemo_automodel.components.models.muse_spark.configuration_muse_spark import MuseSparkConfig
 from nemo_automodel.components.models.muse_spark.model import MuseSpark1xOmniForCausalLM
 from nemo_automodel.components.models.muse_spark.quantization import nvfp4_expert_layers
@@ -254,7 +255,7 @@ def cached_snapshot(tmp_path: Path, tensors: dict[str, torch.Tensor]) -> str:
 
 def test_checkpoint_check_accepts_the_release_layout(tmp_path: Path) -> None:
     adapter = MuseSpark1xOmniForCausalLM(nvfp4_config(), backend=tiny_backend()).state_dict_adapter
-    adapter.validate_expert_tensors(cached_snapshot(tmp_path, stacked_checkpoint()))
+    validate_checkpoint_tensors(cached_snapshot(tmp_path, stacked_checkpoint()), adapter.expected_expert_tensors())
 
 
 @pytest.mark.parametrize(
@@ -262,18 +263,28 @@ def test_checkpoint_check_accepts_the_release_layout(tmp_path: Path) -> None:
     [
         # The load copies with dtype conversion: a tensor of the right shape and another dtype would load
         # without an error. Block scales typed F32 or U8 change the weights the experts decode.
-        (1, "down_proj", torch.zeros(EXPERTS, EXPERT_DIM, INTER // 2, dtype=torch.int32), "expects dtype U8"),
-        (1, "down_proj_weight_scale", torch.zeros(EXPERTS, EXPERT_DIM, INTER // 16), "expects dtype F8_E4M3"),
+        (1, "down_proj", torch.zeros(EXPERTS, EXPERT_DIM, INTER // 2, dtype=torch.int32), "expects dtype torch.uint8"),
+        (
+            1,
+            "down_proj_weight_scale",
+            torch.zeros(EXPERTS, EXPERT_DIM, INTER // 16),
+            "expects dtype torch.float8_e4m3fn",
+        ),
         (
             1,
             "down_proj_weight_scale",
             torch.zeros(EXPERTS, EXPERT_DIM, INTER // 16, dtype=torch.uint8),
-            "expects dtype F8_E4M3",
+            "expects dtype torch.float8_e4m3fn",
         ),
         (1, "gate_up_proj_weight_scale_2", torch.ones(EXPERTS), "8 value"),
         (1, "down_proj_weight_scale_2", None, "are not in the checkpoint"),
         # Unquantized experts in a layer the quantization config makes NVFP4.
-        (2, "gate_up_proj", torch.zeros(EXPERTS, 2 * INTER, EXPERT_DIM, dtype=torch.bfloat16), "expects dtype U8"),
+        (
+            2,
+            "gate_up_proj",
+            torch.zeros(EXPERTS, 2 * INTER, EXPERT_DIM, dtype=torch.bfloat16),
+            "expects dtype torch.uint8",
+        ),
     ],
 )
 def test_checkpoint_check_rejects_packed_expert_tensors_the_model_does_not_expect(
@@ -286,7 +297,7 @@ def test_checkpoint_check_rejects_packed_expert_tensors_the_model_does_not_expec
         tensors[HF_LAYER.format(layer) + suffix] = replacement
     adapter = MuseSpark1xOmniForCausalLM(nvfp4_config(), backend=tiny_backend()).state_dict_adapter
     with pytest.raises(ValueError, match=match):
-        adapter.validate_expert_tensors(cached_snapshot(tmp_path, tensors))
+        validate_checkpoint_tensors(cached_snapshot(tmp_path, tensors), adapter.expected_expert_tensors())
 
 
 def lora_model(

@@ -23,7 +23,8 @@ from nemo_automodel.components.checkpoint.state_dict_adapter import StateDictAda
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.nemotron_v3.quantization import nvfp4_expert_layers
 from nemo_automodel.components.moe.config import MoEConfig
-from nemo_automodel.components.moe.nvfp4_state_dict import ExpertTensorSpec, ModelOptNVFP4StateDictMixin
+from nemo_automodel.components.moe.nvfp4_state_dict import ModelOptNVFP4StateDictMixin
+from nemo_automodel.shared.checkpoint_tensor_spec import CheckpointTensorSpec
 
 logger = logging.getLogger(__name__)
 
@@ -114,9 +115,9 @@ class NemotronV3StateDictAdapter(ModelOptNVFP4StateDictMixin, StateDictAdapter):
             "model.layers.{}.mixer.experts.{}.down_proj.weight": "model.layers.{}.mixer.experts.down_projs",
         }
 
-    def expected_expert_tensors(self) -> dict[str, ExpertTensorSpec]:
+    def expected_expert_tensors(self) -> dict[str, CheckpointTensorSpec]:
         """Return the packed expert tensors of the layers the checkpoint's quantization config makes NVFP4."""
-        expected: dict[str, ExpertTensorSpec] = {}
+        expected: dict[str, CheckpointTensorSpec] = {}
         for layer in nvfp4_expert_layers(self.config):
             expected.update(self._modelopt_nvfp4_expert_tensors(f"backbone.layers.{layer}.mixer.experts"))
         return expected

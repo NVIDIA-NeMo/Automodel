@@ -54,6 +54,7 @@ from nemo_automodel.components.checkpoint.checkpointing import (
     _maybe_adapt_state_dict_to_hf,
 )
 from nemo_automodel.components.checkpoint.stateful_wrappers import validate_peft_trainable_modules
+from nemo_automodel.components.checkpoint.utils import validate_checkpoint_tensors
 from nemo_automodel.components.distributed.config import (
     DDPConfig,
     DistributedStrategyConfig,
@@ -762,12 +763,14 @@ def apply_model_infrastructure(
     # Experts that hold packed NVFP4 placeholders (te_nvfp4.resident_weights, or built by the model for an
     # NVFP4 checkpoint) are filled by the base load with the checkpoint packed expert tensors, unchanged. The
     # tensors are checked in the directory the load reads: a local path, or the cached snapshot of a Hub ID.
-    prepare_nvfp4_expert_load(
-        model,
+    expected_expert_tensors = prepare_nvfp4_expert_load(model)
+    base_checkpoint_dir = (
         _get_hf_safetensors_reference_path(cache_dir, pretrained_model_name_or_path)
         if pretrained_model_name_or_path and load_base_model
-        else None,
+        else None
     )
+    if base_checkpoint_dir is not None:
+        validate_checkpoint_tensors(base_checkpoint_dir, expected_expert_tensors)
 
     # Inject TE attention into HF models when requested.
     # Done after PEFT (so projection shapes are final) and before sharding

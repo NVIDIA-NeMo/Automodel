@@ -23,12 +23,12 @@ from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.nemotron_v3.model import NemotronHForCausalLM
 from nemo_automodel.components.models.nemotron_v3.quantization import ModelOptLinear
 from nemo_automodel.components.moe.experts import GroupedExperts, GroupedExpertsDeepEP
-from nemo_automodel.components.moe.nvfp4_state_dict import ExpertTensorSpec
 from nemo_automodel.components.moe.quantized_experts import (
     GroupedExpertsDeepEPNVFP4,
     GroupedExpertsNVFP4,
     packed_expert_parameters,
 )
+from nemo_automodel.shared.checkpoint_tensor_spec import CheckpointTensorSpec
 from tests.unit_tests.models.nemotron_v3.test_nemotron_v3_model import MockNemotronV3Config
 
 
@@ -88,9 +88,13 @@ def test_mixed_checkpoint_builds_packed_experts_and_names_their_checkpoint_tenso
     hidden, inter = model.config.hidden_size, model.config.moe_intermediate_size
     assert len(expected) == 4 * 2 * 3
     prefix = "backbone.layers.0.mixer.experts.3.up_proj"
-    assert expected[f"{prefix}.weight"] == ExpertTensorSpec(dtypes=("U8", "I8"), shape=(inter, hidden // 2))
-    assert expected[f"{prefix}.weight_scale"] == ExpertTensorSpec(dtypes=("F8_E4M3",), shape=(inter, hidden // 16))
-    assert expected[f"{prefix}.weight_scale_2"] == ExpertTensorSpec(dtypes=("F32",), num_values=1)
+    assert expected[f"{prefix}.weight"] == CheckpointTensorSpec(
+        dtypes=(torch.uint8, torch.int8), shape=(inter, hidden // 2)
+    )
+    assert expected[f"{prefix}.weight_scale"] == CheckpointTensorSpec(
+        dtypes=(torch.float8_e4m3fn,), shape=(inter, hidden // 16)
+    )
+    assert expected[f"{prefix}.weight_scale_2"] == CheckpointTensorSpec(dtypes=(torch.float32,), num_values=1)
     # An unquantized checkpoint: unquantized experts, and no tensor the load has to find packed.
     unquantized = _model("torch", quantized=False)
     assert type(unquantized.model.layers["0"].mixer.experts) is GroupedExperts

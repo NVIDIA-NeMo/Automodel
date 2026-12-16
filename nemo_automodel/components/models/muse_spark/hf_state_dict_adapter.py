@@ -14,8 +14,9 @@ from torch.distributed.tensor import DTensor, Partial, Replicate
 from nemo_automodel.components.models.muse_spark.quantization import nvfp4_expert_layers
 from nemo_automodel.components.models.muse_spark.state_dict_adapter import MuseSparkStateDictAdapter
 from nemo_automodel.components.moe import state_dict_utils
-from nemo_automodel.components.moe.nvfp4_state_dict import ExpertCheckpointLayout, ExpertTensorSpec
+from nemo_automodel.components.moe.nvfp4_state_dict import ExpertCheckpointLayout
 from nemo_automodel.components.quantization.nvfp4 import NVFP4_BLOCK_SIZE
+from nemo_automodel.shared.checkpoint_tensor_spec import CheckpointTensorSpec
 
 _TEXT_SUFFIXES = {
     "self_attn.pre_qkv_proj_norm.weight": "input_layernorm.weight",
@@ -206,25 +207,25 @@ class MuseSparkHFStateDictAdapter(MuseSparkStateDictAdapter, ExpertCheckpointLay
         if storage_format != "nvfp4":
             raise NotImplementedError(f"Muse Spark Open has no {storage_format} expert checkpoint")
 
-    def expected_expert_tensors(self) -> dict[str, ExpertTensorSpec]:
+    def expected_expert_tensors(self) -> dict[str, CheckpointTensorSpec]:
         """Return the stacked packed tensors of the layers the checkpoint's quantization config makes NVFP4.
 
-        Per projection: ``U8`` codes [experts, out, in / 2], ``F8_E4M3`` block scales
-        [experts, out, in / NVFP4_BLOCK_SIZE] and ``F32`` projection scales (two per expert for the fused
+        Per projection: uint8 codes [experts, out, in / 2], E4M3 block scales
+        [experts, out, in / NVFP4_BLOCK_SIZE] and FP32 projection scales (two per expert for the fused
         gate/up projection, one for the down projection).
         """
         config = self.config
         experts, inner, latent = config.num_local_experts, config.moe_intermediate_size, config.expert_hidden_size
         dims = {"gate_up_proj": (2 * inner, latent, 2 * experts), "down_proj": (latent, inner, experts)}
-        expected: dict[str, ExpertTensorSpec] = {}
+        expected: dict[str, CheckpointTensorSpec] = {}
         for layer in nvfp4_expert_layers(config):
             for projection, (out_dim, in_dim, scale_count) in dims.items():
                 name = f"model.language_model.layers.{layer}.mlp.experts.{projection}"
-                expected[name] = ExpertTensorSpec(("U8",), (experts, out_dim, in_dim // 2))
-                expected[f"{name}_weight_scale"] = ExpertTensorSpec(
-                    ("F8_E4M3",), (experts, out_dim, in_dim // NVFP4_BLOCK_SIZE)
+                expected[name] = CheckpointTensorSpec((torch.uint8,), (experts, out_dim, in_dim // 2))
+                expected[f"{name}_weight_scale"] = CheckpointTensorSpec(
+                    (torch.float8_e4m3fn,), (experts, out_dim, in_dim // NVFP4_BLOCK_SIZE)
                 )
-                expected[f"{name}_weight_scale_2"] = ExpertTensorSpec(("F32",), num_values=scale_count)
+                expected[f"{name}_weight_scale_2"] = CheckpointTensorSpec((torch.float32,), num_values=scale_count)
         return expected
 
     def _rows_per_scale(self, native_key: str) -> int:

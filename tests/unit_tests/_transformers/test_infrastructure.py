@@ -645,8 +645,9 @@ def test_nvfp4_resident_experts_on_part_of_the_job_pass_the_topology_check() -> 
         patch(f"{_INFRA_MODULE}.get_world_size_safe", return_value=4),
         patch(f"{_INFRA_MODULE}.Checkpointer"),
         patch(f"{_INFRA_MODULE}._get_hf_safetensors_reference_path", return_value="/cache/snapshot") as resolve,
+        patch(f"{_INFRA_MODULE}.prepare_nvfp4_expert_load") as prepare,
         # The step that follows the topology check.
-        patch(f"{_INFRA_MODULE}.prepare_nvfp4_expert_load", side_effect=RuntimeError("check passed")) as prepare,
+        patch(f"{_INFRA_MODULE}.validate_checkpoint_tensors", side_effect=RuntimeError("check passed")) as validate,
     ):
         model = _nvfp4_resident_model()
         with pytest.raises(RuntimeError, match="check passed"):
@@ -661,7 +662,8 @@ def test_nvfp4_resident_experts_on_part_of_the_job_pass_the_topology_check() -> 
             )
     # The expert tensors are checked in the directory the base load reads: a Hub ID resolves to its snapshot.
     resolve.assert_called_once_with("/cache", "test/model")
-    prepare.assert_called_once_with(model, "/cache/snapshot")
+    prepare.assert_called_once_with(model)
+    validate.assert_called_once_with("/cache/snapshot", prepare.return_value)
 
 
 def _run_apply_model_infrastructure(*, is_meta_device, load_base_model, model_wrapper=None):

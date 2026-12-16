@@ -24,7 +24,8 @@ from nemo_automodel.components.models.beam.quantization import nvfp4_expert_laye
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.qwen3_moe.state_dict_adapter import Qwen3MoeStateDictAdapter
 from nemo_automodel.components.moe.config import MoEConfig
-from nemo_automodel.components.moe.nvfp4_state_dict import ExpertTensorSpec, ModelOptNVFP4StateDictMixin
+from nemo_automodel.components.moe.nvfp4_state_dict import ModelOptNVFP4StateDictMixin
+from nemo_automodel.shared.checkpoint_tensor_spec import CheckpointTensorSpec
 
 if TYPE_CHECKING:
     from nemo_automodel.components.models.beam.config import BeamConfig
@@ -88,9 +89,9 @@ class BeamStateDictAdapter(ModelOptNVFP4StateDictMixin, Qwen3MoeStateDictAdapter
         self.expert_storage_format = "bf16"
         self.set_expert_storage_format(expert_storage_format)
 
-    def expected_expert_tensors(self) -> dict[str, ExpertTensorSpec]:
+    def expected_expert_tensors(self) -> dict[str, CheckpointTensorSpec]:
         """Return the packed expert tensors of the layers the checkpoint's quantization config makes NVFP4."""
-        expected: dict[str, ExpertTensorSpec] = {}
+        expected: dict[str, CheckpointTensorSpec] = {}
         for layer in nvfp4_expert_layers(self.config):
             expected.update(self._modelopt_nvfp4_expert_tensors(f"model.layers.{layer}.mlp.experts"))
         return expected

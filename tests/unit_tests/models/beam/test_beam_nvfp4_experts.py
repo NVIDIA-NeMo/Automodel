@@ -28,6 +28,7 @@ from nemo_automodel.components.checkpoint.checkpointing import (
     to_empty_parameters_only,
 )
 from nemo_automodel.components.checkpoint.config import CheckpointingConfig
+from nemo_automodel.components.checkpoint.utils import validate_checkpoint_tensors
 from nemo_automodel.components.models.beam.config import BeamConfig
 from nemo_automodel.components.models.beam.model import BeamForCausalLM, beam_moe_config
 from nemo_automodel.components.models.beam.quantization import nvfp4_expert_layers
@@ -294,7 +295,7 @@ def _nvfp4_model(beam_config, lora: bool) -> BeamForCausalLM:
             for layer in model.model.layers.values():
                 if hasattr(layer.mlp, "experts"):
                     layer.mlp.experts = patch_moe_module(layer.mlp.experts, dim=8, alpha=16)
-        prepare_nvfp4_expert_load(model, None)
+        prepare_nvfp4_expert_load(model)
     assert model.state_dict_adapter.expert_storage_format == "nvfp4"
     for layer in MOE_LAYERS:
         experts = model.model.layers[str(layer)].mlp.experts
@@ -437,7 +438,7 @@ def test_checkpointer_loads_nvfp4_experts_through_the_base_load(
     save_file(checkpoint, str(checkpoint_dir / "model.safetensors"))
     model = _nvfp4_model(beam_config, lora=lora)
     # The loader compares the checkpoint's expert tensors with what the model built for them.
-    model.state_dict_adapter.validate_expert_tensors(str(checkpoint_dir))
+    validate_checkpoint_tensors(str(checkpoint_dir), model.state_dict_adapter.expected_expert_tensors())
     if route == "dcp":
         monkeypatch.setenv("WORLD_SIZE", "8")
     _materialize(model)
@@ -502,10 +503,8 @@ def test_base_load_refuses_a_floating_point_checkpoint(beam_config, tmp_path):
         moe_mesh=None,
     )
     # The check that runs before the load reports the block scales the config promises.
-    with pytest.raises(
-        ValueError, match="144 of 216 routed-expert tensors the model expects are not in the checkpoint"
-    ):
-        model.state_dict_adapter.validate_expert_tensors(str(checkpoint_dir))
+    with pytest.raises(ValueError, match="144 of 216 tensors the model expects are not in the checkpoint"):
+        validate_checkpoint_tensors(str(checkpoint_dir), model.state_dict_adapter.expected_expert_tensors())
     # The load itself refuses as well: the block scales of the packed weights are not in the checkpoint.
     with pytest.raises(RuntimeError, match="NVFP4 expert tensors missing from checkpoint"):
         checkpointer.load_model(model, model_path=str(checkpoint_dir), is_init_step=True)
@@ -551,12 +550,20 @@ def test_unsupported_quantization_configs_are_refused(beam_config):
     "key,replacement,match",
     [
         # The load copies with dtype conversion: these would otherwise load without an error.
-        ("model.layers.1.mlp.experts.0.gate_proj.weight", torch.zeros(32, 64, dtype=torch.bfloat16), "U8 or I8"),
-        ("model.layers.2.mlp.experts.3.down_proj.weight_scale", torch.zeros(64, 2), "expects dtype F8_E4M3"),
+        (
+            "model.layers.1.mlp.experts.0.gate_proj.weight",
+            torch.zeros(32, 64, dtype=torch.bfloat16),
+            "torch.uint8 or torch.int8",
+        ),
+        (
+            "model.layers.2.mlp.experts.3.down_proj.weight_scale",
+            torch.zeros(64, 2),
+            "expects dtype torch.float8_e4m3fn",
+        ),
         (
             "model.layers.2.mlp.experts.3.down_proj.weight_scale",
             torch.zeros(64, 2, dtype=torch.uint8),
-            "expects dtype F8_E4M3",
+            "expects dtype torch.float8_e4m3fn",
         ),
         ("model.layers.3.mlp.experts.7.up_proj.weight_scale_2", torch.ones(2), "1 value"),
         ("model.layers.3.mlp.experts.7.up_proj.weight_scale", None, "are not in the checkpoint"),
@@ -579,7 +586,11 @@ def test_checkpoint_tensors_that_contradict_the_config_are_refused(
         _nvfp4_config(beam_config), beam_moe_config(beam_config, torch.float32), _nvfp4_backend()
     )
     save_file(dict(nvfp4_checkpoint[1]), str(snapshot / "model.safetensors"))
-    adapter.validate_expert_tensors(_get_hf_safetensors_reference_path(str(tmp_path), "org/beam-tiny"))
+    validate_checkpoint_tensors(
+        _get_hf_safetensors_reference_path(str(tmp_path), "org/beam-tiny"), adapter.expected_expert_tensors()
+    )
     save_file(checkpoint, str(snapshot / "model.safetensors"))
     with pytest.raises(ValueError, match=match):
-        adapter.validate_expert_tensors(_get_hf_safetensors_reference_path(str(tmp_path), "org/beam-tiny"))
+        validate_checkpoint_tensors(
+            _get_hf_safetensors_reference_path(str(tmp_path), "org/beam-tiny"), adapter.expected_expert_tensors()
+        )
