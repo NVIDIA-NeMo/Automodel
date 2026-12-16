@@ -15,7 +15,6 @@
 
 """Exercise checkpoint load transport with CUDA DTensors on at most two GPUs."""
 
-import socket
 from datetime import timedelta
 from pathlib import Path
 
@@ -30,12 +29,12 @@ from torch.distributed.tensor import DTensor, Shard
 from nemo_automodel.components.checkpoint.config import CheckpointingConfig
 
 
-def _worker(rank: int, world_size: int, port: int, root: str, use_gloo: bool) -> None:
+def _worker(rank: int, world_size: int, rendezvous: str, root: str, use_gloo: bool) -> None:
     """Load known parameter shards twice and verify the caller's group survives close."""
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=f"file://{rendezvous}",
         rank=rank,
         world_size=world_size,
         timeout=timedelta(seconds=120),
@@ -95,7 +94,6 @@ def test_load_metadata_transport(tmp_path: Path, world_size: int, use_gloo: bool
     """Changing the planning backend must preserve every loaded weight and group ownership."""
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"requires {world_size} CUDA GPUs")
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_worker, args=(world_size, port, str(tmp_path), use_gloo), nprocs=world_size, join=True)
+    mp.spawn(
+        _worker, args=(world_size, str(tmp_path / "rendezvous"), str(tmp_path), use_gloo), nprocs=world_size, join=True
+    )

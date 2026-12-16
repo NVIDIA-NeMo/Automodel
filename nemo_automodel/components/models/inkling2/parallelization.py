@@ -26,6 +26,7 @@ from nemo_automodel.components.distributed.config import FSDP2Config
 from nemo_automodel.components.distributed.mesh import MeshContext
 from nemo_automodel.components.distributed.mesh_utils import get_flat_mesh
 from nemo_automodel.components.distributed.parallelizer import ModelParallelizer
+from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
 
 FP32_MODULES = (
     "attn_query",
@@ -44,12 +45,14 @@ def _is_fp32_module_name(name: str) -> bool:
 
     Args:
         name: Module name relative to the module being sharded; activation
-            checkpoint wrappers add a ``_checkpoint_wrapped_module`` segment.
+            checkpoint wrappers add ``_checkpoint_wrapped_module`` segments
+            (including between ``mlp`` and ``gate`` under submodule AC).
 
     Returns:
-        True when the name equals or ends with an ``FP32_MODULES`` entry.
+        True when the canonical name equals or ends with an ``FP32_MODULES`` entry.
     """
-    return any(name == suffix or name.endswith("." + suffix) for suffix in FP32_MODULES)
+    canonical = canonical_parameter_fqn(name)
+    return any(canonical == suffix or canonical.endswith("." + suffix) for suffix in FP32_MODULES)
 
 
 def iter_fp32_islands(module: nn.Module, owned: set[nn.Parameter]) -> Iterator[nn.Module]:
@@ -142,7 +145,7 @@ class Inkling2Parallelizer(ModelParallelizer):
         ):
             raise ValueError("Inkling2 FSDP compute requires float32 or bfloat16")
         from .attention import Inkling2Attention
-        from .layers import ShortConvolution
+        from .layers import Inkling2MoE, ShortConvolution
         from .model import Inkling2ForCausalLM
 
         if not isinstance(model, Inkling2ForCausalLM):
@@ -151,7 +154,7 @@ class Inkling2Parallelizer(ModelParallelizer):
         cp_mesh = device_mesh["cp"] if device_mesh is not None and "cp" in (device_mesh.mesh_dim_names or ()) else None
         model.cp_mesh = cp_mesh if cp_mesh is not None and cp_mesh.size() > 1 else None
         for module in model.modules():
-            if isinstance(module, (Inkling2Attention, ShortConvolution)):
+            if isinstance(module, (Inkling2Attention, ShortConvolution, Inkling2MoE)):
                 module.cp_mesh = model.cp_mesh
         from .vision import Inkling2VisionEncoder
 

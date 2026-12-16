@@ -19,6 +19,7 @@ from torch.nn import functional as F
 from nemo_automodel.components.models.nemotron_omni.model import (
     NemotronOmniForConditionalGeneration,
     VisionProjector,
+    _has_vision_final_layernorm,
 )
 
 
@@ -205,3 +206,48 @@ def test_video_encoder_error_restores_mode_and_image_projection(legacy: bool, tr
     assert model.vision_model.training is training
     if legacy:
         assert model.vision_model.radio_model.model.patch_generator.embedder is model.vision_model.image_projection
+
+
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [
+        (SimpleNamespace(architectures=["NemotronH_Omni_Reasoning_V3"]), True),
+        (SimpleNamespace(architectures=["SomeOtherArchitecture"]), False),
+        (SimpleNamespace(architectures=None), False),
+        # An explicit flag wins over the architecture name in both directions.
+        (SimpleNamespace(architectures=["NemotronH_Omni_Reasoning_V3"], vision_final_layernorm=False), False),
+        (SimpleNamespace(architectures=["SomeOtherArchitecture"], vision_final_layernorm=True), True),
+    ],
+)
+def test_vision_final_layernorm_follows_explicit_config_flag(config: SimpleNamespace, expected: bool) -> None:
+    assert _has_vision_final_layernorm(config) is expected
+
+
+class _LanguageModelStub(nn.Module):
+    """Stand in for the language model, which the vision projector does not depend on."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.model = SimpleNamespace(moe_config=None)
+
+
+def test_model_builds_no_vision_final_layernorm_when_the_config_disables_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A V3 config with ``vision_final_layernorm: False`` gets a projector without the norm."""
+    from nemo_automodel.components.models.common import BackendConfig
+    from nemo_automodel.components.models.nemotron_omni import model as omni_model
+
+    monkeypatch.setattr(omni_model, "NemotronV3ForCausalLM", lambda *args, **kwargs: _LanguageModelStub())
+    monkeypatch.setattr(omni_model.AutoModel, "from_config", lambda *args, **kwargs: nn.Identity())
+    config = SimpleNamespace(
+        architectures=["NemotronH_Omni_Reasoning_V3"],
+        vision_final_layernorm=False,
+        llm_config=SimpleNamespace(hidden_size=8, num_hidden_layers=1, vocab_size=16, torch_dtype="float32"),
+        vision_config=SimpleNamespace(layer_norm_eps=1e-6),
+        vit_hidden_size=4,
+        projector_hidden_size=12,
+    )
+
+    model = NemotronOmniForConditionalGeneration(config, backend=BackendConfig(enable_hf_state_dict_adapter=False))
+
+    assert model.vision_projector.vision_final_layernorm is None
+    assert not any("vision_final_layernorm" in name for name in model.state_dict())

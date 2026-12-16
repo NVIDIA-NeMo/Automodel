@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import torch
@@ -53,6 +53,11 @@ class Qwen3_8_FlashNextCPContext:
             ``[num_docs + 1]`` for a THD batch of one row. The final boundary
             may be smaller than the padded global length; the remaining tail
             is CP padding that belongs to no document.
+        global_cu_seqlens_cpu: CPU copy of ``global_cu_seqlens`` with shape
+            ``[num_docs + 1]``, derived once when the context is built. The
+            GatedDeltaNet and QSA layers plan their segments and routes on
+            the host from it, so they do not read the device tensor in every
+            layer call.
     """
 
     group: dist.ProcessGroup | None
@@ -63,6 +68,7 @@ class Qwen3_8_FlashNextCPContext:
     local_sequence_start: int
     local_sequence_length: int
     global_cu_seqlens: torch.Tensor | None = None
+    global_cu_seqlens_cpu: torch.Tensor | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         """Validate the replicated metadata and contiguous rank mapping."""
@@ -121,6 +127,12 @@ class Qwen3_8_FlashNextCPContext:
                     "Qwen3.8-Flash-Next CP global_cu_seqlens must start at 0, be strictly increasing, and end at or "
                     f"before the padded global length {expected_global_length}; got last={int(boundaries[-1])}"
                 )
+            if self.global_cu_seqlens_cpu is not None and (
+                self.global_cu_seqlens_cpu.device.type != "cpu" or self.global_cu_seqlens_cpu.shape != boundaries.shape
+            ):
+                raise ValueError("Qwen3.8-Flash-Next CP global_cu_seqlens_cpu must be a CPU copy of global_cu_seqlens")
+        elif self.global_cu_seqlens_cpu is not None:
+            raise ValueError("Qwen3.8-Flash-Next CP global_cu_seqlens_cpu needs global_cu_seqlens")
 
     @property
     def global_sequence_length(self) -> int:
@@ -245,10 +257,11 @@ def shard_batch_for_qwen3_8_flash_next_cp(
     )
     packed_cu_seqlens = batch.pop("cu_seqlens", None)
     loader_seq_lens = batch.pop("seq_lens", None)
-    batch.pop("seq_lens_padded", None)
+    loader_seq_lens_padded = batch.pop("seq_lens_padded", None)
     if packed_cu_seqlens is None and loader_seq_lens is not None:
         packed_cu_seqlens = packed_boundaries_from_seq_lens(
             loader_seq_lens,
+            seq_lens_padded=loader_seq_lens_padded,
             total_tokens=batch["input_ids"].shape[1],
         )
     supported_packed_keys = {"cu_seqlens", "seq_lens", "seq_lens_padded"}
@@ -362,6 +375,7 @@ def shard_batch_for_qwen3_8_flash_next_cp(
         local_sequence_start=local_sequence_start,
         local_sequence_length=local_sequence_length,
         global_cu_seqlens=packed_cu_seqlens,
+        global_cu_seqlens_cpu=None if packed_cu_seqlens is None else packed_cu_seqlens.detach().cpu(),
     )
     return (
         ctx_factory,
@@ -468,26 +482,39 @@ def qwen3_8_flash_next_cp_left_halo(
 def packed_boundaries_from_seq_lens(
     seq_lens: torch.Tensor,
     *,
+    seq_lens_padded: torch.Tensor | None = None,
     total_tokens: int | None = None,
     sentinel: int = -1000,
 ) -> torch.Tensor:
     """Convert loader ``seq_lens`` metadata to physical document boundaries.
 
-    The THD packer concatenates documents contiguously and pads only the pack
-    tail, so physical boundaries follow the REAL lengths (``seq_lens``); the
-    loader's ``seq_lens_padded`` is TE-specific virtual-layout metadata and
-    must not be used for physical offsets. When ``total_tokens`` exceeds the
-    packed length, the trailing pack padding becomes its own segment so pad
-    tokens never join a real document.
+    The pack must hold its documents contiguously, with padding only at the
+    pack tail, so physical boundaries follow the real lengths (``seq_lens``).
+    A pack whose documents are padded inside the pack
+    (``packed_sequence.pad_to_multiple_of`` above one) is rejected. When
+    ``total_tokens`` exceeds the packed length, the trailing pack padding
+    becomes its own segment so pad tokens never join a real document.
 
     Args:
         seq_lens: Real per-document lengths ``[num_docs]`` or ``[1, num_docs]``.
+        seq_lens_padded: Optional physical per-document spans of the same shape.
+            Only the last document of a row may be longer than its real length.
         total_tokens: Physical row length including trailing pack padding.
         sentinel: Filler value marking unused length slots.
 
     Returns:
         int64 boundaries ``[num_docs (+1 pad segment) + 1]`` starting at zero.
     """
+    if seq_lens_padded is not None:
+        real = seq_lens.reshape(-1, seq_lens.shape[-1])
+        spans = seq_lens_padded.reshape(real.shape)
+        followed = real[:, 1:] != sentinel
+        padded_documents = int((spans[:, :-1] != real[:, :-1])[followed].sum())
+        if padded_documents:
+            raise NotImplementedError(
+                "Qwen3.8-Flash-Next packed sequences require contiguous documents, but seq_lens_padded pads "
+                f"{padded_documents} documents inside the pack; set packed_sequence.pad_to_multiple_of to 1"
+            )
     widths = seq_lens.reshape(-1).to(dtype=torch.long)
     widths = widths[widths != sentinel]
     if widths.numel() == 0 or bool((widths <= 0).any()):

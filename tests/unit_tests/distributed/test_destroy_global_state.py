@@ -14,6 +14,10 @@
 
 """Unit tests for ``destroy_global_state`` DeepEP-aware teardown ordering."""
 
+import os
+
+import pytest
+
 import nemo_automodel.components.distributed.init_utils as init_utils
 import nemo_automodel.components.moe.megatron.fused_a2a as fused_a2a
 
@@ -77,3 +81,77 @@ def test_initialize_distributed_already_initialized(monkeypatch):
     assert dist_info.world_size == 1
     assert dist_info.device == init_utils.torch.device("cpu")
     assert dist_info.is_main is True
+
+
+def _capture_nccl2_env_at_process_group_creation(monkeypatch) -> list[str | None]:
+    """Stub out process-group creation and record the backend selector it would have seen."""
+    seen: list[str | None] = []
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    monkeypatch.setenv("RANK", "1")
+    monkeypatch.setattr(init_utils.torch.distributed, "is_initialized", lambda: False)
+    monkeypatch.setattr(init_utils.torch.cuda, "device_count", lambda: 0)
+    monkeypatch.setattr(
+        init_utils.torch.distributed,
+        "init_process_group",
+        lambda **kwargs: seen.append(os.environ.get("TORCH_DIST_USE_NCCL2")),
+    )
+    monkeypatch.setattr(init_utils.torch.distributed, "barrier", lambda **kwargs: None)
+    monkeypatch.setattr(init_utils.torch.distributed, "get_rank", lambda: 1)
+    monkeypatch.setattr(init_utils.torch.distributed, "get_world_size", lambda: 2)
+    monkeypatch.setattr(init_utils.atexit, "register", lambda fn: fn)
+    return seen
+
+
+def test_initialize_distributed_selects_legacy_backend_by_default(monkeypatch):
+    # setenv then delenv so monkeypatch restores the variable after the test.
+    monkeypatch.setenv("TORCH_DIST_USE_NCCL2", "placeholder")
+    monkeypatch.delenv("TORCH_DIST_USE_NCCL2")
+    seen = _capture_nccl2_env_at_process_group_creation(monkeypatch)
+
+    init_utils.initialize_distributed(backend="nccl")
+
+    assert seen == ["0"]
+
+
+def test_initialize_distributed_keeps_nccl2_when_legacy_nccl_is_false(monkeypatch):
+    monkeypatch.setenv("TORCH_DIST_USE_NCCL2", "placeholder")
+    monkeypatch.delenv("TORCH_DIST_USE_NCCL2")
+    seen = _capture_nccl2_env_at_process_group_creation(monkeypatch)
+
+    init_utils.initialize_distributed(backend="nccl", legacy_nccl=False)
+
+    assert seen == [None]
+    assert "TORCH_DIST_USE_NCCL2" not in os.environ
+
+
+def test_initialize_distributed_legacy_nccl_keeps_explicit_environment_value(monkeypatch):
+    monkeypatch.setenv("TORCH_DIST_USE_NCCL2", "1")
+    seen = _capture_nccl2_env_at_process_group_creation(monkeypatch)
+
+    init_utils.initialize_distributed(backend="nccl", legacy_nccl=True)
+
+    assert seen == ["1"]
+
+
+def test_initialize_distributed_keeps_one_triton_cache_for_all_local_gpus(monkeypatch, tmp_path):
+    inductor_cache_dirs = pytest.importorskip("torch._inductor.runtime.cache_dir_utils")
+    monkeypatch.setenv("TRITON_HOME", str(tmp_path))
+    monkeypatch.setenv("TRITON_CACHE_DIR", "placeholder")
+    monkeypatch.delenv("TRITON_CACHE_DIR")
+    _capture_nccl2_env_at_process_group_creation(monkeypatch)
+
+    init_utils.initialize_distributed(backend="nccl")
+
+    triton_default = os.path.join(str(tmp_path), ".triton", "cache")
+    assert os.environ["TRITON_CACHE_DIR"] == triton_default
+    # Without the pinned value, torch.compile would give each GPU its own directory.
+    assert inductor_cache_dirs.triton_cache_dir(0) == inductor_cache_dirs.triton_cache_dir(5) == triton_default
+
+
+def test_initialize_distributed_keeps_explicit_triton_cache_dir(monkeypatch, tmp_path):
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "shared"))
+    _capture_nccl2_env_at_process_group_creation(monkeypatch)
+
+    init_utils.initialize_distributed(backend="nccl")
+
+    assert os.environ["TRITON_CACHE_DIR"] == str(tmp_path / "shared")

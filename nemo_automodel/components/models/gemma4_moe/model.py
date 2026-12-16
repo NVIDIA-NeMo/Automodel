@@ -1053,7 +1053,6 @@ class Gemma4ForConditionalGeneration(
     (NeMo GroupedExperts + Gemma4Gate).  Otherwise falls through to vanilla HF.
     """
 
-    @property
     def packed_metadata_entry_module(self) -> nn.Module:
         """Prepare packed masks before this model applies its vision policy."""
         return self
@@ -1242,6 +1241,12 @@ class Gemma4ForConditionalGeneration(
             for sub_cfg in vars(config).values():
                 if sub_cfg is not config and hasattr(sub_cfg, "torch_dtype"):
                     sub_cfg.torch_dtype = top_dtype
+
+        # Gemma's audio tower implements chunked local attention in eager mode only.
+        # An inherited SDPA request would otherwise trigger a model-wide eager retry,
+        # bypassing the text tower's SDPA-based context-parallel ring.
+        if config.audio_config is not None and config.audio_config._attn_implementation == "sdpa":
+            config.audio_config._attn_implementation = "eager"
 
         # Initialize the HF parent (creates self.model, self.lm_head, vision tower, etc.)
         super().__init__(config)

@@ -1,4 +1,5 @@
 # Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+# Copyright 2025 The Qwen team, Alibaba Group and the HuggingFace Inc. team. All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -12,15 +13,32 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Qwen3-Omni-MoE Thinker on the NeMo MoE text backbone.
+
+``Qwen3OmniMoeThinkerForConditionalGeneration.get_audio_features``,
+``get_placeholder_mask``, ``get_image_features`` and ``get_video_features`` are
+adapted from the methods of the same names on ``Qwen3OmniMoeThinkerModel`` in
+Hugging Face Transformers (Apache-2.0), release v5.22.2, commit
+6d195c6262a0ac2ef44f7b9a308617562286ff45, file
+src/transformers/models/qwen3_omni_moe/modeling_qwen3_omni_moe.py:
+https://github.com/huggingface/transformers/blob/6d195c6262a0ac2ef44f7b9a308617562286ff45/src/transformers/models/qwen3_omni_moe/modeling_qwen3_omni_moe.py
+"""
+
 from dataclasses import dataclass
 from typing import Any, Union
 
 import torch
 import torch.nn as nn
-from transformers.modeling_outputs import CausalLMOutputWithPast
+from transformers.modeling_outputs import BaseModelOutputWithPooling, CausalLMOutputWithPast
 from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import (
+    Qwen3OmniMoeAudioEncoderConfig,
     Qwen3OmniMoeTextConfig,
     Qwen3OmniMoeThinkerConfig,
+    Qwen3OmniMoeVisionEncoderConfig,
+)
+from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import BaseModelOutputWithDeepstackFeatures
+from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import (
+    Qwen3OmniMoeAudioEncoder as HFQwen3OmniMoeAudioEncoder,
 )
 from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import (
     Qwen3OmniMoeThinkerForConditionalGeneration as HFQwen3OmniMoeThinkerForConditionalGeneration,
@@ -28,6 +46,11 @@ from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import (
 from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import (
     Qwen3OmniMoeThinkerTextRotaryEmbedding as HFQwen3OmniMoeThinkerTextRotaryEmbedding,
 )
+from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import (
+    Qwen3OmniMoeVisionEncoder as HFQwen3OmniMoeVisionEncoder,
+)
+from transformers.processing_utils import Unpack
+from transformers.utils import TransformersKwargs, torch_compilable_check
 
 from nemo_automodel.components.models.common import BackendConfig, initialize_rms_norm_module
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
@@ -306,6 +329,17 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         self.model = Qwen3OmniMoeThinkerTextModel(
             text_config, backend=self.backend, moe_config=moe_config, moe_overrides=moe_overrides
         )
+        # transformers 5.22 moved the vision/audio towers into the inner thinker model and
+        # routes get_image/get_video/get_audio_features through ``self.model``, which here is
+        # the NeMo text model without towers. Build both towers on the thinker, eagerly and
+        # under their pre-5.22 names, so they stay registered submodules: weight-initialized,
+        # device/dtype-moved, deep-copied, and checkpointed with the rest of the model. Unit
+        # tests that stub the HF ``__init__`` pass bare-namespace sub-configs, which
+        # ``_from_config`` cannot consume; construction is skipped for those.
+        if isinstance(getattr(base_config, "vision_config", None), Qwen3OmniMoeVisionEncoderConfig):
+            self.visual = HFQwen3OmniMoeVisionEncoder._from_config(base_config.vision_config)
+        if isinstance(getattr(base_config, "audio_config", None), Qwen3OmniMoeAudioEncoderConfig):
+            self.audio_tower = HFQwen3OmniMoeAudioEncoder._from_config(base_config.audio_config)
         model_dtype = get_dtype(getattr(text_config, "torch_dtype", None), torch.bfloat16)
         self.lm_head = LMHead(
             text_config.hidden_size, text_config.vocab_size, dtype=model_dtype, logits_dtype=logits_dtype
@@ -340,6 +374,169 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
 
     def set_output_embeddings(self, new_embeddings):
         self.lm_head = new_embeddings
+
+    def get_audio_features(
+        self,
+        input_features: torch.Tensor,
+        feature_attention_mask: torch.Tensor | None = None,
+        audio_feature_lengths: torch.Tensor | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> BaseModelOutputWithPooling:
+        """Return audio features, calling the audio tower directly.
+
+        transformers 5.22's inherited implementation delegates to ``self.model`` (the
+        text model), which has no audio tower; call ``self.audio_tower`` here instead.
+
+        Args:
+            input_features: Tensor of shape [batch, mel_bins, frames] with log-mel features.
+            feature_attention_mask: Tensor of shape [batch, frames], 1 for valid frames. The
+                clip lengths always come from this mask, so it must be given.
+            audio_feature_lengths: Unused, as in Transformers, which also recomputes the
+                lengths from ``feature_attention_mask``.
+            **kwargs: Forwarded to the audio tower.
+
+        Returns:
+            The audio tower output. ``last_hidden_state`` and ``pooler_output`` are the same
+            Tensor of shape [audio_tokens, hidden]: the tokens of all clips, concatenated in
+            batch order.
+        """
+        if feature_attention_mask is not None:
+            audio_feature_lengths = torch.sum(feature_attention_mask, dim=1)
+            input_features = input_features.permute(0, 2, 1)[feature_attention_mask.bool()].permute(1, 0)
+        else:
+            audio_feature_lengths = None
+        feature_lens = audio_feature_lengths if audio_feature_lengths is not None else feature_attention_mask.sum(-1)
+        return self.audio_tower(input_features, feature_lens=feature_lens, return_dict=True, **kwargs)
+
+    def get_placeholder_mask(
+        self,
+        input_ids: torch.Tensor | None,
+        inputs_embeds: torch.Tensor,
+        image_features: torch.Tensor | None = None,
+        video_features: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Obtains multimodal placeholder mask from ``input_ids`` or ``inputs_embeds``.
+
+        Copied from transformers 5.22; the inherited accessor now lives on the text
+        model (``self.model``), which does not carry the token ids, so it is defined
+        here on the thinker.
+
+        Args:
+            input_ids: Tensor of shape [batch, sequence], or ``None`` to find the
+                placeholders by comparing ``inputs_embeds`` with their embeddings.
+            inputs_embeds: Tensor of shape [batch, sequence, hidden].
+            image_features: Tensor of shape [image_tokens, hidden]; its size must match
+                the number of image placeholders.
+            video_features: Tensor of shape [video_tokens, hidden]; its size must match
+                the number of video placeholders.
+
+        Returns:
+            The image, video and audio placeholder masks, each a bool Tensor of shape
+            [batch, sequence, 1] on the device of ``inputs_embeds``.
+        """
+        if input_ids is None:
+            special_image_mask = inputs_embeds == self.get_input_embeddings()(
+                torch.full((), self.config.image_token_id, dtype=torch.long, device=inputs_embeds.device)
+            )
+            special_image_mask = special_image_mask.all(-1)
+            special_video_mask = inputs_embeds == self.get_input_embeddings()(
+                torch.full((), self.config.video_token_id, dtype=torch.long, device=inputs_embeds.device)
+            )
+            special_video_mask = special_video_mask.all(-1)
+            special_audio_mask = (
+                inputs_embeds
+                == self.get_input_embeddings()(
+                    torch.full((), self.config.audio_token_id, dtype=torch.long, device=inputs_embeds.device)
+                )
+            ).all(-1)
+        else:
+            special_image_mask = input_ids == self.config.image_token_id
+            special_video_mask = input_ids == self.config.video_token_id
+            special_audio_mask = input_ids == self.config.audio_token_id
+
+        n_image_tokens = special_image_mask.sum()
+        special_image_mask = special_image_mask.unsqueeze(-1).to(inputs_embeds.device)
+        if image_features is not None:
+            torch_compilable_check(
+                n_image_tokens * inputs_embeds.shape[-1] == image_features.numel(),
+                f"Image features and image tokens do not match, tokens: {n_image_tokens}, features: {image_features.shape[0]}",
+            )
+
+        n_video_tokens = special_video_mask.sum()
+        special_video_mask = special_video_mask.unsqueeze(-1).to(inputs_embeds.device)
+        if video_features is not None:
+            torch_compilable_check(
+                n_video_tokens * inputs_embeds.shape[-1] == video_features.numel(),
+                f"Video features and video tokens do not match, tokens: {n_video_tokens}, features: {video_features.shape[0]}",
+            )
+
+        special_audio_mask = special_audio_mask.unsqueeze(-1).to(inputs_embeds.device)
+        return special_image_mask, special_video_mask, special_audio_mask
+
+    def get_image_features(
+        self,
+        pixel_values: torch.Tensor,
+        image_grid_thw: torch.Tensor,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> BaseModelOutputWithDeepstackFeatures:
+        """Return vision features for images, calling the vision tower directly.
+
+        transformers 5.22's inherited implementation delegates to ``self.model`` (the
+        text model), which has no vision tower; call ``self.visual`` here instead.
+
+        Args:
+            pixel_values: Tensor of shape [patches, patch_dim] with the flattened patches of
+                all images, where patch_dim is channels * temporal_patch_size * patch_size**2.
+            image_grid_thw: Tensor of shape [images, 3] with each image's temporal, height
+                and width patch counts.
+            **kwargs: Forwarded to the vision tower.
+
+        Returns:
+            The vision tower output. ``pooler_output`` is a tuple with one Tensor of shape
+            [image_tokens, hidden] per image, and ``deepstack_features`` holds one such
+            tuple per deepstack layer.
+        """
+        pixel_values = pixel_values.type(self.visual.dtype)
+        vision_outputs = self.visual(pixel_values, grid_thw=image_grid_thw, **kwargs)
+        split_sizes = (image_grid_thw.prod(-1) // self.visual.spatial_merge_size**2).tolist()
+        vision_outputs.pooler_output = torch.split(vision_outputs.pooler_output, split_sizes)
+        vision_outputs.deepstack_features = [
+            torch.split(feat, split_sizes) for feat in vision_outputs.deepstack_features
+        ]
+        return vision_outputs
+
+    def get_video_features(
+        self,
+        pixel_values_videos: torch.Tensor,
+        video_grid_thw: torch.Tensor,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> BaseModelOutputWithDeepstackFeatures:
+        """Return vision features for videos, calling the vision tower directly.
+
+        See :meth:`get_image_features` for why this bypasses the 5.22 ``self.model``
+        delegation.
+
+        Args:
+            pixel_values_videos: Tensor of shape [patches, patch_dim] with the flattened
+                patches of all videos, where patch_dim is
+                channels * temporal_patch_size * patch_size**2.
+            video_grid_thw: Tensor of shape [videos, 3] with each video's temporal, height
+                and width patch counts.
+            **kwargs: Forwarded to the vision tower.
+
+        Returns:
+            The vision tower output. ``pooler_output`` is a tuple with one Tensor of shape
+            [video_tokens, hidden] per video, and ``deepstack_features`` holds one such
+            tuple per deepstack layer.
+        """
+        pixel_values_videos = pixel_values_videos.type(self.visual.dtype)
+        vision_outputs = self.visual(pixel_values_videos, grid_thw=video_grid_thw, **kwargs)
+        split_sizes = (video_grid_thw.prod(-1) // self.visual.spatial_merge_size**2).tolist()
+        vision_outputs.pooler_output = torch.split(vision_outputs.pooler_output, split_sizes)
+        vision_outputs.deepstack_features = [
+            torch.split(feat, split_sizes) for feat in vision_outputs.deepstack_features
+        ]
+        return vision_outputs
 
     def forward(
         self,

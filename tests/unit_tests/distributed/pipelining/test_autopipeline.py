@@ -13,9 +13,9 @@
 # limitations under the License.
 
 import faulthandler
-import os
-import socket
+import logging
 import types
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -1184,25 +1184,21 @@ class TestAutoPipelineUpdateSeqLen:
         ]
 
 
-def _free_port() -> int:
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.bind(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
-    sock.close()
-    return port
-
-
-def _update_seq_len_hsdp_uneven_batches_worker(rank: int, world_size: int, port: int) -> None:
+def _update_seq_len_hsdp_uneven_batches_worker(rank: int, world_size: int, init_file: str) -> None:
     import datetime
 
     import torch.distributed as dist
     from torch.distributed.device_mesh import init_device_mesh
 
     faulthandler.dump_traceback_later(90, exit=True)
-    os.environ["MASTER_ADDR"] = "127.0.0.1"
-    os.environ["MASTER_PORT"] = str(port)
     try:
-        dist.init_process_group("gloo", rank=rank, world_size=world_size, timeout=datetime.timedelta(seconds=20))
+        dist.init_process_group(
+            "gloo",
+            init_method=f"file://{init_file}",
+            rank=rank,
+            world_size=world_size,
+            timeout=datetime.timedelta(seconds=20),
+        )
         mesh = init_device_mesh("cpu", (2, 2, 2), mesh_dim_names=("pp", "dp_replicate", "dp_shard"))
         ap = AutoPipeline(
             world_mesh=mesh,
@@ -1248,11 +1244,11 @@ def _update_seq_len_hsdp_uneven_batches_worker(rank: int, world_size: int, port:
 
 # Hard watchdog for a collective hang: this test spawns worker processes; every child re-imports torch from scratch.
 @pytest.mark.timeout(150)
-def test_update_seq_len_hsdp_replicas_with_uneven_batches_gloo():
-    mp.spawn(_update_seq_len_hsdp_uneven_batches_worker, args=(8, _free_port()), nprocs=8, join=True)
+def test_update_seq_len_hsdp_replicas_with_uneven_batches_gloo(tmp_path: Path):
+    mp.spawn(_update_seq_len_hsdp_uneven_batches_worker, args=(8, str(tmp_path / "process-group")), nprocs=8, join=True)
 
 
-def _pp_fsdp_eval_seq_len_reset_worker(rank: int, world_size: int, port: int) -> None:
+def _pp_fsdp_eval_seq_len_reset_worker(rank: int, world_size: int, init_file: str) -> None:
     import datetime
 
     import torch.distributed as dist
@@ -1261,8 +1257,6 @@ def _pp_fsdp_eval_seq_len_reset_worker(rank: int, world_size: int, port: int) ->
     from transformers import LlamaConfig, LlamaForCausalLM
 
     faulthandler.dump_traceback_later(120, exit=True)
-    os.environ["MASTER_ADDR"] = "127.0.0.1"
-    os.environ["MASTER_PORT"] = str(port)
     torch.set_num_threads(1)
     vocab_size, batch_size = 256, 2
     # Length of each evaluation batch per DP-shard rank: batches 1 and 3 change length only on
@@ -1272,7 +1266,13 @@ def _pp_fsdp_eval_seq_len_reset_worker(rank: int, world_size: int, port: int) ->
     # like the 1-sample microbatches, so only the fp32 accumulation order of CPU kernels may differ.
     rtol = atol = 1e-5
     try:
-        dist.init_process_group("gloo", rank=rank, world_size=world_size, timeout=datetime.timedelta(seconds=60))
+        dist.init_process_group(
+            "gloo",
+            init_method=f"file://{init_file}",
+            rank=rank,
+            world_size=world_size,
+            timeout=datetime.timedelta(seconds=60),
+        )
         mesh = init_device_mesh("cpu", (2, 2), mesh_dim_names=("pp", "dp_shard"))
         dp_rank = mesh.get_local_rank("dp_shard")
 
@@ -1349,6 +1349,111 @@ def _pp_fsdp_eval_seq_len_reset_worker(rank: int, world_size: int, port: int) ->
 
 # Hard watchdog for a collective hang: this test spawns worker processes; every child re-imports torch from scratch.
 @pytest.mark.timeout(150)
-def test_update_seq_len_pp_fsdp_eval_with_rank_local_resets_gloo():
+def test_update_seq_len_pp_fsdp_eval_with_rank_local_resets_gloo(tmp_path: Path):
     """PP2 x DP-shard2 FSDP2 evaluation with an unwrapped stage root finishes and matches the reference."""
-    mp.spawn(_pp_fsdp_eval_seq_len_reset_worker, args=(4, _free_port()), nprocs=4, join=True)
+    mp.spawn(_pp_fsdp_eval_seq_len_reset_worker, args=(4, str(tmp_path / "process-group")), nprocs=4, join=True)
+
+
+def _install_fake_dist_config(monkeypatch) -> types.ModuleType:
+    """Replace ``torch.distributed.config`` with a module that has only the per-edge option.
+
+    Older PyTorch builds have no ``torch.distributed.config``; newer ones read it at stage
+    construction. The fake keeps the option's value and its ``patch`` restore semantics.
+    """
+    import contextlib
+    import sys
+
+    fake = types.ModuleType("torch.distributed.config")
+    fake.pipeline_per_edge_p2p = False
+
+    @contextlib.contextmanager
+    def patch(**changes):
+        saved = {name: getattr(fake, name) for name in changes}
+        for name, value in changes.items():
+            setattr(fake, name, value)
+        try:
+            yield
+        finally:
+            for name, value in saved.items():
+                setattr(fake, name, value)
+
+    fake.patch = patch
+    monkeypatch.setitem(sys.modules, "torch.distributed.config", fake)
+    monkeypatch.setattr(torch.distributed, "config", fake, raising=False)
+    return fake
+
+
+class TestAutoPipelinePerEdgeP2P:
+    """``pp_p2p_per_edge`` reaches the stages that ``build`` constructs, and only them."""
+
+    def _build(self, monkeypatch, fake_config, **kwargs) -> list:
+        import nemo_automodel.components.distributed.pipelining.functional as fn
+
+        _patch_autopipeline_monkey(monkeypatch)
+        seen = []
+
+        class RecordingStage(DummyPipelineStage):
+            def __init__(self, *args, **stage_kwargs):
+                super().__init__(*args, **stage_kwargs)
+                seen.append(fake_config.pipeline_per_edge_p2p if fake_config is not None else None)
+
+        monkeypatch.setattr(fn, "PipelineStage", RecordingStage)
+        model = DummyQwenForCausalLM(num_layers=4)
+        world_mesh = FakeWorldMesh()
+        world_mesh["pp"] = FakePPMesh(size=2, local_rank=0)
+        ap = AutoPipeline(
+            world_mesh=world_mesh,
+            pp_axis_name="pp",
+            pp_schedule="1f1b",
+            pp_microbatch_size=1,
+            pp_batch_size=2,
+            module_fqns_per_model_part=generate_hf_model_fqn_per_model_part(
+                num_stages=2,
+                num_layers=4,
+                include_embeddings=True,
+                include_lm_head=True,
+                include_rotary_emb=True,
+                fqn_prefix="model.",
+            ),
+            device=torch.device("cpu"),
+            **kwargs,
+        )
+        ap.build(model, loss_fn=lambda logits, targets: torch.tensor(0.0))
+        return seen
+
+    def test_default_builds_stages_with_per_edge_p2p_and_restores_option(self, monkeypatch):
+        fake_config = _install_fake_dist_config(monkeypatch)
+
+        seen = self._build(monkeypatch, fake_config)
+
+        assert seen == [True]
+        assert fake_config.pipeline_per_edge_p2p is False
+
+    def test_disabled_builds_stages_without_per_edge_p2p(self, monkeypatch):
+        fake_config = _install_fake_dist_config(monkeypatch)
+
+        seen = self._build(monkeypatch, fake_config, pp_p2p_per_edge=False)
+
+        assert seen == [False]
+
+    @pytest.mark.parametrize("missing", ["module", "option"])
+    def test_build_without_the_option_keeps_default_communicators(self, monkeypatch, caplog, missing):
+        import sys
+
+        if missing == "module":
+            # A None entry makes any import of the module raise ImportError, as on PyTorch 2.10.
+            monkeypatch.setitem(sys.modules, "torch.distributed.config", None)
+        else:
+            # The module exists but predates the per-edge option; patching it would raise.
+            fake = types.ModuleType("torch.distributed.config")
+            fake.patch = Mock(side_effect=AssertionError("patched an option this build does not have"))
+            monkeypatch.setitem(sys.modules, "torch.distributed.config", fake)
+            monkeypatch.setattr(torch.distributed, "config", fake, raising=False)
+
+        with caplog.at_level(logging.INFO, logger=autopipeline_module.__name__):
+            seen = self._build(monkeypatch, None)
+
+        assert seen == [None]
+        assert "has no torch.distributed.config.pipeline_per_edge_p2p" in caplog.text
+        # Probing for a missing option logs that one line, not the failed lookup's traceback.
+        assert "Traceback" not in caplog.text

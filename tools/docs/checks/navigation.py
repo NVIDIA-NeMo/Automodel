@@ -74,6 +74,11 @@ def _collect_fern_routes(
 
 def _model_size_key(hf_model_id: str) -> tuple[str, str]:
     (organization, model_name) = hf_model_id.split("/", 1)
+    # Distinct smaller models whose names would otherwise reduce to a sibling's size stem.
+    model_aliases = {("zai-org", "glm-5.3-flash"): "glm-5.3-flash"}
+    alias = model_aliases.get((organization.casefold(), model_name.casefold()))
+    if alias is not None:
+        return (organization.casefold(), alias)
     size_pattern = re.compile("(?i)(?:^|[-_])(?:A?\\d+(?:\\.\\d+)?[BMT])(?=$|[-_])")
     size_matches = list(size_pattern.finditer(model_name))
     if size_matches:
@@ -225,6 +230,11 @@ def _validate_provider_sections(repo_root: Path) -> None:
                     offenders.append(f"{path}: page title {title!r} does not match {model_id!r}")
                 hf_checkpoints = re.findall("https://huggingface\\.co/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)", document)
                 canonical_publishers = {owner for (owner, checkpoint) in hf_checkpoints if checkpoint == model_id}
+                metadata = yaml.safe_load(document.split("---", 2)[1])
+                if metadata.get("checkpoint_source") == "local":
+                    publisher = metadata.get("checkpoint_publisher")
+                    if isinstance(publisher, str) and publisher:
+                        canonical_publishers.add(publisher)
                 if not canonical_publishers:
                     offenders.append(f"{path}: URL model ID {model_id!r} is not linked by the card")
                 expected_publisher = PROVIDER_ORGS.get(provider_slug)

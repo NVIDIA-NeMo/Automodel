@@ -72,7 +72,7 @@ from nemo_automodel.components.checkpoint._backports.hf_storage import (
     get_fqn_to_dtype_mapping,
     get_fqn_to_file_index_mapping,
 )
-from nemo_automodel.components.checkpoint.addons import ConsolidatedHFAddon, PeftAddon
+from nemo_automodel.components.checkpoint.addons import CheckpointAddon, ConsolidatedHFAddon, PeftAddon
 from nemo_automodel.components.checkpoint.conversion_mapping import (
     get_combined_key_mapping,
     requires_tensor_merging,
@@ -99,8 +99,9 @@ from nemo_automodel.shared.import_utils import get_torch_version
 from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
 
 if TYPE_CHECKING:
-    from peft import PeftConfig
     from transformers.tokenization_utils_base import PreTrainedTokenizerBase
+
+    from nemo_automodel.shared.peft_config import PeftConfig
 
 
 from nemo_automodel.components.checkpoint.config import CheckpointingConfig, SaveConsolidatedMode, _is_geq_torch_2_9
@@ -117,6 +118,9 @@ logger = logging.getLogger(__name__)
 _load_metadata_groups: WeakKeyDictionary[torch.distributed.ProcessGroup, torch.distributed.ProcessGroup] = (
     WeakKeyDictionary()
 )
+
+
+_OPTIMIZER_OMITTED_MARKER = "optimizer_omitted"
 
 
 class _DTensorInitCopyMode(TorchFunctionMode):
@@ -729,7 +733,7 @@ class Checkpointer:
         self._consolidation_thread: threading.Thread | None = None
         self._consolidation_error: BaseException | None = None
 
-        self._addons = []
+        self._addons: list[CheckpointAddon] = []
         if _should_write_hf_metadata(self.config):
             self._addons.append(ConsolidatedHFAddon())
         if self.config.is_peft:
@@ -920,6 +924,11 @@ class Checkpointer:
             optimizer_part_ids: Global pipeline-stage indices corresponding to
                 per-model-part optimizers.
         """
+        if not self.config.save_optimizer:
+            _record_optimizer_omission(weights_path)
+            return
+        # Clear before writing: if this save fails, a later load must error instead of skipping.
+        _clear_optimizer_omission(weights_path)
         optimizer_path = os.path.join(weights_path, "optim")
         _ensure_shared_dirs(optimizer_path, process_group=self.process_group)
         optimizer_state = OptimizerState(
@@ -946,6 +955,10 @@ class Checkpointer:
         """
         Load optimizer (and optional scheduler) state from `weights_path/optim` using DCP.
 
+        If `save_optimizer` recorded that it skipped this checkpoint's optimizer state, the
+        optimizer and scheduler are left at their freshly-constructed state and a warning is
+        logged. Otherwise missing optimizer state is an error.
+
         Args:
             optimizer: Optimizer or per-model-part optimizers to populate.
             model: Model or pipeline model parts providing partitioning context.
@@ -954,6 +967,15 @@ class Checkpointer:
             optimizer_part_ids: Global pipeline-stage indices corresponding to
                 per-model-part optimizers.
         """
+        optimizer_path = os.path.join(weights_path, "optim")
+        if _optimizer_was_omitted(weights_path):
+            logger.warning(
+                "No optimizer state at %s (checkpoint.save_optimizer was False when this "
+                "checkpoint was written). Resuming with a freshly-initialized optimizer/scheduler.",
+                optimizer_path,
+            )
+            return
+
         optimizer_state = OptimizerState(
             model,
             optimizer,
@@ -964,7 +986,7 @@ class Checkpointer:
             optimizer_part_ids=optimizer_part_ids,
         )
         state_dict = optimizer_state.state_dict()
-        self._do_load(state_dict, os.path.join(weights_path, "optim"))
+        self._do_load(state_dict, optimizer_path)
         optimizer_state.load_state_dict(state_dict)
 
     def _load_model_in_parts(
@@ -1152,7 +1174,12 @@ class Checkpointer:
         has_state_dict_adapter = hasattr(unwrap_ddp_model(model_state.model[0]), "state_dict_adapter")
 
         # For models that need tensor merging and don't have an adapter, try using transformers' conversion
-        if is_init_step and model_type and requires_tensor_merging(model_type) and not has_state_dict_adapter:
+        if (
+            is_init_step
+            and model_type
+            and requires_tensor_merging(model_type, unwrap_ddp_model(model_state.model[0]))
+            and not has_state_dict_adapter
+        ):
             if callable(key_mapping):
                 raise ValueError("Tensor-merging checkpoint loads require a regex key mapping, not a callable.")
             converted_state_dict = _convert_checkpoint_with_transformers(model_state.model[0], model_path, key_mapping)
@@ -1746,6 +1773,9 @@ class Checkpointer:
 
         if peft_init_method is not None:
             _init_peft_adapters(model, peft_init_method)
+            if not skip_initialize_weights:
+                # For from_config there is no later base checkpoint load to set DoRA magnitudes.
+                _init_dora_magnitudes(model)
 
     def load_base_model(
         self,
@@ -1774,7 +1804,9 @@ class Checkpointer:
             # Adapters and tensor converters own their complete conversion. Standard
             # HF models also need the scoped renames declared by nested submodels.
             mapping_model = (
-                model if not hasattr(model, "state_dict_adapter") and not requires_tensor_merging(model_type) else None
+                model
+                if not hasattr(model, "state_dict_adapter") and not requires_tensor_merging(model_type, model)
+                else None
             )
             key_mapping = get_combined_key_mapping(model_type, model_key_mapping, model=mapping_model)
             # NemotronH remote code (trust_remote_code) uses backbone.* params matching checkpoint keys
@@ -2254,7 +2286,11 @@ fi
             if pre_shard_hf_state_dict_keys is None:
                 fallback_key_sizes = _collect_global_tensor_sizes(state_dict, self.pp_group)
                 pre_shard_hf_state_dict_keys = list(fallback_key_sizes)
-            if model_type and requires_tensor_merging(model_type) and not hasattr(model_part, "state_dict_adapter"):
+            if (
+                model_type
+                and requires_tensor_merging(model_type, model_part)
+                and not hasattr(model_part, "state_dict_adapter")
+            ):
                 # in this case, Transformers performed weight conversion so we will save the converted format in the checkpoint
                 num_shards = max(fqn_to_file_index_mapping.values()) if fqn_to_file_index_mapping else 1
                 fqn_to_file_index_mapping = _equally_divide_layers(num_shards, pre_shard_hf_state_dict_keys)
@@ -2331,7 +2367,9 @@ fi
         for fqn in additional_keys:
             if fqn not in excluded_keys:
                 fqn_to_file_index_mapping[fqn] = fqn_to_file_index_mapping.get(fqn, default_index)
-        return fqn_to_file_index_mapping
+        # OSFT factors (``*.osft_*``, see _peft.osft.OSFT_KEY_MARKER) stay in the resumable checkpoint only;
+        # the HF export carries each OSFT layer's merged dense ``weight`` instead.
+        return {fqn: idx for fqn, idx in fqn_to_file_index_mapping.items() if ".osft_" not in fqn}
 
     def _maybe_build_original_dtype_mapping(
         self, model_state: ModelState, state_dict: dict[str, torch.Tensor]
@@ -2616,6 +2654,47 @@ def to_empty_parameters_only(
         The same module instance
     """
     return _apply(model, lambda t: torch.empty_like(t, device=device, dtype=dtype), recurse=recurse)
+
+
+def _record_optimizer_omission(weights_path: str) -> None:
+    """Record in the checkpoint that ``Checkpointer.save_optimizer`` skipped optimizer state by configuration."""
+    marker = os.path.join(weights_path, _OPTIMIZER_OMITTED_MARKER)
+    if is_cloud_path(weights_path):
+        _ensure_msc_available()
+        opener = msc.open
+    else:
+        opener = open
+    with opener(marker, "w") as f:
+        f.write("save_optimizer=False\n")
+
+
+def _clear_optimizer_omission(weights_path: str) -> None:
+    """Remove an omission marker left by an earlier save into the same directory (possible on ``msc://``)."""
+    marker = os.path.join(weights_path, _OPTIMIZER_OMITTED_MARKER)
+    if is_cloud_path(weights_path):
+        _ensure_msc_available()
+        remove = msc.delete
+    else:
+        remove = os.remove
+    try:
+        remove(marker)
+    except FileNotFoundError:
+        pass
+
+
+def _optimizer_was_omitted(weights_path: str) -> bool:
+    """True if ``Checkpointer.save_optimizer`` recorded that it skipped this checkpoint's optimizer state."""
+    marker = os.path.join(weights_path, _OPTIMIZER_OMITTED_MARKER)
+    if is_cloud_path(weights_path):
+        _ensure_msc_available()
+        opener = msc.open
+    else:
+        opener = open
+    try:
+        with opener(marker, "r"):
+            return True
+    except FileNotFoundError:
+        return False
 
 
 def save_config(config: dict[str, Any], weights_path: str) -> None:

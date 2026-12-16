@@ -466,6 +466,8 @@ _FAMILIES = (
         {"target_modules": ["*.q_proj", "*.v_proj"]},
         build_reference=_build_qwen3_omni_moe_reference,
         reference_path="thinker",
+        full_modules=("model.language_model.embed_tokens", "model.language_model.norm", "lm_head"),
+        layout_is_native=False,
     ),
     _Family(
         "qwen2_5_omni",
@@ -473,6 +475,7 @@ _FAMILIES = (
         {"target_modules": ["*.q_proj", "*.v_proj"]},
         build_reference=_build_qwen2_5_omni_reference,
         reference_path="thinker",
+        full_modules=("model.language_model.embed_tokens", "model.language_model.norm", "lm_head"),
     ),
     # Same adapter, thinker-only base: the namespace the full layout requires is exactly
     # the one this layout must not have, so one hook has to serve both.
@@ -480,6 +483,8 @@ _FAMILIES = (
         "qwen3_omni_moe_standalone_thinker",
         _build_qwen3_omni_moe_standalone_thinker,
         {"target_modules": ["*.q_proj", "*.v_proj"]},
+        full_modules=("model.language_model.embed_tokens", "model.language_model.norm", "lm_head"),
+        layout_is_native=False,
     ),
 )
 
@@ -742,7 +747,11 @@ def test_legacy_export_names_one_namespace(family: _Family, tmp_path: Path, peft
     )
 
 
-@pytest.mark.parametrize("family", _params())
+# Sources with a different native layout need an actual native receiver; the Qwen3
+# cases are covered by test_native_qwen3_omni_adapter_reload_and_resume below.
+@pytest.mark.parametrize(
+    "family", _params(tuple(family for family in _FAMILIES if family.layout_is_native or family.legacy_namespace))
+)
 def test_adapter_written_by_peft_loads_through_our_path(family: _Family, tmp_path: Path, peft_process_group):
     """An adapter this repo did not write has to load through the same boundary.
 
@@ -1278,3 +1287,99 @@ def test_router_trained_next_to_lora_round_trips_with_its_bias_buffer(tmp_path: 
                     f"resume with moe_mesh={moe_mesh} did not restore {key} -- {formatted}"
                 ),
             )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("standalone", [False, True], ids=["full-omni", "standalone-thinker"])
+def test_native_qwen3_omni_adapter_reload_and_resume(standalone: bool, tmp_path: Path, peft_process_group) -> None:
+    """Native text/audio LoRA and full modules reload into HF and resume natively."""
+    from copy import deepcopy
+
+    from peft import PeftModel, get_peft_model_state_dict
+    from safetensors.torch import load_file
+    from transformers import Qwen3OmniMoeThinkerConfig
+    from transformers.initialization import no_init_weights
+
+    from nemo_automodel.components.models.qwen3_omni_moe.model import (
+        Qwen3OmniMoeThinkerForConditionalGeneration,
+    )
+
+    source, adapter = _build_qwen3_omni_moe_standalone_thinker() if standalone else _build_qwen3_omni_moe()
+    source.save_pretrained(tmp_path / "source")
+    config = Qwen3OmniMoeThinkerConfig(**{**source.config.to_dict(), "pad_token_id": None})
+    config.text_config.dtype = torch.float32
+    # The native CUDA initializer is irrelevant to naming/tensor export. Allocate
+    # the real module tree on CPU, then give every parameter finite known values.
+    with no_init_weights():
+        native = Qwen3OmniMoeThinkerForConditionalGeneration(
+            config,
+            backend=BackendConfig(
+                attn="sdpa", linear="torch", rms_norm="torch", experts="torch", dispatcher="torch", rope_fusion=False
+            ),
+        )
+    native.state_dict_adapter = adapter
+    with torch.no_grad():
+        for parameter in native.parameters():
+            parameter.normal_(std=0.02)
+    peft_config = PeftConfig(
+        dim=2,
+        alpha=4,
+        use_triton=False,
+        target_modules=["model.layers.0.self_attn.q_proj", "audio_tower.layers.0.self_attn.q_proj"],
+    )
+    assert apply_lora_to_linear_modules(native, peft_config) == 2
+    full_modules = ("model.embed_tokens", "model.norm", "lm_head")
+    apply_parameter_freezing(native, {"unfreeze_modules": [{"path": path} for path in full_modules]})
+    with torch.no_grad():
+        for name, parameter in native.named_parameters():
+            if ".lora_" in name:
+                parameter.normal_(std=0.05)
+    adapter_dir = _save_through_checkpointer(native, peft_config, tmp_path)
+    exported = load_file(str(adapter_dir / "adapter_model.safetensors"))
+    metadata = json.loads((adapter_dir / "adapter_config.json").read_text())
+    scope = "" if standalone else "thinker."
+    assert set(metadata["target_modules"]) == {
+        scope + "model.language_model.layers.0.self_attn.q_proj",
+        scope + "model.audio_tower.layers.0.self_attn.q_proj",
+    }
+    assert set(metadata["modules_to_save"]) == {
+        scope + "model.language_model.embed_tokens",
+        scope + "model.language_model.norm",
+        scope + "lm_head",
+    }
+    receiver = source if standalone else _build_qwen3_omni_moe_reference()
+    loaded = PeftModel.from_pretrained(receiver, adapter_dir, key_mapping={}, autocast_adapter_dtype=False)
+    hf_state = get_peft_model_state_dict(loaded, save_embedding_layers=False)
+    assert set(hf_state) == set(exported)
+    for name, value in exported.items():
+        torch.testing.assert_close(hf_state[name], value, rtol=0, atol=0)
+
+    hf_written = tmp_path / "hf-written"
+    loaded.save_pretrained(hf_written, save_embedding_layers=False)
+    source.save_pretrained(tmp_path / "legacy" / "source")
+    legacy_dir = _save_through_checkpointer(native, peft_config, tmp_path / "legacy", v4_compatible=True)
+    checkpointer = Checkpointer(
+        CheckpointingConfig(
+            enabled=True,
+            checkpoint_dir=str(tmp_path / "resume"),
+            model_save_format="safetensors",
+            save_consolidated=False,
+            is_peft=True,
+        ),
+        dp_rank=0,
+        tp_rank=0,
+        pp_rank=0,
+        moe_mesh=None,
+    )
+    trained = {name: parameter for name, parameter in native.named_parameters() if parameter.requires_grad}
+    assert trained
+    for checkpoint_dir in (hf_written, legacy_dir):
+        restored = deepcopy(native)
+        with torch.no_grad():
+            for parameter in restored.parameters():
+                if parameter.requires_grad:
+                    parameter.zero_()
+        checkpointer.load_model(restored, str(checkpoint_dir))
+        for name, parameter in restored.named_parameters():
+            if parameter.requires_grad:
+                torch.testing.assert_close(parameter, trained[name], rtol=0, atol=0)

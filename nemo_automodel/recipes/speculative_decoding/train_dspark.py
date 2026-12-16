@@ -38,6 +38,7 @@ from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
 from nemo_automodel._transformers import NeMoAutoModelForCausalLM, NeMoAutoModelForImageTextToText
 from nemo_automodel._transformers.auto_tokenizer import NeMoAutoTokenizer
 from nemo_automodel.components.config._arg_parser import parse_args_and_load_config
+from nemo_automodel.components.config.loader import ConfigNode
 from nemo_automodel.components.datasets.llm.dspark_cache import (
     DTYPE_MAP,
     build_cached_dspark_dataloader,
@@ -68,7 +69,6 @@ from nemo_automodel.components.models.deepseek_v41.dspark_target import (
     dspark_packed_forward as deepseek_v41_dspark_packed_forward,
 )
 from nemo_automodel.components.models.minimax_m3_vl.processing import build_minimax_m3_vl_processor
-from nemo_automodel.components.optim.optimizer import build_optimizer
 from nemo_automodel.components.speculative.dspark.config import (
     build_deepseek_v4_draft_config,
     build_gemma4_draft_config,
@@ -81,7 +81,7 @@ from nemo_automodel.components.speculative.dspark.registry import (
     resolve_dspark_draft_spec,
 )
 from nemo_automodel.components.speculative.dspark.remote import DSparkTargetInfo, RemoteDSparkTargetModel
-from nemo_automodel.components.speculative.dspark.target import HFDSparkTargetModel
+from nemo_automodel.components.speculative.dspark.target import HFDSparkTargetModel, _DSparkPackedForward
 from nemo_automodel.components.speculative.dspark.target_utils import (
     DEEPSEEK_V4_MODEL_TYPE as _DEEPSEEK_V4_MODEL_TYPE,
 )
@@ -197,54 +197,6 @@ class _DraftArgs(dict):
             return self[key]
         except KeyError as exc:  # pragma: no cover - defensive
             raise AttributeError(key) from exc
-
-
-def _resolve_dspark_optimizer_spec(opt_cfg) -> tuple[str, dict]:
-    """Normalize the recipe's ``optimizer:`` config into a ``build_optimizer`` spec.
-
-    Reads an optional ``_target_`` (a registry short name such as ``"fused_adam"``
-    or a dotted import path, e.g. ``transformer_engine.pytorch.optimizers.FusedAdam``)
-    plus whatever other fields the config carries -- ``lr``/``betas``/``weight_decay``
-    and any optimizer-specific kwargs (``master_weights``, ``master_weight_dtype``,
-    ``exp_avg_dtype``, ``exp_avg_sq_dtype``, ``store_param_remainders``, ...) -- and
-    returns the ``(target, kwargs)`` tuple that ``build_optimizer`` resolves via its
-    registry / dotted-import-path / ``OptimizerFromFactoryConfig`` escape hatch.
-
-    Absent an explicit ``_target_``, this defaults to plain ``torch.optim.AdamW``
-    with its prior ``betas``/``weight_decay`` defaults (matching the previous
-    hardcoded behavior, so existing DSpark configs are unaffected). Those two
-    AdamW-shaped defaults are only injected in that no-``_target_`` case: forcing
-    them onto an arbitrary explicit ``_target_`` would break optimizers that do
-    not accept a ``betas`` kwarg (e.g. plain SGD).
-    """
-    kwargs = dict(opt_cfg.to_dict())
-    # ConfigNode resolves ``_target_`` to the callable in ``to_dict``; recover the original
-    # import-path string via ``get_as_string``. Only call it when the key is actually
-    # present: ``ConfigNode.get_as_string`` raises ``KeyError`` for an absent key even
-    # with an explicit ``None`` default (a ``None`` default is never returned), which
-    # crashed every DSpark config whose ``optimizer:`` block omits ``_target_``.
-    target = kwargs.pop("_target_", None)
-    if target is not None and hasattr(opt_cfg, "get_as_string"):
-        target = opt_cfg.get_as_string("_target_")
-    kwargs.pop("warmup_ratio", None)
-    kwargs.pop("min_lr_ratio", None)
-    kwargs["lr"] = float(kwargs["lr"])
-    if target is None:
-        target = "torch.optim.AdamW"
-        kwargs.setdefault("betas", (0.9, 0.95))
-        kwargs.setdefault("weight_decay", 0.0)
-    return target, kwargs
-
-
-def _build_dspark_optimizer(trainer_module, opt_cfg, device_mesh=None) -> torch.optim.Optimizer:
-    """Build the DSpark trainer's optimizer from its ``optimizer:`` config.
-
-    Thin wrapper around ``build_optimizer`` so ``TrainDSparkRecipe._build_draft_optimizer`` has a
-    single, unit-testable call site (``build_optimizer`` itself needs no
-    distributed environment for a non-pipelined single-part model like the
-    DSpark draft, so this is testable with a plain CPU module).
-    """
-    return build_optimizer(trainer_module, _resolve_dspark_optimizer_spec(opt_cfg), device_mesh=device_mesh)[0]
 
 
 def _validate_cached_dspark_manifest(
@@ -480,6 +432,8 @@ class TrainDSparkRecipe(SpecDecodeRecipeBase):
     # A freshly-initialized DSpark draft (random attention layers, Markov head,
     # confidence head) spikes when it reaches near-peak LR within a few steps.
     min_warmup_steps = 20
+    # Weight of the confidence loss when recipe_args.confidence_head_alpha is not set.
+    default_confidence_head_alpha = 1.0
 
     def __init__(self, cfg):
         self.cfg = cfg
@@ -903,12 +857,7 @@ class TrainDSparkRecipe(SpecDecodeRecipeBase):
             if self.dist_env.is_main:
                 logger.info("DSpark REMOTE target: %d server(s) at %s.", len(remote_urls), remote_urls)
         elif self.target_model is not None:
-            self.target_wrapper = HFDSparkTargetModel(
-                self.target_model,
-                target_layer_ids=target_layer_ids,
-                cp_mesh=self.cp_mesh,
-                packed_forward=target_packed_forward,
-            )
+            self.target_wrapper = self._build_target_wrapper(target_layer_ids, target_packed_forward)
         else:
             self.target_wrapper = None
 
@@ -1045,7 +994,7 @@ class TrainDSparkRecipe(SpecDecodeRecipeBase):
             and attention_backend != "flex_attention"
         ):
             raise ValueError(f"DSpark training requires attention_backend='flex_attention', got {attention_backend!r}.")
-        confidence_head_alpha = float(recipe_cfg.get("confidence_head_alpha", 1.0))
+        confidence_head_alpha = self._resolve_confidence_head_alpha(recipe_cfg)
         markov_rank = int(recipe_cfg.get("markov_rank", 256))
 
         draft_model = None
@@ -1062,7 +1011,7 @@ class TrainDSparkRecipe(SpecDecodeRecipeBase):
                 confidence_head_with_markov=bool(recipe_cfg.get("confidence_head_with_markov", True)),
                 confidence_head_stop_gradient=bool(recipe_cfg.get("confidence_head_stop_gradient", False)),
             )
-            draft_model = target_config.build_dspark_draft(margs)
+            draft_model = self._build_model_owned_draft(target_config, margs)
         elif is_deepseek_v4_target or is_glm_5_2_target or is_gemma4_target or is_kimi_k3_target:
             # Gemma4, DeepSeek V4, GLM-5.2, and Kimi K3 drafts share one typed
             # draft-config builder that takes the same DSpark model-args bundle.
@@ -1160,13 +1109,7 @@ class TrainDSparkRecipe(SpecDecodeRecipeBase):
         # the separately constructed trainable draft must be wrapped explicitly.
         apply_draft_activation_checkpointing(self.draft_model, activation_checkpointing)
 
-        trainer_module = DSparkTrainerModule(
-            self.draft_model,
-            loss_decay_gamma=recipe_cfg.get("loss_decay_gamma", None),
-            ce_loss_alpha=float(recipe_cfg.get("ce_loss_alpha", 0.1)),
-            l1_loss_alpha=float(recipe_cfg.get("l1_loss_alpha", 0.9)),
-            confidence_head_alpha=confidence_head_alpha,
-        ).to(self.device)
+        trainer_module = self._build_trainer_module(recipe_cfg, confidence_head_alpha).to(self.device)
         # Multi-GPU strategy: FSDP2 (default) shards the draft per block, or DDP.
         self.parallel_strategy = "ddp"
         if self.dist_env.world_size > 1:
@@ -1187,9 +1130,9 @@ class TrainDSparkRecipe(SpecDecodeRecipeBase):
                 fp32_compute_module_names = tuple(
                     getattr(trainer_module.draft_model, "_keep_in_fp32_modules_strict", ())
                 )
-                for layer in trainer_module.draft_model.layers:
+                for unit in self._draft_fsdp_units(trainer_module.draft_model):
                     fully_shard_by_dtype(
-                        layer,
+                        unit,
                         mesh=draft_mesh,
                         mp_policy=mp_policy,
                         offload_policy=None,
@@ -1250,9 +1193,39 @@ class TrainDSparkRecipe(SpecDecodeRecipeBase):
             self.trackio_logger = trackio_cfg.build(run_config=self.cfg.to_yaml_dict(use_orig_values=True))
             logger.info("Trackio experiment tracking enabled")
 
-    def _build_draft_optimizer(self, opt_cfg) -> torch.optim.Optimizer:
-        """Build the configurable DSpark optimizer (see ``_build_dspark_optimizer``)."""
-        return _build_dspark_optimizer(self.trainer_module, opt_cfg, device_mesh=self.dp_mesh)
+    def _resolve_confidence_head_alpha(self, recipe_cfg: ConfigNode) -> float:
+        """Return ``recipe_args.confidence_head_alpha``, or this recipe's default when it is not set."""
+        return float(recipe_cfg.get("confidence_head_alpha", self.default_confidence_head_alpha))
+
+    def _build_target_wrapper(
+        self, target_layer_ids: list[int], target_packed_forward: _DSparkPackedForward | None
+    ) -> HFDSparkTargetModel:
+        """Wrap the loaded frozen target for online feature capture."""
+        return HFDSparkTargetModel(
+            self.target_model,
+            target_layer_ids=target_layer_ids,
+            cp_mesh=self.cp_mesh,
+            packed_forward=target_packed_forward,
+        )
+
+    def _build_model_owned_draft(self, target_config: ModelOwnedDSparkProvider, margs: _DraftArgs) -> torch.nn.Module:
+        """Build the draft owned by the target's model package."""
+        return target_config.build_dspark_draft(margs)
+
+    def _build_trainer_module(self, recipe_cfg: ConfigNode, confidence_head_alpha: float) -> torch.nn.Module:
+        """Build the training wrapper that runs the draft and computes its objective."""
+        return DSparkTrainerModule(
+            self.draft_model,
+            loss_decay_gamma=recipe_cfg.get("loss_decay_gamma", None),
+            ce_loss_alpha=float(recipe_cfg.get("ce_loss_alpha", 0.1)),
+            l1_loss_alpha=float(recipe_cfg.get("l1_loss_alpha", 0.9)),
+            confidence_head_alpha=confidence_head_alpha,
+        )
+
+    @staticmethod
+    def _draft_fsdp_units(draft_model: torch.nn.Module) -> list[torch.nn.Module]:
+        """Return the draft modules that each get their own dtype-uniform FSDP2 units."""
+        return list(draft_model.layers)
 
     @staticmethod
     def _resolve_mask_token_id(recipe_cfg, vocab_size: int) -> int:

@@ -16,8 +16,8 @@
 
 import copy
 import os
-import socket
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 import torch
@@ -41,14 +41,16 @@ from nemo_automodel.components.training.utils import scale_grads_and_clip_grad_n
 from tests.unit_tests.models.deepseek_v41.test_vision_packing import _batch, _model, _sample
 
 
-def _worker(rank: int, port: int, fsdp: bool, ac: bool, ratio: int) -> None:
-    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), RANK=str(rank), WORLD_SIZE="2")
+def _worker(rank: int, rendezvous: str, fsdp: bool, ac: bool, ratio: int) -> None:
+    os.environ.update(RANK=str(rank), WORLD_SIZE="2")
     torch.set_num_threads(1)
     torch.cuda.set_device(rank)
     torch.set_float32_matmul_precision("highest")
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
-    dist.init_process_group("nccl", rank=rank, world_size=2, timeout=timedelta(seconds=120))
+    dist.init_process_group(
+        "nccl", init_method=f"file://{rendezvous}", rank=rank, world_size=2, timeout=timedelta(seconds=120)
+    )
     try:
         cp_mesh = init_device_mesh("cuda", (2,), mesh_dim_names=("cp",))
         torch.manual_seed(193)
@@ -171,8 +173,5 @@ def _worker(rank: int, port: int, fsdp: bool, ac: bool, ratio: int) -> None:
 @pytest.mark.timeout(360)
 @pytest.mark.parametrize("fsdp,ac", [(False, False), (False, True), (True, False), (True, True)])
 @pytest.mark.parametrize("ratio", [2, 3])
-def test_cp_image_split_points_and_frame_sharding_gradients(fsdp: bool, ac: bool, ratio: int) -> None:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_worker, args=(port, fsdp, ac, ratio), nprocs=2, join=True)
+def test_cp_image_split_points_and_frame_sharding_gradients(tmp_path: Path, fsdp: bool, ac: bool, ratio: int) -> None:
+    mp.spawn(_worker, args=(str(tmp_path / "rendezvous"), fsdp, ac, ratio), nprocs=2, join=True)

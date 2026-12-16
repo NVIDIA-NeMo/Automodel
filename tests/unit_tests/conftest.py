@@ -13,7 +13,6 @@
 # limitations under the License.
 import ast
 import fnmatch
-import importlib
 import json
 import math
 import multiprocessing
@@ -22,8 +21,8 @@ import re
 import statistics
 import subprocess
 import sys
-import types
 import warnings
+from collections.abc import Iterator
 from pathlib import Path
 from shutil import rmtree
 
@@ -35,23 +34,6 @@ from _pytest.runner import runtestprotocol
 
 os.environ.setdefault("HF_CACHE", "/home/TestData/lite/hf_cache")
 os.environ.setdefault("HF_HOME", "/home/TestData/HF_HOME")
-
-# ---------------------------------------------------------------------------
-# Shim: ``transformers.initialization`` was added in transformers >=4.48.
-# Older versions keep ``no_init_weights`` in ``transformers.modeling_utils``.
-# Provide a thin compatibility module so that
-# ``from transformers.initialization import no_init_weights`` works regardless
-# of the installed version.
-# ---------------------------------------------------------------------------
-if "transformers.initialization" not in sys.modules:
-    try:
-        importlib.import_module("transformers.initialization")
-    except ModuleNotFoundError:
-        from transformers.modeling_utils import no_init_weights
-
-        _compat = types.ModuleType("transformers.initialization")
-        _compat.no_init_weights = no_init_weights
-        sys.modules["transformers.initialization"] = _compat
 
 # Ensure tests import the in-repo sources (not an installed site-packages copy).
 # This is important when `nemo_automodel` is also installed in the environment.
@@ -668,6 +650,25 @@ def _fail_on_leaked_process_group():
             "calls init_process_group without a matching destroy_process_group",
             pytrace=False,
         )
+
+
+# The start method this pytest process had before any test ran; None means not chosen yet.
+_SESSION_START_METHOD = multiprocessing.get_start_method(allow_none=True)
+
+
+@pytest.fixture(autouse=True)
+def _restore_multiprocessing_start_method() -> Iterator[None]:
+    """Put the process-wide multiprocessing start method back after every test.
+
+    Building a ``ParallelAwareDataloader`` switches a process that has not chosen a start method
+    to ``spawn``, and the first worker started from the default context fixes it to the platform
+    default. Either choice outlives the test, so how a later test starts its dataloader workers
+    depended on which tests ran before it in the same pytest process. After a leaked ``spawn``
+    every worker re-imports torch, and tests that take a fraction of a second with ``fork`` take
+    tens of seconds each.
+    """
+    yield
+    multiprocessing.set_start_method(_SESSION_START_METHOD, force=True)
 
 
 @pytest.fixture(autouse=True)

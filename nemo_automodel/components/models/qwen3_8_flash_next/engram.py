@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import logging
 import math
@@ -87,12 +88,46 @@ QWEN3_8_FLASH_NEXT_NGRAM_HEAD_OFFSETS = (
     280001114,
     300001275,
 )
-QWEN3_8_FLASH_NEXT_NGRAM_PADDED_ROWS = 320001536
 # ``text_config.ple_embedding_dtype`` value of checkpoints whose PLE table is
 # stored as FP8 shards plus one global BF16 ``weight_scale``.
 QWEN3_8_FLASH_NEXT_FP8_PLE_DTYPE = "float8_e4m3fn"
 
 logger = logging.getLogger(__name__)
+
+
+def qwen3_8_flash_next_ngram_layout(
+    vocab_size_base: int, ngram_heads: int, divisible_by: int
+) -> tuple[tuple[int, ...], tuple[int, ...], int]:
+    """Derive the packed n-gram table layout from the checkpoint configuration.
+
+    Head ``i`` hashes modulo the ``i``-th prime at or above ``vocab_size_base``. The heads occupy consecutive
+    row ranges of one table, whose row count is rounded up to a multiple of ``divisible_by``. Qwen3.8-Flash-Next
+    (base 20,000,000, divisor 128) has 320,001,536 rows; Qwen4-35B-A3B (base 10,000,000, divisor 512) has
+    160,003,584.
+
+    Args:
+        vocab_size_base: ``ngram_vocab_size_base`` of the text configuration.
+        ngram_heads: Number of hash heads, ``(ngram_size - 1) * heads_per_ngram``.
+        divisible_by: ``make_ngram_vocab_size_divisible_by`` of the text configuration.
+
+    Returns:
+        The prime modulus of each head ``[ngram_heads]``, the first table row of each head ``[ngram_heads]``,
+        and the padded table row count.
+    """
+    if vocab_size_base < 2 or ngram_heads <= 0 or divisible_by <= 0:
+        raise ValueError(
+            "The n-gram table layout needs vocab_size_base >= 2 and positive ngram_heads and divisible_by; "
+            f"got {vocab_size_base}, {ngram_heads}, {divisible_by}"
+        )
+    head_vocab_sizes: list[int] = []
+    candidate = vocab_size_base
+    while len(head_vocab_sizes) < ngram_heads:
+        if all(candidate % divisor for divisor in range(2, math.isqrt(candidate) + 1)):
+            head_vocab_sizes.append(candidate)
+        candidate += 1
+    head_offsets = tuple(itertools.accumulate(head_vocab_sizes[:-1], initial=0))
+    padded_rows = -(-sum(head_vocab_sizes) // divisible_by) * divisible_by
+    return tuple(head_vocab_sizes), head_offsets, padded_rows
 
 
 _CAPACITY_MARGIN = 1.25  # capacity mode: padded rows per peer = ceil(calibrated max count x margin), aligned
@@ -1820,8 +1855,9 @@ class Qwen3_8_FlashNextPLELayer(nn.Module):
 
         Returns:
             PLE delta of shape
-            ``[batch, sequence, hc_count * hidden_size]``. The output does not
-            alias or mutate ``hidden_states``.
+            ``[batch, sequence, hc_count * hidden_size]`` in the dtype of
+            ``hidden_states``, also under autocast. The output does not alias
+            or mutate ``hidden_states``.
         """
         if hidden_states.ndim != 3:
             raise ValueError(
@@ -1877,7 +1913,9 @@ class Qwen3_8_FlashNextPLELayer(nn.Module):
         normalized_gated_value = self._apply_branch_norm(self.norm_conv, gated_value)
         gated_value = gated_value.flatten(start_dim=-2)
         normalized_gated_value = normalized_gated_value.flatten(start_dim=-2)
-        return gated_value + self._causal_short_conv(normalized_gated_value, cp_context, sequence_ids)
+        delta = gated_value + self._causal_short_conv(normalized_gated_value, cp_context, sequence_ids)
+        # Under autocast the gate's sum runs in fp32; keep the streams in their own dtype.
+        return delta.to(hidden_states.dtype)
 
     @torch.no_grad()
     def init_weights(self, initializer_range: float = 0.02) -> None:

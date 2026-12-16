@@ -425,6 +425,9 @@ uv run automodel examples/llm_pretrain/nanogpt_pretrain.yaml
 # Multi-GPU (8 GPUs)
 uv run automodel examples/llm_pretrain/nanogpt_pretrain.yaml --nproc-per-node 8
 ```
+
+To try the recipe before you preprocess FineWeb, add `--dataset.mock true --dataset.mock_vocab_size 50257`. The dataset then serves samples of the same `seq_len` whose token ids walk the vocabulary in order instead of reading `file_pattern`. Recipes whose model config names a Hugging Face checkpoint (`pretrained_model_name_or_path`) take the vocabulary from that checkpoint's tokenizer and need only `--dataset.mock true`. Mock tokens measure speed and memory, not learning.
+
 <Tip>
 Adjust the `distributed` section in the YAML config to change between Distributed Data Parallel (DDP), FSDP2, and other strategies.
 
