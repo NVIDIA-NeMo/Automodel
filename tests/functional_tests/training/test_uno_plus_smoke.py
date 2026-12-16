@@ -18,7 +18,6 @@ from __future__ import annotations
 import copy
 import math
 import os
-import sys
 
 import datasets
 import pytest
@@ -30,16 +29,6 @@ from nemo_automodel.recipes.dllm.strategy import UnoPlusStrategy
 from nemo_automodel.recipes.dllm.train_ft import DiffusionLMSFTRecipe
 
 datasets.disable_caching()
-
-
-def _get_cfg_path() -> str:
-    argv = sys.argv[1:]
-    for i, tok in enumerate(argv):
-        if tok in ("--config", "-c"):
-            if i + 1 >= len(argv):
-                raise ValueError("Expected a path after --config")
-            return argv[i + 1]
-    raise ValueError("Expected --config/-c to be provided by the functional-test launcher")
 
 
 def _trained_state(recipe: DiffusionLMSFTRecipe) -> dict[str, torch.Tensor]:
@@ -78,7 +67,7 @@ def test_uno_plus_smoke():
     - a step in which one rank has no supervised token finishes
     - resuming from the step-3 checkpoint reproduces the trained adapter and heads of the uninterrupted run
     """
-    cfg = parse_args_and_load_config(_get_cfg_path())
+    cfg = parse_args_and_load_config("tests/functional_tests/dllm/uno_plus_smoke.yaml")
     resume_cfg = copy.deepcopy(cfg)
     recipe = DiffusionLMSFTRecipe(cfg)
     recipe.setup()

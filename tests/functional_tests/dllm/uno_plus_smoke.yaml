@@ -5,7 +5,7 @@
 # stage switches and their optimizer restarts within 6 steps, and the step-3 checkpoint is used to check
 # that resuming reproduces the uninterrupted run.
 #
-# Launched by L2_DLLM_Uno_Plus_Smoke.sh, which sets checkpoint.checkpoint_dir.
+# Launched by L2_DLLM_Uno_Smoke.sh, which sets checkpoint.checkpoint_dir.
 
 recipe: DiffusionLMSFTRecipe
 
