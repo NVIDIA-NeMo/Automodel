@@ -66,9 +66,11 @@ if _HAVE_TRITON and _HAVE_TL:
         BLOCK_Q: tl.constexpr,
         BLOCK_K: tl.constexpr,
     ):
+        # Scalar strides below 2**31 arrive as int32, so every index they multiply must be int64.
         row = tl.program_id(0).to(tl.int64) * BLOCK_Q + tl.arange(0, BLOCK_Q)
-        col = tl.program_id(1) * BLOCK_K + tl.arange(0, BLOCK_K)
-        batch, group = tl.program_id(2) // GROUPS, tl.program_id(2) % GROUPS
+        col = tl.program_id(1).to(tl.int64) * BLOCK_K + tl.arange(0, BLOCK_K)
+        batch_group = tl.program_id(2).to(tl.int64)
+        batch, group = batch_group // GROUPS, batch_group % GROUPS
         dim = tl.arange(0, BLOCK_D)
         keys = tl.load(
             k + batch * k_batch + col[None, :] * k_region + dim[:, None],

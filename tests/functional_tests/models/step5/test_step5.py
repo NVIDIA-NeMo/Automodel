@@ -141,22 +141,34 @@ def test_cuda_indexer_scores_and_region_bitmap() -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_cuda_indexer_scores_past_int32_query_offset() -> None:
-    """Score a tile whose query offset passes 2**31 elements (issue #5325)."""
+@pytest.mark.parametrize(
+    "shape,regions,start,stop,min_gib",
+    [
+        pytest.param((1, 524320, 4, 4, 256), 333, 524288, 524320, 12, id="query_row"),
+        pytest.param((3, 262144, 4, 4, 256), 333, 0, 32, 12, id="query_batch"),
+        pytest.param((1, 65536, 3, 4, 16), 16384, 0, 65536, 20, id="output_group"),
+    ],
+)
+def test_cuda_indexer_scores_past_int32_offsets(
+    shape: tuple[int, int, int, int, int], regions: int, start: int, stop: int, min_gib: int
+) -> None:
+    """Score tiles whose row, batch, or group offset reaches 2**31 elements (issue #5325)."""
     from nemo_automodel.components.models.step5.sparse import indexer_score_tile
 
-    queries, start, groups, heads, dim = 524320, 524288, 4, 4, 256
-    if torch.cuda.get_device_properties(0).total_memory < 12 * 2**30:
-        pytest.skip("needs about 4.3 GB for the query tensor")
+    if torch.cuda.get_device_properties(0).total_memory < min_gib * 2**30:
+        pytest.skip(f"needs a GPU with at least {min_gib} GiB")
     torch.manual_seed(5325)
-    query = torch.zeros(1, queries, groups, heads, dim, device="cuda", dtype=torch.bfloat16)
-    query[:, start:] = torch.randn(1, queries - start, groups, heads, dim, device="cuda").to(torch.bfloat16)
-    weights = torch.zeros(1, queries, groups, heads, device="cuda")
-    weights[:, start:] = torch.randn(1, queries - start, groups, heads, device="cuda")
-    summary = torch.randn(1, 333, dim, device="cuda").to(torch.bfloat16)
-    actual = indexer_score_tile(query, weights, summary, start, queries)
-    expected = indexer_score_tile(query[:, start:].clone(), weights[:, start:].clone(), summary, 0, queries - start)
-    assert expected.abs().sum() > 0
+    batch, _, _, heads, dim = shape
+    # Only the last 32 rows of the last batch and group are nonzero; they sit past the int32 limit.
+    last = (slice(-1, None), slice(stop - 32, stop), slice(-1, None))
+    query = torch.zeros(shape, device="cuda", dtype=torch.bfloat16)
+    query[last] = torch.randn(1, 32, 1, heads, dim, device="cuda").to(torch.bfloat16)
+    weights = torch.zeros(shape[:4], device="cuda")
+    weights[last] = torch.randn(1, 32, 1, heads, device="cuda")
+    summary = torch.randn(batch, regions, dim, device="cuda").to(torch.bfloat16)
+    actual = indexer_score_tile(query, weights, summary, start, stop)[-1:, -1:, -32:]
+    expected = indexer_score_tile(query[last].clone(), weights[last].clone(), summary[-1:].clone(), 0, 32)
+    assert expected.count_nonzero() > 0
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
