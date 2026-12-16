@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol
 import torch
 from torch import nn
 from torch.autograd.function import FunctionCtx
-from torch.distributed._functional_collectives import AsyncCollectiveTensor, all_gather_tensor_autograd
+from torch.distributed._functional_collectives import AsyncCollectiveTensor
 from torch.distributed.tensor import Replicate, Shard
 from torch.distributed.tensor.experimental import register_sharding
 
@@ -276,27 +276,6 @@ def wait_for_collective(x: torch.Tensor) -> torch.Tensor:
         The ready tensor without a copy, or the original input for other tensors.
     """
     return _WaitCollective.apply(x) if isinstance(x, AsyncCollectiveTensor) else x
-
-
-def all_gather_sequence(
-    tensor: torch.Tensor, cp_group: torch.distributed.ProcessGroup, *, dim: int = 1
-) -> torch.Tensor:
-    """Gather equal CP shards in rank order and reduce-scatter their gradients with SUM.
-
-    Args:
-        tensor: Local tensor of shape [..., local_sequence, ...] with the same shape and
-            dtype on every rank. Leading and trailing dimensions are arbitrary.
-        cp_group: Context-parallel process group.
-        dim: Sequence axis, which may be negative.
-
-    Returns:
-        Contiguous tensor of shape [..., global_sequence, ...] in the input dtype,
-        where global_sequence is local_sequence times the group size.
-    """
-    # Put sequence first so reduce-scatter splits rank blocks even for batches larger than one.
-    local = tensor.movedim(dim, 0).contiguous()
-    gathered = wait_for_collective(all_gather_tensor_autograd(local, 0, cp_group))
-    return gathered.movedim(0, dim).contiguous()
 
 
 def is_tensor_unallocated(tensor: torch.Tensor) -> bool:

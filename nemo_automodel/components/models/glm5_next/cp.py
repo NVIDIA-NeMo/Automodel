@@ -21,7 +21,7 @@ import torch
 from torch.distributed.device_mesh import DeviceMesh
 
 from nemo_automodel.components.distributed.context_parallel.sharder import ShardLayout
-from nemo_automodel.components.models.common.utils import all_gather_sequence as all_gather_sequence
+from nemo_automodel.components.distributed.cp_vision_frame_shard import all_gather_sequence as all_gather_sequence
 from nemo_automodel.shared.import_utils import safe_import_from
 
 _PAD_DOC_ID = 0
