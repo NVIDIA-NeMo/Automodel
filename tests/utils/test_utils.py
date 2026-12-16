@@ -16,6 +16,7 @@ import os
 import signal
 import subprocess
 import sys
+from pathlib import Path
 
 
 def run_test_script(folder, test_filename):
@@ -59,3 +60,31 @@ def run_test_script(folder, test_filename):
             os.killpg(os.getpgid(p.pid), signal.SIGTERM)
         except ProcessLookupError:
             pass
+
+
+def run_torchrun_test(args: list[str], env: dict[str, str], log_path: Path, timeout: int) -> None:
+    """Launch a single-node test and let torchrun reap its separate worker sessions on timeout."""
+    command = [sys.executable, "-m", "torch.distributed.run", "--standalone", "--max-restarts=0", *args]
+    with log_path.open("w") as log:
+        process = subprocess.Popen(
+            command,
+            cwd=Path(__file__).resolve().parents[2],
+            env=env,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        try:
+            returncode = process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired as error:
+            raise AssertionError(f"torchrun exceeded {timeout}s. Log at {log_path}\n{log_path.read_text()}") from error
+        finally:
+            if process.poll() is None:
+                # SIGKILL on the launcher alone leaves ranks running in their own process groups.
+                process.terminate()
+                try:
+                    process.wait(timeout=35)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+    assert returncode == 0, f"torchrun exit {returncode}. Log at {log_path}\n{log_path.read_text()}"

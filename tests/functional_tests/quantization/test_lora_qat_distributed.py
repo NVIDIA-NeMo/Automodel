@@ -17,7 +17,7 @@
 CPU regressions cover precision conditioning and synchronized Gloo failures.
 The GPU gate deliberately FAILS, never skips, if two CUDA/BF16 GPUs or required
 dependencies are unavailable. Each GPU launch has a
-180-second wall timeout, including startup, and kills its whole process group.
+180-second wall timeout, including startup, and asks torchrun to stop both ranks.
 Do not launch pytest itself under torchrun. The sibling worker also supports
 direct torchrun execution with --mode all --output DIRECTORY.
 """
@@ -25,8 +25,6 @@ direct torchrun execution with --mode all --output DIRECTORY.
 import copy
 import json
 import os
-import signal
-import subprocess
 import sys
 from pathlib import Path
 
@@ -34,13 +32,14 @@ import pytest
 import torch
 
 from tests.functional_tests.quantization import qat_distributed_worker as worker
+from tests.utils.test_utils import run_torchrun_test
 
 _ROOT = Path(__file__).resolve().parents[3]
 _WORKER = Path(__file__).with_name("qat_distributed_worker.py")
 
 
 @pytest.mark.gpu
-@pytest.mark.timeout(200)
+@pytest.mark.timeout(230)
 @pytest.mark.parametrize("mode,expected_cases", [("fsdp", 6), ("ep", 36)])
 def test_lora_qat_distributed(tmp_path: Path, mode: str, expected_cases: int) -> None:
     """Run real collectives and require successful numerical reports from both ranks."""
@@ -50,36 +49,14 @@ def test_lora_qat_distributed(tmp_path: Path, mode: str, expected_cases: int) ->
     env.update(OMP_NUM_THREADS="2", MKL_NUM_THREADS="2", TORCH_NCCL_ASYNC_ERROR_HANDLING="1")
     env["PYTHONPATH"] = str(_ROOT) + os.pathsep + env.get("PYTHONPATH", "")
     command = [
-        sys.executable,
-        "-m",
-        "torch.distributed.run",
-        "--standalone",
-        "--nnodes=1",
         "--nproc-per-node=2",
-        "--max-restarts=0",
         str(_WORKER),
         "--mode",
         mode,
         "--output",
         str(tmp_path),
     ]
-    log_path = tmp_path / "torchrun.log"
-    with log_path.open("w") as log:
-        process = subprocess.Popen(
-            command, cwd=_ROOT, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True
-        )
-        try:
-            returncode = process.wait(timeout=180)
-        except subprocess.TimeoutExpired:
-            pytest.fail(f"{mode}: torchrun exceeded 180 seconds; log:\n{log_path.read_text()}")
-        finally:
-            # Also kill grandchildren if pytest is interrupted or the launcher exits early.
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            process.wait(timeout=10)
-    assert returncode == 0, f"{mode}: torchrun exit {returncode}\n{log_path.read_text()}"
+    run_torchrun_test(command, env, tmp_path / "torchrun.log", timeout=180)
     reports = [json.loads((tmp_path / f"rank-{rank}.json").read_text()) for rank in range(2)]
     for rank, report in enumerate(reports):
         assert report["rank"] == rank and report["world_size"] == 2
@@ -246,7 +223,7 @@ def test_conditioned_oracle_cpu(case: worker._Case) -> None:
                 )
 
 
-@pytest.mark.timeout(240)
+@pytest.mark.timeout(260)
 def test_synchronized_checks_gloo(tmp_path: Path) -> None:
     """Run real CPU EP and prove a rank-only mismatch cannot strand its peer."""
     code = """
@@ -257,7 +234,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed.device_mesh import init_device_mesh
 from tests.functional_tests.quantization import qat_distributed_worker as worker
-torch.set_num_threads(2)
+torch.set_num_threads(1)
 dist.init_process_group('gloo', timeout=timedelta(seconds=15))
 try:
     for failing_rank, label in ((0, 'output'), (1, 'gradient'), (0, 'resume')):
@@ -308,36 +285,10 @@ finally:
     dist.destroy_process_group()
 """
     env = os.environ.copy()
-    env.update(OMP_NUM_THREADS="2", MKL_NUM_THREADS="2")
-    log_path = tmp_path / "gloo.log"
-    with log_path.open("w") as log:
-        process = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "torch.distributed.run",
-                "--standalone",
-                "--nproc-per-node=2",
-                "--max-restarts=0",
-                "--no-python",
-                sys.executable,
-                "-c",
-                code,
-            ],
-            cwd=_ROOT,
-            env=env,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-        try:
-            returncode = process.wait(timeout=210)
-        except subprocess.TimeoutExpired:
-            pytest.fail(f"Gloo regression exceeded 210 seconds; log:\n{log_path.read_text()}")
-        finally:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            process.wait(timeout=10)
-    assert returncode == 0, log_path.read_text()
+    env.update(OMP_NUM_THREADS="1", MKL_NUM_THREADS="1")
+    run_torchrun_test(
+        ["--nproc-per-node=2", "--no-python", sys.executable, "-c", code],
+        env,
+        tmp_path / "gloo.log",
+        timeout=210,
+    )

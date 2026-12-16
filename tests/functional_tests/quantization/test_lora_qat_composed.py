@@ -21,15 +21,13 @@ passing does NOT authorize lifting production high-level QAT guards.
 
 import json
 import os
-import signal
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
 import torch
 
 from tests.functional_tests.quantization import qat_composed_worker as worker
+from tests.utils.test_utils import run_torchrun_test
 
 _ROOT = Path(__file__).resolve().parents[3]
 _WORKER = Path(__file__).with_name("qat_composed_worker.py")
@@ -82,13 +80,11 @@ def _validate_report(
 
 
 @pytest.mark.gpu
-@pytest.mark.timeout(200)
+@pytest.mark.timeout(230)
 @pytest.mark.parametrize("architecture", worker._ARCHITECTURES)
 @pytest.mark.parametrize("dtype", worker._DTYPES)
 @pytest.mark.parametrize("activation_checkpointing", [False, True], ids=["no-ac", "ac"])
-def test_lora_qat_composed(
-    tmp_path: Path, architecture: str, dtype: str, activation_checkpointing: bool
-) -> None:
+def test_lora_qat_composed(tmp_path: Path, architecture: str, dtype: str, activation_checkpointing: bool) -> None:
     """Require actual composed-model forward/backward/update evidence from both ranks."""
     assert int(os.environ.get("WORLD_SIZE", "1")) == 1, "Launch pytest normally, not under torchrun"
     env = os.environ.copy()
@@ -96,13 +92,7 @@ def test_lora_qat_composed(
     env.update(OMP_NUM_THREADS="2", MKL_NUM_THREADS="2", TORCH_NCCL_ASYNC_ERROR_HANDLING="1")
     env["PYTHONPATH"] = str(_ROOT) + os.pathsep + env.get("PYTHONPATH", "")
     command = [
-        sys.executable,
-        "-m",
-        "torch.distributed.run",
-        "--standalone",
-        "--nnodes=1",
         "--nproc-per-node=2",
-        "--max-restarts=0",
         str(_WORKER),
         "--architecture",
         architecture,
@@ -113,25 +103,14 @@ def test_lora_qat_composed(
     ]
     if activation_checkpointing:
         command.append("--activation-checkpointing")
-    log_path = tmp_path / "torchrun.log"
-    with log_path.open("w") as log:
-        process = subprocess.Popen(
-            command, cwd=_ROOT, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True
-        )
-        try:
-            returncode = process.wait(timeout=180)
-        except subprocess.TimeoutExpired:
-            pytest.fail(f"Composed gate exceeded 180s; partial rank reports: {tmp_path}\n{log_path.read_text()}")
-        finally:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            process.wait(timeout=10)
-    assert returncode == 0, f"torchrun exit {returncode}; rank reports: {tmp_path}\n{log_path.read_text()}"
+    run_torchrun_test(command, env, tmp_path / "torchrun.log", timeout=180)
     for rank in range(2):
         _validate_report(
-            json.loads((tmp_path / f"rank-{rank}.json").read_text()), architecture, dtype, rank, activation_checkpointing
+            json.loads((tmp_path / f"rank-{rank}.json").read_text()),
+            architecture,
+            dtype,
+            rank,
+            activation_checkpointing,
         )
 
 
