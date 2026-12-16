@@ -43,24 +43,6 @@ def _to_local(proj: torch.Tensor) -> torch.Tensor:
     return proj.to_local() if isinstance(proj, DTensor) else proj
 
 
-def _empty_expert_output(output: torch.Tensor, *dependencies: torch.Tensor) -> torch.Tensor:
-    """Keep idle ranks in checkpoint replay and collective backward.
-
-    Args:
-        output: Zero accumulator [tokens, hidden] or [tokens, top_k, hidden],
-            or empty dispatched activations [0, hidden].
-        dependencies: Local inputs [tokens, hidden], routing weights [tokens, top_k]
-            or [routed_tokens, 1], and adapters [local_experts, in, out].
-
-    Returns:
-        Same shape and dtype as output, with zero gradients for all dependencies.
-    """
-    # Empty slices attach gradients without reading the tensors. Multiplication
-    # saves output for backward, forcing checkpoint to replay gather or dispatch.
-    zero = sum(t[:0].sum(dtype=torch.float32) for t in dependencies)
-    return output * (1 + zero).to(output.dtype)
-
-
 def _to_grouped_mm_operand(proj: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     """Make a projection [local_experts, in_dim, out_dim] contiguous in ``dtype``."""
     return _to_local(proj).to(dtype).contiguous()
@@ -110,8 +92,6 @@ class GroupedExpertsLoRA(GroupedExperts):
     GroupedExperts + LoRA.
 
     This class wraps `GroupedExperts` to apply LoRA to the expert weights.
-    MXFP8 experts are rejected: the additive adapter GEMMs do not implement
-    that backend. Select ``experts="torch_mm"`` or ``experts="torch"`` explicitly.
 
     Attributes:
         lora_dim (int): Rank of the LoRA adapter.
@@ -143,11 +123,6 @@ class GroupedExpertsLoRA(GroupedExperts):
         lora_A_init_method: LoraAInitMethod | str = "xavier",
         lora_dtype: torch.dtype | str | None = None,
     ) -> None:
-        if orig_module.use_mxfp8:
-            raise ValueError(
-                "Expert LoRA does not support experts='torch_mm_mxfp8'; "
-                "select experts='torch_mm' or experts='torch' explicitly."
-            )
         # Build the wrapper without allocating another full set of expert weights.
         with torch.device("meta"):
             super().__init__(orig_module.config)
@@ -274,9 +249,6 @@ class GroupedExpertsLoRA(GroupedExperts):
 
         Returns:
             Combined local activations [local_tokens, expert_dim], with x's dtype.
-            Expert parameters may be DTensors sharded on expert axis 0 of a
-            one-dimensional EP mesh. Post-down routing retains top-k slots
-            until after EP combine. Inputs are not mutated.
         """
         assert not isinstance(x, DTensor)
         input_dtype = x.dtype
@@ -425,14 +397,16 @@ class GroupedExpertsLoRA(GroupedExperts):
             gate_up_proj_bias = _to_local(self.gate_up_proj_bias).to(x.dtype)
             down_proj_bias = _to_local(self.down_proj_bias).to(x.dtype)
 
-        active_local_experts = 0
+        has_routes = False
         for i in range(experts_start_idx, experts_end_idx):
             indices_mask = torch.logical_and(indices == i, token_mask.unsqueeze(-1))
             idx, top = torch.where(indices_mask)
 
-            if idx.numel() == 0:
+            # On an idle rank, run the last expert on zero rows so autograd
+            # still reaches the inputs, routing weights and adapters.
+            if idx.numel() == 0 and (has_routes or i + 1 < experts_end_idx):
                 continue
-            active_local_experts += 1
+            has_routes = True
 
             local_idx = i - experts_start_idx
             idx_b = idx[:, None].expand(-1, x.size(1))
@@ -474,12 +448,6 @@ class GroupedExpertsLoRA(GroupedExperts):
                 y.view(-1, x.size(1)).scatter_add_(dim=0, index=slot_ids_b, src=expert_out)
             else:
                 y.scatter_add_(dim=0, index=idx_b, src=expert_out.float())
-
-        # Keep empty/fully masked ranks attached without indexing nonexistent tokens.
-        if active_local_experts == 0:
-            y = _empty_expert_output(y, x, weights, lora_gate_and_up_A, lora_gate_and_up_B, lora_down_A, lora_down_B)
-            if post_expert_output is not None:
-                y = y + post_expert_output(x.new_zeros((1, x.size(1)))).sum(dtype=torch.float32) * 0.0
 
         return y
 
@@ -553,8 +521,8 @@ class GroupedExpertsLoRA(GroupedExperts):
             if self.expert_bias:
                 assert self.gate_up_proj_bias is not None
                 assert self.down_proj_bias is not None
-                gate_up_proj_bias = _to_local(self.gate_up_proj_bias).to(x.dtype)
-                down_proj_bias = _to_local(self.down_proj_bias).to(x.dtype)
+                gate_up_proj_bias = _to_local(self.gate_up_proj_bias)
+                down_proj_bias = _to_local(self.down_proj_bias)
 
             # Gate+Up projection + LoRA
             output1 = torch._grouped_mm(permuted_x, gate_and_up_projs, offs=offs)
@@ -596,14 +564,25 @@ class GroupedExpertsLoRA(GroupedExperts):
                 scatter_ids = sorted_token_ids.unsqueeze(1).expand_as(output2)
                 y.scatter_add_(0, scatter_ids, output2.float())
         else:
-            y = _empty_expert_output(y, x, weights, lora_gate_and_up_A, lora_gate_and_up_B, lora_down_A, lora_down_B)
-            if post_expert_output is not None or per_expert_output is not None:
-                output2 = x.new_zeros((1, x.size(1)))
-                if post_expert_output is not None:
-                    output2 = post_expert_output(output2)
-                if per_expert_output is not None:
-                    output2 = _apply_per_expert_output(per_expert_output, output2, None)
-                y = y + output2.sum(dtype=torch.float32) * 0.0
+            # Use zero rows with ordinary matmul when grouped GEMM has no work.
+            # A fabricated row would let a biased transform contribute to the output.
+            empty_x = x[:0]
+            empty_probs = weights[:0, :1]
+            output1 = empty_x @ gate_and_up_projs[0]
+            output1 = output1 + (empty_x @ lora_gate_and_up_A[0] @ lora_gate_and_up_B[0]) * self.scale
+            activation_weight = (
+                torch.ones_like(empty_probs) if self.config.apply_router_weight_after_down else empty_probs
+            )
+            activated = self.expert_activation_grouped(output1, activation_weight)
+            output2 = activated @ down_projs[0]
+            output2 = output2 + (activated @ lora_down_A[0] @ lora_down_B[0]) * self.scale
+            if post_expert_output is not None:
+                output2 = post_expert_output(output2)
+            if per_expert_output is not None:
+                output2 = _apply_per_expert_output(per_expert_output, output2, tokens_per_expert)
+            if self.config.apply_router_weight_after_down:
+                output2 = _apply_router_weight_fp32(output2, empty_probs, torch.float32)
+            y.add_(output2.sum(dtype=torch.float32))
 
         return y
 
@@ -613,8 +592,6 @@ class GroupedExpertsDeepEPLoRA(GroupedExpertsDeepEP):
     GroupedExpertsDeepEP + LoRA.
 
     This class wraps `GroupedExpertsDeepEP` to apply LoRA to the expert weights using DeepEP kernels.
-    MXFP8 experts are rejected because the additive adapter GEMMs do not
-    implement that backend. Select ``experts="torch_mm"`` explicitly.
 
     Attributes:
         lora_dim (int): Rank of the LoRA adapter.
@@ -659,10 +636,6 @@ class GroupedExpertsDeepEPLoRA(GroupedExpertsDeepEP):
         lora_A_init_method: LoraAInitMethod | str = "xavier",
         lora_dtype: torch.dtype | str | None = None,
     ) -> None:
-        if orig_module.use_mxfp8:
-            raise ValueError(
-                "Expert LoRA does not support experts='torch_mm_mxfp8'; select experts='torch_mm' explicitly."
-            )
         # Preserve the existing base storage, including its dtype and device.
         with torch.device("meta"):
             super().__init__(
@@ -701,6 +674,7 @@ class GroupedExpertsDeepEPLoRA(GroupedExpertsDeepEP):
         self.ep_size = getattr(orig_module, "ep_size", 1)
         self.ep_rank = getattr(orig_module, "ep_rank", 0)
         self.token_dispatcher = getattr(orig_module, "token_dispatcher", None)
+        self.use_mxfp8 = getattr(orig_module, "use_mxfp8", False)
 
         GroupedExpertsDeepEPLoRA._init_adapter(
             self,
@@ -852,14 +826,16 @@ class GroupedExpertsDeepEPLoRA(GroupedExpertsDeepEP):
                     None if self.config.apply_router_weight_after_down else permuted_probs,
                 )
         else:
-            output2 = _empty_expert_output(
-                permuted_local_hidden_states,
-                permuted_probs,
-                lora_gate_and_up_A,
-                lora_gate_and_up_B,
-                lora_down_A,
-                lora_down_B,
+            # Preserve the dispatch backward edge on empty receiving ranks.
+            output1 = torch.matmul(permuted_local_hidden_states, gate_and_up_projs[0])
+            output1 = (
+                output1
+                + torch.matmul(torch.matmul(permuted_local_hidden_states, lora_gate_and_up_A[0]), lora_gate_and_up_B[0])
+                * self.scale
             )
+            output1_ = self.expert_activation(output1, activation_probs)
+            output2 = torch.matmul(output1_, down_projs[0])
+            output2 = output2 + torch.matmul(torch.matmul(output1_ * 0, lora_down_A[0]), lora_down_B[0]) * self.scale
 
         if post_expert_output is not None:
             output2 = post_expert_output(output2)
