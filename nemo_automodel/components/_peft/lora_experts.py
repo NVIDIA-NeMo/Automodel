@@ -24,10 +24,10 @@ import torch.nn.functional as F
 
 from nemo_automodel.components.moe.experts import (
     GroupedExperts,
+    GroupedExpertsBase,
     GroupedExpertsDeepEP,
     ProjectionName,
     _apply_router_weight_fp32,
-    _ExpertProjections,
     _to_local,
 )
 from nemo_automodel.shared.utils import dtype_from_str
@@ -79,11 +79,12 @@ def _init_stacked_lora_A(lora_A: torch.Tensor, init_method: LoraAInitMethod | st
         raise ValueError(f"expected init_method to be 'xavier' or 'kaiming', got {init_method!r}")
 
 
-class _ExpertLoRAProjections(_ExpertProjections):
-    """LoRA adapters on the frozen projections of routed experts: parameters, initialization and projections.
+class GroupedExpertsLoRAMixin(GroupedExpertsBase):
+    """LoRA adapters on the frozen weights of routed experts: their parameters, initialization and forward term.
 
-    ``GroupedExpertsLoRA`` and ``GroupedExpertsDeepEPLoRA`` differ in the dispatch class they extend; what
-    concerns the adapters is here. The base product comes from ``_base_mm``.
+    Mixed in front of a dispatch class: ``GroupedExpertsLoRA`` extends ``GroupedExperts`` and
+    ``GroupedExpertsDeepEPLoRA`` extends ``GroupedExpertsDeepEP``; what concerns the adapters is here. Each
+    projection becomes the base product (``_base_mm``) plus the adapter term.
 
     Attributes:
         lora_dim (int): Rank of the LoRA adapter.
@@ -216,12 +217,12 @@ class _ExpertLoRAProjections(_ExpertProjections):
         return base + torch.matmul(torch.matmul(rows * 0, lora_A[0]), lora_B[0]) * self.scale
 
 
-class GroupedExpertsLoRA(_ExpertLoRAProjections, GroupedExperts):
+class GroupedExpertsLoRA(GroupedExpertsLoRAMixin, GroupedExperts):
     """
     GroupedExperts + LoRA.
 
     This class wraps `GroupedExperts` to apply LoRA to the expert weights. The adapter attributes are those of
-    ``_ExpertLoRAProjections``.
+    ``GroupedExpertsLoRAMixin``.
     """
 
     def __init__(
@@ -354,12 +355,12 @@ class GroupedExpertsLoRA(_ExpertLoRAProjections, GroupedExperts):
         return y
 
 
-class GroupedExpertsDeepEPLoRA(_ExpertLoRAProjections, GroupedExpertsDeepEP):
+class GroupedExpertsDeepEPLoRA(GroupedExpertsLoRAMixin, GroupedExpertsDeepEP):
     """
     GroupedExpertsDeepEP + LoRA.
 
     This class wraps `GroupedExpertsDeepEP` to apply LoRA to the expert weights using DeepEP kernels. The adapter
-    attributes are those of ``_ExpertLoRAProjections``.
+    attributes are those of ``GroupedExpertsLoRAMixin``.
     """
 
     _expert_mlp = GroupedExpertsDeepEP._projected_expert_mlp  # the adapter rules out the dense fast paths

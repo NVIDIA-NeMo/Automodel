@@ -768,21 +768,30 @@ def _to_local(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.to_local() if isinstance(tensor, DTensor) else tensor
 
 
-class _ExpertProjections:
-    """The two projections of the routed-expert MLP, which a storage format or an adapter replaces.
+class GroupedExpertsBase(TransposedMatrixModule, nn.Module):
+    """What every grouped-experts class shares: the weights of the expert MLPs and the MLP computed with them.
 
-    ``GroupedExperts`` and ``GroupedExpertsDeepEP`` compute their forward through these methods. A packed
-    storage format overrides ``_ep_mesh_carrier``, ``_base_mm`` and ``_base_weight0``; a LoRA adapter overrides
-    ``_project`` and ``_placeholder_project``.
+    A routed expert is a small MLP: a gate/up projection, an activation and a down projection, with optional
+    biases. This class holds those two weight matrices for all experts and computes the MLP on rows that are
+    already grouped by expert. A subclass decides how tokens reach the experts: ``GroupedExperts`` gathers and
+    sorts them on the rank, ``GroupedExpertsDeepEP`` dispatches them with DeepEP / HybridEP.
+
+    Two mixins replace one part each and leave the dispatch alone. A storage mixin
+    (``MXFP4ExpertStorageMixin``, ``NVFP4ExpertStorageMixin``) keeps the weights packed and overrides how they
+    are multiplied: ``_base_mm``, ``_base_weight0`` and ``_ep_mesh_carrier``. ``GroupedExpertsLoRAMixin`` adds
+    the adapter term to each projection: ``_project`` and ``_placeholder_project``.
 
     The class attributes record where the expert classes behave differently. The shared forwards keep each
     class as it was; a class that deviates overrides the attribute.
+
+    Attributes:
+        gate_and_up_projs (nn.Parameter): Gate and up projection (gated activation) or up projection alone, of
+            shape [experts, expert_dim, gate_up_dim].
+        down_projs (nn.Parameter): Down projection of shape [experts, inter_dim, expert_dim].
+        gate_up_proj_bias (nn.Parameter | None): Bias of shape [experts, gate_up_dim], with ``config.expert_bias``.
+        down_proj_bias (nn.Parameter | None): Bias of shape [experts, expert_dim], with ``config.expert_bias``.
     """
 
-    config: MoEConfig
-    use_mxfp8: bool
-    expert_bias: bool
-    is_gated: bool
     gate_and_up_projs: nn.Parameter | DTensor
     down_projs: nn.Parameter | DTensor
     gate_up_proj_bias: nn.Parameter | DTensor | None
@@ -803,6 +812,23 @@ class _ExpertProjections:
     # DeepEP dispatch, rank without rows: whether the placeholder runs the dispatched zero rows (which keeps
     # the dispatch backward) or a zeroed row of the local input.
     _empty_rank_runs_dispatched_rows: ClassVar[bool] = True
+
+    def __init__(self, config: MoEConfig, backend: Optional["BackendConfig"] = None) -> None:
+        """Keep the configuration and allocate the expert weights.
+
+        Args:
+            config: MoE configuration containing expert parameters.
+            backend: Backend configuration. ``backend.experts == "torch_mm_mxfp8"`` routes the grouped GEMMs
+                through torchao's MXFP8 kernel (see ``_torch_mm_experts_fwd``).
+        """
+        super().__init__()
+        self.config = config
+        self.expert_bias = config.expert_bias
+        self.is_gated = is_gated_activation(config.expert_activation)
+        self.use_mxfp8 = backend is not None and backend.experts == "torch_mm_mxfp8"
+        if backend is not None and backend.compile_router_weight:
+            _compile_router_weight_cores()
+        self._create_projections()
 
     def _create_projections(self) -> None:
         """Allocate the unquantized projections and, with ``config.expert_bias``, their biases; all uninitialised.
@@ -916,7 +942,7 @@ class _ExpertProjections:
         return _apply_bias(out, self._bias(self.down_proj_bias, rows.dtype), tokens_per_expert, bias_probs)
 
 
-class GroupedExperts(_ExpertProjections, TransposedMatrixModule, nn.Module):
+class GroupedExperts(GroupedExpertsBase):
     """
     Sparse MoE implementation using all-gather/reduce-scatter primitives.
 
@@ -943,21 +969,10 @@ class GroupedExperts(_ExpertProjections, TransposedMatrixModule, nn.Module):
             backend: Backend configuration. When backend.experts is "torch_mm",
                 uses torch._grouped_mm instead of per-expert loop.
         """
-        super().__init__()
-        self.config = config
+        super().__init__(config, backend)
         self.n_routed_experts = config.n_routed_experts
-        self.expert_bias = config.expert_bias
-        self.is_gated = is_gated_activation(config.expert_activation)
-        # "gmm" is a deprecated compatibility alias for "torch_mm".
-        # "torch_mm_mxfp8" dispatches identically but routes the grouped
-        # GEMMs through torchao's MXFP8 kernel (see _torch_mm_experts_fwd).
+        # "gmm" is a deprecated compatibility alias for "torch_mm"; "torch_mm_mxfp8" dispatches identically.
         self.use_torch_mm = backend is not None and backend.experts in ("gmm", "torch_mm", "torch_mm_mxfp8")
-        self.use_mxfp8 = backend is not None and backend.experts == "torch_mm_mxfp8"
-        if backend is not None and backend.compile_router_weight:
-            _compile_router_weight_cores()
-
-        self._create_projections()
-
         self.expert_activation_grouped = get_expert_activation_for_deepep(config)
 
     @staticmethod
@@ -1612,7 +1627,7 @@ def _checkpointed_chunked_expert_mlp(
     return output
 
 
-class GroupedExpertsDeepEP(_ExpertProjections, TransposedMatrixModule, nn.Module):
+class GroupedExpertsDeepEP(GroupedExpertsBase):
     """
     Sparse MoE implementation using grouped GEMM with DeepEP token dispatch.
 
@@ -1651,20 +1666,11 @@ class GroupedExpertsDeepEP(_ExpertProjections, TransposedMatrixModule, nn.Module
             dispatcher_share_token_dispatcher: Whether to share a flex dispatcher communication manager across layers.
             dispatcher_async_dispatch: Whether DeepEP/UCCL-EP dispatch and combine should run asynchronously.
         """
-        super().__init__()
-
-        self.config = config
-        # This module is always a native grouped-MM implementation. "torch_mm_mxfp8"
-        # routes the grouped
-        # GEMMs through torchao's MXFP8 kernel (see _torch_mm_experts_fwd).
-        self.use_mxfp8 = backend is not None and backend.experts == "torch_mm_mxfp8"
-        if backend is not None and backend.compile_router_weight:
-            _compile_router_weight_cores()
+        # This module is always a native grouped-MM implementation.
+        super().__init__(config, backend)
         # Benchmark-only (BackendConfig.benchmark_static_routing, validated there): routing
         # metadata is identical per microbatch, so host copies of it can be cached.
         self.static_routing = backend is not None and backend.benchmark_static_routing
-        self.expert_bias = config.expert_bias
-        self.is_gated = is_gated_activation(config.expert_activation)
         self.nccl_ep = backend.nccl_ep if backend is not None else NcclEpConfig()
         self.dispatcher_backend = dispatcher_backend
         self.dispatcher_num_sms = dispatcher_num_sms
@@ -1719,8 +1725,6 @@ class GroupedExpertsDeepEP(_ExpertProjections, TransposedMatrixModule, nn.Module
                 "dispatcher_capacity_factor is not supported for experts with expert_bias=True; "
                 "leave it at None (blocking HybridEP dispatch) for this model."
             )
-
-        self._create_projections()
 
         self.token_dispatcher = None
         self.expert_activation = get_expert_activation_for_deepep(config)
