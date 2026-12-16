@@ -1,0 +1,153 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Full Muse Spark Open (62 layers) synthetic pretraining on 32 nodes / 256 H100.
+# EP64 / PP4 (interleaved1f1b, two chunks per rank) / CP1 / TP1 / DP64,
+# LBS16 / GBS1024 / GA1, PP microbatch 1. Fixed 4096-token mock rows, random
+# initialization; the vision and audio towers are frozen and receive no input.
+# Only the checkpoint's config.json is read; override the path for a local copy.
+#
+# Measured with --benchmark (balanced gate and static routing, not learned routing),
+# 13 steps after 3 warm-up steps: 19.5 s/step, 840 tokens/s/GPU, 23.5% MFU against the
+# 989 TFLOPs/s H100 BF16 peak. Peak device memory: 77.7 GB on the first pipeline stage,
+# 60-64 GB on the other three.
+
+recipe: TrainFinetuneRecipeForNextTokenPrediction
+seed: 1234
+
+step_scheduler:
+  global_batch_size: 1024
+  # 256 GPUs / (PP=4 * CP=1 * TP=1) = DP=64; GBS=1024 gives GA=1.
+  # LBS 32 does not fit: the first pipeline stage, which also gathers the embedding table,
+  # fills its 80 GB and the allocator stalls.
+  local_batch_size: 16
+  ckpt_every_steps: 1000
+  val_every_steps: null
+  gc_every_steps: 5
+  num_epochs: null
+  max_steps: 1000
+  log_remote_every_steps: 1
+
+dist_env:
+  backend: nccl
+  # Cold-start forwards can exceed the default 10-minute PP receive timeout.
+  timeout_minutes: 60
+
+model:
+  _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_config
+  config:
+    _target_: nemo_automodel.components.models.muse_spark.configuration_muse_spark.MuseSparkConfig.from_pretrained
+    pretrained_model_name_or_path: meta-models/Muse-Spark-open-816B-A42B
+  torch_dtype: bfloat16
+  use_liger_kernel: false
+  backend:
+    _target_: nemo_automodel.components.models.common.BackendConfig
+    attn: te
+    linear: te
+    rms_norm: torch_fp32
+    compile_norm: true
+    experts: torch_mm
+    dispatcher: hybridep
+    compile_router_weight: true
+    rope_fusion: false
+    gate_precision: float32
+    fake_balanced_gate: false
+    fake_gate_noise: 0.0
+    benchmark_static_routing: false
+    enable_hf_state_dict_adapter: true
+    enable_fsdp_optimizations: true
+
+distributed:
+  strategy: fsdp2
+  dp_size: none
+  tp_size: 1
+  cp_size: 1
+  pp_size: 4
+  ep_size: 64
+  sequence_parallel: false
+  activation_checkpointing: true
+  reshard_after_forward: true
+  defer_fsdp_grad_sync: false
+  multimodal:
+    # The frozen towers never run on text; per-layer FSDP units keep them sharded, whereas the
+    # default root unit gathers their 4 GiB on every first-stage rank for every microbatch.
+    frozen_sharding: per_layer
+  moe:
+    reshard_after_forward: true
+    wrap_outer_model: true
+    ignore_router_for_ac: true
+  pipeline:
+    pp_schedule: interleaved1f1b
+    pp_microbatch_size: 1
+    scale_grads_in_schedule: false
+    layers_per_stage: 8
+    patch_inner_model: false
+    patch_causal_lm_model: false
+
+freeze_config:
+  freeze_vision_tower: true
+  freeze_audio_tower: true
+  freeze_language_model: false
+
+checkpoint:
+  enabled: false
+
+loss_fn:
+  _target_: nemo_automodel.components.loss.linear_ce.FusedLinearCrossEntropy
+  reduction: sum
+  # The last pipeline stage has memory to spare for one microbatch of logits (1.7 GB in
+  # bf16); the cce kernel avoids them but took about four times longer per microbatch.
+  impl: torch_compile
+  # Match the Muse checkpoint output_soft_cap_temp after the fused projection.
+  logit_softcapping: 20.0
+
+dataset:
+  _target_: nemo_automodel.components.datasets.llm.mock_iterable_dataset.MockIterableDatasetConfig
+  vocab_size: 202048
+  seq_len: 4096
+  # default_collater marks input_ids == 0 as padding, and padding skips the experts.
+  exclude_token_ids: [0]
+
+dataloader:
+  _target_: torchdata.stateful_dataloader.StatefulDataLoader
+  collate_fn: nemo_automodel.components.datasets.utils.default_collater
+  num_workers: 1
+  pin_memory: true
+
+optimizer:
+  _target_: torch.optim.AdamW
+  betas: [0.9, 0.95]
+  eps: 1e-8
+  lr: 5.0e-6
+  weight_decay: 0.1
+
+lr_scheduler:
+  lr_decay_style: constant
+
+clip_grad_norm:
+  max_norm: 1.0
+
+prewarm:
+  # Create gradient clipping's NCCL communicators before step 0 fills the allocator pool.
+  comm_groups: true
+  cublas_backward: true
+
+wandb:
+  enable: false
+
+ci:
+  nemo_ci_schedule: skipped
+  cluster_tag: h100
+  recipe_owner: HuiyingLi
+  nodes: 32
+  nproc_per_node: 8
+  time: "01:00:00"
+  env_vars:
+    RDZV_TIMEOUT: "900"
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+  perf_testing:
+    # Paused: the checkpoint repository is gated and CI cannot read its config.json.
+    schedule: disabled
+    fake_balanced_gate: true
+    benchmark_static_routing: true
+    warmup_steps: 3

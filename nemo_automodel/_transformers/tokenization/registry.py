@@ -123,6 +123,7 @@ def _register_default_tokenizers():
         "kimi_k31",
         "nemo_automodel.components.models.kimi_k3.tokenization:TikTokenTokenizer",
     )
+    TokenizerRegistry.register("ergo", "nemo_automodel.components.models.ergo.tokenization:ErgoTokenizer")
     # These models' chat templates render each tool-call argument as its own field, so they need
     # the arguments as dicts; datasets store them as JSON strings.
     dict_tool_arguments = "nemo_automodel._transformers.tokenization.tool_call_arguments:DictToolArgumentsTokenizer"

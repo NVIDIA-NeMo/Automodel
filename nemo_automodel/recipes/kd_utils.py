@@ -371,29 +371,6 @@ class KDMeshBridge:
     def is_teacher(self) -> bool:
         return self.rank in self.teacher_ranks
 
-    def move_to_device(self, value: Any) -> Any:
-        """Move every tensor leaf in a nested value to the bridge device.
-
-        Tensor leaves may have arbitrary shapes and axis order.
-
-        Args:
-            value: Nested dictionaries, lists, tuples, scalar values, and tensor
-                leaves.
-
-        Returns:
-            Equivalent nested value whose tensors preserve shape and dtype on
-            ``self.device``. Input containers are not mutated.
-        """
-        if isinstance(value, torch.Tensor):
-            return value.to(self.device, non_blocking=True)
-        if isinstance(value, dict):
-            return {key: self.move_to_device(item) for key, item in value.items()}
-        if isinstance(value, list):
-            return [self.move_to_device(item) for item in value]
-        if isinstance(value, tuple):
-            return tuple(self.move_to_device(item) for item in value)
-        return value
-
     @staticmethod
     def match_student_vocab_shard(
         student_logits: torch.Tensor,

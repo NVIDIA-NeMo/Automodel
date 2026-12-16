@@ -136,6 +136,7 @@ ci:
   perf_testing:
     fake_balanced_gate: true
     schedule: nightly
+    warmup_steps: 5
   nproc_per_node: 4
   env_vars:
     PYTORCH_ALLOC_CONF: expandable_segments:True

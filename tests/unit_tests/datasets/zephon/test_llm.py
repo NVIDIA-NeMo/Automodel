@@ -14,6 +14,10 @@
 
 """Local token resolution and source normalization contracts."""
 
+import subprocess
+import sys
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -22,12 +26,39 @@ from nemo_automodel.components.datasets.zephon.config import (
 )
 from nemo_automodel.components.datasets.zephon.llm import (
     measure_pretokenized_document,
+    normalize_instruction_chat,
     normalize_pretokenized_document,
     resolve_token_ids,
 )
 from tests.utils.zephon_text_fixtures import tokenizer as tokenizer
 
 _SETTINGS = {"sources": [{"name": "text", "path": "unused"}]}
+
+
+def test_instruction_normalization_retains_native_messages_and_whitespace():
+    columns = {"context": "c", "question": "q", "answer": "a"}
+    payload = {"c": "w0", "q": "w1", "a": "w2 w3"}
+    assert normalize_instruction_chat(payload, column_mapping=columns, use_hf_chat_template=False) == {
+        "messages": [
+            {"role": "user", "content": "w0 w1 "},
+            {"role": "assistant", "content": "w2 w3"},
+        ]
+    }
+    assert normalize_instruction_chat(payload, column_mapping=columns, use_hf_chat_template=True) == {
+        "messages": [
+            {"role": "system", "content": "w0"},
+            {"role": "user", "content": "w1"},
+            {"role": "assistant", "content": "w2 w3"},
+        ]
+    }
+    assert payload == {"c": "w0", "q": "w1", "a": "w2 w3"}
+
+
+def test_instruction_normalization_rejects_nontext_columns():
+    with pytest.raises(ValueError, match="must contain strings"):
+        normalize_instruction_chat(
+            {"q": ["w0"], "a": "w1"}, column_mapping={"question": "q", "answer": "a"}, use_hf_chat_template=False
+        )
 
 
 def test_pretokenized_schema_preserves_unshifted_tokens_and_masks():
@@ -122,6 +153,24 @@ def test_pretokenized_short_and_unsupervised_documents_are_retained():
         normalize_pretokenized_document({"tokens": [2, 3], "loss_mask": [0, 2]}, config=config, valid_token_ids=valid)
 
 
+def test_native_named_template_uses_selected_string_for_masks_and_every_render(tokenizer):
+    from nemo_automodel.components.datasets.llm.formatting_utils import format_chat_template
+
+    template = "{% for m in messages %}{{ m['content'] }} {% endfor %}"
+    messages = [{"role": "user", "content": "w0 w1"}, {"role": "assistant", "content": "w2 w3"}]
+    tokenizer.chat_template = template
+    expected = format_chat_template(tokenizer, messages, eos_token_id=1, pad_token_id=1, answer_only_loss_mask=True)
+    tokenizer.chat_template = {"named_only": template}
+    actual = format_chat_template(tokenizer, messages, eos_token_id=1, pad_token_id=1, answer_only_loss_mask=True)
+    assert actual == expected
+    # Tool-use selection must match what HF actually renders, including auxiliary masks.
+    tokenizer.chat_template = {"default": "{% generation %}unused{% endgeneration %}", "tool_use": template}
+    assert (
+        format_chat_template(tokenizer, messages, eos_token_id=1, pad_token_id=1, tools=[], answer_only_loss_mask=True)
+        == expected
+    )
+
+
 def test_pretokenized_positions_preserve_only_valid_offline_boundaries() -> None:
     config = ZephonPretokenizedTextDatasetConfig(
         zephon=_SETTINGS,
@@ -136,3 +185,29 @@ def test_pretokenized_positions_preserve_only_valid_offline_boundaries() -> None
     for positions in ([0], [1, 2, 3, 4], [0, 2, 3, 4], [0, 1, -1, 0], [0.0, 1.0, 0.0, 1.0]):
         with pytest.raises(ValueError, match="resetting at subdocument starts"):
             normalize_pretokenized_document({**payload, "positions": positions}, preserve_positions=True, **kwargs)
+
+
+def test_instruction_helpers_do_not_initialize_hf_dataset_reader():
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+from nemo_automodel.components.datasets.llm.column_mapped_text_instruction_dataset import (
+    instruction_messages, instruction_prompt_completion,
+)
+assert "datasets" not in sys.modules
+assert "transformers" not in sys.modules
+sample = {"context": "context", "question": "question", "answer": "answer"}
+assert instruction_prompt_completion(sample) == ("context question ", "answer")
+assert instruction_messages(sample)[-1] == {"role": "assistant", "content": "answer"}
+assert "datasets" not in sys.modules
+""",
+        ],
+        cwd=Path(__file__).resolve().parents[4],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

@@ -77,7 +77,7 @@ from nemo_automodel.components.models.common.tie_word_embeddings import (
     TieSupport,
     reject_unsupported_tie_word_embeddings,
 )
-from nemo_automodel.components.models.common.utils import cast_model_to_dtype
+from nemo_automodel.components.models.common.utils import cast_model_to_dtype, mrope_position_ids_chunk_dims
 from nemo_automodel.components.models.qwen3_5.layers import (
     Qwen3_5FusedMLP,
     Qwen3_5FusedRMSNorm,
@@ -1820,6 +1820,10 @@ class Qwen3_5ForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5ForConditio
                 )
 
         return inputs_embeds
+
+    def get_pipeline_kwargs_chunk_dims(self, kwargs: dict[str, Any]) -> dict[str, int]:
+        """Split the mRoPE position ids on their batch axis under PP; see :func:`mrope_position_ids_chunk_dims`."""
+        return mrope_position_ids_chunk_dims(kwargs)
 
     def get_pipeline_stage_metas(
         self,

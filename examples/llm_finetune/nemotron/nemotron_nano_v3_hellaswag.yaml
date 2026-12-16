@@ -136,4 +136,5 @@ ci:
   perf_testing:
     fake_balanced_gate: true
     schedule: nightly
+    warmup_steps: 10
   nodes: 1

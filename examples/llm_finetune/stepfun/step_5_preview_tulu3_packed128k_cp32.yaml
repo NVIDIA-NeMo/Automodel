@@ -137,3 +137,5 @@ ci:
   nodes: 16
   cluster_tag: h100
   time: "01:00:00"
+  release:
+    step_scheduler.max_steps: 5

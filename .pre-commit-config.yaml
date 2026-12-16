@@ -87,3 +87,15 @@ repos:
         language: system
         entry: python tools/lint_numpy_pickle.py
         types: [python]
+      - id: test-file-rendezvous
+        name: "Require a port-free rendezvous for test process groups"
+        language: system
+        entry: python tools/lint_test_rendezvous.py
+        files: '^tests/.*\.py$'
+        types: [python]
+      - id: transformers-pin
+        name: "Require Transformers references to exist in the pinned release"
+        language: system
+        entry: python tools/lint_transformers_pin.py
+        files: '^(nemo_automodel|tests)/.*\.py$'
+        types: [python]

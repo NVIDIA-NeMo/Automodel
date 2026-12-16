@@ -1341,3 +1341,10 @@ class TestQwen3VLMoeForConditionalGenerationPpGuardCpu:
         Qwen3VLMoeForConditionalGeneration.forward(ms, input_ids=input_ids)
 
         torch.testing.assert_close(captured["image_grid_thw"], grid_thw_chunk)
+
+
+def test_pipeline_splits_mrope_position_ids_on_the_batch_axis():
+    model = Qwen3VLMoeForConditionalGeneration.__new__(Qwen3VLMoeForConditionalGeneration)
+
+    assert model.get_pipeline_kwargs_chunk_dims({"position_ids": torch.zeros(3, 2, 8)}) == {"position_ids": 1}
+    assert model.get_pipeline_kwargs_chunk_dims({"position_ids": torch.zeros(2, 8)}) == {}

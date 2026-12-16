@@ -785,6 +785,10 @@ class Qwen3_8_FlashNextQSAIndexer(nn.Module):
             raise ValueError(f"cu_seqlens must be a rank-1 boundary tensor, got shape {tuple(cu_seqlens.shape)}")
         boundaries = cu_seqlens.to(device=hidden_states.device, dtype=torch.long)
         document_lengths = boundaries.diff()
+        # Boundary values are read on the host below. Under CP every QSA layer of a step
+        # receives the context's boundary tensor, and the context's CPU copy serves those
+        # reads without a device-to-host copy in each layer.
+        host_boundaries, host_lengths = boundaries, document_lengths
         if cp_context is not None:
             if total_tokens != cp_context.local_sequence_length:
                 raise ValueError(
@@ -792,23 +796,26 @@ class Qwen3_8_FlashNextQSAIndexer(nn.Module):
                     f"got local={total_tokens}, context={cp_context.local_sequence_length}"
                 )
             boundary_cap = cp_context.global_sequence_length
+            if cu_seqlens is cp_context.global_cu_seqlens and cp_context.global_cu_seqlens_cpu is not None:
+                host_boundaries = cp_context.global_cu_seqlens_cpu.to(dtype=torch.long)
+                host_lengths = host_boundaries.diff()
         else:
             boundary_cap = total_tokens
         if (
-            int(boundaries[0]) != 0
-            or int(boundaries[-1]) > boundary_cap
-            or (cp_context is None and int(boundaries[-1]) != total_tokens)
-            or bool((document_lengths <= 0).any())
+            int(host_boundaries[0]) != 0
+            or int(host_boundaries[-1]) > boundary_cap
+            or (cp_context is None and int(host_boundaries[-1]) != total_tokens)
+            or bool((host_lengths <= 0).any())
         ):
             raise ValueError(
                 "cu_seqlens must start at 0, end at the packed token count, and be strictly increasing; "
-                f"got first={int(boundaries[0])}, last={int(boundaries[-1])}, T={boundary_cap}"
+                f"got first={int(host_boundaries[0])}, last={int(host_boundaries[-1])}, T={boundary_cap}"
             )
         if cp_context is not None:
             return self._forward_packed_cp(
                 hidden_states,
                 freqs_cis=freqs_cis,
-                boundaries=boundaries,
+                boundaries=host_boundaries,
                 cp_context=cp_context,
             )
 
@@ -872,7 +879,8 @@ class Qwen3_8_FlashNextQSAIndexer(nn.Module):
         Args:
             hidden_states: Local packed shard ``[1, S_local, hidden_size]``.
             freqs_cis: Local document-relative rotary values ``[1, S_local, D_rope]``.
-            boundaries: Validated global boundaries ``[num_docs + 1]``.
+            boundaries: Validated global boundaries ``[num_docs + 1]``. Only their values
+                are used, on the host; the caller passes the CP context's CPU copy when it has one.
             cp_context: Contiguous CP metadata for the packed global row.
 
         Returns:

@@ -18,6 +18,8 @@ from pathlib import Path
 
 import pytest
 import torch
+from datasets import Dataset as HFDataset
+from torch.utils.data import Dataset as TorchDataset
 from torch.utils.data import IterableDataset
 
 from nemo_automodel.components.config.loader import ConfigNode
@@ -30,6 +32,7 @@ from nemo_automodel.components.datasets.loader import (
     CollatorConfig,
     DataloaderConfig,
     NeatPackingConfig,
+    PackingConfig,
     ParallelAwareDataloader,
     StreamDatasetConfig,
     TextStreamBuildContext,
@@ -321,6 +324,31 @@ def test_neat_packing_uses_default_contract(monkeypatch):
     assert collate_fn.keywords["packing"] is DEFAULT_PACKED_SEQUENCE_CONTRACT
 
 
+@pytest.mark.parametrize("pp_enabled", [False, True])
+def test_native_loader_keeps_flash_ids_with_or_without_pipeline(monkeypatch, pp_enabled):
+    from nemo_automodel.components.models.common.packing import PackingCapabilities
+
+    monkeypatch.setattr(
+        "nemo_automodel.components.datasets.llm.neat_packing.neat_pack_dataset",
+        lambda dataset, **_: dataset,
+    )
+    document = {"input_ids": [1, 2, 3], "labels": [2, 3, 4], "position_ids": [0, 1, 0], "attention_mask": [1, 1, 2]}
+    config = DataloaderConfig(
+        dataset_config=StaticDatasetConfig([document]),
+        packing=NeatPackingConfig(packed_sequence_size=3),
+        shuffle=False,
+    )
+    batch = next(
+        iter(
+            config.build(
+                dp_rank=0, dp_world_size=1, pp_enabled=pp_enabled, packing_contract=PackingCapabilities("flash_varlen")
+            )
+        )
+    )
+    assert "_packed_seq_ids" in batch
+    assert "cu_seq_lens_q" not in batch
+
+
 def test_packing_config_build_preserves_deprecated_attention_keyword(monkeypatch):
     monkeypatch.setattr(
         "nemo_automodel.components.datasets.llm.neat_packing.neat_pack_dataset",
@@ -353,6 +381,42 @@ def test_dataloader_build_preserves_deprecated_attention_keyword(monkeypatch):
         )
 
     assert loader.collate_fn.keywords["packing"].packed_mask_type == "flash_varlen"
+
+
+class _TokenizedRows(TorchDataset):
+    """Map-style tokenized samples, so packing may tokenize them in worker processes."""
+
+    def __len__(self) -> int:
+        return 3
+
+    def __getitem__(self, idx: int) -> dict:
+        if idx >= 3:
+            raise IndexError(idx)
+        return {"input_ids": [idx + 1], "labels": [idx + 1]}
+
+
+@pytest.mark.parametrize(
+    ("num_proc", "local_gpus", "expected"),
+    [(None, 4, 8), (None, 0, 1), (3, 8, 3), (1, 8, 1)],
+    ids=["unset-gpus", "unset-no-gpus", "explicit", "explicit-serial"],
+)
+def test_unset_num_proc_tokenizes_with_two_processes_per_local_gpu(monkeypatch, num_proc, local_gpus, expected):
+    used = []
+
+    def fake_neat_pack_dataset(dataset, **kwargs):
+        used.append(kwargs["num_proc"])
+        return HFDataset.from_dict(
+            {"input_ids": [[1]], "labels": [[1]], "attention_mask": [[1]], "position_ids": [[0]]}
+        )
+
+    monkeypatch.setattr("nemo_automodel.components.datasets.llm.neat_packing.neat_pack_dataset", fake_neat_pack_dataset)
+    packing = NeatPackingConfig(packed_sequence_size=8, num_proc=num_proc)
+    config = DataloaderConfig(dataset_config=StaticDatasetConfig(_TokenizedRows()), packing=packing, shuffle=False)
+
+    config.build(dp_rank=0, dp_world_size=1, local_gpus=local_gpus)
+
+    assert used == [expected]
+    assert packing.num_proc == num_proc  # the declarative config is not rewritten
 
 
 def test_megatron_loader_preserves_schedule_and_sampler_config():
@@ -436,16 +500,14 @@ def test_rank_ordering_context_wraps_only_dataset_construction():
             events.append("dataset")
             return ["sample"]
 
-    class RecordingPackingConfig:
-        prepacked = False
-
+    class RecordingPackingConfig(PackingConfig):
         def build(self, dataset, **_):
             events.append("packing")
             return dataset, None
 
     config = DataloaderConfig(
         dataset_config=RecordingDatasetConfig(),
-        packing=RecordingPackingConfig(),
+        packing=RecordingPackingConfig(packed_sequence_size=8, num_proc=1),
         batch_size=1,
     )
 
@@ -490,6 +552,110 @@ def test_native_packing_uses_model_owned_cp_alignment(monkeypatch):
 def test_thd_rejects_unsupported_model_instead_of_silently_disabling_packing():
     with pytest.raises(ValueError, match="THD packing requires a model that consumes seq_lens"):
         ThdPackingConfig(packed_sequence_size=8).build([], supports_seq_lens=False)
+
+
+@pytest.mark.parametrize("pad_to_multiple_of", [1, 4])
+def test_thd_packs_in_batched_format_carry_document_ids_on_real_tokens(pad_to_multiple_of):
+    from nemo_automodel.components.datasets.utils import packed_sequence_thd_collater
+    from nemo_automodel.components.models.common.packing import PackingCapabilities
+
+    lengths = [3, 5, 2, 6, 1]
+    documents = [{"input_ids": [10 * n + i for i in range(n)], "labels": [n] * n} for n in lengths]
+    config = ThdPackingConfig(packed_sequence_size=12, pad_to_multiple_of=pad_to_multiple_of, output_format="batched")
+    packed, collater = config.build(documents, packing_contract=PackingCapabilities("flash_varlen"))
+    batch = collater(list(packed))
+
+    # Written from the document lengths: with alignment 4 the spans are 4, 8 | 4, 8 | 4 tokens.
+    expected = {
+        1: [[1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 0, 0], [1, 1, 1, 1, 1, 1, 2, 0, 0, 0, 0, 0]],
+        4: [[1, 1, 1, 0, 2, 2, 2, 2, 2, 0, 0, 0], [1, 1, 0, 0, 2, 2, 2, 2, 2, 2, 0, 0], [1] + [0] * 11],
+    }[pad_to_multiple_of]
+    assert batch["_packed_seq_ids"].tolist() == expected
+    thd = packed_sequence_thd_collater(list(packed))
+    for key in ("input_ids", "labels", "position_ids"):
+        assert torch.equal(batch[key], thd[key])
+
+
+@pytest.mark.parametrize(
+    ("lengths", "seq_lens", "seq_lens_padded"),
+    [
+        # Longest first, so the THD packer's sequential fill and the NEAT knapsack build the same packs.
+        ([6, 5, 4, 3, 2, 1], [[6, 5, -1000, -1000], [4, 3, 2, 1]], [[6, 6, -1000, -1000], [4, 3, 2, 3]]),
+        ([7], [[7]], [[12]]),
+        ([8, 4], [[8, 4]], [[8, 4]]),
+    ],
+)
+def test_neat_and_thd_packs_agree_in_both_output_formats(lengths, seq_lens, seq_lens_padded):
+    from nemo_automodel.components.models.common.packing import PackingCapabilities
+
+    def collate(strategy, output_format):
+        documents = [{"input_ids": [10 * n + i for i in range(n)], "labels": [n] * n} for n in lengths]
+        packing = make_packing_config(strategy, {"packed_sequence_size": 12, "output_format": output_format})
+        packed, collater = packing.build(documents, packing_contract=PackingCapabilities("flash_varlen"))
+        return collater(list(packed))
+
+    neat_thd, thd_thd = collate("neat", "thd"), collate("thd", "thd")
+    assert neat_thd["seq_lens"].tolist() == seq_lens
+    assert neat_thd["seq_lens_padded"].tolist() == seq_lens_padded
+    assert neat_thd["qkv_format"] == "thd"
+    neat_batched, thd_batched = collate("neat", "batched"), collate("thd", "batched")
+    real = thd_batched["_packed_seq_ids"] > 0
+    for neat, thd in ((neat_thd, thd_thd), (neat_batched, thd_batched)):
+        assert neat.keys() == thd.keys()
+        for key in neat.keys() - {"qkv_format", "position_ids"}:
+            assert neat[key].tolist() == thd[key].tolist(), key
+        # The two packers number the positions of the padding after a pack differently.
+        assert neat["position_ids"][real].tolist() == thd["position_ids"][real].tolist()
+
+
+@pytest.mark.parametrize(
+    ("strategy", "output_format", "expected"),
+    [
+        ("thd", None, "thd"),
+        ("thd", "thd", "thd"),
+        ("thd", "batched", "batched"),
+        ("neat", None, "batched"),
+        ("neat", "batched", "batched"),
+        ("neat", "thd", "thd"),
+    ],
+)
+def test_packing_output_format_selects_the_loader_format(strategy, output_format, expected):
+    settings = {"packed_sequence_size": 8} | ({} if output_format is None else {"output_format": output_format})
+    packing = make_packing_config(strategy, settings)
+    assert DataloaderConfig(dataset_config=StaticDatasetConfig([]), packing=packing).output_format == expected
+
+
+def test_neat_packing_next_to_the_thd_collater_is_still_set_up_as_thd():
+    # The shape of examples/llm_finetune/kimi/kimi_linear_48b_a3b_hellaswag.yaml.
+    target = "nemo_automodel.components.datasets.utils.packed_sequence_thd_collater"
+    config = RecipeConfig(
+        ConfigNode(
+            {
+                "dataset": {
+                    "_target_": "nemo_automodel.components.datasets.llm.hellaswag.HellaSwag",
+                    "path_or_dataset": "rowan/hellaswag",
+                },
+                "packed_sequence": {"packing_strategy": "neat", "packed_sequence_size": 4096},
+                "dataloader": {"collate_fn": {"_target_": target}, "shuffle": True},
+            }
+        )
+    ).dataloader
+    assert isinstance(config.packing, NeatPackingConfig)
+    assert config.output_format == "thd"
+
+
+@pytest.mark.parametrize("strategy", ["thd", "neat"])
+def test_packing_rejects_an_unknown_output_format(strategy):
+    with pytest.raises(ValueError, match="output_format must be batched or thd"):
+        make_packing_config(strategy, {"packed_sequence_size": 8, "output_format": "neat"})
+
+
+def test_neat_packs_in_thd_format_reject_what_the_format_cannot_carry():
+    packing = NeatPackingConfig(packed_sequence_size=8, output_format="thd")
+    with pytest.raises(ValueError, match="THD packing requires a model that consumes seq_lens"):
+        packing.build([], supports_seq_lens=False)
+    with pytest.raises(ValueError, match="NEAT packs are not aligned for context parallelism"):
+        packing.build([], cp_size=2)
 
 
 def test_prepacked_thd_is_reported_as_packed_without_online_packing():

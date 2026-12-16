@@ -139,4 +139,5 @@ ci:
     validation_dataset.limit_dataset_samples: 500
   perf_testing:
     schedule: nightly
+    warmup_steps: 5
   nproc_per_node: 4
