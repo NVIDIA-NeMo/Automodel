@@ -10,7 +10,14 @@
 # Tokens per optimizer step = 32 rows x local_batch_size microbatches x 4,096 tokens: 16.8 M with the 128
 # microbatches set here. The pipeline idles for 7 microbatch times per step whatever the step size, so the
 # throughput depends on it: halving local_batch_size (and global_batch_size and dataset.batch_size) halves the step
-# and lowers the throughput by about 5 %.
+# and lowers the throughput by about 4 %.
+#
+# Measured with the model built from the Ultra configuration with random weights (index_topk 2,048, every row
+# longer than it), the indexer frozen:
+#   local_batch_size 128 (16.8 M tokens per step): 72.2 s per step, 232.5 K tokens/s, 30.0 % MFU
+#   local_batch_size 192 (25.2 M tokens per step): 106.8 s per step, 235.6 K tokens/s, 30.5 % MFU
+# Peak device memory 241 GiB on the fullest pipeline stage. Training the indexer (model.indexer_loss_coeff 0.1)
+# takes 88.4 s per step at local_batch_size 128.
 #
 # Run with --benchmark (balanced gate and static routing from ci.perf_testing):
 #   automodel examples/llm_pretrain/nemotron4/nemotron4_ultra_pp8_ep32_gb300.yaml --benchmark \
@@ -245,8 +252,8 @@ ci:
   nproc_per_node: 4
   time: "02:00:00"
   env_vars:
-    # Sixteen nodes per NVLink domain: every pipeline stage (8 nodes) stays within one.
-    SBATCH_SEGMENT_SIZE: "16"
+    # Segments of 8 nodes, each within one NVLink domain: one per pipeline stage (the measured runs used this).
+    SBATCH_SEGMENT_SIZE: "8"
     PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
     # Keep each rank on the CPUs of its GPU's NUMA node (torchrun --numa-binding).
     TORCHRUN_NUMA_BINDING: node
