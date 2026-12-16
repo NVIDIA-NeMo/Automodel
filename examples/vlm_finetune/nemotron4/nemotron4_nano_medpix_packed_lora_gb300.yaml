@@ -8,9 +8,6 @@
 # The checkpoint's processor must load through AutoProcessor, and its chat template must accept image parts
 # in a turn's content.
 #
-# Measured on 4 GB300: one epoch of 597 steps, training loss 1.78 (mean of the first 100 steps) to 1.38 (last 100),
-# 1.02 s per step, 13,200 tokens/s (3,300 per GPU), 110 GiB allocated per GPU.
-#
 #   automodel examples/vlm_finetune/nemotron4/nemotron4_nano_medpix_packed_lora_gb300.yaml \
 #     --model.pretrained_model_name_or_path <checkpoint directory>
 

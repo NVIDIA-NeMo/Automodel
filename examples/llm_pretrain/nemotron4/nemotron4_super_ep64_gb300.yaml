@@ -6,10 +6,6 @@
 # The two multi-token prediction depths train with the model and are part of the model FLOPs.
 # The optimizer keeps FP32 master weights and FP32 moments.
 #
-# Measured on 64 GB300 in one NVLink domain, each rank bound to the CPUs of its GPU's NUMA node
-# (torchrun --numa-binding=node): 0.869 s per step, 301,614 tokens/s (4,713 per GPU), 30.8 % MFU,
-# 225 GiB allocated per GPU.
-#
 # Run with --benchmark (balanced gate and static routing from ci.perf_testing):
 #   automodel examples/llm_pretrain/nemotron4/nemotron4_super_ep64_gb300.yaml --benchmark \
 #     --model.pretrained_model_name_or_path <checkpoint directory>

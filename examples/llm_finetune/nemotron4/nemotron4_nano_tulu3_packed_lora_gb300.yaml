@@ -6,8 +6,8 @@
 # (dataset.shuffle_seed) before packing, whole documents are packed in that order, and the loader keeps the pack
 # order (dataloader.shuffle: false), so the packs mix the sources.
 #
-# Measured on 4 GB300: 1,000 steps, training loss 0.73 (mean of the first 100 steps) to 0.67 (last 100),
-# 0.60 s per step, 23,700 tokens/s (5,930 per GPU), 102 GiB allocated per GPU.
+# Measured on 4 GB300 with sparse-attention weights (index_topk 512): 40 steps, training loss between 0.54 and 1.13
+# per step.
 #
 #   automodel examples/llm_finetune/nemotron4/nemotron4_nano_tulu3_packed_lora_gb300.yaml \
 #     --model.pretrained_model_name_or_path <checkpoint directory>

@@ -9,8 +9,8 @@
 #
 # The pipeline is cut after layer 21, so each stage holds 14 of the 28 MoE layers.
 #
-# Measured on 4 GB300: 1,000 steps, training loss 0.71 (mean of the first 100 steps) to 0.65 (last 100), 0.69 s
-# per step, 9,900 tokens/s (2,480 per GPU), 70 GiB allocated per GPU (80 to 83 GiB in use on every GPU).
+# Measured on 4 GB300 with sparse-attention weights (index_topk 512): 40 steps, training loss between 0.23 and 1.99
+# per step, 68 GiB allocated per GPU.
 #
 #   automodel examples/llm_finetune/nemotron4/nemotron4_nano_tulu3_packed_lora_pp2_cp2_gb300.yaml \
 #     --model.pretrained_model_name_or_path <checkpoint directory>

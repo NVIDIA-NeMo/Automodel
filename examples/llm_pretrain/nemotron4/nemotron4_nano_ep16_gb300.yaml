@@ -6,8 +6,8 @@
 # The optimizer keeps FP32 master weights and FP32 moments.
 #
 # Measured on 16 GB300 in one NVLink domain, each rank bound to the CPUs of its GPU's NUMA node
-# (torchrun --numa-binding=node): 0.702 s per step, 303,552 tokens/s (18,972 per GPU), 29.2 % MFU,
-# 230 GiB allocated per GPU.
+# (torchrun --numa-binding=node), sparse-attention weights (index_topk 512), the indexer frozen: 0.824 s per step,
+# 258,396 tokens/s (16,150 per GPU), 27.0 % MFU, 248 GiB allocated per GPU, device peak 266 GiB.
 #
 # Run with --benchmark (balanced gate and static routing from ci.perf_testing):
 #   automodel examples/llm_pretrain/nemotron4/nemotron4_nano_ep16_gb300.yaml --benchmark \

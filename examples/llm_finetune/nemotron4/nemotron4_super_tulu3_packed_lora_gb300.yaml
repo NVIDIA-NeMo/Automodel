@@ -7,8 +7,8 @@
 # packing, whole documents are packed in that order, and the loader keeps the pack order
 # (dataloader.shuffle: false), so the packs mix the sources.
 #
-# Measured on 8 GB300 in one NVLink domain: 1,000 steps, training loss 0.77 (mean of the first 100 steps) to 0.72
-# (last 100), 0.74 s per step, 36,300 tokens/s (4,530 per GPU), 241 GiB allocated per GPU.
+# Measured on 8 GB300 in one NVLink domain with sparse-attention weights (index_topk 2,048): 40 steps, training loss
+# between 0.50 and 1.04 per step, 237 GiB allocated per GPU, device peak 245 GiB.
 #
 #   automodel examples/llm_finetune/nemotron4/nemotron4_super_tulu3_packed_lora_gb300.yaml \
 #     --model.pretrained_model_name_or_path <checkpoint directory>

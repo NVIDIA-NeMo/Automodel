@@ -11,9 +11,8 @@
 #
 # The pipeline is cut after layer 21, so each stage holds 14 of the 28 MoE layers.
 #
-# Measured on 8 GB300 in one NVLink domain: 1,000 steps, training loss 0.74 (mean of the first 100 steps) to 0.66
-# (last 100), 204 GiB allocated per GPU on both stages (226 to 231 GiB in use on every GPU). A checkpoint holds
-# the weights (190 GB) and the optimizer state (1.1 TB).
+# Measured on 8 GB300 in one NVLink domain with sparse-attention weights (index_topk 512): 30 steps, training loss
+# between 0.34 and 1.48 per step, 204 GiB allocated per GPU on both stages.
 #
 #   automodel examples/llm_finetune/nemotron4/nemotron4_nano_tulu3_packed_pp2_cp2_ep4_gb300.yaml \
 #     --model.pretrained_model_name_or_path <checkpoint directory>

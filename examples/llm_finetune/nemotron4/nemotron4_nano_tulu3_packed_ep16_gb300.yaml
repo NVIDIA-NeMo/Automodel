@@ -7,10 +7,8 @@
 # order (dataloader.shuffle: false), so every global batch mixes the sources. The optimizer keeps FP32 master
 # weights and FP32 moments.
 #
-# Measured on 16 GB300 in one NVLink domain: 1,000 steps, training loss 0.72 (mean of the first 100 steps) to 0.64
-# (last 100), 194 GiB allocated per GPU. Up to the first checkpoint: 0.74 s per step, 152,300 tokens/s (9,520 per
-# GPU); after it: 0.83 s per step, 135,600 tokens/s (8,480 per GPU). A checkpoint holds the weights (178 GB) and
-# the optimizer state (1.1 TB).
+# Measured on 16 GB300 in one NVLink domain with sparse-attention weights (index_topk 512): 30 steps, training loss
+# between 0.64 and 0.92 per step, 198 GiB allocated per GPU, device peak 217 GiB.
 #
 #   automodel examples/llm_finetune/nemotron4/nemotron4_nano_tulu3_packed_ep16_gb300.yaml \
 #     --model.pretrained_model_name_or_path <checkpoint directory>
