@@ -85,7 +85,7 @@ _FLEX_CFG = dict(
 
 
 @pytest.mark.skipif(not cuda_available, reason="CP forward equivalence needs CUDA (FlexAttention)")
-def test_cp_forward_cp1_matches_eager(backend):
+def test_cp_forward_cp1_matches_eager(tmp_path, backend):
     import torch.distributed as dist
     from torch.distributed.device_mesh import init_device_mesh
 
@@ -93,13 +93,11 @@ def test_cp_forward_cp1_matches_eager(backend):
     from nemo_automodel.components.models.minimax_m3_vl.cp_sparse_attn import MiniMaxM3CPSparseAttention
     from nemo_automodel.components.models.minimax_m3_vl.model import MiniMaxM3SparseForCausalLM
 
-    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-    os.environ.setdefault("MASTER_PORT", "29577")
     os.environ.setdefault("RANK", "0")
     os.environ.setdefault("WORLD_SIZE", "1")
     created_pg = not dist.is_initialized()
     if created_pg:
-        dist.init_process_group("nccl", rank=0, world_size=1)
+        dist.init_process_group("nccl", init_method=f"file://{tmp_path}/rendezvous", rank=0, world_size=1)
 
     try:
         device = torch.device("cuda:0")

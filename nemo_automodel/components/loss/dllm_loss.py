@@ -95,11 +95,13 @@ class DLLMLossOutput(NamedTuple):
     Attributes:
         total_loss: Loss used for backward (may include AR component).
         dllm_loss: Pure diffusion loss for logging/metrics.
-        draft_correct_per_pos: Per-rank raw count of argmax-correct predictions
-            at each block offset k=1..block_size-1, shape ``[block_size-1]``.
-            ``None`` when not computed (e.g. block_size unknown).
+        draft_correct_per_pos: Per-rank raw sum of draft correctness at each
+            block offset: argmax hits at offsets k=1..block_size-1, shape
+            ``[block_size-1]``, for DFlash; the acceptance probability
+            ``1 - TV / 2`` at offsets 0..block_size-1, shape ``[block_size]``,
+            for Uno-Plus. ``None`` when not computed (e.g. block_size unknown).
         draft_count_per_pos: Per-rank raw count of valid predicted positions
-            at each block offset, shape ``[block_size-1]``. SUM-allreducing
+            at each block offset, same shape. SUM-allreducing
             ``draft_correct_per_pos`` and ``draft_count_per_pos`` across
             DP/CP replicas and dividing post-reduction yields per-position
             global accuracy; summing across positions before dividing gives
@@ -758,6 +760,73 @@ _DFLASH_LOSS_TYPES = {
 _DPACE_LOSS_TYPES = _DFLASH_LOSS_TYPES - {"dflash"}
 
 
+def dpace_position_weights(
+    token_nll: torch.Tensor,
+    binary_mask: torch.Tensor,
+    binary_mask_bool: torch.Tensor,
+    *,
+    dpace_alpha: float,
+    loss_type: str = "dpace",
+) -> torch.Tensor:
+    """Compute detached D-PACE position weights (arXiv:2605.18810).
+
+    Args:
+        token_nll: Per-token NLL of the draft on the target token, shape
+            ``[batch, blocks, k]``; the draft confidence is ``exp(-token_nll)``.
+            Taken as the NLL rather than the confidence so the smoothed
+            log-confidence stays finite even where ``exp(-token_nll)``
+            underflows.
+        binary_mask: Float valid-position mask, same shape.
+        binary_mask_bool: Boolean valid-position mask, same shape.
+        dpace_alpha: Smoothing alpha for the confidence products, in ``[0, 1]``.
+        loss_type: One of the ``"dpace*"`` variants.
+
+    Returns:
+        Detached weights of shape ``[batch, blocks, k]``, in ``token_nll``'s
+        dtype. The ``cumprod`` / reverse-``cumsum`` run over the last (``k``)
+        axis, so the confidence product resets at every block boundary by
+        construction. Accumulated in float32: the per-block products span many
+        orders of magnitude at small ``dpace_alpha``, which bf16's 8-bit
+        mantissa cannot carry.
+    """
+    nll = token_nll.float()
+    smooth = (1.0 - dpace_alpha) * torch.exp(-nll) + dpace_alpha
+    smooth = torch.where(binary_mask_bool, smooth, torch.ones_like(smooth))
+    prefix = torch.cumprod(smooth, dim=-1)
+
+    if loss_type == "dpace-cumulative-confidence-only":
+        return prefix.to(token_nll.dtype)
+
+    if loss_type == "dpace":
+        suffix = torch.flip(
+            torch.cumsum(torch.flip(prefix * binary_mask.to(prefix.dtype), dims=[-1]), dim=-1),
+            dims=[-1],
+        )
+        return suffix.to(token_nll.dtype)
+
+    if loss_type == "dpace-continuation-value-only":
+        # The same suffix/prefix ratio, evaluated in log space. Computing it as a
+        # division underflows for small dpace_alpha: alpha=0 leaves a bare product
+        # of block_size-1 confidences, so a merely lukewarm draft (0.3 per position
+        # over 15 positions) already reaches 1e-8 and keeps falling, and once both
+        # operands flush to zero the ratio is lost. log(smooth) is built from the
+        # NLL via logaddexp, so it stays finite even where exp(-nll) is zero.
+        log_alpha = nll.new_tensor(dpace_alpha).log()
+        log_one_minus_alpha = torch.log1p(nll.new_tensor(-dpace_alpha))
+        log_smooth = torch.logaddexp(log_one_minus_alpha - nll, log_alpha.expand_as(nll))
+        log_smooth = torch.where(binary_mask_bool, log_smooth, torch.zeros_like(log_smooth))
+        log_prefix = torch.cumsum(log_smooth, dim=-1)
+        log_suffix = torch.flip(
+            torch.logcumsumexp(
+                torch.flip(log_prefix.masked_fill(~binary_mask_bool, float("-inf")), dims=[-1]),
+                dim=-1,
+            ),
+            dims=[-1],
+        )
+        return torch.exp(log_suffix - log_prefix).to(token_nll.dtype)
+    raise ValueError(f"unknown D-PACE loss_type {loss_type!r}")
+
+
 class DFlashDecayLoss(nn.Module):
     """Position-decay cross-entropy loss for DFlash draft model training.
 
@@ -858,61 +927,19 @@ class DFlashDecayLoss(nn.Module):
         binary_mask: torch.Tensor,
         binary_mask_bool: torch.Tensor,
     ) -> torch.Tensor:
-        """Compute detached D-PACE position weights.
+        """Compute detached D-PACE position weights with this loss's alpha and variant.
 
         Args:
-            token_nll: Per-token NLL of the draft on the target token, shape
-                ``[batch, blocks, k]``; the draft confidence is ``exp(-token_nll)``.
-                Taken as the NLL rather than the confidence so the smoothed
-                log-confidence stays finite even where ``exp(-token_nll)``
-                underflows.
+            token_nll: Per-token NLL of shape ``[batch, blocks, k]``.
             binary_mask: Float valid-position mask, same shape.
             binary_mask_bool: Boolean valid-position mask, same shape.
 
         Returns:
-            Detached weights of shape ``[batch, blocks, k]``, in ``token_nll``'s
-            dtype. The ``cumprod`` / reverse-``cumsum`` run over the last (``k``)
-            axis, so the confidence product resets at every block boundary by
-            construction. Accumulated in float32: the per-block products span many
-            orders of magnitude at small ``dpace_alpha``, which bf16's 8-bit
-            mantissa cannot carry.
+            Detached weights of shape ``[batch, blocks, k]``; see :func:`dpace_position_weights`.
         """
-        nll = token_nll.float()
-        smooth = (1.0 - self.dpace_alpha) * torch.exp(-nll) + self.dpace_alpha
-        smooth = torch.where(binary_mask_bool, smooth, torch.ones_like(smooth))
-        prefix = torch.cumprod(smooth, dim=-1)
-
-        if self.loss_type == "dpace-cumulative-confidence-only":
-            return prefix.to(token_nll.dtype)
-
-        if self.loss_type == "dpace":
-            suffix = torch.flip(
-                torch.cumsum(torch.flip(prefix * binary_mask.to(prefix.dtype), dims=[-1]), dim=-1),
-                dims=[-1],
-            )
-            return suffix.to(token_nll.dtype)
-
-        if self.loss_type == "dpace-continuation-value-only":
-            # The same suffix/prefix ratio, evaluated in log space. Computing it as a
-            # division underflows for small dpace_alpha: alpha=0 leaves a bare product
-            # of block_size-1 confidences, so a merely lukewarm draft (0.3 per position
-            # over 15 positions) already reaches 1e-8 and keeps falling, and once both
-            # operands flush to zero the ratio is lost. log(smooth) is built from the
-            # NLL via logaddexp, so it stays finite even where exp(-nll) is zero.
-            log_alpha = nll.new_tensor(self.dpace_alpha).log()
-            log_one_minus_alpha = torch.log1p(nll.new_tensor(-self.dpace_alpha))
-            log_smooth = torch.logaddexp(log_one_minus_alpha - nll, log_alpha.expand_as(nll))
-            log_smooth = torch.where(binary_mask_bool, log_smooth, torch.zeros_like(log_smooth))
-            log_prefix = torch.cumsum(log_smooth, dim=-1)
-            log_suffix = torch.flip(
-                torch.logcumsumexp(
-                    torch.flip(log_prefix.masked_fill(~binary_mask_bool, float("-inf")), dims=[-1]),
-                    dim=-1,
-                ),
-                dims=[-1],
-            )
-            return torch.exp(log_suffix - log_prefix).to(token_nll.dtype)
-        raise ValueError(f"unknown D-PACE loss_type {self.loss_type!r}")
+        return dpace_position_weights(
+            token_nll, binary_mask, binary_mask_bool, dpace_alpha=self.dpace_alpha, loss_type=self.loss_type
+        )
 
     def position_weights(self, token_nll: torch.Tensor, block_mask: torch.Tensor) -> torch.Tensor:
         """Per-position loss weights for this instance's ``loss_type``, unreduced.
@@ -1538,3 +1565,131 @@ class UnoDistillLoss(nn.Module):
             kl = self.reverse_kl(teacher_logits, student_logits, labels, num_batch_labels=denom)
             loss = loss + self.kl_weight * kl
         return DLLMLossOutput(total_loss=loss, dllm_loss=tv.detach().clone())
+
+
+class UnoPlusHeads(nn.Module):
+    """Uno-Plus draft heads: a causal rectifier and a confidence head (https://github.com/MBZUAI-IFM/uno-plus).
+
+    The rectifier adds a low-rank correction ``W2 W1[x_0[i]]`` to the draft logits at position ``i``, conditioned
+    on the token at that position. The confidence head predicts the draft acceptance probability from the detached
+    final hidden state and ``W1[x_0[i]]``. Weights start from ``N(0, 0.02)`` drawn from a ``seed``-ed generator,
+    so all ranks build the same initial values, and the confidence bias starts at zero.
+
+    Args:
+        vocab_size: Vocabulary size of the base model.
+        hidden_size: Hidden size of the base model.
+        rank: Rank of the rectifier factorization.
+        seed: Seed of the initialization.
+    """
+
+    def __init__(self, vocab_size: int, hidden_size: int, rank: int = 256, seed: int = 42):
+        super().__init__()
+        self.markov_w1 = nn.Embedding(vocab_size, rank)
+        self.markov_w2 = nn.Linear(rank, vocab_size, bias=False)
+        self.confidence = nn.Linear(hidden_size + rank, 1)
+        generator = torch.Generator().manual_seed(seed)
+        with torch.no_grad():
+            for param in (self.markov_w1.weight, self.markov_w2.weight, self.confidence.weight):
+                param.normal_(std=0.02, generator=generator)
+            self.confidence.bias.zero_()
+
+    def forward(self, hidden: torch.Tensor, previous_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the rectifier correction and the confidence logits.
+
+        Args:
+            hidden: Final (normalized) hidden states of the draft rows, Tensor of shape [rows, hidden].
+            previous_ids: Clean token at each draft row's position, Tensor of shape [rows].
+
+        Returns:
+            ``(correction, confidence_logits)`` of shapes [rows, vocab] and [rows].
+        """
+        previous = self.markov_w1(previous_ids)
+        features = torch.cat([hidden.to(previous.dtype), previous], dim=-1).detach()
+        return self.markov_w2(previous), self.confidence(features).squeeze(-1)
+
+
+def _rectified_total_variation_rows(
+    student_logits: torch.Tensor, teacher_logits: torch.Tensor, correction: torch.Tensor, rectify: torch.Tensor
+) -> torch.Tensor:
+    """:func:`_total_variation_rows` after adding the rectifier correction to the ``rectify`` rows."""
+    return _total_variation_rows(student_logits + correction * rectify.unsqueeze(-1), teacher_logits)
+
+
+class UnoPlusDistillLoss(nn.Module):
+    """Uno-Plus loss: total variation of the rectified draft plus the confidence-head loss.
+
+    Per microbatch, ``TV`` is the mean full-L1 distance between the rectified draft and the frozen AR
+    distribution over the response rows, and the confidence loss is the mean binary cross-entropy between the
+    confidence logits and the detached acceptance probability ``1 - TV / 2`` over the rows whose next token is
+    supervised. Both means are per microbatch, as in the Uno-Plus reference trainer; ``loss_scale`` then averages
+    them over microbatches and data-parallel ranks.
+
+    Args:
+        confidence_weight: Weight of the confidence-head loss.
+        chunk_size: Rows per checkpointed TV chunk.
+    """
+
+    def __init__(self, confidence_weight: float = 1.0, chunk_size: int = 1024):
+        super().__init__()
+        self.confidence_weight = float(confidence_weight)
+        self.chunk_size = _validate_chunk_len(chunk_size)
+
+    def forward(
+        self,
+        student_logits: torch.Tensor,
+        teacher_logits: torch.Tensor,
+        correction: torch.Tensor,
+        rectify: torch.Tensor,
+        confidence_logits: torch.Tensor,
+        confidence_mask: torch.Tensor,
+        block_positions: torch.Tensor,
+        *,
+        block_size: int,
+        loss_scale: float,
+    ) -> DLLMLossOutput:
+        """Compute the Uno-Plus loss over the response rows of one microbatch.
+
+        Args:
+            student_logits: Draft (adapter-on) logits, Tensor of shape [rows, vocab].
+            teacher_logits: Detached frozen AR logits, Tensor of shape [rows, vocab].
+            correction: Rectifier correction, Tensor of shape [rows, vocab].
+            rectify: Bool Tensor of shape [rows] marking the rows that receive the correction.
+            confidence_logits: Confidence-head logits, Tensor of shape [rows].
+            confidence_mask: Bool Tensor of shape [rows] marking the rows scored by the confidence loss.
+            block_positions: Offset of each row inside its diffusion block, long Tensor of shape [rows].
+            block_size: Diffusion block size.
+            loss_scale: Factor applied to both microbatch means.
+
+        Returns:
+            :class:`DLLMLossOutput` whose ``dllm_loss`` is the scaled TV and whose ``draft_correct_per_pos`` /
+            ``draft_count_per_pos`` hold the summed acceptance probability and the row count per block offset.
+        """
+        # The empty leading slice keeps a microbatch without response rows connected to the graph, the rectifier
+        # included, so every rank's FSDP reduce-scatter covers the same parameters.
+        tv = torch.cat(
+            [student_logits[:0, 0] + correction[:0, 0]]
+            + [
+                torch.utils.checkpoint.checkpoint(
+                    _rectified_total_variation_rows,
+                    student_logits[start : start + self.chunk_size],
+                    teacher_logits[start : start + self.chunk_size],
+                    correction[start : start + self.chunk_size],
+                    rectify[start : start + self.chunk_size],
+                    use_reentrant=False,
+                )
+                for start in range(0, student_logits.size(0), self.chunk_size)
+            ]
+        )
+        acceptance = (1.0 - 0.5 * tv.detach()).clamp(0.0, 1.0)
+        confidence = F.binary_cross_entropy_with_logits(confidence_logits.float(), acceptance, reduction="none")
+        tv_mean = tv.sum() / max(tv.numel(), 1)
+        confidence_mean = confidence[confidence_mask].sum() / max(int(confidence_mask.sum()), 1)
+        loss = loss_scale * (tv_mean + self.confidence_weight * confidence_mean)
+        accepted = acceptance.new_zeros(block_size).index_add_(0, block_positions, acceptance)
+        counts = acceptance.new_zeros(block_size).index_add_(0, block_positions, torch.ones_like(acceptance))
+        return DLLMLossOutput(
+            total_loss=loss,
+            dllm_loss=(loss_scale * tv_mean).detach(),
+            draft_correct_per_pos=accepted,
+            draft_count_per_pos=counts,
+        )

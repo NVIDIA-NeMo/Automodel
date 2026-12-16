@@ -25,14 +25,23 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
+from nemo_automodel.components.loggers.wandb_utils import WandbLogger
 from nemo_automodel.shared.import_utils import safe_import, safe_import_from
 
 if TYPE_CHECKING:
+    from mlflow.entities import Run as MlflowRun
+    from wandb.sdk.wandb_run import Run
+
+    from nemo_automodel.components.loggers.comet_utils import CometLogger
+    from nemo_automodel.components.loggers.mlflow_utils import ParamValue
     from nemo_automodel.components.loggers.trackio_utils import TrackioLogger
 
 logger = logging.getLogger(__name__)
+
+_EMPTY_RUN_CONFIG: Mapping[str, Any] = MappingProxyType({})
 
 # The SwanLabConfig whose mirror is installed in this process (it cannot be undone).
 _SWANLAB_MIRROR_INSTALLED: "SwanLabConfig | None" = None
@@ -58,7 +67,9 @@ def _patch_mirror_values(swanlab: Any) -> None:
     _, run_cls = safe_import_from("wandb.sdk.wandb_run", "Run")
     log_mirrored = run_cls.log
 
-    def log_builtin_scalars(run, data=None, *args, **kwargs):
+    def log_builtin_scalars(
+        run: Run, data: Mapping[str, object] | None = None, *args: object, **kwargs: object
+    ) -> None:
         if isinstance(data, Mapping):
             data = {k: _builtin_scalar(v) for k, v in data.items()}
         return log_mirrored(run, data, *args, **kwargs)
@@ -66,7 +77,7 @@ def _patch_mirror_values(swanlab: Any) -> None:
     run_cls.log = log_builtin_scalars
     log_scalars = swanlab.log
 
-    def log_strings_as_text(data, step=None):
+    def log_strings_as_text(data: Mapping[str, object], step: int | None = None) -> None:
         return log_scalars({k: swanlab.Text(v) if isinstance(v, str) else v for k, v in data.items()}, step=step)
 
     swanlab.log = log_strings_as_text
@@ -189,26 +200,29 @@ class WandbConfig:
             raise TypeError(f"wandb.swanlab must be a mapping of SwanLab options, got {swanlab!r}")
         return cls(**direct, extra=extra)
 
-    def build(self, run_config: Mapping[str, Any] | None = None, model_name: str | None = None) -> Any:
-        """Initialise WandB and return the run.
+    def build(
+        self, run_config: Mapping[str, Any] = _EMPTY_RUN_CONFIG, model_name: str | None = None
+    ) -> WandbLogger | None:
+        """Initialise WandB and return the logger for the run.
 
         Args:
-            run_config: Full training config dict logged to the WandB run.
+            run_config: Training config mapping logged to the WandB run. Defaults to an empty mapping.
             model_name: Optional model name used to derive the run name
                 when ``name`` is empty.
 
         Returns:
-            Initialised ``wandb.Run``.
+            A :class:`~nemo_automodel.components.loggers.wandb_utils.WandbLogger` for the run, or ``None`` when wandb
+            cannot be imported or W&B reports a communication error while starting the run.
         """
-        _, wandb = safe_import(
-            "wandb",
-            msg="wandb is not installed. To enable W&B experiment tracking, run: uv add nemo-automodel[wandb]",
-        )
-        _, _WandbSettings = safe_import_from(
-            "wandb",
-            "Settings",
-            msg="wandb is not installed. To enable W&B experiment tracking, run: uv add nemo-automodel[wandb]",
-        )
+        if not isinstance(run_config, Mapping):
+            raise TypeError("run_config must be a mapping")
+        has_wandb, wandb = safe_import("wandb")
+        if not has_wandb:
+            logger.warning(
+                "wandb is not installed. Continuing without W&B. "
+                "To enable W&B experiment tracking, run: uv add nemo-automodel[wandb]"
+            )
+            return None
 
         if self.swanlab is not None:
             self.swanlab.mirror_wandb()
@@ -224,11 +238,31 @@ class WandbConfig:
         kwargs = {**self.extra, **named}
         if kwargs.get("name", "") == "" and model_name:
             kwargs["name"] = "_".join(model_name.split("/")[-2:])
-        return wandb.init(
-            **kwargs,
-            config=dict(run_config) if run_config is not None else None,
-            settings=_WandbSettings(silent=True),
-        )
+        # A previously installed mirror also wraps this init, even without a swanlab config.
+        swanlab = None
+        if _SWANLAB_MIRROR_INSTALLED is not None:
+            _, swanlab = safe_import("swanlab")
+        had_swanlab_run = swanlab is not None and swanlab.has_run()
+        try:
+            run = wandb.init(
+                **kwargs,
+                config=dict(run_config),
+                settings=wandb.Settings(silent=True),
+            )
+        except wandb.errors.CommError as exc:
+            if swanlab is not None and not had_swanlab_run and swanlab.has_run():
+                swanlab.finish(state="crashed", error=str(exc))
+            logger.warning(
+                "W&B could not start run %r in project %r (entity %r). Continuing without W&B. %s",
+                kwargs.get("name"),
+                self.project,
+                self.entity,
+                exc,
+            )
+            return None
+        if url := run.url:
+            logger.info("🚀 View run at %s", url)
+        return WandbLogger(run)
 
 
 @dataclass
@@ -340,7 +374,9 @@ class MLflowConfig:
     description: str | None = None
     flatten_depth: int | None = 1
 
-    def build(self, checkpoint_dir: str | None = None, run_config: Mapping[str, Any] | None = None) -> Any:
+    def build(
+        self, checkpoint_dir: str | None = None, run_config: Mapping[str, ParamValue] | None = None
+    ) -> MlflowRun | None:
         """Initialise MLflow on rank 0 and start (or resume) a run.
 
         Installs a ``sys.excepthook`` so crashed jobs report as FAILED rather
@@ -456,7 +492,7 @@ class CometConfig:
     tags: list[str] = field(default_factory=list)
     auto_metric_logging: bool = False
 
-    def build(self, model_name: str | None = None) -> Any:
+    def build(self, model_name: str | None = None) -> CometLogger:
         """Initialise Comet ML and return the logger (active on rank 0).
 
         When ``model_name`` is provided a ``model:<name>`` tag is appended and,

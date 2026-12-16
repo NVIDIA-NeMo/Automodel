@@ -31,7 +31,7 @@ def _cp_blockdiag_doc_ids(batch: dict, seq_len: int, device, batch_size: int) ->
     """Resolve per-position document ids ``[B, S]`` (0 == padding) for the mask.
 
     Prefers the collator's ``_packed_seq_ids`` (1-based document index per token,
-    present when a pack holds >1 document). Otherwise falls back to the 4-D
+    including single-document packs). Otherwise falls back to the 4-D
     block-causal ``attention_mask`` diagonal (valid positions) or, lacking both,
     treats the whole sequence as a single document.
 
@@ -133,9 +133,8 @@ def make_cp_blockdiag_batch_and_ctx(
     B, S = primary.shape[0], primary.shape[1]
     device = primary.device
 
-    # Resolve document ids BEFORE dropping attention_mask: for single-document /
-    # text-only packs ``_packed_seq_ids`` is absent and the per-position validity
-    # (real vs padding) comes from the 4D block-causal ``attention_mask`` diagonal.
+    # Read document IDs before dropping attention_mask, which supplies token
+    # validity when the batch has no explicit document IDs.
     doc_ids = _cp_blockdiag_doc_ids(batch, S, device, B)  # [B, S] on full (unpadded) seq
 
     # The per-rank block-diagonal mask is rebuilt inside the CP SDPA from

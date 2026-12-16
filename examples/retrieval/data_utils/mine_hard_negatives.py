@@ -39,11 +39,13 @@
 
 from __future__ import annotations
 
+import sys
+
 from nemo_automodel.components.config._arg_parser import parse_args_and_load_config
 from nemo_automodel.recipes.retrieval import MineHardNegativesRecipe
 
 
-def main(default_config_path="examples/retrieval/data_utils/mining_config.yaml"):
+def main(default_config_path: str = "examples/retrieval/data_utils/mining_config.yaml") -> None:
     """Main entry point for hard negative mining.
 
     Loads the configuration, sets up the recipe, and runs the mining pipeline.
@@ -57,6 +59,14 @@ def main(default_config_path="examples/retrieval/data_utils/mining_config.yaml")
                             The model architecture is not specified here -
                             it's loaded directly from model_name_or_path.
     """
+    if "-h" in sys.argv[1:] or "--help" in sys.argv[1:]:
+        print(
+            "Usage: mine_hard_negatives.py [--config FILE] --mining.model_name_or_path MODEL "
+            "--mining.train_qa_file_path INPUT --mining.train_file_output_path OUTPUT "
+            "[--mining.cache_embeddings_dir DIR]\n"
+            f"See {default_config_path} for mining options. Distributed runs require a shared cache directory."
+        )
+        return
     cfg = parse_args_and_load_config(default_config_path)
     recipe = MineHardNegativesRecipe(cfg)
     recipe.setup()

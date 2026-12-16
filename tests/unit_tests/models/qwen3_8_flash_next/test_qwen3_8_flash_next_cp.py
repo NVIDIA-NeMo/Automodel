@@ -25,6 +25,8 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch import nn
 
+from nemo_automodel.components.datasets.llm.packed_sequence import pack_dataset
+from nemo_automodel.components.datasets.utils import packed_sequence_thd_collater
 from nemo_automodel.components.distributed.blockdiag_cp import BlockdiagCpModelState
 from nemo_automodel.components.distributed.context_parallel.sharder import (
     ContextParallelSharder,
@@ -45,12 +47,13 @@ from nemo_automodel.components.models.qwen3_8_flash_next.layers import (
     Qwen3_8_FlashNextDecoderLayer,
     Qwen3_8_FlashNextGatedDeltaNet,
     Qwen3_8_FlashNextQSAAttention,
+    _qsa_route_extents,
 )
 from nemo_automodel.components.models.qwen3_8_flash_next.model import (
     Qwen3_8_FlashNextForConditionalGeneration,
     Qwen3_8_FlashNextTextModelBackend,
 )
-from nemo_automodel.components.models.qwen3_8_flash_next.qsa import select_qsa_token_ids
+from nemo_automodel.components.models.qwen3_8_flash_next.qsa import Qwen3_8_FlashNextQSAIndexer, select_qsa_token_ids
 
 # Over the default 5s budget on purpose: this module spawns worker processes; every child re-imports torch from scratch.
 # Shrink the work or the process count before raising this further.
@@ -235,6 +238,7 @@ def _cp_context(
         local_sequence_start=rank * local_length,
         local_sequence_length=local_length,
         global_cu_seqlens=global_cu_seqlens,
+        global_cu_seqlens_cpu=None if global_cu_seqlens is None else global_cu_seqlens.cpu(),
     )
 
 
@@ -264,9 +268,10 @@ def test_selector_uses_absolute_query_positions_for_a_local_cp_shard() -> None:
 @pytest.mark.parametrize(
     ("extra", "match"),
     [
-        ({"qkv_format": "thd"}, "supports only cu_seqlens document boundaries"),
-        ({"cu_seqlens_padded": torch.tensor([0, 4])}, "supports only cu_seqlens document boundaries"),
-        ({"_packed_seq_ids": torch.ones(1, 4)}, "supports only cu_seqlens document boundaries"),
+        ({"qkv_format": "thd"}, "takes document boundaries from seq_lens"),
+        ({"cu_seqlens_padded": torch.tensor([0, 4])}, "takes document boundaries from seq_lens"),
+        ({"seq_lens": torch.tensor([[4]]), "_packed_seq_ids": torch.ones(1, 4).long()}, "not both"),
+        ({"_packed_seq_ids": torch.ones(1, 4)}, "integer"),
         ({"attention_mask": torch.ones(1, 1, 4, 4)}, "non-packed"),
         ({"attention_mask": torch.tensor([[1, 0, 1, 0]])}, "right-tail padding"),
         ({"padding_mask": torch.tensor([[0, 0, 2, 1]])}, "binary"),
@@ -311,6 +316,98 @@ def test_cp_enabled_text_model_requires_model_owned_batch_context() -> None:
         model(
             input_ids=torch.ones(1, 4, dtype=torch.long),
             position_ids=torch.arange(4).view(1, -1),
+        )
+
+
+def test_packs_with_padding_between_documents_are_rejected() -> None:
+    # Boundaries describe the physical row, so only the pack tail may hold padding.
+    def packed_batch(document_ids: list[int]) -> dict[str, torch.Tensor]:
+        ids = torch.tensor([document_ids])
+        return {
+            "input_ids": torch.full_like(ids, 7),
+            "labels": torch.full_like(ids, 7),
+            "position_ids": torch.arange(ids.shape[1]).view(1, -1),
+            "_packed_seq_ids": ids,
+        }
+
+    tail_padded = packed_batch([1] * 3 + [2] * 5 + [3] * 2 + [0] * 6)
+    _, batch, _ = shard_batch_for_qwen3_8_flash_next_cp(_FakeMesh(1), None, tail_padded, pad_multiple=2)
+    assert batch["_qwen3_8_flash_next_cp_context"].global_cu_seqlens.tolist() == [0, 3, 8, 10, 16]
+
+    padded = packed_batch([1] * 3 + [0] + [2] * 5 + [0] * 3 + [3] * 2 + [0] * 2)
+    with pytest.raises(NotImplementedError, match="padding before a document"):
+        Qwen3_8_FlashNextTextModelBackend(_qsa_config(), _backend())(
+            input_ids=padded["input_ids"],
+            position_ids=padded["position_ids"],
+            _packed_seq_ids=padded["_packed_seq_ids"],
+        )
+    with pytest.raises(NotImplementedError, match="padding before a document"):
+        shard_batch_for_qwen3_8_flash_next_cp(_FakeMesh(1), None, padded, pad_multiple=2)
+
+
+def test_thd_packs_with_padding_between_documents_are_rejected() -> None:
+    # Document boundaries follow the real lengths, so only the pack tail may hold padding.
+    documents = [{"input_ids": [7] * length, "labels": [7] * length} for length in (3, 5, 2)]
+
+    def loader_batch(pad_to_multiple_of: int) -> dict[str, torch.Tensor | str]:
+        packs = pack_dataset(
+            [dict(document) for document in documents],
+            split=None,
+            packed_sequence_size=16,
+            pad_to_multiple_of=pad_to_multiple_of,
+        )
+        return packed_sequence_thd_collater([packs[0]])
+
+    _, batch, _ = shard_batch_for_qwen3_8_flash_next_cp(_FakeMesh(1), None, loader_batch(1), pad_multiple=2)
+    assert batch["_qwen3_8_flash_next_cp_context"].global_cu_seqlens.tolist() == [0, 3, 8, 10, 16]
+
+    padded = loader_batch(4)
+    assert padded["seq_lens_padded"].tolist() == [[4, 8, 4]]
+    with pytest.raises(NotImplementedError, match="pad_to_multiple_of"):
+        Qwen3_8_FlashNextTextModelBackend(_qsa_config(), _backend())(
+            input_ids=padded["input_ids"],
+            position_ids=padded["position_ids"],
+            seq_lens=padded["seq_lens"],
+            seq_lens_padded=padded["seq_lens_padded"],
+        )
+    with pytest.raises(NotImplementedError, match="pad_to_multiple_of"):
+        shard_batch_for_qwen3_8_flash_next_cp(_FakeMesh(1), None, padded, pad_multiple=2)
+
+
+@pytest.mark.parametrize(
+    "packing_keys",
+    [{"qkv_format": "thd"}, {"cu_seqlens_padded": torch.tensor([0, 4, 8])}],
+    ids=["qkv_format", "cu_seqlens_padded"],
+)
+def test_packing_keys_without_document_boundaries_are_rejected(packing_keys: dict[str, torch.Tensor | str]) -> None:
+    # Dropping them would read the batch as unpacked rows.
+    with pytest.raises(NotImplementedError, match="without them"):
+        Qwen3_8_FlashNextTextModelBackend(_qsa_config(), _backend())(
+            input_ids=torch.ones(1, 8, dtype=torch.long),
+            position_ids=torch.arange(8).view(1, -1),
+            **packing_keys,
+        )
+
+
+def test_packed_rows_in_a_multi_row_batch_are_rejected() -> None:
+    document_ids = torch.tensor([[1, 1, 2, 2], [1, 1, 1, 0]])
+    with pytest.raises(ValueError, match="one packed row per forward"):
+        Qwen3_8_FlashNextTextModelBackend(_qsa_config(), _backend())(
+            input_ids=torch.ones(2, 4, dtype=torch.long),
+            position_ids=torch.arange(4).repeat(2, 1),
+            _packed_seq_ids=document_ids,
+        )
+    # Document IDs that do not cover the batch, or that come with boundaries of their own, are not guessed at.
+    one_row = {"input_ids": torch.ones(1, 4, dtype=torch.long), "position_ids": torch.arange(4).view(1, -1)}
+    with pytest.raises(ValueError, match="do not match the batch"):
+        Qwen3_8_FlashNextTextModelBackend(_qsa_config(), _backend())(**one_row, _packed_seq_ids=torch.ones(2, 4).long())
+    with pytest.raises(ValueError, match="not both"):
+        Qwen3_8_FlashNextTextModelBackend(_qsa_config(), _backend())(
+            **one_row, _packed_seq_ids=torch.tensor([[1, 1, 2, 2]]), cu_seqlens=torch.tensor([0, 1, 4])
+        )
+    with pytest.raises(ValueError, match="seq_lens or _packed_seq_ids, not both"):
+        Qwen3_8_FlashNextTextModelBackend(_qsa_config(), _backend())(
+            **one_row, _packed_seq_ids=torch.tensor([[1, 1, 2, 2]]), seq_lens=torch.tensor([[2, 2]])
         )
 
 
@@ -362,6 +459,160 @@ def test_gdn_override_synthesizes_one_contiguous_global_segment(monkeypatch: pyt
     assert captured[0].group is group_sentinel
     torch.testing.assert_close(captured[0].packed_cu_seqlens, torch.tensor([0, 8]))
     assert captured[0].packed_cu_seqlens_cpu.device.type == "cpu"
+
+
+class _DeviceOnlyBoundaries(torch.Tensor):
+    """Boundary tensor that fails the test when its values are read on the host.
+
+    On a GPU each such read is a blocking device-to-host copy. A CPU test cannot
+    observe that, so this stand-in for the device tensor rejects the read itself.
+    """
+
+    def tolist(self) -> list[int]:
+        raise AssertionError("the device boundaries were read with tolist()")
+
+    def cpu(self) -> torch.Tensor:
+        raise AssertionError("the device boundaries were copied to the host")
+
+    def item(self) -> int:
+        raise AssertionError("a device boundary was read with item()")
+
+    def __int__(self) -> int:
+        raise AssertionError("a device boundary was read with int()")
+
+
+@pytest.mark.parametrize(
+    ("boundaries", "expected_segments"),
+    [
+        # The last document ends before the padded global length 8: CP padding is its own segment.
+        ([0, 3, 6], [0, 3, 6, 8]),
+        ([0, 3, 8], [0, 3, 8]),
+    ],
+)
+def test_gdn_cp_plans_packed_segments_from_the_cpu_boundary_copy(
+    monkeypatch: pytest.MonkeyPatch,
+    boundaries: list[int],
+    expected_segments: list[int],
+) -> None:
+    """With the CPU copy supplied, a GDN call does not read the device boundaries."""
+    captured: list[BlockdiagCpModelState] = []
+
+    def _capture_base_cp(
+        self: CPAwareGatedDeltaNet,
+        hidden_states: torch.Tensor,
+        *,
+        position_ids: torch.Tensor | None,
+        seq_index: torch.Tensor | None,
+        blockdiag_state: BlockdiagCpModelState | None = None,
+    ) -> torch.Tensor:
+        """Capture the synthesized state; tensors keep the layouts documented above."""
+        del self, position_ids, seq_index
+        assert blockdiag_state is not None
+        captured.append(blockdiag_state)
+        return hidden_states
+
+    monkeypatch.setattr(CPAwareGatedDeltaNet, "_forward_with_cp", _capture_base_cp)
+    layer = Qwen3_8_FlashNextGatedDeltaNet(_gdn_config(), layer_idx=0)
+    layer._cp_mesh = _FakeMesh(2, object())
+
+    layer(
+        torch.randn(1, 4, 8),
+        position_ids=torch.arange(4).view(1, -1),
+        cu_seqlens=torch.tensor(boundaries).as_subclass(_DeviceOnlyBoundaries),
+        cu_seqlens_cpu=torch.tensor(boundaries),
+    )
+
+    assert captured[0].packed_cu_seqlens_cpu.tolist() == expected_segments
+    assert captured[0].packed_cu_seqlens_cpu.device.type == "cpu"
+    assert captured[0].packed_cu_seqlens.as_subclass(torch.Tensor).tolist() == expected_segments
+    assert layer._packed_global_cu_seqlens is None
+    assert layer._packed_global_cu_seqlens_cpu is None
+
+
+def test_decoder_layer_hands_the_context_cpu_boundaries_to_gdn() -> None:
+    """The CP context derives one CPU boundary copy and every GDN call receives that object."""
+    config = _gdn_config()
+    config.rope_parameters = {"rope_theta": 10000.0, "rope_type": "default", "partial_rotary_factor": 1.0}
+    model = Qwen3_8_FlashNextTextModelBackend(config, _backend())
+    decoder_layer = next(iter(model.layers.values()))
+    received: dict[str, torch.Tensor | None] = {}
+
+    class _RecordingGDN(nn.Module):
+        def forward(self, hidden_states: torch.Tensor, **kwargs: torch.Tensor | None) -> torch.Tensor:
+            """Record the metadata for a ``[batch, sequence, hidden]`` input and return zeros."""
+            received.update(kwargs)
+            return torch.zeros_like(hidden_states)
+
+    decoder_layer.linear_attn = _RecordingGDN()
+    input_ids = torch.arange(1, 9).view(1, -1)
+    context = Qwen3_8_FlashNextCPContext(
+        group=None,
+        rank=0,
+        size=1,
+        global_input_ids=input_ids,
+        global_padding_mask=torch.zeros_like(input_ids, dtype=torch.bool),
+        local_sequence_start=0,
+        local_sequence_length=8,
+        global_cu_seqlens=torch.tensor([0, 3, 8]),
+        global_cu_seqlens_cpu=torch.tensor([0, 3, 8]),
+    )
+    assert context.global_cu_seqlens_cpu is not None
+    assert context.global_cu_seqlens_cpu.device.type == "cpu"
+    assert context.global_cu_seqlens_cpu.tolist() == [0, 3, 8]
+
+    decoder_layer(
+        torch.randn(1, 8, 8),
+        input_ids=input_ids,
+        freqs_cis=_freqs(8),
+        position_ids=torch.arange(8).view(1, -1),
+        cp_context=context,
+    )
+
+    assert received["cu_seqlens"].tolist() == [0, 3, 8]
+    assert received["cu_seqlens_cpu"] is context.global_cu_seqlens_cpu
+
+    unpacked_context = Qwen3_8_FlashNextCPContext(
+        group=None,
+        rank=0,
+        size=1,
+        global_input_ids=input_ids,
+        global_padding_mask=torch.zeros_like(input_ids, dtype=torch.bool),
+        local_sequence_start=0,
+        local_sequence_length=8,
+    )
+    assert unpacked_context.global_cu_seqlens_cpu is None
+
+
+def test_packed_cp_qsa_reads_boundary_values_from_the_context_cpu_copy() -> None:
+    """Under CP the indexer and the route extents do not read the context's device boundaries."""
+    config = _qsa_config()
+    indexer = Qwen3_8_FlashNextQSAIndexer(config, _backend())
+    indexer.init_weights()
+    hidden_states = torch.randn(1, 12, config.hidden_size, generator=torch.Generator().manual_seed(7))
+    freqs_cis = _freqs(12)
+    # The second document has seven tokens: its last two queries see more blocks than the budget keeps.
+    boundaries = [0, 5, 12]
+    expected_routes = indexer(hidden_states, freqs_cis=freqs_cis, cu_seqlens=torch.tensor(boundaries))
+
+    input_ids = torch.arange(1, 13).view(1, -1)
+    context = Qwen3_8_FlashNextCPContext(
+        group=None,
+        rank=0,
+        size=1,
+        global_input_ids=input_ids,
+        global_padding_mask=torch.zeros_like(input_ids, dtype=torch.bool),
+        local_sequence_start=0,
+        local_sequence_length=12,
+        global_cu_seqlens=torch.tensor(boundaries),
+        global_cu_seqlens_cpu=torch.tensor(boundaries),
+    )
+    # The context is built; from here on a host read of its device boundaries fails the test.
+    object.__setattr__(context, "global_cu_seqlens", context.global_cu_seqlens.as_subclass(_DeviceOnlyBoundaries))
+
+    routes = indexer(hidden_states, freqs_cis=freqs_cis, cp_context=context, cu_seqlens=context.global_cu_seqlens)
+
+    assert torch.equal(routes, expected_routes)
+    assert _qsa_route_extents(12, packed_cu_seqlens=context.global_cu_seqlens, cp_context=context) == (7, 12)
 
 
 def _compare_parameter_gradients(

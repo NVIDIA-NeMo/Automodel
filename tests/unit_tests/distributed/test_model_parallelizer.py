@@ -14,10 +14,15 @@
 
 """Tests for the model-owned parallelization contract."""
 
+from copy import deepcopy
+from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
 import pytest
+import torch
+import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.device_mesh import DeviceMesh
 
@@ -123,6 +128,38 @@ def test_fsdp2_dispatch_receives_model_parallelizer(monkeypatch):
     call.assert_called_once_with(model, context, parallelizer=parallelizer)
 
 
+@pytest.mark.parametrize("ep_size", [1, 2])
+@pytest.mark.parametrize("reject", [False, True])
+def test_model_preparation_precedes_strategy_dispatch(monkeypatch, ep_size, reject):
+    """Validation must fail before either executor can mutate parameter ownership."""
+
+    class PreparedSidecar(ModelParallelizer):
+        def _prepare_model(self, model, mesh_context):
+            assert mesh_context is context
+            if reject:
+                raise ValueError("unsupported topology")
+            model.prepared = True
+
+    model = nn.Linear(2, 2)
+    context = SimpleNamespace(cp_size=1, ep_size=ep_size, strategy_config=FSDP2Config())
+
+    def execute(model, context, *, parallelizer):
+        assert model.prepared
+        return model
+
+    executor = Mock(side_effect=execute)
+    target = "_parallelize_moe" if ep_size > 1 else "_parallelize_fsdp2"
+    monkeypatch.setattr(f"nemo_automodel.components.distributed.model_parallelizer.{target}", executor)
+    parallelizer = PreparedSidecar()
+    if reject:
+        with pytest.raises(ValueError, match="unsupported topology"):
+            parallelizer.parallelize(model, context)
+        executor.assert_not_called()
+    else:
+        assert parallelizer.parallelize(model, context) is model
+        executor.assert_called_once_with(model, context, parallelizer=parallelizer)
+
+
 def test_specialized_sidecar_routes_ep_through_unified_moe_executor(monkeypatch):
     parallelizer = ModelParallelizer()
     model = nn.Linear(2, 2)
@@ -132,6 +169,49 @@ def test_specialized_sidecar_routes_ep_through_unified_moe_executor(monkeypatch)
 
     assert parallelizer.parallelize(model, context) is model
     call.assert_called_once_with(model, context, parallelizer=parallelizer)
+
+
+def test_sidecar_apply_moe_hook_replaces_unified_moe_executor(monkeypatch):
+    class _TowerSidecar(ModelParallelizer):
+        def __init__(self) -> None:
+            self.context = None
+
+        def _apply_moe(self, model, mesh_context):
+            self.context = mesh_context
+            return model
+
+    parallelizer = _TowerSidecar()
+    model = nn.Linear(2, 2)
+    context = SimpleNamespace(cp_size=1, ep_size=2, strategy_config=FSDP2Config())
+    call = Mock()
+    monkeypatch.setattr("nemo_automodel.components.distributed.model_parallelizer._parallelize_moe", call)
+
+    assert parallelizer.parallelize(model, context) is model
+    assert parallelizer.context is context
+    call.assert_not_called()
+
+
+def test_sidecar_apply_unsharded_hook_replaces_single_rank_flow(monkeypatch):
+    class _TowerSidecar(ModelParallelizer):
+        def __init__(self) -> None:
+            self.context = None
+
+        def _apply_unsharded(self, model, mesh_context):
+            self.context = mesh_context
+            return model
+
+    parallelizer = _TowerSidecar()
+    model = nn.Linear(2, 2)
+    context = SimpleNamespace(cp_size=1, ep_size=1, device_mesh=object(), strategy_config=FSDP2Config())
+    unsharded = Mock()
+    monkeypatch.setattr(
+        "nemo_automodel.components.distributed.model_parallelizer._parallelize_unsharded_fsdp2", unsharded
+    )
+    monkeypatch.setattr("nemo_automodel.components.distributed.fsdp2.fsdp2_sharding_enabled", lambda mesh: False)
+
+    assert parallelizer.parallelize(model, context) is model
+    assert parallelizer.context is context
+    unsharded.assert_not_called()
 
 
 def test_moe_executor_uses_generic_sharding_by_default(monkeypatch):
@@ -192,6 +272,80 @@ def test_model_parallelizer_dispatches_non_fsdp2_strategies(monkeypatch, strateg
 
     assert ModelParallelizer().parallelize(model, context) is model
     executor.assert_called_once_with(model, context)
+
+
+@pytest.mark.parametrize(
+    ("mesh_mode", "config_mode", "expected"),
+    [(False, False, False), (True, False, True), (False, "selective", "selective"), ("selective", True, "selective")],
+)
+def test_ddp_applies_mesh_context_activation_checkpointing(monkeypatch, mesh_mode, config_mode, expected):
+    """DDP uses the mesh mode when enabled and preserves config-only checkpointing."""
+    from nemo_automodel.components.distributed.model_parallelizer import _parallelize_ddp
+
+    model = nn.Linear(2, 2)
+    executor = Mock(return_value=model)
+    monkeypatch.setattr("nemo_automodel.components.distributed.ddp.parallelize_ddp", executor)
+
+    config = DDPConfig(activation_checkpointing=config_mode)
+    _parallelize_ddp(model, MeshContext(strategy_config=config, activation_checkpointing=mesh_mode))
+
+    assert executor.call_args.args[1].activation_checkpointing == expected
+    assert config.activation_checkpointing == config_mode
+
+
+def _ddp_checkpointing_worker(rank: int, world_size: int, rendezvous: str) -> None:
+    def loss(model: nn.Module, batch_rank: int) -> torch.Tensor:
+        # Replay each rank's distinct batch and dropout masks in the reference.
+        torch.manual_seed(100 + batch_rank)
+        inputs = torch.randn(2, 4, 8)
+        targets = torch.randn_like(inputs)
+        return nn.functional.mse_loss(model(inputs), targets)
+
+    torch.set_num_threads(1)
+    dist.init_process_group(
+        "gloo", init_method=rendezvous, rank=rank, world_size=world_size, timeout=timedelta(seconds=30)
+    )
+    try:
+        torch.manual_seed(7)
+        layer = nn.TransformerEncoderLayer(d_model=8, nhead=2, dim_feedforward=16, dropout=0.3, batch_first=True)
+        template = nn.TransformerEncoder(layer, num_layers=1)
+        reference = deepcopy(template)
+        for batch_rank in range(world_size):
+            (loss(reference, batch_rank) / world_size).backward()
+        ref_grads = [p.grad for p in reference.parameters()]
+        ref_norm = nn.utils.get_total_norm(ref_grads, error_if_nonfinite=True)
+        torch.optim.SGD(reference.parameters(), lr=0.1).step()
+
+        for enabled in (False, True):
+            model = deepcopy(template)
+            # Non-reentrant checkpointing can stop recomputation before a forward hook fires.
+            attention_calls = []
+            model.layers[0].self_attn.register_forward_pre_hook(lambda *_: attention_calls.append(1))
+            context = MeshContext(
+                strategy_config=DDPConfig(), activation_checkpointing=enabled, ddp_device=torch.device("cpu")
+            )
+            model = parallelize_model(model, context)
+            assert isinstance(model, nn.parallel.DistributedDataParallel) == (world_size > 1)
+            local_loss = loss(model, rank)
+            assert len(attention_calls) == 1
+            local_loss.backward()
+            assert len(attention_calls) == (2 if enabled else 1)
+
+            grads = [p.grad for p in model.parameters()]
+            torch.testing.assert_close(grads, ref_grads)
+            torch.testing.assert_close(nn.utils.get_total_norm(grads, error_if_nonfinite=True), ref_norm)
+            torch.optim.SGD(model.parameters(), lr=0.1).step()
+            torch.testing.assert_close(list(model.parameters()), list(reference.parameters()))
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("world_size", [1, 2])
+def test_ddp_mesh_checkpointing_recomputes_and_preserves_training_step(tmp_path: Path, world_size: int) -> None:
+    torch.multiprocessing.spawn(
+        _ddp_checkpointing_worker, args=(world_size, (tmp_path / "rendezvous").as_uri()), nprocs=world_size
+    )
 
 
 @pytest.fixture(params=["default", "qwen35", "nemotron"])

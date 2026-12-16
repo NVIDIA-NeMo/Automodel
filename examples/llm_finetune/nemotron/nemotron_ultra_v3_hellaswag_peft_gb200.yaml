@@ -119,7 +119,7 @@ validation_dataset:
   _target_: nemo_automodel.components.datasets.llm.hellaswag.HellaSwag
   path_or_dataset: rowan/hellaswag
   split: validation
-  num_samples_limit: 1024
+  limit_dataset_samples: 1024
 
 validation_dataloader:
   _target_: torchdata.stateful_dataloader.StatefulDataLoader
@@ -139,7 +139,10 @@ lr_scheduler:
   min_lr: 1.0e-5
 
 ci:
+  nemo_ci_schedule: release
   # pp_size(1) * ep_size(16) = 16 GPUs => 4 nodes (4 GB200/node).
   recipe_owner: adil-a
   cluster_tag: gb200
   nodes: 4
+  # Startup takes ~4.5 min and the one-epoch run (26 steps at ~12 s) ~5.5 min; the 10-min default ended a run 4 s after its final save.
+  time: "00:20:00"

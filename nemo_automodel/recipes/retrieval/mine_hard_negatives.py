@@ -1107,6 +1107,8 @@ class MineHardNegativesRecipe:
             "add_bos_token": self.add_bos_token,
             "add_eos_token": self.add_eos_token,
             "attn_implementation": self.attn_implementation,
+            "tokenizer_force_default": self.tokenizer_force_default,
+            "trust_remote_code": self.trust_remote_code,
             "pooling": self._get_model_pooling(),
             "l2_normalize": self._get_model_l2_normalize(),
             "world_size": getattr(self.dist_env, "world_size", 1),
@@ -1619,32 +1621,24 @@ class MineHardNegativesRecipe:
     def _build_negative_docs_by_question_id(self) -> dict[str, list[dict[str, Any]]]:
         """Build mapping from question_id to mined negative documents with scores.
 
-        If use_negatives_from_file is True, supplied negatives are prepended
-        to mined negatives (with score=-1 since we don't compute their scores).
+        Keep supplied negatives first, excluding known positives. When a
+        supplied negative is also mined, retain its computed score.
 
         Returns:
             Dict mapping question_id to list of {"id": doc_id, "score": score} dicts.
         """
         negative_docs_by_question_id = {}
-
         for i, question_id in enumerate(self.question_ids):
-            neg_docs = []
-
-            # Include supplied negatives first (if enabled)
-            if self.use_negatives_from_file and self.supplied_neg_doc_indices[i]:
-                for neg_idx in self.supplied_neg_doc_indices[i]:
-                    neg_docs.append(
-                        {
-                            "id": self.idx_to_doc[neg_idx],
-                            "score": -1,  # Score unknown for supplied negatives
-                        }
-                    )
-
-            # Add mined negatives with scores
-            for neg_idx, score in zip(self.mined_neg_indices[i], self.mined_neg_scores[i]):
-                neg_docs.append({"id": self.idx_to_doc[neg_idx], "score": score})
-
-            negative_docs_by_question_id[question_id] = neg_docs
+            scores: dict[int, float] = {}
+            if self.use_negatives_from_file:
+                positives = set(self.pos_doc_indices[i])
+                for idx in self.supplied_neg_doc_indices[i]:
+                    if idx not in positives:
+                        scores[idx] = -1  # Unknown unless this document was also mined.
+            scores.update(zip(self.mined_neg_indices[i], self.mined_neg_scores[i], strict=True))
+            negative_docs_by_question_id[question_id] = [
+                {"id": self.idx_to_doc[idx], "score": score} for idx, score in scores.items()
+            ]
 
         return negative_docs_by_question_id
 

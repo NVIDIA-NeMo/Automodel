@@ -22,7 +22,7 @@ import re
 from pathlib import Path
 
 _STEP_METRICS = re.compile(
-    r"\bstep\s+(?P<step>\d+)\s*\|.*?\bloss\s+(?P<loss>\S+)\s*\|\s*grad_norm\s+(?P<grad_norm>\S+)"
+    r"\bstep\s+(?P<step>\d+)\s*\|.*?\bloss\s+(?P<loss>\S+)\s*\|.*?\bgrad_norm\s+(?P<grad_norm>\S+)"
 )
 
 

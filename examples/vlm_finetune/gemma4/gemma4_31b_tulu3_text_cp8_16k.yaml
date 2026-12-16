@@ -74,6 +74,9 @@ dataset:
   path_or_dataset: allenai/tulu-3-sft-mixture
   split: train
   truncate: false
+  # Text-only data: no fake image. It would add 258 tokens to every document that the
+  # packing length estimate does not count.
+  inject_fake_images: false
 
 packed_sequence:
   pretokenize: true
@@ -109,6 +112,7 @@ wandb:
   dir: <your_wandb_save_dir>
 
 ci:
+  nemo_ci_schedule: release
   cluster_tag: h100
   time: "01:00:00"
   env_vars:

@@ -24,6 +24,7 @@ from typing import Any
 
 import torch
 import torch.nn as nn
+from torch.nn.parallel import DistributedDataParallel
 from transformers.modeling_utils import _get_resolved_checkpoint_files, load_state_dict
 
 from nemo_automodel.shared.tied_weights import (
@@ -47,6 +48,20 @@ logger = logging.getLogger(__name__)
 _AUTOMODEL_CHECKPOINT_RE = re.compile(r"^epoch_(\d+)_step_(\d+)$")
 _CHECKPOINT_STEP_RE = re.compile(r"step_(\d+)$")
 _INCOMPLETE_CHECKPOINT_MARKER = ".incomplete"
+
+
+def unwrap_ddp_model(model: nn.Module) -> nn.Module:
+    """Return the module DDP wraps, which owns the model metadata and parameter names DDP hides.
+
+    Args:
+        model: A model or pipeline-stage part, optionally wrapped in ``DistributedDataParallel``.
+
+    Returns:
+        ``model.module`` for a DDP-wrapped model, otherwise ``model`` itself.
+    """
+    if isinstance(model, DistributedDataParallel):
+        return model.module
+    return model
 
 
 def get_rank_safe() -> int:
@@ -355,7 +370,7 @@ def format_missing_checkpoint_dir_error(checkpoint_dir: str, restore_from: str, 
     return "\n".join(error_msg)
 
 
-def find_latest_checkpoint(checkpoint_dir: str | Path) -> str | Path | None:
+def find_latest_checkpoint(checkpoint_dir: str | Path, *, direct_only: bool = False) -> str | Path | None:
     """
     Resolve the most recent checkpoint directory.
 
@@ -370,6 +385,10 @@ def find_latest_checkpoint(checkpoint_dir: str | Path) -> str | Path | None:
     directory that is being rewritten, so an interruption there would otherwise
     resume from a partially written checkpoint.
 
+    Args:
+        checkpoint_dir: Root to search.
+        direct_only: Ignore a LATEST pointer outside the immediate children of the root.
+
     Returns:
         Path (or str) of the latest checkpoint directory, or None.
     """
@@ -378,7 +397,7 @@ def find_latest_checkpoint(checkpoint_dir: str | Path) -> str | Path | None:
         return
 
     latest = read_checkpoint_pointer(root, "LATEST")
-    if latest is not None and latest.is_dir():
+    if latest is not None and latest.is_dir() and (not direct_only or latest.parent == Path(os.path.abspath(root))):
         if not is_checkpoint_incomplete(latest):
             return os.fspath(latest)
         logger.warning(

@@ -21,6 +21,7 @@ import torch.nn as nn
 from transformers.modeling_outputs import BaseModelOutputWithPast
 
 from nemo_automodel.components.distributed.pipelining.hf_utils import (
+    _build_or_reuse_pp_causal_mask,
     create_pipeline_forward_causal_lm,
     create_pipeline_forward_inner,
     init_hf_model_buffers,
@@ -30,11 +31,33 @@ from nemo_automodel.components.distributed.pipelining.hf_utils import (
 )
 
 
+def test_pipeline_mask_cache_does_not_reuse_position_dependent_boundaries():
+    from transformers import LlamaConfig
+
+    model = nn.Module()
+    model.config = LlamaConfig(attn_implementation="sdpa")
+    inputs = torch.randn(1, 4, 8)
+    cache_position = torch.arange(4)
+    packed = _build_or_reuse_pp_causal_mask(model, inputs, None, cache_position, torch.tensor([[0, 1, 0, 1]]))[
+        "full_attention"
+    ]
+    assert packed is not None
+    assert not packed[0, 0, 3, 0]
+    causal = _build_or_reuse_pp_causal_mask(model, inputs, None, cache_position, torch.arange(4).unsqueeze(0))[
+        "full_attention"
+    ]
+    assert causal is None
+    first = _build_or_reuse_pp_causal_mask(model, inputs, None, cache_position, None)
+    second = _build_or_reuse_pp_causal_mask(model, inputs, None, cache_position, None)
+    assert first is second
+
+
 class TestCreatePipelineForwardInner:
     """Test create_pipeline_forward_inner function."""
 
     def test_public_flash_metadata_reaches_each_decoder_layer(self):
         model = nn.Module()
+        model.config = Mock(layer_types=None)
         model.embed_tokens = nn.Embedding(16, 4)
         model.rotary_emb = None
         model.norm = None
@@ -74,7 +97,7 @@ class TestCreatePipelineForwardInner:
     def test_forward_with_embeddings(self, mock_arange):
         # Create mock model with embeddings
         mock_model = Mock()
-        mock_model.config = Mock(output_attentions=False, output_hidden_states=False, use_cache=True)
+        mock_model.config = Mock(layer_types=None, output_attentions=False, output_hidden_states=False, use_cache=True)
         mock_model.gradient_checkpointing = False
 
         # Mock embed_tokens
@@ -814,7 +837,7 @@ class TestValidateHfModelForPipelineSupport:
     def test_hidden_states_not_collected(self):
         """Hidden states are not collected in the new inner forward."""
         mock_model = Mock()
-        mock_model.config = Mock()
+        mock_model.config = Mock(layer_types=None)
         mock_model.gradient_checkpointing = False
         mock_model.embed_tokens = None
         mock_model.rotary_emb = None
@@ -837,7 +860,7 @@ class TestValidateHfModelForPipelineSupport:
     def test_attention_type_handling(self):
         """Test attention type handling for layers."""
         mock_model = Mock()
-        mock_model.config = Mock()
+        mock_model.config = Mock(layer_types=None)
         mock_model.gradient_checkpointing = False
         mock_model.embed_tokens = None
         mock_model.rotary_emb = None
@@ -882,7 +905,7 @@ class TestValidateHfModelForPipelineSupport:
     def test_attentions_not_collected(self):
         """Attentions are not collected in the new inner forward."""
         mock_model = Mock()
-        mock_model.config = Mock()
+        mock_model.config = Mock(layer_types=None)
         mock_model.gradient_checkpointing = False
         mock_model.embed_tokens = None
         mock_model.rotary_emb = None

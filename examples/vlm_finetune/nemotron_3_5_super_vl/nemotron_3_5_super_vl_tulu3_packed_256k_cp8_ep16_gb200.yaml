@@ -156,8 +156,11 @@ wandb:
   name: nemotron_3_5_super_vl_tulu3_packed_256k_cp8_ep16_gb200
 
 ci:
+  nemo_ci_schedule: release
   recipe_owner: HuiyingLi
   cluster_tag: gb200
   nodes: 4
   time: "01:00:00"
   max_steps: 2
+  env_vars:
+    PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"

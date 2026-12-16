@@ -38,11 +38,50 @@ from nemo_automodel.components.models.qwen3_8_flash_next.engram import (
     Qwen3_8_FlashNextNGramEmbedding,
     Qwen3_8_FlashNextOwnerShardedEmbedding,
     Qwen3_8_FlashNextPLELayer,
+    qwen3_8_flash_next_ngram_layout,
 )
 
 # Over the default 5s budget on purpose: this module spawns worker processes; every child re-imports torch from scratch.
 # Shrink the work or the process count before raising this further.
 pytestmark = [pytest.mark.timeout(70), pytest.mark.cpu_only]
+
+# ``ngram_heads_vocab_sizes`` and ``ngram_heads_offsets`` of Qwen4-35B-A3B (``ngram_vocab_size_base`` 10,000,000).
+QWEN4_35B_A3B_NGRAM_HEAD_VOCAB_SIZES = (
+    10000019,
+    10000079,
+    10000103,
+    10000121,
+    10000139,
+    10000141,
+    10000169,
+    10000189,
+    10000223,
+    10000229,
+    10000247,
+    10000253,
+    10000261,
+    10000271,
+    10000303,
+    10000339,
+)
+QWEN4_35B_A3B_NGRAM_HEAD_OFFSETS = (
+    0,
+    10000019,
+    20000098,
+    30000201,
+    40000322,
+    50000461,
+    60000602,
+    70000771,
+    80000960,
+    90001183,
+    100001412,
+    110001659,
+    120001912,
+    130002173,
+    140002444,
+    150002747,
+)
 
 
 class _RowIdLookup(nn.Module):
@@ -226,6 +265,45 @@ def test_checkpoint_hash_fixture_uses_raw_ids_and_resets_after_eos() -> None:
     assert tuple(embedding.ngram_heads_offsets.tolist()) == QWEN3_8_FLASH_NEXT_NGRAM_HEAD_OFFSETS
 
 
+@pytest.mark.parametrize(
+    ("vocab_size_base", "divisible_by", "head_vocab_sizes", "head_offsets", "padded_rows"),
+    [
+        # ``ngram_heads_vocab_sizes`` / ``ngram_heads_offsets`` buffers and summed shard rows of the
+        # Qwen3.8-Flash-Next checkpoint.
+        (
+            20_000_000,
+            128,
+            QWEN3_8_FLASH_NEXT_NGRAM_HEAD_VOCAB_SIZES,
+            QWEN3_8_FLASH_NEXT_NGRAM_HEAD_OFFSETS,
+            320001536,
+        ),
+        # The same buffers and padded row count for Qwen4-35B-A3B.
+        (10_000_000, 512, QWEN4_35B_A3B_NGRAM_HEAD_VOCAB_SIZES, QWEN4_35B_A3B_NGRAM_HEAD_OFFSETS, 160003584),
+    ],
+)
+def test_ngram_layout_matches_checkpoint_buffers(
+    vocab_size_base: int,
+    divisible_by: int,
+    head_vocab_sizes: tuple[int, ...],
+    head_offsets: tuple[int, ...],
+    padded_rows: int,
+) -> None:
+    assert qwen3_8_flash_next_ngram_layout(vocab_size_base, 16, divisible_by) == (
+        head_vocab_sizes,
+        head_offsets,
+        padded_rows,
+    )
+
+
+def test_ngram_layout_packs_heads_back_to_back_and_pads_rows() -> None:
+    # Primes at or above 8 are 11, 13, 17; their sum 41 pads to 48.
+    assert qwen3_8_flash_next_ngram_layout(8, 3, 16) == ((11, 13, 17), (0, 11, 24), 48)
+    # A prime base is itself the first modulus, and an exact multiple is not padded further.
+    assert qwen3_8_flash_next_ngram_layout(11, 2, 24) == ((11, 13), (0, 11), 24)
+    with pytest.raises(ValueError, match="n-gram table layout"):
+        qwen3_8_flash_next_ngram_layout(10_000_000, 16, 0)
+
+
 def test_tiny_hash_fixture_proves_packed_head_offsets() -> None:
     embedding = _tiny_ngram_embedding(_RowIdLookup())
 
@@ -324,7 +402,6 @@ def test_local_engram_table_matches_torch_embedding_forward_and_backward() -> No
     ).build(process_group=None, dtype=torch.float32)
     assert table.global_row_start == table.local_row_start == 0
     assert table.global_row_end == table.local_row_end == 12
-    assert not hasattr(table.weight, "_nemo_model_owned_grad_divisor")
     reference_weight = torch.arange(36, dtype=torch.float32).view(12, 3) / 10
     table.weight.detach().copy_(reference_weight)
     global_ids = torch.tensor([[0, 7, 7], [11, 1, 6]])
@@ -382,7 +459,11 @@ def _owner_sharded_gradient_worker(rank: int, world_size: int, store_path: str) 
 
         actual.backward(upstream)
         expected.backward(upstream)
+        # The owner holds the mean of the per-rank contributions: the value
+        # route's backward divides by the owner-group size, so the table needs
+        # no further scaling in the training loop.
         dist.all_reduce(expected_weight.grad, group=dist.group.WORLD)
+        expected_weight.grad.div_(world_size)
         expected_local_grad = expected_weight.grad[table.vocab_start_index : table.vocab_end_index]
         assert isinstance(table.weight.grad, DTensor)
         torch.testing.assert_close(table.weight.grad.to_local(), expected_local_grad, rtol=0, atol=0)
@@ -436,11 +517,8 @@ def _engram_meta_dtensor_lifecycle_worker(rank: int, world_size: int, store_path
         assert table.weight.to_local().device.type == "cpu"
         assert tuple(table.weight.shape) == (12, 3)
         assert tuple(table.weight.placements) == (Shard(0),)
-        assert not hasattr(table.weight, "_nemo_model_owned_grad_divisor")
         table.reset_parameters()
-        table.mark_sharding_contract()
         assert torch.isfinite(table.weight.to_local()).all()
-        assert hasattr(table.weight, "_nemo_model_owned_grad_divisor")
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()
@@ -1021,6 +1099,7 @@ def _owner_sharded_empty_requester_worker(rank: int, world_size: int, store_path
                 expected_weight = full_weight.clone().requires_grad_(True)
                 F.embedding(ids, expected_weight).backward(upstream)
                 dist.all_reduce(expected_weight.grad, group=dist.group.WORLD)
+                expected_weight.grad.div_(world_size)  # owner rows hold the owner-group mean
                 torch.testing.assert_close(
                     table.weight.grad.to_local(),
                     expected_weight.grad[table.vocab_start_index : table.vocab_end_index],

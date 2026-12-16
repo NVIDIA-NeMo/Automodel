@@ -98,7 +98,6 @@ wandb:
   name: nemotron-super-v3-te-hybridep-8k-ep16-gb200
 benchmark:
   warmup_steps: 5
-  peak_tflops: 2500
   nsys_start: -1
   nsys_end: -1
   nsys_ranks: []
@@ -106,6 +105,7 @@ benchmark:
   json_output_path: training_logs/nemotron_super_v3_te_hybridep_8k_ep16_gb200.json
 
 ci:
+  nemo_ci_schedule: skipped
   recipe_owner: HuiyingLi
   time: "00:15:00"
   nodes: 4

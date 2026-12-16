@@ -12,12 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for MineHardNegativesRecipe — attn_implementation support."""
+"""Unit tests for hard-negative mining, cache reuse, and output validation."""
 
 import json
-from pathlib import Path
-
 import os
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -25,15 +24,16 @@ import numpy as np
 import pytest
 import torch
 
-from nemo_automodel.recipes.retrieval.mining_encoder import CheckpointMiningEncoderConfig
 from nemo_automodel.components.config.loader import ConfigNode, load_yaml_config
-
 from nemo_automodel.recipes.retrieval.mine_hard_negatives import (
     DOCUMENT_EMBEDDINGS_FNAME,
     MINING_DEFAULTS,
     QUERY_EMBEDDINGS_FNAME,
     MineHardNegativesRecipe,
 )
+from nemo_automodel.recipes.retrieval.mining_encoder import CheckpointMiningEncoderConfig
+
+pytestmark = pytest.mark.cpu_only
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -444,6 +444,33 @@ def test_setup_rejects_colbert_pooling():
         recipe.setup()
 
 
+def test_mining_cli_help_skips_recipe_setup(monkeypatch, capsys):
+    from examples.retrieval.data_utils import mine_hard_negatives
+
+    monkeypatch.setattr("sys.argv", ["mine_hard_negatives.py", "--help"])
+    with patch.object(mine_hard_negatives, "MineHardNegativesRecipe") as recipe:
+        mine_hard_negatives.main()
+    recipe.assert_not_called()
+    assert "--mining.train_qa_file_path" in capsys.readouterr().out
+
+
+def test_supplied_negatives_exclude_positives_and_keep_mined_scores():
+    recipe = _make_recipe()
+    recipe.use_negatives_from_file = True
+    recipe.question_ids = ["q"]
+    recipe.idx_to_doc = dict(enumerate(["positive", "supplied", "both", "mined"]))
+    recipe.pos_doc_indices = [[0]]
+    recipe.supplied_neg_doc_indices = [[0, 1, 1, 2]]
+    recipe.mined_neg_indices = [[3, 2]]
+    recipe.mined_neg_scores = [[0.9, 0.8]]
+
+    assert recipe._build_negative_docs_by_question_id()["q"] == [
+        {"id": "supplied", "score": -1},
+        {"id": "both", "score": 0.8},
+        {"id": "mined", "score": 0.9},
+    ]
+
+
 def test_write_output_preserves_original_question_id(tmp_path):
     """Mined outputs should keep query lineage added by unroll_pos_docs.py."""
     input_file = tmp_path / "input.json"
@@ -748,6 +775,19 @@ def test_load_cached_chunk_rejects_shape_mismatch(tmp_path):
     np.savez(cache_path, np.ones((2, 2), dtype=np.float32))
 
     assert recipe._load_cached_chunk(cache_path, expected_size=1) is None
+
+
+@pytest.mark.parametrize("setting", ["tokenizer_force_default", "trust_remote_code"])
+def test_cache_rejects_changed_loading_policy(tmp_path, setting, monkeypatch):
+    recipe = _make_cache_ready_recipe(tmp_path)
+    monkeypatch.setattr(recipe, setting, False)
+    embeddings = np.ones((1, 2), dtype=np.float32)
+    recipe._save_embeddings_to_cache(embeddings, embeddings)
+    assert recipe._load_embeddings_from_cache()[0] is not None
+
+    monkeypatch.setattr(recipe, setting, True)
+
+    assert recipe._load_embeddings_from_cache() == (None, None)
 
 
 def test_cache_fingerprint_includes_corpus_chunk_size(tmp_path):
@@ -1188,7 +1228,7 @@ def test_cache_validation_failure_reaches_both_real_gloo_ranks(tmp_path):
         args=(str(tmp_path / "gloo-init"), str(tmp_path)),
         nprocs=2,
         join=True,
-        start_method="fork",
+        start_method="spawn",
     )
     assert (tmp_path / "rank-0").read_text() == (tmp_path / "rank-1").read_text()
 

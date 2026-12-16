@@ -193,7 +193,37 @@ class ModelParallelizer:
         """Apply every requested parallelism and return the parallelized model."""
         from nemo_automodel.components.distributed.model_parallelizer import _apply_model_parallelizer
 
+        self._prepare_model(model, mesh_context)
         return _apply_model_parallelizer(self, model, mesh_context)
+
+    def _prepare_model(self, model: nn.Module, mesh_context: "MeshContext") -> None:
+        """Validate model constraints and install runtime mesh state before strategy dispatch.
+
+        A sidecar can reject unsupported topologies or set model-owned context-parallel
+        state here, before any executor changes parameter ownership. The default needs
+        no preparation; all sidecars retain the inherited public entry point.
+        """
+
+    def _apply_moe(self, model: nn.Module, mesh_context: "MeshContext") -> nn.Module:
+        """Apply the expert-parallel flow selected by ``mesh_context.ep_size > 1``.
+
+        The shared flow walks one decoder ``layers`` stack. A model whose MoE blocks live
+        in several towers overrides this hook and shards them itself.
+        """
+        from nemo_automodel.components.distributed import model_parallelizer
+
+        return model_parallelizer._parallelize_moe(model, mesh_context, parallelizer=self)
+
+    def _apply_unsharded(self, model: nn.Module, mesh_context: "MeshContext") -> nn.Module:
+        """Prepare ``model`` for FSDP2 when the mesh has no sharding dimension (one data-parallel rank).
+
+        The shared flow skips ``fully_shard``, installs activation checkpointing on one decoder
+        ``layers`` stack and wraps the forward in autocast. A model whose blocks live in several
+        towers overrides this hook.
+        """
+        from nemo_automodel.components.distributed import model_parallelizer
+
+        return model_parallelizer._parallelize_unsharded_fsdp2(model, mesh_context, parallelizer=self)
 
     def _fully_shard_module(self, module: nn.Module, **kwargs) -> nn.Module:
         """Apply the FSDP2 primitive used by this model sidecar."""
@@ -385,6 +415,10 @@ class ModelParallelizer:
                     _has_kv_sharing,
                     enable_compile=enable_compile,
                 )
+            elif enable_compile and self._use_full_layer_activation_checkpointing(model):
+                # Models whose layers have no attention/MLP children to wrap opt into whole-layer
+                # checkpointing; it is NO_REENTRANT as well, so it composes with compile.
+                apply_full_layer_checkpointing_to_layers(model, ac_layers)
             elif enable_compile:
                 # NO_REENTRANT is required for compile: REENTRANT's first forward runs under
                 # no_grad, causing AOT autograd to trace a forward-only graph that drops LoRA
@@ -397,7 +431,7 @@ class ModelParallelizer:
                             setattr(layer, attr, checkpoint_wrapper(m, checkpoint_impl=CheckpointImpl.NO_REENTRANT))
             else:
                 use_full_layer_checkpointing = self._use_full_layer_activation_checkpointing(model) or (
-                    _should_use_hf_native_gradient_checkpointing(
+                    _layers_support_whole_layer_checkpointing(
                         model,
                         layer_groups,
                         ac_scopes,
@@ -920,6 +954,13 @@ def translate_to_torch_parallel_style(style: str):
         return ColwiseParallel(output_layouts=Replicate())
     elif style == "rowwise_rep":
         return RowwiseParallel(input_layouts=Replicate())
+    elif style == "embedding_rowwise":
+        # HF's vocab-sharded nn.Embedding (replicated token ids, replicated output),
+        # which is what "rowwise_rep" above already gives an embedding.
+        return RowwiseParallel(input_layouts=Replicate())
+    elif style == "embedding_colwise":
+        # HF's hidden-dim-sharded nn.Embedding with the output gathered.
+        return ColwiseParallel(output_layouts=Replicate())
     elif style == "sequence_parallel":
         return SequenceParallel()
     elif style == "replicated_with_grad_allreduce":
@@ -1232,14 +1273,20 @@ def _filter_layer_groups_for_activation_checkpointing(
     return selected, scopes
 
 
-def _should_use_hf_native_gradient_checkpointing(
+def _layers_support_whole_layer_checkpointing(
     model: nn.Module,
     layer_groups: Dict[str, List[nn.Module]],
     scopes: Tuple[str, ...],
     *,
     enable_compile: bool = False,
 ) -> bool:
-    """Return whether HF-native gradient checkpointing can preserve AutoModel's AC scope."""
+    """Return whether every checkpointed decoder layer may be replayed whole.
+
+    Transformers' ``GradientCheckpointingLayer`` base class, in a model that declares
+    ``supports_gradient_checkpointing``, is the declaration that a decoder layer may be recomputed
+    whole. AutoModel's own implementations that subclass it make the same declaration, so this does
+    not depend on which package defines the layer.
+    """
     if enable_compile or scopes != ("all",):
         return False
     if set(layer_groups) != {"language"}:
@@ -1253,10 +1300,20 @@ def _should_use_hf_native_gradient_checkpointing(
         from transformers.modeling_layers import GradientCheckpointingLayer as _HFGradLayer
     except ImportError:
         return False
+    return isinstance(language_layers[0], _HFGradLayer) and getattr(model, "supports_gradient_checkpointing", False)
+
+
+def _should_use_hf_native_gradient_checkpointing(
+    model: nn.Module,
+    layer_groups: Dict[str, List[nn.Module]],
+    scopes: Tuple[str, ...],
+    *,
+    enable_compile: bool = False,
+) -> bool:
+    """Return whether HF-native gradient checkpointing can preserve AutoModel's AC scope."""
     return (
-        language_layers[0].__class__.__module__.startswith("transformers.")
-        and isinstance(language_layers[0], _HFGradLayer)
-        and getattr(model, "supports_gradient_checkpointing", False)
+        _layers_support_whole_layer_checkpointing(model, layer_groups, scopes, enable_compile=enable_compile)
+        and layer_groups["language"][0].__class__.__module__.startswith("transformers.")
         and hasattr(model, "gradient_checkpointing_enable")
     )
 

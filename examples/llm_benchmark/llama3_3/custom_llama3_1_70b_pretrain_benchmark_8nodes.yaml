@@ -27,7 +27,6 @@ seed: 42
 
 benchmark:
   warmup_steps: 5
-  peak_tflops: 989  # H100: 989, A100: 312
   nsys_start: -1
   nsys_end: -1
   nsys_ranks: []
@@ -96,6 +95,7 @@ distributed:
   defer_fsdp_grad_sync: False   # Must be False with GA>1: True → delayed resharding → OOM
 
 ci:
+  nemo_ci_schedule: skipped
   # Retained for reproducibility; excluded from automatic GPU CI.
   deprecated: true
   cluster_tag: h100

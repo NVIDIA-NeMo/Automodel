@@ -14,7 +14,8 @@
 
 """Model-derived packing contracts and native metadata normalization.
 
-HF flash attention consumes the public varlen kwargs built by dataset collaters.
+HF flash attention consumes public varlen kwargs built at model entry from the
+collators' batch-major document IDs, after any pipeline microbatch split.
 Native FA4 and recurrent consumers use separate unpadded document metadata.
 Neither path modifies Transformers globals.
 """
@@ -146,10 +147,25 @@ class NativeFA4Consumer(Protocol):
 class PackedMetadataEntryOwner(Protocol):
     """Model whose attention policy needs metadata at a specific forward entry."""
 
-    @property
     def packed_metadata_entry_module(self) -> torch.nn.Module:
         """Return the called module that owns packed attention preparation."""
         ...
+
+
+def root_packed_metadata_entry(model: torch.nn.Module) -> torch.nn.Module:
+    """Name a model as its own packed-metadata entry.
+
+    Adapters whose patched root forward consumes the packed metadata bind this
+    with ``MethodType`` as ``packed_metadata_entry_module``. A bound method,
+    unlike storing the model on itself, is not registered as a child module.
+
+    Args:
+        model: Model that receives the binding.
+
+    Returns:
+        ``model`` itself.
+    """
+    return model
 
 
 @runtime_checkable
@@ -362,7 +378,7 @@ def flatten_packed_sequence_metadata(
     return flat_indices, flat_cu_seqlens
 
 
-def _flatten_packed_metadata_at_model_entry(
+def prepare_packed_metadata(
     _module: torch.nn.Module,
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
@@ -372,10 +388,15 @@ def _flatten_packed_metadata_at_model_entry(
     Args:
         _module: Native FA4 model receiving the forward call.
         args: Positional model inputs. Tensor entries retain their model-specific
-            layouts and are returned unchanged.
+            layouts and are returned unchanged. THD requires token IDs [tokens]
+            or [1, tokens] as the first positional input or keyword input_ids.
         kwargs: Model inputs containing ``packed_token_indices`` of shape
             [batch, sequence] or [tokens] and ``cu_seqlens`` of shape
-            [batch, max_documents + 1] or [documents + 1].
+            [batch, max_documents + 1] or [documents + 1]. For THD, padding_mask
+            is bool [physical_tokens] (True at padding), and cu_seqlens_padded
+            or cu_seqlens is int32 [documents + 1] with physical boundaries.
+            Original mask/boundaries remain unchanged; private FA4 offsets
+            index the compact stream selected by packed_token_indices.
 
     Returns:
         Updated positional and keyword inputs whose packed token indices have
@@ -383,11 +404,69 @@ def _flatten_packed_metadata_at_model_entry(
         ``None`` when neither packed-metadata tensor was supplied.
 
     Raises:
-        ValueError: If pre-packed THD is requested, only one metadata tensor is
-            supplied, or either layout is inconsistent with the current microbatch.
+        ValueError: If THD lacks its authoritative mask/boundaries, only one NEAT
+            metadata tensor is supplied, or a layout is inconsistent with the microbatch.
     """
     if kwargs.get("qkv_format") == "thd":
-        raise ValueError("Native FA4 does not support pre-packed THD inputs. Use NEAT packing.")
+        input_ids = kwargs.get("input_ids", args[0] if args else None)
+        if not isinstance(input_ids, torch.Tensor) or not (
+            input_ids.ndim == 1 or (input_ids.ndim == 2 and input_ids.shape[0] == 1)
+        ):
+            raise ValueError("FA4 THD requires token IDs [physical_tokens] or [1, physical_tokens]")
+        physical_tokens = input_ids.shape[-1]
+        padding_mask = kwargs.get("padding_mask")
+        boundaries = kwargs.get("cu_seqlens_padded")
+        if boundaries is None:
+            boundaries = kwargs.get("cu_seqlens")
+        if not isinstance(padding_mask, torch.Tensor) or not isinstance(boundaries, torch.Tensor):
+            raise ValueError("FA4 THD requires the prepared padding_mask and sequence boundaries")
+        if padding_mask.ndim == 2 and padding_mask.shape[0] == 1:
+            padding_mask = padding_mask.squeeze(0)
+        if (
+            padding_mask.ndim != 1
+            or padding_mask.dtype != torch.bool
+            or boundaries.ndim != 1
+            or boundaries.dtype != torch.int32
+        ):
+            raise ValueError("FA4 THD requires a bool [physical_tokens] mask and flat sequence boundaries")
+        if padding_mask.numel() != physical_tokens:
+            raise ValueError("FA4 THD padding_mask length must match physical input tokens")
+        if boundaries.numel() < 2 or bool(
+            (
+                (boundaries[0] != 0)
+                | (boundaries < 0).any()
+                | (boundaries > physical_tokens).any()
+                | (boundaries[1:] < boundaries[:-1]).any()
+            ).item()
+        ):
+            raise ValueError("FA4 THD physical boundaries must start at zero, be ordered and lie within input tokens")
+        if "_fa4_cu_seqlens" in kwargs:
+            return None
+        valid_tokens = ~padding_mask
+        flat_indices = torch.nonzero(valid_tokens, as_tuple=False).flatten()
+        # Sample the authoritative mask at existing physical boundaries; never
+        # reconstruct document membership or mutate the MoE/RoPE metadata.
+        valid_prefix = torch.cat((boundaries.new_zeros(1), valid_tokens.cumsum(0, dtype=torch.int32)))
+        compact_offsets = valid_prefix.index_select(0, boundaries.to(torch.long))
+        flat_indices, compact_offsets = flatten_packed_sequence_metadata(
+            flat_indices, compact_offsets, batch_size=1, sequence_length=padding_mask.numel()
+        )
+        updated_kwargs = dict(kwargs)
+        updated_kwargs["packed_token_indices"] = flat_indices
+        updated_kwargs["_fa4_cu_seqlens"] = compact_offsets
+        used_lengths = (compact_offsets[1:] - compact_offsets[:-1]).contiguous()
+        updated_kwargs["_fa4_max_seqlen"] = int(used_lengths.max().item())
+        # A used-length kernel describes valid prefixes, unlike general compact indices.
+        # Establish eligibility once at model entry; keep all public metadata unchanged.
+        positions = torch.arange(physical_tokens, device=boundaries.device)
+        document = torch.bucketize(positions, boundaries[1:], right=True)
+        represented = document < used_lengths.numel()
+        safe_document = document.clamp_max(used_lengths.numel() - 1)
+        prefix_mask = represented & (positions < (boundaries[:-1] + used_lengths)[safe_document])
+        if flat_indices.numel() and bool(torch.equal(prefix_mask, valid_tokens)):
+            updated_kwargs["_fa4_physical_cu_seqlens"] = boundaries
+            updated_kwargs["_fa4_seqused"] = used_lengths
+        return args, updated_kwargs
     packed_token_indices = kwargs.get("packed_token_indices")
     cu_seqlens = kwargs.get("cu_seqlens")
     if packed_token_indices is None and cu_seqlens is None:
@@ -443,7 +522,7 @@ def _install_native_fa4_metadata_hook(model: torch.nn.Module) -> None:
     if getattr(model, "_native_fa4_metadata_hook_handle", None) is not None:
         return
     handle = model.register_forward_pre_hook(
-        _flatten_packed_metadata_at_model_entry,
+        prepare_packed_metadata,
         with_kwargs=True,
     )
     setattr(model, "_native_fa4_metadata_hook_handle", handle)
@@ -586,7 +665,11 @@ def _prepare_packed_attention_at_model_entry(
         params = packed_seq_params_from_doc_ids(document_ids)
         metadata = to_flash_attention_kwargs(params)
         cu_seqlens = params.cu_seqlens.to(device=device, non_blocking=True)
-        metadata.update(cu_seq_lens_q=cu_seqlens, cu_seq_lens_k=cu_seqlens)
+        # Separate q and k tensors, as when each batch key was transferred on its own.
+        # Dynamo does not trace FlashAttention's varlen autograd.Function when one tensor
+        # is both inputs; that graph break inside checkpointed tensor-parallel attention
+        # made compiled training fail in backward.
+        metadata.update(cu_seq_lens_q=cu_seqlens, cu_seq_lens_k=cu_seqlens.clone())
         updated.update(metadata)
     elif packed_mask_type == "block_causal":
         if isinstance(module, DocumentAttentionMaskConsumer):
@@ -620,14 +703,14 @@ def _prepare_flash_metadata_before_input_transfer(
     *,
     attn_implementation: str,
 ) -> tuple[tuple[Any, ...], dict[str, Any]] | None:
-    """Prepare host offsets before FSDP moves the document map to CUDA.
+    """Prepare host offsets before FSDP or DDP moves the document map to CUDA.
 
     PP has already selected the microbatch. Keep text Flash kwargs bundled until
     the decoder hook consumes them: VLM vision towers have their own boundaries
     and must not receive the text offsets through forwarded keyword arguments.
 
     Args:
-        module: Outer model or pipeline stage, before its FSDP input-transfer hook.
+        module: Outer model, DDP wrapper or pipeline stage, before input transfer.
         args: Token IDs [batch, sequence] or hidden states [batch, sequence, hidden].
         kwargs: Forward inputs with CPU attention document IDs [batch, sequence].
         attn_implementation: Configured FlashAttention backend.
@@ -651,12 +734,13 @@ def validate_flash_packing_support(attn_implementation: str = "sdpa", model: tor
     """Fail loudly when flash neat packing cannot be consumed by the backend or model.
 
     Neat packing under flash attention relies on the varlen FlashAttention
-    contract: the collater emits ``FlashAttentionKwargs`` (``cu_seq_lens_q``/
-    ``cu_seq_lens_k``/``max_length_q``/``max_length_k``) which HuggingFace threads
-    into ``flash_attn_varlen_func``. This function verifies, before training
+    contract: the configured model builds ``FlashAttentionKwargs``
+    (``cu_seq_lens_q``/``cu_seq_lens_k``/``max_length_q``/``max_length_k``)
+    from collated ``_packed_seq_ids`` and HuggingFace threads them into
+    ``flash_attn_varlen_func``. This function verifies, before training
     starts, that (1) the installed Transformers build exposes that contract and
-    (2) the model's ``forward`` can actually receive it -- either as ``**kwargs``,
-    explicit varlen parameters, or the custom-model ``_packed_seq_ids`` map. Any
+    (2) the model's ``forward`` receives the compact map through ``**kwargs``
+    or an explicit ``_packed_seq_ids`` parameter. Any
     gap raises here instead of silently dropping the cumulative lengths and
     enabling cross-document attention.
 
@@ -666,14 +750,15 @@ def validate_flash_packing_support(attn_implementation: str = "sdpa", model: tor
     Args:
         attn_implementation: The attention implementation the model runs with.
         model: Optional already-built model (or DDP wrapper) to check for the
-            ability to receive the typed packing contract. Skipped when ``None``
-            or when the model's ``forward`` signature cannot be introspected.
+            ability to receive the collated compact map. Skipped when ``None``;
+            uninspectable model signatures are rejected.
 
     Raises:
         RuntimeError: If a flash backend is requested but the installed
             Transformers ``_flash_attention_forward`` does not accept the public
-            varlen kwargs, or the model's ``forward`` can consume neither the
-            varlen kwargs nor ``_packed_seq_ids``.
+            varlen kwargs, or the model's ``forward`` cannot receive
+            compact document IDs. Direct public-kwargs callers can instead use
+            ``PackingCapabilities.prepare_attention_inputs`` without these hooks.
     """
     target = getattr(model, "module", model)
     target = getattr(target, "_orig_mod", target)
@@ -707,9 +792,10 @@ def validate_flash_packing_support(attn_implementation: str = "sdpa", model: tor
 def _validate_model_consumes_packed_contract(model: torch.nn.Module | None) -> None:
     """Raise if ``model``'s ``forward`` cannot receive the typed packing contract.
 
-    A model consumes the contract when its ``forward`` accepts ``**kwargs`` (HF
-    models thread ``FlashAttentionKwargs`` this way), names ``_packed_seq_ids``
-    (the custom-model document map), or names all four varlen kwargs explicitly.
+    Native Flash collators emit compact IDs, so ``forward`` must accept
+    ``**kwargs`` or name ``_packed_seq_ids``. Explicit Flash parameters alone
+    cannot receive this input through recipe filtering. Such direct callers
+    can still convert IDs with ``PackingCapabilities.prepare_attention_inputs``.
     A ``forward`` whose signature cannot be introspected is rejected.
 
     Args:
@@ -732,15 +818,11 @@ def _validate_model_consumes_packed_contract(model: torch.nn.Module | None) -> N
         return
     if "_packed_seq_ids" in params:
         return
-    # Transformers enters its varlen path only when all four cumulative-length
-    # kwargs are present; a forward exposing only some of them would have the rest
-    # dropped by ``filter_forward_kwargs``, so require the full set here.
-    if set(FLASH_VARLEN_KWARGS).issubset(params):
-        return
     raise RuntimeError(
         f"Cannot enable flash-attention neat packing: {type(target).__name__}.forward accepts neither "
-        "**kwargs, all four varlen FlashAttention kwargs, nor _packed_seq_ids. Add **kwargs to the "
-        "model forward or use sdpa/eager packing."
+        "**kwargs nor _packed_seq_ids. Native Flash collation requires compact document IDs. "
+        "For direct calls using only public Flash kwargs, convert IDs with "
+        "PackingCapabilities.prepare_attention_inputs instead of configuring these hooks."
     )
 
 
@@ -754,7 +836,7 @@ def configure_packing(
     HF attention accepts public masks/varlen kwargs or a CPU batch-major
     attention document map. Maps are materialized at the model-owned entry point
     (HF decoder by default) without modifying Transformers globals. Flash offsets
-    are prepared before FSDP input transfer and exposed only to the text consumer.
+    are prepared before FSDP or DDP input transfer and exposed only to the text consumer.
     Native FA4 receives batch-major metadata
     flattened at model entry after microbatch splitting. Other consumers strip
     unused native metadata so it cannot accidentally select their THD path.
@@ -771,6 +853,9 @@ def configure_packing(
         RuntimeError: If HF flash attention cannot consume the public varlen contract.
     """
     capabilities = get_packing_capabilities(attn_implementation, model=model)
+    # DDP transfers kwargs inside its forward, before calling the wrapped model.
+    # Keep host preparation outside DDP while decoder hooks stay on the consumer.
+    outer = getattr(model, "_orig_mod", model)
     if attn_implementation == "fa4" and not capabilities.uses_native_fa4:
         target = getattr(model, "module", model)
         target = getattr(target, "_orig_mod", target)
@@ -794,7 +879,7 @@ def configure_packing(
 
         uncompiled = getattr(model, "_orig_mod", model)
         if isinstance(uncompiled, PackedMetadataEntryOwner):
-            entry = uncompiled.packed_metadata_entry_module
+            entry = uncompiled.packed_metadata_entry_module()
         else:
             entry = uncompiled.get_decoder() if isinstance(uncompiled, PreTrainedModel) else uncompiled
         selection = (capabilities.packed_mask_type, attn_implementation)
@@ -812,17 +897,17 @@ def configure_packing(
                 ),
                 with_kwargs=True,
             )
-        flash_handle = getattr(uncompiled, "_packed_flash_preparation_hook_handle", None)
+        flash_handle = getattr(outer, "_packed_flash_preparation_hook_handle", None)
         if capabilities.packed_mask_type == "flash_varlen" and flash_handle is None:
-            # FSDP transfers CPU tensor kwargs before entering the text decoder.
-            uncompiled._packed_flash_preparation_hook_handle = uncompiled.register_forward_pre_hook(
+            # Prepend to FSDP's transfer hooks; DDP transfers inside its forward.
+            outer._packed_flash_preparation_hook_handle = outer.register_forward_pre_hook(
                 partial(_prepare_flash_metadata_before_input_transfer, attn_implementation=attn_implementation),
                 with_kwargs=True,
                 prepend=True,
             )
         elif capabilities.packed_mask_type != "flash_varlen" and flash_handle is not None:
             flash_handle.remove()
-            del uncompiled._packed_flash_preparation_hook_handle
+            del outer._packed_flash_preparation_hook_handle
     return capabilities
 
 

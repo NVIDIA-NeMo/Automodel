@@ -101,8 +101,8 @@ mining:
   # Do not add mining.pooling or mining.l2_normalize here; the miner rejects unknown keys.
   # The miner supports single-vector pooling modes only (avg, weighted_avg, cls, last), not ColBERT pooling.
   
-  # Whether to include negatives from the input file. Existing negatives are prepended to the mined output;
-  # Deduplicate and audit the final file before training.
+  # Keep unique supplied negatives first, excluding known positives.
+  # Supplied negatives receive a score of -1 unless also mined and scored.
   use_negatives_from_file: false
 
 # Cache identity uses local file names, sizes, and mtimes, plus query/corpus content.

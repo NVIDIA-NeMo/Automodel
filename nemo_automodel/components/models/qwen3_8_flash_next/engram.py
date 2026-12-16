@@ -16,17 +16,29 @@
 
 from __future__ import annotations
 
+import hashlib
+import itertools
+import json
+import logging
 import math
+import os
+import shutil
+import struct
+import time
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Callable
+from pathlib import Path
+from typing import Any
 
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
+from safetensors import safe_open
 from torch import nn
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor, Shard
 
+from nemo_automodel.components.distributed.tp_replicas import exclude_from_tp_replica_sync
 from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module
 from nemo_automodel.components.models.qwen3_8_flash_next.cp import (
     Qwen3_8_FlashNextCPContext,
@@ -76,7 +88,46 @@ QWEN3_8_FLASH_NEXT_NGRAM_HEAD_OFFSETS = (
     280001114,
     300001275,
 )
-QWEN3_8_FLASH_NEXT_NGRAM_PADDED_ROWS = 320001536
+# ``text_config.ple_embedding_dtype`` value of checkpoints whose PLE table is
+# stored as FP8 shards plus one global BF16 ``weight_scale``.
+QWEN3_8_FLASH_NEXT_FP8_PLE_DTYPE = "float8_e4m3fn"
+
+logger = logging.getLogger(__name__)
+
+
+def qwen3_8_flash_next_ngram_layout(
+    vocab_size_base: int, ngram_heads: int, divisible_by: int
+) -> tuple[tuple[int, ...], tuple[int, ...], int]:
+    """Derive the packed n-gram table layout from the checkpoint configuration.
+
+    Head ``i`` hashes modulo the ``i``-th prime at or above ``vocab_size_base``. The heads occupy consecutive
+    row ranges of one table, whose row count is rounded up to a multiple of ``divisible_by``. Qwen3.8-Flash-Next
+    (base 20,000,000, divisor 128) has 320,001,536 rows; Qwen4-35B-A3B (base 10,000,000, divisor 512) has
+    160,003,584.
+
+    Args:
+        vocab_size_base: ``ngram_vocab_size_base`` of the text configuration.
+        ngram_heads: Number of hash heads, ``(ngram_size - 1) * heads_per_ngram``.
+        divisible_by: ``make_ngram_vocab_size_divisible_by`` of the text configuration.
+
+    Returns:
+        The prime modulus of each head ``[ngram_heads]``, the first table row of each head ``[ngram_heads]``,
+        and the padded table row count.
+    """
+    if vocab_size_base < 2 or ngram_heads <= 0 or divisible_by <= 0:
+        raise ValueError(
+            "The n-gram table layout needs vocab_size_base >= 2 and positive ngram_heads and divisible_by; "
+            f"got {vocab_size_base}, {ngram_heads}, {divisible_by}"
+        )
+    head_vocab_sizes: list[int] = []
+    candidate = vocab_size_base
+    while len(head_vocab_sizes) < ngram_heads:
+        if all(candidate % divisor for divisor in range(2, math.isqrt(candidate) + 1)):
+            head_vocab_sizes.append(candidate)
+        candidate += 1
+    head_offsets = tuple(itertools.accumulate(head_vocab_sizes[:-1], initial=0))
+    padded_rows = -(-sum(head_vocab_sizes) // divisible_by) * divisible_by
+    return tuple(head_vocab_sizes), head_offsets, padded_rows
 
 
 _CAPACITY_MARGIN = 1.25  # capacity mode: padded rows per peer = ceil(calibrated max count x margin), aligned
@@ -208,7 +259,15 @@ def _fixed_capacity_all_to_all(
 
 
 class _FixedCapacityAllToAll(torch.autograd.Function):
-    """Autograd-aware equal-split All-to-All for compact routed values."""
+    """Autograd-aware equal-split All-to-All for compact routed values.
+
+    The backward routes every requester's gradient back to the owner and divides
+    it by the owner-group size, so the owner accumulates the mean of the
+    per-rank contributions: the same average the data-parallel gradient
+    reduction gives every other parameter. Summing per-micro-batch means equals
+    the mean of the accumulated sum, so gradient accumulation needs no further
+    scaling.
+    """
 
     @staticmethod
     def forward(
@@ -260,7 +319,7 @@ class _FixedCapacityAllToAll(torch.autograd.Function):
         ctx: Any,
         grad_output: torch.Tensor,
     ) -> tuple[torch.Tensor, None, None, None, None, None, None]:
-        """Route output gradients back to the ranks that supplied the rows.
+        """Route output gradients back to the ranks that supplied the rows, averaged over the group.
 
         Args:
             ctx: PyTorch autograd context populated by :meth:`forward`.
@@ -268,8 +327,9 @@ class _FixedCapacityAllToAll(torch.autograd.Function):
                 source-rank segmentation as the forward output.
 
         Returns:
-            A gradient tensor of shape ``[input_rows, ...]`` followed by four
-            ``None`` entries for the non-tensor split and process-group inputs.
+            A gradient tensor of shape ``[input_rows, ...]``, divided by the
+            process-group size, followed by six ``None`` entries for the
+            non-tensor split, process-group and row-map inputs.
         """
         grad_input = _fixed_capacity_all_to_all(
             grad_output,
@@ -281,6 +341,7 @@ class _FixedCapacityAllToAll(torch.autograd.Function):
             input_rows=ctx.output_rows,
             output_rows=ctx.input_rows,
         )
+        grad_input.div_(dist.get_world_size(ctx.process_group))
         return grad_input, None, None, None, None, None, None
 
 
@@ -288,7 +349,9 @@ class _PaddedAllToAll(torch.autograd.Function):
     """Equal-split All-to-All of an already padded ``[world_size * capacity, ...]`` buffer, both directions.
 
     The capacity-mode lookup keeps the owner side in the padded layout, so the value exchange and its backward are the
-    same symmetric collective on identically shaped buffers; nothing is read on the host.
+    same symmetric collective on identically shaped buffers; nothing is read on the host. As in
+    :class:`_FixedCapacityAllToAll`, the backward divides the routed gradient by the process-group size so the owner
+    accumulates the mean of the per-rank contributions.
     """
 
     @staticmethod
@@ -302,6 +365,7 @@ class _PaddedAllToAll(torch.autograd.Function):
     def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor, None]:
         grad_input = torch.empty_like(grad_output)
         dist.all_to_all_single(grad_input, grad_output.contiguous(), group=ctx.process_group)
+        grad_input.div_(dist.get_world_size(ctx.process_group))
         return grad_input, None
 
 
@@ -358,6 +422,7 @@ class Qwen3_8_FlashNextEngramTableConfig:
         process_group: dist.ProcessGroup | None,
         device: torch.device | str | None = None,
         dtype: torch.dtype | None = None,
+        bind_owner_group_later: bool = False,
     ) -> Qwen3_8_FlashNextOwnerShardedEmbedding:
         """Build a local or row-owner-sharded embedding table.
 
@@ -369,6 +434,11 @@ class Qwen3_8_FlashNextEngramTableConfig:
             device: Device on which the rank-local weight of shape
                 ``[local_rows, embedding_dim]`` is allocated.
             dtype: Data type of the rank-local weight tensor.
+            bind_owner_group_later: Build the table without an owner group and
+                without row storage. The parallelizer binds the owner group
+                through :meth:`Qwen3_8_FlashNextOwnerShardedEmbedding.parallelize_weight`
+                once the FSDP mesh of the pipeline stage that holds the table is
+                known. ``process_group`` must be ``None`` in this mode.
 
         Returns:
             An embedding whose input has shape ``[...]`` and whose output has
@@ -380,6 +450,7 @@ class Qwen3_8_FlashNextEngramTableConfig:
             process_group=process_group,
             device=device,
             dtype=dtype,
+            bind_owner_group_later=bind_owner_group_later,
         )
 
 
@@ -390,7 +461,10 @@ class Qwen3_8_FlashNextOwnerShardedEmbedding(nn.Module):
     request rank groups global row IDs by owner and sends them in the first
     All-to-All. Owners perform a local embedding lookup. An autograd-aware
     second All-to-All returns values to request ranks and reverses direction in
-    backward, so only the owner accumulates and updates a row's gradient.
+    backward, so only the owner accumulates and updates a row's gradient. That
+    backward divides the routed gradient by the owner-group size, so the owner
+    row holds the mean of the per-rank contributions and the training loop
+    treats the table like any other data-parallel parameter.
 
     Args:
         config: Global table shape and initialization settings.
@@ -399,6 +473,10 @@ class Qwen3_8_FlashNextOwnerShardedEmbedding(nn.Module):
         device: Device for the local weight of shape
             ``[num_embeddings / owner_world_size, embedding_dim]``.
         dtype: Data type of the local weight tensor.
+        bind_owner_group_later: Leave the owner group unbound. The weight is a
+            ``[0, embedding_dim]`` placeholder until :meth:`parallelize_weight`
+            binds the FSDP mesh of the pipeline stage that holds the table, so
+            the row range is never sized for ranks that end up on another stage.
     """
 
     def __init__(
@@ -408,12 +486,53 @@ class Qwen3_8_FlashNextOwnerShardedEmbedding(nn.Module):
         process_group: dist.ProcessGroup | None,
         device: torch.device | str | None = None,
         dtype: torch.dtype | None = None,
+        bind_owner_group_later: bool = False,
     ) -> None:
         super().__init__()
+        if bind_owner_group_later and process_group is not None:
+            raise ValueError("bind_owner_group_later requires process_group=None; the mesh binds the group later")
         self.num_embeddings = config.num_embeddings
         self.embedding_dim = config.embedding_dim
         self.initializer_range = config.initializer_range
         self.strict_validation = config.strict_validation
+        # Capacity mode (opt-in, bounded workloads): the padded exchange is sized once from the first lookup and
+        # fixed afterwards; every rank sees the same count matrix, so every rank derives the same capacity without
+        # a collective on the host value, and a checkpointed forward and its recomputation agree by construction.
+        self.capacity_mode = bool(config.capacity_mode)
+        self._capacity: int | None = None
+        self.owner_group_pending = bind_owner_group_later
+        if bind_owner_group_later:
+            self.process_group = None
+            self.owner_world_size = 0
+            self.owner_rank = 0
+            self.num_embeddings_per_rank = 0
+        else:
+            self._set_owner_geometry(process_group)
+        self.weight = self._new_local_shard(device=device, dtype=dtype, requires_grad=True)
+        self.reset_parameters()
+
+    def _new_local_shard(
+        self,
+        *,
+        device: torch.device | str | None,
+        dtype: torch.dtype | None,
+        requires_grad: bool,
+    ) -> nn.Parameter:
+        """Allocate an uninitialized ``[num_embeddings_per_rank, embedding_dim]`` parameter.
+
+        A pending table has no rows yet, so its shard is the ``[0, embedding_dim]`` placeholder.
+        """
+        return nn.Parameter(
+            torch.empty(self.num_embeddings_per_rank, self.embedding_dim, device=device, dtype=dtype),
+            requires_grad=requires_grad,
+        )
+
+    def _set_owner_geometry(self, process_group: dist.ProcessGroup | None) -> None:
+        """Record the owner group and this rank's contiguous global row range.
+
+        Args:
+            process_group: Owner group, or ``None`` for one rank holding every row.
+        """
         self.process_group = process_group
         if process_group is None:
             self.owner_world_size = 1
@@ -435,51 +554,27 @@ class Qwen3_8_FlashNextOwnerShardedEmbedding(nn.Module):
         self.global_row_end = self.vocab_end_index
         self.local_row_start = 0
         self.local_row_end = self.num_embeddings_per_rank
-        # Capacity mode (opt-in, bounded workloads): the padded exchange is sized once from the first lookup and
-        # fixed afterwards; every rank sees the same count matrix, so every rank derives the same capacity without
-        # a collective on the host value, and a checkpointed forward and its recomputation agree by construction.
-        self.capacity_mode = bool(config.capacity_mode)
-        self._capacity: int | None = None
-        self.weight = nn.Parameter(
-            torch.empty(
-                self.num_embeddings_per_rank,
-                self.embedding_dim,
-                device=device,
-                dtype=dtype,
-            )
-        )
-        self.mark_sharding_contract()
-        self.reset_parameters()
 
-    def _apply(
-        self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True
-    ) -> Qwen3_8_FlashNextOwnerShardedEmbedding:
-        """Restore ownership metadata after a module device or dtype conversion.
+    def bind_owner_group(self, process_group: dist.ProcessGroup) -> None:
+        """Bind a pending table to its owner group and allocate the local row shard.
+
+        The placeholder weight keeps its device and dtype; a meta placeholder
+        yields a meta shard that the usual materialization fills later, a real
+        placeholder is replaced by a freshly initialized shard.
 
         Args:
-            fn: Tensor conversion applied by ``Module.to`` or ``Module.to_empty``.
-            recurse: Whether to convert child modules as well.
-
-        Returns:
-            This module after the normal PyTorch conversion, with the current
-            row-sharded weight marked for owner-gradient averaging. Shapes,
-            placements and values follow ``fn`` without an additional copy.
+            process_group: Owner group whose ranks hold contiguous row ranges.
         """
-        result = super()._apply(fn, recurse=recurse)
-        self.mark_sharding_contract()
-        return result
-
-    def mark_sharding_contract(self) -> None:
-        """Stamp the model-owned contract on the current weight.
-
-        DTensor conversion can discard custom attributes even when PyTorch
-        preserves the Parameter identity. Ordinary module conversions restore
-        the marker through ``_apply``. Custom parameter-only materialization
-        bypasses that method, so model initialization stamps it afterwards.
-        The single-rank reference table needs no contract.
-        """
-        if isinstance(self.weight, DTensor):
-            self.weight._nemo_model_owned_grad_divisor = float(self.owner_world_size)
+        if not self.owner_group_pending:
+            raise RuntimeError("The Engram owner group is already bound")
+        self._set_owner_geometry(process_group)
+        placeholder = self.weight
+        self.weight = self._new_local_shard(
+            device=placeholder.device, dtype=placeholder.dtype, requires_grad=placeholder.requires_grad
+        )
+        self.owner_group_pending = False
+        if placeholder.device.type != "meta":
+            self.reset_parameters()
 
     def parallelize_weight(self, fsdp_mesh: DeviceMesh) -> nn.Parameter:
         """Represent the already-local owner shard as one global DTensor.
@@ -488,20 +583,26 @@ class Qwen3_8_FlashNextOwnerShardedEmbedding(nn.Module):
         method uses :meth:`DTensor.from_local` rather than redistributing or
         slicing it again.  It runs before FSDP records its ignored parameters;
         the returned parameter identity must be passed unchanged to every FSDP
-        unit containing the table.
+        unit containing the table. The module is also excluded from tensor-
+        parallel replica synchronization: its local tensor is an owner shard,
+        not a replica.
 
         Args:
-            fsdp_mesh: One-dimensional FSDP shard/CP mesh. Its rank order must
-                exactly match the PLE owner process group.
+            fsdp_mesh: One-dimensional FSDP shard/CP mesh of the pipeline stage
+                that holds the table. A pending table binds this mesh's group
+                as its owner group; an already bound table requires the same
+                rank order.
 
         Returns:
             The registered global ``[num_embeddings, embedding_dim]`` DTensor
             parameter with placement ``Shard(0)``.
         """
-        if self.process_group is None:
-            raise RuntimeError("A single-rank reference Engram table must remain an ordinary Parameter")
         if fsdp_mesh.ndim != 1:
             raise ValueError(f"The Engram DTensor requires a one-dimensional owner mesh, got ndim={fsdp_mesh.ndim}")
+        if self.owner_group_pending:
+            self.bind_owner_group(fsdp_mesh.get_group())
+        if self.process_group is None:
+            raise RuntimeError("A single-rank reference Engram table must remain an ordinary Parameter")
         if fsdp_mesh.size() != self.owner_world_size:
             raise ValueError(
                 "The Engram owner group and FSDP mesh must have the same size: "
@@ -535,26 +636,22 @@ class Qwen3_8_FlashNextOwnerShardedEmbedding(nn.Module):
                     "Engram DTensor is already attached to a different mesh: "
                     f"current={current_mesh_ranks}, requested={mesh_ranks}"
                 )
-            self.mark_sharding_contract()
-            return self.weight
-
-        if tuple(self.weight.shape) != expected_local_shape:
-            raise ValueError(
-                "Engram local weight shape does not match its contiguous owner range: "
-                f"{tuple(self.weight.shape)} != {expected_local_shape}"
+        else:
+            if tuple(self.weight.shape) != expected_local_shape:
+                raise ValueError(
+                    "Engram local weight shape does not match its contiguous owner range: "
+                    f"{tuple(self.weight.shape)} != {expected_local_shape}"
+                )
+            distributed_weight = DTensor.from_local(
+                self.weight.detach(),
+                device_mesh=fsdp_mesh,
+                placements=(Shard(0),),
+                run_check=False,
+                shape=torch.Size(expected_global_shape),
+                stride=(self.embedding_dim, 1),
             )
-        local_weight = self.weight.detach()
-        requires_grad = self.weight.requires_grad
-        distributed_weight = DTensor.from_local(
-            local_weight,
-            device_mesh=fsdp_mesh,
-            placements=(Shard(0),),
-            run_check=False,
-            shape=torch.Size(expected_global_shape),
-            stride=(self.embedding_dim, 1),
-        )
-        self.weight = nn.Parameter(distributed_weight, requires_grad=requires_grad)
-        self.mark_sharding_contract()
+            self.weight = nn.Parameter(distributed_weight, requires_grad=self.weight.requires_grad)
+        exclude_from_tp_replica_sync(self)
         return self.weight
 
     @torch.no_grad()
@@ -960,6 +1057,11 @@ class Qwen3_8_FlashNextOwnerShardedEmbedding(nn.Module):
             order. The returned tensor does not alias ``global_ids`` or the
             rank-local table weight.
         """
+        if self.owner_group_pending:
+            raise RuntimeError(
+                "The Engram table was used before its owner group was bound; "
+                "apply the model's distributed parallelization first"
+            )
         self._validate_global_ids(global_ids)
         original_shape = global_ids.shape
         flattened_ids = global_ids.reshape(-1).to(dtype=torch.long)
@@ -1007,6 +1109,317 @@ class Qwen3_8_FlashNextOwnerShardedEmbedding(nn.Module):
         return returned_values[unsort_indices].reshape(*original_shape, self.embedding_dim)
 
 
+class Qwen3_8_FlashNextHostNGramTable:
+    """Frozen FP8 PLE table held once per node in host memory.
+
+    The table is deliberately not an ``nn.Module``: it stays out of
+    ``parameters()``, ``state_dict()``, FSDP, the optimizer, ``Module.to()``,
+    and weight refits. It is never trained. A checkpoint save still writes its
+    shards and scale unchanged through the state-dict adapter, so a saved
+    checkpoint loads on its own.
+
+    The rows keep the checkpoint bytes (``uint8`` storage of ``float8_e4m3fn``
+    values). A lookup returns ``bf16(fp8_row) * weight_scale`` with the BF16
+    scale of shape ``[1]``, which is the inference engine's order of operations.
+    Every FP8 E4M3 value is exact in BF16, and the product of two BF16 values is
+    rounded once to BF16 on CPU and CUDA alike, so the values are bitwise equal
+    to the engine's.
+
+    Args:
+        num_embeddings: Number of global table rows. The checkpoint holds them
+            in equal shards: shard ``k`` holds rows
+            ``[k * rows_per_shard, (k + 1) * rows_per_shard)``.
+        embedding_dim: Number of FP8 values in each row.
+        host_dir: Directory for the node-shared table file, chosen by the job
+            (for example a node-local ``/tmp``). Every process on a node that
+            uses the same directory maps one copy of the table. ``None`` is
+            allowed for construction only; :meth:`load` then raises. The table
+            file stays after the job; the job removes it after its last reader
+            ends.
+    """
+
+    # Rows per shard whose bytes the cache manifest records and checks.
+    _SAMPLE_ROWS_PER_SHARD = 16
+    _MANIFEST_VERSION = 1
+
+    def __init__(self, *, num_embeddings: int, embedding_dim: int, host_dir: str | os.PathLike[str] | None) -> None:
+        if num_embeddings <= 0:
+            raise ValueError(f"num_embeddings must be positive, got {num_embeddings}")
+        if embedding_dim <= 0:
+            raise ValueError(f"embedding_dim must be positive, got {embedding_dim}")
+        self.num_embeddings = num_embeddings
+        self.embedding_dim = embedding_dim
+        self.host_dir = None if host_dir is None else Path(host_dir)
+        self.rows: torch.Tensor | None = None
+        self.scale: torch.Tensor | None = None
+        self.source: Path | None = None
+        self._device_scales: dict[torch.device, torch.Tensor] = {}
+
+    @property
+    def nbytes(self) -> int:
+        """Return the size of the FP8 table in bytes."""
+        return self.num_embeddings * self.embedding_dim
+
+    def load(
+        self,
+        checkpoint_dir: str | os.PathLike[str],
+        *,
+        weight_map: Mapping[str, str],
+        shard_keys: Sequence[str],
+        scale_key: str,
+    ) -> None:
+        """Map the node-shared table file, writing it from the checkpoint first if needed.
+
+        The first process on a node that takes the file lock writes the shards,
+        in ``shard_keys`` order, into one file in ``host_dir``. Every process
+        then maps that file read-shared. The file name hashes the identity of
+        the shard files (device, inode, size, modification and change times),
+        not their paths, so a replaced shard selects a new file, and another
+        directory of symlinks or another mount path to the same files selects
+        the same file. Its completion marker holds a
+        manifest: a digest of each shard's safetensors header and of a sample
+        of its row bytes. Before a process maps a complete file, it checks the
+        manifest and the file's sampled rows against the source shards and
+        writes the file again on a mismatch. Rows outside the sample are not
+        compared. Loading the same checkpoint again is a no-op.
+
+        Args:
+            checkpoint_dir: Local safetensors checkpoint directory.
+            weight_map: Checkpoint key to file name (relative to ``checkpoint_dir``).
+            shard_keys: Keys of the FP8 row shards, each a tensor of shape
+                ``[num_embeddings / len(shard_keys), embedding_dim]``, in global
+                row order.
+            scale_key: Key of the BF16 scale tensor of shape ``[1]``.
+
+        Raises:
+            RuntimeError: If no host directory was given, if the scale or a
+                shard does not match the table contract, or if ``host_dir``
+                lacks room for the table.
+        """
+        if self.host_dir is None:
+            raise RuntimeError(
+                "The FP8 Qwen3.8-Flash-Next PLE table needs an explicit host directory for its node-shared "
+                "47.7 GiB file: pass engram_host_dir to the model"
+            )
+        if not shard_keys or self.num_embeddings % len(shard_keys):
+            raise RuntimeError(
+                f"The PLE table's {self.num_embeddings} rows do not split into {len(shard_keys)} equal shards"
+            )
+        checkpoint_dir = Path(checkpoint_dir)
+        scale = _read_safetensors_tensor(checkpoint_dir / weight_map[scale_key], scale_key)
+        if scale.dtype != torch.bfloat16 or tuple(scale.shape) != (1,):
+            raise RuntimeError(
+                f"PLE {scale_key} must be a bfloat16 tensor of shape [1]; got {scale.dtype} {tuple(scale.shape)}"
+            )
+        if not bool(torch.isfinite(scale).all()) or not bool((scale > 0).all()):
+            raise RuntimeError(f"PLE {scale_key} must be finite and positive; got {scale.tolist()}")
+
+        shard_paths = [(key, checkpoint_dir / weight_map[key]) for key in shard_keys]
+        table_path = self._table_path(shard_paths)
+        if self.source == table_path and self.scale is not None and torch.equal(self.scale, scale):
+            return
+        self._write_table_file_once(table_path, shard_paths)
+        flat_rows = torch.from_file(str(table_path), shared=True, size=self.nbytes, dtype=torch.uint8)
+        self.rows = flat_rows.view(self.num_embeddings, self.embedding_dim)
+        self.scale = scale
+        self.source = table_path
+        self._device_scales = {}
+        logger.info(
+            "Qwen3.8-Flash-Next PLE table: %.1f GiB FP8 mapped from %s, weight_scale=%s",
+            self.nbytes / 2**30,
+            table_path,
+            scale.item(),
+        )
+
+    def _table_path(self, shard_paths: Sequence[tuple[str, Path]]) -> Path:
+        """Return the host file name, keyed by the identity of the shard files, not by their paths.
+
+        Device and inode name a file whatever path, symlink or mount point
+        reaches it; size, modification and change times change when it is
+        rewritten.
+        """
+        fingerprint = hashlib.sha1(f"{self.nbytes}|{self.embedding_dim}".encode())
+        for key, path in shard_paths:
+            stat = path.stat()
+            fingerprint.update(
+                f"|{key}|{stat.st_dev}|{stat.st_ino}|{stat.st_size}|{stat.st_mtime_ns}|{stat.st_ctime_ns}".encode()
+            )
+        return self.host_dir / f"qwen3_8_flash_next_ple_{fingerprint.hexdigest()[:16]}.bin"
+
+    def _sample_rows(self, rows_per_shard: int) -> list[int]:
+        """Return the shard-local row indices whose bytes the manifest records."""
+        count = min(self._SAMPLE_ROWS_PER_SHARD, rows_per_shard)
+        return sorted({(index * (rows_per_shard - 1)) // max(count - 1, 1) for index in range(count)})
+
+    def _source_manifest(self, shard_paths: Sequence[tuple[str, Path]]) -> dict[str, Any]:
+        """Return the header digest and sampled-row digest of every source shard."""
+        rows_per_shard = self.num_embeddings // len(shard_paths)
+        sample_rows = self._sample_rows(rows_per_shard)
+        shards = []
+        for key, path in shard_paths:
+            with open(path, "rb") as checkpoint_file:
+                (header_size,) = struct.unpack("<Q", checkpoint_file.read(8))
+                header_digest = hashlib.sha256(checkpoint_file.read(header_size)).hexdigest()
+            with safe_open(str(path), framework="pt", device="cpu") as checkpoint_file:
+                shard_slice = checkpoint_file.get_slice(key)
+                sample = b"".join(
+                    shard_slice[row : row + 1].contiguous().view(torch.uint8).numpy().tobytes() for row in sample_rows
+                )
+            shards.append(
+                {"key": key, "header_sha256": header_digest, "rows_sha256": hashlib.sha256(sample).hexdigest()}
+            )
+        return {
+            "version": self._MANIFEST_VERSION,
+            "num_embeddings": self.num_embeddings,
+            "embedding_dim": self.embedding_dim,
+            "rows_per_shard": rows_per_shard,
+            "sample_rows": sample_rows,
+            "shards": shards,
+        }
+
+    def _file_matches(self, table_path: Path, ok_path: Path, manifest: dict[str, Any]) -> bool:
+        """Check a complete table file's manifest and sampled rows against ``manifest``."""
+        if not table_path.is_file() or table_path.stat().st_size != self.nbytes or not ok_path.is_file():
+            return False
+        try:
+            if json.loads(ok_path.read_text()) != manifest:
+                return False
+        except json.JSONDecodeError:
+            return False
+        rows_per_shard = manifest["rows_per_shard"]
+        row_bytes = self.embedding_dim
+        with open(table_path, "rb") as table_file:
+            for shard_idx, shard in enumerate(manifest["shards"]):
+                sample = b""
+                for row in manifest["sample_rows"]:
+                    table_file.seek((shard_idx * rows_per_shard + row) * row_bytes)
+                    sample += table_file.read(row_bytes)
+                if hashlib.sha256(sample).hexdigest() != shard["rows_sha256"]:
+                    return False
+        return True
+
+    def _write_table_file_once(self, table_path: Path, shard_paths: Sequence[tuple[str, Path]]) -> None:
+        """Write the table file under an exclusive per-file lock unless a verified file exists."""
+        import fcntl
+
+        if not self.host_dir.is_dir():
+            raise RuntimeError(f"PLE host table directory {self.host_dir} does not exist")
+        manifest = self._source_manifest(shard_paths)
+        ok_path = table_path.with_name(f"{table_path.name}.ok")
+        with open(table_path.with_name(f"{table_path.name}.lock"), "a") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                if self._file_matches(table_path, ok_path, manifest):
+                    return
+                if ok_path.is_file():
+                    logger.warning(
+                        "Qwen3.8-Flash-Next PLE table %s does not match its source shards; writing it again",
+                        table_path,
+                    )
+                # Holding the lock means no other writer of this file is alive;
+                # remove what a killed writer or a stale cache left.
+                ok_path.unlink(missing_ok=True)
+                table_path.unlink(missing_ok=True)
+                for stale_path in table_path.parent.glob(f"{table_path.name}.tmp*"):
+                    stale_path.unlink(missing_ok=True)
+                for stale_path in table_path.parent.glob(f"{ok_path.name}.tmp*"):
+                    stale_path.unlink(missing_ok=True)
+                # Keep a 5% margin for the other users of the directory.
+                free_bytes = shutil.disk_usage(self.host_dir).free
+                if free_bytes < self.nbytes * 1.05:
+                    raise RuntimeError(
+                        f"PLE host table needs {self.nbytes * 1.05 / 2**30:.1f} GiB (table plus 5%) in "
+                        f"{self.host_dir}, which has {free_bytes / 2**30:.1f} GiB free"
+                    )
+                start = time.monotonic()
+                tmp_path = table_path.with_name(f"{table_path.name}.tmp{os.getpid()}")
+                try:
+                    self._write_rows(tmp_path, shard_paths)
+                    os.replace(tmp_path, table_path)
+                finally:
+                    tmp_path.unlink(missing_ok=True)
+                ok_tmp_path = ok_path.with_name(f"{ok_path.name}.tmp{os.getpid()}")
+                ok_tmp_path.write_text(json.dumps(manifest))
+                os.replace(ok_tmp_path, ok_path)
+                if not self._file_matches(table_path, ok_path, manifest):
+                    raise RuntimeError(f"PLE table {table_path} does not match its source shards after the write")
+                logger.info(
+                    "Qwen3.8-Flash-Next PLE table: wrote %.1f GiB to %s in %.0f s",
+                    self.nbytes / 2**30,
+                    table_path,
+                    time.monotonic() - start,
+                )
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+    def _write_rows(self, path: Path, shard_paths: Sequence[tuple[str, Path]]) -> None:
+        """Concatenate the raw FP8 bytes of every equal-shaped shard into ``path``."""
+        expected_shape = (self.num_embeddings // len(shard_paths), self.embedding_dim)
+        with open(path, "wb") as table_file:
+            for key, shard_path in shard_paths:
+                shard = _read_safetensors_tensor(shard_path, key)
+                if shard.dtype != torch.float8_e4m3fn or tuple(shard.shape) != expected_shape:
+                    raise RuntimeError(
+                        f"PLE shard {key} must be float8_e4m3fn of shape {list(expected_shape)}; "
+                        f"got {shard.dtype} {list(shard.shape)}"
+                    )
+                table_file.write(shard.contiguous().view(torch.uint8).numpy())
+
+    def _scale_on(self, device: torch.device) -> torch.Tensor:
+        """Return the BF16 scale of shape ``[1]`` on ``device``."""
+        scale = self._device_scales.get(device)
+        if scale is None:
+            scale = self.scale.to(device)
+            self._device_scales[device] = scale
+        return scale
+
+    def __call__(self, global_ids: torch.Tensor) -> torch.Tensor:
+        """Look up scaled BF16 rows for global table row IDs.
+
+        Args:
+            global_ids: Integer tensor of shape ``[...]`` (any rank, any device)
+                holding global table row IDs in ``[0, num_embeddings)``.
+
+        Returns:
+            BF16 tensor of shape ``[..., embedding_dim]`` on
+            ``global_ids.device``. Each row is ``bf16(fp8_row) * weight_scale``.
+            The tensor requires no gradient.
+        """
+        if self.rows is None or self.scale is None:
+            raise RuntimeError(
+                "The FP8 PLE table is not loaded; it is read from the checkpoint by the state-dict adapter"
+            )
+        if global_ids.dtype not in {torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8}:
+            raise ValueError(f"PLE row IDs must use an integer dtype, got {global_ids.dtype}")
+        flat_ids = global_ids.reshape(-1).to(device="cpu", dtype=torch.long)
+        if flat_ids.numel() > 0 and (int(flat_ids.min()) < 0 or int(flat_ids.max()) >= self.num_embeddings):
+            raise ValueError(f"PLE row IDs must lie in [0, {self.num_embeddings})")
+        rows = self.rows.index_select(0, flat_ids)
+        device = global_ids.device
+        if device.type == "cuda":
+            # The caching host allocator keeps the pinned block until the copy is done.
+            rows = rows.pin_memory().to(device, non_blocking=True)
+        else:
+            rows = rows.to(device)
+        # Inference order: gather -> bf16 -> multiply by the bf16 scale.
+        values = rows.view(torch.float8_e4m3fn).to(torch.bfloat16) * self._scale_on(device)
+        return values.reshape(*global_ids.shape, self.embedding_dim)
+
+
+def _read_safetensors_tensor(path: Path, key: str) -> torch.Tensor:
+    """Read one tensor from a safetensors file on the CPU.
+
+    Args:
+        path: Safetensors file that holds ``key``.
+        key: Tensor name in the file.
+
+    Returns:
+        The stored tensor, in its stored dtype and shape.
+    """
+    with safe_open(str(path), framework="pt", device="cpu") as checkpoint_file:
+        return checkpoint_file.get_tensor(key)
+
+
 class Qwen3_8_FlashNextNGramEmbedding(nn.Module):
     """Hash raw token IDs into the packed Qwen3.8-Flash-Next PLE table.
 
@@ -1019,7 +1432,9 @@ class Qwen3_8_FlashNextNGramEmbedding(nn.Module):
     Args:
         ngram_embedding: Lookup module accepting global row IDs of shape
             ``[batch, sequence, ngram_heads]`` and returning values of shape
-            ``[batch, sequence, ngram_heads, head_dim]``.
+            ``[batch, sequence, ngram_heads, head_dim]``. The frozen FP8 table
+            (:class:`Qwen3_8_FlashNextHostNGramTable`) is a plain callable, not a
+            submodule, so it stays outside the module tree.
         ngram_size: Largest n-gram order, including the current token.
         heads_per_ngram: Number of hash heads for every order from two through
             ``ngram_size``.
@@ -1033,7 +1448,7 @@ class Qwen3_8_FlashNextNGramEmbedding(nn.Module):
 
     def __init__(
         self,
-        ngram_embedding: nn.Module,
+        ngram_embedding: nn.Module | Qwen3_8_FlashNextHostNGramTable,
         *,
         ngram_size: int = 3,
         heads_per_ngram: int = 8,
@@ -1440,8 +1855,9 @@ class Qwen3_8_FlashNextPLELayer(nn.Module):
 
         Returns:
             PLE delta of shape
-            ``[batch, sequence, hc_count * hidden_size]``. The output does not
-            alias or mutate ``hidden_states``.
+            ``[batch, sequence, hc_count * hidden_size]`` in the dtype of
+            ``hidden_states``, also under autocast. The output does not alias
+            or mutate ``hidden_states``.
         """
         if hidden_states.ndim != 3:
             raise ValueError(
@@ -1497,7 +1913,9 @@ class Qwen3_8_FlashNextPLELayer(nn.Module):
         normalized_gated_value = self._apply_branch_norm(self.norm_conv, gated_value)
         gated_value = gated_value.flatten(start_dim=-2)
         normalized_gated_value = normalized_gated_value.flatten(start_dim=-2)
-        return gated_value + self._causal_short_conv(normalized_gated_value, cp_context, sequence_ids)
+        delta = gated_value + self._causal_short_conv(normalized_gated_value, cp_context, sequence_ids)
+        # Under autocast the gate's sum runs in fp32; keep the streams in their own dtype.
+        return delta.to(hidden_states.dtype)
 
     @torch.no_grad()
     def init_weights(self, initializer_range: float = 0.02) -> None:
