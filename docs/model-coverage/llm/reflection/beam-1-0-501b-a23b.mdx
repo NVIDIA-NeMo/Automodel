@@ -94,9 +94,21 @@ The NVFP4 LoRA recipe keeps this configuration and changes only the checkpoint (
 
 - `BeamStateDictAdapter` converts the per-expert `gate_proj`, `up_proj`, and `down_proj` weights of the Hugging Face checkpoint to the grouped expert layout and back, so exports keep the Hugging Face layout.
 - The router weight and `e_score_correction_bias` stay FP32 through the model cast, checkpoint load, FSDP2 sharding (their own FP32 unit), and export.
-- Parallelism: EP, FSDP2, PP, and CP are supported; TP is not. Context parallelism requires the TE attention backend. Full-attention layers use TE's `p2p` exchange; sliding-window layers use `all_gather`, or `a2a` for packed (THD) input, which needs the CP size to divide the 48 query and 8 KV heads (CP 2, 4, or 8).
+- Beam supports EP, FSDP2, PP, and CP. Choose Transformer Engine (`te`) or FlashAttention-4 (`fa4`) for CP.
+- With TE, full attention uses `p2p` and sliding-window attention uses `all_gather` for unpacked inputs or `a2a` for packed (THD) inputs.
+- With FA4, CP requires expert parallelism, zero attention dropout, and equal contiguous shards without explicit attention or padding masks. Full attention gathers keys and values and keeps the causal prefix. Sliding attention exchanges up to 511 preceding tokens. Packed rows must be full, with no padding. Supply matching `seq_lens` and `seq_lens_padded` and restart `position_ids` at zero for each document.
 - NVFP4-resident experts (selected by the checkpoint's `quantization_config`): the routed experts are kept in the ModelOpt NVFP4 checkpoint format (packed FP4 E2M1 codes, one `float8_e4m3fn` scale per 16 columns, one FP32 scale per tensor) as frozen packed parameters; the Beam state-dict adapter maps the per-expert ModelOpt tensors onto them, so the standard base-checkpoint load fills them in place, also on the expert-parallel sharded path, and the grouped GEMMs dequantize them on the fly in the forward and backward passes. The format needs `torch_mm` experts, expert parallelism over the whole non-pipeline mesh on several ranks, and adapter-only saves; merged PEFT export and consolidated saves refuse packed experts.
-- Backends: attention `te`, `sdpa`, or `flex`, linear `torch` or `te`, experts `torch` or `torch_mm`. `flex` handles only unpadded, unpacked batches: it rejects a padding `attention_mask` and packed (THD) input, so use `te` or `sdpa` for padded or packed data. FP8 uses the existing torchao and TE paths; the grouped experts stay BF16.
+- Attention backends include `te`, `fa4`, `sdpa`, and `flex`. Use `te` for packed CP with padding. `flex` requires unpadded, unpacked batches. Linear layers support `torch` and `te`. Expert layers support `torch`, `torch_mm`, and `te`. FP8 uses the existing torchao and TE paths; the grouped experts stay BF16.
+
+## Benchmark Packed Pretraining
+
+The [packed pretraining recipe](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_pretrain/beam/beam_1_0_501b_a23b_mock_packed_gb200.yaml) measures full-parameter training with random initialization, multiple mock documents per pack, and balanced expert routing. It uses EP64 and FA4 on 16 nodes of four GB200 GPUs in one NVLink domain. The default uses CP2 and 8,192 tokens per pack.
+
+The recipe generates mock inputs in memory. Each row splits into two to eight documents with random lengths and no padding. Positions restart at zero and the final target of each document is masked. The same input row always yields the same boundaries, including when comparing CP2 and CP4 at 8K.
+
+To reuse a prepacked Hugging Face Dataset, follow the dataset and collater overrides in the recipe. Supply full rows with `input_ids`, shifted next-token `labels` ending in `-100` per document, document-relative `position_ids`, and matching `seq_lens` and `seq_lens_padded`.
+
+The native benchmark counts each pack as one document. For packed model FLOPs utilization (MFU), sum Beam's `model_flops` over individual documents in all timed rows. Divide by the measured training time and the combined peak FLOP/s of all GPUs, then multiply by 100.
 
 ## Validated Configuration
 
@@ -178,7 +190,7 @@ Across all 100 matched steps, the CP4 loss curve differed from CP1 by a mean abs
 ## Current Scope
 
 - Tensor parallelism is not supported, and the LM head must stay untied from the embeddings.
-- Packed context parallelism needs CP 2, 4, or 8.
+- For packed TE attention, the CP size must divide both 48 query heads and 8 KV heads (CP2, CP4, or CP8). The packed FA4 pretraining benchmark was validated with CP2 and CP4.
 - NVFP4-resident experts need an experts-only ModelOpt export with 16-column blocks and `torch_mm` experts (torch, DeepEP, or HybridEP dispatch); on several ranks `ep_size` must equal the number of GPUs per pipeline stage, and the run saves adapters only (no merged export or consolidated save).
 
 ## Related Resources
