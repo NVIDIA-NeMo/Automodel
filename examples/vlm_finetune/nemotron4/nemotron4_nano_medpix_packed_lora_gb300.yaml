@@ -5,8 +5,8 @@
 # over the 4 ranks, one 4,096-token pack of whole samples per rank. The vision tower and the projector are
 # frozen; LoRA adapts the projections of the decoder.
 #
-# The checkpoint's processor must load through AutoProcessor, and its chat template must accept image parts
-# in a turn's content.
+# The processor is loaded with AutoProcessor from the checkpoint directory, which ships it as code. Its chat
+# template must accept image parts in a turn's content.
 #
 #   automodel examples/vlm_finetune/nemotron4/nemotron4_nano_medpix_packed_lora_gb300.yaml \
 #     --model.pretrained_model_name_or_path <checkpoint directory>
@@ -62,6 +62,10 @@ peft:
   target_modules: ["model.language_model.*_proj"]
   dim: 16
   alpha: 32
+
+processor:
+  # The checkpoint ships its processor as code next to the weights; AutoProcessor loads it only with this flag.
+  trust_remote_code: true
 
 checkpoint:
   enabled: true
