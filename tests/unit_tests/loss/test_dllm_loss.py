@@ -1199,264 +1199,6 @@ class TestUnoDistillLossDTensor:
         torch.testing.assert_close(sharded, plain)
 
 
-class TestUnoDistillLossFromHidden:
-    """Selective chunked hidden-state projection, rectifier, confidence head, and acceptance diagnostics."""
-
-    @staticmethod
-    def _hidden_inputs(batch: int = 2, seq_len: int = 8, hidden_dim: int = 16, vocab: int = 32):
-        torch.manual_seed(7)
-        hidden = torch.randn(batch, 2 * seq_len, hidden_dim)
-        lm_weight = torch.randn(vocab, hidden_dim)
-        lm_bias = torch.randn(vocab)
-        clean_ids = torch.randint(0, vocab, (batch, seq_len))
-        answer_mask = torch.zeros(batch, seq_len, dtype=torch.bool)
-        answer_mask[:, 2:] = True
-        valid_mask = torch.ones(batch, seq_len, dtype=torch.long)
-        valid_mask[1, -1] = 0
-        return hidden, lm_weight, lm_bias, clean_ids, answer_mask, valid_mask
-
-    @pytest.mark.parametrize(("tv_weight", "kl_weight", "chunk_size"), [(1.0, 0.0, 3), (1.0, 0.5, 4), (0.7, 0.3, None)])
-    def test_matches_full_logits_forward_and_backward(self, tv_weight, kl_weight, chunk_size):
-        """Selective chunked projection from hidden states matches full-logits forward and gradients."""
-        from nemo_automodel.components.loss.dllm_loss import UnoDistillLoss
-
-        hidden, lm_weight, lm_bias, clean_ids, answer_mask, valid_mask = self._hidden_inputs()
-        seq_len = clean_ids.size(1)
-        loss_fn = UnoDistillLoss(tv_weight=tv_weight, kl_weight=kl_weight, chunk_size=chunk_size)
-
-        h_full = hidden.clone().requires_grad_(True)
-        full_logits = F.linear(h_full, lm_weight, lm_bias)
-        ref_out = loss_fn(full_logits, answer_mask, valid_mask, seq_len=seq_len)
-        ref_out.total_loss.backward()
-
-        h_sel = hidden.clone().requires_grad_(True)
-        sel_out = loss_fn.forward_from_hidden(
-            h_sel,
-            lm_weight=lm_weight,
-            lm_bias=lm_bias,
-            clean_input_ids=clean_ids,
-            answer_mask=answer_mask,
-            valid_mask=valid_mask,
-            seq_len=seq_len,
-            block_size=4,
-        )
-        sel_out.loss_output.total_loss.backward()
-
-        torch.testing.assert_close(sel_out.loss_output.total_loss, ref_out.total_loss, rtol=1e-5, atol=1e-6)
-        torch.testing.assert_close(sel_out.loss_output.dllm_loss, ref_out.dllm_loss, rtol=1e-5, atol=1e-6)
-        torch.testing.assert_close(h_sel.grad, h_full.grad, rtol=1e-5, atol=1e-6)
-        # Clean half receives zero gradient.
-        assert torch.all(h_sel.grad[:, seq_len:] == 0)
-
-        # Acceptance proxy per slot sums to the supervised count and matches clamp(1 - 0.5 * L1, 0, 1).
-        supervise = answer_mask & valid_mask.bool()
-        assert int(sel_out.accept_count_per_pos.sum().item()) == int(supervise.sum().item())
-        assert (
-            (sel_out.accept_sum_per_pos >= 0) & (sel_out.accept_sum_per_pos <= sel_out.accept_count_per_pos + 1e-6)
-        ).all()
-
-    @pytest.mark.parametrize("head_type", ["vanilla", "gated"])
-    def test_rectifier_masks_last_block_slot_and_trains_parameters(self, head_type):
-        """Rectifier applies only for block_pos < block_size - 1 with a valid next token and yields finite grads."""
-        from types import SimpleNamespace
-
-        from nemo_automodel.components.loss.dllm_loss import UnoDistillLoss
-        from nemo_automodel.components.speculative.dspark.markov_head import build_markov_head
-
-        hidden, lm_weight, lm_bias, clean_ids, answer_mask, valid_mask = self._hidden_inputs()
-        seq_len, vocab, hidden_dim = clean_ids.size(1), lm_weight.size(0), lm_weight.size(1)
-        rectifier = build_markov_head(
-            SimpleNamespace(vocab_size=vocab, hidden_size=hidden_dim, markov_rank=8, markov_head_type=head_type)
-        )
-        loss_fn = UnoDistillLoss(tv_weight=1.0, kl_weight=0.0, chunk_size=3)
-
-        # With block_size=1, block_pos < 0 is always False -> rectifier has zero effect and zero grad.
-        h_bs1 = hidden.clone().requires_grad_(True)
-        out_bs1 = loss_fn.forward_from_hidden(
-            h_bs1,
-            lm_weight=lm_weight,
-            lm_bias=lm_bias,
-            clean_input_ids=clean_ids,
-            answer_mask=answer_mask,
-            valid_mask=valid_mask,
-            seq_len=seq_len,
-            block_size=1,
-            rectifier=rectifier,
-        )
-        out_no_rect = loss_fn.forward_from_hidden(
-            hidden.clone().requires_grad_(True),
-            lm_weight=lm_weight,
-            lm_bias=lm_bias,
-            clean_input_ids=clean_ids,
-            answer_mask=answer_mask,
-            valid_mask=valid_mask,
-            seq_len=seq_len,
-            block_size=1,
-        )
-        torch.testing.assert_close(out_bs1.loss_output.total_loss, out_no_rect.loss_output.total_loss)
-        out_bs1.loss_output.total_loss.backward()
-        for param in rectifier.parameters():
-            assert param.grad is not None and torch.all(param.grad == 0)
-
-        # With block_size=4, slots 0, 1, 2 are rectified -> non-zero finite gradients on all rectifier params.
-        rectifier.zero_grad()
-        h_bs4 = hidden.clone().requires_grad_(True)
-        out_bs4 = loss_fn.forward_from_hidden(
-            h_bs4,
-            lm_weight=lm_weight,
-            lm_bias=lm_bias,
-            clean_input_ids=clean_ids,
-            answer_mask=answer_mask,
-            valid_mask=valid_mask,
-            seq_len=seq_len,
-            block_size=4,
-            rectifier=rectifier,
-        )
-        out_bs4.loss_output.total_loss.backward()
-        for name, param in rectifier.named_parameters():
-            assert param.grad is not None, f"Missing grad on {name}"
-            assert torch.isfinite(param.grad).all()
-            assert param.grad.abs().sum().item() > 0
-
-    def test_recall_at_16_weights_each_answer_equally(self):
-        from nemo_automodel.components.loss.dllm_loss import UnoDistillLoss
-
-        # Token zero always ranks last. The first answer has two hits in three pairs,
-        # the second has one miss, and the final answer has no eligible pairs.
-        hidden = torch.ones(3, 8, 1)
-        mask = torch.tensor([[1, 1, 1, 1], [1, 1, 0, 0], [1, 0, 0, 0]])
-        out = UnoDistillLoss(chunk_size=2).forward_from_hidden(
-            hidden,
-            lm_weight=torch.arange(17.0)[:, None],
-            clean_input_ids=torch.tensor([[0, 1, 0, 16], [1, 0, 2, 3], [2, 3, 4, 5]]),
-            answer_mask=mask,
-            valid_mask=torch.ones_like(mask),
-            seq_len=4,
-            block_size=2,
-        )
-        assert out.metric_sums["sample_count"] == 2
-        assert out.metric_sums["recall_sum"].item() == pytest.approx(2 / 3)
-
-    @pytest.mark.parametrize(("global_pairs", "expected_fraction"), [(None, 1.0), (4, 0.5)])
-    def test_confidence_uses_supervised_pairs(self, global_pairs, expected_fraction):
-        from nemo_automodel.components.loss.dllm_loss import UnoDistillLoss
-        from nemo_automodel.components.speculative.dspark.common import AcceptRatePredictor
-
-        head = AcceptRatePredictor(2)
-        torch.nn.init.zeros_(head.proj.weight)
-        torch.nn.init.zeros_(head.proj.bias)
-        # Two adjacent answer pairs, separated by a prompt and followed by padding.
-        out = UnoDistillLoss(chunk_size=2).forward_from_hidden(
-            torch.zeros(1, 12, 2),
-            lm_weight=torch.eye(2),
-            clean_input_ids=torch.zeros(1, 6, dtype=torch.long),
-            answer_mask=torch.tensor([[1, 1, 0, 1, 1, 0]]),
-            valid_mask=torch.tensor([[1, 1, 1, 1, 1, 0]]),
-            seq_len=6,
-            block_size=2,
-            confidence_head=head,
-            confidence_with_rectifier=False,
-            confidence_alpha=1.0,
-            num_confidence_tokens=global_pairs,
-        )
-        torch.testing.assert_close(out.confidence_loss, torch.tensor(2.0).log() * expected_fraction)
-        # Identical distributions give acceptance 1. Zero logits predict 0.5.
-        assert out.metric_sums["pair_count"] == 2
-        assert out.metric_sums["confidence_abs_error"] == 1
-        assert out.metric_sums["confidence_bias"] == -1
-        assert out.metric_sums["confidence_pred_mean"] == 1
-        assert out.metric_sums["confidence_target_mean"] == 2
-        assert all(not value.requires_grad for value in out.metric_sums.values())
-        out.loss_output.total_loss.backward()
-        torch.testing.assert_close(head.proj.bias.grad, torch.tensor([-0.5 * expected_fraction]))
-
-    @pytest.mark.parametrize("detach_features", [True, False])
-    def test_confidence_head_detach_contract_and_gradients(self, detach_features):
-        """Detached confidence features must not leak gradients into backbone or rectifier."""
-        from types import SimpleNamespace
-
-        from nemo_automodel.components.loss.dllm_loss import UnoDistillLoss
-        from nemo_automodel.components.speculative.dspark.common import AcceptRatePredictor
-        from nemo_automodel.components.speculative.dspark.markov_head import build_markov_head
-
-        hidden, lm_weight, lm_bias, clean_ids, answer_mask, valid_mask = self._hidden_inputs()
-        seq_len, vocab, hidden_dim, rank = clean_ids.size(1), lm_weight.size(0), lm_weight.size(1), 8
-        rectifier = build_markov_head(
-            SimpleNamespace(vocab_size=vocab, hidden_size=hidden_dim, markov_rank=rank, markov_head_type="vanilla")
-        )
-        conf_head = AcceptRatePredictor(hidden_dim + rank)
-
-        # tv_weight=0 isolates gradients coming solely from confidence_head.
-        loss_fn = UnoDistillLoss(tv_weight=0.0, kl_weight=0.0, chunk_size=4)
-        h = hidden.clone().requires_grad_(True)
-        out = loss_fn.forward_from_hidden(
-            h,
-            lm_weight=lm_weight,
-            lm_bias=lm_bias,
-            clean_input_ids=clean_ids,
-            answer_mask=answer_mask,
-            valid_mask=valid_mask,
-            seq_len=seq_len,
-            block_size=4,
-            rectifier=rectifier,
-            confidence_head=conf_head,
-            confidence_alpha=1.0,
-            confidence_with_rectifier=True,
-            confidence_detach_features=detach_features,
-        )
-        assert out.confidence_loss is not None and out.confidence_loss.item() > 0
-        out.loss_output.total_loss.backward()
-        assert conf_head.proj.weight.grad is not None and conf_head.proj.weight.grad.abs().sum().item() > 0
-        if detach_features:
-            assert h.grad is None or torch.all(h.grad == 0)
-            assert rectifier.markov_w1.weight.grad is None or torch.all(rectifier.markov_w1.weight.grad == 0)
-        else:
-            assert h.grad is not None and h.grad.abs().sum().item() > 0
-            assert (
-                rectifier.markov_w1.weight.grad is not None and rectifier.markov_w1.weight.grad.abs().sum().item() > 0
-            )
-
-    def test_zero_supervised_tokens_keeps_graph_connected(self):
-        from types import SimpleNamespace
-
-        from nemo_automodel.components.loss.dllm_loss import UnoDistillLoss
-        from nemo_automodel.components.speculative.dspark.common import AcceptRatePredictor
-        from nemo_automodel.components.speculative.dspark.markov_head import build_markov_head
-
-        hidden, lm_weight, lm_bias, clean_ids, _, valid_mask = self._hidden_inputs()
-        empty_mask = torch.zeros_like(clean_ids, dtype=torch.bool)
-        rectifier = build_markov_head(
-            SimpleNamespace(
-                vocab_size=lm_weight.size(0),
-                hidden_size=lm_weight.size(1),
-                markov_rank=8,
-                markov_head_type="vanilla",
-            )
-        )
-        conf_head = AcceptRatePredictor(lm_weight.size(1) + 8)
-        h = hidden.clone().requires_grad_(True)
-        out = UnoDistillLoss(chunk_size=4).forward_from_hidden(
-            h,
-            lm_weight=lm_weight,
-            lm_bias=lm_bias,
-            clean_input_ids=clean_ids,
-            answer_mask=empty_mask,
-            valid_mask=valid_mask,
-            seq_len=clean_ids.size(1),
-            block_size=4,
-            rectifier=rectifier,
-            confidence_head=conf_head,
-            confidence_alpha=0.1,
-        )
-        out.loss_output.total_loss.backward()
-        assert out.loss_output.total_loss.item() == 0.0
-        assert h.grad is not None and torch.all(h.grad == 0)
-        assert rectifier.markov_w1.weight.grad is not None
-        assert conf_head.proj.weight.grad is not None
-        assert out.accept_sum_per_pos.shape == (4,) and out.accept_count_per_pos.sum().item() == 0.0
-        assert all(value.item() == 0 for value in out.metric_sums.values())
-
-
 class TestDFlashNormalizeMean:
     """``normalize="mean"`` divides by the effective weight sum (decay-weighted mean)."""
 
@@ -2012,3 +1754,121 @@ class TestSCDDLossChunking:
     def test_defaults_to_chunking(self):
         assert SCDDLoss(mask_token_id=SCDD_MASK_ID).chunk_size == 1024
         assert SCDDLoss(mask_token_id=SCDD_MASK_ID, chunk_size=None).chunk_size is None
+
+
+class TestUnoPlusDistillLoss:
+    """``UnoPlusDistillLoss`` against a direct per-row reference of the Uno-Plus objective."""
+
+    @staticmethod
+    def _inputs(rows: int = 11, vocab: int = 17):
+        torch.manual_seed(0)
+        return {
+            "student_logits": torch.randn(rows, vocab, requires_grad=True),
+            "teacher_logits": torch.randn(rows, vocab),
+            "correction": torch.randn(rows, vocab, requires_grad=True),
+            "rectify": torch.rand(rows) > 0.4,
+            "confidence_logits": torch.randn(rows, requires_grad=True),
+            "confidence_mask": torch.rand(rows) > 0.3,
+            "block_positions": torch.arange(rows) % 4,
+        }
+
+    @staticmethod
+    def _reference(student_logits, teacher_logits, correction, rectify, confidence_logits, confidence_mask, **_):
+        draft = student_logits + correction * rectify[:, None].float()
+        tv = (draft.softmax(-1) - teacher_logits.softmax(-1)).abs().sum(-1)
+        target = (1 - 0.5 * tv.detach()).clamp(0, 1)
+        bce = F.binary_cross_entropy_with_logits(confidence_logits, target, reduction="none")
+        return tv, tv.mean() + 2.0 * bce[confidence_mask].mean()
+
+    @pytest.mark.parametrize("chunk_size", [3, 1024])
+    def test_matches_reference_loss_gradients_and_acceptance(self, chunk_size):
+        from nemo_automodel.components.loss.dllm_loss import UnoPlusDistillLoss
+
+        inputs = self._inputs()
+        out = UnoPlusDistillLoss(confidence_weight=2.0, chunk_size=chunk_size)(**inputs, block_size=4, loss_scale=0.5)
+        grads = torch.autograd.grad(
+            out.total_loss, [inputs["student_logits"], inputs["correction"], inputs["confidence_logits"]]
+        )
+        tv, reference = self._reference(**inputs)
+        ref_grads = torch.autograd.grad(
+            0.5 * reference, [inputs["student_logits"], inputs["correction"], inputs["confidence_logits"]]
+        )
+
+        torch.testing.assert_close(out.total_loss, 0.5 * reference)
+        torch.testing.assert_close(out.dllm_loss, 0.5 * tv.mean().detach())
+        for grad, ref_grad in zip(grads, ref_grads):
+            torch.testing.assert_close(grad, ref_grad)
+        acceptance = 1 - 0.5 * tv.detach()
+        positions = inputs["block_positions"]
+        expected = torch.stack([acceptance[positions == k].sum() for k in range(4)])
+        torch.testing.assert_close(out.draft_correct_per_pos, expected)
+        torch.testing.assert_close(out.draft_count_per_pos, torch.bincount(positions, minlength=4).float())
+
+    def test_correction_reaches_only_rectified_rows(self):
+        from nemo_automodel.components.loss.dllm_loss import UnoPlusDistillLoss
+
+        inputs = self._inputs()
+        out = UnoPlusDistillLoss(confidence_weight=0.0)(**inputs, block_size=4, loss_scale=1.0)
+        (grad,) = torch.autograd.grad(out.total_loss, inputs["correction"])
+        assert grad[~inputs["rectify"]].abs().sum() == 0
+        assert grad[inputs["rectify"]].abs().sum() > 0
+
+    def test_empty_microbatch_gives_zero_loss_that_backpropagates(self):
+        from nemo_automodel.components.loss.dllm_loss import UnoPlusDistillLoss
+
+        inputs = {k: v[:0].detach().requires_grad_(v.requires_grad) for k, v in self._inputs().items()}
+        out = UnoPlusDistillLoss()(**inputs, block_size=4, loss_scale=1.0)
+        out.total_loss.backward()
+        assert out.total_loss.item() == 0.0
+        assert inputs["student_logits"].grad is not None
+        assert inputs["correction"].grad is not None  # the heads still join the FSDP reduce-scatter
+
+    def test_gated_heads_and_confidence_feature_options(self):
+        from nemo_automodel.components.loss.dllm_loss import UnoPlusDistillLoss, UnoPlusHeads
+
+        torch.manual_seed(0)
+        hidden = torch.randn(6, 12, requires_grad=True)
+        prev_ids = torch.randint(0, 17, (6,))
+
+        vanilla = UnoPlusHeads(17, 12, rank=4, seed=9, rectifier_type="vanilla")
+        gated = UnoPlusHeads(17, 12, rank=4, seed=9, rectifier_type="gated")
+        assert vanilla.gate_proj is None
+        assert gated.gate_proj is not None
+        # Vanilla parameters are initialized identically regardless of gated option.
+        torch.testing.assert_close(vanilla.markov_w1.weight, gated.markov_w1.weight)
+        torch.testing.assert_close(vanilla.markov_w2.weight, gated.markov_w2.weight)
+        torch.testing.assert_close(vanilla.confidence.weight, gated.confidence.weight)
+
+        v_corr, _ = vanilla(hidden, prev_ids)
+        g_corr, g_conf = gated(hidden, prev_ids)
+        expected_gate = torch.sigmoid(gated.gate_proj(hidden))
+        torch.testing.assert_close(g_corr, expected_gate * v_corr)
+
+        # Empty microbatch still backpropagates to gate_proj so FSDP2 collectives stay aligned.
+        empty_corr, empty_conf = gated(hidden[:0], prev_ids[:0])
+        loss_out = UnoPlusDistillLoss()(
+            torch.zeros(0, 17, requires_grad=True),
+            torch.zeros(0, 17),
+            empty_corr,
+            torch.zeros(0, dtype=torch.bool),
+            empty_conf,
+            torch.zeros(0, dtype=torch.bool),
+            torch.zeros(0, dtype=torch.long),
+            block_size=4,
+            loss_scale=1.0,
+        )
+        loss_out.total_loss.backward()
+        assert gated.gate_proj.weight.grad is not None
+
+        # confidence_with_rectifier=False uses hidden_size only; detach_confidence_features=False propagates into hidden.
+        no_rect_conf = UnoPlusHeads(
+            17, 12, rank=4, seed=9, confidence_with_rectifier=False, detach_confidence_features=False
+        )
+        assert no_rect_conf.confidence.in_features == 12
+        hidden_leaf = torch.randn(6, 12, requires_grad=True)
+        _, conf_logits = no_rect_conf(hidden_leaf, prev_ids)
+        conf_logits.sum().backward()
+        assert hidden_leaf.grad is not None and hidden_leaf.grad.abs().sum() > 0
+
+        with pytest.raises(ValueError, match="rectifier_type"):
+            UnoPlusHeads(17, 12, rank=4, rectifier_type="unknown")

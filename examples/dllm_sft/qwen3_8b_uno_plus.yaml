@@ -12,18 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Uno-Plus diffusion-adapter training for Qwen3-8B.
+# Uno-Plus diffusion-adapter training for Qwen3-8B (dllm.mode: uno_plus).
 #
 # This example uses:
-#   - Sparse FlexAttention block-diffusion mask
-#   - Response-only LoRA token gating and full-vocabulary uniform noise
-#   - Selective chunked hidden-state projection (avoids [B, 2L, V] logit allocation)
-#   - Skip-layer LoRA to reduce draft overhead
+#   - Sparse FlexAttention block-diffusion mask with optional draft_window trimming
+#   - Even-layer LoRA via layer-qualified peft.target_modules to reduce draft overhead
 #   - Causal Markov rectifier head (vanilla/gated) + acceptance-rate confidence head,
-#     exported alongside adapter_model.safetensors. The Uno-Plus SGLang loader
-#     supports the vanilla rectifier only.
+#     attached as model.uno_plus_heads and also exported as standalone safetensors + JSON
+#     configs alongside adapter_model.safetensors (SGLang supports the vanilla rectifier)
 #   - Staged block-size schedule with per-stage optimizer & LR warmup reset
-#   - Optional draft_window context trimming
 #
 # Usage (8 GPUs, single node):
 #   python -m torch.distributed.run --nproc-per-node=8 \
@@ -98,25 +95,18 @@ distributed:
     output_dtype: float32
 
 dllm:
-  mode: uno
-  tv_weight: 1.0
-  kl_weight: 0.0
+  mode: uno_plus
   loss_chunk_size: 1024
   draft_window: 0            # Set > 0 (e.g. 2048) for draft context trimming
+  rectifier_type: vanilla    # Use vanilla for Uno-Plus SGLang; training also supports gated
+  rectifier_rank: 256
+  confidence_weight: 0.1
+  confidence_with_rectifier: true
+  detach_confidence_features: true
   block_curriculum:
-    schedule: staged         # staged | balanced | token_budget
+    schedule: staged         # staged | balanced | token_budget (stages + tokens_per_step)
     choices: [2, 4, 8, 16]
     reset_optimizer_each_stage: true
-  rectifier:
-    head_type: vanilla       # Use vanilla for Uno-Plus SGLang. Training also supports none and gated.
-    rank: 256
-    seed: 42
-  confidence:
-    enabled: true
-    alpha: 0.1
-    with_rectifier: true
-    detach_features: true
-    seed: 42
 
 loss_fn:
   _target_: nemo_automodel.components.loss.masked_ce.MaskedCrossEntropy

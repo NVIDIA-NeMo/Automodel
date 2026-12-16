@@ -16,7 +16,7 @@
 set -xeuo pipefail # Exit immediately if a command exits with a non-zero status
 
 export PYTHONPATH=${PYTHONPATH:-}:$(pwd)
-export CUDA_VISIBLE_DEVICES="0"
+export CUDA_VISIBLE_DEVICES="0,1"
 
 PYTEST_S_FLAG=""
 if [ "${PYTEST_PROPAGATE_S:-}" = "1" ]; then
@@ -24,12 +24,16 @@ if [ "${PYTEST_PROPAGATE_S:-}" = "1" ]; then
 fi
 
 # Tiny public checkpoint + the committed SCDD chat fixture: the point is to prove the
-# Uno wiring runs on one GPU, not to converge.
+# Uno and Uno-Plus wiring runs on two GPUs, not to converge. Both smokes share one launch;
+# each test loads its own YAML, and only Uno-Plus enables checkpointing.
 UNO_SMOKE_MODEL=${UNO_SMOKE_MODEL:-hf-internal-testing/tiny-random-LlamaForCausalLM}
+CKPT_DIR=$(mktemp -d)
+trap 'rm -rf "$CKPT_DIR"' EXIT
 
-python \
+python -m torch.distributed.run --nproc_per_node=2 --nnodes=1 \
 -m coverage run \
--m pytest $PYTEST_S_FLAG tests/functional_tests/training/test_uno_smoke.py::test_uno_smoke \
-    --config tests/functional_tests/dllm/uno_smoke.yaml \
+-m pytest $PYTEST_S_FLAG tests/functional_tests/training/test_uno_smoke.py \
+    tests/functional_tests/training/test_uno_plus_smoke.py \
     --model.pretrained_model_name_or_path "$UNO_SMOKE_MODEL" \
-    --dataset.tokenizer.pretrained_model_name_or_path "$UNO_SMOKE_MODEL"
+    --dataset.tokenizer.pretrained_model_name_or_path "$UNO_SMOKE_MODEL" \
+    --checkpoint.checkpoint_dir "$CKPT_DIR"

@@ -143,7 +143,6 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
     # (absolute, non-attended fill) for full-sequence dLLMs (llada / nemotron); the
     # DiffusionGemma subclass overrides it to True.
     _response_window_collation: bool = False
-    _defer_checkpoint_restore: bool = False
 
     @property
     def _forward_autocast_dtype(self) -> torch.dtype | None:
@@ -169,15 +168,8 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
             if "nemo_automodel" in target:
                 model_cfg._restore_loaded_dtype = False
 
-        # Defer checkpoint restore until after dllm_strategy.setup_extra(self) has
-        # registered any strategy-owned stateful objects (e.g. UnoAuxTrainingState).
-        self._defer_checkpoint_restore = True
-        self._pending_restore_from: str | None = None
-        try:
-            # Let parent build model, optimizer, dataloader, scheduler, etc.
-            super().setup()
-        finally:
-            self._defer_checkpoint_restore = False
+        # Let parent build model, optimizer, dataloader, scheduler, etc.
+        super().setup()
 
         # --- dLLM config ---
         dllm_cfg = self.cfg.get("dllm", None)
@@ -239,23 +231,29 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
         self._dflash_correct_per_pos_buffer = []
         self._dflash_count_per_pos_buffer = []
 
-        # --- Strategy post-setup hook (e.g. loads frozen target for DFlash, aux heads for Uno-Plus) ---
+        # --- Strategy post-setup hook (e.g. loads frozen target for DFlash) ---
         self.dllm_strategy.setup_extra(self)
+        for addon in self.dllm_strategy.checkpoint_addons():
+            self.checkpointer.add_addon(addon)
         if self.mask_token_id is None:
             raise ValueError(
                 "dllm.mask_token_id must be set in config, resolved by the tokenizer, or set by strategy.setup_extra()."
             )
         self.mask_token_id = int(self.mask_token_id)
+        self.load_checkpoint(self._deferred_restore_from)
 
-        # Now that strategy-owned stateful objects are registered, restore checkpoint if configured.
-        super().load_checkpoint(self._pending_restore_from)
+    def load_checkpoint(self, restore_from: str | None = None) -> None:
+        """Resume once the strategy is set up, since ``setup_extra`` may add trainable modules to the model.
 
-    def load_checkpoint(self, restore_from: str | None = None):
-        """Defer parent checkpoint restoration during ``setup()`` until strategy state exists."""
-        if self._defer_checkpoint_restore:
-            self._pending_restore_from = restore_from
+        The parent ``setup`` calls this before the strategy exists; that call only records ``restore_from``.
+
+        Args:
+            restore_from: Checkpoint to restore, as accepted by the base recipe's ``load_checkpoint``.
+        """
+        if not hasattr(self, "dllm_strategy"):
+            self._deferred_restore_from = restore_from
             return
-        return super().load_checkpoint(restore_from)
+        super().load_checkpoint(restore_from)
 
     def _wrap_dataloader_collate(self):
         """Replace dataloader collate functions with the dLLM single-pass collater.
@@ -494,10 +492,6 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
         Follows the parent pattern but uses loss_mask from the collate wrapper
         instead of labels != -100 for token counting.
         """
-        self.dllm_strategy.on_step_begin(self)
-        for extra_part in self.dllm_strategy.extra_model_parts():
-            extra_part.train()
-
         # Pre-process all microbatches (corruption for MDLM, target forwards for DFlash).
         # The strategy's pre_step stashes _noisy_input_ids/_noise_mask/_p_mask/_clean_input_ids
         # on each batch and threads microbatch_idx into the corruption seed (resume-safe).
@@ -574,11 +568,9 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
                 self._step_flops_per_gpu = None
 
         synchronize_tp_replica_gradients(self.model_parts, self.device_mesh)
-        self.dllm_strategy.sync_extra_gradients(self)
-        clip_model_parts = [*self.model_parts, *self.dllm_strategy.extra_model_parts()]
         grad_norm = scale_grads_and_clip_grad_norm(
             max_grad_norm,
-            clip_model_parts,
+            self.model_parts,
             norm_type=2.0,
             pp_enabled=self.pp_enabled,
             device_mesh=self.device_mesh,
@@ -598,8 +590,6 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
         if self.lr_scheduler is not None:
             for scheduler in self.lr_scheduler:
                 scheduler.step(1)
-
-        self.dllm_strategy.step_extra_optimizers()
 
         # Precompute FP8 scales
         fp8_config = self.cfg.get("fp8", None)
@@ -661,7 +651,6 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
         if draft_acc_per_pos is not None:
             for k, v in enumerate(draft_acc_per_pos, start=1):
                 metrics[f"draft_acc_k{k}"] = v
-        metrics.update(self.dllm_strategy.collect_step_metrics(self))
         return MetricsSample(
             step=self.step_scheduler.step,
             epoch=self.step_scheduler.epoch,
@@ -679,8 +668,6 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
         with ScopedRNG(seed=1, ranked=True):
             for mp in self.model_parts:
                 mp.eval()
-            for extra_part in self.dllm_strategy.extra_model_parts():
-                extra_part.eval()
 
             total_weighted_loss = torch.tensor(0.0, dtype=torch.float32, device=self.dist_env.device)
             total_norm_tokens = 0
@@ -731,7 +718,6 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
         self._dllm_loss_buffer.clear()
         self._dflash_correct_per_pos_buffer.clear()
         self._dflash_count_per_pos_buffer.clear()
-        self.dllm_strategy.clear_step_metrics()
 
         return MetricsSample(
             step=self.step_scheduler.step,
@@ -761,12 +747,10 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
 
         if self.step_scheduler.is_remote_logging_step:
             # Window mean of each numeric metric (Loss/Train_Total, Loss/Train_DLLM,
-            # grad_norm, lr, ...) since the last remote log. Supports dynamic per-position
-            # keys across balanced/staged block-size schedules.
+            # grad_norm, lr, ...) since the last remote log.
             _win = self._remote_log_window
-            all_keys = {k for d in _win for k in d if k not in ("step", "epoch", "timestamp")}
             remote_metrics = {
-                k: sum(d[k] for d in _win if k in d) / sum(1 for d in _win if k in d) for k in sorted(all_keys)
+                k: sum(d[k] for d in _win) / len(_win) for k in _win[0] if k not in ("step", "epoch", "timestamp")
             }
             self._remote_log_window = []
             if self.wandb_run is not None:
@@ -782,16 +766,6 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
         self.metric_logger_train.log(log_data)
         draft_acc = log_data.metrics.get("draft_acc")
         acc_str = "" if draft_acc is None else " | draft_acc {:.4f}".format(draft_acc)
-        uno_tau = log_data.metrics.get("uno_tau")
-        if uno_tau is not None:
-            acc_str += " | uno_tau {:.3f}".format(uno_tau)
-        uno_accept = log_data.metrics.get("uno_accept_proxy_mean")
-        if uno_accept is not None:
-            acc_str += " | accept_proxy {:.4f}".format(uno_accept)
-        if "uno_recall_at_16" in log_data.metrics:
-            acc_str += " | recall@16 {:.4f}".format(log_data.metrics["uno_recall_at_16"])
-        if "uno_confidence_abs_error" in log_data.metrics:
-            acc_str += " | confidence_abs_error {:.4f}".format(log_data.metrics["uno_confidence_abs_error"])
         logging.info(
             "step {} | epoch {} | loss {:.4f} | dllm_loss {:.4f} | grad_norm {:.4f} | "
             "lr {:.2e} | mem {:.2f} GiB | tps {:.2f}({:.2f}/gpu){} | mode {}".format(

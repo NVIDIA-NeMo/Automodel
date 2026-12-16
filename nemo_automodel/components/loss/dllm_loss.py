@@ -12,32 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# UnoDistillLoss.forward_from_hidden and _uno_metric_sums adapt the rectifier masking,
-# acceptance-proxy accumulation, and confidence-head loss/calibration formulations from
-# https://github.com/MBZUAI-IFM/uno-plus/blob/288b1b6d15f358a842d9ec6d7c056dbbf5165f18/xllm/training/dense.py
-#
-# MIT License
-#
-# Copyright (c) 2024 Max Ma
-#
-# Permission is hereby granted, free of charge, to any person obtaining a copy
-# of this software and associated documentation files (the "Software"), to deal
-# in the Software without restriction, including without limitation the rights
-# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-# copies of the Software, and to permit persons to whom the Software is
-# furnished to do so, subject to the following conditions:
-#
-# The above copyright notice and this permission notice shall be included in all
-# copies or substantial portions of the Software.
-#
-# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-# SOFTWARE.
-
 """Loss functions for diffusion LLM (dLLM) training.
 
 All loss classes return :class:`DLLMLossOutput` so the recipe can handle them
@@ -46,9 +20,8 @@ uniformly without branching on model type.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from dataclasses import dataclass, field
-from typing import NamedTuple, Protocol, Tuple
+from dataclasses import dataclass
+from typing import Literal, NamedTuple, Tuple
 
 import torch
 import torch.nn as nn
@@ -122,11 +95,13 @@ class DLLMLossOutput(NamedTuple):
     Attributes:
         total_loss: Loss used for backward (may include AR component).
         dllm_loss: Pure diffusion loss for logging/metrics.
-        draft_correct_per_pos: Per-rank raw count of argmax-correct predictions
-            at each block offset k=1..block_size-1, shape ``[block_size-1]``.
-            ``None`` when not computed (e.g. block_size unknown).
+        draft_correct_per_pos: Per-rank raw sum of draft correctness at each
+            block offset: argmax hits at offsets k=1..block_size-1, shape
+            ``[block_size-1]``, for DFlash; the acceptance probability
+            ``1 - TV / 2`` at offsets 0..block_size-1, shape ``[block_size]``,
+            for Uno-Plus. ``None`` when not computed (e.g. block_size unknown).
         draft_count_per_pos: Per-rank raw count of valid predicted positions
-            at each block offset, shape ``[block_size-1]``. SUM-allreducing
+            at each block offset, same shape. SUM-allreducing
             ``draft_correct_per_pos`` and ``draft_count_per_pos`` across
             DP/CP replicas and dividing post-reduction yields per-position
             global accuracy; summing across positions before dividing gives
@@ -1496,130 +1471,6 @@ def _total_variation_rows(student_logits: torch.Tensor, teacher_logits: torch.Te
     return (student_probs - teacher_probs).abs().sum(dim=-1)
 
 
-def _reverse_kl_rows(student_logits: torch.Tensor, teacher_logits: torch.Tensor) -> torch.Tensor:
-    """Per-row reverse KL ``KL(softmax(student) || softmax(teacher))`` in float32.
-
-    Args:
-        student_logits: Tensor of shape [rows, vocab].
-        teacher_logits: Tensor of shape [rows, vocab], detached.
-
-    Returns:
-        Tensor of shape [rows] with per-row reverse KL divergence in float32.
-    """
-    log_p_student = F.log_softmax(student_logits, dim=-1, dtype=torch.float32)
-    log_p_teacher = F.log_softmax(teacher_logits, dim=-1, dtype=torch.float32)
-    return (log_p_student.exp() * (log_p_student - log_p_teacher)).sum(dim=-1)
-
-
-class UnoRectifierProtocol(Protocol):
-    """Structural contract for Uno-Plus causal Markov rectifier heads.
-
-    Matches :class:`~nemo_automodel.components.speculative.dspark.markov_head.VanillaMarkov`
-    and :class:`~nemo_automodel.components.speculative.dspark.markov_head.GatedMarkovHead`
-    without introducing a cross-component import into ``components/loss``.
-    """
-
-    def get_prev_embeddings(self, token_ids: torch.Tensor) -> torch.Tensor:
-        """Embed previous token IDs.
-
-        Args:
-            token_ids: Integer Tensor of shape [rows].
-
-        Returns:
-            Float Tensor of shape [rows, markov_rank].
-        """
-        ...
-
-    def compute_step_bias(
-        self,
-        token_ids: torch.Tensor,
-        hidden_states: torch.Tensor | None,
-    ) -> torch.Tensor:
-        """Compute additive vocabulary logit bias conditioned on the previous token.
-
-        Args:
-            token_ids: Integer Tensor of shape [rows].
-            hidden_states: Optional float Tensor of shape [rows, hidden] for gated heads.
-
-        Returns:
-            Float Tensor of shape [rows, vocab].
-        """
-        ...
-
-    def parameters(self) -> Iterator[nn.Parameter]:
-        """Iterate over trainable rectifier parameters."""
-        ...
-
-
-class UnoConfidenceHeadProtocol(Protocol):
-    """Structural contract for Uno-Plus acceptance-rate confidence heads.
-
-    Matches :class:`~nemo_automodel.components.speculative.dspark.common.AcceptRatePredictor`.
-    """
-
-    def __call__(self, features: torch.Tensor) -> torch.Tensor:
-        """Predict acceptance-probability logits from per-token features.
-
-        Args:
-            features: Float Tensor of shape [rows, input_dim].
-
-        Returns:
-            Float Tensor of shape [rows] with unnormalized acceptance logits.
-        """
-        ...
-
-    def parameters(self) -> Iterator[nn.Parameter]:
-        """Iterate over trainable confidence-head parameters."""
-        ...
-
-
-@dataclass(frozen=True)
-class UnoHiddenLossOutput:
-    """Loss output plus per-position acceptance diagnostics from selective hidden projection.
-
-    Attributes:
-        loss_output: Standard :class:`DLLMLossOutput` carrying ``total_loss`` and detached TV ``dllm_loss``.
-        accept_sum_per_pos: Float32 Tensor of shape [block_size] holding unreduced sums of maximal-coupling
-            acceptance probability ``clamp(1 - 0.5 * L1, 0, 1)`` per block slot.
-        accept_count_per_pos: Float32 Tensor of shape [block_size] holding unreduced token counts per block slot.
-        confidence_loss: Optional detached scalar Tensor holding the normalized confidence BCE loss.
-        metric_sums: Detached recall and calibration totals for reduction across microbatches and ranks.
-    """
-
-    loss_output: DLLMLossOutput
-    accept_sum_per_pos: torch.Tensor
-    accept_count_per_pos: torch.Tensor
-    confidence_loss: torch.Tensor | None = None
-    metric_sums: dict[str, torch.Tensor] = field(default_factory=dict)
-
-
-@torch.no_grad()
-def _uno_metric_sums(
-    supervise: torch.Tensor,
-    next_valid: torch.Tensor,
-    hits: torch.Tensor,
-    predictions: torch.Tensor | None,
-    targets: torch.Tensor,
-) -> dict[str, torch.Tensor]:
-    """Average recall within each sample, but weight calibration by eligible token pairs."""
-    counts = (supervise[:, :-1] & supervise[:, 1:]).sum(dim=1)
-    sample_hits = torch.zeros_like(supervise).masked_scatter_(supervise, hits & next_valid).sum(dim=1)
-    totals = {
-        "recall_sum": (sample_hits / counts.clamp_min(1)).sum(),
-        "sample_count": (counts > 0).sum(),
-    }
-    if predictions is not None:
-        errors = (predictions - targets) * next_valid
-        totals.update(
-            pair_count=counts.sum(),
-            confidence_abs_error=errors.abs().sum(),
-            confidence_bias=errors.sum(),
-            confidence_pred_mean=(predictions * next_valid).sum(),
-            confidence_target_mean=(targets * next_valid).sum(),
-        )
-    return totals
-
-
 class UnoDistillLoss(nn.Module):
     """Uno diffusion-adapter loss (Sahoo et al., 2026; arXiv:2609.04010).
 
@@ -1715,241 +1566,168 @@ class UnoDistillLoss(nn.Module):
             loss = loss + self.kl_weight * kl
         return DLLMLossOutput(total_loss=loss, dllm_loss=tv.detach().clone())
 
-    def forward_from_hidden(
-        self,
-        hidden_states: torch.Tensor,
-        *,
-        lm_weight: torch.Tensor,
-        lm_bias: torch.Tensor | None = None,
-        clean_input_ids: torch.Tensor,
-        answer_mask: torch.Tensor,
-        valid_mask: torch.Tensor,
-        seq_len: int,
-        block_size: int,
-        num_diffusion_tokens: int | None = None,
-        rectifier: UnoRectifierProtocol | None = None,
-        confidence_head: UnoConfidenceHeadProtocol | None = None,
-        num_confidence_tokens: int | None = None,
-        confidence_alpha: float = 0.0,
-        confidence_with_rectifier: bool = True,
-        confidence_detach_features: bool = True,
-    ) -> UnoHiddenLossOutput:
-        """Compute Uno / Uno-Plus distillation loss via selective chunked hidden projection.
 
-        Projects only supervised ``[x_t | x_0]`` post-norm hidden rows in checkpointed chunks
-        rather than materializing full ``[batch, 2 * sequence, vocab]`` logits, and optionally
-        applies the Uno-Plus causal Markov rectifier and acceptance-rate confidence head.
+class UnoPlusHeads(nn.Module):
+    """Uno-Plus draft heads: a causal rectifier and a confidence head (https://github.com/MBZUAI-IFM/uno-plus).
+
+    The rectifier adds a low-rank correction ``W2 W1[x_0[i]]`` to the draft logits at position ``i``, conditioned
+    on the token at that position. When ``rectifier_type="gated"``, a sigmoid gate over the hidden state scales
+    the correction: ``sigmoid(gate_proj(hidden)) * W2 W1[x_0[i]]``. The confidence head predicts the draft
+    acceptance probability from the final hidden state and (by default) ``W1[x_0[i]]``. Weights start from
+    ``N(0, 0.02)`` drawn from a ``seed``-ed generator, so all ranks build the same initial values, and biases
+    start at zero.
+
+    Args:
+        vocab_size: Vocabulary size of the base model.
+        hidden_size: Hidden size of the base model.
+        rank: Rank of the rectifier factorization.
+        seed: Seed of the initialization.
+        rectifier_type: Rectifier variant: ``"vanilla"`` or ``"gated"``.
+        confidence_with_rectifier: If True, concatenate ``W1[x_0[i]]`` with ``hidden`` as input to the
+            confidence head; otherwise use ``hidden`` alone.
+        detach_confidence_features: If True, detach features before the confidence head so its loss does not
+            backpropagate into the base LoRA or rectifier embedding.
+    """
+
+    def __init__(
+        self,
+        vocab_size: int,
+        hidden_size: int,
+        rank: int = 256,
+        seed: int = 42,
+        *,
+        rectifier_type: Literal["vanilla", "gated"] = "vanilla",
+        confidence_with_rectifier: bool = True,
+        detach_confidence_features: bool = True,
+    ):
+        super().__init__()
+        if rectifier_type not in ("vanilla", "gated"):
+            raise ValueError(f"Unsupported rectifier_type {rectifier_type!r}; expected 'vanilla' or 'gated'.")
+        self.vocab_size = int(vocab_size)
+        self.hidden_size = int(hidden_size)
+        self.rank = int(rank)
+        self.rectifier_type: Literal["vanilla", "gated"] = rectifier_type
+        self.confidence_with_rectifier = bool(confidence_with_rectifier)
+        self.detach_confidence_features = bool(detach_confidence_features)
+
+        self.markov_w1 = nn.Embedding(self.vocab_size, self.rank)
+        self.markov_w2 = nn.Linear(self.rank, self.vocab_size, bias=False)
+        conf_in_dim = self.hidden_size + (self.rank if self.confidence_with_rectifier else 0)
+        self.confidence = nn.Linear(conf_in_dim, 1)
+        self.gate_proj: nn.Linear | None = nn.Linear(self.hidden_size, 1) if rectifier_type == "gated" else None
+
+        generator = torch.Generator().manual_seed(seed)
+        with torch.no_grad():
+            for param in (self.markov_w1.weight, self.markov_w2.weight, self.confidence.weight):
+                param.normal_(std=0.02, generator=generator)
+            self.confidence.bias.zero_()
+            if self.gate_proj is not None:
+                self.gate_proj.weight.normal_(std=0.02, generator=generator)
+                self.gate_proj.bias.zero_()
+
+    def forward(self, hidden: torch.Tensor, previous_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the rectifier correction and the confidence logits.
 
         Args:
-            hidden_states: Post-norm decoder output, Tensor of shape [batch, 2 * sequence, hidden]
-                ordered ``[x_t | x_0]``.
-            lm_weight: Frozen LM head weight, Tensor of shape [vocab, hidden] (already gathered if
-                sharded by FSDP2).
-            lm_bias: Optional frozen LM head bias, Tensor of shape [vocab].
-            clean_input_ids: Clean token IDs, integer Tensor of shape [batch, sequence].
-            answer_mask: Bool Tensor of shape [batch, sequence] marking supervised response positions.
-            valid_mask: Bool or integer Tensor of shape [batch, sequence] marking non-padding positions.
-            seq_len: Length ``sequence`` of one copy.
-            block_size: Active diffusion block size (positive integer).
-            num_diffusion_tokens: Global, DP-all-reduced supervised-token count used as the loss
-                denominator. Falls back to the local supervised count when ``None``.
-            rectifier: Optional causal Markov rectifier head applied to ``x_t`` logits on slots
-                ``block_pos < block_size - 1`` with a supervised following token.
-            confidence_head: Optional acceptance-rate predictor trained with BCE-with-logits
-                against ``clamp(1 - 0.5 * L1, 0, 1)``.
-            num_confidence_tokens: Global count of adjacent supervised pairs across the step.
-                Defaults to the local pair count for standalone calls.
-            confidence_alpha: Weight applied to the confidence BCE loss term.
-            confidence_with_rectifier: Whether to concatenate rectifier previous-token embeddings
-                onto ``hidden_states`` as input to ``confidence_head``.
-            confidence_detach_features: Whether to detach features fed into ``confidence_head`` so
-                its loss does not perturb backbone / rectifier gradients.
+            hidden: Final (normalized) hidden states of the draft rows, Tensor of shape [rows, hidden].
+            previous_ids: Clean token at each draft row's position, Tensor of shape [rows].
 
         Returns:
-            :class:`UnoHiddenLossOutput` containing the loss result, per-slot acceptance sums and
-            counts of shape ``[block_size]``, and optional detached confidence loss.
+            ``(correction, confidence_logits)`` of shapes [rows, vocab] and [rows].
         """
-        if block_size <= 0:
-            raise ValueError(f"block_size must be positive, got {block_size}.")
-        if confidence_head is not None and confidence_with_rectifier and rectifier is None:
-            raise ValueError("confidence_with_rectifier=True requires a rectifier head.")
+        previous = self.markov_w1(previous_ids)
+        hidden_cast = hidden.to(previous.dtype)
+        correction = self.markov_w2(previous)
+        if self.gate_proj is not None:
+            correction = torch.sigmoid(self.gate_proj(hidden_cast)) * correction
+        features = torch.cat([hidden_cast, previous], dim=-1) if self.confidence_with_rectifier else hidden_cast
+        if self.detach_confidence_features:
+            features = features.detach()
+        return correction, self.confidence(features).squeeze(-1)
 
-        supervise = answer_mask.bool() & valid_mask.bool()
-        has_next_valid = torch.zeros_like(supervise)
-        if seq_len > 1:
-            has_next_valid[:, :-1] = supervise[:, 1:]
 
-        pos = torch.arange(seq_len, device=hidden_states.device)
-        block_pos_2d = (pos % block_size).unsqueeze(0).expand(supervise.size(0), -1)
+def _rectified_total_variation_rows(
+    student_logits: torch.Tensor, teacher_logits: torch.Tensor, correction: torch.Tensor, rectify: torch.Tensor
+) -> torch.Tensor:
+    """:func:`_total_variation_rows` after adding the rectifier correction to the ``rectify`` rows."""
+    return _total_variation_rows(student_logits + correction * rectify.unsqueeze(-1), teacher_logits)
 
-        student_hidden = hidden_states[:, :seq_len, :][supervise]  # [tokens, hidden]
-        teacher_hidden = hidden_states[:, seq_len : 2 * seq_len, :][supervise].detach()  # [tokens, hidden]
-        prev_ids = clean_input_ids[supervise]  # [tokens]
-        block_pos = block_pos_2d[supervise]  # [tokens]
-        next_valid = has_next_valid[supervise]  # [tokens]
-        next_ids = clean_input_ids.roll(-1, dims=1)[supervise]
-        rectifier_active = (block_pos < (block_size - 1)) & next_valid  # [tokens]
 
-        num_tokens = student_hidden.size(0)
-        denom = max(int(num_diffusion_tokens), 1) if num_diffusion_tokens is not None else max(num_tokens, 1)
-        accept_sum = torch.zeros(block_size, device=hidden_states.device, dtype=torch.float32)
-        accept_count = torch.zeros(block_size, device=hidden_states.device, dtype=torch.float32)
+class UnoPlusDistillLoss(nn.Module):
+    """Uno-Plus loss: total variation of the rectified draft plus the confidence-head loss.
 
-        if num_tokens == 0:
-            zero = hidden_states.sum() * 0.0
-            if rectifier is not None:
-                for param in rectifier.parameters():
-                    zero = zero + param.sum() * 0.0
-            if confidence_head is not None:
-                for param in confidence_head.parameters():
-                    zero = zero + param.sum() * 0.0
-            conf_zero = zero.detach().clone() if confidence_head is not None else None
-            empty = accept_sum[:0]
-            return UnoHiddenLossOutput(
-                metric_sums=_uno_metric_sums(
-                    supervise, next_valid, empty.bool(), empty if confidence_head is not None else None, empty
-                ),
-                loss_output=DLLMLossOutput(total_loss=zero, dllm_loss=zero.detach().clone()),
-                accept_sum_per_pos=accept_sum,
-                accept_count_per_pos=accept_count,
-                confidence_loss=conf_zero,
-            )
+    Per microbatch, ``TV`` is the mean full-L1 distance between the rectified draft and the frozen AR
+    distribution over the response rows, and the confidence loss is the mean binary cross-entropy between the
+    confidence logits and the detached acceptance probability ``1 - TV / 2`` over the rows whose next token is
+    supervised. Both means are per microbatch, as in the Uno-Plus reference trainer; ``loss_scale`` then averages
+    them over microbatches and data-parallel ranks.
 
-        use_kl = self.kl_weight > 0.0
-        use_conf = confidence_head is not None
+    Args:
+        confidence_weight: Weight of the confidence-head loss.
+        chunk_size: Rows per checkpointed TV chunk.
+    """
 
-        rectifier_dtype: torch.dtype | None = None
-        if rectifier is not None:
-            rect_param = next(rectifier.parameters(), None)
-            if rect_param is not None:
-                rectifier_dtype = rect_param.dtype
-        conf_dtype: torch.dtype | None = None
-        if confidence_head is not None:
-            conf_param = next(confidence_head.parameters(), None)
-            if conf_param is not None:
-                conf_dtype = conf_param.dtype
+    def __init__(self, confidence_weight: float = 1.0, chunk_size: int = 1024):
+        super().__init__()
+        self.confidence_weight = float(confidence_weight)
+        self.chunk_size = _validate_chunk_len(chunk_size)
 
-        def _chunk_fn(
-            s_hid: torch.Tensor,
-            t_hid: torch.Tensor,
-            p_ids: torch.Tensor,
-            r_act: torch.Tensor,
-            n_val: torch.Tensor,
-            target_ids: torch.Tensor,
-        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-            """Project one supervised chunk through the LM head, rectifier, TV/KL, and confidence head.
+    def forward(
+        self,
+        student_logits: torch.Tensor,
+        teacher_logits: torch.Tensor,
+        correction: torch.Tensor,
+        rectify: torch.Tensor,
+        confidence_logits: torch.Tensor,
+        confidence_mask: torch.Tensor,
+        block_positions: torch.Tensor,
+        *,
+        block_size: int,
+        loss_scale: float,
+    ) -> DLLMLossOutput:
+        """Compute the Uno-Plus loss over the response rows of one microbatch.
 
-            Args:
-                s_hid: Student post-norm hidden states, Tensor of shape [chunk, hidden].
-                t_hid: Detached teacher post-norm hidden states, Tensor of shape [chunk, hidden].
-                p_ids: Previous clean token IDs, integer Tensor of shape [chunk].
-                r_act: Bool Tensor of shape [chunk] enabling rectifier bias.
-                n_val: Mask of rows with a supervised successor.
-                target_ids: Clean successor token IDs for recall.
+        Args:
+            student_logits: Draft (adapter-on) logits, Tensor of shape [rows, vocab].
+            teacher_logits: Detached frozen AR logits, Tensor of shape [rows, vocab].
+            correction: Rectifier correction, Tensor of shape [rows, vocab].
+            rectify: Bool Tensor of shape [rows] marking the rows that receive the correction.
+            confidence_logits: Confidence-head logits, Tensor of shape [rows].
+            confidence_mask: Bool Tensor of shape [rows] marking the rows scored by the confidence loss.
+            block_positions: Offset of each row inside its diffusion block, long Tensor of shape [rows].
+            block_size: Diffusion block size.
+            loss_scale: Factor applied to both microbatch means.
 
-            Returns:
-                Per-row losses, top-16 hits and optional detached confidence predictions.
-            """
-            w = lm_weight.to(dtype=s_hid.dtype)
-            b = None if lm_bias is None else lm_bias.to(dtype=s_hid.dtype)
-            student_logits = F.linear(s_hid, w, b)
-            if rectifier is not None:
-                s_hid_rect = s_hid if rectifier_dtype is None else s_hid.to(dtype=rectifier_dtype)
-                bias = rectifier.compute_step_bias(p_ids, s_hid_rect)
-                student_logits = student_logits.float() + bias.float() * r_act.to(torch.float32).unsqueeze(-1)
-            with torch.no_grad():
-                teacher_logits = F.linear(t_hid, w, b)
-
-            tv_rows = _total_variation_rows(student_logits, teacher_logits)
-            kl_rows = _reverse_kl_rows(student_logits, teacher_logits) if use_kl else torch.zeros_like(tv_rows)
-            if use_conf:
-                assert confidence_head is not None
-                accept_target = (1.0 - 0.5 * tv_rows.detach()).clamp(0.0, 1.0)
-                conf_features = s_hid
-                if confidence_with_rectifier:
-                    assert rectifier is not None
-                    prev_emb = rectifier.get_prev_embeddings(p_ids).to(dtype=s_hid.dtype)
-                    conf_features = torch.cat([s_hid, prev_emb], dim=-1)
-                if confidence_detach_features:
-                    conf_features = conf_features.detach()
-                if conf_dtype is not None:
-                    conf_features = conf_features.to(dtype=conf_dtype)
-                conf_logits = confidence_head(conf_features).float()
-                predictions = conf_logits.detach().sigmoid()
-                conf_rows = F.binary_cross_entropy_with_logits(conf_logits, accept_target, reduction="none") * n_val.to(
-                    torch.float32
+        Returns:
+            :class:`DLLMLossOutput` whose ``dllm_loss`` is the scaled TV and whose ``draft_correct_per_pos`` /
+            ``draft_count_per_pos`` hold the summed acceptance probability and the row count per block offset.
+        """
+        # The empty leading slice keeps a microbatch without response rows connected to the graph, the rectifier
+        # included, so every rank's FSDP reduce-scatter covers the same parameters.
+        tv = torch.cat(
+            [student_logits[:0, 0] + correction[:0, 0]]
+            + [
+                torch.utils.checkpoint.checkpoint(
+                    _rectified_total_variation_rows,
+                    student_logits[start : start + self.chunk_size],
+                    teacher_logits[start : start + self.chunk_size],
+                    correction[start : start + self.chunk_size],
+                    rectify[start : start + self.chunk_size],
+                    use_reentrant=False,
                 )
-            else:
-                conf_rows = torch.zeros_like(tv_rows)
-                predictions = None
-            with torch.no_grad():
-                candidates = student_logits.topk(min(16, student_logits.size(-1)), sorted=False).indices
-                hits = (candidates == target_ids[:, None]).any(dim=-1)
-            return tv_rows, kl_rows, conf_rows, hits, predictions
-
-        chunk = num_tokens if self.chunk_size is None else self.chunk_size
-        tv_parts: list[torch.Tensor] = []
-        kl_parts: list[torch.Tensor] = []
-        conf_parts: list[torch.Tensor] = []
-        hit_parts: list[torch.Tensor] = []
-        prediction_parts: list[torch.Tensor] = []
-        for start in range(0, num_tokens, chunk):
-            end = start + chunk
-            args = (
-                student_hidden[start:end],
-                teacher_hidden[start:end],
-                prev_ids[start:end],
-                rectifier_active[start:end],
-                next_valid[start:end],
-                next_ids[start:end],
-            )
-            if self.chunk_size is None:
-                result = _chunk_fn(*args)
-            else:
-                result = torch.utils.checkpoint.checkpoint(_chunk_fn, *args, use_reentrant=False)
-            tv_chunk, kl_chunk, conf_chunk, hits, predictions = result
-            hit_parts.append(hits)
-            if predictions is not None:
-                prediction_parts.append(predictions)
-            tv_parts.append(tv_chunk)
-            if use_kl:
-                kl_parts.append(kl_chunk)
-            if use_conf:
-                conf_parts.append(conf_chunk)
-
-        tv_all = torch.cat(tv_parts)
-        with torch.no_grad():
-            proxy = (1.0 - 0.5 * tv_all.detach().float()).clamp(0.0, 1.0)
-            accept_sum.scatter_add_(0, block_pos, proxy)
-            accept_count.scatter_add_(0, block_pos, torch.ones_like(proxy))
-
-        tv = tv_all.sum() / denom
-        total_loss = self.tv_weight * tv
-        if use_kl:
-            total_loss = total_loss + self.kl_weight * (torch.cat(kl_parts).sum() / denom)
-        conf_loss_detached: torch.Tensor | None = None
-        if use_conf:
-            pair_count = (
-                next_valid.sum().clamp_min(1) if num_confidence_tokens is None else max(num_confidence_tokens, 1)
-            )
-            conf_loss = torch.cat(conf_parts).sum() / pair_count
-            conf_loss_detached = conf_loss.detach().clone()
-            if confidence_alpha > 0.0:
-                total_loss = total_loss + float(confidence_alpha) * conf_loss
-            else:
-                # Keep confidence_head connected with zero weight if enabled with alpha=0.
-                total_loss = total_loss + conf_loss * 0.0
-
-        return UnoHiddenLossOutput(
-            loss_output=DLLMLossOutput(total_loss=total_loss, dllm_loss=tv.detach().clone()),
-            accept_sum_per_pos=accept_sum,
-            accept_count_per_pos=accept_count,
-            confidence_loss=conf_loss_detached,
-            metric_sums=_uno_metric_sums(
-                supervise,
-                next_valid,
-                torch.cat(hit_parts),
-                torch.cat(prediction_parts) if use_conf else None,
-                proxy,
-            ),
+                for start in range(0, student_logits.size(0), self.chunk_size)
+            ]
+        )
+        acceptance = (1.0 - 0.5 * tv.detach()).clamp(0.0, 1.0)
+        confidence = F.binary_cross_entropy_with_logits(confidence_logits.float(), acceptance, reduction="none")
+        tv_mean = tv.sum() / max(tv.numel(), 1)
+        confidence_mean = confidence[confidence_mask].sum() / max(int(confidence_mask.sum()), 1)
+        loss = loss_scale * (tv_mean + self.confidence_weight * confidence_mean)
+        accepted = acceptance.new_zeros(block_size).index_add_(0, block_positions, acceptance)
+        counts = acceptance.new_zeros(block_size).index_add_(0, block_positions, torch.ones_like(acceptance))
+        return DLLMLossOutput(
+            total_loss=loss,
+            dllm_loss=(loss_scale * tv_mean).detach(),
+            draft_correct_per_pos=accepted,
+            draft_count_per_pos=counts,
         )

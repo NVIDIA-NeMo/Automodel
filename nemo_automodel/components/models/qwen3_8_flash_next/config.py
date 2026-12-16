@@ -115,6 +115,7 @@ class Qwen3_8_FlashNextTextConfig(PretrainedConfig):
         pad_token_id: int | None = None,
         bos_token_id: int = 248044,
         eos_token_id: int = 248044,
+        ple_embedding_dtype: str | None = None,
         **kwargs: Any,
     ) -> None:
         if hc_count <= 1:
@@ -168,6 +169,12 @@ class Qwen3_8_FlashNextTextConfig(PretrainedConfig):
             ple_layer_ids = []
         else:
             ple_layer_ids = list(ple_layer_ids)
+        # The checkpoint stores the PLE table either as BF16 shards (absent or
+        # "bfloat16") or as FP8 shards plus one global BF16 ``weight_scale``.
+        if ple_embedding_dtype not in (None, "bfloat16", "float8_e4m3fn"):
+            raise ValueError(
+                f"ple_embedding_dtype must be None, 'bfloat16' or 'float8_e4m3fn', got {ple_embedding_dtype!r}"
+            )
 
         if mlp_only_layers is None:
             mlp_only_layers = []
@@ -248,6 +255,7 @@ class Qwen3_8_FlashNextTextConfig(PretrainedConfig):
         self.ngram_vocab_size_base = ngram_vocab_size_base
         self.make_ngram_vocab_size_divisible_by = make_ngram_vocab_size_divisible_by
         self.split_ngram_parts = split_ngram_parts
+        self.ple_embedding_dtype = ple_embedding_dtype
 
         self.indexer_budget = indexer_budget
         self.indexer_compress_ratio = indexer_compress_ratio

@@ -11,13 +11,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-
-# UnoStrategy.on_step_begin adapts the phase-boundary optimizer reset guard from
-# https://github.com/MBZUAI-IFM/uno-plus/blob/288b1b6d15f358a842d9ec6d7c056dbbf5165f18/xllm/training/dense.py
 #
-# MIT License
-#
-# Copyright (c) 2024 Max Ma
+# The staged and balanced block-size schedule formulas in UnoStrategy adapt:
+#   https://github.com/MBZUAI-IFM/uno-plus
+#   Revision: 288b1b6d15f358a842d9ec6d7c056dbbf5165f18
+#   Files:
+#     - xllm/training/dense.py
+#   License: MIT License
+#   Copyright (c) 2024 Max Ma
 #
 # Permission is hereby granted, free of charge, to any person obtaining a copy
 # of this software and associated documentation files (the "Software"), to deal
@@ -54,21 +55,24 @@ register it in :data:`DLLM_STRATEGIES`.  No changes to the recipe are required.
 
 from __future__ import annotations
 
+import bisect
 import logging
+import random
 from abc import ABC, abstractmethod
-from contextlib import AbstractContextManager, nullcontext
-from typing import TYPE_CHECKING, Dict, Protocol, Tuple, TypedDict, cast
+from collections.abc import Sequence
+from contextlib import AbstractContextManager, ExitStack, nullcontext
+from typing import TYPE_CHECKING, Dict, Literal, Tuple
 
 import torch
 import torch.nn as nn
+from torch.distributed.fsdp import fully_shard
+from torch.distributed.tensor import DTensor
 
 from nemo_automodel.components._peft.lora import lora_token_gate
 from nemo_automodel.components.attention.idlm_mask import (
     create_idlm_block_mask,
     create_idlm_sdpa_mask,
 )
-from nemo_automodel.components.checkpoint.utils import unwrap_ddp_model
-from nemo_automodel.components.config.loader import ConfigNode
 from nemo_automodel.components.datasets.dllm.corruption import (
     corrupt_all_masked,
     corrupt_blockwise,
@@ -86,37 +90,40 @@ from nemo_automodel.components.loss.dllm_loss import (
     MDLMCrossEntropyLoss,
     SCDDLoss,
     UnoDistillLoss,
+    UnoPlusDistillLoss,
+    UnoPlusHeads,
     scdd_schedule,
 )
-from nemo_automodel.components.training.batch import move_batch_to_device
-from nemo_automodel.components.training.model_output_utils import get_final_hidden_states
-from nemo_automodel.components.utils.model_utils import _full_tensor, filter_forward_kwargs, get_lm_head_module
-from nemo_automodel.recipes.dllm.uno_config import (
-    UnoAuxHeads,
-    UnoAuxTrainingState,
-    UnoConfig,
-    UnoDllmSection,
-    UnoHeadsAddon,
-    parse_uno_config,
-)
+from nemo_automodel.recipes.dllm.uno_plus_export import UnoPlusHeadsAddon
 
 if TYPE_CHECKING:
-    from torch.nn.attention.flex_attention import BlockMask
+    from nemo_automodel.components.checkpoint.addons import CheckpointAddon
 
 logger = logging.getLogger(__name__)
 
 
-class IDLMModelInputs(TypedDict):
-    """Forward kwargs passed to the causal LM for an I-DLM / Uno ``[x_t | x_0]`` step."""
+def _parse_draft_window(dllm_cfg: dict) -> int:
+    """Parse and validate optional ``dllm.draft_window`` (0 disables clean-prefix trimming)."""
+    draft_window = int(dllm_cfg.get("draft_window", 0))
+    if draft_window < 0:
+        raise ValueError(f"dllm.draft_window must be non-negative, got {draft_window}.")
+    return draft_window
 
-    input_ids: torch.Tensor
-    attention_mask: torch.Tensor | BlockMask
-    position_ids: torch.Tensor
-    use_cache: bool
 
-
-class _ConfigWithVocabSize(Protocol):
-    vocab_size: int | None
+def _parse_block_choices(raw_choices: str | Sequence[int] | None) -> tuple[int, ...]:
+    """Parse ``block_curriculum.choices`` from a comma-separated string or int sequence."""
+    if raw_choices is None:
+        return ()
+    if isinstance(raw_choices, str):
+        items = [part.strip() for part in raw_choices.split(",") if part.strip()]
+    elif isinstance(raw_choices, Sequence):
+        items = list(raw_choices)
+    else:
+        raise ValueError(f"Unsupported block_curriculum.choices value: {raw_choices!r}.")
+    choices = tuple(int(item) for item in items)
+    if any(size <= 0 for size in choices):
+        raise ValueError(f"dllm.block_curriculum.choices must contain positive integers, got {choices}.")
+    return choices
 
 
 def _build_target_layer_ids(num_target_layers: int, num_draft_layers: int) -> list[int]:
@@ -156,25 +163,9 @@ class DLLMStrategy(ABC):
         that resolve ``recipe.mask_token_id`` should do so here.
         """
 
-    def on_step_begin(self, recipe) -> None:
-        """Hook called at the start of each training optimizer step before :meth:`pre_step`."""
-
-    def extra_model_parts(self) -> list[nn.Module]:
-        """Return auxiliary trainable modules owned by this strategy for clipping and mode toggling."""
+    def checkpoint_addons(self) -> list[CheckpointAddon]:
+        """Return optional :class:`CheckpointAddon` instances to register on the recipe checkpointer."""
         return []
-
-    def sync_extra_gradients(self, recipe) -> None:
-        """Synchronize gradients on strategy-owned auxiliary modules before gradient clipping."""
-
-    def step_extra_optimizers(self) -> None:
-        """Step and zero optimizers/schedulers owned by strategy auxiliary modules."""
-
-    def collect_step_metrics(self, recipe) -> dict[str, float]:
-        """Reduce and return strategy-specific per-step metrics, clearing internal accumulators."""
-        return {}
-
-    def clear_step_metrics(self) -> None:
-        """Clear any buffered per-step diagnostics (e.g. after a validation epoch)."""
 
     def pre_step(self, recipe, batches) -> tuple[int, int]:
         """Pre-process all microbatches before the forward-backward loop.
@@ -490,7 +481,7 @@ class IDLMStrategy(DLLMStrategy):
 
     def create_loss_fn(self, dllm_cfg: dict) -> nn.Module:
         self.block_size = int(dllm_cfg.get("block_length", 1))
-        self.draft_window = int(dllm_cfg.get("draft_window", 0))
+        self.draft_window = _parse_draft_window(dllm_cfg)
         return IDLMLoss(
             clean_loss_weight=float(dllm_cfg.get("clean_loss_weight", 0.2)),
             auto_balance=bool(dllm_cfg.get("auto_balance_clean_loss", False)),
@@ -546,9 +537,9 @@ class IDLMStrategy(DLLMStrategy):
         num_batches: int,
         is_train: bool = True,
     ) -> None:
-        """Run a shared I-DLM or Uno microbatch with the token gate active through backward."""
+        """I-DLM microbatch: single ``[x_t | x_0]`` forward + two-CE loss."""
         device = recipe.dist_env.device
-        batch = move_batch_to_device(batch, device)
+        batch = {k: v.to(device, non_blocking=True) if isinstance(v, torch.Tensor) else v for k, v in batch.items()}
 
         clean_input_ids = batch.pop("_clean_input_ids")
         noisy_input_ids = batch.pop("_noisy_input_ids")
@@ -592,161 +583,218 @@ class IDLMStrategy(DLLMStrategy):
                 L, self.block_size, attn, device=device, dtype=mask_dtype, draft_window=self.draft_window
             )
 
-        with (
-            train_ctx(),
-            sync_ctx,
-            te_ctx,
-            autocast_ctx,
-            self._forward_context(model, noisy_input_ids, noise_mask=noise_mask),
-        ):
-            loss_result = self._forward_loss(
-                recipe,
-                model_inputs={
-                    "input_ids": concat_input_ids,
-                    "attention_mask": block_mask,
-                    "position_ids": concat_position_ids,
-                    "use_cache": False,
-                },
-                clean_input_ids=clean_input_ids,
-                noise_mask=noise_mask,
-                valid_mask=attn,
-                num_diffusion_tokens=num_diffusion_tokens,
+        with train_ctx(), sync_ctx, te_ctx, autocast_ctx, self._forward_context(model, noisy_input_ids, noise_mask):
+            out = model(
+                input_ids=concat_input_ids,
+                attention_mask=block_mask,
+                position_ids=concat_position_ids,
+                use_cache=False,
+            )
+            logits = out.logits if not torch.is_tensor(out) else out
+            loss_result = self._compute_loss(
+                recipe, logits, clean_input_ids, noise_mask, attn, seq_len=L, num_diffusion_tokens=num_diffusion_tokens
             )
             microbatch_loss = loss_result.total_loss
             loss_buffer.append(microbatch_loss.detach().clone())
             recipe._dllm_loss_buffer.append(loss_result.dllm_loss)
+            if loss_result.draft_correct_per_pos is not None:
+                recipe._dflash_correct_per_pos_buffer.append(loss_result.draft_correct_per_pos.detach())
+                recipe._dflash_count_per_pos_buffer.append(loss_result.draft_count_per_pos.detach())
 
             if is_train:
                 (microbatch_loss * recipe._get_dp_group_size(include_cp=True)).backward()
 
     def _forward_context(
-        self,
-        model: nn.Module,
-        noisy_input_ids: torch.Tensor,
-        *,
-        noise_mask: torch.Tensor | None = None,
+        self, model: nn.Module, noisy_input_ids: torch.Tensor, noise_mask: torch.Tensor
     ) -> AbstractContextManager:
         """Context entered around the ``[x_t | x_0]`` forward and backward; none for I-DLM.
 
         Args:
             model: The trained model part.
             noisy_input_ids: Tensor of shape [batch, sequence] holding the ``x_t`` copy.
-            noise_mask: Optional bool Tensor of shape [batch, sequence] marking supervised positions.
+            noise_mask: Bool Tensor of shape [batch, sequence] marking the corrupted positions of ``x_t``.
 
         Returns:
             A context manager covering both the forward and the backward pass.
         """
-        del noise_mask
         return nullcontext()
 
-    def _forward_loss(
+    def _compute_loss(
         self,
         recipe,
-        *,
-        model_inputs: IDLMModelInputs,
+        logits: torch.Tensor,
         clean_input_ids: torch.Tensor,
         noise_mask: torch.Tensor,
         valid_mask: torch.Tensor,
+        *,
+        seq_len: int,
         num_diffusion_tokens: int,
     ) -> DLLMLossOutput:
-        """Score the noisy and clean copies with the I-DLM cross-entropy loss."""
-        out = recipe.model_parts[0](**model_inputs)
-        logits = out if torch.is_tensor(out) else out.logits
+        """Score the ``[x_t | x_0]`` logits with the configured loss.
+
+        Args:
+            recipe: The dLLM recipe owning ``dllm_loss_fn``.
+            logits: Tensor of shape [batch, 2 * sequence, vocab] ordered ``[x_t | x_0]``.
+            clean_input_ids: Tensor of shape [batch, sequence] with the clean ``x_0`` tokens.
+            noise_mask: Bool Tensor of shape [batch, sequence] marking corrupted (supervised) positions.
+            valid_mask: Tensor of shape [batch, sequence] marking non-padding positions.
+            seq_len: Length ``sequence`` of one copy.
+            num_diffusion_tokens: Global supervised-token count used as the loss denominator.
+
+        Returns:
+            The loss module's :class:`DLLMLossOutput`.
+        """
         return recipe.dllm_loss_fn(
-            logits,
-            clean_input_ids,
-            noise_mask,
-            valid_mask,
-            seq_len=clean_input_ids.size(1),
-            num_diffusion_tokens=num_diffusion_tokens,
+            logits, clean_input_ids, noise_mask, valid_mask, seq_len=seq_len, num_diffusion_tokens=num_diffusion_tokens
         )
 
 
-def _resolve_total_steps(step_scheduler) -> int | None:
-    """Resolve total optimizer steps from a StepScheduler."""
-    if step_scheduler is None:
-        return None
-    max_steps = step_scheduler.max_steps
-    epoch_len = step_scheduler.epoch_len
-    num_epochs = step_scheduler.num_epochs
-    if epoch_len is not None and num_epochs is not None:
-        total = int(num_epochs) * int(epoch_len)
-        return min(total, int(max_steps)) if max_steps is not None else total
-    return int(max_steps) if max_steps is not None else None
-
-
-def _selective_lm_head(model: nn.Module) -> nn.Module | None:
-    """Return the LM head when the forward can skip full logits and return hidden states."""
-    unwrapped = unwrap_ddp_model(model)
-    accepted = filter_forward_kwargs(unwrapped, {"logits_to_keep": 1, "output_hidden_states": True})
-    if "logits_to_keep" in accepted and "output_hidden_states" in accepted:
-        return get_lm_head_module(unwrapped)
-    return None
-
-
 class UnoStrategy(IDLMStrategy):
-    """Strategy for Uno and Uno-Plus diffusion-adapter training.
+    """Strategy for Uno diffusion-adapter training (Sahoo et al., 2026; arXiv:2609.04010).
 
-    Trains a token-gated LoRA adapter (and optional Uno-Plus causal Markov rectifier +
-    acceptance-rate confidence head) on a frozen AR model so that, with the adapter on, the
-    model drafts a block of tokens in parallel that the adapter-off model verifies losslessly.
+    Trains a LoRA adapter on a frozen AR model so that, with the adapter on, the model drafts a block
+    of tokens in parallel that the adapter-off model verifies losslessly. Built on the I-DLM ``[x_t | x_0]``
+    layout and mask:
 
-    Built on the I-DLM ``[x_t | x_0]`` layout and mask:
-
-    - Corruption: plain Uno replaces every supervised response token in ``x_t`` with a uniform
-      random id in ``[0, max(input_ids) + 1)`` of each microbatch (following released Uno).
-      When Uno-Plus heads are enabled, ids are drawn from ``[0, len(tokenizer))``.
-    - Forward: plain Uno gates LoRA on for the whole ``x_t`` copy (following released Uno).
-      When Uno-Plus heads are enabled, LoRA is gated strictly on supervised response positions
-      (:func:`~nemo_automodel.components._peft.lora.lora_token_gate`).
-    - Projection & Loss: uses selective chunked hidden-state projection via
-      :meth:`UnoDistillLoss.forward_from_hidden` when the model supports ``logits_to_keep`` +
-      ``output_hidden_states`` + ``lm_head``, avoiding ``[batch, 2 * sequence, vocab]`` logits
-      materialization and enabling Uno-Plus rectifier & confidence heads.
-    - Block schedule: fixed ``dllm.block_length``, token-budget ``dllm.block_curriculum.stages``,
-      or Uno-Plus ``staged`` / ``balanced`` schedules over ``choices`` with optional
-      ``reset_optimizer_each_stage``.
-    - Draft attention window: optional ``dllm.draft_window`` context trimming in ``M_OBC``.
+    - Corruption: every supervised (response) token in ``x_t`` is replaced by a uniform random id in
+      ``[0, max(input_ids) + 1)`` over the microbatch (noise rate 1) — :func:`corrupt_uniform_random`
+      with ``eps=1``.
+    - Forward: the LoRA adapter is gated on for the ``x_t`` half only
+      (:func:`~nemo_automodel.components._peft.lora.lora_token_gate`), so the ``x_0`` half is the frozen AR teacher in the same forward.
+    - Loss: :class:`UnoDistillLoss` (total variation, optional reverse KL) between the two halves.
+    - Block size: fixed ``dllm.block_length``, or an increasing block-size curriculum
+      ``dllm.block_curriculum``: ``tokens_per_step`` plus ``stages`` of
+      ``{block_size, tokens}``; a stage ends at optimizer step ``cumulative_tokens // tokens_per_step``.
+      The stage is a pure function of the optimizer step, so resume works at any step.
 
     Requires a ``peft:`` LoRA config on the model.
     """
 
     def __init__(self):
         super().__init__()
-        self._uno_config: UnoConfig = UnoConfig()
         self._noise_high: int | None = None
-        self._vocab_noise_high: int | None = None
-        self._aux_heads: UnoAuxHeads | None = None
-        self._aux_state: UnoAuxTrainingState | None = None
-        self._accept_sum_buffer: list[torch.Tensor] = []
-        self._accept_count_buffer: list[torch.Tensor] = []
-        self._num_confidence_tokens: int | None = None
-        self._metric_sums: list[dict[str, torch.Tensor]] = []
-
-    @property
-    def _stage_end_steps(self) -> list[int]:
-        return list(self._uno_config.block_schedule.stage_end_steps)
-
-    @property
-    def _stage_block_sizes(self) -> list[int]:
-        return list(self._uno_config.block_schedule.stage_block_sizes)
-
-    @property
-    def _tokens_per_step(self) -> int | None:
-        return self._uno_config.block_schedule.tokens_per_step
+        # Block-size curriculum as parallel lists: stage i covers optimizer steps
+        # [_stage_end_steps[i - 1], _stage_end_steps[i]) with block size _stage_block_sizes[i].
+        self._stage_end_steps: list[int] = []
+        self._stage_block_sizes: list[int] = []
+        self._tokens_per_step: int | None = None
+        self._block_schedule: Literal["fixed", "token_budget", "staged", "balanced"] = "fixed"
+        self._block_choices: tuple[int, ...] = ()
+        self._block_choice_seed: int = 42
 
     def create_loss_fn(self, dllm_cfg: dict) -> nn.Module:
-        self._uno_config = parse_uno_config(cast(UnoDllmSection | ConfigNode, dllm_cfg))
-        self.block_size = self._uno_config.block_schedule.initial_block_size
-        self.draft_window = self._uno_config.draft_window
+        self._parse_block_config(dllm_cfg)
         return UnoDistillLoss(
-            tv_weight=self._uno_config.tv_weight,
-            kl_weight=self._uno_config.kl_weight,
-            chunk_size=self._uno_config.loss_chunk_size,
+            tv_weight=float(dllm_cfg.get("tv_weight", 1.0)),
+            kl_weight=float(dllm_cfg.get("kl_weight", 0.0)),
+            chunk_size=dllm_cfg.get("loss_chunk_size", 1024),
         )
 
+    def _parse_block_config(self, dllm_cfg: dict) -> None:
+        """Read ``dllm.draft_window`` and either ``dllm.block_length`` or ``dllm.block_curriculum``."""
+        self.draft_window = _parse_draft_window(dllm_cfg)
+        self._stage_end_steps = []
+        self._stage_block_sizes = []
+        self._tokens_per_step = None
+        self._block_schedule = "fixed"
+        self._block_choices = ()
+        self._block_choice_seed = 42
+        self.block_size = int(dllm_cfg.get("block_length", 1))
+        curriculum = dllm_cfg.get("block_curriculum", None)
+        if curriculum is not None:
+            if dllm_cfg.get("block_length", None) is not None:
+                raise ValueError("Set either dllm.block_length or dllm.block_curriculum, not both.")
+            self.block_size = self._parse_block_curriculum(curriculum)
+
+    def _parse_block_curriculum(self, curriculum) -> int:
+        """Validate ``dllm.block_curriculum`` (token-budget stages or Uno-Plus staged/balanced choices).
+
+        For token-budget stages, block sizes must strictly increase and every stage must span at least one
+        optimizer step. For ``schedule: staged`` or ``schedule: balanced``, ``choices`` lists the block sizes.
+
+        Returns:
+            Initial diffusion block size for step 0.
+        """
+        schedule_raw = curriculum.get("schedule", None)
+        choices_raw = curriculum.get("choices", None)
+        if schedule_raw is not None or choices_raw is not None:
+            schedule_str = str(schedule_raw or "staged").lower()
+            if schedule_str not in ("staged", "balanced"):
+                raise ValueError(
+                    f"Unsupported dllm.block_curriculum.schedule {schedule_str!r}; expected 'staged' or 'balanced'."
+                )
+            choices = _parse_block_choices(choices_raw)
+            if not choices:
+                raise ValueError(f"dllm.block_curriculum.choices must be non-empty for schedule={schedule_str!r}.")
+            self._block_schedule = "staged" if schedule_str == "staged" else "balanced"
+            self._block_choices = choices
+            self._block_choice_seed = int(curriculum.get("choice_seed", 42))
+            return choices[0]
+
+        tokens_per_step = int(curriculum.get("tokens_per_step", 0))
+        if tokens_per_step <= 0:
+            raise ValueError("dllm.block_curriculum.tokens_per_step must be a positive integer.")
+        stages = curriculum.get("stages", None)
+        if not stages:
+            raise ValueError("dllm.block_curriculum.stages must be a non-empty list of {block_size, tokens}.")
+        cumulative_tokens, previous_end, previous_block = 0, 0, 0
+        for stage in stages:
+            block_size, tokens = int(stage.get("block_size", 0)), int(stage.get("tokens", 0))
+            if block_size <= 0 or tokens <= 0:
+                raise ValueError(f"Curriculum stage {stage} needs positive block_size and tokens.")
+            if block_size <= previous_block:
+                raise ValueError("Curriculum block sizes must be strictly increasing.")
+            cumulative_tokens += tokens
+            end_step = cumulative_tokens // tokens_per_step
+            if end_step <= previous_end:
+                raise ValueError(f"Curriculum stage block_size={block_size} is shorter than one step.")
+            self._stage_end_steps.append(end_step)
+            self._stage_block_sizes.append(block_size)
+            previous_end, previous_block = end_step, block_size
+        self._tokens_per_step = tokens_per_step
+        self._block_schedule = "token_budget"
+        return self._stage_block_sizes[0]
+
+    def _resolve_block_size(self, step: int, total_steps: int | None) -> int:
+        """Resolve the diffusion block size for zero-based optimizer ``step``."""
+        if self._block_schedule == "token_budget":
+            clamped = min(step, self._stage_end_steps[-1] - 1)
+            return self._stage_block_sizes[bisect.bisect_right(self._stage_end_steps, clamped)]
+        if self._block_schedule == "staged":
+            if total_steps is None or total_steps <= 0:
+                raise ValueError(
+                    "staged block-size scheduling requires positive total_steps (step_scheduler.max_steps)."
+                )
+            stage = min(step * len(self._block_choices) // int(total_steps), len(self._block_choices) - 1)
+            return self._block_choices[stage]
+        if self._block_schedule == "balanced":
+            cycle, offset = divmod(step, len(self._block_choices))
+            shuffled = list(self._block_choices)
+            random.Random(self._block_choice_seed + cycle).shuffle(shuffled)
+            return shuffled[offset]
+        return self.block_size
+
+    def _stage_reset_steps(self, total_steps: int | None) -> tuple[int, ...]:
+        """Return zero-based optimizer steps where later curriculum phases begin."""
+        if self._block_schedule == "token_budget":
+            return tuple(self._stage_end_steps[:-1])
+        if self._block_schedule == "staged":
+            num_phases = len(self._block_choices)
+            if total_steps is None or total_steps <= 0 or num_phases <= 1:
+                return ()
+            return tuple((phase * total_steps + num_phases - 1) // num_phases for phase in range(1, num_phases))
+        return ()
+
     def setup_extra(self, recipe) -> None:
-        """Validate Uno / Uno-Plus setup, resolve vocab noise range, and build optional aux heads."""
+        """Run the I-DLM checks, then check the adapter setup and the curriculum budget.
+
+        Uno has no mask token, so a missing ``dllm.mask_token_id`` gets a harmless placeholder (as the
+        block-diffusion recipe does) to satisfy the shared checks. The token-gated adapter needs a plain
+        LoRA ``peft:`` config without DoRA and ``tp_size == 1``. ``tokens_per_step`` must equal
+        ``step_scheduler.global_batch_size * dataset.seq_length`` or every stage boundary lands on the wrong
+        step; a ``max_steps`` other than the last stage's end step truncates the curriculum or trains past it
+        at the final block size.
+        """
         if recipe.mask_token_id is None:
             recipe.mask_token_id = 0
         super().setup_extra(recipe)
@@ -756,186 +804,28 @@ class UnoStrategy(IDLMStrategy):
             raise ValueError("Uno does not support DoRA (peft.use_dora must be false).")
         if getattr(recipe.distributed_config, "tp_size", 1) > 1:
             raise ValueError("Uno does not support tensor parallelism (tp_size must be 1).")
-
-        model = recipe.model_parts[0]
-        if self._uno_config.uno_plus:
-            self._vocab_noise_high = self._resolve_vocab_noise_high(recipe)
-
-        schedule = self._uno_config.block_schedule
-        if schedule.schedule == "token_budget":
-            seq_length = recipe.cfg.get("dataset.seq_length", None)
-            gbs = recipe.cfg.get("step_scheduler.global_batch_size", None)
-            if seq_length is not None and gbs is not None:
-                expected = int(gbs) * int(seq_length)
-                if schedule.tokens_per_step != expected:
-                    raise ValueError(
-                        f"dllm.block_curriculum.tokens_per_step={schedule.tokens_per_step} must equal "
-                        f"step_scheduler.global_batch_size * dataset.seq_length = {expected}."
-                    )
+        if self._block_schedule == "staged":
             max_steps = recipe.step_scheduler.max_steps
-            if max_steps is not None and max_steps != schedule.stage_end_steps[-1]:
-                logger.warning(
-                    "step_scheduler.max_steps=%d differs from the block curriculum's last stage end step %d.",
-                    max_steps,
-                    schedule.stage_end_steps[-1],
-                )
-        elif schedule.schedule == "staged":
-            total_steps = _resolve_total_steps(recipe.step_scheduler)
-            if total_steps is None or total_steps <= 0:
-                raise ValueError(
-                    "dllm.block_curriculum.schedule='staged' requires positive total steps (set step_scheduler.max_steps)."
-                )
-
-        if self._uno_config.uno_plus:
-            self._setup_aux_heads(recipe, model)
-        elif schedule.reset_optimizer_each_stage:
-            self._aux_state = UnoAuxTrainingState()
-            recipe.uno_aux_state = self._aux_state
-
-    def _setup_aux_heads(self, recipe, model: nn.Module) -> None:
-        """Build Uno-Plus rectifier/confidence heads, optimizers, and checkpoint export addon."""
-        lm_head = _selective_lm_head(model)
-        if lm_head is None:
+            if max_steps is None or int(max_steps) <= 0:
+                raise ValueError("staged block-size scheduling requires positive step_scheduler.max_steps.")
+            return
+        if not self._stage_end_steps:
+            return
+        expected = int(recipe.cfg.get("step_scheduler.global_batch_size")) * int(recipe.cfg.get("dataset.seq_length"))
+        if self._tokens_per_step != expected:
             raise ValueError(
-                "Uno-Plus rectifier and confidence heads require a causal LM exposing lm_head and "
-                "supporting logits_to_keep + output_hidden_states."
+                f"dllm.block_curriculum.tokens_per_step={self._tokens_per_step} must equal "
+                f"step_scheduler.global_batch_size * dataset.seq_length = {expected}."
             )
-        lm_weight = cast(torch.Tensor, lm_head.weight)
-        vocab_size, hidden_size = int(lm_weight.shape[0]), int(lm_weight.shape[1])
-        device: torch.device = recipe.dist_env.device
-        # Keep auxiliary head master weights in float32 (matching LoRA master weights).
-        master_dtype = torch.float32
-
-        rectifier = self._uno_config.rectifier.build(
-            vocab_size=vocab_size,
-            hidden_size=hidden_size,
-            device=device,
-            dtype=master_dtype,
-        )
-        rectifier_rank = self._uno_config.rectifier.rank if rectifier is not None else 0
-        confidence_head = self._uno_config.confidence.build(
-            hidden_size=hidden_size,
-            rectifier_rank=rectifier_rank,
-            device=device,
-            dtype=master_dtype,
-        )
-        self._aux_heads = UnoAuxHeads(
-            rectifier=rectifier,
-            confidence_head=confidence_head,
-            vocab_size=vocab_size,
-            hidden_size=hidden_size,
-            rectifier_cfg=self._uno_config.rectifier,
-            confidence_cfg=self._uno_config.confidence,
-        )
-
-        aux_optimizers: list[torch.optim.Optimizer] = []
-        aux_lr_schedulers = None
-        if self._aux_heads.has_parameters():
-            aux_optimizers = recipe.cfg.optimizer.build(
-                self._aux_heads,
-                device_mesh=recipe.device_mesh,
-                is_peft=False,
+        if recipe.step_scheduler.max_steps != self._stage_end_steps[-1]:
+            logger.warning(
+                "step_scheduler.max_steps=%d differs from the block curriculum's last stage end step %d.",
+                recipe.step_scheduler.max_steps,
+                self._stage_end_steps[-1],
             )
-            lr_cfg = recipe.cfg.lr_scheduler
-            if lr_cfg is not None:
-                aux_lr_schedulers = lr_cfg.build(aux_optimizers, recipe.step_scheduler)
-
-        self._aux_state = UnoAuxTrainingState(
-            aux_heads=self._aux_heads,
-            optimizers=aux_optimizers,
-            lr_schedulers=aux_lr_schedulers,
-        )
-        recipe.uno_aux_state = self._aux_state
-        recipe.checkpointer.add_addon(UnoHeadsAddon(self._aux_heads))
-
-        logger.info(
-            "Uno-Plus auxiliary heads initialized: rectifier=%s(rank=%d), confidence=%s(alpha=%.3g, with_rectifier=%s)",
-            self._uno_config.rectifier.head_type,
-            rectifier_rank,
-            self._uno_config.confidence.enabled,
-            self._uno_config.confidence.alpha,
-            self._uno_config.confidence.with_rectifier,
-        )
-
-    @staticmethod
-    def _resolve_vocab_noise_high(recipe) -> int | None:
-        """Resolve uniform noise upper bound from tokenizer or model config without a device sync."""
-        tokenizer = recipe.tokenizer
-        # The Uno-Plus reference draws from the tokenizer's full length, added tokens included.
-        if tokenizer is not None and len(tokenizer) > 0:
-            return len(tokenizer)
-        if recipe.model_parts:
-            model_cfg = cast(_ConfigWithVocabSize | None, unwrap_ddp_model(recipe.model_parts[0]).config)
-            if model_cfg is not None and model_cfg.vocab_size is not None and int(model_cfg.vocab_size) > 0:
-                return int(model_cfg.vocab_size)
-        return None
-
-    def extra_model_parts(self) -> list[nn.Module]:
-        return [self._aux_heads] if self._aux_heads is not None else []
-
-    def sync_extra_gradients(self, recipe) -> None:
-        if self._aux_state is None or self._aux_heads is None:
-            return
-        dp_size = int(recipe._get_dp_group_size(include_cp=True))
-        if dp_size <= 1:
-            return
-        dp_group = recipe._get_dp_group(include_cp=True)
-        self._aux_state.sync_gradients(dp_group, dp_size)
-
-    def step_extra_optimizers(self) -> None:
-        if self._aux_state is None:
-            return
-        for opt in self._aux_state.optimizers:
-            opt.step()
-            opt.zero_grad()
-        if self._aux_state.lr_schedulers is not None:
-            for sched in self._aux_state.lr_schedulers:
-                sched.step(1)
-
-    def on_step_begin(self, recipe) -> None:
-        """Reset optimizer moments and LR warmup when crossing a staged curriculum boundary."""
-        schedule = self._uno_config.block_schedule
-        if not schedule.reset_optimizer_each_stage:
-            return
-        step_scheduler = recipe.step_scheduler
-        if step_scheduler is None:
-            return
-        step = int(step_scheduler.step)
-        total_steps = _resolve_total_steps(step_scheduler)
-        phase_starts = schedule.phase_start_steps(total_steps)
-        if step not in phase_starts:
-            return
-        if self._aux_state is not None and self._aux_state.last_reset_step == step:
-            return
-
-        opt_cfg = recipe.cfg.optimizer
-        new_optimizers = opt_cfg.build(
-            recipe.model_parts[0],
-            device_mesh=recipe.device_mesh,
-            is_peft=recipe.peft_config is not None,
-        )
-        lr_cfg = recipe.cfg.lr_scheduler
-        new_schedulers = lr_cfg.build(new_optimizers, step_scheduler) if lr_cfg is not None else None
-        recipe.untrack_state("optimizer", "lr_scheduler")
-        recipe.optimizer = new_optimizers
-        recipe.lr_scheduler = new_schedulers
-
-        if self._aux_state is not None:
-            if self._aux_heads is not None and self._aux_heads.has_parameters():
-                self._aux_state.optimizers = opt_cfg.build(
-                    self._aux_heads,
-                    device_mesh=recipe.device_mesh,
-                    is_peft=False,
-                )
-                self._aux_state.lr_schedulers = (
-                    lr_cfg.build(self._aux_state.optimizers, step_scheduler) if lr_cfg is not None else None
-                )
-            self._aux_state.last_reset_step = step
-
-        logger.info("Uno stage-wise reset: rebuilt optimizer and LR scheduler at step %d", step)
 
     def pre_step(self, recipe, batches) -> tuple[int, int]:
-        """Pick the scheduled block size for this step, then corrupt every microbatch.
+        """Pick the curriculum block size for this step, then corrupt every microbatch.
 
         Args:
             recipe: The dLLM recipe (reads ``step_scheduler.step`` and ``_apply_corruption``).
@@ -946,30 +836,21 @@ class UnoStrategy(IDLMStrategy):
         Returns:
             ``(num_noise_tokens, num_supervised_tokens)`` raw local counts.
         """
-        schedule = self._uno_config.block_schedule
-        if schedule.schedule != "fixed":
-            step_scheduler = recipe.step_scheduler
-            step = int(step_scheduler.step)
-            total_steps = _resolve_total_steps(step_scheduler)
-            block_size = schedule.select_block_size(step, total_steps=total_steps)
+        if self._block_schedule != "fixed":
+            step = int(recipe.step_scheduler.step)
+            total_steps = (
+                int(recipe.step_scheduler.max_steps)
+                if self._block_schedule == "staged" and recipe.step_scheduler.max_steps is not None
+                else None
+            )
+            block_size = self._resolve_block_size(step, total_steps)
             if block_size != self.block_size:
-                logger.info(
-                    "Uno block-size schedule (%s): step %d uses block_size=%d", schedule.schedule, step, block_size
-                )
+                logger.info("Uno block-size curriculum: step %d uses block_size=%d", step, block_size)
             self.block_size = block_size
-
-        # Plain Uno follows the released Uno recipe: ids from [0, max(input_ids) + 1) of the microbatch.
-        resolved_vocab = None
-        if self._uno_config.uno_plus:
-            resolved_vocab = self._vocab_noise_high
-            if resolved_vocab is None:
-                resolved_vocab = self._resolve_vocab_noise_high(recipe)
-
         num_noise = 0
         num_supervised = 0
-        num_pairs = 0
         for microbatch_idx, batch in enumerate(batches):
-            self._noise_high = resolved_vocab if resolved_vocab is not None else int(batch["input_ids"].max()) + 1
+            self._noise_high = self._noise_high_for(batch["input_ids"])
             noisy_input_ids, noise_mask, p_mask = recipe._apply_corruption(
                 batch["input_ids"], batch["loss_mask"], microbatch_idx=microbatch_idx
             )
@@ -979,19 +860,16 @@ class UnoStrategy(IDLMStrategy):
             batch["_clean_input_ids"] = batch["input_ids"].clone()
             num_noise += int(noise_mask.sum().item())
             num_supervised += int(batch["loss_mask"].sum().item())
-            if self._uno_config.confidence.enabled:
-                supervised = noise_mask.bool()
-                if "attention_mask" in batch:
-                    supervised = supervised & batch["attention_mask"].bool()
-                num_pairs += int((supervised[:, :-1] & supervised[:, 1:]).sum().item())
-        if self._uno_config.confidence.enabled:
-            self._num_confidence_tokens = int(recipe._dp_allreduce(torch.tensor(num_pairs)).item())
         return num_noise, num_supervised
+
+    def _noise_high_for(self, input_ids: torch.Tensor) -> int:
+        """Exclusive upper bound of the replacement ids: ``max(input_ids) + 1`` over the microbatch."""
+        return int(input_ids.max()) + 1
 
     def apply_corruption(
         self, input_ids, loss_mask, mask_token_id, *, eps, block_size, half_life_ratio, generator=None
     ):
-        """Replace every supervised token with a uniform random id in ``[0, _noise_high)``.
+        """Replace every supervised token with a uniform random id in ``[0, max(microbatch) + 1)``.
 
         ``mask_token_id``, ``eps``, ``block_size`` and ``half_life_ratio`` are unused: Uno noise has rate 1 and
         no mask token.
@@ -1011,128 +889,210 @@ class UnoStrategy(IDLMStrategy):
         )
 
     def _forward_context(
-        self,
-        model: nn.Module,
-        noisy_input_ids: torch.Tensor,
-        *,
-        noise_mask: torch.Tensor | None = None,
+        self, model: nn.Module, noisy_input_ids: torch.Tensor, noise_mask: torch.Tensor
     ) -> AbstractContextManager:
-        """Gate the LoRA adapter on for ``x_t`` (whole copy in plain Uno, supervised tokens in Uno-Plus).
+        """Gate the LoRA adapter on for the ``x_t`` half of the ``[x_t | x_0]`` sequence.
 
         Args:
             model: The LoRA-patched model part.
             noisy_input_ids: Tensor of shape [batch, sequence] holding the ``x_t`` copy.
-            noise_mask: Optional bool Tensor of shape [batch, sequence] marking supervised response
-                tokens. Used when Uno-Plus heads are enabled so prompt tokens in ``x_t`` run on the
-                frozen base model.
+            noise_mask: Unused; Uno gates the whole ``x_t`` copy.
 
         Returns:
             :func:`lora_token_gate` context with a bool gate of shape [batch, 2 * sequence].
         """
-        # Plain Uno follows the released Uno recipe: the adapter is on for the whole x_t copy.
-        if noise_mask is not None and self._uno_config.uno_plus:
-            noisy_half = noise_mask.bool()
-        else:
-            noisy_half = torch.ones_like(noisy_input_ids, dtype=torch.bool)
+        noisy_half = torch.ones_like(noisy_input_ids, dtype=torch.bool)
         gate = torch.cat([noisy_half, torch.zeros_like(noisy_half)], dim=1)
         return lora_token_gate(model, gate)
 
-    def _forward_loss(
+    def _compute_loss(
         self,
         recipe,
-        *,
-        model_inputs: IDLMModelInputs,
+        logits: torch.Tensor,
         clean_input_ids: torch.Tensor,
         noise_mask: torch.Tensor,
         valid_mask: torch.Tensor,
+        *,
+        seq_len: int,
         num_diffusion_tokens: int,
     ) -> DLLMLossOutput:
-        """Project supervised rows in chunks when the model exposes its final hidden states."""
-        model = recipe.model_parts[0]
-        seq_len = clean_input_ids.size(1)
-        lm_head = _selective_lm_head(model)
-        if lm_head is None:
-            if self._aux_heads is not None:
-                raise RuntimeError(
-                    "Uno-Plus auxiliary heads require selective hidden-state projection with UnoDistillLoss."
-                )
-            out = model(**model_inputs)
-            logits = out if torch.is_tensor(out) else out.logits
-            return recipe.dllm_loss_fn(
-                logits, noise_mask, valid_mask, seq_len=seq_len, num_diffusion_tokens=num_diffusion_tokens
-            )
-
-        rectifier = self._aux_heads.rectifier if self._aux_heads is not None else None
-        confidence_head = self._aux_heads.confidence_head if self._aux_heads is not None else None
-
-        out = model(**model_inputs, logits_to_keep=1, output_hidden_states=True)
-        hidden_states = get_final_hidden_states(out)
-        del out
-        if hidden_states is None:
-            raise RuntimeError("Model forward with output_hidden_states=True returned no hidden_states.")
-
-        # Materialize each FSDP2 parameter once for all projection chunks.
-        lm_weight = _full_tensor(lm_head.weight)
-        bias = cast(torch.Tensor | None, lm_head.bias)
-        lm_bias = _full_tensor(bias) if bias is not None else None
-        hidden_out = recipe.dllm_loss_fn.forward_from_hidden(
-            hidden_states,
-            lm_weight=lm_weight,
-            lm_bias=lm_bias,
-            clean_input_ids=clean_input_ids,
-            answer_mask=noise_mask,
-            valid_mask=valid_mask,
-            seq_len=seq_len,
-            block_size=self.block_size,
-            num_diffusion_tokens=num_diffusion_tokens,
-            rectifier=rectifier,
-            confidence_head=confidence_head,
-            num_confidence_tokens=self._num_confidence_tokens,
-            confidence_alpha=self._uno_config.confidence.alpha,
-            confidence_with_rectifier=self._uno_config.confidence.with_rectifier,
-            confidence_detach_features=self._uno_config.confidence.detach_features,
+        return recipe.dllm_loss_fn(
+            logits, noise_mask, valid_mask, seq_len=seq_len, num_diffusion_tokens=num_diffusion_tokens
         )
-        self._accept_sum_buffer.append(hidden_out.accept_sum_per_pos)
-        self._accept_count_buffer.append(hidden_out.accept_count_per_pos)
-        totals = hidden_out.metric_sums.copy()
-        if hidden_out.confidence_loss is not None:
-            totals["confidence_loss"] = hidden_out.confidence_loss
-        self._metric_sums.append(totals)
-        return hidden_out.loss_output
 
-    def collect_step_metrics(self, recipe) -> dict[str, float]:
-        """Reduce per-position acceptance, sample-level recall and token-level confidence metrics."""
-        metrics: dict[str, float] = {"uno_block_size": float(self.block_size)}
-        if self._accept_sum_buffer:
-            accept_sum = recipe._dp_allreduce(torch.stack(self._accept_sum_buffer).sum(dim=0), include_cp=True)
-            accept_count = recipe._dp_allreduce(torch.stack(self._accept_count_buffer).sum(dim=0), include_cp=True)
-            total_count = float(accept_count.sum().item())
-            if total_count > 0.0:
-                metrics["uno_accept_proxy_mean"] = float(accept_sum.sum().item()) / total_count
-                pos_means = (accept_sum / accept_count.clamp_min(1.0)).float()
-                valid_pos = accept_count > 0.0
-                for k, (val, is_valid) in enumerate(zip(pos_means.tolist(), valid_pos.tolist(), strict=True)):
-                    if is_valid:
-                        metrics[f"uno_accept_proxy_pos_{k}"] = float(val)
-                if bool(valid_pos.all().item()):
-                    metrics["uno_tau"] = float(1.0 + pos_means.cumprod(dim=0).sum().item())
-        if self._metric_sums:
-            names = tuple(self._metric_sums[0])
-            local = torch.stack([torch.stack([row[name] for name in names]) for row in self._metric_sums]).sum(0)
-            totals = dict(zip(names, recipe._dp_allreduce(local, include_cp=True).tolist(), strict=True))
-            metrics["uno_recall_at_16"] = totals.pop("recall_sum") / max(totals.pop("sample_count"), 1)
-            if "confidence_loss" in totals:
-                # The loss already uses the step-wide denominator computed in pre_step.
-                metrics["uno_confidence_loss"] = totals.pop("confidence_loss")
-                pairs = max(totals.pop("pair_count"), 1)
-                metrics.update({f"uno_{name}": value / pairs for name, value in totals.items()})
-        self.clear_step_metrics()
-        return metrics
 
-    def clear_step_metrics(self) -> None:
-        self._accept_sum_buffer.clear()
-        self._accept_count_buffer.clear()
-        self._metric_sums.clear()
+class UnoPlusStrategy(UnoStrategy):
+    """Strategy for Uno-Plus adapter training (https://github.com/MBZUAI-IFM/uno-plus).
+
+    Uno-Plus trains the Uno adapter together with a causal rectifier and a confidence head
+    (:class:`UnoPlusHeads`), following the Uno-Plus reference trainer (``xllm/training/dense.py``).
+    It differs from :class:`UnoStrategy` as follows:
+
+    - The adapter is gated on for the noisy response tokens only; prompt tokens in ``x_t`` run the base path.
+    - Replacement tokens are drawn uniformly from the full vocabulary.
+    - The rectifier correction is added to the draft logits at position ``i`` when token ``i + 1`` is supervised
+      and ``i`` is not the last position of its block. The confidence head learns ``1 - TV / 2`` on the rows whose
+      next token is supervised. See :class:`UnoPlusDistillLoss`.
+    - The optimizer state and the LR schedule, warmup included, restart at every block-curriculum stage.
+    - Losses are per-microbatch means, averaged over microbatches and data-parallel ranks.
+
+    The heads are attached to the model as ``uno_plus_heads`` (sharded like the model under FSDP2), so they are
+    trained, clipped and checkpointed with the adapter. ``draft_acc_k{k}`` logs the acceptance probability
+    ``1 - TV / 2`` at block offset ``k - 1``.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.heads: UnoPlusHeads | None = None
+        self._rectifier_rank = 256
+        self._rectifier_type: Literal["vanilla", "gated"] = "vanilla"
+        self._confidence_with_rectifier = True
+        self._detach_confidence_features = True
+        self._reset_optimizer_each_stage = True
+        self._num_microbatches = 1
+        self._last_restart_step: int | None = None
+        self._lm_head_input: torch.Tensor | None = None
+
+    def create_loss_fn(self, dllm_cfg: dict) -> nn.Module:
+        self._parse_block_config(dllm_cfg)
+        self._rectifier_rank = int(dllm_cfg.get("rectifier_rank", 256))
+        rectifier_type_raw = str(dllm_cfg.get("rectifier_type", "vanilla")).lower()
+        if rectifier_type_raw == "vanilla":
+            self._rectifier_type = "vanilla"
+        elif rectifier_type_raw == "gated":
+            self._rectifier_type = "gated"
+        else:
+            raise ValueError(f"Unsupported dllm.rectifier_type {rectifier_type_raw!r}; expected 'vanilla' or 'gated'.")
+        self._confidence_with_rectifier = bool(dllm_cfg.get("confidence_with_rectifier", True))
+        self._detach_confidence_features = bool(dllm_cfg.get("detach_confidence_features", True))
+        curriculum = dllm_cfg.get("block_curriculum", None)
+        self._reset_optimizer_each_stage = (
+            bool(curriculum.get("reset_optimizer_each_stage", True)) if curriculum is not None else True
+        )
+        return UnoPlusDistillLoss(
+            confidence_weight=float(dllm_cfg.get("confidence_weight", 1.0)),
+            chunk_size=dllm_cfg.get("loss_chunk_size", 1024),
+        )
+
+    def setup_extra(self, recipe) -> None:
+        """Run the Uno checks, then attach the heads to the model and add them to the optimizer."""
+        super().setup_extra(recipe)
+        model = recipe.model_parts[0]
+        config = model.config
+        self.heads = UnoPlusHeads(
+            config.vocab_size,
+            config.hidden_size,
+            self._rectifier_rank,
+            seed=int(recipe.cfg.get("seed", 42)),
+            rectifier_type=self._rectifier_type,
+            confidence_with_rectifier=self._confidence_with_rectifier,
+            detach_confidence_features=self._detach_confidence_features,
+        ).to(recipe.dist_env.device)
+        trained = next(p for p in model.parameters() if p.requires_grad)
+        if isinstance(trained, DTensor):
+            fully_shard(self.heads, mesh=trained.device_mesh, mp_policy=recipe.distributed_config.mp_policy)
+        model.uno_plus_heads = self.heads
+        recipe.optimizer[0].add_param_group({"params": list(self.heads.parameters())})
+        for scheduler in recipe.lr_scheduler or []:
+            scheduler.step(0)  # sets the scheduled LR on the new group too
+
+    def checkpoint_addons(self) -> list[CheckpointAddon]:
+        """Export standalone Uno-Plus rectifier and confidence files alongside the PEFT adapter."""
+        return [UnoPlusHeadsAddon(self.heads)] if self.heads is not None else []
+
+    def pre_step(self, recipe, batches) -> tuple[int, int]:
+        """Restart the optimizer at a curriculum stage boundary, then pick the block size and corrupt."""
+        step = int(recipe.step_scheduler.step)
+        total_steps = (
+            int(recipe.step_scheduler.max_steps)
+            if self._block_schedule == "staged" and recipe.step_scheduler.max_steps is not None
+            else None
+        )
+        if (
+            self._reset_optimizer_each_stage
+            and step in self._stage_reset_steps(total_steps)
+            and step != self._last_restart_step
+        ):
+            logger.info("Uno-Plus: restarting the optimizer state and LR schedule at step %d", step)
+            for optimizer in recipe.optimizer:
+                optimizer.state.clear()
+            for scheduler in recipe.lr_scheduler or []:
+                scheduler.num_steps = 0
+                scheduler.step(0)
+            self._last_restart_step = step
+        self._num_microbatches = len(batches)
+        return super().pre_step(recipe, batches)
+
+    def _noise_high_for(self, input_ids: torch.Tensor) -> int:
+        """Exclusive upper bound of the replacement ids: the vocabulary size.
+
+        Args:
+            input_ids: Unused; Tensor of shape [batch, sequence].
+        """
+        return self.heads.markov_w1.num_embeddings
+
+    def _forward_context(
+        self, model: nn.Module, noisy_input_ids: torch.Tensor, noise_mask: torch.Tensor
+    ) -> AbstractContextManager:
+        """Gate the adapter on for the noisy response tokens and capture the LM-head input for the heads.
+
+        Args:
+            model: The LoRA-patched model part.
+            noisy_input_ids: Tensor of shape [batch, sequence] holding the ``x_t`` copy.
+            noise_mask: Bool Tensor of shape [batch, sequence] marking the corrupted response tokens of ``x_t``.
+
+        Returns:
+            A context covering the forward and backward that installs the gate of shape [batch, 2 * sequence]
+            and the LM-head input hook.
+        """
+        stack = ExitStack()
+        stack.enter_context(lora_token_gate(model, torch.cat([noise_mask, torch.zeros_like(noise_mask)], dim=1)))
+        handle = model.get_output_embeddings().register_forward_pre_hook(self._capture_lm_head_input)
+        stack.callback(handle.remove)
+        return stack
+
+    def _capture_lm_head_input(self, module: nn.Module, args: tuple[torch.Tensor, ...]) -> None:
+        """Forward pre-hook on the LM head.
+
+        Args:
+            module: The LM head.
+            args: Its positional inputs; ``args[0]`` is the final normalized hidden state, Tensor of shape
+                [batch, 2 * sequence, hidden].
+        """
+        self._lm_head_input = args[0]
+
+    def _compute_loss(
+        self,
+        recipe,
+        logits: torch.Tensor,
+        clean_input_ids: torch.Tensor,
+        noise_mask: torch.Tensor,
+        valid_mask: torch.Tensor,
+        *,
+        seq_len: int,
+        num_diffusion_tokens: int,
+    ) -> DLLMLossOutput:
+        """Select the response rows of both halves and score them with :class:`UnoPlusDistillLoss`.
+
+        Args and return value as in :meth:`IDLMStrategy._compute_loss`; ``num_diffusion_tokens`` is unused
+        because Uno-Plus averages over each microbatch's own response rows.
+        """
+        rows = noise_mask.bool() & valid_mask.bool()
+        next_supervised = torch.nn.functional.pad(rows[:, 1:], (0, 1))[rows]
+        block_positions = (torch.arange(seq_len, device=rows.device) % self.block_size).expand_as(rows)[rows]
+        correction, confidence_logits = self.heads(self._lm_head_input[:, :seq_len][rows], clean_input_ids[rows])
+        self._lm_head_input = None
+        return recipe.dllm_loss_fn(
+            logits[:, :seq_len][rows],
+            logits[:, seq_len:][rows].detach(),
+            correction,
+            next_supervised & (block_positions != self.block_size - 1),
+            confidence_logits,
+            next_supervised,
+            block_positions,
+            block_size=self.block_size,
+            loss_scale=1.0 / (self._num_microbatches * recipe._get_dp_group_size(include_cp=True)),
+        )
 
 
 class DFlashStrategy(DLLMStrategy):
@@ -1797,6 +1757,7 @@ DLLM_STRATEGIES: Dict[str, type] = {
     "hybrid": HybridStrategy,
     "idlm": IDLMStrategy,
     "uno": UnoStrategy,
+    "uno_plus": UnoPlusStrategy,
     "dflash": DFlashStrategy,
     "block_diffusion": BlockDiffusionStrategy,
 }
