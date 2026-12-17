@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import pickle
+
 import pytest
 import torch
 from datasets import Dataset
@@ -229,3 +231,11 @@ def test_tiny_t5_forward_loss():
     loss.backward()
     grads = [p.grad for p in model.parameters() if p.grad is not None]
     assert len(grads) > 0
+
+
+def test_make_seq2seq_dataset_pickle_roundtrip():
+    tok = DummyTokenizer()
+    ds = make_seq2seq_dataset(tok)
+    restored = pickle.loads(pickle.dumps(ds))  # noqa: S301
+    assert len(restored) == len(ds)
+    assert restored[0] == ds[0]
