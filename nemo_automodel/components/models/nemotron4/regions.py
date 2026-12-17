@@ -187,17 +187,69 @@ def output_only_region(chain: Chain, pullback: Chain) -> Chain:
     return region
 
 
-def _mix(stacked: torch.Tensor, logit: torch.Tensor) -> torch.Tensor:
-    """Weighted mix of the FP32 streams [..., num_streams, hidden] with the weights ``sigmoid(logit)``."""
-    return (stacked * torch.sigmoid(logit.float()).unsqueeze(-1)).sum(-2)
+def eager_input_only_region(chain: Chain) -> Chain:
+    """``input_only_region`` without compilation: the same autograd node around the chain run as written."""
+    pullback = lru_cache(partial(chain_pullback, chain))
+
+    def region(*inputs: torch.Tensor) -> torch.Tensor | tuple[torch.Tensor, ...]:
+        return InputOnlyRegion.apply(chain, pullback, *inputs)
+
+    return region
 
 
-def _written(
-    stacked: torch.Tensor, update: torch.Tensor, write_logit: torch.Tensor, retention: torch.Tensor
-) -> torch.Tensor:
-    """Retention and write on the FP32 streams [..., num_streams, hidden], with the gains ``2 * sigmoid(logit)``."""
-    write = 2.0 * torch.sigmoid(write_logit.float())
+def _mix(stacked: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+    """Weighted mix of the FP32 streams [..., num_streams, hidden] with the FP32 weights [num_streams]."""
+    return (stacked * weights.unsqueeze(-1)).sum(-2)
+
+
+def _written(stacked: torch.Tensor, update: torch.Tensor, write: torch.Tensor, retention: torch.Tensor) -> torch.Tensor:
+    """Retention and write on the FP32 streams [..., num_streams, hidden], with FP32 factors [num_streams]."""
     return stacked * retention.unsqueeze(-1) + update.float().unsqueeze(-2) * write.unsqueeze(-1)
+
+
+def read_chain(streams: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+    """Read one hidden-width tensor from the streams: FP32 mix with FP32 weights, rounded once.
+
+    Args:
+        streams: Tensor of shape [batch, sequence, num_streams * hidden].
+        weights: FP32 tensor of shape [num_streams]; the read weights.
+
+    Returns:
+        Tensor of shape [batch, sequence, hidden] in the dtype of ``streams``.
+    """
+    stacked = streams.unflatten(-1, (weights.shape[0], -1)).float()
+    return _mix(stacked, weights.float()).to(streams.dtype)
+
+
+def write_factors_chain(
+    streams: torch.Tensor, update: torch.Tensor, write: torch.Tensor, retention: torch.Tensor
+) -> torch.Tensor:
+    """Scale every stream by its retention and add the branch output with the stream's write gain.
+
+    The streams are taken to FP32 and the factors stay FP32, so a retention just below one is not rounded to
+    one on the grid of the streams; the result is rounded once.
+
+    Args:
+        streams: Tensor of shape [batch, sequence, num_streams * hidden].
+        update: Tensor of shape [batch, sequence, hidden]; the branch output.
+        write: FP32 tensor of shape [num_streams]; the write gains.
+        retention: FP32 tensor of shape [num_streams]; the retention factors.
+
+    Returns:
+        Tensor with the shape and dtype of ``streams``.
+    """
+    stacked = streams.unflatten(-1, (write.shape[0], -1)).float()
+    return _written(stacked, update, write.float(), retention.float()).to(streams.dtype).flatten(-2)
+
+
+def _read_weights(logit: torch.Tensor) -> torch.Tensor:
+    """Read weights ``sigmoid(logit)`` in FP32."""
+    return torch.sigmoid(logit.float())
+
+
+def _write_gains(write_logit: torch.Tensor) -> torch.Tensor:
+    """Write gains ``2 * sigmoid(logit)`` in FP32."""
+    return 2.0 * torch.sigmoid(write_logit.float())
 
 
 def read_norm_chain(streams: torch.Tensor, logit: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
@@ -214,7 +266,7 @@ def read_norm_chain(streams: torch.Tensor, logit: torch.Tensor, weight: torch.Te
         (the streams can be FP32 with ``residual_in_fp32``).
     """
     stacked = streams.unflatten(-1, (logit.shape[0], -1)).float()
-    mixed = _mix(stacked, logit)
+    mixed = _mix(stacked, _read_weights(logit))
     normed = mixed * torch.rsqrt(mixed.square().mean(-1, keepdim=True) + eps) * weight.float()
     return normed.to(weight.dtype)
 
@@ -231,7 +283,7 @@ def read_pair_norm_chain(
     stacked = streams.unflatten(-1, (first_logit.shape[0], -1)).float()
     outputs = []
     for logit, weight in ((first_logit, first_weight), (second_logit, second_weight)):
-        mixed = _mix(stacked, logit)
+        mixed = _mix(stacked, _read_weights(logit))
         normed = mixed * torch.rsqrt(mixed.square().mean(-1, keepdim=True) + eps) * weight.float()
         outputs.append(normed.to(weight.dtype))
     return outputs[0], outputs[1]
@@ -262,7 +314,7 @@ def write_chain(
         Tensor with the shape and dtype of ``streams``.
     """
     stacked = streams.unflatten(-1, (write_logit.shape[0], -1)).float()
-    written = _written(stacked, update, write_logit, _retention(retention_logit, max_forget))
+    written = _written(stacked, update, _write_gains(write_logit), _retention(retention_logit, max_forget))
     return written.to(streams.dtype).flatten(-2)
 
 
@@ -282,8 +334,10 @@ def write_read_norm_chain(
         The written streams in the dtype of ``streams`` and the normed read in the dtype of ``weight``.
     """
     stacked = streams.unflatten(-1, (write_logit.shape[0], -1)).float()
-    written = _written(stacked, update, write_logit, _retention(retention_logit, max_forget)).to(streams.dtype)
-    mixed = _mix(written.float(), read_logit)
+    written = _written(stacked, update, _write_gains(write_logit), _retention(retention_logit, max_forget)).to(
+        streams.dtype
+    )
+    mixed = _mix(written.float(), _read_weights(read_logit))
     normed = mixed * torch.rsqrt(mixed.square().mean(-1, keepdim=True) + eps) * weight.float()
     return written.flatten(-2), normed.to(weight.dtype)
 

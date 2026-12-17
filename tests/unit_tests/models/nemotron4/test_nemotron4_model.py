@@ -2200,6 +2200,51 @@ def test_region_chains_compute_the_eager_modules() -> None:
     torch.testing.assert_close(grouped.flatten(-2), gated_norm(hidden, gate))
 
 
+def test_eager_stream_read_and_write_use_fp32_factors_on_bf16_streams() -> None:
+    """BF16 streams are read and written with FP32 factors and one rounding, as the training code does."""
+    from nemo_automodel.components.models.nemotron4 import layers, regions
+
+    generator = torch.Generator().manual_seed(11)
+    num_streams, hidden = 4, 64
+    streams = torch.randn(2, 16, num_streams * hidden, generator=generator).to(torch.bfloat16)
+    update = torch.randn(2, 16, hidden, generator=generator).to(torch.bfloat16)
+    # 0.999 lies between the BF16 values 1 - 1/256 and 1: rounded to the stream dtype it is 1.0.
+    retention = torch.full((num_streams,), 0.999)
+    write = torch.tensor([0.37, 1.21, 0.83, 1.64])
+    weights = torch.tensor([0.71, 0.13, 0.52, 0.94])
+
+    # The formula in float64, rounded once to the stream dtype.
+    stacked = streams.double().unflatten(-1, (num_streams, hidden))
+    written = stacked * retention.double()[:, None] + update.double()[..., None, :] * write.double()[:, None]
+    expected_streams = written.flatten(-2).to(torch.bfloat16)
+    expected_read = (stacked * weights.double()[:, None]).sum(-2).to(torch.bfloat16)
+
+    def differing(actual: torch.Tensor, expected: torch.Tensor) -> float:
+        assert actual.dtype == expected.dtype and actual.shape == expected.shape
+        return (actual != expected).float().mean().item()
+
+    # FP32 arithmetic reaches another BF16 value than float64 only next to a rounding boundary.
+    assert differing(layers.write_streams(streams, update, write, retention), expected_streams) < 1e-3
+    assert differing(layers.read_streams(streams, weights), expected_read) < 1e-3
+    # The same function as the write chain that compile_hc compiles.
+    retention_logit = -torch.logit((1.0 - retention) / 0.1)
+    assert torch.equal(
+        layers.write_streams(streams, update, write, retention),
+        regions.write_chain(streams, update, torch.logit(write / 2.0), retention_logit, 0.1),
+    )
+
+    # Gradients of the factors against float64 autograd on the formula.
+    # A probe of BF16 values: the gradient that reaches the chain is not rounded.
+    probe = torch.randn(2, 16, num_streams * hidden, generator=generator).to(torch.bfloat16).float()
+    factors = [value.clone().requires_grad_() for value in (write, retention)]
+    (layers.write_streams(streams, update, *factors).float() * probe).sum().backward()
+    oracle = [value.double().requires_grad_() for value in (write, retention)]
+    formula = stacked * oracle[1][:, None] + update.double()[..., None, :] * oracle[0][:, None]
+    (formula.flatten(-2) * probe.double()).sum().backward()
+    for factor, reference in zip(factors, oracle, strict=True):
+        torch.testing.assert_close(factor.grad.double(), reference.grad, rtol=1e-4, atol=1e-4)
+
+
 def test_logits_handed_to_a_region_keep_output_hooks_off_the_parameters() -> None:
     """FSDP hooks every module output for the backward pass; the hooks must not collect on the logit parameters."""
     from nemo_automodel.components.models.nemotron4 import layers

@@ -30,11 +30,21 @@ from nemo_automodel.components.models.nemotron4.config import LayerType, Nemotro
 from nemo_automodel.components.models.nemotron4.cp import gather_sequence
 from nemo_automodel.components.models.nemotron4.gdp import Nemotron4GDPMixer, Nemotron4PackedRows
 from nemo_automodel.components.models.nemotron4.moe import Nemotron4MLP, Nemotron4MoE
-from nemo_automodel.components.models.nemotron4.regions import StreamRegions, stream_regions
+from nemo_automodel.components.models.nemotron4.regions import (
+    StreamRegions,
+    eager_input_only_region,
+    read_chain,
+    stream_regions,
+    write_factors_chain,
+)
 from nemo_automodel.components.models.qwen3_8_flash_next.fa4_qsa import fa4_sparse_gqa_attention
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.megatron.moe_utils import MoEAuxLossAutoScaler
 
+# The stream arithmetic of the blocks without ``BackendConfig.compile_hc``: the FP32 chains of the compiled
+# regions, run as written. The node keeps its inputs and no FP32 tensor of the streams' size.
+_READ = eager_input_only_region(read_chain)
+_WRITE = eager_input_only_region(write_factors_chain)
 _ATTENTION_BACKENDS = ("sdpa", "fa4")
 # Queries the indexer scores at a time: the transient scores are [batch, chunk, sequence] in FP32, and those of
 # the indexer loss [batch, heads, chunk, sequence].
@@ -117,10 +127,10 @@ def read_streams(streams: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
         weights: FP32 tensor of shape [num_streams].
 
     Returns:
-        Tensor of shape [batch, sequence, hidden] in the dtype of ``streams``.
+        Tensor of shape [batch, sequence, hidden] in the dtype of ``streams``: the mix is computed in FP32 with
+        the FP32 weights and rounded once.
     """
-    stacked = streams.unflatten(-1, (weights.shape[0], -1))
-    return torch.matmul(weights.to(stacked.dtype), stacked)
+    return _READ(streams, weights)
 
 
 def write_streams(
@@ -130,17 +140,16 @@ def write_streams(
 
     Args:
         streams: Tensor of shape [batch, sequence, num_streams * hidden], stream-major along the last axis.
-        update: Tensor of shape [batch, sequence, hidden]; the branch output, cast to the dtype of ``streams``.
+        update: Tensor of shape [batch, sequence, hidden]; the branch output.
         write: FP32 tensor of shape [num_streams]; the write gains.
         retention: FP32 tensor of shape [num_streams]; the retention factors.
 
     Returns:
-        A new tensor with the shape and dtype of ``streams``: ``streams[i] * retention[i] + update * write[i]``.
+        A new tensor with the shape and dtype of ``streams``: ``streams[i] * retention[i] + update * write[i]``,
+        computed in FP32 with the FP32 factors and rounded once. A retention such as 0.999 lies between two
+        BF16 values and would act as 1.0 if it were rounded to the dtype of the streams first.
     """
-    stacked = streams.unflatten(-1, (write.shape[0], -1))
-    update = update.to(stacked.dtype).unsqueeze(-2)
-    stacked = stacked * retention.to(stacked.dtype).unsqueeze(-1)
-    return stacked.addcmul_(update, write.to(stacked.dtype).unsqueeze(-1)).flatten(-2)
+    return _WRITE(streams, update, write, retention)
 
 
 def block_stream_regions(config: Nemotron4TextConfig, backend: BackendConfig) -> StreamRegions | None:
