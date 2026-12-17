@@ -77,6 +77,13 @@ class NemoChonkForCausalLM(Nemotron4ForConditionalGeneration):
         )
         if self.backend.enable_hf_state_dict_adapter:
             self.state_dict_adapter = NemoChonkStateDictAdapter(config.text_config, keep_mtp=self.mtp is not None)
+        if config.mxfp8_projections:
+            logger.info(
+                "NemoChonk: the checkpoint is served with MXFP8 attention, indexer-query, MLP and shared-expert "
+                "projections; this implementation uses their stored BF16 weights in %s and does not read the "
+                "qscale_weight block scales.",
+                config.dtype,
+            )
         if config.fp8_indexer or config.fp8_kv_cache:
             logger.info(
                 "NemoChonk: the checkpoint is served with fp8_indexer=%s and fp8_kv_cache=%s; this implementation "

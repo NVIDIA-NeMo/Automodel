@@ -221,6 +221,46 @@ MTP = (*MTP, *(f"mtp_layers.0.{name}" for name in ("attention_norm.weight", *ATT
 E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
 
+# What the released Nano ``params.json`` changes besides sizes.
+NANO_QUANTIZATION = {
+    "qscheme_act": "BLOCK",
+    "qformat_weight": "fp8_e4m3",
+    "qdynamic_act": True,
+    "qscheme_weight": "BLOCK",
+    "use_ue8m0_for_qscales": True,
+    "block_size_out": 1,
+    "block_size_in": 32,
+    "quantize_kv_a": False,
+    "qformat_act": "fp8_e4m3",
+    "quantize_attn_projections": True,
+    "quantize_indexer_q_projection": True,
+}
+
+
+def test_nano_params_change_the_bias_space_the_decay_clamp_and_the_prediction_shortcut() -> None:
+    nano = copy.deepcopy(RELEASED_PARAMS)
+    nano["moe"]["router_bias_space"] = "score"
+    nano["gdp"]["decay"]["lower_bound"] = None
+    nano["mtp"]["shortcut_moe"] = True
+    nano["quantization"] = dict(NANO_QUANTIZATION)
+    config = config_dict_from_params(nano)
+    text, flash = config["text_config"], config_dict_from_params(RELEASED_PARAMS)
+    assert (text["moe_router_bias_space"], text["gdp_g_clamp_value"], text["moe_shortcut_disable_mtp"]) == (
+        "score",
+        None,
+        False,
+    )
+    assert flash["text_config"]["moe_shortcut_disable_mtp"] is True
+    assert (config["mxfp8_projections"], flash["mxfp8_projections"]) == (True, False)
+
+    # Only the OCP MXFP8 description is known: another block size, format or an extra field is an error.
+    for field, value in (("block_size_in", 16), ("qformat_weight", "fp4"), ("quantize_kv_a", True)):
+        with pytest.raises(NotImplementedError, match=field):
+            config_dict_from_params({**nano, "quantization": {**NANO_QUANTIZATION, field: value}})
+    with pytest.raises(ValueError, match="qformat_classif"):
+        config_dict_from_params({**nano, "quantization": {**NANO_QUANTIZATION, "qformat_classif": "fp8_e4m3"}})
+
+
 def released_names(experts: int) -> set[str]:
     """Names of the text tensors of a released file with the tiny pattern."""
     names = [*TOP_LEVEL, *MTP]

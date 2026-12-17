@@ -12,7 +12,7 @@ an unknown field or another value is an error.
 
 from __future__ import annotations
 
-from typing import Literal, TypeAlias, TypedDict
+from typing import Literal, NotRequired, TypeAlias, TypedDict
 
 from huggingface_hub.dataclasses import strict
 
@@ -97,6 +97,7 @@ class NemoChonkMtpParams(TypedDict):
     dspark: None
     is_moe: bool
     nope: str
+    shortcut_moe: NotRequired[bool]
     dsa: NemoChonkDsaParams
 
 
@@ -104,7 +105,7 @@ class NemoChonkGdpDecayParams(TypedDict):
     """``gdp.decay`` block."""
 
     activation: str
-    lower_bound: float
+    lower_bound: float | None
 
 
 class NemoChonkGdpParams(TypedDict):
@@ -149,6 +150,28 @@ class NemoChonkConvertedParams(TypedDict):
     PackMxfp4RoutedExperts: bool
 
 
+class NemoChonkQuantizationParams(TypedDict):
+    """``quantization`` block: the precision the checkpoint is served at, as OCP MXFP8.
+
+    A checkpoint with this block stores, next to the BF16 weight of every attention projection, indexer query
+    projection, MLP and shared-expert projection and of the prediction head's input projection, one FP32
+    power-of-two scale per 32 input columns (``qscale_weight``). The server rounds ``weight / scale`` to FP8
+    E4M3 with them and quantizes the inputs of those projections the same way.
+    """
+
+    qformat_weight: Literal["fp8_e4m3"]
+    qscheme_weight: Literal["BLOCK"]
+    block_size_out: Literal[1]
+    block_size_in: Literal[32]
+    use_ue8m0_for_qscales: Literal[True]
+    qformat_act: Literal["fp8_e4m3"]
+    qscheme_act: Literal["BLOCK"]
+    qdynamic_act: Literal[True]
+    quantize_attn_projections: Literal[True]
+    quantize_indexer_q_projection: Literal[True]
+    quantize_kv_a: Literal[False]
+
+
 class NemoChonkParams(TypedDict):
     """The released ``params.json``."""
 
@@ -187,6 +210,7 @@ class NemoChonkParams(TypedDict):
     unemb_logits_in_fp32: bool
     gdp: NemoChonkGdpParams
     residual: NemoChonkResidualParams
+    quantization: NotRequired[NemoChonkQuantizationParams]
     converted: NemoChonkConvertedParams
 
 
@@ -213,6 +237,7 @@ class NemoChonkConfigDict(TypedDict):
     quantization_config: NemoChonkQuantizationConfig
     fp8_indexer: bool
     fp8_kv_cache: bool
+    mxfp8_projections: bool
 
 
 # Top-level fields that must hold exactly this value. ``rope_theta`` is not read: ``nope`` turns the rotary
@@ -251,6 +276,20 @@ _REQUIRED_MOE: dict[str, ParamsScalar] = {
     "use_load_balancing_bias": True,
 }
 _REQUIRED_DSA: dict[str, ParamsScalar] = {"rope_head_dim": 0, "match_nope": True, "ssmax_scaling": False}
+# The one ``quantization`` block this implementation knows: OCP MXFP8 weights and inputs.
+_REQUIRED_QUANTIZATION: dict[str, ParamsScalar] = {
+    "qformat_weight": "fp8_e4m3",
+    "qscheme_weight": "BLOCK",
+    "block_size_out": 1,
+    "block_size_in": 32,
+    "use_ue8m0_for_qscales": True,
+    "qformat_act": "fp8_e4m3",
+    "qscheme_act": "BLOCK",
+    "qdynamic_act": True,
+    "quantize_attn_projections": True,
+    "quantize_indexer_q_projection": True,
+    "quantize_kv_a": False,
+}
 _REQUIRED_MTP: dict[str, ParamsScalar] = {
     "n_layers": 1,
     "ragged_attention": None,
@@ -351,9 +390,10 @@ def config_dict_from_params(params: NemoChonkParams) -> NemoChonkConfigDict:
 
     Returns:
         Configuration with the Nemotron 4 ``text_config`` fields. The vision block is not translated: the
-        implementation has no image input. ``fp8_indexer`` and ``fp8_kv_cache`` are carried over as read; they
-        name the precision the checkpoint is served at, and this implementation selects keys and attends in the
-        model dtype.
+        implementation has no image input. ``fp8_indexer`` and ``fp8_kv_cache`` are carried over as read, and
+        ``mxfp8_projections`` says whether ``params.json`` has a ``quantization`` block; they name the precision
+        the checkpoint is served at, and this implementation selects keys, attends and projects in the model
+        dtype with the stored BF16 weights.
 
     Raises:
         ValueError: If a field is unknown or missing, or two fields contradict each other.
@@ -377,6 +417,10 @@ def config_dict_from_params(params: NemoChonkParams) -> NemoChonkConfigDict:
     _reject_unknown("vision_encoder.", params["vision_encoder"], frozenset(NemoChonkVisionParams.__annotations__))
     _reject_unknown("converted.", params["converted"], frozenset(NemoChonkConvertedParams.__annotations__))
     _require("converted.", params["converted"], {"PackMxfp4RoutedExperts": True})
+    quantization = params.get("quantization")
+    if quantization is not None:
+        _reject_unknown("quantization.", quantization, frozenset(NemoChonkQuantizationParams.__annotations__))
+        _require("quantization.", quantization, _REQUIRED_QUANTIZATION)
 
     pattern = params["hybrid_layer_pattern"]
     if params["n_layers"] != len(pattern):
@@ -388,8 +432,11 @@ def config_dict_from_params(params: NemoChonkParams) -> NemoChonkConfigDict:
     sharing = (dsa.get("sharing") or ",".join("full" if s == "*" else "off" for s in pattern)).split(",")
     if sharing != ["full" if symbol == "*" else "off" for symbol in pattern]:
         raise NotImplementedError("NemoChonk supports dsa.sharing='full' on every attention sublayer only")
-    if gdp["decay"]["lower_bound"] >= 0:
-        raise ValueError(f"NemoChonk gdp.decay.lower_bound must be negative, got {gdp['decay']['lower_bound']}")
+    _reject_unknown("gdp.decay.", gdp["decay"], frozenset(NemoChonkGdpDecayParams.__annotations__))
+    # Without a lower bound the log decay is not clamped.
+    lower_bound = gdp["decay"]["lower_bound"]
+    if lower_bound is not None and lower_bound >= 0:
+        raise ValueError(f"NemoChonk gdp.decay.lower_bound must be negative or null, got {lower_bound}")
 
     text_config: Nemotron4TextConfigDict = {
         "model_type": "nemotron4_text",
@@ -417,7 +464,7 @@ def config_dict_from_params(params: NemoChonkParams) -> NemoChonkConfigDict:
         "gdp_num_householder": gdp["num_householder"],
         "gdp_conv_kernel": gdp["conv_kernel_size"],
         "gdp_norm_eps": params["norm_eps"],
-        "gdp_g_clamp_value": -gdp["decay"]["lower_bound"],
+        "gdp_g_clamp_value": None if lower_bound is None else -lower_bound,
         "n_routed_experts": moe["num_experts"],
         "num_experts_per_tok": moe["num_experts_per_tok"],
         "moe_intermediate_size": moe["expert_hidden_dim"],
@@ -427,8 +474,8 @@ def config_dict_from_params(params: NemoChonkParams) -> NemoChonkConfigDict:
         "routed_scaling_factor": moe["routed_scale"],
         "moe_shortcut_post_norm": False,
         "moe_router_bias_space": moe["router_bias_space"],
-        # The block of the prediction head has no shortcut: its tensors hold no shortcut norm.
-        "moe_shortcut_disable_mtp": True,
+        # Without ``mtp.shortcut_moe`` the block of the prediction head has no shortcut and no shortcut norm.
+        "moe_shortcut_disable_mtp": not mtp.get("shortcut_moe", False),
         "wide_residual_num_streams": wide["num_residuals"],
         "wide_residual_learned_retention": True,
         "wide_residual_retention_init": wide["retention"]["init"],
@@ -447,6 +494,7 @@ def config_dict_from_params(params: NemoChonkParams) -> NemoChonkConfigDict:
         "quantization_config": {"quant_method": "mxfp4", "quantized_modules": "routed_experts"},
         "fp8_indexer": dsa.get("fp8_indexer", True),
         "fp8_kv_cache": dsa.get("fp8_kv_cache", False),
+        "mxfp8_projections": quantization is not None,
     }
 
 
@@ -455,8 +503,9 @@ class NemoChonkConfig(Nemotron4Config):
     """Checkpoint configuration of NemoChonk (``model_type: nemochonk``), as ``config_dict_from_params`` writes it.
 
     The text decoder is the Nemotron 4 decoder with the multi-head indexer. ``quantization_config`` names the
-    packed MXFP4 routed experts of the released weights. ``fp8_indexer`` and ``fp8_kv_cache`` record the
-    precision the checkpoint is served at; this implementation runs both in the model dtype.
+    packed MXFP4 routed experts of the released weights. ``fp8_indexer``, ``fp8_kv_cache`` and
+    ``mxfp8_projections`` record the precision the checkpoint is served at; this implementation runs all three
+    in the model dtype.
     """
 
     model_type = "nemochonk"
@@ -464,6 +513,7 @@ class NemoChonkConfig(Nemotron4Config):
     quantization_config: NemoChonkQuantizationConfig | None = None
     fp8_indexer: bool = True
     fp8_kv_cache: bool = False
+    mxfp8_projections: bool = False
 
     def require_supported(self) -> None:
         """Reject what this implementation does not run; the model constructor calls it.
