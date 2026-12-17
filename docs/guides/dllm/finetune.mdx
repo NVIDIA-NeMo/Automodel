@@ -121,7 +121,7 @@ with **uniform token transitions**, so the model is trained on contexts that con
 wrong-but-plausible tokens and learns to overwrite them. The objective adds a correction term at
 every visible position on top of the familiar denoising term at `[MASK]` positions. That extra term
 lets the sampler decode many tokens per step without the quality collapse a pure absorbing model
-shows under parallel decoding.
+shows under parallel decoding. For details, refer to the [SCDD paper](https://openreview.net/forum?id=zQKlzKB6I9).
 
 Because the objective covers every supervised position (corrupted or not), the loss denominator is
 the supervised-token count, not the corrupted-token count.
