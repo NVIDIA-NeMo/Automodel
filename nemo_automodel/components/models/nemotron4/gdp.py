@@ -493,8 +493,56 @@ _GDP_BACKENDS = {
 GDPGradients = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
 
 
+@functools.cache
+def _warm_up_cudnn_gdp_split(
+    device: torch.device, heads: int, key_dim: int, value_dim: int, num_householder: int, with_backward: bool
+) -> None:
+    """Build the cuDNN kernels of the token split before the first real call; runs once per argument set.
+
+    The operators with a state and the two summary operators are kernels of their own, each with the two
+    strategies :func:`_warm_up_cudnn_gdp` describes, compiled at their first use in the process.
+
+    Args:
+        device: CUDA device of the real call.
+        heads: Number of heads.
+        key_dim: Head dimension of the query and key.
+        value_dim: Head dimension of the value.
+        num_householder: Number of Householder updates per token.
+        with_backward: Whether to build the backward kernels as well.
+    """
+    scale = key_dim**-0.5
+    many = torch.cuda.get_device_properties(device).multi_processor_count // heads + 1
+    with torch.no_grad(), torch.cuda.device(device):
+        for segments in (1, many):
+            query = torch.zeros(segments, heads, key_dim, dtype=torch.bfloat16, device=device)
+            key = torch.zeros(segments * num_householder, heads, key_dim, dtype=torch.bfloat16, device=device)
+            value = torch.zeros(segments * num_householder, heads, value_dim, dtype=torch.bfloat16, device=device)
+            log_decay = torch.zeros(segments, heads, dtype=torch.float32, device=device)
+            beta = torch.zeros(segments * num_householder, heads, dtype=torch.bfloat16, device=device)
+            state = torch.zeros(segments, heads, value_dim, key_dim, dtype=torch.float32, device=device)
+            offsets = torch.arange(segments + 1, dtype=torch.int32, device=device)
+            flags = {"use_qk_l2norm_in_kernel": True}
+            torch.ops.cudnn.gated_delta_product_summary(
+                key, value, log_decay, beta, offsets, num_householder, output_transition=True, **flags
+            )
+            arguments = (query, key, value, log_decay, beta, offsets, num_householder, scale)
+            output = torch.ops.cudnn.gated_delta_product_fwd(*arguments, initial_state=state, **flags)[0]
+            if with_backward:
+                grad_output = torch.zeros_like(output)
+                torch.ops.cudnn.gated_delta_product_summary_bwd(
+                    grad_output, query, key, log_decay, beta, offsets, num_householder, scale, **flags
+                )
+                torch.ops.cudnn.gated_delta_product_bwd(
+                    grad_output, *arguments, initial_state=state, d_final_state=state, **flags
+                )
+
+
 class _LoopTokenSplit:
     """The pieces of the token-split recurrence on the FP32 token loop. Shapes as in :class:`_TokenSplitGDP`."""
+
+    @staticmethod
+    def warm_up(key: torch.Tensor, value: torch.Tensor, log_decay: torch.Tensor, with_backward: bool) -> None:
+        """Nothing to build for the loop."""
 
     @staticmethod
     def summary(
@@ -567,6 +615,19 @@ class _CudnnTokenSplit:
     :class:`_TokenSplitGDP`."""
 
     @staticmethod
+    def warm_up(key: torch.Tensor, value: torch.Tensor, log_decay: torch.Tensor, with_backward: bool) -> None:
+        """Build the kernels of this head count at the first call."""
+        available, _ = safe_import_from("cudnn.linear_attention.ops", "gated_delta_product_summary")
+        if not available:
+            raise ImportError(
+                "context parallelism with gated_delta_product='cudnn' requires nvidia-cudnn-frontend with "
+                "gated_delta_product_summary"
+            )
+        _require_bf16("cudnn", key)
+        num_householder = key.shape[1] // log_decay.shape[1]
+        _warm_up_cudnn_gdp_split(key.device, key.shape[2], key.shape[3], value.shape[3], num_householder, with_backward)
+
+    @staticmethod
     def _arguments(
         log_decay: torch.Tensor, segments: Nemotron4LocalSegments, *tensors: torch.Tensor
     ) -> tuple[torch.Tensor | int | float, ...]:
@@ -589,13 +650,6 @@ class _CudnnTokenSplit:
         segments: Nemotron4LocalSegments,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return the state each row's slice ends in from an empty state, and the map it applies to a state."""
-        available, _ = safe_import_from("cudnn.linear_attention.ops", "gated_delta_product_summary")
-        if not available:
-            raise ImportError(
-                "context parallelism with gated_delta_product='cudnn' requires nvidia-cudnn-frontend with "
-                "gated_delta_product_summary"
-            )
-        _require_bf16("cudnn", key)
         with torch.cuda.device(key.device):
             state, transition = torch.ops.cudnn.gated_delta_product_summary(
                 *cls._arguments(log_decay, segments, key, value, log_decay, beta),
@@ -715,6 +769,7 @@ class _TokenSplitGDP(torch.autograd.Function):
             Tensor of shape [batch, local_sequence, heads, value_dim] in the dtype of ``query``.
         """
         segments, cp = rows.local_segments, rows.cp
+        split.warm_up(key, value, log_decay, any(ctx.needs_input_grad))
         added, transition = split.summary(key, value, log_decay, beta, segments)
         # A slice hands the state that enters it on only where one document covers it; elsewhere the state that
         # leaves it began inside it.
