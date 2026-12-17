@@ -1451,6 +1451,52 @@ def test_gdp_on_token_shards_equals_the_whole_rows(
         assert errors[0] > 1e-2 and min(errors[1:]) > 1e-3, errors
 
 
+@pytest.mark.parametrize("cp_size", [2, 4, 8])
+@pytest.mark.parametrize("poison", [float("nan"), float("inf")], ids=["nan", "inf"])
+def test_gdp_on_token_shards_keeps_a_non_finite_document_to_itself(
+    cp_size: int, poison: float, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A document of non-finite hidden states that ends a shard changes nothing outside itself.
+
+    Row 1 of 48 tokens holds documents of 20, 4, 22 and 2 tokens; the second, tokens 20 to 23, is the last
+    segment of a shard of 24, 12 or 6 tokens. With it poisoned, the outputs and the input gradients of every
+    other token must equal the clean run bit for bit.
+    """
+    config = Nemotron4TextConfig(**tiny_text_config())
+    backend = BackendConfig(linear="torch", rms_norm="torch_fp32", gated_delta_product="torch")
+    torch.manual_seed(3)
+    mixer = Nemotron4GDPMixer(config, backend, torch.float32)
+    clean = torch.randn(2, 48, config.hidden_size)
+    weight = torch.randn(2, 48, config.hidden_size)
+    rows, valid = Nemotron4PackedRows.from_lengths(
+        torch.tensor([[11, 11, 14, 9], [20, 4, 22, 2]]), torch.tensor([[11, 11, 14, 12], [20, 4, 22, 2]]), 48
+    )
+    poisoned = clean.clone()
+    poisoned[1, 20:24] = poison
+    outside = torch.ones(2, 48, dtype=torch.bool)
+    outside[1, 20:24] = False
+    ranks = _RankThreads(cp_size)
+    monkeypatch.setattr(nemotron4_cp, "dist", types.SimpleNamespace(all_to_all_single=ranks.all_to_all_single))
+    local = 48 // cp_size
+
+    def on_shards(hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        def rank_body(rank: int) -> tuple[torch.Tensor, ...]:
+            shard = slice(rank * local, (rank + 1) * local)
+            place = nemotron4_cp.Nemotron4CPContext(group=ranks, rank=rank, size=cp_size)
+            part = hidden[:, shard].clone().requires_grad_()
+            output = mixer(part, valid[:, shard], replace(rows, cp=place))
+            return output.detach(), *torch.autograd.grad((output * weight[:, shard]).sum(), part)
+
+        results = ranks.run(rank_body)
+        return torch.cat([result[0] for result in results], dim=1), torch.cat([result[1] for result in results], dim=1)
+
+    output, gradient = on_shards(poisoned)
+    clean_output, clean_gradient = on_shards(clean)
+    assert not output[1, 20:24].isfinite().any()
+    assert torch.equal(output[outside], clean_output[outside])
+    assert torch.equal(gradient[outside], clean_gradient[outside])
+
+
 def _with_halo_across_a_document_start(
     monkeypatch: pytest.MonkeyPatch, model: Nemotron4ForConditionalGeneration
 ) -> None:

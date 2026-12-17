@@ -753,6 +753,23 @@ class _CudnnTokenSplit:
 _GDP_TOKEN_SPLITS = {"torch": _LoopTokenSplit, "cudnn": _CudnnTokenSplit}
 
 
+def _carry(state: torch.Tensor, carried: torch.Tensor, transpose: bool = False) -> torch.Tensor:
+    """Hand a state, or with ``transpose`` a state gradient, across one slice of the rows.
+
+    Args:
+        state: FP32 tensor of shape [batch, heads, value_dim, key_dim].
+        carried: FP32 tensor of shape [batch, heads, key_dim + 1, key_dim]: the map of the slice, and a last row
+            that is one where a single document covers the slice and zero elsewhere.
+        transpose: Whether to apply the transposed map.
+
+    Returns:
+        ``state @ map``, and exact zeros where no document covers the slice, whatever ``state`` holds.
+    """
+    transition = carried[..., :-1, :]
+    moved = state @ (transition.transpose(-1, -2) if transpose else transition)
+    return moved.masked_fill(carried[..., -1:, :1] == 0, 0.0)
+
+
 class _TokenSplitGDP(torch.autograd.Function):
     """The GDP recurrence of one rank's contiguous slice of the rows, with all heads.
 
@@ -794,17 +811,20 @@ class _TokenSplitGDP(torch.autograd.Function):
         split.warm_up(key, value, log_decay, beta, any(ctx.needs_input_grad))
         added, transition = split.summary(key, value, log_decay, beta, segments)
         # A slice hands the state that enters it on only where one document covers it; elsewhere the state that
-        # leaves it began inside it.
-        transition = transition.float() * segments.through[:, None, None, None]
+        # leaves it began inside it. The masks select: a product with zero would carry a non-finite state of one
+        # document into every later slice of its row.
+        through = segments.through[:, None, None, None]
+        covered = through.expand_as(transition[..., :1, :]).float()
+        carried = torch.cat((transition.float().masked_fill(~through, 0.0), covered), dim=-2)
         value_dim = added.shape[-2]
-        maps = gather_ranks(torch.cat((added.float(), transition), dim=-2), cp)
+        maps = gather_ranks(torch.cat((added.float(), carried), dim=-2), cp)
         initial = torch.zeros_like(maps[0, ..., :value_dim, :])
         for rank in range(cp.rank):
-            initial = initial @ maps[rank, ..., value_dim:, :] + maps[rank, ..., :value_dim, :]
+            initial = _carry(initial, maps[rank, ..., value_dim:, :]) + maps[rank, ..., :value_dim, :]
         # A slice that begins a document or a padding run starts from an empty state.
-        initial = initial * segments.continues[:, None, None, None]
+        initial = initial.masked_fill(~segments.continues[:, None, None, None], 0.0)
         ctx.save_for_backward(query, key, value, log_decay, beta)
-        ctx.split, ctx.rows, ctx.initial, ctx.transition = split, rows, initial, transition
+        ctx.split, ctx.rows, ctx.initial, ctx.carried = split, rows, initial, carried
         return split.forward(query, key, value, log_decay, beta, segments, initial)
 
     @staticmethod
@@ -822,12 +842,12 @@ class _TokenSplitGDP(torch.autograd.Function):
         segments, cp, initial = ctx.rows.local_segments, ctx.rows.cp, ctx.initial
         grad_output = grad_output.contiguous()
         incoming = ctx.split.state_gradient(grad_output, *inputs, segments, initial)
-        incoming = incoming.float() * segments.continues[:, None, None, None]
+        incoming = incoming.float().masked_fill(~segments.continues[:, None, None, None], 0.0)
         value_dim = incoming.shape[-2]
-        maps = gather_ranks(torch.cat((incoming, ctx.transition), dim=-2), cp)
+        maps = gather_ranks(torch.cat((incoming, ctx.carried), dim=-2), cp)
         final_gradient = torch.zeros_like(incoming)
         for rank in range(cp.size - 1, cp.rank, -1):
-            final_gradient = final_gradient @ maps[rank, ..., value_dim:, :].transpose(-1, -2)
+            final_gradient = _carry(final_gradient, maps[rank, ..., value_dim:, :], transpose=True)
             final_gradient = final_gradient + maps[rank, ..., :value_dim, :]
         gradients, _ = ctx.split.backward(grad_output, *inputs, segments, initial, final_gradient)
         return (*gradients, None, None)
