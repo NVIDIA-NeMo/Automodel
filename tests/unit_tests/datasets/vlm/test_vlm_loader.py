@@ -922,3 +922,54 @@ def test_build_source_forwards_bare_tokenizer_unchanged():
     config._build_source(pretrained_model_name_or_path="unused", dp_rank=0, dp_world_size=1, dataset_build_context=None)
 
     assert ds_cfg.received_tokenizer is bare_tokenizer
+
+
+def test_vlm_dataloader_packs_prepared_image_text_rows_without_a_processor(tmp_path):
+    """Rows tokenized before training reach the THD packer and collater as they were written."""
+    from datasets import Dataset
+
+    from nemo_automodel.components.datasets.vlm.prepared import PreparedImageTextDatasetConfig
+
+    image_token, generator = 10, torch.Generator().manual_seed(0)
+    shapes = [(28, 56), (56, 28)]
+    pixels = [torch.randn(3, height, width, generator=generator) for height, width in shapes]
+    rows = {"input_ids": [], "labels": [], "image": [], "_text_tokens": []}
+    for index in range(4):
+        tokens = [1, image_token, image_token, 13, 100 + index, 4, 200 + index, 2]
+        rows["input_ids"].append(tokens)
+        rows["labels"].append([-100] * 6 + tokens[6:])
+        rows["image"].append(index % 2)
+        rows["_text_tokens"].append(len(tokens))
+    Dataset.from_dict(rows).save_to_disk(str(tmp_path / "rows"))
+    Dataset.from_dict(
+        {
+            "pixel_values": [image.numpy().tobytes() for image in pixels],
+            "height": [height for height, _ in shapes],
+            "width": [width for _, width in shapes],
+        }
+    ).save_to_disk(str(tmp_path / "images"))
+
+    config = VlmDataloaderConfig(
+        dataset_config=PreparedImageTextDatasetConfig(path=str(tmp_path)),
+        processor_config=VlmProcessorConfig(factory=lambda: None),
+        packing=NeatPackConfig(pack_size=14, packing_format="thd", collate_max_length=14),
+        shuffle=False,
+        num_workers=1,
+    )
+    result = config.build(pretrained_model_name_or_path="unused", dp_rank=0, dp_world_size=1, batch_size=2)
+    batch = next(iter(result.dataloader))
+
+    # Two rows of 7 shifted tokens fill a pack of 14; two packs make the batch.
+    assert batch["qkv_format"] == "thd"
+    assert batch["seq_lens"].tolist() == [[7, 7], [7, 7]]
+    order = [row[4] - 100 for row in batch["input_ids"].view(4, 7).tolist()]
+    assert sorted(order) == [0, 1, 2, 3]
+    for position, index in enumerate(order):
+        tokens = rows["input_ids"][index]
+        assert batch["input_ids"].view(4, 7)[position].tolist() == tokens[:-1]
+        assert batch["labels"].view(4, 7)[position].tolist() == rows["labels"][index][1:]
+        height, width = shapes[index % 2]
+        assert batch["image_sizes"][position].tolist() == [height, width]
+        expected = pixels[index % 2].to(batch["pixel_values"].dtype)
+        assert torch.equal(batch["pixel_values"][position, :, :height, :width], expected)
+    assert batch["pixel_values"].shape == (4, 3, 56, 56)
