@@ -29,7 +29,7 @@ from nemo_automodel.cli.utils import resolve_recipe_name
 from nemo_automodel.components.config.loader import ConfigNode
 from nemo_automodel.components.datasets.llm.track3_config import Track3DataloaderConfig
 from nemo_automodel.components.distributed.config import DDPConfig
-from nemo_automodel.components.models.track3.model import Track3GPT
+from nemo_automodel.components.models.track3.gpt import Track3GPT
 from nemo_automodel.components.optim.hyperball import AdamH
 from nemo_automodel.components.optim.track3 import Track3OptimizerConfig
 from nemo_automodel.recipes._dist_utils import shard_optimizers_for_megatron_fsdp

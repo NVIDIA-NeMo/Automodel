@@ -33,6 +33,7 @@ class _Projection(nn.Linear):
     """Keep FP32 masters and cast both operands to the activation dtype."""
 
     def forward(self, x: Tensor) -> Tensor:
+        """Map ``[..., in_features]`` to ``[..., out_features]`` in ``x``'s dtype, on ``x``'s device."""
         return F.linear(x, self.weight.to(x.dtype), self.bias.to(x.dtype))
 
 
@@ -43,6 +44,7 @@ class _GainNorm(nn.Module):
         self.gains = nn.Parameter(torch.ones(width))
 
     def forward(self, x: Tensor) -> Tensor:
+        """Normalize ``[..., width]`` over the last axis, in FP32 when ``fp32``; returns ``x``'s shape and dtype."""
         if not self.fp32:
             return F.rms_norm(x, self.gains.shape, weight=self.gains.to(x.dtype))
         return (F.rms_norm(x.float(), self.gains.shape) * self.gains).to(x.dtype)
@@ -58,6 +60,7 @@ class _HalfRotary(nn.Module):
         self.register_buffer("angular_freq", F.pad(frequencies, (0, pairs)))
 
     def forward(self, x: Tensor) -> Tensor:
+        """Rotate ``[batch, seq, heads, head_dim]`` by sequence position in FP32; returns ``x``'s shape and dtype."""
         positions = torch.arange(x.shape[1], dtype=torch.float32, device=x.device)
         phases = torch.outer(positions, self.angular_freq)[None, :, None, :]
         c, s = phases.cos(), phases.sin()
@@ -76,11 +79,13 @@ class _Attention(nn.Module):
         self.rotary = _HalfRotary(head_dim)
 
     def _query_or_key(self, x: Tensor) -> Tensor:
+        """Turn a ``[batch, seq, width]`` projection into normalized, rotated ``[batch, heads, seq, head_dim]``."""
         # Q/K normalization uses the activation dtype's default epsilon.
         heads = x.unflatten(-1, (-1, self.head_dim))
         return self.rotary(F.rms_norm(heads, (self.head_dim,))).transpose(1, 2)
 
     def forward(self, x: Tensor) -> Tensor:
+        """Apply causal self-attention to ``[batch, seq, width]``; returns the same shape and dtype."""
         q = self._query_or_key(self.q(x))
         k = self._query_or_key(self.k(x))
         v = self.v(x).unflatten(-1, (-1, self.head_dim)).transpose(1, 2)
@@ -95,6 +100,7 @@ class _FeedForward(nn.Module):
         self.proj = _Projection(4 * width, width)
 
     def forward(self, x: Tensor) -> Tensor:
+        """Apply the squared-ReLU MLP to ``[batch, seq, width]``; returns the same shape and dtype."""
         return self.proj(F.relu(self.fc(x)).square())
 
 
@@ -107,6 +113,7 @@ class _DecoderBlock(nn.Module):
         self.norm2 = _GainNorm(width, fp32=fp32_norm)
 
     def forward(self, x: Tensor) -> Tensor:
+        """Apply attention and MLP residual updates to ``[batch, seq, width]``; returns the same shape and dtype."""
         residual = x + self.attn(self.norm1(x))
         return residual + self.mlp(self.norm2(residual))
 
@@ -196,7 +203,18 @@ class Track3GPT(nn.Module):
                 block.mlp.proj.weight.zero_()
 
     def forward(self, input_ids: Tensor, labels: Tensor | None = None) -> Tensor:
-        """Return soft-capped logits or summed cross-entropy on already shifted labels."""
+        """Return soft-capped logits or summed cross-entropy on already shifted labels.
+
+        The model is a plain module on one device (replicated per rank under DDP) and computes BF16 activations.
+
+        Args:
+            input_ids: Integer token ids of shape ``[batch, seq]`` on the model's device.
+            labels: Optional int64 next-token ids of shape ``[batch, seq]`` on the same device.
+
+        Returns:
+            FP32 logits of shape ``[batch, seq, vocab_size]`` without ``labels``; otherwise the FP32 scalar sum
+            of token cross-entropy.
+        """
         x = self.norm1(self.embed(input_ids))
         for block in self.blocks:
             x = block(x)

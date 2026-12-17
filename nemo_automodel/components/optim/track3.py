@@ -12,6 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Track 3 protocol, MIT, Copyright (c) 2024 Keller Jordan.
+# https://github.com/KellerJordan/modded-nanogpt/tree/5b957bb4bc594be249c50a70e350e659b32075fb
+# records/track_3_optimization/results/{20260430_adamh,20260430_muonh}/*.txt and
+# {a63a68d1-24aa-4a22-af9a-224e43209ea4,1bd8db7a-f3a3-4195-856d-cab7e0816443}.txt.
+# See examples/llm_pretrain/track3 for the source manifest and MIT notice.
+
 """Optimizer ownership and schedules from the four Track 3 submissions.
 
 The pinned records and original MIT license are documented in examples/llm_pretrain/track3.

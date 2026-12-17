@@ -70,7 +70,17 @@ class Track3Loader:
         return self._windows * self._chunks
 
     def __iter__(self) -> Iterator[dict[str, torch.Tensor]]:
-        """Yield local input/label pairs without crossing a shard boundary."""
+        """Yield local input/label pairs without crossing a shard boundary.
+
+        Yields:
+            ``input_ids``: int32 ``[64, 1024]`` (``batch_size`` rows of ``sequence_length`` tokens) and ``labels``:
+            int64 ``[64, 1024]``, the same window shifted by one token. Both are CPU tensors, pinned when CUDA is
+            available, and hold this rank's slice of the global batch.
+
+        Raises:
+            ValueError: If a shard is not uint16 or holds no complete window.
+            RuntimeError: If the shards end before the requested number of windows.
+        """
         remaining = self._windows
         pinned = torch.cuda.is_available()
         for path in self._files:

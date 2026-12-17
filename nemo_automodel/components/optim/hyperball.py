@@ -12,6 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Track 3 protocol, MIT, Copyright (c) 2024 Keller Jordan.
+# https://github.com/KellerJordan/modded-nanogpt/tree/5b957bb4bc594be249c50a70e350e659b32075fb
+# records/track_3_optimization/results/{20260430_adamh,20260430_muonh}/*.txt and
+# {a63a68d1-24aa-4a22-af9a-224e43209ea4,1bd8db7a-f3a3-4195-856d-cab7e0816443}.txt.
+# See examples/llm_pretrain/track3 for the source manifest and MIT notice.
+
 """Hyperball matrix updates from Wen et al., arXiv:2606.16899, Algorithm 1."""
 
 from collections.abc import Callable, Generator
@@ -59,6 +65,7 @@ def track3_newton_schulz(update: Tensor, epsilon: Tensor | float) -> Tensor:
 
 
 def _local(value: Tensor) -> Tensor:
+    """Return this rank's shard of a DTensor, or a plain tensor unchanged, with the same dtype and device."""
     return value.to_local() if isinstance(value, DTensor) else value
 
 
@@ -76,6 +83,14 @@ class HyperballLayout:
 
 
 def _check_packed_sharding(weight: Tensor) -> None:
+    """Reject a packed DTensor weight of shape ``[..., rows, packed * cols]`` sharded along its last axis.
+
+    Args:
+        weight: Packed weight; a plain tensor or a DTensor that is replicated or sharded on another axis passes.
+
+    Raises:
+        ValueError: If ``weight`` is a DTensor sharded along its last axis over more than one rank.
+    """
     # Narrowing a sharded column axis can produce a replicated copy instead of a writable view.
     if isinstance(weight, DTensor) and any(
         isinstance(placement, Shard)
@@ -143,6 +158,22 @@ def _per_column(value: Tensor, width: int) -> Tensor:
 
 
 def _radius(weight: Tensor, packed: int = 1) -> Tensor:
+    """Measure the Frobenius norm of every logical matrix of a constrained weight.
+
+    Args:
+        weight: FP32 weight of shape ``[..., rows, packed * cols]``; leading axes index experts. A plain
+            tensor, or a DTensor whose last axis is not sharded when ``packed > 1``.
+        packed: Number of logical matrices stored side by side along the last axis.
+
+    Returns:
+        FP32 norms of shape ``[..., 1, packed]`` on ``weight``'s device: a plain tensor for a plain weight, a
+        DTensor for a DTensor weight (sharded like the expert axes; replicated after the sum over a sharded
+        matrix axis).
+
+    Raises:
+        ValueError: If ``weight`` is not FP32, is a packed DTensor sharded along its last axis, has a last
+            axis that ``packed`` does not divide, or holds a matrix whose norm is zero or not finite.
+    """
     if weight.dtype != torch.float32:
         raise ValueError("Hyperball requires FP32 optimizer weights.")
     if packed > 1:
@@ -157,7 +188,16 @@ def _radius(weight: Tensor, packed: int = 1) -> Tensor:
 
 
 def _apply_step(weight: Tensor, descent: Tensor, radius: Tensor, lr: float, packed: int = 1) -> None:
-    """Apply the signed base direction, then retract each logical matrix onto its initial sphere."""
+    """Apply the signed base direction, then retract each logical matrix onto its initial sphere.
+
+    Args:
+        weight: FP32 weight of shape ``[..., rows, packed * cols]``, updated in place; a plain tensor or a
+            DTensor, whose local shard is written.
+        descent: Direction with the shape, device and placement of ``weight``.
+        radius: FP32 initial norms of shape ``[..., 1, packed]`` from :func:`_radius`, placed like its output.
+        lr: Step length as a fraction of each matrix's radius.
+        packed: Number of logical matrices stored side by side along the last axis.
+    """
     if lr == 0:
         return
     width = weight.shape[-1] // packed
@@ -173,7 +213,15 @@ def _apply_step(weight: Tensor, descent: Tensor, radius: Tensor, lr: float, pack
 
 
 def materialize_hyperball_radii(optimizer: torch.optim.Optimizer) -> None:
-    """Provide initial-radius destinations when DCP builds a fresh optimizer state skeleton."""
+    """Provide initial-radius destinations when DCP builds a fresh optimizer state skeleton.
+
+    Each constrained parameter of shape ``[..., rows, packed * cols]`` (FP32, a plain tensor or a DTensor) that
+    has state (every one for MuonH) gets ``state["initial_radius"]``, the FP32 ``[..., 1, packed]`` norms that :func:`_radius` returns on the
+    parameter's device and placement.
+
+    Args:
+        optimizer: An :class:`AdamH` or :class:`MuonH` instance; its state is filled in place.
+    """
     for group in optimizer.param_groups:
         for p in group["params"]:
             if group.get("hyperball", group.get("algorithm") == "muon"):
@@ -204,7 +252,19 @@ class AdamH(torch.optim.AdamW):
 
     @torch.no_grad()
     def step(self, closure: Callable[[], float | Tensor] | None = None) -> float | Tensor | None:
-        """Run native Adam on zeroed direction buffers for constrained FP32 matrices."""
+        """Run native Adam on zeroed direction buffers for constrained FP32 matrices.
+
+        Constrained parameters are FP32 of shape ``[..., rows, packed * cols]``; other parameters take
+        ordinary AdamW updates. Parameters, gradients and moments share shape, device and placement; for
+        DTensors Adam runs on the local shards, and each ``initial_radius`` is the FP32 ``[..., 1, packed]``
+        output of :func:`_radius`.
+
+        Args:
+            closure: Optional callable that recomputes the loss.
+
+        Returns:
+            The closure's loss, or None without a closure.
+        """
         loss = None
         if closure is not None:
             with torch.enable_grad():
@@ -270,6 +330,17 @@ class MuonH(_MuonBase):
     def _hyperball_batch(
         self, params: list[Tensor], group: _MatrixGroup, algo_name: str
     ) -> Generator[None, None, None]:
+        """Orthogonalize one Dion batch of directions and apply them on each matrix's initial sphere.
+
+        Args:
+            params: FP32 matrix parameters of shape ``[..., rows, packed * cols]`` with gradients of the same
+                shape, device and placement; plain tensors or DTensors as Dion batches them.
+            group: The parameters' group; ``packed_matrices`` gives ``packed``.
+            algo_name: Dion state key of the group's algorithm.
+
+        Yields:
+            None at each point where Dion's communication tasks yield.
+        """
         # With LR=1, decay=0 and zero target weights Dion writes the signed
         # orthogonalized direction. Bound scratch space by its existing batch size.
         packed = group.get("packed_matrices", 1)

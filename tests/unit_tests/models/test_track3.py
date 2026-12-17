@@ -20,7 +20,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from nemo_automodel.components.models.track3.model import Track3GPT
+from nemo_automodel.components.models.track3.gpt import Track3GPT
 
 pytestmark = pytest.mark.cpu_only
 

@@ -22,7 +22,7 @@ distributed:
   strategy: ddp
   gradient_as_bucket_view: true
 model:
-  _target_: nemo_automodel.components.models.track3.model.Track3GPT
+  _target_: nemo_automodel.components.models.track3.gpt.Track3GPT
   variant: muonw
 dataset: &fineweb
   _target_: nemo_automodel.components.datasets.llm.track3_config.Track3DatasetConfig

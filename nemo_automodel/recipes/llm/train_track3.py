@@ -12,6 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Track 3 protocol, MIT, Copyright (c) 2024 Keller Jordan.
+# https://github.com/KellerJordan/modded-nanogpt/tree/5b957bb4bc594be249c50a70e350e659b32075fb
+# records/track_3_optimization/results/{20260430_adamh,20260430_muonh}/*.txt and
+# {a63a68d1-24aa-4a22-af9a-224e43209ea4,1bd8db7a-f3a3-4195-856d-cab7e0816443}.txt.
+# See examples/llm_pretrain/track3 for the source manifest and MIT notice.
+
 """Native AutoModel pretraining recipe for the modded-nanogpt Track 3 optimizer comparison.
 
 The pinned submission scripts under examples/llm_pretrain/track3's source manifest define the
@@ -38,7 +44,15 @@ from nemo_automodel.recipes.llm.train_ft import TrainFinetuneRecipeForNextTokenP
 
 
 def _sum_bucket(group: dist.ProcessGroup, bucket: dist.GradBucket) -> torch.futures.Future[torch.Tensor]:
-    """Return the all-rank sum of the original-dtype gradient bucket."""
+    """Return the all-rank sum of the original-dtype gradient bucket.
+
+    Args:
+        group: DDP process group whose ranks hold replicated parameters.
+        bucket: DDP bucket; its buffer is a flat 1-D tensor of gradients in their dtype on this rank's device.
+
+    Returns:
+        A future of the same flat tensor, summed (not averaged) over ``group`` in place.
+    """
     work = dist.all_reduce(bucket.buffer(), op=dist.ReduceOp.SUM, group=group, async_op=True)
     return work.get_future().then(lambda future: future.value()[0])
 
@@ -160,7 +174,17 @@ class Track3Recipe(TrainFinetuneRecipeForNextTokenPrediction):
         is_train: bool = True,
         num_loops: int | None = None,
     ) -> None:
-        """Backpropagate summed token CE and report mean token CE over the native global batch."""
+        """Backpropagate summed token CE and report mean token CE over the native global batch.
+
+        Args:
+            idx: Index of this microbatch in the step.
+            batch: ``input_ids`` int32 and ``labels`` int64, each ``[batch, seq]``, moved to this rank's device.
+            loss_buffer: Receives an FP32 scalar on this rank's device per microbatch.
+            num_label_tokens: Global label-token count that divides the summed loss, or None to keep the sum.
+            num_batches: Number of microbatches in the step; DDP reduces gradients on the last one.
+            is_train: Run backward when True.
+            num_loops: Unused; part of the parent signature.
+        """
         batch = move_batch_to_device(batch, self.dist_env.device)
         sync = self.ddp.no_sync() if is_train and idx + 1 < num_batches else nullcontext()
         with sync:
