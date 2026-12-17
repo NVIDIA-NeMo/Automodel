@@ -89,6 +89,8 @@ class Nemotron4TextConfigDict(TypedDict, total=False):
     attention_dropout: float
     index_topk: int | None
     index_head_dim: int
+    index_num_heads: int | None
+    index_norm_eps: float
     intermediate_size: int
     mlp_hidden_act: str
     activation_clamp_value: float | None
@@ -157,6 +159,9 @@ class Nemotron4TextConfig(PretrainedConfig):
     attention_dropout: float = 0.0
     index_topk: int | None = None
     index_head_dim: int = 128
+    # Query heads of the multi-head indexer (``Nemotron4MultiHeadIndexer``); None selects the single-head one.
+    index_num_heads: int | None = None
+    index_norm_eps: float = 1e-6
 
     intermediate_size: int = 2048
     mlp_hidden_act: str = "relu2"
@@ -261,6 +266,8 @@ class Nemotron4TextConfig(PretrainedConfig):
             raise ValueError("gdp_g_clamp_value must be positive when set")
         if self.index_topk is not None and (self.index_topk <= 0 or self.index_head_dim <= 0):
             raise ValueError("index_topk and index_head_dim must be positive")
+        if self.index_num_heads is not None and self.index_num_heads <= 0:
+            raise ValueError("index_num_heads must be positive when set")
 
     def require_supported(self) -> None:
         """Reject what this implementation does not run; the model constructor calls it.

@@ -25,6 +25,7 @@ from nemo_automodel.components.models.common import (
     initialize_linear_module,
     initialize_rms_norm_module,
 )
+from nemo_automodel.components.models.mistral_large4.attention import weighted_relu_index_scores
 from nemo_automodel.components.models.nemotron4.config import LayerType, Nemotron4TextConfig
 from nemo_automodel.components.models.nemotron4.cp import (
     gather_sequence,
@@ -180,29 +181,42 @@ class Nemotron4IndexerProjection(nn.Module):
         return F.linear(hidden_states, self.weight)
 
 
-class Nemotron4Indexer(nn.Module):
+class Nemotron4IndexerBase(nn.Module):
     """Key selection of sparse attention: every query keeps its ``index_topk`` highest-scoring visible keys.
 
-    One query projection and one key projection of width ``index_head_dim`` read the input of the attention.
-    The score of a query and a key is the plain dot product of the two projections, accumulated in FP32 from
-    projections computed in the model dtype. All attention heads share the selection.
-
-    The selection is a set of indices, so the language-model loss sends no gradient into the projections.
-    They are frozen unless ``enable_loss`` sets a coefficient; ``loss`` then trains them to predict the
-    attention weights.
+    A subclass holds the projections that read the input of the attention (``project``) and scores a chunk of
+    queries against the keys of the row (``scores``). All attention heads share the selection, which is a set
+    of indices: the language-model loss sends no gradient into the projections.
     """
 
-    def __init__(self, config: Nemotron4TextConfig, dtype: torch.dtype) -> None:
+    # Queries scored at a time.
+    query_chunk = _INDEXER_QUERY_CHUNK
+
+    def __init__(self, index_topk: int) -> None:
         super().__init__()
-        self.index_topk = config.index_topk
-        self.score_scale = config.index_head_dim**-0.5
-        self.attention_scale = config.head_dim**-0.5
+        self.index_topk = index_topk
         self.loss_coeff = 0.0
-        self.use_sparse_loss = False
-        # The divergence of the last training forward, before the coefficient; None until then.
-        self.last_loss: torch.Tensor | None = None
-        self.q_proj = Nemotron4IndexerProjection(config.hidden_size, config.index_head_dim, dtype)
-        self.k_proj = Nemotron4IndexerProjection(config.hidden_size, config.index_head_dim, dtype)
+
+    def project(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Project the input of the attention, [batch, sequence, hidden], to the indexer queries and keys.
+
+        Returns:
+            Queries of shape [batch, sequence, query_width] and keys of shape [batch, sequence, key_width], in
+            the model dtype.
+        """
+        raise NotImplementedError
+
+    def scores(self, query: torch.Tensor, key: torch.Tensor) -> torch.Tensor:
+        """Score a chunk of queries, [batch, chunk, query_width], against FP32 keys [batch, key_width, sequence].
+
+        Returns:
+            FP32 tensor of shape [batch, chunk, sequence].
+        """
+        raise NotImplementedError
+
+    def enable_loss(self, coeff: float, use_sparse_loss: bool) -> None:
+        """Make the projections trainable by an indexer loss with weight ``coeff``."""
+        raise NotImplementedError
 
     @torch.no_grad()
     def forward(
@@ -214,8 +228,8 @@ class Nemotron4Indexer(nn.Module):
         """Select the keys of every query among the keys it may see.
 
         A query may see itself and the tokens before it in its document (its segment of ``rows``, or the valid
-        tokens of its row). The queries are scored in chunks of ``_INDEXER_QUERY_CHUNK``, so the scores held at
-        any time are [batch, chunk, sequence] whatever the row length.
+        tokens of its row). The queries are scored in chunks of ``query_chunk``, so the scores held at any time
+        do not grow with the number of queries of the row.
 
         Args:
             hidden_states: Tensor of shape [batch, local_sequence, hidden]: the input of the attention; with
@@ -231,20 +245,47 @@ class Nemotron4Indexer(nn.Module):
             them, otherwise its ``index_topk`` highest-scoring visible keys. Unused entries are -1.
             ``sequence`` is the whole row and exceeds ``index_topk``.
         """
-        query, key = self.q_proj(hidden_states), self.k_proj(hidden_states)
+        query, key = self.project(hidden_states)
         if rows is not None and rows.cp is not None:
             query, key = gather_sequence(query, rows.cp), gather_sequence(key, rows.cp)
         key = key.float().transpose(-1, -2)
         position = torch.arange(query.shape[1], device=query.device)
         kept = []
-        for chunk in position.split(_INDEXER_QUERY_CHUNK):
+        for chunk in position.split(self.query_chunk):
             with torch.autocast(device_type=query.device.type, enabled=False):
-                scores = torch.matmul(query[:, chunk].float(), key)
+                scores = self.scores(query[:, chunk], key)
             hidden = _hidden_keys(chunk, position, attention_mask, rows)
             top = scores.masked_fill_(hidden, float("-inf")).topk(self.index_topk, dim=-1)
             # A query with fewer visible keys than ``index_topk`` also picked hidden ones.
             kept.append(top.indices.to(torch.int32).masked_fill_(top.values == float("-inf"), -1))
         return torch.cat(kept, dim=1)
+
+
+class Nemotron4Indexer(Nemotron4IndexerBase):
+    """Single-head indexer: one query projection and one key projection of width ``index_head_dim``.
+
+    The score of a query and a key is the plain dot product of the two projections, accumulated in FP32 from
+    projections computed in the model dtype. The projections are frozen unless ``enable_loss`` sets a
+    coefficient; ``loss`` then trains them to predict the attention weights.
+    """
+
+    def __init__(self, config: Nemotron4TextConfig, dtype: torch.dtype) -> None:
+        super().__init__(config.index_topk)
+        self.score_scale = config.index_head_dim**-0.5
+        self.attention_scale = config.head_dim**-0.5
+        self.use_sparse_loss = False
+        # The divergence of the last training forward, before the coefficient; None until then.
+        self.last_loss: torch.Tensor | None = None
+        self.q_proj = Nemotron4IndexerProjection(config.hidden_size, config.index_head_dim, dtype)
+        self.k_proj = Nemotron4IndexerProjection(config.hidden_size, config.index_head_dim, dtype)
+
+    def project(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the queries and keys, each of shape [batch, sequence, index_head_dim]."""
+        return self.q_proj(hidden_states), self.k_proj(hidden_states)
+
+    def scores(self, query: torch.Tensor, key: torch.Tensor) -> torch.Tensor:
+        """Return the FP32 dot products [batch, chunk, sequence] of queries [batch, chunk, index_head_dim]."""
+        return torch.matmul(query.float(), key)
 
     def enable_loss(self, coeff: float, use_sparse_loss: bool) -> None:
         """Make the projections trainable by ``loss``.
@@ -371,6 +412,48 @@ class Nemotron4Indexer(nn.Module):
             return divergence.sum(dim=-1)
 
 
+class Nemotron4MultiHeadIndexer(Nemotron4IndexerBase):
+    """Multi-head indexer: ``index_num_heads`` query heads, one key and a weight per query head.
+
+    The queries read the layer-normed input, the keys are layer-normed after their projection, and the score of
+    a query and a key is ``sum_h weight[h] * relu(query[h] . key) / sqrt(index_head_dim * index_num_heads)``.
+    Projections and norms run in the model dtype and the scores are accumulated in FP32. The indexer is frozen:
+    no loss is defined for it.
+    """
+
+    # The scores of a chunk are [batch, chunk, heads, sequence] before the heads are summed.
+    query_chunk = 128
+
+    def __init__(self, config: Nemotron4TextConfig, dtype: torch.dtype) -> None:
+        super().__init__(config.index_topk)
+        self.num_heads = config.index_num_heads
+        self.head_dim = config.index_head_dim
+        self.q_input_norm = nn.LayerNorm(config.hidden_size, eps=config.index_norm_eps, dtype=dtype)
+        self.wq_b = Nemotron4IndexerProjection(config.hidden_size, self.num_heads * self.head_dim, dtype)
+        self.wk = Nemotron4IndexerProjection(config.hidden_size, self.head_dim, dtype)
+        self.weights_proj = Nemotron4IndexerProjection(config.hidden_size, self.num_heads, dtype)
+        self.k_norm = nn.LayerNorm(self.head_dim, eps=config.index_norm_eps, dtype=dtype)
+        self.requires_grad_(False)
+
+    def project(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the query heads followed by their weights, [batch, sequence, index_num_heads *
+        (index_head_dim + 1)], and the normed keys, [batch, sequence, index_head_dim]."""
+        query = self.wq_b(self.q_input_norm(hidden_states))
+        return torch.cat((query, self.weights_proj(hidden_states)), dim=-1), self.k_norm(self.wk(hidden_states))
+
+    def scores(self, query: torch.Tensor, key: torch.Tensor) -> torch.Tensor:
+        """Return the head-weighted rectified dot products [batch, chunk, sequence] in FP32."""
+        heads = query[..., : -self.num_heads].float().unflatten(-1, (self.num_heads, self.head_dim))
+        weights = query[..., -self.num_heads :].float() * self.num_heads**-0.5
+        return weighted_relu_index_scores(heads, key.transpose(-1, -2), weights)
+
+    def enable_loss(self, coeff: float, use_sparse_loss: bool) -> None:
+        """Reject the indexer loss, which is defined for the single-head indexer only."""
+        raise NotImplementedError(
+            "The Nemotron 4 indexer loss (indexer_loss_coeff) is not implemented for the multi-head indexer"
+        )
+
+
 def _hidden_keys(
     chunk: torch.Tensor, position: torch.Tensor, attention_mask: torch.Tensor | None, rows: Nemotron4PackedRows | None
 ) -> torch.Tensor:
@@ -443,7 +526,8 @@ class Nemotron4Attention(nn.Module):
             self.head_dim**-0.5,
             num_gqa_groups=self.num_kv_heads,
         )
-        self.indexer = Nemotron4Indexer(config, dtype)
+        indexer_cls = Nemotron4Indexer if config.index_num_heads is None else Nemotron4MultiHeadIndexer
+        self.indexer = indexer_cls(config, dtype)
 
     def forward(
         self,

@@ -467,6 +467,7 @@ MODEL_ARCH_MAPPING = OrderedDict(
             "Nemotron4ForConditionalGeneration",
             ("nemo_automodel.components.models.nemotron4.model", "Nemotron4ForConditionalGeneration"),
         ),
+        ("NemoChonkForCausalLM", ("nemo_automodel.components.models.nemochonk.model", "NemoChonkForCausalLM")),
     ]
 )
 
@@ -478,6 +479,7 @@ _CUSTOM_CONFIG_REGISTRATIONS: Dict[str, Tuple[str, str]] = {
     "ergo": ("nemo_automodel.components.models.ergo.config", "ErgoConfig"),
     "nemotron4": ("nemo_automodel.components.models.nemotron4.config", "Nemotron4Config"),
     "nemotron4_text": ("nemo_automodel.components.models.nemotron4.config", "Nemotron4TextConfig"),
+    "nemochonk": ("nemo_automodel.components.models.nemochonk.config", "NemoChonkConfig"),
     "d1_omni": ("nemo_automodel.components.models.d1.config", "D1OmniConfig"),
     "step5": ("nemo_automodel.components.models.step5.configuration", "Step5Config"),
     "step5_vl": ("nemo_automodel.components.models.step5.configuration", "Step5VLConfig"),

@@ -51,7 +51,7 @@ from nemo_automodel.components.models.nemotron4.cp import (
 from nemo_automodel.components.models.nemotron4.gdp import Nemotron4PackedRows
 from nemo_automodel.components.models.nemotron4.layers import (
     Nemotron4Block,
-    Nemotron4Indexer,
+    Nemotron4IndexerBase,
     Nemotron4ShortcutMoEBlock,
     Nemotron4WideResidualRead,
     block_stream_regions,
@@ -953,6 +953,8 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
                 parameter.copy_(time_step + torch.log(-torch.expm1(-time_step)))
             elif name.endswith("A_log"):
                 parameter.copy_(torch.empty(parameter.shape).uniform_(*config.gdp_a_init_range).log())
+            elif name.endswith(".bias"):
+                parameter.zero_()
             elif parameter.ndim == 1:
                 parameter.fill_(1.0)
             elif name.endswith(_OUTPUT_PROJECTION_SUFFIXES):
