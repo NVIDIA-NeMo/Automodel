@@ -137,7 +137,7 @@ def _run_fsdp2_ragged_negatives_worker(backend: str, device_type: str) -> None:
         )
         mesh[("dp_replicate", "dp_shard")]._flatten("dp")
         mesh[("dp_replicate", "dp_shard", "cp")]._flatten("dp_cp")
-        fully_shard(student.embedding, mesh=mesh["dp_shard"])
+        fully_shard(student.embedding, mesh=mesh["dp_shard"], reshard_after_forward=True)
         assert isinstance(student.embedding.weight, DTensor)
         optimizer = torch.optim.AdamW(student.parameters(), lr=1e-2)
 
@@ -210,29 +210,52 @@ def _run_fsdp2_ragged_negatives_worker(backend: str, device_type: str) -> None:
         dist.broadcast(peer_projection, src=0)
         torch.testing.assert_close(after_projection, peer_projection)
 
-        # If one GPU's entire batch has zero hard negatives (as BiEncoderDistillCollator
-        # emits when max_negs == 0), training must raise ValueError on every rank before
-        # entering student_model(n_batch) instead of stalling FSDP2.
-        zero_neg_batch = {
-            **batch,
-            "n_input_ids": torch.zeros((batch_size, 0, 0), dtype=torch.long) if rank == 1 else batch["n_input_ids"],
-            "n_attention_mask": (
-                torch.zeros((batch_size, 0, 0), dtype=torch.long) if rank == 1 else batch["n_attention_mask"]
-            ),
-            "n_mask": torch.zeros((batch_size, 0), dtype=torch.long) if rank == 1 else batch["n_mask"],
-            "t_n_pool": torch.zeros((batch_size, 0, 6)) if rank == 1 else batch["t_n_pool"],
-        }
-        with pytest.raises(ValueError, match="at least one unmasked hard negative"):
-            recipe._run_train_optim_step([zero_neg_batch], max_grad_norm=1.0)
+        # Verify invalid batches fail on every rank before either calls the student model.
+        forward_calls = 0
 
-        # An individual query with zero unmasked hard negatives must also fail before forward.
-        empty_query_batch = {
-            **batch,
-            "n_mask": torch.tensor([[1, 1, 0], [0, 0, 0]], dtype=torch.long) if rank == 1 else batch["n_mask"],
-        }
-        with pytest.raises(ValueError, match="at least one unmasked hard negative"):
-            recipe._run_train_optim_step([empty_query_batch], max_grad_norm=1.0)
+        def _count_forward(_module: nn.Module, _inputs: tuple) -> None:
+            nonlocal forward_calls
+            forward_calls += 1
 
+        hook = student.register_forward_pre_hook(_count_forward)
+        try:
+            # If one GPU's entire batch has zero hard negatives (as BiEncoderDistillCollator
+            # emits when max_negs == 0), training must raise ValueError on every rank before
+            # entering student_model(n_batch) instead of stalling FSDP2.
+            zero_neg_batch = {
+                **batch,
+                "n_input_ids": (
+                    torch.zeros((batch_size, 0, 0), dtype=torch.long) if rank == 1 else batch["n_input_ids"]
+                ),
+                "n_attention_mask": (
+                    torch.zeros((batch_size, 0, 0), dtype=torch.long) if rank == 1 else batch["n_attention_mask"]
+                ),
+                "n_mask": torch.zeros((batch_size, 0), dtype=torch.long) if rank == 1 else batch["n_mask"],
+                "t_n_pool": torch.zeros((batch_size, 0, 6)) if rank == 1 else batch["t_n_pool"],
+            }
+            with pytest.raises(ValueError, match="at least one unmasked hard negative"):
+                recipe._run_train_optim_step([zero_neg_batch], max_grad_norm=1.0)
+
+            # An individual query with zero unmasked hard negatives must also fail before forward.
+            empty_query_batch = {
+                **batch,
+                "n_mask": torch.tensor([[1, 1, 0], [0, 0, 0]], dtype=torch.long) if rank == 1 else batch["n_mask"],
+            }
+            with pytest.raises(ValueError, match="at least one unmasked hard negative"):
+                recipe._run_train_optim_step([empty_query_batch], max_grad_norm=1.0)
+
+            # A malformed n_mask shape [B, K, 1] on one rank must raise the same shape error
+            # on both ranks before either calls the student model.
+            invalid_mask_shape_batch = {
+                **batch,
+                "n_mask": batch["n_mask"].unsqueeze(-1) if rank == 1 else batch["n_mask"],
+            }
+            with pytest.raises(ValueError, match=r"n_mask to have shape \[B, K\]"):
+                recipe._run_train_optim_step([invalid_mask_shape_batch], max_grad_norm=1.0)
+        finally:
+            hook.remove()
+
+        assert forward_calls == 0, f"rank {rank}: student forward was called {forward_calls} time(s) on invalid batches"
         assert torch.equal(_full_param(student.embedding.weight).detach(), after_backbone)
         assert torch.equal(student.projection.weight.detach(), after_projection)
 

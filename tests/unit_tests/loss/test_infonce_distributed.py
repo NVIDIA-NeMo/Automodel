@@ -205,11 +205,16 @@ def _invalid_negatives_step(rank: int, mode: str, init_file: str, output_prefix:
             else:
                 s_n, t_n = None, None
             mask = None
-        else:  # empty_query_row
+        elif mode == "empty_query_row":
             k = 1 if rank == 0 else 2
             s_n = torch.randn(_BATCH, k, _STUDENT_HIDDEN, generator=generator)
             t_n = torch.randn(_BATCH, k, _TEACHER_HIDDEN, generator=generator)
             mask = torch.tensor([[1], [1]]) if rank == 0 else torch.tensor([[1, 0], [0, 0]])
+        else:  # invalid_mask_shape
+            k = 1 if rank == 0 else 2
+            s_n = torch.randn(_BATCH, k, _STUDENT_HIDDEN, generator=generator)
+            t_n = torch.randn(_BATCH, k, _TEACHER_HIDDEN, generator=generator)
+            mask = torch.tensor([[1], [1]]) if rank == 0 else torch.ones(_BATCH, k, 1, dtype=torch.long)
 
         errors = {}
         for name, fn in (
@@ -237,9 +242,16 @@ def _invalid_negatives_step(rank: int, mode: str, init_file: str, output_prefix:
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("mode", ["none_on_one_rank", "empty_query_row"])
-def test_zero_hard_negatives_raises_value_error_on_every_rank(tmp_path, mode):
-    """Any rank or query with zero hard negatives while another has hard negatives fails fast on every rank."""
+@pytest.mark.parametrize(
+    ("mode", "expected_msg"),
+    [
+        ("none_on_one_rank", "at least one unmasked hard negative per query"),
+        ("empty_query_row", "at least one unmasked hard negative per query"),
+        ("invalid_mask_shape", "hard_negatives_mask to have shape [B, K]"),
+    ],
+)
+def test_zero_hard_negatives_raises_value_error_on_every_rank(tmp_path, mode, expected_msg):
+    """Any rank with missing/empty hard negatives or a malformed mask shape fails fast on every rank."""
     mp.spawn(
         _invalid_negatives_step,
         args=(mode, str(tmp_path / "rendezvous"), str(tmp_path / "result")),
@@ -250,4 +262,4 @@ def test_zero_hard_negatives_raises_value_error_on_every_rank(tmp_path, mode):
         errors = torch.load(tmp_path / f"result.{rank}", weights_only=True)
         for key in ("nce", "kd"):
             assert errors[key] is not None
-            assert "at least one unmasked hard negative per query" in errors[key]
+            assert expected_msg in errors[key]

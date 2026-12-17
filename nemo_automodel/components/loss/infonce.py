@@ -49,22 +49,42 @@ def _pad_hard_negatives_for_gather(
             another rank passes ``None``/``K == 0`` or any query row has zero
             unmasked hard negatives.
     """
+    batch = queries[0].shape[0]
     local_k = 0 if negatives[0] is None else negatives[0].shape[1]
+    local_invalid_mask_shape = (
+        1
+        if (local_k > 0 and hard_negatives_mask is not None and tuple(hard_negatives_mask.shape) != (batch, local_k))
+        else 0
+    )
     local_empty_query = (
         1
         if (
             local_k > 0
+            and not local_invalid_mask_shape
             and hard_negatives_mask is not None
-            and hard_negatives_mask.ndim == 2
             and bool((hard_negatives_mask.ne(0).sum(dim=1) == 0).any().item())
         )
         else 0
     )
-    stats = torch.tensor([-local_k, local_k, local_empty_query], dtype=torch.long, device=queries[0].device)
+    stats = torch.tensor(
+        [-local_k, local_k, local_invalid_mask_shape, local_empty_query],
+        dtype=torch.long,
+        device=queries[0].device,
+    )
     dist.all_reduce(stats, op=dist.ReduceOp.MAX)
     min_k = -int(stats[0].item())
     global_k = int(stats[1].item())
-    any_empty_query = int(stats[2].item()) > 0
+    any_invalid_mask_shape = int(stats[2].item()) > 0
+    any_empty_query = int(stats[3].item()) > 0
+    if any_invalid_mask_shape:
+        if local_invalid_mask_shape:
+            got_shape = None if hard_negatives_mask is None else tuple(hard_negatives_mask.shape)
+            detail = f"got {got_shape}, expected {(batch, local_k)}"
+        else:
+            detail = "another rank received a malformed hard_negatives_mask shape"
+        raise ValueError(
+            f"cross_device_negatives requires hard_negatives_mask to have shape [B, K] on every rank; {detail}"
+        )
     if global_k == 0:
         return [None] * len(negatives), None
     if min_k == 0 or any_empty_query:
@@ -73,7 +93,6 @@ def _pad_hard_negatives_for_gather(
             f"when hard negatives are used; got local K={local_k}, min K={min_k}, max K={global_k}"
         )
 
-    batch = queries[0].shape[0]
     if hard_negatives_mask is None:
         hard_negatives_mask = torch.ones(batch, local_k, dtype=torch.long, device=queries[0].device)
     pad = global_k - local_k

@@ -99,16 +99,19 @@ def _unpack_qpn(batch: dict[str, torch.Tensor]):
 def _validate_distributed_hard_negatives(
     n_batch: dict[str, torch.Tensor] | None,
     n_mask: torch.Tensor | None,
+    expected_mask_shape: tuple[int, int] | None,
     device: torch.device,
 ) -> None:
-    """Validate hard-negative presence across ranks before running model forward.
+    """Validate hard-negative presence and mask shape across ranks before model forward.
 
     Under FSDP2, a rank whose batch has zero hard negatives skips
-    ``student_model(n_batch)`` while another rank enters it, stalling FSDP
-    parameter collectives before the loss runs. All ranks participate in one
-    all-reduce up front so either every rank has zero hard negatives (pure
-    in-batch mode), every query on every rank has at least one unmasked hard
-    negative, or every rank raises ``ValueError`` before entering forward.
+    ``student_model(n_batch)`` while another rank enters it, or a rank with a
+    malformed ``n_mask`` shape fails before ``student_model(n_batch)`` while its
+    peer enters forward; either way FSDP parameter collectives stall before the
+    loss runs. All ranks participate in one all-reduce up front so either every
+    rank has zero hard negatives (pure in-batch mode), every rank has a valid
+    ``[B, K]`` mask with at least one unmasked hard negative per query, or every
+    rank raises ``ValueError`` before entering forward.
     """
     if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
         return
@@ -116,14 +119,44 @@ def _validate_distributed_hard_negatives(
         return
 
     local_has_negs = 1 if n_batch is not None else 0
-    local_empty_query = (
-        1 if (n_mask is not None and n_mask.ndim == 2 and bool((n_mask.ne(0).sum(dim=1) == 0).any().item())) else 0
+    local_invalid_mask_shape = (
+        1
+        if (
+            n_batch is not None
+            and (n_mask is None or expected_mask_shape is None or tuple(n_mask.shape) != expected_mask_shape)
+        )
+        else 0
     )
-    stats = torch.tensor([-local_has_negs, local_has_negs, local_empty_query], dtype=torch.long, device=device)
+    local_empty_query = (
+        1
+        if (
+            n_batch is not None
+            and not local_invalid_mask_shape
+            and n_mask is not None
+            and bool((n_mask.ne(0).sum(dim=1) == 0).any().item())
+        )
+        else 0
+    )
+    stats = torch.tensor(
+        [-local_has_negs, local_has_negs, local_invalid_mask_shape, local_empty_query],
+        dtype=torch.long,
+        device=device,
+    )
     torch.distributed.all_reduce(stats, op=torch.distributed.ReduceOp.MAX)
     min_has_negs = -int(stats[0].item())
     max_has_negs = int(stats[1].item())
-    any_empty_query = int(stats[2].item()) > 0
+    any_invalid_mask_shape = int(stats[2].item()) > 0
+    any_empty_query = int(stats[3].item()) > 0
+    if any_invalid_mask_shape:
+        if local_invalid_mask_shape:
+            got_shape = None if n_mask is None else tuple(n_mask.shape)
+            detail = f"got n_mask.shape={got_shape}, expected={expected_mask_shape}"
+        else:
+            detail = "another rank received a malformed n_mask shape"
+        raise ValueError(
+            "Distributed distillation requires n_mask to have shape [B, K] matching "
+            f"(batch_size, num_negatives) on every rank; {detail}."
+        )
     if max_has_negs == 0:
         return
     if min_has_negs == 0 or any_empty_query:
@@ -455,7 +488,12 @@ class EmbeddingDistillRecipe(TrainBiEncoderRecipe):
         batch = _move_to_device(batch, self.dist_env.device)
         q_batch, d_batch, n_batch, n_mask = _unpack_qpn(batch)
         if uses_hard_negatives:
-            _validate_distributed_hard_negatives(n_batch, n_mask, self.dist_env.device)
+            expected_mask_shape = (
+                (q_batch["input_ids"].shape[0], batch["n_input_ids"].shape[1])
+                if n_batch is not None and batch["n_input_ids"].shape[0] == q_batch["input_ids"].shape[0]
+                else None
+            )
+            _validate_distributed_hard_negatives(n_batch, n_mask, expected_mask_shape, self.dist_env.device)
 
         student_model = self.model_parts[0]
         train_ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16) if torch.cuda.is_available() else nullcontext()
