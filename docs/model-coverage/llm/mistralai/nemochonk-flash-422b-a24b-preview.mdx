@@ -1,0 +1,112 @@
+---
+title: "NemoChonk-Flash-422B-A24B-Preview"
+description: "Fine-tune NemoChonk-Flash-422B-A24B-Preview with NeMo AutoModel on packed Tulu-3 data using HybridEP expert parallelism, full or LoRA."
+slug: model-coverage/large-language-models/mistralai/NemoChonk-Flash-422B-A24B-Preview
+---
+
+[NemoChonk Flash](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview) is Mistral AI's
+422B-parameter (24B active) Mixture-of-Experts (MoE) model: gated delta product (GDP) mixers and sparse
+attention over three residual streams, with a latent shortcut MoE. NeMo AutoModel provides the text model
+as `NemoChonkForCausalLM`, a subclass of the Nemotron Shortcut implementation
+(`Nemotron4ForConditionalGeneration`) with the checkpoint's multi-head sparse-attention indexer, its
+three multi-token prediction depths, and a loader for the released tensor names.
+
+## Fine-Tune NemoChonk Flash
+
+Follow the [installation instructions](/get-started/installation). The full fine-tuning recipe runs on
+8 nodes x 4 GB300 (32 GPUs) and the LoRA recipe on 2 nodes x 4 GB300 (8 GPUs); use the
+[Slurm launcher guide](/job-launchers/slurm-cluster) for multi-node runs.
+
+The released repository holds `params.json` and Mistral's tensor names. Prepare a directory with the
+translated `config.json` beside links to the released files, and tokenize Tulu-3 with the checkpoint's
+own tokenizer:
+
+```bash
+export RELEASED=/data/NemoChonk-Flash-422B-A24B-Preview
+export CHECKPOINT=/data/nemochonk-flash
+export TULU3=/data/nemochonk_tulu3
+python -m nemo_automodel.components.models.nemochonk.prepare_checkpoint "$RELEASED" "$CHECKPOINT"
+uv run --with "mistral-common>=2.0.0rc1" python examples/llm_finetune/nemochonk/prepare_tulu3.py \
+  --tekken "$RELEASED/tekken.json" --out "$TULU3" --max-lengths 3072 4096
+```
+
+The following command launches the full fine-tuning recipe:
+
+```bash
+uv run torchrun --nnodes=8 --nproc-per-node=4 \
+  --node-rank="$NODE_RANK" --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
+  -m nemo_automodel.cli.app examples/llm_finetune/nemochonk/nemochonk_flash_tulu3_packed_ep32_gb300.yaml \
+  --model.pretrained_model_name_or_path ${CHECKPOINT} --dataset.dataset_path ${TULU3}/len3072
+```
+
+## Choose a Workflow
+
+| Goal | Start Here |
+| --- | --- |
+| Full fine-tuning on packed Tulu-3 | [nemochonk_flash_tulu3_packed_ep32_gb300.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/nemochonk/nemochonk_flash_tulu3_packed_ep32_gb300.yaml) |
+| LoRA on packed Tulu-3 | [nemochonk_flash_tulu3_packed_lora_gb300.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/nemochonk/nemochonk_flash_tulu3_packed_lora_gb300.yaml) |
+
+### Configuration
+
+| Setting | Full fine-tuning | LoRA |
+| --- | --- | --- |
+| GPUs | 32 GB300 | 8 GB300 |
+| Parallelism | EP32, PP1, CP1, TP1; FSDP2 over the 32 ranks | EP8, PP1, CP1, TP1; FSDP2 over the 8 ranks |
+| Sequence | Packed THD, 3,072 tokens | Packed THD, 4,096 tokens |
+| Batch | Global 32, one pack per rank | Global 8, one pack per rank |
+| Trained parameters | All text parameters | Rank 16, alpha 32 on every `*_proj` module |
+| Activation checkpointing | On | Off |
+| Attention | FA4 with the indexer's sparse key selection | FA4 with the indexer's sparse key selection |
+| Experts | `torch_mm`, HybridEP dispatcher | `torch_mm`, HybridEP dispatcher |
+| Optimizer | TE FusedAdam, LR 5e-6, FP32 master weights and moments | TE FusedAdam, LR 1e-4, FP32 master weights and moments |
+
+Both recipes add the loss of the three multi-token prediction depths to the training loss. A query
+with more than 2,048 visible keys keeps the 2,048 keys its indexer scores highest; shorter rows attend
+to every key.
+
+## Checkpoint
+
+`prepare_checkpoint` translates `params.json` into the configuration the model reads and leaves the
+released files in place. At load, the released tensors go straight into the model's layout: the packed
+MXFP4 routed experts are unpacked to BF16, the GDP projections are fused in the order the mixer uses,
+and the router biases stay in FP32. Every other tensor is BF16, as released. Training checkpoints are
+saved under the model's own tensor names.
+
+The released vision encoder is not loaded: image input is not implemented, and the model raises when
+it is asked to build the vision tower.
+
+## Tulu-3 Data
+
+`prepare_tulu3.py` shuffles `allenai/tulu-3-sft-mixture` with seed 1234 and renders each conversation
+with `mistral-common` in fine-tuning mode. The checkpoint always opens a thinking block after
+`[/INST]`, and Tulu-3 answers carry none, so every assistant turn is rendered as
+`[/INST][THINK][/THINK]answer</s>` with reasoning effort `low`. Only the assistant turns are
+supervised. The rows are written in the next-token layout the recipes read, with a manifest that
+records the seed, the tokenizer version and a hash of the first rows.
+
+## Model Reference
+
+### Model Architecture
+
+| Property | Value |
+| --- | --- |
+| Task | Text Generation |
+| Architectures | `NemoChonkForCausalLM` on `Nemotron4ForConditionalGeneration`; `model_type: nemochonk` |
+| Parameters | 422B total, 24B active |
+| Language model | 56 blocks, hidden size 5,632, vocabulary 262,144, three residual streams |
+| Blocks | 16 GDP mixers, 4 MLPs, 24 GDP mixers with a shortcut MoE, 12 attentions with a shortcut MoE |
+| Attention | 32 heads of 256 dimensions, one key-value head, no positional encoding; sparse selection of 2,048 keys by an 8-head indexer |
+| GDP | 40 heads, 128-dimensional keys, 64-dimensional values, 3 Householder steps per token |
+| Experts | 512 routed (top-10) in a 1,536-dimensional latent and one shared |
+| Multi-token prediction | One block, three depths |
+| Checkpoint precision | BF16; MXFP4 routed experts; FP32 router biases |
+
+### Available Models
+
+| Model | Hugging Face ID |
+|---|---|
+| NemoChonk Flash | [`mistralai/NemoChonk-Flash-422B-A24B-Preview`](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview) |
+
+## Related Resources
+
+- [Run on a cluster](/job-launchers/slurm-cluster)
