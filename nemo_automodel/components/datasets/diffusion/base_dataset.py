@@ -15,7 +15,7 @@
 import json
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Hashable, Sequence
+from collections.abc import Hashable, Iterator, Sequence
 from pathlib import Path
 from typing import Any, TypeAlias, TypedDict
 
@@ -25,9 +25,9 @@ from .multi_tier_bucketing import MultiTierBucketCalculator
 
 logger = logging.getLogger(__name__)
 
-_JsonScalar: TypeAlias = int | float | str | bool | None
-_ResolutionKey: TypeAlias = tuple[int, int, *tuple[_JsonScalar, ...]]
-_BucketKey: TypeAlias = tuple[str, _ResolutionKey]
+_JsonValue: TypeAlias = str | int | float | bool | None | list["_JsonValue"] | dict[str, "_JsonValue"]
+_ShardRecord: TypeAlias = tuple[Path, int, dict[str, _JsonValue]]
+_BucketKey: TypeAlias = tuple[str, tuple[int, int]]
 
 
 class _BucketGroup(TypedDict):
@@ -70,56 +70,80 @@ class BaseMultiresolutionDataset(Dataset[dict[str, Any]], ABC):
         # Initialize bucket calculator for dynamic batch sizes
         self.calculator = MultiTierBucketCalculator(quantization=quantization)
 
+    def _resolve_contained_path(self, path_value: str, *, field_name: str) -> Path:
+        """Resolve a cache-relative or absolute path and require it to stay inside ``cache_dir``."""
+        candidate = Path(path_value)
+        if not candidate.is_absolute():
+            candidate = self.cache_dir / candidate
+        resolved = candidate.resolve()
+        cache_dir = self.cache_dir.resolve()
+        try:
+            resolved.relative_to(cache_dir)
+        except ValueError as exc:
+            raise ValueError(f"{field_name} {resolved} is outside cache directory {cache_dir}") from exc
+        return resolved
+
+    def _read_metadata_shards(self) -> tuple[dict[str, _JsonValue], Iterator[_ShardRecord]]:
+        """Read ``metadata.json`` and lazily iterate the records of its shard files.
+
+        Returns:
+            The manifest and an iterator of ``(shard_path, record_index, record)``.
+            The manifest is validated eagerly; shard files are read and validated
+            as the iterator advances.
+        """
+        metadata_file = self.cache_dir / "metadata.json"
+        if not metadata_file.is_file():
+            raise FileNotFoundError(f"No metadata.json found in {self.cache_dir}")
+
+        with metadata_file.open("r", encoding="utf-8") as file:
+            manifest = json.load(file)
+        if not isinstance(manifest, dict):
+            raise ValueError(f"Invalid metadata format in {metadata_file}: expected a mapping")
+
+        shards = manifest.get("shards")
+        if not isinstance(shards, list) or not all(isinstance(name, str) and name for name in shards):
+            raise ValueError(f"Invalid metadata format in {metadata_file}: 'shards' must be a list of file names")
+
+        def records() -> Iterator[_ShardRecord]:
+            for shard_index, shard_name in enumerate(shards):
+                shard_path = self._resolve_contained_path(shard_name, field_name=f"shards[{shard_index}]")
+                with shard_path.open("r", encoding="utf-8") as file:
+                    shard = json.load(file)
+                if not isinstance(shard, list):
+                    raise ValueError(f"Metadata shard {shard_path} must contain a list of sample mappings")
+                for item_index, item in enumerate(shard):
+                    if not isinstance(item, dict):
+                        raise ValueError(f"Metadata shard {shard_path} item {item_index} must be a mapping")
+                    yield shard_path, item_index, item
+
+        return manifest, records()
+
     def _load_metadata(self) -> list[dict[str, Any]]:
         """Load metadata from cache directory.
 
         Expects metadata.json with "shards" key referencing shard files.
         """
-        metadata_file = self.cache_dir / "metadata.json"
+        _, records = self._read_metadata_shards()
 
-        if not metadata_file.exists():
-            raise FileNotFoundError(f"No metadata.json found in {self.cache_dir}")
-
-        with open(metadata_file, "r") as f:
-            data = json.load(f)
-
-        if not isinstance(data, dict) or "shards" not in data:
-            raise ValueError(f"Invalid metadata format in {metadata_file}. Expected dict with 'shards' key.")
-
-        shards = data["shards"]
-        if not isinstance(shards, list):
-            raise ValueError(f"Invalid metadata format in {metadata_file}. Expected 'shards' to be a list.")
-
-        # Load all shard files
         metadata: list[dict[str, Any]] = []
         resolution_key: str | None = None
-        for shard_name in shards:
-            if not isinstance(shard_name, str):
+        for shard_path, record_idx, record in records:
+            if resolution_key is None:
+                resolution_key = "bucket_resolution" if "bucket_resolution" in record else "crop_resolution"
+            resolution = record.get(resolution_key)
+            if (
+                not isinstance(resolution, list)
+                or len(resolution) != 2
+                or not all(isinstance(side, int) for side in resolution)
+            ):
                 raise ValueError(
-                    f"Invalid metadata format in {metadata_file}. Expected each shard name in 'shards' to be a string."
+                    f"Invalid record {record_idx} in {shard_path}: "
+                    f"'{resolution_key}' must be a list of exactly two integers."
                 )
-            shard_path = self.cache_dir / shard_name
-            with open(shard_path, "r") as f:
-                shard_data = json.load(f)
-
-            if not isinstance(shard_data, list):
-                raise ValueError(f"Invalid shard format in {shard_path}. Expected a list of records.")
-
-            for record_idx, record in enumerate(shard_data):
-                if not isinstance(record, dict):
-                    raise ValueError(f"Invalid record {record_idx} in {shard_path}: expected a dict.")
-                if resolution_key is None:
-                    resolution_key = "bucket_resolution" if "bucket_resolution" in record else "crop_resolution"
-                resolution = record.get(resolution_key)
-                if not isinstance(resolution, list) or len(resolution) < 2:
-                    raise ValueError(
-                        f"Invalid record {record_idx} in {shard_path}: "
-                        f"'{resolution_key}' must be a list with at least 2 entries."
-                    )
-                metadata.append(record)
+            metadata.append(record)
 
         if not metadata:
-            raise ValueError(f"No metadata records loaded from {metadata_file}.")
+            raise ValueError(f"No metadata records loaded from {self.cache_dir / 'metadata.json'}.")
 
         return metadata
 
@@ -142,12 +166,8 @@ class BaseMultiresolutionDataset(Dataset[dict[str, Any]], ABC):
         for idx, item in enumerate(self.metadata):
             aspect_ratio: float = item.get("aspect_ratio", 1.0)
             aspect_name = self._aspect_ratio_to_name(aspect_ratio)
-            raw_resolution: list[Any] = item[resolution_key]
-            width: int = raw_resolution[0]
-            height: int = raw_resolution[1]
-            spatial_resolution: tuple[int, int] = (width, height)
-            tail: tuple[_JsonScalar, ...] = tuple(raw_resolution[2:])
-            resolution: _ResolutionKey = (width, height, *tail)
+            width, height = item[resolution_key]
+            resolution: tuple[int, int] = (width, height)
             bucket_key: _BucketKey = (aspect_name, resolution)
 
             if bucket_key not in bucket_groups:
@@ -155,7 +175,7 @@ class BaseMultiresolutionDataset(Dataset[dict[str, Any]], ABC):
                     "indices": [],
                     "aspect_name": aspect_name,
                     "aspect_ratio": aspect_ratio,
-                    "resolution": spatial_resolution,
+                    "resolution": resolution,
                     "pixels": width * height,
                 }
                 bucket_groups[bucket_key] = group

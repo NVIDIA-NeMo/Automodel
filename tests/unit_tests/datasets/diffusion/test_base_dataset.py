@@ -19,7 +19,6 @@ from typing import Any
 import pytest
 
 from nemo_automodel.components.datasets.diffusion.base_dataset import BaseMultiresolutionDataset
-from nemo_automodel.components.datasets.diffusion.sampler import SequentialBucketSampler
 
 pytestmark = pytest.mark.cpu_only
 
@@ -37,11 +36,11 @@ def _write_json(path: Path, data: object) -> None:
     ("manifest", "shard", "match"),
     [
         ({"shards": None}, [], r"metadata\.json.*shards"),
-        ({"shards": [5]}, [], r"metadata\.json.*shards.*string"),
+        ({"shards": [5]}, [], r"metadata\.json.*shards.*file names"),
         ({"shards": []}, [], r"No metadata records.*metadata\.json"),
         ({"shards": ["shard.json"]}, [], r"No metadata records.*metadata\.json"),
         ({"shards": ["shard.json"]}, {"sample": {}}, r"shard\.json.*list"),
-        ({"shards": ["shard.json"]}, [[]], r"record 0.*shard\.json.*dict"),
+        ({"shards": ["shard.json"]}, [[]], r"shard\.json item 0.*mapping"),
         ({"shards": ["shard.json"]}, [{}], r"record 0.*shard\.json.*crop_resolution"),
         (
             {"shards": ["shard.json"]},
@@ -49,6 +48,16 @@ def _write_json(path: Path, data: object) -> None:
             r"record 1.*shard\.json.*bucket_resolution",
         ),
         ({"shards": ["shard.json"]}, [{"crop_resolution": [64]}], r"record 0.*shard\.json.*crop_resolution"),
+        (
+            {"shards": ["shard.json"]},
+            [{"bucket_resolution": [64, 64, 16]}],
+            r"record 0.*shard\.json.*exactly two integers",
+        ),
+        (
+            {"shards": ["shard.json"]},
+            [{"bucket_resolution": ["64", "64"]}],
+            r"record 0.*shard\.json.*exactly two integers",
+        ),
     ],
 )
 def test_invalid_metadata_raises_value_error(tmp_path: Path, manifest: object, shard: object, match: str) -> None:
@@ -78,49 +87,4 @@ def test_bucket_grouping_order_and_info(tmp_path: Path) -> None:
     assert dataset.get_bucket_info() == {
         "total_buckets": 3,
         "buckets": {"square/128x128": 2, "tall/32x64": 1, "wide/64x32": 1},
-    }
-
-
-def test_legacy_resolution_tail_keeps_separate_buckets(tmp_path: Path) -> None:
-    _write_json(tmp_path / "metadata.json", {"shards": ["shard.json"]})
-    _write_json(
-        tmp_path / "shard.json",
-        [
-            {"bucket_resolution": [64, 64, "legacy_a"]},
-            {"bucket_resolution": [64, 64, "legacy_b"]},
-        ],
-    )
-
-    dataset = _TestDataset(str(tmp_path))
-    first_key = ("square", (64, 64, "legacy_a"))
-    second_key = ("square", (64, 64, "legacy_b"))
-
-    assert dataset.sorted_bucket_keys == [first_key, second_key]
-    assert dataset.bucket_groups[first_key]["indices"] == [0]
-    assert dataset.bucket_groups[first_key]["resolution"] == (64, 64)
-    assert dataset.bucket_groups[second_key]["indices"] == [1]
-    assert dataset.bucket_groups[second_key]["resolution"] == (64, 64)
-
-    sampler = SequentialBucketSampler(
-        dataset,
-        base_batch_size=2,
-        drop_last=False,
-        shuffle_buckets=False,
-        shuffle_within_bucket=False,
-        num_replicas=1,
-        rank=0,
-    )
-
-    assert list(sampler) == [[0], [1]]
-    assert sampler.get_batch_info(0) == {
-        "bucket_key": first_key,
-        "resolution": (64, 64),
-        "batch_size": 2,
-        "aspect_name": "square",
-    }
-    assert sampler.get_batch_info(1) == {
-        "bucket_key": second_key,
-        "resolution": (64, 64),
-        "batch_size": 2,
-        "aspect_name": "square",
     }

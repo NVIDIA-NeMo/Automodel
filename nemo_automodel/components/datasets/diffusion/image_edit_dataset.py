@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 from collections.abc import Hashable, Mapping, Sequence
 from dataclasses import dataclass
@@ -240,54 +239,22 @@ class ImageEditDataset(BaseMultiresolutionDataset):
     def _resolve_contained_path(self, path_value: _MetadataValue, *, field_name: str) -> Path:
         if not isinstance(path_value, str) or not path_value:
             raise ValueError(f"{field_name} must be a non-empty path string")
-
-        candidate = Path(path_value)
-        if not candidate.is_absolute():
-            candidate = self.cache_dir / candidate
-        resolved = candidate.resolve()
-        cache_dir = self.cache_dir.resolve()
-        try:
-            resolved.relative_to(cache_dir)
-        except ValueError as exc:
-            raise ValueError(f"{field_name} {resolved} is outside cache directory {cache_dir}") from exc
-        return resolved
+        return super()._resolve_contained_path(path_value, field_name=field_name)
 
     def _load_metadata(self) -> list[dict[str, _MetadataValue]]:
-        metadata_file = self.cache_dir / "metadata.json"
-        if not metadata_file.is_file():
-            raise FileNotFoundError(f"No metadata.json found in {self.cache_dir}")
-
-        with metadata_file.open("r", encoding="utf-8") as file:
-            raw_manifest = json.load(file)
-        if not isinstance(raw_manifest, dict):
-            raise ValueError(f"Invalid metadata format in {metadata_file}: expected a mapping")
-        manifest = cast(dict[str, _MetadataValue], raw_manifest)
-
-        raw_shards = manifest.get("shards")
-        if not isinstance(raw_shards, list) or not all(isinstance(name, str) and name for name in raw_shards):
-            raise ValueError(f"Invalid metadata format in {metadata_file}: 'shards' must be a list of file names")
-
-        self.cache_manifest = manifest
+        manifest, records = self._read_metadata_shards()
+        self.cache_manifest = cast(dict[str, _MetadataValue], manifest)
 
         metadata: list[dict[str, _MetadataValue]] = []
-        for shard_index, shard_name in enumerate(raw_shards):
-            shard_path = self._resolve_contained_path(shard_name, field_name=f"shards[{shard_index}]")
-            with shard_path.open("r", encoding="utf-8") as file:
-                shard = json.load(file)
-            if not isinstance(shard, list):
-                raise ValueError(f"Metadata shard {shard_path} must contain a list of sample mappings")
-
-            for item_index, raw_item in enumerate(shard):
-                if not isinstance(raw_item, dict):
-                    raise ValueError(f"Metadata shard {shard_path} item {item_index} must be a mapping")
-                raw_item = cast(dict[str, _MetadataValue], raw_item)
-                if "cache_file" not in raw_item:
-                    raise ValueError(f"Metadata shard {shard_path} item {item_index} is missing 'cache_file'")
-                _parse_compound_bucket_signature(
-                    raw_item.get("compound_bucket_signature"),
-                    field_name=f"{shard_path.name}[{item_index}].compound_bucket_signature",
-                )
-                metadata.append(raw_item)
+        for shard_path, item_index, raw_item in records:
+            item = cast(dict[str, _MetadataValue], raw_item)
+            if "cache_file" not in item:
+                raise ValueError(f"Metadata shard {shard_path} item {item_index} is missing 'cache_file'")
+            _parse_compound_bucket_signature(
+                item.get("compound_bucket_signature"),
+                field_name=f"{shard_path.name}[{item_index}].compound_bucket_signature",
+            )
+            metadata.append(item)
 
         return metadata
 
