@@ -462,6 +462,8 @@ def config_dict_from_params(params: NemoChonkParams) -> NemoChonkConfigDict:
         "gdp_key_head_dim": gdp["qk_head_dim"],
         "gdp_num_groups": gdp["n_qk_heads"],
         "gdp_num_householder": gdp["num_householder"],
+        # The reference implementation of this checkpoint gives the kernel FP32 update gates.
+        "gdp_fp32_update_gate": True,
         "gdp_conv_kernel": gdp["conv_kernel_size"],
         "gdp_norm_eps": params["norm_eps"],
         "gdp_g_clamp_value": None if lower_bound is None else -lower_bound,

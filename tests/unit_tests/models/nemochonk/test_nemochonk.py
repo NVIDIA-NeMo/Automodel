@@ -155,6 +155,7 @@ def test_released_params_resolve_to_the_nemochonk_classes(tmp_path: Path) -> Non
     assert kinds == {"linear_attention": 16, "mlp": 4, "shortcut_moe_gdp": 24, "shortcut_moe_attn": 12}
     assert (text["index_topk"], text["index_num_heads"], text["index_head_dim"]) == (2048, 8, 128)
     assert (text["gdp_g_clamp_value"], text["num_nextn_predict_layers"], text["moe_latent_size"]) == (20.0, 3, 1536)
+    assert text["gdp_fp32_update_gate"] is True and Nemotron4TextConfig().gdp_fp32_update_gate is False
 
     # A value the implementation does not run and a field it does not know are both errors.
     with pytest.raises(NotImplementedError, match="nope"):

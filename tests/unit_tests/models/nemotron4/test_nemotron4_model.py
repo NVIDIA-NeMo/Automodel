@@ -1257,10 +1257,12 @@ def test_gdp_resets_do_not_carry_a_non_finite_document_into_the_next() -> None:
     assert torch.equal(packed[:, 5:], state_alone)
 
 
-def test_gdp_update_gate_keeps_the_bf16_value_and_the_fp32_gradient() -> None:
-    """The kernel gets the BF16 sigmoid of the gate logits; their gradient is the FP32 derivative, also where the
-    gate rounds to 1 (logits from 6.25 up), where the derivative of a BF16 sigmoid is zero."""
-    config = Nemotron4TextConfig(**tiny_text_config())
+@pytest.mark.parametrize("fp32_gate", [False, True], ids=["gate_in_compute_dtype", "gate_in_fp32"])
+def test_gdp_update_gate_keeps_the_bf16_value_and_the_fp32_gradient(fp32_gate: bool) -> None:
+    """The kernel gets the BF16 sigmoid of the gate logits, or the FP32 sigmoid with ``gdp_fp32_update_gate``; their
+    gradient is the FP32 derivative, also where the gate rounds to 1 in BF16 (logits from 6.25 up), where the
+    derivative of a BF16 sigmoid is zero."""
+    config = Nemotron4TextConfig(**tiny_text_config(gdp_fp32_update_gate=fp32_gate))
     mixer = Nemotron4GDPMixer(config, BackendConfig(gated_delta_product="torch", linear="torch"), torch.bfloat16)
     logits = torch.tensor([-8, -6, -1, 0, 1, 5, 6, 6.25, 7, 8, 8.5, 9], dtype=torch.bfloat16)
     gates = slice(mixer.widths[0] + mixer.widths[1], mixer.widths[0] + mixer.widths[1] + logits.numel())
@@ -1284,11 +1286,11 @@ def test_gdp_update_gate_keeps_the_bf16_value_and_the_fp32_gradient() -> None:
     mixer.kernel = kernel
     mixer(torch.zeros(1, 1, config.hidden_size, dtype=torch.bfloat16))
     (beta,) = seen
-    assert beta.dtype == torch.bfloat16
-    assert torch.equal(beta.flatten(), logits.sigmoid())
+    assert beta.dtype == (torch.float32 if fp32_gate else torch.bfloat16)
+    assert torch.equal(beta.flatten(), logits.float().sigmoid() if fp32_gate else logits.sigmoid())
 
     upstream = torch.linspace(-2, 3, logits.numel()).to(torch.bfloat16)
-    (gradient,) = torch.autograd.grad((beta.flatten() * upstream).sum(), projected)
+    (gradient,) = torch.autograd.grad((beta.flatten().float() * upstream.float()).sum(), projected)
     gate = logits.double().sigmoid()
     # The gradient is stored in BF16: one BF16 rounding unit.
     torch.testing.assert_close(

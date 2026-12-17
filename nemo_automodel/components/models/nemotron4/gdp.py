@@ -316,7 +316,13 @@ def _gated_delta_product_fla(
 
 @functools.cache
 def _warm_up_cudnn_gdp(
-    device: torch.device, heads: int, key_dim: int, value_dim: int, num_householder: int, with_backward: bool
+    device: torch.device,
+    heads: int,
+    key_dim: int,
+    value_dim: int,
+    num_householder: int,
+    with_backward: bool,
+    gate_dtype: torch.dtype,
 ) -> None:
     """Build both cuDNN GDP kernels of this head count before the first real call; runs once per argument set.
 
@@ -334,6 +340,7 @@ def _warm_up_cudnn_gdp(
         value_dim: Head dimension of the value.
         num_householder: Number of Householder updates per token.
         with_backward: Whether to build the backward kernels as well.
+        gate_dtype: Dtype of the update gates of the real call.
     """
     scale = key_dim**-0.5
     many = torch.cuda.get_device_properties(device).multi_processor_count // heads + 1
@@ -346,7 +353,7 @@ def _warm_up_cudnn_gdp(
                 torch.zeros(segments * num_householder, heads, key_dim, dtype=torch.bfloat16, device=device),
                 torch.zeros(segments * num_householder, heads, value_dim, dtype=torch.bfloat16, device=device),
                 torch.zeros(segments, heads, dtype=torch.float32, device=device),
-                torch.zeros(segments * num_householder, heads, dtype=torch.bfloat16, device=device),
+                torch.zeros(segments * num_householder, heads, dtype=gate_dtype, device=device),
             )
             offsets = torch.arange(segments + 1, dtype=torch.int32, device=device)
             arguments = (*inputs, offsets, num_householder, scale)
@@ -467,7 +474,9 @@ def _gated_delta_product_cudnn(
     if offsets is None:
         offsets = torch.arange(0, (batch + 1) * sequence, sequence, device=query.device, dtype=torch.int32)
     with_backward = torch.is_grad_enabled()
-    _warm_up_cudnn_gdp(query.device, heads, query.shape[-1], value.shape[-1], num_householder, with_backward)
+    _warm_up_cudnn_gdp(
+        query.device, heads, query.shape[-1], value.shape[-1], num_householder, with_backward, beta.dtype
+    )
     # cuDNN compiles its plan for the CUDA device that is current when the plan is built and launches it on the
     # tensors' device. Making the tensors' device current for the call keeps the two equal when the module is not
     # on the process's current device; it is a thread-local device switch, not a stream synchronization.
@@ -495,7 +504,13 @@ GDPGradients = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, tor
 
 @functools.cache
 def _warm_up_cudnn_gdp_split(
-    device: torch.device, heads: int, key_dim: int, value_dim: int, num_householder: int, with_backward: bool
+    device: torch.device,
+    heads: int,
+    key_dim: int,
+    value_dim: int,
+    num_householder: int,
+    with_backward: bool,
+    gate_dtype: torch.dtype,
 ) -> None:
     """Build the cuDNN kernels of the token split before the first real call; runs once per argument set.
 
@@ -509,6 +524,7 @@ def _warm_up_cudnn_gdp_split(
         value_dim: Head dimension of the value.
         num_householder: Number of Householder updates per token.
         with_backward: Whether to build the backward kernels as well.
+        gate_dtype: Dtype of the update gates of the real call.
     """
     scale = key_dim**-0.5
     many = torch.cuda.get_device_properties(device).multi_processor_count // heads + 1
@@ -518,7 +534,7 @@ def _warm_up_cudnn_gdp_split(
             key = torch.zeros(segments * num_householder, heads, key_dim, dtype=torch.bfloat16, device=device)
             value = torch.zeros(segments * num_householder, heads, value_dim, dtype=torch.bfloat16, device=device)
             log_decay = torch.zeros(segments, heads, dtype=torch.float32, device=device)
-            beta = torch.zeros(segments * num_householder, heads, dtype=torch.bfloat16, device=device)
+            beta = torch.zeros(segments * num_householder, heads, dtype=gate_dtype, device=device)
             state = torch.zeros(segments, heads, value_dim, key_dim, dtype=torch.float32, device=device)
             offsets = torch.arange(segments + 1, dtype=torch.int32, device=device)
             flags = {"use_qk_l2norm_in_kernel": True}
@@ -541,7 +557,9 @@ class _LoopTokenSplit:
     """The pieces of the token-split recurrence on the FP32 token loop. Shapes as in :class:`_TokenSplitGDP`."""
 
     @staticmethod
-    def warm_up(key: torch.Tensor, value: torch.Tensor, log_decay: torch.Tensor, with_backward: bool) -> None:
+    def warm_up(
+        key: torch.Tensor, value: torch.Tensor, log_decay: torch.Tensor, beta: torch.Tensor, with_backward: bool
+    ) -> None:
         """Nothing to build for the loop."""
 
     @staticmethod
@@ -615,7 +633,9 @@ class _CudnnTokenSplit:
     :class:`_TokenSplitGDP`."""
 
     @staticmethod
-    def warm_up(key: torch.Tensor, value: torch.Tensor, log_decay: torch.Tensor, with_backward: bool) -> None:
+    def warm_up(
+        key: torch.Tensor, value: torch.Tensor, log_decay: torch.Tensor, beta: torch.Tensor, with_backward: bool
+    ) -> None:
         """Build the kernels of this head count at the first call."""
         available, _ = safe_import_from("cudnn.linear_attention.ops", "gated_delta_product_summary")
         if not available:
@@ -625,7 +645,9 @@ class _CudnnTokenSplit:
             )
         _require_bf16("cudnn", key)
         num_householder = key.shape[1] // log_decay.shape[1]
-        _warm_up_cudnn_gdp_split(key.device, key.shape[2], key.shape[3], value.shape[3], num_householder, with_backward)
+        _warm_up_cudnn_gdp_split(
+            key.device, key.shape[2], key.shape[3], value.shape[3], num_householder, with_backward, beta.dtype
+        )
 
     @staticmethod
     def _arguments(
@@ -769,7 +791,7 @@ class _TokenSplitGDP(torch.autograd.Function):
             Tensor of shape [batch, local_sequence, heads, value_dim] in the dtype of ``query``.
         """
         segments, cp = rows.local_segments, rows.cp
-        split.warm_up(key, value, log_decay, any(ctx.needs_input_grad))
+        split.warm_up(key, value, log_decay, beta, any(ctx.needs_input_grad))
         added, transition = split.summary(key, value, log_decay, beta, segments)
         # A slice hands the state that enters it on only where one document covers it; elsewhere the state that
         # leaves it began inside it.
@@ -896,6 +918,7 @@ class Nemotron4GDPMixer(nn.Module):
         self.head_dim = config.gdp_head_dim
         self.key_head_dim = config.gdp_key_head_dim
         self.num_householder = config.gdp_num_householder
+        self.fp32_update_gate = config.gdp_fp32_update_gate
         self.value_dim = self.num_heads * self.head_dim
         self.key_dim = self.num_groups * self.key_head_dim
         # Convolved channels: the values and keys of every Householder step, then the queries.
@@ -1011,10 +1034,11 @@ class Nemotron4GDPMixer(nn.Module):
         key = key.repeat_interleave(heads_per_group, dim=-2)
         query = query.reshape(batch, sequence, self.num_groups, self.key_head_dim)
         query = query.repeat_interleave(heads_per_group, dim=-2)
-        # The sigmoid runs in FP32 and the gate goes back to the compute dtype: the value is the one a sigmoid in the
-        # compute dtype gives, and the gradient is the FP32 derivative. A BF16 sigmoid has no gradient where the
-        # gate rounds to 1.
-        beta = beta.float().sigmoid().to(beta.dtype)
+        # The sigmoid runs in FP32: a BF16 sigmoid has no gradient where the gate rounds to 1. The gate then goes
+        # back to the compute dtype, which gives the value of a sigmoid in that dtype, unless the config keeps it
+        # FP32 for the kernel.
+        gate_dtype = torch.float32 if self.fp32_update_gate else beta.dtype
+        beta = beta.float().sigmoid().to(gate_dtype)
         beta = beta.reshape(batch, sequence, self.num_householder, self.num_heads)
         log_decay = self._fp32_params(decay)
         if valid is not None:

@@ -102,6 +102,7 @@ class Nemotron4TextConfigDict(TypedDict, total=False):
     gdp_conv_kernel: int
     gdp_norm_eps: float
     gdp_g_clamp_value: float | None
+    gdp_fp32_update_gate: bool
     gdp_time_step_min: float
     gdp_time_step_max: float
     gdp_time_step_floor: float
@@ -175,6 +176,8 @@ class Nemotron4TextConfig(PretrainedConfig):
     gdp_conv_kernel: int = 4
     gdp_norm_eps: float = 1e-5
     gdp_g_clamp_value: float | None = None
+    # The GDP kernel gets the update gates in FP32 instead of rounded to the compute dtype.
+    gdp_fp32_update_gate: bool = False
     gdp_time_step_min: float = 0.001
     gdp_time_step_max: float = 0.1
     gdp_time_step_floor: float = 1e-4
