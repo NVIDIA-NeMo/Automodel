@@ -50,4 +50,6 @@ override-dependencies = [
     "thrift>=0.25.0",
     # torchx (via nemo-run) caps urllib3<1.27; override to keep the CVE pin
     "urllib3>=2.8.0",
+    # Exclude orjson from uv installation; meteorjson[orjson] provides the orjson shim.
+    "orjson; sys_platform == 'never'",
 ]
