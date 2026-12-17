@@ -13,9 +13,14 @@ anything else. Each conversation is rendered by ``mistral-common`` in fine-tunin
 opens a thinking block after ``[/INST]`` and Tulu-3 answers carry none, so every assistant turn is rendered as
 ``[/INST][THINK][/THINK]answer</s>``; without the empty block the answers are out of distribution and the loss
 starts several nats higher. Only the assistant turns are supervised: the tokens after every ``[/INST]`` up to
-and including the ``</s>`` that closes the turn. One dataset directory ``len<N>`` is written per maximum length (longer rows are cut), with
-``manifest.json`` next to them: seed, row counts, tokenizer version and a hash of the first rows. The rows are
-in the next-token layout the recipes read: ``input_ids`` without the last token and ``labels`` without the first.
+and including the ``</s>`` that closes the turn. One dataset directory ``len<N>`` is written per maximum length
+(longer rows are cut), with ``manifest.json`` next to them: seed, row counts, tokenizer version and a hash of the
+first rows. The rows are in the next-token layout the recipes read: ``input_ids`` without the last token and
+``labels`` without the first.
+
+A row whose first answer starts after the cut keeps no supervised token. Such a row fills a pack alone, so that
+pack costs a forward pass and adds nothing to the loss: 806 of the first 32,000 packs of 3,072 tokens, 174 of the
+first 8,000 packs of 4,096 tokens, none of the first 200 packs of 131,072 tokens (loader seed 1234).
 """
 
 from __future__ import annotations
