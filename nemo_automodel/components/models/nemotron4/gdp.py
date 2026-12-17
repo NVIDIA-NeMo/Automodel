@@ -19,18 +19,36 @@ from torch import nn
 
 from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module
 from nemo_automodel.components.models.nemotron4.config import Nemotron4TextConfig
-from nemo_automodel.components.models.nemotron4.cp import (
-    Nemotron4CPContext,
-    heads_to_sequence,
-    left_halo,
-    sequence_to_heads,
-)
+from nemo_automodel.components.models.nemotron4.cp import Nemotron4CPContext, gather_ranks, left_halo
 from nemo_automodel.components.models.nemotron4.regions import causal_taps_silu_region, gated_group_norm_region
 from nemo_automodel.shared.import_utils import safe_import_from
 
 _L2_EPS = 1e-6
 # Largest amount of state the token loop may keep for a backward pass, per GDP layer.
 _LOOP_AUTOGRAD_LIMIT_BYTES = 8 * 2**30
+
+
+@dataclass(frozen=True)
+class Nemotron4LocalSegments:
+    """Segments of one rank's slice of packed rows under context parallelism.
+
+    Attributes:
+        offsets: Int32 tensor of shape [segments + 1]: the boundaries of the non-empty segments over the flattened
+            [batch * local_sequence] tokens of this rank. A segment ends where a document or padding run ends and
+            at the end of every row's slice.
+        first: Int64 tensor of shape [batch]: the segment that holds each row's first local token.
+        last: Int64 tensor of shape [batch]: the segment that holds each row's last local token.
+        continues: Boolean tensor of shape [batch]: the segment at ``first`` began on an earlier rank, so its state
+            comes from there. A slice that begins a document starts from an empty state.
+        through: Boolean tensor of shape [batch]: one segment that began on an earlier rank covers the whole slice,
+            so the state that enters the slice also leaves it.
+    """
+
+    offsets: torch.Tensor
+    first: torch.Tensor
+    last: torch.Tensor
+    continues: torch.Tensor
+    through: torch.Tensor
 
 
 @dataclass(frozen=True)
@@ -61,6 +79,22 @@ class Nemotron4PackedRows:
         local = self.position.shape[1] // self.cp.size
         start = self.cp.rank * local
         return F.pad(self.position, (history, 0))[:, start : start + history + local]
+
+    @functools.cached_property
+    def local_segments(self) -> Nemotron4LocalSegments:
+        """Segments of this rank's tokens; built at the first use in a forward and shared by every block.
+
+        The number of segments depends on the documents, so this reads their count from the device once.
+        """
+        local = self.position.shape[1] // self.cp.size
+        position = self.position[:, self.cp.rank * local : (self.cp.rank + 1) * local]
+        starts = position == 0
+        starts[:, 0] = True
+        segment = (starts.flatten().cumsum(dim=0) - 1).view_as(position)
+        offsets = F.pad(starts.flatten().nonzero().squeeze(-1), (0, 1), value=position.numel())
+        return Nemotron4LocalSegments(
+            offsets.to(torch.int32), segment[:, 0], segment[:, -1], position[:, 0] > 0, position[:, -1] >= local
+        )
 
     @classmethod
     def from_lengths(
@@ -155,16 +189,53 @@ def gated_delta_product_loop(
             f"gated_delta_product='torch' would keep {retained / 2**30:.1f} GiB of FP32 states per GDP layer for "
             f"the backward pass of {batch} x {sequence} tokens; train with gated_delta_product='cudnn' or 'fla'"
         )
-    query_fp32 = _l2_normalize(query.transpose(1, 2).float()) / (key_dim**0.5)
+    return _loop_with_state(query, key, value, log_decay, beta, offsets, None)[0]
+
+
+def _loop_with_state(
+    query: torch.Tensor | None,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    log_decay: torch.Tensor,
+    beta: torch.Tensor,
+    offsets: torch.Tensor | None,
+    initial_state: torch.Tensor | None,
+) -> tuple[torch.Tensor | None, torch.Tensor]:
+    """Run the recurrence of :func:`gated_delta_product_loop` from a given state and return the state it ends in.
+
+    Args:
+        query: Tensor of shape [batch, sequence, heads, key_dim], or None to skip the outputs.
+        key: Tensor of shape [batch, sequence * num_householder, heads, key_dim].
+        value: Tensor of shape [batch, sequence * num_householder, heads, value_dim].
+        log_decay: Tensor of shape [batch, sequence, heads].
+        beta: Tensor of shape [batch, sequence * num_householder, heads].
+        offsets: Optional integer tensor of shape [segments + 1], as in :func:`gated_delta_product_loop`.
+        initial_state: Optional FP32 tensor of shape [batch, heads, value_dim, key_dim]: the state before each
+            row's first token, which then is not a segment start. None starts from zero.
+
+    Returns:
+        The outputs of shape [batch, sequence, heads, value_dim] in the dtype of ``query`` (None without it), and
+        the FP32 state after each row's last token, of shape [batch, heads, value_dim, key_dim].
+    """
+    batch, sequence, heads = log_decay.shape
+    key_dim = key.shape[-1]
+    num_householder = key.shape[1] // sequence
+    if query is not None:
+        query_fp32 = _l2_normalize(query.transpose(1, 2).float()) / (key_dim**0.5)
     key_fp32 = _l2_normalize(key.transpose(1, 2).float())
     value_fp32 = value.transpose(1, 2).float()
     beta_fp32 = beta.transpose(1, 2).float()
     decay = log_decay.transpose(1, 2).float().exp()
     starts = None
     if offsets is not None:
-        starts = torch.zeros(batch * sequence + 1, dtype=torch.bool, device=query.device)
+        starts = torch.zeros(batch * sequence + 1, dtype=torch.bool, device=key.device)
         starts = starts.index_fill(0, offsets.long(), True)[:-1].view(batch, sequence)
-    state = value_fp32.new_zeros(batch, heads, key_dim, value.shape[-1])
+    if initial_state is None:
+        state = value_fp32.new_zeros(batch, heads, key_dim, value.shape[-1])
+    else:
+        state = initial_state.transpose(-1, -2)
+        if starts is not None:
+            starts[:, 0] = False
     outputs = []
     for token in range(sequence):
         if starts is not None:
@@ -178,8 +249,9 @@ def gated_delta_product_loop(
                 :, :, update
             ].unsqueeze(-1)
             state = state + key_t.unsqueeze(-1) * delta.unsqueeze(-2)
-        outputs.append((state * query_fp32[:, :, token].unsqueeze(-1)).sum(dim=-2))
-    return torch.stack(outputs, dim=1).to(query.dtype)
+        if query is not None:
+            outputs.append((state * query_fp32[:, :, token].unsqueeze(-1)).sum(dim=-2))
+    return (None if query is None else torch.stack(outputs, dim=1).to(query.dtype)), state.transpose(-1, -2)
 
 
 def _require_bf16(backend: str, query: torch.Tensor) -> None:
@@ -418,6 +490,271 @@ _GDP_BACKENDS = {
     "cudnn": _gated_delta_product_cudnn,
 }
 
+GDPGradients = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+
+
+class _LoopTokenSplit:
+    """The pieces of the token-split recurrence on the FP32 token loop. Shapes as in :class:`_TokenSplitGDP`."""
+
+    @staticmethod
+    def summary(
+        key: torch.Tensor,
+        value: torch.Tensor,
+        log_decay: torch.Tensor,
+        beta: torch.Tensor,
+        segments: Nemotron4LocalSegments,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the state each row's slice ends in from an empty state, and the map it applies to a state."""
+        state = _loop_with_state(None, key, value, log_decay, beta, segments.offsets, None)[1]
+        # The recurrence is linear in the state: run on an identity without values, it gives the map itself.
+        identity = torch.eye(key.shape[-1], device=key.device).expand(*state.shape[:2], -1, -1)
+        transition = _loop_with_state(None, key, torch.zeros_like(key), log_decay, beta, segments.offsets, identity)[1]
+        return state, transition
+
+    @staticmethod
+    def forward(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        log_decay: torch.Tensor,
+        beta: torch.Tensor,
+        segments: Nemotron4LocalSegments,
+        initial: torch.Tensor,
+    ) -> torch.Tensor:
+        """Run the recurrence from the incoming state."""
+        return _loop_with_state(query, key, value, log_decay, beta, segments.offsets, initial)[0]
+
+    @staticmethod
+    def backward(
+        grad_output: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        log_decay: torch.Tensor,
+        beta: torch.Tensor,
+        segments: Nemotron4LocalSegments,
+        initial: torch.Tensor,
+        final_gradient: torch.Tensor,
+    ) -> tuple[GDPGradients, torch.Tensor]:
+        """Return the gradients of the five inputs and of the incoming state."""
+        with torch.enable_grad():
+            leaves = [tensor.detach().requires_grad_() for tensor in (query, key, value, log_decay, beta, initial)]
+            output, final = _loop_with_state(*leaves[:5], segments.offsets, leaves[5])
+            gradients = torch.autograd.grad([output, final], leaves, [grad_output, final_gradient])
+        return gradients[:5], gradients[5]
+
+    @classmethod
+    def state_gradient(
+        cls,
+        grad_output: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        log_decay: torch.Tensor,
+        beta: torch.Tensor,
+        segments: Nemotron4LocalSegments,
+        initial: torch.Tensor,
+    ) -> torch.Tensor:
+        """Return the gradient of the incoming state from this rank's outputs alone."""
+        return cls.backward(
+            grad_output, query, key, value, log_decay, beta, segments, initial, torch.zeros_like(initial)
+        )[1]
+
+
+class _CudnnTokenSplit:
+    """The pieces of the token-split recurrence on the cuDNN Frontend operators, which take an initial state and a
+    gradient of the final state per segment and have summary operators for context parallelism. Shapes as in
+    :class:`_TokenSplitGDP`."""
+
+    @staticmethod
+    def _arguments(
+        log_decay: torch.Tensor, segments: Nemotron4LocalSegments, *tensors: torch.Tensor
+    ) -> tuple[torch.Tensor | int | float, ...]:
+        """Flatten the rows to token-major tensors and append the offsets and the Householder count."""
+        num_householder = tensors[-1].shape[1] // log_decay.shape[1]
+        return (*(tensor.flatten(0, 1) for tensor in tensors), segments.offsets, num_householder)
+
+    @staticmethod
+    def _per_segment(rows: torch.Tensor, index: torch.Tensor, segments: Nemotron4LocalSegments) -> torch.Tensor:
+        """Place one state per row on its segment; the other segments get zeros."""
+        return rows.new_zeros(segments.offsets.numel() - 1, *rows.shape[1:]).index_copy(0, index, rows)
+
+    @classmethod
+    def summary(
+        cls,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        log_decay: torch.Tensor,
+        beta: torch.Tensor,
+        segments: Nemotron4LocalSegments,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the state each row's slice ends in from an empty state, and the map it applies to a state."""
+        available, _ = safe_import_from("cudnn.linear_attention.ops", "gated_delta_product_summary")
+        if not available:
+            raise ImportError(
+                "context parallelism with gated_delta_product='cudnn' requires nvidia-cudnn-frontend with "
+                "gated_delta_product_summary"
+            )
+        _require_bf16("cudnn", key)
+        with torch.cuda.device(key.device):
+            state, transition = torch.ops.cudnn.gated_delta_product_summary(
+                *cls._arguments(log_decay, segments, key, value, log_decay, beta),
+                output_transition=True,
+                use_qk_l2norm_in_kernel=True,
+            )
+        return state[segments.last], transition[segments.last]
+
+    @classmethod
+    def forward(
+        cls,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        log_decay: torch.Tensor,
+        beta: torch.Tensor,
+        segments: Nemotron4LocalSegments,
+        initial: torch.Tensor,
+    ) -> torch.Tensor:
+        """Run the recurrence from the incoming state."""
+        with torch.cuda.device(query.device):
+            output = torch.ops.cudnn.gated_delta_product_fwd(
+                *cls._arguments(log_decay, segments, query, key, value, log_decay, beta),
+                query.shape[-1] ** -0.5,
+                initial_state=cls._per_segment(initial, segments.first, segments),
+                use_qk_l2norm_in_kernel=True,
+            )[0]
+        return output.view(*query.shape[:3], -1)
+
+    @classmethod
+    def state_gradient(
+        cls,
+        grad_output: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        log_decay: torch.Tensor,
+        beta: torch.Tensor,
+        segments: Nemotron4LocalSegments,
+        initial: torch.Tensor,
+    ) -> torch.Tensor:
+        """Return the gradient of the incoming state from this rank's outputs alone."""
+        with torch.cuda.device(query.device):
+            gradient = torch.ops.cudnn.gated_delta_product_summary_bwd(
+                grad_output.flatten(0, 1),
+                *cls._arguments(log_decay, segments, query, key, log_decay, beta),
+                query.shape[-1] ** -0.5,
+                use_qk_l2norm_in_kernel=True,
+            )[0]
+        return gradient[segments.first]
+
+    @classmethod
+    def backward(
+        cls,
+        grad_output: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        log_decay: torch.Tensor,
+        beta: torch.Tensor,
+        segments: Nemotron4LocalSegments,
+        initial: torch.Tensor,
+        final_gradient: torch.Tensor,
+    ) -> tuple[GDPGradients, None]:
+        """Return the gradients of the five inputs; the gradient of the incoming state is not read back."""
+        with torch.cuda.device(query.device):
+            gradients = torch.ops.cudnn.gated_delta_product_bwd(
+                grad_output.flatten(0, 1),
+                *cls._arguments(log_decay, segments, query, key, value, log_decay, beta),
+                query.shape[-1] ** -0.5,
+                initial_state=cls._per_segment(initial, segments.first, segments),
+                d_final_state=cls._per_segment(final_gradient, segments.last, segments),
+                use_qk_l2norm_in_kernel=True,
+            )[:5]
+        inputs = (query, key, value, log_decay, beta)
+        return tuple(gradient.view_as(tensor) for gradient, tensor in zip(gradients, inputs)), None
+
+
+_GDP_TOKEN_SPLITS = {"torch": _LoopTokenSplit, "cudnn": _CudnnTokenSplit}
+
+
+class _TokenSplitGDP(torch.autograd.Function):
+    """The GDP recurrence of one rank's contiguous slice of the rows, with all heads.
+
+    The recurrence is linear in its state, so a slice acts on the state that enters it as ``state @ transition +
+    added``. Every rank computes that pair for its own slice at the same time, one exchange hands the pairs
+    around, and each rank composes those of the ranks before it into the state its slice starts from. The
+    gradient of that state takes the same route back: every rank computes the gradient its own outputs put on its
+    incoming state, one exchange, and each rank composes those of the ranks after it into the gradient of the
+    state its slice ends in. States and maps are FP32.
+    """
+
+    @staticmethod
+    def forward(
+        ctx: torch.autograd.function.FunctionCtx,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        log_decay: torch.Tensor,
+        beta: torch.Tensor,
+        rows: Nemotron4PackedRows,
+        split: type[_LoopTokenSplit] | type[_CudnnTokenSplit],
+    ) -> torch.Tensor:
+        """Run the recurrence on this rank's tokens.
+
+        Args:
+            ctx: Autograd context.
+            query: Tensor of shape [batch, local_sequence, heads, key_dim].
+            key: Tensor of shape [batch, local_sequence * num_householder, heads, key_dim].
+            value: Tensor of shape [batch, local_sequence * num_householder, heads, value_dim].
+            log_decay: FP32 tensor of shape [batch, local_sequence, heads].
+            beta: Tensor of shape [batch, local_sequence * num_householder, heads].
+            rows: Layout of the whole rows with the place of this rank.
+            split: The kernel backend's pieces of the split.
+
+        Returns:
+            Tensor of shape [batch, local_sequence, heads, value_dim] in the dtype of ``query``.
+        """
+        segments, cp = rows.local_segments, rows.cp
+        added, transition = split.summary(key, value, log_decay, beta, segments)
+        # A slice hands the state that enters it on only where one document covers it; elsewhere the state that
+        # leaves it began inside it.
+        transition = transition.float() * segments.through[:, None, None, None]
+        value_dim = added.shape[-2]
+        maps = gather_ranks(torch.cat((added.float(), transition), dim=-2), cp)
+        initial = torch.zeros_like(maps[0, ..., :value_dim, :])
+        for rank in range(cp.rank):
+            initial = initial @ maps[rank, ..., value_dim:, :] + maps[rank, ..., :value_dim, :]
+        # A slice that begins a document or a padding run starts from an empty state.
+        initial = initial * segments.continues[:, None, None, None]
+        ctx.save_for_backward(query, key, value, log_decay, beta)
+        ctx.split, ctx.rows, ctx.initial, ctx.transition = split, rows, initial, transition
+        return split.forward(query, key, value, log_decay, beta, segments, initial)
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(
+        ctx: torch.autograd.function.FunctionCtx, grad_output: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, None, None]:
+        """Return the gradients of query, key, value, log_decay and beta in their shapes.
+
+        Args:
+            ctx: Autograd context of the forward call.
+            grad_output: Tensor of shape [batch, local_sequence, heads, value_dim].
+        """
+        inputs = ctx.saved_tensors
+        segments, cp, initial = ctx.rows.local_segments, ctx.rows.cp, ctx.initial
+        grad_output = grad_output.contiguous()
+        incoming = ctx.split.state_gradient(grad_output, *inputs, segments, initial)
+        incoming = incoming.float() * segments.continues[:, None, None, None]
+        value_dim = incoming.shape[-2]
+        maps = gather_ranks(torch.cat((incoming, ctx.transition), dim=-2), cp)
+        final_gradient = torch.zeros_like(incoming)
+        for rank in range(cp.size - 1, cp.rank, -1):
+            final_gradient = final_gradient @ maps[rank, ..., value_dim:, :].transpose(-1, -2)
+            final_gradient = final_gradient + maps[rank, ..., :value_dim, :]
+        gradients, _ = ctx.split.backward(grad_output, *inputs, segments, initial, final_gradient)
+        return (*gradients, None, None)
+
 
 class Nemotron4GatedRMSNorm(nn.Module):
     """Group RMSNorm of the GDP output after a SiLU gate, computed in FP32."""
@@ -492,6 +829,8 @@ class Nemotron4GDPMixer(nn.Module):
     def __init__(self, config: Nemotron4TextConfig, backend: BackendConfig, dtype: torch.dtype) -> None:
         super().__init__()
         self.kernel = _GDP_BACKENDS[backend.gated_delta_product]
+        # Under context parallelism every rank runs the recurrence on its own tokens; "fla" has no such form here.
+        self.token_split = _GDP_TOKEN_SPLITS.get(backend.gated_delta_product)
         # Convolution: the kernel backends use causal_conv1d's fused convolution and SiLU when the package is
         # installed, with its sequence ids in packed rows; the "torch" backend multiplies the taps.
         available, causal_conv1d_fn = safe_import_from("causal_conv1d", "causal_conv1d_fn")
@@ -629,12 +968,12 @@ class Nemotron4GDPMixer(nn.Module):
         beta = beta.flatten(1, 2)
         if rows is None or rows.cp is None:
             output = self.kernel(query, key, value, log_decay, beta, None if rows is None else rows.offsets)
+        elif self.token_split is None:
+            raise ValueError(
+                "Nemotron 4 context parallelism runs the GDP recurrence with gated_delta_product='cudnn' or 'torch'"
+            )
         else:
-            # Every rank runs the recurrence over the whole rows for its share of the heads.
-            query, key, value = (sequence_to_heads(tensor, rows.cp) for tensor in (query, key, value))
-            log_decay = sequence_to_heads(log_decay.unsqueeze(-1), rows.cp).squeeze(-1)
-            beta = sequence_to_heads(beta.unsqueeze(-1), rows.cp).squeeze(-1)
-            output = heads_to_sequence(self.kernel(query, key, value, log_decay, beta, rows.offsets), rows.cp)
+            output = _TokenSplitGDP.apply(query, key, value, log_decay, beta, rows, self.token_split)
         hidden_states = self.out_proj(self.norm(output.reshape(batch, sequence, self.value_dim), gate))
         if valid is not None:
             hidden_states = hidden_states * valid.unsqueeze(-1)

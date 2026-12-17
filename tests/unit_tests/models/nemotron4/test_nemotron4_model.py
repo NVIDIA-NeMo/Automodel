@@ -1359,6 +1359,96 @@ def _without_halo(monkeypatch: pytest.MonkeyPatch, model: Nemotron4ForConditiona
     )
 
 
+def _without_the_state_of_the_ranks_before(
+    monkeypatch: pytest.MonkeyPatch, model: Nemotron4ForConditionalGeneration | None
+) -> None:
+    """Defect: every rank starts the GDP recurrence from an empty state and gets no state gradient."""
+    monkeypatch.setattr(nemotron4_gdp, "gather_ranks", lambda tensor, cp: tensor.new_zeros(cp.size, *tensor.shape))
+
+
+def _with_the_ranks_in_reverse_order(
+    monkeypatch: pytest.MonkeyPatch, model: Nemotron4ForConditionalGeneration | None
+) -> None:
+    """Defect: the maps of the GDP slices are composed from the last rank to the first."""
+    gather = nemotron4_cp.gather_ranks
+    monkeypatch.setattr(nemotron4_gdp, "gather_ranks", lambda tensor, cp: gather(tensor, cp).flip(0))
+
+
+def _without_the_reset_at_a_document_start(
+    monkeypatch: pytest.MonkeyPatch, model: Nemotron4ForConditionalGeneration | None
+) -> None:
+    """Defect: a slice that begins a document takes the state the document before it left."""
+    local_segments = Nemotron4PackedRows.local_segments.func
+
+    def continued(self: Nemotron4PackedRows) -> nemotron4_gdp.Nemotron4LocalSegments:
+        segments = local_segments(self)
+        return replace(segments, continues=torch.ones_like(segments.continues))
+
+    monkeypatch.setattr(Nemotron4PackedRows, "local_segments", property(continued))
+
+
+@pytest.mark.parametrize("cp_size", [2, 4, 8, 16])
+@pytest.mark.parametrize(
+    "defect",
+    [
+        None,
+        _without_the_state_of_the_ranks_before,
+        _with_the_ranks_in_reverse_order,
+        _without_the_reset_at_a_document_start,
+    ],
+    ids=["split", "no_state_from_the_ranks_before", "maps_in_reverse_rank_order", "no_reset_at_a_document_start"],
+)
+def test_gdp_on_token_shards_equals_the_whole_rows(
+    cp_size: int,
+    defect: Callable[[pytest.MonkeyPatch, None], None] | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One GDP mixer in FP32 on rows of 48 tokens against the same mixer on shards of 24, 12, 6 and 3 tokens.
+
+    Row 0: documents of 11, 11 and 14 tokens and one of 9 with a padded tail; the third crosses the edge at 24.
+    Row 1: a document of 20 tokens that crosses up to six edges, one of 4 inside a shard of 12, one that starts
+    on the edge at 24, where every rank count has a shard start, and one of 2. Outputs and the gradient of every
+    parameter must agree; each defect must be seen.
+    """
+    config = Nemotron4TextConfig(**tiny_text_config())
+    backend = BackendConfig(linear="torch", rms_norm="torch_fp32", gated_delta_product="torch")
+    torch.manual_seed(3)
+    mixer = Nemotron4GDPMixer(config, backend, torch.float32)
+    with torch.no_grad():
+        for parameter in mixer.parameters():
+            parameter.add_(torch.randn_like(parameter) * 0.3)
+    hidden = torch.randn(2, 48, config.hidden_size)
+    weight = torch.randn(2, 48, config.hidden_size)
+    seq_lens = torch.tensor([[11, 11, 14, 9], [20, 4, 22, 2]])
+    seq_lens_padded = torch.tensor([[11, 11, 14, 12], [20, 4, 22, 2]])
+    rows, valid = Nemotron4PackedRows.from_lengths(seq_lens, seq_lens_padded, 48)
+    parameters = list(mixer.parameters())
+
+    one = mixer(hidden, valid, rows)
+    one_gradients = torch.autograd.grad((one * weight).sum(), parameters)
+
+    ranks = _RankThreads(cp_size)
+    monkeypatch.setattr(nemotron4_cp, "dist", types.SimpleNamespace(all_to_all_single=ranks.all_to_all_single))
+    if defect is not None:
+        defect(monkeypatch, None)
+    local = 48 // cp_size
+
+    def rank_body(rank: int) -> tuple[torch.Tensor, ...]:
+        shard = slice(rank * local, (rank + 1) * local)
+        place = nemotron4_cp.Nemotron4CPContext(group=ranks, rank=rank, size=cp_size)
+        output = mixer(hidden[:, shard], valid[:, shard], replace(rows, cp=place))
+        return output.detach(), *torch.autograd.grad((output * weight[:, shard]).sum(), parameters)
+
+    results = ranks.run(rank_body)
+    errors = [(torch.cat([result[0] for result in results], dim=1) - one).norm() / one.norm()]
+    for index, reference in enumerate(one_gradients):
+        errors.append((sum(result[1 + index] for result in results) - reference).norm() / reference.norm())
+    if defect is None:
+        assert max(errors) <= 1e-5, errors
+    else:
+        assert errors[0] > 1e-2 and min(errors[1:]) > 1e-3, errors
+
+
 def _with_halo_across_a_document_start(
     monkeypatch: pytest.MonkeyPatch, model: Nemotron4ForConditionalGeneration
 ) -> None:
@@ -1472,6 +1562,8 @@ def _with_the_route_kernel(monkeypatch: pytest.MonkeyPatch, model: Nemotron4ForC
         (_with_key_positions_in_the_shard, True, 4),
         (_with_query_positions_in_the_shard, True, 4),
         (_with_the_causal_mask_of_the_shard, True, 64),
+        (_without_the_state_of_the_ranks_before, True, 4),
+        (_with_the_ranks_in_reverse_order, True, 4),
     ],
     ids=[
         "model",
@@ -1484,6 +1576,8 @@ def _with_the_route_kernel(monkeypatch: pytest.MonkeyPatch, model: Nemotron4ForC
         "key_positions_in_the_shard",
         "query_positions_in_the_shard",
         "causal_mask_of_the_shard_rows_within_topk",
+        "no_gdp_state_from_the_ranks_before",
+        "gdp_maps_in_reverse_rank_order",
     ],
 )
 def test_context_parallel_ranks_reproduce_the_packed_rows(

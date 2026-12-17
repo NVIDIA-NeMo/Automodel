@@ -69,46 +69,6 @@ class _AllToAll(torch.autograd.Function):
         return returned, None
 
 
-def sequence_to_heads(tensor: torch.Tensor, cp: Nemotron4CPContext) -> torch.Tensor:
-    """Exchange the local tokens of all heads for all tokens of this rank's heads.
-
-    Args:
-        tensor: Tensor of shape [batch, local_sequence, heads, width]; ``heads`` is a multiple of ``cp.size``.
-        cp: Place of this process in the context-parallel group.
-
-    Returns:
-        Tensor of shape [batch, local_sequence * cp.size, heads / cp.size, width] with the tokens in row order
-        and the heads ``[cp.rank * heads / cp.size, (cp.rank + 1) * heads / cp.size)``.
-
-    Raises:
-        ValueError: If ``cp.size`` does not divide ``heads``.
-    """
-    batch, local, heads, width = tensor.shape
-    if heads % cp.size:
-        raise ValueError(
-            f"Nemotron 4 context parallelism gives every rank the same number of heads: cp_size {cp.size} does not divide {heads} heads"
-        )
-    blocks = tensor.reshape(batch, local, cp.size, heads // cp.size, width).permute(2, 0, 1, 3, 4).contiguous()
-    received = _AllToAll.apply(blocks, cp.group)
-    return received.permute(1, 0, 2, 3, 4).reshape(batch, cp.size * local, heads // cp.size, width)
-
-
-def heads_to_sequence(tensor: torch.Tensor, cp: Nemotron4CPContext) -> torch.Tensor:
-    """Undo :func:`sequence_to_heads` for a kernel output.
-
-    Args:
-        tensor: Tensor of shape [batch, sequence, local_heads, width] with all tokens of this rank's heads.
-        cp: Place of this process in the context-parallel group.
-
-    Returns:
-        Tensor of shape [batch, sequence / cp.size, local_heads * cp.size, width] with this rank's tokens.
-    """
-    batch, sequence, heads, width = tensor.shape
-    blocks = tensor.reshape(batch, cp.size, sequence // cp.size, heads, width).transpose(0, 1).contiguous()
-    received = _AllToAll.apply(blocks, cp.group)
-    return received.permute(1, 2, 0, 3, 4).reshape(batch, sequence // cp.size, cp.size * heads, width)
-
-
 def gather_sequence(tensor: torch.Tensor, cp: Nemotron4CPContext) -> torch.Tensor:
     """Collect the local tokens of every rank.
 
@@ -122,6 +82,22 @@ def gather_sequence(tensor: torch.Tensor, cp: Nemotron4CPContext) -> torch.Tenso
     """
     received = _AllToAll.apply(tensor.unsqueeze(0).expand(cp.size, *tensor.shape).contiguous(), cp.group)
     return received.transpose(0, 1).flatten(1, 2)
+
+
+def gather_ranks(tensor: torch.Tensor, cp: Nemotron4CPContext) -> torch.Tensor:
+    """Collect one tensor from every rank, without a gradient.
+
+    Args:
+        tensor: Tensor of any shape, the same on every rank.
+        cp: Place of this process in the context-parallel group.
+
+    Returns:
+        Tensor of shape [cp.size, *tensor.shape] in rank order.
+    """
+    blocks = tensor.unsqueeze(0).expand(cp.size, *tensor.shape).contiguous()
+    received = torch.empty_like(blocks)
+    dist.all_to_all_single(received, blocks, group=cp.group)
+    return received
 
 
 def left_halo(tensor: torch.Tensor, cp: Nemotron4CPContext, history: int) -> torch.Tensor:
