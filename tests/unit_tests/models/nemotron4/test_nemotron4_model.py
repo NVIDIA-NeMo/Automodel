@@ -1395,18 +1395,59 @@ def _with_the_convolution_kernel_contract(
             monkeypatch.setattr(module, "document_conv", convolve)
 
 
-def _with_selection_from_local_tokens(
-    monkeypatch: pytest.MonkeyPatch, model: Nemotron4ForConditionalGeneration
-) -> None:
-    """Score this rank's tokens only: the indexer projections of the other ranks are not gathered."""
+def _with_key_positions_in_the_shard(monkeypatch: pytest.MonkeyPatch, model: Nemotron4ForConditionalGeneration) -> None:
+    """Number the selected keys from the rank's first token instead of the row's."""
     select = Nemotron4Indexer.forward
 
     def local(
         self: Nemotron4Indexer, hidden: torch.Tensor, mask: torch.Tensor | None, rows: Nemotron4PackedRows
     ) -> torch.Tensor:
-        return select(self, hidden.repeat(1, rows.cp.size, 1), None, replace(rows, cp=None))
+        selected = select(self, hidden, mask, rows)
+        return torch.where(selected >= 0, (selected - rows.cp.rank * hidden.shape[1]).clamp_min(0), selected)
 
     monkeypatch.setattr(Nemotron4Indexer, "forward", local)
+
+
+def _with_query_positions_in_the_shard(
+    monkeypatch: pytest.MonkeyPatch, model: Nemotron4ForConditionalGeneration
+) -> None:
+    """Take the visible keys of a query from its place in the shard instead of its place in the row."""
+    hidden_keys = nemotron4_layers._hidden_keys
+
+    def local(
+        chunk: torch.Tensor, position: torch.Tensor, mask: torch.Tensor | None, rows: Nemotron4PackedRows
+    ) -> torch.Tensor:
+        return hidden_keys(chunk - rows.cp.rank * (position.numel() // rows.cp.size), position, mask, rows)
+
+    monkeypatch.setattr(nemotron4_layers, "_hidden_keys", local)
+
+
+def _with_the_route_kernel(monkeypatch: pytest.MonkeyPatch, model: Nemotron4ForConditionalGeneration) -> None:
+    """Run ``attn='fa4'`` with the route kernel stood for by attention over exactly the keys it is handed."""
+
+    def route_kernel(
+        q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, selected: torch.Tensor, *, softmax_scale: float
+    ) -> torch.Tensor:
+        # q: [batch, local, heads, head_dim]; k, v: [batch, row, key_heads, head_dim]; selected: [batch, local,
+        # routes] with positions in the row.
+        row = k.shape[1]
+        assert selected.dtype == torch.int32 and selected.shape[:2] == q.shape[:2] and q.shape[1] < row
+        member = torch.zeros(*selected.shape[:2], row + 1, dtype=torch.bool)
+        member = member.scatter_(-1, selected.long() % (row + 1), True)[..., :row]
+        q, k, v = (tensor.transpose(1, 2) for tensor in (q, k, v))
+        out = F.scaled_dot_product_attention(
+            q, k, v, attn_mask=member.unsqueeze(1), scale=softmax_scale, enable_gqa=True
+        )
+        # A query of a padding shard sees no key; the kernel returns zeros for it.
+        return out.transpose(1, 2).nan_to_num(0.0)
+
+    monkeypatch.setattr(nemotron4_layers, "fa4_sparse_gqa_attention", route_kernel)
+    monkeypatch.setattr(
+        nemotron4_layers, "preprocess_args_and_kwargs_for_attn", lambda *args, **kwargs: pytest.fail("dense call")
+    )
+    for module in model.modules():
+        if isinstance(module, Nemotron4Attention):
+            module.backend = replace(module.backend, attn="fa4")
 
 
 @pytest.mark.parametrize("cp_size", [2, 4])
@@ -1414,17 +1455,25 @@ def _with_selection_from_local_tokens(
     ("setup", "is_defect", "index_topk"),
     [
         (None, False, 4),
+        (None, False, 64),
+        (_with_the_route_kernel, False, 4),
+        (_with_the_route_kernel, False, 64),
         (_with_the_convolution_kernel_contract, False, 4),
         (_without_halo, True, 4),
         (_with_halo_across_a_document_start, True, 4),
-        (_with_selection_from_local_tokens, True, 4),
+        (_with_key_positions_in_the_shard, True, 4),
+        (_with_query_positions_in_the_shard, True, 4),
     ],
     ids=[
         "model",
+        "model_rows_within_topk",
+        "route_kernel",
+        "route_kernel_rows_within_topk",
         "convolution_kernel_contract",
         "no_halo",
         "halo_across_a_document_start",
-        "selection_from_local_tokens",
+        "key_positions_in_the_shard",
+        "query_positions_in_the_shard",
     ],
 )
 def test_context_parallel_ranks_reproduce_the_packed_rows(
@@ -1437,9 +1486,11 @@ def test_context_parallel_ranks_reproduce_the_packed_rows(
     """Shards of 24 and 12 tokens; documents end on a shard edge and 1 and 2 tokens before and after one.
 
     Row 1 has padding inside a shard, a one-token document in a shard's last slot and, with four ranks, a shard
-    of padding. A defect breaks the convolution's hand-over between ranks, or the gathering of the indexer
-    projections, and must be seen where it acts. With four keys per query every document but the last two of
-    row 1 drops keys.
+    of padding. A rank attends from its own tokens to the keys of the whole rows; a defect breaks the
+    convolution's hand-over between ranks, or numbers the selected keys or the queries inside the shard, and
+    must be seen where it acts. With four keys per query every document but the last two of row 1 drops keys;
+    with 64 the rows stay within the count and every query keeps its visible keys. ``attn='fa4'`` gets both
+    kinds of rows as key positions in the row.
     """
     model = make_model(index_topk=index_topk)
     seq_lens = torch.tensor([[11, 11, 14, 12], [13, 13, 3, 1]])
@@ -1484,9 +1535,9 @@ def test_context_parallel_ranks_reproduce_the_packed_rows(
     tolerance = 2e-4 * one.abs().max().item()
     error = (logits - one).abs().amax(-1)
     # Row 0, tokens 0 to 10: no window of this document crosses a shard edge. Tokens 22 to 35: the document
-    # crosses the edge at 24 two tokens after its start. A selection from the wrong projections is seen in
-    # every document from its fifth token on.
-    assert error[0, : 4 if setup is _with_selection_from_local_tokens else 11].max() <= tolerance
+    # crosses the edge at 24 two tokens after its start. Positions inside the shard are those of the row on
+    # rank 0 only.
+    assert error[0, :11].max() <= tolerance
     assert (error[0, 22:36].max() <= tolerance) == (not is_defect)
     if not is_defect:
         valid = torch.zeros(2, 48, dtype=torch.bool)
@@ -1501,8 +1552,7 @@ def test_context_parallel_ranks_reproduce_the_packed_rows(
 
 def test_context_parallelism_rejects_what_it_would_compute_wrongly(monkeypatch: pytest.MonkeyPatch) -> None:
     """Spans past the row end and document ids in a mask slipped through the sharder's padding and mask reading;
-    12 query heads over 3 key heads on 2 ranks paired query heads with the wrong key heads; a pipeline stage
-    under context parallelism has no defined hand-over."""
+    a pipeline stage under context parallelism has no defined hand-over."""
     sharder = make_model().prepare_model_inputs_for_cp({})["cp_sharder"]
     ids = torch.zeros(1, 29, dtype=torch.long)
     with pytest.raises(ValueError, match="spans that fit the row"):
@@ -1512,19 +1562,6 @@ def test_context_parallelism_rejects_what_it_would_compute_wrongly(monkeypatch: 
     with pytest.raises(ValueError, match="document ids"):
         mask = torch.cat((torch.ones(1, 15, dtype=torch.long), torch.full((1, 14), 2)), dim=1)
         sharder.shard_batch(_RankThreads(2), None, {"input_ids": ids, "labels": ids, "attention_mask": mask})
-
-    model = make_model(num_attention_heads=12, num_key_value_heads=3, head_dim=8)
-    attention = next(module for module in model.modules() if isinstance(module, Nemotron4Attention))
-    ranks = _RankThreads(2)
-    monkeypatch.setattr(nemotron4_cp, "dist", types.SimpleNamespace(all_to_all_single=ranks.all_to_all_single))
-
-    def rank_body(rank: int) -> tuple[torch.Tensor, ...]:
-        rows, _ = Nemotron4PackedRows.from_lengths(torch.tensor([[16]]), None, 16)
-        rows = Nemotron4PackedRows(rows.offsets, rows.position, nemotron4_cp.Nemotron4CPContext(ranks, rank, 2))
-        return (attention(torch.zeros(1, 8, model.config.text_config.hidden_size), rows=rows),)
-
-    with pytest.raises(ValueError, match="must divide one another"):
-        ranks.run(rank_body)
 
 
 def _without_document_numbers(model: Nemotron4ForConditionalGeneration, monkeypatch: pytest.MonkeyPatch) -> None:

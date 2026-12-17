@@ -7,10 +7,11 @@ Rank ``r`` of the context-parallel group holds the tokens ``[r * local, (r + 1) 
 that works token by token (projections, norms, the wide residual, the experts, the head) runs on the local tokens.
 The three operations that couple tokens get their inputs from the other ranks:
 
-- the GDP recurrence and softmax attention run on the whole row for ``heads / cp_size`` heads per rank: an
-  all-to-all turns [local tokens, all heads] into [all tokens, local heads] before the kernel and back after it,
-  so the kernels, the document resets and the attention masks are those of one device;
-- attention keys and values (fewer heads than queries) are gathered from every rank;
+- the GDP recurrence runs on the whole row for ``heads / cp_size`` heads per rank: an all-to-all turns
+  [local tokens, all heads] into [all tokens, local heads] before the kernel and back after it, so the kernel
+  and the document resets are those of one device;
+- softmax attention and its indexer keep the local queries and gather the keys and values of the whole rows
+  from every rank, so their work per rank is [local tokens, row];
 - the causal convolution reads the last ``kernel - 1`` tokens of the rank before it.
 """
 

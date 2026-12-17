@@ -27,11 +27,7 @@ from nemo_automodel.components.models.common import (
 )
 from nemo_automodel.components.models.mistral_large4.attention import weighted_relu_index_scores
 from nemo_automodel.components.models.nemotron4.config import LayerType, Nemotron4TextConfig
-from nemo_automodel.components.models.nemotron4.cp import (
-    gather_sequence,
-    heads_to_sequence,
-    sequence_to_heads,
-)
+from nemo_automodel.components.models.nemotron4.cp import gather_sequence
 from nemo_automodel.components.models.nemotron4.gdp import Nemotron4GDPMixer, Nemotron4PackedRows
 from nemo_automodel.components.models.nemotron4.moe import Nemotron4MLP, Nemotron4MoE
 from nemo_automodel.components.models.nemotron4.regions import StreamRegions, stream_regions
@@ -236,24 +232,26 @@ class Nemotron4IndexerBase(nn.Module):
                 context parallelism this rank's tokens.
             attention_mask: Optional boolean tensor of shape [batch, sequence], true for valid tokens; unused
                 with ``rows``.
-            rows: Optional layout of packed rows. With context parallelism every rank scores the whole rows
-                from the gathered projections and so makes the same selection.
+            rows: Optional layout of packed rows. With context parallelism every rank scores its own queries
+                against the keys gathered from the whole rows.
 
         Returns:
-            Int32 tensor of shape [batch, sequence, index_topk] with the positions in the row of the keys each
-            query keeps, in no particular order: all its visible keys when it has at most ``index_topk`` of
-            them, otherwise its ``index_topk`` highest-scoring visible keys. Unused entries are -1.
-            ``sequence`` is the whole row and exceeds ``index_topk``.
+            Int32 tensor of shape [batch, local_sequence, index_topk] with the positions in the row of the keys
+            each query keeps, in no particular order: all its visible keys when it has at most ``index_topk``
+            of them, otherwise its ``index_topk`` highest-scoring visible keys. Unused entries are -1. The row
+            exceeds ``index_topk``.
         """
         query, key = self.project(hidden_states)
+        first = 0
         if rows is not None and rows.cp is not None:
-            query, key = gather_sequence(query, rows.cp), gather_sequence(key, rows.cp)
+            key, first = gather_sequence(key, rows.cp), rows.cp.rank * query.shape[1]
         key = key.float().transpose(-1, -2)
-        position = torch.arange(query.shape[1], device=query.device)
+        position = torch.arange(key.shape[-1], device=query.device)
         kept = []
-        for chunk in position.split(self.query_chunk):
+        # ``chunk`` holds positions in the row: those of this rank's queries.
+        for chunk in position[first : first + query.shape[1]].split(self.query_chunk):
             with torch.autocast(device_type=query.device.type, enabled=False):
-                scores = self.scores(query[:, chunk], key)
+                scores = self.scores(query[:, chunk - first], key)
             hidden = _hidden_keys(chunk, position, attention_mask, rows)
             top = scores.masked_fill_(hidden, float("-inf")).topk(self.index_topk, dim=-1)
             # A query with fewer visible keys than ``index_topk`` also picked hidden ones.
@@ -493,6 +491,10 @@ class Nemotron4Attention(nn.Module):
     per query and key for all heads and no score matrix: the path for training. ``attn='sdpa'`` turns them into
     a boolean mask of shape [batch, sequence, sequence] and is the CPU and FP32 reference.
 
+    With context parallelism a rank attends from its own tokens to the keys and values gathered from the whole
+    rows: the selection, the masks and the kernel's table are [local tokens, row], so they shrink with the
+    number of ranks, and the selected positions are positions in the row.
+
     With the indexer loss enabled (``Nemotron4Indexer.enable_loss``) a training forward attaches the loss to
     the output through ``MoEAuxLossAutoScaler``: the backward pass of the language-model loss then also runs
     the backward pass of the indexer loss. That is the mechanism of the MoE balancing loss, another loss that
@@ -562,34 +564,25 @@ class Nemotron4Attention(nn.Module):
                     "parallelism: its target sums the attention weights of all heads, which the ranks share out"
                 )
             loss_query, loss_key = query.detach(), key.detach()
+        # ``first`` is the place of the local queries in the rows of ``keys`` tokens that hold the keys.
+        first, keys = 0, sequence
         if cp is not None:
-            # Every rank attends over the whole rows for its share of the query heads, with the keys and values
-            # of the key heads they read.
-            query = sequence_to_heads(query, cp)
-            queries_per_key = self.num_heads // self.num_kv_heads
-            if query.shape[2] % queries_per_key and queries_per_key % query.shape[2]:
-                # A rank's query heads must read whole key heads or share one: the kernels pair the heads of a
-                # rank in equal groups.
-                raise ValueError(
-                    f"Nemotron 4 context parallelism cannot split {self.num_heads} query heads over "
-                    f"{self.num_kv_heads} key heads between {cp.size} ranks: {query.shape[2]} query heads per "
-                    f"rank and {queries_per_key} query heads per key head must divide one another"
-                )
-            first = cp.rank * query.shape[2] // queries_per_key
-            last = ((cp.rank + 1) * query.shape[2] - 1) // queries_per_key + 1
-            key = gather_sequence(key, cp)[:, :, first:last]
-            value = gather_sequence(value, cp)[:, :, first:last]
-            sequence = query.shape[1]
-        sparse = sequence > self.indexer.index_topk
+            # Every rank attends from its own tokens to the keys and values of the whole rows.
+            key, value = gather_sequence(key, cp), gather_sequence(value, cp)
+            first, keys = cp.rank * sequence, key.shape[1]
+        sparse = keys > self.indexer.index_topk
         selected = self.indexer(indexer_input, attention_mask, rows) if sparse else None
         indexer_loss = None
         if train_indexer:
             indexer_loss = self.indexer.loss(indexer_input, loss_query, loss_key, selected, attention_mask, rows)
-        if attn == "sdpa" and (sparse or rows is not None):
+        # With context parallelism a row short enough to stay dense has no kernel call of local queries over
+        # documents: the route kernel then gets every visible key.
+        routed = sparse or cp is not None
+        if (attn == "sdpa" and (sparse or rows is not None)) or (routed and not sparse):
             if rows is not None:
                 # Two tokens share a segment when it starts at the same row index; the mask is causal inside it.
-                start = torch.arange(sequence, device=hidden_states.device) - rows.position
-                visible = (start.unsqueeze(-1) == start.unsqueeze(-2)).tril()
+                start = torch.arange(keys, device=hidden_states.device) - rows.position
+                visible = (start[:, first : first + sequence].unsqueeze(-1) == start.unsqueeze(-2)).tril(first)
             else:
                 visible = torch.ones(1, sequence, sequence, dtype=torch.bool, device=hidden_states.device).tril()
                 if attention_mask is not None:
@@ -597,9 +590,11 @@ class Nemotron4Attention(nn.Module):
             mask = visible
             if selected is not None:
                 # The unused entries (-1) land in a column past the row that is dropped.
-                mask = torch.zeros(batch, sequence, sequence + 1, dtype=torch.bool, device=selected.device)
-                mask = mask.scatter_(-1, selected.long() % (sequence + 1), True)[..., :sequence]
-        if sparse and attn == "fa4":
+                mask = torch.zeros(batch, sequence, keys + 1, dtype=torch.bool, device=selected.device)
+                mask = mask.scatter_(-1, selected.long() % (keys + 1), True)[..., :keys]
+            elif attn == "fa4":
+                selected = torch.arange(keys, dtype=torch.int32, device=mask.device).where(mask, -1)
+        if routed and attn == "fa4":
             output = fa4_sparse_gqa_attention(query, key, value, selected, softmax_scale=self.head_dim**-0.5)
         else:
             if rows is None and not sparse:
@@ -613,9 +608,6 @@ class Nemotron4Attention(nn.Module):
                 )
             query, key, value, kwargs = args
             output = postprocess_output_for_attn(self.attn_func(query, key, value, **kwargs), attn)
-        if cp is not None:
-            output = heads_to_sequence(output.reshape(batch, sequence, -1, self.head_dim), cp)
-            sequence = output.shape[1]
         output = self.o_proj(output.reshape(batch, sequence, self.num_heads * self.head_dim))
         if indexer_loss is not None:
             output = MoEAuxLossAutoScaler.apply(output, indexer_loss)
