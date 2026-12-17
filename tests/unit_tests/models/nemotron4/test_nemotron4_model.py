@@ -1422,6 +1422,14 @@ def _with_query_positions_in_the_shard(
     monkeypatch.setattr(nemotron4_layers, "_hidden_keys", local)
 
 
+def _with_the_causal_mask_of_the_shard(
+    monkeypatch: pytest.MonkeyPatch, model: Nemotron4ForConditionalGeneration
+) -> None:
+    """Cut the visible keys of a row within ``index_topk`` at the query's place in the shard, not in the row."""
+    tril = torch.Tensor.tril
+    monkeypatch.setattr(torch.Tensor, "tril", lambda tensor, diagonal=0: tril(tensor))
+
+
 def _with_the_route_kernel(monkeypatch: pytest.MonkeyPatch, model: Nemotron4ForConditionalGeneration) -> None:
     """Run ``attn='fa4'`` with the route kernel stood for by attention over exactly the keys it is handed."""
 
@@ -1463,6 +1471,7 @@ def _with_the_route_kernel(monkeypatch: pytest.MonkeyPatch, model: Nemotron4ForC
         (_with_halo_across_a_document_start, True, 4),
         (_with_key_positions_in_the_shard, True, 4),
         (_with_query_positions_in_the_shard, True, 4),
+        (_with_the_causal_mask_of_the_shard, True, 64),
     ],
     ids=[
         "model",
@@ -1474,6 +1483,7 @@ def _with_the_route_kernel(monkeypatch: pytest.MonkeyPatch, model: Nemotron4ForC
         "halo_across_a_document_start",
         "key_positions_in_the_shard",
         "query_positions_in_the_shard",
+        "causal_mask_of_the_shard_rows_within_topk",
     ],
 )
 def test_context_parallel_ranks_reproduce_the_packed_rows(
@@ -1487,8 +1497,8 @@ def test_context_parallel_ranks_reproduce_the_packed_rows(
 
     Row 1 has padding inside a shard, a one-token document in a shard's last slot and, with four ranks, a shard
     of padding. A rank attends from its own tokens to the keys of the whole rows; a defect breaks the
-    convolution's hand-over between ranks, or numbers the selected keys or the queries inside the shard, and
-    must be seen where it acts. With four keys per query every document but the last two of row 1 drops keys;
+    convolution's hand-over between ranks, or numbers the selected keys, the queries or the causal mask of a row
+    within the count inside the shard, and must be seen where it acts. With four keys per query every document but the last two of row 1 drops keys;
     with 64 the rows stay within the count and every query keeps its visible keys. ``attn='fa4'`` gets both
     kinds of rows as key positions in the row.
     """

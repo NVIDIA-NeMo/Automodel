@@ -485,7 +485,7 @@ class Nemotron4Attention(nn.Module):
 
     The attention is sparse: in a row longer than ``index_topk`` every query attends only the keys that
     ``Nemotron4Indexer`` selects for it. A row of at most ``index_topk`` tokens keeps every visible key and runs
-    the dense kernel call.
+    the dense kernel call; under context parallelism it goes to the route kernel with every visible key.
 
     ``attn='fa4'`` hands the selected key positions to the FlashAttention 4 route kernel, which holds one byte
     per query and key for all heads and no score matrix: the path for training. ``attn='sdpa'`` turns them into
