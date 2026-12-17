@@ -617,7 +617,11 @@ class Nemotron4GDPMixer(nn.Module):
         key = key.repeat_interleave(heads_per_group, dim=-2)
         query = query.reshape(batch, sequence, self.num_groups, self.key_head_dim)
         query = query.repeat_interleave(heads_per_group, dim=-2)
-        beta = beta.sigmoid().reshape(batch, sequence, self.num_householder, self.num_heads)
+        # The sigmoid runs in FP32 and the gate goes back to the compute dtype: the value is the one a sigmoid in the
+        # compute dtype gives, and the gradient is the FP32 derivative. A BF16 sigmoid has no gradient where the
+        # gate rounds to 1.
+        beta = beta.float().sigmoid().to(beta.dtype)
+        beta = beta.reshape(batch, sequence, self.num_householder, self.num_heads)
         log_decay = self._fp32_params(decay)
         if valid is not None:
             beta = beta * valid[:, :, None, None]

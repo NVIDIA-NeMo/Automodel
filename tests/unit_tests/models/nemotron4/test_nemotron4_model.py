@@ -1257,6 +1257,45 @@ def test_gdp_resets_do_not_carry_a_non_finite_document_into_the_next() -> None:
     assert torch.equal(packed[:, 5:], state_alone)
 
 
+def test_gdp_update_gate_keeps_the_bf16_value_and_the_fp32_gradient() -> None:
+    """The kernel gets the BF16 sigmoid of the gate logits; their gradient is the FP32 derivative, also where the
+    gate rounds to 1 (logits from 6.25 up), where the derivative of a BF16 sigmoid is zero."""
+    config = Nemotron4TextConfig(**tiny_text_config())
+    mixer = Nemotron4GDPMixer(config, BackendConfig(gated_delta_product="torch", linear="torch"), torch.bfloat16)
+    logits = torch.tensor([-8, -6, -1, 0, 1, 5, 6, 6.25, 7, 8, 8.5, 9], dtype=torch.bfloat16)
+    gates = slice(mixer.widths[0] + mixer.widths[1], mixer.widths[0] + mixer.widths[1] + logits.numel())
+    projected = torch.zeros(1, 1, sum(mixer.widths), dtype=torch.bfloat16)
+    projected[0, 0, gates] = logits
+    projected.requires_grad_()
+    seen = []
+
+    def kernel(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        log_decay: torch.Tensor,
+        beta: torch.Tensor,
+        offsets: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        seen.append(beta)
+        return value.new_zeros(*query.shape[:3], value.shape[-1])
+
+    mixer.in_proj.forward = lambda hidden_states: projected
+    mixer.kernel = kernel
+    mixer(torch.zeros(1, 1, config.hidden_size, dtype=torch.bfloat16))
+    (beta,) = seen
+    assert beta.dtype == torch.bfloat16
+    assert torch.equal(beta.flatten(), logits.sigmoid())
+
+    upstream = torch.linspace(-2, 3, logits.numel()).to(torch.bfloat16)
+    (gradient,) = torch.autograd.grad((beta.flatten() * upstream).sum(), projected)
+    gate = logits.double().sigmoid()
+    # The gradient is stored in BF16: one BF16 rounding unit.
+    torch.testing.assert_close(
+        gradient[0, 0, gates].double(), upstream.double() * gate * (1 - gate), rtol=2**-7, atol=0
+    )
+
+
 class _RankThreads:
     """Stands for the context-parallel process group: every rank is a thread, blocks meet at a barrier."""
 
