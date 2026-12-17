@@ -96,6 +96,43 @@ def _unpack_qpn(batch: dict[str, torch.Tensor]):
     return q_batch, d_batch, flat_n_batch, n_mask
 
 
+def _validate_distributed_hard_negatives(
+    n_batch: dict[str, torch.Tensor] | None,
+    n_mask: torch.Tensor | None,
+    device: torch.device,
+) -> None:
+    """Validate hard-negative presence across ranks before running model forward.
+
+    Under FSDP2, a rank whose batch has zero hard negatives skips
+    ``student_model(n_batch)`` while another rank enters it, stalling FSDP
+    parameter collectives before the loss runs. All ranks participate in one
+    all-reduce up front so either every rank has zero hard negatives (pure
+    in-batch mode), every query on every rank has at least one unmasked hard
+    negative, or every rank raises ``ValueError`` before entering forward.
+    """
+    if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
+        return
+    if torch.distributed.get_world_size() <= 1:
+        return
+
+    local_has_negs = 1 if n_batch is not None else 0
+    local_empty_query = (
+        1 if (n_mask is not None and n_mask.ndim == 2 and bool((n_mask.ne(0).sum(dim=1) == 0).any().item())) else 0
+    )
+    stats = torch.tensor([-local_has_negs, local_has_negs, local_empty_query], dtype=torch.long, device=device)
+    torch.distributed.all_reduce(stats, op=torch.distributed.ReduceOp.MAX)
+    min_has_negs = -int(stats[0].item())
+    max_has_negs = int(stats[1].item())
+    any_empty_query = int(stats[2].item()) > 0
+    if max_has_negs == 0:
+        return
+    if min_has_negs == 0 or any_empty_query:
+        raise ValueError(
+            "Distributed distillation with hard negatives requires at least one unmasked hard negative "
+            "per query on every rank (or zero hard negatives on every rank for pure in-batch mode)."
+        )
+
+
 def _dp_group_src_rank(group) -> int:
     if group is None:
         return 0
@@ -417,6 +454,8 @@ class EmbeddingDistillRecipe(TrainBiEncoderRecipe):
 
         batch = _move_to_device(batch, self.dist_env.device)
         q_batch, d_batch, n_batch, n_mask = _unpack_qpn(batch)
+        if uses_hard_negatives:
+            _validate_distributed_hard_negatives(n_batch, n_mask, self.dist_env.device)
 
         student_model = self.model_parts[0]
         train_ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16) if torch.cuda.is_available() else nullcontext()

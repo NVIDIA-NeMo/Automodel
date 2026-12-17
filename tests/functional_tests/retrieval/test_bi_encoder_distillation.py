@@ -210,6 +210,32 @@ def _run_fsdp2_ragged_negatives_worker(backend: str, device_type: str) -> None:
         dist.broadcast(peer_projection, src=0)
         torch.testing.assert_close(after_projection, peer_projection)
 
+        # If one GPU's entire batch has zero hard negatives (as BiEncoderDistillCollator
+        # emits when max_negs == 0), training must raise ValueError on every rank before
+        # entering student_model(n_batch) instead of stalling FSDP2.
+        zero_neg_batch = {
+            **batch,
+            "n_input_ids": torch.zeros((batch_size, 0, 0), dtype=torch.long) if rank == 1 else batch["n_input_ids"],
+            "n_attention_mask": (
+                torch.zeros((batch_size, 0, 0), dtype=torch.long) if rank == 1 else batch["n_attention_mask"]
+            ),
+            "n_mask": torch.zeros((batch_size, 0), dtype=torch.long) if rank == 1 else batch["n_mask"],
+            "t_n_pool": torch.zeros((batch_size, 0, 6)) if rank == 1 else batch["t_n_pool"],
+        }
+        with pytest.raises(ValueError, match="at least one unmasked hard negative"):
+            recipe._run_train_optim_step([zero_neg_batch], max_grad_norm=1.0)
+
+        # An individual query with zero unmasked hard negatives must also fail before forward.
+        empty_query_batch = {
+            **batch,
+            "n_mask": torch.tensor([[1, 1, 0], [0, 0, 0]], dtype=torch.long) if rank == 1 else batch["n_mask"],
+        }
+        with pytest.raises(ValueError, match="at least one unmasked hard negative"):
+            recipe._run_train_optim_step([empty_query_batch], max_grad_norm=1.0)
+
+        assert torch.equal(_full_param(student.embedding.weight).detach(), after_backbone)
+        assert torch.equal(student.projection.weight.detach(), after_projection)
+
         dist.barrier()
         if rank == 0:
             print("BI_ENCODER_DISTILL_FSDP2_PASS", flush=True)

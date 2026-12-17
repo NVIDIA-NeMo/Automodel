@@ -188,7 +188,7 @@ def test_fp16_gather_padding_keeps_gradients_finite(tmp_path):
         assert torch.isfinite(result["s_n_grad"]).all()
 
 
-def _mixed_none_step(rank: int, init_file: str, output_prefix: str) -> None:
+def _invalid_negatives_step(rank: int, mode: str, init_file: str, output_prefix: str) -> None:
     dist.init_process_group(
         "gloo", init_method=f"file://{init_file}", rank=rank, world_size=_WORLD_SIZE, timeout=timedelta(seconds=30)
     )
@@ -198,19 +198,32 @@ def _mixed_none_step(rank: int, init_file: str, output_prefix: str) -> None:
         s_d = torch.randn(_BATCH, _STUDENT_HIDDEN, generator=generator)
         t_q = torch.randn(_BATCH, _TEACHER_HIDDEN, generator=generator)
         t_d = torch.randn(_BATCH, _TEACHER_HIDDEN, generator=generator)
-        if rank == 0:
-            s_n = torch.randn(_BATCH, 2, _STUDENT_HIDDEN, generator=generator)
-            t_n = torch.randn(_BATCH, 2, _TEACHER_HIDDEN, generator=generator)
-        else:
-            s_n, t_n = None, None
+        if mode == "none_on_one_rank":
+            if rank == 0:
+                s_n = torch.randn(_BATCH, 2, _STUDENT_HIDDEN, generator=generator)
+                t_n = torch.randn(_BATCH, 2, _TEACHER_HIDDEN, generator=generator)
+            else:
+                s_n, t_n = None, None
+            mask = None
+        else:  # empty_query_row
+            k = 1 if rank == 0 else 2
+            s_n = torch.randn(_BATCH, k, _STUDENT_HIDDEN, generator=generator)
+            t_n = torch.randn(_BATCH, k, _TEACHER_HIDDEN, generator=generator)
+            mask = torch.tensor([[1], [1]]) if rank == 0 else torch.tensor([[1, 0], [0, 0]])
 
         errors = {}
         for name, fn in (
-            ("nce", lambda: InfoNCELoss()(s_q, s_d, hard_negatives=s_n)),
+            ("nce", lambda: InfoNCELoss()(s_q, s_d, hard_negatives=s_n, hard_negatives_mask=mask)),
             (
                 "kd",
                 lambda: InfoNCEDistillLoss()(
-                    s_q, s_d, t_q, t_d, student_hard_negatives=s_n, teacher_hard_negatives=t_n
+                    s_q,
+                    s_d,
+                    t_q,
+                    t_d,
+                    student_hard_negatives=s_n,
+                    teacher_hard_negatives=t_n,
+                    hard_negatives_mask=mask,
                 ),
             ),
         ):
@@ -224,11 +237,12 @@ def _mixed_none_step(rank: int, init_file: str, output_prefix: str) -> None:
         dist.destroy_process_group()
 
 
-def test_mixed_none_and_hard_negatives_raises_value_error(tmp_path):
-    """Passing None hard negatives on one rank while another has K >= 1 fails fast on every rank."""
+@pytest.mark.parametrize("mode", ["none_on_one_rank", "empty_query_row"])
+def test_zero_hard_negatives_raises_value_error_on_every_rank(tmp_path, mode):
+    """Any rank or query with zero hard negatives while another has hard negatives fails fast on every rank."""
     mp.spawn(
-        _mixed_none_step,
-        args=(str(tmp_path / "rendezvous"), str(tmp_path / "result")),
+        _invalid_negatives_step,
+        args=(mode, str(tmp_path / "rendezvous"), str(tmp_path / "result")),
         nprocs=_WORLD_SIZE,
         join=True,
     )
@@ -236,4 +250,4 @@ def test_mixed_none_and_hard_negatives_raises_value_error(tmp_path):
         errors = torch.load(tmp_path / f"result.{rank}", weights_only=True)
         for key in ("nce", "kd"):
             assert errors[key] is not None
-            assert "every rank to provide hard_negatives" in errors[key]
+            assert "at least one unmasked hard negative per query" in errors[key]
