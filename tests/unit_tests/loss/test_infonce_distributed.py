@@ -35,11 +35,9 @@ _BATCH = 2
 _STUDENT_HIDDEN = 4
 _TEACHER_HIDDEN = 6
 
-# Per rank: (negatives K, hard_negatives_mask or None), or None for a rank without negatives,
-# which is what the distillation recipe passes when its local batch has none.
+# Per rank: (negatives K, hard_negatives_mask or None), or None when every rank runs pure in-batch mode.
 _SCENARIOS = {
-    "ragged_k": [(1, [[1], [1]]), (3, [[1, 1, 0], [0, 0, 0]])],
-    "none_on_one_rank": [(2, None), None],
+    "ragged_k": [(1, [[1], [1]]), (3, [[1, 1, 0], [1, 0, 0]])],
     "none_on_every_rank": [None, None],
 }
 
@@ -188,3 +186,54 @@ def test_fp16_gather_padding_keeps_gradients_finite(tmp_path):
         result = torch.load(tmp_path / f"result.{rank}", weights_only=True)
         assert torch.isfinite(result["s_q_grad"]).all()
         assert torch.isfinite(result["s_n_grad"]).all()
+
+
+def _mixed_none_step(rank: int, init_file: str, output_prefix: str) -> None:
+    dist.init_process_group(
+        "gloo", init_method=f"file://{init_file}", rank=rank, world_size=_WORLD_SIZE, timeout=timedelta(seconds=30)
+    )
+    try:
+        generator = torch.Generator().manual_seed(rank)
+        s_q = torch.randn(_BATCH, _STUDENT_HIDDEN, generator=generator)
+        s_d = torch.randn(_BATCH, _STUDENT_HIDDEN, generator=generator)
+        t_q = torch.randn(_BATCH, _TEACHER_HIDDEN, generator=generator)
+        t_d = torch.randn(_BATCH, _TEACHER_HIDDEN, generator=generator)
+        if rank == 0:
+            s_n = torch.randn(_BATCH, 2, _STUDENT_HIDDEN, generator=generator)
+            t_n = torch.randn(_BATCH, 2, _TEACHER_HIDDEN, generator=generator)
+        else:
+            s_n, t_n = None, None
+
+        errors = {}
+        for name, fn in (
+            ("nce", lambda: InfoNCELoss()(s_q, s_d, hard_negatives=s_n)),
+            (
+                "kd",
+                lambda: InfoNCEDistillLoss()(
+                    s_q, s_d, t_q, t_d, student_hard_negatives=s_n, teacher_hard_negatives=t_n
+                ),
+            ),
+        ):
+            try:
+                fn()
+                errors[name] = None
+            except ValueError as exc:
+                errors[name] = str(exc)
+        torch.save(errors, f"{output_prefix}.{rank}")
+    finally:
+        dist.destroy_process_group()
+
+
+def test_mixed_none_and_hard_negatives_raises_value_error(tmp_path):
+    """Passing None hard negatives on one rank while another has K >= 1 fails fast on every rank."""
+    mp.spawn(
+        _mixed_none_step,
+        args=(str(tmp_path / "rendezvous"), str(tmp_path / "result")),
+        nprocs=_WORLD_SIZE,
+        join=True,
+    )
+    for rank in range(_WORLD_SIZE):
+        errors = torch.load(tmp_path / f"result.{rank}", weights_only=True)
+        for key in ("nce", "kd"):
+            assert errors[key] is not None
+            assert "every rank to provide hard_negatives" in errors[key]

@@ -19,38 +19,48 @@ def _pad_hard_negatives_for_gather(
 ) -> tuple[list[torch.Tensor | None], torch.Tensor | None]:
     """Give hard negatives the same shape on every rank so they can be all-gathered.
 
-    Ranks agree on the largest negatives count with one all-reduce. Each rank pads
-    its negatives to that count with ones, or sends all-ones negatives when it has
-    none, and the returned mask marks those columns 0, so they score ``-inf``.
+    Ranks agree on the min and max negatives counts with one all-reduce. When
+    every rank passes ``None`` (or ``K == 0``), returns ``None`` so pure in-batch
+    scoring proceeds without hard negatives. When some ranks pass hard negatives
+    (``K >= 1``) and another passes ``None`` (or ``K == 0``), raises
+    ``ValueError`` on every rank rather than hanging in the gather or masking an
+    upstream FSDP2 skipped-forward mismatch. Otherwise each rank pads its
+    negatives to the global maximum count with ones and marks padded columns 0
+    in the returned mask so they score ``-inf``.
 
     Args:
         negatives: Tensors of shape [batch, negatives, hidden_i] that share the
-            negatives axis and the mask. The first one decides whether this rank
-            has negatives; when it is None, every entry is replaced with ones.
+            negatives axis and the mask. The first one decides this rank's local
+            negatives count.
         hard_negatives_mask: Optional Tensor of shape [batch, negatives], nonzero
             for a real negative. None means every negative is real.
         queries: Tensors of shape [batch, hidden_i], one per entry of
-            ``negatives``. A missing entry takes its batch size, hidden size,
-            dtype, device and ``requires_grad`` from it.
+            ``negatives``, used for batch size and device.
 
     Returns:
         Tuple of the negatives, each of shape [batch, max_negatives, hidden_i],
         and an int64 mask of shape [batch, max_negatives] with 1 for a real
         negative and 0 for padding. A None entry of ``negatives`` stays None while
         the first one is set. When no rank has negatives, returns Nones and None.
+
+    Raises:
+        ValueError: If some ranks provide hard negatives (``K >= 1``) while
+            another rank passes ``None`` or ``K == 0``.
     """
     local_k = 0 if negatives[0] is None else negatives[0].shape[1]
-    max_k = torch.tensor(local_k, device=queries[0].device)
-    dist.all_reduce(max_k, op=dist.ReduceOp.MAX)
-    global_k = int(max_k.item())
+    bounds = torch.tensor([-local_k, local_k], dtype=torch.long, device=queries[0].device)
+    dist.all_reduce(bounds, op=dist.ReduceOp.MAX)
+    min_k = -int(bounds[0].item())
+    global_k = int(bounds[1].item())
     if global_k == 0:
         return [None] * len(negatives), None
+    if min_k == 0:
+        raise ValueError(
+            "cross_device_negatives requires every rank to provide hard_negatives (K >= 1) "
+            f"when any rank has hard negatives; got local K={local_k}, min K={min_k}, max K={global_k}"
+        )
 
     batch = queries[0].shape[0]
-    if negatives[0] is None:
-        # requires_grad keeps this rank in the all_reduce run by the gather's backward.
-        negatives = [q.new_zeros(batch, 0, q.shape[-1]).requires_grad_(q.requires_grad) for q in queries]
-        hard_negatives_mask = None
     if hard_negatives_mask is None:
         hard_negatives_mask = torch.ones(batch, local_k, dtype=torch.long, device=queries[0].device)
     pad = global_k - local_k
