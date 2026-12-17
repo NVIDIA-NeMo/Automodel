@@ -18,6 +18,7 @@ from nemo_automodel.components.models.nemochonk.model import NemoChonkForCausalL
 from nemo_automodel.components.models.nemochonk.prepare_checkpoint import prepare_checkpoint
 from nemo_automodel.components.models.nemotron4.config import Nemotron4TextConfig
 from nemo_automodel.components.models.nemotron4.layers import Nemotron4MultiHeadIndexer
+from nemo_automodel.components.models.nemotron4.vision import _rotate
 
 PATTERN = "M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEM-M-"
 INDEXER = {"topk": 2048, "n_heads": 8, "head_dim": 128, "rope_head_dim": 0, "match_nope": True, "ssmax_scaling": False}
@@ -187,8 +188,14 @@ def test_released_params_resolve_to_the_nemochonk_classes(tmp_path: Path) -> Non
     )
     assert is_custom and type(model) is NemoChonkForCausalLM
     assert type(model.model.language_model.layers["2"].self_attn.indexer) is Nemotron4MultiHeadIndexer
-    with pytest.raises(NotImplementedError, match="image input"):
-        NemoChonkForCausalLM(resolved, backend, build_vision_tower=True)
+    # The vision block is translated onto the Pixtral tower of the base model; a projector it does not build is an error.
+    assert resolved.vision_config["rope_parameters"] == {"rope_type": "axial", "rope_theta": 10000.0}
+    assert (resolved.vision_config["hidden_act"], resolved.vision_config["image_size"]) == ("silu", 1540)
+    assert (resolved.projector_hidden_act, resolved.projector_norm_eps) == ("gelu_pytorch_tanh", 1e-5)
+    assert (resolved.multimodal_projector_bias, resolved.spatial_merge_size) == (False, 2)
+    with pytest.raises(NotImplementedError, match="mm_projector_id"):
+        vision = {**RELEASED_PARAMS["vision_encoder"], "mm_projector_id": "mlp"}
+        config_dict_from_params({**RELEASED_PARAMS, "vision_encoder": vision})
     with pytest.raises(NotImplementedError, match="indexer loss"):
         NemoChonkForCausalLM(resolved, backend, indexer_loss_coeff=0.1)
 
@@ -362,6 +369,107 @@ def test_released_weights_load_into_the_nemotron4_layout() -> None:
     assert torch.equal(native("layers.0.mixer.in_proj.weight"), torch.cat(in_proj))
     conv = [reordered("v_conv1d", VALUE), reordered("k_conv1d", KEY), as_released("q_conv1d")]
     assert torch.equal(native("layers.0.mixer.conv1d.weight"), torch.cat(conv).unsqueeze(1))
+
+
+# Released tensor names of the vision tower's blocks and of the projector.
+VISION_BLOCK = ("attention_norm.weight", "ffn_norm.weight", "attention.wq.weight", "attention.wk.weight")
+VISION_BLOCK = (*VISION_BLOCK, "attention.wv.weight", "attention.wo.weight")
+VISION_BLOCK = (*VISION_BLOCK, "feed_forward.w1.weight", "feed_forward.w2.weight", "feed_forward.w3.weight")
+VISION = ("vision_encoder.patch_conv.weight", "vision_encoder.ln_pre.weight", "pre_mm_projector_norm.weight")
+VISION = (*VISION, "patch_merger.merging_layer.weight", "vision_language_adapter.w_in.weight")
+VISION = (*VISION, "vision_language_adapter.w_out.weight")
+VISION_HEADS, VISION_HEAD_DIM, VISION_LAYERS = 2, 16, 2
+
+
+def test_released_vision_weights_load_with_the_rotary_pairs_of_the_tower() -> None:
+    params = tiny_params()
+    params["vision_encoder"].update(
+        hidden_size=VISION_HEADS * VISION_HEAD_DIM,
+        intermediate_size=48,
+        num_hidden_layers=VISION_LAYERS,
+        num_attention_heads=VISION_HEADS,
+    )
+    config = NemoChonkConfig(**config_dict_from_params(params))
+    backend = BackendConfig(attn="sdpa", linear="torch", rms_norm="torch_fp32", experts="torch", dispatcher="torch")
+    model = NemoChonkForCausalLM(config, backend, build_vision_tower=True)
+    state = model.state_dict()
+    torch.manual_seed(0)
+    released: dict[str, torch.Tensor] = {}
+    for part in model.state_dict_adapter.iter_checkpoint_load_parts(state):
+        for name, destination in part.checkpoint_tensors.items():
+            if destination.dtype == torch.uint8:
+                released[name] = torch.randint(120, 127, destination.shape, dtype=torch.uint8)
+            else:
+                released[name] = torch.randn(destination.shape).to(destination.dtype)
+            destination.copy_(released[name])
+        part.finish()
+    blocks = {
+        f"vision_encoder.transformer.layers.{layer}.{name}" for layer in range(VISION_LAYERS) for name in VISION_BLOCK
+    }
+    assert set(released) == released_names(config.text_config.n_routed_experts) | blocks | set(VISION)
+
+    def tower(name: str) -> torch.Tensor:
+        return state[f"model.vision_tower.transformer.layers.1.{name}.weight"].float()
+
+    def file(name: str) -> torch.Tensor:
+        return released[f"vision_encoder.transformer.layers.1.{name}.weight"].float()
+
+    # Query and key: the released pair (2p, 2p + 1) of a head is the tower's pair (p, p + head_dim / 2).
+    half = VISION_HEAD_DIM // 2
+    for ours, theirs in (("attention.q_proj", "attention.wq"), ("attention.k_proj", "attention.wk")):
+        for head in range(VISION_HEADS):
+            for pair in range(half):
+                first = head * VISION_HEAD_DIM
+                assert torch.equal(tower(ours)[first + pair], file(theirs)[first + 2 * pair])
+                assert torch.equal(tower(ours)[first + half + pair], file(theirs)[first + 2 * pair + 1])
+    for ours, theirs in (("attention.v_proj", "attention.wv"), ("attention.o_proj", "attention.wo")):
+        assert torch.equal(tower(ours), file(theirs))
+    for ours, theirs in (("gate_proj", "w1"), ("up_proj", "w3"), ("down_proj", "w2")):
+        assert torch.equal(tower(f"feed_forward.{ours}"), file(f"feed_forward.{theirs}"))
+    assert torch.equal(
+        state["model.multi_modal_projector.linear_1.weight"], released["vision_language_adapter.w_in.weight"]
+    )
+
+    # Attention scores on a 3 x 5 patch grid. Released: pair p of a head turns by row * theta^(-4p / head_dim)
+    # for the first half of the pairs and by column * theta^(-(4(p - half / 2) + 2) / head_dim) for the second.
+    rows, columns, theta = 3, 5, params["vision_encoder"]["rope_theta"]
+    angle = torch.empty(rows * columns, half, dtype=torch.float64)
+    for row in range(rows):
+        for column in range(columns):
+            for pair in range(half):
+                frequency = pair if pair < half // 2 else pair - half // 2
+                exponent = (4 * frequency + (0 if pair < half // 2 else 2)) / VISION_HEAD_DIM
+                angle[row * columns + column, pair] = (row if pair < half // 2 else column) * theta**-exponent
+    hidden = torch.randn(rows * columns, VISION_HEADS * VISION_HEAD_DIM, dtype=torch.float64)
+    turn = torch.polar(torch.ones_like(angle), angle)[:, None]  # [patches, 1, pairs]
+
+    def released_scores() -> torch.Tensor:
+        pairs = [
+            torch.view_as_complex((hidden @ file(name).double().T).view(-1, VISION_HEADS, half, 2)) * turn
+            for name in ("attention.wq", "attention.wk")
+        ]
+        return torch.einsum("ihp,jhp->hij", pairs[0], pairs[1].conj()).real
+
+    cos, sin = model.model.vision_tower.rotary(rows, columns, torch.float64)
+
+    def tower_scores(query: torch.Tensor, key: torch.Tensor) -> torch.Tensor:
+        turned = [
+            _rotate((hidden @ weight.double().T).view(-1, VISION_HEADS, VISION_HEAD_DIM).transpose(0, 1), cos, sin)
+            for weight in (query, key)
+        ]
+        return torch.einsum("hic,hjc->hij", turned[0], turned[1])
+
+    assert torch.allclose(
+        tower_scores(tower("attention.q_proj"), tower("attention.k_proj")), released_scores(), atol=1e-4
+    )
+    # The released channel order in the tower gives other scores.
+    assert not torch.allclose(tower_scores(file("attention.wq"), file("attention.wk")), released_scores(), atol=1.0)
+
+    # A checkpoint written during training holds the tower's layout and is read back without a second reorder.
+    name = "model.vision_tower.transformer.layers.1.attention.q_proj.weight"
+    published = model.state_dict_adapter.to_hf(state)
+    assert torch.equal(published[name], state[name])
+    assert torch.equal(model.state_dict_adapter.from_hf(published)[name], state[name])
 
 
 def test_multi_head_indexer_selects_by_the_reference_score() -> None:

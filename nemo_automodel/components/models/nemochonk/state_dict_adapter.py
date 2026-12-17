@@ -23,6 +23,8 @@ _TEXT = "model.language_model."
 _LAYERS = _TEXT + "layers."
 _MTP = _TEXT + "mtp.layers.0."
 _MTP_BLOCK = _MTP + "block."
+_VISION_LAYERS = "model.vision_tower.transformer.layers."
+_PROJECTOR = "model.multi_modal_projector."
 
 # Published Nemotron 4 names (the keys) and the released names (the values) of tensors with one layout in both.
 _TOP_LEVEL = {
@@ -34,7 +36,27 @@ _TOP_LEVEL = {
     _MTP + "hnorm.weight": "mtp_norm_h.weight",
     _MTP + "eh_proj.weight": "mtp_linear.weight",
     _MTP + "final_layernorm.weight": "mtp_norm.weight",
+    "model.vision_tower.patch_conv.weight": "vision_encoder.patch_conv.weight",
+    "model.vision_tower.ln_pre.weight": "vision_encoder.ln_pre.weight",
+    _PROJECTOR + "norm.weight": "pre_mm_projector_norm.weight",
+    _PROJECTOR + "patch_merger.merging_layer.weight": "patch_merger.merging_layer.weight",
+    _PROJECTOR + "linear_1.weight": "vision_language_adapter.w_in.weight",
+    _PROJECTOR + "linear_2.weight": "vision_language_adapter.w_out.weight",
 }
+# Inside a block of the vision tower, without the block's prefix.
+_VISION_BLOCK = {
+    "attention_norm.weight": "attention_norm.weight",
+    "attention.q_proj.weight": "attention.wq.weight",
+    "attention.k_proj.weight": "attention.wk.weight",
+    "attention.v_proj.weight": "attention.wv.weight",
+    "attention.o_proj.weight": "attention.wo.weight",
+    "ffn_norm.weight": "ffn_norm.weight",
+    "feed_forward.gate_proj.weight": "feed_forward.w1.weight",
+    "feed_forward.up_proj.weight": "feed_forward.w3.weight",
+    "feed_forward.down_proj.weight": "feed_forward.w2.weight",
+}
+# The projections whose output channels the rotary embedding turns in pairs.
+_VISION_ROTATED = ("attention.q_proj.weight", "attention.k_proj.weight")
 # Inside a block, without the block's prefix. An MLP block is the released ``ffn`` sublayer, so its norm and
 # its residual connection carry the ``ffn`` names; in every other block they belong to the mixer.
 _CONNECTION = {
@@ -106,6 +128,29 @@ def _householder_major(weight: torch.Tensor, heads: int, num_householder: int) -
     return weight.unflatten(0, (heads, num_householder, -1)).transpose(0, 1).flatten(0, 2)
 
 
+def _half_split_pairs(weight: torch.Tensor, heads: int) -> torch.Tensor:
+    """Reorder the output rows of a vision query or key projection to the rotary pairs of the Nemotron 4 tower.
+
+    The released tower turns the adjacent channels (2p, 2p + 1) of a head by the angle p; ``Nemotron4VisionTower``
+    turns the channels (p, p + head_dim / 2) by the same angle. Moving channel 2p to p and channel 2p + 1 to
+    p + head_dim / 2 in both projections leaves every attention score as released.
+
+    Args:
+        weight: Tensor of shape [heads * head_dim, hidden]: the released rows, head by head.
+        heads: Number of attention heads.
+
+    Returns:
+        Tensor of the same shape: inside every head the even released rows, then the odd ones.
+    """
+    return weight.unflatten(0, (heads, -1, 2)).transpose(1, 2).flatten(0, 2)
+
+
+def _finish_rotated(pairs: list[tuple[torch.Tensor, torch.Tensor]], heads: int) -> None:
+    """Write the released vision query and key projections into model storage in the tower's pair layout."""
+    for destination, value in pairs:
+        _fill(destination, _half_split_pairs(value, heads).to(destination.dtype))
+
+
 def _fill(destination: torch.Tensor, value: torch.Tensor) -> None:
     """Write a whole tensor into model storage, into this rank's shard when the storage is a DTensor.
 
@@ -152,20 +197,24 @@ class NemoChonkStateDictAdapter(Nemotron4StateDictAdapter):
     both go straight into model storage; each rank unpacks its own experts into its shard of the grouped
     expert parameters; the GDP projections are concatenated into ``in_proj`` and ``conv1d`` after their rows
     are reordered, because the released rows go head by head and ``Nemotron4GDP`` reads them Householder step
-    by step. The vision tensors of the file are not read.
+    by step. With a vision tower the 276 vision tensors are read too: the tower and projector names are
+    translated, and the query and key projections of the tower get the channel order of its rotary pairs
+    (``_half_split_pairs``). Without one the vision tensors of the file are not read.
 
     Checkpoints written during training use the inherited published names and are read back through them.
     """
 
-    def __init__(self, config: Nemotron4TextConfig, keep_mtp: bool) -> None:
+    def __init__(self, config: Nemotron4TextConfig, keep_mtp: bool, vision_heads: int | None = None) -> None:
         """Record the layer layout the released names depend on.
 
         Args:
             config: Text decoder configuration.
             keep_mtp: The model holds the multi-token prediction head.
+            vision_heads: Attention heads of the vision tower the model holds; None without a vision tower.
         """
-        super().__init__(keep_vision=False, keep_mtp=keep_mtp)
+        super().__init__(keep_vision=vision_heads is not None, keep_mtp=keep_mtp)
         self.config = config
+        self.vision_heads = vision_heads
         self.sublayers = sublayer_indices(config.layer_types)
 
     def _released_block(self, published: str) -> tuple[str, str, bool]:
@@ -212,7 +261,8 @@ class NemoChonkStateDictAdapter(Nemotron4StateDictAdapter):
 
         Yields:
             One part for all tensors read straight into model storage and the tensors that only change dtype
-            (the FP32 logits and decay parameters, BF16 in the file), then one part per fused GDP tensor and
+            (the FP32 logits and decay parameters, BF16 in the file), one part for the query and key projections
+            of a vision tower, then one part per fused GDP tensor and
             one per routed-expert projection. The temporaries of a part are released before the next is read:
             the six or three projections of one GDP tensor, or the packed bytes of this rank's experts.
 
@@ -225,10 +275,23 @@ class NemoChonkStateDictAdapter(Nemotron4StateDictAdapter):
         casts: list[tuple[torch.Tensor, torch.Tensor]] = []
         cast_names: set[str] = set()
         converted: list[tuple[str, str, str, torch.Tensor]] = []
+        rotated: dict[str, torch.Tensor] = {}
+        rotated_keys: set[str] = set()
+        rotated_pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
         for fqn, tensor in model_state_dict.items():
             ((published, _),) = self.convert_single_tensor_to_hf(fqn, tensor)
             if published in _TOP_LEVEL:
                 released = _TOP_LEVEL[published]
+            elif published.startswith(_VISION_LAYERS):
+                layer, _, name = published[len(_VISION_LAYERS) :].partition(".")
+                if name not in _VISION_BLOCK:
+                    raise ValueError(f"NemoChonk has no released tensor for {published!r}")
+                released = f"vision_encoder.transformer.layers.{layer}.{_VISION_BLOCK[name]}"
+                if name in _VISION_ROTATED:
+                    rotated[released] = torch.empty(tensor.shape, dtype=torch.bfloat16, device=_local(tensor).device)
+                    rotated_keys.add(fqn)
+                    rotated_pairs.append((tensor, rotated[released]))
+                    continue
             else:
                 prefix, name, is_mlp = self._released_block(published)
                 if name in _EXPERTS or self._fused_sources(name) is not None:
@@ -253,6 +316,14 @@ class NemoChonkStateDictAdapter(Nemotron4StateDictAdapter):
             finish=partial(_finish_casts, casts),
         )
         del direct, casts
+        if rotated:
+            yield CheckpointLoadPart(
+                checkpoint_tensors=rotated,
+                model_keys=frozenset(rotated_keys),
+                temporary_checkpoint_keys=frozenset(rotated),
+                finish=partial(_finish_rotated, rotated_pairs, self.vision_heads),
+            )
+        del rotated, rotated_pairs
 
         for fqn, prefix, name, tensor in converted:
             if name in _EXPERTS:

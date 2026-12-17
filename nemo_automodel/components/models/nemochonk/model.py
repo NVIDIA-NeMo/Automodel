@@ -19,12 +19,13 @@ logger = logging.getLogger(__name__)
 
 
 class NemoChonkForCausalLM(Nemotron4ForConditionalGeneration):
-    """NemoChonk causal language model for text.
+    """NemoChonk causal language model, for text and with ``build_vision_tower`` for images and text.
 
     The layers are the Nemotron 4 layers; the configuration selects the multi-head indexer of this checkpoint.
     The released routed experts are packed MXFP4 and are unpacked at load into BF16 parameters, which hold
-    every released value exactly; training then updates them in BF16. Image input is not implemented: the
-    vision tensors of the checkpoint are not loaded and a batch with images or image tokens is an error.
+    every released value exactly; training then updates them in BF16. The vision tower and the projector
+    are the Nemotron 4 ones; without ``build_vision_tower`` the vision tensors of the checkpoint are not loaded
+    and a batch with images is an error.
     """
 
     @dataclass(frozen=True)
@@ -50,33 +51,36 @@ class NemoChonkForCausalLM(Nemotron4ForConditionalGeneration):
         indexer_loss_coeff: float | None = None,
         indexer_use_sparse_loss: bool = False,
     ) -> None:
-        """Build the text decoder.
+        """Build the text decoder and, on request, the vision tower and the projector.
 
         Args:
             config: Configuration translated from the checkpoint's ``params.json``.
             backend: Kernel choices of the layers; the defaults when None.
             logits_dtype: Dtype of the logits; None keeps the compute dtype.
-            build_vision_tower: Must be False.
+            build_vision_tower: Build and load the checkpoint's vision tower and projector, for image inputs.
             mtp_loss_scaling_factor: Weight of the summed losses of the multi-token prediction depths.
             indexer_loss_coeff: Must be None or 0: the loss that trains the indexer is not implemented for the
                 multi-head indexer, which stays frozen.
             indexer_use_sparse_loss: Unused without the indexer loss.
 
         Raises:
-            NotImplementedError: If ``build_vision_tower`` or ``indexer_loss_coeff`` is set.
+            NotImplementedError: If ``indexer_loss_coeff`` is set.
         """
-        if build_vision_tower:
-            raise NotImplementedError("NemoChonk image input is not implemented: build_vision_tower must be False")
         super().__init__(
             config,
             backend,
             logits_dtype=logits_dtype,
+            build_vision_tower=build_vision_tower,
             mtp_loss_scaling_factor=mtp_loss_scaling_factor,
             indexer_loss_coeff=indexer_loss_coeff,
             indexer_use_sparse_loss=indexer_use_sparse_loss,
         )
         if self.backend.enable_hf_state_dict_adapter:
-            self.state_dict_adapter = NemoChonkStateDictAdapter(config.text_config, keep_mtp=self.mtp is not None)
+            self.state_dict_adapter = NemoChonkStateDictAdapter(
+                config.text_config,
+                keep_mtp=self.mtp is not None,
+                vision_heads=config.vision_config["num_attention_heads"] if build_vision_tower else None,
+            )
         if config.mxfp8_projections:
             logger.info(
                 "NemoChonk: the checkpoint is served with MXFP8 attention, indexer-query, MLP and shared-expert "

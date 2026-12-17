@@ -20,6 +20,7 @@ from nemo_automodel.components.models.nemotron4.config import (
     LayerType,
     Nemotron4Config,
     Nemotron4TextConfigDict,
+    Nemotron4VisionConfigDict,
     RouterBiasSpace,
 )
 
@@ -65,7 +66,11 @@ class NemoChonkMoeParams(TypedDict):
 
 
 class NemoChonkVisionParams(TypedDict):
-    """``vision_encoder`` block. This implementation has no image input and does not read its values."""
+    """``vision_encoder`` block: a Pixtral tower, a patch merger and a two-layer projector to the text width.
+
+    ``image_break_token_id``, ``image_end_token_id`` and ``max_image_size`` belong to the tokenizer and the image
+    preprocessing; the model reads none of them.
+    """
 
     image_token_id: int
     image_break_token_id: int
@@ -233,6 +238,11 @@ class NemoChonkConfigDict(TypedDict):
     dtype: str
     tie_word_embeddings: bool
     image_token_id: int
+    vision_config: Nemotron4VisionConfigDict
+    projector_hidden_act: str
+    projector_norm_eps: float
+    multimodal_projector_bias: bool
+    spatial_merge_size: int
     text_config: Nemotron4TextConfigDict
     quantization_config: NemoChonkQuantizationConfig
     fp8_indexer: bool
@@ -275,6 +285,8 @@ _REQUIRED_MOE: dict[str, ParamsScalar] = {
     "renorm_strategy": "NORMALIZED_SIGMOID",
     "use_load_balancing_bias": True,
 }
+# The base tower always norms the patch features and merges them before the projector.
+_REQUIRED_VISION: dict[str, ParamsScalar] = {"mm_projector_id": "patch_merge", "add_pre_mm_projector_layer_norm": True}
 _REQUIRED_DSA: dict[str, ParamsScalar] = {"rope_head_dim": 0, "match_nope": True, "ssmax_scaling": False}
 # The one ``quantization`` block this implementation knows: OCP MXFP8 weights and inputs.
 _REQUIRED_QUANTIZATION: dict[str, ParamsScalar] = {
@@ -389,8 +401,8 @@ def config_dict_from_params(params: NemoChonkParams) -> NemoChonkConfigDict:
         params: Contents of ``params.json``.
 
     Returns:
-        Configuration with the Nemotron 4 ``text_config`` fields. The vision block is not translated: the
-        implementation has no image input. ``fp8_indexer`` and ``fp8_kv_cache`` are carried over as read, and
+        Configuration with the Nemotron 4 ``text_config`` fields and the ``vision_encoder`` block as the Nemotron 4
+        ``vision_config`` and projector settings. ``fp8_indexer`` and ``fp8_kv_cache`` are carried over as read, and
         ``mxfp8_projections`` says whether ``params.json`` has a ``quantization`` block; they name the precision
         the checkpoint is served at, and this implementation selects keys, attends and projects in the model
         dtype with the stored BF16 weights.
@@ -414,7 +426,9 @@ def config_dict_from_params(params: NemoChonkParams) -> NemoChonkConfigDict:
     _require("residual.", params["residual"], {"residual_discount": None})
     _reject_unknown("residual.wide_residual.", wide, frozenset(NemoChonkWideResidualParams.__annotations__))
     _require("residual.wide_residual.", wide, {"wide_embedding": False})
-    _reject_unknown("vision_encoder.", params["vision_encoder"], frozenset(NemoChonkVisionParams.__annotations__))
+    vision = params["vision_encoder"]
+    _reject_unknown("vision_encoder.", vision, frozenset(NemoChonkVisionParams.__annotations__))
+    _require("vision_encoder.", vision, _REQUIRED_VISION)
     _reject_unknown("converted.", params["converted"], frozenset(NemoChonkConvertedParams.__annotations__))
     _require("converted.", params["converted"], {"PackMxfp4RoutedExperts": True})
     quantization = params.get("quantization")
@@ -491,7 +505,25 @@ def config_dict_from_params(params: NemoChonkParams) -> NemoChonkConfigDict:
         "model_type": "nemochonk",
         "dtype": "bfloat16",
         "tie_word_embeddings": False,
-        "image_token_id": params["vision_encoder"]["image_token_id"],
+        "image_token_id": vision["image_token_id"],
+        # The Pixtral tower of the reference: gated SiLU MLP, norm epsilon 1e-5, an axial rotary embedding.
+        "vision_config": {
+            "model_type": "pixtral",
+            "hidden_size": vision["hidden_size"],
+            "intermediate_size": vision["intermediate_size"],
+            "num_hidden_layers": vision["num_hidden_layers"],
+            "num_attention_heads": vision["num_attention_heads"],
+            "num_channels": vision["num_channels"],
+            "image_size": vision["image_size"],
+            "patch_size": vision["patch_size"],
+            "hidden_act": "silu",
+            "rope_parameters": {"rope_type": "axial", "rope_theta": vision["rope_theta"]},
+        },
+        "projector_hidden_act": "gelu_pytorch_tanh" if vision["projector_gelu_tanh_approximate"] else "gelu",
+        # The reference gives the norm before the projector the epsilon of the text norms.
+        "projector_norm_eps": params["norm_eps"],
+        "multimodal_projector_bias": vision["adapter_bias"],
+        "spatial_merge_size": vision["spatial_merge_size"],
         "text_config": text_config,
         "quantization_config": {"quant_method": "mxfp4", "quantized_modules": "routed_experts"},
         "fp8_indexer": dsa.get("fp8_indexer", True),
