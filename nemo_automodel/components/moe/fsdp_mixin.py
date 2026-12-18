@@ -303,6 +303,26 @@ def _run_post_backward_for_moe_module(module: torch.nn.Module, *, last_backward:
         root_callback()
 
 
+def _keep_gathered_units_gathered(module: torch.nn.Module) -> None:
+    """Do not reshard after this backward the FSDP units that stay gathered after their forward.
+
+    Used for a backward that is not the last one of the step under ``distributed.defer_fsdp_grad_sync: false``.
+    A unit with ``reshard_after_forward=False`` holds its gathered parameters from the forward of a micro-batch
+    to its backward. With two micro-batches in flight (1F1B), resharding such a unit after the backward of the
+    first makes the second gather it again, and inside a checkpointed block that gather is an operation the
+    forward did not record, which the recomputation rejects. The gradients are still reduced every micro-batch.
+    Units that reshard after forward are left as they are: they reshard after every backward.
+
+    Args:
+        module: The stage module, itself an FSDP unit.
+    """
+    for unit in module.modules():
+        if isinstance(unit, FSDPModule):
+            param_group = fully_shard.state(unit)._fsdp_param_group  # type: ignore[attr-defined]
+            if param_group is not None and not param_group._reshard_after_forward:
+                unit.set_reshard_after_backward(False, recurse=False)
+
+
 def patched_backward_maybe_with_nosync(
     self,
     backward_type,
@@ -368,6 +388,8 @@ def patched_backward_maybe_with_nosync(
             self.submod.set_is_last_backward(True)
             self.submod.set_reshard_after_backward(True)
             self.submod.set_requires_gradient_sync(True)
+            if not last_backward:
+                _keep_gathered_units_gathered(self.submod)
         else:
             self.submod.set_is_last_backward(False)
             self.submod.set_reshard_after_backward(False)

@@ -367,6 +367,37 @@ def calculate_mtp_loss(
     return total
 
 
+def stack_pipeline_mtp_targets(labels: torch.Tensor, mtp_per_depth_targets: Sequence[torch.Tensor]) -> torch.Tensor:
+    """Join the labels and the per-depth MTP targets into the one target tensor a pipeline schedule splits.
+
+    Used for MTP with context and pipeline parallelism (``supports_mtp_cp_pp``): the recipe shifts every depth's
+    targets on the whole rows before sharding, because a context-parallel rank cannot shift labels past the end
+    of its shard, and the schedule hands the loss of each microbatch one slice of one target tensor.
+
+    Args:
+        labels: Target token ids of shape [batch, sequence].
+        mtp_per_depth_targets: One tensor of shape [batch, sequence] per MTP depth.
+
+    Returns:
+        Tensor of shape [batch, 1 + depths, sequence]: the labels, then the targets of every depth.
+    """
+    return torch.stack((labels, *mtp_per_depth_targets), dim=1)
+
+
+def unstack_pipeline_mtp_targets(target: torch.Tensor) -> tuple[torch.Tensor, list[torch.Tensor]]:
+    """Undo :func:`stack_pipeline_mtp_targets` for one microbatch.
+
+    Args:
+        target: Tensor of shape [batch, 1 + depths, sequence].
+
+    Returns:
+        The labels of shape [batch, sequence] and the list of per-depth targets, each of shape [batch, sequence].
+    """
+    # The loss flattens its targets with ``view``.
+    labels, *mtp_per_depth_targets = (part.contiguous() for part in target.unbind(dim=1))
+    return labels, mtp_per_depth_targets
+
+
 class PipelineCausalLMLoss(nn.Module):
     """Pipeline schedule loss that can add MTP auxiliary CE on the last stage.
 
@@ -437,12 +468,23 @@ class PipelineCausalLMLoss(nn.Module):
                 The tail describes the physical document layout of this
                 microbatch and overrides shared boundaries. A tuple with
                 FusedLinearCrossEntropy raises.
-            labels: target token ids ``[B, S]`` int64.
+            labels: target token ids ``[B, S]`` int64. For a model that declares ``supports_mtp_cp_pp``
+                under context parallelism: the result of :func:`stack_pipeline_mtp_targets`, ``[B, 1 + D, S]``,
+                whose per-depth targets replace ``seq_idx`` and ``cu_seqlens``.
 
         Returns:
             Scalar loss tensor.
         """
         seq_idx_mb, output = self._extract_seq_idx_tail(output)
+        mtp_per_depth_targets = None
+        if labels.dim() == 3:
+            if not getattr(getattr(self.model, "ModelCapabilities", None), "supports_mtp_cp_pp", False):
+                raise ValueError(
+                    f"{type(self.model).__name__} does not declare supports_mtp_cp_pp; stacked MTP targets "
+                    "are the pipeline contract of that capability"
+                )
+            labels, mtp_per_depth_targets = unstack_pipeline_mtp_targets(labels)
+            seq_idx_mb = None
 
         if isinstance(output, tuple):
             if isinstance(self.loss_fn, LinearCrossEntropy):
@@ -489,7 +531,7 @@ class PipelineCausalLMLoss(nn.Module):
             grad_reduce_group=self.grad_reduce_group,
         )
         if (mtp_per_depth_h is not None or mtp_per_depth_logits is not None) and self.model.training:
-            if self.is_packed and seq_idx_mb is None:
+            if self.is_packed and seq_idx_mb is None and mtp_per_depth_targets is None:
                 boundaries = self.cu_seqlens
                 if (
                     boundaries is None
@@ -510,8 +552,9 @@ class PipelineCausalLMLoss(nn.Module):
                 model=self.model,
                 scaling_factor=scaling_factor,
                 ignore_index=self.ignore_index,
-                cu_seqlens=self.cu_seqlens,
+                cu_seqlens=None if mtp_per_depth_targets is not None else self.cu_seqlens,
                 seq_idx=seq_idx_mb,
+                mtp_per_depth_targets=mtp_per_depth_targets,
                 lm_weight=shared_lm_weight,
                 grad_reduce_group=self.grad_reduce_group,
             )

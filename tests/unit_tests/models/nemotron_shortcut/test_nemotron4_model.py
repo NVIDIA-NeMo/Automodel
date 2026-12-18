@@ -26,6 +26,9 @@ from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy
 from torch.distributed.tensor import DTensor, Replicate
 
 from nemo_automodel.components._peft.module_matcher import ModuleMatcher
+from nemo_automodel.components.distributed.pipelining.functional import generate_hf_model_fqn_per_model_part
+from nemo_automodel.components.loss.masked_ce import MaskedCrossEntropy
+from nemo_automodel.components.loss.mtp import PipelineCausalLMLoss, stack_pipeline_mtp_targets
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.common.utils import cast_model_to_dtype
 from nemo_automodel.components.models.nemotron_shortcut import cp as nemotron4_cp
@@ -594,7 +597,7 @@ def test_fsdp_shards_every_dtype_island_and_runs_forward_and_backward(
             model_parallelizer=model.parallelizer,
         )
     else:
-        # Without expert parallelism FSDP gets whole blocks, then the whole model.
+        # Without expert parallelism (one rank per pipeline stage) FSDP gets whole blocks, then the whole model.
         model.parallelizer._apply_fsdp_sharding(model, one_rank_mesh, policy)
         model.parallelizer._fully_shard_module(model, mesh=one_rank_mesh, mp_policy=policy, reshard_after_forward=False)
     logits = model(input_ids).logits
@@ -626,6 +629,51 @@ def test_fsdp_shards_every_dtype_island_and_runs_forward_and_backward(
                 handed_out = connection(logits=True)
                 kept = getattr(source, name)(logits=True)
                 assert all(torch.equal(ours, theirs) for ours, theirs in zip(handed_out, kept, strict=True)), name
+
+
+def _pipeline_stages(model: Nemotron4ForConditionalGeneration, count: int) -> list[Nemotron4ForConditionalGeneration]:
+    """Copies of ``model`` that each keep the modules of one pipeline stage, as the stage builder leaves them."""
+    prefix = "model.language_model."
+    names = generate_hf_model_fqn_per_model_part(
+        count, len(LAYER_TYPES), include_rotary_emb=False, include_multimodal_encoders=False, fqn_prefix=prefix
+    )
+    names = model.customize_pipeline_stage_modules(names, layers_prefix=prefix)
+    assert f"{prefix}residual_readout" in names[-1] and f"{prefix}residual_readout" not in names[0]
+    assert ("mtp" in names[-1]) == (model.mtp is not None) and "mtp" not in names[0]
+    stages = []
+    for kept in names:
+        stage = copy.deepcopy(model)
+        text = stage.model.language_model
+        for index in list(text.layers):
+            if f"{prefix}layers.{index}" not in kept:
+                del text.layers[index]
+        for attribute in ("embed_tokens", "residual_readout", "norm"):
+            if f"{prefix}{attribute}" not in kept:
+                setattr(text, attribute, None)
+        if "lm_head" not in kept:
+            stage.lm_head = None
+        if "mtp" not in kept:
+            stage.mtp = None
+        stages.append(stage)
+    return stages
+
+
+def test_pipeline_stages_hand_over_the_streams_and_the_last_stage_reads_them() -> None:
+    model = make_model()
+    stages = _pipeline_stages(model, 2)
+    input_ids = torch.randint(0, 97, (2, 9), generator=torch.Generator().manual_seed(5))
+    mask = torch.ones(2, 9, dtype=torch.long)
+    mask[1, 6:] = 0
+    with torch.no_grad():
+        expected = model(input_ids, attention_mask=mask).logits
+        streams = stages[0](input_ids, attention_mask=mask).logits
+        logits = stages[1](streams, attention_mask=mask).logits
+    (stream_meta,), (logits_meta,) = stages[1].get_pipeline_stage_metas(
+        is_first=False, microbatch_size=2, seq_len=9, dtype=torch.float32
+    )
+    assert (streams.shape, streams.dtype) == (stream_meta.shape, stream_meta.dtype)
+    assert (logits.shape, logits.dtype) == (logits_meta.shape, logits_meta.dtype)
+    assert torch.equal(logits, expected)
 
 
 def test_adapter_exchanges_published_layout_and_drops_only_vision_weights() -> None:
@@ -1064,6 +1112,12 @@ def test_indexer_loss_matches_fp64_oracle_over_an_accumulated_step(
         gradients = {name: weight.grad for name, weight in model.named_parameters() if weight.grad is not None}
         assert all((".indexer." in name) == bool(gradient.abs().max() > 0) for name, gradient in gradients.items())
         assert sum(".indexer." in name for name in gradients) == 2
+        # A pipeline stage that holds the layer attaches the same loss to the streams it hands on.
+        stage = _pipeline_stages(model, 2)[0]
+        stage.zero_grad()
+        (stage(input_ids).logits.sum() * 0.0).backward()
+        staged = stage.model.language_model.layers["2"].self_attn.indexer
+        assert torch.equal(staged.q_proj.weight.grad, attention.indexer.q_proj.weight.grad)
 
 
 @pytest.mark.parametrize("router_saved", [False, True], ids=["block_recomputed", "router_saved"])
@@ -1649,7 +1703,8 @@ def test_context_parallel_ranks_reproduce_the_packed_rows(
 
 
 def test_context_parallelism_rejects_what_it_would_compute_wrongly(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Spans past the row end and document ids in a mask slipped through the sharder's padding and mask reading."""
+    """Spans past the row end and document ids in a mask slipped through the sharder's padding and mask reading;
+    a pipeline stage under context parallelism has no defined hand-over."""
     sharder = make_model().prepare_model_inputs_for_cp({})["cp_sharder"]
     ids = torch.zeros(1, 29, dtype=torch.long)
     with pytest.raises(ValueError, match="spans that fit the row"):
@@ -1818,6 +1873,171 @@ def test_prediction_depths_of_a_document_ignore_the_tokens_of_the_next_document(
     same_loss = (loss - other_loss).abs() <= 1e-5 * loss.abs()
     same_gradient = (gradient - other_gradient).norm() <= 1e-5 * gradient.norm()
     assert same_loss == same_gradient == (defect is None)
+
+
+@pytest.mark.parametrize("defect", [None, "unshifted_tokens", "shift_across_documents"])
+def test_prediction_depths_on_pipeline_stages_equal_one_process(
+    defect: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two prediction depths on packed rows over three stages: the first embeds the shifted tokens, the last
+    holds the prediction head and numbers the documents for the loss of its microbatch."""
+    model = make_model(num_nextn_predict_layers=2, moe_shortcut_disable_mtp=True).train()
+    stages = _pipeline_stages(model, 3)
+    lengths = {"seq_lens": torch.tensor([[5, 4, 6, -1000], [7, 1, 2, 3]])}
+    lengths["seq_lens_padded"] = torch.tensor([[5, 4, 6, -1000], [7, 3, 2, 3]])
+    input_ids = torch.randint(1, 97, (2, 16), generator=torch.Generator().manual_seed(8))
+    labels = torch.randint(0, 97, (2, 16), generator=torch.Generator().manual_seed(9))
+    labels[0, 15], labels[1, 8:10], labels[1, 15] = -100, -100, -100
+    # Document numbers written out by hand; padding belongs to no document.
+    documents = torch.tensor(
+        [[1] * 5 + [2] * 4 + [3] * 6 + [0], [1] * 7 + [2] + [0] * 2 + [3] * 2 + [4] * 3 + [0]], dtype=torch.int32
+    )
+    reference = model(input_ids, **lengths)
+    expected_loss = PipelineCausalLMLoss(MaskedCrossEntropy(), model)(
+        (reference.logits, *reference.mtp_per_depth_h, documents), labels
+    )
+
+    if defect == "shift_across_documents":
+        _without_document_numbers(model, monkeypatch)
+    sent = stages[0](input_ids, **lengths)
+    if defect == "unshifted_tokens":
+        # Defect: every depth reads the embedding of its own token.
+        sent = (sent[0], *(model.model.language_model.embed_tokens(input_ids) for _ in sent[1:]))
+    middle = stages[1](*sent, **lengths)
+    received = stages[2](*middle, **lengths)
+    for stage, is_first, outputs in ((stages[0], True, sent), (stages[1], False, middle), (stages[2], False, received)):
+        _, metas = stage.get_pipeline_stage_metas(is_first=is_first, microbatch_size=2, seq_len=16, dtype=torch.float32)
+        assert [(meta.shape, meta.dtype) for meta in metas] == [(output.shape, output.dtype) for output in outputs]
+    input_metas, _ = stages[2].get_pipeline_stage_metas(
+        is_first=False, microbatch_size=2, seq_len=16, dtype=torch.float32
+    )
+    assert [(meta.shape, meta.dtype) for meta in input_metas] == [(tensor.shape, tensor.dtype) for tensor in middle]
+
+    assert torch.equal(received[0], reference.logits)
+    same_depths = all(
+        torch.equal(ours, theirs) for ours, theirs in zip(received[1:-1], reference.mtp_per_depth_h, strict=True)
+    )
+    assert same_depths == (defect != "unshifted_tokens")
+    loss = PipelineCausalLMLoss(MaskedCrossEntropy(), stages[2])(received, labels)
+    assert torch.equal(loss, expected_loss) == (defect is None)
+    if defect is None:
+        loss.backward()
+        expected_loss.backward()
+        assert torch.equal(
+            stages[0].model.language_model.embed_tokens.weight.grad, model.get_input_embeddings().weight.grad
+        )
+        with pytest.raises(ValueError, match="previous pipeline stage only, got 0"):
+            stages[2](middle[0], **lengths)
+        evaluated = stages[2].eval()(*middle, **lengths)
+        assert len(evaluated) == len(received) and torch.equal(evaluated[-1], received[-1])
+
+
+def _packed_batch_for_pipeline(model: Nemotron4ForConditionalGeneration) -> dict[str, torch.Tensor]:
+    """Packed rows as the recipe's batch sharder returns them without context parallelism."""
+    batch = {
+        "input_ids": torch.randint(1, 97, (2, 16), generator=torch.Generator().manual_seed(8)),
+        "seq_lens": torch.tensor([[5, 4, 6, -1000], [7, 1, 2, 3]]),
+        "seq_lens_padded": torch.tensor([[5, 4, 6, -1000], [7, 3, 2, 3]]),
+    }
+    _, batch, _ = model._shard_batch_for_cp(None, None, batch)
+    assert "_packed_seq_ids" in batch
+    return batch
+
+
+def test_pipeline_stages_take_the_batch_of_the_recipe_with_prediction_depths() -> None:
+    """The schedule hands every stage the sharder's batch, document numbers included."""
+    model = make_model(num_nextn_predict_layers=2, moe_shortcut_disable_mtp=True).train()
+    stages = _pipeline_stages(model, 2)
+    batch = _packed_batch_for_pipeline(model)
+    input_ids = batch.pop("input_ids")
+    reference = model(input_ids, **batch)
+    received = stages[1](*stages[0](input_ids, **batch), **batch)
+    assert torch.equal(received[0], reference.logits)
+    assert all(
+        torch.equal(ours, theirs) for ours, theirs in zip(received[1:-1], reference.mtp_per_depth_h, strict=True)
+    )
+
+
+def test_last_pipeline_stage_without_the_prediction_block_names_the_stage_list() -> None:
+    model = make_model(num_nextn_predict_layers=2, moe_shortcut_disable_mtp=True).train()
+    stages = _pipeline_stages(model, 2)
+    # A stage list written without "mtp".
+    stages[1].mtp = None
+    batch = _packed_batch_for_pipeline(model)
+    input_ids = batch.pop("input_ids")
+    with pytest.raises(ValueError, match="list 'mtp' in that stage's module_fqns_per_model_part"):
+        stages[1](*stages[0](input_ids, **batch), **batch)
+
+
+@pytest.mark.parametrize("defect", [None, "lengths_not_handed_on", "targets_shifted_inside_the_shard"])
+def test_context_parallel_ranks_on_pipeline_stages_equal_one_process(
+    defect: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two pipeline stages of two context-parallel ranks each, two prediction depths, packed rows of 48 tokens.
+
+    Rank ``r`` of the second stage receives the shard of rank ``r`` of the first. Row 0 has documents that cross
+    the shard edge at 24; row 1 has padding inside a span, a one-token and a two-token document.
+    """
+    model = make_model(num_nextn_predict_layers=2, moe_shortcut_disable_mtp=True).train()
+    stages = _pipeline_stages(model, 2)
+    lengths = {"seq_lens": torch.tensor([[11, 11, 14, 12, -1000], [13, 13, 3, 1, 2]])}
+    lengths["seq_lens_padded"] = torch.tensor([[11, 11, 14, 12, -1000], [13, 13, 9, 1, 2]])
+    input_ids = torch.randint(1, 97, (2, 48), generator=torch.Generator().manual_seed(8))
+    labels = torch.randint(0, 97, (2, 48), generator=torch.Generator().manual_seed(9))
+    labels[1, 29:35], labels[1, 38:] = -100, -100
+    documents = model._document_ids(lengths["seq_lens"], lengths["seq_lens_padded"], 48).to(torch.int32)
+    reference = model(input_ids, **lengths)
+    expected_loss = PipelineCausalLMLoss(MaskedCrossEntropy(), model)(
+        (reference.logits, *reference.mtp_per_depth_h, documents), labels
+    )
+    expected_gradients = torch.autograd.grad(expected_loss, [model.get_input_embeddings().weight, model.lm_head.weight])
+    watched = [stages[0].model.language_model.embed_tokens.weight, stages[1].lm_head.weight]
+
+    ranks = _RankThreads(2)
+    monkeypatch.setattr(
+        nemotron4_cp,
+        "dist",
+        types.SimpleNamespace(all_to_all_single=ranks.all_to_all_single, get_rank=lambda group: ranks.rank.value),
+    )
+
+    def rank_body(rank: int) -> tuple[torch.Tensor, ...]:
+        batch = {"input_ids": input_ids.clone(), "labels": labels.clone(), **lengths, "qkv_format": "thd"}
+        # A stage without the prediction block prepares the shifted tokens as well: the first one embeds them.
+        shifted = stages[0].prepare_mtp_inputs_for_cp(batch)
+        sharder = stages[0].prepare_model_inputs_for_cp(batch)["cp_sharder"]
+        _, batch, _ = sharder.shard_batch(ranks, None, batch)
+        batch["mtp_per_depth_input_ids"] = tuple(ids[:, rank * 24 : (rank + 1) * 24] for ids in shifted.input_ids)
+        targets = tuple(target[:, rank * 24 : (rank + 1) * 24] for target in shifted.targets)
+        local_labels, local_ids = batch.pop("labels"), batch.pop("input_ids")
+        sent = stages[0](local_ids, **batch)
+        assert sent[0].shape[:2] == (2, 24)
+        if defect == "lengths_not_handed_on":
+            # Defect: the second stage takes every row for one document.
+            batch = {**batch, "seq_lens": torch.tensor([[48], [48]]), "seq_lens_padded": None}
+        received = stages[1](*sent, **batch)
+        loss_fn = PipelineCausalLMLoss(MaskedCrossEntropy(), stages[1])
+        if defect == "targets_shifted_inside_the_shard":
+            # Defect: the loss shifts the labels of the shard; the targets past its last token are lost.
+            loss = loss_fn(received, local_labels)
+        else:
+            loss = loss_fn(received, stack_pipeline_mtp_targets(local_labels, targets))
+        return received[0].detach(), loss.detach(), *torch.autograd.grad(loss, watched)
+
+    results = ranks.run(rank_body)
+    logits = torch.cat([result[0] for result in results], dim=1)
+    valid = labels != -100
+    error = (logits - reference.logits).abs().amax(-1)[valid].max()
+    assert (error <= 2e-4 * reference.logits.abs().max()) == (defect != "lengths_not_handed_on")
+    loss = sum(result[1] for result in results)
+    assert ((loss - expected_loss).abs() <= 1e-5 * expected_loss) == (defect is None)
+    if defect is None:
+        for index, expected in enumerate(expected_gradients):
+            summed = sum(result[2 + index] for result in results)
+            assert (summed - expected).norm() <= 1e-4 * expected.norm(), index
+        # The stacked target is the contract of a model that declares the capability.
+        other = types.SimpleNamespace(training=True)
+        with pytest.raises(ValueError, match="supports_mtp_cp_pp"):
+            PipelineCausalLMLoss(MaskedCrossEntropy(), other)(reference.logits, torch.stack((labels, labels), dim=1))
 
 
 IMAGE, IMAGE_BREAK, IMAGE_END = 18, 19, 20
