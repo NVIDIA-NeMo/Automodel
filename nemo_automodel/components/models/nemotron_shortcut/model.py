@@ -137,10 +137,12 @@ class Nemotron4TextModel(nn.Module):
         rows: Nemotron4PackedRows | None = None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Embed the tokens, run the blocks and read the final hidden states from the streams.
+        """Run the blocks this module holds.
 
         Args:
-            input_ids: Token IDs of shape [batch, sequence].
+            input_ids: Token IDs of shape [batch, sequence] when this module holds the token embedding;
+                otherwise the wide residual of shape [batch, sequence, num_streams * hidden] handed over by
+                the previous pipeline stage.
             attention_mask: Optional boolean tensor of shape [batch, sequence], true for valid tokens.
             padding_mask: Optional boolean tensor of shape [batch, sequence], true for padding.
             rows: Optional layout of packed rows; without it every row is one document.
@@ -148,16 +150,22 @@ class Nemotron4TextModel(nn.Module):
                 ``input_ids``: the token embeddings with the image features in the places of the image tokens.
 
         Returns:
-            The final normed hidden states of shape [batch, sequence, hidden] in the dtype of the norm weight.
+            The final normed hidden states of shape [batch, sequence, hidden] in the dtype of the norm weight
+            when this module holds the final norm; otherwise the wide residual of shape [batch, sequence,
+            num_streams * hidden] for the next pipeline stage.
         """
-        embeds = self.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
-        if self.config.residual_in_fp32:
-            # The streams stay FP32 through the blocks; every branch reads them into the parameter dtype.
-            embeds = embeds.float()
-        # Every stream starts as a copy of the token embedding.
-        streams = embeds.repeat(1, 1, self.config.wide_residual_num_streams)
+        streams = input_ids
+        if self.embed_tokens is not None:
+            embeds = self.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
+            if self.config.residual_in_fp32:
+                # The streams stay FP32 through the blocks; every branch reads them into the parameter dtype.
+                embeds = embeds.float()
+            # Every stream starts as a copy of the token embedding.
+            streams = embeds.repeat(1, 1, self.config.wide_residual_num_streams)
         for layer in self.layers.values():
             streams = layer(streams, attention_mask, padding_mask, rows)
+        if self.norm is None:
+            return streams
         if self.regions is not None:
             return self.regions.read_norm(streams, self.residual_readout(logits=True), self.norm.weight)
         return self.norm(read_streams(streams, self.residual_readout()).to(self.norm.weight.dtype))
@@ -215,6 +223,11 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
     # Context parallelism: the model shards the batch into contiguous token slices and moves the inputs of
     # its sequence mixers between the ranks itself (see cp.py), for plain and for packed rows.
     _owns_cp_attention: bool = True
+    # Pipeline stages run this class's own forward: a stage without the token embedding takes the wide
+    # residual, and one without the head returns it.
+    _pp_keep_self_forward: bool = True
+    _pp_return_hidden_states_supported: bool = True
+    _pp_return_hidden_states: bool = False
 
     @dataclass(frozen=True)
     class ModelCapabilities:
@@ -223,7 +236,7 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
         supports_tp: bool = False
         supports_cp: bool = True
         supports_thd: bool = True
-        supports_pp: bool = False
+        supports_pp: bool = True
         supports_ep: bool = True
         # The prediction depths read tokens and targets that the recipe shifts on the whole rows, inside each
         # document, before the batch is sharded (prepare_mtp_inputs_for_cp).
@@ -612,11 +625,12 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
         mtp_per_depth_input_ids: tuple[torch.Tensor, ...] | None = None,
         mtp_per_depth_position_ids: tuple[torch.Tensor, ...] | None = None,
         _packed_seq_ids: torch.Tensor | None = None,
-    ) -> Nemotron4CausalLMOutput:
+    ) -> Nemotron4CausalLMOutput | torch.Tensor:
         """Produce next-token logits; the recipe owns the label shift and the loss.
 
         Args:
-            input_ids: Token IDs of shape [batch, sequence].
+            input_ids: Token IDs of shape [batch, sequence]; on a pipeline stage without the token embedding,
+                the wide residual of shape [batch, sequence, num_streams * hidden] from the previous stage.
             attention_mask: Optional tensor of shape [batch, sequence]: 1 or true for valid tokens, 0 for
                 padding. Rows must be right-padded. With a mask each row is one document; document ids of
                 packed rows (values above 1) are rejected, packed rows are described by ``seq_lens``.
@@ -654,9 +668,11 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
 
         Returns:
             Model output with FP32 ``logits`` of shape [batch, selected_sequence, vocab] and ``hidden_states``
-            holding the final normed hidden states of shape [batch, sequence, hidden]. In training mode a
-            model with a multi-token prediction head adds ``mtp_per_depth_h``, the hidden states of every
-            prediction depth, each of shape [batch, sequence, hidden], and ``mtp_loss_scaling_factor``.
+            holding the final normed hidden states of shape [batch, sequence, hidden]. A pipeline stage without
+            the head returns the wide residual of shape [batch, sequence, num_streams * hidden] in both fields;
+            the last stage returns only the hidden states when the recipe's fused loss asks for them. In
+            training mode a model with a multi-token prediction head adds ``mtp_per_depth_h``, the hidden states
+            of every prediction depth, each of shape [batch, sequence, hidden], and ``mtp_loss_scaling_factor``.
 
         Raises:
             ValueError: If a mask is not [batch, sequence], a mask is given together with ``seq_lens``,
@@ -724,6 +740,10 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
             attention_mask = ~padding_mask.bool()
         hidden = self.model.language_model(input_ids, attention_mask, padding_mask, rows, inputs_embeds)
         embed_tokens = self.model.language_model.embed_tokens
+        if self.lm_head is None:
+            return Nemotron4CausalLMOutput(logits=hidden, hidden_states=hidden)
+        if self._pp_return_hidden_states:
+            return hidden
         logits = self.lm_head(slice_logits_to_keep(hidden, logits_to_keep))
         if self.mtp is None or not self.training:
             return Nemotron4CausalLMOutput(logits=logits, hidden_states=hidden)
@@ -747,6 +767,78 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
             mtp_per_depth_h=mtp_per_depth_h,
             mtp_loss_scaling_factor=self.mtp_config.loss_scaling_factor,
         )
+
+    def customize_pipeline_stage_modules(
+        self,
+        module_names_per_stage: list[list[str]],
+        *,
+        layers_prefix: str,
+        text_model: nn.Module | None = None,
+    ) -> list[list[str]]:
+        """Keep the final stream readout on the last pipeline stage, beside the final norm and the head.
+
+        Args:
+            module_names_per_stage: The planner's module names, one list per stage; it knows the token
+                embedding, the blocks, the final norm and the head.
+            layers_prefix: Name prefix of the text decoder, ending in ``.``.
+            text_model: Unused; the readout's location is fixed by this class.
+
+        Returns:
+            Copies of the per-stage lists with the readout appended to the last stage.
+
+        Raises:
+            NotImplementedError: If the vision tower is built; it is not staged for a pipeline.
+        """
+        del text_model
+        if self.model.vision_tower is not None:
+            raise NotImplementedError(
+                "Nemotron Shortcut build_vision_tower is not implemented with pipeline parallelism"
+            )
+        stage_modules = [list(modules) for modules in module_names_per_stage]
+        stage_modules[-1].append(f"{layers_prefix}residual_readout")
+        return stage_modules
+
+    def get_pipeline_stage_metas(
+        self, *, is_first: bool, microbatch_size: int, seq_len: int, dtype: torch.dtype
+    ) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:
+        """Describe what this pipeline stage receives and sends.
+
+        Args:
+            is_first: Whether this stage holds the token embedding.
+            microbatch_size: Number of rows in one pipeline microbatch.
+            seq_len: Tokens per row.
+            dtype: Compute dtype of the pipeline. The wide residual crosses a stage boundary in it, or in FP32
+                with ``residual_in_fp32``.
+
+        Returns:
+            Input and output meta tensors: token IDs [batch, sequence] into the first stage, the wide residual
+            [batch, sequence, num_streams * hidden] between stages, and from the last stage the logits [batch,
+            sequence, vocab] or, for the recipe's fused loss, the hidden states [batch, sequence, hidden].
+
+        Raises:
+            ValueError: If the model has multi-token prediction depths; the stages do not hand them over.
+        """
+        config = self.config.text_config
+        if self.mtp_config.enabled:
+            raise ValueError(
+                "Nemotron Shortcut multi-token prediction on a pipeline is not supported by this class yet: set "
+                f"num_nextn_predict_layers to 0 in the text configuration (got {config.num_nextn_predict_layers}) "
+                "or use PP size 1"
+            )
+        stream_width = config.wide_residual_num_streams * config.hidden_size
+        stream_dtype = torch.float32 if config.residual_in_fp32 else dtype
+        if is_first:
+            inputs = torch.empty((microbatch_size, seq_len), device="meta", dtype=torch.long)
+        else:
+            inputs = torch.empty((microbatch_size, seq_len, stream_width), device="meta", dtype=stream_dtype)
+        if self.lm_head is None:
+            width, output_dtype = stream_width, stream_dtype
+        elif self._pp_return_hidden_states:
+            width, output_dtype = config.hidden_size, dtype
+        else:
+            width, output_dtype = config.vocab_size, self.lm_head.logits_dtype or dtype
+        outputs = torch.empty((microbatch_size, seq_len, width), device="meta", dtype=output_dtype)
+        return (inputs,), (outputs,)
 
     @torch.no_grad()
     def initialize_weights(

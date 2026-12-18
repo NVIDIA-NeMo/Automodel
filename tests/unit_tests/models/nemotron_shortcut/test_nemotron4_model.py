@@ -26,6 +26,7 @@ from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy
 from torch.distributed.tensor import DTensor, Replicate
 
 from nemo_automodel.components._peft.module_matcher import ModuleMatcher
+from nemo_automodel.components.distributed.pipelining.functional import generate_hf_model_fqn_per_model_part
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.common.utils import cast_model_to_dtype
 from nemo_automodel.components.models.nemotron_shortcut import cp as nemotron4_cp
@@ -628,6 +629,54 @@ def test_fsdp_shards_every_dtype_island_and_runs_forward_and_backward(
                 assert all(torch.equal(ours, theirs) for ours, theirs in zip(handed_out, kept, strict=True)), name
 
 
+def _pipeline_stages(model: Nemotron4ForConditionalGeneration, count: int) -> list[Nemotron4ForConditionalGeneration]:
+    """Copies of ``model`` that each keep the modules of one pipeline stage, as the stage builder leaves them."""
+    prefix = "model.language_model."
+    names = generate_hf_model_fqn_per_model_part(
+        count, len(LAYER_TYPES), include_rotary_emb=False, include_multimodal_encoders=False, fqn_prefix=prefix
+    )
+    names = model.customize_pipeline_stage_modules(names, layers_prefix=prefix)
+    assert f"{prefix}residual_readout" in names[-1] and f"{prefix}residual_readout" not in names[0]
+    stages = []
+    for kept in names:
+        stage = copy.deepcopy(model)
+        text = stage.model.language_model
+        for index in list(text.layers):
+            if f"{prefix}layers.{index}" not in kept:
+                del text.layers[index]
+        for attribute in ("embed_tokens", "residual_readout", "norm"):
+            if f"{prefix}{attribute}" not in kept:
+                setattr(text, attribute, None)
+        if "lm_head" not in kept:
+            stage.lm_head = None
+        stages.append(stage)
+    return stages
+
+
+def test_pipeline_stages_hand_over_the_streams_and_the_last_stage_reads_them() -> None:
+    model = make_model()
+    stages = _pipeline_stages(model, 2)
+    input_ids = torch.randint(0, 97, (2, 9), generator=torch.Generator().manual_seed(5))
+    mask = torch.ones(2, 9, dtype=torch.long)
+    mask[1, 6:] = 0
+    with torch.no_grad():
+        expected = model(input_ids, attention_mask=mask).logits
+        streams = stages[0](input_ids, attention_mask=mask).logits
+        logits = stages[1](streams, attention_mask=mask).logits
+    (stream_meta,), (logits_meta,) = stages[1].get_pipeline_stage_metas(
+        is_first=False, microbatch_size=2, seq_len=9, dtype=torch.float32
+    )
+    assert (streams.shape, streams.dtype) == (stream_meta.shape, stream_meta.dtype)
+    assert (logits.shape, logits.dtype) == (logits_meta.shape, logits_meta.dtype)
+    assert torch.equal(logits, expected)
+
+
+def test_pipeline_refuses_prediction_depths_by_name() -> None:
+    model = make_model(num_nextn_predict_layers=2, moe_shortcut_disable_mtp=True)
+    with pytest.raises(ValueError, match="multi-token prediction on a pipeline is not supported.*got 2"):
+        model.get_pipeline_stage_metas(is_first=True, microbatch_size=2, seq_len=9, dtype=torch.float32)
+
+
 def test_adapter_exchanges_published_layout_and_drops_only_vision_weights() -> None:
     model = make_model()
     state = model.state_dict()
@@ -1064,6 +1113,12 @@ def test_indexer_loss_matches_fp64_oracle_over_an_accumulated_step(
         gradients = {name: weight.grad for name, weight in model.named_parameters() if weight.grad is not None}
         assert all((".indexer." in name) == bool(gradient.abs().max() > 0) for name, gradient in gradients.items())
         assert sum(".indexer." in name for name in gradients) == 2
+        # A pipeline stage that holds the layer attaches the same loss to the streams it hands on.
+        stage = _pipeline_stages(model, 2)[0]
+        stage.zero_grad()
+        (stage(input_ids).logits.sum() * 0.0).backward()
+        staged = stage.model.language_model.layers["2"].self_attn.indexer
+        assert torch.equal(staged.q_proj.weight.grad, attention.indexer.q_proj.weight.grad)
 
 
 @pytest.mark.parametrize("router_saved", [False, True], ids=["block_recomputed", "router_saved"])
