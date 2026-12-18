@@ -1,0 +1,175 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# NemoChonk Nano full fine-tuning on Tulu-3 packed into rows of 131,072 tokens, 4 nodes / 16 GB300: CP16 / EP16 /
+# PP1 / TP1, FSDP over the 16 ranks, one row per step over 16 context-parallel ranks. A rank holds 8,192 tokens
+# of the row: its queries attend to the keys and values gathered from the whole row, and the indexer selects
+# 2,048 keys per query among them. Activation checkpointing is on: the activations grow with the tokens of a
+# rank and have to fit next to the optimizer state. The loss of the three multi-token prediction depths is added
+# to the training loss; the fused linear cross-entropy projects only the supervised tokens, so no rank holds
+# full logits of 8,192 x 262,144 for the head and each depth. The released MXFP4 routed experts are unpacked to
+# BF16 at load and trained in BF16; the optimizer keeps FP32 master weights and FP32 moments. A row of 131,072
+# tokens needs at least 16 context-parallel ranks. Tulu-3 is text only, so the vision tower is not built.
+#
+# The model loads from the released repository as it is. Tulu-3 is tokenized while training by the checkpoint's
+# own tokenizer; the training environment needs mistral-common 1.13.0 or later. The recipe reads
+# the first 130,000 conversations of the split; every rank counts their tokens before the first step to plan
+# the rows.
+#
+# Measured over 300 steps on rows of 131,072 tokens packed from the whole split after a shuffle, in this layout (98.5B
+# trainable parameters, learning rate 5e-6 after the scheduler's 30-step linear warm-up): training loss 1.01 over the
+# first 20 steps and 0.78 over the last 20, most of the decrease inside the warm-up; 157.2 GiB allocated per GPU at the
+# peak; median step 3.8 s, 34,400 tokens per second; 20.2 % of the row positions are queries that drop valid keys.
+#
+#   automodel examples/vlm_finetune/nemochonk/nemochonk_nano_tulu3_packed_128k_cp16_ep16_gb300.yaml
+
+recipe: FinetuneRecipeForVLM
+seed: 1234
+
+step_scheduler:
+  # One 131,072-token row per step.
+  global_batch_size: 1
+  local_batch_size: 1
+  ckpt_every_steps: 1000
+  val_every_steps: null
+  gc_every_steps: 100
+  num_epochs: 1
+  max_steps: 300
+
+dist_env:
+  backend: nccl
+  timeout_minutes: 30
+
+rng:
+  _target_: nemo_automodel.components.training.rng.StatefulRNG
+  seed: 1234
+  ranked: true
+
+model:
+  _target_: nemo_automodel.NeMoAutoModelForImageTextToText.from_pretrained
+  pretrained_model_name_or_path: mistralai/NemoChonk-Nano-95B-A7B-Preview
+  dtype: bfloat16
+  backend:
+    _target_: nemo_automodel.components.models.common.BackendConfig
+    attn: fa4
+    linear: torch
+    rms_norm: torch_fp32
+    gated_delta_product: cudnn
+    experts: torch_mm
+    dispatcher: hybridep
+    # A rank's 8,192 tokens of the row.
+    dispatcher_hybridep_max_tokens_per_rank: 8192
+    # The stream reads and writes, the activation, the convolution and the gated norm run uncompiled.
+    compile_hc: false
+    compile_norm: false
+
+checkpoint:
+  # A 300-step run; no checkpoint is written.
+  enabled: false
+  checkpoint_dir: checkpoints/nemochonk_nano_tulu3_128k
+  # The load plans of the ranks are exchanged over a CPU process group: on the GPU backend the first rank keeps
+  # receive buffers for every other rank on its device.
+  load_metadata_with_gloo: true
+
+distributed:
+  strategy: fsdp2
+  dp_size: none
+  tp_size: 1
+  cp_size: 16
+  pp_size: 1
+  ep_size: 16
+  sequence_parallel: false
+  activation_checkpointing: true
+  reshard_after_forward: false
+  moe:
+    reshard_after_forward: false
+    wrap_outer_model: true
+
+loss_fn:
+  _target_: nemo_automodel.components.loss.linear_ce.FusedLinearCrossEntropy
+  ignore_index: -100
+  # Compiled projection and cross-entropy over the supervised tokens of a rank.
+  impl: torch_compile
+
+processor:
+  # The checkpoint's tokenizer. `reasoning_effort` and `empty_thinking_block` render every assistant turn as
+  # `[/INST][THINK][/THINK]answer</s>` at low effort: a fine-tuning data choice, not something the checkpoint's
+  # reference code defines.
+  _target_: nemo_automodel.components.models.nemochonk.processing.NemoChonkProcessor.from_pretrained
+  pretrained_model_name_or_path: mistralai/NemoChonk-Nano-95B-A7B-Preview
+  mode: finetuning
+  reasoning_effort: low
+  empty_thinking_block: true
+
+dataset:
+  # Text-only conversations; the assistant turns are supervised, from the thinking block on.
+  _target_: nemo_automodel.components.datasets.vlm.datasets.make_tulu3_dataset
+  path_or_dataset: allenai/tulu-3-sft-mixture
+  # The first 130,000 conversations fill 676 rows, more than the 300 rows the 300 steps read. The split is stored
+  # source by source, so they come from 5 of its 19 sources; `split: train` reads the whole mixture and counts
+  # tokens for about 16 minutes per rank before the first step.
+  split: train[:130000]
+  truncate: true
+  # Text only: no stand-in image is added to the conversations.
+  inject_fake_images: false
+
+packed_sequence:
+  pretokenize: true
+  packing_format: thd
+  max_length: 131072
+  pack_size: 131072
+  collate_max_length: 131072
+  # The rows are planned on the exact token counts: the conversations are sorted by length and each goes to the
+  # least-filled row that still has room, so a row holds conversations of similar length. A conversation
+  # longer than a row is left out.
+  packing_ratio: 1.0
+  drop_long_samples: true
+
+dataloader:
+  _target_: torchdata.stateful_dataloader.StatefulDataLoader
+  num_workers: 4
+  pin_memory: true
+  drop_last: true
+  # Shuffles whole rows.
+  shuffle: true
+
+validation_dataset: none
+validation_dataloader: none
+
+optimizer:
+  _target_: transformer_engine.pytorch.optimizers.FusedAdam
+  lr: 5.0e-6
+  betas: [0.9, 0.95]
+  eps: 1.0e-8
+  weight_decay: 0.0
+  adam_w_mode: true
+  master_weights: true
+  master_weight_dtype: float32
+  store_param_remainders: false
+  exp_avg_dtype: float32
+  exp_avg_sq_dtype: float32
+  # The decay rates of the gated delta product are never weight-decayed, whatever weight_decay is set to.
+  param_group_overrides:
+    - pattern: '\.(A_log|dt_bias)$'
+      wd_mult: 0.0
+
+# Param-group multipliers are applied by the scheduler, so a scheduler is required.
+lr_scheduler:
+  lr_decay_style: constant
+
+clip_grad_norm:
+  max_norm: 1.0
+
+ci:
+  nemo_ci_schedule: skipped
+  cluster_tag: gb300
+  recipe_owner: HuiyingLi
+  nodes: 4
+  nproc_per_node: 4
+  time: "02:00:00"
+  env_vars:
+    # Keep the EP16 group within one NVLink domain.
+    SBATCH_SEGMENT_SIZE: "4"
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+    # Keep each rank on the CPUs of its GPU's NUMA node (torchrun --numa-binding).
+    TORCHRUN_NUMA_BINDING: node

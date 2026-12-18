@@ -2216,12 +2216,13 @@ class TestLoadModelCustomModelGuard:
     @patch("nemo_automodel.components.checkpoint.checkpointing._load_hf_checkpoint_preserving_dtype")
     @patch("nemo_automodel.components.checkpoint.checkpointing._load_full_state_dict_into_model")
     @pytest.mark.parametrize(
-        ("dequantize_base_checkpoint", "quantization_config", "expect_full_cpu"),
+        ("dequantize_base_checkpoint", "quantization_config", "loads_in_place", "expect_full_cpu"),
         [
-            (False, {"quant_method": "fp8"}, False),
-            (True, None, False),
-            (True, {"quant_method": "fp8"}, True),
-            (None, {"quant_method": "fp8"}, True),
+            (False, {"quant_method": "fp8"}, False, False),
+            (True, None, False, False),
+            (True, {"quant_method": "fp8"}, False, True),
+            (None, {"quant_method": "fp8"}, False, True),
+            (None, {"quant_method": "modelopt"}, True, False),
         ],
     )
     def test_single_device_low_memory_dcp_routes_by_required_dequantization(
@@ -2232,9 +2233,10 @@ class TestLoadModelCustomModelGuard:
         caplog,
         dequantize_base_checkpoint,
         quantization_config,
+        loads_in_place,
         expect_full_cpu,
     ):
-        """Only an enabled conversion of quantized source weights keeps the full CPU fallback."""
+        """Only quantized source weights that the model does not store as they are keep the full CPU fallback."""
         CustomModel = type("CustomModel", (torch.nn.Module,), {})
         CustomModel.__module__ = "nemo_automodel.components.models.nemotron_v3.model"
         model = CustomModel()
@@ -2242,6 +2244,7 @@ class TestLoadModelCustomModelGuard:
         model.config = SimpleNamespace(quantization_config=quantization_config)
         model.state_dict_adapter = MagicMock(spec=StateDictAdapter)
         model.state_dict_adapter.supports_low_memory_dcp_load = True
+        model.state_dict_adapter.loads_quantized_checkpoint_in_place = loads_in_place
         model.state_dict_adapter.iter_checkpoint_load_parts.return_value = None
         mock_state_dict = {"layer.weight": torch.randn(4, 4), "layer.bias": torch.randn(4)}
         mock_load_hf.return_value = mock_state_dict
