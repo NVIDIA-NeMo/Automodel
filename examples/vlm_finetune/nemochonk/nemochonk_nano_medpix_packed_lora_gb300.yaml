@@ -6,18 +6,15 @@
 # tower and the projector are frozen; LoRA adapts the projections of the decoder. The loss of the three
 # multi-token prediction depths is added to the training loss.
 #
-# The released repository holds params.json and Mistral's tensor names, so the recipe is run on a prepared
-# directory (a translated config.json beside links to the released files) and on rows tokenized and
-# preprocessed with the checkpoint's own tokenizer, chat format and image rule:
-#   python -m nemo_automodel.components.models.nemochonk.prepare_checkpoint <released directory> <directory>
+# The model loads from the released repository as it is. The recipe reads rows tokenized and preprocessed
+# with the checkpoint's own tokenizer, chat format and image rule:
 #   uv run --with "mistral-common[opencv]>=2.0.0rc1" python examples/vlm_finetune/nemochonk/prepare_medpix.py \
 #     --tekken <released directory>/tekken.json --out <dataset directory>/train
 #   uv run --with "mistral-common[opencv]>=2.0.0rc1" python examples/vlm_finetune/nemochonk/prepare_medpix.py \
 #     --tekken <released directory>/tekken.json --out <dataset directory>/validation512 --split validation --limit 512
 #
 #   automodel examples/vlm_finetune/nemochonk/nemochonk_nano_medpix_packed_lora_gb300.yaml \
-#     --model.pretrained_model_name_or_path <directory> --dataset.path <dataset directory>/train \
-#     --validation_dataset.path <dataset directory>/validation512
+#     --dataset.path <dataset directory>/train --validation_dataset.path <dataset directory>/validation512
 
 recipe: FinetuneRecipeForVLM
 seed: 1234

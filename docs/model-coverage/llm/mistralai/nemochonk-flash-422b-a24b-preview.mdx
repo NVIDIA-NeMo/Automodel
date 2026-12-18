@@ -18,16 +18,13 @@ Follow the [installation instructions](/get-started/installation). The LoRA reci
 GB300 (8 GPUs) and the full fine-tuning recipe on 8 nodes x 4 GB300 (32 GPUs); use the
 [Slurm launcher guide](/job-launchers/slurm-cluster) for multi-node runs.
 
-The released repository holds `params.json` and Mistral's tensor names. Prepare a directory with the
-translated `config.json` beside links to the released files, and tokenize and preprocess
+The model loads from the released repository as it is. Download it, then tokenize and preprocess
 [MedPix-VQA](https://huggingface.co/datasets/mmoukouba/MedPix-VQA) with the checkpoint's own tokenizer,
 chat format and image rule:
 
 ```bash
 export RELEASED=/data/NemoChonk-Flash-422B-A24B-Preview
-export CHECKPOINT=/data/nemochonk-flash
 export MEDPIX=/data/nemochonk_medpix
-python -m nemo_automodel.components.models.nemochonk.prepare_checkpoint "$RELEASED" "$CHECKPOINT"
 uv run --with "mistral-common[opencv]>=2.0.0rc1" python examples/vlm_finetune/nemochonk/prepare_medpix.py \
   --tekken "$RELEASED/tekken.json" --out "$MEDPIX/train"
 uv run --with "mistral-common[opencv]>=2.0.0rc1" python examples/vlm_finetune/nemochonk/prepare_medpix.py \
@@ -40,7 +37,7 @@ The following command launches the LoRA recipe:
 uv run torchrun --nnodes=2 --nproc-per-node=4 \
   --node-rank="$NODE_RANK" --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
   -m nemo_automodel.cli.app examples/vlm_finetune/nemochonk/nemochonk_flash_medpix_packed_lora_gb300.yaml \
-  --model.pretrained_model_name_or_path ${CHECKPOINT} \
+  --model.pretrained_model_name_or_path ${RELEASED} \
   --dataset.path ${MEDPIX}/train --validation_dataset.path ${MEDPIX}/validation512
 ```
 
@@ -96,9 +93,10 @@ to every key.
 
 ## Checkpoint
 
-`prepare_checkpoint` translates `params.json`, including its vision encoder block, into the
-configuration the model reads and leaves the released files in place: it writes `config.json` and links,
-and converts no weight. At load, the released tensors go straight into the model's layout: the packed
+The released repository holds `params.json` and Mistral's tensor names, and no `config.json`. The model
+reads `params.json`, including its vision encoder block, as its configuration, from a downloaded
+directory or from the repository ID; no file is written and no weight is converted beforehand. At load,
+the released tensors go straight into the model's layout: the packed
 MXFP4 routed experts are unpacked to BF16, the GDP projections are fused in the order the mixer uses,
 and the router biases stay in FP32. Every other tensor is BF16, as released. Training checkpoints are
 saved under the model's own tensor names.

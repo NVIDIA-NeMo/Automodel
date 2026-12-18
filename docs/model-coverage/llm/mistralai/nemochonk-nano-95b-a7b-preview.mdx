@@ -16,15 +16,13 @@ Follow the [installation instructions](/get-started/installation). The LoRA reci
 GB300 and the full fine-tuning recipe on 2 nodes x 4 GB300 (8 GPUs); use the
 [Slurm launcher guide](/job-launchers/slurm-cluster) for multi-node runs.
 
-Prepare a directory with the translated `config.json` beside links to the released files, and tokenize
-and preprocess [MedPix-VQA](https://huggingface.co/datasets/mmoukouba/MedPix-VQA) with the checkpoint's
-own tokenizer, chat format and image rule:
+The model loads from the released repository as it is. Download it, then tokenize and preprocess
+[MedPix-VQA](https://huggingface.co/datasets/mmoukouba/MedPix-VQA) with the checkpoint's own tokenizer,
+chat format and image rule:
 
 ```bash
 export RELEASED=/data/NemoChonk-Nano-95B-A7B-Preview
-export CHECKPOINT=/data/nemochonk-nano
 export MEDPIX=/data/nemochonk_medpix
-python -m nemo_automodel.components.models.nemochonk.prepare_checkpoint "$RELEASED" "$CHECKPOINT"
 uv run --with "mistral-common[opencv]>=2.0.0rc1" python examples/vlm_finetune/nemochonk/prepare_medpix.py \
   --tekken "$RELEASED/tekken.json" --out "$MEDPIX/train"
 uv run --with "mistral-common[opencv]>=2.0.0rc1" python examples/vlm_finetune/nemochonk/prepare_medpix.py \
@@ -36,7 +34,7 @@ The following command launches the LoRA recipe on one node:
 ```bash
 uv run torchrun --nproc-per-node=4 \
   -m nemo_automodel.cli.app examples/vlm_finetune/nemochonk/nemochonk_nano_medpix_packed_lora_gb300.yaml \
-  --model.pretrained_model_name_or_path ${CHECKPOINT} \
+  --model.pretrained_model_name_or_path ${RELEASED} \
   --dataset.path ${MEDPIX}/train --validation_dataset.path ${MEDPIX}/validation512
 ```
 
