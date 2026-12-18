@@ -1,5 +1,10 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Provenance: the released tensor names and layouts follow the model code of Mistral's vLLM fork at commit
+# 16916ca8d880553d3fa46e40715654c1b6d2f2c3, vllm/models/mistral/mistral_large5/nvidia/model.py
+# (https://github.com/mistral/Mistral5-NemoChonk-Preview/blob/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/models/mistral/mistral_large5/nvidia/model.py),
+# Apache License 2.0, Copyright contributors to the vLLM project. A reference only: no code is copied.
 
 """Read the released NemoChonk weights, stored under Mistral's names, into the Nemotron Shortcut modules."""
 
