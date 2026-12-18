@@ -111,6 +111,11 @@ class ModelOptNVFP4StateDictMixin(MoESplitExpertsStateDictMixin, ExpertCheckpoin
         return expected
 
     @property
+    def loads_quantized_checkpoint_in_place(self) -> bool:
+        """NVFP4-resident experts store the checkpoint's packed tensors, which DCP writes into model storage."""
+        return self.expert_storage_format == "nvfp4"
+
+    @property
     def _nvfp4_expert_dims(self) -> dict[str, tuple[int, int]]:
         """Per-projection checkpoint shape ``[out, in]`` of the routed experts (before packing)."""
         hidden, inter = self.moe_config.expert_dim, self.moe_config.moe_inter_dim

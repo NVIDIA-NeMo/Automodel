@@ -1205,6 +1205,7 @@ class Checkpointer:
         is_custom_model = _is_custom_model(model_state.model[0])
         # Models with standard HF state-dict keys need no conversion, so DCP can load their tensors directly. Custom
         # adapters may also opt in when most tensors load into model weight memory and any temporary tensors are small.
+        # A quantized checkpoint takes the same direct load when the model stores its quantized tensors as they are.
         # A quantized adapter may instead describe small, self-contained groups that DCP can load and convert in
         # sequence. Other quantized initialization keeps the existing fallback: full CPU conversion on one device,
         # or rank-local DCP conversion for a distributed custom model.
@@ -1216,7 +1217,10 @@ class Checkpointer:
             world_size = int(os.environ.get("WORLD_SIZE", "1"))
         state_dict_adapter = getattr(unwrap_ddp_model(model_state.model[0]), "state_dict_adapter", None)
         uses_standard_hf_state_dict = state_dict_adapter is None
-        can_use_low_memory_dcp = not should_dequantize_base_checkpoint and (
+        loads_quantized_in_place = (
+            isinstance(state_dict_adapter, StateDictAdapter) and state_dict_adapter.loads_quantized_checkpoint_in_place
+        )
+        can_use_low_memory_dcp = (not should_dequantize_base_checkpoint or loads_quantized_in_place) and (
             uses_standard_hf_state_dict
             or (isinstance(state_dict_adapter, StateDictAdapter) and state_dict_adapter.supports_low_memory_dcp_load)
         )

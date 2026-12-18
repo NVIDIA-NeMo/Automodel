@@ -96,8 +96,7 @@ def get_half_index(cu_seqlens, *, front: bool):
     return index
 
 
-@torch.jit.script
-def get_half_lse(lse, cu_seqlens, *, front: bool):
+def get_half_lse(lse: torch.Tensor, cu_seqlens: torch.Tensor, *, front: bool) -> torch.Tensor:
     """Front/back half of a ``[num_heads, seqlen]`` lse, per varlen document."""
     new_lse = torch.empty((lse.shape[0], lse.shape[1] // 2), dtype=lse.dtype, device=lse.device)
     for i in range(len(cu_seqlens) - 1):

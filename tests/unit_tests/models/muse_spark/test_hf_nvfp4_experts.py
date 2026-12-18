@@ -141,13 +141,18 @@ def test_quantization_block_decides_which_layers_hold_packed_experts() -> None:
 
 
 def test_packed_experts_need_peft_and_the_base_checkpoint() -> None:
-    packed = MuseSpark1xOmniForCausalLM(nvfp4_config(), backend=tiny_backend())
+    with torch.device("meta"):
+        packed = MuseSpark1xOmniForCausalLM(nvfp4_config(), backend=tiny_backend())
     setup = dict(device_mesh=None, ep_size=1, pp_size=1, nvfp4_requested=False)
     validate_packed_nvfp4_experts(packed, has_peft=True, loads_base_checkpoint=True, **setup)
     with pytest.raises(ValueError, match="Train it with LoRA"):
         validate_packed_nvfp4_experts(packed, has_peft=False, loads_base_checkpoint=True, **setup)
     with pytest.raises(ValueError, match="load_base_model=True"):
         validate_packed_nvfp4_experts(packed, has_peft=True, loads_base_checkpoint=False, **setup)
+    # Built on a real device, the packed experts are zeros that the base load does not fill.
+    materialized = MuseSpark1xOmniForCausalLM(nvfp4_config(), backend=tiny_backend())
+    with pytest.raises(ValueError, match="only in a model built on the meta device"):
+        validate_packed_nvfp4_experts(materialized, has_peft=True, loads_base_checkpoint=True, **setup)
     # A model without packed experts is not concerned.
     unquantized = MuseSpark1xOmniForCausalLM(float_config(), backend=tiny_backend())
     validate_packed_nvfp4_experts(unquantized, has_peft=False, loads_base_checkpoint=False, **setup)

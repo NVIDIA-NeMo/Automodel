@@ -1027,11 +1027,15 @@ def validate_packed_nvfp4_experts(
         loads_base_checkpoint: Whether the base checkpoint is loaded into the model.
 
     Raises:
-        ValueError: If no base checkpoint fills the packed experts, no PEFT config is given (the packed
-            weights are frozen), the layout would shard them (see ``validate_packed_expert_topology``), or
+        ValueError: If no base checkpoint fills the packed experts, the model was built on a real device (the
+            base load fills meta placeholders only), no PEFT config is given (the packed weights are
+            frozen), the layout would shard them (see ``validate_packed_expert_topology``), or
             ``nvfp4_requested`` is set for a model without packed experts.
     """
-    if not any(isinstance(module, (GroupedExpertsNVFP4, GroupedExpertsDeepEPNVFP4)) for module in model.modules()):
+    packed_experts = [
+        module for module in model.modules() if isinstance(module, (GroupedExpertsNVFP4, GroupedExpertsDeepEPNVFP4))
+    ]
+    if not packed_experts:
         if nvfp4_requested:
             raise ValueError(
                 "peft.expert_weight_format='nvfp4' is set, but the model built no packed NVFP4 experts: the "
@@ -1048,6 +1052,17 @@ def validate_packed_nvfp4_experts(
         raise ValueError(
             "This model holds the routed experts of an NVFP4 checkpoint packed: it needs a pretrained checkpoint "
             "and load_base_model=True."
+        )
+    if not all(
+        module.get_parameter(name).is_meta for module in packed_experts for name in module.packed_parameter_names()
+    ):
+        # Built on a real device, the packed experts are zeros and the adapter is not told to read the packed
+        # layout. Telling it would not load them either: with one process on CUDA, DDP and Megatron-FSDP cast
+        # the whole model to BF16 before the load, which rounds the FP32 row scales.
+        raise ValueError(
+            "This model holds the routed experts of an NVFP4 checkpoint packed, and the base checkpoint fills them "
+            "only in a model built on the meta device. distributed.strategy 'ddp' and 'megatron_fsdp' build the "
+            "model on a real device, where the packed experts would stay zero: use distributed.strategy 'fsdp2'."
         )
     if not has_peft:
         raise ValueError(
