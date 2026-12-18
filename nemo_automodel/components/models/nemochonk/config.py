@@ -4,14 +4,16 @@
 """Configuration of NemoChonk: the ``params.json`` of the released checkpoint, translated to Nemotron 4 fields.
 
 The checkpoint ships in Mistral's layout: ``params.json`` instead of ``config.json``.
-:func:`config_dict_from_params` translates it; ``prepare_checkpoint.py`` writes the result as ``config.json``
-next to links to the weights, and ``NemoChonkConfig`` reads that file. Every ``params.json`` field is either
-mapped to a field of the Nemotron 4 configuration or required to hold the one value this implementation runs;
-an unknown field or another value is an error.
+:func:`config_dict_from_params` translates it, and config loading calls :func:`config_json_from_release` for
+a checkpoint without ``config.json``, so ``NemoChonkConfig`` is built from the release as it is. Every
+``params.json`` field is either mapped to a field of the Nemotron 4 configuration or required to hold the one
+value this implementation runs; an unknown field or another value is an error.
 """
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Literal, NotRequired, TypeAlias, TypedDict
 
 from huggingface_hub.dataclasses import strict
@@ -530,6 +532,30 @@ def config_dict_from_params(params: NemoChonkParams) -> NemoChonkConfigDict:
         "fp8_kv_cache": dsa.get("fp8_kv_cache", False),
         "mxfp8_projections": quantization is not None,
     }
+
+
+def config_json_from_release(params_file: Path) -> str:
+    """Build the ``config.json`` text of the released checkpoint that ``params_file`` belongs to.
+
+    Config loading calls this for a checkpoint that has ``params.json`` and no ``config.json``. Other models
+    released in Mistral's layout have a ``params.json`` too, so one that is not NemoChonk's is rejected here.
+
+    Args:
+        params_file: The ``params.json`` of the checkpoint.
+
+    Returns:
+        ``config_dict_from_params`` of the file, as JSON.
+
+    Raises:
+        ValueError: If the file is not the ``params.json`` of a NemoChonk checkpoint.
+    """
+    params = json.loads(params_file.read_text())
+    if "hybrid_layer_pattern" not in params or "gdp" not in params:
+        raise ValueError(
+            f"{params_file} is not the params.json of a NemoChonk checkpoint (it has no hybrid_layer_pattern "
+            "and gdp). A checkpoint with params.json and no config.json loads only if it is NemoChonk."
+        )
+    return json.dumps(config_dict_from_params(params), indent=2)
 
 
 @strict

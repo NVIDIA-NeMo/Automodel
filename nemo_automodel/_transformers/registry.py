@@ -565,6 +565,12 @@ _CUSTOM_CONFIG_REGISTRATIONS: Dict[str, Tuple[str, str]] = {
     "step3p7": ("nemo_automodel.components.models.step3p7.configuration_step3p7", "Step3p7Config"),
 }
 
+# File of a release that ships no config.json → function ``(path of that file) -> config.json text``. The
+# function belongs to the model that owns the layout and rejects a file of that name from another model.
+_RELEASE_CONFIG_BUILDERS: dict[str, tuple[str, str]] = {
+    "params.json": ("nemo_automodel.components.models.nemochonk.config", "config_json_from_release"),
+}
+
 # Checkpoint model_type to local image/text processor implementation.
 _CUSTOM_PROCESSOR_REGISTRATIONS: dict[str, tuple[str, str]] = {
     "kimi_k3": ("nemo_automodel.components.models.kimi_k3.processing", "KimiK3Processor"),

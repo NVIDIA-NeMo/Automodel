@@ -15,7 +15,6 @@ import torch
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.nemochonk.config import NemoChonkConfig, NemoChonkParams, config_dict_from_params
 from nemo_automodel.components.models.nemochonk.model import NemoChonkForCausalLM
-from nemo_automodel.components.models.nemochonk.prepare_checkpoint import prepare_checkpoint
 from nemo_automodel.components.models.nemotron4.config import Nemotron4TextConfig
 from nemo_automodel.components.models.nemotron4.layers import Nemotron4MultiHeadIndexer
 from nemo_automodel.components.models.nemotron4.vision import _rotate
@@ -167,19 +166,27 @@ def test_released_params_resolve_to_the_nemochonk_classes(tmp_path: Path) -> Non
     with pytest.raises(ValueError, match="new_field"):
         config_dict_from_params({**RELEASED_PARAMS, "moe": {**RELEASED_PARAMS["moe"], "new_field": 1}})
 
-    released = tmp_path / "released"
-    released.mkdir()
-    (released / "params.json").write_text(json.dumps(tiny_params()))
-    (released / "consolidated-00001-of-00001.safetensors").touch()
-    prepare_checkpoint(released, tmp_path / "prepared")
-    resolved = get_hf_config(str(tmp_path / "prepared"), "sdpa", local_files_only=True)
+    # A released directory has params.json and no config.json; the released contents of both sizes resolve.
+    for name, params in (("flash", RELEASED_PARAMS), ("nano", nano_params()), ("tiny", tiny_params())):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "params.json").write_text(json.dumps(params))
+        resolved = get_hf_config(str(tmp_path / name), "sdpa", local_files_only=True)
+        assert type(resolved) is NemoChonkConfig and resolved.name_or_path == str(tmp_path / name)
+        assert resolved.mxfp8_projections is (name == "nano")
+    assert not list(tmp_path.rglob("config.json"))
+    # A directory with a config.json is read from it, as before.
+    (tmp_path / "prepared").mkdir()
+    (tmp_path / "prepared" / "config.json").write_text(
+        json.dumps({**config_dict_from_params(tiny_params()), "fp8_kv_cache": False})
+    )
+    assert get_hf_config(str(tmp_path / "prepared"), "sdpa", local_files_only=True).fp8_kv_cache is False
     assert isinstance(resolved, NemoChonkConfig) and isinstance(resolved.text_config, Nemotron4TextConfig)
     assert resolved.quantization_config == {"quant_method": "mxfp4", "quantized_modules": "routed_experts"}
     assert (resolved.image_token_id, resolved.fp8_indexer, resolved.fp8_kv_cache) == (10, True, True)
     backend = BackendConfig(attn="sdpa", linear="torch", rms_norm="torch_fp32", experts="torch", dispatcher="torch")
     is_custom, model = _init_model(
         NeMoAutoModelForCausalLM,
-        str(tmp_path / "prepared"),
+        str(tmp_path / "tiny"),
         "sdpa",
         torch.bfloat16,
         None,
@@ -245,12 +252,33 @@ NANO_QUANTIZATION = {
 }
 
 
-def test_nano_params_change_the_bias_space_the_decay_clamp_and_the_prediction_shortcut() -> None:
+def nano_params() -> NemoChonkParams:
+    """The released Nano ``params.json`` at the sizes of ``RELEASED_PARAMS``."""
     nano = copy.deepcopy(RELEASED_PARAMS)
     nano["moe"]["router_bias_space"] = "score"
     nano["gdp"]["decay"]["lower_bound"] = None
     nano["mtp"]["shortcut_moe"] = True
     nano["quantization"] = dict(NANO_QUANTIZATION)
+    return nano
+
+
+def test_a_checkpoint_without_config_json_loads_only_if_its_params_are_nemochonk(tmp_path: Path) -> None:
+    from nemo_automodel._transformers.model_init import get_hf_config
+
+    # The params.json of another model released in the same layout is rejected by name.
+    (tmp_path / "params.json").write_text(
+        json.dumps({"dim": 4096, "n_layers": 32, "head_dim": 128, "vocab_size": 32768})
+    )
+    with pytest.raises(ValueError, match="not the params.json of a NemoChonk checkpoint"):
+        get_hf_config(str(tmp_path), "sdpa", local_files_only=True)
+    # With neither file, the error is the one a directory without config.json always gave.
+    (tmp_path / "params.json").unlink()
+    with pytest.raises(ValueError, match="Unrecognized model in .* `model_type` key in its config.json"):
+        get_hf_config(str(tmp_path), "sdpa", local_files_only=True)
+
+
+def test_nano_params_change_the_bias_space_the_decay_clamp_and_the_prediction_shortcut() -> None:
+    nano = nano_params()
     config = config_dict_from_params(nano)
     text, flash = config["text_config"], config_dict_from_params(RELEASED_PARAMS)
     assert (text["moe_router_bias_space"], text["gdp_g_clamp_value"], text["moe_shortcut_disable_mtp"]) == (
