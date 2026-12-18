@@ -405,8 +405,7 @@ class VlmDataloaderConfig:
             dataset = self.pretokenization.build(dataset=dataset, processor=processor)
 
         if self.packing is not None:
-            # A dataset prepared before training already yields the tokenized samples the packer reads.
-            if self.pretokenization is None and not getattr(dataset, "yields_tokenized_samples", False):
+            if self.pretokenization is None:
                 raise ValueError("VLM neat packing requires pretokenization")
             legacy_attn_implementation = packing_attn_implementation or self.packing.attn_implementation
             packing_contract = resolve_packing_contract(packing_contract, legacy_attn_implementation)
