@@ -13,13 +13,13 @@
 #
 # The model loads from the released repository as it is. Tulu-3 is tokenized while training by the checkpoint's
 # own tokenizer; the training environment needs mistral-common 1.13.0 or later. The recipe reads
-# 120,000 conversations spread evenly over the split; every rank counts their tokens before the first step to
-# plan the rows.
+# the first 130,000 conversations of the split; every rank counts their tokens before the first step to plan
+# the rows.
 #
-# Measured over 300 steps on Tulu-3 rows of 131,072 tokens in this layout (433.7B trainable parameters, learning
-# rate 5e-6 after the scheduler's 30-step linear warm-up): training loss 0.81 over the first 20 steps and 0.70
-# over the last 20, most of the decrease inside the warm-up; 169.2 GiB allocated per GPU at the peak; median
-# step 5.2 s, 49,500 tokens per second; 20.6 % of the row positions are queries that drop valid keys.
+# Measured over 300 steps on rows of 131,072 tokens packed from the whole split after a shuffle, in this layout (433.7B
+# trainable parameters, learning rate 5e-6 after the scheduler's 30-step linear warm-up): training loss 0.81 over the
+# first 20 steps and 0.70 over the last 20, most of the decrease inside the warm-up; 169.2 GiB allocated per GPU at the
+# peak; median step 5.2 s, 49,500 tokens per second; 20.6 % of the row positions are queries that drop valid keys.
 #
 #   automodel examples/vlm_finetune/nemochonk/nemochonk_flash_tulu3_packed_128k_cp32_ep64_gb300.yaml
 
@@ -105,22 +105,10 @@ dataset:
   # Text-only conversations; the assistant turns are supervised, from the thinking block on.
   _target_: nemo_automodel.components.datasets.vlm.datasets.make_tulu3_dataset
   path_or_dataset: allenai/tulu-3-sft-mixture
-  # 120,000 conversations: 50 slices of 2,400, one every 18,786 conversations of the split. The split is stored
-  # source by source, so its first conversations are one source; evenly spaced slices keep the shares of the
-  # sources, and the rows they fill cover the 300 steps of two rows in one pass.
-  split: "train[0:2400]+train[18786:21186]+train[37572:39972]+train[56358:58758]+\
-    train[75144:77544]+train[93930:96330]+train[112716:115116]+train[131502:133902]+\
-    train[150288:152688]+train[169074:171474]+train[187860:190260]+train[206646:209046]+\
-    train[225432:227832]+train[244218:246618]+train[263004:265404]+train[281790:284190]+\
-    train[300576:302976]+train[319362:321762]+train[338148:340548]+train[356934:359334]+\
-    train[375720:378120]+train[394506:396906]+train[413292:415692]+train[432078:434478]+\
-    train[450864:453264]+train[469650:472050]+train[488436:490836]+train[507222:509622]+\
-    train[526008:528408]+train[544794:547194]+train[563580:565980]+train[582366:584766]+\
-    train[601152:603552]+train[619938:622338]+train[638724:641124]+train[657510:659910]+\
-    train[676296:678696]+train[695082:697482]+train[713868:716268]+train[732654:735054]+\
-    train[751440:753840]+train[770226:772626]+train[789012:791412]+train[807798:810198]+\
-    train[826584:828984]+train[845370:847770]+train[864156:866556]+train[882942:885342]+\
-    train[901728:904128]+train[920514:922914]"
+  # The first 130,000 conversations fill 676 rows, more than the 600 rows the 300 steps read. The split is stored
+  # source by source, so they come from 5 of its 19 sources; `split: train` reads the whole mixture and counts
+  # tokens for about 16 minutes per rank before the first step.
+  split: train[:130000]
   truncate: true
   # Text only: no stand-in image is added to the conversations.
   inject_fake_images: false

@@ -89,9 +89,10 @@ to every key.
 
 [nemochonk_flash_tulu3_packed_128k_cp32_ep64_gb300.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/nemochonk/nemochonk_flash_tulu3_packed_128k_cp32_ep64_gb300.yaml) runs full fine-tuning of NemoChonk Flash on
 [Tulu 3](https://huggingface.co/datasets/allenai/tulu-3-sft-mixture) rows of 131,072 tokens.
-The recipe reads 120,000 conversations spread evenly over the split and tokenizes them while training with
+The recipe reads the first 130,000 conversations of the split and tokenizes them while training with
 the checkpoint's own tokenizer, in the rendering of the MedPix recipes; whole conversations are packed into
-the rows and the assistant tokens are supervised. Each row is split by token over 32 context-parallel ranks, 4,096 tokens per
+the rows and the assistant tokens are supervised. The run in the table read rows packed from the whole split
+after a shuffle. Each row is split by token over 32 context-parallel ranks, 4,096 tokens per
 rank: a rank's queries attend to the keys and values gathered from the whole row. Activation checkpointing
 is on, the learning rate is 5e-6 after a 30-step linear warm-up, and gradients are clipped at 1.0.
 
