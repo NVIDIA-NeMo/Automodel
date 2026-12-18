@@ -42,6 +42,7 @@ from nemo_automodel.components.moe.megatron.token_dispatcher import (
 from nemo_automodel.components.moe.mxfp8 import select_grouped_mm
 from nemo_automodel.components.moe.optimized_ops import _apply_router_weight_fp32, _compile_router_weight_cores
 from nemo_automodel.components.moe.state_dict_utils import create_dtensor_from_local
+from nemo_automodel.components.quantization.nvfp4 import compile_nvfp4_dequantization
 from nemo_automodel.shared.import_utils import is_te_min_version, safe_import, safe_import_te
 from nemo_automodel.shared.matrix_layout import TransposedMatrixModule
 
@@ -58,6 +59,9 @@ _BIAS_CHUNK_THRESHOLD = 12288
 # row chunks during backward instead of retaining full expert-MLP activations.
 # Bias-free experts retain whole-dispatch GEMMs for throughput.
 _EXPERT_MLP_CHUNK_BYTES = 512 * 1024 * 1024
+# HybridEP combine reads BF16 tokens even when the expert parameters are stored in FP32.
+# Warm up with the activation dtype used by the pipeline. FP8 dispatch is disabled in init_hybrid_ep_buffer.
+_HYBRID_EP_WARMUP_DTYPE = torch.bfloat16
 
 
 if _HAVE_TRITON and _HAVE_TRITON_LANGUAGE:
@@ -792,6 +796,8 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
         self.use_mxfp8 = backend is not None and backend.experts == "torch_mm_mxfp8"
         if backend is not None and backend.compile_router_weight:
             _compile_router_weight_cores()
+        if backend is not None and backend.compile_nvfp4_dequant:
+            compile_nvfp4_dequantization()
 
         # Allocate projection tensor - size depends on whether activation is gated
         # Gated (SwiGLU, Quick-GEGLU): [n_experts, dim, 2*inter_dim]
@@ -1541,6 +1547,8 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
         self.use_mxfp8 = backend is not None and backend.experts == "torch_mm_mxfp8"
         if backend is not None and backend.compile_router_weight:
             _compile_router_weight_cores()
+        if backend is not None and backend.compile_nvfp4_dequant:
+            compile_nvfp4_dequantization()
         # Benchmark-only (BackendConfig.benchmark_static_routing, validated there): routing
         # metadata is identical per microbatch, so host copies of it can be cached.
         self.static_routing = backend is not None and backend.benchmark_static_routing
@@ -1749,7 +1757,7 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
             return ()
         return token_dispatcher.get_pipeline_runtime_initializers(
             hidden_dim=self.config.expert_dim,
-            dtype=self.config.dtype,
+            dtype=_HYBRID_EP_WARMUP_DTYPE,
         )
 
     def forward(
@@ -2480,7 +2488,7 @@ class GroupedExpertsTE(nn.Module):
             return ()
         return self.token_dispatcher.get_pipeline_runtime_initializers(
             hidden_dim=self.config.expert_dim,
-            dtype=self.config.dtype,
+            dtype=_HYBRID_EP_WARMUP_DTYPE,
         )
 
     def forward(

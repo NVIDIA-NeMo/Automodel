@@ -15,6 +15,7 @@
 """Mistral Large 4 text model with expert, pipeline and context parallelism."""
 
 from dataclasses import dataclass, replace
+from typing import Any
 
 import torch
 from torch import nn
@@ -299,7 +300,13 @@ class MistralLarge4Block(nn.Module):
     """Pre-normalized MLA followed by dense or routed/shared SwiGLU."""
 
     def __init__(
-        self, config: MistralLarge4Config, backend: BackendConfig, *, layer_idx: int, dtype: torch.dtype
+        self,
+        config: MistralLarge4Config,
+        backend: BackendConfig,
+        *,
+        layer_idx: int,
+        dtype: torch.dtype,
+        moe_overrides: dict[str, Any] | None = None,
     ) -> None:
         super().__init__()
         self.self_attn = MistralLarge4Attention(config, backend, layer_idx=layer_idx, dtype=dtype)
@@ -337,6 +344,8 @@ class MistralLarge4Block(nn.Module):
             if is_moe
             else None
         )
+        if self.moe_config is not None and moe_overrides:
+            self.moe_config = replace(self.moe_config, **moe_overrides)
         self.mlp = (
             MoE(self.moe_config, replace(backend, gate_precision=torch.float32))
             if is_moe
@@ -386,13 +395,23 @@ class MistralLarge4Block(nn.Module):
 class MistralLarge4Model(nn.Module):
     """Text backbone; each forward owns the lifetime of its shared source activations."""
 
-    def __init__(self, config: MistralLarge4Config, backend: BackendConfig, *, dtype: torch.dtype) -> None:
+    def __init__(
+        self,
+        config: MistralLarge4Config,
+        backend: BackendConfig,
+        *,
+        dtype: torch.dtype,
+        moe_overrides: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__()
         self.config = config
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, dtype=dtype)
         self.rotary_emb = MistralLarge4Rotary(config)
         self.layers = nn.ModuleList(
-            [MistralLarge4Block(config, backend, layer_idx=i, dtype=dtype) for i in range(config.num_hidden_layers)]
+            [
+                MistralLarge4Block(config, backend, layer_idx=i, dtype=dtype, moe_overrides=moe_overrides)
+                for i in range(config.num_hidden_layers)
+            ]
         )
         self.norm = MistralLarge4RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps, dtype=dtype, compile_norm=backend.compile_norm
@@ -480,7 +499,17 @@ class MistralLarge4ForCausalLM(MistralLarge4PipelineMixin, HFCheckpointingMixin,
         backend: BackendConfig | None = None,
         *,
         logits_dtype: torch.dtype | None = torch.float32,
+        moe_overrides: dict[str, Any] | None = None,
     ) -> None:
+        """Build the model.
+
+        Args:
+            config: Large 4 architecture configuration.
+            backend: Kernel and dispatcher selection.
+            logits_dtype: LM head output dtype.
+            moe_overrides: MoEConfig fields to replace in every MoE block, such as
+                ``{"enable_routing_replay": True}`` to give each gate a RouterReplay hook.
+        """
         reject_unsupported_tie_word_embeddings(type(self), config)
         config.validate_architecture()
         super().__init__(config)
@@ -521,7 +550,7 @@ class MistralLarge4ForCausalLM(MistralLarge4PipelineMixin, HFCheckpointingMixin,
         if self.backend.dispatcher == "hybridep" and dtype != torch.bfloat16:
             raise ValueError("Mistral HybridEP requires BF16 model storage and compute")
         self.backend = replace(self.backend, gate_precision=torch.float32)
-        self.model = MistralLarge4Model(config, self.backend, dtype=dtype)
+        self.model = MistralLarge4Model(config, self.backend, dtype=dtype, moe_overrides=moe_overrides)
         self.moe_config = next((block.moe_config for block in self.model.layers if block.moe_config is not None), None)
         self.cp_mesh: DeviceMesh | None = None
         # The head applies the final-logit softcap to its FP32 logits, which are FP32 by default.
@@ -541,10 +570,14 @@ class MistralLarge4ForCausalLM(MistralLarge4PipelineMixin, HFCheckpointingMixin,
 
     @classmethod
     def from_config(
-        cls, config: MistralLarge4Config, backend: BackendConfig | None = None
+        cls,
+        config: MistralLarge4Config,
+        backend: BackendConfig | None = None,
+        *,
+        moe_overrides: dict[str, Any] | None = None,
     ) -> "MistralLarge4ForCausalLM":
         """Construct the registered model through AutoModel's existing interface."""
-        return cls(config, backend)
+        return cls(config, backend, moe_overrides=moe_overrides)
 
     @torch.no_grad()
     def initialize_weights(self, buffer_device: torch.device | None = None, dtype: torch.dtype | None = None) -> None:

@@ -103,6 +103,7 @@ def test_recipe_config_separates_vlm_dataset_wrapper_and_packing_fields():
                     "max_length": 128,
                     "pack_size": 128,
                     "packing_ratio": 0.9,
+                    "raw_image_token_budget": 500,
                     "collate_max_length": 128,
                     "packing_format": "thd",
                 },
@@ -121,6 +122,7 @@ def test_recipe_config_separates_vlm_dataset_wrapper_and_packing_fields():
     assert config.pretokenization.inject_fake_images is False
     assert config.packing.pack_size == 128
     assert config.packing.packing_ratio == 0.9
+    assert config.packing.raw_image_token_budget == 500
     assert config.packing.collate_max_length == 128
     assert config.packing.packing_format == "thd"
 

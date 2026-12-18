@@ -16,6 +16,7 @@
 
 import copy
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 from torch import nn
@@ -171,6 +172,7 @@ class MistralLarge4ForConditionalGeneration(MistralLarge4ForCausalLM):
         backend: BackendConfig | None = None,
         *,
         logits_dtype: torch.dtype | None = torch.float32,
+        moe_overrides: dict[str, Any] | None = None,
     ) -> None:
         if not config.vision_config:
             raise ValueError("Conditional generation requires the native vision_config")
@@ -186,7 +188,7 @@ class MistralLarge4ForConditionalGeneration(MistralLarge4ForCausalLM):
             raise ValueError("Image delimiter IDs must fit vocab_size")
         config = copy.deepcopy(config)
         config.architectures = ["MistralLarge4ForConditionalGeneration"]
-        super().__init__(config, backend, logits_dtype=logits_dtype)
+        super().__init__(config, backend, logits_dtype=logits_dtype, moe_overrides=moe_overrides)
         dtype = self.model.embed_tokens.weight.dtype
         self.vision_encoder = self.vision_settings.build(backend=self.backend, dtype=dtype)
         self.pre_mm_projector_norm = MistralLarge4RMSNorm(

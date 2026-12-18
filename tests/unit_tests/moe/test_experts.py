@@ -1271,6 +1271,7 @@ class TestGroupedExpertsDeepEP:
             torch.testing.assert_close(actual.grad, reference.grad)
 
     def test_grouped_experts_provides_dispatcher_pipeline_runtime_initializers(self, moe_config):
+        moe_config.dtype = torch.float32
         experts = GroupedExpertsDeepEP(moe_config)
         initializer = object()
         experts.token_dispatcher = Mock()
@@ -1279,7 +1280,7 @@ class TestGroupedExpertsDeepEP:
         assert experts.get_pipeline_runtime_initializers() == (initializer,)
         experts.token_dispatcher.get_pipeline_runtime_initializers.assert_called_once_with(
             hidden_dim=moe_config.expert_dim,
-            dtype=moe_config.dtype,
+            dtype=torch.bfloat16,
         )
 
     @pytest.mark.parametrize("train_router", [False, True])
@@ -2552,6 +2553,20 @@ def test_te_honors_compile_router_weight(moe_config, fake_native_te, monkeypatch
     assert called == [1]
 
 
+@pytest.mark.parametrize("expert_type", [GroupedExperts, GroupedExpertsDeepEP])
+def test_grouped_experts_honor_compile_nvfp4_dequant(moe_config, monkeypatch, expert_type):
+    """The grouped-GEMM expert classes that hold NVFP4-resident weights compile their dequantization on request."""
+    import nemo_automodel.components.moe.experts as experts_module
+
+    assert BackendConfig().compile_nvfp4_dequant is False
+    called = []
+    monkeypatch.setattr(experts_module, "compile_nvfp4_dequantization", lambda: called.append(1))
+    expert_type(moe_config, backend=BackendConfig(experts="torch_mm", dispatcher="torch"))
+    assert called == []
+    expert_type(moe_config, backend=BackendConfig(experts="torch_mm", dispatcher="torch", compile_nvfp4_dequant=True))
+    assert called == [1]
+
+
 @pytest.mark.parametrize("equal_token_counts", [None, False, True], ids=["omitted", "false", "true"])
 def test_te_passes_equal_token_counts_to_the_hybridep_manager(
     moe_config, fake_native_te, monkeypatch, equal_token_counts
@@ -2584,11 +2599,8 @@ def test_te_passes_equal_token_counts_to_the_hybridep_manager(
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("experts_backend", ["torch_mm", "te"])
-def test_init_token_dispatcher_passes_max_num_local_experts_to_the_hybridep_manager(
-    moe_config, fake_native_te, monkeypatch, experts_backend
-):
-    """The largest per-rank expert count of the process reaches the HybridEP manager from both expert classes; dropped,
-    the manager sizes the process-global buffer for its own layer and a later layer with more experts reallocates it."""
+def test_hybridep_manager_capacity_and_pipeline_warmup_dtype(moe_config, fake_native_te, monkeypatch, experts_backend):
+    """Both expert classes size the shared buffer for the largest layer and warm it up with BF16 tokens."""
     import nemo_automodel.components.moe.experts as experts_module
     import nemo_automodel.components.moe.megatron.token_dispatcher as token_dispatcher
 
@@ -2597,6 +2609,7 @@ def test_init_token_dispatcher_passes_max_num_local_experts_to_the_hybridep_mana
     monkeypatch.setattr(token_dispatcher.MoEFlexTokenDispatcher, "shared_hybridep_manager", None)
     monkeypatch.setattr(token_dispatcher, "hybrid_ep_dispatch", Mock())
     experts_cls = experts_module.GroupedExpertsTE if experts_backend == "te" else GroupedExpertsDeepEP
+    moe_config.dtype = torch.float32
     backend = BackendConfig(experts=experts_backend, dispatcher="hybridep")
     experts = experts_cls(moe_config, backend=backend, dispatcher_backend="hybridep")
     group = Mock()
@@ -2609,6 +2622,8 @@ def test_init_token_dispatcher_passes_max_num_local_experts_to_the_hybridep_mana
     experts.init_token_dispatcher(mesh, max_num_local_experts=62)
 
     assert experts.token_dispatcher._comm_manager.max_num_local_experts == 62
+    (initializer,) = experts.get_pipeline_runtime_initializers()
+    assert initializer.dtype == torch.bfloat16
 
 
 def test_te_rejects_the_hybridep_capacity_factor(moe_config, fake_native_te):

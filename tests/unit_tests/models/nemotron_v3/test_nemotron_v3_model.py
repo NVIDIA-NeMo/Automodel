@@ -412,6 +412,29 @@ class TestNemotronHForCausalLM:
         assert hasattr(model, "lm_head")
         assert model.config == config
 
+    def test_mixed_checkpoint_rejects_unquantized_attention_target(self, backend: BackendConfig) -> None:
+        from nemo_automodel.components.models.nemotron_v3.model import NemotronHForCausalLM
+
+        # An attention-only Lightning model packs its LM head and leaves its Q projection dense.
+        q_proj = "backbone.layers.0.mixer.q_proj"
+        w4 = {"quant_algo": "W4A16_NVFP4", "group_size": 16}
+        group = {"weights": {"dynamic": False, "num_bits": 4, "type": "float", "group_size": 16}, "targets": ["lm_head"]}
+        manifest = {
+            "quant_method": "modelopt",
+            "quant_algo": "MIXED_PRECISION",
+            "kv_cache_scheme": {"dynamic": False, "num_bits": 8, "type": "float"},
+            "quantized_layers": {"lm_head": w4, q_proj: w4},
+            "config_groups": {"packed": group},
+        }
+        config = MockNemotronV3Config(num_hidden_layers=1, layers_block_type=["attention"], quantization_config=manifest)
+        with pytest.raises(ValueError, match="quantized_layers does not match"):
+            NemotronHForCausalLM(config, backend=backend)
+
+        del manifest["quantized_layers"][q_proj]
+        group["targets"].append(q_proj)
+        with pytest.raises(ValueError, match="config_groups disagrees with quantized_layers"):
+            NemotronHForCausalLM(config, backend=backend)
+
     def test_causal_lm_lm_head_shape(self, config, backend):
         """Test that lm_head has correct shape."""
         from nemo_automodel.components.models.nemotron_v3.model import NemotronHForCausalLM
