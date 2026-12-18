@@ -1,0 +1,65 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Check indexed QSA against an independent, per-slot FP64 attention reference."""
+
+import pytest
+import torch
+
+from nemo_automodel.components.models.qwen3_8_flash_next.qsa import qsa_gqa_attention, select_qsa_cuda_kernel
+
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9, reason="Triton QSA requires SM90+"
+)
+
+
+def _reference(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, routes: torch.Tensor, scale: float) -> torch.Tensor:
+    """Gather FP64 BSHD K/V by [batch, query, slot] indices and return a Q-shaped tensor."""
+    # Indexing by slot preserves duplicates. Avoid all-negative-infinity softmax on empty rows.
+    valid = (routes >= 0) & (routes < k.size(1))
+    idx = routes.masked_fill(~valid, 0).long()
+    batch = torch.arange(q.size(0), device=q.device)[:, None, None]
+    grouped = q.unflatten(2, (k.size(2), -1))
+    scores = torch.einsum("bqhgd,bqrhd->bqhgr", grouped, k[batch, idx]) * scale
+    mask = valid[:, :, None, None, :]
+    scores = scores.masked_fill(~mask, -torch.inf)
+    weights = scores.masked_fill(~mask.any(-1, keepdim=True), 0).softmax(-1).masked_fill(~mask, 0)
+    return torch.einsum("bqhgr,bqrhd->bqhgd", weights, v[batch, idx]).flatten(2, 3)
+
+
+@pytest.mark.parametrize("heads,width", [(16, 2051), (24, 73)])
+def test_triton_qsa_output_and_gradients(heads: int, width: int) -> None:
+    """Local Q, global KV, strided BF16 inputs, repeated keys and empty rows."""
+    torch.manual_seed(123)
+    queries, keys = 7, 2113
+    q = torch.randn(2, heads, queries, 256, device="cuda", dtype=torch.bfloat16).transpose(1, 2)
+    k, v = torch.randn(2, 2, keys, 2, 256, device="cuda", dtype=q.dtype).unbind(0)
+    ids = torch.randint(keys, (2, queries, width * 2), dtype=torch.int32, device="cuda")[..., ::2]
+    ids[:, 0] = -1
+    ids[:, 1, :-1] = -1
+    ids[:, 2, 0] = keys
+    ids[:, 3, 1] = ids[:, 3, 0]
+    inputs = [x.detach().requires_grad_() for x in (q, k, v)]
+    ref_inputs = [x.detach().double().requires_grad_() for x in inputs]
+    expected = _reference(*ref_inputs, ids, 0.05)
+    actual = qsa_gqa_attention(*inputs, ids, cuda_kernel=select_qsa_cuda_kernel("triton"), softmax_scale=0.05)
+    grad = torch.randn_like(q)
+    grads = torch.autograd.grad(actual, inputs, grad)
+    reference = torch.autograd.grad(expected, ref_inputs, grad.double())
+    assert not actual[:, 0].count_nonzero()
+    assert not grads[0][:, 0].count_nonzero()
+    for result, target in zip((actual, *grads), (expected, *reference), strict=True):
+        assert result.dtype == torch.bfloat16 and result.shape == target.shape
+        # Same BF16 relative L2 budget as the FA4 QSA tests.
+        assert (result.double() - target).norm() <= 0.004 * target.norm() + 1e-8

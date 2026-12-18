@@ -42,6 +42,7 @@ from nemo_automodel.components.models.qwen3_8_flash_next.cp import (
 from nemo_automodel.components.models.qwen3_8_flash_next.cudnn_qsa import cudnn_sparse_gqa_attention
 from nemo_automodel.components.models.qwen3_8_flash_next.fa4_qsa import fa4_sparse_gqa_attention
 from nemo_automodel.components.models.qwen3_8_flash_next.flex_qsa import FlexQSAMask, flex_sparse_gqa_attention
+from nemo_automodel.components.models.qwen3_8_flash_next.triton_qsa import triton_sparse_gqa_attention
 from nemo_automodel.components.models.qwen3_next.layers import Qwen3NextRMSNorm
 from nemo_automodel.shared.recompute_replay import RecomputeReplay
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
@@ -496,14 +497,16 @@ def select_qsa_cuda_kernel(backend: str) -> Callable[..., torch.Tensor] | None:
     """Return the CUDA QSA kernel selected by ``backend.attn``, resolved once at layer setup.
 
     Args:
-        backend: ``backend.attn`` value; "flex", "fa4" and "cudnn" have CUDA kernels. FA4 requires SM90 or an
+        backend: ``backend.attn`` value; "flex", "triton", "fa4" and "cudnn" have CUDA kernels. FA4 requires SM90 or an
             SM100-family GPU (10.x/11.x), BF16 and D256; cuDNN requires SM100/SM103 BF16 D256 and equal Q/KV
-            extents.
+            extents. Triton consumes indexed BF16 D256 routes on SM90+.
 
     Returns:
         The kernel, called as ``kernel(query, key, value, selected_token_ids, softmax_scale=..., flex_mask=...)``, or
         None when the backend has no CUDA QSA kernel. CPU execution needs no kernel, so None is only an error on CUDA.
     """
+    if backend == "triton":
+        return triton_sparse_gqa_attention
     if backend == "fa4":
         return _fa4_qsa_attention
     if backend == "cudnn":
@@ -535,7 +538,8 @@ def qsa_gqa_attention(
         key: Tensor [batch, global_keys, kv_heads, head_dim].
         value: Tensor with key's layout. Q/K/V share one dtype and device.
         selected_token_ids: Signed IDs [batch, local_queries, routes] in global
-            K/V coordinates; invalid CUDA IDs are padding. Flex/FA4 collapse duplicates;
+            K/V coordinates. Invalid CUDA IDs are padding. Triton preserves duplicate
+            slots like the CPU oracle. Flex/FA4 collapse duplicates.
             cuDNN requires the ratio-four indexer's distinct complete blocks and causal tails.
         cuda_kernel: Kernel from :func:`select_qsa_cuda_kernel`, or None when
             ``backend.attn`` has no CUDA QSA kernel.
@@ -557,7 +561,7 @@ def qsa_gqa_attention(
         )
     if cuda_kernel is None:
         raise RuntimeError(
-            "Qwen3.8-Flash-Next CUDA QSA requires backend.attn='flex', 'fa4', or 'cudnn'; "
+            "Qwen3.8-Flash-Next CUDA QSA requires backend.attn='flex', 'fa4', 'triton', or 'cudnn'; "
             "call gathered_qsa_gqa_attention directly for a numerical oracle"
         )
     return cuda_kernel(query, key, value, selected_token_ids, softmax_scale=softmax_scale, flex_mask=flex_mask)
