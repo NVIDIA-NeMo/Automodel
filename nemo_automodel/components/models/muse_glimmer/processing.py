@@ -6,9 +6,14 @@
 
 """Video sampling for the Glimmer 1.5 recipes on the supported Transformers release."""
 
+from collections.abc import Sequence
+
 import torch
 from transformers import MuseGlimmerVideoProcessor
 from transformers.video_utils import VideoMetadata
+
+# BaseVideoProcessor binds the remaining resize, normalization and output options to the frame sampler.
+_VideoOption = bool | int | float | str | Sequence[float] | dict[str, int] | None
 
 
 class MuseGlimmer15VideoProcessor(MuseGlimmerVideoProcessor):
@@ -20,7 +25,7 @@ class MuseGlimmer15VideoProcessor(MuseGlimmerVideoProcessor):
         temporal_patch_size: int | None = None,
         num_frames: int | None = None,
         fps: int | float | None = None,
-        **kwargs: object,
+        **kwargs: _VideoOption,
     ) -> torch.Tensor:
         """Choose uniformly spaced frames, repeating a short clip to fill one temporal patch.
 
@@ -29,7 +34,7 @@ class MuseGlimmer15VideoProcessor(MuseGlimmerVideoProcessor):
             temporal_patch_size: Frames per encoder temporal patch.
             num_frames: Cap on the requested frame count.
             fps: Requested sampling rate.
-            **kwargs: Additional processor options.
+            **kwargs: Preprocessing options forwarded by Transformers and unused during frame selection.
 
         Returns:
             Integer indices of shape [sampled_frames] in temporal order.
