@@ -63,3 +63,24 @@ def test_triton_qsa_output_and_gradients(heads: int, width: int) -> None:
         assert result.dtype == torch.bfloat16 and result.shape == target.shape
         # Same BF16 relative L2 budget as the FA4 QSA tests.
         assert (result.double() - target).norm() <= 0.004 * target.norm() + 1e-8
+
+
+def test_triton_qsa_backward_with_dominant_key() -> None:
+    """A near-one probability makes the softmax derivative sensitive to rounding the output."""
+    q = torch.zeros(1, 1, 8, 256, dtype=torch.bfloat16, device="cuda")
+    k = torch.zeros(1, 2, 1, 256, dtype=q.dtype, device=q.device)
+    v = torch.zeros_like(k)
+    # Logits [6, 0] and values [1, 0] give O = sigmoid(6) in the first channel.
+    # Rounding O to BF16 before forming 1 - O would distort dQ and dK.
+    q[..., 0] = 16
+    k[:, 0, :, 0] = 6
+    v[:, 0, :, 0] = 1
+    routes = torch.tensor([[[0, 1]]], device=q.device, dtype=torch.int32)
+    inputs = [x.requires_grad_() for x in (q, k, v)]
+    ref_inputs = [x.detach().double().requires_grad_() for x in inputs]
+    y = qsa_gqa_attention(*inputs, routes, cuda_kernel=select_qsa_cuda_kernel("triton"))
+    ref = _reference(*ref_inputs, routes, 1 / 16)
+    gradients = torch.autograd.grad(y[..., 0].sum(), inputs)
+    expected = torch.autograd.grad(ref[..., 0].sum(), ref_inputs)
+    for actual, target in zip(gradients, expected, strict=True):
+        torch.testing.assert_close(actual.double(), target, rtol=0.005, atol=1e-7)

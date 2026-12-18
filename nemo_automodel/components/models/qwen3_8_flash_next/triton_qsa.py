@@ -92,11 +92,19 @@ if _have_triton and _have_language:
                 prob = tl.exp(logits - normalizer[:, None])
                 prob = tl.where(live[:, None], prob, 0.0)
                 dp = tl.dot(upstream, tl.trans(values))
-                ds = (prob * (dp - delta[:, None]) * scale).to(tl.bfloat16)
-                acc = tl.dot(ds, keys, acc)
-                dk = tl.dot(tl.trans(ds), q)
+                ds = prob * (dp - delta[:, None]) * scale
+                # Two BF16 products approximate one FP32 multiplication by a BF16 matrix.
+                hi = ds.to(tl.bfloat16)
+                lo = (ds - hi.to(tl.float32)).to(tl.bfloat16)
+                acc = tl.dot(hi, keys, acc)
+                acc = tl.dot(lo, keys, acc)
+                dk = tl.dot(tl.trans(hi), q)
+                dk = tl.dot(tl.trans(lo), q, dk)
                 tl.atomic_add(DK + address, dk, keep[:, None], sem="relaxed")
-                dv = tl.dot(tl.trans(prob.to(tl.bfloat16)), upstream)
+                ph = prob.to(tl.bfloat16)
+                pl = (prob - ph.to(tl.float32)).to(tl.bfloat16)
+                dv = tl.dot(tl.trans(ph), upstream)
+                dv = tl.dot(tl.trans(pl), upstream, dv)
                 tl.atomic_add(DV + address, dv, keep[:, None], sem="relaxed")
             else:
                 next_peak = tl.maximum(peak, tl.max(logits, 1))
@@ -105,7 +113,10 @@ if _have_triton and _have_language:
                 carry = tl.exp(peak - origin)
                 weights = tl.exp(logits - origin[:, None])
                 mass = carry * mass + tl.sum(weights, 1)
-                acc = tl.dot(weights.to(tl.bfloat16), values, carry[:, None] * acc)
+                high = weights.to(tl.bfloat16)
+                low = (weights - high.to(tl.float32)).to(tl.bfloat16)
+                acc = tl.dot(high, values, carry[:, None] * acc)
+                acc = tl.dot(low, values, acc)
                 peak = next_peak
 
         if BACKWARD:
@@ -125,7 +136,7 @@ class _IndexedQSA(torch.autograd.Function):
         """Map contiguous BSHD Q/K/V and [batch, local queries, slots] routes to Q-shaped output."""
         batch, nq, heads, _ = q.shape
         _, nk, kv_heads, _ = k.shape
-        output = torch.empty_like(q)
+        output = torch.empty_like(q, dtype=torch.float32)
         log_z = torch.empty(q.shape[:-1], device=q.device, dtype=torch.float32)
         ctx.grid = (batch * nq, kv_heads)
         ctx.params = (nq, nk, routes.shape[-1], scale, kv_heads, heads // kv_heads)
@@ -147,7 +158,8 @@ class _IndexedQSA(torch.autograd.Function):
                 num_stages=1,
             )
         ctx.save_for_backward(q, k, v, routes, output, log_z)
-        return output
+        # Preserve the unrounded output for the softmax derivative.
+        return output.to(q.dtype)
 
     @staticmethod
     @once_differentiable
