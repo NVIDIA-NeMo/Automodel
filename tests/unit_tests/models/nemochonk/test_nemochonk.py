@@ -12,6 +12,8 @@ from pathlib import Path
 import pytest
 import torch
 
+from nemo_automodel.components.checkpoint.checkpointing import Checkpointer
+from nemo_automodel.components.checkpoint.config import CheckpointingConfig
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.nemochonk.config import NemoChonkConfig, NemoChonkParams, config_dict_from_params
 from nemo_automodel.components.models.nemochonk.model import NemoChonkForCausalLM
@@ -407,6 +409,22 @@ VISION = ("vision_encoder.patch_conv.weight", "vision_encoder.ln_pre.weight", "p
 VISION = (*VISION, "patch_merger.merging_layer.weight", "vision_language_adapter.w_in.weight")
 VISION = (*VISION, "vision_language_adapter.w_out.weight")
 VISION_HEADS, VISION_HEAD_DIM, VISION_LAYERS = 2, 16, 2
+
+
+def test_a_second_checkpoint_save_completes(tmp_path: Path) -> None:
+    """Every save of unpacked weights drops ``quantization_config`` from the config; the second finds none."""
+    config = NemoChonkConfig(**config_dict_from_params(tiny_params()))
+    backend = BackendConfig(attn="sdpa", linear="torch", rms_norm="torch_fp32", experts="torch", dispatcher="torch")
+    model = NemoChonkForCausalLM(config, backend)
+    checkpointer = Checkpointer(
+        CheckpointingConfig(enabled=True, checkpoint_dir=str(tmp_path), model_save_format="safetensors"),
+        dp_rank=0,
+        tp_rank=0,
+        pp_rank=0,
+    )
+    for step in ("step_2", "step_4"):
+        model.save_pretrained(str(tmp_path / step), checkpointer=checkpointer)
+        assert (tmp_path / step / "model" / ".hf_metadata" / "config.json").is_file()
 
 
 def test_released_vision_weights_load_with_the_rotary_pairs_of_the_tower() -> None:

@@ -18,6 +18,7 @@ value this implementation runs; an unknown field or another value is an error.
 from __future__ import annotations
 
 import json
+from dataclasses import field
 from pathlib import Path
 from typing import Literal, NotRequired, TypeAlias, TypedDict
 
@@ -575,7 +576,9 @@ class NemoChonkConfig(Nemotron4Config):
 
     model_type = "nemochonk"
 
-    quantization_config: NemoChonkQuantizationConfig | None = None
+    # No class attribute: a save of unpacked weights deletes the field from the instance, and the next save
+    # must not find it again on the class.
+    quantization_config: NemoChonkQuantizationConfig | None = field(default_factory=lambda: None)
     fp8_indexer: bool = True
     fp8_kv_cache: bool = False
     mxfp8_projections: bool = False
