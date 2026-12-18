@@ -1,5 +1,8 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Provenance: follows the model's reference implementation by its authors (Apache License 2.0, Copyright NVIDIA
+# Corporation and the HuggingFace Inc. team), not published yet; the URL and revision are added when it is.
 
 """Multi-token prediction head of the larger Nemotron 4 models.
 

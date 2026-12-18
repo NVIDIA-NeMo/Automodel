@@ -1,7 +1,10 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# Provenance: the indexer loss (``Nemotron4Indexer.loss`` with ``_target`` and ``_divergence``) follows
+# Provenance: the blocks follow the model's reference implementation by its authors (Apache License 2.0,
+# Copyright NVIDIA Corporation and the HuggingFace Inc. team), not published yet; the URL and revision are added
+# when it is.
+# The indexer loss (``Nemotron4Indexer.loss`` with ``_target`` and ``_divergence``) follows
 # ``compute_gqa_dsa_indexer_loss`` of Megatron-LM at commit a3ce7355d88bbcf97de59f959c2daf112c275e71:
 # https://github.com/NVIDIA/Megatron-LM/blob/a3ce7355d88bbcf97de59f959c2daf112c275e71/megatron/core/transformer/experimental_attention_variant/dsa_gqa.py
 # Copyright (c) 2026, NVIDIA CORPORATION, under the BSD 3-Clause license of that repository's LICENSE file.

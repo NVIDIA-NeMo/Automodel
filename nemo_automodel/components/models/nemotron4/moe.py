@@ -1,5 +1,8 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Provenance: follows the model's reference implementation by its authors (Apache License 2.0, Copyright NVIDIA
+# Corporation and the HuggingFace Inc. team), not published yet; the URL and revision are added when it is.
 
 """Feed-forward modules of Nemotron 4: the clamped ReLU² MLP and the latent shortcut MoE."""
 
