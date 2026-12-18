@@ -11,6 +11,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+#
+# Provenance: the vision tower and the multimodal projector follow the Pixtral encoder and the Mistral3 projector of
+# Hugging Face Transformers at tag v5.22.2, commit 6d195c6262a0ac2ef44f7b9a308617562286ff45:
+# https://github.com/huggingface/transformers/blob/6d195c6262a0ac2ef44f7b9a308617562286ff45/src/transformers/models/pixtral/modeling_pixtral.py
+# (``PixtralVisionModel``, its layers and its rotary embedding), Copyright 2024 Mistral and the HuggingFace Inc. team;
+# https://github.com/huggingface/transformers/blob/6d195c6262a0ac2ef44f7b9a308617562286ff45/src/transformers/models/mistral3/modeling_mistral3.py
+# (``Mistral3PatchMerger``, ``Mistral3MultiModalProjector``), Copyright 2025 HuggingFace Inc. team.
+# Both files are under the Apache License 2.0.
 
 """Vision tower and multimodal projector of Nemotron 4, and the placement of image features in the token rows.
 
