@@ -74,6 +74,13 @@ def _mistral_large4_vlm_config() -> PretrainedConfig:
     return _helper("tests.unit_tests.models.mistral_large4.math_reference:tiny_config")(vision_config=asdict(vision))
 
 
+def _nemochonk_config() -> PretrainedConfig:
+    from nemo_automodel.components.models.nemochonk.config import NemoChonkConfig, config_dict_from_params
+
+    params = _helper("tests.unit_tests.models.nemochonk.test_nemochonk:tiny_params")()
+    return NemoChonkConfig(**config_dict_from_params(params))
+
+
 def _registry_config(model_type: str, **kwargs: object) -> PretrainedConfig:
     module, name = _CUSTOM_CONFIG_REGISTRATIONS[model_type]
     return getattr(importlib.import_module(module), name)(**kwargs)
@@ -139,6 +146,7 @@ _CONFIGS: dict[str, Callable[[], PretrainedConfig]] = {
     "Nemotron4ForConditionalGeneration": lambda: _registry_config(
         "nemotron4", text_config=_helper("tests.unit_tests.models.nemotron4.test_nemotron4_model:tiny_text_config")()
     ),
+    "NemoChonkForCausalLM": _nemochonk_config,
     "NemotronHForCausalLM": NemotronHConfig,
     "NemotronParseForConditionalGeneration": _nemotron_parse_config,
     "Qwen3_8_FlashNextForConditionalGeneration": lambda: _helper(
@@ -168,6 +176,7 @@ _BUILD_KWARGS: dict[str, Callable[[], dict[str, object]]] = {
     "MuseSpark1xOmniForCausalLM": lambda: {"backend": BackendConfig(linear="torch")},
     # Nemotron Shortcut runs sparse attention on sdpa or fa4; the default backend on a GPU selects te.
     "Nemotron4ForConditionalGeneration": lambda: {"backend": BackendConfig(attn="sdpa")},
+    "NemoChonkForCausalLM": lambda: {"backend": BackendConfig(attn="sdpa")},
     # The HF state-dict adapter expects the released checkpoint's single PLE layer.
     "Qwen3_8_FlashNextForConditionalGeneration": lambda: {"backend": BackendConfig(enable_hf_state_dict_adapter=False)},
 }
