@@ -1657,7 +1657,18 @@ def test_context_parallel_ranks_reproduce_the_packed_rows(
         return F.cross_entropy(logits.flatten(0, 1), targets.flatten(), ignore_index=-100, reduction="sum")
 
     one = model(input_ids, seq_lens=seq_lens, seq_lens_padded=seq_lens_padded).logits
-    one_gradients = torch.autograd.grad(loss_of(one, labels), parameters, allow_unused=True)
+    one_gradients = torch.autograd.grad(loss_of(one, labels), parameters, allow_unused=True, retain_graph=True)
+    # A gradient is a sum over the tokens, and FP32 rounds it at the size of its terms. The terms of a read
+    # logit cancel (270 times for the one of block 1 with 64 keys per query), so its gradient carries a
+    # rounding error far above 1e-4 of its own size.
+    term_sizes = [torch.zeros_like(parameter) for parameter in parameters]
+    if not is_defect:
+        token_losses = F.cross_entropy(one.flatten(0, 1), labels.flatten(), ignore_index=-100, reduction="none")
+        for token_loss in token_losses[labels.flatten() != -100]:
+            terms = torch.autograd.grad(token_loss, parameters, allow_unused=True, retain_graph=True)
+            for size, term in zip(term_sizes, terms, strict=True):
+                if term is not None:
+                    size += term.abs()
 
     ranks = _RankThreads(cp_size)
     monkeypatch.setattr(
@@ -1700,7 +1711,8 @@ def test_context_parallel_ranks_reproduce_the_packed_rows(
             if reference is None:
                 continue
             summed = sum(result[1 + index] for result in results if result[1 + index] is not None)
-            assert (summed - reference).norm() <= 1e-4 * reference.norm(), index
+            rounding = 16 * torch.finfo(torch.float32).eps * term_sizes[index].norm()
+            assert (summed - reference).norm() <= 1e-4 * reference.norm() + rounding, index
 
 
 def test_context_parallelism_rejects_what_it_would_compute_wrongly(monkeypatch: pytest.MonkeyPatch) -> None:
