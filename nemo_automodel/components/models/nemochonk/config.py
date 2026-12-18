@@ -416,7 +416,8 @@ def config_dict_from_params(params: NemoChonkParams) -> NemoChonkConfigDict:
         model dtype with the stored BF16 weights.
 
     Raises:
-        ValueError: If a field is unknown or missing, or two fields contradict each other.
+        ValueError: If a field is unknown, a required field is missing, or two fields contradict each other.
+        KeyError: If a mapped field is missing.
         NotImplementedError: If a field holds a value this implementation does not run.
     """
     _reject_unknown("", params, frozenset(NemoChonkParams.__annotations__))

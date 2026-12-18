@@ -582,7 +582,7 @@ class Nemotron4Attention(nn.Module):
             if cp is not None:
                 raise NotImplementedError(
                     "The Nemotron Shortcut indexer loss (indexer_loss_coeff) is not implemented with context "
-                    "parallelism: its target sums the attention weights of all heads, which the ranks share out"
+                    "parallelism"
                 )
             loss_query, loss_key = query.detach(), key.detach()
         # ``first`` is the place of the local queries in the rows of ``keys`` tokens that hold the keys.

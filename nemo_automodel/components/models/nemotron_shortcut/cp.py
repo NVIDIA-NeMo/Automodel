@@ -1,15 +1,15 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Context parallelism for Nemotron Shortcut: contiguous token shards, sequence mixers run over heads.
+"""Context parallelism for Nemotron Shortcut: contiguous token shards, sequence mixers on each rank's own tokens.
 
 Rank ``r`` of the context-parallel group holds the tokens ``[r * local, (r + 1) * local)`` of every row. Everything
 that works token by token (projections, norms, the wide residual, the experts, the head) runs on the local tokens.
 The three operations that couple tokens get their inputs from the other ranks:
 
-- the GDP recurrence runs on the whole row for ``heads / cp_size`` heads per rank: an all-to-all turns
-  [local tokens, all heads] into [all tokens, local heads] before the kernel and back after it, so the kernel
-  and the document resets are those of one device;
+- the GDP recurrence runs on each rank's own tokens with all heads: every rank summarizes its slice as a map on
+  the incoming state, one exchange hands the maps around, and each rank composes those of the ranks before it
+  into the state its slice starts from;
 - softmax attention and its indexer keep the local queries and gather the keys and values of the whole rows
   from every rank, so their work per rank is [local tokens, row];
 - the causal convolution reads the last ``kernel - 1`` tokens of the rank before it.
