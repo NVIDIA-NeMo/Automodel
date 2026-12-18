@@ -463,6 +463,11 @@ MODEL_ARCH_MAPPING = OrderedDict(
         ),
         ("PraxisPolicy", ("nemo_automodel.components.models.praxis.model", "PraxisPolicy")),
         ("DoryForCausalLM", ("nemo_automodel.components.models.dory.model", "DoryForCausalLM")),
+        (
+            "Nemotron4ForConditionalGeneration",
+            ("nemo_automodel.components.models.nemotron_shortcut.model", "Nemotron4ForConditionalGeneration"),
+        ),
+        ("NemoChonkForCausalLM", ("nemo_automodel.components.models.nemochonk.model", "NemoChonkForCausalLM")),
     ]
 )
 
@@ -472,6 +477,9 @@ MODEL_ARCH_MAPPING = OrderedDict(
 # AutoConfig.from_pretrained can resolve them without trust_remote_code.
 _CUSTOM_CONFIG_REGISTRATIONS: Dict[str, Tuple[str, str]] = {
     "ergo": ("nemo_automodel.components.models.ergo.config", "ErgoConfig"),
+    "nemotron4": ("nemo_automodel.components.models.nemotron_shortcut.config", "Nemotron4Config"),
+    "nemotron4_text": ("nemo_automodel.components.models.nemotron_shortcut.config", "Nemotron4TextConfig"),
+    "nemochonk": ("nemo_automodel.components.models.nemochonk.config", "NemoChonkConfig"),
     "d1_omni": ("nemo_automodel.components.models.d1.config", "D1OmniConfig"),
     "step5": ("nemo_automodel.components.models.step5.configuration", "Step5Config"),
     "step5_vl": ("nemo_automodel.components.models.step5.configuration", "Step5VLConfig"),
@@ -555,6 +563,12 @@ _CUSTOM_CONFIG_REGISTRATIONS: Dict[str, Tuple[str, str]] = {
     "step3p5": ("nemo_automodel.components.models.step3p7.configuration_step3p7", "Step3p7TextConfig"),
     "step3p5v": ("nemo_automodel.components.models.step3p7.configuration_step3p7", "Step3p5VConfig"),
     "step3p7": ("nemo_automodel.components.models.step3p7.configuration_step3p7", "Step3p7Config"),
+}
+
+# File of a release that ships no config.json → function ``(path of that file) -> config.json text``. The
+# function belongs to the model that owns the layout and rejects a file of that name from another model.
+_RELEASE_CONFIG_BUILDERS: dict[str, tuple[str, str]] = {
+    "params.json": ("nemo_automodel.components.models.nemochonk.config", "config_json_from_release"),
 }
 
 # Checkpoint model_type to local image/text processor implementation.
