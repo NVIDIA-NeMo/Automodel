@@ -1279,3 +1279,31 @@ def test_make_agent_chat_dataset_pickle_roundtrip(monkeypatch):
     restored = pickle.loads(pickle.dumps(ds))  # noqa: S301
     assert len(restored) == len(ds)
     assert restored[0] == ds[0]
+
+
+@pytest.mark.parametrize("mask_generation_prompt", [False, True])
+def test_make_agent_chat_dataset_forwards_mask_generation_prompt(monkeypatch, mask_generation_prompt):
+    rows = [
+        {
+            "id": 0,
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "ok"},
+            ],
+        }
+    ]
+    captured = {}
+
+    def fake_format_chat_template(**kwargs):
+        captured.update(kwargs)
+        return {"input_ids": [1], "labels": [1]}
+
+    monkeypatch.setattr(agent_chat, "load_dataset", lambda *args, **kwargs: rows)
+    monkeypatch.setattr(agent_chat, "format_chat_template", fake_format_chat_template)
+    ds = agent_chat.make_agent_chat_dataset(
+        tokenizer=_PicklableChatTokenizer(),
+        dataset_name="dummy/agent",
+        mask_generation_prompt=mask_generation_prompt,
+    )
+    ds[0]
+    assert captured["mask_generation_prompt"] is mask_generation_prompt

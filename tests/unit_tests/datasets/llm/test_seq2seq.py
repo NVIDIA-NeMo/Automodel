@@ -239,3 +239,24 @@ def test_make_seq2seq_dataset_pickle_roundtrip():
     restored = pickle.loads(pickle.dumps(ds))  # noqa: S301
     assert len(restored) == len(ds)
     assert restored[0] == ds[0]
+
+
+@pytest.mark.parametrize("truncation", [True, False])
+def test_make_seq2seq_dataset_forwards_keys_and_truncation(truncation):
+    tok = DummyTokenizer()
+    ds = make_seq2seq_dataset(
+        tok,
+        seq_length=2,
+        source_template=None,
+        source_key="question",
+        target_key="answers",
+        truncation=truncation,
+    )
+    sample = ds[0]
+    id_to_tok = {idx: t for t, idx in tok._vocab.items()}
+
+    # The source comes from ``source_key`` and the target from ``target_key``;
+    # ``truncation`` decides whether the source is cut to ``seq_length``.
+    expected_source = ["shape", "of"] if truncation else ["shape", "of", "Earth", "</s>"]
+    assert [id_to_tok[i] for i in sample["input_ids"]] == expected_source
+    assert [id_to_tok[i] for i in sample["labels"]] == ["round", "</s>"]
