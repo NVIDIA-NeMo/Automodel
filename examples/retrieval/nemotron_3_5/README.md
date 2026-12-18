@@ -19,7 +19,7 @@ model cards for the released models' training methods and data sources.
 
 Follow the [installation guide](../../../docs/guides/installation.mdx), including
 vision dependencies, Transformer Engine, and FlashAttention 2. The launch command
-below uses eight NVIDIA GPUs with BF16 support on one node. Memory requirements
+below uses 8 NVIDIA GPUs with BF16 support on 1 node. Memory requirements
 depend on the model and document lengths.
 
 The configurations load the released Hugging Face checkpoints directly, including
@@ -80,7 +80,7 @@ advancing steps. The final checkpoint contains the model in `model/consolidated`
 ## Adjust Memory and Distributed Training
 
 The configurations set `reshard_after_forward: true` to reduce peak memory on an
-eight-GPU node. FSDP2 reshards each layer after its forward pass, at the cost of
+8-GPU node. FSDP2 reshards each layer after its forward pass, at the cost of
 additional parameter all-gathers during recomputation. If your GPUs have enough
 memory, setting this option to `false` can reduce communication overhead.
 

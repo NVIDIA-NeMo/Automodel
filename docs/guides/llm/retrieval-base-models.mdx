@@ -5,7 +5,7 @@ slug: recipes-e2e-examples/retrieval-base-models
 ---
 
 Use the examples on this page to adapt a language or vision-language checkpoint
-for retrieval. The starting checkpoint supplies the backbone weights; training
+for retrieval with NeMo AutoModel. The starting checkpoint supplies the backbone weights. Training
 produces a custom embedding model or reranker for your data.
 
 To find released retrieval checkpoints, refer to [Embedding Models](/model-coverage/embedding-models/overview)
@@ -23,7 +23,7 @@ Install these dependencies before launching training.
 Accept the access terms for the selected Hugging Face checkpoint and authenticate
 your environment. Use the [retrieval fine-tuning guide](/recipes-e2e-examples/retrieval-finetune)
 for batch sizes, validation, checkpointing, and export. The commands below launch
-on 8 GPUs; check memory use for your configuration.
+on 8 GPUs. Check memory use for your configuration.
 
 ## Train from Llama
 
@@ -80,7 +80,7 @@ NVIDIA checkpoint is a different initialization.
 The examples below initialize from
 [`mistralai/Ministral-3-3B-Instruct-2512-BF16`](https://huggingface.co/mistralai/Ministral-3-3B-Instruct-2512-BF16).
 This vision-language checkpoint combines a Ministral language model with a
-Pixtral vision encoder. The text example extracts the language model; the
+Pixtral vision encoder. The text example extracts the language model. The
 multimodal examples retain the vision encoder.
 
 Choose an example according to your document inputs:
