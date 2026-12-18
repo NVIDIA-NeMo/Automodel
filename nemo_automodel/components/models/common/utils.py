@@ -809,6 +809,13 @@ class BackendConfig:
             so each pass is one fused kernel instead of the eager per-chunk cast/multiply/
             cast/slice-assign loop. Same lazy once-per-process pattern as ``compile_situ``;
             numerics are allclose to eager but not bitwise-identical.
+        compile_nvfp4_dequant: torch.compile the dequantization of NVFP4-resident expert weights
+            (``peft.expert_weight_format: nvfp4``; ``GroupedExperts`` / ``GroupedExpertsDeepEP``) that the
+            grouped GEMMs run in every forward and backward pass: on CUDA the gather, scaling, cast and
+            write are one fused kernel instead of the eager loop's five passes and a copy. Static shapes
+            over fixed-size pieces, so the number of compilations does not grow with the weight shapes; a
+            weight stack under 2**21 blocks of 16 values keeps the loop. Same lazy once-per-process
+            pattern as ``compile_situ``; numerics are bitwise-identical to eager.
         cp_query_layout: Which global query positions each context-parallel rank owns for models
             whose attention gathers K/V inside the model (GLM-5.x DSA). ``"contiguous"`` (default):
             rank r keeps tokens ``[r * T/cp, (r + 1) * T/cp)``. ``"head_tail"``: the sequence is cut
@@ -914,6 +921,10 @@ class BackendConfig:
     # all MoE expert modules), same lazy once-per-process pattern as compile_situ. Numerics
     # are allclose to eager, not bitwise-identical. Default False.
     compile_router_weight: bool = False
+    # When True, torch.compile the on-the-fly dequantization of NVFP4-resident expert weights
+    # (peft.expert_weight_format: nvfp4) on CUDA, same lazy once-per-process pattern as compile_situ.
+    # Numerics are bitwise-identical to eager. Default False.
+    compile_nvfp4_dequant: bool = False
     # Model-owned CP (GLM-5.x DSA): "contiguous" query shard per rank, or "head_tail" (rank r keeps
     # chunks r and 2cp-1-r of 2cp) to balance the indexer's causal work. Default "contiguous".
     cp_query_layout: Literal["contiguous", "head_tail"] = "contiguous"

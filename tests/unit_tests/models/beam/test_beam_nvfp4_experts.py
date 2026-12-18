@@ -16,12 +16,15 @@
 
 import copy
 import re
+from unittest.mock import Mock
 
 import pytest
 import torch
+from torch.distributed.checkpoint.api import CheckpointException
 
 from nemo_automodel.components._peft.lora import patch_moe_module
 from nemo_automodel.components._peft.lora_experts_nvfp4 import GroupedExpertsLoRANVFP4
+from nemo_automodel.components.checkpoint import checkpointing
 from nemo_automodel.components.checkpoint.checkpointing import (
     Checkpointer,
     _get_hf_safetensors_reference_path,
@@ -420,15 +423,16 @@ def test_from_hf_skips_rebuild_of_destinations_loaded_in_place(beam_config, nvfp
             _assert_same_bytes(model.state_dict()[key], value, key)  # written through the views
 
 
-@pytest.mark.parametrize("route", ["dcp", "full_cpu"])
+@pytest.mark.parametrize("route", ["dcp_quantized_config", "dcp_quantized_config_one_rank"])
 @pytest.mark.parametrize("lora", [False, True])
 def test_checkpointer_loads_nvfp4_experts_through_the_base_load(
     beam_config, nvfp4_checkpoint, tmp_path, monkeypatch, route, lora
 ):
     """The standard base load fills the packed experts (and everything else) from a ModelOpt NVFP4 checkpoint.
 
-    The model's config declares the checkpoint's quantization. ``dcp``: the low-memory DCP path (several
-    ranks). ``full_cpu``: the one-rank full-state conversion.
+    The model's config declares the checkpoint's quantization. ``dcp_quantized_config``: the low-memory DCP
+    path (several ranks). ``dcp_quantized_config_one_rank``: that checkpoint on one rank, which must not read
+    and convert the whole checkpoint in host memory.
     """
     from safetensors.torch import save_file
 
@@ -439,8 +443,10 @@ def test_checkpointer_loads_nvfp4_experts_through_the_base_load(
     model = _nvfp4_model(beam_config, lora=lora)
     # The loader compares the checkpoint's expert tensors with what the model built for them.
     validate_checkpoint_tensors(str(checkpoint_dir), model.state_dict_adapter.expected_expert_tensors())
-    if route == "dcp":
+    if route == "dcp_quantized_config":
         monkeypatch.setenv("WORLD_SIZE", "8")
+    full_cpu_read = Mock()
+    monkeypatch.setattr(checkpointing, "_load_hf_checkpoint_preserving_dtype", full_cpu_read)
     _materialize(model)
     checkpointer = Checkpointer(
         CheckpointingConfig(
@@ -460,6 +466,7 @@ def test_checkpointer_loads_nvfp4_experts_through_the_base_load(
 
     checkpointer.load_model(model, model_path=str(checkpoint_dir), is_init_step=True)
 
+    full_cpu_read.assert_not_called()
     _assert_packed_dtypes(model)
     loaded = model.state_dict()
     for key, value in _expected_packed(parts, beam_config).items():
@@ -505,8 +512,8 @@ def test_base_load_refuses_a_floating_point_checkpoint(beam_config, tmp_path):
     # The check that runs before the load reports the block scales the config promises.
     with pytest.raises(ValueError, match="144 of 216 tensors the model expects are not in the checkpoint"):
         validate_checkpoint_tensors(str(checkpoint_dir), model.state_dict_adapter.expected_expert_tensors())
-    # The load itself refuses as well: the block scales of the packed weights are not in the checkpoint.
-    with pytest.raises(RuntimeError, match="NVFP4 expert tensors missing from checkpoint"):
+    # The load itself refuses as well. DCP wraps the planner's shape check in a BaseException subclass.
+    with pytest.raises(CheckpointException, match=r"Size mismatch.*\.experts\.\d+\.(gate|up|down)_proj\.weight"):
         checkpointer.load_model(model, model_path=str(checkpoint_dir), is_init_step=True)
 
 

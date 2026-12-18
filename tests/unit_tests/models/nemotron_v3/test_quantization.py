@@ -14,11 +14,16 @@
 
 """Frozen mixed-precision Lightning projections and their LoRA gradients."""
 
+from pathlib import Path
+from unittest.mock import Mock
+
 import pytest
 import torch
+from safetensors.torch import save_file
 from torch import nn
 
 from nemo_automodel.components._peft.lora import patch_linear_module
+from nemo_automodel.components.checkpoint import checkpointing
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.nemotron_v3.model import NemotronHForCausalLM
 from nemo_automodel.components.models.nemotron_v3.quantization import ModelOptLinear
@@ -28,6 +33,7 @@ from nemo_automodel.components.moe.quantized_experts import (
     GroupedExpertsDeepEPNVFP4,
     GroupedExpertsNVFP4,
     packed_expert_parameters,
+    prepare_nvfp4_expert_load,
 )
 from tests.unit_tests.models.nemotron_v3.test_nemotron_v3_model import MockNemotronV3Config
 
@@ -159,3 +165,100 @@ def test_unrelated_linear_with_packed_parameter_names_remains_dense() -> None:
     assert not packed_expert_parameters(linear)
     patched = patch_linear_module(linear, dim=2, alpha=2, use_triton=False)
     torch.testing.assert_close(patched.materialize_effective_weight(), linear.weight)
+
+
+def _lightning_config() -> MockNemotronV3Config:
+    """A Mamba layer and an MoE layer with the quantization declaration of the Lightning release."""
+    fp8 = {"dynamic": False, "num_bits": 8, "type": "float"}
+    fp8_targets = [f"backbone.layers.0.mixer.{proj}" for proj in ("in_proj", "out_proj")]
+    experts = [f"experts.{expert}" for expert in range(4)] + ["shared_experts"]
+    w4_targets = ["lm_head"] + [
+        f"backbone.layers.1.mixer.{module}.{proj}" for module in experts for proj in ("up_proj", "down_proj")
+    ]
+    return MockNemotronV3Config(
+        layers_block_type=["mamba", "moe"],
+        vocab_size=64,
+        quantization_config={
+            "quant_method": "modelopt",
+            "quant_algo": "MIXED_PRECISION",
+            "quantized_layers": dict.fromkeys(fp8_targets, {"quant_algo": "FP8"})
+            | dict.fromkeys(w4_targets, {"quant_algo": "W4A16_NVFP4", "group_size": 16}),
+            "kv_cache_scheme": fp8,
+            "config_groups": {
+                "fp8": {"weights": fp8, "input_activations": fp8, "targets": fp8_targets},
+                "packed": {
+                    "weights": {"dynamic": False, "num_bits": 4, "type": "float", "group_size": 16},
+                    "targets": w4_targets,
+                },
+            },
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        pytest.param("cpu", marks=pytest.mark.cpu_only),
+        pytest.param(
+            "cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for GPU storage")
+        ),
+    ],
+)
+def test_one_rank_base_load_fills_the_packed_model_without_a_full_cpu_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, device: str
+) -> None:
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    full_cpu_read = Mock()
+    monkeypatch.setattr(checkpointing, "_load_hf_checkpoint_preserving_dtype", full_cpu_read)
+    backend = BackendConfig(attn="sdpa", linear="torch", rms_norm="torch", experts="torch_mm", dispatcher="torch")
+    with torch.device("meta"):
+        model = NemotronHForCausalLM(_lightning_config(), backend=backend)
+        prepare_nvfp4_expert_load(model)
+    checkpointing.to_empty_parameters_only(model, device=torch.device(device))
+    for module in model.modules():
+        for name, buffer in module.named_buffers(recurse=False):
+            setattr(module, name, torch.zeros_like(buffer, device=device))
+
+    # Give every checkpoint tensor bytes of its own; the E4M3 codes below 100 are finite and not NaN.
+    generator = torch.Generator().manual_seed(0)
+    checkpoint: dict[str, torch.Tensor] = {}
+    for key, tensor in model.state_dict_adapter.to_hf(model.state_dict(), for_checkpoint_load=True).items():
+        if tensor.dtype in (torch.uint8, torch.float8_e4m3fn):
+            codes = torch.randint(0, 100, tensor.shape, dtype=torch.uint8, generator=generator)
+            checkpoint[key] = codes.view(tensor.dtype)
+        else:
+            checkpoint[key] = torch.rand(tensor.shape, generator=generator).add(0.5).to(tensor.dtype)
+    save_file(checkpoint, tmp_path / "model.safetensors")
+    with torch.no_grad():
+        for tensor in model.state_dict().values():
+            tensor.zero_()
+
+    checkpointer = checkpointing.CheckpointingConfig(save_consolidated=False).build(0, 0, 0)
+    try:
+        checkpointer.load_model(model, str(tmp_path), is_init_step=True)
+    finally:
+        checkpointer.close()
+
+    full_cpu_read.assert_not_called()
+    expected: dict[str, torch.Tensor] = {}
+    for native, projection, rows in (("gate_and_up_projs", "up_proj", 128), ("down_projs", "down_proj", 256)):
+        grouped = f"model.layers.1.mixer.experts.{native}"
+        sources = [f"backbone.layers.1.mixer.experts.{expert}.{projection}" for expert in range(4)]
+        expected[f"{grouped}_nvfp4"] = torch.stack([checkpoint.pop(f"{source}.weight") for source in sources])
+        expected[f"{grouped}_scales"] = torch.stack([checkpoint.pop(f"{source}.weight_scale") for source in sources])
+        # The checkpoint has one scalar per expert and projection, the model one value per output row.
+        scalars = torch.stack([checkpoint.pop(f"{source}.weight_scale_2") for source in sources])
+        expected[f"{grouped}_global"] = scalars[:, None].expand(4, rows).contiguous()
+    renamed = {"backbone.embeddings.weight": "model.embed_tokens.weight", "backbone.norm_f.weight": "model.norm.weight"}
+    for key, tensor in checkpoint.items():
+        native_key = renamed.get(key, key.replace("backbone.", "model.", 1))
+        for name in ("A_log", "D", "dt_bias"):
+            native_key = native_key.replace(f".mixer.{name}", f".mixer._fp32_params.{name}")
+        expected[native_key] = tensor
+    loaded = model.state_dict()
+    assert set(loaded) == set(expected)
+    for key, tensor in expected.items():
+        assert loaded[key].dtype == tensor.dtype, key
+        assert loaded[key].shape == tensor.shape, key
+        # Compare bytes: E4M3 tensors have no equality operator.
+        assert torch.equal(loaded[key].cpu().reshape(-1).view(torch.uint8), tensor.reshape(-1).view(torch.uint8)), key

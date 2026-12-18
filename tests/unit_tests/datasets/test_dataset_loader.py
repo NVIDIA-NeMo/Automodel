@@ -625,7 +625,7 @@ def test_packing_output_format_selects_the_loader_format(strategy, output_format
     assert DataloaderConfig(dataset_config=StaticDatasetConfig([]), packing=packing).output_format == expected
 
 
-def test_neat_packing_next_to_the_thd_collater_is_still_set_up_as_thd():
+def test_neat_packing_next_to_the_thd_collater_reports_the_batches_it_emits():
     # The shape of examples/llm_finetune/kimi/kimi_linear_48b_a3b_hellaswag.yaml.
     target = "nemo_automodel.components.datasets.utils.packed_sequence_thd_collater"
     config = RecipeConfig(
@@ -641,13 +641,28 @@ def test_neat_packing_next_to_the_thd_collater_is_still_set_up_as_thd():
         )
     ).dataloader
     assert isinstance(config.packing, NeatPackingConfig)
-    assert config.output_format == "thd"
+    assert config.output_format == "batched"
 
 
 @pytest.mark.parametrize("strategy", ["thd", "neat"])
 def test_packing_rejects_an_unknown_output_format(strategy):
     with pytest.raises(ValueError, match="output_format must be batched or thd"):
         make_packing_config(strategy, {"packed_sequence_size": 8, "output_format": "neat"})
+
+
+@pytest.mark.parametrize(("strategy", "output_format"), [("thd", "batched"), ("neat", "thd")])
+def test_prepacked_data_rejects_an_output_format(strategy, output_format):
+    settings = {"packed_sequence_size": 8, "prepacked": True}
+    assert make_packing_config(strategy, settings).prepacked
+    with pytest.raises(ValueError, match="output_format does not apply to prepacked data"):
+        make_packing_config(strategy, settings | {"output_format": output_format})
+
+
+def test_prepacked_thd_data_without_a_collate_fn_reports_thd():
+    # The rows carry seq_lens whichever collater batches them.
+    packing = make_packing_config("thd", {"packed_sequence_size": 8, "prepacked": True})
+    config = DataloaderConfig(dataset_config=StaticDatasetConfig([]), packing=packing)
+    assert config.collate_fn is None and config.output_format == "thd"
 
 
 def test_neat_packs_in_thd_format_reject_what_the_format_cannot_carry():
