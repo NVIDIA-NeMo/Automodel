@@ -12,11 +12,10 @@
 from __future__ import annotations
 
 import os
-from typing import Literal, Required, TypeAlias, TypedDict, Unpack
+from typing import Literal, Required, TypeAlias, TypedDict
 
 import numpy as np
 from mistral_common.protocol.instruct.chunk import ImageChunk, ImageURLChunk
-from mistral_common.protocol.instruct.validator import ValidationMode
 from mistral_common.tokens.tokenizers.image import (
     DATASET_MEAN,
     DATASET_STD,
@@ -28,7 +27,6 @@ from mistral_common.tokens.tokenizers.image import (
 )
 from PIL import Image
 from transformers.tokenization_utils_base import BatchEncoding
-from transformers.utils import PaddingStrategy, TensorType
 
 from nemo_automodel._transformers.tokenization.tokenization_mistral_common import MistralCommonBackend
 from nemo_automodel.shared.import_utils import safe_import
@@ -55,49 +53,6 @@ class NemoChonkChatMessage(TypedDict):
 
 
 NemoChonkConversation: TypeAlias = list[NemoChonkChatMessage]
-
-
-class NemoChonkTokenizerOptions(TypedDict, total=False):
-    """Constructor options of ``MistralCommonBackend``, passed through unchanged."""
-
-    mode: str | ValidationMode
-    model_max_length: int
-    padding_side: str
-    truncation_side: str
-    model_input_names: list[str] | None
-    clean_up_tokenization_spaces: bool
-
-
-class NemoChonkLoadOptions(NemoChonkTokenizerOptions, total=False):
-    """Loading options of ``MistralCommonBackend.from_pretrained``, passed through unchanged."""
-
-    cache_dir: str | os.PathLike[str] | None
-    force_download: bool
-    local_files_only: bool
-    token: str | bool | None
-    revision: str
-
-
-class NemoChonkCollatorOptions(TypedDict, total=False):
-    """What the shared VLM collator passes as ``processor_kwargs``."""
-
-    padding: bool | str | PaddingStrategy
-    truncation: bool
-    max_length: int | None
-
-
-class NemoChonkTemplateOptions(TypedDict, total=False):
-    """Options of ``MistralCommonBackend.apply_chat_template``, passed through unchanged."""
-
-    add_generation_prompt: bool
-    continue_final_message: bool
-    tokenize: bool
-    padding: bool | str | PaddingStrategy
-    truncation: bool
-    max_length: int | None
-    return_tensors: str | TensorType | None
-    return_dict: bool
-    processor_kwargs: NemoChonkCollatorOptions | None
 
 
 class _AreaImageEncoder(ImageEncoder):
@@ -139,58 +94,52 @@ class NemoChonkProcessor(MistralCommonBackend):
     reasoning_effort: ReasoningEffort | None = None
     empty_thinking_block: bool = False
 
-    def __init__(
-        self, tokenizer_path: str | os.PathLike[str], **tokenizer_options: Unpack[NemoChonkTokenizerOptions]
-    ) -> None:
-        """Load ``tekken.json`` and install the checkpoint's image rule.
+    @classmethod
+    def from_pretrained(
+        cls,
+        pretrained_model_name_or_path: str | os.PathLike[str],
+        mode: Literal["test", "finetuning"] = "test",
+        reasoning_effort: ReasoningEffort | None = None,
+        empty_thinking_block: bool = False,
+    ) -> NemoChonkProcessor:
+        """Load the tokenizer of a NemoChonk checkpoint, install its image rule and set how chats are rendered.
 
         Args:
-            tokenizer_path: Path of the tokenizer file.
-            **tokenizer_options: Constructor options of ``MistralCommonBackend``.
+            pretrained_model_name_or_path: Checkpoint directory or Hugging Face repository with ``tekken.json``.
+            mode: Validation mode of the tokenizer library; ``finetuning`` accepts chats that end with a reply.
+            reasoning_effort: Effort written into the model settings of every chat. ``None`` leaves the default
+                of ``tekken.json``.
+            empty_thinking_block: Whether every assistant turn opens with an empty thinking block.
+
+        Returns:
+            The processor.
         """
-        super().__init__(tokenizer_path, **tokenizer_options)
-        instruct_tokenizer = self.tokenizer.instruct_tokenizer
+        processor = super().from_pretrained(pretrained_model_name_or_path, mode=mode)
+        processor.reasoning_effort = reasoning_effort
+        processor.empty_thinking_block = empty_thinking_block
+        instruct_tokenizer = processor.tokenizer.instruct_tokenizer
         library_encoder = instruct_tokenizer.image_encoder
         if library_encoder is not None:
             instruct_tokenizer.image_encoder = _AreaImageEncoder(
                 library_encoder.image_config, library_encoder.special_ids
             )
-
-    @classmethod
-    def from_pretrained(
-        cls,
-        pretrained_model_name_or_path: str | os.PathLike[str],
-        reasoning_effort: ReasoningEffort | None = None,
-        empty_thinking_block: bool = False,
-        **load_options: Unpack[NemoChonkLoadOptions],
-    ) -> NemoChonkProcessor:
-        """Load the tokenizer of a NemoChonk checkpoint and set how chats are rendered.
-
-        Args:
-            pretrained_model_name_or_path: Checkpoint directory or Hugging Face repository with ``tekken.json``.
-            reasoning_effort: Effort written into the model settings of every chat. ``None`` leaves the default
-                of ``tekken.json``.
-            empty_thinking_block: Whether every assistant turn opens with an empty thinking block.
-            **load_options: Loading options of ``MistralCommonBackend.from_pretrained``.
-
-        Returns:
-            The processor.
-        """
-        processor = super().from_pretrained(pretrained_model_name_or_path, **load_options)
-        processor.reasoning_effort = reasoning_effort
-        processor.empty_thinking_block = empty_thinking_block
         return processor
 
     def apply_chat_template(
         self,
         conversation: NemoChonkConversation | list[NemoChonkConversation],
-        **template_options: Unpack[NemoChonkTemplateOptions],
+        *,
+        tokenize: bool = True,
+        return_dict: bool = True,
+        return_tensors: str | None = None,
     ) -> str | list[int] | list[str] | list[list[int]] | BatchEncoding:
         """Render chats as ``MistralCommonBackend`` does, with this processor's effort and thinking block.
 
         Args:
             conversation: One chat or a batch of chats.
-            **template_options: Options of ``MistralCommonBackend.apply_chat_template``.
+            tokenize: Whether to return token IDs instead of text.
+            return_dict: Whether to return the encoding with its pixels instead of the token IDs alone.
+            return_tensors: ``"pt"`` for tensors, ``None`` for lists.
 
         Returns:
             What ``MistralCommonBackend.apply_chat_template`` returns for these options.
@@ -199,10 +148,13 @@ class NemoChonkProcessor(MistralCommonBackend):
         chats = conversation if batched else [conversation]
         if self.empty_thinking_block:
             chats = [[self._with_empty_thinking_block(message) for message in chat] for chat in chats]
-        if self.reasoning_effort is None:
-            return super().apply_chat_template(chats if batched else chats[0], **template_options)
+        effort = {} if self.reasoning_effort is None else {"reasoning_effort": self.reasoning_effort}
         return super().apply_chat_template(
-            chats if batched else chats[0], reasoning_effort=self.reasoning_effort, **template_options
+            chats if batched else chats[0],
+            tokenize=tokenize,
+            return_dict=return_dict,
+            return_tensors=return_tensors,
+            **effort,
         )
 
     @staticmethod
