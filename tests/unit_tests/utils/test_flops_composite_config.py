@@ -13,7 +13,22 @@
 # limitations under the License.
 
 import pytest
-from transformers import LlamaConfig, Mistral3Config, MistralConfig, PretrainedConfig, Qwen3VLConfig
+from transformers import (
+    Cohere2Config,
+    CohereConfig,
+    Gemma2Config,
+    Gemma3TextConfig,
+    GemmaConfig,
+    GraniteConfig,
+    LlamaConfig,
+    Mistral3Config,
+    MistralConfig,
+    Olmo2Config,
+    Phi3Config,
+    PretrainedConfig,
+    Qwen3VLConfig,
+    SeedOssConfig,
+)
 
 from nemo_automodel.components.models.mistral3.model import Ministral3Config
 from nemo_automodel.components.models.mistral4.configuration import Mistral4Config
@@ -102,3 +117,46 @@ def test_mistral3_with_mla_text_backbone_keeps_mla_formula() -> None:
     formula = get_flops_formula_for_hf_config(config)
     assert formula is mla_moe_flops
     assert formula(config, gbs=1, seq_len=128) == mla_moe_flops(config.text_config, gbs=1, seq_len=128)
+
+
+_GATED_DENSE = dict(
+    hidden_size=2048,
+    num_hidden_layers=4,
+    num_attention_heads=16,
+    num_key_value_heads=4,
+    vocab_size=32000,
+)
+
+_GATED_DENSE_CONFIGS = [
+    pytest.param(lambda **kw: GemmaConfig(**_GATED_DENSE, head_dim=256, **kw), id="gemma"),
+    pytest.param(lambda **kw: Gemma2Config(**_GATED_DENSE, head_dim=256, **kw), id="gemma2"),
+    pytest.param(lambda **kw: Gemma3TextConfig(**_GATED_DENSE, head_dim=256, **kw), id="gemma3_text"),
+    pytest.param(lambda **kw: Phi3Config(**_GATED_DENSE, **kw), id="phi3"),
+    pytest.param(lambda **kw: Olmo2Config(**_GATED_DENSE, **kw), id="olmo2"),
+    pytest.param(lambda **kw: GraniteConfig(**_GATED_DENSE, **kw), id="granite"),
+    pytest.param(lambda **kw: CohereConfig(**_GATED_DENSE, **kw), id="cohere"),
+    pytest.param(lambda **kw: Cohere2Config(**_GATED_DENSE, **kw), id="cohere2"),
+    pytest.param(lambda **kw: SeedOssConfig(**_GATED_DENSE, **kw), id="seed_oss"),
+]
+
+
+@pytest.mark.parametrize("make_config", _GATED_DENSE_CONFIGS)
+def test_gated_dense_configs_count_three_mlp_gemms(make_config) -> None:
+    gbs, seq_len, ffn = 2, 1024, 4096
+    small = make_config(intermediate_size=ffn)
+    large = make_config(intermediate_size=2 * ffn)
+    formula = get_flops_formula_for_hf_config(small)
+    assert formula is qwen3_flops
+    # gate, up and down projections: three hidden x ffn GEMMs, 2 FLOPs per MAC, forward + 2x backward.
+    per_ffn_unit = 3 * 2 * 3 * gbs * seq_len * small.num_hidden_layers * small.hidden_size
+    delta = formula(large, gbs=gbs, seq_len=seq_len) - formula(small, gbs=gbs, seq_len=seq_len)
+    assert delta == pytest.approx(per_ffn_unit * ffn, rel=1e-12)
+
+
+@pytest.mark.parametrize("config_cls", [GemmaConfig, Gemma2Config, Gemma3TextConfig])
+def test_gemma_configs_count_query_width_from_head_dim(config_cls) -> None:
+    # 16 heads x 256 = 4096-wide queries on a 2048 hidden size; the generic fallback assumed 2048.
+    wide = config_cls(**_GATED_DENSE, intermediate_size=8192, head_dim=256)
+    narrow = config_cls(**_GATED_DENSE, intermediate_size=8192, head_dim=128)
+    formula = get_flops_formula_for_hf_config(wide)
+    assert formula(wide, gbs=1, seq_len=4096) > formula(narrow, gbs=1, seq_len=4096)

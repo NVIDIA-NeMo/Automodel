@@ -2442,6 +2442,16 @@ def get_flops_formula_for_hf_config(config: Any) -> Callable | None:
         # Mistral dense (GQA + SwiGLU; head_dim may differ from hidden_size // num_heads)
         "MistralConfig": qwen3_flops,
         "Ministral3Config": qwen3_flops,
+        # Dense GQA + gated MLP (SwiGLU / GeGLU); Gemma's head_dim * heads != hidden_size
+        "GemmaConfig": qwen3_flops,
+        "Gemma2Config": qwen3_flops,
+        "Gemma3TextConfig": qwen3_flops,
+        "Phi3Config": qwen3_flops,
+        "Olmo2Config": qwen3_flops,
+        "GraniteConfig": qwen3_flops,
+        "CohereConfig": qwen3_flops,
+        "Cohere2Config": qwen3_flops,
+        "SeedOssConfig": qwen3_flops,
         # Mixtral (MoE)
         "MixtralConfig": mixtral_flops,
         # Qwen family
