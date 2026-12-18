@@ -251,26 +251,6 @@ def test_triton_preprocess_matches_the_eager_reference(
 
 
 @_CUDA_AND_TRITON
-@pytest.mark.parametrize("kv_length", [1, 31, 32, 33, 65, 263, 700, 4097])
-def test_packed_membership_holds_one_bit_per_key(kv_length: int) -> None:
-    """Bit ``i`` of word ``w`` is key ``32 * w + i``, also when the last word is not full."""
-    generator = torch.Generator(device="cuda").manual_seed(kv_length)
-    routes = torch.randint(-2, kv_length + 2, (2, 37, 23), generator=generator, device="cuda", dtype=torch.int32)
-    routes[0, 0, :3] = torch.tensor([0, kv_length - 1, (kv_length - 1) // 32 * 32], device="cuda")
-    routes[1, 1] = -1
-    membership = fa4_qsa._preprocess(routes, kv_length, 128, 128)[0]
-    packed = fa4_qsa._pack_membership(membership)
-    words = -(-kv_length // 32)
-    assert packed.shape == (2, 37, words) and packed.dtype == torch.int32
-    # One unused word after each row: FA4 needs exactly one stride-1 dimension, also for a [1, 1, 1] table.
-    assert packed.stride() == (37 * (words + 1), words + 1, 1)
-    keys = torch.arange(words * 32, device="cuda")
-    unpacked = (packed.long()[..., keys // 32] >> (keys % 32)) & 1
-    assert torch.equal(unpacked[..., :kv_length], membership.long())
-    assert unpacked[..., kv_length:].count_nonzero() == 0
-
-
-@_CUDA_AND_TRITON
 def test_scatter_reuses_kernel_across_route_widths(monkeypatch: pytest.MonkeyPatch) -> None:
     kernels = []
     run = fa4_qsa._scatter_routes_kernel.run

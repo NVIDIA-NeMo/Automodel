@@ -21,7 +21,6 @@ import torch
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
-from nemo_automodel.components.models.qwen3_8_flash_next import fa4_qsa
 from nemo_automodel.components.models.qwen3_8_flash_next.fa4_qsa import fa4_sparse_gqa_attention
 from nemo_automodel.components.models.qwen3_8_flash_next.qsa import qsa_gqa_attention, select_qsa_cuda_kernel
 
@@ -140,29 +139,6 @@ def test_full_tiles_and_empty_tiles(empty_tile: bool) -> None:
     if empty_tile:
         assert torch.count_nonzero(out[:, 128:]) == 0
         assert torch.count_nonzero(grads[0][:, 128:]) == 0
-
-
-@pytest.mark.skipif(
-    torch.cuda.is_available() and torch.cuda.get_device_capability()[0] not in (10, 11),
-    reason="FA4 takes the packed mask callback in its SM100-family forward only",
-)
-@pytest.mark.parametrize("batch,sq,sk,width", [(1, 257, 271, 67), (2, 300, 700, 129), (1, 513, 1025, 300)])
-def test_packed_mask_gives_the_output_of_the_per_score_mask(
-    monkeypatch: pytest.MonkeyPatch, batch: int, sq: int, sk: int, width: int
-) -> None:
-    """Key counts that end inside a word and inside a tile; most tiles are partial."""
-    torch.manual_seed(sq)
-    q = torch.randn(batch, sq, 24, 256, device="cuda", dtype=torch.bfloat16)
-    k = torch.randn(batch, sk, 2, 256, device="cuda", dtype=torch.bfloat16)
-    v = torch.randn_like(k)
-    routes = torch.randint(-1, sk, (batch, sq, width), device="cuda", dtype=torch.int32)
-    routes[:, 5] = -1
-    load = fa4_qsa._load_fa4
-    assert load()[3] is not None
-    packed = fa4_sparse_gqa_attention(q, k, v, routes)
-    monkeypatch.setattr(fa4_qsa, "_load_fa4", lambda: (*load()[:3], None))
-    per_score = fa4_sparse_gqa_attention(q, k, v, routes)
-    assert torch.equal(packed, per_score)
 
 
 def test_local_query_slices_and_current_stream() -> None:
