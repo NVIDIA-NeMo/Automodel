@@ -123,6 +123,10 @@ class Nemotron4TextModel(nn.Module):
             backend.rms_norm, config.hidden_size, eps=config.rms_norm_eps, dtype=dtype
         )
 
+    def indexers(self) -> list[Nemotron4Indexer]:
+        """Return the indexers of the attention blocks, in layer order."""
+        return [indexer for layer in self.layers.values() for indexer in layer.indexers()]
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -325,9 +329,11 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
         if indexer_loss_coeff is not None and indexer_loss_coeff < 0:
             raise ValueError(f"Nemotron 4 indexer_loss_coeff must not be negative, got {indexer_loss_coeff}")
         if indexer_loss_coeff:
-            for module in self.modules():
-                if isinstance(module, Nemotron4Indexer):
-                    module.enable_loss(indexer_loss_coeff, indexer_use_sparse_loss)
+            indexers = self.model.language_model.indexers()
+            if self.mtp is not None:
+                indexers += [indexer for layer in self.mtp.layers for indexer in layer.indexers()]
+            for indexer in indexers:
+                indexer.enable_loss(indexer_loss_coeff, indexer_use_sparse_loss)
         if self.backend.enable_hf_state_dict_adapter:
             self.state_dict_adapter = Nemotron4StateDictAdapter(
                 keep_vision=build_vision_tower, keep_mtp=self.mtp is not None
