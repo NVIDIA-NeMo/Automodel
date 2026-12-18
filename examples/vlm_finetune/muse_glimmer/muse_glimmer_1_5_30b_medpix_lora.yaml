@@ -1,0 +1,114 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+recipe: FinetuneRecipeForVLM
+seed: 1234
+step_scheduler:
+  global_batch_size: 4
+  local_batch_size: 1
+  ckpt_every_steps: 1000
+  val_every_steps: 1000
+  log_remote_every_steps: 1
+  gc_every_steps: 5
+  num_epochs: null
+  max_steps: 200
+dist_env:
+  backend: nccl
+  timeout_minutes: 30
+rng:
+  _target_: nemo_automodel.components.training.rng.StatefulRNG
+  seed: 1234
+  ranked: true
+model:
+  _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_pretrained
+  pretrained_model_name_or_path: meta-models/Muse-Glimmer-1.5-30B
+  torch_dtype: bfloat16
+  attn_implementation: sdpa
+  backend:
+    attn: sdpa
+    linear: torch
+    rms_norm: torch_fp32
+    rope_fusion: false
+  use_liger_kernel: false
+processor:
+  _target_: transformers.AutoProcessor.from_pretrained
+  pretrained_model_name_or_path: meta-models/Muse-Glimmer-1.5-30B
+  trust_remote_code: false
+  # The pinned video processor uses this factor for resizing and placeholder counts.
+  # The released encoder pools 2x2 patches before its 2x2 pixel shuffle.
+  video_processor:
+    _target_: nemo_automodel.components.models.muse_glimmer.processing.MuseGlimmer15VideoProcessor.from_pretrained
+    pretrained_model_name_or_path: meta-models/Muse-Glimmer-1.5-30B
+    merge_size: 4
+peft:
+  _target_: nemo_automodel.components._peft.lora.PeftConfig
+  match_all_linear: false
+  target_modules:
+  - model.layers.*.self_attn.q_proj
+  - model.layers.*.self_attn.k_proj
+  - model.layers.*.self_attn.v_proj
+  - model.layers.*.self_attn.o_proj
+  - model.layers.*.self_attn.output_gate_proj
+  - model.layers.*.mlp.gate_proj
+  - model.layers.*.mlp.up_proj
+  - model.layers.*.mlp.down_proj
+  dim: 16
+  alpha: 32
+  dropout: 0.0
+  use_memory_efficient_lora: true
+  use_triton: true
+checkpoint:
+  enabled: false
+  checkpoint_dir: checkpoints/muse_glimmer_1_5_30b_medpix_lora
+  model_save_format: safetensors
+  save_consolidated: false
+distributed:
+  strategy: fsdp2
+  dp_size: none
+  tp_size: 1
+  cp_size: 1
+  pp_size: 1
+  ep_size: 1
+  sequence_parallel: false
+  activation_checkpointing: true
+  defer_fsdp_grad_sync: false
+freeze_config:
+  freeze_vision_tower: true
+  freeze_audio_tower: true
+  freeze_language_model: false
+loss_fn:
+  _target_: nemo_automodel.components.loss.masked_ce.MaskedCrossEntropy
+dataset:
+  _target_: nemo_automodel.components.datasets.vlm.datasets.make_medpix_dataset
+  path_or_dataset: mmoukouba/MedPix-VQA
+  split: train
+dataloader:
+  _target_: torchdata.stateful_dataloader.StatefulDataLoader
+  num_workers: 0
+  drop_last: true
+  collate_fn:
+    _target_: nemo_automodel.components.datasets.vlm.collate_fns.default_collate_fn
+    max_length: 1024
+validation_dataset: null
+validation_dataloader: null
+optimizer:
+  _target_: torch.optim.AdamW
+  betas:
+  - 0.9
+  - 0.999
+  eps: 1e-8
+  lr: 0.0001
+  weight_decay: 0
+lr_scheduler:
+  lr_decay_style: cosine
+  min_lr: 1.0e-06
+wandb:
+  enable: false
+
+ci:
+  nemo_ci_schedule: release
+  recipe_owner: HuiyingLi
+  cluster_tag: gb200
+  nodes: 1
+  nproc_per_node: 4
+  time: "02:00:00"
+  max_steps: 2
