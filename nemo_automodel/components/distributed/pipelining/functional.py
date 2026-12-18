@@ -285,9 +285,10 @@ def _set_stage_metas(
     outputs_meta: tuple[torch.Tensor, ...],
 ) -> None:
     """Set static pipeline metadata across supported PyTorch APIs."""
+    # Kept on the stage under every PyTorch API: the compile prewarm builds its inputs from it.
+    stage.inputs_meta = inputs_meta
     configure_outputs_meta = getattr(stage, "_configure_outputs_meta", None)
     if callable(configure_outputs_meta):
-        stage.inputs_meta = inputs_meta
         configure_outputs_meta(outputs_meta)
         return
 

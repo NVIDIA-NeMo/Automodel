@@ -29,6 +29,8 @@ from huggingface_hub.dataclasses import strict
 from transformers.configuration_utils import PreTrainedConfig
 from transformers.modeling_rope_utils import RopeParameters
 
+from nemo_automodel.components.models.beam.flops import model_flops
+
 # Extra `config.json` entries that Transformers forwards to `__post_init__`.
 _JsonValue = str | int | float | bool | list | dict | None
 
@@ -43,6 +45,7 @@ class BeamConfig(PreTrainedConfig):
     """
 
     model_type = "beam"
+    flops_formula = staticmethod(model_flops)
     keys_to_ignore_at_inference = ["past_key_values"]
 
     # Read by the Hugging Face Beam model (``force_hf``); the native model takes its plans from the recipe.
