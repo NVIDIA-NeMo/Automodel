@@ -101,7 +101,7 @@ class Nemotron4ModelParallelizer(ModelParallelizer):
     at a time before the text decoder, so the rule reads the size of the block at hand; the blocks of one
     model are of similar size and the checkpoints fall on either side of the threshold.
 
-    Without expert parallelism (for example one rank per pipeline stage) FSDP is handed whole blocks and the
+    Without expert parallelism FSDP is handed whole blocks and the
     whole model, which hold FP32 state next to weights in the model dtype: the wide-residual logits get
     replicated units that stay gathered, and the rest of the FP32 state is sharded in FP32 units of its own.
     The compiled stream regions read the logits after their module has returned, so a unit that frees them
