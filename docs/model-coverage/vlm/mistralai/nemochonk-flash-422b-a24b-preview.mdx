@@ -18,17 +18,13 @@ Follow the [installation instructions](/get-started/installation). The LoRA reci
 GB300 (8 GPUs) and the full fine-tuning recipe on 8 nodes x 4 GB300 (32 GPUs); use the
 [Slurm launcher guide](/job-launchers/slurm-cluster) for multi-node runs.
 
-The model loads from the released repository as it is. Download it, then tokenize and preprocess
-[MedPix-VQA](https://huggingface.co/datasets/mmoukouba/MedPix-VQA) with the checkpoint's own tokenizer,
-chat format and image rule:
+The model loads from the released repository as it is. The recipes read
+[MedPix-VQA](https://huggingface.co/datasets/mmoukouba/MedPix-VQA) from the Hugging Face Hub and tokenize
+and resize each sample while training, with the checkpoint's own tokenizer and image rule. The training
+environment needs `mistral-common` 1.13.0 or later and OpenCV (`cv2`, in the `vlm-media` extra).
 
 ```bash
 export RELEASED=/data/NemoChonk-Flash-422B-A24B-Preview
-export MEDPIX=/data/nemochonk_medpix
-uv run --with "mistral-common[opencv]>=2.0.0rc1" python examples/vlm_finetune/nemochonk/prepare_medpix.py \
-  --tekken "$RELEASED/tekken.json" --out "$MEDPIX/train"
-uv run --with "mistral-common[opencv]>=2.0.0rc1" python examples/vlm_finetune/nemochonk/prepare_medpix.py \
-  --tekken "$RELEASED/tekken.json" --out "$MEDPIX/validation512" --split validation --limit 512
 ```
 
 The following command launches the LoRA recipe:
@@ -38,11 +34,8 @@ uv run torchrun --nnodes=2 --nproc-per-node=4 \
   --node-rank="$NODE_RANK" --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
   -m nemo_automodel.cli.app examples/vlm_finetune/nemochonk/nemochonk_flash_medpix_packed_lora_gb300.yaml \
   --model.pretrained_model_name_or_path ${RELEASED} \
-  --dataset.path ${MEDPIX}/train --validation_dataset.path ${MEDPIX}/validation512
+  --processor.pretrained_model_name_or_path ${RELEASED}
 ```
-
-NemoChonk Nano uses the same tokenizer and image rule, so the prepared MedPix-VQA rows serve either
-checkpoint.
 
 ## Choose a Workflow
 
@@ -126,13 +119,14 @@ model rotates in; the loader reorders them.
 
 ## MedPix-VQA Data
 
-`prepare_medpix.py` shuffles the split with seed 1234 and renders each row (one image, one question, one
-answer) with `mistral-common` in fine-tuning mode: the image is resized and normalized by the
-checkpoint's own rule and its placeholder tokens are laid out by the tokenizer. The checkpoint always
-opens a thinking block after `[/INST]`, and the answers carry none, so every assistant turn is rendered
-as `[/INST][THINK][/THINK]answer</s>`. Only the assistant turn is supervised. The script writes a manifest
-that records the seed, the tokenizer version and a hash of the first rows. The loader packs whole samples
-into rows of the recipe's pack size and keeps every image with its sample.
+The recipes shuffle the split with seed 1234. `NemoChonkProcessor` renders each row (one image, one
+question, one answer) with `mistral-common` in fine-tuning mode: the image is resized with `cv2.INTER_AREA`
+and normalized, the checkpoint's own rule, and its placeholder tokens are laid out by the tokenizer. The
+recipes set `reasoning_effort: low` and `empty_thinking_block: true` on the processor, so every assistant
+turn is rendered as `[/INST][THINK][/THINK]answer</s>`; these two values are the rendering the reported
+runs read, a fine-tuning data choice and not something the checkpoint's reference code defines. Only the
+assistant turn is supervised. The loader packs whole samples into rows of the recipe's pack size and
+keeps every image with its sample.
 
 ## Model Reference
 

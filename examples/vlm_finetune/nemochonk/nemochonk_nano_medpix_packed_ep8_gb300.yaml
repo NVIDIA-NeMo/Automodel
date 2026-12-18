@@ -7,15 +7,11 @@
 # depths is added to the training loss. The released MXFP4 routed experts are unpacked to BF16 at load and
 # trained in BF16; the optimizer keeps FP32 master weights and FP32 moments.
 #
-# The model loads from the released repository as it is. The recipe reads rows tokenized and preprocessed
-# with the checkpoint's own tokenizer, chat format and image rule:
-#   uv run --with "mistral-common[opencv]>=2.0.0rc1" python examples/vlm_finetune/nemochonk/prepare_medpix.py \
-#     --tekken <released directory>/tekken.json --out <dataset directory>/train
-#   uv run --with "mistral-common[opencv]>=2.0.0rc1" python examples/vlm_finetune/nemochonk/prepare_medpix.py \
-#     --tekken <released directory>/tekken.json --out <dataset directory>/validation512 --split validation --limit 512
+# The model loads from the released repository as it is. MedPix-VQA is shuffled with seed 1234, then tokenized and
+# resized while training by the checkpoint's own tokenizer; the training environment needs mistral-common 1.13.0
+# or later and OpenCV (`cv2`).
 #
-#   automodel examples/vlm_finetune/nemochonk/nemochonk_nano_medpix_packed_ep8_gb300.yaml \
-#     --dataset.path <dataset directory>/train --validation_dataset.path <dataset directory>/validation512
+#   automodel examples/vlm_finetune/nemochonk/nemochonk_nano_medpix_packed_ep8_gb300.yaml
 
 recipe: FinetuneRecipeForVLM
 seed: 1234
@@ -90,44 +86,60 @@ distributed:
 loss_fn:
   _target_: nemo_automodel.components.loss.masked_ce.MaskedCrossEntropy
 
+processor:
+  # The checkpoint's tokenizer with the checkpoint's image rule. `reasoning_effort` and `empty_thinking_block` are
+  # the rendering the reported runs read, `[/INST][THINK][/THINK]answer</s>` at low effort: a fine-tuning data
+  # choice, not something the checkpoint's reference code defines.
+  _target_: nemo_automodel.components.models.nemochonk.processing.NemoChonkProcessor.from_pretrained
+  pretrained_model_name_or_path: mistralai/NemoChonk-Nano-95B-A7B-Preview
+  mode: finetuning
+  padding_side: right
+  reasoning_effort: low
+  empty_thinking_block: true
+
 dataset:
-  # Rows written by prepare_medpix.py (this directory): MedPix-VQA shuffled with seed 1234, token IDs, labels
-  # and preprocessed pixels; only the assistant turn is supervised. No processor runs at training time.
-  _target_: nemo_automodel.components.datasets.vlm.prepared.PreparedImageTextDatasetConfig
-  path: data/nemochonk_medpix/train
+  # One image and one question per row; only the assistant turn is supervised.
+  _target_: nemo_automodel.components.datasets.vlm.datasets.MedPixDatasetConfig
+  path_or_dataset: mmoukouba/MedPix-VQA
+  split: train
+  seed: 1234
 
 packed_sequence:
-  pretokenize: false
+  pretokenize: true
   packing_format: thd
   pack_size: 4096
   collate_max_length: 4096
-  # The packs are planned on the exact row lengths.
+  # The packs are planned on the exact row lengths, by length alone.
   packing_ratio: 1.0
+  balance_media_tokens: false
   drop_long_samples: true
 
 dataloader:
   _target_: torchdata.stateful_dataloader.StatefulDataLoader
-  num_workers: 0
+  num_workers: 4
   pin_memory: true
   drop_last: true
   # Shuffles whole packs.
   shuffle: true
 
 validation_dataset:
-  _target_: nemo_automodel.components.datasets.vlm.prepared.PreparedImageTextDatasetConfig
-  path: data/nemochonk_medpix/validation512
-  pretokenize: false
+  _target_: nemo_automodel.components.datasets.vlm.datasets.MedPixDatasetConfig
+  path_or_dataset: mmoukouba/MedPix-VQA
+  split: "validation[:512]"
+  seed: 1234
+  pretokenize: true
   packing:
     enabled: true
     packing_format: thd
     pack_size: 4096
     collate_max_length: 4096
     packing_ratio: 1.0
+    balance_media_tokens: false
     drop_long_samples: true
 
 validation_dataloader:
   _target_: torchdata.stateful_dataloader.StatefulDataLoader
-  num_workers: 0
+  num_workers: 4
   pin_memory: true
   drop_last: false
   shuffle: false

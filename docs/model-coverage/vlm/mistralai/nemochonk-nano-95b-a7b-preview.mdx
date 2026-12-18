@@ -16,17 +16,17 @@ Follow the [installation instructions](/get-started/installation). The LoRA reci
 GB300 and the full fine-tuning recipe on 2 nodes x 4 GB300 (8 GPUs); use the
 [Slurm launcher guide](/job-launchers/slurm-cluster) for multi-node runs.
 
-The model loads from the released repository as it is. Download it, then tokenize and preprocess
-[MedPix-VQA](https://huggingface.co/datasets/mmoukouba/MedPix-VQA) with the checkpoint's own tokenizer,
-chat format and image rule:
+The model loads from the released repository as it is. The recipes read
+[MedPix-VQA](https://huggingface.co/datasets/mmoukouba/MedPix-VQA) from the Hugging Face Hub and tokenize
+and resize each sample while training, with the checkpoint's own tokenizer and image rule. The training
+environment needs `mistral-common` 1.13.0 or later and OpenCV (`cv2`, in the `vlm-media` extra).
+
+The recipes set `reasoning_effort: low` and `empty_thinking_block: true` on the processor, so every
+assistant turn is rendered as `[/INST][THINK][/THINK]answer</s>`; these two values are the rendering the
+reported runs read, a fine-tuning data choice and not something the checkpoint's reference code defines.
 
 ```bash
 export RELEASED=/data/NemoChonk-Nano-95B-A7B-Preview
-export MEDPIX=/data/nemochonk_medpix
-uv run --with "mistral-common[opencv]>=2.0.0rc1" python examples/vlm_finetune/nemochonk/prepare_medpix.py \
-  --tekken "$RELEASED/tekken.json" --out "$MEDPIX/train"
-uv run --with "mistral-common[opencv]>=2.0.0rc1" python examples/vlm_finetune/nemochonk/prepare_medpix.py \
-  --tekken "$RELEASED/tekken.json" --out "$MEDPIX/validation512" --split validation --limit 512
 ```
 
 The following command launches the LoRA recipe on one node:
@@ -35,7 +35,7 @@ The following command launches the LoRA recipe on one node:
 uv run torchrun --nproc-per-node=4 \
   -m nemo_automodel.cli.app examples/vlm_finetune/nemochonk/nemochonk_nano_medpix_packed_lora_gb300.yaml \
   --model.pretrained_model_name_or_path ${RELEASED} \
-  --dataset.path ${MEDPIX}/train --validation_dataset.path ${MEDPIX}/validation512
+  --processor.pretrained_model_name_or_path ${RELEASED}
 ```
 
 ## Choose a Workflow
