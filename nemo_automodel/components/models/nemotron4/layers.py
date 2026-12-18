@@ -461,7 +461,7 @@ class Nemotron4MultiHeadIndexer(Nemotron4IndexerBase):
     def enable_loss(self, coeff: float, use_sparse_loss: bool) -> None:
         """Reject the indexer loss, which is defined for the single-head indexer only."""
         raise NotImplementedError(
-            "The Nemotron 4 indexer loss (indexer_loss_coeff) is not implemented for the multi-head indexer"
+            "The Nemotron Shortcut indexer loss (indexer_loss_coeff) is not implemented for the multi-head indexer"
         )
 
 

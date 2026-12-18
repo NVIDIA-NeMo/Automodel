@@ -1069,7 +1069,8 @@ class Nemotron4GDPMixer(nn.Module):
             output = self.kernel(query, key, value, log_decay, beta, None if rows is None else rows.offsets)
         elif self.token_split is None:
             raise ValueError(
-                "Nemotron 4 context parallelism runs the GDP recurrence with gated_delta_product='cudnn' or 'torch'"
+                "Nemotron Shortcut context parallelism runs the GDP recurrence with "
+                "gated_delta_product='cudnn' or 'torch'"
             )
         else:
             output = _TokenSplitGDP.apply(query, key, value, log_decay, beta, rows, self.token_split)

@@ -1,7 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Read the released NemoChonk weights, stored under Mistral's names, into the Nemotron 4 modules."""
+"""Read the released NemoChonk weights, stored under Mistral's names, into the Nemotron Shortcut modules."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ _MTP_BLOCK = _MTP + "block."
 _VISION_LAYERS = "model.vision_tower.transformer.layers."
 _PROJECTOR = "model.multi_modal_projector."
 
-# Published Nemotron 4 names (the keys) and the released names (the values) of tensors with one layout in both.
+# Published Nemotron Shortcut names (the keys) and the released names (the values) of tensors with one layout in both.
 _TOP_LEVEL = {
     _TEXT + "embed_tokens.weight": "tok_embeddings.weight",
     _TEXT + "norm.weight": "norm.weight",
@@ -129,7 +129,7 @@ def _householder_major(weight: torch.Tensor, heads: int, num_householder: int) -
 
 
 def _half_split_pairs(weight: torch.Tensor, heads: int) -> torch.Tensor:
-    """Reorder the output rows of a vision query or key projection to the rotary pairs of the Nemotron 4 tower.
+    """Reorder the output rows of a vision query or key projection to the rotary pairs of the Nemotron Shortcut tower.
 
     The released tower turns the adjacent channels (2p, 2p + 1) of a head by the angle p; ``Nemotron4VisionTower``
     turns the channels (p, p + head_dim / 2) by the same angle. Moving channel 2p to p and channel 2p + 1 to
@@ -189,7 +189,7 @@ def _finish_casts(pairs: list[tuple[torch.Tensor, torch.Tensor]]) -> None:
 
 
 class NemoChonkStateDictAdapter(Nemotron4StateDictAdapter):
-    """Load the released NemoChonk weights; save and reload checkpoints in the published Nemotron 4 layout.
+    """Load the released NemoChonk weights; save and reload checkpoints in the published Nemotron Shortcut layout.
 
     The released file names the tensors by sublayer of ``hybrid_layer_pattern``, keeps every routed expert as
     one packed MXFP4 tensor with its scales, and keeps the six input projections and the three convolutions of

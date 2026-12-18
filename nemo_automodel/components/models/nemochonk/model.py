@@ -1,7 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""NemoChonk: the Nemotron 4 text decoder with the multi-head indexer, loaded from the released weights."""
+"""NemoChonk: the Nemotron Shortcut text decoder with the multi-head indexer, loaded from the released weights."""
 
 from __future__ import annotations
 
@@ -21,10 +21,10 @@ logger = logging.getLogger(__name__)
 class NemoChonkForCausalLM(Nemotron4ForConditionalGeneration):
     """NemoChonk causal language model, for text and with ``build_vision_tower`` for images and text.
 
-    The layers are the Nemotron 4 layers; the configuration selects the multi-head indexer of this checkpoint.
+    The layers are the Nemotron Shortcut layers; the configuration selects the multi-head indexer of this checkpoint.
     The released routed experts are packed MXFP4 and are unpacked at load into BF16 parameters, which hold
     every released value exactly; training then updates them in BF16. The vision tower and the projector
-    are the Nemotron 4 ones; without ``build_vision_tower`` the vision tensors of the checkpoint are not loaded
+    are the Nemotron Shortcut ones; without ``build_vision_tower`` the vision tensors of the checkpoint are not loaded
     and a batch with images is an error.
     """
 

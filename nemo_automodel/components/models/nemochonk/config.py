@@ -1,12 +1,12 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Configuration of NemoChonk: the ``params.json`` of the released checkpoint, translated to Nemotron 4 fields.
+"""Configuration of NemoChonk: the ``params.json`` of the released checkpoint, translated to Nemotron Shortcut fields.
 
 The checkpoint ships in Mistral's layout: ``params.json`` instead of ``config.json``.
 :func:`config_dict_from_params` translates it, and config loading calls :func:`config_json_from_release` for
 a checkpoint without ``config.json``, so ``NemoChonkConfig`` is built from the release as it is. Every
-``params.json`` field is either mapped to a field of the Nemotron 4 configuration or required to hold the one
+``params.json`` field is either mapped to a field of the Nemotron Shortcut configuration or required to hold the one
 value this implementation runs; an unknown field or another value is an error.
 """
 
@@ -334,7 +334,7 @@ def _reject_unknown(block: str, values: dict[str, ParamsScalar], known: frozense
 
 
 def layer_types_from_pattern(pattern: str) -> list[LayerType]:
-    """Translate ``hybrid_layer_pattern`` into the layer types of the Nemotron 4 configuration.
+    """Translate ``hybrid_layer_pattern`` into the layer types of the Nemotron Shortcut configuration.
 
     Each character is a sublayer: ``M`` a gated delta product mixer, ``*`` an attention, ``-`` an MLP and ``E``
     a shortcut MoE, which belongs to the mixer before it.
@@ -403,11 +403,11 @@ def config_dict_from_params(params: NemoChonkParams) -> NemoChonkConfigDict:
         params: Contents of ``params.json``.
 
     Returns:
-        Configuration with the Nemotron 4 ``text_config`` fields and the ``vision_encoder`` block as the Nemotron 4
-        ``vision_config`` and projector settings. ``fp8_indexer`` and ``fp8_kv_cache`` are carried over as read, and
-        ``mxfp8_projections`` says whether ``params.json`` has a ``quantization`` block; they name the precision
-        the checkpoint is served at, and this implementation selects keys, attends and projects in the model
-        dtype with the stored BF16 weights.
+        Configuration with the Nemotron Shortcut ``text_config`` fields and the ``vision_encoder`` block as the
+        Nemotron Shortcut ``vision_config`` and projector settings. ``fp8_indexer`` and ``fp8_kv_cache`` are carried
+        over as read, and ``mxfp8_projections`` says whether ``params.json`` has a ``quantization`` block; they name
+        the precision the checkpoint is served at, and this implementation selects keys, attends and projects in the
+        model dtype with the stored BF16 weights.
 
     Raises:
         ValueError: If a field is unknown or missing, or two fields contradict each other.
@@ -562,7 +562,7 @@ def config_json_from_release(params_file: Path) -> str:
 class NemoChonkConfig(Nemotron4Config):
     """Checkpoint configuration of NemoChonk (``model_type: nemochonk``), as ``config_dict_from_params`` writes it.
 
-    The text decoder is the Nemotron 4 decoder with the multi-head indexer. ``quantization_config`` names the
+    The text decoder is the Nemotron Shortcut decoder with the multi-head indexer. ``quantization_config`` names the
     packed MXFP4 routed experts of the released weights. ``fp8_indexer``, ``fp8_kv_cache`` and
     ``mxfp8_projections`` record the precision the checkpoint is served at; this implementation runs all three
     in the model dtype.
@@ -579,7 +579,7 @@ class NemoChonkConfig(Nemotron4Config):
         """Reject what this implementation does not run; the model constructor calls it.
 
         Raises:
-            NotImplementedError: If the text decoder has no multi-head indexer, or a setting of Nemotron 4 is
+            NotImplementedError: If the text decoder has no multi-head indexer, or a setting of Nemotron Shortcut is
                 not implemented.
         """
         super().require_supported()
