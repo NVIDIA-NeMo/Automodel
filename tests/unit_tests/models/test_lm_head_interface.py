@@ -166,6 +166,8 @@ _BUILD_KWARGS: dict[str, Callable[[], dict[str, object]]] = {
     # These constructor-only checks must keep the released model sizes on meta.
     "MiMoV2ForCausalLM": lambda: {"backend": BackendConfig(linear="torch")},
     "MuseSpark1xOmniForCausalLM": lambda: {"backend": BackendConfig(linear="torch")},
+    # Nemotron Shortcut runs sparse attention on sdpa or fa4; the default backend on a GPU selects te.
+    "Nemotron4ForConditionalGeneration": lambda: {"backend": BackendConfig(attn="sdpa")},
     # The HF state-dict adapter expects the released checkpoint's single PLE layer.
     "Qwen3_8_FlashNextForConditionalGeneration": lambda: {"backend": BackendConfig(enable_hf_state_dict_adapter=False)},
 }
