@@ -1,5 +1,11 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Provenance: ``test_gdp_update_gate_keeps_the_bf16_value_and_the_fp32_gradient`` follows
+# ``test_beta_sigmoid_forward_and_backward`` of Megatron-LM at commit a3ce7355d88bbcf97de59f959c2daf112c275e71:
+# https://github.com/NVIDIA/Megatron-LM/blob/a3ce7355d88bbcf97de59f959c2daf112c275e71/tests/unit_tests/ssm/test_gdp_beta_sigmoid.py
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# License: BSD 3-Clause, the LICENSE file of that repository.
 
 """Nemotron Shortcut against an FP64 forward written here from the model definition.
 
