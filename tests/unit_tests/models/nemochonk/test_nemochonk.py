@@ -15,9 +15,9 @@ import torch
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.nemochonk.config import NemoChonkConfig, NemoChonkParams, config_dict_from_params
 from nemo_automodel.components.models.nemochonk.model import NemoChonkForCausalLM
-from nemo_automodel.components.models.nemotron4.config import Nemotron4TextConfig
-from nemo_automodel.components.models.nemotron4.layers import Nemotron4MultiHeadIndexer
-from nemo_automodel.components.models.nemotron4.vision import _rotate
+from nemo_automodel.components.models.nemotron_shortcut.config import Nemotron4TextConfig
+from nemo_automodel.components.models.nemotron_shortcut.layers import Nemotron4MultiHeadIndexer
+from nemo_automodel.components.models.nemotron_shortcut.vision import _rotate
 
 PATTERN = "M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEM-M-"
 INDEXER = {"topk": 2048, "n_heads": 8, "head_dim": 128, "rope_head_dim": 0, "match_nope": True, "ssmax_scaling": False}

@@ -16,7 +16,7 @@ from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, OffloadPoli
 from nemo_automodel.components.distributed import ModelParallelizer
 from nemo_automodel.components.distributed.activation_checkpointing import unwrap_checkpoint_wrapper
 from nemo_automodel.components.distributed.parallelizer_utils import fully_shard_by_dtype
-from nemo_automodel.components.models.nemotron4.layers import (
+from nemo_automodel.components.models.nemotron_shortcut.layers import (
     Nemotron4Block,
     Nemotron4ShortcutMoEBlock,
     Nemotron4WideResidualConnection,

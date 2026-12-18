@@ -8,7 +8,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from nemo_automodel.components.models.nemotron4.config import Nemotron4Config, Nemotron4TextConfig
+    from nemo_automodel.components.models.nemotron_shortcut.config import Nemotron4Config, Nemotron4TextConfig
 
 
 def model_flops(text: Nemotron4TextConfig, gbs: int = 1, seq_len: int | None = None) -> float:

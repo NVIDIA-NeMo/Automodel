@@ -144,7 +144,7 @@ _CONFIGS: dict[str, Callable[[], PretrainedConfig]] = {
     "Mistral4ForCausalLM": lambda: _registry_config("mistral4"),
     "MistralLarge4ForConditionalGeneration": _mistral_large4_vlm_config,
     "Nemotron4ForConditionalGeneration": lambda: _registry_config(
-        "nemotron4", text_config=_helper("tests.unit_tests.models.nemotron4.test_nemotron4_model:tiny_text_config")()
+        "nemotron4", text_config=_helper("tests.unit_tests.models.nemotron_shortcut.test_nemotron4_model:tiny_text_config")()
     ),
     "NemoChonkForCausalLM": _nemochonk_config,
     "NemotronHForCausalLM": NemotronHConfig,

@@ -23,7 +23,7 @@ from typing import Literal, NotRequired, TypeAlias, TypedDict
 
 from huggingface_hub.dataclasses import strict
 
-from nemo_automodel.components.models.nemotron4.config import (
+from nemo_automodel.components.models.nemotron_shortcut.config import (
     LayerType,
     Nemotron4Config,
     Nemotron4TextConfigDict,

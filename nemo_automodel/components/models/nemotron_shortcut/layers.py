@@ -34,11 +34,11 @@ from nemo_automodel.components.models.common import (
     initialize_rms_norm_module,
 )
 from nemo_automodel.components.models.mistral_large4.attention import weighted_relu_index_scores
-from nemo_automodel.components.models.nemotron4.config import LayerType, Nemotron4TextConfig
-from nemo_automodel.components.models.nemotron4.cp import gather_sequence
-from nemo_automodel.components.models.nemotron4.gdp import Nemotron4GDPMixer, Nemotron4PackedRows
-from nemo_automodel.components.models.nemotron4.moe import Nemotron4MLP, Nemotron4MoE
-from nemo_automodel.components.models.nemotron4.regions import (
+from nemo_automodel.components.models.nemotron_shortcut.config import LayerType, Nemotron4TextConfig
+from nemo_automodel.components.models.nemotron_shortcut.cp import gather_sequence
+from nemo_automodel.components.models.nemotron_shortcut.gdp import Nemotron4GDPMixer, Nemotron4PackedRows
+from nemo_automodel.components.models.nemotron_shortcut.moe import Nemotron4MLP, Nemotron4MoE
+from nemo_automodel.components.models.nemotron_shortcut.regions import (
     StreamRegions,
     eager_input_only_region,
     read_chain,

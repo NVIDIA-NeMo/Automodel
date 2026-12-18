@@ -465,7 +465,7 @@ MODEL_ARCH_MAPPING = OrderedDict(
         ("DoryForCausalLM", ("nemo_automodel.components.models.dory.model", "DoryForCausalLM")),
         (
             "Nemotron4ForConditionalGeneration",
-            ("nemo_automodel.components.models.nemotron4.model", "Nemotron4ForConditionalGeneration"),
+            ("nemo_automodel.components.models.nemotron_shortcut.model", "Nemotron4ForConditionalGeneration"),
         ),
         ("NemoChonkForCausalLM", ("nemo_automodel.components.models.nemochonk.model", "NemoChonkForCausalLM")),
     ]
@@ -477,8 +477,8 @@ MODEL_ARCH_MAPPING = OrderedDict(
 # AutoConfig.from_pretrained can resolve them without trust_remote_code.
 _CUSTOM_CONFIG_REGISTRATIONS: Dict[str, Tuple[str, str]] = {
     "ergo": ("nemo_automodel.components.models.ergo.config", "ErgoConfig"),
-    "nemotron4": ("nemo_automodel.components.models.nemotron4.config", "Nemotron4Config"),
-    "nemotron4_text": ("nemo_automodel.components.models.nemotron4.config", "Nemotron4TextConfig"),
+    "nemotron4": ("nemo_automodel.components.models.nemotron_shortcut.config", "Nemotron4Config"),
+    "nemotron4_text": ("nemo_automodel.components.models.nemotron_shortcut.config", "Nemotron4TextConfig"),
     "nemochonk": ("nemo_automodel.components.models.nemochonk.config", "NemoChonkConfig"),
     "d1_omni": ("nemo_automodel.components.models.d1.config", "D1OmniConfig"),
     "step5": ("nemo_automodel.components.models.step5.configuration", "Step5Config"),

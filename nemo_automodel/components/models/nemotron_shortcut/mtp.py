@@ -23,14 +23,14 @@ from nemo_automodel.components.models.common import (
     initialize_rms_norm_module,
 )
 from nemo_automodel.components.models.common.mtp import MTPConfig, MTPModule
-from nemo_automodel.components.models.nemotron4.config import Nemotron4TextConfig
-from nemo_automodel.components.models.nemotron4.gdp import Nemotron4PackedRows
-from nemo_automodel.components.models.nemotron4.layers import (
+from nemo_automodel.components.models.nemotron_shortcut.config import Nemotron4TextConfig
+from nemo_automodel.components.models.nemotron_shortcut.gdp import Nemotron4PackedRows
+from nemo_automodel.components.models.nemotron_shortcut.layers import (
     CP_LAYER_TYPE,
     Nemotron4Attention,
     Nemotron4IndexerBase,
 )
-from nemo_automodel.components.models.nemotron4.moe import Nemotron4MoE
+from nemo_automodel.components.models.nemotron_shortcut.moe import Nemotron4MoE
 from nemo_automodel.components.moe.config import MoEConfig
 
 

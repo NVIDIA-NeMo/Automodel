@@ -13,7 +13,7 @@ import torch
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.nemochonk.config import NemoChonkConfig
 from nemo_automodel.components.models.nemochonk.state_dict_adapter import NemoChonkStateDictAdapter
-from nemo_automodel.components.models.nemotron4.model import Nemotron4ForConditionalGeneration
+from nemo_automodel.components.models.nemotron_shortcut.model import Nemotron4ForConditionalGeneration
 
 logger = logging.getLogger(__name__)
 

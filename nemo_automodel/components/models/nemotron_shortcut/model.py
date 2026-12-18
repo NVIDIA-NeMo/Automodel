@@ -41,18 +41,18 @@ from nemo_automodel.components.models.common.tie_word_embeddings import (
     TieSupport,
     reject_unsupported_tie_word_embeddings,
 )
-from nemo_automodel.components.models.nemotron4.config import (
+from nemo_automodel.components.models.nemotron_shortcut.config import (
     SHORTCUT_LAYER_TYPES,
     Nemotron4Config,
     Nemotron4TextConfig,
 )
-from nemo_automodel.components.models.nemotron4.cp import (
+from nemo_automodel.components.models.nemotron_shortcut.cp import (
     BatchValue,
     Nemotron4CPContext,
     shard_batch_for_nemotron4_cp,
 )
-from nemo_automodel.components.models.nemotron4.gdp import Nemotron4PackedRows
-from nemo_automodel.components.models.nemotron4.layers import (
+from nemo_automodel.components.models.nemotron_shortcut.gdp import Nemotron4PackedRows
+from nemo_automodel.components.models.nemotron_shortcut.layers import (
     Nemotron4Block,
     Nemotron4IndexerBase,
     Nemotron4ShortcutMoEBlock,
@@ -60,13 +60,13 @@ from nemo_automodel.components.models.nemotron4.layers import (
     block_stream_regions,
     read_streams,
 )
-from nemo_automodel.components.models.nemotron4.mtp import nemotron4_mtp
-from nemo_automodel.components.models.nemotron4.parallelization import (
+from nemo_automodel.components.models.nemotron_shortcut.mtp import nemotron4_mtp
+from nemo_automodel.components.models.nemotron_shortcut.parallelization import (
     FP32_STATE_NAMES,
     PARALLELIZER,
 )
-from nemo_automodel.components.models.nemotron4.state_dict_adapter import Nemotron4StateDictAdapter
-from nemo_automodel.components.models.nemotron4.vision import (
+from nemo_automodel.components.models.nemotron_shortcut.state_dict_adapter import Nemotron4StateDictAdapter
+from nemo_automodel.components.models.nemotron_shortcut.vision import (
     Nemotron4MultiModalProjector,
     Nemotron4VisionTower,
     image_feature_index,

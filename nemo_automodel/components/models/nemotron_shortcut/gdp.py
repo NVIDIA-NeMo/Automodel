@@ -21,9 +21,9 @@ import torch.nn.functional as F
 from torch import nn
 
 from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module
-from nemo_automodel.components.models.nemotron4.config import Nemotron4TextConfig
-from nemo_automodel.components.models.nemotron4.cp import Nemotron4CPContext, gather_ranks, left_halo
-from nemo_automodel.components.models.nemotron4.regions import causal_taps_silu_region, gated_group_norm_region
+from nemo_automodel.components.models.nemotron_shortcut.config import Nemotron4TextConfig
+from nemo_automodel.components.models.nemotron_shortcut.cp import Nemotron4CPContext, gather_ranks, left_halo
+from nemo_automodel.components.models.nemotron_shortcut.regions import causal_taps_silu_region, gated_group_norm_region
 from nemo_automodel.shared.import_utils import safe_import_from
 
 _L2_EPS = 1e-6

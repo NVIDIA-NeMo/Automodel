@@ -36,7 +36,7 @@ from torch import nn
 from transformers.activations import ACT2FN
 
 from nemo_automodel.components.models.common import BackendConfig, initialize_rms_norm_module
-from nemo_automodel.components.models.nemotron4.config import Nemotron4Config, Nemotron4VisionConfigDict
+from nemo_automodel.components.models.nemotron_shortcut.config import Nemotron4Config, Nemotron4VisionConfigDict
 
 _NORM_EPS = 1e-5
 

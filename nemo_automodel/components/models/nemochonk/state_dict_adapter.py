@@ -19,8 +19,8 @@ from torch.distributed.tensor import DTensor, distribute_tensor
 
 from nemo_automodel.components.checkpoint.state_dict_adapter import CheckpointLoadPart
 from nemo_automodel.components.models.nemochonk.config import sublayer_indices
-from nemo_automodel.components.models.nemotron4.config import Nemotron4TextConfig
-from nemo_automodel.components.models.nemotron4.state_dict_adapter import Nemotron4StateDictAdapter
+from nemo_automodel.components.models.nemotron_shortcut.config import Nemotron4TextConfig
+from nemo_automodel.components.models.nemotron_shortcut.state_dict_adapter import Nemotron4StateDictAdapter
 from nemo_automodel.components.moe.state_dict_utils import get_expert_slice_for_rank
 from nemo_automodel.components.quantization.mxfp4 import MXFP4_BLOCK_SIZE, dequantize_mxfp4
 

@@ -3,10 +3,10 @@
 
 """The FLOPs formula against a count over the weights of a built model."""
 
-from nemo_automodel.components.models.nemotron4.flops import model_flops
-from nemo_automodel.components.models.nemotron4.model import Nemotron4ForConditionalGeneration
+from nemo_automodel.components.models.nemotron_shortcut.flops import model_flops
+from nemo_automodel.components.models.nemotron_shortcut.model import Nemotron4ForConditionalGeneration
 from nemo_automodel.components.utils.flops_utils import get_flops_formula_for_hf_config
-from tests.unit_tests.models.nemotron4.test_nemotron4_model import make_model
+from tests.unit_tests.models.nemotron_shortcut.test_nemotron4_model import make_model
 
 SEQUENCE = 7
 ROWS = 3

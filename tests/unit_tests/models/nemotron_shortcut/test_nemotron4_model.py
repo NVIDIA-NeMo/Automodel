@@ -31,18 +31,18 @@ from nemo_automodel.components.loss.masked_ce import MaskedCrossEntropy
 from nemo_automodel.components.loss.mtp import PipelineCausalLMLoss, stack_pipeline_mtp_targets
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.common.utils import cast_model_to_dtype
-from nemo_automodel.components.models.nemotron4 import cp as nemotron4_cp
-from nemo_automodel.components.models.nemotron4 import gdp as nemotron4_gdp
-from nemo_automodel.components.models.nemotron4 import layers as nemotron4_layers
-from nemo_automodel.components.models.nemotron4 import parallelization
-from nemo_automodel.components.models.nemotron4.config import LayerType, Nemotron4Config, Nemotron4TextConfig
-from nemo_automodel.components.models.nemotron4.gdp import (
+from nemo_automodel.components.models.nemotron_shortcut import cp as nemotron4_cp
+from nemo_automodel.components.models.nemotron_shortcut import gdp as nemotron4_gdp
+from nemo_automodel.components.models.nemotron_shortcut import layers as nemotron4_layers
+from nemo_automodel.components.models.nemotron_shortcut import parallelization
+from nemo_automodel.components.models.nemotron_shortcut.config import LayerType, Nemotron4Config, Nemotron4TextConfig
+from nemo_automodel.components.models.nemotron_shortcut.gdp import (
     Nemotron4GDPMixer,
     Nemotron4PackedRows,
     gated_delta_product_loop,
 )
-from nemo_automodel.components.models.nemotron4.layers import Nemotron4Attention, Nemotron4Indexer
-from nemo_automodel.components.models.nemotron4.model import Nemotron4ForConditionalGeneration
+from nemo_automodel.components.models.nemotron_shortcut.layers import Nemotron4Attention, Nemotron4Indexer
+from nemo_automodel.components.models.nemotron_shortcut.model import Nemotron4ForConditionalGeneration
 from nemo_automodel.components.moe.megatron.moe_utils import MoEAuxLossAutoScaler
 from nemo_automodel.components.moe.parallelizer import apply_fsdp, checkpoint_moe_block, router_save_checkpoint_policy
 from nemo_automodel.recipes.base_recipe import BaseRecipe
@@ -477,7 +477,7 @@ def test_prediction_depths_match_fp64_oracle_and_keep_published_names(disable_sh
 
 def test_residual_in_fp32_keeps_the_streams_fp32_between_bf16_branches() -> None:
     """With ``residual_in_fp32`` the blocks exchange FP32 streams and the branches still run in BF16."""
-    from nemo_automodel.components.models.nemotron4 import layers, regions
+    from nemo_automodel.components.models.nemotron_shortcut import layers, regions
 
     input_ids = torch.randint(0, 97, (2, 11), generator=torch.Generator().manual_seed(1))
     for flag in (False, True):
@@ -2199,7 +2199,7 @@ def test_cut_or_misplaced_images_are_rejected_by_name() -> None:
 def test_region_chains_compute_the_eager_modules() -> None:
     """The chains that ``compile_hc`` and ``compile_norm`` compile are the eager stream, norm and mixer arithmetic."""
     from nemo_automodel.components.models.common import initialize_rms_norm_module
-    from nemo_automodel.components.models.nemotron4 import gdp, layers, moe, regions
+    from nemo_automodel.components.models.nemotron_shortcut import gdp, layers, moe, regions
 
     generator = torch.Generator().manual_seed(3)
     streams = torch.randn(2, 5, 3 * 8, generator=generator)
@@ -2248,7 +2248,7 @@ def test_region_chains_compute_the_eager_modules() -> None:
 
 def test_eager_stream_read_and_write_use_fp32_factors_on_bf16_streams() -> None:
     """BF16 streams are read and written with FP32 factors and one rounding, as the training code does."""
-    from nemo_automodel.components.models.nemotron4 import layers, regions
+    from nemo_automodel.components.models.nemotron_shortcut import layers, regions
 
     generator = torch.Generator().manual_seed(11)
     num_streams, hidden = 4, 64
@@ -2293,7 +2293,7 @@ def test_eager_stream_read_and_write_use_fp32_factors_on_bf16_streams() -> None:
 
 def test_logits_handed_to_a_region_keep_output_hooks_off_the_parameters() -> None:
     """FSDP hooks every module output for the backward pass; the hooks must not collect on the logit parameters."""
-    from nemo_automodel.components.models.nemotron4 import layers
+    from nemo_automodel.components.models.nemotron_shortcut import layers
 
     connection = layers.Nemotron4WideResidualConnection(3, 0.1)
     read = layers.Nemotron4WideResidualRead(3)
@@ -2319,7 +2319,7 @@ def test_input_only_region_returns_the_gradients_of_its_chain() -> None:
     """The region's backward recomputes the chain: gradients equal autograd's, and constants get none."""
     from functools import partial
 
-    from nemo_automodel.components.models.nemotron4 import regions
+    from nemo_automodel.components.models.nemotron_shortcut import regions
 
     generator = torch.Generator().manual_seed(5)
     streams = torch.randn(2, 5, 3 * 8, generator=generator, requires_grad=True)

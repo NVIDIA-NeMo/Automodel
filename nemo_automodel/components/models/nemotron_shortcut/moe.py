@@ -19,8 +19,8 @@ from nemo_automodel.components.models.common import (
     initialize_linear_module,
     initialize_rms_norm_module,
 )
-from nemo_automodel.components.models.nemotron4.config import Nemotron4TextConfig
-from nemo_automodel.components.models.nemotron4.regions import clamped_relu2_regions
+from nemo_automodel.components.models.nemotron_shortcut.config import Nemotron4TextConfig
+from nemo_automodel.components.models.nemotron_shortcut.regions import clamped_relu2_regions
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.experts import GroupedExperts, GroupedExpertsDeepEP
 from nemo_automodel.components.moe.layers import Gate, MoE
