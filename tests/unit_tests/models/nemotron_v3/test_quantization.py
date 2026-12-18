@@ -19,11 +19,15 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+import torch.distributed as dist
 from safetensors.torch import save_file
 from torch import nn
+from transformers import NemotronHConfig
 
-from nemo_automodel.components._peft.lora import patch_linear_module
+from nemo_automodel import NeMoAutoModelForCausalLM
+from nemo_automodel.components._peft.lora import PeftConfig, patch_linear_module
 from nemo_automodel.components.checkpoint import checkpointing
+from nemo_automodel.components.distributed.config import DistributedSetup
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.nemotron_v3.model import NemotronHForCausalLM
 from nemo_automodel.components.models.nemotron_v3.quantization import ModelOptLinear
@@ -262,3 +266,42 @@ def test_one_rank_base_load_fills_the_packed_model_without_a_full_cpu_copy(
         assert loaded[key].shape == tensor.shape, key
         # Compare bytes: E4M3 tensors have no equality operator.
         assert torch.equal(loaded[key].cpu().reshape(-1).view(torch.uint8), tensor.reshape(-1).view(torch.uint8)), key
+
+
+@pytest.mark.parametrize("strategy", ["ddp", "megatron_fsdp"])
+def test_pretrained_load_refuses_a_strategy_that_builds_the_packed_experts_on_a_real_device(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, strategy: str
+) -> None:
+    """Packed experts built on a real device are zeros that no base load fills: the launch names the strategy."""
+    # The loader names the current CUDA device on a CPU host too.
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    backend = BackendConfig(attn="sdpa", linear="torch", rms_norm="torch", experts="torch_mm", dispatcher="torch")
+    # The architecture name is what selects this repository's model class for a checkpoint directory.
+    config = NemotronHConfig(**vars(_lightning_config()), architectures=["NemotronHForCausalLM"])
+    config.save_pretrained(tmp_path)
+    # A complete checkpoint, so that nothing but the strategy stands between the launch and the load.
+    with torch.device("meta"):
+        reference = NemotronHForCausalLM(config, backend=backend)
+        prepare_nvfp4_expert_load(reference)
+    checkpoint: dict[str, torch.Tensor] = {}
+    for key, tensor in reference.state_dict_adapter.to_hf(reference.state_dict(), for_checkpoint_load=True).items():
+        if tensor.dtype in (torch.uint8, torch.float8_e4m3fn):
+            checkpoint[key] = torch.full(tensor.shape, 17, dtype=torch.uint8).view(tensor.dtype)
+        else:
+            checkpoint[key] = torch.ones(tensor.shape, dtype=tensor.dtype)
+    save_file(checkpoint, tmp_path / "model.safetensors")
+
+    # Both strategies read the world size from the process group when they wrap the model.
+    dist.init_process_group("gloo", rank=0, world_size=1, store=dist.HashStore())
+    try:
+        with pytest.raises(
+            ValueError, match="distributed.strategy 'ddp' and 'megatron_fsdp' build the model on a real"
+        ):
+            NeMoAutoModelForCausalLM.from_pretrained(
+                str(tmp_path),
+                distributed_setup=DistributedSetup.build(strategy=strategy),
+                peft_config=PeftConfig(target_modules=["in_proj"], dim=2, alpha=2),
+                backend=backend,
+            )
+    finally:
+        dist.destroy_process_group()
