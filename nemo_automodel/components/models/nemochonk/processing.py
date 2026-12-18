@@ -1,11 +1,13 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# Provenance: the image rule follows the tokenizer library the checkpoint's reference implementation requires.
-# Mistral's vLLM fork at commit 16916ca8d880553d3fa46e40715654c1b6d2f2c3 pins ``mistral_common[image] >= 2.0.0rc1``
-# (https://github.com/mistral/Mistral5-NemoChonk-Preview/blob/16916ca8d880553d3fa46e40715654c1b6d2f2c3/requirements/common.txt),
-# and ``mistral_common.tokens.tokenizers.image.transform_image`` of mistral-common 2.0.0rc1 (Apache License 2.0)
-# resizes with ``cv2.INTER_AREA``; releases before it resize with ``cv2.INTER_CUBIC``.
+# Provenance: ``_AreaImageEncoder.__call__`` is adapted from ``ImageEncoder.__call__`` and ``transform_image`` in
+# ``src/mistral_common/tokens/tokenizers/image.py`` of mistral-common 2.0.0rc1
+# (https://github.com/mistralai/mistral-common, release 2.0.0rc1 on PyPI; Apache License 2.0, Mistral AI).
+# That release is the one the checkpoint's reference implementation requires: Mistral's vLLM fork at commit
+# 16916ca8d880553d3fa46e40715654c1b6d2f2c3 pins ``mistral_common[image] >= 2.0.0rc1``
+# (https://github.com/mistral/Mistral5-NemoChonk-Preview/blob/16916ca8d880553d3fa46e40715654c1b6d2f2c3/requirements/common.txt).
+# It resizes with ``cv2.INTER_AREA``; the releases before it resize with ``cv2.INTER_CUBIC``.
 
 """Training-time processor of the NemoChonk checkpoints: the Mistral tokenizer with the checkpoint's image rule."""
 
