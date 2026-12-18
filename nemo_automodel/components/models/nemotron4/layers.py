@@ -424,8 +424,10 @@ class Nemotron4MultiHeadIndexer(Nemotron4IndexerBase):
 
     The queries read the layer-normed input, the keys are layer-normed after their projection, and the score of
     a query and a key is ``sum_h weight[h] * relu(query[h] . key) / sqrt(index_head_dim * index_num_heads)``.
-    Projections and norms run in the model dtype and the scores are accumulated in FP32. The indexer is frozen:
-    no loss is defined for it.
+    Projections and norms run in the model dtype and the scores are accumulated in FP32. The head weights are the
+    exception: a BF16 product this narrow comes out of the GPU with bits, and for some sizes an error, that
+    depend on the number of tokens in the call, so they are accumulated in FP32 and then rounded to the model
+    dtype. The indexer is frozen: no loss is defined for it.
     """
 
     # The scores of a chunk are [batch, chunk, heads, sequence] before the heads are summed.
@@ -446,7 +448,9 @@ class Nemotron4MultiHeadIndexer(Nemotron4IndexerBase):
         """Return the query heads followed by their weights, [batch, sequence, index_num_heads *
         (index_head_dim + 1)], and the normed keys, [batch, sequence, index_head_dim]."""
         query = self.wq_b(self.q_input_norm(hidden_states))
-        return torch.cat((query, self.weights_proj(hidden_states)), dim=-1), self.k_norm(self.wk(hidden_states))
+        with torch.autocast(device_type=hidden_states.device.type, enabled=False):
+            weights = F.linear(hidden_states.float(), self.weights_proj.weight.float()).to(query.dtype)
+        return torch.cat((query, weights), dim=-1), self.k_norm(self.wk(hidden_states))
 
     def scores(self, query: torch.Tensor, key: torch.Tensor) -> torch.Tensor:
         """Return the head-weighted rectified dot products [batch, chunk, sequence] in FP32."""

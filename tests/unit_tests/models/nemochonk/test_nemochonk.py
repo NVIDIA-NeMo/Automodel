@@ -472,6 +472,35 @@ def test_released_vision_weights_load_with_the_rotary_pairs_of_the_tower() -> No
     assert torch.equal(model.state_dict_adapter.from_hf(published)[name], state[name])
 
 
+def test_multi_head_indexer_accumulates_its_head_weights_in_fp32(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = NemoChonkConfig(**config_dict_from_params(tiny_params())).text_config
+    heads = config.index_num_heads
+    indexer = Nemotron4MultiHeadIndexer(config, torch.bfloat16)
+    generator = torch.Generator().manual_seed(0)
+    for parameter in indexer.parameters():
+        parameter.copy_(torch.randn(parameter.shape, generator=generator))
+    hidden = torch.randn(1, 64, config.hidden_size, generator=generator).to(torch.bfloat16)
+    linear = torch.nn.functional.linear
+
+    def linear_rounding_every_step(value: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        """A BF16 product that keeps its running sum in BF16, which a GPU kernel may do; the CPU one does not."""
+        if value.dtype != torch.bfloat16:
+            return linear(value, weight)
+        total = torch.zeros(*value.shape[:-1], weight.shape[0], dtype=torch.bfloat16)
+        for column in range(value.shape[-1]):
+            total = total + value[..., column : column + 1] * weight[:, column]
+        return total
+
+    # Every product of two BF16 values is exact in FP64; the sum is rounded once.
+    expected = (hidden[0].double() @ indexer.weights_proj.weight.double().T).to(torch.bfloat16)
+    assert not torch.equal(linear_rounding_every_step(hidden[0], indexer.weights_proj.weight), expected)
+
+    monkeypatch.setattr(torch.nn.functional, "linear", linear_rounding_every_step)
+    query, _ = indexer.project(hidden)
+    assert query.dtype == torch.bfloat16 and indexer.weights_proj.weight.dtype == torch.bfloat16
+    assert torch.equal(query[0, :, -heads:], expected)
+
+
 def test_multi_head_indexer_selects_by_the_reference_score() -> None:
     config = NemoChonkConfig(**config_dict_from_params(tiny_params())).text_config
     heads, width, topk, sequence = config.index_num_heads, config.index_head_dim, config.index_topk, 12
