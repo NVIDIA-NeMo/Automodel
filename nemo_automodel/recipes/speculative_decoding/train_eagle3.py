@@ -59,7 +59,10 @@ from nemo_automodel.components.speculative.eagle import (
     HFEagle3TargetModel,
     simulated_accept_length,
 )
-from nemo_automodel.components.speculative.eagle.draft_llama import LlamaEagle3DraftModel
+from nemo_automodel.components.speculative.eagle.draft_llama import (
+    LlamaEagle3DraftModel,
+    validate_draft_attn_implementation,
+)
 from nemo_automodel.components.speculative.eagle.eagle4 import (
     CANDIDATE_HEAD_KEYS,
     Eagle4CandidateHeadConfig,
@@ -341,7 +344,13 @@ def _validate_cached_eagle3_manifest(
     )
 
 
-def _validate_peagle_gates(backend: str, cached_target_path, packed_sequence_size: int, lk_loss_type=None) -> None:
+def _validate_peagle_gates(
+    backend: str,
+    cached_target_path: str | None,
+    packed_sequence_size: int,
+    lk_loss_type: str | None = None,
+    draft_attn_implementation: str | None = None,
+) -> None:
     """Reject P-EAGLE (parallel_drafting) combinations its trainer cannot honor.
 
     ``PEagleTrainerModule.forward`` consumes the live colocated target's full-vocab
@@ -376,6 +385,12 @@ def _validate_peagle_gates(backend: str, cached_target_path, packed_sequence_siz
             "parallel_drafting (P-EAGLE) does not support lk_loss_type; the LK acceptance objective "
             "lives in the EAGLE-3 TTT trainer, and the P-EAGLE partitioned KL path has no per-step "
             "acceptance term."
+        )
+    if draft_attn_implementation not in (None, "eager"):
+        raise NotImplementedError(
+            f"parallel_drafting (P-EAGLE) always runs flex_attention and does not support "
+            f"draft_attn_implementation={draft_attn_implementation!r}; omit draft_attn_implementation "
+            "or set it to 'eager'."
         )
 
 
@@ -728,12 +743,15 @@ class TrainEagle3Recipe(PeagleRecipeMixin, SpecDecodeRecipeBase):
         parallel_drafting = bool(recipe_cfg.get("parallel_drafting", False))
         # One value for the EAGLE-4 gate and the draft freeze below.
         freeze_embeddings = _resolve_freeze_embeddings(recipe_cfg, parallel_drafting)
+        raw_draft_attn = recipe_cfg.get("draft_attn_implementation", None)
+        draft_attn_implementation = "eager" if raw_draft_attn is None else raw_draft_attn
         if parallel_drafting:
             _validate_peagle_gates(
                 backend=recipe_cfg.get("target_model_backend", "colocated"),
                 cached_target_path=self.cached_target_path,
                 packed_sequence_size=int(recipe_cfg.get("packed_sequence_size", 0) or 0),
                 lk_loss_type=recipe_cfg.get("lk_loss_type", None),
+                draft_attn_implementation=raw_draft_attn,
             )
         # EAGLE-4: sliding-window draft layer and low-rank candidate head, trained in
         # two stages (see components/speculative/eagle/eagle4.py). Gated before the
@@ -780,6 +798,12 @@ class TrainEagle3Recipe(PeagleRecipeMixin, SpecDecodeRecipeBase):
                 ttt_steps=recipe_cfg.ttt_steps,
                 freeze_embeddings=freeze_embeddings,
             )
+        draft_attn_implementation = validate_draft_attn_implementation(
+            raw_draft_attn,
+            draft_cls=LlamaEagle3DraftModel if self.eagle4 is not None else draft_spec.draft_cls,
+            config=draft_base_config,
+            has_parallel_reconsideration=self.parallel_reconsideration is not None,
+        )
         self.dist_setup = None
         self.distributed_config = None
         self.device_mesh = None
@@ -827,11 +851,10 @@ class TrainEagle3Recipe(PeagleRecipeMixin, SpecDecodeRecipeBase):
         # tensor on load.
         draft_config["tie_word_embeddings"] = False
         # Draft attention backend. Defaults to ``eager`` to preserve the
-        # pre-FA2 numerics. Set ``recipe_args.draft_attn_implementation:
-        # flash_attention_2`` in YAML to opt into FlashAttention for the
-        # T x T causal block (Eagle3LlamaAttention merges FA's softmax_lse
-        # with the diagonal-extension columns in log space).
-        draft_config["attn_implementation"] = recipe_cfg.get("draft_attn_implementation", "eager")
+        # pre-FA2 numerics. ``from_dict`` moves ``attn_implementation`` into
+        # the HF-owned ``_attn_implementation``, so the draft reads its own
+        # ``draft_attn_implementation`` key.
+        draft_config["draft_attn_implementation"] = draft_attn_implementation
         # EAGLE-3.1 drafter-side toggles. ``fc_norm`` adds one RMSNorm per aux
         # hidden-state chunk before ``model.fc``; ``norm_output`` routes the
         # post-``norm`` hidden state into ``compute_logits``. The draft reads
@@ -945,6 +968,8 @@ class TrainEagle3Recipe(PeagleRecipeMixin, SpecDecodeRecipeBase):
         self.cp_group = None
         if self.cp_mesh is not None and self.cp_mesh.size() > 1:
             self.cp_group = self.cp_mesh.get_group()
+        if not parallel_drafting and self.cp_group is None:
+            logger.info("Draft attention backend: %s", draft_attn_implementation)
         # Load-balanced zig-zag sharding for the draft cp ring (vs the default
         # contiguous shard, which leaves the last rank doing ~2x the causal work).
         self.cp_zigzag = bool(recipe_cfg.get("cp_zigzag", False))

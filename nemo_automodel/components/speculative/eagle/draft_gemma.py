@@ -126,16 +126,15 @@ def _normalize_gemma4_draft_config(config: PretrainedConfig) -> None:
     # 2. RoPE: flatten the nested per-attention-type schedule to a standard
     #    full-rotary Llama RoPE on the global base. Clearing ``rope_parameters``
     #    routes ``_get_rope_config`` down the flat ``rope_theta`` path.
-    full_attention_config = config.per_layer_config["full_attention"]
     config.rope_theta = _extract_global_rope_theta(config)
     config.rope_parameters = None
     config.rope_scaling = None
-    # The draft uses the config ``head_dim`` (256 on all Gemma4 sizes) with full
-    # rotary; the target's global-attention ``partial_rotary_factor`` (0.25) and
-    # larger ``global_head_dim`` (512) apply only inside the frozen target.
+    # The single draft layer uses the base ``head_dim`` (256 on all Gemma4 sizes)
+    # and ``num_key_value_heads`` with full rotary; clear ``per_layer_config`` so
+    # the target's full-attention ``global_head_dim`` (512) does not override it.
     config.partial_rotary_factor = 1.0
-    config.head_dim = full_attention_config.head_dim
-    config.num_key_value_heads = full_attention_config.num_key_value_heads
+    if hasattr(type(config), "per_layer_config"):
+        config.per_layer_config = {}
     config.allow_global_per_layer_attribute_access = True
 
     # 3. MoE targets: the draft is a dense model, but on a MoE Gemma4
@@ -166,7 +165,13 @@ def gemma4_eagle4_draft_config(config: PretrainedConfig) -> dict[str, Any]:
     normalized = copy.deepcopy(config)
     _normalize_gemma4_draft_config(normalized)
     draft_config = normalized.to_dict()
-    for key in ("model_type", "per_layer_config", "rope_scaling", "rope_theta"):
+    for key in (
+        "model_type",
+        "per_layer_config",
+        "allow_global_per_layer_attribute_access",
+        "rope_scaling",
+        "rope_theta",
+    ):
         draft_config.pop(key, None)
     draft_config["rope_parameters"] = {"rope_type": "default", "rope_theta": normalized.rope_theta}
     return draft_config
