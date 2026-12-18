@@ -99,7 +99,6 @@ processor:
   _target_: nemo_automodel.components.models.nemochonk.processing.NemoChonkProcessor.from_pretrained
   pretrained_model_name_or_path: mistralai/NemoChonk-Flash-422B-A24B-Preview
   mode: finetuning
-  padding_side: right
   reasoning_effort: low
   empty_thinking_block: true
 
