@@ -22,7 +22,11 @@ from nemo_automodel.components.models.common import (
 from nemo_automodel.components.models.common.mtp import MTPConfig, MTPModule
 from nemo_automodel.components.models.nemotron4.config import Nemotron4TextConfig
 from nemo_automodel.components.models.nemotron4.gdp import Nemotron4PackedRows
-from nemo_automodel.components.models.nemotron4.layers import CP_LAYER_TYPE, Nemotron4Attention, Nemotron4Indexer
+from nemo_automodel.components.models.nemotron4.layers import (
+    CP_LAYER_TYPE,
+    Nemotron4Attention,
+    Nemotron4IndexerBase,
+)
 from nemo_automodel.components.models.nemotron4.moe import Nemotron4MoE
 from nemo_automodel.components.moe.config import MoEConfig
 
@@ -58,7 +62,7 @@ class Nemotron4MTPLayer(nn.Module):
         self.moe = Nemotron4MoE(config, moe_config, backend)
         self.final_layernorm = norm()
 
-    def indexers(self) -> list[Nemotron4Indexer]:
+    def indexers(self) -> list[Nemotron4IndexerBase]:
         """Return the indexer of this depth's attention."""
         return [self.self_attn.indexer]
 

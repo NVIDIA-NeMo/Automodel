@@ -668,7 +668,7 @@ class Nemotron4Block(nn.Module):
             config.wide_residual_num_streams, config.wide_residual_retention_max_forget
         )
 
-    def indexers(self) -> list[Nemotron4Indexer]:
+    def indexers(self) -> list[Nemotron4IndexerBase]:
         """Return the indexer of this block's attention; none for a GDP or an MLP block."""
         return [] if self.is_mixer or self.mlp is not None else [self.self_attn.indexer]
 
@@ -750,7 +750,7 @@ class Nemotron4ShortcutMoEBlock(nn.Module):
         self.moe = Nemotron4MoE(config, moe_config, backend)
         self.moe_residual_connection = Nemotron4WideResidualConnection(num_streams, max_forget)
 
-    def indexers(self) -> list[Nemotron4Indexer]:
+    def indexers(self) -> list[Nemotron4IndexerBase]:
         """Return the indexer of this block's attention; none for a GDP mixer."""
         return [self.self_attn.indexer] if self.is_attention else []
 

@@ -123,7 +123,7 @@ class Nemotron4TextModel(nn.Module):
             backend.rms_norm, config.hidden_size, eps=config.rms_norm_eps, dtype=dtype
         )
 
-    def indexers(self) -> list[Nemotron4Indexer]:
+    def indexers(self) -> list[Nemotron4IndexerBase]:
         """Return the indexers of the attention blocks, in layer order."""
         return [indexer for layer in self.layers.values() for indexer in layer.indexers()]
 
