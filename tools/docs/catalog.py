@@ -59,6 +59,8 @@ _DOC_ARCH_ALIASES = {
     # Mistral4 text model is the backbone of Mistral-Small-4 VLM; documented
     # on the Mistral-Small-4 page via the recipe path ``mistral4``.
     "Mistral4ForCausalLM": "mistral4",
+    # Nemotron Shortcut is registered before its model page; the page goes in a separate docs change.
+    "Nemotron4ForConditionalGeneration": "Nemotron",
     # OLMo2 page uses the vendor-branded spelling ``OLMo2`` (all caps "OLM");
     # HF normalized the class name to ``Olmo2``.
     "Olmo2ForCausalLM": "OLMo2ForCausalLM",
