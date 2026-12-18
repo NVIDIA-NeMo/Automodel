@@ -139,7 +139,7 @@ def _run_fsdp2_ragged_negatives_worker(backend: str, device_type: str) -> None:
         mesh[("dp_replicate", "dp_shard", "cp")]._flatten("dp_cp")
         fully_shard(student.embedding, mesh=mesh["dp_shard"], reshard_after_forward=True)
         assert isinstance(student.embedding.weight, DTensor)
-        optimizer = torch.optim.AdamW(student.parameters(), lr=1e-2)
+        optimizer = torch.optim.AdamW(student.parameters(), lr=1e-2, foreach=False)
 
         recipe = EmbeddingDistillRecipe.__new__(EmbeddingDistillRecipe)
         recipe.loss_weights = {
