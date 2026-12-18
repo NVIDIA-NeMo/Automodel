@@ -50,6 +50,7 @@ checkpoint.
 | --- | --- |
 | LoRA on MedPix-VQA | [nemochonk_flash_medpix_packed_lora_gb300.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/nemochonk/nemochonk_flash_medpix_packed_lora_gb300.yaml) |
 | Full fine-tuning on MedPix-VQA | [nemochonk_flash_medpix_packed_ep32_gb300.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/nemochonk/nemochonk_flash_medpix_packed_ep32_gb300.yaml) |
+| Full fine-tuning on Tulu 3 rows of 131,072 tokens | [nemochonk_flash_tulu3_packed_128k_cp32_ep64_gb300.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/nemochonk/nemochonk_flash_tulu3_packed_128k_cp32_ep64_gb300.yaml) |
 
 ### MedPix-VQA Configuration
 
@@ -90,6 +91,24 @@ cross-entropy plus 0.1 times the mean of the three prediction-depth losses.
 Both recipes add the loss of the three multi-token prediction depths to the training loss. A query
 with more than 2,048 visible keys keeps the 2,048 keys its indexer scores highest; shorter rows attend
 to every key.
+
+### Rows of 131,072 Tokens Under Context Parallelism
+
+[nemochonk_flash_tulu3_packed_128k_cp32_ep64_gb300.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/nemochonk/nemochonk_flash_tulu3_packed_128k_cp32_ep64_gb300.yaml) runs full fine-tuning of NemoChonk Flash on
+[Tulu 3](https://huggingface.co/datasets/allenai/tulu-3-sft-mixture) rows of 131,072 tokens.
+[prepare_tulu3.py](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/nemochonk/prepare_tulu3.py) shuffles the conversations with seed 1234 and tokenizes them with the
+checkpoint's own tokenizer and chat format; whole conversations are packed into the rows and the assistant
+tokens are supervised. Each row is split by token over 32 context-parallel ranks, 4,096 tokens per
+rank: a rank's queries attend to the keys and values gathered from the whole row. Activation checkpointing
+is on, the learning rate is 5e-6 after a 30-step linear warm-up, and gradients are clipped at 1.0.
+
+| Layout | Rows per step | Trainable parameters | Steps | Loss, mean of the first 20 steps | Loss, mean of the last 20 steps | Allocated memory per GPU | Step time, median | Tokens per second |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 nodes x 4 GB300, CP32 x EP64 | 2 x 131,072 tokens | 433.7B | 300 | 0.81 | 0.70 | 169.2 GiB | 5.2 s | 49,500 |
+
+- All losses and gradient norms are finite. Most of the decrease falls inside the warm-up.
+- 20.6 % of the row positions are queries that drop valid keys, so sparse selection is exercised.
+- The two rows of a step go to two data-parallel replicas of 32 context-parallel ranks each.
 
 ## Checkpoint
 
