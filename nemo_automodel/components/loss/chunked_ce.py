@@ -100,7 +100,24 @@ def _differentiate_chunks(
     grad_out: torch.Tensor,
     loss_sum: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-    """Differentiate one token chunk at a time, optionally accumulating the FP32 loss into a scalar."""
+    """Differentiate local token chunks against a dense, unsharded projection.
+
+    All tensors reside on the same device. At least one floating-point input requires gradients.
+
+    Args:
+        hidden: Floating-point hidden states of shape [tokens, hidden_size].
+        weight: Projection of shape [vocab, hidden_size], compatible with hidden under the active autocast policy.
+        labels: Integer class indices of shape [tokens].
+        chunk_len: Maximum number of tokens per projection.
+        compute_loss: Per-chunk function returning FP32 losses of shape [chunk_tokens].
+        grad_out: Upstream loss gradients of shape [tokens].
+        loss_sum: Optional FP32 scalar updated in place with each chunk's detached loss sum.
+
+    Returns:
+        Gradients in input order, or None for each frozen input. The hidden gradient matches hidden's shape and
+        dtype. The [vocab, hidden_size] weight gradient uses FP64 for FP64 weights and FP32 otherwise. The caller
+        casts it back to the weight dtype. Only loss_sum is mutated.
+    """
     grad_hidden = torch.empty_like(hidden) if hidden.requires_grad else None
     # Accumulate across chunks in fp32, avoiding repeated bf16 rounding.
     accum_dtype = torch.float64 if weight.dtype == torch.float64 else torch.float32
@@ -180,7 +197,18 @@ class _ChunkedLinearCE(torch.autograd.Function):
     def backward(
         ctx: Any, grad_out: torch.Tensor
     ) -> tuple[torch.Tensor | None, torch.Tensor | None, None, None, None, None]:
-        """Apply the scalar adjoint to saved gradients or recompute one token chunk at a time."""
+        """Scale saved gradients or recompute each token chunk.
+
+        Args:
+            ctx: Saved local gradients for the summed loss, or dense [tokens, hidden_size] states,
+                [vocab, hidden_size] weights and [tokens] labels for recomputation.
+            grad_out: Floating-point gradient on the loss device, scalar for precomputed gradients
+                and shaped [tokens] for recomputation.
+
+        Returns:
+            Hidden and weight gradients in the respective input shapes and dtypes, or None for frozen inputs,
+            followed by four None entries. No input is mutated.
+        """
         if ctx.precompute_grads:
             grad_hidden, grad_weight = ctx.saved_tensors
             return (

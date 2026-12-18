@@ -111,6 +111,8 @@ def _worker():
         torch.cuda.set_device(rank)
         device = torch.device("cuda", rank)
         mesh = init_device_mesh("cuda", (2,), mesh_dim_names=("dp_cp",))
+        # Different chunk shapes may select different reduced-precision GEMMs under the "high" default.
+        torch.set_float32_matmul_precision("highest")
         for empty_rank, precompute_grads in product((False, True), repeat=2):
             torch.manual_seed(43)
             hidden = torch.randn(2, 11, 16, device=device)
