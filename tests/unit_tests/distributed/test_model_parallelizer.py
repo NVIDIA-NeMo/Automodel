@@ -14,17 +14,18 @@
 
 """Tests for the model-owned parallelization contract."""
 
+from contextlib import ExitStack
 from copy import deepcopy
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.nn as nn
-from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 
 from nemo_automodel.components.distributed import (
     DDPConfig,
@@ -32,7 +33,9 @@ from nemo_automodel.components.distributed import (
     MegatronFSDPConfig,
     MeshContext,
     ModelParallelizer,
+    ParallelismSizes,
 )
+from nemo_automodel.components.distributed.mesh import MeshAxisName
 from nemo_automodel.components.distributed.model_parallelizer import (
     _parallelize_moe,
     get_model_parallelizer,
@@ -451,3 +454,192 @@ def test_cp_dispatch_accepts_modules_without_transformers_capabilities(monkeypat
     assert parallelize_model(model, context) is model
     fsdp.assert_called_once_with(model, context, parallelizer=get_model_parallelizer(model))
     assert not hasattr(model, "supports")
+
+
+def test_megatron_fsdp_call_chain_plumbs_mesh_context(monkeypatch):
+    """parallelize_model forwards full MeshContext through _parallelize_megatron_fsdp and parallelize_megatron_fsdp."""
+    from nemo_automodel.components.distributed import megatron_fsdp as mfsdp
+
+    mesh = MagicMock()
+    mesh.get_rank.return_value = 0
+    mesh._get_root_mesh.return_value = mesh
+    mesh.mesh_dim_names = ("dp", "cp", "tp")
+    mesh._flatten_mapping = {"dp_cp": MagicMock()}
+    tp_mesh = MagicMock()
+    tp_mesh.size.return_value = 1
+    cp_mesh = MagicMock()
+    cp_mesh.size.return_value = 2
+    mesh.__getitem__ = lambda self, key: {"tp": tp_mesh, "cp": cp_mesh}.get(key, MagicMock())
+
+    wrapped_model = nn.Linear(2, 2)
+    strat_mock = MagicMock(return_value=(wrapped_model, None))
+    monkeypatch.setattr(mfsdp, "dist", MagicMock(get_world_size=lambda: 4), raising=True)
+    monkeypatch.setattr(mfsdp, "megatron_fsdp_strategy_parallelize", strat_mock, raising=True)
+
+    model = nn.Linear(2, 2)
+    reapply = Mock()
+    context = MeshContext.from_meshes(
+        mesh,
+        strategy_config=MegatronFSDPConfig(zero_dp_strategy=2, report_nan_in_param_grad=True),
+        reapply_trainability=reapply,
+    )
+
+    assert parallelize_model(model, context) is wrapped_model
+    strat_mock.assert_called_once()
+    kwargs = strat_mock.call_args.kwargs
+    assert kwargs["device_mesh"] is mesh
+    assert kwargs["dp_shard_dim"] == MeshAxisName.DP_CP
+    assert kwargs["tp_dim"] == MeshAxisName.TP
+    assert kwargs["zero_dp_strategy"] == 2
+    assert kwargs["report_nan_in_param_grad"] is True
+    assert kwargs["reapply_trainability"] is reapply
+
+
+def test_megatron_fsdp_call_chain_requires_device_mesh():
+    model = nn.Linear(2, 2)
+    context = MeshContext(strategy_config=MegatronFSDPConfig())
+
+    with pytest.raises(ValueError, match="Megatron-FSDP parallelization requires mesh_context.device_mesh."):
+        parallelize_model(model, context)
+
+
+class _FakeMPPolicy:
+    def __init__(self, *, main_params_dtype, main_grads_dtype, grad_comm_dtype):
+        self.main_params_dtype = main_params_dtype
+        self.main_grads_dtype = main_grads_dtype
+        self.grad_comm_dtype = grad_comm_dtype
+
+
+class _FakeShardedModule(nn.Module):
+    def __init__(self, module: nn.Module):
+        super().__init__()
+        self.module = module
+        self.replaced = False
+
+    def _replace_param_with_distributed_if_needed(self):
+        self.replaced = True
+
+
+def _megatron_fsdp_gloo_worker(rank: int, world_size: int, rendezvous: str, scenario: str) -> None:
+    torch.set_num_threads(1)
+    dist.init_process_group(
+        "gloo", init_method=rendezvous, rank=rank, world_size=world_size, timeout=timedelta(seconds=30)
+    )
+    try:
+        from nemo_automodel.components.distributed import megatron_fsdp as mfsdp
+        from nemo_automodel.components.distributed import parallelizer as par_mod
+
+        calls = []
+
+        def fake_fully_shard_model(
+            *,
+            module,
+            fsdp_unit_modules,
+            device_mesh,
+            dp_shard_dim,
+            tp_dim,
+            zero_dp_strategy,
+            init_model_with_meta_device,
+            mixed_precision_policy,
+            overlap_grad_reduce,
+            overlap_param_gather,
+            report_nan_in_param_grad,
+            average_in_collective,
+            disable_bucketing,
+            calculate_per_token_loss,
+            keep_fp8_transpose_cache,
+            nccl_ub,
+            fsdp_double_buffer,
+        ):
+            del (
+                fsdp_unit_modules,
+                device_mesh,
+                zero_dp_strategy,
+                init_model_with_meta_device,
+                mixed_precision_policy,
+                overlap_grad_reduce,
+                overlap_param_gather,
+                report_nan_in_param_grad,
+                average_in_collective,
+                disable_bucketing,
+                calculate_per_token_loss,
+                keep_fp8_transpose_cache,
+                nccl_ub,
+                fsdp_double_buffer,
+            )
+            calls.append({"dp_shard_dim": dp_shard_dim, "tp_dim": tp_dim})
+            return _FakeShardedModule(module)
+
+        parallelize_module_mock = Mock()
+        get_plan_mock = Mock(return_value={})
+        reapply_calls = []
+
+        def reapply(mod):
+            reapply_calls.append(mod)
+
+        config = MegatronFSDPConfig(megatron_fsdp_unit_modules=["torch.nn.Linear"])
+        if scenario == "dp2_cp1_tp1":
+            context = MeshContext.build(
+                config,
+                ParallelismSizes(dp_size=2, cp_size=1, tp_size=1),
+                reapply_trainability=reapply,
+            )
+        elif scenario == "dp1_cp2_tp1":
+            context = MeshContext.build(
+                config,
+                ParallelismSizes(dp_size=1, cp_size=2, tp_size=1),
+                reapply_trainability=reapply,
+            )
+        elif scenario == "mesh2d_dp_cp_tp":
+            mesh = init_device_mesh("cpu", (2, 1), mesh_dim_names=("dp_cp", "tp"))
+            context = MeshContext.from_meshes(
+                mesh,
+                strategy_config=config,
+                reapply_trainability=reapply,
+            )
+        elif scenario == "dp1_cp1_tp2":
+            context = MeshContext.build(
+                config,
+                ParallelismSizes(dp_size=1, cp_size=1, tp_size=2),
+                reapply_trainability=reapply,
+            )
+        else:
+            raise AssertionError(f"Unexpected scenario: {scenario}")
+
+        model = nn.Linear(4, 4)
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(par_mod, "HAVE_MEGATRON_FSDP", True))
+            stack.enter_context(patch.object(par_mod, "MegatronFSDPMixedPrecisionPolicy", _FakeMPPolicy))
+            stack.enter_context(patch.object(par_mod, "megatron_fsdp_fully_shard_model", fake_fully_shard_model))
+            stack.enter_context(patch.object(par_mod, "parallelize_module", parallelize_module_mock))
+            stack.enter_context(patch.object(mfsdp, "_get_parallel_plan", get_plan_mock))
+            out = parallelize_model(model, context)
+
+        assert reapply_calls == [model]
+        if scenario == "dp2_cp1_tp1":
+            assert calls == [{"dp_shard_dim": MeshAxisName.DP, "tp_dim": MeshAxisName.TP}]
+            assert isinstance(out, _FakeShardedModule)
+            assert out.replaced is True
+            parallelize_module_mock.assert_not_called()
+        elif scenario in ("dp1_cp2_tp1", "mesh2d_dp_cp_tp"):
+            assert calls == [{"dp_shard_dim": MeshAxisName.DP_CP, "tp_dim": MeshAxisName.TP}]
+            assert isinstance(out, _FakeShardedModule)
+            assert out.replaced is True
+            parallelize_module_mock.assert_not_called()
+        elif scenario == "dp1_cp1_tp2":
+            assert calls == []
+            assert out is model
+            parallelize_module_mock.assert_called_once()
+            get_plan_mock.assert_called_once()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("scenario", ["dp2_cp1_tp1", "dp1_cp2_tp1", "mesh2d_dp_cp_tp", "dp1_cp1_tp2"])
+def test_megatron_fsdp_two_process_gloo_real_mesh_routing(tmp_path: Path, scenario: str) -> None:
+    torch.multiprocessing.spawn(
+        _megatron_fsdp_gloo_worker,
+        args=(2, (tmp_path / "rendezvous").as_uri(), scenario),
+        nprocs=2,
+    )
