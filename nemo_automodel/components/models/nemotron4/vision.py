@@ -20,7 +20,7 @@
 # (``Mistral3PatchMerger``, ``Mistral3MultiModalProjector``), Copyright 2025 HuggingFace Inc. team.
 # Both files are under the Apache License 2.0.
 
-"""Vision tower and multimodal projector of Nemotron 4, and the placement of image features in the token rows.
+"""Vision tower and multimodal projector of Nemotron Shortcut, and the placement of image features in the token rows.
 
 The tower is a Pixtral encoder: a patch convolution, a norm, and pre-norm blocks of full self-attention with an
 axial rotary embedding and a gated MLP. Every image is encoded on its own, so its features do not depend on the
@@ -131,16 +131,16 @@ class Nemotron4VisionTower(nn.Module):
         head_dim = config.get("head_dim", hidden_size // heads)
         if rope["rope_type"] != "axial":
             raise ValueError(
-                f"Nemotron 4 vision tower implements the axial rotary embedding, not {rope['rope_type']!r}"
+                f"Nemotron Shortcut vision tower implements the axial rotary embedding, not {rope['rope_type']!r}"
             )
         if config.get("model_type", "pixtral") != "pixtral" or config.get("attention_dropout", 0.0):
             raise ValueError(
-                "Nemotron 4 vision tower implements the Pixtral encoder without attention dropout, not "
+                "Nemotron Shortcut vision tower implements the Pixtral encoder without attention dropout, not "
                 f"model_type {config.get('model_type')!r} with attention_dropout {config.get('attention_dropout')}"
             )
         if head_dim * heads != hidden_size or head_dim % 4:
             raise ValueError(
-                f"Nemotron 4 vision tower needs hidden_size = heads * head_dim with head_dim a multiple of 4, got "
+                f"Nemotron Shortcut vision tower needs hidden_size = heads * head_dim with head_dim a multiple of 4, got "
                 f"{hidden_size}, {heads} and {head_dim}"
             )
         self.patch_size = config["patch_size"]
@@ -232,7 +232,7 @@ class Nemotron4MultiModalProjector(nn.Module):
         super().__init__()
         if config.vision_feature_layer != -1:
             raise ValueError(
-                f"Nemotron 4 projects the last layer of the vision tower, not layer {config.vision_feature_layer}"
+                f"Nemotron Shortcut projects the last layer of the vision tower, not layer {config.vision_feature_layer}"
             )
         vision_width, text_width = config.vision_config["hidden_size"], config.text_config.hidden_size
         bias = config.multimodal_projector_bias
@@ -314,12 +314,12 @@ def image_feature_index(
         index = int(image[broken.nonzero()[0, 0]])
         rows, width = merged_grids[index]
         raise ValueError(
-            f"Nemotron 4 image {index} of the batch needs its complete grid of {rows} x {width} image tokens, each "
+            f"Nemotron Shortcut image {index} of the batch needs its complete grid of {rows} x {width} image tokens, each "
             "row followed by one token, inside one document; its tokens are cut or misplaced"
         )
     if position.numel() != features:
         raise ValueError(
-            f"Nemotron 4 got {position.numel()} image tokens for {features} features of {len(merged_grids)} images"
+            f"Nemotron Shortcut got {position.numel()} image tokens for {features} features of {len(merged_grids)} images"
         )
     index = torch.full((total,), -1, dtype=torch.long, device=device)
     index[position] = torch.arange(features, device=device)

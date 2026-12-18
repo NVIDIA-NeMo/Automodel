@@ -1,7 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exchange Nemotron 4 weights between the native modules and the published checkpoint layout."""
+"""Exchange Nemotron Shortcut weights between the native modules and the published checkpoint layout."""
 
 from __future__ import annotations
 
@@ -68,7 +68,7 @@ def _native_mtp_name(key: str) -> str:
     if rest.startswith("block."):
         rest = rest[len("block.") :]
     elif not rest.startswith(_MTP_FUSION_NAMES):
-        raise ValueError(f"Unexpected Nemotron 4 checkpoint tensor {key!r}")
+        raise ValueError(f"Unexpected Nemotron Shortcut checkpoint tensor {key!r}")
     return f"{MTP_KEY_PREFIX}{depth}.{rest}"
 
 
@@ -80,7 +80,7 @@ def _published_mtp_name(fqn: str) -> str:
 
 
 class Nemotron4StateDictAdapter(StateDictAdapter):
-    """Rename between the native module names and the names of the published Nemotron 4 weights.
+    """Rename between the native module names and the names of the published Nemotron Shortcut weights.
 
     The text weights keep their published names (``model.language_model.*`` and ``lm_head.weight``), except
     the GDP decay parameters ``mixer.A_log`` and ``mixer.dt_bias``, which the model holds in
@@ -178,7 +178,7 @@ class Nemotron4StateDictAdapter(StateDictAdapter):
                 native[key] = value
                 continue
             if not key.startswith(TEXT_KEY_PREFIXES):
-                raise ValueError(f"Unexpected Nemotron 4 checkpoint tensor {key!r}")
+                raise ValueError(f"Unexpected Nemotron Shortcut checkpoint tensor {key!r}")
             if key.startswith(PUBLISHED_MTP_KEY_PREFIX):
                 if not self.keep_mtp:
                     continue

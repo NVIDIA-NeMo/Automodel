@@ -1,7 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Nemotron 4 against an FP64 forward written here from the model definition.
+"""Nemotron Shortcut against an FP64 forward written here from the model definition.
 
 The FP64 forward reads the published weight layout and uses none of the model's modules or helpers, so it also
 checks the state-dict adapter: per-token loops for the gated delta product and for the routed experts, explicit
@@ -699,7 +699,7 @@ def test_adapter_exchanges_published_layout_and_drops_only_vision_weights() -> N
     native = model.state_dict_adapter.from_hf({**published, **vision})
     assert native.keys() == state.keys()
     assert all(torch.equal(native[key], state[key]) for key in state)
-    with pytest.raises(ValueError, match="Unexpected Nemotron 4 checkpoint tensor"):
+    with pytest.raises(ValueError, match="Unexpected Nemotron Shortcut checkpoint tensor"):
         model.state_dict_adapter.from_hf({"model.audio_tower.weight": torch.zeros(1)})
     # A saved LoRA adapter comes back under the PEFT prefix and must reach the checkpoint code by its name.
     adapter_key = "base_model.model.model.language_model.layers.0.mixer.in_proj.lora_A.weight"

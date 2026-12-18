@@ -1,7 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Distributed-parallelization registration for Nemotron 4."""
+"""Distributed-parallelization registration for Nemotron Shortcut."""
 
 from __future__ import annotations
 

@@ -1,7 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Compiled FP32 chains of Nemotron 4 that keep only their inputs between the forward and the backward pass.
+"""Compiled FP32 chains of Nemotron Shortcut that keep only their inputs between the forward and the backward pass.
 
 A chain is a function of tensors that does its arithmetic in FP32 and rounds once to the dtype of its
 activation input. ``input_only_region`` compiles the chain and its vector-Jacobian product: the forward is one

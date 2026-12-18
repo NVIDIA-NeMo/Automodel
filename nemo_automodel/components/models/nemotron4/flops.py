@@ -1,7 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Model FLOPs of Nemotron 4 text training, registered through ``flops_formula`` on the two config classes."""
+"""Model FLOPs of Nemotron Shortcut text training, registered through ``flops_formula`` on the two config classes."""
 
 from __future__ import annotations
 
@@ -55,7 +55,7 @@ def model_flops(text: Nemotron4TextConfig, gbs: int = 1, seq_len: int | None = N
     """
     length = text.max_position_embeddings if seq_len is None else seq_len
     if length <= 0 or gbs <= 0:
-        raise ValueError("Nemotron 4 FLOPs need a positive seq_len and gbs")
+        raise ValueError("Nemotron Shortcut FLOPs need a positive seq_len and gbs")
     hidden = text.hidden_size
     kinds = text.layer_types or []
     gdp_layers = sum(kind in ("linear_attention", "shortcut_moe_gdp") for kind in kinds)

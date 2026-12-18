@@ -1,7 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Context parallelism for Nemotron 4: contiguous token shards, sequence mixers run over heads.
+"""Context parallelism for Nemotron Shortcut: contiguous token shards, sequence mixers run over heads.
 
 Rank ``r`` of the context-parallel group holds the tokens ``[r * local, (r + 1) * local)`` of every row. Everything
 that works token by token (projections, norms, the wide residual, the experts, the head) runs on the local tokens.
@@ -166,7 +166,7 @@ def shard_batch_for_nemotron4_cp(
         if attention_mask is not None:
             if attention_mask.dtype != torch.bool and bool((attention_mask > 1).any()):
                 raise ValueError(
-                    "Nemotron 4 takes a 0/1 attention_mask; document ids of packed rows are not supported, "
+                    "Nemotron Shortcut takes a 0/1 attention_mask; document ids of packed rows are not supported, "
                     "pass seq_lens"
                 )
             valid = attention_mask != 0
@@ -174,14 +174,16 @@ def shard_batch_for_nemotron4_cp(
             valid = ~padding_mask.bool()
         seq_lens = valid.sum(dim=-1, keepdim=True)
         if not torch.equal(valid, torch.arange(valid.shape[1], device=valid.device) < seq_lens):
-            raise ValueError("Nemotron 4 context parallelism takes right-padded rows or packed rows with seq_lens")
+            raise ValueError(
+                "Nemotron Shortcut context parallelism takes right-padded rows or packed rows with seq_lens"
+            )
     elif attention_mask is not None or padding_mask is not None:
-        raise ValueError("Nemotron 4 derives the masks of packed rows from seq_lens; pass no mask with it")
+        raise ValueError("Nemotron Shortcut derives the masks of packed rows from seq_lens; pass no mask with it")
     else:
         # The model checks the spans against the row it receives, which is longer after the padding below.
         spans = (seq_lens if seq_lens_padded is None else seq_lens_padded).clamp_min(0)
         if bool((spans.sum(dim=-1) > batch["input_ids"].shape[1]).any()):
-            raise ValueError("Nemotron 4 packed rows need spans that fit the row")
+            raise ValueError("Nemotron Shortcut packed rows need spans that fit the row")
     # The numbering of the image tokens is made on the whole rows; every rank keeps the slice of its tokens.
     numbered = "image_feature_index" in batch
     context_factory, batch, layout = shard_batch_contiguous(

@@ -4,7 +4,7 @@
 # Provenance: follows the model's reference implementation by its authors (Apache License 2.0, Copyright NVIDIA
 # Corporation and the HuggingFace Inc. team), not published yet; the URL and revision are added when it is.
 
-"""Nemotron 4 text decoder, built under the module names of the vision-language checkpoint."""
+"""Nemotron Shortcut text decoder, built under the module names of the vision-language checkpoint."""
 
 from __future__ import annotations
 
@@ -198,7 +198,7 @@ class Nemotron4Model(nn.Module):
 
 
 class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
-    """Nemotron 4 causal language model, with the checkpoint's vision tower when it is asked for.
+    """Nemotron Shortcut causal language model, with the checkpoint's vision tower when it is asked for.
 
     Without ``build_vision_tower`` only the text weights are built and loaded. A checkpoint with multi-token
     prediction depths gets its prediction head, which runs in training mode; pass
@@ -304,7 +304,7 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
         """
         super().__init__()
         if build_vision_tower and not config.vision_config:
-            raise ValueError("Nemotron 4 build_vision_tower needs the checkpoint's vision_config")
+            raise ValueError("Nemotron Shortcut build_vision_tower needs the checkpoint's vision_config")
         config.validate_architecture()
         config.require_supported()
         reject_unsupported_tie_word_embeddings(type(self), config)
@@ -330,7 +330,7 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
         if self.mtp_config.enabled:
             self.mtp = nemotron4_mtp(text_config, self.moe_config, backend, dtype, self.mtp_config)
         if indexer_loss_coeff is not None and indexer_loss_coeff < 0:
-            raise ValueError(f"Nemotron 4 indexer_loss_coeff must not be negative, got {indexer_loss_coeff}")
+            raise ValueError(f"Nemotron Shortcut indexer_loss_coeff must not be negative, got {indexer_loss_coeff}")
         if indexer_loss_coeff:
             indexers = self.model.language_model.indexers()
             if self.mtp is not None:
@@ -353,7 +353,7 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
     def prepare_model_inputs_for_cp(
         self, batch: dict[str, BatchValue], *, num_chunks: int = 1
     ) -> dict[str, ContextParallelSharder]:
-        """Return the batch sharder of Nemotron 4's context parallelism.
+        """Return the batch sharder of Nemotron Shortcut's context parallelism.
 
         Args:
             batch: Full-sequence batch; unchanged until the returned sharder is invoked.
@@ -407,7 +407,7 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
                     batch.get("seq_lens_padded"),
                 )
             elif bool((batch["input_ids"] == self.config.image_token_id).any()):
-                raise ValueError("Nemotron 4 image tokens need pixel_values and image_sizes")
+                raise ValueError("Nemotron Shortcut image tokens need pixel_values and image_sizes")
         if self.mtp is not None and batch.get("seq_lens") is not None and (cp_mesh is None or cp_mesh.size() == 1):
             # The loss of the prediction depths drops the targets that lie in another document: it reads the
             # document of every token here.
@@ -498,14 +498,14 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
             or image_sizes.is_floating_point()
         ):
             got = "none" if image_sizes is None else f"{image_sizes.dtype} of shape {tuple(image_sizes.shape)}"
-            raise ValueError(f"Nemotron 4 pixel_values need integer image_sizes of shape [images, 2], got {got}")
+            raise ValueError(f"Nemotron Shortcut pixel_values need integer image_sizes of shape [images, 2], got {got}")
         patch, limit = self.config.vision_config["patch_size"], self.config.vision_config["image_size"]
         cell = patch * self.config.spatial_merge_size
         grids = []
         for index, (height, width) in enumerate(image_sizes.tolist()):
             if height <= 0 or width <= 0 or height % cell or width % cell or max(height, width) > limit:
                 raise ValueError(
-                    f"Nemotron 4 image {index} of the batch is {height} x {width} pixels; both sides must be "
+                    f"Nemotron Shortcut image {index} of the batch is {height} x {width} pixels; both sides must be "
                     f"positive multiples of {cell}, at most {limit}"
                 )
             grids.append((height // patch, width // patch))
@@ -590,7 +590,7 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
                 or pixel_values.shape[3] < width
             ):
                 raise ValueError(
-                    f"Nemotron 4 image_sizes describe {len(grids)} images of up to {height} x {width} pixels with "
+                    f"Nemotron Shortcut image_sizes describe {len(grids)} images of up to {height} x {width} pixels with "
                     f"{channels} channels; pixel_values has shape {tuple(pixel_values.shape)}"
                 )
             place = (feature_index >= 0).flatten().nonzero().squeeze(-1)
@@ -702,24 +702,28 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
                 an image does not have its complete grid of image tokens inside one document.
         """
         if cp_context is not None and seq_lens is None:
-            raise ValueError("Nemotron 4 context parallelism needs the seq_lens its batch sharder writes")
+            raise ValueError("Nemotron Shortcut context parallelism needs the seq_lens its batch sharder writes")
         del output_hidden_states, position_ids, qkv_format, mtp_per_depth_position_ids, _packed_seq_ids
         if pixel_values is not None and self.model.vision_tower is None:
-            raise ValueError("Nemotron 4 image inputs need a model built with build_vision_tower=True")
+            raise ValueError("Nemotron Shortcut image inputs need a model built with build_vision_tower=True")
         for name, mask in (("attention_mask", attention_mask), ("padding_mask", padding_mask)):
             if mask is not None and mask.shape != input_ids.shape[:2]:
-                raise ValueError(f"Nemotron 4 expects {name} of shape [batch, sequence], got {tuple(mask.shape)}")
+                raise ValueError(
+                    f"Nemotron Shortcut expects {name} of shape [batch, sequence], got {tuple(mask.shape)}"
+                )
         inputs_embeds = None
         if self.model.vision_tower is not None:
             if cp_context is None:
                 if image_feature_index is not None:
-                    raise ValueError("Nemotron 4 takes image_feature_index from its context-parallel sharder only")
+                    raise ValueError(
+                        "Nemotron Shortcut takes image_feature_index from its context-parallel sharder only"
+                    )
                 if pixel_values is None and bool((input_ids == self.config.image_token_id).any()):
-                    raise ValueError("Nemotron 4 image tokens need pixel_values and image_sizes")
+                    raise ValueError("Nemotron Shortcut image tokens need pixel_values and image_sizes")
             if pixel_values is not None and image_feature_index is None:
                 if cp_context is not None:
                     raise ValueError(
-                        "Nemotron 4 images under context parallelism need the image_feature_index its batch "
+                        "Nemotron Shortcut images under context parallelism need the image_feature_index its batch "
                         "sharder writes"
                     )
                 image_feature_index = self._image_feature_index(
@@ -729,7 +733,9 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
         rows = None
         if seq_lens is not None:
             if attention_mask is not None or padding_mask is not None:
-                raise ValueError("Nemotron 4 derives the masks of packed rows from seq_lens; pass no mask with it")
+                raise ValueError(
+                    "Nemotron Shortcut derives the masks of packed rows from seq_lens; pass no mask with it"
+                )
             local = input_ids.shape[1]
             if cp_context is None:
                 rows, attention_mask = Nemotron4PackedRows.from_lengths(seq_lens, seq_lens_padded, local)
@@ -743,7 +749,7 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
                 # Checked on the device, without a host synchronization.
                 torch._assert_async(
                     (attention_mask <= 1).all(),
-                    "Nemotron 4 takes a 0/1 attention_mask; document ids of packed rows are not supported, "
+                    "Nemotron Shortcut takes a 0/1 attention_mask; document ids of packed rows are not supported, "
                     "pass seq_lens",
                 )
             attention_mask = attention_mask != 0
@@ -759,7 +765,7 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
             if embed_tokens is not None:
                 if (cp_context is None) != (mtp_per_depth_input_ids is None):
                     raise ValueError(
-                        "Nemotron 4 multi-token prediction under context parallelism reads the token IDs that "
+                        "Nemotron Shortcut multi-token prediction under context parallelism reads the token IDs that "
                         "prepare_mtp_inputs_for_cp shifts on the whole rows, and takes them in no other case"
                     )
                 # Only this stage holds the token embedding; the stage with the prediction head reads these. A
@@ -771,7 +777,7 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
                 mtp_embed_inputs = tuple(embed_tokens(ids) for ids in shifted)
         if len(mtp_embed_inputs) != staged_depths:
             raise ValueError(
-                f"Nemotron 4 takes the shifted-token embeddings of its {staged_depths} prediction depths from the "
+                f"Nemotron Shortcut takes the shifted-token embeddings of its {staged_depths} prediction depths from the "
                 f"previous pipeline stage only, got {len(mtp_embed_inputs)}"
             )
         if self.lm_head is None:
@@ -781,7 +787,7 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
         if self._pp_return_hidden_states:
             if staged_depths:
                 raise ValueError(
-                    "Nemotron 4 multi-token prediction on a pipeline needs a loss that takes logits "
+                    "Nemotron Shortcut multi-token prediction on a pipeline needs a loss that takes logits "
                     "(MaskedCrossEntropy), not the fused linear cross-entropy"
                 )
             return hidden
@@ -817,7 +823,7 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
             return Nemotron4CausalLMOutput(logits=logits, hidden_states=hidden)
         if (cp_context is None) != (mtp_per_depth_input_ids is None):
             raise ValueError(
-                "Nemotron 4 multi-token prediction under context parallelism reads the token IDs that "
+                "Nemotron Shortcut multi-token prediction under context parallelism reads the token IDs that "
                 "prepare_mtp_inputs_for_cp shifts on the whole rows, and takes them in no other case"
             )
         # Every depth conditions on plain token embeddings, at image tokens as well.
@@ -860,7 +866,9 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
         """
         del text_model
         if self.model.vision_tower is not None:
-            raise NotImplementedError("Nemotron 4 build_vision_tower is not implemented with pipeline parallelism")
+            raise NotImplementedError(
+                "Nemotron Shortcut build_vision_tower is not implemented with pipeline parallelism"
+            )
         stage_modules = [list(modules) for modules in module_names_per_stage]
         stage_modules[-1].append(f"{layers_prefix}residual_readout")
         if self.mtp is not None:

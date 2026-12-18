@@ -628,7 +628,7 @@ class BackendConfig:
             flash_attn.cute package; models without an FA4 path reject it.
             For Mistral Large 4, "fa4" runs document-causal varlen attention whenever every
             document fits the DSA top-k budget, and falls back to masked SDPA for longer documents.
-        gated_delta_product: Kernel of the gated delta product recurrence (Nemotron 4 GDP mixers). "torch" is
+        gated_delta_product: Kernel of the gated delta product recurrence (Nemotron Shortcut GDP mixers). "torch" is
             the FP32 token loop, the numerical reference and the only choice on CPU or in FP32; "fla" selects
             flash-linear-attention's chunked Triton kernel and "cudnn" the cuDNN Frontend kernel, both for
             BF16 CUDA tensors.

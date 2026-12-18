@@ -4,7 +4,7 @@
 # Provenance: follows the model's reference implementation by its authors (Apache License 2.0, Copyright NVIDIA
 # Corporation and the HuggingFace Inc. team), not published yet; the URL and revision are added when it is.
 
-"""Gated delta product (GDP) sequence mixer of Nemotron 4.
+"""Gated delta product (GDP) sequence mixer of Nemotron Shortcut.
 
 Each head keeps a state matrix ``S`` of shape [key_dim, value_dim]. Every token decays the state once by
 ``exp(g)``, applies ``num_householder`` delta-rule updates ``S += k (beta * (v - S^T k))^T`` with its own keys and
@@ -125,7 +125,7 @@ class Nemotron4PackedRows:
         torch._assert_async(
             # Every span is bounded on its own as well: a sum of huge spans wraps around.
             (spans >= lengths).all() & (spans <= sequence).all() & (spans.sum(dim=-1) <= sequence).all(),
-            "Nemotron 4 packed rows need seq_lens <= seq_lens_padded and spans that fit the row",
+            "Nemotron Shortcut packed rows need seq_lens <= seq_lens_padded and spans that fit the row",
         )
         starts = spans.cumsum(dim=-1) - spans
         row_starts = torch.arange(seq_lens.shape[0], device=seq_lens.device).unsqueeze(-1) * sequence

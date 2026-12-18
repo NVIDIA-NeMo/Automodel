@@ -4,7 +4,7 @@
 # Provenance: follows the model's reference implementation by its authors (Apache License 2.0, Copyright NVIDIA
 # Corporation and the HuggingFace Inc. team), not published yet; the URL and revision are added when it is.
 
-"""Configuration of Nemotron 4: a vision-language checkpoint config that nests the text decoder config."""
+"""Configuration of Nemotron Shortcut: a vision-language checkpoint config that nests the text decoder config."""
 
 from __future__ import annotations
 
@@ -56,7 +56,7 @@ class Nemotron4RopeParameters(TypedDict):
 
 
 class Nemotron4VisionConfigDict(TypedDict, total=False):
-    """The ``vision_config`` block of a Nemotron 4 ``config.json`` (a Pixtral vision tower)."""
+    """The ``vision_config`` block of a Nemotron Shortcut ``config.json`` (a Pixtral vision tower)."""
 
     model_type: str
     hidden_size: int
@@ -74,7 +74,7 @@ class Nemotron4VisionConfigDict(TypedDict, total=False):
 
 
 class Nemotron4TextConfigDict(TypedDict, total=False):
-    """The ``text_config`` block of a Nemotron 4 ``config.json``."""
+    """The ``text_config`` block of a Nemotron Shortcut ``config.json``."""
 
     model_type: str
     use_cache: bool
@@ -131,7 +131,7 @@ class Nemotron4TextConfigDict(TypedDict, total=False):
 
 @strict
 class Nemotron4TextConfig(PretrainedConfig):
-    """Text decoder of Nemotron 4: gated-delta-product, MLP and shortcut-MoE blocks on wide residual streams.
+    """Text decoder of Nemotron Shortcut: gated-delta-product, MLP and shortcut-MoE blocks on wide residual streams.
 
     Field names, defaults and meanings are those of the checkpoint's ``text_config`` block. A field that a
     checkpoint omits takes the default of the reference implementation, which is the value the checkpoint was
@@ -220,7 +220,7 @@ class Nemotron4TextConfig(PretrainedConfig):
         """
         unknown = sorted(set(kwargs) - set(Nemotron4BaseConfigOptions.__annotations__))
         if unknown:
-            raise ValueError(f"Unknown Nemotron 4 text_config keys {unknown}")
+            raise ValueError(f"Unknown Nemotron Shortcut text_config keys {unknown}")
         super().__post_init__(**kwargs)
 
     @property
@@ -234,7 +234,7 @@ class Nemotron4TextConfig(PretrainedConfig):
         return sum(2 if layer_type in SHORTCUT_LAYER_TYPES else 1 for layer_type in self.layer_types or ())
 
     def validate_layer_type(self) -> None:
-        """Validate ``layer_types`` against the block names of Nemotron 4.
+        """Validate ``layer_types`` against the block names of Nemotron Shortcut.
 
         Recent Transformers versions call every ``validate_*`` method when a config is constructed; the base
         method only knows the generic layer vocabulary.
@@ -245,7 +245,7 @@ class Nemotron4TextConfig(PretrainedConfig):
         unknown = sorted(set(self.layer_types or ()) - set(LAYER_TYPES))
         if unknown:
             raise ValueError(
-                f"Nemotron 4 layer_types {unknown} are not implemented; expected entries of {list(LAYER_TYPES)}"
+                f"Nemotron Shortcut layer_types {unknown} are not implemented; expected entries of {list(LAYER_TYPES)}"
             )
 
     def validate_architecture(self) -> None:
@@ -283,27 +283,29 @@ class Nemotron4TextConfig(PretrainedConfig):
             NotImplementedError: If the config asks for a non-default MoE, activation or residual variant.
         """
         if not self.layer_types:
-            raise ValueError("Nemotron 4 needs layer_types from the checkpoint config; there is no default layout")
+            raise ValueError(
+                "Nemotron Shortcut needs layer_types from the checkpoint config; there is no default layout"
+            )
         if self.index_topk is None:
             raise ValueError(
-                "Nemotron 4 needs index_topk from the checkpoint config: every model of the family runs sparse "
+                "Nemotron Shortcut needs index_topk from the checkpoint config: every model of the family runs sparse "
                 "attention, and a config without it is not supported"
             )
         if self.moe_shortcut_post_norm:
-            raise NotImplementedError("Nemotron 4 moe_shortcut_post_norm=True is not implemented")
+            raise NotImplementedError("Nemotron Shortcut moe_shortcut_post_norm=True is not implemented")
         if not self.moe_use_norm_before_up_proj:
-            raise NotImplementedError("Nemotron 4 moe_use_norm_before_up_proj=False is not implemented")
+            raise NotImplementedError("Nemotron Shortcut moe_use_norm_before_up_proj=False is not implemented")
         if not self.wide_residual_learned_retention:
-            raise NotImplementedError("Nemotron 4 wide_residual_learned_retention=False is not implemented")
+            raise NotImplementedError("Nemotron Shortcut wide_residual_learned_retention=False is not implemented")
         if self.moe_shared_expert_intermediate_size is None:
-            raise NotImplementedError("Nemotron 4 without a shared expert is not implemented")
+            raise NotImplementedError("Nemotron Shortcut without a shared expert is not implemented")
         if self.mlp_hidden_act != "relu2" or self.activation_clamp_value is None:
             raise NotImplementedError(
-                "Nemotron 4 supports mlp_hidden_act='relu2' with an activation_clamp_value only, got "
+                "Nemotron Shortcut supports mlp_hidden_act='relu2' with an activation_clamp_value only, got "
                 f"{self.mlp_hidden_act!r} and {self.activation_clamp_value!r}"
             )
         if self.attention_dropout != 0.0:
-            raise NotImplementedError("Nemotron 4 attention_dropout is not implemented")
+            raise NotImplementedError("Nemotron Shortcut attention_dropout is not implemented")
 
     def build_moe_config(self, dtype: torch.dtype) -> MoEConfig:
         """Describe the routed and shared experts for the shared MoE components.
@@ -341,7 +343,7 @@ class Nemotron4TextConfig(PretrainedConfig):
 
 @strict
 class Nemotron4Config(PretrainedConfig):
-    """Checkpoint configuration of Nemotron 4 (``model_type: nemotron4``).
+    """Checkpoint configuration of Nemotron Shortcut (``model_type: nemotron4``).
 
     The checkpoint is a vision-language model. Only the text decoder is implemented, so ``vision_config`` and
     the projector settings are kept as read and written back unchanged.
@@ -388,7 +390,7 @@ class Nemotron4Config(PretrainedConfig):
             ValueError: If the outer and text ``tie_word_embeddings`` disagree, or the text config is invalid.
         """
         if self.tie_word_embeddings != self.text_config.tie_word_embeddings:
-            raise ValueError("The Nemotron 4 config and its text_config must agree on tie_word_embeddings")
+            raise ValueError("The Nemotron Shortcut config and its text_config must agree on tie_word_embeddings")
         self.text_config.validate_architecture()
 
     def require_supported(self) -> None:
@@ -399,5 +401,7 @@ class Nemotron4Config(PretrainedConfig):
                 for a text feature that is not implemented.
         """
         if self.video_temporal_patch_size != 1:
-            raise NotImplementedError("Nemotron 4 video tubelets (video_temporal_patch_size > 1) are not implemented")
+            raise NotImplementedError(
+                "Nemotron Shortcut video tubelets (video_temporal_patch_size > 1) are not implemented"
+            )
         self.text_config.require_supported()

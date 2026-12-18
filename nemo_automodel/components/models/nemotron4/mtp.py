@@ -4,7 +4,7 @@
 # Provenance: follows the model's reference implementation by its authors (Apache License 2.0, Copyright NVIDIA
 # Corporation and the HuggingFace Inc. team), not published yet; the URL and revision are added when it is.
 
-"""Multi-token prediction head of the larger Nemotron 4 models.
+"""Multi-token prediction head of the larger Nemotron Shortcut models.
 
 Depth ``k`` (1-based) at position ``i`` reads the embedding of token ``i + k`` and the previous depth's hidden
 state (the final normed hidden state for the first depth) and predicts token ``i + k + 1`` through the shared

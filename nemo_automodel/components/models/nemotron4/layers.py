@@ -9,7 +9,7 @@
 # https://github.com/NVIDIA/Megatron-LM/blob/a3ce7355d88bbcf97de59f959c2daf112c275e71/megatron/core/transformer/experimental_attention_variant/dsa_gqa.py
 # Copyright (c) 2026, NVIDIA CORPORATION, under the BSD 3-Clause license of that repository's LICENSE file.
 
-"""Blocks of the Nemotron 4 text decoder.
+"""Blocks of the Nemotron Shortcut text decoder.
 
 Every block reads a branch input from the wide residual (``num_streams`` copies of the hidden width, carried
 flattened as [batch, sequence, num_streams * hidden]) as a learned mix of the streams, and writes the branch
@@ -172,7 +172,7 @@ def block_stream_regions(config: Nemotron4TextConfig, backend: BackendConfig) ->
         return None
     if backend.rms_norm != "torch_fp32":
         raise ValueError(
-            f"Nemotron 4 compile_hc computes the block norms in FP32 and needs rms_norm='torch_fp32', "
+            f"Nemotron Shortcut compile_hc computes the block norms in FP32 and needs rms_norm='torch_fp32', "
             f"got rms_norm={backend.rms_norm!r}"
         )
     return stream_regions(config.rms_norm_eps, config.wide_residual_retention_max_forget)
@@ -356,7 +356,7 @@ class Nemotron4Indexer(Nemotron4IndexerBase):
         """
         if not self.q_proj.weight.requires_grad:
             raise RuntimeError(
-                "The Nemotron 4 indexer loss (indexer_loss_coeff) trains the indexer projections, but the base "
+                "The Nemotron Shortcut indexer loss (indexer_loss_coeff) trains the indexer projections, but the base "
                 "weights, the indexer included, are frozen (a PEFT recipe freezes them)"
             )
         hidden_states = hidden_states.detach()
@@ -527,7 +527,7 @@ class Nemotron4Attention(nn.Module):
     def __init__(self, config: Nemotron4TextConfig, backend: BackendConfig, dtype: torch.dtype) -> None:
         super().__init__()
         if backend.attn not in _ATTENTION_BACKENDS:
-            raise ValueError(f"Nemotron 4 attention supports {_ATTENTION_BACKENDS}, got attn={backend.attn!r}")
+            raise ValueError(f"Nemotron Shortcut attention supports {_ATTENTION_BACKENDS}, got attn={backend.attn!r}")
         self.backend = backend
         self.num_heads = config.num_attention_heads
         self.num_kv_heads = config.num_key_value_heads
@@ -581,7 +581,7 @@ class Nemotron4Attention(nn.Module):
         if train_indexer:
             if cp is not None:
                 raise NotImplementedError(
-                    "The Nemotron 4 indexer loss (indexer_loss_coeff) is not implemented with context "
+                    "The Nemotron Shortcut indexer loss (indexer_loss_coeff) is not implemented with context "
                     "parallelism: its target sums the attention weights of all heads, which the ranks share out"
                 )
             loss_query, loss_key = query.detach(), key.detach()

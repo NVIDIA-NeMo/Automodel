@@ -4,7 +4,7 @@
 # Provenance: follows the model's reference implementation by its authors (Apache License 2.0, Copyright NVIDIA
 # Corporation and the HuggingFace Inc. team), not published yet; the URL and revision are added when it is.
 
-"""Feed-forward modules of Nemotron 4: the clamped ReLU² MLP and the latent shortcut MoE."""
+"""Feed-forward modules of Nemotron Shortcut: the clamped ReLU² MLP and the latent shortcut MoE."""
 
 from __future__ import annotations
 
@@ -143,7 +143,7 @@ class Nemotron4MoE(MoE):
             self.experts.expert_activation_grouped = activation
         else:
             raise ValueError(
-                "Nemotron 4 routed experts need experts='torch' or 'torch_mm' (with the torch, deepep or hybridep "
+                "Nemotron Shortcut routed experts need experts='torch' or 'torch_mm' (with the torch, deepep or hybridep "
                 f"dispatcher), got experts={backend.experts!r} with dispatcher={backend.dispatcher!r}"
             )
         if config.moe_router_bias_space == "logit" and not backend.fake_balanced_gate:
