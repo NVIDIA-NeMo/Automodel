@@ -9,24 +9,21 @@
 # to the training loss; the fused linear cross-entropy projects only the supervised tokens, so no rank holds
 # full logits of 8,192 x 262,144 for the head and each depth. The released MXFP4 routed experts are unpacked to
 # BF16 at load and trained in BF16; the optimizer keeps FP32 master weights and FP32 moments. A row of 131,072
-# tokens needs at least 16 context-parallel ranks.
+# tokens needs at least 16 context-parallel ranks. Tulu-3 is text only, so the vision tower is not built.
 #
-# Tulu-3 is grouped by source: prepare_tulu3.py (this directory) shuffles the whole split with seed 1234 before
-# tokenizing it with the checkpoint's own tokenizer and chat format; whole documents are packed in that order and
-# the loader keeps the pack order (dataloader.shuffle: false), so every row mixes the sources. The model loads
-# from the released repository as it is.
+# The model loads from the released repository as it is. Tulu-3 is tokenized while training by the checkpoint's
+# own tokenizer; the training environment needs mistral-common 1.13.0 or later. The recipe reads
+# 60,000 conversations spread evenly over the split; every rank counts their tokens before the first step to
+# plan the rows.
 #
-# Measured over the 300 steps (98.5B trainable parameters, learning rate 5e-6 after the scheduler's 30-step
-# linear warm-up): training loss 1.01 over the first 20 steps and 0.78 over the last 20, most of the decrease
-# inside the warm-up; 157.2 GiB allocated per GPU at the peak; median step 3.8 s, 34,400 tokens per second;
-# 20.2 % of the row positions are queries that drop valid keys.
+# Measured over 300 steps on Tulu-3 rows of 131,072 tokens in this layout (98.5B trainable parameters, learning
+# rate 5e-6 after the scheduler's 30-step linear warm-up): training loss 1.01 over the first 20 steps and 0.78
+# over the last 20, most of the decrease inside the warm-up; 157.2 GiB allocated per GPU at the peak; median
+# step 3.8 s, 34,400 tokens per second; 20.2 % of the row positions are queries that drop valid keys.
 #
-#   uv run --with "mistral-common>=2.0.0rc1" python examples/llm_finetune/nemochonk/prepare_tulu3.py \
-#     --tekken <released directory>/tekken.json --out <dataset directory> --max-lengths 131072
-#   automodel examples/llm_finetune/nemochonk/nemochonk_nano_tulu3_packed_128k_cp16_ep16_gb300.yaml \
-#     --dataset.dataset_path <dataset directory>/len131072
+#   automodel examples/vlm_finetune/nemochonk/nemochonk_nano_tulu3_packed_128k_cp16_ep16_gb300.yaml
 
-recipe: TrainFinetuneRecipeForNextTokenPrediction
+recipe: FinetuneRecipeForVLM
 seed: 1234
 
 step_scheduler:
@@ -49,7 +46,7 @@ rng:
   ranked: true
 
 model:
-  _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_pretrained
+  _target_: nemo_automodel.NeMoAutoModelForImageTextToText.from_pretrained
   pretrained_model_name_or_path: mistralai/NemoChonk-Nano-95B-A7B-Preview
   dtype: bfloat16
   backend:
@@ -94,30 +91,59 @@ loss_fn:
   # Compiled projection and cross-entropy over the supervised tokens of a rank.
   impl: torch_compile
 
+processor:
+  # The checkpoint's tokenizer. `reasoning_effort` and `empty_thinking_block` render every assistant turn as
+  # `[/INST][THINK][/THINK]answer</s>` at low effort: a fine-tuning data choice, not something the checkpoint's
+  # reference code defines.
+  _target_: nemo_automodel.components.models.nemochonk.processing.NemoChonkProcessor.from_pretrained
+  pretrained_model_name_or_path: mistralai/NemoChonk-Nano-95B-A7B-Preview
+  mode: finetuning
+  reasoning_effort: low
+  empty_thinking_block: true
+
 dataset:
-  # Rows already tokenized with the checkpoint's own tokenizer and chat format by prepare_tulu3.py (this
-  # directory): Tulu-3 shuffled with seed 1234 before anything else, reasoning effort low with an empty thinking
-  # block before every answer, the assistant turns supervised from the block on, documents cut at 131,072 tokens
-  # and already shifted (labels are the next tokens).
-  _target_: datasets.load_from_disk
-  dataset_path: data/nemochonk_tulu3/len131072
-  tokenizer: null
+  # Text-only conversations; the assistant turns are supervised, from the thinking block on.
+  _target_: nemo_automodel.components.datasets.vlm.datasets.make_tulu3_dataset
+  path_or_dataset: allenai/tulu-3-sft-mixture
+  # 60,000 conversations: 50 slices of 1,200, one every 18,786 conversations of the split. The split is stored
+  # source by source, so its first conversations are one source; evenly spaced slices keep the shares of the
+  # sources, and the rows they fill cover the 300 steps of one row in one pass.
+  split: "train[0:1200]+train[18786:19986]+train[37572:38772]+train[56358:57558]+\
+    train[75144:76344]+train[93930:95130]+train[112716:113916]+train[131502:132702]+\
+    train[150288:151488]+train[169074:170274]+train[187860:189060]+train[206646:207846]+\
+    train[225432:226632]+train[244218:245418]+train[263004:264204]+train[281790:282990]+\
+    train[300576:301776]+train[319362:320562]+train[338148:339348]+train[356934:358134]+\
+    train[375720:376920]+train[394506:395706]+train[413292:414492]+train[432078:433278]+\
+    train[450864:452064]+train[469650:470850]+train[488436:489636]+train[507222:508422]+\
+    train[526008:527208]+train[544794:545994]+train[563580:564780]+train[582366:583566]+\
+    train[601152:602352]+train[619938:621138]+train[638724:639924]+train[657510:658710]+\
+    train[676296:677496]+train[695082:696282]+train[713868:715068]+train[732654:733854]+\
+    train[751440:752640]+train[770226:771426]+train[789012:790212]+train[807798:808998]+\
+    train[826584:827784]+train[845370:846570]+train[864156:865356]+train[882942:884142]+\
+    train[901728:902928]+train[920514:921714]"
+  truncate: true
+  # Text only: no stand-in image is added to the conversations.
+  inject_fake_images: false
 
 packed_sequence:
-  packing_strategy: thd
-  packed_sequence_size: 131072
-  # This run: 300 steps of one row.
-  max_packs: 300
-  num_proc: 8
+  pretokenize: true
+  packing_format: thd
+  max_length: 131072
+  pack_size: 131072
+  collate_max_length: 131072
+  # The rows are planned on the exact token counts: the conversations are sorted by length and each goes to the
+  # least-filled row that still has room, so a row holds conversations of similar length. A conversation
+  # longer than a row is left out.
+  packing_ratio: 1.0
+  drop_long_samples: true
 
 dataloader:
   _target_: torchdata.stateful_dataloader.StatefulDataLoader
-  batch_size: 1
-  num_workers: 0
+  num_workers: 4
+  pin_memory: true
   drop_last: true
-  # The packs are already a shuffle of the documents.
-  shuffle: false
-  collate_fn: nemo_automodel.components.datasets.utils.packed_sequence_thd_collater
+  # Shuffles whole rows.
+  shuffle: true
 
 validation_dataset: none
 validation_dataloader: none

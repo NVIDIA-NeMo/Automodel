@@ -43,7 +43,7 @@ uv run torchrun --nnodes=2 --nproc-per-node=4 \
 | --- | --- |
 | LoRA on MedPix-VQA | [nemochonk_flash_medpix_packed_lora_gb300.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/nemochonk/nemochonk_flash_medpix_packed_lora_gb300.yaml) |
 | Full fine-tuning on MedPix-VQA | [nemochonk_flash_medpix_packed_ep32_gb300.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/nemochonk/nemochonk_flash_medpix_packed_ep32_gb300.yaml) |
-| Full fine-tuning on Tulu 3 rows of 131,072 tokens | [nemochonk_flash_tulu3_packed_128k_cp32_ep64_gb300.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/nemochonk/nemochonk_flash_tulu3_packed_128k_cp32_ep64_gb300.yaml) |
+| Full fine-tuning on Tulu 3 rows of 131,072 tokens | [nemochonk_flash_tulu3_packed_128k_cp32_ep64_gb300.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/nemochonk/nemochonk_flash_tulu3_packed_128k_cp32_ep64_gb300.yaml) |
 
 ### MedPix-VQA Configuration
 
@@ -87,11 +87,11 @@ to every key.
 
 ### Rows of 131,072 Tokens Under Context Parallelism
 
-[nemochonk_flash_tulu3_packed_128k_cp32_ep64_gb300.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/nemochonk/nemochonk_flash_tulu3_packed_128k_cp32_ep64_gb300.yaml) runs full fine-tuning of NemoChonk Flash on
+[nemochonk_flash_tulu3_packed_128k_cp32_ep64_gb300.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/nemochonk/nemochonk_flash_tulu3_packed_128k_cp32_ep64_gb300.yaml) runs full fine-tuning of NemoChonk Flash on
 [Tulu 3](https://huggingface.co/datasets/allenai/tulu-3-sft-mixture) rows of 131,072 tokens.
-[prepare_tulu3.py](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/nemochonk/prepare_tulu3.py) shuffles the conversations with seed 1234 and tokenizes them with the
-checkpoint's own tokenizer and chat format; whole conversations are packed into the rows and the assistant
-tokens are supervised. Each row is split by token over 32 context-parallel ranks, 4,096 tokens per
+The recipe reads 120,000 conversations spread evenly over the split and tokenizes them while training with
+the checkpoint's own tokenizer, in the rendering of the MedPix recipes; whole conversations are packed into
+the rows and the assistant tokens are supervised. Each row is split by token over 32 context-parallel ranks, 4,096 tokens per
 rank: a rank's queries attend to the keys and values gathered from the whole row. Activation checkpointing
 is on, the learning rate is 5e-6 after a 30-step linear warm-up, and gradients are clipped at 1.0.
 
