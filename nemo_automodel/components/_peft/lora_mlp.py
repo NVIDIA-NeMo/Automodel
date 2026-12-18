@@ -33,6 +33,7 @@ import ast
 import copy
 import functools
 import inspect
+import sys
 import textwrap
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -666,6 +667,41 @@ def _has_standard_swiglu_forward(cls: type[torch.nn.Module]) -> bool:
     return _is_standard_swiglu_expr(ret_expr, self_name, input_name)
 
 
+_LIGER_PLAIN_SWIGLU_CLASSES: tuple[str, ...] = (
+    "LigerSwiGLUMLP",
+    "LigerQwen3MoeSwiGLUMLP",
+    "LigerHunyuanV1SwiGLUMLP",
+)
+
+
+def _has_custom_instance_forward(module: torch.nn.Module) -> bool:
+    """Return True if ``module`` binds a non-Liger-plain-SwiGLU ``forward`` on the instance.
+
+    ``torch.nn.Module`` exposes no public API to distinguish an instance-level ``forward`` override
+    from the class method, and ``liger-kernel`` patches HF MLP instances in place by assigning a
+    bound method into ``module.__dict__["forward"]``. Reflection on ``module.__dict__`` is confined
+    to this boundary helper so Liger's plain SwiGLU patches remain eligible for fused LoRA MLP while
+    arbitrary instance overrides (and non-plain Liger patches such as ``LigerFalconH1SwiGLUMLP``)
+    are declined.
+    """
+    instance_forward = module.__dict__.get("forward")
+    if instance_forward is None:
+        return False
+    func = getattr(instance_forward, "__func__", None)
+    if func is None:
+        return True
+    # Check sys.modules without importing liger_kernel so import hygiene is preserved;
+    # if liger-kernel patched this instance, its swiglu module is already imported.
+    liger_swiglu = sys.modules.get("liger_kernel.transformers.swiglu")
+    if liger_swiglu is None:
+        return True
+    for cls_name in _LIGER_PLAIN_SWIGLU_CLASSES:
+        liger_cls = getattr(liger_swiglu, cls_name, None)
+        if liger_cls is not None and func is getattr(liger_cls, "forward", None):
+            return False
+    return True
+
+
 def _is_silu_swiglu_mlp(module: torch.nn.Module) -> bool:
     """Return True if ``module`` is a SiLU-gated SwiGLU MLP with separate gate/up/down projections.
 
@@ -682,7 +718,7 @@ def _is_silu_swiglu_mlp(module: torch.nn.Module) -> bool:
     activation = getattr(module, "activation", None)
     if activation is not None:  # AutoModel native MLP carries an explicit activation tag
         return activation == "swiglu" and not getattr(module, "swiglu_limit", 0)
-    if "forward" in module.__dict__:
+    if _has_custom_instance_forward(module):
         return False
     return _is_silu(getattr(module, "act_fn", None)) and _has_standard_swiglu_forward(type(module))
 

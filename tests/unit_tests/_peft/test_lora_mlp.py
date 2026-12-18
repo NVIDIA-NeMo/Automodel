@@ -506,41 +506,76 @@ def test_is_silu_swiglu_mlp_checks_forward_semantics():
     torch.testing.assert_close(mlp(x), expected)
 
 
+def test_liger_patched_plain_swiglu_mlp_remains_fusible(monkeypatch):
+    """Liger-patched plain SwiGLU MLPs stay fusible, while non-plain or custom instance overrides do not."""
+    import sys
+    import types
+
+    from nemo_automodel.components._peft.lora_mlp import _is_silu_swiglu_mlp, install_fused_lora_mlp
+
+    class _PlainHFMLP(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_proj = nn.Linear(8, 16, bias=False)
+            self.up_proj = nn.Linear(8, 16, bias=False)
+            self.down_proj = nn.Linear(16, 8, bias=False)
+            self.act_fn = nn.SiLU()
+
+        def forward(self, x):
+            return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+
+    class _FakeLigerSwiGLUMLP:
+        def forward(self, x):
+            return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+
+    class _FakeLigerFalconH1SwiGLUMLP:
+        def forward(self, x):
+            return self.down_proj(self.act_fn(self.gate_proj(x) * 2.0) * self.up_proj(x)) * 0.5
+
+    fake_swiglu_mod = types.ModuleType("liger_kernel.transformers.swiglu")
+    fake_swiglu_mod.LigerSwiGLUMLP = _FakeLigerSwiGLUMLP
+    fake_swiglu_mod.LigerFalconH1SwiGLUMLP = _FakeLigerFalconH1SwiGLUMLP
+    monkeypatch.setitem(sys.modules, "liger_kernel.transformers.swiglu", fake_swiglu_mod)
+
+    # Plain Liger SwiGLU instance patch (bound via module.__dict__["forward"]) must still fuse.
+    liger_plain = _PlainHFMLP()
+    liger_plain.__dict__["forward"] = _FakeLigerSwiGLUMLP.forward.__get__(liger_plain, type(liger_plain))
+    assert _is_silu_swiglu_mlp(liger_plain)
+    for proj in ("gate_proj", "up_proj", "down_proj"):
+        setattr(liger_plain, proj, patch_linear_module(getattr(liger_plain, proj), dim=4, alpha=4, use_triton=False))
+    assert install_fused_lora_mlp(liger_plain) == 1
+    assert getattr(liger_plain, "_lora_mlp_fused", False)
+
+    # Non-plain Liger SwiGLU patch (e.g. LigerFalconH1SwiGLUMLP) must be declined.
+    liger_falcon = _PlainHFMLP()
+    liger_falcon.__dict__["forward"] = _FakeLigerFalconH1SwiGLUMLP.forward.__get__(liger_falcon, type(liger_falcon))
+    assert not _is_silu_swiglu_mlp(liger_falcon)
+
+    # Arbitrary bound-method override must still be declined even when liger_kernel is loaded.
+    def _custom_forward(self, x):
+        return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x)) * 2.0
+
+    custom = _PlainHFMLP()
+    custom.__dict__["forward"] = types.MethodType(_custom_forward, custom)
+    assert not _is_silu_swiglu_mlp(custom)
+
+
 def test_falcon_h1_lora_preserves_mlp_multipliers():
     """Regression for #5380: FalconH1MLP applies mlp_multipliers in forward and must not be fused."""
     transformers = pytest.importorskip("transformers")
     FalconH1Config = getattr(transformers, "FalconH1Config", None)
-    FalconH1ForCausalLM = getattr(transformers, "FalconH1ForCausalLM", None)
-    if FalconH1Config is None or FalconH1ForCausalLM is None:
+    if FalconH1Config is None:
         pytest.skip("FalconH1 is not available in installed transformers")
+    from transformers.models.falcon_h1.modeling_falcon_h1 import FalconH1MLP
 
     from nemo_automodel.components._peft.lora import PeftConfig, apply_lora_to_linear_modules
 
-    cfg = FalconH1Config(
-        vocab_size=256,
-        hidden_size=64,
-        intermediate_size=128,
-        num_hidden_layers=2,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        mamba_d_ssm=64,
-        mamba_n_heads=4,
-        mamba_d_head=16,
-        mamba_n_groups=1,
-        mamba_d_state=16,
-        mlp_multipliers=[2.0, 0.5],
-        lm_head_multiplier=1.0,
-        embedding_multiplier=1.0,
-        attention_in_multiplier=1.0,
-        attention_out_multiplier=1.0,
-        ssm_in_multiplier=1.0,
-        ssm_out_multiplier=1.0,
-    )
-    input_ids = torch.randint(0, cfg.vocab_size, (1, 12))
+    cfg = FalconH1Config(hidden_size=64, intermediate_size=128, mlp_multipliers=[2.0, 0.5])
+    x = torch.randn(2, 12, cfg.hidden_size, generator=torch.Generator().manual_seed(0))
 
-    def _run_loss(memory_efficient: bool | None) -> tuple[float, int]:
+    def _run(memory_efficient: bool | None) -> tuple[torch.Tensor, bool]:
         torch.manual_seed(0)
-        model = FalconH1ForCausalLM(cfg).eval()
+        mlp = FalconH1MLP(cfg).eval()
         if memory_efficient is not None:
             peft = PeftConfig(
                 target_modules=["gate_proj", "up_proj", "down_proj"],
@@ -549,16 +584,14 @@ def test_falcon_h1_lora_preserves_mlp_multipliers():
                 use_triton=False,
                 use_memory_efficient_lora=memory_efficient,
             )
-            apply_lora_to_linear_modules(model, peft)
-        n_fused = sum(1 for m in model.modules() if getattr(m, "_lora_mlp_fused", False))
+            assert apply_lora_to_linear_modules(mlp, peft) == 3
         with torch.no_grad():
-            loss = model(input_ids=input_ids, labels=input_ids).loss.item()
-        return loss, n_fused
+            return mlp(x), bool(getattr(mlp, "_lora_mlp_fused", False))
 
-    base_loss, _ = _run_loss(None)
-    fused_loss, n_fused = _run_loss(True)
-    unfused_loss, _ = _run_loss(False)
+    base_out, _ = _run(None)
+    fused_out, fused = _run(True)
+    unfused_out, _ = _run(False)
 
-    assert n_fused == 0
-    assert fused_loss == pytest.approx(base_loss, rel=1e-5, abs=1e-5)
-    assert fused_loss == pytest.approx(unfused_loss, rel=1e-5, abs=1e-5)
+    assert not fused
+    torch.testing.assert_close(fused_out, base_out)
+    torch.testing.assert_close(fused_out, unfused_out)
