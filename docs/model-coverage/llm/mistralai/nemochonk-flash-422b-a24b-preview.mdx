@@ -1,52 +1,98 @@
 ---
 title: "NemoChonk-Flash-422B-A24B-Preview"
-description: "Fine-tune NemoChonk-Flash-422B-A24B-Preview with NeMo AutoModel on packed Tulu-3 data using HybridEP expert parallelism, full or LoRA."
+description: "Fine-tune NemoChonk-Flash-422B-A24B-Preview with NeMo AutoModel on packed image-text or text data using HybridEP expert parallelism, full or LoRA."
 slug: model-coverage/large-language-models/mistralai/NemoChonk-Flash-422B-A24B-Preview
 ---
 
 [NemoChonk Flash](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview) is Mistral AI's
-422B-parameter (24B active) Mixture-of-Experts (MoE) model: gated delta product (GDP) mixers and sparse
-attention over three residual streams, with a latent shortcut MoE. NeMo AutoModel provides the text model
-as `NemoChonkForCausalLM`, a subclass of the Nemotron Shortcut implementation
-(`Nemotron4ForConditionalGeneration`) with the checkpoint's multi-head sparse-attention indexer, its
-three multi-token prediction depths, and a loader for the released tensor names.
+422B-parameter (24B active) Mixture-of-Experts (MoE) model with image input: gated delta product (GDP)
+mixers and sparse attention over three residual streams, with a latent shortcut MoE and a Pixtral vision
+tower. NeMo AutoModel provides it as `NemoChonkForCausalLM`, a subclass of the Nemotron Shortcut
+implementation (`Nemotron4ForConditionalGeneration`) with the checkpoint's multi-head sparse-attention
+indexer, its three multi-token prediction depths, and a loader for the released tensor names. The smaller
+[NemoChonk Nano](/model-coverage/large-language-models/mistralai/NemoChonk-Nano-95B-A7B-Preview) uses the same class.
 
 ## Fine-Tune NemoChonk Flash
 
-Follow the [installation instructions](/get-started/installation). The full fine-tuning recipe runs on
-8 nodes x 4 GB300 (32 GPUs) and the LoRA recipe on 2 nodes x 4 GB300 (8 GPUs); use the
+Follow the [installation instructions](/get-started/installation). The LoRA recipe runs on 2 nodes x 4
+GB300 (8 GPUs) and the full fine-tuning recipe on 8 nodes x 4 GB300 (32 GPUs); use the
 [Slurm launcher guide](/job-launchers/slurm-cluster) for multi-node runs.
 
 The released repository holds `params.json` and Mistral's tensor names. Prepare a directory with the
-translated `config.json` beside links to the released files, and tokenize Tulu-3 with the checkpoint's
-own tokenizer:
+translated `config.json` beside links to the released files, and tokenize and preprocess
+[MedPix-VQA](https://huggingface.co/datasets/mmoukouba/MedPix-VQA) with the checkpoint's own tokenizer,
+chat format and image rule:
 
 ```bash
 export RELEASED=/data/NemoChonk-Flash-422B-A24B-Preview
 export CHECKPOINT=/data/nemochonk-flash
-export TULU3=/data/nemochonk_tulu3
+export MEDPIX=/data/nemochonk_medpix
 python -m nemo_automodel.components.models.nemochonk.prepare_checkpoint "$RELEASED" "$CHECKPOINT"
-uv run --with "mistral-common>=2.0.0rc1" python examples/llm_finetune/nemochonk/prepare_tulu3.py \
-  --tekken "$RELEASED/tekken.json" --out "$TULU3" --max-lengths 3072 4096
+uv run --with "mistral-common[opencv]>=2.0.0rc1" python examples/vlm_finetune/nemochonk/prepare_medpix.py \
+  --tekken "$RELEASED/tekken.json" --out "$MEDPIX/train"
+uv run --with "mistral-common[opencv]>=2.0.0rc1" python examples/vlm_finetune/nemochonk/prepare_medpix.py \
+  --tekken "$RELEASED/tekken.json" --out "$MEDPIX/validation512" --split validation --limit 512
 ```
 
-The following command launches the full fine-tuning recipe:
+The following command launches the LoRA recipe:
 
 ```bash
-uv run torchrun --nnodes=8 --nproc-per-node=4 \
+uv run torchrun --nnodes=2 --nproc-per-node=4 \
   --node-rank="$NODE_RANK" --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
-  -m nemo_automodel.cli.app examples/llm_finetune/nemochonk/nemochonk_flash_tulu3_packed_ep32_gb300.yaml \
-  --model.pretrained_model_name_or_path ${CHECKPOINT} --dataset.dataset_path ${TULU3}/len3072
+  -m nemo_automodel.cli.app examples/vlm_finetune/nemochonk/nemochonk_flash_medpix_packed_lora_gb300.yaml \
+  --model.pretrained_model_name_or_path ${CHECKPOINT} \
+  --dataset.path ${MEDPIX}/train --validation_dataset.path ${MEDPIX}/validation512
 ```
+
+NemoChonk Nano uses the same tokenizer and image rule, so the prepared MedPix-VQA rows serve either
+checkpoint.
 
 ## Choose a Workflow
 
 | Goal | Start Here |
 | --- | --- |
-| Full fine-tuning on packed Tulu-3 | [nemochonk_flash_tulu3_packed_ep32_gb300.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/nemochonk/nemochonk_flash_tulu3_packed_ep32_gb300.yaml) |
-| LoRA on packed Tulu-3 | [nemochonk_flash_tulu3_packed_lora_gb300.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/nemochonk/nemochonk_flash_tulu3_packed_lora_gb300.yaml) |
+| LoRA on MedPix-VQA | [nemochonk_flash_medpix_packed_lora_gb300.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/nemochonk/nemochonk_flash_medpix_packed_lora_gb300.yaml) |
+| Full fine-tuning on MedPix-VQA | [nemochonk_flash_medpix_packed_ep32_gb300.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/nemochonk/nemochonk_flash_medpix_packed_ep32_gb300.yaml) |
+| Full fine-tuning on packed Tulu-3 (text) | [nemochonk_flash_tulu3_packed_ep32_gb300.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/nemochonk/nemochonk_flash_tulu3_packed_ep32_gb300.yaml) |
+| LoRA on packed Tulu-3 (text) | [nemochonk_flash_tulu3_packed_lora_gb300.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/nemochonk/nemochonk_flash_tulu3_packed_lora_gb300.yaml) |
 
-### Configuration
+### MedPix-VQA Configuration
+
+| Setting | LoRA | Full fine-tuning |
+| --- | --- | --- |
+| GPUs | 8 GB300 | 32 GB300 |
+| Parallelism | EP8, FSDP2 over 8 ranks | EP32, FSDP2 over 32 ranks |
+| Sequence | Packs of whole samples, 4,096 tokens | Packs of whole samples, 2,048 tokens |
+| Batch | Global 8, one pack per rank | Global 32, one pack per rank |
+| Trained parameters | Rank 16, alpha 32 on the `*_proj` modules of the decoder and the prediction-depth block | All text parameters |
+| Vision tower and projector | Frozen | Frozen |
+| Activation checkpointing | On | On |
+| Compiled regions (`compile_hc`, `compile_norm`) | Off | Off |
+| Steps | 460 | 248 (two epochs) |
+| Optimizer | TE FusedAdam, LR 1e-4, FP32 master weights and moments | TE FusedAdam, LR 5e-6, FP32 master weights and moments |
+
+Both recipes evaluate 512 held-out rows every 50 steps. PP, CP and TP are 1.
+
+### MedPix-VQA Results
+
+Both checkpoints were fine-tuned on MedPix-VQA; the Nano recipes are on the
+[NemoChonk Nano page](/model-coverage/large-language-models/mistralai/NemoChonk-Nano-95B-A7B-Preview). The 17,420 training rows (one image and one question each) are shuffled with seed 1234 and packed into
+rows of whole samples; the answer tokens are supervised. The training loss is the answer-token
+cross-entropy plus 0.1 times the mean of the three prediction-depth losses.
+
+| Checkpoint | Run | Layout | Packs per step | Learning rate | Trainable parameters | Steps | Passes over the data | Loss, mean of the first 20 steps | Loss, mean of the last 20 steps | Allocated memory per GPU |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Nano | Full fine-tuning | 2 nodes x 4 GB300, EP8 | 8 x 4,096 tokens | 5e-6 | 98.5B | 460 | 1.86 | 2.45 | 0.48 | 218.4 GiB |
+| Nano | LoRA, rank 16, alpha 32 | 1 node x 4 GB300, EP4 | 4 x 4,096 tokens | 1e-4 | 28.8M | 460 | 0.93 | 2.45 | 1.53 | 103.0 GiB |
+| Flash | Full fine-tuning | 8 nodes x 4 GB300, EP32 | 32 x 2,048 tokens | 5e-6 | 433.8B | 248 | 2 | 1.94 | 0.20 | 236.6 GiB |
+| Flash | LoRA, rank 16, alpha 32 | 2 nodes x 4 GB300, EP8 | 8 x 4,096 tokens | 1e-4 | 64.3M | 460 | 1.86 | 2.05 | 0.95 | 188.0 GiB |
+
+- All losses and gradient norms are finite in the four runs.
+- A second pass over the rows starts at step 247 in Nano full fine-tuning and in Flash LoRA, and at step 124 in Flash full fine-tuning.
+- The Flash full fine-tuning row covers steps 0 to 247 of a 460-step run, its first two passes over the data; the loss on held-out rows is lowest at the end of the second pass.
+- The runs differ in packs per step, learning rate and passes over the data, so the rows are not a comparison of the two methods or of the two checkpoints.
+
+### Tulu-3 Configuration (Text)
 
 | Setting | Full fine-tuning | LoRA |
 | --- | --- | --- |
@@ -60,24 +106,36 @@ uv run torchrun --nnodes=8 --nproc-per-node=4 \
 | Experts | `torch_mm`, HybridEP dispatcher | `torch_mm`, HybridEP dispatcher |
 | Optimizer | TE FusedAdam, LR 5e-6, FP32 master weights and moments | TE FusedAdam, LR 1e-4, FP32 master weights and moments |
 
-Both recipes add the loss of the three multi-token prediction depths to the training loss. A query
+All recipes add the loss of the three multi-token prediction depths to the training loss. A query
 with more than 2,048 visible keys keeps the 2,048 keys its indexer scores highest; shorter rows attend
 to every key.
 
 ## Checkpoint
 
-`prepare_checkpoint` translates `params.json` into the configuration the model reads and leaves the
-released files in place. At load, the released tensors go straight into the model's layout: the packed
+`prepare_checkpoint` translates `params.json`, including its vision encoder block, into the
+configuration the model reads and leaves the released files in place: it writes `config.json` and links,
+and converts no weight. At load, the released tensors go straight into the model's layout: the packed
 MXFP4 routed experts are unpacked to BF16, the GDP projections are fused in the order the mixer uses,
 and the router biases stay in FP32. Every other tensor is BF16, as released. Training checkpoints are
 saved under the model's own tensor names.
 
-The released vision encoder is not loaded: image input is not implemented, and the model raises when
-it is asked to build the vision tower.
+The vision tower and its projector are loaded from the release. The release stores the query and key
+projections of the vision tower with their rotary channel pairs in a different order from the one the
+model rotates in; the loader reorders them.
+
+## MedPix-VQA Data
+
+`prepare_medpix.py` shuffles the split with seed 1234 and renders each row (one image, one question, one
+answer) with `mistral-common` in fine-tuning mode: the image is resized and normalized by the
+checkpoint's own rule and its placeholder tokens are laid out by the tokenizer. As in the text recipes,
+the answer follows an empty thinking block, and only the assistant turn is supervised. The loader packs whole samples into rows of the recipe's pack size and keeps every image
+with its sample.
 
 ## Tulu-3 Data
 
-`prepare_tulu3.py` shuffles `allenai/tulu-3-sft-mixture` with seed 1234 and renders each conversation
+The text recipes read rows written by `prepare_tulu3.py`
+(`--tekken "$RELEASED/tekken.json" --out <directory> --max-lengths 3072 4096`, run with
+`uv run --with "mistral-common>=2.0.0rc1"`). It shuffles `allenai/tulu-3-sft-mixture` with seed 1234 and renders each conversation
 with `mistral-common` in fine-tuning mode. The checkpoint always opens a thinking block after
 `[/INST]`, and Tulu-3 answers carry none, so every assistant turn is rendered as
 `[/INST][THINK][/THINK]answer</s>` with reasoning effort `low`. Only the assistant turns are
@@ -90,7 +148,7 @@ records the seed, the tokenizer version and a hash of the first rows.
 
 | Property | Value |
 | --- | --- |
-| Task | Text Generation |
+| Task | Image-Text-to-Text |
 | Architectures | `NemoChonkForCausalLM` on `Nemotron4ForConditionalGeneration`; `model_type: nemochonk` |
 | Parameters | 422B total, 24B active |
 | Language model | 56 blocks, hidden size 5,632, vocabulary 262,144, three residual streams |
@@ -99,6 +157,7 @@ records the seed, the tokenizer version and a hash of the first rows.
 | GDP | 40 heads, 128-dimensional keys, 64-dimensional values, 3 Householder steps per token |
 | Experts | 512 routed (top-10) in a 1,536-dimensional latent and one shared |
 | Multi-token prediction | One block, three depths |
+| Vision | Pixtral tower, 30 layers, hidden size 2,048, patch 14, 2 x 2 patch merge |
 | Checkpoint precision | BF16; MXFP4 routed experts; FP32 router biases |
 
 ### Available Models
@@ -109,4 +168,5 @@ records the seed, the tokenizer version and a hash of the first rows.
 
 ## Related Resources
 
+- [NemoChonk Nano](/model-coverage/large-language-models/mistralai/NemoChonk-Nano-95B-A7B-Preview)
 - [Run on a cluster](/job-launchers/slurm-cluster)
