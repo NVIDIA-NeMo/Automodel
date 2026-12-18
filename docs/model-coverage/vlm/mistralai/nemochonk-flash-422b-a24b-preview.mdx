@@ -1,7 +1,7 @@
 ---
 title: "NemoChonk-Flash-422B-A24B-Preview"
 description: "Fine-tune NemoChonk-Flash-422B-A24B-Preview with NeMo AutoModel on packed MedPix-VQA image-text data using HybridEP expert parallelism, full or LoRA."
-slug: model-coverage/large-language-models/mistralai/NemoChonk-Flash-422B-A24B-Preview
+slug: model-coverage/vision-language-models/mistralai/NemoChonk-Flash-422B-A24B-Preview
 ---
 
 [NemoChonk Flash](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview) is Mistral AI's
@@ -10,7 +10,7 @@ mixers and sparse attention over three residual streams, with a latent shortcut 
 tower. NeMo AutoModel provides it as `NemoChonkForCausalLM`, a subclass of the Nemotron Shortcut
 implementation (`Nemotron4ForConditionalGeneration`) with the checkpoint's multi-head sparse-attention
 indexer, its three multi-token prediction depths, and a loader for the released tensor names. The smaller
-[NemoChonk Nano](/model-coverage/large-language-models/mistralai/NemoChonk-Nano-95B-A7B-Preview) uses the same class.
+[NemoChonk Nano](/model-coverage/vision-language-models/mistralai/NemoChonk-Nano-95B-A7B-Preview) uses the same class.
 
 ## Fine-Tune NemoChonk Flash
 
@@ -72,7 +72,7 @@ Both recipes evaluate 512 held-out rows every 50 steps. PP, CP and TP are 1.
 ### MedPix-VQA Results
 
 Both checkpoints were fine-tuned on MedPix-VQA; the Nano recipes are on the
-[NemoChonk Nano page](/model-coverage/large-language-models/mistralai/NemoChonk-Nano-95B-A7B-Preview). The 17,420 training rows (one image and one question each) are shuffled with seed 1234 and packed into
+[NemoChonk Nano page](/model-coverage/vision-language-models/mistralai/NemoChonk-Nano-95B-A7B-Preview). The 17,420 training rows (one image and one question each) are shuffled with seed 1234 and packed into
 rows of whole samples; the answer tokens are supervised. The training loss is the answer-token
 cross-entropy plus 0.1 times the mean of the three prediction-depth losses.
 
@@ -160,5 +160,5 @@ into rows of the recipe's pack size and keeps every image with its sample.
 
 ## Related Resources
 
-- [NemoChonk Nano](/model-coverage/large-language-models/mistralai/NemoChonk-Nano-95B-A7B-Preview)
+- [NemoChonk Nano](/model-coverage/vision-language-models/mistralai/NemoChonk-Nano-95B-A7B-Preview)
 - [Run on a cluster](/job-launchers/slurm-cluster)

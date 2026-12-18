@@ -299,10 +299,6 @@ navigation:
                 path: ../../model-coverage/llm/mistralai/mixtral-8x7b-instruct-v0-1.mdx
               - page: "Mixtral-8x7B-v0.1"
                 path: ../../model-coverage/llm/mistralai/mixtral.mdx
-              - page: "NemoChonk-Flash-422B-A24B-Preview"
-                path: ../../model-coverage/llm/mistralai/nemochonk-flash-422b-a24b-preview.mdx
-              - page: "NemoChonk-Nano-95B-A7B-Preview"
-                path: ../../model-coverage/llm/mistralai/nemochonk-nano-95b-a7b-preview.mdx
           - section: "Moonshot AI"
             icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRpICAABXRUJQVlA4TIUCAAAvE8AEAA0obNu2TRHI7Ijof0REZQQ+DCaYGQAE4T9cA5G2TeHg/eu8AAJJG/f+nd//9IkBCAA4DsgVAMi0ndmZw2fbtl+cKilfHbtSZyd9OttOOtu2bScXz37vzE7wEw7btg0k2v3ff+KLIbZtJEmiZnfzT3fv6XaoTduAQVPKJRyIr7blfeN7+/v2FvtnOOnwGvvXjlj0NuJtvpPSOCFBXdO3iz+SAGUENnNIOrT1xts9r17H3R8N8DV16Ps3+6hNXQSr5R5fHr+nZTgzNp2MoF7u6Usps/Pi91aI4PHUuoXnTN7v2v6s6hnvsP34heiuN6cvwBrsik/vCx4QK+RMz3fI+z8wJ3mxdVr7tt4T7XGu0Mu+FMn4/m8Y2KVdagNidO+Y6NZLjsxmNqbjrD1RN3sRgAEjCVM/O3xOzpUJbsI/4wW4X8YoUxAm2p8EptcaSiav2DnrOcgTY1q4rtmqACFMHBhsne8Z4vf/o52nLFbumjcX6UaYChBGKJxHwrqjbfdt31wfH4JwchUDAMAwhmMSRjheI7crZ9irl2dz9LaZDToinwnNHGEqSSChhBOJdrVj6Mn1PzRr5gDVLOc+jDAKRSwxeL3sYvrybc23w3F3ggjvt1lkAQBEA0/oxYTQu9qlzZdn+ddHDs461nMBDyHAIabi0omLgpBMm+dFXficGUH4TSLAkLSSN5whHuKfmLvNHmmS417mWqEgwiMWUAuA2ERgQghJjOzaHAIJ/TL3ApIZzxq2MI2fEA4mCpsOxjC3N/JuZ1FYB8MI4D/CBCFs2shkDalx16KqrwAFYRNOJNHEghCI0EEGuyhAzxf7qhlkYGHiEko4UcRAIEQSo1hLARoA"/></svg>'
             slug: moonshotai
@@ -649,6 +645,10 @@ navigation:
                 path: ../../model-coverage/vlm/mistralai/mistral-medium-3-5-128b.mdx
               - page: "Mistral-Small-4-119B-2603"
                 path: ../../model-coverage/vlm/mistralai/mistral-small-4.mdx
+              - page: "NemoChonk-Flash-422B-A24B-Preview"
+                path: ../../model-coverage/vlm/mistralai/nemochonk-flash-422b-a24b-preview.mdx
+              - page: "NemoChonk-Nano-95B-A7B-Preview"
+                path: ../../model-coverage/vlm/mistralai/nemochonk-nano-95b-a7b-preview.mdx
           - section: "Moonshot AI"
             icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRpICAABXRUJQVlA4TIUCAAAvE8AEAA0obNu2TRHI7Ijof0REZQQ+DCaYGQAE4T9cA5G2TeHg/eu8AAJJG/f+nd//9IkBCAA4DsgVAMi0ndmZw2fbtl+cKilfHbtSZyd9OttOOtu2bScXz37vzE7wEw7btg0k2v3ff+KLIbZtJEmiZnfzT3fv6XaoTduAQVPKJRyIr7blfeN7+/v2FvtnOOnwGvvXjlj0NuJtvpPSOCFBXdO3iz+SAGUENnNIOrT1xts9r17H3R8N8DV16Ps3+6hNXQSr5R5fHr+nZTgzNp2MoF7u6Usps/Pi91aI4PHUuoXnTN7v2v6s6hnvsP34heiuN6cvwBrsik/vCx4QK+RMz3fI+z8wJ3mxdVr7tt4T7XGu0Mu+FMn4/m8Y2KVdagNidO+Y6NZLjsxmNqbjrD1RN3sRgAEjCVM/O3xOzpUJbsI/4wW4X8YoUxAm2p8EptcaSiav2DnrOcgTY1q4rtmqACFMHBhsne8Z4vf/o52nLFbumjcX6UaYChBGKJxHwrqjbfdt31wfH4JwchUDAMAwhmMSRjheI7crZ9irl2dz9LaZDToinwnNHGEqSSChhBOJdrVj6Mn1PzRr5gDVLOc+jDAKRSwxeL3sYvrybc23w3F3ggjvt1lkAQBEA0/oxYTQu9qlzZdn+ddHDs461nMBDyHAIabi0omLgpBMm+dFXficGUH4TSLAkLSSN5whHuKfmLvNHmmS417mWqEgwiMWUAuA2ERgQghJjOzaHAIJ/TL3ApIZzxq2MI2fEA4mCpsOxjC3N/JuZ1FYB8MI4D/CBCFs2shkDalx16KqrwAFYRNOJNHEghCI0EEGuyhAzxf7qhlkYGHiEko4UcRAIEQSo1hLARoA"/></svg>'
             slug: moonshotai
