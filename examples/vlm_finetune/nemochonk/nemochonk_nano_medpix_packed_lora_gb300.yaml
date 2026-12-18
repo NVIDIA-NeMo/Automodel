@@ -67,7 +67,7 @@ freeze_config:
 
 peft:
   _target_: nemo_automodel.components._peft.lora.PeftConfig
-  # The decoder and the prediction-depth blocks, as in the text recipes; not the vision tower.
+  # The decoder and the prediction-depth blocks; not the vision tower.
   target_modules: ["model.language_model.*_proj", "mtp.*_proj"]
   dim: 16
   alpha: 32

@@ -1,6 +1,6 @@
 ---
 title: "NemoChonk-Flash-422B-A24B-Preview"
-description: "Fine-tune NemoChonk-Flash-422B-A24B-Preview with NeMo AutoModel on packed image-text or text data using HybridEP expert parallelism, full or LoRA."
+description: "Fine-tune NemoChonk-Flash-422B-A24B-Preview with NeMo AutoModel on packed MedPix-VQA image-text data using HybridEP expert parallelism, full or LoRA."
 slug: model-coverage/large-language-models/mistralai/NemoChonk-Flash-422B-A24B-Preview
 ---
 
@@ -53,8 +53,6 @@ checkpoint.
 | --- | --- |
 | LoRA on MedPix-VQA | [nemochonk_flash_medpix_packed_lora_gb300.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/nemochonk/nemochonk_flash_medpix_packed_lora_gb300.yaml) |
 | Full fine-tuning on MedPix-VQA | [nemochonk_flash_medpix_packed_ep32_gb300.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/nemochonk/nemochonk_flash_medpix_packed_ep32_gb300.yaml) |
-| Full fine-tuning on packed Tulu-3 (text) | [nemochonk_flash_tulu3_packed_ep32_gb300.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/nemochonk/nemochonk_flash_tulu3_packed_ep32_gb300.yaml) |
-| LoRA on packed Tulu-3 (text) | [nemochonk_flash_tulu3_packed_lora_gb300.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/nemochonk/nemochonk_flash_tulu3_packed_lora_gb300.yaml) |
 
 ### MedPix-VQA Configuration
 
@@ -92,21 +90,7 @@ cross-entropy plus 0.1 times the mean of the three prediction-depth losses.
 - The Flash full fine-tuning row covers steps 0 to 247 of a 460-step run, its first two passes over the data; the loss on held-out rows is lowest at the end of the second pass.
 - The runs differ in packs per step, learning rate and passes over the data, so the rows are not a comparison of the two methods or of the two checkpoints.
 
-### Tulu-3 Configuration (Text)
-
-| Setting | Full fine-tuning | LoRA |
-| --- | --- | --- |
-| GPUs | 32 GB300 | 8 GB300 |
-| Parallelism | EP32, PP1, CP1, TP1; FSDP2 over the 32 ranks | EP8, PP1, CP1, TP1; FSDP2 over the 8 ranks |
-| Sequence | Packed THD, 3,072 tokens | Packed THD, 4,096 tokens |
-| Batch | Global 32, one pack per rank | Global 8, one pack per rank |
-| Trained parameters | All text parameters | Rank 16, alpha 32 on every `*_proj` module |
-| Activation checkpointing | On | Off |
-| Attention | FA4 with the indexer's sparse key selection | FA4 with the indexer's sparse key selection |
-| Experts | `torch_mm`, HybridEP dispatcher | `torch_mm`, HybridEP dispatcher |
-| Optimizer | TE FusedAdam, LR 5e-6, FP32 master weights and moments | TE FusedAdam, LR 1e-4, FP32 master weights and moments |
-
-All recipes add the loss of the three multi-token prediction depths to the training loss. A query
+Both recipes add the loss of the three multi-token prediction depths to the training loss. A query
 with more than 2,048 visible keys keeps the 2,048 keys its indexer scores highest; shorter rows attend
 to every key.
 
@@ -127,20 +111,11 @@ model rotates in; the loader reorders them.
 
 `prepare_medpix.py` shuffles the split with seed 1234 and renders each row (one image, one question, one
 answer) with `mistral-common` in fine-tuning mode: the image is resized and normalized by the
-checkpoint's own rule and its placeholder tokens are laid out by the tokenizer. As in the text recipes,
-the answer follows an empty thinking block, and only the assistant turn is supervised. The loader packs whole samples into rows of the recipe's pack size and keeps every image
-with its sample.
-
-## Tulu-3 Data
-
-The text recipes read rows written by `prepare_tulu3.py`
-(`--tekken "$RELEASED/tekken.json" --out <directory> --max-lengths 3072 4096`, run with
-`uv run --with "mistral-common>=2.0.0rc1"`). It shuffles `allenai/tulu-3-sft-mixture` with seed 1234 and renders each conversation
-with `mistral-common` in fine-tuning mode. The checkpoint always opens a thinking block after
-`[/INST]`, and Tulu-3 answers carry none, so every assistant turn is rendered as
-`[/INST][THINK][/THINK]answer</s>` with reasoning effort `low`. Only the assistant turns are
-supervised. The rows are written in the next-token layout the recipes read, with a manifest that
-records the seed, the tokenizer version and a hash of the first rows.
+checkpoint's own rule and its placeholder tokens are laid out by the tokenizer. The checkpoint always
+opens a thinking block after `[/INST]`, and the answers carry none, so every assistant turn is rendered
+as `[/INST][THINK][/THINK]answer</s>`. Only the assistant turn is supervised. The script writes a manifest
+that records the seed, the tokenizer version and a hash of the first rows. The loader packs whole samples
+into rows of the recipe's pack size and keeps every image with its sample.
 
 ## Model Reference
 
