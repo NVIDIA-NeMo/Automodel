@@ -46,6 +46,7 @@ checkpoint:
   checkpoint_dir: ./checkpoints
   save_consolidated: true
   dequantize_base_checkpoint: true
+  v4_compatible: true
 packed_sequence:
   packed_sequence_size: 848
   split_across_pack: false
@@ -101,4 +102,3 @@ ci:
     experts_implementation: grouped_mm
     # Pair the remote-code HF receiver with the legacy adapter export.
     trust_remote_code: true
-    checkpoint.v4_compatible: true

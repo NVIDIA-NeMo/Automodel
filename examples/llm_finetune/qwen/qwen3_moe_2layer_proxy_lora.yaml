@@ -20,7 +20,7 @@ recipe: TrainFinetuneRecipeForNextTokenPrediction
 
 step_scheduler:
   global_batch_size: 8
-  local_batch_size: 4
+  local_batch_size: 1
   ckpt_every_steps: 5
   val_every_steps: 100
   num_epochs: 1
@@ -141,4 +141,3 @@ ci:
   nemo_ci_schedule: release
   cluster_tag: h100
   recipe_owner: ZhiyuLi-Nvidia
-  local_batch_size: 1

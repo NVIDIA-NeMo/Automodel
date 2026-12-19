@@ -46,6 +46,7 @@ checkpoint:
   checkpoint_dir: ./checkpoints
   save_consolidated: true
   dequantize_base_checkpoint: true
+  v4_compatible: true
 dataset:
   _target_: nemo_automodel.components.datasets.llm.column_mapped_text_instruction_dataset.ColumnMappedTextInstructionDataset
   path_or_dataset_id: ./sample-datasets/prompt_completion/train.jsonl
@@ -98,4 +99,3 @@ ci:
     experts_implementation: grouped_mm
     # Pair the remote-code HF receiver with the legacy adapter export.
     trust_remote_code: true
-    checkpoint.v4_compatible: true
