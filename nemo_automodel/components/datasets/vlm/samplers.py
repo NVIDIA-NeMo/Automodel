@@ -15,9 +15,14 @@
 import logging
 import math
 import time
+from collections.abc import Callable
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 from torch.utils.data import Sampler
+
+if TYPE_CHECKING:
+    from transformers import ProcessorMixin
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +71,118 @@ def _smart_resize_video(
     return h_bar, w_bar
 
 
+class _SmartResizeSettings(NamedTuple):
+    """Inputs of the ``smart_resize`` image-token estimate for one image processor.
+
+    Each value is the image processor's own setting where it has one and Qwen2-VL's default where it
+    does not, so for an image processor that does not resize like Qwen they describe an approximation,
+    not its real resize.
+
+    Attributes:
+        patch_size: Patch edge in pixels.
+        merge_size: Patches merged along each axis into one token.
+        min_pixels: Smallest area of the resized image, in pixels.
+        max_pixels: Largest area of the resized image, in pixels.
+    """
+
+    patch_size: int
+    merge_size: int
+    min_pixels: int
+    max_pixels: int
+
+
+def _smart_resize_settings(processor: "ProcessorMixin | None") -> _SmartResizeSettings | None:
+    """Return the ``smart_resize`` estimate's settings, read from ``processor.image_processor``.
+
+    Qwen image processors keep the pixel-area bounds in ``min_pixels`` / ``max_pixels`` or in the
+    ``shortest_edge`` / ``longest_edge`` pair of ``size``. A missing ``patch_size``, ``merge_size`` or
+    bound takes Qwen2-VL's default (14, 2, 56 * 56 and 14 * 14 * 4 * 1280), so an image processor that
+    does not resize like Qwen still gets the estimate this module has always given it.
+
+    Returns ``None`` when there is no estimate: without an image processor, for a ``patch_size`` that is
+    present and not an integer, and for a ``size`` whose ``longest_edge`` comes without ``shortest_edge``
+    and without a ``max_pixels``. That ``longest_edge`` is an edge length in pixels (Pixtral: 1540), not
+    an area, so ``smart_resize`` would shrink every image to one token.
+    """
+    ip = getattr(processor, "image_processor", None)
+    if ip is None:
+        return None
+    patch_size = getattr(ip, "patch_size", 14)
+    if not isinstance(patch_size, int):
+        return None
+    merge_size = getattr(ip, "merge_size", 2)
+    size = getattr(ip, "size", {}) or {}
+    max_pixels = getattr(ip, "max_pixels", None) or size.get("max_pixels")
+    if not max_pixels and size.get("longest_edge") and not size.get("shortest_edge"):
+        return None
+    min_pixels = getattr(ip, "min_pixels", None) or size.get("min_pixels") or size.get("shortest_edge") or 56 * 56
+    max_pixels = max_pixels or size.get("longest_edge") or 14 * 14 * 4 * 1280
+    return _SmartResizeSettings(patch_size, merge_size, min_pixels, max_pixels)
+
+
+def _image_token_counter(
+    processor: "ProcessorMixin | None", *, estimate_without_count: bool = True
+) -> Callable[[int, int], int | None] | None:
+    """Return ``(height, width) -> image tokens`` for the processor, or ``None`` when it cannot count them.
+
+    The count comes from ``_get_num_multimodal_tokens``, the per-image token count that Hugging Face
+    VLM processors expose for serving engines, so each processor applies its own resize, patching and
+    token merging. A processor without that method, or whose method fails for a reason other than the
+    image size, is estimated with the ``smart_resize`` arithmetic from :func:`_smart_resize_settings`.
+    That is exact for image processors that resize like Qwen (Qwen3-Omni, MiniMax-M3) and approximate
+    for the others. Without those settings either, there is no counter and callers apply their own
+    fallback.
+
+    The counter returns ``None`` for an image without pixels and for a size the processor rejects, such
+    as an aspect ratio above Qwen's limit of 200. Processing that image fails again at tokenization,
+    where ``PreTokenizedDatasetWrapper`` replaces the sample.
+
+    Args:
+        processor: The Hugging Face processor, or ``None``.
+        estimate_without_count: Whether a processor without a working ``_get_num_multimodal_tokens``
+            gets the ``smart_resize`` estimate. With ``False`` only the processor's own count is used
+            and such a processor has no count.
+    """
+    get_num_multimodal_tokens = getattr(processor, "_get_num_multimodal_tokens", None)
+    settings = _smart_resize_settings(processor) if estimate_without_count else None
+    if get_num_multimodal_tokens is None and settings is None:
+        return None
+    processor_count_failed = False
+
+    def count_image_tokens(height: int, width: int) -> int | None:
+        nonlocal processor_count_failed
+        if height < 1 or width < 1:
+            return None
+        if get_num_multimodal_tokens is not None and not processor_count_failed:
+            try:
+                return int(get_num_multimodal_tokens(image_sizes=[(height, width)]).num_image_tokens[0])
+            except ValueError:
+                return None
+            except (AttributeError, TypeError) as error:
+                # A remote-code processor can define the method and still be unable to run it: Nemotron
+                # Nano Omni's reads a ``merge_size`` its image processor does not have. Transformers
+                # offers no way to ask beforehand, so the failed call is the only signal.
+                processor_count_failed = True
+                logger.warning(
+                    "%s._get_num_multimodal_tokens failed (%s: %s); image tokens are estimated without it.",
+                    type(processor).__name__,
+                    type(error).__name__,
+                    error,
+                )
+        if settings is None:
+            return None
+        resized_h, resized_w = _smart_resize_image(
+            height,
+            width,
+            factor=settings.patch_size * settings.merge_size,
+            min_pixels=settings.min_pixels,
+            max_pixels=settings.max_pixels,
+        )
+        return (resized_h // settings.patch_size) * (resized_w // settings.patch_size) // settings.merge_size**2
+
+    return count_image_tokens
+
+
 class LengthGroupedSampler(Sampler):
     """Sampler that groups samples by total token count for balanced
     distributed training.
@@ -83,8 +200,9 @@ class LengthGroupedSampler(Sampler):
         dataset: The dataset to sample from.
         seed: Base random seed (same value on every rank).
         processor: Optional HuggingFace processor (e.g. ``Qwen2VLProcessor``).
-            Used to read ``image_processor`` / ``video_processor`` attributes
-            for accurate media token estimation via ``smart_resize``.
+            Images with ``mm_inputs_meta`` sizes are counted by the processor
+            (see ``_image_token_counter``); videos are estimated via
+            ``smart_resize`` from its ``video_processor`` attributes.
     """
 
     def __init__(self, dataset, seed=42, processor=None, max_length=None, batch_size=1):
@@ -95,11 +213,9 @@ class LengthGroupedSampler(Sampler):
         self.batch_size = max(1, batch_size)
 
         # Extract processor config for accurate media token estimation
-        self._image_cfg = self._extract_image_config(processor) if processor is not None else None
+        self._count_image_tokens = _image_token_counter(processor)
         self._video_cfg = self._extract_video_config(processor) if processor is not None else None
 
-        if self._image_cfg is not None:
-            logger.info("LengthGroupedSampler image config: %s", self._image_cfg)
         if self._video_cfg is not None:
             logger.info("LengthGroupedSampler video config: %s", self._video_cfg)
 
@@ -213,31 +329,6 @@ class LengthGroupedSampler(Sampler):
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _extract_image_config(processor):
-        ip = getattr(processor, "image_processor", None)
-        if ip is None:
-            return None
-        patch_size = getattr(ip, "patch_size", 14)
-        if not isinstance(patch_size, int):
-            # Pixtral-style processors store {"height", "width"} and do not resize with smart_resize.
-            return None
-        merge_size = getattr(ip, "merge_size", 2)
-        # Qwen2VL/Qwen3VL store min/max_pixels as direct attributes;
-        # fall back to ip.size dict with both Qwen-style and HF-style keys.
-        size = getattr(ip, "size", {}) or {}
-        min_pixels = getattr(ip, "min_pixels", None) or size.get("min_pixels") or size.get("shortest_edge") or 56 * 56
-        max_pixels = (
-            getattr(ip, "max_pixels", None) or size.get("max_pixels") or size.get("longest_edge") or 14 * 14 * 4 * 1280
-        )
-        return {
-            "patch_size": patch_size,
-            "merge_size": merge_size,
-            "factor": patch_size * merge_size,
-            "min_pixels": min_pixels,
-            "max_pixels": max_pixels,
-        }
-
-    @staticmethod
     def _extract_video_config(processor):
         vp = getattr(processor, "video_processor", None)
         if vp is None:
@@ -273,20 +364,6 @@ class LengthGroupedSampler(Sampler):
     # ------------------------------------------------------------------
     # Media token estimation (accurate, using smart_resize)
     # ------------------------------------------------------------------
-
-    def _estimate_image_tokens(self, img_meta):
-        """Estimate token count for one image from its ``[height, width]`` metadata."""
-        cfg = self._image_cfg
-        height, width = int(img_meta[0]), int(img_meta[1])
-        resized_h, resized_w = _smart_resize_image(
-            height,
-            width,
-            factor=cfg["factor"],
-            min_pixels=cfg["min_pixels"],
-            max_pixels=cfg["max_pixels"],
-        )
-        merge_length = cfg["merge_size"] ** 2
-        return (resized_h // cfg["patch_size"]) * (resized_w // cfg["patch_size"]) // merge_length
 
     def _estimate_video_tokens(self, vid_meta):
         """Estimate token count for one video from its
@@ -369,13 +446,15 @@ class LengthGroupedSampler(Sampler):
                         media_count += 1
 
         mm_meta = example.get("mm_inputs_meta")
-        if mm_meta is not None and (self._image_cfg is not None or self._video_cfg is not None):
+        if mm_meta is not None and (self._count_image_tokens is not None or self._video_cfg is not None):
             media_tokens = 0
-            images_meta = mm_meta.get("images_meta")
-            if images_meta and self._image_cfg is not None:
-                for img_meta in images_meta:
-                    if img_meta is not None:
-                        media_tokens += self._estimate_image_tokens(img_meta)
+            for img_meta in mm_meta.get("images_meta") or ():
+                if img_meta is None:
+                    continue
+                image_tokens = None
+                if self._count_image_tokens is not None:
+                    image_tokens = self._count_image_tokens(int(img_meta[0]), int(img_meta[1]))
+                media_tokens += 500 if image_tokens is None else image_tokens
 
             videos_meta = mm_meta.get("videos_meta")
             if videos_meta and self._video_cfg is not None:
