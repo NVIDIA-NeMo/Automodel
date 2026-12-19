@@ -237,13 +237,18 @@ negatives than requested, they are repeated cyclically to fill the group. Treat 
 compatibility. Prefer enough distinct negatives.
 
 The training recipe does not load a separate qrels file. Materialize qrels into retrieval records before fine-tuning.
-For mining, keep every known positive for the query in `pos_doc` so the miner can exclude those IDs. It does not read an
-external qrels file. If you expand multi-positive queries into one row per positive, make sure sibling positives are
-removed from `neg_doc` and audited out of mined negatives before training. For a multi-positive input row,
-`examples/retrieval/data_utils/unroll_pos_docs.py` emits only a suffixed `question_id` plus `question`, `corpus_id`,
-`pos_doc`, and `neg_doc`. It does not add `original_question_id`. Keep a separate mapping from each suffixed ID to its
+Keep every known positive in `pos_doc` so the miner can exclude those IDs. To train on every positive in one
+epoch, leave `cycle_positive_docs: false` and expand the records before mining.
+
+```bash
+uv run python examples/retrieval/data_utils/unroll_pos_docs.py ./fever/train.json --output ./fever/expanded.json
+```
+
+For each multi-positive query, this command writes one row per positive with a unique suffixed `question_id`.
+Each row lists the supervised positive first, retains sibling positives in `pos_doc`, removes all known positives
+from `neg_doc` and preserves custom fields. Use `original_question_id` to trace an expanded row back to its
 source question if you need that lineage. The current miner also normalizes rows to the required retrieval fields and
-does not preserve extra row metadata. Keep sibling-positive rows out of the same in-batch-negative training batch,
+retains `original_question_id` when present. Keep sibling-positive rows out of the same in-batch-negative training batch,
 disable distributed in-batch negatives, or add qrels-aware sampling or masking. Keep the original qrels for offline
 recall at K (Recall@K), mean reciprocal rank at K (MRR@K), and normalized discounted cumulative gain at K (nDCG@K)
 evaluation.
@@ -655,6 +660,15 @@ The script has no subset selector. It scans the repository and restores every di
 For example, use `./embed_nemotron_dataset_v1/FEVER/FEVER.json` as the FEVER mining input. The maintained
 `examples/retrieval/bi_encoder/llama_embed_nemotron_8b/llama_embed_nemotron_8b.yaml` recipe consumes this same layout.
 
+To prepare just one text subset that follows the NeMo AutoModel schema, run the following command instead.
+
+```bash
+uv run python examples/retrieval/data_utils/materialize_hf_retrieval_subset.py nvidia/embed-nemotron-dataset-v1 FEVER ./fever
+```
+
+Use `./fever/train.json` as the mining input or expand it as described earlier. Keep the generated
+`FEVER_corpus` directory alongside it. The converter writes a Parquet text corpus and does not export images.
+
 Before mining, load the resulting JSON through the retrieval dataset path or run a basic verification test to confirm
 the schema and document IDs. The Llama 3.2 quickstarts train from both `FEVER` and `SyntheticClassificationData`. For a
 complete train, mine, and retrain workflow, mine each desired subset separately. Give each output and embedding cache a
@@ -730,19 +744,28 @@ Hard-negative mining distributes embedding generation, but rank `0` assembles th
 and materializes the full document embedding matrix. Use a smaller mining slice or a custom ANN or blockwise workflow
 for very large corpora.
 
+Audit the scored output before training. For example, a group of five passages needs four negatives.
+
+```bash
+uv run python examples/retrieval/data_utils/audit_mined_negatives.py /path/to/retrieval-data/mined/FEVER/train.json --min-negatives 4
+```
+
+The audit reports missing or non-finite scores, known positives in the negative list, duplicate negatives and
+rows with too few negatives. Add `--drop-invalid-negatives --output ./fever/cleaned.json` to write a separate
+copy. Review any remaining findings, including invalid positive scores.
+
 Use the mined output as a corpus-backed `data_dir_list` source for another bi-encoder pass or for cross-encoder
 training. If the previous run used multiple sources, list each mined source file. The miner excludes IDs in `pos_doc`,
-but it cannot read external qrels or identify semantic duplicates. It also drops extra row metadata such as
-`original_question_id`.
+but it cannot read external qrels or identify semantic duplicates. It preserves fields such as `original_question_id`.
 
-NeMo AutoModel does not provide a mined-negative audit or cleanup utility. Before training, verify the output:
+Before training, verify the following conditions.
 
 1. Every question ID is unique, every row references the declared corpus, and every document ID exists.
 2. No known positive or sibling positive appears in `neg_doc`.
 3. Negative IDs are unique within each row.
 4. Positive and negative scores are present and finite. Remove entries with scores such as `-inf`.
 5. Each row has enough distinct negatives for the next run's `n_passages`.
-6. The corpus path resolves from the mined file, and required lineage metadata is joined back explicitly.
+6. The corpus path resolves from the mined file, and the query IDs match the expected source records.
 
 Do not mine from validation or test corpora. Retain the original qrels for full-corpus evaluation.
 
