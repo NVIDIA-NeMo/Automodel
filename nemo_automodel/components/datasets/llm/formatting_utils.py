@@ -953,6 +953,19 @@ def format_prompt_completion(
     )
 
 
+def _has_string_tool_call_arguments(messages: List[Dict[str, Any]]) -> bool:
+    """Return whether any assistant tool call in ``messages`` carries ``function.arguments`` as a string."""
+    for message in messages:
+        tool_calls = message.get("tool_calls") if isinstance(message, dict) else None
+        if not isinstance(tool_calls, list):
+            continue
+        for tool_call in tool_calls:
+            function = tool_call.get("function") if isinstance(tool_call, dict) else None
+            if isinstance(function, dict) and isinstance(function.get("arguments"), str):
+                return True
+    return False
+
+
 def format_chat_template(
     tokenizer: "PreTrainedTokenizer",
     formatted_text: List[Dict[str, Any]],
@@ -1008,6 +1021,18 @@ def format_chat_template(
     if isinstance(tokenizer.chat_template, dict):
         # Every auxiliary render must use the same template as the mask checks.
         template_kwargs["chat_template"] = chat_template_str
+
+    # Datasets store tool-call arguments as JSON strings. A template that applies ``tojson`` to them would
+    # train on an escaped string instead of the arguments object the model emits, so hand it dicts.
+    if _has_string_tool_call_arguments(formatted_text):
+        # Imported here: the module imports ``transformers``, which this module must not load at import time.
+        from nemo_automodel._transformers.tokenization.tool_call_arguments import (
+            template_json_encodes_string_arguments,
+            tool_call_arguments_as_dicts,
+        )
+
+        if template_json_encodes_string_arguments(tokenizer, chat_template_str):
+            formatted_text = tool_call_arguments_as_dicts(formatted_text)
 
     template_has_generation_kwd = GENERATION_REGEX.search(chat_template_str) is not None
     template_mentions_reasoning_content = "reasoning_content" in chat_template_str
