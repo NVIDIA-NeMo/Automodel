@@ -81,7 +81,12 @@ from nemo_automodel.components.datasets.decision.records import (
     validate_record,
 )
 from nemo_automodel.components.distributed.init_utils import initialize_distributed
-from nemo_automodel.components.eval.decision.metrics import DecisionEvaluator, save_summary
+from nemo_automodel.components.eval.decision.metrics import (
+    DecisionEvaluator,
+    EvaluationSummary,
+    PredictionRow,
+    save_summary,
+)
 from nemo_automodel.components.loggers.log_utils import setup_logging
 from nemo_automodel.components.loss.decision import DecisionLossConfig
 from nemo_automodel.components.loss.decision_batch import DecisionTargets, QuestionLogits, assemble_decision_batch
@@ -423,7 +428,7 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
             return self.reader.logits(prompt)
 
     @torch.no_grad()
-    def evaluate(self, split: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    def evaluate(self, split: str) -> tuple[EvaluationSummary, list[PredictionRow]]:
         """Score every decision of ``split`` with the shared ``DecisionEvaluator``.
 
         Every rank runs the same number of forwards; padded duplicates are scored once.
