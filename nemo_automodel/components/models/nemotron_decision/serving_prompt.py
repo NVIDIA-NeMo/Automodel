@@ -78,6 +78,8 @@ from nemo_automodel.components.models.common.decision_reader import DecisionRead
 
 DECISION_CONFIG_FILE = "decision.json"
 DECISION_TEMPLATE_FILE = "decision_template.jinja"
+# Checkpoint files whose content, with the weights, defines the identity of a base.
+_FINGERPRINTED = ("config.json", DECISION_CONFIG_FILE, DECISION_TEMPLATE_FILE)
 QUESTION_TYPES = ("choice", "noul", "score")
 PROMPT_FORMATS = ("json", "json-sep")
 DEFAULT_STATE_END_TOKEN = "<SPECIAL_101>"
@@ -171,6 +173,39 @@ def _read_checkpoint_file(path: str | Path, name: str, revision: str | None) -> 
     if resolved is None:
         raise ValueError(f"{path} has no {name}; decision post-training needs a Nemotron 3.5 Decision checkpoint")
     return Path(resolved).read_text()
+
+
+def checkpoint_fingerprint(checkpoint_dir: str | Path, *, chunk_size: int = 1 << 24) -> str:
+    """SHA-256 over the configuration, the decision contract files and every ``*.safetensors`` shard of a checkpoint.
+
+    Covers ``config.json``, ``decision.json`` and ``decision_template.jinja`` (each when present) and reads every
+    weight byte, so a base whose interior weights or decision prompt differ (for example, an ordinary fine-tune of the
+    same architecture) gets a different fingerprint.
+
+    Args:
+        checkpoint_dir: Local checkpoint directory.
+        chunk_size: Bytes read per step.
+
+    Returns:
+        Hex digest.
+
+    Raises:
+        FileNotFoundError: If the directory has no ``*.safetensors`` shard.
+    """
+    root = Path(checkpoint_dir)
+    shards = sorted(root.glob("*.safetensors"))
+    if not shards:
+        raise FileNotFoundError(f"{root} has no *.safetensors weights")
+    digest = hashlib.sha256()
+    for name in _FINGERPRINTED:
+        path = root / name
+        digest.update(f"{name}|".encode() + (path.read_bytes() if path.exists() else b"") + b"\0")
+    for shard in shards:
+        digest.update(f"{shard.name}|{shard.stat().st_size}".encode())
+        with open(shard, "rb") as handle:
+            while block := handle.read(chunk_size):
+                digest.update(block)
+    return digest.hexdigest()
 
 
 @dataclass(frozen=True)

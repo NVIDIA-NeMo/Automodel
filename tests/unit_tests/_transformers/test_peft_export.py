@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import json
+import shutil
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -170,6 +172,88 @@ def test_export_tied_embeddings_omits_duplicate_lm_head(tmp_path, device):
     assert not loading_info["unexpected_keys"]
     assert reloaded.lm_head.weight is reloaded.model.embed_tokens.weight
     torch.testing.assert_close(reloaded.lm_head.weight, expected_embedding, rtol=0, atol=0)
+
+
+def _llama_with_saved_adapter(adapter_dir, rename=lambda name: name) -> tuple[LlamaForCausalLM, torch.Tensor]:
+    """A one-layer Llama whose query projection is a LoRA layer, and its adapter saved in ``adapter_dir``.
+
+    Args:
+        adapter_dir: Directory to create for ``adapter_model.safetensors``.
+        rename: Applied to each adapter tensor name before saving.
+
+    Returns:
+        The model with its factors zeroed after the save, and the trained effective weight of the projection,
+        shape [hidden, hidden].
+    """
+    torch.manual_seed(1234)
+    config = LlamaConfig(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+    )
+    model = LlamaForCausalLM(config)
+    projection = LinearLoRA(model.model.layers[0].self_attn.q_proj, dim=2, alpha=4, use_memory_efficient_lora=False)
+    model.model.layers[0].self_attn.q_proj = projection
+    with torch.no_grad():
+        projection.lora_A.weight.normal_()
+        projection.lora_B.weight.normal_()
+    expected = projection.materialize_effective_weight().detach().clone()
+    adapter_dir.mkdir()
+    adapter_state = ModelState(model, is_peft=True).state_dict()
+    save_file({rename(key): tensor for key, tensor in adapter_state.items()}, adapter_dir / "adapter_model.safetensors")
+    (adapter_dir / "automodel_peft_config.json").write_text("{}", encoding="utf-8")
+    with torch.no_grad():
+        projection.lora_A.weight.zero_()
+        projection.lora_B.weight.zero_()
+    return model, expected
+
+
+def test_export_applies_the_key_mapping_to_adapter_names(tmp_path):
+    """An adapter saved under other module names is merged once its names are mapped onto the model's."""
+    model, expected = _llama_with_saved_adapter(
+        tmp_path / "adapter", lambda name: name.replace("base_model.model.model.", "base_model.model.backbone.")
+    )
+    saved = load_file(tmp_path / "adapter" / "adapter_model.safetensors")
+    assert "base_model.model.backbone.layers.0.self_attn.q_proj.lora_B.weight" in saved
+
+    output_dir = export_merged_peft_checkpoint(
+        model,
+        adapter_path=tmp_path / "adapter",
+        output_dir=tmp_path / "merged",
+        key_mapping={r"^backbone\.": "model."},
+    )
+
+    exported = load_file(output_dir / "model.safetensors")
+    torch.testing.assert_close(exported["model.layers.0.self_attn.q_proj.weight"], expected, rtol=0, atol=0)
+
+
+class _BaseFileCopier:
+    """A model-owned consolidated-metadata exporter that copies one file of the base checkpoint."""
+
+    def validate(self, *, tokenizer, original_model_path) -> None:
+        assert Path(original_model_path, "contract.json").is_file()
+
+    def save(self, *, hf_metadata_dir, tokenizer, original_model_path, v4_compatible) -> None:
+        shutil.copy2(Path(original_model_path, "contract.json"), hf_metadata_dir)
+
+
+def test_export_hands_the_base_path_to_the_models_metadata_exporter(tmp_path):
+    """With ``original_model_path``, a model that writes its own checkpoint files can copy them from the base."""
+    model, _ = _llama_with_saved_adapter(tmp_path / "adapter")
+    base = tmp_path / "base"
+    base.mkdir()
+    (base / "contract.json").write_text('{"labels": {}}', encoding="utf-8")
+    model._get_consolidated_hf_metadata_exporter = lambda *, tokenizer, original_model_path: _BaseFileCopier()
+
+    output_dir = export_merged_peft_checkpoint(
+        model, adapter_path=tmp_path / "adapter", output_dir=tmp_path / "merged", original_model_path=str(base)
+    )
+
+    assert (output_dir / "contract.json").read_text(encoding="utf-8") == '{"labels": {}}'
+    assert (output_dir / "model.safetensors").is_file()
 
 
 def _moe_config() -> MoEConfig:
