@@ -35,6 +35,7 @@ from nemo_automodel.components.optim.optimizer import (
     FusedAdamConfig,
     GradientSketchConfig,
     LRSchedulerConfig,
+    MuonHConfig,
     OptimizerConfig,
     OptimizerFromFactoryConfig,
     ParamGroupOverride,
@@ -152,6 +153,7 @@ class _FieldModel(nn.Module):
 
 # A value for each non-bool field that differs from its default in every config declaring it; bools are negated.
 _OTHER_VALUE = {
+    "ns_variant": "hyperball_12",
     "param_group_overrides": [ParamGroupOverride("proj", lr_mult=0.5)],
     "lr": 0.25,
     "weight_decay": 0.25,
@@ -186,7 +188,7 @@ _OTHER_VALUE = {
 def recorded_optimizer_calls(monkeypatch):
     """Replace every optimizer constructor the typed configs call with a recorder of ``(params, kwargs)``."""
     from nemo_automodel.components.optim import dion as optim_dion
-    from nemo_automodel.components.optim import muown
+    from nemo_automodel.components.optim import hyperball, muown
     from nemo_automodel.components.optim import optimizer as optimizer_module
 
     calls = []
@@ -196,8 +198,13 @@ def recorded_optimizer_calls(monkeypatch):
             calls.append((params, kwargs))
             self.param_groups = []  # all build() reads back (the bf16 Adam warning, Muon's mesh check)
 
+        def register_state_dict_pre_hook(self, hook):
+            assert hook is hyperball.materialize_hyperball_radii
+
     monkeypatch.setattr(torch.optim, "Adam", Recorder)
     monkeypatch.setattr(torch.optim, "AdamW", Recorder)
+    monkeypatch.setattr(hyperball, "AdamH", Recorder)
+    monkeypatch.setattr(hyperball, "MuonH", Recorder)
     monkeypatch.setattr(muown, "Muown", Recorder)
     for module_name, class_names in (
         ("transformer_engine.pytorch.optimizers", ("FusedAdam",)),
@@ -243,6 +250,11 @@ def test_every_config_field_reaches_the_optimizer(registry_name, recorded_optimi
             assert isinstance(current, bool), f"add a non-default value for {config_field.name!r} to _OTHER_VALUE"
             value = not current
         changed = dataclasses.replace(default, **{config_field.name: value})
+        if isinstance(default, MuonHConfig) and config_field.name in {"flatten", "adjust_lr"}:
+            # Hyperball normalizes each logical matrix itself. Both incompatible settings must be rejected.
+            with pytest.raises(ValueError, match="flatten=False and adjust_lr=None"):
+                changed.build(model)
+            continue
         assert built_with(changed) != baseline, f"{config_field.name} does not reach the optimizer"
 
 

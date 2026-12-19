@@ -44,7 +44,7 @@ from nemo_automodel.components.moe.optimized_ops import _apply_router_weight_fp3
 from nemo_automodel.components.moe.state_dict_utils import create_dtensor_from_local
 from nemo_automodel.components.quantization.nvfp4 import compile_nvfp4_dequantization
 from nemo_automodel.shared.import_utils import is_te_min_version, safe_import, safe_import_te
-from nemo_automodel.shared.matrix_layout import TransposedMatrixModule
+from nemo_automodel.shared.matrix_layout import PackedMatrixModule, TransposedMatrixModule
 
 _HAVE_TE, transformer_engine = safe_import_te()
 _HAVE_TRITON, triton = safe_import("triton")
@@ -760,7 +760,7 @@ def _apply_per_expert_output(
     return per_expert_output(values, tokens_per_expert)
 
 
-class GroupedExperts(TransposedMatrixModule, nn.Module):
+class GroupedExperts(TransposedMatrixModule, PackedMatrixModule, nn.Module):
     """
     Sparse MoE implementation using all-gather/reduce-scatter primitives.
 
@@ -821,6 +821,10 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
             self.down_proj_bias = None
 
         self.expert_activation_grouped = get_expert_activation_for_deepep(config)
+
+    def packed_matrix_counts(self) -> dict[str, int]:
+        """A gated activation stores the gate and up projections as the two halves of ``gate_and_up_projs``."""
+        return {"gate_and_up_projs": 2} if self.is_gated else {}
 
     @staticmethod
     def _gather_ep_inputs(
@@ -1499,7 +1503,7 @@ def _checkpointed_chunked_expert_mlp(
     return output
 
 
-class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
+class GroupedExpertsDeepEP(TransposedMatrixModule, PackedMatrixModule, nn.Module):
     """
     Sparse MoE implementation using grouped GEMM with DeepEP token dispatch.
 
@@ -1632,6 +1636,10 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
 
         self.token_dispatcher = None
         self.expert_activation = get_expert_activation_for_deepep(config)
+
+    def packed_matrix_counts(self) -> dict[str, int]:
+        """A gated activation stores the gate and up projections as the two halves of ``gate_and_up_projs``."""
+        return {"gate_and_up_projs": 2} if self.is_gated else {}
 
     def init_token_dispatcher(self, ep_mesh: DeviceMesh, max_num_local_experts: int | None = None) -> None:
         self.ep_size = ep_mesh.size()

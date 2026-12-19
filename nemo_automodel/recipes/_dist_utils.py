@@ -415,6 +415,11 @@ def shard_optimizers_for_megatron_fsdp(model, optimizers, distributed_config, *,
     ``maybe_shard_optimizer`` assert rather than silently skip under Megatron-FSDP.
     No-op unless ``distributed_config`` is a MegatronFSDPConfig running distributed.
     """
+    from nemo_automodel.components.distributed.config import MegatronFSDPConfig
+
+    if not isinstance(distributed_config, MegatronFSDPConfig):
+        return optimizers
+
     from nemo_automodel.components.distributed.megatron_fsdp import maybe_shard_optimizer
 
     parts = list(getattr(model, "parts", [model]))
