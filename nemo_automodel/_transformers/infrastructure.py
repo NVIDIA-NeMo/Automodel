@@ -86,6 +86,7 @@ from nemo_automodel.components.moe.quantized_experts import (
     MixedNVFP4Checkpoint,
     apply_mxfp4_to_moe_experts,
     apply_nvfp4_to_moe_experts,
+    host_resident_packed_parameters,
     packed_expert_parameters,
     select_nvfp4_expert_storage_format,
     validate_nvfp4_checkpoint_config,
@@ -944,8 +945,17 @@ def apply_model_infrastructure(
     # When FSDP2 CPU offload is enabled, params must be materialized on CPU —
     # FSDP2 manages GPU placement itself during forward/backward.
     _has_cpu_offload = isinstance(strategy_config, FSDP2Config) and strategy_config.offload_policy is not None
+    # With the packed experts alone offloaded the model is materialized on the device, as without an offload,
+    # and only the parameters of the experts' own FSDP units get their storage in host memory: the experts
+    # are never on the device together.
+    _offload_packed_experts = isinstance(strategy_config, FSDP2Config) and strategy_config.offload_packed_experts
+    if _offload_packed_experts and not need_materialize:
+        raise ValueError(
+            "FSDP2Config.offload_packed_experts places the weights when they are materialized: it needs a model "
+            "initialized on the meta device whose base checkpoint is loaded after the FSDP wrapping."
+        )
     if need_materialize:
-        init_device = torch.device("cpu") if _has_cpu_offload else device
+        init_device = torch.device("cpu") if _has_cpu_offload and not _offload_packed_experts else device
         model_parts = model.parts if hasattr(model, "parts") else [model]
         lora_a_init = getattr(peft_config, "lora_A_init", None)
         for mp in model_parts:
@@ -954,7 +964,12 @@ def apply_model_infrastructure(
                 # a different number of DTensor RNG collectives on each stage. Every
                 # parameter is about to be populated from the pretrained checkpoint.
                 mp._skip_init_weights_on_load = True
-            checkpointer.initialize_model_weights(mp, init_device, peft_init_method=lora_a_init)
+            checkpointer.initialize_model_weights(
+                mp,
+                init_device,
+                peft_init_method=lora_a_init,
+                host_parameters=host_resident_packed_parameters(mp) if _offload_packed_experts else None,
+            )
 
     # Load the checkpoint if pretrained weights are needed and weren't already loaded
     # (e.g., by HF's from_pretrained on a real device, which also handles BnB
@@ -1036,6 +1051,14 @@ def apply_model_infrastructure(
                     model.to_empty(device=device)
                 else:
                     raise
+        elif _offload_packed_experts:
+            # The model was materialized on the device, and model.to(device) would bring the experts kept in host
+            # memory there too. A buffer the model builds outside the meta device (NemotronH's routing bias) is
+            # still in host memory unless the base load has moved it: the buffers are moved alone.
+            for module in model.modules():
+                for name, buffer in module._buffers.items():
+                    if buffer is not None and buffer.device != device:
+                        module._buffers[name] = buffer.to(device)
 
     # Configure dense attention parallelism. Transformer Engine must know its
     # TP head partition even without CP; for CP, TE owns THD communication while
