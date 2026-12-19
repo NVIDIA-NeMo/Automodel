@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, ClassVar, Dict, List
 
 from datasets import load_dataset
@@ -228,14 +229,14 @@ def make_xlam_dataset(
     eos_token_id = getattr(tokenizer, "eos_token_id", 0)
     pad_token_id = _add_pad_token(tokenizer) or eos_token_id
 
-    fmt_fn = lambda x: _format_example(  # noqa: E731
-        x,
-        tokenizer,
-        eos_token_id,
-        pad_token_id,
-        seq_length,
-        padding,
-        truncation,
+    fmt_fn = partial(
+        _format_example,
+        tokenizer=tokenizer,
+        eos_token_id=eos_token_id,
+        pad_token_id=pad_token_id,
+        seq_length=seq_length,
+        padding=padding,
+        truncation=truncation,
     )
 
     return LazyMappedDataset(dataset, fmt_fn)
