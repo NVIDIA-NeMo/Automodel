@@ -219,7 +219,7 @@ def _apply_rotary_emb_qk(
 # Symbolic token dimensions keep packed microbatches from exhausting Dynamo's
 # recompile limit and silently falling back to eager execution.
 _compiled_apply_rotary_emb_qk = torch.compile(
-    _apply_rotary_emb_qk, dynamic=True, options={"emulate_precision_casts": True}
+    _apply_rotary_emb_qk, dynamic=True, options={"emulate_precision_casts": True, "batch_invariant": True}
 )
 
 

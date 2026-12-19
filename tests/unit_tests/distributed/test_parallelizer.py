@@ -2697,6 +2697,17 @@ class TestSelectiveCheckpointCompile:
             assert not isinstance(m, CheckpointWrapper)
             assert isinstance(m, self._Block), "non-selective wrapper must be unwrapped before compile"
 
+    def test_layers_compile_batch_invariant(self, monkeypatch):
+        """``nn.Module.compile()`` forwards to ``torch.compile``, whose lint cannot see a method call."""
+        import nemo_automodel.components.distributed.parallelizer as parallelizer
+
+        monkeypatch.setattr(parallelizer, "_patch_dtensor_spec_hash_for_symint", lambda: None)
+        options = []
+        monkeypatch.setattr(torch.nn.Module, "compile", lambda self, **kwargs: options.append(kwargs["options"]))
+        parallelizer._apply_per_layer_compile(self._build_model(tag=False))
+
+        assert options == [{"batch_invariant": True}, {"batch_invariant": True}]
+
     def test_disable_dynamo_lru_cache_is_best_effort(self, monkeypatch):
         """Missing private dynamo API must not raise."""
         import nemo_automodel.components.distributed.activation_checkpointing as ac

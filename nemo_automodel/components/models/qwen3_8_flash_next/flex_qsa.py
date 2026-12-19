@@ -57,7 +57,7 @@ _FLEX_BLOCK_SIZE = 128
 @functools.cache
 def _compiled_flex():
     """Compile lazily so CPU-only imports never trigger inductor."""
-    return torch.compile(flex_attention, dynamic=False)
+    return torch.compile(flex_attention, dynamic=False, options={"batch_invariant": True})
 
 
 def _routes_to_membership(

@@ -147,8 +147,8 @@ def _hc_write(
 
 # Compiled variants are used on CUDA only; CPU tests and the numerical oracle
 # keep the eager chain so they run without inductor warm-up.
-_rms_norm_gated_fp32_compiled = torch.compile(_rms_norm_gated_fp32, dynamic=True)
-_grouped_rms_norm_fp32_compiled = torch.compile(_grouped_rms_norm_fp32, dynamic=True)
+_rms_norm_gated_fp32_compiled = torch.compile(_rms_norm_gated_fp32, dynamic=True, options={"batch_invariant": True})
+_grouped_rms_norm_fp32_compiled = torch.compile(_grouped_rms_norm_fp32, dynamic=True, options={"batch_invariant": True})
 
 # ``BackendConfig.compile_hc``: static-shape specializations of the HyperConnection branch norm and of the read and
 # write chains, one per input shape, dtype and grad mode (past dynamo's recompile limit a chain runs eager), so the
@@ -156,9 +156,9 @@ _grouped_rms_norm_fp32_compiled = torch.compile(_grouped_rms_norm_fp32, dynamic=
 # input and keeps the norm's reductions apart from its elementwise passes; with static shapes each is one kernel.
 # A process that already compiled a chain with symbolic shapes gets those slower kernels for its static variant as
 # well (PyTorch 2.14); every HyperConnection of a model shares one backend, so a model runs one variant or the other.
-_grouped_rms_norm_fp32_static = torch.compile(_grouped_rms_norm_fp32, dynamic=False)
-_hc_read_static = torch.compile(_hc_read, dynamic=False)
-_hc_write_static = torch.compile(_hc_write, dynamic=False)
+_grouped_rms_norm_fp32_static = torch.compile(_grouped_rms_norm_fp32, dynamic=False, options={"batch_invariant": True})
+_hc_read_static = torch.compile(_hc_read, dynamic=False, options={"batch_invariant": True})
+_hc_write_static = torch.compile(_hc_write, dynamic=False, options={"batch_invariant": True})
 
 
 class Qwen3_8_FlashNextRMSNormGated(nn.Module):

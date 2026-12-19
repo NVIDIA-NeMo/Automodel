@@ -51,7 +51,7 @@ symlinked into `.claude/skills/`.
 
 - Explicit over implicit. No speculative abstractions: do not add features,
   parameters, or generalization beyond what is explicitly asked for.
-- Use `uv`, never `pip install`, in scripts and docs. Python 3.11+, PyTorch 2.8+.
+- Use `uv`, never `pip install`, in scripts and docs. Python 3.11+, PyTorch 2.13+.
 - Run `ruff format .` then `ruff check --fix .` (line length 120, double quotes).
 - Type hints on public APIs, including names exported in `__init__.py`;
   Google-style docstrings; keep the NVIDIA copyright header on every Python file.
@@ -86,6 +86,10 @@ symlinked into `.claude/skills/`.
   `_CUSTOM_CONFIG_REGISTRATIONS` with a test that resolves a checkpoint-style
   `config.json`. Layers take kernels from `BackendConfig`; never hard-code a
   backend. Details: `nemo-automodel-model-onboarding`.
+- Pass `options={"batch_invariant": True}` to every `torch.compile` call
+  (`tools/lint_torch_compile.py` checks this), and to `nn.Module.compile()`.
+  Without it each GPU times its own kernel launch configurations, and ranks
+  round differently.
 - Copied or adapted external code needs recorded provenance; see
   [code provenance](CODING_GUIDELINES.md#code-provenance).
 

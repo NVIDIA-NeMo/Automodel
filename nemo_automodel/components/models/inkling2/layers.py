@@ -450,7 +450,7 @@ def _compiled(core: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]:
     """
     # Static shapes first: a dimension becomes symbolic only once it changes, so the hidden
     # size stays a constant in the generated index arithmetic.
-    compiled = torch.compile(core, fullgraph=True)
+    compiled = torch.compile(core, fullgraph=True, options={"batch_invariant": True})
     threads = torch.get_num_threads()
 
     def call(*args: torch.Tensor | float | int | bool | None) -> torch.Tensor:

@@ -42,6 +42,7 @@ import os
 from typing import TYPE_CHECKING
 
 import torch
+import torch._inductor
 import torch.nn.functional as F
 from torch import nn
 from torch.nn.attention.flex_attention import flex_attention
@@ -74,7 +75,8 @@ logger = logging.getLogger(__name__)
 
 _minimax_m3_flex_attention_compiled = torch.compile(
     flex_attention,
-    mode="max-autotune-no-cudagraphs",
+    # torch.compile takes a mode or options, not both: pass the mode as its options.
+    options={**torch._inductor.list_mode_options("max-autotune-no-cudagraphs"), "batch_invariant": True},
     dynamic=True,
 )
 
