@@ -22,6 +22,7 @@ import pytest
 import torch
 from safetensors import safe_open
 from safetensors.torch import load_file, save_file
+from torch.nn.attention import SDPBackend, sdpa_kernel
 from transformers import AutoConfig, Qwen3Config
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
@@ -141,7 +142,8 @@ def test_publisher_logits_loss_and_gradients(config: Qwen3Config) -> None:
     result.loss.backward()
     for name, param in model.named_parameters():
         torch.testing.assert_close(param.grad, reference[f"grad.{name}"], atol=1e-5, rtol=0, msg=name)
-    with torch.no_grad():
+    # CPU flash attention rounds BF16 differently on AVX2 and AVX512. Match the fixture's math SDPA.
+    with torch.no_grad(), sdpa_kernel(SDPBackend.MATH):
         logits = model.bfloat16()(**inputs).logits
         torch.testing.assert_close(logits.float(), reference["bf16_logits"], atol=0, rtol=0)
 

@@ -29,6 +29,7 @@ from pathlib import Path
 
 import torch
 from safetensors.torch import save_file
+from torch.nn.attention import SDPBackend, sdpa_kernel
 from transformers import AutoModelForCausalLM, Qwen3Config
 
 CONFIG = {
@@ -78,7 +79,8 @@ def main(snapshot: Path) -> None:
         **model.state_dict(),
         **{"grad." + name: param.grad.clone() for name, param in model.named_parameters()},
     }
-    with torch.no_grad():
+    # Keep the BF16 backend in sync with test_publisher_logits_loss_and_gradients.
+    with torch.no_grad(), sdpa_kernel(SDPBackend.MATH):
         tensors["bf16_logits"] = model.bfloat16()(**inputs).logits
     save_file(tensors, Path(__file__).with_name("reference.safetensors"), metadata={"config": json.dumps(CONFIG)})
 
