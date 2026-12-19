@@ -259,6 +259,7 @@ class TestValidateDtensorExpertSharding:
 
         mock_dtensor = Mock()
         mock_dtensor.shape = [8, 16, 32]
+        mock_dtensor.device_mesh.mesh_dim_names = ("ep",)
 
         from torch.distributed._tensor.placement_types import Shard
 
@@ -283,6 +284,7 @@ class TestValidateDtensorExpertSharding:
 
         mock_dtensor = Mock()
         mock_dtensor.shape = [8, 16, 32]
+        mock_dtensor.device_mesh.mesh_dim_names = ("ep",)
 
         # Create a placement that's neither Shard nor Replicate
         mock_placement = Mock()

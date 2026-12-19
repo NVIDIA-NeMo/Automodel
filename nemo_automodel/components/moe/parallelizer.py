@@ -29,7 +29,7 @@ from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import fully_shard
 from torch.distributed.fsdp._fully_shard import MixedPrecisionPolicy, OffloadPolicy
-from torch.distributed.tensor import Replicate, Shard, distribute_module, distribute_tensor
+from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_module, distribute_tensor
 from torch.distributed.tensor.parallel import ParallelStyle, parallelize_module
 from torch.utils.checkpoint import CheckpointPolicy, create_selective_checkpoint_contexts
 
@@ -51,7 +51,7 @@ from nemo_automodel.components.distributed.multimodal_fsdp import (
     shard_multimodal_module,
 )
 from nemo_automodel.components.distributed.pipelining.hf_utils import get_text_module
-from nemo_automodel.components.moe.experts import GroupedExpertsDeepEP, GroupedExpertsTE
+from nemo_automodel.components.moe.experts import GroupedExperts, GroupedExpertsDeepEP, GroupedExpertsTE
 from nemo_automodel.components.moe.layers import (
     Gate,
     MoE,
@@ -111,6 +111,10 @@ def _moe_shard_placement(param):
     instead. FSDP all-gathers before use, so the shard dim is a storage detail and does
     not change compute.
     """
+    # Keep FSDP on the hidden axis of ETP down projections [E, F, H].
+    # Splitting F twice would require strided checkpoint shards.
+    if isinstance(param, DTensor) and "etp" in param.device_mesh.mesh_dim_names and param.placements[-1] == Shard(1):
+        return Shard(2)
     return Shard(0) if param.ndim < 2 else Shard(1)
 
 
@@ -419,6 +423,36 @@ def max_local_experts_per_rank(moe_modules: Iterable[MoE], ep_size: int) -> int:
     )
 
 
+def _apply_etp(
+    experts: GroupedExperts | GroupedExpertsDeepEP,
+    mesh: DeviceMesh,
+    max_num_local_experts: int | None,
+) -> None:
+    """Shard experts over [ep, etp], keeping the gate and up slices paired."""
+    if experts.expert_bias or experts.config.expert_activation == "quick_geglu":
+        raise ValueError("ETP requires bias-free experts with non-interleaved projections")
+    if experts.config.moe_inter_dim % mesh["etp"].size():
+        raise ValueError("moe_inter_dim must be divisible by etp_size")
+    if {name for name, _ in experts.named_parameters()} != {"gate_and_up_projs", "down_projs"}:
+        raise ValueError("ETP requires native grouped expert weights without adapters")
+
+    def shard(weight: torch.Tensor, axis: int) -> nn.Parameter:
+        tensor = distribute_tensor(weight.detach(), mesh, [Shard(0), Shard(axis)])
+        return nn.Parameter(tensor, requires_grad=weight.requires_grad)
+
+    # [E,H,2,F] keeps each DTensor shard contiguous in logical coordinates. A plain
+    # Shard(2) on [E,H,2*F] would assign gate and up to different ranks.
+    up = experts.gate_and_up_projs
+    if experts.is_gated:
+        up = up.unflatten(-1, (2, -1))
+    experts.gate_and_up_projs = shard(up, up.ndim - 1)
+    experts.down_projs = shard(experts.down_projs, 1)
+    # Keep ownership on EP. Only dispatch/combine spans every width shard.
+    experts.dispatch_mesh = mesh._flatten()
+    if isinstance(experts, GroupedExpertsDeepEP):
+        experts.init_token_dispatcher(mesh["ep"], max_num_local_experts)
+
+
 def apply_ep_to_moe(
     moe_module: MoE,
     ep_mesh: DeviceMesh,
@@ -434,10 +468,15 @@ def apply_ep_to_moe(
     Args:
         moe_module: The MoE layer; its ``experts`` hold the routed experts.
         ep_mesh: One-dimensional expert-parallel mesh.
-        moe_mesh: The full MoE mesh the dispatcher of TE grouped experts may need.
+        moe_mesh: Full MoE mesh, including the optional expert tensor-parallel axis.
         max_num_local_experts: Largest per-rank expert count over the MoE layers of this process, from
             :func:`max_local_experts_per_rank`; ``None`` sizes the dispatcher for this layer alone.
     """
+    if moe_mesh is not None and "etp" in moe_mesh.mesh_dim_names:
+        if not isinstance(moe_module.experts, (GroupedExperts, GroupedExpertsDeepEP)):
+            raise ValueError("ETP requires native grouped experts (experts='torch_mm')")
+        _apply_etp(moe_module.experts, moe_mesh["ep", "etp"], max_num_local_experts)
+        return
     # GroupedExpertsTEGroupedLinear uses TE's GroupedLinear which creates
     # local experts directly. It doesn't support DTensor wrapping, so we
     # skip distribute_module entirely and just initialize token dispatcher.

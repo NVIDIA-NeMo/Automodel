@@ -101,6 +101,7 @@ class TestMeshAxisNameEnum:
             "cp",
             "tp",
             "ep",
+            "etp",
             "ep_shard",
         }
 

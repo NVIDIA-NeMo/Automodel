@@ -45,6 +45,7 @@ _PARALLELISM_DEFAULTS: Dict[str, Any] = {
     "pp_size": 1,
     "cp_size": 1,
     "ep_size": 1,
+    "etp_size": 1,
     "dp_size": None,
     "dp_replicate_size": None,
 }
@@ -85,7 +86,7 @@ def parse_distributed_section(cfg_dict: dict) -> dict:
     - ``moe_parallel_config`` – :class:`MoEParallelizerConfig` or ``None``
     - ``activation_checkpointing`` – bool
     - ``parallelism_sizes`` – :class:`ParallelismSizes`
-    - ``tp_size``, ``pp_size``, ``cp_size``, ``ep_size``, ``dp_size``,
+    - ``tp_size``, ``pp_size``, ``cp_size``, ``ep_size``, ``etp_size``, ``dp_size``,
       ``dp_replicate_size`` – parallelism sizes
     - ``pp_enabled`` – ``True`` when ``pp_size > 1``
 
@@ -328,6 +329,7 @@ def create_distributed_setup_from_config(
     pp_size: int | None = None,
     cp_size: int | None = None,
     ep_size: int | None = None,
+    etp_size: int | None = None,
     pipeline: dict | None = None,
     moe: dict | None = None,
     **strategy_kwargs: Any,
@@ -360,6 +362,7 @@ def create_distributed_setup_from_config(
         pp_size: Pipeline-parallel size.
         cp_size: Context-parallel size.
         ep_size: Expert-parallel size.
+        etp_size: Ranks per expert, independent of dense tensor parallelism.
         pipeline: Optional pipeline sub-config.
         moe: Optional MoE parallelizer sub-config.
         **strategy_kwargs: Additional strategy-specific options.
@@ -382,6 +385,7 @@ def create_distributed_setup_from_config(
         "pp_size": pp_size,
         "cp_size": cp_size,
         "ep_size": ep_size,
+        "etp_size": etp_size,
         "pipeline": pipeline,
         "moe": moe,
     }

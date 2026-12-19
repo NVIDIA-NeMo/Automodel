@@ -324,9 +324,12 @@ def _create_fsdp2_device_mesh(
         )
 
     non_pp_size = dp_size * cp_size * tp_size
-    if non_pp_size % ep_size != 0:
+    etp_size = parallelism.etp_size
+    if non_pp_size % (ep_size * etp_size):
+        if etp_size > 1:
+            raise ValueError(f"{non_pp_size=} must be divisible by ep_size * etp_size ({ep_size} * {etp_size})")
         raise ValueError(f"{non_pp_size=} must be a multiple of {ep_size=}")
-    ep_shard_size = non_pp_size // ep_size if ep_size < non_pp_size else 1
+    ep_shard_size = non_pp_size // (ep_size * etp_size)
     dp_shard_size = dp_size // dp_replicate_size
 
     device_mesh = _init_named_mesh(
@@ -354,6 +357,7 @@ def _create_fsdp2_device_mesh(
         moe_mesh = _create_moe_mesh(
             device_mesh,
             ep_shard_size=ep_shard_size,
+            etp_size=etp_size,
             ep_size=ep_size,
             pp_size=pp_size,
             timeout_minutes=timeout_minutes,
@@ -397,16 +401,22 @@ def _create_moe_mesh(
     *,
     ep_shard_size: int,
     ep_size: int,
+    etp_size: int = 1,
     pp_size: int = 1,
     timeout_minutes: int | None = None,
     ranks: list[int] | tuple[int, ...] | None = None,
 ) -> DeviceMesh:
     non_pp_axes = (MeshAxisName.DP_REPLICATE, MeshAxisName.DP_SHARD, MeshAxisName.CP, MeshAxisName.TP)
+    sizes: tuple[int, ...] = (ep_shard_size, ep_size)
+    names: tuple[MeshAxisName, ...] = (MeshAxisName.EP_SHARD, MeshAxisName.EP)
+    if etp_size > 1:
+        sizes += (etp_size,)
+        names += (MeshAxisName.ETP,)
     if ranks is not None:
         current_rank = dist.get_rank()
-        ranks_per_stage = ep_shard_size * ep_size
+        ranks_per_stage = ep_shard_size * ep_size * etp_size
         backend_override = _nccl_backend_override(
-            (MeshAxisName.EP_SHARD, MeshAxisName.EP),
+            names,
             device_type=device_mesh.device_type,
             timeout_minutes=timeout_minutes,
         )
@@ -416,8 +426,8 @@ def _create_moe_mesh(
             stage_ranks = ranks[stage * ranks_per_stage : (stage + 1) * ranks_per_stage]
             stage_mesh = DeviceMesh(
                 device_mesh.device_type,
-                mesh=torch.tensor(stage_ranks, dtype=torch.int64).reshape(ep_shard_size, ep_size),
-                mesh_dim_names=(MeshAxisName.EP_SHARD, MeshAxisName.EP),
+                mesh=torch.tensor(stage_ranks, dtype=torch.int64).reshape(sizes),
+                mesh_dim_names=names,
                 backend_override=backend_override,
             )
             if first_mesh is None:
@@ -430,8 +440,8 @@ def _create_moe_mesh(
     return _unflatten_compat(
         device_mesh[non_pp_axes]._flatten(),
         axis=0,
-        sizes=(ep_shard_size, ep_size),
-        names=(MeshAxisName.EP_SHARD, MeshAxisName.EP),
+        sizes=sizes,
+        names=names,
         timeout_minutes=timeout_minutes,
     )
 

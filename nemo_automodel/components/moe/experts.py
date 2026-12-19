@@ -786,6 +786,7 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
         """
         super().__init__()
         self.config = config
+        self.dispatch_mesh: DeviceMesh | None = None
         self.n_routed_experts = config.n_routed_experts
         self.expert_bias = config.expert_bias
         self.is_gated = is_gated_activation(config.expert_activation)
@@ -932,7 +933,10 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
         if isinstance(self.gate_and_up_projs, DTensor):
             ep_mesh = self.gate_and_up_projs.device_mesh
             assert ep_mesh is not None
-            assert ep_mesh.ndim == 1, "We only support 1D mesh for MoE"
+            if self.dispatch_mesh is not None:
+                if post_expert_output is not None or per_expert_output is not None:
+                    raise ValueError("ETP cannot apply output transforms before summing expert shards")
+                ep_mesh = ep_mesh["ep"]
             ep_size = ep_mesh.size()
             ep_rank = ep_mesh.get_local_rank()
         else:
@@ -974,14 +978,17 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
         )
 
         # EP variable-length all-gather
+        dispatch_mesh = self.dispatch_mesh if self.dispatch_mesh is not None else ep_mesh
         if ep_size > 1:
-            ep_group = ep_mesh.get_group()
+            ep_group = dispatch_mesh.get_group()
             local_num_tokens = x.size(0)
 
             x, weights, indices, token_mask, gathered_lens = self._gather_ep_inputs(
-                x, token_mask, weights, indices, ep_group=ep_group, ep_size=ep_size
+                x, token_mask, weights, indices, ep_group=ep_group, ep_size=dispatch_mesh.size()
             )
 
+        if self.dispatch_mesh is not None:
+            gate_and_up_projs = gate_and_up_projs.flatten(2)
         n_local_experts = self.n_routed_experts // ep_size
         experts_start_idx = ep_rank * n_local_experts
         experts_end_idx = experts_start_idx + n_local_experts
@@ -1025,7 +1032,7 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
 
             # Reduce and narrow to the original per-rank token boundaries.
             y = dist_nn_f.all_reduce(y, op=dist.ReduceOp.SUM, group=ep_group)
-            start = sum(gathered_lens[:ep_rank])
+            start = sum(gathered_lens[: dispatch_mesh.get_local_rank()])
             y = y.narrow(0, start, local_num_tokens).contiguous()
 
         if self.config.apply_router_weight_after_down:
@@ -1631,12 +1638,14 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
             self.down_proj_bias = None
 
         self.token_dispatcher = None
+        self.dispatch_mesh: DeviceMesh | None = None
         self.expert_activation = get_expert_activation_for_deepep(config)
 
     def init_token_dispatcher(self, ep_mesh: DeviceMesh, max_num_local_experts: int | None = None) -> None:
         self.ep_size = ep_mesh.size()
         self.ep_rank = ep_mesh.get_local_rank()
-        ep_group = ep_mesh.get_group()
+        dispatch_mesh = self.dispatch_mesh if self.dispatch_mesh is not None else ep_mesh
+        ep_group = dispatch_mesh.get_group()
 
         config = TokenDispatcherConfig(
             moe_router_topk=self.config.n_activated_experts,
@@ -1673,6 +1682,7 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
             local_expert_indices=local_expert_indices,
             config=config,
             ep_group=ep_group,
+            etp_size=dispatch_mesh.size() // self.ep_size,
             hidden_dim=self.config.expert_dim,
             max_num_local_experts=max_num_local_experts,
         )
@@ -1800,6 +1810,9 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
             f"Number of experts must be divisible by ep_size (ep_size={self.ep_size})"
         )
 
+        if self.dispatch_mesh is not None and (post_expert_output is not None or per_expert_output is not None):
+            raise ValueError("ETP cannot apply output transforms before summing expert shards")
+
         permuted_local_hidden_states, tokens_per_expert, permuted_probs = self._dispatch_tokens(
             x, token_mask, weights, indices
         )
@@ -1815,6 +1828,8 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
         compute_dtype = permuted_local_hidden_states.dtype
         gate_and_up_projs = self.gate_and_up_projs.to_local().to(compute_dtype)
         down_projs = self.down_projs.to_local().to(compute_dtype)
+        if self.dispatch_mesh is not None:
+            gate_and_up_projs = gate_and_up_projs.flatten(2)
 
         router_weight_already_applied = False
         if self._has_dispatched_rows(permuted_local_hidden_states, tokens_per_expert):
