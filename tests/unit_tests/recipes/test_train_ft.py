@@ -3015,6 +3015,79 @@ class TestRunTrainOptimStepSetsMoEScale:
 
         assert "pack_fill" not in metrics.metrics
 
+    @pytest.mark.parametrize("unsupported", ["formula", "input"])
+    def test_runtime_tflops_unavailable_for_incomplete_flops(self, monkeypatch, unsupported):
+        recipe = self._make_recipe(monkeypatch, pp_enabled=False)
+        recipe.mfu_calculator = SimpleNamespace(
+            get_flops=lambda shape: None if unsupported == "formula" else 1e12,
+            reference_mfu=1000.0,
+        )
+        batches = [
+            {"input_ids": torch.ones(1, 4, dtype=torch.long), "labels": torch.ones(1, 4, dtype=torch.long)},
+            {"input_ids": torch.ones(1, 4, dtype=torch.long), "labels": torch.ones(1, 4, dtype=torch.long)},
+        ]
+        if unsupported == "input":
+            del batches[1]["input_ids"]
+
+        sample = recipe._run_train_optim_step(batches)
+
+        assert sample.metrics["tflops_per_sec"] is None
+        assert sample.metrics["tflops_per_sec_per_gpu"] is None
+        assert sample.metrics["mfu"] is None
+
+    def test_runtime_tflops_does_not_require_a_known_gpu_peak(self, monkeypatch):
+        recipe = self._make_recipe(monkeypatch, pp_enabled=False)
+        recipe.mfu_calculator = SimpleNamespace(get_flops=lambda shape: 2e12, reference_mfu=float("inf"))
+        recipe.timestamp = 5.0
+        monkeypatch.setattr("nemo_automodel.recipes.llm.train_ft.time.perf_counter", lambda: 7.0)
+        batches = [{"input_ids": torch.ones(1, 4, dtype=torch.long), "labels": torch.ones(1, 4, dtype=torch.long)}]
+
+        sample = recipe._run_train_optim_step(batches)
+
+        assert sample.metrics["tflops_per_sec"] == pytest.approx(1.0)
+        assert sample.metrics["tflops_per_sec_per_gpu"] == pytest.approx(1.0)
+        assert sample.metrics["mfu"] == 0.0
+
+    @pytest.mark.parametrize("supported", [False, True])
+    def test_runtime_tflops_reaches_console_and_metric_logger(self, monkeypatch, caplog, supported):
+        from nemo_automodel.components.loggers.metric_logger import MetricsSample
+
+        recipe = self._make_recipe(monkeypatch, pp_enabled=False)
+        recipe.step_scheduler.is_remote_logging_step = False
+        recipe.metric_logger_train = MagicMock()
+        monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)
+        sample = MetricsSample(
+            step=1,
+            epoch=0,
+            metrics={
+                "loss": 1.0,
+                "grad_norm": 1.0,
+                "lr": 0.01,
+                "mem": 0.0,
+                "tps": 100.0,
+                "tps_per_gpu": 50.0,
+                "num_label_tokens": 10,
+                "num_tokens_per_step": 20,
+                "mfu": None,
+                "tflops_per_sec": 240.0 if supported else None,
+                "tflops_per_sec_per_gpu": 120.0 if supported else None,
+            },
+        )
+
+        with caplog.at_level(logging.INFO):
+            recipe.log_train_metrics(sample)
+
+        recipe.metric_logger_train.log.assert_called_once_with(sample)
+        assert (
+            "step 1 | epoch 0 | loss 1.0000 | grad_norm 1.0000 | lr 1.00e-02 | mem 0.00 GiB | "
+            "tps 100.00(50.00/gpu) | num_label_tokens 10 | num_tokens_per_step 20 | mfu None"
+        ) in caplog.messages
+        if supported:
+            assert "model TFLOPs/s 240.00(120.00/gpu) | step 1" in caplog.messages
+            assert sample.to_dict()["tflops_per_sec_per_gpu"] == 120.0
+        else:
+            assert "model TFLOPs/s" not in caplog.text
+
 
 # -----------------------------------------------------------------------------
 # rope_fusion disabled when cp > 1
