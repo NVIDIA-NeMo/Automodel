@@ -252,6 +252,8 @@ navigation:
             slug: meta-models
             path: ../../model-coverage/llm/meta-models/index.mdx
             contents:
+              - page: "Muse-Glimmer-1.5-30B"
+                path: ../../model-coverage/llm/meta-models/muse-glimmer-1-5-30b.mdx
               - page: "Muse-Glimmer-30B"
                 path: ../../model-coverage/llm/meta-models/muse-glimmer-30b.mdx
           - section: "Microsoft"
@@ -613,6 +615,8 @@ navigation:
             slug: meta-models
             path: ../../model-coverage/vlm/meta-models/index.mdx
             contents:
+              - page: "Muse-Glimmer-1.5-30B"
+                path: ../../model-coverage/vlm/meta-models/muse-glimmer-1-5-30b.mdx
               - page: "Muse-Glimmer-30B"
                 path: ../../model-coverage/vlm/meta-models/muse_glimmer.mdx
               - page: "Muse-Spark-open-816B-A42B"
