@@ -84,3 +84,45 @@ def test_triton_qsa_backward_with_dominant_key() -> None:
     expected = torch.autograd.grad(ref[..., 0].sum(), ref_inputs)
     for actual, target in zip(gradients, expected, strict=True):
         torch.testing.assert_close(actual.double(), target, rtol=0.005, atol=1e-7)
+
+
+def test_triton_qsa_bf16_residual_accuracy() -> None:
+    """Check that intermediate BF16 rounding does not change the final BF16 results."""
+    q = torch.zeros(1, 1, 1, 256, dtype=torch.bfloat16, device="cuda")
+    k = torch.zeros(1, 2, 1, 256, dtype=q.dtype, device=q.device)
+    v = torch.zeros_like(k)
+    # Logits [0, -1] give output sigmoid(-1). The orthogonal components and dO=11
+    # make early rounding of the score gradients and probabilities visible after the final cast.
+    q[..., 0], q[..., 1] = 16, 3
+    k[:, 1, :, 0], k[:, 1, :, 2] = -1, 3
+    v[:, 1, :, 0] = 1
+    routes = torch.tensor([[[0, 1]]], dtype=torch.int32, device=q.device)
+    inputs = [x.requires_grad_() for x in (q, k, v)]
+    ref_inputs = [x.detach().double().requires_grad_() for x in inputs]
+    y = qsa_gqa_attention(*inputs, routes, cuda_kernel=select_qsa_cuda_kernel("triton"))
+    ref = _reference(*ref_inputs, routes, 1 / 16)
+    grad = torch.zeros_like(y)
+    grad[..., 0] = 11
+    gradients = torch.autograd.grad(y, inputs, grad)
+    expected = torch.autograd.grad(ref, ref_inputs, grad.double())
+    for actual, target in zip((y, *gradients), (ref, *expected), strict=True):
+        torch.testing.assert_close(actual, target.bfloat16(), rtol=0, atol=0)
+
+
+def test_triton_qsa_leading_empty_tiles() -> None:
+    """Two empty tiles must leave the running maximum at negative infinity."""
+    q = torch.zeros(1, 1, 1, 256, dtype=torch.bfloat16, device="cuda")
+    k = torch.zeros(1, 2, 1, 256, dtype=q.dtype, device=q.device)
+    v = torch.zeros_like(k)
+    # If the empty tiles set the running maximum to zero, both exp(-200) weights underflow.
+    q[..., 0] = 16
+    k[..., 0] = -200
+    k[:, 1, :, 1] = 1
+    v[:, 1, :, 0] = 1
+    routes = torch.tensor([[[-1] * 64 + [0, 1]]], dtype=torch.int32, device=q.device)
+    inputs = [x.requires_grad_() for x in (q, k, v)]
+    y = qsa_gqa_attention(*inputs, routes, cuda_kernel=select_qsa_cuda_kernel("triton"))
+    # Identical logits give equal weights and dQ[1] = 0.5 * (1 - 0.5) / 16.
+    torch.testing.assert_close(y[..., 0], torch.full_like(y[..., 0], 0.5), rtol=0, atol=0)
+    (dq,) = torch.autograd.grad(y[..., 0].sum(), q)
+    torch.testing.assert_close(dq[..., 1], torch.full_like(dq[..., 1], 1 / 64), rtol=0, atol=0)
