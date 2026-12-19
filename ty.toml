@@ -87,6 +87,8 @@ include = [
     "nemo_automodel/components/datasets/diffusion/__init__.py",
     "nemo_automodel/components/datasets/reservoir_sampler.py",
     "nemo_automodel/components/datasets/lazy_mapped_dataset.py",
+    "nemo_automodel/components/loss/infonce.py",
+    "nemo_automodel/components/loss/dist_utils.py",
 ]
 
 [overrides.rules]
