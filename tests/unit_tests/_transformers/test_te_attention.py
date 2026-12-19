@@ -21,6 +21,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from nemo_automodel._transformers import te_attention
 from nemo_automodel._transformers.te_attention import (
     _detect_causal_mask,
     _infer_attn_params,
@@ -493,6 +494,115 @@ class TestDetectCausalMask:
         assert _detect_causal_mask(m, (3, 0)) is None
 
 
+_S = 64
+_SLIDING = 16  # HF sliding_window: each token sees itself and the 15 tokens before it
+_FORMS = ["bool", "fp32", "bf16"]
+
+
+def _visible(batch=1, sliding=None):
+    """Plain causal (or sliding-window causal) pattern from index arithmetic.
+
+    Returns:
+        Bool tensor of shape [batch, query_sequence, key_sequence], True where the query sees the key.
+    """
+    query = torch.arange(_S)[:, None]
+    key = torch.arange(_S)[None, :]
+    visible = key <= query
+    if sliding is not None:
+        visible = visible & (query - key < sliding)
+    return visible.repeat(batch, 1, 1)
+
+
+def _add_block(visible, start, end, item=0):
+    """Let tokens ``start..end-1`` of one batch item see each other in both directions (an image block).
+
+    Args:
+        visible: Bool tensor of shape [batch, query_sequence, key_sequence].
+
+    Returns:
+        A modified copy with the same shape.
+    """
+    visible = visible.clone()
+    visible[item, start:end, start:end] = True
+    return visible
+
+
+def _to_mask(visible, form):
+    """Turn a visibility pattern into the mask HF passes to SDPA.
+
+    Args:
+        visible: Bool tensor of shape [batch, query_sequence, key_sequence].
+
+    Returns:
+        Tensor of shape [batch, 1, query_sequence, key_sequence]; bool, or float additive (0 / dtype min).
+    """
+    visible = visible[:, None]
+    if form == "bool":
+        return visible
+    dtype = {"fp32": torch.float32, "bf16": torch.bfloat16}[form]
+    return torch.zeros(visible.shape, dtype=dtype).masked_fill(~visible, torch.finfo(dtype).min)
+
+
+_TE_SLIDING = (_SLIDING - 1, 0)
+_BLOCK_CASES = {
+    "block_inside_causal": (_add_block(_visible(), 10, 30), (-1, 0)),
+    "block_inside_sliding": (_add_block(_visible(sliding=_SLIDING), 10, 30), _TE_SLIDING),
+    "two_blocks": (_add_block(_add_block(_visible(sliding=_SLIDING), 5, 12), 30, 50), _TE_SLIDING),
+    "block_only_in_batch_item_1": (_add_block(_visible(2, _SLIDING), 10, 30, item=1), _TE_SLIDING),
+    "block_touching_last_token": (_add_block(_visible(), 44, _S), (-1, 0)),
+    "two_token_block": (_add_block(_visible(), 20, 22), (-1, 0)),
+}
+
+
+class TestDetectCausalMaskImageBlocks:
+    """A same-image bidirectional block (Gemma-style) must not be converted to TE causal."""
+
+    @pytest.mark.parametrize("form", _FORMS)
+    @pytest.mark.parametrize("case", _BLOCK_CASES)
+    def test_block_is_not_converted(self, case, form):
+        visible, window = _BLOCK_CASES[case]
+        assert _detect_causal_mask(_to_mask(visible, form), window) is None
+
+    @pytest.mark.parametrize("form", _FORMS)
+    def test_plain_masks_still_convert(self, form):
+        assert _detect_causal_mask(_to_mask(_visible(2), form), (-1, 0)) == ("causal", (-1, 0))
+        sliding = _to_mask(_visible(2, _SLIDING), form)
+        assert _detect_causal_mask(sliding, _TE_SLIDING) == ("causal", _TE_SLIDING)
+
+    @pytest.mark.parametrize("form", _FORMS)
+    def test_right_padded_is_still_rejected(self, form):
+        visible = _visible(2)
+        visible[1, :, _S - 6 :] = False
+        assert _detect_causal_mask(_to_mask(visible, form), (-1, 0)) is None
+
+    def test_block_runs_original_sdpa_with_the_mask(self):
+        te_module = mock.MagicMock(return_value=torch.zeros(1, _S, 4, 16))
+        original_sdpa = mock.MagicMock(return_value=torch.zeros(1, 4, _S, 16))
+        te_sdpa = _make_te_sdpa(te_module, num_heads=4, num_kv_heads=4, original_sdpa=original_sdpa)
+        q = torch.randn(1, 4, _S, 16)
+        block = _to_mask(_add_block(_visible(), 10, 30), "bool")
+        te_sdpa(q, q, q, attn_mask=block)
+        te_module.assert_not_called()
+        assert original_sdpa.call_args.kwargs["attn_mask"] is block
+        te_sdpa(q, q, q, attn_mask=_to_mask(_visible(), "bool"))
+        te_module.assert_called_once()
+        assert te_module.call_args.kwargs["attn_mask_type"] == "causal"
+
+    def test_block_warns_once_and_padding_does_not(self, caplog, monkeypatch):
+        monkeypatch.setattr(te_attention, "_NON_CAUSAL_BLOCK_WARNED", False)
+        padded = _visible(2)
+        padded[1, :, _S - 6 :] = False
+        block = _to_mask(_add_block(_visible(), 10, 30), "bool")
+        with caplog.at_level("WARNING", logger=te_attention.logger.name):
+            _detect_causal_mask(_to_mask(padded, "bool"), (-1, 0))
+            assert not caplog.records
+            _detect_causal_mask(block, (-1, 0))
+            _detect_causal_mask(block, (-1, 0))
+        assert [("non-causal block" in r.getMessage(), "SDPA" in r.getMessage()) for r in caplog.records] == [
+            (True, True)
+        ]
+
+
 # ---------------------------------------------------------------------------
 # _proj_out_features
 # ---------------------------------------------------------------------------
@@ -575,6 +685,7 @@ class TestScaleMismatchFallback:
         """Reset both the counter and the one-shot warning flag so tests are
         independent of ordering."""
         import nemo_automodel._transformers.te_attention as te_mod
+
         reset_te_attention_stats()
         te_mod._SCALE_MISMATCH_WARNED = False
 
@@ -618,6 +729,7 @@ class TestScaleMismatchFallback:
         """The warning is gated by a module-level flag; after the first
         mismatch, subsequent mismatches still fall back but do not re-warn."""
         import nemo_automodel._transformers.te_attention as te_mod
+
         self._reset()
         te_sdpa, _, original_sdpa = self._build(module_scale=0.125)
         q, k, v = self._qkv()
