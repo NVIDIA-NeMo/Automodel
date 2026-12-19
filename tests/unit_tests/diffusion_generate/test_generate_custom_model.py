@@ -80,7 +80,8 @@ def _patch_load_pipeline(monkeypatch, custom):
         "nemo_automodel._diffusers._hf_cache.resolve_diffusion_model_dir", lambda name: f"/local/{name}"
     )
     monkeypatch.setattr(
-        "nemo_automodel._diffusers.auto_diffusion_pipeline.has_custom_transformer", lambda model_dir: custom
+        "nemo_automodel._diffusers.auto_diffusion_pipeline.has_custom_transformer",
+        lambda model_dir, transformer_subfolder=None: custom,
     )
     monkeypatch.setattr(gen, "patch_t5_layer_norm", lambda: None)
     return SimpleNamespace(
@@ -96,6 +97,38 @@ def test_load_pipeline_routes_custom_transformers(monkeypatch):
     assert calls == [(cfg, "/local/org/model", None, torch.bfloat16)]
 
 
+def _fail(*args, **kwargs):
+    raise AssertionError("the pipeline was loaded")
+
+
+def test_load_pipeline_rejects_scheduler_overrides_for_custom_transformers(monkeypatch):
+    cfg = _patch_load_pipeline(monkeypatch, custom=True)
+    cfg.model.scheduler_config_overrides = _Node(use_dynamic_shifting=True)
+    monkeypatch.setattr(gen, "_load_custom_model_pipeline", _fail)
+
+    with pytest.raises(ValueError, match="scheduler_config_overrides"):
+        gen.load_pipeline(cfg, None)
+
+
+def test_load_pipeline_rejects_transformer_subfolder_holding_a_custom_transformer(tmp_path, monkeypatch):
+    # Only transformer_full/ holds the custom model, as the documented LTX-2.5 download leaves out transformer/.
+    (tmp_path / "model_index.json").write_text(json.dumps({"_class_name": "DummyPipeline"}))
+    (tmp_path / "transformer_full").mkdir()
+    (tmp_path / "transformer_full" / "config.json").write_text(
+        json.dumps({"model_type": "qwen3_moe", "architectures": ["Qwen3MoeForCausalLM"]})
+    )
+    monkeypatch.setattr(gen, "patch_t5_layer_norm", lambda: None)
+    monkeypatch.setattr(gen, "_load_custom_model_pipeline", _fail)
+    monkeypatch.setattr(NeMoAutoDiffusionPipeline, "from_pretrained", classmethod(_fail))
+    cfg = SimpleNamespace(
+        model=SimpleNamespace(pretrained_model_name_or_path=str(tmp_path), transformer_subfolder="transformer_full"),
+        inference=SimpleNamespace(),
+    )
+
+    with pytest.raises(ValueError, match="transformer_subfolder"):
+        gen.load_pipeline(cfg, None)
+
+
 def test_load_pipeline_loads_diffusers_checkpoint_and_lora(monkeypatch):
     cfg = _patch_load_pipeline(monkeypatch, custom=False)
     pipe, events = SimpleNamespace(), []
@@ -108,6 +141,63 @@ def test_load_pipeline_loads_diffusers_checkpoint_and_lora(monkeypatch):
     monkeypatch.setattr(gen, "load_lora_weights_into_pipeline", lambda p, c: events.append(("lora", p, c)))
     assert gen.load_pipeline(cfg, None) is pipe
     assert events == ["/local/org/model", ("checkpoint", pipe, cfg), ("lora", pipe, cfg)]
+
+
+def test_scheduler_config_overrides_rebuild_scheduler():
+    from diffusers import FlowMatchEulerDiscreteScheduler
+
+    # LTX-2.5's scheduler/ ships with shifting off for the distilled transformer.
+    pipe = SimpleNamespace(scheduler=FlowMatchEulerDiscreteScheduler(shift=3.0, use_dynamic_shifting=False))
+    cfg = SimpleNamespace(
+        model=SimpleNamespace(scheduler_config_overrides=_Node(use_dynamic_shifting=True, shift_terminal=0.1))
+    )
+    gen._apply_scheduler_config_overrides(pipe, cfg)
+
+    assert isinstance(pipe.scheduler, FlowMatchEulerDiscreteScheduler)
+    assert pipe.scheduler.config.use_dynamic_shifting is True
+    assert pipe.scheduler.config.shift_terminal == 0.1
+    assert pipe.scheduler.config.shift == 3.0
+    pipe.scheduler.set_timesteps(4, mu=1.0)
+    assert pipe.scheduler.sigmas[-2] == pytest.approx(0.1)
+
+
+def test_scheduler_config_overrides_reject_unknown_fields():
+    from diffusers import FlowMatchEulerDiscreteScheduler
+
+    pipe = SimpleNamespace(scheduler=FlowMatchEulerDiscreteScheduler())
+    cfg = SimpleNamespace(model=SimpleNamespace(scheduler_config_overrides=_Node(use_dynamic_shiftng=True)))
+    with pytest.raises(ValueError, match="use_dynamic_shiftng"):
+        gen._apply_scheduler_config_overrides(pipe, cfg)
+
+
+def test_load_pipeline_passes_transformer_subfolder(monkeypatch):
+    cfg = _patch_load_pipeline(monkeypatch, custom=False)
+    cfg.model.transformer_subfolder = "transformer_full"
+    calls = []
+    monkeypatch.setattr(
+        NeMoAutoDiffusionPipeline,
+        "from_pretrained",
+        classmethod(lambda cls, model_id, **kwargs: calls.append(kwargs) or SimpleNamespace()),
+    )
+    monkeypatch.setattr(gen, "load_checkpoint_into_pipeline", lambda p, c: None)
+    monkeypatch.setattr(gen, "load_lora_weights_into_pipeline", lambda p, c: None)
+    gen.load_pipeline(cfg, None)
+    assert calls[0]["transformer_subfolder"] == "transformer_full"
+
+
+def test_load_pipeline_applies_scheduler_config_overrides(monkeypatch):
+    from diffusers import FlowMatchEulerDiscreteScheduler
+
+    cfg = _patch_load_pipeline(monkeypatch, custom=False)
+    cfg.model.scheduler_config_overrides = _Node(use_dynamic_shifting=True, shift_terminal=0.1)
+    pipe = SimpleNamespace(scheduler=FlowMatchEulerDiscreteScheduler(use_dynamic_shifting=False))
+    monkeypatch.setattr(NeMoAutoDiffusionPipeline, "from_pretrained", classmethod(lambda cls, model_id, **kwargs: pipe))
+    monkeypatch.setattr(gen, "load_checkpoint_into_pipeline", lambda p, c: None)
+    monkeypatch.setattr(gen, "load_lora_weights_into_pipeline", lambda p, c: None)
+
+    assert gen.load_pipeline(cfg, None) is pipe
+    assert pipe.scheduler.config.use_dynamic_shifting is True
+    assert pipe.scheduler.config.shift_terminal == 0.1
 
 
 def test_load_lora_weights_filters_hf_metadata_before_constructing_config(tmp_path, monkeypatch):

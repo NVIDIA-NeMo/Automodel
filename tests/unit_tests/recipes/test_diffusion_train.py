@@ -31,6 +31,7 @@ from nemo_automodel.recipes.diffusion.train import (
     _reject_removed_diffusion_keys,
     _resolve_model_dtypes,
     _validate_precision_configuration,
+    build_diffusion_pipeline,
 )
 
 EXAMPLES_DIR = Path(__file__).resolve().parents[3] / "examples" / "diffusion"
@@ -518,3 +519,20 @@ def test_diffusion_mesh_context_cp_knobs_default_when_cp_disabled():
     assert kwargs["parallelism_sizes"].cp_size == 1
     assert kwargs["cp_ring_degree"] == 1
     assert kwargs["cp_ulysses_degree"] == 1
+
+
+def test_build_diffusion_pipeline_rejects_transformer_subfolder_for_pretraining():
+    with (
+        patch("nemo_automodel.recipes.diffusion.train.MeshContext.build"),
+        patch("nemo_automodel.recipes.diffusion.train.NeMoAutoDiffusionPipeline.from_config") as from_config,
+    ):
+        with pytest.raises(ValueError, match="transformer_subfolder is only supported in finetune mode"):
+            build_diffusion_pipeline(
+                model_id="dummy",
+                finetune_mode=False,
+                device=torch.device("cpu"),
+                dtype=torch.bfloat16,
+                pipeline_spec={"transformer_cls": "WanTransformer3DModel"},
+                transformer_subfolder="transformer_full",
+            )
+    from_config.assert_not_called()

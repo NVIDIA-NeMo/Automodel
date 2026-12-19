@@ -28,7 +28,7 @@ from .flux3 import Flux3Processor
 from .flux3_image_edit import Flux3ImageEditProcessor
 from .hunyuan import HunyuanVideoProcessor
 from .hunyuan_image3 import HunyuanImage3Processor
-from .ltx2 import LTX2Processor
+from .ltx2 import LTX2Processor, LTX25Processor
 from .qwen_image import QwenImageProcessor
 from .qwen_image_21 import QwenImage21Processor
 from .qwen_image_edit import QwenImageEditProcessor
@@ -55,6 +55,7 @@ __all__ = [
     "Wan22Processor",
     "HunyuanVideoProcessor",
     "LTX2Processor",
+    "LTX25Processor",
     # Caption loaders
     "CaptionLoader",
     "CaptionLoadingStats",

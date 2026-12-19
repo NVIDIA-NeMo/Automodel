@@ -1,0 +1,140 @@
+seed: 42
+
+wandb:
+  enable: false
+  project: ltx2-video-training
+  mode: online
+  name: ltx2_5_t2v_fm_lora
+
+dist_env:
+  backend: nccl
+  timeout_minutes: 30
+
+model:
+  pretrained_model_name_or_path: "Lightricks/LTX-2.5-Diffusers"
+  # This repo's transformer/ is the distilled model and transformer_full/ the full
+  # model to finetune. Their configs are identical, so the wrong one loads silently.
+  transformer_subfolder: "transformer_full"
+  # Required when peft block is present — passed to auto_diffusion_pipeline
+  # for model-specific setup (no pre-inject hook needed for LTX-2).
+  model_type: "ltx2"
+  mode: "finetune"
+
+# ── LoRA / PEFT configuration ─────────────────────────────────────────────────
+# For full fine-tuning use ltx2_5_t2v_flow.yaml: deleting this section alone would
+# train every bf16 weight at the LoRA learning rate.
+# The to_q/to_k/to_v/to_out globs cover LTX-2's video self-attention, audio
+# self-attention, text cross-attention, and the a2v/v2a cross-modal attention —
+# all use the shared LTX2Attention projection naming.
+# Rank, alpha, dropout, targets, and the lora_A init follow t2v_lora.yaml in
+# Lightricks' LTX-2 trainer (github.com/Lightricks/LTX-2, packages/ltx-trainer/configs),
+# which uses PEFT's default init: Kaiming-uniform A, zero B. "uniform" is that init.
+peft:
+  _target_: nemo_automodel.components._peft.lora.PeftConfig
+  dim: 32
+  alpha: 32
+  lora_A_init: uniform
+  dropout: 0.0
+  target_modules:
+    - "*.to_q"
+    - "*.to_k"
+    - "*.to_v"
+    - "*.to_out.0"
+
+# As in Lightricks' t2v_lora.yaml: AdamW with torch's default weight decay, betas
+# and eps, LR 1e-4 decaying linearly to 1e-5 over the run with no warmup (as
+# Lightricks' trainer does on one GPU), grad clip 1.0. Lightricks keeps the LoRA
+# weights in fp32. FSDP2 needs one dtype per unit, so here they stay bf16 like the
+# base weights, and Transformer Engine's FusedAdam keeps fp32 master weights (bf16
+# plus 16-bit remainders) and fp32 moments, as in wan2_1_t2v_flow_lora.yaml, so
+# small updates are not rounded away. Needs Transformer Engine (the cuda extra).
+optimizer:
+  _target_: transformer_engine.pytorch.optimizers.fused_adam.FusedAdam
+  lr: 1e-4
+  weight_decay: 0.01
+  betas: [0.9, 0.999]
+  master_weights: true
+  store_param_remainders: true
+  exp_avg_dtype: float32
+  exp_avg_sq_dtype: float32
+  adam_w_mode: true
+  bias_correction: true
+
+lr_scheduler:
+  lr_decay_style: linear
+  lr_warmup_steps: 0
+  min_lr: 1e-5
+
+clip_grad_norm:
+  max_norm: 1.0
+
+# FSDP2 with param_dtype=None when LoRA enabled:
+#   base weights (bf16): sharded, no grad comms
+#   LoRA weights (bf16, fp32 master copies in FusedAdam): sharded, grad allreduced by FSDP2
+# dp_size is inferred from the world size.
+fsdp:
+  dp_replicate_size: 1
+  tp_size: 1
+  cp_size: 1
+  pp_size: 1
+  cpu_offload: false
+  activation_checkpointing: true
+  use_hf_tp_plan: false
+
+# Uniform sigma in [0.001, 0.999], as in the LTX-2.3 recipes: no flow shift, no
+# sigma loss weighting, no CFG dropout. Lightricks' trainer instead samples a
+# logit-normal centered by the video token count and stretched to [0, 1], with 10%
+# of samples uniform, which timestep_sampling has no option for.
+# The ltx2 adapter noises the audio latents with the same per-sample sigma
+# and adds the audio flow-matching MSE via the auxiliary-loss hook.
+flow_matching:
+  adapter_type: "ltx2"
+  adapter_kwargs:
+    audio_loss_weight: 1.0
+    fps: 24.0
+  timestep_sampling: "uniform"
+  use_sigma_noise: false
+  sigma_min: 0.001
+  sigma_max: 0.999
+  num_train_timesteps: 1000
+  i2v_prob: 0.0
+  cfg_dropout_prob: 0.0
+  use_loss_weighting: false
+  log_interval: 1000
+  summary_log_interval: 100
+
+step_scheduler:
+  num_epochs: 30
+  local_batch_size: 1
+  global_batch_size: 8
+  ckpt_every_steps: 1000
+  log_remote_every_steps: 10
+  # max_steps: null  # Set to limit training to a specific number of steps
+
+data:
+  dataloader:
+    _target_: nemo_automodel.components.datasets.diffusion.build_video_multiresolution_dataloader
+    # Cache produced by: python -m tools.diffusion.preprocessing_multiprocess video \
+    #   --processor ltx2.5 --output_format pt --num_frames 121 ...
+    # An LTX-2.3 (--processor ltx2) cache has Gemma-3 text conditioning with the same
+    # tensor shapes; `processor` makes the loader refuse it instead of training on it.
+    cache_dir: PATH_TO_YOUR_DATA
+    model_type: ltx2
+    processor: ltx2.5
+    base_resolution: [512, 512]
+    dynamic_batch_size: false
+    shuffle: true
+    drop_last: false
+    num_workers: 2
+
+checkpoint:
+  enabled: true
+  checkpoint_dir: PATH_TO_YOUR_CKPT_DIR
+  model_save_format: safetensors
+  save_consolidated: false
+  restore_from: null
+
+ci:
+  # Not in nightly/release CI: the Lightricks/LTX-2.5-Diffusers checkpoint is gated.
+  nemo_ci_schedule: skipped
+  cluster_tag: h100
