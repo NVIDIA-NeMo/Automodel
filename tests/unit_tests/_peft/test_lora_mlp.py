@@ -288,6 +288,9 @@ def test_is_silu_swiglu_mlp_detects_hf_style_activation():
             self.down_proj = nn.Linear(16, 8, bias=False)
             self.act_fn = act
 
+        def forward(self, x):
+            return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+
     class _HFSiLUActivation(nn.Module):  # mimics transformers SiLUActivation (not nn.SiLU)
         def forward(self, x):
             return F.silu(x)
@@ -431,3 +434,164 @@ def test_fused_mlp_mixed_dtype_matches_unfused(case, act_dtype, lora_dtype, acti
     assert _rel(dx_f, dx_u) < 2e-2
     for name in grads_f:
         assert _rel(grads_f[name], grads_u[name]) < 2e-2, f"grad mismatch for {name}"
+
+
+def test_is_silu_swiglu_mlp_checks_forward_semantics():
+    """HF-style MLPs are fused only when forward is plain ``down(act_fn(gate(x)) * up(x))``."""
+    from nemo_automodel.components._peft.lora_mlp import _is_silu_swiglu_mlp, install_fused_lora_mlp
+
+    class _BaseHFMLP(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_proj = nn.Linear(8, 16, bias=False)
+            self.up_proj = nn.Linear(8, 16, bias=False)
+            self.down_proj = nn.Linear(16, 8, bias=False)
+            self.act_fn = nn.SiLU()
+
+    class _StandardOneLine(_BaseHFMLP):
+        def forward(self, x):
+            return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+
+    class _StandardShadowed(_BaseHFMLP):
+        def forward(self, x):
+            x = self.up_proj(x) * self.act_fn(self.gate_proj(x))
+            return self.down_proj(x)
+
+    class _FalconH1Style(_BaseHFMLP):
+        def __init__(self):
+            super().__init__()
+            self.gate_multiplier = 2.0
+            self.down_multiplier = 0.5
+
+        def forward(self, x):
+            y = self.up_proj(x) * self.act_fn(self.gate_proj(x) * self.gate_multiplier)
+            return self.down_proj(y) * self.down_multiplier
+
+    class _SubNormMLP(_BaseHFMLP):
+        def __init__(self):
+            super().__init__()
+            self.sub_norm = nn.LayerNorm(16)
+
+        def forward(self, x):
+            return self.down_proj(self.sub_norm(self.act_fn(self.gate_proj(x)) * self.up_proj(x)))
+
+    class _ClampedMLP(_BaseHFMLP):
+        def forward(self, x):
+            return self.down_proj((self.act_fn(self.gate_proj(x)) * self.up_proj(x)).clamp(-5.0, 5.0))
+
+    class _NoForward(_BaseHFMLP):
+        pass
+
+    assert _is_silu_swiglu_mlp(_StandardOneLine())
+    assert _is_silu_swiglu_mlp(_StandardShadowed())
+    assert not _is_silu_swiglu_mlp(_FalconH1Style())
+    assert not _is_silu_swiglu_mlp(_SubNormMLP())
+    assert not _is_silu_swiglu_mlp(_ClampedMLP())
+    assert not _is_silu_swiglu_mlp(_NoForward())
+
+    # An instance-level forward override must also decline fusion.
+    patched = _StandardOneLine()
+    patched.forward = lambda x: patched.down_proj(patched.act_fn(patched.gate_proj(x)) * patched.up_proj(x)) * 2.0
+    assert not _is_silu_swiglu_mlp(patched)
+
+    # End-to-end: Falcon-H1-style MLP keeps its multipliers when LoRA is installed.
+    torch.manual_seed(0)
+    mlp = _FalconH1Style()
+    x = torch.randn(2, 4, 8)
+    expected = mlp(x)
+    for proj in ("gate_proj", "up_proj", "down_proj"):
+        setattr(mlp, proj, patch_linear_module(getattr(mlp, proj), dim=4, alpha=4, use_triton=False))
+    assert install_fused_lora_mlp(mlp) == 0
+    assert not getattr(mlp, "_lora_mlp_fused", False)
+    torch.testing.assert_close(mlp(x), expected)
+
+
+def test_liger_patched_plain_swiglu_mlp_remains_fusible(monkeypatch):
+    """Liger-patched plain SwiGLU MLPs stay fusible, while non-plain or custom instance overrides do not."""
+    import sys
+    import types
+
+    from nemo_automodel.components._peft.lora_mlp import _is_silu_swiglu_mlp, install_fused_lora_mlp
+
+    class _PlainHFMLP(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_proj = nn.Linear(8, 16, bias=False)
+            self.up_proj = nn.Linear(8, 16, bias=False)
+            self.down_proj = nn.Linear(16, 8, bias=False)
+            self.act_fn = nn.SiLU()
+
+        def forward(self, x):
+            return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+
+    class _FakeLigerSwiGLUMLP:
+        def forward(self, x):
+            return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+
+    class _FakeLigerFalconH1SwiGLUMLP:
+        def forward(self, x):
+            return self.down_proj(self.act_fn(self.gate_proj(x) * 2.0) * self.up_proj(x)) * 0.5
+
+    fake_swiglu_mod = types.ModuleType("liger_kernel.transformers.swiglu")
+    fake_swiglu_mod.LigerSwiGLUMLP = _FakeLigerSwiGLUMLP
+    fake_swiglu_mod.LigerFalconH1SwiGLUMLP = _FakeLigerFalconH1SwiGLUMLP
+    monkeypatch.setitem(sys.modules, "liger_kernel.transformers.swiglu", fake_swiglu_mod)
+
+    # Plain Liger SwiGLU instance patch (bound via module.__dict__["forward"]) must still fuse.
+    liger_plain = _PlainHFMLP()
+    liger_plain.__dict__["forward"] = _FakeLigerSwiGLUMLP.forward.__get__(liger_plain, type(liger_plain))
+    assert _is_silu_swiglu_mlp(liger_plain)
+    for proj in ("gate_proj", "up_proj", "down_proj"):
+        setattr(liger_plain, proj, patch_linear_module(getattr(liger_plain, proj), dim=4, alpha=4, use_triton=False))
+    assert install_fused_lora_mlp(liger_plain) == 1
+    assert getattr(liger_plain, "_lora_mlp_fused", False)
+
+    # Non-plain Liger SwiGLU patch (e.g. LigerFalconH1SwiGLUMLP) must be declined.
+    liger_falcon = _PlainHFMLP()
+    liger_falcon.__dict__["forward"] = _FakeLigerFalconH1SwiGLUMLP.forward.__get__(liger_falcon, type(liger_falcon))
+    assert not _is_silu_swiglu_mlp(liger_falcon)
+
+    # Arbitrary bound-method override must still be declined even when liger_kernel is loaded.
+    def _custom_forward(self, x):
+        return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x)) * 2.0
+
+    custom = _PlainHFMLP()
+    custom.__dict__["forward"] = types.MethodType(_custom_forward, custom)
+    assert not _is_silu_swiglu_mlp(custom)
+
+
+def test_falcon_h1_lora_preserves_mlp_multipliers():
+    """Regression for #5380: FalconH1MLP applies mlp_multipliers in forward and must not be fused."""
+    transformers = pytest.importorskip("transformers")
+    FalconH1Config = getattr(transformers, "FalconH1Config", None)
+    if FalconH1Config is None:
+        pytest.skip("FalconH1 is not available in installed transformers")
+    from transformers.models.falcon_h1.modeling_falcon_h1 import FalconH1MLP
+
+    from nemo_automodel.components._peft.lora import PeftConfig, apply_lora_to_linear_modules
+
+    cfg = FalconH1Config(hidden_size=64, intermediate_size=128, mlp_multipliers=[2.0, 0.5])
+    x = torch.randn(2, 12, cfg.hidden_size, generator=torch.Generator().manual_seed(0))
+
+    def _run(memory_efficient: bool | None) -> tuple[torch.Tensor, bool]:
+        torch.manual_seed(0)
+        mlp = FalconH1MLP(cfg).eval()
+        if memory_efficient is not None:
+            peft = PeftConfig(
+                target_modules=["gate_proj", "up_proj", "down_proj"],
+                dim=4,
+                alpha=8,
+                use_triton=False,
+                use_memory_efficient_lora=memory_efficient,
+            )
+            assert apply_lora_to_linear_modules(mlp, peft) == 3
+        with torch.no_grad():
+            return mlp(x), bool(getattr(mlp, "_lora_mlp_fused", False))
+
+    base_out, _ = _run(None)
+    fused_out, fused = _run(True)
+    unfused_out, _ = _run(False)
+
+    assert not fused
+    torch.testing.assert_close(fused_out, base_out)
+    torch.testing.assert_close(fused_out, unfused_out)
