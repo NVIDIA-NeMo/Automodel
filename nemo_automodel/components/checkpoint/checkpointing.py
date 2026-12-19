@@ -476,6 +476,26 @@ def _is_bin_checkpoint(path: str) -> bool:
     return len(glob.glob(os.path.join(path, "*.bin"))) > 0
 
 
+def _base_weights_are_bin(path: str) -> bool:
+    """Return True if a base load from path reads .bin weights.
+
+    Safetensors weights win over .bin files in the same directory. The .bin weights still load when the directory
+    names them (``pytorch_model.bin`` or its index) and holds no ``model.safetensors`` or its index: the other
+    safetensors files there, such as an adapter, are not the model weights.
+    """
+    if not _is_bin_checkpoint(path):
+        return False
+    if not _is_safetensors_checkpoint(path):
+        return True
+    has_bin_weights = any(
+        os.path.isfile(os.path.join(path, name)) for name in ("pytorch_model.bin.index.json", "pytorch_model.bin")
+    )
+    has_safetensors_weights = any(
+        os.path.isfile(os.path.join(path, name)) for name in ("model.safetensors.index.json", "model.safetensors")
+    )
+    return has_bin_weights and not has_safetensors_weights
+
+
 def _summarize_state_dict_key_diff(
     expected_keys: set[str],
     loaded_keys: set[str],
@@ -1275,7 +1295,9 @@ class Checkpointer:
         if (
             is_init_step
             and len(model_state.model) == 1
-            and (_is_bin_checkpoint(model_path) or safetensors_requires_full_cpu)
+            # A directory with safetensors weights can also hold .bin files (training_args.bin from the HF Trainer,
+            # or pytorch_model.bin next to model.safetensors); the safetensors weights decide the path.
+            and (_base_weights_are_bin(model_path) or safetensors_requires_full_cpu)
         ):
             t0 = time.monotonic()
             # Full-state safetensors remain mmap-backed. Prefault only when the
@@ -3474,9 +3496,9 @@ def _load_hf_checkpoint_preserving_dtype(
         model_path: Path to checkpoint file or directory.
     """
 
-    if _is_bin_checkpoint(model_path):
+    if _base_weights_are_bin(model_path):
         return _load_hf_bin_checkpoint(model_path)
-    elif _is_safetensors_checkpoint(model_path):
+    if _is_safetensors_checkpoint(model_path):
         return _load_hf_safetensors_checkpoint(model_path, prefault_mmap=prefault_safetensors)
     return None
 
