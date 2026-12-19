@@ -92,6 +92,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 from typing import Any, Dict, Iterator
 
@@ -389,6 +390,8 @@ class DeltaLakeIterator:
         self.version = version
         self.sql_query = sql_query
         self._shard_info: tuple[int, int] | None = None
+        self._shuffle_info: tuple[int, int | None] | None = None  # (buffer_size, seed)
+        self._epoch: int = 0
 
         if shard_info is not None:
             num_shards, shard_index = shard_info
@@ -669,14 +672,43 @@ class DeltaLakeIterator:
                         yield dict(zip(columns, row))
 
     def __iter__(self) -> Iterator[Dict[str, Any]]:
-        """Iterate over rows in the Delta Lake table.
+        """Iterate over this shard's rows, through the shuffle buffer if one is configured.
+
+        Yields:
+            Dict containing column name to value mappings for each row.
+        """
+        return self.iter_rows()
+
+    def iter_rows(self, limit: int | None = None) -> Iterator[Dict[str, Any]]:
+        """Yield the first ``limit`` rows of this shard, shuffled if :meth:``shuffle`` was called.
+
+        The limit is applied before the shuffle buffer, so every epoch reorders the same rows,
+        like ``take(n).shuffle(...)`` on a Hugging Face ``IterableDataset``.
+
+        Args:
+            limit: Number of rows to read from this shard (per ``DataLoader`` worker inside one).
+                ``None`` reads every row; ``0`` reads none, as ``take(0)`` does.
+        """
+        if limit is not None and limit < 0:
+            raise ValueError(f"limit must be >= 0 or None, got {limit}")
+        rows = self._iter_shard_rows()
+        if limit is not None:
+            rows = islice(rows, limit)
+        if self._shuffle_info is None:
+            yield from rows
+            return
+        buffer_size, seed = self._shuffle_info
+        # Offset the seed by the epoch so every pass reshuffles, deterministically for a given seed.
+        if seed is not None:
+            seed += self._epoch
+        yield from ReservoirSampler(rows, buffer_size, seed)
+
+    def _iter_shard_rows(self) -> Iterator[Dict[str, Any]]:
+        """Iterate over this shard's rows in table order.
 
         Rows are first split across shards (``row_idx % num_shards == shard_index``). Inside a
         ``DataLoader`` worker, this shard's rows are split again across the loader's workers, so
         every row of the shard is yielded by exactly one worker instead of by each of them.
-
-        Yields:
-            Dict containing column name to value mappings for each row.
         """
         base_iter = self._iter_all_rows()
         if self._shard_info is None:
@@ -696,6 +728,22 @@ class DeltaLakeIterator:
             if shard_row_idx % num_workers == worker_id:
                 yield row
             shard_row_idx += 1
+
+    def shuffle(self, buffer_size: int, seed: int | None = None) -> "DeltaLakeIterator":
+        """Shuffle rows through a buffer of ``buffer_size`` rows, seeded with ``seed`` plus the epoch.
+
+        Args:
+            buffer_size: Size of the shuffle buffer.
+            seed: Random seed for reproducibility.
+        """
+        if buffer_size <= 0:
+            raise ValueError(f"buffer_size must be > 0, got {buffer_size}")
+        self._shuffle_info = (buffer_size, seed)
+        return self
+
+    def set_epoch(self, epoch: int) -> None:
+        """Set the epoch that offsets the shuffle seed."""
+        self._epoch = epoch
 
     def shard(self, num_shards: int, index: int) -> "DeltaLakeIterator":
         """Shard the iterator for distributed processing.
@@ -765,7 +813,6 @@ class DeltaLakeDataset:
         self.sql_query = sql_query
         self._epoch: int = 0
         self._shard_info: tuple | None = None  # (num_shards, shard_index)
-        self._shuffle_info: tuple | None = None  # (buffer_size, seed)
 
         # Eagerly create the internal iterator to validate the table
         self._data_iterator = DeltaLakeIterator(
@@ -785,16 +832,19 @@ class DeltaLakeDataset:
         raise RuntimeError("__getitem__ is not supported in streaming mode.")
 
     def __iter__(self) -> Iterator[Dict[str, Any]]:
-        """Iterate over rows in the dataset."""
-        yield from self._data_iterator
+        """Iterate over rows in the dataset, through the shuffle buffer if one is configured."""
+        return self._data_iterator.iter_rows()
 
     def set_epoch(self, epoch: int) -> None:
         """Set the current epoch for deterministic shuffling.
+
+        The shuffle seed is offset by the epoch, so each epoch sees a different order.
 
         Args:
             epoch: The epoch number.
         """
         self._epoch = epoch
+        self._data_iterator.set_epoch(epoch)
 
     def shard(self, num_shards: int, index: int) -> "DeltaLakeDataset":
         """Shard the dataset for distributed processing.
@@ -813,7 +863,8 @@ class DeltaLakeDataset:
         """Configure shuffling for the dataset.
 
         Note: For streaming Delta Lake datasets, shuffling is performed on-the-fly
-        using a shuffle buffer. The actual shuffling happens during iteration.
+        using a shuffle buffer. The actual shuffling happens during iteration, seeded
+        with ``seed`` plus the epoch from :meth:`set_epoch`.
 
         Args:
             buffer_size: Size of the shuffle buffer.
@@ -822,7 +873,7 @@ class DeltaLakeDataset:
         Returns:
             Self for method chaining.
         """
-        self._data_iterator = ReservoirSampler(self._data_iterator, buffer_size, seed)
+        self._data_iterator.shuffle(buffer_size, seed)
         return self
 
     def take(self, n: int) -> "DeltaLakeDataset":
@@ -847,12 +898,7 @@ class _LimitedDeltaLakeDataset:
         self._limit = limit
 
     def __iter__(self) -> Iterator[Dict[str, Any]]:
-        count = 0
-        for row in self._base:
-            if count >= self._limit:
-                break
-            yield row
-            count += 1
+        return self._base._data_iterator.iter_rows(self._limit)
 
     def set_epoch(self, epoch: int) -> None:
         self._base.set_epoch(epoch)
