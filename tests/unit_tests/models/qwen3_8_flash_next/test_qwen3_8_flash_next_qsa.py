@@ -444,7 +444,7 @@ def test_flex_qsa_handles_query_lengths_below_one_sparse_block(query_length: int
     assert relative_l2 <= 0.02, f"relative_l2={relative_l2.item()}"
 
 
-@pytest.mark.parametrize("attn_backend", ["flex", "fa4"])
+@pytest.mark.parametrize("attn_backend", ["flex", "fa4", "triton"])
 def test_qsa_sparse_backend_bypasses_generic_parent_initializer(attn_backend: str) -> None:
     backend = BackendConfig(
         attn=attn_backend,
@@ -464,12 +464,13 @@ def test_qsa_sparse_backend_bypasses_generic_parent_initializer(attn_backend: st
     assert attention.qsa_cuda_kernel is qwen3_8_flash_next_qsa.select_qsa_cuda_kernel(attn_backend)
 
 
-@pytest.mark.parametrize("attn_backend", ["flex", "fa4", "cudnn", "sdpa"])
+@pytest.mark.parametrize("attn_backend", ["flex", "fa4", "triton", "cudnn", "sdpa"])
 def test_qsa_cuda_kernel_is_selected_once_at_setup(attn_backend: str) -> None:
     kernel = qwen3_8_flash_next_qsa.select_qsa_cuda_kernel(attn_backend)
     expected = {
         "flex": qwen3_8_flash_next_qsa._bf16_flex_sparse_gqa_attention,
         "fa4": qwen3_8_flash_next_qsa._fa4_qsa_attention,
+        "triton": qwen3_8_flash_next_qsa.triton_sparse_gqa_attention,
         "cudnn": qwen3_8_flash_next_qsa._cudnn_qsa_attention,
         "sdpa": None,
     }[attn_backend]
@@ -489,7 +490,7 @@ def test_qsa_cuda_without_a_kernel_is_rejected() -> None:
     selected = torch.zeros(1, 3, 1, dtype=torch.int32)
     # The rejection happens before any kernel runs, so a stand-in that reports CUDA is enough on a CPU job.
     cuda_like = type("CudaLike", (), {"is_cuda": True})()
-    with pytest.raises(RuntimeError, match="requires backend.attn='flex', 'fa4', or 'cudnn'"):
+    with pytest.raises(RuntimeError, match="requires backend.attn='flex', 'fa4', 'triton', or 'cudnn'"):
         qwen3_8_flash_next_qsa.qsa_gqa_attention(cuda_like, query, query, selected, cuda_kernel=None)
 
 
@@ -509,3 +510,21 @@ def test_qsa_flex_backend_uses_cpu_oracle(monkeypatch: pytest.MonkeyPatch) -> No
     )
 
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_triton_qsa_rejects_invalid_inputs_before_launch() -> None:
+    kernel = qwen3_8_flash_next_qsa.select_qsa_cuda_kernel("triton")
+    assert kernel is not None
+    q = torch.empty(1, 2, 16, 256, dtype=torch.bfloat16)
+    k = torch.empty(1, 3, 2, 256, dtype=q.dtype)
+    ids = torch.zeros(1, 2, 3, dtype=torch.int32)
+    with pytest.raises(ValueError, match="equal groups"):
+        kernel(q[:, :, :15], k, k, ids)
+    with pytest.raises(ValueError, match="routes"):
+        kernel(q, k, k, ids[:, :1])
+    with pytest.raises(TypeError, match="int32 or int64"):
+        kernel(q, k, k, ids.float())
+    with pytest.raises(ValueError, match="positive scale"):
+        kernel(q, k, k, ids, softmax_scale=float("nan"))
+    with pytest.raises(ValueError, match="FlexAttention"):
+        kernel(q, k, k, ids, flex_mask=object())
