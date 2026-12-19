@@ -136,16 +136,20 @@ logger = logging.getLogger(__name__)
 
 
 _FlashAttentionFn = Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]]
+# flash-attn's low-level kernels: forward returns (out, softmax_lse, S_dmask, rng_state);
+# backward writes dq/dk/dv in place and returns softmax_d.
+_FlashAttentionForwardFn = Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]
+_FlashAttentionBackwardFn = Callable[..., torch.Tensor]
 
 
 def _load_flash_attn_func() -> tuple[
     bool,
     _FlashAttentionFn | None,
     _FlashAttentionFn | None,
-    Callable[..., object] | None,
-    Callable[..., object] | None,
-    Callable[..., object] | None,
-    Callable[..., object] | None,
+    _FlashAttentionForwardFn | None,
+    _FlashAttentionBackwardFn | None,
+    _FlashAttentionForwardFn | None,
+    _FlashAttentionBackwardFn | None,
 ]:
     """Best-effort load of flash-attn without breaking eager-only users.
 
@@ -207,31 +211,10 @@ _SUPPORTED_ATTN_IMPLEMENTATIONS = ("eager", "flash_attention_2")
 _MAX_FA2_HEAD_DIM = 256
 
 
-def _resolve_draft_head_dim(config: PretrainedConfig | None) -> int | None:
-    """Resolve the attention head dimension the draft will construct without mutating ``config``."""
-    if config is None:
-        return None
-    raw_dict = getattr(config, "__dict__", None)
-    if isinstance(raw_dict, dict) and raw_dict.get("head_dim") is not None:
-        return int(raw_dict["head_dim"])
-    try:
-        head_dim = getattr(config, "head_dim", None)
-    except Exception:
-        head_dim = None
-    if head_dim is not None:
-        return int(head_dim)
-    hidden_size = getattr(config, "hidden_size", None)
-    num_heads = getattr(config, "num_attention_heads", None)
-    if hidden_size is not None and num_heads:
-        return int(hidden_size) // int(num_heads)
-    return None
-
-
 def validate_draft_attn_implementation(
     draft_attn_implementation: str | None,
     *,
-    draft_cls: type | None = None,
-    config: PretrainedConfig | None = None,
+    draft_cls: type[PreTrainedModel] | None = None,
     head_dim: int | None = None,
     has_parallel_reconsideration: bool = False,
 ) -> str:
@@ -247,15 +230,14 @@ def validate_draft_attn_implementation(
         raise ValueError(
             f"Parallel Reconsideration requires eager draft attention, got draft_attn_implementation={attn_impl!r}."
         )
-    if draft_cls is not None and getattr(draft_cls, "_supports_flash_attn", False) is not True:
+    if draft_cls is not None and not draft_cls._supports_flash_attn:
         raise ValueError(
             f"{draft_cls.__name__} only supports eager draft attention, got draft_attn_implementation={attn_impl!r}."
         )
-    resolved_head_dim = head_dim if head_dim is not None else _resolve_draft_head_dim(config)
-    if resolved_head_dim is not None and resolved_head_dim > _MAX_FA2_HEAD_DIM:
+    if head_dim is not None and head_dim > _MAX_FA2_HEAD_DIM:
         raise ValueError(
             f"draft_attn_implementation='flash_attention_2' requires head_dim <= {_MAX_FA2_HEAD_DIM}, "
-            f"got head_dim={resolved_head_dim}."
+            f"got head_dim={head_dim}."
         )
     if not _HAS_FA:
         raise ImportError(
@@ -298,6 +280,11 @@ class _FlashEagleMergedAttention(torch.autograd.Function):
     in the joint softmax, passing the merged output and merged log-sum-exp into the
     low-level FlashAttention backward produces the exact Block-1 ``q``/``k0``/``v0``
     gradients (same identity used by ``ring_attention`` and ``ulysses_attention``).
+
+    Layout: ``q_fa``/``k0_fa``/``v0_fa`` are FlashAttention-style ``[B, T, H, D]`` (fp16/bf16, CUDA);
+    ``later_k_fa``/``later_v_fa`` stack the cached TTT steps as ``[S, B, T, H, D]``. With ``cu_seqlens``
+    (``[num_docs + 1]`` cumulative document offsets over the flattened ``B * T`` tokens) the block runs
+    packed and ``max_seqlen`` is the longest document. Returns ``[B, T, H, D]`` in ``q_fa``'s dtype.
     """
 
     @staticmethod
@@ -313,6 +300,7 @@ class _FlashEagleMergedAttention(torch.autograd.Function):
         scale: float,
         window_size: tuple[int, int],
     ) -> torch.Tensor:
+        """Compute merged Block-1 + diagonal output ``[B, T, H, D]`` from ``[B, T, H, D]`` and ``[S, B, T, H, D]`` inputs."""
         batch_size, seq_len, num_heads, head_dim = q_fa.shape
         q_pad, k0_pad, v0_pad = (_pad_head_dim_to_8(t) for t in (q_fa, k0_fa, v0_fa))
         padded_dim = q_pad.size(-1)
@@ -382,7 +370,10 @@ class _FlashEagleMergedAttention(torch.autograd.Function):
         return merged_out
 
     @staticmethod
-    def backward(ctx, grad_out: torch.Tensor):
+    def backward(
+        ctx, grad_out: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, None, None, None, None]:
+        """Propagate ``grad_out`` ``[B, T, H, D]`` to ``(dq, dk0, dv0)`` ``[B, T, H, D]`` and ``(d_later_k, d_later_v)`` ``[S, B, T, H, D]``."""
         if ctx.has_varlen:
             q_fa, k0_fa, v0_fa, later_k_fa, later_v_fa, merged_out, lse_full, rng_state, cu_seqlens = ctx.saved_tensors
         else:

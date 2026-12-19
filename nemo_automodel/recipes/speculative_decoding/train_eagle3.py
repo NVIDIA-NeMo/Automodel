@@ -801,7 +801,7 @@ class TrainEagle3Recipe(PeagleRecipeMixin, SpecDecodeRecipeBase):
         draft_attn_implementation = validate_draft_attn_implementation(
             raw_draft_attn,
             draft_cls=LlamaEagle3DraftModel if self.eagle4 is not None else draft_spec.draft_cls,
-            config=draft_base_config,
+            head_dim=draft_base_config.to_dict().get("head_dim"),
             has_parallel_reconsideration=self.parallel_reconsideration is not None,
         )
         self.dist_setup = None

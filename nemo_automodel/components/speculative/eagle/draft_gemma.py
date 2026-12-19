@@ -133,8 +133,7 @@ def _normalize_gemma4_draft_config(config: PretrainedConfig) -> None:
     # and ``num_key_value_heads`` with full rotary; clear ``per_layer_config`` so
     # the target's full-attention ``global_head_dim`` (512) does not override it.
     config.partial_rotary_factor = 1.0
-    if hasattr(type(config), "per_layer_config"):
-        config.per_layer_config = {}
+    config.per_layer_config = {}
     config.allow_global_per_layer_attribute_access = True
 
     # 3. MoE targets: the draft is a dense model, but on a MoE Gemma4

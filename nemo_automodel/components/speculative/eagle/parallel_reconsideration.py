@@ -59,7 +59,6 @@ class LlamaParallelReconsiderationDraftModel(LlamaEagle3DraftModel):
         validate_draft_attn_implementation(
             getattr(config, "draft_attn_implementation", None),
             draft_cls=type(self),
-            config=config,
             has_parallel_reconsideration=True,
         )
         if not (getattr(config, "fc_norm", False) and getattr(config, "norm_output", False)):
